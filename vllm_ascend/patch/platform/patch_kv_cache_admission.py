@@ -13,6 +13,33 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 )
 
 from vllm_ascend.core.kv_cache.mamba_prefill_checkpoint_manager import prepare_prefill_checkpoint
+from vllm_ascend.core.kv_cache_interface import is_prefix_cacheable
+
+_ORIGINAL_CONNECTOR_LOOKUP = KVCacheManager.get_computed_blocks_for_connector
+
+
+@functools.wraps(_ORIGINAL_CONNECTOR_LOOKUP)
+def _get_computed_blocks_for_connector(self, request, max_cache_hit_length=None):
+    result = _ORIGINAL_CONNECTOR_LOOKUP(self, request, max_cache_hit_length)
+    blocks, local_tokens, _, diverged = result
+    if not diverged:
+        return result
+
+    # A connector can supply a missing recurrent state at the resume point,
+    # but a suffix transfer cannot supply window history before its start.
+    # Use each manager's logical positions (including skipped NULL blocks):
+    # a replicated draft need not share the full-attention DCP block size.
+    for manager, table in zip(self.coordinator.single_type_managers, blocks.blocks, strict=True):
+        if (
+            isinstance(manager, SlidingWindowManager)
+            and is_prefix_cacheable(manager.kv_cache_spec)
+            and len(table) * manager.block_size < local_tokens
+        ):
+            return *self.get_computed_blocks(request, max_cache_hit_length), False
+    return result
+
+
+KVCacheManager.get_computed_blocks_for_connector = _get_computed_blocks_for_connector
 
 _ORIGINAL_GET_NUM_BLOCKS_TO_ALLOCATE = SingleTypeKVCacheManager.get_num_blocks_to_allocate
 

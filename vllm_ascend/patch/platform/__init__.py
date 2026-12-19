@@ -117,3 +117,6 @@ import vllm_ascend.patch.platform.patch_responses_min_tokens  # noqa
 # Upstream plan: contribute physical-block accounting to vLLM and remove this
 # patch once both supported vLLM versions cover first-time and shared-block
 # admission accounting.
+# KVCacheManager.get_computed_blocks_for_connector also reconciles a short
+# sliding-window hit before a suffix transfer. Remove that wrapper once the
+# supported vLLM release includes https://github.com/vllm-project/vllm/pull/69349.

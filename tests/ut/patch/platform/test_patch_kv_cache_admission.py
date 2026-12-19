@@ -6,6 +6,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 from vllm.sampling_params import SamplingParams
+from vllm.utils.hashing import sha256
+from vllm.v1.core import kv_cache_utils
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
@@ -21,11 +23,58 @@ from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
     KVCacheConfig,
     KVCacheGroupSpec,
+    MambaSpec,
     SlidingWindowSpec,
 )
 from vllm.v1.request import Request
 
 from vllm_ascend.patch.platform import patch_kv_cache_admission  # noqa: F401
+
+
+@pytest.mark.parametrize("window_hit", [0, 80, 85])
+def test_connector_reconciles_short_replicated_window(monkeypatch, window_hit):
+    # A DCP8 full-attention page spans eight replicated draft pages. A
+    # 128K replay hits 85 small pages, including a five-page partial tail.
+    page = 1536
+    monkeypatch.setattr(kv_cache_utils, "NONE_HASH", sha256("test"), raising=False)
+    common = dict(block_size=page, num_kv_heads=1, head_size=8, dtype=torch.float16)
+    specs = [
+        FullAttentionSpec(**common),
+        MambaSpec(block_size=page, shapes=((1,),), dtypes=(torch.float32,), mamba_cache_mode="align"),
+        SlidingWindowSpec(**common, sliding_window=2048, is_draft=True, dcp_sharded=False),
+    ]
+    config = KVCacheConfig(
+        num_blocks=256,
+        kv_cache_tensors=[],
+        kv_cache_groups=[KVCacheGroupSpec([str(i)], spec) for i, spec in enumerate(specs)],
+        # Keep an earlier checkpoint for the partial-window case.
+        prefix_cache_retention_interval=8 * page if window_hit else 0,
+    )
+    cache = KVCacheManager(
+        config, max_model_len=144 * 1024, scheduler_block_size=8 * page, hash_block_size=page, dcp_world_size=8
+    )
+    hasher = kv_cache_utils.get_request_block_hasher(page, sha256)
+    tokens = [0] * (128 * 1024)
+    seed = Request("seed", tokens, SamplingParams(max_tokens=1), None, block_hasher=hasher)
+    for count in [8 * page] * 10 + [8192]:
+        assert cache.allocate_slots(seed, count) is not None
+        seed.num_computed_tokens += count
+    window = cache.get_block_ids(seed.request_id)[2]
+    cache.free(seed)
+    cache.block_pool.evict_blocks(set(window[window_hit:]) - {cache.block_pool.null_block.block_id})
+
+    replay = Request("replay", tokens, SamplingParams(max_tokens=1), None, block_hasher=hasher)
+    _, hits = cache.coordinator.find_longest_cache_hit_per_group(replay.block_hashes, len(tokens) - 1)
+    assert (hits[0], hits[2]) == (85 * page, window_hit * page)
+    blocks, hit, boundary, diverged = cache.get_computed_blocks_for_connector(replay)
+    # A longer remote hit replaces the unaligned local tail.
+    aligned = hit // (8 * page) * (8 * page)
+    if aligned < hit:
+        blocks = cache.truncate_computed_blocks(blocks, aligned)
+    assert hit == window_hit * page
+    assert boundary == (0 if window_hit == 85 else 85 * page)
+    assert diverged == (window_hit == 85)
+    assert len(blocks.blocks[2]) == aligned // page
 
 
 def _manager(kind="sliding", cap=8197, enable_caching=True, block_pool=None):
