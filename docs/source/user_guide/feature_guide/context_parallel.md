@@ -15,6 +15,12 @@ For a general introduction to these two strategies, see the upstream [vLLM Conte
 
 ## Supported Scenarios
 
+For Prefill Context Parallel (PCP), use the **DSA** row for DeepSeek-V4-Flash
+and DeepSeek-V4-Pro, and **DSA V4.1** for DeepSeek-V4.1. Models with sparse
+attention do not all use DSA. For example, GLM-5.2 uses **SFA** and
+GLM-5.3-Flash uses **KDA + SFA/KPool**. For Decode Context Parallel (DCP),
+check the separate table below for your device and backend.
+
 ### Prefill Context Parallel { #prefill-context-parallel }
 
 PCP support is experimental. The following table shows the basic backend support and whether each feature can be combined with PCP:
