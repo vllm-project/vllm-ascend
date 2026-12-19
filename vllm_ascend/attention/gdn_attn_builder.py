@@ -42,13 +42,13 @@ from vllm_ascend.ops.triton.fla.utils import (
     prepare_update_chunk_offsets,
 )
 from vllm_ascend.ops.triton.mamba.gdn_prepare import prepare_gdn
+from vllm_ascend.ops.triton.triton_utils import chunk_local_cumsum_tile_size
 from vllm_ascend.utils import get_mamba_cache_mode, vllm_version_is
 
 _GDN_CHUNK_SIZE = 64
 _GDN_CHUNK32_SIZE = 32
 # Keep this aligned with solve_tril.LARGE_BLOCK_T in ops/triton/fla/solve_tril.py.
 _GDN_SOLVE_TRIL_LARGE_BLOCK_SIZE = 608 * 2
-_GDN_CUMSUM_WORKING_SET = 2**18
 # Accepted-token counts are one-based. The zero-length query segment makes
 # graph-padding rows no-ops, while 1 keeps their count valid for GDN kernels.
 _GDN_GRAPH_DUMMY_ACCEPTED_TOKEN_COUNT = 1
@@ -318,8 +318,9 @@ def _build_non_spec_chunked_prefill_metadata(
             gdn_num_heads = builder.vllm_config.model_config.get_num_attention_heads(
                 builder.vllm_config.parallel_config
             )
-        cumsum_chunks = max(1, _GDN_CUMSUM_WORKING_SET // (gdn_num_heads * _GDN_CHUNK_SIZE))
-        cumsum_chunk_size = 1 if cumsum_chunks <= 1 else 1 << (cumsum_chunks - 1).bit_length()
+        # Same tile length the cumsum kernel derives for the indices this feeds; building
+        # block_indices_cumsum for a shorter tile shifts every sequence's block offsets.
+        cumsum_chunk_size = chunk_local_cumsum_tile_size(gdn_num_heads, _GDN_CHUNK_SIZE)
         chunk_offsets_chunk64 = prepare_chunk_offsets(cu_seqlens_cpu, _GDN_CHUNK_SIZE)
         update_chunk_offsets_chunk64 = prepare_update_chunk_offsets(cu_seqlens_cpu, _GDN_CHUNK_SIZE)
         final_chunk_indices_chunk64 = prepare_final_chunk_indices(cu_seqlens_cpu, _GDN_CHUNK_SIZE)
