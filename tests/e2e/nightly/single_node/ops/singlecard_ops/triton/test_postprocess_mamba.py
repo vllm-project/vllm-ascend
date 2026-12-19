@@ -14,13 +14,12 @@ from vllm.model_executor.layers.mamba.mamba_utils import (
 )
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import KVCacheConfig
-from vllm.v1.worker.mamba_utils import MambaSpecDecodeGPUContext
 
-import vllm_ascend.patch.worker.patch_mamba_utils  # noqa: F401
 from tests.ut.kvpp_utils import make_layer_cache_configs
 from vllm_ascend.core.kv_cache_compat import LegacyMambaSpec
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.worker.mamba_utils import AscendMambaSpecDecodeGPUContext
 
 _COPY_FUNCS: MambaStateCopyFuncsByType = {
     MambaAttentionBackendEnum.MAMBA2: (get_conv_copy_spec, get_temporal_copy_spec)
@@ -140,7 +139,7 @@ def test_matches_python_postprocess_mamba():
         for name, conv, temporal in zip(layer_names, conv_states, temporal_states, strict=True)
     }
     block_table = torch.tensor(block_ids_per_req, dtype=torch.int32, device=device)
-    gpu_ctx = MambaSpecDecodeGPUContext.create(
+    gpu_ctx = AscendMambaSpecDecodeGPUContext.create(
         max_num_reqs=cfg.max_num_reqs,
         kv_cache_config=kv_cache_config,
         copy_funcs=_COPY_FUNCS,

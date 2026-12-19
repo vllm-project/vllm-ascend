@@ -247,6 +247,7 @@
 /vllm_ascend/worker/kvpp_cache.py @weiguihua2 @pisceskkk @zhaochuang001 @recky-c @li1how
 /vllm_ascend/worker/spec_decode_utils.py @wxsIcey @slippersss @lilinsiman @zhenwenqi2024 @jiajinzhu2
 /vllm_ascend/worker/utils.py @wxsIcey @Tflowers-0129 @Ronald1995 @zhenwenqi2024 @pisceskkk @zzzzwwjj @linfeng-yuan
+/vllm_ascend/worker/mamba_utils.py @yzeyu71
 
 # Worker sentinel
 /vllm_ascend/worker/sentinel/ @fangyuchu @zWaNg3
