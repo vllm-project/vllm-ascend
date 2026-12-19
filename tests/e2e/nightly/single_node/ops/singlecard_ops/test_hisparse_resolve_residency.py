@@ -165,6 +165,7 @@ def run_resolver(
     attention_block_stride=0,
     attention_output=False,
     resident_null_block=0,
+    boundary=False,
 ):
     device = torch.device("npu", torch.npu.current_device())
     tensors = [t.npu() for t in (logical_cpu, hot_table_cpu, requests_cpu, states_cpu, source_cpu, resident_cpu)]
@@ -187,35 +188,72 @@ def run_resolver(
     # when no attention output is requested.
     if attention_block_stride < block:
         attention_block_stride = block
-    _resolve_op()(
-        logical,
-        hot_table,
-        requests,
-        states,
-        source,
-        resident,
-        None,
-        dgi,
-        lru,
-        output,
-        resolved,
-        errors,
-        attention,
-        counts,
-        sh,
-        sd,
-        sc,
-        None,
-        stats,
-        host_rows,
-        block,
-        block,
-        block,
-        resident_null_block,
-        attention_block_stride,
-        union_rows,
-        attention_capacity,
-    )
+    if boundary:
+        from vllm_ascend.hisparse.cache_ops import HiSparseNPUOps, ResolverWorkspace
+
+        workspace = ResolverWorkspace(rows, dgi.shape[1], union_rows, device, max_topk=topk)
+        sh = torch.full((rows, workspace.plan_topk), -9, dtype=torch.int32, device=device)
+        sd = torch.full_like(sh, -9)
+        # Metadata-only caches: no Host registration or payload DMA is performed.
+        ops = HiSparseNPUOps(None, workspace, attention_capacity=attention_capacity)  # type: ignore[arg-type]
+        host_metadata = torch.empty((host_rows, 1), dtype=torch.float16)
+        physical_blocks = max(int(hot_table_cpu.max()), int(resident_cpu.max())) + 1
+        hot_metadata = torch.empty((physical_blocks, block, 1), dtype=torch.float16, device=device)
+        ops.hisparse_resolve_residency(
+            host_metadata,
+            hot_metadata,
+            hot_table,
+            logical,
+            output,
+            dgi,
+            lru,
+            states,
+            dgi.shape[1],
+            union_rows,
+            stats,
+            attention,
+            attention_block_stride,
+            requests,
+            source,
+            block,
+            counts,
+            sh,
+            sd,
+            sc,
+            resident,
+            block,
+            resident_null_block=resident_null_block,
+        )
+    else:
+        _resolve_op()(
+            logical,
+            hot_table,
+            requests,
+            states,
+            source,
+            resident,
+            None,
+            dgi,
+            lru,
+            output,
+            resolved,
+            errors,
+            attention,
+            counts,
+            sh,
+            sd,
+            sc,
+            None,
+            stats,
+            host_rows,
+            block,
+            block,
+            block,
+            resident_null_block,
+            attention_block_stride,
+            union_rows,
+            attention_capacity,
+        )
     torch.npu.synchronize()
     return (output, counts, sh, sd, sc, dgi, lru, stats), attention
 
@@ -488,10 +526,20 @@ def test_hisparse_resolve_residency_random_request_unions(compact):
 @pytest.mark.parametrize("compact", [False, True])
 @pytest.mark.parametrize("resident_null_block", [1, 2**32 + 1])
 @pytest.mark.parametrize(
-    "topk,hot,cols",
-    [(64, 10240, 480), (65, 10255, 480), (257, 4097, 480), (511, 1535, 480), (2051, 10255, 2048)],
+    "topk,hot,cols,boundary,plan_topk",
+    [
+        (64, 10240, 480, False, 64),
+        (65, 10255, 480, False, 65),
+        (257, 4097, 480, False, 257),
+        (511, 1535, 480, False, 511),
+        (2051, 10255, 2048, False, 2051),
+        (2051, 10752, 2048, True, 2560),
+        (1025, 5120, 480, True, 1536),
+    ],
 )
-def test_hisparse_resolve_residency_arch22_matches_reference(compact, resident_null_block, topk, hot, cols):
+def test_hisparse_resolve_residency_arch22_matches_reference(
+    compact, resident_null_block, topk, hot, cols, boundary, plan_topk
+):
     """Check complete vector tiles, scalar tails and wide-sentinel fallback against the torch oracle."""
     block = 128
     rows, requests_count = 2, 2
@@ -516,7 +564,12 @@ def test_hisparse_resolve_residency_arch22_matches_reference(compact, resident_n
         # Protect a hit in both the tag suffix and the LRU suffix. Other slots
         # retain a random order, so a missing or reordered tail changes state.
         lru = torch.stack([torch.cat((row[row != hit_slot], row[row == hit_slot])) for row in lru])
-    expected = reference(logical, requests, states, source, resident, hot_table, dgi, lru, block, resident_null_block)
+    oracle_logical = torch.full((rows, plan_topk), -1, dtype=logical.dtype)
+    oracle_logical[:, :topk] = logical
+    expected = reference(
+        oracle_logical, requests, states, source, resident, hot_table, dgi, lru, block, resident_null_block
+    )
+    expected = (expected[0][:, :topk], *expected[1:])
     actual, attention = run_resolver(
         logical,
         hot_table,
@@ -533,6 +586,7 @@ def test_hisparse_resolve_residency_arch22_matches_reference(compact, resident_n
         attention_block_stride=block if compact else 2 * block,
         attention_output=True,
         resident_null_block=resident_null_block,
+        boundary=boundary,
     )
     if compact:
         physical = expected[0]
@@ -559,22 +613,28 @@ def test_hisparse_resolve_residency_arch22_matches_reference(compact, resident_n
 @requires_npu_graph
 @_arch22_only
 @pytest.mark.parametrize(
-    "query_rows,hot_size,topk,cross_stream,compact",
+    "query_rows,hot_size,topk,cross_stream,compact,boundary",
     [
-        (4, 8192, 2048, False, True),
-        (4, 16384, 2048, True, True),
-        (4, 10240, 2048, False, False),
-        (6, 12288, 2048, False, False),
-        (8, 16384, 2048, False, False),
-        (8, 20480, 2048, False, True),
-        (3, 4096, 2048, True, False),
-        (2, 4096, 2048, False, True),
-        (4, 10255, 2051, False, False),
-        (4, 10255, 2051, True, True),
-        (2, 4097, 2049, True, False),
+        (4, 8192, 2048, False, True, False),
+        (4, 16384, 2048, True, True, False),
+        (4, 10240, 2048, False, False, False),
+        (6, 12288, 2048, False, False, False),
+        (8, 16384, 2048, False, False, False),
+        (8, 20480, 2048, False, True, False),
+        (3, 4096, 2048, True, False, False),
+        (2, 4096, 2048, False, True, False),
+        (4, 10255, 2051, False, False, False),
+        (4, 10255, 2051, True, True, False),
+        (2, 4097, 2049, True, False, False),
+        (4, 10752, 2051, False, False, True),
+        (4, 10752, 2051, True, True, True),
+        (2, 5120, 1025, True, False, True),
+        (4, 10240, 2048, False, True, True),
     ],
 )
-def test_hisparse_resolve_residency_topk_speculative_union_graph(query_rows, hot_size, topk, cross_stream, compact):
+def test_hisparse_resolve_residency_topk_speculative_union_graph(
+    query_rows, hot_size, topk, cross_stream, compact, boundary
+):
     """Aligned/speculative top-k: eager, cross-stream and graph replay, with optional compact output."""
     block = 128
     positions = query_rows * topk
@@ -589,7 +649,23 @@ def test_hisparse_resolve_residency_topk_speculative_union_graph(query_rows, hot
     dgi = torch.full((1, hot_size), -1, dtype=torch.int32, device="npu")
     lru = torch.arange(hot_size, dtype=torch.int32, device="npu").to(torch.int16)[None, :]
     out, resolved, sh, sd = (torch.empty_like(indices) for _ in range(4))
-    attention = torch.empty_like(indices) if compact else None
+    attention = torch.empty_like(indices) if compact or boundary else None
+    ops = None
+    plan_topk = topk
+    if boundary:
+        from vllm_ascend.hisparse.cache_ops import HiSparseNPUOps, ResolverWorkspace
+
+        workspace = ResolverWorkspace(query_rows + 2, hot_size, union, indices.device, max_topk=topk)
+        # Planning needs cache metadata only; this test deliberately performs no DMA.
+        ops = HiSparseNPUOps(None, workspace, attention_capacity=blocks * block if compact else 0)  # type: ignore[arg-type]
+        plan_topk = workspace.plan_topk
+        if workspace.aligned_buffers:
+            for name in ("swap_host_physical_rows", "swap_device_physical_rows"):
+                workspace.aligned_buffers[name].fill_(-73)
+            sh = workspace.aligned_buffers["swap_host_physical_rows"][1 : query_rows + 1]
+            sd = workspace.aligned_buffers["swap_device_physical_rows"][1 : query_rows + 1]
+        host_metadata = torch.empty((hot_size + block, 1), dtype=torch.float16)
+        hot_metadata = torch.empty((blocks, block, 1), dtype=torch.float16, device=indices.device)
     counts = torch.empty(query_rows, dtype=torch.int32, device="npu")
     sc = torch.empty_like(counts)
     errors = torch.empty((query_rows, 8), dtype=torch.int32, device="npu")
@@ -600,6 +676,32 @@ def test_hisparse_resolve_residency_topk_speculative_union_graph(query_rows, hot
     ready = torch.Event() if cross_stream else None
 
     def resolve_once():
+        if ops is not None:
+            ops.hisparse_resolve_residency(
+                host_metadata,
+                hot_metadata,
+                table,
+                indices,
+                out,
+                dgi,
+                lru,
+                states,
+                hot_size,
+                union,
+                stats,
+                attention,
+                block,
+                requests,
+                table,
+                block,
+                counts,
+                sh,
+                sd,
+                sc,
+                resident,
+                block,
+            )
+            return
         _resolve_op()(
             indices,
             table,
@@ -645,8 +747,14 @@ def test_hisparse_resolve_residency_topk_speculative_union_graph(query_rows, hot
     torch.npu.synchronize()
     expected = (torch.arange(positions, dtype=torch.int32) % union).view(query_rows, topk) + block
     expected_swaps = torch.tensor(
-        [min(topk, max(0, union - row * topk)) for row in range(query_rows)], dtype=torch.int32
+        [min(plan_topk, max(0, union - row * plan_topk)) for row in range(query_rows)], dtype=torch.int32
     )
+    if boundary:
+        # Native compact plans can spill across logical query-row boundaries.
+        # Verify every live transfer, including the newly padded columns.
+        for plan in (sh.cpu(), sd.cpu()):
+            live = torch.cat([plan[row, :count] for row, count in enumerate(expected_swaps.tolist())])
+            torch.testing.assert_close(live, torch.arange(union, dtype=torch.int32) + block)
     cold_hits = positions - union
     torch.testing.assert_close(out.cpu(), expected)
     if attention is not None:
@@ -689,6 +797,10 @@ def test_hisparse_resolve_residency_topk_speculative_union_graph(query_rows, hot
         torch.testing.assert_close(lru.cpu(), expected_lru)
         assert stats_backing[0].item() == -73
         assert torch.all(stats_backing[3:].cpu() == -73)
+        if boundary and workspace.aligned_buffers:
+            for name in ("swap_host_physical_rows", "swap_device_physical_rows"):
+                assert torch.all(workspace.aligned_buffers[name][0].cpu() == -73)
+                assert torch.all(workspace.aligned_buffers[name][-1].cpu() == -73)
     finally:
         torch.npu.synchronize()
         if graph is not None:
