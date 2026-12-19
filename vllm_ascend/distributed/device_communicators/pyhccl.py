@@ -33,6 +33,18 @@ from vllm_ascend.distributed.device_communicators.pyhccl_wrapper import (
 )
 from vllm_ascend.utils import current_stream
 
+_FP8_BYTE_BROADCAST_DTYPES = frozenset(
+    dtype
+    for name in (
+        "float8_e4m3fn",
+        "float8_e5m2",
+        "float8_e4m3fnuz",
+        "float8_e5m2fnuz",
+        "float8_e8m0fnu",
+    )
+    if (dtype := getattr(torch, name, None)) is not None
+)
+
 
 class PyHcclCommunicator:
     def __init__(
@@ -181,10 +193,18 @@ class PyHcclCommunicator:
                 stream_id=stream.stream_id, device_index=stream.device_index, device_type=stream.device_type
             )
         buffer = buffer_type(tensor.data_ptr())
+        # Broadcast copies raw bytes without arithmetic reduction; map 1-byte FP8
+        # dtypes to hcclUint8 for broad CANN/chip compatibility without exposing
+        # FP8 to hcclDataTypeEnum.from_torch() / all_reduce().
+        hccl_dtype = (
+            hcclDataTypeEnum.hcclUint8
+            if tensor.dtype in _FP8_BYTE_BROADCAST_DTYPES
+            else hcclDataTypeEnum.from_torch(tensor.dtype)
+        )
         self.hccl.hcclBroadcast(
             buffer,
             tensor.numel(),
-            hcclDataTypeEnum.from_torch(tensor.dtype),
+            hccl_dtype,
             src,
             self.comm,
             aclrtStream_t(stream.npu_stream),
