@@ -868,6 +868,14 @@ class AscendConfig:
     # Runtime object constructed in init_ascend_config (not from additional_config dict).
     runtime_config: Any = None
     mc2_comm_alg: Literal["", "fullmesh", "hierarchy", "fullmesh_v2"] = ""
+    # Override the MoE communication method instead of the hardware-policy
+    # default. Mostly an escape hatch for topologies where plain MC2
+    # (MoeDistributeDispatch/Combine) is not verified, e.g. single-host
+    # multi-HCCS-ring EP layouts (#20051).
+    # - "auto": current behavior (hardware policy + per-forward thresholds).
+    # - "allgather": never select MC2/FUSED_MC2 from the capacity policies.
+    # - "mc2": force plain MC2 (debugging aid; skips the threshold check).
+    moe_comm_method: Literal["auto", "allgather", "mc2"] = "auto"
 
     # ---- A-family (envs fallback): default = envs module value, before-validator injects ----
     enable_fused_mc2: int = 0
@@ -1243,6 +1251,7 @@ class AscendConfig:
         self.enable_sp_by_pass = vc.model_config is not None and not vc.model_config.enforce_eager and enable_sp_by_pass
 
         self._validate_mc2_comm_alg(vc)
+        self._validate_moe_comm_method(vc)
         self._validate_megamoe_shared_expert_fusion(vc)
 
         # mega_moe_max_tokens range (0 = let the MegaMoe operator auto-compute)
@@ -1358,6 +1367,25 @@ class AscendConfig:
             raise ValueError(
                 "fused mc2 op cannot be used with hierarchy communication. "
                 "Please set additional_config.enable_fused_mc2 to 0."
+            )
+
+    def _validate_moe_comm_method(self, vllm_config: VllmConfig) -> None:
+        if self.moe_comm_method == "auto":
+            return
+        if not vllm_config.parallel_config.enable_expert_parallel:
+            raise ValueError(
+                "moe_comm_method is only meaningful with --enable-expert-parallel; "
+                "without EP the forward always uses ALLGATHER."
+            )
+        if self.moe_comm_method == "allgather" and self.enable_fused_mc2:
+            raise ValueError(
+                "moe_comm_method == 'allgather' conflicts with enable_fused_mc2. "
+                "Please set additional_config.enable_fused_mc2 to 0."
+            )
+        if self.moe_comm_method == "mc2" and self.mc2_comm_alg == "hierarchy":
+            logger.warning(
+                "moe_comm_method == 'mc2' with mc2_comm_alg == 'hierarchy' forces "
+                "need_expert_scale and per-step DP allreduce + padding; decode throughput will drop."
             )
 
     def _validate_megamoe_shared_expert_fusion(self, vllm_config: VllmConfig) -> None:
