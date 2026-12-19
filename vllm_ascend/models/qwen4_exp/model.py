@@ -15,10 +15,12 @@
 """Ascend wrappers for the upstream Qwen4Exp model implementation."""
 
 from collections.abc import Callable, Iterable
+from functools import lru_cache
 from itertools import islice
 from typing import TYPE_CHECKING
 
 import torch
+from transformers import Qwen3VLProcessor, Qwen3VLVideoProcessor
 from typing_extensions import Self
 from vllm.config import VllmConfig
 from vllm.distributed import get_pcp_group, get_pp_group, get_tp_group
@@ -37,19 +39,16 @@ from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_shard,
 )
 from vllm_ascend.models.qwen3_5_vl import (
+    AscendQwen2VLImageProcessor,
     AscendQwen3_5VLProcessor,
     _AscendProcessorMixin,
     _AscendVLPreprocessMixin,
 )
-from vllm_ascend.ops.triton.qwen4_exp.hc import (
-    grouped_gemma_rmsnorm,
-    hc_combine,
-    hc_combine_norm,
-    hc_gate_mix,
-    hc_silu,
-)
+from vllm_ascend.models.qwen4_exp.capabilities import use_qwen4_compatibility_backend
 
-from . import ple_embedding  # noqa: F401 - register the OOT host embedding before model construction
+from . import (
+    ple_embedding,  # noqa: F401 - register the OOT host embedding before model construction
+)
 from .hc_fused import AscendTextGatedResidual, prepare_model_textgr_weights
 from .ple import AscendPCPPLELayer, AscendPLELayer, patch_upstream_ple_short_conv
 from .ple_embedding import ExternalPLEWeightsMixin, shared_ple_config
@@ -61,11 +60,15 @@ if TYPE_CHECKING:
 # Keep the upstream model and weight loader authoritative. HyperConnection's
 # CUDA glue functions are module globals, so replace them before importing the
 # model classes that instantiate GatedResidual.
-upstream_hc.grouped_gemma_rmsnorm = grouped_gemma_rmsnorm
-upstream_hc.hc_combine = hc_combine
-upstream_hc.hc_combine_norm = hc_combine_norm
-upstream_hc.hc_gate_mix = hc_gate_mix
-upstream_hc.hc_silu = hc_silu
+if use_qwen4_compatibility_backend():
+    from . import ops as hc_ops
+else:
+    from vllm_ascend.ops.triton.qwen4_exp import hc as hc_ops
+upstream_hc.grouped_gemma_rmsnorm = hc_ops.grouped_gemma_rmsnorm
+upstream_hc.hc_combine = hc_ops.hc_combine
+upstream_hc.hc_combine_norm = hc_ops.hc_combine_norm
+upstream_hc.hc_gate_mix = hc_ops.hc_gate_mix
+upstream_hc.hc_silu = hc_ops.hc_silu
 upstream_hc.GatedResidual = AscendTextGatedResidual
 
 # PLE's depthwise F.conv1d otherwise lowers to ACLop Conv2D when torch-npu
@@ -118,6 +121,10 @@ upstream_model.GatedResidual = AscendTextGatedResidual
 def _build_ascend_ple(config, vllm_config: VllmConfig, **kwargs) -> Qwen4ExpPLELayer:
     # Choose the backend before PLE allocates its host table and registers
     # the layer in the static forward context.
+    if use_qwen4_compatibility_backend():
+        from vllm_ascend._310p.models.qwen4_exp.ple import Ascend310PPLELayer
+
+        return Ascend310PPLELayer(config, vllm_config=vllm_config, **kwargs)
     if vllm_config.parallel_config.prefill_context_parallel_size > 1:
         return AscendPCPPLELayer(config, vllm_config=vllm_config, **kwargs)
     if getattr(getattr(vllm_config, "cache_config", None), "use_replayssm", False):
@@ -150,6 +157,8 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         parallel = vllm_config.parallel_config
+        if use_qwen4_compatibility_backend() and upstream_model.is_hc_sequence_parallel_enabled(vllm_config):
+            raise ValueError("310P Qwen4 requires replicated HC residuals. Disable HC and MoE sequence parallelism.")
         use_pcp = parallel.prefill_context_parallel_size > 1
         head_parallel_group = None
         if use_pcp:
@@ -437,15 +446,37 @@ class AscendQwen4ExpForCausalLM(ExternalPLEWeightsMixin, upstream_model.Qwen4Exp
 
     @staticmethod
     def get_model_state_cls():
+        if use_qwen4_compatibility_backend():
+            from vllm_ascend._310p.models.qwen4_exp.model_state import AscendQwen4Exp310ModelState
+
+            return AscendQwen4Exp310ModelState
         from .model_state import AscendQwen4ExpModelState
 
         return AscendQwen4ExpModelState
 
 
+@lru_cache(maxsize=8)
+def _get_310p_vision_preprocessors(model: str, revision: str | None):
+    # Load the checkpoint's vision preprocessors explicitly. AutoProcessor
+    # otherwise selects the custom chat encoder, with its own tokenizer.
+    image_processor = AscendQwen2VLImageProcessor.from_pretrained(model, revision=revision)
+    video_processor = Qwen3VLVideoProcessor.from_pretrained(model, revision=revision)
+    return image_processor, video_processor
+
+
 class AscendQwen4ExpProcessingInfo(_AscendProcessorMixin, upstream_model.Qwen4ExpProcessingInfo):
     """Preserve Qwen4Exp config handling while emitting raw image payloads."""
 
-    pass
+    def get_hf_processor(self, **kwargs):
+        if not use_qwen4_compatibility_backend():
+            return super().get_hf_processor(**kwargs)
+        config = self.ctx.model_config
+        image_processor, video_processor = _get_310p_vision_preprocessors(config.model, config.revision)
+        return Qwen3VLProcessor(
+            image_processor=image_processor,
+            video_processor=video_processor,
+            tokenizer=self.ctx.tokenizer,
+        )
 
 
 @MULTIMODAL_REGISTRY.register_processor(
@@ -484,6 +515,10 @@ class AscendQwen4ExpForConditionalGeneration(
 
     @staticmethod
     def get_model_state_cls():
+        if use_qwen4_compatibility_backend():
+            from vllm_ascend._310p.models.qwen4_exp.model_state import AscendQwen4Exp310ModelState
+
+            return AscendQwen4Exp310ModelState
         from .model_state import AscendQwen4ExpModelState
 
         return AscendQwen4ExpModelState

@@ -119,3 +119,59 @@ def test_apply_rotary_pos_emb_310p_returns_fresh_contiguous_outputs(monkeypatch)
     assert q_fake.is_contiguous() and k_fake.is_contiguous()
     assert q_fake.data_ptr() != query.data_ptr()
     assert k_fake.data_ptr() != key.data_ptr()
+
+
+def test_draft_mrope_uses_live_positions_without_overwriting_target(monkeypatch):
+    emb = _build_mrope_embedding()
+    emb.head_size = 16
+    emb.rotary_dim = 12
+    emb.is_neox_style = True
+    target = torch.zeros(1, 2, 1, 12)
+    monkeypatch.setattr(rotary_310, "_mrope_cos_slice", target)
+    monkeypatch.setattr(rotary_310, "_mrope_sin_slice", target)
+    monkeypatch.setattr(AscendRotaryEmbedding310, "_is_drafting_update_enabled", True)
+    q, k = torch.randn(2, 32), torch.randn(2, 16)
+    for positions in (torch.tensor([1, 2]), torch.tensor([[3, 4], [5, 6], [7, 8]])):
+        query, key = emb.forward_oot(positions, q, k)
+        rows = emb.cos_sin_cache[positions]
+        if positions.ndim == 2:
+            rows = torch.cat([chunk[i % 3] for i, chunk in enumerate(rows.split(2, -1))], -1)
+        cos, sin = rows.chunk(2, -1)
+        for original, result in ((q, query), (k, key)):
+            heads = original.view(2, -1, 16)
+            a, b = heads[..., :12].chunk(2, -1)
+            expected = torch.cat(
+                (a * cos[:, None] - b * sin[:, None], b * cos[:, None] + a * sin[:, None], heads[..., 12:]), -1
+            )
+            torch.testing.assert_close(result, expected.reshape_as(original))
+    assert not target.any()
+
+
+def test_interleaved_draft_uses_partial_rotary_kernel(monkeypatch):
+    emb = _build_mrope_embedding()
+    emb.head_size = 256
+    emb.rotary_dim = 64
+    emb.is_neox_style = True
+    emb.mrope_section = [11, 11, 10]
+    emb.mrope_interleaved = True
+    emb.cos_sin_cache = torch.randn(8, 64)
+    monkeypatch.setattr(AscendRotaryEmbedding310, "_is_drafting_update_enabled", True)
+    monkeypatch.setattr(rotary_310, "_mrope_cos_slice", None)
+    monkeypatch.setattr(rotary_310, "_mrope_sin_slice", None)
+    positions = torch.tensor([[0, 1], [2, 3], [4, 5]])
+    q, k = torch.randn(2, 512), torch.randn(2, 256)
+
+    def check_kernel(q_rot, k_rot, cos, sin, mode):
+        assert mode == "half"
+        assert q_rot.shape == (1, 2, 2, 64)
+        assert k_rot.shape == (1, 2, 1, 64)
+        for offset, actual in ((0, cos), (32, sin)):
+            expected = torch.stack([emb.cos_sin_cache[positions[i % 3], offset + i] for i in range(32)], -1)
+            torch.testing.assert_close(actual[0, :, 0], expected.repeat(1, 2))
+        return q_rot + 1, k_rot + 1
+
+    monkeypatch.setattr(torch.ops.vllm, "npu_apply_rotary_pos_emb_310p", check_kernel, raising=False)
+    for original, result in zip((q, k), emb.forward_oot(positions, q, k), strict=True):
+        diff = (result - original).view(2, -1, 256)
+        torch.testing.assert_close(diff[..., :64], torch.ones_like(diff[..., :64]))
+        assert not diff[..., 64:].any()

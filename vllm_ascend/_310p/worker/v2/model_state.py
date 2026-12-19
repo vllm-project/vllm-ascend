@@ -76,7 +76,11 @@ class _Ascend310PModelStateMixin:
 
     def _refresh_capture_seq_lens(self, runtime_seq_lens: torch.Tensor) -> None:
         """Copy runtime lengths to buffers read by FULL graph replay."""
-        for capture_seq_lens in self._capture_seq_lens_by_ptr.values():
+        self._copy_capture_seq_lens(runtime_seq_lens, self._capture_seq_lens_by_ptr)
+
+    @staticmethod
+    def _copy_capture_seq_lens(runtime_seq_lens: torch.Tensor, targets: dict[int, torch.Tensor]) -> None:
+        for capture_seq_lens in targets.values():
             num_seq_lens = min(capture_seq_lens.numel(), runtime_seq_lens.numel())
             capture_seq_lens[:num_seq_lens].copy_(runtime_seq_lens[:num_seq_lens], non_blocking=True)
             if num_seq_lens < capture_seq_lens.numel():
@@ -127,7 +131,8 @@ class _Ascend310PModelStateMixin:
             input_batch.num_tokens_after_padding,
         )
         positions = self.rope_state.get_positions(input_batch.num_tokens_after_padding)
-        if self.model_config.uses_mrope:
+        # Qwen4 native replay consumes positions directly in the captured QSA graph.
+        if self.model_config.uses_mrope and not getattr(self, "uses_captured_rotary_inputs", False):
             prepare_mrope_cos_sin_slices_from_runner(self, positions)
         return {"positions": positions}
 

@@ -105,7 +105,25 @@ def test_qli_read64_refreshes_paired_pages_and_falls_back_for_strided_cache():
     assert adapter._prepare_qli_read_table(layer, main, compressed, {}) is None
 
 
+def test_rotary_wrapper_310p_applies_offsets_to_query_and_key(monkeypatch):
+    monkeypatch.setattr(input_adapter, "use_qwen4_compatibility_backend", lambda: True)
+    delegate = _RotaryDelegate()
+    delegate.cos_sin_cache[1, 2:] = 1
+    monkeypatch.setattr(delegate, "_match_cos_sin_cache_dtype", lambda x: delegate.cos_sin_cache.to(x), raising=False)
+    wrapper = input_adapter._Qwen4ExpPreparedRotaryEmbedding(delegate)
+    query = torch.tensor([[1, 2, 3, 4]], dtype=torch.float16)
+    key = query * 2
+
+    q, k = wrapper(torch.tensor([0]), query, key, offsets=torch.tensor([1]))
+
+    expected = torch.tensor([[-3, -4, 1, 2]], dtype=query.dtype)
+    torch.testing.assert_close(q, expected)
+    torch.testing.assert_close(k, expected * 2)
+    assert delegate.calls == 0
+
+
 def test_rotary_wrapper_consumes_prepared_rows_without_replacing_upstream_projection(monkeypatch):
+    monkeypatch.setattr(input_adapter, "use_qwen4_compatibility_backend", lambda: False)
     delegate = _RotaryDelegate()
     wrapper = input_adapter._Qwen4ExpPreparedRotaryEmbedding(delegate)
     positions = torch.arange(2)
@@ -123,6 +141,7 @@ def test_rotary_wrapper_consumes_prepared_rows_without_replacing_upstream_projec
 
 
 def test_rotary_wrapper_preserves_delegate_fallback(monkeypatch):
+    monkeypatch.setattr(input_adapter, "use_qwen4_compatibility_backend", lambda: False)
     delegate = _RotaryDelegate()
     wrapper = input_adapter._Qwen4ExpPreparedRotaryEmbedding(delegate)
     monkeypatch.setattr(wrapper, "_can_use_prepared", lambda *args: False)
@@ -405,6 +424,24 @@ def test_model_state_prepares_forward_mrope_positions():
         model_positions,
         2,
     )
+
+
+def test_native_decode_skips_redundant_rope_rows_and_resumes_after_invalidation():
+    positions = torch.arange(3).reshape(3, 1)
+
+    class _Base:
+        def prepare_inputs(self, input_batch, req_states):
+            return {"positions": positions}
+
+    state = _load_model_state_prepare_inputs(_Base)()
+    state.qsa_prepared_input_adapter = _PreparedPositionRecorder()
+    batch = SimpleNamespace(positions=positions[0], num_tokens_after_padding=1)
+    state._native_decode_cache = (("request", 0), 5, {})
+    assert state.prepare_inputs(batch, object())["positions"] is positions
+    assert state.qsa_prepared_input_adapter.call is None
+    state._native_decode_cache = None
+    state.prepare_inputs(batch, object())
+    assert state.qsa_prepared_input_adapter.call == (positions, 1)
 
 
 def test_model_state_falls_back_to_scheduler_positions():

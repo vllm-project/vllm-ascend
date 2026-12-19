@@ -48,6 +48,51 @@ def test_checkpoint_supports_both_index_names(checkpoint, index_name):
     assert torch.equal(out, data)
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.int8])
+def test_310p_ple_rejects_non_bf16_before_mmap_lookup(checkpoint, dtype):
+    from vllm_ascend._310p.models.qwen4_exp.ple_embedding import PLECheckpoint310
+
+    root, data = checkpoint
+    key = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_1.weight"
+    save_file({key: data[3:].to(dtype)}, str(root / "part-1.safetensors"))
+    with pytest.raises(ValueError, match="Unsupported BF16 PLE shard"):
+        PLECheckpoint310(root)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_native_decode_ple_shard_views(checkpoint, dtype):
+    root, data = checkpoint
+    from vllm_ascend._310p.models.qwen4_exp.ple_embedding import PLECheckpoint310
+
+    table = PLECheckpoint310(root)
+    for ids in ([4, 0, 3, 3, 2, -1, 5], [3, 0, 2, 1, 4]):
+        for start, end in ((0, 5), (1, 4), (0, 0), (3, 8)):
+            indices = torch.tensor([ids])
+            owned = (indices >= max(0, start)) & (indices < min(end, len(data)))
+            expected = torch.zeros((*indices.shape, table.width), dtype=dtype)
+            expected[owned] = data[indices[owned]].to(dtype)
+            torch.testing.assert_close(table.lookup_cpu(indices, start, end, dtype), expected, rtol=0, atol=0)
+    assert len(table._native_views) == 2
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("rows_count", [2, 224, 225])
+def test_native_decode_ple_batched_shard_views(checkpoint, dtype, rows_count):
+    root, data = checkpoint
+    from vllm_ascend._310p.models.qwen4_exp.ple_embedding import PLECheckpoint310
+
+    table = PLECheckpoint310(root)
+    source = torch.tensor([[4, 0, 3, 3, 2, -1, 5], [3, 0, 2, 1, 4, 5, -1]], dtype=torch.int32)
+    ids = source.repeat((rows_count + 1) // 2, 1)[:rows_count, ::2]
+    for start, end in ((0, 5), (1, 4), (0, 0), (3, 8)):
+        owned = (ids >= start) & (ids < end) & (ids >= 0) & (ids < len(data))
+        rows = torch.zeros((*ids.shape, table.width), dtype=dtype)
+        rows[owned] = data[ids[owned]].to(dtype)
+        actual = table.lookup_cpu(ids, start, end, dtype)
+        torch.testing.assert_close(actual, rows, rtol=0, atol=0)
+    assert len(table._native_views) == 2
+
+
 def test_checkpoint_inference_and_padded_bm_publication(checkpoint, monkeypatch):
     root, data = checkpoint
     from vllm_ascend.models.deepseek_v41.engram.shared_pool import has_ple_checkpoint

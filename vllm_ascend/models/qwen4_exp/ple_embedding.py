@@ -27,8 +27,8 @@ from vllm_ascend.models.deepseek_v41.engram.npu import (
 from vllm_ascend.models.deepseek_v41.engram.shared_pool import ple_checkpoint_index
 from vllm_ascend.models.deepseek_v41.engram.shared_rdma import _reader_operation
 from vllm_ascend.models.host_offload import register_host_offload_owner
+from vllm_ascend.models.qwen4_exp.capabilities import use_qwen4_compatibility_backend
 from vllm_ascend.models.qwen4_exp.ple_quant import AscendPLEQuantizedEmbeddingMethod
-from vllm_ascend.ops.triton.qwen4_exp import ple_lookup, ple_lookup_quantized
 
 GIB = 1 << 30
 
@@ -214,7 +214,6 @@ def _fetch_ple_rows(reader, ids, output, vocab_start, vocab_end):
     reader._last_use.record(torch.npu.current_stream())
 
 
-@Qwen4ExpPLEPinnedHostEmbedding.register_oot
 class AscendPLEHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
     supports_prefetch = False
 
@@ -473,6 +472,8 @@ class AscendPLEHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
             raise ValueError("PLE prefetch output must match the input shape, lookup dtype, and input device")
         if self._quantized:
             assert self._host_table is not None
+            from vllm_ascend.ops.triton.qwen4_exp import ple_lookup_quantized
+
             ple_lookup_quantized.lookup_quantized(
                 self._host_table.ptrs,
                 self.weight_scale,
@@ -495,6 +496,8 @@ class AscendPLEHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
                 ptrs = self._shared_ptrs
                 end = min(self.shard_indices.org_vocab_end_index, self._shared_checkpoint.rows)
                 chunk = self._shared_checkpoint.rows_per_mapping
+            from vllm_ascend.ops.triton.qwen4_exp import ple_lookup
+
             ple_lookup.lookup(
                 ptrs,
                 input_ids,
@@ -505,3 +508,7 @@ class AscendPLEHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
                 global_rows=shared is not None,
             )
         return output
+
+
+if not use_qwen4_compatibility_backend():
+    Qwen4ExpPLEPinnedHostEmbedding.register_oot(AscendPLEHostEmbedding)

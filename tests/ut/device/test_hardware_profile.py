@@ -106,6 +106,7 @@ _EXPECTED_CAPABILITIES = {
             HardwareCapability.IRQ_CPU_RESERVATION,
             HardwareCapability.LORA_CUSTOM_OPS,
             HardwareCapability.NPU_TOP_K_TOP_P,
+            HardwareCapability.QWEN4EXP_COMPATIBILITY,
             HardwareCapability.RC_DEVICE_DISCOVERY,
             HardwareCapability.RUNTIME_CUSTOM_OPS,
         }
