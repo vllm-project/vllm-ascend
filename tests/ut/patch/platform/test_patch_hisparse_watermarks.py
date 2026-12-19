@@ -271,7 +271,7 @@ def test_pages_stay_pinned_while_the_pool_has_room(coordinator: Any) -> None:
     installed = coordinator()
     engine = installed.cls(_config())
     _host_readable_request(engine, "r", 8001)
-    engine.gpu_pool.free = 775
+    engine.gpu_pool.free = 258
     engine.update_residency("r")
     assert engine.states["r"].pinned_clean == set(range(8001))
     assert engine.released == {}
@@ -288,15 +288,15 @@ def test_pages_are_released_tail_first_below_the_line(coordinator: Any) -> None:
     installed = coordinator()
     engine = installed.cls(_config())
     _host_readable_request(engine, "r", 8001)
-    engine.gpu_pool.free = 500
+    engine.gpu_pool.free = 100
     engine.update_residency("r")
     released = engine.released["r"]
-    # 275 blocks bring the pool back to the 775-block line.
-    assert len(released) == 275
+    # 158 blocks bring the pool back to the 258-block line.
+    assert len(released) == 158
     assert released == sorted(released, reverse=True)
     assert released[0] == 8001 - ACTIVE_TAIL_PAGES - 1
-    assert min(released) == 8001 - ACTIVE_TAIL_PAGES - 275
-    assert engine.states["r"].pinned_clean == set(range(8001 - ACTIVE_TAIL_PAGES - 275)) | {7999, 8000}
+    assert min(released) == 8001 - ACTIVE_TAIL_PAGES - 158
+    assert engine.states["r"].pinned_clean == set(range(8001 - ACTIVE_TAIL_PAGES - 158)) | {7999, 8000}
 
 
 def test_pin_watermark_zero_restores_core_policy(coordinator: Any, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -370,7 +370,7 @@ def test_completed_restores_are_released_below_the_pin_line(coordinator: Any) ->
     engine = installed.cls(_config())
     _host_readable_request(engine, "r", 8001)
     state = engine.states["r"]
-    engine.gpu_pool.free = 700
+    engine.gpu_pool.free = 100
     state.pinned_clean.discard(5)
     state.pending_pages[5] = None
     engine.pending_spills["0"] = _write("r", 5, "0", True, state)

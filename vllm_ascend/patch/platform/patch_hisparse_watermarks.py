@@ -10,8 +10,9 @@ the row-fetch decode graph.
 
 ``VLLM_ASCEND_HISPARSE_TRANSITION_WATERMARK`` (default 0.03) sets the
 transition watermark to that share of the pool, never below the hot-region
-cost of one request. ``VLLM_ASCEND_HISPARSE_PIN_WATERMARK`` (default 0.03)
-keeps the pages of a Host-readable request pinned while the pool holds that
+cost of one request. ``VLLM_ASCEND_HISPARSE_PIN_WATERMARK`` (default 0.01,
+below the transition watermark so that a completed import leaves the pool
+above it) keeps the pages of a Host-readable request pinned while the pool holds that
 many free blocks. Below the line the request releases pages tail first until
 the pool reaches it again. The same line applies when a restore completes:
 while the pool has room, pages that arrived from Host stay pinned instead of

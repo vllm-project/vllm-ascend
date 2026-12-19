@@ -181,7 +181,8 @@ import vllm_ascend.patch.platform.patch_example_connector  # noqa
 #       (default 0.03) of the pool, still never below the hot-region cost of one
 #       request. `update_residency` and `_unpin_clean_pages` are installed as
 #       Core's versions with the pin watermark: while the pool holds
-#       `VLLM_ASCEND_HISPARSE_PIN_WATERMARK` (default 0.03) of its blocks free,
+#       `VLLM_ASCEND_HISPARSE_PIN_WATERMARK` (default 0.01, below the transition
+#       watermark) of its blocks free,
 #       a Host-readable request keeps its pages pinned; below that line it
 #       releases pages tail first until the pool reaches it. `_complete_host_writes`
 #       is Core's version with the same line: pages that arrived through a
