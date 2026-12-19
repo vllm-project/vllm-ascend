@@ -315,7 +315,8 @@ Single-node deployment runs both Prefill and Decode on the same node. It is suit
     export HCCL_OP_EXPANSION_MODE="AIV"
 
     # Ensure the model path matches the directory recorded during download
-    vllm serve /mnt/share/h00602822/Qwen3.5-397B-A17B-w4a8c8-mtp-quarot-1209-r223 \
+    MODEL_PATH="<LOCAL_MODEL_PATH>"
+    vllm serve "${MODEL_PATH}" \
       --host 0.0.0.0 \
       --port 8000 \
       --data-parallel-size 1 \
