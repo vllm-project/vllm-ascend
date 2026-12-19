@@ -1233,6 +1233,22 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             np.not_equal(ids[window], 0, out=mask[window])
             masks[group] = cast(Sequence[bool], mask)
 
+    def _mask_unbacked_draft_pages(
+        self, request: ReqMeta, masks: tuple[list[bool], ...] | None
+    ) -> tuple[list[bool] | None, ...] | None:
+        # Reachability is based on the hit or save boundary. The current chunk
+        # may already have moved the draft window beyond some of those pages.
+        if not self._draft_window_groups:
+            return masks
+        result: list[list[bool] | None] = list(masks) if masks is not None else [None] * self.num_kv_cache_groups
+        for group in self._draft_window_groups:
+            ids = request.block_ids_by_group[group]
+            mask = result[group]
+            result[group] = (
+                [block > 0 for block in ids] if mask is None else [keep and block > 0 for keep, block in zip(mask, ids)]
+            )
+        return tuple(result)
+
     def _compute_reachable_store_masks(
         self,
         request: ReqMeta,
@@ -1245,7 +1261,8 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         if getattr(self, "block_key_hybrid", False) and request.can_save and request.save_end_token > 0:
             if self.cache_coordinator is None or request.save_end_token % self.cache_transfer_granularity:
                 raise ValueError("Block-key hybrid saves require a coordinator-aligned full-block boundary")
-            return self.token_database.store_mask(request.save_end_token, request.num_prompt_tokens)
+            masks = self.token_database.store_mask(request.save_end_token, request.num_prompt_tokens)
+            return self._mask_unbacked_draft_pages(request, masks)
         masks = None
         if (
             self.cache_coordinator is not None
@@ -1258,6 +1275,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                 raise RuntimeError(
                     f"Invalid pool store mask for request {request.req_id} at {request.save_end_token} tokens"
                 ) from exc
+        masks = self._mask_unbacked_draft_pages(request, masks)
         align_groups = getattr(self, "group_uses_align_state", [])
         windows = (
             self._get_continuation_window_pages(request, request.target_token_len)
@@ -1549,7 +1567,8 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         if getattr(self, "block_key_hybrid", False):
             if self.cache_coordinator is None:
                 raise ValueError("Block-key hybrid loads require a reachability coordinator")
-            return self.token_database.load_mask(request.block_hashes, cached_tokens)
+            masks = self.token_database.load_mask(request.block_hashes, cached_tokens)
+            return self._mask_unbacked_draft_pages(request, masks)
         if self.cache_coordinator is None:
             masks = None
         else:
@@ -1559,6 +1578,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                 raise RuntimeError(
                     f"Invalid pool load mask for request {request.req_id} at {cached_tokens} tokens"
                 ) from exc
+        masks = self._mask_unbacked_draft_pages(request, masks)
         if not self.layerwise_offload or request.load_spec is None or not request.load_spec.layerwise_previous_step:
             return masks
         windows = self._get_continuation_window_pages(request, cached_tokens)
