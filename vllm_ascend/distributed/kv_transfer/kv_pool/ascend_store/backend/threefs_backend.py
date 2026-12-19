@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-"""Experimental whole-block 3FS vnext backend. See examples/threefs."""
+"""Experimental whole-block 3FS vnext backend using the optional csrc/threefs bridge."""
 
 import ctypes as c
 import hashlib
