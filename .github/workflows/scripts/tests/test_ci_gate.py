@@ -319,6 +319,33 @@ class TestCodeowners:
         assert code == 1
         assert "CODEOWNERS approval gate failed" in reasons_in(text)[0]
 
+    def test_coverage_only_failure_is_not_reported_as_missing_approval(self, monkeypatch, tmp_path):
+        # Coverage failed and the approvals step never ran (skipped): the
+        # reason must name the coverage health check, not an approval
+        # (issue #26903).
+        env = base_env(
+            CODEOWNERS_COVERAGE_OUTCOME="failure",
+            CODEOWNERS_APPROVALS_OUTCOME="skipped",
+        )
+        code, text = run_gate(monkeypatch, tmp_path, env)
+        assert code == 1
+        reasons = reasons_in(text)
+        assert len(reasons) == 1
+        assert "CODEOWNERS coverage health check failed" in reasons[0]
+        assert "approval" not in reasons[0]
+
+    def test_both_codeowners_legs_failing_report_both_reasons(self, monkeypatch, tmp_path):
+        env = base_env(
+            CODEOWNERS_COVERAGE_OUTCOME="failure",
+            CODEOWNERS_APPROVALS_OUTCOME="failure",
+        )
+        code, text = run_gate(monkeypatch, tmp_path, env)
+        assert code == 1
+        reasons = reasons_in(text)
+        assert len(reasons) == 2
+        assert "CODEOWNERS coverage health check failed" in reasons[0]
+        assert "CODEOWNERS approval gate failed" in reasons[1]
+
     def test_skipped_codeowners_steps_are_not_failures(self, monkeypatch, tmp_path):
         """Lint-failed runs skip the CODEOWNERS steps; no cascade reason."""
         env = base_env(

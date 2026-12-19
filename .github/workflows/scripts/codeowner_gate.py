@@ -37,8 +37,8 @@ Two subcommands used by the CODEOWNERS gate steps of the ``ci-gate`` job in
     - a non-comment entry matches no tracked file (stale entry: deleted file,
       removed directory, glob with zero hits). Files deleted or renamed away
       by the PR itself (``--pr`` / ``--deleted-json``) count as gone, and
-      files it adds count as present; when the PR edits CODEOWNERS, its own
-      version of the file is what is judged. So a PR that removes a file is
+      files it adds count as present; the PR head's own CODEOWNERS is what
+      is judged. So a PR that removes a file is
       asked to remove its CODEOWNERS entry in the same PR, and a PR that
       does both is not flagged for an entry it already cleaned up;
     - an active entry has no owners (GitHub ignores it silently).
@@ -287,19 +287,30 @@ def fetch_codeowners_at(ref: str) -> str:
 
 
 def coverage_rules_for_pr(pr_number: int, base_rules: list[Rule]) -> list[Rule]:
-    """Rules the coverage check judges: the PR's CODEOWNERS when the PR
-    edits it, else the base rules.
+    """Rules the coverage check judges: the PR head's CODEOWNERS.
 
-    A PR that deletes a file and removes its CODEOWNERS entry in the same
-    PR has already fixed the staleness; judging it against the base rules
-    would still report the removed entry as stale. The approval gate keeps
-    parsing the base CODEOWNERS on purpose - approvals authorize against
-    what is live on the base branch, not against the PR's proposal.
+    Coverage judges the PR's resulting tree, and the head CODEOWNERS is
+    exactly the resulting CODEOWNERS, so it is fetched unconditionally.
+    Deciding from the PR file list whether the PR edits CODEOWNERS is
+    unsafe: GitHub computes that list lazily, and a stale list missing
+    ``.github/CODEOWNERS`` made the gate judge the base rules and flag
+    an entry the PR had already removed as stale (issue #26903). When
+    the PR does not touch CODEOWNERS the head content equals the base
+    content, so behavior is unchanged; the base rules are only a
+    fallback for a failed fetch. The approval gate keeps parsing the
+    base CODEOWNERS on purpose - approvals authorize against what is
+    live on the base branch, not against the PR's proposal.
     """
-    if CODEOWNERS_PATH not in get_pr_files(pr_number):
+    try:
+        pr_data = gh_api("repos/{owner}/{repo}/pulls/{pr}", pr=pr_number)
+        return parse_codeowners(fetch_codeowners_at(pr_data["head"]["sha"]))
+    except (OSError, KeyError, ValueError) as error:
+        print(
+            f"::warning::could not fetch the PR head CODEOWNERS ({error}); "
+            "judging coverage against the base branch CODEOWNERS instead",
+            file=sys.stderr,
+        )
         return base_rules
-    pr_data = gh_api("repos/{owner}/{repo}/pulls/{pr}", pr=pr_number)
-    return parse_codeowners(fetch_codeowners_at(pr_data["head"]["sha"]))
 
 
 def get_pr_reviews(pr_number: int) -> dict[str, str]:
@@ -672,9 +683,9 @@ def main() -> int:
             deleted = load_files_from_file(args.deleted_json)
         elif args.pr:
             deleted, added = get_pr_deleted_files(args.pr)
-            # Judge the PR's own CODEOWNERS when it edits the file, so a PR
-            # that deletes a file and removes its entry is not flagged for
-            # the entry it just cleaned up.
+            # Judge the PR head's CODEOWNERS, so a PR that deletes a file
+            # and removes its entry is not flagged for the entry it just
+            # cleaned up.
             rules = coverage_rules_for_pr(args.pr, rules)
         else:
             deleted = []

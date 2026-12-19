@@ -153,36 +153,39 @@ class TestCoverage:
         errors, _ = gate.check_coverage(rules, ["some_dir/old.py"], added=["some_dir/new.py"])
         assert errors == []
 
-    def test_coverage_rules_for_pr_uses_pr_codeowners_when_edited(self, monkeypatch):
+    def test_coverage_rules_for_pr_always_uses_head_codeowners(self, monkeypatch):
         # A PR that deletes a file AND removes its CODEOWNERS entry has
-        # already fixed the staleness: the gate must judge the PR's
+        # already fixed the staleness: the gate must judge the PR head's
         # CODEOWNERS, not the base one that still contains the entry.
+        # The head rules are fetched unconditionally - never gated on the
+        # PR file list, which GitHub may serve stale without
+        # .github/CODEOWNERS in it (issue #26903).
         base_rules = gate.parse_codeowners("/gone.py @alice\n")
 
         def fake_gh_api(endpoint, **params):
-            if endpoint.endswith("/files"):
-                return [{"filename": ".github/CODEOWNERS", "status": "modified"}]
+            assert not endpoint.endswith("/files"), "must not consult the PR file list"
             if endpoint.endswith("/contents/.github/CODEOWNERS"):
+                assert params == {"ref": "headsha"}
                 return {"content": base64.b64encode(b"/kept.py @bob\n").decode()}
             assert endpoint.endswith("/pulls/{pr}")
             return {"head": {"sha": "headsha"}}
 
         monkeypatch.setattr(gate, "gh_api", fake_gh_api)
         rules = gate.coverage_rules_for_pr(1, base_rules)
-        # The PR's rules replaced the base ones: the /gone.py entry is gone,
+        # The head rules replaced the base ones: the /gone.py entry is gone,
         # and the surviving /kept.py entry still matches its file.
         errors, _ = gate.check_coverage(rules, ["gone.py", "kept.py"], deleted=["gone.py"])
         assert errors == []
 
-    def test_coverage_rules_for_pr_keeps_base_rules_when_not_edited(self, monkeypatch):
+    def test_coverage_rules_for_pr_falls_back_to_base_on_fetch_failure(self, monkeypatch, capsys):
         base_rules = gate.parse_codeowners("/kept.py @alice\n")
 
         def fake_gh_api(endpoint, **params):
-            assert endpoint.endswith("/files")
-            return [{"filename": "vllm_ascend/a.py", "status": "modified"}]
+            raise OSError("contents API unavailable")
 
         monkeypatch.setattr(gate, "gh_api", fake_gh_api)
         assert gate.coverage_rules_for_pr(1, base_rules) is base_rules
+        assert "base branch CODEOWNERS" in capsys.readouterr().err
 
     def test_todo_entry_not_stale_checked(self):
         # TODO entries are inactive; they must not trigger stale errors.
