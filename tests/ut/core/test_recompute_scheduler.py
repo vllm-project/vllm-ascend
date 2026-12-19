@@ -4,10 +4,12 @@
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call, patch
 
+import numpy as np
 import pytest
 from vllm.v1.core.sched.request_queue import SchedulingPolicy
 from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.engine import EngineCoreOutput, EngineCoreOutputs
+from vllm.v1.engine import EngineCoreOutput, EngineCoreOutputs, FinishReason
+from vllm.v1.outputs import LogprobsLists
 from vllm.v1.request import RequestStatus
 
 from tests.ut.core.test_dyntra_lb_scheduler import create_dyntra_lb_scheduler, make_dyntra_test_config
@@ -45,6 +47,7 @@ def _make_preempt_scheduler(*, connector=None):
     scheduler.kv_cache_manager = MagicMock()
     scheduler.kv_cache_manager.get_block_ids.return_value = ([3, 4],)
     scheduler._recomputed_reqs = []
+    scheduler._aborted_reqs = []
     return scheduler
 
 
@@ -257,30 +260,30 @@ def test_preempt_without_computed_kv_still_uses_recompute_fallback():
     scheduler.finish_requests.assert_called_once()
 
 
-def test_recomputed_output_precedes_regular_output():
-    scheduler = RecomputeScheduler.__new__(RecomputeScheduler)
-    scheduler_output = SimpleNamespace(recomputed_reqs=[RecomputeReqInfo("recomputed-request", 0)])
-    regular_output = EngineCoreOutput(
-        request_id="regular-request",
-        new_token_ids=[1],
-    )
-    upstream_outputs = {0: EngineCoreOutputs(outputs=[regular_output])}
+@pytest.mark.parametrize("tp, reason, stop", [(1, FinishReason.STOP, "recomputed"), (2, FinishReason.ABORT, None)])
+def test_preemption_output_precedes_regular_output(_finegrained_tp_config, tp, reason, stop):
+    scheduler = _make_schedule_test_scheduler()
+    _finegrained_tp_config.oproj_tensor_parallel_size = tp
+    request = create_request(request_id=1)
+    request.client_index = 2
+    scheduler.add_request(request)
+    scheduler.update_from_output(scheduler.schedule(), create_model_runner_output([request]))
+    with patch.object(scheduler.kv_cache_manager, "allocate_slots", return_value=None):
+        batch = scheduler.schedule()
 
-    with patch.object(
-        Scheduler,
-        "update_from_output",
-        return_value=upstream_outputs,
-    ):
-        outputs = scheduler.update_from_output(
-            scheduler_output,
-            MagicMock(),
-        )
+    regular = EngineCoreOutput(request_id="regular", new_token_ids=[1])
+    client = EngineCoreOutputs(outputs=[regular])
+    if not vllm_version_is("0.35.0"):
+        client.packed_logprobs = LogprobsLists(np.array([[1]]), np.array([[-0.5]]), np.array([1]), [0])
+    with patch.object(Scheduler, "update_from_output", return_value={2: client}):
+        outputs = scheduler.update_from_output(batch, create_model_runner_output([]))
 
-    assert [output.request_id for output in outputs[0].outputs] == [
-        "recomputed-request",
-        "regular-request",
-    ]
-    assert outputs[0].outputs[0].stop_reason == "recomputed"
+    terminal, token = outputs[2].outputs
+    assert (terminal.request_id, terminal.finish_reason, terminal.stop_reason) == (request.request_id, reason, stop)
+    assert terminal.new_token_ids == [] and token is regular
+    if not vllm_version_is("0.35.0"):
+        assert client.packed_logprobs is not None
+        assert client.packed_logprobs.slice_request(1).logprob_token_ids.tolist() == [[1]]
 
 
 def test_recompute_scheduler_variants_keep_offload_preemption():
