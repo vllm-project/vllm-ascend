@@ -88,8 +88,6 @@ variants:
     extra_env: {HCCL_OP_EXPANSION_MODE: AIV}
     install:
       pip: false
-      docker:
-        command: docker pull quay.io/ascend/vllm-ascend:nightly-releases-v0.35.0rc-a3-openeuler
     hardware_overrides:
       ascend_910c:
         docker_image: quay.io/ascend/vllm-ascend:nightly-releases-v0.35.0rc-a3-openeuler
