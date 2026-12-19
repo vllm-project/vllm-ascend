@@ -43,6 +43,12 @@ def _patch_dp_engine_core_proc(vllm_config, dp_rank: int):
 def _run_engine_core_patch_func(*args, dp_rank: int = 0, local_dp_rank: int = 0, **kwargs):
     vllm_config = kwargs.get("vllm_config")
     init_ascend_config(vllm_config)
+    # Align hybrid Mamba blocks for AscendStore without HBM prefix caching.
+    from vllm_ascend.patch.platform.patch_mamba_config import (
+        align_mamba_blocks_for_kv_store,
+    )
+
+    align_mamba_blocks_for_kv_store(vllm_config)
 
     if getattr(getattr(vllm_config, "parallel_config", None), "enable_fault_tolerance", False):
         from vllm_ascend.patch.platform.patch_engine_core_sentinel import AscendEngineCoreSentinel

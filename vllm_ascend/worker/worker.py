@@ -273,6 +273,12 @@ class NPUWorker(GPUWorker):
         register_ascend_customop(vllm_config)
         # init ascend config and soc version
         ascend_config = init_ascend_config(vllm_config)
+        # Align hybrid Mamba blocks for AscendStore without HBM prefix caching.
+        from vllm_ascend.patch.platform.patch_mamba_config import (
+            align_mamba_blocks_for_kv_store,
+        )
+
+        align_mamba_blocks_for_kv_store(vllm_config)
         from vllm_ascend.logger import configure_ascend_file_logging
 
         configure_ascend_file_logging(ascend_config.ascend_log_path)
