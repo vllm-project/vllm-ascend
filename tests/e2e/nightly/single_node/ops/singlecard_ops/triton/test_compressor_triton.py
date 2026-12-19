@@ -357,3 +357,166 @@ def test_empty_projected_and_ring_writes(empty):
     assert actual.data_ptr() == out.data_ptr()
     torch.testing.assert_close(out.cpu(), torch.zeros(tokens, 128, dtype=torch.bfloat16), rtol=0, atol=0)
     torch.testing.assert_close(ring.cpu(), torch.ones(2, STATE_RING_ROWS, 256), rtol=0, atol=0)
+
+
+def _make_padded_ring(
+    state: torch.Tensor,
+    pad_elems: int = 4160,
+    sentinel: float = -123.5,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Allocate a 3D ring view with dense rows and inter-block padding filled with sentinel."""
+    blocks, rows, width = state.shape
+    block_stride = rows * width + pad_elems
+    backing = torch.full((blocks * block_stride,), sentinel, dtype=state.dtype, device="npu")
+    view = torch.as_strided(backing, (blocks, rows, width), (block_stride, width, 1))
+    view.copy_(state.to("npu"))
+    return backing, view
+
+
+def _assert_padding_untouched(
+    backing: torch.Tensor,
+    shape: tuple[int, int, int],
+    pad_elems: int = 4160,
+    sentinel: float = -123.5,
+) -> None:
+    blocks, rows, width = shape
+    gaps = backing.cpu().view(blocks, rows * width + pad_elems)[:, rows * width :]
+    expected = torch.full_like(gaps, sentinel)
+    torch.testing.assert_close(gaps, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("ratio", [2, 9])
+@torch.inference_mode()
+def test_compressor_padded_ring_stride_matches_torch(ratio):
+    generator = torch.Generator().manual_seed(2048)
+    hidden, width, length = 5120, 512, max(129, 2 * ratio + 5)
+    lengths = [length, ratio + 3, 5, 1]
+    used = torch.tensor([length, ratio + 1, 0, 1], dtype=torch.int32)
+    starts = torch.tensor([0, 1, min(ratio - 1, STATE_RING_ROWS - 1), 2 * ratio + 1], dtype=torch.int32)
+    blocks = torch.tensor([3, 0, 4, 1], dtype=torch.int32)
+    x = torch.randn((sum(lengths), hidden), generator=generator).bfloat16()
+    wkv = (torch.randn(width, hidden, generator=generator) / hidden**0.5).bfloat16()
+    wgate = (torch.randn(width, hidden, generator=generator) / hidden**0.5).bfloat16()
+    norm = torch.randn(width, generator=generator).bfloat16()
+    state = torch.randn(6, STATE_RING_ROWS, 2 * width, generator=generator)
+    expected_state = state.clone()
+    cumulative = torch.tensor([0] + lengths, dtype=torch.int32).cumsum(0).int()
+    expected = compressor_ref(x, wkv, wgate, expected_state, ratio, norm, blocks, cumulative, used, starts)
+    backing, actual_state = _make_padded_ring(state)
+    actual = compressor(
+        x.npu(),
+        wkv.npu(),
+        wgate.npu(),
+        actual_state,
+        ratio,
+        norm.npu(),
+        state_block_table=blocks.npu(),
+        cu_seqlens=cumulative.tolist(),
+        seqused=used.tolist(),
+        start_pos=starts.tolist(),
+    )
+    torch.testing.assert_close(actual.cpu(), expected, rtol=2**-6, atol=2**-6)
+    torch.testing.assert_close(actual_state.cpu(), expected_state, rtol=2**-10, atol=2**-16)
+    _assert_padding_untouched(backing, state.shape)
+
+
+@pytest.mark.parametrize("use_pcp,use_graph", [(False, False), (False, True), (True, True)])
+@torch.inference_mode()
+def test_projected_compressor_padded_ring_stride(use_pcp, use_graph):
+    generator = torch.Generator().manual_seed(3072)
+    width, requests, capacity = 512, 4, 65
+    tokens = requests * capacity
+    lengths = [65, 33, 2, 1]
+    starts = [1, 31, 0, 64]
+    metadata = torch.zeros(5, requests, dtype=torch.int32)
+    metadata[0] = torch.tensor(starts)
+    metadata[1] = torch.tensor(lengths)
+    metadata[3] = torch.arange(requests) * capacity
+    metadata[4] = torch.tensor([2, 1, 3, 4], dtype=torch.int32)
+    state = torch.randn(requests + 2, STATE_RING_ROWS, 2 * width, generator=generator)
+    backing, ring = _make_padded_ring(state)
+    previous = torch.randn(requests, 2 * width, generator=generator) if use_pcp else None
+    previous_indices = torch.tensor([0, -1, 2, 3], dtype=torch.int64) if use_pcp else None
+    kv = torch.randn(tokens, width, generator=generator)
+    scores = torch.randn(tokens, width, generator=generator)
+    expected, expected_state = _projected_reference(kv, scores, state, metadata, previous, previous_indices)
+    dev_kv, dev_scores, dev_meta = kv.npu(), scores.npu(), metadata.npu()
+    dev_prev = previous.npu() if previous is not None else None
+    dev_prev_idx = previous_indices.npu() if previous_indices is not None else None
+    out = torch.full((tokens, width), 17, dtype=torch.bfloat16, device="npu")
+
+    def run():
+        return compressor_from_projected(
+            dev_kv,
+            dev_scores,
+            ring,
+            dev_meta,
+            out,
+            max_query_len=capacity,
+            num_cores=8,
+            prev_rows=dev_prev,
+            prev_row_indices=dev_prev_idx,
+        )
+
+    if use_graph:
+        run()
+        torch.npu.synchronize()
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            run()
+        ring.copy_(state.to("npu"))
+        out.fill_(17)
+        graph.replay()
+    else:
+        assert run().data_ptr() == out.data_ptr()
+
+    torch.testing.assert_close(out.cpu(), expected, rtol=2**-6, atol=2**-6)
+    torch.testing.assert_close(ring.cpu(), state if use_pcp else expected_state, rtol=0, atol=0)
+    _assert_padding_untouched(backing, state.shape)
+
+
+@pytest.mark.parametrize("use_graph", [False, True])
+@torch.inference_mode()
+def test_pcp_ring_writes_padded_ring_stride(use_graph):
+    generator = torch.Generator().manual_seed(4096)
+    width, requests, tail = 512, 4, STATE_RING_ROWS
+    count = requests * tail + 3
+    rows = torch.randn(count, 2 * width, generator=generator)
+    state = torch.randn(requests + 2, STATE_RING_ROWS, 2 * width, generator=generator)
+    metadata = torch.zeros(5, requests + 2, dtype=torch.int32)
+    metadata[0] = torch.arange(requests + 2) * 19 + 101
+    metadata[1] = 65
+    metadata[4, :requests] = torch.arange(requests, 0, -1)
+    metadata[1, requests] = 0
+    metadata[4, requests:] = torch.tensor([0, state.shape[0]])
+    owners = torch.cat((torch.arange(requests).repeat_interleave(tail), torch.tensor([-1, requests, requests + 1])))
+    offsets = torch.cat((torch.arange(65 - tail, 65).repeat(requests), torch.zeros(3, dtype=torch.int64)))
+    source = torch.cat(
+        (torch.randperm(count, generator=generator)[: requests * tail], torch.zeros(3, dtype=torch.int64))
+    )
+    expected = state.clone()
+    for row, request, offset in zip(source.tolist(), owners.tolist(), offsets.tolist()):
+        if 0 <= request < metadata.shape[1]:
+            start, used, _, _, block = metadata[:, request].tolist()
+            if used > 0 and 0 < block < state.shape[0]:
+                expected[block, (start + offset) % STATE_RING_ROWS] = rows[row]
+    backing, ring = _make_padded_ring(state)
+    dev_rows, dev_meta = rows.npu(), metadata.npu()
+    dev_src, dev_own, dev_off = source.npu(), owners.npu(), offsets.npu()
+
+    def run():
+        write_pcp_ring_rows(dev_rows, ring, dev_meta, dev_src, dev_own, dev_off)
+
+    if use_graph:
+        run()
+        torch.npu.synchronize()
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            run()
+        ring.copy_(state.to("npu"))
+        graph.replay()
+    else:
+        run()
+
+    torch.testing.assert_close(ring.cpu(), expected, rtol=0, atol=0)
+    _assert_padding_untouched(backing, state.shape)
