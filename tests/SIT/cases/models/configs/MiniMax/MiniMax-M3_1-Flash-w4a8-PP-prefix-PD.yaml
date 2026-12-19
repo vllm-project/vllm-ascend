@@ -1,3 +1,6 @@
+# MiniMax-M3.1-Flash W4A8 128k PP PD separation (aligned with official run_prefill/run_decode scripts)
+# Prefill: 1 node, TP4 x PP4, engine "m31flash-p"
+# Decode:  2 nodes x 4 ranks, TP4 x PP1, DP8, engine "m31flash-d-dp<N>"
 test_name: "MiniMax-M3.1-Flash-W4A8-PP-128k-PD-3cases"
 model: "vllm-ascend/MiniMax-M3.1-Flash-W4A8"
 num_nodes: 3
@@ -49,18 +52,23 @@ env_common: &env_common
   ASCEND_RT_VISIBLE_DEVICES: "${VISIBLE_DEVICES}"
   PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
   VLLM_USE_MODELSCOPE: true
+  VLLM_USE_V2_MODEL_RUNNER: "1"
 
 env_prefill: &env_prefill
   <<: *env_common
-  VLLM_PP_LAYER_PARTITION: "16,15,15,14"
+  VLLM_PP_LAYER_PARTITION: "17,15,15,13"
   HCCL_IF_BASE_PORT: "51000"
-  HCCL_BUFFSIZE: "1024"
+  HCCL_BUFFSIZE: "2048"
+  HCCL_OP_EXPANSION_MODE: "AIV"
+  ASCEND_LOCAL_COMM_RES: '{"version":"1.2"}'
+  VLLM_USE_FASTOKENS: "1"
 
 env_decode: &env_decode
   <<: *env_common
-  HCCL_BUFFSIZE: "2048"
+  HCCL_BUFFSIZE: "1024"
   HCCL_OP_EXPANSION_MODE: "AIV"
   HCCL_IF_BASE_PORT: "50${DP_RANK}00"
+  ASCEND_LOCAL_COMM_RES: '{"version":"1.2"}'
 
 templates:
   - node_index: 0
@@ -88,33 +96,38 @@ templates:
       - "--max-model-len"
       - "133000"
       - "--max-num-seqs"
-      - "32"
+      - "16"
       - "--max-num-batched-tokens"
-      - "8192"
+      - "32768"
+      - "--max-num-scheduled-tokens"
+      - "32768"
+      - "--long-prefill-token-threshold"
+      - "32768"
       - "--enable-chunked-prefill"
       - "--enable-prefix-caching"
       - "--trust-remote-code"
+      - "--hf-overrides"
+      - '{"architectures":["MiniMaxM3SparseForCausalLM"]}'
+      - "--language-model-only"
+      - "--dtype"
+      - "bfloat16"
       - "--quantization"
       - "ascend"
       - "--gpu-memory-utilization"
-      - "0.92"
-      - "--limit-mm-per-prompt"
-      - '{"image":1,"video":0}'
+      - "0.86"
+      - "--block-size"
+      - "128"
+      - "--kv-cache-dtype"
+      - "bfloat16"
+      - "--disable-hybrid-kv-cache-manager"
       - "--reasoning-parser"
       - "minimax_m3"
       - "--additional-config"
-      - '{"enable_cpu_binding":true,"ascend_compilation_config":{"fuse_norm_quant":false},"multistream_overlap_shared_expert":true,"weight_nz_mode":2,"enable_shared_expert_dp":true,"enable_flashcomm1":true}'
+      - '{"enable_cpu_binding":true,"multistream_overlap_shared_expert":false,"weight_nz_mode":1,"enable_shared_expert_dp":true,"enable_flashcomm1":true,"enable_fused_mc2":3}'
       - "--speculative-config"
-      - '{"model":"Inferact/MiniMax-M3-EAGLE3-GQA", "method":"eagle3", "num_speculative_tokens":3}'
+      - '{"method":"dspark","num_speculative_tokens":7,"enforce_eager":true,"kv_cache_dtype":"bfloat16"}'
       - "--kv-transfer-config"
-      - '{
-        "kv_connector":"MooncakeConnectorV1",
-        "kv_role":"kv_producer",
-        "kv_port":"36000",
-        "kv_connector_extra_config":{
-            "use_ascend_direct":true,
-            "prefill":{"dp_size":1,"tp_size":4,"pp_size":4,"pp_layer_partition":"16,15,15,14"},
-            "decode":{"dp_size":8,"tp_size":4,"pp_size":1}}}'
+      - '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":"36000","engine_id":"m31flash-p","kv_connector_extra_config":{"use_ascend_direct":true,"prefill":{"dp_size":1,"tp_size":4,"pp_size":4,"pp_layer_partition":"17,15,15,13"},"decode":{"dp_size":8,"tp_size":4,"pp_size":1}}}'
 
 
   - node_index: 1
@@ -138,43 +151,43 @@ templates:
       - "--pipeline-parallel-size"
       - "${PP_SIZE}"
       - "--enable-expert-parallel"
-      - "--enable-chunked-prefill"
-      - "--enable-prefix-caching"
-      - "--seed"
-      - "1024"
-      - "--reasoning-parser"
-      - "minimax_m3"
       - "--distributed-executor-backend"
       - "mp"
+      - "--seed"
+      - "1024"
       - "--max-model-len"
       - "133000"
-      - "--max-num-batched-tokens"
-      - "32768"
-      - "--trust-remote-code"
-      - "--quantization"
-      - "ascend"
       - "--max-num-seqs"
       - "128"
-      - "--compilation-config"
-      - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+      - "--max-num-batched-tokens"
+      - "2048"
+      - "--enable-chunked-prefill"
+      - "--enable-prefix-caching"
+      - "--trust-remote-code"
+      - "--hf-overrides"
+      - '{"architectures":["MiniMaxM3SparseForCausalLM"]}'
+      - "--language-model-only"
+      - "--dtype"
+      - "bfloat16"
+      - "--quantization"
+      - "ascend"
       - "--gpu-memory-utilization"
       - "0.92"
-      - "--limit-mm-per-prompt"
-      - '{"image":1,"video":0}'
+      - "--block-size"
+      - "128"
+      - "--kv-cache-dtype"
+      - "bfloat16"
+      - "--disable-hybrid-kv-cache-manager"
+      - "--reasoning-parser"
+      - "minimax_m3"
+      - "--compilation-config"
+      - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
       - "--additional-config"
-      - '{"enable_cpu_binding":true,"ascend_compilation_config":{"fuse_norm_quant":false},"multistream_overlap_shared_expert":true,"weight_nz_mode":2,"enable_shared_expert_dp":true,"enable_fused_mc2":0,"enable_flashcomm1":true}'
+      - '{"enable_cpu_binding":true,"multistream_overlap_shared_expert":false,"weight_nz_mode":1,"enable_shared_expert_dp":true,"enable_flashcomm1":true,"enable_fused_mc2":3}'
       - "--speculative-config"
-      - '{"model":"Inferact/MiniMax-M3-EAGLE3-GQA", "method":"eagle3", "num_speculative_tokens":3}'
+      - '{"method":"dspark","num_speculative_tokens":7,"enforce_eager":false,"kv_cache_dtype":"bfloat16"}'
       - "--kv-transfer-config"
-      - '{
-        "kv_connector":"MooncakeConnectorV1",
-        "kv_buffer_device":"npu",
-        "kv_role":"kv_consumer",
-        "kv_port":"36100",
-        "kv_connector_extra_config":{
-            "use_ascend_direct":true,
-            "prefill":{"dp_size":1,"tp_size":4,"pp_size":4,"pp_layer_partition":"16,15,15,14"},
-            "decode":{"dp_size":8,"tp_size":4,"pp_size":1}}}'
+      - '{"kv_connector":"MooncakeConnectorV2","kv_buffer_device":"npu","kv_role":"kv_consumer","kv_port":"36100","engine_id":"m31flash-d-dp${DP_RANK}","kv_connector_extra_config":{"use_ascend_direct":true,"prefill":{"dp_size":1,"tp_size":4,"pp_size":4,"pp_layer_partition":"17,15,15,13"},"decode":{"dp_size":8,"tp_size":4,"pp_size":1}}}'
 
 
   - node_index: 2
@@ -198,43 +211,43 @@ templates:
       - "--pipeline-parallel-size"
       - "${PP_SIZE}"
       - "--enable-expert-parallel"
-      - "--enable-chunked-prefill"
-      - "--enable-prefix-caching"
-      - "--seed"
-      - "1024"
-      - "--reasoning-parser"
-      - "minimax_m3"
       - "--distributed-executor-backend"
       - "mp"
+      - "--seed"
+      - "1024"
       - "--max-model-len"
       - "133000"
-      - "--max-num-batched-tokens"
-      - "32768"
-      - "--trust-remote-code"
-      - "--quantization"
-      - "ascend"
       - "--max-num-seqs"
       - "128"
-      - "--compilation-config"
-      - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+      - "--max-num-batched-tokens"
+      - "2048"
+      - "--enable-chunked-prefill"
+      - "--enable-prefix-caching"
+      - "--trust-remote-code"
+      - "--hf-overrides"
+      - '{"architectures":["MiniMaxM3SparseForCausalLM"]}'
+      - "--language-model-only"
+      - "--dtype"
+      - "bfloat16"
+      - "--quantization"
+      - "ascend"
       - "--gpu-memory-utilization"
       - "0.92"
-      - "--limit-mm-per-prompt"
-      - '{"image":1,"video":0}'
+      - "--block-size"
+      - "128"
+      - "--kv-cache-dtype"
+      - "bfloat16"
+      - "--disable-hybrid-kv-cache-manager"
+      - "--reasoning-parser"
+      - "minimax_m3"
+      - "--compilation-config"
+      - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
       - "--additional-config"
-      - '{"enable_cpu_binding":true,"ascend_compilation_config":{"fuse_norm_quant":false},"multistream_overlap_shared_expert":true,"weight_nz_mode":2,"enable_shared_expert_dp":true,"enable_fused_mc2":0,"enable_flashcomm1":true}'
+      - '{"enable_cpu_binding":true,"multistream_overlap_shared_expert":false,"weight_nz_mode":1,"enable_shared_expert_dp":true,"enable_flashcomm1":true,"enable_fused_mc2":3}'
       - "--speculative-config"
-      - '{"model":"Inferact/MiniMax-M3-EAGLE3-GQA", "method":"eagle3", "num_speculative_tokens":3}'
+      - '{"method":"dspark","num_speculative_tokens":7,"enforce_eager":false,"kv_cache_dtype":"bfloat16"}'
       - "--kv-transfer-config"
-      - '{
-        "kv_connector":"MooncakeConnectorV1",
-        "kv_buffer_device":"npu",
-        "kv_role":"kv_consumer",
-        "kv_port":"36100",
-        "kv_connector_extra_config":{
-            "use_ascend_direct":true,
-            "prefill":{"dp_size":1,"tp_size":4,"pp_size":4,"pp_layer_partition":"16,15,15,14"},
-            "decode":{"dp_size":8,"tp_size":4,"pp_size":1}}}'
+      - '{"kv_connector":"MooncakeConnectorV2","kv_buffer_device":"npu","kv_role":"kv_consumer","kv_port":"36100","engine_id":"m31flash-d-dp${DP_RANK}","kv_connector_extra_config":{"use_ascend_direct":true,"prefill":{"dp_size":1,"tp_size":4,"pp_size":4,"pp_layer_partition":"17,15,15,13"},"decode":{"dp_size":8,"tp_size":4,"pp_size":1}}}'
 
 
 benchmarks:
