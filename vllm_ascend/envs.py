@@ -90,6 +90,10 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
+    # CANN host ACLNN OpExecCache limit (default 10000 in CANN libnnopbase.so).
+    # When unset or blank, vllm-ascend auto-sizes values above 10000 for
+    # eligible decode/mixed text workloads while preserving explicit overrides.
+    "ACLNN_CACHE_LIMIT": lambda: os.getenv("ACLNN_CACHE_LIMIT", None),
 }
 
 # end-env-vars-definition
