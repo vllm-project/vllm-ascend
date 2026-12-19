@@ -1,0 +1,12 @@
+pr: 27213
+entries:
+  - category: bugfix
+    text: >-
+      Users running sequence parallelism with CANN MegaMoe on A3 avoid
+      communication-resource conflicts from GEMM+ReduceScatter fusion.
+      No configuration change is required.
+  - category: bugfix
+    text: >-
+      Pipeline-parallel deployments on vLLM 0.35.0 retain the intended mixed-layout
+      KV cache grouping when pooling is enabled, including stages that own only
+      one layout from a mixed-layout group.
