@@ -149,6 +149,33 @@ class TestIndexerPages(unittest.TestCase):
         gc.collect()
         self.assertIsNone(ref(), "A cached backend/builder must not retain its cache owner")
 
+    def test_captured_table_sees_subsequent_request_updates(self):
+        layer = Layer()
+        spec = SimpleNamespace(num_states=544, tokens_per_state=4)
+        config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context={"cache": layer}))
+        install_indexer_page_adapter(layer, spec, 16)
+        builder = layer.get_attn_backend().get_builder_cls()(spec, ["cache"], config, "cpu")
+        layer.bind_kv_cache(cache_view(544, 7168))
+        common = Common(torch.tensor([[2, 0]], dtype=torch.int32), torch.ones(1, dtype=torch.int64))
+        captured = builder.build(0, common).block_table
+        pointer = captured.data_ptr()
+        # Interleaved batch shapes must update each shape's captured storage.
+        for ids in [[[1, -1]], [[3, 0], [2, -1]], [[0, 3]]]:
+            with self.subTest(ids=ids):
+                current = Common(torch.tensor(ids, dtype=torch.int32), common.slot_mapping)
+                metadata = builder.build(0, current)
+                expected = layer._ascend_hisparse_indexer_pages.expand_table(current.block_table_tensor)
+                torch.testing.assert_close(metadata.block_table, expected, rtol=0, atol=0)
+                if len(ids) == 1:
+                    self.assertEqual(metadata.block_table.data_ptr(), pointer)
+                    torch.testing.assert_close(captured, expected, rtol=0, atol=0)
+        # A different cache binding must not reuse a former graph's table.
+        layer.bind_kv_cache(cache_view(544, 8192))
+        rebound = builder.build(0, common).block_table
+        self.assertNotEqual(rebound.data_ptr(), pointer)
+        expected = layer._ascend_hisparse_indexer_pages.expand_table(common.block_table_tensor)
+        torch.testing.assert_close(rebound, expected, rtol=0, atol=0)
+
     def test_incompatible_geometry_keeps_the_existing_view(self):
         for cache in [torch.zeros((2, 1, 32, 4)), cache_view(15, 17), torch.zeros((2, 2, 16, 4))]:
             with self.subTest(shape=cache.shape):
