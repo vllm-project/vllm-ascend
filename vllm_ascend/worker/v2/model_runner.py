@@ -418,6 +418,13 @@ class NPUModelRunner(GPUModelRunner):
                 prepare_kda_verify(layers)
                 self.model_memory_usage += torch.npu.memory_allocated(self.device) - before_verify
 
+        if self.ascend_config.enable_kda_ag_verify_oproj:
+            from vllm_ascend.models.glm5next.kda_ag_verify_oproj import initialize_prepared
+
+            before_mega_kda = torch.npu.memory_allocated(self.device)
+            self._mega_kda_ctx = initialize_prepared(self.model)
+            self.model_memory_usage += torch.npu.memory_allocated(self.device) - before_mega_kda
+
     @runtime_guard_sample_tokens
     def sample_tokens(self, grammar_output):
         if (
@@ -687,6 +694,11 @@ class NPUModelRunner(GPUModelRunner):
     def shutdown(self) -> None:
         from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
 
+        if (mega_ctx := getattr(self, "_mega_kda_ctx", None)) is not None:
+            from vllm_ascend.models.glm5next.kda_ag_verify_oproj import shutdown_prepared
+
+            shutdown_prepared(mega_ctx)
+            self._mega_kda_ctx = None
         expert_offload.shutdown(self)
         cow_page_views = getattr(self, "_cow_page_views", None)
         if cow_page_views is not None:

@@ -566,6 +566,9 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         self._use_kda_ag_verify_oproj = bool(
             get_ascend_config().enable_kda_ag_verify_oproj
             and self.use_recoverssm
+            and self.recoverssm_records is not None
+            and self.recoverssm_records.decay_cache.dtype == torch.float32
+            and self.recoverssm_records.normalized_key_cache.dtype == torch.float32
             and self.projection_tp is not None
             and self.projection_tp.size == 8
             and self.pcp_size == 1
@@ -599,10 +602,13 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             self._merged_conv_weight = merged
         else:
             self._merged_conv_weight.copy_(merged)
-        if getattr(self, "_use_kda_ag_verify_oproj", False):
+        if self._kda_ag_verify_oproj is not None:
+            # Refresh packed weights in place on weight refits while keeping the shared SHMEM context.
             from vllm_ascend.models.glm5next.kda_ag_verify_oproj import KdaAgVerifyOprojBinding
 
-            self._kda_ag_verify_oproj = KdaAgVerifyOprojBinding.prepare(self)
+            self._kda_ag_verify_oproj = KdaAgVerifyOprojBinding.prepare(
+                self, comm_ctx=self._kda_ag_verify_oproj.comm_ctx, warmup=False
+            )
 
     def _dt_bias_weight_loader(self, param, loaded_weight):
         shard_size = param.shape[0]
