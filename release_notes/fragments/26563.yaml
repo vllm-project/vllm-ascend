@@ -1,0 +1,6 @@
+pr: 26563
+entries:
+  - category: performance
+    text: >-
+      HY4 Flash DFly on Ascend 950 can read packed C8 rows directly from target
+      KV pages and attend to local draft tokens in the same HY4 QSFA call.
