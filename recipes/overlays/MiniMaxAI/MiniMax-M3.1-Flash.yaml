@@ -1920,11 +1920,11 @@ presets:
           - '--max-num-seqs'
           - '16'
           - '--max-num-batched-tokens'
-          - '32768'
+          - '4096'
           - '--max-num-scheduled-tokens'
-          - '32768'
+          - '4096'
           - '--long-prefill-token-threshold'
-          - '32768'
+          - '4096'
           - '--gpu-memory-utilization'
           - '0.86'
           - '--additional-config'
@@ -1970,6 +1970,8 @@ presets:
           HCCL_SOCKET_IFNAME: $IFACE_NAME
           GLOO_SOCKET_IFNAME: $IFACE_NAME
         json_args:
+          '--speculative-config':
+            enforce_eager: false
           '--kv-transfer-config':
             kv_port: '36200'
             kv_connector_extra_config:

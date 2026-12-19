@@ -520,7 +520,7 @@ There are two A2 nodes, DP4 × TP4 / EP16 in total. The following values match t
 
 All three examples use a 1P1D topology. The A2 example uses six hosts: one Prefill service spanning two hosts and one distributed Decode service spanning four hosts. The A3 and 950DT examples use three hosts: one Prefill host and one distributed Decode service spanning two hosts. The Decode hosts of each example share one global data-parallel group; D1–D4 (A2) or D1–D2 (A3 and 950DT) identify physical hosts within that service. Multiple Decode API endpoints represent ranks or local rank groups within the same distributed service. Prefill processes the prompt, Decode generates tokens, and a proxy forwards requests between them while Mooncake transfers the KV cache. For the general workflow, refer to [Mooncake](../features/pd_disaggregation_mooncake_multi_node.md). All examples use DSpark speculative decoding with seven draft tokens. Configure the host-specific values at the beginning of each Prefill and Decode script before starting the service.
 
-The scripts keep Prefill and its DSpark draft eager, and enable target graph execution on Decode. A3 Decode also enables draft graphs; A2 and 950DT Decode keep the draft eager on all Decode hosts. See [DSpark and KV Cache Configuration](#921-dspark-and-kv-cache-configuration).
+The scripts keep Prefill and its DSpark draft eager, and enable target graph execution on Decode. A2 and A3 Decode also enable draft graphs; 950DT Decode keeps the draft eager on all Decode hosts. See [DSpark and KV Cache Configuration](#921-dspark-and-kv-cache-configuration).
 
 The A3 Decode scripts use the default capture cap of 512 tokens. With seven draft tokens, that covers up to 64 uniform decode requests per replica per step (`64 × (1 + 7) = 512`). If your actual decode batches exceed 512 tokens per replica and need graph coverage, set `max_cudagraph_capture_size` on both A3 Decode hosts to cover the observed batch size. For example, a full batch of 128 requests requires a cap of 1024 tokens (`128 × (1 + 7) = 1024`). The A2 Decode scripts also leave `max_cudagraph_capture_size` unset; with two local DP engines per host, follow the 950DT and A2 Decode graph capture sizing note below for all four A2 Decode hosts.
 
@@ -628,7 +628,7 @@ All three scripts use `MAX_MODEL_LEN=133000`, which covers a 128k prompt plus 1K
 
 **950DT and A2 Decode graph capture sizing**
 
-As with the A3 Decode scripts, the 950DT and A2 Decode scripts leave `max_cudagraph_capture_size` unset. With `MAX_NUM_SEQS=128` and seven draft tokens, the default cap is 512 tokens, covering up to 64 uniform decode requests per DP engine per step (`64 × (1 + 7) = 512`). Each 950DT or A2 Decode host runs two local DP engines; size the graphs for one engine's actual batch, rather than the combined DP group. Keeping the DSpark draft eager (`"enforce_eager":true`) does not disable the target model's `FULL_DECODE_ONLY` graphs.
+As with the A3 Decode scripts, the 950DT and A2 Decode scripts leave `max_cudagraph_capture_size` unset. With `MAX_NUM_SEQS=128` and seven draft tokens, the default cap is 512 tokens, covering up to 64 uniform decode requests per DP engine per step (`64 × (1 + 7) = 512`). Each 950DT or A2 Decode host runs two local DP engines; size the graphs for one engine's actual batch, rather than the combined DP group. On 950DT products, keeping the DSpark draft eager (`"enforce_eager":true`) does not disable the target model's `FULL_DECODE_ONLY` graphs.
 
 If observed decode batches exceed 512 tokens per DP engine and need graph coverage, increase `max_cudagraph_capture_size` on both 950DT Decode hosts or all four A2 Decode hosts to cover the actual batch. A full batch of 128 requests per engine requires a cap of 1024 tokens (`128 × (1 + 7) = 1024`). Larger captures can increase HBM usage and leave less memory for KV cache. The additional HBM cost and performance impact have not been measured on 950DT or A2 hardware.
 
@@ -654,9 +654,9 @@ If observed decode batches exceed 512 tokens per DP engine and need graph covera
     KV_PORT=24000
     MAX_NUM_SEQS=16
     MAX_MODEL_LEN=133000
-    MAX_BATCHED_TOKENS=32768
-    MAX_SCHEDULED_TOKENS=32768
-    LONG_PREFILL_TOKEN_THRESHOLD=32768
+    MAX_BATCHED_TOKENS=4096
+    MAX_SCHEDULED_TOKENS=4096
+    LONG_PREFILL_TOKEN_THRESHOLD=4096
     GPU_MEMORY_UTILIZATION=0.86
 
     # Fixed runtime configuration.
@@ -800,7 +800,7 @@ If observed decode batches exceed 512 tokens per DP engine and need graph covera
         --enable-chunked-prefill \
         --enable-prefix-caching \
         --disable-hybrid-kv-cache-manager \
-        --speculative-config '{"method":"dspark","num_speculative_tokens":7,"enforce_eager":true,"kv_cache_dtype":"bfloat16"}' \
+        --speculative-config '{"method":"dspark","num_speculative_tokens":7,"enforce_eager":false,"kv_cache_dtype":"bfloat16"}' \
         --reasoning-parser minimax_m3 \
         --data-parallel-size 8 \
         --data-parallel-size-local 1 \
@@ -3730,12 +3730,12 @@ The single-node examples in Section 5.1 and Decode examples in Sections 5.3 and 
 | Setting | A2 | A3 | 950DT products |
 | --- | --- | --- | --- |
 | Target `--compilation-config` | `"cudagraph_mode":"FULL_DECODE_ONLY"` (Decode; Prefill uses `--enforce-eager`) | `"cudagraph_mode":"FULL_DECODE_ONLY"` | `"cudagraph_mode":"FULL_DECODE_ONLY"` |
-| Draft `--speculative-config` | `"enforce_eager":true` | `"enforce_eager":false` | `"enforce_eager":true` |
+| Draft `--speculative-config` | `"enforce_eager":false` | `"enforce_eager":false` | `"enforce_eager":true` |
 | `ascend_compilation_config` inside `--additional-config` | Not set. | Keep the existing fusion settings. | Keep the original fusion settings. |
 
 For this release, 950DT products keep DSpark drafts eager to avoid the draft graph performance regression.
 
-For the PD deployments in Sections 5.3 and 5.4, keep Prefill's `--enforce-eager` and draft `"enforce_eager":true` on every platform. Only A3 Decode enables draft graphs; A2 and 950DT Decode keep their drafts eager. To run the A3 draft eagerly again, set `"enforce_eager":true` inside `--speculative-config`. Draft execution mode is independent of the target model's `FULL_DECODE_ONLY` setting. The A2 six-host PD and A2 multi-node colocation examples, and the 950DT KV cache pool / 1M examples, retain their eager draft configuration; the A3 1M profile disables speculative decoding.
+For the PD deployments in Sections 5.3 and 5.4, keep Prefill's `--enforce-eager` and draft `"enforce_eager":true` on every platform. A2 and A3 Decode enable draft graphs; 950DT Decode keeps its draft eager. To run the A3 draft eagerly again, set `"enforce_eager":true` inside `--speculative-config`. Draft execution mode is independent of the target model's `FULL_DECODE_ONLY` setting. The A2 multi-node colocation examples and the 950DT KV cache pool / 1M examples retain their eager draft configuration; the A3 1M profile disables speculative decoding.
 
 The A2 six-host PD commands in Section 5.3 set `enable_fused_mc2=2` on Prefill and Decode; the A3 and 950DT PD and KV-pool commands in Sections 5.3 and 5.4 set `enable_fused_mc2=3`.
 
