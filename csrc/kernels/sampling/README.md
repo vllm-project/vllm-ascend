@@ -1,12 +1,12 @@
-# Moon filtering for small Top-K
+# Moon filtering for Top-K up to 128
 
 Moon filters 248,320 FP32 logits per row. It preserves the input and returns a fresh tensor with masked positions set to negative infinity. Top-K includes every score tied at the cutoff. When Top-P splits a tie, the highest eligible token IDs survive. Explicit P=1 still runs the FP32 prefix calculation. Omitting P skips it.
 
 ## Automatic V2 route on Ascend 910B3 and 910_9382
 
-For a single 910B3 or 910_9382 running FULL_DECODE_ONLY, the worker enables a separate device operator when the model vocabulary has 248,320 entries. It excludes speculative decoding, grammar masks, batch-invariant mode and additional ranks. Request slots must publish matching host and device metadata. The runner checks the active host indices on the owner thread. A mixed batch with a disabled K or a K outside 1 to 31 uses the stock filter. Standalone Top-P, custom fill values and unsupported layouts also keep the stock path.
+For a single 910B3 or 910_9382 running FULL_DECODE_ONLY, the worker enables a separate device operator when the model vocabulary has 248,320 entries. It excludes speculative decoding, grammar masks, batch-invariant mode and additional ranks. Request slots must publish matching host and device metadata. The runner checks the active host indices on the owner thread. A mixed batch with a disabled K or a K outside 1 to 128 uses the stock filter. Standalone Top-P, custom fill values and unsupported layouts also keep the stock path.
 
-The operator handles 1 to 128 contiguous FP32 rows with finite maxima, no NaNs or positive infinities, and 32-byte aligned inputs. It uses int32 K and optional FP32 P. It re-reads the original row on the NPU when the 32nd score equals the Kth score. With K alone it keeps all boundary ties. With P it counts the tied entries and reconstructs the prefix before selecting IDs. All launches use the caller stream. No device status is copied to the host for dispatch.
+The operator handles 1 to 128 contiguous FP32 rows with finite maxima, no NaNs or positive infinities, and 32-byte aligned inputs. It uses int32 K and optional FP32 P. For batches with K up to 31, it re-reads the original row on the NPU when the 32nd score equals the Kth score. With K alone it keeps all boundary ties. With P it counts the tied entries and reconstructs the prefix before selecting IDs. All launches use the caller stream. No device status is copied to the host for dispatch.
 
 The normalization order targets CANN 9.2.2 on these two chips. Test other runtime versions against CANN before extending support. The timing tables below describe the earlier standalone and eager paths.
 
@@ -16,7 +16,21 @@ The normalization order targets CANN 9.2.2 on these two chips. Test other runtim
 2. **Gather.** The Kth group maximum is a lower bound on the Kth token score. At least K distinct tokens reach that bound. The kernel gathers the retained groups that reach it, at most 2,048 scores, and ranks individual tokens. If an omitted group could still reach the token cutoff, the retained groups already supply 32 tokens at or above that cutoff. A strictly lower 32nd token rules this out.
 3. **Write or repair.** The normal path writes the output and a positive status. Otherwise a single writer publishes a packet of 32 score and ID pairs. The next kernel skips completed rows. For K alone it compares the row against the inclusive cutoff. For K+P it counts the tied scores, combines their multiplicity with the higher scores, and computes how many to retain. The final pass drops the lowest IDs first within the split tie.
 
-The device path reserves 9,248 bytes per row including status. A zero status is an internal signal to repair on the same stream. The status is not a validity flag for the final device output. The operator requires the same published K and P values on host and device. Direct callers must uphold these preconditions.
+The small device path reserves 9,248 bytes per row including status. A zero status is an internal signal to repair on the same stream. The status is not a validity flag for the final device output. The operator requires the same published K and P values on host and device. Direct callers must uphold these preconditions.
+
+### Batches with a maximum K from 32 to 128
+
+The worker chooses one operator for the active batch from host request metadata.
+The wide operator still reads each row's own K and optional P on the device.
+It reserves 4,424 32-bit words per row (17,696 bytes), including status.
+
+The scan groups 64 logits at a time. Rank groups by their maxima and consider
+the first K groups. Each contributes at least one token at or above the Kth
+group maximum. Every omitted token is bounded by the next group maximum.
+A token cutoff strictly above that bound excludes ties from omitted groups.
+If selection cannot certify the result, the repair kernel reads the original
+row on the same stream. A repair does not require the host to poll row status.
+This rank argument alone does not establish FP32 Top-P parity.
 
 ### Measuring the installed operator
 
@@ -28,6 +42,39 @@ TASK_QUEUE_ENABLE=1 python benchmarks/benchmark_moon.py --batches 64 --profile .
 ```
 
 Arm A calls the stock NPU operator. Arm B calls the device operator including recovery. The script checks outputs and input preservation before timing. Each batch uses K=20, with P either absent or 0.95. It measures normal random scores, one all-equal row and an all-equal batch. The JSON reports the number of rows sent to repair, median host submission and synchronized wall time in microseconds per call, and peak allocated NPU bytes above the input baseline for one call. Each timed block queues eight calls. Optional traces use separate calls after timing. Model execution and the Python routing check are outside these operator measurements.
+
+### Reproduce offline generation on one NPU
+
+Install the wheel containing both Moon operators in a V2 environment that
+can already serve Qwen3.5. Initialize CANN, ATB and the model's FLA custom
+operators before starting Python. The tested models are Qwen3.5-2B on
+910B3 and Qwen3.5-0.8B on 910_9382. Set MODEL to the local model directory.
+From the checkout containing this benchmark, run
+
+```bash
+python benchmarks/benchmark_moon_generation.py --model "$MODEL" --output moon.jsonl
+```
+
+Use a new output file for every run. The script runs both arms in the
+same in-process worker and restores the automatic route after each arm.
+A scheduler guard admits the entire cohort before decoding. The control
+disables Moon. During the excluded validation pass, the benchmark checks
+the actual operator and batch size at each step, compares FP32 words
+against CANN and counts repairs. The control and batches with K=129 or
+disabled K must issue zero Moon calls.
+
+The measured cases are B=64 with K=20, 40, 128 and mixed K, plus B=1
+with K=20. Each request generates 40 tokens with temperature 1 and P=0.95.
+The six timed pairs alternate order and run without the operator observer.
+Timing includes enqueue, generation and ordering the results by request.
+Worker configuration and ID comparisons are outside timing. Stock and
+Moon token IDs must agree in each pair.
+
+The JSONL file contains configuration, individual pairs (repeat -1 is
+validation), and a final summary. Discard files without the summary.
+Throughput divides all timed output tokens by total wall time per arm.
+Gain is the median of the six paired percentage changes. These numbers
+measure fixed-admission offline generation and exclude HTTP serving.
 
 ## Explicit eager helper on A2 and A3
 

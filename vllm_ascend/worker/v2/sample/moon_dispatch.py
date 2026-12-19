@@ -9,7 +9,7 @@ from typing import Any
 import numpy as np
 import torch
 
-_active: ContextVar[tuple[torch.device, int] | None] = ContextVar("moon_route", default=None)
+_active: ContextVar[tuple[torch.device, int, int] | None] = ContextVar("moon_route", default=None)
 
 
 def eligible(states, mapping):
@@ -26,7 +26,9 @@ def eligible(states, mapping):
     if mapping.max() >= min(len(ks), len(ps)):
         return False
     k, p = ks[mapping], ps[mapping]
-    return bool(np.all((k >= 1) & (k <= 31) & (p > 0) & (p <= 1)))
+    if not np.all((k >= 1) & (k <= 128) & (p > 0) & (p <= 1)):
+        return False
+    return 31 if k.max() <= 31 else 128
 
 
 class MoonRoute:
@@ -42,9 +44,9 @@ class MoonRoute:
             get_ident() == self.owner
             and getattr(batch, "num_draft_tokens", 0) == 0
             and isinstance(mapping, np.ndarray)
-            and eligible(getattr(sampler, "sampling_states", None), mapping)
+            and (limit := eligible(getattr(sampler, "sampling_states", None), mapping))
         ):
-            route = (self.device, mapping.size)
+            route = (self.device, mapping.size, limit)
         token = _active.set(route)
         try:
             yield
@@ -58,7 +60,7 @@ def try_replay(logits, k, p):
     route = _active.get()
     if route is None:
         return None
-    device, b = route
+    device, b, limit = route
     if (
         logits.shape != (b, 248320)
         or k.shape != (b,)
@@ -72,4 +74,7 @@ def try_replay(logits, k, p):
         )
     ):
         return None
+    if limit == 128:
+        op = getattr(torch.ops._C_ascend, "_moon_wide", None)
+        return op(logits, k, p)[0] if op is not None else None
     return torch.ops._C_ascend._moon_device(logits, k, p)[0]
