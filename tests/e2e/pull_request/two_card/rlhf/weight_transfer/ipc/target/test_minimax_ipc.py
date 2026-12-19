@@ -11,11 +11,13 @@ from tests.e2e.common.rlhf.weight_transfer.case import (
     WeightUpdateModelCase,
     pytest_model_cases,
 )
-from tests.e2e.common.rlhf.weight_transfer.npu_ipc import (
-    run_npu_ipc_weight_transfer_transaction,
+from tests.e2e.common.rlhf.weight_transfer.target import run_weight_transfer_transaction
+
+
+@pytest.mark.parametrize(
+    ("case", "backend", "packed", "reload_mode"), pytest_model_cases(MINIMAX_M3_CASE, MINIMAX_M31_FLASH_CASE)
 )
-
-
-@pytest.mark.parametrize(("case", "packed", "reload_mode"), pytest_model_cases(MINIMAX_M3_CASE, MINIMAX_M31_FLASH_CASE))
-def test_npu_ipc_weight_transfer_transaction(case: WeightUpdateModelCase, packed: bool, reload_mode: str | None):
-    run_npu_ipc_weight_transfer_transaction(case, packed, reload_mode=reload_mode)
+def test_npu_ipc_weight_transfer_transaction(
+    case: WeightUpdateModelCase, backend: str, packed: bool, reload_mode: str | None
+):
+    run_weight_transfer_transaction(case, backend, packed, reload_mode)

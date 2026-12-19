@@ -576,7 +576,7 @@ DRAFT_MODEL_CASES = (QWEN3_EAGLE3_CASE, QWEN3_DFLASH_CASE, DEEPSEEK_V4_DSPARK_CA
 
 def pytest_model_cases(
     *model_cases: WeightUpdateModelCase,
-    backend: str = "npu_ipc",
+    backends: tuple[str, ...] = ("npu_ipc",),
     packed_modes: tuple[bool, ...] = (False,),
     reload_modes: tuple[str | None, ...] = (None,),
 ) -> list[Any]:
@@ -584,16 +584,18 @@ def pytest_model_cases(
     # Case data and adapters remain usable without importing pytest.
     import pytest
 
-    if backend not in ("npu_ipc", "hccl"):
-        raise ValueError(f"Unsupported weight transfer backend: {backend}")
     parameters = []
-    for packed, case, mode in product(packed_modes, model_cases, reload_modes):
+    for backend, packed, case, mode in product(backends, packed_modes, model_cases, reload_modes):
+        if backend not in ("npu_ipc", "hccl"):
+            raise ValueError(f"Unsupported weight transfer backend: {backend}")
         marks = [pytest.mark.e2e_model(case.model)]
         reason = case.skip_reason or (PACKED_LANE_SKIP_REASON if packed else None)
         if reason:
             marks.append(pytest.mark.skip(reason=f"{case.id}: {reason}"))
         case_id = f"{'packed' if packed else 'unpacked'}-{case.id}"
+        if len(backends) > 1:
+            case_id = f"{backend}-{case_id}"
         if mode is not None:
             case_id += f"-{mode}"
-        parameters.append(pytest.param(case, packed, mode, id=case_id, marks=marks))
+        parameters.append(pytest.param(case, backend, packed, mode, id=case_id, marks=marks))
     return parameters
