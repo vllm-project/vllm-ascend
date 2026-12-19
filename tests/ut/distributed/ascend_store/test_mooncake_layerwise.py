@@ -318,13 +318,13 @@ class TestMooncakeWorkerSessionPreparation(unittest.TestCase):
         worker = self._make_worker()
         worker._layerwise_session_tracker.register_put_keys(
             "r1",
-            [("model@6830@0", 0)],
+            [("model@6830@0", 0), ("model@6831@0", 1)],
         )
-        worker._layerwise_session_tracker.commit_put_keys(["model@6830@0"])
+        worker._layerwise_session_tracker.commit_put_keys(["model@6830@0", "model@6831@0"])
         request = ReqMeta(
             "r1",
             token_len_chunk=32,
-            block_ids=[10, 11],
+            block_ids=[10, 0],
             block_hashes=[b"h0", b"h1"],
             load_spec=None,
             is_last_chunk=False,
