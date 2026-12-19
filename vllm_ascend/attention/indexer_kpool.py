@@ -782,6 +782,19 @@ class AscendIndexerKPoolBackend(AttentionBackend):
         return "ASCEND_INDEXER_KPOOL"
 
     @classmethod
+    def customize_spec(cls, spec):
+        """Report the main cache's packed row width on SFA's behalf.
+
+        Hybrid page sizing asks only the first attention backend, which is this
+        one for sparse-MLA models, so the plain MLA probe is forwarded to SFA.
+        """
+        if type(spec) is not MLAAttentionSpec:
+            return spec
+        from vllm_ascend.attention.sfa_v1 import AscendSFABackend
+
+        return AscendSFABackend.customize_spec(spec)
+
+    @classmethod
     def supports_batch_invariance(cls) -> bool:
         # vLLM #60271 added the batch-invariance support check in
         # `init_attn_backend` in both supported vLLM revisions.

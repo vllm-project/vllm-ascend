@@ -1,0 +1,15 @@
+pr: 23607
+entries:
+  - category: feature
+    text: >-
+      Added opt-in packed FP4 KV cache for sparse-attention MLA models on
+      Ascend 950DT: `--kv-cache-dtype fp4` stores the main KV cache in packed
+      FP4 instead of bf16, so each token occupies a narrower cache row and more
+      tokens fit in HBM. It applies only to models with a 512-wide latent and
+      no rotary part in the cache (for example GLM-5.3-Flash); any other model
+      or layout fails at startup, and the flag cannot be combined with sparse
+      KV offload or HiSparse. It requires an ops-transformer build with packed
+      FP4 sparse MLA support, and the default cache behaviour is unchanged
+      unless the flag is set.
+    model: glm-5.3-flash
+    hardware: [A5]

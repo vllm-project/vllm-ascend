@@ -12,6 +12,7 @@ from vllm.model_executor.layers.attention.mla_attention import MLACommonMetadata
 
 import vllm_ascend.attention.sfa_v1 as sfa
 import vllm_ascend.attention.sfa_v1 as sparse_mla
+from vllm_ascend.attention.utils import get_sfa_fp4_packed_head_dim
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily
 
 
@@ -758,3 +759,129 @@ def test_nope_c8_output_returns_kernel_buffer_without_python_mask(monkeypatch):
             torch.empty(4, 2, 8), None, (cache,), None, metadata, None, None
         )
     assert result is dispatch.return_value
+
+
+def _fp4_plan_metadata(query_num_tokens=2, capacity=4):
+    """Metadata for one FP4 request: ``capacity`` sizes the persistent buffers,
+    ``query_num_tokens`` the rows that reach the kernel."""
+    return SimpleNamespace(
+        block_size=128,
+        seq_lens=torch.tensor([4], dtype=torch.int32),
+        block_table=torch.zeros(1, 2, dtype=torch.int32),
+        smla_sinks=torch.zeros(2, dtype=torch.float32),
+        smla_metadata=torch.zeros(sparse_mla.SMLA_METADATA_SIZE, dtype=torch.int32),
+        smla_topk_length=torch.zeros(capacity, dtype=torch.int32),
+        smla_valid_mask=torch.ones(capacity, dtype=torch.bool),
+        query_start_loc=torch.tensor([0, query_num_tokens], dtype=torch.int32),
+        max_query_len=query_num_tokens,
+        max_seq_len=4,
+    )
+
+
+def test_sparse_mla_fp4_dispatches_quant_mode_4(monkeypatch):
+    # The compute op runs mode 4, while the metadata plan uses mode 1.
+    seen = {}
+
+    def op(query, quant_mode, **kwargs):
+        seen["query"], seen["quant_mode"], seen["kwargs"] = query, quant_mode, kwargs
+        return (torch.zeros(query.shape[0], query.shape[1], 512, dtype=query.dtype),)
+
+    monkeypatch.setattr(sparse_mla, "build_smla_metadata", lambda *args, **kwargs: args[1])
+    monkeypatch.setattr(sfa, "_get_mixed_quant_sparse_flash_mla_ops", lambda: (op, None))
+    cache = torch.zeros(2, 128, 1, get_sfa_fp4_packed_head_dim(512), dtype=torch.uint8)
+    indices = torch.tensor([[[7, 6, -1]], [[2, -1, -1]]], dtype=torch.int32)
+    metadata = SimpleNamespace(
+        block_size=128,
+        seq_lens=torch.tensor([4], dtype=torch.int32),
+        block_table=torch.zeros(1, 2, dtype=torch.int32),
+        smla_sinks=torch.zeros(2, dtype=torch.float32),
+        smla_metadata=torch.zeros(sparse_mla.SMLA_METADATA_SIZE, dtype=torch.int32),
+        smla_topk_length=torch.zeros(2, 1, dtype=torch.int32),
+        smla_valid_mask=torch.ones(2, 1, dtype=torch.bool),
+        query_start_loc=torch.tensor([0, 2], dtype=torch.int32),
+        max_query_len=1,
+        max_seq_len=4,
+        num_actual_tokens=2,
+    )
+
+    out = sparse_mla.sparse_mla(torch.ones(2, 2, 512), cache, indices, metadata, 0.5, fp4=True)
+
+    assert seen["quant_mode"] == sparse_mla.FP4_MQSMLA_QUANT_MODE == 4
+    assert out.shape == (2, 2, 512)
+    kwargs = seen["kwargs"]
+    assert kwargs["cmp_kv"] is cache
+    # The slice shares the builder-owned storage, so graph replay sees the same buffer.
+    assert kwargs["cmp_topk_length"].data_ptr() == metadata.smla_topk_length.data_ptr()
+    assert kwargs["cmp_sparse_indices"].dtype is torch.int32
+    assert kwargs["rope_head_dim"] == sparse_mla.FP4_MQSMLA_ROPE_HEAD_DIM
+    assert kwargs["cmp_ratio"] == 1
+    assert kwargs["layout_kv"] == "PA_BBND"
+    assert kwargs["topk_value_mode"] == 1
+    # CMP-only: the original-KV branch is never populated.
+    assert "ori_kv" not in kwargs and "ori_sparse_indices" not in kwargs
+
+
+def test_fp4_plan_pins_the_cmp_only_operator_arguments(monkeypatch):
+    """``quant_mode`` is named and stays 1 here.
+
+    The metadata op only derives tiling: mode 1 and mode 4 build the same
+    buffer, so the plan is kept on the mode-1 form while the compute operator
+    runs mode 4. CMP-only also means the ori branch is never populated.
+    """
+    seen = {}
+
+    def plan(*args, **kwargs):
+        seen["args"], seen["kwargs"] = args, kwargs
+        return torch.zeros(sparse_mla.SMLA_METADATA_SIZE, dtype=torch.int32)
+
+    monkeypatch.setattr(sfa, "_get_mixed_quant_sparse_flash_mla_ops", lambda: (None, plan))
+    metadata = _fp4_plan_metadata()
+    topk_length = torch.zeros(2, dtype=torch.int32)
+
+    sparse_mla.generate_fp4_cmp_plan(metadata, 2, 512, 7, metadata.query_start_loc, topk_length)
+
+    assert seen["args"] == ()
+    kwargs = seen["kwargs"]
+    assert kwargs["num_heads_q"] == 2
+    assert kwargs["num_heads_kv"] == 1
+    assert kwargs["head_dim"] == 512
+    assert kwargs["quant_mode"] == 1
+    assert kwargs["has_ori_kv"] is False
+    assert kwargs["has_cmp_kv"] is True
+    assert kwargs["cmp_ratio"] == 1
+    assert kwargs["cmp_topk"] == 7
+    assert kwargs["layout_kv"] == "PA_BBND"
+    assert (kwargs["ori_win_left"], kwargs["ori_win_right"]) == (-1, -1)
+    # Both tensors must be the builder-owned objects, not copies of them.
+    assert kwargs["seqused_cmp_kv"] is metadata.seq_lens
+    assert kwargs["cmp_topk_length"] is topk_length
+    # CMP-only: no original-KV branch, so no ori sizing keys are ever passed.
+    assert "ori_topk_length" not in kwargs
+    assert "ori_ratio" not in kwargs
+
+
+def test_build_smla_metadata_routes_fp4_to_the_cmp_plan(monkeypatch):
+    """The fp4 flag must select the CMP-only plan and keep the buffer address."""
+    calls = []
+
+    def fp4_plan(*args, **kwargs):
+        calls.append("fp4")
+        return torch.zeros(sparse_mla.SMLA_METADATA_SIZE, dtype=torch.int32)
+
+    def dense_plan(*args, **kwargs):
+        calls.append("dense")
+        return torch.zeros(sparse_mla.SMLA_METADATA_SIZE, dtype=torch.int32)
+
+    monkeypatch.setattr(sparse_mla, "generate_fp4_cmp_plan", fp4_plan)
+    monkeypatch.setattr(sparse_mla, "generate_smla_plan", dense_plan)
+    metadata = _fp4_plan_metadata()
+    buffer = torch.full((sparse_mla.SMLA_METADATA_SIZE,), -1, dtype=torch.int32)
+
+    plan = sparse_mla.build_smla_metadata(
+        metadata, buffer, 2, 512, 7, metadata.query_start_loc, torch.zeros(2, dtype=torch.int32), fp4=True
+    )
+
+    assert calls == ["fp4"]
+    # The plan has to stay at the builder-owned address for ACL Graph replay.
+    assert plan.data_ptr() == buffer.data_ptr()
+    assert (plan == 0).all()
