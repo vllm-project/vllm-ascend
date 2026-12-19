@@ -127,13 +127,15 @@ def _make_draft_vllm_config(
     # Run before the Qwen4Exp MTP layers construct their rotary embeddings so
     # graph capture cannot retain an undersized cache.
     _align_qwen4_exp_mtp_position_cache(vllm_config)
-    if getattr(vllm_config.cache_config, "use_replayssm", False) or getattr(
-        vllm_config.cache_config, "use_kda_recoverssm", False
-    ):
+    orig_cache_config = vllm_config.cache_config
+    isolated_replayssm = getattr(orig_cache_config, "use_replayssm", False) or getattr(
+        orig_cache_config, "use_kda_recoverssm", False
+    )
+    if isolated_replayssm:
         # Qwen4 MTP has only QSA self-attention layers and no GDN/Mamba state.
         # Isolate target ReplaySSM flags before upstream replace(..., model_config=draft)
         # re-runs VllmConfig.validate_mamba_cached_kernel on the draft architecture.
-        draft_cache_config = copy(vllm_config.cache_config)
+        draft_cache_config = copy(orig_cache_config)
         draft_cache_config.use_replayssm = False
         draft_cache_config.use_kda_recoverssm = False
         vllm_config = copy(vllm_config)
@@ -154,6 +156,11 @@ def _make_draft_vllm_config(
             mtp_start_layer_idx,
             num_mtp_layers,
         )
+    if isolated_replayssm:
+        # Restore the live shared CacheConfig after draft validation so MTP QSA
+        # indexer caches (QSARawKeyCache / QSACompressedKeyCache) observe later
+        # hybrid block_size updates (e.g., 64 -> 640 / 1152) during KV planning.
+        draft_vllm_config.cache_config = orig_cache_config
     _remap_modelslim_mtp_layer_ids(
         draft_vllm_config.quant_config,
         mtp_start_layer_idx,
