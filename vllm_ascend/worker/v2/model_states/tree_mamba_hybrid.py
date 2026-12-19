@@ -15,7 +15,6 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 
-import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -33,6 +32,7 @@ from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 from vllm_ascend.worker.v2.model_states.mamba_hybrid import AscendMambaHybridModelState
 
 if TYPE_CHECKING:
+    from vllm_ascend.worker.v2.spec_decode.tree.layout import TreeAcceptance
     from vllm_ascend.attention.gdn_attn_builder import AscendGDNHostMetadataBuilder
     from vllm_ascend.ops.triton.spec_decode.tree.tree_conv import GDNTreePagePointers
     from vllm_ascend.worker.v2.spec_decode.tree.state_rollback import SharedGDNTreeMetadata
@@ -520,7 +520,6 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
         from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionMetadataBuilder
         from vllm_ascend.ops.triton.spec_decode.tree.tree_conv import GDNTreePageBatch, GDNTreePagePointers
         from vllm_ascend.worker.v2.spec_decode.tree.state_rollback import SharedGDNTreeMetadata
-        from vllm_ascend.attention.tree_attention.common_tree import get_tree_spec_config
 
         conv_width = None
         for cache_group in attn_groups:

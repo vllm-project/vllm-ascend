@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import torch
-from vllm.triton_utils import triton
+from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import async_tensor_h2d as async_copy_to_gpu
 
 from vllm_ascend.ops.triton.spec_decode.tree.input_prep import (
@@ -210,16 +210,13 @@ compacts the step's own output rows eagerly instead.
 import math
 from typing import TYPE_CHECKING
 
-import torch
 from vllm.config.compilation import CUDAGraphMode
-from vllm.triton_utils import tl, triton
 from vllm.v1.kv_cache_interface import MambaSpec
 
 from vllm_ascend.core.kv_cache_compat import CircularBufferSpec, get_group_layout
 from vllm_ascend.worker.v2.spec_decode.tree.layout import TreeAcceptance
 
 if TYPE_CHECKING:
-    from vllm_ascend.worker.v2.input_batch import AscendInputBatch
     from vllm_ascend.worker.v2.model_states.tree_mamba_hybrid import AscendTreeMambaHybridModelState
 
 _TRITON_DTYPE = {

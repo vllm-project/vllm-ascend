@@ -794,7 +794,6 @@ class AscendGdnTreeAttention(AscendGatedDeltaNetAttention):
                 from vllm_ascend.ops.triton.spec_decode.tree.recover_ssm import (
                     get_tree_snapshot_state,
                     tree_recoverssm_verify,
-                    tree_snapshot_branches,
                 )
 
                 meta = attn_metadata.spec_decode_metadata
@@ -1226,6 +1225,8 @@ class AscendGdnTreeAttention(AscendGatedDeltaNetAttention):
         elif norm_scatter_out is not None:
             if norm_scatter_idx is None or norm_scatter_mask is None:
                 raise ValueError("GDN norm-scatter output requires scatter indices and validity")
+            from vllm_ascend.ops.triton.qwen4_exp.gdn_layer_norm_scatter import gdn_layer_norm_scatter_npu
+
             gdn_layer_norm_scatter_npu(
                 recurrent_out,
                 z[:num_actual_tokens],
