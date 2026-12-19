@@ -377,4 +377,10 @@ def test_dflash_aclgraph_run_fullgraph_honors_supports_decode_metadata_update(
     mgr2.graphs = {}
     assert mgr2.run_fullgraph("desc_b") == "replayed"
 
-    assert calls == ["desc_a", "desc_b"]
+    # 3) Unattached speculator=None does not raise AttributeError.
+    mgr3 = object.__new__(DFlashAclGraphManager)
+    mgr3.speculator = None
+    mgr3.graphs = {"desc_c": SimpleNamespace(tasks=())}
+    assert mgr3.run_fullgraph("desc_c") == "replayed"
+
+    assert calls == ["desc_a", "desc_b", "desc_c"]
