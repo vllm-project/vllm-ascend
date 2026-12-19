@@ -3355,6 +3355,75 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
 
         self.assertEqual(call_order, ["load", "save"])
 
+    def test_reuse_gva_ranges_requires_explicit_device_sdma(self):
+        self.assertFalse(self._make_worker()._reuse_gva_ranges)
+        key = "ock.mmc.local_service.protocol"
+        for settings, enabled in [
+            (f"{key} = device_sdma", True),
+            (f"{key} = host_tcp", False),
+            (f"{key} = device_ub", False),
+            ("", False),
+            (f"{key} = device_sdma\n{key} = host_tcp", False),
+        ]:
+            with (
+                self.subTest(settings=settings),
+                patch.dict("os.environ", MMC_LOCAL_CONFIG_PATH="local.conf"),
+                patch(
+                    "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_backend.open",
+                    mock_open(read_data=settings),
+                    create=True,
+                ),
+            ):
+                worker = make_worker(
+                    self, use_layerwise=True, extra_config={"backend": "memcache", "reuse_gva_ranges": True}
+                )
+                self.assertEqual(worker._reuse_gva_ranges, enabled)
+
+    def test_expand_gva_ranges_preserves_source_metadata(self):
+        worker = self._make_worker()
+        # Non-default values make it observable if expansion relies on constructor defaults.
+        worker.group_num_layers = {0: 1, 1: 2}
+        source = LayerTransferTask(layer_id=0, block_ranges=[], group_id=1, use_key_major_ranges=True)
+        layers = [[source], []]
+
+        worker._expand_gva_ranges(layers)
+
+        (expanded,) = layers[1]
+        self.assertEqual(expanded.group_id, source.group_id)
+        self.assertTrue(expanded.use_key_major_ranges)
+        self.assertTrue(expanded.final_group_layer)
+
+    def test_reuse_gva_ranges_keeps_independent_step_and_layer_tasks(self):
+        worker = self._make_worker()
+        worker.group_num_layers = {0: 2}
+        worker._data_plane.prepare_sessions = MagicMock(return_value={})
+        load = self._make_gva_request(load_spec=LoadSpec(0, 16, True))
+        save = self._make_gva_request(can_save=True)
+        save.req_id = "save"
+        worker._process_save_for_layer_batch = MagicMock(wraps=worker._process_save_for_layer_batch)
+        worker._process_load_for_layer_batch = MagicMock(wraps=worker._process_load_for_layer_batch)
+        worker._reuse_gva_ranges = True
+
+        worker.process_layer_data([load, save], store_masks=[None, None])
+
+        worker._process_save_for_layer_batch.assert_called_once()
+        worker._process_load_for_layer_batch.assert_called_once()
+        for layers in (worker.layer_save_tasks, worker.layer_load_tasks):
+            (first,), (last,) = layers
+            self.assertEqual(first.block_ranges, last.block_ranges)
+            self.assertIsNot(first.block_ranges[0], last.block_ranges[0])
+            self.assertIsNot(first.write_finish_keys, last.write_finish_keys)
+            self.assertFalse(first.final_group_layer)
+            self.assertTrue(last.final_group_layer)
+            self.assertEqual((last.layer_id, last.layer_idx_in_group), (1, 1))
+
+        worker.process_layer_data([load], store_masks=[None])
+        self.assertEqual(worker.layer_save_tasks, [[], []])
+        with patch.dict(worker.physical_layer_to_group_layers, {1: []}):
+            self.assertFalse(worker._uniform_gva_plan(2))
+        worker.layerwise_offload = True
+        self.assertFalse(worker._uniform_gva_plan(2))
+
     def test_process_layer_data_reowns_task_lists_before_populating(self):
         worker = self._make_worker()
         old_save_tasks = worker.layer_save_tasks

@@ -119,6 +119,13 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         )
         self.use_block_key_layerwise = self.layerwise_data_plane == "block_key"
         self.use_layerwise_transfer = self.layerwise_data_plane == "gva"
+        self._reuse_gva_ranges = (
+            use_layerwise
+            and backend_name == "memcache"
+            and self.use_layerwise_transfer
+            and extra_config.get("reuse_gva_ranges") is True
+            and self.layerwise_backend.uses_device_sdma()
+        )
         self.has_shared_kv = has_shared_kv_sources(vllm_config)
         # Limit early submission to eager forward with independent KV sources.
         self._enable_early_tail_save = (
@@ -1592,6 +1599,41 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         self._wait_for_final_layer_save(self._get_num_local_layers())
         self._attention_saved_layers.clear()
 
+    def _uniform_gva_plan(self, num_local: int) -> bool:
+        # Only a one-to-one layer mapping can reuse both selections and completion boundaries.
+        return (
+            getattr(self, "_reuse_gva_ranges", False)
+            and not self.layerwise_offload
+            and self.num_kv_cache_groups == 1
+            and num_local == self.num_layers
+            and num_local > 1
+            and not self.use_kvpp
+            and not self.has_shared_kv
+            and not self._recurrent_layers
+            and not self.prefetch_layer_map
+            and self._dflash_draft_start_layer is None
+            and all(self._groups_for_layerwise_transfer(i) == [(0, i)] for i in range(num_local))
+        )
+
+    def _expand_gva_ranges(self, layers: list[list[LayerTransferTask]]) -> None:
+        # Reuse the selection only. Workers own each task's ranges and completion keys.
+        for src in layers[0]:
+            last = getattr(self, "group_num_layers", {}).get(src.group_id, self.num_layers) - 1
+            for i in range(1, self.num_layers):
+                layers[i].append(
+                    LayerTransferTask(
+                        layer_id=i,
+                        block_ranges=[
+                            LayerBlockRange(b.request, b.start_block, b.end_block, b.partial_block_index)
+                            for b in src.block_ranges
+                        ],
+                        group_id=src.group_id,
+                        layer_idx_in_group=i,
+                        use_key_major_ranges=src.use_key_major_ranges,
+                        final_group_layer=i == last,
+                    )
+                )
+
     def process_layer_data(
         self, requests: list[ReqMeta], *, store_masks: list[tuple[Sequence[bool] | None, ...] | None] | None = None
     ) -> None:
@@ -1610,13 +1652,17 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         for request, masks in zip(requests, store_masks, strict=True):
             request.transfer.store_masks = masks
         group_requests = self._data_plane.prepare_sessions(requests)
-        for local_layer in range(num_local):
+        uniform = self._uniform_gva_plan(num_local)
+        planned_layers = 1 if uniform else num_local
+        for local_layer in range(planned_layers):
             for group_id, layer_idx_in_group in self._groups_for_layerwise_transfer(local_layer):
                 self._process_save_for_layer_batch(
                     group_requests.get(group_id, requests), local_layer, group_id, layer_idx_in_group
                 )
+        if uniform:
+            self._expand_gva_ranges(self.layer_save_tasks)
         self._build_shared_save_data()
-        for local_layer in range(num_local):
+        for local_layer in range(planned_layers):
             for group_id, layer_idx_in_group in self._groups_for_layerwise_transfer(local_layer):
                 self._process_load_for_layer_batch(
                     group_requests.get(group_id, requests), local_layer, group_id, layer_idx_in_group
@@ -1626,6 +1672,8 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             last_loads = {task.group_id: task for tasks in self.layer_load_tasks for task in tasks}
             for task in last_loads.values():
                 task.final_group_layer = True
+        if uniform:
+            self._expand_gva_ranges(self.layer_load_tasks)
         self._build_shared_load_data()
         if self.layerwise_offload:
             self._check_hybrid_load_errors()
