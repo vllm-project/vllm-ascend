@@ -100,7 +100,9 @@ sizes default to `1`. A value of `0` also disables a split.
 
 #### LM Head TP and Speculative Decoding
 
-LM head TP works with EAGLE, DFlash, DFlash2, and DSpark draft models. DFlash2 aligns hidden-state rows across the LM-head group before scoring vocabulary shards, then exchanges only TopK candidates back to each request's DP rank. This also handles idle ranks and unequal request counts. For QuaRot targets, DFlash2 and Qwen3/K3 DSpark retain configured fine-grained LM-head sharding when rebuilding unrotated weights. Draft-owned LM heads are preserved, and unrotated targets keep the existing LM-head sharing behavior. The draft embedding is unchanged.
+LM head TP works with EAGLE, DFlash, DFlash2, and DSpark draft models. DFlash2 aligns hidden-state rows across the LM-head group before scoring vocabulary shards, then exchanges only TopK candidates back to each request's DP rank. This also handles idle ranks and unequal request counts. For QuaRot targets, Qwen DFlash, DFlash2 and Qwen3/K3 DSpark retain configured fine-grained LM-head sharding when rebuilding unrotated weights. Draft-owned LM heads are preserved, and unrotated targets keep the existing LM-head sharing behavior.
+
+Qwen DFlash aligns its floating-point auxiliary projection with the target rotation at load time. It keeps any embedding or LM head supplied by the draft and rebuilds shared layers in the draft's original basis without modifying the target weights.
 
 A few combinations are not aligned with the group-row padding yet and fail fast at construction with an explicit error stating the reason:
 
