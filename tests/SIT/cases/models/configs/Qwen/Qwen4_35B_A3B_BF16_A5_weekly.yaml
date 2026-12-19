@@ -1,9 +1,9 @@
-# Each case uses four ranks (TP2 x DP2) with expert parallelism across all four.
+# Each case uses two ranks (TP2 x DP1) with expert parallelism across both.
 test_cases:
   - name: Qwen4-35B-A3B-BF16-A5-GPQA
     model: Qwen/Qwen4-35B-A3B
     envs:
-      ASCEND_RT_VISIBLE_DEVICES: "0,1,2,3"
+      ASCEND_RT_VISIBLE_DEVICES: "0,1"
       SERVER_PORT: DEFAULT_PORT
       VLLM_USE_MODELSCOPE: "true"
       VLLM_USE_V2_MODEL_RUNNER: "1"
@@ -25,8 +25,10 @@ test_cases:
       - --tensor-parallel-size
       - "2"
       - --data-parallel-size
-      - "2"
+      - "1"
       - --enable-expert-parallel
+      - --speculative-config
+      - '{"method":"mtp","num_speculative_tokens":3}'
       - --additional-config
       - '{"weight_nz_mode":0,"rl_config":{"enabled":true}}'
       - --block-size
@@ -54,6 +56,6 @@ test_cases:
         batch_size: 1024
         temperature: 0
         seed: 1234
-        # Mean of 175, 169 and 167 correct out of 198. Allow two percentage points.
-        baseline: 86.03
+        # Mean of 170, 167 and 172 correct out of 198. Allow two percentage points.
+        baseline: 85.69
         threshold: 2

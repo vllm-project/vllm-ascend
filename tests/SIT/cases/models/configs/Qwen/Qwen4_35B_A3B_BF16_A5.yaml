@@ -1,9 +1,9 @@
-# Each case uses four ranks (TP2 x DP2) with expert parallelism across all four.
+# Each case uses two ranks (TP2 x DP1) with expert parallelism across both.
 test_cases:
-  - name: Qwen4-35B-A3B-BF16-A5-Throughput
+  - name: Qwen4-35B-A3B-BF16-A5-Throughput-GSM8K
     model: Qwen/Qwen4-35B-A3B
-    envs:
-      ASCEND_RT_VISIBLE_DEVICES: "0,1,2,3"
+    envs: &perf_envs
+      ASCEND_RT_VISIBLE_DEVICES: "0,1"
       SERVER_PORT: DEFAULT_PORT
       VLLM_USE_MODELSCOPE: "true"
       VLLM_USE_V2_MODEL_RUNNER: "1"
@@ -14,7 +14,7 @@ test_cases:
       HCCL_BUFFSIZE: "1024"
       TASK_QUEUE_ENABLE: "1"
       PYTORCH_NPU_ALLOC_CONF: expandable_segments:False
-    server_cmd:
+    server_cmd: &perf_server
       - --host
       - 0.0.0.0
       - --port
@@ -25,8 +25,10 @@ test_cases:
       - --tensor-parallel-size
       - "2"
       - --data-parallel-size
-      - "2"
+      - "1"
       - --enable-expert-parallel
+      - --speculative-config
+      - '{"method":"mtp","num_speculative_tokens":3}'
       - --additional-config
       - '{"weight_nz_mode":0,"rl_config":{"enabled":true}}'
       - --block-size
@@ -54,8 +56,18 @@ test_cases:
         temperature: 0
         seed: 42
         ignore_eos: true
-        baseline: 882.32
+        # Provisional mean from three vLLM completions runs. Recheck with AISBench.
+        baseline: 1136.94
         threshold: 0.95
+
+  # Launch a fresh server for the long-input benchmark.
+  - name: Qwen4-35B-A3B-BF16-A5-Throughput-16K
+    model: Qwen/Qwen4-35B-A3B
+    envs:
+      <<: *perf_envs
+      SERVER_PORT: DEFAULT_PORT
+    server_cmd: *perf_server
+    benchmarks:
       perf_16k_2k:
         case_type: performance
         dataset_path: vllm-ascend/GSM8K_prefix0_in16384_bs200_qwen
@@ -69,5 +81,5 @@ test_cases:
         seed: 42
         ignore_eos: true
         # Initial reference from random 16K inputs. Recheck with the Qwen dataset in CI.
-        baseline: 826.27
+        baseline: 927.81
         threshold: 0.95
