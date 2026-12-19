@@ -169,7 +169,7 @@ def _initialize_fa3_scheduler(device: torch.device, scheduler_specs: set[tuple],
                 causal=False,
                 window_size=_get_window_size(sliding_window, False),
                 has_softcap=softcap != 0.0,
-                num_splits=0,
+                num_splits=1,
             )
         )
     # Retain all inputs/results until the asynchronous scheduler is done.
@@ -290,6 +290,8 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
             # The operator's auxiliary-stream events cannot themselves be
             # captured on all CANN releases. This still consumes device lengths
             # asynchronously and requires no host-side per-layer graph updates.
+            # Keep the KV reduction order stable when a verification block crosses a split threshold.
+            # Use the same split count for warmup, metadata generation and the attention call.
             tiling = get_scheduler_metadata(
                 # Inactive slots must not participate in FlashDecode's
                 # min-Q/task count, even when runner buffers include padding.
@@ -306,7 +308,7 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
                 causal=common.causal,
                 window_size=_get_window_size(sliding_window, common.causal),
                 has_softcap=softcap != 0.0,
-                num_splits=0,
+                num_splits=1,
             )
             if spec in scheduler_metadata:
                 buffer = scheduler_metadata[spec]
@@ -498,7 +500,7 @@ class AscendFlashAttentionImpl(AttentionImpl[AscendFlashAttentionMetadata]):
                 window_size=_get_window_size(self.sliding_window, attn_metadata.causal),
                 softcap=self.logits_soft_cap,
                 scheduler_metadata=attn_metadata.scheduler_metadata[scheduler_key],
-                num_splits=0,
+                num_splits=1,
             )
             output.copy_(result)
         return output

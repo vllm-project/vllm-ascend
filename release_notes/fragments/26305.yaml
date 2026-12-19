@@ -1,0 +1,4 @@
+pr: 26305
+entries:
+  - category: bugfix
+    text: FA3 now uses a single KV split to reduce differences in greedy output when switching speculative decoding on or off. This can affect long-context throughput.
