@@ -47,7 +47,6 @@ def _generate_qwen3_5_prefix_mamba_outputs(enable_prefix_caching: bool) -> list[
             max_model_len=2048,
             max_num_batched_tokens=2048,
             enable_prefix_caching=True,
-            mamba_cache_mode="align",
             mamba_ssm_cache_dtype="float16",
         ) as vllm_model:
             for prompt in QWEN3_5_PREFIX_MAMBA_PROMPTS:

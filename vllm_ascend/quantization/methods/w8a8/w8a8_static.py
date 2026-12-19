@@ -20,13 +20,16 @@ from typing import Any
 import torch
 import torch_npu
 from vllm.config import get_current_vllm_config
+from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation, as_quantized_activation
+from vllm.model_executor.layers.quantization.utils.quant_utils import kInt8StaticTensorSym
+from vllm.model_executor.utils import refill_derived, replace_parameter
 
 from vllm_ascend.utils import (
     COMPRESSED_TENSORS_METHOD,
     maybe_trans_nz,
 )
 
-from ..base import AscendLinearScheme, WeightSwitchGatherSpec, WeightSwitchRepeatSpec
+from ..base import AscendLinearScheme, PreparedLinearInput, WeightSwitchGatherSpec, WeightSwitchRepeatSpec
 from ..registry import register_scheme
 
 
@@ -86,14 +89,35 @@ class AscendW8A8LinearMethod(AscendLinearScheme):
         params_dict["weight_offset"] = torch.empty(output_size, 1, dtype=params_dtype)
         return params_dict
 
-    def apply(
+    def prepare_input_for_overlap(
         self,
         layer: torch.nn.Module,
         x: torch.Tensor,
+    ) -> PreparedLinearInput | None:
+        if x.dim() != 2 or x.dtype == torch.int8:
+            return None
+        quantized_x = torch.ops.vllm.quantize(
+            x,
+            layer.aclnn_input_scale,
+            layer.aclnn_input_scale_reciprocal,
+            layer.aclnn_input_offset,
+        )
+        return PreparedLinearInput(quantized_x, None, x.dtype)
+
+    def apply(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor | PreparedLinearInput | QuantizedActivation,
         bias: torch.Tensor | None = None,
         tp_rank: int | None = 0,
     ) -> torch.Tensor:
-        if x.dtype != torch.int8:
+        qa = as_quantized_activation(x, self.input_quant_key())
+
+        if isinstance(x, PreparedLinearInput):
+            x = x.quantized
+        elif qa is not None:
+            x = qa.data
+        elif x.dtype != torch.int8:
             # quant
             x = torch.ops.vllm.quantize(
                 x,
@@ -116,17 +140,18 @@ class AscendW8A8LinearMethod(AscendLinearScheme):
         )
         return output
 
+    def input_quant_key(self):
+        return kInt8StaticTensorSym
+
     def process_weights_after_loading(self, layer):
         expanding_factor = layer.weight.data.shape[1]
-        layer.aclnn_input_scale = torch.nn.Parameter(
-            layer.input_scale.data.repeat(expanding_factor), requires_grad=False
+        replace_parameter(layer, "aclnn_input_scale", layer.input_scale.data.repeat(expanding_factor))
+        refill_derived(layer, "aclnn_input_scale_reciprocal", 1 / layer.input_scale.data.repeat(expanding_factor))
+        refill_derived(
+            layer,
+            "aclnn_input_offset",
+            layer.input_offset.data.repeat(expanding_factor).to(layer.aclnn_input_scale.dtype),
         )
-        layer.aclnn_input_scale_reciprocal = 1 / torch.nn.Parameter(
-            layer.input_scale.data.repeat(expanding_factor), requires_grad=False
-        )
-        layer.aclnn_input_offset = torch.nn.Parameter(
-            layer.input_offset.data.repeat(expanding_factor), requires_grad=False
-        ).to(layer.aclnn_input_scale.dtype)
 
         layer.weight.data = layer.weight.data.transpose(0, 1).contiguous()
         layer.weight.data = maybe_trans_nz(layer.weight.data)
@@ -134,7 +159,7 @@ class AscendW8A8LinearMethod(AscendLinearScheme):
         layer.weight_offset.data = torch.flatten(layer.weight_offset.data)
         if self.quant_method == COMPRESSED_TENSORS_METHOD:
             deq_scale = layer.input_scale.data * layer.weight_scale.data
-            layer.deq_scale = torch.nn.Parameter(deq_scale, requires_grad=False)
+            replace_parameter(layer, "deq_scale", deq_scale)
         else:
             # Static ModelSlim checkpoints need not store weight_scale. The
             # regular quantized matmul uses deq_scale, but MLAPO consumes the

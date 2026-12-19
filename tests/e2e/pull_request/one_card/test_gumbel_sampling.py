@@ -7,11 +7,14 @@
 # Tests for vllm_ascend.worker.v2.sample.gumbel on Ascend NPU.
 # Validates gumbel_sample and apply_temperature against PyTorch references.
 
+import math
+
 import pytest
 import torch
+from vllm.triton_utils.dispatcher import KernelOverride
 from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
 
-from vllm_ascend.ops.triton.v2.sample.categorical_sample import categorical_sample
+from vllm_ascend.ops.triton.sample.categorical_sample import categorical_sample
 from vllm_ascend.worker.v2.sample.gumbel import apply_temperature
 from vllm_ascend.worker.v2.spec_decode.rejection_sampler_utils import rejection_sample
 
@@ -594,8 +597,12 @@ class TestGumbelSampling:
 
     def test_dspark_uses_ascend_gumbel(self):
         """Exercise the inherited DSpark entry point with real NPU sampling."""
-        # Check the installed implementation, not this test module's API wrapper.
-        assert DSparkSpeculator._sample_logits.__globals__["gumbel_sample"] is categorical_sample
+        # Check the installed implementation, not this test module's API
+        # wrapper: the dispatcher rebinds the from-import copy to a
+        # KernelOverride, so compare the impl the wrapper holds.
+        wrapper = DSparkSpeculator._sample_logits.__globals__["gumbel_sample"]
+        assert isinstance(wrapper, KernelOverride)
+        assert wrapper.func is categorical_sample
         speculator = DSparkSpeculator.__new__(DSparkSpeculator)
         speculator._d2t_scatter_index = None
         speculator.acceptance_estimator = None
@@ -603,7 +610,13 @@ class TestGumbelSampling:
         speculator.temperature = torch.tensor([0.5, 1.5], device=DEVICE)
         speculator.seeds = torch.tensor([3, 7], dtype=torch.int64, device=DEVICE)
         speculator._step_cols = torch.arange(2, dtype=torch.int32, device=DEVICE)
-        speculator.draft_logits = torch.zeros(2, 2, 1031, device=DEVICE)
+        # Main caches the drafts in a DraftLogitsCache instead of a tensor.
+        from vllm.v1.worker.gpu.spec_decode.draft_logits import (  # type: ignore[import-not-found]
+            DraftLogitsCache,
+        )
+
+        speculator.draft_logits = DraftLogitsCache(2, 2, 1031, dtype=torch.float32, fill=0.0, device=DEVICE)
+        draft_logits = speculator.draft_logits.values
         speculator.use_fp64_gumbel = False
         logits = torch.randn(2, 1031, device=DEVICE)
         idx_mapping = torch.tensor([1, 0], dtype=torch.int32, device=DEVICE)
@@ -613,8 +626,8 @@ class TestGumbelSampling:
 
         assert sampled.shape == (2,)
         assert ((sampled >= 0) & (sampled < logits.shape[-1])).all()
-        torch.testing.assert_close(speculator.draft_logits[idx_mapping.long(), 1], logits, rtol=0, atol=0)
-        assert (speculator.draft_logits[:, 0] == 0).all()
+        torch.testing.assert_close(draft_logits[idx_mapping.long(), 1], logits, rtol=0, atol=0)
+        assert (draft_logits[:, 0] == 0).all()
 
     @pytest.mark.parametrize("temp", [0.5, 2.0])
     @pytest.mark.parametrize("vocab_size", [31, 1031])
@@ -650,10 +663,11 @@ class TestGumbelSampling:
             expanded_local_pos=torch.arange(num_steps + 1, dtype=torch.int32, device=DEVICE).repeat(num_reqs),
             seed=seed,
             num_speculative_steps=num_steps,
+            use_entropy_verify=False,
         )
-        sampled, counts = rejection_sample(**inputs, draft_logits=cache, temperature=temperature)
+        sampled, counts = rejection_sample(**inputs, draft_logits_cache=cache, temperature=temperature)
         expected, expected_counts = rejection_sample(
-            **inputs, draft_logits=cache / temp, temperature=torch.ones_like(temperature)
+            **inputs, draft_logits_cache=cache / temp, temperature=torch.ones_like(temperature)
         )
         assert torch.equal(counts, expected_counts)
         # Output slots after the first rejection are unspecified.
@@ -713,3 +727,34 @@ class TestGumbelSampling:
         s2 = gumbel_sample(logits, expanded_idx_mapping, high_temp, seed, pos, apply_temperature=True)
         torch.npu.synchronize()
         assert (s2 >= 0).all() and (s2 < vocab_size).all()
+
+    def test_categorical_sample_fp32_rounding_avoids_oob_and_zero_mass_blocks(self):
+        """Real [0, 1) FP32 rounding must not emit OOB or zero-mass tokens."""
+        # 66 * 8192 + 4608: 67 coarse blocks (PADDED_NUM_BLOCKS=128); fine
+        # blocks 5..7 of partial tail block 66 lie past vocab_size.
+        vocab_size = 66 * 8192 + 4608
+        logits = torch.full((2, vocab_size), float("-inf"), dtype=torch.float32, device=DEVICE)
+
+        # Row 0: coarse-block rounding (tl.sum > block_prefix[66]) with
+        # zero-mass trailing block 66.
+        logits[0, 5] = 0.0
+        coarse_blocks = torch.tensor([1, 65], dtype=torch.int64, device=DEVICE)
+        logits[0, coarse_blocks * 8192 + 123] = math.log(0.75 * 2**-24)
+
+        # Row 1: fine-block rounding inside partial tail coarse block 66
+        # (block_threshold > fine_prefix[-1]).
+        logits[1, 5] = 0.97
+        fine_offsets = 66 * 8192 + torch.arange(5, dtype=torch.int64, device=DEVICE) * 1024 + 77
+        logits[1, fine_offsets] = torch.tensor([0.0, -1.05, -1.24, -0.44, -2.89], dtype=torch.float32, device=DEVICE)
+
+        sampled = categorical_sample(
+            logits,
+            torch.tensor([0, 1], dtype=torch.int32, device=DEVICE),
+            torch.ones(2, dtype=torch.float32, device=DEVICE),
+            torch.tensor([42, 42], dtype=torch.int64, device=DEVICE),
+            torch.tensor([13740194, 13740194], dtype=torch.int32, device=DEVICE),
+            apply_temperature=True,
+            is_drafting=False,
+        )
+        torch.npu.synchronize()
+        assert sampled.cpu().tolist() == [65 * 8192 + 123, 66 * 8192 + 4 * 1024 + 77]

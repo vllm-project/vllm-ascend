@@ -19,13 +19,13 @@ MEMFABRIC_ROLE_DECODE = "Decode"
 _VALID_MEMFABRIC_ROLES = (MEMFABRIC_ROLE_PREFILL, MEMFABRIC_ROLE_DECODE)
 # MemFabric data-path protocol, selected via kv_connector_extra_config so this
 # module never needs to branch on machine type: sdma/device_rdma for A3 nodes,
-# device_urma for A5 nodes.
+# device_urma for 950PR&950DT Products.
 _VALID_MEMFABRIC_TRANSFER_PROTOCOLS = ("sdma", "device_rdma", "device_urma")
 _DEFAULT_MEMFABRIC_TRANSFER_PROTOCOL = "sdma"
 
 
 class MemfabricBackend:
-    """Normalize the MemFabric API used by the SFA PD connector."""
+    """Normalize the MemFabric API used by PD connectors."""
 
     def __init__(self, engine: Any, advertised_rpc_port: int):
         self._engine = engine
@@ -36,6 +36,19 @@ class MemfabricBackend:
 
     def register_memory(self, ptr: int, size: int) -> int:
         return 0 if self._engine.register_memory(ptr, size) == 0 else -1
+
+    def batch_transfer_sync_write(
+        self,
+        session_id: str,
+        local_buffers: list[int],
+        peer_buffers: list[int],
+        length_list: list[int],
+    ) -> int:
+        status = self._engine.batch_transfer_sync_write(session_id, local_buffers, peer_buffers, length_list)
+        if status:
+            logger.error("MemFabric WRITE failed (ret=%s) for session %s", status, session_id)
+            return -1
+        return 0
 
     def batch_transfer_sync_read(
         self,
@@ -66,6 +79,7 @@ class GlobalMemfabricTE:
     def __init__(self):
         self._engine: MemfabricBackend | None = None
         self._role: str | None = None
+        self._store_server_role = MEMFABRIC_ROLE_PREFILL
         self._device_id: int | None = None
         self._transfer_protocol: str | None = None
         self._hostname: str | None = None
@@ -86,18 +100,21 @@ class GlobalMemfabricTE:
         role: str,
         device_id: int,
         transfer_protocol: str | None = None,
+        store_server_role: str = MEMFABRIC_ROLE_PREFILL,
     ) -> None:
         """Bind this process singleton to one MemFabric role, device and protocol.
 
         ``transfer_protocol`` comes from
         ``kv_connector_extra_config["memfabric_transfer_protocol"]`` and selects
         the data path: ``sdma``/``device_rdma`` for A3 nodes, ``device_urma``
-        for A5 nodes. It defaults to ``sdma``, the memfabric_hybrid library
+        for 950PR&950DT Products. It defaults to ``sdma``, the memfabric_hybrid library
         default, so launch scripts pick the value per machine type instead of
         this module branching on hardware.
         """
         if role not in _VALID_MEMFABRIC_ROLES:
             raise ValueError(f"Invalid MemFabric role {role!r}; expected one of {_VALID_MEMFABRIC_ROLES}")
+        if store_server_role not in _VALID_MEMFABRIC_ROLES:
+            raise ValueError(f"Invalid MemFabric store_server_role {store_server_role!r}")
         if device_id < 0:
             raise ValueError(f"MemFabric device_id must be non-negative, got {device_id}")
         protocol = (transfer_protocol or _DEFAULT_MEMFABRIC_TRANSFER_PROTOCOL).strip().lower()
@@ -109,19 +126,21 @@ class GlobalMemfabricTE:
 
         with self._engine_lock:
             configured = self._role is not None
-            if configured and (role, device_id, protocol) != (
+            if configured and (role, device_id, protocol, store_server_role) != (
                 self._role,
                 self._device_id,
                 self._transfer_protocol,
+                self._store_server_role,
             ):
                 raise RuntimeError(
                     "MemFabric transfer engine is already configured for "
                     f"role={self._role}, device_id={self._device_id}, "
-                    f"transfer_protocol={self._transfer_protocol}; cannot "
+                    f"transfer_protocol={self._transfer_protocol}, store_server_role={self._store_server_role}; cannot "
                     f"reconfigure it for role={role}, device_id={device_id}, "
-                    f"transfer_protocol={protocol}"
+                    f"transfer_protocol={protocol}, store_server_role={store_server_role}"
                 )
             self._role = role
+            self._store_server_role = store_server_role
             self._device_id = device_id
             self._transfer_protocol = protocol
 
@@ -167,7 +186,7 @@ class GlobalMemfabricTE:
             )
         except ImportError as exc:
             raise ImportError(
-                "Please install memfabric_hybrid (memfabric-hybrid) to use SfaRemoteD2HConnector."
+                "Please install memfabric_hybrid (memfabric-hybrid) to use MemFabric KV transfer."
             ) from exc
 
         # Match the MemFabric initialization sequence used by its examples.
@@ -190,7 +209,7 @@ class GlobalMemfabricTE:
             hostname,
             self._role,
             self._device_id,
-            store_server_role=MEMFABRIC_ROLE_PREFILL,
+            store_server_role=self._store_server_role,
             data_op_type=data_op_type,
         )
         if ret != 0:

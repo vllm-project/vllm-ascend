@@ -2,113 +2,75 @@
 
 This document provides instructions for contributors to the vLLM Ascend project. Please read and follow these guidelines to ensure code quality, maintainability, and consistency.
 
+Read linked documentation when it applies to the current task, using the relevant sections. Continue authorized local implementation and validation while preparing the evidence needed for PR review.
+
+**Before opening a PR — do these in order, they are not optional:**
+
+1. `bash format.sh ci`
+2. If the PR adds a test file, register it as described under [Testing](tests/AGENTS.md) (`estimated_times.yaml`, plus `test_config.yaml` for A5)
+3. Decide on a release note by writing the user sentence in [Release Notes](release_notes/AGENTS.md). No user sentence means no fragment.
+4. Fill in the [PR template](.github/PULL_REQUEST_TEMPLATE.md), including the explicit release note decision
+5. Title the PR with a change-type tag from the accepted list in [Commit Messages and Pull Requests](#commit-messages-and-pull-requests)
+
+**After opening it:** CI is comment-driven and does not start when you push, and merging needs maintainers (a run-scope label, owner approvals). Do not work this out from memory: read the bot's comments on the PR and do what they ask, and say in the PR when a maintainer's action is needed.
+
 ---
 
 ## Table of Contents
 
-- [Setup and Environment](#setup-and-environment)
-    - [Environment Variables](#environment-variables)
-    - [Environment Variable Review Requirement](#environment-variable-review-requirement)
-- [Testing](#testing)
-    - [Unit and System Tests](#unit-and-system-tests)
-    - [Running Tests](#running-tests)
+- [Domain-specific instructions](#domain-specific-instructions)
 - [Code Style](#code-style)
+    - [Rules Enforced by Lint](#rules-enforced-by-lint)
     - [Python Conventions](#python-conventions)
     - [Naming Conventions](#naming-conventions)
-- [NPU-Specific Considerations](#npu-specific-considerations)
-    - [Tensor item() Operations](#tensor-item-operations)
-    - [Memory and Performance](#memory-and-performance)
-- [Model and Plugin Architecture](#model-and-plugin-architecture)
-    - [vLLM Ascend Plugin Architecture](#vllm-ascend-plugin-architecture)
-    - [Patching Requirement](#patching-requirement)
-    - [Model Runner Changes](#model-runner-changes)
 - [Commit Messages and Pull Requests](#commit-messages-and-pull-requests)
+    - [Duplicate-work checks](#duplicate-work-checks)
     - [Commit Message Format](#commit-message-format)
-- [Review Checklist](#review-checklist)
-    - [Code Quality](#code-quality)
-    - [Testing](#testing-1)
-    - [Documentation](#documentation)
-    - [NPU Considerations](#npu-considerations)
-    - [Commit and PR](#commit-and-pr)
+    - [Pull Request Title Format](#pull-request-title-format)
+    - [Pull Request Template](#pull-request-template)
 - [Quick Start for Contributors](#quick-start-for-contributors)
 - [References](#references)
 
 ---
 
-## Setup and Environment
+## Domain-specific instructions
 
-### Environment Variables
+Before making or reviewing changes, identify the affected components and read the relevant instructions below.
+Read the applicable `AGENTS.md` files in order from the repository root down to each affected directory.
 
-All environment variables must be defined in `vllm_ascend/envs.py` using the centralized `env_variables` dictionary.
+| Task | Instructions |
+| --- | --- |
+| Adding or reviewing configuration options or environment variables | [Environment variable restrictions](vllm_ascend/AGENTS.md#no-new-environment-variables) and [configuration review](vllm_ascend/AGENTS.md#configuration-review-requirement) |
+| Choosing an integration approach or adapting a model | [Plugin architecture and model adaptation](vllm_ascend/AGENTS.md#vllm-ascend-plugin-architecture) |
+| NPU tensor reads, memory use or performance | [Synchronization](vllm_ascend/AGENTS.md#tensor-item-operations) and [memory and performance](vllm_ascend/AGENTS.md#memory-and-performance) |
+| Triton operators, callers, dispatch, tests or JIT warmup | [Triton](vllm_ascend/ops/AGENTS.md#triton-operators) |
+| TileLang operators, callers, dispatch, tests or JIT warmup | [TileLang](vllm_ascend/ops/AGENTS.md#tilelang-operators) |
+| Attention backends | [Plugin guidelines](vllm_ascend/AGENTS.md) and, where applicable, [context parallel attention](docs/source/developer_guide/Design_Documents/context_parallel.md#attention-execution) or [full graph replay](docs/source/developer_guide/Design_Documents/ACL_Graph.md#host-side-attention-parameter-update-for-full-graph-replay) |
+| Model runner and worker behavior | [Model runner](vllm_ascend/worker/AGENTS.md) |
+| Upstream patches | [Patches](vllm_ascend/patch/AGENTS.md) |
+| Choosing or running checks, adding or modifying tests | [Testing](tests/AGENTS.md) |
+| Writing or updating documentation | [Writing documentation](docs/source/developer_guide/contribution/doc_writing.md) |
+| Adding, moving or reviewing coding agent instructions and skills | [Editing agent instructions](docs/source/developer_guide/contribution/editing_agent_instructions.md) |
+| Preparing or reviewing a PR | [Testing](tests/AGENTS.md) and [release note decision](release_notes/AGENTS.md) |
+| Writing a release note or managing a release | [Release notes and release management skill](release_notes/AGENTS.md) |
 
-**Requirements:**
-
-- Add documentation for each environment variable in the `env_variables` dict comment
-- Specify default values and valid ranges
-- Indicate whether the variable is sensitive (credentials, keys)
-
-**Example:**
-
-```python
-import os
-
-env_variables = {
-    "VLLM_ASCEND_ENABLE_NZ": lambda: int(os.getenv("VLLM_ASCEND_ENABLE_NZ", 1)),
-    # ...
-}
-```
-
-**Never**: Hardcode environment variable names throughout the codebase. Reference them from the central module using `from vllm_ascend import envs`.
-
-### Environment Variable Review Requirement
-
-**Strict Review Required**: All new environment variables must undergo code review.
-
-Reviewers must verify:
-
-- The variable name follows the `VLLM_ASCEND_*` naming convention
-- Default value is appropriate for all supported hardware
-- Documentation is added to the `env_variables` dict
-- The variable is used in a performance-critical path
-
----
-
-## Testing
-
-### Unit and System Tests
-
-**Requirement**: All new functionality requires corresponding tests.
-
-- **Unit Tests (UT)**: Located in `tests/ut/`, cover core logic, edge cases, and error conditions
-- **System Tests (ST)**: Located in `tests/e2e/`, verify end-to-end behavior and integration points
-- **Nightly Tests**: Include benchmarks for NPU-specific code paths in `tests/e2e/nightly/`
-
-**Test Coverage Guidelines:**
-
-- New features: Tests must cover happy path and failure modes
-- Bug fixes: Tests must include a regression test for the bug
-- Performance-critical code: Include benchmarks and performance regression tests
-
-### Running Tests
-
-```bash
-
-
-# Run specific unit test file
-pytest -sv tests/ut/ops/test_prepare_finalize.py
-
-# Run specific unit test
-pytest -sv tests/ut/ops/test_prepare_finalize.py::test_prepare_inputs
-
-# Run NPU-specific tests (requires NPU hardware)
-pytest -sv tests/e2e/pull_request/one_card/aclgraph/test_aclgraph_accuracy.py::test_default_full_and_piecewise_res_consistency
-```
-
-**Requirement**: Run all tests locally before requesting review. Verify tests pass on NPU hardware for NPU-specific changes.
+For changes spanning multiple components, read all applicable guides, even when the affected files are outside the corresponding directories.
+Follow linked references as needed.
 
 ---
 
 ## Code Style
+
+### Rules Enforced by Lint
+
+`bash format.sh ci` runs the pre-commit hooks, including four repository-specific rules:
+
+- Use `import regex as re`. `import re` is forbidden.
+- Log with `from vllm.logger import logger`. `init_logger(__name__)` is forbidden in `vllm_ascend/` modules because their log records are silently dropped.
+- Never combine context managers with `and` / `or` in a `with` statement. Nest the statements instead.
+- A function longer than 100 lines needs a docstring or a comment explaining it.
+
+CI also runs mypy on Python 3.10, 3.11 and 3.12. `bash format.sh ci` does not run mypy locally, so type errors can still fail the PR.
 
 ### Python Conventions
 
@@ -120,155 +82,36 @@ pytest -sv tests/e2e/pull_request/one_card/aclgraph/test_aclgraph_accuracy.py::t
 - **Global Variables**: Avoid new global variables. Pass dependencies explicitly through function parameters.
 
     **Allowed:**
-    - Constants named `ALL_UPPER_CASE` (e.g., `MAX_BATCH_SIZE` in `envs.py`)
+    - Constants named `ALL_UPPER_CASE`
     - Immutable configuration objects
 
-    **Requires Approval:**
-    - Any new mutable global state
+    If mutable module-level state is necessary, explain its lifetime and concurrency implications in the PR.
 
-- **No Magic Numbers**: Use named constants with descriptive names:
-
-    ```python
-    # Bad
-    if seq_len > 2048: ...
-
-    # Good
-    MAX_CONTEXT_LENGTH = 2048
-    if seq_len > MAX_CONTEXT_LENGTH: ...
-    ```
-
-- **Descriptive Naming**: Use names that describe functionality, not implementation details.
-
-    ```python
-    # Bad
-    is_deepseek_v3_r1
-    flag1
-    tmp_var
-
-    # Good
-    supports_dynamic_temperature
-    uses_speculative_decoding
-    ```
+- **Constants and Naming**: Follow the surrounding module. Introduce a named constant when a number's meaning is not clear at its use site, and use names that describe functionality rather than implementation details. No lint checks this.
 
 ### Naming Conventions
 
-- **Classes**: `PascalCase` (e.g., `NPUModelRunner`, `AscendSampler`, `ACLGraphManager`)
+- **Classes**: `PascalCase` (e.g., `NPUModelRunner`, `AclGraphManager`)
 - **Functions/Methods**: `snake_case` (e.g., `forward_pass`, `compute_attention`)
-- **Constants**: `ALL_UPPER_CASE` (e.g., `MAX_BATCH_SIZE`, `VLLM_ASCEND_ENABLE_NZ`)
+- **Constants**: `ALL_UPPER_CASE`
 - **Variables**: `snake_case` (e.g., `token_ids`, `sequence_lengths`)
 
 ---
 
-## NPU-Specific Considerations
-
-### Tensor item() Operations
-
-**Warning**: `tensor.item()` operations cause synchronization overhead on NPU when the `tensor` is on device.
-
-If the `tensor` is a device tensor, calling `item()` will triggers a synchronous data transfer from NPU to CPU. This can severely degrade performance in hot paths, causing `AsyncScheduler` to block here.
-
-**Review Requirements:**
-
-1. Profile performance impact before merging
-2. Consider alternative patterns:
-    - Keep values on device when possible
-    - Batch operations to reduce sync frequency
-    - Use device-side operations (e.g., `torch.argmax`, `torch.sum`)
-3. Document when `item()` is unavoidable (e.g., logging, conditional logic)
-
-**Example Patterns:**
-
-```python
-# Bad: In hot loop - causes sync per iteration
-for tensor in tensors:
-    value = tensor.item()
-
-# Better: Batch operations - single sync
-values = [t.item() for t in tensors]  # Single batch sync
-
-# Good: Keep on device when possible
-max_value = torch.max(tensor)  # No sync needed
-if max_value > threshold:  # Comparison can stay on device
-    ...
-```
-
-### Memory and Performance
-
-Additional NPU-specific best practices:
-
-- Avoid CPU-NPU memory transfers in hot paths
-- Prefer in-place operations where safe (e.g., `x.add_()`, `x.mul_()`)
-- Monitor memory fragmentation, especially for long-running processes
-- Test with realistic workloads on actual NPU hardware (Ascend 910B/C)
-
----
-
-## Model and Plugin Architecture
-
-### vLLM Ascend Plugin Architecture
-
-vLLM Ascend is a **hardware plugin** that integrates with upstream vLLM via the pluggable hardware interface. It does not add new model files directly.
-
-**Required Pattern**: Model-specific functionality should be implemented via:
-
-1. **Patching** (in `vllm_ascend/patch/`):
-    - `vllm_ascend/patch/platform/` - Platform-level patches (distributed, scheduling)
-    - `vllm_ascend/patch/worker/` - Worker-level patches (model-specific behavior)
-    - Example: `patch_deepseek.py` modifies upstream Deepseek model behavior
-    - Patch is not the best solution for all cases. Use it when necessary.
-
-2. **Inheritance**:
-    - `NPUModelRunner(GPUModelRunner)` - Extend vLLM model runner with NPU-specific behavior
-    - `AscendSampler` - Extend vLLM sampler with NPU-specific operations
-    - Add NPU-specific components via composition (e.g., `AclGraphManager`)
-    - Custom Operators - NPU-specific custom operators (e.g., `AscendRMSNorm`)
-
-3. **External upstream contributions** where appropriate
-
-### Patching Requirement
-
-**Strict Review Required**: All new patches must undergo thorough architectural review.
-
-Reviewers must verify:
-
-- The patch targets the correct upstream component
-- The patch is minimal and focused
-- Performance implications are understood
-- A long-term plan exists for upstream contribution
-
-**Example Patch Pattern:**
-
-```python
-# vllm_ascend/patch/worker/patch_deepseek.py
-from vllm.model_executor.models.deepseek_v2 import DeepseekV2Model
-
-def forward(self, input_ids, positions, ...):
-    # NPU-specific forward implementation
-    ...
-
-DeepseekV2Model.forward = forward  # Patch upstream class
-```
-
-### Model Runner Changes
-
-**Strict Review Required**: All new behaviors added to `model_runner` must undergo thorough architectural review.
-
-Reviewers must verify:
-
-- The necessity of the new behavior (why can't this be in a patch?)
-- Performance implications on NPU hardware
-- Compatibility with existing model implementations
-- Long-term maintainability and test coverage
-
-**NPU Model Runner Files:**
-
-- `vllm_ascend/worker/model_runner_v1.py` - vLLM v1 model runner
-- `vllm_ascend/worker/v2/model_runner.py` - vLLM v2 model runner
-- `vllm_ascend/_310p/model_runner_310p.py` - Ascend 310P model runner
-
----
-
 ## Commit Messages and Pull Requests
+
+### Duplicate-work checks
+
+Before proposing a PR, run these checks:
+
+```bash
+gh issue view <issue_number> --repo vllm-project/vllm-ascend --comments
+gh pr list --repo vllm-project/vllm-ascend --state open --search "<issue_number> in:body"
+gh pr list --repo vllm-project/vllm-ascend --state open --search "<short area keywords>"
+```
+
+- If an open PR already addresses the same fix, do not open another.
+- If your approach is materially different, explain the difference in the issue.
 
 ### Commit Message Format
 
@@ -278,64 +121,25 @@ Follow the [Conventional Commits](https://www.conventionalcommits.org/) format a
 git commit -s -m "<type>: <summary>" -m "<body - explaining what changed and why>"
 ```
 
-Or using the full message format:
-
-```txt
-<type>: <summary>
-
-<body - explaining what changed and why>
-
-Signed-off-by: Your Name <your.email@example.com>
-```
-
 **Valid Types**: `feat`, `fix`, `perf`, `refactor`, `test`, `docs`, `chore`
 
-**Good Examples:**
+The `type:` prefix is a convention; CI does not check commit messages. The sign-off (DCO) is required: `-s` adds it, and the local pre-commit hook adds it if you forget.
 
-```txt
-feat(npu): add flash attention support for Ascend CANN
-
-- Implements FlashAttention-2 kernel for NPU backend
-- Reduces memory usage by 30% compared to baseline
-
-fix(model_runner): correct padding token handling
-
-- Fixes token padding that caused incorrect attention masks
-- Addresses issue #1234
-
-perf: avoid CPU-NPU sync in attention computation
-
-- Inline computation to avoid tensor.item() calls
-- Improves throughput by 15%
-```
-
-**Bad Examples:**
-
-```txt
-fix bug
-add feature
-update code
-```
+Follow the [commit message guidelines](docs/source/developer_guide/contribution/pull_requests.md#commit-messages-and-dco) for the problem, fix, and validation.
 
 ### Pull Request Title Format
 
-PR titles should follow the format: `[Type][Module] Description`
+Include one change-type tag in the PR title. The CI title check accepts exactly these ten, case-insensitively:
 
-- **Type**: The type of change (e.g., `CI`, `Doc`, `BugFix`, `Feat`, `Platform`, `Refactor`)
-- **Module**: The affected module (optional, e.g., `Misc`, `Model`, `Worker`)
-- **Description**: Brief description of the change
+`[BugFix]`, `[Performance]`, `[Test]`, `[CI]`, `[Feature]`, `[Doc]`, `[Misc]`, `[Community]`, `[Refactor]`, `[Revert]`
 
-**Examples:**
-
-- `[Doc][Misc] Update contribution guidelines`
-- `[BugFix] Fix CPU binding logic`
-- `[CI] Update image build workflow`
+A title without one of them fails the check. A bracketed tag naming the module may sit next to it, as in `[BugFix][KV Pool] ...`. This differs from the `type:` prefix used in commit messages.
 
 ### Pull Request Template
 
 When creating a PR, please follow the template in `.github/PULL_REQUEST_TEMPLATE.md` and ensure the following sections are completed:
 
-> **Note**: The PR description will be automatically updated by GitHub Actions to include vLLM version info at the bottom. If you update the PR description via API or CLI, make sure to preserve the `- vLLM version:` and `- vLLM main:` lines.
+> **Note**: A bot rewrites the PR description on every push. It removes all HTML comments and every line starting with `- vLLM`, then appends the `- vLLM main:` line. If you update the description via API or CLI, keep that line.
 
 - **What this PR does / why we need it?** - Clearly describe the changes and their purpose
 - **Does this PR introduce _any_ user-facing change?** - Indicate if there are any user-visible changes
@@ -344,71 +148,30 @@ When creating a PR, please follow the template in `.github/PULL_REQUEST_TEMPLATE
     - Manual testing: provide the test steps and commands
     - CI testing: indicate if only CI verification is needed
 
----
+    **Only report test runs you actually performed.** Without NPU hardware, write "CI testing only" and let CI produce the hardware evidence — never claim NPU or performance results that were not produced.
 
-## Review Checklist
+If the change renames or deletes files, update `.github/CODEOWNERS` in the same PR; entries pointing at removed paths fail the CI gate for everyone (see the [CODEOWNERS approval gate](docs/source/developer_guide/contribution/pull_requests.md#codeowners-approval-gate)).
 
-Before merging, verify:
-
-### Code Quality
-
-- [ ] Code follows style guidelines (naming, imports, no magic numbers)
-- [ ] No global state added without justification
-- [ ] Patching pattern used correctly (if applicable)
-- [ ] No direct model file additions
-
-### Testing
-
-- [ ] New tests added for new functionality (`tests/ut/` or `tests/e2e/`)
-- [ ] Existing tests pass
-- [ ] NPU-specific tests verified on actual hardware
-- [ ] Performance benchmarks included where applicable
-
-### Documentation
-
-- [ ] Environment variables documented
-- [ ] Public APIs documented
-- [ ] User-facing changes reflected in docs
-
-### NPU Considerations
-
-- [ ] `tensor.item()` usage reviewed for performance impact
-- [ ] No unnecessary CPU-NPU transfers in hot paths
-- [ ] Memory usage verified on NPU hardware
-
-### Commit and PR
-
-- [ ] Commit messages are clear and descriptive, following Conventional Commits format
-- [ ] **All commits are signed off** (`git commit -s`)
-- [ ] PR is created from your fork repository, not directly from the main repository
-- [ ] PR description is complete, following the PR template
-- [ ] All review comments addressed
+Document public APIs and reflect user-facing behavior changes in the project docs.
 
 ---
 
 ## Quick Start for Contributors
 
-1. Install development dependencies: `pip install -e .[dev]`
-2. Run tests: `pytest tests/`
-3. Check linting: `ruff check vllm_ascend/`
-4. Format code: `ruff format vllm_ascend/`
-5. Make your changes following guidelines in this document
-6. Add tests for new behavior
-7. Run full test suite before committing
-8. Commit with sign-off: `git commit -s`
-9. Run linting check before pushing:
-   ```bash
-   bash format.sh ci
-   ```
-   > **Note**: This check is required for **all file types**, including markdown files. If `markdownlint` modifies files, re-add them with `git add` and commit again.
-10. Push to your fork repository (NOT the main repository):
+For environment setup, use the [contribution guide](docs/source/developer_guide/contribution/setup.md) as needed.
 
-   ```bash
-   git remote add myfork https://github.com/YOUR_USERNAME/vllm-ascend.git
-   git push -u myfork your-branch-name
-   ```
+Before pushing, run the required checks for all file types, including Markdown:
 
-11. Create a PR from your fork to the main repository with clear description
+```bash
+pip install -r requirements-lint.txt  # first-time setup
+bash format.sh ci
+```
+
+Inspect any formatter changes and include them in the commit.
+
+If `format.sh ci` fails, fix real lint and format errors. Exception: the `gitleaks-offline-scan` hook can fail locally for environment or git-history reasons even when no secret was added — if gitleaks is the only failure and the diff adds no secrets, proceed and let CI confirm.
+
+Push to your fork and create the PR against the upstream repository, following the commit and PR requirements above.
 
 ---
 

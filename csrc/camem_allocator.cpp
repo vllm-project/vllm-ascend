@@ -26,6 +26,10 @@ extern "C" {
 #include <sys/types.h>
 #include "acl/acl.h"
 
+#ifdef VLLM_ASCEND_GUARD_DIRECT_KERNEL_SOC
+extern "C" bool direct_kernel_soc_query_failed() noexcept;
+#endif
+
 // Global references to Python callables
 // NOTE: this is borrowed reference, so we don't need to DECREF them.
 // This brings the limitation that the allocator needs to be singleton.
@@ -85,6 +89,12 @@ void unmap_and_release(unsigned long long device, ssize_t size,
   // std::cout << "unmap_and_release: device=" << device << ", size=" << size <<
   // ", d_mem=" << d_mem << ", p_memHandle=" << p_memHandle << std::endl;
   ensure_context(device);
+  // Sleep already unmapped this allocation and freed its physical memory,
+  // keeping only the virtual address. A tensor freed while asleep reaches
+  // here again through my_free, which then only has the address to release.
+  if (p_memHandle == nullptr || *p_memHandle == nullptr) {
+    return;
+  }
   aclError error_code = aclrtUnmapMem(d_mem);
   if (error_code != 0) {
     throw std::runtime_error("aclrtUnmapMem failed with acl error code: " +
@@ -95,6 +105,8 @@ void unmap_and_release(unsigned long long device, ssize_t size,
     throw std::runtime_error("aclrtFreePhysical failed with acl error code: " +
                             std::to_string(error_code) + " " + __FILE__ + ":" + std::to_string(__LINE__));
   }
+  // create_and_map stores a new handle here on wake-up.
+  *p_memHandle = nullptr;
 }
 
 PyObject* create_tuple_from_c_integers(unsigned long long a,
@@ -337,6 +349,14 @@ static struct PyModuleDef camem_allocator_module = {
     "CANN-mem-based allocator for NPUPluggableAllocator", -1, module_methods};
 
 PyMODINIT_FUNC PyInit_vllm_ascend_C(void) {
+#ifdef VLLM_ASCEND_GUARD_DIRECT_KERNEL_SOC
+  if (direct_kernel_soc_query_failed()) {
+    PyErr_SetString(PyExc_ImportError,
+                    "aclrtGetSocName returned no SoC name while initializing "
+                    "Ascend direct kernels. Check the CANN runtime and NPU device access.");
+    return nullptr;
+  }
+#endif
   // Initialize the module
   PyObject* module = PyModule_Create(&camem_allocator_module);
   if (!module) {
