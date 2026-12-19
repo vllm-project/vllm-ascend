@@ -110,6 +110,36 @@ def _num_local_experts(model_state: EplbModelState) -> int:
     return model_state.physical_to_logical_map.shape[1] // get_ep_group().world_size
 
 
+def _pause_faulted_worker_watchdogs() -> None:
+    """Pause local NPU group watchdogs without stopping device tasks.
+
+    STOP cannot interrupt an event query already sleeping in PTA. The existing
+    restart_device recovery path restores RUN after clearing each work list.
+    """
+    try:
+        from torch.distributed.distributed_c10d import _pg_map
+        from torch_npu.npu._recovery import WATCHDOG_STATUS_STOP
+
+        npu_device = torch.device("npu")
+        groups = tuple(_pg_map)
+    except Exception:
+        logger.exception("[FT] Cannot enumerate NPU watchdogs; preserving original worker fault")
+        return
+
+    stopped = 0
+    failed = 0
+    for pg in groups:
+        try:
+            if npu_device not in pg._device_types:
+                continue
+            pg._get_backend(npu_device).set_watchdog_status(WATCHDOG_STATUS_STOP)
+            stopped += 1
+        except Exception:
+            failed += 1
+            logger.exception("[FT] Cannot pause NPU watchdog; continuing with remaining groups")
+    logger.warning("[FT] Fault-time watchdog pause: stopped=%s failed=%s", stopped, failed)
+
+
 def fault_barrier_wrapper(method: Callable):
     """Mark the worker faulted and report it; reset only after a recovery command."""
 
@@ -131,6 +161,7 @@ def fault_barrier_wrapper(method: Callable):
                     raise exc
                 sentinel.worker_faulted = True
                 sentinel.fault_info = f"{type(exc).__name__}: {exc}"
+                _pause_faulted_worker_watchdogs()
                 logger.warning("[FT] Marking %s faulted after: %s", rank_desc, exc)
                 # Drop the frames that pin device tensors of the broken stream.
                 exc.__traceback__ = None
