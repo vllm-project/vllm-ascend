@@ -100,6 +100,13 @@ On both endpoints, set `transfer_backend` to `"memfabric"` in the Mooncake conne
 on both endpoints to push each layer from Prefill as it becomes ready, and use the
 [D-first proxy](layerwise_and_sparse_kv_cache_offloading.md#4-start-the-pd-proxy).
 
+For MemFabric P/D, Decode uses the SHARED scene by default. To use a local
+Host pool per TP rank, set `"tp_shared_pool": false` in the **HiSparseConnector**
+child's `kv_connector_extra_config`. This selects the LOCAL scene with
+`OFFLOAD_FLAG_GIANT_PAGE`. Reserve enough static huge pages on each Decode
+host for all local ranks before starting the service. Each rank allocates
+its own pool rounded up to a whole GiB.
+
 ### Combining HiSparse with AscendStore
 
 AscendStore saves and restores Host Source and NPU Indexer pages. HiSparse
