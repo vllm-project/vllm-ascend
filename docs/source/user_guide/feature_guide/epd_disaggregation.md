@@ -42,7 +42,7 @@ It does not forward requests between the proxy and PD.
 
 ## Requirements
 
-- Install compatible vLLM, vLLM Ascend, CANN, and Mooncake builds. See [Install Mooncake](../../tutorials/features/pd_disaggregation_mooncake_multi_node.md#install-mooncake)
+- Install compatible vLLM, vLLM Ascend, CANN, and Mooncake builds. See [Install Mooncake](../../tutorials/features/pd_disaggregation_mooncake_multi_node.md#4-mooncake-component-preparation)
   for installation guidance.
 - Each producer must use TP=1, PP=1, and DP=1. Scale encoding by starting
   independent producer instances.
@@ -100,7 +100,7 @@ Before serving:
    Host-memory allocation or mapping.
 4. Mount the devices, driver libraries, configuration files such as
    `/etc/hccn.conf`, and network resources required by the chosen path, following
-   the [container guide](../../tutorials/features/pd_disaggregation_mooncake_multi_node.md#run-with-docker).
+   the [container guide](../../tutorials/features/pd_disaggregation_mooncake_multi_node.md#3-container-environment-preparation).
    Keep the driver, userspace libraries, and Mooncake build compatible.
 
 The connector leaves `HCCL_INTRA_PCIE_ENABLE`, `HCCL_INTRA_ROCE_ENABLE`,
