@@ -1,0 +1,4 @@
+pr: 27116
+entries:
+  - category: bugfix
+    text: Fixed a startup failure where the first request could fail after V2 kernel warmup was skipped due to insufficient NPU memory.
