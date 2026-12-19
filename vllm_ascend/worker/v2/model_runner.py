@@ -141,6 +141,7 @@ from vllm_ascend.worker.v2.attn_utils import (
     initialize_kernel_block_table_buffers,
     skip_ring_state_update,
 )
+from vllm_ascend.worker.v2.dflash_lengths import _can_reuse_dflash_lengths, _refresh_dflash_lengths
 from vllm_ascend.worker.v2.eplb import AscendEPLBController
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers, align_mamba_prefill_checkpoints
 from vllm_ascend.worker.v2.kv_connector import MambaCopyKVConnector, needs_mamba_state_copy_after_load
@@ -1056,8 +1057,25 @@ class NPUModelRunner(GPUModelRunner):
         assert num_tokens > 0
 
         req_ids = batch_req_state.req_ids
-
-        self._update_seq_lens_cpu(scheduler_output, req_ids)
+        reuse_lengths = (
+            getattr(getattr(self, "ascend_config", None), "enable_dflash_target_length_reuse", False) is True
+            and self.speculative_config is not None
+            and self.speculative_config.method == "dflash"
+            and self.speculator is not None
+            and self.pcp_manager is None
+            and getattr(self.model_config.hf_text_config, "model_type", None) == "qwen3_5_moe_text"
+            and self.parallel_config.pipeline_parallel_size == self.parallel_config.data_parallel_size == 1
+            and self.parallel_config.decode_context_parallel_size == 1
+            and self.adaptive_verification is None
+            and batch_desc.cg_mode == CUDAGraphMode.FULL
+            and graph_num_reqs in (None, len(req_ids))
+            and num_tokens == num_tokens_after_padding
+            and not batch_req_state.has_prefill
+            and not self._can_skip_spec_cpu_length_sync()
+            and _can_reuse_dflash_lengths(req_ids, scheduler_output, self.speculative_config.num_speculative_tokens)
+        )
+        if not reuse_lengths:
+            self._update_seq_lens_cpu(scheduler_output, req_ids)
 
         num_scheduled_tokens_np = batch_req_state.num_scheduled_tokens
         idx_mapping_np = batch_req_state.idx_mapping_np
@@ -1073,14 +1091,15 @@ class NPUModelRunner(GPUModelRunner):
                 ],
                 dtype=np.int32,
             )
-        attn_state = build_attn_state(
-            self.vllm_config,
-            self.input_buffers.seq_lens_np,
-            num_reqs,
-            num_scheduled_tokens_np,
-            num_valid_tokens,
-            kv_cache_config=self.kv_cache_config,
-        )
+        if not reuse_lengths:
+            attn_state = build_attn_state(
+                self.vllm_config,
+                self.input_buffers.seq_lens_np,
+                num_reqs,
+                num_scheduled_tokens_np,
+                num_valid_tokens,
+                kv_cache_config=self.kv_cache_config,
+            )
 
         # Get the number of draft tokens for each request.
         draft_tokens = scheduler_output.scheduled_spec_decode_tokens
@@ -1245,6 +1264,20 @@ class NPUModelRunner(GPUModelRunner):
             self.model_state.num_new_sampled_tokens_per_step,
         )
 
+        # The indices, query offsets, positions and token assembly above use
+        # device counters on the ordered compute stream. Wait for the separate
+        # D2H snapshot only when the host needs the post-rejection counts.
+        if reuse_lengths:
+            _refresh_dflash_lengths(self, req_ids, num_scheduled_tokens_np)
+            attn_state = build_attn_state(
+                self.vllm_config,
+                self.input_buffers.seq_lens_np,
+                num_reqs,
+                num_scheduled_tokens_np,
+                num_valid_tokens,
+                kv_cache_config=self.kv_cache_config,
+            )
+
         # CPU upper bound on seq_lens (num_computed_tokens + num_scheduled_tokens).
         # Added by vLLM PR #40654 to avoid GPU->CPU sync for seq_lens.
         num_computed_tokens_np = self.req_states.num_computed_tokens_np[idx_mapping_np]
@@ -1306,6 +1339,11 @@ class NPUModelRunner(GPUModelRunner):
             # extra attributes for ascend npus.
             seq_lens_np=self.input_buffers.seq_lens_np,
             attn_state=attn_state,
+            dflash_target_lengths=(
+                self.input_buffers.seq_lens_np[:num_reqs].tolist()
+                if reuse_lengths and num_reqs == num_reqs_padded
+                else None
+            ),
         )
         # vLLM main (#57980) dropped the module-level maybe_partition_pcp_batch
         # helper; PCPManager.partition_batch now takes the batch descriptor.

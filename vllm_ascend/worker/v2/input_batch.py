@@ -95,6 +95,7 @@ class AscendInputBatch(InputBatch):
     # attn_state is used to build attention metadata.
     attn_state: AscendAttentionState | None = None
     is_dummy: bool = False
+    dflash_target_lengths: list[int] | None = None
     mamba_prefill_checkpoints: dict[int, dict[int, tuple[int, int]]] | None = None
 
     @classmethod

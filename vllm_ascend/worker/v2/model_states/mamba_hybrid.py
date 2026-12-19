@@ -566,7 +566,14 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
                 raise RuntimeError("Mamba prefill checkpoint expects uncaptured standalone prefill")
         elif pcp_context is None and len(attn_groups) > 1:
             build_groups, followers = _partition_gdn_groups(attn_groups)
+        exact = getattr(input_batch, "dflash_target_lengths", None)
+
+        def mark_target_lengths(group_idx, common):
+            common.dflash_target_lengths = (common.seq_lens, exact)
+
+        reuse_lengths = exact is not None and not for_capture and num_reqs == len(exact)
         metadata = build_attn_metadata(
+            common_metadata_callback=mark_target_lengths if reuse_lengths else None,
             attn_groups=build_groups,
             mamba_prefill_checkpoints=checkpoints,
             num_reqs=num_reqs,
