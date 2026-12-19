@@ -28,8 +28,9 @@ from vllm_ascend.ops.triton.hisparse import (
 
 _SORT_MIN_DIRECT_TILES = 64 * 1024
 _SORT_BUFFER_LIMIT_BYTES = 768 * 1024
-# Bound sequential writes per tile on the arch22 decode path.
-_BATCH_INVALIDATE_MAX_WRITES = 64
+# Amortize arch22 program setup for decode writes and medium prefill tails,
+# while retaining the sorted/direct paths for larger batches.
+_BATCH_INVALIDATE_MAX_WRITES = 1024
 _BATCH_INVALIDATE_TILE = 2048
 
 
