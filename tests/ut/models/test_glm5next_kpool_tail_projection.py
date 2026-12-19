@@ -14,9 +14,11 @@ import torch
 from torch import nn
 
 import vllm_ascend.attention.indexer_kpool as backend_module
+import vllm_ascend.ops.keypool as keypool_module
 from vllm_ascend.attention.indexer_kpool import Glm5NextKPoolIndexerBackend
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
+from vllm_ascend.ops.keypool import CannKeyPoolOp, TritonFusedKeyPoolOp
 
 HEAD_DIM = 4
 HIDDEN = 8
@@ -52,23 +54,33 @@ def _backend(monkeypatch, speculative_tokens: int = 1) -> Glm5NextKPoolIndexerBa
     return backend
 
 
+def _cann_op(backend: Glm5NextKPoolIndexerBackend) -> CannKeyPoolOp:
+    op = backend._keypool_op
+    if isinstance(op, TritonFusedKeyPoolOp):
+        op = op._fallback
+    assert isinstance(op, CannKeyPoolOp)
+    return op
+
+
 def test_weight_stacking_matches_two_projection_reference(monkeypatch):
     backend = _backend(monkeypatch)
+    cann_op = _cann_op(backend)
     expected = torch.cat(
         (backend.wk_weights_proj.weight[:HEAD_DIM].detach(), backend.index_kpool_compress_gate.detach()), dim=0
     )
-    assert backend._kg_weight is not None
-    assert backend._kg_weight.shape == (2 * HEAD_DIM, HIDDEN)
-    torch.testing.assert_close(backend._kg_weight, expected)
+    assert cann_op._kg_weight is not None
+    assert cann_op._kg_weight.shape == (2 * HEAD_DIM, HIDDEN)
+    torch.testing.assert_close(cann_op._kg_weight, expected)
 
 
 def test_plain_decode_skips_stacked_weight(monkeypatch):
     backend = _backend(monkeypatch, speculative_tokens=0)
-    assert backend._kg_weight is None
+    assert _cann_op(backend)._kg_weight is None
 
 
 def test_fused_single_gemm_matches_two_projection_reference(monkeypatch):
     backend = _backend(monkeypatch)
+    cann_op = _cann_op(backend)
     tail_hidden = torch.randn(6, HIDDEN)
 
     reference_linear = torch.nn.functional.linear
@@ -78,11 +90,11 @@ def test_fused_single_gemm_matches_two_projection_reference(monkeypatch):
         calls.append(weight)
         return reference_linear(input, weight, bias)
 
-    monkeypatch.setattr(backend_module.F, "linear", counting_linear)
-    tail_key, tail_gate = backend._project_tail_key_gate(tail_hidden, None, None, LAYERNORM_EPS)
+    monkeypatch.setattr(keypool_module.F, "linear", counting_linear)
+    tail_key, tail_gate = cann_op._project_tail_key_gate(tail_hidden, None, None, LAYERNORM_EPS)
 
     assert len(calls) == 1
-    assert calls[0] is backend._kg_weight
+    assert calls[0] is cann_op._kg_weight
     assert tail_key is not tail_gate
     assert tail_key.shape == (6, 2 * HEAD_DIM)
     assert tail_key.is_contiguous()
@@ -103,12 +115,13 @@ def test_fused_single_gemm_matches_two_projection_reference(monkeypatch):
 
 def test_fused_with_norm_returns_contiguous_key_and_strided_gate(monkeypatch):
     backend = _backend(monkeypatch)
+    cann_op = _cann_op(backend)
     tail_hidden = torch.randn(6, HIDDEN)
     norm_weight, norm_bias = backend.k_norm.weight, backend.k_norm.bias
 
-    tail_key, tail_gate = backend._project_tail_key_gate(tail_hidden, norm_weight, norm_bias, LAYERNORM_EPS)
+    tail_key, tail_gate = cann_op._project_tail_key_gate(tail_hidden, norm_weight, norm_bias, LAYERNORM_EPS)
 
-    fused = torch.nn.functional.linear(tail_hidden, backend._kg_weight).float()
+    fused = torch.nn.functional.linear(tail_hidden, cann_op._kg_weight).float()
     expected_key = torch.nn.functional.layer_norm(
         fused[:, :HEAD_DIM], (HEAD_DIM,), norm_weight, norm_bias, LAYERNORM_EPS
     )
@@ -122,7 +135,8 @@ def test_fused_with_norm_returns_contiguous_key_and_strided_gate(monkeypatch):
 
 def test_reload_refreshes_fused_weight_in_place(monkeypatch):
     backend = _backend(monkeypatch)
-    captured = backend._kg_weight
+    cann_op = _cann_op(backend)
+    captured = cann_op._kg_weight
     assert captured is not None
     assert "_kg_weight" not in dict(backend.named_buffers(recurse=False))
     assert "_kg_weight" not in dict(backend.named_parameters(recurse=False))
@@ -141,7 +155,7 @@ def test_reload_refreshes_fused_weight_in_place(monkeypatch):
                 key_rows.copy_(torch.full_like(key_rows, value))
                 gate.copy_(torch.full_like(gate, value + 1))
         backend.process_weights_after_loading()
-        assert backend._kg_weight is captured
+        assert cann_op._kg_weight is captured
         assert captured.data_ptr() == pointer
         torch.testing.assert_close(
             captured,

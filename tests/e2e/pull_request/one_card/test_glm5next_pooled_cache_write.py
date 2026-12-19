@@ -7,7 +7,7 @@ import torch
 import torch_npu  # noqa: F401
 from torch import nn
 
-from vllm_ascend.attention.indexer_kpool import Glm5NextKPoolIndexerBackend
+from vllm_ascend.ops.keypool import CannKeyPoolOp
 from vllm_ascend.ops.triton import glm5_next_cann_keypool as adapters
 
 
@@ -183,18 +183,21 @@ def test_fused_tail_write_follows_key_gate_row_strides(use_graph, norm):
 def test_fused_projection_refit_replays_with_new_weights(norm):
     dim, hidden, rows, device = 128, 64, 2, "npu"
     torch.manual_seed(0)
-    module = Glm5NextKPoolIndexerBackend.__new__(Glm5NextKPoolIndexerBackend)
-    nn.Module.__init__(module)
-    module.head_dim = dim
-    module.wk_weights_proj = nn.Linear(hidden, 2 * dim, bias=False, dtype=torch.bfloat16, device=device)
-    module.index_kpool_compress_gate = nn.Parameter(torch.randn(dim, hidden, dtype=torch.bfloat16, device=device))
-    module._head_weight_f32 = None
-    module._kg_weight = None
+    wk_weights_proj = nn.Linear(hidden, 2 * dim, bias=False, dtype=torch.bfloat16, device=device)
+    compress_gate = nn.Parameter(torch.randn(dim, hidden, dtype=torch.bfloat16, device=device))
     # Plain decode keeps the tail ring at the compress ratio and builds no
     # stacked weight, so the rollback path needs the larger ring here.
-    module.tail_cache = SimpleNamespace(ring_capacity=5, compress_ratio=4)
-    module.process_weights_after_loading()
-    assert module._kg_weight is not None
+    op = CannKeyPoolOp(
+        head_dim=dim,
+        pool_size=4,
+        wk_weights_proj=wk_weights_proj,
+        compress_gate=compress_gate,
+        compress_ape=torch.zeros(4, dim, dtype=torch.float32, device=device),
+        k_norm=nn.Identity(),
+        tail_cache=SimpleNamespace(ring_capacity=5, compress_ratio=4),
+    )
+    op.process_weights_after_loading()
+    assert op._kg_weight is not None
 
     tail_hidden = torch.randn(rows, hidden, dtype=torch.bfloat16, device=device)
     norm_weight = torch.randn(dim, dtype=torch.float32, device=device) if norm else None
@@ -203,24 +206,24 @@ def test_fused_projection_refit_replays_with_new_weights(norm):
 
     with torch.no_grad():
         # Warm up before capture so no kernel compilation lands in the graph.
-        module._project_tail_key_gate(tail_hidden, norm_weight, norm_bias, eps)
+        op._project_tail_key_gate(tail_hidden, norm_weight, norm_bias, eps)
         graph = torch.npu.NPUGraph()
         with torch.npu.graph(graph):
-            captured_key, captured_gate = module._project_tail_key_gate(tail_hidden, norm_weight, norm_bias, eps)
-        address = module._kg_weight.data_ptr()
+            captured_key, captured_gate = op._project_tail_key_gate(tail_hidden, norm_weight, norm_bias, eps)
+        address = op._kg_weight.data_ptr()
 
         # Refit the two source weights with distinct values so a refresh that
         # only reaches one half of the stacked weight cannot pass.
-        module.wk_weights_proj.weight[:dim].fill_(1.0)
-        module.index_kpool_compress_gate.fill_(2.0)
-        module.process_weights_after_loading()
-        assert module._kg_weight.data_ptr() == address
+        wk_weights_proj.weight[:dim].fill_(1.0)
+        compress_gate.fill_(2.0)
+        op.process_weights_after_loading()
+        assert op._kg_weight.data_ptr() == address
         graph.replay()
 
     expected = torch.cat(
         (
-            torch.nn.functional.linear(tail_hidden, module.wk_weights_proj.weight[:dim]),
-            torch.nn.functional.linear(tail_hidden, module.index_kpool_compress_gate),
+            torch.nn.functional.linear(tail_hidden, wk_weights_proj.weight[:dim]),
+            torch.nn.functional.linear(tail_hidden, compress_gate),
         ),
         dim=-1,
     ).float()
