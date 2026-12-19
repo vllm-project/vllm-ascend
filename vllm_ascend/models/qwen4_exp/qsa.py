@@ -2514,6 +2514,13 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         projected_index_query: torch.Tensor | None = None,
         projected_index_key: torch.Tensor | None = None,
     ) -> None:
+        # The upstream projection path calls _run_qsa directly. Tracing its
+        # warmup metadata would bake the zero-output branch into every replay.
+        # The shared-quant path already enters through an opaque custom op.
+        if torch.compiler.is_compiling():
+            return torch.ops.vllm.ascend_qsa_runtime(
+                hidden_states, positions, query, key, value, output, qkv, gate, _encode_layer_name(self.layer_name)
+            )
         metadata = get_forward_context().attn_metadata
         if isinstance(metadata, list):
             metadata = metadata[0]
@@ -2696,6 +2703,33 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             )
         restore_oscar_output_(self, output)
         maybe_save_kv_layer_to_connector(self.layer_name, list(self.kv_cache))
+
+
+def _qsa_runtime(
+    hidden_states: torch.Tensor,
+    positions: torch.Tensor,
+    query: torch.Tensor | None,
+    key: torch.Tensor | None,
+    value: torch.Tensor | None,
+    output: torch.Tensor,
+    qkv: torch.Tensor | None,
+    gate: torch.Tensor | None,
+    layer_name: LayerNameType,
+) -> None:
+    layer = get_forward_context().no_compile_layers[_resolve_layer_name(layer_name)]
+    layer._run_qsa(hidden_states, positions, query, key, value, output, qkv=qkv, gate=gate)
+
+
+def _qsa_runtime_fake(*args, **kwargs) -> None:
+    return None
+
+
+direct_register_custom_op(
+    op_name="ascend_qsa_runtime",
+    op_func=_qsa_runtime,
+    fake_impl=_qsa_runtime_fake,
+    mutates_args=["output", "gate"],
+)
 
 
 def _qsa_shared_dynamic_quant_with_output(

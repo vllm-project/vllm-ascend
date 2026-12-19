@@ -1862,6 +1862,10 @@ def _setup_compile_backend(
                 "vllm::minimax_m3_sparse_forward",
                 "vllm::minimax_m3_fused_sparse_forward",
                 "vllm::qwen_gdn_attention_core_norm_with_output",
+                # Read request-specific QSA indexer metadata outside captured graphs.
+                "vllm::ascend_qsa_shared_dynamic_quant",
+                "vllm::ascend_qsa_runtime",
+                "vllm::ascend_ple_runtime",
                 "vllm::qwen_gdn_packed_attention_core_norm_scatter_with_output",
                 "vllm::qwen_gdn_packed_attention_core_norm_with_output",
                 "vllm::step5_sparse_attention_forward",
