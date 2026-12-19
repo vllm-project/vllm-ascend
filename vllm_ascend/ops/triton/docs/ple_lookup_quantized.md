@@ -2,7 +2,7 @@
 
 ## Description
 
-- **Function**: Gather selected Qwen3.8-Flash-Next PLE embedding rows directly
+- **Function**: Gather Qwen4Exp and Qwen3.8-Flash-Next PLE embedding rows directly
   from CANN-registered host memory into a caller-provided NPU BF16 output.
   The separate `ple_lookup.py` operator handles existing BF16 storage;
   `ple_lookup_quantized.py::lookup_quantized` fuses lookup and
@@ -12,7 +12,8 @@
   INT8 uses signed codes and FP32 scales. MXFP8 decodes E4M3FN codes and
   unsigned E8M0 scales: byte `s` represents `2**(s - 127)`, including
   `s = 0`; `s = 255` represents NaN. Non-owned IDs produce zero.
-- **Algorithm flow**: One program handles one requested row, checks shard
+- **Algorithm flow**. Each program visits rows separated by the grid size.
+  For each row it checks shard
   ownership, selects the host allocation chunk through the device code pointer table,
   loads the requested columns from host and one scale per group from the rank-local NPU parameter, broadcasts scales
   across each group of 32 columns, and writes BF16 results. Columns
@@ -24,7 +25,7 @@
   dispatch is unchanged. Atlas A2 and 950PR validation is not claimed here.
 - **Production caller**: Model-specific
   `AscendPLEHostEmbedding._lookup` in `models/qwen4_exp/ple_embedding.py`, via
-  upstream synchronous PLE lookup. NPU-resident quantized PLE uses a separate
+  synchronous or prefetched host lookup. NPU-resident quantized PLE uses a separate
   PyTorch selected-row implementation and does not call this kernel.
 
 ## Parameters
@@ -42,13 +43,13 @@ All parameters are required; `is_mxfp8` is keyword-only for `lookup_quantized`.
 | `is_mxfp8` | Attribute | Select MXFP8 instead of INT8 storage | Python bool | Quantized entry only |
 
 The wrapper retains the existing lazy `init_device_properties_triton()` call
-to populate cached core counts and UB size before launch. This lookup uses a
-fixed tile size and does not use those properties to select its grid or tile.
+to populate cached core counts and UB size before launch. The grid is the smaller
+of the number of requested rows and the number of vector cores.
 
 ## Constraints
 
 - Quantized width must be positive and divisible by 32. The target model uses
-  width 160 (five scale groups); width 256 is an additional supported test case.
+  width 128 for Qwen4-35B and 160 for Qwen3.8-Flash-Next. Tests also cover width 256.
 - All device tensors must be on the same NPU. The code pointer table must contain
   at least `ceil((shard_end - shard_start) / chunk_rows)` addresses. Code chunks contain rows of
   `width` elements; the scale tensor contains rows of `width // 32` elements.
@@ -60,8 +61,10 @@ fixed tile size and does not use those properties to select its grid or tile.
   output is modified. Empty IDs perform no launch after metadata validation.
 - IDs outside the shard, including negative IDs, are zeroed. No error is raised
   for a non-owned ID because other ranks may own it. Quantized host integration
-  requires BF16 activations and ETP=TP. Lookup is synchronous; upstream async
-  pinned-host prefetch is unsupported. NPU graph replay is supported; graphs
+  requires BF16 activations and ETP=TP. When the local table belongs to a
+  later layer of a PP stage, the Ascend backbone can start the lookup on an
+  NPU side stream and join it before reduction. The synchronous entry point
+  remains available. NPU graph replay is supported; graphs
   must be torn down before closing host buffers.
 
 ## Origin and Differences
@@ -152,7 +155,7 @@ performance result.
 - `shard_start` and `shard_end` are runtime scalars with `do_not_specialize`, so shard-offset
   value/alignment classes do not create unnecessary variants. An integer type
   change (for example INT32 to INT64 inference) can still specialize.
-- ID count changes only the launch grid. ID values do not specialize. INT32
+- ID count is a non-specialized runtime argument. ID values do not specialize. INT32
   versus INT64 IDs, tensor alignment classes, constexpr changes, compiler flags,
   target, source/compiler changes and cache state can affect artifact reuse.
 - This kernel uses normal eager Triton JIT; no custom warmup registry or global

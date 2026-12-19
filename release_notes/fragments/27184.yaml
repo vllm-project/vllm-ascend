@@ -1,0 +1,7 @@
+pr: 27184
+entries:
+  - category: performance
+    text: >-
+      Qwen4-35B-A3B on Ascend A3 can now fetch CPU-offloaded PLE embeddings
+      while earlier decoder layers run and reuse convolution weights across
+      prompt tokens during prefill. No configuration changes are required.

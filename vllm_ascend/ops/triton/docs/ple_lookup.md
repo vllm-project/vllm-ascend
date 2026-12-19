@@ -2,7 +2,7 @@
 
 ## Description
 
-- **Function**: Gather selected Qwen3.8-Flash-Next PLE embedding rows stored
+- **Function**: Gather Qwen4Exp and Qwen3.8-Flash-Next PLE embedding rows stored
   in CANN-registered host memory directly into a caller-provided NPU BF16
   output. The quantized counterpart is documented separately in
   [ple_lookup_quantized.md](ple_lookup_quantized.md).
@@ -10,10 +10,10 @@
   `global_rows` is false, or `r = i` when it is true. For each output column
   `c < width`, `output[i, c] = table[r, c]`; non-owned IDs and columns outside
   `width` produce zero.
-- **Algorithm flow** (one program per requested row, independently): load the
-  ID, check shard ownership, select the host allocation chunk through the
-  device pointer table, load the row from registered host memory, and store it
-  to the output. Columns outside the width are masked.
+- **Algorithm flow**. Launch at most one program per vector core. Program
+  `p` handles rows `p, p + grid_size, ...` below the runtime row count. It
+  checks shard ownership before reading the pointer table and the registered
+  host row. Non-owned rows produce zeros. Stores mask the final column tile.
 - **Supported modes**: Atlas A2, Atlas A3, and 950PR&950DT (A5). The
   shared-table `global_rows=True` path added by this change was exercised on
   A2; A5 hardware was not run in this PR.

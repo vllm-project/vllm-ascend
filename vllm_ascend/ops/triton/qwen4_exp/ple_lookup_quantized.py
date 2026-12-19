@@ -4,17 +4,18 @@
 import torch
 from vllm.triton_utils import tl, triton
 
-from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
+from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
 
 PLE_GROUP_SIZE = 32
 
 
-@triton.jit(do_not_specialize=["shard_start", "shard_end"])
+@triton.jit(do_not_specialize=["num_rows", "shard_start", "shard_end"])
 def _lookup_quantized(
     code_chunk_ptrs,
     scales,
     embedding_ids,
     output,
+    num_rows,
     shard_start,
     shard_end,
     EMBEDDING_WIDTH: tl.constexpr,
@@ -24,49 +25,43 @@ def _lookup_quantized(
     IS_MXFP8: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
-    index = tl.load(embedding_ids + row).to(tl.int64)
-    owned = (index >= shard_start) & (index < shard_end)
+    stride = tl.num_programs(0).to(tl.int64)
     col = tl.arange(0, BLOCK_SIZE)
-    # INT8 has one shard decision per program. Branch before host gathers so
-    # non-owned rows only write zeros, and owned rows use column-only masks.
-    # MXFP8 uses the same ownership branch to avoid non-owned host gathers.
-    if not IS_MXFP8:
+    col_mask = col < EMBEDDING_WIDTH
+    group = tl.arange(0, BLOCK_SIZE // GROUP_SIZE)
+    scale_mask = group < EMBEDDING_WIDTH // GROUP_SIZE
+    zeros = tl.zeros((BLOCK_SIZE,), dtype=tl.bfloat16)
+    # A vector core owns every stride-th row, including the final partial wave.
+    while row < num_rows:
+        index = tl.load(embedding_ids + row).to(tl.int64)
+        owned = (index >= shard_start) & (index < shard_end)
         if owned:
             local = index - shard_start
-            base = tl.load(code_chunk_ptrs + local // CHUNK_ROWS).to(tl.pointer_type(tl.int8))
-            bits = tl.load(base + (local % CHUNK_ROWS) * EMBEDDING_WIDTH + col, mask=col < EMBEDDING_WIDTH, other=0)
-            group = tl.arange(0, BLOCK_SIZE // GROUP_SIZE)
+            ptr = tl.load(code_chunk_ptrs + local // CHUNK_ROWS)
             scale_offsets = local * (EMBEDDING_WIDTH // GROUP_SIZE) + group
-            scale = tl.load(scales + scale_offsets, mask=group < EMBEDDING_WIDTH // GROUP_SIZE, other=0)
-            dequantized = (bits.to(tl.float32).reshape(BLOCK_SIZE // GROUP_SIZE, GROUP_SIZE) * scale[:, None]).reshape(
-                BLOCK_SIZE
-            )
-            tl.store(output + row * EMBEDDING_WIDTH + col, dequantized, mask=col < EMBEDDING_WIDTH)
-        else:
-            tl.store(output + row * EMBEDDING_WIDTH + col, 0, mask=col < EMBEDDING_WIDTH)
-    else:
-        if owned:
-            local = index - shard_start
-            base = tl.load(code_chunk_ptrs + local // CHUNK_ROWS).to(tl.pointer_type(tl.uint8))
-            bits = tl.load(base + (local % CHUNK_ROWS) * EMBEDDING_WIDTH + col, mask=col < EMBEDDING_WIDTH, other=0)
-            # Load each scale once, then broadcast over its 32 code elements.
-            group = tl.arange(0, BLOCK_SIZE // GROUP_SIZE)
-            scale_offsets = local * (EMBEDDING_WIDTH // GROUP_SIZE) + group
-            scale_mask = group < EMBEDDING_WIDTH // GROUP_SIZE
-            value = bits.to(tl.float8e4nv, bitcast=True).to(tl.float32)
-            E8M0_EXPONENT_BIAS: tl.constexpr = 127
-            E8M0_NAN_ENCODING: tl.constexpr = 255
-            FP32_MANTISSA_BITS: tl.constexpr = 23
-            E8M0_MIN_SCALE: tl.constexpr = 5.877471754111438e-39  # 2**-127
-            exponent = tl.load(scales + scale_offsets, mask=scale_mask, other=E8M0_EXPONENT_BIAS).to(tl.int32)
-            # E8M0 byte 0 denotes 2**-127; byte 255 denotes NaN.
-            scale = (exponent << FP32_MANTISSA_BITS).to(tl.float32, bitcast=True)
-            scale = tl.where(exponent == 0, E8M0_MIN_SCALE, scale)
-            scale = tl.where(exponent == E8M0_NAN_ENCODING, float("nan"), scale)
+            if IS_MXFP8:
+                base = ptr.to(tl.pointer_type(tl.uint8))
+                bits = tl.load(base + (local % CHUNK_ROWS) * EMBEDDING_WIDTH + col, mask=col_mask, other=0)
+                value = bits.to(tl.float8e4nv, bitcast=True).to(tl.float32)
+                E8M0_EXPONENT_BIAS: tl.constexpr = 127
+                E8M0_NAN_ENCODING: tl.constexpr = 255
+                FP32_MANTISSA_BITS: tl.constexpr = 23
+                E8M0_MIN_SCALE: tl.constexpr = 5.877471754111438e-39  # 2**-127
+                exponent = tl.load(scales + scale_offsets, mask=scale_mask, other=E8M0_EXPONENT_BIAS).to(tl.int32)
+                # E8M0 byte 0 denotes 2**-127 and byte 255 denotes NaN.
+                scale = (exponent << FP32_MANTISSA_BITS).to(tl.float32, bitcast=True)
+                scale = tl.where(exponent == 0, E8M0_MIN_SCALE, scale)
+                scale = tl.where(exponent == E8M0_NAN_ENCODING, float("nan"), scale)
+            else:
+                base = ptr.to(tl.pointer_type(tl.int8))
+                bits = tl.load(base + (local % CHUNK_ROWS) * EMBEDDING_WIDTH + col, mask=col_mask, other=0)
+                value = bits.to(tl.float32)
+                scale = tl.load(scales + scale_offsets, mask=scale_mask, other=0)
             dequantized = (value.reshape(BLOCK_SIZE // GROUP_SIZE, GROUP_SIZE) * scale[:, None]).reshape(BLOCK_SIZE)
-            tl.store(output + row * EMBEDDING_WIDTH + col, dequantized, mask=col < EMBEDDING_WIDTH)
+            tl.store(output + row * EMBEDDING_WIDTH + col, dequantized, mask=col_mask)
         else:
-            tl.store(output + row * EMBEDDING_WIDTH + col, 0, mask=col < EMBEDDING_WIDTH)
+            tl.store(output + row * EMBEDDING_WIDTH + col, zeros, mask=col_mask)
+        row += stride
 
 
 def lookup_quantized(code_chunk_ptrs, scales, embedding_ids, output, shard_start, shard_end, chunk_rows, *, is_mxfp8):
@@ -110,16 +105,17 @@ def lookup_quantized(code_chunk_ptrs, scales, embedding_ids, output, shard_start
         raise ValueError("PLE pointer tables must be contiguous 1-D int64 tensors")
     if code_chunk_ptrs.device != output.device or code_chunk_ptrs.numel() < chunks:
         raise ValueError("PLE pointer tables must cover the shard and be on the output NPU")
-    if embedding_ids.numel() == 0:
+    num_rows = embedding_ids.numel()
+    if num_rows == 0:
         return
-    # Preserve the existing host-lookup setup: lazily cache core counts and UB size.
-    # These properties do not select the fixed tile size in this kernel.
     init_device_properties_triton()
-    _lookup_quantized[(embedding_ids.numel(),)](
+    grid = (min(num_rows, get_vectorcore_num()),)
+    _lookup_quantized[grid](
         code_chunk_ptrs,
         scales,
         embedding_ids.contiguous(),
         output,
+        num_rows,
         shard_start,
         shard_end,
         width,

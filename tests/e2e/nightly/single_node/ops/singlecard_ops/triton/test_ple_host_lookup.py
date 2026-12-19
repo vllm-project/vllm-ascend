@@ -23,8 +23,9 @@ def test_host_lookup(graph):
         assert table.ptrs is not None
         base = table.ptrs[0].item()
         pointers = torch.tensor([base + i * 160 * 2 for i in range(0, 513, 128)], device="npu", dtype=torch.int64)
-        ids = torch.tensor([[9, 10, 137, 138, 521, 522, 523, -1] * 2], device="npu")
-        output = torch.empty((1, 16, 160), dtype=torch.bfloat16, device="npu")
+        host_pattern = torch.tensor([[9, 10, 137, 138, 521, 522, 523, -1] * 17])
+        ids = host_pattern.npu()
+        output = torch.empty((*ids.shape, 160), dtype=torch.bfloat16, device="npu")
 
         def run():
             lookup(pointers, ids, output, 10, 523, 128)
@@ -37,7 +38,7 @@ def test_host_lookup(graph):
             with torch.npu.graph(capture):
                 run()
         for shift in (0, 1, -4, 17):
-            host_ids = torch.tensor([[9, 10, 137, 138, 521, 522, 523, -1] * 2]) + shift
+            host_ids = host_pattern + shift
             ids.copy_(host_ids)
             output.fill_(float("nan"))
             capture.replay() if graph else run()
@@ -89,7 +90,8 @@ def test_host_lookup_global_rows(graph):
         table.close()
 
 
-def test_embedding_close_after_graph_releases_host_owner():
+@pytest.mark.parametrize("prefetch", [False, True])
+def test_embedding_close_after_graph_releases_host_owner(prefetch):
     torch.npu.set_device(0)
     embedding = object.__new__(AscendPLEHostEmbedding)
     torch.nn.Module.__init__(embedding)
@@ -105,15 +107,24 @@ def test_embedding_close_after_graph_releases_host_owner():
     graph = torch.npu.NPUGraph()
     try:
         assert table.tensor is not None
-        table.tensor.fill_(3)
+        table.tensor.copy_(torch.arange(32).unsqueeze(1).expand(32, 160))
         ids = torch.tensor([[10, 41, 42]], device="npu")
+
+        def run():
+            if prefetch:
+                embedding.start_prefetch(ids)
+            return embedding(ids)
+
         for _ in range(3):
-            embedding(ids)
+            run()
         torch.npu.synchronize()
         with torch.npu.graph(graph):
-            output = embedding(ids)
-        graph.replay()
-        torch.testing.assert_close(output.cpu(), torch.tensor([[[3] * 160, [3] * 160, [0] * 160]]).bfloat16())
+            output = run()
+        for start in (10, 11, 20):
+            ids[0, 0] = start
+            graph.replay()
+            expected = torch.tensor([start - 10, 31, 0]).bfloat16().view(1, 3, 1).expand(1, 3, 160)
+            torch.testing.assert_close(output.cpu(), expected, rtol=0, atol=0)
         torch.npu.synchronize()
     finally:
         graph.reset()

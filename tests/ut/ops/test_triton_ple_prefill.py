@@ -35,6 +35,8 @@ class _CaptureKernel:
     ],
 )
 def test_prefill_launch_contract(monkeypatch, dtype, index_dtype, window_contiguous, outer_enabled, map_enabled):
+    monkeypatch.setattr(triton_ple, "init_device_properties_triton", lambda: None)
+    monkeypatch.setattr(triton_ple, "get_vectorcore_num", lambda: 40)
     capture_conv = _CaptureKernel()
     capture_writeback = _CaptureKernel()
     monkeypatch.setattr(triton_ple, "_ple_conv_kernel", capture_conv)
@@ -73,7 +75,7 @@ def test_prefill_launch_contract(monkeypatch, dtype, index_dtype, window_contigu
     )
 
     block_c = triton_ple.PLE_BLOCK_C
-    assert capture_conv.grid == (tokens, triton_ple.triton.cdiv(channels, block_c))
+    assert capture_conv.grid == (1,)  # One short time tile and one channel tile.
     assert capture_writeback.grid == (num_reqs, triton_ple.triton.cdiv(channels, block_c))
 
     conv_args = capture_conv.args
@@ -86,10 +88,11 @@ def test_prefill_launch_contract(monkeypatch, dtype, index_dtype, window_contigu
     assert conv_args[7] is initial
     assert conv_args[8] is (token_map if map_enabled else indices)
     assert conv_args[9] is map_enabled
-    assert conv_args[10] == num_reqs
-    assert conv_args[11] == max(num_reqs, 1).bit_length()
-    assert conv_args[12] == 2  # Non-contiguous state-index vector.
-    assert conv_args[13:16] == state.stride()
+    assert conv_args[10:12] == (tokens, 1)
+    assert conv_args[12] == num_reqs
+    assert conv_args[13] == max(num_reqs, 1).bit_length()
+    assert conv_args[14] == 2  # Non-contiguous state-index vector.
+    assert conv_args[15:18] == state.stride()
     assert capture_conv.kwargs["C"] == channels
     assert capture_conv.kwargs["BLOCK_C"] == block_c
     assert capture_conv.kwargs["STATE_LEN"] == state_len
@@ -157,3 +160,30 @@ def test_prefill_rejects_invalid_state_shape(bad_channels, bad_window):
             query_start_loc=torch.tensor([0, 1], dtype=torch.int32),
             has_initial_states=torch.tensor([True]),
         )
+
+
+@pytest.mark.parametrize("tokens", [0, 8193])
+def test_persistent_prefill_grid_covers_partial_tiles(monkeypatch, tokens):
+    conv, writeback = _CaptureKernel(), _CaptureKernel()
+    monkeypatch.setattr(triton_ple, "_ple_conv_kernel", conv)
+    monkeypatch.setattr(triton_ple, "_ple_conv_writeback_kernel", writeback)
+    monkeypatch.setattr(triton_ple, "init_device_properties_triton", lambda: None)
+    monkeypatch.setattr(triton_ple, "get_vectorcore_num", lambda: 40)
+    x = torch.empty(tokens, 513, device="meta")
+    triton_ple.ple_conv_prefill(
+        x,
+        torch.empty_like(x),
+        x.new_empty((2, 9, 513)),
+        x.new_empty((513, 4)),
+        torch.tensor([1]),
+        None,
+        dilation=3,
+        query_start_loc=torch.tensor([0, tokens]),
+        has_initial_states=torch.tensor([False]),
+    )
+    if tokens:
+        assert conv.grid == (40,)
+        assert conv.args[10:12] == (tokens, triton_ple.triton.cdiv(tokens, conv.kwargs["T_TILE"]))
+        assert writeback.grid == (1, 2)
+    else:
+        assert conv.grid is None

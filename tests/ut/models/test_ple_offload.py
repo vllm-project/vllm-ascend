@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """PLE host ownership and TP loading regressions without allocating an NPU table."""
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -255,3 +256,60 @@ def test_lookup_rejects_incompatible_output(monkeypatch, mismatch):
     with pytest.raises(ValueError, match="input shape, lookup dtype, and input device"):
         obj._lookup(input_ids=ids, output=output)
     lookup.assert_not_called()
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_uva_prefetch_is_consumed_once_and_drains_on_error(monkeypatch, interrupted):
+    from vllm_ascend.models.qwen4_exp import ple_embedding
+
+    table = embedding()
+    table.embedding_dim = 2
+    table.reduce_results = True
+    table.tp_size = 2
+    table.parallel_group = SimpleNamespace(all_reduce=lambda tensor: tensor + 1)
+    order = []
+    producer = SimpleNamespace(wait_stream=lambda _: order.append("start"))
+    consumer = SimpleNamespace(wait_stream=lambda _: order.append("join"))
+    monkeypatch.setattr(
+        torch,
+        "npu",
+        SimpleNamespace(
+            current_stream=lambda: consumer,
+            Stream=lambda device: producer,
+            stream=lambda stream: nullcontext(),
+            is_current_stream_capturing=lambda: False,
+        ),
+        raising=False,
+    )
+    owner = SimpleNamespace(
+        ngram_embedding=table,
+        layer_multipliers=None,
+        ngram_heads_vocab_sizes=None,
+        ngram_heads_offsets=None,
+        eos_token_id=0,
+        heads_per_ngram=1,
+    )
+    ids = torch.tensor([[10], [11]])
+    monkeypatch.setattr(ple_embedding, "ple_ngram_ids", lambda **kwargs: ids)
+
+    def lookup_reference(indices):
+        return (indices + 1)[..., None].expand(-1, -1, 2).bfloat16()
+
+    def lookup(input_ids, output=None):
+        order.append("lookup")
+        rows = input_ids[..., None].expand(-1, -1, 2).bfloat16()
+        return rows if output is None else output.copy_(rows)
+
+    monkeypatch.setattr(table, "_lookup", lookup)
+    failure = pytest.raises(RuntimeError, match="aborted") if interrupted else nullcontext()
+    with failure, ple_embedding.prefetch_ple(owner, ids, ids, ids):
+        order.append("decoder")
+        if interrupted:
+            raise RuntimeError("aborted")
+        result = table(ids)
+        torch.testing.assert_close(result, lookup_reference(ids))
+    assert order == ["start", "lookup", "decoder", "join"]
+    # Same shape, different tokens. A stale prefetch would give the old rows.
+    next_ids = ids.flip(0)
+    torch.testing.assert_close(table(next_ids), lookup_reference(next_ids))
+    assert order[-1] == "lookup"
