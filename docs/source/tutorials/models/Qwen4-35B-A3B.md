@@ -472,6 +472,17 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
         --decoder-ports 18513
     ```
 
+    Alternatively, start MindIE-Motor Coordinator on the same host and port.
+
+    ```bash
+    unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY ALL_PROXY all_proxy
+
+    python3 -m coord \
+        --host 127.0.0.1 --port 18510 \
+        --prefill "127.0.0.1:18511" \
+        --decode "127.0.0.1:18513"
+    ```
+
     **Service Verification:**
 
     Check that both APIs list `Qwen4-35B-A3B` before starting the proxy:
@@ -650,6 +661,17 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
         --host 127.0.0.1 --port 18510 \
         --prefiller-hosts 127.0.0.1 --prefiller-ports 18347 \
         --decoder-hosts 127.0.0.1 --decoder-ports 18348
+    ```
+
+    Alternatively, start MindIE-Motor Coordinator on the same host and port.
+
+    ```bash
+    unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY ALL_PROXY all_proxy
+
+    python3 -m coord \
+        --host 127.0.0.1 --port 18510 \
+        --prefill "127.0.0.1:18347" \
+        --decode "127.0.0.1:18348"
     ```
 
     Verify the PD path in a separate terminal.
@@ -1265,6 +1287,17 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
         --decoder-ports 18348
     ```
 
+    Alternatively, start MindIE-Motor Coordinator with CDP for layerwise transfer. For Coordinator, use `/v1/models` in place of `/healthcheck` in the proxy checks below.
+
+    ```bash
+    unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY ALL_PROXY all_proxy
+
+    python3 -m coord \
+        --host 127.0.0.1 --port 18510 --dispatch-mode cdp \
+        --prefill "127.0.0.1:18347" \
+        --decode "127.0.0.1:18348"
+    ```
+
     **A3 service verification:**
 
     `load_balance_proxy_layerwise_server_example.py` exposes `GET /healthcheck` and generation routes (`/v1/chat/completions`, `/v1/completions`), not `GET /v1/models`. Check `/health` and `/v1/models` on Prefill (`18347`) and Decode (`18348`) directly, check `/healthcheck` on `18510`, and then send `/v1/chat/completions` through `18510` (if an evaluation harness such as AISBench probes `/v1/models` before sending load, point its model-list check at `18347`/`18348` or forward `/v1/models` in a local proxy wrapper so preflight does not treat `404` as startup failure):
@@ -1466,6 +1499,18 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
         --prefiller-ports 8111 \
         --decoder-hosts "${local_ip}" \
         --decoder-ports 8112
+    ```
+
+    Alternatively, start MindIE-Motor Coordinator with CDP for layerwise transfer. For Coordinator, use `/v1/models` in place of `/healthcheck` in the proxy checks below.
+
+    ```bash
+    local_ip="<LOCAL_SERVICE_IP>"
+    unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY ALL_PROXY all_proxy
+
+    python3 -m coord \
+        --host "${local_ip}" --port 8110 --dispatch-mode cdp \
+        --prefill "${local_ip}:8111" \
+        --decode "${local_ip}:8112"
     ```
 
     **950DT service verification:**

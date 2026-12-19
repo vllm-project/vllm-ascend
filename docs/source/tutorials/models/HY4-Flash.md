@@ -363,6 +363,17 @@ For standard `vllm serve` arguments, refer to [Serving Arguments](https://docs.v
     bash run_proxy.sh
     ```
 
+    Alternatively, run MindIE-Motor Coordinator in the same container after both engines are ready. Skip `bash run_proxy.sh` and use `/v1/models` for the port `8000` check below. Verify generation with the request in Section 6.
+
+    ```bash
+    unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY ALL_PROXY all_proxy
+
+    python3 -m coord \
+        --host 127.0.0.1 --port 8000 \
+        --prefill "127.0.0.1:8100" \
+        --decode "127.0.0.1:8200"
+    ```
+
     Send requests to the proxy on port `8000`.
 
     Check readiness:

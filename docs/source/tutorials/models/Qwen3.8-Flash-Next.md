@@ -607,6 +607,19 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
         --decoder-hosts "${DECODE_HOST}" --decoder-ports 25569
     ```
 
+    Alternatively, start MindIE-Motor Coordinator on the same host and port.
+
+    ```bash
+    PREFILL_HOST="<PREFILL_LOCAL_IP>"
+    DECODE_HOST="<DECODE_LOCAL_IP>"
+    unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY ALL_PROXY all_proxy
+
+    python3 -m coord \
+        --host 0.0.0.0 --port 25570 \
+        --prefill "${PREFILL_HOST}:25568" \
+        --decode "${DECODE_HOST}:25569"
+    ```
+
     **Service Verification:**
 
     Check the startup logs for TP4 × PP2 × DP1 on Prefill and TP2 × DP4 with `enable_static_kernel=true` on Decode. From the prefill host, check that both APIs list `qwen38-flash-next-a2-pd`:
@@ -783,6 +796,17 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
         --decoder-hosts 127.0.0.1 --decoder-ports 18348
     ```
 
+    Alternatively, start MindIE-Motor Coordinator on the same host and port.
+
+    ```bash
+    unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY ALL_PROXY all_proxy
+
+    python3 -m coord \
+        --host 127.0.0.1 --port 18349 \
+        --prefill "127.0.0.1:18347" \
+        --decode "127.0.0.1:18348"
+    ```
+
     Verify the PD path in a separate terminal.
 
     ```bash
@@ -925,6 +949,18 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
         --host 0.0.0.0 --port 25570 \
         --prefiller-hosts "${local_ip}" --prefiller-ports 25568 \
         --decoder-hosts "${local_ip}" --decoder-ports 25569
+    ```
+
+    Alternatively, start MindIE-Motor Coordinator on the same host and port.
+
+    ```bash
+    local_ip="<LOCAL_SERVICE_IP>"
+    unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY ALL_PROXY all_proxy
+
+    python3 -m coord \
+        --host 0.0.0.0 --port 25570 \
+        --prefill "${local_ip}:25568" \
+        --decode "${local_ip}:25569"
     ```
 
     **Service Verification:**
@@ -1333,6 +1369,18 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
         --decoder-ports 8092
     ```
 
+    Alternatively, start MindIE-Motor Coordinator on the same host and port.
+
+    ```bash
+    local_ip="<LOCAL_SERVICE_IP>"
+    unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY ALL_PROXY all_proxy
+
+    python3 -m coord \
+        --host "${local_ip}" --port 8087 \
+        --prefill "${local_ip}:8088" \
+        --decode "${local_ip}:8092"
+    ```
+
     **Service Verification:**
 
     Check the startup logs for TP2 × DP2 (EP4) on each role, `cudagraph_mode=NONE` on Prefill, and `FULL_DECODE_ONLY` with static kernels on Decode. Check that both APIs list `qwen38-flash-next-950-dt-pd` before starting the proxy:
@@ -1520,6 +1568,19 @@ For A2 and A3, make sure Mooncake is importable in both serving containers befor
         --decoder-ports 25569 25579 25589 25599
     ```
 
+    Alternatively, start MindIE-Motor Coordinator on the same host and port.
+
+    ```bash
+    PREFILL_HOST="<PREFILL_LOCAL_IP>"
+    DECODE_HOST="<DECODE_LOCAL_IP>"
+    unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY ALL_PROXY all_proxy
+
+    python3 -m coord \
+        --host 0.0.0.0 --port 25570 \
+        --prefill "${PREFILL_HOST}:25568" \
+        --decode "${DECODE_HOST}:25569,25579,25589,25599"
+    ```
+
     **Service Verification:**
 
     Send a 10k sample through the proxy. Replace `<IMAGE_URL>` with an image URL accessible to Prefill and Decode, and replace `<TEXT_PROMPT>` with the corresponding text. For local image files, mount the dataset at the same container path on both hosts and set `--allowed-local-media-path` to that directory in both engine commands.
@@ -1670,6 +1731,18 @@ For A2 and A3, make sure Mooncake is importable in both serving containers befor
         --decoder-ports 25569 25579 25589 25599
     ```
 
+    Alternatively, start MindIE-Motor Coordinator on the same host and port.
+
+    ```bash
+    local_ip="<LOCAL_SERVICE_IP>"
+    unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY ALL_PROXY all_proxy
+
+    python3 -m coord \
+        --host 0.0.0.0 --port 25570 \
+        --prefill "${local_ip}:25568" \
+        --decode "${local_ip}:25569,25579,25589,25599"
+    ```
+
     **Service Verification:**
 
     Send a 10k sample through the proxy. Replace `<IMAGE_URL>` with an image URL accessible to Prefill and Decode, and replace `<TEXT_PROMPT>` with the corresponding text. For local image files, mount the dataset in the serving container and set `--allowed-local-media-path` to the mounted directory in both engine commands.
@@ -1779,6 +1852,17 @@ For A2 and A3, make sure Mooncake is importable in both serving containers befor
         --prefiller-ports 8247 \
         --decoder-hosts "127.0.0.1" \
         --decoder-ports 8248
+    ```
+
+    Alternatively, start MindIE-Motor Coordinator on the same host and port.
+
+    ```bash
+    unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY ALL_PROXY all_proxy
+
+    python3 -m coord \
+        --host 127.0.0.1 --port 8246 \
+        --prefill "127.0.0.1:8247" \
+        --decode "127.0.0.1:8248"
     ```
 
     **Service Verification:**
@@ -1944,6 +2028,19 @@ On 950DT products, stop the basic PD deployment before starting this case. Both 
         --decoder-hosts "${DECODE_HOST}" --decoder-ports 25569
     ```
 
+    Alternatively, start MindIE-Motor Coordinator on the same host and port.
+
+    ```bash
+    PREFILL_HOST="<PREFILL_LOCAL_IP>"
+    DECODE_HOST="<DECODE_LOCAL_IP>"
+    unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY ALL_PROXY all_proxy
+
+    python3 -m coord \
+        --host 0.0.0.0 --port 25570 \
+        --prefill "${PREFILL_HOST}:25568" \
+        --decode "${DECODE_HOST}:25569"
+    ```
+
     **Service Verification:**
 
     Confirm `max_model_len=1010000` in both startup logs. Check the model APIs from the Prefill host.
@@ -2087,6 +2184,18 @@ On 950DT products, stop the basic PD deployment before starting this case. Both 
         --host 0.0.0.0 --port 25570 \
         --prefiller-hosts "${local_ip}" --prefiller-ports 25568 \
         --decoder-hosts "${local_ip}" --decoder-ports 25569
+    ```
+
+    Alternatively, start MindIE-Motor Coordinator on the same host and port.
+
+    ```bash
+    local_ip="<LOCAL_SERVICE_IP>"
+    unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY ALL_PROXY all_proxy
+
+    python3 -m coord \
+        --host 0.0.0.0 --port 25570 \
+        --prefill "${local_ip}:25568" \
+        --decode "${local_ip}:25569"
     ```
 
     **Service Verification:**
@@ -2279,6 +2388,18 @@ On 950DT products, stop the basic PD deployment before starting this case. Both 
         --prefiller-ports 8088 \
         --decoder-hosts "${local_ip}" \
         --decoder-ports 8092
+    ```
+
+    Alternatively, start MindIE-Motor Coordinator on the same host and port.
+
+    ```bash
+    local_ip="<LOCAL_SERVICE_IP>"
+    unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY ALL_PROXY all_proxy
+
+    python3 -m coord \
+        --host "${local_ip}" --port 8087 \
+        --prefill "${local_ip}:8088" \
+        --decode "${local_ip}:8092"
     ```
 
     **Service Verification:**
@@ -2793,6 +2914,17 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
         --decoder-ports 18348
     ```
 
+    Alternatively, start MindIE-Motor Coordinator with CDP for layerwise transfer. For Coordinator, use `/v1/models` in place of `/healthcheck` in the proxy checks below.
+
+    ```bash
+    unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY ALL_PROXY all_proxy
+
+    python3 -m coord \
+        --host 127.0.0.1 --port 8100 --dispatch-mode cdp \
+        --prefill "127.0.0.1:18347" \
+        --decode "127.0.0.1:18348"
+    ```
+
     `load_balance_proxy_layerwise_server_example.py` exposes `GET /healthcheck` and generation routes (`/v1/chat/completions`, `/v1/completions`), not `GET /v1/models`. Query `http://127.0.0.1:18347/v1/models` and `http://127.0.0.1:18348/v1/models` on Prefill and Decode directly, check `http://127.0.0.1:8100/healthcheck` on the proxy, and then send a `/v1/chat/completions` request for `qwen38-pool-pd-slo` through `http://127.0.0.1:8100` before performing the cache-reuse checks below.
 
 === "950DT products"
@@ -3015,6 +3147,18 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
         --prefiller-ports 18347 \
         --decoder-hosts "${local_ip}" \
         --decoder-ports 18348
+    ```
+
+    Alternatively, start MindIE-Motor Coordinator with CDP for layerwise transfer. For Coordinator, use `/v1/models` in place of `/healthcheck` in the proxy checks below.
+
+    ```bash
+    local_ip="<LOCAL_SERVICE_IP>"
+    unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY ALL_PROXY all_proxy
+
+    python3 -m coord \
+        --host "${local_ip}" --port 8100 --dispatch-mode cdp \
+        --prefill "${local_ip}:18347" \
+        --decode "${local_ip}:18348"
     ```
 
     **Service verification:**
