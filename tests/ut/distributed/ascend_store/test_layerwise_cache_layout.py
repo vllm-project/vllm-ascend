@@ -178,9 +178,13 @@ def test_prefetch_count_defaults_follow_shared_buffer_budget(extra_config, stage
 )
 def test_prefetch_count_rejects_non_positive_integers(invalid_value, expected_error):
     with pytest.raises(expected_error, match="layerwise_prefetch_layers must be"):
-        LayerwiseCacheConfig.parse(27, {"layerwise_prefetch_layers": invalid_value})
-    with pytest.raises(expected_error, match="layerwise_prefetch_layers must be"):
         parse_layerwise_prefetch_layers(invalid_value, default=1)
+
+
+def test_prefetch_config_forwards_invalid_values_to_the_parser():
+    # The value matrix above covers the parser; this pins the wiring only.
+    with pytest.raises(ValueError, match="layerwise_prefetch_layers must be at least 1"):
+        LayerwiseCacheConfig.parse(27, {"layerwise_prefetch_layers": 0})
 
 
 def test_reuse_config_is_scoped_to_layerwise_backend_connector():
