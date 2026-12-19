@@ -347,7 +347,7 @@ Before starting the service:
     - `--compilation-config` contains configurations related to the aclgraph graph mode. The most significant configurations are `"cudagraph_mode"` and `"cudagraph_capture_sizes"`, which have the following meanings:
         - `"cudagraph_mode"`: represents the specific graph mode. Currently, `"PIECEWISE"` and `"FULL_DECODE_ONLY"` are supported. The graph mode is mainly used to reduce the cost of operator dispatch. Currently, `"FULL_DECODE_ONLY"` is recommended.
         - `"cudagraph_capture_sizes"`: specifies the batch size tiers at which graphs are captured. The default value is `[1, 2, 4, 8, 16, 24, 32, 40,..., --max-num-seqs]`. In the graph mode, the batch size of each captured graph is fixed, and an actual batch size between two adjacent capture sizes is automatically padded up to the next capture size. Currently, the default setting is recommended. Only in some scenarios is it necessary to set this separately to achieve optimal performance.
-    - `--dtype bfloat16` sets the data type for model weights and activations. `bfloat16` is used on Atlas 800I A3 / Atlas 800I A2; `float16` is required on Atlas 300I Duo instead.
+    - `--dtype bfloat16` sets the data type for model weights and activations. `bfloat16` is used on Atlas 800I A3; `float16` is required on Atlas 300I Duo instead.
     - `--reasoning-parser qwen3` enables the reasoning output parser for the OpenAI-compatible API. It splits the model's thinking content from the final answer and returns it in the `reasoning_content` field of `chat.completions` responses.
     - `--mm-processor-cache-gb` sets the size (in GiB) of the multimodal processor cache, which is used to avoid re-processing past multimodal inputs. The cache is duplicated in each API server process and engine core process, so the total host memory usage is the cache size multiplied by the number of these processes. A value of `0` disables this cache completely.
     - `--mm-encoder-tp-mode` indicates how to optimize multimodal encoder inference using tensor parallelism (TP). `data` splits the batched encoder input data across TP ranks while each rank hosts the full encoder weights, and is recommended when multimodal inputs are used. The default mode `weights` splits the encoder weights across TP ranks instead.
@@ -732,13 +732,13 @@ vllm serve "${MODEL_PATH}" \
     --port 18081 \
     --data-parallel-size 1 \
     --tensor-parallel-size 2 \
-    --max-model-len 131072 \
+    --max-model-len 262144 \
     --max-num-batched-tokens 131072 \
     --max-num-seqs 1 \
     --gpu-memory-utilization 0.90 \
     --enforce-eager \
     --enable-prefix-caching \
-    --speculative_config '{"method":"qwen3_5_mtp","num_speculative_tokens":4}' \
+    --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":4}' \
     --trust-remote-code --async-scheduling \
     --allowed-local-media-path / \
     --quantization ascend --dtype bfloat16 \
@@ -808,7 +808,7 @@ vllm serve "${MODEL_PATH}" \
     --gpu-memory-utilization 0.92 \
     --compilation-config '{"cudagraph_capture_sizes":[5,10,15,20,25,30,35,40,45,50,55,60,65,70,75,80,85,90,95,100,105,110,115,120,125,130,135,140,145,150,155,160,180,200],"cudagraph_mode":"FULL_DECODE_ONLY"}' \
     --enable-prefix-caching \
-    --speculative_config '{"method":"qwen3_5_mtp","num_speculative_tokens":4}' \
+    --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":4}' \
     --trust-remote-code --async-scheduling \
     --allowed-local-media-path / \
     --quantization ascend --dtype bfloat16 \
@@ -864,7 +864,7 @@ Send client requests to `http://<HOST_IP>:8199`.
 - On A2, `HCCL_BUFFSIZE=1024` is used on both roles (the A3 example uses `512`), matching the validated A2 deployment.
 - `VLLM_ASCEND_ENABLE_FLASHCOMM1=1` is exported on both roles to enable the FlashComm communication optimization for TP2 groups. It is equivalent to `--additional-config '{"enable_flashcomm1": true}'` and enables sequence parallelism for dense Qwen3-family checkpoints, which reduces tensor-parallel communication for this dense model.
 - `--async-scheduling` and `--distributed-executor-backend mp` are used on both roles (the A3 example does not set them).
-- Prefill uses `--max-num-batched-tokens 131072` equal to `--max-model-len 131072` with `--max-num-seqs 1`, so one 128K prompt is prefilled in a single chunk with the full HBM activation budget of the TP2 group.
+- Prefill uses `--max-num-batched-tokens 131072` with `--max-num-seqs 1`, so a 128K prompt is prefilled in a single chunk with the full HBM activation budget of the TP2 group; a longer prompt, up to the 262144-token context, is split into multiple rounds. Both roles use the same `--max-model-len 262144`.
 - Decode uses `--max-num-seqs 12` with `cudagraph_capture_sizes` stepping by 5 up to 160 (plus 180 and 200 for headroom): each capture size is a multiple of `num_speculative_tokens + 1 = 5`. The A3 example uses `num_speculative_tokens = 3` with 4-multiples instead.
 - `HCCL_NPU_SOCKET_PORT_RANGE` pins the HCCL socket port range per role (`61400-61499` for Prefill and `61500-61599` for Decode) so that concurrent P and D launches on the same host do not contend for ports; adjust the ranges when running multiple PD deployments on one host.
 
