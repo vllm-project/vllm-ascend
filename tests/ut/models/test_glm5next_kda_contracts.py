@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import sys
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -82,6 +83,58 @@ def test_recurrent_raw_gates_rollback_slots_and_padding(monkeypatch, accepted, q
         assert torch.isnan(out[:, 3:]).all()
 
 
+@pytest.mark.parametrize("direct_output", [False, True])
+def test_upstream_recurrent_preserves_previous_checkpoint_for_shorter_verification(monkeypatch, direct_output):
+    q, k, v, gate = torch.ones(4, 1, 2, 1, 128, dtype=torch.bfloat16).unbind()
+    beta = torch.zeros(1, 2, 1, dtype=torch.bfloat16)
+    state = torch.zeros(7, 1, 128, 128)
+    starts = torch.tensor([0, 2], dtype=torch.int32)
+    # Verify two tokens from checkpoint five. The second request is graph padding.
+    slots = torch.tensor([[1, 2, 3, 4, 5, 6], [0, 0, 0, 0, 0, 0]], dtype=torch.int32)
+    accepted = torch.tensor([5, 1], dtype=torch.int32)
+    a_log, bias = torch.zeros(1), torch.zeros(128)
+    expected = torch.empty_like(q)
+    upstream = MagicMock()
+    upstream.fused_recurrent_kda.return_value = (expected, state)
+    monkeypatch.setitem(sys.modules, "vllm.models.glm5next.nvidia.ops.third_party.kda", upstream)
+    destination = torch.empty(1, 4, 1, 128, dtype=q.dtype) if direct_output else None
+    writeback = MagicMock()
+    monkeypatch.setattr(kda, "write_recurrent_output", writeback)
+
+    out = kda.recurrent_kda(
+        q,
+        k,
+        v,
+        gate,
+        beta,
+        state,
+        starts,
+        slots,
+        a_log,
+        bias,
+        -4.0,
+        accepted,
+        output_buffer=destination,
+        use_upstream_recurrent=True,
+    )
+
+    if direct_output:
+        assert out is destination
+        writeback.assert_called_once_with(expected, destination, starts)
+    else:
+        assert out is expected
+        writeback.assert_not_called()
+    upstream.fused_recurrent_kda.assert_called_once()
+    args = upstream.fused_recurrent_kda.call_args.kwargs
+    assert args["q"] is q and args["k"] is k and args["v"] is v
+    assert args["initial_state"] is state and args["cu_seqlens"] is starts
+    torch.testing.assert_close(args["ssm_state_indices"], slots[:1])
+    torch.testing.assert_close(args["num_accepted_tokens"], torch.tensor([5], dtype=torch.int32))
+    assert args["g"] is gate and args["beta"] is beta
+    assert args["a_log"] is a_log and args["g_bias"] is bias
+    assert args["compute_gate"] and args["sigmoid_beta"] and args["lower_bound"] == -4.0
+
+
 @pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("compact", [False, True])
 def test_chunk_uses_host_descriptors_and_preserves_vk_cache(monkeypatch, state_dtype, compact):
@@ -103,8 +156,8 @@ def test_chunk_uses_host_descriptors_and_preserves_vk_cache(monkeypatch, state_d
         assert kwargs["cu_seqlens"] is metadata.cu_seqlens_host
         assert kwargs["chunk_indices"] is metadata.chunk_indices_chunk64_host
         assert kwargs["initial_state"].dtype == torch.float32
-        assert kwargs["use_qk_l2norm_in_kernel"] is False
-        assert l2norm.call_count == 2
+        assert kwargs["use_qk_l2norm_in_kernel"] is True
+        assert l2norm.call_count == 0
         torch.testing.assert_close(kwargs["initial_state"][0], saved[3].float())
         if not compact:
             assert torch.count_nonzero(kwargs["initial_state"][1]) == 0

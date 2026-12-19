@@ -15,6 +15,7 @@ from vllm_ascend.weight_switch import (
     WeightSwitchGatherSpec,
     WeightSwitchMixin,
     WeightSwitchRepeatSpec,
+    WeightSwitchState,
 )
 
 
@@ -248,6 +249,25 @@ def test_all_gather_wait_and_switch_restore_local_storage() -> None:
     method.switch_weight(layer, state, use_full_weight=False)
     for name, ptr in original_ptrs.items():
         assert getattr(layer, name).data_ptr() == ptr
+
+
+def test_wait_weight_all_gather_drains_later_handles_after_failure() -> None:
+    first_error = RuntimeError("weight all-gather failed")
+    weight = MagicMock()
+    weight.wait.side_effect = first_error
+    scale = MagicMock()
+    scale.wait.side_effect = RuntimeError("scale all-gather failed")
+    metadata = MagicMock()
+    handles = [weight, scale, metadata]
+    state = WeightSwitchState(handles=handles.copy())
+
+    with pytest.raises(RuntimeError, match="weight all-gather failed") as error:
+        WeightSwitchMixin.wait_weight_all_gather(state)
+
+    assert error.value is first_error
+    for handle in handles:
+        handle.wait.assert_called_once_with()
+    assert not state.handles
 
 
 @pytest.mark.parametrize(

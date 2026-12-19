@@ -21,7 +21,6 @@ from vllm_ascend.ascend_config import init_ascend_config
 from vllm_ascend.patch.platform.patch_balance_schedule import BalanceDPEngineCoreProc, _balance_scheduling_enabled
 from vllm_ascend.patch.platform.patch_dyntra_lb_core import DyntraLBDPEngineCoreProc, _get_dyntra_lb_config
 from vllm_ascend.patch.platform.patch_dyntra_lb_core import _print_rank_0 as dyntra_print_rank_0
-from vllm_ascend.patch.platform.patch_pp_mtp import _patch_engine_core as pp_mtp_patch_post_step
 
 _PATCHED = False
 
@@ -45,6 +44,10 @@ def _run_engine_core_patch_func(*args, dp_rank: int = 0, local_dp_rank: int = 0,
     vllm_config = kwargs.get("vllm_config")
     init_ascend_config(vllm_config)
 
+    if getattr(getattr(vllm_config, "parallel_config", None), "enable_fault_tolerance", False):
+        from vllm_ascend.patch.platform.patch_engine_core_sentinel import AscendEngineCoreSentinel
+
+        _engine_core_mod.EngineCoreSentinel = AscendEngineCoreSentinel
     _patch_dp_engine_core_proc(vllm_config, dp_rank)
 
     return _OriginalRunEngineCore(*args, dp_rank=dp_rank, local_dp_rank=local_dp_rank, **kwargs)
@@ -56,8 +59,6 @@ def _apply_patch() -> None:
         return
     _PATCHED = True
 
-    # Patch EngineCore.post_step
-    pp_mtp_patch_post_step()
     # Patch EngineCoreProc.run_engine_core
     # And in _run_engine_core_patch_func:
     # 1. Patch EngineCore.__init__ by _apply_profiling_patches

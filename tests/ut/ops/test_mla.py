@@ -6,10 +6,12 @@ from torch import nn
 from vllm.config import CacheConfig, CompilationConfig, VllmConfig
 from vllm.forward_context import ForwardContext
 from vllm.model_executor.layers.mla import MLAModules
+from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
 from tests.ut.base import TestBase
 from vllm_ascend.attention.indexer import (
     AscendSFAIndexerBackend,
+    AscendSFAIndexerMetadata,
 )
 from vllm_ascend.attention.sfa_v1 import PreprocessType
 from vllm_ascend.ops.mla import AscendMultiHeadLatentAttention, IndexerWrapper
@@ -36,6 +38,11 @@ class TestAscendSFAIndexerBackend(TestBase):
         mock_indexer.topk_indices_buffer = torch.randn(10)
         mock_indexer.k_cache = MagicMock()
         mock_indexer.k_cache.prefix = "model.layers.0.indexer"
+        mock_indexer.k_cache.head_dim = 132
+        spec = MLAAttentionSpec(block_size=128, num_kv_heads=1, head_size=132, dtype=torch.uint8)
+        from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+
+        mock_indexer.k_cache.get_kv_cache_config.return_value = FullAttentionManager.layer_config(spec)
         return mock_indexer
 
     @patch("vllm_ascend.attention.indexer.get_current_vllm_config")
@@ -45,6 +52,9 @@ class TestAscendSFAIndexerBackend(TestBase):
         mock_get_ascend_config.return_value.is_sparse_li_c4_layer.return_value = False
         mock_get_vllm_config.return_value.model_config.hf_config.model_type = "deepseek_v32"
         mock_get_vllm_config.return_value.parallel_config.prefill_context_parallel_size = 1
+        mock_get_vllm_config.return_value.parallel_config.decode_context_parallel_size = 1
+        mock_get_vllm_config.return_value.cache_config.cache_dtype = "auto"
+        mock_get_vllm_config.return_value.model_config.dtype = torch.bfloat16
         mock_indexer = self._make_vllm_indexer()
 
         indexer = AscendSFAIndexerBackend(mock_indexer, qk_rope_head_dim=64)
@@ -72,6 +82,9 @@ class TestAscendSFAIndexerBackend(TestBase):
         mock_get_ascend_config.return_value.is_sparse_li_c4_layer.return_value = False
         mock_get_vllm_config.return_value.model_config.hf_config.model_type = "glm_moe_dsa"
         mock_get_vllm_config.return_value.parallel_config.prefill_context_parallel_size = 1
+        mock_get_vllm_config.return_value.parallel_config.decode_context_parallel_size = 1
+        mock_get_vllm_config.return_value.cache_config.cache_dtype = "auto"
+        mock_get_vllm_config.return_value.model_config.dtype = torch.bfloat16
 
         indexer = AscendSFAIndexerBackend(self._make_vllm_indexer(), qk_rope_head_dim=64)
 
@@ -85,6 +98,9 @@ class TestAscendSFAIndexerBackend(TestBase):
         mock_get_ascend_config.return_value.is_sparse_li_c4_layer.return_value = False
         mock_get_vllm_config.return_value.model_config.hf_config.model_type = "deepseek_v32"
         mock_get_vllm_config.return_value.parallel_config.prefill_context_parallel_size = 1
+        mock_get_vllm_config.return_value.parallel_config.decode_context_parallel_size = 1
+        mock_get_vllm_config.return_value.cache_config.cache_dtype = "auto"
+        mock_get_vllm_config.return_value.model_config.dtype = torch.bfloat16
 
         # The dtype pair is derived from attention_config.indexer_kv_dtype. In UT
         # processes the worker patch (patch_kv_cache_dtype) is not applied, so fp8
@@ -117,6 +133,7 @@ class TestAscendSFAIndexerBackend(TestBase):
 
     def _make_forward_indexer(self):
         indexer = AscendSFAIndexerBackend.__new__(AscendSFAIndexerBackend)
+        indexer.topk_tokens = 2048
         indexer.head_dim = 128
         indexer.n_head = 2
         indexer.qk_rope_head_dim = 64
@@ -129,17 +146,21 @@ class TestAscendSFAIndexerBackend(TestBase):
         indexer._local_topk = False
         indexer.wk_weights_proj = MagicMock(return_value=(torch.zeros(2, 128 + 4), None))
         indexer.wq_b = MagicMock(return_value=(torch.zeros(2, 2 * 128), None))
-        indexer.use_pcp = False
+        indexer.pcp_size = 1
         indexer._is_pcp_decode_sharded = False
         indexer_k_cache = MagicMock(name="indexer_k_cache")
         indexer.k_cache = SimpleNamespace(kv_cache=(indexer_k_cache,))
         return indexer
 
     def _make_indexer_metadata(self):
-        return SimpleNamespace(
+        return AscendSFAIndexerMetadata(
+            num_actual_tokens=2,
             slot_mapping=MagicMock(name="slot_mapping"),
+            seq_lens=torch.tensor([2], dtype=torch.int32),
+            cum_query_lens=torch.tensor([2], dtype=torch.int32),
+            block_table=torch.tensor([[0]], dtype=torch.int32),
             cache_scatter_indices=MagicMock(name="cache_scatter_indices"),
-            uses_pcp_sharded_layout=False,
+            pcp_partitioned=False,
             num_decode_tokens=0,
             actual_seq_lengths_query=MagicMock(),
             actual_seq_lengths_key=MagicMock(),
@@ -164,8 +185,9 @@ class TestAscendSFAIndexerBackend(TestBase):
         indexer.write_cache = MagicMock(side_effect=lambda *args, **kwargs: calls.append("write_cache"))
         expected_topk = torch.zeros(2, 2048, dtype=torch.int32)
 
-        def _select(*args):
+        def _select(*args, topk):
             calls.append("select")
+            self.assertEqual(topk, expected_topk.shape[-1])
             return expected_topk
 
         hidden_states = torch.zeros(2, 32)
@@ -234,7 +256,7 @@ class TestAscendSFAIndexerBackend(TestBase):
 
     def test_gather_cache_inputs_pcp_gathers_prefill_region(self):
         indexer = self._make_forward_indexer()
-        indexer.use_pcp = True
+        indexer.pcp_size = 2
         k_li = torch.arange(8, dtype=torch.float32).view(2, 4)
         k_li_scale = torch.ones(2, 1, dtype=torch.float32)
         # The PCP slot mapping covers every rank's padded tokens.
@@ -243,7 +265,7 @@ class TestAscendSFAIndexerBackend(TestBase):
         gathered_scale = torch.full((4, 1), 2.0)
         gathered_slots = torch.tensor([1, 2, 7, 8], dtype=torch.int64)
         indexer_metadata = self._make_indexer_metadata()
-        indexer_metadata.uses_pcp_sharded_layout = True
+        indexer_metadata.pcp_partitioned = True
         indexer_metadata.slot_mapping = slots
         indexer_metadata.num_decode_tokens = 1
 
@@ -260,7 +282,7 @@ class TestAscendSFAIndexerBackend(TestBase):
 
     def test_gather_cache_inputs_pcp_replicated_draft_decode_writes_locally(self):
         indexer = self._make_forward_indexer()
-        indexer.use_pcp = True
+        indexer.pcp_size = 2
         indexer._is_pcp_decode_sharded = True
         k_li = torch.arange(8, dtype=torch.float32).view(2, 4)
         slots = torch.tensor([7, -1], dtype=torch.int64)
@@ -270,14 +292,10 @@ class TestAscendSFAIndexerBackend(TestBase):
         indexer_metadata.num_decode_tokens = 0
         indexer_metadata.num_actual_tokens = 1
 
-        with patch(
-            "vllm_ascend.attention.indexer._gather_prefill_cache_inputs",
-            return_value=((k_li[:1],), slots[:1]),
-        ) as gather:
+        with patch("vllm_ascend.attention.indexer._gather_prefill_cache_inputs") as gather:
             out_k, out_scale, out_slots = indexer._gather_cache_inputs(k_li, None, indexer_metadata)
 
-        # Every token is replicated, so the upstream helper keeps them local.
-        gather.assert_called_once_with((k_li,), slots, 1)
+        gather.assert_not_called()
         torch.testing.assert_close(out_k, k_li[:1])
         self.assertIsNone(out_scale)
         torch.testing.assert_close(out_slots, slots[:1])
@@ -394,30 +412,34 @@ class TestAscendMultiHeadLatentAttention(TestBase):
         mock_mla_attn.impl = MagicMock()
         mock_mla_attn.impl.process_weights_after_loading = MagicMock()
 
-        with patch("vllm_ascend.ops.mla.AscendMLAAttention", return_value=mock_mla_attn):
+        with patch("vllm_ascend.ops.mla.AscendMLAAttention", return_value=mock_mla_attn) as backend:
             mock_tp_size.return_value = 2
             mock_vllm_config = MagicMock(spec=VllmConfig)
             mock_vllm_config.model_config.hf_text_config = MagicMock(num_hidden_layers=32, first_k_dense_replace=True)
             mock_get_vllm_config.return_value = mock_vllm_config
-            mock_vllm_config.compilation_config = CompilationConfig()
+            # CUDA eligibility must not alter Ascend cache/indexer layout.
+            for shardq_eligible in (False, True):
+                mock_vllm_config.compilation_config = CompilationConfig()
 
-            attn = AscendMultiHeadLatentAttention(
-                hidden_size=self.hidden_size,
-                num_heads=self.num_heads,
-                scale=self.scale,
-                qk_nope_head_dim=self.qk_nope_head_dim,
-                qk_rope_head_dim=self.qk_rope_head_dim,
-                v_head_dim=self.v_head_dim,
-                q_lora_rank=self.q_lora_rank,
-                kv_lora_rank=self.kv_lora_rank,
-                mla_modules=self.mock_mla_modules,
-                cache_config=self.mock_cache_config,
-                quant_config=self.mock_quant_config,
-                prefix=self.prefix,
-            )
+                attn = AscendMultiHeadLatentAttention(
+                    hidden_size=self.hidden_size,
+                    num_heads=self.num_heads,
+                    scale=self.scale,
+                    qk_nope_head_dim=self.qk_nope_head_dim,
+                    qk_rope_head_dim=self.qk_rope_head_dim,
+                    v_head_dim=self.v_head_dim,
+                    q_lora_rank=self.q_lora_rank,
+                    kv_lora_rank=self.kv_lora_rank,
+                    mla_modules=self.mock_mla_modules,
+                    cache_config=self.mock_cache_config,
+                    quant_config=self.mock_quant_config,
+                    prefix=self.prefix,
+                    shardq_eligible=shardq_eligible,
+                )
 
-            self.assertEqual(attn.tp_size, 2)
-            self.assertIsNotNone(attn.mla_attn)
+                self.assertEqual(attn.tp_size, 2)
+                self.assertIsNotNone(attn.mla_attn)
+                self.assertNotIn("shardq_eligible", backend.call_args.kwargs)
 
     @patch("vllm_ascend.ops.mla.IndexerWrapper")
     @patch("vllm_ascend.ops.mla.get_current_vllm_config")
@@ -425,7 +447,7 @@ class TestAscendMultiHeadLatentAttention(TestBase):
     def test_marks_layers_only_when_fused_preprocess_type_resolved(
         self, mock_tp_size, mock_get_vllm_config, mock_indexer_cls
     ):
-        for resolved_type, should_mark in ((PreprocessType.MLAPO, True), (None, False)):
+        for resolved_type, should_mark in ((PreprocessType.PROLOG_V3, True), (None, False)):
             with self.subTest(resolved_type=resolved_type):
                 fused_qkv_a_proj = SimpleNamespace()
                 q_proj = SimpleNamespace()
