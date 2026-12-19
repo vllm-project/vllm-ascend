@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Compare installed Moon and CANN filters on one Ascend 910_9382."""
+"""Compare installed Moon and CANN filters on one Ascend 910B3 or 910_9382."""
 
 import argparse
 import importlib
@@ -11,6 +11,7 @@ from pathlib import Path
 import torch
 import torch_npu
 
+from vllm_ascend.device.hardware_profile import get_current_hardware_profile
 from vllm_ascend.utils import bootstrap_custom_op_env
 
 
@@ -71,8 +72,8 @@ def main():
     parser.add_argument("--batches", nargs="+", type=int, default=[1, 16, 64, 128])
     parser.add_argument("--profile", type=Path, help="Collect kernel traces after each timing run")
     args = parser.parse_args()
-    if torch.npu.get_device_name().removeprefix("Ascend") != "910_9382":
-        parser.error("Use an Ascend 910_9382")
+    if not get_current_hardware_profile().supports_moon_sampling(torch.npu.get_device_name()):
+        parser.error("Use an Ascend 910B3 or 910_9382")
     bootstrap_custom_op_env()
     importlib.import_module("vllm_ascend.vllm_ascend_C")
     rng = torch.Generator().manual_seed(71)
