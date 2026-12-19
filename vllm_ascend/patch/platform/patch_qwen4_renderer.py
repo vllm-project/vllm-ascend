@@ -48,39 +48,42 @@ def _reorder_tool_results(
     messages: list[ChatCompletionMessageParam],
 ) -> list[ChatCompletionMessageParam]:
     """Match Qwen4's rendering order before collecting multimodal payloads."""
-    normalized: list[ChatCompletionMessageParam] = []
-    id_index: dict[str, int] = {}
-    i = 0
-    while i < len(messages):
-        message = messages[i]
+    normalized = messages.copy()
+    tool_calls = None
+    id_index: dict[str, int] | None = None
+    end = 0
+    for start, message in enumerate(messages):
+        if start < end:
+            continue
         role = message.get("role")
         if role == "assistant":
-            id_index = {}
             tool_calls = message.get("tool_calls")
-            if isinstance(tool_calls, list):
-                for position, tool_call in enumerate(tool_calls):
-                    if not isinstance(tool_call, dict):
-                        continue
-                    call_id = tool_call.get("id")
-                    if call_id is not None:
-                        id_index.setdefault(str(call_id), position)
-        if role != "tool":
-            normalized.append(message)
-            i += 1
+            id_index = None
+        if role != "tool" or not isinstance(tool_calls, list):
             continue
 
+        # Only parallel results need a call index. Reuse it until the next assistant turn.
+        end = start + 1
+        while end < len(messages) and messages[end].get("role") == "tool":
+            end += 1
+        if end == start + 1:
+            continue
+        if id_index is None:
+            id_index = {}
+            for position, tool_call in enumerate(tool_calls):
+                if isinstance(tool_call, dict) and (call_id := tool_call.get("id")) is not None:
+                    id_index.setdefault(str(call_id), position)
+
         run: list[tuple[int, ChatCompletionMessageParam]] = []
-        unresolved = False
-        while i < len(messages) and messages[i].get("role") == "tool":
-            tool_message = messages[i]
+        for tool_message in messages[start:end]:
             call_id = tool_message.get("tool_call_id", tool_message.get("id"))
-            position = id_index.get(str(call_id), -1) if call_id is not None else -1
-            unresolved |= position < 0
-            run.append((position, tool_message))
-            i += 1
-        if not unresolved:
+            if call_id is None or (result_position := id_index.get(str(call_id))) is None:
+                # Keep the entire run in input order if any result is unresolved.
+                break
+            run.append((result_position, tool_message))
+        else:
             run.sort(key=lambda item: item[0])
-        normalized.extend(item[1] for item in run)
+            normalized[start:end] = [item[1] for item in run]
     return normalized
 
 
