@@ -147,6 +147,20 @@ def test_shared_transaction_projects_once_and_preserves_mtp_capture_fallback(
             assert kwargs["prepared_input"] is prepared
 
 
+@pytest.mark.parametrize("cache_dtype,planar", [("auto", False), ("mxfp8", True)])
+def test_joint_projection_selects_kv_layout(monkeypatch, cache_dtype, planar):
+    layer = Mock(kv_cache_dtype=cache_dtype)
+    layer.rotary_emb.mrope_section = [11, 11, 10]
+    dispatch = Mock()
+    monkeypatch.setattr(
+        torch.ops.vllm, "triton_split_qkv_indexer_qk_rmsnorm_mrope_with_gate_out", dispatch, raising=False
+    )
+    qsa.AscendQwen4ExpQSAAttention._project_qkv_indexer_gate(
+        layer, torch.empty(2, 8), torch.arange(2), torch.empty(2, 4)
+    )
+    assert dispatch.call_args.kwargs["planar_kv"] is planar
+
+
 @pytest.mark.parametrize(
     "dtype,strided,rotary_layout,c8",
     [
