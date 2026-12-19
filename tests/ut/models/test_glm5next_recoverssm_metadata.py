@@ -78,7 +78,11 @@ def test_glm_commit_context_is_cached_per_builder(monkeypatch):
     monkeypatch.setattr(recoverssm, "is_conv_state_dim_first", lambda: True)
     device = torch.device("cpu")
     forward_context = MagicMock(spec=dict)
-    forward_context.__getitem__.return_value = make_layer(rows=16, verify_dtype=torch.float32)
+    first = make_layer(rows=16, verify_dtype=torch.float32)
+    first.use_shared_conv_output = True
+    first.local_projection_size = 256
+    forward_context.__getitem__.return_value = first
+    forward_context.get.return_value = first
 
     def make_builder(spec, names, config, device):
         config.cache_config.use_kda_recoverssm = True
@@ -91,10 +95,17 @@ def test_glm_commit_context_is_cached_per_builder(monkeypatch):
     drafts = torch.tensor([3], dtype=torch.int32)
 
     builder = _make_builder(device=device, num_heads=2, num_speculative_tokens=3, builder_cls=make_builder)
-    original = builder.build(0, common, accepted, drafts).recoverssm_context
+    initial = builder.build(0, common, accepted, drafts)
+    original = initial.recoverssm_context
+    scratch = initial.spec_decode_metadata.spec_causal_conv1d.output_buffer
+    assert scratch.shape[1] == 3 * first.local_projection_size
+    scratch.fill_(1)
     assert isinstance(original, recoverssm.KDARecoverSSMCommitContext)
     forward_context.reset_mock()
-    assert builder.build(0, common, accepted, drafts).recoverssm_context is original
+    subsequent = builder.build(0, common, accepted, drafts)
+    assert subsequent.recoverssm_context is original
+    assert subsequent.spec_decode_metadata.spec_causal_conv1d.output_buffer is scratch
+    assert not scratch.any()
     forward_context.__getitem__.assert_not_called()
 
     builder = _make_builder(device=device, num_heads=2, num_speculative_tokens=3, builder_cls=make_builder)
@@ -190,6 +201,8 @@ def test_eager_fallback_keeps_metadata_when_graph_staging_does_not_fit(batch, co
     builder = AscendKDARecoverSSMMetadataBuilder.__new__(AscendKDARecoverSSMMetadataBuilder)
     builder._adaptive_verification = False
     builder.use_full_cuda_graph = True
+    builder.num_spec = 5
+    builder._conv_output_buffer = torch.ones((capture_capacity, 12))
     builder.decode_cudagraph_max_bs = capture_capacity
     builder.spec_state_indices_tensor = torch.full((state_capacity, 1), 99, dtype=torch.int32)
     builder.spec_query_start_loc = torch.full((capture_capacity + 1,), 99, dtype=torch.int32)
@@ -216,6 +229,8 @@ def test_eager_fallback_keeps_metadata_when_graph_staging_does_not_fit(batch, co
     assert metadata.num_accepted_tokens is accepted
     assert metadata.recoverssm_commit is commit
     conv = metadata.spec_decode_metadata.spec_causal_conv1d
+    assert conv.output_buffer is None
+    assert builder._conv_output_buffer.all()
     assert conv.query_start_loc is starts and conv.num_accepted_tokens is accepted
     assert torch.equal(conv.cache_indices, states[:, 0])
     for buffer in (builder.spec_state_indices_tensor, builder.spec_query_start_loc, builder.num_accepted_tokens):

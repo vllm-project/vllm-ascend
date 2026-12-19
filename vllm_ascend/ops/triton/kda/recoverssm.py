@@ -15,7 +15,7 @@ from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
-from vllm_ascend.device.device_config import is_950
+from vllm_ascend.device.device_config import AscendDeviceType, get_ascend_device_type, is_950
 from vllm_ascend.ops.triton.kda.chunked_verify import KDAChunkedVerifyWorkspace, launch_kda_chunked_verify
 from vllm_ascend.ops.triton.mamba.compact_conv_state import compact_conv_state
 from vllm_ascend.ops.triton.mamba.prepare_commit_plan import prepare_commit_plan
@@ -557,8 +557,13 @@ def kda_recoverssm_verify(
     decay_cache: torch.Tensor,
     normalized_key_cache: torch.Tensor,
     chunked_workspace: KDAChunkedVerifyWorkspace | None = None,
+    write_key_gate: bool = True,
 ) -> torch.Tensor:
-    """Verify a KDA speculative window without modifying its checkpoint."""
+    """Verify a KDA speculative window without modifying its checkpoint.
+
+    Chunked Verify may skip key_gate when Commit consumes the normalized
+    keys and decay records only. The recurrent fallback still writes it.
+    """
     if q.ndim != 4 or q.shape[0] != 1:
         raise ValueError("KDA RecoverSSM q must have shape [1, tokens, heads, dim]")
     _, total_tokens, num_heads, key_dim = q.shape
@@ -670,6 +675,7 @@ def kda_recoverssm_verify(
             window=spec_query_len,
             decay_cache=decay_cache,
             normalized_key_cache=normalized_key_cache,
+            write_key_gate=write_key_gate,
         )
         return out
 
@@ -1075,7 +1081,7 @@ class KDARecoverSSMCommitContext:
         )
         ordinary_options = {}
         ordinary_meta = commit_meta
-        if is_a5:
+        if is_a5 or get_ascend_device_type() == AscendDeviceType.A3:
             grid = (get_vectorcore_num(),)
             ordinary_options = {"batch": batch}
             ordinary_meta = {**commit_meta, "num_stages": 1}
@@ -1103,7 +1109,7 @@ class KDARecoverSSMCommitContext:
                 *commit_suffix_args,
                 **boundary_meta,
                 ALIGN_MODE=True,
-                **ordinary_options,
+                **(ordinary_options if is_a5 else {}),
             )
 
 
