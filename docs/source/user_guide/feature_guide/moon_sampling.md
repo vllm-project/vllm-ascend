@@ -1,9 +1,9 @@
-# Moon sampling on Ascend A3
+# Moon sampling on Ascend A2 and A3
 
 Moon filters FP32 logits before the V2 sampler draws a token. On a single
-Ascend 910_9382, the worker can select Moon automatically for small Top-K
-requests, including requests that also set Top-P. No extra sampling flag or
-list of batch sizes is required.
+Ascend 910B3 (A2) or 910_9382 (A3), the worker can select Moon automatically
+for small Top-K requests, including requests that also set Top-P.
+No extra sampling flag or list of batch sizes is required.
 
 ## When it runs
 
@@ -11,6 +11,11 @@ The tested configuration uses CANN 9.2.2, a build with custom operators,
 one worker, a vocabulary of 248,320 tokens and `FULL_DECODE_ONLY` graphs.
 The model may run in BF16. The filter receives FP32 logits after the model
 has produced them.
+
+The A2 distribution wheel targets `ascend910b1` at build time. The
+worker checks the actual chip at startup. Only a 910B3 can use this
+route with an A2 wheel. A 910B1, other unvalidated chips and builds
+without the device operator keep the stock filter.
 
 For example, on a server with that configuration, use the following
 sampling parameters with the OpenAI client:

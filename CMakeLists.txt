@@ -59,7 +59,9 @@ if(SOC_VERSION MATCHES "ascend910b|ascend910_93")
     list(APPEND VLLM_ASCEND_CUSTOM_OP ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/sampling/small_k.cpp)
 endif()
 
-if(SOC_VERSION MATCHES "ascend910_93")
+# A2 distribution wheels target 910B1. Check the actual chip before enabling the route.
+if(SOC_VERSION MATCHES "^ascend910b[13]$|^ascend910_93")
+    set(BUILD_MOON_DEVICE ON)
     list(APPEND VLLM_ASCEND_CUSTOM_OP ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/sampling/moon_device.cpp)
 endif()
 
@@ -123,8 +125,11 @@ pybind11_add_module(vllm_ascend_C ${VLLM_ASCEND_SRC})
 if(SOC_VERSION MATCHES "ascend910b|ascend910_93")
     target_sources(vllm_ascend_C PRIVATE csrc/sampling/small_k.cpp)
 endif()
+if(BUILD_MOON_DEVICE)
+  target_compile_definitions(vllm_ascend_C PRIVATE VLLM_ASCEND_MOON_DEVICE)
+endif()
 if(SOC_VERSION MATCHES "ascend910_93.*")
-  target_compile_definitions(vllm_ascend_C PRIVATE VLLM_ASCEND_ENABLE_SPARSE_KV_OFFLOAD VLLM_ASCEND_MOON_DEVICE)
+  target_compile_definitions(vllm_ascend_C PRIVATE VLLM_ASCEND_ENABLE_SPARSE_KV_OFFLOAD)
   target_link_libraries(vllm_ascend_C PRIVATE OpenMP::OpenMP_CXX)
 endif()
 
