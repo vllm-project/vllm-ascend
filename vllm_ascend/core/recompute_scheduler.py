@@ -453,6 +453,10 @@ class RecomputeScheduler(Scheduler):
                             input_budget += restored + draft_slots
                             req_to_new_blocks.pop(preempted_req_id)
                             scheduled_spec_decode_tokens.pop(preempted_req_id, None)
+                            if not vllm_version_is("0.35.0"):
+                                self.kv_cache_manager.evict_uncomputed_blocks(
+                                    preempted_req_id, preempted_req.num_computed_tokens
+                                )
                             preempted_encoder_inputs = scheduled_encoder_inputs.pop(preempted_req_id, None)
                             if preempted_encoder_inputs:
                                 # Restore encoder compute budget if the preempted
@@ -1090,15 +1094,20 @@ class RecomputeScheduler(Scheduler):
         }
         scheduled_new_reqs.extend(scheduled_resumed_reqs)
         scheduled_resumed_reqs.clear()
-        new_reqs_data = [
-            NewRequestData.from_request(
-                req,
-                req_to_new_blocks[req.request_id].get_block_ids(),
-                req._all_token_ids,
-                **new_request_kwargs,
+        new_reqs_data = []
+        for req in scheduled_new_reqs:
+            if vllm_version_is("0.35.0"):
+                block_ids = req_to_new_blocks[req.request_id].get_block_ids()
+            else:
+                block_ids = req_to_new_blocks[req.request_id].get_block_ids(packed=True)
+            new_reqs_data.append(
+                NewRequestData.from_request(
+                    req,
+                    block_ids,
+                    req._all_token_ids,
+                    **new_request_kwargs,
+                )
             )
-            for req in scheduled_new_reqs
-        ]
 
         with record_function_or_nullcontext("schedule: make_cached_request_data"):
             cached_reqs_data = make_cached_request_data(
@@ -1207,6 +1216,7 @@ class RecomputeScheduler(Scheduler):
         scheduler_output: SchedulerOutput,
         model_runner_output: ModelRunnerOutput,
     ) -> dict[int, EngineCoreOutputs]:
+        # Always delegate: upstream drains scheduler-side KV-connector completions here, including 0-token steps.
         outputs = super().update_from_output(
             scheduler_output,
             model_runner_output,

@@ -1,3 +1,4 @@
+# mypy: disable-error-code="arg-type, call-arg, type-var"
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 
@@ -614,7 +615,8 @@ def test_specialized_or_incompatible_layouts_route_to_legacy_allocator(monkeypat
     monkeypatch.setattr(attn_utils, "_reshape_kv_cache_v2", lambda **kw: kw["kv_cache_raw_tensors"])
 
     sizes = [get_group_layout(group).block_size for group in config.kv_cache_groups]
-    assert attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), layout, sizes) is legacy.return_value
+    result = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), layout, sizes)
+    assert dict(result) == legacy.return_value
     legacy.assert_called_once()
 
 

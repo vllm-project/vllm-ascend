@@ -475,14 +475,18 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
     # Target verification and the initial draft pass both use index zero.
     draft_index: int = 0
 
-    # TODO(vllm-project/vllm#65643): Remove this read-only property when
-    # CommonAttentionMetadata adds the writable pcp_partitioned field.
-    # Pass `input_batch.pcp is not None` through build_attn_metadata and
-    # preserve the flag in unpadded().
+    # Main's CommonAttentionMetadata owns pcp_partitioned; the property keeps
+    # the PCP-context-derived behavior while accepting the base field's
+    # assignment. Deriving from pcp_context keeps replace() views consistent
+    # when the context is dropped (replicated draft decode).
     @property
     def pcp_partitioned(self) -> bool:
         """Whether this forward uses PCP-partitioned tokens and slots."""
         return self.pcp_context is not None
+
+    @pcp_partitioned.setter
+    def pcp_partitioned(self, value: bool) -> None:
+        self.__dict__["_pcp_partitioned"] = value
 
     # TODO: Remove it when vLLM no longer uses this function.
     def unpadded(self, num_actual_tokens: int, num_actual_reqs: int) -> "AscendCommonAttentionMetadata":
@@ -491,7 +495,7 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
         def _slice_reqs(x):
             return x[:num_actual_reqs] if x is not None else None
 
-        return AscendCommonAttentionMetadata(
+        unpadded = AscendCommonAttentionMetadata(
             query_start_loc=self.query_start_loc[: num_actual_reqs + 1],
             query_start_loc_cpu=self.query_start_loc_cpu[: num_actual_reqs + 1],
             seq_lens=self.seq_lens[:num_actual_reqs],
@@ -546,6 +550,8 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
             req_ids_tensor=_slice_reqs(self.req_ids_tensor),
             token_to_req=(self.token_to_req[:num_actual_tokens] if self.token_to_req is not None else None),
         )
+        unpadded.pcp_partitioned = self.pcp_partitioned
+        return unpadded
 
 
 def filter_chunked_req_indices(

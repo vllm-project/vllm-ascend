@@ -41,7 +41,7 @@ from vllm_ascend.core.kv_cache_compat import (
     get_group_layout,
 )
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
-from vllm_ascend.utils import get_kv_cache_tensor_layers
+from vllm_ascend.utils import get_kv_cache_tensor_layers, vllm_version_is
 
 
 def _make_int8_block_view(
@@ -177,25 +177,6 @@ class AscendOffloadingConnectorWorker(OffloadingConnectorWorker):
             kv_cache_config.kv_cache_groups[group_id] for group_id in get_offloading_group_ids(kv_cache_config)
         )
 
-        requires_layout_adaptation = False
-        for group in selected_groups:
-            group_spec = get_group_layout(group)
-            per_layer_specs = group_spec.kv_cache_specs if isinstance(group_spec, UniformTypeKVCacheSpecs) else {}
-            for layer_name in group.layer_names:
-                layer_spec = per_layer_specs.get(layer_name, group_spec)
-                layer_cache = kv_caches[layer_name]
-                if (isinstance(layer_spec, AttentionSpec) and not isinstance(layer_cache, torch.Tensor)) or (
-                    isinstance(layer_spec, MambaSpec) and isinstance(layer_cache, tuple)
-                ):
-                    requires_layout_adaptation = True
-                    break
-            if requires_layout_adaptation:
-                break
-
-        if not requires_layout_adaptation:
-            super().register_kv_caches(kv_caches)  # type: ignore[arg-type]
-            return
-
         num_blocks = kv_cache_config.num_blocks
         mappings = derive_canonical_mappings(
             self.vllm_config,
@@ -254,7 +235,7 @@ class AscendOffloadingConnectorWorker(OffloadingConnectorWorker):
                         element_size = layer_cache.element_size()
                         block_stride_bytes = (
                             layer_cache.stride(0) * element_size
-                            if layer_is_packed.get(layer_name, False)
+                            if not vllm_version_is("0.35.0") or layer_is_packed.get(layer_name, False)
                             else page_size_bytes
                         )
                         raw = torch.empty(0, dtype=torch.int8, device=layer_cache.device).set_(

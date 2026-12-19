@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import numpy as np
 import numpy.typing as npt
 import torch
@@ -107,10 +109,11 @@ class Ascend310PBlockTables(BlockTables):
     def append_block_ids(
         self,
         req_index: int,
-        new_block_ids: tuple[list[int], ...],
+        new_block_ids: tuple[Sequence[int], ...],
         overwrite: bool,
     ) -> None:
         for group_id, block_ids in enumerate(new_block_ids):
+            block_ids = list(block_ids)
             start = 0 if overwrite else int(self.num_blocks_np[group_id, req_index])
             blocks_per_kv_block = self.blocks_per_kv_block[group_id]
             if blocks_per_kv_block > 1:

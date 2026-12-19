@@ -108,6 +108,7 @@ from vllm_ascend.utils import (
     is_hidden_state_cache_spec,
     is_qfa_int8_kv_quant,
     kv_cache_spec_uses_packed_sfa_main_cache,
+    vllm_version_is,
 )
 from vllm_ascend.worker.kvpp_cache import allocate_kvpp_cache
 from vllm_ascend.worker.utils import (
@@ -357,6 +358,7 @@ def build_attn_metadata(
     model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
     for_cudagraph_capture: bool = False,
     causal: bool | Mapping[int, bool] = True,
+    pcp_partitioned: bool = False,
     full_graph_mode: bool = False,
     req_ids_tensor: torch.Tensor | None = None,
     token_to_req: torch.Tensor | None = None,
@@ -527,6 +529,7 @@ def build_attn_metadata(
             pcp_cache_group_idx=i if pcp_context is not None else None,
             **common_attn_metadata_extra_kwargs,
         )
+        common_attn_metadata.pcp_partitioned = pcp_partitioned
         if common_metadata_callback is not None:
             common_metadata_callback(i, common_attn_metadata)
 
@@ -1077,6 +1080,33 @@ def _allocate_kv_cache(
         hybrid_backing = _allocate_int8_cache_tensor(kv_cache_config.kv_cache_tensors[0].size, alignment, device)
 
     aliases = get_shared_backing_layers(kv_cache_config.kv_cache_groups)
+    # On main, the legacy allocator still owns Ascend-specific reshape views,
+    # but KVCacheMemory consumers require one backing tensor per block pool.
+    # Slice every contiguous layer region from one shared pool backing instead
+    # of allocating a separate tensor per layer, so layer_spans/segments and
+    # base_tensors describe the same bytes.
+    pool_backing_sizes: dict[int, int] = {}
+    layer_shared_placements: dict[str, tuple[int, int, int]] = {}
+    pool_backings: dict[int, torch.Tensor] = {}
+    if not vllm_version_is("0.35.0"):
+        for kv_cache_tensor in kv_cache_config.kv_cache_tensors:
+            pool_id = int(getattr(kv_cache_tensor, "host_resident", False))
+            pool_backing_sizes[pool_id] = max(pool_backing_sizes.get(pool_id, 0), kv_cache_tensor.size)
+        for kv_cache_tensor in kv_cache_config.kv_cache_tensors:
+            pool_id = int(getattr(kv_cache_tensor, "host_resident", False))
+            for layer_idx, layer_name in enumerate(kv_cache_tensor.layers):
+                layer_spec = layer_kv_cache_spec.get(layer_name)
+                if layer_spec is None:
+                    continue
+                layer_size = kv_cache_config.num_blocks * layer_spec.page_size_bytes
+                page_stride = getattr(layer_spec, "page_size_padded", None) or layer_spec.page_size_bytes
+                start = kv_cache_tensor.offset + layer_idx * kv_cache_tensor.layer_stride
+                if (
+                    kv_cache_tensor.layer_stride >= layer_size
+                    and kv_cache_tensor.block_stride >= page_stride
+                    and start + layer_size <= pool_backing_sizes[pool_id]
+                ):
+                    layer_shared_placements[layer_name] = (pool_id, start, layer_size)
     for kv_cache_tensor in kv_cache_config.kv_cache_tensors:
         shared_names = get_kv_cache_tensor_layers(kv_cache_tensor)
         if not shared_names or shared_names[0] in aliases:
@@ -1188,7 +1218,23 @@ def _allocate_kv_cache(
                 scale_tensor_size = None
             # main: every layer owns its own region.
             for layer_name_inner in shared_names:
+                placement = layer_shared_placements.get(layer_name_inner)
                 if scale_tensor_size is not None:
+                    scale_dtype_size = torch.empty((), dtype=example_spec.scale_dtype).element_size()
+                    scale_offset = (k_tensor_size + scale_dtype_size - 1) // scale_dtype_size * scale_dtype_size
+                    total_raw_size = scale_offset + scale_tensor_size
+                    if placement is not None and total_raw_size <= placement[2]:
+                        pool_id, start, _ = placement
+                        backing = pool_backings.get(pool_id)
+                        if backing is None:
+                            backing = _allocate_int8_cache_tensor(pool_backing_sizes[pool_id], alignment, device)
+                            pool_backings[pool_id] = backing
+                        if start + total_raw_size <= backing.numel():
+                            kv_cache_raw_tensors[layer_name_inner] = (
+                                backing[start : start + k_tensor_size],
+                                backing[start + scale_offset : start + total_raw_size],
+                            )
+                            continue
                     kv_cache_raw_tensors[layer_name_inner] = _allocate_sparse_c8_indexer_tensors(
                         dsa_k_tensor_size=k_tensor_size,
                         dsa_k_scale_tensor_size=scale_tensor_size,
@@ -1197,6 +1243,15 @@ def _allocate_kv_cache(
                         device=device,
                     )
                 else:
+                    if placement is not None and k_tensor_size <= placement[2]:
+                        pool_id, start, _ = placement
+                        backing = pool_backings.get(pool_id)
+                        if backing is None:
+                            backing = _allocate_int8_cache_tensor(pool_backing_sizes[pool_id], alignment, device)
+                            pool_backings[pool_id] = backing
+                        if start + k_tensor_size <= backing.numel():
+                            kv_cache_raw_tensors[layer_name_inner] = (backing[start : start + k_tensor_size],)
+                            continue
                     kv_cache_raw_tensors[layer_name_inner] = (
                         _allocate_int8_cache_tensor(k_tensor_size, alignment, device),
                     )
@@ -1209,6 +1264,16 @@ def _allocate_kv_cache(
         ):
             for layer_name in shared_names:
                 raw_size = kv_cache_config.num_blocks * layer_kv_cache_spec[layer_name].page_size_bytes
+                placement = layer_shared_placements.get(layer_name)
+                if placement is not None and raw_size <= placement[2]:
+                    pool_id, start, _ = placement
+                    backing = pool_backings.get(pool_id)
+                    if backing is None:
+                        backing = _allocate_int8_cache_tensor(pool_backing_sizes[pool_id], alignment, device)
+                        pool_backings[pool_id] = backing
+                    if start + raw_size <= backing.numel():
+                        kv_cache_raw_tensors[layer_name] = (backing[start : start + raw_size],)
+                        continue
                 kv_cache_raw_tensors[layer_name] = (_allocate_int8_cache_tensor(raw_size, alignment, device),)
             continue
 
@@ -1236,6 +1301,16 @@ def _allocate_kv_cache(
         elif enable_sfa(vllm_config) and kv_cache_spec_uses_packed_sfa_main_cache(example_spec):
             k_size = kv_cache_tensor_size
             for layer_name in shared_names:
+                placement = layer_shared_placements.get(layer_name)
+                if placement is not None and k_size <= placement[2]:
+                    pool_id, start, _ = placement
+                    backing = pool_backings.get(pool_id)
+                    if backing is None:
+                        backing = _allocate_int8_cache_tensor(pool_backing_sizes[pool_id], alignment, device)
+                        pool_backings[pool_id] = backing
+                    if start + k_size <= backing.numel():
+                        kv_cache_raw_tensors[layer_name] = backing[start : start + k_size]
+                        continue
                 kv_cache_raw_tensors[layer_name] = _allocate_int8_cache_tensor(k_size, alignment, device)
         elif (
             type(example_spec) is FullAttentionSpec or isinstance(example_spec, AscendPackedAttentionSpec)
@@ -1243,16 +1318,39 @@ def _allocate_kv_cache(
             for layer_name in shared_names:
                 layer_spec = layer_kv_cache_spec[layer_name]
                 layer_size = kv_cache_config.num_blocks * layer_spec.page_size_bytes
+                placement = layer_shared_placements.get(layer_name)
+                shared_backing: torch.Tensor | None = None
+                if placement is not None:
+                    pool_id, start, _ = placement
+                    if layer_size <= placement[2]:
+                        backing = pool_backings.get(pool_id)
+                        if backing is None:
+                            backing = _allocate_int8_cache_tensor(pool_backing_sizes[pool_id], alignment, device)
+                            pool_backings[pool_id] = backing
+                        if start + layer_size <= backing.numel():
+                            shared_backing = backing[start : start + layer_size]
                 if type(layer_spec) is not FullAttentionSpec:
-                    kv_cache_raw_tensors[layer_name] = _allocate_int8_cache_tensor(layer_size, alignment, device)
+                    kv_cache_raw_tensors[layer_name] = (
+                        shared_backing
+                        if shared_backing is not None
+                        else _allocate_int8_cache_tensor(layer_size, alignment, device)
+                    )
                     continue
                 if is_c8_mxfp_kv_quant(vllm_config):
                     # One packet-backed allocation holds K, V and both scales.
-                    kv_cache_raw_tensors[layer_name] = _allocate_int8_cache_tensor(layer_size, alignment, device)
+                    kv_cache_raw_tensors[layer_name] = (
+                        shared_backing
+                        if shared_backing is not None
+                        else _allocate_int8_cache_tensor(layer_size, alignment, device)
+                    )
                     continue
                 if is_qfa_int8_kv_quant(vllm_config):
                     # One packet allocation: K + FP32 K_descale + V.
-                    kv_cache_raw_tensors[layer_name] = _allocate_int8_cache_tensor(layer_size, alignment, device)
+                    kv_cache_raw_tensors[layer_name] = (
+                        shared_backing
+                        if shared_backing is not None
+                        else _allocate_int8_cache_tensor(layer_size, alignment, device)
+                    )
                     continue
                 if attn_layers is None:
                     attn_layers = get_layers_from_vllm_config(vllm_config, AttentionLayerBase)
@@ -1266,7 +1364,11 @@ def _allocate_kv_cache(
                     and not use_dcp
                     and not requires_contiguous_pa_kv_cache(layer, vllm_config, layer_spec)
                 ):
-                    kv_cache_raw_tensors[layer_name] = _allocate_int8_cache_tensor(layer_size, alignment, device)
+                    kv_cache_raw_tensors[layer_name] = (
+                        shared_backing
+                        if shared_backing is not None
+                        else _allocate_int8_cache_tensor(layer_size, alignment, device)
+                    )
                     continue
                 if layer_spec.page_size_bytes != layer_spec.real_page_size_bytes:
                     raise ValueError(
@@ -1280,6 +1382,12 @@ def _allocate_kv_cache(
                     k_factor, v_factor = calc_split_factor([k_dim, v_dim])
                 k_size = int(layer_size // k_factor)
                 v_size = int(layer_size // v_factor)
+                if shared_backing is not None and k_size + v_size <= shared_backing.numel():
+                    kv_cache_raw_tensors[layer_name] = (
+                        shared_backing[:k_size],
+                        shared_backing[k_size : k_size + v_size],
+                    )
+                    continue
                 k_tensor = _allocate_int8_cache_tensor(k_size, alignment, device)
                 v_tensor = _allocate_int8_cache_tensor(v_size, alignment, device)
                 kv_cache_raw_tensors[layer_name] = (k_tensor, v_tensor)
@@ -1294,6 +1402,20 @@ def _allocate_kv_cache(
             k_size = int(kv_cache_tensor_size // k_factor)
             v_size = int(kv_cache_tensor_size // v_factor)
             for layer_name in shared_names:
+                placement = layer_shared_placements.get(layer_name)
+                if placement is not None:
+                    pool_id, start, layer_size = placement
+                    if k_size + v_size <= layer_size:
+                        backing = pool_backings.get(pool_id)
+                        if backing is None:
+                            backing = _allocate_int8_cache_tensor(pool_backing_sizes[pool_id], alignment, device)
+                            pool_backings[pool_id] = backing
+                        if start + k_size + v_size <= backing.numel():
+                            kv_cache_raw_tensors[layer_name] = (
+                                backing[start : start + k_size],
+                                backing[start + k_size : start + k_size + v_size],
+                            )
+                            continue
                 k_tensor = _allocate_int8_cache_tensor(k_size, alignment, device)
                 v_tensor = _allocate_int8_cache_tensor(v_size, alignment, device)
                 kv_cache_raw_tensors[layer_name] = (k_tensor, v_tensor)
@@ -1637,6 +1759,20 @@ def unified_allocate_kv_cache(
     allocation and component construction do not use the legacy reshape path.
     """
     if not kv_cache_config.kv_cache_tensors:
+        if not vllm_version_is("0.35.0"):
+            from vllm.v1.kv_cache_interface import KVCacheMemory, KVCacheViews  # type: ignore[import-not-found]
+
+            group_kernel_block_sizes = tuple(
+                kernel_block_sizes[group_id]
+                if kernel_block_sizes is not None
+                and group_id < len(kernel_block_sizes)
+                and kernel_block_sizes[group_id] is not None
+                else group.block_size
+                for group_id, group in enumerate(kv_cache_config.kv_cache_groups)
+            )
+            segments = kv_cache_config.segments(layout)
+            layer_spans = kv_cache_config.layer_spans(layout)
+            return KVCacheViews({}, KVCacheMemory((), (), segments, layer_spans), group_kernel_block_sizes)
         return {}
     sizes = {descriptor.size for descriptor in kv_cache_config.kv_cache_tensors}
     if len(sizes) != 1:
@@ -1648,7 +1784,7 @@ def unified_allocate_kv_cache(
     # Preserve the existing 2 MiB base-address alignment for KV transfer.
     logger.info("Allocating unified KV cache: %d bytes", backing_size)
     buf = _allocate_int8_cache_tensor(backing_size, KV_CACHE_BUFFER_ALIGNMENT, device)
-    return create_kv_cache_runtime_views(
+    views = create_kv_cache_runtime_views(
         kv_cache_config,
         buf,
         attn_groups,
@@ -1656,6 +1792,33 @@ def unified_allocate_kv_cache(
         shared_layers,
         layout,
     )
+    if not vllm_version_is("0.35.0"):
+        from vllm.v1.kv_cache_interface import KVCacheMemory, KVCacheViews  # type: ignore[import-not-found]
+
+        group_kernel_block_sizes = tuple(
+            kernel_block_sizes[group_id]
+            if kernel_block_sizes is not None
+            and group_id < len(kernel_block_sizes)
+            and kernel_block_sizes[group_id] is not None
+            else group.block_size
+            for group_id, group in enumerate(kv_cache_config.kv_cache_groups)
+        )
+        memory_config = kv_cache_config
+        if any(tensor.layer_stride <= 0 for tensor in kv_cache_config.kv_cache_tensors):
+            memory_tensors = []
+            for tensor in kv_cache_config.kv_cache_tensors:
+                if tensor.layer_stride > 0:
+                    memory_tensors.append(tensor)
+                else:
+                    layer_stride = max(1, tensor.block_stride - 1)
+                    for layer_name in tensor.layers:
+                        memory_tensors.append(replace(tensor, layers=[layer_name], layer_stride=layer_stride))
+            memory_config = replace(kv_cache_config, kv_cache_tensors=memory_tensors)
+        segments = memory_config.segments(layout)
+        layer_spans = memory_config.layer_spans(layout)
+        memory = KVCacheMemory((buf,), ((buf,),), segments, layer_spans)
+        return KVCacheViews(views, memory, group_kernel_block_sizes)
+    return views
 
 
 _UNIFIED_KV_CACHE_MODEL_TYPES = (
@@ -1732,7 +1895,7 @@ def allocate_kv_cache_main(
         device=device,
     )
 
-    return _reshape_kv_cache_v2(
+    views = _reshape_kv_cache_v2(
         attn_groups=attn_groups,
         kv_cache_raw_tensors=raw_tensors,
         cache_dtype=vllm_config.cache_config.cache_dtype,
@@ -1740,6 +1903,158 @@ def allocate_kv_cache_main(
         shared_kv_cache_layers=shared_layers,
         kv_cache_config=kv_cache_config,
     )
+    if not vllm_version_is("0.35.0"):
+        from vllm.v1.kv_cache_interface import (  # type: ignore[import-not-found]
+            KVCacheBlockSpan,
+            KVCacheMemory,
+            KVCacheViews,
+        )
+
+        group_kernel_block_sizes = tuple(
+            kernel_block_sizes[group_id]
+            if kernel_block_sizes is not None
+            and group_id < len(kernel_block_sizes)
+            and kernel_block_sizes[group_id] is not None
+            else group.block_size
+            for group_id, group in enumerate(kv_cache_config.kv_cache_groups)
+        )
+        memory_specs = _get_layer_kv_cache_specs(kv_cache_config)
+        memory_config = kv_cache_config
+        if any(tensor.layer_stride <= 0 for tensor in kv_cache_config.kv_cache_tensors):
+            memory_tensors = []
+            for tensor in kv_cache_config.kv_cache_tensors:
+                if tensor.layer_stride > 0:
+                    memory_tensors.append(tensor)
+                else:
+                    layer_stride = max(1, tensor.block_stride - 1)
+                    for layer_name in tensor.layers:
+                        memory_tensors.append(replace(tensor, layers=[layer_name], layer_stride=layer_stride))
+            memory_config = replace(kv_cache_config, kv_cache_tensors=memory_tensors)
+        memory_templates = memory_config.layer_spans(layout)
+        layer_block_pool = {
+            layer_name: int(group.host_resident)
+            for group in kv_cache_config.kv_cache_groups
+            for layer_name in group.layer_names
+        }
+        storage_entries: dict[tuple[int, int], tuple[torch.UntypedStorage, torch.device, int]] = {}
+        layer_span_defs: dict[str, list[tuple[tuple[int, int], int, int, int]]] = {}
+        for group in kv_cache_config.kv_cache_groups:
+            for layer_name in group.layer_names:
+                raw_entry = raw_tensors.get(layer_name)
+                if raw_entry is None:
+                    continue
+                spec = memory_specs[layer_name]
+                raw_parts = (
+                    [part for part in raw_entry if isinstance(part, torch.Tensor)]
+                    if isinstance(raw_entry, (tuple, list))
+                    else [raw_entry]
+                    if isinstance(raw_entry, torch.Tensor)
+                    else []
+                )
+                raw_parts = [part for part in raw_parts if part.numel() > 0]
+                if not raw_parts:
+                    continue
+                num_blocks = kv_cache_config.num_blocks
+                page_stride = getattr(spec, "page_size_padded", None) or spec.page_size_bytes
+                pool_hint = layer_block_pool.get(layer_name, 0)
+                span_defs: list[tuple[tuple[int, int], int, int, int]] = []
+                if len(raw_parts) == 1:
+                    part = raw_parts[0]
+                    part_bytes = part.numel() * part.element_size()
+                    part_offset = part.storage_offset() * part.element_size()
+                    storage = part.untyped_storage()
+                    if part_bytes > 0 and part_bytes % page_stride == 0 and part_bytes // page_stride == num_blocks:
+                        key = (storage.data_ptr(), storage.nbytes())
+                        storage_entries.setdefault(key, (storage, part.device, pool_hint))
+                        span_len = min(spec.page_size_bytes, page_stride)
+                        span_defs.append((key, part_offset, page_stride, span_len))
+                    else:
+                        templates = memory_templates.get(layer_name, ())
+                        if templates:
+                            key = (storage.data_ptr(), storage.nbytes())
+                            storage_entries.setdefault(key, (storage, part.device, pool_hint))
+                            for template in templates:
+                                span_defs.append(
+                                    (
+                                        key,
+                                        part_offset + template.offset,
+                                        template.block_stride,
+                                        template.length,
+                                    )
+                                )
+                        else:
+                            block_stride = max(1, part_bytes // max(1, num_blocks))
+                            key = (storage.data_ptr(), storage.nbytes())
+                            storage_entries.setdefault(key, (storage, part.device, pool_hint))
+                            span_defs.append((key, part_offset, block_stride, block_stride))
+                else:
+                    valid_parts = True
+                    for part in raw_parts:
+                        part_bytes = part.numel() * part.element_size()
+                        if part_bytes == 0 or part_bytes % num_blocks != 0:
+                            valid_parts = False
+                            break
+                    if valid_parts:
+                        for part in raw_parts:
+                            part_bytes = part.numel() * part.element_size()
+                            part_stride = part_bytes // num_blocks
+                            storage = part.untyped_storage()
+                            key = (storage.data_ptr(), storage.nbytes())
+                            storage_entries.setdefault(key, (storage, part.device, pool_hint))
+                            span_defs.append(
+                                (
+                                    key,
+                                    part.storage_offset() * part.element_size(),
+                                    part_stride,
+                                    part_stride,
+                                )
+                            )
+                    else:
+                        templates = memory_templates.get(layer_name, ())
+                        if templates:
+                            part = raw_parts[0]
+                            storage = part.untyped_storage()
+                            key = (storage.data_ptr(), storage.nbytes())
+                            storage_entries.setdefault(key, (storage, part.device, pool_hint))
+                            part_offset = part.storage_offset() * part.element_size()
+                            for template in templates:
+                                span_defs.append(
+                                    (
+                                        key,
+                                        part_offset + template.offset,
+                                        template.block_stride,
+                                        template.length,
+                                    )
+                                )
+                if span_defs:
+                    layer_span_defs[layer_name] = span_defs
+        ordered_storage_keys: list[tuple[int, int]] = []
+        for pool_hint in sorted({entry[2] for entry in storage_entries.values()}):
+            ordered_storage_keys.extend(key for key, entry in storage_entries.items() if entry[2] == pool_hint)
+        pool_index = {key: index for index, key in enumerate(ordered_storage_keys)}
+        base_tensors: list[torch.Tensor] = []
+        registration_tensors: list[tuple[torch.Tensor, ...]] = []
+        for key in ordered_storage_keys:
+            storage, device_hint, _ = storage_entries[key]
+            base_tensor = torch.empty(0, dtype=torch.int8, device=device_hint).set_(
+                storage, 0, (storage.nbytes(),), (1,)
+            )
+            base_tensors.append(base_tensor)
+            registration_tensors.append((base_tensor,))
+        layer_spans: dict[str, tuple[KVCacheBlockSpan, ...]] = {}
+        segment_set: set[KVCacheBlockSpan] = set()
+        for layer_name, span_defs in layer_span_defs.items():
+            spans = tuple(
+                KVCacheBlockSpan(pool_index[key], offset, block_stride, length)
+                for key, offset, block_stride, length in span_defs
+            )
+            layer_spans[layer_name] = spans
+            for span in spans:
+                segment_set.add(KVCacheBlockSpan(span.pool, span.offset, span.block_stride, span.block_stride))
+        segments = tuple(sorted(segment_set))
+        memory = KVCacheMemory(tuple(base_tensors), tuple(registration_tensors), segments, layer_spans)
+        return KVCacheViews(views, memory, group_kernel_block_sizes)
+    return views
 
 
 def _reshape_mamba_kv_cache(
