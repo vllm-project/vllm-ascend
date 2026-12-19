@@ -61,6 +61,56 @@ from vllm_ascend.platform import _fix_upstream_eplb_config, _validate_parallel_c
 from vllm_ascend.utils import clear_enable_sp, enable_sp, shared_expert_dp_enabled
 
 
+def test_int8_long_kv_accepts_pcp4_tp2_but_rejects_kv_transfer():
+    import pytest
+
+    config = VllmConfig(device_config=DeviceConfig(device="cpu"))
+    config.model_config.hf_config = SimpleNamespace(model_type="deepseek_v41")
+    config.parallel_config.prefill_context_parallel_size = 4
+    config.parallel_config.tensor_parallel_size = 2
+    enabled = AscendConfig(
+        dsv41_int8_long_kv=True,
+        sparse_kv_offload_config=SparseKVOffloadConfig(),
+    )
+    with patch("vllm_ascend.ascend_config.get_ascend_device_type", return_value=AscendDeviceType.A3):
+        for block_size in (32, 64, 96, 128):
+            config.cache_config.block_size = block_size
+            enabled.derive_and_validate(config)
+            assert enabled.dsv41_int8_long_kv
+        config.kv_transfer_config = KVTransferConfig(kv_connector="ExampleConnector", kv_role="kv_both")
+        with pytest.raises(ValueError, match="KV transfer"):
+            enabled.derive_and_validate(config)
+
+
+def test_int8_long_kv_rejects_unsupported_config():
+    import pytest
+
+    config = VllmConfig(device_config=DeviceConfig(device="cpu"))
+    config.model_config.hf_config = SimpleNamespace(model_type="deepseek_v4")
+    enabled = AscendConfig(
+        dsv41_int8_long_kv=True,
+        sparse_kv_offload_config=SparseKVOffloadConfig(),
+    )
+    with pytest.raises(ValueError, match="requires a DeepSeek V4.1 model"):
+        enabled.derive_and_validate(config)
+
+    config.model_config.hf_config = SimpleNamespace(model_type="deepseek_v41")
+    for device in (AscendDeviceType.A5, AscendDeviceType._310P):
+        with (
+            patch("vllm_ascend.ascend_config.get_ascend_device_type", return_value=device),
+            pytest.raises(ValueError, match="requires an Ascend A2 or A3 device"),
+        ):
+            enabled.derive_and_validate(config)
+
+    with patch("vllm_ascend.ascend_config.get_ascend_device_type", return_value=AscendDeviceType.A3):
+        disabled = AscendConfig(sparse_kv_offload_config=SparseKVOffloadConfig())
+        for block_size in (16, 48, 80, 112, 256):
+            config.cache_config.block_size = block_size
+            with pytest.raises(ValueError, match=rf"dsv41_int8_long_kv requires --block-size .*got {block_size}"):
+                enabled.derive_and_validate(config)
+            disabled.derive_and_validate(config)
+
+
 def test_shared_engram_config_schema():
     import pytest
     from pydantic import TypeAdapter

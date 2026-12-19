@@ -34,6 +34,7 @@ from vllm.utils.math_utils import cdiv
 
 from vllm_ascend.config_utils import config
 from vllm_ascend.device.device_config import get_ascend_device_type, is_950
+from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.expert_transfer.expert_offload_config import validate_expert_offload_config
 
@@ -836,6 +837,8 @@ class AscendConfig:
     enable_prefill_mc2: bool = False
     multistream_overlap_shared_expert: bool = False
     enable_kv_nz: bool = False
+    dsv41_int8_long_kv: bool = False
+    """Store V4.1 long KV as INT8 with one FP32 scale per 64 channels on A2/A3."""
     kv_pool_range_debug: bool = False
     sfa_dcp_force_tmajor_restore: bool = False
     enable_force_eplb: bool = False
@@ -966,6 +969,30 @@ class AscendConfig:
         from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
 
         vc = vllm_config
+        if self.dsv41_int8_long_kv:
+            from vllm_ascend.utils import is_deepseek_v41
+
+            if vc.model_config is None or not is_deepseek_v41(vc.model_config.hf_config):
+                raise ValueError("dsv41_int8_long_kv requires a DeepSeek V4.1 model.")
+            if get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3):
+                raise ValueError("dsv41_int8_long_kv requires an Ascend A2 or A3 device.")
+            # C2 halves the rows per page. Sparse attention and QLI require 16-row alignment.
+            # Above 128 tokens, BF16 SWA pages exceed the 128 KiB C2 ring page.
+            block_size = vc.cache_config.block_size
+            if block_size not in (32, 64, 96, 128):
+                raise ValueError(f"dsv41_int8_long_kv requires --block-size to be 32, 64, 96 or 128, got {block_size}.")
+            parallel = vc.parallel_config
+            if (
+                parallel.pipeline_parallel_size != 1
+                or parallel.decode_context_parallel_size != 1
+                or vc.kv_transfer_config is not None
+                or self.kvpp_config.size > 1
+                or self.sparse_kv_offload_config.enabled
+            ):
+                raise ValueError(
+                    "dsv41_int8_long_kv requires worker-local KV without PP, DCP, KV transfer, "
+                    "KVPP or sparse KV offload."
+                )
         validate_expert_offload_config(self.expert_offload_config, vc, self)
         shared_config = self.shared_engram
         offload_config = shared_config if isinstance(shared_config, EngramOffloadConfig) else None

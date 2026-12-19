@@ -439,6 +439,8 @@ def build_attn_metadata(
         slot_mapping_rows if slot_mapping_rows is not None else slot_mappings
     )
     kv_cache_groups = kv_cache_config.kv_cache_groups
+    # DSpark drafts use one or two groups but share the full slot matrix with the target.
+    batch_v41_swa = sum(bool(g) for g in attn_groups) > 2
     batch_tq_slots = uses_turboquant_groups(kv_cache_groups)
     formatted_slot_mappings = None
     if batch_tq_slots:
@@ -588,6 +590,8 @@ def build_attn_metadata(
                 if formatted_slot_mappings is not None:
                     attn_metadata_extra_kwargs["formatted_slot_mapping"] = formatted_slot_mappings[i]
             elif is_v41_builder:
+                if batch_v41_swa:
+                    attn_metadata_extra_kwargs["v41_group_slots"] = (slot_mappings, i)
                 # Only query overrides affect SMLA; unrelated model-specific
                 # fields must not disable sharing of batch coordinates or RoPE.
                 smla_override = bool(

@@ -272,7 +272,9 @@ def test_v41_attention_config_selects_backend_and_cache_layout(
     ascend_config = SimpleNamespace(
         finegrained_tp_config=SimpleNamespace(oproj_tensor_parallel_size=1),
         multistream_dsv4_dsa_overlap=False,
+        dsv41_int8_long_kv=False,
     )
+    monkeypatch.setattr(model, "get_ascend_config", lambda: ascend_config)
     monkeypatch.setattr(dsa_v41, "get_ascend_config", lambda: ascend_config)
     monkeypatch.setattr(dsa_v41_flashmla, "get_ascend_config", lambda: ascend_config)
     monkeypatch.setattr(dsa_v41_flashmla, "uses_a5_packed_cache", lambda: True)

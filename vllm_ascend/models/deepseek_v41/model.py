@@ -1059,6 +1059,7 @@ class DeepseekV41Attention(DeepseekV41SWAAttention):
                     block_size=block_size,
                     head_size=width,
                     compress_ratio=role.compress_ratio,
+                    int8_long_kv=get_ascend_config().dsv41_int8_long_kv,
                     use_flashmla=use_flashmla,
                 ),
             )
