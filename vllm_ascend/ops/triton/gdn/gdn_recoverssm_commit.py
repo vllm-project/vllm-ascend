@@ -6,7 +6,7 @@ import torch
 from vllm.triton_utils import tl, triton
 
 from vllm_ascend.device.device_config import is_950
-from vllm_ascend.ops.triton.gdn.gdn_recoverssm_window import supports_window
+from vllm_ascend.ops.triton.gdn.gdn_recoverssm_window import supports_ascendc_cache, supports_window
 from vllm_ascend.ops.triton.triton_utils import get_ub_size_bytes
 
 RECOVERSSM_COMMIT_HEAD_TILE = 2
@@ -425,6 +425,26 @@ def gdn_recoverssm_commit(
     batch = state_indices.numel()
     num_layers = state_commit_cache_address_stride_table.shape[2]
     _, hv, dv, dk = state.shape
+    table = state_commit_cache_address_stride_table
+    plan = (commit_lens, final_state_indices, boundary_state_indices, boundary_recovery_lens)
+    if (
+        align_mode
+        and spec_query_len == 6
+        and 2 <= batch <= 64
+        and supports_ascendc_cache(state, replay)
+        and table.dtype == torch.int64
+        and table.shape == (2, 2, num_layers)
+        and 0 < num_layers <= 1024
+        and table.is_contiguous()
+        and state_indices.ndim == 1
+        and state_indices.dtype == torch.int32
+        and state_indices.stride(0) < 2**25
+        and all(t.ndim == 1 and t.numel() >= batch and t.dtype == torch.int32 and t.is_contiguous() for t in plan)
+        and hasattr(torch.ops._C_ascend, "gdn_recoverssm_commit6")
+    ):
+        torch.ops._C_ascend.gdn_recoverssm_commit6(state, replay, table, state_indices, *plan)
+        return
+
     block_k = triton.next_power_of_2(dk)
     matrix_element_size = replay.element_size()
     is_a5 = is_950()

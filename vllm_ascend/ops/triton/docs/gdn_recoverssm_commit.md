@@ -1,5 +1,7 @@
 # GDN RecoverSSM Commit
 
+On A3, eligible six-position calls use the [Ascend C commit path](gdn_recoverssm_window.md#ascend-c-on-a3).
+
 ## Description
 
 - **Function**: Reconstruct accepted GDN recurrent checkpoints across bound

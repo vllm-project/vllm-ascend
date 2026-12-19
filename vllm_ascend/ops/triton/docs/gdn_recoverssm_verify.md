@@ -1,5 +1,7 @@
 # GDN RecoverSSM Verify
 
+On A3, eligible six-position calls use the [Ascend C verify path](gdn_recoverssm_window.md#ascend-c-on-a3).
+
 ## Description
 
 - **Function**: Verify a speculative Gated DeltaNet (GDN) window from a paged

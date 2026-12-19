@@ -27,6 +27,21 @@ def supports_window(rows: int, hv: int, window: int) -> bool:
     )
 
 
+def supports_ascendc_cache(state, replay):
+    """The A3 kernels index dense heads within a possibly padded page."""
+    return (
+        get_current_hardware_profile().supports(HardwareCapability.GDN_RECOVERSSM_ASCENDC)
+        and state.dtype == replay.dtype == torch.float32
+        and 0 < state.size(0) < 2**31
+        and state.shape[1:] == (32, 128, 128)
+        and state.stride()[1:] == (16384, 128, 1)
+        and state.stride(0) >= 32 * 16384
+        and replay.shape == (state.size(0), 32, 6, 257)
+        and replay.stride()[1:] == (1542, 257, 1)
+        and replay.stride(0) >= 32 * 1542
+    )
+
+
 def _scratch_sizes(rows, tokens, hk, hv):
     # Packed K/Q, projections, Gram matrices and paired decay/beta gates.
     return rows * hk * 2048, rows * hv * 2048, rows * hk * 256, tokens * hv * 2
@@ -169,8 +184,8 @@ def _gdn_solve(
     src = v_ptr + bos * SV + h * 128
     dst = out_ptr + bos * SO + h * 128
     rec = replay_ptr + page * SR + h * SH
-    ds = ()
-    cs = ()
+    ds = ()  # type: tuple[tl.tensor, ...]
+    cs = ()  # type: tuple[tl.tensor, ...]
     for t in tl.static_range(WINDOW):
         if t < n:
             decay = tl.load(g + t * (2 * HV))
@@ -200,6 +215,28 @@ def verify_window(A_log, a, b, dt_bias, q, k, v, checkpoint, replay, starts, pag
     rows = pages.numel()
     tokens, hk = q.shape[1:3]
     hv = v.shape[2]
+    # The caller has checked normalization, gate parameters, head strides
+    # and output dtype. A wheel built without the A3 extension keeps Triton.
+    if (
+        rows <= 64
+        and hk == 8
+        and supports_ascendc_cache(checkpoint, replay)
+        and scale == 128**-0.5
+        and q.stride(1) == k.stride(1) == v.stride(1) == 6144
+        and starts.dtype == pages.dtype == torch.int32
+        and pages.stride(0) < 2**25
+        and a.dtype == b.dtype == torch.bfloat16
+        and all(x.dtype in (torch.float32, torch.bfloat16) for x in (A_log, dt_bias))
+        and all(32 <= x.stride(0) <= 65536 and x.stride(0) % 16 == 0 for x in (a, b))
+        and 4096 <= out.stride(1) <= 65536
+        and out.stride(1) % 16 == 0
+        and hasattr(torch.ops._C_ascend, "gdn_recoverssm_verify6")
+    ):
+        torch.ops._C_ascend.gdn_recoverssm_verify6(
+            q, k, v, a, b, A_log, dt_bias, checkpoint, pages, starts, out, replay
+        )
+        return out
+
     sizes = _scratch_sizes(rows, tokens, hk, hv)
     # This buffer is stream-local and graph capture reuses its address on replay.
     # A global cache could alias concurrent requests on different streams.

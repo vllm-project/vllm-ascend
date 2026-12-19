@@ -6,3 +6,5 @@ entries:
       with RecoverSSM enabled avoid repeated full state updates during
       speculative verification of 2 to 8 positions. Requests that only
       save a final checkpoint can use larger tiles during aligned commits.
+      A3 also fuses six-position verification and batches checkpoint
+      writes across layers with Ascend C for compatible FP32 caches.

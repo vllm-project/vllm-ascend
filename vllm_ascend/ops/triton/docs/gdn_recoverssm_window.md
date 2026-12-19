@@ -32,11 +32,33 @@ The verify wrapper also checks packed layouts, unit-stride offsets and gate
 parameters, in-kernel Q/K normalization and default softplus settings.
 Other calls use the existing recurrence.
 
-A single FP32 workspace holds `rows * (2304 * HK + 2048 * HV) + 2 * T * HV`
+The Triton FP32 workspace holds `rows * (2304 * HK + 2048 * HV) + 2 * T * HV`
 elements. At 32 rows, 192 tokens and 8/32 heads it uses 10.30 MiB.
 Requests needing over 32 MiB use the original verify path. No persistent
 pages are added. Head counts, window, strides and the packed grid shape
 specialize the JIT kernels. Row lengths, page IDs and acceptance stay on device.
+
+## Ascend C on A3
+
+An A3 build includes two optional native operators. The public wrappers
+select them independently. Both require a six-position window, 32 local
+value heads, FP32 checkpoint and replay pages with dense heads, and
+INT32 request metadata. Inter-page padding is allowed.
+
+- Verify uses 8 local key heads, BF16 Q/K/V with a token stride of 6144,
+  the default scale and BF16 gate inputs. Each Cube handles a key head and
+  four value heads. Two Vector subblocks pack K and Q, compute gates and
+  solve for two value heads each. The three stages share one launch per
+  layer. The stream-local workspace holds 10496 FP32 elements per row and
+  key head, or 20.5 MiB for the maximum 64 rows. Empty rows still complete
+  the Cube/Vector handshake. Null pages produce zero output and no records.
+- Aligned commit processes 2 to 64 requests. One Vector launch consumes
+  the existing layer address table and plan. A task owns a 64-row tile of
+  one head and holds the source until it has computed both destinations.
+  It does not change how the scheduler orders commit and draft execution.
+
+Builds without these operators and unsupported layouts use the existing
+Triton dispatch. The TileLang selection policy is unchanged.
 
 ## Origin and Differences
 
@@ -55,7 +77,7 @@ For an arbitrary vector x, update its projection directly:
    This avoids intermediate dense states and division by small decays.
    Floating-point reduction order differs from the original recurrence.
 
-Aligned 128-wide commits use two launches only when the ordinary tile can grow
+Aligned 128-wide Triton commits use two launches only when the ordinary tile can grow
 within the device UB budget. The ordinary launch skips requests requiring a
 second write. The boundary launch handles both destinations for the remaining
 requests. Matching destinations and prefix lengths require only one write.
