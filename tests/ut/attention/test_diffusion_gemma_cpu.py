@@ -33,26 +33,49 @@ def _load_class(path, name, method=None, **scope):
     return scope[name]
 
 
-def test_diffusion_phase_mask_is_updated_in_place_for_graph_replay():
+@pytest.mark.parametrize(
+    ("large_head_fia", "eager", "error"),
+    [
+        (True, True, None),
+        (True, False, "requires --enforce-eager"),
+        (False, False, None),
+        (False, True, None),
+    ],
+)
+def test_diffusion_attention_route_and_phase_mask(large_head_fia, eager, error):
     class GraphMode(Enum):
+        NONE = "NONE"
         FULL = "FULL"
 
+    class BaseState:
+        def __init__(self, config):
+            self.device = torch.device("cpu")
+            self.max_num_tokens = 8
+            self.max_model_len = 32
+
     def build_attn_metadata(**kwargs):
-        return {"layer": SimpleNamespace(seq_lens=kwargs["seq_lens_np"])}
+        return {"layer": SimpleNamespace(seq_lens=kwargs["seq_lens_np"], diffusion_bnsd_positions=None)}
 
     state_cls = _load_class(
         "worker/v2/model_states/diffusion_gemma.py",
         "AscendDiffusionGemmaModelState",
-        DiffusionGemmaModelState=object,
+        DiffusionGemmaModelState=BaseState,
         CUDAGraphMode=GraphMode,
         AscendAttentionState=SimpleNamespace(ChunkedPrefill=0),
+        HardwareCapability=SimpleNamespace(FIA_BNSD_LARGE_HEADS="large_heads"),
+        get_current_hardware_profile=lambda: SimpleNamespace(
+            supports=lambda cap: large_head_fia and cap == "large_heads"
+        ),
         build_attn_metadata=build_attn_metadata,
         torch=torch,
     )
-    state = state_cls.__new__(state_cls)
-    state._token_positions = torch.arange(8, dtype=torch.int32)
-    state._token_causal = torch.empty(8, dtype=torch.bool)
-    state.max_model_len = 32
+    config = SimpleNamespace(model_config=SimpleNamespace(enforce_eager=eager))
+    if error:
+        with pytest.raises(ValueError, match=error):
+            state_cls(config)
+        return
+    state = state_cls(config)
+    mode = GraphMode.NONE if eager else GraphMode.FULL
     state.diffusion_states = SimpleNamespace(is_encoder_phase=torch.tensor([False, True]))
     batch = SimpleNamespace(
         num_reqs=2,
@@ -66,12 +89,17 @@ def test_diffusion_phase_mask_is_updated_in_place_for_graph_replay():
         num_scheduled_tokens=np.array([2, 3]),
     )
 
-    first = state.prepare_attn(batch, GraphMode.FULL, [], None, [], None)["layer"]
+    first = state.prepare_attn(batch, mode, [], None, [], None)["layer"]
     assert first.diffusion_causal.tolist() == [True, True, False, False, False]
     assert first.seq_lens.tolist() == [12, 23]
+    if large_head_fia:
+        assert first.diffusion_bnsd_positions is state._token_positions
+        assert first.diffusion_bnsd_positions.numel() == state.max_model_len
+    else:
+        assert first.diffusion_bnsd_positions is None
 
     state.diffusion_states.is_encoder_phase.logical_not_()
-    second = state.prepare_attn(batch, GraphMode.FULL, [], None, [], None)["layer"]
+    second = state.prepare_attn(batch, mode, [], None, [], None)["layer"]
     assert second.diffusion_causal.tolist() == [False, False, True, True, True]
     assert first.diffusion_causal.data_ptr() == second.diffusion_causal.data_ptr()
     assert state.attn_metadata["layer"] is second
@@ -120,6 +148,7 @@ def test_diffusion_full_replay_pads_fia_without_changing_upstream_offsets(
         torch=torch,
     )
     state = state_cls.__new__(state_cls)
+    state._use_bnsd = False
     state._token_positions = torch.arange(num_tokens, dtype=torch.int32)
     state._token_causal = torch.empty(num_tokens, dtype=torch.bool)
     state.max_model_len = 1024
@@ -150,6 +179,7 @@ def test_diffusion_full_replay_pads_fia_without_changing_upstream_offsets(
             assert torch.equal(replay_table[:4], table)
             if len(expected_q) > 4:
                 assert replay_table[4].tolist() == [0]
+    assert getattr(metadata["layer"], "diffusion_bnsd_positions", None) is None
     assert metadata["layer"].num_actual_tokens == num_actual_tokens
     assert batch.query_start_loc.tolist() == batch.query_start_loc_np.tolist() == offsets
 
@@ -205,3 +235,63 @@ def test_diffusion_parallel_config_is_validated_at_startup(architecture, pcp_siz
         config.model_config = SimpleNamespace(architecture=architecture)
     with pytest.raises(ValueError, match=regex.escape(error)) if error else nullcontext():
         exec(code, {"self": SimpleNamespace(), "vllm_config": config, "get_ascend_config": get_ascend_config})
+
+
+@pytest.mark.parametrize("hnd", [False, True])
+@pytest.mark.parametrize("window", [None, 3])
+def test_diffusion_bnsd_attention_uses_request_pages_and_phase(hnd, window):
+    # Two requests, different prefix lengths, and non-contiguous physical pages.
+    key = torch.arange(8.0).view(4, 2, 1, 1)
+    value = key + 10
+    table = torch.tensor([[2, 0], [3, 1]])
+    metadata = SimpleNamespace(
+        num_actual_tokens=5,
+        actual_seq_lengths_q=[2, 2, 5],
+        seq_lens_list=[4, 0, 3],
+        block_tables=table[[0, 0, 1]],
+        diffusion_causal=torch.tensor([True, True, False, False, False]),
+        diffusion_bnsd_positions=torch.arange(8, dtype=torch.int32),
+    )
+    query = torch.arange(10.0).view(5, 2, 1)
+    calls = []
+
+    def fia(q, k, v, **kwargs):
+        assert kwargs["input_layout"] == "BNSD"
+        assert kwargs["num_query_heads"] == 2 and kwargs["num_key_value_heads"] == 1
+        assert q.is_contiguous() and k.is_contiguous() and v.is_contiguous()
+        torch.testing.assert_close(v, k + 10)
+        calls.append((k.flatten().tolist(), kwargs["atten_mask"].tolist()))
+        return q + 1, None
+
+    bnsd = _load_class(
+        "attention/attention_v1.py",
+        "AscendAttentionBackendImpl",
+        "_forward_diffusion_bnsd",
+        torch=torch,
+        torch_npu=SimpleNamespace(npu_fused_infer_attention_score_v2=fia),
+    )
+    layer = SimpleNamespace(
+        key_cache=key.transpose(1, 2) if hnd else key,
+        value_cache=value.transpose(1, 2) if hnd else value,
+        use_bnsd_kv_cache=hnd,
+        num_heads=2,
+        num_kv_heads=1,
+        sliding_window=window,
+        scale=1.0,
+    )
+    output = torch.empty_like(query)
+    layer._forward_diffusion_bnsd = bnsd.__get__(layer)
+    forward = _load_class(
+        "attention/attention_v1.py",
+        "AscendAttentionBackendImpl",
+        "forward_impl",
+        AscendMetadata=object,
+        attention_transfer_window=nullcontext,
+        torch=torch,
+    )
+    forward(layer, query, key, value, (key, value), metadata, output)
+    torch.testing.assert_close(output, query + 1)
+    assert calls == [
+        ([4, 5, 0, 1], [[False, False, False, True], [window == 3, False, False, False]]),
+        ([6, 7, 2], [[False] * 3 for _ in range(3)]),
+    ]

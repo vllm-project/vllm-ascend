@@ -1,0 +1,8 @@
+pr: 24544
+entries:
+  - category: hardware
+    text: >-
+      Added eager attention for DiffusionGemma on Atlas A2 and A3.
+      Use --enforce-eager with Model Runner V2.
+    model: DiffusionGemma
+    hardware: [A2, A3]
