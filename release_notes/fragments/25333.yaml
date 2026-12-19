@@ -1,0 +1,4 @@
+pr: 25333
+entries:
+  - category: bugfix
+    text: Kimi K3.1 on A5 preserves the original BF16 key-channel order in the NoPE KV cache.
