@@ -18,11 +18,11 @@ extern "C" __global__ __aicore__ void fused_sparse_attention_overlap_c8(
     REGISTER_TILING_DEFAULT(FusedSparseAttentionOverlapC8TilingData);
     TPipe pipe;
     using Cube = std::conditional_t<g_coreType == AscendC::AIC,
-        BaseApi::QSFAMatmulService<bfloat16_t, C8Kv, float, bfloat16_t>,
-        BaseApi::QSFAMatmulServiceDummy<bfloat16_t, C8Kv, float, bfloat16_t>>;
+        BaseApi::QSFAMatmulService<bfloat16_t, float>,
+        BaseApi::QSFAMatmulServiceDummy>;
     using Vector = std::conditional_t<g_coreType == AscendC::AIC,
-        BaseApi::QSFAVectorServiceDummy<bfloat16_t, C8Kv, float, bfloat16_t>,
-        BaseApi::QSFAVectorService<bfloat16_t, C8Kv, float, bfloat16_t>>;
+        BaseApi::QSFAVectorServiceDummy,
+        BaseApi::QSFAVectorService<C8Kv>>;
 #if defined(__DAV_C310_CUBE__)
     const FusedSparseAttentionOverlapC8TilingData *meta = nullptr;
 #else
@@ -30,7 +30,7 @@ extern "C" __global__ __aicore__ void fused_sparse_attention_overlap_c8(
     const auto *meta = &data;
 #endif
     BaseApi::FusedSparseAttentionOverlapC8Mla<Cube, Vector> op;
-    op.Init(query, key, key, sparseIndices, nullptr, nullptr, nullptr, actualSeqLengthsQuery, actualSeqLengthsKV,
-            hisparseHostCache, hisparsePlan, attentionOut, nullptr, nullptr, GetUserWorkspace(workspace), meta, &pipe);
+    op.Init(query, key, sparseIndices, actualSeqLengthsQuery, actualSeqLengthsKV,
+            hisparseHostCache, hisparsePlan, attentionOut, meta, &pipe);
     op.Process();
 }

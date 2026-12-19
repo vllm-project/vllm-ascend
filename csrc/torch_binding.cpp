@@ -155,8 +155,12 @@ at::Tensor hisparse_mapped_host_view(const at::Tensor& cpu_tensor, int64_t mappe
                 mapped_address > 0,
                 "HiSparse requires a registered contiguous host cache and its mapped device address");
     const c10::Device device(c10::DeviceType::PrivateUse1, c10_npu::current_device());
-    auto keep_cpu_alive = [owner = cpu_tensor](void*) mutable {};
-    return at_npu::native::from_blob(reinterpret_cast<void*>(mapped_address), cpu_tensor.sizes(), cpu_tensor.strides(),
+    // This view retains the CPU allocation only. The caller owns the Host registration.
+    // Before unregistering, synchronize outstanding NPU work and retire all views
+    // and captured graphs. No access or graph replay is valid after unregistering.
+    auto keep_cpu_alive = [owner = cpu_tensor](void*) {};
+    auto* mapped = reinterpret_cast<void*>(static_cast<uintptr_t>(mapped_address));
+    return at_npu::native::from_blob(mapped, cpu_tensor.sizes(), cpu_tensor.strides(),
                                      0, keep_cpu_alive, cpu_tensor.options().device(device), device);
 }
 

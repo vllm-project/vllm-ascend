@@ -314,9 +314,14 @@ def test_fused_sparse_attention_overlap_internal_planner_miss_then_all_hit_preci
 
 
 @pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Requires Ascend 950 packed C8.")
-@pytest.mark.parametrize("cache_dtype", [torch.int8, torch.float8_e4m3fn])
+@pytest.mark.parametrize(
+    ("cache_dtype", "rows", "heads", "live"),
+    [(torch.int8, 4, 8, 4), (torch.float8_e4m3fn, 65, 3, 64)],
+)
 @torch.inference_mode()
-def test_a5_packed_c8_host_write_duplicate_read_and_padding(cache_dtype: torch.dtype) -> None:
+def test_a5_packed_c8_host_write_duplicate_read_and_padding(
+    cache_dtype: torch.dtype, rows: int, heads: int, live: int
+) -> None:
     bootstrap_custom_op_env()
     import_module("vllm_ascend.vllm_ascend_C")
     topk = 2048
@@ -328,7 +333,10 @@ def test_a5_packed_c8_host_write_duplicate_read_and_padding(cache_dtype: torch.d
         scales = torch.full((values.numel(), 1, 4), scale, dtype=torch.float32)
         return torch.cat((latent.view(torch.uint8), rope.view(torch.uint8), scales.view(torch.uint8)), dim=-1)
 
-    initial = pack(torch.ones(topk))
+    values = torch.ones(topk)
+    values[130] = 2
+    initial = pack(values)
+    initial[130, 0, KV_HEAD_DIM : KV_HEAD_DIM + 2] = torch.ones(1, dtype=torch.bfloat16).view(torch.uint8)
     # Either missed Host read must remain visible after BF16 rounding at TopK 2048.
     replacement = pack(torch.tensor([64.0, 96.0]))
     key = initial.npu().view(cache_dtype)
@@ -337,14 +345,21 @@ def test_a5_packed_c8_host_write_duplicate_read_and_padding(cache_dtype: torch.d
     try:
         host.view(torch.uint8).copy_(replacement)
         host_npu = torch.ops._C_ascend.hisparse_mapped_host_view(host, registration.address_of(host))
-        query = torch.zeros((4, 8, KV_HEAD_DIM + ROPE_HEAD_DIM), dtype=torch.bfloat16, device="npu")
-        indices = torch.full((4, 1, topk), -1, dtype=torch.int32)
+        query = torch.zeros((rows, heads, KV_HEAD_DIM + ROPE_HEAD_DIM), dtype=torch.bfloat16, device="npu")
+        indices = torch.full((rows, 1, topk), -1, dtype=torch.int32)
         indices[0, 0] = torch.arange(topk, dtype=torch.int32)
         indices[1, 0, :129] = indices[0, 0, :129]
         # Exclude the writer's destination so the duplicate has to read Host.
         indices[1, 0, 35] = 129
-        indices[3, 0, 0] = 0  # A valid hit on the first physical row.
-        plan = torch.full((4, 1, topk + 8), -1, dtype=torch.int32)
+        # Include a valid hit in the padded tail. Only the live rows may produce output.
+        indices[3:, 0, 0] = 0
+        # Only the last live row has nonzero Q. The two keys differ in RoPE
+        # and value, so a wrong query row or head changes the attention result.
+        indices[live - 1, 0, 1] = 130
+        logits = torch.zeros(heads)
+        logits[0], logits[-1] = -8, 8
+        query[live - 1, :, KV_HEAD_DIM] = (logits * math.sqrt(KV_HEAD_DIM + ROPE_HEAD_DIM)).bfloat16().npu()
+        plan = torch.full((rows, 1, topk + 8), -1, dtype=torch.int32)
         plan[:, :, topk:] = 0
         plan[0, 0, topk] = 1 << 1  # Position 35, group 1.
         plan[0, 0, topk + 1] = -(1 << 31)  # Position 2047, group 63.
@@ -352,7 +367,7 @@ def test_a5_packed_c8_host_write_duplicate_read_and_padding(cache_dtype: torch.d
         plan[0, 0, 35] = 0
         plan[0, 0, topk - 1] = 1
         plan[1, 0, 128] = -2
-        q_end = torch.tensor([4], dtype=torch.int32, device="npu")
+        q_end = torch.tensor([live], dtype=torch.int32, device="npu")
         kv_end = torch.tensor([topk], dtype=torch.int32, device="npu")
 
         output, maximum, sums = torch.ops._C_ascend.npu_fused_sparse_attention_overlap.c8(
@@ -366,15 +381,20 @@ def test_a5_packed_c8_host_write_duplicate_read_and_padding(cache_dtype: torch.d
             1.0 / math.sqrt(KV_HEAD_DIM + ROPE_HEAD_DIM),
         )
 
-        expected = torch.tensor(
-            [scale * (topk - 2 + 64 + 96) / topk, scale * (128 + 64) / 129, 0.0, scale], dtype=torch.bfloat16
+        expected = torch.zeros((rows, heads), dtype=torch.bfloat16)
+        expected[0] = scale * (topk - 3 + 2 + 64 + 96) / topk
+        expected[1] = scale * (128 + 64) / 129
+        expected[3 : live - 1] = scale
+        expected[live - 1] = scale * (1 + logits.sigmoid())
+        torch.testing.assert_close(
+            output.cpu(), expected.unsqueeze(-1).expand(rows, heads, KV_HEAD_DIM), rtol=0, atol=0.001
         )
-        torch.testing.assert_close(output.cpu(), expected.view(-1, 1, 1).expand(output.shape), rtol=0, atol=0.001)
         assert maximum.numel() == sums.numel() == 0
         initial[[35, 2047]] = replacement
         torch.testing.assert_close(key.view(torch.uint8).cpu(), initial, rtol=0, atol=0)
     finally:
         torch.npu.synchronize()
+        host_npu = None
         registration.close()
 
 
@@ -396,6 +416,7 @@ def test_a5_packed_c8_row_zero_write_and_full_hit_replay() -> None:
     host = allocate_mapped_host(tuple(replacement.shape), cache_dtype)
     registration = host._hisparse_registration
     graph = torch.npu.NPUGraph()
+    args = None
     try:
         host.view(torch.uint8).copy_(replacement)
         host_npu = torch.ops._C_ascend.hisparse_mapped_host_view(host, registration.address_of(host))
@@ -442,6 +463,8 @@ def test_a5_packed_c8_row_zero_write_and_full_hit_replay() -> None:
     finally:
         torch.npu.synchronize()
         graph.reset()
+        args = None
+        host_npu = None
         registration.close()
 
 

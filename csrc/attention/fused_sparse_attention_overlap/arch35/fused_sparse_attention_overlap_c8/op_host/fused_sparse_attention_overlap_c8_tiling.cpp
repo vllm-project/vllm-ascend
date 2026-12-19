@@ -11,15 +11,20 @@ static ge::graphStatus Tiling(gert::TilingContext* context) {
     // A contiguous slice may share a larger allocation, notably the query-end view.
     for (size_t i = 0; i < 7; ++i) {
         const auto* input = context->GetInputShape(i);
-        if (input == nullptr || context->GetInputDesc(i) == nullptr) {
+        const auto* desc = context->GetInputDesc(i);
+        if (input == nullptr || desc == nullptr) {
             return ge::GRAPH_FAILED;
         }
         const auto& shape = input->GetOriginShape();
-        if (shape.GetDimNum() != (i < 5 ? 3 : 1) || shape.GetDim(0) < 1 || shape.GetDim(0) > INT32_MAX ||
-            (i >= 5 && shape.GetDim(0) != 1)) {
-            return ge::GRAPH_FAILED;
+        if (i >= 5) {
+            // The packed TND overload accepts exactly one query end and one KV end.
+            if (shape.GetDimNum() != 1 || shape.GetDim(0) != 1 || desc->GetDataType() != ge::DT_INT32) {
+                return ge::GRAPH_FAILED;
+            }
+            continue;
         }
-        if (i != 0 && i != 1 && i != 3 && context->GetInputDesc(i)->GetDataType() != ge::DT_INT32) {
+        if (shape.GetDimNum() != 3 || shape.GetDim(0) < 1 || shape.GetDim(0) > INT32_MAX ||
+            ((i == 2 || i == 4) && desc->GetDataType() != ge::DT_INT32)) {
             return ge::GRAPH_FAILED;
         }
     }
