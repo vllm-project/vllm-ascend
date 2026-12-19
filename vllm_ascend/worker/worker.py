@@ -70,7 +70,6 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
 )
 from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
-from vllm.v1.utils import report_usage_stats
 from vllm.v1.worker import gpu_worker
 from vllm.v1.worker.gpu.async_utils import AsyncOutput
 from vllm.v1.worker.gpu_worker import Worker as GPUWorker
@@ -79,7 +78,7 @@ from vllm.v1.worker.startup_plan import (
     maybe_save_startup_plan,
 )
 from vllm.v1.worker.worker_base import CompilationTimes
-from vllm.v1.worker.workspace import init_workspace_manager
+from vllm.v1.worker.workspace import init_workspace_manager  # noqa: F401  (re-exported for _310p)
 
 import vllm_ascend.device_allocator.sleep_mode_backend  # noqa: F401  (registers camem)
 import vllm_ascend.envs as envs_ascend
@@ -264,10 +263,6 @@ class NPUWorker(GPUWorker):
         from vllm_ascend.utils import adapt_patch
 
         adapt_patch()
-
-        from vllm_ascend.patch.worker.patch_kda_recoverssm import patch_kda_recoverssm
-
-        patch_kda_recoverssm(vllm_config)
 
         # Register ops when worker init.
         from vllm_ascend import ops
@@ -549,6 +544,18 @@ class NPUWorker(GPUWorker):
 
     def _start_weight_update(self, is_draft: bool = False) -> None:
         self._check_nz_disabled()
+        # TODO: remove this local preflight when the pinned vLLM includes
+        # vllm-project/vllm#75256 (WeightReloadValidator in the weight-update
+        # lifecycle). This vLLM does not call validate_weight_reload() from
+        # start_reload()/_start_weight_update(), so the worker runs it here before
+        # the engine starts the update.
+        from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
+
+        model = self.get_draft_model() if is_draft else self.get_model()
+        if model is not None:
+            for module in model.modules():
+                if isinstance(module, WeightReloadValidator):
+                    module.validate_weight_reload()
         super()._start_weight_update(is_draft=is_draft)
 
     def finish_weight_update(self) -> None:
@@ -769,16 +776,6 @@ class NPUWorker(GPUWorker):
         register_ascend_fla_customop()
 
         self._init_workspace_and_model_runner()
-
-    def _init_workspace_and_model_runner(self) -> None:
-        # Initialize workspace manager
-        num_ubatches = 1
-        init_workspace_manager(self.device, num_ubatches)
-        self.model_runner = self._make_model_runner()
-
-        if self.rank == 0:
-            # If usage stat is enabled, collect relevant info.
-            report_usage_stats(self.vllm_config)
 
     def _make_model_runner(self):
         if self.vllm_config.is_mm_encoder_only:
@@ -1119,7 +1116,6 @@ class NPUWorker(GPUWorker):
     def load_model(self) -> None:
         if self.vllm_config.model_config.enable_sleep_mode:
             allocator = CaMemAllocator.get_instance()
-            assert allocator.get_current_usage() == 0, "Sleep mode can only be used for one instance per process."
             context = allocator.use_memory_pool(tag="weights")
         else:
             context = nullcontext()  # type: ignore
@@ -1294,6 +1290,14 @@ class NPUWorker(GPUWorker):
                     )
                 finally:
                     self.model_runner.max_num_tokens = original_max_num_tokens
+                    # Upstream warmup_kernels disables the KV connector before the
+                    # dummy forwards and only re-enables it on the normal path.
+                    # If the warmup is skipped after an OOM, workers would return
+                    # no handshake metadata and the first request would fail in
+                    # the scheduler; restore the connector here as well.
+                    kv_connector = getattr(self.model_runner, "kv_connector", None)
+                    if kv_connector is not None and hasattr(kv_connector, "set_disabled"):
+                        kv_connector.set_disabled(False)
                     # A device fault inside the warmup leaves the ACL context
                     # unusable, and the release below then raises and hides the
                     # traceback that aborted startup. Cleanup must never mask the

@@ -16,6 +16,8 @@ The metadata kernels implement the Qwen4Exp QSA indexer, GBSA and PLE step prepa
 
 The reference metadata implementations are the upstream QSA Torch builder and Qwen4Exp's tensor-based GBSA and PLE preparation.
 
+Within the HiSparse indexer scope, uniform decode uses the upstream Triton builder and masks padded MTP rows. Other batches in this scope keep its Torch fallback. Outside that scope, the Ascend QSA builder requires NPU output buffers, Triton and `qwen4_exp.fused_step_metadata`. Turning off that option preserves the upstream dispatch.
+
 ## Test cases
 
 Run `pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qwen4_exp_step_metadata.py` on an Ascend worker with Triton. The tests check exact equality for metadata including padding.

@@ -146,6 +146,10 @@ class YuanrongBackend(Backend):
             )
             return [0] * len(keys)
 
+    def exists_for_save(self, keys: list[str]) -> list[int]:
+        assert self.store is not None
+        return self.store.batch_is_exist(keys)
+
     def get(
         self,
         keys: list[str],

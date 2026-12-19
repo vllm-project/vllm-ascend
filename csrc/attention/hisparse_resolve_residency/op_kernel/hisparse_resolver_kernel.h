@@ -201,7 +201,9 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
     // Source/Resident tables are immutable for this invocation. A complete
     // device-table proof lets every AIV translate its own row independently;
     // a mixed request still uses the original leader-owned union/LRU path.
-    if (kQualified && source && resident && requests && attention && num_valid_rows &&
+    // The row loop handles dynamic topk, but page translation below assumes 128 tokens.
+    const bool compact_pages_128 = compact && d[42] == 128 && d[46] == 128 && d[48] == 128;
+    if ((kQualified || compact_pages_128) && source && resident && requests && attention && num_valid_rows &&
         int(d[50]) == topk && state_valid && state < int(d[43]) &&
         request >= 0 && request < int(d[39]) && int(d[40]) > 0 && int(d[44]) > 0) {
         const int host0 = source[int64_t(request) * d[41]];

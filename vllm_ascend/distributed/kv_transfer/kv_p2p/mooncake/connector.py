@@ -387,13 +387,15 @@ class MooncakeConnectorV2(MooncakeBaseConnector):
     @staticmethod
     def _get_connector_cls(transfer: KVTransferConfig, *, use_hisparse: bool = False) -> type[MooncakeBaseConnector]:
         extra_config = transfer.kv_connector_extra_config or {}
-        if extra_config.get("use_layerwise", False):
-            return MooncakePushConnector
+        layerwise = extra_config.get("use_layerwise", False)
         if use_hisparse:
-            from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd import _HiSparseMooncakePullConnector
+            from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd import (
+                _HiSparseMooncakePullConnector,
+                _HiSparseMooncakePushConnector,
+            )
 
-            return _HiSparseMooncakePullConnector
-        return MooncakePullConnector
+            return _HiSparseMooncakePushConnector if layerwise else _HiSparseMooncakePullConnector
+        return MooncakePushConnector if layerwise else MooncakePullConnector
 
 
 # Backward compatibility: MooncakeConnector is the pull-based connector.

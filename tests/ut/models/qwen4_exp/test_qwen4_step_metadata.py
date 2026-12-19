@@ -4,9 +4,33 @@
 from __future__ import annotations
 
 import math
+from types import SimpleNamespace
 
 import pytest
 import torch
+
+
+def test_indexer_metadata_respects_hisparse_scope_and_fused_option(monkeypatch):
+    from vllm_ascend.models.qwen4_exp import qsa
+    from vllm_ascend.ops.triton.qwen4_exp import qsa_metadata
+
+    # A nonuniform batch in the HiSparse scope must still take the Torch fallback.
+    common = SimpleNamespace(num_actual_tokens=4, num_reqs=2, max_query_len=3)
+    owners = SimpleNamespace(device=SimpleNamespace(type="npu"))
+    monkeypatch.setattr(qsa, "HAS_TRITON", True)
+    monkeypatch.setattr(qsa, "use_fused_step_metadata", lambda: True)
+    monkeypatch.setattr(qsa.qsa_indexer, "_build_qsa_metadata_torch", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        qsa_metadata, "build_qsa_metadata_ascend", lambda batch, token_to_req_buffer: token_to_req_buffer
+    )
+    build = qsa.qsa_indexer.build_qsa_metadata
+    with qsa.qsa_metadata_build_scope(full_graph=True, use_triton_indexer=True):
+        assert build(common, owners) is None
+    assert build(common, token_to_req_buffer=owners) is owners
+    assert build(common, owners) is owners
+    assert build(common, torch.empty(4)) is None
+    monkeypatch.setattr(qsa, "use_fused_step_metadata", lambda: False)
+    assert build(common, owners) is None
 
 
 def _simulate_ascend_qsa_metadata_algorithm(

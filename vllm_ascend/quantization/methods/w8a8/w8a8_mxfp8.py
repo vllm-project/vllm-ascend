@@ -361,6 +361,11 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
             layer._mxfp8_weight_buf.copy_(transposed_weight)
             layer._mxfp8_scale_buf.copy_(target_scale.contiguous())
 
+        # V3 keeps views of the original ND storage. Ordinary QMM still uses NZ.
+        if hasattr(layer, "agmm_v3_weight"):
+            layer.agmm_v3_weight = padded_weight.t()
+            layer.agmm_v3_scale = reshaped_scale
+
         layer.weight.data = layer._mxfp8_weight_buf
         layer.weight_scale.data = layer._mxfp8_scale_buf
 

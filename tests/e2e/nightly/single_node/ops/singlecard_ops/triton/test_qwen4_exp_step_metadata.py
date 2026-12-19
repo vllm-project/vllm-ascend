@@ -12,10 +12,13 @@ pytestmark = pytest.mark.skipif(not HAS_TRITON, reason="Requires Ascend Triton")
 
 
 @pytest.mark.parametrize("ratio,circular", [(1, 0), (4, 0), (1, 128)])
-def test_qsa_step_metadata(ratio, circular):
+def test_qsa_step_metadata(monkeypatch, ratio, circular):
+    from vllm_ascend.models.qwen4_exp import qsa
+
+    monkeypatch.setattr(qsa, "use_fused_step_metadata", lambda: True)
     starts = torch.tensor([0, 2, 2, 6], dtype=torch.int32)
     expected = _build_step("cpu", _build_qsa_metadata_torch, starts, ratio, circular)
-    actual = _build_step("npu", qsa_metadata.build_qsa_metadata_ascend, starts, ratio, circular)
+    actual = _build_step("npu", qsa.qsa_indexer.build_qsa_metadata, starts, ratio, circular)
     for tensor, reference in zip(actual, expected):
         torch.testing.assert_close(tensor.cpu(), reference, rtol=0, atol=0)
 

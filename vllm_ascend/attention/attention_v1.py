@@ -51,10 +51,10 @@ from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
     KVCacheRuntimeShapes,
     _select_seq_lens,
+    is_pcp_enabled,
     needs_layer_aware_fia_graph_replay,
     notify_kv_cache_written,
     split_decodes_and_prefills,
-    uses_pcp_sharded_layout,
     using_paged_attention,
 )
 from vllm_ascend.compilation.updatable_graph import (
@@ -68,6 +68,7 @@ from vllm_ascend.core.kv_cache_compat import (
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
+from vllm_ascend.utils import is_qfa_int8_kv_quant
 
 # default max value of sliding window size
 SWA_INT_MAX = 2147483647
@@ -99,9 +100,27 @@ class AscendAttentionBackend(AttentionBackend):
         layout: KVCacheLayout = KVCacheLayout.LBNHC,
         kernel_block_size: int | None = None,
     ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
-        """Describe standard GQA/MHA K/V components in physical [B, N, H, C] or [B, H, N, C] order."""
+        """Describe dense K/V views or the QFA INT8 PA_NZ packet."""
         if cls is not AscendAttentionBackend:
             raise NotImplementedError(f"{cls.__name__} does not implement unified runtime shapes.")
+        block_size = spec.block_size if kernel_block_size is None else kernel_block_size
+        if block_size <= 0 or spec.block_size % block_size:
+            raise ValueError("Attention kernel block size must divide the manager block size.")
+        runtime_blocks = num_blocks * (spec.block_size // block_size)
+
+        if (
+            spec.dtype == torch.int8
+            and spec.kv_quant_mode == KVQuantMode.CUSTOM
+            and spec.state_content_bytes == 2 * spec.head_size + 4  # INT8 K/V plus FP32 K descale
+        ):
+            from vllm_ascend.attention.attention_int8_gqa import qfa_int8_packet_shapes
+
+            if spec.head_size_v != spec.head_size:
+                raise ValueError("QFA INT8 requires equal K and V head sizes.")
+            # PA_NZ fixes the axes of K, K_descale and V for both pool layouts.
+            shapes = qfa_int8_packet_shapes(runtime_blocks, spec.num_kv_heads, spec.head_size, block_size)
+            return shapes, (torch.int8, torch.float32, torch.int8)
+
         if (
             spec.tokens_per_state != 1
             or spec.num_head_slots is not None
@@ -109,10 +128,6 @@ class AscendAttentionBackend(AttentionBackend):
             or spec.kv_quant_mode not in (KVQuantMode.NONE, KVQuantMode.FP8_PER_TENSOR, KVQuantMode.CUSTOM)
         ):
             raise ValueError("Dense attention runtime views require one unpacked K/V row per token.")
-        block_size = spec.block_size if kernel_block_size is None else kernel_block_size
-        if block_size <= 0 or spec.block_size % block_size:
-            raise ValueError("Attention kernel block size must divide the manager block size.")
-        runtime_blocks = num_blocks * (spec.block_size // block_size)
         if layout is KVCacheLayout.LBHNC:
             prefix = (runtime_blocks, spec.num_kv_heads, block_size)
         elif layout is KVCacheLayout.LBNHC:
@@ -133,8 +148,6 @@ class AscendAttentionBackend(AttentionBackend):
 
     @staticmethod
     def get_impl_cls() -> type["AscendAttentionBackendImpl"]:
-        from vllm_ascend.utils import is_qfa_int8_kv_quant
-
         # get_impl_cls can run without a config context (unit tests call it
         # bare); no config means the QFA INT8 scheme is not enabled, so fall back to
         # the default impl.
@@ -176,7 +189,7 @@ class AscendAttentionBackend(AttentionBackend):
         src_indices = src_to_dst[:, 0]
         dst_indices = src_to_dst[:, 1]
 
-        # C8-MXFP layers carry (k, v, k_scale, v_scale) tuples; generalize to
+        # C8-MXFP layers carry (k, k_scale, v, v_scale) tuples; generalize to
         # any cache tuple length so scale caches are swapped alongside K/V.
         for src_cache, dst_cache in zip(src_kv_cache, dst_kv_cache):
             dst_cache[dst_indices] = src_cache[src_indices].to(dst_cache.device)
@@ -283,7 +296,7 @@ class AscendMetadata:
     qfa_int8_step_cache: dict = field(default_factory=dict)
     pcp_local_num_input_tokens: int | None = None
     # Resolved by the builder; execution must not infer layout from tensor sizes.
-    uses_pcp_sharded_layout: bool = False
+    pcp_partitioned: bool = False
 
 
 class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
@@ -310,7 +323,6 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         self.vllm_config = vllm_config
         self.pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
-        self.use_pcp = self.pcp_size > 1
         self.model_config = vllm_config.model_config
         self.compilation_config = vllm_config.compilation_config
         self.device = device
@@ -352,7 +364,7 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
         return split_decodes_and_prefills(
             common_attn_metadata,
             decode_threshold=self.decode_threshold,
-            treat_short_extends_as_decodes=not self.use_pcp,
+            treat_short_extends_as_decodes=not common_attn_metadata.pcp_partitioned,
         )
 
     def build(
@@ -361,9 +373,6 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
         common_attn_metadata: AscendCommonAttentionMetadata,
         fast_build: bool = False,
     ) -> AscendMetadata:
-        pcp_shard_slot_mapping = (
-            common_attn_metadata.slot_mapping if uses_pcp_sharded_layout(common_attn_metadata, self.use_pcp) else None
-        )
         num_reqs = common_attn_metadata.num_reqs
         num_actual_tokens = common_attn_metadata.num_actual_tokens
         query_start_loc_cpu = common_attn_metadata.query_start_loc_cpu[: num_reqs + 1]
@@ -483,8 +492,8 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
             causal=causal,
             model_runner_type=self.model_config.runner_type,
         )
-        if pcp_shard_slot_mapping is not None:
-            self._finalize_pcp_metadata(attn_metadata, pcp_shard_slot_mapping)
+        if common_attn_metadata.pcp_partitioned:
+            self._finalize_pcp_metadata(attn_metadata, common_attn_metadata.slot_mapping)
         return attn_metadata
 
     def _finalize_pcp_metadata(
@@ -505,7 +514,7 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
                 f"{metadata.num_actual_tokens} > {local_num_input_tokens}."
             )
 
-        metadata.uses_pcp_sharded_layout = True
+        metadata.pcp_partitioned = True
         metadata.slot_mapping = expanded_slot_mapping
         metadata.pcp_local_num_input_tokens = local_num_input_tokens
         if metadata.num_prefills > 0:
@@ -606,19 +615,12 @@ class AscendAttentionBackendImpl(AttentionImpl):
         **kwargs,
     ) -> None:
         self.vllm_config = get_current_vllm_config()
-        if (
-            attn_type == AttentionType.ENCODER_ONLY
-            and self.vllm_config.parallel_config.prefill_context_parallel_size > 1
-        ):
+        if attn_type == AttentionType.ENCODER_ONLY and is_pcp_enabled(self.vllm_config):
             raise NotImplementedError(
                 "Bidirectional (ENCODER_ONLY) attention does not support prefill context parallelism (PCP): each "
                 "PCP rank only holds its slice of the prompt and the encoder attention path does not gather the "
                 "other ranks' K/V, so the result would silently be wrong. Set --prefill-context-parallel-size to 1."
             )
-        self.use_pcp = (
-            type(self) is AscendAttentionBackendImpl
-            and self.vllm_config.parallel_config.prefill_context_parallel_size > 1
-        )
         self.is_pcp_decode_sharded = self.vllm_config.parallel_config.pcp_shard_decode_requests
         self.num_heads = num_heads
         self.head_size = head_size
@@ -648,7 +650,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
         if self.kv_cache_dtype in [torch.float16, torch.bfloat16, torch.float32]:
             self.enable_c8_quant = False
         else:
-            from vllm_ascend.utils import is_c8_mxfp_kv_quant, is_qfa_int8_kv_quant
+            from vllm_ascend.utils import is_c8_mxfp_kv_quant
 
             # MXFP8 / QFA-INT8 are switched on by --kv-cache-dtype itself, so
             # they must not be gated by the recipe-derived C8 flag.
@@ -1499,7 +1501,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
             output_padded = output
             # Only PCP-context metadata expands the slot mapping to every
             # rank's tokens; a replicated draft decode writes its local slots.
-            if attn_metadata.uses_pcp_sharded_layout:
+            if attn_metadata.pcp_partitioned:
                 assert attn_metadata.pcp_local_num_input_tokens is not None, "PCP metadata must be finalized."
                 query, key, value, output_padded = self._reshape_and_cache_pcp(
                     query, key, value, kv_cache, attn_metadata, output
