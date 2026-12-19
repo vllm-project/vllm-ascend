@@ -3,6 +3,7 @@
 import json
 import os
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
@@ -13,7 +14,9 @@ from vllm_ascend.distributed.kv_transfer.utils.utils import (
     as_uint64_transfer_array,
     collect_storage_merged_register_regions,
     concat_uint64_chunks,
+    get_local_remote_block_port_mappings,
     inject_qos,
+    parallel_info,
     validate_uint64_transfer_columns,
 )
 
@@ -179,3 +182,37 @@ class TestUint64TransferArrays(unittest.TestCase):
             validate_uint64_transfer_columns(swapped, direct, direct)
         with self.assertRaisesRegex(ValueError, "equal lengths"):
             validate_uint64_transfer_columns(direct, direct[:1], direct)
+
+
+class TestBlockPortMappings(unittest.TestCase):
+    def test_block_idx_when_pcp_size_differs_from_dcp_size(self):
+        # logic_block_idx = block_idx * (pcp_size * dcp_size) + pcp_rank * dcp_size + dcp_rank,
+        # so recovering block_idx must subtract pcp_rank * dcp_size. Subtracting
+        # pcp_rank * pcp_size instead yields negative/shifted indices whenever
+        # pcp_size != dcp_size (e.g. d_pcp=2, d_dcp=1 gave [0, -1, 1, 0]).
+        cases = (
+            # (tp_size, pcp_size, dcp_size, to_trans_idx, selected groups, expected block_idx)
+            (4, 2, 2, 8, [0, 1], [0, 0, 0, 0, 1, 1, 1, 1]),
+            (2, 2, 1, 4, [0], [0, 0, 1, 1]),
+            (4, 4, 2, 16, [0, 1], [0] * 8 + [1] * 8),
+        )
+        for tp_size, pcp_size, dcp_size, to_trans_idx, groups, expected in cases:
+            with self.subTest(pcp_size=pcp_size, dcp_size=dcp_size):
+                info = parallel_info(
+                    tp_size=tp_size, pcp_size=pcp_size, dcp_size=dcp_size, use_mla=True, pd_head_ratio=1
+                )
+                _, d_map, _, _ = get_local_remote_block_port_mappings(
+                    to_trans_idx=to_trans_idx,
+                    p_parallel_info=info,
+                    d_parallel_info=info,
+                    d_hosts=["10.0.0.1"],
+                    d_port=9000,
+                    selected_p_cp_group=groups,
+                    selected_d_cp_group=groups,
+                    prompt_len=to_trans_idx * 16,
+                    block_size=16,
+                    req_meta=SimpleNamespace(remote_cache_tokens=0),
+                    total_num_kv_heads=1,
+                    req_id="test",
+                )
+                self.assertEqual([d_map[i][0]["block_idx"] for i in range(to_trans_idx)], expected)
