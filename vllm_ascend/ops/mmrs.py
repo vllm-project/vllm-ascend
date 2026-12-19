@@ -74,7 +74,10 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
         method = layer.quant_method
         self.int8_overlap = (
             enable_int8_overlap
-            and self.tp_size == 4
+            and (
+                self.tp_size == 4
+                or (self.tp_size == 2 and layer.input_size_per_partition == 4096 and layer.output_size == 6144)
+            )
             and get_ascend_device_type() == AscendDeviceType.A3
             and isinstance(method, AscendLinearMethod)
             and type(method.quant_method) is AscendW8A8DynamicLinearMethod
@@ -209,8 +212,11 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
         # The model gates the token count to the range where fusion pays
         # off; TP ranks see the same count after the SP all-gather.
         if self.int8_overlap:
-            # Limit to long pure prefill and the inner dimension supported by the overlap kernel.
-            if not 8192 <= x.shape[0] <= 32768 or x.shape[1] > 2560:
+            # Follow the overlap kernel's validated prefill shapes.
+            if self.tp_size == 2:
+                if x.shape != (16384, 4096):
+                    return False
+            elif not 8192 <= x.shape[0] <= 32768 or x.shape[1] > 2560:
                 return False
         elif not self.min_tokens <= x.shape[0] < self.max_tokens:
             return False
