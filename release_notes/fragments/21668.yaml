@@ -1,0 +1,10 @@
+pr: 21668
+entries:
+  - category: feature
+    text: >-
+      Model Runner V2 can now quantize a private copy of a shared LM head
+      for speculative decoding while the target keeps its original head.
+      Set --quantization-config.draft_lm_head to mxfp8 on A5 or int8 on
+      A2/A3, or use draft_lm_head_quantization in --speculative-config.
+      This feature is off by default.
+    hardware: [A2, A3, A5]
