@@ -1,0 +1,6 @@
+pr: 25524
+entries:
+  - category: performance
+    text: >-
+      Model Runner V2 spends less CPU time preparing attention parameters during
+      multi-step MTP and Eagle draft graph replay.
