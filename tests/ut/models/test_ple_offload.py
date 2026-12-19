@@ -258,15 +258,22 @@ def test_lookup_rejects_incompatible_output(monkeypatch, mismatch):
     lookup.assert_not_called()
 
 
-@pytest.mark.parametrize("interrupted", [False, True])
-def test_uva_prefetch_is_consumed_once_and_drains_on_error(monkeypatch, interrupted):
+@pytest.mark.parametrize("outcome", ["consumed", "skipped", "aborted", "producer_error", "reduce_scatter"])
+def test_prefetch_computes_ids_once_and_drains_on_exit(monkeypatch, outcome):
     from vllm_ascend.models.qwen4_exp import ple_embedding
 
+    owner = object.__new__(ple_embedding.AscendNGramEmbedding)
+    torch.nn.Module.__init__(owner)
     table = embedding()
+    owner.ngram_embedding = table
+    owner.ngram_heads = 1
+    owner.layer_multipliers = owner.ngram_heads_vocab_sizes = owner.ngram_heads_offsets = None
+    owner.eos_token_id = 0
+    owner.heads_per_ngram = 1
+    owner.use_sequence_parallel = outcome == "reduce_scatter"
     table.embedding_dim = 2
-    table.reduce_results = True
+    table.reduce_results = not owner.use_sequence_parallel
     table.tp_size = 2
-    table.parallel_group = SimpleNamespace(all_reduce=lambda tensor: tensor + 1)
     order = []
     producer = SimpleNamespace(wait_stream=lambda _: order.append("start"))
     consumer = SimpleNamespace(wait_stream=lambda _: order.append("join"))
@@ -281,35 +288,57 @@ def test_uva_prefetch_is_consumed_once_and_drains_on_error(monkeypatch, interrup
         ),
         raising=False,
     )
-    owner = SimpleNamespace(
-        ngram_embedding=table,
-        layer_multipliers=None,
-        ngram_heads_vocab_sizes=None,
-        ngram_heads_offsets=None,
-        eos_token_id=0,
-        heads_per_ngram=1,
-    )
-    ids = torch.tensor([[10], [11]])
-    monkeypatch.setattr(ple_embedding, "ple_ngram_ids", lambda **kwargs: ids)
 
-    def lookup_reference(indices):
-        return (indices + 1)[..., None].expand(-1, -1, 2).bfloat16()
+    def ids(input_ids, **kwargs):
+        order.append("ids")
+        return input_ids[:, None]
 
     def lookup(input_ids, output=None):
         order.append("lookup")
-        rows = input_ids[..., None].expand(-1, -1, 2).bfloat16()
-        return rows if output is None else output.copy_(rows)
+        if outcome == "producer_error":
+            raise RuntimeError(outcome)
+        output.copy_(input_ids[..., None])
+        return output
 
+    def reduce(tensor):
+        order.append("reduce")
+        return tensor + 1
+
+    monkeypatch.setattr(ple_embedding, "ple_ngram_ids", ids)
     monkeypatch.setattr(table, "_lookup", lookup)
-    failure = pytest.raises(RuntimeError, match="aborted") if interrupted else nullcontext()
-    with failure, ple_embedding.prefetch_ple(owner, ids, ids, ids):
-        order.append("decoder")
-        if interrupted:
-            raise RuntimeError("aborted")
-        result = table(ids)
-        torch.testing.assert_close(result, lookup_reference(ids))
-    assert order == ["start", "lookup", "decoder", "join"]
-    # Same shape, different tokens. A stale prefetch would give the old rows.
-    next_ids = ids.flip(0)
-    torch.testing.assert_close(table(next_ids), lookup_reference(next_ids))
-    assert order[-1] == "lookup"
+    table.parallel_group = SimpleNamespace(all_reduce=reduce)
+    monkeypatch.setattr(owner, "_sp_shard_embeddings", lambda t: reduce(t)[::2])
+    tokens = torch.arange(ple_embedding._MIN_PREFETCH_TOKENS) % 17
+    args = tokens, torch.tensor([0, tokens.numel()]), torch.tensor([[0, 0]])
+    error = outcome in ("aborted", "producer_error")
+    failure = pytest.raises(RuntimeError, match=outcome) if error else nullcontext()
+    with failure, owner.prefetch(*args):
+        if outcome == "aborted":
+            raise RuntimeError(outcome)
+        if outcome != "skipped":
+            actual = owner(*args)
+            expected = (tokens + 1).bfloat16()[:, None].expand(-1, 2)
+            torch.testing.assert_close(actual, expected[::2] if owner.use_sequence_parallel else expected)
+    assert order == ["start", "ids", "lookup", "join"] + ([] if error or outcome == "skipped" else ["reduce"])
+    # A second call with the same shape must use the new tokens.
+    fallback = Mock(return_value=tokens.flip(0))
+    monkeypatch.setattr(ple_embedding.Qwen4ExpNGramEmbedding, "forward", fallback)
+    torch.testing.assert_close(owner(tokens.flip(0), *args[1:]), tokens.flip(0))
+    fallback.assert_called_once()
+
+
+@pytest.mark.parametrize("size, capturing", [(0, False), (8, False), (4095, False), (8192, True)])
+def test_prefetch_bypasses_capture_and_small_batches_even_after_warmup(monkeypatch, size, capturing):
+    from vllm_ascend.models.qwen4_exp import ple_embedding
+
+    owner = object.__new__(ple_embedding.AscendNGramEmbedding)
+    torch.nn.Module.__init__(owner)
+    owner._lookup_stream = Mock()
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(is_current_stream_capturing=lambda: capturing), raising=False)
+    fallback = Mock(return_value=torch.zeros(size, 2))
+    monkeypatch.setattr(ple_embedding.Qwen4ExpNGramEmbedding, "forward", fallback)
+    args = torch.zeros(size, dtype=torch.long), torch.tensor([0, size]), torch.tensor([[0, 0]])
+    with owner.prefetch(*args):
+        assert owner(*args) is fallback.return_value
+    owner._lookup_stream.wait_stream.assert_not_called()
+    fallback.assert_called_once()

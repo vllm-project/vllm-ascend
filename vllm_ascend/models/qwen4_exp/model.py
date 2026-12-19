@@ -53,7 +53,7 @@ from vllm_ascend.ops.triton.qwen4_exp.hc import (
 from . import ple_embedding  # noqa: F401 - register the OOT host embedding before model construction
 from .hc_fused import AscendTextGatedResidual, prepare_model_textgr_weights
 from .ple import AscendPCPPLELayer, AscendPLELayer, patch_upstream_ple_short_conv
-from .ple_embedding import AscendPLEHostEmbedding, ExternalPLEWeightsMixin, prefetch_ple, shared_ple_config
+from .ple_embedding import AscendNGramEmbedding, AscendPLEHostEmbedding, ExternalPLEWeightsMixin, shared_ple_config
 from .topk_buffer import share_target_topk_buffers
 
 if TYPE_CHECKING:
@@ -109,6 +109,7 @@ def _qwen4_exp_sp_reduce_scatter(x: torch.Tensor) -> torch.Tensor:
 
 upstream_model.sp_reduce_scatter = _qwen4_exp_sp_reduce_scatter
 upstream_model.sp_shard = sp_shard
+upstream_ple.Qwen4ExpNGramEmbedding = AscendNGramEmbedding
 upstream_ple.sp_all_gather = sp_all_gather
 upstream_ple.sp_reduce_scatter = sp_reduce_scatter
 upstream_ple.sp_shard = sp_shard
@@ -183,7 +184,8 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
                 owner = getattr(getattr(self.layers[index], "ple", None), "ple_embedding", None)
                 table = getattr(owner, "ngram_embedding", None)
                 if (
-                    isinstance(table, AscendPLEHostEmbedding)
+                    isinstance(owner, AscendNGramEmbedding)
+                    and isinstance(table, AscendPLEHostEmbedding)
                     and table._shared is None
                     and table.etp_data_parallel_size == 1
                 ):
@@ -269,11 +271,10 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
         # A compiled graph must not depend on a Python pending-buffer flag.
         index = self._ple_prefetch_index
         prefetch = (
-            prefetch_ple(self.layers[index].ple.ple_embedding, input_ids, query_start_loc, ngram_context)
+            self.layers[index].ple.ple_embedding.prefetch(input_ids, query_start_loc, ngram_context)
             if index is not None
             and not torch.compiler.is_compiling()
             and input_ids is not None
-            and input_ids.numel() > 0
             and isinstance(query_start_loc, torch.Tensor)
             and isinstance(ngram_context, torch.Tensor)
             else nullcontext()

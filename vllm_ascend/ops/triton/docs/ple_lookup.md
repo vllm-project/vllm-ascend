@@ -47,8 +47,10 @@ address the shared table directly, so the pointer table must cover rows up to
   error because other ranks may own them.
 - The output must not alias the pointer table, IDs or host storage. Only the
   output is modified. Empty IDs perform no launch after validation.
-- NPU graph replay is supported; graphs must be torn down before closing host
-  buffers.
+- An eligible local embedding at a later layer of a pipeline stage can compute
+  IDs and gather rows on a side stream during eager prefill of at least 4,096
+  tokens. The consumer joins before any reduction. Smaller batches and graph
+  capture use the synchronous path. Tear down graphs before closing buffers.
 
 `GLOBAL_ROWS` is a `tl.constexpr`, so the two modes compile as two variants.
 The value is fixed per embedding instance at construction time, not per

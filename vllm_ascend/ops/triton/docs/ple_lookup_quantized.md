@@ -62,10 +62,10 @@ of the number of requested rows and the number of vector cores.
 - IDs outside the shard, including negative IDs, are zeroed. No error is raised
   for a non-owned ID because other ranks may own it. Quantized host integration
   requires BF16 activations and ETP=TP. When the local table belongs to a
-  later layer of a PP stage, the Ascend backbone can start the lookup on an
-  NPU side stream and join it before reduction. The synchronous entry point
-  remains available. NPU graph replay is supported; graphs
-  must be torn down before closing host buffers.
+  later layer of a PP stage, the Ascend backbone can compute the IDs once and
+  gather rows on a side stream during eager prefill of at least 4,096 tokens.
+  The consumer joins before any reduction. Smaller batches and graph capture
+  use the synchronous path. Tear down graphs before closing buffers.
 
 ## Origin and Differences
 

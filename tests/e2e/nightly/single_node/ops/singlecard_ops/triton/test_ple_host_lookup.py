@@ -7,7 +7,7 @@ import pytest
 import torch
 
 from vllm_ascend.models.deepseek_v41.engram.npu import HostUvaBuffer
-from vllm_ascend.models.qwen4_exp.ple_embedding import AscendPLEHostEmbedding
+from vllm_ascend.models.qwen4_exp.ple_embedding import AscendNGramEmbedding, AscendPLEHostEmbedding
 from vllm_ascend.ops.triton.qwen4_exp.ple_lookup import lookup
 
 
@@ -90,8 +90,7 @@ def test_host_lookup_global_rows(graph):
         table.close()
 
 
-@pytest.mark.parametrize("prefetch", [False, True])
-def test_embedding_close_after_graph_releases_host_owner(prefetch):
+def test_embedding_close_after_graph_releases_host_owner():
     torch.npu.set_device(0)
     embedding = object.__new__(AscendPLEHostEmbedding)
     torch.nn.Module.__init__(embedding)
@@ -107,24 +106,15 @@ def test_embedding_close_after_graph_releases_host_owner(prefetch):
     graph = torch.npu.NPUGraph()
     try:
         assert table.tensor is not None
-        table.tensor.copy_(torch.arange(32).unsqueeze(1).expand(32, 160))
+        table.tensor.fill_(3)
         ids = torch.tensor([[10, 41, 42]], device="npu")
-
-        def run():
-            if prefetch:
-                embedding.start_prefetch(ids)
-            return embedding(ids)
-
         for _ in range(3):
-            run()
+            embedding(ids)
         torch.npu.synchronize()
         with torch.npu.graph(graph):
-            output = run()
-        for start in (10, 11, 20):
-            ids[0, 0] = start
-            graph.replay()
-            expected = torch.tensor([start - 10, 31, 0]).bfloat16().view(1, 3, 1).expand(1, 3, 160)
-            torch.testing.assert_close(output.cpu(), expected, rtol=0, atol=0)
+            output = embedding(ids)
+        graph.replay()
+        torch.testing.assert_close(output.cpu(), torch.tensor([[[3] * 160, [3] * 160, [0] * 160]]).bfloat16())
         torch.npu.synchronize()
     finally:
         graph.reset()
@@ -132,6 +122,64 @@ def test_embedding_close_after_graph_releases_host_owner(prefetch):
         embedding.close_host_offload()
     assert embedding.weight is None and embedding._host_table is None
     assert table.tensor is None and table.ptrs is None and not table.pointer.value
+
+
+@pytest.mark.parametrize("quantized", [False, True])
+def test_ngram_prefetch_then_graph_replay(quantized):
+    """Warm up the side stream, then capture and replay with new tokens."""
+    torch.npu.set_device(0)
+    owner = object.__new__(AscendNGramEmbedding)
+    torch.nn.Module.__init__(owner)
+    table = object.__new__(AscendPLEHostEmbedding)
+    torch.nn.Module.__init__(table)
+    owner.ngram_embedding = table
+    owner.use_sequence_parallel = False
+    owner.eos_token_id = 0
+    owner.ngram_heads, owner.heads_per_ngram = 16, 8
+    owner.layer_multipliers = torch.tensor([3, 5, 7], device="npu")
+    owner.ngram_heads_vocab_sizes = torch.full((16,), 31, device="npu", dtype=torch.long)
+    owner.ngram_heads_offsets = torch.arange(16, device="npu") * 32
+    table.embedding_dim = 128
+    table.etp_data_parallel_size = table.tp_size = 1
+    table.reduce_results = True
+    table.shard_indices = SimpleNamespace(org_vocab_start_index=0, org_vocab_end_index=512)
+    table._quantized = quantized
+    table._mxfp8 = False
+    dtype = torch.int8 if quantized else torch.bfloat16
+    buffer = HostUvaBuffer((512, 128), dtype, "npu:0", "_host_table", torch.nn.Module())
+    graph = torch.npu.NPUGraph()
+    try:
+        table._host_table = buffer
+        values = torch.arange(512 * 128).reshape(512, 128).remainder(127).to(dtype)
+        buffer.tensor.copy_(values)
+        table.weight = torch.nn.Parameter(buffer.tensor, requires_grad=False)
+        if quantized:
+            table.weight_scale = torch.full((512, 4), 0.5, device="npu", dtype=torch.float32)
+        tokens = torch.arange(4096, dtype=torch.int32, device="npu")
+        starts = torch.tensor([0, 2557, 4096], dtype=torch.int32, device="npu")
+        context = torch.tensor([[1, 2], [3, 4]], dtype=torch.int32, device="npu")
+
+        def run(capturing=False):
+            with owner.prefetch(tokens, starts, context):
+                assert (owner._pending is None) == capturing
+                return owner(tokens, starts, context)
+
+        for _ in range(3):
+            expected = owner(tokens, starts, context)
+            torch.testing.assert_close(run(), expected, rtol=0, atol=0)
+            tokens.add_(1)
+        torch.npu.synchronize()
+        with torch.npu.graph(graph):
+            output = run(capturing=True)
+        for delta in (1, 7, 17):
+            tokens.add_(delta)
+            context.add_(delta)
+            graph.replay()
+            torch.testing.assert_close(output, owner(tokens, starts, context), rtol=0, atol=0)
+        torch.npu.synchronize()
+    finally:
+        graph.reset()
+        buffer.close()
 
 
 def test_empty_and_noncontiguous_ids():
