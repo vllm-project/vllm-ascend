@@ -130,6 +130,38 @@ def test_build_vision_bidirectional_swa_indices_rejects_oversized_span():
         )
 
 
+@pytest.mark.parametrize(
+    ("query_start_loc", "seq_lens", "mm_prefix_ranges", "expected_lengths", "expected_first_row"),
+    [
+        # The chunk writes positions 0..3 while the image span continues to 6.
+        ([0, 4], [4], {0: [(2, 6)]}, [1, 2, 4, 4], [40, 41, 42, 43]),
+        # The chunk writes positions 8..11 while the image span continues to
+        # 15; positions 2..7 are already in the KV cache.
+        ([0, 4], [12], {0: [(2, 15)]}, [10, 10, 10, 10], list(range(42, 52))),
+    ],
+)
+def test_build_vision_bidirectional_swa_indices_clamps_span_to_chunk(
+    query_start_loc, seq_lens, mm_prefix_ranges, expected_lengths, expected_first_row
+):
+    indices, lengths = build_vision_bidirectional_swa_indices(
+        block_table=torch.tensor([[10, 11, 12, 13]], dtype=torch.int32),
+        window_size=4,
+        max_image_tokens=16,
+        block_size=4,
+        query_start_loc=torch.tensor(query_start_loc, dtype=torch.int32),
+        seq_lens=torch.tensor(seq_lens, dtype=torch.int32),
+        mm_prefix_ranges=mm_prefix_ranges,
+        num_tokens=4,
+    )
+
+    assert lengths.tolist() == expected_lengths
+    # The third query token lies inside the span in both cases.
+    assert indices[2, 0, : len(expected_first_row)].tolist() == expected_first_row
+    # The block table maps position p to slot 40 + p, so no returned slot may
+    # point past the last position written by this chunk.
+    assert indices[:, 0].max() <= 40 + seq_lens[0] - 1
+
+
 @pytest.mark.parametrize(("anchor_first", "width"), [(True, 128), (False, 256)])
 @pytest.mark.parametrize("logical", [False, True])
 def test_dspark_swa_keeps_last_query_at_alignment_boundary(anchor_first, width, logical):
