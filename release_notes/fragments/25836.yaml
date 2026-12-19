@@ -1,0 +1,9 @@
+pr: 25836
+entries:
+  - category: performance
+    text: >-
+      Vectorized 2D smooth-scale application in the `grouped_matmul_swiglu_quant_v2`
+      A4W4 epilogue on Atlas A2 and A3 (17.20x-41.60x speedup on standalone
+      post-processing Cold-L2 benchmarks across 16-aligned widths) and guarded
+      all-zero output rows against intermediate divide-by-zero `NaN` values.
+    hardware: [A2, A3]
