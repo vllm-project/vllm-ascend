@@ -24,6 +24,7 @@ def make_scheduler(compress_ratio):
         model_version="deepseek_v4",
     )
     scheduler = object.__new__(MooncakeConnectorScheduler)
+    scheduler.need_truncate = True
     scheduler.block_size = 32
     scheduler.pcp_size = scheduler.dcp_size = 1
     scheduler.group_transfer_info = [

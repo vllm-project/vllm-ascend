@@ -4,7 +4,6 @@
 import threading
 import unittest
 from collections import defaultdict
-from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from vllm_ascend.distributed.kv_transfer.kv_p2p import mooncake_d2rh_connector as d2rh
@@ -32,7 +31,8 @@ def receiver():
     obj.completed = []
     obj.block_map = {(0, 1, 0): 7}
     obj.remote_local_block_map = {"D-request": obj.block_map, "P-request": obj.block_map}
-    obj.cpu_kvcache_manager = SimpleNamespace(free_block_map=obj.freed.append)
+    obj.cpu_kvcache_manager = d2rh.D2RHCPUCacheManager(8)
+    obj.cpu_kvcache_manager.free_block_map = obj.freed.append
     return obj
 
 
@@ -173,18 +173,24 @@ class TestH2DCompletionOwnership(unittest.TestCase):
         obj._return_remote_socket = MagicMock()
         obj._recv_from_socket = MagicMock(return_value=b"ACK")
         obj.encoder = MagicMock()
+        obj.d2rh_handshake_port = 48000
+        ports = {47010: {"num": 2, "host": "P-host"}}
         with patch.object(d2rh, "ensure_zmq_send") as send:
             obj._send_done_recv_signal("P-request", "P-host", 47010)
-        obj.encoder.encode.assert_called_once_with((d2rh.DONE_RECVING_MSG, "P-request", {}))
-        send.assert_called_once()
-        obj._return_remote_socket.assert_called_once_with(sock, "P-host", 47010)
+            obj._send_done_recv_signal("P-request", "P-host", 47010, ports, port_idx=1)
+        self.assertEqual(
+            [call.args[0] for call in obj.encoder.encode.call_args_list],
+            [(d2rh.DONE_RECVING_MSG, "P-request", {}), (d2rh.DONE_RECVING_MSG, "P-request", ports, (48000, 0, 1))],
+        )
+        self.assertEqual(send.call_count, 2)
+        obj._return_remote_socket.assert_called_with(sock, "P-host", 47010)
 
     def test_non_pulling_cp_peer_still_receives_cleanup(self):
         obj = self.make_receiver()
-        ports = {47010: {"num": 1, "host": "P-host"}, 47011: {"num": 0, "host": "P-other"}}
+        ports = {47010: {"num": 2, "host": "P-host"}, 47011: {"num": 0, "host": "P-other"}}
         with patch.object(Base, "_send_done_recv_signal") as notify:
             obj._send_done_signal_to_free_remote_port("P-request", "P-host", ports)
-            obj._send_done_recv_signal("P-request", "P-host", 47010, ports)
+            obj._send_done_recv_signal("P-request", "P-host", 47010, ports, (48000, 0, 1))
         notify.assert_called_once_with("P-request", "P-other", 47011, ports)
 
     def test_single_peer_without_port_counts_does_not_notify_again(self):

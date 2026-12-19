@@ -40,14 +40,14 @@ from examples.disaggregated_prefill_v1 import (  # noqa: E402
 )
 
 
-def _frame(content: str, stop_reason: str | None = None) -> bytes:
+def _frame(content: str, stop_reason: str | None = None, *, terminal=True) -> bytes:
     payload = {
-        "id": "x",
+        "id": "cmpl-req-0",
         "choices": [
             {
                 "index": 0,
-                "delta": {"content": content},
-                "finish_reason": None,
+                "text": content,
+                "finish_reason": ("stop" if stop_reason else "length") if terminal else None,
                 "stop_reason": stop_reason,
             },
         ],
@@ -63,6 +63,9 @@ class _FakeResponse:
 
     def __init__(self, body: dict) -> None:
         self._body = body
+
+    async def receive(self):
+        await asyncio.Event().wait()
 
     async def json(self) -> dict:
         return self._body
@@ -83,9 +86,11 @@ class _FakeProxyState:
     def __init__(self) -> None:
         self.decoders = [self._FakeDecoder()]
         self.req_to_prefiller: dict[str, str] = {}
+        self.attempt = 0
 
     async def next_req_id(self) -> str:
-        return "req-0"
+        self.attempt += 1
+        return f"req-{self.attempt - 1}"
 
     def register_request_batch(self, *args, **kwargs) -> None:
         pass
@@ -111,9 +116,9 @@ async def _run_proxy(chunks_per_attempt: list[list[bytes]], stream: bool = True)
     """
     attempts = iter(chunks_per_attempt)
 
-    async def fake_stream(*args, **kwargs):
+    async def fake_stream(*args, request_id, **kwargs):
         for chunk in next(attempts):
-            yield chunk
+            yield chunk.replace(b"cmpl-req-0", f"cmpl-{request_id}".encode())
 
     monkeypatch = pytest.MonkeyPatch()
     monkeypatch.setattr(proxy, "proxy_state", _FakeProxyState())
@@ -145,44 +150,14 @@ async def _run_proxy(chunks_per_attempt: list[list[bytes]], stream: bool = True)
         monkeypatch.undo()
 
 
-def test_frame_split_across_chunks_is_reassembled():
-    """A frame split across two reads still drives the recompute retry.
-
-    The recompute signal travels in the frame's stop_reason. When the frame is
-    split across reads, a per-chunk parse misses it and the proxy never
-    retries, so the aborted generation reaches the client.
-    """
+@pytest.mark.parametrize("split", [False, True])
+def test_recompute_preserves_final_delta_across_reads(split):
+    """A terminal delta survives recomputation once, even when coalesced with [DONE]."""
     frame = _frame("gen", stop_reason="recomputed")
     cut = len(frame) // 2
-
-    chunks = asyncio.run(
-        _run_proxy(
-            [
-                [frame[:cut], frame[cut:]],
-                [_frame("retried"), DONE],
-            ]
-        )
-    )
-
-    body = b"".join(chunks)
-    assert b"retried" in body
-    assert body == _frame("retried") + DONE
-
-
-def test_coalesced_frames_are_reassembled():
-    """A frame coalesced with [DONE] into one read still drives the retry."""
-    chunks = asyncio.run(
-        _run_proxy(
-            [
-                [_frame("gen", stop_reason="recomputed") + DONE],
-                [_frame("retried"), DONE],
-            ]
-        )
-    )
-
-    body = b"".join(chunks)
-    assert b"retried" in body
-    assert body == _frame("retried") + DONE
+    first = [frame[:cut], frame[cut:]] if split else [frame + DONE]
+    chunks = asyncio.run(_run_proxy([first, [_frame("retried"), DONE]]))
+    assert b"".join(chunks) == _frame("gen", terminal=False) + _frame("retried") + DONE
 
 
 def test_plain_stream_is_forwarded_unchanged():
@@ -195,13 +170,13 @@ def test_plain_stream_is_forwarded_unchanged():
 
 @pytest.mark.parametrize("split", [False, True])
 def test_multiple_frames_forwarded_exactly_once(split):
-    wire = _frame("one") + _frame("two") + DONE
+    wire = _frame("one", terminal=False) + _frame("two") + DONE
     chunks = [bytes([b]) for b in wire] if split else [wire]
     assert b"".join(asyncio.run(_run_proxy([chunks]))) == wire
 
 
 def test_retry_discards_old_attempt_tail():
-    first = _frame("first")
+    first = _frame("first", terminal=False)
     wire = first + _frame("", "recomputed") + _frame("discard") + DONE
     chunks = asyncio.run(_run_proxy([[wire], [_frame("retried") + DONE]]))
     assert b"".join(chunks) == first + _frame("retried") + DONE
@@ -210,7 +185,11 @@ def test_retry_discards_old_attempt_tail():
 def test_json_response_retry_at_eof():
     def reply(content, stop=None):
         return json.dumps(
-            {"choices": [{"text": content, "stop_reason": stop}], "usage": {"completion_tokens": 1}}
+            {
+                "id": "cmpl-req-0",
+                "choices": [{"index": 0, "text": content, "finish_reason": "stop", "stop_reason": stop}],
+                "usage": {"completion_tokens": 1},
+            }
         ).encode()
 
     raw = reply("first", "recomputed")
@@ -219,17 +198,55 @@ def test_json_response_retry_at_eof():
     assert result["choices"][0]["text"] == "firstsecond"
 
 
+@pytest.mark.parametrize(
+    ("stream", "usage", "code"),
+    [
+        (False, [], "decode_backend_invalid_usage"),
+        (False, {"completion_tokens": -1}, "decode_backend_invalid_usage"),
+        (False, {"completion_tokens": 1.5}, "decode_backend_invalid_usage"),
+        (True, {"prompt_tokens": True}, "decode_backend_invalid_usage"),
+        (True, {"total_tokens": "1"}, "decode_backend_invalid_usage"),
+        (False, {}, "recompute_unsupported"),
+        (False, {"completion_tokens": None}, "recompute_unsupported"),
+        (False, {"completion_tokens": 21}, "recompute_unsupported"),
+    ],
+)
+def test_recompute_rejects_invalid_usage_before_replay(stream, usage, code):
+    choice = {"index": 0, "text": "first", "stop_reason": "recomputed", "finish_reason": "stop"}
+    frame = proxy.encode_response({"id": "cmpl-req-0", "choices": [choice], "usage": usage}, stream)
+    chunks = asyncio.run(_run_proxy([[frame], [_frame("unexpected replay")]], stream=stream))
+    assert json.loads(chunks[0][6:] if stream else chunks[0])["error"]["code"] == code
+    if stream:
+        assert chunks[1:] == [DONE]
+
+
+@pytest.mark.parametrize("stream", [True, False])
+def test_recompute_without_progress_is_bounded(stream):
+    choice = {"index": 0, "text": "", "stop_reason": "recomputed", "finish_reason": "stop"}
+    usage = {"completion_tokens": None if stream else 0}
+    frame = proxy.encode_response({"id": "cmpl-req-0", "choices": [choice], "usage": usage}, stream)
+    chunks = asyncio.run(_run_proxy([[frame], [frame], [_frame("unexpected replay")]], stream=stream))
+    error = json.loads(chunks[0][6:] if stream else chunks[0])["error"]
+    assert error["code"] == "recompute_unsupported"
+    assert "limit reached" in error["message"]
+    if stream:
+        assert chunks[1:] == [DONE]
+
+
 def test_stream_recompute_offsets_use_logprob_token_strings():
     def frame(text, tokens, offsets, stop=None):
         return proxy.encode_response(
             {
+                "id": "cmpl-req-0",
                 "choices": [
                     {
+                        "index": 0,
                         "text": text,
+                        "finish_reason": "stop" if stop else None,
                         "stop_reason": stop,
                         "logprobs": {"tokens": tokens, "text_offset": offsets},
                     }
-                ]
+                ],
             },
             True,
         )
@@ -243,7 +260,7 @@ def test_stream_recompute_offsets_use_logprob_token_strings():
                     frame("", [], [], "recomputed"),
                     DONE,
                 ],
-                [frame("c", ["token_id:12"], [0]), frame("d", ["token_id:13"], [11]), DONE],
+                [frame("c", ["token_id:12"], [0]), frame("d", ["token_id:13"], [11], "stop"), DONE],
             ]
         )
     )
@@ -721,15 +738,22 @@ def _serve_mock_backend(port):
         body = await request.json()
         parent = request.headers["X-Request-Id"]
         kv = body["kv_transfer_params"]
+        api = "/completions" if "prompt" in body else "/chat/completions"
+        ids = proxy.get_api_request_ids(api, parent, body)
+        content: dict[str, object] = (
+            {"text": "ok"} if "prompt" in body else {"delta" if body.get("stream") else "message": {"content": "ok"}}
+        )
+        result = {
+            "id": ("cmpl-" if "prompt" in body else "chatcmpl-") + parent,
+            "choices": [{"index": i, "finish_reason": "stop", **content} for i in range(len(ids))],
+        }
         if kv.get("do_remote_decode"):
             calls[parent] += 1
             params[parent] = kv
             if body["model"] == "fail-prefill":
                 return JSONResponse({"error": "prefill failed"}, status_code=503)
             await asyncio.sleep(0.05)
-            return {"kv_transfer_params": {}}
-        api = "/completions" if "prompt" in body else "/chat/completions"
-        ids = proxy.get_api_request_ids(api, parent, body)
+            return result
         async with httpx.AsyncClient(timeout=10, trust_env=False) as client:
             posts = []
             for index, request_id in enumerate(ids):
@@ -738,8 +762,8 @@ def _serve_mock_backend(port):
                     posts.append(client.post(kv["metaserver"], json=metadata))
             callbacks = await asyncio.gather(*posts)
         result = {
+            **result,
             "uvicorn_version": uvicorn.__version__,
-            "choices": [{"index": 0, "text": "ok", "finish_reason": "stop"}],
             "metaserver": kv["metaserver"],
             "callback_statuses": [response.status_code for response in callbacks],
             "prefill_calls": calls[parent],
@@ -774,8 +798,8 @@ def test_recompute_redispatches_updated_prompt(monkeypatch):
         first = len(decode_prompts) == 1
         content = "ab" if first else "c"
         for text, stop in ((content, None), ("", "recomputed" if first else "stop")):
-            choice = dict(index=0, text=text, stop_reason=stop)
-            yield b"data: " + json.dumps({"choices": [choice]}).encode() + b"\n\n"
+            choice = dict(index=0, text=text, stop_reason=stop, finish_reason="stop" if stop else None)
+            yield proxy.encode_response({"id": f"cmpl-{request_id}", "choices": [choice]}, True)
         yield DONE
 
     monkeypatch.setattr(proxy, "send_request_to_service", prefill)
@@ -793,9 +817,27 @@ def test_recompute_redispatches_updated_prompt(monkeypatch):
     assert result.endswith(DONE)
 
 
-@pytest.mark.parametrize("stream", [True, False])
-@pytest.mark.parametrize(("chat", "max_tokens"), [(True, 3), (False, None), (False, 3)])
-def test_recompute_text_budget_and_chat_replay(monkeypatch, stream, chat, max_tokens):
+@pytest.mark.parametrize(
+    "stream,chat,limits,used,retry_limits",
+    [
+        (False, True, {"max_completion_tokens": 64}, 20, {"max_completion_tokens": 44}),
+        (False, True, {"max_completion_tokens": 8}, 3, {"max_completion_tokens": 5}),
+        (True, True, {"max_tokens": 2, "max_completion_tokens": 8}, 1, {"max_tokens": 2, "max_completion_tokens": 7}),
+        (
+            False,
+            True,
+            {"max_tokens": 8, "max_completion_tokens": None},
+            3,
+            {"max_tokens": 5, "max_completion_tokens": None},
+        ),
+        (True, True, {"max_tokens": 3}, 1, {"max_tokens": 2}),
+        (False, False, {"max_tokens": None}, 1, {"max_tokens": 15}),
+        (True, False, {"max_tokens": None}, 1, {"max_tokens": 15}),
+        (False, False, {"max_tokens": 3}, 1, {"max_tokens": 2}),
+        (True, False, {"max_tokens": 3}, 1, {"max_tokens": 2}),
+    ],
+)
+def test_recompute_text_budget_and_chat_replay(monkeypatch, stream, chat, limits, used, retry_limits):
     state = proxy.ProxyState([("127.0.0.1", 1)], [("127.0.0.1", 2)])
     monkeypatch.setattr(proxy, "proxy_state", state)
     monkeypatch.setattr(
@@ -807,24 +849,30 @@ def test_recompute_text_budget_and_chat_replay(monkeypatch, stream, chat, max_to
     p_requests, d_requests = [], []
     first_message = "system" if stream else [{"type": "text", "text": "system"}]
 
-    def prompt(data):
-        return data["messages"][0]["content"] if chat else data["prompt"]
+    def snapshot(data):
+        prompt = data["messages"] if chat else data["prompt"]
+        return prompt, {key: data[key] for key in ("max_tokens", "max_completion_tokens") if key in data}
 
     async def prefill(client, idx, api, data, parent, **kwargs):
-        p_requests.append((prompt(data), data["max_tokens"]))
+        p_requests.append(snapshot(data))
 
     async def decode(client, api, data, request_id, **kwargs):
-        d_requests.append((prompt(data), data["max_tokens"]))
+        d_requests.append(snapshot(data))
         await proxy.metaserver(_FakeResponse({"request_id": proxy.get_api_request_id(api, request_id)}))
         first = len(d_requests) == 1
 
         def event(text, stop=None):
-            choice = {"index": 0, "stop_reason": stop}
+            choice = {"index": 0, "stop_reason": stop, "finish_reason": "stop" if stop else None}
             if chat:
                 choice["delta" if stream else "message"] = {"content": text}
             else:
                 choice["text"] = text
-            return {"choices": [choice], "usage": {"completion_tokens": 1}}
+            prefix = "chatcmpl" if chat else "cmpl"
+            return {
+                "id": f"{prefix}-{request_id}",
+                "choices": [choice],
+                "usage": {"completion_tokens": used if first else 1},
+            }
 
         if stream:
             yield proxy.encode_response(event("a" if first else "b"), True)
@@ -837,13 +885,12 @@ def test_recompute_text_budget_and_chat_replay(monkeypatch, stream, chat, max_to
     monkeypatch.setattr(proxy, "stream_service_response_with_retry", decode)
 
     async def run():
-        body = {"model": "m", "stream": stream, "max_tokens": max_tokens}
+        body = {"model": "m", "stream": stream, **limits}
         if chat:
             body["messages"] = [
                 {"role": "system", "content": first_message},
                 {"role": "user", "content": "hi"},
             ]
-            body["max_completion_tokens"] = 3
         else:
             body["prompt"] = "hi"
         response = await proxy._handle_completions("/chat/completions" if chat else "/completions", _FakeResponse(body))
@@ -852,19 +899,18 @@ def test_recompute_text_budget_and_chat_replay(monkeypatch, stream, chat, max_to
         if chat:
             assert body["messages"][0]["role"] == "system"
             assert body["messages"][1]["content"] == "hi"
-            assert body["max_completion_tokens"] == 3
+        assert all(body.get(key) == value for key, value in limits.items())
         for backend in state.prefillers + state.decoders:
             await backend.client.aclose()
         return result
 
     result = asyncio.run(run())
-    budget = 16 if max_tokens is None else max_tokens
-    remaining = budget - 1 if stream else budget
     if chat:
-        replayed = "systema" if stream else [{"type": "text", "text": "system"}, {"type": "text", "text": "a"}]
-        assert p_requests == d_requests == [(first_message, max_tokens), (replayed, remaining)]
+        original = [{"role": "system", "content": first_message}, {"role": "user", "content": "hi"}]
+        replayed = [*original, {"role": "assistant", "content": "a"}]
+        assert p_requests == d_requests == [(original, limits), (replayed, retry_limits)]
     else:
-        assert p_requests == d_requests == [("hi", max_tokens), ("hia", remaining)]
+        assert p_requests == d_requests == [("hi", limits), ("hia", retry_limits)]
     if stream:
         assert result.endswith(DONE)
         assert b'"error"' not in result
@@ -893,8 +939,8 @@ def test_recompute_text_budget_and_chat_replay(monkeypatch, stream, chat, max_to
         ({"frequency_penalty": 0, "presence_penalty": 0}, None),
         ({"prompt": [11, 12]}, "recompute_unsupported"),
         ({"prompt": [[11, 12]]}, "recompute_unsupported"),
-        ({"n": 2}, "recompute_unsupported"),
         ({"prompt": ["hi", "bye"]}, "recompute_unsupported"),
+        ({"max_tokens": 1}, "recompute_unsupported"),
     ],
 )
 def test_recompute_guards_before_replay(monkeypatch, stream, options, error_code):
@@ -917,7 +963,12 @@ def test_recompute_guards_before_replay(monkeypatch, stream, options, error_code
             "stop_reason": "recomputed" if first else "stop",
             "finish_reason": "stop",
         }
-        yield proxy.encode_response({"choices": [choice]}, stream)
+        choices = [choice]
+        if len(proxy.get_api_request_ids(api, request_id, data)) > 1:
+            choices.append({"index": 1, "text": "C", "finish_reason": "stop"})
+        yield proxy.encode_response(
+            {"id": f"cmpl-{request_id}", "choices": choices, "usage": {"completion_tokens": 1}}, stream
+        )
         if stream:
             yield DONE
 
@@ -953,7 +1004,7 @@ def test_recompute_guards_before_replay(monkeypatch, stream, options, error_code
     assert all(load == [0, 0] for load in state.scheduler.worker_loads[state.worker_token].values())
 
 
-@pytest.mark.parametrize("failure", ["response", "selection"])
+@pytest.mark.parametrize("failure", ["response", "selection", "registration"])
 def test_setup_failure_releases_decoder_and_request_state(monkeypatch, failure):
     state = proxy.ProxyState([("127.0.0.1", 1)], [("127.0.0.1", 2)])
     monkeypatch.setattr(proxy, "proxy_state", state)
@@ -969,15 +1020,31 @@ def test_setup_failure_releases_decoder_and_request_state(monkeypatch, failure):
         monkeypatch.setattr(proxy, "CompletionStreamingResponse", fail)
     elif failure == "selection":
         monkeypatch.setattr(state, "select_decoder", fail)
+    else:
+        register = state.register_request_batch
+
+        def fail_after_registration(*args):
+            register(*args)
+            fail()
+
+        monkeypatch.setattr(state, "register_request_batch", fail_after_registration)
 
     async def run():
-        with pytest.raises(RuntimeError, match="injected setup failure"):
-            await proxy._handle_completions("/chat/completions", request)
+        if failure == "registration":
+            response = await proxy._handle_completions("/chat/completions", request)
+            result = [chunk async for chunk in response.body_iterator]
+            assert json.loads(result[0][6:])["error"]["code"] == "500"
+            assert result[1:] == [DONE]
+        else:
+            with pytest.raises(RuntimeError, match="injected setup failure"):
+                response = await proxy._handle_completions("/chat/completions", request)
+                # Reservations begin only when Starlette consumes the first frame.
+                await anext(response.body_iterator)
         for backend in state.prefillers + state.decoders:
             await backend.client.aclose()
 
     asyncio.run(run())
-    assert release.call_count == (0 if failure == "selection" else 1)
+    assert release.call_count == int(failure == "registration")
     assert all(load == [0, 0] for load in state.scheduler.worker_loads[state.worker_token].values())
     assert not state.req_data_dict
     assert not state.metaserver_expected_ids
@@ -1000,10 +1067,13 @@ def test_response_releases_decoder_exactly_once(monkeypatch, stream, failure):
     release = Mock(wraps=state.release_decoder)
     monkeypatch.setattr(state, "release_decoder", release)
 
-    async def decode(*args, **kwargs):
+    async def decode(*args, request_id, **kwargs):
         if failure:
             raise RuntimeError("injected backend failure")
-        yield _frame("ok") + DONE
+        choice = {"index": 0, "delta" if stream else "message": {"content": "ok"}, "finish_reason": "stop"}
+        yield proxy.encode_response({"id": f"chatcmpl-{request_id}", "choices": [choice]}, stream)
+        if stream:
+            yield DONE
 
     monkeypatch.setattr(proxy, "stream_service_response_with_retry", decode)
 
@@ -1045,10 +1115,11 @@ def test_stream_send_failure_releases_decoder_and_request_state(monkeypatch, mes
     monkeypatch.setattr(state, "release_decoder", release)
     decode_started = False
 
-    async def decode(*args, **kwargs):
+    async def decode(*args, request_id, **kwargs):
         nonlocal decode_started
         decode_started = True
-        yield _frame("partial")
+        choice = {"index": 0, "text": "partial", "finish_reason": None}
+        yield proxy.encode_response({"id": f"cmpl-{request_id}", "choices": [choice]}, True)
         yield DONE
 
     async def send(message):
@@ -1065,7 +1136,8 @@ def test_stream_send_failure_releases_decoder_and_request_state(monkeypatch, mes
             response = await proxy._handle_completions("/completions", _FakeResponse({"prompt": "hi", "stream": True}))
             with pytest.raises((OSError, ClientDisconnect)):
                 await response({"type": "http", "asgi": {"spec_version": "2.4"}}, receive, send)
-            assert decode_started == (message_type == "http.response.body")
+            # Validate the first frame before committing either headers or body.
+            assert decode_started
             release.assert_called_once()
             assert not state.req_data_dict
             assert not state.metaserver_expected_ids

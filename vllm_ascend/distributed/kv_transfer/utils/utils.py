@@ -26,6 +26,13 @@ QOS_MAX = 7
 QOS_WARNING_THRESHOLD = 4
 
 
+def kv_connector_tree(connector: Any) -> Iterator[Any]:
+    """Include connectors nested in a vLLM MultiConnector."""
+    yield connector
+    for child in getattr(connector, "sub_connectors", ()):
+        yield from kv_connector_tree(child)
+
+
 def truncate_block_hashes_fallback(request: "Request", hash_block_size: int, num_hash_lookahead_tokens: int) -> None:
     """Discard hashes invalidated by P-side truncation on vLLM versions earlier than 0.34."""
     num_valid_hashes = max(0, request.num_tokens - num_hash_lookahead_tokens) // hash_block_size
@@ -337,11 +344,12 @@ def get_transfer_mappings(
     p_block_idxs: list[int] = p_rank_block_mapping[pcp_rank][p_head_group_rank][dcp_rank]
     p_block_ids = req_meta.local_block_ids[block_group_idx]
     d_block_ids = req_meta.remote_block_ids[block_group_idx]
-    for p_block_idx, logic_block_idx in enumerate(p_block_idxs):
+    for logic_block_idx in p_block_idxs:
         if logic_block_idx < transed_idx or logic_block_idx >= to_trans_idx:
             continue
+        # PCP distributes sends across replicas. Only DCP shards the scheduler's block table.
+        p_block_id = p_block_ids[logic_block_idx // p_parallel_info.dcp_size]
         for d_head_group_rank in pd_head_mapping[p_head_group_rank]:
-            p_block_id = p_block_ids[p_block_idx]
             remote_host = d_block_rank_mapping[logic_block_idx][d_head_group_rank]["host"]
             remote_port = d_block_rank_mapping[logic_block_idx][d_head_group_rank]["port"]
             d_block_idx = d_block_rank_mapping[logic_block_idx][d_head_group_rank]["block_idx"]

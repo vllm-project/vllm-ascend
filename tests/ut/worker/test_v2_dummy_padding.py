@@ -6,8 +6,10 @@ import numpy as np
 import pytest
 import torch
 from vllm.config import CUDAGraphMode
+from vllm.distributed.kv_transfer import kv_transfer_state
 from vllm.v1.worker.gpu.dp_utils import dispatch_cg_and_sync_dp
 from vllm.v1.worker.gpu.input_batch import set_dummy_context
+from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 from vllm.v1.worker.utils import get_uniform_decode_token_count
 
@@ -423,3 +425,22 @@ def test_attention_keeps_actual_queries_and_padded_dummy_inputs(
     assert kwargs["max_query_len"] == 2
     assert kwargs["query_start_loc_cpu"].tolist() == [0, 2]
     assert kwargs["seq_lens_np"].tolist() == [2]
+
+
+@pytest.mark.parametrize("initially_disabled", [False, True])
+def test_failed_dummy_preserves_kv_group_for_shutdown(runner, monkeypatch, initially_disabled):
+    runner.kv_connector = ActiveKVConnector.__new__(ActiveKVConnector)
+    runner.kv_connector.kv_connector = Mock()
+    original = None if initially_disabled else runner.kv_connector.kv_connector
+    monkeypatch.setattr(kv_transfer_state, "_KV_CONNECTOR_AGENT", original)
+
+    def fail(*args, **kwargs):
+        runner.kv_connector.set_disabled(True)
+        raise RuntimeError("dummy failed")
+
+    with (
+        patch.object(GPUModelRunner, "_dummy_run", side_effect=fail),
+        pytest.raises(RuntimeError, match="dummy failed"),
+    ):
+        runner._dummy_run(2)
+    assert kv_transfer_state._KV_CONNECTOR_AGENT is original

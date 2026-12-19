@@ -261,6 +261,47 @@ class TestNPUWorkerV2(TestBase):
         mock_kv_shutdown.assert_called_once_with()
         mock_ec_shutdown.assert_called_once_with()
 
+    def test_shutdown_orders_buffer_release_and_retries_without_the_global_group(self):
+        from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiConnector
+
+        def multi(*connectors):
+            group = MultiConnector.__new__(MultiConnector)
+            group._connectors = list(connectors)
+            return group
+
+        for case in ("single", "nested", "stop_ec", "unregister"):
+            with self.subTest(case=case):
+                worker = self._make_worker_for_lifecycle_test()
+                worker.profiler = None
+                events = MagicMock()
+                worker.synchronize_device = events.sync
+                worker.model_runner.shutdown = events.free_model
+                connector = SimpleNamespace(release_registered_buffers=events.unregister)
+                expected = [call.stop_kv(), call.stop_ec(), call.sync(), call.unregister()]
+                if case == "nested":
+                    sibling = SimpleNamespace(release_registered_buffers=events.unregister_sibling)
+                    connector = multi(multi(SimpleNamespace(), connector), sibling)
+                    expected.append(call.unregister_sibling())
+
+                with patch.multiple(
+                    "vllm_ascend.worker.worker",
+                    has_kv_transfer_group=MagicMock(side_effect=[True, False]),
+                    get_kv_transfer_group=MagicMock(return_value=connector),
+                    ensure_kv_transfer_shutdown=events.stop_kv,
+                    ensure_ec_transfer_shutdown=events.stop_ec,
+                ):
+                    if case in ("stop_ec", "unregister"):
+                        # After KV shutdown only the worker still owns the pending release.
+                        failed = getattr(events, case)
+                        failed.side_effect = [RuntimeError(case), None]
+                        with self.assertRaisesRegex(RuntimeError, case):
+                            worker.shutdown()
+                        self.assertEqual(events.mock_calls, expected[:2] if case == "stop_ec" else expected)
+                        events.reset_mock()
+                    worker.shutdown()
+                    self.assertEqual(events.mock_calls, [*expected, call.free_model()])
+                    self.assertIsNone(worker._pending_kv_release)
+
     @patch("vllm_ascend.worker.worker.get_ascend_config")
     @patch("vllm_ascend.worker.worker.enable_sp", return_value=False)
     @patch("vllm_ascend.worker.worker.get_pp_group")

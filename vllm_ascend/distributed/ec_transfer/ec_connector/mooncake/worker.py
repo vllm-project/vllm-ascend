@@ -65,6 +65,7 @@ from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.store_backend imp
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.transfer import (
     AscendMooncakeTransfer,
 )
+from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -148,6 +149,7 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
     """Reuse upstream orchestration with Ascend-specific primitives."""
 
     _shutdown: bool
+    _shutdown_error: str | None = None
 
     def __init__(self, vllm_config: VllmConfig) -> None:
         """Install Ascend pools, transport, and GET executors around upstream control."""
@@ -375,10 +377,23 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
             raise
 
     def close(self) -> None:
-        """Drain GET, P2P, and Store work before closing their dependencies."""
+        """Report incomplete shutdown without replaying partially drained work."""
         if self._shutdown:
             return
+        if self._shutdown_error is not None:
+            raise RuntimeError(self._shutdown_error)
+        self._shutdown_error = "Mooncake EC shutdown is still in progress"
+        try:
+            self._drain_and_close()
+        except BaseException as error:
+            # Keep the failure visible without retaining the caller's traceback.
+            self._shutdown_error = f"Previous Mooncake EC shutdown failed: {error}"
+            raise
         self._shutdown = True
+        self._shutdown_error = None
+
+    def _drain_and_close(self) -> None:
+        """Drain GET, P2P, and Store work before closing their dependencies."""
         dispatcher = getattr(self, "_dispatcher", None)
         if dispatcher is not None:
             self._dispatch_stop.set()
@@ -430,6 +445,10 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
         self._retain_native_owners()
         if async_error is not None:
             raise async_error
+        # The worker unregisters KV buffers as soon as EC shutdown returns.
+        # On a shared Ascend Direct engine that disconnects active EC writers.
+        if not drained and global_te.registered_buffers:
+            raise RuntimeError("Timed out waiting for Mooncake EC writers; retaining shared KV registrations")
 
     def _reserve_push_destination(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Set the control-thread NPU device before reserving receive memory."""

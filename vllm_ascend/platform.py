@@ -2150,23 +2150,24 @@ def _validate_sequence_parallelism(vllm_config: VllmConfig) -> None:
 
 
 def _set_pytorch_npu_alloc_env(vllm_config: VllmConfig) -> None:
-    # Set "PYTORCH_NPU_ALLOC_CONF=expandable_segments:True" by default to optimize NPU memory management.
+    # Default to expandable segments except where the D2RH reader requires fixed mappings.
     # Find more details at https://docs.vllm.ai/projects/ascend/en/latest/faqs.html#how-to-handle-the-out-of-memory-issue
     # NOTE: We should not set this environment variable in RL (sleep mode) scenarios.
     # Find more details about how to configure this environment variable at https://www.hiascend.com/document/detail/zh/Pytorch/720/comref/Envvariables/Envir_012.html
     if vllm_config.model_config and not vllm_config.model_config.enable_sleep_mode:
-        npu_alloc_configs = os.getenv("PYTORCH_NPU_ALLOC_CONF", "expandable_segments:True")
-        # This environment variable may have more than one key-value pairs.
-        # We should append ",expandable_segments:True" to the current configs.
-        # For example: "page_size:1g" + ",expandable_segments:True".
-        # NOTE: `max_split_size_mb` or `garbage_collection_threshold` cannot
-        # be enabled together with `expandable_segments=True`.
+        npu_alloc_configs = os.getenv("PYTORCH_NPU_ALLOC_CONF", "")
+        # Preserve explicit choices and allocator options incompatible with expandable segments.
         if (
             "expandable_segments" not in npu_alloc_configs
             and "max_split_size_mb" not in npu_alloc_configs
             and "garbage_collection_threshold" not in npu_alloc_configs
         ):
-            npu_alloc_configs += ",expandable_segments:True"
+            kv = vllm_config.kv_transfer_config
+            expandable = True
+            if kv is not None and kv.kv_connector == "MooncakeD2RHConnectorV1" and kv.kv_role == "kv_consumer":
+                expandable = get_current_hardware_profile().d2rh_expandable_segments
+            option = f"expandable_segments:{expandable}"
+            npu_alloc_configs = f"{npu_alloc_configs},{option}" if npu_alloc_configs else option
         os.environ["PYTORCH_NPU_ALLOC_CONF"] = npu_alloc_configs
         logger.info("Set PYTORCH_NPU_ALLOC_CONF=%s", npu_alloc_configs)
 
