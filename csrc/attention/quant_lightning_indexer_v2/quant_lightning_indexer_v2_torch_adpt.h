@@ -24,6 +24,7 @@ inline at::Tensor valid_tensor(const c10::optional<at::Tensor>& value, const at:
 }
 constexpr int64_t QLI_V2_METADATA_SIZE = 1024;
 constexpr int64_t QLI_LOCAL_CANDIDATES_MODE = 2;
+constexpr int64_t QLI_ORDERED_MODE = 4;
 
 // This entry keeps the legacy public QLI ABI intact. The private native mode
 // interprets output_idx_offset as a per-query local visible PREFIX length.
@@ -233,7 +234,15 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> QuantLightningIndexer
     char *queryLayoutPtr = const_cast<char *>(queryLayoutStr.c_str());
     char *keyLayoutPtr = const_cast<char *>(keyLayoutStr.c_str());
 
-    TORCH_CHECK(candidateMode >= 1 && candidateMode <= 3, "Invalid candidate_mode");
+    TORCH_CHECK(candidateMode >= 1 && candidateMode <= QLI_ORDERED_MODE, "Invalid candidate_mode");
+    if (candidateMode == QLI_ORDERED_MODE) {
+        TORCH_CHECK(topk == 2048 && quantMode == 1 && returnValue == 0 && maskMode == 3 && cmpRatio == 1 &&
+                        queryLayoutStr == "TND" && keyLayoutStr == "PA_BBND" && !enableDcp &&
+                        !candidateTopkIndexIn && !candidateBlockLength && !outputIdxOffset &&
+                        cuSeqlensQ && sequsedK && blockTable && metadata &&
+                        query.scalar_type() == at::kFloat8_e4m3fn && key.scalar_type() == query.scalar_type(),
+                    "Ordered QLI requires causal TND/PA_BBND FP8, K=2048, V2 metadata and no DCP or candidates");
+    }
     TORCH_CHECK(candidateMode != 2 || candidateTopkIndexIn.has_value(), "Consumer requires candidate blocks");
     if (query.device().is_meta()) {
         return {sparseIndicesOut, sparseValuesOut, candidateTopkIndexOut, candidateBlockLengthOut};

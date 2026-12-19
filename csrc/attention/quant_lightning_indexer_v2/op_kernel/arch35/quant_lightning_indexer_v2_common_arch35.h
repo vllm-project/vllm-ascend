@@ -166,6 +166,7 @@ struct ConstInfo {
     bool isAccumSeqS2 = false;        // 是否累加模式
     bool isLDOpen = false;
     bool returnValue = false;
+    bool ordered = false;
     // Private local-candidate mode: outputIdxOffset carries local visible
     // prefix lengths, never an index offset. Keep this separate from bool.
     bool useLocalVisibleLengths = false;
@@ -199,6 +200,7 @@ struct LdSplitCoreInfo {
     uint32_t workspaceNum = 0U; // 当前AIV核上规约任务的S2切分数量
     uint32_t mStart = 0U;
     uint32_t mNum = 0U;
+    int64_t firstVisible = 0; // Causal length for the first LD output row in ordered mode.
     uint64_t indiceOutCoreOffset = 0U; // 最终输出索引搬出Topk的初始偏移地址
 };
 

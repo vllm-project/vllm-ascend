@@ -105,8 +105,9 @@ public:
         return bufferSize1 + bufferSize2 - reuseBufferSize;
     }
 
-    __aicore__ inline void Init(uint32_t topK, uint32_t trunkLen)
+    __aicore__ inline void Init(uint32_t topK, uint32_t trunkLen, bool ordered)
     {
+        this->ordered = ordered;
         this->topK = topK;
         this->trunkLen = trunkLen;
     }
@@ -129,14 +130,34 @@ public:
                                 LocalTensor<uint16_t> &hisValueLocal, uint32_t s2SeqLen, uint32_t loopIdx,
                                 uint32_t s2LoopNum, bool isNeedLD, bool returnValueFlag, uint32_t outputIdxOffset)
     {
+        if (ordered && !isNeedLD && loopIdx + 1 == s2LoopNum) {
+            // Only final output positions are tagged. Preserve raw historical
+            // positions while selecting across multiple chunks.
+            topkb16gather::LiTopKVF<false, true>(tmpIndexLocal, hisValueLocal, mrgValueLocal, histogramsLocal,
+                                                 idxHighLocal, idxLowLocal, nkValueLocal, topK, s2SeqLen, true);
+            PipeBarrier<PIPE_V>();
+            if (loopIdx == 0) {
+                topkb16gather::PublishTaggedIndices<topkb16gather::IndexSource::DIRECT>(
+                    indicesOutLocal, tmpIndexLocal, hisIndexLocal[1], 0, topK);
+            } else {
+                const uint32_t bank = (loopIdx + 1) % 2;
+                topkb16gather::PublishTaggedIndices<topkb16gather::IndexSource::HISTORY>(
+                    hisIndexLocal[bank], tmpIndexLocal, hisIndexLocal[loopIdx % 2], loopIdx * trunkLen - topK, topK);
+                if (bank == 1) {
+                    PipeBarrier<PIPE_V>();
+                    AscendC::DataCopy(indicesOutLocal, hisIndexLocal[bank], topK);
+                }
+            }
+            return;
+        }
         // true: 开启返回hisValueLocal
         if (s2LoopNum == 1) {
             if (isNeedLD || returnValueFlag) {
                 topkb16gather::LiTopKVF<true>(tmpIndexLocal, hisValueLocal, mrgValueLocal, histogramsLocal,
-                                              idxHighLocal, idxLowLocal, nkValueLocal, topK, s2SeqLen);
+                                              idxHighLocal, idxLowLocal, nkValueLocal, topK, s2SeqLen, ordered);
             } else {
                 topkb16gather::LiTopKVF<false>(tmpIndexLocal, hisValueLocal, mrgValueLocal, histogramsLocal,
-                                               idxHighLocal, idxLowLocal, nkValueLocal, topK, s2SeqLen);
+                                               idxHighLocal, idxLowLocal, nkValueLocal, topK, s2SeqLen, ordered);
             }
             PipeBarrier<PIPE_V>();
             Cast(indicesOutLocal, tmpIndexLocal, RoundMode::CAST_NONE, topK);
@@ -147,12 +168,12 @@ public:
         }
         if (loopIdx == 0 && !isNeedLD) {
             topkb16gather::LiTopKVF<true>(tmpIndexLocal, hisValueLocal, mrgValueLocal, histogramsLocal, idxHighLocal,
-                                          idxLowLocal, nkValueLocal, topK, s2SeqLen);
+                                          idxLowLocal, nkValueLocal, topK, s2SeqLen, ordered);
             PipeBarrier<PIPE_V>();
             Cast(hisIndexLocal[(loopIdx + 1) % 2], tmpIndexLocal, RoundMode::CAST_NONE, topK);
         } else if (loopIdx != 0 && !isNeedLD) {
             topkb16gather::LiTopKVF<true>(tmpIndexLocal, hisValueLocal, mrgValueLocal, histogramsLocal, idxHighLocal,
-                                          idxLowLocal, nkValueLocal, topK, s2SeqLen);
+                                          idxLowLocal, nkValueLocal, topK, s2SeqLen, ordered);
             PipeBarrier<PIPE_V>();
             uint32_t curProcess = topK < trunkLen ? loopIdx * trunkLen - QLIV2Common::Align(topK, (uint32_t)256) :
                                                     (loopIdx - 1) * trunkLen;
@@ -169,7 +190,7 @@ public:
 
         if (loopIdx == 0 && isNeedLD) {
             topkb16gather::LiTopKVF<true>(tmpIndexLocal, hisValueLocal, mrgValueLocal, histogramsLocal, idxHighLocal,
-                                          idxLowLocal, nkValueLocal, topK, s2SeqLen);
+                                          idxLowLocal, nkValueLocal, topK, s2SeqLen, ordered);
             PipeBarrier<PIPE_V>();
             Cast(hisIndexLocal[(loopIdx + 1) % 2], tmpIndexLocal, RoundMode::CAST_NONE, topK);
             PipeBarrier<PIPE_V>();
@@ -177,7 +198,7 @@ public:
                               QLIV2Common::Align(topK, (uint32_t)256));
         } else if (loopIdx != 0 && isNeedLD) {
             topkb16gather::LiTopKVF<true>(tmpIndexLocal, hisValueLocal, mrgValueLocal, histogramsLocal, idxHighLocal,
-                                          idxLowLocal, nkValueLocal, topK, s2SeqLen);
+                                          idxLowLocal, nkValueLocal, topK, s2SeqLen, ordered);
             PipeBarrier<PIPE_V>();
             uint32_t curProcess = topK < trunkLen ? loopIdx * trunkLen - QLIV2Common::Align(topK, (uint32_t)256) :
                                                     (loopIdx - 1) * trunkLen;
@@ -195,8 +216,16 @@ public:
                                   LocalTensor<uint32_t> &indicesOutLocal, LocalTensor<uint16_t> &hisValueLocal,
                                   uint32_t s2SeqLen, uint32_t loopIdx, uint32_t s2LoopNum)
     {
+        if (ordered && loopIdx + 1 == s2LoopNum) {
+            topkb16gather::LiTopKVF<false, true>(tmpIndexLocal, hisValueLocal, mrgValueLocal, histogramsLocal,
+                                                 idxHighLocal, idxLowLocal, nkValueLocal, topK, s2SeqLen, true);
+            PipeBarrier<PIPE_V>();
+            topkb16gather::PublishTaggedIndices<topkb16gather::IndexSource::LD>(
+                indicesOutLocal, tmpIndexLocal, indexLocal, 0, topK);
+            return;
+        }
         topkb16gather::LiTopKVF<true>(tmpIndexLocal, hisValueLocal, mrgValueLocal, histogramsLocal, idxHighLocal,
-                                      idxLowLocal, nkValueLocal, topK, s2SeqLen);
+                                      idxLowLocal, nkValueLocal, topK, s2SeqLen, ordered);
         PipeBarrier<PIPE_V>();
         topkb16gather::LiTopKLDGatherVF(indicesOutLocal, tmpIndexLocal, indexLocal, topK);
     }
@@ -208,6 +237,7 @@ private:
     LocalTensor<uint32_t> idxLowLocal;      // 输入数据低8位Buf 256 * 4B
     LocalTensor<uint32_t> nkValueLocal;     // next_k 暂存Buf 64 * 4B
     LocalTensor<uint16_t> tmpIndexLocal;    // 每trunkLen + topK的临时index
+    bool ordered = false;
     uint32_t topK = 512;
     uint32_t trunkLen = 16384;
 };

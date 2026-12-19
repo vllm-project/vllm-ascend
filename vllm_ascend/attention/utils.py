@@ -474,6 +474,9 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
 
     # Target verification and the initial draft pass both use index zero.
     draft_index: int = 0
+    # Shared across indexer groups within one metadata build only.
+    ordered_qli_schedules: dict[object, Any] | None = None
+    mtp_reuses_topk: bool = False
 
     # TODO(vllm-project/vllm#65643): Remove this read-only property when
     # CommonAttentionMetadata adds the writable pcp_partitioned field.
@@ -503,6 +506,7 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
             pcp_context=self.pcp_context,
             pcp_cache_group_idx=self.pcp_cache_group_idx,
             draft_index=self.draft_index,
+            mtp_reuses_topk=self.mtp_reuses_topk,
             decode_token_per_req=self.decode_token_per_req,
             # NOTE: keep all tokens for block_table_tensor and slot_mapping otherwise
             # there will be error about shape mismatch during reshape and cache.

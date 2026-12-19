@@ -230,6 +230,8 @@ __aicore__ inline void QLIV2Preload<QLIV2T>::InitTilingData(const QLIV2TilingDat
     constInfo.mBaseSize = constInfo.s1BaseSize * constInfo.gSize;
     constInfo.s2BaseSize = S2_BASE_SIZE;
     constInfo.returnValue = tilingData->returnValue != 0;
+    constexpr uint32_t orderedMode = 4U;
+    constInfo.ordered = tilingData->candidateMode == orderedMode;
     constInfo.useLocalVisibleLengths = tilingData->returnValue == 2;
     constInfo.dcpEnable = (tilingData->dcpEnable != 0U);
     constInfo.cpWorld = tilingData->cpWorld;
@@ -504,6 +506,14 @@ __aicore__ inline void QLIV2Preload<QLIV2T>::SplitCoreByAICPU(uint32_t cubeCoreI
             actualSeqQPrefixSum = cuSeqlensQGm.GetValue(ldInfo.bIdx);
         } else { // BSND
             actualSeqQPrefixSum = (ldInfo.bIdx <= 0) ? 0 : static_cast<uint64_t>(ldInfo.bIdx) * constInfo.qSeqSize;
+        }
+        if (constInfo.ordered) {
+            // A short request in a ragged batch can still be split by AICPU.
+            // Its per-shard -1 padding must not leak into the valid prefix.
+            uint32_t qLen, kLen, originalKLen;
+            GetS1S2ActualSeqLen(ldInfo.bIdx, qLen, kLen, originalKLen);
+            ldInfo.firstVisible = static_cast<int64_t>(originalKLen) - qLen +
+                                  ldInfo.mIdx * constInfo.s1BaseSize + ldInfo.mStart + 1;
         }
         ldInfo.indiceOutCoreOffset = actualSeqQPrefixSum * constInfo.kHeadNum * constInfo.sparseCount +
                                      static_cast<uint64_t>(ldInfo.n2Idx) * constInfo.sparseCount +

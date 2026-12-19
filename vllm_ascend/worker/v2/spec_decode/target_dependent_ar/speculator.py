@@ -629,6 +629,10 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         offload_kwargs = self._sparse_kv_offload_metadata.build_kwargs(
             self.input_batch, self.model_state, num_reqs, batch_desc, query_start_loc_np, step
         )
+        # Match the drafter's actual skip_topk decision, including capture.
+        # A draft with no compacted index cache still needs a fresh schedule.
+        if step > 0 and getattr(self, "share_mtp_topk_indices", False):
+            offload_kwargs = {**(offload_kwargs or {}), "mtp_reuses_topk": True}
         with build_attn_metadata_factory(
             self.input_buffers.positions,
             batch_desc.num_tokens,

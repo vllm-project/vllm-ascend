@@ -4,6 +4,7 @@
 
 import math
 from dataclasses import dataclass
+from functools import partial
 from typing import cast
 
 import torch
@@ -34,6 +35,8 @@ from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.hisparse import cache_ops
 from vllm_ascend.hisparse.binding import PA_BLOCK_ALIGNMENT
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, c8_storage_view
+from vllm_ascend.hisparse.ordered_plan import supports_ordered_plan
+from vllm_ascend.hisparse.ordered_qli import ordered_bf16, ordered_fp8, supports_ordered_bf16, supports_ordered_fp8
 from vllm_ascend.hisparse.pcp import hisparse_write_target, prepare_pcp_query_metadata, prepare_pcp_query_states
 from vllm_ascend.ops.triton.hisparse import _TRITON_SCATTER_MIN_REPRESENTATIVES, scatter_min_representatives
 from vllm_ascend.utils import vllm_version_is
@@ -252,6 +255,26 @@ class AscendHiSparseImpl(AscendSFAImpl):
             raise RuntimeError("Ascend HiSparse was initialized without a HiSparse index group")
         self.hisparse_cache = self.index_group.cache(self.index_group_index)
         self.topk = self.index_group.logical_topk_indices.shape[-1]
+        self._ordered_topk_selector = None
+        runtime = self.hisparse_cache.runtime
+        if self.has_indexer and not self.skip_topk and supports_ordered_plan(runtime, self.vllm_config, self.topk):
+            if supports_ordered_bf16(self.indexer):
+                self._ordered_topk_selector = partial(ordered_bf16, width=runtime.max_union_rows // self.topk)
+            elif supports_ordered_fp8(self.indexer):
+                self._ordered_topk_selector = ordered_fp8
+            if self._ordered_topk_selector is not None:
+                # Bind before workspace profiling. Followers reuse the physical
+                # mapping and descriptors managed by the group's leader.
+                runtime.index_group._uses_ordered_topk = True
+                self.indexer.impl.k_cache._uses_ordered_topk = True
+                if self._is_mtp_layer:
+                    self.use_index_cache = True
+                logger.info_once(
+                    "[HiSparse] Ordered %s and fused HisparseOrderedResolve for %s.",
+                    "FP8 QLI" if self._ordered_topk_selector is ordered_fp8 else "BF16 S2",
+                    "draft" if self._is_mtp_layer else "target",
+                    scope="process",
+                )
         if self.topk % 128:
             raise ValueError("Ascend HiSparse SFA requires top-k to be divisible by 128")
         max_rows = max(
@@ -259,6 +282,11 @@ class AscendHiSparseImpl(AscendSFAImpl):
             self.vllm_config.compilation_config.max_cudagraph_capture_size or 0,
         )
         self._kv_staging_capacity = (max_rows + 127) // 128 * 128
+
+    def _prepare_indexer_metadata(self, indexer_metadata, attn_metadata) -> None:
+        # Mixed batches use native selection and residency together.
+        decode_only = attn_metadata.num_decode_tokens and not attn_metadata.num_prefills
+        indexer_metadata.topk_selector = self._ordered_topk_selector if decode_only else None
 
     def _fused_preprocess_type(self):
         # Reuse SFA's supported quantization/weight preparation. The HiSparse
@@ -759,6 +787,10 @@ class AscendHiSparseImpl(AscendSFAImpl):
                 resolve_residency = cache.resolve_residency
                 host_block_table = cache.host_block_table
             assert host_block_table is not None
+            if self._ordered_topk_selector is not None:
+                cache.runtime.cache_ops.ordered_inputs = (
+                    None if metadata.num_prefills else (metadata.query_start_loc, metadata.seq_lens, cache.slot_mapping)
+                )
             # Keep mixed prefill/decode batches on the NPU residency resolver.
             # The generic index-group resident shortcut uses the CUDA sparse
             # index converter when a batch also contains prefill tokens.

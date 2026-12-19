@@ -222,6 +222,8 @@ elif [[ "$SOC_VERSION" =~ ^ascend950 ]]; then
         "attn_res_fwd"
         "attn_res_fwd_with_expert_add"
         "chunk_fwd_o_vllm"
+        "hisparse_ordered_resolve"
+        "lightning_indexer_bf_ordered_s2"
         "hisparse_resolve_residency"
     )
 
