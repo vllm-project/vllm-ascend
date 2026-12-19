@@ -8,10 +8,10 @@ entries:
       draft layout or FA3 extension is incompatible.
   - category: performance
     text: >-
-      Qwen3.5 DFlash decode with Mooncake V2 and RecoverSSM can now overlap
-      the target state commit with draft generation on eligible batches.
-      Compatible six-token GDN verification on A3 prepares independent
-      inputs before the recurrent update.
+      Qwen3.5 DFlash reuses verified host lengths across padded decode
+      graphs. On A3, compatible six-position RecoverSSM batches can use
+      fused Ascend C verification and grouped state commit before drafting.
+      Rebuild the native extension to enable these operators.
   - category: performance
     text: >-
       Qwen3.5-397B on A3 can prepare INT8 QFA inputs and write the KV cache

@@ -6,6 +6,8 @@ import torch
 from vllm.triton_utils import tl, triton
 
 from vllm_ascend.device.device_config import is_950
+from vllm_ascend.ops.gdn_recoverssm_ascendc import supports_ascendc_cache
+from vllm_ascend.ops.triton.gdn.gdn_recoverssm_window import supports_window6, verify_window6
 
 DRAFT_VERIFY_WINDOW = 6
 RECOVERSSM_VALUE_TILE = 64
@@ -323,6 +325,61 @@ def gdn_recoverssm_verify(
         # Larger A5 tiles reduce repeated K-side loads when the remaining grid
         # still has enough programs to keep the device occupied.
         is_a5 = is_950()
+        # Use the A3 native operator only for the six-position packed layout.
+        # Other shapes and installations without the extension keep the default path.
+        if (
+            spec_query_len == 6
+            and (hk, hv, dk, dv) == (8, 32, 128, 128)
+            and 1 <= rows <= 64
+            and supports_ascendc_cache(checkpoint_state, replay_cache)
+            and use_qk_l2norm_in_kernel
+            and softplus_beta == 1.0
+            and softplus_threshold == 20.0
+            and scale == 128**-0.5
+            and q.dtype == k.dtype == v.dtype == out.dtype == torch.bfloat16
+            and q.stride(1) == k.stride(1) == v.stride(1) == 6144
+            and query_start_loc.dtype == state_indices.dtype == torch.int32
+            and query_start_loc.stride(0) == A_log.stride(0) == dt_bias.stride(0) == 1
+            and state_indices.stride(0) < 2**25
+            and a.dtype == b.dtype == torch.bfloat16
+            and all(x.dtype in (torch.float32, torch.bfloat16) for x in (A_log, dt_bias))
+            and all(32 <= x.stride(0) <= 65536 and x.stride(0) % 16 == 0 for x in (a, b))
+            and 4096 <= out.stride(1) <= 65536
+            and out.stride(1) % 16 == 0
+            and hasattr(torch.ops._C_ascend, "gdn_recoverssm_verify6")
+        ):
+            torch.ops._C_ascend.gdn_recoverssm_verify6(
+                q, k, v, a, b, A_log, dt_bias, checkpoint_state, state_indices, query_start_loc, out, replay_cache
+            )
+            return out
+
+        if (
+            (hk, hv, dk, dv, spec_query_len) == (8, 32, 128, 128, 6)
+            and supports_window6(rows)
+            and use_qk_l2norm_in_kernel
+            and softplus_beta == 1.0
+            and softplus_threshold == 20.0
+            and q.dtype == k.dtype == v.dtype == out.dtype == torch.bfloat16
+            and checkpoint_state.dtype == torch.float32
+            and checkpoint_state.stride()[2:] == (128, 1)
+            and replay_cache.stride(-1) == 1
+            and query_start_loc.stride(0) == A_log.stride(0) == dt_bias.stride(0) == 1
+        ):
+            return verify_window6(
+                A_log,
+                a,
+                b,
+                dt_bias,
+                q,
+                k,
+                v,
+                checkpoint_state,
+                replay_cache,
+                query_start_loc,
+                state_indices,
+                scale,
+                out,
+            )
         if is_a5 and block_v < RECOVERSSM_VALUE_TILE_LARGE and rows * hv >= RECOVERSSM_LARGE_TILE_MIN_PROGRAMS:
             block_v = min(triton.next_power_of_2(dv), RECOVERSSM_VALUE_TILE_LARGE)
         grid = (triton.cdiv(dv, block_v), hv, rows)

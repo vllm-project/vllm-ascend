@@ -103,3 +103,16 @@ def test_verifier_snapshot_is_local_to_current_batch():
     assert mismatch._verified_snapshot is False
     common.seq_lens[0] = 21
     assert read(mismatch, common, common.seq_lens) == [21]
+
+
+@pytest.mark.parametrize("rows, graph_rows", [(32, 32), (32, 33), (34, 36), (35, 36), (1, 64), (63, 64)])
+def test_verified_snapshot_avoids_device_readback(rows, graph_rows):
+    values = torch.arange(1, graph_rows + 1, dtype=torch.int32)
+    values[rows:] = 0
+    device = Mock()
+    device.__len__ = Mock(return_value=graph_rows)
+    device.tolist.side_effect = AssertionError("unexpected sequence length readback")
+    common = NS(has_exact_decode_lengths=True, seq_lens=device, seq_lens_cpu=values)
+    result = AscendAttentionMetadataBuilder._host_lengths(NS(_verified_snapshot=True), common, device)
+    assert result == values.tolist()
+    device.tolist.assert_not_called()

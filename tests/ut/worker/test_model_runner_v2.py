@@ -2117,10 +2117,34 @@ def _run_prepare_inputs(
     ):
         prepared = runner.prepare_inputs(scheduler_output, batch_req_state, batch_desc, 0)
         batch.is_padding = make_batch.call_args.kwargs["is_padding"]
+        batch.has_exact_decode_lengths = make_batch.call_args.kwargs["has_exact_decode_lengths"]
+        batch.num_reqs_after_padding = make_batch.call_args.kwargs["num_reqs_after_padding"]
         assert make_batch.call_args.kwargs["decode_graph_eligible"] == batch_req_state.decode_graph_eligible
         assert make_batch.call_args.kwargs["prefill_runs_as_decode_np"] is batch_req_state.prefill_runs_as_decode_np
         assert make_batch.call_args.kwargs["max_seq_len_np"] is batch_req_state.max_seq_len_np
         return prepared, batch
+
+
+@pytest.mark.parametrize("rows", [2, 3, 4])
+@pytest.mark.parametrize("exact,dcp", [(True, 1), (False, 1), (True, 2)])
+def test_dflash_cached_lengths_survive_full_graph_padding(rows, exact, dcp):
+    runner, scheduler, requests, desc = _prepare_inputs_runner(draft=True, full_cg=True, speculator=True)
+    runner.parallel_config = SimpleNamespace(pipeline_parallel_size=1, decode_context_parallel_size=dcp)
+    runner.speculative_config = SimpleNamespace(method="dflash", enable_adaptive_verification=False)
+    runner._can_skip_spec_cpu_length_sync = Mock(return_value=False)
+    runner.decode_query_len = 2
+    runner.input_buffers.seq_lens_np.fill(99)
+    requests.has_prefill = False
+    requests.is_prefilling_np[:] = False
+    requests.decode_graph_eligible = True
+    scheduler.scheduled_spec_decode_tokens = {"r0": [9], "r1": [8]}
+    scheduler.scheduled_cached_reqs.req_ids = ["r1", "r0"] if exact else ["r0"]
+    desc.num_tokens, desc.num_reqs, desc.uniform_token_count = rows * 2, rows, 2
+    _, batch = _run_prepare_inputs(runner, scheduler, requests, desc)
+    assert batch.num_reqs_after_padding == rows
+    assert batch.has_exact_decode_lengths == (exact and dcp == 1)
+    if exact:
+        np.testing.assert_array_equal(runner.input_buffers.seq_lens_np[:rows], [5, 6] + [0] * (rows - 2))
 
 
 def test_prepare_inputs_common_path():

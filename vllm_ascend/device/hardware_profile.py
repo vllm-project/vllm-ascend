@@ -224,6 +224,8 @@ class HardwareCapability(Enum):
     GLM_DSA_PACKED_INT8_QSFA = auto()
     # Enable the AttnRes expert-add path for DP-local rows with fine-grained shared TP.
     ATTN_RES_EXPERT_ADD_WITH_FINE_GRAINED_TP = auto()
+    # Six-token FP32 matrix projection and split checkpoint recovery in paged GDN.
+    GDN_RECOVERSSM_WINDOW6 = auto()
 
 
 class WeightFormat(Enum):
@@ -426,6 +428,7 @@ _STANDARD_CAPABILITIES = frozenset(
     }
 )
 _A3_CAPABILITIES = _STANDARD_CAPABILITIES | {
+    HardwareCapability.GDN_RECOVERSSM_WINDOW6,
     HardwareCapability.GMM1_SITU_QUANT_MSD,
     HardwareCapability.ENGRAM_LOCAL_HOST_VMM,
     HardwareCapability.KDA_INT8_QUANT_OVERLAP,

@@ -297,31 +297,6 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         super().__init__(vllm_config, device)
         self._lmhead_tp_validate_draft_sampling()
-        self.target_commit_stream = None
-        self.target_commit_inputs = None
-        transfer = getattr(vllm_config, "kv_transfer_config", None)
-        if transfer is None or transfer.kv_role != "kv_consumer" or transfer.kv_connector != "MooncakeConnectorV2":
-            return
-        parallel = vllm_config.parallel_config
-        if (
-            self.speculative_config.method == "dflash"
-            and vllm_config.cache_config.use_replayssm
-            and vllm_config.cache_config.mamba_cache_mode == "align"
-            and vllm_config.model_config.hf_config.model_type == "qwen3_5_moe"
-            # Commit updates only the local target shard. sample_tokens
-            # checks for a full local decode batch and joins even on a skipped proposal.
-            and parallel.pipeline_parallel_size == 1
-            and parallel.prefill_context_parallel_size == parallel.decode_context_parallel_size == 1
-            and parallel.tensor_parallel_size == self.speculative_config.draft_tensor_parallel_size
-            and not self.speculative_config.enable_adaptive_verification
-        ):
-            self.target_commit_stream = torch.npu.Stream()
-
-    def finish_target_commit(self) -> None:
-        # Join on device before connector finalization or reuse of target state.
-        if getattr(self, "target_commit_inputs", None) is not None:
-            torch.npu.current_stream().wait_stream(self.target_commit_stream)
-            self.target_commit_inputs = None
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
         if self.speculative_config.enforce_eager:
@@ -444,7 +419,7 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
         if dummy_run and sync_state is not None:
             num_draft_reqs = min(num_draft_reqs, sync_state.num_reqs)
         with draft_metadata_request_count(self, num_draft_reqs), build_attn_metadata_wrapper():
-            draft_tokens = super().propose(
+            return super().propose(
                 input_batch,
                 attn_metadata,
                 slot_mappings,
@@ -463,5 +438,3 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
                 is_profile=is_profile,
                 num_speculative_tokens=num_speculative_tokens,
             )
-        self.finish_target_commit()
-        return draft_tokens

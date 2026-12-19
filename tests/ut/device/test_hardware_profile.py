@@ -79,6 +79,7 @@ _EXPECTED_CAPABILITIES = {
         HardwareCapability.NATIVE_INT8_SPARSE,
         HardwareCapability.MINIMAX_M3_GBSA_METADATA_REUSE,
         HardwareCapability.RMS_NORM_DYNAMIC_QUANT,
+        HardwareCapability.GDN_RECOVERSSM_WINDOW6,
         HardwareCapability.CANN_MEGAMOE,
         HardwareCapability.CANN_MEGAMOE_SHARED_EXPERT_FUSION,
         HardwareCapability.ATTN_RES_EXPERT_ADD,

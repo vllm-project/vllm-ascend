@@ -17,7 +17,7 @@ from vllm_ascend.attention.gdn_recoverssm_metadata import (
 )
 from vllm_ascend.core.kv_cache_config_builder import _regroup_dflash_pages
 from vllm_ascend.worker.v2.attn_utils import _resize_dflash_blocks, build_attn_metadata
-from vllm_ascend.worker.v2.spec_decode.dflash.speculator import AscendDFlashSpeculator, DFlashSpeculator
+from vllm_ascend.worker.v2.model_runner import early_num_computed_tokens_copy
 
 
 @pytest.mark.parametrize("heads", [1, 2, 4])
@@ -74,45 +74,15 @@ def test_recover_follower_keeps_local_pages():
     torch.testing.assert_close(writes[0][0], local.expand_as(dest))
 
 
-@pytest.mark.parametrize(("tp", "dp"), [(8, 1), (4, 2), (2, 4)])
-@pytest.mark.parametrize("blocked", [None, "producer", "pp", "pcp", "dcp", "different_tp", "adaptive", "off"])
-def test_commit_stream_is_rank_local(monkeypatch, tp, dp, blocked):
-    config = NS(
-        kv_transfer_config=NS(
-            kv_role="kv_producer" if blocked == "producer" else "kv_consumer",
-            kv_connector="MooncakeConnectorV2",
-        ),
-        model_config=NS(hf_config=NS(model_type="qwen3_5_moe")),
-        cache_config=NS(use_replayssm=blocked != "off", mamba_cache_mode="align"),
-        parallel_config=NS(
-            data_parallel_size=dp,
-            tensor_parallel_size=tp,
-            pipeline_parallel_size=2 if blocked == "pp" else 1,
-            prefill_context_parallel_size=2 if blocked == "pcp" else 1,
-            decode_context_parallel_size=2 if blocked == "dcp" else 1,
-        ),
-    )
-    draft = object.__new__(AscendDFlashSpeculator)
-    draft.speculative_config = NS(
-        method="dflash",
-        draft_tensor_parallel_size=1 if blocked == "different_tp" else tp,
-        enable_adaptive_verification=blocked == "adaptive",
-    )
-    monkeypatch.setattr(DFlashSpeculator, "__init__", lambda *args: None)
-    monkeypatch.setattr(AscendDFlashSpeculator, "_lmhead_tp_validate_draft_sampling", lambda self: None)
-    monkeypatch.setattr(torch.npu, "Stream", Mock())
-    draft.__init__(config, torch.device("cpu"))
-    assert (draft.target_commit_stream is not None) == (blocked is None)
-
-
-def test_commit_joins_once_before_state_reuse(monkeypatch):
-    stream = Mock()
-    monkeypatch.setattr(torch.npu, "current_stream", lambda: stream)
-    draft = NS(target_commit_inputs=object(), target_commit_stream=object())
-    AscendDFlashSpeculator.finish_target_commit(draft)
-    AscendDFlashSpeculator.finish_target_commit(draft)
-    stream.wait_stream.assert_called_once_with(draft.target_commit_stream)
-    assert draft.target_commit_inputs is None
+def test_target_commit_stays_on_current_stream(monkeypatch):
+    events = []
+    state = NS(postprocess_state=lambda: events.append("commit"))
+    runner = NS(speculator=object(), model_state=state, _copy_num_computed_tokens_to_cpu=lambda: events.append("copy"))
+    monkeypatch.setattr(torch.npu, "stream", Mock(side_effect=AssertionError("unexpected stream switch")))
+    with early_num_computed_tokens_copy(runner):
+        state.postprocess_state()
+        events.append("draft")
+    assert events == ["copy", "commit", "draft"]
 
 
 @pytest.mark.parametrize("capture", [False, True])

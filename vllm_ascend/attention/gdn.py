@@ -63,6 +63,7 @@ from vllm_ascend.ops.triton.fla.fused_qkvzba_split_reshape import fused_qkvzba_s
 from vllm_ascend.ops.triton.fla.packed_gdn_prepare import packed_gdn_prepare
 from vllm_ascend.ops.triton.fla.utils import clear_ssm_states
 from vllm_ascend.ops.triton.gdn.gdn_recoverssm_verify import gdn_recoverssm_verify
+from vllm_ascend.ops.triton.gdn.gdn_recoverssm_window import supports_window6
 from vllm_ascend.ops.triton.mamba.causal_conv1d import causal_conv1d_update_varlen, extract_last_width
 from vllm_ascend.ops.triton.mamba.state_index import gather_ssm_states, scatter_ssm_states_
 from vllm_ascend.utils import npu_stream_switch
@@ -347,9 +348,9 @@ def _rearrange_decode_qkv(
     *,
     allow_strided: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Split decode QKV, preserving views for the native fused recurrent API.
+    """Split decode QKV, preserving views for recurrent and strided RecoverSSM kernels.
 
-    Packed rows may have padding and a storage offset. The native API accepts
+    Packed rows may have padding and a storage offset. Both paths accept
     those views when each head is contiguous and the DMA row gap fits uint32.
     Other backends and unsupported layouts retain the contiguous contract.
     """
@@ -724,8 +725,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         b = b[:num_actual_tokens]
         a = a[:num_actual_tokens]
 
-        # Select the recurrent backend before splitting QKV so only the native
-        # fused API receives strided views; fallback inputs remain contiguous.
+        # Select the backend before splitting QKV. Keep contiguous fallback inputs.
         use_recoverssm = has_spec_decode and getattr(self, "use_gdn_recoverssm", False)
         use_upstream_recurrent = has_spec_decode and attn_metadata.spec_decode_metadata.use_upstream_recurrent
         recurrent_dt_bias = getattr(self, "_recurrent_dt_bias_fp32", self.dt_bias)
@@ -920,13 +920,23 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             mixed_qkv_non_spec = None
 
         if mixed_qkv_spec is not None:
+            # Pass the physical token stride to Verify and avoid three contiguous copies.
+            # No change to the recurrent path or the non-speculative inputs.
+            strided_verify = (
+                use_recoverssm
+                and self.num_spec == 5
+                and self.key_dim // self.tp_size == 1024
+                and self.value_dim // self.tp_size == 4096
+                and spec_state_indices_tensor is not None
+                and supports_window6(spec_state_indices_tensor.shape[0])
+            )
             query_spec, key_spec, value_spec = _rearrange_decode_qkv(
                 mixed_qkv_spec,
                 self.key_dim // self.tp_size,
                 self.value_dim // self.tp_size,
                 self.head_k_dim,
                 self.head_v_dim,
-                allow_strided=fuse_recurrent,
+                allow_strided=fuse_recurrent or strided_verify,
             )
         else:
             query_spec, key_spec, value_spec = None, None, None

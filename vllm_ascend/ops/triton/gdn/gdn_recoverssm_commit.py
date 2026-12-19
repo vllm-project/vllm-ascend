@@ -6,6 +6,8 @@ import torch
 from vllm.triton_utils import tl, triton
 
 from vllm_ascend.device.device_config import is_950
+from vllm_ascend.ops.gdn_recoverssm_ascendc import supports_ascendc_cache
+from vllm_ascend.ops.triton.gdn.gdn_recoverssm_window import supports_window6
 from vllm_ascend.ops.triton.triton_utils import get_ub_size_bytes
 
 RECOVERSSM_COMMIT_HEAD_TILE = 2
@@ -117,6 +119,8 @@ def _commit_gdn_state_kernel(
     ALIGN_MODE: tl.constexpr,
     SPEC_QUERY_LEN: tl.constexpr,
     UNROLL_COMMIT: tl.constexpr,
+    SPLIT_COMMIT: tl.constexpr = False,
+    FIRST_LAYER: tl.constexpr = 0,
 ):
     # Explicit one-dimensional indexing gives the same request-major order
     # across Ascend Triton backends with different 3-D grid flattening orders.
@@ -129,7 +133,7 @@ def _commit_gdn_state_kernel(
     pid_lh %= layer_head_tiles
     # Walk accepted records backwards, composing decay-weighted rank-one
     # updates before combining them with the unchanged initial checkpoint.
-    pid_l = pid_lh // NUM_HEADS
+    pid_l = pid_lh // NUM_HEADS + FIRST_LAYER
     pid_h = pid_lh % NUM_HEADS
 
     commit_len = tl.load(commit_lens_ptr + pid_b)
@@ -144,6 +148,16 @@ def _commit_gdn_state_kernel(
     # The final write already covers an identical prefix at the same page.
     boundary_and_final_are_same = (boundary_state_idx == final_state_idx) & (boundary_recovery_len == commit_len)
     need_boundary = (boundary_state_idx > null_block_id) & ~boundary_and_final_are_same
+
+    # Disjoint launches for the specialized six-token path. No host sync.
+    # An aligned request owns both of its destinations in the second launch.
+    if SPLIT_COMMIT:
+        if ALIGN_MODE:
+            if ~need_boundary:
+                return
+        else:
+            if need_boundary:
+                return
 
     if final_state_idx <= null_block_id:
         return
@@ -171,12 +185,17 @@ def _commit_gdn_state_kernel(
     else:
         mask_state = (offs_v < V)[:, None] & (offs_k < K)[None, :]
     state_ptrs = source_state_ptr + offs_v[:, None] * stride_state_v + offs_k[None, :] * stride_state_k
+    if SPLIT_COMMIT and not ALIGN_MODE:
+        # Overlap the checkpoint read with the six corrections.
+        initial_state = tl.load(state_ptrs, mask=mask_state, other=0.0 if mask_state is not None else None).to(
+            tl.float32
+        )
     final_decay = tl.full([BK], 1.0, tl.float32)
     final_correction = tl.zeros([BV, BK], tl.float32)
     boundary_decay = tl.full([BK], 1.0, tl.float32)
     boundary_correction = tl.zeros([BV, BK], tl.float32)
 
-    # A3 runtime iteration bounds UB use; A5 retains its faster static expansion.
+    # A3 keeps dynamic iteration for boundary updates. The short ordinary path is unrolled.
     if UNROLL_COMMIT:
         for token_offset in tl.static_range(SPEC_QUERY_LEN):
             if token_offset < commit_len:
@@ -221,7 +240,10 @@ def _commit_gdn_state_kernel(
                     K,
                     V,
                 )
-    initial_state = tl.load(state_ptrs, mask=mask_state, other=0.0 if mask_state is not None else None).to(tl.float32)
+    if not SPLIT_COMMIT or ALIGN_MODE:
+        initial_state = tl.load(state_ptrs, mask=mask_state, other=0.0 if mask_state is not None else None).to(
+            tl.float32
+        )
     state = initial_state * final_decay[None, :] + final_correction
     if ALIGN_MODE:
         if need_boundary:
@@ -407,6 +429,26 @@ def gdn_recoverssm_commit(
     batch = state_indices.numel()
     num_layers = state_commit_cache_address_stride_table.shape[2]
     _, hv, dv, dk = state.shape
+    table = state_commit_cache_address_stride_table
+    plan = (commit_lens, final_state_indices, boundary_state_indices, boundary_recovery_lens)
+    if (
+        align_mode
+        and spec_query_len == 6
+        and 2 <= batch <= 64
+        and supports_ascendc_cache(state, replay)
+        and table.dtype == torch.int64
+        and table.shape == (2, 2, num_layers)
+        and 0 < num_layers <= 1024
+        and table.is_contiguous()
+        and state_indices.ndim == 1
+        and state_indices.dtype == torch.int32
+        and state_indices.stride(0) < 2**25
+        and all(t.ndim == 1 and t.numel() >= batch and t.dtype == torch.int32 and t.is_contiguous() for t in plan)
+        and hasattr(torch.ops._C_ascend, "gdn_recoverssm_commit6")
+    ):
+        torch.ops._C_ascend.gdn_recoverssm_commit6(state, replay, table, state_indices, *plan)
+        return
+
     block_k = triton.next_power_of_2(dk)
     matrix_element_size = replay.element_size()
     is_a5 = is_950()
@@ -425,8 +467,8 @@ def gdn_recoverssm_commit(
         commit_kernel = _commit_gdn_state_kernel
         options = {"UNROLL_COMMIT": is_a5}
 
-    # KDA launches ordinary and boundary commits separately. GDN keeps one
-    # launch, so every aligned program is compiled with the final/boundary
+    # KDA launches ordinary and boundary commits separately. The default
+    # GDN launch compiles aligned programs with the final/boundary
     # accumulators and must use the boundary UB budget. The grouped kernel
     # holds two heads' matrices in each program.
     ub_matrices = RECOVERSSM_BOUNDARY_COMMIT_UB_MATRICES if align_mode else RECOVERSSM_COMMIT_UB_MATRICES
@@ -439,7 +481,15 @@ def gdn_recoverssm_commit(
     # Explicit flat indexing keeps request rows outermost on both 3.2/3.6
     # backends, balancing mixed boundary requests without a new static flag.
     grid = (triton.cdiv(dv, block_v) * num_layers * head_groups * batch,)
-    commit_kernel[grid](
+    split = (
+        align_mode
+        # Splitting a single row costs more than the existing one-launch commit.
+        and batch >= 2
+        and supports_window6(batch)
+        and (hv, dk, dv, spec_query_len) == (32, 128, 128, 6)
+        and state.dtype == torch.float32
+    )
+    common = dict(
         state_ref_ptr=state,
         state_base_addrs_ptr=state_commit_cache_address_stride_table[0, 0],
         state_block_strides_ptr=state_commit_cache_address_stride_table[0, 1],
@@ -463,11 +513,26 @@ def gdn_recoverssm_commit(
         K=dk,
         V=dv,
         BK=block_k,
-        BV=block_v,
         NUM_HEADS=hv,
-        ALIGN_MODE=align_mode,
         SPEC_QUERY_LEN=spec_query_len,
         num_warps=4,
         enable_fp_fusion=False,
-        **options,
     )
+    if split:
+        fast_bytes = RECOVERSSM_COMMIT_UB_MATRICES * block_k * matrix_element_size
+        fast_rows = max(1, get_ub_size_bytes() // fast_bytes - RECOVERSSM_COMMIT_UB_HEADROOM_ROWS)
+        fast_bv = min(RECOVERSSM_VALUE_TILE, 1 << (fast_rows.bit_length() - 1))
+        # Ordinary rows use a smaller UB budget. Boundary rows stay grouped.
+        per_layer = dict(common, num_layers=1)
+        fast_grid = (triton.cdiv(dv, fast_bv) * head_groups * batch,)
+        for layer in range(num_layers):
+            _commit_gdn_state_kernel[fast_grid](
+                BV=fast_bv,
+                ALIGN_MODE=False,
+                UNROLL_COMMIT=True,
+                SPLIT_COMMIT=True,
+                FIRST_LAYER=layer,
+                **per_layer,
+            )
+        options["SPLIT_COMMIT"] = True
+    commit_kernel[grid](BV=block_v, ALIGN_MODE=align_mode, **common, **options)

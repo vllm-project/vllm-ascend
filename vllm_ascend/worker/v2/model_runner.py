@@ -444,23 +444,7 @@ class NPUModelRunner(GPUModelRunner):
 
         state = self.execute_model_state
         self._lmhead_pad_size = self._get_lmhead_pad_size(state) if state is not None and lmhead_tp_enable() else None
-        # DFlash reads target hidden states and sampled IDs, not GDN state.
-        # Retain this step's target metadata until the stream join.
-        self._overlap_target_commit = False
-        if state is not None and getattr(getattr(self, "speculator", None), "target_commit_stream", None) is not None:
-            batch = state.input_batch
-            self._overlap_target_commit = (
-                batch.num_reqs > 0
-                and batch.num_draft_tokens == batch.num_reqs * self.num_speculative_steps
-                and getattr(self.model_state, "recoverssm", None) is not None
-            )
-        try:
-            output = super().sample_tokens(grammar_output)
-        finally:
-            if self._overlap_target_commit:
-                # Also cover skipped proposals and exceptions.
-                self.speculator.finish_target_commit()
-                self._overlap_target_commit = False
+        output = super().sample_tokens(grammar_output)
         d2h_record_source_ready(self)
         self._lmhead_pad_size = None
         # Close the per-step msprobe dump cycle on the normal last-PP-rank
@@ -1324,7 +1308,17 @@ class NPUModelRunner(GPUModelRunner):
             has_exact_decode_lengths=(
                 exact_decode
                 and not adaptive_verification_active
-                and num_reqs == num_reqs_padded
+                # In FULL replay prepare_pos_seq_lens uses the real idx_mapping
+                # and zeroes the unused KV lengths, just like seq_lens_np above.
+                # FIA's synthetic query spans do not extend these KV lengths.
+                and (
+                    num_reqs == num_reqs_padded
+                    or (
+                        batch_desc.cg_mode == CUDAGraphMode.FULL
+                        and 0 < num_reqs < num_reqs_padded <= self.max_num_reqs
+                        and len(seq_lens) == num_reqs_padded
+                    )
+                )
                 and self.pcp_manager is None
                 and self.parallel_config.decode_context_parallel_size == 1
             ),
@@ -1917,15 +1911,7 @@ def early_num_computed_tokens_copy(model_runner):
         if issue_copy:
             model_runner._copy_num_computed_tokens_to_cpu()
             issue_copy = False
-        if getattr(model_runner, "_overlap_target_commit", False):
-            # post_update and the D2H launch above stay on their original streams.
-            # Only target-only state updates move off the DFlash critical path.
-            drafter = model_runner.speculator
-            stream = drafter.target_commit_stream
-            stream.wait_stream(torch.npu.current_stream())
-            drafter.target_commit_inputs = (args, kwargs)
-            with torch.npu.stream(stream):
-                return orig_postprocess_state(*args, **kwargs)
+        # Keep state commit on the caller stream before draft submission.
         return orig_postprocess_state(*args, **kwargs)
 
     try:
