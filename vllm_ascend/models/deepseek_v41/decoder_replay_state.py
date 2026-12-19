@@ -433,7 +433,11 @@ class DecoderReplayState:
                 return
             # The graph breaks out at its captured width even when nothing is
             # trimmed. Run the whole batch through the captured replay graph
-            # instead of falling back to an eager tail.
+            # instead of falling back to an eager tail. Batches that cannot be
+            # trimmed (e.g. prompt logprobs or full auxiliary outputs keep every
+            # row) can be wider than every replay bucket; growing the inner
+            # graphs to the outer capture width is a memory trade-off, so those
+            # widths are an explicit eager fallback counted in the stats.
             bucket = replay_bucket(self.graphs.sizes, self.num_tokens)
             self._record_replay_graph(mode, bucket)
             if bucket is None:

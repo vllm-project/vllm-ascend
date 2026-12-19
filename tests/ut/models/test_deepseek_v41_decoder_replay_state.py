@@ -802,3 +802,30 @@ def test_replay_graph_stats_count_break_hits_and_bucket_misses(state):
 
     assert state.replay_stats["fallback"] == 1
     assert state.layers.run_graph is None
+
+
+def test_untrimmed_break_wider_than_the_replay_bucket_falls_back_to_eager(state):
+    state.layers.trim_threshold = 8
+    state.graphs = SimpleNamespace(sizes=[16], run=Mock())
+    batch = SimpleNamespace(
+        num_reqs=1,
+        num_tokens_after_padding=64,
+        query_start_loc_np=np.array([0, 2], dtype=np.int32),
+        is_prefilling_np=np.array([True]),
+        idx_mapping_np=np.array([0]),
+        seq_lens_np=np.array([2], dtype=np.int32),
+        is_dummy=False,
+    )
+    replay_inputs = replay_mod.DecoderReplayInputs(batch, (), torch.empty(1, 2), [], torch.zeros(1, dtype=torch.int32))
+
+    state.prepare(replay_inputs, CUDAGraphMode.PIECEWISE)
+
+    # Prompt logprobs / full auxiliary outputs keep every row, so the batch may
+    # be wider than the largest replay bucket; it falls back to the eager tail
+    # instead of widening the replay graph (a memory trade-off).
+    assert state.layers.rows is None
+    assert state.layers.run_graph is None
+    assert state.layers.num_padded_rows is None
+    assert state.replay_stats["fallback"] == 1
+    assert state.replay_stats["break_hit"] == 0
+    state._gather.assert_not_called()
