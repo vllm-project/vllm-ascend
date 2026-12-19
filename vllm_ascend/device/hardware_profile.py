@@ -140,6 +140,9 @@ class HardwareCapability(Enum):
     # TODO: A5 performance is pending validation because A5 hardware is unavailable;
     # add A5 performance results and enable this capability once hardware is available.
     FUSED_CATEGORICAL_SAMPLING = auto()
+    # Fixed B1 W8A8 GMM2/finalize/UB-butterfly ABI. Callers still check TP16,
+    # model metadata, graph mode, and availability of the native extension.
+    GMM_FINALIZE_ALLREDUCE = auto()
     # Use npu_rotary_mul with adjacent pairs (rotary_mode="interleave").
     FUSED_ROTARY_MUL_INTERLEAVE = auto()
     # Pass ``glu_alpha`` and ``glu_bias`` to the fused dequant-SwiGLU-quant operator.
@@ -435,6 +438,7 @@ _STANDARD_CAPABILITIES = frozenset(
     }
 )
 _A3_CAPABILITIES = _STANDARD_CAPABILITIES | {
+    HardwareCapability.GMM_FINALIZE_ALLREDUCE,
     HardwareCapability.GMM1_SITU_QUANT_MSD,
     HardwareCapability.ENGRAM_LOCAL_HOST_VMM,
     HardwareCapability.KDA_INT8_QUANT_OVERLAP,

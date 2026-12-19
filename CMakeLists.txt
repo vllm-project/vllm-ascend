@@ -290,3 +290,5 @@ if(SOC_VERSION MATCHES "ascend950")
 else()
   install(TARGETS vllm_ascend_C vllm_ascend_kernels DESTINATION ${VLLM_ASCEND_INSTALL_PATH})
 endif()
+
+add_subdirectory(csrc/moe_gmm_finalize_allreduce)
