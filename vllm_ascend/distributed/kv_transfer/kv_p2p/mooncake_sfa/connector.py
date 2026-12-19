@@ -31,6 +31,12 @@ class MooncakeSFACompatibleConnector(MooncakePullConnector):
     ) -> MooncakeBaseConnector:
         transfer = vllm_config.kv_transfer_config
         assert transfer is not None
+        extra_config = transfer.kv_connector_extra_config or {}
+        if transfer.kv_connector == "MooncakeConnectorV2" and "dsa_pd_offload" in extra_config:
+            # Validate and select RD2H before the staging-only SFA policy.
+            connector_cls = MooncakeConnectorV2._get_connector_cls(transfer)
+            if extra_config["dsa_pd_offload"]:
+                return connector_cls(vllm_config, role, kv_cache_config)
         if not cls._uses_sparse_offload(vllm_config):
             if transfer.kv_connector == "MooncakePullConnector":
                 return MooncakePullConnector(vllm_config, role, kv_cache_config)

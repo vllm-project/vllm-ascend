@@ -119,9 +119,11 @@ Set these fields under `sparse_kv_offload_config` in `--additional-config` on D.
 | Parameter | Type | Default | Required | Range / behavior |
 | --- | --- | --- | --- | --- |
 | `enabled` | boolean | `false` | Yes, D | Set `true` on D; leave disabled on P. |
+| `host_backend` | string | `"memfabric"` | No | Host KV allocator: `"memfabric"` or `"mooncake"`. Enabled Mooncake offload requires `use_fused_overlap=true`, `keep_device_kv_cache=false`, and matching Decode/PD transfer support. |
 | `topk_buffer_size` | integer | `-1` | No | Hot-buffer token capacity. `-1` resolves to `(1 + num_speculative_tokens) * 2048`; otherwise use a positive value. The resolved value must be at least the model's `index_topk`. |
 | `dram_size_per_dp_GB` | integer | `110` | No | Positive Host KV memory budget in GiB per DP group. This is separate from the HBM staging window. |
-| `use_fused_overlap` | boolean | `false` | No | Keep `false` to use LIM + Copy-SFA; `true` is rejected for this integration. |
+| `use_fused_overlap` | boolean | `false` | No | Enable fused-overlap when `true`; `false` uses LIM + Copy-SFA. |
+| `lru_max_threads` | integer | `8` | No | Positive CPU LRU thread/workspace budget for either backend with `use_fused_overlap=true`; capped by process CPU affinity (or CPU count). Lower it to reduce workspace and CPU contention. |
 | `keep_device_kv_cache` | boolean | `false` | No | Keep `false` for normal offload. `true` retains device KV for debugging and does not provide the HBM capacity benefit. |
 | `store_port_base` | integer | `8500` | No | Host-store TCP base port, from `1` to `65535`. DP group `i` binds `store_port_base + i`; reserve that range and avoid conflicts with other instances. |
 

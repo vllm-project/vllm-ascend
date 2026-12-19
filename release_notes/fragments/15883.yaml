@@ -1,0 +1,9 @@
+pr: 15883
+entries:
+  - category: config
+    text: >-
+      Added `sparse_kv_offload_config.lru_max_threads` (default `8`) to cap the
+      fused-overlap CPU LRU planner's thread and workspace budget, also limited
+      by available CPUs. Keep `sparse_kv_offload_config.host_backend` at its default
+      `"memfabric"` until Mooncake Decode write-back and PD connector support
+      are available.
