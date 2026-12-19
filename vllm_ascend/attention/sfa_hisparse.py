@@ -553,7 +553,6 @@ class AscendHiSparseImpl(AscendSFAImpl):
         indices_are_mapped=False,
         lengths=None,
         overlap_inputs=None,
-        packed_query=None,
     ):
         """Adapt native packed rows to the existing quantized SFA operation.
 
@@ -586,8 +585,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
             if indices_are_mapped
             else compact_c8_indices(map_c8_physical_indices(indices, block, stride_rows, capacity))
         )
-        if packed_query is None:
-            packed_query = torch.cat((query, query_rope), dim=-1)
+        packed_query = torch.cat((query, query_rope), dim=-1)
         if lengths is None:
             query_ends.fill_(rows)
             key_length.fill_(view.shape[0])
@@ -633,7 +631,6 @@ class AscendHiSparseImpl(AscendSFAImpl):
         indices_are_mapped=False,
         lengths=None,
         overlap_inputs=None,
-        packed_query=None,
     ):
         if self.enable_sparse_sfa_c8:
             return self._c8_physical_attention(
@@ -644,7 +641,6 @@ class AscendHiSparseImpl(AscendSFAImpl):
                 indices_are_mapped=indices_are_mapped,
                 lengths=lengths,
                 overlap_inputs=overlap_inputs,
-                packed_query=packed_query,
             )
         from vllm_ascend.hisparse.cache_ops import pack_attention_rows
 
@@ -814,17 +810,16 @@ class AscendHiSparseImpl(AscendSFAImpl):
             if self.enable_sparse_sfa_c8:
                 query_lengths, key_length = cache.runtime.cache_ops.attention_lengths
                 lengths = query_lengths[num_decode : num_decode + 1], key_length
-            packed_query = None
             overlap_inputs = None
             if overlap is not None and cache.runtime.is_group_leader:
-                prefetch = bool(cache.runtime.index_group.followers)
                 if metadata.num_prefills:
                     valid_rows = metadata.query_start_loc[metadata.num_decodes : metadata.num_decodes + 1]
-                if prefetch:
-                    # The side stream's resolver wait keeps Gather behind this pack.
-                    packed_query = torch.cat((decode_query, decode_rope), dim=-1)
                 physical, plan, host = overlap.resolve_residency(
-                    request_ids, logical[:num_decode], metadata.block_size, valid_rows, prefetch_followers=prefetch
+                    request_ids,
+                    logical[:num_decode],
+                    metadata.block_size,
+                    valid_rows,
+                    prefetch_followers=bool(cache.runtime.index_group.followers),
                 )
                 overlap_inputs = plan, host
             else:
@@ -849,7 +844,6 @@ class AscendHiSparseImpl(AscendSFAImpl):
                 indices_are_mapped=overlap_inputs is not None or cache.runtime.cache_ops.attention_capacity > 0,
                 lengths=lengths,
                 overlap_inputs=overlap_inputs,
-                packed_query=packed_query,
             )
             outputs.append(output)
         if metadata.num_prefills:
