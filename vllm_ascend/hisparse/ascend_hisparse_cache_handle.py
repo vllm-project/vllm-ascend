@@ -59,10 +59,17 @@ class AscendHiSparseCacheHandle:
 
     def prepare_group(self) -> bool:
         """Bind all Host aliases before the leader changes residency or queues a follower."""
-        if self.cache.runtime.cache_ops.overlap_host_cache is None:
+        ops = self.cache.runtime.cache_ops
+        if ops.overlap_host_cache is None:
+            # create_cache_ops enforces the same capacity and workspace across the group.
+            if ops.attention_capacity < ops.workspace.max_topk:
+                return False
+            shared = len(self.cache.index_group_caches) > 1
             try:
                 # Bind the leader last so its alias indicates a complete group binding.
                 for member in reversed(self.cache.index_group_caches):
+                    if shared and member.draft_layer:
+                        return False
                     runtime = member.runtime
                     ops = runtime.cache_ops
                     host = runtime.host_cache.unsqueeze(1)

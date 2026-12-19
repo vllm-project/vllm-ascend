@@ -278,6 +278,8 @@ def test_pcp_builder_reuses_state_input_without_per_draft_buffers(monkeypatch):
         return NS(
             query_start_loc=common.query_start_loc_cpu,
             num_input_tokens=4,
+            num_decode_tokens=4,
+            num_decodes=common.num_reqs,
             num_prefills=0,
             pcp_partitioned=draft_index is None and common.pcp_partitioned,
         )
