@@ -345,7 +345,11 @@ def test_do_mamba_copy_for_layer_launches_one_sliced_kernel(mock_precopy_kernel)
 
 
 @patch("vllm_ascend.worker.v2.model_states.mamba_hybrid.get_kv_transfer_group")
-def test_deferred_copy_missing_layer_raises(mock_get_group):
+@patch(
+    "vllm_ascend.worker.v2.model_states.mamba_hybrid.has_kv_transfer_group",
+    return_value=True,
+)
+def test_deferred_copy_missing_layer_raises(mock_has_group, mock_get_group):
     mock_get_group.return_value = SimpleNamespace(
         finish_mamba_state_copy=MagicMock(),
     )

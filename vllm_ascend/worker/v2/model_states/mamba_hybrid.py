@@ -239,10 +239,11 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
                     f"Mamba state copy was not executed for loaded layers: {sorted(pending.pending_layers)}"
                 )
         finally:
-            connector = get_kv_transfer_group()
-            finish_mamba_state_copy = getattr(connector, "finish_mamba_state_copy", None)
-            if callable(finish_mamba_state_copy):
-                finish_mamba_state_copy()
+            if has_kv_transfer_group():
+                connector = get_kv_transfer_group()
+                finish_mamba_state_copy = getattr(connector, "finish_mamba_state_copy", None)
+                if callable(finish_mamba_state_copy):
+                    finish_mamba_state_copy()
 
     def do_mamba_copy_for_layer(self, layer_name: str) -> None:
         """Execute one layer's deferred align pre-copy.
