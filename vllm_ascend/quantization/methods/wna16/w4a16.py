@@ -183,12 +183,15 @@ class AscendW4A16FusedMoEMethod(AscendMoEScheme):
     # method fallback and the A16 path keeps activations unquantized.
     fused_activations = frozenset()
 
-    def __init__(self) -> None:
+    def __init__(self, group_size: int | None = None) -> None:
         self.num_bits = 4  # dtype = torch.int4
         self.pack_factor = 8  # pack 8 of torch.int4 tensors to torch.int32
 
-        vllm_config = get_current_vllm_config()
-        self.group_size = vllm_config.quant_config.quant_description.get("group_size", 32)
+        if group_size is None:
+            vllm_config = get_current_vllm_config()
+            quant_desc = getattr(vllm_config.quant_config, "quant_description", None)
+            group_size = quant_desc.get("group_size", 32) if quant_desc is not None else 32
+        self.group_size = group_size
 
     def get_weight(
         self,
