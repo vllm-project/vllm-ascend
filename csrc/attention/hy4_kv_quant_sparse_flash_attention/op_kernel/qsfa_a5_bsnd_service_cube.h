@@ -16,6 +16,7 @@
 namespace qsfa_a5_bsnd {
 using namespace AscendC;
 constexpr int Heads = 32, HalfHeads = 16, KTile = 128, TopK = 2048;
+constexpr int MaxSlots = 17 * KTile;  // Round the 2054-slot paged input to a full Cube tile.
 constexpr int KeyDim = 576, ValueDim = 512, RecordBytes = 656, RawPitch = 672;
 using BF = bfloat16_t;
 
@@ -27,12 +28,13 @@ struct Ub {
     static constexpr int Out = Acc + HalfHeads * ValueDim * 4;
     static constexpr int Prob = Out + HalfHeads * ValueDim * 2;
     static constexpr int Id = Prob + 2 * HalfHeads * KTile * 2;
-    static constexpr int Bias = Id + TopK * 4;
-    static constexpr int Raw = Bias + TopK * 4;
+    static constexpr int Bias = Id + MaxSlots * 4;
+    static constexpr int Raw = Bias + MaxSlots * 4;
     static constexpr int Pack = Raw + 2 * 64 * RawPitch;
     static constexpr int Stats = Pack + 2 * 17 * KeyDim * 2;
     static constexpr int Sink = Stats + 1024;
-    static constexpr int End = Sink + HalfHeads * sizeof(float);
+    static constexpr int Table = Sink + HalfHeads * sizeof(float);
+    static constexpr int End = Table + 64 * sizeof(uint32_t);
 };
 static_assert(Ub::End <= 256 * 1024, "AIV UB capacity");
 constexpr int KvBytes = KTile * KeyDim * 2;

@@ -1399,6 +1399,54 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
                 write_packed(self, meta, kv)
         return keys
 
+    def attend_paged_c8(self, query, cache, table, block_size, selected, seq_lens):
+        """Read 656-byte records directly from IndexPool pages or defer to compact attention."""
+        if not (
+            self.use_pd_decode and self.native_decode_attention and self.use_fp8_cache and self.indexer is not None
+        ):
+            return None
+        sink = self.learnable_sink_param
+        if selected.ndim != 3 or not (64 <= block_size <= 4096 and block_size % 64 == 0) or not is_950():
+            return None
+        batch, slots, width = selected.shape
+        if not (
+            slots in (1, 6)
+            and 0 < batch * slots <= 768
+            and width == 2048
+            and query.shape == (batch * slots, 32, 576)
+            and query.dtype == torch.bfloat16
+            and query.device.type == "npu"
+            and cache.ndim == 2
+            and cache.shape[1] == 1000
+            and cache.shape[0] % block_size == 0
+            and 0 < cache.shape[0] <= 2**31 - 1
+            and cache.dtype == torch.uint8
+            and cache.is_contiguous()
+            and selected.dtype in (torch.int32, torch.int64)
+            and table.ndim == 2
+            and table.shape[0] == batch
+            and 0 < table.shape[1] <= 8192
+            and table.dtype == torch.int32
+            and seq_lens.shape == (batch,)
+            and sink is not None
+            and sink.shape == (32,)
+            and sink.dtype == torch.float32
+            and query.device == cache.device == table.device == selected.device == sink.device
+        ):
+            return None
+        # select_pages already encoded causal visibility and padding in the IDs. Passing
+        # sequence lengths as compact lengths would incorrectly discard live slots after holes.
+        context = torch.ops._C_ascend.npu_hy4_kv_quant_sparse_flash_attention(
+            query.reshape(batch, slots, 32, 576),
+            cache.view(-1, block_size, 1, 1000),
+            selected.long().unsqueeze(2),
+            sink,
+            self.scale,
+            None,
+            table.contiguous(),
+        )
+        return context.view(batch * slots, 32, 512)
+
     def _gather_attention_rows(self, cache, block_table, block_size, positions, *, mask_padding=False):
         # Keep small reads fused, including shared sliding-window histories.
         # Large decode reads use the existing bulk path; negative indices still

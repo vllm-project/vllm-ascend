@@ -54,7 +54,7 @@ def c8_sparse_attention(
     """Run CANN sparse MLA with one packed C8 tensor as both key and value."""
     if _use_hy4_qsfa(query, kv, indices, sink, layout):
         return torch.ops._C_ascend.npu_hy4_kv_quant_sparse_flash_attention(
-            query, kv, indices, sink, scale, layout.get("actual_seq_lengths_kv")
+            query, kv, indices, sink, scale, layout.get("actual_seq_lengths_kv"), layout.get("block_table")
         )
 
     from cann_ops_transformer import kv_quant_sparse_flash_attention
@@ -79,8 +79,7 @@ def c8_sparse_attention(
 
 
 def _use_hy4_qsfa(query, kv, indices, sink, layout):
-    # Route only shapes covered by the vLLM-Ascend kernel. The stock CANN
-    # operator still handles short Prefill, paged KV, and other head counts.
+    # Keep the dispatch decision metadata-only so the graph can replay with new IDs and lengths.
     if not (
         query.device.type == "npu"
         and query.dtype == torch.bfloat16
@@ -88,29 +87,56 @@ def _use_hy4_qsfa(query, kv, indices, sink, layout):
         and indices.dtype == torch.int32
         and sink is not None
         and sink.dtype == torch.float32
-        and query.ndim == kv.ndim == 4
-        and query.shape[-2:] == (32, 576)
+        and query.ndim == kv.ndim == indices.ndim == 4
+        and query.shape[-1] == 576
         and kv.shape[-2:] == (1, 656)
-        and sink.shape == (32,)
+        and sink.shape == (query.shape[2],)
+        and query.device == kv.device == indices.device == sink.device
         and layout.get("layout_query") == "BSND"
-        and layout.get("layout_kv") == "BSND"
         and layout.get("sparse_block_size", 1) == 1
-        and layout.get("block_table") is None
         and layout.get("actual_seq_lengths_query") is None
+        and is_950()
     ):
         return False
 
-    batch, rows = query.shape[:2]
-    if kv.shape[0] != batch or indices.shape != (batch, rows, 1, 2048) or not is_950():
+    batch, rows, heads, _ = query.shape
+    if indices.shape[:3] != (batch, rows, 1):
         return False
-
+    width = indices.shape[-1]
     lengths = layout.get("actual_seq_lengths_kv")
+    table = layout.get("block_table")
+    contiguous_kv = layout.get("layout_kv") == "BSND" and table is None and kv.shape[0] == batch
     if lengths is None:
-        return batch == 1 and 512 <= rows <= 8192 and 2048 <= kv.shape[1] <= 2**31 - 1
-    return (
+        return (
+            contiguous_kv
+            and (heads, width) == (32, 2048)
+            and batch == 1
+            and 512 <= rows <= 8192
+            and 2048 <= kv.shape[1] <= 2**31 - 1
+        )
+    if not (
         rows == 1
         and 0 < batch <= 768
-        and kv.shape[1] == 2048
         and lengths.shape == (batch,)
         and lengths.dtype == torch.int32
+        and lengths.device == query.device
+    ):
+        return False
+    if contiguous_kv:
+        if kv.shape[1] != width:
+            return False
+        # Each 64-head row needs two 32-head work items. On 32 AICs the one- and
+        # three-wave ranges beat V2. Keep the other window batches on V2.
+        if (heads, width) == (64, 512):
+            return batch <= 16 or 33 <= batch <= 48
+        return (heads, width) == (32, 2048)
+    return (
+        layout.get("layout_kv") == "PA_BSND"
+        and (heads, width) == (32, 2054)
+        and kv.shape[1] == 64
+        and 0 < kv.shape[0] <= (2**31 - 1) // 64
+        and table is not None
+        and table.dtype == torch.int32
+        and table.device == query.device
+        and table.shape == (batch, 33)
     )

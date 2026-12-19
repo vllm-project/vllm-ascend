@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-CANN-Open-Software-License-Agreement-2.0
 #pragma once
+#include "hy4_kv_quant_sparse_flash_attention_tiling_data.h"
 #include "qsfa_a5_bsnd_service_cube.h"
 
 namespace qsfa_a5_bsnd {
@@ -16,9 +17,10 @@ constexpr R::CastTrait BfRoundOdd{R::RegLayout::ONE, R::SatMode::NO_SAT, R::Mask
 
 // Convert logical IDs to bounded record numbers. Keep their original lane order,
 // including duplicates. The last occupied tile may follow arbitrary empty tiles.
-template <bool Trim>
+template <bool Trim, int Width, bool Paged, bool RawPaged, bool MultiUnit = false>
 __simd_vf__ inline void ResolveIds(__ubuf__ uint32_t *ids, __ubuf__ float *bias, __ubuf__ int32_t *count,
-                                   uint32_t visible) {
+                                   uint32_t visible, __ubuf__ uint32_t *table, uint32_t pageCount,
+                                   uint32_t pageSize, uint32_t pageMultiplier) {
     auto all = R::CreateMask<uint32_t, R::MaskPattern::ALL>();
     R::RegTensor<uint32_t> id, safe, invalid, zero, latest, block, selected;
     R::RegTensor<float> minusInf, noBias, w;
@@ -28,9 +30,49 @@ __simd_vf__ inline void ResolveIds(__ubuf__ uint32_t *ids, __ubuf__ float *bias,
     R::Duplicate(latest, 0U);
     R::Duplicate(noBias, 0.F);
     R::Duplicate(minusInf, Excluded);
-    for (uint16_t c = 0; c < TopK / 64; ++c) {
-        R::LoadAlign(id, ids + c * 64);
-        R::CompareScalar<uint32_t, CMPMODE::LT>(live, id, visible, all);
+    R::RegTensor<uint32_t> multiplier;
+    if constexpr (MultiUnit) {
+        R::Duplicate(multiplier, pageMultiplier);
+    }
+    constexpr int slots = (Width + KTile - 1) / KTile * KTile;
+    uint32_t remaining = Width;
+    for (uint16_t c = 0; c < slots / 64; ++c) {
+        if constexpr (RawPaged) {
+            // Decode emits int64 positions. Never truncate a negative or overflowing ID
+            // into a valid page. The upper/lower words are deinterleaved in registers.
+            R::RegTensor<uint32_t> high;
+            R::LoadAlign<uint32_t, R::LoadDist::DIST_DINTLV_B32>(id, high, table + MaxTablePages + c * 128);
+            R::CompareScalar<uint32_t, CMPMODE::EQ>(live, high, 0U, all);
+            R::Select(id, id, invalid, live);
+        } else {
+            R::LoadAlign(id, ids + c * 64);
+        }
+        if constexpr (Paged) {
+            // The DMA reads exactly Width integers. Mask the two partial vectors before page lookup.
+            auto present = R::UpdateMask<uint32_t>(remaining);
+            R::Select(id, id, invalid, present);
+            R::RegTensor<uint32_t> logical, physical, offset, base;
+            R::CompareScalar<uint32_t, CMPMODE::LT>(live, id, visible, all);
+            R::Select(id, id, zero, live);
+            if constexpr (MultiUnit) {
+                // For n = pageSize / 64, divide u = id >> 6 by n via mulhi(u, ceil(2^32 / n)).
+                // u < 8192*n <= 2^19, so rounding adds < 2^-13, less than the 1/n gap to the next integer.
+                R::RegTensor<uint32_t> units, low;
+                R::ShiftRights(units, id, static_cast<int16_t>(6), all);
+                R::Mull(low, logical, units, multiplier, all);
+            } else {
+                R::ShiftRights(logical, id, static_cast<int16_t>(6), all);
+            }
+            R::Gather(physical, table, logical, all);
+            R::Select(physical, physical, invalid, live);
+            R::CompareScalar<uint32_t, CMPMODE::LT>(live, physical, pageCount, all);
+            R::Muls(base, logical, MultiUnit ? pageSize : 64U, all);
+            R::Sub(offset, id, base, all);
+            R::Muls(base, physical, MultiUnit ? pageSize : 64U, all);
+            R::Add(id, base, offset, all);
+        } else {
+            R::CompareScalar<uint32_t, CMPMODE::LT>(live, id, visible, all);
+        }
         R::Select(safe, id, invalid, live);
         R::Select(w, noBias, minusInf, live);
         R::StoreAlign(ids + c * 64, safe, all);
