@@ -711,6 +711,7 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         projected_index_query: torch.Tensor | None = None,
         projected_index_key: torch.Tensor | None = None,
         indexer_pcp_payload: torch.Tensor | None = None,
+        cache_only: bool = False,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
         """Run separate Ascend preparation with main's packed-input ABI."""
         del attn, qkv, slot_mapping, gate_out
@@ -728,6 +729,7 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
             projected_index_query=projected_index_query,
             projected_index_key=projected_index_key,
             indexer_pcp_payload=indexer_pcp_payload,
+            cache_only=cache_only,
         )
         if topk is not None:
             for _, select in topk:
@@ -750,6 +752,7 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         projected_index_query: torch.Tensor | None = None,
         projected_index_key: torch.Tensor | None = None,
         indexer_pcp_payload: torch.Tensor | None = None,
+        cache_only: bool = False,
     ) -> tuple[torch.Tensor, DCPTopK | None]:
         """Defer DCP selection so each main KV gather can overlap its top-k work."""
         metadata = self._metadata()
@@ -793,7 +796,7 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
             pcp_payload=indexer_pcp_payload,
         )
 
-        if self.skip_topk:
+        if self.skip_topk or cache_only:
             if out is None:
                 raise RuntimeError("QSA top-k reuse requires an output buffer")
             return out, None
@@ -2498,6 +2501,39 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         row_width = key.shape[-1] if key.ndim == 2 else key.shape[1] * key.shape[2]
         return key_cache.ndim == 4 and key_cache.shape[2] == 1 and key_cache.shape[3] == row_width
 
+    def can_write_mtp_cache(self) -> bool:
+        return (
+            self.is_mtp_qsa
+            and not self.fuse_indexer_projection
+            and self.hisparse_cache is None
+            and layer_kv_format(self) is QSAKVCacheFormat.INT8_C8
+            and isinstance(get_forward_context().attn_metadata, dict)
+        )
+
+    def write_mtp_cache(self, positions: torch.Tensor, hidden_states: torch.Tensor) -> None:
+        """Reuse the normal projections and both cache stores, omitting attention."""
+        if self.use_fused_qsa_prepare:
+            output = hidden_states.new_empty((hidden_states.shape[0], self.num_heads, self.head_dim))
+            qkv, _ = self.qkv_proj(hidden_states)
+            self._run_qsa(
+                hidden_states,
+                positions,
+                None,
+                None,
+                None,
+                output,
+                qkv=qkv,
+                gate=torch.empty_like(output),
+                cache_only=True,
+            )
+            return
+        qkv, _ = self.qkv_proj(hidden_states)
+        q, k, v, _ = self._project_qkv_gate(qkv, positions)
+        query = q.view(-1, self.num_heads, self.head_dim)
+        key = k.view(-1, self.num_kv_heads, self.head_dim)
+        value = v.view(-1, self.num_kv_heads, self.head_dim)
+        self._run_qsa(hidden_states, positions, query, key, value, query, cache_only=True)
+
     def _run_qsa(
         self,
         hidden_states: torch.Tensor,
@@ -2513,6 +2549,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         index_projection: torch.Tensor | None = None,
         projected_index_query: torch.Tensor | None = None,
         projected_index_key: torch.Tensor | None = None,
+        cache_only: bool = False,
     ) -> None:
         metadata = get_forward_context().attn_metadata
         if isinstance(metadata, list):
@@ -2608,7 +2645,8 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             )
             write_key, write_value = gathered_main_kv.unbind(dim=1)
         can_fuse_main_store = (
-            main_key_cache is not None
+            not cache_only
+            and main_key_cache is not None
             and layer_kv_format(self) is QSAKVCacheFormat.BF16
             and self._can_fuse_main_kv_store(
                 write_key,
@@ -2652,6 +2690,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
                 projected_index_query=projected_index_query,
                 projected_index_key=projected_index_key,
                 indexer_pcp_payload=indexer_pcp_payload,
+                cache_only=cache_only,
             )[0]
         if selected.shape != (num_tokens, self.indexer.output_width):
             raise RuntimeError("QSA indexer returned an invalid selection shape")
@@ -2678,6 +2717,9 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
                 self.impl.do_kv_cache_update(*cache_update_args)
             else:
                 self.impl.do_kv_cache_update(*cache_update_args, source_row_map=source_row_map)
+        if cache_only:
+            maybe_save_kv_layer_to_connector(self.layer_name, list(self.kv_cache))
+            return
         # `impl` is the class patched onto the upstream module, so its method
         # name and signature follow the tree's upstream ABI.
         impl: Any = self.impl
