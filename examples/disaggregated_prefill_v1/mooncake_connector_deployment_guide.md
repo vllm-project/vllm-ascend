@@ -71,7 +71,7 @@ Set `GLOO_SOCKET_IFNAME`, `TP_SOCKET_IFNAME`, and `HCCL_SOCKET_IFNAME` to the co
 `--trust-remote-code` can load the local model.<br>
 `--enforce-eager` Turn off the map mode<br>
 `--gpu-memory-utilization`: Percentage of video memory occupied by the card<br>
-`--kv-transfer-config`: follow kv_connector, kv_buffer_device, and run on the NPU card. For kv_role, set kv_producer to the p node, kv_consumer to the d node, kv_parallel_size to 1, and kv_port to the port used by the node. For the p node, set engine_id and kv_rank to 0 and for the d node to 1. Configure the distributed parallel policy for the p and d nodes in the kv_connector_extra_config file based on --tensor-parallel-size and --data-parallel-size.<br>
+`--kv-transfer-config`: follow kv_connector, kv_buffer_device, and run on the NPU card. For kv_role, set kv_producer to the p node, kv_consumer to the d node, kv_parallel_size to 1, and kv_port to the port used by the node. For the p node, set kv_rank to 0 and for the d node to 1. Configure the distributed parallel policy for the p and d nodes in the kv_connector_extra_config file based on --tensor-parallel-size and --data-parallel-size.<br>
 
 ### 2. Run `decode` Node
 
@@ -125,6 +125,15 @@ vllm serve "/xxxxx/DeepSeek-V2-Lite-Chat" \
 ```
 
 ### 3. Start proxy_server
+
+**API compatibility:** The example proxy supports generation through
+`POST /v1/completions` and `POST /v1/chat/completions` only. The OpenAI Responses
+API (`POST /v1/responses`) and Anthropic Messages API (`POST /v1/messages`) are
+not supported and return HTTP 404. This also applies to
+`load_balance_proxy_layerwise_server_example.py`. The proxies do not forward
+these unsupported routes or translate their protocols, even if the backend
+supports them. Configure clients to use Completions or Chat Completions;
+changing only a Responses or Messages client's base URL is insufficient.
 
 ```shell
 cd /vllm-ascend/examples/disaggregate_prefill_v1/

@@ -10,8 +10,9 @@ always tags DecodeOnly, so FULL capture would record the wrong attention path
 and replay would diverge from runtime SpecDecoding. Wrap capture only on 310P.
 
 MRv1 concurrent SpecDecoding FULL relies on buffer-address refresh (no FIA
-``graph_task`` on 310P). Mirror that: sync before replay so H2D into capture-
-stable seq_lens / slot_mapping / GDN pad buffers is visible to the graph.
+``graph_task`` on 310P). Capture-stable seq_lens / slot_mapping / GDN pad H2D
+runs on the compute stream before replay, so same-stream ordering is enough;
+do not insert a full ``synchronize()`` here (it regresses small-model MTP).
 """
 
 from __future__ import annotations
@@ -27,8 +28,10 @@ from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.input_batch import InputBuffers
 from vllm.v1.worker.gpu.model_states.interface import ModelState
+from vllm.v1.worker.gpu.pp_utils import PPHandler
 from vllm.v1.worker.utils import AttentionGroup
 
+from vllm_ascend.compilation.updatable_graph import ContextSource, UpdatableGraph
 from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 
@@ -36,12 +39,20 @@ from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 class ModelAclGraphManager310(ModelAclGraphManager):
     """310P target ACLGraph manager: MTP capture uses SpecDecoding metadata."""
 
-    def run_fullgraph(self, desc: BatchExecutionDescriptor) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
-        # MRv1 ``_model_forward`` synchronizes before speculative FULL replay so
-        # CPU→NPU refreshes of capture-stable buffers land before the graph.
-        if self.vllm_config.speculative_config is not None:
-            torch.npu.current_stream().synchronize()
-        return super().run_fullgraph(desc)
+    def _updatable_graph_replay(self, desc: BatchExecutionDescriptor, attn_metadata):
+        """Skip empty update↔compute handshake (no FIA/PA graph_task on 310P)."""
+        graph = self.graphs[desc]
+        assert isinstance(graph, UpdatableGraph)
+        resolved_tasks = graph.resolve_tasks(ContextSource(attn_metadata))
+        # 310P SpecDecoding FULL refreshes capture-stable buffers on the compute
+        # stream and registers no FIA/PA graph_task. An empty task list means
+        # update_stream is idle — skip the handshake (major MTP tax on 2B).
+        if resolved_tasks:
+            self.update_stream.wait_stream(torch.npu.current_stream())
+        ret = super(ModelAclGraphManager, self).run_fullgraph(desc)
+        if resolved_tasks:
+            graph.update(self.update_stream, resolved_tasks)
+        return ret
 
     def capture(
         self,
@@ -52,11 +63,11 @@ class ModelAclGraphManager310(ModelAclGraphManager):
         block_tables: BlockTables,
         attn_groups: list[list[AttentionGroup]],
         kv_cache_config: KVCacheConfig,
-        has_lora: bool = False,
         use_aux_hidden_state_outputs: bool = False,
         lora_capture_hook: Callable[[int, int, int], None] | None = None,
         progress_bar_desc: str = "Capturing CUDA graphs",
         pcp_manager: Any = None,
+        pp_handler: PPHandler | None = None,
     ) -> None:
         speculative = self.vllm_config.speculative_config is not None
         if not speculative or not self.cudagraph_mode.has_full_cudagraphs():
@@ -68,11 +79,11 @@ class ModelAclGraphManager310(ModelAclGraphManager):
                 block_tables,
                 attn_groups,
                 kv_cache_config,
-                has_lora=has_lora,
                 use_aux_hidden_state_outputs=use_aux_hidden_state_outputs,
                 lora_capture_hook=lora_capture_hook,
                 progress_bar_desc=progress_bar_desc,
                 pcp_manager=pcp_manager,
+                pp_handler=pp_handler,
             )
 
         # Lazy import: attention_v1 pulls DeviceOperator and circularizes at module load.
@@ -94,6 +105,7 @@ class ModelAclGraphManager310(ModelAclGraphManager):
             batch = orig_make_dummy(num_reqs, num_tokens, input_buffers_arg, **kwargs)
             # Uniform MTP verify: q_len = 1+K (>1). Decode-only graphs stay PA.
             if num_reqs > 0 and (num_tokens // num_reqs) > 1:
+                # TODO: Remove this override when 310P MTP capture uses DecodeOnly safely.
                 batch.attn_state = AscendAttentionState.SpecDecoding
             return batch
 
@@ -107,11 +119,11 @@ class ModelAclGraphManager310(ModelAclGraphManager):
                 block_tables,
                 attn_groups,
                 kv_cache_config,
-                has_lora=has_lora,
                 use_aux_hidden_state_outputs=use_aux_hidden_state_outputs,
                 lora_capture_hook=lora_capture_hook,
                 progress_bar_desc=progress_bar_desc,
                 pcp_manager=pcp_manager,
+                pp_handler=pp_handler,
             )
         finally:
             AscendInputBatch.make_dummy = orig_make_dummy  # type: ignore[method-assign]

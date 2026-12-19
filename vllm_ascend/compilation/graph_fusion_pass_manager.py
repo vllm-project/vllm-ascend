@@ -22,6 +22,7 @@ from vllm.compilation.passes.vllm_inductor_pass import VllmInductorPass
 from vllm.config import VllmConfig
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.utils import enable_sp
 
 
 class GraphFusionPassManager:
@@ -49,7 +50,7 @@ class GraphFusionPassManager:
         self.passes.append(pass_)
 
     def configure(self, config: VllmConfig):
-        from vllm_ascend.ascend_config import get_ascend_config
+        from vllm_ascend.ascend_config import get_ascend_config, is_mega_moe_supported
 
         # Consume the recursively validated config rather than re-reading the
         # raw additional_config dict (where e.g. "false" is truthy).
@@ -71,3 +72,10 @@ class GraphFusionPassManager:
             from .passes.muls_add_pass import MulsAddFusionPass
 
             self.passes.append(MulsAddFusionPass(config))
+        # MegaMoe holds the device AI CPU (KFC) comm resources; a second MC2 operator
+        # in the same graph fails (507018). Plain dispatch-FFN-combine does not.
+        fuse_gemm_comms = enable_sp(config) and not (get_ascend_config().enable_fused_mc2 and is_mega_moe_supported())
+        if fuse_gemm_comms and profile.supports(HardwareCapability.GRAPH_MM_REDUCE_SCATTER_FUSION):
+            from .passes.mm_reduce_scatter_fusion_pass import MatmulReduceScatterFusionPass
+
+            self.passes.append(MatmulReduceScatterFusionPass(config))

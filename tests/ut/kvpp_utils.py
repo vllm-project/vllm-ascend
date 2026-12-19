@@ -6,9 +6,12 @@ from types import SimpleNamespace
 from typing import Any
 
 import torch
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupSpec, KVCacheTensor, UniformTypeKVCacheSpecs
+from vllm.config import ParallelConfig
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor
 
+from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, UniformTypeKVCacheSpecs
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
+from vllm_ascend.core.kv_cache_placement import register_kvpp_draft_layers
 
 
 def layer_name(index):
@@ -19,13 +22,27 @@ def indexer_name(index):
     return f"model.layers.{index}.self_attn.indexer.k_cache"
 
 
-def make_kvpp_config(tp=3):
-    return SimpleNamespace(
+def _register_layers(config, specs, drafts):
+    context = {name: SimpleNamespace(impl=SimpleNamespace()) for name in specs}
+    config.compilation_config.static_forward_context = context
+    runner = SimpleNamespace(speculator=SimpleNamespace(draft_attn_layer_names=set(drafts)))
+    register_kvpp_draft_layers(config, runner, specs, is_last_pp_rank=True)
+
+
+def make_kvpp_config(tp=3, pcp=1):
+    speculative_config = SimpleNamespace(
+        method="mtp",
+        num_speculative_tokens_per_batch_size=None,
+    )
+    speculative_config.use_eagle = lambda: speculative_config.method in ("eagle", "eagle3", "mtp", "dflash", "dspark")
+    speculative_config.uses_target_hidden_states = speculative_config.use_eagle()
+    config = SimpleNamespace(
+        compilation_config=SimpleNamespace(),
         additional_config={"enable_kvpp": True},
-        parallel_config=SimpleNamespace(
+        parallel_config=ParallelConfig(
             tensor_parallel_size=tp,
             pipeline_parallel_size=1,
-            prefill_context_parallel_size=1,
+            prefill_context_parallel_size=pcp,
             decode_context_parallel_size=1,
         ),
         model_config=SimpleNamespace(
@@ -34,11 +51,13 @@ def make_kvpp_config(tp=3):
             use_mla=True,
             is_hybrid=False,
         ),
-        speculative_config=SimpleNamespace(method="mtp", num_speculative_tokens_per_batch_size=None),
+        speculative_config=speculative_config,
         kv_transfer_config=None,
         quant_config=None,
         cache_config=SimpleNamespace(cache_dtype="auto"),
     )
+    _register_layers(config, make_kvpp_specs(), [layer_name(17)])
+    return config
 
 
 def make_kvpp_specs():
@@ -61,19 +80,58 @@ def make_kvpp_specs():
     return specs
 
 
+def make_dspark_kvpp_case(tp=3, draft_names=None):
+    config = make_kvpp_config(tp)
+    config.speculative_config.method = "dspark"
+    config.speculative_config.draft_model_config = SimpleNamespace(hf_config=SimpleNamespace(num_hidden_layers=3))
+    config.speculative_config.num_speculative_tokens = 7
+    config.model_config.get_total_num_hidden_layers = lambda: 17
+    specs = make_kvpp_specs()
+    del specs[layer_name(17)]
+    # Qwen3 DSpark numbers its layers after the target. Its layer count is
+    # independent of the target's one MTP layer and of the draft token count.
+    drafts = tuple(draft_names) if draft_names is not None else tuple(layer_name(i) for i in range(17, 20))
+    for name in drafts:
+        specs[name] = FullAttentionSpec(block_size=2, num_kv_heads=2, head_size=8, dtype=torch.float16)
+    _register_layers(config, specs, drafts)
+    return config, specs, drafts
+
+
+def make_layer_cache_configs(specs, draft_names=()):
+    from vllm.v1.kv_cache_interface import KVCacheLayerConfig
+
+    from vllm_ascend.core.kv_cache_compat import legacy_manager_config
+
+    return {
+        name: KVCacheLayerConfig(
+            legacy_manager_config(spec), spec, is_draft=name in draft_names or getattr(spec, "is_draft", False)
+        )
+        for name, spec in specs.items()
+    }
+
+
 def make_cache_config(specs, num_blocks=3):
+    kv_cache_tensors = []
+    for name, spec in specs.items():
+        size = num_blocks * spec.page_size_bytes
+        if "shared_by" in KVCacheTensor.__dataclass_fields__:
+            # vLLM #51718 (0.28.0 release lane): one descriptor per shared layer.
+            kv_cache_tensors.append(
+                KVCacheTensor(size=size, shared_by=[name], offset=0, block_stride=spec.page_size_bytes)
+            )
+        else:
+            kv_cache_tensors.append(
+                KVCacheTensor(
+                    size=size,
+                    layers=[name],
+                    offset=0,
+                    layer_stride=spec.page_size_bytes,
+                    block_stride=spec.page_size_bytes,
+                )
+            )
     return KVCacheConfig(
         num_blocks=num_blocks,
-        kv_cache_tensors=[
-            KVCacheTensor(
-                size=num_blocks * spec.page_size_bytes,
-                layers=[name],
-                offset=0,
-                layer_stride=spec.page_size_bytes,
-                block_stride=spec.page_size_bytes,
-            )
-            for name, spec in specs.items()
-        ],
+        kv_cache_tensors=kv_cache_tensors,
         kv_cache_groups=[
             KVCacheGroupSpec(
                 layer_names=list(specs),
@@ -98,11 +156,10 @@ class ManualExecutor:
 
     def run_next(self):
         future, fn, args = self.pending.popleft()
-        future.set_result(fn(*args))
-
-    def fail_next(self, error):
-        future, _, _ = self.pending.popleft()
-        future.set_exception(error)
+        try:
+            future.set_result(fn(*args))
+        except Exception as error:
+            future.set_exception(error)
 
 
 def make_attention_cache_case(packed):
@@ -143,6 +200,10 @@ def make_attention_cache_case(packed):
     )
     config = make_kvpp_config(2)
     config.speculative_config = None
+    # The sparse-SFA-C8 reshape resolves the cache dtype from cache_config,
+    # and the packed MLA caches are int8; "auto" would fall back to the model
+    # dtype and fail on this fake config.
+    config.cache_config.cache_dtype = "int8"
     config.model_config.hf_config.model_type = "deepseek_v2"
     return config, specs, layers
 

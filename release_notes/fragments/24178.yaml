@@ -1,0 +1,6 @@
+pr: 24178
+entries:
+  - category: documentation
+    text: >-
+      The DeepSeek-V4.1-Flash deployment guide now shows how to configure
+      DSpark adaptive verification and draft ACL Graph execution on Ascend A3.

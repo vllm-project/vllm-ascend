@@ -1,6 +1,11 @@
 # User Guide
 
-This section provides comprehensive documentation for using vLLM Ascend in production environments.
+The vLLM Ascend user guide covers deployment with MindIE Motor and Volcano Kthena, the support matrix for models and features, configuration options, Runtime Guard anomaly detection, and release notes for production environments.
+
+## Deployment Guide
+
+- **[Using MindIE Motor](deployment_guide/using_mindie_motor.md)** — Deploy with MindIE Motor
+- **[Using Volcano Kthena](deployment_guide/using_volcano_kthena.md)** — Deploy with Volcano Kthena
 
 ## Support Matrix
 
@@ -10,19 +15,18 @@ This section provides comprehensive documentation for using vLLM Ascend in produ
 
 ## Configuration
 
+- **[Unified Output Directory](configuration/unified_output_directory.md)** — Configure paths for logs, caches, and diagnostic outputs
 - **[Environment Variables](configuration/env_vars.md)** — Configure vLLM Ascend via environment variables
 - **[Additional Configuration](configuration/additional_config.md)** — Additional configuration options
+- **[Runtime Configuration](configuration/runtime_config.md)** — Runtime Guard JSON configuration reference
 - **[MS Service Metric](ms_service_metric.md)** — Enable metrics and add vLLM Ascend metric points
 - **[Score Encoder Cache Manager](configuration/encoder_cache_manager.md)** — Configure score-based encoder caching for online and offline inference
 
 ## Feature Guide
 
-Explore detailed guides for vLLM Ascend features including graph mode, CPU binding, quantization, sleep mode, structured output, LoRA, expert parallelism load balancing, and more.
+- **[Runtime Guard](feature_guide/runtime_guard.md)** — Online anomaly detect / report / optional KV dump
 
-## Deployment Guide
-
-- **[Using Volcano Kthena](deployment_guide/using_volcano_kthena.md)** — Deploy with Volcano Kthena
-- **[Using MindIE Motor](deployment_guide/using_mindie_motor.md)** — Deploy with MindIE Motor
+Explore other guides for graph mode, CPU binding, quantization, sleep mode, structured output, LoRA, expert parallelism load balancing, and more.
 
 ## Release Notes
 

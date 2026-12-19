@@ -1,0 +1,7 @@
+pr: 24005
+entries:
+  - category: bugfix
+    text: >-
+      Fixed a case where AscendStoreConnector with a store-owned Mooncake transfer
+      engine could keep KV memory pinned during sleep and access stale KV data
+      after wake-up.
