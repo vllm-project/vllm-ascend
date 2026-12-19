@@ -134,6 +134,12 @@ class VllmbenchRunner:
 
     def _performance_verify(self):
         self._get_result()
+        failed = self.result.get("failed")
+        if failed is not None:
+            if isinstance(failed, str) and failed.isdecimal():
+                failed = int(failed)
+            assert type(failed) is int and failed >= 0, f"Invalid failed count {failed!r} in {self.result_filename}."
+            assert failed == 0, f"Cannot verify throughput with {failed} failed request(s). See {self.result_filename}."
         output_throughput = self.result["output_throughput"]
         assert float(output_throughput) >= self.baseline * self.threshold, (
             "Performance verification failed. "
