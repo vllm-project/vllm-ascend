@@ -428,8 +428,14 @@ presets:
       service IP and `IFACE_NAME` to its network interface. Use NPUs 4,5
       for Prefill and 6,7 for Decode (TP2 each).
 
-      Follow the linked Mooncake component guide to load the bundled Mooncake
-      library in each shell.
+      In each worker shell, add the installed Mooncake package directory to
+      the library search path before starting vLLM:
+
+      ```bash
+      mooncake_dir="$(python3 -c 'import mooncake; print(mooncake.__path__[0])')"
+      export LD_LIBRARY_PATH="${mooncake_dir}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+      ```
+
       To use local weights, mount the W8A8 checkpoint directory into the
       container and use its container path for both the model and tokenizer.
       Start the workers in separate shells with MooncakeConnectorV2. Once
@@ -716,8 +722,14 @@ presets:
       command so the child inherits the outer ID.
       Set `IFACE_NAME` and `MEMCACHE_CONFIG_DIR` inside the prepared container
       on each host. Load the Mooncake, MemCache and MemFabric library paths
-      in each shell. After startup, repeat a long prefix and verify pool hits
-      as described in section 5.3.3.
+      in each shell.
+
+      Wait for Prefill (port 30060) and Decode (port 30050) to return HTTP 200
+      on `/health`, then start the proxy on port 8000. Send two requests to
+      the proxy with model `qwen3.6`, the same long prefix and different suffixes.
+      Follow [section 5.3.3](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Qwen3.6-35B-A3B.html#533-start-and-verify-the-pooled-service)
+      to confirm from Prefill logs or metrics that the second request loaded
+      the prefix from MemCache.
 
   ascend_950dt_memcache_pd:
     label: 950DT MXFP8 1P1D MemCache (validation only)
