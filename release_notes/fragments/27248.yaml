@@ -1,0 +1,4 @@
+pr: 27248
+entries:
+  - category: bugfix
+    text: Disarmed `npugraph_ex` eager-path static kernel compilation once startup graph capture completes to prevent 30s+ synchronous `op_compiler` stalls during live serving.
