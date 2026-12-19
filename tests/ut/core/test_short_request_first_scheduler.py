@@ -106,6 +106,23 @@ def test_aged_long_promotes_over_short_after_wait():
         assert q._select_schedulable_queue() is q._long_queue
 
 
+def test_long_wait_deadline_with_continuous_short_arrivals():
+    clock = FakeClock()
+    with patch("vllm_ascend.core.short_request_first_scheduler.time", clock):
+        q = make_queue(long_max_wait_ms=125.0, immediate_predicate=lambda r: r.request_id == "hot")
+        q.add_request(long_req("l"))
+        for i in range(8):
+            q.add_request(short_req(str(i)))
+            assert q.pop_request().request_id == str(i)
+            clock.advance(1 / 64)
+        q.add_request(short_req("s"))
+        q.add_request(short_req("hot"))
+        assert q.pop_request().request_id == "hot"
+        assert q.pop_request().request_id == "l"
+        assert "l" not in q._long_enqueue_at
+        assert q.pop_request().request_id == "s"
+
+
 def test_no_aging_when_long_max_wait_is_zero():
     clock = FakeClock()
     with patch("vllm_ascend.core.short_request_first_scheduler.time", clock):
