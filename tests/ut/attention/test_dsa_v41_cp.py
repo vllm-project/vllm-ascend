@@ -386,8 +386,11 @@ def _projector(
     def exchange(destination, source, *, group):
         events.append("exchange")
         assert group is projector._parallel_o_proj.config.group.device_group
-        assert source.data_ptr() == projector._parallel_o_proj.all_gather_input.data_ptr()
-        assert destination.data_ptr() == projector._parallel_o_proj.all_gather_output.data_ptr()
+        assert source.data_ptr() == projector._parallel_o_proj.all_gather_input.data_ptr()  # type: ignore[union-attr]
+        assert (
+            destination.data_ptr()  # type: ignore[union-attr]
+            == projector._parallel_o_proj.all_gather_output.data_ptr()  # type: ignore[union-attr]
+        )
         peers = projector.peer_inputs
         torch.testing.assert_close(source, peers[rank])
         destination.copy_(torch.cat(peers))
@@ -395,8 +398,14 @@ def _projector(
     def scatter(destination, source, *, group):
         events.append("scatter")
         assert group is projector._parallel_o_proj.config.group.device_group
-        assert source.data_ptr() == projector._parallel_o_proj.reduce_scatter_input.data_ptr()
-        assert destination.data_ptr() == projector._parallel_o_proj.reduce_scatter_output.data_ptr()
+        assert (
+            source.data_ptr()  # type: ignore[union-attr]
+            == projector._parallel_o_proj.reduce_scatter_input.data_ptr()  # type: ignore[union-attr]
+        )
+        assert (
+            destination.data_ptr()  # type: ignore[union-attr]
+            == projector._parallel_o_proj.reduce_scatter_output.data_ptr()  # type: ignore[union-attr]
+        )
         destination.copy_(reduce(source).chunk(world)[rank])
 
     group.all_reduce = reduce
@@ -607,7 +616,7 @@ def _batch(world, rank, scenario, *, decode_sharded=False):
     for peer, ids in enumerate(rows):
         gathered_slots[peer, : len(ids)] = slots[ids]
     context = AscendPCPAttentionContext(
-        global_batch=global_batch,
+        global_batch=global_batch,  # type: ignore[arg-type]
         global_block_tables=(tables, tables if scenario == "dummy" else tables + 16),
         global_slot_mappings=torch.stack([global_slots, torch.where(global_slots >= 0, global_slots + 128, -1)]),
         hidden_restore_idx=restore,
@@ -650,6 +659,7 @@ def _batch(world, rank, scenario, *, decode_sharded=False):
         attn_state=scenario,
         pcp_context=context,
         pcp_cache_group_idx=0,
+        pcp_partitioned=True,
     )
     return SimpleNamespace(
         local=local,
@@ -988,7 +998,10 @@ class TestPCPMetadata:
         common = _batch(2, 0, "decode").local
         # Replicated drafts keep rank-local slots, unlike target PCP batches.
         common = common.replace(
-            slot_mapping=common.slot_mapping[: common.num_input_tokens], pcp_context=None, pcp_cache_group_idx=None
+            slot_mapping=common.slot_mapping[: common.num_input_tokens],
+            pcp_context=None,
+            pcp_cache_group_idx=None,
+            pcp_partitioned=False,
         )
         for builder in builders().values():
             metadata = builder.build(0, common)
@@ -1186,8 +1199,8 @@ class TestPCPBatchLifecycle:
         monkeypatch.setattr(dsa_v41, "scatter_cache_sk", lambda *args: None)
         impl = dsa_v41_cp.AscendDSAV41PCPImpl.__new__(dsa_v41_cp.AscendDSAV41PCPImpl)
         impl.role = SimpleNamespace(compress_ratio=ratio)
-        impl._quantize_indexer_query = lambda *args: None
-        impl._compress_local_c2 = lambda *args: hidden_states
+        impl._quantize_indexer_query = lambda *args: None  # type: ignore[method-assign]
+        impl._compress_local_c2 = lambda *args: hidden_states  # type: ignore[method-assign]
         impl._compress_and_write_caches(attn, hidden_states, None, None, local_metadata, global_metadata)
         assert seen == [num_rows, num_rows]
 
@@ -1305,7 +1318,7 @@ class TestPCPBatchLifecycle:
         indexer.owns_k, indexer.width, indexer.rope_width = True, 2, 2
         indexer.packed_cache_ops = None
         indexer.wk, indexer.k_norm = _linear(2, 2).to(torch.bfloat16), torch.nn.Identity()
-        indexer.k_cache = SimpleNamespace(kv_cache=(k_cache, scale_cache))
+        indexer.k_cache = SimpleNamespace(kv_cache=(k_cache, scale_cache))  # type: ignore[assignment]
         attn.indexer = indexer
         compressor = DeepseekV41Compressor.__new__(DeepseekV41Compressor)
         torch.nn.Module.__init__(compressor)
@@ -1362,7 +1375,7 @@ class TestPCPBatchLifecycle:
                 def qsmla(q, *args, **kwargs):
                     return q.clone()
 
-            attn.packed_cache_ops = indexer.packed_cache_ops = PackedBackend()
+            attn.packed_cache_ops = indexer.packed_cache_ops = PackedBackend()  # type: ignore[assignment]
             indexer.k_cache_folded = None
             attn.window_size = 4
 
@@ -1841,7 +1854,7 @@ def test_flashmla_decode_preserves_rows_without_smla_plans(builders, monkeypatch
         ),
     )
 
-    common = _batch(2, 0, "decode").local.replace(causal=not draft, pcp_context=None)
+    common = _batch(2, 0, "decode").local.replace(causal=not draft, pcp_context=None, pcp_partitioned=False)
     with builder.defer_device_metadata(in_graph=True):
         result = builder.build(0, common, full_graph_mode=True)
     assert result.a5_smla_plans is None
@@ -1873,7 +1886,7 @@ def test_a5_noncausal_draft_plan_keeps_actual_window_lengths(builders, monkeypat
         return torch.ones(dsa_v41.V41_METADATA_BUFFER_SIZE, dtype=torch.int32)
 
     builder._device_backend = SimpleNamespace(mixed_quant_sparse_flash_mla_metadata=plan)
-    common = _batch(2, 0, "decode").local.replace(causal=False, pcp_context=None)
+    common = _batch(2, 0, "decode").local.replace(causal=False, pcp_context=None, pcp_partitioned=False)
     with dsa_v41.AscendDSAV41MetadataBuilder.defer_device_metadata(builder, in_graph=in_graph):
         result = dsa_v41.AscendDSAV41MetadataBuilder.build(builder, 0, common)
     tasks = builder.take_device_metadata_tasks()
@@ -1904,7 +1917,7 @@ def test_a5_async_plans_reject_unsupported_visibility_contract(
     text.candidate_topk_blocks = candidate_blocks
     text.candidate_block_size = candidate_width
     builder._device_backend = Mock()
-    common = _batch(2, 0, "decode").local.replace(pcp_context=None)
+    common = _batch(2, 0, "decode").local.replace(pcp_context=None, pcp_partitioned=False)
     with pytest.raises(ValueError, match=error):
         dsa_v41.AscendDSAV41MetadataBuilder.build(builder, 0, common)
     builder._device_backend.mixed_quant_sparse_flash_mla_metadata.assert_not_called()

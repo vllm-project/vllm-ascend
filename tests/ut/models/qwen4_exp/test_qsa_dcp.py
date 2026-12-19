@@ -36,6 +36,7 @@ def _gather_inputs(page, lengths, table, local, seq_lens, allocated):
     common.block_table_tensor = table[local]
     if allocated is not None:
         common.pcp_cache_group_idx = 0
+        common.pcp_partitioned = True
         common.pcp_context = SimpleNamespace(
             global_batch=SimpleNamespace(num_reqs=len(lengths), seq_lens_cpu_upper_bound=lengths),
             global_block_tables=(table,),
@@ -98,7 +99,7 @@ def test_topk_overlaps_main_gathers(monkeypatch, index_capacity, main_capacity, 
     indexer.raw_key_cache = SimpleNamespace(prefix="raw")
     indexer.token_topk = indexer.compress_ratio = 4
     indexer.skip_topk = False
-    indexer._update_and_compress = lambda *_, pcp_payload: None
+    indexer._update_and_compress = lambda *_, pcp_payload: None  # type: ignore[method-assign]
 
     def batches(capacity, ratio):
         # One page per request lets the two plans split at independent boundaries.
@@ -128,7 +129,7 @@ def test_topk_overlaps_main_gathers(monkeypatch, index_capacity, main_capacity, 
     monkeypatch.setattr(qsa, "qsa_gbsa_attention", attention)
     out = torch.full((n + 1, indexer.output_width), 99, dtype=torch.int32)
     impl = qsa.AscendQSAImpl(1, 1, 1.0, 1, "auto")
-    impl.do_kv_cache_update = lambda *_: events.append("store")
+    impl.do_kv_cache_update = lambda *_: events.append("store")  # type: ignore[method-assign]
     layer = qsa.AscendQwen4ExpQSAAttention.__new__(qsa.AscendQwen4ExpQSAAttention)
     torch.nn.Module.__init__(layer)
     layer.layer_name = "main"
@@ -145,7 +146,7 @@ def test_topk_overlaps_main_gathers(monkeypatch, index_capacity, main_capacity, 
     assert (out[:n, 1:] == -1).all()
     assert (out[n:] == 99).all()
     if index_capacity > main_capacity:
-        indexer.project_qk = lambda hidden, pos: (hidden, hidden)
+        indexer.project_qk = lambda hidden, pos: (hidden, hidden)  # type: ignore[assignment, method-assign]
         fresh, _ = indexer(query, side.logical_positions, attn=layer)
         torch.testing.assert_close(fresh, out[:n])
         events.clear()

@@ -41,7 +41,7 @@ from vllm_ascend.core.kv_cache_compat import (
     get_group_layout,
 )
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
-from vllm_ascend.utils import get_kv_cache_tensor_layers
+from vllm_ascend.utils import get_kv_cache_tensor_layers, vllm_version_is
 
 
 def _make_int8_block_view(
@@ -192,7 +192,7 @@ class AscendOffloadingConnectorWorker(OffloadingConnectorWorker):
             if requires_layout_adaptation:
                 break
 
-        if not requires_layout_adaptation:
+        if not requires_layout_adaptation and vllm_version_is("0.35.0"):
             super().register_kv_caches(kv_caches)  # type: ignore[arg-type]
             return
 
