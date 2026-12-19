@@ -79,6 +79,7 @@ class TestEnvVariables(TestBase):
             "COMPILE_CUSTOM_KERNELS": True,
             "VERBOSE": False,
             "VLLM_ASCEND_HISPARSE_MAPPED_RESTORE_ON_HOST_WRITER": True,
+            "VLLM_ASCEND_HISPARSE_ADMISSION_HOLD": True,
         }
         # Fail loudly if a boolean variable is added without covering it here.
         self.assertEqual(set(expected_defaults), self.boolean_vars)

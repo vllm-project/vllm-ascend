@@ -39,6 +39,10 @@ if (
     import vllm_ascend.patch.platform.patch_flash_hisparse  # noqa
     import vllm_ascend.patch.platform.patch_mamba_block_aligned_split  # noqa
 
+# HiSparse Decode: admit an import only when the pool can keep it resident.
+if supports_hybrid_hisparse_core():
+    import vllm_ascend.patch.platform.patch_hisparse_admission_hold  # noqa
+
 if profile.supports(HardwareCapability.STANDARD_MAMBA_PATCH):
     import vllm_ascend.patch.platform.patch_mamba_config  # noqa
 else:
@@ -125,6 +129,30 @@ import vllm_ascend.patch.platform.patch_example_connector  # noqa
 # Upstream plan: contribute physical-block accounting to vLLM and remove this
 # patch once both supported vLLM versions cover first-time and shared-block
 # admission accounting.
+
+# ** File: platform/patch_hisparse_admission_hold.py **
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   1. `vllm.v1.core.single_type_kv_cache_manager.HiSparseSourceManager.get_num_blocks_to_allocate`
+#    Why:
+#       Core admits a HiSparse import when the pool has enough free pages, but
+#       pages that live requests released while staying resident also count as
+#       free. A long-context import that needs them is admitted, the request
+#       decodes from Host rows and the whole batch runs on the slower row-fetch
+#       decode graph. The method offers no hook between reading the free-page
+#       count and sizing the import.
+#    How:
+#       The patch installs Core's method with one addition: with
+#       `VLLM_ASCEND_HISPARSE_ADMISSION_HOLD=1` (default) the free pages are
+#       reduced by the transition watermark and the pages that all live requests
+#       still have resident before Core's comparison. Two anchor lines of Core's
+#       method are checked and Core is left untouched when they changed. With
+#       the variable set to "0" the method behaves like Core's.
+#    Related PR (if no, explain why):
+#       No upstream PR. The rule depends on the device residency policy of the
+#       Ascend HiSparse backend.
+#    Future Plan:
+#       Propose a residency-aware admission in vLLM core and remove the patch
+#       when both supported vLLM versions carry it.
 
 import vllm_ascend.patch.platform.patch_kv_cache_coordinator  # noqa: F401,E402
 

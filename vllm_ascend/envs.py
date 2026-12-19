@@ -97,6 +97,11 @@ env_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ASCEND_HISPARSE_MAPPED_RESTORE_ON_HOST_WRITER": lambda: _bool_env(
         "VLLM_ASCEND_HISPARSE_MAPPED_RESTORE_ON_HOST_WRITER", True
     ),
+    # HiSparse Decode: admit an imported request only when the free pages also
+    # cover the transition watermark and the pages that live requests still
+    # have resident. "1" applies the hold (default), "0" uses Core's admission,
+    # which counts the resident pages of live requests as free. Not sensitive.
+    "VLLM_ASCEND_HISPARSE_ADMISSION_HOLD": lambda: _bool_env("VLLM_ASCEND_HISPARSE_ADMISSION_HOLD", True),
 }
 
 # end-env-vars-definition
