@@ -28,7 +28,7 @@ both outputs and all cache bytes against native quantization and scatter.
   `index_query_out` optionally supplies the contiguous query region next to
   `index_key_out`, allowing both to be quantized in one native call without
   concatenating or quantizing the query a second time.
-- **Location**: `vllm_ascend/ops/triton/msa/minimax_qknorm_rope_cache.py` — `_minimax_qknorm_rope_cache_kernel`, wrapper `minimax_qknorm_rope_cache`.
+- **Location**: `vllm_ascend/ops/triton/msa/minimax_qknorm_rope_cache.py` contains the cyclic and tiled kernels. Both use the public wrapper `minimax_qknorm_rope_cache`.
 - **Compact A8C4 caches**: `compact_a8c4=True` suppresses
   the dense FP8 K/V writes. `a8c4_cache` supplies packed data and scale views
   in the same accounted D80 physical page. Both prefill and decode then
@@ -39,12 +39,38 @@ both outputs and all cache bytes against native quantization and scatter.
   page offsets. It uses the same scales, ties-to-even rules and negative
   slot handling as the fused writer. Pure decode keeps the one-kernel path.
 - **Algorithm flow**:
-  1. The grid uses `min(num_tokens, vector_core_count)` programs. Each program handles tokens cyclically and vectorizes Q/K and index Q/K along contiguous head rows. The four normalization weights and Gemma scales are prepared before the token loop and reused across its iterations.
+  1. The default grid uses `min(num_tokens, vector_core_count)` programs. Each program handles tokens cyclically and vectorizes Q/K and index Q/K along contiguous head rows. The four normalization weights and Gemma scales are prepared before the token loop and reused across its iterations. The A5 MXFP4 path below can instead assign separate tiles to each output group.
   2. Cos/sin is loaded from the RoPE cache by `positions`. The RoPE lookup requires no separate gather.
   3. INT8 index mode (`index_scale` given): the post-RoPE FP32 index K is rounded through BF16 and back — matching the separate A8C8 path, which quantizes the post-Rope BF16 tensor — then the per-token abs-max scale is computed (`max|x| * (1/127)`, zero-amplitude tokens get 1.0), values are rounded to nearest-even (hand-written because Triton's float-to-int cast truncates), clipped to `[-127, 127]`, and the int8 row plus its scale are stored in the same launch.
   4. INT8 main-cache mode (`k_scale`/`v_scale` given): main K is quantized per (token, head) and V is divided by the static per-channel `v_scale` table in-register, per the GBSA quantType=7 write contract.
   5. The model calls this through the opaque op `minimax_m3_fused_sparse_forward`, then runs the indexer and sparse attention. The original cache-insertion path is not called again.
 - **Supported modes**: BF16 NPU input, main and index head dimension 128, at most 262144 tokens including graph padding. Packed `[Q | K | V | index Q | index K]` projections and separate QKV/index projections are both supported. The main K/V caches may additionally be INT8 (GBSA quantType=7 KV cache with the `k_scale` ledger and static `v_scale` table), and the index cache may independently be INT8 with its C8 cache-spec FP32 scale companion; the kernel signature is unchanged — `INDEX_INT8`/`KV_INT8` are `tl.constexpr`s and the launch always passes tensors, using the caches themselves as dummy pointers when no ledger is given. Other shapes keep the existing prepare path.
+
+### A5 MXFP4 tiling
+
+The tiled kernel handles BF16 projections with 16 main query heads, one KV head,
+FP8 queries, and 128-token cache pages on devices with 56 or 64 vector cores.
+It requires packed MXFP4 index outputs. Main K/V use compact A8C4 or dense
+FP8 with a token stride of 128. Other layouts retain the cyclic implementation.
+
+| Scheduled rows including padding | Main Q tile | Index Q/K tile | Main K/V tile | Scheduling |
+| --- | ---: | ---: | ---: | --- |
+| Decode 32–66 | 4 | 3 | 4 | Disjoint program ranges |
+| Decode 67–512 | 2 | 4 | 8 | Disjoint program ranges |
+| Prefill from 4096, dense FP8 | 4 | 32 | 32 | Fixed grid, each program iterates over the three groups |
+
+At 64 rows the three groups use 16, 22 and 16 programs in one launch.
+Each tile reuses the RoPE lookup across its heads. The compact writer keeps
+the quotient in FP32 after rounding the group scale through BF16. Rounding
+the quotient through BF16 as well can change the E2M1 code at a midpoint.
+Adjacent codes are packed with a split and a shift. The page layout stays
+unchanged. Queries include padded rows, while cache writes require a row
+below the actual count and a nonnegative slot in the corresponding mapping.
+
+The tile dimensions are compile-time constants. A change of scheduling
+range or main cache format can compile a new variant. The token and slot
+counts stay dynamic within each variant. Existing callers and graph capture
+use the same wrapper. The tiled path has no additional workspace or launch.
 
 ## Parameters
 
@@ -92,6 +118,7 @@ both outputs and all cache bytes against native quantization and scatter.
 pytest -q tests/ut/models/minimax_m3
 pytest -q tests/e2e/pull_request/one_card/test_minimax_qknorm_rope_cache.py
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_minimax_qknorm_rope_cache_int8.py
+pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_minimax_qknorm_rope_cache_fp8.py
 ```
 
 Unit tests cover the fusion guard, fallback, dummy and fake forwards, separate index projections, and cache-insertion order. NPU tests cover 1 to 8192 tokens, several head layouts, partial and full RoPE, shuffled and negative slots, untouched cache regions, non-contiguous inputs, empty inputs, and graph replay after `positions` or slots change. A3 large-prefill validation additionally samples output/cache correctness and latency at 32768, 65536, 131072, and 262144 tokens. Dynamic-cache cases use 3, 64, 5392, and 8192 blocks. Two FP8 cases are skipped when A5 is not available.
