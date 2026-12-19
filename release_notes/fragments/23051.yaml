@@ -1,0 +1,12 @@
+pr: 23051
+entries:
+  - category: feature
+    text: >-
+      Added experimental NOVA-KV 2-bit KV cache quantization for calibrated
+      dense Qwen3.5 D256 full attention on Ascend 950. Select
+      --kv-cache-dtype nova_kv_2bit with Model Runner V2. Place the v2
+      codebooks under nova_kv/ in the local model directory.
+      Both keys and values use four-dimensional vector quantization with
+      independent FP16 codebooks. Historical tokens have no retained BF16
+      window. The backend supports asynchronous scheduling, FlashComm1
+      and fixed-width Qwen MTP with a separate BF16 draft cache.

@@ -118,6 +118,7 @@ from vllm_ascend.observability.runtime_guard.processor import RuntimeGuardProces
 from vllm_ascend.ops.rotary_embedding import set_cos_and_sin, update_cos_sin
 from vllm_ascend.ops.tilelang import HAS_TILELANG
 from vllm_ascend.platform import QWEN_FA3_TARGETS
+from vllm_ascend.quantization.methods.kv_cache.nova_kv import is_nova_kv
 from vllm_ascend.utils import (
     create_hccl_pg_options,
     enable_sfa_dcp_sharded_indexer,
@@ -403,6 +404,13 @@ class NPUModelRunner(GPUModelRunner):
         if self.compilation_config.cudagraph_mode != CUDAGraphMode.NONE:
             self._start_dump_data()
         self.model_state.prompt_logprobs_worker = self.prompt_logprobs_worker
+        if is_nova_kv(self.vllm_config):
+            from vllm_ascend.quantization.methods.kv_cache.nova_kv.gqa import prepare_nova_kv
+
+            # Account for resident codebooks and scratch before KV capacity profiling.
+            before = torch.npu.memory_allocated(self.device)
+            prepare_nova_kv(self.compilation_config.static_forward_context, self.vllm_config, self.device)
+            self.model_memory_usage += torch.npu.memory_allocated(self.device) - before
         if HAS_TILELANG:
             layers = [
                 layer
@@ -642,6 +650,15 @@ class NPUModelRunner(GPUModelRunner):
             )
             layers = self.vllm_config.compilation_config.static_forward_context
             kernel_config = getattr(self.vllm_config, "kernel_config", None)
+            if (
+                is_nova_kv(self.vllm_config)
+                and registry is not None
+                and getattr(kernel_config, "enable_jit_warmup", True)
+            ):
+                from vllm_ascend.quantization.methods.kv_cache.nova_kv.config import decode_capture_sizes
+                from vllm_ascend.quantization.methods.kv_cache.nova_kv.gqa import register_nova_kv
+
+                register_nova_kv(layers, decode_capture_sizes(self.vllm_config))
             if HAS_TILELANG and any(getattr(layer, "_requires_kda_state_copy", False) for layer in layers.values()):
                 from vllm_ascend.ops.tilelang.kimi.kda_recoverssm import register_kda_verify
 

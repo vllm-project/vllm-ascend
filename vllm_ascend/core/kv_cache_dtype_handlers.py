@@ -98,3 +98,16 @@ class Hif8AscendHandler:
 
     def quant_mode(self):
         return KVQuantMode.CUSTOM
+
+
+@register_kv_cache_dtype("nova_kv_2bit")
+class NovaKVAscendHandler:
+    """The per-layer packed spec describes the index and scale planes."""
+
+    name = "nova_kv_2bit"
+
+    def torch_dtype(self) -> torch.dtype:
+        return torch.uint8
+
+    def quant_mode(self):
+        return KVQuantMode.CUSTOM

@@ -465,7 +465,14 @@ class NPUPlatform(Platform):
 
     @classmethod
     def get_attn_backend_cls(cls, selected_backend, attn_selector_config, num_heads: int | None = None):
-        backend = cls._select_attn_backend_cls(attn_selector_config)
+        from vllm_ascend.core.kv_cache_dtype_handlers import NovaKVAscendHandler
+
+        if getattr(attn_selector_config, "kv_cache_dtype", None) == NovaKVAscendHandler.name:
+            from vllm_ascend.attention.attention_nova_kv import select_nova_kv_backend
+
+            backend = select_nova_kv_backend(selected_backend, attn_selector_config)
+        else:
+            backend = cls._select_attn_backend_cls(attn_selector_config)
         # Upstream rejects a dtype the selected backend cannot store from
         # get_valid_backends, which get_attn_backend_cls calls
         # (vllm/platforms/rocm.py:594). Ascend selects its backend with a lookup
@@ -931,6 +938,9 @@ class NPUPlatform(Platform):
             compile_backend=cls.get_compile_backend(),
             enable_shared_expert_dp=ascend_config.enable_shared_expert_dp,
         )
+        from vllm_ascend.quantization.methods.kv_cache.nova_kv.config import validate_nova_kv
+
+        validate_nova_kv(vllm_config)
 
         # 8.Setup worker class and scheduler (ascend_config -> vllm_config).
         _setup_worker_and_scheduler(vllm_config, ascend_config)

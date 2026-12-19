@@ -98,6 +98,8 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     reshape_kv_cache_tensors_for_sparse_kv_offload,
 )
 from vllm_ascend.models.qwen4_exp.cache_config import build_qwen4_kv_cache_layout
+from vllm_ascend.quantization.methods.kv_cache.nova_kv import NOVA_KV_CACHE_DTYPE
+from vllm_ascend.quantization.methods.kv_cache.nova_kv.cache import nova_kv_cache_spec
 from vllm_ascend.quantization.methods.kv_cache.turboquant.cache import uses_turboquant_groups
 from vllm_ascend.quantization.utils import enable_fa_quant
 from vllm_ascend.utils import (
@@ -231,6 +233,10 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
         if full_attention and is_qfa_int8_kv_quant(vllm_config):
             spec = qfa_int8_cache_spec(spec)
         spec = bridge_attention_layout(replace(configs[layer_name], spec=spec))
+        if getattr(attn_module, "kv_cache_dtype", None) == NOVA_KV_CACHE_DTYPE:
+            # Keep packed pages out of dense Attention/Mamba padding, including with a BF16 draft.
+            kv_cache_spec[layer_name] = nova_kv_cache_spec(spec, full_attention=full_attention, layer_name=layer_name)
+            continue
         kv_cache_spec[layer_name] = spec
         is_hisparse_mla = type(spec) is MLAAttentionSpec and hisparse_enabled
         if (
