@@ -170,7 +170,7 @@ public:
     __aicore__ inline void MergeWorkspaceKv(const RunInfo &info, int32_t cacheBase, int32_t totalRows,
                                             int64_t s2Start, int64_t &mergeCount);
     __aicore__ inline void CopyOutMrgeResultOptimized(int64_t mte2Size, int64_t mte3Size, int64_t s2GmStartOffset,
-        int64_t mergeMte3Idx, const RunInfo& kvVecRunInfo);
+        int64_t mergeMte3Idx, const RunInfo& kvVecRunInfo, bool ready = false, bool packTiles = false);
     __aicore__ inline void CastKvRowsToHalf(LocalTensor<half> dst, LocalTensor<KV_T> src, uint32_t rows);
     __aicore__ inline uint32_t RawKvSlot(uint32_t index) const
     {
@@ -1599,12 +1599,27 @@ __aicore__ inline bool QSFAVectorService<QSFAT>::PrepareAddressBatch( int64_t to
             largeTableCount_ = tableCount;
             SetFlag<HardEvent::MTE2_S>(6);
             WaitFlag<HardEvent::MTE2_S>(6);
-            largeTableValid_ = true;
-            for (int32_t i = 0; i < tableCount; ++i) {
-                const int32_t pageId = table.GetValue(i);
-                if (pageId < 0 || pageId > (INT32_MAX - 127) / 128) {
-                    largeTableValid_ = false;
-                    break;
+            // Reuse the now-dead index reduction storage for a complete 4 KiB page window.
+            // All legal physical page numbers are exactly representable in FP32.
+            if (QSFAT::noRope && tableCount == ADDRESS_TABLE_CACHE_PAGES && span >= ADDRESS_TABLE_CACHE_PAGES) {
+                SetFlag<HardEvent::MTE2_V>(6);
+                WaitFlag<HardEvent::MTE2_V>(6);
+                Cast(values, table, RoundMode::CAST_NONE, ADDRESS_TABLE_CACHE_PAGES);
+                PipeBarrier<PIPE_V>();
+                ReduceMin(bounds, values, reduceWork, ADDRESS_TABLE_CACHE_PAGES, false);
+                PipeBarrier<PIPE_V>();
+                ReduceMax(bounds[8], values, reduceWork, ADDRESS_TABLE_CACHE_PAGES, false);
+                SetFlag<HardEvent::V_S>(6);
+                WaitFlag<HardEvent::V_S>(6);
+                largeTableValid_ = bounds.GetValue(0) >= 0 && bounds.GetValue(8) <= (INT32_MAX - 127) / 128;
+            } else {
+                largeTableValid_ = true;
+                for (int32_t i = 0; i < tableCount; ++i) {
+                    const int32_t pageId = table.GetValue(i);
+                    if (pageId < 0 || pageId > (INT32_MAX - 127) / 128) {
+                        largeTableValid_ = false;
+                        break;
+                    }
                 }
             }
         }
@@ -1729,7 +1744,14 @@ __aicore__ inline bool QSFAVectorService<QSFAT>::PrepareQueryAddresses(int64_t t
         params.srcStride = 256 * sizeof(int32_t);
         DataCopyPad(indices, topkGm_[topkBase + GetSubBlockIdx() * 256], params, padding);
     }
+    // Zero-pad a nearly full 128-index group only within the final DMA block.
+    // The extra addresses reference page zero and are never consumed by KV gather.
+    const int32_t pad = span - count;
+    const bool finishGroup = QSFAT::noRope && tail >= 128 && pad > 0 && pad < 8;
     if (tail >= 128) {
+        if (finishGroup) {
+            padding = DataCopyPadExtParams<int32_t>{true, 0, static_cast<uint8_t>(pad), 0};
+        }
         params.blockCount = 1;
         params.blockLen = tail * sizeof(int32_t);
         params.srcStride = 0;
@@ -1737,7 +1759,7 @@ __aicore__ inline bool QSFAVectorService<QSFAT>::PrepareQueryAddresses(int64_t t
     }
     SetFlag<HardEvent::MTE2_V>(6);
     WaitFlag<HardEvent::MTE2_V>(6);
-    int32_t full = (count / 128) * 128;
+    int32_t full = finishGroup ? span : (count / 128) * 128;
     if (full > 0) {
         // Validate before Gather: negative/sentinel and causal-filtered
         // indices use the existing compaction/termination path instead.
@@ -1953,40 +1975,74 @@ __aicore__ inline void QSFAVectorService<QSFAT>::MergeKvOptimized(const RunInfo&
                 const DataCopyExtParams singleRow{1, combineBytes_, 0, 0, 0};
                 DataCopyExtParams rowPair{2, combineBytes_, 0, 0, 0};
                 const DataCopyPadExtParams<KV_T> kvPadding{true, 0, 16, 0};
-                const int32_t rowsPerSlot = QSFAT::noRope ? LIMIT_DEAL_ROW : rawSlotRows_;
-                for (int32_t row = 0; row < totalRows; row += rowsPerSlot) {
-                    const int32_t rows = totalRows - row < rowsPerSlot ? totalRows - row : rowsPerSlot;
-                    const uint32_t slot = RawKvSlot(qsfaMergeMte3Idx);
-                    WaitFlag<HardEvent::MTE3_MTE2>(slot);
-                    const int64_t ubBase = slot * mte2SlotElems_;
-                    LocalTensor<int32_t> physicalRows = v0ValidSizeUb_[512 + queryCacheBase + row];
-                    // The address preparation validated the entire cached prefix.
-                    int32_t j = 0;
-                    for (; j + 1 < rows; j += 2) {
-                        const int64_t first = physicalRows.GetValue(j);
-                        const int64_t second = physicalRows.GetValue(j + 1);
-                        const int64_t lower = first < second ? first : second;
-                        const int64_t gap = first > second ? first - second : second - first;
-                        const int64_t stride = (gap - 1) * combineBytes_;
-                        LocalTensor<KV_T> dst = kvMergUb_[ubBase + j * combineDimAlign_];
-                        if (stride >= 0 && stride < INT32_MAX) {
-                            rowPair.srcStride = static_cast<uint32_t>(stride);
-                            DataCopyPad(dst, keyGm_[lower * combineBytes_], rowPair, kvPadding);
-                        } else {
-                            DataCopyPad(dst, keyGm_[first * combineBytes_], singleRow, kvPadding);
-                            DataCopyPad(dst[combineDimAlign_], keyGm_[second * combineBytes_], singleRow, kvPadding);
+                // Use a single NZ write for two complete tiles in batched prefill. Otherwise
+                // overlap the next raw slot with conversion on a full page window or a sparse tail.
+                constexpr bool noRopeBf16 = QSFAT::noRope && IsSameType<K_ROPE_T, bfloat16_t>::value;
+                const bool fullWindow = constInfo.maxBlockNumPerBatch == ADDRESS_TABLE_CACHE_PAGES;
+                const bool shortQuery = kvVecRunInfo.actS1Size < s2BaseSize_;
+                const bool packTiles = noRopeBf16 && fullWindow && !shortQuery && constInfo.batchSize > 1 &&
+                    totalRows % (2 * LIMIT_DEAL_ROW) == 0;
+                const bool lookAhead = noRopeBf16 && !packTiles && (fullWindow ||
+                    (shortQuery && constInfo.maxBlockNumPerBatch > ADDRESS_TABLE_CACHE_PAGES &&
+                     sparseBlockCount_ % s2BaseSize_ != 0));
+                const bool readPairs = lookAhead && fullWindow && shortQuery && (queryCacheBase & 1) == 0;
+                const int32_t rowsPerSlot = QSFAT::noRope ? (packTiles ? 2 : 1) * LIMIT_DEAL_ROW : rawSlotRows_;
+                // Drain the final in-flight slot even when the last group is partial.
+                const int32_t stop = totalRows + (lookAhead ? rowsPerSlot : 0);
+                for (int32_t row = 0; row < stop; row += rowsPerSlot) {
+                    if (row < totalRows) {
+                        const int32_t rows = totalRows - row < rowsPerSlot ? totalRows - row : rowsPerSlot;
+                        const uint32_t slot = RawKvSlot(row / rowsPerSlot);
+                        WaitFlag<HardEvent::MTE3_MTE2>(slot);
+                        const int64_t ubBase = slot * mte2SlotElems_;
+                        LocalTensor<int32_t> physicalRows = v0ValidSizeUb_[512 + queryCacheBase + row];
+                        // The address preparation validated the entire cached prefix.
+                        int32_t j = 0;
+                        for (; j + 1 < rows; j += 2) {
+                            int64_t first;
+                            int64_t second;
+                            if (readPairs) {
+                                // Aligned pair on A3, with the first row ID in the low word.
+                                const uint64_t ids = physicalRows.template ReinterpretCast<uint64_t>().GetValue(j >> 1);
+                                first = static_cast<uint32_t>(ids);
+                                second = static_cast<uint32_t>(ids >> 32);
+                            } else {
+                                first = physicalRows.GetValue(j);
+                                second = physicalRows.GetValue(j + 1);
+                            }
+                            const int64_t lower = first < second ? first : second;
+                            const int64_t gap = first > second ? first - second : second - first;
+                            const int64_t stride = (gap - 1) * combineBytes_;
+                            LocalTensor<KV_T> dst = kvMergUb_[ubBase + j * combineDimAlign_];
+                            if (stride >= 0 && stride < INT32_MAX) {
+                                rowPair.srcStride = static_cast<uint32_t>(stride);
+                                DataCopyPad(dst, keyGm_[lower * combineBytes_], rowPair, kvPadding);
+                            } else {
+                                DataCopyPad(dst, keyGm_[first * combineBytes_], singleRow, kvPadding);
+                                DataCopyPad(dst[combineDimAlign_], keyGm_[second * combineBytes_], singleRow, kvPadding);
+                            }
+                        }
+                        if (j < rows) {
+                            const int64_t last = physicalRows.GetValue(j);
+                            DataCopyPad(kvMergUb_[ubBase + j * combineDimAlign_], keyGm_[last * combineBytes_],
+                                        singleRow, kvPadding);
+                        }
+                        if (lookAhead) {
+                            SetFlag<HardEvent::MTE2_V>(slot);
                         }
                     }
-                    if (j < rows) {
-                        const int64_t last = physicalRows.GetValue(j);
-                        DataCopyPad(kvMergUb_[ubBase + j * combineDimAlign_], keyGm_[last * combineBytes_],
-                                    singleRow, kvPadding);
+                    if (lookAhead) {
+                        if (row == 0) {
+                            continue;
+                        }
+                        WaitFlag<HardEvent::MTE2_V>(RawKvSlot(qsfaMergeMte3Idx));
                     }
-                    qsfaMte2Size += rows;
+                    const int32_t remaining = totalRows - qsfaMte2Size;
+                    qsfaMte2Size += remaining < rowsPerSlot ? remaining : rowsPerSlot;
                     CopyOutMrgeResultOptimized(qsfaMte2Size, qsfaMte3Size, qsfaS2GmStartOffset, qsfaMergeMte3Idx,
-                                               kvVecRunInfo);
+                                               kvVecRunInfo, lookAhead, packTiles);
                     qsfaMte3Size = qsfaMte2Size;
-                    SetFlag<HardEvent::MTE3_MTE2>(slot);
+                    SetFlag<HardEvent::MTE3_MTE2>(RawKvSlot(qsfaMergeMte3Idx));
                     ++qsfaMergeMte3Idx;
                 }
             }
@@ -2104,14 +2160,17 @@ __aicore__ inline void QSFAVectorService<QSFAT>::CastKvRowsToHalf(LocalTensor<ha
 
 template <typename QSFAT>
 __aicore__ inline void QSFAVectorService<QSFAT>::CopyOutMrgeResultOptimized(int64_t mte2Size, int64_t mte3Size, int64_t
-    s2GmStartOffset, int64_t mergeMte3Idx, const RunInfo& kvVecRunInfo)
+    s2GmStartOffset, int64_t mergeMte3Idx, const RunInfo& kvVecRunInfo, bool ready,
+    bool packTiles)
 {
     if (mte2Size <= mte3Size) {
         return;
     }
     int32_t dealRow = mte2Size - mte3Size;
-    SetFlag<AscendC::HardEvent::MTE2_V>(0);
-    WaitFlag<AscendC::HardEvent::MTE2_V>(0);
+    if (!ready) {
+        SetFlag<AscendC::HardEvent::MTE2_V>(0);
+        WaitFlag<AscendC::HardEvent::MTE2_V>(0);
+    }
     LocalTensor<half> kvTensorAsFp16 = tmpBuff1.template Get<half>();
     LocalTensor<KV_T> srcTensor = kvMergUb_[RawKvSlot(mergeMte3Idx) * mte2SlotElems_];
     // packed row is a compile-time constant: rope 64 -> 21 blocks, rope 0 -> 17 blocks
@@ -2120,7 +2179,10 @@ __aicore__ inline void QSFAVectorService<QSFAT>::CopyOutMrgeResultOptimized(int6
     static constexpr uint8_t rowStrideBlk =
         static_cast<uint8_t>((packedBytes + ConstInfo::BUFFER_SIZE_BYTE_32B - 1) / ConstInfo::BUFFER_SIZE_BYTE_32B);
     static constexpr uint32_t scaleOffset = 512 + ropeDim * sizeof(K_ROPE_T) / sizeof(KV_T);
-    if (!vec2Resident_) {
+    // A full 32-row NZ output fits in outputBuff1. Convert the two input halves
+    // separately so the 33-block staging stride cannot overwrite an unread FP16 row.
+    const bool dualTile = packTiles && dealRow == 2 * LIMIT_DEAL_ROW;
+    if (!vec2Resident_ && !dualTile) {
         CastKvRowsToHalf(kvTensorAsFp16, srcTensor, dealRow);
     }
     PipeBarrier<PIPE_V>();
@@ -2151,12 +2213,12 @@ __aicore__ inline void QSFAVectorService<QSFAT>::CopyOutMrgeResultOptimized(int6
         if (i == dealLoop - 1) {
             dealRowFp32 = dealRow - i * LIMIT_DEAL_ROW;
         }
-        if (vec2Resident_) {
+        if (vec2Resident_ || dualTile) {
             // Two FP16 tiles share 16 KiB while the whole NZ tile stays contiguous.
             CastKvRowsToHalf(kvTensorAsFp16, srcTensor[i * LIMIT_DEAL_ROW * combineDimAlign_], dealRowFp32);
             PipeBarrier<PIPE_V>();
         }
-        Cast(kvTensorAsFp32, kvTensorAsFp16[vec2Resident_ ? 0 : i * element], RoundMode::CAST_NONE,
+        Cast(kvTensorAsFp32, kvTensorAsFp16[(vec2Resident_ || dualTile) ? 0 : i * element], RoundMode::CAST_NONE,
              static_cast<uint32_t>(dealRowFp32 * constInfo.headDim));
         PipeBarrier<PIPE_V>();
         for (uint32_t j = 0; j < constInfo.tileSize / FP32_REPEAT_ELEMENT_NUM; j++) {
@@ -2168,7 +2230,7 @@ __aicore__ inline void QSFAVectorService<QSFAT>::CopyOutMrgeResultOptimized(int6
         if constexpr (QSFAT::noRope && IsSameType<K_ROPE_T, bfloat16_t>::value) {
             // FP32 conversion has consumed the entire 16-row half tile. Reuse its
             // storage with one extra block per row to avoid a 32-block bank stride.
-            if (dealRow == LIMIT_DEAL_ROW) {
+            if (dealRow == LIMIT_DEAL_ROW || dualTile) {
                 constexpr uint32_t paddedBlocks = 33;
                 LocalTensor<K_ROPE_T> padded = tmpBuff1.template Get<K_ROPE_T>();
                 for (uint32_t col = 0; col < 512; col += FP32_REPEAT_ELEMENT_NUM) {
@@ -2178,11 +2240,13 @@ __aicore__ inline void QSFAVectorService<QSFAT>::CopyOutMrgeResultOptimized(int6
                 PipeBarrier<PIPE_V>();
                 // Only the NZ copy writes outputBuff1. Let the preceding DMA
                 // run while the cast writes the private padded tile in tmpBuff1.
-                WaitFlag<HardEvent::MTE3_V>(SYNC_OUTPUT_BUF1_FLAG);
+                if (i == 0) {
+                    WaitFlag<HardEvent::MTE3_V>(SYNC_OUTPUT_BUF1_FLAG);
+                }
                 for (uint32_t row = 0; row < LIMIT_DEAL_ROW; row += 8) {
-                    Copy(antiKvTensorAsB16[row * outputBlockElements],
+                    Copy(antiKvTensorAsB16[(i * LIMIT_DEAL_ROW + row) * outputBlockElements],
                          padded[row * paddedBlocks * outputBlockElements], 8 * outputBlockElements, 32,
-                         {1, paddedBlocks, static_cast<uint16_t>(LIMIT_DEAL_ROW), 1});
+                         {1, paddedBlocks, static_cast<uint16_t>(dealRow), 1});
                 }
                 PipeBarrier<PIPE_V>();
                 continue;
