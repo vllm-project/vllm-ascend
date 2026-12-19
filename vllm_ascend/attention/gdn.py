@@ -27,6 +27,7 @@ from fla_npu.ops.ascendc import (
     recurrent_gated_delta_rule,
 )
 from torch import nn
+from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.distributed import get_pcp_group
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.mamba.gdn.base import GatedDeltaNetAttention
@@ -35,6 +36,7 @@ from vllm.model_executor.utils import replace_parameter
 from vllm.third_party.flash_linear_attention.ops.fused_recurrent import fused_recurrent_gated_delta_rule
 from vllm.third_party.flash_linear_attention.ops.l2norm import l2norm_fwd
 from vllm.triton_utils import triton
+from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.attention.backend import AttentionBackend, AttentionMetadata  # type: ignore
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
@@ -58,12 +60,24 @@ from vllm_ascend.ops.triton.fla.fused_gdn_prepare import (
     supports_gdn_prepare,
 )
 from vllm_ascend.ops.triton.fla.fused_qkvzba_split_reshape import fused_qkvzba_split_reshape_cat
+from vllm_ascend.ops.triton.fla.packed_gdn_prepare import packed_gdn_prepare
 from vllm_ascend.ops.triton.fla.utils import clear_ssm_states
 from vllm_ascend.ops.triton.gdn.gdn_recoverssm_verify import gdn_recoverssm_verify
+from vllm_ascend.ops.triton.gdn.gdn_recoverssm_window import supports_window6
 from vllm_ascend.ops.triton.mamba.causal_conv1d import causal_conv1d_update_varlen, extract_last_width
 from vllm_ascend.ops.triton.mamba.state_index import gather_ssm_states, scatter_ssm_states_
+from vllm_ascend.utils import npu_stream_switch
 
 _PACKED_CONV_WEIGHT_NAME = "ascend_conv1d_weight"
+_GDN_BA_STREAM: torch.npu.Stream | None = None
+
+
+def _gdn_ba_stream() -> torch.npu.Stream:
+    """Share one persistent auxiliary projection stream across GDN layers."""
+    global _GDN_BA_STREAM
+    if _GDN_BA_STREAM is None:
+        _GDN_BA_STREAM = torch_npu.npu.Stream()
+    return _GDN_BA_STREAM
 
 
 @lru_cache(maxsize=1)
@@ -334,9 +348,9 @@ def _rearrange_decode_qkv(
     *,
     allow_strided: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Split decode QKV, preserving views for the native fused recurrent API.
+    """Split decode QKV, preserving views for recurrent and strided RecoverSSM kernels.
 
-    Packed rows may have padding and a storage offset. The native API accepts
+    Packed rows may have padding and a storage offset. Both paths accept
     those views when each head is contiguous and the DMA row gap fits uint32.
     Other backends and unsupported layouts retain the contiguous contract.
     """
@@ -547,6 +561,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         if pcp_group is not None:
             hidden_states = torch.ops.vllm.pcp_gather_tokens(hidden_states, pcp_group.world_size, self.prefix)
         num_tokens = hidden_states.size(0)
+        packed_qkvz = packed_ba = None
         core_attn_out = None
         if hasattr(self, "in_proj_qkv"):
             mixed_qkv, _ = self.in_proj_qkv(hidden_states)
@@ -557,7 +572,26 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             b = b.contiguous()
             a = a.contiguous()
         else:
-            if not self.gqa_interleaved_layout:
+            if not self.gqa_interleaved_layout and getattr(self, "use_packed_gdn", False):
+                if torch.compiler.is_compiling():
+                    # Stream/event lifetime operations are eager-only and cannot
+                    # be represented in the FX graph used for ACLGraph capture.
+                    packed_qkvz, _ = self.in_proj_qkvz(hidden_states)
+                    packed_ba, _ = self.in_proj_ba(hidden_states)
+                else:
+                    main_stream = torch.npu.current_stream()
+                    ba_stream = _gdn_ba_stream()
+                    hidden_ready = main_stream.record_event()
+                    hidden_states.record_stream(ba_stream)
+                    with npu_stream_switch(ba_stream):
+                        ba_stream.wait_event(hidden_ready)
+                        packed_ba, _ = self.in_proj_ba(hidden_states)
+                        ba_ready = ba_stream.record_event()
+                    packed_qkvz, _ = self.in_proj_qkvz(hidden_states)
+                    packed_ba.record_stream(main_stream)
+                    main_stream.wait_event(ba_ready)
+                num_tokens = packed_qkvz.size(0)
+            elif not self.gqa_interleaved_layout:
                 mixed_qkvz, _ = self.in_proj_qkvz(hidden_states)
                 num_tokens = mixed_qkvz.size(0)
                 qkv_size = (self.key_dim * 2 + self.value_dim) // self.tp_size
@@ -598,33 +632,42 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         # ============================================================
         # Part 2: Core Attention (Custom Op)
         # ============================================================
-        # Note: we should not use torch.empty here like other attention backends,
-        # see discussions in https://github.com/vllm-project/vllm/pull/28182
-        if core_attn_out is None:
-            core_attn_out = torch.zeros(
-                (num_tokens, self.num_v_heads // self.tp_size, self.head_v_dim),
-                dtype=hidden_states.dtype,
-                device=hidden_states.device,
+        if packed_qkvz is not None:
+            assert packed_ba is not None
+            # Preparation clears the entire buffer before the core writes live rows.
+            core_attn_out = hidden_states.new_empty((num_tokens, self.num_v_heads // self.tp_size, self.head_v_dim))
+            torch.ops.vllm.qwen_gdn_packed_attention_core_norm_with_output(
+                packed_qkvz, packed_ba, core_attn_out, self.prefix, False
+            )
+        else:
+            # Note: we should not use torch.empty here like other attention backends,
+            # see discussions in https://github.com/vllm-project/vllm/pull/28182
+            if core_attn_out is None:
+                core_attn_out = torch.zeros(
+                    (num_tokens, self.num_v_heads // self.tp_size, self.head_v_dim),
+                    dtype=hidden_states.dtype,
+                    device=hidden_states.device,
+                )
+
+            torch.ops.vllm.qwen_gdn_attention_core(
+                mixed_qkv,
+                b,
+                a,
+                core_attn_out,
+                self.prefix,
+                False,
             )
 
-        torch.ops.vllm.qwen_gdn_attention_core(
-            mixed_qkv,
-            b,
-            a,
-            core_attn_out,
-            self.prefix,
-            False,
-        )
+            # ============================================================
+            # Part 3: Output Projection
+            # ============================================================
+            z_shape_og = z.shape
+            # Reshape input data into 2D tensor
+            core_attn_out = core_attn_out.reshape(-1, core_attn_out.shape[-1])
+            z = z.reshape(-1, z.shape[-1])
+            core_attn_out = self.norm(core_attn_out, z)
+            core_attn_out = core_attn_out.reshape(z_shape_og)
 
-        # ============================================================
-        # Part 3: Output Projection
-        # ============================================================
-        z_shape_og = z.shape
-        # Reshape input data into 2D tensor
-        core_attn_out = core_attn_out.reshape(-1, core_attn_out.shape[-1])
-        z = z.reshape(-1, z.shape[-1])
-        core_attn_out = self.norm(core_attn_out, z)
-        core_attn_out = core_attn_out.reshape(z_shape_og)
         core_attn_out = rearrange(core_attn_out, "... h d -> ... (h d)")
         out, _ = self.out_proj(core_attn_out)
         if pcp_group is not None:
@@ -639,6 +682,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         b: torch.Tensor,
         a: torch.Tensor,
         core_attn_out: torch.Tensor,
+        z: torch.Tensor | None = None,
     ):
         """
         Core attention computation (called by custom op).
@@ -681,8 +725,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         b = b[:num_actual_tokens]
         a = a[:num_actual_tokens]
 
-        # Select the recurrent backend before splitting QKV so only the native
-        # fused API receives strided views; fallback inputs remain contiguous.
+        # Select the backend before splitting QKV. Keep contiguous fallback inputs.
         use_recoverssm = has_spec_decode and getattr(self, "use_gdn_recoverssm", False)
         use_upstream_recurrent = has_spec_decode and attn_metadata.spec_decode_metadata.use_upstream_recurrent
         recurrent_dt_bias = getattr(self, "_recurrent_dt_bias_fp32", self.dt_bias)
@@ -877,13 +920,23 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             mixed_qkv_non_spec = None
 
         if mixed_qkv_spec is not None:
+            # Pass the physical token stride to Verify and avoid three contiguous copies.
+            # No change to the recurrent path or the non-speculative inputs.
+            strided_verify = (
+                use_recoverssm
+                and self.num_spec == 5
+                and self.key_dim // self.tp_size == 1024
+                and self.value_dim // self.tp_size == 4096
+                and spec_state_indices_tensor is not None
+                and supports_window6(spec_state_indices_tensor.shape[0])
+            )
             query_spec, key_spec, value_spec = _rearrange_decode_qkv(
                 mixed_qkv_spec,
                 self.key_dim // self.tp_size,
                 self.value_dim // self.tp_size,
                 self.head_k_dim,
                 self.head_v_dim,
-                allow_strided=fuse_recurrent,
+                allow_strided=fuse_recurrent or strided_verify,
             )
         else:
             query_spec, key_spec, value_spec = None, None, None
@@ -1251,9 +1304,53 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             )
             merged_out.index_copy_(1, spec_token_indx, core_attn_out_spec)
             merged_out.index_copy_(1, non_spec_token_indx, core_attn_out_non_spec)
-            core_attn_out[:num_actual_tokens] = merged_out.squeeze(0)
+            recurrent_out = merged_out.squeeze(0)
         elif has_spec_decode:
-            core_attn_out[:num_actual_tokens] = core_attn_out_spec.squeeze(0)
+            recurrent_out = core_attn_out_spec.squeeze(0)
         else:
-            core_attn_out[:num_actual_tokens] = core_attn_out_non_spec.squeeze(0)
+            recurrent_out = core_attn_out_non_spec.squeeze(0)
+        if z is None:
+            core_attn_out[:num_actual_tokens] = recurrent_out
+        else:
+            self.norm.forward_oot(recurrent_out, z[:num_actual_tokens], out=core_attn_out[:num_actual_tokens])
         maybe_save_kv_layer_to_connector(self.prefix, [])
+
+
+@eager_break_during_capture
+def qwen_gdn_packed_attention_core_norm_with_output(
+    mixed_qkvz: torch.Tensor,
+    mixed_ba: torch.Tensor,
+    core_attn_out: torch.Tensor,
+    layer_name: str,
+    is_prefill: bool,
+) -> None:
+    layer = get_forward_context().no_compile_layers[layer_name]
+    qkv_width = (layer.key_dim * 2 + layer.value_dim) // layer.tp_size
+    mixed_qkv, z, b, a, _ = packed_gdn_prepare(
+        mixed_qkvz,
+        mixed_ba,
+        qkv_width,
+        layer.num_v_heads // layer.tp_size,
+        layer.head_v_dim,
+        core_attn_out=core_attn_out,
+    )
+    layer._forward_core(mixed_qkv, b, a, core_attn_out, z=z)
+
+
+def qwen_gdn_packed_attention_core_norm_with_output_fake(
+    mixed_qkvz: torch.Tensor,
+    mixed_ba: torch.Tensor,
+    core_attn_out: torch.Tensor,
+    layer_name: str,
+    is_prefill: bool,
+) -> None:
+    return None
+
+
+direct_register_custom_op(
+    op_name="qwen_gdn_packed_attention_core_norm_with_output",
+    op_func=qwen_gdn_packed_attention_core_norm_with_output,
+    fake_impl=qwen_gdn_packed_attention_core_norm_with_output_fake,
+    mutates_args=["core_attn_out"],
+    dispatch_key="PrivateUse1",
+)

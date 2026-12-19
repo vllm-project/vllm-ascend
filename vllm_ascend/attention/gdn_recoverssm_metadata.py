@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """GDN backend for the shared RecoverSSM metadata lifecycle."""
 
-from dataclasses import dataclass, field, fields
+from copy import copy
+from dataclasses import dataclass, field, fields, replace
 
 import torch
 from vllm.config import VllmConfig
@@ -107,6 +108,57 @@ class AscendGDNRecoverSSMMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         )
         self._context: GDNRecoverSSMCommitContext | None = None
         self._capturing = False
+
+        # One checkpoint column per request. Keep the generic GDN layout
+        # cache disabled: it assumes K+1 independent state slots.
+        spec = getattr(vllm_config, "speculative_config", None)
+        self.share_recover_decode = (
+            getattr(spec, "method", None) == "dflash"
+            and not getattr(spec, "enable_adaptive_verification", False)
+            and self.use_full_cuda_graph
+            and self.use_spec_decode
+            and not self._ascend_gdn_checkpoints
+            and vllm_config.parallel_config.prefill_context_parallel_size == 1
+            and vllm_config.cache_config.mamba_cache_mode == "align"
+            and self.kv_cache_spec.num_speculative_blocks == 0
+        )
+        if self.share_recover_decode:
+            # Load Triton only for workers using the graph update path.
+            from vllm_ascend.ops.triton.mamba.graph_state import GDNGraphStateUpdater
+
+            self.mamba_aligned_state_indices: torch.Tensor | None = None
+            self.graph_state_updater = GDNGraphStateUpdater()
+
+    def reuse_recover_decode(
+        self,
+        leader: AscendGDNRecoverSSMMetadata,
+        block_table: torch.Tensor,
+        writes: list,
+    ) -> AscendGDNRecoverSSMMetadata:
+        """Reuse request layout only. State pages and conv/commit bindings are group-local."""
+        commit = leader.recoverssm_commit
+        assert commit is not None and commit.request_indices is None
+        assert leader.num_decodes == leader.num_prefills == 0
+        assert self.mamba_aligned_state_indices is not None
+        assert self.mamba_aligned_state_indices.shape[1] == 1
+        rows = leader.spec_state_indices_tensor.shape[0]
+        dest = self.spec_state_indices_tensor
+        # Replicate the parent's broadcast copy without one launch per group.
+        source = self.mamba_aligned_state_indices.expand(-1, dest.shape[1])
+        writes.append((source, dest, leader.num_spec_decodes, rows, self._SPEC_GRAPH_PAD_SLOT_ID, None))
+        states = dest[:rows, :1]
+        result = copy(leader)
+        result.spec_state_indices_tensor = states
+        result.recoverssm_context = self._get_context()
+        result.recoverssm_commit = replace(commit, state_indices=states, block_table=block_table)
+        spec = getattr(leader, "spec_decode_metadata", None)
+        if spec is not None:
+            conv = spec.spec_causal_conv1d
+            conv_rows = conv.query_start_loc.shape[0] - 1
+            result.spec_decode_metadata = replace(
+                spec, spec_causal_conv1d=replace(conv, cache_indices=states[:conv_rows, 0])
+            )
+        return result
 
     def build(
         self,

@@ -121,3 +121,26 @@ def test_v_cache_scale_keeps_fp32_calibration_bits():
     layer.v_cache_scale.weight_loader(layer.v_cache_scale, calibrated)
     assert layer.v_cache_scale.dtype == torch.float32
     assert torch.equal(layer.v_cache_scale.data, calibrated)
+
+
+@pytest.mark.parametrize("case", ["shared", "no_kv", "fp16", "disabled", "block_size", "strided"])
+def test_qfa_fallback_preserves_cache_ownership(case):
+    impl = _impl_with(_config())
+    impl._fused_quant_cache = case != "disabled"
+    impl.kv_sharing_target_layer_name = "layer.0" if case == "shared" else None
+    impl.reshape_and_cache = MagicMock()
+    q = torch.empty(4, 16, 256, dtype=torch.float16 if case == "fp16" else torch.bfloat16)
+    k = torch.empty(4, 1, 256, dtype=q.dtype)
+    if case == "strided":
+        k = torch.empty(4, 1, 512, dtype=q.dtype)[:, :, ::2]
+    if case == "no_kv":
+        k = None
+    cache = torch.empty(2, 1, 8, 64 if case == "block_size" else 128, 32, dtype=torch.int8)
+    scales = torch.arange(64, dtype=torch.float32).view(4, 16)
+    with patch("vllm_ascend.attention.attention_int8_gqa.torch_npu.npu_dynamic_quant", return_value=(q, scales)):
+        _, descale = impl._prepare_qfa_inputs(
+            q, k, k, (cache, None, cache), SimpleNamespace(num_actual_tokens=4), None, None
+        )
+    assert torch.equal(descale, scales.T)
+    assert descale.is_contiguous()
+    assert impl.reshape_and_cache.call_count == int(case not in ("shared", "no_kv"))

@@ -10,8 +10,9 @@
   dimensions. V and pre-sigmoid Gate are extracted without normalization.
 - **Algorithm flow**: distribute token work across vector cores, read packed
   heads and norm weights, select rotary values, compute Q/K and write outputs.
-- **Caller**: the QSA `AscendQwen4ExpQSAAttention._project_qkv_gate` uses the new
-  direct-position mode. Other shared callers may retain the legacy mode.
+- **Callers**: QSA and compatible Qwen3.5 target attention layers use direct
+  positions. Qwen3.5 retains gathered inputs for MTP, noncontiguous QKV,
+  non-BF16 QKV or cache, and inputs on different devices.
 - **Supported modes**: NPU shared operator; new QSA-mode tests select A3 only.
   No new cross-device or cross-model validation is claimed by this document.
 

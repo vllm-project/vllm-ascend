@@ -345,3 +345,13 @@ def test_qwen4_pcp_registers_final_layout_and_matches_runtime_launches(tp, pcp, 
     assert {key.heads for key in keys} == {32 // (tp * pcp)}
     gathered_counts = (pcp, 4 * pcp, 16 * pcp, 1024 * pcp, 8192, 8193, 8192 * pcp)
     assert_compile_metadata_matches_runtime_launches(owner, keys, gathered_counts)
+
+
+def test_packed_gdn_registers_only_packed_layout():
+    from vllm_ascend.ops.triton.fla import packed_gdn_prepare as packed
+
+    model = layer()
+    model.use_packed_gdn = True
+    with patch.object(packed, "register_packed_gdn_prepare_warmup") as register:
+        assert registered_descriptor(model) is None
+    register.assert_called_once_with(descriptor())

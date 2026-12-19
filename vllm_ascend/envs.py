@@ -49,6 +49,9 @@ def _bool_env(name: str, default: bool) -> bool:
 
 
 env_variables: dict[str, Callable[[], Any]] = {
+    # Opt into device-side FA3 metadata for A3 Qwen3 DFlash drafts with 1, 2 or 4 local KV heads.
+    # Non-sensitive. 0 (default) keeps FIA, 1 enables compatible drafts only.
+    "VLLM_ASCEND_DFLASH_FA3": lambda: _bool_env("VLLM_ASCEND_DFLASH_FA3", False),
     # max compile thread number for package building. Usually, it is set to
     # the number of CPU cores. If not set, the default value is None, which
     # means all number of CPU cores will be used.

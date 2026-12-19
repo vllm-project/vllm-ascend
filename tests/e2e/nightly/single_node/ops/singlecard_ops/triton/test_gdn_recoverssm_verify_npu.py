@@ -154,3 +154,26 @@ def test_verify_configured_window_dispatch(
     value_tile = 128 if gdn.is_950() and batch * hv >= 96 else 64
     assert args["BV"] == min(1 << (value - 1).bit_length(), value_tile)
     assert grid == (math.ceil(value / args["BV"]), hv, batch)
+
+
+def test_dflash5_verify_mixed_window(npu, monkeypatch, record_property):
+    """TP8 uses six tokens for verification. Short rows must keep the generic recurrence."""
+    hk, hv, dim, width = 2, 8, 128, 6
+    layer, _ = packed_layer(npu, 3, hk, hv, dim, dim, width, torch.float32, True)
+    _, checkpoint, replay = layer.kv_cache
+    offsets, pages = [0, width, width + 3], [1, 2]
+    inputs = model_inputs(npu, offsets[-1], hk, hv, dim, dim)
+    reference, _, records = cpu_reference(inputs, checkpoint, offsets, pages)
+    initial = checkpoint.clone()
+    launches = trace_launches(monkeypatch, gdn, "_gdn_recoverssm_verify_kernel")
+    output = verify(
+        inputs,
+        layer,
+        torch.tensor(offsets, dtype=torch.int32, device=npu),
+        torch.tensor(pages, dtype=torch.int32, device=npu),
+        width,
+    )
+    assert launches[0][2]["FAST_WINDOW"] == (0 if gdn.is_950() else width)
+    check_accuracy(output, reference, record_property, "dflash5_verify")
+    check_records(replay, records, dim, record_property, "dflash5_records")
+    torch.testing.assert_close(checkpoint, initial, atol=0, rtol=0)

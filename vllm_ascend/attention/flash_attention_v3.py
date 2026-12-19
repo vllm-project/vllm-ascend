@@ -359,7 +359,7 @@ class AscendFlashAttentionImpl(AttentionImpl[AscendFlashAttentionMetadata]):
             _initialize_fa3_scheduler(
                 torch.device("npu", torch.npu.current_device()),
                 {spec},
-                config.cache_config.block_size or 128,
+                getattr(self, "scheduler_page_size", None) or config.cache_config.block_size or 128,
             )
 
     @property

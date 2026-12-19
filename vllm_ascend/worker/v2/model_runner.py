@@ -1057,7 +1057,7 @@ class NPUModelRunner(GPUModelRunner):
 
         req_ids = batch_req_state.req_ids
 
-        self._update_seq_lens_cpu(scheduler_output, req_ids)
+        exact_decode = self._update_seq_lens_cpu(scheduler_output, req_ids) is True
 
         num_scheduled_tokens_np = batch_req_state.num_scheduled_tokens
         idx_mapping_np = batch_req_state.idx_mapping_np
@@ -1305,6 +1305,23 @@ class NPUModelRunner(GPUModelRunner):
             prompt_lens=prompt_lens,
             # extra attributes for ascend npus.
             seq_lens_np=self.input_buffers.seq_lens_np,
+            has_exact_decode_lengths=(
+                exact_decode
+                and not adaptive_verification_active
+                # In FULL replay prepare_pos_seq_lens uses the real idx_mapping
+                # and zeroes the unused KV lengths, just like seq_lens_np above.
+                # FIA's synthetic query spans do not extend these KV lengths.
+                and (
+                    num_reqs == num_reqs_padded
+                    or (
+                        batch_desc.cg_mode == CUDAGraphMode.FULL
+                        and 0 < num_reqs < num_reqs_padded <= self.max_num_reqs
+                        and len(seq_lens) == num_reqs_padded
+                    )
+                )
+                and self.pcp_manager is None
+                and self.parallel_config.decode_context_parallel_size == 1
+            ),
             attn_state=attn_state,
         )
         # vLLM main (#57980) dropped the module-level maybe_partition_pcp_batch
@@ -1675,7 +1692,25 @@ class NPUModelRunner(GPUModelRunner):
         if (self.speculator is not None or self.sync_spec_pp_cpu_counts) and not self._can_skip_spec_cpu_length_sync():
             # Blocks CPU submission until D2H completes; may stall the async pipeline.
             self.num_computed_tokens_event.synchronize()
-            for req_id in scheduler_output.scheduled_cached_reqs.req_ids:
+            cached = scheduler_output.scheduled_cached_reqs.req_ids
+            spec = getattr(self, "speculative_config", None)
+            if (
+                getattr(spec, "method", None) == "dflash"
+                and not spec.enable_adaptive_verification
+                and req_ids
+                and len(cached) == len(req_ids)
+                and set(cached) == set(req_ids)
+                and self.parallel_config.pipeline_parallel_size == 1
+            ):
+                # One indexed update to the shared RequestState CPU buffer.
+                # Preserve scheduler order even if cached rows were reordered.
+                slots = np.fromiter(map(self.req_states.req_id_to_index.__getitem__, req_ids), dtype=np.intp)
+                counts = self.num_computed_tokens_cpu.numpy()[slots]
+                self.req_states.num_computed_tokens_np[slots] = counts
+                scheduled = np.fromiter(map(num_scheduled_tokens.__getitem__, req_ids), dtype=np.int32)
+                np.add(counts, scheduled, out=self.input_buffers.seq_lens_np[: len(req_ids)])
+                return True
+            for req_id in cached:
                 req_index = self.req_states.req_id_to_index[req_id]
                 self.req_states.num_computed_tokens_cpu[req_index] = self.num_computed_tokens_cpu[req_index]
 
@@ -1685,6 +1720,7 @@ class NPUModelRunner(GPUModelRunner):
             req_index = self.req_states.req_id_to_index[req_id]
             num_computed_tokens = self.req_states.num_computed_tokens_cpu[req_index]
             self.input_buffers.seq_lens_cpu[i] = num_computed_tokens + num_scheduled_tokens[req_id]
+        return False
 
     def _pad_query_start_loc_for_fia(
         self,
@@ -1875,6 +1911,7 @@ def early_num_computed_tokens_copy(model_runner):
         if issue_copy:
             model_runner._copy_num_computed_tokens_to_cpu()
             issue_copy = False
+        # Keep state commit on the caller stream before draft submission.
         return orig_postprocess_state(*args, **kwargs)
 
     try:

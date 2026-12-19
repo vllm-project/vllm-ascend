@@ -139,6 +139,14 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
         # target layers, using the target Ascend configuration.
         if hasattr(model, "post_process"):
             model.post_process(self.vllm_config)
+        elif (
+            type(model).__name__ == "DFlashQwen3ForCausalLM"
+            and self.vllm_config.model_config.hf_text_config.model_type == "qwen3_5_moe_text"
+            and tuple(model.model.fc.weight.shape) == (4096, 8 * 4096)
+        ):
+            from vllm_ascend.models.quarot_utils import align_draft_weights
+
+            align_draft_weights(model, model.model.fc, self.vllm_config)
         return model
 
     def build_draft_attn_metadatas(self, num_reqs_padded, seq_lens_cpu_upper_bound):
@@ -411,7 +419,7 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
         if dummy_run and sync_state is not None:
             num_draft_reqs = min(num_draft_reqs, sync_state.num_reqs)
         with draft_metadata_request_count(self, num_draft_reqs), build_attn_metadata_wrapper():
-            draft_tokens = super().propose(
+            return super().propose(
                 input_batch,
                 attn_metadata,
                 slot_mappings,
@@ -430,4 +438,3 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
                 is_profile=is_profile,
                 num_speculative_tokens=num_speculative_tokens,
             )
-        return draft_tokens

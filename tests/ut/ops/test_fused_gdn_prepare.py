@@ -167,7 +167,8 @@ def test_launcher_grid_strides_and_empty_batch(launch, tokens):
 
 
 @pytest.mark.parametrize("tokens,replicated", [(1, False), (4, False), (1024, False), (1025, False), (1024, True)])
-def test_actual_gdn_forward_dispatch(monkeypatch, launch, tokens, replicated):
+@pytest.mark.parametrize("packed", [False, True])
+def test_actual_gdn_forward_dispatch(monkeypatch, launch, tokens, replicated, packed):
     source = (ROOT / "vllm_ascend/attention/gdn.py").read_text()
     cls = next(
         n for n in ast.parse(source).body if isinstance(n, ast.ClassDef) and n.name == "AscendGatedDeltaNetAttention"
@@ -192,6 +193,13 @@ def test_actual_gdn_forward_dispatch(monkeypatch, launch, tokens, replicated):
         assert (prefix, flag) == ("test", False)
         out.fill_(2)
 
+    def packed_core(qkvz, mixed_ba, out, prefix, flag):
+        assert qkvz is x and mixed_ba is ba
+        assert (prefix, flag) == ("test", False)
+        out.copy_(2 * qkvz[:, 8192:].reshape(tokens, 32, 128))
+
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    monkeypatch.setattr(torch.ops.vllm, "qwen_gdn_packed_attention_core_norm_with_output", packed_core, raising=False)
     monkeypatch.setattr(torch.ops.vllm, "qwen_gdn_attention_core", core, raising=False)
     scope = {
         "torch": torch,
@@ -205,6 +213,7 @@ def test_actual_gdn_forward_dispatch(monkeypatch, launch, tokens, replicated):
         in_proj_qkvz=lambda h: (x, None),
         in_proj_ba=lambda h: (ba, None),
         gqa_interleaved_layout=False,
+        use_packed_gdn=packed and not replicated,
         key_dim=2048,
         value_dim=4096,
         tp_size=1,
@@ -216,7 +225,7 @@ def test_actual_gdn_forward_dispatch(monkeypatch, launch, tokens, replicated):
     )
     output = scope["forward"](layer, torch.zeros(tokens, 1, dtype=torch.bfloat16))
     assert torch.equal(output, 2 * original_x[:, 8192:])
-    assert len(launch) == int(not replicated and tokens > 1)
+    assert len(launch) == int(not packed and not replicated and tokens > 1)
     assert torch.equal(x, original_x) and torch.equal(ba, original_ba)
 
 

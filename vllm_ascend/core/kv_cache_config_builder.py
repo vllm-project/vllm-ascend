@@ -32,8 +32,10 @@ from vllm.v1.kv_cache_interface import (
     KVCacheTensor,
     MLAAttentionSpec,
     SlidingWindowMLASpec,
+    SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
     get_kv_cache_spec_kind,
+    replace_as,
 )
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
@@ -80,6 +82,48 @@ from vllm_ascend.models.step5.cache_config import (
 from vllm_ascend.platform import adjust_dcp_kv_cache_interleave_size
 from vllm_ascend.quantization.methods.kv_cache.turboquant import TURBOQUANT_CACHE_DTYPE
 from vllm_ascend.quantization.methods.kv_cache.turboquant import cache as tq_cache
+
+
+def _regroup_dflash_pages(
+    groups: list[KVCacheGroupSpec], specs: dict[str, KVCacheSpec], *, retain_window: bool
+) -> list[KVCacheGroupSpec]:
+    """Share equal-size pages without mixing the target and six-layer draft."""
+    if not groups or any(len(group.layer_names) != 1 for group in groups):
+        return groups
+    # FullAttentionSpec.merge drops is_draft. Recover it from the original layer.
+    buckets = {}
+    for group in groups:
+        name = group.layer_names[0]
+        spec = group.kv_cache_spec
+        is_draft = specs[name].is_draft
+        key = (spec, is_draft)
+        if key not in buckets:
+            buckets[key] = replace(group, layer_names=[], kv_cache_spec=replace(spec, is_draft=is_draft))
+        buckets[key].layer_names.append(name)
+
+    # One full draft layer, five sliding layers, 15 target attention layers and 45 GDN layers.
+    sizes = sorted(len(group.layer_names) for group in buckets.values())
+    if sizes != [1, 5, 15, 45] or len({group.kv_cache_spec.page_size_bytes for group in groups}) != 1:
+        return groups
+    draft = {len(g.layer_names): g.kv_cache_spec for g in buckets.values() if g.kv_cache_spec.is_draft}
+    if draft.keys() != {1, 5} or type(draft[1]) is not FullAttentionSpec or type(draft[5]) is not SlidingWindowSpec:
+        return groups
+    if draft[5].sliding_window != 4096 or any(
+        s.num_kv_heads not in (1, 2, 4) or s.head_size != 128 for s in draft.values()
+    ):
+        return groups
+
+    width = max(draft)
+    result = []
+    for group in buckets.values():
+        spec = group.kv_cache_spec
+        if retain_window and spec is draft[5]:
+            # Retain physical pages for prefix reuse while keeping the attention window.
+            spec = replace_as(spec, FullAttentionSpec, drop=("extra_retained_tokens", "bounded_replay"))
+        layers = group.layer_names
+        count = (len(layers) + width - 1) // width
+        result.extend(replace(group, kv_cache_spec=spec, layer_names=layers[i::count]) for i in range(count))
+    return result
 
 
 class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
@@ -130,6 +174,13 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
 
         if groups is None:
             groups = super().get_kv_cache_groups(vllm_config, kv_cache_spec)
+            if getattr(getattr(vllm_config, "speculative_config", None), "method", None) == "dflash":
+                retain_window = (
+                    vllm_config.cache_config.enable_prefix_caching
+                    and getattr(vllm_config.kv_transfer_config, "kv_role", None) in ("kv_producer", "kv_consumer")
+                    and vllm_config.cache_config.prefix_match_unit == 64
+                )
+                groups = _regroup_dflash_pages(groups, kv_cache_spec, retain_window=retain_window)
             transfer_config = (
                 vllm_config.kv_transfer_config if vllm_config.attention_config.hisparse_config is not None else None
             )

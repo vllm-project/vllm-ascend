@@ -94,6 +94,7 @@ class AscendInputBatch(InputBatch):
     seq_lens_np: np.ndarray = None  # type: ignore[assignment, no-redef]
     # attn_state is used to build attention metadata.
     attn_state: AscendAttentionState | None = None
+    has_exact_decode_lengths: bool = False
     is_dummy: bool = False
     mamba_prefill_checkpoints: dict[int, dict[int, tuple[int, int]]] | None = None
 

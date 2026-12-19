@@ -41,6 +41,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence im
     attention_transfer_window,
 )
 from vllm_ascend.ops.triton.qfa_kv_scatter import _is_pow2
+from vllm_ascend.utils import enable_custom_op
 from vllm_ascend.worker.utils import make_page_strided_cache_view
 
 if TYPE_CHECKING:
@@ -51,6 +52,8 @@ QFA_INT8_SCALE_LEVEL = 127.0
 QFA_MASK_NO_MASK = 0
 QFA_MASK_CAUSAL = 3
 QFA_INT8_NZ_DIM_FRAG = 32
+QFA_FUSED_HEADS = ((2, 1, 256), (4, 1, 256), (8, 1, 256), (16, 1, 256))
+QFA_FUSED_BLOCK_SIZE = 128
 
 
 def qfa_int8_packet_section_sizes(num_kv_heads: int, block_size: int, head_dim: int) -> tuple[int, int, int]:
@@ -166,10 +169,9 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
     - Cache: one raw INT8 allocation per layer, packet-packed
       ``[K(PA_NZ) | K_descale(FP32, (Bn,N,Bs)) | V(PA_NZ)]`` built by
       :func:`qfa_int8_paged_cache_views`.
-    - Write path (reshape_and_cache): Q/K per-token-head dynamic
-      quantization (``npu_dynamic_quant``), V static per-head
-      (layer.v_cache_scale, the fa_v.scale calibration channel), scattered
-      into the packet views by the triton kernels in ``qfa_kv_scatter``.
+    - Write path: A3 can fuse per-token-head Q/K quantization, static V
+      quantization, NT Q descale output and packet writes. Other layouts
+      use dynamic Q/K quantization and the Triton packet writer.
     - Read path: one QFA call per step for the whole batch (decode and
       prefill alike).
 
@@ -180,11 +182,16 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self._validate_supported_config()
+        self._fused_quant_cache = (
+            (self.num_heads, self.num_kv_heads, self.head_size) in QFA_FUSED_HEADS
+            and get_current_hardware_profile().supports(HardwareCapability.QFA_QUANT_CACHE)
+            and enable_custom_op()
+            and hasattr(torch.ops._C_ascend, "qfa_quant_cache")
+        )
         logger.info_once(
             "A3 QFA INT8 KV cache attention enabled (--kv-cache-dtype "
             "int8 with the QK_INT8_DYNAMIC_V_INT8 quant_type); one QFA "
-            "call per step for decode and prefill alike. KV written via "
-            "the triton scatter kernels over the packet views."
+            "call per step for decode and prefill alike."
         )
         # Capture-safe constant: created lazily on first use (the eager
         # warmup run always precedes graph capture) and then reused at a
@@ -392,6 +399,31 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
         notify_kv_cache_written()
         return query, key, value, output
 
+    def _prepare_qfa_inputs(self, query, key, value, kv_cache, metadata, output, v_scale):
+        """Quantize Q and write a PA_NZ packet only for cache producers."""
+        n = metadata.num_actual_tokens
+        q = query[:n]
+        if key is not None and value is not None and self.kv_sharing_target_layer_name is None:
+            k_nz, _, _ = kv_cache
+            if (
+                self._fused_quant_cache
+                and k_nz.shape[3] == QFA_FUSED_BLOCK_SIZE
+                and k_nz.stride(0) % QFA_INT8_NZ_DIM_FRAG == 0
+                and k_nz.storage_offset() % QFA_INT8_NZ_DIM_FRAG == 0
+                and q.dtype == key.dtype == value.dtype == torch.bfloat16
+                and q.is_contiguous()
+                and key.is_contiguous()
+                and value.is_contiguous()
+            ):
+                pages, offsets = self._step_slot_index(metadata, metadata.slot_mapping[:n], k_nz.shape[3])
+                result = torch.ops._C_ascend.qfa_quant_cache(q, key[:n], value[:n], v_scale, pages, offsets, *kv_cache)
+                notify_kv_cache_written()
+                return result
+            self.reshape_and_cache(query, key, value, kv_cache, metadata, output, v_scale=v_scale)
+
+        q_int8, q_descale = torch_npu.npu_dynamic_quant(q, dst_type=torch.int8)
+        return q_int8, q_descale.t().contiguous()
+
     def _layer_v_scale(self, layer) -> torch.Tensor:
         """Static per-head V scale for the given attention layer.
 
@@ -454,16 +486,9 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
         # consume the same per-layer V scale.
         v_scale = self._layer_v_scale(layer)
 
-        # KV-sharing consumer layers reuse another layer's cache; writing
-        # their (dummy) K/V would corrupt the shared slots.
-        if key is not None and value is not None and self.kv_sharing_target_layer_name is None:
-            self.reshape_and_cache(query, key, value, kv_cache, attn_metadata, output, v_scale=v_scale)
+        q_int8, q_descale_nt = self._prepare_qfa_inputs(query, key, value, kv_cache, attn_metadata, output, v_scale)
 
-        # Attention on the quantized cache.
         import flashinfer
-
-        q_int8, q_descale = torch_npu.npu_dynamic_quant(query[:num_tokens], dst_type=torch.int8)
-        q_descale_nt = q_descale.t().contiguous()  # NT: (Q_N, Q_T)
 
         p_scale = self._capture_safe_constants(query.device)
 

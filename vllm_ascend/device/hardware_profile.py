@@ -93,6 +93,7 @@ class HardwareCapability(Enum):
     # QFA INT8 paged attention (quant_flash_attn, quant_mode=12): the fused
     # INT8 GQA operator only ships kernels for the A2/A3 arches.
     QFA_INT8_PAGED_ATTENTION = auto()
+    QFA_QUANT_CACHE = auto()
     # Build CPU-affinity pools from the cluster-aware CPU topology.
     CLUSTER_CPU_TOPOLOGY = auto()
     # Legacy implementation selector: install the 310P-specific operator overrides.
@@ -223,6 +224,8 @@ class HardwareCapability(Enum):
     GLM_DSA_PACKED_INT8_QSFA = auto()
     # Enable the AttnRes expert-add path for DP-local rows with fine-grained shared TP.
     ATTN_RES_EXPERT_ADD_WITH_FINE_GRAINED_TP = auto()
+    # Six-token FP32 matrix projection and split checkpoint recovery in paged GDN.
+    GDN_RECOVERSSM_WINDOW6 = auto()
 
 
 class WeightFormat(Enum):
@@ -425,6 +428,7 @@ _STANDARD_CAPABILITIES = frozenset(
     }
 )
 _A3_CAPABILITIES = _STANDARD_CAPABILITIES | {
+    HardwareCapability.GDN_RECOVERSSM_WINDOW6,
     HardwareCapability.GMM1_SITU_QUANT_MSD,
     HardwareCapability.ENGRAM_LOCAL_HOST_VMM,
     HardwareCapability.KDA_INT8_QUANT_OVERLAP,
@@ -496,6 +500,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                 HardwareCapability.MOE_DISPATCH_EXTRA_ARGS,
                 HardwareCapability.NPU_TOP_K_TOP_P,
                 HardwareCapability.QFA_INT8_PAGED_ATTENTION,
+                HardwareCapability.QFA_QUANT_CACHE,
             },
         ),
         AscendDeviceType._310P: HardwareProfile(

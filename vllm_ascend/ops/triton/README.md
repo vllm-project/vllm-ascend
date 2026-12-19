@@ -105,6 +105,7 @@ configuration rather than the runner input or sampling interface.
 | [fla/chunk_scaled_dot_kkt.py](fla/chunk_scaled_dot_kkt.py) | Linear attention |
 | [fla/cumsum.py](fla/cumsum.py) | Linear attention |
 | [fla/fused_qkvzba_split_reshape.py](fla/fused_qkvzba_split_reshape.py) | Linear attention |
+| [fla/packed_gdn_prepare.py](fla/packed_gdn_prepare.py) | Qwen3.5 MoE packed projection and output initialization [details](docs/packed_gdn_prepare.md) |
 | [fla/fused_gdn_prepare.py](fla/fused_gdn_prepare.py) | Packed GDN preparation; [operator documentation](docs/fused_gdn_prepare.md) |
 | [fla/l2norm.py](fla/l2norm.py) | Linear attention |
 | [fla/layernorm_guard.py](fla/layernorm_guard.py) | Linear attention |
@@ -115,6 +116,7 @@ configuration rather than the runner input or sampling interface.
 | [fused_gdn_gating.py](fused_gdn_gating.py) | Model/attention primitive or shared utility |
 | [gdn/gdn_recoverssm_commit.py](gdn/gdn_recoverssm_commit.py) | GDN RecoverSSM commit. [Operator documentation](docs/gdn_recoverssm_commit.md) |
 | [gdn/gdn_recoverssm_verify.py](gdn/gdn_recoverssm_verify.py) | GDN RecoverSSM verify. [Operator documentation](docs/gdn_recoverssm_verify.md) |
+| [gdn/gdn_recoverssm_window.py](gdn/gdn_recoverssm_window.py) | Six-token GDN projections and aligned commit dispatch. [Operator documentation](docs/gdn_recoverssm_window.md) |
 | [glm5_next_cann_keypool.py](glm5_next_cann_keypool.py) | Model/attention primitive or shared utility |
 | [glm5_next_kpool_tail_compress.py](glm5_next_kpool_tail_compress.py) | Model/attention primitive or shared utility |
 | [pad_rows.py](pad_rows.py) | [Row padding and cropping](docs/pad_rows.md) |

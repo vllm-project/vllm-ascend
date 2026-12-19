@@ -1,0 +1,20 @@
+pr: 26937
+entries:
+  - category: feature
+    text: >-
+      On A3, set VLLM_ASCEND_DFLASH_FA3=1 to schedule compatible six-layer
+      Qwen3.5 DFlash drafts on the device with three or five speculative
+      tokens. The option defaults to off and falls back to FIA when the
+      draft layout or FA3 extension is incompatible.
+  - category: performance
+    text: >-
+      Qwen3.5 DFlash reuses verified host lengths across padded decode
+      graphs. On A3, compatible six-position RecoverSSM batches can use
+      fused Ascend C verification and grouped state commit before drafting.
+      Rebuild the native extension to enable these operators.
+  - category: performance
+    text: >-
+      Qwen3.5-397B on A3 can prepare INT8 QFA inputs and write the KV cache
+      in one launch with 128-token cache blocks. Compatible GDN layers keep
+      projections packed through gated normalization to avoid intermediate
+      copies.
