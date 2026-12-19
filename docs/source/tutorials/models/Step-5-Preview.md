@@ -637,7 +637,7 @@ export LD_LIBRARY_PATH=${PYLIB}/memfabric_hybrid/lib:${PYLIB}/memcache_hybrid/li
 
 Expected result: the import command exits with status `0`.
 
-#### 5.3.2 Configure the Metadata Service {: #532-configure-the-metadata-service }
+#### 5.3.2 Configure the MetaService {: #532-configure-the-metaservice }
 
 The pool uses two kinds of configuration files, read by different processes:
 
@@ -1084,6 +1084,6 @@ A: Shared prefixes must be block-aligned (the reference runs use multiples of 40
 - **Q: The Proxy hangs or stops forwarding.**
 A: A single-worker Proxy is blocked by one unfinished streaming handler. Restart the Proxy after any engine restart, and use non-streaming requests for load tests. A `JSONDecodeError` in the Proxy log means a backend returned an empty body or an HTML error page.
 
-### Container Start Fails with a Glibc Version Error {: #docker-runtime-glibc-faq }
+### Container Start Fails with a glibc Version Error {: #docker-runtime-glibc-faq }
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}
