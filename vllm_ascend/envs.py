@@ -90,8 +90,8 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
-    # Maximum number of entries in CANN host ACLNN OpExecCache. When unset or
-    # blank, vllm-ascend auto-sizes it from model depth and capture buckets.
+    # Existing CANN override for the host ACLNN OpExecCache. When unset or
+    # blank, vllm-ascend derives a role-aware value from additional_config.
     "ACLNN_CACHE_LIMIT": lambda: os.getenv("ACLNN_CACHE_LIMIT", None),
 }
 

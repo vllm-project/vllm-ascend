@@ -24,6 +24,7 @@ from importlib import import_module, util
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
+import psutil
 import torch
 import vllm.envs as envs_vllm
 from vllm.logger import logger
@@ -33,7 +34,7 @@ from vllm.platforms import Platform, PlatformEnum
 os.environ["VLLM_DISABLE_SHARED_EXPERTS_STREAM"] = "1"
 
 import vllm_ascend.envs as envs_ascend
-from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config, init_ascend_config
+from vllm_ascend.ascend_config import AclnnCacheConfig, KVPPConfig, get_ascend_config, init_ascend_config
 from vllm_ascend.device.hardware_profile import (
     AttentionBackendFamily,
     DeviceAdaptorFamily,
@@ -937,7 +938,7 @@ class NPUPlatform(Platform):
 
         # 10.Set pytorch NPU allocator env and CANN host ACLNN OpExecCache limit (vllm_config)
         _set_pytorch_npu_alloc_env(vllm_config)
-        _set_aclnn_cache_limit_env(vllm_config)
+        _set_aclnn_cache_limit_env(vllm_config, ascend_config=ascend_config)
 
     @classmethod
     def set_additional_forward_context(
@@ -2130,23 +2131,81 @@ def _set_pytorch_npu_alloc_env(vllm_config: VllmConfig) -> None:
 
 
 # CANN libnnopbase.so OpExecCacheManager defaults ACLNN_CACHE_LIMIT to 10,000
-# (clamped internally to 10,000,000) and rejects new entries without eviction
-# once its primary Map-1 OpExecCache hash map reaches the limit. Startup
-# ACLGraph capture across many layers and token buckets can saturate 10,000
-# entries before serving begins, forcing permanent host-side GetWorkspaceSize
-# + Tiling cache misses on all subsequent uncaptured eager shapes. OpExecCache
-# lives in host CPU RAM (0 bytes of NPU HBM); InitCache() allocates only the
-# hash bucket pointer array upfront (next_prime(2 * limit) * 8 bytes, ~3.3 MB
-# at 205,632 and ~8.0 MB at the 500,000 cap) and entries allocate lazily.
-# Capping auto-sizing at 500,000 bounds worst-case long-running host RAM while
-# covering deep MoE/speculative models and future piecewise capture grids.
+# and rejects new entries without eviction once its primary Map-1 cache reaches
+# the limit.  The cache is process-local host metadata.  A pure Decode worker
+# benefits from retaining the raw layer/bucket sizing, while Prefill and mixed
+# workers see open-ended dynamic shapes and need a conservative starting point.
 _CANN_ACLNN_CACHE_DEFAULT = 10_000
-_CANN_ACLNN_CACHE_AUTO_MAX = 500_000
+_CANN_ACLNN_CACHE_HARD_MAX = 500_000
 _ACLNN_ENTRIES_PER_LAYER_PER_SHAPE = 16
 _ACLNN_EAGER_SHAPE_HEADROOM = 256
 
 
-def _compute_aclnn_cache_limit(vllm_config: VllmConfig) -> int:
+def _aclnn_cache_role(vllm_config: VllmConfig) -> str:
+    kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
+    role = getattr(kv_transfer_config, "kv_role", None)
+    if role in ("kv_consumer", "kv_producer", "kv_both"):
+        return role
+    if getattr(kv_transfer_config, "kv_connector", None) == "MultiConnector":
+        extra_config = getattr(kv_transfer_config, "kv_connector_extra_config", None) or {}
+        connectors = extra_config.get("connectors", []) if isinstance(extra_config, dict) else []
+        roles = {connector.get("kv_role") for connector in connectors if isinstance(connector, dict)}
+        if len(roles) == 1 and roles <= {"kv_consumer", "kv_producer", "kv_both"}:
+            return str(roles.pop())
+    return "mixed"
+
+
+def _aclnn_cache_world_size(vllm_config: VllmConfig) -> int:
+    parallel_config = getattr(vllm_config, "parallel_config", None)
+    world_size = getattr(parallel_config, "world_size", None)
+    if isinstance(world_size, int) and world_size > 0:
+        return world_size
+
+    world_size = 1
+    for name in ("tensor_parallel_size", "pipeline_parallel_size", "data_parallel_size"):
+        value = getattr(parallel_config, name, 1) if parallel_config is not None else 1
+        if isinstance(value, int) and value > 0:
+            world_size *= value
+    return world_size
+
+
+def _aclnn_cache_config(vllm_config: VllmConfig) -> AclnnCacheConfig:
+    additional_config = getattr(vllm_config, "additional_config", None) or {}
+    raw_config = additional_config.get("aclnn_cache_config", {})
+    if isinstance(raw_config, AclnnCacheConfig):
+        return raw_config
+    if not isinstance(raw_config, dict):
+        raise ValueError("additional_config.aclnn_cache_config must be a dict")
+    return AclnnCacheConfig(**raw_config)
+
+
+def _aclnn_cache_budget_entries(
+    cache_config: AclnnCacheConfig,
+    *,
+    host_ram_bytes: int | None,
+    world_size: int,
+) -> int | None:
+    if cache_config.host_memory_budget_bytes is not None:
+        budget_bytes = cache_config.host_memory_budget_bytes
+    else:
+        if host_ram_bytes is None:
+            try:
+                host_ram_bytes = int(psutil.virtual_memory().total)
+            except (AttributeError, OSError, TypeError, ValueError):
+                return None
+        budget_bytes = int(host_ram_bytes * cache_config.host_memory_budget_fraction / max(world_size, 1))
+    return max(1, budget_bytes // cache_config.estimated_entry_bytes)
+
+
+def _compute_aclnn_cache_limit(
+    vllm_config: VllmConfig,
+    *,
+    host_ram_bytes: int | None = None,
+    world_size: int | None = None,
+    cache_config: AclnnCacheConfig | None = None,
+) -> int:
+    cache_config = cache_config or _aclnn_cache_config(vllm_config)
+    role = _aclnn_cache_role(vllm_config)
     model_config = getattr(vllm_config, "model_config", None)
     hf_text_config = (
         getattr(model_config, "hf_text_config", None) or getattr(model_config, "hf_config", None)
@@ -2180,17 +2239,45 @@ def _compute_aclnn_cache_limit(vllm_config: VllmConfig) -> int:
     eager_headroom = min(max_batched, _ACLNN_EAGER_SHAPE_HEADROOM) if max_batched > 0 else _ACLNN_EAGER_SHAPE_HEADROOM
 
     estimated = (num_capture_shapes + eager_headroom) * num_layers * _ACLNN_ENTRIES_PER_LAYER_PER_SHAPE
-    return max(_CANN_ACLNN_CACHE_DEFAULT, min(estimated, _CANN_ACLNN_CACHE_AUTO_MAX))
+    raw_limit = max(_CANN_ACLNN_CACHE_DEFAULT, min(estimated, _CANN_ACLNN_CACHE_HARD_MAX))
+    if role == "kv_consumer":
+        target_limit = raw_limit
+    else:
+        target_limit = cache_config.conservative_limit
+
+    worker_count = world_size or _aclnn_cache_world_size(vllm_config)
+    budget_entries = _aclnn_cache_budget_entries(cache_config, host_ram_bytes=host_ram_bytes, world_size=worker_count)
+    if budget_entries is not None:
+        target_limit = min(target_limit, budget_entries)
+    return max(1, min(target_limit, _CANN_ACLNN_CACHE_HARD_MAX))
 
 
-def _set_aclnn_cache_limit_env(vllm_config: VllmConfig) -> None:
+def _set_aclnn_cache_limit_env(
+    vllm_config: VllmConfig,
+    *,
+    ascend_config=None,
+    host_ram_bytes: int | None = None,
+    world_size: int | None = None,
+) -> None:
     existing = envs_ascend.ACLNN_CACHE_LIMIT
     if existing is not None and existing.strip() != "":
         return
-    limit = _compute_aclnn_cache_limit(vllm_config)
-    if limit > _CANN_ACLNN_CACHE_DEFAULT:
+    cache_config = getattr(ascend_config, "aclnn_cache_config", None)
+    if not isinstance(cache_config, AclnnCacheConfig):
+        cache_config = None
+    limit = _compute_aclnn_cache_limit(
+        vllm_config,
+        host_ram_bytes=host_ram_bytes,
+        world_size=world_size,
+        cache_config=cache_config,
+    )
+    if limit != _CANN_ACLNN_CACHE_DEFAULT:
         os.environ["ACLNN_CACHE_LIMIT"] = str(limit)
-        logger.info("Set ACLNN_CACHE_LIMIT=%d", limit)
+        logger.info(
+            "Set ACLNN_CACHE_LIMIT=%d for %s role (host budget is process-local).",
+            limit,
+            _aclnn_cache_role(vllm_config),
+        )
 
 
 def _disable_expandable_segments() -> None:

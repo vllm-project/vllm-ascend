@@ -2897,63 +2897,74 @@ class TestNarrowVisibleDevices(TestBase):
 
 
 class TestAclnnCacheLimit(TestBase):
-    def test_compute_scales_with_layers_buckets_and_draft_model(self):
-        config = SimpleNamespace(
-            model_config=SimpleNamespace(hf_text_config=SimpleNamespace(num_hidden_layers=61)),
+    def _config(self, role=None, *, layers=61, draft_layers=3, captures=(1, 2, 4, 8), max_tokens=1024):
+        kv_transfer_config = None if role is None else SimpleNamespace(kv_role=role)
+        return SimpleNamespace(
+            model_config=SimpleNamespace(hf_text_config=SimpleNamespace(num_hidden_layers=layers)),
             speculative_config=SimpleNamespace(
-                draft_model_config=SimpleNamespace(hf_config=SimpleNamespace(num_hidden_layers=3))
+                draft_model_config=SimpleNamespace(hf_config=SimpleNamespace(num_hidden_layers=draft_layers))
             ),
-            compilation_config=SimpleNamespace(cudagraph_capture_sizes=[1, 2, 4, 8]),
-            scheduler_config=SimpleNamespace(max_num_batched_tokens=1024),
+            compilation_config=SimpleNamespace(cudagraph_capture_sizes=list(captures)),
+            scheduler_config=SimpleNamespace(max_num_batched_tokens=max_tokens),
+            kv_transfer_config=kv_transfer_config,
         )
+
+    def test_compute_role_matrix_preserves_decode_raw_sizing(self):
+        config = self._config("kv_consumer")
         # (4 * 2 + 256) * (61 + 3) * 16 = 270,336
-        self.assertEqual(_compute_aclnn_cache_limit(config), 270_336)
+        self.assertEqual(_compute_aclnn_cache_limit(config, host_ram_bytes=1 << 40), 270_336)
 
-    def test_compute_clamps_to_default_floor_and_auto_cap(self):
-        tiny = SimpleNamespace(
-            model_config=SimpleNamespace(hf_config=SimpleNamespace(num_hidden_layers=2)),
-            speculative_config=None,
-            compilation_config=SimpleNamespace(cudagraph_capture_sizes=[]),
-            scheduler_config=SimpleNamespace(max_num_batched_tokens=8),
+        for role in ("kv_producer", "kv_both", None):
+            with self.subTest(role=role):
+                config = self._config(role)
+                self.assertEqual(_compute_aclnn_cache_limit(config, host_ram_bytes=1 << 40), 2_048)
+
+    def test_compute_applies_per_worker_host_budget(self):
+        config = self._config("kv_consumer")
+        # 82 GiB total / four workers / 1% / 2 KiB per entry = 100,000 entries.
+        host_ram_bytes = 4 * 100_000 * 2_048 * 100
+        self.assertEqual(_compute_aclnn_cache_limit(config, host_ram_bytes=host_ram_bytes, world_size=4), 100_000)
+
+        config.additional_config = {"aclnn_cache_config": {"host_memory_budget_bytes": 2_048 * 1_234}}
+        self.assertEqual(_compute_aclnn_cache_limit(config, host_ram_bytes=1 << 40, world_size=4), 1_234)
+
+        config.parallel_config = SimpleNamespace(
+            tensor_parallel_size=1,
+            pipeline_parallel_size=2,
+            data_parallel_size=1,
         )
-        self.assertEqual(_compute_aclnn_cache_limit(tiny), 10_000)
-
-        huge = SimpleNamespace(
-            model_config=SimpleNamespace(hf_text_config=SimpleNamespace(num_hidden_layers=200)),
-            speculative_config=None,
-            compilation_config=SimpleNamespace(cudagraph_capture_sizes=list(range(64))),
-            scheduler_config=SimpleNamespace(max_num_batched_tokens=4096),
+        config.additional_config = {}
+        self.assertEqual(
+            _compute_aclnn_cache_limit(config, host_ram_bytes=2 * 100_000 * 2_048 * 100),
+            100_000,
         )
-        self.assertEqual(_compute_aclnn_cache_limit(huge), 500_000)
 
-    def test_compute_handles_missing_subconfigs(self):
-        # Defaults: 32 layers, 0 capture shapes, 256 eager headroom -> 131,072
-        self.assertEqual(_compute_aclnn_cache_limit(SimpleNamespace()), 131_072)
+    def test_compute_clamps_lower_and_hard_upper_bounds(self):
+        tiny = self._config("kv_producer", layers=2, draft_layers=0, captures=(), max_tokens=8)
+        tiny.additional_config = {"aclnn_cache_config": {"conservative_limit": 7}}
+        self.assertEqual(_compute_aclnn_cache_limit(tiny, host_ram_bytes=1 << 40), 7)
 
-    def test_set_env_respects_user_value_and_overwrites_blank(self):
-        config = SimpleNamespace(
-            model_config=SimpleNamespace(hf_text_config=SimpleNamespace(num_hidden_layers=64)),
-            speculative_config=None,
-            compilation_config=SimpleNamespace(cudagraph_capture_sizes=[1, 2, 4]),
-            scheduler_config=SimpleNamespace(max_num_batched_tokens=512),
-        )
+        huge = self._config("kv_consumer", layers=200, draft_layers=0, captures=range(64), max_tokens=4096)
+        self.assertEqual(_compute_aclnn_cache_limit(huge, host_ram_bytes=1 << 50), 500_000)
+
+    def test_compute_handles_missing_subconfigs_and_role(self):
+        # Unknown or missing kv_transfer_config is mixed and uses the conservative policy.
+        self.assertEqual(_compute_aclnn_cache_limit(SimpleNamespace(), host_ram_bytes=1 << 40), 2_048)
+
+    def test_set_env_respects_explicit_and_blank_values(self):
+        config = self._config("kv_producer", layers=64, draft_layers=0, captures=(1, 2, 4), max_tokens=512)
         with patch.dict(os.environ, {"ACLNN_CACHE_LIMIT": "42000"}, clear=False):
             _set_aclnn_cache_limit_env(config)
             self.assertEqual(os.environ["ACLNN_CACHE_LIMIT"], "42000")
 
         with patch.dict(os.environ, {"ACLNN_CACHE_LIMIT": "   "}, clear=False):
             _set_aclnn_cache_limit_env(config)
-            self.assertEqual(os.environ["ACLNN_CACHE_LIMIT"], str(_compute_aclnn_cache_limit(config)))
+            self.assertEqual(os.environ["ACLNN_CACHE_LIMIT"], "2048")
 
-        tiny = SimpleNamespace(
-            model_config=SimpleNamespace(hf_config=SimpleNamespace(num_hidden_layers=2)),
-            speculative_config=None,
-            compilation_config=SimpleNamespace(cudagraph_capture_sizes=[]),
-            scheduler_config=SimpleNamespace(max_num_batched_tokens=8),
-        )
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("ACLNN_CACHE_LIMIT", None)
-            _set_aclnn_cache_limit_env(tiny)
+            decode_tiny = self._config("kv_consumer", layers=2, draft_layers=0, captures=(), max_tokens=8)
+            _set_aclnn_cache_limit_env(decode_tiny)
             self.assertNotIn("ACLNN_CACHE_LIMIT", os.environ)
 
 
