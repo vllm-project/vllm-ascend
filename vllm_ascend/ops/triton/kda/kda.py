@@ -70,7 +70,7 @@ def fused_recurrent_kda_fwd(
     num_stages = 3
     num_warps = 1
 
-    o = torch.empty_like(k)
+    o = torch.empty_like(v)
     if inplace_final_state:
         final_state = initial_state
     else:
