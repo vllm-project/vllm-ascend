@@ -878,6 +878,8 @@ class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
 
     @staticmethod
     def _bind_qsa_destination_caches(caches, source_parts, device_groups, context) -> None:
+        from vllm_ascend.hisparse.binding import hisparse_indexer_transfer_views
+
         # Host keeps the allocator view [block, head, token, K | V], but
         # P/D transfer and the resolver require contiguous token-major bytes per page.
         if any(not page[0].transpose(0, 1).is_contiguous() for page in source_parts):
@@ -890,7 +892,7 @@ class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
                 parts = as_kv_cache_tensors(kv_cache) if kv_cache is not None else ()
                 if not parts or any(part.numel() == 0 for part in parts):
                     raise RuntimeError(f"QSA HiSparse P/D requires bound KV views for layer {name!r}")
-                caches[name] = parts
+                caches[name] = hisparse_indexer_transfer_views(parts, context[name])
 
     def _set_host_handshake_layout(self) -> None:
         metadata = self.xfer_handshake_metadata
