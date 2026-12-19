@@ -1,0 +1,8 @@
+pr: 27079
+entries:
+  - category: performance
+    text: >-
+      HY4 Flash decode on Ascend A5 batches IndexPool writes for 2, 4 or 8 requests
+      and can gather four INT8 Engram layers in one launch. Sparse attention skips
+      cache reads for fully padded tiles. Eligible MXFP8 sliding-window
+      layers use Quant MLA Prolog to fuse query and key-value projections.
