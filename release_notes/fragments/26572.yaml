@@ -1,0 +1,9 @@
+pr: 26572
+entries:
+  - category: performance
+    text: >-
+      Reduced W8A8 MoE prefill latency on Ascend A3 with EP8 and
+      additional_config.enable_fused_mc2=1. At 8,192 tokens per data-parallel
+      group, a GLM-5.3-Flash-shaped operator benchmark measured 20% lower
+      median latency. No new configuration is required.
+    hardware: [A3]
