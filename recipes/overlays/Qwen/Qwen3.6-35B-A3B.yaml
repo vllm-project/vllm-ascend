@@ -1,4 +1,4 @@
-# Source: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Qwen3.6-35B-A3B.html#51-single-node-online-deployment
+# Source: https://docs.vllm.ai/projects/ascend/en/v0.34.0/tutorials/models/Qwen3.6-35B-A3B.html#51-single-node-online-deployment
 meta:
   default_variant:
     ascend_910b: ascend_w8a8_a2
@@ -353,7 +353,7 @@ presets:
     router_port: 8000
     source:
       label: vLLM Ascend Mooncake component preparation
-      href: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/features/pd_disaggregation_mooncake_multi_node.html#4-mooncake-component-preparation
+      href: https://docs.vllm.ai/projects/ascend/en/v0.34.0/tutorials/features/pd_disaggregation_mooncake_multi_node.html#4-mooncake-component-preparation
     select: &direct_select
       pd_router: ascend
       pd_connector: mooncake_ascend
@@ -454,7 +454,7 @@ presets:
     router_port: 8000
     source:
       label: Qwen3.6-35B-A3B 950DT PD tutorial
-      href: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Qwen3.6-35B-A3B.html#52-950dt-products
+      href: https://docs.vllm.ai/projects/ascend/en/v0.34.0/tutorials/models/Qwen3.6-35B-A3B.html#52-950dt-products
     select: *direct_select
     args: ['--seed', '1024', '--data-parallel-size-local', '1', '--max-model-len', '262144', '--use-replayssm']
     json_args:
@@ -516,7 +516,7 @@ presets:
       directory at `/etc/hixlep`, remove `ASCEND_LOCAL_COMM_RES` from this
       preset's environment, and add `ascend_local_comm_res_path: /etc/hixlep`
       under both roles' `--kv-transfer-config.kv_connector_extra_config`.
-      Follow the [950PR&950DT communication configuration guide](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/features/pd_disaggregation_mooncake_multi_node.html#950pr950dt-products-communication-configuration)
+      Follow the [950PR&950DT communication configuration guide](https://docs.vllm.ai/projects/ascend/en/v0.34.0/tutorials/features/pd_disaggregation_mooncake_multi_node.html#950pr950dt-products-communication-configuration)
       for the endpoint contents and Host RoCE container requirements.
 
   ascend_a3_memcache_pd:
@@ -527,7 +527,7 @@ presets:
     router_port: 8000
     source:
       label: Qwen3.6-35B-A3B, section 5.3
-      href: &a3_pool_guide https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Qwen3.6-35B-A3B.html#53-pooled-prefill-decode-disaggregation
+      href: &a3_pool_guide https://docs.vllm.ai/projects/ascend/en/v0.34.0/tutorials/models/Qwen3.6-35B-A3B.html#53-pooled-prefill-decode-disaggregation
     select:
       pd_router: ascend
       pd_connector: mooncake_ascend
@@ -727,7 +727,7 @@ presets:
       Wait for Prefill (port 30060) and Decode (port 30050) to return HTTP 200
       on `/health`, then start the proxy on port 8000. Send two requests to
       the proxy with model `qwen3.6`, the same long prefix and different suffixes.
-      Follow [section 5.3.3](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Qwen3.6-35B-A3B.html#533-start-and-verify-the-pooled-service)
+      Follow [section 5.3.3](https://docs.vllm.ai/projects/ascend/en/v0.34.0/tutorials/models/Qwen3.6-35B-A3B.html#533-start-and-verify-the-pooled-service)
       to confirm from Prefill logs or metrics that the second request loaded
       the prefix from MemCache.
 
@@ -739,7 +739,7 @@ presets:
     router_port: 8000
     source:
       label: Qwen3.6-35B-A3B, section 5.3
-      href: &950dt_pool_guide https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Qwen3.6-35B-A3B.html#53-pooled-prefill-decode-disaggregation
+      href: &950dt_pool_guide https://docs.vllm.ai/projects/ascend/en/v0.34.0/tutorials/models/Qwen3.6-35B-A3B.html#53-pooled-prefill-decode-disaggregation
     select:
       pd_router: ascend
       pd_connector: mooncake_ascend
@@ -874,7 +874,7 @@ guide_sections:
     The container and Python frontend also apply to explicit core checkpoint
     links. Only the listed ModelScope examples have tutorial launch settings.
 
-    The [Ascend tutorial](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Qwen3.6-35B-A3B.html)
+    The [Ascend tutorial](https://docs.vllm.ai/projects/ascend/en/v0.34.0/tutorials/models/Qwen3.6-35B-A3B.html)
     targets v0.34.0 and shows v0.34.0rc1 images. Check accuracy and capacity on the target hardware
     before adopting these settings.
 
@@ -899,7 +899,7 @@ guide_sections:
     `--quantization ascend --kv-cache-dtype int8` on a runtime that supports
     that format. The profile reserves one 64 GB A3 device.
 
-    For other deployments, use the [online deployment examples](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Qwen3.6-35B-A3B.html#5-online-service-deployment).
+    For other deployments, use the [online deployment examples](https://docs.vllm.ai/projects/ascend/en/v0.34.0/tutorials/models/Qwen3.6-35B-A3B.html#5-online-service-deployment).
     Section 5.1 uses two logical devices on Atlas 300I Duo with FP16 and TP2.
     For direct 1P1D, use the paired Prefill and Decode commands from the
     [950DT preset](?hardware=ascend_950dt&variant=ascend_w8a8_mxfp8_a5&strategy=pd_cluster&preset=ascend_950dt_pd) or the
@@ -909,7 +909,7 @@ guide_sections:
     On 950DT, follow the preset runbook for automatic HIXL discovery or
     manual `/etc/hixlep` setup.
 
-    In the [A3 tab of Section 5.2](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Qwen3.6-35B-A3B.html#52-a3-series),
+    In the [A3 tab of Section 5.2](https://docs.vllm.ai/projects/ascend/en/v0.34.0/tutorials/models/Qwen3.6-35B-A3B.html#52-a3-series),
     the W4A8C8 example runs two Prefill instances on dies 0 and 1 and two
     Decode ranks on dies 2 and 3.
 
