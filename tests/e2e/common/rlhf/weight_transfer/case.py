@@ -6,9 +6,11 @@
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from functools import partial
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from vllm import envs
@@ -217,6 +219,41 @@ QWEN38_CASE = WeightUpdateModelCase(
         str(4 * 2**30),
     ),
 )
+
+
+def _qwen35_mxfp8_weight_source(case: WeightUpdateModelCase, device: torch.device) -> WeightSource:
+    import torch
+
+    from tests.e2e.common.rlhf.weight_transfer.weight_source import MXFP8_SCHEME, MXFPWeightSource
+
+    source = MXFPWeightSource(case, device, scheme=MXFP8_SCHEME)
+    # Cold load and live transfer share the recipe, so both could silently skip the same projection.
+    metadata = {param.name: param for param in source.metadata}
+    assert source.quant_description["group_size"] == 32
+    for name in (
+        "model.language_model.layers.3.self_attn.q_proj.weight",
+        "model.language_model.layers.0.mlp.experts.0.gate_proj.weight",
+    ):
+        weight = metadata[name]
+        assert weight.dtype == torch.float8_e4m3fn, f"{name}: expected FP8 E4M3, got {weight.dtype}"
+        scale = metadata[name + "_scale"]
+        assert scale.dtype == torch.uint8, f"{scale.name}: expected uint8, got {scale.dtype}"
+        rows, inputs = weight.shape
+        expected = (rows, math.ceil(inputs / 32))
+        assert tuple(scale.shape) == expected, f"{scale.name}: expected {expected}, got {scale.shape}"
+    return source
+
+
+QWEN35_W8A8_MXFP_CASE = replace(
+    QWEN35_CASE,
+    id="qwen35-quant-mxfp8",
+    weight_source_factory=_qwen35_mxfp8_weight_source,
+    extra_server_args=("--quantization", "ascend"),
+)
+
+
+QWEN_QUANT_CASES = (QWEN35_W8A8_MXFP_CASE,)
+
 
 DEEPSEEK_V4_CASE = WeightUpdateModelCase(
     id="deepseek-v4-flash-bf16",
@@ -445,56 +482,67 @@ class DraftWeightUpdateCase:
     draft_sample_method: str = "greedy"
 
 
-# Keep the published hidden/MLP/head dimensions, vocabulary and tokenizer.
-# Like the target cases above, reduce depth rather than inventing a tiny width.
-QWEN3_DRAFT_TARGET = WeightUpdateModelCase(
-    id="qwen3-reduced",
-    model="Qwen/Qwen3-8B",
-    hf_overrides={"num_hidden_layers": 4, "layer_types": ["full_attention"] * 4},
-)
-
-
-QWEN3_EAGLE3_CASE = DraftWeightUpdateCase(
-    id="qwen3-eagle3",
-    target=QWEN3_DRAFT_TARGET,
+# Draft weights use dense Qwen3 layers and share the Qwen3.5 target's
+# embeddings and LM head. Build their config separately from its MoE layout.
+QWEN35_EAGLE3_CASE = DraftWeightUpdateCase(
+    id="qwen3.5-35b-a3b-eagle3",
+    target=QWEN35_CASE,
     method="eagle3",
     draft_architecture="Eagle3Qwen3ForCausalLM",
-    draft=replace(
-        QWEN3_DRAFT_TARGET,
-        id="qwen3-eagle3-draft",
-        hf_overrides={
-            "num_hidden_layers": 1,
-            "layer_types": ["full_attention"],
-            "architectures": ["Eagle3Qwen3ForCausalLM"],
-            "draft_vocab_size": 151936,
-            # MRV2 uses 1-based capture-after indices.
-            "eagle_aux_hidden_state_layer_ids": [1, 2, 3],
-        },
+    draft=WeightUpdateModelCase(
+        id="qwen3.5-35b-a3b-eagle3-draft",
+        model=QWEN35_CASE.model,
+        hf_overrides={"architectures": ["Eagle3Qwen3ForCausalLM"]},
         checkpoint_parameter_adapter=qwen3_draft_parameters,
     ),
 )
-QWEN3_DFLASH_CASE = DraftWeightUpdateCase(
-    id="qwen3-dflash",
-    target=QWEN3_DRAFT_TARGET,
+QWEN35_DFLASH_CASE = DraftWeightUpdateCase(
+    id="qwen3.5-35b-a3b-dflash",
+    target=QWEN35_CASE,
     method="dflash",
     draft_architecture="DFlashQwen3ForCausalLM",
-    draft=replace(
-        QWEN3_DRAFT_TARGET,
-        id="qwen3-dflash-draft",
+    draft=WeightUpdateModelCase(
+        id="qwen3.5-35b-a3b-dflash-draft",
+        model=QWEN35_CASE.model,
         hf_overrides={
-            "num_hidden_layers": 1,
-            "layer_types": ["full_attention"],
             "architectures": ["DFlashDraftModel"],
-            "draft_vocab_size": 151936,
-            "eagle_aux_hidden_state_layer_ids": [1, 2, 3],
             "block_size": 3,
-            "num_target_layers": 4,
+            "num_target_layers": QWEN35_CASE.hf_overrides["text_config"]["num_hidden_layers"],
             # DFlash uses zero-based target decoder indices.
-            "dflash_config": {"mask_token_id": 151669, "target_layer_ids": [0, 1, 2]},
+            "dflash_config": {"mask_token_id": 248077, "target_layer_ids": [0, 1, 2]},
         },
         checkpoint_parameter_adapter=qwen3_draft_parameters,
     ),
 )
+
+
+def prepare_qwen35_draft_case(case: DraftWeightUpdateCase, tmp_path: Path) -> DraftWeightUpdateCase:
+    """Give all trainer ranks the same single-layer Qwen3 draft config before spawning IPC peers."""
+    from transformers import Qwen3Config
+    from vllm.transformers_utils.config import AutoConfig
+
+    target_config = AutoConfig.from_pretrained(case.target.model, trust_remote_code=case.target.trust_remote_code)
+    text_config = target_config.text_config
+    config = Qwen3Config(
+        hidden_size=text_config.hidden_size,
+        vocab_size=text_config.vocab_size,
+        draft_vocab_size=text_config.vocab_size,
+        intermediate_size=6144,
+        num_attention_heads=16,
+        num_key_value_heads=4,
+        head_dim=128,
+        tie_word_embeddings=False,
+        num_hidden_layers=1,
+        layer_types=["full_attention"],
+        # MRV2 uses 1-based capture-after indices.
+        eagle_aux_hidden_state_layer_ids=[1, 2, 3],
+        **case.draft.hf_overrides,
+    )
+    config_dir = tmp_path / "draft-config"
+    config.save_pretrained(config_dir)
+    return replace(case, draft=replace(case.draft, model=str(config_dir)))
+
+
 DEEPSEEK_V4_DSPARK_CASE = DraftWeightUpdateCase(
     id="deepseek-v4-flash-dspark",
     method="dspark",
@@ -560,7 +608,7 @@ DEEPSEEK_V4_MTP_CASE = DraftWeightUpdateCase(
     ),
 )
 
-DRAFT_MODEL_CASES = (QWEN3_EAGLE3_CASE, QWEN3_DFLASH_CASE, DEEPSEEK_V4_DSPARK_CASE, DEEPSEEK_V4_MTP_CASE)
+DRAFT_MODEL_CASES = (QWEN35_EAGLE3_CASE, QWEN35_DFLASH_CASE, DEEPSEEK_V4_DSPARK_CASE, DEEPSEEK_V4_MTP_CASE)
 
 
 def pytest_model_cases(backend: str, *, model_cases: tuple[WeightUpdateModelCase, ...] = MODEL_CASES) -> list[Any]:
@@ -595,6 +643,16 @@ def pytest_qwen_reload_cases(backend: str) -> list[Any]:
         for mode in ("layerwise",) if packed else ("layerwise", "direct"):
             cases.append(pytest.param(case, packed, mode, marks=parameter.marks, id=f"{parameter.id}-{mode}"))
     return cases
+
+
+def pytest_qwen_mxfp_reload_cases(backend: str) -> list[Any]:
+    """Exercise direct reload for Qwen MXFP with the shared transfer marks."""
+    import pytest
+
+    return [
+        pytest.param(*parameter.values, "direct", marks=parameter.marks, id=f"{parameter.id}-direct")
+        for parameter in pytest_model_cases(backend, model_cases=QWEN_QUANT_CASES)
+    ]
 
 
 def pytest_qwen38_flash_reload_cases(backend: str) -> list[Any]:
