@@ -13,6 +13,7 @@ import torch_npu  # noqa: F401
 
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.ops.triton.kda.cumsum import chunk_local_cumsum
 from vllm_ascend.ops.triton.kda.kda import chunk_kda
 
 DEVICE = "npu"
@@ -82,6 +83,17 @@ def assert_close(
     assert not torch.isnan(ref).any(), f"{name}: NaN detected in ref"
     assert not torch.isnan(tri).any(), f"{name}: NaN detected in tri"
     assert rel_err < ratio, f"{name}: max abs err {abs_err:.6f}, rmse ratio {rel_err:.6f} >= {ratio}"
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
+)
+@pytest.mark.parametrize("reverse", [False, True])
+def test_chunk_local_cumsum_vector_partial_tile(reverse):
+    values = torch.arange(35, dtype=torch.float32).reshape(1, 7, 1, 5)
+    actual = chunk_local_cumsum(values.to(DEVICE), chunk_size=16, reverse=reverse)
+    expected = values.flip(1).cumsum(1).flip(1) if reverse else values.cumsum(1)
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
 
 
 @pytest.mark.skipif(
