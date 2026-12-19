@@ -55,12 +55,69 @@ else:
     triton_q_rms = None  # type: ignore
 
 
+def _mistral_ssmax(
+    q: torch.Tensor,
+    log_positions: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor,
+    out_head_dim: int | None = None,
+) -> torch.Tensor:
+    """Match upstream SSMaxScaling.forward, including rounding in the query dtype."""
+    if out_head_dim is not None:
+        q = F.pad(q, (0, out_head_dim - q.shape[-1]))
+    scale = log_positions.to(q.dtype)[:, None, None] * weight.to(q.dtype)[:, None] + bias.to(q.dtype)[:, None]
+    return q * scale
+
+
 class BaseDeviceAdaptor:
     native_dcp_indexer = False
 
     @staticmethod
     def get_indexer_metadata_config(cache_spec, hf_config) -> "QLIMetadataConfig | None":
         return None
+
+    @staticmethod
+    def mistral_mla_query(
+        query: torch.Tensor,
+        log_positions: torch.Tensor | None,
+        weight: torch.Tensor | None,
+        bias: torch.Tensor | None,
+        cos: torch.Tensor | None,
+        sin: torch.Tensor | None,
+        *,
+        qk_nope_head_dim: int,
+        qk_rope_head_dim: int,
+        use_rope: bool,
+        decode_only: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        raise NotImplementedError("Mistral Large 4 MLA query requires an Ascend 950 (A5) device.")
+
+    @staticmethod
+    def mistral_mla_key_rope(
+        kv: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        *,
+        kv_lora_rank: int,
+        cache_dtype: torch.dtype | int,
+        full_decode: bool,
+    ) -> torch.Tensor:
+        raise NotImplementedError("Mistral Large 4 MLA key RoPE requires an Ascend 950 (A5) device.")
+
+    @staticmethod
+    def mistral_indexer_query(
+        query: torch.Tensor,
+        weights: torch.Tensor | None,
+        log_positions: torch.Tensor | None,
+        scale_weight: torch.Tensor | None,
+        scale_bias: torch.Tensor | None,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        *,
+        rope_dim: int,
+        allow_fusion: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        raise NotImplementedError("Mistral Large 4 indexer query requires an Ascend 950 (A5) device.")
 
     @staticmethod
     def get_indexer_metadata_op():
@@ -1169,6 +1226,152 @@ class BaseDeviceAdaptor:
 
 class A5DeviceAdaptor(BaseDeviceAdaptor):
     native_dcp_indexer = True
+
+    @staticmethod
+    def mistral_mla_query(
+        query: torch.Tensor,
+        log_positions: torch.Tensor | None,
+        weight: torch.Tensor | None,
+        bias: torch.Tensor | None,
+        cos: torch.Tensor | None,
+        sin: torch.Tensor | None,
+        *,
+        qk_nope_head_dim: int,
+        qk_rope_head_dim: int,
+        use_rope: bool,
+        decode_only: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        tokens, heads, _ = query.shape
+        # TODO: Benchmark tokens * local heads as a decode limit for larger batches at high TP.
+        if (
+            decode_only
+            and use_rope
+            and weight is not None
+            and cos is not None
+            and sin is not None
+            and qk_nope_head_dim == qk_rope_head_dim == 64
+            and 0 < tokens <= 16
+            and 0 < heads <= 64
+            and query.is_contiguous()
+            and query.dtype == cos.dtype == sin.dtype == torch.bfloat16
+            and cos.shape[0] == sin.shape[0] == tokens
+            and cos.shape[-1] == sin.shape[-1] == qk_rope_head_dim
+            and cos.stride(-1) == sin.stride(-1) == 1
+        ):
+            from vllm_ascend.ops.triton.mistral.mla_q import ssmax_split_rope
+
+            assert log_positions is not None and bias is not None
+            return ssmax_split_rope(query, log_positions, weight, bias, cos, sin)
+        # TODO: Generalize the fused query kernel beyond the 64 + 64 NoPE/RoPE split.
+        # Fall back for prefill, mixed or empty batches, disabled RoPE or SSMax, or other splits.
+        # Fusion requires contiguous BF16 Q with 1 to 16 tokens and 1 to 64 local heads, plus both
+        # BF16 RoPE tables with one 64-wide row per token and unit last stride.
+        else:
+            native_q = query
+            # RoPE precedes SSMax to preserve the upstream intermediate rounding.
+            if use_rope and cos is not None and sin is not None:
+                from vllm_ascend.ops.rotary_embedding import apply_mla_rope
+
+                rope = native_q[..., qk_nope_head_dim:]
+                native_q[..., qk_nope_head_dim:] = apply_mla_rope(rope, cos, sin)
+            if weight is not None:
+                assert log_positions is not None and bias is not None
+                if use_rope:
+                    native_q = _mistral_ssmax(native_q, log_positions, weight, bias)
+                else:
+                    native_q = _mistral_ssmax(
+                        native_q, log_positions, weight, bias, out_head_dim=qk_nope_head_dim + qk_rope_head_dim
+                    )
+            elif not use_rope:
+                native_q = F.pad(native_q, (0, qk_rope_head_dim))
+            q_nope, q_pe = native_q.split([qk_nope_head_dim, qk_rope_head_dim], dim=-1)
+            if use_rope and cos is not None and sin is not None:
+                q_pe = q_pe.contiguous()
+            return q_nope, q_pe
+
+    @staticmethod
+    def mistral_mla_key_rope(
+        kv: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        *,
+        kv_lora_rank: int,
+        cache_dtype: torch.dtype | int,
+        full_decode: bool,
+    ) -> torch.Tensor:
+        qk_rope_head_dim = kv.shape[-1] - kv_lora_rank
+        tokens = kv.shape[0]
+        # TODO: Benchmark FULL graph replay above 128 decode tokens before raising the limit.
+        if (
+            full_decode
+            and cache_dtype == torch.float8_e4m3fn
+            and kv_lora_rank == 512
+            and qk_rope_head_dim == 64
+            and 0 < tokens <= 128
+            and kv.is_contiguous()
+            and kv.dtype == cos.dtype == sin.dtype == torch.bfloat16
+            and cos.shape[0] == sin.shape[0] == tokens
+        ):
+            from vllm_ascend.ops.triton.mistral.mla_k_rope import slice_k_rope
+
+            return slice_k_rope(kv, cos, sin)
+        # TODO: Generalize fused key RoPE beyond the 512 + 64 KV split.
+        # Fall back for eager or PIECEWISE execution, prefill, mixed or empty batches,
+        # non-E4M3 caches or other KV splits. Fusion requires contiguous BF16 KV with
+        # 1 to 128 tokens and BF16 cos/sin with one row per token.
+        else:
+            rope_in = kv[..., kv_lora_rank:]
+            return torch_npu.npu_interleave_rope(rope_in, cos, sin)
+
+    @staticmethod
+    def mistral_indexer_query(
+        query: torch.Tensor,
+        weights: torch.Tensor | None,
+        log_positions: torch.Tensor | None,
+        scale_weight: torch.Tensor | None,
+        scale_bias: torch.Tensor | None,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        *,
+        rope_dim: int,
+        allow_fusion: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Preserve absent score weights on the query-only path."""
+        tokens, heads, head_dim = query.shape
+        # TODO: Check JIT costs for more score weight row strides with unit last stride.
+        if (
+            allow_fusion
+            and weights is not None
+            and scale_weight is not None
+            and tokens > 0
+            and (heads, head_dim) == (32, 128)
+            and query.is_contiguous()
+            and query.dtype == weights.dtype == cos.dtype == sin.dtype == torch.bfloat16
+            and weights.shape == (tokens, heads)
+            and (weights.is_contiguous() or weights.stride() == (head_dim + heads, 1))
+            and cos.shape[0] == sin.shape[0] == tokens
+            and cos.shape[-1] in (32, 64)
+            and sin.shape[-1] in (32, 64)
+            and cos.stride(-1) == sin.stride(-1) == 1
+        ):
+            from vllm_ascend.ops.triton.mistral.indexer_q import fused_indexer_query
+
+            assert log_positions is not None and scale_bias is not None
+            return fused_indexer_query(query, weights, log_positions, scale_weight, scale_bias, cos, sin)
+        # TODO: Adapt head tiling and score weight packing to other indexer head counts.
+        # Query-only calls fall back. Fusion requires sparse C8, an FP8 E4M3 cache,
+        # 64-wide RoPE, unfused SSMax, PCP = DCP = 1 and a nonempty batch.
+        # Fusion also requires contiguous BF16 Q [T, 32, 128], BF16 weights [T, 32] with
+        # contiguous layout or strides (160, 1), and BF16 cos/sin with T rows, width 32 or 64
+        # and unit last stride.
+        else:
+            from vllm_ascend.ops.rotary_embedding import apply_indexer_rope
+
+            # The indexer scales before RoPE and keeps its interleaved layout.
+            if scale_weight is not None:
+                assert log_positions is not None and scale_bias is not None
+                query = _mistral_ssmax(query, log_positions, scale_weight, scale_bias)
+            return apply_indexer_rope(query, cos, sin, rope_dim, is_neox_style=False), weights
 
     @staticmethod
     def get_indexer_metadata_config(cache_spec, hf_config) -> "QLIMetadataConfig | None":
