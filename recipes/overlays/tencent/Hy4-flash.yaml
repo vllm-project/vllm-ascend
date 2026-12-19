@@ -178,6 +178,7 @@ presets:
         env:
           VLLM_HOST_IP: $DECODE_NODE_1
           HCCL_IF_IP: $DECODE_NODE_1
+          HCCL_OP_EXPANSION_MODE: AIV
           PYTHONHASHSEED: '0'
         json_args:
           --compilation-config:
@@ -294,6 +295,7 @@ guide_sections:
             model=${HY4_DECODE_MODEL_PATH:?Set the W4A8 Decode checkpoint path}
             export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
             export HCCL_IF_BASE_PORT=$((47600 + rank * 100))
+            export HCCL_OP_EXPANSION_MODE=AIV
             export PYTHONHASHSEED=0
             kv_role=kv_consumer
             kv_port=30100
