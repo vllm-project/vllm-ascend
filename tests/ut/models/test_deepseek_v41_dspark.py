@@ -36,6 +36,50 @@ from vllm_ascend.models.deepseek_v41.model import (
     DeepseekV41Model,
 )
 from vllm_ascend.models.deepseek_v41.vl_model import AscendDeepseekV41ForCausalLM
+from vllm_ascend.worker.v2 import model_runner
+
+
+@pytest.mark.parametrize(
+    "target_cls,tp,enabled",
+    [(AscendDeepseekV41ForCausalLM, 1, True), (torch.nn.Module, 1, False), (AscendDeepseekV41ForCausalLM, 2, False)],
+)
+def test_calibrated_verification_requires_model_opt_in_and_supported_topology(monkeypatch, target_cls, tp, enabled):
+    runner = model_runner.NPUModelRunner.__new__(model_runner.NPUModelRunner)
+    runner.model = target_cls.__new__(target_cls)
+    torch.nn.Module.__init__(runner.model)
+    runner.ascend_config = SimpleNamespace(
+        adaptive_verification_config=SimpleNamespace(cost_mode="online", dp_mode="local")
+    )
+    runner.speculative_config = SimpleNamespace(method="dspark")
+    runner.parallel_config = SimpleNamespace(
+        tensor_parallel_size=tp,
+        pipeline_parallel_size=1,
+        prefill_context_parallel_size=1,
+        decode_context_parallel_size=1,
+    )
+    runner.lora_config = runner.ubatch_runner = None
+    runner.decode_query_len = 6
+    graph = SimpleNamespace(
+        cg_mode=model_runner.CUDAGraphMode.FULL,
+        max_query_len=6,
+        uniform_token_count=None,
+        num_active_loras=0,
+        num_tokens=24,
+    )
+    runner.cudagraph_manager = SimpleNamespace(graphs=[graph])
+    upstream = SimpleNamespace(num_bonus_tokens=1)
+    monkeypatch.setattr(
+        model_runner.GPUModelRunner,
+        "profile_adaptive_verification",
+        lambda self: setattr(self, "adaptive_verification", upstream),
+    )
+    monkeypatch.setattr(model_runner, "vllm_version_is", lambda _: False)
+    monkeypatch.setattr(model_runner, "lmhead_tp_enable", lambda: False)
+
+    runner.profile_adaptive_verification()
+
+    assert runner.adaptive_verification is upstream
+    assert (runner._av_policy is not None) == enabled
 
 
 @pytest.mark.parametrize(

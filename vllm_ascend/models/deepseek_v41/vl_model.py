@@ -62,6 +62,7 @@ class AscendDeepseekV41ForCausalLM(
 ):
     """V4.1 image-span semantics with the shared Ascend vision tower."""
 
+    supports_calibrated_dspark_verification = True
     # Engram history and vision MoE routing also consume the original token IDs.
     requires_raw_input_tokens = True
     packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}
