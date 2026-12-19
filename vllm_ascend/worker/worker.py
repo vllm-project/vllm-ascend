@@ -1243,6 +1243,14 @@ class NPUWorker(GPUWorker):
                     )
                 finally:
                     self.model_runner.max_num_tokens = original_max_num_tokens
+                    # Upstream warmup_kernels disables the KV connector before the
+                    # dummy forwards and only re-enables it on the normal path.
+                    # If the warmup is skipped after an OOM, workers would return
+                    # no handshake metadata and the first request would fail in
+                    # the scheduler; restore the connector here as well.
+                    kv_connector = getattr(self.model_runner, "kv_connector", None)
+                    if kv_connector is not None and hasattr(kv_connector, "set_disabled"):
+                        kv_connector.set_disabled(False)
                     torch.npu.empty_cache()
                     # The synthetic warmup requests share the runner's request-state
                     # pool with real ones. Their release goes through the upstream
