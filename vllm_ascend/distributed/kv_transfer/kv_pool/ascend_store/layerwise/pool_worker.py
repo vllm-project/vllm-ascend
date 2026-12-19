@@ -3,6 +3,7 @@ from __future__ import annotations
 import threading
 import zlib
 from collections.abc import Callable, Iterable, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any, cast
 
@@ -109,6 +110,11 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         self._masked_runs_cache: dict[tuple[str, str, int, int, int], list[tuple[int, int]]] = {}
         self._dspark_prefix_keys: DSparkPrefixKeys | None = None
         self.dspark_prefix_cache: DSparkPrefixCache | None = None
+        # Opt-in (extra_config: layerwise_async_step_prepare): per-step session
+        # and task-list preparation runs on a single background worker; every
+        # consumer joins _ensure_step_prepared() before reading task state.
+        self._step_prepare_executor: ThreadPoolExecutor | None = None
+        self._step_prepare_future: Future | None = None
         self._init_layerwise_config()
 
     def _init_kv_transfer_config(self, vllm_config, extra_config, use_layerwise, kv_cache_config) -> None:
@@ -381,6 +387,10 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             and not self.layerwise_offload
         )
         self.sync_save_events: list[torch.npu.Event] | None = None
+        # Move process_layer_data (store RPCs and per-layer task loops) off the
+        # bind critical path. Default off: unit tests assert synchronous task
+        # state right after prepare_layerwise_step.
+        self.layerwise_async_step_prepare = bool(self._extra_config.get("layerwise_async_step_prepare", False))
 
         logger.info(
             "layerwise config: num_layers=%d num_groups=%d physical_layer_to_group_layers_sample=%s",
@@ -491,6 +501,10 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
     def shutdown(self) -> None:
         if self._closed:
             return
+        self._ensure_step_prepared()
+        if self._step_prepare_executor is not None:
+            self._step_prepare_executor.shutdown(wait=True)
+            self._step_prepare_executor = None
         threads = [thread for thread in (self.kv_send_thread, self.kv_recv_thread) if thread is not None]
         for thread in threads:
             thread.stop()
@@ -632,12 +646,19 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         return
 
     def get_finished(self, finished_req_ids: set[str], meta: AscendConnectorMetadata) -> tuple[set[str], set[str]]:
+        self._ensure_step_prepared()
         if self._snapshot_keys or self._block_key_snapshots:
             for req_id in finished_req_ids | meta.preempted_req_ids:
                 self._snapshot_keys.pop(req_id, None)
                 self._block_key_snapshots.pop(req_id, None)
         if (self._step_load_keys or self._uses_scheduler_lease) and self.kv_recv_thread is not None:
-            self._drain_attention_transfers(full=True)
+            if getattr(self, "layerwise_async_step_prepare", False) and not self.use_block_key_layerwise:
+                # GVA plane: the final layer's wait already quiesced the recv
+                # queue. Leave the send backlog to the next bind's
+                # wait_for_previous_save, exactly like a lease-free step.
+                self._drain_attention_transfers(drain_recv=True, drain_send=False)
+            else:
+                self._drain_attention_transfers(full=True)
         if self._step_load_keys:
             keys, self._step_load_keys = list(self._step_load_keys), set()
             result = self.m_store.batch_remove_lease(keys)
@@ -652,6 +673,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         return super().get_finished(finished_req_ids, meta)
 
     def build_connector_worker_meta(self) -> AscendStoreKVConnectorWorkerMetadata | None:
+        self._ensure_step_prepared()
         if self._completed_scheduler_read_leases:
             completed_events = self._completed_scheduler_read_leases
             self._completed_scheduler_read_leases = {}
@@ -712,7 +734,35 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         # This step may use none of the addresses in the scheduler lease.
         # _lease_step_load_gvas sets the flag when a request is ready to load and uses one of them.
         self._uses_scheduler_lease = False
-        self.process_layer_data(metadata.requests, store_masks=store_masks)
+        if getattr(self, "layerwise_async_step_prepare", False):
+            # Store RPCs and the per-layer task loops run while the model
+            # runner proceeds toward layer 0; the first consumer joins.
+            self._step_prepare_future = self._get_step_prepare_executor().submit(
+                self.process_layer_data, metadata.requests, store_masks=store_masks
+            )
+        else:
+            self.process_layer_data(metadata.requests, store_masks=store_masks)
+
+    def _get_step_prepare_executor(self) -> ThreadPoolExecutor:
+        """Lazily create the single-worker executor for step preparation."""
+        if self._step_prepare_executor is None:
+            # Soft lookup: partially constructed workers or mock stores may
+            # not carry set_device; the background thread then runs unpinned.
+            store = getattr(self, "m_store", None)
+            initializer = getattr(store, "set_device", None) if store is not None else None
+            self._step_prepare_executor = ThreadPoolExecutor(
+                max_workers=1,
+                initializer=initializer,
+                thread_name_prefix="AscendStoreStepPrepare",
+            )
+        return self._step_prepare_executor
+
+    def _ensure_step_prepared(self) -> None:
+        """Join a pending asynchronous step preparation and surface its errors."""
+        future = getattr(self, "_step_prepare_future", None)
+        if future is not None:
+            self._step_prepare_future = None
+            future.result()
 
     def _is_layerwise_save_leader(self) -> bool:
         """Elect the writer for the backend's KV layout."""
@@ -1013,9 +1063,31 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         layer_id: int,
         group_id: int = 0,
         layer_idx_in_group: int = 0,
+        range_cache: dict[int, list[LayerBlockRange]] | None = None,
     ) -> None:
         if not self._is_layerwise_save_owner(group_id):
             return
+        # Save block ranges ignore the layer entirely, so one request walk
+        # per group is shared by every layer of the step.
+        request_block_ranges = range_cache.get(group_id) if range_cache is not None else None
+        if request_block_ranges is None:
+            request_block_ranges = self._build_save_block_ranges(requests, group_id)
+            if range_cache is not None:
+                range_cache[group_id] = request_block_ranges
+        if request_block_ranges:
+            self.layer_save_tasks[layer_id].append(
+                LayerTransferTask(
+                    layer_id=layer_id,
+                    block_ranges=request_block_ranges,
+                    group_id=group_id,
+                    layer_idx_in_group=layer_idx_in_group,
+                    use_key_major_ranges=self.use_block_key_layerwise,
+                    final_group_layer=layer_idx_in_group
+                    == getattr(self, "group_num_layers", {}).get(group_id, self.num_layers) - 1,
+                )
+            )
+
+    def _build_save_block_ranges(self, requests: list[ReqMeta], group_id: int) -> list[LayerBlockRange]:
         block_size = get_group_block_size(self.grouped_block_size, group_id)
         request_block_ranges = []
         for request in requests:
@@ -1088,18 +1160,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                         partial_block_index=partial_block_index,
                     )
                 )
-        if request_block_ranges:
-            self.layer_save_tasks[layer_id].append(
-                LayerTransferTask(
-                    layer_id=layer_id,
-                    block_ranges=request_block_ranges,
-                    group_id=group_id,
-                    layer_idx_in_group=layer_idx_in_group,
-                    use_key_major_ranges=self.use_block_key_layerwise,
-                    final_group_layer=layer_idx_in_group
-                    == getattr(self, "group_num_layers", {}).get(group_id, self.num_layers) - 1,
-                )
-            )
+        return request_block_ranges
 
     def _layerwise_save_full_end(self, request: ReqMeta, block_size: int, partial_block_index: int | None) -> int:
         """Return the exclusive end of the group's full-block save range."""
@@ -1322,9 +1383,33 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         layer_id: int,
         group_id: int = 0,
         layer_idx_in_group: int = 0,
+        range_cache: dict[tuple[int, bool], list[LayerBlockRange]] | None = None,
     ) -> None:
         block_size = get_group_block_size(self.grouped_block_size, group_id)
         reuses_buffer = self.layerwise_offload and layer_id in self._reused_layers_by_group.get(group_id, ())
+        # Load block ranges depend only on (group_id, reuses_buffer), so one
+        # request walk is shared by every layer with the same buffer policy.
+        request_block_ranges = range_cache.get((group_id, reuses_buffer)) if range_cache is not None else None
+        if request_block_ranges is None:
+            request_block_ranges = self._build_load_block_ranges(requests, group_id, block_size, reuses_buffer)
+            if range_cache is not None:
+                range_cache[(group_id, reuses_buffer)] = request_block_ranges
+        if request_block_ranges:
+            self.layer_load_tasks[layer_id].append(
+                LayerTransferTask(
+                    layer_id=layer_id,
+                    block_ranges=request_block_ranges,
+                    group_id=group_id,
+                    layer_idx_in_group=layer_idx_in_group,
+                    use_key_major_ranges=self.use_block_key_layerwise,
+                    final_group_layer=layer_idx_in_group
+                    == getattr(self, "group_num_layers", {}).get(group_id, self.num_layers) - 1,
+                )
+            )
+
+    def _build_load_block_ranges(
+        self, requests: list[ReqMeta], group_id: int, block_size: int, reuses_buffer: bool
+    ) -> list[LayerBlockRange]:
         request_block_ranges = []
         for request in requests:
             if self.use_block_key_layerwise:
@@ -1435,18 +1520,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                         partial_block_index=partial_block_index,
                     )
                 )
-        if request_block_ranges:
-            self.layer_load_tasks[layer_id].append(
-                LayerTransferTask(
-                    layer_id=layer_id,
-                    block_ranges=request_block_ranges,
-                    group_id=group_id,
-                    layer_idx_in_group=layer_idx_in_group,
-                    use_key_major_ranges=self.use_block_key_layerwise,
-                    final_group_layer=layer_idx_in_group
-                    == getattr(self, "group_num_layers", {}).get(group_id, self.num_layers) - 1,
-                )
-            )
+        return request_block_ranges
 
     @staticmethod
     def _resolve_layerwise_load_partial(cached_tokens: int, block_size: int) -> int | None:
@@ -1586,6 +1660,9 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
 
     def wait_for_previous_save(self) -> None:
         """Complete pending saves before reusing KV buffers."""
+        # A pending async prepare must finish before its task lists are read
+        # and before the send backlog it may still be enqueuing is drained.
+        self._ensure_step_prepared()
         if not self._attention_saved_layers:
             return
         assert self.kv_send_thread is not None
@@ -1610,16 +1687,28 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         for request, masks in zip(requests, store_masks, strict=True):
             request.transfer.store_masks = masks
         group_requests = self._data_plane.prepare_sessions(requests)
+        # Layer-invariant block ranges are computed once per group (load path:
+        # per buffer-reuse policy) and shared across every layer's tasks.
+        save_range_cache: dict[int, list[LayerBlockRange]] = {}
+        load_range_cache: dict[tuple[int, bool], list[LayerBlockRange]] = {}
         for local_layer in range(num_local):
             for group_id, layer_idx_in_group in self._groups_for_layerwise_transfer(local_layer):
                 self._process_save_for_layer_batch(
-                    group_requests.get(group_id, requests), local_layer, group_id, layer_idx_in_group
+                    group_requests.get(group_id, requests),
+                    local_layer,
+                    group_id,
+                    layer_idx_in_group,
+                    save_range_cache,
                 )
         self._build_shared_save_data()
         for local_layer in range(num_local):
             for group_id, layer_idx_in_group in self._groups_for_layerwise_transfer(local_layer):
                 self._process_load_for_layer_batch(
-                    group_requests.get(group_id, requests), local_layer, group_id, layer_idx_in_group
+                    group_requests.get(group_id, requests),
+                    local_layer,
+                    group_id,
+                    layer_idx_in_group,
+                    load_range_cache,
                 )
         if self.use_block_key_layerwise and self.layerwise_offload:
             # A resident layer can finish a group without needing a restore.
@@ -1662,7 +1751,9 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         if layer_id == self.current_layer:
             self._submit_layer_save(layer_id)
 
-    def _drain_attention_transfers(self, drain_recv: bool | None = None, full: bool = False) -> None:
+    def _drain_attention_transfers(
+        self, drain_recv: bool | None = None, full: bool = False, drain_send: bool = True
+    ) -> None:
         """Apply the configured transfer policy at an attention boundary.
 
         The LOAD queue is deliberately left running. Every load this rank needs
@@ -1691,15 +1782,20 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         for teardown. Each layer waits for its own GET before compute, so the
         final layer has already consumed this step's receiver tasks. Step
         completion only drains writers before resetting save completion events.
+        ``drain_send=False`` (only valid without ``full``) leaves the send
+        backlog for the next bind's wait_for_previous_save, matching the
+        behavior of steps that hold no lease to release.
         """
         assert self.layerwise_backend is not None
         if full and drain_recv is None:
             drain_recv = True
         elif drain_recv is None:
             drain_recv = self.layerwise_backend.fence_drains_recv()
-        channels = [("send", self.kv_send_thread)]
+        channels = []
         if drain_recv:
-            channels.insert(0, ("recv", self.kv_recv_thread))
+            channels.append(("recv", self.kv_recv_thread))
+        if drain_send or full:
+            channels.append(("send", self.kv_send_thread))
         for channel, thread in channels:
             if thread is None:
                 continue
@@ -1770,6 +1866,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                 compute_boundary = None
 
     def wait_for_layer_load_ready(self, layer_name: str) -> None:
+        self._ensure_step_prepared()
         physical_layer = self._extract_physical_layer_index(layer_name)
         layer_id = self._global_to_local_layer.get(physical_layer)
         if layer_id is None:
@@ -1826,6 +1923,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         )
 
     def wait_for_layer_load(self) -> None:
+        self._ensure_step_prepared()
         num_local = self._get_num_local_layers()
         if self.current_layer >= num_local:
             return
@@ -1902,6 +2000,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             self.current_layer += 1
 
     def save_kv_layer(self, connector_metadata: AscendConnectorMetadata) -> None:
+        self._ensure_step_prepared()
         num_local = self._get_num_local_layers()
         layer_id = self.current_layer
         if layer_id >= num_local:

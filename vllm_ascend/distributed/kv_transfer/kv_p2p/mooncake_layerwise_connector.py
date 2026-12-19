@@ -12,7 +12,7 @@ import threading
 import time
 from collections import OrderedDict, defaultdict, deque
 from collections.abc import Callable, Iterator
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -1305,6 +1305,17 @@ class MooncakeLayerwiseConnectorWorker:
         self.virtual_request: set[str] = set()
         self._invalid_block_ids: set[int] = set()
         self._recving_metadata: dict[str, ReqMeta] = {}
+        # Opt-in (extra_config: layerwise_async_step_prepare): the producer's
+        # per-step transfer mapping runs on a single background worker while
+        # the model runner proceeds toward layer 0. Consumers of the swapped
+        # metadata.requests join _join_step_prepare() first.
+        # isinstance guard: only a real extra-config mapping can opt in.
+        extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
+        self.layerwise_async_step_prepare = bool(
+            isinstance(extra_config, dict) and extra_config.get("layerwise_async_step_prepare", False)
+        )
+        self._prepare_executor: ThreadPoolExecutor | None = None
+        self._prepare_future: Future | None = None
 
     def _init_layerwise_reuse_state(self) -> None:
         slot_by_addr: dict[int, int] = {}
@@ -1581,6 +1592,7 @@ class MooncakeLayerwiseConnectorWorker:
             ready_event.wait()
 
     def get_finished(self) -> tuple[set[str], set[str]]:
+        self._join_step_prepare()
         done_recving = (
             self.kv_recv_layer_thread.get_and_clear_done_requests(  # type: ignore[union-attr]
             )
@@ -1785,6 +1797,8 @@ class MooncakeLayerwiseConnectorWorker:
 
     def start_load_kv(self, metadata: MooncakeLayerwiseConnectorMetadata):
         """Track D-side receives without resetting forward/MTP send state."""
+        # A kv_both role may have prepared asynchronously on the producer side.
+        self._join_step_prepare()
         if self.vllm_config.kv_transfer_config.is_kv_consumer:
             for req_id, meta in metadata.requests.items():
                 if meta.do_virtual:
@@ -1797,82 +1811,123 @@ class MooncakeLayerwiseConnectorWorker:
 
     def prepare_layerwise_step(self, metadata: MooncakeLayerwiseConnectorMetadata) -> None:
         """Prepare layerwise hooks once, when metadata is bound before forward."""
+        self._join_step_prepare()
         self.current_layer = 0
         self._cache_write_events = [None] * self.total_layers
         if self.vllm_config.kv_transfer_config.is_kv_producer:
-            # update trans info
-            update_metadata = {}
-            for req_idx, (req_id, req_meta) in enumerate(metadata.requests.items()):
-                transfer_mappings: dict[tuple[str, int], dict[str, Any]] = {}
-                self._align_remote_block_ids(req_meta)
-                for i, kv_cache_spec in enumerate(self.kv_cache_specs):
-                    if isinstance(kv_cache_spec, MambaSpec):
-                        single_group_transfer_mappings = self._get_kv_split_metadata_for_mamba(
-                            req_meta, req_idx, req_id, i
-                        )
-                    else:
-                        single_group_transfer_mappings = self._get_kv_split_metadata(req_meta, req_idx, req_id, i)
-                    for (host, port), block_dict in single_group_transfer_mappings.items():
-                        if (host, port) not in transfer_mappings:
-                            transfer_mappings[(host, port)] = {
-                                "local_block_ids": [[] for _ in range(self.num_kv_cache_groups)],
-                                "remote_block_ids": [[] for _ in range(self.num_kv_cache_groups)],
-                                "trans_count": [0 for _ in range(self.num_kv_cache_groups)],
-                            }
-                        transfer_mappings[(host, port)]["local_block_ids"][i].extend(
-                            single_group_transfer_mappings[(host, port)]["local_block_ids"]
-                        )
-                        transfer_mappings[(host, port)]["remote_block_ids"][i].extend(
-                            single_group_transfer_mappings[(host, port)]["remote_block_ids"]
-                        )
-                        transfer_mappings[(host, port)]["trans_count"][i] = single_group_transfer_mappings[
-                            (host, port)
-                        ]["trans_count"]
-                assert len(transfer_mappings) <= 1, f"Not support add mutil transfer task for req_id:{req_id}"
-                update_req_meta = copy.deepcopy(req_meta)
-                for (host, port), block_dict in transfer_mappings.items():
-                    update_req_meta.remote_host = host
-                    update_req_meta.remote_port = port
-                    update_req_meta.local_block_ids = self._get_kernel_block_ids(block_dict["local_block_ids"])
-                    update_req_meta.remote_block_ids = self._get_kernel_block_ids(block_dict["remote_block_ids"])
-                    update_req_meta.trans_count = block_dict["trans_count"]
-                    update_metadata[req_id] = update_req_meta
-            metadata.requests = {}
-            for req_id, req_meta in update_metadata.items():
-                metadata.requests[req_id] = update_metadata[req_id]
+            if getattr(self, "layerwise_async_step_prepare", False):
+                # The per-request mapping (host math plus remote metadata
+                # queries) runs while the model runner proceeds toward
+                # layer 0; the metadata consumers join before reading
+                # the result.
+                self._prepare_future = self._get_prepare_executor().submit(self._prepare_producer_step, metadata)
+            else:
+                self._prepare_producer_step(metadata)
 
-            # update send task trans block info
-            if self.attn_resharding_group_idx:
-                send_task = metadata.send_task
-                send_task.group_rearrange_block_ids = [[] for _ in range(self.num_kv_cache_groups)]
-                send_task.group_num_blocks = [0 for _ in range(self.num_kv_cache_groups)]
-                send_task.group_num_tokens = [0 for _ in range(self.num_kv_cache_groups)]
-                send_task.group_block_table = [None for _ in range(self.num_kv_cache_groups)]
-                send_task.group_block_len_tensor = [None for _ in range(self.num_kv_cache_groups)]
-                send_task.group_seq_start_tensor = [None for _ in range(self.num_kv_cache_groups)]
-                device = self.k_buffer.device  # type: ignore
-                for i in self.attn_resharding_group_idx:
-                    send_task.group_rearrange_block_ids[i].extend(
-                        sorted(
-                            {
-                                block_id
-                                for req_id in metadata.requests
-                                for block_id in metadata.requests[req_id].local_block_ids[i]
-                            }
-                        )
-                    )
-                    flat_block_ids = send_task.group_rearrange_block_ids[i]
-                    block_ids_tensor = torch.tensor(flat_block_ids, dtype=torch.int32, device=device)
-                    send_task.group_num_blocks[i] = len(flat_block_ids)
-                    send_task.group_num_tokens[i] = send_task.group_num_blocks[i] * (
-                        self.block_size[i] // self.kernel_block_size_scale[i]
-                    )
+    def _get_prepare_executor(self) -> ThreadPoolExecutor:
+        """Lazily create the single-worker executor for step preparation."""
+        if self._prepare_executor is None:
+            self._prepare_executor = ThreadPoolExecutor(
+                max_workers=1,
+                thread_name_prefix="MooncakeStepPrepare",
+            )
+        return self._prepare_executor
 
-                    send_task.group_block_table[i] = block_ids_tensor.view(1, -1)
-                    send_task.group_block_len_tensor[i] = torch.tensor(
-                        [send_task.group_num_tokens[i]], dtype=torch.int32, device=device
+    def _join_step_prepare(self) -> None:
+        """Join a pending asynchronous step preparation and surface its errors."""
+        future = getattr(self, "_prepare_future", None)
+        if future is not None:
+            self._prepare_future = None
+            future.result()
+
+    def _prepare_producer_step(self, metadata: MooncakeLayerwiseConnectorMetadata) -> None:
+        if self.k_buffer is not None:
+            # Pin the background thread so tensor creation stays on-device.
+            torch.npu.set_device(self.k_buffer.device)
+        # update trans info
+        update_metadata = {}
+        for req_idx, (req_id, req_meta) in enumerate(metadata.requests.items()):
+            transfer_mappings: dict[tuple[str, int], dict[str, Any]] = {}
+            self._align_remote_block_ids(req_meta)
+            for i, kv_cache_spec in enumerate(self.kv_cache_specs):
+                if isinstance(kv_cache_spec, MambaSpec):
+                    single_group_transfer_mappings = self._get_kv_split_metadata_for_mamba(req_meta, req_idx, req_id, i)
+                else:
+                    single_group_transfer_mappings = self._get_kv_split_metadata(req_meta, req_idx, req_id, i)
+                for (host, port), block_dict in single_group_transfer_mappings.items():
+                    if (host, port) not in transfer_mappings:
+                        transfer_mappings[(host, port)] = {
+                            "local_block_ids": [[] for _ in range(self.num_kv_cache_groups)],
+                            "remote_block_ids": [[] for _ in range(self.num_kv_cache_groups)],
+                            "trans_count": [0 for _ in range(self.num_kv_cache_groups)],
+                        }
+                    transfer_mappings[(host, port)]["local_block_ids"][i].extend(
+                        single_group_transfer_mappings[(host, port)]["local_block_ids"]
                     )
-                    send_task.group_seq_start_tensor[i] = torch.tensor([0], dtype=torch.int32, device=device)
+                    transfer_mappings[(host, port)]["remote_block_ids"][i].extend(
+                        single_group_transfer_mappings[(host, port)]["remote_block_ids"]
+                    )
+                    transfer_mappings[(host, port)]["trans_count"][i] = single_group_transfer_mappings[(host, port)][
+                        "trans_count"
+                    ]
+            assert len(transfer_mappings) <= 1, f"Not support add mutil transfer task for req_id:{req_id}"
+            update_req_meta = copy.deepcopy(req_meta)
+            for (host, port), block_dict in transfer_mappings.items():
+                update_req_meta.remote_host = host
+                update_req_meta.remote_port = port
+                update_req_meta.local_block_ids = self._get_kernel_block_ids(block_dict["local_block_ids"])
+                update_req_meta.remote_block_ids = self._get_kernel_block_ids(block_dict["remote_block_ids"])
+                update_req_meta.trans_count = block_dict["trans_count"]
+                update_metadata[req_id] = update_req_meta
+                # Prefetch the remote decoder info here so the cold ZMQ query
+                # and the 128-byte warm-up write leave the layer-0 save hook.
+                # save_kv_layer re-runs it as a cheap cached hit and still
+                # owns the error policy for failed requests.
+                try:
+                    self.update_decoder_info(req_id, update_req_meta)
+                except Exception as e:
+                    logger.warning(
+                        "MooncakeLayerwiseConnector decoder info prefetch failed (retrying at save). "
+                        "req_id=%s, error=%s.",
+                        req_id,
+                        e,
+                    )
+        # Single assignment: readers see either the fully mapped step or
+        # the previous mapping, never an emptied dict mid-swap.
+        metadata.requests = update_metadata
+
+        # update send task trans block info
+        if self.attn_resharding_group_idx:
+            send_task = metadata.send_task
+            send_task.group_rearrange_block_ids = [[] for _ in range(self.num_kv_cache_groups)]
+            send_task.group_num_blocks = [0 for _ in range(self.num_kv_cache_groups)]
+            send_task.group_num_tokens = [0 for _ in range(self.num_kv_cache_groups)]
+            send_task.group_block_table = [None for _ in range(self.num_kv_cache_groups)]
+            send_task.group_block_len_tensor = [None for _ in range(self.num_kv_cache_groups)]
+            send_task.group_seq_start_tensor = [None for _ in range(self.num_kv_cache_groups)]
+            device = self.k_buffer.device  # type: ignore
+            for i in self.attn_resharding_group_idx:
+                send_task.group_rearrange_block_ids[i].extend(
+                    sorted(
+                        {
+                            block_id
+                            for req_id in metadata.requests
+                            for block_id in metadata.requests[req_id].local_block_ids[i]
+                        }
+                    )
+                )
+                flat_block_ids = send_task.group_rearrange_block_ids[i]
+                block_ids_tensor = torch.tensor(flat_block_ids, dtype=torch.int32, device=device)
+                send_task.group_num_blocks[i] = len(flat_block_ids)
+                send_task.group_num_tokens[i] = send_task.group_num_blocks[i] * (
+                    self.block_size[i] // self.kernel_block_size_scale[i]
+                )
+
+                send_task.group_block_table[i] = block_ids_tensor.view(1, -1)
+                send_task.group_block_len_tensor[i] = torch.tensor(
+                    [send_task.group_num_tokens[i]], dtype=torch.int32, device=device
+                )
+                send_task.group_seq_start_tensor[i] = torch.tensor([0], dtype=torch.int32, device=device)
 
     def on_kv_cache_written(self, layer_name: str) -> None:
         if self.current_layer >= self.total_layers:
@@ -1898,6 +1953,7 @@ class MooncakeLayerwiseConnectorWorker:
         **kwargs,
     ) -> None:
         """MooncakeLayerwiseConnector does not save explicitly."""
+        self._join_step_prepare()
         if self.vllm_config.kv_transfer_config.is_kv_producer and connector_metadata.requests.keys():
             if self.current_layer >= self.total_layers:
                 self.current_layer += 1

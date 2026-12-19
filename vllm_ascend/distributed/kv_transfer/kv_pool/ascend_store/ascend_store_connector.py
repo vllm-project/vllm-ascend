@@ -1,3 +1,4 @@
+import logging
 from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
 from typing import TYPE_CHECKING, Any, cast
@@ -257,6 +258,12 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         # align pre-copy is deferred behind this connector's layerwise loads.
         self._mamba_state: Any = None
         self._loaded_layer: int | None = None
+        # Physical layers already forwarded to the worker this step. Some
+        # attention paths (shared PLE/attention layers, composite cache names)
+        # invoke the save hook more than once per physical layer; the worker
+        # advances its layer counter on every accepted call, so repeated
+        # entries would both burn host time and skew the counter mapping.
+        self._step_saved_physical_layers: set[int] = set()
         self.requires_mamba_state_copy_after_layer_load = self.use_layerwise
         # Opt in only for synchronous bulk loads, not background retrieval.
         self.requires_mamba_state_copy_after_load = not self.use_layerwise and not extra_config.get("load_async", False)
@@ -481,25 +488,27 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
             # Target hooks have advanced current_layer by then, so preparing
             # the step there would reset the current layer before MTP.
             self._loaded_layer = None
+            self._step_saved_physical_layers = set()
             cast(LayerwiseKVPoolWorker, self.connector_worker).prepare_layerwise_step(connector_metadata)
 
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs) -> None:
         assert self.connector_worker is not None
         metadata = self._get_connector_metadata()
         self._current_step_has_real_forward = forward_context is not None
-        logger.debug(
-            "KV pool connector start_load_kv metadata_requests=%d specs=%s",
-            len(metadata.requests),
-            [
-                (
-                    request.req_id,
-                    None if request.load_spec is None else request.load_spec.can_load,
-                    None if request.load_spec is None else request.load_spec.vllm_cached_tokens,
-                    None if request.load_spec is None else request.load_spec.kvpool_cached_tokens,
-                )
-                for request in metadata.requests
-            ],
-        )
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug(
+                "KV pool connector start_load_kv metadata_requests=%d specs=%s",
+                len(metadata.requests),
+                [
+                    (
+                        request.req_id,
+                        None if request.load_spec is None else request.load_spec.can_load,
+                        None if request.load_spec is None else request.load_spec.vllm_cached_tokens,
+                        None if request.load_spec is None else request.load_spec.kvpool_cached_tokens,
+                    )
+                    for request in metadata.requests
+                ],
+            )
         self.connector_worker.start_load_kv(metadata)
 
     def wait_for_layer_load_ready(self, layer_name: str) -> None:
@@ -577,6 +586,17 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         worker = cast(LayerwiseKVPoolWorker, self.connector_worker)
         layer = worker._extract_physical_layer_index(layer_name)
         if layer not in getattr(worker, "dflash_draft_layer_indices", ()):
+            # Lazy init keeps partially-constructed connectors (unit tests)
+            # working when the save hook is reached without a full bind.
+            saved = getattr(self, "_step_saved_physical_layers", None)
+            if saved is None:
+                saved = self._step_saved_physical_layers = set()
+            if layer in saved:
+                # Repeated hook entries for one physical layer are redundant:
+                # the worker snapshots the layer's blocks at the first entry
+                # and treats every cache name of that layer as one layer.
+                return
+            saved.add(layer)
             worker.save_kv_layer(self._get_connector_metadata())
 
     def has_pending_bulk_save(self) -> bool:

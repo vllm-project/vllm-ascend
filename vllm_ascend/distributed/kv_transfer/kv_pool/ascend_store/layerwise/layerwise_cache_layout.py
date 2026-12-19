@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import functools
 from collections.abc import Callable, Collection, Mapping
 from copy import copy
 from dataclasses import dataclass, replace
@@ -161,7 +162,11 @@ def allocate_cache_backing(
     return result
 
 
+@functools.lru_cache(maxsize=4096)
 def get_physical_layer_index(layer_name: str, base_layers: int) -> int:
+    # Hot-path helper: the save/load hooks call this once per layer per step,
+    # and each call otherwise pays two regex scans. Name sets are small and
+    # stable per model, so a bounded cache removes that cost entirely.
     match = re.search(
         r"(?:^|\.)mtp(?:\.layers)?\.(\d+)(?:\.|$)",
         layer_name,
