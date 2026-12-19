@@ -262,6 +262,13 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
         if descriptor_native_attn:
             mamba_page_size = max(spec.page_size_bytes for spec in mamba_specs.values())
             for layer_name in attention_layer_names:
+                if (
+                    getattr(attn_layers[layer_name], "is_draft_layer", False)
+                    and layer_name not in descriptor_native_attn
+                ):
+                    # Qwen4 QSA keeps draft specs unpadded so fitting GQA drafts
+                    # alias r0 at zero extra cost and fallback drafts stay dense.
+                    continue
                 spec = kv_cache_spec[layer_name]
                 if spec.page_size_bytes < mamba_page_size:
                     kv_cache_spec[layer_name] = replace(spec, page_size_padded=mamba_page_size)
@@ -1852,18 +1859,25 @@ def _reshape_kv_cache_v2(
                 )
                 continue
 
+            shared_draft: tuple[torch.Tensor, int] | None = None
             if qwen4_cache_layout is not None:
+                layerwise_reuse = get_layerwise_reuse_layout(kv_cache_config) is not None
                 views = qwen4_cache_layout.bind_owner_views(
                     layer_name,
                     kv_cache_raw_tensors[layer_name],
                     kernel_block_size,
                     selected_kernel_block_size,
-                    layerwise_reuse=get_layerwise_reuse_layout(kv_cache_config) is not None,
+                    layerwise_reuse=layerwise_reuse,
                     kv_cache_layout=getattr(kv_cache_config, "kv_cache_layout", None),
                 )
                 if views is not None:
                     kv_caches[layer_name] = views
                     continue
+                shared_draft = qwen4_cache_layout.shared_draft_backing(
+                    layer_name,
+                    kv_cache_raw_tensors[layer_name],
+                    layerwise_reuse=layerwise_reuse,
+                )
 
             raw_cache = kv_cache_raw_tensors[layer_name]
             if isinstance(group_spec, AscendSFAIndexerCacheSpec):
@@ -2022,7 +2036,10 @@ def _reshape_kv_cache_v2(
             if not isinstance(kv_cache_spec, AttentionSpec):
                 raise TypeError(f"Unsupported KV cache spec: {type(kv_cache_spec).__name__}.")
 
-            if isinstance(raw_cache, tuple):
+            if shared_draft is not None:
+                raw_cache, page_stride_bytes = shared_draft
+                total_bytes = raw_cache.numel()
+            elif isinstance(raw_cache, tuple):
                 raw_k_tensor, raw_v_tensor = raw_cache
                 total_bytes = raw_k_tensor.numel() + raw_v_tensor.numel()
                 page_stride_bytes = kv_cache_spec.page_size_bytes
