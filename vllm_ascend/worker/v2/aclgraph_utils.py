@@ -70,6 +70,7 @@ def _get_graph_update_backend(
 class AscendGraphManagerMixin:
     vllm_config: VllmConfig
     breakable_cg_runner: BreakableACLGraphWrapper | None
+    graphs: dict[BatchExecutionDescriptor, torch.npu.NPUGraph]
 
     def _warmup_for_capture(self, forward_fn: Callable[[CUDAGraphMode], None]) -> None:
         config = get_ascend_config().ascend_compilation_config
@@ -82,6 +83,12 @@ class AscendGraphManagerMixin:
     def init_breakable_cg_runner(self, model: nn.Module, key_fn: Callable[..., Hashable] | None = None) -> None:
         if self.breakable_cg_runner is None:
             self.breakable_cg_runner = BreakableACLGraphWrapper(model, self.vllm_config, key_fn=key_fn)
+
+    def release_graphs(self) -> None:
+        """Reset captured ACL/NPUGraph handles before clearing manager state."""
+        for graph in self.graphs.values():
+            graph.reset()
+        super().release_graphs()  # type: ignore[misc]
 
 
 class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
@@ -210,6 +217,15 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
             # Input preparation can fail before ModelWithContext.forward runs.
             if metadata is not None:
                 metadata.finish()
+
+    def release_graphs(self) -> None:
+        """Release captured decoder graphs and drop stale graph-pool output aliases."""
+        super().release_graphs()
+        self.hidden_states = None
+        self.aux_hidden_states: list[torch.Tensor] = []
+        self.intermediate_tensors = None
+        if hasattr(self, "intermediate_tensor_rows"):
+            self.intermediate_tensor_rows.clear()
 
 
 class ModelWithContext(nn.Module):

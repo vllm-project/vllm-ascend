@@ -146,6 +146,36 @@ class ACLGraphWrapper:
         # in case we need to access the original runnable.
         return self.runnable
 
+    @classmethod
+    def clear_all_graphs(cls) -> int:
+        """Clear captured ACLGraph entries across all live wrapper instances.
+
+        Pattern derived from ``redai-studio/RedRSI-Serve`` (Apache-2.0) so
+        stale graph handles can be released before regenerating the global
+        graph pool and recapturing graphs in-place.
+        """
+        cleared = 0
+        for wrapper in list(_acl_graph_wrappers):
+            for entry in wrapper.concrete_aclgraph_entries.values():
+                if entry.aclgraph is not None:
+                    entry.aclgraph.reset()
+                    entry.aclgraph = None
+                entry.output = None
+            wrapper.concrete_aclgraph_entries.clear()
+            wrapper.draft_model_metadata.clear()
+            wrapper.first_run_finished = False
+            cleared += 1
+        return cleared
+
+    @classmethod
+    def rebind_global_graph_pool(cls, graph_pool: Any) -> int:
+        """Rebind all live ``ACLGraphWrapper`` instances to a fresh graph pool."""
+        rebound = 0
+        for wrapper in list(_acl_graph_wrappers):
+            wrapper.graph_pool = graph_pool
+            rebound += 1
+        return rebound
+
     def __call__(self, *args, **kwargs):
         if not is_forward_context_available():
             # Standalone modules can run outside the model's forward context.

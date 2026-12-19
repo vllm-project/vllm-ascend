@@ -1,0 +1,11 @@
+pr: 26135
+entries:
+  - category: feature
+    text: >-
+      Users can now inspect, release, and recapture FULL_DECODE_ONLY ACLGraphs
+      for both the target model and V2 speculative decoding draft models
+      (`AutoRegressiveAclGraphManager` and `DFlashAclGraphManager`, e.g., MTP,
+      DFlash/DFlash2, DSpark, and composite speculators such as DMTP),
+      including selective target-only or speculator-only recapture,
+      via NPUWorker RPC methods (`get_acl_graph_state`, `release_acl_graphs`,
+      and `recapture_acl_graphs`) over Python or HTTP `POST /collective_rpc`.

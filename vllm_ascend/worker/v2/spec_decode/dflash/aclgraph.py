@@ -4,6 +4,7 @@ from typing import Any
 import torch
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
+from vllm.logger import logger
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cudagraph_utils import (  # type: ignore[import-not-found]
@@ -78,8 +79,15 @@ class DFlashAclGraphManager(AscendGraphManagerMixin, DFlashCudaGraphManager):
                 **prepare_kwargs,
             )
 
+    def release_graphs(self) -> None:
+        """Reset captured draft ACLGraphs and drop stale FIA replay metadata."""
+        super().release_graphs()
+        if self.speculator is not None:
+            self.speculator.draft_graph_replay_metadata = None
+
     def run_fullgraph(self, desc: BatchExecutionDescriptor) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         """Override run_fullgraph to update full graph params in run_fullgraph."""
+        logger.info_once("ACL graph replay is active for the V2 draft model (dflash/dspark, logged once).")
         if all(backend is AscendFlashAttentionBackend for backend in self.speculator.attn_backends.values()):
             # Length preparation and FlashAttn tiling run inside the graph,
             # reading the draft's persistent device buffers on every replay.
