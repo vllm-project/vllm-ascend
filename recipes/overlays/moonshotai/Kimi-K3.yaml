@@ -47,6 +47,8 @@ variants:
         docker_image: quay.io/ascend/vllm-ascend:kimi-k3-a3
         docker_serve_command: vllm serve
     description: ModelSlim INT4 W4A8 for Ascend NPU. Requires --quantization ascend. Validated on 4× 910C mixed P/D.
+    supported_frontends:
+      - python
 
   ascend_mxfp:
     # https://www.modelscope.cn/models/Eco-Tech/Kimi-K3-w4a8-mxfp-QuaRot
@@ -101,6 +103,8 @@ variants:
         docker_image: quay.io/ascend/vllm-ascend:v0.32.0rc1-a5
         docker_serve_command: vllm serve
     description: ModelSlim MXFP with QuaRot for Ascend 950DT (A5). Requires --quantization ascend. The checkpoint is available on ModelScope.
+    supported_frontends:
+      - python
 
 meta:
   hardware:
@@ -296,6 +300,111 @@ presets:
       Section 5.3 of the linked tutorial configures 1,048,576 tokens for input
       and output combined and enables DCP8 on Decode. Reserve space for the
       generated response when validating long-context requests.
+
+  ascend_w4a8_4node_mixed:
+    label: W4A8 four-node mixed serving (A3)
+    hardware: ascend_910c
+    strategy: multi_node_tp_dp
+    variants: [ascend_w4a8]
+    # Applied by default on ascend_910c x multi_node_tp_dp, where it is the
+    # only preset: selecting the hardware and the strategy renders this lane.
+    # Picking Baseline drops it and renders the plain pool.
+    default: true
+    select:
+      nodes: 4
+      frontend: python
+    data_parallel_lb: internal
+    workload: 'Mixed serving (DP4 x TP16 / EP64), 4 nodes x 16-die Atlas 800 A3'
+    source:
+      label: "Kimi-K3 tutorial, section 5.1 (current page, captured 2026-12-16)"
+      href: https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/Kimi-K3.html#51-prefilldecode
+      key: kimi-k3-a3-w4a8-four-node
+      revision: "2026-12-16"
+    args:
+      # Serving flags of the tutorial's section 5.1 A3 command (current page;
+      # the 2026-12-09 snapshot carries the same values). Topology flags
+      # (--tensor-parallel-size 16 per node, --data-parallel-size 4,
+      # --data-parallel-size-local 1 and the rendezvous address) are rendered
+      # by the multi_node_tp_dp emitter; the remaining section 5.1 flags are
+      # provided by the ascend_w4a8 variant layer (prefix caching, expert
+      # parallel, max-num-seqs 16, max-model-len 131072,
+      # gpu-memory-utilization 0.9, compilation config, mm flags). This lane
+      # adds the flags the variant layer does not carry and pins
+      # --max-num-batched-tokens to the tutorial's A3 value 8192 (the
+      # variant's migrated default 24576 is the 950DT section value).
+      - '--host'
+      - '0.0.0.0'
+      - '--port'
+      - '8000'
+      - '--served-model-name'
+      - kimi-k3
+      - '--trust-remote-code'
+      - '--data-parallel-rpc-port'
+      - '13399'
+      - '--max-num-batched-tokens'
+      - '8192'
+      - '--speculative-config'
+      - '{"method":"dspark","model":"Eco-Tech/Kimi-K3-DSpark-MLA-NPU","num_speculative_tokens":7,"draft_tensor_parallel_size":16,"draft_sample_method":"greedy","enforce_eager":true}'
+      - '--enable-auto-tool-choice'
+      - '--reasoning-parser'
+      - kimi_k3
+      - '--tool-call-parser'
+      - kimi_k3
+      - '--tokenizer-mode'
+      - kimi_k3
+    env:
+      # Export set of the tutorial's section 5.1 A3 block. $NODE_IP is the
+      # current node's own communication IP and $IFACE_NAME the NIC that owns
+      # it; ASCEND_RT_VISIBLE_DEVICES is left unset so all 16 dies are
+      # visible, matching the tutorial's explicit 0-15 list. HCCL_BUFFSIZE=800,
+      # PYTORCH_NPU_ALLOC_CONF and VLLM_ENGINE_READY_TIMEOUT_S come from the
+      # ascend_w4a8 variant layer. HCCL_CONNECT_TIMEOUT and
+      # VLLM_HTTP_TIMEOUT_KEEP_ALIVE are first-party additions (see runbook).
+      VLLM_USE_V2_MODEL_RUNNER: '1'
+      HCCL_IF_IP: $NODE_IP
+      HCCL_SOCKET_IFNAME: $IFACE_NAME
+      GLOO_SOCKET_IFNAME: $IFACE_NAME
+      HCCL_CONNECT_TIMEOUT: '1800'
+      VLLM_HTTP_TIMEOUT_KEEP_ALIVE: '75'
+    runbook: |
+      ## Evidence and versions
+
+      - Source: the tutorial's section 5.1 A3 command as captured on
+        2026-12-16 (current page; the 2026-12-09 snapshot carries the same
+        values). Except for two equivalent additions named below, every
+        serving flag in this lane is value-by-value the tutorial's form, and
+        the first-party run used the same command form.
+      - First-party run on four Atlas 800 A3 nodes with the section 5.1
+        command form (DP4 x TP16 / EP64, max-model-len 131072,
+        gpu-memory-utilization 0.9, max-num-batched-tokens 8192): GPQA
+        93.43 = 185/198 via AISBench; the tutorial benchmark command 8/8
+        requests succeeded, output 40.25 token/s, total 5146.74 token/s;
+        multimodal OCRBench accuracy not completed. Image
+        quay.io/ascend/vllm-ascend:v0.34.0rc1-a3 (container reported
+        vLLM 0.34.0+empty / vllm-ascend 0.34.0rc1).
+      - Image from the ascend_w4a8 variant override:
+        quay.io/ascend/vllm-ascend:kimi-k3-a3. That exact tag was not run
+        first-party (the first-party run used the v0.34.0rc1-a3 image
+        above).
+
+      ## Rendering notes
+
+      - --host 0.0.0.0 (vLLM's default; the tutorial command omits the flag)
+        and --quantization ascend (carried by the ascend_w4a8 variant layer;
+        the container auto-detects the same method on this checkpoint) are
+        the two equivalent additions beyond the tutorial command form.
+      - OMP_PROC_BIND=false, OMP_NUM_THREADS=1 and TASK_QUEUE_ENABLE=1 are
+        inherited from the ascend_w4a8 variant layer defaults; the tutorial's
+        export block and the first-party run's export block set none of them.
+      - --port 8000 is pinned so node 0 serves HTTP; --data-parallel-rpc-port
+        is pinned to 13399 (the first-party run's port; the tutorial leaves
+        it a target-environment placeholder).
+      - HCCL_CONNECT_TIMEOUT=1800 and VLLM_HTTP_TIMEOUT_KEEP_ALIVE=75 are
+        first-party additions (cross-node connect wait under skewed weight
+        load times; keep-alive for idle HTTP connections), not part of the
+        tutorial's export block.
+      - Nodes 1-3 add --headless and --data-parallel-start-rank 1/2/3
+        (data_parallel_lb: internal), so only node 0 serves HTTP.
 
 hardware_notes:
   ascend_950dt:
