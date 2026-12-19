@@ -203,7 +203,7 @@ To run nightly tests on top of the presmoke images, add the nightly-only `--pres
 
 ### /ci weekly
 
-Trigger specific weekly test cases. The syntax for test case names and the `--branch`, `--aop_enabled`, and `--vllm-ref` options is the same as `/ci nightly`; see the [`/ci nightly`](#nightly) section for that syntax. `--log-path` and `--profile` are not supported by `/ci weekly`. The differences:
+Trigger specific weekly test cases. The syntax for test case names and the `--branch`, `--aop_enabled`, and `--vllm-ref` options is the same as `/ci nightly`; see the [`/ci nightly`](#ci-nightly) section for that syntax. `--log-path` and `--profile` are not supported by `/ci weekly`. The differences:
 
 | `/ci nightly` | `/ci weekly` |
 |---|---|
