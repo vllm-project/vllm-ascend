@@ -1308,3 +1308,30 @@ guide_sections:
     keep layerwise prefetch enabled on Prefill only. The A3 W4A8C8 preset expects an
     existing pool prepared as described in section 5.9. On A3 use the same MegaMoE
     prerequisites as the direct preset. Check cache reuse before running benchmarks.
+
+  coordinator: |
+    ## MindIE-Motor Coordinator on Ascend
+
+    Follow the [Qwen3.5-397B-A17B deployment guide](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/Qwen3.5-397B-A17B.html) to start the workers. Once their HTTP endpoints are healthy, run the matching command in place of the Ascend Router. Run the Coordinator on the Prefill host.
+
+    ### A3 single-host deployment
+
+    Set `LOCAL_SERVICE_IP` to the address shared by both services.
+
+    ```bash
+    unset ftp_proxy https_proxy http_proxy
+    python3 -m coord --host "${LOCAL_SERVICE_IP}" --port 8000 \
+        --prefill "${LOCAL_SERVICE_IP}:30060" \
+        --decode "${LOCAL_SERVICE_IP}:30050"
+    ```
+
+    ### 950DT and A2 multi-host deployments
+
+    Set `PREFILL_HOST` and `DECODE_HOST` to the respective worker addresses.
+
+    ```bash
+    unset ftp_proxy https_proxy http_proxy
+    python3 -m coord --host "${PREFILL_HOST}" --port 8000 \
+        --prefill "${PREFILL_HOST}:30060" \
+        --decode "${DECODE_HOST}:30050"
+    ```
