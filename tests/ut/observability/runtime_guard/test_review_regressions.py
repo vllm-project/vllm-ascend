@@ -2288,6 +2288,57 @@ def test_v25b_dump_rank_tag_uses_global_dp_rank(monkeypatch):
     assert rank_gate.runner_dp_rank(runner) == 1
     assert rank_gate.dump_rank_tag(runner).startswith("dp1_tp")
 
+    # Dense independent DP: reconfigure_for_independent_dp_rank() forces
+    # data_parallel_rank / runner.dp_rank to 0; only data_parallel_index
+    # keeps the global replica id, so it must win over the zeroes.
+    dense_runner = SimpleNamespace(
+        dp_rank=0,
+        tp_rank=0,
+        dcp_rank=0,
+        dcp_size=1,
+        pcp_rank=0,
+        parallel_config=SimpleNamespace(
+            data_parallel_index=1,
+            data_parallel_rank=0,
+            data_parallel_size=1,
+        ),
+    )
+    assert rank_gate.runner_dp_rank(dense_runner) == 1
+    assert rank_gate.dump_rank_tag(dense_runner).startswith("dp1_tp")
+
+    # Inverse case: replica 0's authoritative index=0 must not borrow a
+    # non-zero fallback, or it would be tagged dp1_* and collide with
+    # replica 1 -- the bug this fix removes.
+    replica_zero_runner = SimpleNamespace(
+        dp_rank=1,
+        tp_rank=0,
+        dcp_rank=0,
+        dcp_size=1,
+        pcp_rank=0,
+        parallel_config=SimpleNamespace(
+            data_parallel_index=0,
+            data_parallel_rank=1,
+            data_parallel_size=1,
+        ),
+    )
+    assert rank_gate.runner_dp_rank(replica_zero_runner) == 0
+    assert rank_gate.dump_rank_tag(replica_zero_runner).startswith("dp0_tp")
+
+    # The index is also read from vllm_config.parallel_config when the
+    # runner's own parallel_config does not carry it.
+    vllm_config_runner = SimpleNamespace(
+        dp_rank=0,
+        tp_rank=0,
+        dcp_rank=0,
+        dcp_size=1,
+        pcp_rank=0,
+        parallel_config=SimpleNamespace(data_parallel_rank=0),
+        vllm_config=SimpleNamespace(
+            parallel_config=SimpleNamespace(data_parallel_index=1, data_parallel_rank=0)
+        ),
+    )
+    assert rank_gate.runner_dp_rank(vllm_config_runner) == 1
+
 
 def test_v25c_dump_rank_tag_reads_pcp_manager_rank(monkeypatch):
     """PCP rank lives on pcp_manager; runner.pcp_rank is usually unset."""
