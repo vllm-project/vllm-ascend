@@ -317,9 +317,10 @@ def test_select_seq_lens_deduplicates_device_to_host_sync_within_batch() -> None
     spec_cfg = _spec_config("dflash", True)
     vllm_cfg = _vllm_config("qwen3")
 
-    # Simulate 7 KV cache groups sharing one build_attn_metadata() batch cache.
+    # Simulate two KV cache groups sharing one build_attn_metadata() batch cache
+    # (first call exercises the cache miss; second exercises the hit).
     results = []
-    for _ in range(7):
+    for _ in range(2):
         common = _common_attn_metadata()
         common.seq_lens = fake_npu  # type: ignore[assignment]
         common._synced_seq_lens_cpu = batch_cache
