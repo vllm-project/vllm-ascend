@@ -1,0 +1,12 @@
+pr: 26923
+entries:
+  - category: performance
+    model: Qwen4Exp
+    hardware: [A2, A3, A5]
+    text: >-
+      Qwen3.8-Flash-Next and Qwen4 models using PLE short convolution with
+      uniform MTP speculative decode and full graphs now refresh the per-step
+      PLE decode metadata in one Triton launch instead of several small
+      PyTorch operations. The fast path is selected automatically in align
+      mode and can be disabled with
+      VLLM_ASCEND_DISABLE_PLE_SPEC_METADATA_FAST=1.
