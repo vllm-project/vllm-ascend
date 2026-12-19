@@ -35,19 +35,23 @@ from vllm_ascend.models.kimi_k3.kimi_k3 import AscendKimiMLAAttention, store_mla
 from vllm_ascend.models.quarot_utils import align_draft_weights
 from vllm_ascend.ops.kimi_mla import kimi_mla_draft_window
 from vllm_ascend.ops.rotary_embedding import get_cos_and_sin_mla
+from vllm_ascend.ops.triton.spec_decode.dflash2_grouped_conv import dflash2_grouped_conv as ascend_grouped_conv
 from vllm_ascend.ops.vocab_parallel_embedding import (
     VocabParallelMode,
     gather_lm_head_hidden_states,
     gather_lm_head_outputs,
 )
-from vllm_ascend.utils import get_rotation_path
+from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type, get_rotation_path
 
 _MAX_EXACT_FP32_TOKEN_ID = 1 << 24
 
 
 class DFlashGroupedConv(UpstreamDFlashGroupedConv):
+    use_qwen_two_tap = False
+
     def _convolve(self, hidden_states: torch.Tensor, delta: torch.Tensor, side: int) -> torch.Tensor:
-        return dflash2_grouped_conv(hidden_states, delta, self.base_kernel[side], self.block_size, self.group_size)
+        convolve = ascend_grouped_conv if self.use_qwen_two_tap else dflash2_grouped_conv
+        return convolve(hidden_states, delta, self.base_kernel[side], self.block_size, self.group_size)
 
 
 def _resolve_dflash_query_width(speculative_config: Any) -> int:
@@ -102,6 +106,19 @@ class DFlash2Qwen3DecoderLayer(DFlashQwen3DecoderLayer):
             prefix=prefix,
         )
         self._init_convs(vllm_config, config, quant_config, prefix)
+
+        # The MLA decoder initializes its own convolutions. Only opt in the
+        # standard DFlash2 speculator, since other draft families share this layer.
+        spec = vllm_config.speculative_config
+        assert spec is not None
+        target = spec.target_model_config
+        if (
+            type(spec.speculator_config) is DFlash2SpeculatorConfig
+            and target is not None
+            and target.hf_text_config.model_type.startswith("qwen")
+            and get_ascend_device_type() in (AscendDeviceType.A2, AscendDeviceType.A3)
+        ):
+            self.attention_conv.use_qwen_two_tap = self.mlp_conv.use_qwen_two_tap = True
 
     def _init_convs(
         self, vllm_config: VllmConfig, config, quant_config: QuantizationConfig | None, prefix: str
