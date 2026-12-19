@@ -12,12 +12,14 @@ from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     MambaSpec,
+    MLAAttentionSpec,
     get_reusable_prefix_length,
 )
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
 
 from vllm_ascend.core.kv_cache_compat import (
+    FullAttentionSpec,
     RSWASpec,
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
@@ -153,6 +155,7 @@ class BaseKVPoolScheduler(ABC):
         self.cache_coordinator = self._build_cache_coordinator()
         # request_id -> full_token_ids
         self._request_trackers: dict[str, RequestTracker] = {}
+        # Includes full prompt tails that only acquired a hash at finish.
         self._finished_partial_tail_metas: dict[str, ReqMeta] = {}
         self._preempted_req_ids: set[str] = set()
         # Whether to discard partial chunks
@@ -935,6 +938,8 @@ class BaseKVPoolScheduler(ABC):
 class KVPoolScheduler(BaseKVPoolScheduler):
     """Scheduler for whole-block KV pool transfers."""
 
+    _overlap_page_sizes: tuple[int, ...] = ()
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -946,6 +951,41 @@ class KVPoolScheduler(BaseKVPoolScheduler):
         self._in_flight_save_blocks = InFlightSaveBlockTracker(
             vllm_config.parallel_config.world_size, self.swa_group_ids
         )
+        # References prevent eviction, not in-place changes to state, draft
+        # scratch or host mirrors. Only overlap full causal DCP prompt pages.
+        if (
+            not use_layerwise
+            and self.backend_name == "mooncake"
+            and self.kv_role == "kv_producer"
+            and self.dcp_size > 1
+            and self.pcp_size == 1
+            and vllm_config.parallel_config.pipeline_parallel_size == 1
+            and not self.save_decode_cache
+            and not self.tp_mismatch
+            and not self.shared_pool_enabled
+            and not self.swa_group_ids
+            and kv_cache_config is not None
+            and not has_hisparse_cache_layout(kv_cache_config)
+            and self._has_only_full_attention(kv_cache_config)
+        ):
+            self._overlap_page_sizes = tuple(self.grouped_block_size)
+            logger.info("AscendStore DCP prompt save page sizes: %s", self._overlap_page_sizes)
+
+    @staticmethod
+    def _has_only_full_attention(config: KVCacheConfig) -> bool:
+        for group in config.kv_cache_groups:
+            layout = get_group_layout(group)
+            specs = layout.kv_cache_specs.values() if isinstance(layout, UniformTypeKVCacheSpecs) else (layout,)
+            for spec in specs:
+                if (
+                    not isinstance(spec, (FullAttentionSpec, MLAAttentionSpec))
+                    or getattr(spec, "sliding_window", None)
+                    or getattr(spec, "attention_chunk_size", None)
+                    or getattr(spec, "non_causal", False)
+                    or getattr(spec, "non_causal_multi_token_decode", False)
+                ):
+                    return False
+        return bool(config.kv_cache_groups)
 
     def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
         if connector_output.failed_recving and has_hisparse_cache_layout(self.kv_cache_config):
@@ -962,7 +1002,43 @@ class KVPoolScheduler(BaseKVPoolScheduler):
         self, request: Request, block_ids: tuple[list[int], ...]
     ) -> tuple[bool, dict[str, Any] | None]:
         self._failed_external_load_req_ids.discard(request.request_id)
+        if self._overlap_page_sizes and self.num_hash_lookahead_tokens:
+            self._queue_finished_prompt(request, block_ids)
         return super().request_finished_all_groups(request, block_ids)
+
+    def _queue_finished_prompt(self, request: Request, block_ids: tuple[list[int], ...]) -> None:
+        """Hand off the last full prompt page when sampling just committed its hash."""
+        tracker = self._request_trackers.get(request.request_id)
+        if tracker is None or self._block_pool is None or not any(block_ids):
+            return
+        end = tracker.prefill_end_tokens or tracker.num_prompt_tokens
+        if not end or end % self.cache_transfer_granularity or tracker.num_saved_tokens >= end:
+            return
+        in_flight = request.num_in_flight_tokens - request.num_stale_output_tokens
+        if request.num_computed_tokens - in_flight < end or len(request.block_hashes) * self.hash_block_size < end:
+            return
+
+        # Only prompt KV can be published here. Never include draft slots
+        # allocated for a later step or rely on the tracker's old block IDs.
+        tracker.token_len = end
+        meta = ReqMeta.from_request_tracker(
+            tracker,
+            self.cache_transfer_granularity,
+            block_hashes=list(request.block_hashes),
+            hash_block_size=self.hash_block_size,
+            original_block_size=self.original_block_size,
+            is_last_chunk=True,
+        )
+        if meta is None:
+            return
+        if meta.token_ids is not None:
+            meta.token_ids = list(request.all_token_ids[meta.save_start_token : end + self.num_hash_lookahead_tokens])
+        meta.block_ids_by_group = [list(group) for group in block_ids]
+        self.retain_blocks_for_save(meta)
+        if meta.event_id is not None:
+            assert request.request_id not in self._finished_partial_tail_metas
+            self._finished_partial_tail_metas[request.request_id] = meta
+            logger.info_once("AscendStore queued the last DCP prompt page after the final hash update.")
 
     def has_pending_push_work(self) -> bool:
         return self._in_flight_save_blocks.has_pending_work()
@@ -979,13 +1055,14 @@ class KVPoolScheduler(BaseKVPoolScheduler):
         return super().reset_store()
 
     def retain_blocks_for_save(self, req_meta: ReqMeta) -> None:
-        """Retain checkpoint sources and live SWA blocks for the bulk save."""
+        """Retain checkpoint, live SWA or complete prefill pages for the bulk save."""
         if req_meta.can_save and req_meta.event_id is None and self.cache_coordinator is not None:
             if tail := self._partial_tail_non_mamba_puts(req_meta):
                 req_meta.boundary_puts = [*tail, *(req_meta.boundary_puts or [])]
         self._in_flight_save_blocks.retain(
             req_meta,
             self._block_pool,
+            self._overlap_page_sizes if self._block_pool is not None else (),
         )
 
     def _partial_tail_non_mamba_puts(self, req_meta: ReqMeta) -> list[BoundaryPut]:

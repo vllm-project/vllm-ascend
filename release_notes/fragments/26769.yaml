@@ -1,0 +1,8 @@
+pr: 26769
+entries:
+  - category: bugfix
+    text: >-
+      Fixed missing cache hits on the last full prompt page when combining speculative decoding,
+      decode context parallelism (DCP) and Mooncake pooling on disaggregated prefill servers.
+      Pools using DCP greater than one will warm up again after the upgrade because different
+      DCP sizes and interleave settings now use separate cache keys.

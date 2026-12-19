@@ -1464,6 +1464,19 @@ class TestKVCacheStoreSendingThread(unittest.TestCase):
         self.assertEqual(t.get_completed_events(), {first.event_id: 1, second.event_id: 1})
         self.assertTrue(save_batch.done.is_set())
 
+    def test_dcp_prefill_save_dispatch_failure_releases_preempted_jobs(self):
+        t, _ = self._make_thread([0])
+        current = ReqMeta("r", event_id=5)
+        queued = ReqMeta("s", event_id=6)
+        batch = t.add_save_batch([current, queued])
+        t.delete_finished_stored_request("r")
+        t.delete_finished_stored_request("s")
+        self.assertIs(t.request_queue.get_nowait(), current)
+        t._handle_request_exception(current)
+        self.assertEqual(t.get_completed_events(), {5: 1, 6: 1})
+        self.assertEqual(t.request_queue.unfinished_tasks, 0)
+        self.assertTrue(batch.done.is_set())
+
     def test_dispatch_cleanup_does_not_acknowledge_request_twice(self):
         t, _ = self._make_thread([0])
         event_id = uuid4().int
