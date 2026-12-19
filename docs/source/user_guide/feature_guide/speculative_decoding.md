@@ -35,6 +35,26 @@ See [DFlash](#dflash) for draft checkpoint and graph requirements, [Sampling Con
 
     In the rare cases where decode uses FIA with the TND layout, set `num_speculative_tokens` to at most `15`.
 
+For standalone inference with BF16 activations, the existing hardware
+profiles select FA3 for the following Qwen decoder layers.
+
+| Architecture | Weights | Devices |
+| --- | --- | --- |
+| Qwen3.5 dense and MoE conditional generation, Qwen3-Next | BF16 or ModelSlim dynamic W8A8 | A2 and A3 |
+| Qwen3.5 dense and MoE text-only | BF16 | A2 and A3 |
+| Qwen3 dense | BF16 or ModelSlim dynamic W8A8 | A3 |
+| Qwen3 MoE and Qwen3-VL dense and MoE | BF16 | A3 |
+
+On A2 and A3, Qwen3.5 dense conditional generation with DFlash and its
+MoE counterpart with DSpark can also use FA3 for both target and draft
+with BF16 or ModelSlim dynamic W8A8 target weights. These routes require
+`flash_attn_npu_3` and a compatible unquantized KV cache.
+
+Existing DFlash2 selection is unchanged. Qwen3.8-Flash-Next keeps QSA
+for indexed attention even when its DFlash2 draft uses FA3. Gated
+DeltaNet and vision encoders keep their own implementations. Greedy
+decoding can produce different tokens across backends or batch shapes.
+
 ## Feature Usage
 
 ### Configuration Examples

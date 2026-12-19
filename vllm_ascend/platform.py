@@ -2335,12 +2335,15 @@ def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
     config = get_current_vllm_config_or_none()
     if config is None or config.model_config is None:
         return False
-    spec = config.speculative_config
-    if spec is None or spec.draft_model_config is None:
-        return False
     from vllm.compilation import backends
 
     model_tag = getattr(backends, "model_tag", None)
+    spec = config.speculative_config
+    if spec is None and model_tag != "backbone":
+        return False
+    if spec is not None and spec.draft_model_config is None:
+        return False
+
     target_hf_config = getattr(getattr(spec, "target_model_config", None), "hf_config", None)
     if (
         model_tag == "dspark_head"
@@ -2354,11 +2357,16 @@ def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
             return _validate_fa3_common_constraints(config, selector)
 
     local_glm_dflash = (
-        spec.method == "dflash"
+        spec is not None
+        and spec.method == "dflash"
         and _is_supported_flash_attn_draft(spec, model_tag)
         and not getattr(selector, "use_pcp", False)
     )
-    if not (local_glm_dflash or _uses_minimax_fa3(config) or _uses_step5_fa3(config) or _uses_qwen_fa3(config)):
+    if not (
+        local_glm_dflash
+        or _uses_qwen_fa3(config, selector)
+        or (spec is not None and (_uses_minimax_fa3(config) or _uses_step5_fa3(config)))
+    ):
         return False
     return (
         config.cache_config.cache_dtype in ("auto", "float16", "bfloat16")
@@ -2395,22 +2403,63 @@ def _uses_minimax_fa3(config) -> bool:
     )
 
 
-def _uses_qwen_fa3(config: VllmConfig) -> bool:
+def _is_qwen_dynamic_w8a8(quant_config) -> bool:
+    # Mixed W4A8 checkpoints can also advertise W8A8_DYNAMIC at model level.
+    recipe = getattr(quant_config, "quant_description", None)
+    if not isinstance(recipe, dict) or recipe.get("model_quant_type") != "W8A8_DYNAMIC":
+        return False
+    weights = {value for key, value in recipe.items() if key.endswith(".weight")}
+    return "W8A8_DYNAMIC" in weights and weights <= {"FLOAT", "W8A8_DYNAMIC"}
+
+
+def _uses_qwen_fa3(config: VllmConfig, selector) -> bool:
     from vllm.compilation import backends
 
     architectures = config.model_config.hf_config.architectures or ()
     models = get_current_hardware_profile().flash_attn_npu_3_models
-    if FlashAttentionNpu3Model.QWEN3 in models and "Qwen3ForCausalLM" in architectures:
-        return True
-    if FlashAttentionNpu3Model.QWEN not in models or QWEN_FA3_TARGETS.isdisjoint(architectures):
-        return False
-    # DFlash keeps the target model config while loading the draft.
     spec = config.speculative_config
-    return (
-        backends.model_tag in ("backbone", "dflash_head")
-        and spec.method == "dflash"
-        and "DFlash2DraftModel" in (spec.draft_model_config.architectures or ())
-    )
+    qwen3 = FlashAttentionNpu3Model.QWEN3 in models
+    native = qwen3 and "Qwen3ForCausalLM" in architectures
+    if native and spec is not None:
+        return True
+
+    native_bf16 = qwen3 and not {
+        "Qwen3MoeForCausalLM",
+        "Qwen3VLForConditionalGeneration",
+        "Qwen3VLMoeForConditionalGeneration",
+    }.isdisjoint(architectures)
+    qwen = FlashAttentionNpu3Model.QWEN in models and not QWEN_FA3_TARGETS.isdisjoint(architectures)
+    if not (native or native_bf16 or qwen):
+        return False
+
+    # Both draft loaders retain the target config. Preserve DFlash2 selection.
+    tag = getattr(backends, "model_tag", None)
+    method = getattr(spec, "method", None)
+    drafts = (spec.draft_model_config.architectures or ()) if spec is not None else ()
+    if qwen and method == "dflash" and "DFlash2DraftModel" in drafts:
+        return tag in ("backbone", "dflash_head")
+
+    if selector.dtype != torch.bfloat16:
+        return False
+    quantization = getattr(config.model_config, "quantization", None)
+    unquantized = config.quant_config is None and quantization is None
+    text_only = not {"Qwen3_5ForCausalLM", "Qwen3_5MoeForCausalLM"}.isdisjoint(architectures)
+    if native_bf16 or text_only:
+        return spec is None and unquantized
+
+    dense = "Qwen3_5ForConditionalGeneration" in architectures
+    moe = "Qwen3_5MoeForConditionalGeneration" in architectures
+    if not (native or dense or moe or "Qwen3NextForCausalLM" in architectures):
+        return False
+    if not unquantized and not (quantization == "ascend" and _is_qwen_dynamic_w8a8(config.quant_config)):
+        return False
+    if spec is None:
+        return True
+    if method == "dflash" and "DFlashDraftModel" in drafts:
+        return dense and tag in ("backbone", "dflash_head")
+    if method == "dspark" and "Qwen3DSparkModel" in drafts:
+        return moe and tag in ("backbone", "dspark_head")
+    return False
 
 
 def _validate_fa3_backend(key, _attn_selector_config):
