@@ -252,16 +252,21 @@ a3-560t:
         os: linux-aarch64-a3-800i-16
         config_file_path: Qwen3.5-397B-no-Memcache-perf.yaml
         config_base_path: tests/SIT/cases/features/kv_pool
+      - name: DeepSeek_V41_Flash_BF16_A3_Acc
+        os: linux-aarch64-a3-800i-16
+        config_file_path: DeepSeek_V41_Flash_BF16_A3_Acc.yaml
+        config_base_path: tests/SIT/cases/models/configs/DeepSeek
   multi_card:
     test_config:
       # pytest-driven tests
 
   a5:
-    #   multi_node:
-    #     test_config:
-    #       - name: Qwen3-235B-W8A8-EPLB
-    #         size: 2
-    #         config_file_path: Qwen3-235B-W8A8-EPLB.yaml
+    multi_node:
+      test_config:
+        - name: DeepSeek-V4.1-Flash-BF16-A5-Acc
+          config_file_path: DeepSeek-V4.1-Flash-BF16-A5-Acc.yaml
+          config_base_path: tests/SIT/cases/models/configs/DeepSeek
+          size: 2
     #   single_node:
     #     test_config:
     #       - name: Qwen3.5-397B-A17B-w4a8-mtp
