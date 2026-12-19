@@ -576,7 +576,7 @@ class NPUModelRunner(GPUModelRunner):
         allocation_config = kv_cache_config
         if is_hisparse_ascendstore_enabled(self.vllm_config, kv_cache_config):
             allocation_config = aligned_hisparse_allocation_config(kv_cache_config)
-        with graph_manager_wrapper(self):
+        with graph_manager_wrapper(self), ubatch_runner_wrapper():
             self._initialize_kv_cache_upstream(allocation_config, kv_cache_allocation_context)
             # PCP owns the local-row capacity; FIA may append one padding
             # request for either target or draft metadata.
@@ -1893,6 +1893,21 @@ def graph_manager_wrapper(model_runner):
         yield
     finally:
         vllm_model_runner.ModelCudaGraphManager = original_graph_manager
+
+
+@contextmanager
+def ubatch_runner_wrapper():
+    """Context manager to substitute NPUUBatchRunner for upstream UBatchRunner."""
+    import vllm.v1.worker.gpu.ubatch_utils as vllm_ubatch_utils
+
+    from vllm_ascend.worker.v2.ubatch_utils import NPUUBatchRunner
+
+    original_ubatch_runner = vllm_ubatch_utils.UBatchRunner
+    try:
+        vllm_ubatch_utils.UBatchRunner = NPUUBatchRunner  # type: ignore[misc]
+        yield
+    finally:
+        vllm_ubatch_utils.UBatchRunner = original_ubatch_runner
 
 
 @contextmanager

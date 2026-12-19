@@ -571,8 +571,6 @@ class AscendModelState(DefaultModelState):
         self._check_finegrained_tp_idle_graph_step(cudagraph_mode)
         if for_capture:
             expert_offload.prepare_capture(self.model, input_batch)
-        # vLLM #50945 adds this contract; Ascend still disables DBO.
-        assert ubatch_idx == 0, "DBO is not supported on Ascend"
         # Legacy callers (and pre-D2H unit fixtures) build this state via
         # __new__ without the delayed-D2H buffers; read them defensively and
         # bind once for the whole method so every branch can use them.
@@ -720,7 +718,9 @@ class AscendModelState(DefaultModelState):
         # compressor launch grids and attention/indexer tiling.
         max_query_len = input_batch.max_query_len
         if max_query_len is None:
-            max_query_len = input_batch.num_scheduled_tokens.max().item()
+            max_query_len = (
+                int(input_batch.num_scheduled_tokens.max().item()) if len(input_batch.num_scheduled_tokens) > 0 else 0
+            )
         # Retain this forward's inputs for UpdatableGraph task resolution.
         self.block_tables = block_tables
         self.slot_mappings = slot_mappings
@@ -775,6 +775,7 @@ class AscendModelState(DefaultModelState):
             req_topk_buffer_stable_prefixes=(stable_prefixes.gpu[:num_reqs] if stable_prefixes is not None else None),
             copy_sfa_restore_tails=restore_copy_sfa_tails,
             draft_layer_names=getattr(self, "_offload_draft_layer_names", None),
+            ubatch_idx=ubatch_idx,
             common_metadata_callback=(
                 lambda group_id, common: self._decoder_replay_common_metadata.__setitem__(group_id, common)
             )

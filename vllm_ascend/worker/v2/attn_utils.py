@@ -369,6 +369,7 @@ def build_attn_metadata(
     draft_layer_names: set[str] | None = None,
     draft_index: int = 0,
     slot_mapping_rows: tuple[torch.Tensor, ...] | None = None,
+    ubatch_idx: int = 0,
     common_metadata_callback=None,
     pre_step_metadata_callback: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
@@ -447,7 +448,7 @@ def build_attn_metadata(
                 builder
                 for cache_group in attn_groups
                 for attn_group in cache_group
-                if isinstance(builder := attn_group.get_metadata_builder(0), AscendDSAMetadataBuilder)
+                if isinstance(builder := attn_group.get_metadata_builder(ubatch_idx), AscendDSAMetadataBuilder)
             ),
             None,
         )
@@ -531,7 +532,7 @@ def build_attn_metadata(
             common_metadata_callback(i, common_attn_metadata)
 
         for attn_group in attn_groups[i]:
-            attn_metadata_builder = attn_group.get_metadata_builder(0)
+            attn_metadata_builder = attn_group.get_metadata_builder(ubatch_idx)
             if callable(getattr(attn_metadata_builder, "prepare_step_metadata", None)):
                 step_metadata_builders.append((attn_group.layer_names, attn_metadata_builder))
             is_dsa_builder = isinstance(attn_metadata_builder, AscendDSAMetadataBuilder)
@@ -616,17 +617,25 @@ def build_attn_metadata(
                 if group_pcp_context is not pcp_context:
                     variant_common = replace(variant_common, pcp_context=group_pcp_context)
                 if for_cudagraph_capture:
+                    mapped_common = (
+                        attn_group._with_kernel_block_table(variant_common, ubatch_idx)
+                        if ubatch_idx != 0
+                        else attn_group._with_kernel_block_table(variant_common)
+                    )
                     metadata = attn_metadata_builder.build_for_cudagraph_capture(
-                        attn_group._with_kernel_block_table(variant_common),
+                        mapped_common,
                         **attn_metadata_extra_kwargs,
                     )
                 else:
                     if isinstance(attn_metadata_builder, GDNAttentionMetadataBuilder):
                         attn_metadata_extra_kwargs["num_actual_reqs"] = num_actual_reqs
+                    build_kwargs: dict[str, Any] = dict(attn_metadata_extra_kwargs)
+                    if ubatch_idx != 0:
+                        build_kwargs["ubatch_idx"] = ubatch_idx
                     metadata = attn_group.build_metadata(
                         common_prefix_len=0,
                         common_attn_metadata=variant_common,
-                        **attn_metadata_extra_kwargs,
+                        **build_kwargs,
                     )
                 if is_dsa_builder:
                     # Preserve sharing even if a builder replaces one of the
