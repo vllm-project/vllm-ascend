@@ -182,3 +182,26 @@ class AscendGemma4ForConditionalGeneration(Gemma4ForConditionalGeneration):
 
         generation_config = vllm_config.model_config.try_get_generation_config()
         self._suppress_token_ids = generation_config.get("suppress_tokens") if generation_config else None
+
+
+def b1_causal_only_verify_signatures(model_config) -> set[tuple[int, bool]]:
+    """Declare the layer classes whose MTP verify attention is causal-only.
+
+    Gemma4 with ``use_bidirectional_attention="vision"`` keeps bidirectional
+    attention inside the vision tower; every text layer clears
+    ``mm_prefix_range`` in ``forward`` and is plain causal, including the
+    non-sliding global layers. ``"all"`` makes the whole model non-causal and
+    is rejected by the selector's ``use_non_causal`` gate, so it declares
+    nothing.
+
+    The declaration is config-only: backend selection and the KV-cache spec
+    are computed before request metadata exists, so ``mm_prefix_range`` must
+    never be consulted here.
+    """
+    text_config = getattr(model_config.hf_config, "text_config", model_config.hf_config)
+    if getattr(text_config, "use_bidirectional_attention", None) == "all":
+        return set()
+    global_head_dim = getattr(text_config, "global_head_dim", None)
+    if global_head_dim is None:
+        return set()
+    return {(int(global_head_dim), False)}
