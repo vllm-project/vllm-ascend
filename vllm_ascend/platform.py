@@ -32,7 +32,7 @@ from vllm.platforms import Platform, PlatformEnum
 # todo: please remove it when solve cuda hard code in vllm
 os.environ["VLLM_DISABLE_SHARED_EXPERTS_STREAM"] = "1"
 
-from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config, init_ascend_config
+from vllm_ascend.ascend_config import AscendLogConfig, KVPPConfig, get_ascend_config, init_ascend_config
 from vllm_ascend.attention.context_parallel.generic_dcp import (
     get_producer_dcp_validator,
     is_pooled_pcp_producer,
@@ -859,8 +859,8 @@ class NPUPlatform(Platform):
         from vllm_ascend.logger import configure_ascend_file_logging, configure_ascend_logging
 
         # 1.Configure logging
-        additional_config = vllm_config.additional_config or {}
-        configure_ascend_file_logging(additional_config.get("ascend_log_path"))
+        ascend_log_cfg, old_log_dir = AscendLogConfig.from_config(vllm_config)
+        configure_ascend_file_logging(ascend_log_cfg, old_log_dir)
         configure_ascend_logging()
 
         # 2.Early exit checks and validate parallel config
