@@ -483,6 +483,13 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
             self._loaded_layer = None
             cast(LayerwiseKVPoolWorker, self.connector_worker).prepare_layerwise_step(connector_metadata)
 
+    def clear_connector_metadata(self) -> None:
+        try:
+            if self.use_layerwise and self.connector_worker is not None:
+                cast(LayerwiseKVPoolWorker, self.connector_worker).finish_early_layer_load()
+        finally:
+            super().clear_connector_metadata()
+
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs) -> None:
         assert self.connector_worker is not None
         metadata = self._get_connector_metadata()

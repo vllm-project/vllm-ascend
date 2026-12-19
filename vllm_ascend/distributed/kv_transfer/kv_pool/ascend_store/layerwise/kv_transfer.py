@@ -1104,6 +1104,9 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
         gvas_array = np.concatenate(all_gvas) if len(all_gvas) > 1 else all_gvas[0]
         addr_array = np.concatenate(all_addrs) if len(all_addrs) > 1 else all_addrs[0]
         size_array = np.concatenate(all_sizes) if len(all_sizes) > 1 else all_sizes[0]
+        if data.compute_boundary is not None:
+            # The active stream may still be zeroing newly assigned KV pages.
+            data.compute_boundary.synchronize()
         if self.external_slot_release_waiter is not None:
             self.external_slot_release_waiter(layer_id)
         res = self._batch_copy(gvas_array, addr_array, size_array, 1, uses_scheduler_lease=data.uses_scheduler_lease)
