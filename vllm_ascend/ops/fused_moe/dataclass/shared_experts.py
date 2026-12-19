@@ -75,11 +75,14 @@ class RoutedMoEMilestones:
 class PreparedSharedExpertInput:
     """Prepared shared-expert activation and its asynchronous readiness.
 
-    ``is_gathered`` describes the tensor layout; ``ready_event`` only describes
-    scheduling.  Keeping them independent prevents stream mechanics from being
-    used as a proxy for activation semantics.
+    ``is_gathered`` indicates that the TP input is available in either BF16 or
+    INT8 form; ``ready_event`` only describes scheduling.
+
+    ``gathered_int8`` carries gathered INT8 rows and their FP32 row scales;
+    ``hidden_states`` remains the local BF16 shard in that case.
     """
 
     hidden_states: torch.Tensor
     is_gathered: bool = False
     ready_event: torch.npu.Event | None = None
+    gathered_int8: tuple[torch.Tensor, torch.Tensor] | None = None
