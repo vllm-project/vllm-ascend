@@ -6,6 +6,7 @@ import ast
 import json
 import runpy
 import sys
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from pathlib import Path
@@ -173,3 +174,49 @@ def test_non_kv_dp_exits_only_after_all_workers_repair():
     with ThreadPoolExecutor(4) as executor:
         futures = [executor.submit(run, worker, key) for worker, key in zip(workers, members)]
         assert [future.result() for future in futures] == ["exit", "exit", "quarantined", "quarantined"]
+
+
+@pytest.mark.parametrize("enumeration_fails", [False, True])
+def test_fault_watchdog_pause_preserves_fault_and_skips_cpu(monkeypatch, enumeration_fails):
+    path = "vllm_ascend/worker/sentinel/npu_worker_sentinel.py"
+    pause = load_method(path, None, "_pause_faulted_worker_watchdogs")
+    wrapper = load_method(path, None, "fault_barrier_wrapper")
+    cpu, failed, good = Mock(), Mock(), Mock()
+    cpu._device_types = ["cpu"]
+    failed._device_types = good._device_types = ["npu"]
+    failed._get_backend.return_value.set_watchdog_status.side_effect = RuntimeError("backend failed")
+    registry = {cpu: None, failed: None, good: None}
+    if enumeration_fails:
+        registry = Mock()
+        registry.__iter__ = Mock(side_effect=RuntimeError("registry unavailable"))
+    monkeypatch.setitem(sys.modules, "torch.distributed.distributed_c10d", NS(_pg_map=registry))
+    monkeypatch.setitem(sys.modules, "torch_npu.npu._recovery", NS(WATCHDOG_STATUS_STOP=2))
+    device_api = Mock()
+    device_api.device.side_effect = lambda name: name
+    pause.__globals__["torch"] = device_api
+    sentinel = NS(worker_faulted=False, fault_info=None, _fault_lock=threading.Lock())
+    wrapper.__globals__.update(_sentinel=sentinel, _pause_faulted_worker_watchdogs=pause)
+    method = Mock(side_effect=RuntimeError("Gloo timeout original"))
+    wrapped = wrapper(method)
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="Gloo timeout original"):
+            wrapped(NS(rank=1))
+    method.assert_called_once()
+    assert sentinel.worker_faulted
+    assert sentinel.fault_info == "RuntimeError: Gloo timeout original"
+    cpu._get_backend.assert_not_called()
+    if enumeration_fails:
+        good._get_backend.assert_not_called()
+    else:
+        failed._get_backend.return_value.set_watchdog_status.assert_called_once_with(2)
+        good._get_backend.return_value.set_watchdog_status.assert_called_once_with(2)
+    device_api.npu.stop_device.assert_not_called()
+    device_api.npu.restart_device.assert_not_called()
+
+
+def test_healthy_worker_does_not_pause_watchdogs():
+    wrapper = load_method("vllm_ascend/worker/sentinel/npu_worker_sentinel.py", None, "fault_barrier_wrapper")
+    pause = Mock()
+    wrapper.__globals__.update(_sentinel=NS(worker_faulted=False), _pause_faulted_worker_watchdogs=pause)
+    assert wrapper(lambda worker: 42)(NS(rank=1)) == 42
+    pause.assert_not_called()
