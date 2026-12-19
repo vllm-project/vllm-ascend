@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import json
 import time
 from threading import Event, get_ident
 from types import SimpleNamespace
@@ -512,6 +513,58 @@ def test_scheduler_cpd_contract_and_last_token_recompute():
     assert decoder.pool.update_state_after_alloc.call_args.args[-1] == 0
 
 
+@pytest.mark.parametrize("mtp", [False, True])
+def test_scheduler_handoff_carries_only_producer_page_hashes(mtp):
+    pool = MagicMock(hash_block_size=2, shared_mtp_lookahead=1)
+    pool.build_connector_meta.return_value = step()
+    dcp = {"model.layers.0.attn": [2, 2, 3]}
+    producer = PoolPDScheduler(pool, handoff_schema="producer", page_sizes=[6, 4, 0], dcp_layouts=dcp, transfer_mtp=mtp)
+    req = request(list(range(13)), block_hashes=[bytes([i]) for i in range(6)])
+    producer.requests["r"] = req
+    output = SimpleNamespace(
+        finished_req_ids=set(),
+        preempted_req_ids=set(),
+        num_scheduled_tokens={"r": 13},
+        kv_connector_block_state=SimpleNamespace(get_block_ids=lambda rid: [[1, 2], [3, 4, 5], [6]]),
+    )
+    producer.build_connector_meta(output)
+    req.block_hashes.append(b"generated")
+    _, params = producer.request_finished(req, [])
+    wire = json.loads(json.dumps(params))
+    assert wire["pool_pd_manifest"]["hashes"] == ["01", "02", "03", "05"]
+    decoder = PoolPDScheduler(
+        MagicMock(can_put=False, hash_block_size=4, shared_mtp_lookahead=1),
+        handoff_schema="decoder",
+        page_sizes=[8, 8, 0],
+        transfer_mtp=mtp,
+    )
+    req.kv_transfer_params = wire
+    req.block_hashes = [b"local"] * 3
+    assert decoder.get_num_new_matched_tokens(req, 0) == (12, True)
+    decoder.update_state_after_alloc(
+        req,
+        SimpleNamespace(
+            get_block_ids=lambda: [[2, 1], [3, 4], [5]], get_unhashed_block_ids_all_groups=lambda: [[2, 1], [3, 4], [5]]
+        ),
+        12,
+    )
+    receive = decoder.receives["r"]
+    assert receive.load_error is None and receive.producer_pages == [6, 4, 0]
+    assert receive.producer_dcp == dcp
+    assert receive.block_hashes == [b"", b"\x01", b"\x02", b"\x03", b"", b"\x05"]
+    assert receive.draft_key_suffixes == ([2, 4, 6, 8, 10, 12] if mtp else [])
+    assert req.block_hashes == [b"local"] * 3
+    changes: list[dict[str, object]] = [{"prompt": "wrong"}, {"pages": [7, 4, 0]}, {"hashes": []}]
+    changes.extend([{"dcp_layouts": {"layer": [2, 2, 0]}}, {"dcp_layouts": {"layer": [True, 1, 1]}}])
+    for change in changes:
+        req.kv_transfer_params = params | {"pool_pd_manifest": params["pool_pd_manifest"] | change}
+        assert decoder._request(req, []).load_error
+    output.preempted_req_ids = {"r"}
+    output.num_scheduled_tokens = {}
+    producer.build_connector_meta(output)
+    assert not producer.manifests
+
+
 def test_scheduler_rejects_unpublished_or_different_handoff():
     scheduler = PoolPDScheduler(MagicMock())
     req = request([1, 2, 3])
@@ -586,8 +639,9 @@ def test_finished_decode_clears_pending_receive_and_request_identity():
 
 
 @pytest.mark.parametrize("external_tokens", [0, 31])
-def test_decode_writeback_inherits_only_validated_producer_prompt(external_tokens):
-    pool = MagicMock()
+@pytest.mark.parametrize("can_put", [False, True])
+def test_decode_tracks_published_prompt_only_when_saving(external_tokens, can_put):
+    pool = MagicMock(can_put=can_put)
     pool.build_connector_meta.return_value = step()
     scheduler = PoolPDScheduler(pool, need_truncate=True)
     req = request(
@@ -599,8 +653,10 @@ def test_decode_writeback_inherits_only_validated_producer_prompt(external_token
     scheduler.update_state_after_alloc(req, blocks, external_tokens)
 
     output = SimpleNamespace(finished_req_ids=set(), preempted_req_ids=set(), num_scheduled_tokens={})
-    scheduler.build_connector_meta(output)
-    assert pool.build_connector_meta.call_args.kwargs["writeback_starts"] == {"r": 31}
+    metadata = scheduler.build_connector_meta(output)
+    handoffs = metadata.receives if external_tokens else metadata.releases
+    assert [item.request_id for item in handoffs] == ["r"]
+    assert pool.build_connector_meta.call_args.kwargs["writeback_starts"] == ({"r": 31} if can_put else {})
 
     scheduler.update_connector_output(SimpleNamespace(failed_recving={"r"}))
     scheduler.build_connector_meta(output)
@@ -1045,15 +1101,16 @@ def test_pool_pd_store_topology_validated_before_copy(advertised, local_tp, expe
         assert worker.take_results().failed_recving == {"r"}
 
 
-def test_pd_incompatible_group_schema_reaches_request_load_failure():
-    scheduler = PoolPDScheduler(MagicMock(), local_tp=4, store_tp=8, handoff_schema="local")
+@pytest.mark.parametrize("remote_schema", ["other", None])
+def test_pd_incompatible_group_schema_reaches_request_load_failure(remote_schema):
+    scheduler = PoolPDScheduler(MagicMock(), local_tp=8, store_tp=8, handoff_schema="local", require_schema=True)
     req = request([1, 2, 3])
     req.kv_transfer_params = dict(
         do_remote_prefill=True,
         pool_pd_protocol=POOL_PD_PROTOCOL,
         remote_num_prompt_tokens=3,
         pool_pd_store_tp=8,
-        pool_pd_schema="other",
+        pool_pd_schema=remote_schema,
     )
     assert scheduler.get_num_new_matched_tokens(req, 0) == (2, True)
     blocks = SimpleNamespace(get_block_ids=lambda: [[2]], get_unhashed_block_ids_all_groups=lambda: [[2]])

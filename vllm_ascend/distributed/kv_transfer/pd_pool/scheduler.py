@@ -11,11 +11,14 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import truncate_r
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key import get_shared_groups
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_mtp import draft_key_suffixes
 from vllm_ascend.distributed.kv_transfer.pd_pool.metadata import (
+    PAGE_PROTOCOL_SUFFIX,
     POOL_PD_MTP_PROTOCOL,
     POOL_PD_PROTOCOL,
     PoolPDMetadata,
     PoolPDRequest,
+    producer_manifest,
     prompt_digest,
+    read_producer_manifest,
 )
 
 
@@ -31,6 +34,9 @@ class PoolPDScheduler:
         local_tp=1,
         store_tp=None,
         handoff_schema=None,
+        page_sizes=None,
+        dcp_layouts=None,
+        require_schema=False,
         request_hash_block_size=None,
         hash_lookahead=0,
     ):
@@ -38,6 +44,10 @@ class PoolPDScheduler:
             raise ValueError("Pool PD requires a nonnegative speculative token count")
         self.handoff_ttl_s = handoff_ttl_s
         self.handoff_schema = handoff_schema
+        self.page_sizes = page_sizes
+        self.dcp_layouts = dcp_layouts or {}
+        self.manifests = {}
+        self.require_schema = require_schema
         self.local_tp = local_tp
         self.store_tp = local_tp if store_tp is None else store_tp
         self._handoff_schemas = {self.store_tp: handoff_schema}
@@ -73,7 +83,11 @@ class PoolPDScheduler:
         params = request.kv_transfer_params or {}
         if not params.get("do_remote_prefill"):
             return self.pool.get_num_new_matched_tokens(request, num_computed_tokens)
-        if params.get("pool_pd_protocol") != self.handoff_protocol:
+        protocol = params.get("pool_pd_protocol")
+        if protocol == self.handoff_protocol + PAGE_PROTOCOL_SUFFIX:
+            if self.page_sizes is None or not params.get("pool_pd_manifest") or not params.get("pool_pd_schema"):
+                raise ValueError("Missing pool PD producer manifest or schema")
+        elif protocol != self.handoff_protocol:
             raise ValueError("Pool PD receive requires a compatible completed producer handoff")
         remote_mtp = params.get("pool_pd_mtp_tokens", 0)
         if type(remote_mtp) is not int or remote_mtp != self.mtp_tokens:
@@ -92,6 +106,19 @@ class PoolPDScheduler:
         remote_tp = receive.store_tp
         if type(remote_tp) is not int or remote_tp < self.local_tp or remote_tp % self.local_tp:
             return f"Incompatible pool PD Store TP: producer {remote_tp!r}, consumer TP {self.local_tp}"
+        if self.require_schema and not receive.handoff_schema:
+            return "Missing pool PD cache schema for context-parallel handoff"
+        if receive.producer_pages is not None:
+            # Only the registered worker can project its component schemas onto
+            # the producer pages. It checks both restores and release-only hits.
+            if not self.pool.can_put:
+                return None
+            if (
+                receive.producer_pages != self.page_sizes
+                or receive.producer_hash_size != self.pool.hash_block_size
+                or (receive.producer_dcp is not None and receive.producer_dcp != self.dcp_layouts)
+            ):
+                return "Different producer page, hash or DCP layouts require read-only Decode"
         if self.handoff_schema is None:
             return None
         if receive.handoff_schema is None:
@@ -122,15 +149,14 @@ class PoolPDScheduler:
             return
         local = self.matches.pop(request.request_id)
         receive = self._request(request, blocks.get_block_ids(), local)
-        receive.load_error = self._validate_handoff(receive, local_hit=not num_external_tokens)
+        receive.load_error = receive.load_error or self._validate_handoff(receive, local_hit=not num_external_tokens)
         if num_external_tokens:
             receive.unhashed_block_ids = blocks.get_unhashed_block_ids_all_groups()
             self.receives[request.request_id] = receive
         else:
             self.releases[request.request_id] = receive
-        # The validated handoff covers P's computed prompt, including locally
-        # matched blocks. A failed restore clears this hint before recompute.
-        if not receive.load_error:
+        # Read-only consumers need the topology only for receive and release.
+        if self.pool.can_put and not receive.load_error:
             self.published_prompt_ends[request.request_id] = self._cache_tokens(len(request.prompt_token_ids))
         self.pool.update_state_after_alloc(request, blocks, 0)
         request.kv_transfer_params["do_remote_prefill"] = False
@@ -149,31 +175,48 @@ class PoolPDScheduler:
             identity = (len(request.prompt_token_ids), prompt_digest(request))
         length, digest = identity
         cache_end = self._cache_tokens(length)
+        params = request.kv_transfer_params or {}
+        pages = hash_size = dcp_layouts = error = None
+        hashes = list(request.block_hashes)
+        if params.get("do_remote_decode") and self.page_sizes is not None:
+            # A final sampled token must never turn a private page into a
+            # different ordinary prefix key between publication and handoff.
+            limit = max(0, cache_end - self.hash_lookahead) // self.pool.hash_block_size
+            del hashes[limit:]
+        elif params.get("pool_pd_protocol") == self.handoff_protocol + PAGE_PROTOCOL_SUFFIX:
+            try:
+                pages, hash_size, hashes, dcp_layouts = read_producer_manifest(
+                    params.get("pool_pd_manifest"), digest, cache_end, self.page_sizes, self.hash_lookahead
+                )
+            except ValueError as exc:
+                error = str(exc)
         return PoolPDRequest(
             request.request_id,
             length,
             digest,
             [list(group) for group in blocks],
-            list(request.block_hashes),
+            hashes,
             local,
             cache_end,
-            self.handoff_ttl_s if (request.kv_transfer_params or {}).get("do_remote_decode") else 0,
+            self.handoff_ttl_s if params.get("do_remote_decode") else 0,
+            producer_pages=pages,
+            producer_hash_size=hash_size,
+            producer_dcp=dcp_layouts,
+            load_error=error,
             draft_key_suffixes=(
-                draft_key_suffixes(request, self.pool.hash_block_size, self.pool.shared_mtp_lookahead, cache_end)
+                draft_key_suffixes(
+                    request, hash_size or self.pool.hash_block_size, self.pool.shared_mtp_lookahead, cache_end
+                )
                 if self.transfer_mtp
                 else []
             ),
             handoff_id=(
                 self.handoff_ids.setdefault(request.request_id, uuid.uuid4().hex)
-                if (request.kv_transfer_params or {}).get("do_remote_decode")
-                else (request.kv_transfer_params or {}).get("pool_pd_handoff_id")
+                if params.get("do_remote_decode")
+                else params.get("pool_pd_handoff_id")
             ),
-            store_tp=(
-                self.store_tp
-                if (request.kv_transfer_params or {}).get("do_remote_decode")
-                else (request.kv_transfer_params or {}).get("pool_pd_store_tp", self.local_tp)
-            ),
-            handoff_schema=(request.kv_transfer_params or {}).get("pool_pd_schema"),
+            store_tp=self.store_tp if params.get("do_remote_decode") else params.get("pool_pd_store_tp", self.local_tp),
+            handoff_schema=params.get("pool_pd_schema"),
         )
 
     def build_connector_meta(self, output):
@@ -181,6 +224,7 @@ class PoolPDScheduler:
         self.tail_scheduled.difference_update(released)
         for rid in released:
             self.handoff_ids.pop(rid, None)
+            self.manifests.pop(rid, None)
         for rid in output.finished_req_ids:
             self.pd_load_requests.discard(rid)
             self.original_prompts.pop(rid, None)
@@ -219,7 +263,12 @@ class PoolPDScheduler:
             blocks = state.get_block_ids(rid) if state is not None else None
             if blocks is None:
                 raise RuntimeError("Pool PD producer has no current Core block table")
-            metadata.tails.append(self._request(request, blocks))
+            tail = self._request(request, blocks)
+            metadata.tails.append(tail)
+            if self.page_sizes is not None:
+                self.manifests[rid] = producer_manifest(
+                    tail, self.page_sizes, self.pool.hash_block_size, self.hash_lookahead, self.dcp_layouts
+                )
             self.tail_scheduled.add(rid)
         return metadata
 
@@ -242,6 +291,9 @@ class PoolPDScheduler:
             }
             if request.request_id in self.handoff_ids:
                 handoff["pool_pd_handoff_id"] = self.handoff_ids[request.request_id]
+            if self.page_sizes is not None:
+                handoff["pool_pd_protocol"] = self.handoff_protocol + PAGE_PROTOCOL_SUFFIX
+                handoff["pool_pd_manifest"] = self.manifests[request.request_id]
             if self.handoff_schema is not None:
                 handoff["pool_pd_schema"] = self.handoff_schema
             if self.need_truncate or self.mtp_tokens:

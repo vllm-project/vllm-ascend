@@ -123,25 +123,26 @@ def validate_shared_pool(config, cache_config, *, worker=True):
     """Reject unsupported contracts before constructing native clients."""
     extra = config.kv_transfer_config.kv_connector_extra_config
     store_tp = extra["store_tp_size"]
-    tp = config.parallel_config.tensor_parallel_size
+    p = config.parallel_config
+    tp = p.tensor_parallel_size
+    pcp = p.prefill_context_parallel_size
+    dcp = p.decode_context_parallel_size
     if type(store_tp) is not int or store_tp < tp or store_tp % tp:
         raise ValueError("store_tp_size must be a positive multiple of local TP")
-    if (
-        getattr(config.kv_transfer_config, "kv_connector", None) == "LayerwisePoolConnector"
-        and config.kv_transfer_config.kv_role == "kv_producer"
-        and store_tp != tp
-    ):
-        raise ValueError("Pool PD producers require store_tp_size equal to producer TP")
+    if getattr(config.kv_transfer_config, "kv_connector", None) == "LayerwisePoolConnector":
+        role = config.kv_transfer_config.kv_role
+        if role == "kv_producer" and store_tp != tp * pcp:
+            raise ValueError("Pool PD producers require store_tp_size equal to producer TP * PCP")
+        if role == "kv_consumer" and pcp > 1:
+            raise ValueError("Pool PD requires PCP=1 on decode")
     if not isinstance(extra.get("cache_prefix"), str) or not extra["cache_prefix"]:
         raise ValueError("Shared pool requires an explicit cache_prefix for model weights/epoch")
     if cache_config is None or not cache_config.kv_cache_groups:
         raise ValueError("Shared pool requires the actual cache configuration")
-    p = config.parallel_config
-    if any(
-        size != 1
-        for size in (p.pipeline_parallel_size, p.prefill_context_parallel_size, p.decode_context_parallel_size)
-    ):
-        raise ValueError("Shared pool currently requires PP=PCP=DCP=1")
+    if p.pipeline_parallel_size != 1:
+        raise ValueError("Shared pool requires PP=1")
+    if dcp < 1 or pcp < 1 or (dcp > 1 and (tp * pcp % dcp or (pcp > 1 and dcp not in (pcp, tp * pcp)))):
+        raise ValueError("Unsupported shared pool PCP/DCP topology")
     if extra.get("backend", "mooncake").lower() != "memcache" or extra.get("load_async", False):
         raise ValueError("Shared pool currently requires MemCache with synchronous reads")
     if extra.get("discard_partial_chunks", True) is not True:
@@ -185,6 +186,8 @@ def validate_shared_pool(config, cache_config, *, worker=True):
                 if item.mamba_cache_mode != "align" or len(item.shapes) != 2:
                     raise ValueError("Shared state requires aligned committed conv/recurrent checkpoints")
                 continue
+            if getattr(item, "indexer_cp_size", 1) > 1:
+                raise ValueError("Shared pool does not support independent indexer CP")
             if isinstance(item, MLAAttentionSpec):
                 ratio = item.tokens_per_state
                 if item.num_kv_heads != 1 or ratio < 1 or int(ratio) != ratio or item.block_size % ratio:
@@ -194,6 +197,8 @@ def validate_shared_pool(config, cache_config, *, worker=True):
             # supported by SharedPoolLayout, but need checkpoint handoff first.
             if type(item) is not FullAttentionSpec:
                 raise ValueError("Shared pool has no component adapter for this cache spec")
+            if dcp > 1 and getattr(item, "dcp_sharded", True):
+                raise ValueError("Shared pool sequence sharding requires MLA")
             if item.non_causal or item.sliding_window is not None or item.attention_chunk_size is not None:
                 raise ValueError("Shared pool currently requires causal full-context attention")
             if item.tokens_per_state != 1 or item.num_heads != item.num_kv_heads:
@@ -324,6 +329,62 @@ def _disjoint_buffer_owners(caches, shared_slots=None):
     return {owner for _, _, owner in intervals} - overlapping
 
 
+@dataclass(frozen=True)
+class _PoolPlacement:
+    tp_size: int
+    tp_rank: int
+    replica_rank: int = 0
+    dcp_size: int = 1
+    dcp_rank: int = 0
+    interleave: int = 1
+    page_factor: int = 1
+    peer_dcp_size: int | None = None
+
+
+def _pool_placement(worker, specs, *, draft):
+    """Map physical workers to the independent head and sequence dimensions."""
+    pcp_size = getattr(worker, "pcp_size", 1)
+    pcp_rank = getattr(worker, "pcp_rank", 0)
+    combined_rank = worker.tp_rank * pcp_size + pcp_rank
+    spec = next(iter(specs.values()))
+    if is_circular_kv_cache_spec(spec):
+        return _PoolPlacement(1, 0, combined_rank)
+    if isinstance(spec, MambaSpec):
+        if len({getattr(item, "tp_replicated", False) for item in specs.values()}) != 1:
+            raise ValueError("Shared state requires consistent head ownership within a group")
+        # Recurrent heads use TP-major, PCP-minor order. A replicated
+        # draft still has its own TP partitions on every PCP replica.
+        if not draft and not getattr(spec, "tp_replicated", False):
+            return _PoolPlacement(worker.tp_size * pcp_size, combined_rank)
+        return _PoolPlacement(worker.tp_size, worker.tp_rank, pcp_rank)
+
+    dcp_size = getattr(worker, "dcp_size", 1)
+    factors = {getattr(item, "sfa_dcp_replicated_indexer_size", 1) for item in specs.values()}
+    if factors != {1}:
+        if dcp_size <= 1 or factors != {dcp_size}:
+            raise ValueError("Indexer replication must cover the entire DCP page")
+        return _PoolPlacement(1, 0, combined_rank, page_factor=dcp_size)
+    if not isinstance(spec, MLAAttentionSpec) or not getattr(spec, "dcp_sharded", True):
+        return _PoolPlacement(worker.tp_size, worker.tp_rank, pcp_rank)
+    transfer = worker.vllm_config.kv_transfer_config
+    peer_key = "prefill_dcp_size" if getattr(transfer, "kv_role", None) == "kv_consumer" else "decode_dcp_size"
+    peer = transfer.kv_connector_extra_config.get(peer_key, dcp_size)
+    if dcp_size == 1:
+        return _PoolPlacement(worker.tp_size, worker.tp_rank, pcp_rank, peer_dcp_size=peer)
+    # Each native DCP group holds a complete copy of the MLA sequence.
+    # Select group zero for writes. Its *sorted* rank order determines
+    # token ownership, which can differ from the head partition order.
+    return _PoolPlacement(
+        1,
+        0,
+        replica_rank=combined_rank // dcp_size,
+        dcp_size=dcp_size,
+        dcp_rank=worker.dcp_rank,
+        interleave=worker.vllm_config.parallel_config.cp_kv_cache_interleave_size,
+        peer_dcp_size=peer,
+    )
+
+
 class SharedPoolTransfer:
     def __init__(self, worker):
         self.worker = worker
@@ -339,6 +400,7 @@ class SharedPoolTransfer:
         self.draft_layouts = {}
         self.request_states = {}
         self.draft_request_states = {}
+        self._replicated_indexers = []
         self._topology_layouts = {}
         self._topology_lock = threading.Lock()
         self._caches = None
@@ -445,6 +507,16 @@ class SharedPoolTransfer:
         worker = self.worker
         config = worker.kv_cache_config
         extra = worker.vllm_config.kv_transfer_config.kv_connector_extra_config
+        # A single Core group can contain both local MLA shards and full
+        # indexer pages. They have different writers and different readers.
+        indexers = {
+            name: spec for name, spec in specs.items() if getattr(spec, "sfa_dcp_replicated_indexer_size", 1) > 1
+        }
+        if indexers and len(indexers) < len(specs):
+            separate: dict[int, SharedPoolLayout] = {}
+            self._register_group(gid, chunk_size, indexers, caches, separate, {}, draft=draft)
+            self._replicated_indexers.append((gid, separate[gid], draft))
+            specs = {name: spec for name, spec in specs.items() if name not in indexers}
         tensors = {}
         for name in specs:
             value = caches[name]
@@ -454,19 +526,24 @@ class SharedPoolTransfer:
                 if isinstance(value, torch.Tensor) and value.ndim == 5 and value.shape[0] == 2
                 else worker._as_cache_tuple(value)
             )
-        identity = KeyMetadata(worker.model_name, worker.tp_rank, 0, 0, gid)
+        placement = _pool_placement(worker, specs, draft=draft)
+        identity = KeyMetadata(worker.model_name, worker.tp_rank, placement.dcp_rank, 0, gid)
         if all(is_circular_kv_cache_spec(item) for item in specs.values()):
             request_states[gid] = RequestStateLayout(
-                identity, specs, tensors, config.num_blocks, extra["cache_prefix"], worker.tp_rank
+                identity, specs, tensors, config.num_blocks, extra["cache_prefix"], placement.replica_rank
             )
         else:
             layout = SharedPoolLayout(
                 identity,
                 _head_ownership(specs, worker.vllm_config, draft=draft),
-                local_tp=worker.tp_size,
+                local_tp=placement.tp_size,
                 store_tp=extra["store_tp_size"] if store_tp is None else store_tp,
-                rank=worker.tp_rank,
-                chunk_size=chunk_size,
+                rank=placement.tp_rank,
+                replica_rank=placement.replica_rank,
+                dcp_size=placement.dcp_size,
+                peer_dcp_size=placement.peer_dcp_size,
+                interleave=placement.interleave,
+                chunk_size=chunk_size * placement.page_factor,
                 hash_block_size=worker.hash_block_size,
                 cache_prefix=extra["cache_prefix"],
             )
@@ -493,7 +570,7 @@ class SharedPoolTransfer:
                             registered: dict[int, SharedPoolLayout] = {}
                             self._register_group(
                                 gid,
-                                layout.chunk_size,
+                                next(iter(layout.specs.values())).block_size,
                                 layout.specs,
                                 self._caches,
                                 registered,
@@ -510,21 +587,40 @@ class SharedPoolTransfer:
             yield gid, layout, False
         for gid, layout in self.draft_layouts.items():
             yield gid, layout, True
+        yield from self._replicated_indexers
 
     def request_state_layouts(self):
         yield from self.request_states.items()
         yield from self.draft_request_states.items()
 
-    def describe_groups(self, store_tp=None):
+    def pd_layouts(self, store_tp, pages, hash_size, dcp_layouts=None):
+        for gid, layout, draft in self.prefix_layouts(store_tp):
+            if pages is not None:
+                layout = layout.producer_view(pages[gid], hash_size, dcp_layouts)
+                if store_tp is None or store_tp % layout.common_dcp_size:
+                    raise ValueError("Producer DCP layout is incompatible with Store TP")
+            yield gid, layout, draft
+
+    def describe_groups(self, store_tp=None, *, pages=None, hash_size=None, dcp_layouts=None):
         if not self._registered:
             raise RuntimeError("Shared pool caches have not been registered")
         prefix_groups = set(self.layouts) | set(self.draft_layouts)
         state_groups = set(self.request_states) | set(self.draft_request_states)
-        families = [(draft, gid, layout.family) for gid, layout, draft in self.prefix_layouts(store_tp)]
+        families = []
+        stripes = {}
+        for gid, layout, draft in self.pd_layouts(store_tp, pages, hash_size, dcp_layouts):
+            families.append((draft, gid, layout.family))
+            # A group can contain striped MLA and a replicated indexer. The
+            # first owner identifies each layout without listing every layer.
+            if layout.store_dcp_size > 1:
+                stripes[next(iter(layout.specs))] = [layout.store_dcp_size, layout.common_dcp_size, layout.interleave]
+        if dcp_layouts is not None and dcp_layouts != stripes:
+            raise ValueError("Unknown producer DCP layout")
         for draft, states in ((False, self.request_states), (True, self.draft_request_states)):
             families.extend((draft, gid, layout.metadata.cache_family) for gid, layout in states.items())
         return {
             "version": 1,
+            "dcp_layouts": stripes,
             "handoff_schema": hashlib.sha256(repr(sorted(families)).encode()).hexdigest(),
             "group_count": len(self.worker.kv_cache_config.kv_cache_groups),
             "target_groups": sorted(prefix_groups | state_groups),
@@ -620,7 +716,7 @@ class SharedPoolTransfer:
         for layout, start, block, digest in self._chunks(request, writing=True):
             if block >= layout.num_blocks:
                 raise ValueError("Invalid local block or Store chunk boundary")
-            chunk_keys = [key for shard in layout.local_shards if (key := layout.key(shard, digest)) not in seen]
+            chunk_keys = [key for key in layout.object_keys(digest) if key not in seen]
             if chunk_keys:
                 chunks.append((layout, start, block, digest, chunk_keys))
                 keys.extend(chunk_keys)
@@ -923,7 +1019,7 @@ class SharedPoolTransfer:
             )
             if digest is None:
                 return []
-            return [layout.key(shard, digest) for shard in range(layout.store_tp)]
+            return layout.lookup_keys(digest)
 
         def readable(layout, draft, end):
             keys = block_keys(layout, draft, end)

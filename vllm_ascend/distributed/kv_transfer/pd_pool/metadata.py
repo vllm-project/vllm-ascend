@@ -16,6 +16,69 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import As
 
 POOL_PD_PROTOCOL = "ascend_shared_softpin_v1"
 POOL_PD_MTP_PROTOCOL = "ascend_shared_mtp_softpin_v2"
+PAGE_PROTOCOL_SUFFIX = "_pages_v1"
+
+
+def _page_ends(pages, cache_end):
+    # One digest per distinct full page boundary, independent of layer count,
+    # Store TP, DCP and the number of intermediate Core hash blocks.
+    return sorted({end for page in set(pages) if page for end in range(page, cache_end + 1, page)})
+
+
+def producer_manifest(tail, pages, hash_size, lookahead, dcp_layouts):
+    ends = _page_ends(pages, tail.cache_tokens - lookahead)
+    if ends and ends[-1] > len(tail.block_hashes) * hash_size:
+        raise ValueError("Missing pool PD producer prefix hash")
+    return {
+        "prompt": tail.prompt_digest,
+        "pages": pages,
+        "hash_size": hash_size,
+        "dcp_layouts": dcp_layouts,
+        "hashes": [tail.block_hashes[end // hash_size - 1].hex() for end in ends],
+    }
+
+
+def read_producer_manifest(manifest, digest, cache_end, local_pages, lookahead):
+    """Recover just the producer hash slots used by the PD object planner."""
+    if not isinstance(manifest, dict) or manifest.get("prompt") != digest:
+        raise ValueError("Pool PD manifest does not match the decode prompt")
+    pages = manifest.get("pages")
+    size = manifest.get("hash_size")
+    hashes = manifest.get("hashes")
+    dcp_layouts = manifest.get("dcp_layouts")
+    if "dcp_layouts" in manifest and (
+        not isinstance(dcp_layouts, dict)
+        or any(
+            not isinstance(owner, str)
+            or not isinstance(geometry, list)
+            or len(geometry) != 3
+            or any(type(value) is not int or value <= 0 for value in geometry)
+            for owner, geometry in dcp_layouts.items()
+        )
+    ):
+        raise ValueError("Invalid pool PD producer DCP layout")
+    if (
+        type(size) is not int
+        or size <= 0
+        or not isinstance(pages, list)
+        or len(pages) != len(local_pages)
+        or any(
+            type(p) is not int or p < 0 or p % size or bool(p) != bool(local)
+            for p, local in zip(pages, local_pages, strict=True)
+        )
+        or not isinstance(hashes, list)
+    ):
+        raise ValueError("Invalid pool PD producer page geometry")
+    hash_end = max(0, cache_end - lookahead)
+    ends = _page_ends(pages, hash_end)
+    if len(hashes) != len(ends):
+        raise ValueError("Incomplete pool PD producer hashes")
+    blocks = [b""] * (hash_end // size)
+    for end, value in zip(ends, hashes, strict=True):
+        if not isinstance(value, str) or not value or len(value) > 128 or bytes.fromhex(value).hex() != value:
+            raise ValueError("Invalid pool PD producer hash")
+        blocks[end // size - 1] = bytes.fromhex(value)
+    return pages, size, blocks, dcp_layouts
 
 
 def _encode_prompt_tokens(tokens: list[int]) -> bytes:
@@ -70,6 +133,10 @@ class PoolPDRequest:
     handoff_id: str | None = None
     store_tp: int | None = None
     handoff_schema: str | None = None
+    producer_pages: list[int] | None = None
+    producer_hash_size: int | None = None
+    # None denotes a legacy handoff. An empty mapping means unstriped P.
+    producer_dcp: dict[str, list[int]] | None = None
 
 
 @dataclass
