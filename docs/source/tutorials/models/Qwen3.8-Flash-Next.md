@@ -2509,7 +2509,7 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
     export NO_PROXY="${no_proxy}"
     export MMC_LOCAL_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-local.conf"
     export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
-    export HCCL_EXEC_TIMEOUT=204
+    export HCCL_EXEC_TIMEOUT=3600
     export HCCL_CONNECT_TIMEOUT=120
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     export OMP_PROC_BIND=false
@@ -2588,7 +2588,7 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
     export NO_PROXY="${no_proxy}"
     export MMC_LOCAL_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-local.conf"
     export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
-    export HCCL_EXEC_TIMEOUT=204
+    export HCCL_EXEC_TIMEOUT=3600
     export HCCL_CONNECT_TIMEOUT=120
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     export OMP_PROC_BIND=false
