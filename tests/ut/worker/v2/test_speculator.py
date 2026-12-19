@@ -786,6 +786,27 @@ def test_build_fia_params_prefill():
     assert result[0]["block_table"].shape == (4, 3)
 
 
+def test_mtp_rejected_drafts_use_one_accepted_length_snapshot():
+    spec = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
+    spec.vllm_config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=64))
+    spec.use_dcp = False
+    spec.num_speculative_steps = 3
+    spec.draft_attn_layer_names = {"draft"}
+    spec.input_batch = SimpleNamespace(num_reqs=4, seq_lens_np=np.array([63, 30, 20, 10]))
+    spec._need_accepted_lengths = True
+    spec._accepted_lengths = None
+    spec.accepted_length_provider = MagicMock(return_value=np.array([63, 29, 18, 7]))
+    meta = SimpleNamespace(block_tables=torch.zeros(5, 2, dtype=torch.int32))
+    spec.model_state = SimpleNamespace(attn_metadata={"draft": meta})
+    params = spec.build_fia_params(5, {"draft": meta}, False)
+    upper = torch.tensor([63, 30, 20, 10, 0], dtype=torch.int32)
+    for step, expected in enumerate(([64, 30, 19, 8, 0], [64, 31, 20, 9, 0]), start=1):
+        assert params[step - 1]["actual_seq_lengths_kv"] == expected
+        assert spec._calc_next_seq_lens_cpu(upper, 4, 5, step).tolist() == expected
+    spec.accepted_length_provider.assert_called_once_with(spec.input_batch)
+    assert upper.tolist() == [63, 30, 20, 10, 0]
+
+
 def test_build_fia_params_decode():
     """Test building FIA parameters for decode."""
     speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
