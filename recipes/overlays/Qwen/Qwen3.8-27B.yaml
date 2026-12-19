@@ -279,10 +279,14 @@ variants:
           - '{"method":"mtp","num_speculative_tokens":3}'
 
 # Use the Python frontend even on explicit links to the core BF16/FP8 variants.
+# Scope each preset to the variants that would otherwise default to Rust: the
+# W8A8, W8A8C8 and MXFP8 variants already declare supported_frontends: [python],
+# so offering the same preset under them only duplicates the command.
 presets:
   ascend_910b_python:
     label: A2 Python frontend
     hardware: ascend_910b
+    variants: [default]
     default: true
     select: { frontend: python }
   ascend_910b_short:
@@ -294,21 +298,25 @@ presets:
   ascend_910c_python:
     label: A3 Python frontend
     hardware: ascend_910c
+    variants: [default]
     default: true
     select: { frontend: python }
   ascend_950pr_python:
     label: 950PR Python frontend
     hardware: ascend_950pr
+    variants: [default, fp8]
     default: true
     select: { frontend: python }
   ascend_950pr_8x_python:
     label: 950PR 8x Python frontend
     hardware: ascend_950pr_8x
+    variants: [default]
     default: true
     select: { frontend: python }
   ascend_950dt_python:
     label: 950DT Python frontend
     hardware: ascend_950dt
+    variants: [default]
     default: true
     select: { frontend: python }
 
@@ -605,6 +613,25 @@ guide_sections:
     from the final answer and returns it in the `reasoning_content`
     field of `chat.completions` responses, so clients get the answer
     body without the thinking inline.
+
+    ### What the page selects on Ascend
+
+    The Variant row includes checkpoints for other hardware. Selecting
+    NVFP4 or INT4 switches Hardware to a compatible NVIDIA profile.
+    The MXFP8 checkpoints require a compatible 950-series profile.
+
+    On BF16, selecting MTP under Spec Decoding sets `"method":"mtp"` and
+    `"num_speculative_tokens":3`.
+
+    On A2 the three Preset entries are one per checkpoint: BF16 with the
+    Python frontend, W8A8 at 133120 tokens, and W8A8C8 with TP2 and INT8 KV
+    cache. W8A8 and W8A8C8 already require Python, so the Python-frontend
+    preset is not repeated for them.
+
+    The Ascend images ship no `vllm-rs` binary: keep Frontend on Python.
+    KV Offload (including LMCache) and the Advanced tuning flags are not
+    validated on Ascend; leave KV Offload Off and Advanced empty unless you
+    have tested the combination on the target NPU.
 
     ### Single-host disaggregation
 

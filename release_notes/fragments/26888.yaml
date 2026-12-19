@@ -1,0 +1,6 @@
+pr: 26888
+entries:
+  - category: bugfix
+    text: >-
+      The Qwen3.8-27B Ascend recipe page no longer repeats the Python-frontend
+      preset for W8A8, W8A8C8 and MXFP8 checkpoints that already require Python.
