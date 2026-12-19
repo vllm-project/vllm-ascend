@@ -396,7 +396,7 @@ serving command with the following options:
 ```shell
   --pipeline-parallel-size 1 \
   --hf-overrides '{"aux_hidden_state":"hc_mix"}' \
-  --speculative-config '{"method":"dflash","model":"RadixArk/Qwen4-35B-A3B-DFlash2","num_speculative_tokens":6}'
+  --speculative-config '{"method":"dflash","model":"RadixArk/Qwen4-35B-A3B-DFlash2","num_speculative_tokens":7}'
 ```
 
 If the serving command already contains `--hf-overrides`, add
