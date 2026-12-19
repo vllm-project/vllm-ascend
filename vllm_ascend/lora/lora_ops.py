@@ -158,7 +158,7 @@ if _HAS_TRITON:
         intermediate BF16 rounding visible, matching the BF16 arithmetic of
         the fallback torch.matmul path.
         """
-        bits = value.to(tl.int32, bitcast=True)
+        bits = value.to(tl.float32).to(tl.int32, bitcast=True)
         lsb = (bits >> 16) & 1
         bits = (bits + 0x7FFF + lsb) & -65536
         return bits.to(tl.float32, bitcast=True)
