@@ -92,12 +92,21 @@ Set `enable_sleep_mode=True` and `sleep_mode_offload_cudagraph=True` with the
 CaMem backend to keep captured ACL graphs across sleep and wake. The equivalent
 server flags are `--enable-sleep-mode --sleep-mode-offload-cudagraph`.
 
-Only the target model's decode graphs use the CaMem pool. The resolved graph
-mode must be `FULL_DECODE_ONLY`, pipeline parallel size must be 1, and
-speculative decoding must be disabled. Pipeline stages can resolve different
-graph modes and must agree on whether to run HCCL cleanup.
-Otherwise, Ascend warns once and ignores graph offload. Capture uses the
-regular pool and `rl_config.sleep_mode_extra_cleanup` retains its usual behavior.
+The target model shares one CaMem pool across its captured decoder graphs.
+The resolved graph mode determines which batches use that pool.
+
+| Graph mode | Uniform decode | Prefill and mixed batches |
+| --- | --- | --- |
+| `FULL_DECODE_ONLY` | Full graph | Eager |
+| `FULL` | Full graph | Full graph |
+| `PIECEWISE` | Graph segments | Graph segments |
+| `FULL_AND_PIECEWISE` | Full graph | Graph segments |
+
+Both compiled and breakable graph segments use the same pool. Temporary
+graphs used to estimate memory stay outside CaMem. With graphs disabled,
+pipeline parallel size greater than 1, or speculative decoding enabled,
+Ascend warns once and skips graph offload. In these cases,
+`rl_config.sleep_mode_extra_cleanup` retains its usual behavior.
 
 ```python
 llm = LLM(
@@ -123,7 +132,7 @@ When graph offload is active, sleep keeps the graph objects, their virtual addre
 their HCCL communicators alive. The capture pool lives until worker shutdown.
 For eligible configurations, enabling `sleep_mode_offload_cudagraph` takes
 precedence over `rl_config.sleep_mode_extra_cleanup`. The worker warns once
-and skips extra cleanup even if the decode capture size list is empty.
+and skips extra cleanup even if the capture size lists are empty.
 
 - **At capture**, the opt-in allocates graph pages in the CaMem graph pool.
   Capture errors propagate to the caller.
@@ -132,11 +141,11 @@ and skips extra cleanup even if the decode capture size list is empty.
   discards inactive scratch allocations without copying them.
 - **On wake**, CaMem restores allocations at their original virtual addresses.
   For a staged level-2 wake, restore weights, reload them in place, then wake
-  KV. The next decode replays the original graphs. Restore exceptions propagate
+  KV. The next matching batch replays the original graphs. Restore exceptions propagate
   through the worker RPC.
 
 The sleep/wake regression covers A5 MRV2 with BF16 Qwen2.5-0.5B-Instruct,
-the Ascend `attention_v1` backend, `FULL_DECODE_ONLY`, capture sizes
+the Ascend `attention_v1` backend, the four graph modes above, capture sizes
 `[1, 2, 4, 8]`, and `TP=1`. Cross-device HCCL collective replay at `TP>1`
 still needs device coverage.
 

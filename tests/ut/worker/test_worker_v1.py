@@ -466,8 +466,11 @@ class TestNPUWorker(TestBase):
         )
         for mode, spec, pp_size, offload in (
             (CUDAGraphMode.FULL_DECODE_ONLY, None, 1, True),
-            (CUDAGraphMode.PIECEWISE, None, 1, False),
-            (CUDAGraphMode.FULL_AND_PIECEWISE, None, 1, False),
+            (CUDAGraphMode.FULL, None, 1, True),
+            (CUDAGraphMode.PIECEWISE, None, 1, True),
+            (CUDAGraphMode.FULL_AND_PIECEWISE, None, 1, True),
+            (CUDAGraphMode.NONE, None, 1, False),
+            (CUDAGraphMode.FULL_AND_PIECEWISE, SimpleNamespace(method="mtp"), 1, False),
             (CUDAGraphMode.FULL_DECODE_ONLY, SimpleNamespace(method="eagle"), 1, False),
             (CUDAGraphMode.FULL, None, 2, False),
             (CUDAGraphMode.FULL_DECODE_ONLY, None, 2, False),

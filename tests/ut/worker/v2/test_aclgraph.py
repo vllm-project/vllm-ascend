@@ -9,6 +9,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 from vllm.compilation import breakable_cudagraph
+from vllm.compilation.cudagraph_pool import capture_outside_cumem_pool
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.worker.gpu import cudagraph_utils
 
@@ -147,6 +148,8 @@ def test_breakable_optimizes_each_graph_segment_once():
     config = SimpleNamespace(ascend_compilation_config=SimpleNamespace(enable_super_kernel=True))
     ctx = SimpleNamespace(cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE)
     wrapper = object.__new__(breakable_aclgraph.BreakableACLGraphWrapper)
+    wrapper.vllm_config = SimpleNamespace(model_config=None)
+    wrapper.graph_pool = (0, 0)
     with (
         patch.object(breakable_aclgraph, "get_ascend_config", return_value=config),
         patch.object(breakable_aclgraph, "get_forward_context", return_value=ctx),
@@ -157,6 +160,47 @@ def test_breakable_optimizes_each_graph_segment_once():
     assert entry.capture is capture
     for graph in graphs:
         graph.super_kernel_optimize.assert_called_once_with()
+
+
+@pytest.mark.parametrize("profile_only", [False, True])
+def test_breakable_camem_pool_covers_all_segments_and_restores_on_error(profile_only):
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            enable_sleep_mode=True, sleep_mode_backend="camem", sleep_mode_offload_cudagraph=True
+        ),
+        compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.PIECEWISE),
+        parallel_config=SimpleNamespace(pipeline_parallel_size=1),
+        speculative_config=None,
+        use_cumem_cudagraph_pool=False,
+    )
+    original_pool, camem_pool = (0, 0), (0, 1)
+    ctx = SimpleNamespace(cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE)
+    graphs = [MagicMock(), MagicMock()]
+
+    def forward():
+        capture = breakable_cudagraph.BreakableCUDAGraphCapture.current()
+        assert capture is not None
+        capture.add_eager(lambda: None)
+        raise RuntimeError("segment failed")
+
+    with (
+        patch.object(breakable_cudagraph, "current_platform", get_global_graph_pool=lambda: original_pool),
+        patch.object(breakable_aclgraph, "get_forward_context", return_value=ctx),
+        patch.object(breakable_cudagraph, "get_offloader"),
+        patch.object(breakable_cudagraph, "gc", isenabled=lambda: False),
+        patch("vllm.compilation.cudagraph_pool.set_graph_pool_id"),
+        patch.object(torch.cuda, "CUDAGraph", side_effect=graphs),
+        patch("vllm_ascend.device_allocator.camem.CaMemAllocator.get_instance") as allocator,
+        capture_outside_cumem_pool() if profile_only else nullcontext(),
+    ):
+        allocator.return_value.cudagraph_pool.return_value = nullcontext(camem_pool)
+        wrapper = breakable_aclgraph.BreakableACLGraphWrapper(forward, config)
+        with pytest.raises(RuntimeError, match="segment failed"):
+            wrapper._capture(SimpleNamespace(), (), {})
+
+    assert wrapper.graph_pool == original_pool
+    for graph in graphs:
+        graph.capture_begin.assert_called_once_with(pool=original_pool if profile_only else camem_pool)
 
 
 @pytest.mark.parametrize("query_len", [2, 1])

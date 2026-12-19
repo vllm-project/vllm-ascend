@@ -14,7 +14,9 @@ import pytest
 import torch
 from vllm import LLM, SamplingParams
 from vllm.compilation.counter import compilation_counter
+from vllm.config import CUDAGraphMode
 
+from vllm_ascend.compilation.acl_graph import _acl_graph_wrappers
 from vllm_ascend.device_allocator.camem import CaMemAllocator
 from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
 
@@ -30,29 +32,56 @@ class SleepGraphReuseProbe:
 
     def sleep_graph_reuse_install_probe(self):
         manager = self.model_runner.cudagraph_manager
-        run_fullgraph = type(manager).run_fullgraph
         manager_ref = ref(manager)
-        manager.sleep_graph_replays = 0
+        manager.sleep_graph_replays = {"run_fullgraph": 0, "run_pw_graph": 0}
 
-        @wraps(run_fullgraph)
-        def count_replay(*args, **kwargs):
-            owner = manager_ref()
-            assert owner is not None, "The graph manager must be alive during replay"
-            result = run_fullgraph(owner, *args, **kwargs)
-            owner.sleep_graph_replays += 1
-            return result
+        def count_replays(method):
+            run = getattr(type(manager), method)
 
-        manager.run_fullgraph = count_replay
+            @wraps(run)
+            def counted(*args, **kwargs):
+                owner = manager_ref()
+                assert owner is not None, "The graph manager must be alive during replay"
+                result = run(owner, *args, **kwargs)
+                owner.sleep_graph_replays[method] += 1
+                return result
+
+            return counted
+
+        for method in manager.sleep_graph_replays:
+            setattr(manager, method, count_replays(method))
 
     def sleep_graph_reuse_snapshot(self):
         manager = self.model_runner.cudagraph_manager
-        graph_allocations = [
-            data for data in CaMemAllocator.get_instance().pointer_to_data.values() if data.tag == "cudagraph"
-        ]
+        allocator = CaMemAllocator.get_instance()
+        graph_allocations = [data for data in allocator.pointer_to_data.values() if data.tag == "cudagraph"]
+        pools = allocator.allocator_and_pools["cudagraph"]
+        assert len(pools) == 1
+        pool, _ = pools[0]
+        if manager.use_breakable_cg:
+            pieces = [
+                replay.__self__
+                for entry in manager.breakable_cg_runner.entries.values()
+                for replay in entry.capture.segments[::2]
+            ]
+        else:
+            pieces = [
+                entry.aclgraph
+                for wrapper in list(_acl_graph_wrappers)
+                if wrapper.runtime_mode == CUDAGraphMode.PIECEWISE
+                for entry in wrapper.concrete_aclgraph_entries.values()
+            ]
+        # A nonempty pool alone misses partial offload in FULL_AND_PIECEWISE.
+        for graph in (*manager.graphs.values(), *pieces):
+            assert graph.pool() == pool.id
         return {
+            "mode": manager.cudagraph_mode.name,
+            "breakable": manager.use_breakable_cg,
             "graphs": [(desc.num_tokens, id(graph)) for desc, graph in manager.graphs.items()],
+            "pieces": sorted(id(graph) for graph in pieces),
+            "addresses": sorted(ptr for ptr, data in allocator.pointer_to_data.items() if data.tag == "cudagraph"),
             "captures": compilation_counter.num_cudagraph_captured,
-            "replays": manager.sleep_graph_replays,
+            "replays": manager.sleep_graph_replays.copy(),
             "pool_bytes": sum(data.handle[1] for data in graph_allocations),
             "mapped_bytes": sum(data.handle[1] for data in graph_allocations if not data.is_asleep),
             "backup_bytes": sum(
@@ -63,12 +92,14 @@ class SleepGraphReuseProbe:
 
 
 def _generate(model: LLM, size: int, sampling: SamplingParams):
-    results = model.generate(["Explain how a computer stores information."] * size, sampling, use_tqdm=False)
+    # A two-token prompt exercises mixed/prefill graphs even with small capture sizes.
+    results = model.generate([{"prompt_token_ids": [123, 456]} for _ in range(size)], sampling, use_tqdm=False)
     return [tuple(result.outputs[0].token_ids) for result in results]
 
 
-def _make_model(monkeypatch, *, capture_sizes=(1, 2, 4, 8)):
+def _make_model(monkeypatch, *, mode="FULL_DECODE_ONLY", breakable=False, capture_sizes=(1, 2, 4, 8)):
     monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
+    monkeypatch.setenv("VLLM_USE_BREAKABLE_CUDAGRAPH", "1" if breakable else "0")
     monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "1")
     # Spawned workers must resolve this module both in the repo and standalone.
@@ -88,7 +119,7 @@ def _make_model(monkeypatch, *, capture_sizes=(1, 2, 4, 8)):
         worker_extension_cls=f"{__name__}.SleepGraphReuseProbe",
         compilation_config={
             "mode": 3,
-            "cudagraph_mode": "FULL_DECODE_ONLY",
+            "cudagraph_mode": mode,
             "cudagraph_capture_sizes": list(capture_sizes),
         },
         additional_config={
@@ -99,15 +130,29 @@ def _make_model(monkeypatch, *, capture_sizes=(1, 2, 4, 8)):
 
 
 @pytest.mark.parametrize("level", [1, 2])
-def test_mrv2_reuses_graphs_after_sleep(monkeypatch, level):
-    model = _make_model(monkeypatch)
+@pytest.mark.parametrize(
+    "mode,breakable",
+    [
+        ("FULL_DECODE_ONLY", False),
+        ("FULL", False),
+        ("PIECEWISE", False),
+        ("FULL_AND_PIECEWISE", False),
+        ("FULL_AND_PIECEWISE", True),
+    ],
+)
+def test_mrv2_reuses_graphs_after_sleep(monkeypatch, level, mode, breakable):
+    model = _make_model(monkeypatch, mode=mode, breakable=breakable)
     sampling = SamplingParams(temperature=0, max_tokens=16, ignore_eos=True)
     try:
         model.collective_rpc("sleep_graph_reuse_install_probe")
         baseline = {size: _generate(model, size, sampling) for size in (1, 2, 4, 8)}
         for cycle in range(2):
             before = model.collective_rpc("sleep_graph_reuse_snapshot")[0]
-            assert sorted(size for size, _ in before["graphs"]) == [1, 2, 4, 8]
+            assert before["mode"] == mode and before["breakable"] == breakable
+            if CUDAGraphMode[mode].has_full_cudagraphs():
+                assert sorted(size for size, _ in before["graphs"]) == [1, 2, 4, 8]
+            if CUDAGraphMode[mode].has_piecewise_cudagraphs():
+                assert before["pieces"]
             assert before["mapped_bytes"] == before["pool_bytes"] > 0
             model.sleep(level=level)
             asleep = model.collective_rpc("sleep_graph_reuse_snapshot")[0]
@@ -124,12 +169,28 @@ def test_mrv2_reuses_graphs_after_sleep(monkeypatch, level):
             assert {size: _generate(model, size, sampling) for size in baseline} == baseline
             after = model.collective_rpc("sleep_graph_reuse_snapshot")[0]
             assert after["graphs"] == before["graphs"]
+            assert after["pieces"] == before["pieces"]
+            assert after["addresses"] == before["addresses"]
             assert after["mapped_bytes"] == before["pool_bytes"]
             assert after["captures"] == before["captures"]
-            assert after["replays"] > before["replays"]
+            if before["graphs"]:
+                assert after["replays"]["run_fullgraph"] > before["replays"]["run_fullgraph"]
+            if before["pieces"]:
+                assert after["replays"]["run_pw_graph"] > before["replays"]["run_pw_graph"]
             print(
                 "SLEEP_GRAPH_REGRESSION",
-                json.dumps({"level": level, "cycle": cycle, "before": before, "asleep": asleep, "after": after}),
+                json.dumps(
+                    {
+                        "mode": mode,
+                        "breakable": breakable,
+                        "level": level,
+                        "cycle": cycle,
+                        "pieces": len(after["pieces"]),
+                        "mapped_bytes": [s["mapped_bytes"] for s in (before, asleep, after)],
+                        "backup_bytes": asleep["backup_bytes"],
+                        "replays": after["replays"],
+                    }
+                ),
             )
     finally:
         model.llm_engine.engine_core.shutdown(timeout=20)

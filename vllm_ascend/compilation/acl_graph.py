@@ -21,6 +21,7 @@ from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 
 from ..utils import super_kernel_scope, weak_ref_tensors
+from .acl_graph_pool import capture_pool
 from .updatable_graph import (
     ContextSource,
     SharedSource,
@@ -201,7 +202,10 @@ class ACLGraphWrapper:
                 get_offloader().sync_prev_onload()
                 forward_context.capturing = True
                 try:
-                    with torch.npu.graph(aclgraph, pool=self.graph_pool):
+                    with (
+                        capture_pool(self.graph_pool, self.vllm_config) as pool,
+                        torch.npu.graph(aclgraph, pool=pool),
+                    ):
                         # `output` is managed by pytorch's aclgraph pool
                         with super_kernel_scope("full_model", self.enable_super_kernel):
                             output = self.runnable(*args, **kwargs)

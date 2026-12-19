@@ -3119,9 +3119,9 @@ def test_normalize_sleep_backend(enable_sleep_mode, backend, expected):
         (False, "camem", CUDAGraphMode.FULL_DECODE_ONLY, None, False),
         (True, "cumem", CUDAGraphMode.FULL_DECODE_ONLY, None, False),
         (True, "camem", CUDAGraphMode.NONE, None, False),
-        (True, "camem", CUDAGraphMode.FULL, None, False),
-        (True, "camem", CUDAGraphMode.PIECEWISE, None, False),
-        (True, "camem", CUDAGraphMode.FULL_AND_PIECEWISE, None, False),
+        (True, "camem", CUDAGraphMode.FULL, None, True),
+        (True, "camem", CUDAGraphMode.PIECEWISE, None, True),
+        (True, "camem", CUDAGraphMode.FULL_AND_PIECEWISE, None, True),
         (True, "camem", CUDAGraphMode.FULL_DECODE_ONLY, SimpleNamespace(method="mtp"), False),
     ],
 )
@@ -3138,7 +3138,7 @@ def test_graph_offload_requested(sleep_enabled, backend, graph_mode, speculative
         assert graph_offload_requested(config) is expected
     if sleep_enabled and backend == "camem" and not expected:
         warn.assert_called_once()
-        assert "FULL_DECODE_ONLY" in warn.call_args.args[0]
+        assert "ACL graphs" in warn.call_args.args[0]
         assert "speculative decoding" in warn.call_args.args[0]
     else:
         warn.assert_not_called()
