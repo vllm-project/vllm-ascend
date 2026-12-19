@@ -721,6 +721,12 @@ class Glm5NextProcessingInfo(Glm4vProcessingInfo):
                     break
         return best_frames
 
+    def _video_timestamps(self, video_array: np.ndarray, metadata: dict[str, Any]) -> list[int]:
+        # vLLM pairs the original video with the indices retained by the HF
+        # processor. Only the retained frames contribute to the timestamps.
+        count = len(video_array) if metadata.get("do_sample_frames", True) else len(metadata["frames_indices"])
+        return self._get_video_second_idx_glm46v(metadata, count)
+
     def _get_video_second_idx_glm46v(
         self,
         metadata: dict[str, Any],
@@ -747,7 +753,7 @@ class Glm5NextProcessingInfo(Glm4vProcessingInfo):
             # including an explicitly supplied fps=None / target_fps pair.
             sampling_kwargs = {
                 key: video_kwargs.get(key, getattr(video_processor, key, None))
-                for key in ("fps", "target_fps", "max_frames")
+                for key in ("fps", "target_fps", "max_frames", "max_frame_count_dynamic")
             }
             frame_indices = video_processor.sample_frames(
                 VideoMetadata(**{key: value for key, value in metadata.items() if key != "do_sample_frames"}),

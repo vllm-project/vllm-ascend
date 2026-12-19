@@ -94,6 +94,9 @@ def test_default_sampling_matches_pixel_grid(processor, duration):
         (2, {"fps": 1.0}, 1),
         (2, {"fps": 4.0}, 4),
         (60, {"max_frames": 8}, 4),
+        (10, {"max_frame_count_dynamic": 4}, 2),
+        (10, {"videos_kwargs": {"max_frame_count_dynamic": 4}}, 2),
+        (10, {"max_frames": 8, "max_frame_count_dynamic": 4}, 4),
         (2, {"videos_kwargs": {"fps": 4.0}}, 4),
         (60, {"videos_kwargs": {"max_frames": 8}}, 4),
         (2, {"target_fps": 1.0}, 2),
@@ -148,6 +151,24 @@ def test_invalid_fps_is_rejected(processor, fps):
 def test_empty_sampling_is_rejected(processor):
     with pytest.raises(ValueError, match="selected no frames"):
         processor.info._get_video_second_idx_glm46v({"fps": 24.0, "duration": 0.25, "total_num_frames": 6}, 6)
+
+
+def test_frame_cap_uses_hf_sampled_indices_for_timestamps(processor):
+    # vLLM retains the full video alongside the indices returned by the processor.
+    video = torch.zeros(20, 3, 28, 28, dtype=torch.uint8)
+    metadata = {"fps": 2.0, "total_num_frames": 20, "duration": 10.0, "frames_indices": list(range(20))}
+    output = processor.info.get_hf_processor()(
+        text="<|video|>",
+        videos=[video],
+        video_metadata=[VideoMetadata(**metadata)],
+        max_frame_count_dynamic=4,
+        return_metadata=True,
+        return_tensors="pt",
+    )
+    indices = output["video_metadata"][0].frames_indices
+    sampled = dict(metadata, do_sample_frames=False, frames_indices=indices)
+    assert len(indices) == 4
+    assert processor.info._video_timestamps(video, sampled) == [int(i / 2) for i in indices[::2]]
 
 
 def test_inconsistent_presampled_metadata_is_rejected(processor):
