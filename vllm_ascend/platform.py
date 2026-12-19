@@ -111,6 +111,24 @@ QWEN_FA3_TARGETS = frozenset(
     }
 )
 _DEVICE_VISIBILITY_ENV_VAR = "ASCEND_RT_VISIBLE_DEVICES"
+# PassConfig fusion flags that must stay off on the inductor compile-backend
+# track. Upstream PostGradPassManager.configure() references fusion pass
+# classes that are only imported on CUDA/XPU-like platforms; on NPU they are
+# absent and enabling these flags would raise NameError.
+_INDUCTOR_TRACK_PASS_FLAGS_OFF = (
+    "fuse_norm_quant",
+    "fuse_act_quant",
+    "fuse_attn_quant",
+    "enable_sp",
+    "fuse_gemm_comms",
+    "fuse_allreduce_rms",
+    "enable_qk_norm_rope_fusion",
+    "fuse_rope_kvcache_cat_mla",
+    "fuse_act_padding",
+    "fuse_mla_dual_rms_norm",
+    "fuse_rope_kvcache",
+    "fuse_qk_norm_rope_kvcache",
+)
 
 
 def apply_ascend_breakable_cudagraph_allowlist() -> None:
@@ -285,7 +303,14 @@ class NPUPlatform(Platform):
         Inductor config key for the PassManager custom pass, for example 'post_grad_custom_post_pass'.
         It is a parameter of inductor_config used to register custom passes.
         Currently, we only use Inductor's 'pattern matcher' functionality, so we define our own pass_key.
+
+        The inductor compile-backend track uses the upstream default key:
+        ``graph_fusion_manager`` is not a valid torch._inductor config key and
+        would raise AttributeError when compile_fx applies the per-compile
+        config.
         """
+        if _inductor_track_active():
+            return "post_grad_custom_post_pass"
         return COMPILATION_PASS_KEY
 
     @classmethod
@@ -410,7 +435,14 @@ class NPUPlatform(Platform):
         """
         Get the pass manager class for this platform.
         It will be registered as a custom pass under the current_platform.pass_key.
+
+        On the inductor compile-backend track, return the upstream
+        PostGradPassManager subclass that replaces the CUDA-only
+        FixFunctionalizationPass with a no-op and chains the Ascend fusion
+        passes back in.
         """
+        if _inductor_track_active():
+            return "vllm_ascend.compilation.ascend_post_grad_pass_manager.AscendPostGradPassManager"
         return "vllm_ascend.compilation.graph_fusion_pass_manager.GraphFusionPassManager"
 
     @classmethod
@@ -646,6 +678,155 @@ class NPUPlatform(Platform):
         if reduced_cg_cap is not None:
             vllm_config.compilation_config.max_cudagraph_capture_size = reduced_cg_cap
             vllm_config.compilation_config.reduced_cg_cap = reduced_cg_cap
+
+        cls._apply_inductor_track_defaults(vllm_config)
+
+    @classmethod
+    def _apply_inductor_track_defaults(cls, vllm_config: VllmConfig) -> None:
+        """Apply the inductor compile-backend track's derived config defaults.
+
+        Runs before vLLM core derives mode / custom_ops / ir_enable_torch_wrap
+        from compilation_config.backend. The track is selected through the
+        upstream ``-cc.backend inductor`` entry; this hook only pins off the
+        defaults that are not supported on NPU.
+        """
+        from vllm.config.compilation import CUDAGraphMode
+
+        device_config = getattr(vllm_config, "device_config", None)
+        if device_config is not None and getattr(device_config, "device_type", cls.device_type) != cls.device_type:
+            return
+        if vllm_config.compilation_config.backend != "inductor":
+            return
+
+        compilation_config = vllm_config.compilation_config
+        logger.info(
+            "Inductor compile-backend track enabled (compilation_config.backend=inductor): "
+            "cudagraph_mode=%s, compile_fx via InductorAdaptor, torch inductor "
+            "npu_backend=triton_experimental.",
+            compilation_config.cudagraph_mode or "unset (default deferred to the -O preset)",
+        )
+        if compilation_config.cudagraph_mode in (
+            CUDAGraphMode.FULL,
+            CUDAGraphMode.FULL_AND_PIECEWISE,
+            CUDAGraphMode.FULL_DECODE_ONLY,
+        ):
+            logger.info(
+                "Inductor track: explicit cudagraph_mode=%s accepted (full-graph capture path).",
+                compilation_config.cudagraph_mode,
+            )
+        # Explicit user -cc.custom_ops is respected; only fill a base mode when
+        # none is present (a tagged list such as ["+quant_fp8"] appended by
+        # vLLM core for blocked-weight checkpoints is not a base mode).
+        if not any(op in ("all", "none") for op in compilation_config.custom_ops):
+            compilation_config.custom_ops.append("all")
+            logger.info("Inductor compile-backend track: custom_ops has no base mode; filling the track default 'all'.")
+        for flag in _INDUCTOR_TRACK_PASS_FLAGS_OFF:
+            if hasattr(compilation_config.pass_config, flag):
+                setattr(compilation_config.pass_config, flag, False)
+        # combo kernels have no triton_experimental adaptation and can fail hard.
+        compilation_config.inductor_compile_config.update({"combo_kernels": False, "benchmark_combo_kernel": False})
+
+    @classmethod
+    def _setup_inductor_track_envs(cls, vllm_config: VllmConfig) -> None:
+        """Propagate inductor compile-backend track state through env vars.
+
+        torch_npu's inductor backend loader reads TORCHINDUCTOR_NPU_BACKEND,
+        and pass_key / get_pass_manager_cls are evaluated in the spawned
+        worker process where VllmConfig is unpickled without re-running the
+        platform config hooks, so the env vars are set before workers spawn.
+        """
+        if vllm_config.compilation_config.backend != "inductor":
+            return
+
+        if envs_vllm.VLLM_USE_BREAKABLE_CUDAGRAPH:
+            logger.warning_once(
+                "VLLM_USE_BREAKABLE_CUDAGRAPH wins over compilation_config.backend='inductor': "
+                "compilation mode forced to NONE and the inductor track is inert. "
+                "Set VLLM_USE_BREAKABLE_CUDAGRAPH=0 to use the track.",
+                scope="process",
+            )
+
+        if os.environ.get("VLLM_USE_AOT_COMPILE") == "1":
+            logger.warning_once(
+                "VLLM_USE_AOT_COMPILE=1 is explicitly set on the inductor "
+                "compile-backend track: re-loading a saved AOT artifact on a "
+                "later start is not verified. Consider removing it.",
+                scope="process",
+            )
+        if os.environ.get("TORCH_COMPILE_DISABLE") == "1":
+            logger.warning_once(
+                "TORCH_COMPILE_DISABLE=1 detected: the inductor track was "
+                "already silently disabled by upstream (compilation mode "
+                "forced to NONE), so the track has no effect on this engine.",
+                scope="process",
+            )
+
+        compilation_config = vllm_config.compilation_config
+
+        if os.environ.get("TORCHINDUCTOR_NPU_BACKEND", "triton_experimental") != "triton_experimental":
+            logger.warning(
+                "Inductor compile-backend track: keeping user TORCHINDUCTOR_NPU_BACKEND=%s "
+                "(expected 'triton_experimental').",
+                os.environ["TORCHINDUCTOR_NPU_BACKEND"],
+            )
+        else:
+            os.environ["TORCHINDUCTOR_NPU_BACKEND"] = "triton_experimental"
+
+        # Force InductorAdaptor (compile_fx): standalone_compile has no
+        # torch_npu adaptation. Fail fast on explicit user overrides.
+        if os.environ.get("VLLM_USE_STANDALONE_COMPILE") == "1":
+            raise ValueError(
+                "compilation_config.backend='inductor' does not support "
+                "VLLM_USE_STANDALONE_COMPILE=1: standalone_compile is not adapted to "
+                "torch_npu and fails at runtime. Unset it to use the track."
+            )
+        os.environ.setdefault("VLLM_USE_STANDALONE_COMPILE", "0")
+        # torch>=2.10/2.12 default AOT / MEGA-AOT on through computed defaults
+        # (vllm/envs.py use_aot_compile / use_mega_aot_artifact); MEGA requires
+        # the standalone path (make_compiler assertion), so pin both off.
+        os.environ.setdefault("VLLM_USE_AOT_COMPILE", "0")
+        if os.environ.get("VLLM_USE_MEGA_AOT_ARTIFACT") == "1":
+            raise ValueError(
+                "compilation_config.backend='inductor' does not support "
+                "VLLM_USE_MEGA_AOT_ARTIFACT=1: MEGA AOT artifacts require the standalone "
+                "compile path (make_compiler assertion). Unset it to use the track."
+            )
+        os.environ.setdefault("VLLM_USE_MEGA_AOT_ARTIFACT", "0")
+        # vLLM injects max_autotune / coordinate_descent_tuning=True for
+        # single-size compile ranges; triton_experimental pins them off.
+        for name in (
+            "VLLM_ENABLE_INDUCTOR_MAX_AUTOTUNE",
+            "VLLM_ENABLE_INDUCTOR_COORDINATE_DESCENT_TUNING",
+        ):
+            if os.environ.get(name) == "1":
+                logger.info(
+                    "Inductor compile-backend track: keeping user %s=1 "
+                    "(overrides the triton_experimental default of off).",
+                    name,
+                )
+            os.environ.setdefault(name, "0")
+
+        # Normalize -cc.inductor_compile_config on the track: unknown keys warn
+        # and are dropped (strict escape hatch: VLLM_ASCEND_STRICT_INDUCTOR_CONFIG=1),
+        # split_reductions fails fast, and track-pinned-off keys are overridden False.
+        _normalize_inductor_config(compilation_config.inductor_compile_config)
+        _warn_single_size_key_override(compilation_config)
+
+        # A non-empty -cc.debug_dump_path turns on TORCH_COMPILE_DEBUG so
+        # Inductor emits output_code artifacts. Cache-dir envs are not touched:
+        # upstream initialize_cache redirects TORCHINDUCTOR_CACHE_DIR at first
+        # compile. VLLM_DEBUG_DUMP_PATH is not set because it mounts depyf,
+        # which is incompatible with torch 2.13.
+        if compilation_config.debug_dump_path:
+            os.environ.setdefault("TORCH_COMPILE_DEBUG", "1")
+            logger.info(
+                "Inductor compile-backend track: compilation_config.debug_dump_path "
+                "is set; TORCH_COMPILE_DEBUG=%s. Inductor dump artifacts (output_code "
+                "etc.) land under the vLLM compile cache 'inductor_cache/' directory; "
+                "TORCHINDUCTOR_CACHE_DIR is hard-redirected by upstream and is not "
+                "modified here.",
+                os.environ.get("TORCH_COMPILE_DEBUG"),
+            )
 
     @classmethod
     def apply_fault_tolerance_comm_settings(cls, parallel_config) -> None:
@@ -922,6 +1103,11 @@ class NPUPlatform(Platform):
         _validate_direct_reload_config(vllm_config, ascend_config)
         _check_ascend_config(vllm_config, ascend_config)
 
+        # 5.5 Set up env carriers for the inductor compile-backend track.
+        # Must run before env-dependent mode adjustments and before workers spawn,
+        # so children inherit the values.
+        cls._setup_inductor_track_envs(vllm_config)
+
         # 6.Update compilation / cudagraph modes (ascend_config -> vllm_config).
         _update_compilation_modes(vllm_config, ascend_config)
 
@@ -941,6 +1127,12 @@ class NPUPlatform(Platform):
 
         # 10.Set pytorch NPU allocator env (vllm_config)
         _set_pytorch_npu_alloc_env(vllm_config)
+
+        if vllm_config.compilation_config.backend == "inductor":
+            logger.info(
+                "Inductor compile-backend track active: cudagraph_mode=%s (final).",
+                vllm_config.compilation_config.cudagraph_mode,
+            )
 
         # Resolve any model-owned transfer view before scheduler and worker configs diverge.
         if vllm_config.kv_transfer_config is not None:
@@ -1660,6 +1852,130 @@ def _validate_mooncake_connector_v1_role(vllm_config: VllmConfig) -> None:
             )
 
 
+def _inductor_track_active() -> bool:
+    """Whether the current engine selects the inductor compile-backend track.
+
+    Reads the upstream per-engine global ``get_current_vllm_config_or_none()``.
+    The pass_key / get_pass_manager_cls hooks have no config argument and are
+    evaluated while the engine config is active; outside any window the legacy
+    platform pass machinery is used.
+    """
+    from vllm.config.vllm import get_current_vllm_config_or_none
+
+    vllm_config = get_current_vllm_config_or_none()
+    if vllm_config is None:
+        return False
+    return vllm_config.compilation_config.backend == "inductor"
+
+
+def _legal_inductor_config_keys() -> set[str]:
+    """Keys accepted in ``-cc.inductor_compile_config`` on the inductor track.
+
+    The authoritative set is whatever the installed torch Inductor config
+    exposes (``get_config_copy()`` includes dotted sub-config keys).
+    ``npu_backend`` is always included because torch_npu registers it as a
+    legal per-compile key only once torch_npu._inductor has activated.
+    """
+    import torch._inductor.config as torch_inductor_config
+
+    return set(torch_inductor_config.get_config_copy()) | {"npu_backend"}
+
+
+# Keys that triton_experimental pins off process-globally. A per-compile value
+# from -cc.inductor_compile_config would shadow the global inside compile_fx's
+# config.patch and reach the compiler.
+_TRACK_PINNED_OFF_INDUCTOR_KEYS = (
+    "shape_padding",
+    "layout_optimization",
+    "coordinate_descent_tuning",
+)
+# Combo kernels have no triton_experimental adaptation and can fail hard;
+# the early hook already pins them off (see _apply_inductor_track_defaults).
+_TRACK_COMBO_INDUCTOR_KEYS = ("combo_kernels", "benchmark_combo_kernel")
+
+
+def _warn_single_size_key_override(compilation_config) -> None:
+    """Warn when vLLM's single-size compile path will overwrite user config."""
+    sizes = getattr(compilation_config, "compile_sizes", None)
+    if not sizes:
+        return
+    user_cfg = getattr(compilation_config, "inductor_compile_config", None) or {}
+    overridden = sorted({"max_autotune", "coordinate_descent_tuning"} & set(user_cfg))
+    if overridden:
+        logger.warning(
+            "Inductor compile-backend track: compile_sizes=%s is set, so vLLM's "
+            "single-size injection (set_inductor_config, per piece) will "
+            "unconditionally overwrite the user-set inductor_compile_config "
+            "keys [%s] at compile time; the injected values come from vLLM's "
+            "VLLM_ENABLE_INDUCTOR_* env vars.",
+            sizes,
+            ", ".join(overridden),
+        )
+
+
+def _normalize_inductor_config(config: dict | None) -> dict | None:
+    """Normalize ``-cc.inductor_compile_config`` for the inductor track (in place).
+
+    1. Unknown keys warn and are dropped (or raise when
+       VLLM_ASCEND_STRICT_INDUCTOR_CONFIG=1).
+    2. split_reductions fails fast: the reduction decomposition has no
+       triton_experimental adaptation and changes numerics.
+    3. Keys that triton_experimental pins off warn and are overridden to False.
+    """
+    import vllm_ascend.envs as envs_ascend
+
+    if not config:
+        return config
+    legal_keys = _legal_inductor_config_keys()
+
+    unknown_keys = sorted(key for key in config if key not in legal_keys)
+    if unknown_keys:
+        if envs_ascend.VLLM_ASCEND_STRICT_INDUCTOR_CONFIG:
+            raise ValueError(
+                "compilation_config.backend='inductor' rejects "
+                "unknown inductor_compile_config keys (strict mode, "
+                f"VLLM_ASCEND_STRICT_INDUCTOR_CONFIG=1): {', '.join(unknown_keys)}. "
+                "Remove them, or unset the env var to downgrade to warn + drop."
+            )
+        logger.warning(
+            "Inductor compile-backend track: dropping unknown inductor_compile_config "
+            "keys (upstream compile_fx would raise AttributeError on them at first "
+            "compile): %s. Set VLLM_ASCEND_STRICT_INDUCTOR_CONFIG=1 "
+            "to restore the strict upstream behavior.",
+            ", ".join(unknown_keys),
+        )
+        for key in unknown_keys:
+            del config[key]
+
+    if config.get("split_reductions"):
+        raise ValueError(
+            "compilation_config.backend='inductor' does not support "
+            "inductor_compile_config split_reductions=True: reduction splitting has no "
+            "triton_experimental adaptation and changes numerics. Remove the key to "
+            "use the track."
+        )
+
+    if "npu_backend" in config:
+        logger.warning(
+            "Inductor compile-backend track: inductor_compile_config npu_backend "
+            "does not take effect on vLLM's piecewise compilation path (compile_fx "
+            "is called directly, without the torch.compile wrapper that resolves "
+            "it). Use the TORCHINDUCTOR_NPU_BACKEND environment variable to "
+            "select the torch_npu inductor backend variant."
+        )
+
+    for key in _TRACK_PINNED_OFF_INDUCTOR_KEYS + _TRACK_COMBO_INDUCTOR_KEYS:
+        if config.get(key):
+            logger.warning(
+                "Inductor compile-backend track: overriding inductor_compile_config "
+                "%s=True to False: triton_experimental pins it off (no "
+                "adaptation); the track default wins.",
+                key,
+            )
+            config[key] = False
+    return config
+
+
 def _update_compilation_modes(vllm_config: VllmConfig, ascend_config: AscendConfig) -> None:
     """Update compilation / cudagraph modes.
 
@@ -1829,7 +2145,11 @@ def _setup_compile_backend(
     compilation_config.use_inductor = False
     graph_mode = compilation_config.cudagraph_mode
     if graph_mode == CUDAGraphMode.NONE:
-        compilation_config.mode = CompilationMode.NONE
+        # The inductor compile-backend track decouples compilation from graph
+        # capture: keep VLLM_COMPILE so compilation still happens when
+        # cudagraph_mode is NONE.
+        if compilation_config.backend != "inductor":
+            compilation_config.mode = CompilationMode.NONE
         additional_config["ascend_compilation_config"]["enable_npugraph_ex"] = False
         additional_config["ascend_compilation_config"]["enable_static_kernel"] = False
         additional_config["ascend_compilation_config"]["enable_super_kernel"] = False
