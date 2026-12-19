@@ -315,7 +315,6 @@ presets:
           - '$DECODE_NODE_1'
           - '--master-port'
           - '29460'
-          - '--enable-prefix-caching'
         env:
           VLLM_HOST_IP: '$DECODE_NODE_1'
           HCCL_IF_IP: '$DECODE_NODE_1'
@@ -508,7 +507,6 @@ presets:
           - '29613'
           - '--gpu-memory-utilization'
           - '0.85'
-          - '--enable-prefix-caching'
         env:
           ASCEND_LOCAL_COMM_RES: '{"version":"1.3"}'
           HCCL_IF_IP: '$DECODE_NODE_1'
