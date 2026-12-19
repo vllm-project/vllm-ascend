@@ -100,6 +100,50 @@ def _uniform_group(layer_specs: dict, layer_names: list[str] | None = None) -> K
 # --- single page-size bucket -------------------------------------------------
 
 
+@pytest.mark.parametrize(
+    "device, enabled, size, expected",
+    [("A5", True, 32, 4), ("A3", True, 32, 32), ("A5", False, 32, 32), ("A5", True, 64, 64)],
+)
+def test_c128_prefix_page_geometry(monkeypatch, device, enabled, size, expected):
+    from vllm_ascend.attention.dsa_v1 import AscendDSAC128Backend
+    from vllm_ascend.device.hardware import AscendDeviceType
+    from vllm_ascend.device.hardware_profile import get_hardware_profile
+    from vllm_ascend.models.layer.attention import layer
+
+    profile = get_hardware_profile(AscendDeviceType[device])
+    monkeypatch.setattr(layer, "get_current_hardware_profile", lambda: profile)
+    monkeypatch.setattr(layer, "is_a5_bf16_kv_enabled", lambda _: device == "A5")
+    config = _vllm_config_no_override()
+    config.cache_config = SimpleNamespace(block_size=size, enable_prefix_caching=enabled, cache_dtype="auto")
+    config.model_config = SimpleNamespace(dtype=torch.bfloat16)
+    attn = SimpleNamespace(compress_ratio=4, kv_cache_dtype="auto", head_size=512, n_local_heads=8)
+    c4 = layer.DSAAttention.get_kv_cache_spec(attn, config)
+    attn.compress_ratio = 128
+    c128 = layer.DSAAttention.get_kv_cache_spec(attn, config)
+    assert c4.num_states == size
+    assert c128.num_states == expected
+    assert c128.block_size == expected * 128
+    assert c128.block_size in AscendDSAC128Backend.get_supported_kernel_block_sizes(c128)
+
+
+def test_c128_small_page_has_dense_storage():
+    c4 = _mla_spec(block_size=128, head_size=512, tokens_per_state=4)
+    c128 = _mla_spec(block_size=512, head_size=512, tokens_per_state=128)
+    groups = [_uniform_group({"c4": c4}), _uniform_group({"c128": c128})]
+    layout = get_deepseek_v4_cache_layout(groups)
+    assert layout.page_sizes == (4096, 32768)
+    assert layout.pool_bytes_per_block == 36864
+    runtime = _vllm_config_no_override()
+    runtime.model_config = SimpleNamespace(hf_config=SimpleNamespace(model_type="deepseek_v4"))
+    builder = AscendKVCacheConfigBuilder()
+    assert builder._get_pool_bytes_per_block(runtime, _builder_groups(groups)) == layout.pool_bytes_per_block
+    config = builder.get_kv_cache_config_from_groups(runtime, _builder_groups(groups), 5)
+    tensors = {t.layers[0]: t for t in config.kv_cache_tensors}
+    assert tensors["c128"].block_stride == 4096
+    assert tensors["c4"].offset == 5 * 4096
+    assert tensors["c4"].size == 5 * layout.pool_bytes_per_block
+
+
 def test_single_page_size_bucket_no_mtp():
     # block_size=16, tokens_per_state=1 -> num_states=16; head_size=8 ->
     # page_size_bytes = 16 * 8 * 2 = 256 (head_size_v defaults to 0).

@@ -231,7 +231,17 @@ class DSAAttention(nn.Module, AttentionLayerBase):
         cached_head_size = self.head_size + 96 if has_compressed_cache and not use_bf16_kv else self.head_size
         if is_turboquant(vllm_config) and self.compress_ratio == 4:
             cached_head_size = SLOT_BYTES
-        num_states = dsv4_block_sizes(vllm_config)[vllm_config.cache_config.block_size][0][0]
+        cache_config = vllm_config.cache_config
+        num_states = dsv4_block_sizes(vllm_config)[cache_config.block_size][0][0]
+        # A5 permits sub-16 compressed pages. Keep C4 and the compressor
+        # state caches unchanged while aligning C128 hits to 512 raw tokens.
+        if (
+            has_compressed_cache
+            and self.compress_ratio == 128
+            and num_states == 32
+            and cache_config.enable_prefix_caching
+        ):
+            num_states = 4
         return AscendMLAAttentionSpec(
             # The scheduler operates in raw-token units. Ascend kernels keep
             # using the compressed page exposed by num_states.
