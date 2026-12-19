@@ -45,7 +45,28 @@ guide_sections:
   ascend: |
     ## Ascend deployment and evaluation
 
-    Run the original BF16 checkpoint with one Ascend chip on a single node.
+    Run the original BF16 checkpoint with one Ascend chip on a single node, or spread
+    it across several nodes with multi-node TP (see below).
     Use the listed vLLM Ascend nightly image for your hardware. The A3 configuration was smoke-tested with vLLM 0.33.0 and vLLM Ascend build `405617bae227` from the A3 nightly image, using the CANNLab CANN 9.3.0 runtime.
     The recorded A3 test covers single-node BF16 TP1 serving (health, model listing, and chat responses). A2 and optional tool-calling, reasoning, long-context, KV-offload, and frontend configurations were not separately hardware-tested. Tool calling and reasoning are therefore opt-in. The verified hardware badge does not extend this evidence to every selectable feature or topology.
     See the [Qwen3 Dense tutorial](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/Qwen3-Dense.html) for the functional check, AIME 2025 accuracy example, and serving benchmarks.
+
+    ### Multi-node deployment
+
+    Multi-node TP splits the model across the NPUs of every selected node. Use the same `--nnodes` and `--master-addr` on every node, with `--master-addr` set to node 0's reachable IP address. Assign each node a unique `--node-rank` starting at `0`. Node 0 serves requests, and every other node adds `--headless`.
+
+    On each node, replace the placeholders with the local interface name and IP address used for inter-node communication.
+
+    ```bash
+    IFACE_NAME="<LOCAL_INTERFACE_NAME>"
+    export HCCL_IF_IP="<LOCAL_COMMUNICATION_IP>"
+    export HCCL_SOCKET_IFNAME="$IFACE_NAME"
+    export GLOO_SOCKET_IFNAME="$IFACE_NAME"
+    export TP_SOCKET_IFNAME="$IFACE_NAME"
+    ```
+
+    Multi-node TP has no recorded Ascend evidence for this checkpoint; the note above applies.
+
+    ### LMCache KV offload
+
+    Pick LMCache in the KV Offload row to attach `LMCacheMPConnector`. Install `lmcache` in the same Python environment as vLLM Ascend, start `lmcache server` from a separate shell, then run the generated `vllm serve` command; the builder renders the server command on the LMCache Server tab. LMCache is single-node only and was not validated for this checkpoint on Ascend. See the [LMCache deployment guide](https://docs.vllm.ai/projects/ascend/en/latest/user_guide/feature_guide/lmcache_deployment.html).
