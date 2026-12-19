@@ -101,6 +101,32 @@ def test_nonempty_components_and_exclusions_are_preserved(zeroer_factory):
         assert call.kwargs["static_forward_context"]["live"].kv_cache is tensor
 
 
+@pytest.mark.parametrize("container", [lambda tensor: tensor, lambda tensor: (tensor,), lambda tensor: [tensor]])
+def test_owner_zeroing_view_preserves_shared_bank_gaps(monkeypatch, container):
+    class PagedZeroer:
+        def __init__(self, device, *, static_forward_context, num_blocks, **kwargs):
+            self.caches = [binding.kv_cache for binding in static_forward_context.values()]
+            assert all(cache.shape[0] == num_blocks for cache in self.caches)
+
+        def zero_block_ids(self, block_ids):
+            for cache in self.caches:
+                cache[block_ids] = 0
+
+    monkeypatch.setattr(v2_utils, "KVBlockZeroer", PagedZeroer)
+    backing = torch.full((4 * 8 * 4,), 7, dtype=torch.int32)
+    logical = backing.as_strided((4, 3, 1, 4), (8 * 4, 4, 4, 1))
+    # The read span includes intervening layers and a partial final bank;
+    # it cannot describe logical blocks for the existing zeroer contract.
+    read_alias = backing[: (3 * 8 + 3) * 4].reshape(-1, 1, 1, 4)
+    owner = SimpleNamespace(kv_cache=container(read_alias), get_kv_cache_zeroing_views=lambda: container(logical))
+    zeroer = v2_utils.AscendV2KVBlockZeroer(torch.device("cpu"), [_group(["indexer"])], [1], {"indexer": owner}, 4)
+    zeroer.zero_block_ids([1])
+    assert torch.all(logical[1] == 0)
+    assert torch.all(backing[: 8 * 4] == 7)
+    assert torch.all(backing[(8 + 3) * 4 :] == 7)
+    assert (owner.kv_cache[0] if isinstance(owner.kv_cache, (tuple, list)) else owner.kv_cache) is read_alias
+
+
 @pytest.mark.parametrize("container", [tuple, list])
 @pytest.mark.parametrize("keep_device_kv", [False, True])
 def test_topk_exclusion_preserves_paged_components(monkeypatch, container, keep_device_kv):
