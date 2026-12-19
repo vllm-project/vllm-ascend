@@ -309,6 +309,17 @@ def _uses_memfabric(transfer: KVTransferConfig | None) -> bool:
     )
 
 
+def uses_hisparse_memfabric_store(transfer: KVTransferConfig | None) -> bool:
+    if transfer is None or transfer.kv_connector != "MultiConnector":
+        return False
+    children = (transfer.kv_connector_extra_config or {}).get("connectors", [])
+    return any(child.get("kv_connector") == "HiSparseConnector" for child in children) and any(
+        child.get("kv_connector") == "AscendStoreConnector"
+        and (child.get("kv_connector_extra_config") or {}).get("backend") == "mooncake_memfabric"
+        for child in children
+    )
+
+
 def uses_memfabric_pd(transfer: KVTransferConfig | None) -> bool:
     if transfer is None or transfer.kv_connector != "MultiConnector":
         return False
@@ -324,7 +335,9 @@ def uses_memfabric_pd(transfer: KVTransferConfig | None) -> bool:
 @contextmanager
 def plan_shared_host_pool(transfer: KVTransferConfig | None) -> Iterator[None]:
     """Select a shared Host pool only for an explicitly configured MemFabric P/D path."""
-    token = share_host_pool_for_planning.set(uses_memfabric_pd(transfer))
+    # Pull still owns the transport. The Store needs a private Source on each rank.
+    shared = uses_memfabric_pd(transfer) and not uses_hisparse_memfabric_store(transfer)
+    token = share_host_pool_for_planning.set(shared)
     try:
         yield
     finally:
