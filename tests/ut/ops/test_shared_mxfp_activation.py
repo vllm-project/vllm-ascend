@@ -29,6 +29,7 @@ class TestSharedMXFPActivation(unittest.TestCase):
         names = {
             "_apply_output_gate",
             "_can_fuse_w8a8_mxfp_activation",
+            "_has_shared_expert_lora",
             "_prepare_w8a8_mxfp_down_input",
             "_prepare_gate_up_input",
             "_supports_a8_int_fused_activation",
@@ -77,6 +78,7 @@ class TestSharedMXFPActivation(unittest.TestCase):
             "npu_stream_switch": lambda *args, **kwargs: nullcontext(),
             "shared_experts_calculation_stream": lambda: None,
             "PreparedLinearInput": self.prepared_cls,
+            "BaseLayerWithLoRA": type("BaseLayerWithLoRA", (), {}),
             "has_lora": bool,
             "AscendSiluAndMul": self.activation_cls,
             "F": SimpleNamespace(sigmoid=lambda x: x),

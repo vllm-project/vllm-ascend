@@ -8,11 +8,14 @@ from vllm.lora.layers import (
     ColumnParallelLinearWithLoRA,
     MergedColumnParallelLinearWithLoRA,
     MergedQKVParallelLinearWithLoRA,
+    ReplicatedLinearWithLoRA,
     RowParallelLinearWithLoRA,
 )
 from vllm.lora.layers.base_linear import BaseLinearLayerWithLoRA
+from vllm.lora.layers.fused_moe import FusedMoE3DWithLoRA, FusedMoEWithLoRA
 from vllm.lora.layers.utils import _not_fully_sharded_can_replace
 from vllm.model_executor.custom_op import maybe_get_oot_by_class
+from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     MergedColumnParallelLinear,
@@ -201,14 +204,63 @@ class AscendColumnParallelLinearWithLoRA(_SingleLinearLoRAWrapper, ColumnParalle
     base_layer_cls = ColumnParallelLinear
 
 
+class AscendGateLinearWithLoRA(ReplicatedLinearWithLoRA):
+    """LoRA wrapper for AscendGateLinear, which is a sibling of AscendReplicatedLinear."""
+
+    def _apply_lora_to_output(self, x: torch.Tensor, output: torch.Tensor) -> torch.Tensor:
+        if output.dtype in (torch.float16, torch.bfloat16):
+            return super()._apply_lora_to_output(x, output)
+        if self.punica_wrapper.no_lora:
+            return output
+
+        original_shape = output.shape if output.ndim == 3 else None
+        if x.ndim == 3 and original_shape is not None:
+            x, output = x.flatten(0, 1), output.flatten(0, 1)
+
+        # Ascend bgmv_expand/sgmv_expand and Triton lora_linear only write
+        # half/bf16 outputs, while AscendGateLinear defaults out_dtype to fp32.
+        # Compute the LoRA delta in lora_dtype and accumulate into the fp32
+        # router logits without quantizing the base logits.
+        lora_dtype = self.lora_b_stacked[0].dtype
+        lora_x = x if x.dtype == lora_dtype else x.to(lora_dtype)
+        delta = torch.zeros(output.shape, dtype=lora_dtype, device=output.device)
+        lora_delta: torch.Tensor | None = self.punica_wrapper.add_lora_linear(
+            delta,
+            lora_x,
+            self.lora_a_stacked,
+            self.lora_b_stacked,
+            1.0,
+            self.output_slices,
+        )
+        if not current_platform.can_update_inplace() and lora_delta is not None:
+            delta = lora_delta
+        output.add_(delta.to(output.dtype))
+        return output.reshape(original_shape) if original_shape is not None else output
+
+    @classmethod
+    def can_replace_layer(
+        cls,
+        source_layer: nn.Module,
+        lora_config: LoRAConfig,
+        packed_modules_list: list,
+        model_config: PretrainedConfig | None = None,
+    ) -> bool:
+        return isinstance(source_layer, maybe_get_oot_by_class(GateLinear))
+
+
 def refresh_all_lora_classes():
     register_lora_wrappers(
         AscendRowParallelLinearWithLoRA,
         AscendColumnParallelLinearWithLoRA,
+        AscendGateLinearWithLoRA,
         AscendMergedColumnParallelLinearWithLoRA,
         AscendMergedQKVParallelLinearWithLoRA,
         AscendFusedMoEWithLoRA,
         AscendFusedMoE3DWithLoRA,
+    )
+    # Exclude GPU FusedMoE wrappers so MoE layers never fall back to GPU classes.
+    vllm.lora.utils._all_lora_classes = tuple(
+        cls for cls in vllm.lora.utils._all_lora_classes if cls not in (FusedMoEWithLoRA, FusedMoE3DWithLoRA)
     )
 
 
