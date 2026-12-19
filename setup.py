@@ -282,6 +282,8 @@ class cmake_build_ext(build_ext):
         install_path = os.path.join(ROOT_DIR, self.build_lib)
         if isinstance(self.distribution.get_command_obj("develop"), develop):
             install_path = os.path.join(ROOT_DIR, "vllm_ascend")
+        package_dir = os.path.abspath(os.path.join(self.build_lib, "vllm_ascend"))
+        cmake_args += [f"-DVLLM_ASCEND_PACKAGE_DIR={package_dir}"]
         # add CMAKE_INSTALL_PATH
         cmake_args += [f"-DCMAKE_INSTALL_PREFIX={install_path}"]
 
@@ -377,7 +379,10 @@ class cmake_build_ext(build_ext):
         if isinstance(self.distribution.get_command_obj("develop"), develop):
             import shutil
 
-            for root, _, files in os.walk(self.build_temp):
+            for root, dirs, files in os.walk(self.build_temp):
+                # The private _C extension belongs under third_party only.
+                if os.path.normpath(root) == os.path.normpath(self.build_temp) and "deepgemm_C" in dirs:
+                    dirs.remove("deepgemm_C")
                 for file in files:
                     if file.endswith(".so"):
                         src_path = os.path.join(root, file)
@@ -395,6 +400,17 @@ class cmake_build_ext(build_ext):
                 shutil.rmtree(dst_cann_ops_custom)
             shutil.copytree(src_cann_ops_custom, dst_cann_ops_custom)
             print(f"Copy: {src_cann_ops_custom} -> {dst_cann_ops_custom}")
+
+    def copy_extensions_to_source(self):
+        super().copy_extensions_to_source()
+        if (
+            envs.COMPILE_CUSTOM_KERNELS
+            and hardware.device_type_from_soc_version(envs.SOC_VERSION) == hardware.AscendDeviceType.A5
+        ):
+            import shutil
+
+            package = os.path.join("vllm_ascend", "third_party", "deep_gemm")
+            shutil.copytree(os.path.join(self.build_lib, package), os.path.join(ROOT_DIR, package), dirs_exist_ok=True)
 
     def run(self):
         if envs.COMPILE_CUSTOM_KERNELS:
@@ -494,7 +510,7 @@ setup(
         "Topic :: Scientific/Engineering :: Artificial Intelligence",
         "Topic :: Scientific/Engineering :: Information Analysis",
     ],
-    packages=find_packages(exclude=("docs", "examples", "tests*", "csrc")),
+    packages=find_packages(exclude=("docs", "examples", "tests*", "csrc", "vllm_ascend.third_party.deep_gemm*")),
     package_data={
         "vllm_ascend.observability.ms_metrics": ["config/*.yaml"],
     },

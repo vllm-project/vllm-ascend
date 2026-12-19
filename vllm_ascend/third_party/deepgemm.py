@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 """Discover the optional DeepGEMM-Ascend runtime."""
 
+import inspect
 import os
 import sys
 from functools import cache
@@ -101,4 +102,38 @@ def load_deepgemm_for_flashmla() -> ModuleType:
             raise RuntimeError("Install the TileLang runtime required by the external DeepGEMM-Ascend wheel.") from exc
         raise
     logger.info("Loaded external NPU DeepGEMM %s from %s", module.__version__, module.__file__)
+    return module
+
+
+@cache
+def load_deepgemm_for_megamoe() -> ModuleType:
+    """Use the A5 build's isolated bindings regardless of external wheel versions."""
+    import torch_npu  # noqa: F401 -- load NPU shared libraries before the extension
+    from vllm import envs as vllm_envs
+
+    name = "vllm_ascend.third_party.deep_gemm"
+    if find_spec(name) is None:
+        raise RuntimeError(
+            "W8A8 MegaMoE requires an Ascend 950 vllm-ascend build with bundled DeepGEMM. "
+            "Install the A5 wheel or unset kernel_config.moe_backend (default 'auto')."
+        )
+    cache_paths = os.environ.get("DG_JIT_CACHE_DIR") or os.environ.get("DJ_JIT_CACHE_DIR")
+    if not cache_paths:
+        cache_dir = Path(vllm_envs.VLLM_CACHE_ROOT) / "deep_gemm" / "ascend"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        cache_paths = str(cache_dir)
+    os.environ["DG_JIT_CACHE_DIR"] = cache_paths
+    module = import_module(name)
+    fn = getattr(module, "fp8_fp4_mega_moe", None)
+    c_fn = getattr(getattr(module, "_C", None), "fp8_fp4_mega_moe", None)
+    if (
+        not callable(fn)
+        or "cann_compatible" not in inspect.signature(fn).parameters
+        or "cann_compatible" not in (getattr(c_fn, "__doc__", None) or "")
+    ):
+        raise RuntimeError(
+            "Bundled W8A8 MegaMoE requires cann_compatible in both Python and native bindings. "
+            "Reinstall a matching Ascend 950 vllm-ascend build."
+        )
+    logger.info("Loaded bundled DeepGEMM %s for W8A8 MegaMoE from %s", module.__version__, module.__file__)
     return module

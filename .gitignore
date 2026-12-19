@@ -238,3 +238,4 @@ csrc/third_party/
 
 # local build cache
 .vllm_ascend/
+/vllm_ascend/third_party/deep_gemm/

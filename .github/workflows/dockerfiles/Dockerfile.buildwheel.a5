@@ -26,7 +26,7 @@ ENV SOC_VERSION=$SOC_VERSION
 ENV MAX_JOBS=$MAX_JOBS
 ENV CMAKE_BUILD_PARALLEL_LEVEL=$MAX_JOBS
 RUN yum update -y && \
-    yum install -y python3-pip git vim wget net-tools gcc gcc-c++ make cmake numactl-devel && \
+    yum install -y python3-pip git vim wget net-tools gcc gcc-c++ elfutils-devel make cmake numactl-devel && \
     rm -rf /var/cache/yum
 
 WORKDIR /workspace
@@ -51,6 +51,7 @@ RUN source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
     grep -q -- '--force --install-path' csrc/build_aclnn.sh && \
     git update-index --assume-unchanged csrc/build_aclnn.sh && \
     python3 setup.py bdist_wheel && \
+    python3 -I -S cmake/deepgemm/verify_install.py --wheel dist/*.whl && \
     ls -l dist && \
     test -n "$(find vllm_ascend/_cann_ops_custom -name 'libcust_opmaster_rt2.0.so' -print -quit)"
 
