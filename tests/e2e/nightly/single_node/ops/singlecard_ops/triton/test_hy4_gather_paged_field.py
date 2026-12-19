@@ -231,3 +231,26 @@ def test_prefill_pool_copy_preserves_overlaid_storage(block_size, dtype, strided
         # A 128-page write must not widen the fixed-64-page gather predicate.
         actual = read_prefill_pool(cache, device_table, groups, block_size, 4).cpu()
         assert torch.equal(actual.view(torch.uint8), reference.contiguous().view(torch.uint8))
+
+
+@pytest.mark.parametrize("batch", [4, 8, 16])
+def test_batched_pool_last_live_writer(batch):
+    from vllm_ascend.ops.triton.hy_v4_flash.attention_geometry import INDEX_DIM
+    from vllm_ascend.ops.triton.hy_v4_flash.indexpool_cache import copy_pool_keys, copy_pool_keys_batched
+
+    block, ratio = 128, 4
+    tables = torch.tensor([[1, 2]] * batch, dtype=torch.int32, device="npu")
+    first = torch.full((batch,), 31, dtype=torch.int64, device="npu")
+    end = first + torch.tensor([1, 2, 1, 0] * (batch // 4), device="npu")
+    keys = torch.randn(batch, 2, INDEX_DIM, device="npu", dtype=torch.bfloat16)
+    cache = torch.zeros(3 * block, 512 + INDEX_DIM // ratio, device="npu", dtype=torch.bfloat16)
+    pages = torch.zeros(3 * block // ratio, INDEX_DIM, device="npu", dtype=torch.uint8).view(torch.float8_e4m3fn)
+    scales = torch.zeros(len(pages), device="npu")
+    actual = cache.clone(), pages.clone(), scales.clone()
+    for i in range(batch):
+        copy_pool_keys(
+            cache, tables[i], keys[i], first[i], block, ratio, write=True, end_group=end[i], c8_pages=(pages, scales)
+        )
+    copy_pool_keys_batched(actual[0], tables, keys, first, end, block, ratio, *actual[1:])
+    for result, expected in zip(actual, (cache, pages, scales), strict=True):
+        assert torch.equal(result.view(torch.uint8).cpu(), expected.view(torch.uint8).cpu())
