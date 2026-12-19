@@ -1,0 +1,14 @@
+pr: 26665
+entries:
+  - category: bugfix
+    text: >-
+      Fixed Ascend NPU serving failing at startup on every worker when real
+      UVA is enabled with PYTORCH_NPU_ALLOC_CONF=pinned_mem_register:True.
+      Sampler state now stays in device memory, so the engine no longer dies
+      with an invalid GM address error before the first request.
+  - category: config
+    text: >-
+      Added VLLM_ASCEND_UVA_MIN_BYTES to set the smallest buffer (bytes,
+      default 256 MiB) routed through real UVA. Smaller buffers stay
+      device-resident because Ascend kernels cannot access mapped host memory
+      with scalar loads or atomics.
