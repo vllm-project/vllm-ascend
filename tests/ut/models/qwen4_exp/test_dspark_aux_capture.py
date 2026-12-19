@@ -123,6 +123,13 @@ def _dflash2_spec_cfg(*, aux_hidden_state: str | None = None, architectures: tup
         (
             SimpleNamespace(
                 method="dspark",
+                draft_model_config=SimpleNamespace(hf_config=SimpleNamespace(aux_hidden_state="hc_mix")),
+            ),
+            True,
+        ),
+        (
+            SimpleNamespace(
+                method="dspark",
                 draft_model_config=SimpleNamespace(hf_config=SimpleNamespace(aux_hidden_state="hc_mean")),
             ),
             False,
@@ -136,6 +143,7 @@ def _dflash2_spec_cfg(*, aux_hidden_state: str | None = None, architectures: tup
         ),
         (_dflash2_spec_cfg(), True),
         (_dflash2_spec_cfg(aux_hidden_state="block_input"), True),
+        (_dflash2_spec_cfg(aux_hidden_state="hc_mix"), True),
         (_dflash2_spec_cfg(aux_hidden_state="hc_mean"), False),
         (_dflash2_spec_cfg(architectures=("DFlashDraftModel",)), False),
         (SimpleNamespace(method="dspark", draft_model_config=None), False),
@@ -144,10 +152,12 @@ def _dflash2_spec_cfg(*, aux_hidden_state: str | None = None, architectures: tup
     ],
     ids=[
         "dspark_block_input",
+        "dspark_hc_mix",
         "dspark_hc_mean",
         "dflash_block_input",
         "dflash2_default_block_input",
         "dflash2_explicit_block_input",
+        "dflash2_hc_mix",
         "dflash2_hc_mean",
         "dflash2_other_architecture",
         "missing_draft_cfg",
@@ -254,6 +264,16 @@ def test_dflash2_hc_mean_keeps_existing_aux_path(monkeypatch) -> None:
     assert backbone._dspark_block_input is False
     assert backbone._dspark_handles == []
     assert backbone.forward(torch.zeros(1, 2), torch.zeros(1)) is sentinel
+
+
+def test_block_input_hook_captures_positional_hidden_states() -> None:
+    qwen4_model = _import_qwen4_model()
+    backbone = _make_backbone(qwen4_model, spec_cfg=_dflash2_spec_cfg())
+    x = torch.ones(2, 3)
+    positions = torch.tensor([0, 1])
+    backbone._dspark_inputs = []
+    backbone._capture_block_input(None, (positions, x), {})
+    assert backbone._dspark_inputs == [x]
 
 
 @pytest.mark.skipif(vllm_version_is("0.35.0"), reason="mono_forward exists only on vLLM main")

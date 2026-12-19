@@ -158,7 +158,7 @@ def _uses_dspark_block_input(vllm_config: VllmConfig) -> bool:
     aux_hidden_state = getattr(draft_hf_config, "aux_hidden_state", None)
     method = getattr(spec, "method", None)
     if method == "dspark":
-        return aux_hidden_state == "block_input"
+        return aux_hidden_state in ("block_input", "hc_mix")
     if method != "dflash":
         return False
     architectures = (
@@ -168,7 +168,7 @@ def _uses_dspark_block_input(vllm_config: VllmConfig) -> bool:
         return False
     # Qwen4Exp DFlash2 checkpoints (e.g. specforge sglang exports) omit the
     # field but consume the post-HC block input, so default to it.
-    return aux_hidden_state in (None, "", "block_input")
+    return aux_hidden_state in (None, "", "block_input", "hc_mix")
 
 
 class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
@@ -246,13 +246,18 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
             if index == self.config.num_hidden_layers:
                 continue
             layer = self.layers[index]
-            attention = layer.linear_attn if layer.layer_type == "linear_attention" else layer.self_attn
+            attention = layer.linear_attn if hasattr(layer, "linear_attn") else layer.self_attn
             handle = attention.register_forward_pre_hook(self._capture_block_input, with_kwargs=True)
             self._dspark_handles.append(handle)
 
-    def _capture_block_input(self, _module: object, _args: tuple[object, ...], kwargs: dict[str, object]) -> None:
+    def _capture_block_input(self, _module: object, args: tuple[object, ...], kwargs: dict[str, object]) -> None:
         if self._dspark_inputs is not None:
-            hidden_states = kwargs["hidden_states"]
+            hidden_states = kwargs.get("hidden_states")
+            if hidden_states is None:
+                hidden_states = next(
+                    (arg for arg in args if isinstance(arg, torch.Tensor) and arg.ndim >= 2),
+                    None,
+                )
             assert isinstance(hidden_states, torch.Tensor)
             self._dspark_inputs.append(hidden_states)
 
