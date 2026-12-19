@@ -1,4 +1,5 @@
 import math
+import os
 from types import SimpleNamespace
 from unittest import mock
 
@@ -10,6 +11,7 @@ from vllm_ascend.attention.indexer import QLIMetadataBuffers, QLIMetadataConfig
 from vllm_ascend.device.device_op import A5DeviceAdaptor, Ascend310PDeviceAdaptor, BaseDeviceAdaptor
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
+from vllm_ascend.ops.rms_norm import reset_configured_for_tests
 from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg
 
 
@@ -42,20 +44,71 @@ def test_partial_rotary_preserves_storage_and_adapts_native_signature(device, sh
 
 @pytest.mark.parametrize("device", [AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5])
 @pytest.mark.parametrize("custom_ops", [False, True])
-def test_rms_norm_cast_only_uses_supported_fused_operator(device, custom_ops):
-    x, weight = torch.randn(2, 8), torch.ones(8)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("compute_fp32", [False, True])
+def test_rms_norm_cast_only_uses_supported_fused_operator(device, custom_ops, dtype, compute_fp32):
+    """The adaptor gate is the historical one; the switch only picks the arithmetic.
+
+    Supported scenarios, and no others:
+
+    * float32 input -> FP32 kernel (six attributes, CR rsqrt);
+    * half input, switch off -> the historical three-argument call;
+    * half input, switch on -> the same tensors plus ``compute_fp32=1``.
+
+    When the device lacks RMS_NORM_CAST or custom ops are disabled (which is what
+    ``VLLM_BATCH_INVARIANT=1`` causes at start-up), the adaptor returns None for
+    every dtype and the caller keeps its ordinary RMSNorm path.
+    """
+    x, weight = torch.randn(2, 8, dtype=dtype), torch.ones(8, dtype=dtype)
     outputs = (x, x.float())
+    supported = device in (AscendDeviceType.A2, AscendDeviceType.A3)
     with (
+        mock.patch.dict(os.environ, {"VLLM_ASCEND_RMS_NORM_COMPUTE_FP32": "1" if compute_fp32 else "0"}),
         mock.patch(
             "vllm_ascend.device.device_op.get_current_hardware_profile", return_value=get_hardware_profile(device)
         ),
         mock.patch("vllm_ascend.utils.enable_custom_op", return_value=custom_ops),
         mock.patch.object(torch.ops._C_ascend, "npu_rms_norm_cast", create=True, return_value=outputs) as op,
     ):
+        reset_configured_for_tests()
         result = BaseDeviceAdaptor.rms_norm_cast(x, weight, 1e-6)
-    if device in (AscendDeviceType.A2, AscendDeviceType.A3) and custom_ops:
+    if not (supported and custom_ops):
+        assert result is None
+        op.assert_not_called()
+        return
+
+    called = op.call_args.args
+    assert called[0] is x and called[1] is weight, "the operator always receives the caller's tensors"
+    assert called[2] == 1e-6
+    if dtype == torch.float32:
+        # compute_fp32 is meaningless for float32 input and must not be passed.
+        assert called[3:] == (1, 0, 1)
+    elif compute_fp32:
+        assert called[3:] == (1, 0, 1, 1)
+    else:
+        # patched_fp16: the historical call takes no attributes at all.
+        assert called[3:] == ()
+    assert result is outputs
+
+
+@pytest.mark.parametrize("custom_ops", [False, True])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_rms_norm_cast_gate_matches_historical_behaviour(custom_ops, dtype):
+    """The pre-patch gate for A3: device support AND enable_custom_op()."""
+    x, weight = torch.randn(2, 8, dtype=dtype), torch.ones(8, dtype=dtype)
+    outputs = (x, x.float())
+    with (
+        mock.patch(
+            "vllm_ascend.device.device_op.get_current_hardware_profile",
+            return_value=get_hardware_profile(AscendDeviceType.A3),
+        ),
+        mock.patch("vllm_ascend.utils.enable_custom_op", return_value=custom_ops),
+        mock.patch.object(torch.ops._C_ascend, "npu_rms_norm_cast", create=True, return_value=outputs) as op,
+    ):
+        result = BaseDeviceAdaptor.rms_norm_cast(x, weight, 1e-6)
+    if custom_ops:
         assert result is outputs
-        op.assert_called_once_with(x, weight, 1e-6)
+        op.assert_called_once()
     else:
         assert result is None
         op.assert_not_called()

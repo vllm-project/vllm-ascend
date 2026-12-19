@@ -205,13 +205,27 @@ class BaseDeviceAdaptor:
 
     @staticmethod
     def rms_norm_cast(x, weight, epsilon):
-        """Return fused rounded/FP32 outputs, or None for the normal RMSNorm path."""
+        """Return fused ``(y, y_fp32)`` outputs, or None for the normal RMSNorm path.
+
+        This gate is the historical one and is unchanged by the patch: the device
+        must advertise RMS_NORM_CAST and the regular vllm-ascend custom-op
+        registration must be enabled. ``enable_custom_op()`` caches
+        ``_CUSTOM_OP_ENABLED = False`` when ``VLLM_BATCH_INVARIANT=1`` is set at
+        process start, so this returns ``None`` and the caller keeps its ordinary
+        RMSNorm path. The gate covers the vllm-ascend registration entry point; it
+        does not unload every NPU operator, so ``torch_npu.npu_rms_norm`` stays
+        usable on that path.
+
+        Which compute dtype the operator uses is not decided here: it follows
+        ``x.dtype``, plus ``VLLM_ASCEND_RMS_NORM_COMPUTE_FP32`` for the
+        ``fp16_in_fp32_out`` scenario (input fp16, compute fp32, output fp16). See
+        ``vllm_ascend.ops.rms_norm``.
+        """
+        from vllm_ascend.ops.rms_norm import rms_norm_cast_pair
         from vllm_ascend.utils import enable_custom_op
 
         if get_current_hardware_profile().supports(HardwareCapability.RMS_NORM_CAST) and enable_custom_op():
-            op = getattr(torch.ops._C_ascend, "npu_rms_norm_cast", None)
-            if op is not None:
-                return op(x, weight, epsilon)
+            return rms_norm_cast_pair(x, weight, epsilon)
         return None
 
     @staticmethod
