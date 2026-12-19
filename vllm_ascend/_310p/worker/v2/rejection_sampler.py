@@ -14,7 +14,6 @@ from vllm.v1.worker.gpu.sample.output import SamplerOutput
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler import RejectionSampler
 
 from vllm_ascend._310p.worker.v2.input_batch import Ascend310PInputBatch
-from vllm_ascend._310p.worker.v2.sample.logprob import gather_logprobs
 from vllm_ascend._310p.worker.v2.sample.rejection_greedy import (
     rejection_greedy_sample_pytorch,
     rejection_greedy_sample_spec_len_1_pytorch,
@@ -102,10 +101,11 @@ class RejectionSampler310V2(RejectionSampler):
         Triton-free stand-in for upstream ``RejectionSampler._get_logprobs_tensors``.
         Emitted token ``j`` of request ``r`` uses logits row ``cu[r] + j``.
         """
-        max_num_logprobs = self.sampler._batch_max_num_logprobs(idx_mapping_np)
+        num_reqs = int(num_sampled.shape[0])
+        idx_np = idx_mapping_np[:num_reqs]
+        max_num_logprobs = self.sampler._batch_max_num_logprobs(idx_np)
         if max_num_logprobs is None:
             return None
-        num_reqs = int(num_sampled.shape[0])
         num_sampled_np = num_sampled.detach().to("cpu").numpy()
         sampled_cpu = sampled.detach().to("cpu")
         row_indices: list[int] = []
@@ -126,9 +126,10 @@ class RejectionSampler310V2(RejectionSampler):
         rows = torch.tensor(row_indices, device=logits.device, dtype=torch.int64)
         tokens = torch.tensor(token_ids, device=logits.device, dtype=torch.int32)
         raw = torch.log_softmax(logits.index_select(0, rows), dim=-1, dtype=torch.float32)
-        return gather_logprobs(raw, max_num_logprobs, tokens)._replace(
-            cu_num_generated_tokens=cu_num_generated_tokens,
+        result = self.sampler._gather_logprobs(
+            raw, max_num_logprobs, tokens, idx_np, cu_num_generated_tokens=cu_num_generated_tokens
         )
+        return result._replace(cu_num_generated_tokens=cu_num_generated_tokens)
 
     def __call__(
         self,

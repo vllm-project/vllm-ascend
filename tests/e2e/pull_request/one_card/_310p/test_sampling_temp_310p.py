@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 
 from vllm import SamplingParams
@@ -44,3 +45,20 @@ def test_qwen3_310p_topk() -> None:
         },
     ) as vllm_model:
         vllm_model.generate(example_prompts, sampling_params)
+
+        # Exercise mixed explicit-ID and ordinary top-k requests on the same 310P runner.
+        outputs = vllm_model.model.generate(
+            ["The capital of France is", "The capital of Japan is"],
+            sampling_params=[
+                SamplingParams(temperature=0, max_tokens=3, logprob_token_ids=[42, 17]),
+                SamplingParams(temperature=0, max_tokens=3, logprobs=1),
+            ],
+        )
+        custom, ordinary = (request.outputs[0] for request in outputs)
+        assert custom.logprobs and len(custom.logprobs) == len(custom.token_ids)
+        for token, row in zip(custom.token_ids, custom.logprobs):
+            assert set(row) == {token, 42, 17}
+            assert all(math.isfinite(row[i].logprob) for i in (42, 17))
+        assert ordinary.logprobs and len(ordinary.logprobs) == len(ordinary.token_ids)
+        for token, row in zip(ordinary.token_ids, ordinary.logprobs):
+            assert token in row and len(row) <= 2

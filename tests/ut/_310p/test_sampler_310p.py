@@ -151,6 +151,115 @@ def test_rejection_logprobs_include_full_vocab_in_mixed_batch() -> None:
     torch.testing.assert_close(result.logprobs[0], logits.log_softmax(-1)[0, [0, 0, 1, 2, 3]])
 
 
+def test_sampler_returns_requested_logprob_token_ids_until_slot_reuse() -> None:
+    sampler = Ascend310PSampler(max_num_reqs=1, device="cpu", vocab_size=4)
+    logits = torch.tensor([[1.0, 5.0, 2.0, 0.0]])
+    _add_request(sampler, 0, 1, SamplingParams(temperature=0, logprob_token_ids=[3, 0]))
+    sampler.apply_staged_writes()
+    result = sampler(logits, _make_sampler_batch()).logprobs_tensors
+    assert result is not None
+    assert result.logprob_token_ids.tolist() == [[1, 3, 0]]
+    torch.testing.assert_close(result.logprobs, logits.log_softmax(-1)[:, [1, 3, 0]])
+
+    _add_request(sampler, 0, 1, SamplingParams(temperature=0, logprobs=2))
+    sampler.apply_staged_writes()
+    reused = sampler(logits, _make_sampler_batch()).logprobs_tensors
+    assert reused is not None
+    assert reused.logprob_token_ids.tolist() == [[1, 1, 2]]
+
+
+def test_logprob_ids_only_restage_changed_slots() -> None:
+    sampler = Ascend310PSampler(max_num_reqs=2, device="cpu", vocab_size=4)
+    custom = SamplingParams(temperature=0, logprob_token_ids=[3, 0])
+    ordinary = SamplingParams(temperature=0, logprobs=1)
+    _add_request(sampler, 0, 1, custom)
+    sampler.apply_staged_writes()
+    staged = sampler._staged_logprob_ids
+    assert staged is not None
+
+    _add_request(sampler, 1, 1, ordinary)
+    sampler.apply_staged_writes()
+    assert sampler._staged_logprob_ids is staged
+    _add_request(sampler, 0, 1, custom)
+    sampler.apply_staged_writes()
+    assert sampler._staged_logprob_ids is staged
+
+    _add_request(sampler, 0, 1, SamplingParams(temperature=0, logprob_token_ids=[0, 3]))
+    sampler.apply_staged_writes()
+    assert sampler._staged_logprob_ids[0].tolist() == [0, 3]
+    _add_request(sampler, 0, 1, ordinary)
+    sampler.apply_staged_writes()
+    assert sampler._staged_logprob_ids is None
+
+
+def test_sampler_logprob_token_ids_skip_padding_and_inactive_slots() -> None:
+    sampler = Ascend310PSampler(max_num_reqs=4, device="cpu", vocab_size=4)
+    _add_request(sampler, 0, 1, SamplingParams(temperature=0, logprobs=1))
+    _add_request(sampler, 2, 1, SamplingParams(temperature=0, logprobs=-1))
+    _add_request(sampler, 3, 1, SamplingParams(temperature=0, logprob_token_ids=[2, 0]))
+    sampler.apply_staged_writes()
+    logits = torch.tensor([[1.0, 5.0, 2.0, 0.0]])
+    batch = _make_sampler_batch()
+    ordinary = sampler(logits, batch).logprobs_tensors
+    assert ordinary is not None
+    assert ordinary.logprob_token_ids.tolist() == [[1, 1]]
+
+    # Padding must neither enable full-vocabulary output nor inherit the last request's IDs.
+    batch.num_reqs = 4
+    batch.seq_lens = torch.ones(4, dtype=torch.int32)
+    batch.cu_num_logits_np = np.arange(5, dtype=np.int32)
+    batch.idx_mapping_np = np.array([3, 0, -1, -2], dtype=np.int32)
+    batch.expanded_idx_mapping = torch.from_numpy(batch.idx_mapping_np)
+    mapped = sampler(logits.repeat(4, 1), batch).logprobs_tensors
+    assert mapped is not None
+    assert mapped.logprob_token_ids.tolist() == [[1, 2, 0], [1, 1, 0], [1, 1, 0], [1, 1, 0]]
+    assert torch.isneginf(mapped.logprobs[1:, 2]).all()
+
+
+def test_rejection_logprobs_ignore_inactive_mapping_tail() -> None:
+    sampler = Ascend310PSampler(max_num_reqs=2, device="cpu", vocab_size=4)
+    _add_request(sampler, 0, 1, SamplingParams(temperature=0, logprob_token_ids=[2]))
+    _add_request(sampler, 1, 1, SamplingParams(temperature=0, logprobs=-1))
+    sampler.apply_staged_writes()
+    rejection = RejectionSampler310V2.__new__(RejectionSampler310V2)
+    rejection.sampler = sampler
+    result = rejection._build_logprobs_tensors(
+        logits=torch.tensor([[1.0, 5.0, 2.0, 0.0]]),
+        sampled=torch.tensor([[1]], dtype=torch.int32),
+        num_sampled=torch.tensor([1], dtype=torch.int32),
+        cu_num_logits_np=np.array([0, 1], dtype=np.int32),
+        idx_mapping_np=np.array([0, 1], dtype=np.int32),
+    )
+    assert result is not None
+    assert result.logprob_token_ids.tolist() == [[1, 2]]
+
+
+def test_rejection_logprob_token_ids_follow_emitted_rows() -> None:
+    sampler = Ascend310PSampler(max_num_reqs=3, device="cpu", vocab_size=4)
+    _add_request(sampler, 0, 1, SamplingParams(temperature=0))
+    _add_request(sampler, 1, 1, SamplingParams(temperature=0, logprob_token_ids=[3]))
+    _add_request(sampler, 2, 1, SamplingParams(temperature=0, logprobs=2))
+    sampler.apply_staged_writes()
+    rejection = RejectionSampler310V2.__new__(RejectionSampler310V2)
+    rejection.sampler = sampler
+    # Slot 1 emits twice, slot 0 emits nothing, slot 2 uses ordinary top-k.
+    logits = torch.tensor([[4.0, 3.0, 2.0, 1.0], [2.0, 4.0, 1.0, 3.0], [0.0] * 4, [1.0, 2.0, 4.0, 3.0]])
+    result = rejection._build_logprobs_tensors(
+        logits=logits,
+        sampled=torch.tensor([[0, 1], [-1, -1], [2, -1]], dtype=torch.int32),
+        num_sampled=torch.tensor([2, 0, 1], dtype=torch.int32),
+        cu_num_logits_np=np.array([0, 2, 3, 4], dtype=np.int32),
+        idx_mapping_np=np.array([1, 0, 2], dtype=np.int32),
+    )
+    assert result is not None
+    assert result.cu_num_generated_tokens == [0, 2, 2, 3]
+    assert result.logprob_token_ids.tolist() == [[0, 3, 0], [1, 3, 0], [2, 2, 3]]
+    scores = logits.log_softmax(-1)
+    torch.testing.assert_close(result.logprobs[:2, 1], scores[:2, 3])
+    assert torch.isneginf(result.logprobs[:2, 2]).all()
+    torch.testing.assert_close(result.logprobs[2], scores[3, [2, 2, 3]])
+
+
 def _init_packed_copy_buffers(
     rejection: RejectionSampler310V2,
     max_num_reqs: int,
