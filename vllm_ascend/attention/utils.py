@@ -458,6 +458,9 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
     _seq_lens_cpu: torch.Tensor | None = None
     _num_computed_tokens_cpu: torch.Tensor | None = None
     dcp_local_seq_lens_cpu: torch.Tensor | None = None
+    # Per-build_attn_metadata-call cache collapsing redundant NPU->CPU seq_lens
+    # copies across multiple KV cache groups without caching across steps.
+    _synced_seq_lens_cpu: dict[tuple[int, int], torch.Tensor] | None = None
 
     # Per-request replay start: 0 for every request that is not replaying, else
     # where that request's replayed run begins. A backend clamps a replaying
@@ -798,15 +801,18 @@ def _select_seq_lens(
     # iterations) over seq_lens_cpu (None in async spec decode mode).
     model_config = vllm_config.model_config
     num_reqs = common_attn_metadata.num_reqs
+    needs_cpu_fallback = False
     if common_attn_metadata._seq_lens_cpu is not None:
         seq_lens = common_attn_metadata._seq_lens_cpu[:num_reqs]
     elif common_attn_metadata.seq_lens_cpu is not None:
         seq_lens = common_attn_metadata.seq_lens_cpu[:num_reqs]
     else:
-        seq_lens = common_attn_metadata.seq_lens[:num_reqs].to("cpu")
+        seq_lens = common_attn_metadata.seq_lens[:num_reqs]
+        needs_cpu_fallback = True
 
     if isinstance(kv_cache_spec, CrossAttentionSpec):
         seq_lens = common_attn_metadata.seq_lens
+        needs_cpu_fallback = False
     if speculative_config is not None:
         # vLLM #63373 moved this capability off the deprecated legacy field.
         parallel_drafting = speculative_config.speculator_config.parallel_drafting
@@ -814,6 +820,17 @@ def _select_seq_lens(
         # only DSpark on the GLM5.2 family keeps the CPU mirror above.
         if parallel_drafting and not (speculative_config.use_dspark() and _is_glm_model(model_config)):
             seq_lens = common_attn_metadata.seq_lens
+            needs_cpu_fallback = False
+    synced_cache = getattr(common_attn_metadata, "_synced_seq_lens_cpu", None)
+    if synced_cache is not None and seq_lens.device.type != "cpu":
+        key = (seq_lens.data_ptr(), int(seq_lens.shape[0]))
+        cached = synced_cache.get(key)
+        if cached is None:
+            cached = seq_lens.to("cpu")
+            synced_cache[key] = cached
+        return cached
+    if needs_cpu_fallback:
+        return seq_lens.to("cpu")
     return seq_lens
 
 

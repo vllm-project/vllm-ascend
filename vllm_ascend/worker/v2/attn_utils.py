@@ -427,6 +427,7 @@ def build_attn_metadata(
     # Share request-level DSA metadata across cache groups in one execution.
     common_ratio_to_sas_metadata: dict[Any, Any] = {}
     common_v41_batch_metadata: dict[Hashable, Any] = {}
+    synced_seq_lens_cpu_cache: dict[tuple[int, int], torch.Tensor] = {}
     flashmla_swa_groups: list[SWAGroup] = []
     packed_slot_groups: list[PackedSlotGroup] | None = (
         [] if full_graph_mode and pcp_context is None and not for_cudagraph_capture else None
@@ -523,6 +524,7 @@ def build_attn_metadata(
             copy_sfa_restore_tails=copy_sfa_restore_tails,
             dcp_local_seq_lens=dcp_local_seq_lens,
             dcp_local_seq_lens_cpu=dcp_local_seq_lens_cpu,
+            _synced_seq_lens_cpu=synced_seq_lens_cpu_cache,
             pcp_context=pcp_context,
             pcp_cache_group_idx=i if pcp_context is not None else None,
             **common_attn_metadata_extra_kwargs,
