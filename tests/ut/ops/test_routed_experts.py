@@ -347,6 +347,26 @@ def test_owner_routing_guards(monkeypatch, max_tokens, force_lb, apply_w, expect
     assert layer._can_route_on_owner(method, force_lb) == expected
 
 
+@pytest.mark.parametrize(
+    "tp,dp,pcp,ep,has_lora,expected_flat,expected_owner",
+    [
+        (1, 8, 1, 8, False, False, True),
+        (1, 4, 2, 8, False, True, True),
+        (1, 8, 1, 8, True, False, False),
+        (1, 4, 1, 8, False, False, False),
+    ],
+)
+def test_owner_routing_topology_guards(monkeypatch, tp, dp, pcp, ep, has_lora, expected_flat, expected_owner):
+    layer, method = _make_owner_routed_layer(monkeypatch, num_experts=384, top_k=6, max_tokens=16)
+    monkeypatch.setattr(pf, "_EXTRA_CTX", SimpleNamespace(max_tokens_across_dp=16, max_tokens_across_pcp=32))
+    prepare = pf.PrepareAndFinalizeWithAllGather.__new__(pf.PrepareAndFinalizeWithAllGather)
+    prepare.moe_config = SimpleNamespace(tp_size=tp, dp_size=dp, pcp_size=pcp, ep_size=ep, is_sequence_parallel=False)
+    prepare.lora_context = object() if has_lora else None
+    method.prepare_finalize = prepare
+    assert prepare.can_use_flat_ep() is expected_flat
+    assert layer._can_route_on_owner(method, False) is expected_owner
+
+
 def test_owner_native_routes_skip_global_id_gather(monkeypatch):
     router = routers.AscendFusedTopKRouter(
         top_k=2,
