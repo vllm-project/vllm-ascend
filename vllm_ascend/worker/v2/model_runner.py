@@ -333,6 +333,8 @@ class NPUModelRunner(GPUModelRunner):
 
                 self.debugger = PrecisionDebugger(dump_cfg)
             else:
+                if self.ascend_config.dump_startup:
+                    raise ValueError("dump_startup requires eager msprobe dumping (use --enforce-eager).")
                 try:
                     from msprobe.pytorch import AclGraphDumper
                 except Exception as exc:
@@ -817,7 +819,7 @@ class NPUModelRunner(GPUModelRunner):
             get_kv_transfer_group().handle_preemptions(kv_connector_metadata)
 
         dump_forward = dummy_run or scheduler_output.total_num_scheduled_tokens > 0
-        # Eager PrecisionDebugger is started only for real scheduler steps.
+        # The optional eager profile dump window is managed by profile_run().
         # Graph dumping is already active from load_model(), so dummy forwards
         # only need to flush the graph dumper below without writing a step.
         if dump_forward and not dummy_run:
@@ -886,7 +888,8 @@ class NPUModelRunner(GPUModelRunner):
 
         if dump_forward:
             if dummy_run:
-                self._finalize_dump_data(dump=False)
+                if self.compilation_config.cudagraph_mode != CUDAGraphMode.NONE:
+                    self._finalize_dump_data(dump=False)
             elif isinstance(output, IntermediateTensors) and self.is_pooling_model:
                 # Non-last pooling ranks do not reach pool(). Decoding ranks
                 # finalize after sample_tokens(), including non-last PP ranks.
@@ -953,10 +956,15 @@ class NPUModelRunner(GPUModelRunner):
                         **profile_kwargs,
                     )
             self.max_num_tokens = profile_tokens
+            dump_startup = self.ascend_config.dump_startup
             try:
+                if dump_startup:
+                    self._start_dump_data()
                 super().profile_run(**profile_kwargs)
             finally:
                 self.max_num_tokens = global_tokens
+                if dump_startup:
+                    self._finalize_dump_data()
 
     def update_requests(self, scheduler_output: SchedulerOutput) -> None:
         if not scheduler_output.kv_cache_block_copies:
@@ -1472,11 +1480,10 @@ class NPUModelRunner(GPUModelRunner):
                 is_profile=is_profile,
                 **kwargs,
             )
-        # Flush the dump window opened across dummy forwards without writing
-        # data, so capture/profiling forwards do not leak into the first real
-        # step (v1 parity: v1 finalizes with dump=False at the end of
-        # _dummy_run).
-        self._finalize_dump_data(dump=False)
+        # Flush graph dummy forwards without writing a step. Eager dump
+        # windows are finalized by their outer caller (e.g. profile_run).
+        if self.compilation_config.cudagraph_mode != CUDAGraphMode.NONE:
+            self._finalize_dump_data(dump=False)
         if not is_profile and not torch.npu.is_current_stream_capturing():
             self._zero_null_block()
         return output

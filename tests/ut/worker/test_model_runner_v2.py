@@ -60,6 +60,7 @@ def _make_runner(*args, **kwargs):
     runner.model = torch.nn.Module()
     runner._is_diffusion_gemma = False
     runner.ascend_config = SimpleNamespace(
+        dump_startup=False,
         scheduler_config=SimpleNamespace(),
         sparse_kv_offload_config=SimpleNamespace(enabled=False),
         kvpp_config=SimpleNamespace(size=1),
@@ -848,9 +849,11 @@ def test_execute_model_skips_dump_when_no_tokens_scheduled(stub_dp_skip_gate):
     debugger.step.assert_not_called()
 
 
-def test_execute_model_skips_eager_dump_for_dummy_run(stub_dp_skip_gate):
+@pytest.mark.parametrize("started", [False, True])
+def test_execute_model_skips_eager_dump_for_dummy_run(started, stub_dp_skip_gate):
     debugger = Mock(spec=["start", "stop", "step"])
     runner = _make_dump_runner(debugger)
+    runner._debugger_started = started
     scheduler_output = SimpleNamespace(
         disable_profiling_timing=False,
         total_num_scheduled_tokens=4,
@@ -861,13 +864,16 @@ def test_execute_model_skips_eager_dump_for_dummy_run(stub_dp_skip_gate):
         runner.execute_model(scheduler_output, dummy_run=True)
 
     debugger.start.assert_not_called()
+    debugger.stop.assert_not_called()
     debugger.step.assert_not_called()
+    assert runner._debugger_started is started
 
 
 def test_execute_model_closes_graph_dummy_run_without_writing(stub_dp_skip_gate):
     debugger = Mock(spec=["start", "step"])
     runner = _make_dump_runner(debugger)
     # Graph dumping starts in load_model() before capture/profile dummy runs.
+    runner.compilation_config.cudagraph_mode = CUDAGraphMode.FULL
     runner._debugger_started = True
     scheduler_output = SimpleNamespace(
         disable_profiling_timing=False,
@@ -1168,9 +1174,11 @@ def test_pool_closes_dump_cycle_for_pooling_models():
 @pytest.mark.parametrize("is_profile", [False, True])
 @pytest.mark.parametrize("lmhead_tp", [False, True])
 @pytest.mark.parametrize("capturing", [False, True])
-def test_dummy_run_flushes_dump_window_without_writing(is_profile, lmhead_tp, capturing):
-    debugger = Mock(spec=["start", "step"])
+@pytest.mark.parametrize("graph_dump", [False, True])
+def test_dummy_run_dump_finalization(is_profile, lmhead_tp, capturing, graph_dump):
+    debugger = Mock(spec=["start", "step"] if graph_dump else ["start", "stop", "step"])
     runner = _make_dump_runner(debugger)
+    runner.compilation_config.cudagraph_mode = CUDAGraphMode.FULL if graph_dump else CUDAGraphMode.NONE
     runner._debugger_started = True
     runner.max_num_tokens = runner.max_num_reqs = 8
     runner.speculator = None
@@ -1198,8 +1206,14 @@ def test_dummy_run_flushes_dump_window_without_writing(is_profile, lmhead_tp, ca
         skip_eplb=True,
         is_profile=is_profile,
     )
-    # Capture/profiling forwards must not leak into the first real step.
-    debugger.step.assert_called_once_with(dump=False)
+    if graph_dump:
+        # Capture/profiling forwards must not leak into the first real step.
+        debugger.step.assert_called_once_with(dump=False)
+    else:
+        # The outer eager caller owns the active capture window.
+        debugger.stop.assert_not_called()
+        debugger.step.assert_not_called()
+    assert runner._debugger_started
     # The lmhead TP join happens inside execute_model; do not repeat it here.
     runner.model.compute_logits.assert_not_called()
 
@@ -2083,6 +2097,94 @@ def test_profile_run_skips_mc2_dummy_without_capacity():
     ):
         runner.profile_run()
     runner._dummy_run.assert_not_called()
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_profile_run_dump_lifecycle(enabled, stub_dp_skip_gate):
+    debugger = Mock(spec=["start", "stop", "step"])
+    runner = _make_dump_runner(debugger)
+    runner.ascend_config.dump_startup = enabled
+    runner.vllm_config.aux_output_config = SimpleNamespace(enabled=False)
+    runner.supports_mm_inputs = False
+    runner.is_first_pp_rank = runner.is_last_pp_rank = True
+    runner.max_model_len = runner.max_num_tokens
+    runner.num_speculative_steps = 0
+    runner.kv_connector = Mock()
+    runner.lora_config = None
+    runner.maybe_dummy_run_with_lora = Mock(return_value=nullcontext())
+    runner.step_timing = Mock()
+    runner.pooling_runner = None
+    runner._dummy_sampler_run = Mock()
+    runner.reset_encoder_cache = Mock()
+    runner.model = torch.nn.Identity()
+    forward_steps = []
+
+    def forward(_self, scheduler_output, *, dummy_run=False, is_profile=False, **kwargs):
+        tokens = scheduler_output.total_num_scheduled_tokens
+        step = debugger.step.call_count if runner._debugger_started else None
+        forward_steps.append((tokens, dummy_run, is_profile, step))
+        hidden_states = runner.model(torch.ones(1, 2))
+        if dummy_run:
+            runner.execute_model_state = SimpleNamespace(
+                input_batch=SimpleNamespace(logits_indices=torch.tensor([0])),
+                attn_metadata=None,
+                slot_mappings_by_layer=None,
+                hidden_states=hidden_states,
+                aux_hidden_states=None,
+                dp_sync_state=None,
+                num_spec_tokens_to_schedule=0,
+            )
+
+    with (
+        patch("vllm_ascend.worker.v2.model_runner.get_mc2_tokens_capacity", return_value=4),
+        patch("vllm_ascend.worker.v2.model_runner.select_moe_comm_method", return_value=MoECommType.MC2),
+        patch("vllm_ascend.worker.v2.model_runner.override_mrv2_in_profile_run", return_value=nullcontext()),
+        patch("vllm_ascend.worker.v2.model_runner.lmhead_tp_enable", return_value=False),
+        patch.object(torch.accelerator, "synchronize"),
+        patch.object(GPUModelRunner, "execute_model", autospec=True, side_effect=forward),
+        patch.object(GPUModelRunner, "sample_tokens", return_value="output"),
+    ):
+        runner.profile_run()
+
+        startup_calls = [call.start(runner.model), call.stop(), call.step()] if enabled else []
+        assert debugger.mock_calls == startup_calls
+        assert not runner._debugger_started
+        scheduled_tokens = {"request": 4}
+        runner.execute_model(SimpleNamespace(total_num_scheduled_tokens=4, num_scheduled_tokens=scheduled_tokens))
+        assert runner.sample_tokens(None) == "output"
+
+    assert forward_steps == [
+        (4, True, True, None),
+        (runner.max_num_tokens, True, True, 0 if enabled else None),
+        (4, False, False, 1 if enabled else 0),
+    ]
+    assert debugger.mock_calls == [
+        *startup_calls,
+        call.start(runner.model, scheduled_tokens=scheduled_tokens),
+        call.stop(),
+        call.step(),
+    ]
+    assert not runner._debugger_started
+
+
+def test_profile_run_dump_cleans_up_on_failure():
+    debugger = Mock(spec=["start", "stop", "step"])
+    runner = _make_dump_runner(debugger)
+    runner.ascend_config.dump_startup = True
+    original_tokens = runner.max_num_tokens
+
+    with (
+        patch("vllm_ascend.worker.v2.model_runner.get_mc2_tokens_capacity", return_value=None),
+        patch("vllm_ascend.worker.v2.model_runner.get_pcp_profile_num_tokens", return_value=8),
+        patch("vllm_ascend.worker.v2.model_runner.override_mrv2_in_profile_run", return_value=nullcontext()),
+        patch.object(GPUModelRunner, "profile_run", side_effect=RuntimeError("profile failed")),
+        pytest.raises(RuntimeError, match="profile failed"),
+    ):
+        runner.profile_run()
+
+    assert debugger.mock_calls == [call.start(runner.model), call.stop(), call.step()]
+    assert not runner._debugger_started
+    assert runner.max_num_tokens == original_tokens
 
 
 def test_profile_run_reserves_sparse_offload_topk_buffers():

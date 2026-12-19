@@ -45,6 +45,7 @@ def make_configs():
         load_config=SimpleNamespace(load_format="auto"),
     )
     ac = SimpleNamespace(
+        dump_startup=False,
         mix_placement=False,
         enable_force_eplb=False,
         enable_fused_mc2=0,
