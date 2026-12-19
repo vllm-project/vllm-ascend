@@ -1,0 +1,6 @@
+pr: 26480
+entries:
+  - category: bugfix
+    text: >-
+      Fixed an issue where failed EC cache puts were silently dropped, causing
+      persistent cache misses without any error logs.
