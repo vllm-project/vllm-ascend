@@ -11,6 +11,10 @@ import pytest
 import torch
 import torch_npu  # noqa: F401
 
+from tests.e2e.common.masked_block_parity import (
+    assert_rejection_sample_parity,
+    assert_resample_parity,
+)
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.ops.triton.spec_decode.resample import resample
@@ -1056,3 +1060,40 @@ def test_entropy_verify_uses_unscaled_recovery():
     assert selected.sum() > num_reqs // 4
     assert (sampled[selected, 0] == 1).all()
     _assert_distribution(sampled[selected, 1], torch.tensor([0.0, 0.4, 0.6, 0.0]))
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+@pytest.mark.parametrize(
+    "has_draft_logits,use_block_verification",
+    [(False, False), (True, False), (True, True)],
+)
+@torch.inference_mode()
+def test_skip_masked_vocab_blocks_resample_parity(has_draft_logits: bool, use_block_verification: bool):
+    assert_resample_parity(
+        has_draft_logits,
+        use_block_verification,
+        device=DEVICE,
+        make_cu_num_logits=_cu_num_logits,
+        expanded_mapping=_expanded_mapping,
+        position_tensor=_position_tensor,
+    )
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+@pytest.mark.parametrize("has_draft_logits", [False, True])
+@torch.inference_mode()
+def test_skip_masked_vocab_blocks_rejection_sample_parity(has_draft_logits: bool):
+    assert_rejection_sample_parity(
+        has_draft_logits,
+        vocab_block_size=VOCAB_BLOCK_SIZE,
+        device=DEVICE,
+        make_cu_num_logits=_cu_num_logits,
+        expanded_mapping=_expanded_mapping,
+        position_tensor=_position_tensor,
+    )
