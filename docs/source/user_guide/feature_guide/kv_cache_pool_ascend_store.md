@@ -52,6 +52,12 @@ KV Cache supports the following three external storage backends, choose the stor
     | Software Dependencies | Requires `openyuanrong-datasystem` |
     | Feature Mutex | • Worker cannot configure both Coordinator and etcd discovery backends simultaneously.<br>• Under `P2P_TRANSFER` or FabricMem mode, client-side device memory pre-registration is always skipped regardless of `enable_dev_mem_pregister` value. |
 
+### Upgrading Whole-Block Pools
+
+When using whole-block pooling without `store_tp_size`, keys identify the number of distinct tensor-parallel shards stored per group. A TP=1 worker and a TP=2 worker with differently sized KV shards can safely share a pool. Workers that store equivalent shards (including replicated KV heads and negotiated prefill/decode TP layouts) can still reuse them.
+
+After upgrading, these workers repopulate their caches under new keys. Old entries expire according to the backend policy. Upgrade readers and writers together to preserve cache hits across instances.
+
 ### Upgrading Pools with Strided MLA Caches
 
 Bulk and layerwise pooling transfer MLA components in separate physical-block segments when a scheduler block contains multiple kernel blocks with gaps between their payloads. The components must be contiguous inside each physical block. Partial layerwise transfers copy only the token interval covered by each segment. Dense cache layouts retain their existing packed representation.
