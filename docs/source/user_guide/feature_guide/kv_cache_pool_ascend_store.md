@@ -211,7 +211,7 @@ You can optionally use [kvpool_envcheck](https://github.com/vllm-project/vllm-as
     <details markdown="1">
     <summary>mooncake_master Parameters</summary>
 
-    | `Parameter` | Type | Default | Required | Value Range | Description |
+    | Parameter | Type | Default | Required | Value Range | Description |
     | :--- | :--- | :--- | :--- | :--- | :--- |
     | `port` | int | No default | Yes | Port number, must match the port in `master_server_address` in mooncake.json | Master service listening port. |
     | `eviction_high_watermark_ratio` | float | No default | No | Ratio, [0, 1] | Watermark where Mooncake Store performs eviction. |
@@ -537,7 +537,7 @@ mooncake_client --host=192.0.2.11 --port=50052 \
     
 The `kv_connector_extra_config` fields used in the scripts above are documented in [kv-transfer-config Common Parameters](#kv-transfer-config-common-parameters).
 
-#### Step 5: Mooncake Store SSD Offload (Embedded Real Client Mode)
+#### Step 5: Mooncake Store SSD Offload (Embedded Real Client Mode) {: #step-5-mooncakestore-ssd-offload-embedded-real-client-mode}
 
 In Embedded Real Client mode, Mooncake is embedded in vLLM. When vLLM starts, `AscendStoreConnector`/`MooncakeBackend` automatically calls `MooncakeDistributedStore.setup()` using the settings in `mooncake.json`, with no standalone `mooncake_client` process required.
 
@@ -580,7 +580,7 @@ Note: `--max-num-batched-tokens` only chunks prefill compute; it does not reduce
 <details markdown="1">
 <summary>Mooncake SSD Environment Variables</summary>
 
-| `Parameter` | Type | Default | Required | Value Range | Description |
+| Parameter | Type | Default | Required | Value Range | Description |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES` | int (bytes) | 1342177280 (1.25GB) | No | Must align to 1GB when A3 + `ASCEND_ENABLE_USE_FABRIC_MEM=1` | Per-rank SSD read/write buffer size (bytes). Not configurable in mooncake.json. Increase when `BUFFER_OVERFLOW` occurs. |
 | `MOONCAKE_OFFLOAD_BUCKET_MAX_TOTAL_SIZE` | int (bytes) | 0 | No | Byte; 0 means 90% of physical disk capacity | Eviction threshold (bytes). Set an explicit value to control disk usage precisely. |
@@ -881,7 +881,7 @@ ock.mmc.evict_threshold_low = 60
 <details markdown="1">
 <summary>mmc-meta.conf Parameters</summary>
 
-| `Parameter` | Type | Default | Required | Value Range | Description |
+| Parameter | Type | Default | Required | Value Range | Description |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `ock.mmc.meta_service_url` | str | tcp://127.0.0.1:5000 | Yes | tcp://<host>:<port>, port [1025, 65535] | MetaService address. P and D nodes must use the same endpoint. Host supports IP and domain. |
 | `ock.mmc.meta_service.config_store_url` | str | tcp://127.0.0.1:6000 | Yes | tcp://<host>:<port>, port [1025, 65535] | Config store URL. |
@@ -917,7 +917,7 @@ For standalone mode, adapt this template as shown in [Step 6](#Memcache-and-vLLM
 <details markdown="1">
 <summary>mmc-local.conf Parameters</summary>
 
-| `Parameter` | Type | Default | Required | Value Range | Description |
+| Parameter | Type | Default | Required | Value Range | Description |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `ock.mmc.meta_service_url` | str | tcp://127.0.0.1:5000 | No | tcp://<host>:<port>, port [1025, 65535] | Must match mmc-meta.conf (host is cluster-ip or domain in HA deployments). |
 | `ock.mmc.local_service.config_store_url` | str | tcp://127.0.0.1:6000 | No | tcp://<host>:<port>, port [1025, 65535] | Must match `ock.mmc.meta_service.config_store_url` in mmc-meta.conf. |
@@ -948,7 +948,7 @@ The `ubsio.*` defaults above follow [UBS IO release/1.3](https://gitcode.com/ope
 - `host_rdma` uses host RDMA NICs for low-latency transfers across hosts. `host_urma` uses host UB on URMA-capable systems such as Kunpeng K5. `host_tcp` works over TCP/IP without RDMA hardware. All three require HCOM.
 - `host_shm` uses shared memory on one host without HCOM. It requires DRAM > 0 and HBM = 0.
 - Use `device_rdma` for A2 RoCE or `device_sdma` for A3 HCCS within a SuperPoD (LingQu Computing Network 1.5 or later).
-- On 950PR and 950DT, use `device_urma` for device-side UB or `device_uboe` for servers with a UBoE parameter network. Verify connectivity for the selected link.
+- On 950PR&950DT Products, use `device_urma` for device-side UB or `device_uboe` for servers with a UBoE parameter network. Verify connectivity for the selected link.
 
 </details>
 
@@ -1420,7 +1420,7 @@ dscli --version
 
 Expected output:
 
-- `Yuanrong Datasystem is ready`
+- `Yuanrong Datasystem is ready`.
 - Version number displayed by `dscli`.
 
 If the prebuilt package does not match the CANN or driver version, build Yuanrong Datasystem from source: [Yuanrong Datasystem](https://atomgit.com/openeuler/yuanrong-datasystem).
@@ -1563,7 +1563,7 @@ dscli stop --coordinator_address "${COORDINATOR_ADDRESS}"
 <details markdown="1">
 <summary>Yuanrong dscli Worker Parameters</summary>
 
-| `Parameter` | Type | Default | Required | Value Range | Description |
+| Parameter | Type | Default | Required | Value Range | Description |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `worker_address` | str | No default | Yes | `<host>:<port>` | Worker address, must match `yuanrong.json` `worker_addr`. |
 | `coordinator_address` | str | No default | Option 1 | `<ip>:31511` | Coordinator address. |
@@ -1640,7 +1640,7 @@ Configure `yuanrong.json` and point `YR_CONFIG_PATH` to its full path:
 | `get_sub_timeout_ms` | int | 0 | No | 0 or positive integer (ms) | Timeout for `mget_h2d_from_multi_buffers` to wait for objects to become ready (ms); `0` means no waiting. It may be greater than `request_timeout_ms`; the Yuanrong Get path expands that call's RPC timeout to accommodate the configured object-ready wait. |
 | `enable_remote_h2d` | bool | false | No | true / false | Passed to Yuanrong `HeteroClient.enable_remote_h2d`. Use `true` only after the Remote H2D requirements are met. |
 | `remote_h2d_transport_backend` | str | HIXL | No | HIXL / P2P_TRANSFER | vLLM-side transport name, corresponds to Worker `--remote_h2d_link_type` (HCCS ↔ HIXL, ROCE ↔ P2P_TRANSFER). Under `HIXL` the backend pre-registers device memory unless `enable_fabric_mem` is `true`; under `P2P_TRANSFER` it skips pre-registration. |
-| `enable_fabric_mem` | bool | false | No | true / false | Selects HIXL FabricMem mode, where HIXL `OPTION_ENABLE_USE_FABRIC_MEM` handles Fabric shareable handle exchange automatically and the backend skips client-side `pre_register_device_memory`. Only meaningful when `remote_h2d_transport_backend="HIXL"`. FabricMem requires datasystem-side support (HIXL FabricMem build and the corresponding datasystem environment variable); check the datasystem documentation before enabling this flag. |
+| `enable_fabric_mem` | bool | false | No | true / false | Selects HIXL FabricMem mode, where HIXL `OPTION_ENABLE_USE_FABRIC_MEM` handles Fabric shareable handle exchange automatically and the backend skips client-side `pre_register_device_memory`. Only meaningful when `remote_h2d_transport_backend="HIXL"`. FabricMem requires Datasystem-side support (HIXL FabricMem build and the corresponding Datasystem environment variable); check the Datasystem documentation before enabling this flag. |
 | `enable_dev_mem_pregister` | bool | false | No | true / false | Master toggle for client-side device memory pre-registration (`pre_register_device_memory`). To actually pre-register, this flag must be `true` and the automatic conditions must hold: `enable_remote_h2d=true`, `remote_h2d_transport_backend="HIXL"`, and `enable_fabric_mem=false`. Under `P2P_TRANSFER` or FabricMem mode pre-registration is always skipped regardless of this toggle. Set this to `true` for HIXL HCCS Remote H2D deployments that require client-side device memory registration. |
 | `use_layerwise` | bool | false | No | true / false | Must match `kv_connector_extra_config.use_layerwise`. When `false`, the scheduler-side Yuanrong store skips initialization because non-layerwise lookup is delegated to the TP0 worker. When `true`, the scheduler initializes a metadata-only Yuanrong client with Remote H2D disabled, so it does not create a HIXL engine. |
 
@@ -1781,7 +1781,7 @@ Refer to the verification operations in Steps 1-5 of Configuration Examples.
 
 ### kv-transfer-config Common Parameters {: #kv-transfer-config-common-parameters }
 
-| `Parameter` | Type | Default | Required | Value Range | Description |
+| Parameter | Type | Default | Required | Value Range | Description |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `kv_load_failure_policy` | str | fail | No | recompute / fail | Behavior when KV loading fails: `recompute` rolls back and recomputes (does not yet support hybrid attention models like DeepSeek-V4, Qwen 3.5), `fail` terminates the request. When using MultiConnector, configure on the top-level `kv-transfer-config`. |
 | `lookup_rpc_port` | str | No default | Yes | Distinct service identifier (e.g., "0", "1") | Local IPC identifier between pooling scheduler and worker processes. DP replicas within a service are isolated automatically; independently launched services sharing the RPC base directory need unique values. The legacy name `mooncake_rpc_port` is deprecated; use `lookup_rpc_port`. |
