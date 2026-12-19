@@ -10,12 +10,12 @@ from typing import Any
 import pytest
 import torch
 
-from vllm_ascend.ascend_config import EngramOffloadConfig, SharedEngramConfig
+from vllm_ascend.ascend_config import EngramOffloadConfig, EngramSsdConfig, SharedEngramConfig
 
 ROOT = Path(__file__).resolve().parents[3] / "vllm_ascend/models/deepseek_v41"
 
 
-@pytest.mark.parametrize("backend", [None, "a2", "a3", "a5"])
+@pytest.mark.parametrize("backend", [None, "a2", "a3", "a5", "ssd"])
 @pytest.mark.parametrize("sharded", [False, True])
 @pytest.mark.parametrize("local_sharing", [False, True])
 def test_model_selects_exactly_one_backend(monkeypatch, backend, sharded, local_sharing):
@@ -65,10 +65,11 @@ def test_model_selects_exactly_one_backend(monkeypatch, backend, sharded, local_
         (pool.__name__, pool),
     ]:
         monkeypatch.setitem(sys.modules, name, item)
-    config = (
-        None
-        if backend is None
-        else SharedEngramConfig(
+    config = None
+    if backend == "ssd":
+        config = EngramSsdConfig(manifest="manifest", connection="connections", model_revision="revision")
+    elif backend is not None:
+        config = SharedEngramConfig(
             backend=backend,
             endpoints=["owner0:29500", "owner1:29500"] if sharded else ["owner:29500"],
             capacity=65536,
@@ -76,7 +77,6 @@ def test_model_selects_exactly_one_backend(monkeypatch, backend, sharded, local_
             listen_port=None,
             local_comm_res=None,
         )
-    )
     model = types.SimpleNamespace(
         has_engram=True,
         engram_layout=types.SimpleNamespace(primes=[[[1]]]),
@@ -97,6 +97,7 @@ def test_model_selects_exactly_one_backend(monkeypatch, backend, sharded, local_
         get_tensor_model_parallel_world_size=lambda: 1,
         checkpoint_identity=identity,
         EngramOffloadConfig=EngramOffloadConfig,
+        EngramSsdConfig=EngramSsdConfig,
         SharedEngramConfig=SharedEngramConfig,
     )
     if backend in ("a2", "a5") and not local_sharing:
@@ -106,7 +107,8 @@ def test_model_selects_exactly_one_backend(monkeypatch, backend, sharded, local_
         return
     exec(compile(tree, str(ROOT / "model.py"), "exec"), ns)
     hixl = "hixl-sharded" if sharded else "hixl"
-    assert calls == ({None: [], "a2": [hixl], "a3": ["gva"], "a5": [hixl]}[backend])
+    assert calls == ({None: [], "a2": [hixl], "a3": ["gva"], "a5": [hixl], "ssd": []}[backend])
+    assert ns["offload_config"] is (config if backend == "ssd" else None)
     assert (model._engram_remote_reader is not None) == (backend in ("a2", "a5"))
     if backend in ("a2", "a5"):
         assert model.engram_dp_shared_memory

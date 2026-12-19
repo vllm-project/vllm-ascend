@@ -44,6 +44,43 @@ _KVPP_SUPPORTED_CONNECTORS = ("MooncakeConnectorV2", "MooncakePushConnector", "A
 _MEGA_MOE_SUPPORTED = None
 
 
+@config(config=ConfigDict(frozen=True, extra="forbid", str_strip_whitespace=True))
+class EngramSsdConfig:
+    """Read-only local Engram codes served by a MemFabric SSD session."""
+
+    manifest: str = Field(min_length=1)
+    connection: str = Field(min_length=1)
+    model_revision: str = Field(min_length=1)
+
+    def validate_runtime(self, vc: VllmConfig) -> None:
+        if not has_deepseek_v41_engram(vc) or not is_950():
+            raise ValueError("SSD Engram requires DeepSeek V4.1 on Ascend 950")
+        engram = vc.engram_config
+        if (
+            not engram
+            or not engram.cpu_offload
+            or engram.dp_shared_memory
+            or engram.embedding_across_dp
+            or engram.use_thp
+            or getattr(engram, "disk_offload", False)
+        ):
+            raise ValueError("SSD Engram requires cpu_offload without host sharing, THP or disk_offload")
+        parallel = vc.parallel_config
+        if (
+            parallel.pipeline_parallel_size != 1
+            or parallel.data_parallel_size != 1
+            or parallel.prefill_context_parallel_size != 1
+            or parallel.nnodes != 1
+        ):
+            raise ValueError("SSD Engram requires one node and DP=PP=PCP=1")
+        if (
+            vc.model_config.enable_sleep_mode
+            or vc.load_config.load_format not in ("auto", "safetensors")
+            or (vc.load_config.safetensors_load_strategy not in (None, "lazy"))
+        ):
+            raise ValueError("SSD Engram requires lazy safetensors loading without sleep mode")
+
+
 @config(config=ConfigDict(frozen=True, extra="forbid"))
 class EngramOffloadConfig:
     """A shared MemFabric pool spanning independent prefill/decode engines.
@@ -621,7 +658,8 @@ def normalize_engram_config(vllm_config: VllmConfig) -> None:
     options = TypeAdapter(dict[str, Any]).validate_python(additional["engram_config"])
     embedded = options.pop("embedded_pool", None)
     standalone = options.pop("standalone_pool", None)
-    if sum(pool is not None for pool in (embedded, standalone, additional.get("shared_engram"))) > 1:
+    ssd = options.pop("ssd", None)
+    if sum(pool is not None for pool in (embedded, standalone, ssd, additional.get("shared_engram"))) > 1:
         raise ValueError("Configure only one shared pool")
 
     upstream = vllm_config.engram_config
@@ -631,6 +669,8 @@ def normalize_engram_config(vllm_config: VllmConfig) -> None:
     pool = None
     if embedded is not None:
         pool = TypeAdapter(EngramOffloadConfig).validate_python(embedded)
+    elif ssd is not None:
+        pool = TypeAdapter(EngramSsdConfig).validate_python(ssd)
     elif standalone is not None:
         owner = TypeAdapter(dict[str, Any]).validate_python(standalone)
         backend = get_ascend_device_type().name.lower()
@@ -823,7 +863,7 @@ class AscendConfig:
 
     # ---- user-input switches: bool/int/list/str, auto type validation ----
     enable_cpu_binding: bool = True
-    shared_engram: SharedEngramConfig | EngramOffloadConfig | None = None
+    shared_engram: SharedEngramConfig | EngramOffloadConfig | EngramSsdConfig | None = None
     multistream_dsv4_dsa_overlap: bool = True
     # Prepare Engram hashes, lookups and DP/TP exchanges on an auxiliary stream;
     # FULL graphs wait on descriptor-specific external events at consumers.
@@ -968,6 +1008,8 @@ class AscendConfig:
         vc = vllm_config
         validate_expert_offload_config(self.expert_offload_config, vc, self)
         shared_config = self.shared_engram
+        if isinstance(shared_config, EngramSsdConfig):
+            shared_config.validate_runtime(vc)
         offload_config = shared_config if isinstance(shared_config, EngramOffloadConfig) else None
         if isinstance(shared_config, SharedEngramConfig) and shared_config.backend in ("a2", "a5"):
             if getattr(vc, "shutdown_timeout", 0) <= 0:
