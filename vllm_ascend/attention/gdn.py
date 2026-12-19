@@ -53,7 +53,11 @@ from vllm_ascend.device.hardware_profile import (
     HardwareCapability,
     get_current_hardware_profile,
 )
-from vllm_ascend.ops.gdn_checkpoint import ensure_gdn_checkpoint_workspace, run_gdn_checkpoint_prefill
+from vllm_ascend.ops.gdn_checkpoint import (
+    ensure_gdn_checkpoint_workspace,
+    export_fla_checkpoint_states,
+    run_gdn_checkpoint_prefill,
+)
 from vllm_ascend.ops.tilelang.gdn_recoverssm_adapter import gdn_recoverssm_verify, uses_tilelang_gdn_recovery
 from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule
 from vllm_ascend.ops.triton.fla.fused_gdn_prepare import fused_gdn_prepare as fla_fused_gdn_prepare
@@ -85,12 +89,28 @@ def _get_fla_gdn_prefill_op():
         from fla_npu.ops.ascendc import chunk_gated_delta_rule_fwd  # type: ignore[import-not-found]
     except ImportError:
         return None
-    if (
-        get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_PREFILL_CHUNK32)
-        and "output_beta_eff" in signature(chunk_gated_delta_rule_fwd).parameters
-    ):
-        return partial(chunk_gated_delta_rule_fwd, output_beta_eff=False)
+    if get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_PREFILL_CHUNK32):
+        try:
+            parameters = signature(chunk_gated_delta_rule_fwd).parameters
+        except (TypeError, ValueError):
+            # Keep the existing callable for ordinary prefill. Checkpoint
+            # dispatch requires an explicit intermediate-state parameter.
+            return chunk_gated_delta_rule_fwd
+        if "output_beta_eff" in parameters:
+            return partial(chunk_gated_delta_rule_fwd, output_beta_eff=False)
     return chunk_gated_delta_rule_fwd
+
+
+@lru_cache(maxsize=4)
+def _fla_prefill_exports_checkpoints(fused_fwd, state_dtype: torch.dtype) -> bool:
+    """BF16 FLA states match a BF16 cache. Wider caches keep the Triton recurrence."""
+    if fused_fwd is None or state_dtype != torch.bfloat16:
+        return False
+    try:
+        return "return_intermediate_states" in signature(fused_fwd).parameters
+    except (TypeError, ValueError):
+        # Older binaries may expose a callable without a Python signature.
+        return False
 
 
 def _get_base_conv1d(layer: nn.Module) -> nn.Module:
@@ -1217,17 +1237,22 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             use_checkpoint_prefill = (
                 getattr(self, "_ascend_internal_checkpoint_enabled", False) and self._exports_checkpoints
             )
-            supports_fused_prefill = (
-                query_non_spec.dtype == torch.bfloat16
-                and not use_checkpoint_prefill
-                and (head_sharded_pcp or get_pcp_group().world_size == 1)
+            supports_fused_prefill = query_non_spec.dtype == torch.bfloat16 and (
+                head_sharded_pcp or get_pcp_group().world_size == 1
             )
             use_fla_gdn_prefill = supports_fused_prefill and get_current_hardware_profile().supports(
                 HardwareCapability.FLA_GDN_PREFILL
             )
             fla_gdn_prefill_op = _get_fla_gdn_prefill_op() if use_fla_gdn_prefill else None
-            use_chunk32 = fla_gdn_prefill_op is not None and get_current_hardware_profile().supports(
-                HardwareCapability.FLA_GDN_PREFILL_CHUNK32
+            # Only FLA CHUNK32 applies sigmoid internally. Choose the recurrence
+            # before gating so Triton always receives processed beta.
+            use_triton_checkpoint = use_checkpoint_prefill and not _fla_prefill_exports_checkpoints(
+                fla_gdn_prefill_op, ssm_state.dtype
+            )
+            use_chunk32 = (
+                not use_triton_checkpoint
+                and fla_gdn_prefill_op is not None
+                and get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_PREFILL_CHUNK32)
             )
             if not use_chunk32 and (use_recoverssm or (split_non_spec and not fuse_recurrent)):
                 # RecoverSSM already prepared the non-spec gates. Without spec
@@ -1254,9 +1279,9 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 and query_non_spec.device.type != "cpu"
                 and AscendGatedDeltaNetAttention._probe_fused_chunk()
             )
-            # Keep the same numerical recurrence on cold requests and
-            # cache-hit tails, even when the tail creates no new checkpoint.
-            if use_checkpoint_prefill:
+            # Wider caches and older FLA packages keep the Triton recurrence,
+            # including batches that do not create a new checkpoint.
+            if use_triton_checkpoint:
                 initial_state = gather_ssm_states(ssm_state, prefill_state_indices, prefill_has_initial_state)
                 core_attn_out_non_spec, last_recurrent_state = run_gdn_checkpoint_prefill(
                     self,
@@ -1276,7 +1301,10 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     prefill_state_indices,
                     prefill_has_initial_state,
                 )
-                (core_attn_out_non_spec, last_recurrent_state) = DeviceOperator.fla_gdn_prefill(
+                # Reuse this prefill for checkpoint export. Ask for chunk states
+                # only when this batch has a checkpoint target.
+                prefill_checkpoint = attn_metadata.checkpoint if use_checkpoint_prefill else None
+                core_attn_out_non_spec, last_recurrent_state, *chunk_states = DeviceOperator.fla_gdn_prefill(
                     q=query_non_spec,
                     k=key_non_spec,
                     v=value_non_spec,
@@ -1286,7 +1314,12 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     scale=key_non_spec.shape[-1] ** -0.5,
                     prebuilt_meta=attn_metadata.non_spec_prefill_metadata.chunk,
                     fused_fwd=fla_gdn_prefill_op,
+                    return_intermediate_states=prefill_checkpoint is not None,
                 )
+                if prefill_checkpoint is not None:
+                    export_fla_checkpoint_states(
+                        self, attn_metadata, raw_prefill_qkv, chunk_states[0], last_recurrent_state
+                    )
                 scatter_ssm_states_(
                     ssm_state,
                     prefill_state_indices,

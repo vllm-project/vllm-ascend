@@ -5,8 +5,13 @@ from types import ModuleType
 from unittest.mock import Mock, patch
 
 import pytest
+import torch
 
-from vllm_ascend.attention.gdn import AscendGatedDeltaNetAttention, _get_fla_gdn_prefill_op
+from vllm_ascend.attention.gdn import (
+    AscendGatedDeltaNetAttention,
+    _fla_prefill_exports_checkpoints,
+    _get_fla_gdn_prefill_op,
+)
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 
@@ -14,8 +19,10 @@ from vllm_ascend.device.hardware_profile import get_hardware_profile
 @pytest.fixture(autouse=True)
 def clear_prefill_probe():
     _get_fla_gdn_prefill_op.cache_clear()
+    _fla_prefill_exports_checkpoints.cache_clear()
     yield
     _get_fla_gdn_prefill_op.cache_clear()
+    _fla_prefill_exports_checkpoints.cache_clear()
 
 
 @pytest.mark.parametrize("device", list(AscendDeviceType))
@@ -59,3 +66,42 @@ def test_fla_supports_host_only_metadata(fused_available):
         patch.object(AscendGatedDeltaNetAttention, "_probe_fused_chunk", return_value=fused_available),
     ):
         assert AscendGatedDeltaNetAttention._supports_host_metadata_prefill() is True
+
+
+@pytest.mark.parametrize(
+    ("state_dtype", "has_intermediate", "supported"),
+    [
+        (torch.bfloat16, True, True),
+        (torch.float32, True, False),
+        (torch.float16, True, False),
+        (torch.bfloat16, False, False),
+    ],
+)
+def test_fla_checkpoint_requires_compatible_cache_and_operator(state_dtype, has_intermediate, supported):
+    def with_h(*, return_intermediate_states=False):
+        pass
+
+    def without_h():
+        pass
+
+    kernel = with_h if has_intermediate else without_h
+    assert _fla_prefill_exports_checkpoints(kernel, state_dtype) is supported
+    assert _fla_prefill_exports_checkpoints(None, torch.bfloat16) is False
+
+
+def test_chunk32_opaque_fla_keeps_ordinary_prefill():
+    module = ModuleType("fla_npu.ops.ascendc")
+    kernel = Mock()
+    module.__dict__["chunk_gated_delta_rule_fwd"] = kernel
+    with (
+        patch.dict(sys.modules, {module.__name__: module}),
+        patch(
+            "vllm_ascend.attention.gdn.get_current_hardware_profile",
+            return_value=get_hardware_profile(AscendDeviceType.A5),
+        ),
+        patch("vllm_ascend.attention.gdn.signature", side_effect=ValueError) as probe,
+    ):
+        assert _get_fla_gdn_prefill_op() is kernel
+        for _ in range(2):
+            assert not _fla_prefill_exports_checkpoints(kernel, torch.bfloat16)
+        assert probe.call_count == 2  # One probe for beta, one for checkpoint support.

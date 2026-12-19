@@ -1,0 +1,8 @@
+pr: 25596
+entries:
+  - category: performance
+    text: >-
+      On A3 and A5, GDN prefill can now export internal checkpoints from the
+      fused FLA computation when the SSM cache uses BF16 and the installed
+      FLA operator supports intermediate states. The existing
+      gdn_internal_prefill_checkpoints option controls this behavior.

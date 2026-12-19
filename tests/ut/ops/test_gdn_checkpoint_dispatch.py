@@ -193,3 +193,101 @@ def test_chunk_forward_only_returns_converted_intermediates_when_requested(monke
         assert result[4] is q
         torch.testing.assert_close(result[5], h)
         torch.testing.assert_close(result[6], v_new)
+
+
+@pytest.mark.parametrize("chunk_size", [32, 64])
+def test_fla_checkpoint_selection(chunk_size):
+    lengths = [2 * chunk_size + 1, 0, chunk_size, chunk_size + 1]
+    cu = torch.tensor([0, lengths[0], lengths[0], sum(lengths[:3]), sum(lengths)])
+    offsets = torch.tensor([2 * chunk_size, 0, chunk_size, chunk_size])
+    # The compacted sequences have 3, 1 and 2 chunks respectively.
+    h = torch.arange(6, dtype=torch.bfloat16).view(1, 6, 1, 1, 1)
+    final = torch.arange(10, 14, dtype=torch.float32).view(4, 1, 1, 1)
+
+    selected = gdn_checkpoint.select_fla_checkpoint_states(h, final, cu, offsets, chunk_size)
+    torch.testing.assert_close(selected[[0, 2, 3]].flatten(), torch.tensor([2.0, 12.0, 5.0]))
+
+
+@pytest.mark.parametrize("chunk32", [False, True])
+def test_fla_checkpoint_export(monkeypatch, chunk32):
+    chunk_size = 32 if chunk32 else 64
+    final = torch.ones(1, 2, 4, 4)
+    h = torch.arange(64, dtype=torch.bfloat16).view(1, 2, 2, 4, 4)
+    metadata = SimpleNamespace(
+        checkpoint=SimpleNamespace(checkpoint_offsets=torch.tensor([chunk_size])),
+        prefill_query_start_loc=torch.tensor([0, 2 * chunk_size]),
+    )
+    layer = SimpleNamespace(
+        kv_cache=(torch.empty(2, 3, 4), torch.empty(2, 2, 4, 4)),
+        _checkpoint_exporter=SimpleNamespace(export=Mock()),
+    )
+    monkeypatch.setattr(
+        gdn_checkpoint, "get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda capability: chunk32)
+    )
+
+    gdn_checkpoint.export_fla_checkpoint_states(layer, metadata, torch.empty(2 * chunk_size, 4), h, final)
+
+    selected = layer._checkpoint_exporter.export.call_args.kwargs["recurrent_checkpoint"]
+    torch.testing.assert_close(selected, h[:, 1].to(torch.float32))
+
+
+def test_prebuilt_chunk_selection_matches_fallback():
+    lens = [96, 64, 128]
+    offsets = [64, 64, 32]
+    sel = gdn_checkpoint.prepare_fla_checkpoint_selection(lens, offsets, 32, torch.device("cpu"))
+    args = (
+        torch.arange(9.0).view(1, 9, 1, 1, 1),
+        torch.full((3, 1, 1, 1), -1.0),
+        torch.tensor([0, 96, 160, 288]),
+        torch.tensor(offsets),
+        32,
+    )
+    got = gdn_checkpoint.select_fla_checkpoint_states(*args, selection=sel)
+    torch.testing.assert_close(got, gdn_checkpoint.select_fla_checkpoint_states(*args))
+    assert got.flatten().tolist() == [2.0, -1.0, 6.0]
+
+
+@pytest.mark.parametrize("chunk_size", [32, 64])
+@pytest.mark.parametrize(
+    "direct,at_end,transpose", [(True, False, False), (False, False, False), (True, True, False), (True, False, True)]
+)
+def test_fla_export_recurrent_rows(monkeypatch, chunk_size, direct, at_end, transpose):
+    lens = [2 * chunk_size, 3 * chunk_size]
+    offsets = [chunk_size, 3 * chunk_size if at_end else 2 * chunk_size]
+    cu = torch.tensor([0, lens[0], sum(lens)])
+    h = torch.arange(20, dtype=torch.bfloat16).view(1, 5, 1, 2, 2)
+    if transpose:
+        h = h.transpose(-1, -2)
+    final = torch.full((2, 1, 2, 2), -1.0, dtype=h.dtype)
+    sel = gdn_checkpoint.prepare_fla_checkpoint_selection(lens, offsets, chunk_size, torch.device("cpu"))
+    metadata = SimpleNamespace(
+        checkpoint=SimpleNamespace(checkpoint_offsets=torch.tensor(offsets)),
+        prefill_query_start_loc=cu,
+        non_spec_prefill_metadata=SimpleNamespace(fla_checkpoint_selection=sel),
+    )
+    layer = SimpleNamespace(
+        kv_cache=(torch.empty(2, 3, 4), torch.empty_like(final)),
+        _ascend_checkpoint_rows=direct,
+        _checkpoint_exporter=SimpleNamespace(export=Mock()),
+    )
+    monkeypatch.setattr(
+        gdn_checkpoint,
+        "get_current_hardware_profile",
+        lambda: SimpleNamespace(supports=lambda capability: chunk_size == 32),
+    )
+    gdn_checkpoint.export_fla_checkpoint_states(layer, metadata, torch.empty(sum(lens), 4), h, final)
+    args = layer._checkpoint_exporter.export.call_args.kwargs
+    states = args["recurrent_checkpoint"]
+    if direct and not at_end and not transpose:
+        assert states.data_ptr() == h.data_ptr()
+        states = states.index_select(0, args["recurrent_rows"])
+    else:
+        assert "recurrent_rows" not in args
+    torch.testing.assert_close(states[0], h[0, 1])
+    torch.testing.assert_close(states[1], final[1] if at_end else h[0, 4])
+
+
+def test_empty_row_does_not_disable_direct_fla_export():
+    sel = gdn_checkpoint.prepare_fla_checkpoint_selection([0, 96, 0], [0, 64, 0], 32, torch.device("cpu"))
+    assert sel.is_final is None
+    assert sel.indices.tolist() == [0, 2, 2]
