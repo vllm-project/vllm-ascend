@@ -1,4 +1,0 @@
-pr: 27060
-entries:
-  - category: documentation
-    text: Added 950DT DeepInfer recipes for DeepSeek-V4.1-Flash-1214 with separate 1P1D presets for direct KV transfer and Memcache pooling.
