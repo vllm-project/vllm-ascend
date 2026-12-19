@@ -380,7 +380,10 @@ class AscendModelState(DefaultModelState):
             # No captured model graph reaches the break threshold and every step
             # fits a captured graph, so neither a break nor an eager replay batch
             # can select these graphs; skip the capture instead of paying for
-            # graphs that are never used.
+            # graphs that are never used. Keep the graphs when eager prefill steps
+            # can exceed the capture range: those steps replay them regardless of
+            # the threshold, so a threshold-only "off" configuration still uses
+            # the inner graphs for eager prefills.
             logger.info_once(
                 "Decoder bounded replay: no captured graph (%d tokens) reaches the trim threshold (%d)",
                 compilation.max_cudagraph_capture_size,
