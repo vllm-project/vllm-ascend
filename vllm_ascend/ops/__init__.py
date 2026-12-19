@@ -16,11 +16,16 @@
 #
 
 import torch
+from vllm.model_executor.layers.linear import RowParallelLinear
 from vllm.triton_utils import HAS_TRITON
 
 import vllm_ascend.ops.fused_moe.fused_moe  # noqa
 import vllm_ascend.ops.layernorm  # noqa
 import vllm_ascend.ops.register_custom_ops  # noqa
+
+# Keep releases without the upstream fused GEMM-comm framework importable.
+if hasattr(RowParallelLinear, "init_fused_gemm_comms"):
+    import vllm_ascend.ops.fused_gemm_comm  # noqa: F401
 
 if HAS_TRITON:
     from vllm.model_executor.layers.rotary_embedding import mrope_vit_setup
