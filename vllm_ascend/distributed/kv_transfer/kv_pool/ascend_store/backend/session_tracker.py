@@ -93,8 +93,10 @@ class LayerwiseSessionTracker:
         with self._lock:
             if succeeded:
                 self._load_key_owners.setdefault(key, set()).update(req_ids)
-            else:
-                self._load_key_owners.pop(key, None)
+            elif owners := self._load_key_owners.get(key):
+                owners.difference_update(req_ids)
+                if not owners:
+                    del self._load_key_owners[key]
 
     def release_failed_get_attempts(
         self,

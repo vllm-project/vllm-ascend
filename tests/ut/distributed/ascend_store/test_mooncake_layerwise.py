@@ -405,6 +405,15 @@ class TestLayerwiseSessionTracker(unittest.TestCase):
             [("shared", 0), ("pending", 1)],
         )
 
+    def test_failed_get_status_preserves_another_requests_session(self):
+        tracker = LayerwiseSessionTracker()
+        tracker.record_get_result("shared", {"r1", "r2"}, succeeded=True)
+        tracker.record_get_result("shared", {"r2"}, succeeded=False)
+
+        self.assertEqual(tracker.release_for_retry({"r2"}), [])
+        self.assertEqual(tracker.release_terminal({"r1"}), ["shared"])
+        self.assertEqual(tracker.release_terminal({"r1"}), [])
+
     def test_failed_get_attempt_preserves_unrelated_shared_owner(self):
         tracker = LayerwiseSessionTracker()
         tracker.prepare_load_entries("old-owner", [("shared", 0)])
