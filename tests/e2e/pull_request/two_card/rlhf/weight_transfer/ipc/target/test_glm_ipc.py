@@ -17,8 +17,8 @@ from tests.e2e.common.rlhf.weight_transfer.npu_ipc import (
 
 
 @pytest.mark.parametrize(
-    ("case", "packed"),
+    ("case", "packed", "reload_mode"),
     pytest_model_cases(GLM51_CASE, GLM53_FLASH_CASE),
 )
-def test_npu_ipc_weight_transfer_transaction(case: WeightUpdateModelCase, packed: bool):
-    run_npu_ipc_weight_transfer_transaction(case, packed)
+def test_npu_ipc_weight_transfer_transaction(case: WeightUpdateModelCase, packed: bool, reload_mode: str | None):
+    run_npu_ipc_weight_transfer_transaction(case, packed, reload_mode=reload_mode)

@@ -9,6 +9,7 @@ import json
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from functools import partial
+from itertools import product
 from typing import TYPE_CHECKING, Any
 
 from vllm import envs
@@ -577,7 +578,7 @@ def pytest_model_cases(
     *model_cases: WeightUpdateModelCase,
     backend: str = "npu_ipc",
     packed_modes: tuple[bool, ...] = (False,),
-    reload_modes: tuple[str, ...] = (),
+    reload_modes: tuple[str | None, ...] = (None,),
 ) -> list[Any]:
     """Select coverage and mark known limitations before entering a runner."""
     # Case data and adapters remain usable without importing pytest.
@@ -586,16 +587,13 @@ def pytest_model_cases(
     if backend not in ("npu_ipc", "hccl"):
         raise ValueError(f"Unsupported weight transfer backend: {backend}")
     parameters = []
-    for packed in packed_modes:
-        for case in model_cases:
-            marks = [pytest.mark.e2e_model(case.model)]
-            reason = case.skip_reason or (PACKED_LANE_SKIP_REASON if packed else None)
-            if reason:
-                marks.append(pytest.mark.skip(reason=f"{case.id}: {reason}"))
-            case_id = f"{'packed' if packed else 'unpacked'}-{case.id}"
-            if not reload_modes:
-                parameters.append(pytest.param(case, packed, id=case_id, marks=marks))
-                continue
-            for mode in reload_modes:
-                parameters.append(pytest.param(case, packed, mode, id=f"{case_id}-{mode}", marks=marks))
+    for packed, case, mode in product(packed_modes, model_cases, reload_modes):
+        marks = [pytest.mark.e2e_model(case.model)]
+        reason = case.skip_reason or (PACKED_LANE_SKIP_REASON if packed else None)
+        if reason:
+            marks.append(pytest.mark.skip(reason=f"{case.id}: {reason}"))
+        case_id = f"{'packed' if packed else 'unpacked'}-{case.id}"
+        if mode is not None:
+            case_id += f"-{mode}"
+        parameters.append(pytest.param(case, packed, mode, id=case_id, marks=marks))
     return parameters
