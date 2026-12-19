@@ -95,6 +95,10 @@ from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_reduce_scatter,
     sp_shard,
 )
+from vllm_ascend.models.deepseek_v41.encoder_only_prefill import (
+    DSV41_ENCODER_ONLY_BOUNDARY_LAYER,
+    is_dsv41_encoder_only_prefill_instance,
+)
 from vllm_ascend.models.deepseek_v41.mega_mhc import mega_mhc, mega_mhc_qkv
 from vllm_ascend.models.deepseek_v41.mega_mhc_moe import mega_mhc_moe
 from vllm_ascend.ops.dsa import AscendDeepseekSparseAttention, DSAModules
@@ -1177,6 +1181,8 @@ class DeepseekV41DecoderLayer(nn.Module):
         config=None,
         topk_indices_buffer: torch.Tensor | None = None,
         is_draft_layer: bool = False,
+        *,
+        is_encoder_only_p_boundary_layer: bool = False,
     ) -> None:
         super().__init__()
 
@@ -1211,13 +1217,15 @@ class DeepseekV41DecoderLayer(nn.Module):
             reduce_results=not self.use_sequence_parallel,
         )
 
-        self.mlp = DeepseekV41MoE(
-            config=config,
-            parallel_config=parallel_config,
-            quant_config=quant_config,
-            prefix=f"{prefix}.mlp",
-            is_draft_layer=is_draft_layer,
-        )
+        self.mlp = None
+        if not is_encoder_only_p_boundary_layer:
+            self.mlp = DeepseekV41MoE(
+                config=config,
+                parallel_config=parallel_config,
+                quant_config=quant_config,
+                prefix=f"{prefix}.mlp",
+                is_draft_layer=is_draft_layer,
+            )
         self.use_deepgemm_mega_mhc = (
             config.hc_mult == 4
             and config.hidden_size % 1024 == 0
@@ -1226,7 +1234,8 @@ class DeepseekV41DecoderLayer(nn.Module):
             and not _uses_masked_mc2_graph(vllm_config, self.mlp.experts.moe_config, is_draft_layer)
         )
         self.input_layernorm = RMSNorm(config.hidden_size, eps=self.norm_eps)
-        self.post_attention_layernorm = RMSNorm(config.hidden_size, eps=self.norm_eps)
+        if not is_encoder_only_p_boundary_layer:
+            self.post_attention_layernorm = RMSNorm(config.hidden_size, eps=self.norm_eps)
         self.routed_scaling_factor = getattr(config, "routed_scaling_factor", 1.0)
         self.hc_mult = hc_mult = config.hc_mult
         self.hc_sinkhorn_iters = config.hc_sinkhorn_iters
@@ -1234,11 +1243,12 @@ class DeepseekV41DecoderLayer(nn.Module):
         mix_hc = (2 + hc_mult) * hc_mult
         hc_dim = hc_mult * config.hidden_size
         self.hc_attn_fn = nn.Parameter(torch.empty(mix_hc, hc_dim, dtype=torch.float32))
-        self.hc_ffn_fn = nn.Parameter(torch.empty(mix_hc, hc_dim, dtype=torch.float32))
         self.hc_attn_base = nn.Parameter(torch.empty(mix_hc, dtype=torch.float32))
-        self.hc_ffn_base = nn.Parameter(torch.empty(mix_hc, dtype=torch.float32))
         self.hc_attn_scale = nn.Parameter(torch.empty(3, dtype=torch.float32))
-        self.hc_ffn_scale = nn.Parameter(torch.empty(3, dtype=torch.float32))
+        if not is_encoder_only_p_boundary_layer:
+            self.hc_ffn_fn = nn.Parameter(torch.empty(mix_hc, hc_dim, dtype=torch.float32))
+            self.hc_ffn_base = nn.Parameter(torch.empty(mix_hc, dtype=torch.float32))
+            self.hc_ffn_scale = nn.Parameter(torch.empty(3, dtype=torch.float32))
         # Leave the TP partial sums for the reduce-scatter below. The mHC
         # and MoE paths then stay sharded between attention calls.
         if self.use_sequence_parallel:
@@ -1390,12 +1400,19 @@ class DeepseekV41DecoderLayer(nn.Module):
         metadata = impl._get_layer_metadata(context.attn_metadata)
         return 0 < metadata.swa.num_actual_tokens <= x.shape[0] and impl._pure_decode(metadata.swa)
 
-    def write_kv(self, hidden_states, pre_mix, positions, input_ids=None):
-        """Project the attention input and write this layer's cache only."""
-        assert not self.use_sequence_parallel and self.prefill_context_parallel_size == 1
-        del positions, input_ids
+    def prepare_kv_input(self, hidden_states, pre_mix, positions):
         x, _ = self._prepare_attention_input(hidden_states, pre_mix)
+        if self.use_sequence_parallel:
+            # Cache slot mappings address all token rows in the batch.
+            x = sp_all_gather(x)[: positions.shape[0]]
+        return x
+
+    def write_kv(self, hidden_states, pre_mix, positions, input_ids=None):
+        """Write this layer's cache and return the projected attention input."""
+        assert self.prefill_context_parallel_size == 1
+        x = self.prepare_kv_input(hidden_states, pre_mix, positions)
         self.self_attn.write_kv(x)
+        return x
 
     def forward(
         self,
@@ -1408,6 +1425,10 @@ class DeepseekV41DecoderLayer(nn.Module):
         mhc_state: DecoderMHCState | None = None,
         next_layer: DeepseekV41DecoderLayer | None = None,
     ):
+        assert self.mlp is not None, (
+            "Full forward() is unavailable on the encoder-only P boundary layer. "
+            "Call write_kv() for normal requests and prepare_kv_input() during startup profiling."
+        )
         packed_qkv = None
         if mhc_state is None or mhc_state.attention_inputs is None:
             x, attn_mixes = self._prepare_attention_input(hidden_states, pre_mix)
@@ -1445,6 +1466,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
     _engram_edp_buffer: EngramEpdBuffer | None = None
     _engram_use_packed_wkv: bool = False
     _engram_overlap_explicit: bool = False
+    _encoder_only_prefill = False
 
     @close_engram_on_init_failure(("_engram_remote_reader",), ("engram_offload_pool",))
     def __init__(self, *, vllm_config, prefix=""):
@@ -1452,6 +1474,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
         config = normalize_deepseek_v41_config(vllm_config.model_config.hf_config)
         quant_config = vllm_config.quant_config
         self.config = config
+        self._encoder_only_prefill = is_dsv41_encoder_only_prefill_instance(vllm_config)
         self.has_engram = _engram_enabled_for_runtime(config, vllm_config)
         self.device = current_platform.device_type
         self.use_sequence_parallel_moe = vllm_config.parallel_config.use_sequence_parallel_moe
@@ -1481,10 +1504,17 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
             )
         else:
             self.embed_tokens = PPMissingLayer()
+        encoder_only_boundary_layer_num = DSV41_ENCODER_ONLY_BOUNDARY_LAYER
+        num_layers = encoder_only_boundary_layer_num + 1 if self._encoder_only_prefill else config.num_hidden_layers
         self.start_layer, self.end_layer, self.layers = make_layers(
-            config.num_hidden_layers,
+            num_layers,
             lambda prefix: self.decoder_layer_cls(
-                vllm_config, prefix, config=config, topk_indices_buffer=topk_indices_buffer
+                vllm_config,
+                prefix,
+                config=config,
+                topk_indices_buffer=topk_indices_buffer,
+                is_encoder_only_p_boundary_layer=self._encoder_only_prefill
+                and prefix.rsplit(".", 1)[-1] == str(encoder_only_boundary_layer_num),
             ),
             prefix=f"{prefix}.layers",
         )
@@ -1728,7 +1758,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
             self.register_buffer("engram_rotation", engram_rotation, persistent=False)
 
             self.decoder_replay_start = self.end_layer
-            self.decoder_replay_layers = make_decoder_replay(self, vllm_config)
+            self.decoder_replay_layers = None if self._encoder_only_prefill else make_decoder_replay(self, vllm_config)
             self.decoder_replay_layer_name: str | None = None
             if self.decoder_replay_layers is not None:
                 self.decoder_replay_layer_name = f"{prefix}.decoder_replay" if prefix else "decoder_replay"
@@ -1785,7 +1815,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
         return tuple(
             layer_id
             for layer_id in self.config.engram_layer_ids
-            if not isinstance(self.layers[layer_id], PPMissingLayer)
+            if self.start_layer <= layer_id < self.end_layer and not isinstance(self.layers[layer_id], PPMissingLayer)
         )
 
     def _init_routing_input_ids_cache(self, vllm_config: VllmConfig) -> None:
@@ -1812,6 +1842,8 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
         ):
             buffer = None
             for layer in self.layers[start:end]:
+                if layer.mlp is None:
+                    continue
                 router = layer.mlp.experts.router
                 if router.tid2eid is None and router.bias_vl is None:
                     continue
@@ -2451,6 +2483,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
     ):
         use_sequence_parallel = getattr(self, "use_sequence_parallel", False)
         pp_group = get_pp_group()
+        encoder_only_prefill = self._encoder_only_prefill
         full_num_tokens = positions.shape[0]
         if pp_group.is_first_rank:
             hidden_states = inputs_embeds if inputs_embeds is not None else self.embed_input_ids(input_ids)
@@ -2502,9 +2535,11 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
         last_layer = None
         image_token_mask = prepare_mega_gate_image_mask(input_ids, self.config) if input_ids is not None else None
         mhc_state = DecoderMHCState(image_token_mask=image_token_mask)
-        fusion_end = self.end_layer if self.decoder_replay_layers is None else self.decoder_replay_start
+        layer_end = DSV41_ENCODER_ONLY_BOUNDARY_LAYER if encoder_only_prefill else self.end_layer
+        fusion_end = layer_end if self.decoder_replay_layers is None else self.decoder_replay_start
         aux_hidden_states = get_pp_transport_tensors(intermediate_tensors, PPTransportDataType.AUX_HIDDEN_STATES)
-        for layer in islice(self.layers, self.start_layer, self.end_layer):
+        aux_layers = () if encoder_only_prefill else self.aux_hidden_state_layers
+        for layer in islice(self.layers, self.start_layer, layer_end):
             if self.decoder_replay_layers is not None and layer.layer_idx == self.decoder_replay_start:
                 assert self.decoder_replay_layer_name is not None
                 num_late_aux = sum(
@@ -2527,7 +2562,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
             last_layer = layer
             # Checkpoint IDs are zero-based. Capture the residual entering
             # the selected layer, before its Engram and attention updates.
-            if layer.layer_idx in self.aux_hidden_state_layers:
+            if layer.layer_idx in aux_layers:
                 aux_hidden_state = hidden_states.mean(dim=1)
                 if use_sequence_parallel:
                     aux_hidden_state = sp_all_gather(aux_hidden_state)[:full_num_tokens]
@@ -2567,6 +2602,15 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                 positions, hidden_states, pre_mix, None, input_ids=input_ids, next_layer=next_layer, mhc_state=mhc_state
             )
         self.shared_attention_state.reset()
+        # The loop stops before L20 in encoder-only prefill because L20 has no MoE.
+        # L20 uses L19's output to prepare the attention input and writes KV
+        # before returning if attention metadata is available.
+        if encoder_only_prefill:
+            boundary_layer = self.layers[layer_end]
+            if get_forward_context().attn_metadata is None:
+                # Startup profiles MoE and the boundary input before KV caches exist.
+                return boundary_layer.prepare_kv_input(hidden_states, pre_mix, positions)
+            return boundary_layer.write_kv(hidden_states, pre_mix, positions, input_ids)
         if not pp_group.is_last_rank:
             if use_sequence_parallel:
                 hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
@@ -2712,6 +2756,8 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
             # Set MoE hyperparameters
             self.num_moe_layers = self.config.num_hidden_layers
             self.set_moe_parameters()
+            if self.model._encoder_only_prefill:
+                self.num_moe_layers = len(self.moe_layers)
             from vllm_ascend.ascend_forward_context import MoECommType
             from vllm_ascend.ops.fused_moe.moe_comm_method import get_moe_comm_method
 
@@ -2760,7 +2806,12 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
         self.model.retire_engram_lookups(reset_events=reset_events)
 
     def get_model_state_cls(self):
-        """V2 runner states read token_lookback_depth and drive engram inputs."""
+        """Select the v2 model state for this model's serving mode."""
+        if self.model._encoder_only_prefill:
+            from vllm_ascend.models.deepseek_v41.encoder_only_prefill import DeepseekV41EncoderOnlyPrefillModelState
+
+            return DeepseekV41EncoderOnlyPrefillModelState
+
         from vllm_ascend.models.deepseek_v41.engram.model_state import EngramModelState
 
         return EngramModelState
@@ -2787,6 +2838,8 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
         if self.use_flashmla:
             self.model.shared_attention_state.begin_flashmla_forward()
         if engram_query_start_loc is not None:
+            if self.model._encoder_only_prefill:
+                raise ValueError("Encoder-only prefill requires eager execution.")
             with self.model.captured_engram_inputs(
                 input_ids, positions, lookback_token_ids, engram_query_start_loc, engram_valid_token_count
             ) as graph_inputs:
@@ -2957,6 +3010,16 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
                 name = name.replace(".attn_norm.", ".input_layernorm.")
             if name.endswith(".scale"):
                 name = name.replace(".scale", ".weight_scale")
+
+            if self.model._encoder_only_prefill and name.startswith("model.layers."):
+                layer_number, _, layer_weight = name.removeprefix("model.layers.").partition(".")
+                layer_idx = int(layer_number)
+                if layer_idx >= self.model.end_layer:
+                    continue
+                if layer_idx == DSV41_ENCODER_ONLY_BOUNDARY_LAYER and layer_weight.startswith(
+                    ("mlp.", "post_attention_layernorm.", "hc_ffn_")
+                ):
+                    continue
 
             if "rotary_emb.inv_freq" in name:
                 continue

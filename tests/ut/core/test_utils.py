@@ -695,6 +695,25 @@ class TestIsRlWeightUpdateEnabled(TestBase):
             self.assertTrue(utils.is_rl_weight_update_enabled(self._vllm_config(SimpleNamespace(backend="npu_ipc"))))
 
 
+@pytest.mark.parametrize(("encoder_only", "expected"), [(True, 64), (False, 128)])
+def test_refresh_block_size_for_encoder_only_pd(encoder_only, expected):
+    config = SimpleNamespace(
+        cache_config=SimpleNamespace(block_size=64, cache_dtype="auto", enable_prefix_caching=True),
+        model_config=SimpleNamespace(
+            architecture="DeepseekV41ForCausalLM",
+            hf_config=SimpleNamespace(model_type="deepseek_v41"),
+            is_hybrid=False,
+        ),
+        scheduler_config=SimpleNamespace(enable_chunked_prefill=True),
+        speculative_config=None,
+        additional_config={"dsv41_encoder_only_prefill": encoder_only},
+    )
+
+    utils.refresh_block_size(config)
+
+    assert config.cache_config.block_size == expected
+
+
 @pytest.fixture
 def physical_device_lookup():
     with mock.patch("vllm.platforms.current_platform") as platform:

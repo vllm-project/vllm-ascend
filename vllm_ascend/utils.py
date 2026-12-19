@@ -1812,6 +1812,12 @@ def refresh_block_size(vllm_config):
             cache_config.block_size = 32
         return
 
+    if cache_config.block_size == 64:
+        from vllm_ascend.models.deepseek_v41.encoder_only_prefill import preserves_encoder_only_block_size
+
+        if preserves_encoder_only_block_size(vllm_config):
+            return
+
     if model_config.is_hybrid:
         # Hybrid attention+mamba models rely on the model-specific sizing
         # logic rather than the generic platform default.
