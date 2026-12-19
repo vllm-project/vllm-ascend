@@ -241,3 +241,227 @@ def test_rotating_handler_keeps_current_file_on_open_failure(tmp_path):
         assert next_file.read_text(encoding="utf-8").splitlines() == ["after rotation recovers"]
     finally:
         handler.close()
+
+
+def _restore_file_logging_state(module_state):
+    logger_module, (saved_configured, saved_handler) = module_state
+    if logger_module._file_handler is not None and logger_module._file_handler is not saved_handler:
+        logging.getLogger("vllm").removeHandler(logger_module._file_handler)
+        logging.getLogger("vllm_ascend").removeHandler(logger_module._file_handler)
+        logger_module._file_handler.close()
+    logger_module._file_logging_configured = saved_configured
+    logger_module._file_handler = saved_handler
+
+
+def test_file_logging_disabled_env_skips_setup(monkeypatch, tmp_path):
+    import vllm_ascend.logger as logger_module
+
+    monkeypatch.setenv("VLLM_ASCEND_FILE_LOGGING", "0")
+    monkeypatch.delenv("VLLM_ASCEND_FILE_LOGGING_LEVEL", raising=False)
+    monkeypatch.delenv("VLLM_ASCEND_FILE_LOGGING_MAX_FILES", raising=False)
+    monkeypatch.setattr(logger_module, "_file_logging_configured", False)
+    monkeypatch.setattr(logger_module, "_file_handler", None)
+
+    before = len(logging.getLogger("vllm").handlers)
+    logger_module.configure_ascend_file_logging(str(tmp_path))
+
+    assert len(logging.getLogger("vllm").handlers) == before
+    assert not logger_module._file_logging_configured
+    assert logger_module._file_handler is None
+    assert not list(tmp_path.glob("*.log"))
+
+
+def test_disable_removes_previously_installed_handler(monkeypatch, tmp_path):
+    import vllm_ascend.logger as logger_module
+
+    monkeypatch.setenv("VLLM_ASCEND_FILE_LOGGING", "1")
+    monkeypatch.delenv("VLLM_ASCEND_FILE_LOGGING_LEVEL", raising=False)
+    monkeypatch.delenv("VLLM_ASCEND_FILE_LOGGING_MAX_FILES", raising=False)
+    monkeypatch.setattr(logger_module, "_file_logging_configured", False)
+    monkeypatch.setattr(logger_module, "_file_handler", None)
+
+    vllm_logger = logging.getLogger("vllm")
+    ascend_logger = logging.getLogger("vllm_ascend")
+    logger_module.configure_ascend_file_logging(str(tmp_path))
+    handler = logger_module._file_handler
+    assert handler is not None
+    assert handler in vllm_logger.handlers
+    assert handler in ascend_logger.handlers
+
+    monkeypatch.setenv("VLLM_ASCEND_FILE_LOGGING", "0")
+    logger_module.configure_ascend_file_logging(str(tmp_path))
+
+    assert logger_module._file_handler is None
+    assert not logger_module._file_logging_configured
+    assert handler not in vllm_logger.handlers
+    assert handler not in ascend_logger.handlers
+    handler.close()
+
+
+def test_env_level_is_independent_of_console_level(monkeypatch, tmp_path):
+    import vllm_ascend.logger as logger_module
+
+    vllm_logger = logging.getLogger("vllm")
+    console_handler = logging.StreamHandler()
+    console_handler.setLevel(logging.WARNING)
+    monkeypatch.setattr(vllm_logger, "handlers", [console_handler])
+    monkeypatch.setenv("VLLM_ASCEND_FILE_LOGGING_LEVEL", "DEBUG")
+    monkeypatch.delenv("VLLM_ASCEND_FILE_LOGGING_MAX_FILES", raising=False)
+    monkeypatch.setattr(logger_module, "_file_logging_configured", False)
+    monkeypatch.setattr(logger_module, "_file_handler", None)
+    saved = (logger_module._file_logging_configured, logger_module._file_handler)
+    try:
+        logger_module._setup_file_logging(str(tmp_path))
+        file_handler = vllm_logger.handlers[-1]
+        assert file_handler.level == logging.DEBUG
+        # The console handler level must be untouched.
+        assert console_handler.level == logging.WARNING
+    finally:
+        _restore_file_logging_state((logger_module, saved))
+
+
+def test_level_follows_console_when_env_unset(monkeypatch, tmp_path):
+    import vllm_ascend.logger as logger_module
+
+    vllm_logger = logging.getLogger("vllm")
+    console_handler = logging.StreamHandler()
+    console_handler.setLevel(logging.WARNING)
+    monkeypatch.setattr(vllm_logger, "handlers", [console_handler])
+    monkeypatch.setenv("VLLM_ASCEND_FILE_LOGGING_LEVEL", "")
+    monkeypatch.delenv("VLLM_ASCEND_FILE_LOGGING_MAX_FILES", raising=False)
+    monkeypatch.setattr(logger_module, "_file_logging_configured", False)
+    monkeypatch.setattr(logger_module, "_file_handler", None)
+    saved = (logger_module._file_logging_configured, logger_module._file_handler)
+    try:
+        logger_module._setup_file_logging(str(tmp_path))
+        file_handler = vllm_logger.handlers[-1]
+        assert file_handler.level == logging.WARNING
+    finally:
+        _restore_file_logging_state((logger_module, saved))
+
+
+def test_prune_keeps_newest_and_protects_open_file(tmp_path):
+    from vllm_ascend.logger import _prune_old_log_files
+
+    protected = tmp_path / "vllm_ascend_20250101_000000_1.log"
+    # The protected file has the *oldest* mtime: retention must still keep it.
+    for i, name in enumerate(
+        [
+            "vllm_ascend_20250101_000000_1.log",
+            "vllm_ascend_20250102_000000_1.log",
+            "vllm_ascend_20250103_000000_1.log",
+            "vllm_ascend_20250104_000000_1.log",
+        ]
+    ):
+        path = tmp_path / name
+        path.write_text(f"content {i}", encoding="utf-8")
+        os.utime(path, (1_000_000 + i, 1_000_000 + i))
+    # A foreign file must never be considered for pruning.
+    (tmp_path / "unrelated.log").write_text("keep", encoding="utf-8")
+
+    _prune_old_log_files(str(tmp_path), keep=2, protect=str(protected))
+
+    remaining = sorted(p.name for p in tmp_path.iterdir())
+    assert protected.name in remaining
+    assert "vllm_ascend_20250103_000000_1.log" in remaining
+    assert "vllm_ascend_20250104_000000_1.log" in remaining
+    assert "vllm_ascend_20250102_000000_1.log" not in remaining
+    assert "unrelated.log" in remaining
+
+
+def test_prune_noop_below_limit(tmp_path):
+    from vllm_ascend.logger import _prune_old_log_files
+
+    for i in range(3):
+        path = tmp_path / f"vllm_ascend_2025010{i + 1}_000000_1.log"
+        path.write_text("x", encoding="utf-8")
+        os.utime(path, (1_000_000 + i, 1_000_000 + i))
+
+    _prune_old_log_files(str(tmp_path), keep=3)
+
+    assert len(list(tmp_path.iterdir())) == 3
+
+
+def test_rotate_prunes_old_segments(tmp_path):
+    from vllm_ascend.logger import RotatingAscendFileHandler
+
+    handler = RotatingAscendFileHandler(str(tmp_path), max_bytes=100, max_files=3)
+    handler.setFormatter(logging.Formatter("%(message)s"))
+    logger = logging.getLogger("test_retention_rotate")
+    logger.addHandler(handler)
+    logger.setLevel(logging.DEBUG)
+    try:
+        for i in range(300):
+            logger.info("line %04d padding to fill the segment", i)
+    finally:
+        logger.removeHandler(handler)
+        handler.close()
+
+    files = sorted(p.name for p in tmp_path.glob("*.log"))
+    assert len(files) <= 3
+    assert files[-1] == os.path.basename(handler.baseFilename)
+
+
+def test_rotate_without_retention_keeps_all_segments(tmp_path):
+    from vllm_ascend.logger import RotatingAscendFileHandler
+
+    handler = RotatingAscendFileHandler(str(tmp_path), max_bytes=100)
+    handler.setFormatter(logging.Formatter("%(message)s"))
+    logger = logging.getLogger("test_retention_off")
+    logger.addHandler(handler)
+    logger.setLevel(logging.DEBUG)
+    try:
+        for i in range(200):
+            logger.info("line %04d padding to fill the segment", i)
+    finally:
+        logger.removeHandler(handler)
+        handler.close()
+
+    assert len(list(tmp_path.glob("*.log"))) >= 2
+
+
+def test_positive_int_env_round_trip():
+    import vllm_ascend.envs as envs_ascend
+
+    var = "VLLM_ASCEND_FILE_LOGGING_MAX_FILES"
+    original = os.environ.get(var)
+    try:
+        os.environ.pop(var, None)
+        assert getattr(envs_ascend, var) is None
+        for value in ("1", "456"):
+            os.environ[var] = value
+            assert getattr(envs_ascend, var) == int(value)
+    finally:
+        if original is None:
+            os.environ.pop(var, None)
+        else:
+            os.environ[var] = original
+
+
+def test_positive_int_env_rejects_invalid_values():
+    import vllm_ascend.envs as envs_ascend
+
+    var = "VLLM_ASCEND_FILE_LOGGING_MAX_FILES"
+    original = os.environ.get(var)
+    try:
+        for value in ("0", "-1", "abc", "1.5"):
+            os.environ[var] = value
+            try:
+                getattr(envs_ascend, var)
+                raise AssertionError(f"{value!r} should have been rejected")
+            except ValueError as ctx:
+                assert var in str(ctx)
+    finally:
+        if original is None:
+            os.environ.pop(var, None)
+        else:
+            os.environ[var] = original
+
+
+def test_max_files_default_is_builtin(monkeypatch):
+    import vllm_ascend.logger as logger_module
+
+    monkeypatch.delenv("VLLM_ASCEND_FILE_LOGGING_MAX_FILES", raising=False)
+    assert logger_module._resolve_max_log_files() == logger_module._DEFAULT_MAX_LOG_FILES
+    monkeypatch.setenv("VLLM_ASCEND_FILE_LOGGING_MAX_FILES", "4")
+    assert logger_module._resolve_max_log_files() == 4

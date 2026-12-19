@@ -42,6 +42,29 @@ def _bool_env(name: str, default: bool) -> bool:
     raise ValueError(f"Invalid value for environment variable {name}: {raw!r}. Expected '0' or '1'.")
 
 
+def _positive_int_env(name: str, default: int | None) -> int | None:
+    """Parse a positive-integer environment variable.
+
+    Unset or empty values fall back to ``default``, which keeps
+    ``export VAR=`` from crashing. A value that does not parse as a positive
+    integer raises ValueError naming the variable, instead of failing inside
+    ``int()`` with an opaque message.
+    """
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    value = raw.strip()
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise ValueError(
+            f"Invalid value for environment variable {name}: {raw!r}. Expected a positive integer."
+        ) from exc
+    if parsed <= 0:
+        raise ValueError(f"Invalid value for environment variable {name}: {raw!r}. Expected a positive integer.")
+    return parsed
+
+
 # The begin-* and end* here are used by the documentation generator
 # to extract the used env vars.
 
@@ -90,6 +113,18 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
+    # Whether to write vllm_ascend file logs (vllm_ascend_<ts>_<pid>[_NNN].log)
+    # under ~/ascend/log/vllm_ascend (or ascend_log_path). Set to 0 to disable
+    # file logging entirely; when not set, file logging stays enabled.
+    "VLLM_ASCEND_FILE_LOGGING": lambda: _bool_env("VLLM_ASCEND_FILE_LOGGING", True),
+    # Log level for the file sink, independent of the console level
+    # (VLLM_LOGGING_LEVEL). If not set, the file sink follows the console
+    # handler level as before.
+    "VLLM_ASCEND_FILE_LOGGING_LEVEL": lambda: os.getenv("VLLM_ASCEND_FILE_LOGGING_LEVEL", None),
+    # Maximum number of vllm_ascend log files to keep in the log directory.
+    # Older rotated segments beyond this limit are deleted. Must be a positive
+    # integer; if not set, the built-in default (10) is used.
+    "VLLM_ASCEND_FILE_LOGGING_MAX_FILES": lambda: _positive_int_env("VLLM_ASCEND_FILE_LOGGING_MAX_FILES", None),
 }
 
 # end-env-vars-definition
