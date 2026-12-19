@@ -297,6 +297,7 @@ def _patch_block_pool() -> None:
         try:
             self.cached_block_hash_to_block = BlockHashToBlockMap(self.blocks)
         except TypeError:
+            logger.error("error happend when agent_hint_backend create cached_block_hash_to_block with kv cache block")
             self.cached_block_hash_to_block = BlockHashToBlockMap()
         self.cached_block_hashes_by_block = {}
         self.null_block = self.free_block_queue.popleft()

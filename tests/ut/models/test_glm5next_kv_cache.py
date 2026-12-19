@@ -180,13 +180,13 @@ def test_tail_manager_retains_one_private_block_until_free():
         )
     request = SimpleNamespace(request_id="a")
     if vllm_version_is("0.34.0"):
-        assert manager.cache_blocks(request, 131072) == ([], 0)
-        assert manager.cache_blocks(request, 131072, replay_boundary=16) == ([], 0)
+        assert manager.cache_blocks(request, 131072) is None
+        assert manager.cache_blocks(request, 131072, replay_boundary=16) is None
     else:
         assert manager.cache_blocks(request, 131072, replay_boundaries=()) is None
         assert manager.cache_blocks(request, 131072, replay_boundaries=[16]) is None
     if vllm_version_is("0.34.0"):
-    assert manager.cache_blocks(request, 131072, replay_boundaries=[16]) == ([], 0)
+        assert manager.cache_blocks(request, 131072, replay_boundaries=[16]) is None
     assert a[0].block_hash is None
     if vllm_version_is("0.34.0"):
         assert manager.get_num_common_prefix_blocks("a") == 0

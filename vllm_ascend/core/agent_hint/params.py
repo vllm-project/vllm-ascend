@@ -1,3 +1,4 @@
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -22,10 +23,19 @@ class ContextManagementParams:
 @dataclass
 class CacheControlParams:
     type: Literal["ephemeral"] = "ephemeral"  # 仅支持 ephemeral
-    ttl: float = 300.0  # 缓存保留时间（秒），默认5min，最大1h
+    ttl: float = 300.0  # 缓存保留时间（秒），默认5min
     msg_offset: int | None = None
     block_offset: int | None = None
     token_offset: int | None = None
+
+    def __post_init__(self) -> None:
+        if isinstance(self.ttl, bool) or not isinstance(self.ttl, (int, float)):
+            raise TypeError("agent_hint.cache_control.ttl must be a number")
+        self.ttl = float(self.ttl)
+        if not math.isfinite(self.ttl):
+            raise ValueError("agent_hint.cache_control.ttl must be finite")
+        if self.ttl < 0.0:
+            raise ValueError("agent_hint.cache_control.ttl must be non-negative")
 
 
 @dataclass

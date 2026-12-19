@@ -202,6 +202,10 @@ class SessionAwarePoolingManager(SessionEventListener):
         # 进行预取中的队列
         self.prefetch_running_queue: list[Request] = []
 
+        # Connector state is removed by request ID when a company request
+        # finishes, so later prefetch rounds must never reuse the same ID.
+        self._company_request_seq = 0
+
         self.block_size = hash_block_size
 
     def start(self) -> None:
@@ -255,10 +259,9 @@ class SessionAwarePoolingManager(SessionEventListener):
     def _submit_prefetch_to_scheduler(self, prefetch_req, matched_tokens):
         block_ids = prefetch_req.dest_block_ids
         if not block_ids:
-            hint = get_agent_hint_params(prefetch_req)
             logger.warning(
                 "Session %s has no allocated blocks, skipping prefetch",
-                hint.session_id if hint else None,
+                prefetch_req.session_id,
             )
             return
 
@@ -516,8 +519,9 @@ class SessionAwarePoolingManager(SessionEventListener):
         # update prefetch queue
         self.prefetch_waiting_queue = self.prefetch_waiting_queue[process_prefetch_count:]
         if num_unfinished_requests == 0 and len(self.prefetch_running_queue) > 0:
+            self._company_request_seq += 1
             company_req = Request(
-                request_id="prefetch_company_request",
+                request_id=f"prefetch_company_request_{self._company_request_seq}",
                 prompt_token_ids=[0] * 1,
                 sampling_params=SamplingParams.from_optional(max_tokens=1),
                 pooling_params=None,

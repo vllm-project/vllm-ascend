@@ -2149,8 +2149,8 @@ class KVPoolWorker(BaseKVPoolWorker):
         block_hashes: list[BlockHash],
         kv_cache_group_ids: list[int] | None = None,
         lazy: bool = False,
-    ) -> None:
-        """Remove the KV cache of the given tokens from the external pool."""
+    ) -> bool:
+        """Best-effort removal; partial success counts as success."""
         try:
             keys: list[str] = []
             kv_cache_group_ids = kv_cache_group_ids or [0]
@@ -2161,7 +2161,7 @@ class KVPoolWorker(BaseKVPoolWorker):
                 keys.extend(self._expand_lookup_keys_by_rank(group_keys, group_id))
 
             if not keys:
-                return
+                return True
             logger.debug(
                 "KV pool worker removes request token_len=%d groups=%s keys=%d sample_keys=%s",
                 token_len,
@@ -2170,12 +2170,29 @@ class KVPoolWorker(BaseKVPoolWorker):
                 keys[:3],
             )
             remove_fn = getattr(self.m_store, "remove", None)
-            if remove_fn is not None:
+            if remove_fn is None:
+                logger.error("KV store backend does not support removal")
+                return False
                 res = remove_fn(keys, lazy)
                 logger.debug(
                     "KVPoolWorker.remove: nums of block hash: %d, results: %s",
                     len(block_hashes),
                     res,
                 )
+            if res is False:
+                return False
+            if isinstance(res, list):
+                if len(res) != len(keys):
+                    logger.error(
+                        "KV store backend returned an invalid remove response: keys=%d results=%s",
+                        len(keys),
+                        res,
+                    )
+                    return False
+                if not any(code == 0 for code in res):
+                    logger.error("KV store backend failed to remove any key: results=%s", res)
+                    return False
+            return True
         except Exception as e:
             logger.error("Failed to remove KV pool keys: %s", e)
+            return False

@@ -329,7 +329,7 @@ class AgentHintFreeKVCacheBlockQueue(FreeKVCacheBlockQueue):
             else:
                 self.zone_c_end = None
 
-    def lazy_scan_zone_c(self, check_ttl) -> None:
+    def lazy_scan_zone_c(self, check_ttl: bool) -> None:
         """Lazy TTL expiry: pop expired blocks from the C-zone min-heap and
         promote them to zone A or B.
 

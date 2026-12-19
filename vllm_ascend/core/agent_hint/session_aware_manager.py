@@ -215,7 +215,7 @@ class SessionAwareManager:
           刷新 ephemeral TTL（取更晚的过期时间）。
         """
         now = time.monotonic()
-        newly_protected_hashes: list[tuple(int, list[BlockHash])] = []
+        newly_protected_hashes: list[tuple[int, BlockHash]] = []
         newly_protected_ttl: float = 0.0
         protected_block_hashes: list[BlockHash] = []
 
@@ -1122,10 +1122,10 @@ class TTLManager:
 
     def register(
         self,
-        block_infos: list[tuple(int, list[BlockHash])],
+        block_infos: list[tuple[int, list[BlockHash]]],
         session_id: str,
         expire_at: float,
-        protected_block_hashes: list[BlockHash] = None,
+        protected_block_hashes: list[BlockHash] | None = None,
     ) -> None:
         """注册或更新一个 block 的 TTL。
 
@@ -1168,12 +1168,11 @@ class TTLManager:
             entry = self._entries[protected_key]
             self._spm_notify_func("session_blocks_protected", session_id=session_id, block_hashes=entry.block_hashes)
 
-    def remove(self, block_id: int, session_id: str, is_notify_spm: bool = True) -> None:
+    def remove(self, block_id: int, session_id: str) -> None:
         """显式移除一个 block 的 TTL 跟踪。
 
         同时从 ``_entries`` 和 timer wheel 中删除。如果不存在则静默忽略。
         """
-        block_id = block_id
         key = (block_id, session_id)
         if key in self._entries:
             entry = self._entries.pop(key)
@@ -1209,9 +1208,6 @@ class TTLManager:
                 else:
                     self._on_expired(entry.block_id, entry.session_id)
 
-
-def example_expired_callback(block_id: int, session_id: str) -> None:
-    logger.info(f"block_id {block_id} and session_id {session_id} is processing on TTL expiration")
 
 
 class SessionController:

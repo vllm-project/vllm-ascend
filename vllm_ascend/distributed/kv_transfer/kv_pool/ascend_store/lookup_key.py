@@ -290,7 +290,7 @@ class LookupKeyServer:
                             token_len = int.from_bytes(all_frames[1], byteorder="big")
                             kv_group_ids = self.decoder.decode([all_frames[2]])
                             lazy, hashes_str = self.decoder.decode(all_frames[3:])
-                            self.pool_worker.remove(
+                            removed = self.pool_worker.remove(
                                 token_len,
                                 hashes_str,
                                 kv_group_ids,
@@ -303,7 +303,7 @@ class LookupKeyServer:
                                 lazy,
                                 len(hashes_str),
                             )
-                            response = [RESP_OK]
+                            response = [RESP_OK] if removed else [RESP_ERR]
                         elif msg_type == DESCRIBE_SHARED_GROUPS_MSG:
                             shared = self.pool_worker.shared_pool
                             if shared is None:
