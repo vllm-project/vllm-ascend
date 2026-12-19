@@ -1,0 +1,10 @@
+pr: 27224
+entries:
+  - category: bugfix
+    text: >-
+      Fixed BF16 dense LoRA decoding with ACLGraph on Atlas A2/A3 producing
+      different token logprobs than eager execution when a single adapter slot
+      is used, including adapters whose scaling factor is not a power of two
+      (for example lora_alpha=24 with rank 16). Eager and ACLGraph results now
+      match for the affected projections.
+    hardware: [A2, A3]
