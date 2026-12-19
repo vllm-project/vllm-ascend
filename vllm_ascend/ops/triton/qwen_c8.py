@@ -22,6 +22,47 @@ def _mx_groups(x):
 def _qfa_prepare_kernel(
     q, k, v, reciprocal, slots, quant_q, q_scale, key_cache, scale_cache, value_cache,
     tokens, pages, KV_HEADS: tl.constexpr, PITCH: tl.constexpr, DECODE: tl.constexpr,
+):
+    # One contiguous 8-head Q group or one KV head per program.
+    pid = tl.program_id(0)
+    token = pid // (2 * KV_HEADS)
+    head = pid % KV_HEADS
+    lane = tl.arange(0, 32)
+    if pid % (2 * KV_HEADS) < KV_HEADS:
+        rows = tl.arange(0, 64)
+        src = (token * KV_HEADS + head) * 64 + rows
+        offsets = src[:, None] * 32 + lane[None, :]
+        x = tl.load(q + offsets).to(tl.float32)
+        q_bytes, q_scales = _mx_groups(x)
+        tl.store(quant_q + offsets, q_bytes)
+        if DECODE:
+            tl.store(q_scale + (head * tokens + token) * 64 + rows, q_scales)
+        else:
+            tl.store(q_scale + src, q_scales)
+    else:
+        slot = tl.load(slots + token).to(tl.int64)
+        if (slot >= 0) & (slot < pages * 512):
+            base = (slot >> 9) * PITCH
+            pos = (slot & 511).to(tl.int32)
+            group = tl.arange(0, 8)
+            channel = (head * 8 + group)[:, None] * 32 + lane[None, :]
+            index = token * (KV_HEADS * 256) + channel
+            key = tl.load(k + index).to(tl.float32)
+            value = tl.load(v + index).to(tl.float32)
+            key_bytes, k_scales = _mx_groups(key)
+            scaled = value * tl.load(reciprocal + channel).to(tl.float32)
+            value_bytes = tl.minimum(tl.maximum(scaled, -448.0), 448.0).to(tl.float8e4nv)
+            dst = ((head * 8 + group) * 512 + pos)[:, None] * 32 + lane[None, :]
+            tl.store(key_cache + base + dst, key_bytes)
+            tl.store(value_cache + base + dst, value_bytes.to(tl.uint8, bitcast=True))
+            row = ((head * 32 + pos // 16) * 4 + group // 2) * 16 + pos % 16
+            tl.store(scale_cache + base + row * 2 + group % 2, k_scales)
+
+
+@triton.jit(do_not_specialize=["tokens", "pages"])
+def _qfa_prepare_tiled_kernel(
+    q, k, v, reciprocal, slots, quant_q, q_scale, key_cache, scale_cache, value_cache,
+    tokens, pages, KV_HEADS: tl.constexpr, PITCH: tl.constexpr, DECODE: tl.constexpr,
     TILE: tl.constexpr,
 ):
     # A program owns TILE tokens of one local head. Each row is an MX group.
@@ -35,8 +76,8 @@ def _qfa_prepare_kernel(
         q_row = (token * (KV_HEADS * 8) + head) * 8 + group
         index = q_row[:, None] * 32 + lane[None, :]
         query = tl.load(q + index, mask=valid[:, None], other=0.0).to(tl.float32)
-        payload, scales = _mx_groups(query)
-        tl.store(quant_q + index, payload, mask=valid[:, None])
+        q_bytes, scales = _mx_groups(query)
+        tl.store(quant_q + index, q_bytes, mask=valid[:, None])
         if DECODE:
             q_row = ((head // 8 * tokens + token) * 8 + head % 8) * 8 + group
         tl.store(q_scale + q_row, scales, mask=valid)
@@ -96,12 +137,16 @@ def prepare_qfa(q, k, v, reciprocal, slots, cache, decode):
     out = torch.empty_like(q, dtype=torch.float8_e4m3fn)
     shape = (kv_heads, tokens, 8, 4, 2) if decode else (tokens, heads, 4, 2)
     scales = torch.empty(shape, dtype=torch.uint8, device=q.device)
-    tile = 4
-    _qfa_prepare_kernel[(triton.cdiv(tokens, tile), heads + kv_heads)](
+    args = (
         q, k, v, reciprocal, slots, out.view(torch.uint8), scales,
         kc.view(torch.uint8), ks.view(torch.uint8), vc.view(torch.uint8),
-        tokens, pages, kv_heads, kc.stride(0), decode, tile,
+        tokens, pages, kv_heads, kc.stride(0), decode,
     )
+    if kv_heads == 2 and decode:
+        _qfa_prepare_kernel[(tokens * kv_heads * 2,)](*args)
+    else:
+        tile = 4
+        _qfa_prepare_tiled_kernel[(triton.cdiv(tokens, tile), heads + kv_heads)](*args, tile)
     return out, scales
 
 

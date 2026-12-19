@@ -7,8 +7,8 @@ C8 MXFP8 backend. The default is off.
 
 `prepare_qfa` takes contiguous BF16 Q, K and V with local shapes
 `[T, 8H, 256]`, `[T, H, 256]` and `[T, H, 256]`. H is 2 for TP1 or 1 for TP2.
-The reciprocal V scale has 256H channels. Each program handles four tokens
-of one head. Q and K use the maximum exponent of each 32-channel group
+The reciprocal V scale has 256H channels. TP1 decode assigns one contiguous group of eight Q heads or one KV head
+to each program. TP2 and prefill use four tokens of one head per program. Q and K use the maximum exponent of each 32-channel group
 minus eight, with zero groups encoded by scale byte zero. V uses the
 checkpoint reciprocal per channel. Values saturate at ±448 before E4M3 conversion.
 
@@ -21,7 +21,8 @@ packet pitch select compiled variants.
 
 `sanitize_qfa_lengths` clamps and takes prefix maxima of query boundaries and
 clamps KV lengths to one. The tiled reduction covers batches up to 512 requests.
-Larger batches use PyTorch. The first layer shares the outputs for the step.
+The serving path keeps native clamp and cummax during graph capture and
+replay. The first layer shares the outputs for the step.
 
 `gate_qfa_output` takes contiguous BF16 attention and gate rows and writes
 the live prefix of the output buffer. It rounds the sigmoid to BF16 before

@@ -382,7 +382,7 @@ class TestKScaleScatterPadding(TestCase):
 @pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Requires Ascend 950")
 @pytest.mark.parametrize("heads", [1, 2])
 @pytest.mark.parametrize("decode", [False, True])
-@pytest.mark.parametrize("tokens", [1, 17, 128])
+@pytest.mark.parametrize("tokens", [1, 7, 17, 128])
 def test_qwen_c8_preparation_and_gate(heads, decode, tokens):
     from vllm_ascend.ops.triton.qwen_c8 import gate_qfa_output, prepare_qfa, sanitize_qfa_lengths
 

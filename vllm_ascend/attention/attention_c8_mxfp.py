@@ -548,17 +548,10 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
             # earlier steps; cummax restores monotonicity, turning the tail
             # into zero-length requests. seq_lens clamp(min=1) matches the
             # dummy-request convention (block 0, one token).
-            if getattr(self, "use_qwen_c8", False):
-                from vllm_ascend.ops.triton.qwen_c8 import sanitize_qfa_lengths
-
-                lengths = sanitize_qfa_lengths(
-                    attn_metadata.query_start_loc_gpu, attn_metadata.seq_lens_gpu, num_tokens
-                )
-            else:
-                lengths = (
-                    attn_metadata.query_start_loc_gpu.clamp(min=0, max=num_tokens).cummax(dim=0).values,
-                    attn_metadata.seq_lens_gpu.clamp(min=1),
-                )
+            lengths = (
+                attn_metadata.query_start_loc_gpu.clamp(min=0, max=num_tokens).cummax(dim=0).values,
+                attn_metadata.seq_lens_gpu.clamp(min=1),
+            )
             cache["lengths"] = lengths
         return lengths
 
