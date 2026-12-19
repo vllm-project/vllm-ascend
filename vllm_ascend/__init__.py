@@ -79,9 +79,11 @@ _REQUIRED_GENERAL_PLUGINS = ("ascend_model",)
 def _warn_incomplete_vllm_plugins(env_value: str | None = None) -> list[str]:
     """Warn when VLLM_PLUGINS enables 'ascend' while omitting Ascend general plugins."""
     raw = os.environ.get("VLLM_PLUGINS") if env_value is None else env_value
-    if not raw:
+    if raw is None:
         return []
-    allowed = {item.strip() for item in raw.split(",") if item.strip()}
+    # Match vLLM's exact plugin-name parsing (envs.VLLM_PLUGINS splits on ","
+    # without stripping whitespace, so "ascend, ascend_model" skips ascend_model).
+    allowed = set(raw.split(","))
     if "ascend" not in allowed:
         return []
     missing = [name for name in _REQUIRED_GENERAL_PLUGINS if name not in allowed]

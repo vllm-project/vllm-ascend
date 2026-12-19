@@ -29,6 +29,14 @@ def test_warn_incomplete_vllm_plugins_detects_missing_ascend_model(caplog):
     assert missing == ["ascend_model"]
     assert "ascend_model" in caplog.text
 
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="vllm_ascend"):
+        missing_with_space = vllm_ascend._warn_incomplete_vllm_plugins(
+            "ascend, ascend_model"
+        )
+    assert missing_with_space == ["ascend_model"]
+    assert "ascend_model" in caplog.text
+
 
 def test_warn_incomplete_vllm_plugins_silent_when_unset_or_complete(caplog):
     with caplog.at_level(logging.WARNING, logger="vllm_ascend"):
