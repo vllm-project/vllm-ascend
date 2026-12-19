@@ -129,6 +129,20 @@ class NPUIPCWeightTransferEngine(IPCWeightTransferEngine):
     ) -> None:
         super().__init__(config, vllm_config, device, model)
         self._packed_importer = NPUPackedBufferImporter()
+        from vllm import envs
+
+        engram = getattr(vllm_config, "engram_config", None)
+        hf = getattr(getattr(vllm_config, "model_config", None), "hf_config", None)
+        self._stage_on_host = (
+            envs.VLLM_RELOAD_MODE == "layerwise"
+            and getattr(engram, "cpu_offload", False) is True
+            and getattr(engram, "dp_shared_memory", None) is False
+            and "Qwen4MoeForConditionalGeneration" in (getattr(hf, "architectures", None) or [])
+        )
+        if self._stage_on_host:
+            from vllm.logger import init_logger
+
+            init_logger(__name__).info("Staging packed Qwen4 layerwise reload on the host")
 
     @staticmethod
     def trainer_send_weights(*args: Any, **kwargs: Any) -> None:
@@ -168,6 +182,7 @@ class NPUIPCWeightTransferEngine(IPCWeightTransferEngine):
                 tensor_sizes=update_info.tensor_sizes,
                 device_index=device_index,
                 importer=self._packed_importer,
+                stage_on_host=self._stage_on_host,
             )
         else:
             # Lazy import: ``rebuild_npu_tensor`` lives in ``torch_npu`` and

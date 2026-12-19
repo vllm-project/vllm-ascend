@@ -379,6 +379,8 @@ def packed_npu_ipc_consumer(
     tensor_sizes: list[int],
     device_index: int,
     importer: PackedBufferImporter | None = None,
+    *,
+    stage_on_host: bool = False,
 ) -> list[tuple[str, torch.Tensor]]:
     """Unpack a single packed IPC chunk into named tensors.
 
@@ -445,7 +447,10 @@ def packed_npu_ipc_consumer(
     offset = 0
     for name, shape, dtype, size in zip(names, shapes, dtypes, tensor_sizes):
         raw = packed[offset : offset + size]
-        tensor = raw.clone().view(dtype).reshape(shape)
+        # Layerwise reload can retain whole layers until finalization. A
+        # blocking private copy also lets the producer safely reuse its slot.
+        owned = raw.to(device="cpu", copy=True) if stage_on_host else raw.clone()
+        tensor = owned.view(dtype).reshape(shape)
         weights.append((name, tensor))
         offset += size
 

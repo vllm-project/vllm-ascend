@@ -823,6 +823,13 @@ class AscendConfig:
             engram_config is not None
             and getattr(engram_config, "cpu_offload", False)
             and not engram_config.dp_shared_memory
+            # Layerwise reload counts copies per replica. Honor private host
+            # tables for RL when DP replicas would otherwise share one writer.
+            and not (
+                self.rl_config.enabled
+                and engram_config.dp_shared_memory is False
+                and vc.parallel_config.prefill_context_parallel_size == 1
+            )
             and (vc.parallel_config.data_parallel_size > 1 or vc.parallel_config.prefill_context_parallel_size > 1)
         ):
             # DP-dummy ranks have no hash work in MRV2. Share host tables

@@ -15,6 +15,10 @@ def register_model():
         "vllm_ascend.models.qwen4_exp:AscendQwen4ExpForConditionalGeneration",
     )
     ModelRegistry.register_model(
+        "Qwen4MoeForConditionalGeneration",
+        "vllm_ascend.models.qwen4_exp:AscendQwen4ExpForConditionalGeneration",
+    )
+    ModelRegistry.register_model(
         "Qwen4ExpMTP",
         "vllm_ascend.models.qwen4_exp:AscendQwen4ExpMTP",
     )
