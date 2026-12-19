@@ -189,6 +189,16 @@ page size without block-size scaling.
    Prefill DCP ranks. You can also query the Decode `/metrics` endpoint on port `8002` for
    `vllm:hisparse_cache_misses_total` as shown in [Verifying the Feature](#verifying-the-feature).
 
+### Mooncake Host memory
+
+HiSparse supports TP-shared Mooncake Host memory for Main KV offload. Use
+Mooncake 0.3.14 with mmap/HostRegister shared-segment support.
+
+On Decode, combine `HiSparseConnector` with `MooncakeConnectorV2` in
+`MultiConnector`. Setting `transfer_backend="mooncake"` in the Mooncake
+connector's `kv_connector_extra_config` selects the Host allocator;
+`host_pool_gib` in `HiSparseConnector` controls its capacity.
+
 ### Combining HiSparse with AscendStore
 
 AscendStore saves and restores Host Source and NPU Indexer pages. HiSparse

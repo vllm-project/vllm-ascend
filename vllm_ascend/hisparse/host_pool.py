@@ -20,6 +20,8 @@ from functools import wraps
 from threading import Lock
 from typing import TYPE_CHECKING
 
+import numpy as np
+import numpy.typing as npt
 import torch
 from vllm.triton_utils import triton
 
@@ -165,7 +167,13 @@ class MappedHostTensor:
     and been destroyed. No destructor unmaps memory behind asynchronous work.
     """
 
-    def __init__(self, tensor: torch.Tensor, *, memfabric_device_ptr: int | None = None) -> None:
+    def __init__(
+        self,
+        tensor: torch.Tensor,
+        *,
+        memfabric_device_ptr: int | None = None,
+        device_ptr: int | None = None,
+    ) -> None:
         if tensor.device.type != "cpu" or not tensor.is_contiguous():
             raise ValueError("HiSparse host mapping requires a contiguous CPU tensor")
         self.tensor = tensor
@@ -178,11 +186,15 @@ class MappedHostTensor:
         self.closed = False
         self._memfabric_cleanup: ExitStack | None = None
         self._lib: ctypes.CDLL | None = None
-        if memfabric_device_ptr is not None:
-            # MemFabric provides AIV host-memory mapping on older HDK releases such as 25.5.1.
-            # Reuse the device address from the MemFabric arena's existing mapping.
-            # The arena releases the mapping during cleanup.
-            self.device_ptr = memfabric_device_ptr
+        if device_ptr is not None and memfabric_device_ptr is not None:
+            raise ValueError("Provide only one existing Host device mapping")
+        supplied_ptr = device_ptr if device_ptr is not None else memfabric_device_ptr
+        if supplied_ptr is not None:
+            # The allocator owns this mapping. Do not HostRegister it again or
+            # unregister it from close(); its owner must outlive asynchronous users.
+            if supplied_ptr <= 0:
+                raise ValueError("Existing Host device mapping must be non-null")
+            self.device_ptr = supplied_ptr
             return
         # Native ACL AIV host-memory mapping requires HDK 26.1 or later.
         # Check support, then register the pinned host range. close() unregisters it.
@@ -220,13 +232,56 @@ class MappedHostTensor:
         self.device_ptr = device_ptr
 
     def address_of(self, tensor: torch.Tensor) -> int:
-        offset = tensor.data_ptr() - self.host_address
         size = tensor.numel() * tensor.element_size()
         if self.closed or tensor.device.type != "cpu" or not tensor.is_contiguous():
             raise ValueError("HiSparse source must be a contiguous view of a live mapped allocation")
-        if offset < 0 or offset + size > self.nbytes:
+        return self.device_address(tensor.data_ptr(), size)
+
+    @classmethod
+    def from_tensor(cls, tensor: torch.Tensor) -> MappedHostTensor:
+        """Resolve a layer view's existing mapping, without registering it again."""
+        mapping = getattr(tensor.untyped_storage(), "_hisparse_registration", None)
+        if mapping is None:
+            mapping = getattr(tensor, "_hisparse_registration", None)
+        if not isinstance(mapping, cls):
+            raise ValueError("HiSparse Source has no mapped Host allocation")
+        mapping.address_of(tensor)
+        return mapping
+
+    def device_address(self, host_address: int, nbytes: int) -> int:
+        """Return the device alias of a byte span in this allocation."""
+        if self.closed:
+            raise RuntimeError("HiSparse Host mapping is closed")
+        offset = host_address - self.host_address
+        if nbytes < 0 or offset < 0 or offset > self.nbytes or nbytes > self.nbytes - offset:
             raise ValueError("HiSparse source is outside its registered host allocation")
         return self.device_ptr + offset
+
+    def device_addresses(
+        self, host_addresses: npt.NDArray[np.uint64], lengths: npt.NDArray[np.uint64]
+    ) -> npt.NDArray[np.uint64]:
+        """Translate Host byte descriptors; do not copy their payload or create a new mapping."""
+        if self.closed:
+            raise RuntimeError("HiSparse Host mapping is closed")
+        if host_addresses.dtype != np.uint64 or lengths.dtype != np.uint64:
+            raise ValueError("HiSparse address descriptors must use uint64")
+        if host_addresses.ndim != 1 or host_addresses.shape != lengths.shape:
+            raise ValueError("HiSparse address descriptors must be equal-length vectors")
+        if np.any(host_addresses < self.host_address) or np.any(lengths > self.nbytes):
+            raise ValueError("HiSparse descriptor is outside its registered host allocation")
+        offsets = host_addresses - np.uint64(self.host_address)
+        if np.any(offsets > np.uint64(self.nbytes) - lengths):
+            raise ValueError("HiSparse descriptor exceeds its registered host allocation")
+        return offsets + np.uint64(self.device_ptr)
+
+    def device_address_tensor(self, host_addresses: torch.Tensor, lengths: torch.Tensor) -> torch.Tensor:
+        """Map Core's CPU int64 DMA descriptors, retaining the descriptor ABI."""
+        if any(t.device.type != "cpu" or t.dtype != torch.int64 for t in (host_addresses, lengths)):
+            raise ValueError("HiSparse DMA descriptors must be CPU int64 tensors")
+        if bool((lengths < 0).any()):
+            raise ValueError("HiSparse DMA lengths must be nonnegative")
+        addresses = self.device_addresses(host_addresses.numpy().view(np.uint64), lengths.numpy().view(np.uint64))
+        return torch.from_numpy(addresses.view(np.int64))
 
     def close(self) -> None:
         if self.closed:
@@ -321,10 +376,29 @@ def uses_memfabric_pd(transfer: KVTransferConfig | None) -> bool:
     return False
 
 
+def shared_host_pd_backend(transfer: KVTransferConfig | None) -> str | None:
+    """Choose shared Source allocation independently of ordinary Mooncake P/D."""
+    if uses_memfabric_pd(transfer):
+        return "memfabric"
+    if transfer is None or transfer.kv_connector != "MultiConnector":
+        return None
+    children = (transfer.kv_connector_extra_config or {}).get("connectors", [])
+    if not any(child.get("kv_connector") == "HiSparseConnector" for child in children):
+        return None
+    for child in children:
+        if child.get("kv_connector") != "MooncakeConnectorV2" or child.get("kv_role") not in ("kv_consumer", "kv_both"):
+            continue
+        extra = child.get("kv_connector_extra_config") or {}
+        backend = extra.get("transfer_backend")
+        if backend in ("memfabric", "mooncake"):
+            return backend
+    return None
+
+
 @contextmanager
 def plan_shared_host_pool(transfer: KVTransferConfig | None) -> Iterator[None]:
-    """Select a shared Host pool only for an explicitly configured MemFabric P/D path."""
-    token = share_host_pool_for_planning.set(uses_memfabric_pd(transfer))
+    """Select shared Host planning only for an explicitly configured HiSparse P/D path."""
+    token = share_host_pool_for_planning.set(shared_host_pd_backend(transfer) is not None)
     try:
         yield
     finally:
@@ -332,18 +406,27 @@ def plan_shared_host_pool(transfer: KVTransferConfig | None) -> Iterator[None]:
 
 
 class AscendHiSparseOffloadManager:
-    def __init__(self, size: int, *, shared: bool) -> None:
+    def __init__(self, size: int, *, shared: bool, backend: str = "memfabric") -> None:
         from vllm.distributed import get_tp_group
 
         if size <= 0:
             raise ValueError("HiSparse Source must be nonempty")
         group = get_tp_group() if shared else None
-        region = MemFabricSharedHostRegion([size], group=group)
+        if backend == "mooncake":
+            from vllm_ascend.hisparse.mooncake_host_pool import MooncakeSharedHostRegion
+
+            region: MooncakeSharedHostRegion | MemFabricSharedHostRegion = MooncakeSharedHostRegion([size], group=group)
+        elif backend == "memfabric":
+            region = MemFabricSharedHostRegion([size], group=group)
+        else:
+            raise ValueError(f"Unsupported HiSparse shared Host backend: {backend}")
         self.shared_region = region if group is not None else None
         self.is_host_writer = group is None or group.rank_in_group == 0
         self.source = region.base_tensor[:size]
         self.source._hisparse_registration = region.base_tensor._hisparse_registration
         self.source._hisparse_registration.offload_manager = self
+        # Layer tensor views retain the storage, not attributes on the base tensor.
+        self.source.untyped_storage()._hisparse_registration = self.source._hisparse_registration
 
     @classmethod
     def from_host_pool(cls, pool):
@@ -389,13 +472,13 @@ def install() -> None:
     @wraps(original)
     def allocate(pool, size):
         shared = pool.kv_cache_config.hisparse_shared_host_pool
-        if (
-            pool.backing is not None
-            or not isinstance(get_hisparse_backend(), AscendHiSparseBackend)
-            or not (shared or uses_memfabric_pd(pool.vllm_config.kv_transfer_config))
-        ):
+        if pool.backing is not None or not isinstance(get_hisparse_backend(), AscendHiSparseBackend):
             return original(pool, size)
-        manager = AscendHiSparseOffloadManager(size, shared=shared)
+        transfer = pool.vllm_config.kv_transfer_config if pool.vllm_config is not None else None
+        backend = shared_host_pd_backend(transfer)
+        if not (shared or backend is not None):
+            return original(pool, size)
+        manager = AscendHiSparseOffloadManager(size, shared=shared, backend=backend or "memfabric")
         registration = manager.source._hisparse_registration
         registered = registration.tensor.view(torch.int8)
         registered._hisparse_registration = registration
