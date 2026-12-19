@@ -115,6 +115,7 @@
 import argparse
 import asyncio
 import base64
+import copy
 import functools
 import hashlib
 import heapq
@@ -223,6 +224,80 @@ class SSEFrameParser:
         if not isinstance(payload, dict):
             return None
         return SSEFrame(payload, True, raw)
+
+
+DSML_TK = 128825
+DSML_OPEN = 30
+DSML_CLOSE = 1718
+DSML_NAME = {10699: "calls", 34756: "invoke", 10767: "parameter"}
+DSML_BY_DEPTH = {0: "calls", 1: "invoke", 2: "parameter"}
+DSML_TXT = chr(0xFF5C) + "DSML" + chr(0xFF5C)
+DSML_OP = {
+    "calls": "<" + DSML_TXT + " calls>",
+    "invoke": "<" + DSML_TXT + " invoke name=" + chr(34),
+    "parameter": "<" + DSML_TXT + " parameter name=" + chr(34),
+}
+RE_TOK_B = re.compile(rb'"token_ids"\s*:\s*\[[^\]]*\]')
+RE_PTOK_B = re.compile(rb'"prompt_token_ids"\s*:\s*\[[^\]]*\]')
+
+
+class DsmlGuard:
+    """Zero-false-positive leak detector: (1718, 128825) at block depth 0."""
+
+    def __init__(self):
+        self.tprev = None
+        self.depth = 0
+
+    def reset(self):
+        self.tprev = None
+        self.depth = 0
+
+    def feed(self, ids):
+        if not ids:
+            return None
+        seq = list(ids)
+        if self.tprev is not None:
+            seq = [self.tprev] + seq
+        out = None
+        for i in range(len(seq) - 1):
+            a, b = seq[i], seq[i + 1]
+            if b != DSML_TK:
+                continue
+            if a == DSML_OPEN:
+                self.depth += 1
+            elif a == DSML_CLOSE:
+                if self.depth == 0:
+                    nm = DSML_NAME.get(seq[i + 2] if i + 2 < len(seq) else 0, "calls")
+                    out = nm
+                    break
+                self.depth -= 1
+        self.tprev = seq[-1]
+        return out
+
+    def opener(self):
+        return DSML_OP[DSML_BY_DEPTH.get(self.depth, "calls")]
+
+
+def dsml_tail_messages(orig_msgs, budget_chars):
+    """system prompt + the most recent messages within budget_chars."""
+    sys_msgs = []
+    for m in orig_msgs:
+        if m.get("role") == "system":
+            sys_msgs.append(m)
+            break
+    tail = []
+    used = 0
+    for m in reversed(orig_msgs):
+        if m.get("role") == "system":
+            continue
+        c = m.get("content")
+        n = len(c) if isinstance(c, str) else len(json.dumps(c, ensure_ascii=False))
+        if used + n > budget_chars and tail:
+            break
+        tail.append(m)
+        used += n
+    tail.reverse()
+    return sys_msgs + tail
 
 
 async def iter_response_frames(source: AsyncGenerator[bytes, None]) -> AsyncGenerator[SSEFrame, None]:
@@ -525,6 +600,23 @@ class SharedProxyScheduler:
         self._push_heap(role, key)
         return {"key": key, "host": entry.host, "port": entry.port}
 
+    def _pick_server_on(
+        self,
+        role: ServerRole,
+        key: str,
+        load: float,
+        *,
+        kv_cache: bool = False,
+    ) -> dict[str, Any]:
+        """Use a specific server (no load-based picking, no queueing)."""
+        entry = self._pool(role).servers.get(key)
+        if entry is None:
+            raise RuntimeError(f"server {key} is not available")
+        if kv_cache:
+            entry.active_kv_cache += load
+        self._push_heap(role, key)
+        return {"key": key, "host": entry.host, "port": entry.port}
+
     def _release_load(
         self,
         role: ServerRole,
@@ -554,6 +646,17 @@ class SharedProxyScheduler:
         """Pick a prefiller for recompute without bumping the active request count."""
         with self._lock:
             return self._pick_server(ServerRole.PREFILL, load, kv_cache=True, affinity_key=affinity_key)
+
+    def begin_request_on(self, key: str, load: float) -> dict[str, Any]:
+        """Reserve KV on a specific prefiller (sticky repair path)."""
+        with self._lock:
+            self.request_num += 1
+            return self._pick_server_on(ServerRole.PREFILL, key, load, kv_cache=True)
+
+    def reserve_prefill_kv_on(self, key: str, load: float) -> dict[str, Any]:
+        """Reserve KV on a specific prefiller without bumping request_num."""
+        with self._lock:
+            return self._pick_server_on(ServerRole.PREFILL, key, load, kv_cache=True)
 
     def pick_decoder(self, load: float) -> dict[str, Any]:
         with self._lock:
@@ -801,6 +904,26 @@ def cleanup_manager_config(proxy_port: int) -> None:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=9000)
+    parser.add_argument(
+        "--dsml-repair-mode",
+        type=str,
+        default="off",
+        choices=["off", "on", "dry"],
+        help="Repair orphan DSML tool-call closers by re-issuing the request with an injected opener (default off)",
+    )
+    parser.add_argument(
+        "--dsml-repair-context",
+        type=str,
+        default="tail",
+        choices=["full", "tail"],
+        help="Repair prompt scope: full history (slow prefill) or system+recent messages (fast prefill). Default tail",
+    )
+    parser.add_argument(
+        "--dsml-repair-tail-chars",
+        type=int,
+        default=12000,
+        help="Character budget for the recent messages kept in tail mode",
+    )
     parser.add_argument("--host", type=str, default="localhost")
     parser.add_argument("--prefiller-hosts", type=str, nargs="+", default=["localhost"])
     parser.add_argument("--prefiller-ports", type=int, nargs="+", default=[8001])
@@ -1084,6 +1207,7 @@ async def assign_instances(
     request_length: int,
     *,
     is_initial_request: bool,
+    force_prefiller_key: str | None = None,
 ) -> InstanceInfo:
     runtime = get_runtime()
     args = get_global_args()
@@ -1091,11 +1215,26 @@ async def assign_instances(
     decoder_score = calculate_decode_score(request_length)
     request_id = req_data.get("request_id") or next_req_id()
     pick_prefill = "begin_request" if is_initial_request else "reserve_prefill_kv"
-    if args.enable_prefill_affinity:
+    _t0 = time.monotonic()
+    if force_prefiller_key is not None:
+        # DSML repair: stick to the original prefiller (its prefix cache is warm)
+        # instead of re-picking by load, which queues behind other prefills.
+        try:
+            prefiller = await runtime.schedule(pick_prefill + "_on", force_prefiller_key, prefiller_score)
+        except Exception as exc:  # pinned prefiller removed/tainted
+            logger.warning(
+                "[DSML-REPAIR] pinned prefiller %s unavailable (%s); falling back to load balancing",
+                force_prefiller_key,
+                exc,
+            )
+            force_prefiller_key = None
+            prefiller = await runtime.schedule(pick_prefill, prefiller_score)
+    elif args.enable_prefill_affinity:
         prefiller = await runtime.schedule(pick_prefill, prefiller_score, conversation_affinity_key(req_data))
     else:
         prefiller = await runtime.schedule(pick_prefill, prefiller_score)
     prefiller_key = prefiller["key"]
+    _t1 = time.monotonic()
 
     try:
         response = await send_request_to_service(
@@ -1115,6 +1254,7 @@ async def assign_instances(
     if kv_transfer_params:
         req_data["kv_transfer_params"] = kv_transfer_params
     prefiller_cached_tokens = extract_cached_tokens(response_json)
+    _t2 = time.monotonic()
 
     decoder_key = None
     try:
@@ -1128,6 +1268,15 @@ async def assign_instances(
             await runtime.schedule("release_decoder", decoder_key, decoder_score)
         raise
 
+    _t3 = time.monotonic()
+    if force_prefiller_key is not None:
+        logger.info(
+            "[DSML-ASSIGN] pickP_ms=%.0f prefill_ms=%.0f pickD_ms=%.0f cached=%d",
+            (_t1 - _t0) * 1000.0,
+            (_t2 - _t1) * 1000.0,
+            (_t3 - _t2) * 1000.0,
+            prefiller_cached_tokens,
+        )
     logger.debug("Using %s %s", prefiller_client.base_url, decoder_client.base_url)
     return InstanceInfo(
         request_id=request_id,
@@ -1148,12 +1297,19 @@ async def reassign_instances(
     previous_instance: InstanceInfo,
     *,
     previous_prefiller_kv_released: bool,
+    force_prefiller_key: str | None = None,
 ) -> InstanceInfo:
     runtime = get_runtime()
     if not previous_prefiller_kv_released:
         await runtime.schedule("release_prefill_kv", previous_instance.prefiller_key, previous_instance.prefiller_score)
     await _release_decoder_once(runtime, previous_instance)
-    return await assign_instances(api, req_data, request_length, is_initial_request=False)
+    return await assign_instances(
+        api,
+        req_data,
+        request_length,
+        is_initial_request=False,
+        force_prefiller_key=force_prefiller_key,
+    )
 
 
 async def _replay_first_chunk(first_chunk: bytes, gen: Any):
@@ -1199,6 +1355,21 @@ async def handle_completions_impl(api: str, request: Request):
         else:
             origin_prompt = ""
         origin_max_tokens = req_data.get("max_tokens", 16)
+        dsml_on = (
+            getattr(args, "dsml_repair_mode", "off") in ("on", "dry") and chat_flag and bool(req_data.get("tools"))
+        )
+        dsml_want_tok = bool(req_data.get("return_token_ids"))
+        dsml_orig_msgs = None
+        dsml_tail_msgs = None
+        if dsml_on:
+            dsml_orig_msgs = copy.deepcopy(req_data.get("messages") or [])
+            if getattr(args, "dsml_repair_context", "tail") == "tail":
+                dsml_tail_msgs = dsml_tail_messages(
+                    dsml_orig_msgs,
+                    getattr(args, "dsml_repair_tail_chars", 12000),
+                )
+            if not dsml_want_tok:
+                req_data["return_token_ids"] = True
 
         # Pre-open the decode response BEFORE committing the ASGI 200 head so an
         # initial decode 4xx/5xx/connection failure can be returned with the real
@@ -1249,6 +1420,11 @@ async def handle_completions_impl(api: str, request: Request):
             nonlocal preopened_gen, preopened_first
             generated_token = ""
             released_kv = False
+            dsml_fixed = False
+            guard = DsmlGuard()
+            dsml_first_tokens = 0
+            dsml_cid = None
+            dsml_repair_logged = False
             retry_count = 0
             retry = True
             completion_tokens = 0
@@ -1265,6 +1441,7 @@ async def handle_completions_impl(api: str, request: Request):
             try:
                 while retry:
                     retry = False
+                    guard.reset()
                     if preopened_gen is not None:
                         # First iteration: consume the decode stream pre-opened by the
                         # caller so initial 4xx/5xx could be returned with the real status.
@@ -1299,6 +1476,13 @@ async def handle_completions_impl(api: str, request: Request):
                             if not choices:
                                 if update_cached_tokens_in_chunk(chunk_json, reported_prefiller_cached_tokens):
                                     out_chunk = encode_response_chunk(chunk_json, is_sse)
+                                if dsml_on and dsml_fixed and dsml_first_tokens:
+                                    _u = chunk_json.get("usage")
+                                    if isinstance(_u, dict) and _u.get("completion_tokens") is not None:
+                                        _u["completion_tokens"] += dsml_first_tokens
+                                        if _u.get("total_tokens") is not None:
+                                            _u["total_tokens"] += dsml_first_tokens
+                                        out_chunk = encode_response_chunk(chunk_json, is_sse)
                                 yield out_chunk
                                 continue
                             if not stream_flag:
@@ -1306,9 +1490,79 @@ async def handle_completions_impl(api: str, request: Request):
 
                             choice = choices[0]
                             delta = choice.get("delta") or {}
+                            if dsml_on and dsml_fixed and not dsml_repair_logged:
+                                for _tc in delta.get("tool_calls") or []:
+                                    _fn = _tc.get("function") or {}
+                                    if _fn.get("name"):
+                                        dsml_repair_logged = True
+                                        logger.info(
+                                            "[DSML-REPAIR-OK] name=%s req_id=%s",
+                                            _fn["name"],
+                                            instance_info.request_id,
+                                        )
+                                        break
                             message = choice.get("message") or {}
                             content = delta.get("content") or message.get("content") or choice.get("text") or ""
                             generated_token += content
+                            if dsml_on and not dsml_fixed:
+                                if dsml_cid is None:
+                                    dsml_cid = chunk_json.get("id")
+                                _ids = choice.get("token_ids") or []
+                                dsml_first_tokens += len(_ids)
+                                _nm = guard.feed(_ids) if _ids else None
+                                if _nm and not dsml_fixed:
+                                    _rid = instance_info.request_id
+                                    logger.info(
+                                        "[DSML-LEAK] closer=%s depth=%d prefix_chars=%d req_id=%s cid=%s",
+                                        _nm,
+                                        guard.depth,
+                                        len(generated_token),
+                                        _rid,
+                                        dsml_cid,
+                                    )
+                                if _nm and getattr(args, "dsml_repair_mode", "off") == "on":
+                                    _prefix = generated_token
+                                    _opener = guard.opener()
+                                    _rid = instance_info.request_id
+                                    _pin = instance_info.prefiller_key
+                                    _t_leak = time.monotonic()
+                                    _base = (
+                                        dsml_tail_msgs
+                                        if (getattr(args, "dsml_repair_context", "tail") == "tail" and dsml_tail_msgs)
+                                        else dsml_orig_msgs
+                                    )
+                                    req_data["messages"] = list(_base) + [
+                                        {"role": "assistant", "content": _prefix + _opener}
+                                    ]
+                                    req_data["max_tokens"] = origin_max_tokens
+                                    dsml_fixed = True
+                                    guard.reset()
+                                    retry = True
+                                    retry_count += 1
+                                    _ln = len(json.dumps(req_data).encode("utf-8"))
+                                    instance_info = await reassign_instances(
+                                        api,
+                                        req_data,
+                                        _ln,
+                                        instance_info,
+                                        previous_prefiller_kv_released=released_kv,
+                                        force_prefiller_key=_pin,
+                                    )
+                                    released_kv = False
+                                    generated_token = ""
+                                    logger.info(
+                                        "[DSML-REPAIR] closer=%s depth=%d prefix_chars=%d "
+                                        "req_id=%s cid=%s new_request=%s pin=%s wait_ms=%d",
+                                        _nm,
+                                        guard.depth,
+                                        len(_prefix),
+                                        _rid,
+                                        dsml_cid,
+                                        instance_info.request_id,
+                                        _pin,
+                                        int((time.monotonic() - _t_leak) * 1000),
+                                    )
+                                    break
 
                             stop_reason = choice.get("stop_reason")
                             usage = chunk_json.get("usage", {})
@@ -1361,6 +1615,11 @@ async def handle_completions_impl(api: str, request: Request):
                                 else:
                                     choice["text"] = generated_token
                                 out_chunk = encode_response_chunk(chunk_json, is_sse)
+                            if dsml_on and not dsml_want_tok:
+                                if b'"prompt_token_ids":[' in out_chunk:
+                                    out_chunk = RE_PTOK_B.sub(b'"prompt_token_ids":null', out_chunk)
+                                if b'"token_ids":[' in out_chunk:
+                                    out_chunk = RE_TOK_B.sub(b'"token_ids":null', out_chunk)
                             yield out_chunk
             except asyncio.CancelledError:
                 logger.warning(
