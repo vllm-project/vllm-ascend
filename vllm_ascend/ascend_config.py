@@ -919,6 +919,8 @@ class AscendConfig:
     enable_sp_by_pass: bool = False
     enable_sparse_sfa_turboquant: bool = False
     enable_sparse_sfa_c8: bool = False
+    enable_pivot_lightning_indexer: bool = False
+    """Enable approximate BF16 PIVOT Reuse on Ascend 950."""
     enable_sparse_li_c8: bool = False
     enable_sparse_li_c4: bool = False
     pd_tp_ratio: int = 1
@@ -966,6 +968,10 @@ class AscendConfig:
         from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
 
         vc = vllm_config
+        if self.enable_pivot_lightning_indexer and not get_current_hardware_profile().supports(
+            HardwareCapability.PIVOT_REUSE
+        ):
+            raise ValueError("PIVOT Reuse requires Ascend 950")
         validate_expert_offload_config(self.expert_offload_config, vc, self)
         shared_config = self.shared_engram
         offload_config = shared_config if isinstance(shared_config, EngramOffloadConfig) else None

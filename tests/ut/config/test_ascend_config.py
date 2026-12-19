@@ -233,6 +233,15 @@ class TestQuantizedAllReduceConfig(TestBase):
 
 
 class TestAscendConfig(TestBase):
+    def test_pivot_reuse_requires_supported_hardware(self):
+        with patch("vllm_ascend.ascend_config.get_current_hardware_profile") as profile:
+            profile.return_value.supports.return_value = False
+            config = AscendConfig(
+                sparse_kv_offload_config=SimpleNamespace(enabled=False), enable_pivot_lightning_indexer=True
+            )
+            with self.assertRaisesRegex(ValueError, "PIVOT Reuse requires Ascend 950"):
+                config.derive_and_validate(SimpleNamespace())
+
     @staticmethod
     def _clean_up_ascend_config(func):
         def wrapper(*args, **kwargs):

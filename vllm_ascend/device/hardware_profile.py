@@ -57,6 +57,8 @@ class HardwareCapability(Enum):
     # Legacy default: replace vLLM's custom-op list with ``["all"]`` during
     # platform configuration. Runtime extension loading is a separate contract.
     AUTO_ENABLE_CUSTOM_OPS = auto()
+    # BF16 grouped Top-2048 selection with causal suffix updates on Ascend 950.
+    PIVOT_REUSE = auto()
     # Register ATB extension entry points eagerly during worker construction.
     ATB_EXTENSIONS = auto()
     # Run the ATB matmul warmup that avoids first-request cache-write latency.
@@ -561,6 +563,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
             native_weight_formats=_FP8_WEIGHT_FORMATS,
             capabilities=frozenset(
                 {
+                    HardwareCapability.PIVOT_REUSE,
                     HardwareCapability.AUTO_ENABLE_CUSTOM_OPS,
                     HardwareCapability.SCATTER_ND_CACHE_STORE,
                     HardwareCapability.SCATTER_ND_FP8_CACHE_STORE,

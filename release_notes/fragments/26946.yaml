@@ -1,0 +1,7 @@
+pr: 26946
+entries:
+  - category: performance
+    text: >-
+      Users on Ascend 950 can reduce BF16 Top-2048 indexing latency for grouped
+      queries by setting enable_pivot_lightning_indexer to true in additional_config.
+      PIVOT Reuse approximates index selection and is disabled by default.

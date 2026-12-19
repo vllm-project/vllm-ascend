@@ -79,3 +79,15 @@ def sgmv_expand_meta(
 if get_current_hardware_profile().supports(HardwareCapability.BGMV_SGMV_META_REGISTRATION):
     register_meta_if_necessary("_C_ascend", "bgmv_expand", bgmv_expand_meta)
     register_meta_if_necessary("_C_ascend", "sgmv_expand", sgmv_expand_meta)
+
+
+def pivot_lightning_indexer_meta(
+    query, key, weights, *, layout_query="BSND", layout_key="BSND", sparse_count=2048, return_value=False, **kwargs
+):
+    heads = key.shape[1] if layout_key == "TND" else key.shape[2]
+    prefix = query.shape[:2] if layout_query == "BSND" else query.shape[:1]
+    shape = (*prefix, heads, sparse_count)
+    return query.new_empty(shape, dtype=torch.int32), query.new_empty(shape if return_value else (0,))
+
+
+register_meta_if_necessary("_C_ascend", "npu_pivot_lightning_indexer", pivot_lightning_indexer_meta)
