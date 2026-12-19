@@ -69,6 +69,21 @@ _COPY_BLOCK_SIZE = 1024
 _PREPROCESS_BLOCK_SIZE = 256
 
 
+def _get_prefill_mask(
+    input_batch: AscendInputBatch, for_capture: bool, num_scheduled_spec_tokens: int
+) -> npt.NDArray[np.bool_]:
+    n = input_batch.num_reqs
+    mask = input_batch.is_prefilling_np[:n]
+    # Piecewise warmup can use NONE mode with dummy decode flags. Oversized
+    # rows cannot fit the recurrent verification window, even without drafts.
+    if num_scheduled_spec_tokens > 0 and not for_capture and getattr(input_batch, "is_dummy", False):
+        mask = mask | (input_batch.num_scheduled_tokens[:n] > num_scheduled_spec_tokens + 1)
+    if input_batch.prefill_runs_as_decode_np is not None:
+        # One-token prompt tails need rollback-capable decode metadata.
+        mask = mask & ~input_batch.prefill_runs_as_decode_np[:n]
+    return mask
+
+
 def _partition_gdn_groups(attn_groups: list[list[AttentionGroup]]):
     """Keep one full build per compatible GDN spec and preserve cache-group indices."""
     leaders: dict[tuple[KVCacheSpec, type[AscendGDNAttentionMetadataBuilder]], tuple[str, GDNGraphStateUpdater]] = {}
@@ -541,17 +556,13 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
         if cudagraph_mode == CUDAGraphMode.PIECEWISE and input_batch.is_dummy:
             num_input_tokens = input_batch.num_tokens_after_padding
 
-        is_prefilling_np = input_batch.is_prefilling_np[: input_batch.num_reqs]
-        if input_batch.prefill_runs_as_decode_np is not None:
-            # vLLM #58400 runs one-token prompt tails as decodes. Their
-            # placeholder drafts need rollback-capable decode metadata.
-            is_prefilling_np = is_prefilling_np & ~input_batch.prefill_runs_as_decode_np[: input_batch.num_reqs]
+        num_scheduled_spec_tokens = self.vllm_config.num_scheduled_spec_tokens
+        is_prefilling_np = _get_prefill_mask(input_batch, for_capture, num_scheduled_spec_tokens)
         is_prefilling = torch.zeros(num_reqs, dtype=torch.bool, device="cpu")
         is_prefilling[: input_batch.num_reqs] = torch.from_numpy(is_prefilling_np)
 
         num_accepted_tokens = None
         num_decode_draft_tokens_cpu = None
-        num_scheduled_spec_tokens = self.vllm_config.num_scheduled_spec_tokens
         if not for_capture and num_scheduled_spec_tokens > 0:
             num_accepted_tokens = self.num_accepted_tokens_gpu.new_ones(num_reqs)
             num_accepted_tokens[: input_batch.num_reqs] = self.num_accepted_tokens_gpu[
