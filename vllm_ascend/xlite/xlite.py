@@ -1174,8 +1174,42 @@ class DeepseekV32XliteModel(DeepseekV3XliteModel):
         xlite_config.index_n_heads = hf_config.index_n_heads
         xlite_config.index_topk = hf_config.index_topk
         xlite_config.index_rope_interleaved = getattr(hf_config, "indexer_rope_interleave", False)
-        index_types: list[str] = list(map(lambda x: str(x).lower(), getattr(hf_config, "indexer_types", []) or []))
-        xlite_config.index_full_mask = list(map(lambda x: x.startswith("full"), index_types))[: xlite_config.n_layers]
+        ascend = get_ascend_config()
+        if not (ascend.enable_sparse_li_c8 or ascend.enable_sparse_sfa_c8):
+            index_types: list[str] = list(map(lambda x: str(x).lower(), getattr(hf_config, "indexer_types", []) or []))
+            xlite_config.index_full_mask = list(map(lambda x: x.startswith("full"), index_types))[
+                : xlite_config.n_layers
+            ]
+            return
+        if ascend.enable_sparse_sfa_c8 and self.vllm_config.cache_config.cache_dtype != "int8":
+            raise ValueError("xlite: SFA-C8 supports int8 kv caches only.")
+        if ascend.enable_sparse_li_c8 and self.vllm_config.attention_config.indexer_kv_dtype != "int8":
+            raise ValueError("xlite: LI-C8 supports int8 indexer caches only.")
+        # The native attention impls carry the per-layer sparse-C8 criteria (indexer mode, cache
+        # dtype, checkpoint LI-C8 layout); model init sizes the tensor pool from these masks before
+        # the runner registers the cache views, so they must exist by the end of this method.
+        layers, _ = self._get_layers_and_model_prefix()
+        impls = [
+            get_dotted_attr(layer, "self_attn.mla_attn.mla_attn.impl", raises=True)
+            for layer in layers[: xlite_config.n_layers]
+        ]
+        xlite_config.index_full_mask = [impl.runtime_has_indexer for impl in impls]
+        missing = [
+            name
+            for name, enabled in (
+                ("index_c8_mask", ascend.enable_sparse_li_c8),
+                ("sfa_c8_mask", ascend.enable_sparse_sfa_c8),
+            )
+            if enabled and not hasattr(xlite_config, name)
+        ]
+        if missing:
+            raise RuntimeError(f"xlite: install an xlite build with sparse-C8 support (missing {missing}).")
+        if ascend.enable_sparse_li_c8:
+            xlite_config.index_c8_mask = [
+                impl.runtime_has_indexer and impl.indexer.enable_sparse_li_c8 for impl in impls
+            ]
+        if ascend.enable_sparse_sfa_c8:
+            xlite_config.sfa_c8_mask = [impl.enable_sparse_sfa_c8 for impl in impls]
 
     def _build_model(self) -> None:
         super()._build_model()
@@ -1194,24 +1228,33 @@ class DeepseekV32XliteModel(DeepseekV3XliteModel):
     def extract_kv_cache(self, kv_caches: XliteLayerCaches, /) -> list[tuple[torch.Tensor, ...]]:
         # Full-indexer layers own an attention entry plus their indexer entry; the runner drops
         # the shared-indexer aliases, so masked layers carry no indexer entry at all.
-        # TODO: consider the compatibility with `enable_sparse_sfa_c8` and `enable_sparse_li_c8`
         xcfg = self.xlite_config
         if xcfg.index_head_dim in (xcfg.kv_lora_rank, xcfg.rope_head_dim):
             raise RuntimeError("xlite does not support `index_head_dim == kv_lora_rank or rope_head_dim` for DSA.")
         index_mask: list[bool] = (getattr(xcfg, "index_full_mask", None) or [True] * xcfg.n_layers)[: xcfg.n_layers]
+        li_c8: list[bool] = getattr(xcfg, "index_c8_mask", None) or [False] * xcfg.n_layers
+        sfa_c8: list[bool] = getattr(xcfg, "sfa_c8_mask", None) or [False] * xcfg.n_layers
         result: list[tuple[torch.Tensor, ...]] = []
         for layer in range(xcfg.n_layers):
             entries = kv_caches.get(layer, {})
             attn = next((c for name, c in entries.items() if _INDEXER_CACHE_TAG not in name), None)
             if attn is None:
                 raise ValueError(f"xlite: no attention cache registered for layer {layer}")
-            index = _DUMMY_TENSOR
+            index: tuple[torch.Tensor, ...] = (_DUMMY_TENSOR,)
             if index_mask[layer]:
                 indexer = next((c for name, c in entries.items() if _INDEXER_CACHE_TAG in name), None)
                 if indexer is None:
                     raise ValueError(f"xlite: no index_k_cache registered for full-indexer layer {layer}")
-                index = as_cache_tuple(indexer)[0]
-            result.append((*as_cache_tuple(attn), index))
+                components = as_cache_tuple(indexer)
+                if li_c8[layer] and len(components) != 2:
+                    raise ValueError(f"xlite: missing indexer K scale at layer {layer}")
+                index = components if li_c8[layer] else components[:1]
+            main = as_cache_tuple(attn)
+            if sfa_c8[layer]:
+                # RoPE and scales live inside the packed row; the empty PE slot tells XLite to read them there.
+                (packed,) = main
+                main = (packed, packed.new_empty((0,), dtype=self.dtype))
+            result.append((*main, *index))
         return result
 
 
