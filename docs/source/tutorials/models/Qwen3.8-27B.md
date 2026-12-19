@@ -721,7 +721,7 @@ sysctl -w kernel.sched_migration_cost_ns=50000 || true  # no-op on EEVDF (Linux 
 export TASK_QUEUE_ENABLE=2
 export HCCL_BUFFSIZE=1024
 export VLLM_ASCEND_ENABLE_FLASHCOMM1=1
-export LD_LIBRARY_PATH=/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:$LD_LIBRARY_PATH
+export LD_LIBRARY_PATH=/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}
 export ASCEND_BUFFER_POOL="0:0"
 
 vllm serve "${MODEL_PATH}" \
@@ -792,7 +792,7 @@ export TASK_QUEUE_ENABLE=1
 export HCCL_OP_EXPANSION_MODE="AIV"
 export HCCL_BUFFSIZE=1024
 export VLLM_ASCEND_ENABLE_FLASHCOMM1=1
-export LD_LIBRARY_PATH=/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:$LD_LIBRARY_PATH
+export LD_LIBRARY_PATH=/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}
 export ASCEND_BUFFER_POOL="0:0"
 
 vllm serve "${MODEL_PATH}" \
