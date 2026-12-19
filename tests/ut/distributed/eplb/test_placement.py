@@ -4,13 +4,20 @@
 import json
 import socket
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+import torch
 
 from vllm_ascend.distributed.eplb.placement import (
     PlacementExporter,
+    _build_stitched_snapshot,
+    apply_static_rows_to_model,
+    read_static_placement_snapshot,
+    slice_static_role_rows,
     validate_placement_snapshot,
+    verify_static_draft_bound,
     write_placement_snapshot,
 )
 
@@ -175,3 +182,161 @@ def test_asymmetric_role_stats_preserve_pending_commits(tmp_path: Path):
     saved2 = json.loads(out_target.read_text(encoding="utf-8"))
     assert saved2["target"]["physical_to_logical_map"] == [[1, 0]]
     assert saved2["draft"]["physical_to_logical_map"] == [[1, 0]]
+
+
+def _fake_group(rank: int = 0, size: int = 1) -> SimpleNamespace:
+    return SimpleNamespace(rank=lambda: rank, size=lambda: size)
+
+
+def test_verify_static_draft_bound_gates_unregistered_draft():
+    snapshot = _snapshot(with_draft=True)
+    plain = _snapshot(with_draft=False)
+    ep = _fake_group(0, 1)
+
+    # A snapshot without 'draft' never consults the registration state.
+    verify_static_draft_bound(plain, False, ep)
+    # A registered draft model satisfies the bound without any gather.
+    verify_static_draft_bound(snapshot, True, ep)
+    # An unregistered draft fails closed on a single-rank EP group.
+    with pytest.raises(ValueError, match="no EPLB draft model is registered"):
+        verify_static_draft_bound(snapshot, False, ep)
+
+    # With PP, every stage's registration state is gathered before the bound.
+    pp = _fake_group(0, 2)
+    for stage_flags, should_raise in (((True, False), False), ((False, False), True)):
+
+        def _gather(out, obj, group=None, flags=stage_flags):
+            out[:] = list(flags)
+
+        with patch("torch.distributed.all_gather_object", side_effect=_gather):
+            if should_raise:
+                with pytest.raises(ValueError, match="no EPLB draft model is registered"):
+                    verify_static_draft_bound(snapshot, False, ep, pp)
+            else:
+                verify_static_draft_bound(snapshot, False, ep, pp)
+
+
+def _moe_model(num_layers: int, num_logical: int = 4, num_redundant: int = 2) -> SimpleNamespace:
+    return SimpleNamespace(
+        moe_layers=[object()] * num_layers, num_logical_experts=num_logical, num_redundant_experts=num_redundant
+    )
+
+
+def test_slice_static_role_rows_rejects_mismatched_snapshots():
+    snapshot = _snapshot()  # ep_size 2, target 4 logical / 2 redundant, one row
+    ep2 = _fake_group(0, 2)
+
+    # The file's ep_size must match the runtime EP group.
+    with pytest.raises(ValueError, match="ep_size mismatch"):
+        slice_static_role_rows(snapshot, "target", None, _fake_group(0, 4))
+    # The requested role must exist in the snapshot.
+    with pytest.raises(ValueError, match="missing the expected draft"):
+        slice_static_role_rows(snapshot, "draft", None, ep2)
+    # Without PP sharding, the local layer count must match the file.
+    with pytest.raises(ValueError, match="EPLB target layer count mismatch"):
+        slice_static_role_rows(snapshot, "target", _moe_model(2), ep2)
+    # Runtime expert counts must match the snapshot entry.
+    with pytest.raises(ValueError, match="expert count mismatch"):
+        slice_static_role_rows(snapshot, "target", _moe_model(1, num_logical=2), ep2)
+
+
+def test_slice_static_role_rows_shards_target_rows_across_pp_stages():
+    rows = [[3, 0, 1, 0, 2, 1], [1, 2, 0, 3, 1, 0], [0, 1, 2, 3, 3, 2], [2, 3, 0, 1, 1, 0]]
+    snapshot = {
+        "version": 1,
+        "ep_size": 2,
+        "target": {"num_logical_experts": 4, "num_redundant_experts": 2, "physical_to_logical_map": rows},
+    }
+
+    for stage_counts, ep_rank, pp_rank, local_layers, expected in (
+        ([2, 2], 0, 1, 2, rows[2:4]),
+        ([4, 0], 0, 1, 0, []),
+        ([2, 2], 1, 1, 2, rows[2:4]),
+    ):
+
+        def _gather(out, obj, group=None, counts=stage_counts):
+            out[:] = list(counts)
+
+        def _bcast(box, src=None, group=None, counts=stage_counts):
+            box[0] = list(counts)
+
+        with (
+            patch("torch.distributed.all_gather_object", side_effect=_gather),
+            patch("torch.distributed.broadcast_object_list", side_effect=_bcast),
+            patch("torch.distributed.get_global_rank", return_value=0),
+        ):
+            model = _moe_model(local_layers)
+            ep_group, pp_group = _fake_group(ep_rank, 2), _fake_group(0, 2)
+            assert slice_static_role_rows(snapshot, "target", model, ep_group, pp_group, pp_rank=pp_rank) == expected
+
+    # Stages whose layer counts do not add up to the file fail closed.
+    def _gather_mismatch(out, obj, group=None):
+        out[:] = [1, 1]
+
+    with (
+        patch("torch.distributed.all_gather_object", side_effect=_gather_mismatch),
+        patch("torch.distributed.broadcast_object_list"),
+        patch("torch.distributed.get_global_rank", return_value=0),
+    ):
+        with pytest.raises(ValueError, match="EPLB target layer count mismatch"):
+            slice_static_role_rows(snapshot, "target", _moe_model(2), _fake_group(0, 2), _fake_group(0, 2))
+
+
+def test_read_static_placement_snapshot_reports_bad_files(tmp_path):
+    ep = _fake_group(0, 1)
+    invalid = tmp_path / "invalid.json"
+    invalid.write_text("{not json", encoding="utf-8")
+    with pytest.raises(ValueError, match="Invalid EPLB placement"):
+        read_static_placement_snapshot(str(invalid), ep)
+
+    # A JSON document that is not an object is rejected by the snapshot validator.
+    not_object = tmp_path / "not_object.json"
+    not_object.write_text("[1, 2]", encoding="utf-8")
+    with pytest.raises(ValueError, match="Invalid EPLB placement"):
+        read_static_placement_snapshot(str(not_object), ep)
+
+    # Non-zero EP ranks never read the file; rank 0 broadcasts the validated packet.
+    data = _snapshot()
+
+    def _bcast(box, src=None, group=None):
+        box[0] = ("ok", data)
+
+    with (
+        patch("torch.distributed.broadcast_object_list", side_effect=_bcast),
+        patch("torch.distributed.get_global_rank", return_value=0),
+    ):
+        assert read_static_placement_snapshot(str(tmp_path / "unused.json"), _fake_group(1, 2)) == data
+
+
+def test_apply_static_rows_to_model_rejects_replica_overflow():
+    # num_redundant_experts=0 leaves no replica headroom for duplicated rows.
+    model = SimpleNamespace(moe_layers=[], num_logical_experts=4, num_redundant_experts=0)
+    with pytest.raises(ValueError, match="replica capacity"):
+        apply_static_rows_to_model(model, [[0, 1, 2, 3, 1, 2]], 2, 0, torch.device("cpu"))
+
+
+def test_build_stitched_snapshot_merges_stage_rows():
+    stage_a = {"num_logical_experts": 4, "num_redundant_experts": 2, "physical_to_logical_map": [[3, 0, 1, 0, 2, 1]]}
+    stage_b = {"num_logical_experts": 4, "num_redundant_experts": 2, "physical_to_logical_map": [[1, 2, 0, 3, 1, 0]]}
+    draft = {"num_logical_experts": 2, "num_redundant_experts": 0, "physical_to_logical_map": [[1, 0]]}
+
+    merged = _build_stitched_snapshot(2, [stage_a, None, stage_b], draft)
+    assert merged["version"] == 1 and merged["ep_size"] == 2
+    assert merged["target"]["physical_to_logical_map"] == [
+        stage_a["physical_to_logical_map"][0],
+        stage_b["physical_to_logical_map"][0],
+    ]
+    assert merged["draft"] == draft
+    # The stitched output must remain schema-valid.
+    validate_placement_snapshot(merged)
+
+    # Without a draft the key stays absent.
+    assert "draft" not in _build_stitched_snapshot(2, [stage_a, None, stage_b], None)
+    # Stages without any target contribute nothing.
+    assert _build_stitched_snapshot(2, [None, None], None) is None
+    assert _build_stitched_snapshot(2, [], draft) is None
+
+    # Conflicting expert counts across stages fail closed.
+    conflicting = {"num_logical_experts": 2, "num_redundant_experts": 0, "physical_to_logical_map": [[1, 0]]}
+    with pytest.raises(ValueError, match="inconsistent MoE expert counts"):
+        _build_stitched_snapshot(2, [stage_a, conflicting], None)
