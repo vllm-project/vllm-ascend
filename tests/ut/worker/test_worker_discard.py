@@ -68,6 +68,7 @@ def worker(monkeypatch, calls):
 def set_extra_cleanup(monkeypatch, enabled: bool, *, weight_nz_mode: int = 0) -> None:
     config = SimpleNamespace(
         weight_nz_mode=weight_nz_mode,
+        enable_moonep=False,
         rl_config=SimpleNamespace(enabled=enabled, sleep_mode_extra_cleanup=enabled),
     )
     monkeypatch.setattr(worker_module, "get_ascend_config", lambda: config)

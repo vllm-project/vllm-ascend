@@ -1754,6 +1754,13 @@ class TestNPUWorker(TestBase):
 
 
 class TestNPUWorkerWeightUpdate(TestBase):
+    def setUp(self):
+        super().setUp()
+        self.ascend_config = SimpleNamespace(weight_nz_mode=0, enable_moonep=False)
+        config_patch = patch("vllm_ascend.worker.worker.get_ascend_config", return_value=self.ascend_config)
+        config_patch.start()
+        self.addCleanup(config_patch.stop)
+
     def _make_worker(self, engine=None):
         from vllm_ascend.worker.worker import NPUWorker
 
@@ -1781,9 +1788,31 @@ class TestNPUWorkerWeightUpdate(TestBase):
     def _model_refresh_hook(self, worker):
         return worker.model_runner.on_target_weights_replaced
 
-    @patch("vllm_ascend.worker.worker.get_ascend_config")
-    def test_check_engine_raises_when_unconfigured(self, mock_get_ascend_config):
-        mock_get_ascend_config.return_value.weight_nz_mode = 0
+    def test_moonep_rejects_reload_before_writing_weights(self):
+        self.ascend_config.enable_moonep = True
+        worker = self._make_worker()
+        for cached_experts in (0, 2):
+            with (
+                self.subTest(cached_experts=cached_experts),
+                patch("vllm_ascend.ops.fused_moe.moonep_weight_manager._CACHED_EXPERT_COUNT", cached_experts),
+            ):
+                with self.assertRaisesRegex(NotImplementedError, "MoonEP"):
+                    worker.reload_weights(is_checkpoint_format=False)
+                worker.model_runner.reload_weights.assert_not_called()
+
+    def test_moonep_rejects_weight_transfer_before_start(self):
+        self.ascend_config.enable_moonep = True
+        engine = MagicMock()
+        worker = self._make_worker(engine=engine)
+        for start in (worker.start_weight_update, worker.start_draft_weight_update):
+            with self.subTest(operation=start.__name__), self.assertRaisesRegex(NotImplementedError, "MoonEP"):
+                start()
+            engine.start_weight_update.assert_not_called()
+            engine.set_weight_update_target.assert_not_called()
+            self.assertFalse(worker._weight_update_active)
+            self.assertFalse(worker._incomplete_weight_updates)
+
+    def test_check_engine_raises_when_unconfigured(self):
         worker = self._make_worker(engine=None)
         with self.assertRaises(RuntimeError):
             worker.init_weight_transfer_engine({})
@@ -1794,9 +1823,7 @@ class TestNPUWorkerWeightUpdate(TestBase):
         with self.assertRaises(RuntimeError):
             worker.finish_weight_update()
 
-    @patch("vllm_ascend.worker.worker.get_ascend_config")
-    def test_start_weight_update_dispatches_to_engine(self, mock_get_ascend_config):
-        mock_get_ascend_config.return_value.weight_nz_mode = 0
+    def test_start_weight_update_dispatches_to_engine(self):
         engine = MagicMock()
         worker = self._make_worker(engine=engine)
 
@@ -1805,9 +1832,7 @@ class TestNPUWorkerWeightUpdate(TestBase):
         engine.start_weight_update.assert_called_once_with()
         self.assertTrue(worker._weight_update_active)
 
-    @patch("vllm_ascend.worker.worker.get_ascend_config")
-    def test_start_weight_update_rejects_reentry(self, mock_get_ascend_config):
-        mock_get_ascend_config.return_value.weight_nz_mode = 0
+    def test_start_weight_update_rejects_reentry(self):
         engine = MagicMock()
         worker = self._make_worker(engine=engine)
         worker.start_weight_update()
@@ -1817,9 +1842,8 @@ class TestNPUWorkerWeightUpdate(TestBase):
 
         engine.start_weight_update.assert_called_once_with()
 
-    @patch("vllm_ascend.worker.worker.get_ascend_config")
-    def test_start_weight_update_rejects_nz(self, mock_get_ascend_config):
-        mock_get_ascend_config.return_value.weight_nz_mode = 1
+    def test_start_weight_update_rejects_nz(self):
+        self.ascend_config.weight_nz_mode = 1
         engine = MagicMock()
         worker = self._make_worker(engine=engine)
 
@@ -1829,9 +1853,7 @@ class TestNPUWorkerWeightUpdate(TestBase):
         engine.start_weight_update.assert_not_called()
         self.assertFalse(worker._weight_update_active)
 
-    @patch("vllm_ascend.worker.worker.get_ascend_config")
-    def test_failed_start_can_be_restarted(self, mock_get_ascend_config):
-        mock_get_ascend_config.return_value.weight_nz_mode = 0
+    def test_failed_start_can_be_restarted(self):
         engine = MagicMock()
         engine.start_weight_update.side_effect = [RuntimeError("start failed"), None]
         worker = self._make_worker(engine=engine)
@@ -1855,11 +1877,9 @@ class TestNPUWorkerWeightUpdate(TestBase):
         with self.assertRaises(RuntimeError):
             worker.update_weights({"names": [], "dtype_names": [], "shapes": []})
 
-    @patch("vllm_ascend.worker.worker.get_ascend_config")
-    def test_update_weights_dispatches_to_engine(self, mock_get_ascend_config):
+    def test_update_weights_dispatches_to_engine(self):
         from vllm.config import get_current_vllm_config
 
-        mock_get_ascend_config.return_value.weight_nz_mode = 0
         engine = MagicMock()
         worker = self._make_worker(engine=engine)
 
@@ -1875,9 +1895,7 @@ class TestNPUWorkerWeightUpdate(TestBase):
         engine.finish_weight_update.assert_called_once_with()
         self.assertFalse(worker._weight_update_active)
 
-    @patch("vllm_ascend.worker.worker.get_ascend_config")
-    def test_update_weights_selects_payload_by_global_rank(self, mock_get_ascend_config):
-        mock_get_ascend_config.return_value.weight_nz_mode = 0
+    def test_update_weights_selects_payload_by_global_rank(self):
         engine = MagicMock()
         worker = self._make_worker(engine=engine)
         worker.vllm_config.parallel_config.data_parallel_index = 1
@@ -1891,9 +1909,7 @@ class TestNPUWorkerWeightUpdate(TestBase):
 
         engine.update_weights.assert_called_once_with(payloads[3])
 
-    @patch("vllm_ascend.worker.worker.get_ascend_config")
-    def test_update_weights_resets_active_on_error(self, mock_get_ascend_config):
-        mock_get_ascend_config.return_value.weight_nz_mode = 0
+    def test_update_weights_resets_active_on_error(self):
         engine = MagicMock()
         engine.update_weights.side_effect = [ValueError("boom"), None]
         worker = self._make_worker(engine=engine)
@@ -1909,11 +1925,9 @@ class TestNPUWorkerWeightUpdate(TestBase):
         worker.finish_weight_update()
         engine.finish_weight_update.assert_called_once_with()
 
-    @patch("vllm_ascend.worker.worker.get_ascend_config")
-    def test_finish_weight_update_refreshes_model_after_base_weights(self, mock_get_ascend_config):
+    def test_finish_weight_update_refreshes_model_after_base_weights(self):
         from vllm.config import get_current_vllm_config
 
-        mock_get_ascend_config.return_value.weight_nz_mode = 0
         engine = MagicMock()
         worker = self._make_worker(engine=engine)
         worker.start_weight_update()
@@ -1931,9 +1945,7 @@ class TestNPUWorkerWeightUpdate(TestBase):
         refresh.assert_called_once_with()
         self.assertFalse(worker._weight_update_active)
 
-    @patch("vllm_ascend.worker.worker.get_ascend_config")
-    def test_failed_finish_can_recover(self, mock_get_ascend_config):
-        mock_get_ascend_config.return_value.weight_nz_mode = 0
+    def test_failed_finish_can_recover(self):
         for mode in ("layerwise", "direct"):
             with self.subTest(mode=mode), patch.dict("os.environ", {"VLLM_RELOAD_MODE": mode}):
                 engine = MagicMock()

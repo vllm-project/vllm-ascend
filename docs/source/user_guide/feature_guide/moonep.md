@@ -35,6 +35,9 @@ loads, each rank publishes its local expert weights in shared memory
   that require `apply_router_weight_on_input=True` are unsupported.
   Supported paths include BF16 and W4A8MXFP. The latter uses MXFP8
   dispatch with E4M3 activations and one E8M0 scale per 32 values.
+- MoonEP requires static weights, even when the persistent expert cache
+  is disabled. Restart the service to load new weights. Runtime weight
+  reloads and weight transfers for target and draft models are unsupported.
 - The top-k value must be at most 16 and the hidden size must be a
   multiple of 16. The product of token capacity, top-k and hidden size
   must be less than `2^31`.

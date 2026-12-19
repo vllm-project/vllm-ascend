@@ -547,7 +547,17 @@ class NPUWorker(GPUWorker):
                 "(enabled: true) which disables NZ automatically."
             )
 
+    @staticmethod
+    def _check_moonep_weight_update() -> None:
+        # MoonEP publishes Home weights once. Reloads can invalidate their mappings
+        # and leave other EP ranks with stale cached experts.
+        if get_ascend_config().enable_moonep:
+            raise NotImplementedError(
+                "MoonEP does not support runtime weight updates. Restart the service to load new weights."
+            )
+
     def _start_weight_update(self, is_draft: bool = False) -> None:
+        self._check_moonep_weight_update()
         self._check_nz_disabled()
         super()._start_weight_update(is_draft=is_draft)
 
@@ -1724,6 +1734,7 @@ class NPUWorker(GPUWorker):
         refresh_mxfp_v_scales(self._forward_context_layers(), kv_resident=not self._kv_cache_suspended)
 
     def reload_weights(self, *args, **kwargs) -> None:
+        self._check_moonep_weight_update()
         self.model_runner.reload_weights(*args, **kwargs)
         self._refresh_after_weight_update()
 
