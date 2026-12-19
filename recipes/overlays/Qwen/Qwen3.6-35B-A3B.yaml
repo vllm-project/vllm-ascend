@@ -826,3 +826,15 @@ guide_sections:
     W8A8 (A3) or W8A8 MXFP8 (950DT) checkpoint. It places both workers on the same host and
     routes through port 8000. Source `memcache-env.sh` in each shell. Use
     the pooled presets only for validation.
+
+  coordinator: |
+    ## MindIE-Motor Coordinator on Ascend
+
+    For the [single-host PD deployment](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/Qwen3.6-35B-A3B.html), start the Prefill and Decode workers first. Set `LOCAL_SERVICE_IP` to their host address and run this command in place of the Ascend Router.
+
+    ```bash
+    unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY all_proxy ALL_PROXY
+    python3 -m coord --host "${LOCAL_SERVICE_IP}" --port 8000 \
+        --prefill "${LOCAL_SERVICE_IP}:30060" \
+        --decode "${LOCAL_SERVICE_IP}:30050"
+    ```

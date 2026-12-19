@@ -611,3 +611,27 @@ guide_sections:
       Select the eight-NPU profile for 950PR (128 GB per NPU). Assign devices
       0 through 3 to four Prefill instances and device 4 to Decode. Use proxy
       port 8090 and the section 4.1 Docker mounts listed in the runbook.
+
+  coordinator: |
+    ## MindIE-Motor Coordinator on Ascend
+
+    For the [single-host PD deployments](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/Qwen3.8-27B.html), run one of these commands on the worker host in place of the Ascend Router. Each Prefill instance has its own HTTP port.
+
+    ### Three Prefill instances and one Decode instance
+
+    ```bash
+    unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY all_proxy ALL_PROXY
+    python3 -m coord --host 0.0.0.0 --port 8199 \
+        --prefill "127.0.0.1:8081" --prefill "127.0.0.1:8082" \
+        --prefill "127.0.0.1:8083" --decode "127.0.0.1:8088"
+    ```
+
+    ### Four Prefill instances and one Decode instance
+
+    ```bash
+    unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY all_proxy ALL_PROXY
+    python3 -m coord --host 0.0.0.0 --port 8090 \
+        --prefill "127.0.0.1:9090" --prefill "127.0.0.1:9092" \
+        --prefill "127.0.0.1:9094" --prefill "127.0.0.1:9096" \
+        --decode "127.0.0.1:10000"
+    ```
