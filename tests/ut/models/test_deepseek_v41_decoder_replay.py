@@ -234,13 +234,7 @@ def test_untrimmed_replica_enters_decoder_context_without_gathering():
     assert torch.equal(buffer, torch.arange(6))
 
 
-@pytest.mark.parametrize(
-    "num_layers,replay_start,selected",
-    [(3, start, selected) for start in (0, 1, 2) for selected in ((), (0,), (1,), (2,), (0, 2), (1, 2), (0, 1, 2))]
-    + [(40, start, (37, 38, 39)) for start in (37, 38, 39)],
-)
-@pytest.mark.parametrize("compacted", [False, True])
-def test_model_replays_only_layers_after_kv_sources(monkeypatch, num_layers, replay_start, selected, compacted):
+def _make_replay_model(monkeypatch, num_layers, replay_start, selected, compacted):
     monkeypatch.setattr(model_mod, "get_pp_group", lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True))
     seen = []
 
@@ -275,7 +269,6 @@ def test_model_replays_only_layers_after_kv_sources(monkeypatch, num_layers, rep
     model.needs_moe_input_ids = False
     model.decoder_replay_start = replay_start
     model.aux_hidden_state_layers = selected
-    model.decoder_replay_layer_name = "decoder_replay"
     replay = replay_mod.AscendDecoderReplayLayers(
         2, model._run_replay_layers, [], write_batch_kv=model.layers[replay_start].write_kv
     )
@@ -284,13 +277,11 @@ def test_model_replays_only_layers_after_kv_sources(monkeypatch, num_layers, rep
     replay.context_factory = nullcontext
     model.decoder_replay_layers = replay
 
-    context = SimpleNamespace(no_compile_layers={model.decoder_replay_layer_name: replay})
-    monkeypatch.setattr(replay_mod, "get_forward_context", lambda: context)
-    monkeypatch.setattr(
-        torch.ops.vllm, "dsv41_decoder_replay_forward", replay_mod.dsv41_decoder_replay_forward, raising=False
-    )
-    result = DeepseekV41Model.forward(
-        model,
+    return model, seen
+
+
+def _forward_replay_model(model):
+    return model.forward(
         torch.arange(4),
         torch.arange(4),
         None,
@@ -298,6 +289,39 @@ def test_model_replays_only_layers_after_kv_sources(monkeypatch, num_layers, rep
         engram_lookups={},
         engram_mask=torch.empty(0, dtype=torch.bool),
     )
+
+
+def test_replay_checks_auxiliary_output_count(monkeypatch):
+    model, _ = _make_replay_model(monkeypatch, 1, 0, (0,), False)
+    model.decoder_replay_layers.run_layers = lambda hidden, mix, positions, input_ids: (hidden, mix)
+    with pytest.raises(RuntimeError, match="returned 0 auxiliary outputs, expected 1"):
+        _forward_replay_model(model)
+
+
+def test_replay_compacts_image_mask_with_input_ids(monkeypatch):
+    model, _ = _make_replay_model(monkeypatch, 1, 0, (), True)
+    model.needs_moe_input_ids = True
+    mask = torch.tensor([False, True, True, False])
+    monkeypatch.setattr(model_mod, "prepare_mega_gate_image_mask", lambda ids, config: mask)
+
+    def run_layers(hidden, mix, positions, input_ids, image_token_mask):
+        assert input_ids.tolist() == [2, 3]
+        assert image_token_mask.tolist() == [True, False]
+        return hidden, mix
+
+    model.decoder_replay_layers.run_layers = run_layers
+    _forward_replay_model(model)
+
+
+@pytest.mark.parametrize(
+    "num_layers,replay_start,selected",
+    [(3, start, selected) for start in (0, 1, 2) for selected in ((), (0,), (1,), (2,), (0, 2), (1, 2), (0, 1, 2))]
+    + [(40, start, (37, 38, 39)) for start in (37, 38, 39)],
+)
+@pytest.mark.parametrize("compacted", [False, True])
+def test_model_replays_only_layers_after_kv_sources(monkeypatch, num_layers, replay_start, selected, compacted):
+    model, seen = _make_replay_model(monkeypatch, num_layers, replay_start, selected, compacted)
+    result = _forward_replay_model(model)
     output, aux = result if selected else (result, [])
     all_rows = [0, 1, 2, 3]
     if compacted:
@@ -318,14 +342,7 @@ def test_model_replays_only_layers_after_kv_sources(monkeypatch, num_layers, rep
     # In particular, an ID equal to replay_start belongs to the replay suffix.
     # Compare its active rows directly with regular forward on the same input.
     model.decoder_replay_layers = None
-    regular = model.forward(
-        torch.arange(4),
-        torch.arange(4),
-        None,
-        inputs_embeds=torch.ones(4, 1),
-        engram_lookups={},
-        engram_mask=torch.empty(0, dtype=torch.bool),
-    )
+    regular = _forward_replay_model(model)
     regular_aux = regular[1] if selected else []
     for actual, reference, index in zip(aux, regular_aux, selected):
         rows = slice(2, None) if compacted and index >= replay_start else slice(None)
@@ -334,23 +351,15 @@ def test_model_replays_only_layers_after_kv_sources(monkeypatch, num_layers, rep
 
 @pytest.mark.parametrize("num_late_aux", [0, 3])
 def test_skip_decoder_writes_cut_kv_and_zeros_late_aux(monkeypatch, num_late_aux):
-    written: list[list[int]] = []
-    replay = replay_mod.AscendDecoderReplayLayers(
-        2,
-        lambda *_: pytest.fail("decoder layers must not run when skip_decoder is True"),
-        [],
-        write_batch_kv=lambda _h, _m, pos, _ids: written.append(pos.tolist()),
-    )
-    replay.skip_decoder = True
-    monkeypatch.setattr(replay_mod, "get_forward_context", lambda: SimpleNamespace(no_compile_layers={"r": replay}))
-    hidden, pre_mix, pos = torch.ones(4, 2, 3), torch.ones(4, 2), torch.arange(4)
+    selected = tuple(range(num_late_aux))
+    model, seen = _make_replay_model(monkeypatch, 3, 0, selected, False)
+    model.decoder_replay_layers.skip_decoder = True
+    monkeypatch.setattr(model_mod, "prepare_mega_gate_image_mask", lambda *_: torch.zeros(4, dtype=torch.bool))
 
-    out_hidden, out_mix, *late_aux = replay_mod.dsv41_decoder_replay_forward(
-        hidden, pre_mix, pos, pos, num_late_aux, "r", torch.zeros(4, dtype=torch.bool)
-    )
+    result = _forward_replay_model(model)
+    output, late_aux = result if selected else (result, [])
 
-    assert written == [[0, 1, 2, 3]]
-    assert out_hidden.shape == hidden.shape and out_hidden.count_nonzero() == 0
-    assert out_mix.shape == pre_mix.shape and out_mix.count_nonzero() == 0
+    assert seen == [("write_kv_0", [0, 1, 2, 3])]
+    assert output.shape == (4, 1) and output.count_nonzero() == 0
     assert len(late_aux) == num_late_aux
-    assert all(t.shape == (4, 3) and t.count_nonzero() == 0 for t in late_aux)
+    assert all(t.shape == (4, 1) and t.count_nonzero() == 0 for t in late_aux)

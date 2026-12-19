@@ -8,9 +8,7 @@ from typing import TYPE_CHECKING
 import torch
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.distributed import get_tp_group, tensor_model_parallel_all_gather
-from vllm.forward_context import get_forward_context
 from vllm.logger import logger
-from vllm.utils.torch_utils import direct_register_custom_op
 
 if TYPE_CHECKING:
     from .model import DeepseekV41Model
@@ -42,6 +40,30 @@ class AscendDecoderReplayLayers:
         self.sequence_parallel = False
         self.smla_plan_ratios: tuple[int, ...] | None = None
         self.first_swa_plan_ratios: tuple[int, ...] | None = None
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        pre_mix: torch.Tensor,
+        positions: torch.Tensor,
+        input_ids: torch.Tensor | None,
+        *,
+        num_late_aux: int,
+        image_token_mask: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, ...]:
+        states = (hidden_states, pre_mix, positions, input_ids)
+        if self.skip_decoder:
+            replay_outputs = self(*states, num_late_aux=num_late_aux)
+        elif image_token_mask is None:
+            replay_outputs = self(*states)
+        else:
+            # Compact the image mask with the same rows as the routing IDs.
+            replay_outputs = self(*states, image_token_mask)
+        if len(replay_outputs) - 2 != num_late_aux:
+            raise RuntimeError(
+                f"Decoder replay returned {len(replay_outputs) - 2} auxiliary outputs, expected {num_late_aux}"
+            )
+        return replay_outputs
 
     def __call__(self, *states: torch.Tensor | None, num_late_aux: int = 0) -> tuple[torch.Tensor, ...]:
         if self.skip_decoder:
@@ -111,63 +133,6 @@ class AscendDecoderReplayLayers:
                     output = output.chunk(tp.world_size)[tp.rank_in_group]
                 outputs.append(output)
             return tuple(outputs)
-
-
-def dsv41_decoder_replay_forward(
-    hidden_states: torch.Tensor,
-    pre_mix: torch.Tensor,
-    positions: torch.Tensor,
-    input_ids: torch.Tensor | None,
-    num_late_aux: int,
-    layer_name: str,
-    image_token_mask: torch.Tensor | None = None,
-) -> list[torch.Tensor]:
-    """Run the decoder tail outside Dynamo's compiled model graph.
-
-    The replay rows and attention context are mutable per-forward state. Resolve
-    them only when this custom op executes so the compiler cannot specialize on
-    the warmup value of ``AscendDecoderReplayLayers.rows``. During graph capture,
-    ordinary tail operators remain in the graph; nested Ascend attention ops
-    keep their own capture boundaries. Return all outputs so eager and compiled
-    execution can use the same operator without caller-owned output buffers.
-    """
-    forward_context = get_forward_context()
-    replay = forward_context.no_compile_layers[layer_name]
-    states = (hidden_states, pre_mix, positions, input_ids)
-    if getattr(replay, "skip_decoder", False):
-        outputs = replay(*states, num_late_aux=num_late_aux)
-    else:
-        # Compact the mask with the same row selection as the routing IDs.
-        outputs = replay(*states) if image_token_mask is None else replay(*states, image_token_mask)
-    if len(outputs) - 2 != num_late_aux:
-        raise RuntimeError(f"Decoder replay returned {len(outputs) - 2} auxiliary outputs, expected {num_late_aux}")
-    return list(outputs)
-
-
-def dsv41_decoder_replay_forward_fake(
-    hidden_states: torch.Tensor,
-    pre_mix: torch.Tensor,
-    positions: torch.Tensor,
-    input_ids: torch.Tensor | None,
-    num_late_aux: int,
-    layer_name: str,
-    image_token_mask: torch.Tensor | None = None,
-) -> list[torch.Tensor]:
-    """Fake outputs for decoder replay, including configured auxiliary states."""
-    return [
-        torch.empty_like(hidden_states),
-        torch.empty_like(pre_mix),
-        *(hidden_states.new_empty((positions.shape[0], hidden_states.shape[-1])) for _ in range(num_late_aux)),
-    ]
-
-
-direct_register_custom_op(
-    op_name="dsv41_decoder_replay_forward",
-    op_func=dsv41_decoder_replay_forward,
-    mutates_args=[],
-    fake_impl=dsv41_decoder_replay_forward_fake,
-    dispatch_key="PrivateUse1",
-)
 
 
 def make_decoder_replay(model: "DeepseekV41Model", config: VllmConfig) -> AscendDecoderReplayLayers | None:
