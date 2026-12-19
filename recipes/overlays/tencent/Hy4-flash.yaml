@@ -61,8 +61,6 @@ variants:
           - fp8
           - --attention_config.indexer_kv_dtype
           - fp8
-          - --limit-mm-per-prompt
-          - '{"image":0,"video":0}'
           - --enable-hybrid-kv-cache-manager
           - --enable-prefix-caching
           - --engram-config
@@ -230,8 +228,8 @@ guide_sections:
     with DP8 on NPUs 0–7 of the Decode host. Each process has one local rank.
     Both roles use TP1, PCP1, PP1, expert parallelism, external data-parallel
     load balancing, FP8 attention and indexer KV caches, KV Offload disabled,
-    and a text-only serving limit of 1,048,576
-    tokens including the generated output. Check cache capacity on both roles
+    and a context limit of 1,048,576
+    tokens including multimodal inputs and generated output. Check cache capacity on both roles
     with your checkpoints and runtime before sending requests at this limit.
 
     ### Prerequisites
@@ -342,7 +340,7 @@ guide_sections:
       --api-server-count 1 --device-ids "$1" --enable-expert-parallel \
       --served-model-name hy4-flash --tool-call-parser hy_v4 \
       --reasoning-parser hy_v4 --enable-auto-tool-choice --trust-remote-code \
-      --dtype bfloat16 --quantization ascend --limit-mm-per-prompt '{"image":0,"video":0}' \
+      --dtype bfloat16 --quantization ascend \
       --enable-hybrid-kv-cache-manager --enable-prefix-caching \
       --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
       --kv-cache-dtype fp8 --attention_config.indexer_kv_dtype fp8 \
