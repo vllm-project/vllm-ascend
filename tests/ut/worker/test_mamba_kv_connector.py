@@ -236,6 +236,10 @@ def test_kv_wrappers_forward_mrope_preemption_checksum_and_poll_hooks(wrapper_ki
         wrapped = C8VScaleKVConnector(inner, cfg, {})
 
     assert wrapped.requires_step_completion is True
+    inner.requires_step_completion = False
+    assert wrapped.requires_step_completion is False
+    wrapped.requires_step_completion = True
+    assert inner.requires_step_completion is True
     wrapped.handle_preemptions(sched_out)
     wrapped.record_mrope_position_delta("req-1", -42)
     assert wrapped.add_kv_checksums(output) is output
