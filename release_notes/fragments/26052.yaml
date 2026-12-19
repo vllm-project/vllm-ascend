@@ -1,0 +1,8 @@
+pr: 26052
+entries:
+  - category: performance
+    text: >-
+      Mooncake layerwise KV pooling uses less CPU time to clean up pending
+      writes when many requests finish together and few requests share each key.
+      In a single-threaded CPU benchmark with 8,192 single-owner keys and 128
+      requests finishing together, median cleanup time fell from 20.39 ms to 1.37 ms.
