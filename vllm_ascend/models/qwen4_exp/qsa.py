@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any, NoReturn, Protocol, TypeAlias, cast
 
 import torch
 from torch import nn
+from vllm import envs
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.config.vllm import get_current_vllm_config_or_none
 from vllm.distributed import (
@@ -1695,6 +1696,9 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
         has_prefill = any(phases.tolist())
         metadata.qsa_qli_decode = not has_prefill
         quantized = self.uses_quantized_cache()
+        # Unquantized BI packs each query row for both prefill and decode.
+        if envs.VLLM_BATCH_INVARIANT and not quantized:
+            return metadata
         if has_prefill and (not quantized or self.uses_prefill_union()):
             metadata.qsa_request_plan = build_qsa_request_plan(
                 common_attn_metadata.query_start_loc_cpu,
@@ -1787,6 +1791,10 @@ class AscendQSABackend(UpstreamQSABackend):  # type: ignore[valid-type, misc]
     @staticmethod
     def get_name() -> str:
         return "QWEN4_EXP_QSA_ASCEND"
+
+    @classmethod
+    def supports_batch_invariance(cls) -> bool:
+        return True
 
     @classmethod
     def supports_pcp(cls) -> bool:
