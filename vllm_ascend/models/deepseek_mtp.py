@@ -33,6 +33,12 @@ class AscendDeepSeekMTP(DeepSeekMTP):
             hidden_states = self.rot(hidden_states)
         return super().forward(input_ids, positions, hidden_states, intermediate_tensors, inputs_embeds, spec_step_idx)
 
+    def get_top_tokens(self, hidden_states: torch.Tensor, spec_step_idx: int = 0) -> torch.Tensor:
+        """Use the same MTP layer and normalized input as compute_logits."""
+        step = spec_step_idx % self.model.num_mtp_layers
+        layer = self.model.layers[str(self.model.mtp_start_layer_idx + step)]
+        return self.model.logits_processor.get_top_tokens(layer.shared_head.head, layer.shared_head(hidden_states))
+
     def _maybe_set_own_lm_head(self, loaded_weights: set[str]) -> None:
         """Expose a checkpoint-provided MTP head to the runner.
 
