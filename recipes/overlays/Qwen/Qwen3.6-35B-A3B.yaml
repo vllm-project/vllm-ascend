@@ -442,6 +442,89 @@ presets:
       ports 30060 and 30050 are ready, start the Ascend proxy on port 8000.
       Set its `--host` to the same service IP to match the tutorial.
 
+  ascend_a3_w4a8c8_pd:
+    label: A3 W4A8C8 1P2D (one host)
+    description: >-
+      Run one TP1 Prefill on die 0 and one TP1/DP2 Decode launch on dies 2
+      and 3. The Ascend proxy routes to both Decode ranks.
+    hardware: ascend_910c
+    strategy: pd_cluster
+    variants: [ascend_w4a8c8_a3]
+    default: true
+    router_port: 8000
+    source:
+      label: Qwen3.6-35B-A3B A3 PD tutorial (2P2D reference)
+      href: https://docs.vllm.ai/projects/ascend/en/v0.34.0/tutorials/models/Qwen3.6-35B-A3B.html#52-a3-series
+    select: *direct_select
+    args:
+      - '--served-model-name'
+      - qwen3.6-35b
+      - '--max-model-len'
+      - '262144'
+      - '--seed'
+      - '1024'
+      - '--enable-chunked-prefill'
+    json_args:
+      --speculative-config: { method: qwen3_5_mtp, num_speculative_tokens: 3 }
+      --additional-config:
+        enable_cpu_binding: true
+        enable_fused_mc2: 0
+        enable_flashcomm1: false
+        multistream_overlap_shared_expert: true
+        ascend_compilation_config: *direct_compilation
+    env:
+      <<: *direct_env
+      VLLM_ENGINE_READY_TIMEOUT_S: '36000'
+    roles:
+      prefill:
+        nodes: 1
+        parallelism: tp
+        devices: [0]
+        args: ['--host', $PREFILL_NODE_1, '--port', '30060', '--max-num-batched-tokens', '32768']
+        env: *direct_prefill_env
+        json_args:
+          --kv-transfer-config:
+            kv_buffer_device: npu
+            kv_port: '55440'
+            kv_connector_extra_config: &w4a8c8_pd_topology
+              use_ascend_direct: true
+              prefill: { dp_size: 1, tp_size: 1, pp_size: null }
+              decode: { dp_size: 2, tp_size: 1, pp_size: null }
+      decode:
+        nodes: 1
+        parallelism: dep
+        tp: 1
+        dp: 2
+        data_parallel_lb: external
+        devices: [2, 3]
+        remove_args: ['--enable-expert-parallel']
+        args:
+          - '--host'
+          - $DECODE_NODE_1
+          - '--port'
+          - '30050'
+          - '--data-parallel-rpc-port'
+          - '39550'
+          - '--max-num-batched-tokens'
+          - '512'
+        env: *direct_decode_env
+        json_args:
+          --compilation-config: { cudagraph_mode: FULL_DECODE_ONLY }
+          --kv-transfer-config:
+            kv_buffer_device: npu
+            kv_port: '56460'
+            kv_connector_extra_config: *w4a8c8_pd_topology
+    runbook: |
+      Use a single A3 host and set both worker addresses to its service IP.
+      Set `IFACE_NAME` to the corresponding interface. Use the bundled
+      Mooncake library and the same W4A8C8 checkpoint in both worker commands.
+
+      Start one Prefill on die 0. Run the Decode command once. Its local DP
+      supervisor starts two rank servers on dies 2 and 3 and exposes ports
+      30050 and 30051. Die 1 is unused. Wait for the model to appear on
+      Prefill port 30060 and both Decode ports before starting the proxy.
+      Send requests to the proxy on port 8000 using model `qwen3.6-35b`.
+
   ascend_950dt_pd:
     label: 950DT MXFP8 direct 1P1D (one host)
     description: >-
@@ -912,6 +995,10 @@ guide_sections:
     In the [A3 tab of Section 5.2](https://docs.vllm.ai/projects/ascend/en/v0.34.0/tutorials/models/Qwen3.6-35B-A3B.html#52-a3-series),
     the W4A8C8 example runs two Prefill instances on dies 0 and 1 and two
     Decode ranks on dies 2 and 3.
+    For one Prefill instance, select the
+    [A3 W4A8C8 1P2D preset](?hardware=ascend_910c&variant=ascend_w4a8c8_a3&strategy=pd_cluster&preset=ascend_a3_w4a8c8_pd).
+    It uses die 0 for Prefill and one Decode command to launch both DP ranks
+    on dies 2 and 3.
 
     Section 5.3 covers pooled PD. Its A3 example uses W4A8C8. The recipe
     provides 1P1D MemCache presets for A3 W8A8 TP2 and 950DT W8A8 MXFP8.
