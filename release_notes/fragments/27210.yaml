@@ -1,0 +1,7 @@
+pr: 27210
+entries:
+  - category: feature
+    text: >-
+      AscendStore now offers experimental 3FS KV cache backends for single-device inference.
+      Select `threefs` for whole blocks or `threefs_lw` for concurrent layerwise reads
+      with a scheduler and worker in the same process. Both require the optional 3FS SDK bridge.
