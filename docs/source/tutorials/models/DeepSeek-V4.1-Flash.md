@@ -32,9 +32,11 @@ performance and used in the examples below. The 950DT examples use the
 official MXFP checkpoint.
 
 DeepSeek-V4.1-Flash is supported in **vLLM Ascend v0.30.0rc1 and later**.
+Starting with **v0.34.0**, this guide includes configurations for
+Prefill EPLB, MegaMoE with shared-expert fusion, and layer-wise KV cache
+storage with Memcache on Prefill.
 This guide follows the deployment configurations on the vLLM Ascend
-`releases/v0.34.0` branch. The performance enhancements and tuning for this
-model are based on vLLM Ascend v0.34.0rc1. For source builds, use the upstream
+`releases/v0.34.0` branch. For source builds, use the upstream
 vLLM revision recorded in `.github/vllm-main-verified.commit` at the selected
 vLLM Ascend commit.
 
@@ -46,9 +48,7 @@ for the complete support matrix and the
 configuration.
 
 Deployment examples include DSpark speculative decoding and
-`FULL_DECODE_ONLY` ACL Graph. For the optional combination of adaptive
-verification and DSpark draft graph execution, see the
-[A3 colocated configuration](#511-dspark-adaptive-verification-with-acl-graph).
+`FULL_DECODE_ONLY` ACL Graph.
 The following table summarizes the hardware-specific configurations.
 
 | Hardware | Weights and model runner | Colocated deployment | PD deployment and features |
@@ -67,20 +67,20 @@ Graph on Decode. The two-node colocated configuration uses DP2/TP8/EP16.
 
 ### 3.1 Model Weight
 
-The official DeepSeek-V4.1-Flash-1214 checkpoint is available from
-[Hugging Face](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) and
-[ModelScope](https://www.modelscope.cn/models/deepseek-ai/DeepSeek-V4.1-Flash-1214).
+The official DeepSeek-V4.1-Flash-1017 checkpoint is available from
+[Hugging Face](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017) and
+[ModelScope](https://www.modelscope.cn/models/deepseek-ai/DeepSeek-V4.1-Flash-1017).
 
 Select a checkpoint for the target hardware below. The A2/A3 examples use
 W4A8; W8A8 alternatives and their PD layouts are listed in the table.
 
 | Checkpoint | Hardware | Deployment | Download | Notes |
 | --- | --- | --- | --- | --- |
-| `DeepSeek-V4.1-Flash-1214-w4a8` | A3 series (64GB × 16) | 1 node for single-node deployment; 2 nodes for PD | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4.1-Flash-1214-w4a8) | Recommended for performance. Includes DSpark draft parameters and INT8 Engram tables. |
+| `DeepSeek-V4.1-Flash-1017-w4a8` | A3 series (64GB × 16) | 1 node for single-node deployment; 2 nodes for PD | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4.1-Flash-1017-w4a8) | Recommended for performance. Includes DSpark draft parameters and INT8 Engram tables. |
 | `DeepSeek-V4.1-Flash-1017-w8a8` | A3 series (64GB × 16) | 1 node for single-node deployment; 2 nodes for PD | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4.1-Flash-1017-w8a8) | Also supported. For PD, use Prefill DP4/TP4 and Decode DP8/TP2. |
-| `DeepSeek-V4.1-Flash-1214-w4a8` | A2 series (64GB × 8 per node) | 2 nodes for colocated deployment; 2 nodes for PD (1 Prefill + 1 Decode) | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4.1-Flash-1214-w4a8) | Recommended for A2. For PD, use Prefill DP2/TP1/PCP4 and Decode DP8/TP1. |
+| `DeepSeek-V4.1-Flash-1017-w4a8` | A2 series (64GB × 8 per node) | 2 nodes for colocated deployment; 2 nodes for PD (1 Prefill + 1 Decode) | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4.1-Flash-1017-w4a8) | Recommended for A2. For PD, use Prefill DP2/TP1/PCP4 and Decode DP8/TP1. |
 | `DeepSeek-V4.1-Flash-1017-w8a8` | A2 series (64GB × 8 per node) | 2 nodes for colocated deployment; 4 nodes for PD | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4.1-Flash-1017-w8a8) | Also supported. For PD, use Prefill DP4/TP4 (two nodes) and Decode DP8/TP2 (two nodes). |
-| `DeepSeek-V4.1-Flash-1214` (official MXFP) | 950DT products (96 GiB × 8 per node) | 1 node for colocated deployment; 2 nodes for PD | [Hugging Face](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214), [ModelScope](https://www.modelscope.cn/models/deepseek-ai/DeepSeek-V4.1-Flash-1214) | Includes DSpark parameters and Engram tables. Use `--quantization deepseek_v4_fp8`. |
+| `DeepSeek-V4.1-Flash-1017` (official MXFP) | 950DT products (96 GiB × 8 per node) | 1 node for colocated deployment; 2 nodes for PD | [Hugging Face](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017), [ModelScope](https://www.modelscope.cn/models/deepseek-ai/DeepSeek-V4.1-Flash-1017) | Includes DSpark parameters and Engram tables. Use `--quantization deepseek_v4_fp8`. |
 
 For A2/A3, you can also use [msModelSlim](https://github.com/Ascend/msmodelslim)
 to prepare a compatible W8A8 checkpoint from the official weights.
@@ -270,7 +270,7 @@ vLLM Ascend revision.
     uses DP4/TP4 across all 16 logical devices, expert parallelism, Engram host
     offload, asynchronous scheduling, and `FULL_DECODE_ONLY` ACL Graph.
 
-    Set `MODEL_PATH` to the local `DeepSeek-V4.1-Flash-1214-w4a8` checkpoint
+    Set `MODEL_PATH` to the local `DeepSeek-V4.1-Flash-1017-w4a8` checkpoint
     directory described in Section 3.1. The `--quantization ascend` option
     loads the W4A8 quantization configuration from this checkpoint.
 
@@ -350,57 +350,6 @@ vLLM Ascend revision.
         used by this configuration. `enable_cpu_binding` pins worker processes to
         CPUs, while `enable_npugraph_ex` enables the enhanced ACL Graph path.
 
-#### 5.1.1 DSpark Adaptive Verification with ACL Graph
-
-Adaptive verification uses the DSpark confidence head to choose how many draft
-tokens the target model verifies for each request at each decode step. It is
-opt-in and requires Model Runner V2, a checkpoint with a DSpark confidence head,
-and full decode ACL Graphs on the target. Set both
-`--prefill-context-parallel-size` and `--decode-context-parallel-size` to `1`
-(the defaults). Startup rejects adaptive verification if either size exceeds
-`1`, including on the Prefill node in the A2 W4A8 PD example with PCP4.
-See the [adaptive verification guide](../../user_guide/feature_guide/speculative_decoding.md#adaptive-verification)
-and [PR #21137](https://github.com/vllm-project/vllm-ascend/pull/21137).
-
-For this A3 example, follow [Source Code Installation](#42-source-code-installation)
-and select a vLLM Ascend revision that includes
-[PR #21137](https://github.com/vllm-project/vllm-ascend/pull/21137), together with
-the upstream vLLM commit recorded at that revision. The older `v0.32.0rc1-a3`
-image does not support this configuration: its V4.1 attention
-backend only declares `UNIFORM_BATCH` graph support, so adaptive verification
-fails the variable-length decode graph check at startup.
-
-Start from the A3 colocated serving command above with this source build,
-`VLLM_USE_V2_MODEL_RUNNER=1`, and a compatible checkpoint. The
-[A3 evaluation](#81-a3-dspark-draft-graph-evaluation) used W8A8 weights. Replace
-only `--compilation-config` and `--speculative-config` with the following block.
-Keep the trailing `\` on its closing line so that `--async-scheduling`,
-`--no-swa-bounded-replay`, `--engram-config`, and `--additional-config` remain
-part of the same `vllm serve` command.
-
-```shell
---compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
---speculative-config '{
-    "method":"dspark",
-    "num_speculative_tokens":5,
-    "enable_adaptive_verification":true,
-    "enforce_eager":false
-}' \
-```
-
-`FULL_DECODE_ONLY` enables target graph replay for eligible decode batches,
-including batches with different verification lengths across requests.
-Leave the top-level `--enforce-eager` flag unset to keep these target graphs.
-`enforce_eager` inside `--speculative-config` controls the draft model. Set it
-to `false` to allow FULL draft graph replay for eligible batches, or `true`
-to run the draft model eagerly while retaining target decode graphs and
-adaptive verification.
-
-With the optimization in [PR #23110](https://github.com/vllm-project/vllm-ascend/pull/23110),
-the draft graph path avoids a redundant attention metadata build before
-eligible V4.1 FULL draft replays without context parallelism. Use a build
-that includes that change to get the optimization with the same serving flags.
-
 ### 5.2 1P1D PD Disaggregated Deployment {: #52-1p1d-pd-disaggregated-deployment }
 
 === "950DT products"
@@ -436,13 +385,21 @@ that includes that change to get the optimization with the same serving flags.
     server; it does not configure the PD proxy's worker count.
     `MooncakeConnectorV2` uses its default non-layerwise pull mode.
 
+    Prefill enables EPLB with the `stair` policy and 16 redundant experts across
+    the EP group. The `100`-step load window and `200`-step rearrangement interval
+    suit short benchmarks. For production, set `window_size` to `1000` and
+    `step_interval` to `3000` as recommended in the
+    [EPLB guide](../../user_guide/feature_guide/expert_parallelism_load_balancer.md).
+
     `multistream_engram_overlap` uses an auxiliary NPU stream to overlap Engram
     preparation (hash calculation, table lookups, and DP/TP exchanges) with
     model computation.
 
     Prefill and Decode form separate DP groups on different servers, so both
     can use RPC port `12321`. Within each group, all ranks must use the same
-    DP master IP and RPC port.
+    DP master IP and RPC port. In the DP8 examples, `--dp-size-local 8` tells
+    the launcher to start eight child processes on each node. Each child runs
+    one local DP rank, so its template sets `--data-parallel-size-local 1`.
 
     ##### Prepare the 950DT DP Launcher
 
@@ -610,6 +567,11 @@ that includes that change to get the optimization with the same serving flags.
 
     ##### Start the 950DT Decode Node
 
+    The recompute scheduler does not support bounded replay, so Decode uses
+    `--no-swa-bounded-replay`. Set `max_decode_cudagraph_capture_requests` to
+    `86` to match `--max-num-seqs 86` so graph capture covers the largest
+    scheduled Decode batch.
+
     On Decode, save the following as `~/dsv41-pd/run_dp_template.sh`, beside
     `launch_online_dp.py`. Set `LOCAL_IP`, `NIC_NAME`, and `MODEL_PATH` for the
     Decode server.
@@ -746,6 +708,14 @@ that includes that change to get the optimization with the same serving flags.
         --prefill-context-parallel-size $8 \
         --pipeline-parallel-size $9 \
         --enable-expert-parallel \
+        --enable-eplb \
+        --eplb-config '{
+            "window_size": 100,
+            "step_interval": 200,
+            "policy": "stair",
+            "num_redundant_experts": 16,
+            "communicator": "torch_gloo"
+        }' \
         --max-model-len 1048576 \
         --max-num-batched-tokens 8192 \
         --max-num-seqs 16 \
@@ -834,21 +804,6 @@ that includes that change to get the optimization with the same serving flags.
     The health request should return `HTTP 200`, and the model list should
     contain `dsv41`. Reuse `SERVICE_URL` for the text request in
     [Section 6.1](#61-text-request). Check the P/D logs for successful KV transfer.
-
-    ##### 950DT Replay Configuration Notes
-
-    - On Prefill, enable local prefix caching and `--swa-bounded-replay`.
-      After a prefix hit, the engine reuses cached non-SWA blocks and
-      recomputes the trailing SWA window.
-    - On Decode, enable local prefix caching and set
-      `scheduler_config.recompute_scheduler_enable` to `true`. The recompute
-      scheduler cannot perform bounded replay, so use `--no-swa-bounded-replay`.
-    - Set `--max-num-batched-tokens` to `8192` on Prefill and `1024` on Decode.
-    - On Decode, set both `--max-num-seqs` and `max_decode_cudagraph_capture_requests`
-      to `86` so that graph capture covers the maximum number of concurrent requests.
-    - Each launcher child starts one local DP engine. The templates therefore
-      pass `--data-parallel-size-local 1`, while the launcher starts eight
-      children with `--dp-size-local 8`.
 
     Verify generation and an actual Prefill prefix-cache hit on the selected
     build. See the [Public FAQs](../../faqs.md) for startup and environment
@@ -1796,7 +1751,7 @@ Select the tab for the target hardware.
     and `false` on Decode.
 
     Both roles retain the MegaMoE, fastokens, and renderer settings from ordinary
-    PD deployment. On Prefill, keep
+    PD deployment. Prefill uses the same EPLB settings. Keep
     `--max-num-batched-tokens` at `8192`, enable local prefix caching and
     `--swa-bounded-replay`, and keep `multistream_engram_overlap: false`.
     On Decode, set `--max-num-batched-tokens` to `1024` and `--max-num-seqs` to
@@ -1995,8 +1950,6 @@ Select the tab for the target hardware.
     Run from `~/dsv41-memcache` instead of `~/dsv41-pd` so that the default
     template is this node's pooled role script.
 
-    <a id="deepseek-v41-950dt-memcache-prefill"></a>
-
     ##### 5.3.1.3 Start the Prefill Node with Pooling
 
     On Prefill, save the following as `~/dsv41-memcache/run_dp_template.sh`,
@@ -2046,6 +1999,14 @@ Select the tab for the target hardware.
         --prefill-context-parallel-size $8 \
         --pipeline-parallel-size $9 \
         --enable-expert-parallel \
+        --enable-eplb \
+        --eplb-config '{
+            "window_size": 100,
+            "step_interval": 200,
+            "policy": "stair",
+            "num_redundant_experts": 16,
+            "communicator": "torch_gloo"
+        }' \
         --max-model-len 1048576 \
         --max-num-batched-tokens 8192 \
         --max-num-seqs 16 \
@@ -3313,7 +3274,7 @@ optimal settings. Tune `--max-num-seqs`, `--max-num-batched-tokens`, and
 `--gpu-memory-utilization` together for the target input length, image sizes,
 output length, and concurrency. Keep DP4/TP4 for A3 single-node deployment.
 For A3 W4A8 PD deployment, the defaults are DP4/PCP4/TP1 for Prefill and
-DP16/TP1 for Decode. [DP16/PCP1/TP1](#923-a3-prefill-dp16) is an optional
+DP16/TP1 for Decode. [DP16/PCP1/TP1](#922-a3-prefill-dp16) is an optional
 peak-performance Prefill configuration that improved performance in the
 128K-token input benchmark.
 
@@ -3366,44 +3327,7 @@ Use these Decode scheduling limits with the configuration above:
 See [Fine-Grained Tensor Parallelism](../../user_guide/feature_guide/Fine_grained_TP.md)
 for parameter details.
 
-#### 9.2.2 Prefill EPLB
-
-The A3 [standard](#deepseek-v41-a3-prefill) and [Memcache](#deepseek-v41-a3-memcache-prefill)
-Prefill commands already enable EPLB. The following optional settings apply
-only to 950DT.
-
-For short peak-performance benchmarks on 950DT, start with the
-[standard](#deepseek-v41-950dt-prefill) or [Memcache](#deepseek-v41-950dt-memcache-prefill)
-Prefill script. Add the following options to the `vllm serve` command
-immediately after the existing `--enable-expert-parallel` flag.
-
-```shell
---enable-eplb \
---eplb-config '{
-    "window_size": 100,
-    "step_interval": 200,
-    "policy": "stair",
-    "num_redundant_experts": 16,
-    "communicator": "torch_gloo"
-}' \
-```
-
-- `window_size` sets the number of steps used to measure expert load.
-- `step_interval` sets how often EPLB attempts expert rearrangement using
-  that load data.
-- `communicator: "torch_gloo"` explicitly selects PyTorch Gloo.
-- `policy: "stair"` selects Ascend's STAIR expert load-balancing policy.
-- `num_redundant_experts: 16` adds 16 physical experts across the entire EP
-  group. Redundant experts use additional device memory, and
-  `(num_experts + num_redundant_experts)` must be divisible by the EP size.
-
-The short window and interval provide faster load feedback and more
-frequent rearrangement during benchmarks. When using EPLB in production, start
-with `window_size: 1000` and `step_interval: 3000` for more stable behavior.
-See [Expert Parallel Load Balancing](../../user_guide/feature_guide/expert_parallelism_load_balancer.md)
-for further tuning guidance.
-
-#### 9.2.3 A3 Prefill DP16
+#### 9.2.2 A3 Prefill DP16
 
 The A3 W4A8 Prefill node supports DP16/PCP1/TP1 for peak-performance
 benchmarks. DP16 can deliver larger gains on long-sequence workloads.

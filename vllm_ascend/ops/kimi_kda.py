@@ -305,6 +305,8 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
                 self.head_dim,
                 vllm_config.model_config.dtype,
                 self.conv1d.weight.device,
+                # BF16 can round near-unit decay to one before replaying accepted tokens.
+                verify_dtype=torch.float32,
             )
         self.uses_mixed_projection = uses_mixed_projection
         self._ascend_kda_state_copy = None
