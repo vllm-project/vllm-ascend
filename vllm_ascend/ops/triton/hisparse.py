@@ -205,14 +205,14 @@ def invalidate_kernel(
     tl.store(ptr, _INVALID_INDEX, mask=valid & (cached == value))
 
 
-@triton.jit(do_not_specialize=["ROWS"])
+@triton.jit(do_not_specialize=["ROWS", "REQUESTS"])
 def invalidate_written_slots_batched(
     tables,
     states,
     requests,
     written,
     ROWS,
-    REQUESTS: tl.constexpr,
+    REQUESTS,
     STATE_ROWS: tl.constexpr,
     REGION: tl.constexpr,
     BLOCK: tl.constexpr,
