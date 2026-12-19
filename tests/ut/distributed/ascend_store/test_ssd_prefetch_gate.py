@@ -25,51 +25,69 @@ def _scheduler():
     info.type_list.return_value = [2]
     info.gva_list.return_value = [123]
     scheduler.store_scheduler.batch_get_resident_key_info.return_value = [info, info]
-    scheduler._ssd_probe_client = Mock()
-    scheduler._ssd_probe_client.batch_remove_lease.return_value = 0
-    scheduler._ssd_probe_client.batch_add_lease.return_value = [0, 0]
+    scheduler.store_scheduler.batch_remove_lease.return_value = 0
     return scheduler
 
 
-def test_partial_release_then_full_handoff():
+def test_retry_refetches_evicted_keys_only():
     scheduler = _scheduler()
-    probe = scheduler._ssd_probe_client
-    probe.batch_add_lease.side_effect = [[0, -3101], [0, 0]]
+    store = scheduler.store_scheduler
+    store.batch_add_lease.side_effect = [[0, -3101], [-3101, -3101], [0, 0]]
+    store.exists.return_value = [1]
     request = SimpleNamespace(request_id="r", block_hashes=[b"a"])
     with (
         patch("time.monotonic", return_value=0) as clock,
         patch.object(LayerwiseKVPoolScheduler, "get_num_new_matched_tokens", return_value=(64, False)) as lookup,
     ):
         assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
-        probe.batch_remove_lease.assert_called_once_with(["a"])
+        store.batch_remove_lease.assert_called_once_with(["a"])
+        store.exists.assert_not_called()
         clock.return_value = 0.019
         assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
-        probe.batch_add_lease.assert_called_once()
+        store.batch_add_lease.assert_called_once()
         clock.return_value = 0.02
+        pending = Mock()
+        pending.size.return_value = 1
+        pending.type_list.return_value = [2, 1]
+        store.batch_get_resident_key_info.return_value[1] = pending
+        assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
+        store.exists.assert_called_once_with(["a"])
+        clock.return_value = 0.04
         assert scheduler.get_num_new_matched_tokens(request, 0) == (64, False)
-        assert scheduler.get_num_new_matched_tokens(request, 0) == (64, False)
-        lookup.assert_called_once()
-        assert probe.batch_add_lease.call_count == 2
-        assert probe.batch_add_lease.call_args.args[0] == ["a", "b"]
-        scheduler._scheduler_read_keys = Mock(return_value=["a", "b"])
-        scheduler._scheduler_read_leases = {}
-        scheduler._read_lease_ids = iter([1])
-        scheduler._read_lease_worker_count = 2
-
-        def acquire(keys, ttl):
-            probe.batch_remove_lease.assert_called_once_with(["a"])
-            return [0, 0]
-
-        scheduler.store_scheduler.batch_add_lease.side_effect = acquire
-        lease = scheduler._prepare_scheduler_read_lease(SimpleNamespace(requests=[SimpleNamespace(req_id="r")]))
-        assert lease.key_gva_map == {"a": 123, "b": 123}
-        probe.batch_remove_lease.assert_called_with(["a", "b"])
+        store.batch_remove_lease.assert_called_with(["a", "b"])
+        assert store.batch_remove_lease.call_count == 2
+        assert store.exists.call_count == lookup.call_count == 1
         assert not scheduler._ssd_pending
+
+
+def test_inflight_and_dram_keys_skip_refetch():
+    scheduler = _scheduler()
+    store = scheduler.store_scheduler
+    dram, pending = Mock(), Mock()
+    for info in (dram, pending):
+        info.size.return_value = 1
+    dram.type_list.return_value = [1]
+    pending.type_list.return_value = [1, 2]
+    store.batch_get_resident_key_info.return_value = [dram, pending]
+    store.batch_add_lease.return_value = [-3101]
+    assert scheduler._ssd_prefetch_pending(["a", "b"], retry=True)
+    store.batch_add_lease.assert_called_once_with(["b"], LAYERWISE_READ_LEASE_TTL_MS)
+    store.exists.assert_not_called()
+
+
+def test_refetch_miss_or_invalid_result_falls_back():
+    scheduler = _scheduler()
+    store = scheduler.store_scheduler
+    store.batch_add_lease.return_value = [0, -3101]
+    for hits in (None, [], [0], [-1]):
+        store.exists.return_value = hits
+        assert not scheduler._ssd_prefetch_pending(["a", "b"], retry=True)
+    assert store.batch_remove_lease.call_count == 4
 
 
 def test_timeout_survives_prefix_change_and_allocation_retry():
     scheduler = _scheduler()
-    probe = scheduler._ssd_probe_client
+    probe = scheduler.store_scheduler
     probe.batch_add_lease.return_value = [0, -3101]
     request = SimpleNamespace(request_id="r", block_hashes=[b"a"])
 
@@ -89,23 +107,6 @@ def test_timeout_survives_prefix_change_and_allocation_retry():
         assert scheduler.get_num_new_matched_tokens(request, 32) == (32, False)
         assert scheduler.load_specs["r"].local == 32
         assert probe.batch_add_lease.call_count == probe.batch_remove_lease.call_count == 2
-
-
-def test_cancel_and_failed_handoff_release_separate_references():
-    scheduler = _scheduler()
-    probe = scheduler._ssd_probe_client
-    with patch.object(LayerwiseKVPoolScheduler, "get_num_new_matched_tokens", return_value=(64, False)):
-        for rid in ("r", "cancelled"):
-            scheduler.load_specs[rid] = SimpleNamespace(pool_hit_tokens=64)
-            request = SimpleNamespace(request_id=rid, block_hashes=[b"a"])
-            assert scheduler.get_num_new_matched_tokens(request, 0) == (64, False)
-    with patch.object(LayerwiseKVPoolScheduler, "request_finished"):
-        scheduler.request_finished(request, [])
-    probe.batch_remove_lease.assert_called_once_with(["a", "b"])
-    with patch.object(LayerwiseKVPoolScheduler, "_prepare_scheduler_read_lease", return_value=None):
-        assert scheduler._prepare_scheduler_read_lease(SimpleNamespace(requests=[SimpleNamespace(req_id="r")])) is None
-    assert probe.batch_remove_lease.call_count == 2
-    assert not scheduler._ssd_pending
 
 
 def test_deferred_lookup_rechecks_local_prefix():
@@ -132,70 +133,21 @@ def test_deferred_lookup_rechecks_local_prefix():
         assert "r" in scheduler.load_specs
 
 
-def test_prefetch_lookup_and_cleanup():
+def test_cancel_drops_pending_lookup():
     scheduler = _scheduler()
-    probe = scheduler._ssd_probe_client
+    scheduler.store_scheduler.batch_add_lease.return_value = [-3101, -3101]
+    request = SimpleNamespace(request_id="r", block_hashes=[b"a"])
+    with patch.object(LayerwiseKVPoolScheduler, "get_num_new_matched_tokens", return_value=(64, False)):
+        assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
+    with patch.object(LayerwiseKVPoolScheduler, "request_finished"):
+        scheduler.request_finished(request, [])
+    assert not scheduler._ssd_pending
+    scheduler.store_scheduler.batch_remove_lease.assert_not_called()
+
+
+def test_disabled_prefetch_uses_default_lookup():
+    scheduler = _scheduler()
     scheduler._wait_for_ssd_prefetch = False
     scheduler._get_scheduler_key_info(["a"])
     scheduler.store_scheduler.batch_get_key_info.assert_called_once_with(["a"])
-    scheduler._wait_for_ssd_prefetch = True
-    scheduler._get_scheduler_key_info(["b"])
-    scheduler.store_scheduler.batch_get_resident_key_info.assert_called_once_with(["b"])
-    with patch.object(LayerwiseKVPoolScheduler, "get_num_new_matched_tokens", return_value=(64, False)):
-        scheduler.get_num_new_matched_tokens(SimpleNamespace(request_id="r", block_hashes=[]), 0)
-    scheduler.close_lookup_resources()
-    scheduler.close_lookup_resources()
-    probe.batch_remove_lease.assert_called_once_with(["a", "b"])
-    probe.close.assert_called_once_with()
-    assert not scheduler._ssd_pending
-
-
-def test_probe_client_created_at_startup_only_when_enabled():
-    config = SimpleNamespace(parallel_config=Mock())
-    target = f"{MemCacheLayerwiseKVPoolScheduler.__module__}.memcache_meta_prefetch_configured"
-    with patch.object(LayerwiseKVPoolScheduler, "__init__", return_value=None), patch(target) as prefetch:
-        for lookup, scheduler_lookup, enabled in [
-            (True, True, True),
-            (False, True, True),
-            (True, False, True),
-            (True, True, False),
-        ]:
-            scheduler = object.__new__(MemCacheLayerwiseKVPoolScheduler)
-            scheduler.enable_lookup = lookup
-            scheduler.use_scheduler_lookup = scheduler_lookup
-            scheduler.layerwise_backend = Mock()
-            prefetch.return_value = enabled
-            scheduler.__init__(config, True)
-            create = scheduler.layerwise_backend.create_scheduler_client
-            if lookup and scheduler_lookup and enabled:
-                create.assert_called_once_with(config.parallel_config)
-                assert scheduler._ssd_probe_client is create.return_value
-            else:
-                create.assert_not_called()
-                assert scheduler._ssd_probe_client is None
-
-
-def test_probe_expiry_uses_successful_attempt_start():
-    ttl_seconds = LAYERWISE_READ_LEASE_TTL_MS / 1000
-    for elapsed, releases in [(ttl_seconds - 1, 1), (ttl_seconds, 0), (ttl_seconds + 1, 0)]:
-        scheduler = _scheduler()
-        probe = scheduler._ssd_probe_client
-        request = SimpleNamespace(request_id="r", block_hashes=[b"a"])
-        with (
-            patch("time.monotonic", return_value=0) as clock,
-            patch.object(LayerwiseKVPoolScheduler, "get_num_new_matched_tokens", return_value=(64, False)),
-        ):
-            probe.batch_add_lease.return_value = [-3101, -3101]
-            assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
-            clock.return_value = 29
-
-            def acquire(keys, ttl):
-                clock.return_value = 29.1
-                return [0, 0]
-
-            probe.batch_add_lease.side_effect = acquire
-            assert scheduler.get_num_new_matched_tokens(request, 0) == (64, False)
-            clock.return_value = 29 + elapsed
-            scheduler._finish_probe("r")
-            assert probe.batch_remove_lease.call_count == releases
-            assert "r" not in scheduler._ssd_pending
+    scheduler.store_scheduler.batch_get_resident_key_info.assert_not_called()

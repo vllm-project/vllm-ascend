@@ -28,10 +28,8 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.b
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_scheduler import LayerwiseKVPoolScheduler
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
-    AscendConnectorMetadata,
     LoadSpec,
     ReqMeta,
-    SchedulerGvaReadLease,
     block_hash_to_str,
     get_block_hashes,
 )
@@ -85,8 +83,6 @@ class _ProbeState:
     result: tuple[int | None, bool]
     deadline: float
     retry_at: float = 0.0
-    ready_keys: list[str] | None = None
-    lease_deadline: float = 0.0
 
 
 class MemCacheLayerwiseKVPoolScheduler(LayerwiseKVPoolScheduler):
@@ -101,74 +97,52 @@ class MemCacheLayerwiseKVPoolScheduler(LayerwiseKVPoolScheduler):
         super().__init__(vllm_config, use_layerwise, kv_cache_config)
         self._wait_for_ssd_prefetch = self.use_scheduler_lookup and memcache_meta_prefetch_configured()
         self._ssd_pending: dict[str, _ProbeState] = {}
-        self._ssd_probe_client = None
-        if self._wait_for_ssd_prefetch and self.enable_lookup:
-            assert self.layerwise_backend is not None
-            self._ssd_probe_client = self.layerwise_backend.create_scheduler_client(vllm_config.parallel_config)
-
-    def close_lookup_resources(self) -> None:
-        for request_id in list(self._ssd_pending):
-            self._finish_probe(request_id)
-        if self._ssd_probe_client is not None:
-            self._ssd_probe_client.close()
-            self._ssd_probe_client = None
 
     def _get_scheduler_key_info(self, keys: list[str]) -> list[Any] | None:
         if self._wait_for_ssd_prefetch:
             return self.store_scheduler.batch_get_resident_key_info(keys)
         return super()._get_scheduler_key_info(keys)
 
-    def _release_probe_keys(self, keys: list[str]) -> None:
-        if self._ssd_probe_client is None:
-            return
-        try:
-            if self._ssd_probe_client.batch_remove_lease(keys) != 0:
-                logger.warning("MemCache probe release failed for %d keys", len(keys))
-        except Exception:
-            logger.warning("MemCache probe release failed for %d keys", len(keys), exc_info=True)
-
-    def _finish_probe(self, request_id: str) -> None:
-        state = self._ssd_pending.pop(request_id, None)
-        if state is not None and state.ready_keys:
-            # Avoid removing a newer reference after the original lease may have expired.
-            if time.monotonic() < state.lease_deadline:
-                self._release_probe_keys(state.ready_keys)
-
-    def _prepare_scheduler_read_lease(self, metadata: AscendConnectorMetadata) -> SchedulerGvaReadLease | None:
-        try:
-            return super()._prepare_scheduler_read_lease(metadata)
-        finally:
-            for request in metadata.requests:
-                self._finish_probe(request.req_id)
-
-    def _ssd_prefetch_pending(self, state: _ProbeState, keys: list[str]) -> bool:
+    def _ssd_prefetch_pending(self, keys: list[str], *, retry: bool) -> bool:
         infos = self.store_scheduler.batch_get_resident_key_info(keys)
         if infos is None or len(infos) != len(keys):
             return False
+
         ssd_media_type = 2
-        ssd_keys = [
-            key
-            for key, info in zip(keys, infos, strict=True)
-            if info is not None and info.size() > 0 and ssd_media_type in info.type_list()
-        ]
-        if not ssd_keys or self._ssd_probe_client is None:
+        ssd_keys = []
+        ssd_only = set()
+        for key, info in zip(keys, infos, strict=True):
+            if info is None or info.size() <= 0:
+                continue
+            media = info.type_list()
+            if ssd_media_type in media:
+                ssd_keys.append(key)
+                if len(media) == 1:
+                    ssd_only.add(key)
+        if not ssd_keys:
             return False
 
-        lease_start = time.monotonic()
-        results = self._ssd_probe_client.batch_add_lease(ssd_keys, LAYERWISE_READ_LEASE_TTL_MS)
+        results = self.store_scheduler.batch_add_lease(ssd_keys, LAYERWISE_READ_LEASE_TTL_MS)
         if results is None or len(results) != len(ssd_keys):
             return False
         acquired = [key for key, status in zip(ssd_keys, results, strict=True) if status == 0]
-        if len(acquired) == len(ssd_keys):
-            state.ready_keys = acquired
-            state.lease_deadline = lease_start + LAYERWISE_READ_LEASE_TTL_MS / 1000
-            return False
         if acquired:
-            self._release_probe_keys(acquired)
-        # -3101 is the SDK's state mismatch for a GVA still being populated.
-        return MEMCACHE_UNMATCHED_STATE in results and all(
-            status in (0, MEMCACHE_UNMATCHED_STATE) for status in results
-        )
+            self._release_scheduler_read_keys(acquired)
+        if len(acquired) == len(ssd_keys) or any(status not in (0, MEMCACHE_UNMATCHED_STATE) for status in results):
+            return False
+
+        # The initial lookup already requested prefetch. After eviction, probing
+        # leases alone cannot restart a refill for a key with only SSD storage.
+        if retry:
+            refetch = [
+                key
+                for key, status in zip(ssd_keys, results, strict=True)
+                if status == MEMCACHE_UNMATCHED_STATE and key in ssd_only
+            ]
+            if refetch:
+                hits = self.store_scheduler.exists(refetch)
+                return hits is not None and len(hits) == len(refetch) and all(hit == 1 for hit in hits)
+        return True
 
     def get_num_new_matched_tokens(self, request: Request, num_computed_tokens: int) -> tuple[int | None, bool]:
         if not self._wait_for_ssd_prefetch or not self.enable_lookup:
@@ -180,7 +154,7 @@ class MemCacheLayerwiseKVPoolScheduler(LayerwiseKVPoolScheduler):
         state = self._ssd_pending.get(request_id)
         prefix = (num_computed_tokens, block_hashes)
         if state is None or state.prefix != prefix:
-            self._finish_probe(request_id)
+            self._ssd_pending.pop(request_id, None)
             result = super().get_num_new_matched_tokens(request, num_computed_tokens)
             spec = self.load_specs.get(request_id)
             if spec is None or not (result[0] or spec.can_load):
@@ -191,7 +165,7 @@ class MemCacheLayerwiseKVPoolScheduler(LayerwiseKVPoolScheduler):
             return None, False
 
         spec = state.spec
-        if state.ready_keys is None and time.monotonic() < state.deadline:
+        if time.monotonic() < state.deadline:
             pool_hit_tokens = spec.kvpool_cached_tokens if self.use_eagle else spec.pool_hit_tokens
             keys = sorted(
                 self._scheduler_request_read_keys(
@@ -202,7 +176,7 @@ class MemCacheLayerwiseKVPoolScheduler(LayerwiseKVPoolScheduler):
                 )
             )
             try:
-                wait_for_prefetch = bool(keys) and self._ssd_prefetch_pending(state, keys)
+                wait_for_prefetch = bool(keys) and self._ssd_prefetch_pending(keys, retry=state.retry_at > 0)
             except Exception:
                 logger.warning("MemCache prefetch readiness probe failed; using worker lookup", exc_info=True)
                 wait_for_prefetch = False
@@ -213,7 +187,7 @@ class MemCacheLayerwiseKVPoolScheduler(LayerwiseKVPoolScheduler):
                 self.load_specs.pop(request_id, None)
                 return None, False
 
-        if state.ready_keys or time.monotonic() >= state.deadline:
+        if time.monotonic() >= state.deadline:
             # Keep the admission decision if allocation is retried before dispatch.
             self._ssd_pending[request_id] = state
         else:
@@ -222,13 +196,13 @@ class MemCacheLayerwiseKVPoolScheduler(LayerwiseKVPoolScheduler):
         return state.result
 
     def request_finished(self, request: Request, block_ids: list[int]) -> tuple[bool, dict[str, Any] | None]:
-        self._finish_probe(request.request_id)
+        self._ssd_pending.pop(request.request_id, None)
         return super().request_finished(request, block_ids)
 
     def request_finished_all_groups(
         self, request: Request, block_ids: tuple[list[int], ...]
     ) -> tuple[bool, dict[str, Any] | None]:
-        self._finish_probe(request.request_id)
+        self._ssd_pending.pop(request.request_id, None)
         return super().request_finished_all_groups(request, block_ids)
 
 

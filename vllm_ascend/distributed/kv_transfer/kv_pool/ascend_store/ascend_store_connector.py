@@ -314,12 +314,7 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
                     if client is not None:
                         client.close()
                 finally:
-                    try:
-                        close_lookup = getattr(self.connector_scheduler, "close_lookup_resources", None)
-                        if close_lookup is not None:
-                            close_lookup()
-                    finally:
-                        self.connector_scheduler.store_scheduler.close()
+                    self.connector_scheduler.store_scheduler.close()
         finally:
             if hasattr(self, "lookup_server"):
                 self.lookup_server.close()
