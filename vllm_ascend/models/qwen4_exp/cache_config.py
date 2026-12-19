@@ -28,6 +28,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheTensor,
     MambaSpec,
     MLAAttentionSpec,
+    SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
 )
 
@@ -112,6 +113,12 @@ def _group_member_specs(group: KVCacheGroupSpec) -> dict[str, KVCacheSpec]:
 
 def _classify_spec(layer_name: str, spec: KVCacheSpec) -> str | None:
     if isinstance(spec, HiddenStateCacheSpec):
+        return HIDDEN
+    # DFlash2 draft sliding-window layers own private KV storage; they are not
+    # QSA main/raw/compressed owners. On vLLM 0.34.0 the group has no
+    # manager_config, so identify them by the spec-level is_draft flag (set for
+    # draft layers in get_kv_cache_spec).
+    if getattr(spec, "is_draft", False) and isinstance(spec, SlidingWindowSpec):
         return HIDDEN
     if layer_name.endswith(".raw_key_cache") and isinstance(spec, CircularBufferSpec):
         return QSA_RAW
