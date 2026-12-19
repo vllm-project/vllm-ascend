@@ -13,6 +13,7 @@ from vllm_ascend.distributed.kv_transfer.utils.utils import (
     as_uint64_transfer_array,
     collect_storage_merged_register_regions,
     concat_uint64_chunks,
+    get_cp_group,
     inject_qos,
     validate_uint64_transfer_columns,
 )
@@ -179,3 +180,35 @@ class TestUint64TransferArrays(unittest.TestCase):
             validate_uint64_transfer_columns(swapped, direct, direct)
         with self.assertRaisesRegex(ValueError, "equal lengths"):
             validate_uint64_transfer_columns(direct, direct[:1], direct)
+
+
+class TestGetCpGroup(unittest.TestCase):
+    def test_groups_partition_all_dcp_ranks(self):
+        cases = (
+            (8, 4, 1),
+            (8, 4, 2),
+            (16, 8, 2),
+            (8, 2, 4),
+            (4, 8, 2),
+        )
+        for tp, heads, dcp in cases:
+            with self.subTest(tp=tp, heads=heads, dcp=dcp):
+                groups = get_cp_group(tp, heads, dcp)
+                ranks = [rank for group in groups for rank in group]
+                self.assertEqual(len(ranks), len(set(ranks)))
+                self.assertEqual(set(ranks), set(range(tp // dcp)))
+
+    def test_rejects_tp_not_divisible_by_heads(self):
+        with self.assertRaisesRegex(ValueError, "cannot be evenly divided"):
+            get_cp_group(tp=8, heads=3, dcp=2)
+
+    def test_rejects_non_positive_parameters(self):
+        for tp, heads, dcp in ((0, 4, 1), (8, 0, 1), (8, 4, 0), (8, 4, -1)):
+            with self.subTest(tp=tp, heads=heads, dcp=dcp), self.assertRaises(ValueError):
+                get_cp_group(tp, heads, dcp)
+
+    def test_rejects_head_group_not_multiple_of_dcp(self):
+        with self.assertRaisesRegex(ValueError, "cannot be split"):
+            get_cp_group(tp=8, heads=4, dcp=4)
+        with self.assertRaisesRegex(ValueError, "not a multiple"):
+            get_cp_group(tp=12, heads=4, dcp=2)
