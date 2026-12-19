@@ -3,7 +3,13 @@
 """Regression tests for the dynamic speculative-decoding schedule helpers."""
 
 import pytest
-from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
+
+from vllm_ascend.utils import vllm_version_is
+
+if vllm_version_is("0.35.0"):
+    from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
+else:
+    from vllm.config.speculative import build_dynamic_sd_schedule_lookup
 
 
 def _make_lookup(
