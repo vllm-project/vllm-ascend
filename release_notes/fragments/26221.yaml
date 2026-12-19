@@ -1,0 +1,4 @@
+pr: 26221
+entries:
+  - category: performance
+    text: Qwen DFlash drafts with a compact ordered vocabulary can avoid expanding scores to the full target vocabulary during greedy sampling. Set `enable_dflash_compact_greedy` to `true` in `--additional-config` to opt in. It defaults to `false`.

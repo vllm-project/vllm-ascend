@@ -15,6 +15,7 @@ from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
+from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
 from vllm.v1.worker.gpu.spec_decode.dflash import speculator as dflash_speculator
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 
@@ -25,7 +26,7 @@ from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.flashmla import FlashMLAMetadataBuilder
 from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLAImpl
 from vllm_ascend.ops.triton.spec_decode.prepare_dflash_inputs import prepare_dflash_inputs_triton
-from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.utils import lmhead_tp_enable, vllm_version_is
 from vllm_ascend.worker.v2.aclgraph_utils import _get_graph_update_backend
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata_factory, build_attn_metadata_wrapper
 from vllm_ascend.worker.v2.spec_decode.dflash.aclgraph import DFlashAclGraphManager
@@ -117,6 +118,24 @@ def _prepare_dflash_inputs_with_block_stride(
     )
 
 
+def _compact_draft_ids(offsets: torch.Tensor, draft_size: int, vocab_size: int) -> torch.Tensor | None:
+    """Validate the offset map once at load time, outside graph capture."""
+    if offsets.ndim != 1 or offsets.numel() != draft_size or draft_size == 0:
+        return None
+    ids = torch.arange(draft_size, dtype=torch.long, device=offsets.device) + offsets.detach()
+    host = ids.cpu().numpy()
+    # Strict ordering preserves first-index tie breaks. A full row of -inf
+    # must still select target ID zero, including after NaN sanitization.
+    if host[0] != 0 or host[-1] >= vocab_size or not np.all(np.diff(host) > 0):
+        return None
+    return ids
+
+
+def _compact_greedy(logits: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
+    winners = greedy_argmax(logits)
+    return ids.index_select(0, winners).to(winners.dtype)
+
+
 class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
     use_a3_mla_sink: bool = False
     _windowed_fia_layers: tuple[str, ...] = ()
@@ -128,6 +147,41 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
             # NPU draft-logits kernels index the cache by request state.
             return False
 
+    def sample_draft(
+        self,
+        hidden_states: torch.Tensor,
+        sample_src_positions: torch.Tensor,
+        idx_mapping: torch.Tensor,
+        temperature: torch.Tensor,
+        seeds: torch.Tensor,
+        draft_step: torch.Tensor,
+        draft_logits,
+        spec_step_idx: int = 0,
+        num_steps: int = 1,
+    ) -> torch.Tensor:
+        ids = getattr(self, "_compact_dflash_ids", None)
+        if (
+            ids is not None
+            and draft_logits is None
+            and self.acceptance_estimator is None
+            and self.draft_watermarker is None
+        ):
+            # Preserve the original TP head and logits processing. Only the
+            # selected token IDs need to be translated to the target vocabulary.
+            logits = self.model.logits_processor(self.model.lm_head, hidden_states)
+            return _compact_greedy(logits, ids)
+        return super().sample_draft(
+            hidden_states,
+            sample_src_positions,
+            idx_mapping,
+            temperature,
+            seeds,
+            draft_step,
+            draft_logits,
+            spec_step_idx=spec_step_idx,
+            num_steps=num_steps,
+        )
+
     @draft_config_context()
     def load_draft_model(
         self,
@@ -135,6 +189,21 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
         target_attn_layer_names: set[str],
     ) -> torch.nn.Module:
         model = super().load_draft_model(target_model, target_attn_layer_names)
+        self._compact_dflash_ids = None
+        if (
+            type(model).__name__ == "DFlashQwen3ForCausalLM"
+            and getattr(model, "draft_id_to_target_id", None) is not None
+        ):
+            from vllm_ascend.ascend_config import get_ascend_config
+
+            if (
+                get_ascend_config().enable_dflash_compact_greedy
+                and not lmhead_tp_enable()
+                and not self.use_local_argmax_reduction
+            ):
+                self._compact_dflash_ids = _compact_draft_ids(
+                    model.draft_id_to_target_id, model.config.draft_vocab_size, model.config.vocab_size
+                )
         # QuaRot targets require draft weights to be aligned after sharing
         # target layers, using the target Ascend configuration.
         if hasattr(model, "post_process"):
