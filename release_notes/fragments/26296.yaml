@@ -1,0 +1,8 @@
+pr: 26296
+entries:
+  - category: bugfix
+    text: >-
+      Fixed a startup failure reporting a conflicting data
+      parallel size when serving dense models with internal
+      data parallelism and explicit KV transfer DP sizes in
+      disaggregated prefill and decode deployments.
