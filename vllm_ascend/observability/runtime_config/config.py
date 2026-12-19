@@ -202,8 +202,11 @@ def dump_auto_on(dump: dict[str, Any]) -> bool:
 
 
 def manual_dump_active(raw: Any) -> bool:
-    """True when ``dump.manual_dump`` is armed (``true`` or positive int)."""
-    return raw not in (False, 0)
+    """True when ``dump.manual_dump`` is armed (``true`` or positive int).
+
+    JSON ``null`` (``None``) counts as disabled, same as ``false``/``0``.
+    """
+    return raw is not None and raw not in (False, 0)
 
 
 def manual_dump_target(raw: Any) -> int:
@@ -351,7 +354,10 @@ def validate_runtime_config(data: dict[str, Any]) -> None:
     auto_cd = data["dump"].get("auto_cooldown_seconds", 300)
     data["dump"]["auto_cooldown_seconds"] = int_field(auto_cd, "dump.auto_cooldown_seconds", min_value=0)
     manual_dump = data["dump"].get("manual_dump")
-    if manual_dump is not None and not isinstance(manual_dump, bool):
+    if manual_dump is None:
+        # JSON null means disabled, same as false/0.
+        data["dump"]["manual_dump"] = False
+    elif not isinstance(manual_dump, bool):
         if isinstance(manual_dump, int) and not isinstance(manual_dump, bool):
             if manual_dump < 0:
                 raise ValueError("dump.manual_dump must be >= 0")

@@ -403,6 +403,39 @@ def test_report_dir_explicit(tmp_path: Path):
     assert cfg.dump_root() == reports.resolve() / "kv_cache"
 
 
+def test_manual_dump_null_is_disabled(tmp_path: Path):
+    """JSON ``null`` manual_dump counts as off, not as an armed dump."""
+    from vllm_ascend.observability.runtime_config.config import (
+        manual_dump_active,
+        validate_runtime_config,
+    )
+
+    assert manual_dump_active(None) is False
+    data = {
+        "dump": {"manual_dump": None, "auto_max_times": 1},
+        "ascend_log": {},
+        "metrics": {},
+        "detector": {},
+        "report": {},
+        "actions": {},
+    }
+    validate_runtime_config(data)  # no mutual-exclusion error
+    assert data["dump"]["manual_dump"] is False
+
+    cfg_path = tmp_path / "runtime_config.json"
+    _write(cfg_path, {})
+    cfg = RuntimeConfig(
+        config_path=cfg_path,
+        report_dir=tmp_path / "report",
+        ensure_file=True,
+        hot_reload=False,
+        startup_overlay={"dump": {"manual_dump": None}},
+    )
+    assert cfg.dump_enabled() is False
+    assert cfg.manual_dump_armed() is False
+    assert cfg.is_fully_off() is True
+
+
 def test_manual_dump_watermark_never_rewrites_json(tmp_path: Path):
     """``manual_dump: N`` is a watermark; consume bumps done, leaves JSON alone."""
     cfg_path = tmp_path / "runtime_config.json"
