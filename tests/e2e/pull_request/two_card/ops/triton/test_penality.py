@@ -6,12 +6,12 @@ import torch
 
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
-from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
-from vllm_ascend.worker.v2.sample.penalties import (
+from vllm_ascend.ops.triton.sample.penalties import (
     VOCAB_BLOCK_SIZE,
     _penalties_kernel,
     apply_penalties,
 )
+from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 
 NUM_TOKENS = [1, 4]
 VOCAB_SIZE = [1000]
