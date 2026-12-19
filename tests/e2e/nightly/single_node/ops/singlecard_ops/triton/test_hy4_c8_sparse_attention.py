@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 import torch_npu
@@ -135,6 +137,48 @@ def test_native_gather_preserves_pages_fp8_scales_rope_and_padding(block_size, c
     physical = table.cpu()[logical // block_size].long() * block_size + logical % block_size
     assert torch.equal(key.cpu(), rows[physical].bfloat16())
     assert torch.equal(value.cpu(), rows[physical, :512].bfloat16())
+
+
+@torch.inference_mode()
+def test_expanded_window_prefill_uses_physical_page_size():
+    torch.manual_seed(1024)
+    # The first visible rows are 64 and 128. Only the first falls halfway through a 128-token page.
+    queries = 256
+    prefixes = (575, 639)
+    rows = queries * len(prefixes)
+    table = torch.arange(13, -1, -1, dtype=torch.int32).reshape(2, 7)
+    count = table.numel() * 128
+    latent = torch.randn(count, 1, 512, device="npu", dtype=torch.bfloat16)
+    rope = torch.randn(count, 64, device="npu", dtype=torch.bfloat16)
+    payload, scales = torch_npu.npu_dynamic_block_quant(
+        latent, dst_type=torch.float8_e4m3fn, row_block_size=1, col_block_size=128
+    )
+    cache = pack_c8_components(payload, rope, scales).reshape(count, -1)
+    q_nope = torch.randn(rows, 64, 192, device="npu", dtype=torch.bfloat16)
+    q_rope = torch.randn(rows, 64, 64, device="npu", dtype=torch.bfloat16)
+    weight = torch.randn(64 * 448, 512, device="npu", dtype=torch.bfloat16) * 512**-0.5
+    sink = torch.zeros(64, device="npu")
+    meta = SimpleNamespace(
+        prefill_reqs=[True, True],
+        query_start_loc=[0, queries, rows],
+        seq_lens=[prefix + queries for prefix in prefixes],
+        expanded_window_plan=None,
+    )
+
+    def attend(block_size, block_table):
+        meta.block_table = block_table.to("npu")
+        return attention_ops.attend_expanded_window(
+            q_nope, q_rope, cache, meta, weight, sink, 256**-0.5, block_size=block_size
+        )
+
+    # Represent identical logical tokens with two 64-token pages per physical 128-token page.
+    halves = torch.stack((2 * table, 2 * table + 1), dim=-1).flatten(1)
+    expected = attend(64, halves)
+    assert expected is not None
+    assert attend(128, table[:, :-1].contiguous()) is None
+    actual = attend(128, table)
+    assert actual is not None
+    torch.testing.assert_close(actual.cpu(), expected.cpu(), rtol=2**-6, atol=2**-6)
 
 
 @pytest.mark.parametrize(
