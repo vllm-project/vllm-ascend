@@ -2,14 +2,16 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 """Regression tests for the dynamic speculative-decoding schedule helpers."""
 
+from typing import TYPE_CHECKING
+
 import pytest
 
 from vllm_ascend.utils import vllm_version_is
 
-if vllm_version_is("0.35.0"):
-    from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
-else:
+if TYPE_CHECKING or not vllm_version_is("0.35.0"):
     from vllm.config.speculative import build_dynamic_sd_schedule_lookup
+else:
+    from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
 
 
 def _make_lookup(

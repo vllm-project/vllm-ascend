@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Regression tests for request-major sampling masks on Ascend."""
 
+from typing import TYPE_CHECKING
+
 import numpy as np
 import pytest
 import torch
@@ -15,10 +17,10 @@ from vllm_ascend.ops.triton.sample.sampling_mask import sampling_mask_from_logit
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 from vllm_ascend.utils import vllm_version_is
 
-if vllm_version_is("0.35.0"):
-    from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
-else:
+if TYPE_CHECKING or not vllm_version_is("0.35.0"):
     from vllm.v1.worker.gpu.sample.topk_topp_sampler import apply_top_k_top_p
+else:
+    from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
 
 
 def _from_logits(logits, num_sampled_tokens, max_num_kept=512, cu_num_logits=None, rows_per_request=1):

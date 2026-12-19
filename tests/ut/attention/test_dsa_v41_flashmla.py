@@ -3,6 +3,7 @@
 
 from contextlib import nullcontext
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 from unittest.mock import Mock
 
 import pytest
@@ -211,10 +212,10 @@ def test_v41_attention_config_selects_backend_and_cache_layout(
 ):
     from vllm.config import KVTransferConfig
 
-    if utils.vllm_version_is("0.35.0"):
-        from vllm.v1.worker.cp_utils import check_attention_cp_compatibility
-    else:
+    if TYPE_CHECKING or not utils.vllm_version_is("0.35.0"):
         from vllm.v1.worker.gpu.cp_utils import check_attention_cp_compatibility
+    else:
+        from vllm.v1.worker.cp_utils import check_attention_cp_compatibility
 
     from vllm_ascend.models.layer.attention import layer as dsa_layer
     from vllm_ascend.ops import dsa
