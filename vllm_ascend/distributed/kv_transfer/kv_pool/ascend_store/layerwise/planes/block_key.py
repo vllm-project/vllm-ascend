@@ -15,10 +15,12 @@ Two session protocols live here, both ending in the same worker store I/O:
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from copy import copy
 from typing import TYPE_CHECKING
 
 from vllm.logger import logger
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, RSWASpec, get_group_layer_layouts
 from vllm_ascend.core.kv_cache_interface import supports_bounded_replay
@@ -75,7 +77,9 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
 
     # --- step entry points -----------------------------------------------------
 
-    def prepare_sessions(self, requests: list[ReqMeta]) -> dict[int, list[ReqMeta]]:
+    def prepare_sessions(
+        self, requests: list[ReqMeta], *, on_get_sessions_ready: Callable[[int], None] | None = None
+    ) -> dict[int, list[ReqMeta]]:
         worker = self._worker
         if worker.layerwise_offload:
             from .block_key_offload import prepare_offload_sessions
@@ -83,7 +87,7 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
             return prepare_offload_sessions(worker, requests, worker._snapshot_batch_id)
         if worker.block_key_hybrid:
             return self._prepare_hybrid_sessions(requests)
-        self._prepare_single_group_sessions(requests)
+        self._prepare_single_group_sessions(requests, on_get_sessions_ready)
         return {}
 
     def finish_sessions(self) -> None:
@@ -99,7 +103,9 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
 
     # --- single-group protocol ---------------------------------------------------
 
-    def _prepare_single_group_sessions(self, requests: list[ReqMeta]) -> None:
+    def _prepare_single_group_sessions(
+        self, requests: list[ReqMeta], on_get_sessions_ready: Callable[[int], None] | None = None
+    ) -> None:
         worker = self._worker
         worker._layer_load_aborted.clear()
         worker._current_layerwise_request_ids = {request.req_id for request in requests}
@@ -110,6 +116,8 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
                 (request, key, block_id, slot) for key, block_id, slot in self._prepare_single_get_session(request)
             )
         worker._open_layerwise_get_sessions(get_key_slots)
+        if on_get_sessions_ready is not None:
+            on_get_sessions_ready(len(get_key_slots))
         for request in requests:
             self._prepare_single_put_session(request)
 
@@ -128,7 +136,9 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
         request.transfer.save_key_block_offset = start_block
         request.transfer.save_block_keys = [None] * max(0, end_block - start_block)
         key_slots: list[tuple[str, int | None, int]] = []
-        for block_index in range(start_block, min(end_block, len(group_block_hashes))):
+        for block_index in range(start_block, min(end_block, len(group_block_hashes), len(request.block_ids))):
+            if request.block_ids[block_index] == NULL_BLOCK_ID:
+                continue
             key = worker._make_layerwise_full_key(0, block_hash_to_str(group_block_hashes[block_index]))
             key_slots.append((key, block_index - start_block, block_index))
 
@@ -216,7 +226,9 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
 
         load_entries = worker._layerwise_session_tracker.prepare_load_entries(request.req_id, current_entries)
         valid_entries = [
-            (key, block_index) for key, block_index in load_entries if 0 <= block_index < len(request.block_ids)
+            (key, block_index)
+            for key, block_index in load_entries
+            if 0 <= block_index < len(request.block_ids) and request.block_ids[block_index] != NULL_BLOCK_ID
         ]
         if not valid_entries:
             return []
@@ -316,7 +328,7 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
                     entries = [
                         (name, index)
                         for name, index in entries
-                        if start <= index < load_end and selected(load_mask, index)
+                        if start <= index < load_end and selected(load_mask, index) and ids[index] != NULL_BLOCK_ID
                     ]
                     view.transfer.load_block_keys = [None] * (max((index for _, index in entries), default=-1) + 1)
                     for name, index in entries:
@@ -332,7 +344,12 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
                 view.transfer.save_block_keys = [None] * max(0, end - start)
                 if not request.can_save or not worker._is_layerwise_save_owner(group):
                     continue
-                key_indices = [(key(index), index) for index in range(start, end) if selected(store_mask, index)]
+                # The store mask selects logical blocks that may still map to null blocks.
+                key_indices = [
+                    (key(index), index)
+                    for index in range(start, end)
+                    if selected(store_mask, index) and ids[index] != NULL_BLOCK_ID
+                ]
                 save_mask = worker._layerwise_save_mask((name for name, _ in key_indices), group)
                 if save_mask is not None:
                     key_indices = [entry for entry, owned in zip(key_indices, save_mask, strict=True) if owned]

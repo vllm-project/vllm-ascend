@@ -613,6 +613,7 @@ class TestMooncakeBackendSetup(unittest.TestCase):
         backend._use_fabric_mem = use_fabric_mem
         backend._use_store_independent_te = False
         backend._contribute_memory = contribute_memory
+        backend._device_regions = {}
         return backend
 
     def _setup_store(self, backend: MooncakeBackend, store: MagicMock, global_rank: int = 3):
@@ -921,6 +922,7 @@ class TestMooncakeBackendSetup(unittest.TestCase):
                     backend._use_store_independent_te = use_store_independent_te
                     store = MagicMock()
                     store.setup.return_value = 0
+                    store.register_buffer.return_value = 0
                     backend.store = self._setup_store(backend, store)
 
                     store.setup.assert_called_once()

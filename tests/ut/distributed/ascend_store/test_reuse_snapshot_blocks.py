@@ -238,8 +238,8 @@ def test_window_continuation_uses_native_full_keys_and_private_unhashed_pages(ow
     w.cache_transfer_granularity = 2
     w.token_database = SimpleNamespace(store_mask=lambda *_: (public,), load_mask=lambda *_: (public,))
     req.transfer.store_masks = w._compute_reachable_store_masks(req)
-    assert np.flatnonzero(req.transfer.store_masks[0]).tolist() == [3, *window_pages]
     w._data_plane.prepare_sessions([req])
+    assert np.flatnonzero(req.transfer.store_masks[0]).tolist() == [3, 8, *window_pages]
     public_pages = {3, *(page for page in window_pages if page < num_hashes)}
     assert {key for key in req.transfer.save_keys if key.startswith("full:")} == (
         {f"full:h{page}" for page in public_pages} if owner else set()
@@ -311,13 +311,13 @@ def test_coordinator_window_group_can_include_resident_and_rotating_members():
 class SnapshotTests(unittest.TestCase):
     def test_crossing_then_hash_promotion(self):
         w = worker()
-        t = RequestTracker("r", 0, allocated_block_ids_by_group=[[0, 1, 2, 3]])
+        t = RequestTracker("r", 0, allocated_block_ids_by_group=[[1, 2, 3, 4]])
         save(w, step(t, 127, []))
         reset(w)
         m = step(t, 129, [], 127)
         w._data_plane._prepare_load_gvas([m])
         saved = save(w, m)
-        self.assertEqual(set(saved), {0, 1})
+        self.assertEqual(set(saved), {1, 2})
         self.assertEqual(t.num_saved_tokens, 0)
         self.assertEqual(set(w._snapshot_keys[t.req_id][0]), {0, 1})
         reset(w)
@@ -342,9 +342,9 @@ class SnapshotTests(unittest.TestCase):
         for end in (128, 129, 256, 385):
             with self.subTest(end=end):
                 w = worker()
-                t = RequestTracker("r", 0, allocated_block_ids_by_group=[[0, 1, 2, 3]])
+                t = RequestTracker("r", 0, allocated_block_ids_by_group=[[1, 2, 3, 4]])
                 saved = save(w, step(t, end, []))
-                self.assertEqual(set(saved), set(range((end + 127) // 128)))
+                self.assertEqual(set(saved), set(range(1, (end + 127) // 128 + 1)))
                 reset(w)
                 m = step(t, end + 2, ["h" + str(i) for i in range(end // 128)], end)
                 w._data_plane._prepare_load_gvas([m])
@@ -356,7 +356,7 @@ class SnapshotTests(unittest.TestCase):
         for end in (128, 129, 8192):
             with self.subTest(end=end):
                 w = worker()
-                t = RequestTracker("r", 0, allocated_block_ids_by_group=[list(range(80))])
+                t = RequestTracker("r", 0, allocated_block_ids_by_group=[list(range(1, 81))])
                 m = step(t, end, ["h" + str(i) for i in range(end // 128)])
                 saved = save(w, m)
                 self.assertEqual(len(saved), (end + 127) // 128)
@@ -365,7 +365,7 @@ class SnapshotTests(unittest.TestCase):
 
     def test_external_hit_is_not_previous_snapshot(self):
         w = worker()
-        t = RequestTracker("r", 0, allocated_block_ids_by_group=[[0, 1]])
+        t = RequestTracker("r", 0, allocated_block_ids_by_group=[[1, 2]])
         m = step(t, 129, ["h0"])
         m.load_spec = LoadSpec(128, 128, True)
         save(w, m)
@@ -373,7 +373,7 @@ class SnapshotTests(unittest.TestCase):
 
     def test_independent_layer_does_not_reload_local_prefix(self):
         w = worker()
-        t = RequestTracker("r", 0, allocated_block_ids_by_group=[[0, 1]])
+        t = RequestTracker("r", 0, allocated_block_ids_by_group=[[1, 2]])
         save(w, step(t, 129, []))
         reset(w)
         m = step(t, 131, ["h0"], 129)
@@ -383,7 +383,7 @@ class SnapshotTests(unittest.TestCase):
 
     def test_missing_previous_snapshot_does_not_poll(self):
         w = worker()
-        t = RequestTracker("r", 0, allocated_block_ids_by_group=[[0, 1]])
+        t = RequestTracker("r", 0, allocated_block_ids_by_group=[[1, 2]])
         save(w, step(t, 127, []))
         reset(w)
         m = step(t, 129, [], 127)
@@ -394,13 +394,13 @@ class SnapshotTests(unittest.TestCase):
             w._data_plane._prepare_load_gvas([m])
         query.assert_called_once()
         sleep.assert_not_called()
-        self.assertEqual(w._invalid_block_ids, {1})
+        self.assertEqual(w._invalid_block_ids, {1, 2})
         self.assertFalse(m.can_save)
         self.assertFalse(m.transfer.load_keys)
 
     def test_unpublished_partial_lease_fails_without_retry(self):
         w = worker()
-        t = RequestTracker("r", 0, allocated_block_ids_by_group=[[0, 1]])
+        t = RequestTracker("r", 0, allocated_block_ids_by_group=[[1, 2]])
         save(w, step(t, 127, []))
         reset(w)
         m = step(t, 129, [], 127)
@@ -411,7 +411,7 @@ class SnapshotTests(unittest.TestCase):
         ):
             w._data_plane._prepare_load_gvas([m])
         lease.assert_called_once()
-        self.assertEqual(w._invalid_block_ids, {1})
+        self.assertEqual(w._invalid_block_ids, {1, 2})
         self.assertFalse(m.transfer.load_keys)
 
     def test_other_data_planes_keep_their_save_range(self):

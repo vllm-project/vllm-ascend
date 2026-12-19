@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 from vllm.logger import logger
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.kv_cache_utils import BlockHash
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import (
@@ -170,7 +171,7 @@ class GvaDataPlane(LayerwiseDataPlane):
                     and group_id in worker._reused_layers_by_group
                 ):
                     endpoint_block = (request.target_token_len - 1) // effective_block_size
-                    if endpoint_block >= len(block_ids_by_group) or block_ids_by_group[endpoint_block] == 0:
+                    if endpoint_block >= len(block_ids_by_group) or block_ids_by_group[endpoint_block] == NULL_BLOCK_ID:
                         raise ValueError("Recurrent cache endpoint has no allocated state page")
                 alloc_size = worker._global_group_alloc_size(group_id)
                 group_block_hashes = get_block_hashes(block_hashes, effective_block_size, worker.hash_block_size)
@@ -190,7 +191,11 @@ class GvaDataPlane(LayerwiseDataPlane):
                 end_limit = min(save_end_block, len(block_ids_by_group))
                 if not worker.layerwise_offload or worker.group_uses_align_state[group_id]:
                     end_limit = min(end_limit, len(group_block_hashes))
-                candidate_blocks = _select_block_indices(save_start_block, end_limit, group_store_mask)
+                candidate_blocks = [
+                    block_idx
+                    for block_idx in _select_block_indices(save_start_block, end_limit, group_store_mask)
+                    if block_ids_by_group[block_idx] != NULL_BLOCK_ID
+                ]
                 assert worker.layerwise_keys is not None
                 make_full_key = worker.layerwise_keys.make_full_key
                 rank = worker.metadata[group_id].head_or_tp_rank
@@ -575,7 +580,7 @@ class GvaDataPlane(LayerwiseDataPlane):
                 if (
                     block_ids_by_group is None
                     or endpoint_block >= len(block_ids_by_group)
-                    or block_ids_by_group[endpoint_block] == 0
+                    or block_ids_by_group[endpoint_block] == NULL_BLOCK_ID
                 ):
                     raise ValueError("Recurrent cache endpoint has no allocated state page")
             if block_ids_by_group is None:
@@ -599,12 +604,8 @@ class GvaDataPlane(LayerwiseDataPlane):
                 if request.transfer.load_masks is not None and group_id < len(request.transfer.load_masks)
                 else None
             )
-            block_indices = [
-                block_idx
-                for block_idx in _select_block_indices(load_start_block, full_blocks, group_load_mask)
-                if block_idx != partial_block_index
-            ]
-            if any(block_idx >= full_len for block_idx in block_indices):
+            candidates = _select_block_indices(load_start_block, full_blocks, group_load_mask)
+            if any(block_idx >= full_len for block_idx in candidates):
                 logger.error(
                     "Memcache load range exceeds allocated blocks: req=%s group=%d "
                     "load_blocks=[%d,%d) allocated_blocks=%d",
@@ -616,6 +617,11 @@ class GvaDataPlane(LayerwiseDataPlane):
                 )
                 return None
 
+            block_indices = [
+                block_idx
+                for block_idx in candidates
+                if block_idx != partial_block_index and block_ids_by_group[block_idx] != NULL_BLOCK_ID
+            ]
             keys: list[str] = []
             snapshot_fallbacks: dict[int, str] = {}
             private_snapshot = (
