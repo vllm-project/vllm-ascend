@@ -128,17 +128,6 @@ presets:
         spec_decoding: true
     env:
       ASCEND_LOCAL_COMM_RES: '{"version":"1.3"}'
-    json_args:
-      --kv-transfer-config:
-        MooncakeConnectorV2:
-          kv_connector_extra_config:
-            decode:
-              pp_size: null
-            extra_config:
-              hixl_engine:
-                options:
-                  GlobalResourceConfig:
-                    comm_resource_config.link_priority: PEER2PEER
     roles:
       prefill:
         nodes: 1
@@ -315,11 +304,8 @@ guide_sections:
         "kv_port": int(port),
         "engine_id": engine_id,
         "kv_connector_extra_config": {
-            "prefill": {"tp_size": 1, "dp_size": 4, "pp_size": 1},
-            "decode": {"tp_size": 1, "dp_size": 8},
-            "extra_config": {"hixl_engine": {"options": {"GlobalResourceConfig": {
-                "comm_resource_config.link_priority": "PEER2PEER",
-            }}}},
+            "prefill": {"dp_size": 4, "tp_size": 1, "pp_size": 1, "pcp_size": 1, "dcp_size": 1},
+            "decode": {"dp_size": 8, "tp_size": 1, "pp_size": 1, "pcp_size": 1, "dcp_size": 1},
         },
     }))
     PY
