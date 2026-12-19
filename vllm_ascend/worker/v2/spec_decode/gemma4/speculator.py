@@ -80,7 +80,7 @@ class AscendGemma4Speculator(AscendTargetDependentARSpeculator, Gemma4Speculator
             ),
         )
 
-    if vllm_version_is("0.34.0"):
+    if vllm_version_is("0.35.0"):
 
         def _setup_gemma4_kv_sharing(
             self,

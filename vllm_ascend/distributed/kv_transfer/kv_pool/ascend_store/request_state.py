@@ -37,6 +37,8 @@ def normalize_block_ids_by_group(block_ids: tuple[list[int], ...] | list[int] | 
 class RequestTracker:
     # Request id
     req_id: str
+    # Conversation/session identity used for MemCache placement affinity.
+    session_id: str | None
 
     token_len: int
 
@@ -89,8 +91,10 @@ class RequestTracker:
         num_mamba_speculative_blocks_by_group: dict[int, int] | None = None,
         block_sizes: list[int] | None = None,
         partial_tail_sent: bool = False,
+        session_id: str | None = None,
     ) -> None:
         self.req_id = req_id
+        self.session_id = session_id
         self.token_len = token_len
         self.num_mamba_speculative_blocks_by_group = num_mamba_speculative_blocks_by_group
         block_ids = allocated_block_ids_by_group
@@ -174,6 +178,7 @@ class RequestTracker:
         save_partial_block: bool = False,
         hash_block_size: int | None = None,
         enable_partial_hash_hits: bool = False,
+        allow_save_with_load: bool = False,
     ) -> SaveDecision:
         """Compute one step's save boundaries without advancing request state."""
         target_token_len = self.token_len
@@ -221,8 +226,9 @@ class RequestTracker:
             and not should_save_partial_block
             and not publish_partial_tail
         )
-        # Reuse snapshots can require a load and a save in the same step.
-        if can_load and not save_partial_block:
+        # Reuse snapshots and synchronous layerwise steps can load a hit prefix
+        # and save the newly computed suffix in the same step.
+        if can_load and not save_partial_block and not allow_save_with_load:
             skip_save = True
         return SaveDecision(
             target_token_len=target_token_len,

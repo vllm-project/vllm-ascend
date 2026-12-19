@@ -12,7 +12,7 @@ from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 
 from tests.ut.core.test_dyntra_lb_scheduler import create_dyntra_lb_scheduler, make_dyntra_test_config
-from tests.ut.kv_offload.utils import create_model_runner_output
+from tests.ut.distributed.kv_transfer.kv_connector_utils import create_model_runner_output
 from vllm_ascend.core.dyntra_lb_scheduler import DyntraLBScheduler
 from vllm_ascend.core.recompute_scheduler import RecomputeScheduler
 from vllm_ascend.patch.platform.patch_balance_schedule import BalanceScheduler
