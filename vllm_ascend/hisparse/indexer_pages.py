@@ -118,6 +118,8 @@ def _page_backend(backend: type[AttentionBackend]) -> type[AttentionBackend]:
             self._indexer_logical_rows = self.storage_block_size
             context = vllm_config.compilation_config.static_forward_context
             self._indexer_layers = tuple(weakref.ref(context[name]) for name in layer_names)
+            self._indexer_table_plan: IndexerPages | None = None
+            self._indexer_tables: dict[tuple[torch.Size, torch.dtype, torch.device], torch.Tensor] = {}
 
         def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
             plans = {getattr(layer(), "_ascend_hisparse_indexer_pages", None) for layer in self._indexer_layers}
@@ -125,13 +127,24 @@ def _page_backend(backend: type[AttentionBackend]) -> type[AttentionBackend]:
                 raise ValueError("Shared HiSparse Indexer metadata requires matching page geometry")
             plan = plans.pop()
             self.storage_block_size = self._indexer_logical_rows
+            if plan != self._indexer_table_plan:
+                self._indexer_tables.clear()
+                self._indexer_table_plan = plan
             if plan is not None:
                 if plan.rows != self._indexer_logical_rows or self.compress_ratio <= 1:
                     raise ValueError("HiSparse Indexer metadata does not match the bound compressed pages")
                 self.storage_block_size = plan.kernel_rows
-                common_attn_metadata = common_attn_metadata.replace(
-                    block_table_tensor=plan.expand_table(common_attn_metadata.block_table_tensor)
-                )
+                expanded = plan.expand_table(common_attn_metadata.block_table_tensor)
+                key = expanded.shape, expanded.dtype, expanded.device
+                table = self._indexer_tables.get(key)
+                if table is None:
+                    table = expanded
+                    self._indexer_tables[key] = table
+                else:
+                    # Replay retains the table pointer captured during warmup.
+                    # Refresh its contents rather than returning a new tensor.
+                    table.copy_(expanded)
+                common_attn_metadata = common_attn_metadata.replace(block_table_tensor=table)
             # The existing slot builder and draft-update method now consume
             # the same physical table and row count as the bound read cache.
             return super().build(common_prefix_len, common_attn_metadata, fast_build=fast_build)
