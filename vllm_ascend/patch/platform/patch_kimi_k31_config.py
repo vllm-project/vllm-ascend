@@ -67,6 +67,18 @@ class KimiK31Config(KimiK3Config):
     # Declare draft eligibility before attention backends are initialized.
     supports_dspark_device_length_flash_attn: ClassVar[bool] = True
 
+    @staticmethod
+    def get_kv_transfer_kernel_block_size(cache_dtype: str, block_size: int) -> int | None:
+        """FP8 attention KV transfers use SFA kernel blocks even when KDA needs larger manager blocks."""
+        if cache_dtype != "fp8":
+            return None
+
+        from vllm.v1.worker.utils import select_common_block_size
+
+        from vllm_ascend.attention.sfa_v1 import AscendSFABackend
+
+        return select_common_block_size(block_size, [AscendSFABackend])
+
     def __init__(self, text_config=None, **kwargs):
         if isinstance(text_config, dict):
             text_config = KimiK31TextConfig(**text_config)
