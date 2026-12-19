@@ -96,8 +96,6 @@ presets:
       --compilation-config:
         mode: 0
         cudagraph_mode: FULL_DECODE_ONLY
-        decode_cudagraph_capture_request_sizes: [1, 2, 3, 4, 5, 6, 7, 8, 16, 32, 64, 128]
-        max_decode_cudagraph_capture_tokens: 512
       --additional-config:
         enable_mlapo: false
         enable_fused_mc2: 0
@@ -188,8 +186,6 @@ presets:
           --compilation-config:
             mode: 0
             cudagraph_mode: FULL_DECODE_ONLY
-            decode_cudagraph_capture_request_sizes: [1, 2, 3, 4, 5, 6, 7, 8, 16, 32, 64, 128]
-            max_decode_cudagraph_capture_tokens: 512
           --additional-config:
             enable_mlapo: false
             enable_fused_mc2: 0
@@ -296,7 +292,7 @@ guide_sections:
             export VLLM_USE_FASTOKENS=1 PYTHONHASHSEED=0
             kv_role=kv_consumer
             kv_port=30100
-            compilation='{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY","decode_cudagraph_capture_request_sizes":[1,2,3,4,5,6,7,8,16,32,64,128],"max_decode_cudagraph_capture_tokens":512}'
+            compilation='{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY"}'
             additional='{"enable_mlapo":false,"enable_fused_mc2":0,"multistream_overlap_shared_expert":true,"enable_flashcomm1":false,"ascend_compilation_config":{"enable_npugraph_ex":false},"scheduler_config":{"recompute_scheduler_enable":true}}'
             role_args=(--speculative-config '{"method":"dfly","num_speculative_tokens":5}' --cudagraph-metrics)
             ;;
