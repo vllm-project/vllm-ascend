@@ -1,0 +1,9 @@
+pr: 25631
+entries:
+  - category: bugfix
+    text: >-
+      Fixed Ascend NPU crashes (GM out-of-bounds 507057, or an IndexCheckKernel
+      assertion on -2147483648 reported as 507035) that could occur when LoRA
+      adapters are served through the bgmv paths and a batch has more rows than
+      initialized token LoRA indices. The token index slice is now bounded to
+      the initialized region. No configuration change is needed.
