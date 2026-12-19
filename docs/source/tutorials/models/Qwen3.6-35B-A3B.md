@@ -655,6 +655,18 @@ For other deployments, use their configured API port. The Atlas 300I Duo example
       --port 8000
     ```
 
+    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+
+    ```bash
+    LOCAL_SERVICE_IP="<LOCAL_SERVICE_IP>"
+
+    python3 -m coord \
+        --host "${LOCAL_SERVICE_IP}" \
+        --port 8000 \
+        --prefill "${LOCAL_SERVICE_IP}:30060" \
+        --decode "${LOCAL_SERVICE_IP}:30050"
+    ```
+
     Send client requests to `http://<LOCAL_SERVICE_IP>:8000`. The proxy backends use the P and D **HTTP ports**, not the Mooncake KV transfer ports.
 
     Check all three HTTP endpoints, then send a generation request through the proxy:
@@ -1179,6 +1191,19 @@ For other deployments, use their configured API port. The Atlas 300I Duo example
         --prefiller-ports 30060 30061 \
         --decoder-hosts "${local_ip}" "${local_ip}" \
         --decoder-ports 30050 30051
+    ```
+
+    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+
+    ```bash
+    local_ip="<LOCAL_SERVICE_IP>"
+
+    python3 -m coord \
+        --host "${local_ip}" \
+        --port 8000 \
+        --prefill "${local_ip}:30060" \
+        --prefill "${local_ip}:30061" \
+        --decode "${local_ip}:30050,30051"
     ```
 
     Send a short request through the proxy:
