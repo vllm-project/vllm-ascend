@@ -1099,8 +1099,7 @@ def test_prefill_mask_is_reused_without_mutating_layer_topk(
 
 
 @pytest.mark.parametrize("prepare_workspaces", [True], indirect=True)
-@pytest.mark.parametrize("second_id", [8, 9])
-def test_c8_prefetch_prefers_existing_copy_streams(monkeypatch, prepare_workspaces, second_id):
+def test_c8_prefetch_shares_aux_stream_and_avoids_capture_alias(monkeypatch, prepare_workspaces):
     from vllm.utils import torch_utils
 
     from vllm_ascend.hisparse import backend
@@ -1108,7 +1107,7 @@ def test_c8_prefetch_prefers_existing_copy_streams(monkeypatch, prepare_workspac
     device = torch.device("cpu")
 
     def stream(idx):
-        return NS(device=device, stream_id=idx)
+        return NS(device=device, stream_id=idx, wait_stream=Mock())
 
     def leader(idx, followers):
         group = NS(copy_stream=stream(idx), followers=followers)
@@ -1117,21 +1116,40 @@ def test_c8_prefetch_prefers_existing_copy_streams(monkeypatch, prepare_workspac
 
     monkeypatch.setattr(backend, "_allocate_resolver_workspace", lambda runtime: object())
     monkeypatch.setattr(torch.npu, "default_stream", lambda device: stream(0), raising=False)
-    monkeypatch.setattr(torch.accelerator, "current_stream", lambda index: stream(7))
+    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: False, raising=False)
+    current = stream(7)
+    monkeypatch.setattr(torch.accelerator, "current_stream", lambda index: current)
     monkeypatch.setattr(torch_utils, "current_stream", lambda: stream(8))
-    allocate = Mock(side_effect=[stream(0), stream(7), stream(8), stream(10)])
+    allocate = Mock(side_effect=[stream(0), stream(7), stream(8), stream(10), stream(10), stream(12)])
     monkeypatch.setattr(torch, "Stream", allocate)
-    first, second, single = leader(7, [NS()]), leader(second_id, [NS()]), leader(11, [])
-    original = second.index_group.copy_stream
+    first, second, single = leader(7, [NS()]), leader(9, [NS()]), leader(11, [])
     prepare_workspaces([first, second, single])
     selected = first.index_group.copy_stream
+    assert selected.stream_id == 10
     assert second.index_group.copy_stream is selected
     assert single.index_group.copy_stream.stream_id == 11
-    if second_id == 9:
-        assert selected is original
-        allocate.assert_not_called()
-    else:
-        assert selected.stream_id == 10
+
+    forward_context = {
+        f"layer_{i}": NS(hisparse_cache=NS(runtime=runtime)) for i, runtime in enumerate([first, second, single])
+    }
+    # No collision during warmup leaves the shared prefetch stream unchanged.
+    backend.ensure_hisparse_prefetch_streams(forward_context)
+    assert first.index_group.copy_stream is selected and second.index_group.copy_stream is selected
+
+    # Capture warmup colliding with the shared prefetch stream switches all groups together.
+    current = stream(10)
+    backend.ensure_hisparse_prefetch_streams(forward_context)
+    switched = first.index_group.copy_stream
+    assert switched.stream_id == 12
+    assert second.index_group.copy_stream is switched
+    assert single.index_group.copy_stream.stream_id == 11
+    switched.wait_stream.assert_called_once_with(selected)
+
+    # Active capture must never mutate the shared copy stream.
+    current = stream(12)
+    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: True, raising=False)
+    backend.ensure_hisparse_prefetch_streams(forward_context)
+    assert first.index_group.copy_stream is switched
 
 
 def test_c8_overlap_waits_for_each_follower_on_consecutive_steps(monkeypatch):
@@ -1251,30 +1269,37 @@ def test_c8_overlap_does_not_retry_after_dispatch(monkeypatch):
 
 
 def test_c8_overlap_refreshes_shared_route_on_every_leader_forward(prefill_mask_builder, monkeypatch):
+    from vllm_ascend.hisparse import ascend_hisparse_cache_handle as handle_mod
+
     impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
     impl.enable_sparse_sfa_c8 = True
     impl.use_pcp = False
     impl._c8_length_workspace = lambda: None
     impl.qk_rope_head_dim = impl.index_group_index = 0
-    impl.ascend_hisparse_cache_handle = object()
-    cache = NS(draft_layer=False, prefetch_decode_group=True, runtime=NS(cache_ops=NS(overlap_host_cache=object())))
+    group = NS(followers=[NS()])
+    leader = NS(is_group_leader=True, index_group=group, cache_ops=NS(overlap_host_cache=object()))
+    group.leader = leader
+    cache = hisparse_runtime.HiSparseCacheHandle(leader)
+    cache.prefetch_decode_group = True
+    handle = sfa_hisparse.AscendHiSparseCacheHandle(cache)
+    impl.ascend_hisparse_cache_handle = handle
     impl.hisparse_cache = cache
-    impl.index_group = NS(_ascend_c8_enabled=True, num_layers=2, prepare_for_batch=lambda *args: None)
+    impl.index_group = NS(prepare_for_batch=lambda *args: None)
     monkeypatch.setattr(sfa_hisparse, "prepare_pcp_query_states", lambda *args: None)
-    monkeypatch.setattr(sfa_hisparse.AscendSFAImpl, "forward", lambda self, *args: self.index_group._ascend_c8_decode)
+    monkeypatch.setattr(sfa_hisparse.AscendSFAImpl, "forward", lambda self, *args: handle.is_active)
     pure = prefill_mask_builder([0, 4], 4, num_decodes=1)
     mixed = prefill_mask_builder([0, 1, 5], 8, num_decodes=1)
     verify_prefix = prefill_mask_builder([0, 1, 5, 12], 16, num_decodes=2)
     assert impl.forward("leader", None, None, pure)
     assert not impl.forward("leader", None, None, mixed)
     assert not impl.forward("leader", None, None, verify_prefix)
-    cache.runtime.cache_ops.overlap_host_cache = None
+    leader.cache_ops.overlap_host_cache = None
     assert not impl.forward("leader", None, None, pure)
-    cache.runtime.cache_ops.overlap_host_cache = object()
+    leader.cache_ops.overlap_host_cache = object()
 
-    impl.index_group.num_layers = 1
+    group.followers = []
     context = NS(cudagraph_runtime_mode=sfa_hisparse.CUDAGraphMode.PIECEWISE)
-    monkeypatch.setattr(sfa_hisparse, "get_forward_context", lambda: context)
+    monkeypatch.setattr(handle_mod, "get_forward_context", lambda: context)
     assert not impl.forward("leader", None, None, mixed)
     context.cudagraph_runtime_mode = sfa_hisparse.CUDAGraphMode.NONE
     assert impl.forward("leader", None, None, mixed)
@@ -1282,6 +1307,10 @@ def test_c8_overlap_refreshes_shared_route_on_every_leader_forward(prefill_mask_
     assert not impl.forward("leader", None, None, prefill_mask_builder([0, 7], 8))
     cache.draft_layer = True
     assert not impl.forward("leader", None, None, mixed)
+    cache.draft_layer = False
+    sfa_hisparse.AscendHiSparseCacheHandle.disable_group(cache)
+    assert leader._ascend_c8_cache is None
+    assert not impl.forward("leader", None, None, pure)
 
 
 def test_prefill_mask_refreshes_for_new_batches_and_draft_owners(prefill_mask_builder):

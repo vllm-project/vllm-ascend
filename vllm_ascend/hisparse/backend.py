@@ -116,9 +116,31 @@ def prepare_hisparse_workspaces(forward_context: dict[str, Any]) -> None:
         if not hasattr(runtime, "_ascend_profiled_cache_ops"):
             runtime._ascend_profiled_cache_ops = workspace, _allocate_attention_lengths(runtime)
 
-    # Try all Core copy streams before requesting another stream from the NPU pool.
     for device, groups in prefetch_groups.items():
-        stream = get_aux_stream(device, "hisparse_prefetch", (group.copy_stream for group in groups))
+        stream = get_aux_stream(device, "hisparse_prefetch")
+        for group in groups:
+            group.copy_stream = stream
+
+
+def ensure_hisparse_prefetch_streams(forward_context: dict[str, Any]) -> None:
+    """Re-select shared prefetch streams in capture warmup if capture aliases their pool slot."""
+    if torch.npu.is_current_stream_capturing():
+        return
+    prefetch_groups: dict[torch.device, list[HiSparseIndexGroup]] = {}
+    seen: set[int] = set()
+    for layer in forward_context.values():
+        cache = getattr(layer, "hisparse_cache", None)
+        if cache is None:
+            continue
+        runtime = cache.runtime
+        group = runtime.index_group
+        if id(group) in seen:
+            continue
+        seen.add(id(group))
+        if getattr(group.leader, "_ascend_c8_cache", None) is not None and group.followers:
+            prefetch_groups.setdefault(runtime.device, []).append(group)
+    for device, groups in prefetch_groups.items():
+        stream = get_aux_stream(device, "hisparse_prefetch", avoid_current=True)
         for group in groups:
             group.copy_stream = stream
 

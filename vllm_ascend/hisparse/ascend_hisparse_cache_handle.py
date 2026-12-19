@@ -6,6 +6,8 @@ from operator import attrgetter
 from weakref import proxy
 
 import torch
+from vllm.config.compilation import CUDAGraphMode
+from vllm.forward_context import get_forward_context
 from vllm.v1.hisparse.runtime import HiSparseCacheHandle
 from vllm.v1.worker.workspace import current_workspace_manager
 
@@ -30,13 +32,16 @@ class AscendHiSparseCacheHandle:
         # Core sets draft_layer on the handle immediately before binding the
         # runtime. Expose it to the backend without owning the handle.
         runtime._ascend_c8_cache = proxy(cache)
-        if not runtime.is_group_leader:
+        if runtime.is_group_leader:
+            runtime.index_group.use_c8_overlap = False
+        else:
             rows, topk = runtime.index_group.shared_topk.physical_topk_indices.shape
             device = runtime.device
 
             def allocate():
-                plan = torch.full((rows, topk + HOST_PLAN_BITMAP_WORDS), -1, dtype=torch.int32, device=device)
-                plan[:, topk:].zero_()
+                with torch.inference_mode(False):
+                    plan = torch.full((rows, topk + HOST_PLAN_BITMAP_WORDS), -1, dtype=torch.int32, device=device)
+                    plan[:, topk:].zero_()
                 return plan
 
             # The bitmap and plan never change. Mutable resolver output and Host
@@ -44,11 +49,50 @@ class AscendHiSparseCacheHandle:
             key = ("ascend_hisparse_all_hit", device, torch.int32, rows, topk, HOST_PLAN_BITMAP_WORDS)
             self._all_hit_plan = current_workspace_manager().get_persistent_resource(key, allocate)
 
+    @staticmethod
+    def disable_group(cache: HiSparseCacheHandle) -> None:
+        """Disable C8 overlap for the entire group before workspace preparation and binding."""
+        group = cache.runtime.index_group
+        group.use_c8_overlap = False
+        for member in (group.leader, *group.followers):
+            member._ascend_c8_cache = None
+
+    @property
+    def is_active(self) -> bool:
+        return bool(getattr(self.cache.runtime.index_group, "use_c8_overlap", False))
+
+    def refresh_c8_overlap(self, attn_metadata) -> bool:
+        """Decide once per group and batch whether C8 overlap is active."""
+        cache = self.cache
+        group = cache.runtime.index_group
+        ops = cache.runtime.cache_ops
+        if (
+            attn_metadata is None
+            or not attn_metadata.c8_overlap
+            or getattr(group.leader, "_ascend_c8_cache", None) is None
+            or ops is None
+            or ops.overlap_host_cache is None
+        ):
+            active = False
+        elif attn_metadata.num_prefills:
+            # Only the forward context knows whether a mixed batch is running eagerly.
+            active = (
+                not group.followers
+                and not cache.draft_layer
+                and get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.NONE
+            )
+        else:
+            active = cache.prefetch_decode_group or not group.followers
+        group.use_c8_overlap = active
+        return active
+
     def all_hit_inputs(self, rows: int) -> tuple[torch.Tensor, torch.Tensor]:
         plan = self._all_hit_plan
         if not 0 < rows <= plan.shape[0]:
             raise ValueError("HiSparse follower rows exceed the all-hit plan capacity")
-        return plan[:rows], self.cache.runtime.cache_ops.overlap_host_cache
+        host = self.cache.runtime.cache_ops.overlap_host_cache
+        assert host is not None
+        return plan[:rows], host
 
     def resolve_residency(
         self,

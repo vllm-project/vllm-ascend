@@ -11,6 +11,7 @@ from torch.overrides import TorchFunctionMode
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import get_pcp_group
 from vllm.forward_context import get_forward_context
+from vllm.logger import logger
 from vllm.v1.attention.backends.mla.index_group import (
     HiSparseMLAIndexGroup,
     SparseMLAIndexGroupBuilder,
@@ -271,9 +272,12 @@ class AscendHiSparseImpl(AscendSFAImpl):
             and self.num_heads <= 64
             and get_current_hardware_profile().supports(HardwareCapability.HISPARSE_C8_OVERLAP)
         )
-        if self.index_group_index == 0 or not eligible:
-            self.index_group._ascend_c8_enabled = eligible
-        if self.index_group._ascend_c8_enabled:
+        if not eligible:
+            AscendHiSparseCacheHandle.disable_group(self.hisparse_cache)
+        elif (
+            self.index_group_index == 0
+            or getattr(self.hisparse_cache.runtime.index_group.leader, "_ascend_c8_cache", None) is not None
+        ):
             self.ascend_hisparse_cache_handle = AscendHiSparseCacheHandle(self.hisparse_cache)
         max_rows = max(
             self.vllm_config.scheduler_config.max_num_batched_tokens,
@@ -458,27 +462,8 @@ class AscendHiSparseImpl(AscendSFAImpl):
         self.index_group.prepare_for_batch(self.index_group_index, attn_metadata)
         if self.index_group_index == 0:
             prepare_pcp_query_states(self.hisparse_cache, attn_metadata)
-            overlap = self.ascend_hisparse_cache_handle
-            if overlap is not None:
-                # Core refreshes prefetch_decode_group above. Only the forward
-                # context knows whether a mixed batch is running eagerly.
-                cache = self.hisparse_cache
-                if (
-                    attn_metadata is None
-                    or not attn_metadata.c8_overlap
-                    or not self.index_group._ascend_c8_enabled
-                    or cache.runtime.cache_ops.overlap_host_cache is None
-                ):
-                    use_overlap = False
-                elif attn_metadata.num_prefills:
-                    use_overlap = (
-                        self.index_group.num_layers == 1
-                        and not cache.draft_layer
-                        and get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.NONE
-                    )
-                else:
-                    use_overlap = cache.prefetch_decode_group or self.index_group.num_layers == 1
-                self.index_group._ascend_c8_decode = use_overlap
+            if self.ascend_hisparse_cache_handle is not None:
+                self.ascend_hisparse_cache_handle.refresh_c8_overlap(attn_metadata)
         return super().forward(layer_name, hidden_states, kv_cache, attn_metadata, output)
 
     def exec_kv(self, kv_no_split, cos, sin, kv_cache, slots, attn_metadata, *, defer_wait=False):
@@ -780,9 +765,16 @@ class AscendHiSparseImpl(AscendSFAImpl):
         if sub_pages > 1:
             offsets = torch.arange(sub_pages, device=table.device, dtype=table.dtype)
             table = (table.unsqueeze(-1) + offsets).flatten(1)
-        return self._run_paged_prefill(
+        output = self._run_paged_prefill(
             query, query_rope, logical_topk, metadata, query_ends, key_lengths, (storage,), table
         )
+        logger.info_once(
+            "[hisparse] Resident paged Prefill active: mixed=%s, pa_block_size=%d",
+            bool(num_decodes),
+            pa_block_size,
+            scope="process",
+        )
+        return output
 
     def _execute_sparse_flash_attention_process(
         self,
@@ -807,7 +799,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
         num_decode = metadata.num_decode_tokens
         cache = self.hisparse_cache
         overlap = self.ascend_hisparse_cache_handle
-        if overlap is not None and not self.index_group._ascend_c8_decode:
+        if overlap is not None and not overlap.is_active:
             overlap = None
         if overlap is None or metadata.num_prefills:
             self.index_group.set_logical_topk_ready(self.index_group_index)
