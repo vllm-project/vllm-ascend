@@ -22,6 +22,7 @@ def embedding_runtime(monkeypatch):
 
     prefix = "vllm_ascend.models.deepseek_v41.engram"
     _stub(monkeypatch, "vllm", __path__=[])
+    _stub(monkeypatch, "vllm.compilation.breakable_cudagraph", eager_break_during_capture=lambda fn: fn)
     _stub(monkeypatch, "vllm.logger", logger=logging.getLogger("engram-local-load-test"))
     _stub(
         monkeypatch,
@@ -38,11 +39,15 @@ def embedding_runtime(monkeypatch):
     )
     _stub(monkeypatch, "vllm.model_executor.utils", set_weight_attrs=set_weight_attrs)
     _stub(monkeypatch, "vllm.models.deepseek_v41.common.engram", ParallelEngramEmbedding=torch.nn.Module)
-    for name in ("vllm_ascend", "vllm_ascend.models", "vllm_ascend.models.deepseek_v41", prefix):
+    for name in ("vllm_ascend", "vllm_ascend.models", "vllm_ascend.models.deepseek_v41"):
         _stub(monkeypatch, name, __path__=[])
+    # Resolve CPU helpers even when no earlier test imported the Engram package.
+    engram_dir = RFORK_ROOT.parents[1] / "models/deepseek_v41/engram"
+    _stub(monkeypatch, prefix, __path__=[str(engram_dir)])
     _stub(
         monkeypatch,
         f"{prefix}.npu",
+        CHUNK_ROWS=1 << 22,
         HostUvaBuffer=Mock,
         HostUvaBufferCleanupError=RuntimeError,
         SharedUvaBuffer=Mock,
@@ -59,11 +64,7 @@ def embedding_runtime(monkeypatch):
         get_engram_dp_group=lambda: None,
         get_engram_dp_size=lambda: 1,
     )
-    module = _load_module(
-        monkeypatch,
-        f"{prefix}.embedding",
-        str(RFORK_ROOT.parents[1] / "models/deepseek_v41/engram/embedding.py"),
-    )
+    module = _load_module(monkeypatch, f"{prefix}.embedding", str(engram_dir / "embedding.py"))
 
     def allocate(table):
         weight = torch.zeros(table.part_num_embeddings, table.dim, dtype=table.storage_dtype)

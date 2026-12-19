@@ -41,6 +41,7 @@ from .local_shared_vmm import (
     local_vmm_available,
 )
 from .npu import (
+    CHUNK_ROWS,
     HostUvaBuffer,
     HostUvaBufferCleanupError,
     SharedUvaBuffer,
@@ -48,6 +49,7 @@ from .npu import (
     gather_dequantize_host_uva,
     quantize_engram_rows,
 )
+from .pair79 import ROW_BYTES, pair79_dictionary, validate_pair79_source
 from .parallel import (
     engram_head_shard_rank,
     exchange_engram_rows,
@@ -110,7 +112,9 @@ if TYPE_CHECKING:
 
 
 class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
-    """TP(+EDP) head shard with BF16, INT8/FP32 or native MXFP8/E8M0."""
+    """TP(+EDP) head shard with BF16, INT8/FP32, pair79 or native MXFP8/E8M0."""
+
+    _pair79 = False
 
     def __init__(
         self,
@@ -132,7 +136,21 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         offload_pool: "EngramOffloadPool | None" = None,
         shared_pool_timeout: int | None = None,
         deep_ep_offload: bool = False,
+        pair79: bool = False,
     ) -> None:
+        if pair79:
+            if (
+                not cpu_offload
+                or dummy
+                or local_vmm
+                or remote_reader is not None
+                or shared_pool_endpoint
+                or offload_pool is not None
+            ):
+                raise ValueError("pair79 requires a local registered host table and a real checkpoint")
+            if dim != 256 or block_size != 32 or storage_dtype != torch.int8:
+                raise ValueError("pair79 requires INT8 rows of width 256 with group size 32")
+            self._pair79 = True
         if deep_ep_offload and (
             offload_pool is not None or local_vmm or remote_reader is not None or shared_pool_endpoint
         ):
@@ -260,9 +278,18 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
             if offload_pool is not None
             else (self.vocab_start_idx, self.vocab_end_idx)
         )
+        tracked = False
+        if pair79:
+            from vllm_ascend.models.host_offload import register_host_offload_owner
+
+            # An allocation or a later pack can fail before the runner publishes the model.
+            tracked = register_host_offload_owner(self)
         weight, scales = self._allocate_weights()
         try:
             self.weight = nn.Parameter(weight, requires_grad=False)
+            if pair79 and self._shared_group is None:
+                # Private pages can contain stale data before the first checkpoint load.
+                weight.zero_()
             self.weight_scale_inv = nn.Parameter(scales, requires_grad=False) if scales is not None else None
             for param in (self.weight, self.weight_scale_inv):
                 if param is None:
@@ -290,13 +317,14 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
                     / 1024**3,
                 )
 
+            register_host_offload_storage(self)
         except BaseException:
+            if pair79 and not tracked:
+                rollback_shared_engram(self.close_host_offload)
             if self._shared_pool_client is not None:
                 if rollback_shared_engram(self._shared_pool_client.close):
                     self._shared_pool_client = None
             raise
-
-        register_host_offload_storage(self)
 
     def process_weights_after_loading(self) -> None:
         """Ascend storage setup is complete at load time and has no GPU peer table to finalize."""
@@ -326,6 +354,25 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         codes_shape = (self.part_num_embeddings, self.dim)
         scales_shape = (self.part_num_embeddings, self.dim // self.block_size)
         device = torch.device("npu", torch.npu.current_device())
+        if self._pair79:
+            from vllm_ascend.utils import enable_custom_op
+
+            if not enable_custom_op() or not all(
+                hasattr(torch.ops._C_ascend, op) for op in ("engram_pair79_pack", "engram_pair79_lookup")
+            ):
+                raise RuntimeError("pair79 requires the vllm-ascend custom operators built for Atlas A3")
+            self._pair79_cores = int(torch.npu.get_device_properties(device).vector_core_num)
+            self.register_buffer("_pair79_lut", pair79_dictionary(device), persistent=False)
+            try:
+                self._codes_uva = self._allocate_host_table(
+                    (self.part_num_embeddings, ROW_BYTES), torch.uint8, device, "_codes_uva"
+                )
+            except HostUvaBufferCleanupError as exc:
+                # Registration failed to unwind before the constructor returned a buffer.
+                self._codes_uva = exc.host_buffer
+                raise
+            assert self._codes_uva.tensor is not None
+            return self._codes_uva.tensor, None
         quantized = self.storage_dtype != torch.bfloat16
         if getattr(self, "_remote_reader", None) is not None:
             return (
@@ -493,7 +540,12 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
                 continue
             buffer.close()
             setattr(self, name, None)
-            param = getattr(self, alias)
+            if self._pair79:
+                self._buffers.pop("_pair79_lut", None)
+                self._buffers.pop("_codes_uva_ptrs", None)
+            param = getattr(self, alias, None)
+            if param is None:  # Registration succeeded but parameter construction failed.
+                continue
             # The released range is gone; drop the host storage the alias was
             # rebuilt on so a later reload cannot materialize a parameter into
             # unmapped host memory.
@@ -612,7 +664,18 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
             source_start = max(start, 0)
             source_end = min(end, tensor.get_shape()[0])
             source_dtype = tensor.get_dtype()
-            if self.weight.dtype == torch.bfloat16:
+            if self._pair79:
+                with safe_open(root / index[scale_key], framework="pt", device="cpu") as sf:
+                    scale = sf.get_slice(scale_key)
+                    validate_pair79_source(tensor, scale, end)
+                    for chunk_start in range(start, end, chunk_rows):
+                        stop = min(chunk_start + chunk_rows, end)
+                        torch.ops._C_ascend.engram_pair79_pack(
+                            tensor[chunk_start:stop],
+                            scale[chunk_start:stop].view(torch.uint8),
+                            self.weight.data[chunk_start - start : stop - start],
+                        )
+            elif self.weight.dtype == torch.bfloat16:
                 if tensor.get_dtype() != "BF16":
                     raise ValueError(f"{key}: expected BF16 source for BF16 storage")
                 for chunk_start in range(source_start, source_end, chunk_rows):
@@ -745,6 +808,22 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
                 self.vocab_end_idx,
             )
             return
+        if self._pair79:
+            if self._codes_uva is None or self._codes_uva.ptrs is None:
+                raise RuntimeError("pair79 host table has been released")
+            torch.ops._C_ascend.engram_pair79_lookup(
+                self._codes_uva.ptrs,
+                self._pair79_lut,
+                indices,
+                out,
+                self.vocab_start_idx,
+                self.vocab_end_idx,
+                self.head_start,
+                self.part_n_hash_cols,
+                CHUNK_ROWS,
+                self._pair79_cores,
+            )
+            return
         reader = getattr(self, "_remote_reader", None)
         if reader is not None:
             reader.lookup(self, indices, out, cpu_ids=cpu_ids)
@@ -809,7 +888,9 @@ def engram_storage_dtype(root, layer_id: int) -> torch.dtype:
     raise ValueError(f"{key}: unsupported Engram checkpoint dtype {dtype}")
 
 
-def preflight_engram_checkpoint(root, layer_ids, embed_cls=AscendParallelEngramEmbedding) -> None:
+def preflight_engram_checkpoint(
+    root, layer_ids, embed_cls=AscendParallelEngramEmbedding, *, pair79_rows: dict[int, int] | None = None
+) -> None:
     """Check that this checkpoint can be served *before* any table is allocated.
 
     The shard loader streams indexed safetensors, so a checkpoint without an
@@ -828,7 +909,10 @@ def preflight_engram_checkpoint(root, layer_ids, embed_cls=AscendParallelEngramE
         if not shard.is_file():
             raise ValueError(f"Engram layer {layer_id}: the checkpoint index points at {shard}, which does not exist.")
         with safe_open(shard, framework="pt", device="cpu") as file:
-            source_dtype = file.get_slice(key).get_dtype()
+            codes = file.get_slice(key)
+            source_dtype = codes.get_dtype()
+        if pair79_rows is not None and source_dtype not in ("I8", "INT8"):
+            raise ValueError(f"Engram layer {layer_id}: pair79 requires an INT8 checkpoint")
         if source_dtype not in ("I8", "INT8", "F8_E4M3", "F8_E4M3FN"):
             continue
         scale_key = key.removesuffix(".weight") + ".scale"
@@ -848,6 +932,9 @@ def preflight_engram_checkpoint(root, layer_ids, embed_cls=AscendParallelEngramE
                 raise ValueError(
                     f"Engram layer {layer_id}: {scale_shard} does not contain the scale tensor {scale_key!r}."
                 )
-            scale_dtype = file.get_slice(scale_key).get_dtype()
+            scales = file.get_slice(scale_key)
+            if pair79_rows is not None:
+                validate_pair79_source(codes, scales, pair79_rows[layer_id])
+            scale_dtype = scales.get_dtype()
             if source_dtype in ("F8_E4M3", "F8_E4M3FN") and scale_dtype != "F8_E8M0":
                 raise ValueError(f"Engram layer {layer_id}: MXFP8 table requires E8M0 scales, got {scale_dtype}.")
