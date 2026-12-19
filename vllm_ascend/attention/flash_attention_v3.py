@@ -60,6 +60,9 @@ def _uses_hnd_kv_cache(config: VllmConfig | None = None) -> bool:
 
 
 class AscendFlashAttentionBackend(AttentionBackend):
+    # Draft Q boundaries and KV lengths are read from device tensors.
+    uses_device_seq_lens = True
+
     accept_output_buffer = True
     # Both model runners use the attention layer's cache-update contract.
     # FA3 writes K/V inside forward, before reading the paged cache.

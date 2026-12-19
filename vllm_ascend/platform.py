@@ -2214,6 +2214,18 @@ def _is_supported_flash_attn_draft(spec: SpeculativeConfig, model_tag: str | Non
     return False
 
 
+def _supports_device_length_flash_attn(selector) -> bool:
+    """Layer constraints shared by CANN FlashAttn and FA3, independent of the draft method."""
+    return (
+        selector.dtype in (torch.float16, torch.bfloat16)
+        and selector.kv_cache_dtype in (None, "auto", "float16", "bfloat16")
+        and not any(
+            getattr(selector, flag, False)
+            for flag in ("use_dcp", "use_mm_prefix", "use_per_head_quant_scales", "use_batch_invariant", "use_rswa")
+        )
+    )
+
+
 def _validate_flash_attn_backend(backend_key, selector) -> bool:
     """Select CANN FlashAttn for eligible A5 target/draft pairs."""
     # backend_key is (use_mla, use_sparse, use_compress).
@@ -2246,17 +2258,7 @@ def _validate_flash_attn_backend(backend_key, selector) -> bool:
 
     return (
         selector.head_size in AscendFlashAttentionBackend.get_supported_head_sizes()
-        # CANN FlashAttn requires FP16/BF16 Q and unquantized KV.
-        and selector.dtype in (torch.float16, torch.bfloat16)
-        and selector.kv_cache_dtype in (None, "auto", "float16", "bfloat16")
-        # These features require additional metadata or batch-invariance guarantees.
-        and not (
-            selector.use_dcp
-            or selector.use_mm_prefix
-            or selector.use_rswa
-            or selector.use_batch_invariant
-            or selector.use_per_head_quant_scales
-        )
+        and _supports_device_length_flash_attn(selector)
     )
 
 
@@ -2275,17 +2277,9 @@ def _validate_minimax_dspark_flash_attn(config, selector) -> bool:
         and parallel.decode_context_parallel_size == 1
         and not getattr(spec, "enable_adaptive_verification", False)
         and selector.attn_type == AttentionType.DECODER
-        and selector.dtype in (torch.float16, torch.bfloat16)
-        and selector.kv_cache_dtype in (None, "auto", "float16", "bfloat16")
-        and not (
-            getattr(selector, "use_pcp", False)
-            or selector.use_dcp
-            or selector.use_mm_prefix
-            or selector.use_per_head_quant_scales
-            or selector.use_batch_invariant
-            or getattr(selector, "use_rswa", False)
-            or getattr(selector, "use_adaptive_verification", False)
-        )
+        and _supports_device_length_flash_attn(selector)
+        and not getattr(selector, "use_pcp", False)
+        and not getattr(selector, "use_adaptive_verification", False)
     )
 
 
@@ -2295,20 +2289,9 @@ def _validate_fa3_common_constraints(config, selector) -> bool:
 
     return (
         selector.attn_type == AttentionType.DECODER
-        and selector.dtype in (torch.float16, torch.bfloat16)
-        and selector.kv_cache_dtype in (None, "auto", "float16", "bfloat16")
-        and not any(
-            getattr(selector, flag, False)
-            for flag in (
-                "has_sink",
-                "use_dcp",
-                "use_mm_prefix",
-                "use_per_head_quant_scales",
-                "use_batch_invariant",
-                "use_adaptive_verification",
-                "use_rswa",
-            )
-        )
+        and _supports_device_length_flash_attn(selector)
+        and not getattr(selector, "has_sink", False)
+        and not getattr(selector, "use_adaptive_verification", False)
         and not getattr(config.speculative_config, "enable_adaptive_verification", False)
         and util.find_spec("flash_attn_npu_3") is not None
     )

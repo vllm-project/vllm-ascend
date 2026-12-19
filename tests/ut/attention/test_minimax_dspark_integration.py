@@ -17,7 +17,12 @@ import torch
 def selector_runtime(monkeypatch):
     source = Path(__file__).resolve().parents[3] / "vllm_ascend/platform.py"
     tree = ast.parse(source.read_text())
-    names = {"_is_supported_flash_attn_draft", "_validate_flash_attn_backend", "_validate_minimax_dspark_flash_attn"}
+    names = {
+        "_supports_device_length_flash_attn",
+        "_is_supported_flash_attn_draft",
+        "_validate_flash_attn_backend",
+        "_validate_minimax_dspark_flash_attn",
+    }
     nodes: list[ast.stmt] = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
     nodes.extend(
         node
@@ -98,4 +103,21 @@ def test_flash_draft_selection_preserves_physical_pcp_when_selector_clears_use_p
     r.selector.use_pcp = False
     assert r.select((False, False, False), r.selector)
     r.selector.use_pcp = True
+    assert not r.select((False, False, False), r.selector)
+
+
+@pytest.mark.parametrize("method", ["eagle3", "mtp"])
+def test_eagle_head_keeps_target_and_layer_guards(selector_runtime, method):
+    r = selector_runtime
+    r.backends.model_tag = "eagle_head"
+    r.config.speculative_config.method = method
+    r.config.speculative_config.draft_model_config.architectures = [
+        "Eagle3Qwen3ForCausalLM" if method == "eagle3" else "Qwen3NextMTP"
+    ]
+    r.config.model_config.hf_config.architectures = ["Qwen3ForCausalLM"]
+    assert r.select((False, False, False), r.selector)
+    r.selector.use_dcp = True
+    assert not r.select((False, False, False), r.selector)
+    r.selector.use_dcp = False
+    r.config.model_config.hf_config.architectures = ["OtherForCausalLM"]
     assert not r.select((False, False, False), r.selector)

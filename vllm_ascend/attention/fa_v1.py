@@ -171,6 +171,9 @@ class AscendFlashAttentionMetadataBuilder(AscendAttentionMetadataBuilder):
 
 
 class AscendFlashAttentionBackend(AscendAttentionBackend):
+    # Draft Q boundaries and KV lengths are read from device tensors.
+    uses_device_seq_lens = True
+
     @classmethod
     def supports_pcp(cls) -> bool:
         return True

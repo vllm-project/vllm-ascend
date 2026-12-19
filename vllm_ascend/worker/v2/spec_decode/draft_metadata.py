@@ -11,6 +11,11 @@ import torch
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 
 
+def uses_device_seq_lens(backend: Any) -> bool:
+    """Only opt in backends that consume both draft Q and KV lengths on device."""
+    return getattr(backend, "uses_device_seq_lens", False) is True
+
+
 def active_draft_request_count(speculator: Any) -> int:
     """Return the request count prepared for the draft replay in flight.
 
@@ -75,13 +80,16 @@ def prepare_draft_fia_lengths(
 
 def update_draft_attn_metadata(speculator: Any, attn_metadata: dict[str, Any], num_reqs_padded: int) -> dict[str, Any]:
     """Match padded Q lengths and align KV rows only for the FIA backend."""
-    query_lens_list = [(i + 1) * speculator.num_query_per_req for i in range(num_reqs_padded)]
+    query_lens_list = None
     for layer_name, metadata in attn_metadata.items():
         if metadata is None:
             continue
-        if getattr(metadata, "external_flashmla", None) is not None:
+        backend = speculator.attn_backends.get(layer_name)
+        if uses_device_seq_lens(backend) or getattr(metadata, "external_flashmla", None) is not None:
             continue
-        if speculator.attn_backends.get(layer_name) is AscendAttentionBackend:
+        if query_lens_list is None:
+            query_lens_list = [(i + 1) * speculator.num_query_per_req for i in range(num_reqs_padded)]
+        if backend is AscendAttentionBackend:
             # FIA keeps its query and KV rows on the outer metadata. Uniform Q
             # covers the padded tail, so discard the builder's extra KV row.
             metadata.seq_lens_list = metadata.seq_lens_list[:num_reqs_padded]

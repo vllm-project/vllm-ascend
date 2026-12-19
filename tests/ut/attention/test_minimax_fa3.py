@@ -156,6 +156,7 @@ def selection(monkeypatch, profiles):
             "_uses_minimax_fa3",
             "_uses_step5_fa3",
             "_uses_qwen_fa3",
+            "_supports_device_length_flash_attn",
             "_is_supported_flash_attn_draft",
         },
         namespace,
