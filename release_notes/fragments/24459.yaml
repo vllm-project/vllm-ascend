@@ -1,0 +1,5 @@
+pr: 24459
+entries:
+  - category: bugfix
+    text: Fixed batches with identical inputs intermittently producing different W4A8 MoE results on Ascend A3.
+    hardware: [A3]
