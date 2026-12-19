@@ -1020,7 +1020,7 @@ class BaseDeviceAdaptor:
         v: torch.Tensor,
         g: torch.Tensor,
         beta: torch.Tensor,
-        initial_state: torch.Tensor,
+        initial_state: torch.Tensor | None,
         scale: float,
         prebuilt_meta,
         fused_fwd,
@@ -1039,13 +1039,16 @@ class BaseDeviceAdaptor:
         # fused_gdn_gating already emits sigmoid(beta), so beta is forwarded
         # as-is and the kernel must not apply the sigmoid a second time.
         beta = beta.to(v.dtype).contiguous()
-        initial_state = initial_state.contiguous()
+        if initial_state is not None:
+            initial_state = initial_state.contiguous()
 
         cu_seqlens = prebuilt_meta.cu_seqlens_host
         chunk_indices = prebuilt_meta.chunk_indices_chunk64_host
         keep_meta = prebuilt_meta.keep_meta
         initial_state_kern = initial_state
         if keep_meta is not None:
+            if initial_state is None:
+                raise ValueError("Zero-state FLA prefill requires compacted metadata")
             cu_seqlens = prebuilt_meta.cu_seqlens_kern
             initial_state_kern = initial_state[keep_meta]
 

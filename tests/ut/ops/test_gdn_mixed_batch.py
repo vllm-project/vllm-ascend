@@ -151,6 +151,81 @@ def test_chunk32_raw_beta_routing(batch_kind, backend):
     torch.testing.assert_close(output[total], torch.full((1, 2), -99, dtype=dtype))
 
 
+@pytest.mark.parametrize("requires_export", [False, True], ids=["no-export", "export"])
+def test_a3_partial_hit_prefill_respects_checkpoint_export(requires_export):
+    layer = _make_layer()
+    layer._ascend_internal_checkpoint_enabled = True
+    layer._exports_checkpoints = True
+    layer.kv_cache[1][1].fill_(2.0)
+
+    metadata = _make_mixed_metadata()
+    metadata.num_decodes = metadata.num_decode_tokens = 0
+    metadata.num_actual_tokens = 2
+    metadata.non_spec_query_start_loc = metadata.prefill_query_start_loc
+    metadata.non_spec_state_indices_tensor = metadata.prefill_state_indices
+    conv = metadata.non_spec_prefill_metadata.causal_conv1d
+    conv.query_start_loc = metadata.prefill_query_start_loc
+    conv.cache_indices = metadata.prefill_state_indices.to(torch.int32)
+    conv.initial_state_mode = torch.tensor([1], dtype=torch.int32)
+    metadata.non_spec_prefill_metadata.chunk.keep_meta = None
+    metadata.checkpoint = Mock(name="checkpoint_metadata") if requires_export else None
+
+    packed = torch.arange(12, dtype=torch.bfloat16).reshape(2, 6)
+    output = torch.empty((2, 1, 2), dtype=torch.bfloat16)
+    gates = torch.zeros((1, 2, 1), dtype=torch.bfloat16)
+    query, key, value = layer.rearrange_mixed_qkv(packed)
+    # Keep the input data on CPU and emulate only the query's dispatch metadata.
+    npu_query = SimpleNamespace(dtype=query.dtype, device=SimpleNamespace(type="npu"))
+    layer.rearrange_mixed_qkv.return_value = (npu_query, key, value)
+    layer.rearrange_mixed_qkv.side_effect = None
+    initial_state = layer.kv_cache[1][1:2].clone()
+    kernel = Mock(name="a3_fla_kernel")
+    context = ForwardContext(
+        no_compile_layers={layer.prefix: layer},
+        attn_metadata={layer.prefix: metadata},
+        slot_mapping={},
+    )
+
+    with (
+        override_forward_context(context),
+        patch("vllm_ascend.attention.gdn.get_pcp_group", return_value=SimpleNamespace(world_size=1)),
+        patch(
+            "vllm_ascend.attention.gdn.get_current_hardware_profile",
+            return_value=get_hardware_profile(AscendDeviceType.A3),
+        ),
+        patch("vllm_ascend.attention.gdn._get_fla_gdn_prefill_op", return_value=kernel),
+        patch("vllm_ascend.attention.gdn.ensure_gdn_checkpoint_workspace"),
+        patch("vllm_ascend.attention.gdn.DeviceOperator.fused_gdn_gating", return_value=(gates, gates)),
+        patch("vllm_ascend.attention.gdn.DeviceOperator.fla_gdn_prefill", return_value=(value, initial_state)) as fla,
+        patch(
+            "vllm_ascend.attention.gdn.run_gdn_checkpoint_prefill",
+            return_value=(value, initial_state),
+        ) as checkpoint_prefill,
+        patch("vllm_ascend.attention.gdn.causal_conv1d_fn", side_effect=lambda tensor, *args, **kwargs: tensor),
+        patch("vllm_ascend.attention.gdn.gather_ssm_states", return_value=initial_state) as gather,
+        patch("vllm_ascend.attention.gdn.scatter_ssm_states_"),
+        patch("vllm_ascend.attention.gdn.wait_for_kv_layer_from_connector"),
+        patch("vllm_ascend.attention.gdn.record_attention_compute_start", create=True),
+        patch("vllm_ascend.attention.gdn.maybe_save_kv_layer_to_connector"),
+    ):
+        AscendGatedDeltaNetAttention._forward_core(layer, packed, gates.squeeze(0), gates.squeeze(0), output)
+
+    gather.assert_called_once_with(
+        layer.kv_cache[1], metadata.prefill_state_indices, metadata.prefill_has_initial_state
+    )
+    if requires_export:
+        fla.assert_not_called()
+        checkpoint_prefill.assert_called_once()
+        assert checkpoint_prefill.call_args.args[1].checkpoint is metadata.checkpoint
+        assert checkpoint_prefill.call_args.args[-1] is initial_state
+    else:
+        checkpoint_prefill.assert_not_called()
+        fla.assert_called_once()
+        assert fla.call_args.kwargs["fused_fwd"] is kernel
+        assert fla.call_args.kwargs["initial_state"] is initial_state
+    torch.testing.assert_close(output, value.squeeze(0))
+
+
 def _make_mixed_metadata() -> GDNAttentionMetadata:
     """One decode token followed by a two-token prefill."""
     metadata = GDNAttentionMetadata(
