@@ -66,6 +66,10 @@ class LayerwisePoolConnector(KVConnectorBase_V1, SupportsHMA):
                 local_tp=vllm_config.parallel_config.tensor_parallel_size,
                 store_tp=vllm_config.kv_transfer_config.kv_connector_extra_config["store_tp_size"],
                 handoff_schema=groups["handoff_schema"],
+                page_sizes=[
+                    size if gid in self.prefix_groups else 0
+                    for gid, size in enumerate(pool_scheduler.grouped_block_size)
+                ],
                 require_schema=parallel.decode_context_parallel_size > 1 or extra.get("prefill_dcp_size", 1) != 1,
                 transfer_mtp=transfers_mtp_cache(vllm_config),
                 mtp_tokens=getattr(vllm_config.speculative_config, "num_speculative_tokens", 0),

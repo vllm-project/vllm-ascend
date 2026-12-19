@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import json
 import time
 from threading import Event, get_ident
 from types import SimpleNamespace
@@ -509,6 +510,55 @@ def test_scheduler_cpd_contract_and_last_token_recompute():
     assert not req.kv_transfer_params["do_remote_prefill"]
     decoder.pool.update_state_after_alloc.assert_called_once()
     assert decoder.pool.update_state_after_alloc.call_args.args[-1] == 0
+
+
+@pytest.mark.parametrize("mtp", [False, True])
+def test_scheduler_handoff_carries_only_producer_page_hashes(mtp):
+    pool = MagicMock(hash_block_size=2, shared_mtp_lookahead=1)
+    pool.build_connector_meta.return_value = step()
+    producer = PoolPDScheduler(pool, handoff_schema="producer", page_sizes=[6, 4, 0], transfer_mtp=mtp)
+    req = request(list(range(13)), block_hashes=[bytes([i]) for i in range(6)])
+    producer.requests["r"] = req
+    output = SimpleNamespace(
+        finished_req_ids=set(),
+        preempted_req_ids=set(),
+        num_scheduled_tokens={"r": 13},
+        kv_connector_block_state=SimpleNamespace(get_block_ids=lambda rid: [[1, 2], [3, 4, 5], [6]]),
+    )
+    producer.build_connector_meta(output)
+    req.block_hashes.append(b"generated")
+    _, params = producer.request_finished(req, [])
+    wire = json.loads(json.dumps(params))
+    assert wire["pool_pd_manifest"]["hashes"] == ["01", "02", "03", "05"]
+    decoder = PoolPDScheduler(
+        MagicMock(can_put=False, hash_block_size=4, shared_mtp_lookahead=1),
+        handoff_schema="decoder",
+        page_sizes=[8, 8, 0],
+        transfer_mtp=mtp,
+    )
+    req.kv_transfer_params = wire
+    req.block_hashes = [b"local"] * 3
+    assert decoder.get_num_new_matched_tokens(req, 0) == (12, True)
+    decoder.update_state_after_alloc(
+        req,
+        SimpleNamespace(
+            get_block_ids=lambda: [[2, 1], [3, 4], [5]], get_unhashed_block_ids_all_groups=lambda: [[2, 1], [3, 4], [5]]
+        ),
+        12,
+    )
+    receive = decoder.receives["r"]
+    assert receive.load_error is None and receive.producer_pages == [6, 4, 0]
+    assert receive.block_hashes == [b"", b"\x01", b"\x02", b"\x03", b"", b"\x05"]
+    assert receive.draft_key_suffixes == ([2, 4, 6, 8, 10, 12] if mtp else [])
+    assert req.block_hashes == [b"local"] * 3
+    changes: list[dict[str, object]] = [{"prompt": "wrong"}, {"pages": [7, 4, 0]}, {"hashes": []}]
+    for change in changes:
+        req.kv_transfer_params = params | {"pool_pd_manifest": params["pool_pd_manifest"] | change}
+        assert decoder._request(req, []).load_error
+    output.preempted_req_ids = {"r"}
+    output.num_scheduled_tokens = {}
+    producer.build_connector_meta(output)
+    assert not producer.manifests
 
 
 def test_scheduler_rejects_unpublished_or_different_handoff():

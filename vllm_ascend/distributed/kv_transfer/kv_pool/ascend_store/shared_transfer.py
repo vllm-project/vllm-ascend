@@ -580,12 +580,18 @@ class SharedPoolTransfer:
         yield from self.request_states.items()
         yield from self.draft_request_states.items()
 
-    def describe_groups(self, store_tp=None):
+    def pd_layouts(self, store_tp, pages, hash_size):
+        for gid, layout, draft in self.prefix_layouts(store_tp):
+            if pages is not None:
+                layout = layout.producer_view(pages[gid], hash_size)
+            yield gid, layout, draft
+
+    def describe_groups(self, store_tp=None, *, pages=None, hash_size=None):
         if not self._registered:
             raise RuntimeError("Shared pool caches have not been registered")
         prefix_groups = set(self.layouts) | set(self.draft_layouts)
         state_groups = set(self.request_states) | set(self.draft_request_states)
-        families = [(draft, gid, layout.family) for gid, layout, draft in self.prefix_layouts(store_tp)]
+        families = [(draft, gid, layout.family) for gid, layout, draft in self.pd_layouts(store_tp, pages, hash_size)]
         for draft, states in ((False, self.request_states), (True, self.draft_request_states)):
             families.extend((draft, gid, layout.metadata.cache_family) for gid, layout in states.items())
         return {

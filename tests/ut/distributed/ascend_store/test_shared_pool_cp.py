@@ -3,6 +3,7 @@
 """Exercise the shared object protocol across simulated PCP and DCP workers."""
 
 from collections import Counter
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -21,7 +22,7 @@ from .test_shared_io import MemoryBackend
 from .test_shared_layout import copy_modes, state
 
 
-def bind(backend, tp, pcp, dcp, rank, spec, caches, *, interleave=4, peer=None, role="kv_producer"):
+def bind(backend, tp, pcp, dcp, rank, spec, caches, *, interleave=4, peer=None, role="kv_producer", hash_size=None):
     # In a full DCP group rank order is sorted by global rank. A
     # PCP-only DCP group spans the PCP coordinates of a single TP rank.
     pcp_rank, tp_rank = divmod(rank, tp)
@@ -47,7 +48,7 @@ def bind(backend, tp, pcp, dcp, rank, spec, caches, *, interleave=4, peer=None, 
         dcp_rank=dcp_rank,
         m_store=backend,
         cache_transfer_granularity=spec.block_size * dcp,
-        hash_block_size=spec.block_size * dcp,
+        hash_block_size=hash_size or spec.block_size * dcp,
         kv_cache_config=SimpleNamespace(
             num_blocks=3, kv_cache_groups=[SimpleNamespace(layer_names=list(caches), kv_cache_spec=spec)]
         ),
@@ -140,6 +141,8 @@ def test_dcp_interleave_is_part_of_schema_and_tail_mapping():
         for rank in range(4):
             producer, _ = mla_worker(MemoryBackend(), 2, 2, 4, rank, True, interleave=interleave)
             layout = producer.transfer.layouts[0]
+            with pytest.raises(ValueError, match="equal logical page sizes"):
+                layout.producer_view(8, 4)
             schemas.add(producer.transfer.describe_groups()["handoff_schema"])
             for end in range(1, 16):
                 rows = sum(t // interleave % 4 == rank for t in range(end))
@@ -220,6 +223,114 @@ def test_cross_dcp_restores_prefill_pages_and_tail(prefill, decode):
     assert pins == releases and len(pins) == 6
     assert len(schemas) == 1
     assert backend.readable == set(pins)
+
+
+@pytest.mark.parametrize(
+    "p_page,d_page,length,local",
+    [
+        (8, 6, 12, 0),
+        (8, 6, 12, 6),
+        (6, 8, 12, 8),
+        (6, 8, 11, 0),
+        (8, 6, 7, 0),
+        (8, 6, 8, 0),
+        (6, 6, 11, 0),
+    ],
+)
+@pytest.mark.parametrize("lookahead", [0, 1])
+@pytest.mark.parametrize("ratio", [1, 2])
+def test_pd_producer_pages_restore_into_private_kernel_blocks(p_page, d_page, length, local, lookahead, ratio):
+    backend = MemoryBackend()
+    name = "model.layers.0.attn"
+
+    def endpoint(page, source):
+        spec = MLAAttentionSpec(
+            block_size=page, num_kv_heads=1, head_size=3, dtype=torch.float32, tokens_per_state=ratio
+        )
+        # Each scheduler page consists of several two-token kernel blocks.
+        values = tuple(torch.full((3, page // ratio, 1, width), -1.0) for width in (2, 1))
+        if source:
+            for i, value in enumerate(values):
+                value.copy_(torch.arange(value.numel()).view_as(value) + 100 * i)
+        caches = {name: tuple(value.view(-1, 2 // ratio, 1, value.shape[-1]) for value in values)}
+        return bind(
+            backend,
+            1,
+            2 if source else 1,
+            1,
+            0,
+            spec,
+            caches,
+            role="kv_producer" if source else "kv_consumer",
+            hash_size=2 if source else page,
+        ), values
+
+    producer, source = endpoint(p_page, True)
+    decoder, dest = endpoint(d_page, False)
+    reusable = length - lookahead
+    hashes = [bytes([i]) for i in range(reusable // 2)]
+    tail = PoolPDRequest("r", length, "prompt", [[1, 2]], hashes, store_tp=2)
+    full = ReqMeta("r", block_ids_by_group=[[1, 2]], block_hashes=hashes, can_save=True, save_end_token=reusable)
+    plans = producer.transfer._plans(full, writing=True) + producer._plans(tail, tail_only=True, writing=True)
+    copy_modes(producer.transfer.io, plans, True, False)
+    assert producer.transfer.lookup(reusable, hashes) == reusable // p_page * p_page
+    assert any("pd_full_" in key for key in backend.readable) == bool(lookahead and length % p_page == 0)
+    blocks = [2, 1] if length - 1 > d_page else [2]
+    receive = replace(
+        tail,
+        block_ids=[blocks],
+        local_tokens=local,
+        unhashed_block_ids=[blocks[local // d_page :]],
+        producer_pages=[p_page],
+        producer_hash_size=2,
+        handoff_schema=producer.transfer.describe_groups()["handoff_schema"],
+    )
+    before = decoder.transfer.describe_groups()
+    with pytest.raises(ValueError, match="schema"):
+        decoder._restore(replace(receive, handoff_schema="wrong"))
+    assert all(torch.all(value == -1) for value in dest)
+    decoder._restore(receive)
+    assert before == decoder.transfer.describe_groups()
+    assert not backend.leases
+    assert set(decoder._plans(receive, tail_only=False, writing=False, keys_only=True)) == backend.readable
+    for original, actual in zip(source, dest, strict=True):
+        expected = torch.full_like(actual, -1)
+        for row in range(local // ratio, min(length, len(blocks) * d_page) // ratio):
+            token = row * ratio
+            expected[blocks[token // d_page], token % d_page // ratio] = original[
+                1 + token // p_page, token % p_page // ratio
+            ]
+        torch.testing.assert_close(actual, expected)
+    producer.transfer.close()
+    decoder.transfer.close()
+
+
+def test_pcp_state_handoff_uses_decode_checkpoint_index(monkeypatch):
+    monkeypatch.setenv("VLLM_SSM_CONV_STATE_LAYOUT", "SD")
+    get_conv_state_layout.cache_clear()
+    backend = MemoryBackend()
+    try:
+        for rank in range(4):
+            layout, tensors, _ = state(4, rank % 2 * 2 + rank // 2, True, "SD")
+            name, spec = next(iter(layout.specs.items()))
+            producer = bind(backend, 2, 2, 1, rank, replace(spec, block_size=8), {name: tensors})
+            tail = PoolPDRequest("r", 8, "prompt", [[1]], [], cache_tokens=7, store_tp=4)
+            schema = producer.transfer.describe_groups()["handoff_schema"]
+            copy_modes(producer.transfer.io, producer._plans(tail, tail_only=True, writing=True), True, False)
+            producer.transfer.close()
+        for rank in range(2):
+            layout, tensors, _ = state(2, rank, False, "SD")
+            name, spec = next(iter(layout.specs.items()))
+            decoder = bind(backend, 2, 1, 1, rank, spec, {name: tensors}, role="kv_consumer")
+            decoder._restore(
+                replace(tail, block_ids=[[0, 2]], producer_pages=[8], producer_hash_size=8, handoff_schema=schema)
+            )
+            _, expected, _ = state(2, rank, True, "SD")
+            for actual, target in zip(tensors, expected, strict=True):
+                torch.testing.assert_close(actual[2], target[1])
+            decoder.transfer.close()
+    finally:
+        get_conv_state_layout.cache_clear()
 
 
 def test_pcp_state_heads_restore_on_decode(monkeypatch):

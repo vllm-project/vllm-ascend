@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Mapping, Sequence
+from copy import copy
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
@@ -376,7 +377,12 @@ class SharedPoolLayout:
         self._initialize_layout(layout_specs)
 
     def _initialize_layout(self, layout_specs):
-        args = (layout_specs, self.local_tp, self.store_tp)
+        self._layout_specs = layout_specs
+        self._set_schema()
+        self.layout = self._make_layout(layout_specs)
+
+    def _set_schema(self):
+        args = (self._layout_specs, self.local_tp, self.store_tp)
         fingerprint = (
             self.layout_cls.schema_fingerprint(*args)
             if self.state
@@ -417,7 +423,28 @@ class SharedPoolLayout:
             )
         self.schema = hashlib.sha256(repr(schema).encode()).hexdigest()
         self.family = f"shared_v1_{'state' if self.state else 'hnd_kv'}_{self.schema}"
-        self.layout = self._make_layout(layout_specs)
+
+    def producer_view(self, page, hash_size):
+        """Project the registered D components onto P's object namespace.
+
+        Only the wire geometry changes. Keep D's block_size, tensor views,
+        head ownership and ordinary prefix lookup templates untouched.
+        """
+        if page == self.chunk_size and hash_size == self.hash_block_size:
+            return self
+        if page <= 0 or hash_size <= 0 or page % hash_size:
+            raise ValueError("Invalid producer page or hash size")
+        if page != self.chunk_size:
+            if self.store_dcp_size != 1:
+                raise ValueError("Shared DCP requires equal logical page sizes")
+            if not self.state and any(page % spec.tokens_per_state for spec in self.specs.values()):
+                raise ValueError("Producer page splits a compressed row")
+        projected = copy(self)
+        projected.chunk_size = page
+        projected.local_chunk_size = page // self.store_dcp_size
+        projected.hash_block_size = hash_size
+        projected._set_schema()
+        return projected
 
     def _make_layout(self, specs):
         # Mooncake computes addresses for this group. SharedPoolLayout.key
@@ -565,6 +592,32 @@ class SharedPoolLayout:
     def partial_keys(self, digest: str, valid_tokens: int) -> tuple[str, ...]:
         return tuple(key for key, *_ in self._tail_parts(digest, valid_tokens))
 
+    def restore_pages(self, start, length, digest, blocks, unhashed, local_tokens, receive_end):
+        """Scatter a contiguous producer object into private D pages in wire order."""
+        if self.state or self.store_dcp_size != 1:
+            raise ValueError("Only unstriped attention pages support PD scatter")
+        # A shared local prefix and the recomputed last token may both cut
+        # through a producer object. Preserve their byte offsets but never
+        # target a shared block or require an unallocated last-token page.
+        spans = []
+        end = start + length
+        for index in range(start // self.block_size, (end - 1) // self.block_size + 1):
+            base = index * self.block_size
+            block = None
+            if base < receive_end:
+                if index >= len(blocks) or not 0 < blocks[index] < self.num_blocks:
+                    raise ValueError("PD scatter has no allocated attention block")
+                private = blocks[index] in unhashed if unhashed is not None else base + self.block_size > local_tokens
+                if private:
+                    block = blocks[index]
+            spans.append((block, max(start - base, 0), min(end - base, self.block_size)))
+        if not any(block is not None for block, _, _ in spans):
+            return ()
+        keys = self.object_keys(digest) if length == self.chunk_size else self.partial_keys(digest, length)
+        return tuple(
+            plan for index, key in enumerate(keys) if (plan := self._component_object(key, index, spans)).segments
+        )
+
     def partial_objects(self, start: int, block_id: int, digest: str, valid_tokens: int) -> tuple[PoolObject, ...]:
         """PD-only compact tail, preserving the full object's component order.
 
@@ -579,23 +632,31 @@ class SharedPoolLayout:
         result = []
         for key, shard_index, part_offset, rows in self._tail_parts(digest, valid_tokens):
             first = start % self.block_size + part_offset
-            ranges, cursor = [], 0
-            for owner, parts in self.component_views.items():
-                for component, view in parts:
-                    heads = view.shape[2] // len(self.local_shards)
-                    for head in range(shard_index * heads, (shard_index + 1) * heads):
-                        # Only complete compressed rows are persistent here.
-                        # Residual tokens are restored from the PD tail state.
-                        ratio = component.tokens_per_state
+            result.append(self._component_object(key, shard_index, [(block_id, first, first + rows)]))
+        return tuple(result)
+
+    def _component_object(self, key, shard_index, spans):
+        ranges, cursor = [], 0
+        for owner, parts in self.component_views.items():
+            for component, view in parts:
+                heads = view.shape[2] // len(self.local_shards)
+                ratio = component.tokens_per_state
+                row_bytes = view.shape[4] * view.element_size()
+                for head in range(shard_index * heads, (shard_index + 1) * heads):
+                    for block_id, first, end in spans:
+                        # Residual tokens belong to the circular tail state.
                         token = int(first // ratio)
-                        stop = int((first + rows) // ratio)
+                        stop = int(end // ratio)
+                        if block_id is None:
+                            cursor += (stop - token) * row_bytes
+                            continue
                         while token < stop:
                             kernel, offset = divmod(token, view.shape[3])
                             count = min(stop - token, view.shape[3] - offset)
                             address = view[block_id, kernel, head, offset].data_ptr()
-                            size = count * view.shape[4] * view.element_size()
+                            size = count * row_bytes
                             ranges.append(PoolRange(owner, address, cursor, size))
                             cursor += size
                             token += count
-            result.append(PoolObject(key, cursor, block_id, tuple(ranges)))
-        return tuple(result)
+        # All ranges contain concrete addresses and have zero block stride.
+        return PoolObject(key, cursor, spans[0][0] or 0, tuple(ranges))
