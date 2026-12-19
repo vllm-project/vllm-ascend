@@ -1,0 +1,4 @@
+pr: 24867
+entries:
+  - category: feature
+    text: Added Amazon Ergo MXFP8 support on Ascend 950DT with native grouped matmul and sharded experts. Enable expert parallelism for multi-device serving.

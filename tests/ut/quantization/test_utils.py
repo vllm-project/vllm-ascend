@@ -4,6 +4,7 @@ import tempfile
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import torch
 from vllm.config import KVTransferConfig
 
 from tests.ut.base import TestBase
@@ -42,6 +43,25 @@ class TestDynamicMxQuantScaleAlg(TestBase):
 
         mock_profile.return_value = get_hardware_profile(AscendDeviceType.A3)
         self.assertEqual(get_dynamic_mx_quant_scale_alg(minimax_config), 0)
+
+    @patch(
+        "vllm_ascend.quantization.utils.get_current_hardware_profile",
+        return_value=get_hardware_profile(AscendDeviceType.A5),
+    )
+    @patch("vllm.model_executor.model_loader.utils.get_model_cls")
+    def test_caches_model_scale_algorithm(self, mock_get_model_cls, _mock_profile):
+        config = self._config("ErgoForCausalLM")
+        other_config = self._config("DeepseekV3ForCausalLM")
+        config.model_config.hf_config = config.model_config.hf_text_config
+        other_config.model_config.hf_config = other_config.model_config.hf_text_config
+        mock_get_model_cls.side_effect = [SimpleNamespace(dynamic_mx_quant_scale_alg=1), object]
+
+        self.assertEqual(get_dynamic_mx_quant_scale_alg(config), 1)
+        self.assertEqual(get_dynamic_mx_quant_scale_alg(config, dst_type=torch.float4_e2m1fn_x2), 2)
+        self.assertEqual(get_dynamic_mx_quant_scale_alg(config), 1)
+        self.assertEqual(get_dynamic_mx_quant_scale_alg(other_config), 0)
+        self.assertEqual(get_dynamic_mx_quant_scale_alg(other_config), 0)
+        self.assertEqual(mock_get_model_cls.call_count, 2)
 
     @patch(
         "vllm_ascend.quantization.utils.get_current_hardware_profile",

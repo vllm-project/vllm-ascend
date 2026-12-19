@@ -58,9 +58,8 @@ def get_dynamic_mx_quant_scale_alg(vllm_config=None, dst_type=None) -> int:
 
     ``scale_alg=0`` derives a shared exponent directly from the block's
     maximum absolute value. ``scale_alg=1`` (``CEIL``) rounds the E8M0 scale
-    exponent up to avoid quantization overflow for FP8 (required by MiniMax M3
-    checkpoints); when ``dst_type`` is packed MXFP4, ``CEIL`` maps to
-    ``FP4_CEIL=2``.
+    exponent up to keep activations in FP8 range. Models can declare their
+    preferred algorithm. For packed MXFP4, ``CEIL`` maps to ``FP4_CEIL=2``.
     """
     if not get_current_hardware_profile().supports(HardwareCapability.DYNAMIC_MX_QUANT_SCALE_ALG_ONE):
         return DynamicMXQuantScaleAlg.MAX_EXPONENT
@@ -89,6 +88,15 @@ def get_dynamic_mx_quant_scale_alg(vllm_config=None, dst_type=None) -> int:
             or model_type == "minimax_m3"
         ):
             scale_alg = DynamicMXQuantScaleAlg.CEIL
+        elif getattr(model_config, "hf_config", None) is not None:
+            scale_alg = vars(model_config).get("_ascend_dynamic_mx_quant_scale_alg")
+            if scale_alg is None:
+                from vllm.model_executor.model_loader.utils import get_model_cls
+
+                scale_alg = getattr(
+                    get_model_cls(model_config), "dynamic_mx_quant_scale_alg", DynamicMXQuantScaleAlg.MAX_EXPONENT
+                )
+                model_config._ascend_dynamic_mx_quant_scale_alg = scale_alg
         else:
             scale_alg = DynamicMXQuantScaleAlg.MAX_EXPONENT
 
