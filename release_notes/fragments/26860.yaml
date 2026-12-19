@@ -1,0 +1,7 @@
+pr: 26860
+entries:
+  - category: performance
+    text: >-
+      For long prompts with local prefix hits, non-layerwise AscendStore pooling
+      skips external key checks for complete pages already in HBM. This reduces
+      lookup traffic on hybrid models such as Kimi K3.1 without configuration changes.

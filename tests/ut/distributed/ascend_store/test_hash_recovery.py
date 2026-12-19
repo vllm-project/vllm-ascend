@@ -627,6 +627,62 @@ def test_paired_cp_expands_only_physical_owner_keys(pp_size, cp_size):
         ]
 
 
+@pytest.mark.parametrize("paired", [False, True])
+@pytest.mark.parametrize("hbm_tokens", [0, 16, 20])
+def test_partial_lookup_skips_only_complete_local_pages(paired, hbm_tokens):
+    worker = _paired_worker()
+    worker._paired_cp = paired
+    worker.hash_block_size = 4
+    worker.num_kv_cache_groups = 2
+    worker.cache_coordinator = coordinator.AscendStoreCoordinator(
+        groups(),
+        16,
+        4,
+        group_block_sizes=[16, 16],
+        group_cache_families=["default", "default"],
+        enable_partial_hash_hits=True,
+    )
+    hashes = [BlockHash(bytes([i + 1]) * 8) for i in range(7)]
+    worker.m_store = Mock()
+    worker.m_store.exists.side_effect = lambda keys: [1] * len(keys)
+
+    result = worker._lookup_with_coordinator(29, hashes, [0, 1], paired, hbm_hit_tokens=hbm_tokens)
+
+    assert result.hit_length == 28
+    assert result.tail_key_boundaries == ((0, 28), (1, 28))
+    # Even a local prefix ending at 20 must retain candidates in the second page.
+    expected = hashes[4:] if hbm_tokens else hashes
+    calls = worker.m_store.exists.call_args_list
+    assert {key.split("@")[-1] for call in calls for key in call.args[0]} == {
+        metadata.block_hash_to_str(h) for h in expected
+    }
+
+
+def test_partial_lookup_filters_each_group_at_its_own_page_boundary():
+    worker = _paired_worker()
+    worker.num_kv_cache_groups = 2
+    worker.hash_block_size = 4
+    worker.cache_coordinator = SimpleNamespace(
+        cacheable_group_ids=[0, 1],
+        enable_partial_hash_hits=True,
+        group_effective_block_sizes=[16, 8],
+        find_partial_hit_tokens=Mock(return_value=24),
+    )
+    hashes = [BlockHash(bytes([i + 1]) * 8) for i in range(7)]
+    worker.m_store = Mock()
+    worker.m_store.exists.side_effect = lambda keys: [0] * len(keys)
+
+    result = worker._lookup_with_coordinator(29, hashes, [0, 1], True, hbm_hit_tokens=24)
+
+    # No external key passed the probe. Core still sees the full local prefix.
+    assert result.hit_length == 24
+    assert worker.cache_coordinator.find_partial_hit_tokens.call_args.args[0] == hashes
+    assert [call.args[0] for call in worker.m_store.exists.call_args_list] == [
+        [worker._paired_prefixes(0)[0] + metadata.block_hash_to_str(h) for h in hashes[4:]],
+        [worker._paired_prefixes(1)[0] + metadata.block_hash_to_str(h) for h in hashes[6:]],
+    ]
+
+
 def test_paired_bulk_keys_isolate_resolved_partition_and_cp_layout(monkeypatch):
     config = SimpleNamespace(
         model_config=SimpleNamespace(get_total_num_hidden_layers=lambda: 16),
