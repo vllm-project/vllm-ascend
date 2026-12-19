@@ -36,6 +36,7 @@ namespace {
     constexpr int64_t MAX_WORLD_SIZE = 768;
     constexpr uint64_t INIT_TILINGKEY = 1000000;
     constexpr uint64_t TILINGKEY_TRANS_B = 1U;
+    constexpr uint64_t TILINGKEY_TILED_B = 2U;
     constexpr uint64_t TILINGKEY_WEIGHT_NZ = 10;
     constexpr uint32_t X_INDEX = 0;
     constexpr uint32_t WEIGHT_INDEX = 1;
@@ -94,19 +95,40 @@ static ge::graphStatus DispatchFFNCombineW4A8CheckShapeAndSetTiling(gert::Tiling
     auto wTensor = context->GetDynamicInputTensor(WEIGHT_INDEX, 0);
     auto wDataType = wTensor->GetDataType();
     uint32_t wTensorDims = wTensor->GetOriginShape().GetDimNum();
-    uint32_t N = wTensor->GetStorageShape().GetDim(wTensorDims - 1);
-    if(ge::DT_INT32 == wDataType)
-    {
-        N = N * 8;
-    }
-
-    uint32_t topK = expertIdxTensor->GetStorageShape().GetDim(1);
     uint32_t listLen = 0;
     while (true) {
         auto wTensorT = context->GetDynamicInputTensor(WEIGHT_INDEX, ++listLen);
         if (wTensorT == nullptr) {break;}
     }
 
+    const uint32_t baseDims = listLen == 1 ? 3 : 2;
+    info.tiledB = info.isTransposeB && wTensorDims == baseDims + 1;
+    OP_TILING_CHECK(wTensorDims < 2, OP_LOGE(context->GetNodeName(), "Invalid weight rank"),
+                    return ge::GRAPH_FAILED);
+    uint32_t N = wTensor->GetStorageShape().GetDim(wTensorDims - 1);
+    if (info.isTransposeB) {
+        // Both nZ layouts pack eight K values into each INT32 word.
+        OP_TILING_CHECK((!info.tiledB && wTensorDims != baseDims) || wDataType != ge::DT_INT32 || !info.isWeightNz ||
+                        wTensor->GetStorageShape().GetDim(wTensorDims - 1) * 8 != K,
+                        OP_LOGE(context->GetNodeName(), "Invalid prepacked W4A8 weight"),
+                        return ge::GRAPH_FAILED);
+        N = wTensor->GetStorageShape().GetDim(wTensorDims - 2);
+        if (info.tiledB) {
+            // One NZ matrix per 256-column panel. Both projections use the same layout.
+            auto w2 = context->GetDynamicInputTensor(WEIGHT2_INDEX, 0);
+            OP_TILING_CHECK(N != W4A8_PANEL_N || w2 == nullptr || w2->GetOriginShape().GetDimNum() != wTensorDims,
+                            OP_LOGE(context->GetNodeName(), "Expected paired W4A8 panels"), return ge::GRAPH_FAILED);
+            N *= wTensor->GetStorageShape().GetDim(wTensorDims - 3);
+            const auto &shape2 = w2->GetStorageShape();
+            OP_TILING_CHECK(N == 0 || N % (2 * W4A8_PANEL_N) != 0 || shape2.GetDim(wTensorDims - 2) != W4A8_PANEL_N ||
+                            shape2.GetDim(wTensorDims - 3) * W4A8_PANEL_N != K || shape2.GetDim(wTensorDims - 1) * 16 != N,
+                            OP_LOGE(context->GetNodeName(), "Invalid W4A8 panel shape"), return ge::GRAPH_FAILED);
+        }
+    } else if (wDataType == ge::DT_INT32) {
+        N *= 8;
+    }
+
+    uint32_t topK = expertIdxTensor->GetStorageShape().GetDim(1);
     uint32_t expertPerRank;
     if (listLen == 1) {
         expertPerRank = wTensor->GetStorageShape().GetDim(0);
@@ -212,7 +234,9 @@ static ge::graphStatus DispatchFFNCombineW4A8TilingFuncImpl(gert::TilingContext 
 
     // 3. set tilingKey
     uint64_t tilingKey = INIT_TILINGKEY;
-    tilingKey += info.isTransposeB ? TILINGKEY_TRANS_B : 0;
+    if (info.isTransposeB) {
+        tilingKey += info.tiledB ? TILINGKEY_TILED_B : TILINGKEY_TRANS_B;
+    }
     tilingKey += info.isWeightNz ? TILINGKEY_WEIGHT_NZ : 0;
     context->SetTilingKey(tilingKey);
 

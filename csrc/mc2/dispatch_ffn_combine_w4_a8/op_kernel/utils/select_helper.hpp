@@ -15,7 +15,7 @@ struct LayoutBInitializer {
 
 template <typename Layout, typename ElementType>
 struct LayoutBInitializer<Layout, ElementType,
-    std::enable_if_t<std::is_same_v<Layout, layout::zN>>
+    std::enable_if_t<std::is_same_v<Layout, layout::zN> || std::is_same_v<Layout, layout::nZ>>
 > {
     CATLASS_DEVICE
     static Layout create(uint32_t k, uint32_t n) {

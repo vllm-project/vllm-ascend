@@ -195,7 +195,8 @@ void dispatch_ffn_combine_meta(
     at::Tensor&,
     const c10::optional<at::Tensor> &x_active_mask,
     double swiglu_limit,
-    int64_t world_size
+    int64_t world_size,
+    bool prepacked_w4a8
 ) {}
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor> npu_sparse_flash_attention_meta(
