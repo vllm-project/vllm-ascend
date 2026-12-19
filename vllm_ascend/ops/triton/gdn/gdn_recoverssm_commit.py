@@ -6,12 +6,12 @@ import torch
 from vllm.triton_utils import tl, triton
 
 from vllm_ascend.device.device_config import is_950
+from vllm_ascend.ops.triton.gdn.gdn_recoverssm_window import supports_window
 from vllm_ascend.ops.triton.triton_utils import get_ub_size_bytes
 
 RECOVERSSM_COMMIT_HEAD_TILE = 2
-# Conservative UB budgets in BV x BK FP32 matrix equivalents. The GDN
-# align path commits final and boundary states in one kernel, so it uses the
-# larger boundary budget for the whole launch.
+# Conservative UB budgets in BV x BK FP32 matrix equivalents per head.
+# Only launches that can write a boundary need the second accumulator.
 RECOVERSSM_COMMIT_UB_MATRICES = 2
 RECOVERSSM_BOUNDARY_COMMIT_UB_MATRICES = 6
 # Reserve tile rows for FP32 vectors and other temporary workspace.
@@ -117,6 +117,7 @@ def _commit_gdn_state_kernel(
     ALIGN_MODE: tl.constexpr,
     SPEC_QUERY_LEN: tl.constexpr,
     UNROLL_COMMIT: tl.constexpr,
+    SPLIT_COMMIT: tl.constexpr = False,
 ):
     # Explicit one-dimensional indexing gives the same request-major order
     # across Ascend Triton backends with different 3-D grid flattening orders.
@@ -144,6 +145,14 @@ def _commit_gdn_state_kernel(
     # The final write already covers an identical prefix at the same page.
     boundary_and_final_are_same = (boundary_state_idx == final_state_idx) & (boundary_recovery_len == commit_len)
     need_boundary = (boundary_state_idx > null_block_id) & ~boundary_and_final_are_same
+    # Exactly one launch owns both writes for a request, including in-place updates.
+    if SPLIT_COMMIT:
+        if ALIGN_MODE:
+            if ~need_boundary:
+                return
+        else:
+            if need_boundary:
+                return
 
     if final_state_idx <= null_block_id:
         return
@@ -275,6 +284,7 @@ def _commit_gdn_state_grouped_kernel(
     ALIGN_MODE: tl.constexpr,
     SPEC_QUERY_LEN: tl.constexpr,
     BH: tl.constexpr = 2,
+    SPLIT_COMMIT: tl.constexpr = False,
 ):
     # Commit two independent heads per program.
     tl.static_assert(K == 128)
@@ -300,12 +310,20 @@ def _commit_gdn_state_grouped_kernel(
     final_state_idx = tl.load(final_state_indices_ptr + pid_b).to(tl.int64)
     if final_state_idx <= null_block_id:
         return
-    if ALIGN_MODE:
+    if ALIGN_MODE or SPLIT_COMMIT:
         boundary_state_idx = tl.load(boundary_state_indices_ptr + pid_b).to(tl.int64)
         boundary_recovery_len = tl.load(boundary_recovery_lens_ptr + pid_b)
         # The final write already covers an identical prefix at the same page.
         boundary_and_final_are_same = (boundary_state_idx == final_state_idx) & (boundary_recovery_len == commit_len)
         need_boundary = (boundary_state_idx > null_block_id) & ~boundary_and_final_are_same
+    # Exactly one launch owns both writes for a request, including in-place updates.
+    if SPLIT_COMMIT:
+        if ALIGN_MODE:
+            if ~need_boundary:
+                return
+        else:
+            if need_boundary:
+                return
     state_base_addr = tl.load(state_base_addrs_ptr + pid_l)
     state_block_stride = tl.load(state_block_strides_ptr + pid_l)
     state_ptr = state_base_addr.to(tl.pointer_type(state_ref_ptr.dtype.element_ty))
@@ -425,21 +443,19 @@ def gdn_recoverssm_commit(
         commit_kernel = _commit_gdn_state_kernel
         options = {"UNROLL_COMMIT": is_a5}
 
-    # KDA launches ordinary and boundary commits separately. GDN keeps one
-    # launch, so every aligned program is compiled with the final/boundary
-    # accumulators and must use the boundary UB budget. The grouped kernel
-    # holds two heads' matrices in each program.
-    ub_matrices = RECOVERSSM_BOUNDARY_COMMIT_UB_MATRICES if align_mode else RECOVERSSM_COMMIT_UB_MATRICES
-    bytes_per_row = ub_matrices * block_k * matrix_element_size
-    if grouped:
-        bytes_per_row *= RECOVERSSM_COMMIT_HEAD_TILE
-    max_rows = max(1, get_ub_size_bytes() // bytes_per_row - RECOVERSSM_COMMIT_UB_HEADROOM_ROWS)
-    value_tile = min(value_tile, 1 << (max_rows.bit_length() - 1))
-    block_v = min(triton.next_power_of_2(dv), value_tile)
-    # Explicit flat indexing keeps request rows outermost on both 3.2/3.6
-    # backends, balancing mixed boundary requests without a new static flag.
-    grid = (triton.cdiv(dv, block_v) * num_layers * head_groups * batch,)
-    commit_kernel[grid](
+    # Grouped A5 programs hold two independent head tiles in the same UB.
+    ub_bytes = get_ub_size_bytes()
+    bytes_per_row = block_k * matrix_element_size * (RECOVERSSM_COMMIT_HEAD_TILE if grouped else 1)
+
+    def tile_size(matrices):
+        max_rows = max(1, ub_bytes // (matrices * bytes_per_row) - RECOVERSSM_COMMIT_UB_HEADROOM_ROWS)
+        return min(triton.next_power_of_2(dv), value_tile, 1 << (max_rows.bit_length() - 1))
+
+    ordinary_tile = tile_size(RECOVERSSM_COMMIT_UB_MATRICES)
+    block_v = tile_size(RECOVERSSM_BOUNDARY_COMMIT_UB_MATRICES) if align_mode else ordinary_tile
+    split = align_mode and dk == dv == 128 and ordinary_tile > block_v and supports_window(batch, hv, spec_query_len)
+    programs = num_layers * head_groups * batch
+    common = dict(
         state_ref_ptr=state,
         state_base_addrs_ptr=state_commit_cache_address_stride_table[0, 0],
         state_block_strides_ptr=state_commit_cache_address_stride_table[0, 1],
@@ -463,11 +479,16 @@ def gdn_recoverssm_commit(
         K=dk,
         V=dv,
         BK=block_k,
-        BV=block_v,
         NUM_HEADS=hv,
-        ALIGN_MODE=align_mode,
         SPEC_QUERY_LEN=spec_query_len,
         num_warps=4,
         enable_fp_fusion=False,
         **options,
+    )
+    if split:
+        commit_kernel[(triton.cdiv(dv, ordinary_tile) * programs,)](
+            BV=ordinary_tile, ALIGN_MODE=False, SPLIT_COMMIT=True, **common
+        )
+    commit_kernel[(triton.cdiv(dv, block_v) * programs,)](
+        BV=block_v, ALIGN_MODE=align_mode, SPLIT_COMMIT=split, **common
     )

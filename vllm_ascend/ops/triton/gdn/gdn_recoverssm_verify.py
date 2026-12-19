@@ -6,6 +6,7 @@ import torch
 from vllm.triton_utils import tl, triton
 
 from vllm_ascend.device.device_config import is_950
+from vllm_ascend.ops.triton.gdn.gdn_recoverssm_window import fits_workspace, supports_window, verify_window
 
 RECOVERSSM_VALUE_TILE = 64
 RECOVERSSM_VALUE_TILE_LARGE = 128
@@ -263,6 +264,33 @@ def gdn_recoverssm_verify(
     if out.shape != v.shape or out.stride()[2:] != (dv, 1):
         raise ValueError("GDN RecoverSSM output shape or layout is incompatible")
     if rows and tokens:
+        if (
+            dk == dv == 128
+            and supports_window(rows, hv, spec_query_len)
+            and fits_workspace(rows, tokens, hk, hv)
+            and use_qk_l2norm_in_kernel
+            and softplus_beta == 1.0
+            and softplus_threshold == 20.0
+            and q.dtype == k.dtype == v.dtype == out.dtype == torch.bfloat16
+            and checkpoint_state.stride()[2:] == (128, 1)
+            and replay_cache.stride(-1) == 1
+            and query_start_loc.stride(0) == A_log.stride(0) == dt_bias.stride(0) == 1
+        ):
+            return verify_window(
+                A_log,
+                a,
+                b,
+                dt_bias,
+                q,
+                k,
+                v,
+                checkpoint_state,
+                replay_cache,
+                query_start_loc,
+                state_indices,
+                scale,
+                out,
+            )
         block_v = min(triton.next_power_of_2(dv), RECOVERSSM_VALUE_TILE)
         # Larger A5 tiles reduce repeated K-side loads when the remaining grid
         # still has enough programs to keep the device occupied.

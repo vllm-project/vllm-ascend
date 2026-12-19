@@ -127,6 +127,7 @@ calls shared normalization, activation and attention-gate operators directly.
 | [fused_gdn_gating.py](fused_gdn_gating.py) | Model/attention primitive or shared utility |
 | [gdn/gdn_recoverssm_commit.py](gdn/gdn_recoverssm_commit.py) | GDN RecoverSSM commit. [Operator documentation](docs/gdn_recoverssm_commit.md) |
 | [gdn/gdn_recoverssm_verify.py](gdn/gdn_recoverssm_verify.py) | GDN RecoverSSM verify. [Operator documentation](docs/gdn_recoverssm_verify.md) |
+| [gdn/gdn_recoverssm_window.py](gdn/gdn_recoverssm_window.py) | GDN window projections and split checkpoint commits. [Operator documentation](docs/gdn_recoverssm_window.md) |
 | [glm5_next_cann_keypool.py](glm5_next_cann_keypool.py) | Model/attention primitive or shared utility |
 | [pad_rows.py](pad_rows.py) | [Row padding and cropping](docs/pad_rows.md) |
 | [kda/chunk_delta_h.py](kda/chunk_delta_h.py) | KDA computation |

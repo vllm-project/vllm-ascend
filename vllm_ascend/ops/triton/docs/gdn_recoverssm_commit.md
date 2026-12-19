@@ -49,9 +49,11 @@ matrix buffers without align and six with align, FP32 element size, key tile
 width, the grouped head factor, and two rows of headroom. This is a launch-sizing
 heuristic, not a measurement of actual compiler allocation or occupancy.
 
-Although the shared planner produces state-only and boundary length arrays, the
-current GDN launcher uses the full accepted-length array for a single state
-commit launch. It does not use KDA's two disjoint filtered state launches.
+The launcher uses the full accepted-length array. For eligible aligned
+[window commits](gdn_recoverssm_window.md), two disjoint launches filter
+requests on device. The ordinary launch can use a larger value tile.
+The boundary launch owns both writes for requests with a second destination
+or a distinct prefix. Other configurations retain a single launch.
 
 ## Parameters
 
