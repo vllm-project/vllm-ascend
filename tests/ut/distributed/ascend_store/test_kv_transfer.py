@@ -612,27 +612,42 @@ class TestGVALayerReceivingTaskOwnership(unittest.TestCase):
 
     def test_range_load_submits_complete_segments_and_tracks_failed_blocks(self):
         thread, _, _, _ = self._make_thread()
-        thread.m_store.batch_copy_get.return_value = [25, -1]
+        thread.final_layer_id = 20
+        get = thread.m_store.batch_copy_get
+        get.side_effect = [[25, 5, 8], [25, -1, 8], [-1, -1]]
         meta = LayerRangeReqMeta(
             req_ids=["r1"],
-            layer_id=0,
-            block_ids=[1, 2],
-            keys=["k0", "k1"],
-            all_buffers=[[100], [200]],
-            all_sizes=[[25], [5]],
-            all_offsets=[[1000], [2000]],
+            layer_id=2,
+            block_ids=[1, 2, 3],
+            keys=["k0", "k1", "k2"],
+            all_buffers=[[100], [200], [300]],
+            all_sizes=[[25], [5], [8]],
+            all_offsets=[[1000], [2000], [3000]],
         )
         shared = SharedBlockData(
-            block_ids_arr=np.asarray([1, 2]), block_gvas_arr=None, req_ids=["r1"], is_last_chunks=[False]
+            block_ids_arr=np.asarray(meta.block_ids), block_gvas_arr=None, req_ids=["r1"], is_last_chunks=[True]
         )
 
         thread._handle_range_request(meta, shared)
+        get.assert_called_once_with(meta.keys, meta.all_buffers, meta.all_sizes, meta.all_offsets)
+        self.assertIsNone(thread._active_load_indices)
 
-        thread.m_store.batch_copy_get.assert_called_once_with(
-            ["k0", "k1"], [[100], [200]], [[25], [5]], [[1000], [2000]]
-        )
+        meta.layer_id = 8
+        thread._handle_range_request(meta, shared)
         self.assertEqual(thread._invalid_block_ids, {2})
-        self.assertEqual(thread._active_load_indices, {0})
+        self.assertEqual(thread._active_load_indices, {0, 2})
+
+        meta.layer_id = 14
+        thread._handle_range_request(meta, shared)
+        get.assert_called_with(["k0", "k2"], [[100], [300]], [[25], [8]], [[1000], [3000]])
+        self.assertEqual(thread._invalid_block_ids, {1, 2, 3})
+        self.assertEqual(thread._active_load_indices, set())
+
+        meta.layer_id = 20
+        thread._handle_range_request(meta, shared)
+        self.assertEqual(get.call_count, 3)
+        self.assertEqual(thread.get_and_clear_finished_requests(), {"r1"})
+        self.assertIsNone(thread._active_load_indices)
 
     def test_handle_request_does_not_clear_worker_owned_tasks(self):
         thread, _, _, _ = self._make_thread()
