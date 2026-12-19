@@ -1,0 +1,4 @@
+pr: 27240
+entries:
+  - category: performance
+    text: GLM-5.3-Flash decode with DCP on Atlas A2 now builds pooled-indexer metadata faster, without configuration changes.
