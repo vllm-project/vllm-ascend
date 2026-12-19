@@ -326,7 +326,7 @@ def _classify_spec(layer_name: str, spec: KVCacheSpec, is_draft: bool) -> str | 
         return QSA_COMPRESSED
     # DFlash2 draft sliding-window layers own private KV storage; they are
     # not QSA main/raw/compressed owners.
-    if is_draft and isinstance(spec, SlidingWindowSpec):
+    if (is_draft or getattr(spec, "is_draft", False)) and isinstance(spec, SlidingWindowSpec):
         return HIDDEN
     if layer_name.endswith(".attn") and isinstance(spec, FullAttentionSpec):
         return QSA_MAIN
