@@ -535,6 +535,7 @@ sys.modules["vllm_ascend.distributed.utils"] = _distributed_utils
 if _MOCK_VLLM_DEPS:
     _ascend_parallel_state = _make_pkg("vllm_ascend.distributed.parallel_state")
     _ascend_parallel_state.get_global_rank = MagicMock(return_value=0)  # type: ignore[attr-defined]
+    _ascend_parallel_state.get_p_tp_group = MagicMock()  # type: ignore[attr-defined]
     sys.modules["vllm_ascend.distributed.parallel_state"] = _ascend_parallel_state
 
 _kv_transfer_real_path = os.path.join(_vllm_ascend_real_path, "distributed", "kv_transfer")

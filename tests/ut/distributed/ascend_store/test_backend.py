@@ -1119,12 +1119,12 @@ class TestMooncakeBackendMethods(unittest.TestCase):
 # =========================================================================
 # MooncakeBackend store QoS validation (ASCEND_GLOBAL_RESOURCE_CONFIG)
 # =========================================================================
+def _store_qos_env(qos) -> dict:
+    return {"ASCEND_GLOBAL_RESOURCE_CONFIG": json.dumps({"store": {"comm_resource_config.qos": qos}})}
+
+
 class TestMooncakeStoreQosValidation(unittest.TestCase):
     _ENV = "ASCEND_GLOBAL_RESOURCE_CONFIG"
-
-    @staticmethod
-    def _store_qos_env(qos) -> dict:
-        return {"ASCEND_GLOBAL_RESOURCE_CONFIG": json.dumps({"store": {"comm_resource_config": {"qos": qos}}})}
 
     def test_unset_env_passes(self):
         with patch.dict(os.environ, {}, clear=True):
@@ -1132,14 +1132,14 @@ class TestMooncakeStoreQosValidation(unittest.TestCase):
 
     def test_valid_qos_values_pass(self):
         for qos in (0, 1, 2, 3, 4):
-            with self.subTest(qos=qos), patch.dict(os.environ, self._store_qos_env(qos)):
+            with self.subTest(qos=qos), patch.dict(os.environ, _store_qos_env(qos)):
                 _validate_store_qos()
 
     def test_out_of_range_qos_rejected(self):
         for qos in (8, -1):
             with (
                 self.subTest(qos=qos),
-                patch.dict(os.environ, self._store_qos_env(qos)),
+                patch.dict(os.environ, _store_qos_env(qos)),
                 self.assertRaisesRegex(ValueError, r"\[0, 7\]"),
             ):
                 _validate_store_qos()
@@ -1148,7 +1148,7 @@ class TestMooncakeStoreQosValidation(unittest.TestCase):
         for qos in ("3", 2.5, True, None, [3]):
             with (
                 self.subTest(qos=qos),
-                patch.dict(os.environ, self._store_qos_env(qos)),
+                patch.dict(os.environ, _store_qos_env(qos)),
                 self.assertRaisesRegex(ValueError, "QoS must be an integer"),
             ):
                 _validate_store_qos()
@@ -1162,9 +1162,9 @@ class TestMooncakeStoreQosValidation(unittest.TestCase):
         # must not be validated here.
         configs: tuple[dict, ...] = (
             {},
-            {"comm_resource_config": {"qos": 7}},
+            {"comm_resource_config.qos": 8},
             {"store": {}},
-            {"store": {"comm_resource_config": {}}},
+            {"store": {"comm_resource_config.protocol_desc": "uboe:device"}},
             {"fabric_memory": {"max_capacity": 32}},
         )
         for config in configs:
@@ -1176,10 +1176,7 @@ class TestMooncakeStoreQosValidation(unittest.TestCase):
             json.dump({"metadata_server": "192.168.0.1:2379"}, f)
             path = f.name
         try:
-            env = {
-                "MOONCAKE_CONFIG_PATH": path,
-                "ASCEND_GLOBAL_RESOURCE_CONFIG": json.dumps({"store": {"comm_resource_config": {"qos": 8}}}),
-            }
+            env = {"MOONCAKE_CONFIG_PATH": path, **_store_qos_env(8)}
             with (
                 patch.dict(os.environ, env),
                 patch.object(MooncakeBackend, "_setup_store"),
@@ -1223,7 +1220,7 @@ class TestMooncakeStoreQosInjection(unittest.TestCase):
             _inject_store_qos(_qos_config(3))
             self.assertEqual(
                 json.loads(os.environ[self._ENV]),
-                {"store": {"comm_resource_config": {"qos": 3}}},
+                {"store": {"comm_resource_config.qos": 3}},
             )
 
     def test_inject_noop_without_qos(self):
@@ -1231,33 +1228,38 @@ class TestMooncakeStoreQosInjection(unittest.TestCase):
             _inject_store_qos(_qos_config(None))
             self.assertNotIn(self._ENV, os.environ)
 
+        existing = _store_qos_env(2)
+        with patch.dict(os.environ, existing):
+            _inject_store_qos({})
+            self.assertEqual(os.environ[self._ENV], existing[self._ENV])
+
     def test_inject_merges_into_existing_config(self):
-        existing = {
-            "comm_resource_config": {"protocol_desc": ["hccs:device"]},
-            "store": {"comm_resource_config": {"protocol_desc": ["roce:device"]}},
-            "fabric_memory": {"max_capacity": 32},
+        shared = {"comm_resource_config.protocol_desc": "uboe:device", "fabric_memory": {"max_capacity": 32}}
+        store = {"comm_resource_config.protocol_desc": ["roce:device"], "comm_resource_config.listen_port": 16667}
+        separate = {
+            "comm_resource_config.protocol_desc": ["hccs:device"],
+            "comm_resource_config.qos": 1,
+            "store": store,
         }
-        with patch.dict(os.environ, {self._ENV: json.dumps(existing)}):
-            _inject_store_qos(_qos_config(2))
-            merged = json.loads(os.environ[self._ENV])
-            self.assertEqual(merged["store"]["comm_resource_config"]["qos"], 2)
-            # Other HIXL fields are preserved.
-            self.assertEqual(merged["store"]["comm_resource_config"]["protocol_desc"], ["roce:device"])
-            self.assertEqual(merged["comm_resource_config"], {"protocol_desc": ["hccs:device"]})
-            self.assertEqual(merged["fabric_memory"], {"max_capacity": 32})
+        for existing, forwarded in ((shared, shared), (separate, store)):
+            with self.subTest(existing=existing), patch.dict(os.environ, {self._ENV: json.dumps(existing)}):
+                _inject_store_qos(_qos_config(4))
+                # Mooncake passes only the store object to HIXL once it exists.
+                expected_store = {**forwarded, "comm_resource_config.qos": 4}
+                self.assertEqual(json.loads(os.environ[self._ENV]), {**existing, "store": expected_store})
 
     def test_inject_overrides_existing_qos(self):
         with (
-            patch.dict(os.environ, self._store_qos_env(1)),
+            patch.dict(os.environ, _store_qos_env(1)),
             patch.object(mooncake_module, "logger") as mock_logger,
         ):
             _inject_store_qos(_qos_config(4))
-            self.assertEqual(json.loads(os.environ[self._ENV])["store"]["comm_resource_config"]["qos"], 4)
+            self.assertEqual(json.loads(os.environ[self._ENV])["store"], {"comm_resource_config.qos": 4})
             mock_logger.warning.assert_called_once()
 
     def test_inject_same_qos_does_not_warn(self):
         with (
-            patch.dict(os.environ, self._store_qos_env(3)),
+            patch.dict(os.environ, _store_qos_env(3)),
             patch.object(mooncake_module, "logger") as mock_logger,
         ):
             _inject_store_qos(_qos_config(3))
@@ -1279,14 +1281,12 @@ class TestMooncakeStoreQosInjection(unittest.TestCase):
             ):
                 _inject_store_qos(_qos_config(3))
 
-    def test_inject_rejects_non_object_store_fields(self):
-        for bad in ('{"store": 1}', '{"store": {"comm_resource_config": 2}}'):
-            with (
-                self.subTest(bad=bad),
-                patch.dict(os.environ, {self._ENV: bad}),
-                self.assertRaisesRegex(ValueError, "must be a JSON object"),
-            ):
-                _inject_store_qos(_qos_config(3))
+    def test_inject_rejects_non_object_store(self):
+        with (
+            patch.dict(os.environ, {self._ENV: '{"store": 1}'}),
+            self.assertRaisesRegex(ValueError, "must be a JSON object"),
+        ):
+            _inject_store_qos(_qos_config(3))
 
     def test_init_injects_qos_before_validation(self):
         with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as f:
@@ -1299,7 +1299,7 @@ class TestMooncakeStoreQosInjection(unittest.TestCase):
             ):
                 with self.assertLogs("vllm", level="WARNING") as logs:
                     MooncakeBackend(MagicMock(), extra_config={"qos_priority": 7})
-                self.assertEqual(json.loads(os.environ[self._ENV])["store"]["comm_resource_config"]["qos"], 7)
+                self.assertEqual(json.loads(os.environ[self._ENV])["store"]["comm_resource_config.qos"], 7)
                 self.assertEqual(len(logs.output), 1)
                 self.assertIn("QoS 7", logs.output[0])
         finally:
@@ -1321,10 +1321,6 @@ class TestMooncakeStoreQosInjection(unittest.TestCase):
                 self.assertNotIn(self._ENV, os.environ)
         finally:
             os.unlink(path)
-
-    @staticmethod
-    def _store_qos_env(qos) -> dict:
-        return {"ASCEND_GLOBAL_RESOURCE_CONFIG": json.dumps({"store": {"comm_resource_config": {"qos": qos}}})}
 
 
 class TestMemcacheQosInjection(unittest.TestCase):
