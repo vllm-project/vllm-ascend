@@ -32,6 +32,8 @@ Prepare the Hy4-Flash FP8 checkpoint, including its tokenizer, model configurati
 
 Download the complete checkpoint to a local directory on each deployment host. In Section 4.1, replace `<HY4_FLASH_FP8_PATH>` with that host directory. The container mounts it at `/models/Hy4-Flash-FP8`, which is the model path used by the serving and benchmark commands below.
 
+The examples in this tutorial use the FP8 checkpoint with the dedicated `hy4-flash-a5` images. The W4A4 Prefill and W4A8 Decode checkpoints are exercised by the Hy4 Flash recipe on `nightly-main-a5`; to use them here, point `MODEL_PATH` at the local checkpoint and add `--quantization ascend`. This tutorial does not re-validate that substitution.
+
 ### 3.2 Verify Multi-node Communication
 
 Prepare the NPU interconnect by following [Verify inter-node connectivity](../features/pd_disaggregation_mooncake_multi_node.md#verify-multi-node-communication-environment).
@@ -147,6 +149,8 @@ For standard `vllm serve` arguments, refer to [Serving Arguments](https://docs.v
         --async-scheduling \
         --seed 1024
     ```
+
+    `decode_cudagraph_capture_request_sizes` is an example list sized for the 32-request service, not a default; adjust it to the concurrency you plan to serve. On 950DT the indexer KV dtype resolves to `fp8` when `--attention_config.indexer_kv_dtype` is unset; Section 5.2 sets it explicitly so the P/D KV contract is visible.
 
 ### 5.2 PD Disaggregation (1P1D)
 
@@ -313,7 +317,7 @@ For standard `vllm serve` arguments, refer to [Serving Arguments](https://docs.v
         --compilation-config '{
             "mode": 0,
             "cudagraph_mode": "FULL_DECODE_ONLY",
-            "decode_cudagraph_capture_request_sizes": [1, 2, 3, 4, 5, 6, 7, 8, 16, 32, 64, 128],
+            "decode_cudagraph_capture_request_sizes": [1, 2, 3, 4, 5, 6, 7, 8, 16, 32, 64],
             "max_decode_cudagraph_capture_tokens": 512
         }' \
         --speculative-config '{
@@ -351,6 +355,10 @@ For standard `vllm serve` arguments, refer to [Serving Arguments](https://docs.v
             }
         }'
     ```
+
+    With five DFly draft tokens, a decode graph holds six tokens per request. The 512-token cap therefore makes the 64-request bucket the largest reachable graph (6 × 64 = 384); a 128-request bucket needs `max_decode_cudagraph_capture_tokens` raised to at least 768. The listed sizes are examples for this 128-request service, not defaults.
+
+    This single-host P4D4 example does not set the P4D8 recipe's additional Decode overrides (`HCCL_OP_EXPANSION_MODE=AIV` and `PYTHONHASHSEED=0`) or its `enable_shared_expert_dp` / `recompute_scheduler_enable` settings; those target the recipe's DP8 group and are not required here.
 
     **Start the services**
 
@@ -411,6 +419,8 @@ For standard `vllm serve` arguments, refer to [Serving Arguments](https://docs.v
 ## 6 Functional Verification
 
 ### 6.1 Text
+
+If you need separated reasoning output or tool calling, add `--reasoning-parser hy_v4 --tool-call-parser hy_v4 --enable-auto-tool-choice` to the serving command; the examples above do not enable those parsers.
 
 Send requests to port `8000` for either the single-node service or the PD coordinator:
 
@@ -606,4 +616,4 @@ For common environment and installation issues, refer to the [Public FAQs](../..
 
 Follow the Prefill and Decode launcher output while weights load and Decode graphs are captured. Start the coordinator after all eight engine endpoints report `Application startup complete` and their `/health` endpoints return `200`.
 
-If a service exits, inspect its first error and check the model/source paths, visible NPUs, Engram configuration, and UB endpoint directory against the corresponding role script.
+If a service exits, inspect its first error and check the model/source paths, visible NPUs, Engram configuration, and the HIXL settings in the corresponding role script. Automatic endpoint discovery requires HIXL 9.1.0 or later and `ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'`; `ascend_local_comm_res_path` applies only when you use manual endpoint files.
