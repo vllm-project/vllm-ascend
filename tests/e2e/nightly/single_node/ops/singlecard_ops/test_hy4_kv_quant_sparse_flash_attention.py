@@ -132,12 +132,15 @@ def test_hy4_decode_routes_and_outputs(paged):
 
 
 @pytest.mark.parametrize("slots", [1, 6])
+@pytest.mark.parametrize("block,columns", [(64, 37), (192, 8192), (320, 33), (4032, 5), (4096, 1)])
 @torch.inference_mode()
-def test_hy4_raw_paged_decode_matches_compact_pipeline(slots):
+def test_hy4_raw_paged_decode_matches_compact_pipeline(slots, block, columns):
     """Compare direct paged reads against the complete pre-fusion IndexPool path."""
     assert enable_custom_op()
-    batch, pages, block, width = 3, 37, 64, 2048
-    rows = batch * pages * block
+    batch, width = 3, 2048
+    # Logical pages can share physical pages. Exercise the last table column without a huge cache.
+    physical_pages = batch * min(columns, max(2, 4096 // block))
+    rows = physical_pages * block
     rng = torch.Generator().manual_seed(1218)
     query = torch.randn(batch, slots, 32, 576, generator=rng).bfloat16().npu()
     sink = torch.linspace(-3.0, 6.0, 32).npu()
@@ -149,13 +152,16 @@ def test_hy4_raw_paged_decode_matches_compact_pipeline(slots):
         torch.rand(rows, 4, generator=rng),
     )
     cache = cache.npu()
-    table = torch.randperm(batch * pages, generator=rng).int().view(batch, pages).npu()
-    groups = torch.randint(pages * block // 4, (batch, slots, width // 4), generator=rng)
+    table = torch.randint(physical_pages, (batch, columns), generator=rng, dtype=torch.int32).npu()
+    groups = torch.randint(columns * block // 4, (batch, slots, width // 4), generator=rng)
     positions = (4 * groups[..., None] + torch.arange(4)).flatten(2)
     positions[0, :, 1:4] = 0
     positions[0, :, 5::17] = -1
     positions[1, :, :-1] = -1
-    positions[1, :, -1] = pages * block - 1
+    if columns > 1:
+        boundary = (columns - 1) * block
+        positions[0, :, 6:9] = torch.arange(boundary - 1, boundary + 2)
+    positions[1, :, -1] = columns * block - 1
     positions[-1, -1] = -1
     positions = positions.npu()
     packed = gather_packed_c8_rows(cache, table, block, positions.flatten(1))

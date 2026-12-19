@@ -13,7 +13,8 @@ extern "C" __global__ __aicore__ void hy4_kv_quant_sparse_flash_attention(
     auto user = GetUserWorkspace(workspace);
     if (TILING_KEY_IS(4)) {
         qsfa_a5_bsnd::Run<true, 2048, 1, true, true>(query, kv, sparseIndices, nullptr, attentionOut, user,
-            data.batch, data.queryRows, data.kvRows, data.scale, sinks, blockTable, data.physicalPages);
+            data.batch, data.queryRows, data.kvRows, data.scale, sinks, blockTable, data.physicalPages,
+            data.tableColumns, data.pageSize, data.pageMultiplier);
     } else if (TILING_KEY_IS(3)) {
         qsfa_a5_bsnd::Run<true, 2054, 1, true>(query, kv, sparseIndices, actualSeqLengthsKV, attentionOut, user,
                                               data.batch, 1, data.kvRows, data.scale, sinks, blockTable, data.physicalPages);

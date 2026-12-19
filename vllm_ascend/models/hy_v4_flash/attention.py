@@ -1407,7 +1407,7 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
         ):
             return None
         sink = self.learnable_sink_param
-        if selected.ndim != 3 or block_size != 64 or not is_950():
+        if selected.ndim != 3 or not (64 <= block_size <= 4096 and block_size % 64 == 0) or not is_950():
             return None
         batch, slots, width = selected.shape
         if not (

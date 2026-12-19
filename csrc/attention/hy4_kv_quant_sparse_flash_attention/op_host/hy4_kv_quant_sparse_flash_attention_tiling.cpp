@@ -41,8 +41,9 @@ static ge::graphStatus Tiling(gert::TilingContext* context) {
     // A request's verification queries share one block table. The explicit token IDs
     // already encode causal visibility and padding. No compact lengths are needed.
     const bool rawPaged = table != nullptr && lengths == nullptr && k.GetDim(3) == qsfa_a5_bsnd::RawCacheBytes &&
-                          sk == 64 &&
-                          k.GetDim(0) > 0 && k.GetDim(0) <= std::numeric_limits<int32_t>::max() / 64 &&
+                          sk >= qsfa_a5_bsnd::PageUnit && sk <= qsfa_a5_bsnd::MaxPageSize &&
+                          sk % qsfa_a5_bsnd::PageUnit == 0 &&
+                          k.GetDim(0) > 0 && k.GetDim(0) <= std::numeric_limits<int32_t>::max() / sk &&
                           heads == 32 && width == 2048 && (sq == 1 || sq == 6) && batch > 0 && batch <= 768 / sq &&
                           table->GetStorageShape().GetDimNum() == 2 && table->GetStorageShape().GetDim(0) == batch &&
                           table->GetStorageShape().GetDim(1) > 0 && table->GetStorageShape().GetDim(1) <= qsfa_a5_bsnd::MaxTablePages;
@@ -92,9 +93,14 @@ static ge::graphStatus Tiling(gert::TilingContext* context) {
     if (prefill && qsfa_a5_bsnd::UseSharedDecodedKv(rows, static_cast<uint32_t>(sk))) {
         workspace[0] += (1 + static_cast<uint64_t>(sk)) * 576 * sizeof(uint16_t);
     }
-    const auto capacity = rawPaged ? table->GetStorageShape().GetDim(1) * 64 : (paged ? 33 * 64 : sk);
+    const int32_t columns = rawPaged ? static_cast<int32_t>(table->GetStorageShape().GetDim(1)) : (paged ? 33 : 0);
+    const auto capacity = columns ? columns * sk : sk;
+    const uint32_t pageSize = rawPaged ? static_cast<uint32_t>(sk) : qsfa_a5_bsnd::PageUnit;
+    const uint32_t units = pageSize / qsfa_a5_bsnd::PageUnit;
+    // For units == 1 the shift alone gives the page index; 2^32 would not fit in uint32_t.
+    const uint32_t multiplier = units == 1 ? 0 : static_cast<uint32_t>(((1ULL << 32) + units - 1) / units);
     *data = {static_cast<int32_t>(batch), static_cast<int32_t>(sq), static_cast<int32_t>(capacity),
-             *scale, (paged || rawPaged) ? static_cast<int32_t>(k.GetDim(0)) : 0};
+             *scale, (paged || rawPaged) ? static_cast<int32_t>(k.GetDim(0)) : 0, columns, pageSize, multiplier};
     return ge::GRAPH_SUCCESS;
 }
 

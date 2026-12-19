@@ -185,7 +185,8 @@ __aicore__ inline void Credits(bool start) {
 
 template <bool Decode, int Width = TopK, int Groups = 1, bool Paged = false, bool RawPaged = false>
 __aicore__ inline void Run(GM_ADDR q, GM_ADDR k, GM_ADDR ids, GM_ADDR lens, GM_ADDR out, GM_ADDR scratch, int batch,
-                           int sq, int sk, float scale, GM_ADDR sinks, GM_ADDR table = nullptr, int pages = 0) {
+                           int sq, int sk, float scale, GM_ADDR sinks, GM_ADDR table = nullptr, int pages = 0,
+                           int columns = 0, uint32_t pageSize = PageUnit, uint32_t pageMultiplier = 0) {
     // Four window tiles have a fixed cost. Avoid publishing a tile count through GM.
     // Masked positions (including an entirely empty tile) contribute zero with a finite sink.
     constexpr bool trim = Decode && Width > 512;
@@ -227,7 +228,6 @@ __aicore__ inline void Run(GM_ADDR q, GM_ADDR k, GM_ADDR ids, GM_ADDR lens, GM_A
                 if constexpr (RawPaged) {
                     constexpr int idsUb = tableUb + MaxTablePages * sizeof(int32_t);
                     static_assert(idsUb + Width * sizeof(int64_t) <= Ub::Pack);
-                    const int columns = sk / 64;
                     DataCopy(Local<int64_t>(idsUb, Width), Global<int64_t>(ids)[request * Width], Width);
                     DataCopyPad(Local<int32_t>(tableUb, MaxTablePages), Global<int32_t>(table)[(request / sq) * columns],
                                 DataCopyExtParams{1, static_cast<uint32_t>(columns * 4), 0, 0, 0},
@@ -241,8 +241,13 @@ __aicore__ inline void Run(GM_ADDR q, GM_ADDR k, GM_ADDR ids, GM_ADDR lens, GM_A
                 }
                 Fence<HardEvent::MTE2_V>(0);
                 auto cnt = Local<int32_t>(Ub::Stats + 512, 8);
-                ResolveIds<trim, Width, Paged, RawPaged>(UbPtr<uint32_t>(Ub::Id), UbPtr<float>(Ub::Bias),
-                                   UbPtr<int32_t>(Ub::Stats + 512), visible, UbPtr<uint32_t>(tableUb), pages);
+                if (RawPaged && pageSize != PageUnit) {
+                    ResolveIds<trim, Width, Paged, RawPaged, true>(UbPtr<uint32_t>(Ub::Id), UbPtr<float>(Ub::Bias),
+                        UbPtr<int32_t>(Ub::Stats + 512), visible, UbPtr<uint32_t>(tableUb), pages, pageSize, pageMultiplier);
+                } else {
+                    ResolveIds<trim, Width, Paged, RawPaged>(UbPtr<uint32_t>(Ub::Id), UbPtr<float>(Ub::Bias),
+                        UbPtr<int32_t>(Ub::Stats + 512), visible, UbPtr<uint32_t>(tableUb), pages, PageUnit, 0);
+                }
                 if constexpr (RawPaged) {
                     Fence<HardEvent::V_MTE2>(0);
                 }
