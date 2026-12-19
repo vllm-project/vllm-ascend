@@ -127,6 +127,10 @@ You can optionally use [kvpool_envcheck](https://github.com/vllm-project/vllm-as
 > - [Mooncake Store Deployment Guide](https://github.com/kvcache-ai/Mooncake/blob/main/docs/source/deployment/mooncake-store-deployment-guide.md): in-depth reference on Mooncake Store deployment architecture and operations, useful when customizing the deployment topology or troubleshooting the Store layer
 > - [SSD Offload](https://github.com/kvcache-ai/Mooncake/blob/main/docs/source/deployment/ssd/ssd-offload.md): advanced configuration reference for SSD Offload capacity planning and eviction policies
 
+For multi-node deployments, we recommend a low-latency host network with a link speed **greater than 50 Gbit/s** for communication with Mooncake Master. Slower links can still work, but high latency during frequent cache lookups can delay scheduling.
+
+Set `master_server_address` to the IP address and port of the master on the high-speed network. If you set `MOONCAKE_MASTER`, it overrides `master_server_address`. Verify that each client reaches the master over the intended interface and compare lookup latency and inference throughput under the same workload.
+
 1. Configure `mooncake.json` and point `MOONCAKE_CONFIG_PATH` to its full path:
 
     ```json
