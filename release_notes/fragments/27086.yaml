@@ -1,0 +1,6 @@
+pr: 27086
+entries:
+  - category: documentation
+    text: >-
+      The Qwen3.6-35B-A3B tutorial now includes Atlas 800I A2 deployment examples for
+      Docker installation, single-node serving and Prefill-Decode disaggregation.
