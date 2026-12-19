@@ -1404,7 +1404,7 @@ class NPUWorker(GPUWorker):
                 and not vllm_envs.VLLM_BATCH_INVARIANT
                 and self.model_config.get_vocab_size() == 248320
                 and enable_custom_op()
-                and torch.npu.get_device_name(self.device).removeprefix("Ascend") == "910_9382"
+                and get_current_hardware_profile().supports_moon_sampling(torch.npu.get_device_name(self.device))
             ):
                 self.model_runner._moon_graphs = MoonRoute(self.device)
 

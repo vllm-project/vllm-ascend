@@ -6,6 +6,7 @@ import pytest
 import torch
 
 from tests.e2e.pull_request.one_card.model_runner_v2.utils import fp32_boundary_inputs
+from vllm_ascend.device.hardware_profile import get_current_hardware_profile
 from vllm_ascend.utils import AscendDeviceType, bootstrap_custom_op_env, get_ascend_device_type
 from vllm_ascend.worker.v2.sample.apply_top_k_top_p import apply_top_k_top_p
 from vllm_ascend.worker.v2.sample.moon import moon_or_stock
@@ -27,8 +28,8 @@ def assert_same_bits(out, ref):
 
 @torch.inference_mode()
 def test_device_recovery(moon):
-    if torch.npu.get_device_name().removeprefix("Ascend") != "910_9382":
-        pytest.skip("Device recovery targets Ascend 910_9382")
+    if not get_current_hardware_profile().supports_moon_sampling(torch.npu.get_device_name()):
+        pytest.skip("Device recovery targets Ascend 910B3 or 910_9382")
     op = torch.ops._C_ascend._moon_device
     logits, k, p = inputs(4)
     logits[0].zero_()
