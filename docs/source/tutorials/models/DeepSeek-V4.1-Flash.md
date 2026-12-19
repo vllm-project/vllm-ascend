@@ -3267,6 +3267,12 @@ available host memory before using it.
 
 ## 9 Performance Tuning
 
+For multi-image workloads with TP greater than one, set `--mm-encoder-tp-mode data`
+to distribute whole images across TP ranks while keeping vision weights replicated.
+A rank assigned multiple images encodes them in one packed eager pass.
+Single-image eager calls skip the all-gather. The default `weights` mode keeps
+the existing packed multi-image path.
+
 The values in [Section 5.1](#51-single-node-colocated-deployment) and [Section 5.2](#52-1p1d-pd-disaggregated-deployment) are starting points rather than globally
 optimal settings. Tune `--max-num-seqs`, `--max-num-batched-tokens`, and
 `--gpu-memory-utilization` together for the target input length, image sizes,

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Ascend DeepSeek vision tower (ViT + aligner), replicated (no TP/DP sharding).
+"""Ascend DeepSeek vision tower (ViT + aligner) with replicated weights.
 
 Ported from the official reference implementation
 (deepseek-ai/DeepSeek-V4-Flash-Vision-Exp). Weight names match the HF
@@ -123,6 +123,8 @@ class DeepseekV41Aligner(nn.Module):
     def __init__(self, config):
         super().__init__()
         self.downsample_ratio = config.vision_downsample_ratio
+        # The upstream sharding helper needs the output width on ranks with no images.
+        self.out_dim = config.hidden_size
         in_dim = config.vision_dim * self.downsample_ratio**2
         self.w1 = nn.Linear(in_dim, config.hidden_size)
         self.w2 = nn.Linear(config.hidden_size, config.hidden_size)
