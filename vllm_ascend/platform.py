@@ -1519,6 +1519,7 @@ def _check_ascend_config(vllm_config: VllmConfig, ascend_config) -> None:
 
     _validate_kv_load_failure_policy(vllm_config)
     _validate_mooncake_connector_v1_role(vllm_config)
+    _reconcile_hisparse_auto_host_mem_config(vllm_config)
 
     # short_request_first_config requires FCFS and excludes batch-job and
     # kv-consumer paths. When profiling-chunk is also enabled, the profiling
@@ -1658,6 +1659,75 @@ def _validate_mooncake_connector_v1_role(vllm_config: VllmConfig) -> None:
                 "Use kv_role='kv_producer' on prefill engines and "
                 "kv_role='kv_consumer' on decode engines."
             )
+
+
+_ASCEND_EXTERNAL_STORE_CONNECTORS = (
+    "AscendStoreConnector",
+    "MooncakeConnectorStoreV1",
+    "UCMConnector",
+)
+
+
+def _has_kv_connector(kv_transfer_config, name: str) -> bool:
+    has_connector = getattr(kv_transfer_config, "has_connector", None)
+    if callable(has_connector):
+        return bool(has_connector(name))
+    if getattr(kv_transfer_config, "kv_connector", None) == name:
+        return True
+    if getattr(kv_transfer_config, "kv_connector", None) == "MultiConnector":
+        extra = getattr(kv_transfer_config, "kv_connector_extra_config", None) or {}
+        return any(c.get("kv_connector") == name for c in extra.get("connectors", []))
+    return False
+
+
+def _reconcile_hisparse_auto_host_mem_config(vllm_config: VllmConfig) -> None:
+    """Validate and order connectors built by ``hisparse_config.auto_total_host_mem_gib``."""
+    attention_config = getattr(vllm_config, "attention_config", None)
+    hisparse_config = getattr(attention_config, "hisparse_config", None)
+    auto_host_mem = getattr(hisparse_config, "auto_total_host_mem_gib", None)
+    if auto_host_mem is None:
+        return
+
+    kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
+    if kv_transfer_config is None:
+        return
+
+    for name in _ASCEND_EXTERNAL_STORE_CONNECTORS:
+        if _has_kv_connector(kv_transfer_config, name):
+            raise ValueError(
+                f"hisparse_config.auto_total_host_mem_gib cannot be combined with {name}; "
+                f"configure HiSparseConnector and {name} explicitly in MultiConnector."
+            )
+
+    parallel_config = getattr(vllm_config, "parallel_config", None)
+    pcp_size = getattr(parallel_config, "prefill_context_parallel_size", 1)
+    if pcp_size > 1 and _has_kv_connector(kv_transfer_config, "OffloadingConnector"):
+        raise ValueError(
+            "hisparse_config.auto_total_host_mem_gib with prefix caching (OffloadingConnector) "
+            "is not supported when prefill_context_parallel_size > 1; "
+            "pass --no-enable-prefix-caching or configure HiSparseConnector explicitly."
+        )
+
+    if getattr(kv_transfer_config, "kv_connector", None) == "MultiConnector":
+        extra = getattr(kv_transfer_config, "kv_connector_extra_config", None) or {}
+        connectors = extra.get("connectors")
+        if isinstance(connectors, list):
+            hisparse_idx = next(
+                (i for i, c in enumerate(connectors) if c.get("kv_connector") == "HiSparseConnector"),
+                None,
+            )
+            memfabric_idx = next(
+                (
+                    i
+                    for i, c in enumerate(connectors)
+                    if c.get("kv_connector") == "MooncakeConnectorV2"
+                    and (c.get("kv_connector_extra_config") or {}).get("transfer_backend") == "memfabric"
+                ),
+                None,
+            )
+            if hisparse_idx is not None and memfabric_idx is not None and hisparse_idx > memfabric_idx:
+                # validate_hisparse_pd_order() requires HiSparseConnector before MemFabric MooncakeConnectorV2.
+                connectors.insert(memfabric_idx, connectors.pop(hisparse_idx))
 
 
 def _update_compilation_modes(vllm_config: VllmConfig, ascend_config: AscendConfig) -> None:

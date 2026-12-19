@@ -45,6 +45,7 @@ across requests.
 | Concurrent Host Pool Initialization | Initializing multiple HiSparse Host pools concurrently on the same host via MemFabric contends for contiguous host physical pages; `offload.initialize()` may fail even when total free host memory appears sufficient. |
 | TopK | The existing SFA requirement of divisibility by 128 applies. |
 | Feature mutual exclusion | HiSparse and `additional_config.sparse_kv_offload_config.enabled` cannot be enabled together. |
+| Auto host memory (`auto_total_host_mem_gib`) | `hisparse_config.auto_total_host_mem_gib` automatically configures `HiSparseConnector` and, when prefix caching is enabled, `OffloadingConnector` for the Indexer cache so both pools cover the same token count. It cannot be combined with `AscendStoreConnector`, `MooncakeConnectorStoreV1`, `UCMConnector`, `PCP > 1` with prefix caching, A3 HDK 25.5.1 MemFabric host mapping, or GLM5-Next FP8 LI (`indexer_kv_dtype="fp8"`). |
 
 If HiSparse Host pool initialization fails, check the MemFabric logs for `Try HalMemCreate failed ret:6`. See [FAQ 26](../../faqs.md#faq-host-pinned-memory-207001) for checks and recovery commands, including how to check the number of free 2 MB blocks and when to drop caches or compact memory.
 
@@ -53,7 +54,20 @@ If HiSparse Host pool initialization fails, check the MemFabric logs for `Try Ha
 ### Usage Example
 
 Set `MODEL_PATH` to a compatible sparse MLA model and start the server with
-Model Runner V2. The following example uses BF16 KV on 950PR&950DT Products:
+Model Runner V2. On 950PR&950DT Products or HDK 26.1+ (native ACL host-memory
+mapping), the simplest way to enable HiSparse together with automatic Indexer
+offloading under prefix caching is `hisparse_config.auto_total_host_mem_gib`,
+which splits the host memory budget between `HiSparseConnector` and
+`OffloadingConnector`:
+
+```bash
+VLLM_USE_V2_MODEL_RUNNER=1 vllm serve "$MODEL_PATH" \
+  --block-size 128 \
+  --kv-cache-dtype bfloat16 \
+  --attention-config '{"indexer_kv_dtype":"bf16","hisparse_config":{"eager_host_mirror":true,"auto_total_host_mem_gib":64}}'
+```
+
+Alternatively, you can configure `HiSparseConnector` explicitly with `--kv-transfer-config`. The following example uses BF16 KV on 950PR&950DT Products:
 
 ```bash
 VLLM_USE_V2_MODEL_RUNNER=1 vllm serve "$MODEL_PATH" \
@@ -330,6 +344,7 @@ A request served from the local prefix cache may leave both counters unchanged.
 | Parameter | Description |
 | --- | --- |
 | `hisparse_config` | Enables Core HiSparse for the supported sparse Attention backend. |
+| `hisparse_config.auto_total_host_mem_gib` | Total host memory budget in GiB for automatic HiSparse configuration (`HiSparseConnector` + `OffloadingConnector` for Indexer under prefix caching). Use explicit `--kv-transfer-config` instead on A3 HDK 25.5.1 (which needs `"transfer_backend":"memfabric"`) or when combining with `AscendStoreConnector`. |
 | `eager_host_mirror` | Keep `true` for this foundation; Core maintains the Host KV mirror. |
 | `host_pool_gib` | Host pool size in GiB. With PCP > 1, budget this amount per worker for the planned context lengths and concurrency. |
 | `device_buffer_size` | Per-request Hot capacity in KV rows. It must hold the deduplicated union of rows selected during speculative verification and fit the resolver's on-chip UB budget. |
