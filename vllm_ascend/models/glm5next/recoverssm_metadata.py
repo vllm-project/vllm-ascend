@@ -1,15 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Reuse upstream RecoverSSM request/commit metadata with AscendC descriptors."""
+"""GLM/KDA RecoverSSM metadata builder."""
 
 from contextlib import contextmanager
 from dataclasses import replace
 
 import torch
+from vllm.model_executor.layers.mamba.abstract import get_mamba_num_speculative_blocks
 from vllm.models.kimi_k3.nvidia.kda_metadata import KimiK3KDAMetadataBuilder
 from vllm.v1.attention.backend import AttentionCGSupport
+from vllm.v1.attention.backends.utils import mamba_get_block_table_tensor
 
-from vllm_ascend.ops.gdn_attn_builder import (
+from vllm_ascend.attention.gdn_attn_builder import (
     GDNCausalConv1dMetadata,
     GDNDecodeMetadata,
     GDNPrefillMetadata,
@@ -18,6 +20,9 @@ from vllm_ascend.ops.gdn_attn_builder import (
     _build_actual_seq_lengths,
     _build_non_spec_chunked_prefill_metadata,
 )
+from vllm_ascend.models.glm5next.kda import Glm5NextPCPMetadataMixin, prepare_glm_pcp_config
+from vllm_ascend.ops.triton.kda.recoverssm import KDARecoverSSMCommitContext
+from vllm_ascend.utils import get_mamba_cache_mode
 
 
 @contextmanager
@@ -34,6 +39,8 @@ def _disable_upstream_graph_staging(builder):
 
 
 class AscendKDARecoverSSMMetadataBuilder(KimiK3KDAMetadataBuilder):
+    """Add Ascend descriptors to the upstream KDA RecoverSSM lifecycle."""
+
     _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
 
     def build(
@@ -48,9 +55,24 @@ class AscendKDARecoverSSMMetadataBuilder(KimiK3KDAMetadataBuilder):
         m, num_decode_draft_tokens_cpu = self._normalize_graph_padding(
             common_attn_metadata, num_actual_reqs, num_decode_draft_tokens_cpu
         )
+        if get_mamba_cache_mode(self.vllm_config.cache_config) == "align":
+            self.mamba_aligned_state_indices = mamba_get_block_table_tensor(
+                m.block_table_tensor[: m.num_reqs],
+                m.seq_lens[: m.num_reqs],
+                self.kv_cache_spec,
+                True,
+                get_mamba_num_speculative_blocks(self.vllm_config),
+            )
         with _disable_upstream_graph_staging(self):
-            metadata = super().build(common_prefix_len, m, num_accepted_tokens, num_decode_draft_tokens_cpu, fast_build)
+            metadata = super().build(
+                common_prefix_len,
+                m,
+                num_accepted_tokens,
+                num_decode_draft_tokens_cpu,
+                fast_build,
+            )
         self._build_conv_metadata(m, metadata, num_decode_draft_tokens_cpu)
+        metadata.pcp_context = getattr(common_attn_metadata, "pcp_context", None)
         return metadata
 
     def _normalize_graph_padding(self, m, num_actual_reqs, num_decode_draft_tokens_cpu):
@@ -83,6 +105,7 @@ class AscendKDARecoverSSMMetadataBuilder(KimiK3KDAMetadataBuilder):
             state_indices = metadata.spec_state_indices_tensor[:, 0]
             starts = metadata.spec_query_start_loc
             metadata.spec_decode_metadata = GDNSpecDecodeMetadata(
+                use_upstream_conv=self._adaptive_verification,
                 spec_causal_conv1d=GDNSpecCausalConv1dMetadata(
                     query_start_loc=starts,
                     cache_indices=state_indices,
@@ -103,7 +126,11 @@ class AscendKDARecoverSSMMetadataBuilder(KimiK3KDAMetadataBuilder):
         elif metadata.num_decodes:
             starts = metadata.non_spec_query_start_loc
             if starts is None:
-                starts = torch.arange(metadata.num_decodes + 1, dtype=torch.int32, device=m.query_start_loc.device)
+                starts = torch.arange(
+                    metadata.num_decodes + 1,
+                    dtype=torch.int32,
+                    device=m.query_start_loc.device,
+                )
                 metadata.non_spec_query_start_loc = starts
             metadata.non_spec_decode_metadata = GDNDecodeMetadata(
                 causal_conv1d=GDNCausalConv1dMetadata(
@@ -123,7 +150,10 @@ class AscendKDARecoverSSMMetadataBuilder(KimiK3KDAMetadataBuilder):
         metadata.prefill_state_indices = metadata.non_spec_state_indices_tensor[metadata.num_decodes :]
         metadata.prefill_has_initial_state = metadata.has_initial_state[metadata.num_decodes :]
         return _build_non_spec_chunked_prefill_metadata(
-            self, prefill_cpu_starts, m.query_start_loc.device, build_device_metadata=False
+            self,
+            prefill_cpu_starts,
+            m.query_start_loc.device,
+            build_device_metadata=False,
         )
 
     def _non_spec_cpu_starts(self, m, metadata, draft_counts):
@@ -158,4 +188,33 @@ class AscendKDARecoverSSMMetadataBuilder(KimiK3KDAMetadataBuilder):
         metadata.spec_state_indices_tensor = states
         metadata.spec_query_start_loc = starts
         metadata.num_accepted_tokens = accepted
-        metadata.recoverssm_commit = replace(metadata.recoverssm_commit, state_indices=states, query_start_loc=starts)
+        metadata.recoverssm_commit = replace(
+            metadata.recoverssm_commit,
+            state_indices=states,
+            query_start_loc=starts,
+        )
+
+
+class Glm5NextRecoverSSMMetadataBuilder(Glm5NextPCPMetadataMixin, AscendKDARecoverSSMMetadataBuilder):
+    recoverssm_context: KDARecoverSSMCommitContext | None
+
+    def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
+        vllm_config = prepare_glm_pcp_config(vllm_config)
+        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        self._init_pcp_permutation(vllm_config, device, self.decode_cudagraph_max_bs)
+
+    def _get_recoverssm_context(self) -> KDARecoverSSMCommitContext:
+        if self.recoverssm_context is not None:
+            return self.recoverssm_context
+
+        forward_context = self.vllm_config.compilation_config.static_forward_context
+        layers = [forward_context[name] for name in self.layer_names]
+        self.recoverssm_context = KDARecoverSSMCommitContext.create(
+            layers,
+            spec_query_len=1 + self.vllm_config.num_speculative_tokens,
+            max_num_reqs=self.vllm_config.scheduler_config.max_num_seqs,
+        )
+        return self.recoverssm_context
+
+    def build(self, *args, **kwargs):
+        return self._attach_pcp_permutation(super().build(*args, **kwargs))

@@ -1,0 +1,4 @@
+pr: 24355
+entries:
+  - category: bugfix
+    text: The serving benchmark runner now waits for a healthy vLLM server and stops before sending requests if the server fails to become ready.

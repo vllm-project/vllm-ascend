@@ -25,13 +25,14 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         refresh_all_lora_classes()
         self._max_num_batched_tokens = max_num_batched_tokens
         self._lora_shrink_buffers: dict[tuple[int, int], torch.Tensor] = {}
+        self._lora_delta_buffers: dict[tuple[int, torch.dtype, torch.device], torch.Tensor] = {}
         self._lora_triton_workspaces: dict[int, torch.Tensor] = {}
         self.lora_config = kwargs.get("lora_config")
         ascend_device_type = get_ascend_device_type()
-        self.ascend_device_type = ascend_device_type
-        if not get_current_hardware_profile().supports(HardwareCapability.LORA_CUSTOM_OPS) or (
+        self._use_torch_ops = not get_current_hardware_profile().supports(HardwareCapability.LORA_CUSTOM_OPS) or (
             self.lora_config is not None and self.lora_config.max_lora_rank >= 128
-        ):
+        )
+        if self._use_torch_ops:
             from vllm.lora.ops.torch_ops import (
                 bgmv_expand,
                 bgmv_expand_slice,
@@ -55,16 +56,19 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         self.sgmv_expand = sgmv_expand
         self.sgmv_expand_slice = sgmv_expand_slice
         self.sgmv_shrink = sgmv_shrink
-        self._single_lora_slot = (
-            ascend_device_type in {AscendDeviceType.A2, AscendDeviceType.A3}
-            and self.lora_config is not None
+        single_lora_slot = (
+            self.lora_config is not None
             and self.lora_config.max_loras == 1
             and not self.lora_config.fully_sharded_loras
         )
+        # The Triton / packed-matmul fast paths stay A2/A3-only. The mask is
+        # device-agnostic and also backs the matmul fallback for shapes the
+        # direct LoRA kernels reject on other SoCs (e.g. 310P with TP).
+        self._single_lora_slot = ascend_device_type in {AscendDeviceType.A2, AscendDeviceType.A3} and single_lora_slot
         self._single_lora_mask = None
         self._wrapper_id = next(_LORA_WRAPPER_IDS)
         _LORA_WRAPPERS[self._wrapper_id] = self
-        if self._single_lora_slot:
+        if single_lora_slot:
             assert self.lora_config is not None
             lora_dtype = self.lora_config.lora_dtype
             if not isinstance(lora_dtype, torch.dtype):
@@ -74,21 +78,6 @@ class PunicaWrapperNPU(PunicaWrapperBase):
                 dtype=lora_dtype,
                 device=device,
             )
-
-    def _update_base_metadata(
-        self,
-        mapping,
-        lora_index_to_id: list[int | None],
-        max_loras: int,
-        vocab_size: int,
-    ) -> None:
-        super()._update_base_metadata(mapping, lora_index_to_id, max_loras, vocab_size)
-        if self._single_lora_mask is None:
-            return
-
-        token_count = self.indices_len[0]
-        assert token_count is not None
-        self._single_lora_mask[:token_count].copy_(self._token_lora_indices[:token_count].eq(0).unsqueeze(1))
 
     def update_metadata(
         self,
@@ -105,6 +94,10 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             vocab_size,
             **kwargs,
         )
+        if self._single_lora_mask is not None:
+            token_count = self.indices_len[0]
+            assert token_count is not None
+            self._single_lora_mask[:token_count].copy_(self._token_lora_indices[:token_count].eq(0).unsqueeze(1))
         # PunicaWrapperBase computes this only for prefill. Decode must also
         # choose between the active-LoRA and base-only quantized MoE paths.
         self.no_lora = not any(lora_id > 0 for lora_id in mapping.index_mapping)
@@ -216,7 +209,10 @@ class PunicaWrapperNPU(PunicaWrapperBase):
     def _use_sgmv(self) -> bool:
         if not self.is_prefill:
             return False
-        return not (self.ascend_device_type == AscendDeviceType._310P and self._in_graph_mode())
+        # Torch SGMV uses repeat_interleave without output_size, which needs
+        # synchronization to determine the output shape. During capture, use
+        # Torch BGMV with the existing per-token indices. Eager still uses SGMV.
+        return not (self._use_torch_ops and self._in_graph_mode())
 
     def _apply_expand(
         self,
@@ -421,6 +417,31 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         self.add_shrink(buffer, x, lora_a, scale)
         self.add_expand(y, buffer, lora_b, slices, add_inputs=True)
 
+    def get_lora_delta_buffer(
+        self,
+        num_tokens: int,
+        output_size: int,
+        dtype: torch.dtype,
+        device: torch.device,
+    ) -> torch.Tensor:
+        """Return zeroed scratch for serial projection calls on this wrapper.
+
+        The caller must consume the delta before the next request on the same
+        stream. DSA disables compressor stream overlap for LoRA. Sharing by
+        output width avoids retaining a full token buffer for every layer;
+        reserving the token capacity keeps storage stable across graph sizes.
+        """
+        key = (output_size, dtype, device)
+        buffer = self._lora_delta_buffers.get(key)
+        if buffer is None or buffer.shape[0] < num_tokens:
+            buffer = torch.empty(
+                (max(num_tokens, self._max_num_batched_tokens), output_size),
+                dtype=dtype,
+                device=device,
+            )
+            self._lora_delta_buffers[key] = buffer
+        return buffer[:num_tokens].zero_()
+
     def _get_shrink_buffer(
         self,
         n_slices: int,
@@ -460,19 +481,41 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         if len(lora_b_stacked) == 1:
             a_mat = lora_a_stacked[0][0, 0]
             b_mat = lora_b_stacked[0][0, 0, : output_slices[0]].transpose(0, 1)
-        else:
-            assert packed_lora_a is not None and packed_lora_b is not None
-            a_mat = packed_lora_a[0, 0]
-            b_mat = packed_lora_b[0, 0]
+            shrink = torch.matmul(x, a_mat.transpose(0, 1)).mul_(adapter_mask)
+            if scale != 1.0:
+                shrink.mul_(scale)
+            delta = torch.matmul(shrink, b_mat)
+            if add_inputs:
+                y.add_(delta)
+            else:
+                y.copy_(delta)
+            return
 
-        shrink = torch.matmul(x, a_mat.transpose(0, 1)).mul_(adapter_mask)
-        if scale != 1.0:
-            shrink.mul_(scale)
-        delta = torch.matmul(shrink, b_mat)
-        if add_inputs:
-            y.add_(delta)
-        else:
-            y.copy_(delta)
+        if packed_lora_a is not None and packed_lora_b is not None:
+            shrink = torch.matmul(x, packed_lora_a[0, 0].transpose(0, 1)).mul_(adapter_mask)
+            if scale != 1.0:
+                shrink.mul_(scale)
+            delta = torch.matmul(shrink, packed_lora_b[0, 0])
+            if add_inputs:
+                y.add_(delta)
+            else:
+                y.copy_(delta)
+            return
+
+        offset = 0
+        for slice_idx, out_size in enumerate(output_slices):
+            a_mat = lora_a_stacked[slice_idx][0, 0]
+            b_mat = lora_b_stacked[slice_idx][0, 0, :out_size].transpose(0, 1)
+            shrink = torch.matmul(x, a_mat.transpose(0, 1)).mul_(adapter_mask)
+            if scale != 1.0:
+                shrink.mul_(scale)
+            delta = torch.matmul(shrink, b_mat)
+            y_slice = y[:, offset : offset + out_size]
+            if add_inputs:
+                y_slice.add_(delta)
+            else:
+                y_slice.copy_(delta)
+            offset += out_size
 
     def add_lora_fused_moe(
         self,
@@ -588,6 +631,8 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             scale (float): Scaling factor.
             buffer (Optional[torch.Tensor]):Default to None.
         """
+        if self.no_lora:
+            return
         y_org = y
         y = y.view(-1, y.shape[-1])
         x = x.view(-1, x.shape[-1])
