@@ -148,12 +148,27 @@ def filter_skipped_qsa_scales(
 
 def _uses_dspark_block_input(vllm_config: VllmConfig) -> bool:
     spec = getattr(vllm_config, "speculative_config", None)
-    draft_hf_config = getattr(getattr(spec, "draft_model_config", None), "hf_config", None)
-    return (
-        spec is not None
-        and spec.method == "dspark"
-        and getattr(draft_hf_config, "aux_hidden_state", None) == "block_input"
+    if spec is None:
+        return False
+    parallel_config = getattr(vllm_config, "parallel_config", None)
+    if getattr(parallel_config, "pipeline_parallel_size", 1) != 1:
+        return False
+    draft_model_config = getattr(spec, "draft_model_config", None)
+    draft_hf_config = getattr(draft_model_config, "hf_config", None)
+    aux_hidden_state = getattr(draft_hf_config, "aux_hidden_state", None)
+    method = getattr(spec, "method", None)
+    if method == "dspark":
+        return aux_hidden_state == "block_input"
+    if method != "dflash":
+        return False
+    architectures = (
+        getattr(draft_model_config, "architectures", None) or getattr(draft_hf_config, "architectures", None) or ()
     )
+    if "DFlash2DraftModel" not in architectures:
+        return False
+    # Qwen4Exp DFlash2 checkpoints (e.g. specforge sglang exports) omit the
+    # field but consume the post-HC block input, so default to it.
+    return aux_hidden_state in (None, "", "block_input")
 
 
 class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
