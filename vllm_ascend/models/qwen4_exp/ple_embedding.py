@@ -264,6 +264,7 @@ class AscendPLEHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
             Qwen4ExpPLEEmbedding.__init__(self, *args, **kwargs)
             if self._shared is not None:
                 self._attach_shared(vllm_config, kwargs)
+            self._register_lookup_warmup()
         except HostUvaBufferCleanupError as exc:
             # The buffer constructor could not finish assigning _host_table.
             # Preserve its owner without hiding the original cleanup failure.
@@ -283,6 +284,28 @@ class AscendPLEHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
                     self._host_table, initialization_error, cleanup_error
                 ) from cleanup_error
             raise
+
+    def _register_lookup_warmup(self) -> None:
+        if self._quantized:
+            ple_lookup_quantized.register_ple_lookup_quantized_warmup(
+                self.embedding_dim,
+                CHUNK_ROWS,
+                is_mxfp8=self._mxfp8,
+            )
+            return
+        if self._shared is not None:
+            if self._shared.backend == "a3" and self._shared_checkpoint is not None:
+                ple_lookup.register_ple_lookup_warmup(
+                    self.embedding_dim,
+                    self._shared_checkpoint.rows_per_mapping,
+                    global_rows=True,
+                )
+            return
+        ple_lookup.register_ple_lookup_warmup(
+            self.embedding_dim,
+            CHUNK_ROWS,
+            global_rows=False,
+        )
 
     def _attach_shared(self, config, kwargs):
         from vllm_ascend.models.deepseek_v41.engram.shared_pool import SharedPoolClient
