@@ -1081,7 +1081,11 @@ class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
     model_cls = DeepseekV4Model
 
     hf_to_vllm_mapper = WeightsMapper(
-        orig_to_new_regex={re.compile(r"^(?!model)"): "model."},
+        orig_to_new_regex={
+            re.compile(r"^(?!model)"): "model.",
+            # Keep bare LoRA module names (after stripping .lora_{A,B}.weight) on lm_head.
+            re.compile(r"^model\.lm_head$"): "lm_head",
+        },
         orig_to_new_substr={
             ".w1.": ".gate_proj.",
             ".w2.": ".down_proj.",
@@ -1097,8 +1101,19 @@ class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
             "model.head.": "lm_head.",
             "model.lm_head.": "lm_head.",
         },
-        orig_to_new_suffix={".scale": ".weight_scale"},
+        orig_to_new_suffix={
+            ".scale": ".weight_scale",
+            # Bare projection suffixes appear on LoRA module keys after stripping .lora_{A,B}.weight.
+            ".w1": ".gate_proj",
+            ".w2": ".down_proj",
+            ".w3": ".up_proj",
+        },
     )
+
+    @classmethod
+    def build_lora_weights_mapper(cls) -> WeightsMapper:
+        """Return the weights mapper used to align HF text LoRA keys with this module tree."""
+        return cls.hf_to_vllm_mapper
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
