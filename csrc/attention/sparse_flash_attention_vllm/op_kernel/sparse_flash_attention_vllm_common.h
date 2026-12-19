@@ -189,6 +189,7 @@ struct ConstInfo {
     // sparse attr
     int64_t sparseBlockSize = 0;
     uint32_t sparseBlockCount = 0;
+    bool enableS512Fast = false;
 };
 
 struct MSplitInfo {
