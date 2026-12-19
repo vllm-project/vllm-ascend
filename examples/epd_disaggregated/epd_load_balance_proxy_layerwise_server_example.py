@@ -106,6 +106,7 @@ import functools
 import heapq
 import io
 import ipaddress
+import json
 import math
 import os
 import sys
@@ -375,6 +376,44 @@ def with_cancellation(handler_func):
 app = FastAPI(lifespan=lifespan)
 
 
+async def send_request_to_service(
+    client: httpx.AsyncClient,
+    prefiller_id: int,
+    endpoint: str,
+    req_data: dict,
+    request_id: str,
+    max_retries: int = 3,
+    base_delay: float = 0.2,
+):
+    proxy_state.acquire_aborted_prefiller_requests(prefiller_id)
+    req_data = req_data.copy()
+    req_data["stream"] = False
+    req_data["max_tokens"] = 1
+    req_data["min_tokens"] = 1
+    if "max_completion_tokens" in req_data:
+        req_data["max_completion_tokens"] = 1
+    if "stream_options" in req_data:
+        del req_data["stream_options"]
+    headers = {"Authorization": f"Bearer {os.environ.get('OPENAI_API_KEY')}", "X-Request-Id": request_id}
+    last_exc = None
+    for attempt in range(1, max_retries + 1):
+        try:
+            response = await client.post(endpoint, json=req_data, headers=headers)
+            response.raise_for_status()
+            if request_id in proxy_state.req_id_future:
+                result_future = proxy_state.req_id_future[request_id]
+                result_future.set_result(response.json()["kv_transfer_params"])
+            return
+        except (httpx.RequestError, httpx.HTTPStatusError) as e:
+            logger.warning("Attempt %s failed for %s: %s", attempt, endpoint, str(e))
+            last_exc = e
+            if attempt < max_retries:
+                await asyncio.sleep(base_delay * (2 ** (attempt - 1)))
+            else:
+                logger.error("All %s attempts failed for %s.", max_retries, endpoint)
+                raise last_exc
+
+
 async def send_request_to_encode_service(
     client: httpx.AsyncClient,
     encoder_id: int,
@@ -482,7 +521,6 @@ def parse_jpeg_size(data: bytes):
 
         marker = data[idx + 1]
 
-        # 跳过填充字节
         if marker == 0xFF:
             idx += 1
             continue
@@ -579,6 +617,38 @@ def calculate_messages_size(ori_req_data, ori_req_body, image_root: Path | None 
             elif content_type == "video_url":
                 stats["mul_token"] += len(ori_req_body) * 32
     return stats
+
+
+def _append_generated_to_last_user_message(messages, generated_token: str) -> str:
+    """Append a continuation to the last user turn, keeping multimodal content intact.
+
+    Recompute must not rebuild the request by flattening content into a string:
+    that discards image_url parts and assumes messages[0] is the user prompt, which
+    breaks whenever a system message comes first.
+    """
+    for msg in reversed(messages):
+        if not isinstance(msg, dict) or msg.get("role") != "user":
+            continue
+        content = msg.get("content")
+        if isinstance(content, str):
+            msg["content"] = content + generated_token
+            return generated_token
+        if isinstance(content, list):
+            text_item = next(
+                (
+                    item
+                    for item in reversed(content)
+                    if isinstance(item, dict) and item.get("type") == "text"
+                ),
+                None,
+            )
+            if text_item is not None:
+                text_item["text"] = text_item.get("text", "") + generated_token
+            else:
+                content.append({"type": "text", "text": generated_token})
+            return generated_token
+    messages.append({"role": "user", "content": generated_token})
+    return generated_token
 
 
 def get_api_request_id(api, req_id):
@@ -680,24 +750,100 @@ async def _handle_completions(api: str, request: Request):
             logger.debug("Decoder score: %f", decoder_score)
             # Use the prefiller's kv_transfer_params to select decoder
             decoder_idx = proxy_state.select_decoder(decoder_score)
-            print("d", decoder_idx, decoder_score)
+
             decoder = proxy_state.decoders[decoder_idx]
             # logger.debug("Using %s %s", prefiller.url, decoder.url)
             # Stream response from decoder
             released_kv = False
 
+            # Record request info for recompute
+            stream_flag = bool(req_data.get("stream", False))
+            chat_flag = "messages" in req_data
+            if "prompt" in req_data:
+                origin_prompt = req_data["prompt"]
+            elif chat_flag:
+                messages = req_data["messages"]
+                origin_prompt = None
+            else:
+                origin_prompt = ""
+            # refer to vLLM sampling_params: max_token default value
+            origin_max_tokens = req_data.get("max_tokens", 16)
+
             async def generate_stream():
                 nonlocal released_kv
+                generated_token = ""
+                released_kv = False
+                retry_count = 0
+                retry = True
+                completion_tokens = 0
+                # Only one await per chunk, minimal logic in loop
                 try:
-                    async for chunk in stream_service_response_with_retry(
-                        decoder.client,
-                        api,
-                        req_data,
-                        request_id=request_id,
-                        max_retries=global_args.max_retries,
-                        base_delay=global_args.retry_delay,
-                    ):
-                        yield chunk
+                    while retry:
+                        retry = False
+                        async for chunk in stream_service_response_with_retry(
+                            decoder.client,
+                            api,
+                            req_data,
+                            request_id=request_id,
+                            max_retries=global_args.max_retries,
+                            base_delay=global_args.retry_delay,
+                        ):
+                            try:
+                                chunk_str = chunk.decode("utf-8").strip()
+                            except UnicodeDecodeError:
+                                logger.debug("Skipping chunk: %s", chunk)
+                                yield chunk
+                                continue
+                            if not chunk_str:
+                                continue
+                            if chunk_str.startswith("data: "):
+                                chunk_str = chunk_str[len("data: ") :]
+                            try:
+                                chunk_json = json.loads(chunk_str)
+                            except json.JSONDecodeError:
+                                # if chunk is [done], skip it.
+                                logger.debug("Skipping chunk: %s", chunk_str)
+                                yield chunk
+                                continue
+                            choices = chunk_json.get("choices", [])
+                            if not choices:
+                                yield chunk
+                                continue
+
+                            choice = choices[0]
+                            delta = choice.get("delta") or {}
+                            message = choice.get("message") or {}
+                            content = delta.get("content") or message.get("content") or choice.get("text") or ""
+                            generated_token += content
+
+                            stop_reason = choice.get("stop_reason")
+                            usage = chunk_json.get("usage", {})
+                            completion_tokens = (
+                                (completion_tokens + 1)
+                                if stream_flag
+                                else (completion_tokens + usage.get("completion_tokens"))
+                            )
+                            if stop_reason == "recomputed":
+                                retry = True
+                                retry_count += 1
+                                if chat_flag:
+                                    # Append the continuation to the last user message
+                                    # instead of replacing messages[0]. Overwriting it
+                                    # with a plain string drops image_url items (breaking
+                                    # multimodal recompute) and corrupts the system
+                                    # message whenever one precedes the user turn.
+                                    _append_generated_to_last_user_message(messages, generated_token)
+                                else:
+                                    req_data["prompt"] = origin_prompt + generated_token
+                                req_data["max_tokens"] = origin_max_tokens - completion_tokens + retry_count
+                                break
+                            if retry_count > 0 and not stream_flag:
+                                if chat_flag:
+                                    choice["message"]["content"] = generated_token
+                                else:
+                                    choice["text"] = generated_token
+                                chunk = json.dumps(chunk_json).encode("utf-8")
+                            yield chunk
                 except Exception as e:
                     logger.error(
                         "Error during streaming from decoder %s: %s the aborted request %s "
@@ -710,8 +856,10 @@ async def _handle_completions(api: str, request: Request):
                 # After streaming done, release tokens
                 proxy_state.release_decoder(decoder_idx, decoder_score)
 
-            return StreamingResponse(generate_stream(), media_type="application/json")
-
+            if stream_flag:
+                return StreamingResponse(generate_stream(), media_type="text/event-stream")
+            else:
+                return StreamingResponse(generate_stream(), media_type="application/json")
     except Exception as e:
         import traceback
 
@@ -745,43 +893,6 @@ async def healthcheck():
     }
 
 
-async def send_request_to_service(
-    client: httpx.AsyncClient,
-    prefiller_id: int,
-    endpoint: str,
-    req_data: dict,
-    request_id: str,
-    max_retries: int = 3,
-    base_delay: float = 0.2,
-):
-    req_data = req_data.copy()
-    req_data["stream"] = False
-    req_data["max_tokens"] = 1
-    req_data["min_tokens"] = 1
-    if "max_completion_tokens" in req_data:
-        req_data["max_completion_tokens"] = 1
-    if "stream_options" in req_data:
-        del req_data["stream_options"]
-    headers = {"Authorization": f"Bearer {os.environ.get('OPENAI_API_KEY')}", "X-Request-Id": request_id}
-    last_exc = None
-    for attempt in range(1, max_retries + 1):
-        try:
-            response = await client.post(endpoint, json=req_data, headers=headers)
-            response.raise_for_status()
-            if request_id in proxy_state.req_id_future:
-                result_future = proxy_state.req_id_future[request_id]
-                result_future.set_result(response.json()["kv_transfer_params"])
-            return
-        except (httpx.RequestError, httpx.HTTPStatusError) as e:
-            logger.warning("Attempt %s failed for %s: %s", attempt, endpoint, e)
-            last_exc = e
-            if attempt < max_retries:
-                await asyncio.sleep(base_delay * (2 ** (attempt - 1)))
-            else:
-                logger.error("All %s attempts failed for %s.", max_retries, endpoint)
-                raise last_exc
-
-
 @app.post("/v1/metaserver")
 async def metaserver(request: Request):
     try:
@@ -789,7 +900,6 @@ async def metaserver(request: Request):
 
         request_id = kv_transfer_params["request_id"]
         assert request_id in proxy_state.req_data_dict
-
         req_data, token_score, api = proxy_state.req_data_dict[request_id]
         request_id = get_origin_request_id(api, request_id)
         req_data["kv_transfer_params"] = kv_transfer_params
@@ -829,7 +939,6 @@ async def _forward_profile(
     try:
         resp = await client.post(url, json=req_data, headers=headers, timeout=10.0)
         resp.raise_for_status()
-        # 直接返回 httpx.Response，保持原始格式
         return service_name, idx, {"status_code": resp.status_code, "body": resp.text}
     except Exception as e:
         return service_name, idx, {"error": str(e)}
