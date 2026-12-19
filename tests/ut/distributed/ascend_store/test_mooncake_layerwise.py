@@ -377,10 +377,11 @@ class TestMooncakeWorkerSessionPreparation(unittest.TestCase):
 
                 self.assertEqual(submitted, expected)
 
-    def test_first_get_is_queued_before_put_preparation_and_only_once(self):
+    def _make_first_layer_prefetch_step(self) -> tuple[LayerwiseKVPoolWorker, AscendConnectorMetadata]:
         worker = self._make_prefetch_worker(2)
         worker.num_prefetch_layers = 2
         worker.vllm_config = SimpleNamespace(model_config=SimpleNamespace(enforce_eager=True))
+        worker._load_session_lock = threading.Lock()
         worker.wait_for_previous_save = MagicMock()
         worker._compute_reachable_store_masks = MagicMock(return_value=None)
         worker._groups_for_layerwise_transfer = lambda layer: [(0, layer)]
@@ -398,6 +399,10 @@ class TestMooncakeWorkerSessionPreparation(unittest.TestCase):
                 load_spec=LoadSpec(0, num_blocks * worker.block_size, can_load=True),
             )
         )
+        return worker, metadata
+
+    def test_first_get_is_queued_before_put_preparation_and_only_once(self):
+        worker, metadata = self._make_first_layer_prefetch_step()
         order = []
 
         def start_get(keys, *args, **kwargs):
@@ -424,6 +429,52 @@ class TestMooncakeWorkerSessionPreparation(unittest.TestCase):
         self.assertIs(first_load.compute_boundary, boundary)
         self.assertIs(worker.layer_load_tasks[0][0].shared_block_data, worker.layer_load_tasks[1][0].shared_block_data)
         worker.kv_recv_thread.build_shared_data.assert_called_once()
+
+    def test_first_get_preparation_failure_allows_retry(self):
+        for failure_point in ("record", "enqueue", "prepare_put"):
+            with self.subTest(failure_point=failure_point):
+                worker, metadata = self._make_first_layer_prefetch_step()
+                first_layer_finished = worker.layer_load_finished_events[0]
+                # The receiver signals completion while the aborted queue drains.
+                worker._drain_attention_transfers = MagicMock(
+                    side_effect=lambda *, full, done=first_layer_finished: done.set()
+                )
+                worker.m_store.batch_get_start.side_effect = lambda keys: [0] * len(keys)
+                worker.m_store.batch_get_end.return_value = 0
+                boundary = MagicMock()
+                prepare_put = MagicMock()
+                failing_call = {
+                    "record": boundary.record,
+                    "enqueue": worker.kv_recv_thread.add_request,
+                    "prepare_put": prepare_put,
+                }[failure_point]
+                failing_call.side_effect = [RuntimeError("first GET setup failed"), None]
+
+                with (
+                    patch.object(pool_worker, "is_forward_context_available", return_value=True),
+                    patch.object(pool_worker, "get_forward_context", return_value=SimpleNamespace(attn_metadata={})),
+                    patch.object(pool_worker.torch.npu, "Event", return_value=boundary),
+                    patch.object(worker._data_plane, "_prepare_single_put_session", prepare_put),
+                ):
+                    with self.assertRaisesRegex(RuntimeError, "first GET setup failed"):
+                        worker.prepare_layerwise_step(metadata)
+
+                    self.assertTrue(worker._layer_load_aborted.is_set())
+                    if failure_point == "prepare_put":
+                        worker._drain_attention_transfers.assert_called_once_with(full=True)
+                        worker.kv_recv_thread.add_request.assert_called_once()
+                    else:
+                        worker._drain_attention_transfers.assert_not_called()
+                    opened_keys = worker.m_store.batch_get_start.call_args.args[0]
+                    worker.m_store.batch_get_end.assert_called_once_with(opened_keys)
+                    self.assertFalse(first_layer_finished.is_set())
+
+                    worker.kv_recv_thread.add_request.reset_mock()
+                    worker.prepare_layerwise_step(metadata)
+                    self.assertFalse(worker._layer_load_aborted.is_set())
+                    self.assertFalse(first_layer_finished.is_set())
+                    worker.kv_recv_thread.add_request.assert_called_once()
+                    self.assertEqual(worker.kv_recv_thread.add_request.call_args.args[0].layer_id, 0)
 
     def test_sessions_submit_all_keys_and_skip_empty_batches(self):
         worker = self._make_worker()

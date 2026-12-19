@@ -733,13 +733,17 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             try:
                 self.process_layer_data(metadata.requests, store_masks=store_masks, prefetch_first_layer=True)
             except Exception:
+                self._layer_load_aborted.set()
                 if self.next_layer_to_submit:
-                    self._layer_load_aborted.set()
-                    # The early GET can outlive a failure in PUT preparation.
                     with suppress(Exception):
                         self._drain_attention_transfers(full=True)
-                    with suppress(Exception):
-                        self._data_plane.finish_sessions()
+                    # The receiver signals even an aborted GET. Clear it after the drain
+                    # so a retry waits for its own first layer.
+                    assert self.layer_load_finished_events is not None
+                    self.layer_load_finished_events[0].clear()
+                # GET sessions open before the prefetch event is recorded.
+                with suppress(Exception):
+                    self._data_plane.finish_sessions()
                 raise
         else:
             self.process_layer_data(metadata.requests, store_masks=store_masks)
@@ -747,10 +751,10 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
     def _supports_independent_mooncake_prefetch(self) -> bool:
         return (
             getattr(self, "use_block_key_layerwise", False)
+            and not self.layerwise_offload
             and self.kv_role == "kv_producer"
             and self.num_kv_cache_groups == 1
             and not self.use_kvpp
-            and not self.layerwise_offload
             and not self.has_shared_kv
             and self._dflash_draft_start_layer is None
         )
@@ -781,7 +785,6 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         # Wait on the receiver so PUT preparation can continue on this thread.
         boundary = torch.npu.Event()
         boundary.record()
-        self.next_layer_to_submit = 1
         recv_thread.add_request(
             LayerLoadTask(
                 wait_for_save_layers=(),
@@ -791,6 +794,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                 uses_scheduler_lease=self._uses_scheduler_lease,
             )
         )
+        self.next_layer_to_submit = 1
 
     def _is_layerwise_save_leader(self) -> bool:
         """Elect the writer for the backend's KV layout."""
