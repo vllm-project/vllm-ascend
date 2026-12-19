@@ -31,9 +31,10 @@ from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.distributed import get_pcp_group
 from vllm.distributed.parallel_state import GroupCoordinator
 from vllm.forward_context import get_forward_context
+from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.layers.mamba.gdn.base import GatedDeltaNetAttention
 from vllm.model_executor.layers.mamba.mamba_utils import MambaStateShapeCalculator
-from vllm.model_executor.utils import replace_parameter
+from vllm.model_executor.utils import refill_derived, replace_parameter
 from vllm.third_party.flash_linear_attention.ops.fused_recurrent import fused_recurrent_gated_delta_rule
 from vllm.third_party.flash_linear_attention.ops.l2norm import l2norm_fwd
 from vllm.triton_utils import triton
@@ -64,9 +65,10 @@ from vllm_ascend.ops.triton.mamba.causal_conv1d import causal_conv1d_update_varl
 from vllm_ascend.ops.triton.mamba.state_index import gather_ssm_states, scatter_ssm_states_
 from vllm_ascend.ops.triton.qwen4_exp.fused_gdn_prepare import fused_gdn_prepare
 from vllm_ascend.ops.triton.qwen4_exp.gdn_layer_norm_scatter import gdn_layer_norm_scatter_npu
-from vllm_ascend.utils import npu_stream_switch
+from vllm_ascend.utils import maybe_trans_nz, npu_stream_switch
 
 _PACKED_CONV_WEIGHT_NAME = "ascend_conv1d_weight"
+_FUSED_IN_PROJ_MAX_TOKENS = 128
 _GDN_BA_STREAM: torch.npu.Stream | None = None
 
 
@@ -139,6 +141,107 @@ def _refresh_recurrent_gate_bias(layer: nn.Module) -> None:
         bias.copy_(layer.dt_bias)
 
 
+def _can_fuse_in_proj_qkvz_ba(layer: nn.Module) -> bool:
+    """Whether ``in_proj_qkvz`` and ``in_proj_ba`` can share one BF16 GEMM."""
+    if (
+        hasattr(layer, "in_proj_qkv")
+        or getattr(layer, "gqa_interleaved_layout", True)
+        or not getattr(layer, "use_packed_gdn", False)
+    ):
+        return False
+    p_qkvz = getattr(layer, "in_proj_qkvz", None)
+    p_ba = getattr(layer, "in_proj_ba", None)
+    if p_qkvz is None or p_ba is None:
+        return False
+    for proj in (p_qkvz, p_ba):
+        if (
+            hasattr(proj, "base_layer")
+            or getattr(proj, "bias", None) is not None
+            or hasattr(proj, "weight_scale")
+            or not hasattr(proj, "weight")
+        ):
+            return False
+        qm = getattr(proj, "quant_method", None)
+        if qm is not None and not isinstance(qm, UnquantizedLinearMethod):
+            return False
+    w_q = p_qkvz.weight.detach()
+    w_b = p_ba.weight.detach()
+    return (
+        not w_q.is_meta
+        and not w_b.is_meta
+        and w_q.dtype == torch.bfloat16
+        and w_b.dtype == torch.bfloat16
+        and w_q.device == w_b.device
+        and w_q.ndim == 2
+        and w_b.ndim == 2
+        and w_q.shape[0] > 0
+        and w_b.shape[0] > 0
+        and w_q.shape[1] == w_b.shape[1]
+    )
+
+
+@torch.no_grad()
+def _refresh_fused_in_proj_qkvz_ba(layer: nn.Module) -> bool:
+    """Build or update the fused ``[K, N_qkvz + N_ba (+pad)]`` projection weight.
+
+    Uses ``refill_derived`` so same-shape reloads keep ACLGraph buffer addresses.
+    """
+    if not _can_fuse_in_proj_qkvz_ba(layer):
+        layer._fused_in_proj_qkvz_ba_weight_t = None
+        layer._fused_in_proj_qkvz_n = 0
+        layer._fused_in_proj_ba_n = 0
+        return False
+
+    w_q = layer.in_proj_qkvz.weight.detach()
+    w_b = layer.in_proj_ba.weight.detach()
+    w_cat = torch.cat([w_q, w_b], dim=0)
+    pad_rows = (16 - (int(w_cat.shape[0]) % 16)) % 16
+    if pad_rows:
+        w_cat = torch.cat(
+            [w_cat, torch.zeros((pad_rows, w_cat.shape[1]), dtype=w_cat.dtype, device=w_cat.device)],
+            dim=0,
+        )
+    w_t = w_cat.transpose(0, 1).contiguous()
+    skip_nz = getattr(layer.in_proj_qkvz, "skip_weight_nz_conversion", False) or getattr(
+        layer.in_proj_ba, "skip_weight_nz_conversion", False
+    )
+    if w_t.device.type == "npu" and not skip_nz and w_t.shape[0] % 16 == 0 and w_t.shape[1] % 16 == 0:
+        w_t = maybe_trans_nz(w_t)
+    refill_derived(layer, "_fused_in_proj_qkvz_ba_weight_t", w_t)
+    layer._fused_in_proj_qkvz_n = int(w_q.shape[0])
+    layer._fused_in_proj_ba_n = int(w_b.shape[0])
+    return True
+
+
+def _hook_fused_in_proj_refresh(layer: nn.Module) -> None:
+    """Hook ``in_proj_qkvz`` and ``in_proj_ba`` post-load processing to refresh fused weights."""
+    for attr in ("in_proj_qkvz", "in_proj_ba"):
+        proj = getattr(layer, attr, None)
+        qm = getattr(proj, "quant_method", None)
+        orig_proc = getattr(qm, "process_weights_after_loading", None)
+        if proj is None or qm is None or orig_proc is None:
+            continue
+        owners: dict[int, nn.Module] | None = getattr(orig_proc, "_fused_in_proj_owners", None)
+        if owners is not None:
+            owners[id(proj)] = layer
+            continue
+        owners = {id(proj): layer}
+
+        @wraps(orig_proc)
+        def process_and_refresh_fused(*args, _orig=orig_proc, _owners=owners, **kwargs):
+            result = _orig(*args, **kwargs)
+            target_layer = next(
+                (arg for arg in (*args, *kwargs.values()) if isinstance(arg, nn.Module) and id(arg) in _owners),
+                None,
+            )
+            if target_layer is not None:
+                _refresh_fused_in_proj_qkvz_ba(_owners[id(target_layer)])
+            return result
+
+        process_and_refresh_fused._fused_in_proj_owners = owners  # type: ignore[attr-defined]
+        qm.process_weights_after_loading = process_and_refresh_fused
+
+
 def refresh_recurrent_gate_biases(model: nn.Module) -> None:
     """Refresh derived gate constants after a completed weight update.
 
@@ -147,6 +250,7 @@ def refresh_recurrent_gate_biases(model: nn.Module) -> None:
     """
     for layer in model.modules():
         _refresh_recurrent_gate_bias(layer)
+        _refresh_fused_in_proj_qkvz_ba(layer)
 
 
 def initialize_packed_conv_weight(layer: nn.Module) -> None:
@@ -182,6 +286,7 @@ def initialize_packed_conv_weight(layer: nn.Module) -> None:
             persistent=False,
         )
 
+    _hook_fused_in_proj_refresh(layer)
     quant_method = getattr(conv1d, "quant_method", None)
     if quant_method is None:
         return
@@ -194,6 +299,7 @@ def initialize_packed_conv_weight(layer: nn.Module) -> None:
         result = process_weights_after_loading(*args, **kwargs)
         _pack_conv_weights(conv1d)
         _refresh_recurrent_gate_bias(layer)
+        _refresh_fused_in_proj_qkvz_ba(layer)
         return result
 
     quant_method.process_weights_after_loading = process_weights_and_pack
@@ -244,6 +350,7 @@ def shard_gdn_heads_over_pcp(
         quant_config=layer.quant_config,
         prefix=f"{prefix}.in_proj_ba",
     )
+    _hook_fused_in_proj_refresh(layer)
     loader = mamba_v2_sharded_weight_loader([(layer.num_v_heads, 0, False)], layer.tp_size, layer.tp_rank)
     local_heads = layer.num_v_heads // layer.tp_size
     for name in ("dt_bias", "A_log"):
@@ -413,6 +520,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         """Refresh the kernel-layout convolution parameter in place."""
         _pack_conv_weights(_get_base_conv1d(self))
         _refresh_recurrent_gate_bias(self)
+        _refresh_fused_in_proj_qkvz_ba(self)
 
     # Cached fused-op availability probe result, shared across all layers so the
     # smoke call runs at most once per process.
@@ -610,7 +718,23 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             a = a.contiguous()
         else:
             if not self.gqa_interleaved_layout and getattr(self, "use_packed_gdn", False):
-                if torch.compiler.is_compiling():
+                fused_w_t = getattr(self, "_fused_in_proj_qkvz_ba_weight_t", None)
+                if (
+                    fused_w_t is not None
+                    and not torch.compiler.is_compiling()
+                    and hidden_states.ndim == 2
+                    and 0 < hidden_states.size(0) <= _FUSED_IN_PROJ_MAX_TOKENS
+                    and hidden_states.dtype == fused_w_t.dtype
+                    and hidden_states.device == fused_w_t.device
+                ):
+                    # Single-GEMM decode/verify fusion avoids the multi-stream
+                    # fork-join and second tiny-M Cube launch; large prefills
+                    # keep dual-stream overlap where in_proj_qkvz hides ba.
+                    fused = torch.matmul(hidden_states, fused_w_t)
+                    qkvz_n = self._fused_in_proj_qkvz_n
+                    packed_qkvz = fused[:, :qkvz_n]
+                    packed_ba = fused[:, qkvz_n : qkvz_n + self._fused_in_proj_ba_n]
+                elif torch.compiler.is_compiling():
                     # Stream/event lifetime operations are eager-only and cannot
                     # be represented in the FX graph used for ACLGraph capture.
                     packed_qkvz, _ = self.in_proj_qkvz(hidden_states)
