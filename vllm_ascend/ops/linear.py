@@ -45,6 +45,8 @@ from vllm.model_executor.layers.quantization.base_config import QuantizationConf
 from vllm.model_executor.utils import replace_parameter, set_weight_attrs
 from vllm.utils.torch_utils import direct_register_custom_op
 
+from vllm_ascend.device.device_config import get_ascend_device_type
+from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import HardwareCapability, WeightLayoutPolicy, get_current_hardware_profile
 from vllm_ascend.ops.linear_op import get_parallel_op, get_replicated_op
 from vllm_ascend.utils import is_internal_npu_format, maybe_trans_nz, vllm_version_is
@@ -56,6 +58,20 @@ def unquantized_gemm(
     weight: torch.Tensor,
     bias: torch.Tensor | None = None,
 ) -> torch.Tensor:
+    # Use a single non-grouped GEMM through the A5 GMM kernel so that
+    # changes in token count do not switch the reduction order.
+    if (
+        x.device.type == "npu"
+        and x.ndim == 2
+        and weight.shape == (2048, 4096)
+        and x.dtype == weight.dtype == torch.bfloat16
+        and bias is None
+        and x.shape[0] > 32
+        and get_ascend_device_type() is AscendDeviceType.A5
+    ):
+        import torch_npu as npu_ops
+
+        return npu_ops.npu_grouped_matmul([x], [weight.t()], split_item=0, group_type=-1)[0]
     return torch.nn.functional.linear(x, weight, bias)
 
 
