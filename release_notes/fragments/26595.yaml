@@ -1,0 +1,6 @@
+pr: 26595
+entries:
+  - category: performance
+    text: >
+      Large padded structured-output verification batches on Ascend A2 spend
+      less time applying grammar masks to BF16 and FP32 logits.
