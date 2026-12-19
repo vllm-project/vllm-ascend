@@ -921,11 +921,6 @@ msgid "Expected result: the import command exits with status `0`."
 msgstr "预期结果：导入命令以状态码 `0` 退出。"
 
 msgid ""
-"#### 5.3.2 Configure the Metadata Service {: #532-configure-the-metadata-"
-"service }"
-msgstr "#### 5.3.2 配置元数据服务 {: #532-configure-the-metadata-service }"
-
-msgid ""
 "The pool uses two kinds of configuration files, read by different processes:"
 msgstr "池化使用两类配置文件，分别由不同的进程读取："
 
@@ -1495,11 +1490,6 @@ msgstr ""
 "中的相同（客户端不设置 `metrics_url`），额外的行使该节点成为池客户端；节点之间只有 `<HCCL_IF_IP>` 不同："
 
 msgid ""
-"### Container Start Fails with a Glibc Version Error {: #docker-runtime-"
-"glibc-faq }"
-msgstr "### 容器启动失败，出现 Glibc 版本错误 {: #docker-runtime-glibc-faq }"
-
-msgid ""
 "{% include "
 "\"getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md\" %}"
 msgstr ""
@@ -1539,3 +1529,17 @@ msgid ""
 msgstr ""
 "Step-5-Preview 从 **vLLM Ascend v0.34.0** 开始支持。本文档基于 **vLLM Ascend v0.34.0** "
 "编写。如需使用最新特性，建议使用最新的候选发布版本或正式版本。"
+
+msgid ""
+"Alternatively, use the MindIE-Motor Coordinator as the inference proxy for "
+"PD disaggregation."
+msgstr "或者，使用 MindIE-Motor Coordinator 作为 PD 分离的推理代理。"
+
+msgid ""
+"#### 5.3.2 Configure the MetaService {: #532-configure-the-metaservice }"
+msgstr "#### 5.3.2 配置 MetaService {: #532-configure-the-metaservice }"
+
+msgid ""
+"### Container Start Fails with a glibc Version Error {: #docker-runtime-"
+"glibc-faq }"
+msgstr "### 容器启动失败并提示 glibc 版本错误 {: #docker-runtime-glibc-faq }"
