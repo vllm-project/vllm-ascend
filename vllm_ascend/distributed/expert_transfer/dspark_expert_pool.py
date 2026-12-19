@@ -66,6 +66,7 @@ class DSparkExpertPool:
         *,
         num_speculative_tokens: int,
         num_device_experts: int,
+        replay_roles: bool = False,
     ):
         self.protected_positions = protected_positions
         self.suffix_experts = suffix_experts
@@ -73,6 +74,11 @@ class DSparkExpertPool:
         # Size only the reusable scratch. Graph admission remains with expert offload.
         self.workspace_rows = min(capacity, num_device_experts // TOP_K)
         self.roles = torch.empty(capacity, dtype=torch.int32, device=device)
+        # The host roles this batch was prepared from; None until the first batch.
+        self.role_values: np.ndarray | None = None
+        # Set when a consumer reads roles off the execution stream for a step the pool itself
+        # does not restrict.
+        self.replay_roles = replay_roles
         self.workspaces: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
         self.active = False
         self.has_native_rows = False
@@ -89,14 +95,19 @@ class DSparkExpertPool:
             padded_rows=self.num_rows,
             protected_positions=self.protected_positions,
         )
+        self.role_values = values
         self.active = bool(np.any(values == RESTRICTED))
         self.has_native_rows = self.active and bool(np.any(values[: batch.num_tokens] == UNRESTRICTED))
-        if self.active:
+        if self.active or self.replay_roles:
             source = torch.from_numpy(values)
             # Stage each submission independently so a later step cannot
             # overwrite host memory while an asynchronous copy is pending.
             if self.roles.device.type == "npu":
                 source = source.pin_memory()
+            # Staged for every step a replay consumer exists, restricted rows or none: the device
+            # buffer is what a consumer reading roles on the execution stream sees, and a step
+            # that leaves it untouched would hand that consumer the roles of whichever step last
+            # had a restricted row.
             self.roles[: self.num_rows].copy_(source, non_blocking=True)
 
     def prepare(self, batch) -> None:

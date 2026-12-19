@@ -10,6 +10,7 @@ from functools import partial
 from itertools import takewhile
 from typing import TYPE_CHECKING, cast
 
+import numpy as np
 import torch
 from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import get_forward_context
@@ -20,6 +21,7 @@ from .expert_offload_config import validate_expert_offload_layer
 from .expert_offload_utils import ExpertMapBuffer, ExpertWeightView, PreparedExpertTensor
 from .expert_weight_transfer import TorchExpertTransfer
 from .lrc_policy import LRCExpertCachePolicy
+from .resident_substitution import ResidentSubstitution
 
 if TYPE_CHECKING:
     from vllm_ascend.distributed.expert_transfer.dspark_expert_pool import DSparkExpertPool
@@ -150,6 +152,10 @@ class HostExpertStore:
 class LayerOffloadBinding:
     """Constructed with its target layer; the runner adopts it after loading."""
 
+    # A class attribute, so a binding assembled attribute by attribute reports exact offload
+    # rather than raising. initialize_storage sets the instance's own value.
+    resident_substitution: ResidentSubstitution | None = None
+
     def __init__(
         self,
         layer,
@@ -163,6 +169,7 @@ class LayerOffloadBinding:
         cache_router_weight: float = 0.3,
         cache_age_weight: float = 0.01,
         cache_stats_log_interval: int = 0,
+        substitution_band: float = 0.04,
     ) -> None:
         if not isinstance(cache_recent_window, int) or cache_recent_window < 1:
             raise ValueError("cache_recent_window must be a positive integer")
@@ -178,6 +185,12 @@ class LayerOffloadBinding:
                 raise ValueError(f"{name} must be finite and >= 0")
         if not isinstance(cache_stats_log_interval, int) or cache_stats_log_interval < 0:
             raise ValueError("cache_stats_log_interval must be a non-negative integer")
+        if (
+            isinstance(substitution_band, bool)
+            or not math.isfinite(substitution_band)
+            or not 0.0 < substitution_band <= 1.0
+        ):
+            raise ValueError("substitution_band must be finite and in (0, 1]")
 
         validate_expert_offload_layer(expert_offload_config, layer.local_num_experts, layer.top_k)
         if layer.moe_config.is_sequence_parallel or layer.moe_config.has_bias:
@@ -188,6 +201,8 @@ class LayerOffloadBinding:
         self.num_experts = layer.local_num_experts
         self.num_slots = expert_offload_config.num_device_experts
         self.top_k = layer.top_k
+        # The config says only whether substitution runs; None is what keeps offload exact.
+        self.substitution_threshold = substitution_band if expert_offload_config.resident_substitution else None
         self.device = torch.device(layer.moe_config.device)
         self.adapter = MXFPExpertAdapter(layer, quant_scheme)
         self.host_store = HostExpertStore(layer, self.adapter.tensor_names)
@@ -197,6 +212,7 @@ class LayerOffloadBinding:
         self.resident: dict[str, torch.Tensor] = {}
         self.mapping: ExpertMapBuffer | None = None
         self.topk_ids_cpu: torch.Tensor
+        self._topk_ids_array: np.ndarray
         self.lrc = LRCExpertCachePolicy(
             num_layers=1,
             num_experts=self.num_experts,
@@ -213,13 +229,45 @@ class LayerOffloadBinding:
         self.observation_tokens_cpu: torch.Tensor | None = None
         self.cache_stats_log_interval = cache_stats_log_interval
         self.cache_calls = self.cache_hits = self.cache_misses = self.cache_fallbacks = 0
-        self.cache_loads = self.cache_h2d_bytes = 0
+        self.cache_substituted_misses = self.cache_loads = self.cache_h2d_bytes = 0
 
     @property
     def dspark_expert_pool(self) -> DSparkExpertPool | None:
         if self._uses_dspark_expert_pool and self.manager is not None:
             return self.manager.dspark_expert_pool
         return None
+
+    def restricted_rows(self, rows: int) -> np.ndarray | None:
+        """Rows whose routes the DSpark expert pool restricted, or None when none are.
+
+        A restricted row's routes come from the pool's shared candidates, so they are not the
+        row's own highest scoring experts and cannot be ranked against a substitution boundary.
+        """
+        pool = self.dspark_expert_pool
+        if pool is None or not pool.active:
+            return None
+        # Imported here, not at module scope: the pool's kernels pull in Triton, and a run
+        # without a pool returns above without ever reaching this.
+        from vllm_ascend.ops.triton.deepseek_expert_pool import RESTRICTED
+
+        roles = pool.role_values
+        if roles is None or roles.shape[0] < rows:
+            raise ValueError("DSpark token roles do not cover this step's routed rows")
+        return roles[:rows] == RESTRICTED
+
+    def staged_restricted_rows(self, rows: int) -> np.ndarray | None:
+        """Restricted rows as the roles staged for this step report them, for the graph callback.
+
+        The callback runs on a report thread while the main thread may already be preparing the
+        next batch, so the pool's own role array and its active flag describe whichever step that
+        thread has reached, not this one. The staged copy is written on the execution stream
+        ahead of the replay that reads it, which is what makes it this step's.
+        """
+        if self.dspark_expert_pool is None or self.resident_substitution is None:
+            return None
+        from vllm_ascend.ops.triton.deepseek_expert_pool import RESTRICTED
+
+        return self.resident_substitution.staged_roles(rows) == RESTRICTED
 
     def initialize_storage(self, layer) -> None:
         self.host_store.copy_from_layer(layer, pin_memory=self.device.type == "npu")
@@ -232,6 +280,8 @@ class LayerOffloadBinding:
         self.topk_ids_cpu = torch.empty(
             self.num_slots, dtype=torch.int32, device="cpu", pin_memory=self.device.type == "npu"
         )
+        # Substitution rewrites the staged routes through this view.
+        self._topk_ids_array = self.topk_ids_cpu.numpy()
         self.observation_tokens_cpu = torch.empty(
             1, dtype=torch.int32, device="cpu", pin_memory=self.device.type == "npu"
         )
@@ -243,11 +293,19 @@ class LayerOffloadBinding:
         for name, tensor in self.resident.items():
             getattr(layer, name).data = tensor
         self.slot_to_expert = tuple(range(self.num_slots))
+        # The map's -1 means "no slot holds this expert", which has to be true from the start
+        # and not only once a load has published it.
+        self.mapping.update(self.slot_to_expert)
+        self.resident_substitution = ResidentSubstitution.for_layer(
+            layer, self.substitution_threshold, self.num_experts, self.top_k, self.num_slots, self.device
+        )
 
     def prepare(self, layer, topk_ids, topk_weights=None):
         # Loading attaches the manager and creates the map before any forward.
         manager = cast(ExpertOffloadManager, self.manager)
         mapping = cast(ExpertMapBuffer, self.mapping)
+        substitution = self.resident_substitution
+        router_logits = None if substitution is None else getattr(layer, "ascend_router_logits", None)
         if self.device.type == "npu" and torch.npu.is_current_stream_capturing():
             padding = get_forward_context().is_padding
             if padding is not None:
@@ -258,16 +316,25 @@ class LayerOffloadBinding:
                 topk_weights = topk_weights.masked_fill(padding, 0)
             return (
                 ExpertWeightView(layer, self.resident),
-                self.prepare_graph(topk_ids, topk_weights),
+                self.prepare_graph(topk_ids, topk_weights, router_logits=router_logits),
                 topk_weights,
                 manager.get_comm(self, layer.moe_config, self.num_slots),
             )
         if not manager.has_prefill:
+            num_tokens = manager.num_observed_tokens
+            # Staged ahead of the blocking route copy below, which is the fence that makes it
+            # readable, and only for a step that will read it: a warmup or dummy forward reports
+            # no observed tokens, and scoring its synthetic routes would cost a device pass and a
+            # pinned buffer to answer a question this step does not ask.
+            scores = (
+                substitution.stage_eager_scores(router_logits, num_tokens)
+                if substitution is not None and num_tokens
+                else None
+            )
             # Only resident selection needs routes on the CPU; prefill loads all experts.
             ids_cpu = topk_ids.detach().to(device="cpu", dtype=torch.long)
             selected_expert_ids = set(ids_cpu.reshape(-1).tolist())
             observed = None
-            num_tokens = manager.num_observed_tokens
             if num_tokens:
                 scores_cpu = None
                 if self.lrc.router_weight:
@@ -280,11 +347,33 @@ class LayerOffloadBinding:
                     None if scores_cpu is None else scores_cpu[:num_tokens].tolist(),
                 )
             if len(selected_expert_ids) <= self.num_slots:
+                # Classify only the rows a request produced. A padded step carries rows no
+                # request asked for, and their scores would otherwise veto a real row's
+                # substitution. A row slice of the routes stays contiguous, so the rewrite still
+                # lands in the host buffer the remap below reads. Residency is still taken over
+                # every row: a padding row keeps its own routes, and the remap has to resolve
+                # those to resident slots as well.
+                if (
+                    scores is not None
+                    and substitution is not None
+                    and substitution.substitute(
+                        scores,
+                        ids_cpu[:num_tokens].numpy(),
+                        mapping._host_array,
+                        self.restricted_rows(num_tokens),
+                    )
+                ):
+                    substituted_expert_ids = set(ids_cpu.reshape(-1).tolist())
+                    if len(substituted_expert_ids) <= self.num_slots:
+                        selected_expert_ids = substituted_expert_ids
+                        topk_ids = ids_cpu.to(device=topk_ids.device, dtype=topk_ids.dtype)
+                    # Otherwise the original routes stand: they are still on the device, exact,
+                    # and already known to fit.
                 # The blocking route D2H above also fences the previous use of this host map.
                 slot_to_expert, expert_loads = self.plan_expert_loads(selected_expert_ids)
                 previous_residents = self.slot_to_expert
                 self.load_resident(slot_to_expert, expert_loads)
-                self.record_cache_stats(observed, previous_residents, len(expert_loads))
+                self.record_cache_stats(observed, previous_residents, len(expert_loads), selected_expert_ids)
                 return (
                     ExpertWeightView(layer, self.resident),
                     mapping.remap(topk_ids),
@@ -294,7 +383,7 @@ class LayerOffloadBinding:
         # Prefill and decode batches exceeding resident capacity use all experts.
         full_weights, host_loads = manager.full_pool.load_layer(self)
         if not manager.has_prefill:
-            self.record_cache_stats(observed, self.slot_to_expert, host_loads, full_pool=True)
+            self.record_cache_stats(observed, self.slot_to_expert, host_loads, selected_expert_ids, full_pool=True)
         return (
             ExpertWeightView(layer, full_weights),
             topk_ids,
@@ -318,8 +407,15 @@ class LayerOffloadBinding:
             slot_to_expert[slot] = expert_id
         return tuple(slot_to_expert), expert_loads
 
-    def record_cache_stats(self, observed, previous_residents, loads: int, *, full_pool: bool = False) -> None:
-        """Count unique actual experts; full-pool calls have separate accounting."""
+    def record_cache_stats(
+        self, observed, previous_residents, loads: int, selected_expert_ids: set[int], *, full_pool: bool = False
+    ) -> None:
+        """Count unique actual experts; full-pool calls have separate accounting.
+
+        `observed` holds the experts the gate routed, before any substitution, so a route a
+        stand-in served still counts as a miss. `substituted_misses` is the subset of those
+        misses the resident map answered without a copy; the rest are what the step fetches.
+        """
         if observed is None or self.cache_stats_log_interval == 0:
             return
         self.cache_calls += 1
@@ -329,17 +425,22 @@ class LayerOffloadBinding:
             hits = len(observed.intersection(previous_residents))
             self.cache_hits += hits
             self.cache_misses += len(observed) - hits
+            # A routed expert the step no longer asks for reads a resident stand-in instead, so
+            # the cache answered that miss without a copy. An exact step rewrites nothing and its
+            # routed set covers every observed expert, which leaves this 0.
+            self.cache_substituted_misses += len(observed.difference(previous_residents, selected_expert_ids))
         self.cache_loads += loads
         self.cache_h2d_bytes += loads * sum(item.expert_bytes for item in self.host_store.prepared.values())
         if self.cache_calls % self.cache_stats_log_interval == 0:
             logger.info(
                 "[EXPERT-OFFLOAD-CACHE] layer=%s policy=lrc calls=%d policy_step=%d "
-                "hits=%d misses=%d fallback_calls=%d loads=%d h2d_bytes=%d",
+                "hits=%d misses=%d substituted_misses=%d fallback_calls=%d loads=%d h2d_bytes=%d",
                 self.layer_name,
                 self.cache_calls,
                 self.lrc.layer_step(0),
                 self.cache_hits,
                 self.cache_misses,
+                self.cache_substituted_misses,
                 self.cache_fallbacks,
                 self.cache_loads,
                 self.cache_h2d_bytes,
@@ -350,6 +451,10 @@ class LayerOffloadBinding:
         TorchExpertTransfer.copy_experts(self.adapter, self.host_store, self.resident, expert_loads, self.device)
         self.slot_to_expert = slot_to_expert
         cast(ExpertMapBuffer, self.mapping).update(slot_to_expert)
+
+    def _graph_routes(self, num_topk_ids):
+        """This replay's staged routes as [rows, top_k], sharing the pinned route buffer."""
+        return self._topk_ids_array[:num_topk_ids].reshape(-1, self.top_k)
 
     @torch.inference_mode()
     def update_graph(self, num_topk_ids) -> None:
@@ -373,23 +478,58 @@ class LayerOffloadBinding:
                     ids_cpu.reshape(-1, self.top_k)[:num_tokens].tolist(),
                     None if scores_cpu is None else scores_cpu[:num_tokens].tolist(),
                 )
+            substitution = self.resident_substitution
+            # Rewrite only a step a request produced. num_tokens is 0 for a prefill batch, a
+            # dummy forward and capture alike, and it is the same stream-ordered snapshot the
+            # routing history above is gated on, so it is valid on this thread.
+            if substitution is not None and num_tokens:
+                resident_map = cast(ExpertMapBuffer, self.mapping)._host_array
+                routes = self._graph_routes(num_topk_ids)
+                # Classify only the rows a request produced. Padding carries the first row's
+                # routes, so classifying it repeats a decision already made, and a row slice of
+                # the staged routes stays contiguous, which is what lets the rewrite land in the
+                # pinned buffer the replay reads.
+                real_routes = routes[:num_tokens]
+                plan = substitution.plan_staged(real_routes, resident_map, self.staged_restricted_rows(num_tokens))
+                if plan is not None and plan.apply(real_routes):
+                    # Padding follows the first row, as the device staged it, so every slot
+                    # published below is one a rewritten route actually landed in.
+                    routes[num_tokens:] = routes[0]
+                    selected_expert_ids = set(real_routes.reshape(-1).tolist())
             slot_to_expert, expert_loads = self.plan_expert_loads(selected_expert_ids)
             previous_residents = self.slot_to_expert
-            # Report threads have their own current device/stream state.
-            torch.npu.set_device(self.device)
-            with torch.npu.stream(manager.graph_load_stream):
-                self.load_resident(slot_to_expert, expert_loads)
-            self.record_cache_stats(observed, previous_residents, len(expert_loads))
+            # Nothing to copy leaves nothing to publish: plan_expert_loads moves a slot only to
+            # make room for a load, so with none the slot list and the map already describe this
+            # step, and rewriting them would cost a stream switch for an identical result.
+            if expert_loads:
+                # Report threads have their own current device/stream state.
+                torch.npu.set_device(self.device)
+                with torch.npu.stream(manager.graph_load_stream):
+                    self.load_resident(slot_to_expert, expert_loads)
+            self.record_cache_stats(observed, previous_residents, len(expert_loads), selected_expert_ids)
+            if substitution is not None:
+                substitution.stage_slot_ids(
+                    self._graph_routes(num_topk_ids), cast(ExpertMapBuffer, self.mapping)._host_array
+                )
         except Exception:
             # torch_npu reports and clears callback exceptions. Do not let the
             # graph continue with partially overwritten weights and an old map.
             logger.exception("Expert offload graph callback failed for %s; terminating worker", self.layer_name)
             os._exit(1)
 
-    def prepare_graph(self, topk_ids, topk_weights=None):
+    def prepare_graph(self, topk_ids, topk_weights=None, *, router_logits=None):
         num_topk_ids = topk_ids.numel()
         # Convert on the device so D2H writes directly into pinned storage.
         self.topk_ids_cpu[:num_topk_ids].copy_(topk_ids.reshape(-1).to(self.topk_ids_cpu.dtype), non_blocking=True)
+        substitution = self.resident_substitution
+        if substitution is not None:
+            rows = num_topk_ids // self.top_k
+            substitution.stage_scores(router_logits, rows)
+            pool = self.dspark_expert_pool
+            if pool is not None:
+                # Staged whether or not this step has a restricted row, so the replay reporting
+                # it reads roles of its own rather than the last step to hold one.
+                substitution.stage_roles(pool.roles, rows)
         assert self.observation_tokens_cpu is not None
         assert self.manager is not None
         assert self.manager.observation_tokens is not None
@@ -400,6 +540,9 @@ class LayerOffloadBinding:
         # Replay copies the metadata written for this batch on the execution stream.
         self.observation_tokens_cpu.copy_(self.manager.observation_tokens, non_blocking=True)
         torch.npu._launch_host_func(torch.npu.current_stream(self.device), self.update_graph, num_topk_ids)
+        if substitution is not None:
+            # The callback publishes the slot of every route, substituted or not.
+            return substitution.slot_ids_like(topk_ids)
         return cast(ExpertMapBuffer, self.mapping).remap(topk_ids)
 
 
@@ -745,6 +888,7 @@ class ExpertOffloadManager:
             suffix_experts,
             num_speculative_tokens=runner.speculative_config.num_speculative_tokens,
             num_device_experts=offload_config.num_device_experts,
+            replay_roles=offload_config.resident_substitution,
         )
         for layer in layers:
             binding = layer._expert_offload_binding
