@@ -90,6 +90,7 @@ class AscendQSAHiSparseMetadataBuilder(Qwen4ExpQSAMetadataBuilder):
                     common.seq_lens[num_decodes:],
                     block_size,
                     hisparse_staging_block_capacity(lengths[num_decodes:], block_size),
+                    first_request=num_decodes,
                 )
             )
         return AscendQSAHiSparseMetadata(
