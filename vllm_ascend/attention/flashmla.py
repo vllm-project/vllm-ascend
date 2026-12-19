@@ -550,6 +550,12 @@ class FlashMLAMetadataBuilder:
                 )
             )
         self._query_position_limit: tuple[torch.Tensor, int] | None = None
+        self._reuse_draft_local_lengths = (
+            self.dcp_size > 1
+            and isinstance(adapter, A3MLAAdapter)
+            and getattr(impl, "_is_k3_dspark_draft", False)
+            and impl.vllm_config.model_config.hf_config.model_type == "kimi_k3"
+        )
         self.current_adapter = adapter
         self.adapters = {True: adapter}
         self._split_window_queries = (
@@ -764,7 +770,19 @@ class FlashMLAMetadataBuilder:
                 # Remove the query globally before interleave-aware sharding.
                 # Ordinary decode and noncausal draft see the entire local sequence.
                 lengths = (lengths - flash.used_q[:num_decodes]).clamp_min(0)
-            if self.dcp_size > 1:
+            # The noncausal K3 draft already sharded its corrected sequence
+            # lengths. Causal verification must shard history after removing Q.
+            local = getattr(common, "dcp_local_seq_lens", None)
+            if (
+                self._reuse_draft_local_lengths
+                and not common.causal
+                and local is not None
+                and local.device == lengths.device
+                and local.ndim == 1
+                and local.shape[0] >= num_decodes
+            ):
+                lengths = local[:num_decodes]
+            elif self.dcp_size > 1:
                 lengths = get_dcp_local_seq_lens(
                     lengths,
                     dcp_size=self.dcp_size,
