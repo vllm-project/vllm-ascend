@@ -1,0 +1,5 @@
+pr: 27100
+entries:
+  - category: performance
+    text: MiniMax-M3 W8A8 can overlap projection dequantization and ReduceScatter during long sequence-parallel prefill on A3 TP4 when the four-rank CANN kernel is installed.
+    hardware: [A3]
