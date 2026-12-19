@@ -32,8 +32,10 @@ attend_c8_v2(query, cache, block_table, block_size, selected, seq_len, sink, sca
 supports_banded_window(query, sink, window)
 attend_c8_window(query, cache, block_table, block_size, seq_len, sink, scale, *, window, allow_wide_queries=False)
 build_mla_logits(scores, candidates, sink, scale)
-attend_expanded_window(q_nope, q_rope, cache, meta, weight, sink, scale, *, projection_weights=None)
+attend_expanded_window(q_nope, q_rope, cache, meta, weight, sink, scale, *, block_size, projection_weights=None)
 ```
+
+Expanded-window prefill reads 64- or 128-token KV pages. The physical page size controls the starting page and KV span. The attention window stays at 512 tokens, including the current token.
 
 The table groups parameters shared by the interfaces above; a parameter belongs only to the signatures that declare it. Private JIT arguments are implementation details, not additional host API parameters.
 
