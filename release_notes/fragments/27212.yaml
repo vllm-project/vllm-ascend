@@ -1,0 +1,9 @@
+pr: 27212
+entries:
+  - category: breaking
+    text: >-
+      SFA decode no longer supports sparse KV offload to host memory.
+      To avoid startup errors, remove `sparse_kv_offload_config` from
+      `--additional-config` even if disabled and replace `SfaRemoteD2HConnector`
+      on both peers with a supported connector such as `MooncakeConnectorV2`.
+      Reserve enough NPU memory for the full active SFA decode KV cache.
