@@ -262,15 +262,60 @@ Single-node deployment runs both Prefill and Decode on the same node. It is suit
     For W8A8 deployment, 2 Atlas 800I A2 (64 GB x 8) nodes are required. Refer to [Section 5.2](#52-multi-node-deployment-with-mp-recommended) for multi-node MP deployment.
 
     ```shell
-    #!/bin/sh
-    # Load model from ModelScope to speed up download.
+    #!/usr/bin/env bash
+    set -euo pipefail
+
+    unset ftp_proxy
+    unset https_proxy
+    unset http_proxy
+
+    export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
+    export R223_R6_SPLIT_W4A8=1
+
+    nic_name="<NETWORK_INTERFACE>"
+    local_ip="<PREFILL_NODE_IP>"
+    export IP_ADDRESS="${local_ip}"
+    export NETWORK_CARD_NAME="${nic_name}"
+
+    export HCCL_IF_IP="${local_ip}"
+    export GLOO_SOCKET_IFNAME="${nic_name}"
+    export HCCL_SOCKET_IFNAME="${nic_name}"
+
+    export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+    export LD_LIBRARY_PATH=/usr/local/Ascend/cann/opp/vendors/custom_transformer/op_api/lib:$LD_LIBRARY_PATH
+    export LD_LIBRARY_PATH=/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:$LD_LIBRARY_PATH
+    export ASCEND_BUFFER_POOL="0:0"
+    export FLASHINFER_NPU_JIT_DISABLE=1
+
+    export ASCEND_CUSTOM_OPP_PATH=$(python3 -c "
+    import json
+    from flashinfer._resources import data_root
+    prefixes=('ascendc/attention/quant_flash_attn/native/',
+              'ascendc/attention/quant_flash_attn_metadata/native/')
+    matched={p: [] for p in prefixes}
+    for m in sorted((data_root()/'op_packages').glob('*/manifest.json')):
+        kid=str(json.loads(m.read_text())['spec'].get('kernel_id',''))
+        for p in prefixes:
+            if kid.startswith(p):
+                pkg=json.loads((m.parent/'op-package.json').read_text())
+                matched[p].append(str(m.parent/pkg['vendor_path']))
+    for p, vs in matched.items():
+        if len(vs) != 1:
+            if not vs:
+                reason='the operator package is missing (non-standard flashinfer wheel?)'
+            else:
+                reason='several SoC variants are installed (uninstall the flashinfer wheel that does not match this machine)'
+            raise SystemExit('%s: expected exactly one vendor path, got %d (%s); %s'
+                             % (p, len(vs), ', '.join(vs) or 'none', reason))
+    print(':'.join(v[0] for v in matched.values()))")
+    echo "ASCEND_CUSTOM_OPP_PATH=$ASCEND_CUSTOM_OPP_PATH"  # must show two colon-joined vendor paths
+
     export VLLM_USE_MODELSCOPE=True
     export HCCL_BUFFSIZE=1024
     export HCCL_OP_EXPANSION_MODE="AIV"
 
     # Ensure the model path matches the directory recorded during download
-    MODEL_PATH="Eco-Tech/Qwen3.5-397B-A17B-w8a8-mtp"
-    vllm serve "${MODEL_PATH}" \
+    vllm serve /mnt/share/h00602822/Qwen3.5-397B-A17B-w4a8c8-mtp-quarot-1209-r223 \
       --host 0.0.0.0 \
       --port 8000 \
       --data-parallel-size 1 \
@@ -287,7 +332,7 @@ Single-node deployment runs both Prefill and Decode on the same node. It is suit
       --enable-prefix-caching \
       --speculative-config '{"method": "qwen3_5_mtp", "num_speculative_tokens": 3, "enforce_eager": true}' \
       --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
-      --additional-config '{"enable_cpu_binding": true, "enable_fused_mc2": 1, "enable_flashcomm1": true}'
+      --additional-config '{"enable_cpu_binding": true, "enable_flashcomm1": true}'
     ```
 
 Common Issues Tip: If the service fails to start, HBM is insufficient, or requests are not scheduled as expected, refer to [Public FAQs](../../faqs.md) first, and then check the model-specific FAQ in [Section 10](#10-faq).
