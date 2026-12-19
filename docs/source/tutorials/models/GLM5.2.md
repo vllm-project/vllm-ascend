@@ -64,7 +64,9 @@ If you want to deploy multi-node environment, you need to verify multi-node comm
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_warning.inc.md" %}
 
-Select an image for your hardware and start a container on each node.
+The image tags below use this documentation's release. Check the
+[release requirements](#1-introduction) for your deployment scenario
+before choosing an image for your hardware.
 Refer to [Using Docker](../../getting_started/installation.md#installation-prebuilt-image) for details.
 
 For 950DT products PD deployment, prepare the platform-generated HCCL/HIXL configuration at `/etc/hccl_rootinfo.json` and `/etc/hixlep/` before mounting it into the containers.
