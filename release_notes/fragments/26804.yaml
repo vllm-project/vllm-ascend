@@ -1,0 +1,6 @@
+pr: 26804
+entries:
+  - category: bugfix
+    text: >-
+      Fixed intermittent HY4 Flash C8 attention failures on Ascend 950
+      when processing padded positions in eager mode or during graph replay.
