@@ -733,6 +733,8 @@ def test_recompute_builds_auxiliary_metadata_for_local_hit(combined):
     else:
         manager.hash_block_size = 8
         manager.has_cached_block.side_effect = [True, False]
+    manager.kv_cache_config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(manager_cls=FullAttentionManager)])
+    manager.group_block_sizes = (16,)
     connector_cls = getattr(
         aux_connector, "InlineAuxOutputSchedulerConnector", aux_connector.AuxOutputSchedulerConnector
     )

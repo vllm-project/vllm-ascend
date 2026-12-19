@@ -55,9 +55,10 @@ def _make_runner(max_num_reqs=8, decode_query_len=2, vocab=6):
     # states inherit these hooks, so mirror them on the bare CPU double.
     runner.model_state = SimpleNamespace(
         kvpp_is_dummy_run=False,
-        select_sample_hidden_states=lambda hidden, batch: hidden[batch.logits_indices],
         compute_sample_logits=lambda hidden: runner.model.compute_logits(hidden),
         dummy_sampler_run=lambda *args, **kwargs: False,
+        # vLLM main projects the sampled hidden states through the model state.
+        select_sample_hidden_states=lambda hidden_states, input_batch: hidden_states[input_batch.logits_indices],
     )
     runner.kvpp = MagicMock()
     runner.ascend_config = SimpleNamespace(scheduler_config=SimpleNamespace())
@@ -451,7 +452,7 @@ def test_idle_graph_contract_at_real_model_state_entry(
     from vllm_ascend.worker.v2.model_states import default, mamba_hybrid
 
     state_cls = mamba_hybrid.AscendMambaHybridModelState if hybrid else default.AscendModelState
-    state = object.__new__(state_cls)
+    state = object.__new__(state_cls)  # type: ignore[var-annotated]
     state.vllm_config = SimpleNamespace(model_config=None)
     config = SimpleNamespace(
         finegrained_tp_config=FinegrainedTPConfig(

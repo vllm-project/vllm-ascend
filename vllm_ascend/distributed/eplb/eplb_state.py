@@ -273,6 +273,7 @@ class AscendEplbState(_eplb_state.EplbState):
     cuda_device_index: int | None
     device_index: int | None
     async_worker: threading.Thread | None
+    _should_record_value: bool | None
 
     def __init__(
         self,
@@ -321,6 +322,11 @@ class AscendEplbState(_eplb_state.EplbState):
             # samples only on log steps and always reuses its single buffer slot.
             self.expert_load_window_size = 0
         self.expert_rearrangement_step_interval = sys.maxsize
+        if not vllm_version_is("0.35.0"):
+            # Static logging records only at log steps: main sizes the window
+            # from config in __init__ and indexes the prefill-flag buffer.
+            self.expert_load_window_size = 0
+            self.expert_load_window_has_prefill = torch.zeros(1, dtype=torch.bool)
         ubatches = max(1, int(getattr(self.parallel_config, "num_ubatches", 1) or 1))
         unpadded = [torch.zeros((), dtype=torch.int32, device=self.device) for _ in range(ubatches)]
         self._propagate_shared_tensors(model, unpadded)

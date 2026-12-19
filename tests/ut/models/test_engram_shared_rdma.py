@@ -20,6 +20,8 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
+from vllm_ascend.utils import vllm_version_is
+
 
 @pytest.fixture
 def rdma():
@@ -842,8 +844,6 @@ def test_batch_plan_rejects_invalid_layout_before_ids(rdma, lookups):
 
 
 def test_worker_continues_cleanup_when_reader_close_fails(rdma):
-    from vllm_ascend.utils import vllm_version_is
-
     worker_file = Path(rdma.__file__).resolve().parents[3] / "worker" / "worker.py"
     module = ast.parse(worker_file.read_text())
     worker_class = next(node for node in module.body if isinstance(node, ast.ClassDef) and node.name == "NPUWorker")
@@ -855,10 +855,11 @@ def test_worker_continues_cleanup_when_reader_close_fails(rdma):
         raise RuntimeError("reader close failed")
 
     namespace: dict[str, Any] = {
-        "vllm_version_is": vllm_version_is,
         "AscendEplbState": type("AscendEplbState", (), {}),
         "ensure_kv_transfer_shutdown": lambda: events.append("kv"),
         "ensure_ec_transfer_shutdown": lambda: events.append("ec"),
+        "torch": torch,
+        "vllm_version_is": vllm_version_is,
     }
     exec(compile(ast.Module(body=[shutdown], type_ignores=[]), str(worker_file), "exec"), namespace)
     worker = SimpleNamespace(

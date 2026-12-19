@@ -4,11 +4,10 @@
 # ruff: noqa: E402
 
 from contextlib import nullcontext
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
-
-from vllm_ascend.utils import vllm_version_is
 
 pytest.importorskip("vllm.transformers_utils.configs.deepseek_v41")
 
@@ -27,7 +26,13 @@ from vllm_ascend.models.deepseek_v41.cache_config import (
     make_cache_groups,
 )
 from vllm_ascend.models.deepseek_v41.model import CANDIDATE_LENGTHS, CANDIDATES, TOPK, TOPK_LENGTHS, build_layer_plan
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2 import pp_transport
+
+if vllm_version_is("0.35.0"):
+    from vllm.v1.core.kv_cache_planning import (  # type: ignore[import-not-found]
+        _project_kv_cache_groups_to_worker,  # type: ignore[attr-defined]  # type: ignore[import-not-found]
+    )
 
 
 def _config():
@@ -330,11 +335,21 @@ def test_mirrors_share_global_block_ids_without_local_page_aliases(runtime, monk
             or (".layers." in name and start <= int(name.split(".layers.")[1].split(".")[0]) < end)
         }
         if vllm_version_is("0.35.0"):
-            from vllm.v1.core.kv_cache_planning import _project_kv_cache_groups_to_worker
-
             stage_groups = [_project_kv_cache_groups_to_worker(global_groups, local)]
         else:
-            stage_groups = [[group.for_layers(local) for group in global_groups]]
+            # vLLM main folded per-worker projection into plan_kv_cache; project
+            # each group's layer subset here the same way.
+            stage_groups = [
+                [
+                    group
+                    if all(name in local for name in group.layer_names)
+                    else replace(
+                        group,
+                        kv_cache_specs={name: spec for name, spec in group.kv_cache_specs.items() if name in local},
+                    )
+                    for group in global_groups
+                ]
+            ]
         if not draft_layers:
             # Also cover stage-local backbone grouping used for profiling.
             stage_groups.append(make_cache_groups(group_cache_specs(local)))

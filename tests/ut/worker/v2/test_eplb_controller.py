@@ -11,6 +11,7 @@ from vllm.model_executor.models.interfaces import SupportsMultiModal
 
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.eplb import AscendEPLBController, _unwrap_moe
 
 
@@ -29,8 +30,12 @@ class TestAscendEPLBController(unittest.TestCase):
             "vllm_ascend.worker.v2.eplb.get_current_hardware_profile",
             return_value=get_hardware_profile(AscendDeviceType.A5),
         ):
-            controller.prepare_forward(config, 3)
+            controller.prepare_forward(config, 3, None, True)
         state.prepare_forward.assert_called_once_with(config, 3, None)
+        if vllm_version_is("0.35.0"):
+            state.set_step_kind.assert_not_called()
+        else:
+            state.set_step_kind.assert_called_once_with(True)
         assert state.should_record_tensor.item()
         assert state.allgather_record_tensor.item() == -1
         assert not state._has_fresh_recorded_load

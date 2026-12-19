@@ -164,7 +164,10 @@ def test_kv_zeroing_preserves_only_async_loaded_groups(scheduler_cls, loaded_gro
         ],
     )
     if not vllm_version_is("0.35.0"):
-        kv_cache_config.needs_kv_cache_zeroing = kv_cache_config.has_mixed_precision_kv_cache
+        # vLLM main resolves this during planning instead of in __post_init__.
+        kv_cache_config.needs_kv_cache_zeroing = (
+            kv_cache_config.has_mamba_layers or kv_cache_config.has_mixed_precision_kv_cache
+        )
     scheduler = scheduler_cls(
         vllm_config=config,
         kv_cache_config=kv_cache_config,

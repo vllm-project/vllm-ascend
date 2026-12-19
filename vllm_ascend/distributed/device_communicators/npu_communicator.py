@@ -25,6 +25,7 @@ from vllm_ascend.distributed.device_communicators.int8_all_reduce import (
     QuantizedAllReduce,
 )
 from vllm_ascend.distributed.device_communicators.mxfp8_all_reduce import Mxfp8AllReduce
+from vllm_ascend.utils import vllm_version_is
 
 
 class _NpuAll2AllManager:
@@ -126,6 +127,28 @@ class _NpuAll2AllManager:
     def set_num_local_physical_experts(self, num_local_experts: int) -> None:
         """Record the physical expert slots per EP rank."""
         self._num_local_experts = num_local_experts
+
+    if not vllm_version_is("0.35.0"):
+
+        def dispatch_router_logits(self, hidden_states, router_logits, is_sequence_parallel=False, extra_tensors=None):
+            if extra_tensors is not None:
+                return hidden_states, router_logits, extra_tensors
+            return hidden_states, router_logits
+
+        def dispatch(self, hidden_states, topk_weights, topk_ids, is_sequence_parallel=False, extra_tensors=None):
+            if extra_tensors is not None:
+                return hidden_states, topk_weights, topk_ids, extra_tensors
+            return hidden_states, topk_weights, topk_ids
+
+        def combine(self, hidden_states, is_sequence_parallel=False):
+            return hidden_states
+
+        def allocate_combine_input(self, shape, dtype, device, is_sequence_parallel=False):
+            return None
+
+        def combine_into_output(self, hidden_states, output, is_sequence_parallel=False):
+            output.copy_(hidden_states)
+            return output
 
     def orig_to_dense_rank_table(self) -> torch.Tensor:
         """Map each original EP rank to its densified rank (-1 for dead ranks)."""

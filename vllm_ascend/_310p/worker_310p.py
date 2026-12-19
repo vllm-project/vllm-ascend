@@ -22,13 +22,13 @@ import torch_npu
 from vllm.logger import logger
 from vllm.utils.mem_constants import GiB_bytes
 from vllm.utils.mem_utils import MemorySnapshot, memory_profiling
-from vllm.utils.torch_utils import set_random_seed  # noqa: E402
+from vllm.utils.torch_utils import current_stream, set_random_seed  # noqa: E402
 
 # KV-cache planning lives in kv_cache_planning on both supported versions.
 from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
 
 from vllm_ascend._310p.kv_cache_sharing import get_310p_shared_cache_slots
-from vllm_ascend.utils import is_rc_device
+from vllm_ascend.utils import is_rc_device, vllm_version_is
 from vllm_ascend.worker.worker import NPUWorker, init_workspace_manager
 
 
@@ -146,6 +146,15 @@ class NPUWorker310(NPUWorker):
     def _init_device(self):
         device = torch.device(f"npu:{self.local_rank}")
         torch.npu.set_device(device)
+
+        if not vllm_version_is("0.35.0"):
+            # Mirror NPUWorker: move to a dedicated stream before any work and
+            # prime vllm's current_stream cache so graph capture and async
+            # output use the same non-default stream as the model.
+            dedicated_stream = torch.npu.Stream()
+            dedicated_stream.wait_stream(torch.npu.current_stream())
+            torch.npu.set_stream(dedicated_stream)
+            current_stream()
 
         # This lazy import avoids torch_npu re-initialization in patch
         # Note that this should be imported after torch.npu.set_device

@@ -80,7 +80,7 @@ from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 
 from vllm_ascend.models.common.ops.fused_norm_quant import maybe_fused_rms_norm_quant
-from vllm_ascend.utils import pad_sequence_parallel_tokens
+from vllm_ascend.utils import pad_sequence_parallel_tokens, vllm_version_is
 
 from .attention import Glm5NextMLAAttention
 from .kda import Glm5NextLinearAttention, get_kda_parallel_size
@@ -944,7 +944,25 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
                     if name.endswith(".bias") and name not in params_dict and not _is_linear_attn(self.config):  # noqa: E501
                         continue
                     # Remapping the name of FP8 kv-scale.
-                    remapped_name = maybe_remap_kv_scale_name(name, params_dict)
+                    if vllm_version_is("0.35.0"):
+                        remapped_name = maybe_remap_kv_scale_name(name, params_dict)
+                    else:
+                        remapped_name = None
+                        for scale in ("q", "k", "v"):
+                            mla_suffix = f".self_attn.mla_attn.mla_attn.{scale}_scale"
+                            for checkpoint_suffix in (
+                                f".self_attn.attn.{scale}_scale",
+                                f".self_attn.{scale}_scale",
+                            ):
+                                if name.endswith(checkpoint_suffix):
+                                    mla_name = name[: -len(checkpoint_suffix)] + mla_suffix
+                                    if mla_name in params_dict:
+                                        remapped_name = mla_name
+                                        break
+                            if remapped_name is not None:
+                                break
+                        if remapped_name is None:
+                            remapped_name = maybe_remap_kv_scale_name(name, params_dict)
                     if remapped_name is None:
                         continue
                     name = remapped_name

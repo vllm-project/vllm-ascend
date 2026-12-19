@@ -67,7 +67,7 @@ def test_existing_lookup_rpc_returns_groups_and_fails_closed(tmp_path, monkeypat
     if bad_reply:
         manifest["prefix_groups"] = [1]
     worker = SimpleNamespace(shared_pool=SimpleNamespace(describe_groups=lambda: manifest))
-    server = lookup_key.LookupKeyServer(worker, None)
+    server = lookup_key.LookupKeyServer(worker, None)  # type: ignore[arg-type]
     client = lookup_key.LookupKeyClient(None)
     try:
         if bad_reply:

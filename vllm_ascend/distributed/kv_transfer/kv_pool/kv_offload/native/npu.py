@@ -68,6 +68,8 @@ class NPUTieringOffloadingSpec(_NPUWorkerMixin, _TieringOffloadingSpec):
     """CPU primary tier plus vLLM secondary tiers on Ascend NPU."""
 
     if not vllm_version_is("0.35.0"):
+        # Upstream validates kv_connector_extra_config keys against the selected
+        # spec; Ascend pins its own shared mmap through this extra key.
         extra_config_keys = _TieringOffloadingSpec.extra_config_keys | {"pin_shared_mmap"}
 
     _manager: OffloadingManager | None

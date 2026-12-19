@@ -396,7 +396,9 @@ def test_mrv2_unified_pool_preserves_slot_layout(runtime, monkeypatch, block_siz
         assert first.untyped_storage().data_ptr() == backing.untyped_storage().data_ptr()
         assert first.data_ptr() - backing.data_ptr() == placements[name].offset
     views = {name: layer.kv_cache for name, layer in layers.items()}
-    assert views[folded].stride(0) * views[folded].element_size() == placements[folded].block_stride
+    assert views[folded].stride(0) * views[folded].element_size() == (  # type: ignore[union-attr]
+        placements[folded].block_stride
+    )
     views[folded][1].fill_(7)
     assert torch.count_nonzero(views[long_kv]) == 0
     assert all(torch.count_nonzero(part) == 0 for part in views[index])
@@ -1860,7 +1862,14 @@ def test_c2_launch_bounds_do_not_change_graph_metadata(monkeypatch, rows):
     )
     metadata = SimpleNamespace(max_query_len=6, c2_ring_metadata=torch.empty(5, 1, dtype=torch.int32))
     kv = torch.empty(rows, 8)
-    DeepseekV41Compressor.pool_projected(compressor, kv, kv, metadata, prev_rows=None, prev_row_indices=None)
+    DeepseekV41Compressor.pool_projected(
+        compressor,  # type: ignore[arg-type]
+        kv,
+        kv,
+        metadata,
+        prev_rows=None,
+        prev_row_indices=None,
+    )
     assert launch.call_args.kwargs["max_query_len"] == min(6, rows)
     assert metadata.max_query_len == 6
 

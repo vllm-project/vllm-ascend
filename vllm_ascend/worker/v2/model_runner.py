@@ -214,9 +214,16 @@ class NPUModelRunner(GPUModelRunner):
             # which torch_npu rejects during capture.
             if self.model_config.enforce_eager and offload_config.offload_backend == "prefetch":
                 set_offloader(create_offloader(offload_config))
-        # Main creates pp_broadcast through GroupCoordinator, which already
-        # applies Ascend HCCL options and owns the group's lifetime.
+        if self.pcp_manager is not None:
+            # Profile/capture dummy prefills are PCP-partitioned before
+            # initialize_kv_cache calls set_runner_state; _finalize_partition
+            # reads vllm_config to build the attention state.
+            self.pcp_manager.vllm_config = vllm_config
         if self.use_pp and vllm_version_is("0.35.0"):
+            # 0.35.0 broadcasts through a sibling device group of the PP group,
+            # which lacks Ascend's HCCL options; replace it with a dedicated
+            # HCCL subgroup. Main uses the `pp_broadcast` GroupCoordinator,
+            # which already creates that HCCL group with the right options.
             assert self.pp_handler is not None
             old_broadcast_group = self.pp_handler.broadcast_group  # type: ignore[attr-defined]
             if torch.distributed.get_backend(old_broadcast_group) == "hccl":
@@ -283,6 +290,10 @@ class NPUModelRunner(GPUModelRunner):
                 self.speculator = init_speculator(self.vllm_config, self.device, self.req_states)
             # Share the update stream between the target and draft graph managers.
             self.speculator.update_stream = self.update_stream
+            # Main links the speculator before profile_run; profile prefills are
+            # PCP-partitioned there, so the new speculator must see the manager.
+            if not vllm_version_is("0.35.0"):
+                self.speculator.pcp_manager = self.pcp_manager
         # AscendInputBuffers has extra `seq_lens_cpu` attribute.
         # so reinitialize input_buffers here.
         self.input_buffers: AscendInputBuffers = AscendInputBuffers(

@@ -58,7 +58,7 @@ from vllm.sequence import IntermediateTensors
 from vllm.utils.gc_utils import freeze_gc_heap
 from vllm.utils.mem_constants import GiB_bytes
 from vllm.utils.mem_utils import MemorySnapshot, format_gib, memory_profiling
-from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE
+from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE, current_stream
 from vllm.v1.attention.backends.utils import record_kv_cache_layout
 from vllm.v1.core.kv_cache_config_builder import get_kv_cache_config_builder
 from vllm.v1.core.kv_cache_planning import unify_hybrid_kv_cache_specs
@@ -574,6 +574,10 @@ class NPUWorker(GPUWorker):
             weight_transfer_engine.shutdown()
 
         if model_runner := getattr(self, "model_runner", None):
+            if not vllm_version_is("0.35.0") and isinstance(model, torch.nn.Module):
+                from vllm.preload.model_share import abort_async_model_load  # type: ignore[import-not-found]
+
+                abort_async_model_load(model)
             shutdown_fn = getattr(model_runner, "shutdown", None)
             if callable(shutdown_fn):
                 shutdown_fn()
@@ -664,6 +668,16 @@ class NPUWorker(GPUWorker):
         device = torch.device(f"{current_platform.device_type}:{visible_device_index}")
 
         torch.npu.set_device(device)
+
+        if not vllm_version_is("0.35.0"):
+            # Upstream main caches vllm.utils.torch_utils.current_stream() in
+            # GPUModelRunner.main_stream, and its CUDA path moves to a dedicated
+            # non-default stream before any work. Do the same here and prime the
+            # cache so graph capture and async output use the model's stream.
+            dedicated_stream = torch.npu.Stream()
+            dedicated_stream.wait_stream(torch.npu.current_stream())
+            torch.npu.set_stream(dedicated_stream)
+            current_stream()
 
         # TODO: remove once the Step-3.7-Flash performance regression caused by
         # the torch/torch_npu upgrade is fixed upstream. It only reproduces on
@@ -1388,6 +1402,12 @@ class NPUWorker(GPUWorker):
                 )
             except Exception as e:
                 logger.warning("Bind cpus failed in rank%s: %s Skip binding cpu.", self.local_rank, e)
+
+        model = getattr(self.model_runner, "model", None)
+        if not vllm_version_is("0.35.0") and isinstance(model, torch.nn.Module):
+            from vllm.preload.model_share import wait_for_async_model_load  # type: ignore[import-not-found]
+
+            wait_for_async_model_load(model)
 
         # Reset the seed to ensure that the random state is not affected by
         # the model initialization and profiling.

@@ -45,12 +45,12 @@ def make_config(architecture, dtype):
         cache_config=SimpleNamespace(
             block_size=128,
             cache_dtype=dtype,
-            sliding_window_cache_dtype=None,
             user_specified_block_size=False,
             enable_prefix_caching=True,
             kv_cache_dtype_skip_layers=["0", "1", "2"],
             skip_page_size_padded=None,
             mamba_page_size_padded=None,
+            sliding_window_cache_dtype=None,
         ),
     )
 

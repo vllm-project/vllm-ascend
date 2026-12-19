@@ -45,11 +45,13 @@ class AscendGateLinear(GateLinear):
       int8 for W8A8), and their quant method does the activation
       quantization itself.
 
-    ``out_dtype`` defaults to fp32 on NPU when the model passes None
-    (upstream leaves None and computes natively): the fp32-logits
-    contract keeps downstream NPU topk kernels on their validated path
-    and lets bf16-weight models (upstream DeepSeek-V2 / GLM5Next wiring)
-    take tier 4 directly.
+    ``out_dtype`` defaults to fp32 on NPU when the model passes neither
+    ``out_dtype`` nor an explicit ``params_dtype`` (upstream leaves None and
+    computes natively): the fp32-logits contract keeps downstream NPU topk
+    kernels on their validated path and lets bf16-weight models (upstream
+    DeepSeek-V2 / GLM5Next wiring) take tier 4 directly. Callers that pass
+    ``params_dtype`` explicitly (e.g. the Transformers backend gate) keep
+    upstream's native output dtype.
 
     A forced fp32 router stays fp32: models opt in explicitly via
     params_dtype=torch.float32 or force_fp32_compute (e.g. MiniMax-M3).
@@ -92,9 +94,15 @@ class AscendGateLinear(GateLinear):
         # UnquantizedLinearMethod, so this also covers layers that stay
         # unquantized because the checkpoint has no entry for them.
         self.is_unquantized = isinstance(self.quant_method, UnquantizedLinearMethod)
-        # NPU default: fp32 logits when out_dtype is None (see class
-        # docstring); out_dtype is immutable afterwards.
-        self.out_dtype = out_dtype if out_dtype is not None else torch.float32
+        # An explicit params_dtype keeps upstream's native output dtype;
+        # otherwise fall back to the NPU fp32 default when out_dtype is None
+        # (see class docstring); out_dtype is immutable afterwards.
+        if out_dtype is not None:
+            self.out_dtype = out_dtype
+        elif params_dtype is not None:
+            self.out_dtype = params_dtype
+        else:
+            self.out_dtype = torch.float32
 
     def forward(self, x: torch.Tensor):
         # Tier 4: bf16 x bf16 -> fp32 accumulation. Eligibility mirrors
