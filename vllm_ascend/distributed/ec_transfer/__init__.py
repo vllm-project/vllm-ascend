@@ -57,6 +57,16 @@ def _replace_tiering_connector() -> None:
     )
 
 
+def _register_mooncake_store_connector() -> None:
+    """Register the Store-mediated connector without replacing upstream entries."""
+    if "EMoonCakeStoreConnector" not in ECConnectorFactory._registry:
+        ECConnectorFactory.register_connector(
+            "EMoonCakeStoreConnector",
+            "vllm_ascend.distributed.ec_transfer.ec_connector.mooncake_store.connector",
+            "EMoonCakeStoreConnector",
+        )
+
+
 def register_connector() -> None:
     """Register available Ascend encoder-cache transfer adaptations."""
 
@@ -64,3 +74,4 @@ def register_connector() -> None:
         return
     _replace_mooncake_connector()
     _replace_tiering_connector()
+    _register_mooncake_store_connector()
