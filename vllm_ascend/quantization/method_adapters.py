@@ -106,13 +106,22 @@ class AscendLinearMethod(LinearMethodBase):
         # Extract packing information (if present)
         packed_dim = weight_dict.pop("_packed_dim", None)
         packed_factor = weight_dict.pop("_packed_factor", None)
+        packed_param_names = weight_dict.pop("_packed_param_names", None)
+        parameter_attrs = weight_dict.pop("_parameter_attrs", {})
 
         for weight_name, weight_param in weight_dict.items():
             param = torch.nn.Parameter(weight_param, requires_grad=False)
-            set_weight_attrs(param, {"input_dim": 1, "output_dim": 0})
+            set_weight_attrs(
+                param,
+                parameter_attrs.get(weight_name, {"input_dim": 1, "output_dim": 0}),
+            )
 
             # Set packing attributes if the weight is packed
-            if packed_dim is not None and packed_factor is not None:
+            if (
+                packed_dim is not None
+                and packed_factor is not None
+                and (packed_param_names is None or weight_name in packed_param_names)
+            ):
                 set_weight_attrs(param, {"packed_dim": packed_dim, "packed_factor": packed_factor})
 
             layer.register_parameter(weight_name, param)

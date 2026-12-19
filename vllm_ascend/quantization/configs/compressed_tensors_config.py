@@ -320,7 +320,10 @@ class AscendCompressedTensorsConfig(QuantizationConfig):
                 f"quant_type={quant_type}, layer_type={layer_type}."
             )
 
-        return scheme_cls()
+        scheme = scheme_cls()
+        if quant_type == "W8A16":
+            scheme.quant_format = format if format is not None else self.quant_format
+        return scheme
 
     def _detect_quant_type(
         self,
@@ -393,6 +396,9 @@ class AscendCompressedTensorsConfig(QuantizationConfig):
 
             if self._is_dynamic_token_w4a8(weight_quant, input_quant):
                 return "W4A8_DYNAMIC"
+
+        if self._is_w8a16(weight_quant, input_quant, format):
+            return "W8A16"
 
         if self._is_w4a16(weight_quant, input_quant):
             return "W4A16"
@@ -472,6 +478,24 @@ class AscendCompressedTensorsConfig(QuantizationConfig):
         # Only symmetric input quantization supported.
         # Only symmetric weight quantization supported.
         return is_4_bits and is_8_bits and is_token and is_symmetric and is_dynamic
+
+    def _is_w8a16(
+        self,
+        weight_quant: "QuantizationArgs",
+        input_quant: Optional["QuantizationArgs"],
+        format: str | None,
+    ) -> bool:
+        if weight_quant is None or input_quant is not None:
+            return False
+
+        return (
+            weight_quant.type == QuantizationType.INT
+            and weight_quant.num_bits == 8
+            and weight_quant.strategy == QuantizationStrategy.CHANNEL.value
+            and not weight_quant.dynamic
+            and weight_quant.symmetric
+            and format == CompressionFormat.pack_quantized.value
+        )
 
     def _is_w4a16(self, weight_quant: "QuantizationArgs", input_quant: Optional["QuantizationArgs"]) -> bool:
         # Confirm weights quantized.

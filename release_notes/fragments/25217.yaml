@@ -1,0 +1,8 @@
+pr: 25217
+entries:
+  - category: feature
+    text: Added support for LLM Compressor packed symmetric per-channel INT8 weight-only Linear checkpoints on Ascend. Users can load these compressed-tensors checkpoints without setting a new option.
+  - category: performance
+    text: Improved Qwen3-8B decode throughput on A3 at TP1 with 10 concurrent requests and 1024-token inputs by about 17.0%, while TPOT fell by about 17.5%. Keeping INT8 weights resident and using weight-only antiquant GEMM reduces weight bandwidth per decode step; GSM8K-100 remained at the BF16 accuracy level.
+    model: qwen3-8b
+    hardware: [A3]
