@@ -148,6 +148,8 @@ def install_indexer_page_adapter(layer: Any, spec: Any, alignment: int) -> None:
     """Wrap this cache owner's public binding hooks only for HiSparse."""
     if getattr(layer, "_ascend_hisparse_page_adapter", False):
         return
+    if callable(getattr(layer, "get_kv_cache_zeroing_views", None)):
+        return
     get_backend = getattr(layer.get_attn_backend, "__func__", None)
     bind_cache = getattr(layer.bind_kv_cache, "__func__", None)
     backend = layer.get_attn_backend()
@@ -170,6 +172,17 @@ def install_indexer_page_adapter(layer: Any, spec: Any, alignment: int) -> None:
         current._ascend_hisparse_indexer_pages = plan
         bind_cache(current, plan.dense_view(cache) if plan is not None else cache)
 
+    def get_kv_cache_zeroing_views():
+        current = owner()
+        cache = current.kv_cache
+        plan = getattr(current, "_ascend_hisparse_indexer_pages", None)
+        if plan is None or not isinstance(cache, torch.Tensor) or cache.numel() == 0:
+            return cache
+        # The read alias spans other layers' pages. Recycling must zero this
+        # layer's logical pages at their original bank stride, never that span.
+        return plan.transfer_view(cache)
+
     layer.get_attn_backend = get_attn_backend
     layer.bind_kv_cache = bind_kv_cache
+    layer.get_kv_cache_zeroing_views = get_kv_cache_zeroing_views
     layer._ascend_hisparse_page_adapter = True

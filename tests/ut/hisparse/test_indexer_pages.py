@@ -108,6 +108,19 @@ class TestIndexerPages(unittest.TestCase):
         original = cache_view(544, 7168)
         original_shape, original_stride = original.shape, original.stride()
         layer.bind_kv_cache(original)
+        zeroing = layer.get_kv_cache_zeroing_views()
+        self.assertEqual(zeroing.shape, original.transpose(1, 2).shape)
+        self.assertEqual(zeroing.stride(0), original.stride(0))
+        # Clear one logical page through the zeroer's view. Every other byte,
+        # including shared-bank gaps occupied by other cache layers, survives.
+        raw = original.as_strided((original.untyped_storage().nbytes() // original.element_size(),), (1,), 0)
+        before = raw.clone()
+        zeroing[1].zero_()
+        first = original.storage_offset() + original.stride(0)
+        last = first + original.shape[2] * original.shape[3]
+        torch.testing.assert_close(raw[:first], before[:first], rtol=0, atol=0)
+        torch.testing.assert_close(raw[last:], before[last:], rtol=0, atol=0)
+        self.assertEqual(torch.count_nonzero(original[1]).item(), 0)
         common = Common(torch.tensor([[2, 0]], dtype=torch.int32), torch.ones(550, dtype=torch.int64))
         common.slot_mapping[-1] = -1
         metadata = builder.build(0, common)
@@ -126,6 +139,10 @@ class TestIndexerPages(unittest.TestCase):
         after = builder.build(0, common)
         self.assertEqual(after.storage_block_size, 544)
         self.assertIs(after.block_table, common.block_table_tensor)
+        self.assertEqual(layer.get_kv_cache_zeroing_views().shape, replacement.transpose(1, 2).shape)
+        cleared = torch.empty(0)
+        layer.kv_cache = cleared
+        self.assertIs(layer.get_kv_cache_zeroing_views(), cleared)
         ref = weakref.ref(layer)
         config.compilation_config.static_forward_context.clear()
         del layer
