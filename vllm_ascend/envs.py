@@ -90,6 +90,14 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
+    # HiSparse: "1" forces the residency resolver operator (HisparseResolveResidency) onto its
+    # single-group path, where one vector core handles one request group. "0" (the default)
+    # lets the operator choose the path per shape; the decode shapes whose top-k is a multiple
+    # of 8 and at least 512 then take its cooperative path. The operator's host tiling code reads
+    # the variable when it computes a tiling, which for a captured call happens when the ACL graph
+    # is captured, so set it before the engine starts. Rollback switch for the cooperative path.
+    # Not sensitive.
+    "VLLM_ASCEND_HISPARSE_RESOLVER_LEGACY": lambda: _bool_env("VLLM_ASCEND_HISPARSE_RESOLVER_LEGACY", False),
 }
 
 # end-env-vars-definition
