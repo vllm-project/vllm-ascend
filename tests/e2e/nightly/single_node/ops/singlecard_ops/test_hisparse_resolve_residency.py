@@ -1264,7 +1264,7 @@ def test_hisparse_resolve_residency_resident_fast_path_dynamic_graph(
     counts, swap_counts = (torch.empty(rows, dtype=torch.int32, device="npu") for _ in range(2))
     mask = torch.empty_like(indices, dtype=mask_dtype)
     stats = torch.zeros(2, dtype=torch.int64, device="npu")
-    errors = torch.empty((rows, 8), dtype=torch.int32, device="npu")
+    errors = torch.zeros((rows, 8), dtype=torch.int32, device="npu")
     valid_rows = torch.tensor([rows], dtype=torch.int32, device="npu")
     capacity = (resident_base + state_count * cols) * 256
 
