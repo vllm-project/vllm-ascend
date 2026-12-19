@@ -62,7 +62,7 @@ from vllm_ascend.models.deepseek_v4.indexer import (
 from vllm_ascend.ops.linear import AscendRowParallelLinear, AscendUnquantizedLinearMethod
 from vllm_ascend.quantization.method_adapters import AscendLinearMethod
 from vllm_ascend.quantization.methods.w8a8.w8a8_static import AscendW8A8LinearMethod
-from vllm_ascend.weight_switch import ParallelOProjection, WeightSwitchConfig
+from vllm_ascend.weight_switch import OProjectionMode, ParallelOProjection, WeightSwitchConfig
 from vllm_ascend.worker.device_metadata import (
     DeviceMetadataStage,
     DeviceMetadataTask,
@@ -2098,8 +2098,12 @@ def test_pcp_metadata_builds_global_view_when_batch_has_prefill():
     assert build_local.call_args.kwargs["num_actual_reqs"] == 2
 
 
-@pytest.mark.parametrize("is_dummy", [True, False], ids=["capture", "replay"])
-def test_pcp_graph_decode_builds_only_local_metadata(is_dummy: bool):
+@pytest.mark.parametrize(
+    "is_dummy,fresh_prompt",
+    [(True, False), (False, False), (False, True)],
+    ids=["capture", "decode", "fresh_with_decode"],
+)
+def test_pcp_graph_decode_builds_only_local_metadata(is_dummy: bool, fresh_prompt: bool):
     """Keep fixed graph shapes without building PCP-global decode metadata."""
     graph_size = 4
     num_actual_reqs = graph_size if is_dummy else 2
@@ -2111,6 +2115,8 @@ def test_pcp_graph_decode_builds_only_local_metadata(is_dummy: bool):
     )
     expected_query_start_loc = torch.arange(graph_size + 1, dtype=torch.int32)
     seq_lens = torch.ones(graph_size, dtype=torch.int32) if is_dummy else torch.tensor([8, 9, 0, 0], dtype=torch.int32)
+    if fresh_prompt:
+        seq_lens[0] = 1
 
     builder = AscendDSAPCPMetadataBuilder.__new__(AscendDSAPCPMetadataBuilder)
     builder._is_decode_sharded = False
@@ -2134,7 +2140,7 @@ def test_pcp_graph_decode_builds_only_local_metadata(is_dummy: bool):
         seq_lens=seq_lens.clone(),
         seq_lens_np=seq_lens.numpy().copy(),
         seq_lens_cpu_upper_bound=seq_lens.clone(),
-        num_computed_tokens_np=np.arange(num_actual_reqs, dtype=np.int32),
+        num_computed_tokens_np=seq_lens[:num_actual_reqs].numpy() - 1,
         num_scheduled_tokens=np.ones(num_actual_reqs, dtype=np.int32),
         dcp_local_seq_lens=None,
         positions=torch.arange(graph_size, dtype=torch.int64),
@@ -2142,6 +2148,10 @@ def test_pcp_graph_decode_builds_only_local_metadata(is_dummy: bool):
         is_dummy=is_dummy,
         is_prefilling_np=np.zeros(num_actual_reqs, dtype=np.bool_),
     )
+    if fresh_prompt:
+        global_batch.is_prefilling_np[0] = True
+        global_batch.prefill_runs_as_decode_np = global_batch.is_prefilling_np.copy()
+        global_batch.num_computed_prefill_tokens_np = global_batch.num_computed_tokens_np.copy()
     original_hidden_restore_idx = (
         torch.tensor([3, 1, 2, 0], dtype=torch.int64) if is_dummy else torch.tensor([1, 0, 7, 6], dtype=torch.int64)
     )
@@ -2216,6 +2226,20 @@ def test_pcp_graph_decode_builds_only_local_metadata(is_dummy: bool):
     assert actual is local_metadata
     prepare_pcp_context.assert_not_called()
     builder._global_metadata_builder.build.assert_not_called()
+
+    # Capture and replay must enter the same projection before attention runs.
+    impl = _make_impl(AscendDSAPCPImpl)
+    projection = impl._parallel_o_proj
+    projection.decode_sharded = False
+    projection._weight_switch_enabled = True
+    output = torch.empty(graph_size, 2)
+
+    def check_projection(*_args):
+        assert projection.mode is OProjectionMode.LOCAL_WEIGHT
+        return output
+
+    with patch.object(AscendDSAImpl, "forward", check_projection):
+        assert impl.forward("layer", torch.empty(graph_size, 4), (), {"layer": actual}, output) is output
 
     local_call = build_local.call_args
     built_local_common = local_call.args[2]

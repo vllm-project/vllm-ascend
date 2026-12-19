@@ -1,0 +1,8 @@
+pr: 25104
+entries:
+  - category: bugfix
+    text: >-
+      Fixed a hang that could occur when the prefix cache covered all but the
+      last prompt token. This affected requests using prefill context parallelism
+      (PCP), decode context parallelism (DCP), and multi-token prediction (MTP)
+      together.

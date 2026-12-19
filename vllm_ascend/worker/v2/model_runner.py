@@ -74,7 +74,7 @@ from vllm_ascend.ascend_forward_context import (
 )
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
-from vllm_ascend.attention.flashmla import prepare_flashmla_batch_req_state, target_attn_groups_without_draft_flashmla
+from vllm_ascend.attention.flashmla import target_attn_groups_without_draft_flashmla
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.attention.mxfp_v_scale import MXFPScalePages
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
@@ -152,6 +152,8 @@ from vllm_ascend.worker.v2.utils import (
     AscendV2KVBlockZeroer,
     MXFPVScaleBlockZeroer,
     communicator_switch,
+    prepare_attention_batch_req_state,
+    prepare_cp_batch_req_state,
     prepare_v41_source_rope,
     torch_cuda_wrapper,
 )
@@ -972,9 +974,8 @@ class NPUModelRunner(GPUModelRunner):
 
     def gather_batch_req_state(self, scheduler_output: SchedulerOutput, dummy_run: bool):
         batch_state, uniform_token_count = super().gather_batch_req_state(scheduler_output, dummy_run)
-        if self.pcp_manager is not None:
-            batch_state = self.pcp_manager.prepare_pcp_batch_req_state(batch_state)
-
+        if self.pcp_manager is not None or self.dcp_size > 1:
+            batch_state = prepare_cp_batch_req_state(batch_state)
             if batch_state is not None and batch_state.prefill_runs_as_decode_np is not None:
                 max_query_len = int(batch_state.num_scheduled_tokens.max())
                 uniform_token_count = get_uniform_decode_token_count(
@@ -983,6 +984,7 @@ class NPUModelRunner(GPUModelRunner):
                     max_query_len,
                     batch_state.decode_graph_eligible,
                 )
+
         # The PD consumer recomputes the last prompt token as decode. A one-token
         # prompt has no computed prefix, so the upstream tail mask misses it.
         # Mark it before FlashMLA orders the batch so decode-only fused WoA/WoB can handle it.
@@ -1009,10 +1011,13 @@ class NPUModelRunner(GPUModelRunner):
                         single_token_prompt if tail_mask is None else tail_mask | single_token_prompt
                     ),
                 )
-        if self._target_uses_flashmla and batch_state is not None:
-            # The backend order must precede derived inputs and graph dispatch.
+        # Phase-based metadata builders need effective decodes first, including
+        # equal-length prompt/decode rows. PCP establishes this order locally.
+        if batch_state is not None and (
+            self._target_uses_flashmla or (self.dcp_size > 1 and self.pcp_manager is None and batch_state.has_prefill)
+        ):
             req_ids = batch_state.req_ids
-            batch_state, uniform_token_count = prepare_flashmla_batch_req_state(batch_state, uniform_token_count)
+            batch_state, uniform_token_count = prepare_attention_batch_req_state(batch_state, uniform_token_count)
             if (
                 not vllm_version_is("0.35.0")
                 and self.adaptive_verification is not None
@@ -1111,6 +1116,8 @@ class NPUModelRunner(GPUModelRunner):
             num_scheduled_tokens_np,
             num_valid_tokens,
             kv_cache_config=self.kv_cache_config,
+            is_prefilling=batch_req_state.is_prefilling_np,
+            prefill_runs_as_decode=batch_req_state.prefill_runs_as_decode_np,
         )
 
         if num_draft_tokens_per_req is None:

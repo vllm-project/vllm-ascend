@@ -28,6 +28,7 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
 from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
+from vllm.v1.core.kv_cache_utils import is_mamba_group
 from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
 from vllm.v1.worker import mamba_utils
 from vllm.v1.worker.gpu.block_table import BlockTables
@@ -59,6 +60,7 @@ from vllm_ascend.worker.v2.kv_connector import needs_mamba_state_copy_after_load
 from vllm_ascend.worker.v2.model_states.default import AscendModelState
 
 if TYPE_CHECKING:
+    from vllm.v1.core.sched.output import NewRequestData
     from vllm.v1.kv_cache_interface import KVCacheSpec
 
     from vllm_ascend.ops.triton.mamba.graph_state import GDNGraphStateUpdater
@@ -151,6 +153,33 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
                 if isinstance(layer.kv_cache, torch.Tensor):
                     layer.bind_kv_cache(layer.kv_cache)
         super().initialize_kv_cache(kv_cache_config, block_tables)
+
+        self._cp_mamba_groups: dict[int, tuple[int, list[str]]] = {}
+        parallel = self.vllm_config.parallel_config
+        if parallel.prefill_context_parallel_size > 1 or parallel.decode_context_parallel_size > 1:
+            for group_id, group in enumerate(kv_cache_config.kv_cache_groups):
+                if is_mamba_group(group):
+                    # With prefix caching the running state follows any skipped
+                    # columns and precedes the speculative scratch blocks.
+                    _, num_spec_blocks = get_mamba_group_params(kv_cache_config, [group_id])
+                    column = -1 - num_spec_blocks if self.mamba_prefix_caching else 0
+                    self._cp_mamba_groups[group_id] = column, group.layer_names
+
+    def add_request(self, req_index: int, new_req_data: "NewRequestData") -> None:
+        super().add_request(req_index, new_req_data)
+        if new_req_data.num_computed_tokens or len(new_req_data.prefill_token_ids) != 1:
+            return
+
+        # CP routes a fresh one-token prompt through decode, which reads both
+        # conv and recurrent state without a prefill has_initial_state mask.
+        # Reset the recycled page on every rank before PCP splits the batch.
+        for group_id, (column, layer_names) in self._cp_mamba_groups.items():
+            block_id = new_req_data.block_ids[group_id][column]
+            if block_id == 0:  # Null block.
+                continue
+            for name in layer_names:
+                for state in self.vllm_config.compilation_config.static_forward_context[name].kv_cache:
+                    state[block_id].zero_()
 
     def _get_aligned_state_index_views(self, indices: torch.Tensor) -> tuple[torch.Tensor, ...]:
         # The gather refreshes values in fixed storage. Reuse only row views;

@@ -103,6 +103,7 @@ def make_runner(load_hook_class, *, manager=None, has_prefill=False):
         },
     )
     runner = runner_class()
+    runner.dcp_size = 1
     runner.pcp_manager = None
     runner.model = torch.nn.Module()
     runner.is_pooling_model = False

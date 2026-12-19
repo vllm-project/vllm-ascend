@@ -13,12 +13,13 @@ from vllm.config import AttentionConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.attention.backend import MultipleOf
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor, MambaSpec
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 
 from tests.ut.kvpp_utils import make_layer_cache_configs
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, SlidingWindowSpec
+from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, LegacyMambaSpec, SlidingWindowSpec
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
@@ -142,6 +143,61 @@ def test_mamba_model_state_inherits_upstream_state_management():
 
 def test_mrv2_advertises_standardized_shared_kv_backing():
     assert NPUModelRunner.supports_standardized_shared_kv_backing is True
+
+
+@pytest.mark.parametrize(("pcp", "dcp"), [(2, 1), (2, 2), (1, 2), (1, 1)])
+@pytest.mark.parametrize("prefix_caching", [False, True])
+@pytest.mark.parametrize("num_spec_blocks", [0, 1])
+def test_cp_one_token_prompt_resets_recycled_mamba_state(pcp, dcp, prefix_caching, num_spec_blocks):
+    pool = BlockPool(num_gpu_blocks=3, enable_caching=prefix_caching, hash_block_size=16)
+    old, scratch = pool.get_new_blocks(2)
+    # Page-strided views of the previous request's convolution and recurrent state.
+    pages = torch.empty(3, 8)
+    conv, recurrent = pages.split(4, dim=1)
+    conv.fill_(9)
+    recurrent.fill_(13)
+    pool.free_blocks([old])
+    (reused,) = pool.get_new_blocks(1)
+    assert reused.block_id == old.block_id
+
+    spec = LegacyMambaSpec(
+        block_size=16,
+        shapes=((4,), (4,)),
+        dtypes=(torch.float32, torch.float32),
+        mamba_cache_mode="align" if prefix_caching else "none",
+        num_speculative_blocks=num_spec_blocks,
+    )
+    config = _kv_cache_config(spec)
+    attention = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float16)
+    config.kv_cache_groups.insert(0, KVCacheGroupSpec(layer_names=["attn"], kv_cache_spec=attention))
+    state = AscendMambaHybridModelState.__new__(AscendMambaHybridModelState)
+    state.prefix_caching = prefix_caching
+    state.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=pcp, decode_context_parallel_size=dcp),
+        compilation_config=SimpleNamespace(
+            static_forward_context={"linear_attn": SimpleNamespace(kv_cache=(conv, recurrent))}
+        ),
+    )
+    blocks = [reused.block_id] + [scratch.block_id] * num_spec_blocks
+    if prefix_caching and num_spec_blocks:
+        blocks.insert(0, pool.null_block.block_id)
+    req = SimpleNamespace(block_ids=([scratch.block_id], blocks), prefill_token_ids=[1, 2], num_computed_tokens=1)
+    with patch.object(MambaHybridModelState, "initialize_kv_cache"), patch.object(MambaHybridModelState, "add_request"):
+        state.initialize_kv_cache(config, MagicMock())
+        expected = pages.clone()
+        state.add_request(0, req)  # A cached one-token tail must keep its history.
+        torch.testing.assert_close(pages, expected)
+        req.num_computed_tokens = 0
+        state.add_request(0, req)  # First chunk of a longer prompt.
+        torch.testing.assert_close(pages, expected)
+        req.prefill_token_ids = [1]
+        state.add_request(0, req)
+        if pcp > 1 or dcp > 1:
+            expected[reused.block_id].zero_()
+        torch.testing.assert_close(pages, expected)
+        req.block_ids = ([scratch.block_id], [pool.null_block.block_id] * len(blocks))
+        state.add_request(0, req)
+        torch.testing.assert_close(pages, expected)
 
 
 def _make_defer_state(kv_cache_config):

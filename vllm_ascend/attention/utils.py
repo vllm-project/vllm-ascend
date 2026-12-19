@@ -45,6 +45,7 @@ from vllm_ascend.utils import (
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.input_batch import InputBatch
+    from vllm.v1.worker.gpu.model_runner import BatchReqState
 
     from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
 
@@ -65,7 +66,7 @@ def apply_prefill_as_decode_mask(
     return flags & ~override
 
 
-def has_requests_to_run_as_prefill(batch: "InputBatch") -> bool:
+def has_requests_to_run_as_prefill(batch: "InputBatch | BatchReqState") -> bool:
     """Whether an input batch still contains requests computed by the prefill path."""
     flags = apply_prefill_as_decode_mask(batch.is_prefilling_np, getattr(batch, "prefill_runs_as_decode_np", None))
     return bool(flags.any())
