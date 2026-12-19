@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """GLM-5.3-Flash vision tower and multimodal processor."""
 
+import math
 from collections.abc import Mapping
 from functools import cached_property, partial
 from typing import Any
@@ -32,6 +33,7 @@ from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.layers.rotary_embedding.common import ApplyRotaryEmb
 from vllm.model_executor.models.glm4_1v import (
+    _MAX_FRAMES_PER_VIDEO,
     Glm4vMultiModalProcessor,
     Glm4vProcessingInfo,
 )
@@ -52,6 +54,8 @@ from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.device.hardware_profile import get_current_hardware_profile
 from vllm_ascend.models.glm5next.processor import Glm5NextProcessorKwargs
+
+_VISION_ROPE_MAX_POSITION = 8192
 
 
 def _requires_2d_nz_input(layer: nn.Module) -> bool:
@@ -410,7 +414,7 @@ class Glm5NextVisionTransformer(nn.Module):
         head_dim = self.hidden_size // self.num_heads
         self.rotary_pos_emb = get_rope(
             head_size=head_dim,
-            max_position=8192,
+            max_position=_VISION_ROPE_MAX_POSITION,
             is_neox_style=True,
             rope_parameters={"partial_rotary_factor": 0.5},
         )
@@ -653,6 +657,20 @@ class Glm5NextProcessingInfo(Glm4vProcessingInfo):
             proc.temporal_patch_size,
         )
 
+    def get_max_image_tokens(self) -> int:
+        # Only the token limit controls image resizing. Keep the pixel budget
+        # used to construct dummy inputs separate from encoder cache sizing.
+        kwargs = self.ctx.get_merged_mm_kwargs({})
+        images = kwargs.get("images_kwargs") or {}
+        max_tokens = images.get("max_image_tokens", kwargs.get("max_image_tokens"))
+        if max_tokens is None and kwargs.get("max_pixels") is None:
+            return super().get_max_image_tokens()
+
+        proc = self.get_image_processor()
+        if max_tokens is not None and images.get("do_resize", kwargs.get("do_resize", proc.do_resize)):
+            return int(max_tokens)
+        return proc.max_image_tokens
+
     def _get_image_max_pixels(self) -> int:
         mm_kwargs = self.ctx.get_merged_mm_kwargs({})
         if (override := mm_kwargs.get("max_pixels")) is not None:
@@ -664,6 +682,44 @@ class Glm5NextProcessingInfo(Glm4vProcessingInfo):
         if (override := mm_kwargs.get("max_pixels")) is not None:
             return int(override)
         return self._processor_pixel_budget(self.get_hf_processor().video_processor)[1]
+
+    def get_image_size_with_most_features(self) -> ImageSize:
+        # A square probe leaves valid tokens unused, e.g. 89 x 89 instead of 80 x 100.
+        proc = self.get_image_processor()
+        factor = proc.patch_size * proc.merge_size * proc.patch_expand_factor
+        cells = max(1, self._get_image_max_pixels() // (proc.temporal_patch_size * factor**2))
+        # Both patch axes must fit the vision rotary cache. For prime budgets
+        # the only exact factorization may be too wide, so maximize usable area.
+        limit = _VISION_ROPE_MAX_POSITION // (proc.merge_size * proc.patch_expand_factor)
+        best_width = best_height = 1
+        for height in range(min(math.isqrt(cells), limit), 0, -1):
+            width = min(cells // height, limit)
+            if width * height > best_width * best_height:
+                best_width, best_height = width, height
+                if width * height == cells:
+                    break
+        return ImageSize(width=best_width * factor, height=best_height * factor)
+
+    def _get_max_video_frames(self, max_tokens: int) -> int:
+        proc = self.get_image_processor()
+        step = proc.temporal_patch_size
+        factor = proc.patch_size * proc.merge_size * proc.patch_expand_factor
+        max_pixels = self._get_video_max_pixels()
+        # Every temporal group needs at least one aligned spatial cell.
+        max_frames = min(
+            _MAX_FRAMES_PER_VIDEO, max_pixels // factor**2, max_tokens * step // proc.patch_expand_factor**2
+        )
+        width, height = self.get_image_size_with_most_features()
+        best_frames, best_tokens = step, 0
+        for frames in range(step, max_frames + 1, step):
+            _, tokens = self._get_vision_info(
+                image_width=width, image_height=height, num_frames=frames, max_image_pixels=max_pixels
+            )
+            if best_tokens < tokens <= max_tokens:
+                best_frames, best_tokens = frames, tokens
+                if tokens == max_tokens:
+                    break
+        return best_frames
 
     def _get_video_second_idx_glm46v(
         self,

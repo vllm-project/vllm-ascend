@@ -26,7 +26,7 @@ This guide covers two deployment scenarios on 950DT products:
 - **Prefill-Decode (PD) separation deployment**: six nodes (2 Prefill + 4
   Decode), with an optional KV cache pool for prefix reuse.
 
-Step-5-Preview is supported in **vLLM Ascend v0.34.0rc1 and later**.
+Step-5-Preview is supported starting from **vLLM Ascend v0.34.0**. This document is written based on **vLLM Ascend v0.34.0**. To use the latest features, it is recommended to use the latest release candidate or official version.
 
 ## 2 Supported Features {: #2-supported-features }
 
@@ -83,7 +83,7 @@ For multi-node deployment, verify the communication environment by following [Ve
 #### Download Docker Image {: #download-docker-image }
 
 ```bash
-docker pull quay.io/ascend/vllm-ascend:nightly-releases-v0.34.0rc1-a5
+docker pull quay.io/ascend/vllm-ascend:nightly-releases-v0.34.0-a5
 ```
 
 #### Create Docker Container {: #create-docker-container }
@@ -92,7 +92,7 @@ Use the following command to create the container.
 
 ```bash
 # Set the vLLM Ascend image name.
-export IMAGE=quay.io/ascend/vllm-ascend:nightly-releases-v0.34.0rc1-a5
+export IMAGE=quay.io/ascend/vllm-ascend:nightly-releases-v0.34.0-a5
 export CONTAINER_NAME=step5
 
 # Host directory that holds the KV cache pool configuration files from
