@@ -1,7 +1,0 @@
-pr: 27054
-entries:
-  - category: performance
-    text: >-
-      With layerwise MemCache and scheduler lookup enabled, the scheduler can run other ready requests
-      while SSD data is being prefetched into DRAM. Set MMC_META_CONFIG_PATH to the Meta configuration
-      file with ock.mmc.storage.prefetch.enabled=true to enable this behavior.
