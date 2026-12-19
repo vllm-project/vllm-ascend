@@ -5,7 +5,7 @@ from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num
 
 
 @triton.jit
-def muls_add_kernel(
+def scale_and_add_kernel(
     x_ptr,  # *Pointer* to first input vector.
     y_ptr,  # *Pointer* to second input vector.
     output_ptr,  # *Pointer* to output vector.
@@ -26,8 +26,20 @@ def muls_add_kernel(
         tl.store(output_ptr + offsets, output, mask=mask)
 
 
-def muls_add_triton(x: torch.Tensor, y: torch.Tensor, scale: float) -> torch.Tensor:
-    assert x.shape == y.shape, "Input tensors must have the same shape."
+def scale_and_add_triton(x: torch.Tensor, y: torch.Tensor, scale: float) -> torch.Tensor:
+    if x.shape != y.shape:
+        raise ValueError(f"Input tensors must have the same shape, got {x.shape} and {y.shape}.")
+    if x.dtype != y.dtype:
+        raise ValueError(f"Input tensors must have the same dtype, got {x.dtype} and {y.dtype}.")
+    # The kernel reads inputs via linear pointer offsets and does not consult
+    # tensor strides, so non-contiguous inputs would silently compute on the
+    # wrong elements. Reject them explicitly (raise, not assert) so the guard
+    # survives `python -O` and surfaces misuse rather than returning a
+    # numerically wrong result.
+    if not x.is_contiguous():
+        raise ValueError("x must be contiguous.")
+    if not y.is_contiguous():
+        raise ValueError("y must be contiguous.")
     hidden_size = x.shape[-1]
 
     n_elements = x.numel()
@@ -44,7 +56,7 @@ def muls_add_triton(x: torch.Tensor, y: torch.Tensor, scale: float) -> torch.Ten
     num_programs = min(num_blocks, num_cores)
 
     # Launch the Triton kernel
-    muls_add_kernel[(num_programs,)](
+    scale_and_add_kernel[(num_programs,)](
         x,
         y,
         output,
