@@ -51,6 +51,10 @@ def test_maybe_fused_add_norm_quant_routes_by_guards(
         patch.object(fq, "_fused_add_norm_quant_producers", return_value={key: producer}),
         patch.object(layer, "forward", return_value=(hidden, residual)) as native,
     ):
+        assert fq.get_fused_add_norm_quant_producer(hidden, linear, required_key=key) is (
+            producer if should_fuse else None
+        )
+        assert fq.get_fused_add_norm_quant_producer(hidden, linear, required_key=kInt8DynamicTokenSym) is None
         out = fq.maybe_fused_add_norm_quant(hidden, residual, layer, linear)
 
     if should_fuse:
@@ -131,6 +135,13 @@ def test_fused_norm_quant_producers_and_key_helper(monkeypatch):
         monkeypatch.setattr(fq.envs, "VLLM_BATCH_INVARIANT", True)
         quantized, _ = fq.maybe_fused_add_norm_quant(hidden, residual, norm, linear)
         assert quantized is hidden
+        monkeypatch.setattr(fq.envs, "VLLM_BATCH_INVARIANT", False)
+        scheme.input_quant_key.return_value = kInt8DynamicTokenSym
+        for supported, enabled in ((False, True), (True, False)):
+            fq._fused_add_norm_quant_producers.cache_clear()
+            profile.supports.return_value = supported
+            config.ascend_compilation_config.fuse_norm_quant = enabled
+            assert fq.get_fused_add_norm_quant_producer(hidden, linear, required_key=kInt8DynamicTokenSym) is None
     fq._fused_add_norm_quant_producers.cache_clear()
 
 

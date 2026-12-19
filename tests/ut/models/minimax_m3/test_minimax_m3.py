@@ -11,7 +11,6 @@ import torch
 from torch import nn
 from transformers import PretrainedConfig
 from vllm.config import CompilationConfig, CompilationMode
-from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 
 from vllm_ascend.device.hardware_profile import WeightFormat
 from vllm_ascend.models.minimax_m3 import (
@@ -190,7 +189,7 @@ class TestMiniMaxM3Modeling(unittest.TestCase):
             ),
             patch(f"{module}.make_layers", return_value=(3, 4, nn.ModuleList())),
             patch(f"{module}.VocabParallelEmbedding", return_value=nn.Embedding(4, 2)),
-            patch(f"{module}.GemmaRMSNorm", return_value=nn.Identity()),
+            patch(f"{module}.MiniMaxM3RMSNorm", return_value=nn.Identity()),
             patch.object(MiniMaxM3Model, "get_expert_mapping", return_value=[]),
         ):
             model = MiniMaxM3Model(vllm_config=config)
@@ -273,7 +272,7 @@ class TestMiniMaxM3Modeling(unittest.TestCase):
                 patch(f"{module}.get_pp_group", return_value=SimpleNamespace(is_first_rank=True, is_last_rank=True)),
                 patch(f"{module}.VocabParallelEmbedding", return_value=nn.Embedding(16, 4)),
                 patch(f"{module}.make_layers", return_value=(0, 6, nn.ModuleList([_TargetLayer() for _ in range(6)]))),
-                patch(f"{module}.GemmaRMSNorm", return_value=_PairNorm()),
+                patch(f"{module}.MiniMaxM3RMSNorm", return_value=_PairNorm()),
                 patch(f"{module}.make_pp_empty_intermediate_tensors"),
             ):
                 model = MiniMaxM3Model(vllm_config=config)
@@ -631,7 +630,7 @@ class TestMiniMaxM3Modeling(unittest.TestCase):
             patch(f"{module}.MiniMaxM3SparseAttention") as sparse_attention,
             patch(f"{module}.MiniMaxM3MLP") as mlp,
             patch(f"{module}.MiniMaxM3MoE") as moe,
-            patch(f"{module}.GemmaRMSNorm", return_value=nn.Identity()),
+            patch(f"{module}.MiniMaxM3RMSNorm", return_value=nn.Identity()),
         ):
             for layer_id in range(2):
                 layer = MiniMaxM3DecoderLayer(
@@ -697,29 +696,30 @@ class TestAGMMIntegration(unittest.TestCase):
                     self.assertFalse(hasattr(attn, "agmm_modules"))
 
     def test_m3_agmm_projects_once(self):
-        x = torch.ones(512, 8, dtype=torch.bfloat16)
+        x = torch.arange(8, dtype=torch.bfloat16).repeat(512, 1)
         data, scale = x.to(torch.int8), torch.ones(512)
-        activation = QuantizedActivation(
-            data=data, scale=scale, orig_dtype=x.dtype, orig_shape=x.shape, quant_key=m3.kInt8DynamicTokenSym
-        )
-        norm, proj = Mock(weight=x[0]), Mock()
+        norm, proj = m3.MiniMaxM3RMSNorm(8).bfloat16(), Mock()
+        expected = torch.nn.functional.rms_norm((x + x).float(), (8,), eps=norm.variance_epsilon).bfloat16()
         qkv = torch.zeros(1024, 4)
         positions = torch.arange(1023)
         with (
-            patch.object(m3, "maybe_fused_add_norm_quant", return_value=(activation, x)) as producer,
+            patch.object(m3, "get_fused_add_norm_quant_producer") as producer,
+            patch.object(m3.torch_npu, "npu_dynamic_quant", return_value=(data, scale), create=True) as quantize,
             patch.object(m3, "all_gather_matmul", return_value=qkv) as mm,
             patch.object(m3, "sp_all_gather") as gather,
         ):
             attn = SimpleNamespace(agmm_modules=(norm, proj))
             y, residual = MiniMaxM3SparseAttention.agmm_with_residual(attn, x, x, positions)
-            producer.assert_called_once_with(x, x, norm, proj)
+            producer.assert_called_once_with(x, proj, required_key=m3.kInt8DynamicTokenSym)
+            producer.return_value.assert_not_called()
+            quantize.assert_called_once()
+            torch.testing.assert_close(quantize.call_args.args[0], expected)
             mm.assert_called_once_with(data, proj.weight, scale, proj.weight_scale_fp32)
             torch.testing.assert_close(y, qkv[:1023])
-            self.assertIs(residual, x)
+            torch.testing.assert_close(residual, x + x)
             mm.side_effect = RuntimeError("collective failed")
             with self.assertRaisesRegex(RuntimeError, "collective failed"):
                 MiniMaxM3SparseAttention.agmm_with_residual(attn, x, x, positions)
-            norm.assert_not_called()
             gather.assert_not_called()
             proj.assert_not_called()
 
@@ -756,8 +756,10 @@ class TestAGMMIntegration(unittest.TestCase):
             proj = Mock(requires_unquantized_input=True, custom_op=None, return_value=(torch.zeros(tokens, 4), None))
             with (
                 self.subTest(reason=reason),
-                patch.object(m3, "maybe_fused_add_norm_quant", wraps=m3.maybe_fused_add_norm_quant) as producer,
-                patch.object(m3, "as_quantized_activation", wraps=m3.as_quantized_activation) as unpack,
+                patch.object(
+                    m3, "get_fused_add_norm_quant_producer", wraps=m3.get_fused_add_norm_quant_producer
+                ) as producer,
+                patch.object(m3.torch_npu, "npu_dynamic_quant", create=True) as quantize,
                 patch.object(m3, "all_gather_matmul") as mm,
                 patch.object(m3, "sp_all_gather", return_value=normalized.repeat(2, 1)) as gather,
             ):
@@ -765,7 +767,7 @@ class TestAGMMIntegration(unittest.TestCase):
                 attn = SimpleNamespace(agmm_modules=(norm, proj))
                 y, r = MiniMaxM3SparseAttention.agmm_with_residual(attn, shard, residual, torch.arange(tokens))
                 self.assertEqual(producer.call_count, int(reason == "producer"))
-                self.assertEqual(unpack.call_count, producer.call_count)
+                quantize.assert_not_called()
                 norm.assert_called_once_with(shard, residual)
                 gather.assert_called_once_with(normalized)
                 proj.assert_called_once()
@@ -807,14 +809,8 @@ class TestAGMMIntegration(unittest.TestCase):
         def forward(x, residual, positions):
             return MiniMaxM3DecoderLayer.forward(decoder, positions, x, residual, True)
 
-        def quantize(x, residual, norm, proj):
-            return QuantizedActivation(
-                data=x.to(torch.int8),
-                scale=torch.ones(len(x)),
-                orig_dtype=x.dtype,
-                orig_shape=x.shape,
-                quant_key=m3.kInt8DynamicTokenSym,
-            ), x + residual
+        def quantize(x, dst_type):
+            return x.to(dst_type), torch.ones(len(x))
 
         norm = Mock(weight=torch.ones(16, dtype=torch.bfloat16), side_effect=lambda x, r: (x, x + r))
         decoder.self_attn.agmm_modules = (norm, decoder.self_attn.qkv_proj)
@@ -825,7 +821,8 @@ class TestAGMMIntegration(unittest.TestCase):
         with (
             patch.object(torch.npu, "is_available", return_value=False),
             patch.object(agmm, "get_forward_context") as context,
-            patch.object(m3, "maybe_fused_add_norm_quant", side_effect=quantize),
+            patch.object(m3, "get_fused_add_norm_quant_producer"),
+            patch.object(m3.torch_npu, "npu_dynamic_quant", side_effect=quantize, create=True),
             patch.object(m3, "sp_all_gather", side_effect=lambda x: x.repeat(4, 1)) as gather,
             patch.object(m3, "all_gather_matmul", side_effect=lambda x, *_: x[:, :7].bfloat16().repeat(4, 1)) as mm,
         ):

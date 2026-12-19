@@ -57,8 +57,6 @@ from vllm.model_executor.layers.fused_moe import (
     GateLinear,
     fused_moe_make_expert_params_mapping,
 )
-from vllm.model_executor.layers.fusion.quant_activation import as_quantized_activation
-from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
     QKVParallelLinear,
@@ -117,7 +115,7 @@ from vllm_ascend.device.hardware_profile import WeightFormat, get_current_hardwa
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
     attention_transfer_window,
 )
-from vllm_ascend.models.common.ops.fused_norm_quant import maybe_fused_add_norm_quant
+from vllm_ascend.models.common.ops.fused_norm_quant import get_fused_add_norm_quant_producer
 from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_all_gather,
     sp_padding_mask,
@@ -316,6 +314,40 @@ def _scatter_index_cache(
     )
 
 
+class MiniMaxM3RMSNorm(nn.Module):
+    """Gemma RMSNorm with the same rounding order as MiniMax training.
+
+    Keep the unit weight offset in FP32. For a residual connection, round the
+    sum to the activation dtype before normalization, as the training model
+    does. The fused add/RMSNorm kernel requires a low-precision gamma and
+    normalizes the unrounded sum, so it cannot preserve these semantics.
+    """
+
+    def __init__(self, hidden_size: int, eps: float = 1e-6) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.zeros(hidden_size))
+        self.variance_epsilon = eps
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        residual: torch.Tensor | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        if self.weight.device != x.device:
+            raise RuntimeError(f"MiniMaxM3RMSNorm weight is on {self.weight.device}, but input is on {x.device}")
+        if residual is not None:
+            residual = x + residual
+            x = residual
+        gamma = 1.0 + self.weight.float()
+        if x.device.type == "npu":
+            output = torch_npu.npu_rms_norm(x, gamma, self.variance_epsilon)[0]
+        else:
+            value = x.float()
+            variance = value.square().mean(dim=-1, keepdim=True)
+            output = (value * torch.rsqrt(variance + self.variance_epsilon) * gamma).to(x.dtype)
+        return output if residual is None else (output, residual)
+
+
 class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
     """Block-sparse attention with lightning indexer on Ascend."""
 
@@ -421,11 +453,11 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             rope_parameters=rope_parameters,
         )
 
-        self.index_q_norm = GemmaRMSNorm(self.idx_head_dim, eps=rms_norm_eps)
-        self.index_k_norm = GemmaRMSNorm(self.idx_head_dim, eps=rms_norm_eps)
+        self.index_q_norm = MiniMaxM3RMSNorm(self.idx_head_dim, eps=rms_norm_eps)
+        self.index_k_norm = MiniMaxM3RMSNorm(self.idx_head_dim, eps=rms_norm_eps)
 
-        self.q_norm = GemmaRMSNorm(self.head_dim, eps=rms_norm_eps)
-        self.k_norm = GemmaRMSNorm(self.head_dim, eps=rms_norm_eps)
+        self.q_norm = MiniMaxM3RMSNorm(self.head_dim, eps=rms_norm_eps)
+        self.k_norm = MiniMaxM3RMSNorm(self.head_dim, eps=rms_norm_eps)
 
         self.layer_name = f"{prefix}.attn"
         self.kv_cache_dtype, self.kv_cache_torch_dtype = _resolve_layer_kv_cache_dtypes(
@@ -642,8 +674,8 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         else:
             q, k, v = torch.ops.vllm.qkv_rmsnorm_rope(
                 input=main_qkv.contiguous(),
-                q_weight=1.0 + self.q_norm.weight,
-                k_weight=1.0 + self.k_norm.weight,
+                q_weight=1.0 + self.q_norm.weight.float(),
+                k_weight=1.0 + self.k_norm.weight.float(),
                 q_hidden_size=self.q_size,
                 kv_hidden_size=self.kv_size,
                 head_dim=self.head_dim,
@@ -784,6 +816,8 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         else:
             fused_index_cache = index_cache
         wait_for_kv_layer_from_connector(self.layer_name)
+        # The fused kernel widens raw offsets before adding one and rounds
+        # normalized activations before RoPE, matching MiniMaxM3RMSNorm.
         query, index_query = minimax_qknorm_rope_cache(
             qkv,
             self.rotary_emb.cos_sin_cache,
@@ -850,11 +884,16 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         norm, proj = self.agmm_modules
         full_num_tokens = positions.shape[0]
-        if x.shape[0] >= _AGMM_MIN_LOCAL_TOKENS and x.dtype == residual.dtype == norm.weight.dtype == torch.bfloat16:
-            normalized, residual = maybe_fused_add_norm_quant(x, residual, norm, proj)
-            activation = as_quantized_activation(normalized, kInt8DynamicTokenSym)
-            if activation is not None:
-                qkv = all_gather_matmul(activation.data, proj.weight, activation.scale, proj.weight_scale_fp32)
+        use_agmm = (
+            x.shape[0] >= _AGMM_MIN_LOCAL_TOKENS and x.dtype == residual.dtype == norm.weight.dtype == torch.bfloat16
+        )
+        # Fused add/norm/quant would treat the raw offset as gamma and skip
+        # residual rounding. Quantize the normalized shard before INT8 AGMM.
+        normalized, residual = norm(x, residual)
+        if use_agmm:
+            if get_fused_add_norm_quant_producer(x, proj, required_key=kInt8DynamicTokenSym) is not None:
+                data, scale = torch_npu.npu_dynamic_quant(normalized, dst_type=torch.int8)
+                qkv = all_gather_matmul(data, proj.weight, scale, proj.weight_scale_fp32)
                 return qkv[:full_num_tokens], residual
             # Large speculative decode batches can also reach the BF16 row threshold.
             metadata = get_forward_context().attn_metadata if is_forward_context_available() else None
@@ -875,10 +914,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
                     normalized, proj.weight.t(), hcom, group.world_size, gather_output=True, comm_mode="aiv"
                 )
                 return qkv, residual
-        else:
-            normalized, residual = norm(x, residual)
 
-        # The shared helper may have already normalized the shard without quantizing it.
         qkv, _ = proj(sp_all_gather(normalized)[:full_num_tokens])
         return qkv, residual
 
@@ -1257,8 +1293,8 @@ class MiniMaxM3Attention(nn.Module):
             rope_parameters=rope_parameters,
         )
 
-        self.q_norm = GemmaRMSNorm(self.head_dim, eps=rms_norm_eps)
-        self.k_norm = GemmaRMSNorm(self.head_dim, eps=rms_norm_eps)
+        self.q_norm = MiniMaxM3RMSNorm(self.head_dim, eps=rms_norm_eps)
+        self.k_norm = MiniMaxM3RMSNorm(self.head_dim, eps=rms_norm_eps)
 
         self.attn = Attention(
             self.num_heads,
@@ -1415,8 +1451,8 @@ class MiniMaxM3DecoderLayer(nn.Module):
                 "MoE sp_size=%s, residual remains sharded across dense and MoE layers",
                 self.block_sparse_moe.experts.moe_config.sp_size,
             )
-        self.input_layernorm = GemmaRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.post_attention_layernorm = GemmaRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.input_layernorm = MiniMaxM3RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.post_attention_layernorm = MiniMaxM3RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
     def forward(
         self,
@@ -1532,7 +1568,7 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
         self._init_m3_agmm(vllm_config)
 
         if get_pp_group().is_last_rank:
-            self.norm = GemmaRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+            self.norm = MiniMaxM3RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         else:
             self.norm = PPMissingLayer()
         self.make_empty_intermediate_tensors = make_pp_empty_intermediate_tensors(
