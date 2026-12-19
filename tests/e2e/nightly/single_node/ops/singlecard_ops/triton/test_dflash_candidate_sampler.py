@@ -268,3 +268,53 @@ def test_probabilistic_candidate_walk_caches_realized_conditional_distribution(t
         observed = torch.bincount(returned, minlength=4).float() / returned.numel()
         tolerance = 5.0 * (0.25 / returned.numel()) ** 0.5
         torch.testing.assert_close(observed, target.cpu(), atol=tolerance, rtol=0.0)
+
+
+def test_dflash2_watermarked_walk_updates_only_live_rows():
+    from vllm.v1.worker.gpu.sample import watermark
+
+    if not hasattr(watermark, "draft_philox_candidate_sample"):
+        pytest.skip("Requires vLLM #68688")
+
+    from vllm_ascend.ops.triton.spec_decode.dflash2_watermark import _philox_candidate_walk_kernel
+
+    assert watermark._philox_candidate_walk_kernel is _philox_candidate_walk_kernel
+    # Watermarked, opted out, greedy and padded. The second step depends on the
+    # first pick. Only one finite logit per active row makes the reference exact.
+    device = "npu"
+    rows, steps, k = 4, 2, 4
+    ids = torch.arange(rows * steps * k, device=device).reshape(rows, steps, k)
+    scores = torch.full((rows, steps, k, k), -torch.inf, device=device)
+    scores[:, 0, 0, 2] = 1.0
+    scores[:, 1, 2, 1] = 2.0
+    tokens = torch.full((rows * steps,), -1, dtype=torch.int64, device=device)
+    realized = torch.full((rows, steps, k), -9.0, device=device)
+    contexts = torch.full((rows, 2), 7, dtype=torch.int64, device=device)
+    watermark.draft_philox_candidate_sample(
+        scores,
+        ids,
+        contexts,
+        12345,
+        expanded_idx_mapping=torch.tensor([0, 0, 1, 1, 2, 2, -1, -1], dtype=torch.int32, device=device),
+        temperatures=torch.tensor([0.8, 0.8, 0.0, 1.0], device=device),
+        seeds=torch.arange(rows, device=device),
+        positions=torch.arange(rows * steps, device=device),
+        enabled=torch.tensor([True, False, True, True], device=device),
+        draft_tokens=tokens,
+        realized_scores=realized,
+        use_fp64=False,
+        prior_contexts=torch.empty((rows, steps, 2), dtype=torch.int64, device=device),
+        all_token_ids=None,
+        prompt_lens=torch.zeros(rows, dtype=torch.int32, device=device),
+        total_lens=None,
+        deduplicate=False,
+        max_history=None,
+        include_prompt=False,
+    )
+    expected = torch.tensor([[2, 5], [10, 13], [18, 21], [-1, -1]])
+    torch.testing.assert_close(tokens.cpu().view(rows, steps), expected)
+    expected[-1].fill_(7)
+    torch.testing.assert_close(contexts.cpu(), expected)
+    torch.testing.assert_close(realized[:3, 0], scores[:3, 0, 0])
+    torch.testing.assert_close(realized[:3, 1], scores[:3, 1, 2])
+    torch.testing.assert_close(realized[3].cpu(), torch.full((steps, k), -9.0))
