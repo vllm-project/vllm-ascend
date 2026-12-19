@@ -37,11 +37,12 @@ from vllm_ascend.distributed.eplb.eplb_state import (
     ASYNC_EPLB_CYCLE_COMMITTED_LOG,
     EXPERT_MAPPING_EP_SIZE,
     AscendEplbState,
+    AscendPreparedPlanRequest,
     refresh_model_routing_tables,
 )
 from vllm_ascend.distributed.eplb.explicit_transfer import stage_explicit_layer_transfer
 from vllm_ascend.distributed.eplb.placement import ACTIVE_STATIC_CONTROLLER
-from vllm_ascend.distributed.eplb.policy import PreparedLoadStats
+from vllm_ascend.distributed.eplb.policy import PreparedLoadShard
 
 _PATCH_MARKER = "_vllm_ascend_eplb_patch"
 # Old async APIs pass one target layer at a time. Preserve the augmented full
@@ -491,29 +492,29 @@ def _wrap_async_rebalance(original_rebalance):
         eplb_state = bound.arguments["eplb_state"]
         communicator = model_state.communicator
         _clear_transfer_target(communicator)
-        prepared_stats = getattr(model_state, "_policy_load_stats", None)
+        request = getattr(model_state, "_ascend_prepared_plan_request", None)
         eplb_stats = model_state.eplb_stats
-        if (
-            prepared_stats is None
-            or eplb_stats is None
-            or prepared_stats.values is not eplb_stats.global_expert_load_window
-        ):
+        # Profile and synchronous cycles populate eplb_stats with a complete
+        # window. Prefer it when a previous sharded request is still present.
+        if eplb_stats is not None:
             target = original_rebalance(*bound.args, **bound.kwargs)
-        else:
+        elif isinstance(request, AscendPreparedPlanRequest):
+            load_shard = request.load
             stream = bound.arguments[stream_parameter]
             with stream if stream is not None else nullcontext():
-                cpu_stats = PreparedLoadStats(
-                    prepared_stats.values.cpu(),
-                    prepared_stats.sample_counts,
+                cpu_stats = PreparedLoadShard(
+                    load_shard.values.cpu(),
+                    load_shard.layer_indices,
+                    load_shard.sample_counts,
                 )
             current_mapping = bound.arguments["physical_to_logical_map_cpu"]
             rank_node_ids = eplb_state.get_rank_node_ids()
             target = eplb_state.policy.rebalance_experts(
                 cpu_stats,
-                eplb_stats.num_replicas,
-                eplb_stats.num_groups,
-                eplb_stats.num_nodes,
-                eplb_stats.num_gpus,
+                request.num_replicas,
+                request.num_groups,
+                request.num_nodes,
+                request.num_gpus,
                 current_mapping,
                 last_committed_mean_ratios=model_state._last_committed_mean_ratios,
                 rank_node_ids=rank_node_ids,
@@ -522,6 +523,14 @@ def _wrap_async_rebalance(original_rebalance):
                 raise RuntimeError("EPLB policy returned a non-CPU expert mapping")
             target.changed_layer_count = int((target != current_mapping).any(dim=1).sum().item())
             target.rank_node_ids = rank_node_ids
+        else:
+            raise RuntimeError(
+                "EPLB async rebalance requires complete upstream statistics or an Ascend prepared layer shard"
+            )
+        # A newer published request may already have replaced the one consumed
+        # by this rebalance cycle.
+        if request is not None and getattr(model_state, "_ascend_prepared_plan_request", None) is request:
+            model_state._ascend_prepared_plan_request = None
         if _has_explicit_sources(target):
             setattr(communicator, _EXPLICIT_TRANSFER_TARGET_ATTR, target)
         return target

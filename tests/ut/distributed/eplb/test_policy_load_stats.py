@@ -11,7 +11,7 @@ from vllm.distributed.eplb import eplb_state as upstream_eplb_state
 
 from vllm_ascend.distributed.eplb import eplb_state as state_module
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbState
-from vllm_ascend.distributed.eplb.policy import PreparedLoadStats
+from vllm_ascend.distributed.eplb.policy import PreparedLoadShard, PreparedLoadStats
 
 
 def _custom_policy():
@@ -144,9 +144,13 @@ def test_initialize_load_stats_adds_empty_commit_anchors():
     )
 
 
-def test_collect_global_load_stats_maps_physical_to_logical(monkeypatch):
+@pytest.mark.parametrize(
+    "world_size,rank",
+    [(1, 0), (2, 0), (2, 1), (4, 3)],
+)
+def test_collect_prepared_load_shards_reduce_scatters_layer_shards(monkeypatch, world_size, rank):
     cpu_group = object()
-    device_group = object()
+    device_group = SimpleNamespace(size=lambda: world_size, rank=lambda: rank)
     monkeypatch.setattr(
         state_module,
         "get_eplb_group",
@@ -154,31 +158,51 @@ def test_collect_global_load_stats_maps_physical_to_logical(monkeypatch):
     )
     all_reduce = MagicMock()
     monkeypatch.setattr(state_module, "all_reduce", all_reduce)
-    model_state = _model_state(
-        model=SimpleNamespace(num_logical_experts=2),
-        physical_to_logical_map=torch.tensor([[1, 0, 1]]),
-        expert_load_window=torch.tensor([[[2, 3, 5]], [[7, 11, 13]], [[17, 19, 23]]]),
-    )
+
+    def reduce_scatter(output, input_, group):
+        assert group is device_group
+        assert input_.shape[0] == world_size
+        # Only this rank's local load is available, so the reduced block of
+        # this rank is its own send block without the cross-rank sum.
+        output.copy_(input_[rank])
+
+    monkeypatch.setattr(state_module, "reduce_scatter_tensor", reduce_scatter)
     state = AscendEplbState.__new__(AscendEplbState)
     state.policy = _custom_policy()
-    state.model_states = {"model": model_state}
+    state.model_states = {
+        "target": _model_state(
+            model=SimpleNamespace(num_logical_experts=2),
+            physical_to_logical_map=torch.tensor([[1, 0, 1]] * 3),
+            expert_load_window=torch.arange(27, dtype=torch.int32).reshape(3, 3, 3),
+        ),
+        "draft": _model_state(
+            model=SimpleNamespace(num_logical_experts=4),
+            physical_to_logical_map=torch.tensor([[3, 2, 1, 0]]),
+            expert_load_window=torch.arange(12, dtype=torch.int32).reshape(3, 1, 4),
+        ),
+    }
     state.expert_load_window_size = 3
     state._local_load_collection_mask = torch.tensor([1, 0, 1])
     state._physical_load_sample_slots = torch.tensor([0, -1, 2])
     state._num_recorded_load_steps = 3
     state._load_stats_window_start_index = 0
 
-    result = state.collect_global_load_stats()
+    result = state.collect_prepared_load_shards()
 
     assert result is not None
+    target = torch.tensor([[[1, 2], [4, 8], [7, 14]], [[19, 38], [22, 44], [25, 50]]], dtype=torch.int32)
+    draft = torch.tensor([[[3, 2, 1, 0]], [[11, 10, 9, 8]]], dtype=torch.int32)
     torch.testing.assert_close(
-        result["model"].values,
-        torch.tensor([[[3, 7]], [[19, 40]]]),
+        result["target"].values,
+        target[:, rank::world_size],
     )
-    assert [call.kwargs["group"] for call in all_reduce.call_args_list] == [
-        cpu_group,
-        device_group,
-    ]
+    torch.testing.assert_close(
+        result["draft"].values,
+        draft[:, rank::world_size],
+    )
+    np.testing.assert_array_equal(result["target"].layer_indices, np.arange(rank, 3, world_size))
+    np.testing.assert_array_equal(result["draft"].layer_indices, np.arange(rank, 1, world_size))
+    assert [call.kwargs["group"] for call in all_reduce.call_args_list] == [cpu_group]
 
 
 def test_maps_aggregated_physical_stats_to_logical():
@@ -195,7 +219,66 @@ def test_maps_aggregated_physical_stats_to_logical():
     torch.testing.assert_close(result.values, torch.tensor([[3, 7]]))
 
 
-def test_collect_global_load_stats_skips_empty_window(monkeypatch):
+def test_select_physical_load_samples_fast_path_preserves_missing_slot_padding():
+    window = torch.arange(12, dtype=torch.int32).reshape(3, 2, 2)
+    wrapped_window = MagicMock(wraps=window)
+    wrapped_window.device = window.device
+    wrapped_window.index_select.side_effect = window.index_select
+    model_state = SimpleNamespace(expert_load_window=wrapped_window)
+
+    result = AscendEplbState._select_physical_load_samples(
+        model_state,
+        torch.tensor([2, 0]),
+    )
+
+    torch.testing.assert_close(
+        result,
+        torch.tensor([[[8, 9], [10, 11]], [[0, 1], [2, 3]]], dtype=torch.int32),
+    )
+    wrapped_window.new_zeros.assert_not_called()
+
+    result = AscendEplbState._select_physical_load_samples(
+        SimpleNamespace(expert_load_window=window),
+        torch.tensor([2, -1, 0]),
+    )
+
+    torch.testing.assert_close(
+        result,
+        torch.tensor(
+            [
+                [[8, 9], [10, 11]],
+                [[0, 0], [0, 0]],
+                [[0, 1], [2, 3]],
+            ],
+            dtype=torch.int32,
+        ),
+    )
+
+
+def test_logical_indices_are_cached_and_invalidated_with_mapping_generation():
+    model_state = _model_state(
+        model=SimpleNamespace(num_logical_experts=2),
+        physical_to_logical_map=torch.tensor([[1, 0, 1]]),
+    )
+    stats = PreparedLoadStats(torch.tensor([[2, 3, 5]]))
+
+    first = AscendEplbState._map_physical_stats_to_logical(model_state, stats)
+    cached_indices = model_state._logical_load_indices_cache[1]
+    second = AscendEplbState._map_physical_stats_to_logical(model_state, stats)
+
+    torch.testing.assert_close(first.values, torch.tensor([[3, 7]]))
+    torch.testing.assert_close(second.values, first.values)
+    assert model_state._logical_load_indices_cache[1] is cached_indices
+
+    model_state.physical_to_logical_map.copy_(torch.tensor([[0, 1, 0]]))
+    model_state._load_mapping_generation += 1
+    third = AscendEplbState._map_physical_stats_to_logical(model_state, stats)
+
+    torch.testing.assert_close(third.values, torch.tensor([[7, 3]]))
+    assert model_state._logical_load_indices_cache[1] is not cached_indices
+
+
+def test_collect_prepared_load_shards_skips_empty_window(monkeypatch):
     state = AscendEplbState.__new__(AscendEplbState)
     state.policy = _custom_policy()
     state.model_states = {"model": _model_state()}
@@ -204,7 +287,7 @@ def test_collect_global_load_stats_skips_empty_window(monkeypatch):
     get_group = MagicMock()
     monkeypatch.setattr(state_module, "get_eplb_group", get_group)
 
-    assert state.collect_global_load_stats() is None
+    assert state.collect_prepared_load_shards() is None
     get_group.assert_not_called()
 
 
@@ -222,18 +305,21 @@ def test_publish_async_load_stats_is_atomic(monkeypatch):
             num_expert_groups=1,
         ),
         rebalanced=False,
+        eplb_stats=object(),
     )
     state = AscendEplbState.__new__(AscendEplbState)
     state.model_states = {"model": model_state}
     state.get_rank_node_ids = MagicMock(return_value=np.array([0, 0, 1, 1]))
     state.rearrange_event = MagicMock()
-    stats = PreparedLoadStats(torch.ones(2, 1, 3), np.array([2, 1]))
+    stats = PreparedLoadShard(torch.ones(2, 1, 3), np.array([3]), np.array([2, 1]))
 
     state.publish_async_load_stats({"model": stats})
 
-    assert model_state._policy_load_stats is stats
-    assert model_state.eplb_stats.num_nodes == 2
-    assert model_state.eplb_stats.num_gpus == 4
+    request = model_state._ascend_prepared_plan_request
+    assert request.load is stats
+    assert request.num_nodes == 2
+    assert request.num_gpus == 4
+    assert model_state.eplb_stats is None
     assert model_state.rebalanced
     state.get_rank_node_ids.assert_called_once_with()
     state.rearrange_event.record.assert_called_once_with()
