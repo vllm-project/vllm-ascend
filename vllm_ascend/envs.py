@@ -77,6 +77,9 @@ env_variables: dict[str, Callable[[], Any]] = {
     # The home path for CANN toolkit. If not set, the default value is
     # /usr/local/Ascend/ascend-toolkit/latest
     "ASCEND_HOME_PATH": lambda: os.getenv("ASCEND_HOME_PATH", None),
+    # MemFabric reads this non-sensitive flag when registering HOST_SHM.
+    # Only the literal "1" requests pinning. Unset or "0" leaves it disabled.
+    "MF_PIN_HOST_SHM": lambda: os.getenv("MF_PIN_HOST_SHM") == "1",
     # The path for HCCL library, it's used by pyhccl communicator backend. If
     # not set, the default value is libhccl.so.
     "HCCL_SO_PATH": lambda: os.getenv("HCCL_SO_PATH", None),

@@ -12,6 +12,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise import p
 class TestReusePublicationFence(unittest.TestCase):
     def test_wait_for_previous_save_drains_once(self):
         worker = module.LayerwiseKVPoolWorker.__new__(module.LayerwiseKVPoolWorker)
+        worker._layer_load_completions = {}
         worker._attention_saved_layers = {1}
         worker.kv_send_thread = object()
         worker.num_layers = 4
@@ -29,6 +30,7 @@ class TestReusePublicationFence(unittest.TestCase):
 
     def test_block_key_offload_drains_inline_at_tail(self):
         worker = module.LayerwiseKVPoolWorker.__new__(module.LayerwiseKVPoolWorker)
+        worker._layer_load_completions = {}
         worker.use_block_key_layerwise = True
         worker.layerwise_offload = True
         worker.block_key_hybrid = True
@@ -61,6 +63,7 @@ class TestReusePublicationFence(unittest.TestCase):
                     transfer=transfer, reuse=reuse, tp_size=tp_size, pcp_size=pcp_size, empty=not requests
                 ):
                     worker = module.LayerwiseKVPoolWorker.__new__(module.LayerwiseKVPoolWorker)
+                    worker._layer_load_completions = {}
                     worker.use_layerwise = True
                     worker.use_kvpp = False
                     worker.use_layerwise_transfer = transfer
@@ -88,7 +91,6 @@ class TestReusePublicationFence(unittest.TestCase):
                         ) as prepare,
                         patch.object(module, "get_tp_group", return_value=tp_group),
                         patch.object(module, "get_pcp_group", return_value=pcp_group),
-                        patch.object(module, "reset_attention_load_gate"),
                     ):
                         metadata = module.AscendConnectorMetadata(set())
                         metadata.requests = requests
@@ -98,6 +100,7 @@ class TestReusePublicationFence(unittest.TestCase):
 
     def test_failed_local_save_does_not_query(self):
         worker = module.LayerwiseKVPoolWorker.__new__(module.LayerwiseKVPoolWorker)
+        worker._layer_load_completions = {}
         worker.use_layerwise = True
         worker._attention_saved_layers = {1}
         worker.current_layer = 1

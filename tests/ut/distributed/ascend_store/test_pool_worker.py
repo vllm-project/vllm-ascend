@@ -50,11 +50,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_conne
     create_kv_pool_scheduler,
     create_kv_pool_worker,
 )
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
-    attention_transfer_window,
-    record_attention_load_kv,
-    reset_attention_load_gate,
-)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import BufferDescriptor, MemoryLocation
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.draft_host_mirror import (
     HiSparseDraftHostMirrorSaveHook,
@@ -68,6 +63,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_trans
     KVCacheStoreLayerSendingThread,
     LayerBatchBuilder,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.load_completion import LayerLoadCompletion
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import (
     LayerBatchReqMeta,
     LayerBlockRange,
@@ -347,7 +343,94 @@ def make_worker(
 
         with patch.object(torch.distributed, "all_gather_object", side_effect=gather_groups):
             return create_kv_pool_worker(config, use_layerwise=use_layerwise, kv_cache_config=kv_cache_config)
-    return create_kv_pool_worker(config, use_layerwise=use_layerwise, kv_cache_config=kv_cache_config)
+    worker = create_kv_pool_worker(config, use_layerwise=use_layerwise, kv_cache_config=kv_cache_config)
+    if use_layerwise:
+        load_done_stream = MagicMock()
+        worker._layer_load_completions = {
+            layer: LayerLoadCompletion(MagicMock(), load_done_stream) for layer in range(worker.num_layers)
+        }
+    return worker
+
+
+@pytest.mark.parametrize(
+    "backend,options,expected_handle,expected_flag",
+    [
+        ("memcache", {}, 1234, 2),
+        ("memcache", {"reuse": True}, 1234, 2),
+        ("memcache", {"memcache_load_stream": False}, 0, 0),
+        ("memcache", {"memcache_async_get": True}, 1234, 2),
+        ("memcache", {"memcache_load_stream": True, "memcache_async_get": False}, 5678, 0),
+        ("memcache", {"memcache_async_get": False}, 0, 0),
+        ("memcache", {"memcache_load_stream": True, "legacy": True}, "stream-aware Memcache", 0),
+        ("memcache", {"memcache_async_get": True, "no_flag": True}, "MMC_GET_ASYNC_ON_STREAM", 0),
+        ("memcache", {"legacy": True}, 0, 0),
+        ("memcache", {"no_flag": True}, 0, 0),
+        ("memcache", {"unpinned": True}, 0, 0),
+        ("memcache", {"protocol": "host_tcp"}, 0, 0),
+        ("mooncake", {}, 1234, 0),
+        ("mooncake", {"reuse": True}, 0, 0),
+        ("mooncake", {"mooncake_load_stream": True, "legacy": True}, "stream-aware Mooncake", 0),
+        ("mooncake", {"legacy": True}, 0, 0),
+        ("mooncake", {"mooncake_load_stream": False}, 0, 0),
+    ]
+    + [
+        (backend, {guard: True}, 0, 0)
+        for backend in ("memcache", "mooncake")
+        for guard in ("graph", "kvpp", "shared", "external")
+    ],
+)
+def test_layerwise_load_stream_selection(request, monkeypatch, backend, options, expected_handle, expected_flag):
+    helper = unittest.TestCase()
+    request.addfinalizer(helper.doCleanups)
+    worker = make_worker(
+        helper,
+        kv_role="kv_consumer",
+        use_layerwise=True,
+        enforce_eager=not options.get("graph"),
+        extra_config={
+            "backend": backend,
+            **{k: v for k, v in options.items() if k.startswith(("mooncake_", "memcache_"))},
+        },
+    )
+    worker.page_size_bytes = 64
+    worker._build_group_layer_builders = MagicMock(return_value=[])
+    worker.use_kvpp = bool(options.get("kvpp"))
+    worker.has_shared_kv = bool(options.get("shared"))
+    worker.layerwise_offload = bool(options.get("reuse"))
+    worker.external_slot_release_waiter = MagicMock() if options.get("external") else None
+    worker.m_store.supports_stream_reads.return_value = not options.get("legacy")
+    worker.m_store.store.batch_copy = SimpleNamespace(__doc__="" if options.get("legacy") else "stream: int")
+    monkeypatch.setenv("MF_PIN_HOST_SHM", "0" if options.get("unpinned") else "1")
+    sdk = SimpleNamespace() if options.get("no_flag") else SimpleNamespace(MMC_GET_ASYNC_ON_STREAM=2)
+    root = "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store"
+    with (
+        patch.dict("sys.modules", {"memcache_hybrid": sdk}),
+        patch(
+            f"{root}.backend.memcache_backend._get_memcache_protocol", return_value=options.get("protocol", "host_shm")
+        ),
+        patch(f"{root}.layerwise.pool_worker.KVCacheStoreLayerRecvingThread") as receiver,
+        patch.object(torch.npu, "SyncLaunchStream") as producer,
+        patch.object(torch.npu, "Stream") as stream,
+    ):
+        producer.return_value.npu_stream = 1234
+        stream.return_value.npu_stream = 5678
+        if isinstance(expected_handle, str):
+            with pytest.raises(RuntimeError, match=expected_handle):
+                worker._start_kv_transfer_threads()
+            receiver.assert_not_called()
+            return
+        receiver.return_value.start.side_effect = lambda: receiver.call_args.args[6].set()
+        worker._start_kv_transfer_threads()
+
+    if options.get("memcache_async_get"):
+        with pytest.raises(ValueError, match="exclusive slot ownership"):
+            worker.set_external_slot_release_waiter(MagicMock())
+        assert worker.external_slot_release_waiter is None
+    assert receiver.call_args.kwargs["load_stream_handle"] == expected_handle
+    assert receiver.call_args.kwargs["async_get_flag"] == expected_flag
+    assert worker._mooncake_load_stream is (backend == "mooncake" and expected_handle != 0)
+    for completion in worker._layer_load_completions.values():
+        assert completion._async_get is (expected_handle == 1234)
 
 
 @pytest.mark.parametrize("retention_interval", [None, 0, 4096])
@@ -810,7 +893,14 @@ class TestPCPPoolWorker(unittest.TestCase):
 
 class TestDFlashLayerwiseKV(unittest.TestCase):
     def make_worker(
-        self, kv_role="kv_both", reuse=False, dspark=False, separate_groups=False, backend="memcache", draft_names=None
+        self,
+        kv_role="kv_both",
+        reuse=False,
+        dspark=False,
+        separate_groups=False,
+        backend="memcache",
+        draft_names=None,
+        reuse_dependencies=None,
     ):
         target_names = [f"model.layers.{layer}.attn" for layer in range(4)]
         if draft_names is None:
@@ -827,7 +917,7 @@ class TestDFlashLayerwiseKV(unittest.TestCase):
         setattr(plan, "dspark_draft_layer_names" if dspark else "dflash_draft_layer_names", tuple(draft_names))
         if reuse:
             layout = SimpleNamespace(
-                prefetch_layer_map={2: (1,), 3: (2,)},
+                prefetch_layer_map=reuse_dependencies if reuse_dependencies is not None else {2: (1,), 3: (2,)},
                 has_layer_reuse=True,
                 num_prefetch_layers=1,
                 cache_layer_indices={name: layer for layer, name in enumerate(target_names + draft_names)},
@@ -867,6 +957,10 @@ class TestDFlashLayerwiseKV(unittest.TestCase):
         worker.current_layer = 4
         worker._submit_ready_layer_loads()
         self.assertEqual([call.args[0].layer_id for call in worker.kv_recv_thread.add_request.call_args_list], [3, 4])
+
+    def test_draft_layer_cannot_be_reuse_source(self):
+        with self.assertRaisesRegex(ValueError, "DFlash draft layers cannot be reuse sources"):
+            self.make_worker(reuse=True, reuse_dependencies={3: (4,)})
 
     def test_draft_restore_and_save_follow_target_then_speculator(self):
         worker = self.make_worker()
@@ -1113,23 +1207,25 @@ class TestDFlashLayerwiseKV(unittest.TestCase):
         self.assertIsNone(worker._dflash_draft_start_layer)
         self.assertFalse(worker.dflash_draft_layer_indices)
         self.assertEqual(worker.num_layers, 4)
+        self.assertTrue(worker._dspark_draft_layer_names)
+        self.assertEqual(worker.num_kv_cache_groups, 1)
 
 
 class TestLayerwiseAttentionSave(unittest.TestCase):
-    def test_memcache_early_save_uses_pp_local_tail_and_submits_once(self):
+    def test_memcache_saves_only_at_pp_local_layer_end(self):
         full_spec = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=8, dtype=torch.float32)
         gdn_spec = LegacyMambaSpec(
             block_size=16, shapes=((8,), (8,)), dtypes=(torch.float32, torch.float32), mamba_cache_mode="align"
         )
-        cases = {
-            # layer ID, tail spec, has save tasks, enters window, early save
-            "non_tail": (0, full_spec, True, True, False),
-            "tail_window": (1, full_spec, True, True, True),
-            "tail_without_window": (1, full_spec, True, False, False),
-            "tail_gdn": (1, gdn_spec, True, True, False),
-            "tail_no_tasks": (1, full_spec, False, True, False),
+        cases: dict[str, tuple[int, FullAttentionSpec | LegacyMambaSpec, bool, bool]] = {
+            # layer ID, tail spec, has save tasks, enters window
+            "non_tail": (0, full_spec, True, True),
+            "tail_window": (1, full_spec, True, True),
+            "tail_without_window": (1, full_spec, True, False),
+            "tail_gdn": (1, gdn_spec, True, True),
+            "tail_no_tasks": (1, full_spec, False, True),
         }
-        for name, (layer_id, tail_spec, has_tasks, enters_window, early) in cases.items():
+        for name, (layer_id, tail_spec, has_tasks, enters_window) in cases.items():
             with self.subTest(name=name):
                 plan = SimpleNamespace(
                     kv_cache_groups=[
@@ -1157,6 +1253,7 @@ class TestLayerwiseAttentionSave(unittest.TestCase):
                 worker.layer_load_finished_events = [threading.Event(), threading.Event()]
                 worker.layer_save_finished_events = [threading.Event(), threading.Event()]
                 worker.kv_recv_thread = MagicMock()
+                worker.kv_recv_thread.load_disabled = threading.Event()
                 worker.kv_send_thread = MagicMock()
                 worker._submit_ready_layer_loads = MagicMock()
                 worker._wait_for_final_layer_save = MagicMock()
@@ -1167,18 +1264,12 @@ class TestLayerwiseAttentionSave(unittest.TestCase):
                 with (
                     patch.object(torch.npu, "Event"),
                     patch.object(torch.npu, "current_stream"),
-                    patch(
-                        "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_worker.reset_attention_load_gate",
-                        reset_attention_load_gate,
-                    ),
                 ):
                     worker.wait_for_layer_load()
-                    record_attention_load_kv()
                     save_event.record.assert_not_called()
                     worker.kv_send_thread.add_request.assert_not_called()
                     if enters_window:
-                        with attention_transfer_window():
-                            self.assertEqual(worker.kv_send_thread.add_request.call_count, int(early))
+                        worker.kv_send_thread.add_request.assert_not_called()
                     worker.save_kv_layer(AscendConnectorMetadata(set()))
 
                 save_event.record.assert_called_once()
@@ -1234,6 +1325,34 @@ class TestLayerwiseAttentionSave(unittest.TestCase):
         self.assertEqual(events, ["record", "submit", "finish"])
         self.assertIn(0, worker._attention_saved_layers)
         self.assertEqual(worker.current_layer, 1)
+
+    def test_mooncake_stream_queues_put_until_step_drain(self):
+        worker = self.make_worker()
+        worker.block_key_hybrid = worker.use_block_key_layerwise = True
+        worker._mooncake_load_stream = True
+        worker.layer_save_tasks[0] = [SimpleNamespace(block_ranges=[], layer_id=0)]
+        worker.sync_save_events = [MagicMock() for _ in range(worker.num_layers)]
+        worker.layer_save_finished_events = [threading.Event() for _ in range(worker.num_layers)]
+        with patch.object(worker, "_drain_attention_transfers") as drain:
+            worker.save_kv_layer(AscendConnectorMetadata(set()))
+            worker.sync_save_events[0].record.assert_called_once_with()
+            worker.kv_send_thread.add_request.assert_called_once_with(worker.layer_save_tasks[0])
+            drain.assert_not_called()
+            worker.wait_for_previous_save()
+            drain.assert_called_once_with(drain_recv=False, full=True)
+        self.assertFalse(worker._attention_saved_layers)
+
+    def test_mooncake_stream_propagates_failed_put_before_event_reuse(self):
+        worker = self.make_worker()
+        worker.block_key_hybrid = worker.use_block_key_layerwise = True
+        worker._mooncake_load_stream = True
+        worker.sync_save_events = [MagicMock() for _ in range(worker.num_layers)]
+        worker.layer_save_finished_events = [threading.Event() for _ in range(worker.num_layers)]
+        worker.save_kv_layer(AscendConnectorMetadata(set()))
+        worker.kv_send_thread.raise_if_failed.side_effect = RuntimeError("send failed")
+        with self.assertRaisesRegex(RuntimeError, "send failed"):
+            worker.wait_for_previous_save()
+        self.assertIn(0, worker._attention_saved_layers)
 
     def test_recurrent_layer_does_not_submit_before_layer_save(self):
         worker = self.make_worker()
@@ -1369,6 +1488,7 @@ class TestLayerwiseAttentionSave(unittest.TestCase):
                     pp_partition=(2, 2),
                 )
                 worker.kv_recv_thread = MagicMock()
+                worker.kv_recv_thread.load_disabled = threading.Event()
                 worker.layer_load_finished_events = [threading.Event(), threading.Event()]
                 worker.sync_save_events = [MagicMock(), MagicMock()]
 
@@ -1441,8 +1561,10 @@ class TestLayerwiseAttentionSave(unittest.TestCase):
     def test_send_failure_is_reported_at_attention_boundary(self):
         worker = self.make_worker()
         worker.kv_send_thread.raise_if_failed.side_effect = RuntimeError("send failed")
-        with self.assertRaisesRegex(RuntimeError, "send failed"):
+        with patch("os._exit", side_effect=SystemExit(1)) as terminate, self.assertRaises(SystemExit):
             worker._finish_attention_window()
+        terminate.assert_called_once_with(1)
+        worker.kv_send_thread.raise_if_failed.assert_called_once_with()
         self.assertTrue(worker._layer_load_aborted.is_set())
 
 
@@ -1540,21 +1662,26 @@ class TestKVPPPoolWorker(unittest.TestCase):
         worker.layer_load_finished_events = [threading.Event(), threading.Event()]
         worker.layer_load_finished_events[0].set()
         worker.current_layer = 0
-        worker.kv_recv_thread = MagicMock()
+        worker.kv_recv_thread = MagicMock(
+            spec=KVCacheStoreLayerRecvingThread, request_queue=queue.Queue(), load_disabled=threading.Event()
+        )
         worker.external_slot_release_waiter = None
         worker._submit_ready_layer_loads = MagicMock()
+        worker._layer_load_completions[0].prepare()
+        worker._layer_load_completions[0].record()
         worker._data_plane.finish_sessions = MagicMock()
         worker.wait_for_layer_load()
         # Both observers can see the same completion, in either order.
-        worker.wait_for_layer_load_ready("model.layers.9.self_attn.attn")
-        worker.wait_for_layer_load_ready("model.layers.9.self_attn.attn")
+        worker.wait_for_kvpp_layer_load_ready("model.layers.9.self_attn.attn")
+        worker.wait_for_kvpp_layer_load_ready("model.layers.9.self_attn.attn")
         self.assertTrue(worker.layer_load_finished_events[0].is_set())
         self.assertEqual(worker.current_layer, 0)
         # Non-owners have no tasks or signal to wait on.
-        worker.wait_for_layer_load_ready("model.layers.10.self_attn.attn")
+        worker.wait_for_kvpp_layer_load_ready("model.layers.10.self_attn.attn")
         worker.current_layer = 1
         worker._current_layerwise_last_chunk_req_ids = {"loaded-request"}
         worker.wait_for_layer_load()
+        worker._finish_npu_layer_loads()
         worker.kv_recv_thread.set_finished_request.assert_called_once_with("loaded-request")
         worker.process_layer_data = MagicMock()
         worker.prepare_layerwise_step(AscendConnectorMetadata(preempted_req_ids=set()))
@@ -1568,7 +1695,7 @@ class TestKVPPPoolWorker(unittest.TestCase):
         worker.kv_recv_thread = MagicMock()
         worker.kv_recv_thread.raise_if_failed.side_effect = RuntimeError("receive failed")
         with self.assertRaisesRegex(RuntimeError, "receive failed"):
-            worker.wait_for_layer_load_ready("model.layers.0.self_attn.attn")
+            worker.wait_for_kvpp_layer_load_ready("model.layers.0.self_attn.attn")
 
     def test_load_observer_resolves_local_layer(self):
         cases: tuple[tuple[dict[int, int], int, bool], ...] = (
@@ -1589,7 +1716,7 @@ class TestKVPPPoolWorker(unittest.TestCase):
                 worker.kv_recv_thread = MagicMock()
                 if not local:
                     worker.kv_recv_thread.raise_if_failed.side_effect = RuntimeError("unexpected receive check")
-                worker.wait_for_layer_load_ready(f"model.layers.{physical_layer}.self_attn.attn")
+                worker.wait_for_kvpp_layer_load_ready(f"model.layers.{physical_layer}.self_attn.attn")
                 if local:
                     worker.kv_recv_thread.raise_if_failed.assert_called()
                     self.assertTrue(worker.layer_load_finished_events[1].is_set())
@@ -1605,7 +1732,7 @@ class TestKVPPPoolWorker(unittest.TestCase):
                 worker.kv_recv_thread = MagicMock()
                 setattr(worker, missing, None)
                 with self.assertRaisesRegex(RuntimeError, f"{missing} is not initialized"):
-                    worker.wait_for_layer_load_ready("model.layers.9.self_attn.attn")
+                    worker.wait_for_kvpp_layer_load_ready("model.layers.9.self_attn.attn")
 
     def test_pcp_registers_persistent_owner_layers_and_mtp(self):
         import torch
@@ -1949,13 +2076,12 @@ class TestKVPoolWorkerHelpers(unittest.TestCase):
         worker = cls.__new__(cls)
         worker.pp_size = 1
         worker.use_block_key_layerwise = False
-        worker._enable_early_tail_save = False
         worker.use_kvpp = False
         worker.current_layer = 0
         worker.num_layers = 1
         worker.layer_load_tasks = [[]]
         worker.prefetch_layer_map = {}
-        worker.layer_load_finished_events = [threading.Event()]
+        worker._layer_load_completions = {0: LayerLoadCompletion(MagicMock(), MagicMock())}
         worker.kv_recv_thread = MagicMock()
         worker.external_slot_release_waiter = MagicMock()
         with patch.object(worker, "_submit_ready_layer_loads"):
@@ -3277,10 +3403,11 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
         # forwards must not submit the same physical layer again.
         worker = make_worker(self, use_layerwise=True, num_layers=3)
         worker.layer_save_finished_events = [threading.Event() for _ in range(worker.num_layers)]
-        worker.layer_load_finished_events = [threading.Event() for _ in range(worker.num_layers)]
         worker.sync_save_events = [MagicMock() for _ in range(worker.num_layers)]
         worker.kv_send_thread = MagicMock(request_queue=queue.Queue())
-        worker.kv_recv_thread = MagicMock()
+        worker.kv_recv_thread = MagicMock(
+            spec=KVCacheStoreLayerRecvingThread, request_queue=queue.Queue(), load_disabled=threading.Event()
+        )
         worker.prefetch_layer_map = {}
         worker.use_block_key_layerwise = False
         worker.block_key_hybrid = False
@@ -3299,9 +3426,7 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
             event.set()
 
         worker.kv_send_thread.add_request.side_effect = send
-        worker.kv_recv_thread.add_request.side_effect = lambda task: worker.layer_load_finished_events[
-            task.layer_id
-        ].set()
+        worker.kv_recv_thread.add_request.side_effect = lambda task: task.completion.record()
         connector = AscendStoreConnector.__new__(AscendStoreConnector)
         connector.use_layerwise = True
         connector.kv_role = "kv_producer"

@@ -20,6 +20,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.session_tr
     LayerwiseSessionTracker,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import KVTransferThread
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.load_completion import abort_npu_load_protocol
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import (
     LayerBatchReqMeta,
     LayerBlockRange,
@@ -784,7 +785,12 @@ class KVCacheStoreLayerSendingThread(KVCacheStoreLayerSendingThreadBase):
             all_addrs.append(req_meta.addr_array)
             all_sizes.append(req_meta.size_array)
         if has_any_save:
-            self.sync_save_events[physical_layer].synchronize()
+            kv_ready_for_save = self.sync_save_events[physical_layer]
+            kv_ready_for_save.synchronize()
+            # A queued save may have waited while the load thread disabled
+            # this step's writes. Do not read invalid KV after that failure.
+            if self.save_disabled.is_set():
+                return False
             gvas_array = np.concatenate(all_gvas) if len(all_gvas) > 1 else all_gvas[0]
             addr_array = np.concatenate(all_addrs) if len(all_addrs) > 1 else all_addrs[0]
             size_array = np.concatenate(all_sizes) if len(all_sizes) > 1 else all_sizes[0]
@@ -818,6 +824,9 @@ class KVCacheStoreLayerSendingThread(KVCacheStoreLayerSendingThreadBase):
 
 
 class KVCacheStoreLayerRecvingThread(KVTransferThread):
+    _load_stream_handle: int = 0
+    _async_get_flag: int = 0
+
     def __init__(
         self,
         m_store: Backend,
@@ -827,7 +836,7 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
         dcp_size: int,
         page_size_bytes: int,
         ready_event: threading.Event,
-        layer_load_finished_events: list[threading.Event],
+        layer_load_finished_events: list[threading.Event] | None,
         layer_save_finished_events: list[threading.Event],
         sync_save_events: list[torch.npu.Event],
         num_layers: int,
@@ -838,6 +847,9 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
         invalid_block_ids_lock: threading.Lock | None = None,
         load_abort_event: threading.Event | None = None,
         load_session_lock: threading.Lock | None = None,
+        abort_on_load_failure: bool = False,
+        load_stream_handle: int = 0,
+        async_get_flag: int = 0,
     ):
         super().__init__(
             m_store,
@@ -852,14 +864,25 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
         self.layer_save_finished_events = layer_save_finished_events
         self.sync_save_events = sync_save_events
         self.final_layer_id = num_layers - 1
+        self._load_stream_handle = load_stream_handle
+        self._async_get_flag = async_get_flag
+        # Owned under _load_session_lock. The stream orders compute, while
+        # the fences retain scatter callbacks and verify actual completion.
+        self._range_fences = []
+        self._stream_reads = 0
+        self._sync_reads = 0
+        self._pending_get_stream: torch.npu.SyncLaunchStream | None = None
         self.external_slot_release_waiter = external_slot_release_waiter
         self.save_failure_checker = save_failure_checker
         self._invalid_block_ids = invalid_block_ids if invalid_block_ids is not None else set()
         self._invalid_block_ids_lock = invalid_block_ids_lock or threading.Lock()
         self._load_abort_event = load_abort_event or threading.Event()
         self._load_session_lock = load_session_lock or threading.Lock()
+        self.abort_on_load_failure = abort_on_load_failure
         self._active_load_indices: set[int] | None = None
         self._group_load_indices: dict[int, tuple[SharedBlockData, set[int] | None]] = {}
+        self._async_load_error: Exception | None = None
+        self._previous_load_reset: torch.npu.Event | None = None
         self.group_builders: list[LayerBatchBuilder] | None = group_builders
         if group_builders:
             self.layer_batch_builder = group_builders[0]
@@ -901,7 +924,7 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
         with self._invalid_block_ids_lock:
             self._invalid_block_ids.update(req_meta.block_ids[index] for index in indices)
 
-    def _handle_range_request(self, req_meta: LayerRangeReqMeta, shared: SharedBlockData) -> None:
+    def _handle_range_request(self, req_meta: LayerRangeReqMeta, shared: SharedBlockData) -> bool:
         layer_id = req_meta.layer_id
         if self._active_load_indices is None or layer_id == 0:
             self._active_load_indices = set(range(len(req_meta.keys)))
@@ -926,6 +949,7 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
             active_buffers = [req_meta.all_buffers[index] for index in active_indices]
             active_sizes = [req_meta.all_sizes[index] for index in active_indices]
             active_offsets = [req_meta.all_offsets[index] for index in active_indices]
+        failed_indices: list[int] = []
         if active_keys:
             buffers, sizes, offsets = self._normalize_transfer_ranges(
                 active_keys, active_buffers, active_sizes, active_offsets
@@ -935,8 +959,18 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
             # a queued batch cannot start after cleanup closed the session.
             with self._load_session_lock:
                 if self._load_abort_event.is_set():
-                    return
-                batch_results = self.m_store.batch_copy_get(active_keys, buffers, sizes, offsets)
+                    return False
+                if self._load_stream_handle:
+                    batch_results, fence = self.m_store.batch_copy_get_on_stream(
+                        active_keys, buffers, sizes, offsets, self._load_stream_handle
+                    )
+                    if fence.enqueued:
+                        self._range_fences.append(fence)
+                        self._stream_reads += 1
+                    else:
+                        self._sync_reads += 1
+                else:
+                    batch_results = self.m_store.batch_copy_get(active_keys, buffers, sizes, offsets)
             results = require_aligned_batch_results("batch_copy_get", active_keys, batch_results)
             _emit_range_debug_event("load", layer_id, active_sizes, active_offsets, results)
             failed_indices = [index for index, result in zip(active_indices, results, strict=True) if result < 0]
@@ -949,6 +983,7 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
                 if is_last_chunk:
                     self.set_finished_request(req_id)
             self._active_load_indices = None
+        return not failed_indices and not self._load_abort_event.is_set()
 
     def _wait_for_reuse_saves(self, data: LayerLoadTask) -> bool:
         for source in data.wait_for_save_layers:
@@ -956,6 +991,8 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
                 return False
             if self.save_failure_checker is not None:
                 self.save_failure_checker()
+            if getattr(self, "abort_on_load_failure", False) and self.save_disabled.is_set():
+                raise RuntimeError("Layerwise PUT failed before shared KV buffer reuse")
             # Saves record this event at the layer end, after compute has read
             # the cache. Even a source with no PUT tasks must finish that work
             # before a future layer can overwrite its shared buffer.
@@ -965,35 +1002,10 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
         return True
 
     def _handle_range_layer_task(self, data: LayerLoadTask) -> None:
+        assert self.layer_load_finished_events is not None
         layer_id = data.layer_id
         try:
-            if data.compute_boundary is not None:
-                data.compute_boundary.synchronize()
-            if not self._wait_for_reuse_saves(data):
-                return
-
-            if data.load_gate is not None:
-                if not self._wait_for_event(data.load_gate):
-                    return
-            if self.external_slot_release_waiter is not None:
-                self.external_slot_release_waiter(layer_id)
-            for task in data.transfer_tasks:
-                shared = task.shared_block_data
-                if shared is None:
-                    raise RuntimeError("Layerwise range load requires shared block metadata")
-                builder = self.group_builders[task.group_id] if self.group_builders else self.layer_batch_builder
-                req_meta = builder.build_addrs(shared, task.layer_idx_in_group)
-                if not isinstance(req_meta, LayerRangeReqMeta):
-                    raise TypeError(f"Expected layerwise range metadata, got {type(req_meta).__name__}")
-                req_meta.layer_id = layer_id
-                # Resident and shared layers can select different requests within one group.
-                previous = self._group_load_indices.get(task.group_id)
-                self._active_load_indices = previous[1] if previous is not None and previous[0] is shared else None
-                self._handle_range_request(req_meta, shared)
-                if task.final_group_layer:
-                    self._group_load_indices.pop(task.group_id, None)
-                else:
-                    self._group_load_indices[task.group_id] = (shared, self._active_load_indices)
+            self._copy_range_layers(data)
         except Exception as exc:
             self._fatal_error = exc
             if self._active_load_indices is not None:
@@ -1005,6 +1017,41 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
             if not self.layer_load_finished_events[layer_id].is_set():
                 self.layer_load_finished_events[layer_id].set()
             self.request_queue.task_done()
+
+    def _copy_range_layers(self, data: LayerLoadTask) -> bool:
+        if self._load_stream_handle and data.completion is None:
+            raise RuntimeError("Mooncake stream GET requires a device completion")
+        if data.compute_boundary is not None:
+            data.compute_boundary.synchronize()
+        if not self._wait_for_reuse_saves(data):
+            return False
+        if self.external_slot_release_waiter is not None:
+            self.external_slot_release_waiter(data.layer_id)
+        loaded = True
+        for task in data.transfer_tasks:
+            shared = task.shared_block_data
+            if shared is None:
+                raise RuntimeError("Layerwise range load requires shared block metadata")
+            builder = self.group_builders[task.group_id] if self.group_builders else self.layer_batch_builder
+            req_meta = builder.build_addrs(shared, task.layer_idx_in_group)
+            if not isinstance(req_meta, LayerRangeReqMeta):
+                raise TypeError(f"Expected layerwise range metadata, got {type(req_meta).__name__}")
+            req_meta.layer_id = data.layer_id
+            previous = self._group_load_indices.get(task.group_id)
+            self._active_load_indices = previous[1] if previous is not None and previous[0] is shared else None
+            loaded = self._handle_range_request(req_meta, shared) and loaded
+            if task.final_group_layer:
+                self._group_load_indices.pop(task.group_id, None)
+            else:
+                self._group_load_indices[task.group_id] = (shared, self._active_load_indices)
+        return loaded
+
+    def _discard_stopped_request(self, request_data: LayerLoadTask | StoreLayerLoadTask) -> None:
+        super()._discard_stopped_request(request_data)
+        # Normal shutdown drains all device waits before stopping this thread.
+        # A concurrent submission may already have a consumer waiting on it.
+        if isinstance(request_data, LayerLoadTask) and request_data.completion is not None:
+            abort_npu_load_protocol(f"discarding queued load at layer {request_data.layer_id}")
 
     def _handle_request(  # type: ignore[override]
         self, data: LayerLoadTask | StoreLayerLoadTask
@@ -1020,8 +1067,12 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
                 self._fatal_error = exc
                 raise
             finally:
+                assert self.layer_load_finished_events is not None
                 self.layer_load_finished_events[data.layer_id].set()
                 self.request_queue.task_done()
+            return
+        if data.completion is not None:
+            self._handle_npu_load_request(data)
             return
         if data.transfer_tasks and data.transfer_tasks[0].use_key_major_ranges:
             self._handle_range_layer_task(data)
@@ -1034,15 +1085,114 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
             self._fatal_error = exc
             raise
         finally:
+            assert self.layer_load_finished_events is not None
             self.layer_load_finished_events[data.layer_id].set()
             self.request_queue.task_done()
 
+    def arm_load_reset(self, event: torch.npu.Event) -> None:
+        """Called by the model thread with the receive queue drained."""
+        if self._previous_load_reset is not None:
+            raise RuntimeError("Previous load reset has not been consumed")
+        self._previous_load_reset = event
+
+    def wait_for_load_reset(self) -> None:
+        """Order the first new GET (including its writes) after the old step."""
+        if self._previous_load_reset is not None:
+            self._previous_load_reset.synchronize()
+            self._previous_load_reset = None
+
+    def _handle_npu_load_request(self, data: LayerLoadTask) -> None:
+        """Complete a layer load and notify the model thread.
+
+        Independent single-group GVA GET failures use invalid-block/recompute.
+        Unexpected GET exceptions are surfaced at the step fence, after
+        releasing every queued consumer. Keep this thread alive to service
+        their waits. Event protocol errors instead terminate the worker.
+        Multi-group and range loads, reused buffers, shared sources, recurrent
+        state and draft KV terminate on failure before recording completion.
+        """
+        try:
+            assert data.completion is not None
+            # A failed fence must not release a consumer through GET recovery.
+            self.wait_for_load_reset()
+            try:
+                if data.transfer_tasks and data.transfer_tasks[0].use_key_major_ranges:
+                    loaded = self._copy_range_layers(data)
+                else:
+                    loaded = self._copy_gva_layers(data)
+                if self.abort_on_load_failure:
+                    with self._invalid_block_ids_lock:
+                        invalid_blocks = bool(self._invalid_block_ids)
+                    if (
+                        not loaded
+                        or invalid_blocks
+                        or self.save_disabled.is_set()
+                        or self.load_disabled.is_set()
+                        or self._load_abort_event.is_set()
+                    ):
+                        raise RuntimeError("Layerwise transfer failed while restoring KV/state")
+                if not loaded:
+                    self.load_disabled.set()
+                    self._mark_failed_requests([br.request for task in data.transfer_tasks for br in task.block_ranges])
+            except Exception as exc:
+                # An exception may precede or interrupt external slot release.
+                # Recording then could allow compute to overwrite a live slot.
+                if self.abort_on_load_failure or self.external_slot_release_waiter is not None:
+                    self.load_disabled.set()
+                    self.save_disabled.set()
+                    self._load_abort_event.set()
+                    abort_npu_load_protocol(f"layerwise PUT/GET at layer {data.layer_id}")
+                self._async_load_error = self._async_load_error or exc
+                self.load_disabled.set()
+                self.save_disabled.set()
+                self._mark_invalid_transfer_task_blocks(data.transfer_tasks)
+                self._mark_failed_requests([br.request for task in data.transfer_tasks for br in task.block_ranges])
+                logger.exception("Layerwise GET failed; releasing dense consumers before reporting the step error")
+            data.completion.record()
+            if self.layer_load_finished_events is not None:
+                self.layer_load_finished_events[data.layer_id].set()
+        except Exception:
+            abort_npu_load_protocol("producer record")
+        finally:
+            self.request_queue.task_done()
+
+    def raise_if_async_load_failed(self) -> None:
+        if self._async_load_error is not None:
+            raise RuntimeError("Layerwise asynchronous GET failed") from self._async_load_error
+
+    def finish_range_reads(self) -> None:
+        """Caller owns the session lock. Never release a lease on a failed DMA."""
+        try:
+            for fence in self._range_fences:
+                if not fence.wait():
+                    abort_npu_load_protocol("Mooncake stream GET completion or lease")
+        except Exception:
+            abort_npu_load_protocol("Mooncake stream GET retirement")
+        self._range_fences.clear()
+        if self._stream_reads or self._sync_reads:
+            logger.info("Mooncake range GET batches on stream=%d synchronous=%d", self._stream_reads, self._sync_reads)
+            self._stream_reads = self._sync_reads = 0
+
+    def finish_async_gets(self) -> None:
+        """Called by the receiver, or by the worker after draining the receive queue."""
+        if self._range_fences or self._sync_reads:
+            with self._load_session_lock:
+                self.finish_range_reads()
+        if self._pending_get_stream is None:
+            return
+        try:
+            self._pending_get_stream.synchronize()
+        except Exception:
+            abort_npu_load_protocol("async GET stream synchronization")
+        self._pending_get_stream = None
+
     def _copy_gva_layers(self, data: LayerLoadTask) -> bool:
+        if data.compute_boundary is not None:
+            data.compute_boundary.synchronize()
         # Layerwise threads only run when the worker-side
         # protocol gate is on; every store call below sits on the Backend ABC.
         transfer_tasks = data.transfer_tasks
         layer_id = data.layer_id
-        load_gate = data.load_gate
         if not self._wait_for_reuse_saves(data):
             return False
 
@@ -1054,7 +1204,7 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
         if len(transfer_tasks) == 0:
             if self.external_slot_release_waiter is not None:
                 self.external_slot_release_waiter(layer_id)
-            assert not self.layer_load_finished_events[layer_id].is_set()
+            assert self.layer_load_finished_events is None or not self.layer_load_finished_events[layer_id].is_set()
             logger.debug("Layer load event set: layer %d", layer_id)
             return True
 
@@ -1079,13 +1229,9 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
         if not task_metas:
             if self.external_slot_release_waiter is not None:
                 self.external_slot_release_waiter(layer_id)
-            assert not self.layer_load_finished_events[layer_id].is_set()
+            assert self.layer_load_finished_events is None or not self.layer_load_finished_events[layer_id].is_set()
             logger.debug("Layer load event set: layer %d", layer_id)
             return True
-
-        if load_gate is not None:
-            if not self._wait_for_event(load_gate):
-                return False
 
         all_req_ids: set[str] = set()
         last_chunk_req_ids: set[str] = set()
@@ -1104,9 +1250,28 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
         gvas_array = np.concatenate(all_gvas) if len(all_gvas) > 1 else all_gvas[0]
         addr_array = np.concatenate(all_addrs) if len(all_addrs) > 1 else all_addrs[0]
         size_array = np.concatenate(all_sizes) if len(all_sizes) > 1 else all_sizes[0]
-        if self.external_slot_release_waiter is not None:
-            self.external_slot_release_waiter(layer_id)
-        res = self._batch_copy(gvas_array, addr_array, size_array, 1, uses_scheduler_lease=data.uses_scheduler_lease)
+        # MultiConnector may install a slot owner after the receiver starts.
+        # Never submit async writes to an externally managed slot.
+        waiter = self.external_slot_release_waiter
+        stream, async_flag = self._load_stream_handle, self._async_get_flag
+        if waiter is not None:
+            waiter(layer_id)
+            if async_flag:
+                stream, async_flag = 0, 0
+        if async_flag:
+            if data.completion is None:
+                raise RuntimeError("Async GET requires a layer-owned completion")
+            # Even a failed batch may already have submitted some shards.
+            self._pending_get_stream = data.completion.producer_stream
+        res = self._batch_copy(
+            gvas_array,
+            addr_array,
+            size_array,
+            1,
+            uses_scheduler_lease=data.uses_scheduler_lease,
+            stream=stream,
+            async_get_flag=async_flag,
+        )
         if layer_id <= 2 or res != 0:
             logger.debug(
                 "load_thread: layer=%d groups=%d blocks=%d res=%d",
@@ -1119,10 +1284,14 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
             return False
 
         if layer_id == self.final_layer_id:
+            # Do not publish host-visible completion ahead of the last DMA.
+            self.finish_async_gets()
             for req_id in all_req_ids:
                 if req_id in last_chunk_req_ids:
                     self.set_finished_request(req_id)
-        assert not self.layer_load_finished_events[layer_id].is_set(), f"thread: {layer_id} load failed "
+        assert self.layer_load_finished_events is None or not self.layer_load_finished_events[layer_id].is_set(), (
+            f"thread: {layer_id} load failed "
+        )
         logger.debug("Layer load event set: layer %d", layer_id)
         # transfer_tasks aliases KVPoolWorker.layer_load_tasks[layer_id]. Do
         # not mutate the worker-owned list from this asynchronous thread. The

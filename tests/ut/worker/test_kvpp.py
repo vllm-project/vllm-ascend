@@ -227,7 +227,7 @@ class TestKVPPRuntime(TestCase):
                 transport = Mock()
                 scheduler = kvpp.KVPPScheduler(transport, ("first", "second"), layerwise=layerwise)
                 if layerwise:
-                    group.return_value.wait_for_layer_load_ready.side_effect = error
+                    group.return_value.wait_for_kvpp_layer_load_ready.side_effect = error
                 else:
                     transport.prefetch.side_effect = error
                 scheduler.schedule_forward(True)
@@ -235,7 +235,7 @@ class TestKVPPRuntime(TestCase):
                     scheduler.wait_for_layer("first")
                 self.assertIs(raised.exception, error)
             self.assertEqual(transport.prefetch.call_count, int(not layerwise))
-            self.assertEqual(group.return_value.wait_for_layer_load_ready.call_count, int(layerwise))
+            self.assertEqual(group.return_value.wait_for_kvpp_layer_load_ready.call_count, int(layerwise))
 
     def test_layerwise_broadcast_waits_for_each_load(self):
         entered, ready = threading.Event(), threading.Event()
@@ -246,7 +246,7 @@ class TestKVPPRuntime(TestCase):
             self.assertTrue(ready.wait(timeout=5))
             order.append(("load", name))
 
-        connector = SimpleNamespace(wait_for_layer_load_ready=wait_for_load)
+        connector = SimpleNamespace(wait_for_kvpp_layer_load_ready=wait_for_load)
         transport = Mock()
         transport.prefetch.side_effect = lambda name, *_: order.append(("broadcast", name))
         names = tuple(layer_name(i) for i in range(3))

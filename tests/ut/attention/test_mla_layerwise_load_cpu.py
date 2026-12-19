@@ -55,7 +55,6 @@ def make_pool(has_load):
         _submit_ready_layer_loads=Mock(),
     )
     scope = {
-        "reset_attention_load_gate": Mock(return_value=Mock()),
         "is_kv_save_role": lambda *_: True,
         "logger": Mock(),
     }
