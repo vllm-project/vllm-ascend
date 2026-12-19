@@ -166,7 +166,7 @@ If you prefer not to use the Docker image, build both packages from source. Mini
 
 When the service spans multiple nodes, install the same vLLM and vLLM Ascend revisions in every container so that the distributed group uses identical code.
 
-When building from source, ensure that `cann_ops_transformer` is available in each container that uses MegaMoE (`enable_fused_mc2=2` or `3`). Without this package, the runtime falls back to `1` and the MiniMax M3 startup check fails.
+When building from source, ensure that `cann_ops_transformer` is available in each container that uses MegaMoE (`enable_fused_mc2=2` or `3`). Without this package, the runtime falls back to `1` and the MiniMax-M3.1-Flash startup check fails.
 
 On 950DT, the MXFP4 Indexer (`indexer_kv_dtype="mxfp4"`) requires `cann_ops_transformer.ops.msa_index_score` on both Prefill and Decode, even when MegaMoE is disabled. For Indexer decode context parallelism (`indexer_decode_cp=true`), `MsaIndexScore` must also support `return_choice=2`.
 
@@ -2918,7 +2918,7 @@ On both A3 and 950DT, set `--max-model-len 1048576` on Prefill and Decode. This 
                          └─ D2: ranks 2–3 (:31260, :31261)
     ```
 
-    The W4A8 example uses three Atlas 800I A3 hosts, each with 16 visible 64 GB NPUs. The two Decode hosts share one global DP4 × TP8 × PP1 group. Use the model image and shared W4A8 checkpoint from Sections 3 and 4 on every host.
+    The W4A8 example uses three Atlas 800I A3 hosts, each with 16 visible 64GB NPUs. The two Decode hosts share one global DP4 × TP8 × PP1 group. Use the model image and shared W4A8 checkpoint from Sections 3 and 4 on every host.
 
     | Host | Global DP / TP / PP | Local DP ranks | API ports | Batched-token budget |
     | --- | --- | --- | --- | --- |
@@ -2932,7 +2932,7 @@ On both A3 and 950DT, set `--max-model-len 1048576` on Prefill and Decode. This 
 
 === "950DT products"
 
-    This text-only W4A4 profile uses three 950DT products hosts, each with eight 96 GB NPUs (24 NPUs in total). One Prefill service uses DP1 × TP4 × PP2 on the first host. One distributed Decode service uses a global DP4 × TP4 × PP1 / EP16 group across the other two hosts: D1 serves ranks 0–1 and D2 serves ranks 2–3. Each Decode host exposes one HTTP API for its two local ranks; D2 also serves HTTP and must not use `--headless`.
+    This text-only W4A4 profile uses three 950DT products hosts, each with eight 96GB NPUs (24 NPUs in total). One Prefill service uses DP1 × TP4 × PP2 on the first host. One distributed Decode service uses a global DP4 × TP4 × PP1 / EP16 group across the other two hosts: D1 serves ranks 0–1 and D2 serves ranks 2–3. Each Decode host exposes one HTTP API for its two local ranks; D2 also serves HTTP and must not use `--headless`.
 
     ```text
     Client → Proxy (:19080) → Prefill (DP1 × TP4 × PP2, :31050)
@@ -4101,6 +4101,6 @@ Allow initialization to continue while the logs show progress. Start the selecte
 
 If logs stop progressing or the process exits, inspect the first error in every affected role log. Check that `MODEL_PATH` points to the matching weight variant mounted in Section 4, confirm the expected devices are visible with `npu-smi info`, and compare the actual startup command with the corresponding platform example. For PD communication failures, also recheck `LOCAL_IP`, `NIC_NAME`, and [inter-node connectivity](#32-verify-multi-node-communication). For memory errors, review the context budget and concurrency described in [Section 5](#5-online-service-deployment) and the [out-of-memory FAQ](../../faqs.md#12-how-to-handle-the-out-of-memory-issue).
 
-### 10.3 Container Start Fails with a Glibc Version Error {: #docker-runtime-glibc-faq }
+### 10.3 Container Start Fails with a glibc Version Error {: #docker-runtime-glibc-faq }
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}

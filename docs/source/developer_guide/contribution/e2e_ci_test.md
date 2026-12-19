@@ -51,9 +51,10 @@ gate on the latest commit.
 
 ### Who can trigger
 
-The PR author, or any user with Triage permission or above (`triage`, `write`,
-`maintain`, or `admin`) on the repository, can post the `/ci e2e` command. Anyone
-else gets a bot error reply and must ask someone authorized to post it.
+The PR author, or any user with triage permission or above (`triage`, `write`,
+`maintain`, or `admin`, plus custom repository roles that grant push) on the
+repository, can post the `/ci e2e` command. Anyone else gets a bot error reply
+and must ask someone authorized to post it.
 
 ## Test path layout
 
