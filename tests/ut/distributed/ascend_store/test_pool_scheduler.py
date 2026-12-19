@@ -642,6 +642,43 @@ class TestKVPoolScheduler(unittest.TestCase):
         )
         self.assertEqual(scheduler.swa_group_ids, set())
 
+    def test_mooncake_next_chunk_skips_only_complete_pool_hits(self):
+        config = self._make_config(extra_config={"backend": "mooncake", "use_layerwise": True})
+        scheduler = create_kv_pool_scheduler(
+            config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=True
+        )
+        tokens = list(range(80))
+        request = MagicMock(block_hashes=[b"a", b"b", b"c", b"d", b"e"], all_token_ids=tokens)
+        for hit, stored, prior, expected in (
+            (32, None, 0, 32),
+            (31, None, 0, 16),
+            (32, 0, 0, 0),
+            (64, None, 0, 48),
+            (16, None, 32, 32),
+        ):
+            with self.subTest(hit=hit, stored=stored, prior=prior):
+                tracker = RequestTracker(
+                    "r1", 48, allocated_block_ids=[[1, 2, 3, 4, 5]], num_prompt_tokens=80, num_saved_tokens=prior
+                )
+                load = LoadSpec(0, hit, True, kvpool_store_skip_tokens=stored)
+                first = scheduler._build_req_meta(tracker, request, load, tokens, False)
+                self.assertFalse(first.can_save)
+                tracker.token_len = 80
+                second = scheduler._build_req_meta(tracker, request, None, tokens, False)
+                self.assertTrue(second.can_save)
+                self.assertEqual((second.save_start_token, second.save_end_token), (expected, 80))
+
+    def test_unloadable_hit_does_not_skip_put(self):
+        config = self._make_config(extra_config={"backend": "mooncake", "use_layerwise": True})
+        scheduler = create_kv_pool_scheduler(
+            config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=True
+        )
+        tracker = RequestTracker("r1", 48, allocated_block_ids=[[1, 2, 3]], num_prompt_tokens=48)
+        request = MagicMock(block_hashes=[b"a", b"b", b"c"])
+        meta = scheduler._build_req_meta(tracker, request, LoadSpec(0, 32, False), list(range(48)), False)
+        self.assertTrue(meta.can_save)
+        self.assertEqual(meta.save_start_token, 0)
+
     def test_mooncake_layerwise_hit_requires_every_saving_rank(self):
         config = self._make_config(extra_config={"backend": "mooncake", "use_layerwise": True})
         config.parallel_config.tensor_parallel_size = 2

@@ -23,6 +23,7 @@ from unittest.mock import MagicMock, patch
 
 # isort: off
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
+from vllm.v1.kv_cache_interface import FullAttentionSpec, SlidingWindowSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import mooncake_backend
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.session_tracker import (
     LayerwiseSessionTracker,
@@ -40,6 +41,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata
     LayerTransferTask,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
+    AscendConnectorMetadata,
     ChunkedTokenDatabase,
     KeyMetadata,
     LoadSpec,
@@ -106,12 +108,12 @@ class TestMooncakeLayerBatchBuilder(unittest.TestCase):
         self.assertEqual(payload["results"], [30, -1])
 
     def test_key_major_ranges_use_full_object_offsets(self):
-        request = ReqMeta("r1", block_ids=[2], block_hashes=[])
-        request.save_block_keys = ["key"]
+        request = ReqMeta("r1", block_ids=[2, 3], block_hashes=[])
+        request.save_block_keys = ["a", "b"]
         task = LayerTransferTask(
             layer_id=1,
             layer_idx_in_group=1,
-            block_ranges=[LayerBlockRange(request, 0, 1)],
+            block_ranges=[LayerBlockRange(request, 0, 2)],
             use_key_major_ranges=True,
         )
         builder = LayerBatchBuilder(make_token_database(), page_size_bytes=60, num_layers=2)
@@ -120,11 +122,13 @@ class TestMooncakeLayerBatchBuilder(unittest.TestCase):
 
         self.assertIsInstance(result, LayerRangeReqMeta)
         assert isinstance(result, LayerRangeReqMeta)
-        self.assertEqual(result.keys, ["key"])
-        self.assertEqual(result.block_ids, [2])
-        self.assertEqual(result.all_buffers, [[3600]])
-        self.assertEqual(result.all_sizes, [[30]])
-        self.assertEqual(result.all_offsets, [[30]])
+        self.assertEqual(result.keys, ["a", "b"])
+        self.assertEqual(result.block_ids, [2, 3])
+        self.assertEqual(result.all_buffers, [[3600], [3900]])
+        self.assertEqual(result.all_sizes, [[30], [30]])
+        self.assertEqual(result.all_offsets, [[30], [30]])
+        self.assertIs(result.all_sizes[0], result.all_sizes[1])
+        self.assertIs(result.all_offsets[0], result.all_offsets[1])
 
     def test_range_metadata_preserves_complete_segments(self):
         buffers, sizes, offsets = [[100], [200]], [[25], [5]], [[1000], [2000]]
@@ -134,12 +138,19 @@ class TestMooncakeLayerBatchBuilder(unittest.TestCase):
 
     def test_range_metadata_omits_zero_segments_and_rejects_invalid_rows(self):
         self.assertEqual(
-            KVTransferThread._normalize_transfer_ranges(["k0"], [[100, 200]], [[0, 25]], [[0, 10]]),
-            ([[200]], [[25]], [[10]]),
+            KVTransferThread._normalize_transfer_ranges(["a", "b"], [[1, 2], [3, 4]], [[0, 7]] * 2, [[0, 9]] * 2),
+            ([[2], [4]], [[7], [7]], [[9], [9]]),
         )
-        for buffers, sizes, offsets in [([], [[1]], [[0]]), ([[100]], [[1, 2]], [[0]]), ([[100]], [[-1]], [[0]])]:
-            with self.subTest(buffers=buffers, sizes=sizes, offsets=offsets), self.assertRaises(ValueError):
-                KVTransferThread._normalize_transfer_ranges(["k0"], buffers, sizes, offsets)
+        for buffers, sizes, error in [
+            ([], [[1]], "one buffer"),
+            ([[100]], [[1, 2]], "must align"),
+            ([[100]], [[-1]], "non-negative"),
+            ([[1], []], [[7]] * 2, "must align"),
+            ([[1]] * 3, [[7]] * 2 + [[-1]], "non-negative"),
+        ]:
+            keys = [f"k{i}" for i in range(len(sizes))]
+            with self.subTest(buffers=buffers, sizes=sizes), self.assertRaisesRegex(ValueError, error):
+                KVTransferThread._normalize_transfer_ranges(keys, buffers, sizes, [[0]] * len(keys))
 
 
 class TestMooncakeLayerSaveSession(unittest.TestCase):
@@ -196,7 +207,7 @@ class TestMooncakeLayerSaveSession(unittest.TestCase):
 
 class TestMooncakeWorkerSessionPreparation(unittest.TestCase):
     @staticmethod
-    def _make_worker() -> LayerwiseKVPoolWorker:
+    def _make_worker(*, sliding=False) -> LayerwiseKVPoolWorker:
         worker = LayerwiseKVPoolWorker.__new__(LayerwiseKVPoolWorker)
         worker.sharded_mamba_group_ids = set()
         worker.kv_role = "kv_producer"
@@ -228,6 +239,18 @@ class TestMooncakeWorkerSessionPreparation(unittest.TestCase):
         worker.use_block_key_layerwise = True
         worker.layerwise_data_plane = "block_key"
         worker.block_key_hybrid = False
+        worker.num_kv_cache_groups = 1
+        worker.use_kvpp = False
+        worker._layer_load_aborted = threading.Event()
+        worker._load_session_lock = threading.Lock()
+        worker._invalid_block_ids_lock = threading.Lock()
+        worker._invalid_block_ids = set()
+        worker._failed_requests = set()
+        worker.kv_recv_thread = MagicMock(load_disabled=threading.Event())
+        worker.cacheable_group_ids = [0]
+        spec = SlidingWindowSpec if sliding else FullAttentionSpec
+        group = SimpleNamespace(kv_cache_spec=MagicMock(spec=spec))
+        worker.kv_cache_config = SimpleNamespace(kv_cache_groups=[group])
         worker._data_plane = make_data_plane(worker)
         worker.layerwise_offload = False
         worker.independent_layers = []
@@ -314,7 +337,121 @@ class TestMooncakeWorkerSessionPreparation(unittest.TestCase):
         self.assertEqual(request.load_block_keys[-1], "model@6833@0")
         self.assertIsNone(request.load_last_block_key)
 
-    def test_next_chunk_reloads_committed_prefix_without_new_load_spec(self):
+    def _start_prefix(self, cached_tokens=32, *, sliding=False):
+        worker = self._make_worker(sliding=sliding)
+        worker.m_store.batch_get_start.side_effect = lambda keys: [0] * len(keys)
+        worker.m_store.batch_get_end.return_value = 0
+        request = ReqMeta(
+            "r1",
+            token_len_chunk=48,
+            block_ids=[10, 11, 12],
+            block_hashes=[b"h0", b"h1", b"h2"],
+            load_spec=LoadSpec(0, cached_tokens, can_load=True),
+            is_last_chunk=False,
+        )
+        worker._data_plane.prepare_sessions([request])
+        return worker
+
+    def test_running_prefill_skips_session_lookup_for_loaded_and_computed_blocks(self):
+        worker = self._start_prefix()
+        plane = worker._data_plane
+        plane.finish_sessions()
+        # The third block was computed and published by this worker.
+        tracker = worker._layerwise_session_tracker
+        tracker.register_put_keys("r1", [("model@6832@0", 2)])
+        tracker.commit_put_keys(["model@6832@0"])
+        continued = ReqMeta(
+            "r1", block_ids=[10, 11, 12, 13], computed_prefix_tokens=48, token_len_chunk=64, is_last_chunk=True
+        )
+        with patch.object(tracker, "prepare_load_entries", wraps=tracker.prepare_load_entries) as prepare:
+            plane.prepare_sessions([continued])
+            prepare.assert_not_called()
+        worker.layer_load_tasks = [[]]
+        worker._process_load_for_layer_batch([continued], 0)
+        self.assertEqual(worker.layer_load_tasks, [[]])
+        worker.m_store.batch_get_start.assert_called_once_with(["model@6830@0", "model@6831@0"])
+        plane.finish_sessions()
+
+        self.assertCountEqual(worker.m_store.batch_get_end.call_args.args[0], ["model@6830@0", "model@6831@0"])
+        self.assertEqual(worker._layerwise_session_tracker.prepare_load_entries("r1", []), [])
+
+    def test_preempted_prefix_is_released_before_resuming(self):
+        for same_step, hit in ((True, 16), (True, 0), (False, 16)):
+            with self.subTest(same_step=same_step, hit=hit):
+                worker = self._start_prefix()
+                worker._data_plane.finish_sessions()
+                worker.use_layerwise = True
+                worker.kv_send_thread = None
+                worker.wait_for_previous_save = MagicMock()
+                worker._compute_reachable_store_masks = MagicMock(return_value=None)
+                worker._save_disabled = threading.Event()
+                worker._masked_runs_cache = {}
+                meta = AscendConnectorMetadata({"r1"})
+                if not same_step:
+                    worker.prepare_layerwise_step(meta)
+                    meta = AscendConnectorMetadata(set())
+                resumed = ReqMeta(
+                    "r1",
+                    block_ids=[20, 21, 22],
+                    block_hashes=[b"h0", b"h1", b"h2"],
+                    load_spec=LoadSpec(0, hit, can_load=True) if hit else None,
+                    is_last_chunk=True,
+                )
+                meta.add_request(resumed)
+                worker.prepare_layerwise_step(meta)
+                self.assertEqual(worker.m_store.batch_get_end.call_count, 1)
+                self.assertCountEqual(worker.m_store.batch_get_end.call_args.args[0], ["model@6830@0", "model@6831@0"])
+                self.assertEqual(resumed.load_block_keys, ["model@6830@0"] if hit else [])
+                worker._data_plane.finish_sessions()
+                self.assertEqual(worker.m_store.batch_get_end.call_count, 2 if hit else 1)
+
+    def test_partial_hit_loads_once_before_running_prefill(self):
+        worker = self._start_prefix(cached_tokens=25)
+        worker.m_store.batch_get_start.assert_called_once_with(["model@6830@0", "model@r1_lastblock@0"])
+        worker._data_plane.finish_sessions()
+        continued = ReqMeta("r1", block_ids=[10, 11, 12, 13], computed_prefix_tokens=48, is_last_chunk=True)
+        worker._data_plane.prepare_sessions([continued])
+        self.assertEqual(continued.load_block_keys, [])
+
+    def test_continuation_requires_successful_uninterrupted_load(self):
+        for case in ("unfinished", "invalid", "abort", "rollback", "reload", "disabled", "kvpp", "sliding"):
+            with self.subTest(case=case):
+                worker = self._start_prefix(sliding=case == "sliding")
+                if case == "disabled":
+                    worker.kv_recv_thread.load_disabled.set()
+                if case == "kvpp":
+                    worker.use_kvpp = True
+                if case == "invalid":
+                    worker._invalid_block_ids.add(11)
+                if case == "abort":
+                    worker._layer_load_aborted.set()
+                if case != "unfinished":
+                    worker._data_plane.finish_sessions()
+                continued = ReqMeta(
+                    "r1",
+                    block_ids=[10, 11, 12, 13],
+                    block_hashes=[b"h0", b"h1", b"h2"],
+                    computed_prefix_tokens=47 if case == "rollback" else 48,
+                    load_spec=LoadSpec(0, 32, can_load=True) if case == "reload" else None,
+                    is_last_chunk=True,
+                )
+                worker._data_plane.prepare_sessions([continued])
+                self.assertEqual(continued.load_block_keys, ["model@6830@0", "model@6831@0"])
+
+    def test_empty_step_breaks_read_continuity(self):
+        for finished in (False, True):
+            with self.subTest(finished=finished):
+                worker = self._start_prefix()
+                if finished:
+                    worker._data_plane.finish_sessions()
+                worker._masked_runs_cache = {}
+                worker.process_layer_data([])
+                worker._data_plane.finish_sessions()
+                continued = ReqMeta("r1", block_ids=[10, 11, 12, 13], computed_prefix_tokens=48, is_last_chunk=True)
+                worker._data_plane.prepare_sessions([continued])
+                self.assertEqual(continued.load_block_keys, ["model@6830@0", "model@6831@0"])
+
+    def test_committed_key_without_a_completed_step_still_loads(self):
         worker = self._make_worker()
         worker._layerwise_session_tracker.register_put_keys(
             "r1",

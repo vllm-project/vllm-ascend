@@ -1,0 +1,8 @@
+pr: 26922
+entries:
+  - category: performance
+    text: >-
+      For long prompts on A3, AscendStore with Mooncake avoids reading the same KV
+      prefix again on consecutive prefill chunks when the producer uses one
+      full-attention group. On load-only steps, the next chunk also skips
+      PUT requests for complete prefix hits.
