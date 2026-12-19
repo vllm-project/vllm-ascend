@@ -6,7 +6,7 @@ meta:
     ascend_950pr: ascend_w8a8c8_mxfp8
     ascend_950pr_8x: ascend_w8a8c8_mxfp8
     ascend_950dt: ascend_w8a8c8_mxfp8
-  date_updated: 2026-12-18
+  date_updated: 2026-12-19
   hardware:
     ascend_910b: supported
     ascend_910c: supported
@@ -38,6 +38,27 @@ features:
               - '{"method":"mtp","num_speculative_tokens":3}'
           ascend_910c: *mtp
           ascend_950pr: *mtp
+
+notes:
+  - title: Prepared container? Skip extra install and copy the vllm serve block
+    when:
+      hardware: [ascend_910b, ascend_910c]
+      variants: [ascend_w8a8]
+      strategies: [single_node_tp]
+    body: |
+      **In a preconfigured vLLM Ascend 0.34 container**, select **Install → pip / uv**
+      to show the direct command. The version check does not install vLLM Ascend.
+      If the dependencies are already present, skip **extra install** and copy
+      the exports and `vllm serve` together. On the host, choose **Docker (Ascend)**.
+
+      For local W8A8 weights, replace only the checkpoint ID after `vllm serve`
+      with the directory containing `config.json`. Keep `--served-model-name qwen3.8`.
+      Keep the platform's device assignment. If the container exposes more NPUs
+      than allocated, set `ASCEND_RT_VISIBLE_DEVICES` to your assigned pair.
+
+      For a container-local test, use `--host 127.0.0.1` and a free `--port`.
+      Match the cURL target port to the server. If the reply ends with
+      `finish_reason: length` and empty content, try `"max_tokens": 512`.
 
 variants:
   default:
@@ -127,6 +148,11 @@ variants:
     hardware_overrides:
       ascend_910b:
         <<: *a2
+        install: &w8a8_install
+          pip:
+            command: vllm --version
+            note: Version check only. Requires a prepared vLLM Ascend 0.34 container. Skip extra install if dependencies are present.
+          docker: { vllm_version: '0.34.0' }
         extra_env: &aiv
           HCCL_OP_EXPANSION_MODE: AIV
         extra_args: &atlas
@@ -136,6 +162,7 @@ variants:
           - '0.9'
       ascend_910c:
         <<: *a3
+        install: *w8a8_install
         extra_env: *aiv
         extra_args: *atlas
 
