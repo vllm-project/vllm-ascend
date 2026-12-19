@@ -472,7 +472,7 @@ guide_sections:
     ### Ascend 950DT deployment
 
     The Ascend tutorial covers Atlas 950DT products only (8 x 96 GB NPUs
-    per node), with vLLM Ascend v0.34.0rc1 or later. The Ascend commands load
+    per node), with vLLM Ascend v0.34.0 or later. The Ascend commands load
     the W8A8-MXFP8 checkpoint
     [`Eco-Tech/Step-5-Preview-w8a8-mxfp8`](https://www.modelscope.cn/models/Eco-Tech/Step-5-Preview-w8a8-mxfp8)
     from ModelScope (273 shards, 659 GB). The Hugging Face checkpoints use a

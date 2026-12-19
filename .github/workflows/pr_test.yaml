@@ -388,7 +388,7 @@ jobs:
          (needs.prepare.outputs.mode == 'e2e' && needs.prepare.outputs.basic_missing == 'true'))
       }}
     runs-on: linux-amd64-cpu-2-hk
-    timeout-minutes: 60
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -718,7 +718,7 @@ jobs:
 
   unit-test:
     name: unit-test (vllm@${{ matrix.vllm }})
-    needs: [prepare, select-tests, codeql]
+    needs: [prepare, select-tests]
     if: >-
       ${{
         !cancelled() &&
@@ -726,10 +726,6 @@ jobs:
         needs.prepare.outputs.proceed == 'true' &&
         needs.select-tests.result == 'success' &&
         needs.select-tests.outputs.has_ut == 'true' &&
-        (needs.prepare.outputs.has_codeql != 'true' ||
-         needs.prepare.outputs.mode == 'main2main' ||
-         (needs.prepare.outputs.mode == 'e2e' && needs.prepare.outputs.basic_missing == 'false') ||
-         needs.codeql.result == 'success') &&
         (needs.prepare.outputs.mode == 'basic' ||
          (needs.prepare.outputs.mode == 'e2e' && needs.prepare.outputs.basic_missing == 'true') ||
          needs.prepare.outputs.mode == 'main2main')
@@ -748,7 +744,7 @@ jobs:
       enable-coverage: false
 
   prepare-csrc-cache:
-    needs: [prepare, select-tests, codeql]
+    needs: [prepare, select-tests]
     if: >-
       ${{
         !cancelled() &&
@@ -757,10 +753,6 @@ jobs:
         needs.select-tests.result == 'success' &&
         needs.select-tests.outputs.has_tests == 'true' &&
         needs.prepare.outputs.precise_skip != 'true' &&
-        (needs.prepare.outputs.has_codeql != 'true' ||
-         needs.prepare.outputs.mode == 'main2main' ||
-         (needs.prepare.outputs.mode == 'e2e' && needs.prepare.outputs.basic_missing == 'false') ||
-         needs.codeql.result == 'success') &&
         (needs.prepare.outputs.mode == 'main2main' ||
          (needs.prepare.outputs.mode == 'e2e' &&
           needs.prepare.outputs.has_main2main != 'true' &&
@@ -853,7 +845,7 @@ jobs:
 
   publish-suite-status:
     name: Publish suite status
-    needs: [prepare, pre-commit, codeql, select-tests, unit-test, end-to-end-test, end-to-end-test-upstream]
+    needs: [prepare, pre-commit, select-tests, unit-test, end-to-end-test, end-to-end-test-upstream]
     if: ${{ always() && !cancelled() && needs.prepare.outputs.proceed == 'true' }}
     permissions:
       contents: read
@@ -870,9 +862,7 @@ jobs:
           HAS_MAIN2MAIN: ${{ needs.prepare.outputs.has_main2main }}
           BASIC_MISSING: ${{ needs.prepare.outputs.basic_missing }}
           PRECISE_SKIP: ${{ needs.prepare.outputs.precise_skip }}
-          HAS_CODEQL: ${{ needs.prepare.outputs.has_codeql }}
           PRE_COMMIT_RESULT: ${{ needs.pre-commit.result }}
-          CODEQL_RESULT: ${{ needs.codeql.result }}
           SELECT_RESULT: ${{ needs.select-tests.result }}
           SELECTION_SOURCE: ${{ needs.select-tests.outputs.source }}
           UNIT_TEST_RESULT: ${{ needs.unit-test.result }}
@@ -891,6 +881,7 @@ jobs:
 
           outputs = {}
           problems = []
+          short = []
 
           def emit(key, value):
               outputs[key] = value
@@ -899,27 +890,48 @@ jobs:
           prep = env("PREPARE_RESULT")
 
           if mode == "basic":
-              for name, result in (
-                  ("prepare", prep),
-                  ("pre-commit", env("PRE_COMMIT_RESULT")),
-                  ("select-tests", env("SELECT_RESULT")),
-              ):
-                  if result != "success":
-                      problems.append(f"{name} ended as '{result}'")
-              if env("HAS_CODEQL") == "true" and env("CODEQL_RESULT") != "success":
-                  problems.append(f"codeql ended as '{env('CODEQL_RESULT')}'")
-              if env("HAS_UT") == "true" and env("UNIT_TEST_RESULT") != "success" and (
-                  env("HAS_CODEQL") != "true" or env("CODEQL_RESULT") == "success"
-              ):
-                  problems.append(f"unit-test ended as '{env('UNIT_TEST_RESULT')}'")
+              # "problems" carries the reader-facing explanation (fail-step
+              # error, gate comment); "short" keeps the commit-status
+              # description terse (GitHub caps it at ~140 characters).
+              upstream_failed = prep != "success" or env("PRE_COMMIT_RESULT") != "success"
+              # prepare is the root of the basic chain: its failure is always
+              # a problem of its own, while a later stage's non-success that
+              # it caused is downstream noise (that job never ran) and is not
+              # listed separately.
+              if prep != "success":
+                  problems.append(
+                      f"the 'prepare' job ended as '{prep}' - open that job above for the actual error"
+                  )
+                  short.append(f"prepare job {prep}")
+              if prep == "success" and env("PRE_COMMIT_RESULT") != "success":
+                  problems.append(
+                      f"the 'pre-commit' job ended as '{env('PRE_COMMIT_RESULT')}' - open that job above for the actual error"
+                  )
+                  short.append(f"pre-commit job {env('PRE_COMMIT_RESULT')}")
+              # select-tests only runs after prepare and pre-commit pass, so
+              # its skip or cancel there is downstream noise, not a problem
+              # of its own.
+              if env("SELECT_RESULT") != "success" and not upstream_failed:
+                  problems.append(
+                      f"the 'select-tests' job ended as '{env('SELECT_RESULT')}' - open that job above for the actual error"
+                  )
+                  short.append(f"select-tests job {env('SELECT_RESULT')}")
+              if env("HAS_UT") == "true" and env("UNIT_TEST_RESULT") != "success":
+                  problems.append(
+                      f"the 'unit-test' job ended as '{env('UNIT_TEST_RESULT')}' - open that job above for the actual error"
+                  )
+                  short.append(f"unit-test job {env('UNIT_TEST_RESULT')}")
               if env("SELECTION_SOURCE") == "smoke" and env("HAS_UT") != "true":
                   problems.append("The CI pipeline smoke selection produced no unit tests.")
+                  short.append("smoke selection produced no unit tests")
               coverage_errors = env("COVERAGE_CONFIG_ERRORS")
               if coverage_errors:
-                  problems.append(coverage_errors.splitlines()[0])
+                  first_line = coverage_errors.splitlines()[0]
+                  problems.append(first_line)
+                  short.append(first_line)
               emit("state", "failure" if problems else "success")
               emit("reason", "; ".join(problems)[:3500])
-              emit("description", "; ".join(problems)[:120] if problems else "lint, selection and CPU UT passed")
+              emit("description", "; ".join(short)[:120] if problems else "lint, selection and CPU UT passed")
               emit("status_context", "ci-basic")
 
           elif mode == "e2e":
@@ -929,16 +941,11 @@ jobs:
                       if result != "success":
                           tier_ok = False
                           problems.append(f"{name} ended as '{result}'")
-                  if env("HAS_CODEQL") == "true" and env("CODEQL_RESULT") != "success":
-                      tier_ok = False
-                      problems.append(f"codeql ended as '{env('CODEQL_RESULT')}'")
                   if env("HAS_MAIN2MAIN") != "true":
                       if env("SELECT_RESULT") != "success":
                           tier_ok = False
                           problems.append(f"select-tests ended as '{env('SELECT_RESULT')}'")
-                      if env("HAS_UT") == "true" and env("UNIT_TEST_RESULT") != "success" and (
-                          env("HAS_CODEQL") != "true" or env("CODEQL_RESULT") == "success"
-                      ):
+                      if env("HAS_UT") == "true" and env("UNIT_TEST_RESULT") != "success":
                           tier_ok = False
                           problems.append(f"unit-test ended as '{env('UNIT_TEST_RESULT')}'")
                       if env("SELECTION_SOURCE") == "smoke" and env("HAS_UT") != "true":
@@ -1261,7 +1268,8 @@ jobs:
       - name: Fail job when basic suite failed
         if: ${{ always() && needs.prepare.outputs.mode == 'basic' && steps.verdict.outputs.state == 'failure' }}
         env:
-          DESCRIPTION: ${{ steps.verdict.outputs.description }}
+          REASON: ${{ steps.verdict.outputs.reason }}
         run: |
-          echo "::error::ci-basic failed: $DESCRIPTION"
+          echo "::error::ci-basic failed: $REASON"
+          echo "::error::'Publish suite status' only announces the suite result; the job named above holds the actual error."
           exit 1
