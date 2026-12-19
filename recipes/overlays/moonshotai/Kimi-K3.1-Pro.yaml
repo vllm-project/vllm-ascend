@@ -1059,6 +1059,7 @@ guide_sections:
     Set `P0_IP`, `P0_API_PORT` and the corresponding variables for D0 through D3.
 
     ```bash
+    unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY all_proxy ALL_PROXY
     python3 -m coord --host 0.0.0.0 --port "${PROXY_PORT}" \
         --prefill "${P0_IP}:${P0_API_PORT}" \
         --decode "${D0_IP}:${D0_API_PORT};${D1_IP}:${D1_API_PORT};${D2_IP}:${D2_API_PORT};${D3_IP}:${D3_API_PORT}"
@@ -1076,6 +1077,7 @@ guide_sections:
     done
     DECODE_INSTANCE=$(IFS=";"; printf "%s" "${DECODE_ENDPOINTS[*]}")
 
+    unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY all_proxy ALL_PROXY
     python3 -m coord --host 0.0.0.0 --port "${PROXY_PORT}" \
         --prefill "${P0_IP}:${P0_API_PORT}" \
         --decode "${DECODE_INSTANCE}"

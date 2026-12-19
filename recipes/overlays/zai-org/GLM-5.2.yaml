@@ -141,6 +141,7 @@ guide_sections:
     P0 and P2 serve independent Prefill APIs. P1 and P3 run headless.
 
     ```bash
+    unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY all_proxy ALL_PROXY
     python3 -m coord --host 0.0.0.0 --port 8000 \
         --prefill "${P0_IP}:8000" \
         --prefill "${P2_IP}:8000" \
@@ -150,6 +151,7 @@ guide_sections:
     ### A3 with one Prefill instance
 
     ```bash
+    unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY all_proxy ALL_PROXY
     python3 -m coord --host 0.0.0.0 --port 8000 \
         --prefill "${P0_IP}:8000" \
         --decode "${D0_IP}:8000,8001,8002,8003,8004,8005,8006,8007;${D1_IP}:8000,8001,8002,8003,8004,8005,8006,8007"
@@ -160,7 +162,7 @@ guide_sections:
     Only P0 serves Prefill requests.
 
     ```bash
-    unset ftp_proxy FTP_PROXY unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy
+    unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY all_proxy ALL_PROXY
     python3 -m coord --host 0.0.0.0 --port 8000 \
         --prefill "${P0_IP}:8077" \
         --decode "${D0_IP}:10010,10011,10012,10013;${D1_IP}:10010,10011,10012,10013;${D2_IP}:10010,10011,10012,10013;${D3_IP}:10010,10011,10012,10013"
@@ -171,6 +173,7 @@ guide_sections:
     This example uses one PP2 Prefill instance across P0 and P1. Only P0 serves HTTP. Run on a separate host and set `PROXY_IP` to an address reachable from all four nodes.
 
     ```bash
+    unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY all_proxy ALL_PROXY
     python3 -m coord --host "$PROXY_IP" --port 8000 --dispatch-mode cdp \
         --prefill "${P0_IP}:8000" \
         --decode "${D0_IP}:8000,8001,8002,8003,8004,8005,8006,8007;${D1_IP}:8000,8001,8002,8003,8004,8005,8006,8007"
@@ -179,6 +182,7 @@ guide_sections:
     ### 950DT with 1M context
 
     ```bash
+    unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY all_proxy ALL_PROXY
     python3 -m coord --host 0.0.0.0 --port 8000 \
         --prefill "${P0_IP}:18320" \
         --decode "${D0_IP}:8000;${D1_IP}:8000"
@@ -187,6 +191,7 @@ guide_sections:
     ### A3 with 1M context
 
     ```bash
+    unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY all_proxy ALL_PROXY
     python3 -m coord --host 0.0.0.0 --port 8000 \
         --prefill "${P0_IP}:8077" \
         --decode "${D0_IP}:8000,8001;${D1_IP}:8000,8001"
