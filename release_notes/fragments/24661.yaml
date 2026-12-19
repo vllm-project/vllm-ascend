@@ -1,0 +1,9 @@
+pr: 24661
+entries:
+  - category: performance
+    text: >-
+      Reduced MoE routing communication for DeepSeek V4.1 Flash W4A8 with data
+      and expert parallelism on Ascend A2. Eligible AllGather layers exchange
+      only the selected expert IDs and weights by computing Top-K locally.
+    model: deepseek-v4.1
+    hardware: [A2]

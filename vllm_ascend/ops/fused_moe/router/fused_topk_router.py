@@ -222,6 +222,26 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
             return pool.merge_native(routed, native)
         return self._compute_native_routing(hidden_states, router_logits, indices_type, input_ids=input_ids)
 
+    def route_dp_local(
+        self,
+        hidden_states: torch.Tensor,
+        router_logits: torch.Tensor,
+        *,
+        input_ids: torch.Tensor | None,
+        dp_rank: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Route a padded DP shard without gathering its token IDs again."""
+        if input_ids is not None and (self.tid2eid is not None or self.bias_vl is not None):
+            num_tokens = router_logits.shape[0]
+            if self.routing_input_ids_buffer is not None:
+                start = dp_rank * num_tokens
+                input_ids = self.routing_input_ids_buffer.view(input_ids.dtype)[start : start + num_tokens]
+            elif num_tokens > input_ids.shape[0]:
+                input_ids = torch.nn.functional.pad(input_ids, (0, num_tokens - input_ids.shape[0]))
+        return self._compute_native_routing(
+            hidden_states, router_logits, None, input_ids=input_ids, input_ids_are_local=True
+        )
+
     def _compute_native_routing(
         self,
         hidden_states: torch.Tensor,
