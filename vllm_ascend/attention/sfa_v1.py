@@ -4,6 +4,7 @@ from typing import Any, ClassVar, TypeVar
 
 import torch
 import torch_npu
+import vllm.envs as envs_vllm
 from torch import nn
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.config.compilation import CUDAGraphMode
@@ -26,6 +27,7 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+from vllm_ascend.attention import dsa_attn_kv_plan
 from vllm_ascend.attention.attention_mask import AttentionMaskBuilder
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.context_parallel.common_cp import (
@@ -50,10 +52,10 @@ from vllm_ascend.attention.utils import (
     get_tq_fused_slot_bytes,
     get_tq_packed_bytes,
     has_requests_to_run_as_prefill,
+    is_pcp_enabled,
     maybe_save_kv_layer_to_connector,
     notify_kv_cache_written,
     split_decodes_and_prefills,
-    uses_pcp_sharded_layout,
     wait_for_kv_layer_from_connector,
 )
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
@@ -181,6 +183,21 @@ def _view_cache_as_operator_pages(cache: torch.Tensor, block_size: int) -> torch
         return cache.view(-1, block_size, *cache.shape[2:])
     except RuntimeError as err:
         raise ValueError("Sparse MLA oversized storage pages must support a zero-copy operator-page view.") from err
+
+
+def _write_paged_cache(cache: torch.Tensor, updates: torch.Tensor, slots: torch.Tensor) -> None:
+    """Write flat token updates into a paged [pages, page_size, 1, width] cache.
+
+    Contiguous caches flatten into a 2D row table for DeviceOperator.scatter_cache;
+    block-strided caches delegate to dsa_attn_kv_plan.write_dsa_cache without copying.
+    """
+    if cache.is_contiguous():
+        DeviceOperator.scatter_cache(cache.view(-1, updates.shape[-1]), slots.view(-1, 1), updates)
+        return
+    if cache.element_size() == updates.element_size() == 1 and cache.dtype != torch.int8:
+        dsa_attn_kv_plan.write_dsa_cache(cache.view(torch.int8), updates.view(torch.int8), slots)
+    else:
+        dsa_attn_kv_plan.write_dsa_cache(cache, updates, slots)
 
 
 def sparse_mla(
@@ -422,7 +439,7 @@ class SparseMLAMetadataState:
         return metadata
 
 
-# npu_transpose_batchmatmul rejects operand dimensions >= 65536
+# Preserve the existing BMM cutoff outside batch-invariant mode.
 TRANSPOSE_BMM_MAX_SUPPORTED_DIM = 65536
 
 
@@ -517,7 +534,7 @@ class AscendSFABackend(AttentionBackend):
                 AscendSFAPCPDCPMetadataBuilder,
             )
 
-            if vllm_config.parallel_config.prefill_context_parallel_size > 1:
+            if is_pcp_enabled(vllm_config):
                 return AscendSFAPCPDCPMetadataBuilder
             return AscendSFADCPMetadataBuilder
         return AscendSFAMetadataBuilder
@@ -589,7 +606,7 @@ class AscendSFAMetadata:
     num_input_tokens: int = 0  # Number of tokens including padding.
     pcp_slot_mapping: torch.Tensor | None = None
     # Resolved by the builder; execution must not infer layout from tensor sizes.
-    uses_pcp_sharded_layout: bool = False
+    pcp_partitioned: bool = False
     pcp_prolog_local_slots: torch.Tensor | None = None
     pcp_prolog_global_slots: torch.Tensor | None = None
     # All PCP ranks must join prefill KV gathers even when a rank has only padding.
@@ -629,7 +646,7 @@ def needs_pcp_kv_gather(attn_metadata: AscendSFAMetadata, is_decode_sharded: boo
     gather when another rank has one. A step built without a PCP context
     (e.g. a replicated draft decode) keeps an unexpanded slot mapping.
     """
-    if not attn_metadata.uses_pcp_sharded_layout:
+    if not attn_metadata.pcp_partitioned:
         return False
     return is_decode_sharded or attn_metadata.num_prefills > 0 or attn_metadata.pcp_has_global_prefill
 
@@ -688,7 +705,6 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
         self.use_rope = not getattr(vllm_config.model_config.hf_text_config, "mla_use_nope", False)
         self.nope_states: dict[int | None, SparseMLAMetadataState] = {}
 
-        self.use_pcp = vllm_config.parallel_config.prefill_context_parallel_size > 1
         self.is_pcp_decode_sharded = vllm_config.parallel_config.pcp_shard_decode_requests
         self.speculative_config = vllm_config.speculative_config
         self.decode_threshold = 1
@@ -735,13 +751,9 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
         # common_prefix_len / fast_build are unused; kept for API compatibility.
         metadata = self._build_with_metadata_view(
             common_attn_metadata,
-            lambda: self._build(common_attn_metadata, draft_index=None, pcp_context=common_attn_metadata.pcp_context),
+            lambda: self._build(common_attn_metadata),
         )
-        if (
-            self.use_pcp
-            and common_attn_metadata.pcp_context is not None
-            and needs_pcp_kv_gather(metadata, self.is_pcp_decode_sharded)
-        ):
+        if needs_pcp_kv_gather(metadata, self.is_pcp_decode_sharded):
             assert metadata.pcp_slot_mapping is not None
             group = get_pcp_group()
             num_tokens = metadata.num_input_tokens
@@ -766,10 +778,7 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
     ) -> AscendSFAMetadata:
         return self._build_with_metadata_view(
             common_attn_metadata,
-            lambda: self._build(
-                common_attn_metadata,
-                draft_index=draft_index,
-            ),
+            lambda: self._build(common_attn_metadata, draft_index=draft_index),
         )
 
     def _build_with_metadata_view(
@@ -788,12 +797,17 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
         self,
         common_attn_metadata: AscendCommonAttentionMetadata,
         draft_index: int | None = None,
-        pcp_context: Any | None = None,
     ) -> AscendSFAMetadata:
         num_reqs = common_attn_metadata.num_reqs
         num_actual_tokens = common_attn_metadata.num_actual_tokens
         num_input_tokens = common_attn_metadata.num_input_tokens
         block_table = common_attn_metadata.block_table_tensor[:num_reqs]
+        # build_for_drafting may reuse target metadata for a replicated decode.
+        pcp_partitioned = draft_index is None and common_attn_metadata.pcp_partitioned
+        pcp_has_global_prefill = False
+        if pcp_partitioned:
+            assert common_attn_metadata.pcp_context is not None
+            pcp_has_global_prefill = has_requests_to_run_as_prefill(common_attn_metadata.pcp_context.global_batch)
         pcp_slot_mapping = common_attn_metadata.slot_mapping
         slot_mapping = pcp_slot_mapping[:num_input_tokens]
         input_positions = common_attn_metadata.positions[:num_input_tokens].long()
@@ -829,12 +843,8 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
             seq_lens_cpu=seq_lens_cpu,
             slot_mapping=slot_mapping,
             pcp_slot_mapping=pcp_slot_mapping,
-            uses_pcp_sharded_layout=(
-                pcp_context is not None and uses_pcp_sharded_layout(common_attn_metadata, self.use_pcp)
-            ),
-            pcp_has_global_prefill=bool(
-                pcp_context is not None and has_requests_to_run_as_prefill(pcp_context.global_batch)
-            ),
+            pcp_partitioned=pcp_partitioned,
+            pcp_has_global_prefill=pcp_has_global_prefill,
             head_dim=self.model_config.get_head_size(),
             attn_mask=self.attn_mask_builder.get_attention_mask(common_attn_metadata.causal, self.model_config),
             attn_state=common_attn_metadata.attn_state,
@@ -855,7 +865,7 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
         ) = split_decodes_and_prefills(
             common_attn_metadata,
             decode_threshold=self.decode_threshold,
-            treat_short_extends_as_decodes=not self.use_pcp,
+            treat_short_extends_as_decodes=not metadata.pcp_partitioned,
         )
         if self.nope:
             self._prepare_nope_metadata(metadata, draft_index)
@@ -977,7 +987,7 @@ class AscendSFAImpl(MLAAttentionImpl):
 
         ascend_config = get_ascend_config()
         self.vllm_config = get_current_vllm_config()
-        self.pcp_enabled = self.vllm_config.parallel_config.prefill_context_parallel_size > 1
+        self.use_pcp = is_pcp_enabled(self.vllm_config)
         self.is_pcp_decode_sharded = self.vllm_config.parallel_config.pcp_shard_decode_requests
         # SFA absorbs kv_b_proj (and, for KV consumers on PROLOG_V3, the fused
         # qkv/q projections) and disposes the source parameters. A disposed
@@ -1005,7 +1015,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         self.is_kimi_k31 = hf_config.model_type == "kimi_k31" or getattr(type(hf_config), "is_kimi_k31", False)
         self._decode_o_proj_out = (
             self.is_kimi_k31
-            and not self.pcp_enabled
+            and not self.use_pcp
             and self.vllm_config.lora_config is None
             and get_current_hardware_profile().supports(HardwareCapability.NATIVE_INT8_SPARSE)
         )
@@ -1083,10 +1093,8 @@ class AscendSFAImpl(MLAAttentionImpl):
 
     def _initialize_pcp_o_proj(self) -> None:
         self._parallel_o_proj: ParallelOProjection | None = None
-        self.enable_pcp_o_proj_weight_sharding = False
-        if not self.pcp_enabled:
+        if not self.use_pcp:
             return
-        self.enable_pcp_o_proj_weight_sharding = enable_pcp_o_proj_weight_sharding()
         self._parallel_o_proj = ParallelOProjection(
             self.o_proj.input_size_per_partition,
             self.o_proj,
@@ -1097,7 +1105,7 @@ class AscendSFAImpl(MLAAttentionImpl):
             project_full=self._project_o_proj_full,
             decode_sharded=self.is_pcp_decode_sharded,
         )
-        if self.enable_pcp_o_proj_weight_sharding:
+        if enable_pcp_o_proj_weight_sharding():
             try:
                 self._parallel_o_proj.prepare_weight_load(self.vllm_config)
             except (RuntimeError, ValueError) as exc:
@@ -1105,7 +1113,6 @@ class AscendSFAImpl(MLAAttentionImpl):
                     "SFA-PCP O-projection weight sharding is unavailable (%s); using unsharded O-projection weights.",
                     exc,
                 )
-                self.enable_pcp_o_proj_weight_sharding = False
 
     @property
     def uses_packed_sfa_main_cache(self) -> bool:
@@ -1416,7 +1423,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         defer_wait: bool = False,
     ) -> tuple | Callable[[], tuple]:
         """Prepare KV once; optionally defer completion until after Q projection."""
-        gather_kv = self.pcp_enabled and needs_pcp_kv_gather(attn_metadata, self.is_pcp_decode_sharded)
+        gather_kv = needs_pcp_kv_gather(attn_metadata, self.is_pcp_decode_sharded)
         if gather_kv and self.qk_rope_head_dim == 0:
             # NoPE projects actual tokens, but slots retain the padded rank stride.
             pad = attn_metadata.num_input_tokens - kv_no_split.shape[0]
@@ -1450,7 +1457,7 @@ class AscendSFAImpl(MLAAttentionImpl):
                     slots = torch.cat((rank_slots[0, :replicated], rank_slots[:, replicated:].flatten()))
                 if defer_wait:
                     logger.info_once("SFA PCP main KV AllGather overlaps MLA Q projection.")
-        elif self.pcp_enabled:
+        elif attn_metadata.pcp_partitioned:
             slots = slots[:local_rows]
 
         def finish():
@@ -1497,7 +1504,7 @@ class AscendSFAImpl(MLAAttentionImpl):
             cache = kv_cache[0]
             write_slots = slots[: values.shape[0]]
             values = values.to(cache.dtype)
-            DeviceOperator.write_paged_cache(cache, values, write_slots)
+            _write_paged_cache(cache, values, write_slots)
             return None, None
         B = kv_no_split.shape[0]
         N = self.num_kv_heads
@@ -1560,10 +1567,12 @@ class AscendSFAImpl(MLAAttentionImpl):
         )
 
         if (
-            q_nope.dtype in [torch.float16, torch.bfloat16]
+            q_nope.dtype in (torch.float16, torch.bfloat16)
             and hasattr(torch_npu, "npu_transpose_batchmatmul")
-            and q_nope.shape[0] < TRANSPOSE_BMM_MAX_SUPPORTED_DIM
+            and (q_nope.shape[0] < TRANSPOSE_BMM_MAX_SUPPORTED_DIM or envs_vllm.VLLM_BATCH_INVARIANT)
         ):
+            if q_nope.shape[0] == 0:
+                return q_nope.new_empty(0, self.local_num_heads, self.W_UK_T.shape[-1]), q_pe
             # Convert from (B, N, P) to (N, B, P) and multiply
             # (N, B, P) x (N, P, L) -> (B, N, L)
             ql_nope = torch_npu.npu_transpose_batchmatmul(
@@ -1574,8 +1583,8 @@ class AscendSFAImpl(MLAAttentionImpl):
                 perm_y=(1, 0, 2),
             )
         else:
-            # Fallback for torch_npu builds without the fused op, unsupported
-            # dtypes, or a token dim beyond the operand limit.
+            # Fall back to torch.bmm for unsupported dtypes, builds without
+            # the fused op, or large batches with batch invariance disabled.
             # Convert from (B, N, P) to (N, B, P)
             q_nope = q_nope.transpose(0, 1)
             # Multiply (N, B, P) x (N, P, L) -> (N, B, L)
@@ -1861,10 +1870,8 @@ class AscendSFAImpl(MLAAttentionImpl):
         assert k_pe is not None
         assert k_nope is not None
         assert knope_scale is not None
-        if (
-            self.pcp_enabled
-            and slot_mapping_sfa.numel() != k_nope.shape[0]
-            and needs_pcp_kv_gather(attn_metadata, self.is_pcp_decode_sharded)
+        if slot_mapping_sfa.numel() != k_nope.shape[0] and needs_pcp_kv_gather(
+            attn_metadata, self.is_pcp_decode_sharded
         ):
             replicated_tokens = get_pcp_num_replicated_tokens(
                 attn_metadata.num_decode_tokens, self.is_pcp_decode_sharded
@@ -1890,7 +1897,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         packed_head_dim = self.sfa_qsfa_packed_kv_head_dim
         assert packed_kv.shape[-1] == packed_head_dim
         packed_kv = packed_kv.view(-1, packed_head_dim)
-        DeviceOperator.write_paged_cache(kv_cache[0], packed_kv, slot_mapping_sfa[: packed_kv.shape[0]])
+        _write_paged_cache(kv_cache[0], packed_kv, slot_mapping_sfa[: packed_kv.shape[0]])
 
     def _sync_pcp_kv_cache(self, kv_cache: tuple[torch.Tensor, ...], attn_metadata: M) -> None:
         local_slots = attn_metadata.pcp_prolog_local_slots
@@ -2005,7 +2012,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         self,
         attn_metadata: M,
     ) -> torch.Tensor:
-        if self.pcp_enabled:
+        if attn_metadata.pcp_partitioned:
             assert attn_metadata.pcp_slot_mapping is not None
             return attn_metadata.pcp_slot_mapping
         return attn_metadata.slot_mapping
@@ -2128,8 +2135,9 @@ class AscendSFAImpl(MLAAttentionImpl):
         assert output is not None, "Output tensor must be provided."
         if self._parallel_o_proj is None:
             return self._forward_impl(layer_name, hidden_states, kv_cache, attn_metadata, output)
-        has_prefill = attn_metadata is not None and self._has_pcp_prefill_for_o_proj(attn_metadata)
-        needs_global_metadata = attn_metadata is not None and (has_prefill or self.is_pcp_decode_sharded)
+        pcp_partitioned = attn_metadata is not None and attn_metadata.pcp_partitioned
+        has_prefill = pcp_partitioned and self._has_pcp_prefill_for_o_proj(attn_metadata)
+        needs_global_metadata = pcp_partitioned and (has_prefill or self.is_pcp_decode_sharded)
         with self._parallel_o_proj.batch(needs_global_metadata=needs_global_metadata, has_prefill=has_prefill):
             return self._forward_impl(layer_name, hidden_states, kv_cache, attn_metadata, output)
 
@@ -2161,9 +2169,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         if self.qk_rope_head_dim == 0:
             num_tokens = min(hidden_states.shape[0], attn_metadata.slot_mapping.shape[0])
             if get_forward_context().cudagraph_runtime_mode != CUDAGraphMode.FULL:
-                if self.vllm_config.parallel_config.prefill_context_parallel_size > 1 and needs_pcp_kv_gather(
-                    attn_metadata, self.is_pcp_decode_sharded
-                ):
+                if needs_pcp_kv_gather(attn_metadata, self.is_pcp_decode_sharded):
                     # Empty and uneven PCP ranks must keep the same padded
                     # rows for KV gathers and O-projection collectives.
                     num_tokens = min(num_tokens, attn_metadata.num_input_tokens)
@@ -2217,14 +2223,14 @@ class AscendSFAImpl(MLAAttentionImpl):
                 # update the paged SFA and LI caches.
                 self.layerwise_kv_cache_hook.wait_for_layer(layer_name)
 
-            gather_pcp_kv = self.pcp_enabled and needs_pcp_kv_gather(attn_metadata, self.is_pcp_decode_sharded)
+            gather_pcp_kv = needs_pcp_kv_gather(attn_metadata, self.is_pcp_decode_sharded)
             fused_slots = slot_mapping_sfa
             if gather_pcp_kv:
                 fused_slots = attn_metadata.pcp_prolog_local_slots
                 assert fused_slots is not None and attn_metadata.pcp_prolog_global_slots is not None, (
                     "PCP fused preprocessing requires slots prepared by the metadata builder."
                 )
-            if self.pcp_enabled and not gather_pcp_kv:
+            elif attn_metadata.pcp_partitioned:
                 # Reuse the builder's local view to cache the int64 conversion across layers.
                 fused_slots = attn_metadata.slot_mapping
             hidden_states, ql_nope, q_pe, q_c = self._sfa_preprocess_prolog_v3(
@@ -2266,7 +2272,9 @@ class AscendSFAImpl(MLAAttentionImpl):
             kv_outputs: Callable[[], tuple] | tuple
             kv_args = (kv_no_split, cos, sin, kv_cache, slot_mapping_sfa, attn_metadata)
             # Preserve immediate non-PCP writes, including offload subclass commits.
-            kv_outputs = self.exec_kv(*kv_args, defer_wait=True) if self.pcp_enabled else self.exec_kv(*kv_args)
+            kv_outputs = (
+                self.exec_kv(*kv_args, defer_wait=True) if attn_metadata.pcp_partitioned else self.exec_kv(*kv_args)
+            )
             # Prioritize cache inputs before weights consumed after attention.
             if self.runtime_has_indexer and hasattr(type(self.indexer), "prepare_pcp_hidden"):
                 assert k_hidden_states is not None and indexer_attn_metadata is not None

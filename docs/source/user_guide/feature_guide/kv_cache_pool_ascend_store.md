@@ -43,7 +43,7 @@ KV Cache supports the following three external storage backends, choose the stor
     | Category | Constraints |
     | :--- | :--- |
     | Software Dependencies | • Requires `memfabric-hybrid >= 1.3.0` and `memcache-hybrid >= 1.3.0`.<br>• On A3, using `device_sdma` protocol requires LingQu Computing Network >= 1.5. |
-    | Deployment | Supports PD Disaggregation and PD-Mixed deployments. **On A3, both require [standalone mode](#Memcache-and-vLLM-Separated-Deployment).** |
+    | Deployment | Supports PD Disaggregation and PD-Mixed deployments. In the default embedded mode, vLLM workers initialize Memcache LocalServices and can contribute pool capacity. **On A3, both scenarios require [standalone mode](#Memcache-and-vLLM-Separated-Deployment).** |
 
 === "Yuanrong backend"
 
@@ -126,6 +126,10 @@ You can optionally use [kvpool_envcheck](https://github.com/vllm-project/vllm-as
 >
 > - [Mooncake Store Deployment Guide](https://github.com/kvcache-ai/Mooncake/blob/main/docs/source/deployment/mooncake-store-deployment-guide.md): in-depth reference on Mooncake Store deployment architecture and operations, useful when customizing the deployment topology or troubleshooting the Store layer
 > - [SSD Offload](https://github.com/kvcache-ai/Mooncake/blob/main/docs/source/deployment/ssd/ssd-offload.md): advanced configuration reference for SSD Offload capacity planning and eviction policies
+
+For multi-node deployments, we recommend a low-latency host network with a link speed **greater than 50 Gbit/s** for communication with Mooncake Master. Slower links can still work, but high latency during frequent cache lookups can delay scheduling.
+
+Set `master_server_address` to the IP address and port of the master on the high-speed network. If you set `MOONCAKE_MASTER`, it overrides `master_server_address`. Verify that each client reaches the master over the intended interface and compare lookup latency and inference throughput under the same workload.
 
 1. Configure `mooncake.json` and point `MOONCAKE_CONFIG_PATH` to its full path:
 
@@ -868,6 +872,12 @@ Use `mmc-local-standalone.conf` for the provider in Step 6. Restart the affected
 
 ##### mmc-meta.conf
 
+For multi-node deployments, we recommend a low-latency host network with a link speed **greater than 50 Gbit/s** on each node. This is a performance recommendation. Slower links can still work, but delays in frequent metadata lookups can reduce inference throughput.
+
+Run `ip -br addr` in the MetaService container to identify the IP address of the high-speed interface. Set `ock.mmc.meta_service_url` in `mmc-meta.conf` and every node's `mmc-local.conf` to the same TCP endpoint. Verify that all nodes can reach it over the intended network. The `ock.mmc.local_service.protocol` setting controls KV data transfers separately.
+
+On each host, run `ethtool <physical-interface>` (replace `<physical-interface>` with the interface name). For a VLAN, check the parent interface. For example, `Speed: 100000Mb/s` indicates a 100 Gbit/s link. Compare lookup latency and inference throughput under the same workload when changing interfaces.
+
 ```ini
 ock.mmc.meta_service_url = tcp://<meta_service_ip>:5000
 ock.mmc.meta_service.config_store_url = tcp://<meta_service_ip>:6000
@@ -912,7 +922,7 @@ ubsio.standalone.device_count = 8
 ubsio.standalone.force_new_disk = true
 ```
 
-In the default embedded mode, vLLM workers start LocalServices and can contribute pool capacity. For standalone mode, adapt this template as shown in [Step 6](#Memcache-and-vLLM-Separated-Deployment).
+For standalone mode, adapt this template as shown in [Step 6](#Memcache-and-vLLM-Separated-Deployment).
 
 <details markdown="1">
 <summary>mmc-local.conf Parameters</summary>
@@ -928,7 +938,7 @@ In the default embedded mode, vLLM workers start LocalServices and can contribut
 | `ock.mmc.local_service.max.dram.size` | size | Local `dram.size` in Memcache 1.3.0 and 1.3.1 | Set for unequal contributions | `dram.size` to 16TB in the configuration parser | Common upper bound per LocalService. |
 | `ock.mmc.local_service.max.hbm.size` | size | Local `hbm.size` | Set for unequal contributions | `hbm.size` to 1TB | Common upper bound per LocalService. |
 | `ock.mmc.local_service.storage.enabled` | bool | false | No | true / false | Enable SSD caching for this LocalService. |
-| `ubsio.disk.path` | str | No default | Required when SSD enabled | Absolute paths, multiple paths separated by `:` | SSD block device, partition, or loop device paths. Devices must be dedicated with no mount points or filesystem signatures. `/dev/sd*` not recommended. |
+| `ubsio.disk.path` | str | No default | Required when SSD enabled | Absolute paths, multiple paths separated by `:` | SSD block device, partition, or loop device paths. Devices must be dedicated with no mount points or filesystem signatures. `/dev/sd*` not recommended. In embedded mode, Prefill and Decode workers on the same host can share devices if they use the same cache pool and UBS IO slot table (e.g., in one container). |
 | `ubsio.mem.size_in_gb` | int | 50 | No | Integer [0, 3072]; SSD cache requires >= 5 | DRAM requested by UBS IO per LocalService, in GB. Data flows from HBM through pooled DRAM (L2) and the write cache (L2.5) to SSD (L3). The [total allocation](#step-7-enable-memcache-ssd-cache) must not exceed the node memory available after reserving memory for the operating system, vLLM, and the Memcache DRAM pool. |
 | `ubsio.standalone.device_count` | int | 1 | Set when SSD enabled | [1, 16] | Number of DRAM-enabled LocalServices sharing the devices on this host (e.g., `8` workers or `1` provider). |
 | `ubsio.standalone.force_new_disk` | bool | false | No | true / false | Set this to `true` for SSD caching because the current Memcache release does not support fault recovery. This reinitializes the SSD cache on each startup, invalidating existing cache data. |
@@ -1952,4 +1962,4 @@ RuntimeError: No device metadata submission is in flight
 
     For how this environment variable and the `CompilationConfig.use_breakable_cudagraph` field are resolved at startup, see the upstream [CompilationConfig.use_breakable_cudagraph](https://docs.vllm.ai/en/v0.34.0/api/vllm/config/compilation/#vllm.config.compilation.CompilationConfig.use_breakable_cudagraph) documentation.
 
-2. Verify after restart: the startup log shows `Breakable CUDAGraph on Ascend is opt-in; using VLLM_USE_BREAKABLE_CUDAGRAPH=1`, PIECEWISE graph capture reaches 100%, and the service becomes ready without the `RuntimeError` above.
+2. Verify after restart: PIECEWISE graph capture reaches 100%, and the service becomes ready without the `RuntimeError` above.

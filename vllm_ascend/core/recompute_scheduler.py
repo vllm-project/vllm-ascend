@@ -331,7 +331,7 @@ class RecomputeScheduler(Scheduler):
             external_load_encoder_input: list[int] = []
             duplicate_encoder_inputs: list[int] = []
             encoder_evictions: list[tuple[str, int]] = []
-            new_encoder_compute_budget = encoder_compute_budget
+            encoder_compute_cost = 0
             new_cache_hits: list[int] | None = None
             if request.has_encoder_inputs:
                 if vllm_version_is("0.35.0"):
@@ -366,6 +366,7 @@ class RecomputeScheduler(Scheduler):
                         publication_inputs=publication_inputs,
                         new_cache_hits=new_cache_hits,
                     )
+                    encoder_compute_cost = encoder_compute_budget - new_encoder_compute_budget
 
             if vllm_version_is("0.35.0"):
                 num_new_tokens = self._reserve_prefill_lookahead(request, request.num_computed_tokens, num_new_tokens)
@@ -530,7 +531,11 @@ class RecomputeScheduler(Scheduler):
                 scheduled_encoder_inputs[request_id] = encoder_inputs_to_schedule
                 if iteration_details is not None:
                     num_scheduled_encoder_inputs += len(encoder_inputs_to_schedule)
-                encoder_compute_budget = new_encoder_compute_budget
+                if vllm_version_is("0.35.0"):
+                    encoder_compute_budget = new_encoder_compute_budget
+                else:
+                    # Keep refunds from requests preempted during KV allocation.
+                    encoder_compute_budget -= encoder_compute_cost
             if encoder_inputs_to_schedule or external_load_encoder_input:
                 if vllm_version_is("0.35.0"):
                     self._allocate_encoder_inputs(
@@ -793,6 +798,7 @@ class RecomputeScheduler(Scheduler):
 
                     # Apply Mamba alignment before encoder caps.
                     if self.need_mamba_block_aligned_split:
+                        tokens_before_split = num_new_tokens
                         num_new_tokens = self._mamba_block_aligned_split(
                             request,
                             num_new_tokens,
@@ -801,15 +807,23 @@ class RecomputeScheduler(Scheduler):
                         )
                         if num_new_tokens == 0:
                             break
-                        if pad_spec_decode and num_new_tokens != 1 + self.num_spec_tokens:
-                            # Alignment clipped the placeholder rows. The split
-                            # aligns prefill chunks, but the padded tail rows are
-                            # speculative positions, not prefill tokens. A padded
-                            # request must keep all 1 + num_spec rows or the
-                            # sampler's row count stops matching its query rows,
-                            # so drop the padding instead of shortening it.
-                            num_new_tokens = 1
-                            pad_spec_decode = False
+                        if pad_spec_decode and num_new_tokens != padded_num_tokens:
+                            # Restore only draft slots clipped by Mamba, never an earlier chunk limit.
+                            only_mamba_clipped = num_new_tokens < tokens_before_split == padded_num_tokens
+                            if (
+                                only_mamba_clipped
+                                and num_computed_tokens > 0
+                                and request.num_tokens == request.num_prompt_tokens
+                                and not request.has_encoder_inputs
+                                and not (
+                                    self.mamba_shared_prefix_checkpoint
+                                    and request.shared_prefix_boundary == request.num_prompt_tokens
+                                )
+                            ):
+                                num_new_tokens = padded_num_tokens
+                            else:
+                                num_new_tokens = 1
+                                pad_spec_decode = False
 
                     # Schedule encoder inputs.
                     if request.has_encoder_inputs:
