@@ -33,14 +33,18 @@ variants:
     install:
       pip: false
       docker:
-        command: docker pull quay.io/ascend/vllm-ascend:hy4-flash-a5-openeuler
-        note: Use the dedicated Hy4 Flash image with matching prepared weights.
+        command: docker pull quay.io/ascend/vllm-ascend:nightly-main-a5
+        note: Use the nightly A5 image with matching prepared weights.
     hardware_overrides:
       ascend_950dt:
-        docker_image: quay.io/ascend/vllm-ascend:hy4-flash-a5-openeuler
+        docker_image: quay.io/ascend/vllm-ascend:nightly-main-a5
         docker_ipc: host
         docker_ub: true
         docker_serve_command: vllm serve
+        extra_env:
+          VLLM_USE_V2_MODEL_RUNNER: '1'
+          HCCL_BUFFSIZE: '1024'
+          PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
         extra_args:
           - --trust-remote-code
           - --quantization
@@ -57,8 +61,6 @@ variants:
           - fp8
           - --attention_config.indexer_kv_dtype
           - fp8
-          - --limit-mm-per-prompt
-          - '{"image":0,"video":0}'
           - --enable-hybrid-kv-cache-manager
           - --enable-prefix-caching
           - --engram-config
@@ -90,7 +92,6 @@ presets:
       - '8'
       - --async-scheduling
     env:
-      VLLM_USE_FASTOKENS: '1'
       PYTHONHASHSEED: '0'
     json_args:
       --compilation-config:
@@ -126,18 +127,11 @@ presets:
         tool_calling: true
         reasoning: true
         spec_decoding: true
-    json_args:
-      --kv-transfer-config:
-        MooncakeConnectorV2:
-          kv_connector_extra_config:
-            ascend_local_comm_res_path: /path/to/ub_endpoints
-            decode:
-              pp_size: null
-            extra_config:
-              hixl_engine:
-                options:
-                  GlobalResourceConfig:
-                    comm_resource_config.link_priority: PEER2PEER
+    env:
+      ASCEND_LOCAL_COMM_RES: '{"version":"1.3"}'
+      HCCL_SOCKET_IFNAME: $IFACE_NAME
+      GLOO_SOCKET_IFNAME: $IFACE_NAME
+      TP_SOCKET_IFNAME: $IFACE_NAME
     roles:
       prefill:
         nodes: 1
@@ -151,6 +145,7 @@ presets:
         args: [--host, $PREFILL_NODE_1, --port, '8100', --data-parallel-rpc-port, '29500', --enforce-eager]
         env:
           VLLM_HOST_IP: $PREFILL_NODE_1
+          HCCL_IF_IP: $PREFILL_NODE_1
         remove_args: [--speculative-config]
         json_args:
           --compilation-config:
@@ -180,7 +175,8 @@ presets:
         args: [--host, $DECODE_NODE_1, --port, '8200', --data-parallel-rpc-port, '29501', --cudagraph-metrics]
         env:
           VLLM_HOST_IP: $DECODE_NODE_1
-          VLLM_USE_FASTOKENS: '1'
+          HCCL_IF_IP: $DECODE_NODE_1
+          HCCL_OP_EXPANSION_MODE: AIV
           PYTHONHASHSEED: '0'
         json_args:
           --compilation-config:
@@ -201,8 +197,9 @@ presets:
               engine_id: hy4-p4d8-d
     runbook: >-
       Use the prepared local W4A4 and W4A8 checkpoint directories in the
-      respective serving commands. Replace the UB endpoint directory with
-      the local path on each host. Use the rank-by-rank launch in the Guide
+      respective serving commands. HIXL 9.1.0 or later discovers UB endpoints
+      automatically on both hosts. Set IFACE_NAME to the local service network
+      interface for each host. Use the rank-by-rank launch in the Guide
       for per-rank HCCL port isolation and the MindIE Motor Coordinator for
       request routing. Keep KV Offload set to Off for direct PD transfer.
 
@@ -216,9 +213,9 @@ hardware_notes:
       embedded Decode DFly weights. Set KV Offload to Off; live Mooncake V2
       transfer and host-resident Engram tables remain enabled.
       Replace the source model ID in each generated command with the
-      corresponding local checkpoint path and mount both weights and UB
-      resources in their worker containers. Use the Guide for the per-rank
-      launcher and Coordinator entry point.
+      corresponding local checkpoint path and mount the weights in their
+      worker containers. PD uses HIXL automatic endpoint discovery. Use the
+      Guide for the per-rank launcher and Coordinator entry point.
     link:
       label: Hy4 Flash Ascend deployment tutorial
       href: https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/HY4-Flash.html
@@ -231,8 +228,8 @@ guide_sections:
     with DP8 on NPUs 0–7 of the Decode host. Each process has one local rank.
     Both roles use TP1, PCP1, PP1, expert parallelism, external data-parallel
     load balancing, FP8 attention and indexer KV caches, KV Offload disabled,
-    and a text-only serving limit of 1,048,576
-    tokens including the generated output. Check cache capacity on both roles
+    and a context limit of 1,048,576
+    tokens including multimodal inputs and generated output. Check cache capacity on both roles
     with your checkpoints and runtime before sending requests at this limit.
 
     ### Prerequisites
@@ -241,10 +238,12 @@ guide_sections:
     their Engram tables and the Decode DFly weights. Set `HY4_PREFILL_MODEL_PATH`
     and `HY4_DECODE_MODEL_PATH` to their local directories on the respective
     hosts. On each host, set `HY4_PD_RUNTIME` to the prepared runtime prefix
-    that contains `bin/vllm`, and set `HY4_UB_ENDPOINTS_PATH` to its local UB
-    endpoint directory. Use the same unique `HY4_PD_ID` on both hosts. Set
-    `PREFILL_HOST_IP` and `DECODE_HOST_IP` to IPv4 addresses reachable from the
-    other host and the Coordinator. Verify host and NPU interconnects using the
+    that contains `bin/vllm`. Use HIXL 9.1.0 or later with automatic UB
+    endpoint discovery on both hosts. Use the same unique `HY4_PD_ID` on both
+    hosts. Set `PREFILL_HOST_IP` and `DECODE_HOST_IP` to IPv4 addresses reachable
+    from the other host and the Coordinator. Set `IFACE_NAME` on each serving
+    host to its local service interface, matching the corresponding host IP.
+    Verify host and NPU interconnects using the
     [Ascend tutorial](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/HY4-Flash.html).
 
     ### Launch the Prefill and Decode ranks
@@ -261,8 +260,8 @@ guide_sections:
     #!/usr/bin/env bash
     set -euo pipefail
     : "${HY4_PD_RUNTIME:?Set the prepared HY4 PD runtime prefix}"
-    : "${HY4_UB_ENDPOINTS_PATH:?Set the UB endpoint directory}"
     : "${HY4_PD_ID:?Set a deployment identifier shared by both roles}"
+    : "${IFACE_NAME:?Set the local service network interface}"
 
     if [[ $# -ne 10 ]]; then
         echo "Usage: $0 ROLE DEVICE HTTP_PORT DP RANK HOST_IP RPC_PORT TP PCP PP" >&2
@@ -271,7 +270,12 @@ guide_sections:
     role=$1
     shift
     rank=$4
-    export VLLM_HOST_IP=$5
+    export VLLM_HOST_IP=$5 HCCL_IF_IP=$5
+    export HCCL_SOCKET_IFNAME="$IFACE_NAME" GLOO_SOCKET_IFNAME="$IFACE_NAME" TP_SOCKET_IFNAME="$IFACE_NAME"
+    export VLLM_USE_V2_MODEL_RUNNER=1
+    export HCCL_BUFFSIZE=1024
+    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+    export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
     case "$role" in
         prefill)
             expected_dp=4
@@ -289,7 +293,8 @@ guide_sections:
             model=${HY4_DECODE_MODEL_PATH:?Set the W4A8 Decode checkpoint path}
             export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
             export HCCL_IF_BASE_PORT=$((47600 + rank * 100))
-            export VLLM_USE_FASTOKENS=1 PYTHONHASHSEED=0
+            export HCCL_OP_EXPANSION_MODE=AIV
+            export PYTHONHASHSEED=0
             kv_role=kv_consumer
             kv_port=30100
             compilation='{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY"}'
@@ -303,23 +308,19 @@ guide_sections:
         exit 2
     fi
 
-    kv_transfer=$(python3 - "$kv_role" "$kv_port" "$HY4_PD_ID-$role" "$HY4_UB_ENDPOINTS_PATH" <<'PY'
+    kv_transfer=$(python3 - "$kv_role" "$kv_port" "$HY4_PD_ID-$role" <<'PY'
     import json
     import sys
 
-    role, port, engine_id, endpoints = sys.argv[1:]
+    role, port, engine_id = sys.argv[1:]
     print(json.dumps({
         "kv_connector": "MooncakeConnectorV2",
         "kv_role": role,
         "kv_port": int(port),
         "engine_id": engine_id,
         "kv_connector_extra_config": {
-            "ascend_local_comm_res_path": endpoints,
-            "prefill": {"tp_size": 1, "dp_size": 4, "pp_size": 1},
-            "decode": {"tp_size": 1, "dp_size": 8},
-            "extra_config": {"hixl_engine": {"options": {"GlobalResourceConfig": {
-                "comm_resource_config.link_priority": "PEER2PEER",
-            }}}},
+            "prefill": {"dp_size": 4, "tp_size": 1, "pp_size": 1, "pcp_size": 1, "dcp_size": 1},
+            "decode": {"dp_size": 8, "tp_size": 1, "pp_size": 1, "pcp_size": 1, "dcp_size": 1},
         },
     }))
     PY
@@ -339,7 +340,7 @@ guide_sections:
       --api-server-count 1 --device-ids "$1" --enable-expert-parallel \
       --served-model-name hy4-flash --tool-call-parser hy_v4 \
       --reasoning-parser hy_v4 --enable-auto-tool-choice --trust-remote-code \
-      --quantization ascend --limit-mm-per-prompt '{"image":0,"video":0}' \
+      --dtype bfloat16 --quantization ascend \
       --enable-hybrid-kv-cache-manager --enable-prefix-caching \
       --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
       --kv-cache-dtype fp8 --attention_config.indexer_kv_dtype fp8 \

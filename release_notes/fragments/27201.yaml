@@ -1,0 +1,7 @@
+pr: 27201
+entries:
+  - category: documentation
+    text: >-
+      The Hy4 Flash Ascend 950DT PD recipe now uses automatic HIXL endpoint
+      discovery via ASCEND_LOCAL_COMM_RES={"version":"1.3"}, removing the
+      need to prepare per-NPU endpoint JSON files with HIXL 9.1.0 or later.
