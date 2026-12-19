@@ -1,0 +1,8 @@
+pr: 26072
+entries:
+  - category: feature
+    text: >-
+      DeepSeek V4-Flash can now transfer an INT8/BF16 DSA KV cache from prefill
+      to a decode worker that uses packed FP8. Select `MooncakePDHeterogeneousConnector`
+      and set `enable_heterogeneous_kv_transfer` to `true` in `kv_connector_extra_config`
+      on both services. Conversion is disabled by default.
