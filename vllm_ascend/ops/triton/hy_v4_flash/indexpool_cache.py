@@ -469,3 +469,71 @@ def seed_history(cache, pages, tables, lengths, flags, block_size, num_queries, 
         ratio,
         num_warps=1,
     )
+
+
+@triton.jit
+def _copy_pool_keys_batched(
+    cache,
+    tables,
+    keys,
+    pages,
+    scales,
+    first,
+    end,
+    BATCH: tl.constexpr,
+    GROUPS: tl.constexpr,
+    TILE: tl.constexpr,
+    TABLE_STRIDE: tl.constexpr,
+    ROW_WIDTH: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    RATIO: tl.constexpr,
+    WIDTH: tl.constexpr,
+):
+    writer = tl.program_id(0)
+    rows = tl.arange(0, TILE)
+    requests = rows // GROUPS
+    valid = requests < BATCH
+    first_group = tl.load(first + requests, valid, 0)
+    end_group = tl.load(end + requests, valid, 0)
+    group = first_group + rows % GROUPS
+    live = valid & (group < end_group)
+    groups_per_page = BLOCK_SIZE // RATIO
+    page = tl.load(tables + requests * TABLE_STRIDE + group // groups_per_page, live, 0)
+    destinations = tl.where(live, page.to(tl.int64) * groups_per_page + group % groups_per_page, -1)
+
+    # Different requests may reference the same physical group. The serial loop leaves
+    # the last live writer there, even if a later request in the tile is inactive.
+    target = tl.max(tl.where(rows == writer, destinations, -1), 0)
+    winner = tl.max(tl.where(destinations == target, rows, -1), 0)
+    write = (target >= 0) & (writer == winner)
+    lanes = tl.arange(0, WIDTH)
+    row = tl.arange(0, 1)
+    values = tl.load(keys + (writer + row[:, None]) * WIDTH + lanes[None, :])
+    lanes_per_slot = WIDTH // RATIO
+    slots = target * RATIO + lanes // lanes_per_slot
+    addresses = slots * ROW_WIDTH + ROW_WIDTH - lanes_per_slot + lanes % lanes_per_slot
+    tl.store(cache + row[:, None] + addresses[None, :], values, mask=write)
+    _store_c8_rows(values, pages, scales, target + row, lanes, (row == 0) & write, WIDTH)
+
+
+def copy_pool_keys_batched(cache, tables, keys, first, end, block_size, ratio, pages, scales):
+    cache = cache.view(torch.bfloat16)
+    batch, groups, width = keys.shape
+    _copy_pool_keys_batched[(batch * groups,)](
+        cache,
+        tables,
+        keys,
+        pages,
+        scales,
+        first,
+        end,
+        batch,
+        groups,
+        triton.next_power_of_2(batch * groups),
+        tables.stride(0),
+        cache.shape[-1],
+        block_size,
+        ratio,
+        width,
+        num_warps=1,
+    )

@@ -1551,6 +1551,14 @@ def _update_decode_pool_batched(layer, cache, tables, block_size, seq_lens, num_
     raw, key_pos = layer._read_index_rows(cache, tables, block_size, history, position_ndim)
     keys = layer.indexer.encode_keys(raw, key_pos, full_graph=True)
     keys = keys.reshape(tables.shape[0], groups_per_request, -1)
+    if getattr(layer, "decode_index_scales", None) is not None and layer.ops is triton_ops and keys.is_contiguous():
+        from vllm_ascend.ops.triton.hy_v4_flash.indexpool_cache import copy_pool_keys_batched
+
+        logger.info_once("HY4 batched pool writes active")
+        copy_pool_keys_batched(
+            cache, tables, keys, first, end, block_size, ratio, layer.decode_index_pages, layer.decode_index_scales
+        )
+        return
     # Requests can share physical pages. Keep the original order of page writes.
     for request in range(tables.shape[0]):
         _write_decode_pool(layer, cache, tables[request], keys[request], first[request], end[request], block_size)
