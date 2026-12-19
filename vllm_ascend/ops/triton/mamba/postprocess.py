@@ -70,7 +70,7 @@ def postprocess_mamba_fused_kernel(
     state_block_strides_ptr,  # bytes per block for each state
     state_elem_sizes_ptr,  # element size for each state
     state_inner_sizes_ptr,  # number of elements in inner dimensions
-    state_conv_widths_ptr,  # conv width for conv states (0 for temporal)
+    state_conv_widths_ptr,  # conv width (>0 conv, 0 temporal, <0 positional)
     state_group_indices_ptr,  # maps state_idx to group index in block table
     # DS conv row metadata. Zero keeps the single-region copy path.
     state_dim_row_count_ptr,  # int32: per-block dim row count for DS conv
@@ -186,9 +186,10 @@ def postprocess_mamba_fused_kernel(
     src_block_id = tl.load(block_table_base + src_block_idx).to(tl.int64)
     dest_block_id = tl.load(block_table_base + dest_block_idx).to(tl.int64)
 
-    # Compute source and destination addresses based on state type
-    # conv_width > 0 means this is a conv state (get_conv_copy_spec logic)
-    # conv_width == 0 means this is a temporal state (get_temporal_copy_spec logic)
+    # Compute source and destination addresses based on state type:
+    # - conv_width > 0: conv state (get_conv_copy_spec)
+    # - conv_width == 0: temporal state (get_temporal_copy_spec)
+    # - conv_width < 0: positional state (get_positional_copy_spec)
     is_conv_state = conv_width > 0
 
     if is_conv_state:
@@ -205,7 +206,8 @@ def postprocess_mamba_fused_kernel(
             num_elems_to_copy = (conv_width - accept_token_bias).to(tl.int64) * state_inner_size
             copy_size = num_elems_to_copy * state_elem_size
     else:
-        actual_src_block_idx = src_block_idx + accept_token_bias
+        src_bias = tl.where(conv_width < 0, 0, accept_token_bias)
+        actual_src_block_idx = src_block_idx + src_bias
         actual_src_block_id = tl.load(block_table_base + actual_src_block_idx).to(tl.int64)
         src_addr = state_base_addr + actual_src_block_id * state_block_stride
         dst_addr = state_base_addr + dest_block_id * state_block_stride
@@ -222,8 +224,9 @@ def postprocess_mamba_fused_kernel(
             else:
                 tl.store(num_accepted_tokens_out_ptr + req_idx, 1)
 
-    if src_block_idx == dest_block_idx and accept_token_bias == 0:
-        return
+    if src_block_idx == dest_block_idx:
+        if accept_token_bias == 0 or conv_width < 0:
+            return
 
     if SKIP_TEMPORAL_STATE_COPY:
         if conv_width == 0:
