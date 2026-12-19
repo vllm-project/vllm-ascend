@@ -670,6 +670,7 @@ def bootstrap_custom_op_env(*, include_vendor_lib: bool = False) -> None:
             _prepend_env_path("LD_LIBRARY_PATH", vendor_lib_path)
 
 
+@lru_cache(maxsize=1)
 def bootstrap_flashinfer_op_env() -> None:
     """Import flashinfer before CANN snapshots ``ASCEND_CUSTOM_OPP_PATH``.
 
@@ -677,9 +678,9 @@ def bootstrap_flashinfer_op_env() -> None:
     reads the variable once at the first NPU call -- the attention path's
     lazy import is too late. No-op when the wheel is absent.
     """
-    if find_spec("flashinfer") is None:
-        return
     try:
+        if find_spec("flashinfer") is None:
+            return
         import flashinfer  # noqa: F401
     except Exception:
         logger.warning(

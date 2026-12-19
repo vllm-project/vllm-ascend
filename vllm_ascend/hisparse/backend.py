@@ -35,6 +35,12 @@ def initialize_worker_dma(worker) -> None:
     worker._ascend_recycled_invalidator = RecycledGroupInvalidator.bind(worker)
 
 
+def packed_cache_row_capacity(cache: torch.Tensor) -> int:
+    """Return the physical row span of a packed cache, including inter-block gaps."""
+    block_stride = cache.stride(0) // cache.stride(1)
+    return (cache.size(0) - 1) * block_stride + cache.size(1)
+
+
 def _allocate_resolver_workspace(runtime: HiSparseRuntime):
     from vllm_ascend.hisparse.cache_ops import ResolverWorkspace
 
@@ -180,6 +186,18 @@ class AscendHiSparseBackend(HiSparseBackend):
             attention_lengths = prepared[1] if prepared is not None else _allocate_attention_lengths(runtime)
             assert attention_lengths is not None
             attention_lengths[1].fill_(attention_view.shape[0])
+        elif getattr(runtime, "_ascend_compact_attention_rows", False):
+            hot = runtime.hot
+            view = hot.attention_cache
+            attention_capacity = packed_cache_row_capacity(view)
+            # Core can expose the gaps between hot blocks as extra attention rows.
+            if (
+                hot.cache.data_ptr() != view.data_ptr()
+                or hot.cache.stride(1) != view.stride(1)
+                or hot.cache.stride(0) != hot.attention_block_stride * view.stride(1)
+                or packed_cache_row_capacity(hot.cache) > attention_capacity
+            ):
+                raise ValueError("HiSparse BF16 resolver and attention views have incompatible row mappings")
         ops = HiSparseNPUOps(
             mapping,
             workspace,
