@@ -457,8 +457,10 @@ class LayerBatchBuilder:
                 block_ids=shared.block_ids_arr.tolist(),
                 keys=shared.block_keys,
                 all_buffers=all_buffers,
-                all_sizes=[sizes.copy() for _ in shared.block_ids_arr],
-                all_offsets=[offsets.copy() for _ in shared.block_ids_arr],
+                # A layer has one read-only range layout. Only buffer addresses
+                # vary across blocks. Keep the row order aligned with the keys.
+                all_sizes=[sizes] * len(all_buffers),
+                all_offsets=[offsets] * len(all_buffers),
                 load_keys=shared.load_keys,
             )
 

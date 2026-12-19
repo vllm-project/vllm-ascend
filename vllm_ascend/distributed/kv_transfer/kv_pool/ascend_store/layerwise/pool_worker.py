@@ -644,7 +644,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             if result != 0:
                 logger.error("AscendStore lease cleanup returned %s; backend TTL will reclaim leases", result)
         if self.use_block_key_layerwise:
-            self._release_layerwise_requests_terminal(finished_req_ids | meta.preempted_req_ids)
+            self._release_layerwise_requests_terminal(finished_req_ids)
         scheduler_lease = meta.scheduler_gva_read_lease
         if scheduler_lease is not None:
             self._completed_scheduler_read_leases[scheduler_lease.event_id] = 1
@@ -686,6 +686,9 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         assert self.use_layerwise
         self.wait_for_previous_save()
         try:
+            # A preempted ID can resume in this step with a new block table.
+            if self.use_block_key_layerwise and metadata.preempted_req_ids:
+                self._release_layerwise_requests_terminal(metadata.preempted_req_ids)
             store_masks = [self._compute_reachable_store_masks(request) for request in metadata.requests]
         finally:
             # Every rank must reach the publication barrier even when local
@@ -1328,10 +1331,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         request_block_ranges = []
         for request in requests:
             if self.use_block_key_layerwise:
-                # Block-key sessions retain committed block ownership across
-                # chunked-prefill steps.  A later chunk can therefore have no
-                # new load_spec while still needing to restore the previously
-                # committed prefix into its newly allocated local blocks.
+                # Recovery can require reads even without a new scheduler load spec.
                 if (
                     self.layerwise_offload
                     and request.load_spec is not None
@@ -1601,6 +1601,9 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         self.layer_save_tasks = [[] for _ in range(self.num_layers)]
         self.layer_load_tasks = [[] for _ in range(self.num_layers)]
         if not requests:
+            # An empty step also breaks continuity for single-group prefix reads.
+            if self.use_block_key_layerwise and not self.block_key_hybrid and not self.layerwise_offload:
+                self._data_plane.prepare_sessions([])
             return
         # Mooncake uses the projected stage-local cache layout, including any
         # draft layers. The GVA plane retains its existing PP key count.
@@ -1821,6 +1824,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         # Only extend the window for the persistent full-attention pages.
         return (
             self.has_shared_kv
+            and self.block_key_hybrid
             and getattr(self._data_plane, "_retain_running_prefix", False)
             and not self.prefetch_layer_map
         )
