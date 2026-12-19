@@ -113,10 +113,14 @@ def _unified_apply_activation(
         hidden_states = torch.nn.functional.gelu(gate, approximate="tanh") * up
     else:
         if mlp_compute_input.swiglu_limit > 0:
-            gate, up = hidden_states.chunk(2, dim=-1)
-            gate.clamp_(max=mlp_compute_input.swiglu_limit)
-            up.clamp_(min=-mlp_compute_input.swiglu_limit, max=mlp_compute_input.swiglu_limit)
-        hidden_states = torch_npu.npu_swiglu(hidden_states)
+            hidden_states = DeviceOperator.clipped_swiglu(
+                hidden_states,
+                swiglu_limit=mlp_compute_input.swiglu_limit,
+                swiglu_alpha=1.0,
+                swiglu_beta=0.0,
+            )
+        else:
+            hidden_states = torch_npu.npu_swiglu(hidden_states)
 
     return hidden_states
 
