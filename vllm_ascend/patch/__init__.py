@@ -28,6 +28,19 @@
 
 # What's Patched and how it works:
 # --------------------------------
+# * platform/patch_engine_core.py (Scheduler & KV connector request validation):
+#   Target: vllm.v1.engine.core.EngineCore.preprocess_add_request.
+#   Why: EngineCoreProc only converts VLLMValidationError into HTTP 400 inside
+#        preprocess_add_request; specialized schedulers (such as
+#        GlobalKVPrefillScheduler) and KV connectors (such as Mooncake V2) must
+#        reject invalid requests before Scheduler.add_request without killing
+#        EngineCoreProc.
+#   How: Delegate to scheduler.validate_add_request and
+#        connector.validate_inbound_kv_transfer_request when exposed; all other
+#        engines pass straight through to upstream preprocess_add_request.
+#   Future plan: Remove once upstream exposes a request-validation hook on
+#                Scheduler and KVConnector.
+# --------------------------------
 # * vllm_ascend/hisparse/host_pool.py (HiSparse backend initialization):
 #   Target: vllm.v1.hisparse.runtime.allocate_pinned_host_pool.
 #   Why: AIV mapping alone does not enable DMA to pageable Host storage.

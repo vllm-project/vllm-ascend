@@ -79,6 +79,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `combine_quant_mode`                | int  | `0`     | Controls communication quantization for the MC2 combine operation. The default (`0`) lets the runtime select the mode. Set `2`, `3`, or `4` to override the `comm_quant_mode` argument to `torch_npu.npu_moe_distribute_combine_v2`. |
 | `expert_offload_config` | dict | `{}` | Single-device MoE expert offload and optional lossy DSpark expert-pool routing. See <a href="#expert_offload_config">expert_offload_config</a>. |
 | `npu_op_timeout_seconds`            | int  | `60`    | NPU operator execution timeout in seconds. Must be at least `1`. Derives `HCCL_EXEC_TIMEOUT=T` and `HCCL_EVENT_TIMEOUT=T+1`; only applies with `--enable-fault-tolerance`. See the [HCCL_EVENT_TIMEOUT reference](https://www.hiascend.com/document/detail/zh/Pytorch/latest/apiref/ENV/docs/zh/api/environment_variable/collective_communication/HCCL_EVENT_TIMEOUT.md). |
+| `layer_pruned_kv_prefill`           | bool \| dict | `False` | Enable layer-pruned global-KV prefill (`kv_producer`) or strict partial-KV consumption (`kv_consumer`) with `MooncakeConnectorV2` and `--swa-bounded-replay`. Accepts `true`/`false` or `{"enabled": true, "boundary_layer": <int>}`. See <a href="#layer_pruned_kv_prefill">layer_pruned_kv_prefill</a>. |
 
 The details of each configuration option are as follows:
 
@@ -569,3 +570,20 @@ convolution allocates its output separately.
 Small prefix match units can increase checkpoint traffic.
 
 Validate correctness, quality and performance on the deployment hardware before deploying in production.
+
+## Layer-Pruned Global-KV Prefill
+
+<span id="layer_pruned_kv_prefill"></span>Enable with `--additional-config '{"layer_pruned_kv_prefill": true}'` (default `false`), or explicitly set the inclusive pruning boundary layer with `--additional-config '{"layer_pruned_kv_prefill": {"enabled": true, "boundary_layer": <int>}}'`. When `boundary_layer` is omitted, the model adapter derives the inclusive boundary from its global KV source layers (for example, layer `20` on 40-layer DeepSeek-V4.1 checkpoints).
+
+This option supports a three-stage `P1 -> R -> D` disaggregated serving topology using direct `MooncakeConnectorV2` (pull mode) for hybrid global + bounded-replay sliding-window models whose adapter declares `layer_pruned_kv_handoff_capability` (currently DeepSeek-V4.1):
+
+- **Stage P1 (`kv_producer`, `layer_pruned_kv_prefill: true`)**: Physically prunes layers after the global-KV boundary (`L(cut+1)..L(N-1)`), final `RMSNorm`, decoder replay layers, and `lm_head` before weight loading, executes `L0..L(cut-1)` plus boundary `L(cut)` KV writes, and exposes prefix-cacheable global KV blocks without generating tokens. Incoming requests must be plain text generation requests without `prompt_logprobs`, multimodal inputs, or `prompt_embeds`, carrying `kv_transfer_params` with `do_remote_decode=true`, `cache_only=true`, and `do_remote_prefill`/`do_virtual` unset or `false`.
+- **Stage R (`kv_both`, `layer_pruned_kv_prefill: false`)**: Full-layer refiner node with `--swa-bounded-replay`. Pulls global KV prefix blocks from `P1`, replays local sliding-window and circular compressor states, and hands off full KV caches to `D` with partial-KV wire flags cleared.
+- **Stage D (`kv_consumer`, `layer_pruned_kv_prefill: false`)**: Standard full-KV decode consumer (or opt-in strict partial-KV consumer with `layer_pruned_kv_prefill: true` and `PCP=1`).
+
+### Requirements and constraints
+
+- A model adapter declaring `layer_pruned_kv_handoff_capability` with global KV sources ending before the final layer, positive `sliding_window`, and unpacked KV caches (DeepSeek-V4.1 derives its boundary automatically from `kv_source_layer_ids` / `index_source_layer_ids`).
+- Direct `MooncakeConnectorV2` (not `memfabric` transfer backend) with `--swa-bounded-replay` and hybrid KV cache manager enabled.
+- `--enforce-eager`, synchronous scheduling (`--no-async-scheduling`), `PP=1`, `DCP=1` (`PCP >= 1` supported on `P1`; `PCP=1` on strict `kv_consumer`), no microbatching, no fine-grained LM-head TP, and no speculative decoding on `P1`.
+- Hybrid models containing recurrent Mamba layers or zero bounded-replay windows cannot accept partial-KV handoffs.

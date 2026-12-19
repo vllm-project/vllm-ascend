@@ -32,7 +32,12 @@ from vllm.platforms import Platform, PlatformEnum
 # todo: please remove it when solve cuda hard code in vllm
 os.environ["VLLM_DISABLE_SHARED_EXPERTS_STREAM"] = "1"
 
-from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config, init_ascend_config
+from vllm_ascend.ascend_config import (
+    KVPPConfig,
+    get_ascend_config,
+    init_ascend_config,
+    is_draft_config_context,
+)
 from vllm_ascend.attention.context_parallel.generic_dcp import (
     get_producer_dcp_validator,
     is_pooled_pcp_producer,
@@ -79,6 +84,7 @@ if TYPE_CHECKING:
     from vllm.v1.attention.backends.mla.prefill.selector import MLAPrefillSelectorConfig
     from vllm.v1.kv_cache_interface import KVCacheGroup
     from vllm_ascend.ascend_config import AscendConfig
+    from vllm_ascend.core.kv_cache_interface import LayerPrunedKVHandoffCapability
 else:
     ModelConfig = None
     SpeculativeConfig = None
@@ -934,6 +940,7 @@ class NPUPlatform(Platform):
 
         # 8.Setup worker class and scheduler (ascend_config -> vllm_config).
         _setup_worker_and_scheduler(vllm_config, ascend_config)
+        _configure_layer_pruned_kv_handoff(vllm_config, ascend_config)
 
         # 9.Validate DCP KV interleave and sequence parallelism (vllm_config).
         _validate_initial_dcp_kv_interleave(vllm_config)
@@ -1927,6 +1934,155 @@ def _setup_worker_and_scheduler(
             )
 
     _downgrade_swa_bounded_replay(vllm_config, ascend_config)
+
+
+def _resolve_layer_pruned_kv_handoff_capability(
+    model_config: Any,
+) -> LayerPrunedKVHandoffCapability | None:
+    """Resolve a model adapter's layer-pruned KV handoff capability from the model registry."""
+    if model_config is None:
+        return None
+    architectures = getattr(model_config, "architectures", None)
+    if not architectures:
+        architecture = getattr(model_config, "architecture", None)
+        architectures = [architecture] if isinstance(architecture, str) and architecture else []
+    if not architectures:
+        return None
+
+    from vllm.model_executor.models import ModelRegistry
+
+    from vllm_ascend.core.kv_cache_interface import LayerPrunedKVHandoffCapability
+
+    registry = getattr(model_config, "registry", None) or ModelRegistry
+    if registry is ModelRegistry and not any(
+        getattr(entry, "module_name", "").startswith("vllm_ascend.") for entry in ModelRegistry.models.values()
+    ):
+        from vllm_ascend.models import register_model
+
+        register_model()
+
+    model_cls: Any = None
+    if hasattr(model_config, "model_impl") and hasattr(registry, "resolve_model_cls"):
+        try:
+            model_cls, _ = registry.resolve_model_cls(architectures, model_config)
+        except ValueError:
+            return None
+    else:
+        for arch in architectures:
+            if hasattr(registry, "_try_load_model_cls"):
+                model_cls = registry._try_load_model_cls(arch)
+            elif hasattr(registry, "resolve_model_cls"):
+                try:
+                    model_cls, _ = registry.resolve_model_cls([arch], model_config)
+                except ValueError:
+                    model_cls = None
+            if model_cls is not None:
+                break
+    if model_cls is None:
+        return None
+
+    capability = getattr(model_cls, "layer_pruned_kv_handoff_capability", None)
+    if callable(capability):
+        capability = capability()
+    return capability if isinstance(capability, LayerPrunedKVHandoffCapability) else None
+
+
+def _resolve_kv_role(kv_transfer: Any) -> str | None:
+    if kv_transfer is None:
+        return None
+    if kv_transfer.is_kv_producer and kv_transfer.is_kv_consumer:
+        return "kv_both"
+    if kv_transfer.is_kv_producer:
+        return "kv_producer"
+    if kv_transfer.is_kv_consumer:
+        return "kv_consumer"
+    return None
+
+
+def _configure_layer_pruned_kv_handoff(vllm_config: VllmConfig, ascend_config) -> None:
+    """Validate layer-pruned global-KV handoff against the resolved model capability and configure its scheduler."""
+    prefill_cfg = getattr(ascend_config, "layer_pruned_kv_prefill", None)
+    if getattr(prefill_cfg, "enabled", False) is not True or is_draft_config_context():
+        return
+
+    model_config = vllm_config.model_config
+    if model_config is None or getattr(vllm_config, "is_mm_encoder_only", False):
+        raise ValueError("layer_pruned_kv_prefill requires a text generation model supporting layer-pruned KV handoff.")
+
+    capability = _resolve_layer_pruned_kv_handoff_capability(model_config)
+    if capability is None:
+        architecture = getattr(model_config, "architecture", None)
+        raise ValueError(
+            f"layer_pruned_kv_prefill is not supported by model architecture {architecture!r}: "
+            "adapter does not declare a layer-pruned KV handoff capability."
+        )
+
+    kv_transfer = vllm_config.kv_transfer_config
+    extra_cfg = getattr(kv_transfer, "kv_connector_extra_config", None) or {}
+    kv_role = _resolve_kv_role(kv_transfer)
+    if (
+        kv_transfer is None
+        or kv_transfer.kv_connector not in capability.supported_connectors
+        or extra_cfg.get("transfer_backend") in capability.disallowed_transfer_backends
+        or kv_role not in capability.allowed_roles
+    ):
+        disallowed = ", ".join(capability.disallowed_transfer_backends)
+        suffix = f" (not kv_both or {disallowed})" if disallowed else ""
+        raise ValueError(
+            "layer_pruned_kv_prefill requires direct "
+            f"{'/'.join(capability.supported_connectors)} with a dedicated role in "
+            f"{capability.allowed_roles}{suffix}."
+        )
+
+    cache_config = vllm_config.cache_config
+    if capability.require_swa_bounded_replay and (
+        cache_config is None or not getattr(cache_config, "swa_bounded_replay", False)
+    ):
+        raise ValueError("layer_pruned_kv_prefill requires --swa-bounded-replay to be enabled.")
+
+    scheduler_config = vllm_config.scheduler_config
+    if scheduler_config.disable_hybrid_kv_cache_manager:
+        raise ValueError("layer_pruned_kv_prefill requires the hybrid KV cache manager.")
+
+    if capability.validate_config is not None:
+        capability.validate_config(vllm_config)
+
+    parallel_config = vllm_config.parallel_config
+    if (
+        (not capability.supports_pipeline_parallel and parallel_config.pipeline_parallel_size != 1)
+        or getattr(parallel_config, "enable_dbo", False)
+        or getattr(parallel_config, "ubatch_size", 0) != 0
+    ):
+        raise ValueError("layer_pruned_kv_prefill requires PP=1 and no microbatching/DBO.")
+
+    if kv_role != "kv_producer":
+        if not capability.supports_consumer_pcp and parallel_config.prefill_context_parallel_size != 1:
+            raise ValueError("layer_pruned_kv_prefill kv_consumer requires PCP=1.")
+        return
+
+    if capability.supports_producer_pcp:
+        if parallel_config.prefill_context_parallel_size < 1:
+            raise ValueError("layer_pruned_kv_prefill kv_producer requires prefill_context_parallel_size>=1.")
+    elif parallel_config.prefill_context_parallel_size != 1:
+        raise ValueError("layer_pruned_kv_prefill kv_producer requires PCP=1.")
+
+    if not capability.supports_producer_dcp and parallel_config.decode_context_parallel_size != 1:
+        raise ValueError("layer_pruned_kv_prefill kv_producer requires decode_context_parallel_size=1.")
+    if not model_config.enforce_eager:
+        raise ValueError("layer_pruned_kv_prefill kv_producer requires --enforce-eager.")
+    if scheduler_config.async_scheduling:
+        raise ValueError("layer_pruned_kv_prefill kv_producer requires --no-async-scheduling.")
+    if vllm_config.speculative_config is not None:
+        raise ValueError("layer_pruned_kv_prefill kv_producer does not support speculative decoding.")
+    if ascend_config.finegrained_tp_config.lmhead_tensor_parallel_size != 1:
+        raise ValueError("layer_pruned_kv_prefill kv_producer does not support fine-grained LM-head TP.")
+
+    global_kv_sched_cls = capability.producer_scheduler_cls
+    current_cls = scheduler_config.scheduler_cls
+    allowed_defaults = (None, "auto", global_kv_sched_cls, "vllm.v1.core.sched.scheduler.Scheduler")
+    if isinstance(current_cls, str) and current_cls not in allowed_defaults:
+        raise ValueError(f"layer_pruned_kv_prefill kv_producer cannot override custom scheduler_cls={current_cls!r}.")
+    scheduler_config.scheduler_cls = global_kv_sched_cls
 
 
 def _swa_bounded_replay_unsupported_mode(ascend_config) -> str | None:

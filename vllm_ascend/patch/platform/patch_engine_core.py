@@ -15,7 +15,7 @@
 # limitations under the License.
 
 import vllm.v1.engine.core as _engine_core_mod
-from vllm.v1.engine.core import EngineCoreProc
+from vllm.v1.engine.core import EngineCore, EngineCoreProc
 
 from vllm_ascend.ascend_config import init_ascend_config
 from vllm_ascend.patch.platform.patch_balance_schedule import BalanceDPEngineCoreProc, _balance_scheduling_enabled
@@ -25,6 +25,24 @@ from vllm_ascend.patch.platform.patch_dyntra_lb_core import _print_rank_0 as dyn
 _PATCHED = False
 
 _OriginalRunEngineCore = EngineCoreProc.run_engine_core
+_OriginalPreprocessAddRequest = EngineCore.preprocess_add_request
+
+
+# Future plan / Exit guard: remove this wrapper once upstream
+# EngineCore.preprocess_add_request invokes scheduler/connector request
+# validation hooks natively on both pinned vLLM baselines.
+def _preprocess_add_request_patch(self, request, *args, **kwargs):
+    scheduler = getattr(self, "scheduler", None)
+    if scheduler is not None:
+        validate_request = getattr(scheduler, "validate_add_request", None)
+        if callable(validate_request):
+            validate_request(request)
+        get_kv_connector = getattr(scheduler, "get_kv_connector", None)
+        connector = get_kv_connector() if callable(get_kv_connector) else None
+        validate_inbound = getattr(connector, "validate_inbound_kv_transfer_request", None)
+        if callable(validate_inbound):
+            validate_inbound(request)
+    return _OriginalPreprocessAddRequest(self, request, *args, **kwargs)
 
 
 def _patch_dp_engine_core_proc(vllm_config, dp_rank: int):
@@ -59,11 +77,12 @@ def _apply_patch() -> None:
         return
     _PATCHED = True
 
-    # Patch EngineCoreProc.run_engine_core
+    # Patch EngineCoreProc.run_engine_core and EngineCore.preprocess_add_request
     # And in _run_engine_core_patch_func:
     # 1. Patch EngineCore.__init__ by _apply_profiling_patches
     # 2. Patch class DPEngineCoreProc by _patch_dp_engine_core_proc
     EngineCoreProc.run_engine_core = staticmethod(_run_engine_core_patch_func)
+    EngineCore.preprocess_add_request = _preprocess_add_request_patch
 
 
 _apply_patch()
