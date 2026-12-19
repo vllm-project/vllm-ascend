@@ -162,6 +162,7 @@ def resolve_tilelang_ops(contract: GDNRecoverSSMContract, *, device_index: int =
         softplus_beta: float = 1.0,
         softplus_threshold: float = 20.0,
         use_qk_l2norm_in_kernel: bool = True,
+        zero_output_padding: bool = False,
     ) -> None:
         hk = contract.local_num_k_heads
         hv = contract.local_num_v_heads
@@ -198,6 +199,7 @@ def resolve_tilelang_ops(contract: GDNRecoverSSMContract, *, device_index: int =
             )
         )
         if supports_chunked_verify(window, state_dt, hv // hk, checkpoint_stride, checkpoint_offset):
+            padding_modes = (False, True) if zero_output_padding else (False,)
             chunked_kernel.register_warmup(
                 [
                     ChunkedVerifyKey(
@@ -225,8 +227,10 @@ def resolve_tilelang_ops(contract: GDNRecoverSSMContract, *, device_index: int =
                         scale_val,
                         float(softplus_beta),
                         float(softplus_threshold),
+                        initialize_padding,
                     )
                     for qs, ks, vs in qkv_layouts
+                    for initialize_padding in padding_modes
                 ]
             )
 

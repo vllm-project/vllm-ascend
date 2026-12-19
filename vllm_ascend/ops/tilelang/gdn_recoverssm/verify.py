@@ -71,6 +71,7 @@ class ChunkedVerifyKey:
     scale: float
     sp_beta: float
     threshold: float
+    zero_output_padding: bool = False
 
 
 def _make_chunked_verify_jit() -> Any:
@@ -87,6 +88,7 @@ def _make_chunked_verify_jit() -> Any:
         L = key.window
         blocks = key.cube_block_cap
         normalize = key.normalize
+        zero_output_padding = key.zero_output_padding
         scale = key.scale
         sp_beta = key.sp_beta
         threshold = key.threshold
@@ -148,6 +150,16 @@ def _make_chunked_verify_jit() -> Any:
                 valid_span = active_task and start >= 0 and start <= stop and stop <= nt and stop - start <= L
                 begin = T.if_then_else(valid_span, start, T.int64(0))
                 end = T.if_then_else(valid_span, stop, T.int64(0))
+                if zero_output_padding:
+                    # Read the global padding bounds once per mixed task,
+                    # outside the per-value-row SIMT region.
+                    first_token = T.cast(Off[0], "int64")
+                    last_token = T.cast(Off[rows * off_strides[0]], "int64")
+                    padding_begin = row * L
+                    padding_end = T.min(padding_begin + L, nt)
+                    has_padding = active_task and padding_begin < padding_end and (
+                        padding_begin < first_token or padding_end > last_token
+                    )
                 if active_task and begin == row * L and row * L + L <= nt:
                     for copy in T.unroll(_SUBCORES):
                         T.copy(
@@ -250,6 +262,19 @@ def _make_chunked_verify_jit() -> Any:
                         h = head * ratio + tid // _VALUE_ROWS_PER_SID
                         v = sid * _VALUE_ROWS_PER_SID + tid % _VALUE_ROWS_PER_SID
                         page = T.if_then_else(active_task, T.cast(PageIds[row * ids_strides[0]], "int64"), T.int64(0))
+                        if zero_output_padding:
+                            # Trusted cumulative offsets partition the live tokens.
+                            # Partition the output padding independently by window,
+                            # including for empty graph-padded rows.
+                            if has_padding:
+                                for pos in T.unroll(L):
+                                    padding_token = padding_begin + pos
+                                    if padding_token < padding_end and (
+                                        padding_token < first_token or padding_token >= last_token
+                                    ):
+                                        Out[
+                                            padding_token * out_strides[0] + h * out_strides[1] + v * out_strides[2]
+                                        ] = T.cast(0.0, "bfloat16")
                         update_weights = T.alloc_local((L,), "float32")
                         for z0 in T.unroll(L):
                             update_weights[z0] = 0.0
@@ -372,6 +397,7 @@ def prepare(
     softplus_threshold: float = 20.0,
     use_qk_l2norm_in_kernel: bool = True,
     out: torch.Tensor | None = None,
+    zero_output_padding: bool = False,
 ) -> tuple[torch.Tensor, tuple[Any, ...], tuple[torch.Tensor, ...]]:
     if q.ndim != 4 or q.shape[0] != 1 or q.shape[-1] != HEAD_DIM or k.shape != q.shape:
         raise ValueError("Q/K must have shape [1,T,HK,128]")
@@ -432,8 +458,9 @@ def prepare(
         raise ValueError("invalid softplus or scale")
     if out is None:
         # Captured allocations can include inactive token rows. The kernel
-        # writes active spans only, so define padding in newly allocated output.
-        out = torch.zeros_like(v, memory_format=torch.contiguous_format)
+        # can define padding itself when the framework owns cumulative offsets.
+        allocate = torch.empty_like if zero_output_padding else torch.zeros_like
+        out = allocate(v, memory_format=torch.contiguous_format)
     if out.shape != v.shape or out.dtype != v.dtype:
         raise ValueError("invalid output buffer")
     args = (
@@ -535,11 +562,22 @@ def verify(
     *,
     cube_block_cap: int = DEFAULT_CUBE_BLOCKS,
     chunked_kernel: ChunkedVerifyJitKernel | None = None,
+    zero_output_padding: bool = False,
     **kwargs: Any,
 ) -> torch.Tensor:
     if cube_block_cap < 1:
         raise ValueError("invalid cube_block_cap")
-    out, config, inputs = prepare(A_log, a, b, dt_bias, q, k, v, **kwargs)
+    # Opt in only for trusted, monotonically nondecreasing cumulative offsets.
+    # On A5, the separate vector fill is faster for long mixed-kernel grids:
+    # retain it beyond four Cube waves for W=2 and one wave for W=3/4.
+    # An explicitly provided output retains its original padding contents.
+    initialize_padding = False
+    if zero_output_padding and kwargs.get("out") is None:
+        padding_wave_limit = 4 if kwargs["spec_query_len"] == 2 else 1
+        initialize_padding = kwargs["state_indices"].numel() * q.shape[2] <= padding_wave_limit * cube_block_cap
+    out, config, inputs = prepare(
+        A_log, a, b, dt_bias, q, k, v, zero_output_padding=initialize_padding, **kwargs
+    )
     if out.device.type != "npu":
         raise ValueError("TileLang Verify requires Ascend NPU tensors")
     if not out.numel():
@@ -576,6 +614,7 @@ def verify(
         scale,
         sp_beta,
         threshold,
+        initialize_padding,
     )
     # Keep Q and K strided for Cube. Flatten the page pool without copying padding.
     tensors = tuple(t if i in (4, 5) else flatten_strided(t) for i, t in enumerate(inputs))

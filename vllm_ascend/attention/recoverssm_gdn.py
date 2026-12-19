@@ -344,12 +344,58 @@ class GDNRecoverSSMCommitContext:
         )
 
 
-def prepare_gdn_recoverssm(vllm_config: Any, kv_cache_config: Any) -> None:
+def _register_gdn_group_warmup(vllm_config: Any, layers: list[Any], block_size: int, window: int) -> None:
+    caches = tuple(GDNRecoverSSMLayerCache.from_layer(layer) for layer in layers)
+    gdn_ops.register_gdn_warmup(
+        vllm_config,
+        block_size,
+        layers,
+        caches,
+        window,
+        _validate_layer_caches(caches, window),
+        _get_shared_conv_dim_stride(caches),
+    )
+
+
+def prepare_gdn_recoverssm(
+    vllm_config: Any,
+    kv_cache_config: Any,
+    *,
+    attn_groups: Sequence[Sequence[Any]] | None = None,
+) -> None:
     """Bind the final GDN cache views while the worker warmup registry is active."""
     if not gdn_ops.uses_tilelang_gdn_recovery(vllm_config):
         return
     forward_ctx = vllm_config.compilation_config.static_forward_context
     window = int(vllm_config.speculative_config.num_speculative_tokens) + 1
+    if attn_groups is not None:
+        from vllm_ascend.attention.gdn_recoverssm_metadata import AscendGDNRecoverSSMMetadataBuilder
+
+        # The runtime Commit Context is created per metadata builder, not per
+        # allocation group. The builder's layer count and block size are JIT keys.
+        expected = {name for name, layer in forward_ctx.items() if getattr(layer, "use_gdn_recoverssm", False)}
+        if not expected:
+            raise ValueError("GDN RecoverSSM warmup found no active target layers")
+        registered: set[str] = set()
+        for groups in attn_groups:
+            for group in groups:
+                if not group.metadata_builders:
+                    continue
+                builder = group.get_metadata_builder(0)
+                if not isinstance(builder, AscendGDNRecoverSSMMetadataBuilder):
+                    continue
+                if builder.num_spec + 1 != window:
+                    raise ValueError("GDN RecoverSSM metadata verification window differs from layer cache window")
+                names = set(builder.layer_names)
+                if not names or not names.issubset(expected) or registered.intersection(names):
+                    raise ValueError("GDN RecoverSSM metadata groups contain unexpected or duplicate layers")
+                layers = [forward_ctx[name] for name in builder.layer_names]
+                _register_gdn_group_warmup(vllm_config, layers, builder.kv_cache_spec.block_size, window)
+                registered.update(names)
+        if registered != expected:
+            raise ValueError(f"GDN RecoverSSM warmup is missing target layers: {sorted(expected - registered)}")
+        return
+
     for group in kv_cache_config.kv_cache_groups:
         layers = [
             forward_ctx[name]
@@ -358,13 +404,9 @@ def prepare_gdn_recoverssm(vllm_config: Any, kv_cache_config: Any) -> None:
         ]
         if not layers or not getattr(layers[0], "kv_cache", None):
             continue
-        caches = tuple(GDNRecoverSSMLayerCache.from_layer(layer) for layer in layers)
-        gdn_ops.register_gdn_warmup(
+        _register_gdn_group_warmup(
             vllm_config,
-            group.block_size if hasattr(group, "block_size") else group.kv_cache_spec.block_size,
             layers,
-            caches,
+            group.block_size if hasattr(group, "block_size") else group.kv_cache_spec.block_size,
             window,
-            _validate_layer_caches(caches, window),
-            _get_shared_conv_dim_stride(caches),
         )

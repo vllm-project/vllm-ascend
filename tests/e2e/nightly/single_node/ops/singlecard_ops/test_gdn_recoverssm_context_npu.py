@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Single-card tests for GDN RecoverSSM cache binding and commit orchestration."""
 
+from functools import lru_cache
+from types import SimpleNamespace as NS
 from unittest.mock import Mock
 
 import pytest
@@ -89,6 +91,305 @@ def test_context_does_not_launch_for_empty_batch_or_invalid_align(mocked_commit)
 def logical_conv(layer, channel_first):
     conv = layer.kv_cache[0]
     return conv if channel_first else conv.transpose(-2, -1)
+
+
+def qwen36_config(window, align=False):
+    return NS(
+        model_config=NS(
+            architecture="Qwen3_5MoeForConditionalGeneration",
+            dtype=torch.bfloat16,
+            hf_text_config=NS(
+                model_type="qwen3_5_moe_text",
+                linear_num_key_heads=16,
+                linear_num_value_heads=32,
+                linear_key_head_dim=128,
+                linear_value_head_dim=128,
+            ),
+        ),
+        cache_config=NS(
+            use_replayssm=True,
+            mamba_cache_dtype="bfloat16",
+            mamba_ssm_cache_dtype="bfloat16",
+            enable_prefix_caching=align,
+        ),
+        parallel_config=NS(tensor_parallel_size=2),
+        speculative_config=NS(method="mtp", num_speculative_tokens=window - 1),
+        scheduler_config=NS(max_num_seqs=4),
+        compilation_config=NS(static_forward_context={}),
+    )
+
+
+@pytest.mark.parametrize("window", [2, 3, 4])
+@pytest.mark.skip_global_cleanup
+@torch.inference_mode()
+def test_qwen36_a5_conv_reuses_output_and_qkv_storage(npu, window):
+    from vllm_ascend.attention.gdn import _rearrange_decode_qkv
+    from vllm_ascend.device.device_config import is_950
+
+    if not is_950():
+        pytest.skip("requires Ascend 950")
+    causal_conv1d_update = pytest.importorskip("fla_npu.ops.ascendc").causal_conv1d_update
+    hk, hv, dim = 8, 16, 128
+    channels = (2 * hk + hv) * dim
+    layer, _ = packed_layer(npu, 4, hk, hv, dim, dim, window, torch.bfloat16, gdn_context.is_conv_state_dim_first())
+    conv = layer.kv_cache[0]
+    weight = torch.randn(4, channels, device=npu, dtype=torch.bfloat16)
+    for tokens in (1, 2 * window):
+        x = torch.randn(tokens, channels + 128, device=npu, dtype=torch.bfloat16)[:, :channels]
+        output = torch.empty_like(x, memory_format=torch.contiguous_format)
+        starts = torch.tensor([0, 1] if tokens == 1 else [0, window, 2 * window], device=npu, dtype=torch.int32)
+        ids = torch.arange(1, starts.numel(), device=npu, dtype=torch.int32)
+        result = causal_conv1d_update(
+            x,
+            conv,
+            weight,
+            bias=None,
+            activation="silu",
+            conv_state_indices=ids,
+            num_accepted_tokens=torch.ones_like(ids),
+            query_start_loc=starts,
+            max_query_len=window,
+            null_block_id=0,
+            out=output,
+        )
+        torch.npu.synchronize()
+        assert result.data_ptr() == output.data_ptr()
+        assert result.stride() == (channels, 1)
+        qkv = _rearrange_decode_qkv(result, hk * dim, hv * dim, dim, dim, allow_strided=True)
+        for tensor in qkv:
+            assert tensor.untyped_storage().data_ptr() == result.untyped_storage().data_ptr()
+            assert tensor.stride()[1:] == (channels, dim, 1)
+
+
+@pytest.mark.parametrize("window", [2, 3, 4])
+@pytest.mark.parametrize("align", [False, True])
+@pytest.mark.parametrize("graph_mode", [False, True])
+@pytest.mark.skip_global_cleanup
+@torch.inference_mode()
+def test_qwen36_a5_tilelang_verify_and_commit(npu, monkeypatch, record_property, window, align, graph_mode):
+    from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
+
+    from vllm_ascend.attention.gdn import _rearrange_decode_qkv
+    from vllm_ascend.attention.gdn_recoverssm_metadata import AscendGDNRecoverSSMMetadataBuilder
+    from vllm_ascend.device.device_config import is_950
+    from vllm_ascend.ops.tilelang import HAS_TILELANG
+    from vllm_ascend.ops.tilelang.gdn_recoverssm import commit as commit_module
+    from vllm_ascend.ops.tilelang.gdn_recoverssm import verify as verify_module
+    from vllm_ascend.ops.tilelang.gdn_recoverssm._jit import _GDNTileLangJitKernel
+    from vllm_ascend.ops.tilelang.gdn_recoverssm.commit import GenericCommitJitKernel
+
+    if not (HAS_TILELANG and is_950()):
+        pytest.skip("requires TileLang on Ascend 950")
+    pytest.importorskip("tilelang.ascend.language")
+
+    # Use fresh per-device wrappers so a previous test cannot mask a missed key.
+    monkeypatch.setattr(gdn_ops, "_tilelang_ops", lru_cache(gdn_ops._tilelang_ops.__wrapped__))
+    monkeypatch.setattr(
+        verify_module, "_default_chunked_kernel", lru_cache(verify_module._default_chunked_kernel.__wrapped__)
+    )
+    monkeypatch.setattr(
+        commit_module, "_default_commit_kernels", lru_cache(commit_module._default_commit_kernels.__wrapped__)
+    )
+    monkeypatch.setattr(gdn_ops, "_triton_verify", Mock(side_effect=AssertionError("Triton Verify fallback")))
+    monkeypatch.setattr(gdn_ops, "_triton_commit", Mock(side_effect=AssertionError("Triton Commit fallback")))
+    monkeypatch.setattr(GenericCommitJitKernel, "__call__", Mock(side_effect=AssertionError("Generic Commit fallback")))
+
+    hk, hv, channels = 8, 16, 4096
+    config = qwen36_config(window, align)
+    assert gdn_ops.uses_tilelang_gdn_recovery(config)
+    raw_page_bytes = channels * (window + 2) * 2 + hv * 128 * 128 * 2 + hv * window * 257 * 4
+    padding = (-raw_page_bytes) % 1024 or 1024
+    channel_first = gdn_context.is_conv_state_dim_first()
+    layer, backing = packed_layer(npu, 5, hk, hv, 128, 128, window, torch.bfloat16, channel_first, padding)
+    layer.num_k_heads, layer.tp_size, layer.vllm_config = 16, 2, config
+    layer.use_gdn_recoverssm = True
+    config.compilation_config.static_forward_context["gdn0"] = layer
+    # The capture's fixed token buffer is wider than the live requests.
+    inputs = model_inputs(npu, 3 * window, hk, hv, 128, 128)
+    # Qwen3.6 loads dt_bias in the model dtype and A_log in FP32.
+    inputs = (*inputs[:3], inputs[3].bfloat16(), *inputs[4:])
+    layer.A_log, layer.dt_bias = inputs[0], inputs[3]
+    block_size = 8
+    builder = object.__new__(AscendGDNRecoverSSMMetadataBuilder)
+    builder.layer_names = ["gdn0"]
+    builder.num_spec = window - 1
+    builder.kv_cache_spec = NS(block_size=block_size)
+    builder.vllm_config = config
+    builder._context = None
+    group = NS(metadata_builders=[builder], get_metadata_builder=lambda _: builder)
+
+    registry = JitWarmupRegistry(config)
+    with registry.activate():
+        gdn_context.prepare_gdn_recoverssm(config, NS(), attn_groups=[[group]])
+    assert len(registry) > 0
+    registry.warmup()
+    context = builder._get_context()
+    assert context.commit_layout is not None
+
+    # The ordinary graph manager runs an eager forward before capture. Reject
+    # cache misses even during that eager forward and the post-sampler Commit.
+    original_launch = _GDNTileLangJitKernel.launch
+
+    def require_warmed_kernel(self, jit_impl, args, kwargs=None):
+        call_kwargs = dict(kwargs or {})
+        call_kwargs.update(call_kwargs.pop("__tune_params", {}))
+        key, _ = jit_impl.func.parse_args(*args, **call_kwargs)
+        assert jit_impl._kernel_cache.get(key) is not None, f"runtime key not warmed: {key}"
+        return original_launch(self, jit_impl, args, kwargs)
+
+    monkeypatch.setattr(_GDNTileLangJitKernel, "launch", require_warmed_kernel)
+
+    _, checkpoint, replay = layer.kv_cache
+    conv = logical_conv(layer, channel_first)
+    output = torch.empty_like(inputs[-1], memory_format=torch.contiguous_format)
+    pages, offsets, accepted = [1, 2, 0], [0, window, window + 1, window + 1], [window - 1, 1]
+    ids = torch.tensor(pages, dtype=torch.int32, device=npu)
+    starts = torch.tensor(offsets, dtype=torch.int32, device=npu)
+    counts = torch.tensor(accepted, dtype=torch.int32, device=npu)
+    computed = torch.tensor([7, 1], dtype=torch.int32, device=npu) if align else None
+    table = torch.tensor([[1, 3], [2, 4]], dtype=torch.int32, device=npu) if align else None
+
+    expected, histories, records = cpu_reference(inputs, checkpoint, offsets, pages)
+    initial = checkpoint.clone()
+    expected_state, expected_conv = initial.clone(), conv.clone()
+    for row, count in enumerate(accepted):
+        writes = [(pages[row], count)]
+        if align and row == 0:
+            writes = [(1, 1), (3 if count > 1 else 1, count)]
+        for dst, length in writes:
+            expected_state[dst].copy_(histories[row][length])
+            expected_conv[dst, :, :HISTORY].copy_(conv[pages[row], :, length - 1 : length - 1 + HISTORY])
+
+    # An MTP-configured service also runs zero-draft, one-token decode. Its
+    # singleton token axes must use the same packed QKV compile key.
+    single_packed = torch.cat([tensor[0, :1].reshape(1, -1) for tensor in inputs[4:]], dim=-1)
+    single_qkv = _rearrange_decode_qkv(single_packed, hk * 128, hv * 128, 128, 128, allow_strided=True)
+    single_output = gdn_ops.gdn_recoverssm_verify(
+        layer.A_log,
+        inputs[1][:1],
+        inputs[2][0, :1],
+        layer.dt_bias,
+        *single_qkv,
+        checkpoint_state=checkpoint,
+        replay_cache=replay,
+        query_start_loc=torch.tensor([0, 1], dtype=torch.int32, device=npu),
+        state_indices=ids[:1],
+        spec_query_len=window,
+        use_tilelang=True,
+        zero_output_padding=True,
+    )
+    check_accuracy(single_output, expected[:, :1], record_property, "qwen36/single-token/verify")
+    torch.testing.assert_close(checkpoint, initial, atol=0, rtol=0)
+
+    def launch_verify(verify_inputs):
+        # Qwen3.6 has a separate gated-normalization output buffer. Verify
+        # therefore allocates its own output; copy it into a graph-stable test view.
+        verified = gdn_ops.gdn_recoverssm_verify(
+            *verify_inputs,
+            checkpoint_state=checkpoint,
+            replay_cache=replay,
+            query_start_loc=starts,
+            state_indices=ids,
+            spec_query_len=window,
+            use_tilelang=gdn_ops.uses_tilelang_gdn_recovery(config),
+            zero_output_padding=True,
+        )
+        output.copy_(verified)
+
+    # Exercise both registered QKV layouts without compiling a runtime key.
+    contiguous_inputs = (*inputs[:4], *(tensor.contiguous() for tensor in inputs[4:]))
+    for layout, verify_inputs in (("packed", inputs), ("dense", contiguous_inputs)):
+        launch_verify(verify_inputs)
+        if graph_mode:
+            torch.npu.synchronize()
+            graph = torch.npu.NPUGraph()
+            with torch.npu.graph(graph):
+                launch_verify(verify_inputs)
+            graph.replay()
+            torch.npu.synchronize()
+        check_accuracy(output, expected, record_property, f"qwen36/{layout}/verify")
+        check_records(replay, records, 128, record_property, f"qwen36/{layout}/replay")
+        torch.testing.assert_close(checkpoint, initial, atol=0, rtol=0)
+        assert torch.count_nonzero(output[:, offsets[-1] :]).item() == 0
+
+    # The actual runner commits after rejection sampling, outside the captured
+    # forward graph and over only real requests (no padded/null row).
+    before_commit = backing.clone()
+    for mapped in (False, True):
+        if mapped:
+            backing.copy_(before_commit)
+        mapping = torch.tensor([1, 0], dtype=torch.int32, device=npu) if mapped else None
+        context.commit(
+            counts.flip(0) if mapped else counts,
+            ids[:2],
+            starts[:3],
+            request_indices=mapping,
+            block_table=table.flip(0) if align and mapped else table,
+            num_computed_tokens=computed.flip(0) if align and mapped else computed,
+            mamba_block_size=block_size if align else None,
+        )
+        check_accuracy(checkpoint, expected_state, record_property, f"qwen36/commit/mapped={mapped}")
+        torch.testing.assert_close(conv, expected_conv, atol=0, rtol=0)
+        assert torch.all(backing[:, -padding:] == 165)
+
+
+@pytest.mark.parametrize("window", [2, 3, 4])
+@pytest.mark.skip_global_cleanup
+@torch.inference_mode()
+def test_qwen36_a5_repeated_bf16_commit(npu, record_property, window):
+    from vllm_ascend.device.device_config import is_950
+    from vllm_ascend.ops.tilelang import HAS_TILELANG
+
+    if not (HAS_TILELANG and is_950()):
+        pytest.skip("requires TileLang on Ascend 950")
+    pytest.importorskip("tilelang.ascend.language")
+    hk, hv, channels = 8, 16, 4096
+    channel_first = gdn_context.is_conv_state_dim_first()
+    config = qwen36_config(window)
+    layers = []
+    contexts = []
+    for dtype, tilelang in ((torch.bfloat16, True), (torch.bfloat16, False), (torch.float32, False)):
+        raw_bytes = channels * (window + 2) * 2 + hv * 128 * 128 * dtype.itemsize + hv * window * 257 * 4
+        layer, _ = packed_layer(npu, 3, hk, hv, 128, 128, window, dtype, channel_first, (-raw_bytes) % 1024)
+        layer.num_k_heads, layer.tp_size = 16, 2
+        layer.vllm_config = config if tilelang else None
+        if layers:
+            layer.kv_cache[1].copy_(layers[0].kv_cache[1])
+        layers.append(layer)
+        contexts.append(gdn_context.GDNRecoverSSMCommitContext.create([layer], spec_query_len=window, max_num_reqs=2))
+    assert contexts[0].commit_layout is not None
+    assert all(context.commit_layout is None for context in contexts[1:])
+    indices = torch.tensor([1, 2], dtype=torch.int32, device=npu)
+    offsets = torch.tensor([0, window, 2 * window], dtype=torch.int32, device=npu)
+    for step in range(16):
+        inputs = model_inputs(npu, 2 * window, hk, hv, 128, 128)
+        inputs = (*inputs[:3], inputs[3].bfloat16(), *inputs[4:])
+        accepted = torch.tensor([step % window + 1, (step + 1) % window + 1], dtype=torch.int32, device=npu)
+        outputs = []
+        for index, (layer, context) in enumerate(zip(layers, contexts)):
+            _, checkpoint, replay = layer.kv_cache
+            outputs.append(
+                gdn_ops.gdn_recoverssm_verify(
+                    *inputs,
+                    checkpoint_state=checkpoint,
+                    replay_cache=replay,
+                    query_start_loc=offsets,
+                    state_indices=indices,
+                    spec_query_len=window,
+                    use_tilelang=(index == 0),
+                    zero_output_padding=(index == 0),
+                )
+            )
+            context.commit(accepted, indices, offsets, commit_conv=False)
+        for name, actual, bf16, fp32 in (
+            ("verify", *outputs),
+            ("checkpoint", *(layer.kv_cache[1][1:] for layer in layers)),
+        ):
+            check_accuracy(actual, bf16, record_property, f"step{step}/{name}/same-bf16")
+            # Record the state-dtype change separately from kernel error.
+            for tag, observed in (("tilelang-bf16", actual), ("triton-bf16", bf16)):
+                error = (observed.float() - fp32.float()).abs()
+                record_property(f"step{step}/{name}/{tag}-vs-fp32-max", error.max().item())
 
 
 @pytest.mark.parametrize(

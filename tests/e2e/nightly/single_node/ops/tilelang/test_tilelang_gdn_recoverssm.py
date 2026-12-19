@@ -14,7 +14,10 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def test_verify_padded_requests():
+@pytest.mark.parametrize("window", [2, 3, 4])
+@pytest.mark.parametrize("prefix", [0, 1])
+@pytest.mark.parametrize("zero_output_padding", [False, True])
+def test_verify_padded_requests(window, prefix, zero_output_padding):
     pytest.importorskip("torch_npu")
     pytest.importorskip("tilelang.ascend.language")
     from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.gdn_recoverssm_test_utils import (
@@ -26,12 +29,13 @@ def test_verify_padded_requests():
 
     device = npu_device()
 
-    offsets = [0, 3, 3, 5]
+    # Includes a null-page row with a live span, plus prefix/trailing padding.
+    offsets = [prefix, prefix + window - 1, prefix + window, prefix + window + 1]
     pages = [2, 0, 1]
-    inputs = model_inputs(device, 12, 4, 12, 128, 128)
+    inputs = model_inputs(device, 3 * window, 4, 12, 128, 128)
     checkpoint = torch.randn((3, 12, 128, 128), device=device, dtype=torch.bfloat16) * 0.02
     original = checkpoint.clone()
-    replay = torch.full((3, 12, 4, 257), -7.0, device=device, dtype=torch.float32)
+    replay = torch.full((3, 12, window, 257), -7.0, device=device, dtype=torch.float32)
     expected_replay = replay.cpu().clone()
     output = torch.full_like(inputs[-1], 13.0, memory_format=torch.contiguous_format)
     expected, _, records = cpu_reference(inputs, checkpoint, offsets, pages)
@@ -44,11 +48,15 @@ def test_verify_padded_requests():
         replay_cache=replay,
         query_start_loc=torch.tensor(offsets, device=device, dtype=torch.int32),
         state_indices=torch.tensor(pages, device=device, dtype=torch.int32),
-        spec_query_len=4,
+        spec_query_len=window,
         out=output,
+        zero_output_padding=zero_output_padding,
     )
     active = offsets[-1]
-    torch.testing.assert_close(output[:, :active].cpu().float(), expected[:, :active].float(), atol=8e-3, rtol=8e-3)
+    torch.testing.assert_close(
+        output[:, prefix:active].cpu().float(), expected[:, prefix:active].float(), atol=8e-3, rtol=8e-3
+    )
+    assert (output[:, :prefix] == 13.0).all()
     assert (output[:, active:] == 13.0).all()
     default_output = verify(
         *inputs,
@@ -56,9 +64,11 @@ def test_verify_padded_requests():
         replay_cache=replay,
         query_start_loc=torch.tensor(offsets, device=device, dtype=torch.int32),
         state_indices=torch.tensor(pages, device=device, dtype=torch.int32),
-        spec_query_len=4,
+        spec_query_len=window,
+        zero_output_padding=zero_output_padding,
     )
-    torch.testing.assert_close(default_output[:, :active], output[:, :active], atol=0, rtol=0)
+    torch.testing.assert_close(default_output[:, prefix:active], output[:, prefix:active], atol=0, rtol=0)
+    assert torch.count_nonzero(default_output[:, :prefix]).item() == 0
     assert torch.count_nonzero(default_output[:, active:]).item() == 0
     assert torch.isfinite(default_output).all()
     torch.testing.assert_close(checkpoint, original, atol=0, rtol=0)

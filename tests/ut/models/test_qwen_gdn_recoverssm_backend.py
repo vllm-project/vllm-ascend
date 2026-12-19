@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """CPU tests for A5 RecoverSSM contracts and backend binding."""
 
+from contextlib import contextmanager
 from functools import lru_cache, partial
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
@@ -37,27 +38,41 @@ def _config(tp=8):
     )
 
 
+def _qwen35_config(tp=2, drafts=3):
+    config = _config(tp)
+    config.model_config.architecture = "Qwen3_5MoeForConditionalGeneration"
+    config.model_config.hf_text_config.model_type = "qwen3_5_moe_text"
+    config.model_config.hf_text_config.linear_num_value_heads = 32
+    config.speculative_config.method = "mtp"
+    config.speculative_config.num_speculative_tokens = drafts
+    return config
+
+
 @pytest.mark.parametrize(
     "device_type,has_tilelang",
     [(AscendDeviceType.A5, True), (AscendDeviceType.A5, False), (AscendDeviceType.A2, True)],
 )
-def test_verify_and_commit_share_cache_backend(monkeypatch, device_type, has_tilelang):
+@pytest.mark.parametrize("drafts,tp,qwen35", [(3, 8, False), (1, 2, True), (2, 2, True), (3, 2, True)])
+def test_verify_and_commit_share_cache_backend(monkeypatch, device_type, has_tilelang, drafts, tp, qwen35):
     from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 
     monkeypatch.setattr(provider, "get_current_hardware_profile", lambda: get_hardware_profile(device_type))
     monkeypatch.setattr(provider, "HAS_TILELANG", has_tilelang)
-    cfg = _config()
-    conv = torch.empty(4, 6, 1536, dtype=torch.bfloat16)
-    checkpoint = torch.empty(4, 8, 128, 128, dtype=torch.bfloat16)
-    replay = torch.empty(4, 8, 4, 257)
+    cfg = _qwen35_config(tp, drafts) if qwen35 else _config(tp)
+    hf = cfg.model_config.hf_text_config
+    hk, hv = hf.linear_num_key_heads // tp, hf.linear_num_value_heads // tp
+    window = drafts + 1
+    conv = torch.empty(4, window + 2, (2 * hk + hv) * 128, dtype=torch.bfloat16)
+    checkpoint = torch.empty(4, hv, 128, 128, dtype=torch.bfloat16)
+    replay = torch.empty(4, hv, window, 257)
     layer = NS(
         vllm_config=cfg,
         use_gdn_recoverssm=True,
-        num_k_heads=16,
-        tp_size=8,
+        num_k_heads=hf.linear_num_key_heads,
+        tp_size=tp,
         kv_cache=(conv.transpose(1, 2) if is_conv_state_dim_first() else conv, checkpoint, replay),
-        A_log=torch.zeros(8),
-        dt_bias=torch.zeros(8, dtype=torch.bfloat16),
+        A_log=torch.zeros(hv),
+        dt_bias=torch.zeros(hv, dtype=torch.bfloat16),
     )
     cfg.compilation_config = NS(static_forward_context={"gdn": layer, "ple": NS()})
     cfg.scheduler_config = NS(max_num_seqs=16)
@@ -74,11 +89,11 @@ def test_verify_and_commit_share_cache_backend(monkeypatch, device_type, has_til
         group.layer_names = ["gdn", "ple"]
         prepare_gdn_recoverssm(cfg, NS(kv_cache_groups=[group]))
 
-    packed = torch.empty(1, 4, 12, 128, dtype=torch.bfloat16)
-    q, k, v = packed.split((2, 2, 8), dim=2)
+    packed = torch.empty(1, window, 2 * hk + hv, 128, dtype=torch.bfloat16)
+    q, k, v = packed.split((hk, hk, hv), dim=2)
     out = torch.empty_like(v, memory_format=torch.contiguous_format)
-    gates = torch.empty(4, 8, dtype=torch.bfloat16)
-    indices, offsets, accepted = (torch.tensor(values, dtype=torch.int32) for values in ([1], [0, 4], [2]))
+    gates = torch.empty(window, hv, dtype=torch.bfloat16)
+    indices, offsets, accepted = (torch.tensor(values, dtype=torch.int32) for values in ([1], [0, window], [2]))
     selected = tilelang if device_type == AscendDeviceType.A5 and has_tilelang else triton
     tilelang.can_use_chunked_verify.return_value = True
     tilelang.verify.return_value = triton.verify.return_value = out
@@ -95,20 +110,21 @@ def test_verify_and_commit_share_cache_backend(monkeypatch, device_type, has_til
         replay_cache=replay.view_as(replay),
         query_start_loc=offsets,
         state_indices=indices,
-        spec_query_len=4,
+        spec_query_len=window,
         out=out,
     )
     assert verify(use_tilelang=provider.uses_tilelang_gdn_recovery(cfg)) is out
     assert selected.verify.call_args.args[4] is q
     assert selected.verify.call_args.kwargs["out"] is out
-    context = GDNRecoverSSMCommitContext.create([layer], spec_query_len=4, max_num_reqs=16)
+    context = GDNRecoverSSMCommitContext.create([layer], spec_query_len=window, max_num_reqs=16)
     mapping = torch.tensor([0], dtype=torch.int32)
     context.commit(accepted, indices, offsets, request_indices=mapping, commit_conv=False)
     if selected is tilelang:
         # With CPU tensors, leave both defaults to the operator contract.
         resolve.assert_called_once()
         options = resolve.call_args.args[0]
-        assert (options["local_num_k_heads"], options["local_num_v_heads"]) == (2, 8)
+        assert (options["local_num_k_heads"], options["local_num_v_heads"]) == (hk, hv)
+        assert options["spec_query_len"] == window
         assert options["state_dtype"] == "bfloat16"
         assert "max_cube_blocks" not in options and "max_vector_blocks" not in options
         calls = tilelang.register_warmup.call_args_list
@@ -132,6 +148,169 @@ def test_verify_and_commit_share_cache_backend(monkeypatch, device_type, has_til
         assert triton.plan.call_args.kwargs["request_indices"] is mapping
         triton.commit.assert_called_once()
         triton.compact.assert_not_called()
+
+
+@pytest.mark.parametrize("tp", [1, 2, 4, 8, 16])
+@pytest.mark.parametrize("drafts", [1, 2, 3])
+def test_qwen35_bf16_target_dispatch(monkeypatch, tp, drafts):
+    monkeypatch.setattr(provider, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5))
+    monkeypatch.setattr(provider, "HAS_TILELANG", True)
+    config = _qwen35_config(tp, drafts)
+    assert provider.uses_tilelang_gdn_recovery(config)
+
+
+@pytest.mark.parametrize(
+    "section,field,value",
+    [
+        ("cache_config", "use_replayssm", False),
+        ("cache_config", "mamba_ssm_cache_dtype", "float32"),
+        ("cache_config", "mamba_ssm_cache_dtype", "auto"),
+        ("speculative_config", "num_speculative_tokens", 0),
+        ("speculative_config", "num_speculative_tokens", 4),
+        ("speculative_config", "method", "eagle3"),
+        ("model_config", "architecture", "Qwen3_5MoeMTP"),
+        ("model_config", "dtype", torch.float16),
+        ("model_config.hf_text_config", "linear_key_head_dim", 64),
+        ("model_config.hf_text_config", "linear_num_value_heads", 128),
+        ("parallel_config", "tensor_parallel_size", 3),
+    ],
+)
+def test_qwen35_tilelang_selector_boundaries(monkeypatch, section, field, value):
+    monkeypatch.setattr(provider, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5))
+    monkeypatch.setattr(provider, "HAS_TILELANG", True)
+    config = _qwen35_config()
+    target = config
+    for name in section.split("."):
+        target = getattr(target, name)
+    setattr(target, field, value)
+    assert not provider.uses_tilelang_gdn_recovery(config)
+
+
+def test_qwen35_draft_model_identity_is_excluded(monkeypatch):
+    monkeypatch.setattr(provider, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5))
+    monkeypatch.setattr(provider, "HAS_TILELANG", True)
+    config = _qwen35_config()
+    config.speculative_config.draft_model_config = config.model_config
+    assert not provider.uses_tilelang_gdn_recovery(config)
+
+
+@pytest.mark.parametrize(
+    "qwen35,graph_mode,jit_warmup,lifecycle",
+    [
+        (False, True, False, True),
+        (True, True, True, True),
+        (True, False, False, True),
+        (True, True, False, True),
+        (True, True, True, False),
+    ],
+)
+def test_qwen35_runner_registers_after_binding_inside_warmup_registry(
+    monkeypatch, qwen35, graph_mode, jit_warmup, lifecycle
+):
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+    from vllm_ascend.attention import recoverssm_gdn
+    from vllm_ascend.worker.v2.model_runner import NPUModelRunner
+
+    events = []
+    monkeypatch.setattr(provider, "HAS_TILELANG", True)
+    monkeypatch.setattr(provider, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5))
+
+    @contextmanager
+    def registry_window():
+        events.append("activate")
+        try:
+            yield
+        finally:
+            events.append("deactivate")
+
+    cache_config, attn_groups = object(), [[object()]]
+
+    def initialize(runner, config, **kwargs):
+        events.append("bind")
+        runner.kv_cache_config = cache_config
+        runner.attn_groups = attn_groups
+        runner.model_state = NS(recoverssm=object() if lifecycle else None)
+        runner.cudagraph_manager = NS(cudagraph_mode=CUDAGraphMode.FULL if graph_mode else CUDAGraphMode.NONE)
+
+    monkeypatch.setattr(GPUModelRunner, "initialize_kv_cache", initialize)
+    register = Mock(side_effect=lambda *args, **kwargs: events.append("warmup"))
+    monkeypatch.setattr(recoverssm_gdn, "prepare_gdn_recoverssm", register)
+    runner = object.__new__(NPUModelRunner)
+    runner.vllm_config = _qwen35_config() if qwen35 else _config()
+    runner.vllm_config.kernel_config = NS(enable_jit_warmup=jit_warmup)
+    runner.jit_warmup_registry = NS(activate=registry_window)
+    if qwen35 and not lifecycle:
+        with pytest.raises(RuntimeError, match="requires the RecoverSSM model-state lifecycle"):
+            runner._initialize_kv_cache_upstream(cache_config, None)
+        assert events == ["activate", "bind", "deactivate"]
+        register.assert_not_called()
+        return
+    if qwen35 and graph_mode and not jit_warmup:
+        with pytest.raises(ValueError, match="ACL Graph requires JIT warmup"):
+            runner._initialize_kv_cache_upstream(cache_config, None)
+        assert events == ["activate", "bind", "deactivate"]
+        register.assert_not_called()
+        return
+    runner._initialize_kv_cache_upstream(cache_config, None)
+
+    if qwen35:
+        assert events == ["activate", "bind", "warmup", "deactivate"]
+        register.assert_called_once_with(runner.vllm_config, cache_config, attn_groups=attn_groups)
+    else:
+        assert events == ["activate", "bind", "deactivate"]
+        register.assert_not_called()
+
+
+def test_qwen35_warmup_requires_all_target_gdn_layers(monkeypatch):
+    from vllm_ascend.attention import recoverssm_gdn
+    from vllm_ascend.attention.gdn_recoverssm_metadata import AscendGDNRecoverSSMMetadataBuilder
+
+    config = _qwen35_config()
+    monkeypatch.setattr(provider, "uses_tilelang_gdn_recovery", lambda _: True)
+    register = Mock()
+    monkeypatch.setattr(recoverssm_gdn, "_register_gdn_group_warmup", register)
+    config.compilation_config = NS(
+        static_forward_context={name: NS(use_gdn_recoverssm=True) for name in ("gdn0", "gdn1")}
+    )
+    builder = object.__new__(AscendGDNRecoverSSMMetadataBuilder)
+    builder.layer_names = ["gdn0"]
+    builder.num_spec = 3
+    builder.kv_cache_spec = NS(block_size=1024)
+    group = NS(metadata_builders=[builder], get_metadata_builder=lambda _: builder)
+    with pytest.raises(ValueError, match="missing target layers.*gdn1"):
+        recoverssm_gdn.prepare_gdn_recoverssm(config, NS(), attn_groups=[[group]])
+    register.assert_called_once()
+
+
+@pytest.mark.parametrize("bad_layout", ["checkpoint", "replay"])
+def test_qwen35_bf16_warmup_rejects_a_silent_operator_fallback(monkeypatch, bad_layout):
+    from vllm_ascend.attention import recoverssm_gdn
+
+    config = _qwen35_config(drafts=1)
+    config.scheduler_config = NS(max_num_seqs=4)
+    monkeypatch.setattr(recoverssm_gdn, "is_conv_state_dim_first", lambda: True)
+    kernels = Mock()
+    monkeypatch.setattr(provider, "_resolve_ops", lambda *args: kernels)
+    checkpoint = torch.empty(2, 16, 128, 128, dtype=torch.bfloat16)
+    replay = torch.empty(2, 16, 2, 257, dtype=torch.float32)
+    if bad_layout == "checkpoint":
+        raw = torch.empty(2, 16 * 128 * 128 + 1, dtype=torch.bfloat16)
+        checkpoint = raw[:, :-1].view_as(checkpoint)
+        error = "Chunked Verify layout"
+    else:
+        replay = torch.empty(2, 16, 2, 514, dtype=torch.float32)[..., ::2]
+        error = "SIMD Commit requires contiguous"
+    layer = NS(
+        num_k_heads=16,
+        tp_size=2,
+        kv_cache=(torch.empty(2, 4096, 4, dtype=torch.bfloat16), checkpoint, replay),
+    )
+    cache = recoverssm_gdn.GDNRecoverSSMLayerCache.from_layer(layer)
+    with pytest.raises(ValueError, match=error):
+        provider.register_gdn_warmup(config, 1024, [layer], (cache,), 2, 3, cache.conv_dim_stride)
+    kernels.register_warmup.assert_not_called()
 
 
 def test_short_windows_use_tilelang_for_bf16(monkeypatch):
