@@ -913,7 +913,7 @@ The 1M examples use the same layout as [Section 5.1](#51-pd-deployment), with on
 
 === "A3 series"
 
-    A3 1M deployment uses the same layout as [Section 5.1](#51-pd-deployment), with one four-node Prefill instance and one four-node Decode instance. Prefill uses DP1 / PP4 / PCP16 / TP1 / DCP16 and Decode uses DP4 / DCP16 / TP16. The basic configuration already enables DCP16 on both roles. Both 1M templates set `--max-model-len 1048576` and `VLLM_KV_CACHE_LAYOUT=BLHNC`. Prefill omits `--num-gpu-blocks-override`, and Decode sets `--gpu-memory-utilization 0.90`.
+    A3 1M deployment uses the same layout as [Section 5.1](#51-pd-deployment), with one four-node Prefill instance and one four-node Decode instance. Prefill uses DP1 / PP4 / PCP16 / TP1 / DCP16 and Decode uses DP4 / DCP16 / TP16. The basic configuration already enables DCP16 on both roles. Both 1M templates set `--max-model-len 1048576` and `VLLM_KV_CACHE_LAYOUT=BLHNC`. Prefill omits `--num-gpu-blocks-override`. Decode sets `--gpu-memory-utilization 0.90` and disables prefix caching with `--no-enable-prefix-caching`.
 
     The 1M limit includes both input and output tokens. Reserve space for the generated response.
 
