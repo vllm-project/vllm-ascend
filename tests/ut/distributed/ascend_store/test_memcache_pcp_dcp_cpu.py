@@ -231,8 +231,6 @@ class TestMemcachePCPDCP(unittest.TestCase):
         available = set()
         scheduler = SimpleNamespace(
             layerwise_keys=builder,
-            dspark_prefix_keys=None,
-            dspark_draft_only_group_ids=set(),
             sharded_mamba_group_ids={1},
             num_mamba_speculative_blocks_by_group={},
             tp_size=1,

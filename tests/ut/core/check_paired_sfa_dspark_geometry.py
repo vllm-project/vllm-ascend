@@ -47,7 +47,6 @@ def main():
         scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
     )
     ascend_config = SimpleNamespace(
-        sparse_kv_offload_config=SimpleNamespace(enabled=False),
         is_sparse_li_c8_layer=lambda name: True,
         is_sparse_li_c4_layer=lambda name: False,
     )

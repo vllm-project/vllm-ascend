@@ -903,103 +903,7 @@ class TestNPUWorker(TestBase):
 
         mock_logger.warning.assert_called_once_with("Profiler was not started, nothing to stop.")
 
-    @patch("vllm_ascend.worker.worker.plan_sparse_kv_offload_memory")
-    @patch("vllm_ascend.worker.worker.get_ascend_config")
-    def test_sparse_kv_offload_memory_constraints_disabled(
-        self,
-        mock_get_ascend_config,
-        mock_plan_memory,
-    ):
-        from vllm_ascend.worker.worker import NPUWorker
-
-        mock_get_ascend_config.return_value.sparse_kv_offload_config.enabled = False
-        worker = NPUWorker.__new__(NPUWorker)
-
-        self.assertEqual(
-            worker._apply_kv_offload_decode_memory_constraints(1234.9),
-            1234,
-        )
-        mock_plan_memory.assert_not_called()
-
-    @patch("vllm_ascend.worker.worker.plan_sparse_kv_offload_memory")
-    @patch("vllm_ascend.worker.worker.get_ascend_config")
-    def test_sparse_kv_offload_memory_constraints_use_planner_budget(
-        self,
-        mock_get_ascend_config,
-        mock_plan_memory,
-    ):
-        from vllm_ascend.worker.worker import GiB_bytes, NPUWorker
-
-        sparse_config = SimpleNamespace(
-            enabled=True,
-            dram_size_per_dp_GB=4,
-            keep_device_kv_cache=True,
-        )
-        mock_get_ascend_config.return_value.sparse_kv_offload_config = sparse_config
-        mock_plan_memory.return_value = SimpleNamespace(
-            npu_limit_blocks=10,
-            dram_limit_blocks=20,
-            workload_limit_blocks=30,
-            final_num_blocks=10,
-            final_planner_bytes=4096,
-            planned_host_bytes=2048,
-            planned_device_bytes=4096,
-            host_alignment_reserve_bytes=1024,
-            limiting_factor="npu",
-        )
-        cached_spec = {"layer": MagicMock()}
-        worker = NPUWorker.__new__(NPUWorker)
-        worker.kv_cache_spec = cached_spec
-        worker.vllm_config = MagicMock()
-
-        result = worker._apply_kv_offload_decode_memory_constraints(8192)
-
-        self.assertEqual(result, 4096)
-        mock_plan_memory.assert_called_once_with(
-            kv_cache_spec=cached_spec,
-            vllm_config=worker.vllm_config,
-            available_device_memory_bytes=8192,
-            dram_limit_bytes=4 * GiB_bytes,
-            keep_device_kv_cache=True,
-        )
-
-    @patch("vllm_ascend.worker.worker.get_ascend_config")
-    def test_sparse_kv_offload_memory_constraints_fetch_kv_specs(
-        self,
-        mock_get_ascend_config,
-    ):
-        from vllm_ascend.worker.worker import NPUWorker
-
-        mock_get_ascend_config.return_value.sparse_kv_offload_config = SimpleNamespace(
-            enabled=True,
-            dram_size_per_dp_GB=1,
-            keep_device_kv_cache=False,
-        )
-        worker = NPUWorker.__new__(NPUWorker)
-        worker.vllm_config = MagicMock()
-        worker.get_kv_cache_spec = MagicMock(return_value={"layer": MagicMock()})
-
-        with patch("vllm_ascend.worker.worker.plan_sparse_kv_offload_memory") as mock_plan_memory:
-            mock_plan_memory.return_value = SimpleNamespace(
-                npu_limit_blocks=1,
-                dram_limit_blocks=1,
-                workload_limit_blocks=1,
-                final_num_blocks=1,
-                final_planner_bytes=1024,
-                planned_host_bytes=512,
-                planned_device_bytes=512,
-                host_alignment_reserve_bytes=0,
-                limiting_factor="npu",
-            )
-
-            self.assertEqual(
-                worker._apply_kv_offload_decode_memory_constraints(1024),
-                1024,
-            )
-
-        worker.get_kv_cache_spec.assert_called_once_with()
-
-    def test_explicit_kv_cache_memory_applies_sparse_offload_constraints(self):
+    def test_explicit_kv_cache_memory_profiles_with_active_config_and_scales_budget(self):
         from vllm.config import get_current_vllm_config
 
         from vllm_ascend.worker.worker import NPUWorker
@@ -1011,7 +915,6 @@ class TestNPUWorker(TestBase):
         worker.vllm_config = MagicMock(attention_config=AttentionConfig(), kv_transfer_config=None)
         worker.init_snapshot = SimpleNamespace(free_memory=16384)
         worker._scale_kv_cache_memory_for_multi_group = MagicMock(return_value=6144)
-        worker._apply_kv_offload_decode_memory_constraints = MagicMock(return_value=4096)
 
         # Capture the active vLLM config while profile_run() executes, so we can
         # verify the fast path runs it inside set_current_vllm_config().
@@ -1026,22 +929,21 @@ class TestNPUWorker(TestBase):
         with patch("vllm.envs.VLLM_RANDOMIZE_DP_DUMMY_INPUTS", True):
             result = worker.determine_available_memory()
 
-        self.assertEqual(result, 4096)
+        self.assertEqual(result, 6144)
         worker.model_runner.profile_run.assert_called_once_with(randomize_inputs=True)
         worker._scale_kv_cache_memory_for_multi_group.assert_called_once_with(8192)
-        worker._apply_kv_offload_decode_memory_constraints.assert_called_once_with(6144)
         self.assertEqual(profile_run_configs, [worker.vllm_config])
 
-    def test_explicit_kv_cache_memory_converts_kvpp_budget_after_offload(self):
+    def test_explicit_kv_cache_memory_converts_scaled_kvpp_budget(self):
         from vllm_ascend.worker.worker import NPUWorker
 
         worker = NPUWorker.__new__(NPUWorker)
+        worker.parallel_config = SimpleNamespace(data_parallel_size=1)
         worker.cache_config = SimpleNamespace(kv_cache_memory_bytes=8192)
         worker.vllm_config = MagicMock(attention_config=AttentionConfig(), kv_transfer_config=None)
         worker.init_snapshot = SimpleNamespace(free_memory=16384)
         worker.model_runner = MagicMock()
         worker._scale_kv_cache_memory_for_multi_group = MagicMock(return_value=6144)
-        worker._apply_kv_offload_decode_memory_constraints = MagicMock(return_value=4096)
         # The KVPP plan consumes physical bytes and returns a block count;
         # the worker advertises the corresponding logical cache bytes.
         plan = SimpleNamespace(
@@ -1054,12 +956,10 @@ class TestNPUWorker(TestBase):
         worker._kvpp_cache_allocation_plan = plan
 
         self.assertEqual(worker.determine_available_memory(), 8 * (64 + 32))
-        self.assertEqual(worker.available_kv_cache_memory_bytes, 4096)
+        self.assertEqual(worker.available_kv_cache_memory_bytes, 6144)
         worker._scale_kv_cache_memory_for_multi_group.assert_called_once_with(8192)
-        worker._apply_kv_offload_decode_memory_constraints.assert_called_once_with(6144)
-        plan.get_num_blocks.assert_called_once_with(4096)
+        plan.get_num_blocks.assert_called_once_with(6144)
 
-    @patch("vllm_ascend.worker.worker.get_ascend_config")
     @patch("vllm_ascend.worker.worker.memory_profiling")
     @patch("vllm_ascend.worker.worker.torch.npu.reset_peak_memory_stats")
     @patch("vllm_ascend.worker.worker.torch.npu.empty_cache")
@@ -1072,7 +972,6 @@ class TestNPUWorker(TestBase):
         mock_torch_empty_cache,
         mock_torch_reset_peak_memory_stats,
         mock_memory_profiling,
-        mock_get_ascend_config,
     ):
         """determine_available_memory profile path: non_kv_cache_memory subtracts
         from requested memory, and a negative profile result is returned as-is."""
@@ -1105,7 +1004,6 @@ class TestNPUWorker(TestBase):
                 mock_context.__enter__ = MagicMock(return_value=mock_profile_result)
                 mock_context.__exit__ = MagicMock(return_value=False)
                 mock_memory_profiling.return_value = mock_context
-                mock_get_ascend_config.return_value.sparse_kv_offload_config.enabled = False
                 mock_torch_memory_stats.return_value = {"allocated_bytes.all.peak": raw_peak}
 
                 with patch.object(NPUWorker, "__init__", lambda x, **kwargs: None):
@@ -1121,16 +1019,12 @@ class TestNPUWorker(TestBase):
                     worker.cache_config.gpu_memory_utilization = gpu_util
                     worker.cache_config.kv_cache_memory_bytes = None
                     worker.device = "npu:0"
-                    worker._apply_kv_offload_decode_memory_constraints = MagicMock(
-                        wraps=worker._apply_kv_offload_decode_memory_constraints
-                    )
 
                     result = worker.determine_available_memory()
 
                 worker.model_runner.profile_run.assert_called_once()
                 self.assertEqual(worker.peak_activation_memory, raw_peak if vllm_version_is("0.35.0") else tracked_peak)
                 self.assertEqual(result, expected)
-                worker._apply_kv_offload_decode_memory_constraints.assert_called_once_with(expected)
 
     def test_execute_model_first_rank(self):
         """Test execute_model method - first rank case"""
@@ -2041,11 +1935,6 @@ class TestKVPPWorkerBudget(TestBase):
             patch.object(worker_module, "get_tp_group", return_value=SimpleNamespace(rank_in_group=tp_rank)),
             patch.object(worker_module, "get_pcp_group", return_value=SimpleNamespace(rank_in_group=pcp_rank)),
             patch.object(worker_module, "get_pp_group", return_value=SimpleNamespace(is_last_rank=True)),
-            patch.object(
-                worker_module,
-                "get_ascend_config",
-                return_value=SimpleNamespace(sparse_kv_offload_config=SimpleNamespace(enabled=False)),
-            ),
         ):
             return worker, worker.get_kv_cache_spec()
 

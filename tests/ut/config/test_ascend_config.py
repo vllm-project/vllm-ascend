@@ -48,7 +48,6 @@ from vllm_ascend.ascend_config import (
     SchedulerConfig,
     SharedEngramConfig,
     ShortRequestFirstConfig,
-    SparseKVOffloadConfig,
     clear_ascend_config,
     draft_config_context,
     get_ascend_config,
@@ -328,7 +327,7 @@ class TestAscendConfig(TestBase):
         self.assertTrue(config.is_sparse_li_c8_layer("model.layers.2.self_attn.indexer.k_cache"))
 
     def test_vllm_independent_subconfigs_are_not_required(self):
-        config = AscendConfig(sparse_kv_offload_config=SimpleNamespace(enabled=False))
+        config = AscendConfig()
 
         self.assertEqual(config.kvpp_config.size, 1)
         self.assertFalse(config.xlite_graph_config.enabled)
@@ -337,14 +336,13 @@ class TestAscendConfig(TestBase):
         self.assertFalse(config.rl_config.enabled)
 
     def test_npu_op_timeout_seconds_requires_at_least_one(self):
-        sparse_kv_offload_config = SimpleNamespace(enabled=False)
         self.assertEqual(
-            AscendConfig(sparse_kv_offload_config=sparse_kv_offload_config).npu_op_timeout_seconds,
+            AscendConfig().npu_op_timeout_seconds,
             60,
         )
-        AscendConfig(sparse_kv_offload_config=sparse_kv_offload_config, npu_op_timeout_seconds=1)
+        AscendConfig(npu_op_timeout_seconds=1)
         with self.assertRaises(ValueError):
-            AscendConfig(sparse_kv_offload_config=sparse_kv_offload_config, npu_op_timeout_seconds=0)
+            AscendConfig(npu_op_timeout_seconds=0)
 
     def test_eplb_load_collection_phase_defaults_to_all(self):
         self.assertEqual(EplbConfig().load_collection_phase, "all")
@@ -1187,203 +1185,6 @@ class TestShortRequestFirstConfig(TestBase):
         self.assertEqual(cfg.long_max_wait_ms, 0.0)
 
 
-class TestSparseKVOffloadConfig(TestBase):
-    @patch("vllm_ascend.ascend_config.is_950", return_value=True)
-    def test_950_rejects_sparse_offload(self, mock_is_950):
-        for keep_device_kv_cache in (False, True):
-            for use_fused_overlap in (False, True):
-                with (
-                    self.subTest(keep_device_kv_cache=keep_device_kv_cache, use_fused_overlap=use_fused_overlap),
-                    self.assertRaisesRegex(ValueError, "not supported on 950PR&950DT Products"),
-                ):
-                    SparseKVOffloadConfig.from_additional_config(
-                        SimpleNamespace(speculative_config=None),
-                        {
-                            "enabled": True,
-                            "keep_device_kv_cache": keep_device_kv_cache,
-                            "use_fused_overlap": use_fused_overlap,
-                        },
-                    )
-        mock_is_950.assert_called()
-
-    @patch("vllm_ascend.ascend_config.is_950", return_value=True)
-    def test_a5_allows_sparse_offload_disabled(self, mock_is_950):
-        config = SparseKVOffloadConfig.from_additional_config(SimpleNamespace(speculative_config=None), {})
-        self.assertFalse(config.enabled)
-        mock_is_950.assert_not_called()
-
-    def test_preempt_offload_is_mutually_exclusive(self):
-        for multi_connector in (False, True):
-            transfer_config = KVTransferConfig(
-                kv_connector="MultiConnector" if multi_connector else "PreemptOffloadConnector",
-                kv_role="kv_consumer",
-                kv_connector_extra_config={
-                    "connectors": [
-                        {"kv_connector": "SfaRemoteD2HConnector", "kv_role": "kv_consumer"},
-                        {"kv_connector": "PreemptOffloadConnector", "kv_role": "kv_consumer"},
-                    ]
-                }
-                if multi_connector
-                else {},
-            )
-            vllm_config = SimpleNamespace(kv_transfer_config=transfer_config, speculative_config=None)
-            for keep_device_kv_cache in (False, True):
-                with (
-                    self.subTest(multi_connector=multi_connector, keep_device_kv_cache=keep_device_kv_cache),
-                    self.assertRaisesRegex(ValueError, "cannot be combined with PreemptOffloadConnector"),
-                ):
-                    SparseKVOffloadConfig.from_additional_config(
-                        vllm_config, {"enabled": True, "keep_device_kv_cache": keep_device_kv_cache}
-                    )
-            # Preempt offload alone remains supported.
-            self.assertFalse(SparseKVOffloadConfig.from_additional_config(vllm_config, {}).enabled)
-
-    def test_topk_buffer_default_is_unset(self):
-        self.assertEqual(SparseKVOffloadConfig().topk_buffer_size, -1)
-
-    def test_topk_buffer_auto_size_and_explicit_override(self):
-        for draft_tokens in (0, 1, 3, 8):
-            vllm_config = SimpleNamespace(
-                speculative_config=(SimpleNamespace(num_speculative_tokens=draft_tokens) if draft_tokens else None)
-            )
-            for user_config in ({}, {"topk_buffer_size": -1}, {"topk_buffer_size": "-1"}):
-                with self.subTest(draft_tokens=draft_tokens, user_config=user_config):
-                    config = SparseKVOffloadConfig.from_additional_config(vllm_config, user_config)
-                    self.assertEqual(config.topk_buffer_size, (1 + draft_tokens) * 2048)
-            config = SparseKVOffloadConfig.from_additional_config(vllm_config, {"topk_buffer_size": 4096})
-            self.assertEqual(config.topk_buffer_size, 4096)
-
-    def test_topk_buffer_rejects_other_nonpositive_sizes(self):
-        for size in (0, -2):
-            with self.subTest(size=size), self.assertRaises(ValueError):
-                SparseKVOffloadConfig(topk_buffer_size=size)
-
-    def test_default_operator_selection_requires_enabled_offload(self):
-        self.assertFalse(SparseKVOffloadConfig().use_fused_copy_sfa)
-        config = SparseKVOffloadConfig(enabled=True)
-        self.assertTrue(config.use_fused_copy_sfa)
-        self.assertFalse(config.use_fused_overlap)
-
-    def test_overlap_selects_alternative_operator(self):
-        config = SparseKVOffloadConfig(enabled=True, use_fused_overlap=True)
-        self.assertTrue(config.use_fused_overlap)
-        self.assertFalse(config.use_fused_copy_sfa)
-
-    def test_disabled_string_false_does_not_enter_enabled_path(self):
-        config = SparseKVOffloadConfig.from_additional_config(SimpleNamespace(), {"enabled": "false"})
-
-        self.assertFalse(config.enabled)
-
-    def test_enabled_fields_are_typed_before_consumption(self):
-        vllm_config = SimpleNamespace(
-            model_config=SimpleNamespace(hf_text_config=SimpleNamespace(index_topk=128)),
-            parallel_config=SimpleNamespace(
-                prefill_context_parallel_size=1,
-                decode_context_parallel_size=1,
-                pipeline_parallel_size=1,
-            ),
-            kv_transfer_config=KVTransferConfig(kv_connector="SfaRemoteD2HConnector", kv_role="kv_consumer"),
-        )
-
-        config = SparseKVOffloadConfig.from_additional_config(
-            vllm_config,
-            {
-                "enabled": "true",
-                "topk_buffer_size": "256",
-                "dram_size_per_dp_GB": "64",
-                "keep_device_kv_cache": "false",
-                "use_fused_overlap": "true",
-            },
-        )
-
-        self.assertTrue(config.enabled)
-        self.assertEqual(config.topk_buffer_size, 256)
-        self.assertEqual(config.dram_size_per_dp_GB, 64)
-        self.assertFalse(config.keep_device_kv_cache)
-        self.assertTrue(config.use_fused_overlap)
-
-    def test_v2_decode_offload_allows_p_side_pp(self):
-        vllm_config = SimpleNamespace(
-            model_config=SimpleNamespace(hf_text_config=SimpleNamespace(index_topk=128)),
-            parallel_config=SimpleNamespace(
-                prefill_context_parallel_size=1,
-                decode_context_parallel_size=1,
-                pipeline_parallel_size=1,
-            ),
-            kv_transfer_config=KVTransferConfig(kv_connector="SfaRemoteD2HConnector", kv_role="kv_consumer"),
-            speculative_config=None,
-        )
-
-        config = SparseKVOffloadConfig.from_additional_config(vllm_config, {"enabled": True})
-        self.assertTrue(config.enabled)
-        self.assertEqual(config.topk, 128)
-
-        # P-side PP does not enable offload; D-side PP remains unsupported.
-        vllm_config.parallel_config.pipeline_parallel_size = 2
-        with self.assertRaisesRegex(ValueError, "Sparse KV offload don't support pipeline parallel"):
-            SparseKVOffloadConfig.from_additional_config(vllm_config, {"enabled": True})
-
-    def test_v2_offload_accepts_v1_fused_and_mtp_combinations(self):
-        vllm_config = SimpleNamespace(
-            model_config=SimpleNamespace(hf_text_config=SimpleNamespace(index_topk=2048)),
-            parallel_config=SimpleNamespace(
-                prefill_context_parallel_size=1,
-                decode_context_parallel_size=1,
-                pipeline_parallel_size=1,
-            ),
-            kv_transfer_config=KVTransferConfig(kv_connector="SfaRemoteD2HConnector", kv_role="kv_consumer"),
-            speculative_config=None,
-        )
-        fused = SparseKVOffloadConfig.from_additional_config(vllm_config, {"enabled": True, "topk_buffer_size": 4096})
-        self.assertTrue(fused.use_fused_copy_sfa)
-
-        vllm_config.speculative_config = SimpleNamespace(method="mtp", num_speculative_tokens=1)
-        self.assertTrue(SparseKVOffloadConfig.from_additional_config(vllm_config, {"enabled": True}).enabled)
-        fused_mtp = SparseKVOffloadConfig.from_additional_config(
-            vllm_config, {"enabled": True, "topk_buffer_size": 4096}
-        )
-        self.assertTrue(fused_mtp.use_fused_copy_sfa)
-
-        vllm_config.speculative_config.num_speculative_tokens = 2
-        fused_mtp2 = SparseKVOffloadConfig.from_additional_config(
-            vllm_config, {"enabled": True, "topk_buffer_size": 6144}
-        )
-        self.assertTrue(fused_mtp2.use_fused_copy_sfa)
-
-    def test_remote_dspark_does_not_restrict_fused_copy(self):
-        vllm_config = SimpleNamespace(
-            model_config=SimpleNamespace(hf_text_config=SimpleNamespace(index_topk=2048)),
-            parallel_config=SimpleNamespace(
-                prefill_context_parallel_size=1,
-                decode_context_parallel_size=1,
-                pipeline_parallel_size=1,
-            ),
-            kv_transfer_config=KVTransferConfig(kv_connector="SfaRemoteD2HConnector", kv_role="kv_consumer"),
-            speculative_config=SimpleNamespace(method="dspark", num_speculative_tokens=3),
-        )
-        fused = SparseKVOffloadConfig.from_additional_config(
-            vllm_config,
-            {"enabled": True, "topk_buffer_size": 8192},
-        )
-        self.assertTrue(fused.use_fused_copy_sfa)
-        config = SparseKVOffloadConfig.from_additional_config(vllm_config, {"enabled": True})
-        self.assertTrue(config.use_fused_copy_sfa)
-        vllm_config.speculative_config.method = "mtp"
-        config = SparseKVOffloadConfig.from_additional_config(
-            vllm_config,
-            {"enabled": True, "topk_buffer_size": 8192},
-        )
-        self.assertTrue(config.use_fused_copy_sfa)
-
-    def test_unknown_key_is_rejected_even_when_disabled(self):
-        with self.assertRaises(ValueError):
-            SparseKVOffloadConfig.from_additional_config(SimpleNamespace(), {"unknown_option": False})
-
-    def test_non_dict_config_is_rejected(self):
-        with self.assertRaisesRegex(ValueError, "sparse_kv_offload_config must be a dict"):
-            SparseKVOffloadConfig.from_additional_config(SimpleNamespace(), [])
-
-
 class TestSchedulerConfig(TestBase):
     def test_defaults(self):
         config = SchedulerConfig.from_additional_config({})
@@ -1963,7 +1764,6 @@ class TestUpstreamConfigCompatibility(TestBase):
     )
     def test_mc2_hierarchy_comm_rejects_more_than_512_experts(self, _mock_profile):
         config = AscendConfig(
-            sparse_kv_offload_config=SimpleNamespace(enabled=False),
             mc2_comm_alg="hierarchy",
         )
         vllm_config = SimpleNamespace(model_config=SimpleNamespace(get_num_experts=lambda: 513))
@@ -1979,7 +1779,6 @@ class TestUpstreamConfigCompatibility(TestBase):
         vllm_config = SimpleNamespace(model_config=SimpleNamespace(get_num_experts=lambda: 512))
 
         config = AscendConfig(
-            sparse_kv_offload_config=SimpleNamespace(enabled=False),
             mc2_comm_alg="hierarchy",
         )
 
@@ -1993,7 +1792,6 @@ class TestUpstreamConfigCompatibility(TestBase):
     )
     def test_mc2_hierarchy_comm_rejects_unsupported_device(self, _mock_profile):
         config = AscendConfig(
-            sparse_kv_offload_config=SimpleNamespace(enabled=False),
             mc2_comm_alg="hierarchy",
         )
         vllm_config = SimpleNamespace(model_config=SimpleNamespace(get_num_experts=lambda: 1))
@@ -2007,7 +1805,6 @@ class TestUpstreamConfigCompatibility(TestBase):
     )
     def test_mc2_fullmesh_v2_rejects_unsupported_device(self, _mock_profile):
         config = AscendConfig(
-            sparse_kv_offload_config=SimpleNamespace(enabled=False),
             mc2_comm_alg="fullmesh_v2",
         )
 
@@ -2020,7 +1817,6 @@ class TestUpstreamConfigCompatibility(TestBase):
     )
     def test_mc2_fullmesh_uses_a3_operator_alias(self, _mock_profile):
         config = AscendConfig(
-            sparse_kv_offload_config=SimpleNamespace(enabled=False),
             mc2_comm_alg="fullmesh",
         )
 
@@ -2304,7 +2100,6 @@ class TestTopLevelSwitchTypeValidation(TestBase):
         # A3 (arch22) supports the INT8 shared-expert fusion path, so mode 3
         # must pass validation on A3 as well.
         config = AscendConfig(
-            sparse_kv_offload_config=SimpleNamespace(enabled=False),
             enable_fused_mc2=3,
         )
         self.assertTrue(config.megamoe_shared_expert_fusion)
@@ -2320,7 +2115,6 @@ class TestTopLevelSwitchTypeValidation(TestBase):
     )
     def test_fused_mc2_mode_3_rejects_latent_moe(self, _mock_profile):
         config = AscendConfig(
-            sparse_kv_offload_config=SimpleNamespace(enabled=False),
             enable_fused_mc2=3,
         )
         vllm_config = SimpleNamespace(
@@ -2338,7 +2132,6 @@ class TestTopLevelSwitchTypeValidation(TestBase):
     )
     def test_fused_mc2_mode_3_allows_a5_non_latent(self, _mock_profile):
         config = AscendConfig(
-            sparse_kv_offload_config=SimpleNamespace(enabled=False),
             enable_fused_mc2=3,
         )
         vllm_config = SimpleNamespace(
@@ -2354,7 +2147,6 @@ class TestTopLevelSwitchTypeValidation(TestBase):
     )
     def test_fused_mc2_mode_2_still_allowed_on_a3(self, _mock_profile):
         config = AscendConfig(
-            sparse_kv_offload_config=SimpleNamespace(enabled=False),
             enable_fused_mc2=2,
         )
         self.assertFalse(config.megamoe_shared_expert_fusion)
@@ -2627,16 +2419,6 @@ class TestTopLevelSwitchTypeValidation(TestBase):
 
     @_clean_up
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
-    def test_sparse_kv_offload_string_false_survives_factory(self, mock_fix):
-        vc = VllmConfig()
-        vc.additional_config = {"sparse_kv_offload_config": {"enabled": "false"}}
-
-        config = init_ascend_config(vc)
-
-        self.assertFalse(config.sparse_kv_offload_config.enabled)
-
-    @_clean_up
-    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
     def test_unknown_top_level_key_is_rejected(self, mock_fix):
         # A typo'd top-level key (not a declared field, not a bypass key) flows
         # into kwargs and extra="forbid" catches it. Previously the factory
@@ -2820,7 +2602,7 @@ class TestEngramSharedMemoryDefaults(TestBase):
                     config.parallel_config.prefill_context_parallel_size = pcp
                     config.engram_config = None if shared is None else EngramConfig(dp_shared_memory=shared)
                     config._resolve_and_verify_engram_config()
-                    ascend_config = AscendConfig(sparse_kv_offload_config=SparseKVOffloadConfig())
+                    ascend_config = AscendConfig()
                     if shared is False:
                         with self.assertRaisesRegex(ValueError, rf"dp_shared_memory=true.*DP={dp}, PCP={pcp}"):
                             ascend_config.derive_and_validate(config)
@@ -2849,7 +2631,7 @@ class TestEngramSharedMemoryDefaults(TestBase):
                     config.parallel_config.data_parallel_size = dp
                     config.parallel_config.prefill_context_parallel_size = pcp
                     config.engram_config = SimpleNamespace(cpu_offload=False, dp_shared_memory=shared)
-                    ascend_config = AscendConfig(sparse_kv_offload_config=SparseKVOffloadConfig())
+                    ascend_config = AscendConfig()
                     ascend_config.derive_and_validate(config)
                     # dp_shared_memory must remain unchanged when cpu_offload=False.
                     self.assertEqual(config.engram_config.dp_shared_memory, shared)
@@ -2857,7 +2639,7 @@ class TestEngramSharedMemoryDefaults(TestBase):
     def test_no_engram_config_is_preserved(self):
         config = VllmConfig(device_config=DeviceConfig(device="cpu"))
         config.engram_config = None
-        AscendConfig(sparse_kv_offload_config=SparseKVOffloadConfig()).derive_and_validate(config)
+        AscendConfig().derive_and_validate(config)
         self.assertIsNone(config.engram_config)
 
 
@@ -2868,7 +2650,6 @@ class TestEplbPhaseForcing(TestBase):
         config.parallel_config.enable_eplb = True
         config.additional_config = {"eplb_config": {"load_collection_phase": "prefill"}}
         ascend_config = AscendConfig(
-            sparse_kv_offload_config=SparseKVOffloadConfig(),
             eplb_config=EplbConfig(load_collection_phase="prefill"),
         )
 
@@ -2891,7 +2672,6 @@ class TestEplbPhaseForcing(TestBase):
         config.parallel_config.enable_eplb = True
         config.additional_config = {"eplb_config": {"load_collection_phase": "prefill"}}
         ascend_config = AscendConfig(
-            sparse_kv_offload_config=SparseKVOffloadConfig(),
             eplb_config=EplbConfig(load_collection_phase="prefill"),
         )
 
@@ -2910,7 +2690,6 @@ class TestEplbConfig(TestBase):
     @staticmethod
     def _build(eplb_config):
         return AscendConfig(
-            sparse_kv_offload_config=SparseKVOffloadConfig(),
             eplb_config=EplbConfig.from_additional_config(eplb_config),
         )
 

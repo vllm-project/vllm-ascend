@@ -36,7 +36,7 @@ from vllm.config import (
     get_current_vllm_config_or_none,
     get_layers_from_vllm_config,
 )
-from vllm.distributed import get_dcp_group, get_tensor_model_parallel_rank
+from vllm.distributed import get_dcp_group
 from vllm.logger import logger
 from vllm.model_executor.layers.attention.attention import Attention
 from vllm.model_executor.layers.attention.mla_attention import MLAAttention
@@ -59,14 +59,13 @@ from vllm.v1.worker.gpu.attn_utils import get_shared_kv_cache_layers
 from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 from vllm.v1.worker.utils import AttentionGroup, select_common_block_size
 
-from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config
+from vllm_ascend.ascend_config import KVPPConfig
 from vllm_ascend.attention.attention_c8_mxfp import mxfp_cache_views_for_spec
 from vllm_ascend.attention.attention_int8_gqa import qfa_int8_cache_spec, qfa_int8_paged_cache_views
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.dsa_attn_kv_plan import get_dsa_attn_kv_plan
 from vllm_ascend.attention.dsa_v1 import AscendDSAMetadataBuilder
 from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder
-from vllm_ascend.attention.sfa_v1 import AscendSFAMetadataBuilder
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
     requires_contiguous_pa_kv_cache,
@@ -92,10 +91,6 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import KV_CACHE_B
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     allocate_cache_backing,
     get_layerwise_reuse_layout,
-)
-from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_manager import (
-    allocate_kv_cache_tensors_for_sparse_kv_offload,
-    reshape_kv_cache_tensors_for_sparse_kv_offload,
 )
 from vllm_ascend.models.qwen4_exp.cache_config import build_qwen4_kv_cache_layout
 from vllm_ascend.quantization.methods.kv_cache.turboquant.cache import uses_turboquant_groups
@@ -358,15 +353,6 @@ def build_attn_metadata(
     for_cudagraph_capture: bool = False,
     causal: bool | Mapping[int, bool] = True,
     full_graph_mode: bool = False,
-    req_ids_tensor: torch.Tensor | None = None,
-    token_to_req: torch.Tensor | None = None,
-    offload_dummy: bool = False,
-    req_topk_buffer_slots: torch.Tensor | None = None,
-    req_topk_buffer_active: torch.Tensor | None = None,
-    req_topk_buffer_stable_prefixes: torch.Tensor | None = None,
-    copy_sfa_draft_index: int | None = None,
-    copy_sfa_restore_tails: bool = False,
-    draft_layer_names: set[str] | None = None,
     draft_index: int = 0,
     slot_mapping_rows: tuple[torch.Tensor, ...] | None = None,
     common_metadata_callback=None,
@@ -513,14 +499,6 @@ def build_attn_metadata(
             is_prefilling=common_is_prefilling,
             max_seq_len=max_seq_len,
             causal=group_causal,
-            req_ids_tensor=req_ids_tensor,
-            token_to_req=token_to_req,
-            offload_dummy=offload_dummy,
-            req_topk_buffer_slots=req_topk_buffer_slots,
-            req_topk_buffer_active=req_topk_buffer_active,
-            req_topk_buffer_stable_prefixes=req_topk_buffer_stable_prefixes,
-            copy_sfa_draft_index=copy_sfa_draft_index,
-            copy_sfa_restore_tails=copy_sfa_restore_tails,
             dcp_local_seq_lens=dcp_local_seq_lens,
             dcp_local_seq_lens_cpu=dcp_local_seq_lens_cpu,
             pcp_context=pcp_context,
@@ -536,7 +514,6 @@ def build_attn_metadata(
                 step_metadata_builders.append((attn_group.layer_names, attn_metadata_builder))
             is_dsa_builder = isinstance(attn_metadata_builder, AscendDSAMetadataBuilder)
             is_v41_builder = isinstance(attn_metadata_builder, AscendDSAV41MetadataBuilder)
-            is_sfa_builder = isinstance(attn_metadata_builder, AscendSFAMetadataBuilder)
             is_qsa_indexer = isinstance(attn_metadata_builder, QSAMetadataBuilder)
             layer_common = common_attn_metadata
             if is_qsa_indexer and num_reqs > num_actual_reqs:
@@ -556,17 +533,6 @@ def build_attn_metadata(
                     # Replay needs the captured row count. The indexer's CPU
                     # query boundary still marks the end of the live rows.
                     layer_common = layer_common.replace(num_actual_tokens=num_input_tokens)
-            metadata_variants = [(attn_group.layer_names, layer_common)]
-            if is_sfa_builder and draft_layer_names:
-                target_names = [name for name in attn_group.layer_names if name not in draft_layer_names]
-                draft_names = [name for name in attn_group.layer_names if name in draft_layer_names]
-                if draft_names:
-                    draft_common = copy(common_attn_metadata)
-                    draft_common.copy_sfa_draft_index = 0
-                    draft_common.copy_sfa_restore_tails = False
-                    metadata_variants = ([(target_names, common_attn_metadata)] if target_names else []) + [
-                        (draft_names, draft_common)
-                    ]
             attn_metadata_extra_kwargs = (
                 model_specific_attn_metadata.get_extra_attn_kwargs(
                     attn_metadata_builder,
@@ -612,28 +578,27 @@ def build_attn_metadata(
             # Map manager block IDs to this AttentionGroup's kernel blocks
             # before building metadata for either execution or graph capture.
             group_pcp_context = pcp_context.for_attention_group(attn_group) if pcp_context is not None else None
-            for variant_names, variant_common in metadata_variants:
-                if group_pcp_context is not pcp_context:
-                    variant_common = replace(variant_common, pcp_context=group_pcp_context)
-                if for_cudagraph_capture:
-                    metadata = attn_metadata_builder.build_for_cudagraph_capture(
-                        attn_group._with_kernel_block_table(variant_common),
-                        **attn_metadata_extra_kwargs,
-                    )
-                else:
-                    if isinstance(attn_metadata_builder, GDNAttentionMetadataBuilder):
-                        attn_metadata_extra_kwargs["num_actual_reqs"] = num_actual_reqs
-                    metadata = attn_group.build_metadata(
-                        common_prefix_len=0,
-                        common_attn_metadata=variant_common,
-                        **attn_metadata_extra_kwargs,
-                    )
-                if is_dsa_builder:
-                    # Preserve sharing even if a builder replaces one of the
-                    # dictionaries while constructing its metadata.
-                    common_ratio_to_sas_metadata = attn_metadata_builder.common_ratio_to_sas_metadata  # type: ignore[assignment]
-                for layer_name in variant_names:
-                    attn_metadata[layer_name] = metadata
+            if group_pcp_context is not pcp_context:
+                layer_common = replace(layer_common, pcp_context=group_pcp_context)
+            if for_cudagraph_capture:
+                metadata = attn_metadata_builder.build_for_cudagraph_capture(
+                    attn_group._with_kernel_block_table(layer_common),
+                    **attn_metadata_extra_kwargs,
+                )
+            else:
+                if isinstance(attn_metadata_builder, GDNAttentionMetadataBuilder):
+                    attn_metadata_extra_kwargs["num_actual_reqs"] = num_actual_reqs
+                metadata = attn_group.build_metadata(
+                    common_prefix_len=0,
+                    common_attn_metadata=layer_common,
+                    **attn_metadata_extra_kwargs,
+                )
+            if is_dsa_builder:
+                # Preserve sharing even if a builder replaces one of the
+                # dictionaries while constructing its metadata.
+                common_ratio_to_sas_metadata = attn_metadata_builder.common_ratio_to_sas_metadata  # type: ignore[assignment]
+            for layer_name in attn_group.layer_names:
+                attn_metadata[layer_name] = metadata
     # Builders queue compatible SWA groups so one launch can refresh their persistent
     # row buffers before graph replay. Capture builds each group with explicit tensor arguments.
     if packed_slot_groups:
@@ -1217,23 +1182,7 @@ def _allocate_kv_cache(
         # (correct even when the tensor's group is not the largest group).
         kv_cache_tensor_size = kv_cache_config.num_blocks * example_spec.page_size_bytes
         # TODO:Subsequently, extend the `AttentionSpec` class in the vLLM community and remove these branches.
-        if getattr(example_spec, "store_on_host", False):
-            for layer_name in shared_names:
-                layer_spec = layer_kv_cache_spec[layer_name]
-                if not getattr(layer_spec, "store_on_host", False):
-                    raise ValueError("Sparse KV offload cannot share a cache allocation with device-resident layers")
-                k_dim, v_dim = _get_attention_kv_cache_dims(layer_name, layer_spec)
-                k_factor, v_factor = calc_split_factor([k_dim, v_dim])
-                layer_size = kv_cache_config.num_blocks * layer_spec.page_size_bytes
-                kv_cache_raw_tensors[layer_name] = allocate_kv_cache_tensors_for_sparse_kv_offload(
-                    int(layer_size // k_factor),
-                    int(layer_size // v_factor),
-                    alignment,
-                    get_tensor_model_parallel_rank(),
-                    get_ascend_config().sparse_kv_offload_config.keep_device_kv_cache,
-                    lambda size, align: _allocate_int8_cache_tensor(size, align, device),
-                )
-        elif enable_sfa(vllm_config) and kv_cache_spec_uses_packed_sfa_main_cache(example_spec):
+        if enable_sfa(vllm_config) and kv_cache_spec_uses_packed_sfa_main_cache(example_spec):
             k_size = kv_cache_tensor_size
             for layer_name in shared_names:
                 kv_cache_raw_tensors[layer_name] = _allocate_int8_cache_tensor(k_size, alignment, device)
@@ -1613,13 +1562,7 @@ def can_use_unified_kv_cache(
     if not layout.is_layer_compact or not layout.is_block_compact or getattr(layout, "is_block_outermost", False):
         return False
     additional_config = getattr(vllm_config, "additional_config", None) or {}
-    if additional_config.get("enable_kvpp") and KVPPConfig.from_vllm_config(vllm_config).size > 1:
-        return False
-    return not any(
-        getattr(spec, "store_on_host", False)
-        for group in kv_cache_groups
-        for spec in get_group_layer_layouts(group).values()
-    )
+    return not (additional_config.get("enable_kvpp") and KVPPConfig.from_vllm_config(vllm_config).size > 1)
 
 
 def unified_allocate_kv_cache(
@@ -1681,10 +1624,7 @@ def _can_use_unified_kv_cache(
     model_type = getattr(getattr(vllm_config.model_config, "hf_text_config", None), "model_type", None)
     if model_type not in _UNIFIED_KV_CACHE_MODEL_TYPES:
         return can_use_unified_kv_cache(vllm_config, kv_cache_config.kv_cache_groups)
-    layer_specs = _get_layer_kv_cache_specs(kv_cache_config)
-    if KVPPConfig.from_vllm_config(vllm_config).size > 1 or any(
-        getattr(spec, "store_on_host", False) for spec in layer_specs.values()
-    ):
+    if KVPPConfig.from_vllm_config(vllm_config).size > 1:
         return False
     if not layout.is_block_compact or layout.is_block_outermost:
         return False
@@ -1894,16 +1834,6 @@ def _reshape_kv_cache_v2(
                         part.view(dtype).view(shape)
                         for part, dtype, shape in zip(raw_parts, dtypes, shapes, strict=True)
                     )
-                continue
-            if getattr(kv_cache_spec, "store_on_host", False):
-                kv_caches[layer_name] = reshape_kv_cache_tensors_for_sparse_kv_offload(
-                    raw_cache,
-                    kv_cache_spec,
-                    group.backend,
-                    get_tensor_model_parallel_rank(),
-                    vllm_config,
-                    get_ascend_config().sparse_kv_offload_config,
-                )
                 continue
             if is_hidden_state_cache_spec(kv_cache_spec):
                 # Single tensor for extract_hidden_states (no K/V split).
@@ -2144,7 +2074,6 @@ def build_attn_metadata_factory(
     attn_state=None,
     draft_index: int = 0,
     parallel_config=None,
-    offload_kwargs=None,
     transform_model_metadata: Callable[[ModelSpecificAttnMetadata | None], ModelSpecificAttnMetadata | None]
     | None = None,
 ):
@@ -2167,8 +2096,6 @@ def build_attn_metadata_factory(
         kwargs["parallel_config"] = parallel_config
         if seq_lens_cpu is not None:
             kwargs["seq_lens_np"] = seq_lens_cpu.numpy()
-        if offload_kwargs is not None:
-            kwargs.update(offload_kwargs)
         if transform_model_metadata is not None:
             kwargs["model_specific_attn_metadata"] = transform_model_metadata(
                 kwargs.get("model_specific_attn_metadata")

@@ -849,7 +849,6 @@ class BaseKVPoolWorker(ABC):
     def _register_kv_caches(
         self,
         kv_caches: dict[str, torch.Tensor],
-        auxiliary_caches: dict[str, torch.Tensor] | None = None,
         excluded_layer_names: set[str] | None = None,
     ) -> None:
         first_name, first_kv_cache_tuple = next(iter(kv_caches.items()))
@@ -894,8 +893,7 @@ class BaseKVPoolWorker(ABC):
         self.kv_caches_base_addr = []
 
         registered_regions: dict[int, tuple[int, int]] = {}
-        registration_caches = {**kv_caches, **auxiliary_caches} if auxiliary_caches else kv_caches
-        for layer_name, cache_or_caches in registration_caches.items():
+        for layer_name, cache_or_caches in kv_caches.items():
             num_blocks = self._get_host_num_blocks(layer_name)
             for cache in self._as_cache_tuple(cache_or_caches):
                 base_addr = cache.data_ptr()

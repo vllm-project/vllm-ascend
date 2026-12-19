@@ -514,10 +514,8 @@ def test_sfa_backend_selects_dcp_subclass_and_layout_specific_builder(pcp_size, 
     )
     with (
         patch("vllm_ascend.attention.sfa_v1.get_current_vllm_config", return_value=config),
-        patch("vllm_ascend.attention.sfa_v1.get_ascend_config") as ascend_config,
         patch("vllm_ascend.attention.sfa_v1.enable_sfa_dcp", return_value=dcp_enabled),
     ):
-        ascend_config.return_value.sparse_kv_offload_config.enabled = False
         assert AscendSFABackend.get_impl_cls() is (AscendSFADCPImpl if dcp_enabled else AscendSFAImpl)
         expected = AscendSFAMetadataBuilder
         if dcp_enabled:
@@ -2321,7 +2319,6 @@ def _make_initialized_sfa_impl(pcp_size, dcp_size):
             return_value=SimpleNamespace(
                 enable_sparse_sfa_c8=False,
                 enable_sparse_sfa_turboquant=False,
-                sparse_kv_offload_config=SimpleNamespace(enabled=False),
             ),
         ),
         patch("vllm_ascend.attention.sfa_v1.is_rl_weight_update_enabled", return_value=False),

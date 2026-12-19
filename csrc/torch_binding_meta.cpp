@@ -435,53 +435,6 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> npu_kv_quant_sparse_flash_attenti
     return std::tuple<at::Tensor, at::Tensor, at::Tensor>(output, softmax_max, softmax_sum);
 }
 
-at::Tensor npu_fused_sparse_attention_overlap_meta(
-    const at::Tensor &query,
-    const at::Tensor &selection_k_rope,
-    const at::Tensor &selection_kv_cache,
-    const at::Tensor &selection_kv_block_table,
-    const at::Tensor &selection_kv_block_status,
-    const at::Tensor &selection_membership_map,
-    const at::Tensor &selection_topk_indices,
-    const at::Tensor &full_k_rope,
-    const at::Tensor &full_kv_cache,
-    const at::Tensor &full_kv_block_table,
-    const at::Tensor &full_kv_actual_seq,
-    const at::Tensor &full_q_actual_seq,
-    double scale_value,
-    int64_t sparse_block_size,
-    int64_t selection_topk_block_size,
-    c10::string_view layout_query,
-    c10::string_view layout_kv,
-    int64_t sparse_mode)
-{
-    // The real op returns the nope-width output (query_nope.sizes), i.e. the
-    // last dim is full_kv_cache's last dim, not query's. Keep the meta in sync
-    // or graph capture allocates/strides the output at the wrong width.
-    auto kv_cache_dim = full_kv_cache.sym_size(full_kv_cache.dim() - 1);
-    auto out_sizes = c10::SymDimVector(query.sym_sizes().begin(), query.sym_sizes().end());
-    out_sizes[query.dim() - 1] = kv_cache_dim;
-    return at::empty_symint(out_sizes, query.options().dtype(query.dtype()));
-}
-
-void npu_fused_lightning_indexer_manage_meta(
-    const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&,
-    const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&,
-    const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&,
-    at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor,
-    at::Tensor)
-{
-}
-
-void npu_fused_scatter_copy_sparse_flash_attention_meta(
-    const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&,
-    const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&,
-    const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&,
-    const at::Tensor&, at::Tensor, at::Tensor, const at::Tensor&,
-    const at::Tensor&, double, at::Tensor)
-{
-}
-
 std::tuple<at::Tensor,at::Tensor, at::Tensor> npu_add_rms_norm_bias_meta(
     const at::Tensor& x1,
     const at::Tensor& x2,
@@ -1581,30 +1534,6 @@ std::tuple<at::Tensor, at::Tensor> gmm1_situ_quant_list_meta(
     return make_gmm1_situ_quant_meta_output(x, n);
 }
 
-void npu_fused_quant_lightning_indexer_manage_meta(
-    const at::Tensor &index_weights,
-    const at::Tensor &query_dequant_scale,
-    const at::Tensor &query,
-    const at::Tensor &index_key_dequant_scale,
-    const at::Tensor &index_key_cache,
-    const at::Tensor &index_block_table,
-    const at::Tensor &actual_seq_lengths_query,
-    const at::Tensor &actual_seq_lengths_key,
-    const at::Tensor &offload_seq_lengths_key,
-    const at::Tensor &num_cache_tokens,
-    const at::Tensor &request_state,
-    const at::Tensor &req_pool_entries,
-    at::Tensor cache_slots_pool,
-    at::Tensor topk_src_ids,
-    at::Tensor topk_dst_slots,
-    at::Tensor topk_miss_counts,
-    at::Tensor miss_src_ids,
-    at::Tensor miss_dst_slots,
-    at::Tensor miss_counts)
-{
-    return;
-}
-
 // hisparse_resolve_residency: fully in-place (all outputs are caller-owned
 // buffers annotated (a!) in the schema and the op returns nothing), so there
 // are no shapes or dtypes to infer and the meta kernel is a no-op.
@@ -1708,8 +1637,6 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("gmm1_situ_quant_weight_nz", &vllm_ascend::meta::gmm1_situ_quant_meta);
     ops.impl("gmm1_situ_quant_weight_nz.list",
              &vllm_ascend::meta::gmm1_situ_quant_list_meta);
-    // fused_quant_lightning_indexer_manage meta implementation
-    ops.impl("npu_fused_quant_lightning_indexer_manage", &vllm_ascend::meta::npu_fused_quant_lightning_indexer_manage_meta);
     // Launch host print from device
     ops.impl("device_print", &vllm_ascend::meta::device_print_meta);
     // launch host print from device for tensors
@@ -1743,14 +1670,6 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("npu_hy4_kv_quant_sparse_flash_attention", &vllm_ascend::meta::npu_hy4_kv_quant_sparse_flash_attention_meta);
     ops.impl("npu_kv_quant_sparse_flash_attention_vllm",
              &vllm_ascend::meta::npu_kv_quant_sparse_flash_attention_vllm_meta);
-    // Fused sparse attention overlap
-    ops.impl("npu_fused_sparse_attention_overlap", &vllm_ascend::meta::npu_fused_sparse_attention_overlap_meta);
-    // Fused lightning indexer manage
-    ops.impl("npu_fused_lightning_indexer_manage",
-             &vllm_ascend::meta::npu_fused_lightning_indexer_manage_meta);
-    // Fused copy and sparse flash attention for MTP
-    ops.impl("npu_fused_scatter_copy_sparse_flash_attention",
-             &vllm_ascend::meta::npu_fused_scatter_copy_sparse_flash_attention_meta);
     // MoE dispatch-ffn-combine
     ops.impl("dispatch_ffn_combine", &vllm_ascend::meta::dispatch_ffn_combine_meta);
     // Add_Rms_Norm_Bias

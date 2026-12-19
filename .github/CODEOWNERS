@@ -104,7 +104,6 @@
 /vllm_ascend/attention/indexer_kpool.py @weijinqian0 @lijiahang226
 /vllm_ascend/attention/mixed_quant_sparse_flash_mla.py @kunpengW-code
 /vllm_ascend/attention/mla_v1.py @hust17yixuan @Dawn952
-# /vllm_ascend/attention/sfa_kv_offload.py
 /vllm_ascend/attention/sfa_v1.py @lijiahang226
 /vllm_ascend/attention/sparse_flash_mla.py @kunpengW-code 
 # /vllm_ascend/attention/utils.py
@@ -129,7 +128,6 @@
 /vllm_ascend/distributed/kv_transfer @weijinqian0
 /vllm_ascend/distributed/kv_transfer/kv_pool @weijinqian0 @HF-001
 /vllm_ascend/distributed/kv_transfer/kv_p2p @wangxiaoteng888 @nwpu-zxr
-/vllm_ascend/distributed/kv_transfer/sparse_kv_offload @weiguihua2 @zhangsicheng5 @zhenwenqi2024 @pisceskkk @weijinqian0
 /vllm_ascend/distributed/parallel_state.py @zzzzwwjj
 /vllm_ascend/distributed/utils.py @zzzzwwjj
 

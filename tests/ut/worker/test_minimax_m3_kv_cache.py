@@ -181,7 +181,6 @@ def test_minimax_m3_dspark_shares_bf16_pages(monkeypatch, direct_pull, layout):
     config = builder.get_kv_cache_config_from_groups(runtime, groups, 3)
     assert groups[0].block_size == groups[1].block_size == 1024
     assert groups[1].manager_config == layers["draft.0"].manager_config
-    assert config.dspark_draft_only_group_ids == (1,)
     pairs = {f"draft.{i}": f"bf16.{i}" for i in range(5)}
     assert groups[1].backing_layers == pairs
     owner, indexer, _, draft = config.kv_cache_tensors

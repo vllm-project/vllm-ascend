@@ -119,7 +119,6 @@ from vllm_ascend.utils import vllm_version_is
 class _DSparkKVCacheGroup(KVCacheGroup):
     # Keep global ownership when Core projects the group onto a PP rank.
     draft_prefix_only: bool = field(default=False, compare=False)
-    resident_context: bool = field(default=False, compare=False)
     backing_layers: dict[str, str] = field(default_factory=dict, compare=False)
 
 
@@ -321,10 +320,10 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
                 config = super().get_kv_cache_config_from_groups(vllm_config, [target], num_blocks)
                 config.kv_cache_groups = kv_cache_groups
                 config.kv_cache_tensors.append(replace(config.kv_cache_tensors[0], layers=draft.layer_names))
-                return _attach_transfer_and_speculation_metadata(vllm_config, config)
+                return _attach_transfer_metadata(vllm_config, config)
             if hisparse_enabled:
                 config = super().get_kv_cache_config_from_groups(vllm_config, kv_cache_groups, num_blocks)
-                return _attach_transfer_and_speculation_metadata(vllm_config, config)
+                return _attach_transfer_metadata(vllm_config, config)
             legacy_groups = [legacy_group_view(group) for group in kv_cache_groups]
             config = None
             if is_deepseek_v41_cache(kv_cache_groups):
@@ -344,7 +343,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             if config is None:
                 config = super().get_kv_cache_config_from_groups(vllm_config, kv_cache_groups, num_blocks)
             config.kv_cache_groups = kv_cache_groups
-            return _attach_transfer_and_speculation_metadata(vllm_config, config)
+            return _attach_transfer_metadata(vllm_config, config)
 
     def _place_native_replicated_draft_pools(self, vllm_config, groups, pools, num_blocks):
         build_pool = super().get_kv_cache_config_from_groups
@@ -447,16 +446,12 @@ def _apply_hisparse_ascendstore_admission(vllm_config, groups):
 
 
 def _annotate_dspark_groups(groups, layer_configs):
-    from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import resident_mla_context_group_ids
-
-    resident_groups = set(resident_mla_context_group_ids(groups))
     return [
         _DSparkKVCacheGroup(
             **{f.name: getattr(group, f.name) for f in fields(KVCacheGroup)},
             draft_prefix_only=all(layer_configs[name].is_draft for name in group.layer_names),
-            resident_context=i in resident_groups,
         )
-        for i, group in enumerate(groups)
+        for group in groups
     ]
 
 
@@ -588,9 +583,7 @@ def get_ascend_kv_cache_config_from_groups(
     Qwen4 retains its budget-based planner. Independent generic draft pools
     retain their existing override behavior.
 
-    The transfer and speculation metadata is attached by
-    ``_attach_transfer_and_speculation_metadata`` before returning; see it for
-    why the PD role must ride on the config object.
+    ``_attach_transfer_metadata`` preserves the PD role on the config object.
     """
     pools = _get_replicated_draft_pools(kv_cache_groups)
     if not kv_cache_groups:
@@ -637,14 +630,14 @@ def get_ascend_kv_cache_config_from_groups(
         )
     else:
         kv_cache_config = _get_kv_cache_config_deepseek_v4_main(vllm_config, kv_cache_groups, num_blocks)
-    return _attach_transfer_and_speculation_metadata(vllm_config, kv_cache_config)
+    return _attach_transfer_metadata(vllm_config, kv_cache_config)
 
 
-def _attach_transfer_and_speculation_metadata(
+def _attach_transfer_metadata(
     vllm_config: VllmConfig,
     kv_cache_config: KVCacheConfig,
 ) -> KVCacheConfig:
-    """Keep transfer and speculation metadata on every materialization path.
+    """Keep transfer metadata on every materialization path.
 
     Attach ``kv_transfer_config`` onto the built config: ``KVCacheConfig`` has
     no native field, and the PD prefill-producer role read back by the kv-cache
@@ -661,14 +654,6 @@ def _attach_transfer_and_speculation_metadata(
     kv_cache_config.kv_transfer_config = kv_transfer_config
     # Declare names so the scheduler reads the final transfer config after reuse planning.
     kv_cache_config.scheduler_metadata_fields = ("kv_transfer_config",)
-    speculative_config = getattr(vllm_config, "speculative_config", None)
-    if speculative_config is not None and speculative_config.method == "dspark":
-        groups = kv_cache_config.kv_cache_groups
-        kv_cache_config.dspark_context_group_ids = tuple(i for i, group in enumerate(groups) if group.resident_context)
-        kv_cache_config.dspark_draft_only_group_ids = tuple(
-            i for i, group in enumerate(groups) if group.draft_prefix_only
-        )
-        kv_cache_config.scheduler_metadata_fields += ("dspark_context_group_ids", "dspark_draft_only_group_ids")
     reuse_layout = plan_layerwise_cache_reuse(kv_cache_config, vllm_config)
     if reuse_layout is not None:
         assert kv_transfer_config is not None
