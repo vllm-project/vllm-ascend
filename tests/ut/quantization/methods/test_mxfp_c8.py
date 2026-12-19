@@ -14,6 +14,7 @@ from vllm.model_executor.model_loader.reload.direct import (
 )
 
 import vllm_ascend.attention.attention_c8_mxfp as mxfp_kv_cache
+import vllm_ascend.quantization.method_adapters as method_adapters
 from tests.ut.base import TestBase
 from vllm_ascend.attention.attention_c8_mxfp import (
     MXFP8_GROUP_SIZE,
@@ -27,7 +28,6 @@ from vllm_ascend.attention.attention_c8_mxfp import (
     mxfp_v_scale_page_bytes,
     scatter_mxfp_pa_nz_kv_cache,
 )
-from vllm_ascend.quantization.method_adapters import AscendKVCacheMethod
 from vllm_ascend.quantization.methods.kv_cache.mxfp_c8 import (
     AscendC8MXFPKVCacheAttentionMethod,
     _quant_weight_loader,
@@ -502,7 +502,7 @@ def test_c8_e8m0_load_plan_reuses_direct_copies(monkeypatch, shape, local_width)
     layer = ScaleLayer()
     layer.num_kv_heads = 1
     layer.head_size_v = local_width
-    layer.quant_method = AscendKVCacheMethod(AscendC8MXFPKVCacheAttentionMethod({}, prefix="attn"))
+    layer.quant_method = method_adapters.AscendKVCacheMethod(AscendC8MXFPKVCacheAttentionMethod({}, prefix="attn"))
     layer.quant_method.create_weights(layer)
     record_checkpoint_layout(layer)
     layer.quant_method.process_weights_after_loading(layer)
