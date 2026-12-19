@@ -1,0 +1,8 @@
+pr: 25561
+entries:
+  - category: bugfix
+    text: >-
+      Fixed Ascend NPU crashes (error 507057 or 507035 followed by an engine
+      core restart) in LoRA deployments that compute batched prompt logits for
+      `prompt_logprobs` while base-model and LoRA requests share a batch. No
+      configuration change is needed.
