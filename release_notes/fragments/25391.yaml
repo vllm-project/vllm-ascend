@@ -1,0 +1,11 @@
+pr: 25391
+entries:
+  - category: feature
+    text: >-
+      Added LoRA support for variable-slice, small/unaligned, and FP32-output
+      linear projections on Ascend NPU.
+  - category: bugfix
+    text: >-
+      Fixed FP16 LoRA intermediate shrink overflow and inactive-row NaN
+      propagation across both single-slot and high-rank (`max_lora_rank >= 128`)
+      serving paths.

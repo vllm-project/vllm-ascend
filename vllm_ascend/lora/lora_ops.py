@@ -226,8 +226,8 @@ if _HAS_TRITON:
             adapter_mask_ptr + token_offsets,
             mask=token_mask,
             other=0.0,
-        ).to(tl.float32)
-        shrink = shrink * adapter_mask[:, None] * scale
+        )
+        shrink = tl.where(adapter_mask[:, None] != 0, shrink * scale, 0.0)
         output_offsets = block_n_id * BLOCK_N + tl.arange(0, BLOCK_N)
         output_mask = output_offsets < output_size
         if B_TRANSPOSED:
@@ -317,7 +317,7 @@ if _HAS_TRITON:
                 other=0.0,
             ).to(tl.float32)
         adapter_mask = tl.load(adapter_mask_ptr + token_offsets, mask=token_mask, other=0.0)
-        shrink = shrink * adapter_mask[:, None].to(tl.float32) * scale
+        shrink = tl.where(adapter_mask[:, None] != 0, shrink * scale, 0.0)
         output_offsets = output_start + (block_n_id - tile_start) * BLOCK_N + tl.arange(0, BLOCK_N)
         output_mask = output_offsets < output_end
         b = tl.load(
