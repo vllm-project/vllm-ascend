@@ -8,6 +8,7 @@ import pytest
 import torch
 from transformers import MixtralConfig
 from vllm.config import DeviceConfig, ModelConfig, VllmConfig, set_current_vllm_config
+from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import BatchDescriptor, DPMetadata, ForwardContext, override_forward_context
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig, FusedMoEParallelConfig, RoutingMethodType
@@ -86,22 +87,25 @@ def capture_runtime(tmp_path, monkeypatch):
         yield runners, capturer, tp_group, dp_group
 
 
+_SHARDED_CASES = [
+    (MoECommType.ALLTOALL, False, [5], 2, 0, 0),  # uneven 3+2
+    (MoECommType.ALLTOALL, False, [1], 4, 0, 0),
+    (MoECommType.ALLTOALL, False, [0], 2, 0, 0),
+    (MoECommType.ALLTOALL, False, [5, 13], 2, 0, 0),
+    (MoECommType.ALLTOALL, True, [5, 13], 2, 0, 0),
+    (MoECommType.MC2, False, [5], 2, 0, 0),
+    (MoECommType.MC2, False, [5, 13], 2, 0, 0),
+    (MoECommType.MC2, True, [5, 13], 2, 0, 0),  # padding BETWEEN SP shards
+    (MoECommType.MC2, True, [5, 13], 2, 0, 3),  # input padded BEFORE SP
+    (MoECommType.MC2, True, [0, 13], 2, 0, 0),
+    (MoECommType.FUSED_MC2, True, [13, 5], 2, 1, 0),
+    (MoECommType.MC2, False, [5], 1, 0, 0),
+]
+
+
 @pytest.mark.parametrize(
     "comm,sp,counts,tp_size,dp_rank,input_padding",
-    [
-        (MoECommType.ALLTOALL, False, [5], 2, 0, 0),  # uneven 3+2
-        (MoECommType.ALLTOALL, False, [1], 4, 0, 0),
-        (MoECommType.ALLTOALL, False, [0], 2, 0, 0),
-        (MoECommType.ALLTOALL, False, [5, 13], 2, 0, 0),
-        (MoECommType.ALLTOALL, True, [5, 13], 2, 0, 0),
-        (MoECommType.MC2, False, [5], 2, 0, 0),
-        (MoECommType.MC2, False, [5, 13], 2, 0, 0),
-        (MoECommType.MC2, True, [5, 13], 2, 0, 0),  # padding BETWEEN SP shards
-        (MoECommType.MC2, True, [5, 13], 2, 0, 3),  # input padded BEFORE SP
-        (MoECommType.MC2, True, [0, 13], 2, 0, 0),
-        (MoECommType.FUSED_MC2, True, [13, 5], 2, 1, 0),
-        (MoECommType.MC2, False, [5], 1, 0, 0),
-    ],
+    _SHARDED_CASES,
 )
 def test_prepare_router_capture_restores_exact_rows(capture_runtime, comm, sp, counts, tp_size, dp_rank, input_padding):
     """Run real prepare -> router -> upstream capture on every simulated TP rank."""
@@ -216,3 +220,169 @@ def test_capture_rejects_incomplete_dp_shard_groups(capture_runtime):
 
         with pytest.raises(ValueError, match="not divisible by DP rank count"):
             capturer.capture(0, torch.zeros(11, 2, dtype=torch.int32))
+
+
+@pytest.mark.parametrize(
+    "comm,sp,counts,tp_size,dp_rank,input_padding",
+    _SHARDED_CASES,
+)
+def test_deferred_capture_batches_all_layers_into_single_all_gather(
+    capture_runtime, comm, sp, counts, tp_size, dp_rank, input_padding
+):
+    """Deferred capture skips per-layer collectives and gathers all layers once post-forward."""
+    runners, capturer, tp_group, dp_group = capture_runtime
+    tp_group.world_size = tp_size
+    dp_group.rank_in_group = dp_rank
+    rows = counts[dp_rank]
+    # Give layer 0 and layer 1 distinct expert IDs to verify layer dimensions are preserved.
+    base = torch.arange(rows * 2, dtype=torch.int32).reshape(rows, 2) + 1
+    expected_layers = [base, base + 32]
+    ctx = ForwardContext(
+        no_compile_layers={},
+        attn_metadata={},
+        slot_mapping={},
+        dp_metadata=DPMetadata(torch.tensor(counts)) if len(counts) > 1 else None,
+        batch_descriptor=BatchDescriptor(num_tokens=rows),
+    )
+    with override_forward_context(ctx):
+        _EXTRA_CTX.num_tokens = rows
+        _EXTRA_CTX.padded_num_tokens = ((max(counts) + tp_size - 1) // tp_size) * tp_size
+        _EXTRA_CTX.moe_comm_type = comm
+        _EXTRA_CTX.mc2_mask = torch.arange(_EXTRA_CTX.padded_num_tokens) < rows
+
+        # Prepare per-rank, per-layer sharded inputs.
+        rank_layer_inputs: list[list[torch.Tensor]] = []
+        prepares = []
+        for rank in range(tp_size):
+            tp_group.rank_in_group = rank
+            cls = PrepareAndFinalizeWithAll2All if comm == MoECommType.ALLTOALL else PrepareAndFinalizeWithMC2
+            prepare = cls(runners[0].moe_config)
+            layer_inputs = []
+            for layer_expected in expected_layers:
+                states = torch.nn.functional.pad(layer_expected.float(), (0, 0, 0, input_padding))
+                if sp:
+                    shard_rows = (states.shape[0] + tp_size - 1) // tp_size
+                    states = torch.nn.functional.pad(states, (0, 0, 0, shard_rows * tp_size - states.shape[0]))
+                    states = states[rank * shard_rows : (rank + 1) * shard_rows]
+                output = prepare.prepare(states, states, replace_allreduce=sp)
+                layer_inputs.append(output.router_logits.to(torch.int32))
+            rank_layer_inputs.append(layer_inputs)
+            prepares.append(prepare)
+
+        # Phase 1: run forward across all layers on each simulated TP rank with zero all_gather calls.
+        rank_buffers: list[torch.Tensor] = []
+        rank_gathers = []
+        with patch.object(routed_experts_capture.dist, "all_gather") as forward_collective:
+            for rank, layer_inputs in enumerate(rank_layer_inputs):
+                tp_group.rank_in_group = rank
+                _EXTRA_CTX.moe_comm_method = SimpleNamespace(prepare_finalize=prepares[rank])
+                capturer.device_buffer.fill_(-1)
+                with routed_experts_capture.deferred_routing_capture(
+                    max_buffer_rows=capturer.device_buffer.shape[0]
+                ) as state:
+                    for runner, ids in zip(runners, layer_inputs, strict=True):
+                        runner.router.select_experts(torch.empty_like(ids), ids)
+                rank_buffers.append(capturer.device_buffer.clone())
+                rank_gathers.append(state.gather)
+            forward_collective.assert_not_called()
+
+        # Phase 2: finalize once per TP rank and verify exact restoration across all layers.
+        shard_tensors = [
+            buf[: gather.shard_rows].clone()
+            for buf, gather in zip(rank_buffers, rank_gathers, strict=True)
+            if gather is not None
+        ]
+
+        def gather_all_layers(outputs, local, group):
+            assert group is tp_group.device_group
+            torch.testing.assert_close(local, shard_tensors[tp_group.rank_in_group])
+            for dest, source in zip(outputs, shard_tensors, strict=True):
+                assert dest.shape == source.shape
+                dest.copy_(source)
+
+        wanted_rows = torch.stack(expected_layers, dim=1)
+        with patch.object(routed_experts_capture.dist, "all_gather", side_effect=gather_all_layers) as collective:
+            for rank, (buf, gather) in enumerate(zip(rank_buffers, rank_gathers, strict=True)):
+                tp_group.rank_in_group = rank
+                capturer.device_buffer.copy_(buf)
+                if gather is not None:
+                    routed_experts_capture.finalize_deferred_routing_gather(capturer, gather)
+                if rows == 0:
+                    assert gather is None
+                    assert torch.all(capturer.device_buffer == -1)
+                torch.testing.assert_close(capturer.device_buffer[:rows], wanted_rows)
+                torch.testing.assert_close(capturer.snapshot_routing_data(rows).to(torch.int32), wanted_rows)
+            expected_calls = tp_size if tp_size > 1 and rows > 0 else 0
+            assert collective.call_count == expected_calls
+
+
+@pytest.mark.parametrize(
+    "cg_mode,ubatch_slices,max_buffer_rows",
+    [
+        (CUDAGraphMode.PIECEWISE, None, 16),
+        (CUDAGraphMode.NONE, (object(), object()), 16),
+        # ALLTOALL with 5 tokens across TP=2 has max shard width 3; rank 1 has 2 rows
+        # but must still fall back to stay rank-consistent with rank 0.
+        (CUDAGraphMode.NONE, None, 2),
+    ],
+)
+def test_deferred_capture_falls_back_to_immediate_when_unsupported(
+    capture_runtime, cg_mode, ubatch_slices, max_buffer_rows
+):
+    _, _, tp_group, _ = capture_runtime
+    tp_group.world_size = 2
+    tp_group.rank_in_group = 1
+    ctx = ForwardContext(
+        no_compile_layers={},
+        attn_metadata={},
+        slot_mapping={},
+        cudagraph_runtime_mode=cg_mode,
+        ubatch_slices=ubatch_slices,
+        batch_descriptor=BatchDescriptor(num_tokens=5),
+    )
+    shard = torch.arange(4, dtype=torch.int32).reshape(2, 2) + 1
+
+    def gather(outputs, local, group):
+        for dest in outputs:
+            dest.fill_(7)
+
+    with (
+        override_forward_context(ctx),
+        patch.object(routed_experts_capture.dist, "all_gather", side_effect=gather) as collective,
+    ):
+        _EXTRA_CTX.num_tokens = 5
+        _EXTRA_CTX.moe_comm_type = MoECommType.ALLTOALL
+        _EXTRA_CTX.moe_comm_method = SimpleNamespace(
+            prepare_finalize=SimpleNamespace(replace_allreduce=False, num_tokens=5)
+        )
+        with routed_experts_capture.deferred_routing_capture(max_buffer_rows=max_buffer_rows) as state:
+            rows = routed_experts_capture.collect_local_routing_rows(shard, ctx, dp_rank=0, tp_size=2)
+        assert state.gather is None
+        assert rows.shape == (5, 2)
+        collective.assert_called_once()
+
+
+def test_deferred_capture_rejects_inconsistent_layer_layout(capture_runtime):
+    _, _, tp_group, _ = capture_runtime
+    tp_group.world_size = 2
+    ctx = ForwardContext(
+        no_compile_layers={},
+        attn_metadata={},
+        slot_mapping={},
+        batch_descriptor=BatchDescriptor(num_tokens=4),
+    )
+    shard = torch.zeros((2, 2), dtype=torch.int32)
+    with override_forward_context(ctx):
+        _EXTRA_CTX.num_tokens = 4
+        _EXTRA_CTX.padded_num_tokens = 4
+        _EXTRA_CTX.moe_comm_type = MoECommType.MC2
+        with routed_experts_capture.deferred_routing_capture(max_buffer_rows=16):
+            _EXTRA_CTX.moe_comm_method = SimpleNamespace(
+                prepare_finalize=SimpleNamespace(replace_allreduce=False, num_tokens=4)
+            )
+            routed_experts_capture.collect_local_routing_rows(shard, ctx, dp_rank=0, tp_size=2)
+            _EXTRA_CTX.moe_comm_method = SimpleNamespace(
+                prepare_finalize=SimpleNamespace(replace_allreduce=True, num_tokens=2)
+            )
+            with pytest.raises(ValueError, match="Inconsistent deferred Ascend routing layout"):
+                routed_experts_capture.collect_local_routing_rows(shard, ctx, dp_rank=0, tp_size=2)

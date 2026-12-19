@@ -2,12 +2,90 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
 import torch
 import torch.distributed as dist
+from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import get_tp_group
 from vllm.forward_context import ForwardContext
+from vllm.v1.worker.ubatching import dbo_current_ubatch_token_offset
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
+
+if TYPE_CHECKING:
+    from vllm.model_executor.layers.fused_moe.routed_experts_capturer import RoutedExpertsCapturer
+
+
+@dataclass(frozen=True, slots=True)
+class DeferredRoutingGather:
+    """Layout metadata needed to batch per-layer TP routing gathers after forward."""
+
+    comm_type: MoECommType
+    tp_size: int
+    total_rows: int
+    shard_rows: int
+    local_rows: int
+    replace_allreduce: bool
+    prepare_num_tokens: int | None
+
+
+@dataclass(slots=True)
+class DeferredRoutingCaptureState:
+    max_buffer_rows: int
+    gather: DeferredRoutingGather | None = None
+
+
+_DEFERRED_CAPTURE_STATE: ContextVar[DeferredRoutingCaptureState | None] = ContextVar(
+    "ascend_deferred_routing_capture",
+    default=None,
+)
+
+
+def get_routed_experts_capturer(model_runner: object) -> "RoutedExpertsCapturer | None":
+    """Return the worker's routed-experts capturer when aux output capture is enabled."""
+    connector = getattr(model_runner, "aux_output_connector", None)
+    return getattr(connector, "_capturer", None)
+
+
+@contextmanager
+def deferred_routing_capture(*, max_buffer_rows: int) -> Iterator[DeferredRoutingCaptureState]:
+    """Defer per-layer sharded TP all_gather calls to one post-forward collective."""
+    state = DeferredRoutingCaptureState(max_buffer_rows=max_buffer_rows)
+    token = _DEFERRED_CAPTURE_STATE.set(state)
+    try:
+        yield state
+    finally:
+        _DEFERRED_CAPTURE_STATE.reset(token)
+
+
+def finalize_deferred_routing_gather(
+    capturer: "RoutedExpertsCapturer",
+    gather: DeferredRoutingGather,
+) -> None:
+    """Gather all captured layers' sharded routing rows in one TP all_gather."""
+    if gather.local_rows <= 0 or gather.total_rows <= 0 or gather.tp_size <= 1:
+        return
+
+    buf = capturer.device_buffer
+    local_shard = buf[: gather.shard_rows].contiguous()
+    gathered = buf.new_empty((gather.total_rows, *buf.shape[1:]))
+    dist.all_gather(
+        list(torch.tensor_split(gathered, gather.tp_size, dim=0)),
+        local_shard,
+        get_tp_group().device_group,
+    )
+    if gather.comm_type != MoECommType.ALLTOALL and gather.replace_allreduce:
+        assert gather.prepare_num_tokens is not None
+        # Use the pre-MC2 shard length, which can include graph padding.
+        gathered = gathered.view(gather.tp_size, -1, *buf.shape[1:])[:, : gather.prepare_num_tokens].reshape(
+            -1, *buf.shape[1:]
+        )
+    buf[: gather.local_rows].copy_(gathered[: gather.local_rows])
 
 
 def collect_local_routing_rows(
@@ -32,6 +110,40 @@ def collect_local_routing_rows(
             total_rows = max(prepare.num_tokens, tp_size)
         else:
             total_rows = max(prepare.num_tokens, _EXTRA_CTX.padded_num_tokens)
+
+        state = _DEFERRED_CAPTURE_STATE.get()
+        # Use the TP-wide max shard width so every TP rank makes the same defer decision.
+        max_shard_rows = (total_rows + tp_size - 1) // tp_size if tp_size > 0 else 0
+        if (
+            state is not None
+            and tp_size > 1
+            and total_rows > 0
+            and ctx.cudagraph_runtime_mode != CUDAGraphMode.PIECEWISE
+            and ctx.ubatch_slices is None
+            and dbo_current_ubatch_token_offset() == 0
+            and max_shard_rows <= state.max_buffer_rows
+        ):
+            if local_rows <= 0:
+                return topk_ids[:0]
+            prepare_num_tokens = (
+                int(prepare.num_tokens) if comm_type != MoECommType.ALLTOALL and prepare.replace_allreduce else None
+            )
+            gather = DeferredRoutingGather(
+                comm_type=comm_type,
+                tp_size=tp_size,
+                total_rows=total_rows,
+                shard_rows=topk_ids.shape[0],
+                local_rows=local_rows,
+                replace_allreduce=bool(prepare.replace_allreduce),
+                prepare_num_tokens=prepare_num_tokens,
+            )
+            if state.gather is None:
+                state.gather = gather
+            elif state.gather != gather:
+                raise ValueError(
+                    f"Inconsistent deferred Ascend routing layout within one forward: {state.gather} vs {gather}"
+                )
+            return topk_ids
 
         if tp_size > 1 and total_rows > 0:
             gathered = topk_ids.new_empty((total_rows, topk_ids.shape[1]))
