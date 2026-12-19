@@ -25,9 +25,9 @@ def configure_kv_transfer(config) -> None:
 def register_model():
     # Keep the plugin usable with vLLM pins predating vllm-project/vllm#75716.
     if hasattr(ModelRegistry, "get_supported_archs") and "Mistral5ForCausalLM" in ModelRegistry.get_supported_archs():
-        from .mistral_large5.config import register_nano
+        from .mistral5.config import register_mistral5_nano
 
-        register_nano()
+        register_mistral5_nano()
 
     # Both upstream HY4 architecture names need the Ascend cache/Engram adapter.
     # String registrations keep model imports lazy in non-worker processes.

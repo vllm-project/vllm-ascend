@@ -4,7 +4,7 @@ from vllm.config import CompilationMode, CUDAGraphMode
 from vllm.model_executor.models.config import VerifyAndUpdateConfig
 
 
-class NanoConfig(VerifyAndUpdateConfig):
+class Mistral5NanoConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_model_config(model_config):
         config = model_config.hf_text_config
@@ -19,7 +19,7 @@ class NanoConfig(VerifyAndUpdateConfig):
             raise ValueError("Nano loads the original MXFP4 experts into BF16. Omit --quantization.")
         quant = model_config.model_arch_config.quantization_config
         if quant and quant.get("quant_method") != "mistral5":
-            raise ValueError("Nano requires the original Mistral5 MXFP4 checkpoint")
+            raise ValueError("Nano requires the original Mistral 5 MXFP4 checkpoint")
 
         if config.index_topk != 2048 or model_config.max_model_len > config.index_topk:
             raise ValueError("Nano dense MQA requires --max-model-len 2048 or less (prompt plus output)")
@@ -70,10 +70,13 @@ class NanoConfig(VerifyAndUpdateConfig):
         # vLLM runs the shared hybrid cache hook after this model-specific hook.
 
 
-def register_nano():
+def register_mistral5_nano():
     from vllm import ModelRegistry
     from vllm.model_executor.models.config import register_model_config
 
     for task in ("CausalLM", "ConditionalGeneration"):
-        register_model_config(f"Mistral5For{task}", NanoConfig)
-    ModelRegistry.register_model("Mistral5ForCausalLM", "vllm_ascend.models.mistral_large5.model:AscendNanoForCausalLM")
+        register_model_config(f"Mistral5For{task}", Mistral5NanoConfig)
+    # The upstream Pixtral wrapper resolves its text decoder through ModelRegistry.
+    ModelRegistry.register_model(
+        "Mistral5ForCausalLM", "vllm_ascend.models.mistral5.model:AscendMistral5NanoForCausalLM"
+    )
