@@ -40,6 +40,7 @@ class MooncakeHeartbeatThread(threading.Thread):
         self.interval = interval
         self.requests: dict[str, tuple[str, int, str]] = {}
         self.state_lock = threading.Lock()
+        self.sending = False
         self.stop_event = threading.Event()
         self.wake_event = threading.Event()
 
@@ -74,6 +75,7 @@ class MooncakeHeartbeatThread(threading.Thread):
                     if now >= next_send:
                         with self.state_lock:
                             requests = list(self.requests.values())
+                            self.sending = bool(requests or peers)
                         groups: dict[tuple[str, int], set[str]] = defaultdict(set)
                         for host, port, remote_id in requests:
                             groups[host, port].add(remote_id)
@@ -130,6 +132,8 @@ class MooncakeHeartbeatThread(threading.Thread):
                                 exc,
                             )
                             self._close_peer(peers.pop(endpoint), poller)
+                    with self.state_lock:
+                        self.sending = any(p.pending or p.ack_deadline for p in peers.values())
                     if peers:
                         poller.poll(100)
                     else:
