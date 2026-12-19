@@ -4,7 +4,7 @@ Source: `vllm_ascend/ops/triton/rope.py` (host wrapper: `rope_forward_triton_sis
 
 ## Description
 
-- **Function**: Single-input single-output (SISO) variant of [`_triton_rope`](./rope.md): applies rotary position embedding (RoPE) **in place** to one `[num_tokens, num_heads, head_dim]` tensor instead of a Q/K pair. It supports partial rotary (`rope_dim != head_dim`), NeoX and GPT-J (interleaved) styles, and either a pre-selected `cos`/`sin` pair or `cos_sin_cache` + `positions`. It is used by the SFA (sparse flash attention) path in `vllm_ascend/attention/sfa_v1.py`, where the lightweight Q and K projections are rotated one tensor at a time.
+- **Function**: Single-input single-output (SISO) variant of [`_triton_rope`](./rope.md): applies rotary position embedding (RoPE) **in place** to one `[num_tokens, num_heads, head_dim]` tensor instead of a Q/K pair. It supports partial rotary (`rope_dim != head_dim`), NeoX and GPT-J (interleaved) styles, and either a pre-selected `cos`/`sin` pair or `cos_sin_cache` + `positions`. The SFA (sparse flash attention) indexer in `vllm_ascend/attention/indexer.py` rotates its Q and K projections separately with an explicit `rope_dim`.
 - **Formula**: For each token row `m`, each head, and the first `rope_dim` elements of the head (the remaining `head_dim - rope_dim` elements are left untouched):
 
     ```text
@@ -17,8 +17,8 @@ Source: `vllm_ascend/ops/triton/rope.py` (host wrapper: `rope_forward_triton_sis
 
     with `o1` written back to the position of `x1` and `o2` to the position of `x2`; `cos(m)`, `sin(m)` are the `rope_dim / 2` rotation coefficients of position `m`, loaded in fp32.
 - **Algorithm flow** (processed row by row, independently):
-  1. Host side (`rope_forward_triton_siso`): use `qk` directly when it is contiguous, otherwise create a contiguous copy, then read `num_tokens, n_head, head_dim`, assert `rope_dim <= head_dim`, and pad both the head count and the rotary dimension to powers of two (`pad_n_head = next_power_of_2(n_head)`, `pad_rope_dim = next_power_of_2(rope_dim)`). The grid is a persistent `n_row = min(num_tokens, get_vectorcore_num())` programs.
-  2. Host side: select the rotation-table mode — `cos_sin_cache` + `positions` (`USE_COS_SIN=True`) or a pre-selected `cos`/`sin` pair (`USE_COS_SIN=False`, with `rope_dim` inferred as `cos.shape[-1] * 2` when `rope_dim == -1`). Passing neither raises `ValueError`.
+  1. Host side (`rope_forward_triton_siso`): use `qk` directly when it is contiguous, otherwise create a contiguous copy, then read `num_tokens, n_head, head_dim` and pad the head count (`pad_n_head = next_power_of_2(n_head)`). The grid is a persistent `n_row = min(num_tokens, get_vectorcore_num())` programs.
+  2. Host side: choose the complete `cos_sin_cache` + `positions` pair first, or use the complete `cos`/`sin` pair and view each table as `[num_tokens, -1]`. If `rope_dim` is omitted or equals `-1`, use the cache's last dimension or twice the reshaped cosine row width, respectively. Validate the resulting dimension, then compute `pad_rope_dim = next_power_of_2(rope_dim)` for the launch.
   3. Kernel side: each program strides over the token rows with `for row_idx in tl.range(pid, num_tokens, num_programs)`, so a fixed grid covers any `num_tokens`.
   4. Kernel side: load the rotation coefficients of the row in fp32. With `USE_COS_SIN=True`, `pos_idx = positions[row_idx]` indexes `cos_sin_cache`, whose row holds `[cos(0 : rope_dim // 2), sin(rope_dim // 2 : rope_dim)]`; otherwise `cos`/`sin` are indexed by `row_idx`. `cos_mask = arange(0, pad_rope_dim // 2) < rope_dim // 2` masks the padding lanes.
   5. Kernel side: load the two rotation halves for **all** heads of the row at once as a `[pad_n_h, pad_rope_dim // 2]` tile. The offsets differ per style: NeoX uses `head * hd + i` and `head * hd + i + rope_dim // 2`; GPT-J uses `head * hd + 2 * i` and `head * hd + 2 * i + 1`. The mask `(head < n_h) & (i < rope_dim // 2)` disables the padded heads and lanes.
@@ -28,18 +28,18 @@ Source: `vllm_ascend/ops/triton/rope.py` (host wrapper: `rope_forward_triton_sis
 ## Parameters
 
 > [!NOTE]
-> All parameters are required.
+> The table lists kernel arguments. The wrapper supplies the launch parameters and passes `None` for unused input pointers and strides.
 
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |
 | --- | --- | --- | --- | --- |
 | `qk_ptr` | Input / Output (in place) | Tensor to rotate `[num_tokens, n_h, hd]`, contiguous; rotated in place and returned | fp16 / bf16 / fp32 | ND |
 | `qk_row_stride` | Input (attribute) | Row stride of `qk` (`qk.stride(0)`, i.e. `n_h * hd`) | int32 | scalar |
-| `cos_ptr` | Input | Position-selected cosine table `[num_tokens, rope_dim // 2]`; `None` when `USE_COS_SIN=True` | fp16 / bf16 / fp32 | ND |
+| `cos_ptr` | Input | Position-selected cosines, first `rope_dim // 2` entries of each row; `None` when `USE_COS_SIN=True` | fp16 / bf16 / fp32 | ND |
 | `cos_row_stride` | Input (attribute) | Row stride of `cos`; `None` when `USE_COS_SIN=True` | int32 | scalar |
-| `sin_ptr` | Input | Position-selected sine table `[num_tokens, rope_dim // 2]`; `None` when `USE_COS_SIN=True` | fp16 / bf16 / fp32 | ND |
+| `sin_ptr` | Input | Position-selected sines, first `rope_dim // 2` entries of each row; `None` when `USE_COS_SIN=True` | fp16 / bf16 / fp32 | ND |
 | `sin_row_stride` | Input (attribute) | Row stride of `sin`; `None` when `USE_COS_SIN=True` | int32 | scalar |
-| `cos_sin_ptr` | Input | Raw rotation cache `[max_position_embeddings, rope_dim]`, each row being `[cos, sin]`; `None` when `USE_COS_SIN=False` | fp16 / bf16 / fp32 | ND |
-| `cos_sin_row_stride` | Input (attribute) | Row stride of `cos_sin_cache` (`rope_dim`); `None` when `USE_COS_SIN=False` | int32 | scalar |
+| `cos_sin_ptr` | Input | Packed cache, one row per position with `rope_dim // 2` cosines followed immediately by the same number of sines; `None` when `USE_COS_SIN=False` | fp16 / bf16 / fp32 | ND |
+| `cos_sin_row_stride` | Input (attribute) | `cos_sin_cache.stride(0)`, measured in elements; `None` when `USE_COS_SIN=False` | int32 | scalar |
 | `pos_ptr` | Input | Token positions `[num_tokens]` used to index `cos_sin_cache`; `None` when `USE_COS_SIN=False` | int64 | ND |
 | `num_tokens` | Input (attribute) | Number of token rows to process | int32 | scalar |
 | `n_h` | Input (attribute) | Number of heads of `qk`, compile-time `constexpr` | int32 | scalar |
@@ -54,28 +54,32 @@ Source: `vllm_ascend/ops/triton/rope.py` (host wrapper: `rope_forward_triton_sis
 ## Constraints
 
 - `qk` must be 3-D `[num_tokens, n_head, head_dim]`. An already-contiguous input is modified in place. For a non-contiguous input, the wrapper creates and rotates a contiguous copy instead, so the caller's original view is unchanged and the returned tensor must be used.
-- `rope_dim <= head_dim` (asserted by the wrapper) and `rope_dim` must be even; when `rope_dim < head_dim` the trailing `head_dim - rope_dim` elements of every head are passed through unchanged.
-- Exactly one rotation-table mode must be supplied: `cos_sin_cache` together with `positions` (then `positions.shape[0] == num_tokens`), or `cos` and `sin` together (then `cos.shape[0] == sin.shape[0] == num_tokens`); otherwise the wrapper raises `ValueError`.
-- With `cos`/`sin`, each row holds `rope_dim // 2` coefficients (they must not be duplicated to `rope_dim`). Unlike `rope_forward_triton`, `rope_forward_triton_siso` must be called with an explicit `rope_dim`: it computes `pad_rope_dim` before the `rope_dim == -1` inference, so the `-1` default would propagate an invalid padded dimension to the kernel. With `cos_sin_cache`, `rope_dim` must additionally be a power of two because the kernel starts the sine load at `pad_rope_dim // 2`, not at `rope_dim // 2`.
+- The resolved `rope_dim` must be positive, even, and at most `head_dim`. Each separate coefficient row must have at least `rope_dim // 2` columns, and a packed cache row must have at least `rope_dim` columns. A dimension or row width outside these limits raises `ValueError` before rotary padding and launch. For partial rotation the kernel leaves the trailing `head_dim - rope_dim` elements of each head untouched.
+- Cache mode requires one position per token. The wrapper makes strided position vectors contiguous before passing them to the kernel. An incomplete cache pair falls back to separate tables if both are supplied. Each separate table must have `num_tokens` rows and support the `view(num_tokens, -1)` operation. Passing neither complete pair raises `ValueError`.
+- The wrapper raises `ValueError` if the selected coefficient tables have a column stride other than 1. Rows may have trailing padding. With separate tables, pass an explicit dimension to read only the first `rope_dim // 2` coefficients of each row. In cache mode the effective dimension determines the split between cosines and sines, even with an explicit dimension and a larger row stride. For example, at `rope_dim=96` the sines start at column 48. Padding the rotary dimension to 128 gives 64 lanes per half, of which the kernel masks the last 16.
 - `positions` values must be within `[0, cos_sin_cache.shape[0])`; they are loaded as `int64`.
-- All heads of a row are processed in a single `[pad_n_h, pad_rope_dim // 2]` tile — unlike `_triton_rope`, there is no head tiling — so `n_head * rope_dim` (rounded up to powers of two) must fit into UB. The operator therefore targets small head counts, such as the single-head lightweight K/Q of the SFA path (`n_head = 1`, `head_dim = 128`); a large `n_head` combined with a large `head_dim` can overflow UB.
+- All heads of a row are processed in a single `[pad_n_h, pad_rope_dim // 2]` tile, so the tile and its intermediates must fit in unified buffer (UB). The SFA indexer's K projection has a single head. Larger head counts and rotary dimensions can exceed the available UB.
 - Rotation is computed in fp32 and cast back to the input dtype on store.
 - `num_tokens` is dynamic (the grid is capped by the vector-core count and the kernel strides over rows), so the kernel is graph-mode friendly: the launch grid does not depend on runtime tensor values, and no host synchronization occurs inside.
 
 ## Origin and Differences
 
-- **Origin**: Developed for vllm-ascend, derived from `_triton_rope` in the same file (which implements the vLLM `rotary_embedding` custom op); it replaces the `torch.split` + `torch_npu.npu_rotary_mul` + `torch.cat` chain in the SFA lightweight-index path of `vllm_ascend/attention/sfa_v1.py`.
+- **Origin**: Developed for vllm-ascend, derived from `_triton_rope` in the same file (which implements the vLLM `rotary_embedding` custom op). The SFA indexer uses the SISO wrapper in its Triton path and `torch_npu.npu_rotary_mul` in its fallback.
 - **Differences**:
     - NPU adaptation for performance: rotates a single tensor in place with a persistent grid of `min(num_tokens, get_vectorcore_num())` programs and an inner row-stride loop; the whole row (all heads) is handled in one tile, which removes the head-loop overhead for the small-head-count SFA case, and the in-place update removes the split/concat copies of the `npu_rotary_mul` path;
     - Modified for a specific vllm-ascend logic or different input parameters: single input / single output instead of the Q+K pair, so callers that rotate Q and K in separate steps (SFA `q_li` / `k_li`) do not have to build a dummy tensor; keeps the same `cos_sin_cache` + `positions` and pre-selected `cos`/`sin` dual interface, the partial-rotary pass-through, and the NeoX / GPT-J switch as `_triton_rope`.
 
 ## Test Cases
 
+`test_rope_siso.py` exercises separate tables and packed caches with omitted, `-1`, and explicit dimensions. Small-head cases cover rotary dimensions 64, 96, and 128, both rotation styles, and fp16/bf16. Two focused cases use strided positions and separate tables wider than the explicit rotation requires. Each result is compared with an independent PyTorch reference at `atol=rtol=1e-3`. The unrotated tail must match exactly, and the output must share the contiguous input's storage. CPU tests inspect launch arguments to cover reshaping, input priority, and rejection of invalid dimensions, short rows, and mismatched token counts before rotary padding and launch.
+
 > [!NOTE]
 > Single-operator accuracy test cases are placed under `tests/e2e/nightly/single_node/ops/singlecard_ops/triton`.
 
-`test_rotary_embedding_triton_kernel_siso` in `tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_rope.py` compares the kernel against a PyTorch-native reference over `head_size` of `64` and `128` (the SFA lightweight head dimension), `rotary_dim` of `32` and `64` (partial rotary, matching `qk_rope_head_dim`), `num_heads = 64`, `num_tokens` of `1, 4, 8, 16, 1024` (decode through prefill), both `is_neox_style` values, and bf16/fp16. Accuracy comparison uses the unified tolerance for this element-wise fp32-accumulating operator: `atol=rtol=1e-3`.
+`test_rotary_embedding_triton_kernel_siso` in the same nightly directory also compares explicit dimensions at 64 heads with a PyTorch reference. Some large-head cases are skipped on A2/A3 for UB capacity.
 
 ```bash
+pytest -sv tests/ut/ops/test_rope_siso.py
+pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_rope_siso.py
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_rope.py -k "siso"
 ```

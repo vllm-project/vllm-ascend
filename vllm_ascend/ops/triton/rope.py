@@ -660,6 +660,14 @@ def rope_forward_triton(
     return q, k
 
 
+def _siso_rope_padding(rope_dim: int, head_dim: int, table_capacity: int) -> int:
+    if not 0 < rope_dim <= head_dim or rope_dim % 2 != 0:
+        raise ValueError(f"rope_dim must be positive, even, and at most head_dim ({head_dim}), got {rope_dim}")
+    if rope_dim > table_capacity:
+        raise ValueError(f"coefficient rows support a rotary dimension of at most {table_capacity}, got {rope_dim}")
+    return triton.next_power_of_2(rope_dim)
+
+
 def rope_forward_triton_siso(
     qk: torch.Tensor,
     cos: torch.Tensor = None,
@@ -673,15 +681,20 @@ def rope_forward_triton_siso(
         qk = qk.contiguous()
 
     num_tokens, n_head, head_dim = qk.shape
-    assert rope_dim <= head_dim
-    pad_rope_dim = triton.next_power_of_2(rope_dim)
     pad_n_head = triton.next_power_of_2(n_head)
     BLOCK_SIZE = pad_n_head
     num_vectorcore = get_vectorcore_num()
     n_row = min(num_tokens, num_vectorcore)
 
     if cos_sin_cache is not None and positions is not None:
-        assert positions.shape[0] == num_tokens
+        if positions.shape[0] != num_tokens:
+            raise ValueError("positions and qk must contain the same number of tokens")
+        if cos_sin_cache.stride(-1) != 1:
+            raise ValueError("cos_sin_cache must have unit column stride")
+        cache_width = cos_sin_cache.shape[-1]
+        if rope_dim == -1:
+            rope_dim = cache_width
+        pad_rope_dim = _siso_rope_padding(rope_dim, head_dim, cache_width)
         _triton_rope_siso[(n_row,)](
             qk,
             qk.stride(0),
@@ -691,7 +704,7 @@ def rope_forward_triton_siso(
             None,
             cos_sin_cache,
             cos_sin_cache.stride(0),
-            positions,
+            positions.contiguous(),
             num_tokens,
             n_head,
             head_dim,
@@ -703,13 +716,16 @@ def rope_forward_triton_siso(
             USE_COS_SIN=True,
         )
     elif cos is not None and sin is not None:
-        assert cos.shape[0] == num_tokens and sin.shape[0] == num_tokens
+        if cos.shape[0] != num_tokens or sin.shape[0] != num_tokens:
+            raise ValueError("cos, sin, and qk must contain the same number of tokens")
         cos = cos.view(num_tokens, -1)
         sin = sin.view(num_tokens, -1)
+        if cos.stride(-1) != 1 or sin.stride(-1) != 1:
+            raise ValueError("cos and sin must have unit column stride")
+        cos_width = cos.shape[1]
         if rope_dim == -1:
-            # If rope_dim is not specified, we assume that input cos/sin is not
-            # duplicated to rope_dim, which means rope_dim == cos.shape[-1] * 2
-            rope_dim = cos.shape[-1] * 2
+            rope_dim = cos_width * 2
+        pad_rope_dim = _siso_rope_padding(rope_dim, head_dim, 2 * min(cos_width, sin.shape[1]))
         _triton_rope_siso[(n_row,)](
             qk,
             qk.stride(0),
