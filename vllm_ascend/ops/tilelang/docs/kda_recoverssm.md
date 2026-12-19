@@ -42,7 +42,7 @@
 
 ## Test Cases
 
-The tests compare BF16 and FP32 records against an independent FP64 recurrence, check copied data and write boundaries, and apply the operator accuracy criteria. They cover multilayer graph replay for every window from 2 to 8, a near-unit decay that rounds to one in BF16, and capture-miss fallback.
+The tests compare BF16 and FP32 records against an independent FP64 recurrence, check copied data and write boundaries, and apply the operator accuracy criteria. They cover multilayer graph replay for representative window sizes 2, 4 and 8, a near-unit decay that rounds to one in BF16, and capture-miss fallback.
 
 ```bash
 pytest -q tests/e2e/nightly/single_node/ops/tilelang/test_kda_recoverssm.py
