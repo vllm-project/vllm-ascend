@@ -1,0 +1,7 @@
+pr: 26113
+entries:
+  - category: bugfix
+    text: >-
+      Removed the A3-only ASCEND_ENABLE_USE_FABRIC_MEM export from the
+      Qwen4 A2 PD separation example, which made Mooncake initialization
+      fail on A2.
