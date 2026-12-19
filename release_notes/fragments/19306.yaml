@@ -1,0 +1,7 @@
+pr: 19306
+entries:
+  - category: bugfix
+    text: >-
+      Model Runner V2 now preserves dense token history for custom speculative
+      decoders and the full lookahead buffer for multi-module MTP during
+      chunked prefill.

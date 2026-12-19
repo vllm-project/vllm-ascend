@@ -5,6 +5,18 @@ the CI maintainers (see CODEOWNERS). Entries cite stable IDs (`L2-ci#slug`).
 
 ## Workflow authoring
 
+- `L2-ci#minimize-job-count` [Default: SHOULD-FIX]: Keep the number of jobs as small as possible to
+  minimize runner and container creation/teardown overhead. Merge sequential lightweight
+  orchestration steps (context resolution, path/language detection, comment replies, in-place
+  gate evaluation) and mutually exclusive mode jobs instead of splitting them across separate
+  jobs, and omit `container:` on jobs that only need host stdlib/CLI tools (the explicit
+  exception to `L2-ci#container-contract`: name the host tools the job relies on).
+- `L2-ci#skip-by-default-and-gate-triggers` [Default: MUST-FIX]: Do not run jobs by default when
+  they are not needed; conserve runner capacity through explicit, controlled triggers (slash
+  commands such as `/ci run`, `/ci e2e`, `/image build`, `/review` paired with passive
+  authorization labels) rather than broad automatic triggers (`synchronize`, `labeled`, or
+  unfiltered PR/push events). Filter at the job `if:` level — never allocate a runner only to
+  skip its steps.
 - `L2-ci#self-hosted-bot-jobs` [Default: SHOULD-FIX]: Bot/orchestration jobs run on the self-hosted
   CPU pool (`linux-amd64-cpu-2-hk` and friends). Never place bot jobs on
   GitHub-hosted runners, and never let them consume NPU machines.

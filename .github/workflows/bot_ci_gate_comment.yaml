@@ -23,11 +23,9 @@ name: CI Gate Comment
 # GITHUB_TOKEN under `pull_request`, so the ci-gate job itself cannot post
 # comments. `workflow_run` always runs in the base repository context with
 # the base workflow file and a writable token, for same-repo and fork PRs
-# alike. This workflow never checks out or executes code from the PR. The
-# gate-result artifact fields are validated before use: the PR number comes
-# from the workflow_run event context and the artifact must agree with it,
-# the conclusion is enum-checked, the head SHA must be a full 40-hex value,
-# and the reason is rendered inside a dynamically sized code fence.
+# alike. This workflow never checks out or executes code from the PR.
+# The bot checks the result against the triggering workflow and live PR
+# before posting a comment or reconciling the gate.
 
 on:
   workflow_run:
@@ -53,9 +51,11 @@ concurrency:
   # they pile up in the runner queue) or by pull_requests[0].number (that array
   # is unreliable/empty for workflow_run, which would collapse every PR into
   # one group and cancel unrelated PRs' comments).
+  # Refresh runs share the default branch SHA across unrelated PRs.
   # Ignored labels must not cancel the comment for a real gate verdict.
   group: >-
-    ci-gate-comment-${{ startsWith(github.event.workflow_run.display_title, 'E2E (ignored label): ')
+    ci-gate-comment-${{ (github.event.workflow_run.event == 'workflow_run' ||
+      startsWith(github.event.workflow_run.display_title, 'E2E (ignored label): '))
       && format('run-{0}', github.event.workflow_run.id) || github.event.workflow_run.head_sha }}
   cancel-in-progress: true
 
@@ -98,9 +98,6 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           RUN_URL: ${{ github.event.workflow_run.html_url }}
-          TRIGGER_WORKFLOW: ${{ github.event.workflow_run.name }}
-          TRIGGER_RUN_ID: ${{ github.event.workflow_run.id }}
-          TRIGGER_HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
         run: |
           python3 - <<'PY'
           import json
@@ -128,24 +125,25 @@ jobs:
           repo = os.environ["GITHUB_REPOSITORY"]
           token = os.environ["GH_TOKEN"]
 
-          # The PR number is derived from the workflow_run context
-          # (head_branch is the PR merge ref for both triggering workflows)
-          # and the artifact must agree with it; a mismatching or malformed
-          # artifact is skipped whole.
-          head_branch = os.environ.get("TRIGGER_HEAD_BRANCH") or ""
-          pr = None
-          prefix = "refs/pull/"
-          for suffix in ("/merge", "/head"):
-              if head_branch.startswith(prefix) and head_branch.endswith(suffix):
-                  number = head_branch[len(prefix) : -len(suffix)]
-                  if number.isdigit():
-                      pr = int(number)
-          if pr is None:
-              print("cannot resolve the PR from the triggering run; skipping")
+          with open(os.environ["GITHUB_EVENT_PATH"]) as f:
+              event = json.load(f)
+          trigger = event["workflow_run"]
+          source_repo = (trigger.get("head_repository") or {}).get("id")
+          refresh = (
+              trigger["event"] == "workflow_run"
+              and trigger["path"] == ".github/workflows/bot_ci_gate_refresh.yaml"
+              and source_repo == event["repository"]["id"]
+          )
+          if not refresh and (
+              trigger["event"] != "pull_request"
+              or trigger["path"] != ".github/workflows/pr_test.yaml"
+          ):
+              print("unexpected gate result producer; skipping")
               sys.exit(0)
-          shipped_pr = result.get("pr")
-          if not isinstance(shipped_pr, int) or isinstance(shipped_pr, bool) or shipped_pr != pr:
-              print("gate result names a different PR than the triggering run; skipping")
+
+          pr = result.get("pr")
+          if type(pr) is not int or pr <= 0:
+              print("invalid PR number; skipping")
               sys.exit(0)
           conclusion = result.get("conclusion")
           # Values a legitimate producer can emit: the gate job packages
@@ -161,7 +159,8 @@ jobs:
               and len(head_sha) == 40
               and all(c in "0123456789abcdef" for c in head_sha)
           ):
-              head_sha = None
+              print("invalid gate result head SHA; skipping")
+              sys.exit(0)
           reason = result.get("reason")
           if not isinstance(reason, str):
               reason = ""
@@ -184,7 +183,7 @@ jobs:
           # check that does not exist. A "notice" result is the expected
           # no-CI-run-yet flow (review on a commit pushed without /run);
           # it is guidance, not a malfunction.
-          if os.environ.get("TRIGGER_WORKFLOW") == "CI Gate Refresh":
+          if refresh:
               if conclusion == "notice":
                   title = "The review-triggered ci-gate retrigger has no CI run to re-run yet."
               else:
@@ -261,16 +260,25 @@ jobs:
                           continue
                       raise
 
-          # Staleness guard: `workflow_run` fires for runs of ANY commit on
-          # this PR. If newer commits were pushed while this run was in
-          # flight, its verdict is outdated - acting on it could delete a
-          # comment or state a failure that no longer applies to the
-          # current head. Newer runs will handle the current head instead.
-          current_head = api(f"/repos/{repo}/pulls/{pr}")["head"]["sha"]
-          if head_sha and current_head != head_sha:
-              print(f"result is for stale head {head_sha[:7]} "
-                    f"(current: {current_head[:7]}); skipping")
+          # A refresh runs on the default branch and reports the PR and SHA
+          # it resolved. E2E runs carry the contributor's head, even for
+          # forks where GitHub leaves pull_requests empty.
+          pull = api(f"/repos/{repo}/pulls/{pr}")
+          head = pull["head"]
+          if pull["state"] != "open" or head["sha"] != head_sha:
+              print("closed PR or stale gate result; skipping")
               sys.exit(0)
+          if not refresh:
+              associated = trigger.get("pull_requests") or []
+              if (
+                  trigger["head_sha"] != head_sha
+                  or trigger["head_branch"] != head["ref"]
+                  or source_repo is None
+                  or source_repo != (head.get("repo") or {}).get("id")
+                  or (associated and all(item["number"] != pr for item in associated))
+              ):
+                  print("gate result does not match the triggering pull request; skipping")
+                  sys.exit(0)
 
           # Reconciliation of the nightly-failure label: the nightly-result
           # bot re-runs the ci-gate job whenever the label changes, but
@@ -285,7 +293,7 @@ jobs:
           # nightly line is dropped from the comment below.
           NIGHTLY_LINE = "The 'nightly-failure' label is set"
           if (
-              os.environ.get("TRIGGER_WORKFLOW") == "E2E"
+              not refresh
               and conclusion == "failure"
               and any(NIGHTLY_LINE in line for line in reason.splitlines())
           ):
@@ -303,7 +311,7 @@ jobs:
                   if "nightly-failure" not in {label["name"] for label in live_labels}:
                       lines = [line for line in reason.splitlines() if line.strip()]
                       if all(NIGHTLY_LINE in line for line in lines):
-                          gate_job = find_gate_job(os.environ["TRIGGER_RUN_ID"])
+                          gate_job = find_gate_job(trigger["id"])
                           if gate_job and gate_job.get("status") != "completed":
                               # A re-run is already in flight (the nightly bot or
                               # a concurrent reconciliation); its completion
@@ -366,7 +374,7 @@ jobs:
               # label. The warning comment below is the visible mitigation;
               # the next clean gate re-run (new push, nightly bot, review
               # retrigger) enforces the label.
-              if os.environ.get("TRIGGER_WORKFLOW") == "E2E" and not label_check_failed:
+              if not refresh and not label_check_failed:
                   try:
                       live_labels = api(f"/repos/{repo}/issues/{pr}/labels?per_page=100")
                   except (urllib.error.HTTPError, urllib.error.URLError, OSError) as error:
@@ -374,7 +382,7 @@ jobs:
                             "cannot confirm the nightly-failure gate is clear")
                   else:
                       if "nightly-failure" in {label["name"] for label in live_labels}:
-                          gate_job = find_gate_job(os.environ["TRIGGER_RUN_ID"])
+                          gate_job = find_gate_job(trigger["id"])
                           if gate_job and gate_job.get("status") == "completed":
                               print("the ci-gate passed but the nightly-failure label is still "
                                     "set; re-running the gate so it re-reads the live label")
@@ -388,13 +396,11 @@ jobs:
                   warned_at = datetime.now(CN_TZ).strftime("%Y-%m-%d %H:%M UTC+8")
                   warning = (
                       f"{marker}\n"
-                      f"*Last updated: {warned_at} for commit "
-                      f"`{(head_sha or '')[:7]}`.*\n\n"
-                      "**Warning: the ci-gate could not read the PR labels.** The "
-                      "`nightly-failure` gate was not enforced by this run, so the "
-                      "check may pass while a nightly run is still failing. See the "
-                      f"[workflow run]({run_url}) for the API error; re-run the gate "
-                      "once the GitHub API recovers."
+                      f"> [!WARNING]\n"
+                      f"> **🤖 vLLM Ascend Bot · `ci-gate` label check bypassed** "
+                      f"(`{head_sha[:7]}` · {warned_at})\n"
+                      "> Could not read the PR labels, so the `nightly-failure` gate was not enforced. "
+                      f"See the [workflow run]({run_url}) for the API error; re-run the gate once the GitHub API recovers."
                   )
                   if old_id:
                       if warning == old_body:
@@ -419,12 +425,11 @@ jobs:
                   resolved_at = datetime.now(CN_TZ).strftime("%Y-%m-%d %H:%M UTC+8")
                   resolved = (
                       f"{marker}\n"
-                      f"*Last updated: {resolved_at} for commit "
-                      f"`{(head_sha or '')[:7]}`.*\n\n"
-                      f"~~ci-gate failed~~ **Resolved: the ci-gate passed** for "
-                      f"commit {(head_sha or '')[:7]}. Keeping this comment so the "
-                      "history stays visible; it will be updated again if a "
-                      "later run on this commit fails."
+                      f"> [!TIP]\n"
+                      f"> **🤖 vLLM Ascend Bot · `ci-gate` passed** "
+                      f"(`{head_sha[:7]}` · {resolved_at})\n"
+                      f"> ~~ci-gate failed~~ Resolved for commit `{head_sha[:7]}`. "
+                      "This comment is kept for history and will update in place if a later run fails."
                   )
                   if resolved == old_body:
                       print("passed state unchanged; existing comment already up to date")
@@ -436,42 +441,32 @@ jobs:
                   print("gate passed; no failure comment to update")
               sys.exit(0)
 
-          # The gate aggregates every problem before failing, so the reason
-          # is often multi-line. Render it inside a code fence sized to
-          # outlast any backtick run inside the text, so it renders
-          # literally.
-          longest_backticks = 0
-          run = 0
-          for ch in reason:
-              run = run + 1 if ch == "`" else 0
-              longest_backticks = max(longest_backticks, run)
-          fence = "`" * max(3, longest_backticks + 1)
-          fenced_reason = f"{fence}text\n{reason}\n{fence}"
+          # Render each gate failure line as a wrapped bullet inside the
+          # alert card instead of a code fence so long messages wrap cleanly
+          # without horizontal scrollbars.
+          reason_lines = [line.strip() for line in reason.splitlines() if line.strip()]
+          bullet_reason = "\n".join(
+              f"> - {line.replace('<', '&lt;').replace('>', '&gt;')}"
+              for line in reason_lines
+          )
           # Freshness stamp: the comment is updated in place (edits are
           # silent and sink down the timeline), so the reader needs to see
           # at a glance whether it describes the current head or a stale
           # verdict from an older push.
           updated_at = datetime.now(CN_TZ).strftime("%Y-%m-%d %H:%M UTC+8")
-          freshness = (
-              f"*Last updated: {updated_at} for commit "
-              f"`{(head_sha or '')[:7]}`.*"
-          )
           body = (
               f"{marker}\n"
-              f"{freshness}\n\n"
-              f"**{title}** Reason:\n\n"
-              f"{fenced_reason}\n\n"
-              f"See the [workflow run]({run_url}) for full logs. This "
-              "comment is updated in place on each new failure and "
-              "marked as passed once the gate passes (it is kept for "
-              "history, not deleted)."
+              f"> [!CAUTION]\n"
+              f"> **🤖 vLLM Ascend Bot · {title}** (`{head_sha[:7]}` · {updated_at})\n"
+              f"> See [workflow run]({run_url}) for full logs. This comment updates in place and turns green once resolved.\n"
+              ">\n"
+              f"{bullet_reason}"
           )
           if label_check_failed:
               body += (
-                  "\n\n**Warning:** this run could not read the PR labels, so the "
-                  "`nightly-failure` gate was not enforced; the check may pass "
-                  "while a nightly run is still failing. Re-run it once the "
-                  "GitHub API recovers."
+                  "\n\n> [!WARNING]\n"
+                  "> **🤖 vLLM Ascend Bot** · `nightly-failure` label check bypassed\n"
+                  "> Could not read the PR labels in this run; re-run the gate once the GitHub API recovers."
               )
           # Per-file CODEOWNERS details: files still missing owner
           # approvals (with the exact owners to ask) and files with no
@@ -485,52 +480,82 @@ jobs:
               except OSError:
                   return []
 
+          def render_collapsible(summary_label, items, *, threshold=5):
+              listing = "\n".join(items)
+              if len(items) > threshold:
+                  return (
+                      f"\n\n<details>\n<summary>{summary_label}</summary>\n\n"
+                      f"{listing}\n\n</details>"
+                  )
+              return f"\n\n{listing}"
+
           coverage_errors = read_detail("coverage_errors.txt")
           if coverage_errors:
-              listing = "\n".join(f"- {line}" for line in coverage_errors)
+              items = [f"- {line}" for line in coverage_errors]
               body += (
-                  "\n\n**CODEOWNERS health issues** (these block every "
-                  "PR until fixed):\n"
-                  f"{listing}"
+                  "\n\n**CODEOWNERS health issues** (block every PR until fixed):"
+                  + render_collapsible(f"View all {len(items)} CODEOWNERS health issues", items)
               )
           approval_failures = read_detail("approval_failures.txt")
           if approval_failures:
-              listing = "\n".join(f"- {line}" for line in approval_failures)
+              # Group files by (status, reviewer set) so both pending change
+              # requests and missing approvals are visible at a glance.
+              approval_groups = {}
+              changes_sep = ": changes requested by "
+              waiting_sep = ": waiting for approval from one of: "
+              for line in approval_failures:
+                  if changes_sep in line:
+                      rest = line.split(changes_sep, 1)[1]
+                      reviewers = rest.split(";", 1)[0].strip()
+                      key = (0, "❌ Changes requested", reviewers)
+                  elif waiting_sep in line:
+                      reviewers = line.split(waiting_sep, 1)[1].strip()
+                      key = (1, "⏳ Waiting for approval", reviewers)
+                  else:
+                      key = (2, "⚠️ Action required", "See file details")
+                  approval_groups[key] = approval_groups.get(key, 0) + 1
+              rows = "\n".join(
+                  f"| {status} | {reviewers} | {count} file{'s' if count != 1 else ''} |"
+                  for (_, status, reviewers), count in sorted(
+                      approval_groups.items(), key=lambda kv: (kv[0][0], -kv[1], kv[0][2])
+                  )
+              )
               body += (
-                  "\n\n**Missing owner approvals.** Every changed file "
-                  "needs one approval from its CODEOWNERS owner(s):\n"
-                  f"{listing}"
+                  "\n\n**Owner approval status** (every changed file needs owner approval "
+                  "and no unresolved change requests):\n\n"
+                  "| Status | Reviewer(s) | Files |\n"
+                  "|---|---|---|\n"
+                  f"{rows}"
+              )
+              items = [f"- {line}" for line in approval_failures]
+              body += render_collapsible(
+                  f"View all {len(items)} file{'s' if len(items) != 1 else ''} requiring owner review",
+                  items,
               )
           self_owned = read_detail("self_owned_files.txt")
           if self_owned:
-              listing = "\n".join(f"- `{path}`" for path in self_owned)
+              items = [f"- `{path}`" for path in self_owned]
               body += (
-                  "\n\n**Self-owned modules touched.** The only CODEOWNERS "
-                  "owner of these files is the PR author, so no additional "
-                  "approval is required; consider adding a co-owner:\n"
-                  f"{listing}"
+                  "\n\n**Self-owned modules touched** (no extra approval required; consider adding a co-owner):"
+                  + render_collapsible(f"View all {len(items)} self-owned files", items)
               )
           unclaimed = read_detail("unclaimed_files.txt")
           if unclaimed:
-              listing = "\n".join(f"- `{path}`" for path in unclaimed)
+              items = [f"- `{path}`" for path in unclaimed]
               plural = "s" if len(unclaimed) != 1 else ""
               body += (
-                  f"\n\n**Unclaimed module{plural} touched "
-                  f"({len(unclaimed)} file{plural}).** These files have no "
-                  "CODEOWNERS owner yet, so no approval is required for "
-                  "them; maintainers will handle claiming:\n"
-                  f"{listing}"
+                  f"\n\n**Unclaimed module{plural} touched ({len(unclaimed)} file{plural})** "
+                  "(no approval required; maintainers will handle claiming):"
+                  + render_collapsible(f"View all {len(items)} unclaimed files", items)
               )
           ignored = read_detail("ignored_files.txt")
           if ignored:
-              listing = "\n".join(f"- `{path}`" for path in ignored)
+              items = [f"- `{path}`" for path in ignored]
               plural = "s" if len(ignored) != 1 else ""
               body += (
-                  f"\n\n**Codeowner approval ignored "
-                  f"({len(ignored)} file{plural}).** A maintainer waived "
-                  "these files from the approval gate with /ignore-owner; "
-                  "the waiver stays until /ignore-owner-clear replaces it:\n"
-                  f"{listing}"
+                  f"\n\n**Codeowner approval ignored ({len(ignored)} file{plural})** "
+                  "(waived via `/ci ignore-owner`; stays until `/ci ignore-owner clear`):"
+                  + render_collapsible(f"View all {len(items)} ignored files", items)
               )
 
           # First failure of this streak: post a fresh comment so it lands at

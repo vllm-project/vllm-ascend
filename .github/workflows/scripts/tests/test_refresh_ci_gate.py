@@ -33,7 +33,7 @@ DEFAULT_PAYLOAD = {
     "review_state": "approved",
     "review_action": "submitted",
     "reviewer": "alice",
-    "pr_number": 1,
+    "pr_number": "1",
     "pr_author": "yangqi",
     "base_ref": "main",
 }
@@ -85,6 +85,7 @@ class _FakeGitHub:
         files=None,
         codeowners="/vllm_ascend/quantization @alice\n",
         head_sha=SHA,
+        matching_prs=(1,),
         pr_author="yangqi",
         base_ref="main",
         contents_status=None,
@@ -95,6 +96,7 @@ class _FakeGitHub:
         self.files = files if files is not None else ["vllm_ascend/quantization/moe.py"]
         self.codeowners = codeowners
         self.head_sha = head_sha
+        self.matching_prs = matching_prs
         self.pr_author = pr_author
         self.base_ref = base_ref
         self.contents_status = contents_status
@@ -115,6 +117,22 @@ class _FakeGitHub:
 
         def urlopen(req, **_kw):
             url = req if isinstance(req, str) else req.full_url
+            if url == "https://api.github.com/graphql":
+                variables = json.loads(req.data)["variables"]
+                page = int(variables.pop("after", "0"))
+                assert variables == {"owner": "o", "repo": "r", "branch": "fix/feature"}
+                nodes = [
+                    {
+                        "number": number,
+                        "headRefOid": fake.head_sha,
+                        "author": {"login": fake.pr_author},
+                        "baseRefName": fake.base_ref,
+                    }
+                    for number in fake.matching_prs[page : page + 1]
+                ]
+                info = {"hasNextPage": len(fake.matching_prs) > page + 1, "endCursor": str(page + 1)}
+                pulls = {"nodes": nodes, "pageInfo": info}
+                return fake._respond({"data": {"repository": {"pullRequests": pulls}}})
             if not isinstance(req, str) and req.get_method() == "POST":
                 kind = fake._kind(url)
                 fake.posts.append((kind, url))
@@ -132,19 +150,8 @@ class _FakeGitHub:
                     raise urllib.error.HTTPError(url, fake.contents_status, "error", None, None)
                 payload = base64.b64encode(fake.codeowners.encode()).decode()
                 return fake._respond({"content": payload})
-            if "/commits/" in url and "/pulls" in url:
-                # The safety-net "which PR carries this commit" endpoint.
-                return fake._respond([{"number": 1}])
             if "/pulls/1/files" in url:
                 return fake._respond([{"filename": path} for path in fake.files])
-            if "/pulls/1" in url:
-                return fake._respond(
-                    {
-                        "head": {"sha": fake.head_sha},
-                        "user": {"login": fake.pr_author},
-                        "base": {"ref": fake.base_ref},
-                    }
-                )
             return fake._respond({})
 
         monkeypatch.setattr(urllib.request, "urlopen", urlopen)
@@ -153,12 +160,12 @@ class _FakeGitHub:
 @pytest.fixture
 def rerun_env(monkeypatch, tmp_path):
     # Only GitHub-generated context arrives as environment variables now:
-    # the head SHA and pull ref of the triggering run. Everything review-
+    # the head SHA and branch of the triggering run. Everything review-
     # related travels in the payload file (see write_payload).
     for key, value in [
         ("GITHUB_REPOSITORY", "o/r"),
         ("HEAD_SHA", SHA),
-        ("HEAD_BRANCH", "refs/pull/1/merge"),
+        ("HEAD_BRANCH", "fix/feature"),
         ("GH_TOKEN", "t0ken"),
     ]:
         monkeypatch.setenv(key, value)
@@ -232,7 +239,6 @@ def workflow_jq(filename, step_id, variable):
         ("pr_run_command.yml", "inflight", "ACTIVE", "in_progress", "1"),
         ("pr_run_command.yml", "inflight", "AWAITING", "action_required", "1"),
         ("pr_run_command.yml", "inflight", "LAST_CONCLUSION", "completed", "failure"),
-        ("pr_rerun_command.yml", "rerun", "CANDIDATE_RUNS", "completed", "200|E2E|completed|failure|pull_request"),
         (
             "pr_ignore_owner_command.yml",
             "rerun",
@@ -352,9 +358,12 @@ class TestApprovedReview:
         assert rerun.main() == 0
 
     def test_rerun_api_error_fails(self, rerun_env, monkeypatch):
+        outputs = rerun_env / "outputs"
+        monkeypatch.setenv("GITHUB_OUTPUT", str(outputs))
         fake = _FakeGitHub(runs=[run()], jobs_by_run={100: owner_blocked_jobs()}, post_status={"failed-jobs": 500})
         fake.install(monkeypatch)
         assert_refused(rerun_env, rerun.main(), "Re-run it manually")
+        assert "needs_comment=true" in outputs.read_text()
 
     def test_no_run_is_a_notice_not_a_failure(self, rerun_env, monkeypatch, capsys):
         # Review on a commit pushed without /run: expected flow, not a
@@ -532,30 +541,29 @@ class TestHelpers:
 
 
 class TestPrResolution:
-    """The PR number and head SHA driving the re-run come from
-    GitHub-generated workflow_run event context, never from the
-    payload."""
+    @pytest.mark.parametrize("number", ["1", 1])
+    def test_review_on_fork_branch_reruns_gate(self, rerun_env, monkeypatch, number):
+        write_payload(rerun_env, monkeypatch, pr_number=number)
+        fake = _FakeGitHub(runs=[run()], jobs_by_run={100: owner_blocked_jobs()})
+        fake.install(monkeypatch)
+        assert rerun.main() == 0
+        assert [kind for kind, _ in fake.posts] == ["failed-jobs"]
 
-    @pytest.mark.parametrize(
-        "head_branch,expected",
-        [
-            ("refs/pull/7/merge", 7),
-            ("refs/pull/7/head", 7),
-            ("main", None),
-            ("refs/pull//merge", None),
-            ("refs/pull/7/merge/", None),
-            ("", None),
-            (None, None),
-        ],
-    )
-    def test_pr_number_from_head_branch(self, head_branch, expected):
-        assert rerun.pr_number_from_head_branch(head_branch) == expected
+    @pytest.mark.parametrize("matches", [(), (1, 2)])
+    def test_no_unique_open_pr_skips_rerun(self, rerun_env, monkeypatch, matches):
+        fake = _FakeGitHub(runs=[run()], jobs_by_run={100: owner_blocked_jobs()}, matching_prs=matches)
+        fake.install(monkeypatch)
+        assert rerun.main() == 0
+        assert fake.posts == []
 
-    def test_pr_number_falls_back_to_the_commit_api(self, monkeypatch):
-        # Only reachable if GitHub ever changes head_branch away from the
-        # pull ref; the safety net resolves the PR from the commit.
-        _FakeGitHub(runs=[]).install(monkeypatch)
-        assert rerun.resolve_pr_number("o/r", "t0ken", SHA, "main") == 1
+    def test_review_file_survives_checkout(self):
+        path = Path(__file__).resolve().parents[2] / "bot_ci_gate_refresh.yaml"
+        steps = yaml.safe_load(path.read_text())["jobs"]["rerun-gate-jobs"]["steps"]
+        download = next(step for step in steps if "download-artifact" in step.get("uses", ""))
+        rerun_step = next(step for step in steps if step.get("id") == "rerun")
+        directory = download["with"]["path"]
+        assert directory.startswith("${{ runner.temp }}/")
+        assert rerun_step["env"]["PAYLOAD_FILE"] == f"{directory}/payload.json"
 
     def test_unresolvable_pr_number_fails_closed(self, monkeypatch, tmp_path, capsys):
         monkeypatch.setenv("GITHUB_REPOSITORY", "o/r")
@@ -577,6 +585,7 @@ class TestPrResolution:
         monkeypatch.setenv("GITHUB_REPOSITORY", "o/r")
         monkeypatch.setenv("GH_TOKEN", "t0ken")
         monkeypatch.setenv("HEAD_SHA", "abc123")
+        monkeypatch.setenv("HEAD_BRANCH", "fix/feature")
         monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
         assert rerun.main() == 1
         assert "::error::" in capsys.readouterr().out
@@ -676,3 +685,65 @@ class TestUntrustedPayload:
         fake.install(monkeypatch)
         assert rerun.main() == 0
         assert [kind for kind, _ in fake.posts] == ["failed-jobs"]
+
+
+class TestGateComment:
+    @pytest.mark.parametrize(
+        "workflow,associated,override,expected",
+        [
+            ("E2E", [], {}, "ci-gate failed"),
+            ("E2E", [{"number": 1}], {}, "ci-gate failed"),
+            ("E2E", [{"number": 2}], {}, None),
+            ("E2E", [], {"pr": 2}, None),
+            ("E2E", [], {"head_sha": "b" * 40}, None),
+            ("CI Gate Refresh", [], {}, "review-triggered ci-gate retrigger failed"),
+            ("CI Gate Refresh", [], {"head_sha": "b" * 40}, None),
+        ],
+    )
+    def test_failure_comment(self, monkeypatch, tmp_path, workflow, associated, override, expected):
+        refresh = workflow == "CI Gate Refresh"
+        trigger = {
+            "id": 100,
+            "name": workflow,
+            "path": ".github/workflows/" + ("bot_ci_gate_refresh.yaml" if refresh else "pr_test.yaml"),
+            "event": "workflow_run" if refresh else "pull_request",
+            "head_repository": {"id": 10 if refresh else 11},
+            "head_branch": "main" if refresh else "fix/feature",
+            "head_sha": "c" * 40 if refresh else SHA,
+            "pull_requests": associated,
+        }
+        monkeypatch.chdir(tmp_path)
+        event = tmp_path / "event.json"
+        event.write_text(json.dumps({"workflow_run": trigger, "repository": {"id": 10}}))
+        monkeypatch.setenv("GITHUB_EVENT_PATH", str(event))
+        monkeypatch.setenv("GITHUB_REPOSITORY", "o/r")
+        monkeypatch.setenv("GH_TOKEN", "dummy")
+        monkeypatch.setenv("RUN_URL", "https://github.com/o/r/actions/runs/100")
+        result = {"pr": 1, "head_sha": SHA, "conclusion": "failure", "reason": "Missing approval", **override}
+        (tmp_path / "result").mkdir()
+        (tmp_path / "result/ci-gate-result.json").write_text(json.dumps(result))
+        posts = []
+
+        def urlopen(request, **kwargs):
+            if "/pulls/" in request.full_url:
+                number = int(request.full_url.rsplit("/", 1)[1])
+                head = {"sha": SHA, "ref": "fix/feature", "repo": {"id": 10 + number}}
+                return _Response(json.dumps({"number": number, "state": "open", "head": head}).encode())
+            if request.get_method() == "POST":
+                assert request.full_url == "https://api.github.com/repos/o/r/issues/1/comments"
+                posts.append(json.loads(request.data)["body"])
+            return _Response(b"[]")
+
+        monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+        path = Path(__file__).resolve().parents[2] / "bot_ci_gate_comment.yaml"
+        steps = yaml.safe_load(path.read_text())["jobs"]["comment"]["steps"]
+        script = next(step["run"] for step in steps if "run" in step)
+        try:
+            exec(compile(script.split("<<'PY'\n")[1].rsplit("\nPY", 1)[0], str(path), "exec"), {})
+        except SystemExit as error:
+            assert error.code == 0
+        if expected is None:
+            assert not posts
+        else:
+            assert len(posts) == 1
+            assert expected in posts[0] and result["reason"] in posts[0]

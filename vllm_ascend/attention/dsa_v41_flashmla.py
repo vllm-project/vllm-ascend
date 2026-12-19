@@ -261,9 +261,25 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
 
     def _write_decode_swa(self, attn, metadata, latent, positions):
         if not getattr(metadata, "is_runtime_idle_dp", False):
-            slots = metadata.flashmla_write_slots
-            if slots is None:
-                slots = metadata.flat_slot_mapping
+            if getattr(attn, "is_native_flashmla_draft", False):
+                # The non-causal draft publishes its write coordinates through
+                # `_build_flashmla_decode_rows` (swa cache, no prefill rows, device
+                # ops available), refreshed in place on every build, so the captured
+                # writer can reuse them. Falling back to the per-step tensors here
+                # would resurrect the stale-pointer bug this path fixes, so demand
+                # the decode rows instead of guessing.
+                rows = metadata.flashmla_decode_rows
+                slots = metadata.flashmla_write_slots
+                if rows is None or slots is None:
+                    raise RuntimeError(
+                        "native FlashMLA draft must publish flashmla_decode_rows and "
+                        "flashmla_write_slots; check the draft metadata builder preconditions"
+                    )
+                positions = rows[1]
+            else:
+                slots = metadata.flashmla_write_slots
+                if slots is None:
+                    slots = metadata.flat_slot_mapping
             self.kv_ops.fused_norm_rope_write(
                 attn.dsa_attn.swa_cache_layer.kv_cache,
                 slots[: latent.shape[0]],
@@ -282,7 +298,7 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
         return metadata.flat_slot_mapping[: latent.shape[0]]
 
     def _write_prefill_swa(self, attn, metadata, latent, slots):
-        if self.kv_ops.idle_dp_step():
+        if getattr(metadata, "is_runtime_idle_dp", False):
             return
         self.kv_ops.fused_norm_rope_write(
             attn.dsa_attn.swa_cache_layer.kv_cache,

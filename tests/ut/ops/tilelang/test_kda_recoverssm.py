@@ -3,7 +3,7 @@
 """CPU contracts that do not require compiling the Verify operator."""
 
 from types import SimpleNamespace
-from unittest.mock import Mock, create_autospec
+from unittest.mock import Mock, call, create_autospec
 
 import pytest
 import torch
@@ -55,3 +55,29 @@ def test_mixed_projection_strided_beta_uses_fallback(case, monkeypatch):
     monkeypatch.setattr(verify, "_fallback_verify", fallback)
     assert verify.kda_recoverssm_verify(**values) is values["out"]
     fallback.assert_called_once()
+
+
+def test_verify_reuses_warmup_key_across_batches(case):
+    owner, values = case
+    owner.kernel = Mock(layout=owner.layout(values["checkpoint_state"]))
+    owner.register_warmup(bounded=False)
+    keys = tuple(
+        verify.VerifyCompileKey(True, stride, owner.heads * verify.HEAD_DIM, False) for stride in (1, owner.window)
+    )
+    owner.kernel.register_warmup.assert_called_once_with(keys)
+
+    # Split the same seven tokens into two and three requests.
+    values["lower_bound"] = None
+    assert verify.kda_recoverssm_verify(**values) is values["out"]
+    values["query_start_loc"] = torch.tensor([0, 4, 6, 7], dtype=torch.int32)
+    values["state_indices"] = torch.ones(3, owner.window, dtype=torch.int32)[:, 0]
+    assert verify.kda_recoverssm_verify(**values) is values["out"]
+    assert owner.kernel.executor.call_args_list == [call(keys[1])] * 2
+
+
+@pytest.mark.parametrize("batch", [0, 4])
+def test_dynamic_batch_outside_capacity_skips_executor(case, batch):
+    owner, values = case
+    values["state_indices"] = torch.ones(batch, dtype=torch.int32)
+    values["query_start_loc"] = torch.arange(batch + 1, dtype=torch.int32)
+    assert verify._launch_kda_recoverssm_verify(**values, owner=owner) is None

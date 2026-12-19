@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
+
+FROM ascendai/python:3.12-ubuntu22.04
+
+# Common utilities for CI scripts, source checkout and cache archives.
+RUN apt-get update -y && \
+    apt-get install --no-install-recommends -y \
+        ca-certificates curl git jq tar gzip unzip xz-utils zstd && \
+    curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
+        -o /usr/share/keyrings/githubcli-archive-keyring.gpg && \
+    echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" \
+        > /etc/apt/sources.list.d/github-cli.list && \
+    apt-get update && apt-get install --no-install-recommends -y gh && \
+    rm -rf /var/cache/apt/* /var/lib/apt/lists/*
+
+# Test routing and coverage/build report uploads to OBS.
+RUN python3 -m pip install --no-cache-dir \
+        PyYAML \
+        regex \
+        esdk-obs-python
+
+CMD ["/bin/bash"]
