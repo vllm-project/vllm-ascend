@@ -14,7 +14,7 @@
 
 This document shows the verification steps for both models, including supported features, environment preparation, single-node and multi-node deployment, Prefill-Decode disaggregation, MemCache KV pooling, 1M DCP, accuracy, and performance evaluation. Shared deployment settings follow the GLM-5.3 configurations. Checkpoint identity and measured results remain model-specific.
 
-`GLM-5.3` has been supported since **[vLLM Ascend v0.30.0](../../user_guide/release_notes.md#v0300-20261029)**. This guide uses **vLLM Ascend v0.34.0** to update and validate the A3 and 950DT configurations for prefill-decode (PD) disaggregation, 1M-token contexts, and KV cache pooling.
+`GLM-5.3` has been supported since **[vLLM Ascend v0.30.0](../../user_guide/release_notes.md#v0300-20261029)**. This guide uses **vLLM Ascend v0.34.0** to update and validate the A3 and 950DT configurations for Prefill-Decode (PD) disaggregation, 1M-token contexts, and KV cache pooling.
 
 ## 2 Supported Features
 
@@ -305,7 +305,7 @@ variable in the selected script. Use the same checkpoint path on all nodes.
       reduced-context W8A8C8 layout, with a maximum of 32768 total tokens.
     - `--max-num-seqs 12` and `--max-num-batched-tokens 8192` cap concurrent
       sequences and scheduled tokens per iteration; adjust them to KV capacity.
-    - `--quantization ascend` loads ModelSlim W8A8C8 weights. Both attention
+    - `--quantization ascend` loads msModelSlim W8A8C8 weights. Both attention
       and indexer KV caches use `int8` in this hardware tab.
     - `FULL_DECODE_ONLY` captures only Decode execution; `deepseek_mtp` uses
       three speculative tokens with an eager draft model.
@@ -2841,7 +2841,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
     following settings. Set `ubsio.disk.path` to the dedicated device inside
     the container. **`force_new_disk = true` reinitializes the device at
     startup and can erase existing data.** Reserve another 10 GB of host
-    memory per worker for UBS IO.
+    memory per worker for UBS I/O.
 
     ```ini
     ock.mmc.local_service.storage.enabled = true

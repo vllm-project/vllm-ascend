@@ -8,19 +8,19 @@
 
     2. The "PD Separation Deployment" mentioned in this document is provided only as an example/reference design to demonstrate the basic process of deploying Prefill and Decode in separated mode. It is not recommended for use in the production environment.
 
-        **For the production environment on the customer side, [MindIE Motor](https://www.hiascend.com/document/detail/en/mindie/latest/quickstart/docs/en/user_guide/quick_start.md) + vLLM-Ascend is recommended.**
+        **For the production environment on the customer side, [MindIE Motor](https://www.hiascend.com/document/detail/en/mindie/latest/quickstart/docs/en/user_guide/quick_start.md) + vLLM Ascend is recommended.**
 
 [GLM-5.3-Flash](https://huggingface.co/zai-org/GLM-5.3-Flash) is the first natively multimodal model in the GLM-5 series. Built on a hybrid architecture that combines sparse and linear attention for the first time in the GLM series, it adopts Manifold-Constrained Hyper-Connections (mHC) and is trained on a 30T-token multimodal pre-training corpus. With 320B total parameters and only 18B active parameters, it outperforms GLM-5.2 across benchmarks and real-world workloads at one-tenth the price, while approaching Claude Opus 4.8 on coding and agentic benchmarks. GLM-5.3-Flash also supports controlling the thinking budget through the `reasoning_effort` parameter (`low`, `high`, `max`).
 
 This document shows the main verification steps of the model, including supported features, feature configuration, environment preparation, single-node deployment, Prefill-Decode (PD) disaggregated deployment, multi-node deployment, and accuracy and performance evaluation.
 
-`GLM-5.3-Flash` has been supported since **[vLLM Ascend v0.30.0](../../user_guide/release_notes.md#v0300-20261029)**. This guide uses **vLLM Ascend v0.34.0** to update and validate the A3 and 950DT configurations for prefill-decode (PD) disaggregation and KV cache pooling.
+`GLM-5.3-Flash` has been supported since **[vLLM Ascend v0.30.0](../../user_guide/release_notes.md#v0300-20261029)**. This guide uses **vLLM Ascend v0.34.0** to update and validate the A3 and 950DT configurations for Prefill-Decode (PD) disaggregation and KV cache pooling.
 
-Section 4 lists the vLLM-Ascend `{{ vllm_ascend_version }}` images for each platform.
+Section 4 lists the vLLM Ascend `{{ vllm_ascend_version }}` images for each platform.
 
-Use the matching upstream vLLM revision for the selected vLLM-Ascend version.
+Use the matching upstream vLLM revision for the selected vLLM Ascend version.
 For source builds, use the upstream vLLM tag recorded in
-`.github/vllm-release-tag.commit` at the selected vLLM-Ascend release tag.
+`.github/vllm-release-tag.commit` at the selected vLLM Ascend release tag.
 
 ## 2 Supported Features
 
@@ -208,7 +208,7 @@ list alone does not establish that a container has released its devices.
     image if they still use the legacy `glm-5.3-flash` image or a vLLM
     `0.23.0` environment. For source builds, follow the
     [installation guide](../../getting_started/installation.md) and use the
-    matching vLLM, vLLM-Ascend, and Transformers dependencies for the checked-out
+    matching vLLM, vLLM Ascend, and Transformers dependencies for the checked-out
     revision.
 
 ## 5 Online Service Deployment
@@ -1879,9 +1879,9 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
 
     #### A2 series {: #glm53-flash-5-4-a2 }
 
-    Use four A2 nodes with eight 64 GB devices each. `MultiConnector`
+    Use four A2 nodes with eight 64GB devices each. `MultiConnector`
     combines `MooncakeConnectorV2` for Prefill-to-Decode transfer with
-    `AscendStoreConnector` for non-layerwise MemCache pooling.
+    `AscendStoreConnector` for non-layerwise Memcache pooling.
 
     | Nodes | Parallelism | DP ranks | API ports |
     | --- | --- | --- | --- |
@@ -1957,7 +1957,7 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
     | `<PYTHON_LIB_DIR>` | Use the `LIBDIR` printed by the second command. |
     | `<PATH_TO_MMC_LOCAL_CONF>` | Use the absolute path to the readable `mmc-local.conf` inside the container. |
 
-    ##### Prefill template with MemCache
+    ##### Prefill template with Memcache
 
     Save `run_p_pool.sh` on P0 and P1. Set the IP, interface, checkpoint
     and MemCache paths for each Prefill container.
@@ -2248,7 +2248,7 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
       --vllm-start-port 9900
     ```
 
-    Check that the MemCache LocalServices are ready on all four nodes.
+    Check that the Memcache LocalServices are ready on all four nodes.
     Verify `GET /v1/models` on P0:9081, P1:9082 and ports 9900-9903
     on D0 and D1. In a separate terminal on P0, start the pool proxy.
 
@@ -2353,7 +2353,7 @@ Refer to [Using AISBench for performance evaluation](../../developer_guide/evalu
 
 ### 8.2 Using vLLM Benchmark
 
-Follow the [vLLM-Ascend performance benchmark guide](../../developer_guide/performance_and_debug/performance_benchmark.md) for setup and workload examples. The [upstream vLLM benchmark reference](https://docs.vllm.ai/en/latest/benchmarking/) documents the shared benchmark CLI.
+Follow the [vLLM Ascend performance benchmark guide](../../developer_guide/performance_and_debug/performance_benchmark.md) for setup and workload examples. The [upstream vLLM benchmark reference](https://docs.vllm.ai/en/latest/benchmarking/) documents the shared benchmark CLI.
 
 ## 9 Performance Tuning
 
