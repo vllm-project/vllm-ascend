@@ -831,6 +831,22 @@ that includes that change to get the optimization with the same serving flags.
         --decoder-ports 7100 7101 7102 7103 7104 7105 7106 7107
     ```
 
+    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+
+    ```shell
+    P_IP="<PREFILL_IP>"
+    D_IP="<DECODE_IP>"
+    unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY ALL_PROXY all_proxy
+
+    python3 -m coord \
+        --host 0.0.0.0 \
+        --port 1999 \
+        --prefill "${P_IP}:7100,7101,7102,7103,7104,7105,7106,7107" \
+        --decode "${D_IP}:7100,7101,7102,7103,7104,7105,7106,7107"
+    ```
+
+    With Coordinator, check `/v1/models` on port `1999` and skip the example proxy's `/healthcheck` request below.
+
     Check `GET /health` on every backend API endpoint (`7100-7107` on each
     node) before sending requests through the proxy. The proxy's
     `/healthcheck` reports configured instance counts, not backend readiness.
@@ -1339,6 +1355,20 @@ that includes that change to get the optimization with the same serving flags.
         --decoder-ports {7100..7115}
     ```
 
+    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+
+    ```shell
+    P_IP="<PREFILL_IP>"
+    D_IP="<DECODE_IP>"
+    unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY ALL_PROXY all_proxy
+
+    python3 -m coord \
+        --host "$P_IP" \
+        --port 1999 \
+        --prefill "${P_IP}:7100,7101,7102,7103" \
+        --decode "${D_IP}:7100,7101,7102,7103,7104,7105,7106,7107,7108,7109,7110,7111,7112,7113,7114,7115"
+    ```
+
     `--workers 4` starts four proxy worker processes with shared scheduling
     state. This does not change the number of Prefill or Decode engines.
     For more details, see
@@ -1724,6 +1754,19 @@ that includes that change to get the optimization with the same serving flags.
         --prefiller-ports 7100 7101 \
         --decoder-hosts "$DECODE_NODE_IP" "$DECODE_NODE_IP" "$DECODE_NODE_IP" "$DECODE_NODE_IP" "$DECODE_NODE_IP" "$DECODE_NODE_IP" "$DECODE_NODE_IP" "$DECODE_NODE_IP" \
         --decoder-ports 7100 7101 7102 7103 7104 7105 7106 7107
+    ```
+
+    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+
+    ```shell
+    P_IP="<PREFILL_IP>"
+    D_IP="<DECODE_IP>"
+    unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY ALL_PROXY all_proxy
+
+    python3 -m coord \
+        --host 0.0.0.0 --port 2999 \
+        --prefill "${P_IP}:7100,7101" \
+        --decode "${D_IP}:7100,7101,7102,7103,7104,7105,7106,7107"
     ```
 
     #### 5.2.2.5 Key Parameter Descriptions
@@ -2157,6 +2200,22 @@ Select the tab for the target hardware.
         --decoder-hosts "$D_IP" "$D_IP" "$D_IP" "$D_IP" "$D_IP" "$D_IP" "$D_IP" "$D_IP" \
         --decoder-ports 7100 7101 7102 7103 7104 7105 7106 7107
     ```
+
+    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+
+    ```shell
+    P_IP="<PREFILL_IP>"
+    D_IP="<DECODE_IP>"
+    unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY ALL_PROXY all_proxy
+
+    python3 -m coord \
+        --host 0.0.0.0 \
+        --port 1999 \
+        --prefill "${P_IP}:7100,7101,7102,7103,7104,7105,7106,7107" \
+        --decode "${D_IP}:7100,7101,7102,7103,7104,7105,7106,7107"
+    ```
+
+    With Coordinator, check `/v1/models` on port `1999` and skip the example proxy's `/healthcheck` request below.
 
     Check `GET /health` on every backend API endpoint (`7100-7107` on each
     node) before sending requests through the proxy. The proxy's
@@ -2611,6 +2670,20 @@ Select the tab for the target hardware.
                         "$D_IP" "$D_IP" "$D_IP" "$D_IP" \
                         "$D_IP" "$D_IP" "$D_IP" "$D_IP" \
         --decoder-ports {7100..7115}
+    ```
+
+    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+
+    ```shell
+    P_IP="<PREFILL_IP>"
+    D_IP="<DECODE_IP>"
+    unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY ALL_PROXY all_proxy
+
+    python3 -m coord \
+        --host "$P_IP" \
+        --port 1999 \
+        --prefill "${P_IP}:7100,7101,7102,7103" \
+        --decode "${D_IP}:7100,7101,7102,7103,7104,7105,7106,7107,7108,7109,7110,7111,7112,7113,7114,7115"
     ```
 
     `--workers 4` starts four proxy worker processes with shared scheduling
@@ -3224,12 +3297,12 @@ to enable local prefix reuse for serving.
 ### 5.5 Service Verification {: #55-service-verification }
 
 Set `SERVICE_URL` to the host and port configured when starting the service.
-For colocated deployment, use the vLLM API endpoint with `HEALTH_PATH=health`;
-for PD deployment, use the proxy endpoint with `HEALTH_PATH=healthcheck`.
+Choose the probe for that endpoint. Use `health` for a colocated vLLM API,
+`healthcheck` for the example PD proxy or `v1/models` for MindIE-Motor Coordinator.
 
 ```shell
 export SERVICE_URL="http://<SERVICE_IP>:<SERVICE_PORT>"
-export HEALTH_PATH=health  # Use healthcheck for the PD proxy.
+export HEALTH_PATH=health  # Set to healthcheck or v1/models for the selected proxy.
 
 curl -sS -o /dev/null -w 'HTTP %{http_code}\n' \
   "$SERVICE_URL/$HEALTH_PATH"
@@ -3439,6 +3512,20 @@ and endpoints.
                   "$P_IP" "$P_IP" "$P_IP" "$P_IP" \
                   "$P_IP" "$P_IP" "$P_IP" "$P_IP" \
 --prefiller-ports {7100..7115} \
+```
+
+To use MindIE-Motor Coordinator for the 552B model with A3 DP16, start it on the Prefill host after all 32 APIs are ready. Both hosts use ports `7100-7115`. Send requests to port `1999` on the Prefill host.
+
+```bash
+P_IP="<PREFILL_IP>"
+D_IP="<DECODE_IP>"
+unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY ALL_PROXY all_proxy
+PORTS=$(seq -s, 7100 7115)
+
+python3 -m coord \
+    --host "$P_IP" --port 1999 \
+    --prefill "${P_IP}:${PORTS}" \
+    --decode "${D_IP}:${PORTS}"
 ```
 
 ### 9.3 DeepSelect for C1/C2 indexing

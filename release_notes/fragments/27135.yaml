@@ -1,0 +1,9 @@
+pr: 27135
+entries:
+  - category: documentation
+    text: >-
+      You can now follow MindIE-Motor Coordinator examples for disaggregated
+      prefill and decode in the DeepSeek-V4.1-Flash (552B), Hy4-Flash,
+      MiniMax-M3.1-Flash, Qwen3.8-Flash-Next and Qwen4-35B-A3B guides. The
+      examples show how to register the model endpoints with `python3 -m coord`,
+      `--prefill` and `--decode`.

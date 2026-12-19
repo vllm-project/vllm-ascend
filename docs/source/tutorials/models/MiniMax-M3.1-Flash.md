@@ -900,6 +900,22 @@ The `133000`-token limit on Prefill and Decode includes the formatted prompt and
     bash proxy_server.sh
     ```
 
+    Alternatively, run MindIE-Motor Coordinator on the proxy host in place of `bash proxy_server.sh`.
+
+    ```bash
+    PREFILL1_IP="<P1_IP>"
+    DECODE1_IP="<D1_IP>"
+    DECODE2_IP="<D2_IP>"
+    DECODE3_IP="<D3_IP>"
+    DECODE4_IP="<D4_IP>"
+    unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY ALL_PROXY all_proxy
+
+    python3 -m coord \
+        --host 0.0.0.0 --port 1999 \
+        --prefill "${PREFILL1_IP}:8000" \
+        --decode "${DECODE1_IP}:8000,8001;${DECODE2_IP}:8000,8001;${DECODE3_IP}:8000,8001;${DECODE4_IP}:8000,8001"
+    ```
+
     Send requests to port `1999` with model name `minimax-m3.1-flash`.
 
 === "A3 series (W4A8)"
@@ -1316,6 +1332,20 @@ The `133000`-token limit on Prefill and Decode includes the formatted prompt and
 
     ```bash
     bash proxy_server.sh
+    ```
+
+    Alternatively, run MindIE-Motor Coordinator on the proxy host in place of `bash proxy_server.sh`.
+
+    ```bash
+    PREFILL_IP="<PREFILL_NODE_IP>"
+    DECODE1_IP="<DECODE1_NODE_IP>"
+    DECODE2_IP="<DECODE2_NODE_IP>"
+    unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY ALL_PROXY all_proxy
+
+    python3 -m coord \
+        --host 0.0.0.0 --port 19080 \
+        --prefill "${PREFILL_IP}:19100" \
+        --decode "${DECODE1_IP}:19200,19201,19202,19203;${DECODE2_IP}:19300,19301,19302,19303"
     ```
 
     Send requests to port `19080` with model name `minimax-m3.1-flash`.
@@ -3629,6 +3659,20 @@ Complete the communication checks in [Section 3.2](#32-verify-multi-node-communi
         --workers 1
     ```
 
+    Alternatively, start MindIE-Motor Coordinator on the same host and port.
+
+    ```bash
+    PREFILL_IP="<PREFILL_NODE_IP>"
+    DECODE1_IP="<FIRST_DECODE_NODE_IP>"
+    DECODE2_IP="<SECOND_DECODE_NODE_IP>"
+    unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY ALL_PROXY all_proxy
+
+    python3 -m coord \
+        --host 0.0.0.0 --port 19080 \
+        --prefill "${PREFILL_IP}:31050" \
+        --decode "${DECODE1_IP}:31260,31261;${DECODE2_IP}:31260,31261"
+    ```
+
 === "950DT products"
 
     Run the following in `/workspace/m31-1m` on each respective host, from separate shells. Start all three roles within a few seconds of each other; both Decode hosts must join the global DP group before initialization can complete.
@@ -3667,6 +3711,20 @@ Complete the communication checks in [Section 3.2](#32-verify-multi-node-communi
         --decoder-hosts "$DECODE1_IP" "$DECODE2_IP" \
         --decoder-ports 31060 31060 \
         --max-retries 0 --workers 1
+    ```
+
+    Alternatively, start MindIE-Motor Coordinator on the same host and port.
+
+    ```bash
+    PREFILL_IP="<PREFILL_NODE_IP>"
+    DECODE1_IP="<FIRST_DECODE_NODE_IP>"
+    DECODE2_IP="<SECOND_DECODE_NODE_IP>"
+    unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY ALL_PROXY all_proxy
+
+    python3 -m coord \
+        --host 0.0.0.0 --port 19080 \
+        --prefill "${PREFILL_IP}:31050" \
+        --decode "${DECODE1_IP}:31060;${DECODE2_IP}:31060"
     ```
 
     The two Decode endpoints front four DP ranks in one distributed service. Register each host once, keeping the API enabled on D2. Send requests to the proxy on port `19080` with model name `minimax-m3.1-flash`.
