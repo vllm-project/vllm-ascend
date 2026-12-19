@@ -14,6 +14,7 @@ from unittest.mock import patch
 CASES = [(64, (20,)), (64, (40,)), (64, (128,)), (64, (1, 31, 32, 40, 64, 100, 128)), (1, (20,))]
 BYPASS = [(8, (20, 129)), (8, (20, -1))]
 STEPS = 40
+STATUS_WORDS_PER_ROW = 8
 REPEATS = 6
 
 
@@ -44,7 +45,7 @@ def observer():
                 if not torch.equal(y.view(torch.int32), ref.view(torch.int32)):
                     raise RuntimeError("Moon output differs from CANN")
                 self.calls.append((len(x), 128 if func == ops._moon_wide.default else 31))
-                self.repairs += int((state[: len(x) * 8 : 8] == 0).sum().item())
+                self.repairs += int((state[: len(x) * STATUS_WORDS_PER_ROW : STATUS_WORDS_PER_ROW] == 0).sum().item())
             return output
 
     return Check()

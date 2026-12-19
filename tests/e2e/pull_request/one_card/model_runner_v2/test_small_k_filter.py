@@ -51,6 +51,25 @@ def test_device_recovery(moon):
     assert_same_bits(logits, original)
 
 
+@pytest.mark.parametrize("with_p", [False, True])
+@torch.inference_mode()
+def test_wide_ties_and_per_row_probabilities(moon, with_p):
+    if not get_current_hardware_profile().supports_moon_sampling(torch.npu.get_device_name()):
+        pytest.skip("Wide recovery targets Ascend 910B3 or 910_9382")
+    logits, k, p = inputs(8)
+    k.copy_(torch.tensor([20, 31, 32, 40, 50, 64, 100, 128], dtype=torch.int32))
+    p.copy_(torch.tensor([0.95, 1 / 3, 1.0, 0.04, 0.7, 0.5, 0.9, 0.5], dtype=torch.float32))
+    probabilities = p if with_p else None
+    for count, value in ((192, 0.0), (4097, 0.0), (4097, -2e30)):
+        logits.fill_(-torch.inf)
+        logits[:, :count] = value
+        original = logits.clone()
+        ref = apply_top_k_top_p(original.clone(), k=k, p=probabilities)
+        out, _ = torch.ops._C_ascend._moon_wide(logits, k, probabilities)
+        assert_same_bits(out, ref)
+        assert_same_bits(logits, original)
+
+
 @torch.inference_mode()
 def test_wide_replay_with_changing_requests(moon):
     if not get_current_hardware_profile().supports_moon_sampling(torch.npu.get_device_name()):
@@ -67,11 +86,12 @@ def test_wide_replay_with_changing_requests(moon):
 
     keys = torch.tensor([20, 31, 32, 40, 50, 64, 100, 128], dtype=torch.int32)
     generator = torch.Generator().manual_seed(355)
-    for i, probability in enumerate([0.95, 1 / 3, 1.0, 0.04] * 2):
+    probabilities = torch.tensor([0.95, 1 / 3, 1.0, 0.04] * 2, dtype=torch.float32)
+    for i in range(8):
         logits.copy_(torch.randn(logits.shape, generator=generator))
         logits[0, :192] = 12
         k.copy_(keys.roll(i))
-        p.fill_(probability)
+        p.copy_(probabilities.roll(i))
         original = logits.clone()
         graph.replay()
         ref = apply_top_k_top_p(original.clone(), k=k, p=p)

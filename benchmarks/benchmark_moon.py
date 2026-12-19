@@ -14,6 +14,8 @@ import torch_npu
 from vllm_ascend.device.hardware_profile import get_current_hardware_profile
 from vllm_ascend.utils import bootstrap_custom_op_env
 
+STATUS_WORDS_PER_ROW = 8
+
 
 def measure(fn, repetitions):
     torch.npu.synchronize()
@@ -39,7 +41,7 @@ def compare(x, k, p, ties, profile):
     torch.npu.synchronize()
     assert torch.equal(actual.view(torch.int32), ref.view(torch.int32))
     assert torch.equal(original.view(torch.int32), x.view(torch.int32))
-    repaired = int((status[: len(x) * 8 : 8].cpu() == 0).sum())
+    repaired = int((status[: len(x) * STATUS_WORDS_PER_ROW : STATUS_WORDS_PER_ROW].cpu() == 0).sum())
     del original, ref, actual, status
     result = {"batch": len(x), "mode": "K" if p is None else "KP", "tied_rows": ties, "repaired": repaired}
     methods = {"A": stock, "B": moon}
