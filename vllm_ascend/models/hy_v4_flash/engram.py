@@ -1285,11 +1285,10 @@ class FlashModelState(AscendModelState):
                     torch.ones(shape, dtype=scales_dtype, device=cache.device) if scales_dtype is not None else None,
                 )
             layer.decode_index_pages, layer.decode_index_scales = shared[key]
-            if scales_dtype is None:
-                if self._pool_refresh is None:
-                    capacity = self.vllm_config.scheduler_config.max_num_seqs
-                    self._pool_refresh = torch.zeros(capacity, dtype=torch.int32, device=cache.device)
-                layer.pool_refresh = self._pool_refresh
+            if self._pool_refresh is None:
+                capacity = self.vllm_config.scheduler_config.max_num_seqs
+                self._pool_refresh = torch.zeros(capacity, dtype=torch.int32, device=cache.device)
+            layer.pool_refresh = self._pool_refresh
 
     def can_skip_spec_cpu_length_sync(self) -> bool:
         """Use the common runner's global device-length policy for DFly."""
