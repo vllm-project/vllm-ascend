@@ -148,6 +148,7 @@ elif [[ "$SOC_VERSION" =~ ^ascend910_93 ]]; then
         "grouped_matmul_swiglu_quant_weight_nz_tensor_list"
         "sparse_flash_attention_vllm"
         "kv_quant_sparse_flash_attention_vllm"
+        "device_all_to_all_v"
         "dispatch_ffn_combine"
         "dispatch_ffn_combine_w4_a8"
         "dispatch_ffn_combine_bf16"
@@ -194,6 +195,7 @@ elif [[ "$SOC_VERSION" =~ ^ascend950 ]]; then
     setup_catlass_dependency
 
     CUSTOM_OPS_ARRAY=(
+        "device_all_to_all_v"
         "sparse_flash_attention_vllm"
         "fast_concat_qkv_beta"
         "chunk_gated_delta_rule_fwd_h_vllm"

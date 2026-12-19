@@ -1,0 +1,16 @@
+pr: 24995
+entries:
+  - category: bugfix
+    text: >-
+      Fixed graph-capture failures for BF16 MoE LoRA with expert parallelism
+      and AlltoAll communication on Ascend A3 when FULL decode is enabled.
+      Rebuild the native extension and custom OPP together when building from source.
+      Cross-DP LoRA deployments also require synchronized adapter residency.
+    hardware: [A3]
+  - category: feature
+    text: >-
+      Added native AICPU AlltoAllV on Ascend A5 for unquantized MoE LoRA with
+      FULL decode. Rebuild the native extension and custom OPP together and
+      synchronize adapter residency for cross-DP use. On CANN 9.3.0.P253,
+      HCCL_DETERMINISTIC=strict prevents this operator from starting.
+    hardware: [A5]
