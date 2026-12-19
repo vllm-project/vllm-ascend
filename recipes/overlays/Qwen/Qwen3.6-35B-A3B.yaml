@@ -898,7 +898,7 @@ guide_sections:
     On 950DT, follow the preset runbook for automatic HIXL discovery or
     manual `/etc/hixlep` setup.
 
-    In the [A3 tab of Section 5.2](https://docs.vllm.ai/projects/ascend/en/main/tutorials/models/Qwen3.6-35B-A3B.html#52-a3-series),
+    In the [A3 tab of Section 5.2](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Qwen3.6-35B-A3B.html#52-a3-series),
     the W4A8C8 example runs two Prefill instances on dies 0 and 1 and two
     Decode ranks on dies 2 and 3.
 
