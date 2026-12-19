@@ -10,24 +10,6 @@ contexts. The experimental Ascend backend supports A2/A3 through the arch22
 resolver and 950PR&950DT Products through the SIMT resolver. 950PR&950DT Products require a SIMT-capable CANN 9.2
 toolchain; build the custom operators for the target architecture.
 
-On Ascend 950, HiSparse automatically fuses Host KV refill with packed C8
-attention for eligible decode and verification batches with PCP size 1,
-TopK up to 2048 and 1–64 local heads. The leader prefetches shared layers on a
-side stream. Each follower waits for its own KV and runs the all-hit path.
-Mixed shared batches, unsupported shapes and installations without the fused
-extension use the standard Gather and attention path. An eager standalone
-layer can also fuse a single-token decode prefix.
-
-Both paths use the same HiSparse resolver. The standard call keeps its
-existing K-column workspace. The fused call uses an explicit C8 overload
-to emit a K+8 refill plan in the same pass that resolves the rows. A
-duplicate miss can have several Host readers but only one Hot writer.
-The compact swap list for followers alone cannot identify those readers.
-Both calls dispatch to one CANN operator. Its tiling key selects the
-compiled kernel variant so ordinary calls omit plan generation. If the
-installed operator package lacks plan support, HiSparse falls back before
-changing cache state.
-
 ### Working Principle
 
 HiSparse keeps recent KV rows in the NPU Resident cache and uses the NPU Hot
