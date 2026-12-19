@@ -20,6 +20,7 @@ import logging
 from collections.abc import Mapping
 from contextlib import contextmanager
 from copy import copy
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -441,8 +442,10 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         with (
             build_attn_metadata_wrapper(),
         ):
+            # The capture inputs are dummy rows, but FULL replays this exact
+            # forward for live requests. Preserve the model's compact tail.
             self.prefill_cudagraph_manager.capture(
-                self._prefill,
+                partial(self._prefill, for_capture=True),
                 self.model_state,
                 self.target_input_buffers,
                 self.block_tables,
@@ -510,16 +513,35 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         """Thin override: delegate to upstream single-step ``_decode``, then
         apply Ascend-specific attention-metadata updates required by the FIA
         operator."""
-        with self._lmhead_pad_size_context(capture_num_reqs=num_reqs):
-            super()._decode(
-                num_reqs,
-                num_tokens_padded,
-                attn_metadata,
-                slot_mappings,
-                num_tokens_across_dp,
-                cudagraph_runtime_mode,
-                num_speculative_steps,
-            )
+        model = getattr(self, "model", None)
+        raw_model = model.get_original_model() if model is not None and hasattr(model, "get_original_model") else model
+        launch_async = getattr(raw_model, "launch_async_qsa_metadata", None)
+        async_meta_handle = (
+            launch_async(attn_metadata, spec_step_idx=getattr(self, "current_draft_step", 0))
+            if callable(launch_async)
+            else None
+        )
+        try:
+            with self._lmhead_pad_size_context(capture_num_reqs=num_reqs):
+                super()._decode(
+                    num_reqs,
+                    num_tokens_padded,
+                    attn_metadata,
+                    slot_mappings,
+                    num_tokens_across_dp,
+                    cudagraph_runtime_mode,
+                    num_speculative_steps,
+                )
+        finally:
+            if async_meta_handle is not None:
+                comp_meta, main_meta, li_evt, gbsa_evt = async_meta_handle
+                cur = torch.npu.current_stream()
+                if getattr(comp_meta, "_async_li_meta", None) is not None:
+                    comp_meta._async_li_meta = None
+                    cur.wait_event(li_evt)
+                if getattr(main_meta, "_async_gbsa_meta", None) is not None:
+                    main_meta._async_gbsa_meta = None
+                    cur.wait_event(gbsa_evt)
         if attn_metadata is not None and not self.supports_decode_metadata_update:
             self._update_decode_attn_metadata(attn_metadata, 1, num_reqs)
 
@@ -557,6 +579,50 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
             num_speculative_steps,
         )
 
+    def _step0_early_slice_context(
+        self,
+        num_reqs: int,
+        num_tokens: int,
+        skip_sample: bool,
+        *,
+        for_capture: bool = False,
+        allow_kv_only: bool = False,
+    ):
+        """Offer the selected rows to drafters that can return compact Step 0 outputs."""
+        if (
+            (skip_sample and (for_capture or not allow_kv_only))
+            or num_tokens <= num_reqs
+            or num_reqs <= 0
+            or getattr(self, "pcp_manager", None) is not None
+            or getattr(self, "use_dcp", False)
+            or getattr(self, "dp_size", 1) != 1
+            or (getattr(self, "_eplb_dummy_run", False) and not for_capture)
+        ):
+            return None
+        vllm_config = getattr(self, "vllm_config", None)
+        if vllm_config is not None and getattr(getattr(vllm_config, "parallel_config", None), "enable_eplb", False):
+            return None
+        model = getattr(self, "model", None)
+        if model is None:
+            return None
+        raw_model = model.get_original_model() if hasattr(model, "get_original_model") else model
+        early_slice = getattr(raw_model, "step0_early_slice", None)
+        if not callable(early_slice):
+            return None
+        from vllm.distributed import get_pp_group, get_tp_group
+
+        if not get_pp_group().is_last_rank:
+            return None
+        if skip_sample:
+            # No MLP or TP dispatch follows the cache update, so no TP alignment is needed.
+            if getattr(raw_model, "supports_step0_kv_only", False) is not True:
+                return None
+            return early_slice(self.last_token_indices[:0])
+        tp_size = get_tp_group().world_size
+        if num_reqs < tp_size or num_reqs % tp_size != 0:
+            return None
+        return early_slice(self.last_token_indices[:num_reqs])
+
     def _prefill(
         self,
         num_reqs: int,
@@ -567,6 +633,8 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
         mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None,
         skip_sample: bool = False,
+        *,
+        for_capture: bool = False,
     ) -> None:
         # Draft prefill reuses target metadata, but the target metadata may
         # also contain target-only attention layers (e.g. GDN layers).
@@ -580,19 +648,65 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         pad_size = getattr(self, "_lmhead_pad_size", None)
         if pad_size is not None and self._eplb_dummy_run:
             num_reqs = min(num_reqs, pad_size)
+        slice_context = self._step0_early_slice_context(
+            num_reqs,
+            num_tokens,
+            skip_sample,
+            for_capture=for_capture,
+            allow_kv_only=cudagraph_runtime_mode == CUDAGraphMode.NONE and mm_inputs is None,
+        )
         with self._lmhead_pad_size_context(capture_num_reqs=num_reqs):
-            # vLLM main forwards `skip_sample` so the drafter KV stays in sync
-            # without sampling when num_speculative_tokens == 0.
-            super()._prefill(
-                num_reqs,
-                num_tokens,
-                attn_metadata,
-                slot_mappings,
-                num_tokens_across_dp,
-                cudagraph_runtime_mode,
-                mm_inputs,
-                skip_sample,
-            )
+            if slice_context is not None:
+                last_token_indices = self.last_token_indices[:num_reqs]
+                positions = self.input_buffers.positions[last_token_indices]
+                sample_src_positions = positions + 1
+                idx_mapping = self.idx_mapping[:num_reqs]
+                with slice_context:
+                    last_hidden_states, hidden_states = self._run_model(
+                        num_tokens,
+                        attn_metadata,
+                        slot_mappings,
+                        num_tokens_across_dp=num_tokens_across_dp,
+                        cudagraph_runtime_mode=cudagraph_runtime_mode,
+                        mm_inputs=mm_inputs,
+                    )
+                if skip_sample:
+                    return
+                sample_hidden_states = (
+                    last_hidden_states
+                    if last_hidden_states.shape[0] == num_reqs
+                    else last_hidden_states[last_token_indices]
+                )
+                self.draft_tokens[:num_reqs, 0] = self.sample_draft(
+                    sample_hidden_states,
+                    sample_src_positions,
+                    idx_mapping,
+                    self.temperature,
+                    self.seeds,
+                    self.current_draft_step,
+                    self.draft_logits,
+                )
+                if last_hidden_states is hidden_states:
+                    self.hidden_states[:num_reqs] = sample_hidden_states
+                elif hidden_states.shape[0] == num_reqs:
+                    self.hidden_states[:num_reqs] = hidden_states
+                else:
+                    self.hidden_states[:num_reqs] = hidden_states[last_token_indices]
+                self.input_buffers.positions[:num_reqs] = positions
+                self.sample_src_positions[:num_reqs] = sample_src_positions
+            else:
+                # vLLM main forwards `skip_sample` so the drafter KV stays in sync
+                # without sampling when num_speculative_tokens == 0.
+                super()._prefill(
+                    num_reqs,
+                    num_tokens,
+                    attn_metadata,
+                    slot_mappings,
+                    num_tokens_across_dp,
+                    cudagraph_runtime_mode,
+                    mm_inputs,
+                    skip_sample,
+                )
 
     def _build_attn_metadata(
         self,

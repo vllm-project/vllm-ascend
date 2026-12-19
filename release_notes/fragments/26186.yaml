@@ -1,0 +1,12 @@
+pr: 26186
+entries:
+  - category: performance
+    text: >-
+      Qwen4Exp accelerates multi-token prediction by fusing BF16 QSA projections,
+      overlapping attention metadata preparation and processing only selected
+      rows after attention. For long prompts, eligible single-layer drafters
+      skip the MLP and BF16 sparse attention queries on prefill chunks that
+      only update the cache. On Ascend 910_9382 with triton-ascend 3.6.0.post3,
+      large BF16 prefill batches can also use TLA for the four-stream
+      residual update. Eligible 4096-token prefill chunks fuse the update,
+      normalization, projections and gated mixing into a single TLA launch.

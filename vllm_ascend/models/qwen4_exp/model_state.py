@@ -188,7 +188,37 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
         return True
 
     def _prepare_ngram_context(self, input_batch, req_states):
-        use_pcp = input_batch.pcp is not None and not getattr(input_batch, "is_dummy", False)
+        from vllm_ascend.models.qwen4_exp.capabilities import use_fused_step_metadata
+
+        is_dummy = getattr(input_batch, "is_dummy", False)
+        use_pcp = input_batch.pcp is not None and not is_dummy
+        if is_dummy:
+            return super()._prepare_ngram_context(input_batch, req_states)
+        if self.ngram_context.device.type == "npu" and use_fused_step_metadata():
+            from vllm_ascend.ops.triton.qwen4_exp.qsa_metadata import prepare_ple_ngram_context_ascend
+
+            num_reqs = int(input_batch.num_reqs)
+            if not use_pcp:
+                return prepare_ple_ngram_context_ascend(
+                    self.ngram_context,
+                    input_batch.idx_mapping,
+                    req_states.all_token_ids.gpu,
+                    num_reqs=num_reqs,
+                    eos_token_id=self.ngram_eos_token_id,
+                    num_computed_tokens=req_states.num_computed_tokens.gpu,
+                )
+            context = self.ngram_context[: input_batch.num_reqs_after_padding]
+            return prepare_ple_ngram_context_ascend(
+                context,
+                input_batch.idx_mapping,
+                req_states.all_token_ids.gpu,
+                num_reqs=num_reqs,
+                eos_token_id=self.ngram_eos_token_id,
+                seq_lens=input_batch.seq_lens,
+                query_start_loc=input_batch.query_start_loc,
+            )
+        if not use_pcp:
+            return super()._prepare_ngram_context(input_batch, req_states)
         num_reqs = input_batch.num_reqs
         context = self.ngram_context
         if use_pcp:
