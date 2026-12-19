@@ -15,6 +15,10 @@
 #include "moe_gating_top_k_hash_tiling.h"
 #include "moe_gating_top_k_hash_tiling_arch35.h"
 #include <graph/utils/type_utils.h>
+#include <functional>
+#include <numeric>
+#include <optional>
+#include <string>
 
 namespace optiling {
 const static int64_t GROUP_SELECT_MODE_MAX = 0;
@@ -70,6 +74,12 @@ const static uint64_t TILING_KEY_WITHOUT_GROUP_0 = 3;
 const static uint64_t TILING_KEY_WITHOUT_GROUP_1 = 4;
 const static uint64_t TILING_KEY_WITHOUT_GROUP_2 = 5;
 const static uint64_t TILING_KEY_WITHOUT_GROUP_3 = 6;
+constexpr uint64_t TILING_KEY_A3_EPLB_32 = 7;
+constexpr uint64_t TILING_KEY_A3_EPLB_64 = 8;
+constexpr uint64_t TILING_KEY_A3_EPLB_128 = 9;
+constexpr uint64_t TILING_KEY_A3_EPLB_256 = 10;
+constexpr uint64_t TILING_KEY_A3_EPLB_512 = 11;
+constexpr uint64_t TILING_KEY_A3_EPLB_GROUPED = 12;
 
 template <typename T>
 static inline T CeilDiv(T num, T rnd)
@@ -123,6 +133,8 @@ private:
     ge::graphStatus CheckOutShape();
     void SplitRows();
     void CalTmpBufUbSize();
+    std::optional<uint64_t> a3_eplb_key();
+    ge::graphStatus tile_a3_eplb(uint64_t key);
 
     const gert::Shape *xShape_ = nullptr;
     const gert::Shape *biasShape_ = nullptr;
@@ -496,7 +508,6 @@ ge::graphStatus MoeGatingTopKHashTilingBase::GetPlatformInfo()
     OPS_ERR_IF(platformInfo == nullptr, OPS_LOG_E(context_, "fail to get platform info"), return ge::GRAPH_FAILED);
     auto ascendcPlatform = platform_ascendc::PlatformAscendC(platformInfo);
     coreNum_ = ascendcPlatform.GetCoreNumAiv();
-    uint64_t ubSizePlatForm;
     return ge::GRAPH_SUCCESS;
 }
 
@@ -573,6 +584,102 @@ void MoeGatingTopKHashTilingBase::CalTmpBufUbSize()
     moeGatingTopKTilingData_.set_calTmpBufUbSize(std::max(indexTmpBuf, static_cast<int64_t>(minValue)));
 }
 
+// Called only after common shape, dtype and attribute validation. The
+// compact descriptor omits attributes that are constant in these kernels.
+std::optional<uint64_t> MoeGatingTopKHashTilingBase::a3_eplb_key() {
+  const int64_t period = moeGatingTopKTilingData_.get_routingTableRows();
+  // These values are compiled into the vector code. Even an adjacent
+  // representable value must keep the original attribute-dependent path.
+  const std::equal_to<float> exact;
+  if (period <= 0 || period > INT32_MAX || rows_ <= 0 || rows_ > INT32_MAX || coreNum_ == 0 || renorm_ != RENORM_L1 ||
+      outFlag_ || !exact(eps_, 1e-20f) || !exact(routedScalingFactor_, 1.0f) ||
+      (normType_ != NORM_TYPE_SOFTMAX && normType_ != NORM_TYPE_SIGMOID)) {
+    return std::nullopt;
+  }
+
+  // On CANN 9.2 GetSocVersion also reports ASCEND910B for A3.
+  std::string soc;
+  if (!context_->GetPlatformInfo()->GetPlatformRes("version", "Short_SoC_version", soc) || soc != "Ascend910_93") {
+    return std::nullopt;
+  }
+  const auto dtype = context_->GetInputDesc(X_INPUT_INDEX)->GetDataType();
+  if (dtype == ge::DT_BF16 && k_ == 8 && expertCount_ == 256 && groupCount_ == 8 && kGroup_ == 4 && addBias_ &&
+      groupSelectMode_ == GROUP_SELECT_MODE_SUM) {
+    return TILING_KEY_A3_EPLB_GROUPED;
+  }
+  if (dtype != ge::DT_FLOAT || groupCount_ != 1 || kGroup_ != 1 || addBias_) {
+    return std::nullopt;
+  }
+  if (k_ == 10 && expertCount_ == 512) {
+    return TILING_KEY_A3_EPLB_512;
+  }
+  if (k_ != 8) {
+    return std::nullopt;
+  }
+  switch (expertCount_) {
+    case 32:
+      return TILING_KEY_A3_EPLB_32;
+    case 64:
+      return TILING_KEY_A3_EPLB_64;
+    case 128:
+      return TILING_KEY_A3_EPLB_128;
+    case 256:
+      return TILING_KEY_A3_EPLB_256;
+    default:
+      return std::nullopt;
+  }
+}
+
+ge::graphStatus MoeGatingTopKHashTilingBase::tile_a3_eplb(uint64_t key) {
+  // Group ranking has more vector work per row. Eight rows amortize
+  // it once a short batch would consume more than the capped grid.
+  // For FP32 this larger tile only pays off for long prefills.
+  constexpr int64_t SHORT_BATCH = 192;
+  constexpr int64_t FP32_WIDE_THRESHOLD = 2048;
+  constexpr int64_t FP32_TILE_THRESHOLD = 16;
+  constexpr int64_t E512_TILE_THRESHOLD = 24;
+  constexpr int64_t GROUP_TILE_THRESHOLD = 32;
+  const bool grouped = key == TILING_KEY_A3_EPLB_GROUPED;
+  const bool large_sort = expertCount_ == 512;
+  const int64_t start_four = grouped ? GROUP_TILE_THRESHOLD : (large_sort ? E512_TILE_THRESHOLD : FP32_TILE_THRESHOLD);
+  const bool use_eight = grouped ? rows_ > SHORT_BATCH : rows_ >= FP32_WIDE_THRESHOLD;
+  const int64_t tile_rows = use_eight ? 8 : (rows_ >= start_four ? 4 : 1);
+
+  // The short-batch cap trades parallelism for lower launch overhead.
+  // The 512-expert and grouped paths can keep more AIVs busy.
+  constexpr int64_t LIGHT_CORES = 16;
+  constexpr int64_t HEAVY_CORES = 24;
+  const int64_t tiles = CeilDiv(rows_, tile_rows);
+  int64_t cores = std::min<int64_t>(coreNum_, tiles);
+  if (rows_ <= SHORT_BATCH) {
+    cores = std::min(cores, grouped || large_sort ? HEAVY_CORES : LIGHT_CORES);
+  }
+
+  // A core's table phase repeats when the wave size is a multiple of
+  // the period. For small expert sets, trade at most a quarter grid to
+  // avoid reloading the table. Larger sorts need the parallelism.
+  const int64_t period = moeGatingTopKTilingData_.get_routingTableRows();
+  const int64_t cycle = period / std::gcd(period, tile_rows);
+  const int64_t aligned = cores - cores % cycle;
+  if (expertCount_ <= 128 && tiles > cores && aligned * 4 >= cores * 3) {
+    cores = aligned;
+  }
+
+  // Pack the four scalar loads into a 16-byte descriptor.
+  MoeGatingTopKHashA3EplbTilingData data;
+  data.set_row_count(static_cast<int32_t>(rows_));
+  data.set_routing_table_rows(static_cast<int32_t>(period));
+  data.set_norm_type(static_cast<int32_t>(normType_));
+  data.set_tile_rows(static_cast<int32_t>(tile_rows));
+  context_->SetTilingKey(key);
+  context_->SetBlockDim(cores);
+  context_->GetWorkspaceSizes(1)[0] = workspaceSize_;
+  auto* raw = context_->GetRawTilingData();
+  data.SaveToBuffer(raw->GetData(), raw->GetCapacity());
+  raw->SetDataSize(data.GetDataSize());
+  return ge::GRAPH_SUCCESS;
+}
+
 ge::graphStatus MoeGatingTopKHashTilingBase::DoOpTiling()
 {
     auto ret = GetPlatformInfo();
@@ -598,6 +705,10 @@ ge::graphStatus MoeGatingTopKHashTilingBase::DoOpTiling()
     ret = CheckAttr();
     if (ret != ge::GRAPH_SUCCESS) {
         return ret;
+    }
+
+    if (const auto key = a3_eplb_key()) {
+      return tile_a3_eplb(*key);
     }
 
     CalTmpBufUbSize();

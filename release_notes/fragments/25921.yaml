@@ -1,0 +1,9 @@
+pr: 25921
+entries:
+  - category: performance
+    text: >-
+      Reduced MoE routing latency on A3 for supported FP32 and grouped BF16 workloads
+      with `--enable-eplb`. For 128 tokens, 256 experts, FP32 softmax and Top-8 with
+      a 1,024-row replica table, median warm graph latency fell from 20.50 to 10.89 µs
+      per routing call. The faster path is selected automatically.
+    hardware: [A3]
