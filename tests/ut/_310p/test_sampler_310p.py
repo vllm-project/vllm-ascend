@@ -11,6 +11,7 @@ import torch
 from vllm.sampling_params import SamplingParams
 
 from vllm_ascend._310p.worker.v2.rejection_sampler import RejectionSampler310V2
+from vllm_ascend._310p.worker.v2.sample.logprob import gather_logprobs
 from vllm_ascend._310p.worker.v2.sampler import Ascend310PSampler
 
 pytestmark = pytest.mark.usefixtures("sampling_kernel_overrides", "cpu_top_k_top_p")
@@ -94,6 +95,15 @@ def test_sampler_bad_words_bans_token() -> None:
     logits = torch.tensor([[1.0, 5.0, 2.0, 0.0]], dtype=torch.float32)
     out = sampler(logits.clone(), _make_sampler_batch())
     assert int(out.sampled_token_ids.view(-1)[0].item()) == 2
+
+
+def test_gather_logprobs_selected_token_ranks() -> None:
+    # Unique maximum, two-way top tie, and a sampled token outside the top one.
+    logits = torch.tensor([[3.0, 2.0, 1.0], [3.0, 3.0, 1.0], [3.0, 2.0, 1.0]])
+    sampled = torch.tensor([0, 1, 2], dtype=torch.int32)
+    result = gather_logprobs(logits.log_softmax(-1), num_logprobs=1, token_ids=sampled)
+
+    assert result.selected_token_ranks.tolist() == [1, 2, 3]
 
 
 def test_sampler_logprobs_returns_sampled_and_topk() -> None:

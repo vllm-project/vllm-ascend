@@ -1,0 +1,7 @@
+pr: 25866
+entries:
+  - category: bugfix
+    text: >-
+      On Ascend 310P with Model Runner V2, requesting logprobs could report rank zero
+      for a top token or undercount tied scores. Sampled-token ranks now include all
+      vocabulary entries with an equal or higher log probability.
