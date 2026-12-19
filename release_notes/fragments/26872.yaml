@@ -1,0 +1,8 @@
+pr: 26872
+entries:
+  - category: bugfix
+    text: >-
+      The DeepSeek-V4-Pro Ascend A2 W4A8 multi-node preset now generates
+      follower commands with `--data-parallel-start-rank` and `--headless`,
+      and the global `--data-parallel-size` follows the selected node count.
+      Add `--api-server-count 1` on the head node by hand as before.
