@@ -1,0 +1,9 @@
+pr: 26246
+entries:
+  - category: feature
+    text: >-
+      Added INT8 C8 attention for the ViT encoder of msmodelslim-quantized Qwen2.5-VL
+      and Qwen3-VL. Enable it with VLLM_ASCEND_VIT_INT8_QFA=1 when the checkpoint
+      carries fa_v scales; otherwise the encoder keeps the BF16 path.
+    model: qwen3-vl
+    hardware: [A2, A3]
