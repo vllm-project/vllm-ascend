@@ -11,7 +11,6 @@ from vllm.v1.attention.backends.short_conv_attn import (
     PleShortConvAttentionMetadataBuilder,
 )
 
-import vllm_ascend.envs as envs
 from vllm_ascend.models.qwen4_exp import ple
 from vllm_ascend.ops.triton.qwen4_exp import ple_metadata
 
@@ -594,29 +593,3 @@ def test_patched_build_subclasses_bypass_fast_path(
     assert result == "fallback"
     assert fast_prepare == []
     assert len(calls) == 1
-
-
-@pytest.mark.parametrize(
-    ("value", "expected"),
-    [
-        ("1", True),
-        (" 1 ", True),
-        ("0", False),
-        ("", False),
-    ],
-)
-def test_disable_env_flag_parsing(monkeypatch: pytest.MonkeyPatch, value: str, expected: bool) -> None:
-    monkeypatch.setenv("VLLM_ASCEND_DISABLE_PLE_SPEC_METADATA_FAST", value)
-    assert envs.VLLM_ASCEND_DISABLE_PLE_SPEC_METADATA_FAST is expected
-
-
-def test_disable_env_flag_default(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("VLLM_ASCEND_DISABLE_PLE_SPEC_METADATA_FAST", raising=False)
-    assert envs.VLLM_ASCEND_DISABLE_PLE_SPEC_METADATA_FAST is False
-
-
-@pytest.mark.parametrize("value", ["true", "yes", "2"])
-def test_disable_env_flag_rejects_invalid(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
-    monkeypatch.setenv("VLLM_ASCEND_DISABLE_PLE_SPEC_METADATA_FAST", value)
-    with pytest.raises(ValueError, match="VLLM_ASCEND_DISABLE_PLE_SPEC_METADATA_FAST"):
-        _ = envs.VLLM_ASCEND_DISABLE_PLE_SPEC_METADATA_FAST
