@@ -117,10 +117,7 @@ def _coalesce_interleaved_split_cache(
         return None
     first = parts[0]
     storage_ptr = first.untyped_storage().data_ptr()
-    if any(
-        part.device != first.device or part.untyped_storage().data_ptr() != storage_ptr
-        for part in parts
-    ):
+    if any(part.device != first.device or part.untyped_storage().data_ptr() != storage_ptr for part in parts):
         return None
     slot_bytes = sum(part_block_bytes)
     if slot_bytes <= 0 or unpadded_page_size_bytes % slot_bytes:
@@ -136,10 +133,7 @@ def _coalesce_interleaved_split_cache(
         if not part[0].is_contiguous():
             return None
     base_ptr = min(part.data_ptr() for part in parts)
-    ranges = sorted(
-        (part.data_ptr() - base_ptr, part_bytes)
-        for part, part_bytes in zip(parts, part_block_bytes)
-    )
+    ranges = sorted((part.data_ptr() - base_ptr, part_bytes) for part, part_bytes in zip(parts, part_block_bytes))
     cursor = 0
     for offset, size in ranges:
         if offset != cursor:
@@ -174,9 +168,7 @@ def _canonicalize_split_cache(
     if any(size <= 0 for size in part_block_bytes):
         raise ValueError("Ascend KV cache components must be non-empty")
 
-    interleaved = _coalesce_interleaved_split_cache(
-        parts, part_block_bytes, num_blocks, unpadded_page_size_bytes
-    )
+    interleaved = _coalesce_interleaved_split_cache(parts, part_block_bytes, num_blocks, unpadded_page_size_bytes)
     if interleaved is not None:
         return ((interleaved, unpadded_page_size_bytes),)
 
