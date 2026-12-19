@@ -241,6 +241,42 @@ def init_ascend_model_parallel(
     if gproj_tp_size > 1:
         _GPROJ_TP = _create_or_get_group(gproj_tp_size, "gproj_tp")
 
+    # torch_npu initializes a group's HCCL communicator lazily on its first
+    # collective. DP engines live in separate EngineCore processes whose
+    # schedulers advance independently, so two members of one cross-engine
+    # group can reach that first collective at different times — the
+    # bootstrap socket exchange then races and hcclCommInitRootInfoConfig
+    # fails (EI0015) or the workers hang. Warm every cross-engine group
+    # here: every worker is deterministically inside this function, one
+    # default-group barrier per group serializes the inits, and a tiny
+    # all-reduce forces each communicator to materialize while all of its
+    # members are present. Intra-engine groups (TP and friends) align via
+    # their own engine's collectives and are left alone.
+    if torch.distributed.is_initialized() and get_world_group().world_size > 1:
+        import torch.distributed as dist
+
+        from vllm.distributed.parallel_state import get_dp_group
+
+        dp_group = get_dp_group()
+        cross_engine = []
+        if dp_group.world_size > 1:
+            cross_engine.append(dp_group.device_group)
+        if _MC2 is not None and _MC2.world_size > 1:
+            cross_engine.append(_MC2.device_group)
+        for group in cross_engine:
+            dist.barrier()
+            warm = torch.zeros(1, dtype=torch.float32, device=torch.device("npu"))
+            dist.all_reduce(warm, group=group)
+
+        # Pre-create and warm the EP16 transport's EP-world exchange group on
+        # the same deterministic rendezvous. Construction time and first
+        # dispatch have no reliable all-member rendezvous (engines advance
+        # independently), so this is the only safe window.
+        if get_ascend_config().enable_glm53_ep16_transport:
+            from vllm_ascend.ops.fused_moe.ep16_dispatcher import prewrite_domain_groups
+
+            prewrite_domain_groups()
+
 
 def model_parallel_initialized():
     return _MC2 is not None
