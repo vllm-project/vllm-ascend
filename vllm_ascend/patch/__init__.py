@@ -1312,3 +1312,21 @@
 # upstreamed to vLLM and this patch removed.
 # Worker retry returns a structured result, consumed before the completion vote.
 # Recovery-result API demo (maintainer fork): https://github.com/fangyuchu/vllm/pull/323
+
+# ** File: platform/patch_step3p5_config.py **
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   1. `vllm.model_executor.models.config.MODELS_CONFIG_MAP` Step3.5/Step3.7 entries
+#    Why:
+#       Step3.5 and Step3.7 share the text-model and MTP draft architecture
+#       aliases; platform attention selection should consume a declared model
+#       capability instead of interpreting those aliases.
+#    How:
+#       Register a Step3 config verifier that declares the FA v1 capability on
+#       the Step3.5/Step3.7 target, inner text model, and Step3p5MTP draft
+#       configs; the shared platform consumes that capability and keeps its
+#       generic checks.
+#    Future Plan:
+#       Sunset this temporary patch (remove the verifier) when vLLM exposes a
+#       platform-agnostic extension point for platform plugins to declare model
+#       attention-backend eligibility without patching MODELS_CONFIG_MAP, or when
+#       Step3.5/Step3.7 support is retired.
