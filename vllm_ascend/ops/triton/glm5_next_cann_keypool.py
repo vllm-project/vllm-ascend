@@ -5,9 +5,122 @@
 from types import SimpleNamespace
 
 import torch
-from vllm.triton_utils import tl, triton
+from vllm.triton_utils import HAS_TRITON, tl, triton
+
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 
 FP8_E4M3_MAX = tl.constexpr(448.0)
+
+
+@triton.jit(do_not_specialize=["num_reqs", "cols", "table_stride"])
+def _build_dcp_pool_selection_kernel(
+    positions_ptr,
+    ends_ptr,
+    table_ptr,
+    lengths_ptr,
+    visible_ptr,
+    output_ptr,
+    num_reqs,
+    cols,
+    table_stride,
+    RATIO: tl.constexpr,
+    DCP_SIZE: tl.constexpr,
+    RANK: tl.constexpr,
+    INTERLEAVE: tl.constexpr,
+    BLOCK_COLS: tl.constexpr,
+):
+    row = tl.program_id(0)
+    # Lower-bound search over one-based cumulative query ends, including
+    # empty requests. Padding keeps the last request's table except column 0.
+    lo = 0
+    hi = num_reqs
+    while lo < hi:
+        mid = (lo + hi) // 2
+        end = tl.load(ends_ptr + mid)
+        if end < row + 1:
+            lo = mid + 1
+        else:
+            hi = mid
+    position = tl.load(positions_ptr + row)
+    pooled = ((position + 1) // RATIO).to(tl.int32)
+    base = pooled // INTERLEAVE // DCP_SIZE * INTERLEAVE
+    remainder = tl.minimum(tl.maximum(pooled - base * DCP_SIZE - RANK * INTERLEAVE, 0), INTERLEAVE)
+    count = tl.where(lo < num_reqs, base + remainder, 0)
+    tl.store(lengths_ptr + row, count)
+    tl.store(visible_ptr + row, count)
+
+    owner = tl.minimum(lo, num_reqs - 1).to(tl.int64)
+    for start in range(0, cols, BLOCK_COLS):
+        offset = start + tl.arange(0, BLOCK_COLS)
+        values = tl.load(table_ptr + owner * table_stride + offset, offset < cols, other=0)
+        values = tl.where((offset == 0) & (count == 0), 0, values)
+        tl.store(output_ptr + row.to(tl.int64) * cols + offset, values, offset < cols)
+
+
+def try_build_dcp_pool_selection(
+    positions: torch.Tensor,
+    ends: torch.Tensor,
+    block_table: torch.Tensor,
+    pool_lens: torch.Tensor,
+    visible_lengths: torch.Tensor,
+    output_table: torch.Tensor,
+    compress_ratio: int,
+    dcp_size: int,
+    dcp_rank: int,
+    interleave: int,
+) -> bool:
+    """Write the existing per-query selection buffers when the fused path applies."""
+    rows = positions.numel()
+    if (
+        not HAS_TRITON
+        or positions.device.type != "npu"
+        or not get_current_hardware_profile().supports(HardwareCapability.GLM_KPOOL_DCP_SELECTION)
+        or not 0 < rows <= 1024
+        or not 0 < ends.numel() <= 1024
+        or block_table.ndim != 2
+        or block_table.shape[0] != ends.numel()
+        or not 0 < block_table.shape[1] <= 2048
+        or block_table.dtype != torch.int32
+        or block_table.stride(1) != 1
+        or compress_ratio not in (2, 4, 8, 16)
+        or dcp_size not in (2, 4, 8)
+        or not 0 <= dcp_rank < dcp_size
+        or not 0 < interleave <= 512
+    ):
+        return False
+    if (
+        positions.shape != (rows,)
+        or ends.ndim != 1
+        or positions.dtype != torch.int64
+        or ends.dtype != torch.int64
+        or pool_lens.shape != (rows,)
+        or pool_lens.dtype != torch.int64
+        or visible_lengths.shape != (rows,)
+        or visible_lengths.dtype != torch.int32
+        or output_table.shape != (rows, block_table.shape[1])
+        or output_table.dtype != torch.int32
+        or not all(t.device == positions.device for t in (ends, block_table, pool_lens, visible_lengths, output_table))
+        or not all(t.is_contiguous() for t in (positions, ends, pool_lens, visible_lengths, output_table))
+    ):
+        return False
+    _build_dcp_pool_selection_kernel[(rows,)](
+        positions,
+        ends,
+        block_table,
+        pool_lens,
+        visible_lengths,
+        output_table,
+        ends.numel(),
+        block_table.shape[1],
+        block_table.stride(0),
+        compress_ratio,
+        dcp_size,
+        dcp_rank,
+        interleave,
+        BLOCK_COLS=256,
+        multibuffer=False,
+    )
+    return True
 
 
 @triton.jit(
