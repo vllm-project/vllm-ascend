@@ -22,6 +22,9 @@ from vllm.v1.executor.multiproc_executor import MultiprocExecutor
 from vllm_ascend.device import get_current_hardware_profile
 from vllm_ascend.model_loader.weight_state import collect_transferable_tensors
 
+_RECLAIM_BYTES = 512 * 1024**2
+_RECLAIM_MIN_FREE_BYTES = 1024**3
+
 
 class _HBMInfo(ctypes.Structure):
     # dcmi_interface_api.h: struct dcmi_hbm_info. Both counters are in MiB.
@@ -209,18 +212,17 @@ def _trim_normal_pages() -> None:
     # all model mappings are gone. A short-lived normal-page allocation
     # triggers reclamation that a huge-page allocation does not. This is
     # best effort: the worker must still exit if memory is unavailable.
-    size = get_current_hardware_profile().checkpoint_reclaim_bytes
-    if not size:
+    if not get_current_hardware_profile().requires_checkpoint_page_reclaim:
         return
 
     from acl import rt
 
     try:
         free, _, rc = rt.get_mem_info(5)  # ACL_HBM_MEM_NORMAL
-        if rc or free < size + 1024**3:
+        if rc or free < _RECLAIM_BYTES + _RECLAIM_MIN_FREE_BYTES:
             logger.warning("Skipping checkpoint page reclaim (free bytes: %s, ACL status: %d)", free, rc)
             return
-        ptr, rc = rt.malloc(size, 2)  # ACL_MEM_MALLOC_NORMAL_ONLY
+        ptr, rc = rt.malloc(_RECLAIM_BYTES, 2)  # ACL_MEM_MALLOC_NORMAL_ONLY
         if rc:
             logger.warning("Skipping checkpoint page reclaim after ACL allocation error %d", rc)
             return

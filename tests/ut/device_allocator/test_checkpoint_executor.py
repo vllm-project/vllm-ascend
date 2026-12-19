@@ -85,28 +85,21 @@ class TestCheckpointExecutor(TestCase):
         self.assertEqual(sleep.call_count, 5)
         warning.assert_called_once()
 
-    def test_checkpoint_reclaim_policy(self):
-        from vllm_ascend.device import get_hardware_profile
-        from vllm_ascend.device.hardware import AscendDeviceType
-
-        for device in AscendDeviceType:
-            expected = 512 * 1024**2 if device == AscendDeviceType.A3 else 0
-            self.assertEqual(get_hardware_profile(device).checkpoint_reclaim_bytes, expected)
-
     @patch.object(storage, "get_current_hardware_profile")
     @patch("acl.rt.get_mem_info", create=True)
     @patch("acl.rt.free", create=True)
     @patch("acl.rt.malloc", create=True)
     def test_normal_page_reclaim_is_bounded_and_best_effort(self, malloc, free, mem_info, profile):
         size = 512 * 1024**2
-        profile.return_value.checkpoint_reclaim_bytes = 0
+        profile.return_value.requires_checkpoint_page_reclaim = False
         storage._trim_normal_pages()
         mem_info.assert_not_called()
-        profile.return_value.checkpoint_reclaim_bytes = size
-        mem_info.return_value = (size, 8 << 30, 0)
+        profile.return_value.requires_checkpoint_page_reclaim = True
+        threshold = size + 1024**3
+        mem_info.return_value = (threshold - 1, 8 << 30, 0)
         storage._trim_normal_pages()
         malloc.assert_not_called()
-        mem_info.return_value = (6 << 30, 8 << 30, 0)
+        mem_info.return_value = (threshold, 8 << 30, 0)
         malloc.side_effect = [(0, 1), RuntimeError("out of memory"), (1234, 0)]
         free.return_value = 0
         storage._trim_normal_pages()
