@@ -1,4 +1,4 @@
-# Source: https://github.com/vllm-project/vllm-ascend/blob/a201a3291b3fb925d58f099c480f2f969a763f9a/docs/source/tutorials/models/Qwen3.6-35B-A3B.md#51-single-node-online-deployment
+# Source: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Qwen3.6-35B-A3B.html#51-single-node-online-deployment
 meta:
   default_variant:
     ascend_910b: ascend_w8a8_a2
@@ -430,8 +430,8 @@ presets:
 
       Follow the linked Mooncake component guide to load the bundled Mooncake
       library in each shell.
-      To use local weights, mount the weight directory and replace both the
-      model and tokenizer IDs with `/mnt/weight/Qwen3.6-35B-A3B-w8a8`.
+      To use local weights, mount the W8A8 checkpoint directory into the
+      container and use its container path for both the model and tokenizer.
       Start the workers in separate shells with MooncakeConnectorV2. Once
       ports 30060 and 30050 are ready, start the Ascend proxy on port 8000.
       Set its `--host` to the same service IP to match the tutorial.
@@ -510,7 +510,7 @@ presets:
       directory at `/etc/hixlep`, remove `ASCEND_LOCAL_COMM_RES` from this
       preset's environment, and add `ascend_local_comm_res_path: /etc/hixlep`
       under both roles' `--kv-transfer-config.kv_connector_extra_config`.
-      Follow the [950PR&950DT communication configuration guide](https://github.com/vllm-project/vllm-ascend/blob/main/docs/source/tutorials/features/pd_disaggregation_mooncake_multi_node.md#950pr950dt-products-communication-configuration)
+      Follow the [950PR&950DT communication configuration guide](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/features/pd_disaggregation_mooncake_multi_node.html#950pr950dt-products-communication-configuration)
       for the endpoint contents and Host RoCE container requirements.
 
   ascend_a3_memcache_pd:
@@ -520,8 +520,8 @@ presets:
     variants: [ascend_w8a8_a3]
     router_port: 8000
     source:
-      label: Qwen3.6-35B-A3B, section 5.4
-      href: &a3_pool_guide https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Qwen3.6-35B-A3B.html#54-pooled-prefill-decode-disaggregation
+      label: Qwen3.6-35B-A3B, section 5.3
+      href: &a3_pool_guide https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Qwen3.6-35B-A3B.html#53-pooled-prefill-decode-disaggregation
     select:
       pd_router: ascend
       pd_connector: mooncake_ascend
@@ -710,14 +710,14 @@ presets:
       Use one A3 host with LingQu Computing Network 1.5 or later. Check free
       host memory and adjust the example 160 GB standalone pool before starting
       LocalService. Keep both embedded clients at 0 GB.
-      Section 5.4 sets `engine_id` on both MultiConnector and its Mooncake
+      This preset sets `engine_id` on both MultiConnector and its Mooncake
       child (4 for Prefill and 6 for Decode). If RC1 reports a duplicate
       `engine_id` keyword at startup, remove only the child field in each
       command so the child inherits the outer ID.
       Set `IFACE_NAME` and `MEMCACHE_CONFIG_DIR` inside the prepared container
       on each host. Load the Mooncake, MemCache and MemFabric library paths
       in each shell. After startup, repeat a long prefix and verify pool hits
-      as described in section 5.4.
+      as described in section 5.3.3.
 
   ascend_950dt_memcache_pd:
     label: 950DT MXFP8 1P1D MemCache (validation only)
@@ -726,8 +726,8 @@ presets:
     variants: [ascend_w8a8_mxfp8_a5, ascend_w8a8c8_mxfp8_a5]
     router_port: 8000
     source:
-      label: Qwen3.6-35B-A3B, section 5.4
-      href: &950dt_pool_guide https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Qwen3.6-35B-A3B.html#54-pooled-prefill-decode-disaggregation
+      label: Qwen3.6-35B-A3B, section 5.3
+      href: &950dt_pool_guide https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Qwen3.6-35B-A3B.html#53-pooled-prefill-decode-disaggregation
     select:
       pd_router: ascend
       pd_connector: mooncake_ascend
@@ -863,8 +863,7 @@ guide_sections:
     links. Only the listed ModelScope examples have tutorial launch settings.
 
     The [Ascend tutorial](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Qwen3.6-35B-A3B.html)
-    renders v0.34.0rc1 images. Its introduction still identifies v0.30.0 as
-    the example baseline. Check accuracy and capacity on the target hardware
+    targets v0.34.0 and shows v0.34.0rc1 images. Check accuracy and capacity on the target hardware
     before adopting these settings.
 
     - A2 and A3 use two NPUs for [W8A8](https://www.modelscope.cn/models/Eco-Tech/Qwen3.6-35B-A3B-w8a8)
@@ -888,7 +887,7 @@ guide_sections:
     `--quantization ascend --kv-cache-dtype int8` on a runtime that supports
     that format. The profile reserves one 64 GB A3 device.
 
-    For other deployments, use the [versioned scripts](https://github.com/vllm-project/vllm-ascend/blob/a201a3291b3fb925d58f099c480f2f969a763f9a/docs/source/tutorials/models/Qwen3.6-35B-A3B.md#5-online-service-deployment).
+    For other deployments, use the [online deployment examples](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Qwen3.6-35B-A3B.html#5-online-service-deployment).
     Section 5.1 uses two logical devices on Atlas 300I Duo with FP16 and TP2.
     For direct 1P1D, use the paired Prefill and Decode commands from the
     [950DT preset](?hardware=ascend_950dt&variant=ascend_w8a8_mxfp8_a5&strategy=pd_cluster&preset=ascend_950dt_pd) or the
@@ -902,7 +901,8 @@ guide_sections:
     the W4A8C8 example runs two Prefill instances on dies 0 and 1 and two
     Decode ranks on dies 2 and 3.
 
-    To test section 5.4, choose the matching 1P1D MemCache preset on the
-    W8A8 (A3) or W8A8 MXFP8 (950DT) checkpoint. It places both workers on the same host and
-    routes through port 8000. Source `memcache-env.sh` in each shell. Use
+    Section 5.3 covers pooled PD. Its A3 example uses W4A8C8. The recipe
+    provides 1P1D MemCache presets for A3 W8A8 TP2 and 950DT W8A8 MXFP8.
+    Both run on one host and use port 8000. Source
+    `"${MEMCACHE_CONFIG_DIR}/memcache-env.sh"` in each shell. Use
     the pooled presets only for validation.
