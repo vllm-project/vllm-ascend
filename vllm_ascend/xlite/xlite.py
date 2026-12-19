@@ -1174,6 +1174,28 @@ class DeepseekV32XliteModel(DeepseekV3XliteModel):
         xlite_config.index_n_heads = hf_config.index_n_heads
         xlite_config.index_topk = hf_config.index_topk
         xlite_config.index_rope_interleaved = getattr(hf_config, "indexer_rope_interleave", False)
+        ascend = get_ascend_config()
+        if ascend.enable_sparse_li_c8 or ascend.enable_sparse_sfa_c8:
+            # Model init sizes the tensor pool before the runner registers the cache views.
+            layers, _ = self._get_layers_and_model_prefix()
+            impls = [
+                get_dotted_attr(layer, "self_attn.mla_attn.mla_attn.impl", raises=True)
+                for layer in layers[: xlite_config.n_layers]
+            ]
+            # Shared layers may also come from index_topk_freq or index_topk_pattern.
+            xlite_config.index_full_mask = [impl.runtime_has_indexer for impl in impls]
+            if ascend.enable_sparse_li_c8:
+                if not hasattr(xlite_config, "index_c8_mask"):
+                    raise RuntimeError("xlite: install an xlite build with index_c8_mask support.")
+                xlite_config.index_c8_mask = [
+                    impl.runtime_has_indexer and impl.indexer.enable_sparse_li_c8 for impl in impls
+                ]
+            if ascend.enable_sparse_sfa_c8:
+                if not hasattr(xlite_config, "sfa_c8_mask"):
+                    raise RuntimeError("xlite: install an xlite build with sfa_c8_mask support.")
+                xlite_config.sfa_c8_mask = [impl.enable_sparse_sfa_c8 for impl in impls]
+            return
+
         index_types: list[str] = list(map(lambda x: str(x).lower(), getattr(hf_config, "indexer_types", []) or []))
         xlite_config.index_full_mask = list(map(lambda x: x.startswith("full"), index_types))[: xlite_config.n_layers]
 
@@ -1194,24 +1216,33 @@ class DeepseekV32XliteModel(DeepseekV3XliteModel):
     def extract_kv_cache(self, kv_caches: XliteLayerCaches, /) -> list[tuple[torch.Tensor, ...]]:
         # Full-indexer layers own an attention entry plus their indexer entry; the runner drops
         # the shared-indexer aliases, so masked layers carry no indexer entry at all.
-        # TODO: consider the compatibility with `enable_sparse_sfa_c8` and `enable_sparse_li_c8`
         xcfg = self.xlite_config
         if xcfg.index_head_dim in (xcfg.kv_lora_rank, xcfg.rope_head_dim):
             raise RuntimeError("xlite does not support `index_head_dim == kv_lora_rank or rope_head_dim` for DSA.")
         index_mask: list[bool] = (getattr(xcfg, "index_full_mask", None) or [True] * xcfg.n_layers)[: xcfg.n_layers]
+        li_c8 = getattr(xcfg, "index_c8_mask", None) or [False] * xcfg.n_layers
+        sfa_c8 = getattr(xcfg, "sfa_c8_mask", None) or [False] * xcfg.n_layers
         result: list[tuple[torch.Tensor, ...]] = []
         for layer in range(xcfg.n_layers):
             entries = kv_caches.get(layer, {})
             attn = next((c for name, c in entries.items() if _INDEXER_CACHE_TAG not in name), None)
             if attn is None:
                 raise ValueError(f"xlite: no attention cache registered for layer {layer}")
-            index = _DUMMY_TENSOR
+            index: tuple[torch.Tensor, ...] = (_DUMMY_TENSOR,)
             if index_mask[layer]:
                 indexer = next((c for name, c in entries.items() if _INDEXER_CACHE_TAG in name), None)
                 if indexer is None:
                     raise ValueError(f"xlite: no index_k_cache registered for full-indexer layer {layer}")
-                index = as_cache_tuple(indexer)[0]
-            result.append((*as_cache_tuple(attn), index))
+                components = as_cache_tuple(indexer)
+                if li_c8[layer] and len(components) != 2:
+                    raise ValueError(f"xlite: missing indexer K scale at layer {layer}")
+                index = components if li_c8[layer] else components[:1]
+            main = as_cache_tuple(attn)
+            if sfa_c8[layer]:
+                # RoPE and scales are in the packed row. Keep the PE slot empty for XLite.
+                (packed,) = main
+                main = (packed, packed.new_empty((0,), dtype=torch.bfloat16))
+            result.append((*main, *index))
         return result
 
 
