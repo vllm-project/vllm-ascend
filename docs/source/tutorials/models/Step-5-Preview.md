@@ -623,7 +623,7 @@ export LD_LIBRARY_PATH=${PYLIB}/memfabric_hybrid/lib:${PYLIB}/memcache_hybrid/li
 
 Expected result: the import command exits with status `0`.
 
-#### 5.3.2 Configure the Metadata Service {: #532-configure-the-metadata-service }
+#### 5.3.2 Configure the MetaService {: #532-configure-the-metaservice }
 
 The pool uses two kinds of configuration files, read by different processes:
 
