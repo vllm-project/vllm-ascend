@@ -330,9 +330,7 @@ def test_config_and_hardware_gates_only_disable_fusion(harness, gate):
     with (
         patch.object(mmrs, "get_current_vllm_config", return_value=config),
         patch.object(mmrs, "get_current_hardware_profile", return_value=profile),
-        # "megamoe": CANN MegaMoe (requested as 2/3) owns the AI CPU (KFC)
-        # communication resources, so the op must stay on the fallback path
-        # (#25581); the other gates keep the default inactive MegaMoe.
+        # Preserve the BF16 fallback with CANN MegaMoe (#25581).
         patch.object(mmrs, "get_ascend_config", return_value=SimpleNamespace(enable_fused_mc2=int(gate == "megamoe"))),
         patch.object(mmrs, "is_mega_moe_supported", return_value=gate == "megamoe"),
     ):
@@ -549,9 +547,18 @@ def mx(harness):
         yield h
 
 
-@pytest.mark.parametrize("tp_size,tokens", [(2, 2), (4, 16384), (8, 256), (16, 32), (32, 32), (64, 64)])
-def test_mxfp8_mmrs_reuses_prepared_input_and_nd_weights(mx, tp_size, tokens):
+@pytest.mark.parametrize(
+    "tp_size,tokens,mc2_mode",
+    [(2, 2, 0), (4, 16384, 0), (4, 16384, 2), (4, 16384, 3), (8, 256, 0), (16, 32, 0), (32, 32, 0), (64, 64, 0)],
+)
+def test_mxfp8_mmrs_reuses_prepared_input_and_nd_weights(mx, tp_size, tokens, mc2_mode):
     h = mx
+    if mc2_mode:
+        # AscendConfig normalizes both MegaMoe modes to 1 before the layer is built.
+        mmrs.get_ascend_config.return_value = SimpleNamespace(
+            enable_fused_mc2=1, megamoe_shared_expert_fusion=mc2_mode == 3
+        )
+        mmrs.is_mega_moe_supported.return_value = True
     h.group.world_size = h.layer.tp_size = tp_size
     op = mmrs.SequenceParallelMXFP8MMReduceScatterOp(h.layer, ATTENTION_LAYER_NAME)
     assert op.enabled and h.layer.skip_weight_nz_conversion
@@ -627,9 +634,7 @@ def test_mxfp8_fallback_preserves_sp_shard(mx, case):
     h.mmrs.assert_not_called()
 
 
-@pytest.mark.parametrize(
-    "case", ["hardware", "comm", "group_size", "interface", "tp", "width", "megamoe", "decode_node", "owner"]
-)
+@pytest.mark.parametrize("case", ["hardware", "comm", "group_size", "interface", "tp", "width", "decode_node", "owner"])
 def test_mxfp8_disabled_keeps_default_weight_layout(mx, case):
     h = mx
     if case == "hardware":
@@ -644,9 +649,6 @@ def test_mxfp8_disabled_keeps_default_weight_layout(mx, case):
         h.group.world_size = h.layer.tp_size = 1
     elif case == "width":
         h.layer.input_size_per_partition = None
-    elif case == "megamoe":
-        mmrs.get_ascend_config.return_value.enable_fused_mc2 = 2
-        mmrs.is_mega_moe_supported.return_value = True
     elif case == "decode_node":
         mmrs.get_current_vllm_config.return_value.kv_transfer_config = SimpleNamespace(
             is_kv_consumer=True, is_kv_producer=False

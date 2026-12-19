@@ -76,10 +76,6 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
         if reason := self._find_backend_reason():
             return reason
         config = get_current_vllm_config()
-        # Keep the MC2 exclusion (#25581) until concurrent use with
-        # MegaMoe has been validated for the selected backend.
-        if get_ascend_config().enable_fused_mc2 and is_mega_moe_supported():
-            return "concurrent MMRS and MegaMoe communication is disabled"
         # Pure decode nodes (PD-disaggregated kv_consumer) never see a
         # prefill batch, so the fused path could never fire.
         transfer = config.kv_transfer_config
@@ -107,6 +103,10 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
             return "requires unquantized BF16 projection weights"
         if not get_current_hardware_profile().supports(HardwareCapability.MM_REDUCE_SCATTER_BF16):
             return "hardware does not support the BF16 MM ReduceScatter kernel"
+        # Keep the KFC workaround (#25581) on the BF16 backend. A5 MXFP8
+        # uses the channel-based MegaMoe implementation.
+        if get_ascend_config().enable_fused_mc2 and is_mega_moe_supported():
+            return "concurrent MMRS and MegaMoe communication is disabled"
         return None
 
     @property
