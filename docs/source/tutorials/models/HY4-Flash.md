@@ -383,8 +383,8 @@ For standard `vllm serve` arguments, refer to [Serving Arguments](https://docs.v
     exec python3 -m coord \
         --host 127.0.0.1 \
         --port 8000 \
-        --prefill 127.0.0.1:8100,127.0.0.1:8101,127.0.0.1:8102,127.0.0.1:8103 \
-        --decode 127.0.0.1:8200,127.0.0.1:8201,127.0.0.1:8202,127.0.0.1:8203
+        --prefill 127.0.0.1:8100,8101,8102,8103 \
+        --decode 127.0.0.1:8200,8201,8202,8203
     ```
 
     Start the coordinator after all eight engine endpoints report `Application startup complete`:
