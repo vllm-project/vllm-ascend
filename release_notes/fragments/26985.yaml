@@ -1,0 +1,13 @@
+pr: 26985
+entries:
+  - category: performance
+    text: >-
+      Qwen3 vision encoders can process images faster without configuration changes.
+      On one Ascend 950DT, eager vision encoding for a single 512 × 512 image
+      took 4.85% less time with a Qwen3.5-family 27B model.
+  - category: performance
+    text: >-
+      On Ascend A5, you can try faster eager BF16 vision encoding for models with
+      16 attention heads of size 72 by setting `enable_mm_encoder_native_head_size`
+      to `true` in `--additional-config`. This experimental option is disabled by
+      default because it can change numerical results.
