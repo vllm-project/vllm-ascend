@@ -4,7 +4,6 @@
 """Dense Ascend attention using flash-attention-npu's device-side FA3 tiling."""
 
 from dataclasses import dataclass, field
-from enum import Enum
 
 import torch
 import vllm.envs as envs_vllm
@@ -210,18 +209,13 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
     ) -> AscendFlashAttentionMetadata:
         common = common_attn_metadata
         num_reqs = common.num_reqs
-        # The runner can append zero-length or dummy requests for graph padding.
-        # Its CPU offsets identify the active prefix without a device sync.
-        # Keep one empty request for dummy forwards: the operator requires B > 0.
-        active_reqs = max(
-            1,
-            # With MTP graph padding, num_actual_tokens can exceed the last
-            # CPU query offset, so searchsorted returns num_reqs + 1.
-            # Clamp to num_reqs to match the available per-request metadata.
-            min(
-                num_reqs, int(torch.searchsorted(common.query_start_loc_cpu[: num_reqs + 1], common.num_actual_tokens))
-            ),
-        )
+        # FULL draft replay can report the padded token count even as requests
+        # drain. Search for the first occurrence of the live CPU endpoint:
+        # offsets [0, 3, 3] with six graph tokens describe one live request.
+        offsets = common.query_start_loc_cpu[: num_reqs + 1]
+        live_tokens = min(common.num_actual_tokens, int(offsets[-1]))
+        # FA3 requires a nonempty batch even on a dummy forward.
+        active_reqs = max(1, int(torch.searchsorted(offsets, live_tokens)))
         # The runner owns graph-stable buffers. Device tiling limits reads to
         # active_reqs, so padding rows need neither copying nor sanitizing.
         query_start_loc = common.query_start_loc[: active_reqs + 1]
@@ -299,15 +293,16 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
             scheduler_metadata=scheduler_metadata,
         )
 
-    def build_for_graph_capture(
+    def build_for_cudagraph_capture(
         self,
         common_attn_metadata: AscendCommonAttentionMetadata,
-        attn_state: Enum | None = None,
     ) -> AscendFlashAttentionMetadata:
-        # Ascend speculative proposers use this entry point. The main model
-        # runner uses the inherited build_for_cudagraph_capture, which also
-        # calls build directly. FA3 uses paged attention for all scheduling
-        # states, so neither capture path needs to consume attn_state.
+        # Uniform draft graphs use their own query width (DSpark can use K,
+        # rather than the target's K+1). Register the actual captured token
+        # bucket so replay updates the same tiling storage the graph reads.
+        # Otherwise an unconfigured bucket allocates a fresh tiling tensor
+        # on each build while the graph retains its capture-time metadata.
+        self.capture_sizes.add(common_attn_metadata.num_input_tokens)
         return self.build(0, common_attn_metadata)
 
 
