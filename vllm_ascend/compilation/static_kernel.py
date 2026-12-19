@@ -10,7 +10,11 @@ from collections.abc import Callable
 import torch
 from vllm import envs
 from vllm.config import VllmConfig
-from vllm.config.compilation import CUDAGraphMode
+from vllm.config.compilation import (
+    CUDAGraphMode,
+    decode_cudagraph_capture_max_tokens,
+    decode_cudagraph_capture_shapes,
+)
 from vllm.distributed.parallel_state import get_node_count
 
 from vllm_ascend.ascend_config import AscendCompilationConfig
@@ -26,6 +30,76 @@ STATIC_KERNEL_BLACKLIST = (
     "QuantLightningIndexer",  # glm5.2 950
     "PoolKeyIndexer",  # glm5.3-flash
 )
+
+
+def get_parallel_draft_capture_token_sizes(vllm_config: VllmConfig) -> tuple[int, ...]:
+    """Token sizes of the FULL graphs a parallel drafter captures.
+
+    VllmConfig records target, one-token-draft and adaptive-verification graph
+    token counts in ``cudagraph_capture_sizes``. Parallel drafters additionally
+    capture uniform-query graphs (DFlash/DSpark query width K or K + 1, and the
+    Ascend DFly wrapper), which that record does not include.
+    """
+    compilation_config = vllm_config.compilation_config
+    if compilation_config.cudagraph_mode.decode_mode() != CUDAGraphMode.FULL:
+        return ()
+    speculative_config = vllm_config.speculative_config
+    if speculative_config is None or speculative_config.enforce_eager:
+        return ()
+    speculator_config = speculative_config.speculator_config
+    if not speculator_config.parallel_drafting:
+        return ()
+
+    max_num_seqs = vllm_config.scheduler_config.max_num_seqs
+    base_method = speculator_config.base_method
+    if base_method == "dfly":
+        # AscendFlashDFlySpeculator fixes its width and capacity independently
+        # of the checkpoint layout.
+        width = speculative_config.num_speculative_tokens + 1
+        max_num_reqs = min(max_num_seqs, vllm_config.scheduler_config.max_num_batched_tokens // width)
+        query_lens = {width: max_num_reqs}
+    else:
+        width = getattr(speculator_config, "num_query_tokens", None)
+        if width is None:
+            if base_method == "dspark":
+                hf_config = speculative_config.draft_model_config.hf_config
+                width = speculative_config.num_speculative_tokens + (
+                    0 if getattr(hf_config, "sample_from_anchor", True) else 1
+                )
+            elif base_method == "dflash":
+                width = speculative_config.num_speculative_tokens + 1
+            else:
+                return ()
+        query_lens = {width: max_num_seqs}
+    if any(width <= 0 for width in query_lens):
+        return ()
+    request_sizes = list(compilation_config.decode_cudagraph_capture_request_sizes or ())
+    if base_method == "dfly":
+        max_num_reqs = max(query_lens.values())
+        request_sizes = [size for size in request_sizes if 0 < size <= max_num_reqs]
+    if not request_sizes:
+        return ()
+
+    shapes = decode_cudagraph_capture_shapes(
+        request_sizes,
+        query_lens,
+        decode_cudagraph_capture_max_tokens(compilation_config),
+    )
+    return tuple(sorted({num_reqs * query_len for num_reqs, query_len in shapes}))
+
+
+def get_static_kernel_capture_token_sizes(vllm_config: VllmConfig) -> list[int]:
+    """Every token count that a captured target or draft graph can run with.
+
+    vLLM resolves ``compilation_config.cudagraph_capture_sizes`` to the token
+    count of every graph it captures, including one-token draft decodes
+    (EAGLE/MTP) and adaptive-verification graphs. Add the uniform-query graphs
+    of parallel drafters, which that record does not include.
+    """
+    compilation_config = vllm_config.compilation_config
+    sizes = set(compilation_config.cudagraph_capture_sizes or ())
+    sizes.update(get_parallel_draft_capture_token_sizes(vllm_config))
+    return sorted(sizes)
 
 
 def initialize_static_kernel_runtime(vllm_config: VllmConfig, *, capture: bool = False) -> None:
