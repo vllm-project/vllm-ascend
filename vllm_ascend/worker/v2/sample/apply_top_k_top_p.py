@@ -18,8 +18,16 @@ def _apply_top_k_top_p_npu(  # type: ignore[misc]
     #
     # torch_npu.npu_top_k_top_p calls aclnnApplyTopKTopP.
     # When provided, ``p`` must have the same dtype as ``logits``.
+    #
+    # A missing side is accepted: ``p=None`` runs only top-k and ``k=None``
+    # runs only top-p, so both optional arguments are forwarded untouched.
+    # Only two preconditions remain -- both absent is rejected (the early
+    # return below keeps that out of the call path), and ``k`` must be
+    # int32, since a wider integer dtype fails inside aclnn.
     if k is None and p is None:
         return logits
+    if k is not None and k.dtype != torch.int32:
+        k = k.to(dtype=torch.int32)
     return torch_npu.npu_top_k_top_p(logits, k=k, p=p)
 
 
