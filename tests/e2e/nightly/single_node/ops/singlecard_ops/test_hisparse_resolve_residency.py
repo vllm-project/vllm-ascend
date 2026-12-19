@@ -863,10 +863,13 @@ def test_hisparse_resolve_residency_random_request_unions(compact):
 @_arch22_only
 @pytest.mark.parametrize("compact", [False, True])
 @pytest.mark.parametrize("resident_null_block", [1, 2**32 + 1])
-@pytest.mark.parametrize("topk,hot", [(64, 10240), (65, 10255), (257, 4097), (511, 1535), (2051, 10255)])
-def test_hisparse_resolve_residency_arch22_matches_reference(compact, resident_null_block, topk, hot):
+@pytest.mark.parametrize(
+    "topk,hot,cols",
+    [(64, 10240, 480), (65, 10255, 480), (257, 4097, 480), (511, 1535, 480), (2051, 10255, 2048)],
+)
+def test_hisparse_resolve_residency_arch22_matches_reference(compact, resident_null_block, topk, hot, cols):
     """Check complete vector tiles, scalar tails and wide-sentinel fallback against the torch oracle."""
-    block, cols = 128, 480
+    block = 128
     rows, requests_count = 2, 2
     generator = torch.Generator().manual_seed(37)
     source = torch.arange(1, cols + 1, dtype=torch.int32).repeat(requests_count, 1)
