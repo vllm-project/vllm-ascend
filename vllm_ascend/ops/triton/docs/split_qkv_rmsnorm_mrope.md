@@ -6,8 +6,10 @@
 - **Function**: shared wrapper `triton_split_qkv_rmsnorm_mrope` splits packed
   Q/K/V and optional Gate, normalizes Q/K and applies rotary encoding.
 - **Formula**: normalize Q and K by `rsqrt(mean(x**2) + eps)`, multiply by their
-  effective norm weights, optionally add biases, then apply MRoPE to the rotary
-  dimensions. V and pre-sigmoid Gate are extracted without normalization.
+  effective norm weights, optionally add biases, round the normalized head to
+  the activation dtype, then apply MRoPE to the rotary dimensions with each
+  product rounded to the activation dtype before the sum. V and pre-sigmoid Gate
+  are extracted without normalization.
 - **Algorithm flow**: distribute token work across vector cores, read packed
   heads and norm weights, select rotary values, compute Q/K and write outputs.
 - **Caller**: the QSA `AscendQwen4ExpQSAAttention._project_qkv_gate` uses the new
@@ -76,6 +78,13 @@ Extends the existing shared split/norm/MRoPE operator. PR #22086 adds optional
 direct rotary lookup and in-kernel unit weight offsets, and routes eligible
 QSA model calls through it. Omitting positions preserves the legacy semantics.
 
+The kernel rounds normalized Q/K heads to the activation dtype before RoPE and
+rounds each RoPE product to the activation dtype before adding. This matches the
+eager RMSNorm/GemmaRMSNorm storage boundary and vLLM's decomposed RoPE
+arithmetic, and matches the Indexer QSA RMSNorm/MRoPE kernel. Keeping the
+combined rotation in FP32 otherwise diverges from the eager path and changes
+BF16 greedy/MTP acceptance on Qwen3.8-Flash-Next and Qwen4-35B-A3B.
+
 The wrapper uses one Triton launch entry for gathered-cache and full-cache
 inputs, containing the normalization and rotary computation. Lookup mode is
 selected by the compile-time `GATHER_CACHE` flag. Gathered-cache calls pass `None` for the
@@ -103,6 +112,11 @@ offset in gathered/direct-position modes at 0/1/32/129/3584 tokens, using local
 legacy gathered-cache launch with materialized effective weights. The tests
 are provided independently of whether hardware validation has completed for
 the current PR revision.
+
+`test_split_qkv_rmsnorm_mrope_activation_rounding` pins BF16/FP16 RMSNorm and
+RoPE activation-dtype boundaries with exact `rtol=0, atol=0` comparisons. Its
+constant-magnitude fixture fixes the RMS variance so any removed rounding cast
+changes the output.
 
 ```bash
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_split_qkv_rmsnorm_mrope.py
