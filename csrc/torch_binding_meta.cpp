@@ -9,9 +9,6 @@
 #include "attention/fast_concat_qkv_beta/fast_concat_qkv_beta_torch_adpt.h"
 #include "attention/fused_transpose_gated_rmsnorm/fused_transpose_gated_rmsnorm_torch_adpt.h"
 #include "attention/mega_post_sfa_gate/mega_post_sfa_gate_torch_adpt.h"
-#ifdef VLLM_ENABLE_GDN_RECOVERSSM
-#include "attention/gdn_recoverssm/gdn_recoverssm_meta.h"
-#endif
 #include "attention/causal_conv1d_update_packed_qkv_beta/causal_conv1d_update_packed_qkv_beta_meta.h"
 #include "attention/attn_res_fwd_with_expert_add/attn_res_fwd_with_expert_add_meta.h"
 
@@ -1714,12 +1711,6 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("bgmv_expand", &vllm_ascend::meta::bgmv_expand_meta);
     ops.impl("sgmv_shrink", &vllm_ascend::meta::sgmv_shrink_meta);
     ops.impl("sgmv_expand", &vllm_ascend::meta::sgmv_expand_meta);
-#endif
-#ifdef VLLM_ENABLE_GDN_RECOVERSSM
-    ops.impl("gdn_recoverssm_compact", &vllm_ascend::meta::gdn_recoverssm_compact_meta);
-    ops.impl("gdn_recoverssm_prepare_metadata", &vllm_ascend::meta::gdn_recoverssm_prepare_metadata_meta);
-    ops.impl("gdn_recoverssm_verify_bf16", &vllm_ascend::meta::gdn_recoverssm_verify_bf16_meta);
-    ops.impl("gdn_recoverssm_commit_bf16", &vllm_ascend::meta::gdn_recoverssm_commit_bf16_meta);
 #endif
     // grouped_matmul_swiglu_quant_weight_nz meta implementation
     ops.impl("grouped_matmul_swiglu_quant_weight_nz", &vllm_ascend::meta::grouped_matmul_swiglu_quant);

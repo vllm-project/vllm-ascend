@@ -50,11 +50,7 @@ endif()
 include(${ASCENDC_CMAKE_DIR}/ascendc.cmake)
 
 file(GLOB KERNEL_FILES
-    ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/*.cpp)
-if(SOC_VERSION MATCHES "ascend910_93.*")
-    file(GLOB GDN_RECOVERSSM_KERNELS ${CMAKE_CURRENT_SOURCE_DIR}/csrc/attention/gdn_recoverssm/op_kernel/*.cpp)
-    list(APPEND KERNEL_FILES ${GDN_RECOVERSSM_KERNELS})
-endif()
+${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/*.cpp)
 
 set(VLLM_ASCEND_CUSTOM_OP
     ${KERNEL_FILES}
@@ -118,7 +114,7 @@ set(
 
 pybind11_add_module(vllm_ascend_C ${VLLM_ASCEND_SRC})
 if(SOC_VERSION MATCHES "ascend910_93.*")
-  target_compile_definitions(vllm_ascend_C PRIVATE VLLM_ASCEND_ENABLE_SPARSE_KV_OFFLOAD VLLM_ENABLE_GDN_RECOVERSSM)
+  target_compile_definitions(vllm_ascend_C PRIVATE VLLM_ASCEND_ENABLE_SPARSE_KV_OFFLOAD)
   target_link_libraries(vllm_ascend_C PRIVATE OpenMP::OpenMP_CXX)
 endif()
 
