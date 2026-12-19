@@ -224,10 +224,6 @@ For standard `vllm serve` arguments, refer to [Serving Arguments](https://docs.v
         --enable-prefix-caching \
         --enforce-eager \
         --seed 1024 \
-        --compilation-config '{
-            "mode": 0,
-            "cudagraph_mode": "NONE"
-        }' \
         --kv-transfer-config '{
             "kv_connector": "MooncakeConnectorV2",
             "kv_role": "kv_producer",
@@ -255,9 +251,6 @@ For standard `vllm serve` arguments, refer to [Serving Arguments](https://docs.v
             "enable_fused_mc2": 0,
             "multistream_overlap_shared_expert": true,
             "enable_shared_expert_dp": true,
-            "ascend_compilation_config": {
-                "enable_npugraph_ex": false
-            },
             "enable_flashcomm1": false
         }'
     ```
@@ -320,7 +313,6 @@ For standard `vllm serve` arguments, refer to [Serving Arguments](https://docs.v
         --compilation-config '{
             "mode": 0,
             "cudagraph_mode": "FULL_DECODE_ONLY",
-            "decode_cudagraph_capture_request_sizes": [1, 2, 3, 4, 5, 6, 7, 8, 16, 32, 64],
             "max_decode_cudagraph_capture_tokens": 512
         }' \
         --speculative-config '{
@@ -362,7 +354,7 @@ For standard `vllm serve` arguments, refer to [Serving Arguments](https://docs.v
         }'
     ```
 
-    With five DFly draft tokens, a decode graph holds six tokens per request. The 512-token cap therefore makes the 64-request bucket the largest reachable graph (6 × 64 = 384); a 128-request bucket needs `max_decode_cudagraph_capture_tokens` raised to at least 768. The listed sizes are examples for this 128-request service, not defaults.
+    vLLM selects the Decode graph sizes within the 512-token limit set by `max_decode_cudagraph_capture_tokens`. With five DFly draft tokens, each request uses six tokens in a decode graph. Capturing 128 requests in one graph would require a limit of at least 768 tokens (128 × 6).
 
     The Decode script sets `HCCL_OP_EXPANSION_MODE=AIV` and `PYTHONHASHSEED=0` and enables recompute scheduling; Prefill enables shared expert DP. These follow the corresponding settings in the Hy4 Flash recipe.
 
