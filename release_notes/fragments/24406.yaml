@@ -1,0 +1,11 @@
+pr: 24406
+entries:
+  - category: bugfix
+    text: >-
+      Fixed static kernel compilation startup failures when `ASCEND_CACHE_PATH`
+      points to a directory that does not yet exist.
+  - category: bugfix
+    text: >-
+      Fixed startup crashes when multiple ranks or nodes share an `npugraph_ex`
+      compilation cache directory or encounter empty, truncated, or corrupt
+      cache files; affected entries now fall back to recompilation cleanly.

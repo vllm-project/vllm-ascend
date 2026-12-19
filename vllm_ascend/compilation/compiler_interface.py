@@ -18,14 +18,16 @@
 import copy
 import functools
 import os
+import tempfile
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from typing import Any, cast
 
 import torch
 import torch.fx as fx
 import torch_npu
 from torch._dynamo.backends.common import aot_autograd
+from torch._guards import detect_fake_mode
 from torch._inductor.compile_fx import graph_returns_tuple, make_graph_return_tuple
 from torch._inductor.decomposition import select_decomp_table
 from torch.fx import GraphModule
@@ -158,6 +160,48 @@ def _configure_backend(
             )
 
 
+def _write_cache_atomically(cache_path: str, py_code: str) -> bool:
+    """Persist compiled graph code via same-directory temp file, fsync, and atomic replace."""
+    cache_parent = os.path.dirname(cache_path)
+    tmp_path: str | None = None
+    try:
+        if cache_parent:
+            os.makedirs(cache_parent, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            prefix=f".{os.path.basename(cache_path)}.",
+            suffix=".tmp",
+            dir=cache_parent or ".",
+            delete=False,
+        ) as f:
+            tmp_path = f.name
+            f.write(py_code)
+            f.flush()
+            os.fsync(f.fileno())
+        with suppress(OSError):
+            dir_mode = os.stat(cache_parent or ".").st_mode
+            os.chmod(tmp_path, 0o600 | (dir_mode & 0o044))
+        os.replace(tmp_path, cache_path)
+    except OSError as exc:
+        if tmp_path is not None:
+            with suppress(OSError):
+                os.unlink(tmp_path)
+        logger.warning(
+            "Failed to persist npugraph_ex compilation cache %s (%s); continuing without caching",
+            cache_path,
+            exc,
+        )
+        return False
+    except BaseException:
+        if tmp_path is not None:
+            with suppress(OSError):
+                os.unlink(tmp_path)
+        raise
+    logger.info("Saved compiled graph to cache: %s", cache_path)
+    return True
+
+
 @_without_aot_autograd_cache()
 def npugraph_ex_compile(
     graph: fx.GraphModule,
@@ -187,13 +231,17 @@ def npugraph_ex_compile(
         )
         import npugraph_ex.npu_fx_compiler as nfx
 
-        _original_get_compiled_gm = nfx._NpuFxCompiler._get_compiled_gm
+        cache_saved = False
 
-        def patched_get_compiled_gm(self, graph, example_inputs):
-            compiled_gm = _original_get_compiled_gm(self, graph, example_inputs)
-            if cache_path:
+        if cache_path:
+            _original_get_compiled_gm = nfx._NpuFxCompiler._get_compiled_gm
+
+            def patched_get_compiled_gm(self, graph, example_inputs):
+                nonlocal cache_saved
+                compiled_gm = _original_get_compiled_gm(self, graph, example_inputs)
+                cache_saved = False
                 py_code = compiled_gm.get_code()
-                if py_code:
+                if py_code and py_code.strip():
                     # Triton kernel indices (kernel_side_table) are registered in-process
                     # at compile time and are not serializable across process boundaries.
                     # Graphs containing triton_kernel_wrapper calls must not be cached,
@@ -206,21 +254,27 @@ def npugraph_ex_compile(
                             cache_path,
                         )
                     else:
-                        os.makedirs(os.path.dirname(cache_path), exist_ok=True)
-                        with open(cache_path, "w") as f:
-                            f.write(py_code)
-                        logger.info("Saved compiled graph to cache: %s", cache_path)
-            return compiled_gm
+                        cache_saved = _write_cache_atomically(cache_path, py_code)
+                return compiled_gm
 
-        nfx._NpuFxCompiler._get_compiled_gm = patched_get_compiled_gm
-        backend = nge.get_npu_backend(compiler_config=config)
-        # torch.compile requires the output of the fx graph to be a tuple
-        if not graph_returns_tuple(graph):
-            compiled_fn = make_graph_return_tuple(graph, example_inputs, backend)
+            try:
+                nfx._NpuFxCompiler._get_compiled_gm = patched_get_compiled_gm
+                backend = nge.get_npu_backend(compiler_config=config)
+                # torch.compile requires the output of the fx graph to be a tuple
+                if not graph_returns_tuple(graph):
+                    compiled_fn = make_graph_return_tuple(graph, example_inputs, backend)
+                else:
+                    compiled_fn = backend(graph, example_inputs)
+            finally:
+                nfx._NpuFxCompiler._get_compiled_gm = _original_get_compiled_gm
         else:
-            compiled_fn = backend(graph, example_inputs)
-        nfx._NpuFxCompiler._get_compiled_gm = _original_get_compiled_gm
-        return compiled_fn, (key, cache_path)
+            backend = nge.get_npu_backend(compiler_config=config)
+            # torch.compile requires the output of the fx graph to be a tuple
+            if not graph_returns_tuple(graph):
+                compiled_fn = make_graph_return_tuple(graph, example_inputs, backend)
+            else:
+                compiled_fn = backend(graph, example_inputs)
+        return compiled_fn, ((key, cache_path) if cache_saved else None)
     except ImportError:
         import torchair
 
@@ -266,20 +320,15 @@ class AscendCompiler(CompilerInterface):
         if ascend_compilation_config.enable_npugraph_ex and ascend_compilation_config.enable_static_kernel:
             initialize_static_kernel_runtime(self.vllm_config)
 
-    def compile(
-        self,
+    @staticmethod
+    def _prepare_graph_and_inputs(
         graph: fx.GraphModule,
         example_inputs: list[Any],
-        compiler_config: dict[str, Any],
-        compile_range: Range,
-        key: str | None = None,
-    ) -> tuple[Callable | None, Any | None]:
-        # inductor can inplace modify the graph, so we need to copy it
-        # see https://github.com/pytorch/pytorch/issues/138980
+    ) -> tuple[fx.GraphModule, list[Any]]:
+        # Deepcopy the graph because inductor/make_graph_return_tuple can mutate it in place
+        # (see https://github.com/pytorch/pytorch/issues/138980), and re-wrap FakeTensor
+        # inputs under the active fake mode to avoid fake-mode mismatches.
         graph = copy.deepcopy(graph)
-
-        from torch._guards import detect_fake_mode
-
         current_fake_mode = detect_fake_mode()
         if current_fake_mode is not None:
             example_inputs = [
@@ -292,6 +341,17 @@ class AscendCompiler(CompilerInterface):
                 else inp
                 for inp in example_inputs
             ]
+        return graph, example_inputs
+
+    def compile(
+        self,
+        graph: fx.GraphModule,
+        example_inputs: list[Any],
+        compiler_config: dict[str, Any],
+        compile_range: Range,
+        key: str | None = None,
+    ) -> tuple[Callable | None, Any | None]:
+        graph, example_inputs = self._prepare_graph_and_inputs(graph, example_inputs)
 
         ascend_compilation_config = get_ascend_config().ascend_compilation_config
         if ascend_compilation_config.enable_npugraph_ex:
@@ -314,6 +374,23 @@ class AscendCompiler(CompilerInterface):
         else:
             return fusion_pass_compile(graph, example_inputs, compiler_config, compile_range, key)
 
+    def _recompile_on_miss(self, key, graph, example_inputs, compile_range):
+        graph, example_inputs = self._prepare_graph_and_inputs(graph, example_inputs)
+        ascend_compilation_config = get_ascend_config().ascend_compilation_config
+        cache_dir = None if getattr(self, "disable_cache", False) else getattr(self, "cache_dir", None)
+        assert hasattr(self, "vllm_config")
+        compiled_fn, _ = npugraph_ex_compile(
+            graph,
+            example_inputs,
+            {},
+            self.vllm_config,
+            ascend_compilation_config,
+            compile_range,
+            key,
+            cache_dir,
+        )
+        return compiled_fn
+
     def load(self, handle, graph, example_inputs, graph_index, compile_range):
         key, path = handle
         # Cache file may be absent when the graph was skipped at save time (e.g. it
@@ -325,47 +402,27 @@ class AscendCompiler(CompilerInterface):
                 "npugraph_ex cache miss for key %s (file absent or not saved), recompiling",
                 key,
             )
-            # Mirror the same pre-processing done in compile(): deepcopy the graph
-            # to prevent make_graph_return_tuple from mutating the caller's copy,
-            # and re-wrap FakeTensor inputs under the current fake mode to avoid
-            # "fake mode mismatch" in aot_module_simplified.
-            graph = copy.deepcopy(graph)
-            from torch._guards import detect_fake_mode
-
-            current_fake_mode = detect_fake_mode()
-            if current_fake_mode is not None:
-                example_inputs = [
-                    current_fake_mode.from_tensor(inp)
-                    if (
-                        isinstance(inp, torch.Tensor)
-                        and hasattr(inp, "fake_mode")
-                        and inp.fake_mode is not current_fake_mode
-                    )
-                    else inp
-                    for inp in example_inputs
-                ]
-            ascend_compilation_config = get_ascend_config().ascend_compilation_config
-            assert hasattr(self, "vllm_config")
-            compiled_fn, _ = npugraph_ex_compile(
-                graph,
-                example_inputs,
-                {},
-                self.vllm_config,
-                ascend_compilation_config,
-                compile_range,
-                key,
-                getattr(self, "cache_dir", None),
-            )
-            return compiled_fn
+            return self._recompile_on_miss(key, graph, example_inputs, compile_range)
 
         from npugraph_ex.npu_fx_compiler import _CompiledFxArtifacts, _CompiledFxGraph
 
-        with open(path) as f:
-            py_code = f.read()
+        try:
+            with open(path, encoding="utf-8") as f:
+                py_code = f.read()
+        except (OSError, UnicodeDecodeError) as exc:
+            logger.warning("Failed to read npugraph_ex cache %s (%s); recompiling", path, exc)
+            return self._recompile_on_miss(key, graph, example_inputs, compile_range)
+        if not py_code.strip():
+            logger.warning("Corrupt or empty npugraph_ex cache at %s; recompiling", path)
+            return self._recompile_on_miss(key, graph, example_inputs, compile_range)
         artifacts = _CompiledFxArtifacts()
         artifacts.py_code = py_code
+        try:
+            compiled_fn = cast(Callable[..., Any], _CompiledFxGraph.load_artifacts(artifacts))
+        except Exception as exc:
+            logger.warning("Failed to load npugraph_ex cache %s (%s); recompiling", path, exc)
+            return self._recompile_on_miss(key, graph, example_inputs, compile_range)
         logger.info("Loaded npugraph_ex compilation cache from %s", path)
-        compiled_fn = cast(Callable[..., Any], _CompiledFxGraph.load_artifacts(artifacts))
 
         # The saved code was compiled from the graph after make_graph_return_tuple mutated it
         # to return a flat tuple. If the original graph didn't return a tuple, we need to
