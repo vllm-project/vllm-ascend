@@ -142,10 +142,38 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
         if for_capture is None and len(args) > 6:
             for_capture = args[6]
         full_graph = (cudagraph_mode == CUDAGraphMode.FULL) or bool(for_capture)
-        with qsa_metadata_build_scope(full_graph=full_graph):
+        input_batch = args[0] if args else kwargs.get("input_batch")
+        prefill_kv_lengths = None if full_graph else self._qsa_prefill_kv_lengths(input_batch)
+        with qsa_metadata_build_scope(full_graph=full_graph, prefill_kv_lengths=prefill_kv_lengths):
             metadata = super().prepare_attn(*args, **kwargs)
         self.qsa_prepared_input_adapter.prepare_attention_metadata(metadata, full_graph=full_graph)
         return metadata
+
+    def _qsa_prefill_kv_lengths(self, batch: Any) -> tuple[tuple[int, int] | None, ...] | None:
+        if batch is None or getattr(batch, "is_dummy", False) or not batch.has_prefill:
+            return None
+
+        config = self.vllm_config
+        parallel = config.parallel_config
+        if (
+            config.scheduler_config.async_scheduling is not False
+            or parallel.prefill_context_parallel_size != 1
+            or parallel.decode_context_parallel_size != 1
+            or config.kv_transfer_config is not None
+        ):
+            return None
+
+        lengths = []
+        drafts = batch.num_draft_tokens_per_req
+        for i in range(batch.num_reqs):
+            # Prompt-only rows have no speculative tokens to roll back.
+            if not batch.is_prefilling_np[i] or (drafts is not None and drafts[i] != 0):
+                lengths.append(None)
+                continue
+            q_len = int(batch.num_scheduled_tokens[i])
+            kv_len = int(batch.num_computed_prefill_tokens_np[i]) + q_len
+            lengths.append((q_len, kv_len) if kv_len <= batch.prefill_len_np[i] else None)
+        return tuple(lengths)
 
     def _uses_global_mamba_pcp(self) -> bool:
         return True

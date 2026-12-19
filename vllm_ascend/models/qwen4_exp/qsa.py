@@ -1434,13 +1434,20 @@ def _qsa_cp_layout(
     return use_dcp, context, full_pcp_graph
 
 
+_qsa_prefill_kv_lengths = ContextVar[tuple[tuple[int, int] | None, ...] | None]("qsa_prefill_kv_lengths", default=None)
+
+
 @contextmanager
-def qsa_metadata_build_scope(*, full_graph: bool) -> Iterator[None]:
-    """Expose the Qwen model state's replay mode during the parent metadata build."""
+def qsa_metadata_build_scope(
+    *, full_graph: bool, prefill_kv_lengths: tuple[tuple[int, int] | None, ...] | None = None
+) -> Iterator[None]:
+    """Expose Qwen's replay mode and prompt lengths during metadata construction."""
     token = _qsa_full_graph_replay.set(full_graph)
+    lengths_token = _qsa_prefill_kv_lengths.set(prefill_kv_lengths)
     try:
         yield
     finally:
+        _qsa_prefill_kv_lengths.reset(lengths_token)
         _qsa_full_graph_replay.reset(token)
 
 
@@ -1595,6 +1602,7 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
             compressed_metadata.seq_lens,
             main_metadata.block_table,
             candidate_slots=_compact_qsa_width(layer) - 3,
+            prefill_kv_lengths=_qsa_prefill_kv_lengths.get(),
         )
         self._prepare_request_layout(layer, main_metadata, attn_metadata)
         prepared_metadata_ids.add(id(main_metadata))
