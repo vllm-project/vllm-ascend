@@ -14,18 +14,13 @@ from vllm.logger import logger
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.qwen4_exp.recoverssm_config import is_qwen4_exp_gdn_model
 from vllm_ascend.ops.tilelang import HAS_TILELANG
-from vllm_ascend.ops.triton.gdn.gdn_recoverssm_commit import gdn_recoverssm_commit as _triton_commit
 from vllm_ascend.ops.triton.gdn.gdn_recoverssm_verify import gdn_recoverssm_verify as _triton_verify
-from vllm_ascend.ops.triton.mamba.compact_conv_state import compact_conv_state
-from vllm_ascend.ops.triton.mamba.prepare_commit_plan import prepare_commit_plan
-from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 
 if TYPE_CHECKING:
     from vllm_ascend.attention.recoverssm_gdn import GDNRecoverSSMCommitContext, GDNRecoverSSMLayerCache
     from vllm_ascend.ops.tilelang.gdn_recoverssm.commit import CommitDescriptors
 
 
-NULL_BLOCK_ID = 0  # vLLM Mamba reserves block zero as the padding/null page.
 # A5 pairs one Cube core with two Vector cores. Only infer a missing counter.
 _VECTORS_PER_CUBE = 2
 
@@ -111,6 +106,11 @@ def _resolve_ops(checkpoint: torch.Tensor, hk: int, window: int):
         return None
     if not _use_tilelang(window):
         return None
+    return _bound_ops(checkpoint, hk, window)
+
+
+def _bound_ops(checkpoint: torch.Tensor, hk: int, window: int):
+    """Use the device-local JIT cache after the group has selected TileLang."""
     return _tilelang_ops(checkpoint.device, hk, checkpoint.shape[1], checkpoint.dtype, window)
 
 
@@ -220,7 +220,7 @@ def gdn_recoverssm_verify(
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Verify strided Q/K/V, reusing a compatible optional output buffer."""
-    kernels = _resolve_ops(checkpoint_state, q.shape[2], spec_query_len) if use_tilelang else None
+    kernels = _bound_ops(checkpoint_state, q.shape[2], spec_query_len) if use_tilelang else None
     if out is not None and (out.shape != v.shape or out.dtype != v.dtype or not out.is_contiguous()):
         out = None
     if kernels is not None and kernels.can_use_chunked_verify(q, k, checkpoint_state, spec_query_len):
@@ -260,8 +260,6 @@ def prepare_gdn_commit(context: GDNRecoverSSMCommitContext, config: Any) -> Comm
         else None
     )
     if kernels is None:
-        if cache.checkpoint.device.type == "npu":
-            init_device_properties_triton()
         return None
     return kernels.prepare_commit(
         plan=context.commit_plan.storage,
@@ -288,72 +286,20 @@ def gdn_recoverssm_commit(
     mamba_block_size: int | None,
     commit_conv: bool,
 ) -> None:
-    """Commit one scheduled group using the same sampler and alignment metadata."""
+    """Commit a group with a prepared TileLang layout."""
+    assert context.commit_layout is not None
     reference = context.layer_caches[0]
-    if context.commit_layout is not None:
-        kernels = _resolve_ops(reference.checkpoint, reference.num_key_heads, context.spec_query_len)
-        if kernels is None:
-            raise RuntimeError("GDN backend changed after cache preparation")
-        kernels.commit(
-            context.commit_layout,
-            num_accepted_tokens,
-            state_indices,
-            query_start_loc,
-            mapping=request_indices,
-            table=block_table,
-            computed=num_computed_tokens,
-            block_size=mamba_block_size,
-            commit_conv=commit_conv,
-        )
-        return
-    plan = context.commit_plan
-    align_mode = block_table is not None
-    # 1. Resolve accepted lengths and both destinations once per request.
-    prepare_commit_plan(
+    kernels = _bound_ops(reference.checkpoint, reference.num_key_heads, context.spec_query_len)
+    if kernels is None:
+        raise RuntimeError("GDN backend changed after cache preparation")
+    kernels.commit(
+        context.commit_layout,
         num_accepted_tokens,
         state_indices,
         query_start_loc,
-        plan.commit_lens,
-        plan.state_commit_lens,
-        plan.boundary_commit_lens,
-        plan.final_state_indices,
-        plan.boundary_state_indices,
-        plan.boundary_recovery_lens,
-        spec_query_len=context.spec_query_len,
-        null_block_id=NULL_BLOCK_ID,
-        request_indices=request_indices,
-        block_table=block_table,
-        num_computed_tokens=num_computed_tokens,
-        mamba_block_size=mamba_block_size,
-    )
-    # 2. Copy final and optional boundary convolution histories.
-    if commit_conv:
-        compact_conv_state(
-            reference.conv,
-            context._conv_cache_address_stride_table[0],
-            context._conv_cache_address_stride_table[1],
-            context._conv_cache_address_stride_table[2],
-            context._conv_cache_address_stride_table[3],
-            state_indices,
-            plan.commit_lens,
-            plan.final_state_indices,
-            plan.boundary_state_indices,
-            plan.boundary_recovery_lens,
-            conv_history_len=context.conv_history_len,
-            align_mode=align_mode,
-            dim_stride=context.conv_shared_dim_stride,
-            null_block_id=NULL_BLOCK_ID,
-        )
-    # 3. Compose accepted records backwards, then merge the checkpoint.
-    _triton_commit(
-        reference.checkpoint,
-        reference.replay,
-        context._state_commit_cache_address_stride_table,
-        state_indices,
-        plan.commit_lens,
-        plan.final_state_indices,
-        plan.boundary_state_indices,
-        plan.boundary_recovery_lens,
-        spec_query_len=context.spec_query_len,
-        align_mode=align_mode,
+        mapping=request_indices,
+        table=block_table,
+        computed=num_computed_tokens,
+        block_size=mamba_block_size,
+        commit_conv=commit_conv,
     )

@@ -1,22 +1,131 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Cache binding and commit orchestration for GDN RecoverSSM."""
+"""Verify preparation, cache binding and commit orchestration for GDN RecoverSSM."""
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from types import ModuleType
 from typing import TYPE_CHECKING, Any
 
 import torch
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.models.qwen4_exp.recoverssm_config import is_qwen4_exp_gdn_model
 from vllm_ascend.ops.tilelang import gdn_recoverssm_adapter as gdn_ops
+from vllm_ascend.ops.triton.gdn.gdn_recoverssm_commit import gdn_recoverssm_commit as _triton_commit
 from vllm_ascend.ops.triton.gdn.gdn_recoverssm_verify import validate_gdn_state_replay
+from vllm_ascend.ops.triton.mamba.compact_conv_state import compact_conv_state
+from vllm_ascend.ops.triton.mamba.prepare_commit_plan import prepare_commit_plan
+from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 
 if TYPE_CHECKING:
     from vllm_ascend.ops.tilelang.gdn_recoverssm.commit import CommitDescriptors
 
-_COMMIT_PLAN_ROWS = 6  # Shared per-request fields in the plan below.
 GDN_PAGE_COUNT = 3  # conv, checkpoint, packed FP32 replay
+_COMMIT_PLAN_ROWS = 6  # Shared per-request fields in the plan below.
+# Match kMaxRows in the AscendC metadata and commit kernels.
+_ASCENDC_MAX_ROWS = 256
+
+
+def ascendc_gdn_ops():
+    try:
+        from vllm_ascend.ops import gdn_recoverssm_ascendc as kernels
+    except ImportError:
+        return None
+    return kernels if kernels.has_ascendc_recoverssm_ops() else None
+
+
+def is_ascendc_gdn_candidate(config: Any) -> bool:
+    """Check the target model's ReplaySSM configuration for Atlas A3 AscendC kernels."""
+    spec = getattr(config, "speculative_config", None)
+    if spec is None or not is_qwen4_exp_gdn_model(config):
+        return False
+    return getattr(getattr(config, "cache_config", None), "use_replayssm", False)
+
+
+def _ascendc_layer_ops(layer: Any):
+    if not getattr(layer, "use_gdn_recoverssm", False):
+        return None
+    if not get_current_hardware_profile().supports(HardwareCapability.ASCENDC_GDN_RECOVERSSM):
+        return None
+    ops = ascendc_gdn_ops() if is_ascendc_gdn_candidate(getattr(layer, "vllm_config", None)) else None
+    if ops is None:
+        return None
+    if not ops.supports_recoverssm(
+        layer.get_state_dtype()[1],
+        layer.num_k_heads // layer.tp_size,
+        layer.num_v_heads // layer.tp_size,
+        layer.head_k_dim,
+        layer.head_v_dim,
+        layer.num_spec + 1,
+    ):
+        return None
+    return ops
+
+
+def _can_fuse_gdn_verify_norm(layer: Any) -> bool:
+    norm = getattr(layer, "norm", None)
+    return (
+        norm is not None
+        and getattr(norm, "activation", None) in ("sigmoid", "silu", "swish")
+        and getattr(norm, "norm_before_gate", True)
+        and getattr(norm, "group_size", None) in (None, layer.head_v_dim)
+        and norm.weight.shape == (layer.head_v_dim,)
+        and norm.weight.dtype in (torch.bfloat16, torch.float32)
+        and norm.weight.is_contiguous()
+        and norm.eps > 0
+    )
+
+
+def refresh_gdn_recoverssm_weights(layer: Any) -> None:
+    a_log = getattr(layer, "A_log", None)
+    if a_log is None or a_log.is_meta:
+        return
+    ops = _ascendc_layer_ops(layer)
+    if ops is None:
+        return
+    layer._recoverssm_fuse_norm = _can_fuse_gdn_verify_norm(layer)
+    fresh = ops.prepare_verify_exp_a_log(a_log)
+    existing = getattr(layer, "_recoverssm_exp_A_log_fp32", None)
+    if existing is not None and existing.device == fresh.device and existing.shape == fresh.shape:
+        existing.copy_(fresh)
+    else:
+        layer.register_buffer("_recoverssm_exp_A_log_fp32", fresh, persistent=False)
+
+
+def _get_ascendc_step_meta(
+    attn_metadata: Any,
+    ops: Any,
+    query_start_loc: torch.Tensor,
+    state_indices: torch.Tensor,
+    *,
+    pages: int,
+    state_stride: int,
+    tokens: int,
+) -> torch.Tensor:
+    if attn_metadata is None:
+        return ops.prepare_verify_step_meta(
+            query_start_loc, state_indices, pages=pages, state_stride=state_stride, tokens=tokens
+        )
+    cache = getattr(attn_metadata, "_ascendc_verify_step_meta", None)
+    if cache is None:
+        cache = {}
+        attn_metadata._ascendc_verify_step_meta = cache
+    key = (
+        query_start_loc.data_ptr(),
+        query_start_loc.numel(),
+        state_indices.data_ptr(),
+        state_indices.numel(),
+        pages,
+        state_stride,
+        tokens,
+    )
+    if key not in cache:
+        cache[key] = ops.prepare_verify_step_meta(
+            query_start_loc, state_indices, pages=pages, state_stride=state_stride, tokens=tokens
+        )
+    return cache[key]
 
 
 def _inner_stride_signature(tensor):
@@ -249,6 +358,10 @@ class GDNRecoverSSMCommitContext:
     # Prepared tensor views only. The operator resolves kernels at execution.
     commit_layout: "CommitDescriptors | None" = field(init=False, repr=False, default=None)
 
+    ascendc_ops: ModuleType | None = field(init=False, repr=False, default=None)
+    compact: Callable = field(init=False, repr=False)
+    state_commit: Callable = field(init=False, repr=False)
+
     @classmethod
     def create(
         cls,
@@ -272,8 +385,37 @@ class GDNRecoverSSMCommitContext:
             _conv_cache_address_stride_table=_create_conv_cache_address_stride_table(layer_caches),
             _state_commit_cache_address_stride_table=_create_state_commit_cache_address_stride_table(layer_caches),
         )
-        context.commit_layout = gdn_ops.prepare_gdn_commit(context, getattr(layers[0], "vllm_config", None))
+        config = getattr(layers[0], "vllm_config", None)
+        context.compact = compact_conv_state
+        context.state_commit = _triton_commit
+        profile = get_current_hardware_profile()
+        if profile.supports(HardwareCapability.ASCENDC_GDN_RECOVERSSM):
+            # Bind the whole group once. A larger configuration uses Triton even for small batches.
+            if max_num_reqs <= _ASCENDC_MAX_ROWS and is_ascendc_gdn_candidate(config):
+                context._bind_ascendc()
+        elif profile.supports(HardwareCapability.SUPPORT_TILELANG):
+            context.commit_layout = gdn_ops.prepare_gdn_commit(context, config)
+        if context.commit_layout is None and device.type == "npu":
+            init_device_properties_triton()
         return context
+
+    def _bind_ascendc(self) -> None:
+        ops = ascendc_gdn_ops()
+        if ops is None:
+            return
+        cache = self.layer_caches[0]
+        _, hv, vd, kd = cache.checkpoint.shape
+        if not ops.supports_recoverssm(cache.checkpoint.dtype, cache.num_key_heads, hv, kd, vd, self.spec_query_len):
+            return
+        self.ascendc_ops = ops
+        self.state_commit = ops.gdn_recoverssm_commit_bf16
+        # The aligned case has the larger UB requirement and also covers unaligned commits.
+        if (
+            cache.conv.dtype == torch.bfloat16
+            and self.conv_shared_dim_stride == 1
+            and ops.select_compact_tile(cache.conv.shape[1], self.conv_history_len, True) is not None
+        ):
+            self.compact = ops.gdn_recoverssm_compact
 
     def commit(
         self,
@@ -312,7 +454,8 @@ class GDNRecoverSSMCommitContext:
             for t in (num_accepted_tokens, state_indices, query_start_loc, request_indices, num_computed_tokens)
         ):
             raise ValueError("GDN RecoverSSM requires integer request metadata")
-        device = self.layer_caches[0].checkpoint.device
+        reference = self.layer_caches[0]
+        device = reference.checkpoint.device
         if any(t.device != device for t in (num_accepted_tokens, state_indices, query_start_loc)):
             raise ValueError("GDN RecoverSSM commit tensors must share the cache device")
         if request_indices is not None and request_indices.device != device:
@@ -331,16 +474,69 @@ class GDNRecoverSSMCommitContext:
         if not batch:
             return
 
-        gdn_ops.gdn_recoverssm_commit(
-            self,
+        if self.commit_layout is not None:
+            gdn_ops.gdn_recoverssm_commit(
+                self,
+                num_accepted_tokens,
+                state_indices,
+                query_start_loc,
+                request_indices=request_indices,
+                block_table=block_table,
+                num_computed_tokens=num_computed_tokens,
+                mamba_block_size=mamba_block_size,
+                commit_conv=commit_conv,
+            )
+            return
+        align_mode = block_table is not None
+        plan = self.commit_plan
+        # 1. Resolve accepted lengths and both destinations once per request.
+        prepare_commit_plan(
             num_accepted_tokens,
             state_indices,
             query_start_loc,
+            plan.commit_lens,
+            plan.state_commit_lens,
+            plan.boundary_commit_lens,
+            plan.final_state_indices,
+            plan.boundary_state_indices,
+            plan.boundary_recovery_lens,
+            spec_query_len=self.spec_query_len,
+            null_block_id=0,
             request_indices=request_indices,
             block_table=block_table,
             num_computed_tokens=num_computed_tokens,
             mamba_block_size=mamba_block_size,
-            commit_conv=commit_conv,
+        )
+        # 2. Copy final and optional boundary convolution histories.
+        if commit_conv:
+            self.compact(
+                reference.conv,
+                self._conv_cache_address_stride_table[0],
+                self._conv_cache_address_stride_table[1],
+                self._conv_cache_address_stride_table[2],
+                self._conv_cache_address_stride_table[3],
+                state_indices,
+                plan.commit_lens,
+                plan.final_state_indices,
+                plan.boundary_state_indices,
+                plan.boundary_recovery_lens,
+                conv_history_len=self.conv_history_len,
+                align_mode=align_mode,
+                dim_stride=self.conv_shared_dim_stride,
+                null_block_id=0,
+            )
+        # 3. Compose accepted records backwards, then merge the checkpoint.
+        self.state_commit(
+            reference.checkpoint,
+            reference.replay,
+            self._state_commit_cache_address_stride_table,
+            state_indices,
+            plan.commit_lens,
+            plan.final_state_indices,
+            plan.boundary_state_indices,
+            plan.boundary_recovery_lens,
+            spec_query_len=self.spec_query_len,
+            align_mode=align_mode,
         )
 
 
