@@ -129,7 +129,9 @@ list alone does not establish that a container has released its devices.
 
 === "950DT products"
 
-    Start the Docker container on each node.
+    Start the Docker container on each node. The `100g` shared memory limit
+    is an example. Adjust it for your workload and available host memory,
+    then run `df -h /dev/shm` inside the container to check the available space.
 
     ```shell
     export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}-a5
@@ -139,7 +141,7 @@ list alone does not establish that a container has released its devices.
     -e ASCEND_VISIBLE_DEVICES=0-7 \
     --name $NAME \
     --net=host \
-    --shm-size=1g \
+    --shm-size=100g \
     -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
     -v /etc/hixlep/:/etc/hixlep/ \
     -v /root/.cache:/root/.cache \
