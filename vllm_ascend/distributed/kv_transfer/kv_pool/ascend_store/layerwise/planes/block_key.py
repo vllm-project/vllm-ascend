@@ -15,6 +15,7 @@ Two session protocols live here, both ending in the same worker store I/O:
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from copy import copy
 from typing import TYPE_CHECKING
 
@@ -75,7 +76,9 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
 
     # --- step entry points -----------------------------------------------------
 
-    def prepare_sessions(self, requests: list[ReqMeta]) -> dict[int, list[ReqMeta]]:
+    def prepare_sessions(
+        self, requests: list[ReqMeta], *, on_get_sessions_ready: Callable[[int], None] | None = None
+    ) -> dict[int, list[ReqMeta]]:
         worker = self._worker
         if worker.layerwise_offload:
             from .block_key_offload import prepare_offload_sessions
@@ -83,7 +86,7 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
             return prepare_offload_sessions(worker, requests, worker._snapshot_batch_id)
         if worker.block_key_hybrid:
             return self._prepare_hybrid_sessions(requests)
-        self._prepare_single_group_sessions(requests)
+        self._prepare_single_group_sessions(requests, on_get_sessions_ready)
         return {}
 
     def finish_sessions(self) -> None:
@@ -99,7 +102,9 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
 
     # --- single-group protocol ---------------------------------------------------
 
-    def _prepare_single_group_sessions(self, requests: list[ReqMeta]) -> None:
+    def _prepare_single_group_sessions(
+        self, requests: list[ReqMeta], on_get_sessions_ready: Callable[[int], None] | None = None
+    ) -> None:
         worker = self._worker
         worker._layer_load_aborted.clear()
         worker._current_layerwise_request_ids = {request.req_id for request in requests}
@@ -110,6 +115,8 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
                 (request, key, block_id, slot) for key, block_id, slot in self._prepare_single_get_session(request)
             )
         worker._open_layerwise_get_sessions(get_key_slots)
+        if on_get_sessions_ready is not None:
+            on_get_sessions_ready(len(get_key_slots))
         for request in requests:
             self._prepare_single_put_session(request)
 

@@ -4,6 +4,7 @@ import threading
 import zlib
 from collections.abc import Callable, Iterable, Sequence
 from contextlib import suppress
+from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
@@ -14,6 +15,7 @@ from vllm.distributed import (
     get_pcp_group,
     get_tp_group,
 )
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import logger
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
@@ -22,6 +24,7 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
 )
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
     get_attention_load_gate,
     reset_attention_load_gate,
@@ -69,6 +72,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata
     sliding_window_pages,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes import make_data_plane
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.block_key import BlockKeyDataPlane
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     AscendConnectorMetadata,
     AscendStoreKVConnectorWorkerMetadata,
@@ -83,6 +87,13 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import
 
 if TYPE_CHECKING:
     from .planes.block_key_offload import BlockKeySnapshot
+
+
+# Keep the first-layer read submitted during metadata binding within the
+# measured batch sizes.
+_MIN_FIRST_GET_KEYS = 512
+_MAX_FIRST_GET_KEYS = 2048
+_FIRST_MERGED_GET_LAYER = 2
 
 
 class LayerwiseKVPoolWorker(BaseKVPoolWorker):
@@ -712,7 +723,78 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         # This step may use none of the addresses in the scheduler lease.
         # _lease_step_load_gvas sets the flag when a request is ready to load and uses one of them.
         self._uses_scheduler_lease = False
-        self.process_layer_data(metadata.requests, store_masks=store_masks)
+        if (
+            metadata.requests
+            and self._supports_independent_mooncake_prefetch()
+            and self.vllm_config.model_config.enforce_eager
+            and is_forward_context_available()
+            and get_forward_context().attn_metadata is not None
+        ):
+            try:
+                self.process_layer_data(metadata.requests, store_masks=store_masks, prefetch_first_layer=True)
+            except Exception:
+                self._layer_load_aborted.set()
+                if self.next_layer_to_submit:
+                    with suppress(Exception):
+                        self._drain_attention_transfers(full=True)
+                    # The receiver signals even an aborted GET. Clear it after the drain
+                    # so a retry waits for its own first layer.
+                    assert self.layer_load_finished_events is not None
+                    self.layer_load_finished_events[0].clear()
+                # GET sessions open before the prefetch event is recorded.
+                with suppress(Exception):
+                    self._data_plane.finish_sessions()
+                raise
+        else:
+            self.process_layer_data(metadata.requests, store_masks=store_masks)
+
+    def _supports_independent_mooncake_prefetch(self) -> bool:
+        return (
+            getattr(self, "use_block_key_layerwise", False)
+            and not self.layerwise_offload
+            and self.kv_role == "kv_producer"
+            and self.num_kv_cache_groups == 1
+            and not self.use_kvpp
+            and not self.has_shared_kv
+            and self._dflash_draft_start_layer is None
+        )
+
+    def _prefetch_first_layer(self, requests: list[ReqMeta], num_get_slots: int) -> None:
+        if not _MIN_FIRST_GET_KEYS <= num_get_slots <= _MAX_FIRST_GET_KEYS:
+            return
+        recv_thread = self.kv_recv_thread
+        if (
+            not isinstance(recv_thread, KVCacheStoreLayerRecvingThread)
+            or recv_thread.load_disabled.is_set()
+            or self._layer_load_aborted.is_set()
+            or self.layer_load_finished_events is None
+            or self.layer_load_finished_events[0].is_set()
+        ):
+            return
+        recv_thread.raise_if_failed()
+        self._process_load_for_layer_batch(requests, 0, 0, 0)
+        tasks = self.layer_load_tasks[0]
+        if not tasks:
+            return
+        task = tasks[0]
+        shared = recv_thread.build_shared_data(task)
+        if shared is None or not shared.block_keys:
+            return
+        task.shared_block_data = shared
+        # Step page initialization is already queued on the model stream.
+        # Wait on the receiver so PUT preparation can continue on this thread.
+        boundary = torch.npu.Event()
+        boundary.record()
+        recv_thread.add_request(
+            LayerLoadTask(
+                wait_for_save_layers=(),
+                transfer_tasks=tasks,
+                layer_id=0,
+                compute_boundary=boundary,
+                uses_scheduler_lease=self._uses_scheduler_lease,
+            )
+        )
+        self.next_layer_to_submit = 1
 
     def _is_layerwise_save_leader(self) -> bool:
         """Elect the writer for the backend's KV layout."""
@@ -1502,7 +1584,11 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                         break
                 if first_task is None:
                     continue
-                shared = self.kv_recv_thread.build_shared_data(first_task)
+                # Early block-key GET can prebuild these rows. GVA reads
+                # build fresh rows before applying the PCP rotation.
+                shared = first_task.shared_block_data if first_task.use_key_major_ranges else None
+                if shared is None:
+                    shared = self.kv_recv_thread.build_shared_data(first_task)
                 if shared is not None:
                     if self._stagger_gva_reads:
                         self._stagger_shared_read(shared)
@@ -1593,7 +1679,11 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         self._attention_saved_layers.clear()
 
     def process_layer_data(
-        self, requests: list[ReqMeta], *, store_masks: list[tuple[Sequence[bool] | None, ...] | None] | None = None
+        self,
+        requests: list[ReqMeta],
+        *,
+        store_masks: list[tuple[Sequence[bool] | None, ...] | None] | None = None,
+        prefetch_first_layer: bool = False,
     ) -> None:
         self._masked_runs_cache.clear()
         # Keep this method safe for direct callers as well as metadata binding.
@@ -1609,7 +1699,13 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             store_masks = [self._compute_reachable_store_masks(request) for request in requests]
         for request, masks in zip(requests, store_masks, strict=True):
             request.transfer.store_masks = masks
-        group_requests = self._data_plane.prepare_sessions(requests)
+        if prefetch_first_layer:
+            assert isinstance(self._data_plane, BlockKeyDataPlane)
+            group_requests = self._data_plane.prepare_sessions(
+                requests, on_get_sessions_ready=partial(self._prefetch_first_layer, requests)
+            )
+        else:
+            group_requests = self._data_plane.prepare_sessions(requests)
         for local_layer in range(num_local):
             for group_id, layer_idx_in_group in self._groups_for_layerwise_transfer(local_layer):
                 self._process_save_for_layer_batch(
@@ -1617,6 +1713,8 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                 )
         self._build_shared_save_data()
         for local_layer in range(num_local):
+            if local_layer == 0 and self.layer_load_tasks[0]:
+                continue
             for group_id, layer_idx_in_group in self._groups_for_layerwise_transfer(local_layer):
                 self._process_load_for_layer_batch(
                     group_requests.get(group_id, requests), local_layer, group_id, layer_idx_in_group
@@ -1714,11 +1812,44 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             # Errors are still surfaced per layer by wait_for_layer_load.
             self._check_hybrid_load_errors()
 
+    def _adjacent_range_loads(self, layer_id: int, max_layers: int) -> tuple[LayerTransferTask, ...]:
+        # Group only prefetched reads and leave the stage boundary reads independent.
+        if layer_id < _FIRST_MERGED_GET_LAYER or layer_id <= self.current_layer:
+            return ()
+        layer_tasks = self.layer_load_tasks[layer_id : min(layer_id + max_layers, self.num_layers - 1)]
+        if len(layer_tasks) < 2 or len(layer_tasks[0]) != 1:
+            return ()
+        shared = layer_tasks[0][0].shared_block_data
+        if shared is None or not shared.block_keys:
+            return ()
+        merged_tasks = []
+        for candidate_layer, candidates in enumerate(layer_tasks, start=layer_id):
+            if len(candidates) != 1:
+                break
+            task = candidates[0]
+            if not (
+                task.use_key_major_ranges
+                and task.group_id == 0
+                and not task.final_group_layer
+                and task.layer_idx_in_group == task.layer_id == candidate_layer
+                and task.shared_block_data is shared
+            ):
+                break
+            merged_tasks.append(task)
+        return tuple(merged_tasks[1:])
+
     def _submit_ready_layer_loads(self, compute_boundary: torch.npu.Event | None = None) -> None:
         assert self.kv_recv_thread is not None
         recv_thread = self.kv_recv_thread
+        merge_layers = 1
+        if self._supports_independent_mooncake_prefetch():
+            config = get_ascend_config()
+            if not config.kv_pool_range_debug:
+                merge_layers = min(config.kv_pool_get_merge_layers, self.num_prefetch_layers)
 
-        def submit_layer_load(layer_id: int, boundary: torch.npu.Event | None) -> bool:
+        def submit_layer_load(
+            layer_id: int, boundary: torch.npu.Event | None, merged_layer_tasks: tuple[LayerTransferTask, ...]
+        ) -> bool:
             reuse_sources = self.prefetch_layer_map.get(layer_id, ())
             if not self.layer_load_tasks[layer_id] and not reuse_sources:
                 return False
@@ -1737,6 +1868,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                     load_gate=load_gate,
                     compute_boundary=boundary,
                     uses_scheduler_lease=self._uses_scheduler_lease,
+                    merged_layer_tasks=merged_layer_tasks,
                 )
             )
             return True
@@ -1765,8 +1897,13 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                 window_end = self.current_layer
         while self.next_layer_to_submit <= window_end:
             layer_id = self.next_layer_to_submit
-            self.next_layer_to_submit += 1
-            if submit_layer_load(layer_id, compute_boundary):
+            merged_layer_tasks = self._adjacent_range_loads(layer_id, merge_layers) if merge_layers > 1 else ()
+            last_layer = layer_id + len(merged_layer_tasks)
+            if last_layer > window_end:
+                # Wait until the whole batch fits in the current prefetch window.
+                break
+            self.next_layer_to_submit = last_layer + 1
+            if submit_layer_load(layer_id, compute_boundary, merged_layer_tasks):
                 compute_boundary = None
 
     def wait_for_layer_load_ready(self, layer_name: str) -> None:
