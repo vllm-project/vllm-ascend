@@ -2,8 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """GLM bounded-gate contracts for the AscendC KDA operators."""
 
+from vllm.logger import logger
+
 from vllm_ascend.models.glm5next.ops.state_ops import gather_initial_states, scatter_states
 from vllm_ascend.ops.kda import run_chunk_kda, run_recurrent_kda
+from vllm_ascend.ops.kda_flashinfer import FLASHINFER_KDA_MAX_TOKENS, chunk_kda_prefill
 from vllm_ascend.ops.triton.kda.output_writeback import write_recurrent_output
 
 KDA_MAX_RECURRENT_TOKENS = 8
@@ -87,6 +90,7 @@ def chunk_kda(
     a_log,
     dt_bias,
     lower_bound,
+    use_flashinfer=False,
 ):
     """Run prefill with CPU chunk descriptors prepared by the GDN builder."""
     if metadata.keep_meta is not None:
@@ -94,19 +98,41 @@ def chunk_kda(
         has_initial_state = has_initial_state[metadata.keep_meta]
     initial_state = gather_initial_states(state, state_indices, has_initial_state).float().contiguous()
     cu_seqlens = metadata.cu_seqlens_host if metadata.cu_seqlens_kern is None else metadata.cu_seqlens_kern
-    output, final_state = run_chunk_kda(
-        q,
-        k,
-        v,
-        raw_gate,
-        raw_beta.float().sigmoid(),
-        initial_state,
-        cu_seqlens,
-        metadata.chunk_indices_chunk64_host,
-        a_log,
-        dt_bias,
-        lower_bound=lower_bound,
-        use_qk_l2norm_in_kernel=True,
-    )
+    if use_flashinfer and q.shape[1] <= FLASHINFER_KDA_MAX_TOKENS:
+        # glm.flash_kda applies sigmoid(beta) and the bounded gate in-kernel,
+        # so the raw beta logits are forwarded without the host-side sigmoid.
+        output, final_state = chunk_kda_prefill(
+            q,
+            k,
+            v,
+            raw_gate,
+            raw_beta,
+            initial_state,
+            cu_seqlens,
+            a_log,
+            dt_bias,
+            lower_bound=lower_bound,
+        )
+    else:
+        if use_flashinfer:
+            logger.warning_once(
+                "glm.flash_kda supports at most %d prefill tokens per step; "
+                "this step falls back to the FLA NPU kernel.",
+                FLASHINFER_KDA_MAX_TOKENS,
+            )
+        output, final_state = run_chunk_kda(
+            q,
+            k,
+            v,
+            raw_gate,
+            raw_beta.float().sigmoid(),
+            initial_state,
+            cu_seqlens,
+            metadata.chunk_indices_chunk64_host,
+            a_log,
+            dt_bias,
+            lower_bound=lower_bound,
+            use_qk_l2norm_in_kernel=True,
+        )
     scatter_states(state, final_state.to(state.dtype), state_indices)
     return output

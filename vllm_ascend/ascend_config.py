@@ -663,6 +663,32 @@ class ExpertOffloadConfig:
         return self
 
 
+@config(config=ConfigDict(frozen=True))
+class KdaConfig:
+    """KDA kernel selection parsed from the upstream ``kda_prefill_backend`` key.
+
+    ``auto`` (the default) and ``triton`` keep the FLA NPU kernels; ``flashinfer``
+    selects the flashinfer-ascend fused chunk-32 operator for GLM-5.3-Flash
+    prefill when the SoC capability and the installed wheel provide it.
+    """
+
+    prefill_backend: Literal["auto", "triton", "flashinfer"] = "auto"
+
+    @classmethod
+    def from_additional_config(cls, additional_config: dict[str, Any]) -> KdaConfig:
+        # Unsupported values were already warned about and ignored by the
+        # prefill-backend loop in init_ascend_config; keep the default here.
+        value = additional_config.get("kda_prefill_backend")
+        if value is None:
+            return cls()
+        backend = str(value).strip().lower()
+        if backend == "flashinfer":
+            return cls(prefill_backend="flashinfer")
+        if backend == "triton":
+            return cls(prefill_backend="triton")
+        return cls()
+
+
 @config
 class AscendConfig:
     """Configuration Object for additional_config from vllm.configs.
@@ -898,6 +924,7 @@ class AscendConfig:
     ascend_fusion_config: AscendFusionConfig = dataclasses.field(default_factory=AscendFusionConfig)
     ascend_warmup_config: AscendWarmupConfig = dataclasses.field(default_factory=AscendWarmupConfig)
     eplb_config: EplbConfig = dataclasses.field(default_factory=EplbConfig)
+    kda_config: KdaConfig = dataclasses.field(default_factory=KdaConfig)
     rejection_sampler_config: RejectionSamplerConfig = dataclasses.field(default_factory=RejectionSamplerConfig)
     rl_config: RlConfig = dataclasses.field(default_factory=RlConfig)
     quantized_all_reduce_config: QuantizedAllReduceConfig = dataclasses.field(default_factory=QuantizedAllReduceConfig)
@@ -2263,19 +2290,28 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
     # (qwen_gdn_linear_attn / kimi_gdn_linear_attn), but on non-CUDA platforms
     # only the triton path is available: the FLA Triton kernels run on Ascend
     # via triton-ascend (the CUDA triton package is replaced in Ascend images).
-    # CUDA-only values (flashinfer/cutedsl for GDN, flashkda for KDA) have no
-    # kernel on Ascend. Strip the keys here so extra="forbid" does not reject
-    # them as typos, and warn only when the user requested an unsupported value.
+    # CUDA-only values (cutedsl for GDN, flashkda for KDA) have no kernel on
+    # Ascend; KDA prefill additionally accepts the AscendC flashinfer operator
+    # (parsed into KdaConfig below). Strip the keys here so extra="forbid" does
+    # not reject them as typos, and warn only when the user requested an
+    # unsupported value.
     _TRITON_COMPATIBLE_VALUES = ("auto", "triton")
-    for _prefill_key in ("gdn_prefill_backend", "kda_prefill_backend"):
+    _KDA_PREFILL_COMPATIBLE_VALUES = _TRITON_COMPATIBLE_VALUES + ("flashinfer",)
+    _prefill_compatible = {
+        "gdn_prefill_backend": _TRITON_COMPATIBLE_VALUES,
+        "kda_prefill_backend": _KDA_PREFILL_COMPATIBLE_VALUES,
+    }
+    for _prefill_key, _compatible_values in _prefill_compatible.items():
         _prefill_value = additional_config.get(_prefill_key)
-        if _prefill_value is not None and str(_prefill_value).strip().lower() not in _TRITON_COMPATIBLE_VALUES:
+        if _prefill_value is not None and str(_prefill_value).strip().lower() not in _compatible_values:
+            _supported = "/".join(repr(v) for v in _compatible_values)
             logger.warning_once(
-                "Ascend does not support %s=%r; only the 'triton' value is "
-                "available on Ascend for GDN/KDA prefill (FLA kernels run via "
-                "triton-ascend). The option is ignored.",
+                "Ascend does not support %s=%r; the supported values on Ascend "
+                "are %s (FLA kernels run via triton-ascend, flashinfer-ascend "
+                "carries the AscendC KDA operator). The option is ignored.",
                 _prefill_key,
                 _prefill_value,
+                _supported,
             )
 
     refresh = validate_additional_config_bool(additional_config.get("refresh", False), "additional_config.refresh")
@@ -2305,6 +2341,7 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
         vllm_config, additional_config.get("sparse_kv_offload_config", {})
     )
     kvpp_config = KVPPConfig.from_vllm_config(vllm_config)
+    kda_config = KdaConfig.from_additional_config(additional_config)
     # dump_config: keep the mutual-exclusion / materialize logic as a factory
     # pre-step; the resolved path is passed as the dump_config_path field.
     dump_config_path = AscendConfig._resolve_dump_config_path(additional_config)
@@ -2341,6 +2378,8 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
         "scheduler_config",
         "sparse_kv_offload_config",
         "eplb_config",
+        # Factory-injected: parsed from the upstream kda_prefill_backend key.
+        "kda_config",
         # Factory-injected: derived from additional_config.enable_kvpp + TP.
         "enable_kvpp",
         "kvpp_config",
@@ -2392,6 +2431,7 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
         sparse_kv_offload_config=sparse_kv,
         eplb_config=eplb_config,
         kvpp_config=kvpp_config,
+        kda_config=kda_config,
         dump_config_path=dump_config_path,
         runtime_config_path=runtime_boot.path,
         runtime_config_hot_reload=runtime_boot.hot_reload,
