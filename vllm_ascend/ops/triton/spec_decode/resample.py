@@ -56,8 +56,10 @@ def _resample_kernel(
     draft_temp_ptr,
     cumulative_log_p_ptr,
     num_reqs,
-    num_blocks,
-    vocab_size,
+    # Vocabulary geometry is fixed for a given model: constexpr so that the
+    # tiling is resolved at compile time instead of per launch.
+    num_blocks: tl.constexpr,
+    vocab_size: tl.constexpr,
     draft_vocab_size,
     BLOCK_SIZE: tl.constexpr,
     HAS_DRAFT_LOGITS: tl.constexpr,
@@ -188,9 +190,11 @@ def _categorical_finalize_kernel(
     seed_ptr,
     pos_ptr,
     cumulative_log_p_ptr,
-    vocab_size,
+    # Vocabulary geometry is fixed for a given model: constexpr so that the
+    # tiling is resolved at compile time instead of per launch.
+    vocab_size: tl.constexpr,
     draft_vocab_size,
-    num_blocks,
+    num_blocks: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     PADDED_NUM_BLOCKS: tl.constexpr,
     HAS_DRAFT_LOGITS: tl.constexpr,
