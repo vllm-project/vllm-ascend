@@ -7,7 +7,7 @@ if [ "${ENABLE_COVERAGE:-}" = "true" ]; then
 fi
 
 # Set to true temporarily to run all selected targets before reporting failure.
-continue_on_error=true
+continue_on_error=false
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -272,9 +272,6 @@ run_pytest_batch() {
   local target="$1"
   local coverage_key="$2"
   shift 2
-  if [ "${continue_on_error}" = true ]; then
-    set -- --continue-on-collection-errors "$@"
-  fi
   local batch_targets=("$@")
   test_index=$((test_index + 1))
   local log_name="${target}"
