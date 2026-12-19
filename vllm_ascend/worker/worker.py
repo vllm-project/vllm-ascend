@@ -138,6 +138,7 @@ from vllm_ascend.utils import (
     vllm_version_is,
 )
 from vllm_ascend.worker.sentinel.npu_worker_sentinel import WorkerSentinel, fault_barrier_wrapper
+from vllm_ascend.worker.v2.pp_overlap import PPOverlap
 
 if vllm_version_is("0.35.0"):
     from vllm.v1.worker.gpu_worker import AsyncIntermediateTensors  # type: ignore[attr-defined]
@@ -238,6 +239,7 @@ def _warmup_token_budget(free_bytes: int, headroom: int, max_num_tokens: int) ->
 class NPUWorker(GPUWorker):
     # A weights-only wake can leave bound KV views pointing at unmapped memory.
     _kv_cache_suspended = False
+    _pp_overlap: PPOverlap | None = None
 
     def __init__(
         self,
@@ -304,6 +306,8 @@ class NPUWorker(GPUWorker):
 
         # Ascend's worker still owns the HCCL pipeline sends and their handles.
         self._pp_send_work: list[Handle] = []
+        if ascend_config.pp_comm_overlap and self.parallel_config.pipeline_parallel_size > 1:
+            self._pp_overlap = PPOverlap()
 
         if self.cache_config.cache_dtype == "auto":
             self.cache_dtype = self.model_config.dtype
@@ -419,6 +423,8 @@ class NPUWorker(GPUWorker):
         # Resolve the backend before cleanup or KV unregistration so a bad
         # backend configuration leaves the worker state intact.
         backend = self.sleep_mode_backend
+        if self._pp_overlap is not None:
+            self._wait_for_pp_send()
         self.synchronize_device()
         free_bytes_before_sleep = torch.npu.mem_get_info()[0]
         # Level 2 keeps everything the weight update does not rewrite; the
@@ -551,6 +557,8 @@ class NPUWorker(GPUWorker):
         self._refresh_after_weight_update()
 
     def shutdown(self) -> None:
+        if self._pp_overlap is not None:
+            self._wait_for_pp_send()
         model = getattr(getattr(self, "model_runner", None), "model", None)
         close_engram = getattr(model, "close_shared_engram", None)
         engram_error = None
@@ -1034,6 +1042,11 @@ class NPUWorker(GPUWorker):
             self.torch_allocated / GiB_bytes,
         )
 
+    def _wait_for_pp_send(self) -> None:
+        for handle in self._pp_send_work:
+            handle.wait()
+        self._pp_send_work = []
+
     @fault_barrier_wrapper
     def execute_model(
         self,
@@ -1044,21 +1057,22 @@ class NPUWorker(GPUWorker):
         if get_ascend_config().msmonitor_use_daemon:
             dp.step()
 
-        if self._pp_send_work:
-            for handle in self._pp_send_work:
-                handle.wait()
-            self._pp_send_work = []
-
         intermediate_tensors = None
         forward_pass = scheduler_output.total_num_scheduled_tokens > 0
+        overlap = self._pp_overlap
+        if self._pp_send_work and (overlap is None or not forward_pass):
+            self._wait_for_pp_send()
         if forward_pass and not get_pp_group().is_first_rank:
             if enable_sp(self.vllm_config):
                 all_gather_group = None
             else:
                 all_gather_group = get_tp_group()
-            tensor_dict, comm_handles, comm_postprocess = get_pp_group().irecv_tensor_dict(
-                all_gather_group=all_gather_group
-            )
+            if overlap is None:
+                tensor_dict, comm_handles, comm_postprocess = get_pp_group().irecv_tensor_dict(
+                    all_gather_group=all_gather_group
+                )
+            else:
+                tensor_dict, comm_handles, comm_postprocess = overlap.recv(get_pp_group(), all_gather_group)
             assert tensor_dict is not None
             intermediate_tensors = AsyncIntermediateTensors(
                 tensor_dict,
@@ -1070,6 +1084,10 @@ class NPUWorker(GPUWorker):
             profiler.step()
 
         output = self.model_runner.execute_model(scheduler_output, intermediate_tensors)
+        # With private send storage the next forward may overwrite all model
+        # buffers. Fence the previous transfer before reusing its single slot.
+        if self._pp_send_work:
+            self._wait_for_pp_send()
         if self.model_runner.is_pooling_model and output is None:
             output = self.model_runner.pool()  # type: ignore
         if isinstance(output, (ModelRunnerOutput, AsyncModelRunnerOutput, NoneType)):
@@ -1082,10 +1100,13 @@ class NPUWorker(GPUWorker):
             all_gather_group = None
         else:
             all_gather_group = get_tp_group()
-        self._pp_send_work = get_pp_group().isend_tensor_dict(
-            output.tensors,
-            all_gather_group=all_gather_group,
-        )
+        if overlap is None:
+            self._pp_send_work = get_pp_group().isend_tensor_dict(
+                output.tensors,
+                all_gather_group=all_gather_group,
+            )
+        else:
+            self._pp_send_work = overlap.send(get_pp_group(), output.tensors, all_gather_group)
 
         # Model Runner V2 has no kv_connector_output to propagate from
         # non-last PP ranks.

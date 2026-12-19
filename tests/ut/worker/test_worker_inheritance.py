@@ -281,7 +281,7 @@ def worker_constructor(monkeypatch):
     )
     for name in ("register_ascend_customop", "check_ascend_device_type"):
         monkeypatch.setattr(worker_module, name, record(name))
-    ascend_config = SimpleNamespace(ascend_log_path="/test/ascend/log")
+    ascend_config = SimpleNamespace(ascend_log_path="/test/ascend/log", pp_comm_overlap=False)
 
     def init_config(config):
         events.append("init_ascend_config")
@@ -337,7 +337,7 @@ def worker_constructor(monkeypatch):
     )
 
 
-def construct_worker(setup, worker_class=None, cache_dtype="auto", *, is_mm_encoder_only=False):
+def construct_worker(setup, worker_class=None, cache_dtype="auto", *, is_mm_encoder_only=False, pp_size=1):
     import torch
 
     config = SimpleNamespace(
@@ -347,9 +347,10 @@ def construct_worker(setup, worker_class=None, cache_dtype="auto", *, is_mm_enco
         cache_config=SimpleNamespace(cache_dtype=cache_dtype),
         parallel_config=SimpleNamespace(
             enable_fault_tolerance=False,
-            world_size=1,
+            world_size=pp_size,
             tensor_parallel_size=1,
             prefill_context_parallel_size=1,
+            pipeline_parallel_size=pp_size,
             enable_dbo=False,
             dbo_schedule="",
         ),
@@ -422,6 +423,13 @@ def test_real_npu_worker_constructor_initializes_parent_and_npu_state(worker_con
 
     worker = construct_worker(worker_constructor, cache_dtype=cache_dtype)
     assert worker.cache_dtype == (torch.float16 if cache_dtype == "auto" else torch.float32)
+
+
+@pytest.mark.parametrize("enabled,pp_size,active", [(False, 4, False), (True, 1, False), (True, 4, True)])
+def test_pp_overlap_requires_multiple_stages(worker_constructor, enabled, pp_size, active):
+    worker_constructor.ascend_config.pp_comm_overlap = enabled
+    worker = construct_worker(worker_constructor, pp_size=pp_size)
+    assert (worker._pp_overlap is not None) is active
 
 
 def test_310p_parent_constructor_restores_triton_availability(worker_constructor, monkeypatch):
