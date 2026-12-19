@@ -8,7 +8,7 @@ import os
 from functools import wraps
 from pathlib import Path
 from typing import Any
-from weakref import ref
+from weakref import WeakMethod
 
 import pytest
 import torch
@@ -26,51 +26,54 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+def _count_replays(run, counts, kind):
+    # Keep the probe from extending the lifetime of the graph manager.
+    method = WeakMethod(run)
+
+    @wraps(run.__func__)
+    def counted(*args, **kwargs):
+        replay = method()
+        assert replay is not None, "The graph manager must be alive during replay"
+        result = replay(*args, **kwargs)
+        counts[kind] += 1
+        return result
+
+    return counted
+
+
+def _piecewise_graphs(manager):
+    if manager.use_breakable_cg:
+        for entry in manager.breakable_cg_runner.entries.values():
+            # Breakable capture alternates bound graph.replay methods and eager callbacks.
+            for replay in entry.capture.segments[::2]:
+                yield replay.__self__
+        return
+
+    for wrapper in list(_acl_graph_wrappers):
+        if wrapper.runtime_mode == CUDAGraphMode.PIECEWISE:
+            for entry in wrapper.concrete_aclgraph_entries.values():
+                yield entry.aclgraph
+
+
 class SleepGraphReuseProbe:
     # vLLM mixes this extension into the actual worker in spawned processes.
     model_runner: Any
 
     def sleep_graph_reuse_install_probe(self):
         manager = self.model_runner.cudagraph_manager
-        manager_ref = ref(manager)
-        manager.sleep_graph_replays = {"run_fullgraph": 0, "run_pw_graph": 0}
-
-        def count_replays(method):
-            run = getattr(type(manager), method)
-
-            @wraps(run)
-            def counted(*args, **kwargs):
-                owner = manager_ref()
-                assert owner is not None, "The graph manager must be alive during replay"
-                result = run(owner, *args, **kwargs)
-                owner.sleep_graph_replays[method] += 1
-                return result
-
-            return counted
-
-        for method in manager.sleep_graph_replays:
-            setattr(manager, method, count_replays(method))
+        self._replays = {"full": 0, "piecewise": 0}
+        manager.run_fullgraph = _count_replays(manager.run_fullgraph, self._replays, "full")
+        manager.run_pw_graph = _count_replays(manager.run_pw_graph, self._replays, "piecewise")
 
     def sleep_graph_reuse_snapshot(self):
         manager = self.model_runner.cudagraph_manager
         allocator = CaMemAllocator.get_instance()
-        graph_allocations = [data for data in allocator.pointer_to_data.values() if data.tag == "cudagraph"]
+        allocations = {ptr: data for ptr, data in allocator.pointer_to_data.items() if data.tag == "cudagraph"}
+        graph_allocations = allocations.values()
         pools = allocator.allocator_and_pools["cudagraph"]
         assert len(pools) == 1
         pool, _ = pools[0]
-        if manager.use_breakable_cg:
-            pieces = [
-                replay.__self__
-                for entry in manager.breakable_cg_runner.entries.values()
-                for replay in entry.capture.segments[::2]
-            ]
-        else:
-            pieces = [
-                entry.aclgraph
-                for wrapper in list(_acl_graph_wrappers)
-                if wrapper.runtime_mode == CUDAGraphMode.PIECEWISE
-                for entry in wrapper.concrete_aclgraph_entries.values()
-            ]
+        pieces = list(_piecewise_graphs(manager))
         # A nonempty pool alone misses partial offload in FULL_AND_PIECEWISE.
         for graph in (*manager.graphs.values(), *pieces):
             assert graph.pool() == pool.id
@@ -79,9 +82,9 @@ class SleepGraphReuseProbe:
             "breakable": manager.use_breakable_cg,
             "graphs": [(desc.num_tokens, id(graph)) for desc, graph in manager.graphs.items()],
             "pieces": sorted(id(graph) for graph in pieces),
-            "addresses": sorted(ptr for ptr, data in allocator.pointer_to_data.items() if data.tag == "cudagraph"),
+            "addresses": sorted(allocations),
             "captures": compilation_counter.num_cudagraph_captured,
-            "replays": manager.sleep_graph_replays.copy(),
+            "replays": self._replays.copy(),
             "pool_bytes": sum(data.handle[1] for data in graph_allocations),
             "mapped_bytes": sum(data.handle[1] for data in graph_allocations if not data.is_asleep),
             "backup_bytes": sum(
@@ -146,12 +149,14 @@ def test_mrv2_reuses_graphs_after_sleep(monkeypatch, level, mode, breakable):
     try:
         model.collective_rpc("sleep_graph_reuse_install_probe")
         baseline = {size: _generate(model, size, sampling) for size in (1, 2, 4, 8)}
+        graph_mode = CUDAGraphMode[mode]
         for cycle in range(2):
             before = model.collective_rpc("sleep_graph_reuse_snapshot")[0]
-            assert before["mode"] == mode and before["breakable"] == breakable
-            if CUDAGraphMode[mode].has_full_cudagraphs():
+            assert before["mode"] == mode
+            assert before["breakable"] == breakable
+            if graph_mode.has_full_cudagraphs():
                 assert sorted(size for size, _ in before["graphs"]) == [1, 2, 4, 8]
-            if CUDAGraphMode[mode].has_piecewise_cudagraphs():
+            if graph_mode.has_piecewise_cudagraphs():
                 assert before["pieces"]
             assert before["mapped_bytes"] == before["pool_bytes"] > 0
             model.sleep(level=level)
@@ -174,24 +179,20 @@ def test_mrv2_reuses_graphs_after_sleep(monkeypatch, level, mode, breakable):
             assert after["mapped_bytes"] == before["pool_bytes"]
             assert after["captures"] == before["captures"]
             if before["graphs"]:
-                assert after["replays"]["run_fullgraph"] > before["replays"]["run_fullgraph"]
+                assert after["replays"]["full"] > before["replays"]["full"]
             if before["pieces"]:
-                assert after["replays"]["run_pw_graph"] > before["replays"]["run_pw_graph"]
-            print(
-                "SLEEP_GRAPH_REGRESSION",
-                json.dumps(
-                    {
-                        "mode": mode,
-                        "breakable": breakable,
-                        "level": level,
-                        "cycle": cycle,
-                        "pieces": len(after["pieces"]),
-                        "mapped_bytes": [s["mapped_bytes"] for s in (before, asleep, after)],
-                        "backup_bytes": asleep["backup_bytes"],
-                        "replays": after["replays"],
-                    }
-                ),
-            )
+                assert after["replays"]["piecewise"] > before["replays"]["piecewise"]
+            summary = {
+                "mode": mode,
+                "breakable": breakable,
+                "level": level,
+                "cycle": cycle,
+                "pieces": len(after["pieces"]),
+                "mapped_bytes": [s["mapped_bytes"] for s in (before, asleep, after)],
+                "backup_bytes": asleep["backup_bytes"],
+                "replays": after["replays"],
+            }
+            print("SLEEP_GRAPH_REGRESSION", json.dumps(summary))
     finally:
         model.llm_engine.engine_core.shutdown(timeout=20)
         del model

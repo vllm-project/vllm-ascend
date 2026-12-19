@@ -20,7 +20,6 @@ from unittest.mock import MagicMock, Mock, patch
 import pytest
 import torch
 from vllm.compilation.cuda_graph import CUDAGraphOptions
-from vllm.compilation.cudagraph_pool import capture_outside_cumem_pool
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.forward_context import BatchDescriptor, ForwardContext
 
@@ -55,7 +54,6 @@ class TestACLGraphWrapper(TestBase):
 
         # Mock VllmConfig
         self.mock_vllm_config = MagicMock(spec=VllmConfig)
-        self.mock_vllm_config.model_config = None
         self.mock_vllm_config.compilation_config = MagicMock()
 
         # Mock runnable function
@@ -119,39 +117,6 @@ class TestACLGraphWrapper(TestBase):
             ACLGraphWrapper(
                 runnable=self.mock_runnable, vllm_config=self.mock_vllm_config, runtime_mode=CUDAGraphMode.NONE
             )
-
-    def test_piecewise_capture_uses_camem_only_for_runtime_graphs(self):
-        config = self.mock_vllm_config
-        config.model_config = SimpleNamespace(
-            enable_sleep_mode=True, sleep_mode_backend="camem", sleep_mode_offload_cudagraph=True
-        )
-        config.compilation_config.cudagraph_mode = CUDAGraphMode.FULL_AND_PIECEWISE
-        config.parallel_config = SimpleNamespace(pipeline_parallel_size=1)
-        config.speculative_config = None
-        self.mock_forward_context.cudagraph_runtime_mode = CUDAGraphMode.PIECEWISE
-        camem_pool = (0, 1)
-        with (
-            patch.object(acl_graph, "get_forward_context", return_value=self.mock_forward_context),
-            patch.object(acl_graph, "_EXTRA_CTX", is_draft_model=False),
-            patch.object(acl_graph, "current_platform", get_global_graph_pool=Mock(return_value=self.mock_graph_pool)),
-            patch.object(acl_graph, "weak_ref_tensors", side_effect=lambda output: output),
-            patch("vllm_ascend.device_allocator.camem.CaMemAllocator.get_instance") as allocator,
-            patch("torch.npu.graph") as graph,
-        ):
-            allocator.return_value.cudagraph_pool.return_value = contextlib.nullcontext(camem_pool)
-            wrapper = ACLGraphWrapper(self.mock_runnable, config, CUDAGraphMode.PIECEWISE, self.mock_cudagraph_options)
-            with capture_outside_cumem_pool():
-                wrapper()
-            self.assertIs(graph.call_args.kwargs["pool"], self.mock_graph_pool)
-            allocator.assert_not_called()
-            wrapper.concrete_aclgraph_entries.clear()
-            wrapper()
-            self.assertEqual(graph.call_args.kwargs["pool"], camem_pool)
-            self.assertIs(wrapper.graph_pool, self.mock_graph_pool)
-            wrapper()
-            self.assertEqual(graph.call_count, 2)
-            allocator.assert_called_once_with()
-            self.mock_updatable_graph.return_value.replay.assert_called_once_with()
 
     @patch("vllm_ascend.ascend_forward_context.get_forward_context")
     @patch("vllm_ascend.compilation.acl_graph.get_forward_context")

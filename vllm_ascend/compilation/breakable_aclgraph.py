@@ -30,7 +30,6 @@ from vllm.forward_context import get_forward_context
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
-from vllm_ascend.compilation.acl_graph_pool import capture_pool
 
 
 class BreakableACLGraphWrapper(BreakableCUDAGraphWrapper):
@@ -64,13 +63,7 @@ class BreakableACLGraphWrapper(BreakableCUDAGraphWrapper):
             # mutable graph parameters only while this flag is set.
             forward_context.capturing = True
 
-        # The upstream wrapper reads self.graph_pool for the entire segment chain.
-        original_pool = self.graph_pool
-        try:
-            with capture_pool(original_pool, self.vllm_config) as self.graph_pool:
-                output = super()._capture(entry, args, kwargs)
-        finally:
-            self.graph_pool = original_pool
+        output = super()._capture(entry, args, kwargs)
 
         if get_ascend_config().ascend_compilation_config.enable_super_kernel:
             capture = entry.capture

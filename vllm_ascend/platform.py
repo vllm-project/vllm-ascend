@@ -1144,6 +1144,8 @@ def _configure_minimax_m3_a5_mixed_kv_cache(vllm_config: VllmConfig) -> None:
 
 def graph_offload_requested(config: VllmConfig) -> bool:
     """Return whether sleep should offload captured graphs through CaMem."""
+    from vllm.config.compilation import CUDAGraphMode
+
     model = config.model_config
     if (
         model is None
@@ -1162,7 +1164,7 @@ def graph_offload_requested(config: VllmConfig) -> bool:
 
     # Draft managers still capture separately, outside the target graph pool.
     mode = config.compilation_config.cudagraph_mode
-    if not mode or config.speculative_config is not None:
+    if mode in (None, CUDAGraphMode.NONE) or config.speculative_config is not None:
         logger.warning_once(
             "Ignoring sleep_mode_offload_cudagraph: CaMem graph offload requires ACL graphs "
             "without speculative decoding (resolved mode: %s, speculative decoding: %s).",
