@@ -1,0 +1,8 @@
+pr: 25034
+entries:
+  - category: bugfix
+    text: >-
+      Fixed the PD proxy concentrating requests on the first prefill/decode
+      endpoint at low request rates: the least-loaded heap tie-broke equal
+      priorities with the constant server ordinal, so idle backends now rotate
+      round-robin instead of always resolving to the lowest ordinal (#15249).
