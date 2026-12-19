@@ -49,7 +49,7 @@ The following recommendations are capacity-planning allowances. Size each host f
 
 | Resource | Planning recommendation |
 |---|---|
-| Host RAM | Budget for checkpoint loading, all local workers, the OS, and any CPU KV or MemCache allocations. In [Section 5.4](#54-high-throughput-decode), each Decode host runs 8 ranks. The [CPU offload budget](../../user_guide/feature_guide/preempt_offload_connector.md#configuration-parameters) is 4 GiB per rank (`cpu_bytes_to_use_per_rank=4294967296`), so allow `8 × 4 GiB = 32 GiB` per Decode host for CPU KV cache alone. Check available RAM and actual cache allocations in the startup logs. |
+| Host RAM | Budget for checkpoint loading, all local workers, the OS, and any CPU KV or Memcache allocations. In [Section 5.4](#54-high-throughput-decode), each Decode host runs 8 ranks. The [CPU offload budget](../../user_guide/feature_guide/preempt_offload_connector.md#configuration-parameters) is 4 GiB per rank (`cpu_bytes_to_use_per_rank=4294967296`), so allow `8 × 4 GiB = 32 GiB` per Decode host for CPU KV cache alone. Check available RAM and actual cache allocations in the startup logs. |
 | Model storage | As a planning recommendation, reserve available space of at least `2 × (target checkpoint size + draft checkpoint size)` on the filesystem holding a complete checkpoint copy, allowing for a download/cache copy and a serving copy. Budget container images, logs, and any pool/offload files separately. A shared checkpoint filesystem is counted once for capacity, but must be accessible from every model host. |
 
 After downloading the complete checkpoints, check their sizes, the backing filesystems, and available host RAM on every model host:
@@ -1442,7 +1442,7 @@ The 1M examples use the same layout as [Section 5.1](#51-pd-deployment), with on
 
 Both pooled examples use one Prefill instance on P0–P3 and one Decode instance on D0–D3, with four nodes per instance. The examples use a 1:1 ratio. Choose the number of Prefill and Decode instances independently to match your workload.
 
-The pooling flow differs by platform: A3 uses a separate MetaService, eight standalone MemCache providers, and zero-capacity engine clients. 950DT Products uses the same MetaService startup procedure without standalone providers. See [Section 5.3.2](#532-prepare-the-memcache-configuration-files) for configuration.
+The pooling flow differs by platform: A3 uses a separate MetaService, eight standalone Memcache providers, and zero-capacity engine clients. 950DT Products uses the same MetaService startup procedure without standalone providers. See [Section 5.3.2](#532-prepare-the-memcache-configuration-files) for configuration.
 
 The supplied A3 reference uses **DP1 / PP4 / PCP16 / TP1 / DCP16** on Prefill and **DP4 / PP1 / PCP1 / TP16 / DCP16** on Decode. Both roles use a maximum model length of `1048576`, INT8 attention/indexer caches, and DSpark. Layerwise pool transfer is enabled on Prefill (`use_layerwise=true`) and disabled on Decode (`use_layerwise=false`). The pooled example uses a separate MetaService host and one 1 GiB DRAM provider per P/D node. The 950DT Products engine templates below follow [Section 5.1.1](#511-create-the-engine-templates); see [Section 5.3.5](#535-create-the-engine-templates) for their lookup identifier assignments.
 
@@ -1464,7 +1464,7 @@ These are supplied deployment references. Environment readiness does not establi
     python3 -m pip install "memfabric_hybrid==1.3.0" "memcache_hybrid==1.3.0"
     ```
 
-    For offline installation or a source build, follow the [MemCache installation guide](https://gitcode.com/Ascend/memcache/blob/master/doc/install_run.md). See the [KV Cache Pool deployment guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md) for additional backend and platform requirements.
+    For offline installation or a source build, follow the [Memcache installation guide](https://gitcode.com/Ascend/memcache/blob/master/doc/install_run.md). See the [KV Cache Pool deployment guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md) for additional backend and platform requirements.
 
     Choose an absolute working directory, represented by `<MEMCACHE_CONFIG_DIR>`, on every provider and engine node and on the MetaService host. Keep the following files there; this need not be the package installation directory:
 
@@ -1500,9 +1500,9 @@ These are supplied deployment references. Environment readiness does not establi
 
     Use MF package versions compatible with 950DT Products. On the MetaService host and Prefill nodes, prepare `runtime_env.sh` as shown in the A3 tab and select a Python environment with the matching packages installed. Standalone-provider files and startup steps apply only to A3. Use the prepared model environment on all P/D nodes; load the MF runtime environment and set the node configuration path on each Prefill node in [Section 5.3.6](#536-start-the-engines-and-proxy).
 
-#### 5.3.2 Prepare the MemCache Configuration Files {: #532-prepare-the-memcache-configuration-files}
+#### 5.3.2 Prepare the Memcache Configuration Files {: #532-prepare-the-memcache-configuration-files}
 
-This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies the host DRAM capacity contributed to the cache pool by one MemCache LocalService instance, not NPU memory or total cluster capacity. Size it for the available memory on your machine, reserving resources for the model, operating system, and other processes. See the [MemCache configuration documentation](https://gitcode.com/Ascend/memcache) for adjustments. A3 standalone providers use this default, while engine clients retain `dram.size=0GB` to avoid duplicate allocations. 950DT Products node configurations use `1GB`.
+This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies the host DRAM capacity contributed to the cache pool by one Memcache LocalService instance, not NPU memory or total cluster capacity. Size it for the available memory on your machine, reserving resources for the model, operating system, and other processes. See the [Memcache configuration documentation](https://gitcode.com/Ascend/memcache) for adjustments. A3 standalone providers use this default, while engine clients retain `dram.size=0GB` to avoid duplicate allocations. 950DT Products node configurations use `1GB`.
 
 === "A3 series"
 
@@ -1543,7 +1543,7 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
 
 === "950DT Products"
 
-    Prepare `nodes/<NODE_NAME>/mmc-local.conf` on each of the four Prefill nodes, setting DRAM capacity as described in this section. At startup, set `MMC_LOCAL_CONFIG_PATH` to the absolute path of the local node configuration file, as shown in [Section 5.3.6](#536-start-the-engines-and-proxy). Decode does not instantiate a MemCache connector in this configuration.
+    Prepare `nodes/<NODE_NAME>/mmc-local.conf` on each of the four Prefill nodes, setting DRAM capacity as described in this section. At startup, set `MMC_LOCAL_CONFIG_PATH` to the absolute path of the local node configuration file, as shown in [Section 5.3.6](#536-start-the-engines-and-proxy). Decode does not instantiate a Memcache connector in this configuration.
 
     Set the MetaService address, transport protocol, and other fields to match the deployment environment.
 
@@ -1573,9 +1573,9 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
     "$MEMC_PYTHON" -u -c 'from memcache_hybrid import MetaService; MetaService.main()'
     ```
 
-    Keep the process running and ensure all P/D nodes can reach the configured MetaService address and ports. Reuse an existing healthy service. This step starts only MetaService, without per-node standalone MemCache processes.
+    Keep the process running and ensure all P/D nodes can reach the configured MetaService address and ports. Reuse an existing healthy service. This step starts only MetaService, without per-node standalone Memcache processes.
 
-#### 5.3.4 Start the Standalone MemCache Processes {: #534-start-the-standalone-memcache-processes}
+#### 5.3.4 Start the Standalone Memcache Processes {: #534-start-the-standalone-memcache-processes}
 
 === "A3 series"
 
@@ -1887,13 +1887,13 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
 
 === "950DT Products"
 
-    The 950DT Products pooled Prefill template uses `MultiConnector` with `MooncakeConnectorV2` and `AscendStoreConnector`, setting `use_layerwise=true` for MemCache. Decode uses `MultiConnector` with only `MooncakeConnectorV2`: external-cache lookup and layerwise transfer run on Prefill, while Decode receives KV directly from Prefill. The Prefill template inherits `MMC_LOCAL_CONFIG_PATH` from the launch environment, preserving the node configuration path set in [Section 5.3.2](#532-prepare-the-memcache-configuration-files).
+    The 950DT Products pooled Prefill template uses `MultiConnector` with `MooncakeConnectorV2` and `AscendStoreConnector`, setting `use_layerwise=true` for Memcache. Decode uses `MultiConnector` with only `MooncakeConnectorV2`: external-cache lookup and layerwise transfer run on Prefill, while Decode receives KV directly from Prefill. The Prefill template inherits `MMC_LOCAL_CONFIG_PATH` from the launch environment, preserving the node configuration path set in [Section 5.3.2](#532-prepare-the-memcache-configuration-files).
 
     See [Section 5.3.7](#537-verify-the-pool-and-model-service) for configuration and cache verification after startup.
 
     !!! note "Lookup Identifier Assignments"
 
-        The 950DT Products pooled launch commands use DP1 / PP4 / PCP8 / DCP8 / TP1 on Prefill and DP4 / TP8 / DCP8 on Decode, with matching connector topology and maximum length `1048576` on both roles. All four PP4 Prefill nodes use `LOOKUP_RPC_PORT=0` for their local pool IPC endpoints. Decode has no pool lookup identifier because its connector list contains only Mooncake. Lookup identifiers are not PP ranks or MemCache registration ranks.
+        The 950DT Products pooled launch commands use DP1 / PP4 / PCP8 / DCP8 / TP1 on Prefill and DP4 / TP8 / DCP8 on Decode, with matching connector topology and maximum length `1048576` on both roles. All four PP4 Prefill nodes use `LOOKUP_RPC_PORT=0` for their local pool IPC endpoints. Decode has no pool lookup identifier because its connector list contains only Mooncake. Lookup identifiers are not PP ranks or Memcache registration ranks.
 
     The 950DT Products pooled templates enable DSpark. Fill in the local directory of a draft checkpoint compatible with the target model. Use the same draft checkpoint on both roles, with draft TP `1/8` on Prefill/Decode matching each target TP, three speculative tokens, draft `enforce_eager=false`, and `kv_cache_dtype=auto`. Model, cache, quantization, and scheduling settings follow [Section 5.1.1](#511-create-the-engine-templates), including eager Prefill and MegaMoE. The pooled scripts use `HCCL_BUFFSIZE=800` and `VLLM_SSM_CONV_STATE_LAYOUT=SD` on both roles. The templates include the `kimi_k3` reasoning and tool-call parsers.
 
@@ -2234,7 +2234,7 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
 
     The launcher still passes Decode arguments `$1`–`$7`: device list, API port, DP size, DP rank, Decode master IP, DP RPC port, and TP size. Configure master addresses and ports separately for P and D, and register the actual API endpoints with the Proxy.
 
-    The supplied lookup identifier is `0` on both Prefill and Decode, separate from the Mooncake KV ports `33100` and `33500`. `lookup_rpc_port` identifies the local pool scheduler/worker IPC endpoint; it is not the MetaService address, PP node rank, or an automatically assigned MemCache registration rank. Engine processes on separate hosts can reuse the identifier. Give additional engine processes on the same host distinct identifiers and non-conflicting service ports.
+    The supplied lookup identifier is `0` on both Prefill and Decode, separate from the Mooncake KV ports `33100` and `33500`. `lookup_rpc_port` identifies the local pool scheduler/worker IPC endpoint; it is not the MetaService address, PP node rank, or an automatically assigned Memcache registration rank. Engine processes on separate hosts can reuse the identifier. Give additional engine processes on the same host distinct identifiers and non-conflicting service ports.
 
     Once P0 and all four Decode APIs are ready, start the Proxy with the command in [Section 5.1.2](#512-start-the-engines-and-proxy), registering only P0 as the prefiller and D0–D3 as decoders. Use their actual API ports. Clients use the same `kimi-k3.1-pro` name through the Proxy.
 
@@ -2260,7 +2260,7 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
 
 === "950DT Products"
 
-    Start MetaService as described in [Section 5.3.3](#533-start-metaservice). On each Prefill node, source the `runtime_env.sh` prepared in [Section 5.3.1](#531-prepare-the-mf-components) to load the MemFabric/MemCache libraries. Set the absolute path of the local configuration prepared in [Section 5.3.2](#532-prepare-the-memcache-configuration-files) in the actual launch shell:
+    Start MetaService as described in [Section 5.3.3](#533-start-metaservice). On each Prefill node, source the `runtime_env.sh` prepared in [Section 5.3.1](#531-prepare-the-mf-components) to load the MemFabric/Memcache libraries. Set the absolute path of the local configuration prepared in [Section 5.3.2](#532-prepare-the-memcache-configuration-files) in the actual launch shell:
 
     ```bash
     source '<MEMCACHE_CONFIG_DIR>/runtime_env.sh'
@@ -2286,9 +2286,9 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
         | grep -E '^memcache_(segment_capacity_bytes|total_capacity_bytes)'
     ```
 
-    For the eight-provider 1 GiB reference, expect eight DRAM segments of 1GiB and a total of 8GiB. MemCache registration ranks are dynamic; do not map a segment rank directly to a model P/D rank. MetaService metrics establish provider registration and capacity, not model-side cache hits.
+    For the eight-provider 1 GiB reference, expect eight DRAM segments of 1GiB and a total of 8GiB. Memcache registration ranks are dynamic; do not map a segment rank directly to a model P/D rank. MetaService metrics establish provider registration and capacity, not model-side cache hits.
 
-    After the engines and Proxy are ready, send the text and multimodal requests in [Section 6](#6-functional-verification) using `kimi-k3.1-pro`. Inspect the active engine configuration for `MultiConnector`, `backend=memcache`, and the client `MMC_LOCAL_CONFIG_PATH`. Confirm `use_layerwise=true` on Prefill and `use_layerwise=false` on Decode. Repeat a request with the same sufficiently long prefix and correlate the engine's external-cache lookup/load/save logs or metrics with the request and the returned output. Local prefix caching is also enabled; a faster repeated request alone does not prove a MemCache hit.
+    After the engines and Proxy are ready, send the text and multimodal requests in [Section 6](#6-functional-verification) using `kimi-k3.1-pro`. Inspect the active engine configuration for `MultiConnector`, `backend=memcache`, and the client `MMC_LOCAL_CONFIG_PATH`. Confirm `use_layerwise=true` on Prefill and `use_layerwise=false` on Decode. Repeat a request with the same sufficiently long prefix and correlate the engine's external-cache lookup/load/save logs or metrics with the request and the returned output. Local prefix caching is also enabled; a faster repeated request alone does not prove a Memcache hit.
 
     Validate model-side pool reuse, output correctness, and accuracy before recording the deployment as accepted. Measure performance separately with the same runtime, topology, and cache state. Starting the provider or passing `bash -n` does not establish those results.
 
