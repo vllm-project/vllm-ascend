@@ -4,7 +4,7 @@ entries:
     text: >-
       With `--pipeline-parallel-size` greater than 1, Ascend now reports
       missing or unexpected intermediate tensors, mismatched dtypes or shapes,
-      and too few token rows before copying. This prevents silent casts,
+      and incorrect token counts before copying. This prevents silent casts,
       broadcasting and reuse of stale tokens. Tensor-parallel ranks also
       exchange tensors in a consistent order so that different key insertion
       orders cannot mix activations.
