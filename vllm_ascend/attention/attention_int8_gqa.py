@@ -31,6 +31,7 @@ import torch_npu
 from vllm.logger import logger
 from vllm.v1.attention.backend import AttentionType  # type: ignore[import-not-found]
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.attention_v1 import (
     AscendAttentionBackendImpl,
     AscendMetadata,
@@ -185,11 +186,13 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self._validate_supported_config()
+        self._plan_op = None
+        if get_ascend_config().qfa_fuse_metadata_v6:
+            self._init_plan_op()
         logger.info_once(
             "A3 QFA INT8 KV cache attention enabled (--kv-cache-dtype "
             "int8 with the QK_INT8_DYNAMIC_V_INT8 quant_type); one QFA "
-            "call per step for decode and prefill alike. KV written via "
-            "the triton scatter kernels over the packet views."
+            "call per step for decode and prefill alike."
         )
         # Capture-safe constant: created lazily on first use (the eager
         # warmup run always precedes graph capture) and then reused at a
@@ -197,6 +200,22 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
         # host->device copy (aclrtMemcpy is rejected in GLOBAL capture).
         self._p_scale = None
         self._ones_v_scale = None
+
+    def _init_plan_op(self):
+        from vllm_ascend.utils import enable_custom_op
+
+        if (self.num_kv_heads, self.head_size) != (1, 256) or self.num_heads <= 0:
+            return
+        if not enable_custom_op() or not hasattr(torch.ops._C_ascend, "qfa_quant_cache_plan_v6"):
+            raise RuntimeError("qfa_fuse_metadata_v6 requires the A3 QFA extension. Rebuild vllm-ascend or disable it.")
+        import flashinfer
+
+        if getattr(flashinfer, "__version__", None) != "0.1.0.dev0":
+            raise RuntimeError("qfa_fuse_metadata_v6 requires FlashInfer Ascend 0.1.0.dev0 with paged V6")
+        self._plan_cores = getattr(torch.npu.get_device_properties(torch.npu.current_device()), "cube_core_num", 0)
+        if not self._plan_cores or not 0 < self._plan_cores <= 48:
+            raise RuntimeError("qfa_fuse_metadata_v6 requires the AIC count in [1, 48]")
+        self._plan_op = torch.ops._C_ascend.qfa_quant_cache_plan_v6
 
     def _validate_supported_config(self) -> None:
         """Reject unsupported combinations up front (review findings).
@@ -397,6 +416,55 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
         notify_kv_cache_written()
         return query, key, value, output
 
+    def _write_with_plan(self, metadata, args):
+        """First cache producer only. Later layers reuse this step's V6 packet."""
+        cache = self._step_cache(metadata)
+        if "paged_metadata" in cache:
+            return None
+        starts, lengths = metadata.query_start_loc_gpu, metadata.seq_lens_gpu
+        if starts is None or lengths is None or starts.ndim != 1 or lengths.ndim != 1:
+            return None
+        batch = starts.numel() - 1
+        max_q = metadata.max_query_len or metadata.num_actual_tokens
+        max_kv = int(self.vllm_config.model_config.max_model_len)
+        if (
+            not 1 <= batch <= 256
+            or lengths.numel() < batch
+            or not 0 < max_kv <= 1048576
+            or (max_q != 1 and max_q < 32)
+            or any(
+                t.dtype != torch.int32 or t.device != args[0].device or not t.is_contiguous() for t in (starts, lengths)
+            )
+        ):
+            return None
+        q8, scales, packet = self._plan_op(*args, starts, lengths[:batch], max_q, max_kv, self._plan_cores)
+        cache["lengths"] = (packet[8192 : 8193 + batch], packet[8456 : 8456 + batch])
+        cache["paged_metadata"] = packet[:8192].view(2, 4096)
+        return q8, scales
+
+    def _try_fused_write(self, query, key, value, v_scale, kv_cache, metadata):
+        n = metadata.num_actual_tokens
+        k_nz = kv_cache[0]
+        slots = metadata.slot_mapping[:n]
+        if (
+            k_nz.shape[3] != 128
+            or k_nz.stride(0) % QFA_INT8_NZ_DIM_FRAG
+            or k_nz.storage_offset() % QFA_INT8_NZ_DIM_FRAG
+            or slots.dtype not in (torch.int32, torch.int64)
+            or not slots.is_contiguous()
+            or n > 0xFFFFFFFF // (self.num_heads * 256)
+            or any(t.dtype != torch.bfloat16 or not t.is_contiguous() for t in (query, key, value))
+        ):
+            return None
+        args = (query[:n], key[:n], value[:n], v_scale, slots, *kv_cache)
+        cache = self._step_cache(metadata)
+        if cache.get("fused_v6"):
+            return torch.ops._C_ascend.qfa_quant_cache_slots(*args)
+        result = self._write_with_plan(metadata, args)
+        if result is not None:
+            cache["fused_v6"] = True
+        return result
+
     def _layer_v_scale(self, layer) -> torch.Tensor:
         """Static per-head V scale for the given attention layer.
 
@@ -461,14 +529,22 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
 
         # KV-sharing consumer layers reuse another layer's cache; writing
         # their (dummy) K/V would corrupt the shared slots.
+        prepared = None
         if key is not None and value is not None and self.kv_sharing_target_layer_name is None:
-            self.reshape_and_cache(query, key, value, kv_cache, attn_metadata, output, v_scale=v_scale)
+            if getattr(self, "_plan_op", None) is not None:
+                prepared = self._try_fused_write(query, key, value, v_scale, kv_cache, attn_metadata)
+            if prepared is None:
+                self.reshape_and_cache(query, key, value, kv_cache, attn_metadata, output, v_scale=v_scale)
+            else:
+                notify_kv_cache_written()
 
-        # Attention on the quantized cache.
         import flashinfer
 
-        q_int8, q_descale = torch_npu.npu_dynamic_quant(query[:num_tokens], dst_type=torch.int8)
-        q_descale_nt = q_descale.t().contiguous()  # NT: (Q_N, Q_T)
+        if prepared is None:
+            q_int8, q_descale = torch_npu.npu_dynamic_quant(query[:num_tokens], dst_type=torch.int8)
+            q_descale_nt = q_descale.t().contiguous()
+        else:
+            q_int8, q_descale_nt = prepared
 
         p_scale = self._capture_safe_constants(query.device)
 
