@@ -212,7 +212,7 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
             if hasattr(layer, "linear_attn"):
                 layer.linear_attn.use_contiguous_conv_indices = True
                 layer.linear_attn.use_packed_gdn = True
-        self._block_input_enabled = _uses_block_input_enabled(vllm_config)
+        self._block_input_enabled = _uses_qwen4_block_input(vllm_config)
         native_source = self._native_aux_hidden_state_source()
         self._native_aux_enabled = native_source in ("hc_mix", "hc_mean") and (
             not self._block_input_enabled or native_source == "hc_mix"
