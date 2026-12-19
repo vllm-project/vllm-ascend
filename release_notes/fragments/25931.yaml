@@ -20,3 +20,7 @@ entries:
     text: In a prefill/decode disaggregated deployment of GLM-5.3-Flash with HiSparse Decode, every request failed on import with a "Mooncake Mamba cache metadata" count mismatch when the Prefill engine was a plain engine that publishes one tensor per recurrent state. The Decode engine now maps each of those tensors to its state inside the local page.
     model: glm-5.3-flash
     hardware: [A3]
+  - category: performance
+    text: HiSparse Decode now copies the pages of an imported request on the Host writer through the mapped Host memory instead of issuing one DMA descriptor per page and layer, which shortens the stall before a long-context request starts to decode. On Atlas A3, the arrival stall of a 1M-token import went from 80 ms to 1.46 s down to 26 to 40 ms. Set VLLM_ASCEND_HISPARSE_MAPPED_RESTORE_ON_HOST_WRITER=0 to keep the descriptor path.
+    model: glm-5.3-flash
+    hardware: [A3]

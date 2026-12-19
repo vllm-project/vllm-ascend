@@ -90,6 +90,13 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
+    # HiSparse Decode: copy the pages of an imported request on the Host writer
+    # through the mapped Host memory instead of issuing one DMA descriptor per
+    # page and layer. "1" uses the mapped copy (default), "0" keeps the
+    # descriptor path. Followers always use the mapped copy. Not sensitive.
+    "VLLM_ASCEND_HISPARSE_MAPPED_RESTORE_ON_HOST_WRITER": lambda: _bool_env(
+        "VLLM_ASCEND_HISPARSE_MAPPED_RESTORE_ON_HOST_WRITER", True
+    ),
 }
 
 # end-env-vars-definition
