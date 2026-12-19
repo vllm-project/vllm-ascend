@@ -15,6 +15,7 @@
 """Ascend wrappers for the upstream Qwen4Exp model implementation."""
 
 from collections.abc import Callable, Iterable
+from contextvars import ContextVar
 from itertools import islice
 from typing import TYPE_CHECKING
 
@@ -23,8 +24,10 @@ from typing_extensions import Self
 from vllm.config import VllmConfig
 from vllm.distributed import get_pcp_group, get_pp_group, get_tp_group
 from vllm.forward_context import get_forward_context
+from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from vllm.model_executor.models.interfaces import EagleModelMixin, SupportsEagle3
 from vllm.model_executor.models.qwen3_vl import Qwen3VLDummyInputsBuilder
+from vllm.model_executor.models.utils import maybe_prefix
 from vllm.models.qwen4_exp.amd import hyperconnection as upstream_hc
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.sequence import IntermediateTensors
@@ -145,6 +148,26 @@ def filter_skipped_qsa_scales(
     return ((name, weight) for name, weight in weights if name not in skipped)
 
 
+# Keep the factory stable across concurrent and nested backbone construction.
+# The pending prefix belongs only to the current Qwen4Exp first-stage input.
+_pending_input: ContextVar[tuple["AscendQwen4ExpModel", str] | None] = ContextVar("qwen4_exp_input", default=None)
+
+
+def _build_qwen4_exp_embedding(*args, **kwargs) -> VocabParallelEmbedding:
+    pending = _pending_input.get()
+    if pending is not None:
+        owner, prefix = pending
+        # Both upstream versions build embed_tokens with these two positional
+        # arguments. Leave explicit prefixes and other tables alone.
+        if not kwargs and not hasattr(owner, "embed_tokens") and args == (owner.vocab_size, owner.config.hidden_size):
+            _pending_input.set(None)
+            kwargs["prefix"] = maybe_prefix(prefix, "embed_tokens")
+    return VocabParallelEmbedding(*args, **kwargs)
+
+
+upstream_model.VocabParallelEmbedding = _build_qwen4_exp_embedding
+
+
 class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
     """Qwen4Exp backbone with Ascend graph and DFlash2 auxiliary outputs."""
 
@@ -170,7 +193,11 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
         # PCP has separate cache and graph paths. Keep its scratch buffers private.
         self._share_qsa_topk_buffers = not use_pcp and not parallel.use_ubatching
         with share_target_topk_buffers(self._share_qsa_topk_buffers):
-            super().__init__(vllm_config=vllm_config, prefix=prefix)
+            token = _pending_input.set((self, prefix) if use_pcp else None)
+            try:
+                super().__init__(vllm_config=vllm_config, prefix=prefix)
+            finally:
+                _pending_input.reset(token)
         self._head_parallel_group = head_parallel_group
         model_layers = self.layers[self.start_layer : self.end_layer]
         # The host metadata builder can prepare the first block-table column

@@ -960,3 +960,66 @@ def test_tied_embedding_uses_lmhead_exchange(monkeypatch):
         processor = AscendLogitsProcessor(vocab_size=8)
         logits = processor._get_logits(torch.ones(1, 2), layer)
     assert logits.shape == (1, 8)
+
+
+@pytest.mark.parametrize(
+    "prefix,tp,enabled",
+    [("", 1, True), ("model", 1, True), ("model", 2, True), ("model", 1, False)],
+)
+def test_issue26735_qwen4exp_input_shards(monkeypatch, prefix, tp, enabled):
+    from vllm_ascend.models.qwen4_exp import model
+    from vllm_ascend.ops import head_parallel, vocab_parallel_embedding
+
+    monkeypatch.setattr(model, "get_ascend_device_type", lambda: None)
+    upstream = model.upstream_model
+    vocab = 128 * tp
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=tp,
+            prefill_context_parallel_size=2,
+            eplb_config=SimpleNamespace(num_redundant_experts=0),
+        ),
+        model_config=SimpleNamespace(
+            hf_text_config=SimpleNamespace(
+                vocab_size=vocab,
+                hidden_size=16,
+                layer_types=[],
+                linear_num_key_heads=16,
+                linear_num_value_heads=24,
+            )
+        ),
+    )
+    monkeypatch.setattr(head_parallel, "get_head_parallel_size", lambda _: tp * 2)
+    monkeypatch.setattr(upstream, "is_hc_sequence_parallel_enabled", lambda _: False)
+    monkeypatch.setattr(upstream, "get_pp_group", lambda: SimpleNamespace(is_first_rank=True))
+    reference = torch.arange(vocab * 16, dtype=torch.float32).reshape(vocab, 16)
+    shards = []
+
+    class EmbeddingBuilt(Exception):
+        pass
+
+    factory = upstream.VocabParallelEmbedding
+
+    def build_embedding(*args, **kwargs):
+        assert upstream.VocabParallelEmbedding is factory
+        assert kwargs["prefix"] == (f"{prefix}.embed_tokens" if prefix else "embed_tokens")
+        layer = AscendVocabParallelEmbedding(*args, **kwargs)
+        layer.weight_loader(layer.weight, reference)
+        shards.append(layer)
+        # Stop before decoder construction and exercise cleanup on failure.
+        raise EmbeddingBuilt
+
+    monkeypatch.setattr(model, "VocabParallelEmbedding", build_embedding)
+    for rank in range(tp * 2):
+        _exchange_embedding(
+            monkeypatch, VocabParallelMode.PCP_X_TP, tp_rank=rank // 2, tp_size=tp, exchange_rank=rank % 2
+        )
+        monkeypatch.setattr(vocab_parallel_embedding, "enable_pcp_embedding_lmhead_weight_sharding", lambda: enabled)
+        with pytest.raises(EmbeddingBuilt):
+            model.AscendQwen4ExpModel(vllm_config=config, prefix=prefix)
+        assert upstream.VocabParallelEmbedding is factory
+        assert model._pending_input.get() is None
+        layer = shards[-1]
+        assert layer.parallel_mode is (VocabParallelMode.PCP_X_TP if enabled else VocabParallelMode.STANDARD)
+        expected = reference.chunk(tp * 2)[rank] if enabled else reference
+        torch.testing.assert_close(layer.weight, expected.to(layer.weight))
