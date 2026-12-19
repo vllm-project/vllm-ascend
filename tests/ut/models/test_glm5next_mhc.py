@@ -67,3 +67,80 @@ def test_mhc_native_ops_preserve_deferred_mixing_and_input_norm(monkeypatch, pos
     for value, expected in zip(actual, (mixed, next_post, next_comb, next_y)):
         torch.testing.assert_close(value, expected)
     torch.testing.assert_close(residual, original)
+
+
+@pytest.mark.parametrize(
+    "tokens,width,dtype,linear,ready,eligible",
+    [
+        (0, 4096, torch.bfloat16, None, True, False),
+        (1, 4096, torch.bfloat16, None, True, True),
+        (12, 4096, torch.bfloat16, None, True, True),
+        (13, 4096, torch.bfloat16, None, True, True),
+        (192, 4096, torch.bfloat16, None, True, True),
+        (193, 4096, torch.bfloat16, None, True, False),
+        (8, 4096, torch.float16, None, True, False),
+        (8, 2048, torch.bfloat16, None, True, False),
+        (8, 4096, torch.bfloat16, object(), True, False),
+        (8, 4096, torch.bfloat16, None, False, False),
+    ],
+)
+def test_mhc_dispatch_keeps_native_fallback(monkeypatch, tokens, width, dtype, linear, ready, eligible):
+    layer = Glm5NextDecoderLayer.__new__(Glm5NextDecoderLayer)
+    nn.Module.__init__(layer)
+    layer.n = 4
+    layer.mhc_sinkhorn_iterations = 20
+    layer.rms_norm_eps = 1e-5
+    layer.hc_eps = 1e-6
+    layer.mhc_post_mult_value = 2.0
+    layer._mhc_bf16_ready = ready
+    x = torch.empty(tokens, width, dtype=dtype)
+    residual = torch.empty(tokens, 4, width, dtype=dtype)
+    post = torch.empty(tokens, 4, 1)
+    comb = torch.empty(tokens, 4, 4)
+    native = torch.empty_like(x)
+    monkeypatch.setattr(layer, "hc_post", lambda *_: residual)
+    monkeypatch.setattr(layer, "hc_pre", lambda *args, **kwargs: (post, comb, native))
+    monkeypatch.setattr(torch.ops.vllm, "glm5next_mhc_post_pre_rmsnorm", lambda *_: (residual, post, comb, x))
+
+    def dispatch():
+        return layer.hc_post_pre(
+            x,
+            residual,
+            post,
+            comb,
+            torch.empty(24, 4 * width),
+            torch.empty(3),
+            torch.empty(24),
+            norm_weight=torch.empty(width, dtype=dtype),
+            norm_eps=layer.rms_norm_eps,
+            norm_linear=linear,
+            hc_fn_bf16=torch.empty(24, 4 * width, dtype=dtype),
+            hc_fn_kn32=torch.empty(4 * width, 32, dtype=dtype),
+        )
+
+    result = dispatch()
+    assert result[-1] is (x if eligible else native)
+    if tokens == 193:
+        # One compiled graph must keep the runtime choice for later decode.
+        monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+        compiled = dispatch()
+        assert compiled[-1] is x
+
+
+def test_mhc_reload_preserves_graph_addresses_and_zero_padding():
+    layer = Glm5NextDecoderLayer.__new__(Glm5NextDecoderLayer)
+    nn.Module.__init__(layer)
+    layer.mhc = layer._use_split_k = True
+    layer.is_mtp_layer = layer._mhc_bf16_ready = False
+    layer.hc_attn_fn = nn.Parameter(torch.ones(24, 32))
+    layer.hc_ffn_fn = nn.Parameter(torch.zeros(24, 32))
+    layer.refresh_mhc_bf16_weights()
+    packed, transposed = layer._hc_attn_fn_bf16, layer._hc_attn_fn_kn32
+    with torch.no_grad():
+        layer.hc_attn_fn.fill_(0.25)
+    layer.refresh_mhc_bf16_weights()
+    assert packed is layer._hc_attn_fn_bf16 and transposed is layer._hc_attn_fn_kn32
+    torch.testing.assert_close(packed, layer.hc_attn_fn.bfloat16())
+    torch.testing.assert_close(transposed[:, :24], packed.t())
+    assert not transposed[:, 24:].any()
+    assert not layer._hc_ffn_fn_bf16.any()
