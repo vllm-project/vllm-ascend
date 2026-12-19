@@ -110,3 +110,71 @@ def run_chunk_kda(
         state_v_first=True,
     )
     return output, final_state
+
+
+def run_flashinfer_kda(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    raw_gate: torch.Tensor,
+    raw_beta: torch.Tensor,
+    initial_state: torch.Tensor,
+    cu_seqlens: torch.Tensor | None,
+    a_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    *,
+    lower_bound: float | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Run the FlashInfer AscendC KDA prefill operator.
+
+    The caller passes raw (un-sigmoided) beta and, when more than one
+    sequence is present, a device int64 ``cu_seqlens`` tensor. The operator
+    applies the gate, beta sigmoid and Q/K L2 normalization in the kernel.
+    """
+    from flashinfer.glm import flash_kda
+
+    if q.ndim != 4 or q.shape[0] != 1 or q.shape[-1] != 128:
+        raise ValueError(f"FlashInfer KDA requires q/k/v shaped [1, T, H, 128]; got {tuple(q.shape)}.")
+    if q.shape[2] not in (4, 8):
+        raise ValueError(f"FlashInfer KDA supports H=4 or H=8; got H={q.shape[2]}.")
+    if q.shape[1] > 131072:
+        raise ValueError(f"FlashInfer KDA supports at most 131072 tokens; got {q.shape[1]}.")
+    if cu_seqlens is not None and (
+        not isinstance(cu_seqlens, torch.Tensor)
+        or cu_seqlens.dtype != torch.int64
+        or cu_seqlens.device != q.device
+    ):
+        raise TypeError("FlashInfer KDA cu_seqlens must be an int64 tensor on the input device.")
+
+    import torch_npu
+
+    def _as_nd(tensor: torch.Tensor) -> torch.Tensor:
+        # FlashInfer requires ACL_FORMAT_ND for every input. Four-dimensional
+        # NPU tensors default to NCHW (for example a state gathered from a
+        # plain torch buffer), and A_log is a 4-D NCHW parameter whose
+        # reshape(-1) view reports NCHW even though it is rank one. Make the
+        # format explicit after contiguity for every fixed tensor.
+        return torch_npu.npu_format_cast(tensor.contiguous(), 2)
+
+    output, final_state = flash_kda(
+        _as_nd(q),
+        _as_nd(k),
+        _as_nd(v),
+        _as_nd(raw_gate.float()),
+        _as_nd(raw_beta.float()),
+        _as_nd(a_log.reshape(-1)),
+        _as_nd(dt_bias),
+        initial_state=_as_nd(initial_state),
+        cu_seqlens=cu_seqlens,
+        scale=q.shape[-1] ** -0.5,
+        lower_bound=lower_bound if lower_bound is not None else -5.0,
+        epsilon=1e-6,
+        state_v_first=True,
+        output_final_state=True,
+        use_gate_in_kernel=True,
+        use_beta_sigmoid_in_kernel=True,
+        use_qk_l2norm_in_kernel=True,
+        safe_gate=lower_bound is not None,
+        allow_neg_eigval=False,
+    )
+    return output, final_state
