@@ -5,7 +5,9 @@ import atexit
 import logging
 import os
 import signal
+import weakref
 from collections.abc import Callable
+from typing import Any
 
 import torch
 from vllm import envs
@@ -27,8 +29,120 @@ STATIC_KERNEL_BLACKLIST = (
     "PoolKeyIndexer",  # glm5.3-flash
 )
 
+_tracked_compiled_graphs: weakref.WeakSet[Any] = weakref.WeakSet()
+_static_kernel_compilation_frozen: bool = False
+
+
+def _disarm_config_dict(cfg: Any) -> bool:
+    if isinstance(cfg, dict) and cfg.get("static_kernel_compile"):
+        cfg["static_kernel_compile"] = False
+        return True
+    return False
+
+
+def _disarm_compiler_config(cfg: Any) -> bool:
+    if cfg is None or isinstance(cfg, dict):
+        return _disarm_config_dict(cfg)
+    disarmed = False
+    if hasattr(cfg, "static_kernel_compile"):
+        try:
+            if bool(cfg.static_kernel_compile):
+                cfg.static_kernel_compile = False
+                disarmed = True
+        except Exception:
+            logger.debug("Failed to disarm static_kernel_compile on %r.", cfg, exc_info=True)
+    aclgraph_cfg = getattr(getattr(cfg, "experimental_config", None), "aclgraph", None)
+    if aclgraph_cfg is not None and getattr(aclgraph_cfg, "_aclnn_static_shape_kernel", False):
+        try:
+            aclgraph_cfg._aclnn_static_shape_kernel = False
+            disarmed = True
+        except Exception:
+            logger.debug("Failed to disarm _aclnn_static_shape_kernel on %r.", aclgraph_cfg, exc_info=True)
+    return disarmed
+
+
+def _disarm_callable_globals(fn: Any) -> bool:
+    fn_globals = getattr(fn, "__globals__", None)
+    if not isinstance(fn_globals, dict):
+        return False
+    disarmed = _disarm_config_dict(fn_globals.get("compile_configs"))
+    acl_graph = fn_globals.get("acl_graph")
+    if acl_graph is not None:
+        disarmed = _disarm_config_dict(getattr(acl_graph, "_config", None)) or disarmed
+        disarmed = _disarm_config_dict(getattr(acl_graph, "config", None)) or disarmed
+    return disarmed
+
+
+def _disarm_static_kernel_graph(graph: Any) -> bool:
+    disarmed = _disarm_callable_globals(graph)
+    disarmed = _disarm_compiler_config(getattr(graph, "_config", None)) or disarmed
+    disarmed = _disarm_compiler_config(getattr(graph, "config", None)) or disarmed
+
+    for attr in ("run_kernel", "runner", "execution_kernel"):
+        child = getattr(graph, attr, None)
+        if child is None or child is graph:
+            continue
+        disarmed = _disarm_callable_globals(child) or disarmed
+        disarmed = _disarm_compiler_config(getattr(child, "_config", None)) or disarmed
+        disarmed = _disarm_compiler_config(getattr(child, "config", None)) or disarmed
+        exec_kernel = getattr(child, "execution_kernel", None)
+        if exec_kernel is not None and exec_kernel is not child:
+            disarmed = _disarm_callable_globals(exec_kernel) or disarmed
+        for mgr_attr in ("_aclgraph_manager", "graph"):
+            mgr = getattr(child, mgr_attr, None)
+            if mgr is not None and mgr is not child:
+                disarmed = _disarm_config_dict(getattr(mgr, "_config", None)) or disarmed
+                disarmed = _disarm_config_dict(getattr(mgr, "config", None)) or disarmed
+    return disarmed
+
+
+def is_static_kernel_compilation_frozen() -> bool:
+    return _static_kernel_compilation_frozen
+
+
+def register_static_kernel_compiled_graph(graph: Any) -> None:
+    """Track a compiled npugraph_ex graph so static kernel compilation can be
+    disarmed once startup graph capture completes."""
+    if graph is None:
+        return
+    if _static_kernel_compilation_frozen:
+        _disarm_static_kernel_graph(graph)
+        return
+    try:
+        _tracked_compiled_graphs.add(graph)
+    except TypeError:
+        logger.debug("Compiled graph %r is not weak-referenceable; skipping freeze tracking.", type(graph))
+
+
+def freeze_static_kernel_compilation() -> int:
+    """Disable eager-path static kernel compilation after graph capture completes.
+
+    Under ``enable_npugraph_ex=True`` with ``enable_static_kernel=True``,
+    ``AclGraph.__call__`` keeps invoking ``run_eagerly_compile()`` on every
+    uncaptured eager/mixed-batch step whose token count falls in ``sym_range``
+    (for example draft-decode sizes shared with target/speculator prefill
+    graphs). Freezing compilation after ``capture_model()`` preserves all
+    already-installed static/super kernels while preventing 30s+ synchronous
+    ``op_compiler`` stalls during live serving.
+    """
+    global _static_kernel_compilation_frozen
+    _static_kernel_compilation_frozen = True
+    disarmed = 0
+    for graph in list(_tracked_compiled_graphs):
+        if _disarm_static_kernel_graph(graph):
+            disarmed += 1
+    logger.info("Frozen npugraph_ex static kernel compilation after graph capture (%d graph(s) disarmed).", disarmed)
+    return disarmed
+
+
+def reset_static_kernel_compilation_state() -> None:
+    global _static_kernel_compilation_frozen
+    _static_kernel_compilation_frozen = False
+    _tracked_compiled_graphs.clear()
+
 
 def initialize_static_kernel_runtime(vllm_config: VllmConfig, *, capture: bool = False) -> None:
+    reset_static_kernel_compilation_state()
     if capture:
         parallel = vllm_config.parallel_config
         if parallel.pipeline_parallel_size > 1:
@@ -92,6 +206,7 @@ def prepare_static_kernels(forward_fn: Callable[[CUDAGraphMode], None], config: 
 
 def release_static_kernels() -> None:
     """Release installed kernels after all participating workers have released their graphs."""
+    reset_static_kernel_compilation_state()
     from npugraph_ex._acl_concrete_graph.static_kernel import uninstall_static_kernel
 
     uninstall_static_kernel()

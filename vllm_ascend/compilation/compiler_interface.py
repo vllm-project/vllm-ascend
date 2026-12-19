@@ -36,7 +36,11 @@ from vllm.logger import logger
 from vllm.utils.math_utils import round_up
 
 from vllm_ascend.ascend_config import AscendCompilationConfig, get_ascend_config
-from vllm_ascend.compilation.static_kernel import initialize_static_kernel_runtime
+from vllm_ascend.compilation.static_kernel import (
+    initialize_static_kernel_runtime,
+    is_static_kernel_compilation_frozen,
+    register_static_kernel_compiled_graph,
+)
 from vllm_ascend.utils import COMPILATION_PASS_KEY
 
 
@@ -120,7 +124,7 @@ def _configure_backend(
             "clone_input": False,
             "clone_output": False,
         }
-        if ascend_compilation_config.enable_static_kernel:
+        if ascend_compilation_config.enable_static_kernel and not is_static_kernel_compilation_frozen():
             options["static_kernel_compile"] = True
             # Set sym_range to limit static kernel compilation to specified batch sizes.
             # PIECEWISE graphs capture and replay exactly at the cudagraph capture
@@ -151,7 +155,7 @@ def _configure_backend(
         config.debug.run_eagerly = True
         # Disable reinplace pass to avoid gelu fallback to CPU causing host-device copy error.
         config.debug.aclgraph.disable_reinplace_inplaceable_ops_pass = True
-        if ascend_compilation_config.enable_static_kernel:
+        if ascend_compilation_config.enable_static_kernel and not is_static_kernel_compilation_frozen():
             config.experimental_config.aclgraph._aclnn_static_shape_kernel = True
             config.experimental_config.aclgraph._aclnn_static_shape_kernel_sym_value_range = (
                 _compute_decode_cudagraph_batch_sizes(vllm_config)
@@ -191,6 +195,8 @@ def npugraph_ex_compile(
 
         def patched_get_compiled_gm(self, graph, example_inputs):
             compiled_gm = _original_get_compiled_gm(self, graph, example_inputs)
+            if ascend_compilation_config.enable_static_kernel:
+                register_static_kernel_compiled_graph(compiled_gm)
             if cache_path:
                 py_code = compiled_gm.get_code()
                 if py_code:
@@ -213,13 +219,15 @@ def npugraph_ex_compile(
             return compiled_gm
 
         nfx._NpuFxCompiler._get_compiled_gm = patched_get_compiled_gm
-        backend = nge.get_npu_backend(compiler_config=config)
-        # torch.compile requires the output of the fx graph to be a tuple
-        if not graph_returns_tuple(graph):
-            compiled_fn = make_graph_return_tuple(graph, example_inputs, backend)
-        else:
-            compiled_fn = backend(graph, example_inputs)
-        nfx._NpuFxCompiler._get_compiled_gm = _original_get_compiled_gm
+        try:
+            backend = nge.get_npu_backend(compiler_config=config)
+            # torch.compile requires the output of the fx graph to be a tuple
+            if not graph_returns_tuple(graph):
+                compiled_fn = make_graph_return_tuple(graph, example_inputs, backend)
+            else:
+                compiled_fn = backend(graph, example_inputs)
+        finally:
+            nfx._NpuFxCompiler._get_compiled_gm = _original_get_compiled_gm
         return compiled_fn, (key, cache_path)
     except ImportError:
         import torchair
@@ -366,6 +374,8 @@ class AscendCompiler(CompilerInterface):
         artifacts.py_code = py_code
         logger.info("Loaded npugraph_ex compilation cache from %s", path)
         compiled_fn = cast(Callable[..., Any], _CompiledFxGraph.load_artifacts(artifacts))
+        if get_ascend_config().ascend_compilation_config.enable_static_kernel:
+            register_static_kernel_compiled_graph(compiled_fn)
 
         # The saved code was compiled from the graph after make_graph_return_tuple mutated it
         # to return a flat tuple. If the original graph didn't return a tuple, we need to

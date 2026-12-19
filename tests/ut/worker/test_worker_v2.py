@@ -96,6 +96,66 @@ def test_triton_warmup_failure_prevents_capture():
     freeze_gc_heap.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ("enable_npugraph_ex", "enable_static_kernel", "expect_freeze"),
+    [
+        (True, True, True),
+        (True, False, False),
+        (False, True, False),
+    ],
+)
+def test_compile_or_warm_up_model_freezes_static_kernel_after_capture(
+    enable_npugraph_ex: bool,
+    enable_static_kernel: bool,
+    expect_freeze: bool,
+):
+    from vllm_ascend.worker.worker import NPUWorker
+
+    events: list[str] = []
+    worker = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            compilation_config=SimpleNamespace(
+                compile_sizes=[],
+                cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+                cudagraph_capture_sizes=[3, 6],
+                get_compile_ranges=lambda: [],
+                compilation_time=0.0,
+            ),
+            kernel_config=SimpleNamespace(enable_jit_warmup=False),
+        ),
+        model_config=SimpleNamespace(enforce_eager=False, seed=0),
+        cache_config=SimpleNamespace(kv_cache_memory_bytes=1),
+        model_runner=SimpleNamespace(
+            supports_v2_triton_warmup=lambda: False,
+            _dummy_run=lambda size: events.append(f"dummy:{size}"),
+            capture_model=lambda: (events.append("capture"), 0)[1],
+        ),
+    )
+    ascend_cfg = SimpleNamespace(
+        enable_cpu_binding=False,
+        ascend_compilation_config=SimpleNamespace(
+            enable_npugraph_ex=enable_npugraph_ex,
+            enable_static_kernel=enable_static_kernel,
+        ),
+    )
+    with (
+        patch("vllm_ascend.model_executor.warmup.kernel_warmup.kernel_warmup"),
+        patch("vllm_ascend.worker.worker.get_current_hardware_profile") as profile,
+        patch("vllm_ascend.worker.worker.get_ascend_config", return_value=ascend_cfg),
+        patch("vllm_ascend.worker.worker.set_random_seed"),
+        patch("vllm_ascend.worker.worker.freeze_gc_heap", side_effect=lambda: events.append("freeze_gc")),
+        patch(
+            "vllm_ascend.worker.worker.freeze_static_kernel_compilation",
+            side_effect=lambda: events.append("freeze_sk"),
+        ),
+    ):
+        profile.return_value.supports.return_value = False
+        NPUWorker.compile_or_warm_up_model(worker)
+
+    expected = ["capture", "freeze_sk", "freeze_gc"] if expect_freeze else ["capture", "freeze_gc"]
+    assert events == expected
+
+
 class TestNPUWorkerV2(TestBase):
     def test_worker_imports_planning_helpers_from_supported_lane(self):
         from vllm.v1.core import kv_cache_planning as planning
