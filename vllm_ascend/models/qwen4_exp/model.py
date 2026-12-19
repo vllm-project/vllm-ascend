@@ -16,7 +16,7 @@
 
 from collections.abc import Callable, Iterable
 from itertools import islice
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar
 
 import torch
 from typing_extensions import Self
@@ -24,6 +24,7 @@ from vllm.config import VllmConfig
 from vllm.distributed import get_pcp_group, get_pp_group, get_tp_group
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.models.interfaces import EagleModelMixin, SupportsEagle3
+from vllm.model_executor.models.qwen3_5 import Qwen3_5ForCausalLMBase
 from vllm.model_executor.models.qwen3_vl import Qwen3VLDummyInputsBuilder
 from vllm.models.qwen4_exp.amd import hyperconnection as upstream_hc
 from vllm.multimodal import MULTIMODAL_REGISTRY
@@ -394,6 +395,8 @@ class AscendQwen4ExpForCausalLM(ExternalPLEWeightsMixin, upstream_model.Qwen4Exp
     """Qwen3.8-Flash-Next text model using Ascend platform operators."""
 
     pp_intermediate_tensors_are_full_tokens = True
+    is_3d_moe_weight: ClassVar[bool] = True
+    embedding_modules = Qwen3_5ForCausalLMBase.embedding_modules
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         shared_ple_config(vllm_config)
@@ -459,6 +462,8 @@ class AscendQwen4ExpForConditionalGeneration(
     """Qwen3.8-Flash-Next multimodal model using Ascend operators."""
 
     pp_intermediate_tensors_are_full_tokens = True
+    is_3d_moe_weight: ClassVar[bool] = True
+    embedding_modules = Qwen3_5ForCausalLMBase.embedding_modules
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "model") -> None:
         shared_ple_config(vllm_config)
