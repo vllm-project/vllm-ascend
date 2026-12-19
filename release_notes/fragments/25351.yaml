@@ -1,0 +1,4 @@
+pr: 25351
+entries:
+  - category: performance
+    text: Reduced background decode latency during concurrent Mooncake KV pulls by reusing attention block groupings. On Ascend A3 with Qwen3-8B and four prefill instances feeding one decode instance at 40 requests/s, the earlier 0.30.0rc2 evaluation reduced mean cold-pull background ITL from about 25 ms to 19 ms.
