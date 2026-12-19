@@ -82,3 +82,37 @@ Affinity does not move a conversation away from a busy prefill endpoint, so it
 can trade load balance for cache reuse. It does not reserve cache space or
 guarantee hits after eviction, service restart or prompt-prefix changes. Decode
 requests still use the existing KV-transfer flow and load-based scheduler.
+
+## Prometheus metrics
+
+`load_balance_proxy_server_example.py` exposes Prometheus text format on
+`GET /metrics`. The series describe the proxy itself, which no backend can
+report: per-instance scheduling load, in-flight requests, recompute fallbacks,
+and the split between the prefiller leg and the KV-transfer leg of a request.
+
+```bash
+curl -s http://localhost:9000/metrics | grep '^pd_proxy_'
+```
+
+The values live in the shared scheduler, so `--workers N` reports one
+consistent set of series and no `PROMETHEUS_MULTIPROC_DIR` setup is needed.
+
+`pd_proxy_requests_total` counts every request the proxy admits exactly once,
+including one that fails before its decode stream starts, so
+`sum by (result) (rate(pd_proxy_requests_total[5m]))` is the real request rate
+and `result="error"` gives the failure ratio. Failures also report the pipeline
+stage they stopped in via `pd_proxy_requests_failed_total{stage}`: `prefill`,
+`decode_pick`, `decode_status`, `decode_connect`, `decode_stream`,
+`decode_incomplete`, and `proxy_error` for an unexpected proxy-side error. A
+client disconnect is reported as `result="cancelled"` and is not a stage
+failure.
+
+`pd_proxy_request_seconds` measures every admitted request, failures included,
+so use `pd_proxy_requests_total` for the outcome split; the histogram is left
+unlabeled on purpose to keep its series count low.
+
+Backends keep their own endpoint: scrape every `vllm serve` `/metrics` for
+`vllm:*` metrics, and on Ascend scrape `npu-exporter` (port `8082`) on each node
+for NPU, RoCE and optical-module metrics. Label the proxy and backend targets
+with their role (`prefill`/`decode`) because both pools serve the same
+`model_name`.

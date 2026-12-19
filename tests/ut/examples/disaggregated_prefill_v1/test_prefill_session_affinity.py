@@ -158,7 +158,7 @@ def test_session_header_precedence_only_when_enabled(monkeypatch, enabled):
     async def receive():
         return {"type": "http.request", "body": json.dumps({**chat(), "user": "body-session"}).encode()}
 
-    async def capture_assignment(api, req_data, request_length, *, is_initial_request):
+    async def capture_assignment(api, req_data, request_length, *, is_initial_request, **kwargs):
         received.append(req_data)
         raise RuntimeError("stop after inspecting routing input")
 
