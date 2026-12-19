@@ -1,0 +1,7 @@
+pr: 27204
+entries:
+  - category: performance
+    text: >-
+      GLM-5.3-Flash on Atlas A3 delivered 5.4% higher output throughput at 96 concurrent
+      requests with 768 input and 256 output tokens. The faster path uses 3.5 MiB of
+      extra memory per eligible layer.
