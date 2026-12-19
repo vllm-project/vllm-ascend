@@ -113,6 +113,7 @@ All three commands explicitly enable hybrid KV cache management with `--no-disab
     export MODEL_PATH="/models/Hy4-Flash-FP8"
     export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
     export VLLM_USE_V2_MODEL_RUNNER=1
+    export PYTHONHASHSEED=0
     export HCCL_BUFFSIZE=1024
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
@@ -120,7 +121,11 @@ All three commands explicitly enable hybrid KV cache management with `--no-disab
         --host 0.0.0.0 \
         --port 8000 \
         --served-model-name hy4-flash \
+        --tool-call-parser hy_v4 \
+        --reasoning-parser hy_v4 \
+        --enable-auto-tool-choice \
         --trust-remote-code \
+        --dtype bfloat16 \
         --tensor-parallel-size 8 \
         --data-parallel-size 1 \
         --enable-expert-parallel \
@@ -140,13 +145,15 @@ All three commands explicitly enable hybrid KV cache management with `--no-disab
         }' \
         --compilation-config '{
             "mode": 0,
-            "cudagraph_mode": "FULL_DECODE_ONLY",
-            "max_decode_cudagraph_capture_tokens": 512
+            "cudagraph_mode": "FULL_DECODE_ONLY"
         }' \
         --additional-config '{
+            "enable_mlapo": false,
+            "enable_fused_mc2": 0,
+            "enable_flashcomm1": false,
             "multistream_overlap_shared_expert": true,
             "ascend_compilation_config": {
-                "enable_npugraph_ex": true
+                "enable_npugraph_ex": false
             }
         }' \
         --enable-prefix-caching \
@@ -155,7 +162,7 @@ All three commands explicitly enable hybrid KV cache management with `--no-disab
         --seed 1024
     ```
 
-    Both TP8 and the Decode service in Section 5.2 let vLLM choose graph capture sizes within the 512-token cap. The optional `enable_npugraph_ex` optimization is enabled here for TP8 and disabled for TP1 Decode.
+    The single-node and PD Decode commands use `FULL_DECODE_ONLY` and let vLLM select the capture sizes and token limit.
 
 ### 5.2 PD Disaggregation (1P1D)
 
@@ -213,6 +220,9 @@ All three commands explicitly enable hybrid KV cache management with `--no-disab
         --api-server-count 1 \
         --device-ids "$1" \
         --served-model-name hy4-flash \
+        --tool-call-parser hy_v4 \
+        --reasoning-parser hy_v4 \
+        --enable-auto-tool-choice \
         --engram-config '{
             "cpu_offload": true,
             "dp_shared_memory": true
@@ -229,6 +239,7 @@ All three commands explicitly enable hybrid KV cache management with `--no-disab
         --enable-prefix-caching \
         --no-disable-hybrid-kv-cache-manager \
         --enforce-eager \
+        --compilation-config '{"mode":0,"cudagraph_mode":"NONE"}' \
         --seed 1024 \
         --kv-transfer-config '{
             "kv_connector": "MooncakeConnectorV2",
@@ -256,7 +267,8 @@ All three commands explicitly enable hybrid KV cache management with `--no-disab
             "enable_mlapo": false,
             "enable_fused_mc2": 0,
             "multistream_overlap_shared_expert": true,
-            "enable_flashcomm1": false
+            "enable_flashcomm1": false,
+            "ascend_compilation_config": {"enable_npugraph_ex": false}
         }'
     ```
 
@@ -300,6 +312,9 @@ All three commands explicitly enable hybrid KV cache management with `--no-disab
         --api-server-count 1 \
         --device-ids "$1" \
         --served-model-name hy4-flash \
+        --tool-call-parser hy_v4 \
+        --reasoning-parser hy_v4 \
+        --enable-auto-tool-choice \
         --engram-config '{
             "cpu_offload": true,
             "dp_shared_memory": true
@@ -316,10 +331,10 @@ All three commands explicitly enable hybrid KV cache management with `--no-disab
         --enable-prefix-caching \
         --no-disable-hybrid-kv-cache-manager \
         --seed 1024 \
+        --cudagraph-metrics \
         --compilation-config '{
             "mode": 0,
-            "cudagraph_mode": "FULL_DECODE_ONLY",
-            "max_decode_cudagraph_capture_tokens": 512
+            "cudagraph_mode": "FULL_DECODE_ONLY"
         }' \
         --speculative-config '{
             "method": "dfly",
@@ -361,7 +376,7 @@ All three commands explicitly enable hybrid KV cache management with `--no-disab
         }'
     ```
 
-    vLLM selects the Decode graph sizes within the 512-token limit set by `max_decode_cudagraph_capture_tokens`. With five DFly draft tokens, each request uses six tokens in a decode graph. Capturing 128 requests in one graph would require a limit of at least 768 tokens (128 × 6).
+    Check the resolved graph sizes in the engine startup log. With five DFly draft tokens, a full decode step can use six tokens per request. Capturing 128 requests in one graph would require at least 768 tokens.
 
     **KV transfer and tuning**
 
@@ -429,7 +444,7 @@ All three commands explicitly enable hybrid KV cache management with `--no-disab
 
 ### 6.1 Text
 
-If you need separated reasoning output or tool calling, add `--reasoning-parser hy_v4 --tool-call-parser hy_v4 --enable-auto-tool-choice` to the serving command; the examples above do not enable those parsers.
+The serving commands enable the `hy_v4` reasoning and tool call parsers and automatic tool choice.
 
 Send requests to port `8000` for either the single-node service or the PD coordinator:
 
