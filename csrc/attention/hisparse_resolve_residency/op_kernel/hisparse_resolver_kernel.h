@@ -432,10 +432,6 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
         if (compact) asc_syncthreads();
         for (int row = first; row < end; ++row) {
             if (tid == 0 && swap_counts) swap_counts[row] = 0;
-            if constexpr (kOverlap) {
-                for (int i = tid; i < topk; i += kThreads) resolved[int64_t(row) * resolved_stride + i] = -1;
-                clear_overlap_bitmap(resolved, row, topk);
-            }
             if (compact) {
                 compact_attention<kQualified>(d, scratch, row);
             } else for (int i = tid; i < topk; i += kThreads) {
@@ -517,16 +513,14 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
         }
     }
     asc_syncthreads();
-    if (hit_count + total_misses > int(d[53]) || total_misses > hot - hit_count) {
+    if (!kOverlap && (hit_count + total_misses > int(d[53]) || total_misses > hot - hit_count)) {
         if (tid == 0 && errors) errors[first * 8] = hit_count + total_misses;
         for (int row = first; row < end; ++row) {
             if (tid == 0 && swap_counts) swap_counts[row] = 0;
             if (compact && tid == 0 && counts) counts[int64_t(row) * d[52]] = 0;
-            if constexpr (kOverlap) clear_overlap_bitmap(resolved, row, topk);
             for (int i = tid; i < topk; i += kThreads) {
                 output[int64_t(row) * topk + i] = -1;
                 if (attention) attention[int64_t(row) * d[50] + i] = -1;
-                if constexpr (kOverlap) resolved[int64_t(row) * resolved_stride + i] = -1;
             }
         }
         return;

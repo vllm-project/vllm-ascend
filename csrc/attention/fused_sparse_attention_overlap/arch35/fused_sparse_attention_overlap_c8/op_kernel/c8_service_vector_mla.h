@@ -103,7 +103,7 @@ public:
         ConstInfo &constInfo);
 
 private:
-    __aicore__ inline uint32_t CopyInKvHoisted(LocalTensor<KV_T> kvInUb, int64_t startRow, int64_t token0Idx,
+    __aicore__ inline uint32_t CopyInKvHoisted(LocalTensor<int8_t> kvInUb, int64_t startRow, int64_t token0Idx,
                                                int64_t token1Idx,
                                                DataCopyExtParams& params, const DataCopyPadExtParams<int8_t>& padding);
     __aicore__ inline void ProcessVec1SoftmaxDispatchQSFA(LocalTensor<Q_T> &stage1CastTensor,
@@ -118,15 +118,11 @@ private:
         const RunInfo &runInfo,
         ConstInfo &constInfo, int64_t topkBS1Idx, int64_t s2LoopOffset);
     __aicore__ inline void CalSparseCalSize(const RunInfo &runInfo);
-    __aicore__ inline uint32_t CopyInKvSparse(LocalTensor<KV_T> kvInUb , int64_t startRow, int64_t token0Idx,
-        int64_t token1Idx);
     __aicore__ inline void DequantKv(LocalTensor<Q_T> antiKvTensorAsB16, LocalTensor<KV_T> srcTensor, int64_t dealRow,
         ConstInfo &constInfo);
     __aicore__ inline void CopyOutKvUb2L1(Buffer<BufferType::L1, SyncType::CROSS_CORE_SYNC_FORWARD> &outputL1,
         LocalTensor<Q_T> antiKvTensorAsB16, int64_t dealRow, int64_t s2StartIdx,
         const RunInfo &runInfo, ConstInfo &constInfo);
-    __aicore__ inline void CopyInSingleKv(LocalTensor<KV_T> kvInUb, int64_t startRow,
-        int64_t keyOffset, uint32_t combineBytes);
     /* VEC2_RES_T 表示bmm2ResUb当前的类型，VEC2_RES_T = Q_T那么不需要做Cast。另外，无效行场景当前默认需要做Cast */
     using VEC2_RES_T = T;
     template <typename VEC2_RES_T>
@@ -145,7 +141,8 @@ private:
     const FusedSparseAttentionOverlapC8TilingData *__restrict tilingData;
 
     GlobalTensor<OUTPUT_T> attentionOutGm;
-    GlobalTensor<KV_T> keyGm;
+    // Packed rows contain C8, BF16 and FP32 fields. Copy them as bytes for both C8 formats.
+    GlobalTensor<int8_t> keyGm;
     GlobalTensor<int32_t> SparseIndicesGm;
     GlobalTensor<int32_t> cuSeqlensQGm;
     GlobalTensor<int32_t> actualSeqLengthsKVGm;
@@ -169,40 +166,19 @@ private:
     int64_t sparseS2End;
 };
 
-template <typename KV_T> __aicore__ inline void
-QSFAVectorService<KV_T>::CopyInSingleKv(LocalTensor<KV_T> kvInUb, int64_t startRow,
-    int64_t keyOffset, uint32_t combineBytes)
-{
-    if (keyOffset < 0) {
-        return;
-    }
-    DataCopyExtParams intriParams;
-
-    intriParams.blockCount = 1;
-    intriParams.dstStride = 0;
-    intriParams.srcStride = 0;
-    DataCopyPadExtParams<KV_T> padParams;
-    // 当前仅支持COMBINE模式
-    intriParams.blockLen = combineBytes;
-    uint32_t combineDim = combineBytes / sizeof(KV_T);
-    uint32_t combineDimAlign = CeilAlign(combineBytes, BUFFER_SIZE_BYTE_32B) / sizeof(KV_T);
-    padParams.isPad = true;
-    padParams.leftPadding = 0;
-    padParams.rightPadding = combineDimAlign - combineDim;
-    padParams.paddingValue = 0;
-    // Match the aligned packed-row pitch used by the dequantizer.
-    DataCopyPad(kvInUb[startRow * dVTemplateTypeInput], keyGm[keyOffset], intriParams, padParams);
-}
-
 template <typename KV_T> __aicore__ inline uint32_t QSFAVectorService<KV_T>::CopyInKvHoisted(
-    LocalTensor<KV_T> kvInUb, int64_t startRow, int64_t token0Idx, int64_t token1Idx,
+    LocalTensor<int8_t> kvInUb, int64_t startRow, int64_t token0Idx, int64_t token1Idx,
     DataCopyExtParams& params, const DataCopyPadExtParams<int8_t>& padding)
 {
     const int64_t p0 = token0Idx * C8_PACKED_BYTES;
-    const int64_t p1 = token1Idx * C8_PACKED_BYTES;
-    if (p0 < 0 || p1 < 0) {
-        return CopyInKvSparse(kvInUb, startRow, token0Idx, token1Idx);
+    // LookupPair validates row 0. Only the last pair may lack row 1.
+    if (unlikely(token1Idx < 0)) {
+        params.blockCount = 1;
+        params.srcStride = 0;
+        DataCopyPad(kvInUb[startRow * C8_LOCAL_BYTES], keyGm[p0], params, padding);
+        return 1;
     }
+    const int64_t p1 = token1Idx * C8_PACKED_BYTES;
     int64_t stride = (p0 > p1 ? p0 - p1 : p1 - p0) - C8_PACKED_BYTES;
     if (stride >= 0 && stride < INT32_MAX) {
         params.blockCount = 2;
@@ -216,47 +192,6 @@ template <typename KV_T> __aicore__ inline uint32_t QSFAVectorService<KV_T>::Cop
         DataCopyPad(kvInUb[(startRow + 1) * C8_LOCAL_BYTES], keyGm[p1], params, padding);
     }
     return 2;
-}
-
-template <typename KV_T> __aicore__ inline uint32_t QSFAVectorService<KV_T>::CopyInKvSparse(LocalTensor<KV_T> kvInUb , int64_t startRow,
-    int64_t token0Idx, int64_t token1Idx)
-{
-    const int64_t keyOffset0 = token0Idx < 0 ? -1 : token0Idx * C8_PACKED_BYTES;
-    const int64_t keyOffset1 = token1Idx < 0 ? -1 : token1Idx * C8_PACKED_BYTES;
-    if (unlikely(keyOffset0 < 0 && keyOffset1 < 0)) {
-        return 0;
-    }
-    constexpr uint32_t combineBytes = C8_PACKED_BYTES;
-    int64_t keySrcStride = (keyOffset0 > keyOffset1 ? (keyOffset0 - keyOffset1) * sizeof(KV_T):
-        (keyOffset1 - keyOffset0)) * sizeof(KV_T) - combineBytes;
-    if (keySrcStride >= INT32_MAX || keySrcStride < 0) {
-        // stride溢出、stride为负数、s2超长等异常场景，还原成2条搬运指令
-        CopyInSingleKv(kvInUb, startRow, keyOffset0, combineBytes);
-        CopyInSingleKv(kvInUb, startRow + 1, keyOffset1, combineBytes);
-    } else {
-        DataCopyExtParams intriParams;
-        intriParams.blockCount = (keyOffset0 >= 0) + (keyOffset1 >= 0);
-        intriParams.blockLen = combineBytes;
-        intriParams.dstStride = 0;
-        intriParams.srcStride = keySrcStride;
-        DataCopyPadExtParams<KV_T> padParams;
-
-        int64_t keyOffset = keyOffset0 > -1 ? keyOffset0 : keyOffset1;
-        if (keyOffset1 > -1 && keyOffset1 < keyOffset0) {
-            keyOffset = keyOffset1;
-        }
-
-        // 当前仅支持COMBINE模式
-        uint32_t combineDim = combineBytes / sizeof(KV_T);
-        uint32_t combineDimAlign = CeilAlign(combineBytes, BUFFER_SIZE_BYTE_32B) / sizeof(KV_T);
-        intriParams.dstStride = (dVTemplateTypeInput - combineDimAlign) * sizeof(KV_T) / BUFFER_SIZE_BYTE_32B;
-        padParams.isPad = true;
-        padParams.leftPadding = 0;
-        padParams.rightPadding = combineDimAlign - combineDim;
-        padParams.paddingValue = 0;
-        DataCopyPad(kvInUb[startRow * dVTemplateTypeInput], keyGm[keyOffset], intriParams, padParams);
-    }
-    return (keyOffset0 > -1) + (keyOffset1 > -1);
 }
 
 // fp8->fp32
@@ -461,16 +396,13 @@ __aicore__ inline void QSFAVectorService<KV_T>::ProcessSparseTile(
     bool meetEnd = false;
     int64_t maxDealRow = Min(16, qsfaSparseCalSize);
     DataCopyExtParams kvParams{1, C8_PACKED_BYTES, 0, 0, 0};
-    DataCopyPadExtParams<int8_t> kvPadding{true, 0, 16, 0};
+    static_assert(sizeof(KV_T) == 1, "C8 row offsets are in bytes");
+    const DataCopyPadExtParams<int8_t> kvPadding{true, 0, C8_LOCAL_BYTES - C8_PACKED_BYTES, 0};
     constexpr bool tileReadsHost = PATH == KvPath::HOST;
     LocalTensor<int32_t> indicesUb;
     LocalTensor<int32_t> planUb;
-    GlobalTensor<int8_t> keyBytes;
     indicesUb = hisparseMetadataBuffer.Get<int32_t>();
     planUb = indicesUb[s2BaseSize];
-    if constexpr (tileReadsHost) {
-        keyBytes = keyGm.template ReinterpretCast<int8_t>();
-    }
 
     LocalTensor<KV_T> pendingWriteInput;
     bool writePending = false;
@@ -482,6 +414,7 @@ __aicore__ inline void QSFAVectorService<KV_T>::ProcessSparseTile(
         uint32_t writeCount = 0;
         // 1、copy kv in, gm ->ub
         LocalTensor<KV_T> kvInUb = stage0InQue.AllocTensor<KV_T>();
+        auto packed = kvInUb.template ReinterpretCast<int8_t>();
         while (dealRow < maxDealRow && s2 < sparseS2End) { // 拷贝满16行或者遇到-1
             HiSparseC8Plan::Pair pair;
             hisparsePlan.LookupPair(pair, s2 + 1 < sparseS2End, tileReadsHost, SparseIndicesGm,
@@ -493,12 +426,9 @@ __aicore__ inline void QSFAVectorService<KV_T>::ProcessSparseTile(
             }
             if (tileReadsHost && (pair.source0 != HiSparseC8Plan::DEVICE_HIT ||
                                   pair.source1 != HiSparseC8Plan::DEVICE_HIT)) {
-                dealRow += hisparsePlan.CopyPair(kvInUb.template ReinterpretCast<int8_t>(), dealRow,
-                    keyBytes, pair, writes, writeCount);
-            } else if constexpr (IsSameType<KV_T, int8_t>::value) {
-                dealRow += CopyInKvHoisted(kvInUb, dealRow, pair.row0, pair.row1, kvParams, kvPadding);
+                dealRow += hisparsePlan.CopyPair(packed, dealRow, keyGm, pair, writes, writeCount);
             } else {
-                dealRow += CopyInKvSparse(kvInUb, dealRow, pair.row0, pair.row1);
+                dealRow += CopyInKvHoisted(packed, dealRow, pair.row0, pair.row1, kvParams, kvPadding);
             }
             if (pair.row1 == -1) {
                 meetEnd = true;
@@ -514,7 +444,7 @@ __aicore__ inline void QSFAVectorService<KV_T>::ProcessSparseTile(
             return;
         }
         if (writeCount != 0) {
-            hisparsePlan.WriteBack(keyBytes, kvInUb.template ReinterpretCast<int8_t>(), writes, writeCount);
+            hisparsePlan.WriteBack(keyGm, packed, writes, writeCount);
         }
         stage0InQue.EnQue(kvInUb);
         kvInUb = stage0InQue.DeQue<KV_T>();
@@ -782,7 +712,7 @@ template <typename KV_T>
 __aicore__ inline void QSFAVectorService<KV_T>::InitGlobalBuffer(__gm__ uint8_t *key,
     __gm__ uint8_t *sparseIndices)
 {
-    keyGm.SetGlobalBuffer((__gm__ KV_T *)(key));
+    keyGm.SetGlobalBuffer((__gm__ int8_t *)(key));
     SparseIndicesGm.SetGlobalBuffer((__gm__ int32_t *)sparseIndices);
 }
 

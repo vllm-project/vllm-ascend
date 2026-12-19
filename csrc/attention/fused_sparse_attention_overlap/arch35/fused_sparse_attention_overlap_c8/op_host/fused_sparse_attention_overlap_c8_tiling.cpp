@@ -64,8 +64,8 @@ static ge::graphStatus Tiling(gert::TilingContext* context) {
     if (cores == 0) {
         return ge::GRAPH_FAILED;
     }
-    // The verified eight-head launch uses graph capacity, never a host read of the runtime query end.
-    if (heads == 8 && rows < cores) {
+    // All head counts partition by row. Use graph capacity, not the runtime query end.
+    if (rows < cores) {
         cores = static_cast<uint32_t>(rows);
     }
     *data = {static_cast<uint32_t>(rows), static_cast<uint32_t>(key.GetDim(0)), static_cast<uint32_t>(heads),
