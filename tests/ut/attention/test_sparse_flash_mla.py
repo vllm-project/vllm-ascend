@@ -57,6 +57,15 @@ def test_adapter_keeps_caller_owned_sinks():
     _ensure_sinks(kwargs)
     assert kwargs["sinks"] is sinks
 
+    parameter = torch.nn.Parameter(torch.ones(4), requires_grad=False)
+    kwargs = {"sinks": parameter}
+    _ensure_sinks(kwargs)
+    view = kwargs["sinks"]
+    assert type(view) is torch.Tensor
+    assert view.data_ptr() == parameter.data_ptr()
+    parameter.zero_()
+    torch.testing.assert_close(view, parameter)
+
 
 def test_adapter_drops_dspark_draft_indices_but_keeps_vision():
     """DSpark draft (decode) passes borrow-mode indices that A5 BF16

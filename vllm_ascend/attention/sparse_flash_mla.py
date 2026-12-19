@@ -76,6 +76,10 @@ def _ensure_sinks(kwargs: dict[str, Any]) -> None:
             "SparseFlashMla requires a caller-owned per-head sinks tensor; "
             "allocating one here would not survive ACL Graph capture."
         )
+    # cannbotdsl 0.8.4 requires a plain Tensor. Keep the storage captured by ACL Graph.
+    # TODO: Remove this workaround when the minimum supported cannbotdsl version is 0.8.5.
+    if isinstance(kwargs["sinks"], torch.nn.Parameter):
+        kwargs["sinks"] = kwargs["sinks"].detach()
 
 
 def _fullcov_sparse_indices(si: torch.Tensor, max_used: int) -> bool:
