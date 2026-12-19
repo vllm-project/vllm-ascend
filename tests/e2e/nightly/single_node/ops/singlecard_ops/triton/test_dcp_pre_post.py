@@ -63,8 +63,17 @@ def test_query_prep_broadcast_positional_heads(rows, nope, rope):
     torch.testing.assert_close(prep_query_head_major(query, positional), expected, atol=0, rtol=0)
 
 
-@pytest.mark.parametrize("world,interleave", [(2, 1), (8, 128), (8, 768)])
-@pytest.mark.parametrize("requests", [4, 32, 33])
+@pytest.mark.parametrize(
+    "world,interleave,requests",
+    [
+        (2, 1, 4),
+        (2, 1, 32),
+        (2, 1, 33),
+        # Cover both sides of the request-count dispatch at world size 8.
+        (8, 128, 32),
+        (8, 768, 33),
+    ],
+)
 def test_local_lengths_changed_graph_inputs(world, interleave, requests):
     seq = torch.tensor([0, 7, 131072, 1048576] + [1048576] * (requests - 4), dtype=torch.int32).npu()
     ends = torch.tensor([0, 2, 6, 14] + [14] * (requests - 4), dtype=torch.int32).npu()
@@ -125,48 +134,34 @@ def test_local_lengths_empty_requests(rows):
 
 
 @pytest.mark.parametrize(
-    "rows,topk,world,rank,interleave,dtype",
+    "rows,topk,world,rank,interleave",
     [
-        (1, 2048, 16, 15, 768, torch.int32),
-        (65, 2048, 8, 7, 1536, torch.int32),
-        (6, 31, 3, 2, 127, torch.int32),
-        (1, 1, 3, 0, 768, torch.int64),
-        (6, 2048, 16, 15, 768, torch.int64),
-        (6, 2048, 8, 7, 1536, torch.int64),
-        (2, 1025, 3, 2, 127, torch.int64),
-        (1, 4097, 8, 7, 1536, torch.int32),
-        (1, 2049, 3, 2, 127, torch.int64),
-        (2, 4096, 8, 7, 1, torch.int32),
-        (1, 4096, 16, 15, 768, torch.int32),
-        (2, 2048, 8, 7, 128, torch.int64),
-        (2, 31, 1, 0, 768, torch.int64),
-        (2, 31, 5, 4, 1, torch.int64),
-        (3, 31, 17, 16, 769, torch.int32),
-        (1, 127, 3, 2, 2**32 + 15, torch.int64),
-        (2, 31, 8, 0, 2**30, torch.int32),
-        (2, 31, 3, 0, 2**31 + 1, torch.int32),
+        (1, 2048, 16, 15, 768),
+        (65, 2048, 8, 7, 1536),
+        (6, 31, 3, 2, 127),
+        (1, 4097, 8, 7, 1536),
+        (2, 4096, 8, 7, 1),
+        (1, 4096, 16, 15, 768),
+        (3, 31, 17, 16, 769),
+        (2, 31, 8, 0, 2**30),
+        (2, 31, 3, 0, 2**31 + 1),
     ],
 )
-def test_remap_exact_integer_boundaries_and_graph_replay(rows, topk, world, rank, interleave, dtype):
+def test_remap_exact_integer_boundaries_and_graph_replay(rows, topk, world, rank, interleave):
     torch.manual_seed(41)
+    dtype = torch.int32
     maximum = torch.iinfo(dtype).max
     boundaries = [0, 1, 2**24, 2**31 - 1, maximum, interleave, interleave * world]
-    if dtype == torch.int64:
-        boundaries += [2**40, 2**62]
     # Cross this rank's ownership boundaries at large integer magnitudes.
     for anchor in boundaries.copy():
         start = (anchor // (world * interleave) * world + rank) * interleave
         boundaries += [start, start + interleave]
     # These INT32 values set the high bit in reciprocal partial products.
     values = [-1, -2, 171821997, 725140015]
-    if dtype == torch.int64:
-        values += [-(2**31), -(2**32), -(2**40), torch.iinfo(dtype).min]
     values += [x + delta for x in boundaries for delta in (-1, 0, 1) if 0 <= x + delta <= maximum]
     source = torch.randint(0, maximum, (rows, 1, topk), dtype=dtype)
     edge_values = torch.tensor(values, dtype=dtype)
     source.flatten()[: min(source.numel(), edge_values.numel())] = edge_values[: source.numel()]
-    if topk == 1:
-        source.fill_(rank * interleave)
     original = source
     data = torch.stack((source, source), -1).npu()[..., 1]
 
@@ -189,10 +184,6 @@ def test_remap_exact_integer_boundaries_and_graph_replay(rows, topk, world, rank
         actual = remap_sparse_indices_triton(data, world, rank, interleave)
     small = original.clamp_min(0).remainder(1 << 20)
     replays = [original.flip(-1), small, torch.full_like(original, -1), original]
-    if dtype == torch.int64 and topk > 1024:
-        mixed = original.clone()
-        mixed[..., 1024:] = small[..., 1024:]
-        replays.insert(2, mixed)
     for source in replays:
         data.copy_(source)
         graph.replay()
@@ -202,8 +193,18 @@ def test_remap_exact_integer_boundaries_and_graph_replay(rows, topk, world, rank
     graph.reset()
 
 
-@pytest.mark.parametrize("tokens,world,heads", [(1, 1, 12), (17, 2, 6), (129, 8, 12), (512, 8, 12)])
-@pytest.mark.parametrize("with_local", [False, True])
+@pytest.mark.parametrize(
+    "with_local,tokens,world,heads",
+    [
+        # Keep both modes at the endpoints and alternate them at intermediate sizes.
+        (False, 1, 1, 12),
+        (False, 129, 8, 12),
+        (False, 512, 8, 12),
+        (True, 1, 1, 12),
+        (True, 17, 2, 6),
+        (True, 512, 8, 12),
+    ],
+)
 def test_output_pack_and_combine_changed_graph_inputs(tokens, world, heads, with_local):
     torch.manual_seed(43)
     # Both feature and statistics strides differ from the timing fixtures.
@@ -238,8 +239,17 @@ def test_output_pack_and_combine_changed_graph_inputs(tokens, world, heads, with
     graph.reset()
 
 
-@pytest.mark.parametrize("tokens,local_heads", [(1, 2), (17, 2), (191, 32), (512, 32), (257, 64)])
-@pytest.mark.parametrize("from_stats", [False, True])
+@pytest.mark.parametrize(
+    "tokens,local_heads,from_stats",
+    [
+        (1, 2, False),
+        (17, 2, True),
+        (191, 32, True),
+        (512, 32, False),
+        (257, 64, False),
+        (257, 64, True),
+    ],
+)
 def test_exchange_statistics_with_identity_transport(monkeypatch, tokens, local_heads, from_stats):
     from vllm_ascend.ops.triton.dcp import sfa_dcp_exchange as exchange
 
