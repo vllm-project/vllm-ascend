@@ -9,6 +9,7 @@ from enum import Enum
 from typing import Any
 
 import numpy as np
+import torch
 from vllm.distributed.kv_events import BlockStored
 from vllm.logger import logger
 from vllm.v1.core.kv_cache_utils import maybe_convert_block_hash
@@ -67,6 +68,104 @@ def get_bulk_by_memory_location(
         for i, code in zip(indices, require_aligned_batch_results("Bulk GET", batch_keys, codes), strict=True):
             results[i] = code
     return results
+
+
+_MLA_EXCHANGE_BYTES = 128 * 1024 * 1024
+_DEVICE_TO_DEVICE = 2
+
+
+def _mla_shard(count: int, size: int, rank: int) -> range:
+    per_rank, extra = divmod(count, size)
+    start = rank * per_rank + min(rank, extra)
+    return range(start, start + per_rank + (rank < extra))
+
+
+def mla_read_count(count: int, group: torch.distributed.ProcessGroup | None) -> int:
+    if group is None:
+        return count
+    return len(_mla_shard(count, torch.distributed.get_world_size(group), torch.distributed.get_rank(group)))
+
+
+def _mla_ranges(
+    addrs: list[list[int]], sizes: list[list[int]], indices: range, failed: list[int]
+) -> tuple[np.ndarray, np.ndarray]:
+    """Merge adjacent pages locally without making packet sizes depend on physical layout."""
+    hits = [(addrs[i], sizes[i]) for i in indices if not failed[i] and sizes[i]]
+    if not hits:
+        return np.empty(0, dtype=np.int64), np.zeros(1, dtype=np.int64)
+    # Pack layer first for uniform layouts, keeping padding and partial pages out of the payload.
+    if all(len(a) == len(hits[0][0]) for a, _ in hits):
+        ptrs, lengths = (np.asarray(rows, dtype=np.int64).T.ravel() for rows in zip(*hits, strict=True))
+    else:
+        ptrs, lengths = (np.concatenate(rows, dtype=np.int64) for rows in zip(*hits, strict=True))
+    starts = np.r_[0, np.flatnonzero(np.diff(ptrs) != lengths[:-1]) + 1]
+    offsets = np.cumsum(np.append(0, lengths))
+    return ptrs[starts], offsets[np.append(starts, len(ptrs))]
+
+
+def _copy_mla_chunk(ranges: tuple[np.ndarray, np.ndarray], start: int, buffer: torch.Tensor, *, pack: bool) -> None:
+    ptrs, offsets = ranges
+    bounds = np.clip(offsets, start, start + buffer.numel())
+    lengths = np.diff(bounds)
+    active = lengths > 0
+    if not active.any():
+        return
+    cache = torch.from_numpy((ptrs + bounds[:-1] - offsets[:-1])[active])
+    packed = torch.from_numpy((buffer.data_ptr() + bounds[:-1] - start)[active])
+    src, dst = (cache, packed) if pack else (packed, cache)
+    torch.ops._C_ascend.swap_blocks_batch(src, dst, torch.from_numpy(lengths[active]), _DEVICE_TO_DEVICE)
+
+
+def get_mla_kv(
+    backend: Backend,
+    keys: list[str],
+    addrs: list[list[int]],
+    sizes: list[list[int]],
+    group: torch.distributed.ProcessGroup,
+) -> list[int]:
+    """Read each key on one TP rank, then exchange successful ranges in bounded chunks."""
+    if not keys:
+        return []
+    rank = torch.distributed.get_rank(group)
+    world = torch.distributed.get_world_size(group)
+    shards = [_mla_shard(len(keys), world, i) for i in range(world)]
+    owned = shards[rank]
+    shard = slice(owned.start, owned.stop)
+    failed = [0] * len(keys)
+    if owned:
+        try:
+            result = backend.get(keys[shard], addrs[shard], sizes[shard])
+            codes = require_aligned_batch_results("MLA GET", keys[shard], result)
+            failed[shard] = [int(code != 0) for code in codes]
+        except Exception:
+            # Still participate in the collectives so peers can use the other shards.
+            logger.exception("MLA KV pool shard GET failed on rank %d", rank)
+            failed[shard] = [1] * len(owned)
+
+    status = torch.tensor(failed, dtype=torch.uint8, device=torch.npu.current_device())
+    torch.distributed.all_reduce(status, op=torch.distributed.ReduceOp.MAX, group=group)
+    failed = status.cpu().tolist()
+    ranges = [_mla_ranges(addrs, sizes, indices, failed) for indices in shards]
+    largest = max(int(offsets[-1]) for _, offsets in ranges)
+    if not largest:
+        return failed
+
+    capacity = min(largest, _MLA_EXCHANGE_BYTES // world)
+    send = torch.empty(capacity, dtype=torch.uint8, device=status.device)
+    recv = torch.empty(capacity * world, dtype=torch.uint8, device=status.device)
+    for start in range(0, largest, capacity):
+        width = min(largest - start, capacity)
+        if start + width > ranges[rank][1][-1]:
+            send[:width].zero_()
+        _copy_mla_chunk(ranges[rank], start, send[:width], pack=True)
+        gathered = recv[: width * world]
+        torch.distributed.all_gather_into_tensor(gathered, send[:width], group=group)
+        for owner, chunk in enumerate(gathered.view(world, width).unbind()):
+            if owner != rank:  # GET already populated our own cache pages.
+                _copy_mla_chunk(ranges[owner], start, chunk, pack=False)
+    # Complete cache writes before the receive thread publishes completion.
+    torch.npu.current_stream().synchronize()
+    return failed
 
 
 def dcp_write_layout(
@@ -1317,6 +1416,7 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
         worker: Any = None,
         record_operation: Callable[[str, float, int], None] | None = None,
         host_memory_group_ids: frozenset[int] = frozenset(),
+        mla_read_group: torch.distributed.ProcessGroup | None = None,
     ):
         super().__init__(
             m_store,
@@ -1331,6 +1431,8 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
         self._invalid_block_ids = invalid_block_ids if invalid_block_ids is not None else set()
         self._invalid_block_ids_lock = invalid_block_ids_lock or threading.Lock()
         self.worker = worker
+        self.mla_read_group = mla_read_group
+        self.mla_read_stream = torch.npu.Stream() if mla_read_group is not None else None
         self._record_operation_cb = record_operation
 
     def _handle_request_exception(self, request_data: ReqMeta) -> None:
@@ -1447,7 +1549,7 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
                 return
             # With explicit memory locations, rotate keys within each group and restore input order.
             # Otherwise rotate the whole batch together with its block IDs.
-            rotation = self.tp_rank % len(key_list)
+            rotation = 0 if self.mla_read_group is not None else self.tp_rank % len(key_list)
             if memory_locations is None and rotation:
                 key_list = key_list[rotation:] + key_list[:rotation]
                 addr_list = addr_list[rotation:] + addr_list[:rotation]
@@ -1462,7 +1564,11 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
                 key_list[:3],
             )
             load_get_start = time.perf_counter() if self._record_operation_cb is not None else 0.0
-            if memory_locations is None:
+            ret: list[int] | None
+            if self.mla_read_group is not None:
+                with torch.npu.stream(self.mla_read_stream):
+                    ret = get_mla_kv(self.m_store, key_list, addr_list, size_list, self.mla_read_group)
+            elif memory_locations is None:
                 ret = self.m_store.get(key_list, addr_list, size_list)
             else:
                 ret = get_bulk_by_memory_location(
@@ -1477,7 +1583,7 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
                 self._record_operation_cb(
                     "load_get",
                     time.perf_counter() - load_get_start,
-                    len(key_list),
+                    mla_read_count(len(key_list), self.mla_read_group),
                 )
             # A hybrid request must acknowledge a failed import as a unit.
             if (

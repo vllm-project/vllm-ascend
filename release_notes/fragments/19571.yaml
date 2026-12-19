@@ -1,0 +1,9 @@
+pr: 19571
+entries:
+  - category: performance
+    text: >-
+      For replicated MLA caches with matching tensor parallelism, enable
+      `mla_read_dedup` in `kv_connector_extra_config` to split Memcache or
+      Mooncake reads across TP ranks and exchange the results with All-Gather.
+      This reduces backend traffic and adds communication between ranks.
+      The option is disabled by default.
