@@ -75,7 +75,7 @@ sets `kv_role` to `kv_consumer`.
 | `mode` | str | `"dynamic"` | Selects `"static"` or `"dynamic"` activation. Use `"static"` only for troubleshooting; use `"dynamic"` for production scenarios. |
 | `start_step` | int | `250` | First completed engine-step snapshot from which DyntraLB can generate a plan for the next step. Must be greater than or equal to `0`. |
 | `end_step` | int | `-1` | Exclusive final snapshot step. `-1` means no final step. Otherwise, it must be greater than `start_step`. |
-| `bubble_threshold` | float | `5.0` | Minimum imbalance that triggers planner modifications. Values greater than or equal to `1` are interpreted as an absolute KV-block difference between the maximum and average rank load. Values below `1` are interpreted as the normalized ratio `(maximum - average) / maximum`. Therefore, `1` means one KV-cache block, not 100%. |
+| `bubble_threshold` | float | `5.0` | Minimum imbalance that triggers planner modifications. Values greater than or equal to `1` are interpreted as an absolute KV-block difference between the maximum and average rank load. Values below `1` are interpreted as the normalized ratio `(maximum - average) / maximum`. Therefore, `1` means one KV-cache block, not 100%. Must be finite and > 0. |
 | `long_req_block_threshold` | int | `700` | In dynamic mode, a newly added request with more than this number of KV-cache blocks activates balancing. |
 | `dynamic_max_step` | int | `256` | In dynamic mode, disables balancing after this many active steps without another newly added long request. |
 | `enable_diagnostics` | bool | `false` | Enable verbose logs for feature validation and debugging only. It is disabled by default and should remain disabled in production.  |
