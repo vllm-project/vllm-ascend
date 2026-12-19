@@ -233,6 +233,8 @@ The commands below use `hccn_tool` (Huawei Collective Communication Network Tool
 
 On each node, run the checks for the hardware and transports used by your deployment.
 
+On A2 and A3 nodes, also confirm that the NPU TLS switch reported by `hccn_tool -i <id> -tls -g` is identical on every node. A mismatch makes HCCL reject the collective during worker startup with `Config Error(EI0016): Value Disable for config "tls" is invalid. Expected value: "All ranks are consistent."`. Align the divergent node with `hccn_tool -i <id> -tls -s enable <0|1>` before starting the service.
+
 === "A2"
 
     ```bash
@@ -248,6 +250,8 @@ On each node, run the checks for the hardware and transports used by your deploy
     for i in {0..7}; do hccn_tool -i $i -gateway -g ; done
     # View NPU network configuration
     cat /etc/hccn.conf
+    # Check the NPU TLS switch; every node must report the same value
+    for i in {0..7}; do hccn_tool -i $i -tls -g | grep switch; done
     ```
 
     - `-link -g` should report `link status: UP`. If it reports `DOWN`, check the device port and its connection to the switch.
@@ -288,6 +292,8 @@ On each node, run the checks for the hardware and transports used by your deploy
     for i in {0..15}; do hccn_tool -i $i -gateway -g ; done
     # View NPU network configuration
     cat /etc/hccn.conf
+    # Check the NPU TLS switch; every node must report the same value
+    for i in {0..15}; do hccn_tool -i $i -tls -g | grep switch; done
     ```
 
     - `-link -g` should report `link status: UP`. If it reports `DOWN`, check the device port and its connection to the switch.
