@@ -1,0 +1,24 @@
+pr: 26147
+entries:
+  - category: performance
+    text: >-
+      Added a fast-fail circuit breaker for the AscendStore Mooncake backend
+      (enabled by default) so sustained `mooncake_master` or standalone
+      `mooncake_client` outages short-circuit external KV store calls and fall
+      back to local prefill instead of blocking every request on RPC or
+      transfer timeouts, with automatic recovery probing after cooldown. On a
+      single Ascend 910B4 (`Qwen2.5-0.5B-Instruct`, colocated `kv_both`,
+      ~2310/16 input/output tokens), post-trip request latency during a
+      `mooncake_master` outage dropped from ~18.4s to ~0.31s, and standalone
+      `mooncake_client` outages under `recompute` + `load_async=true` no longer
+      hit >25s reschedule retry timeouts (~0.31s HTTP 200).
+    hardware: [A2]
+  - category: config
+    text: >-
+      Added optional `circuit_breaker_failure_threshold` (int, default `3`, set
+      to `0` to disable), `circuit_breaker_cooldown_s` (float, default `10.0`
+      seconds), and `rpc_timeout_ms` (int, unset by default, milliseconds)
+      keys under `kv_connector_extra_config` for `AscendStoreConnector`.
+      Setting `rpc_timeout_ms` configures the lookup ZMQ receive timeout
+      (default `1000` ms) and injects Mooncake's `MC_RPC_TIMEOUT_MS` and
+      `MC_RPC_CONNECT_TIMEOUT_MS`, overriding existing environment variables.

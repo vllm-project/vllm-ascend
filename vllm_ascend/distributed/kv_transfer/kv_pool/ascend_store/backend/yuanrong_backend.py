@@ -114,8 +114,12 @@ class YuanrongBackend(Backend):
         torch.npu.set_device(device)
 
     @classmethod
-    def create_scheduler_client(cls, parallel_config: ParallelConfig):
-        return cls(parallel_config, enable_data_plane=False)
+    def create_scheduler_client(
+        cls,
+        parallel_config: ParallelConfig,
+        extra_config: dict | None = None,
+    ):
+        return cls(parallel_config, enable_data_plane=False, extra_config=extra_config)
 
     def register_buffer(self, buffers: list[BufferDescriptor]) -> None:
         if any(buffer.memory_location is MemoryLocation.HOST for buffer in buffers):

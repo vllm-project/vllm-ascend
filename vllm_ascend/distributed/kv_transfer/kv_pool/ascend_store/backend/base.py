@@ -114,7 +114,11 @@ class Backend(ABC):
         pass
 
     @classmethod
-    def create_scheduler_client(cls, parallel_config: ParallelConfig):
+    def create_scheduler_client(
+        cls,
+        parallel_config: ParallelConfig,
+        extra_config: dict[str, Any] | None = None,
+    ):
         return cls(parallel_config)
 
     def close(self) -> None:
