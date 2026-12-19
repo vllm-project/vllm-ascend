@@ -233,12 +233,16 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
         self._layerwise_mamba_copy = None
         if pending is None:
             return
-        if pending.pending_layers:
-            raise RuntimeError(f"Mamba state copy was not executed for loaded layers: {sorted(pending.pending_layers)}")
-        connector = get_kv_transfer_group()
-        finish_mamba_state_copy = getattr(connector, "finish_mamba_state_copy", None)
-        if callable(finish_mamba_state_copy):
-            finish_mamba_state_copy()
+        try:
+            if pending.pending_layers:
+                raise RuntimeError(
+                    f"Mamba state copy was not executed for loaded layers: {sorted(pending.pending_layers)}"
+                )
+        finally:
+            connector = get_kv_transfer_group()
+            finish_mamba_state_copy = getattr(connector, "finish_mamba_state_copy", None)
+            if callable(finish_mamba_state_copy):
+                finish_mamba_state_copy()
 
     def do_mamba_copy_for_layer(self, layer_name: str) -> None:
         """Execute one layer's deferred align pre-copy.
@@ -407,6 +411,13 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
     def finish_execution(self, *, failed: bool) -> None:
         if failed:
             self._pending_bulk_copy = None
+            if getattr(self, "_layerwise_mamba_copy", None) is not None:
+                self._layerwise_mamba_copy = None
+                if has_kv_transfer_group():
+                    connector = get_kv_transfer_group()
+                    finish_mamba_state_copy = getattr(connector, "finish_mamba_state_copy", None)
+                    if callable(finish_mamba_state_copy):
+                        finish_mamba_state_copy()
         super().finish_execution(failed=failed)
 
     def _uses_global_mamba_pcp(self) -> bool:
