@@ -1293,10 +1293,10 @@ PD disaggregation separates Prefill and Decode into different service groups. Pr
 
 We recommend using Mooncake for deployment. Refer to [Prefill-Decode Disaggregation](../features/pd_disaggregation_mooncake_multi_node.md) for the general PD disaggregation workflow.
 
-For Atlas 800I A2 (64 GB x 8), we recommend deploying 1P1D with 2 nodes for `Qwen3.5-397B-A17B-w4a8-mtp`:
+For Atlas 800I A2 (64 GB x 8), we recommend deploying 1P1D with 2 nodes for the W4A8C8 QuaRot checkpoint (`Qwen3.5-397B-A17B-w4a8c8-mtp-quarot`, int8 KV cache):
 
-- 1 Prefill node: 1 Atlas 800I A2 (64 GB x 8).
-- 1 Decode node: 1 Atlas 800I A2 (64 GB x 8).
+- 1 Prefill node: 1 Atlas 800I A2 (64 GB x 8), DP1/TP8, HTTP port 30050.
+- 1 Decode node: 1 Atlas 800I A2 (64 GB x 8), DP4/TP2, HTTP port 30060.
 
 Deploy `run_p.sh` and `run_d.sh` on the corresponding nodes, and deploy a proxy script on the prefill master node to forward requests. For details about how to deploy the agent script, see [Section 5.7](#57-request-forwarding).
 
@@ -1530,34 +1530,36 @@ vllm serve "${MODEL_PATH}" \
 }'
 ```
 
-Common Issues Tip: If the decode node fails to initialize, check that `--tensor-parallel-size` is 8, `--data-parallel-size-local` matches the global decode DP size (1), and `kv_connector_extra_config.decode.dp_size` matches the global decode DP size.
+Common Issues Tip: If the decode node fails to initialize, check that `--data-parallel-size` is 4 and `--tensor-parallel-size` is 2, and that `kv_connector_extra_config.decode` matches DP4/TP2 on both Prefill and Decode.
 
 **Key parameters for PD disaggregation:**
 
 - `--distributed-executor-backend mp` uses multiprocessing on each node for the local workers.
 - Prefill uses `--data-parallel-size 1` and `--tensor-parallel-size 8`. This creates 1 DP group with TP8.
-- Decode uses `--data-parallel-size 1` and `--tensor-parallel-size 8`. This creates 1 DP group with TP8.
-- `--data-parallel-address` and `--data-parallel-rpc-port` define the DP control plane.
+- Decode uses `--data-parallel-size 4` and `--tensor-parallel-size 2`. This creates 4 DP groups with TP2 on one node, and the EP world size stays 8.
 - `--max-num-batched-tokens` is larger on the prefill node and smaller on the decode node because prefill is prompt-token intensive while decode is latency sensitive.
+- `--kv-cache-dtype int8` enables int8 KV cache and must match the checkpoint's KV quantization recipe.
+- Prefix caching is enabled on Prefill and disabled on Decode in this recipe.
 - `scheduler_config.recompute_scheduler_enable` sends requests back to the prefill side to recompute KV cache when decode KV cache is insufficient. Enable it only on the decode node in PD mode.
-- `--kv-transfer-config` sets the Mooncake connector. `kv_role` is `kv_producer` on prefill and `kv_consumer` on decode.
+- `--kv-transfer-config` sets `MooncakeConnectorV2`. `kv_role` is `kv_producer` on prefill and `kv_consumer` on decode, and both sides must declare the same topology: prefill DP1/TP8 and decode DP4/TP2.
 - `kv_connector_extra_config.prefill.dp_size/tp_size` and `decode.dp_size/tp_size` must match the actual global DP and TP layout.
 - `--compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}'` is recommended on the decode node to reduce decode dispatch overhead.
+- `ASCEND_CUSTOM_OPP_PATH` points to the FlashInfer NPU operator packages. The inline Python snippet fails fast when exactly one vendor path per kernel prefix cannot be resolved.
 
-Run the two scripts on their respective hosts after filling in each host's NIC and IP. The examples use seven argument positions: visible devices, HTTP port, global DP size, DP rank, DP master address, DP RPC port, and TP size. P reads only positions 1-3 and 7; positions 4-6 are unused and retained for invocation compatibility. D uses all seven positions; its argument 5 is the D host's service IP. Use DP1/TP8 to match the fixed KV topology; changing topology also requires updating the connector JSON and device allocation. Set the A2 proxy's `--prefiller-ports` and `--decoder-ports` in [Section 5.6.3](#563-proxy) to the HTTP ports passed as argument 2 to the respective scripts.
+Run the two scripts on their respective hosts after filling in each host's NIC, IP, and model path. The HTTP ports are fixed in the scripts: Prefill uses 30050 and Decode uses 30060. Both device lists default to NPUs 0-7; `run_d.sh` accepts an optional device list as its first argument. The connector topology is fixed to prefill DP1/TP8 and decode DP4/TP2; changing it also requires updating the connector JSON on both sides and the device allocation. Set the A2 proxy's `--prefiller-ports` and `--decoder-ports` in [Section 5.6.3](#563-proxy) to 30050 and 30060.
 
-Prefill uses the self-contained DP1 mode and therefore does not set the DP address or RPC port. Decode explicitly sets `--data-parallel-rank`, so the launcher also supplies its DP control-plane address and RPC port. In this DP1/rank0 example, the Decode address points to the Decode host itself. The Prefill and Decode services are separate vLLM instances and do not share a DP group. Do not mistake the DP RPC port for the HTTP port; the proxy always uses the HTTP ports (argument 2), never the DP RPC port.
+The Prefill and Decode services are separate vLLM instances and do not share a DP group. Do not mistake the Mooncake KV-transfer port for the HTTP port; the proxy always uses the HTTP ports.
 
 ```shell
 # On P:
-bash run_p.sh 0,1,2,3,4,5,6,7 30060 1 0 "<P_SERVICE_IP>" 6884 8
+bash run_p.sh
 # On D:
-bash run_d.sh 0,1,2,3,4,5,6,7 30050 1 0 "<D_SERVICE_IP>" 6884 8
+bash run_d.sh            # optional first argument: NPU device list
 ```
 
 #### 5.6.3 Proxy
 
-After both services report ready, start the standard Pull proxy on the Prefill host. Use the same service IPs configured as `local_ip` in the two scripts and the HTTP ports passed as argument 2.
+After both services report ready, start the standard Pull proxy on the Prefill host. Use the same service IPs configured as `local_ip` in the two scripts and the HTTP ports configured in the scripts (Prefill 30050, Decode 30060).
 
 Run the command from the directory containing `load_balance_proxy_server_example.py`:
 
@@ -1578,7 +1580,7 @@ python3 load_balance_proxy_server_example.py \
   --port 8000
 ```
 
-Send client requests to `http://<PREFILL_NODE_IP>:8000`. Use the Decode HTTP port `30050`, not the DP RPC port `6884`.
+Send client requests to `http://<PREFILL_NODE_IP>:8000`. Use the Decode HTTP port `30060`, not the Mooncake KV-transfer port `55320`.
 
 ### 5.7 Request Forwarding
 
@@ -1586,10 +1588,9 @@ Use the proxy paired with the actual connector, rather than choosing it by hardw
 
 | Connector | Request Order | Proxy | Scope |
 |-----------|---------------|-------|-------|
-| `MooncakeConnectorV1` | Proxy calls P, then D; D pulls KV. | `load_balance_proxy_server_example.py` | A2 PD recipe in [Section 5.6](#56-prefill-decode-disaggregation-a2) |
-| `MooncakeConnectorV2` | Proxy calls P, then D; D pulls KV. | `load_balance_proxy_server_example.py` | A3 PD in [Section 5.4](#54-prefill-decode-disaggregation-a3) and [pooled A3 PD in Section 5.9](#59-pooled-prefill-decode-disaggregation-a3), plus 950DT W4A8C8 unequal-TP PD in [Section 5.5](#55-prefill-decode-disaggregation-950dt-products) and [pooled 950DT PD in Section 5.8](#58-pooled-prefill-decode-disaggregation-950dt-products) |
+| `MooncakeConnectorV2` | Proxy calls P, then D; D pulls KV. | `load_balance_proxy_server_example.py` | A2 PD recipe in [Section 5.6](#56-prefill-decode-disaggregation-a2), A3 PD in [Section 5.4](#54-prefill-decode-disaggregation-a3) and [pooled A3 PD in Section 5.9](#59-pooled-prefill-decode-disaggregation-a3), plus 950DT W4A8C8 unequal-TP PD in [Section 5.5](#55-prefill-decode-disaggregation-950dt-products) and [pooled 950DT PD in Section 5.8](#58-pooled-prefill-decode-disaggregation-950dt-products) |
 
-Equal TP sizes do not make these connectors interchangeable. For unequal TP, verify the direction, divisibility, replicated KV heads, hybrid state layout, and quantization support of the selected implementation. The A3 example uses TP8-to-TP4, while both 950DT examples use TP8-to-TP2. The two-host A3 W4A8C8 example uses TP16-to-TP2. These examples document only the listed ratios and directions. Use scripts from the same vLLM Ascend revision as the serving stack.
+Equal TP sizes do not make these connectors interchangeable. For unequal TP, verify the direction, divisibility, replicated KV heads, hybrid state layout, and quantization support of the selected implementation. The A3 example uses TP8-to-TP4, while the A2 example and both 950DT examples use TP8-to-TP2. The two-host A3 W4A8C8 example uses TP16-to-TP2. These examples document only the listed ratios and directions. Use scripts from the same vLLM Ascend revision as the serving stack.
 
 Use the complete proxy command for the selected deployment:
 
