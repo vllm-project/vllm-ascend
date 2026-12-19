@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from functools import partial
 from itertools import takewhile
+from operator import attrgetter
 from typing import TYPE_CHECKING, cast
 
 import torch
@@ -18,15 +19,12 @@ from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 
 from .expert_offload_config import validate_expert_offload_layer
 from .expert_offload_utils import ExpertMapBuffer, ExpertWeightView, PreparedExpertTensor
-from .expert_weight_transfer import TorchExpertTransfer
+from .expert_weight_transfer import ACL_MEMCPY_DEVICE_TO_HOST, TorchExpertTransfer, copy_physical
 from .lrc_policy import LRCExpertCachePolicy
 
 if TYPE_CHECKING:
     from vllm_ascend.distributed.expert_transfer.dspark_expert_pool import DSparkExpertPool
     from vllm_ascend.worker.v2.model_runner import NPUModelRunner
-
-ACL_MEMCPY_DEVICE_TO_HOST = 2
-EXPERTS_PER_HOST_CHUNK = 32
 
 
 class MXFPExpertAdapter:
@@ -89,7 +87,6 @@ class HostExpertStore:
         physical size across experts; zero-offset layout views are supported.
         Raw checkpoint tensors are retired after the complete layer succeeds.
         """
-        import acl  # type: ignore[import-not-found]
         import torch_npu
 
         prepared: dict[str, PreparedExpertTensor] = {}
@@ -111,34 +108,10 @@ class HostExpertStore:
                 if expert_id > 0 and expert_bytes != prepared[name].expert_bytes:
                     raise ValueError(f"inconsistent native expert storage size for {name} of expert {expert_id}")
                 if expert_id == 0:
-                    # The host allocator rounds large pinned allocations up to a
-                    # power of two. Splitting 288 experts into 32-expert chunks
-                    # avoids reserving space for 512 experts in every GLM layer.
-                    host_chunks = tuple(
-                        torch.empty(
-                            (min(EXPERTS_PER_HOST_CHUNK, self.num_experts - start), expert_bytes),
-                            dtype=torch.uint8,
-                            device="cpu",
-                            pin_memory=True,
-                        )
-                        for start in range(0, self.num_experts, EXPERTS_PER_HOST_CHUNK)
-                    )
-                    prepared[name] = PreparedExpertTensor(
-                        data=host_chunks[0],
-                        expert_bytes=expert_bytes,
-                        extra_data=host_chunks[1:],
-                    )
+                    prepared[name] = PreparedExpertTensor.allocate_pinned(self.num_experts, expert_bytes)
                 # ACL reads the storage as bytes, never interpreting NZ as ND.
                 chunk, row = prepared[name].source_chunk(expert_id)
-                error = acl.rt.memcpy(
-                    chunk[row].data_ptr(),
-                    expert_bytes,
-                    tensor.data_ptr(),
-                    expert_bytes,
-                    ACL_MEMCPY_DEVICE_TO_HOST,
-                )
-                if error:
-                    raise RuntimeError(f"expert preparation device-to-host copy failed: ACL error {error}")
+                copy_physical(chunk[row], tensor, expert_bytes, ACL_MEMCPY_DEVICE_TO_HOST)
             del tensor, expert_weights
         # A single raw expert is sufficient to allocate a full pool through the
         # exact quantization scheme, including native semantic dtype metadata.
@@ -404,7 +377,7 @@ class LayerOffloadBinding:
 
 
 class FullExpertPool:
-    """Reuse two full-layer buffers, prefetching on a separate stream."""
+    """Own the shared layer buffers, their contents and lookahead for both placement policies."""
 
     def __init__(self):
         self.tensors: dict[str, torch.Tensor] = {}
@@ -416,9 +389,18 @@ class FullExpertPool:
         self.inflight = False
         self.has_prefill = True
         self.graph_residency_pending = False
+        self.static_policy = None
+        self.wrap_prefetch = False
+        self._first_ready = None
 
     def allocate(self, bindings) -> None:
         self.bindings = list(bindings)
+        self.static_policy = policy = getattr(self.bindings[0], "static_policy", None)
+        if any(getattr(b, "static_policy", None) is not policy for b in self.bindings):
+            raise ValueError("all expert layers must share one placement policy")
+        if policy is not None:
+            self.bindings.sort(key=attrgetter("moe_instance_id"))
+            self.wrap_prefetch = policy.options.wrap_prefetch
         first_binding, *remaining_bindings = self.bindings
         expert_layout = self._expert_layout(first_binding)
         for binding in remaining_bindings:
@@ -432,12 +414,14 @@ class FullExpertPool:
             first_binding.adapter.allocate_weights(
                 first_binding.host_store, first_binding.num_experts, first_binding.device
             )
-            for _ in range(2)
+            for _ in range(2 if policy is None else policy.options.num_layer_buffers)
         ]
         self.tensors = self.buffers[0]
-        if first_binding.device.type == "npu":
+        if first_binding.device.type == "npu" and (policy is None or policy.options.prefetch_enabled):
             self.load_stream = torch.npu.Stream(device=first_binding.device)
         self.owners = [None] * len(self.buffers)
+        if policy is not None:
+            policy.initialize_pool(self)
 
     @staticmethod
     def _expert_layout(binding):
@@ -446,7 +430,9 @@ class FullExpertPool:
 
         return (
             binding.num_experts,
-            binding.adapter.quant_scheme.quant_type,
+            binding.adapter.quant_type
+            if getattr(binding, "static_policy", None) is not None
+            else binding.adapter.quant_scheme.quant_type,
             {
                 name: (
                     tuple(tensor.shape[1:]),
@@ -460,7 +446,7 @@ class FullExpertPool:
         )
 
     def set_batch_phase(self, has_prefill):
-        if not has_prefill:
+        if not has_prefill and self.static_policy is None:
             # Decode can replace resident bytes that a look-ahead copy still reads.
             self.drain()
         self.has_prefill = has_prefill
@@ -468,11 +454,42 @@ class FullExpertPool:
     def drain(self):
         if self.inflight:
             assert self.load_stream is not None
-            self.load_stream.synchronize()
+            if self.static_policy is not None:
+                self.static_policy.drain()
+            else:
+                self.load_stream.synchronize()
             self.inflight = False
+            self._first_ready = None
+
+    def _prefetch(self, binding: LayerOffloadBinding, slot: int) -> None:
+        if self.load_stream is not None and self.owners[slot] is not binding:
+            self.load_stream.wait_stream(self.compute_stream)
+            self.inflight = True
+            self._load(binding, slot, stream=self.load_stream)
+
+    def _load_static(self, binding):
+        # Fixed placement has no mutable decode cache. A valid owner can be
+        # reused across batches, including after a break in the layer order.
+        compute = torch.npu.current_stream(binding.device)
+        if self.compute_stream is not None and self.compute_stream != compute:
+            compute.wait_stream(self.compute_stream)
+        self.compute_stream = compute
+        index = binding.moe_instance_id
+        depth = len(self.buffers)
+        slot = index % depth
+        count = self._load(binding, slot, stream=self.load_stream)
+        if self.load_stream is not None:
+            for i in range(index + 1, min(index + depth, len(self.bindings))):
+                self._load(self.bindings[i], i % depth, stream=self.load_stream)
+            if self.wrap_prefetch and binding is self.bindings[-1] and len(self.bindings) > depth:
+                # For odd layer counts slot 0 is still in use. Start layer 1 first.
+                self._load(self.bindings[1 - slot], 1 - slot, stream=self.load_stream)
+        return self.buffers[slot], count
 
     def load_layer(self, binding) -> tuple[dict[str, torch.Tensor], int]:
         """Return full weights and the host expert loads submitted for this layer."""
+        if self.static_policy is not None:
+            return self._load_static(binding)
         if binding.device.type == "npu":
             # Join graph callbacks before reading their resident bytes and slot map.
             if binding.manager.graph_streams and self.graph_residency_pending:
@@ -482,31 +499,72 @@ class FullExpertPool:
             if self.compute_stream is not None and self.compute_stream != compute:
                 compute.wait_stream(self.compute_stream)
             if self.inflight:
-                compute.wait_stream(self.load_stream)
+                # The second wrap copy can overlap the first layer of the next
+                # forward. Out-of-order forwards still join the whole stream.
+                if self._first_ready is not None and binding is self.bindings[0]:
+                    compute.wait_event(self._first_ready)
+                else:
+                    compute.wait_stream(self.load_stream)
+                self._first_ready = None
             self.compute_stream = compute
 
         index = self.bindings.index(binding)
         slot = index % len(self.buffers)
+        # For an odd layer count the first layer wraps into buffer 1. Follow
+        # the actual owner so we never overwrite the last layer during its MoE.
+        if self.wrap_prefetch and self.owners[1 - slot] is binding:
+            slot = 1 - slot
         host_loads = self._load(binding, slot)
         following = index + 1
-        if self.load_stream is not None and self.has_prefill and following < len(self.bindings):
-            # Snapshot past computation before the caller submits this layer's
-            # MoE. Load the next layer into the other buffer concurrently.
-            if self.owners[1 - slot] is not self.bindings[following]:
-                self.load_stream.wait_stream(self.compute_stream)
-                self.inflight = True
-                self._load(self.bindings[following], 1 - slot, stream=self.load_stream)
+        if self.load_stream is not None and self.has_prefill:
+            # Snapshot past computation before the caller submits this MoE.
+            if following < len(self.bindings):
+                self._prefetch(self.bindings[following], 1 - slot)
+            elif self.wrap_prefetch and len(self.bindings) > len(self.buffers):
+                self._prefetch(self.bindings[0], 1 - slot)
         return self.buffers[slot], host_loads
+
+    def finish_layer(self, binding: LayerOffloadBinding) -> None:
+        """Reuse the final buffer only after the last MoE reader is enqueued."""
+        if (
+            not self.wrap_prefetch
+            or (self.static_policy is None and not self.has_prefill)
+            or self.load_stream is None
+            or len(self.bindings) <= len(self.buffers)
+            or binding is not self.bindings[-1]
+            or torch.npu.is_current_stream_capturing()
+        ):
+            return
+        if self.static_policy is not None:
+            # The consumer has already recorded slot_free on the compute stream.
+            slot = (len(self.bindings) - 1) % len(self.buffers)
+            self._load(self.bindings[slot], slot, stream=self.load_stream)
+            return
+        # Snapshot layer 0 readiness before making the loader wait for the
+        # final reader. Keep both copies on the stream drained before decode.
+        first_ready = self.load_stream.record_event()
+        self._prefetch(self.bindings[1], self.owners.index(binding))
+        self._first_ready = first_ready
+
+    @staticmethod
+    def expert_loads(binding, *, combined=True):
+        resident_ids = set(binding.slot_to_expert)
+        offset = 0 if combined else len(resident_ids)
+        host = tuple((i, i - offset) for i in range(binding.num_experts) if i not in resident_ids)
+        resident = tuple(enumerate(binding.slot_to_expert)) if combined else ()
+        return host, resident
 
     def _load(self, binding, slot, *, stream=None) -> int:
         if self.owners[slot] is binding:
             return 0
-        resident_ids = set(binding.slot_to_expert)
-        host_loads = tuple(
-            (expert_id, expert_id) for expert_id in range(binding.num_experts) if expert_id not in resident_ids
-        )
         # Invalidate before submission: even a partial transfer destroys the old layer.
         self.owners[slot] = None
+        if self.static_policy is not None:
+            self.inflight = stream is not None
+            self.static_policy.submit(binding, slot, stream)
+            self.owners[slot] = binding
+            return binding.num_rotating
+        host_loads, resident_loads = self.expert_loads(binding)
         TorchExpertTransfer.copy_experts(
             binding.adapter,
             binding.host_store,
@@ -514,7 +572,7 @@ class FullExpertPool:
             host_loads,
             binding.device,
             resident_weights=binding.resident,
-            resident_loads=tuple(enumerate(binding.slot_to_expert)),
+            resident_loads=resident_loads,
             stream=stream,
         )
         self.owners[slot] = binding
@@ -613,7 +671,19 @@ class ExpertOffloadManager:
             self.dspark_expert_pool.prepare_capture(input_batch)
 
     def shutdown(self) -> None:
+        self.full_pool.drain()
         self.unsubscribe_graph_streams()
+        pool = self.full_pool
+        if pool.static_policy is not None:
+            pool.static_policy.close()
+            for binding in self.bindings.values():
+                binding.manager = None
+            pool.owners.clear()
+            pool.bindings.clear()
+            pool.tensors = {}
+            pool.buffers.clear()
+            pool.static_policy = None
+            self.bindings.clear()
         self.dspark_expert_pool = None
 
     def capture_stream(self, _desc):
@@ -633,7 +703,8 @@ class ExpertOffloadManager:
     def _supports_graph_descriptor(self, desc) -> bool:
         """Bound distinct routes by the padded size, including dummy/padding rows."""
         return (
-            bool(self.bindings)
+            self.full_pool.static_policy is None
+            and bool(self.bindings)
             and desc.uniform_token_count is not None
             and desc.uniform_token_count > 0
             and desc.num_tokens % desc.uniform_token_count == 0
@@ -711,6 +782,8 @@ class ExpertOffloadManager:
         for binding in self.bindings.values():
             binding.manager = self
         self.full_pool.allocate(self.bindings.values())
+        if self.full_pool.static_policy is not None:
+            return
         device = next(iter(self.bindings.values())).device
         self.observation_tokens = torch.zeros(1, dtype=torch.int32, device=device)
 
@@ -767,9 +840,17 @@ class ExpertOffloadManager:
 def initialize_expert_offload(runner: NPUModelRunner) -> None:
     """Attach the manager and account for the shared pool after native loading."""
     expert_offload_manager = ExpertOffloadManager()
+    expert_offload_manager.full_pool.wrap_prefetch = runner.ascend_config.expert_offload_config.wrap_prefetch
     memory_allocated_before = torch.npu.memory_allocated(runner.device)
-    expert_offload_manager.initialize(runner.model)
-    expert_offload_manager.initialize_dspark_expert_pool(runner)
+    try:
+        expert_offload_manager.initialize(runner.model)
+        if expert_offload_manager.full_pool.static_policy is None:
+            expert_offload_manager.initialize_dspark_expert_pool(runner)
+    except BaseException:
+        # Pool allocation or descriptor construction may fail after native conversion.
+        if expert_offload_manager.full_pool.static_policy is not None:
+            expert_offload_manager.shutdown()
+        raise
     runner.model._expert_offload_manager = expert_offload_manager
     # The shared pool is allocated after the parent's loading profiler.
     runner.model_memory_usage += torch.npu.memory_allocated(runner.device) - memory_allocated_before

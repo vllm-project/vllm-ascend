@@ -48,11 +48,12 @@ class ExpertOffloadMoEMethod(AscendFusedMoEMethod):
     ) -> torch.Tensor:
         original_comm = _EXTRA_CTX.moe_comm_method
         try:
-            execution_layer, physical_topk_ids, execution_weights, execution_comm = (
-                layer._expert_offload_binding.prepare(layer, topk_ids, topk_weights)
+            binding = layer._expert_offload_binding
+            execution_layer, physical_topk_ids, execution_weights, execution_comm = binding.prepare(
+                layer, topk_ids, topk_weights
             )
             _EXTRA_CTX.moe_comm_method = execution_comm
-            return super().apply(
+            result = super().apply(
                 layer=execution_layer,
                 x=x,
                 topk_weights=execution_weights,
@@ -60,5 +61,7 @@ class ExpertOffloadMoEMethod(AscendFusedMoEMethod):
                 shared_experts=shared_experts,
                 shared_experts_input=shared_experts_input,
             )
+            binding.manager.full_pool.finish_layer(binding)
+            return result
         finally:
             _EXTRA_CTX.moe_comm_method = original_comm

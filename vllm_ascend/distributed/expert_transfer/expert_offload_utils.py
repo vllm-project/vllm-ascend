@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
@@ -10,8 +11,50 @@ import torch
 
 if TYPE_CHECKING:
     from vllm_ascend.distributed.expert_transfer.expert_offload_manager import ExpertOffloadManager
+    from vllm_ascend.distributed.expert_transfer.static_policy import StaticExpertPolicy
     from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
     from vllm_ascend.worker.v2.model_runner import NPUModelRunner
+
+
+EXPERTS_PER_HOST_CHUNK = 32
+
+_loading_policy: ContextVar[StaticExpertPolicy | None] = ContextVar("loading_static_experts", default=None)
+
+
+def static_enabled(config):
+    legacy = getattr(config, "expert_rotation_config", None)
+    options = getattr(config, "expert_offload_config", None)
+    return getattr(legacy, "enabled", False) is True or (
+        getattr(options, "enabled", False) is True and getattr(options, "residency_policy", None) == "static"
+    )
+
+
+def _enabled(config):
+    return static_enabled(config) or getattr(getattr(config, "expert_offload_config", None), "enabled", False) is True
+
+
+def loading_policy():
+    """Visible only during model construction. Each layer keeps its own policy reference."""
+    return _loading_policy.get()
+
+
+@contextmanager
+def loading(runner):
+    config = getattr(runner, "ascend_config", None)
+    if not static_enabled(config):
+        yield
+        return
+    from .static_policy import StaticExpertPolicy
+
+    policy = StaticExpertPolicy(config)
+    token = _loading_policy.set(policy)
+    try:
+        yield
+    except BaseException:
+        policy.close()
+        raise
+    finally:
+        _loading_policy.reset(token)
 
 
 class ExpertMapBuffer:
@@ -40,6 +83,36 @@ class PreparedExpertTensor:
     data: torch.Tensor
     expert_bytes: int
     extra_data: tuple[torch.Tensor, ...] = ()
+    first_local_expert: int = 0
+
+    def __post_init__(self):
+        if self.expert_bytes <= 0 or self.first_local_expert < 0:
+            raise ValueError("invalid expert size or host origin")
+        for index, chunk in enumerate((self.data, *self.extra_data)):
+            if (
+                chunk.dtype != torch.uint8
+                or chunk.device.type != "cpu"
+                or chunk.ndim != 2
+                or chunk.shape[1] != self.expert_bytes
+                or not chunk.is_contiguous()
+                or not 0 < chunk.shape[0] <= self.data.shape[0]
+                or (index < len(self.extra_data) and chunk.shape[0] != self.data.shape[0])
+            ):
+                raise ValueError("invalid expert storage chunk")
+
+    @classmethod
+    def allocate_pinned(cls, count: int, expert_bytes: int, *, first_local_expert: int = 0):
+        # Torch rounds large pinned allocations up to the next power of two.
+        chunks = tuple(
+            torch.empty(
+                (min(EXPERTS_PER_HOST_CHUNK, count - start), expert_bytes),
+                dtype=torch.uint8,
+                device="cpu",
+                pin_memory=True,
+            )
+            for start in range(0, count, EXPERTS_PER_HOST_CHUNK)
+        )
+        return cls(chunks[0], expert_bytes, chunks[1:], first_local_expert)
 
     @property
     def num_experts(self) -> int:
@@ -48,7 +121,10 @@ class PreparedExpertTensor:
         return self.data.shape[0] * len(self.extra_data) + self.extra_data[-1].shape[0]
 
     def source_chunk(self, expert_id: int) -> tuple[torch.Tensor, int]:
-        chunk_id, row = divmod(expert_id, self.data.shape[0])
+        offset = expert_id - self.first_local_expert
+        if not 0 <= offset < self.num_experts:
+            raise IndexError(f"local expert {expert_id} is outside prepared host storage")
+        chunk_id, row = divmod(offset, self.data.shape[0])
         chunk = self.data if chunk_id == 0 else self.extra_data[chunk_id - 1]
         return chunk, row
 
@@ -56,10 +132,11 @@ class PreparedExpertTensor:
 class ExpertWeightView:
     """Pass one consistent weight bundle to both GEMMs without rebinding Parameters."""
 
-    def __init__(self, layer, tensors: dict[str, torch.Tensor]):
+    def __init__(self, layer, tensors: dict[str, torch.Tensor], *, preserve_expert_map=False):
         self._layer = layer
         self.__dict__.update(tensors)
-        self.ascend_expert_map = None
+        if not preserve_expert_map:
+            self.ascend_expert_map = None
 
     def __getattr__(self, name):
         return getattr(self._layer, name)
@@ -67,9 +144,9 @@ class ExpertWeightView:
 
 @contextmanager
 def expert_offload_weights(layer, ascend_config):
-    """Keep native expert creation on CPU, then attach target-only offload."""
-    expert_offload_config = getattr(ascend_config, "expert_offload_config", None)
-    if expert_offload_config is None or not expert_offload_config.enabled:
+    """Select the placement before constructing the routed weights."""
+    layer._expert_rotation_enabled = False
+    if not _enabled(ascend_config):
         yield
         return
 
@@ -79,12 +156,23 @@ def expert_offload_weights(layer, ascend_config):
         yield
         return
 
+    if static_enabled(ascend_config):
+        # Native EP dispatch and the quant method must retain the full local map.
+        layer._expert_rotation_enabled = True
+        layer._initial_expert_policy = loading_policy()
+        try:
+            yield
+        finally:
+            del layer._initial_expert_policy
+        return
+
     with torch.device("cpu"):
         yield
 
     from .expert_offload_manager import LayerOffloadBinding
     from .expert_offload_method import ExpertOffloadMoEMethod
 
+    expert_offload_config = ascend_config.expert_offload_config
     layer.quant_method = ExpertOffloadMoEMethod(layer.quant_method, layer.moe_config, expert_offload_config)
     layer._expert_offload_binding = LayerOffloadBinding(layer, layer.quant_method.quant_method, expert_offload_config)
 
@@ -94,15 +182,13 @@ def get_manager(model: torch.nn.Module | None) -> ExpertOffloadManager | None:
 
 
 def validate_loading(runner: NPUModelRunner, load_dummy_weights: bool) -> None:
-    expert_offload_config = getattr(getattr(runner, "ascend_config", None), "expert_offload_config", None)
-    if load_dummy_weights and expert_offload_config is not None and expert_offload_config.enabled:
+    if load_dummy_weights and _enabled(getattr(runner, "ascend_config", None)):
         raise ValueError("expert offload requires checkpoint shard tracking; dummy checkpoint loading is unsupported")
 
 
 def initialize(runner: NPUModelRunner) -> None:
     """Initialize enabled offload after native warmup joins, before dumper setup."""
-    expert_offload_config = getattr(getattr(runner, "ascend_config", None), "expert_offload_config", None)
-    if expert_offload_config is None or not expert_offload_config.enabled:
+    if not _enabled(getattr(runner, "ascend_config", None)):
         return
 
     from .expert_offload_manager import initialize_expert_offload

@@ -709,6 +709,11 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         if lora_context is not None:
             sync_lora_context(self.quant_method, lora_context)
 
+        # Start the next transfer before routing. Publish the slot only for
+        # quant_method.apply, so a failure in prepare or top-k cannot leak it.
+        rotation_manager = getattr(self, "_expert_rotation_manager", None)
+        rotation_ctx = rotation_manager.make_runtime_ctx(self.moe_instance_id) if rotation_manager is not None else None
+
         num_source_tokens = hidden_states.shape[0]
         prepare_quant_type = self.quant_type
         if (
@@ -785,6 +790,9 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
                 )
         self.ascend_pertoken_scale = pertoken_scale
         self.ascend_mc2_mask = mc2_mask
+        if rotation_ctx is not None:
+            previous_rotation_ctx = _EXTRA_CTX.rotation_ctx
+            _EXTRA_CTX.rotation_ctx = rotation_ctx
         try:
             if mega_gate is None:
                 fused_experts_results: FusedExpertsResult = self.quant_method.apply(
@@ -809,6 +817,11 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         finally:
             self.ascend_pertoken_scale = None
             self.ascend_mc2_mask = None
+            if rotation_ctx is not None:
+                _EXTRA_CTX.rotation_ctx = previous_rotation_ctx
+                # An empty suffix or an exception can bypass the normal last reader.
+                if not rotation_ctx.consumed:
+                    rotation_ctx.manager.mark_slot_consumed(rotation_ctx, completed=False)
 
         eplb_state = self.router.eplb_state
         if eplb_state is not None:
