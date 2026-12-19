@@ -2545,7 +2545,7 @@ layerwise setting and topology.
       --enable-auto-tool-choice \
       --tool-call-parser glm47 \
       --reasoning-parser glm47 \
-      --additional-config '{"recompute_scheduler_enable":true,"enable_sparse_sfa_c8":true,"enable_sparse_li_c8":true,"enable_shared_expert_dp":true}' \
+      --additional-config '{"scheduler_config":{"recompute_scheduler_enable":true},"enable_shared_expert_dp":true}' \
       --speculative-config '{"num_speculative_tokens":3,"method":"deepseek_mtp","enforce_eager":true}' \
       --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
       --kv-transfer-config '{
@@ -2654,8 +2654,12 @@ layerwise setting and topology.
     Both roles use a 200,000-token maximum length and memory utilization 0.92.
     Prefill uses one MTP token and Decode uses three. Prefill uses eager mode,
     an 8,192-token batch budget and 64 sequences. Decode uses a 256-token
-    batch budget, 32 sequences, `FULL_DECODE_ONLY` graphs, sparse C8 options,
-    and recomputation scheduling.
+    batch budget, 32 sequences, `FULL_DECODE_ONLY` graphs, and recomputation scheduling.
+
+    In both the A2 and A3 examples, Prefill and Decode enable Sparse Flash
+    Attention C8 with `--kv-cache-dtype int8` and Lightning Indexer C8 with
+    `--attention_config.indexer_kv_dtype int8`. Neither role needs separate
+    C8 flags in `--additional-config`.
 
     <a id="glm53-a2-rc1-compatibility"></a>
 
