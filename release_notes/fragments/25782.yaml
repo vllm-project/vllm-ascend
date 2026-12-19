@@ -1,0 +1,6 @@
+pr: 25782
+entries:
+  - category: performance
+    text: Users running sliding-window DFlash2 workloads on Ascend NPUs can now skip projection work for context KV rows evicted from every draft KV group and use fused candidate scoring for supported selectors, with no configuration changes.
+  - category: bugfix
+    text: Fixed DFlash2 candidate selection when the target vocabulary is larger than the draft vocabulary, preventing target-only token IDs from reaching the draft selector.
