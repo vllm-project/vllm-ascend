@@ -40,10 +40,11 @@ def triton_rms_kernel(
         mask_row = mask_r[:, None]
         offset_hidden = offset_row[:, None] * hidden_state_stride_bs + offset_d[None, :]
 
-        x = tl.load(hidden_state_ptr + offset_hidden, mask=mask_row)
+        x = tl.load(hidden_state_ptr + offset_hidden, mask=mask_row, other=0.0)
+        x_fp32 = x.to(tl.float32)
 
-        variance = tl.sum(x * x, axis=-1) / DIM
-        output = x * tl.rsqrt(variance[:, None] + variance_epsilon)
+        variance = tl.sum(x_fp32 * x_fp32, axis=-1) / DIM
+        output = (x_fp32 * tl.rsqrt(variance[:, None] + variance_epsilon)).to(x.dtype)
 
         tl.store(norm_output_ptr + offset_hidden, output, mask=mask_row)
 
