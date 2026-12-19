@@ -14,6 +14,7 @@ from vllm.config import CacheConfig, CompilationConfig, KVTransferConfig, VllmCo
 from vllm.config.attention import AttentionConfig, HiSparseConfig
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.platforms.interface import Platform
+from vllm.transformers_utils.configs.kimi_k3 import KimiK3Config
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.attention.selector import AttentionSelectorConfig  # type: ignore
 from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder
@@ -227,11 +228,22 @@ def test_kimi_pooled_prefill_kernel_interleave(connector, backend, interleave, e
 
 
 @pytest.mark.parametrize(
-    "hf_config,cache_dtype",
-    [pytest.param(SimpleNamespace(), "fp8", id="no-capability"), pytest.param(KimiK31Config(), "int8", id="non-fp8")],
+    "hf_config,cache_dtype,connector",
+    [
+        pytest.param(SimpleNamespace(), "fp8", "MooncakeConnectorV2", id="unknown-model"),
+        pytest.param(KimiK3Config(), "fp8", "MooncakeConnectorV2", id="kimi-k3"),
+        pytest.param(
+            SimpleNamespace(model_type="kimi_k31", get_kv_transfer_kernel_block_size=Mock(return_value=128)),
+            "fp8",
+            "MooncakeConnectorV2",
+            id="instance-hook",
+        ),
+        pytest.param(KimiK31Config(), "int8", "MooncakeConnectorV2", id="non-fp8"),
+        pytest.param(KimiK31Config(), "fp8", "AscendStoreConnector", id="unsupported-connector"),
+    ],
 )
-def test_dcp_kernel_interleave_requires_model_layout(hf_config, cache_dtype):
-    config = _dcp_kv_transfer_config("MooncakeConnectorV2", block_size=768, interleave=128)
+def test_dcp_kernel_interleave_requires_model_layout(hf_config, cache_dtype, connector):
+    config = _dcp_kv_transfer_config(connector, block_size=768, interleave=128)
     config.model_config.architecture = "KimiK31ForConditionalGeneration"
     config.model_config.hf_config = hf_config
     config.cache_config.cache_dtype = cache_dtype
@@ -239,13 +251,15 @@ def test_dcp_kernel_interleave_requires_model_layout(hf_config, cache_dtype):
         _validate_initial_dcp_kv_interleave(config)
 
 
-def test_dcp_kernel_interleave_uses_declared_geometry():
+def test_dcp_kernel_interleave_uses_sfa_backend_block_size():
     config = _dcp_kv_transfer_config("MooncakePullConnector", block_size=768, interleave=128)
-    config.model_config.hf_config = SimpleNamespace(get_kv_transfer_kernel_block_size=Mock(return_value=256))
-    with pytest.raises(ValueError, match="kernel_block_size=256"):
+    config.model_config.hf_config = KimiK31Config()
+    config.cache_config.cache_dtype = "fp8"
+    with patch("vllm_ascend.attention.sfa_v1.AscendSFABackend.get_supported_kernel_block_sizes", return_value=[256]):
+        with pytest.raises(ValueError, match="kernel_block_size=256"):
+            _validate_initial_dcp_kv_interleave(config)
+        config.parallel_config.cp_kv_cache_interleave_size = 256
         _validate_initial_dcp_kv_interleave(config)
-    config.parallel_config.cp_kv_cache_interleave_size = 256
-    _validate_initial_dcp_kv_interleave(config)
 
 
 @pytest.mark.parametrize(

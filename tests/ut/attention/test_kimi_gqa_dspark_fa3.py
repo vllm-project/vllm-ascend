@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from vllm.transformers_utils.configs.kimi_k3 import KimiK3Config
 from vllm.v1.attention.selector import AttentionSelectorConfig
 
 from vllm_ascend import platform
@@ -19,7 +20,8 @@ from vllm_ascend.patch.platform.patch_kimi_k31_config import KimiK31Config
         ({}, True),
         ({"head_size": 128}, True),
         ({"model_type": "kimi-k31"}, True),
-        ({"supports_device_lengths": False}, False),
+        ({"target_cls": KimiK3Config}, False),
+        ({"target_cls": SimpleNamespace}, False),
         ({"device": AscendDeviceType.A2}, False),
         ({"device": AscendDeviceType.A5}, False),
         ({"model_tag": "backbone"}, False),
@@ -39,7 +41,7 @@ def test_kimi_gqa_dspark_fa3_routing(monkeypatch, overrides, expected):
         "has_config": True,
         "has_spec": True,
         "model_type": KimiK31Config.model_type,
-        "supports_device_lengths": KimiK31Config.supports_dspark_device_length_flash_attn,
+        "target_cls": KimiK31Config,
         "head_size": 64,
         "dtype": torch.bfloat16,
         "kv_cache_dtype": "bfloat16",
@@ -47,14 +49,9 @@ def test_kimi_gqa_dspark_fa3_routing(monkeypatch, overrides, expected):
         "use_dcp": False,
     } | overrides
 
-    target = SimpleNamespace(
-        dtype=torch.bfloat16,
-        hf_config=SimpleNamespace(
-            architectures=["KimiK31ForConditionalGeneration"],
-            model_type=options["model_type"],
-            supports_dspark_device_length_flash_attn=options["supports_device_lengths"],
-        ),
-    )
+    hf_config = options["target_cls"](architectures=["KimiK31ForConditionalGeneration"])
+    hf_config.model_type = options["model_type"]
+    target = SimpleNamespace(dtype=torch.bfloat16, hf_config=hf_config)
     config = SimpleNamespace(
         model_config=target,
         speculative_config=SimpleNamespace(
