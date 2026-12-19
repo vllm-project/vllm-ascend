@@ -1,8 +1,9 @@
 from unittest.mock import MagicMock, patch
 
+import pytest
 import torch
 from vllm.model_executor.layers.fused_moe import FusedMoeWeightScaleSupported
-from vllm.model_executor.layers.linear import ColumnParallelLinear
+from vllm.model_executor.layers.linear import ColumnParallelLinear, RowParallelLinear
 from vllm.model_executor.parameter import BlockQuantScaleParameter
 
 from tests.ut.base import TestBase
@@ -12,6 +13,7 @@ from vllm_ascend.quantization.method_adapters import (
     AscendLinearMethod,
     _make_mx_scale_weight_loader,
 )
+from vllm_ascend.quantization.methods import AscendW4A4MXFP4DynamicLinearMethod, AscendW8A8MXFP8DynamicLinearMethod
 from vllm_ascend.quantization.methods.base import AscendAttentionScheme, AscendLinearScheme, AscendMoEScheme
 
 MODULE = "vllm_ascend.quantization.method_adapters"
@@ -25,22 +27,38 @@ def _make_layer(tp_rank=0, tp_size=1):
     return layer
 
 
-def test_mx_scale_weight_loader_preserves_group_phase():
+@pytest.mark.parametrize("scheme_cls", [AscendW4A4MXFP4DynamicLinearMethod, AscendW8A8MXFP8DynamicLinearMethod])
+@pytest.mark.parametrize(
+    "width, tp_size, rank, first, end",
+    [
+        (528, 4, 3, 49, 66),  # The shard ends on a group boundary.
+        (536, 8, 1, 16, 34),  # Both boundary groups are shared with neighboring ranks.
+    ],
+)
+def test_mx_scale_weight_loader_preserves_group_phase(scheme_cls, width, tp_size, rank, first, end):
+    layer = RowParallelLinear.__new__(RowParallelLinear)
+    torch.nn.Module.__init__(layer)
+    layer.tp_rank, layer.tp_size = rank, tp_size
+    layer.input_size_per_partition = width
+    layer.skip_weight_nz_conversion = True
+    scheme = scheme_cls.__new__(scheme_cls)
+    scheme.group_size = 32
+    method = AscendLinearMethod(scheme)
     weight_loader = MagicMock()
-    param = torch.nn.Parameter(torch.empty(2, 17), requires_grad=False)
-    param.input_dim = 1
-    loader = _make_mx_scale_weight_loader(
-        weight_loader,
-        tp_rank=3,
-        input_size_per_partition=528,
-        group_size=32,
-    )
-    loaded_weight = torch.arange(2 * 66, dtype=torch.float32).reshape(2, 66)
-
-    loader(param, loaded_weight)
+    with patch(
+        "vllm_ascend.quantization.methods.w4a4.w4a4_mxfp4._use_compressed_tensors_mxfp4_weight_names",
+        return_value=False,
+    ):
+        method.create_weights(layer, width, [2], width * tp_size, 2, torch.bfloat16, weight_loader=weight_loader)
+    scales = torch.arange(1, width * tp_size // 32 + 1, dtype=torch.uint8).repeat(2, 1)
+    layer.weight_scale.weight_loader(layer.weight_scale, scales)
 
     weight_loader.assert_not_called()
-    torch.testing.assert_close(param, loaded_weight[:, 49:66])
+    torch.testing.assert_close(layer.weight_scale, scales[:, first:end])
+    method.process_weights_after_loading(layer)
+    # Pair padding must not replace a real scale in the final pair.
+    restored = layer.weight_scale.transpose(0, 1).flatten(1)
+    torch.testing.assert_close(restored[:, : end - first], scales[:, first:end])
 
 
 def test_mx_scale_weight_loader_accepts_pre_sharded_scale():
