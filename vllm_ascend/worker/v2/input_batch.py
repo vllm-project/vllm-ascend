@@ -141,11 +141,9 @@ class AscendInputBatch(InputBatch):
             input_batch.input_ids = input_buffers.input_ids[:num_tokens_after_padding]
             input_batch.positions = input_buffers.positions[:num_tokens_after_padding]
             input_batch.is_padding = input_buffers.is_padding[:num_tokens_after_padding]
-        # Main can reduce the number of active rows to preserve the uniform
-        # query length. Use the upstream schedule and zero the padded rows.
-        input_buffers.seq_lens_np[: input_batch.num_reqs] = input_batch.num_scheduled_tokens
-        input_buffers.seq_lens_np[input_batch.num_reqs :] = 0
-        seq_lens_np = input_buffers.seq_lens_np[: input_batch.num_reqs_after_padding]
+        # Core pads this CPU tensor and updates it in place in set_dummy_context.
+        # Keep a view so query lengths stay independent of synthetic KV history.
+        seq_lens_np = input_batch.seq_lens_cpu_upper_bound.numpy()
         update_cos_sin(input_batch.positions)
         base_fields = {field.name: getattr(input_batch, field.name) for field in fields(InputBatch)}
         return cls(
