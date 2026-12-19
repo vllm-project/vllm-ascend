@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""BF16, INT8 and MXFP8 PLE tables in CANN-registered host memory."""
+"""BF16, INT8, MXFP8, and globally scaled FP8 PLE tables in CANN-registered host memory."""
 
 import ctypes
 import hashlib
@@ -16,8 +16,13 @@ from vllm.config import get_current_vllm_config
 from vllm.distributed import get_engram_dp_group, get_etp_group, get_tp_group
 from vllm.distributed.parallel_state import in_the_same_node_as
 from vllm.logger import logger
-from vllm.models.qwen4_exp.common.ngram_embedding import Qwen4ExpPLEEmbedding, Qwen4ExpPLEPinnedHostEmbedding
+from vllm.models.qwen4_exp.common.ngram_embedding import (
+    Qwen4ExpPLEEmbedding,
+    Qwen4ExpPLEFp8EmbeddingMethod,
+    Qwen4ExpPLEPinnedHostEmbedding,
+)
 
+from vllm_ascend.device.hardware_profile import WeightFormat, get_current_hardware_profile
 from vllm_ascend.models.deepseek_v41.engram.npu import (
     CHUNK_ROWS,
     HostUvaBuffer,
@@ -217,21 +222,32 @@ def _fetch_ple_rows(reader, ids, output, vocab_start, vocab_end):
 @Qwen4ExpPLEPinnedHostEmbedding.register_oot
 class AscendPLEHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
     supports_prefetch = False
+    _fp8_global = False
+    _weight_dtype = torch.bfloat16
 
     def __init__(self, *args, **kwargs):
         self._host_table: HostUvaBuffer | SharedUvaBuffer | None = None
         method = kwargs.get("embedding_method")
         self._quantized = isinstance(method, AscendPLEQuantizedEmbeddingMethod)
+        self._fp8_global = isinstance(method, Qwen4ExpPLEFp8EmbeddingMethod)
         self._mxfp8 = isinstance(method, AscendPLEQuantizedEmbeddingMethod) and method.mxfp8
         self._scale_dtype = method.scale_dtype if isinstance(method, AscendPLEQuantizedEmbeddingMethod) else None
-        self._weight_dtype = (
-            method.weight_dtype if isinstance(method, AscendPLEQuantizedEmbeddingMethod) else torch.bfloat16
-        )
+        if isinstance(method, AscendPLEQuantizedEmbeddingMethod):
+            self._weight_dtype = method.weight_dtype
+        elif self._fp8_global:
+            self._weight_dtype = torch.float8_e4m3fn
+        else:
+            self._weight_dtype = torch.bfloat16
         if self._quantized:
             if get_etp_group().world_size != get_tp_group().world_size:
                 raise ValueError("Quantized PLE host lookup requires ETP=TP")
             if kwargs.get("params_dtype") != torch.bfloat16:
                 raise ValueError("Quantized PLE host lookup requires BF16 activations")
+        elif self._fp8_global:
+            if not get_current_hardware_profile().supports_weight_format(WeightFormat.FP8):
+                raise NotImplementedError("FP8 PLE host lookup requires Atlas A5 (native float8e4nv decode)")
+            if kwargs.get("params_dtype") != torch.bfloat16:
+                raise ValueError("FP8 PLE host lookup requires BF16 activations")
         self._shared_group = None
         self._shared_client = None
         self._shared_ptrs = None
@@ -240,7 +256,7 @@ class AscendPLEHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
         self._closing = False
         vllm_config = get_current_vllm_config()
         self._shared = shared_ple_config(vllm_config)
-        if self._shared is not None and self._quantized:
+        if self._shared is not None and (self._quantized or self._fp8_global):
             raise ValueError("Shared PLE requires BF16 weights")
         self._tracked_host_owner = register_host_offload_owner(self)
         config = vllm_config.engram_config
@@ -373,7 +389,7 @@ class AscendPLEHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
             client.close()
             self._shared_client = None
             self._shared_ptrs = None
-        if self._quantized and hasattr(self, "weight_scale"):
+        if (self._quantized or self._fp8_global) and hasattr(self, "weight_scale"):
             self.register_parameter("weight_scale", None)
         table = self._host_table
         if table is None:
@@ -387,7 +403,7 @@ class AscendPLEHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
         logger.info("PLE registered host table released")
 
     def allocate_embedding_weight(self, num_embeddings: int, embedding_dim: int, dtype: torch.dtype) -> torch.Tensor:
-        allowed = (self._weight_dtype, self._scale_dtype) if self._quantized else (torch.bfloat16,)
+        allowed = (self._weight_dtype, self._scale_dtype) if self._quantized else (self._weight_dtype,)
         if dtype not in allowed:
             raise ValueError(f"Unsupported PLE host storage dtype: {dtype}")
         if self._shared is not None:
@@ -459,7 +475,7 @@ class AscendPLEHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
             return self.prepared_rows[: input_ids.shape[0]]
         if shared is None and (self._host_table is None or self.weight is None):
             raise RuntimeError("PLE host table has been closed")
-        if self._quantized and self.weight_scale is None:
+        if (self._quantized or self._fp8_global) and getattr(self, "weight_scale", None) is None:
             raise RuntimeError("Quantized PLE host storage has been closed")
         expected_shape = (*input_ids.shape, self.embedding_dim)
         if output is None:
@@ -468,7 +484,7 @@ class AscendPLEHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
             tuple(output.shape) != expected_shape
             or output.dtype != torch.bfloat16
             or output.device != input_ids.device
-            or (self._quantized and not output.is_contiguous())
+            or ((self._quantized or self._fp8_global) and not output.is_contiguous())
         ):
             raise ValueError("PLE prefetch output must match the input shape, lookup dtype, and input device")
         if self._quantized:
@@ -495,6 +511,9 @@ class AscendPLEHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
                 ptrs = self._shared_ptrs
                 end = min(self.shard_indices.org_vocab_end_index, self._shared_checkpoint.rows)
                 chunk = self._shared_checkpoint.rows_per_mapping
+            lookup_kwargs: dict[str, bool] = {"global_rows": shared is not None}
+            if self._fp8_global:
+                lookup_kwargs["is_fp8"] = True
             ple_lookup.lookup(
                 ptrs,
                 input_ids,
@@ -502,6 +521,6 @@ class AscendPLEHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
                 self.shard_indices.org_vocab_start_index,
                 end,
                 chunk,
-                global_rows=shared is not None,
+                **lookup_kwargs,
             )
         return output

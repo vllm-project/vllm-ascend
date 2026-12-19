@@ -1,0 +1,12 @@
+pr: 24107
+entries:
+  - category: feature
+    text: >-
+      Added host-memory offload support on Atlas A5 for Qwen4 checkpoints using
+      globally scaled FP8 (E4M3FN) PLE embedding tables with BF16 activations,
+      including node-local DP shared host memory. Enable host offload with
+      `--engram-config '{"cpu_offload": true}'` (and optionally
+      `"dp_shared_memory": true` for co-located DP replicas); host offload is
+      disabled by default, and cross-service shared PLE remains BF16-only.
+    model: Qwen4
+    hardware: [A5]
