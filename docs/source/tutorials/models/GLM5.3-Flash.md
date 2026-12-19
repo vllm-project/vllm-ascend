@@ -1109,15 +1109,12 @@ For DP>1, the launcher executes the role script without filtering.
 
     Save the following script as `run_p.sh` on P0 and P1.
 
-    Prefill uses external DP load balancing. The launcher passes global DP
-    rank 0 on P0 and rank 1 on P1 as `$4`. Both engines pass
-    `--data-parallel-rank "$4"` to vLLM and expose an API. The launcher
-    starts one rank per node with `--dp-size-local 1`.
-
-    Do not combine `--data-parallel-rank` with the internal DP configuration
-    `--headless --data-parallel-start-rank 1` on P1. vLLM rejects this
-    combination with `Remote engine must not use --headless in external or hybrid dp lb mode`.
-    Decode also uses explicit DP ranks and API-serving engines.
+    Prefill uses external DP load balancing. The launcher starts one rank
+    per node with `--dp-size-local 1` and passes global DP rank 0 on P0
+    and rank 1 on P1 as `$4`. Keep `--data-parallel-rank "$4"` on both
+    nodes so each serves its own API. Do not add `--headless` or
+    `--data-parallel-start-rank` to either Prefill command. Decode also
+    uses explicit DP ranks and API-serving engines.
 
     ```shell
     #!/usr/bin/env bash
@@ -2213,14 +2210,38 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
     Send the [functional verification requests](#6-functional-verification)
     to the pool proxy on port `28000`.
 
-    Warm the pool with a prompt longer than one cache block. Repeat the
-    prefix through the proxy and use the logs to confirm that the second
-    request reached the other Prefill rank. Check for pool saves on the
-    first rank and lookups, loads and hits on the second. Compare
-    `vllm:ascend_store_load_get_keys_total` at the Prefill API metrics
-    endpoints before and after the repeat. A local prefix-cache hit alone
-    cannot demonstrate shared-pool reuse. Check the Decode logs for
-    successful Prefill-to-Decode transfers.
+    ##### Verify MemCache reuse across Prefill ranks
+
+    The proxy on port `28000` can send two consecutive requests to P0
+    when both Prefill ranks are idle. A local prefix-cache hit on P0
+    does not demonstrate that P1 can load the prefix from MemCache.
+
+    On P0, start two temporary proxies in separate terminals. Run the
+    proxy command above once per row with these four options replaced.
+    Keep the same Decode hosts and ports for both proxies.
+
+    | Request | `--host` | `--port` | `--prefiller-hosts` | `--prefiller-ports` |
+    | --- | --- | --- | --- | --- |
+    | Warm the pool on P0 | `127.0.0.1` | `28001` | `"<PREFILL_NODE0_IP>"` | `9081` |
+    | Load the prefix on P1 | `127.0.0.1` | `28002` | `"<PREFILL_NODE1_IP>"` | `9082` |
+
+    From the same container on P0, run the following checks without other
+    traffic on the Prefill ranks.
+
+    1. Send a [completion request](#6-functional-verification) to
+       `http://127.0.0.1:28001/v1/completions`. Replace the short sample
+       prompt with a new prompt that spans several cache blocks. Wait for
+       the request to finish and confirm in the P0 logs that the prefix
+       was saved to MemCache.
+    2. Record `vllm:ascend_store_load_get_keys_total` at
+       `http://<PREFILL_NODE1_IP>:9082/metrics`. Send the same request
+       to `http://127.0.0.1:28002/v1/completions`.
+    3. Confirm that the counter increased on P1 and that its logs show
+       a MemCache hit and a successful load. Check the Decode logs for
+       successful KV transfers from both Prefill ranks.
+
+    Stop the two temporary proxies when the check is complete. Continue
+    using port `28000` for normal traffic.
 
 ## 6 Functional Verification {: #6-functional-verification }
 
