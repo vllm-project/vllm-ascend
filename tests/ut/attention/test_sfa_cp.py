@@ -514,10 +514,8 @@ def test_sfa_backend_selects_dcp_subclass_and_layout_specific_builder(pcp_size, 
     )
     with (
         patch("vllm_ascend.attention.sfa_v1.get_current_vllm_config", return_value=config),
-        patch("vllm_ascend.attention.sfa_v1.get_ascend_config") as ascend_config,
         patch("vllm_ascend.attention.sfa_v1.enable_sfa_dcp", return_value=dcp_enabled),
     ):
-        ascend_config.return_value.sparse_kv_offload_config.enabled = False
         assert AscendSFABackend.get_impl_cls() is (AscendSFADCPImpl if dcp_enabled else AscendSFAImpl)
         expected = AscendSFAMetadataBuilder
         if dcp_enabled:
@@ -1177,7 +1175,6 @@ def test_native_pcp_dcp_packed_kv_preserves_gathered_payload_addresses(
     impl.q_a_layernorm = lambda values: values
     impl._q_proj_and_k_up_proj = Mock(return_value=(hidden.unsqueeze(1), hidden.unsqueeze(1)))
     impl.rope_single = lambda values, *_args: values
-    impl._prepare_indexer_metadata = Mock()
     impl.indexer = Mock(return_value=torch.zeros(len(local), 1, 1, dtype=torch.int32))
     impl._execute_sparse_flash_attention_process = Mock(return_value=hidden)
     impl._v_up_proj = lambda values: values
@@ -2321,7 +2318,6 @@ def _make_initialized_sfa_impl(pcp_size, dcp_size):
             return_value=SimpleNamespace(
                 enable_sparse_sfa_c8=False,
                 enable_sparse_sfa_turboquant=False,
-                sparse_kv_offload_config=SimpleNamespace(enabled=False),
             ),
         ),
         patch("vllm_ascend.attention.sfa_v1.is_rl_weight_update_enabled", return_value=False),
@@ -2551,7 +2547,6 @@ def test_sfa_forward_orders_cache_writes_and_collectives(
     impl.exec_kv = exec_kv
     impl._q_proj_and_k_up_proj = lambda value: (torch.ones(2, 1, 1), torch.ones(2, 1, 1))
     impl.rope_single = lambda value, cos, sin: value
-    impl._prepare_indexer_metadata = Mock()
 
     def indexer(*args, **kwargs):
         events.append("indexer")

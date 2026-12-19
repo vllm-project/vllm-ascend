@@ -9,8 +9,8 @@ Run in the approved runtime container, e.g.::
 The default geometry is the delivered K3.1 TP16 checkpoint and five-layer
 DSpark draft after platform Mamba alignment to 768 tokens. Dtype is explicit:
 select the value assigned by the installed draft-loading context. This uses
-the real MLA spec method and worker conversion; only attention-layer discovery
-and non-geometric global feature switches are supplied by the harness.
+the Ascend MLA layer, worker cache discovery and paired-cache planner with
+lightweight layer instances in place of model weights.
 """
 
 import argparse
@@ -26,9 +26,14 @@ def main():
     args = parser.parse_args()
 
     import torch
-    from vllm.model_executor.models.deepseek_v2 import DeepseekV32IndexerCache
-    from vllm.v1.kv_cache_interface import MambaSpec, MLAAttentionSpec
+    from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 
+    from vllm_ascend.attention.indexer import AscendSFAIndexerBackend, AscendSFAIndexerCache
+    from vllm_ascend.attention.mla_v1 import AscendMLAAttention, AscendMLABackend
+    from vllm_ascend.attention.sfa_v1 import AscendSFABackend
+    from vllm_ascend.attention.utils import get_sfa_qsfa_packed_head_dim
+    from vllm_ascend.core.kv_cache_compat import LegacyMambaSpec
+    from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
     from vllm_ascend.models.kimi_k3 import paired_sfa_cache
     from vllm_ascend.worker.v2 import attn_utils
 
@@ -46,14 +51,9 @@ def main():
         ),
         scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
     )
-    ascend_config = SimpleNamespace(
-        sparse_kv_offload_config=SimpleNamespace(enabled=False),
-        is_sparse_li_c8_layer=lambda name: True,
-        is_sparse_li_c4_layer=lambda name: False,
-    )
 
     def make_mla(name, cache_dtype, *, sparse):
-        layer = attn_utils.MLAAttention.__new__(attn_utils.MLAAttention)
+        layer = AscendMLAAttention.__new__(AscendMLAAttention)
         torch.nn.Module.__init__(layer)
         layer.layer_name = name
         layer.is_draft_layer = not sparse
@@ -63,6 +63,8 @@ def main():
         layer.kv_lora_rank = 512
         layer.qk_rope_head_dim = 64
         layer.kv_cache_dtype = cache_dtype
+        layer.attn_backend = AscendSFABackend if sparse else AscendMLABackend
+        layer.topk_buffer_width = None
         layer.sliding_window = None
         layer.indexer = object() if sparse else None
         # The delivered draft has neither dflash_config.causal nor
@@ -71,6 +73,9 @@ def main():
         layer.impl = SimpleNamespace(
             fa_quant_layer=False,
             dtype=torch.bfloat16,
+            kv_cache_dtype=cache_dtype,
+            c8_cache_dtype=torch.int8,
+            sfa_qsfa_packed_kv_head_dim=get_sfa_qsfa_packed_head_dim(layer.kv_lora_rank, layer.qk_rope_head_dim),
             enable_sparse_sfa_c8=sparse,
             enable_sparse_sfa_turboquant=False,
         )
@@ -78,17 +83,22 @@ def main():
 
     target = "language_model.model.layers.3.self_attn.attn"
     indexer_name = "language_model.model.layers.3.self_attn.indexer.k_cache"
-    indexer = DeepseekV32IndexerCache.__new__(DeepseekV32IndexerCache)
+    indexer = AscendSFAIndexerCache.__new__(AscendSFAIndexerCache)
     torch.nn.Module.__init__(indexer)
     indexer.is_draft_layer = False
-    indexer.get_kv_cache_spec = lambda cfg: MLAAttentionSpec(
-        block_size=cfg.cache_config.block_size,
+    indexer.cache_enabled = True
+    indexer.backend_cls = AscendSFAIndexerBackend
+    indexer.cache_spec = AscendSFAIndexerCacheSpec(
+        block_size=args.block_size,
+        cache_sparse_li_c8=True,
+        scale_dim=1,
+        scale_dtype=torch.float16,
         num_kv_heads=1,
         head_size=128,
         dtype=torch.int8,
         cache_dtype_str="int8",
     )
-    mamba = MambaSpec(
+    mamba = LegacyMambaSpec(
         block_size=args.block_size,
         shapes=((3, 2304), (6, 128, 128)),
         dtypes=(torch.bfloat16, torch.float32),
@@ -99,22 +109,19 @@ def main():
         target: make_mla(target, "int8", sparse=True),
         indexer_name: indexer,
         "language_model.model.layers.0.linear_attn": SimpleNamespace(
-            get_kv_cache_spec=lambda cfg: mamba, is_draft_layer=False
+            get_kv_cache_config=lambda cfg: MambaManager.layer_config(mamba), is_draft_layer=False
         ),
     }
     for index in range(5):
         name = f"model.layers.{93 + index}.self_attn.attn"
         layers[name] = make_mla(name, args.draft_cache_dtype, sparse=False)
 
-    with (
-        patch.object(attn_utils, "get_layers_from_vllm_config", return_value=layers),
-        patch.object(attn_utils, "enable_sfa_dcp_replicated_indexer", return_value=False),
-        patch.object(attn_utils, "enable_sfa", return_value=True),
-        patch.object(attn_utils, "get_ascend_config", return_value=ascend_config),
-    ):
+    with patch.object(attn_utils, "get_layers_from_vllm_config", return_value=layers):
         captured = attn_utils.get_kv_cache_spec(config)
 
-    assert captured, "Worker conversion did not produce cache specs"
+    assert captured.keys() == layers.keys(), "Worker conversion dropped a cache owner"
+    assert captured[target].cache_sparse_sfa_c8
+    assert all(captured[name].is_draft for name in layers if name.startswith("model.layers."))
     summary = {
         name: {
             "type": type(spec).__name__,

@@ -11,7 +11,6 @@ import pytest
 import torch
 import vllm.envs as envs_vllm
 from vllm.config import CacheConfig, CompilationConfig, KVTransferConfig, VllmConfig, set_current_vllm_config
-from vllm.config.attention import AttentionConfig, HiSparseConfig
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.platforms.interface import Platform
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
@@ -1500,23 +1499,6 @@ class TestNPUPlatform(TestBase):
                     self.platform.apply_config_platform_defaults(vllm_config)
 
                 self.assertEqual(pass_config.sp_min_token_num, 512)
-
-    def test_check_ascend_config_rejects_combining_hisparse_and_sparse_offload(self):
-        from vllm_ascend.platform import _check_ascend_config
-
-        vllm_config = self.mock_vllm_config()
-        ascend_config = self.mock_vllm_ascend_config()
-        vllm_config.attention_config = AttentionConfig(hisparse_config=HiSparseConfig())
-        ascend_config.sparse_kv_offload_config.enabled = True
-
-        with pytest.raises(ValueError, match="cannot be combined with HiSparse"):
-            _check_ascend_config(vllm_config, ascend_config)
-
-        ascend_config.sparse_kv_offload_config.enabled = False
-        _check_ascend_config(vllm_config, ascend_config)
-        vllm_config.attention_config = AttentionConfig()
-        ascend_config.sparse_kv_offload_config.enabled = True
-        _check_ascend_config(vllm_config, ascend_config)
 
     def test_check_ascend_config_finegrained_tp_requires_offload_connector(self):
         from vllm_ascend.platform import _check_ascend_config

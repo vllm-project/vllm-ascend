@@ -348,7 +348,6 @@ def test_existing_batch_hook_clears_stale_pool_before_a_failed_forward(load_hook
             "nullcontext": nullcontext,
             "HostMirrorConnector": type("HostMirrorConnector", (), {}),
             # This isolated runner owns no delayed-D2H buffers.
-            "d2h_retire": lambda *args: None,
         },
     )
     runner = runner_class()

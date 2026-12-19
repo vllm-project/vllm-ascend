@@ -44,7 +44,6 @@ across requests.
 | Host storage | Use eager Host mirroring. With PCP > 1, each worker has a private Host pool. |
 | Concurrent Host Pool Initialization | Initializing multiple HiSparse Host pools concurrently on the same host via MemFabric contends for contiguous host physical pages; `offload.initialize()` may fail even when total free host memory appears sufficient. |
 | TopK | The existing SFA requirement of divisibility by 128 applies. |
-| Feature mutual exclusion | HiSparse and `additional_config.sparse_kv_offload_config.enabled` cannot be enabled together. |
 
 If HiSparse Host pool initialization fails, check the MemFabric logs for `Try HalMemCreate failed ret:6`. See [FAQ 26](../../faqs.md#faq-host-pinned-memory-207001) for checks and recovery commands, including how to check the number of free 2 MB blocks and when to drop caches or compact memory.
 
@@ -98,7 +97,7 @@ For SFA serving with separate Prefill and Decode instances, pair `HiSparseConnec
 On both endpoints, set `transfer_backend` to `"memfabric"` in the Mooncake connector's
 `kv_connector_extra_config`. By default, Decode pulls KV. Set `use_layerwise` to `true`
 on both endpoints to push each layer from Prefill as it becomes ready, and use the
-[D-first proxy](layerwise_and_sparse_kv_cache_offloading.md#4-start-the-pd-proxy).
+[D-first proxy](layerwise_kv_cache_offloading.md#3-start-the-pd-proxy).
 
 #### Prefill DCP with HiSparse on Decode
 

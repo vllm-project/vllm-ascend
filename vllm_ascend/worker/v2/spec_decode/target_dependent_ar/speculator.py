@@ -40,7 +40,7 @@ from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
 )
 from vllm.v1.worker.utils import AttentionGroup
 
-from vllm_ascend.ascend_config import draft_config_context, get_ascend_config
+from vllm_ascend.ascend_config import draft_config_context
 from vllm_ascend.ascend_forward_context import mrv2_draft_routing_context
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
 from vllm_ascend.attention.context_parallel.common_cp import CPKVScope
@@ -61,7 +61,6 @@ from vllm_ascend.worker.v2.attn_utils import (
 from vllm_ascend.worker.v2.input_batch import AscendInputBuffers
 from vllm_ascend.worker.v2.spec_decode.draft_metadata import active_draft_request_count, draft_metadata_request_count
 from vllm_ascend.worker.v2.spec_decode.lmhead_tp_utils import LmheadTPDraftSamplingMixin
-from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.sparse_kv_offload import SparseKVOffloadMetadata
 
 if TYPE_CHECKING:
     from vllm_ascend.worker.v2.model_states.default import AscendModelState
@@ -124,13 +123,6 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         self.input_batch: InputBatch | None = None
         self._eplb_source_is_padding: torch.Tensor | None = None
         self._eplb_dummy_run = False
-        self._sparse_kv_offload_metadata = SparseKVOffloadMetadata(
-            enabled=get_ascend_config().sparse_kv_offload_config.enabled,
-            num_steps=self.num_speculative_steps,
-            max_num_reqs=self.max_num_reqs,
-            max_num_tokens=self.max_num_tokens,
-            device=device,
-        )
 
     def _init_dcp(self) -> None:
         self.dcp_size = self.draft_vllm_config.parallel_config.decode_context_parallel_size
@@ -624,11 +616,6 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
             # a PCP draft keeps short extends as decodes.
             is_prefilling = torch.zeros_like(is_prefilling)
 
-        # Upstream's uniform builder calls self._build_attn_metadata, so this
-        # single hook also covers graph capture and eager draft decode.
-        offload_kwargs = self._sparse_kv_offload_metadata.build_kwargs(
-            self.input_batch, self.model_state, num_reqs, batch_desc, query_start_loc_np, step
-        )
         with build_attn_metadata_factory(
             self.input_buffers.positions,
             batch_desc.num_tokens,
@@ -636,7 +623,6 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
             seq_lens_cpu=seq_lens_cpu,
             draft_index=step,
             parallel_config=self.draft_vllm_config.parallel_config,
-            offload_kwargs=offload_kwargs,
         ):
             attn_metadata = super()._build_attn_metadata(
                 num_reqs,

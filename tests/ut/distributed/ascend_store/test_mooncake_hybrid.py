@@ -460,7 +460,6 @@ class TestMooncakeHybrid(unittest.TestCase):
     def test_coordinator_queries_all_heads_using_mooncake_existence(self):
         scheduler = object.__new__(LayerwiseKVPoolScheduler)
         scheduler.sharded_mamba_group_ids = set()
-        scheduler.dspark_prefix_keys = None
         scheduler.num_mamba_speculative_blocks_by_group = {}
         scheduler.block_key_hybrid = True
         scheduler.layerwise_backend = mooncake_backend.MooncakeBackend

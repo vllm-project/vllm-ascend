@@ -19,7 +19,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import (
     get_sharded_mamba_group_ids,
 )
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.dspark_prefix_cache import DSparkPrefixKeys
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     get_layerwise_reuse_backing_bytes,
 )
@@ -62,8 +61,6 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
             )
         self.use_block_key_layerwise = use_layerwise and self.layerwise_data_plane == "block_key"
         self.use_layerwise_transfer = use_layerwise and self.layerwise_data_plane == "gva"
-        self.dspark_prefix_keys: DSparkPrefixKeys | None = None
-        self.dspark_draft_only_group_ids = frozenset(getattr(kv_cache_config, "dspark_draft_only_group_ids", ()))
         super().__init__(vllm_config, use_layerwise, kv_cache_config)
         self.sharded_mamba_group_ids = get_sharded_mamba_group_ids(kv_cache_config)
         self.kvpp_size = (
@@ -507,20 +504,13 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         rank for sharded Mamba groups. PCP replicas share one object.
         """
         assert self.layerwise_keys is not None
-        draft_keys = self.dspark_prefix_keys
-        if draft_keys is not None and group_id in self.dspark_draft_only_group_ids:
-            # Draft-only groups have no ordinary layerwise target object.
-            return draft_keys.make_hit_check_keys(block_hash_hex)
         if getattr(self, "kvpp_size", 1) > 1:
             head_or_tp_ranks = self.kvpp_size
         elif group_id in self.sharded_mamba_group_ids or group_id in self.num_mamba_speculative_blocks_by_group:
             head_or_tp_ranks = self.tp_size
         else:
             head_or_tp_ranks = self.tp_size // self.put_step
-        keys = self.layerwise_keys.make_hit_check_keys(group_id, block_hash_hex, head_or_tp_ranks)
-        if draft_keys is not None:
-            keys.extend(draft_keys.make_hit_check_keys(block_hash_hex))
-        return keys
+        return self.layerwise_keys.make_hit_check_keys(group_id, block_hash_hex, head_or_tp_ranks)
 
     def _query_layerwise_block_hits(self, keys_by_block: list[list[str]]) -> list[bool]:
         """Probe backend readability and fold physical keys into block hits."""

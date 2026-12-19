@@ -550,7 +550,6 @@ def _make_decode_speculator() -> AscendTargetDependentARSpeculator:
     """Bare speculator pre-wired for decode-only metadata build tests."""
     speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
     speculator.supports_decode_metadata_update = False
-    speculator._sparse_kv_offload_metadata = SimpleNamespace(build_kwargs=MagicMock(return_value=None))
     speculator.model_state = object()
     speculator.input_batch = SimpleNamespace(is_prefilling_np=np.array([False, False]))
     speculator.input_buffers = SimpleNamespace(positions=torch.tensor([0, 1]))
@@ -589,7 +588,6 @@ def test_build_uniform_attn_metadata_sets_decode_only():
 
     assert result == {"draft": metadata}
     assert metadata.attn_state == AscendAttentionState.DecodeOnly
-    speculator._sparse_kv_offload_metadata.build_kwargs.assert_called_once()
     speculator._update_decode_attn_metadata.assert_called_once_with(
         {"draft": metadata},
         1,
@@ -610,7 +608,7 @@ def test_build_attn_metadata_sets_decode_only():
         patch(
             "vllm_ascend.worker.v2.spec_decode.target_dependent_ar.speculator.build_attn_metadata_factory",
             return_value=nullcontext(),
-        ),
+        ) as factory,
         patch.object(
             TargetDependentARSpeculator,
             "_build_attn_metadata",
@@ -627,48 +625,9 @@ def test_build_attn_metadata_sets_decode_only():
 
     assert result == {"draft": metadata}
     assert metadata.attn_state == AscendAttentionState.DecodeOnly
+    assert factory.call_args.kwargs["draft_index"] == 1
     parent_build.assert_called_once()
-    speculator._sparse_kv_offload_metadata.build_kwargs.assert_called_once()
     speculator._update_decode_attn_metadata.assert_not_called()
-
-
-def test_build_attn_metadata_delegates_offload_kwargs_once():
-    """Pass the helper's exact result to the factory before the parent build."""
-    speculator = _make_decode_speculator()
-    offload_kwargs = {"req_ids_tensor": torch.tensor([7, 8]), "copy_sfa_draft_index": 1}
-    calls = []
-
-    def prepare(*args):
-        calls.append("offload")
-        return offload_kwargs
-
-    def factory(*args, **kwargs):
-        calls.append("factory")
-        assert kwargs["offload_kwargs"] is offload_kwargs
-        assert kwargs["draft_index"] == 1
-        return nullcontext()
-
-    def parent(*args, **kwargs):
-        calls.append("parent")
-        return None
-
-    build_kwargs = MagicMock(side_effect=prepare)
-    speculator._sparse_kv_offload_metadata = SimpleNamespace(build_kwargs=build_kwargs)
-    batch_desc = SimpleNamespace(num_tokens=2)
-    query_start = np.array([0, 1, 2], dtype=np.int32)
-    seq_lens = torch.tensor([10, 20], dtype=torch.int32)
-
-    with (
-        patch(
-            "vllm_ascend.worker.v2.spec_decode.target_dependent_ar.speculator.build_attn_metadata_factory",
-            side_effect=factory,
-        ),
-        patch.object(TargetDependentARSpeculator, "_build_attn_metadata", side_effect=parent),
-    ):
-        assert speculator._build_attn_metadata(2, batch_desc, query_start, seq_lens, 1) is None
-
-    build_kwargs.assert_called_once_with(speculator.input_batch, speculator.model_state, 2, batch_desc, query_start, 1)
-    assert calls == ["offload", "factory", "parent"]
 
 
 def test_build_draft_attn_metadatas_prefill():

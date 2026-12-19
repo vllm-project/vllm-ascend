@@ -61,7 +61,6 @@ def _make_runner(*args, **kwargs):
     runner._is_diffusion_gemma = False
     runner.ascend_config = SimpleNamespace(
         scheduler_config=SimpleNamespace(),
-        sparse_kv_offload_config=SimpleNamespace(enabled=False),
         kvpp_config=SimpleNamespace(size=1),
     )
     runner.vllm_config = SimpleNamespace(
@@ -148,13 +147,6 @@ def _run_metadata_and_dp_skip_scopes(monkeypatch, dummy, profile, fail, lmhead_t
     monkeypatch.setattr(module + "skip_dp_coordination", lambda: scope("dp_skip"))
     runner.model_state.finish_execution.side_effect = lambda *, failed: events.append(("finish", failed))
 
-    def send_draft_kv(_output):
-        assert active == set()
-        events.append("draft")
-
-    draft_sender = Mock(side_effect=send_draft_kv)
-    monkeypatch.setattr(runner, "_maybe_send_draft_kv", draft_sender)
-
     def forward(_self, _output, **kwargs):
         expected_skip = base_can_skip and (not lmhead_tp or dcp_size > 1)
         assert active == ({"dp_skip"} if expected_skip else set())
@@ -174,13 +166,7 @@ def _run_metadata_and_dp_skip_scopes(monkeypatch, dummy, profile, fail, lmhead_t
     assert active == set()
     runner.model_state.finish_execution.assert_called_once_with(failed=fail)
 
-    expected = ["forward", ("finish", fail)]
-    if not (fail or dummy or profile):
-        expected.append("draft")
-        draft_sender.assert_called_once_with(scheduler_output)
-    else:
-        draft_sender.assert_not_called()
-    assert events == expected
+    assert events == ["forward", ("finish", fail)]
 
 
 @pytest.mark.parametrize(
@@ -952,13 +938,11 @@ def test_load_model_starts_dump_before_capture_in_graph_mode(load_dummy_weights,
     runner.device = torch.device("cpu")
     runner.model_memory_usage = 1000
 
-    aux_layers = (2, 4)
     with (
         patch.object(GPUModelRunner, "load_model") as parent_load_model,
         patch("vllm_ascend.worker.v2.model_runner.HAS_TILELANG", True),
         patch("vllm_ascend.ops.tilelang.kimi.kda_recoverssm.prepare_kda_verify") as prepare_verify,
         patch.object(torch.npu, "memory_allocated", side_effect=[100, 148]) as memory_allocated,
-        patch("vllm_ascend.worker.v2.model_runner.get_pd_dspark_aux_layer_ids", return_value=aux_layers),
         patch("vllm_ascend.model_executor.warmup.nz_warmup.start_nz_warm_thread") as start_nz,
         patch("vllm_ascend.model_executor.warmup.nz_warmup.join_nz_warm_thread") as join_nz,
     ):
@@ -970,7 +954,6 @@ def test_load_model_starts_dump_before_capture_in_graph_mode(load_dummy_weights,
         runner.load_model(load_dummy_weights, "load_arg", load_option=True)
 
     parent_load_model.assert_called_once_with(load_dummy_weights, "load_arg", load_option=True)
-    assert runner.pd_dspark_aux_layer_ids == aux_layers
     debugger.start.assert_called_once_with(runner.model)
     # The warmups must be started before weight I/O and joined before the
     # method returns, which is before memory profiling.
@@ -1004,7 +987,6 @@ def test_load_model_joins_warmups_when_weight_loading_fails():
 
     with (
         patch.object(GPUModelRunner, "load_model", side_effect=RuntimeError("OOM")),
-        patch("vllm_ascend.worker.v2.model_runner.get_pd_dspark_aux_layer_ids", return_value=()),
         patch("vllm_ascend.model_executor.warmup.nz_warmup.start_nz_warm_thread") as start_nz,
         patch("vllm_ascend.model_executor.warmup.nz_warmup.join_nz_warm_thread") as join_nz,
         pytest.raises(RuntimeError),
@@ -1138,7 +1120,6 @@ def test_load_model_original_profiler_counts_post_load_weights(monkeypatch, with
     monkeypatch.setattr("vllm_ascend.attention.mla_v1.get_offloader", NoopOffloader)
     monkeypatch.setattr("vllm_ascend.attention.mla_v1.maybe_trans_nz", lambda tensor: tensor)
     monkeypatch.setattr("vllm_ascend.attention.mla_v1.torch_npu.npu_format_cast", lambda tensor, _format: tensor)
-    monkeypatch.setattr("vllm_ascend.worker.v2.model_runner.get_pd_dspark_aux_layer_ids", lambda _config: ())
 
     runner.load_model()
 
@@ -1658,8 +1639,6 @@ def test_init_without_speculation(monkeypatch, use_pp, backend_name, env_buffer_
     assert not hasattr(runner.req_states, "num_computed_tokens_cpu")
     assert runner.input_buffers == "buf"
     assert runner.speculator is None
-    assert runner.pd_dspark_aux_layer_ids == ()
-    assert runner._dspark_prefill_progress == {}
     assert runner.sync_spec_pp_cpu_counts is False
     assert runner.decode_query_len == 1
     broadcast.assert_not_called()
@@ -1781,8 +1760,6 @@ def test_init_spec_pp_full_graph_and_speculator(method, scheduled_tokens):
     assert runner.use_aclgraph is True
     assert runner.use_aux_hidden_state_outputs is True
     assert runner.speculator is speculator
-    assert runner.pd_dspark_aux_layer_ids == ()
-    assert runner._dspark_prefill_progress == {}
     if method == "custom":
         assert len(registrations) == 1 and registrations[0] is runner.req_states
     elif method in ("ngram", "ngram_gpu"):
@@ -2083,55 +2060,6 @@ def test_profile_run_skips_mc2_dummy_without_capacity():
     ):
         runner.profile_run()
     runner._dummy_run.assert_not_called()
-
-
-def test_profile_run_reserves_sparse_offload_topk_buffers():
-    runner = _make_runner()
-    sparse_cfg = SimpleNamespace(enabled=True)
-    runner.ascend_config.sparse_kv_offload_config = sparse_cfg
-    runner.get_kv_cache_spec = MagicMock(return_value={"layer.0": "host-spec"})
-    with (
-        patch("vllm_ascend.worker.v2.model_runner.allocate_kv_offload_topk_profile_buffers") as reserve,
-        patch("vllm_ascend.worker.v2.model_runner.get_mc2_tokens_capacity", return_value=None),
-        patch("vllm_ascend.worker.v2.model_runner.override_mrv2_in_profile_run", return_value=nullcontext()),
-        patch.object(GPUModelRunner, "profile_run"),
-    ):
-        runner.profile_run()
-
-    reserve.assert_called_once_with({"layer.0": "host-spec"}, runner.vllm_config, sparse_cfg)
-
-
-def test_register_sparse_kv_caches_binds_fused_target_and_draft_layers():
-    class FakeSFAOffloadImpl:
-        def __init__(self, shared, skip_topk):
-            self.topk_indices_buffer = shared
-            self.skip_topk = skip_topk
-            self.lim_indexer_owner = None
-            self.bind_copy_sfa_kv_cache = MagicMock()
-
-    runner = _make_runner()
-    manager = MagicMock()
-    manager.offload_layer_names = ["target.layer", "draft.layer"]
-    runner.sparse_kv_offload_manager = manager
-    runner.ascend_config.sparse_kv_offload_config.use_fused_copy_sfa = True
-    shared = torch.zeros(1, dtype=torch.int32)
-    owner = FakeSFAOffloadImpl(shared, False)
-    follower = FakeSFAOffloadImpl(shared, True)
-    runner.compilation_config = SimpleNamespace(
-        static_forward_context={
-            "target.layer": SimpleNamespace(impl=owner),
-            "draft.layer": SimpleNamespace(impl=follower),
-        }
-    )
-    caches = {"target.layer": object(), "draft.layer": object()}
-
-    with patch("vllm_ascend.attention.sfa_kv_offload.AscendSFAKVOffloadImpl", FakeSFAOffloadImpl):
-        runner._register_sparse_kv_caches(caches)
-
-    manager.register_kv_caches.assert_called_once_with(caches)
-    assert follower.lim_indexer_owner is owner
-    owner.bind_copy_sfa_kv_cache.assert_called_once_with(manager, "target.layer")
-    follower.bind_copy_sfa_kv_cache.assert_called_once_with(manager, "draft.layer")
 
 
 def _prepare_inputs_runner(*, draft=False, full_cg=False, use_dcp=False, use_pp=False, rswa=False, speculator=False):
@@ -2685,29 +2613,6 @@ def test_init_kv_zero_meta_uses_tuple_aware_zeroer_without_mxfp8():
     assert runner.kv_block_zeroer is generic_cls.return_value
 
 
-def test_init_kv_zero_meta_excludes_only_registered_topk_components():
-    import vllm_ascend.worker.v2.model_runner as model_runner_mod
-
-    runner = NPUModelRunner.__new__(NPUModelRunner)
-    runner.vllm_config = SimpleNamespace(cache_config=SimpleNamespace(cache_dtype="auto"))
-    runner.device = torch.device("cpu")
-    runner.speculator = None
-    runner.attn_groups = []
-    runner.kernel_block_sizes = [128]
-    runner.compilation_config = SimpleNamespace(static_forward_context={})
-    runner.kv_cache_config = SimpleNamespace(num_blocks=5856)
-    runner.cache_config = SimpleNamespace(cache_dtype="auto")
-    exclusions = {("target", 4), ("target", 5), ("draft", 4), ("draft", 5)}
-    runner.sparse_kv_offload_manager = SimpleNamespace(get_topk_cache_components=Mock(return_value=exclusions))
-
-    with patch.object(model_runner_mod, "AscendV2KVBlockZeroer") as cls:
-        runner._init_kv_zero_meta()
-
-    runner.sparse_kv_offload_manager.get_topk_cache_components.assert_called_once_with()
-    assert cls.call_args.kwargs["excluded_cache_components"] == exclusions
-    assert "runner_only_attn_layers" not in cls.call_args.kwargs
-
-
 def test_invalid_dense_c8_binding_preserves_existing_cache():
     layer = make_mxfp_layer()
     layers = {"attn": layer}
@@ -3092,7 +2997,6 @@ def test_kimi_dflash2_device_lengths_skip_cpu_sync(draft_backend, dcp_size):
         "dcp_target_builder",
         "non_dcp_target_builder",
         "kv_transfer",
-        "sparse_offload",
         "adaptive",
     ],
 )
@@ -3119,8 +3023,6 @@ def test_kimi_dflash2_device_length_policy_falls_back(unsupported):
         runner.attn_groups[1][0].metadata_builders = [object.__new__(AscendSFADCPMetadataBuilder)]
     elif unsupported == "kv_transfer":
         runner.vllm_config.kv_transfer_config = object()
-    elif unsupported == "sparse_offload":
-        runner.ascend_config.sparse_kv_offload_config.enabled = True
     elif unsupported == "adaptive":
         runner.speculative_config.enable_adaptive_verification = True
     runner.initialize_spec_cpu_length_sync()
@@ -3214,7 +3116,6 @@ def test_m3_dspark_device_length_policy(m3_device_length_runner, architecture, e
         "pipeline_parallel_size",
         "prefill_context_parallel_size",
         "decode_context_parallel_size",
-        "sparse_offload",
         "adaptive",
         "pp_exact_counts",
     ],
@@ -3247,8 +3148,6 @@ def test_m3_dspark_device_length_policy_falls_back(m3_device_length_runner, unsu
         runner.speculator.attn_backends["draft.1"] = AscendAttentionBackend
     elif unsupported.endswith("parallel_size"):
         setattr(runner.parallel_config, unsupported, 2)
-    elif unsupported == "sparse_offload":
-        runner.ascend_config.sparse_kv_offload_config.enabled = True
     elif unsupported == "adaptive":
         spec.enable_adaptive_verification = True
     elif unsupported == "pp_exact_counts":
@@ -3291,7 +3190,6 @@ def test_glm_mla_dspark_flashmla_can_skip_cpu_length_sync(architecture, eager, k
         "pipeline_parallel_size",
         "prefill_context_parallel_size",
         "decode_context_parallel_size",
-        "sparse_offload",
         "adaptive",
         "pp_exact_counts",
     ],
@@ -3315,8 +3213,6 @@ def test_glm_mla_dspark_requires_cpu_length_sync(unsupported):
         runner.speculator.use_flashmla = False
     elif unsupported.endswith("parallel_size"):
         setattr(runner.parallel_config, unsupported, 2)
-    elif unsupported == "sparse_offload":
-        runner.ascend_config.sparse_kv_offload_config.enabled = True
     elif unsupported == "adaptive":
         runner.speculative_config.enable_adaptive_verification = True
     elif unsupported == "pp_exact_counts":
@@ -3356,7 +3252,6 @@ def test_kimi_k31_dspark_flashmla_device_lengths(eager, kv_role, local_tp):
         "no_backends",
         "pipeline_parallel_size",
         "prefill_context_parallel_size",
-        "sparse_offload",
         "adaptive",
         "pp_exact_counts",
     ],
@@ -3376,8 +3271,6 @@ def test_kimi_k31_dspark_keeps_exact_cpu_lengths_for_unsupported_consumers(unsup
         runner.speculator.attn_backends = {}
     elif unsupported.endswith("parallel_size"):
         setattr(runner.parallel_config, unsupported, 2)
-    elif unsupported == "sparse_offload":
-        runner.ascend_config.sparse_kv_offload_config.enabled = True
     elif unsupported == "adaptive":
         runner.speculative_config.enable_adaptive_verification = True
     elif unsupported == "pp_exact_counts":
@@ -3623,7 +3516,6 @@ def test_load_failure_closes_unpublished_host_owners(published_model, cleanup_fa
     with (
         patch.object(nz_warmup, "start_nz_warm_thread"),
         patch.object(nz_warmup, "join_nz_warm_thread") as join,
-        patch("vllm_ascend.worker.v2.model_runner.get_pd_dspark_aux_layer_ids"),
         patch.object(GPUModelRunner, "load_model", side_effect=fail_load),
         pytest.raises(ValueError) as caught,
     ):

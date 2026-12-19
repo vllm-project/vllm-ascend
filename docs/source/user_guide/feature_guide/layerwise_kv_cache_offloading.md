@@ -1,16 +1,12 @@
-# Layerwise and Sparse KV Cache Offloading Guide
+# Layerwise KV Cache Offloading Guide
 
 In a disaggregated Prefill/Decode (PD) deployment, layerwise Prefill offload
-reuses NPU KV buffers across layers on Prefill. Sparse Decode offload keeps the
-full main KV cache in Decode host memory and loads selected entries into NPU
-memory. Enable either feature according to the model and deployment.
+reuses NPU KV buffers across layers on Prefill. Decode keeps its active KV cache in NPU memory.
 
 For the underlying architecture and implementation details, see
-[Layerwise and Sparse KV Cache Offloading Design](../../developer_guide/Design_Documents/layerwise_and_sparse_kv_cache_offloading.md).
+[Layerwise KV Cache Offloading Design](../../developer_guide/Design_Documents/layerwise_kv_cache_offloading.md).
 
 ## Supported Models
-
-### Layerwise Prefill Offload
 
 The shared-buffer planner selects a reuse policy based on the text model's
 `model_type`. The table lists the Store backends for the documented model
@@ -24,16 +20,6 @@ configurations.
 | [DeepSeek-V4-Pro](../../tutorials/models/DeepSeek-V4-Pro.md) | `deepseek_v4` | MemCache |
 | [Qwen3.8-Flash-Next](../../tutorials/models/Qwen3.8-Flash-Next.md) (Qwen4Exp) | `qwen4_exp` or `qwen4_exp_text` | MemCache or Mooncake Store |
 
-### Sparse Decode Offload
-
-Examples of models for the SFA Remote D2H path on A3 include
-[GLM-5.2](../../tutorials/models/GLM5.2.md), and
-[DeepSeek-V3.2](../../tutorials/models/DeepSeek-V3.2.md).
-Use an SFA model with `index_topk`, no `compress_ratios`, and a BF16 main KV
-cache. DeepSeek-V3.2 can use sparse Decode offload with resident Prefill KV
-buffers. To enable both features, use a model that meets the requirements
-for both, such as GLM-5.2 with BF16 main KV.
-
 ## 1. Preparation
 
 ### Prefill Nodes
@@ -45,8 +31,6 @@ For models with multiple cache groups, see
 cache layout and deployment requirements.
 For MemCache, follow the [MemCache setup](kv_cache_pool_ascend_store.md#scenario-2-memcache-backend)
 for your hardware. This example uses Device UB on 950PR and 950DT Products.
-If you combine layerwise Prefill offload with sparse Decode offload on A3 as described
-in section 3, use the A3 MemCache settings from that guide.
 
 === "950PR and 950DT Products (Device UB)"
 
@@ -89,11 +73,6 @@ Start the standalone provider and verify that it registers capacity before
 starting vLLM. For each vLLM worker, set both
 `ock.mmc.local_service.dram.size` and `ock.mmc.local_service.hbm.size` to
 `0GB`, and set `ock.mmc.local_service.storage.enabled` to `false`.
-
-### Decode Nodes
-
-When using sparse Decode offload, reserve host memory and control ports on
-Decode as described in [section 3](#3-sparse-kv-cache-offload-on-decode).
 
 ## 2. Layerwise KV Cache Offload on Prefill
 
@@ -143,8 +122,7 @@ deployment. Add these options to the Prefill launch command.
 }'
 ```
 
-Leave sparse Decode offload disabled on both endpoints. Configure the
-layerwise PD connector on Decode as follows.
+Configure the layerwise PD connector on Decode as follows.
 
 ```bash
 --kv-transfer-config '{
@@ -215,73 +193,7 @@ The following log confirms that buffer reuse is enabled:
 Layerwise reuse uses one ...-byte device backing; independent layers=...
 ```
 
-## 3. Sparse KV Cache Offload on Decode {: #3-sparse-kv-cache-offload-on-decode }
-
-<span id="3-decodekv"></span>
-
-Requirements and limitations:
-
-- Sparse Decode offload requires A3 series nodes.
-- Use a disaggregated PD deployment and enable sparse offload on Decode.
-- Use BF16 for the main SFA KV cache. You can enable INT8 indexer KV separately
-  with `--attention_config.indexer_kv_dtype int8`.
-- Decode supports DP and TP. Set PP, PCP, and DCP to 1.
-- Sparse Decode offload and `PreemptOffloadConnector` are mutually exclusive,
-  including when the connector is configured inside `MultiConnector`.
-
-Use `SfaRemoteD2HConnector` on both endpoints for the Remote D2H path.
-Prefill TP must be a multiple of Decode TP. Pass the following object to
-`--kv-transfer-config` on Prefill when enabling sparse Decode offload alone.
-To also enable Prefill offload on an eligible model, use the Prefill
-`MultiConnector` example from section 2 and replace its Mooncake PD child
-with this object. Keep the `AscendStoreConnector` child configured for MemCache.
-
-```json
-{"kv_connector": "SfaRemoteD2HConnector", "kv_role": "kv_producer"}
-```
-
-Decode uses its own host memory pool. Merge the sparse settings into
-`--additional-config` and use the following Decode transfer configuration.
-
-```bash
---additional-config '{
-    "sparse_kv_offload_config": {
-        "enabled": true,
-        "dram_size_per_dp_GB": 110
-    }
-}' \
---kv-transfer-config '{
-    "kv_connector": "SfaRemoteD2HConnector",
-    "kv_role": "kv_consumer",
-    "kv_port": 20050
-}'
-```
-
-On Decode, reserve
-`decode_data_parallel_size * decode_tensor_parallel_size` consecutive ports
-starting from `kv_port`.
-
-The following `sparse_kv_offload_config` options are supported:
-
-| Parameter | Description |
-| :--- | :--- |
-| `topk_buffer_size` | NPU hot-buffer capacity in tokens. The default `-1` resolves to `(1 + num_speculative_tokens) * 2048` (2048 with speculative decoding disabled). The resolved capacity must meet the model's `index_topk`. For the default Copy-SFA path, use a multiple of 256 from `(1 + num_speculative_tokens) * 2048` through 32512. |
-| `dram_size_per_dp_GB` | Host memory budget in GiB per DP group. The default is `110`. TP ranks within a DP group share a pool that must hold the full main KV cache. The total budget in GiB is approximately `dram_size_per_dp_GB * data_parallel_size`. |
-| `keep_device_kv_cache` | Defaults to `false`. Enable for debugging to retain the full KV cache in NPU memory. |
-| `store_port_base` | Defaults to `8500`. Base TCP port of the MemFabric shared offload store. The data parallel group `i` binds `store_port_base + i`. Independent services that share a network namespace must use distinct bases, otherwise they contend for the same endpoint. |
-
-If `offload.initialize failed` appears, check that MemFabric has enough
-contiguous host memory. See the prerequisite checks in the
-[MemCache backend guide](kv_cache_pool_ascend_store.md#scenario-2-memcache-backend).
-Reducing Decode DP or the host pool size per DP group lowers total host memory
-demand. Keep the pool large enough for the full main KV cache.
-
-For sparse Decode offload using Mooncake V2 in pull mode, see
-[Mooncake V2 with SFA KV Offload](mooncake_sfa_v2.md).
-
-## 4. Start the PD Proxy {: #4-start-the-pd-proxy }
-
-<span id="4-pd"></span>
+## 3. Start the PD Proxy {: #3-start-the-pd-proxy }
 
 Start Prefill and Decode with the matching connector configurations for your
 deployment. After both nodes are ready, start the layerwise proxy. It sends

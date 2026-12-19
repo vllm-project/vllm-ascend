@@ -56,14 +56,9 @@ def can_skip_qwen_cpu_length_sync(runner: Any) -> bool:
         ):
             return False
 
-        # CP partitions CPU length metadata into local cache rows. Sparse KV
-        # offload uses exact computed-token boundaries to restore cache tails.
+        # CP partitions CPU length metadata into local cache rows.
         parallel = runner.parallel_config
-        if (
-            parallel.decode_context_parallel_size != 1
-            or parallel.prefill_context_parallel_size != 1
-            or config.sparse_kv_offload_config.enabled
-        ):
+        if parallel.decode_context_parallel_size != 1 or parallel.prefill_context_parallel_size != 1:
             return False
 
         if runner.supports_mm_inputs:

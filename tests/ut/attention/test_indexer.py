@@ -539,9 +539,13 @@ def test_pcp_indexer_gather_overlaps_q_before_cache_write(
     torch.nn.Module.__init__(indexer)
     indexer.pcp_size = 2
     indexer._is_pcp_decode_sharded = shard_decode
+    indexer._sharded_dcp = False
+    indexer.enable_sparse_li_c8 = key_dtype in (torch.int8, torch.float8_e4m3fn)
     indexer.enable_sparse_li_c4 = key_dtype == torch.uint8
+    indexer.use_torch_npu_lightning_indexer = False
+    indexer.topk_tokens = 1
     indexer._can_fuse_k_cache = Mock(return_value=False)
-    indexer.k_cache = SimpleNamespace(kv_cache=())
+    indexer.k_cache = SimpleNamespace(kv_cache=(torch.empty(8, 2, dtype=key_dtype),))
     indexer.wk_weights_proj = Mock()
     indexer.wq_b = Mock()
 
@@ -561,7 +565,7 @@ def test_pcp_indexer_gather_overlaps_q_before_cache_write(
     slots = torch.arange(8)
     indexer.forward_k = Mock(return_value=(key, scale, weights))
     query = torch.ones(4, 1, 2)
-    topk = torch.zeros(4, 1, 1, dtype=torch.int32)
+    selected = torch.zeros(4, 1, 1, dtype=torch.int32)
     events = []
 
     def project_q(*args):
@@ -611,10 +615,12 @@ def test_pcp_indexer_gather_overlaps_q_before_cache_write(
             torch.testing.assert_close(gathered.view(wire_dtype), expected)
         torch.testing.assert_close(write_slots, slots)
 
-    def select_topk(q, topk_weights, backend, metadata, q_scale):
+    def select_topk(q, q_scale, q_shape, topk_weights, cache, *args, topk):
         events.append("select")
         assert q is query and topk_weights is weights and q_scale is None
-        return topk
+        assert q_shape == query.shape and cache is indexer.k_cache.kv_cache
+        assert topk == indexer.topk_tokens
+        return selected
 
     indexer._forward_q = Mock(side_effect=project_q)
     indexer.write_cache = Mock(side_effect=write_cache)
@@ -630,11 +636,11 @@ def test_pcp_indexer_gather_overlaps_q_before_cache_write(
         actual_seq_lengths_key=torch.tensor([4]),
         num_decode_tokens=decode_tokens,
         pcp_partitioned=True,
-        topk_selector=select_topk,
     )
     group = SimpleNamespace(world_size=2)
     monkeypatch.setattr(indexer_module, "get_pcp_group", lambda: group)
     monkeypatch.setattr(indexer_module, "all_gather_async", gather_async)
+    monkeypatch.setattr(indexer_module.DeviceOperator, "indexer_select_post_process", select_topk)
     result = indexer(hidden, hidden, hidden, metadata, compute_topk=compute_topk)
 
     collectives = 1 if scale is None else 2
@@ -642,7 +648,7 @@ def test_pcp_indexer_gather_overlaps_q_before_cache_write(
     expected_events = ["launch"] * collectives + (["q"] if has_query else [])
     expected_events += ["wait"] * collectives + ["write"] + (["select"] if has_query else [])
     assert events == expected_events
-    assert result is (topk if has_query else None)
+    assert result is (selected if has_query else None)
 
 
 def test_c4_cache_write_preserves_packed_bytes(monkeypatch):

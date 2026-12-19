@@ -791,13 +791,6 @@ class AscendConfig:
                     "dynamic_max_step": 256
                 },
                 "decoder_append_prefill_enable": false
-            },
-            "sparse_kv_offload_config": {
-                "enabled": false,
-                "topk_buffer_size": -1,
-                "dram_size_per_dp_GB": 110,
-                "keep_device_kv_cache": false,
-                "store_port_base": 8500
             }
         }
 
@@ -907,7 +900,6 @@ class AscendConfig:
     xlite_graph_config: XliteGraphConfig = dataclasses.field(default_factory=lambda: XliteGraphConfig())
     finegrained_tp_config: FinegrainedTPConfig = dataclasses.field(default_factory=lambda: FinegrainedTPConfig())
     scheduler_config: SchedulerConfig = dataclasses.field(default_factory=lambda: SchedulerConfig())
-    sparse_kv_offload_config: Any = dataclasses.field(kw_only=True)
     kvpp_config: KVPPConfig = dataclasses.field(default_factory=KVPPConfig, kw_only=True)
     expert_offload_config: ExpertOffloadConfig = dataclasses.field(default_factory=ExpertOffloadConfig)
 
@@ -1198,7 +1190,6 @@ class AscendConfig:
         # otherwise enabled only for SFA + Lightning Indexer C8 on PD prefill
         # nodes.
         from vllm_ascend.utils import (
-            is_hif8_c8_kv_quant,
             model_uses_kpool_indexer,
             model_uses_sfa_sparse,
         )
@@ -1272,8 +1263,6 @@ class AscendConfig:
         # mix_placement mutex
         self._check_mix_placement()
 
-        # sparse KV offload vs packed SFA main cache mutex
-        self._validate_sparse_packed_kv_offload_compatibility(is_hif8_c8_kv_quant(vllm_config))
         if fallback_for_swiglu_limits:
             # Keep the derived flags until the mode-3 hardware and model checks have run.
             self._megamoe_supported = False
@@ -1390,13 +1379,6 @@ class AscendConfig:
             raise NotImplementedError(
                 "enable_fused_mc2=3 (MegaMoe shared-expert fusion) does not support latent-MoE models "
                 "such as Kimi K3. Set additional_config.enable_fused_mc2 to 0, 1, or 2."
-            )
-
-    def _validate_sparse_packed_kv_offload_compatibility(self, is_hif8_c8_kv_quant) -> None:
-        if self.sparse_kv_offload_config.enabled and (self.uses_packed_sfa_main_cache or is_hif8_c8_kv_quant):
-            raise NotImplementedError(
-                "Sparse KV offload does not support SFA main-cache quantization (C8, TQ4 or HIF8). "
-                "Sparse LI C8 is supported because the indexer cache remains device-resident."
             )
 
     @classmethod
@@ -2116,95 +2098,6 @@ class SchedulerConfig:
         return self
 
 
-@config
-class SparseKVOffloadConfig:
-    """
-    Configuration for the Sparse KV cache offloading.
-    """
-
-    enabled: bool = False
-    # -1 resolves to (1 + num_speculative_tokens) * 2048.
-    topk_buffer_size: int = -1
-    dram_size_per_dp_GB: int = 110
-    keep_device_kv_cache: bool = False
-    # Base TCP port of the MemFabric shared offload store. The data parallel
-    # group ``i`` binds ``store_port_base + i``. Independent services that share
-    # a network namespace must use distinct bases.
-    store_port_base: int = 8500
-    topk: int = dataclasses.field(default=0, init=False)
-    use_fused_overlap: bool = False
-
-    @property
-    def use_fused_copy_sfa(self) -> bool:
-        """Use fused LIM + Copy-SFA unless the overlap operator is selected."""
-        return self.enabled and not self.use_fused_overlap
-
-    @model_validator(mode="after")
-    def _validate_values(self):
-        if self.topk_buffer_size != -1 and self.topk_buffer_size <= 0:
-            raise ValueError("sparse_kv_offload_config.topk_buffer_size must be -1 or positive")
-        if self.dram_size_per_dp_GB <= 0:
-            raise ValueError("sparse_kv_offload_config.dram_size_per_dp_GB must be positive")
-        if not 1 <= self.store_port_base <= 65535:
-            raise ValueError("sparse_kv_offload_config.store_port_base must be a valid TCP port")
-        return self
-
-    @classmethod
-    def from_additional_config(cls, vllm_config: VllmConfig, user_config: Any) -> SparseKVOffloadConfig:
-        if not isinstance(user_config, dict):
-            raise ValueError(
-                f"additional_config.sparse_kv_offload_config must be a dict, got {type(user_config).__name__}."
-            )
-        config = cls(**user_config)  # type: ignore[call-arg]
-        if config.topk_buffer_size == -1:
-            speculative = getattr(vllm_config, "speculative_config", None)
-            num_speculative_tokens = speculative.num_speculative_tokens if speculative is not None else 0
-            config.topk_buffer_size = (1 + num_speculative_tokens) * 2048
-        config._validate_preconditions(vllm_config)
-        return config
-
-    def _validate_preconditions(self, vllm_config: VllmConfig) -> None:
-        if not self.enabled:
-            return
-
-        if is_950():
-            raise ValueError("Sparse KV offload is not supported on 950PR&950DT Products")
-
-        kv_transfer_config = vllm_config.kv_transfer_config
-        if kv_transfer_config is not None and kv_transfer_config.has_connector("PreemptOffloadConnector"):
-            raise ValueError("Sparse KV offload cannot be combined with PreemptOffloadConnector")
-
-        if hasattr(vllm_config.model_config.hf_text_config, "compress_ratios"):
-            raise ValueError("Sparse KV offload don't support compress now.")
-        if not hasattr(vllm_config.model_config.hf_text_config, "index_topk"):
-            raise ValueError("Sparse KV offload only support sparse attention model.")
-        parallel_config = vllm_config.parallel_config
-        if parallel_config.prefill_context_parallel_size * parallel_config.decode_context_parallel_size > 1:
-            raise ValueError("Sparse KV offload don't support context parallel now.")
-        if parallel_config.pipeline_parallel_size > 1:
-            raise ValueError("Sparse KV offload don't support pipeline parallel now.")
-        if self.keep_device_kv_cache:
-            logger.warning_once(
-                "Init sparse KV offload with keep_device_kv_cache enabled, "
-                "in this case we will still allocate device kv cache "
-                "and can not improve sequence length or batch_size. "
-                "You should only use it for debugging in PD colocate scenario."
-            )
-        else:
-            if vllm_config.kv_transfer_config is None or not vllm_config.kv_transfer_config.is_kv_consumer:
-                raise AssertionError(
-                    "Sparse KV offload is only supported in PD disaggregate scenario "
-                    "and can only be used in D node. For debugging in PD colocate scenario, "
-                    "you can enable keep_device_kv_cache."
-                )
-        self.topk = vllm_config.model_config.hf_text_config.index_topk
-        if self.topk_buffer_size < self.topk:
-            raise ValueError(
-                "sparse_kv_offload_config.topk_buffer_size must be >= topk, "
-                f"got topk_buffer_size={self.topk_buffer_size}, topk={self.topk}"
-            )
-
-
 _ASCEND_CONFIG: AscendConfig | None = None
 # Identity key for the singleton cache: the vllm_config that initialized it.
 # Private module state (not a field on AscendConfig) — replaces the former
@@ -2301,9 +2194,6 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
 
     # Pre-construct sub-configs that need precedence resolution or vllm_config.
     sched = SchedulerConfig.from_additional_config(additional_config)
-    sparse_kv = SparseKVOffloadConfig.from_additional_config(
-        vllm_config, additional_config.get("sparse_kv_offload_config", {})
-    )
     kvpp_config = KVPPConfig.from_vllm_config(vllm_config)
     # dump_config: keep the mutual-exclusion / materialize logic as a factory
     # pre-step; the resolved path is passed as the dump_config_path field.
@@ -2339,7 +2229,6 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
         "enable_flashcomm1",
         # injected fields (factory passes explicitly; a copy in additional_config would conflict)
         "scheduler_config",
-        "sparse_kv_offload_config",
         "eplb_config",
         # Factory-injected: derived from additional_config.enable_kvpp + TP.
         "enable_kvpp",
@@ -2389,7 +2278,6 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
 
     new_config = AscendConfig(  # type: ignore[call-arg]
         scheduler_config=sched,
-        sparse_kv_offload_config=sparse_kv,
         eplb_config=eplb_config,
         kvpp_config=kvpp_config,
         dump_config_path=dump_config_path,

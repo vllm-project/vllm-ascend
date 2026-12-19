@@ -197,7 +197,7 @@ def test_diffusion_parallel_config_is_validated_at_startup(architecture, pcp_siz
     end = next(
         i
         for i, node in enumerate(constructor.body)
-        if isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) == "self.sparse_kv_offload_manager"
+        if isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) == "self.kvpp"
     )
     code = compile(ast.Module(body=constructor.body[:end], type_ignores=[]), str(path), "exec")
     config = SimpleNamespace(parallel_config=SimpleNamespace(prefill_context_parallel_size=pcp_size))

@@ -343,15 +343,3 @@ def test_abort_clears_producer_tracker_and_ignores_late_done(path):
     assert replies[1] == b"ACK"
     assert not tracker.finished_requests and not tracker.reqs_to_process
     assert not tracker.delayed_free_requests and not sender.port_send_num
-
-
-def test_sfa_override_accepts_pull_metadata_snapshot():
-    execute = load_method(
-        "vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake_sfa/worker.py",
-        "MooncakeSFAPullRecvingThread",
-        "_execute_tp_transfer_bucket",
-    )
-    receiver = NS(_create_transfer_targets=Mock(return_value={}), _append_additional_reads=Mock())
-    requests: dict[str, object] = {}
-    execute(receiver, 0, 0, 0, 1, 1, 1, NS(), {}, metadata_snapshot=NS(), requests=requests)
-    assert receiver._append_additional_reads.call_args.args[4] is requests

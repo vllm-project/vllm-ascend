@@ -291,7 +291,6 @@ the model and hardware requirements in the relevant feature guide.
 | PCP (Prefill Context Parallel) | Supported. |
 | DCP (Decode Context Parallel) | Supported; use `MooncakeConnectorV2` for KV transfer. |
 | LayerSplit (KVPP) | Supported with eager or `PIECEWISE` execution; full graph modes cannot be combined with KVPP. An intermittent output-mismatch issue in the e2e test is under investigation. See the [KVPP guide](kvpp.md). |
-| KV offloading (Sparse KV Cache Offload) | Supported with the layerwise connector. |
 | Prefix caching | Supported. |
 | Pooling | Supported. |
 | KV Cache Pool | Supported. |
@@ -416,7 +415,6 @@ be balanced.
 ## Compatibility and Limitations
 
 - Xlite graph mode is not compatible with PP.
-- Sparse KV Cache Offload supports PP with the layerwise connector.
 - `MooncakeConnectorV1` currently requires the Decode-side PP size to be `1`.
 - For cross-node MoE deployments over RoCE, PP and DP cannot currently be
   enabled together because the `MoeDistributeDispatch` communication path does

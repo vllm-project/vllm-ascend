@@ -104,7 +104,6 @@ from vllm_ascend.device_allocator.camem import CaMemAllocator
 from vllm_ascend.device_allocator.sleep_mem_optimized import SleepWakeupManager
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbState
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
-from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import uses_sfa_dspark_kv_transfer
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import DEVICE_BUFFER_ALIGNMENT
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
     get_layerwise_ascend_store_config,
@@ -113,9 +112,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_pl
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     apply_layerwise_kv_cache_plan,
-)
-from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_manager import (
-    plan_sparse_kv_offload_memory,
 )
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
 from vllm_ascend.distributed.parallel_state import init_ascend_model_parallel
@@ -794,42 +790,6 @@ class NPUWorker(GPUWorker):
             self._static_kernel_runtime_initialized = True
         return model_runner
 
-    def _apply_kv_offload_decode_memory_constraints(
-        self,
-        available_device_memory_bytes: int,
-    ) -> int:
-        GiB = lambda b: b / GiB_bytes
-        sparse_kv_offload_config = get_ascend_config().sparse_kv_offload_config
-        if not sparse_kv_offload_config.enabled:
-            return int(available_device_memory_bytes)
-
-        kv_cache_spec = getattr(self, "kv_cache_spec", None) or self.get_kv_cache_spec()
-        dram_limit_bytes = int(sparse_kv_offload_config.dram_size_per_dp_GB * GiB_bytes)
-        budget = plan_sparse_kv_offload_memory(
-            kv_cache_spec=kv_cache_spec,
-            vllm_config=self.vllm_config,
-            available_device_memory_bytes=available_device_memory_bytes,
-            dram_limit_bytes=dram_limit_bytes,
-            keep_device_kv_cache=sparse_kv_offload_config.keep_device_kv_cache,
-        )
-        logger.info_once(
-            "Sparse KV offload memory plan: npu_limit=%d blocks, "
-            "dram_limit=%d blocks, workload_limit=%d blocks, "
-            "final=%d blocks (%s limited), planner=%.2f GiB, "
-            "host=%.2f GiB, device=%.2f GiB, alignment_reserve=%.2f GiB.",
-            budget.npu_limit_blocks,
-            budget.dram_limit_blocks,
-            budget.workload_limit_blocks,
-            budget.final_num_blocks,
-            budget.limiting_factor,
-            GiB(budget.final_planner_bytes),
-            GiB(budget.planned_host_bytes),
-            GiB(budget.planned_device_bytes),
-            GiB(budget.host_alignment_reserve_bytes),
-            scope="local",
-        )
-        return int(budget.final_planner_bytes)
-
     def _apply_kvpp_memory_budget(self, available_bytes: int) -> int:
         self.available_kv_cache_memory_bytes = available_bytes
         plan = self._kvpp_cache_allocation_plan
@@ -877,11 +837,9 @@ class NPUWorker(GPUWorker):
             )
             # Explicit and startup-plan budgets are physical bytes too. Apply
             # the same private multi-group allocation correction as profiling
-            # before the offload and KVPP budget conversions.
+            # before converting the KVPP budget.
             kv_cache_memory_bytes = self._scale_kv_cache_memory_for_multi_group(kv_cache_memory_bytes)
-            return self._apply_kvpp_memory_budget(
-                self._apply_kv_offload_decode_memory_constraints(kv_cache_memory_bytes)
-            )
+            return self._apply_kvpp_memory_budget(kv_cache_memory_bytes)
 
         # Execute a forward pass with dummy inputs to profile the memory usage
         # of the model.
@@ -934,9 +892,6 @@ class NPUWorker(GPUWorker):
         logger.debug(profile_result)
         logger.info_once(
             "Available KV cache memory: %.2f GiB", GiB(self.available_kv_cache_memory_bytes), scope="local"
-        )
-        self.available_kv_cache_memory_bytes = self._apply_kv_offload_decode_memory_constraints(
-            self.available_kv_cache_memory_bytes
         )
         return self._apply_kvpp_memory_budget(self.available_kv_cache_memory_bytes)
 
@@ -1477,8 +1432,6 @@ class NPUWorker(GPUWorker):
             if any(config.manager_cls is not FullAttentionManager for config in configs.values()):
                 raise ValueError("KVPP requires full-attention cache allocation.")
             self._record_kvpp_allocation({name: config.spec for name, config in configs.items()})
-        if get_ascend_config().sparse_kv_offload_config.enabled:
-            self.kv_cache_spec = {name: config.spec for name, config in configs.items()}
         return configs
 
     def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
@@ -1544,10 +1497,7 @@ class NPUWorker(GPUWorker):
             speculative is not None
             and speculative.method == "dspark"
             and speculator is not None
-            and (
-                uses_sfa_dspark_kv_transfer(self.vllm_config)
-                or get_layerwise_ascend_store_config(self.vllm_config.kv_transfer_config) is not None
-            )
+            and get_layerwise_ascend_store_config(self.vllm_config.kv_transfer_config) is not None
         ):
             # Connector construction must see loader-owned draft caches before
             # planning target layerwise scratch buffers or pool transfers.

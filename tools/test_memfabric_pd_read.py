@@ -18,9 +18,7 @@ Then run Decode on the peer machine::
         --role decode --local-ip 10.0.0.2 --prefill-ip 10.0.0.1 \
         --device-id 0
 
-The default destination is an aligned ``memfabric_hybrid.offload`` pinned CPU
-buffer, matching SparseKVOffloadManager. Use ``--dst-memory npu`` as an HBM to
-HBM control test.
+The Decode destination is an NPU buffer for an HBM-to-HBM read.
 """
 
 from __future__ import annotations
@@ -39,8 +37,6 @@ from typing import Any
 CONTROL_PORT = 29599
 DEFAULT_NUM_BYTES = 4 * 1024 * 1024
 DEFAULT_TIMEOUT_SECONDS = 120.0
-CPU_BUFFER_ALIGNMENT = 2 * 1024 * 1024
-GIB = 1024 * 1024 * 1024
 PATTERN_PERIOD = 251
 MAX_CONTROL_MESSAGE_BYTES = 64 * 1024
 
@@ -93,15 +89,9 @@ def _parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--dst-memory",
-        choices=("offload", "npu"),
-        default="offload",
-        help="Decode destination type; offload matches SparseKVOffloadManager.",
-    )
-    parser.add_argument(
-        "--dram-pool-gb",
-        type=_positive_int,
-        default=1,
-        help="Decode offload pool size in GiB (used only with --dst-memory offload).",
+        choices=("npu",),
+        default="npu",
+        help="Use NPU memory for the Decode destination.",
     )
     parser.add_argument(
         "--timeout",
@@ -201,32 +191,6 @@ def _connect_with_retry(host: str, port: int, timeout: float) -> socket.socket:
     raise TimeoutError(f"timed out connecting to {host}:{port}: {last_error}")
 
 
-def _allocate_offload_destination(torch, device_id: int, num_bytes: int, pool_gb: int):
-    try:
-        from memfabric_hybrid import offload
-    except ImportError as error:
-        raise RuntimeError("memfabric_hybrid.offload is required for CPU destination") from error
-
-    config = offload.OffloadConfig()
-    config.device_id = device_id
-    config.size = pool_gb * GIB
-    config.world_size = 1
-    config.rank_id = 0
-    offload.initialize(config)
-
-    backing = offload.empty(
-        [num_bytes + CPU_BUFFER_ALIGNMENT],
-        dtype=torch.uint8,
-        pin_memory=True,
-    )
-    offset = (-backing.data_ptr()) % CPU_BUFFER_ALIGNMENT
-    destination = backing[offset : offset + num_bytes]
-    destination.fill_(0xFF)
-    if destination.data_ptr() % CPU_BUFFER_ALIGNMENT != 0:
-        raise RuntimeError("failed to create a 2 MiB-aligned offload buffer")
-    return offload, backing, destination
-
-
 def _compare(torch, actual, expected) -> tuple[bool, str]:
     actual_cpu = actual.detach().cpu().contiguous()
     if torch.equal(actual_cpu, expected):
@@ -297,9 +261,6 @@ def _run_decode(args: argparse.Namespace) -> None:
     with _connect_with_retry(args.prefill_ip, args.control_port, args.timeout) as conn:
         conn.settimeout(args.timeout)
         engine = None
-        offload_module = None
-        backing = None
-        destination = None
         result = None
         operation_error = None
         try:
@@ -315,26 +276,14 @@ def _run_decode(args: argparse.Namespace) -> None:
             if metadata["sha256"] != expected_hash:
                 raise ValueError("Prefill metadata checksum does not match the test pattern")
 
-            if args.dst_memory == "offload":
-                offload_module, backing, destination = _allocate_offload_destination(
-                    torch,
-                    args.device_id,
-                    num_bytes,
-                    args.dram_pool_gb,
-                )
-            else:
-                destination = torch.full(
-                    (num_bytes,),
-                    0xFF,
-                    dtype=torch.uint8,
-                    device=f"npu:{args.device_id}",
-                )
-                backing = destination
-                torch.npu.synchronize()
+            destination = torch.full(
+                (num_bytes,),
+                0xFF,
+                dtype=torch.uint8,
+                device=f"npu:{args.device_id}",
+            )
+            torch.npu.synchronize()
 
-            # Match the production D-side order: SparseKVOffloadManager owns
-            # the CPU pool before the connector initializes its transfer
-            # engine. A pull destination is local and is not registered.
             _, engine = _new_transfer_engine("decode", args.local_ip, args.device_id)
             print(
                 f"[D] read: peer_session={metadata['session']}, "
@@ -365,21 +314,12 @@ def _run_decode(args: argparse.Namespace) -> None:
         except Exception as error:
             operation_error = error
 
-        cleanup_errors = []
         if engine is not None:
             try:
                 _shutdown_transfer_engine(engine)
             except Exception as error:
-                cleanup_errors.append(str(error))
-        del destination
-        del backing
-        if offload_module is not None:
-            try:
-                offload_module.uninitialize()
-            except Exception as error:
-                cleanup_errors.append(f"offload.uninitialize: {type(error).__name__}: {error}")
-        if cleanup_errors and operation_error is None:
-            operation_error = RuntimeError("; ".join(cleanup_errors))
+                if operation_error is None:
+                    operation_error = error
 
         if operation_error is not None:
             with contextlib.suppress(OSError):

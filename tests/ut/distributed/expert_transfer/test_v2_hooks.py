@@ -76,7 +76,6 @@ def make_runner(load_hook_class, *, manager=None, has_prefill=False):
             "execute_model",
             "gather_batch_req_state",
             "shutdown",
-            "_maybe_send_draft_kv",
         },
         Parent,
         {
@@ -89,13 +88,10 @@ def make_runner(load_hook_class, *, manager=None, has_prefill=False):
             "AscendInputBuffers": type("AscendInputBuffers", (), {}),
             "HostMirrorConnector": type("HostMirrorConnector", (), {}),
             "IntermediateTensors": type("IntermediateTensors", (), {}),
-            "get_pd_dspark_aux_layer_ids": lambda _vc: [9],
             # The stub parent creates no host-offload owners.
             "track_host_offload_owners": lambda: nullcontext([]),
             "has_kv_transfer_group": lambda: False,
             # D2H runner hooks: stubs so the isolated module resolves the import.
-            "d2h_retire": lambda runner, ids=None: 0,
-            "d2h_record_source_ready": lambda runner: False,
             "should_skip_allreduce_across_dp_group": lambda _vc, *, includes_draft_vote: False,
             "nullcontext": nullcontext,
             "lmhead_tp_enable": lambda: False,
@@ -122,7 +118,6 @@ def make_runner(load_hook_class, *, manager=None, has_prefill=False):
     )
     runner.model_state = SimpleNamespace(kvpp_is_dummy_run=False, finish_execution=Mock())
     runner.prompt_logprobs_worker = None
-    runner._maybe_send_draft_kv = Mock()
     runner.kvpp = SimpleNamespace(complete_forward=Mock())
     runner.adaptive_verification = None
     runner.speculator = None
@@ -140,7 +135,6 @@ def test_load_preserves_parent_contract_and_accounts_pool_memory(load_hook_class
     assert events == [("parent_load", False, ("extra",), {"reload": False})]
     manager.initialize.assert_called_once_with(runner.model)
     assert runner.model_memory_usage == 1064
-    assert runner.pd_dspark_aux_layer_ids == [9]
     manager.unsubscribe_graph_streams.side_effect = lambda: events.append("unsubscribe_reports")
     manager.shutdown.side_effect = lambda: manager.unsubscribe_graph_streams()
     runner.shutdown()
