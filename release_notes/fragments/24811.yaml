@@ -1,0 +1,6 @@
+pr: 24811
+entries:
+  - category: performance
+    text: >-
+      Reduced time per output token for eager BF16 HiSparse decode
+      when the model shares sparse attention indices across layers.
