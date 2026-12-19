@@ -897,6 +897,51 @@ guide_sections:
     the same service IP for `PREFILL_NODE_1` and `DECODE_NODE_1`.
     On 950DT, prepare `/etc/hixlep` before launching Docker.
 
+    #### A3 W8A8 single-host PD quick start
+
+    Select [A3 W8A8 direct 1P1D](?hardware=ascend_910c&variant=ascend_w8a8_a3&strategy=pd_cluster&preset=ascend_a3_pd).
+    Prepare the A3 container from the versioned tutorial and run the generated
+    Prefill and Decode commands in separate shells inside that container.
+    Set both endpoint addresses to the same service IP and use the matching
+    network interface for `IFACE_NAME`. The two role entries describe processes
+    on one physical host.
+
+    | Role | Visible device IDs | Parallelism | HTTP port | Mooncake base port |
+    | --- | --- | --- | --- | --- |
+    | Prefill | 4,5 | TP2 / DP1 | 30060 | 55440 |
+    | Decode | 6,7 | TP2 / DP1 | 30050 | 56460 |
+    | Pull proxy | — | — | 8000 | — |
+
+    In a third shell, set `LOCAL_SERVICE_IP` to that same address. From the
+    vLLM-Ascend repository root in the container, check both HTTP listeners
+    before launching the proxy:
+
+    ```bash
+    : "${LOCAL_SERVICE_IP:?Set LOCAL_SERVICE_IP to the worker service IP}"
+    for port in 30060 30050; do
+      curl --noproxy '*' -fsS "http://${LOCAL_SERVICE_IP}:${port}/health" || exit 1
+    done
+    python3 examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py \
+      --host "${LOCAL_SERVICE_IP}" --port 8000 \
+      --prefiller-hosts "${LOCAL_SERVICE_IP}" --prefiller-ports 30060 \
+      --decoder-hosts "${LOCAL_SERVICE_IP}" --decoder-ports 30050
+    ```
+
+    With the same address set in a client shell, send a request through the proxy:
+
+    ```bash
+    curl --noproxy '*' -fsS "http://${LOCAL_SERVICE_IP}:8000/v1/completions" \
+      -H 'Content-Type: application/json' \
+      -d '{"model":"qwen3.6","prompt":"The future of AI is","max_tokens":50,"temperature":0}'
+    ```
+
+    Check for a nonempty completion and inspect the worker and proxy logs for
+    KV transfer failures. For accuracy or throughput comparisons, keep the
+    checkpoint and workload fixed and compare against the colocated W8A8
+    baseline. Report TTFT, TPOT and request failures for the tested load.
+
+    #### Single-host PD with MemCache
+
     To test section 5.4, choose the matching 1P1D MemCache preset on the
     W8A8 (A3) or W8A8 MXFP8 (950DT) checkpoint. It places both workers on the same host and
     routes through port 8000. Source `memcache-env.sh` in each shell. Use
