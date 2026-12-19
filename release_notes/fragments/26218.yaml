@@ -1,0 +1,4 @@
+pr: 26218
+entries:
+  - category: bugfix
+    text: Qwen DFlash drafts now align their auxiliary projection with QuaRot targets whether they share vocabulary layers or supply their own. Draft-specific weights and token mappings are preserved.
