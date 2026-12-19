@@ -1,0 +1,7 @@
+pr: 26636
+entries:
+  - category: performance
+    text: >-
+      On a single Ascend 950 with graph mode enabled and LoRA disabled,
+      recurring CLEF Flash joint-schema requests can replay the decision
+      head to reduce warm inference latency. Results vary by request shape.
