@@ -1,0 +1,7 @@
+pr: 24260
+entries:
+  - category: performance
+    text: >-
+      DeepSeek V4.1 Flash does less per-token metadata work when prefill uses
+      `--swa-bounded-replay`.
+    model: deepseek-v4.1
