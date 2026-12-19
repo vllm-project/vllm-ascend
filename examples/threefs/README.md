@@ -23,26 +23,29 @@ Memcache daemon, Mooncake store, FUSE mount or extra local SSD cache.
 
 ## Build and run
 
-Run in this directory, with the modified AscendStore package on PYTHONPATH.
+Run from the repository root with the modified AscendStore package on PYTHONPATH.
+The [C++ bridge](../../csrc/threefs/bridge.cpp) has a standalone CMake target.
+Build it once with a C++20 compiler against the SDK used by the workers.
+The default vLLM-Ascend build does not require the SDK or ship this library.
 Set SDK, MODEL and THREEFS_LAUNCHER to absolute paths in the worker environment.
 
 ```bash
 set -euo pipefail
 : "${SDK:?}" "${MODEL:?}" "${THREEFS_LAUNCHER:?}"
 export THREEFS_LAUNCHER PYTHONHASHSEED=0
-export THREEFS_LIBRARY="$PWD/libthreefs.so"
+cmake -S csrc/threefs -B build/threefs -DTHREEFS_SDK_ROOT="$SDK" -DCMAKE_BUILD_TYPE=Release
+cmake --build build/threefs --target threefs
+export THREEFS_LIBRARY="$PWD/build/threefs/libthreefs.so"
 export THREEFS_TABLE=bench_demo
 export THREEFS_NAMESPACE="qwen3-8b-bf16-tp1-b128-$(date +%s)"
 export LD_LIBRARY_PATH="$SDK/lib:${LD_LIBRARY_PATH:-}"
 export VLLM_WORKER_MULTIPROC_METHOD=spawn
-g++ -std=c++20 -O2 -shared -fPIC -I "$SDK/include" bridge.cpp \
-  -L "$SDK/lib" -lhf3fs_kvcache -o "$THREEFS_LIBRARY"
 run=$(mktemp -d)
 for mode in baseline cold warm; do
-    python3 smoke.py "$mode" --model "$MODEL" --reference "$run/reference.json" \
+    python3 examples/threefs/smoke.py "$mode" --model "$MODEL" --reference "$run/reference.json" \
       2>&1 | tee -a "$run/trace.log"
 done
-python3 verify.py "$run/trace.log"
+python3 examples/threefs/verify.py "$run/trace.log"
 ```
 
 Keep the storage service running throughout. The first process generates
