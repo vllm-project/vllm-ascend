@@ -138,6 +138,9 @@ class AscendPCPManager(PCPManager):
     # publishes this before graph dispatch; partition_batch later receives the
     # same mask on AscendInputBatch and keeps the original request phase intact.
     _dispatch_prefill_runs_as_decode_np: np.ndarray | None = None
+    _sfa_topk: int = 0
+    # (global query offset, chunk width) pairs for the current partition only.
+    _sfa_regions: tuple[tuple[int, int], ...] = ()
 
     def __init__(
         self,
@@ -223,11 +226,25 @@ class AscendPCPManager(PCPManager):
         vllm_config: VllmConfig,
         kv_cache_config: KVCacheConfig,
         global_input_buffers: AscendInputBuffers,
+        *,
+        capped_attention_split: int | None = None,
     ) -> None:
         """Set runner state that upstream's constructor does not receive."""
         self.vllm_config = vllm_config
         self.kv_cache_config = kv_cache_config
         self.global_input_buffers = global_input_buffers
+
+        # A model-declared split needs four local rows and equal head/tail chunks.
+        self._sfa_topk = 0
+        if (
+            isinstance(capped_attention_split, int)
+            and capped_attention_split > 0
+            and capped_attention_split % (2 * self.pcp_world_size) == 0
+            and self.dcp_world_size == 1
+            and self._input_buffers is not None
+            and self._input_buffers.max_num_reqs >= 4
+        ):
+            self._sfa_topk = capped_attention_split
 
     def set_speculator(self, speculator: "DraftModelSpeculator") -> None:
         """Only target-dependent AR drafts consume the local prefill batch."""
@@ -290,6 +307,14 @@ class AscendPCPManager(PCPManager):
     def _iter_rank_chunks(
         self, rank: int, num_scheduled_tokens: np.ndarray, is_prefilling: np.ndarray
     ) -> Iterator[tuple[int, int, int]]:
+        if self._sfa_regions:
+            # Sparse attention work grows up to top-k, then stays constant.
+            # Mirror each region separately, keeping absolute query offsets.
+            tail_rank = 2 * self.pcp_world_size - 1 - rank
+            for start, width in self._sfa_regions:
+                yield 0, start + rank * width, width
+                yield 0, start + tail_rank * width, width
+            return
         if self.dcp_world_size <= 1:
             yield from super()._iter_rank_chunks(rank, num_scheduled_tokens, is_prefilling)
             return
@@ -409,7 +434,25 @@ class AscendPCPManager(PCPManager):
                 is_prefilling_np=effective_is_prefilling,
                 has_prefill=bool(effective_is_prefilling.any()),
             )
-        local_batch = super().partition_batch(partition_input, batch_desc)
+        # Keep dispatch sizing unchanged: both regions must divide evenly
+        # across the ranks. Avoid a short tail or a partial/cached prompt.
+        topk = self._sfa_topk
+        num_chunks = 2 * self.pcp_world_size
+        if (
+            topk
+            and input_batch.num_reqs == 1
+            and input_batch.num_tokens >= 2 * topk
+            and input_batch.num_tokens % num_chunks == 0
+            and input_batch.num_draft_tokens == 0
+            and effective_is_prefilling[0]
+            and input_batch.num_computed_tokens_np[0] == 0
+            and input_batch.num_tokens == input_batch.prefill_len_np[0]
+        ):
+            self._sfa_regions = ((0, topk // num_chunks), (topk, (input_batch.num_tokens - topk) // num_chunks))
+        try:
+            local_batch = super().partition_batch(partition_input, batch_desc)
+        finally:
+            self._sfa_regions = ()
         assert isinstance(local_batch, AscendInputBatch)
         self._global_batch = input_batch
 

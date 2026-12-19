@@ -207,6 +207,45 @@ def test_partition_refreshes_restore_and_write_indices_across_steps(dcp_size):
 
 
 @pytest.mark.parametrize(
+    "length,prompt_len,split,expected_rows",
+    [
+        (16384, 16384, 2048, 4),
+        (16384, 131072, 2048, 2),
+        (16385, 16385, 2048, 2),
+        (16384, 16384, None, 2),
+        (16384, 16384, 2047, 2),
+    ],
+)
+def test_pcp_balances_capped_attention_for_complete_aligned_prefill(length, prompt_len, split, expected_rows):
+    config = _make_pcp_config(CUDAGraphMode.NONE, sparse_mla=False)
+    config.parallel_config = ParallelConfig(prefill_context_parallel_size=16)
+    buffers = AscendInputBuffers(max_num_reqs=8, max_num_tokens=length, device=torch.device("cpu"))
+    batch = _make_policy_batch([length], [True])
+    batch.num_computed_tokens_np[:] = 0
+    batch.prefill_len_np[:] = prompt_len
+    batch.positions.copy_(torch.arange(length))
+    batch.seq_lens.fill_(length)
+    batch.seq_lens_cpu_upper_bound.fill_(length)
+    batch.seq_lens_np[:] = length
+    positions = []
+    for rank in range(config.parallel_config.prefill_context_parallel_size):
+        manager = _make_factory_pcp_manager(config, rank, batch_capacity=length)
+        manager.set_runner_state(config, KVCacheConfig(0, [], []), buffers, capped_attention_split=split)
+        expected_tokens = manager.get_num_tokens_for_dispatch(batch.num_scheduled_tokens, batch.is_prefilling_np)
+        with patch("vllm.v1.worker.gpu.pcp_manager.async_tensor_h2d", side_effect=_mock_async_copy_to_cpu):
+            local = _partition_batch(manager, batch)
+        assert local.num_reqs == expected_rows
+        assert local.num_tokens_after_padding == expected_tokens
+        positions.append(local.positions[: local.num_tokens].clone())
+
+    torch.testing.assert_close(torch.cat(positions).sort().values, batch.positions)
+    if expected_rows == 4:
+        visible = torch.stack(positions) + 1
+        assert visible.clamp_max(split).sum(1).unique().numel() == 1
+        assert visible.sum(1).unique().numel() == 1
+
+
+@pytest.mark.parametrize(
     "length,expected_chunks,expected_charge,expected_peak",
     [(16, 2, 2, 2), (17, 1, 17, 17), (23, 1, 23, 23), (24, 2, 4, 3), (225, 2, 30, 29), (226, 2, 30, 30)],
 )

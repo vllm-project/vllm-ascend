@@ -74,6 +74,11 @@ class AscendDeepSeekMTP(DeepSeekMTP):
 class AscendGlmMoeDsaForCausalLM(GlmMoeDsaForCausalLM):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__(vllm_config=vllm_config, prefix=prefix)
+        # With INT8 KV, sparse attention work stops growing at index_topk.
+        cache_config = getattr(vllm_config, "cache_config", None)
+        self.pcp_capped_attention_split = (
+            getattr(self.config, "index_topk", None) if getattr(cache_config, "cache_dtype", None) == "int8" else None
+        )
         if vllm_config.parallel_config.pipeline_parallel_size > 1:
             # EPLB maps and expert weights must describe the same local layers.
             self.num_moe_layers = len(self.moe_layers)
