@@ -351,8 +351,14 @@ ge::graphStatus GroupedMatmulSwigluQuantV2BaseTiling::DoOpTiling()
     tiling.SetBType(TPosition::GM, CubeFormat::NZ, matmul_tiling::DataType::DT_INT4);
     tiling.SetCType(TPosition::GM, CubeFormat::ND, matmul_tiling::DataType::DT_FLOAT16);
     tiling.SetBias(false);
-    tiling.SetShape(A8W4_BASEM, A8W4_BASEN, k_);
-    tiling.SetFixSplit(A8W4_BASEM, A8W4_BASEN, A8W4_BASEK);
+    const bool useSmallMA8W4BaseM =
+        isA8W4MSD_ && isNz_ && quantGroupNum_ == 1 && m_ > 0 && m_ <= 64;
+    const bool useSmallMA8W4BaseN =
+        useSmallMA8W4BaseM && m_ <= 16 && n_ >= 256 && (n_ % 128 == 0);
+    const int64_t baseM = useSmallMA8W4BaseM ? 32 : A8W4_BASEM;
+    const int64_t baseN = useSmallMA8W4BaseN ? 128 : A8W4_BASEN;
+    tiling.SetShape(baseM, baseN, k_);
+    tiling.SetFixSplit(baseM, baseN, A8W4_BASEK);
     tiling.SetOrgShape(m_, n_, k_);
     tiling.SetBufferSpace(-1, -1, -1);
     OP_CHECK_IF(tiling.GetTiling(tilingData_.mmTilingData) == -1,
@@ -360,8 +366,8 @@ ge::graphStatus GroupedMatmulSwigluQuantV2BaseTiling::DoOpTiling()
                                             "grouped_matmul_swiglu_quant_base_tiling, get tiling failed"),
                 return ge::GRAPH_FAILED);
     if (isA8W4MSD_ || isA4W4_) {
-        tilingData_.mmTilingData.set_baseM(A8W4_BASEM);
-        tilingData_.mmTilingData.set_baseN(A8W4_BASEN);
+        tilingData_.mmTilingData.set_baseM(baseM);
+        tilingData_.mmTilingData.set_baseN(baseN);
         tilingData_.mmTilingData.set_baseK(A8W4_BASEK);
         tilingData_.mmTilingData.set_dbL0B(DOUBLE_BUFFER);
         tilingData_.mmTilingData.set_stepKa(NUM_FOUR);
@@ -370,7 +376,6 @@ ge::graphStatus GroupedMatmulSwigluQuantV2BaseTiling::DoOpTiling()
         tilingData_.mmTilingData.set_depthB1(NUM_EIGHT);
         tilingData_.mmTilingData.set_stepM(1);
         tilingData_.mmTilingData.set_stepN(1);
-
     }
 
     usrWorkspaceLimit_ = USER_WORKSPACE_LIMIT;
@@ -415,6 +420,10 @@ ge::graphStatus GroupedMatmulSwigluQuantV2BaseTiling::DoOpTiling()
     isSplitWorkSpace_ = m_ > mLimit_ * DOUBLE_WORKSPACE_SPLIT;
     SetTilingKeyAndScheMode();
     FillTilingData();
+    if (useSmallMA8W4BaseM) {
+        tilingData_.gmmSwigluQuantV2BaseParams.set_baseM(baseM);
+        tilingData_.gmmSwigluQuantV2BaseParams.set_baseN(baseN);
+    }
     PrintTilingData();
     OP_LOGD(context_->GetNodeName(), "End Run GMM Swiglu Tiling.");
     return ge::GRAPH_SUCCESS;

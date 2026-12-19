@@ -47,6 +47,7 @@ private:
     // 后处理GMMA8W4PostProcess类
     GMMA8W4PostProcess postProcess;
     GlobalTensor<int64_t> groupListGM;
+    const __gm__ int64_t *groupListPtr = nullptr;
     __aicore__ inline void InitWorkSpaceSplitConfig(WorkSpaceSplitConfig &workspaceSplitConfig);
 
     __aicore__ inline void UpdateWorkSpaceSplitConfig(WorkSpaceSplitConfig &workspaceSplitConfig,
@@ -85,7 +86,11 @@ __aicore__ inline void GMMSwigluQuantPipelineSchedule<mmType>::Init(GM_ADDR x, G
     gmAddrParams.workSpaceOffset2 = gmmSwigluQuantV2BaseParams->workSpaceOffset1;
     gmAddrParams.workSpaceOffset3 =
         gmmSwigluQuantV2BaseParams->workSpaceOffset1 + gmmSwigluQuantV2BaseParams->workSpaceOffset2 / 2;
-    groupListGM.SetGlobalBuffer((__gm__ int64_t *)gmAddrParams.groupListGM);
+    groupListPtr = reinterpret_cast<const __gm__ int64_t *>(gmAddrParams.groupListGM);
+    groupListGM.SetGlobalBuffer((__gm__ int64_t *)gmAddrParams.groupListGM, gmmSwigluQuantV2->groupListLen);
+    // Invalidate scalar D-cache once at kernel entry so read-only groupList reads hit L1 cache
+    // instead of issuing per-element dcci via GlobalTensor::GetValue().
+    DataCacheCleanAndInvalid<int64_t, CacheLine::ENTIRE_DATA_CACHE, DcciDst::CACHELINE_OUT>(groupListGM);
     InitWorkSpaceSplitConfig(workspaceSplitConfig);
 }
 
@@ -96,6 +101,29 @@ __aicore__ inline void GMMSwigluQuantPipelineSchedule<mmType>::Process()
     preProcess.Init(gmAddrParams, gmmSwigluQuantV2BaseParams);
     midProcess.Init(gmAddrParams, gmmSwigluQuantV2BaseParams);
     postProcess.Init(gmAddrParams, gmmSwigluQuantV2BaseParams, gmmSwigluQuantV2);
+
+    if (workspaceSplitConfig.loopCount <= 0) {
+        if ASCEND_IS_AIV {
+            pipe->Destroy();
+        }
+        return;
+    }
+
+    if (workspaceSplitConfig.loopCount == 1) {
+        UpdateWorkSpaceSplitConfig(workspaceSplitConfig, 0);
+        preProcess.Process(workspaceSplitConfig, 0, pipe);
+        if ASCEND_IS_AIV {
+            pipe->Reset();
+        }
+        SyncAll<false>();
+        midProcess.Process(workspaceSplitConfig, 0);
+        SyncAll<false>();
+        postProcess.Process(workspaceSplitConfig, 0, pipe);
+        if ASCEND_IS_AIV {
+            pipe->Destroy();
+        }
+        return;
+    }
 
     // 1.前处理提前下发一次
     preProcess.Process(workspaceSplitConfig, 0, pipe);
@@ -143,11 +171,17 @@ __aicore__ inline void
 GMMSwigluQuantPipelineSchedule<mmType>::InitWorkSpaceSplitConfig(WorkSpaceSplitConfig &workspaceSplitConfig)
 {
     if (gmmSwigluQuantV2BaseParams->groupListType == 0) {
-        workspaceSplitConfig.M = groupListGM.GetValue(gmmSwigluQuantV2->groupListLen - 1);
+        workspaceSplitConfig.M = groupListPtr[gmmSwigluQuantV2->groupListLen - 1];
+    } else if (gmmSwigluQuantV2BaseParams->M <= gmmSwigluQuantV2BaseParams->mLimit) {
+        // When total input rows fit within a single workspace tile (M <= mLimit),
+        // sum(groupList) <= M <= mLimit guarantees loopCount <= 1 without forcing all
+        // AIC/AIV cores to serially sum groupList from GM before preProcess starts.
+        // Mid/post stages still honor the exact per-expert counts in groupList.
+        workspaceSplitConfig.M = gmmSwigluQuantV2BaseParams->M;
     } else {
         int64_t totalTmp = 0;
         for (uint32_t i = 0; i < gmmSwigluQuantV2->groupListLen; i++) {
-            totalTmp += groupListGM.GetValue(i);
+            totalTmp += groupListPtr[i];
         }
         workspaceSplitConfig.M = totalTmp;
     }
@@ -168,6 +202,15 @@ GMMSwigluQuantPipelineSchedule<mmType>::UpdateWorkSpaceSplitConfig(WorkSpaceSpli
 {
     if (workspaceSplitLoopIdx < 0)
         return;
+    if (workspaceSplitConfig.loopCount == 1) {
+        workspaceSplitConfig.leftMatrixStartIndex = 0;
+        workspaceSplitConfig.rightMatrixExpertStartIndex = 0;
+        workspaceSplitConfig.rightMatrixExpertEndIndex =
+            gmmSwigluQuantV2->groupListLen > 0 ? gmmSwigluQuantV2->groupListLen - 1 : 0;
+        workspaceSplitConfig.rightMatrixExpertNextStartIndex = gmmSwigluQuantV2->groupListLen;
+        workspaceSplitConfig.isLastLoop = true;
+        return;
+    }
     workspaceSplitConfig.leftMatrixStartIndex = workspaceSplitLoopIdx * gmmSwigluQuantV2BaseParams->mLimit;
     workspaceSplitConfig.rightMatrixExpertStartIndex = workspaceSplitConfig.rightMatrixExpertNextStartIndex;
     workspaceSplitConfig.rightMatrixExpertEndIndex = workspaceSplitConfig.rightMatrixExpertStartIndex;
@@ -178,32 +221,32 @@ GMMSwigluQuantPipelineSchedule<mmType>::UpdateWorkSpaceSplitConfig(WorkSpaceSpli
     int32_t nextTaskNumTmp = 0;
     if (gmmSwigluQuantV2BaseParams->groupListType == 1) {
         for (uint32_t i = 0; i < workspaceSplitConfig.rightMatrixExpertEndIndex; i++) {
-            curTaskNumTmp += groupListGM.GetValue(i);
+            curTaskNumTmp += groupListPtr[i];
         }
         if (workspaceSplitConfig.rightMatrixExpertEndIndex == 0) {
-            nextTaskNumTmp = groupListGM.GetValue(0);
+            nextTaskNumTmp = groupListPtr[0];
         } else {
             for (uint32_t i = 0; i < workspaceSplitConfig.rightMatrixExpertEndIndex; i++) {
-                nextTaskNumTmp += groupListGM.GetValue(i);
+                nextTaskNumTmp += groupListPtr[i];
             }
         }
     }
     while (workspaceSplitConfig.rightMatrixExpertEndIndex < gmmSwigluQuantV2->groupListLen) {
         if (gmmSwigluQuantV2BaseParams->groupListType == 0) {
-            curTaskNum = groupListGM.GetValue(workspaceSplitConfig.rightMatrixExpertEndIndex) -
+            curTaskNum = groupListPtr[workspaceSplitConfig.rightMatrixExpertEndIndex] -
                          workspaceSplitConfig.leftMatrixStartIndex;
         } else {
-            curTaskNumTmp += groupListGM.GetValue(workspaceSplitConfig.rightMatrixExpertEndIndex);
+            curTaskNumTmp += groupListPtr[workspaceSplitConfig.rightMatrixExpertEndIndex];
             curTaskNum = curTaskNumTmp - workspaceSplitConfig.leftMatrixStartIndex;
         }
         int32_t nextTaskIdx = workspaceSplitConfig.rightMatrixExpertEndIndex >= gmmSwigluQuantV2->groupListLen - 1 ?
                                   gmmSwigluQuantV2->groupListLen - 1 :
                                   workspaceSplitConfig.rightMatrixExpertEndIndex + 1;
         if (gmmSwigluQuantV2BaseParams->groupListType == 0) {
-            nextTaskNum = groupListGM.GetValue(nextTaskIdx) - workspaceSplitConfig.leftMatrixStartIndex;
+            nextTaskNum = groupListPtr[nextTaskIdx] - workspaceSplitConfig.leftMatrixStartIndex;
         } else {
             if (workspaceSplitConfig.rightMatrixExpertEndIndex < gmmSwigluQuantV2->groupListLen - 1) {
-                nextTaskNumTmp += groupListGM.GetValue(nextTaskIdx);
+                nextTaskNumTmp += groupListPtr[nextTaskIdx];
             }
             nextTaskNum = nextTaskNumTmp - workspaceSplitConfig.leftMatrixStartIndex;
         }
