@@ -41,6 +41,10 @@ variants:
         docker_ipc: host
         docker_ub: true
         docker_serve_command: vllm serve
+        extra_env:
+          VLLM_USE_V2_MODEL_RUNNER: '1'
+          HCCL_BUFFSIZE: '1024'
+          PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
         extra_args:
           - --trust-remote-code
           - --quantization
@@ -128,6 +132,9 @@ presets:
         spec_decoding: true
     env:
       ASCEND_LOCAL_COMM_RES: '{"version":"1.3"}'
+      HCCL_SOCKET_IFNAME: $IFACE_NAME
+      GLOO_SOCKET_IFNAME: $IFACE_NAME
+      TP_SOCKET_IFNAME: $IFACE_NAME
     roles:
       prefill:
         nodes: 1
@@ -141,6 +148,7 @@ presets:
         args: [--host, $PREFILL_NODE_1, --port, '8100', --data-parallel-rpc-port, '29500', --enforce-eager]
         env:
           VLLM_HOST_IP: $PREFILL_NODE_1
+          HCCL_IF_IP: $PREFILL_NODE_1
         remove_args: [--speculative-config]
         json_args:
           --compilation-config:
@@ -170,6 +178,7 @@ presets:
         args: [--host, $DECODE_NODE_1, --port, '8200', --data-parallel-rpc-port, '29501', --cudagraph-metrics]
         env:
           VLLM_HOST_IP: $DECODE_NODE_1
+          HCCL_IF_IP: $DECODE_NODE_1
           VLLM_USE_FASTOKENS: '1'
           PYTHONHASHSEED: '0'
         json_args:
@@ -192,7 +201,8 @@ presets:
     runbook: >-
       Use the prepared local W4A4 and W4A8 checkpoint directories in the
       respective serving commands. HIXL 9.1.0 or later discovers UB endpoints
-      automatically on both hosts. Use the rank-by-rank launch in the Guide
+      automatically on both hosts. Set IFACE_NAME to the local service network
+      interface for each host. Use the rank-by-rank launch in the Guide
       for per-rank HCCL port isolation and the MindIE Motor Coordinator for
       request routing. Keep KV Offload set to Off for direct PD transfer.
 
@@ -233,8 +243,10 @@ guide_sections:
     hosts. On each host, set `HY4_PD_RUNTIME` to the prepared runtime prefix
     that contains `bin/vllm`. Use HIXL 9.1.0 or later with automatic UB
     endpoint discovery on both hosts. Use the same unique `HY4_PD_ID` on both
-    hosts. Set `PREFILL_HOST_IP` and `DECODE_HOST_IP` to IPv4 addresses reachable from the
-    other host and the Coordinator. Verify host and NPU interconnects using the
+    hosts. Set `PREFILL_HOST_IP` and `DECODE_HOST_IP` to IPv4 addresses reachable
+    from the other host and the Coordinator. Set `IFACE_NAME` on each serving
+    host to its local service interface, matching the corresponding host IP.
+    Verify host and NPU interconnects using the
     [Ascend tutorial](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/HY4-Flash.html).
 
     ### Launch the Prefill and Decode ranks
@@ -252,6 +264,7 @@ guide_sections:
     set -euo pipefail
     : "${HY4_PD_RUNTIME:?Set the prepared HY4 PD runtime prefix}"
     : "${HY4_PD_ID:?Set a deployment identifier shared by both roles}"
+    : "${IFACE_NAME:?Set the local service network interface}"
 
     if [[ $# -ne 10 ]]; then
         echo "Usage: $0 ROLE DEVICE HTTP_PORT DP RANK HOST_IP RPC_PORT TP PCP PP" >&2
@@ -260,7 +273,11 @@ guide_sections:
     role=$1
     shift
     rank=$4
-    export VLLM_HOST_IP=$5
+    export VLLM_HOST_IP=$5 HCCL_IF_IP=$5
+    export HCCL_SOCKET_IFNAME="$IFACE_NAME" GLOO_SOCKET_IFNAME="$IFACE_NAME" TP_SOCKET_IFNAME="$IFACE_NAME"
+    export VLLM_USE_V2_MODEL_RUNNER=1
+    export HCCL_BUFFSIZE=1024
+    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
     case "$role" in
         prefill)
@@ -325,7 +342,7 @@ guide_sections:
       --api-server-count 1 --device-ids "$1" --enable-expert-parallel \
       --served-model-name hy4-flash --tool-call-parser hy_v4 \
       --reasoning-parser hy_v4 --enable-auto-tool-choice --trust-remote-code \
-      --quantization ascend --limit-mm-per-prompt '{"image":0,"video":0}' \
+      --dtype bfloat16 --quantization ascend --limit-mm-per-prompt '{"image":0,"video":0}' \
       --enable-hybrid-kv-cache-manager --enable-prefix-caching \
       --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
       --kv-cache-dtype fp8 --attention_config.indexer_kv_dtype fp8 \
