@@ -1,0 +1,10 @@
+pr: 24128
+entries:
+  - category: performance
+    text: >-
+      Enabled shared `/dev/shm` CPU offloading across TP ranks for replicated
+      HiSparse indexer caches when using native `OffloadingConnector`. Ranks
+      holding identical indexer pages now share one host mapping with a single
+      elected writer, scaling effective CPU offload capacity with TP
+      replication and eliminating duplicate D2H writes while keeping
+      multi-node rejection active for secondary-tier deployments.
