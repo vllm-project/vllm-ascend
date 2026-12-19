@@ -1,0 +1,7 @@
+pr: 26289
+entries:
+  - category: bugfix
+    text: >-
+      Compressed-tensors models now keep module and exclusion rules when
+      layer names change. With vLLM's regex prefix rewriting, excluded
+      vision layers stay unquantized after a model prefix is renamed.
