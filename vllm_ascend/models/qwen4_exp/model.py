@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING
 
 import torch
 from typing_extensions import Self
-from vllm.config import VllmConfig
+from vllm.config import CompilationMode, CUDAGraphMode, VllmConfig
 from vllm.distributed import get_pcp_group, get_pp_group, get_tp_group
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.models.interfaces import EagleModelMixin, SupportsEagle3
@@ -145,6 +145,19 @@ def filter_skipped_qsa_scales(
     return ((name, weight) for name, weight in weights if name not in skipped)
 
 
+def _can_gather_gdn_shards_in_order(vllm_config: VllmConfig) -> bool:
+    # Each PCP half must span whole TP shards. Without MoE SP the decoder
+    # also needs its HC collectives around the MLP.
+    parallel = vllm_config.parallel_config
+    compilation = vllm_config.compilation_config
+    return (
+        parallel.tensor_parallel_size % 2 == 0
+        and parallel.use_sequence_parallel_moe
+        and compilation.mode == CompilationMode.NONE
+        and compilation.cudagraph_mode == CUDAGraphMode.NONE
+    )
+
+
 class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
     """Qwen4Exp backbone with Ascend graph and DFlash2 auxiliary outputs."""
 
@@ -152,8 +165,14 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
         parallel = vllm_config.parallel_config
         use_pcp = parallel.prefill_context_parallel_size > 1
         head_parallel_group = None
+        input_group = None
         if use_pcp:
-            from vllm_ascend.ops.head_parallel import create_head_parallel_group, get_head_parallel_size
+            from vllm_ascend.attention.gdn import shard_gdn_heads_over_pcp
+            from vllm_ascend.ops.head_parallel import (
+                create_gdn_input_group,
+                create_head_parallel_group,
+                get_head_parallel_size,
+            )
 
             text_config = vllm_config.model_config.hf_text_config
             head_shards = get_head_parallel_size(parallel)
@@ -167,25 +186,31 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
                 and "linear_attention" in text_config.layer_types
             ):
                 head_parallel_group = create_head_parallel_group()
+                if _can_gather_gdn_shards_in_order(vllm_config):
+                    input_group = create_gdn_input_group(head_parallel_group, parallel.tensor_parallel_size)
         # PCP has separate cache and graph paths. Keep its scratch buffers private.
         self._share_qsa_topk_buffers = not use_pcp and not parallel.use_ubatching
         with share_target_topk_buffers(self._share_qsa_topk_buffers):
             super().__init__(vllm_config=vllm_config, prefix=prefix)
         self._head_parallel_group = head_parallel_group
+        self._gdn_input_group = input_group
         model_layers = self.layers[self.start_layer : self.end_layer]
         # The host metadata builder can prepare the first block-table column
         # once per step.  Opt every Qwen4Exp GDN layer into that shared vector
         # instead of slicing/copying it again in every CausalConv1d call.
         for layer in model_layers:
-            if hasattr(layer, "linear_attn"):
-                layer.linear_attn.use_contiguous_conv_indices = True
-                layer.linear_attn.use_packed_gdn = True
-        if use_pcp:
-            from vllm_ascend.attention.gdn import shard_gdn_heads_over_pcp
-
-            for layer in model_layers:
-                if hasattr(layer, "linear_attn"):
-                    shard_gdn_heads_over_pcp(layer.linear_attn, parallel, head_parallel_group=self._head_parallel_group)
+            if not hasattr(layer, "linear_attn"):
+                continue
+            attn = layer.linear_attn
+            attn.use_contiguous_conv_indices = True
+            attn.use_packed_gdn = True
+            if use_pcp:
+                shard_gdn_heads_over_pcp(attn, parallel, head_parallel_group=head_parallel_group)
+            if input_group is not None:
+                # With SP MoE the decoder's HC flag only wraps attention.
+                # GDN now consumes and returns the SP shard itself.
+                attn.gdn_input_group = input_group
+                layer.use_hc_sequence_parallel = False
         # With max_num_seqs=1 the PLE query-start buffer has a static length of
         # two. Marking that length dynamic makes TorchDynamo reject the static
         # specialization used by PLE during FULL_DECODE_ONLY graph capture.

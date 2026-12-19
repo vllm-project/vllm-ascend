@@ -1637,7 +1637,22 @@ class AscendGDNAttentionBackend(GDNAttentionBackend):
 
 
 class AscendGDNPCPMetadataBuilder(PCPRecurrentMetadataBuilderMixin, AscendGDNAttentionMetadataBuilder):
-    pass
+    def _attach_pcp(self, metadata, context):
+        metadata = super()._attach_pcp(metadata, context)
+        # Only real single-request steps have a verified chunk width.
+        # Each half must split into TP/2 whole shards without padding.
+        width = getattr(context, "dual_chunk_size", None)
+        metadata.pcp_ordered_gather = (
+            width is not None
+            and context.local_token_indices is not None
+            and context.global_batch.num_reqs == 1
+            and metadata.num_prefills == 1
+            and metadata.num_decodes == metadata.num_spec_decodes == 0
+            and context.local_num_tokens == 2 * width
+            and metadata.num_actual_tokens % self.head_parallel_size == 0
+            and metadata.num_actual_tokens == context.global_batch.num_tokens == metadata.pcp_restore_idx.numel()
+        )
+        return metadata
 
 
 class AscendGDNPCPBackend(AscendGDNAttentionBackend):

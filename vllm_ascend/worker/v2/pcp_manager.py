@@ -35,11 +35,12 @@ from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.attention.utils import apply_prefill_as_decode_mask, has_requests_to_run_as_prefill
 from vllm_ascend.ops.rotary_embedding import update_cos_sin
-from vllm_ascend.utils import get_max_replicated_pcp_prefill
+from vllm_ascend.utils import dual_chunk_order, get_max_replicated_pcp_prefill
 from vllm_ascend.worker.v2.attn_utils import build_attn_state
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
 
 if TYPE_CHECKING:
+    from vllm.v1.worker.gpu.pcp_manager import RankSegment
     from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 
 
@@ -64,6 +65,8 @@ class AscendPCPAttentionContext:
     local_num_tokens: int | None = None
     # Local request order, including dual-chunk duplicates and graph padding.
     local_request_state_indices: torch.Tensor | None = None
+    # Verified width of each head/tail chunk, before TP sharding and padding.
+    dual_chunk_size: int | None = None
 
     # Shared across steps, with storage isolated from the local Group mapping.
     _kernel_block_table_groups: dict[int, tuple[AttentionGroup, torch.Tensor | None]] = field(
@@ -120,6 +123,7 @@ class AscendPCPManager(PCPManager):
     vllm_config: VllmConfig
     kv_cache_config: KVCacheConfig | None = None
     _hidden_restore_idx: torch.Tensor | None
+    _dual_chunk_size: int | None = None
     _global_batch_slot_mappings: torch.Tensor | None
     _gathered_kv_slot_mappings: torch.Tensor | None
     _pad_slot_id: torch.Tensor
@@ -320,6 +324,32 @@ class AscendPCPManager(PCPManager):
                 tail_offset = heads_end + tail_index * tail_width + min(tail_index, extra)
                 tail_len = tail_width + int(tail_index < extra)
             yield req_idx, tail_offset, tail_len
+
+    def _build_batch_layout(
+        self, num_scheduled_tokens: np.ndarray, *args, **kwargs
+    ) -> tuple[list[list["RankSegment"]], list[int]]:
+        segments, counts = super()._build_batch_layout(num_scheduled_tokens, *args, **kwargs)
+        self._dual_chunk_size = None
+        if len(num_scheduled_tokens) == 1:
+            width, remainder = divmod(int(num_scheduled_tokens[0]), 2 * self.pcp_world_size)
+            if width and not remainder and self._matches_dual_chunk_order(segments, width):
+                self._dual_chunk_size = width
+        return segments, counts
+
+    @staticmethod
+    def _matches_dual_chunk_order(segments: list[list["RankSegment"]], width: int) -> bool:
+        # Upstream fills hidden_restore_idx from these contiguous host slices.
+        # Check every rank before choosing a collective, without a device read.
+        if any(len(pair) != 2 for pair in segments):
+            return False
+        for logical, physical in enumerate(dual_chunk_order(len(segments))):
+            rank, slot = divmod(physical, 2)
+            segment = segments[rank][slot]
+            if segment.global_batch_slice != slice(logical * width, (logical + 1) * width):
+                return False
+            if segment.rank_local_batch_slice != slice(slot * width, (slot + 1) * width):
+                return False
+        return True
 
     def get_num_tokens_for_dispatch(
         self,
@@ -834,6 +864,7 @@ class AscendPCPManager(PCPManager):
             _kernel_block_table_groups=self._kernel_block_table_groups,
             local_to_global_req_indices=local_to_global_req_indices,
             local_token_indices=self._local_gather_idx[: local_batch.num_tokens],
+            dual_chunk_size=self._dual_chunk_size,
             global_block_tables=self._block_tables.gather_block_tables(
                 global_batch.idx_mapping,
                 global_batch.num_reqs_after_padding,

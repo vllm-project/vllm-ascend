@@ -10,6 +10,8 @@ from vllm.distributed.parallel_state import GroupCoordinator, get_world_group, i
 from vllm.model_executor.layers.linear import ColumnParallelLinear, MergedColumnParallelLinear, RowParallelLinear
 from vllm.model_executor.utils import set_weight_attrs
 
+from vllm_ascend.utils import dual_chunk_order
+
 
 def create_head_parallel_group() -> GroupCoordinator:
     """Create the model-owned PCP x TP group in the same order on every rank."""
@@ -25,6 +27,23 @@ def create_head_parallel_group() -> GroupCoordinator:
         world_group.backend,
         group_name="head_parallel",
     )
+
+
+def create_gdn_input_group(head_group: GroupCoordinator, tp_size: int) -> GroupCoordinator:
+    """Gather a balanced prefill in request order, preserving TP order within each chunk."""
+    if tp_size % 2:
+        raise ValueError("Ordered GDN gather requires an even TP size")
+    # Reverse the tail chunks, never the TP shards within a tail.
+    chunks = dual_chunk_order(len(head_group.ranks) // tp_size)
+    shards = tp_size // 2
+    order = [chunk * shards + i for chunk in chunks for i in range(shards)]
+    groups = [[ranks[i] for i in order] for ranks in head_group.group_ranks]
+    expected = [head_group.ranks[i] for i in order]
+    world = get_world_group()
+    group = init_model_parallel_group(groups, world.local_rank, world.backend, group_name="gdn_input")
+    if group.ranks != expected or torch.distributed.get_process_group_ranks(group.device_group) != expected:
+        raise RuntimeError("GDN input group did not preserve PCP chunk order")
+    return group
 
 
 def get_head_parallel_size(parallel_config) -> int:

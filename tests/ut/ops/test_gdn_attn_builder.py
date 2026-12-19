@@ -3026,3 +3026,31 @@ def test_spec_padding_keeps_existing_token_limit() -> None:
     builder.decode_cudagraph_max_bs = 4
     assert builder._can_pad_spec_decode(4, 4)
     assert not builder._can_pad_spec_decode(4, 16)
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["aligned", "unverified", "wrong_width", "pcp_pad", "tp_pad", "multi", "decode", "spec", "dummy", "no_context"],
+)
+def test_gdn_ordered_input_layout(case):
+    cls = ascend_gdn_attn_builder.AscendGDNPCPMetadataBuilder
+    builder = cls.__new__(cls)
+    builder.pcp_size, builder.head_parallel_size, builder.pcp_rank = 2, 4, 0
+    builder._pcp_logical_idx = torch.arange(8)
+    for name in ("restore", "local", "scatter"):
+        setattr(builder, f"_pcp_{name}_idx", torch.empty(8, dtype=torch.long))
+        setattr(builder, f"_pcp_{name}_mask", torch.empty(8, dtype=torch.bool))
+    n = 7 if case == "pcp_pad" else 6 if case == "tp_pad" else 8
+    rows = (n + 1) // 2
+    ctx = SimpleNamespace(
+        local_num_tokens=rows,
+        dual_chunk_size={"unverified": None, "wrong_width": 1}.get(case, 2),
+        global_batch=SimpleNamespace(num_tokens=n, num_reqs=2 if case == "multi" else 1),
+        hidden_restore_idx=torch.tensor([0, 1, 4, 5, 6, 7, 2, 3]) if n == 8 else torch.arange(n),
+        local_token_indices=None if case == "dummy" else torch.arange(rows),
+    )
+    meta = SimpleNamespace(
+        num_actual_tokens=n, num_prefills=1, num_decodes=int(case == "decode"), num_spec_decodes=int(case == "spec")
+    )
+    result = builder._attach_pcp(meta, None if case == "no_context" else ctx)
+    assert result.pcp_ordered_gather is (case == "aligned")

@@ -53,6 +53,7 @@ from vllm_ascend.device.hardware_profile import (
     HardwareCapability,
     get_current_hardware_profile,
 )
+from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_reduce_scatter
 from vllm_ascend.ops.gdn_checkpoint import ensure_gdn_checkpoint_workspace, run_gdn_checkpoint_prefill
 from vllm_ascend.ops.tilelang.gdn_recoverssm_adapter import gdn_recoverssm_verify, uses_tilelang_gdn_recovery
 from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule
@@ -593,7 +594,16 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             and metadata.pcp_local_idx.numel() % self.out_proj.tp_group.world_size == 0
             and self.out_proj.can_reduce_scatter_rows(metadata.pcp_scatter_idx.numel())
         )
-        if pcp_group is not None:
+        input_group = getattr(self, "gdn_input_group", None)
+        if input_group is not None and use_combined_scatter and getattr(metadata, "pcp_ordered_gather", False):
+            hidden_states = input_group.all_gather(hidden_states.contiguous(), dim=0)
+        elif pcp_group is not None:
+            if input_group is not None:
+                # Reproduce the decoder SP gather and discard TP padding
+                # inside each PCP shard before the regular masked restore.
+                hidden_states = sp_all_gather(hidden_states)
+                if metadata is not None:
+                    hidden_states = hidden_states[: metadata.pcp_local_idx.numel()]
             hidden_states = torch.ops.vllm.pcp_gather_tokens(hidden_states, pcp_group.world_size, self.prefix)
         num_tokens = hidden_states.size(0)
         core_attn_out = None
@@ -747,6 +757,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             out, _ = self.out_proj(core_attn_out)
             if pcp_group is not None:
                 out = torch.ops.vllm.pcp_scatter_tokens(out, pcp_group.world_size, self.prefix)
+                if input_group is not None:
+                    out = sp_reduce_scatter(out)
         if output is not None:
             output[: out.shape[0]] = out
         return out
