@@ -1898,6 +1898,19 @@ class TestMemcacheBackendMethods(unittest.TestCase):
             backend._checked_buffer_sizes = {}
             return backend
 
+    def test_lease_addresses_depend_on_sdk_support(self):
+        backend = self._make_backend()
+        keys = ["hit", "miss"]
+        backend.store.batch_add_lease_with_gva.return_value = ([0, -1], [200, 0])
+        self.assertEqual(backend.batch_add_lease_with_gva(keys, 123), ([0, -1], [200, 0]))
+        backend.store.batch_add_lease_with_gva.assert_called_once_with(keys, 123)
+        backend.store.batch_add_lease.assert_not_called()
+
+        del backend.store.batch_add_lease_with_gva
+        backend.store.batch_add_lease.return_value = [0, -1]
+        self.assertEqual(backend.batch_add_lease_with_gva(keys, 123), ([0, -1], None))
+        backend.store.batch_add_lease.assert_called_once_with(keys, 123)
+
     def test_load_uses_only_sdk_key_info(self):
         b = self._make_backend()
         keys = ["rewarmed", "ssd-only", "missing"]

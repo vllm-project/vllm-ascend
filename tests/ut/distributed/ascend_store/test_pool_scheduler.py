@@ -2690,7 +2690,7 @@ class TestKVPoolSchedulerLayerwiseReachableLookup(unittest.TestCase):
         ):
             scheduler._prepare_scheduler_read_lease(AscendConnectorMetadata(set()))
         scheduler.store_scheduler.batch_get_key_info.assert_not_called()
-        scheduler.store_scheduler.batch_add_lease.assert_not_called()
+        scheduler.store_scheduler.batch_add_lease_with_gva.assert_not_called()
 
     def test_scheduler_read_lease_filters_key_info_like_worker(self):
         scheduler = self._make_scheduler(enable_scheduler_lease=True)
@@ -2705,12 +2705,53 @@ class TestKVPoolSchedulerLayerwiseReachableLookup(unittest.TestCase):
             SimpleNamespace(size=lambda: 64, gva_list=lambda: [MEMCACHE_SSD_HIT_GVA]),
             SimpleNamespace(size=lambda: 64, gva_list=lambda: [0, MEMCACHE_SSD_HIT_GVA, largest_non_sentinel_gva, 1]),
         ]
-        store.batch_add_lease.return_value = [0]
+        store.batch_add_lease_with_gva.return_value = ([0], [largest_non_sentinel_gva])
         with patch.object(scheduler, "_scheduler_read_keys", return_value=lookup_keys):
             lease = scheduler._prepare_scheduler_read_lease(AscendConnectorMetadata(set()))
         store.batch_get_key_info.assert_called_once_with(lookup_keys)
-        store.batch_add_lease.assert_called_once_with(["resident"], 300_000)
+        store.batch_add_lease_with_gva.assert_called_once_with(["resident"], 300_000)
         self.assertEqual(lease.key_gva_map, {"resident": largest_non_sentinel_gva})
+
+    def test_scheduler_read_lease_uses_recreated_key_address(self):
+        scheduler = self._make_scheduler(enable_scheduler_lease=True)
+        store = scheduler.store_scheduler
+        keys = ["recreated", "failed", "zero", "ssd"]
+        store.batch_get_key_info.return_value = [SimpleNamespace(size=lambda: 64, gva_list=lambda: [100])] * len(keys)
+        store.batch_add_lease_with_gva.return_value = ([0, -1, 0, 0], [200, 300, 0, MEMCACHE_SSD_HIT_GVA])
+        store.batch_remove_lease.return_value = 0
+        with patch.object(scheduler, "_scheduler_read_keys", return_value=keys):
+            lease = scheduler._prepare_scheduler_read_lease(AscendConnectorMetadata(set()))
+
+        self.assertEqual(lease.key_gva_map, {"recreated": 200})
+        store.batch_get_key_info.assert_called_once_with(keys)
+        store.batch_remove_lease.assert_called_once_with(["zero", "ssd"])
+        self.assertEqual(scheduler._scheduler_read_leases[lease.event_id][0], ["recreated"])
+
+    def test_scheduler_read_lease_refreshes_only_legacy_grants(self):
+        scheduler = self._make_scheduler(enable_scheduler_lease=True)
+        store = scheduler.store_scheduler
+        keys = ["failed", "recreated"]
+        store.batch_get_key_info.side_effect = [
+            [SimpleNamespace(size=lambda: 64, gva_list=lambda: [100])] * 2,
+            [SimpleNamespace(size=lambda: 64, gva_list=lambda: [200])],
+        ]
+        store.batch_add_lease_with_gva.return_value = ([-1, 0], None)
+        with patch.object(scheduler, "_scheduler_read_keys", return_value=keys):
+            lease = scheduler._prepare_scheduler_read_lease(AscendConnectorMetadata(set()))
+
+        self.assertEqual(lease.key_gva_map, {"recreated": 200})
+        self.assertEqual(store.batch_get_key_info.call_args_list, [call(keys), call(["recreated"])])
+
+    def test_scheduler_read_lease_drops_misaligned_gvas(self):
+        scheduler = self._make_scheduler(enable_scheduler_lease=True)
+        store = scheduler.store_scheduler
+        store.batch_get_key_info.return_value = [SimpleNamespace(size=lambda: 64, gva_list=lambda: [100])] * 2
+        store.batch_add_lease_with_gva.return_value = ([0, -1], [200])
+        store.batch_remove_lease.return_value = 0
+        with patch.object(scheduler, "_scheduler_read_keys", return_value=["leased", "failed"]):
+            self.assertIsNone(scheduler._prepare_scheduler_read_lease(AscendConnectorMetadata(set())))
+        store.batch_remove_lease.assert_called_once_with(["leased"])
+        self.assertFalse(scheduler._scheduler_read_leases)
 
     def test_scheduler_read_lease_keeps_public_keys_in_mixed_prefill_steps(self):
         scheduler = self._make_scheduler(enable_scheduler_lease=True)
@@ -2751,7 +2792,7 @@ class TestKVPoolSchedulerLayerwiseReachableLookup(unittest.TestCase):
         pinned = SimpleNamespace(size=lambda: 64, gva_list=lambda: [201])
         store = scheduler.store_scheduler
         store.batch_get_key_info.return_value = [pinned] * len(expected_keys)
-        store.batch_add_lease.return_value = [0] * len(expected_keys)
+        store.batch_add_lease_with_gva.return_value = ([0] * len(expected_keys), [201] * len(expected_keys))
         store.batch_remove_lease.return_value = 0
         store.exists.return_value = [1] * len(expected_keys)
 
@@ -2767,7 +2808,7 @@ class TestKVPoolSchedulerLayerwiseReachableLookup(unittest.TestCase):
             [
                 call.exists(expected_keys),
                 call.batch_get_key_info(expected_keys),
-                call.batch_add_lease(expected_keys, 300_000),
+                call.batch_add_lease_with_gva(expected_keys, 300_000),
             ],
         )
         overlapping_meta = AscendConnectorMetadata(set())
@@ -2782,14 +2823,14 @@ class TestKVPoolSchedulerLayerwiseReachableLookup(unittest.TestCase):
         overlapping_keys = scheduler._scheduler_read_keys(overlapping_meta)
         self.assertTrue(set(overlapping_keys).intersection(expected_keys))
         self.assertTrue(set(overlapping_keys).difference(expected_keys))
-        store.batch_add_lease.reset_mock()
+        store.batch_add_lease_with_gva.reset_mock()
         store.batch_get_key_info.reset_mock()
-        store.batch_add_lease.return_value = [0] * len(overlapping_keys)
+        store.batch_add_lease_with_gva.return_value = ([0] * len(overlapping_keys), [201] * len(overlapping_keys))
         store.batch_get_key_info.return_value = [pinned] * len(overlapping_keys)
         second = scheduler._prepare_scheduler_read_lease(overlapping_meta)
         self.assertEqual(list(second.key_gva_map), overlapping_keys)
         store.batch_get_key_info.assert_called_once_with(overlapping_keys)
-        store.batch_add_lease.assert_called_once_with(overlapping_keys, 300_000)
+        store.batch_add_lease_with_gva.assert_called_once_with(overlapping_keys, 300_000)
 
         completed = KVConnectorOutput(
             kv_connector_worker_meta=AscendStoreKVConnectorWorkerMetadata({lease.event_id: 1})
@@ -2809,7 +2850,7 @@ class TestKVPoolSchedulerLayerwiseReachableLookup(unittest.TestCase):
         scheduler = self._make_scheduler(enable_scheduler_lease=True)
         store = scheduler.store_scheduler
         store.batch_get_key_info.return_value = [SimpleNamespace(size=lambda: 64, gva_list=lambda: [401])]
-        store.batch_add_lease.side_effect = [[0], [], RuntimeError("add failed"), [-1]]
+        store.batch_add_lease_with_gva.side_effect = [([0], [401]), ([], []), RuntimeError("add failed"), ([-1], [0])]
         meta = AscendConnectorMetadata(set())
         with patch.object(scheduler, "_scheduler_read_keys", return_value=["K1"]):
             first = scheduler._prepare_scheduler_read_lease(meta)
@@ -2825,7 +2866,7 @@ class TestKVPoolSchedulerLayerwiseReachableLookup(unittest.TestCase):
         scheduler = self._make_scheduler(enable_scheduler_lease=True)
         store = scheduler.store_scheduler
         store.batch_get_key_info.return_value = [SimpleNamespace(size=lambda: 64, gva_list=lambda: [401])]
-        store.batch_add_lease.return_value = [0]
+        store.batch_add_lease_with_gva.return_value = ([0], [401])
         meta = AscendConnectorMetadata(set())
         with (
             patch.object(scheduler, "_scheduler_read_keys", return_value=["K1"]),
@@ -2876,7 +2917,7 @@ class TestKVPoolSchedulerLayerwiseReachableLookup(unittest.TestCase):
         scheduler = self._make_scheduler(enable_scheduler_lease=True)
         store = scheduler.store_scheduler
         store.batch_get_key_info.return_value = [SimpleNamespace(size=lambda: 64, gva_list=lambda: [401])]
-        store.batch_add_lease.return_value = [0]
+        store.batch_add_lease_with_gva.return_value = ([0], [401])
         with (
             patch.object(scheduler, "_scheduler_read_keys", return_value=["block"]),
             patch.object(time, "time", return_value=10_000),

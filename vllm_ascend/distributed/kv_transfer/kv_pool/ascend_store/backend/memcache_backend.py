@@ -683,6 +683,14 @@ class MemcacheBackend(Backend):
         assert self.store is not None
         return self.store.batch_add_lease(keys, lease_ttl_ms)
 
+    def batch_add_lease_with_gva(self, keys: list[str], lease_ttl_ms: int = 0) -> tuple[list[int], list[int] | None]:
+        """Return lease statuses and pinned addresses, or None for addresses on older SDKs."""
+        assert self.store is not None
+        add_with_gva = getattr(self.store, "batch_add_lease_with_gva", None)
+        if add_with_gva is None:
+            return self.batch_add_lease(keys, lease_ttl_ms), None
+        return add_with_gva(keys, lease_ttl_ms)
+
     def batch_remove_lease(self, keys: list[str]) -> int:
         assert self.store is not None
         return self.store.batch_remove_lease(keys)
