@@ -15,6 +15,8 @@
 # limitations under the License.
 #
 
+import importlib
+
 from vllm.distributed.weight_transfer.factory import (
     WeightTransferEngineFactory,
     WeightTransferTrainerFactory,
@@ -53,3 +55,42 @@ def register_engine():
         "vllm_ascend.distributed.weight_transfer.hccl_engine",
         "HCCLTrainerWeightTransferEngine",
     )
+    _register_sharded_rdt()
+
+
+def _register_sharded_rdt():
+    """Keep the public backend key and select the transport at lazy load time.
+
+    The pinned upstream factory has no replace/platform-registration API.
+    Remove this registry adapter once it supports platform-specific loaders.
+    Other platforms retain the original upstream loader.
+    """
+    engines = (
+        (WeightTransferEngineFactory, "sharded_rdt_engine", "ShardedRDTHixlWeightTransferEngine"),
+        (WeightTransferTrainerFactory, "sharded_rdt_trainer", "ShardedRDTHixlTrainerWeightTransferEngine"),
+    )
+    # Preflight both factories before installing either adapter. Older vLLM
+    # releases can still use HCCL even when they lack sharded RDT entirely.
+    registries = [getattr(factory, "_registry", None) for factory, _, _ in engines]
+    if not all(isinstance(registry, dict) for registry in registries):
+        return
+    supported = all(callable(registry.get("sharded_rdt")) for registry in registries)
+    for registry, (_, module_name, class_name) in zip(registries, engines):
+        original = registry.get("sharded_rdt")
+        if original is None:
+            continue
+        if getattr(original, "_ascend_sharded_rdt", False):
+            continue
+
+        def loader(original=original, module_name=module_name, class_name=class_name):
+            from vllm.platforms import current_platform
+
+            if current_platform.device_type != "npu":
+                return original()
+            if not supported:
+                raise RuntimeError("Ascend sharded_rdt requires both the vLLM trainer and worker backends")
+            module = importlib.import_module(f"vllm_ascend.distributed.weight_transfer.{module_name}")
+            return getattr(module, class_name)
+
+        loader.__dict__["_ascend_sharded_rdt"] = True
+        registry["sharded_rdt"] = loader
