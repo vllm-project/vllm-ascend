@@ -2,6 +2,7 @@
 
 ## Version Specific FAQs
 
+- [[v0.35.0rc1] FAQ & Feedback](https://github.com/vllm-project/vllm-ascend/issues/26650)
 - [[v0.34.0rc1] FAQ & Feedback](https://github.com/vllm-project/vllm-ascend/issues/23465)
 - [[v0.32.0rc1] FAQ & Feedback](https://github.com/vllm-project/vllm-ascend/issues/19888)
 - [[v0.30.0rc1] FAQ & Feedback](https://github.com/vllm-project/vllm-ascend/issues/17748)
