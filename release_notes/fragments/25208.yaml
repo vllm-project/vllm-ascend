@@ -1,0 +1,19 @@
+pr: 25208
+entries:
+  - category: performance
+    text: >-
+      Reduced Scheduler-to-Worker lookup overhead when using an external
+      AscendStore KV pool in non-layerwise inference. For long prompts
+      with a high HBM prefix cache hit ratio, only the block hashes after
+      the HBM-cached prefix are now sent over the lookup IPC channel
+      instead of the full prompt's hashes, shrinking the lookup payload
+      and its serialization/deserialization cost (up to ~95% smaller
+      payloads in local CPU IPC benchmarks at a 95% HBM prefix hit ratio).
+      This PR also corrects non-layerwise hit alignment in the coordinator
+      (HBM-prefix skipping/adjudication) and non-coordinator fallback
+      (transfer-aligned local-prefix intersection). The worker-side hit-
+      alignment fixes apply to legacy paths as well as V2: they preserve
+      the expected hit and load semantics of valid caches while fixing
+      cross-boundary and empty-group edge-alignment cases. The new lookup
+      protocol is backward compatible: updated workers still serve older
+      clients; upgrade workers before schedulers in rolling upgrades.
