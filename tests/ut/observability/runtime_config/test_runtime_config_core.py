@@ -146,6 +146,56 @@ def test_actions_default_on_trigger_includes_report(tmp_path: Path):
     assert "report" in actions
 
 
+def test_non_object_actions_defaults_rejected(tmp_path: Path):
+    """Non-object actions.defaults must fail validation, not crash on trigger."""
+    from copy import deepcopy
+
+    from vllm_ascend.observability.runtime_config._defaults import _DEFAULTS
+    from vllm_ascend.observability.runtime_config.config import validate_runtime_config
+
+    for bad in ("report", ["report"], 123, True):
+        data = deepcopy(_DEFAULTS)
+        data["actions"]["defaults"] = bad
+        with pytest.raises(ValueError, match=r"actions\.defaults"):
+            validate_runtime_config(data)
+
+    # Bad startup overlay falls back to defaults instead of keeping the bad value.
+    cfg_path = tmp_path / "runtime_config.json"
+    _write(cfg_path, {})
+    cfg = RuntimeConfig(
+        config_path=cfg_path,
+        report_dir=tmp_path / "report",
+        ensure_file=True,
+        hot_reload=False,
+        startup_overlay={"actions": {"defaults": "report"}},
+    )
+    assert cfg.actions_default_on_trigger() == ["report"]
+
+
+def test_hot_reload_non_object_actions_defaults_keeps_previous(tmp_path: Path):
+    cfg_path = tmp_path / "runtime_config.json"
+    _write(cfg_path, {})
+    cfg = RuntimeConfig(
+        config_path=cfg_path,
+        report_dir=tmp_path / "report",
+        ensure_file=True,
+        hot_reload=True,
+        startup_overlay={"actions": {"defaults": {"on_trigger": "dump_kv"}}},
+    )
+    cfg._reload_interval = 0.01  # UT: avoid waiting fixed 3s
+    assert cfg.actions_default_on_trigger() == ["dump_kv"]
+
+    _write(cfg_path, {"actions": {"defaults": "report"}})
+    time.sleep(0.02)
+    assert cfg.reload(force=True) is False
+    assert cfg.actions_default_on_trigger() == ["dump_kv"]
+
+    _write(cfg_path, {"actions": {"defaults": {"on_trigger": ["report", "dump_kv"]}}})
+    time.sleep(0.02)
+    assert cfg.reload(force=True) is True
+    assert cfg.actions_default_on_trigger() == ["report", "dump_kv"]
+
+
 def test_detector_on_trigger_override_accepted(tmp_path: Path):
     """Per-detector on_trigger / dump_kv must validate (ActionExecutor reads them)."""
     cfg_path = tmp_path / "runtime_config.json"

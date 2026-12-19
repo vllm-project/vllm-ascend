@@ -343,6 +343,8 @@ def validate_runtime_config(data: dict[str, Any]) -> None:
     unknown_actions = sorted(set(data["actions"]) - ACTIONS_KEYS)
     if unknown_actions:
         raise ValueError(f"actions has unknown key(s) {unknown_actions}; allowed={sorted(ACTIONS_KEYS)}")
+    if "defaults" in data["actions"] and not isinstance(data["actions"]["defaults"], dict):
+        raise ValueError("actions.defaults must be an object")
     unknown_dump = sorted(set(data["dump"]) - DUMP_KEYS)
     if unknown_dump:
         raise ValueError(f"dump has unknown key(s) {unknown_dump}; allowed={sorted(DUMP_KEYS)}")
