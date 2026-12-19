@@ -586,6 +586,41 @@ def test_rope_uniform_attention_and_lse(case, dtype, rope_dim, return_lse, recor
     record_property("attention_matches_mean_bitwise", torch.equal(actual[0].cpu(), expected))
 
 
+@pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A3, reason="Requires A3 packed INT8 KV.")
+@pytest.mark.parametrize(
+    "case",
+    (
+        # The causal prefix crosses both sides of the last eight-index DMA block.
+        RopeCase("short_prefix", "TND", "PA_BSND", 64, 1, 2048, (9,), (1024,)),
+        RopeCase("full_window_tail", "TND", "PA_BSND", 64, 1, 2051, (6,), (131072,)),
+        RopeCase("batched_prefill", "TND", "PA_BSND", 64, 1, 2048, (512, 1), (131072, 131072)),
+    ),
+    ids=lambda case: case.name,
+)
+@torch.inference_mode()
+def test_a3_no_rope_paged_attention_boundaries(case):
+    inputs = _make_cpu_case(case, torch.bfloat16, 0)
+    device_inputs = _to_npu(inputs)
+    outputs = _run_custom_op(device_inputs)
+    _check_outputs(outputs, device_inputs, case, False)
+    actual = outputs[0].cpu().float()
+    cpu = inputs["cpu"]
+    start = 0
+    for batch, length in enumerate(case.query_lengths):
+        # Check every short prefix and sample both ends of long sequences. Logical
+        # rows in the CPU data do not depend on the kernel's physical page mapping.
+        rows = range(length) if length <= 16 else (0, length - 1)
+        for row in rows:
+            ids = cpu["sparse_indices"][batch, row, 0]
+            ids = ids[ids >= 0].long()
+            scales = cpu["scales"][batch, ids, 0].repeat_interleave(QUANT_TILE_SIZE, dim=-1)
+            kv = (cpu["key"][batch, ids, 0].float() * scales).bfloat16().float()
+            scores = cpu["query"][batch, row].float() @ kv.T * inputs["scale_value"]
+            expected = scores.softmax(dim=-1) @ kv
+            torch.testing.assert_close(actual[start + row], expected, atol=BF16_ATOL, rtol=BF16_RTOL)
+        start += length
+
+
 def _check_a5_uniform_case(case, rope_dim, *, page_size=PAGE_SIZE):
     cpu = _make_cpu_case(case, torch.bfloat16, rope_dim, uniform=True, page_size=page_size)
     expected, counts = _uniform_reference(cpu, case)
