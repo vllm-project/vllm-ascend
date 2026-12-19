@@ -1,0 +1,10 @@
+pr: 25889
+entries:
+  - category: feature
+    text: >-
+      Mooncake V2 layerwise push can now discover prefill workers for a fixed
+      prefill/decode pair and invalidate cached peer information after restarts.
+      To enable discovery, set `kv_connector_extra_config.use_layerwise_bootstrap`
+      to `true` on the prefill side and `kv_connector_extra_config.prefill_bootstrap_address`
+      to the prefill scheduler's `tcp://host:port` on the decode side.
+      Discovery is disabled by default.

@@ -6,6 +6,7 @@ import threading
 import time
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 
 import msgspec
 from vllm.config import VllmConfig
@@ -22,6 +23,12 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_scheduler import (
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeConnectorMetadata,
     MooncakeTransferMetadataGroups,
+)
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_bootstrap import (
+    GET_PREFILL_WORKERS,
+    PrefillDiscovery,
+    PrefillSnapshot,
+    register_prefill_workers,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import MooncakeMetaserverClient
 
@@ -40,7 +47,7 @@ class MooncakePushMetadataThread(MooncakeMetadataThread):
         super().start()
         if not self.ready_event.wait(timeout=10):
             self.shutdown()
-            raise TimeoutError("Timed out starting D scheduler metadata thread")
+            raise TimeoutError("Timed out starting Push scheduler metadata thread")
         if self.error is not None:
             raise RuntimeError("Mooncake scheduler metadata thread failed") from self.error
 
@@ -48,6 +55,46 @@ class MooncakePushMetadataThread(MooncakeMetadataThread):
         if message != (GET_META_MSG, self.engine_id):
             return msgspec.msgpack.encode({"error": "Expected metadata query for this engine"})
         return super()._handle_message(message)
+
+
+class MooncakePrefillBootstrapThread(MooncakePushMetadataThread):
+    """Use the core's worker handshake as the only registration path."""
+
+    def __init__(self, *args: Any, dp_rank: int, **kwargs: Any) -> None:
+        self.dp_rank = dp_rank
+        self._registration: tuple[PrefillSnapshot, bytes] | None = None
+        super().__init__(*args, **kwargs)
+
+    def update_metadata(self, metadata: Mapping[int | tuple[int, ...], KVConnectorHandshakeMetadata]) -> None:
+        # The base constructor calls this once before binding. A wake-up may
+        # deliver a second snapshot to an already running service.
+        try:
+            stages = self._merge_metadata_by_pp_rank(metadata)
+            workers = register_prefill_workers(stages, metadata.values())
+            if self._registration is not None and self._registration[0].workers == workers:
+                return
+            snapshot = PrefillSnapshot(
+                engine_id=self.engine_id,
+                generation=uuid4().hex,
+                dp_rank=self.dp_rank,
+                pp_size=self.pp_size,
+                pcp_size=self.pcp_size,
+                tp_size=self.tp_size,
+                dcp_size=self.dcp_size,
+                workers=workers,
+            )
+            self._registration = (snapshot, msgspec.msgpack.encode(snapshot))
+        except Exception:
+            # Never serve a previous rank set after a failed re-registration.
+            self._registration = None
+            raise
+
+    def _handle_message(self, message: tuple) -> bytes:
+        registration = self._registration
+        if len(message) != 2 or message[0] != GET_PREFILL_WORKERS or registration is None:
+            return msgspec.msgpack.encode({"error": "Prefill discovery unavailable"})
+        snapshot, payload = registration
+        return msgspec.msgpack.encode(snapshot.generation) if message[1] == snapshot.generation else payload
 
 
 class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
@@ -65,9 +112,35 @@ class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
         self._reqs_pending_send: dict[str, float] = {}
         self._reqs_aborted: dict[str, dict[str, Any]] = {}
         self._remote_worker_addresses: tuple[tuple[int, int, int, str], ...] = ()
+        self._publish_prefill = False
+        self.prefill_discovery: PrefillDiscovery | None = None
+        if self.kv_transfer_config.is_kv_producer:
+            enabled = self.kv_transfer_config.get_from_extra_config("use_layerwise_bootstrap", False)
+            if not isinstance(enabled, bool):
+                raise ValueError("use_layerwise_bootstrap must be a boolean")
+            self._publish_prefill = enabled
+        else:
+            address = self.kv_transfer_config.get_from_extra_config("prefill_bootstrap_address", None)
+            if address is not None:
+                self.prefill_discovery = PrefillDiscovery(address)
         self.metaserver_client = MooncakeMetaserverClient() if self.kv_transfer_config.is_kv_consumer else None
 
+    def on_new_request(self, request: "Request") -> None:
+        super().on_new_request(request)
+        params = request.kv_transfer_params
+        if (
+            self.prefill_discovery is not None
+            and params
+            and params.get("do_remote_prefill")
+            and not params.get("do_virtual")
+        ):
+            # Only warm discovery. The D-first allocation callback remains authoritative.
+            self.prefill_discovery.warm()
+
     def shutdown(self) -> None:
+        if self.prefill_discovery is not None:
+            self.prefill_discovery.shutdown()
+            self.prefill_discovery = None
         try:
             if self.metaserver_client is not None:
                 self.metaserver_client.shutdown()
@@ -254,13 +327,18 @@ class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
     def set_xfer_handshake_metadata_from_workers(
         self, metadata: Mapping[int | tuple[int, ...], KVConnectorHandshakeMetadata]
     ) -> None:
-        """Serve D cache layouts and publish its worker completion endpoints."""
-        if self.kv_transfer_config.is_kv_producer:
+        """Publish only complete registrations for the configured role."""
+        if self.kv_transfer_config.is_kv_producer and not self._publish_prefill:
+            return
+        if isinstance(self._metadata_thread, MooncakePrefillBootstrapThread):
+            if self._metadata_thread.error is not None:
+                raise RuntimeError("Mooncake prefill bootstrap failed") from self._metadata_thread.error
+            self._metadata_thread.update_metadata(metadata)
             return
         use_kv_pp = self.ascend_config.kvpp_config.size > 1
         if use_kv_pp and self.dcp_size != 1:
             raise ValueError("Mooncake KVPP cannot be combined with DCP")
-        thread = MooncakePushMetadataThread(
+        thread_args = (
             self.side_channel_host,
             self.side_channel_port,
             self.engine_id,
@@ -272,6 +350,14 @@ class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
             use_kv_pp,
             threading.Event(),
         )
+        if self._publish_prefill:
+            bootstrap = MooncakePrefillBootstrapThread(
+                *thread_args, dp_rank=self.vllm_config.parallel_config.data_parallel_index
+            )
+            bootstrap.start()
+            self._metadata_thread = bootstrap
+            return
+        thread = MooncakePushMetadataThread(*thread_args)
         if self._metadata_thread is not None:
             if self._metadata_thread.error is not None:
                 raise RuntimeError("Mooncake scheduler metadata thread failed") from self._metadata_thread.error
