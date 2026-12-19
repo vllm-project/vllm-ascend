@@ -1164,6 +1164,17 @@ class NPUWorker(GPUWorker):
             logger.info("Compile and warming up model for size %d", size)
             self.model_runner._dummy_run(size)
 
+        # Mirror upstream, which clears the adapters its dummy runs loaded before
+        # warming up kernels. The Ascend punica wrapper caches `no_lora` from the
+        # last update_metadata instead of deriving it per call, so dummy adapters
+        # left behind make a later compute_logits apply LoRA slots that no longer
+        # hold weights. Guarded because runners without LoRA support (and the
+        # non-NPUModelRunner mocks in the unit tests) do not expose it.
+        dummy_lora_config = getattr(self.model_runner, "lora_config", None)
+        remove_dummy_loras = getattr(self.model_runner, "maybe_remove_all_loras", None)
+        if dummy_lora_config is not None and remove_dummy_loras is not None:
+            remove_dummy_loras(dummy_lora_config)
+
         from vllm_ascend.model_executor.warmup.kernel_warmup import kernel_warmup
 
         kernel_warmup(self)
@@ -1243,7 +1254,18 @@ class NPUWorker(GPUWorker):
                     )
                 finally:
                     self.model_runner.max_num_tokens = original_max_num_tokens
-                    torch.npu.empty_cache()
+                    # A device fault inside the warmup leaves the ACL context
+                    # unusable, and the release below then raises and hides the
+                    # traceback that aborted startup. Cleanup must never mask the
+                    # original failure. LoRA engines never reach this block: the
+                    # capability gate skips the warmup for them.
+                    try:
+                        torch.npu.empty_cache()
+                    except Exception:
+                        logger.warning(
+                            "V2 warmup: releasing the cache failed after the warmup; ignoring it.",
+                            exc_info=True,
+                        )
                     # The synthetic warmup requests share the runner's request-state
                     # pool with real ones. Their release goes through the upstream
                     # scheduler path and can leave slots behind (observed on a2
