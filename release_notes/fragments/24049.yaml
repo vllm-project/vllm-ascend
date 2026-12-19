@@ -1,0 +1,8 @@
+pr: 24049
+entries:
+  - category: performance
+    hardware: [A5]
+    text: >
+      Ascend 950 reuses masked TopK indices across shared layers in eager HiSparse MTP mixed batches.
+      Fully live mixed batches without speculation can skip the padding copy. Both paths require
+      FP8 KV and indexer with PCP size 1.
