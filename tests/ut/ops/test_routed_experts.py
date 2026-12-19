@@ -390,3 +390,49 @@ def test_owner_producer_refreshes_shared_routing_ids(monkeypatch):
     ids = torch.tensor([3, 4])
     layer.forward_impl(hidden_states=torch.ones(2, 64), router_logits=torch.zeros(2, 8), input_ids=ids)
     refresh_ids.assert_called_once_with(ids, 16)
+
+
+@pytest.mark.parametrize(
+    "enabled,dp,rows,local", [(True, 1, 256, True), (False, 1, 256, False), (True, 2, 256, False), (True, 1, 8, False)]
+)
+def test_sp_route_exchange(monkeypatch, enabled, dp, rows, local):
+    layer, method = _make_owner_routed_layer(monkeypatch, num_experts=512, top_k=10)
+    layer.moe_config = SimpleNamespace(is_sequence_parallel=True, num_experts=512, dp_size=dp, ep_size=8, pcp_size=1)
+    layer.quant_method.quant_method.quant_type = QuantType.W4A8MXFP
+    layer.router.scoring_func = "softmax"
+    cfg = SimpleNamespace(enable_force_eplb=False, ascend_fusion_config=SimpleNamespace(sp_local_topk=enabled))
+    monkeypatch.setattr(routed_experts_module, "get_ascend_config", lambda: cfg)
+    monkeypatch.setattr(routed_experts_module, "get_forward_context", lambda: SimpleNamespace())
+    monkeypatch.setattr(routed_experts_module, "get_moe_comm_method", lambda *a: method)
+    logits = torch.randn(rows, 512)
+    hidden = torch.zeros(rows, 64)
+    seen = []
+
+    def select(hidden_states, router_logits, *args, **kwargs):
+        seen.append(router_logits.shape[0])
+        w, ids = router_logits.topk(10)
+        return w, ids.int()
+
+    def prepare(**kw):
+        packed = kw["router_logits"]
+        assert packed.shape == (rows, 20 if local else 512)
+        return SimpleNamespace(
+            hidden_states=hidden.repeat(8, 1),
+            router_logits=packed.repeat(8, 1),
+            mc2_mask=None,
+            padded_hidden_states_shape=None,
+            pertoken_scale=None,
+        )
+
+    def apply(**kw):
+        w, ids = logits.topk(10)
+        assert torch.equal(kw["topk_weights"], w.repeat(8, 1))
+        assert torch.equal(kw["topk_ids"], ids.int().repeat(8, 1))
+        assert kw["topk_ids"].dtype == torch.int32
+        return SimpleNamespace(routed_out=kw["x"])
+
+    monkeypatch.setattr(layer, "_select_experts", select)
+    monkeypatch.setattr(method, "prepare", prepare)
+    layer.quant_method.apply = apply
+    layer.forward_impl(hidden_states=hidden, router_logits=logits)
+    assert seen == [rows if local else rows * 8]

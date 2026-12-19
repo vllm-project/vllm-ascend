@@ -316,3 +316,29 @@ def test_registered_warmup_variants_cover_real_npu_launches(tp):
         assert len(compiled) == warmed
     finally:
         triton.knobs.compilation.listener = previous
+
+
+@pytest.mark.parametrize("tokens", [0, 1, 8, 33, 4096])
+@pytest.mark.parametrize("width,heads", [(6144, 32), (1536, 8)])
+@torch.inference_mode()
+def test_packed_gdn_prepare_and_norm(tokens, width, heads):
+    from vllm_ascend.ops.layernorm import LayerNormFn
+    from vllm_ascend.ops.triton.qwen4_exp.fused_gdn_prepare import fused_gdn_prepare as packed_gdn_prepare
+
+    packed_width = width + heads * 128
+    x = torch.randn(tokens, packed_width + 8, dtype=torch.bfloat16, device="npu")[:, :packed_width]
+    ba = torch.randn(tokens, heads * 2 + 8, dtype=torch.bfloat16, device="npu")[:, : heads * 2]
+    out = x.new_full((tokens, heads, 128), 2)
+    outputs = packed_gdn_prepare(x, ba, width, heads, 128, core_attn_out=out)
+    check_outputs(outputs, x, ba, width, heads)
+    assert outputs[-1] is out
+    if tokens == 0:
+        return
+
+    z = outputs[1]
+    v = torch.randn_like(out)
+    w = torch.randn(128, dtype=x.dtype, device=x.device)
+    ref = LayerNormFn.apply(v.view(-1, 128), w, None, z.contiguous().view(-1, 128), 1e-6, None, True, True, "silu")
+    result = LayerNormFn.apply(v, w, None, z, 1e-6, None, True, True, "silu", out)
+    assert result.data_ptr() == out.data_ptr()
+    torch.testing.assert_close(result, ref.view_as(out), rtol=0, atol=0)

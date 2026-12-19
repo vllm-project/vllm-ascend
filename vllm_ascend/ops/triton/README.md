@@ -117,6 +117,8 @@ calls shared normalization, activation and attention-gate operators directly.
 | [fla/chunk_scaled_dot_kkt.py](fla/chunk_scaled_dot_kkt.py) | Linear attention |
 | [fla/cumsum.py](fla/cumsum.py) | Linear attention |
 | [fla/fused_qkvzba_split_reshape.py](fla/fused_qkvzba_split_reshape.py) | Linear attention |
+| [qwen_c8.py](qwen_c8.py), [qwen_c8_large.py](qwen_c8_large.py), [qwen_c8_packed.py](qwen_c8_packed.py) | [Qwen C8 preparation and KV writes](docs/qwen_c8.md) |
+| [linearnorm/tiled_mrope.py](linearnorm/tiled_mrope.py), [prefill_gate.py](prefill_gate.py) | [Tiled prefill normalization and gating](docs/qwen_c8.md) |
 | [fla/fused_gdn_prepare.py](fla/fused_gdn_prepare.py) | Packed GDN preparation; [operator documentation](docs/fused_gdn_prepare.md) |
 | [fla/l2norm.py](fla/l2norm.py) | Linear attention |
 | [fla/layernorm_guard.py](fla/layernorm_guard.py) | Linear attention |

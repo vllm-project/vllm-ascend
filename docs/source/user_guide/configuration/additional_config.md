@@ -569,3 +569,49 @@ convolution allocates its output separately.
 Small prefix match units can increase checkpoint traffic.
 
 Validate correctness, quality and performance on the deployment hardware before deploying in production.
+
+## Qwen C8 full attention on Ascend 950
+
+For Qwen3.5/3.6 with C8 MXFP8 KV cache, enable the experimental path with
+`--additional-config '{"ascend_fusion_config":{"qwen_c8_full_attention":true}}'`.
+The default is false. The path targets BF16 projections, 256 channels per head,
+512-token pages and a rank-local query-to-KV head ratio of 4 or 8 (including
+4 Q / 1 KV head on Qwen3.5-397B TP8). Larger prefill chunks share a slot-run
+plan across layers and fuse K/V preparation with contiguous page writes.
+Unsupported projection or cache layouts use the existing preparation operators.
+
+On Ascend 950, `ascend_fusion_config.qwen_gdn_norm_offset=true` selects the
+existing packed projection path for eligible Qwen3.5 MoE GDN layers and caches
+the residual RMSNorm unit-weight offset at weight load and reload. This option
+requires separate QKVZ and BA projections with a non-interleaved layout. It
+defaults to false and does not require speculative verification.
+
+In eager mode, large gated C8 prefill batches with interleaved rotary positions
+can reuse one compact rotary table per forward. Small batches, unsupported head
+counts, and other layouts keep the original split kernel.
+
+### Sequence-parallel local Top-K
+
+Set `ascend_fusion_config.sp_local_topk=true` to run row-wise softmax Top-K
+before the EP all-gather on W4A8 MXFP, DP1, PCP1 sequence-parallel prefill.
+This communicates one FP32 weight and one INT32 ID per selected expert instead
+of all router logits. The flag defaults to false. Grouped/custom routers, EPLB,
+forced balancing, draft inputs, and small shards retain global routing.
+
+### Packed C8 preparation
+
+With eager Qwen C8 enabled, `ascend_fusion_config.qwen_c8_packed_prefill=true`
+selects an experimental single kernel for large gated QKV prefill. The input
+uses interleaved Q/gate pairs followed by K and V. The kernel consumes a
+per-forward rotary table and slot plan, applies RMSNorm and partial RoPE,
+quantizes Q/K/V and writes paged KV data and K scales. It returns Q, its TND
+scales and the gate. Static V scales remain owned by the runner. Ineligible
+layouts retain the split path. This flag defaults to false.
+
+### Large BF16 prefill gates
+
+On Ascend 950, `ascend_fusion_config.tiled_prefill_gate=true` enables
+vector-core tiling for large contiguous BF16 attention and shared-expert gates.
+The QFA path requires eager C8 attention. The shared-expert path accepts one
+gate per row. Small or unsupported inputs keep the existing operators.
+The flag defaults to false.
