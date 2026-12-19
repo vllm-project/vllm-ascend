@@ -15,9 +15,55 @@
 
 #include "../resolver_scratch.h"
 
-struct HiSparseArch22Descriptor {
-    uint64_t pointers[20];
-    uint64_t geometry[28];
+struct HiSparseArch22Params {
+    uint64_t pLogical;
+    uint64_t pRequests;
+    uint64_t pStates;
+    uint64_t pSource;
+    uint64_t pResident;
+    uint64_t pHotTable;
+    uint64_t pTags;
+    uint64_t pLru;
+    uint64_t pPhysical;
+    uint64_t pAttention;
+    uint64_t pResolved;
+    uint64_t pCounts;
+    uint64_t pSwapHost;
+    uint64_t pSwapDevice;
+    uint64_t pSwapCounts;
+    uint64_t pMissMask;
+    uint64_t pErrors;
+    uint64_t pValidRows;
+    uint64_t pWorkspace;
+    int64_t logicalStride;
+    int64_t sourceStride;
+    int64_t residentStride;
+    int64_t hotTableStride;
+    int64_t attentionStride;
+    int64_t attentionBlockStride;
+    int64_t countsStride;
+    int64_t hostRows;
+    int64_t sourceColumns;
+    int64_t residentColumns;
+    int64_t residentNullBlock;
+    int64_t maxUnionRows;
+    int64_t attentionCapacity;
+    uint64_t coopGroupStrideBytes;
+    int32_t rows;
+    int32_t topk;
+    int32_t hotSlots;
+    int32_t stateIndexCount;
+    int32_t tagRows;
+    int32_t sourceRows;
+    int32_t sourceBlockSize;
+    int32_t residentRows;
+    int32_t residentBlockSize;
+    int32_t hotBlockSize;
+    int32_t hashSize;
+    int32_t byteMissMask;
+    int32_t coopEnabled;
+    int32_t usedCoreNum;
+    uint32_t ubBytes;
 };
 
 namespace {
@@ -28,7 +74,7 @@ constexpr int32_t kHostMask = 0x7FFFFFFF;
 constexpr int32_t kTile = int32_t(kResolverArch22Tile);
 constexpr int32_t kMaxResidentColumns = int32_t(kResolverArch22MaxResidentColumns);
 constexpr int32_t kTagBatch = 32;
-constexpr uint64_t kResidentNullBlockFp32Limit = 1ULL << 24;
+constexpr uint64_t kResidentNullBlockFp32Limit = kResolverFp32ExactLimit;
 
 
 template <typename T>
@@ -42,9 +88,28 @@ __aicore__ inline T Read(uint64_t address, int64_t index = 0)
 template <HardEvent event>
 __aicore__ inline void Sync()
 {
-    event_t id = static_cast<event_t>(GetTPipePtr()->FetchEventID(event));
-    SetFlag<event>(id);
-    WaitFlag<event>(id);
+    SetFlag<event>(EVENT_ID7);
+    WaitFlag<event>(EVENT_ID7);
+}
+
+template <typename T>
+__aicore__ inline LocalTensor<T> MakeUbTensor(uint32_t byteAddr, uint32_t elemCount)
+{
+    return LocalTensor<T>(TPosition::VECCALC, byteAddr, elemCount);
+}
+
+template <typename T>
+__aicore__ inline __ubuf__ T *MakeUbPtr(uint32_t byteAddr)
+{
+    return reinterpret_cast<__ubuf__ T *>(uint64_t(byteAddr));
+}
+
+template <typename T>
+__aicore__ inline GlobalTensor<T> MakeGmTensor(uint64_t addr)
+{
+    GlobalTensor<T> g;
+    g.SetGlobalBuffer(reinterpret_cast<__gm__ T *>(addr));
+    return g;
 }
 
 template <typename T>
@@ -76,22 +141,22 @@ __aicore__ inline void CopyInt16Fast(__ubuf__ int16_t * __restrict__ dst,
         const uint32_t sOff = static_cast<uint32_t>((sAddr & 7U) >> 1);
         if (sOff == 0U) {
             const auto *s64 = reinterpret_cast<const __ubuf__ uint64_t *>(sAddr);
-            const int32_t n64 = rem >> 2;
-            for (int32_t j = 0; j < n64; ++j) d64[j] = s64[j];
-            i += n64 << 2;
+            const uint64_t n64 = uint64_t(uint32_t(rem >> 2));
+            for (uint64_t j = 0; j < n64; ++j) d64[j] = s64[j];
+            i += int32_t(n64 << 2);
         } else {
             const auto *s64 = reinterpret_cast<const __ubuf__ uint64_t *>(sAddr & ~uintptr_t(7U));
             const uint32_t shR = sOff << 4;
             const uint32_t shL = 64U - shR;
             // Stop while at least 4 int16s remain after s64[j+1] so we never read past src + cnt.
-            const int32_t n64 = (rem - 4) >> 2;
+            const uint64_t n64 = uint64_t(uint32_t((rem - 4) >> 2));
             uint64_t cur = s64[0];
-            for (int32_t j = 0; j < n64; ++j) {
+            for (uint64_t j = 0; j < n64; ++j) {
                 const uint64_t nxt = s64[j + 1];
                 d64[j] = (cur >> shR) | (nxt << shL);
                 cur = nxt;
             }
-            i += n64 << 2;
+            i += int32_t(n64 << 2);
         }
     }
     while (i < cnt) {
@@ -102,40 +167,86 @@ __aicore__ inline void CopyInt16Fast(__ubuf__ int16_t * __restrict__ dst,
 
 class Resolver {
 public:
-    __aicore__ inline Resolver(const HiSparseArch22Descriptor &descriptor, TPipe &pipe) : d(descriptor)
+    __aicore__ inline Resolver() = default;
+
+    template <typename TilingPtrT>
+    __aicore__ inline void Init(
+        uint64_t pLogical, uint64_t pRequests, uint64_t pStates,
+        uint64_t pSource, uint64_t pResident, uint64_t pHotTable,
+        uint64_t pTags, uint64_t pLru, uint64_t pPhysical,
+        uint64_t pAttention, uint64_t pResolved, uint64_t pCounts,
+        uint64_t pSwapHost, uint64_t pSwapDevice, uint64_t pSwapCounts,
+        uint64_t pMissMask, uint64_t pErrors, uint64_t pValidRows,
+        uint64_t pWorkspace, TilingPtrT t)
     {
-        rows = d.geometry[0];
-        topk = d.geometry[1];
-        hot = d.geometry[2];
-        hashSize = d.geometry[22];
+        d.pLogical = pLogical;
+        d.pRequests = pRequests;
+        d.pStates = pStates;
+        d.pSource = pSource;
+        d.pResident = pResident;
+        d.pHotTable = pHotTable;
+        d.pTags = pTags;
+        d.pLru = pLru;
+        d.pPhysical = pPhysical;
+        d.pAttention = pAttention;
+        d.pResolved = pResolved;
+        d.pCounts = pCounts;
+        d.pSwapHost = pSwapHost;
+        d.pSwapDevice = pSwapDevice;
+        d.pSwapCounts = pSwapCounts;
+        d.pMissMask = pMissMask;
+        d.pErrors = pErrors;
+        d.pValidRows = pValidRows;
+        d.pWorkspace = pWorkspace;
+        d.logicalStride = static_cast<int64_t>(t->logicalStride);
+        d.sourceStride = static_cast<int64_t>(t->sourceStride);
+        d.residentStride = static_cast<int64_t>(t->residentStride);
+        d.hotTableStride = static_cast<int64_t>(t->hotTableStride);
+        d.attentionStride = static_cast<int64_t>(t->attentionStride);
+        d.attentionBlockStride = static_cast<int64_t>(t->attentionBlockStride);
+        d.countsStride = static_cast<int64_t>(t->countsStride);
+        d.hostRows = static_cast<int64_t>(t->hostRows);
+        d.sourceColumns = static_cast<int64_t>(t->sourceColumns);
+        d.residentColumns = static_cast<int64_t>(t->residentColumns);
+        d.residentNullBlock = static_cast<int64_t>(t->residentNullBlock);
+        d.maxUnionRows = static_cast<int64_t>(t->maxUnionRows);
+        d.attentionCapacity = static_cast<int64_t>(t->attentionCapacity);
+        d.coopGroupStrideBytes = t->coopGroupStrideBytes;
+        rows = static_cast<int32_t>(t->rows);
+        topk = static_cast<int32_t>(t->topk);
+        hot = static_cast<int32_t>(t->hotSlots);
+        hashSize = static_cast<int32_t>(t->hashSize);
+        d.rows = rows;
+        d.topk = topk;
+        d.hotSlots = hot;
+        d.stateIndexCount = static_cast<int32_t>(t->stateIndexCount);
+        d.tagRows = static_cast<int32_t>(t->tagRows);
+        d.sourceRows = static_cast<int32_t>(t->sourceRows);
+        d.sourceBlockSize = static_cast<int32_t>(t->sourceBlockSize);
+        d.residentRows = static_cast<int32_t>(t->residentRows);
+        d.residentBlockSize = static_cast<int32_t>(t->residentBlockSize);
+        d.hotBlockSize = static_cast<int32_t>(t->hotBlockSize);
+        d.hashSize = hashSize;
+        d.byteMissMask = static_cast<int32_t>(t->byteMissMask);
+        d.coopEnabled = static_cast<int32_t>(t->coopEnabled);
+        d.usedCoreNum = static_cast<int32_t>(t->usedCoreNum);
+        d.ubBytes = t->ubBytes;
         permWords = int32_t(resolver_arch22_perm_words(uint64_t(hot)));
-        uint64_t orderWordsU64 = resolver_arch22_order_words(uint64_t(hot));
-        if (d.geometry[25] != 0) {
-            constexpr uint64_t kCoopMinOrderWords = 9ULL * 1024ULL;
-            if (orderWordsU64 < kCoopMinOrderWords) orderWordsU64 = kCoopMinOrderWords;
-        }
-        orderWords = int32_t(orderWordsU64);
         valuesBytes = int32_t(resolver_arch22_values_bytes(uint64_t(hot), uint64_t(hashSize)));
-        const uint64_t keysBytes = resolver_arch22_align(uint64_t(hashSize) * sizeof(int32_t));
-        const uint64_t orderBytes = orderWordsU64 * sizeof(int32_t);
-        const uint64_t usedBytes = keysBytes + uint64_t(valuesBytes) + orderBytes +
-                                   uint64_t(2 * kTile * sizeof(int32_t)) + kResolverDescriptorBytes;
-        constexpr uint64_t kArch22SafeUbBudget = 196608ULL - kResolverArch22ReserveBytes;  // 180224 bytes
-        const uint64_t availExtra = usedBytes < kArch22SafeUbBudget ? ((kArch22SafeUbBudget - usedBytes) & ~255ULL) : 0ULL;
-        extraWords = int32_t(availExtra / sizeof(int32_t));
-        pipe.InitBuffer(keysBuffer, uint32_t(keysBytes));
-        pipe.InitBuffer(valuesBuffer, uint32_t(valuesBytes));
-        pipe.InitBuffer(orderBuffer, uint32_t(orderBytes));
-        pipe.InitBuffer(ioBuffer, 2 * kTile * sizeof(int32_t));
-        if (extraWords > 0) {
-            pipe.InitBuffer(extraBuffer, uint32_t(extraWords * sizeof(int32_t)));
-            extra = extraBuffer.Get<int32_t>();
-        }
-        keys = keysBuffer.Get<int32_t>();
-        values = valuesBuffer.Get<int16_t>();
-        order = orderBuffer.Get<int32_t>();
-        io = ioBuffer.Get<int32_t>();
-        useVecHash = (d.geometry[3] <= (1ULL << 24)) && hashSize >= 2 && hashSize <= 32768;
+        const uint32_t keysBytes = uint32_t(resolver_arch22_align(uint64_t(hashSize) * sizeof(int32_t)));
+        constexpr uint32_t ioBytes = uint32_t(2 * kTile * sizeof(int32_t));
+        const uint32_t fixedBytes = keysBytes + uint32_t(valuesBytes) + ioBytes + uint32_t(kResolverDescriptorBytes);
+        const uint32_t legacyOrdBytes = uint32_t(resolver_arch22_order_words(uint64_t(hot)) * sizeof(int32_t));
+        const uint32_t minUbBudget = fixedBytes + legacyOrdBytes;
+        const uint32_t ubBudget = (d.ubBytes >= minUbBudget) ? d.ubBytes : minUbBudget;
+        const uint32_t workBytes = ubBudget > fixedBytes ? ((ubBudget - fixedBytes) & ~31U) : 0U;
+        workWords = int32_t(workBytes / sizeof(int32_t));
+        valuesAddr = keysBytes;
+        ioAddr = valuesAddr + uint32_t(valuesBytes);
+        workAddr = ioAddr + ioBytes;
+        ConfigureWorkSlice(int32_t(resolver_arch22_order_words(uint64_t(hot))));
+        useVecHash = (uint64_t(d.hostRows) <= kResolverFp32ExactLimit) && hashSize >= 2 &&
+                     hashSize <= int32_t(kResolverArch22MaxHashSize);
         if (useVecHash) {
             uint32_t hPow2 = 1U;
             uint32_t hBits = 0U;
@@ -153,7 +264,7 @@ public:
 
     __aicore__ inline int32_t Request(int32_t row) const
     {
-        return d.pointers[1] ? Read<int32_t>(d.pointers[1], row) : row;
+        return d.pRequests ? Read<int32_t>(d.pRequests, row) : row;
     }
 
     // Page tables repeat one entry across geometry[10]/[14] consecutive
@@ -166,15 +277,15 @@ public:
     {
         host = token;
         device = -1;
-        if (d.pointers[3]) {
-            const uint64_t reqTable = d.pointers[3];
-            const uint64_t stateTable = d.pointers[4];
-            const int64_t reqStride = d.geometry[9];
-            const int64_t stateStride = d.geometry[13];
-            const int32_t tokenSpan = d.geometry[10];
-            const int32_t residentSpan = d.geometry[14];
+        if (d.pSource) {
+            const uint64_t reqTable = d.pSource;
+            const uint64_t stateTable = d.pResident;
+            const int64_t reqStride = d.sourceStride;
+            const int64_t stateStride = d.residentStride;
+            const int32_t tokenSpan = d.sourceBlockSize;
+            const int32_t residentSpan = d.residentBlockSize;
             int32_t col = token >= 0 ? token / tokenSpan : -1;
-            bool valid = token >= 0 && request >= 0 && request < d.geometry[7] && col < d.geometry[8];
+            bool valid = token >= 0 && request >= 0 && request < d.sourceRows && col < d.sourceColumns;
             if (valid) {
                 int32_t page;
                 if (col == reqCol) {
@@ -186,7 +297,7 @@ public:
                 }
                 if (page > 0) {
                     const int64_t host64 = int64_t(page) * int64_t(tokenSpan) + int64_t(token % tokenSpan);
-                    host = (host64 >= 0 && host64 < int64_t(d.geometry[3])) ? int32_t(host64) : -1;
+                    host = (host64 >= 0 && host64 < int64_t(d.hostRows)) ? int32_t(host64) : -1;
                 } else {
                     host = -1;
                 }
@@ -195,7 +306,7 @@ public:
             }
             if (stateTable) {
                 col = token >= 0 ? token / residentSpan : -1;
-                valid = token >= 0 && state >= 0 && state < d.geometry[11] && col < d.geometry[12];
+                valid = token >= 0 && state >= 0 && state < d.residentRows && col < d.residentColumns;
                 if (valid) {
                     int32_t resident;
                     if (col == stCol) {
@@ -205,7 +316,7 @@ public:
                         stCol = col;
                         stPage = resident;
                     }
-                    if (resident >= 0 && int64_t(resident) != int64_t(d.geometry[15])) {
+                    if (resident >= 0 && int64_t(resident) != int64_t(d.residentNullBlock)) {
                         const int64_t dev64 = int64_t(resident) * int64_t(residentSpan) + int64_t(token % residentSpan);
                         device = (dev64 >= 0 && dev64 <= int64_t(INT32_MAX)) ? int32_t(dev64) : -1;
                     } else {
@@ -214,7 +325,7 @@ public:
                 }
             }
         }
-        if (host < 0 || int64_t(host) >= int64_t(d.geometry[3])) host = -1;
+        if (host < 0 || int64_t(host) >= int64_t(d.hostRows)) host = -1;
     }
 
     __aicore__ inline int32_t HashSlot(int32_t host, int32_t size) const
@@ -232,21 +343,28 @@ public:
     __aicore__ inline int32_t LookupFindAt(int32_t host, int32_t h,
                                            const __ubuf__ int32_t * __restrict__ keysPtr, int32_t size) const
     {
+        auto *kU32 = reinterpret_cast<const __ubuf__ uint32_t *>(keysPtr);
+        const uint32_t uHost = uint32_t(host);
+        constexpr uint32_t kEmpty = 0xFFFFFFFFU;
         if (isPow2Hash) {
-            const int32_t mask = int32_t(hashMask);
-            for (int32_t probe = 0; probe < size; ++probe) {
-                const int32_t key = keysPtr[h];
-                if (key == host) return h;
-                if (key == -1) return -1;
-                h = (h + 1) & mask;
-            }
+            const uint64_t mask = uint64_t(hashMask);
+            uint64_t hu = uint64_t(uint32_t(h));
+            uint64_t rem = mask + 1ULL;
+            do {
+                const uint32_t key = kU32[hu];
+                if (key == uHost) return int32_t(hu);
+                if (key == kEmpty) return -1;
+                hu = (hu + 1ULL) & mask;
+            } while (--rem);
             return -1;
         }
-        for (int32_t probe = 0; probe < size; ++probe) {
-            const int32_t key = keysPtr[h];
-            if (key == host) return h;
-            if (key == -1) return -1;
-            if (++h == size) h = 0;
+        const uint64_t size64 = uint64_t(uint32_t(size));
+        uint64_t hu = uint64_t(uint32_t(h));
+        for (uint64_t probe = 0; probe < size64; ++probe) {
+            const uint32_t key = kU32[hu];
+            if (key == uHost) return int32_t(hu);
+            if (key == kEmpty) return -1;
+            if (++hu == size64) hu = 0;
         }
         return -1;
     }
@@ -254,8 +372,8 @@ public:
     // In-place 4x software-pipelined batch insert on h0Ptr (updates h0Ptr[i] ONLY on collisions ->
     // zero output UB stores on the ~94% collision-free Row 0 fast path!).
     __aicore__ inline void ComputeHashVec(
-        LocalTensor<int32_t> &h0, const LocalTensor<int32_t> &safeHost,
-        LocalTensor<int32_t> &tA, LocalTensor<int32_t> &tB, int32_t n) const
+        const LocalTensor<int32_t> &h0, const LocalTensor<int32_t> &safeHost,
+        const LocalTensor<int32_t> &tA, const LocalTensor<int32_t> &tB, int32_t n) const
     {
         ShiftRight(tB.ReinterpretCast<uint32_t>(), safeHost.ReinterpretCast<uint32_t>(), uint32_t(12), n);
         PipeBarrier<PIPE_V>();
@@ -295,17 +413,17 @@ public:
     // Overflow-safe block-128 page-table translation for a tile of `n` (multiple
     // of 64) tokens. Requires hostRows <= 2^24 and nullBlock < 2^24 (exact fp32).
     __aicore__ inline void TranslateBlock128TileVec(
-        LocalTensor<int32_t> hostOut,
-        LocalTensor<int32_t> devOut,
-        LocalTensor<int32_t> srcPages,
-        LocalTensor<int32_t> resPages,
-        LocalTensor<int32_t> colByte,
-        LocalTensor<int32_t> offset,
-        LocalTensor<int32_t> lower,
-        LocalTensor<float> floats,
-        LocalTensor<uint8_t> vHostMask,
-        LocalTensor<uint8_t> vMask,
-        LocalTensor<uint8_t> vTmpMask,
+        const LocalTensor<int32_t> &hostOut,
+        const LocalTensor<int32_t> &devOut,
+        const LocalTensor<int32_t> &srcPages,
+        const LocalTensor<int32_t> &resPages,
+        const LocalTensor<int32_t> &colByte,
+        const LocalTensor<int32_t> &offset,
+        const LocalTensor<int32_t> &lower,
+        const LocalTensor<float> &floats,
+        const LocalTensor<uint8_t> &vHostMask,
+        const LocalTensor<uint8_t> &vMask,
+        const LocalTensor<uint8_t> &vTmpMask,
         int32_t hostRowsLim,
         int32_t maxSrcPage,
         int32_t nullBlock,
@@ -370,24 +488,25 @@ public:
 
     // Shared 2-probe hash lookup for cold-token union (probes keys[h0] and keys[(h0+1)%hashSize]).
     __aicore__ inline uint64_t VecHash2ProbeCold(
-        LocalTensor<int32_t> tSafe,
-        LocalTensor<int32_t> tA,
-        LocalTensor<int32_t> tB,
-        LocalTensor<int32_t> tH0,
-        LocalTensor<int32_t> tK0,
-        LocalTensor<int32_t> tH1,
-        LocalTensor<int32_t> tTmp1,
-        LocalTensor<int32_t> tTmp2,
-        LocalTensor<float> floats,
-        LocalTensor<float> fSafe,
-        LocalTensor<int32_t> zeros,
-        LocalTensor<uint8_t> vCold,
-        LocalTensor<uint8_t> vHit0,
-        LocalTensor<uint8_t> vMiss0,
-        LocalTensor<uint8_t> vTmpM,
+        const LocalTensor<int32_t> &tSafe,
+        const LocalTensor<int32_t> &tA,
+        const LocalTensor<int32_t> &tB,
+        const LocalTensor<int32_t> &tH0,
+        const LocalTensor<int32_t> &tK0,
+        const LocalTensor<int32_t> &tH1,
+        const LocalTensor<int32_t> &tTmp1,
+        const LocalTensor<int32_t> &tTmp2,
+        const LocalTensor<float> &floats,
+        const LocalTensor<float> &fSafe,
+        const LocalTensor<int32_t> &zeros,
+        const LocalTensor<uint8_t> &vCold,
+        const LocalTensor<uint8_t> &vHit0,
+        const LocalTensor<uint8_t> &vMiss0,
+        const LocalTensor<uint8_t> &vTmpM,
         const GatherMaskParams &params,
         int32_t n)
     {
+        auto keys = KeysT();
         const int32_t hSize = hashSize;
         const int32_t maskHalf = n / 16;
 
@@ -461,26 +580,27 @@ public:
     // Shared 2-probe hash lookup for hot-tag scanning (both single-core and multi-core).
     // Requires hostRows <= 2^24 (exact fp32).
     __aicore__ inline uint64_t VecHash2ProbeTags(
-        LocalTensor<int32_t> tSafe,
-        LocalTensor<int32_t> tA,
-        LocalTensor<int32_t> tB,
-        LocalTensor<int32_t> tH0,
-        LocalTensor<int32_t> tK0,
-        LocalTensor<int32_t> tH1,
-        LocalTensor<int32_t> tTmp1,
-        LocalTensor<int32_t> collOutBuf,
-        LocalTensor<float> floats,
-        LocalTensor<float> fSafe,
-        LocalTensor<int32_t> tZeros,
-        LocalTensor<uint8_t> vPosMask,
-        LocalTensor<uint8_t> vExact0,
-        LocalTensor<uint8_t> vColl0,
-        LocalTensor<uint8_t> vExact1,
-        LocalTensor<uint8_t> vColl1,
-        LocalTensor<uint8_t> vTmpMask,
+        const LocalTensor<int32_t> &tSafe,
+        const LocalTensor<int32_t> &tA,
+        const LocalTensor<int32_t> &tB,
+        const LocalTensor<int32_t> &tH0,
+        const LocalTensor<int32_t> &tK0,
+        const LocalTensor<int32_t> &tH1,
+        const LocalTensor<int32_t> &tTmp1,
+        const LocalTensor<int32_t> &collOutBuf,
+        const LocalTensor<float> &floats,
+        const LocalTensor<float> &fSafe,
+        const LocalTensor<int32_t> &tZeros,
+        const LocalTensor<uint8_t> &vPosMask,
+        const LocalTensor<uint8_t> &vExact0,
+        const LocalTensor<uint8_t> &vColl0,
+        const LocalTensor<uint8_t> &vExact1,
+        const LocalTensor<uint8_t> &vColl1,
+        const LocalTensor<uint8_t> &vTmpMask,
         const GatherMaskParams &gParams,
         int32_t n)
     {
+        auto keys = KeysT();
         const int32_t hSize = hashSize;
         const int32_t maskHalf = n / 16;
 
@@ -561,21 +681,21 @@ public:
     // Shared 512-slot PIPE_V LRU bitmap partition + running slot bounds check
     // (used by both single-core ProcessSingleGroup* and multi-core Step 3).
     __aicore__ inline void PartitionLru512Vec(
-        LocalTensor<int16_t> curLru,
-        LocalTensor<uint16_t> hitBitmap16,
-        LocalTensor<uint16_t> bitLut16,
-        LocalTensor<int32_t> slot32,
-        LocalTensor<int32_t> tmp32,
-        LocalTensor<int32_t> byteOff,
-        LocalTensor<float> slotF,
-        LocalTensor<uint16_t> w16,
-        LocalTensor<uint16_t> b16,
-        LocalTensor<uint16_t> hitOut16,
-        LocalTensor<uint16_t> missOut16,
-        LocalTensor<int16_t> minV,
-        LocalTensor<int16_t> maxV,
-        LocalTensor<uint8_t> hitMask,
-        LocalTensor<uint8_t> missMask,
+        const LocalTensor<int16_t> &curLru,
+        const LocalTensor<uint16_t> &hitBitmap16,
+        const LocalTensor<uint16_t> &bitLut16,
+        const LocalTensor<int32_t> &slot32,
+        const LocalTensor<int32_t> &tmp32,
+        const LocalTensor<int32_t> &byteOff,
+        const LocalTensor<float> &slotF,
+        const LocalTensor<uint16_t> &w16,
+        const LocalTensor<uint16_t> &b16,
+        const LocalTensor<uint16_t> &hitOut16,
+        const LocalTensor<uint16_t> &missOut16,
+        const LocalTensor<int16_t> &minV,
+        const LocalTensor<int16_t> &maxV,
+        const LocalTensor<uint8_t> &hitMask,
+        const LocalTensor<uint8_t> &missMask,
         const GatherMaskParams &gParams16,
         uint64_t &hitCnt,
         uint64_t &missCnt)
@@ -626,10 +746,10 @@ public:
     // Shared PIPE_V reduction check for running 512-lane [minV, maxV] bounds from PartitionLru512Vec.
     // Returns true iff every observed LRU slot lies strictly within [0, hot).
     __aicore__ inline bool ValidateLruMinMax512Vec(
-        LocalTensor<int16_t> minV,
-        LocalTensor<int16_t> maxV,
-        LocalTensor<float> slotF,
-        LocalTensor<int32_t> work32)
+        const LocalTensor<int16_t> &minV,
+        const LocalTensor<int16_t> &maxV,
+        const LocalTensor<float> &slotF,
+        const LocalTensor<int32_t> &work32)
     {
         constexpr int32_t kChunk = 512;
         Cast(slotF, minV, RoundMode::CAST_NONE, kChunk);
@@ -651,15 +771,15 @@ public:
     // Shared PIPE_V device-to-attention mapping for a tile of `n` (multiple of 64)
     // physical indices. Supports both compact and non-compact modes.
     __aicore__ inline int32_t MapAttentionTileVec(
-        LocalTensor<int32_t> outBuf,
-        LocalTensor<int32_t> curDev,
-        LocalTensor<int32_t> pageBuf,
-        LocalTensor<int32_t> mappedBuf,
-        LocalTensor<int32_t> scratch,
-        LocalTensor<int32_t> zeros,
-        LocalTensor<int32_t> minusOne,
-        LocalTensor<uint8_t> vMask,
-        LocalTensor<uint8_t> vCapMask,
+        const LocalTensor<int32_t> &outBuf,
+        const LocalTensor<int32_t> &curDev,
+        const LocalTensor<int32_t> &pageBuf,
+        const LocalTensor<int32_t> &mappedBuf,
+        const LocalTensor<int32_t> &scratch,
+        const LocalTensor<int32_t> &zeros,
+        const LocalTensor<int32_t> &minusOne,
+        const LocalTensor<uint8_t> &vMask,
+        const LocalTensor<uint8_t> &vCapMask,
         const GatherMaskParams &params,
         bool compact,
         int32_t gap,
@@ -752,6 +872,7 @@ public:
 
     __aicore__ inline int32_t Lookup(int32_t host) const
     {
+        auto keys = KeysT();
         const int32_t size = hashSize;
         auto *keysPtr = reinterpret_cast<const __ubuf__ int32_t *>(keys.GetPhyAddr());
         int32_t h = HashSlot(host, size);
@@ -767,36 +888,36 @@ public:
     __aicore__ inline void PreloadHotBlocks(LocalTensor<int32_t> cache)
     {
         hotBlkCached = false;
-        const int32_t blockSpan = d.geometry[16];
-        if (!d.pointers[5] || request < 0 || blockSpan <= 0) return;
+        const int32_t blockSpan = d.hotBlockSize;
+        if (!d.pHotTable || request < 0 || blockSpan <= 0) return;
         const int32_t hotBlocks = (hot + blockSpan - 1) / blockSpan;
-        if (hotBlocks <= 0 || hotBlocks > kTile || hotBlocks > d.geometry[17]) return;
+        if (hotBlocks <= 0 || hotBlocks > kTile || hotBlocks > d.hotTableStride) return;
         GlobalTensor<int32_t> blkG;
-        blkG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pointers[5]));
+        blkG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pHotTable));
         Sync<HardEvent::S_MTE2>();
-        DataCopyPad(cache, blkG[int64_t(request) * d.geometry[17]],
+        DataCopyPad(cache, blkG[int64_t(request) * d.hotTableStride],
                     DataCopyExtParams{1, uint32_t(hotBlocks * sizeof(int32_t)), 0, 0, 0},
                     DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
         Sync<HardEvent::MTE2_S>();
-        hotBlkCache = cache;
+        hotBlkCacheAddr = uint32_t(cache.GetPhyAddr());
         hotBlkCached = true;
     }
 
     __aicore__ inline int32_t Physical(int32_t slot)
     {
-        const int32_t blockSpan = d.geometry[16];
+        const int32_t blockSpan = d.hotBlockSize;
         if (hotBlkCached) {
             if (blockSpan == 128) {
-                return hotBlkCache.GetValue(slot >> 7) * 128 + (slot & 127);
+                return MakeUbPtr<int32_t>(hotBlkCacheAddr)[slot >> 7] * 128 + (slot & 127);
             }
-            return hotBlkCache.GetValue(slot / blockSpan) * blockSpan + (slot % blockSpan);
+            return MakeUbPtr<int32_t>(hotBlkCacheAddr)[slot / blockSpan] * blockSpan + (slot % blockSpan);
         }
         const int32_t col = slot / blockSpan;
         int32_t block;
         if (col == blkCol) {
             block = blkPage;
         } else {
-            block = Read<int32_t>(d.pointers[5], int64_t(request) * d.geometry[17] + col);
+            block = Read<int32_t>(d.pHotTable, int64_t(request) * d.hotTableStride + col);
             blkCol = col;
             blkPage = block;
         }
@@ -805,6 +926,7 @@ public:
 
     __aicore__ inline void Scalar(uint64_t address, int64_t index, int32_t value)
     {
+        auto io = IoT();
         io.SetValue(0, value);
         Store(address, index, io, 1);
     }
@@ -814,7 +936,7 @@ public:
     __aicore__ inline void FlushTags(GlobalTensor<int32_t> &globalTags, LocalTensor<int32_t> &tagStage,
                                      const int32_t *tagSlots, int32_t &tagCount)
     {
-        if (!d.pointers[6] || !tagCount) {
+        if (!d.pTags || !tagCount) {
             tagCount = 0;
             return;
         }
@@ -832,7 +954,7 @@ public:
                                           const int32_t *tagSlots, int32_t &tagCount,
                                           int32_t &tagBuf, bool *tagBusy)
     {
-        if (!d.pointers[6] || !tagCount) {
+        if (!d.pTags || !tagCount) {
             tagCount = 0;
             return;
         }
@@ -854,32 +976,35 @@ public:
         }
     }
 
-    __aicore__ inline bool PublishResident(bool allowMixed = false)
+    __aicore__ __attribute__((noinline)) bool PublishResident(bool allowMixed = false)
     {
+        auto keys = KeysT();
+        auto values = ValuesT();
+        auto order = OrderT();
+        auto io = IoT();
         // Reuse the union scratch before constructing any hash/LRU state.
         // Restrict geometry so all vector integer/fp32 conversions are exact;
         // the general union path retains the full ABI outside this fast path.
-        const int32_t cols = d.geometry[8];
+        const int32_t cols = d.sourceColumns;
         const int32_t mappedBase = 10 * kTile;
         const int32_t coldBase = mappedBase + (cols + 7) / 8 * 8;
         const int32_t neededOrderWords = allowMixed ? coldBase + cols : mappedBase + cols;
-        if (!d.pointers[3] || !d.pointers[4] || request < 0 || request >= d.geometry[7] ||
-            state >= d.geometry[11] || cols <= 0 || cols > kMaxResidentColumns || cols != d.geometry[12] ||
+        if (!d.pSource || !d.pResident || request < 0 || request >= d.sourceRows ||
+            state >= d.residentRows || cols <= 0 || cols > kMaxResidentColumns || cols != d.residentColumns ||
             cols > hashSize || cols * int32_t(sizeof(int32_t)) > valuesBytes ||
-            neededOrderWords > orderWords || hot < int32_t(kResolverArch22MinResidentHot) ||
-            topk < kTile || topk > 2048 || topk % kTile ||
-            d.geometry[10] != 128 || d.geometry[14] != 128 || d.geometry[16] != 128) return false;
-        auto residentValues = valuesBuffer.Get<int32_t>();
+            neededOrderWords > orderWords || topk < kTile || topk % kTile ||
+            d.sourceBlockSize != 128 || d.residentBlockSize != 128 || d.hotBlockSize != 128) return false;
+        auto residentValues = MakeUbTensor<int32_t>(valuesAddr, uint32_t(valuesBytes >> 2));
         auto mappedTable = order[mappedBase];
         auto coldPages = order[allowMixed ? coldBase : mappedBase].ReinterpretCast<float>();
         GlobalTensor<int32_t> source, resident, logical;
-        source.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pointers[3]));
-        resident.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pointers[4]));
-        logical.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pointers[0]));
-        DataCopyPad(keys, source[int64_t(request) * d.geometry[9]],
+        source.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pSource));
+        resident.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pResident));
+        logical.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pLogical));
+        DataCopyPad(keys, source[int64_t(request) * d.sourceStride],
                     DataCopyExtParams{1, uint32_t(cols * 4), 0, 0, 0},
                     DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
-        DataCopyPad(residentValues, resident[int64_t(state) * d.geometry[13]],
+        DataCopyPad(residentValues, resident[int64_t(state) * d.residentStride],
                     DataCopyExtParams{1, uint32_t(cols * 4), 0, 0, 0},
                     DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
         Sync<HardEvent::MTE2_S>();
@@ -887,19 +1012,19 @@ public:
         for (int32_t col = 0; col < cols; ++col) {
             int32_t hostPage = keys.GetValue(col), devicePage = residentValues.GetValue(col);
             int64_t host = int64_t(hostPage) * 128;
-            if (hostPage <= 0 || host >= int64_t(d.geometry[3])) host = -128;
-            else if (host + 127 >= int64_t(d.geometry[3])) return false;
-            int64_t device = devicePage >= 0 && devicePage != int64_t(d.geometry[15])
+            if (hostPage <= 0 || host >= int64_t(d.hostRows)) host = -128;
+            else if (host + 127 >= int64_t(d.hostRows)) return false;
+            int64_t device = devicePage >= 0 && devicePage != int64_t(d.residentNullBlock)
                 ? int64_t(devicePage) * 128 : -128;
             const bool cold = host >= 0 && device < 0;
             if (cold && !allowMixed) return false;
             hasCold |= cold;
             if (allowMixed) coldPages.SetValue(col, cold ? 1.0f : 0.0f);
-            int64_t mapped = device < 0 ? -128 : int64_t(devicePage) * d.geometry[19];
+            int64_t mapped = device < 0 ? -128 : int64_t(devicePage) * d.attentionBlockStride;
             if (device > INT32_MAX - 127 || mapped > INT32_MAX - 127) return false;
-            if (d.geometry[23] && mapped >= 0) {
-                if (mapped >= int64_t(d.geometry[23])) mapped = -128;
-                else if (mapped + 127 >= int64_t(d.geometry[23])) return false;
+            if (d.attentionCapacity && mapped >= 0) {
+                if (mapped >= int64_t(d.attentionCapacity)) mapped = -128;
+                else if (mapped + 127 >= int64_t(d.attentionCapacity)) return false;
             }
             keys.SetValue(col, int32_t(host));
             residentValues.SetValue(col, int32_t(device));
@@ -921,14 +1046,14 @@ public:
         Duplicate(upper, cols * 128 - 1, kTile);
         Duplicate(zeros, int32_t(0), kTile);
         PipeBarrier<PIPE_V>();
-        const bool compact = d.geometry[23] != 0;
+        const bool compact = d.attentionCapacity != 0;
         if (hasCold) {
             // Only the request leader enters this path. Prove every live row
             // before publishing anything: a later row may require Hot/LRU
             // mutation and the fallback then owns the entire request output.
             for (int32_t row = first; row < end; ++row) {
                 for (int32_t base = 0; base < topk; base += kTile) {
-                    DataCopyPad(token, logical[int64_t(row) * d.geometry[4] + base],
+                    DataCopyPad(token, logical[int64_t(row) * d.logicalStride + base],
                                 DataCopyExtParams{1, uint32_t(kTile * 4), 0, 0, 0},
                                 DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
                     Sync<HardEvent::MTE2_V>();
@@ -969,7 +1094,7 @@ public:
             int32_t count = 0, compactCount = 0;
             for (int32_t base = 0; base < topk; base += kTile) {
                 const int32_t n = topk - base < kTile ? topk - base : kTile;
-                DataCopyPad(token, logical[int64_t(row) * d.geometry[4] + base],
+                DataCopyPad(token, logical[int64_t(row) * d.logicalStride + base],
                             DataCopyExtParams{1, uint32_t(n * 4), 0, 0, 0},
                             DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
                 Sync<HardEvent::MTE2_V>();
@@ -1000,7 +1125,7 @@ public:
                     mask.ReinterpretCast<uint16_t>(), n / 16);
                 PipeBarrier<PIPE_V>();
                 for (int32_t kind = 0; kind < 3; ++kind) {
-                    if (kind == 2 && !d.pointers[9]) continue;
+                    if (kind == 2 && !d.pAttention) continue;
                     auto table = kind == 0 ? keys : (kind == 1 ? residentValues : mappedTable);
                     Gather(result, table, column.ReinterpretCast<uint32_t>(), 0, uint32_t(n));
                     PipeBarrier<PIPE_V>();
@@ -1042,37 +1167,37 @@ public:
                     }
                     Sync<HardEvent::V_S>();
                     if (kind == 0) {
-                        Store(d.pointers[10], int64_t(row) * topk + base, result, n);
+                        Store(d.pResolved, int64_t(row) * topk + base, result, n);
                     } else if (kind == 1) {
                         if (!compact) count += kept;
-                        Store(d.pointers[8], int64_t(row) * topk + base, result, n);
+                        Store(d.pPhysical, int64_t(row) * topk + base, result, n);
                     } else if (compact) {
-                        Store(d.pointers[9], int64_t(row) * d.geometry[18] + compactCount,
+                        Store(d.pAttention, int64_t(row) * d.attentionStride + compactCount,
                               packed ? io : result, kept);
                         compactCount += kept;
                     } else {
-                        Store(d.pointers[9], int64_t(row) * d.geometry[18] + base, result, n);
+                        Store(d.pAttention, int64_t(row) * d.attentionStride + base, result, n);
                     }
                     Sync<HardEvent::S_V>();
                 }
-                if (d.pointers[15]) {
+                if (d.pMissMask) {
                     Sync<HardEvent::V_S>();
-                    Store(d.pointers[15], (int64_t(row) * topk + base) * (d.geometry[24] ? 1 : 4),
-                          zeros.ReinterpretCast<uint8_t>(), n * (d.geometry[24] ? 1 : 4));
+                    Store(d.pMissMask, (int64_t(row) * topk + base) * (d.byteMissMask ? 1 : 4),
+                          zeros.ReinterpretCast<uint8_t>(), n * (d.byteMissMask ? 1 : 4));
                 }
                 Sync<HardEvent::V_MTE2>();
             }
             Sync<HardEvent::V_S>();
             if (compact) {
                 for (int32_t base = compactCount; base < topk; base += kTile) {
-                    Store(d.pointers[9], int64_t(row) * d.geometry[18] + base, lower,
+                    Store(d.pAttention, int64_t(row) * d.attentionStride + base, lower,
                           topk - base < kTile ? topk - base : kTile);
                 }
                 count = compactCount;
             }
-            Scalar(d.pointers[11], int64_t(row) * d.geometry[20], count);
-            Scalar(d.pointers[14], row, 0);
-            Store(d.pointers[17], int64_t(row) * 8, zeros, 8);
+            Scalar(d.pCounts, int64_t(row) * d.countsStride, count);
+            Scalar(d.pSwapCounts, row, 0);
+            Store(d.pErrors, int64_t(row) * 8, zeros, 8);
         }
         return true;
     }
@@ -1094,15 +1219,16 @@ public:
     // validColumns is the number of entries available in each GM row.
     __aicore__ inline void LoadUnionPages(int32_t windowOffset, int32_t windowColumns, int32_t validColumns)
     {
+        auto order = OrderT();
         GlobalTensor<int32_t> source, resident;
-        source.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pointers[3]));
-        resident.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pointers[4]));
+        source.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pSource));
+        resident.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pResident));
         auto srcPages = order[kPageBase];
         auto resPages = order[kPageBase + windowColumns];
-        DataCopyPad(srcPages, source[int64_t(request) * d.geometry[9] + windowOffset],
+        DataCopyPad(srcPages, source[int64_t(request) * d.sourceStride + windowOffset],
                     DataCopyExtParams{1, uint32_t(validColumns * sizeof(int32_t)), 0, 0, 0},
                     DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
-        DataCopyPad(resPages, resident[int64_t(state) * d.geometry[13] + windowOffset],
+        DataCopyPad(resPages, resident[int64_t(state) * d.residentStride + windowOffset],
                     DataCopyExtParams{1, uint32_t(validColumns * sizeof(int32_t)), 0, 0, 0},
                     DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
         Sync<HardEvent::MTE2_V>();
@@ -1113,7 +1239,9 @@ public:
     // window loop reuses all of it, so a wide table only repeats the gathers.
     __aicore__ inline void LoadTile(int32_t row, int32_t base, int32_t n)
     {
-        const int32_t cols = d.geometry[8];
+        auto values = ValuesT();
+        auto order = OrderT();
+        const int32_t cols = d.sourceColumns;
         auto token = order[kVecBase + 0 * kTile];
         auto safe = order[kVecBase + 1 * kTile];
         auto column = order[kVecBase + 2 * kTile];
@@ -1125,8 +1253,8 @@ public:
         auto vMask = order[kMaskBase].ReinterpretCast<uint8_t>();
         auto vHostMask = order[kMaskBase + 3 * kTile / 4].ReinterpretCast<uint8_t>();
         GlobalTensor<int32_t> logical;
-        logical.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pointers[0]));
-        DataCopyPad(token, logical[int64_t(row) * d.geometry[4] + base],
+        logical.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pLogical));
+        DataCopyPad(token, logical[int64_t(row) * d.logicalStride + base],
                     DataCopyExtParams{1, uint32_t(n * 4), 0, 0, 0},
                     DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
         Sync<HardEvent::MTE2_V>();
@@ -1175,6 +1303,7 @@ public:
                                                LocalTensor<int32_t> resPages,
                                                LocalTensor<int32_t> &hostV, LocalTensor<int32_t> &devV)
     {
+        auto order = OrderT();
         auto column = order[kVecBase + 2 * kTile];
         auto offset = order[kVecBase + 3 * kTile];
         auto colByte = order[kVecBase + 12 * kTile];
@@ -1225,11 +1354,11 @@ public:
                       uint32_t(2), n);
         }
         PipeBarrier<PIPE_V>();
-        const int32_t hostRowsLim = int32_t(d.geometry[3]);
+        const int32_t hostRowsLim = int32_t(d.hostRows);
         const int32_t maxSrcPage = hostRowsLim > 0 ? int32_t((int64_t(hostRowsLim) + 127) / 128) : 0;
         TranslateBlock128TileVec(
             hostW, devW, srcPages, resPages, colByte, offset, lower, floats,
-            vHostMask, vMask, vPageMask, hostRowsLim, maxSrcPage, int32_t(d.geometry[15]), n);
+            vHostMask, vMask, vPageMask, hostRowsLim, maxSrcPage, int32_t(d.residentNullBlock), n);
         if (accumulate) {
             Select(hostV.ReinterpretCast<float>(), vWin, hostW.ReinterpretCast<float>(),
                    hostV.ReinterpretCast<float>(), SELMODE::VSEL_TENSOR_TENSOR_MODE, n);
@@ -1243,6 +1372,9 @@ public:
     __aicore__ inline void UnionTile(int32_t row, int32_t base, int32_t n, bool handoff, bool stageHash,
                                      int32_t windowColumns, int32_t windows, bool pagesLoaded)
     {
+        auto keys = KeysT();
+        auto values = ValuesT();
+        auto order = OrderT();
         auto host = order[kVecBase + 4 * kTile];
         auto device = order[kVecBase + 5 * kTile];
         auto floats = order[kVecBase + 6 * kTile].ReinterpretCast<float>();
@@ -1261,7 +1393,7 @@ public:
         }
         for (int32_t window = 0; window < windows; ++window) {
             const int32_t windowOffset = window * windowColumns;
-            const int32_t remaining = int32_t(d.geometry[8]) - windowOffset;
+            const int32_t remaining = int32_t(d.sourceColumns) - windowOffset;
             const int32_t validColumns = remaining < windowColumns ? remaining : windowColumns;
             if (!pagesLoaded) {
                 // The previous window's gathers read these rows, so the reload
@@ -1277,8 +1409,8 @@ public:
             Sync<HardEvent::V_S>();
             // resolved is dense, but Attention keeps its own row pitch, so the
             // device staging uses the stride the emit stores with.
-            Store(d.pointers[10], int64_t(row) * topk + base, host, n);
-            Store(d.pointers[9], int64_t(row) * int64_t(d.geometry[18]) + base, device, n);
+            Store(d.pResolved, int64_t(row) * topk + base, host, n);
+            Store(d.pAttention, int64_t(row) * int64_t(d.attentionStride) + base, device, n);
         }
         // cold = device < 0 && host >= 0.
         Cast(floats, device, RoundMode::CAST_NONE, n);
@@ -1342,14 +1474,14 @@ public:
                 }
                 references += cnt;
             }
-            Store(d.pointers[8], int64_t(row) * topk + base, stage, n);
+            Store(d.pPhysical, int64_t(row) * topk + base, stage, n);
         } else {
             // Staging reuses the device output buffer: cold host or -1.
             Select(stage.ReinterpretCast<float>(), vMask, host.ReinterpretCast<float>(),
                    lower.ReinterpretCast<float>(), SELMODE::VSEL_TENSOR_TENSOR_MODE, n);
             PipeBarrier<PIPE_V>();
             Sync<HardEvent::V_S>();
-            Store(d.pointers[8], int64_t(row) * topk + base, stage, n);
+            Store(d.pPhysical, int64_t(row) * topk + base, stage, n);
             // Compact the cold hosts and insert each distinct host into the union.
             Sync<HardEvent::S_V>();
             GatherMask(keptHost.ReinterpretCast<uint32_t>(), host.ReinterpretCast<uint32_t>(),
@@ -1373,6 +1505,7 @@ public:
     // the first wave even when rows exceeds the vector core count.
     __aicore__ inline bool SelectGroup(int32_t validRows)
     {
+        auto io = IoT();
         const int32_t block = GetBlockIdx();
         if (block >= validRows) {
             first = block;
@@ -1380,7 +1513,7 @@ public:
             return block < rows;
         }
         GlobalTensor<int32_t> table;
-        table.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pointers[1]));
+        table.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pRequests));
         DataCopyPad(io, table[0], DataCopyExtParams{1, uint32_t(validRows * 4), 0, 0, 0},
                     DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
         Sync<HardEvent::MTE2_S>();
@@ -1406,10 +1539,10 @@ public:
     {
         request = row < validRows ? Request(row) : -1;
         state = request;
-        if (d.pointers[2]) {
-            state = request >= 0 && request < d.geometry[5] ? Read<int32_t>(d.pointers[2], request) : -1;
+        if (d.pStates) {
+            state = request >= 0 && request < d.stateIndexCount ? Read<int32_t>(d.pStates, request) : -1;
         }
-        return state >= 0 && state < d.geometry[6] && row < validRows;
+        return state >= 0 && state < d.tagRows && row < validRows;
     }
 
     // Vectorized emit fed by the union pass' GM handoff. It reads the staging
@@ -1418,14 +1551,19 @@ public:
     // needed here, so this works for any table width.
     __aicore__ inline void EmitHandoff(int32_t emitBase, int32_t maskBase, int32_t tagStageBase, bool deferTags)
     {
-        const bool compact = d.geometry[23] != 0;
-        const int64_t attentionCapacity = d.geometry[23];
-        const int32_t gap = int32_t(d.geometry[19]);
-        const int64_t attentionStride = d.geometry[18];
-        const uint64_t deviceOut = d.pointers[8];
-        const uint64_t stagingBase = d.pointers[8];
-        const uint64_t deviceIn = d.pointers[9];
-        const uint64_t attentionOut = d.pointers[9];
+        auto keys = KeysT();
+        auto values = ValuesT();
+        auto order = OrderT();
+        auto extra = ExtraT();
+        auto io = IoT();
+        const bool compact = d.attentionCapacity != 0;
+        const int64_t attentionCapacity = d.attentionCapacity;
+        const int32_t gap = int32_t(d.attentionBlockStride);
+        const int64_t attentionStride = d.attentionStride;
+        const uint64_t deviceOut = d.pPhysical;
+        const uint64_t stagingBase = d.pPhysical;
+        const uint64_t deviceIn = d.pAttention;
+        const uint64_t attentionOut = d.pAttention;
         auto devV = order[emitBase + 0 * kTile];
         auto stageV = order[emitBase + 1 * kTile];
         auto blkTile = order[emitBase + 2 * kTile];
@@ -1446,7 +1584,7 @@ public:
         GlobalTensor<int32_t> stageG, devG, globalTags;
         stageG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(stagingBase));
         devG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(deviceIn));
-        globalTags.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pointers[6]));
+        globalTags.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pTags));
         int32_t tagSlots[kTagBatch];
         int32_t rank = 0, buffered = 0, tagCount = 0;
         int32_t tagBuf = 0;
@@ -1509,8 +1647,8 @@ public:
                 auto *valuesPtr = reinterpret_cast<__ubuf__ int16_t *>(values.GetPhyAddr());
                 auto *permPtr = reinterpret_cast<__ubuf__ int16_t *>(perm.GetPhyAddr());
                 auto *ioPtr = reinterpret_cast<__ubuf__ int32_t *>(io.GetPhyAddr());
-                const bool fastBlk128 = hotBlkCached && d.geometry[16] == 128;
-                auto *blkPtr = reinterpret_cast<__ubuf__ int32_t *>(hotBlkCache.GetPhyAddr());
+                const bool fastBlk128 = hotBlkCached && d.hotBlockSize == 128;
+                auto *blkPtr = MakeUbPtr<int32_t>(hotBlkCacheAddr);
                 const int32_t cCnt = int32_t(coldCount);
                 for (int32_t i = 0; i < cCnt; ++i) {
                     const int32_t local = cpPtr[i];
@@ -1539,8 +1677,8 @@ public:
                     ioPtr[kTile + buffered] = physical;
                     ++rank;
                     if (++buffered == kTile || rank == misses) {
-                        Store(d.pointers[12], swapBase + rank - buffered, io, buffered);
-                        Store(d.pointers[13], swapBase + rank - buffered, io[kTile], buffered);
+                        Store(d.pSwapHost, swapBase + rank - buffered, io, buffered);
+                        Store(d.pSwapDevice, swapBase + rank - buffered, io[kTile], buffered);
                         buffered = 0;
                     }
                     devPtr[local] = physical;
@@ -1624,18 +1762,18 @@ public:
                 count = compactCount;
             }
             rowOut.SetValue(0, count);
-            Store(d.pointers[11], int64_t(row) * d.geometry[20], rowOut, 1);
+            Store(d.pCounts, int64_t(row) * d.countsStride, rowOut, 1);
             int32_t swaps = misses - (row - first) * topk;
             swaps = swaps < 0 ? 0 : (swaps > topk ? topk : swaps);
             rowOut.SetValue(0, swaps);
-            Store(d.pointers[14], row, rowOut, 1);
+            Store(d.pSwapCounts, row, rowOut, 1);
             for (int32_t i = 0; i < 8; ++i) rowOut.SetValue(i, 0);
             if (row == first) {
                 rowOut.SetValue(0, error);
                 rowOut.SetValue(1, error ? 0 : references - misses);
                 rowOut.SetValue(2, error ? 0 : misses);
             }
-            Store(d.pointers[17], int64_t(row) * 8, rowOut, 8);
+            Store(d.pErrors, int64_t(row) * 8, rowOut, 8);
         }
         if (!deferTags) {
             FlushTagsAsync(globalTags, tagStages, tagSlots, tagCount, tagBuf, tagBusy);
@@ -1683,97 +1821,105 @@ public:
         return -1;
     }
 
-    // 4x software-pipelined dense insert (outPtr ALREADY initialized with khsPtr[0..n) in PIPE_V!):
-    // Hoists isPow2Hash outside the loop and inlines linear probe while issuing 4 independent
-    // keysPtr[h0..h3] UB loads back-to-back to hide UB load-to-use latency.
+    // 4x software-pipelined in-place batch insert on outPtr (updates outPtr[i] ONLY on collisions ->
+    // zero output UB stores on the ~94% collision-free Row 0 fast path!).
+    // Uses kKeysAddr (0) and native 64-bit indices/counters on pow2 path to eliminate SIGNEXT and spills.
     __aicore__ __attribute__((noinline)) void BatchInsertOrderedDenseInPlace(
         const __ubuf__ int32_t * __restrict__ khPtr,
-        const __ubuf__ int32_t * __restrict__ khsPtr,
         __ubuf__ int32_t * __restrict__ outPtr,
-        __ubuf__ int32_t * __restrict__ keysPtr,
         __ubuf__ int16_t * __restrict__ orderedPtr,
-        int32_t n, int32_t hSize)
+        int32_t n)
     {
-        int32_t u = uniqueCold;
+        auto * __restrict__ keysPtr = MakeUbPtr<uint32_t>(kKeysAddr);
+        uint64_t u = uint64_t(uint32_t(uniqueCold));
         int32_t err = error;
-        const int32_t mask = int32_t(hashMask);
-        int32_t i = 0;
+        const uint64_t mask = uint64_t(hashMask);
+        const uint64_t n64 = uint64_t(uint32_t(n));
+        uint64_t i = 0;
         if (isPow2Hash) {
-            auto probePow2 = [&](int32_t x, int32_t h) __aicore__ -> int32_t {
-                for (int32_t step = 0; step < hSize; ++step) {
-                    const int32_t cur = keysPtr[h];
-                    if (cur == x) return h;
-                    if (cur < 0) {
+            constexpr uint32_t kEmpty = 0xFFFFFFFFU;
+            auto probePow2 = [&](uint32_t x, uint64_t h) __aicore__ -> int32_t {
+                uint64_t rem = mask + 1ULL;
+                do {
+                    const uint32_t cur = keysPtr[h];
+                    if (cur == x) return int32_t(h);
+                    if (cur == kEmpty) {
                         keysPtr[h] = x;
                         orderedPtr[u++] = int16_t(h);
-                        return h;
+                        return int32_t(h);
                     }
-                    h = (h + 1) & mask;
-                }
+                    h = (h + 1ULL) & mask;
+                } while (--rem);
                 return -1;
             };
-            for (; i + 3 < n; i += 4) {
-                const int32_t x0 = khPtr[i],     x1 = khPtr[i + 1], x2 = khPtr[i + 2], x3 = khPtr[i + 3];
-                const int32_t h0 = khsPtr[i],    h1 = khsPtr[i + 1], h2 = khsPtr[i + 2], h3 = khsPtr[i + 3];
-                const int32_t k0 = keysPtr[h0],  k1 = keysPtr[h1],  k2 = keysPtr[h2],  k3 = keysPtr[h3];
-                if ((k0 & k1 & k2 & k3) == -1 &&
+            for (; i + 3ULL < n64; i += 4ULL) {
+                const uint32_t x0 = uint32_t(khPtr[i]),     x1 = uint32_t(khPtr[i + 1]),
+                               x2 = uint32_t(khPtr[i + 2]), x3 = uint32_t(khPtr[i + 3]);
+                const uint64_t h0 = uint64_t(uint32_t(outPtr[i])),     h1 = uint64_t(uint32_t(outPtr[i + 1])),
+                               h2 = uint64_t(uint32_t(outPtr[i + 2])), h3 = uint64_t(uint32_t(outPtr[i + 3]));
+                const uint32_t k0 = keysPtr[h0], k1 = keysPtr[h1], k2 = keysPtr[h2], k3 = keysPtr[h3];
+                if ((k0 & k1 & k2 & k3) == kEmpty &&
                     h0 != h1 && h0 != h2 && h0 != h3 &&
                     h1 != h2 && h1 != h3 && h2 != h3) {
                     keysPtr[h0] = x0; keysPtr[h1] = x1; keysPtr[h2] = x2; keysPtr[h3] = x3;
                     orderedPtr[u] = int16_t(h0); orderedPtr[u + 1] = int16_t(h1);
                     orderedPtr[u + 2] = int16_t(h2); orderedPtr[u + 3] = int16_t(h3);
-                    u += 4;
+                    u += 4ULL;
                     continue;
                 }
                 int32_t r0, r1, r2, r3;
-                if (k0 < 0) { keysPtr[h0] = x0; orderedPtr[u++] = int16_t(h0); r0 = h0; }
-                else if (k0 == x0) { r0 = h0; }
-                else { r0 = probePow2(x0, (h0 + 1) & mask); outPtr[i] = r0; }
+                if (k0 == kEmpty) { keysPtr[h0] = x0; orderedPtr[u++] = int16_t(h0); r0 = int32_t(h0); }
+                else if (k0 == x0) { r0 = int32_t(h0); }
+                else { r0 = probePow2(x0, (h0 + 1ULL) & mask); outPtr[i] = r0; }
 
-                if (h1 != r0) {
-                    if (k1 < 0) { keysPtr[h1] = x1; orderedPtr[u++] = int16_t(h1); r1 = h1; }
-                    else if (k1 == x1) { r1 = h1; }
-                    else { r1 = probePow2(x1, (h1 + 1) & mask); outPtr[i + 1] = r1; }
+                if (h1 != uint64_t(uint32_t(r0))) {
+                    if (k1 == kEmpty) { keysPtr[h1] = x1; orderedPtr[u++] = int16_t(h1); r1 = int32_t(h1); }
+                    else if (k1 == x1) { r1 = int32_t(h1); }
+                    else { r1 = probePow2(x1, (h1 + 1ULL) & mask); outPtr[i + 1] = r1; }
                 } else {
                     r1 = probePow2(x1, h1);
-                    if (r1 != h1) outPtr[i + 1] = r1;
+                    if (uint64_t(uint32_t(r1)) != h1) outPtr[i + 1] = r1;
                 }
 
-                if (h2 != r0 && h2 != r1) {
-                    if (k2 < 0) { keysPtr[h2] = x2; orderedPtr[u++] = int16_t(h2); r2 = h2; }
-                    else if (k2 == x2) { r2 = h2; }
-                    else { r2 = probePow2(x2, (h2 + 1) & mask); outPtr[i + 2] = r2; }
+                if (h2 != uint64_t(uint32_t(r0)) && h2 != uint64_t(uint32_t(r1))) {
+                    if (k2 == kEmpty) { keysPtr[h2] = x2; orderedPtr[u++] = int16_t(h2); r2 = int32_t(h2); }
+                    else if (k2 == x2) { r2 = int32_t(h2); }
+                    else { r2 = probePow2(x2, (h2 + 1ULL) & mask); outPtr[i + 2] = r2; }
                 } else {
                     r2 = probePow2(x2, h2);
-                    if (r2 != h2) outPtr[i + 2] = r2;
+                    if (uint64_t(uint32_t(r2)) != h2) outPtr[i + 2] = r2;
                 }
 
-                if (h3 != r0 && h3 != r1 && h3 != r2) {
-                    if (k3 < 0) { keysPtr[h3] = x3; orderedPtr[u++] = int16_t(h3); r3 = h3; }
-                    else if (k3 == x3) { r3 = h3; }
-                    else { r3 = probePow2(x3, (h3 + 1) & mask); outPtr[i + 3] = r3; }
+                if (h3 != uint64_t(uint32_t(r0)) && h3 != uint64_t(uint32_t(r1)) && h3 != uint64_t(uint32_t(r2))) {
+                    if (k3 == kEmpty) { keysPtr[h3] = x3; orderedPtr[u++] = int16_t(h3); r3 = int32_t(h3); }
+                    else if (k3 == x3) { r3 = int32_t(h3); }
+                    else { r3 = probePow2(x3, (h3 + 1ULL) & mask); outPtr[i + 3] = r3; }
                 } else {
                     r3 = probePow2(x3, h3);
-                    if (r3 != h3) outPtr[i + 3] = r3;
+                    if (uint64_t(uint32_t(r3)) != h3) outPtr[i + 3] = r3;
                 }
 
                 if ((r0 | r1 | r2 | r3) < 0) err = -1;
             }
-            for (; i < n; ++i) {
-                const int32_t h0 = khsPtr[i];
-                const int32_t r0 = probePow2(khPtr[i], h0);
-                if (r0 != h0) outPtr[i] = r0;
+            for (; i < n64; ++i) {
+                const uint64_t h0 = uint64_t(uint32_t(outPtr[i]));
+                const int32_t r0 = probePow2(uint32_t(khPtr[i]), h0);
+                if (uint64_t(uint32_t(r0)) != h0) outPtr[i] = r0;
                 if (r0 < 0) err = -1;
             }
         } else {
-            for (; i < n; ++i) {
-                const int32_t h0 = khsPtr[i];
-                const int32_t r0 = LookupInsertOrderedReg(khPtr[i], h0, keysPtr, orderedPtr, hSize, u);
-                if (r0 != h0) outPtr[i] = r0;
+            auto *keysI32 = MakeUbPtr<int32_t>(kKeysAddr);
+            int32_t u32 = int32_t(u);
+            const int32_t hSize = hashSize;
+            for (int32_t j = int32_t(i); j < n; ++j) {
+                const int32_t h0 = outPtr[j];
+                const int32_t r0 = LookupInsertOrderedReg(khPtr[j], h0, keysI32, orderedPtr, hSize, u32);
+                if (r0 != h0) outPtr[j] = r0;
                 if (r0 < 0) err = -1;
             }
+            u = uint64_t(uint32_t(u32));
         }
-        uniqueCold = u;
+        uniqueCold = int32_t(u);
         error = err;
     }
 
@@ -1783,68 +1929,73 @@ public:
         const __ubuf__ int32_t * __restrict__ kpPtr,
         const __ubuf__ int32_t * __restrict__ khsPtr,
         __ubuf__ int32_t * __restrict__ outPtr,
-        __ubuf__ int32_t * __restrict__ keysPtr,
         __ubuf__ int16_t * __restrict__ orderedPtr,
-        int32_t n, int32_t hSize)
+        int32_t n)
     {
-        int32_t u = uniqueCold;
+        auto * __restrict__ keysPtr = MakeUbPtr<uint32_t>(kKeysAddr);
+        uint64_t u = uint64_t(uint32_t(uniqueCold));
         int32_t err = error;
-        const int32_t mask = int32_t(hashMask);
-        int32_t i = 0;
+        const uint64_t mask = uint64_t(hashMask);
+        const uint64_t n64 = uint64_t(uint32_t(n));
+        uint64_t i = 0;
         if (isPow2Hash) {
-            auto probePow2 = [&](int32_t x, int32_t h) __aicore__ -> int32_t {
-                for (int32_t step = 0; step < hSize; ++step) {
-                    const int32_t cur = keysPtr[h];
-                    if (cur == x) return h;
-                    if (cur < 0) {
+            constexpr uint32_t kEmpty = 0xFFFFFFFFU;
+            auto probePow2 = [&](uint32_t x, uint64_t h) __aicore__ -> int32_t {
+                uint64_t rem = mask + 1ULL;
+                do {
+                    const uint32_t cur = keysPtr[h];
+                    if (cur == x) return int32_t(h);
+                    if (cur == kEmpty) {
                         keysPtr[h] = x;
                         orderedPtr[u++] = int16_t(h);
-                        return h;
+                        return int32_t(h);
                     }
-                    h = (h + 1) & mask;
-                }
+                    h = (h + 1ULL) & mask;
+                } while (--rem);
                 return -1;
             };
-            for (; i + 3 < n; i += 4) {
-                const int32_t x0 = khPtr[i],     x1 = khPtr[i + 1], x2 = khPtr[i + 2], x3 = khPtr[i + 3];
-                const int32_t h0 = khsPtr[i],    h1 = khsPtr[i + 1], h2 = khsPtr[i + 2], h3 = khsPtr[i + 3];
-                const int32_t k0 = keysPtr[h0],  k1 = keysPtr[h1],  k2 = keysPtr[h2],  k3 = keysPtr[h3];
-                if ((k0 & k1 & k2 & k3) == -1 &&
+            for (; i + 3ULL < n64; i += 4ULL) {
+                const uint32_t x0 = uint32_t(khPtr[i]),     x1 = uint32_t(khPtr[i + 1]),
+                               x2 = uint32_t(khPtr[i + 2]), x3 = uint32_t(khPtr[i + 3]);
+                const uint64_t h0 = uint64_t(uint32_t(khsPtr[i])),     h1 = uint64_t(uint32_t(khsPtr[i + 1])),
+                               h2 = uint64_t(uint32_t(khsPtr[i + 2])), h3 = uint64_t(uint32_t(khsPtr[i + 3]));
+                const uint32_t k0 = keysPtr[h0], k1 = keysPtr[h1], k2 = keysPtr[h2], k3 = keysPtr[h3];
+                if ((k0 & k1 & k2 & k3) == kEmpty &&
                     h0 != h1 && h0 != h2 && h0 != h3 &&
                     h1 != h2 && h1 != h3 && h2 != h3) {
                     keysPtr[h0] = x0; keysPtr[h1] = x1; keysPtr[h2] = x2; keysPtr[h3] = x3;
                     orderedPtr[u] = int16_t(h0); orderedPtr[u + 1] = int16_t(h1);
                     orderedPtr[u + 2] = int16_t(h2); orderedPtr[u + 3] = int16_t(h3);
-                    outPtr[kpPtr[i]] = h0; outPtr[kpPtr[i + 1]] = h1;
-                    outPtr[kpPtr[i + 2]] = h2; outPtr[kpPtr[i + 3]] = h3;
-                    u += 4;
+                    outPtr[kpPtr[i]] = int32_t(h0); outPtr[kpPtr[i + 1]] = int32_t(h1);
+                    outPtr[kpPtr[i + 2]] = int32_t(h2); outPtr[kpPtr[i + 3]] = int32_t(h3);
+                    u += 4ULL;
                     continue;
                 }
                 int32_t r0, r1, r2, r3;
-                if (k0 < 0) { keysPtr[h0] = x0; orderedPtr[u++] = int16_t(h0); r0 = h0; }
-                else if (k0 == x0) { r0 = h0; }
-                else { r0 = probePow2(x0, (h0 + 1) & mask); }
+                if (k0 == kEmpty) { keysPtr[h0] = x0; orderedPtr[u++] = int16_t(h0); r0 = int32_t(h0); }
+                else if (k0 == x0) { r0 = int32_t(h0); }
+                else { r0 = probePow2(x0, (h0 + 1ULL) & mask); }
 
-                if (h1 != r0) {
-                    if (k1 < 0) { keysPtr[h1] = x1; orderedPtr[u++] = int16_t(h1); r1 = h1; }
-                    else if (k1 == x1) { r1 = h1; }
-                    else { r1 = probePow2(x1, (h1 + 1) & mask); }
+                if (h1 != uint64_t(uint32_t(r0))) {
+                    if (k1 == kEmpty) { keysPtr[h1] = x1; orderedPtr[u++] = int16_t(h1); r1 = int32_t(h1); }
+                    else if (k1 == x1) { r1 = int32_t(h1); }
+                    else { r1 = probePow2(x1, (h1 + 1ULL) & mask); }
                 } else {
                     r1 = probePow2(x1, h1);
                 }
 
-                if (h2 != r0 && h2 != r1) {
-                    if (k2 < 0) { keysPtr[h2] = x2; orderedPtr[u++] = int16_t(h2); r2 = h2; }
-                    else if (k2 == x2) { r2 = h2; }
-                    else { r2 = probePow2(x2, (h2 + 1) & mask); }
+                if (h2 != uint64_t(uint32_t(r0)) && h2 != uint64_t(uint32_t(r1))) {
+                    if (k2 == kEmpty) { keysPtr[h2] = x2; orderedPtr[u++] = int16_t(h2); r2 = int32_t(h2); }
+                    else if (k2 == x2) { r2 = int32_t(h2); }
+                    else { r2 = probePow2(x2, (h2 + 1ULL) & mask); }
                 } else {
                     r2 = probePow2(x2, h2);
                 }
 
-                if (h3 != r0 && h3 != r1 && h3 != r2) {
-                    if (k3 < 0) { keysPtr[h3] = x3; orderedPtr[u++] = int16_t(h3); r3 = h3; }
-                    else if (k3 == x3) { r3 = h3; }
-                    else { r3 = probePow2(x3, (h3 + 1) & mask); }
+                if (h3 != uint64_t(uint32_t(r0)) && h3 != uint64_t(uint32_t(r1)) && h3 != uint64_t(uint32_t(r2))) {
+                    if (k3 == kEmpty) { keysPtr[h3] = x3; orderedPtr[u++] = int16_t(h3); r3 = int32_t(h3); }
+                    else if (k3 == x3) { r3 = int32_t(h3); }
+                    else { r3 = probePow2(x3, (h3 + 1ULL) & mask); }
                 } else {
                     r3 = probePow2(x3, h3);
                 }
@@ -1853,19 +2004,23 @@ public:
                 outPtr[kpPtr[i + 2]] = r2; outPtr[kpPtr[i + 3]] = r3;
                 if ((r0 | r1 | r2 | r3) < 0) err = -1;
             }
-            for (; i < n; ++i) {
-                const int32_t r0 = probePow2(khPtr[i], khsPtr[i]);
+            for (; i < n64; ++i) {
+                const int32_t r0 = probePow2(uint32_t(khPtr[i]), uint64_t(uint32_t(khsPtr[i])));
                 if (r0 < 0) err = -1;
                 outPtr[kpPtr[i]] = r0;
             }
         } else {
-            for (; i < n; ++i) {
-                const int32_t r0 = LookupInsertOrderedReg(khPtr[i], khsPtr[i], keysPtr, orderedPtr, hSize, u);
+            auto *keysI32 = MakeUbPtr<int32_t>(kKeysAddr);
+            int32_t u32 = int32_t(u);
+            const int32_t hSize = hashSize;
+            for (int32_t j = int32_t(i); j < n; ++j) {
+                const int32_t r0 = LookupInsertOrderedReg(khPtr[j], khsPtr[j], keysI32, orderedPtr, hSize, u32);
                 if (r0 < 0) err = -1;
-                outPtr[kpPtr[i]] = r0;
+                outPtr[kpPtr[j]] = r0;
             }
+            u = uint64_t(uint32_t(u32));
         }
-        uniqueCold = u;
+        uniqueCold = int32_t(u);
         error = err;
     }
 
@@ -1879,29 +2034,43 @@ public:
         bool allResidentFast,
         LocalTensor<int16_t> &evictSlots16)
     {
-        const bool compact = d.geometry[23] != 0;
-        const int64_t attentionCapacity = d.geometry[23];
-        const int32_t gap = int32_t(d.geometry[19]);
-        const int64_t attentionStride = d.geometry[18];
+        constexpr uint32_t kAddr = kKeysAddr;
+        const uint32_t vAddr = valuesAddr;
+        const uint32_t iAddr = ioAddr;
+        const int32_t locTopk = topk;
+        auto values = MakeUbTensor<int16_t>(vAddr, uint32_t(valuesBytes >> 1));
+        const bool compact = d.attentionCapacity != 0;
+        const int64_t attentionCapacity = d.attentionCapacity;
+        const int32_t gap = int32_t(d.attentionBlockStride);
+        const int64_t attentionStride = d.attentionStride;
+        const uint64_t countsPtr = d.pCounts;
+        const int64_t countsStride = d.countsStride;
         const int32_t maxValidPage = compact
             ? int32_t((attentionCapacity + int64_t(gap) - 1) / int64_t(gap))
             : 0;
-        constexpr int32_t eTile = 512;
+        constexpr int32_t eTile = int32_t(kResolverArch22VecChunk);
+        constexpr uint32_t eTileB = uint32_t(eTile) * 4U;
+        constexpr int32_t eMaskWords = int32_t(kResolverArch22VecMaskWords);
+        static_assert(13 * eTile + 3 * eMaskWords <= int32_t(kResolverArch22CoopMinHashSize),
+                      "CoopEmitRows keys[] scratch exceeds kResolverArch22CoopMinHashSize");
 
-        // keys[] has >= 8192 ints (16384 for typical shapes) and is completely free during CoopEmitRows.
-        LocalTensor<int32_t> stageBufs[2] = {keys[0], keys[eTile]};
-        LocalTensor<int32_t> devBufs[2] = {keys[2 * eTile], keys[3 * eTile]};
-        LocalTensor<int32_t> resBufs[2] = {keys[4 * eTile], keys[5 * eTile]};
-        auto scratch5 = keys[6 * eTile];
-        auto coldPos5 = keys[7 * eTile];
-        auto coldHost5 = keys[8 * eTile];
-        auto minusTwo5 = keys[9 * eTile];
-        auto zeros5 = keys[10 * eTile];
-        auto minusOne5 = keys[11 * eTile];
-        auto blkTile = keys[12 * eTile];   // hot/128 <= 256 ints
-        auto vMask5 = keys[13 * eTile].ReinterpretCast<uint8_t>();
-        auto vMissMask5 = keys[13 * eTile + 16].ReinterpretCast<uint8_t>();
-        auto vCapMask5 = keys[13 * eTile + 32].ReinterpretCast<uint8_t>();
+        // keys[] starts at compile-time constant UB offset 0 and is completely free during CoopEmitRows.
+        constexpr uint32_t stageAddr0 = kAddr;
+        constexpr uint32_t stageAddr1 = kAddr + 1U * eTileB;
+        constexpr uint32_t devAddr0   = kAddr + 2U * eTileB;
+        constexpr uint32_t devAddr1   = kAddr + 3U * eTileB;
+        constexpr uint32_t resAddr0   = kAddr + 4U * eTileB;
+        constexpr uint32_t resAddr1   = kAddr + 5U * eTileB;
+        auto scratch5   = MakeUbTensor<int32_t>(kAddr + 6U * eTileB, eTile);
+        auto coldPos5   = MakeUbTensor<int32_t>(kAddr + 7U * eTileB, eTile);
+        auto coldHost5  = MakeUbTensor<int32_t>(kAddr + 8U * eTileB, eTile);
+        auto minusTwo5  = MakeUbTensor<int32_t>(kAddr + 9U * eTileB, eTile);
+        auto zeros5     = MakeUbTensor<int32_t>(kAddr + 10U * eTileB, eTile);
+        auto minusOne5  = MakeUbTensor<int32_t>(kAddr + 11U * eTileB, eTile);
+        auto blkTile    = MakeUbTensor<int32_t>(kAddr + 12U * eTileB, eTile);   // hot/128 <= 256 ints
+        auto vMask5     = MakeUbTensor<uint8_t>(kAddr + 13U * eTileB, eMaskWords * 4U);
+        auto vMissMask5 = MakeUbTensor<uint8_t>(kAddr + 13U * eTileB + uint32_t(eMaskWords) * 4U, eMaskWords * 4U);
+        auto vCapMask5  = MakeUbTensor<uint8_t>(kAddr + 13U * eTileB + uint32_t(2 * eMaskWords) * 4U, eMaskWords * 4U);
 
         if (!allResidentFast) {
             PreloadHotBlocks(blkTile);
@@ -1912,14 +2081,8 @@ public:
         PipeBarrier<PIPE_V>();
         Sync<HardEvent::V_MTE2>();
 
-        GlobalTensor<int32_t> stageG, devInG, devOutG, attnOutG, vcG, scG, errG;
-        stageG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pointers[8]));
-        devInG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pointers[9]));
-        devOutG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pointers[8]));
-        attnOutG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pointers[9]));
-        if (d.pointers[11]) vcG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pointers[11]));
-        scG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pointers[14]));
-        errG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pointers[17]));
+        auto physG = MakeGmTensor<int32_t>(d.pPhysical);
+        auto attnG = MakeGmTensor<int32_t>(d.pAttention);
 
         GatherMaskParams params;
         params.repeatTimes = 1;
@@ -1927,47 +2090,50 @@ public:
         params.src0RepeatStride = 8;
         params.src1RepeatStride = 8;
 
-        const int32_t tilesPerRow = topk / eTile;
-        static constexpr event_t kInEv[2] = {EVENT_ID0, EVENT_ID1};
-        static constexpr event_t kOutEv[2] = {EVENT_ID2, EVENT_ID3};
+        const int32_t tilesPerRow = locTopk / eTile;
 
         for (int32_t row = rowStart; row < groupEnd; row += rowStep) {
-            bool outBusy[2] = {false, false};
             int32_t compactCount = 0;
+            const int64_t rowTopkOff = int64_t(row) * locTopk;
+            const int64_t rowAttnOff = int64_t(row) * attentionStride;
 
             if (!allResidentFast) {
-                DataCopyPad(stageBufs[0], stageG[int64_t(row) * topk],
-                            DataCopyExtParams{1, uint32_t(eTile * sizeof(int32_t)), 0, 0, 0},
+                DataCopyPad(MakeUbTensor<int32_t>(stageAddr0, eTile), physG[rowTopkOff],
+                            DataCopyExtParams{1, eTileB, 0, 0, 0},
                             DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
             }
-            DataCopyPad(devBufs[0], devInG[int64_t(row) * attentionStride],
-                        DataCopyExtParams{1, uint32_t(eTile * sizeof(int32_t)), 0, 0, 0},
+            DataCopyPad(MakeUbTensor<int32_t>(devAddr0, eTile), attnG[rowAttnOff],
+                        DataCopyExtParams{1, eTileB, 0, 0, 0},
                         DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
-            SetFlag<HardEvent::MTE2_V>(kInEv[0]);
+            SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
 
             for (int32_t ti = 0; ti < tilesPerRow; ++ti) {
                 const int32_t cur = ti & 1;
-                const int32_t nxt = cur ^ 1;
+                const event_t inEvCur = cur ? EVENT_ID1 : EVENT_ID0;
+                const event_t inEvNxt = cur ? EVENT_ID0 : EVENT_ID1;
+                const event_t outEvCur = cur ? EVENT_ID3 : EVENT_ID2;
+                const event_t outEvNxt = cur ? EVENT_ID2 : EVENT_ID3;
                 const int32_t base = ti * eTile;
 
                 if (ti + 1 < tilesPerRow) {
-                    if (ti >= 1) WaitFlag<HardEvent::MTE3_MTE2>(kOutEv[nxt]);
-                    const int32_t nb = (ti + 1) * eTile;
+                    if (ti >= 1) WaitFlag<HardEvent::MTE3_MTE2>(outEvNxt);
+                    const int32_t nb = base + eTile;
                     if (!allResidentFast) {
-                        DataCopyPad(stageBufs[nxt], stageG[int64_t(row) * topk + nb],
-                                    DataCopyExtParams{1, uint32_t(eTile * sizeof(int32_t)), 0, 0, 0},
+                        DataCopyPad(MakeUbTensor<int32_t>(cur ? stageAddr0 : stageAddr1, eTile), physG[rowTopkOff + nb],
+                                    DataCopyExtParams{1, eTileB, 0, 0, 0},
                                     DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
                     }
-                    DataCopyPad(devBufs[nxt], devInG[int64_t(row) * attentionStride + nb],
-                                DataCopyExtParams{1, uint32_t(eTile * sizeof(int32_t)), 0, 0, 0},
+                    DataCopyPad(MakeUbTensor<int32_t>(cur ? devAddr0 : devAddr1, eTile), attnG[rowAttnOff + nb],
+                                DataCopyExtParams{1, eTileB, 0, 0, 0},
                                 DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
-                    SetFlag<HardEvent::MTE2_V>(kInEv[nxt]);
+                    SetFlag<HardEvent::MTE2_V>(inEvNxt);
                 }
 
-                WaitFlag<HardEvent::MTE2_V>(kInEv[cur]);
-                auto curDev = devBufs[cur];
+                WaitFlag<HardEvent::MTE2_V>(inEvCur);
+                const LocalTensor<int32_t> curDev = MakeUbTensor<int32_t>(cur ? devAddr1 : devAddr0, eTile);
+                const LocalTensor<int32_t> curRes = MakeUbTensor<int32_t>(cur ? resAddr1 : resAddr0, eTile);
                 if (!allResidentFast) {
-                    auto curStage = stageBufs[cur];
+                    const LocalTensor<int32_t> curStage = MakeUbTensor<int32_t>(cur ? stageAddr1 : stageAddr0, eTile);
                     Cast(scratch5.ReinterpretCast<float>(), curStage, RoundMode::CAST_NONE, eTile);
                     PipeBarrier<PIPE_V>();
                     CompareScalar(vMask5, scratch5.ReinterpretCast<float>(), 0.0f, CMPMODE::GE, eTile);
@@ -2029,59 +2195,58 @@ public:
                     PipeBarrier<PIPE_V>();
                 }
 
-                if (outBusy[cur]) {
-                    WaitFlag<HardEvent::MTE3_V>(kOutEv[cur]);
+                if (ti >= 2) {
+                    WaitFlag<HardEvent::MTE3_V>(outEvCur);
                 }
                 const int32_t kept = MapAttentionTileVec(
-                    resBufs[cur], curDev, coldPos5, coldHost5, scratch5, zeros5, minusOne5,
+                    curRes, curDev, coldPos5, coldHost5, scratch5, zeros5, minusOne5,
                     vMask5, vCapMask5, params, compact, gap, maxValidPage, int32_t(attentionCapacity), eTile);
                 Sync<HardEvent::V_MTE3>();
-                DataCopyPad(devOutG[int64_t(row) * topk + base], curDev,
-                            DataCopyExtParams{1, uint32_t(eTile * sizeof(int32_t)), 0, 0, 0});
+                DataCopyPad(physG[rowTopkOff + base], curDev, DataCopyExtParams{1, eTileB, 0, 0, 0});
                 if (compact) {
                     if (kept > 0) {
-                        DataCopyPad(attnOutG[int64_t(row) * attentionStride + compactCount], resBufs[cur],
+                        DataCopyPad(attnG[rowAttnOff + compactCount], curRes,
                                     DataCopyExtParams{1, uint32_t(kept * sizeof(int32_t)), 0, 0, 0});
                     }
                 } else {
-                    DataCopyPad(attnOutG[int64_t(row) * attentionStride + base], resBufs[cur],
-                                DataCopyExtParams{1, uint32_t(eTile * sizeof(int32_t)), 0, 0, 0});
+                    DataCopyPad(attnG[rowAttnOff + base], curRes, DataCopyExtParams{1, eTileB, 0, 0, 0});
                 }
                 compactCount += kept;
-                if (ti + 1 == tilesPerRow && compact && compactCount < topk) {
-                    for (int32_t fb = compactCount; fb < topk; fb += eTile) {
-                        const int32_t fext = topk - fb < eTile ? topk - fb : eTile;
-                        DataCopyPad(attnOutG[int64_t(row) * attentionStride + fb], minusOne5,
+                if (ti + 1 == tilesPerRow && compact && compactCount < locTopk) {
+                    for (int32_t fb = compactCount; fb < locTopk; fb += eTile) {
+                        const int32_t fext = locTopk - fb < eTile ? locTopk - fb : eTile;
+                        DataCopyPad(attnG[rowAttnOff + fb], minusOne5,
                                     DataCopyExtParams{1, uint32_t(fext * sizeof(int32_t)), 0, 0, 0});
                     }
                 }
-                SetFlag<HardEvent::MTE3_V>(kOutEv[cur]);
-                if (ti + 2 < tilesPerRow) SetFlag<HardEvent::MTE3_MTE2>(kOutEv[cur]);
-                outBusy[cur] = true;
+                SetFlag<HardEvent::MTE3_V>(outEvCur);
+                if (ti + 2 < tilesPerRow) SetFlag<HardEvent::MTE3_MTE2>(outEvCur);
             }
-            if (outBusy[0]) WaitFlag<HardEvent::MTE3_V>(kOutEv[0]);
-            if (outBusy[1]) WaitFlag<HardEvent::MTE3_V>(kOutEv[1]);
+            if (tilesPerRow >= 1) WaitFlag<HardEvent::MTE3_V>(EVENT_ID2);
+            if (tilesPerRow >= 2) WaitFlag<HardEvent::MTE3_V>(EVENT_ID3);
             Sync<HardEvent::V_S>();
             // Write per-row counts, swap_counts, errors
-            auto rowOut = io[0];
-            rowOut.SetValue(0, compactCount);
-            int32_t sw = groupMisses - (row - groupFirst) * topk;
-            sw = sw < 0 ? 0 : (sw > topk ? topk : sw);
-            rowOut.SetValue(8, sw);
-            for (int32_t j = 0; j < 8; ++j) rowOut.SetValue(16 + j, 0);
+            auto *rowOutPtr = MakeUbPtr<int32_t>(iAddr);
+            rowOutPtr[0] = compactCount;
+            int32_t sw = groupMisses - (row - groupFirst) * locTopk;
+            sw = sw < 0 ? 0 : (sw > locTopk ? locTopk : sw);
+            rowOutPtr[8] = sw;
+            for (int32_t j = 0; j < 8; ++j) rowOutPtr[16 + j] = 0;
             if (row == groupFirst) {
-                rowOut.SetValue(16 + 0, 0);
-                rowOut.SetValue(16 + 1, groupRefs - groupMisses);
-                rowOut.SetValue(16 + 2, groupMisses);
+                rowOutPtr[16 + 1] = groupRefs - groupMisses;
+                rowOutPtr[16 + 2] = groupMisses;
             }
             Sync<HardEvent::S_MTE3>();
-            if (d.pointers[11]) {
-                DataCopyPad(vcG[int64_t(row) * d.geometry[20]], rowOut[0],
+            if (countsPtr) {
+                DataCopyPad(MakeGmTensor<int32_t>(countsPtr)[int64_t(row) * countsStride],
+                            MakeUbTensor<int32_t>(iAddr, 8),
                             DataCopyExtParams{1, uint32_t(sizeof(int32_t)), 0, 0, 0});
             }
-            DataCopyPad(scG[row], rowOut[8],
+            DataCopyPad(MakeGmTensor<int32_t>(d.pSwapCounts)[row],
+                        MakeUbTensor<int32_t>(iAddr + 8U * 4U, 8),
                         DataCopyExtParams{1, uint32_t(sizeof(int32_t)), 0, 0, 0});
-            DataCopyPad(errG[int64_t(row) * 8], rowOut[16],
+            DataCopyPad(MakeGmTensor<int32_t>(d.pErrors)[int64_t(row) * 8],
+                        MakeUbTensor<int32_t>(iAddr + 16U * 4U, 8),
                         DataCopyExtParams{1, uint32_t(8 * sizeof(int32_t)), 0, 0, 0});
             Sync<HardEvent::MTE3_S>();
             Sync<HardEvent::S_MTE2>();
@@ -2092,6 +2257,7 @@ public:
         GlobalTensor<int16_t> &dstG, int64_t dstOff,
         LocalTensor<int16_t> &srcBuf, int32_t srcOff, int32_t len)
     {
+        auto io = IoT();
         if (len <= 0) return;
         const int32_t misalign = srcOff & 15;
         if (misalign == 0) {
@@ -2116,10 +2282,11 @@ public:
 
     __aicore__ __attribute__((noinline)) void CoopLoadEvictSlices(
         LocalTensor<int16_t> &evDst,
-        GlobalTensor<int16_t> &wsP3EvictG,
+        uint64_t wsP3EvictAddr,
         const int32_t *p3EvCnt, int32_t p3W, int32_t totalLruChunks)
     {
         if (misses <= 0) return;
+        auto wsP3EvictG = MakeGmTensor<int16_t>(wsP3EvictAddr);
         if (misses <= p3EvCnt[0]) {
             Sync<HardEvent::S_MTE2>();
             DataCopyPad(evDst, wsP3EvictG[0],
@@ -2128,8 +2295,10 @@ public:
             Sync<HardEvent::MTE2_S>();
             return;
         }
+        const uint32_t stgAddr = ioAddr + 256U * 4U;
         auto *dstPtr = reinterpret_cast<__ubuf__ int16_t *>(evDst.GetPhyAddr());
-        auto stg16 = io[256].ReinterpretCast<int16_t>();
+        auto stg16 = MakeUbTensor<int16_t>(stgAddr, 512);
+        auto *stgPtr = MakeUbPtr<const int16_t>(stgAddr);
         int32_t collected = 0;
         for (int32_t w = 0; w < p3W && collected < misses; ++w) {
             const int32_t eW = p3EvCnt[w];
@@ -2143,11 +2312,346 @@ public:
                             DataCopyExtParams{1, uint32_t(n * sizeof(int16_t)), 0, 0, 0},
                             DataCopyPadExtParams<int16_t>{false, 0, 0, 0});
                 Sync<HardEvent::MTE2_S>();
-                CopyInt16Fast(dstPtr + collected,
-                              reinterpret_cast<const __ubuf__ int16_t *>(stg16.GetPhyAddr()), n);
+                CopyInt16Fast(dstPtr + collected, stgPtr, n);
                 collected += n;
             }
         }
+    }
+
+    // Slow-path multi-window page-table translation for wide tables (p1Cols > winCap, e.g. 2M/3M+).
+    // Split out of TranslateTiles512Vec so the hot single-window path has half the code size and
+    // minimal register spills.
+    __aicore__ __attribute__((noinline)) int32_t TranslateTiles512MultiWindow(
+        int32_t tStart, int32_t tEnd, int32_t p1Cols, int32_t winCap)
+    {
+        constexpr int32_t p1Tile = int32_t(kResolverArch22VecChunk);
+        constexpr int32_t p1MaskHalf = p1Tile / 16;
+        constexpr int32_t p1MaskWords = int32_t(kResolverArch22VecMaskWords);
+        constexpr uint32_t p1TileB = uint32_t(p1Tile) * 4U;
+        const uint32_t oAddr = orderAddr;
+        const uint32_t eAddr = extraAddr;
+        const int32_t locTopk = topk;
+        const int32_t locFirst = first;
+        const int32_t tilesPerRow = locTopk / p1Tile;
+        const int32_t myTiles = tEnd - tStart;
+
+        auto srcPages  = MakeUbTensor<int32_t>(valuesAddr, uint32_t(valuesBytes >> 2));
+        auto resPages  = MakeUbTensor<int32_t>(kKeysAddr, uint32_t(hashSize));
+        auto vHostMask = MakeUbTensor<uint8_t>(eAddr + 0U * uint32_t(p1MaskWords) * 4U, p1MaskWords * 4U);
+        auto vValidH   = MakeUbTensor<uint8_t>(eAddr + 1U * uint32_t(p1MaskWords) * 4U, p1MaskWords * 4U);
+        auto vValidD   = MakeUbTensor<uint8_t>(eAddr + 2U * uint32_t(p1MaskWords) * 4U, p1MaskWords * 4U);
+        auto vCold     = MakeUbTensor<uint8_t>(eAddr + 3U * uint32_t(p1MaskWords) * 4U, p1MaskWords * 4U);
+        auto vInWin    = MakeUbTensor<uint8_t>(eAddr + 4U * uint32_t(p1MaskWords) * 4U, p1MaskWords * 4U);
+        auto vTmpM     = MakeUbTensor<uint8_t>(eAddr + 6U * uint32_t(p1MaskWords) * 4U, p1MaskWords * 4U);
+        auto tmpHost   = MakeUbTensor<int32_t>(eAddr + 128U * 4U, p1Tile);
+        auto tmpDev    = MakeUbTensor<int32_t>(eAddr + 640U * 4U, p1Tile);
+        auto colVec    = MakeUbTensor<int32_t>(eAddr + 1152U * 4U, p1Tile);
+        auto winUpper  = MakeUbTensor<int32_t>(eAddr + 1664U * 4U, p1Tile);
+        auto maxColV   = MakeUbTensor<int32_t>(eAddr + 2176U * 4U, p1Tile);
+        auto redWork   = MakeUbTensor<float>(eAddr + 2688U * 4U, p1Tile);
+
+        const uint32_t tokAddr0   = oAddr + 0U * p1TileB;
+        const uint32_t tokAddr1   = oAddr + 1U * p1TileB;
+        const uint32_t hostAddr0  = oAddr + 2U * p1TileB;
+        const uint32_t hostAddr1  = oAddr + 3U * p1TileB;
+        const uint32_t devAddr0   = oAddr + 4U * p1TileB;
+        const uint32_t devAddr1   = oAddr + 5U * p1TileB;
+        const uint32_t stageAddr0 = oAddr + 6U * p1TileB;
+        const uint32_t stageAddr1 = oAddr + 7U * p1TileB;
+        auto lower5 = MakeUbTensor<int32_t>(oAddr + 8U * p1TileB, p1Tile);
+        auto upper5 = MakeUbTensor<int32_t>(oAddr + 9U * p1TileB, p1Tile);
+        auto zeros5 = MakeUbTensor<int32_t>(oAddr + 10U * p1TileB, p1Tile);
+        auto w0     = MakeUbTensor<int32_t>(oAddr + 11U * p1TileB, p1Tile);
+        auto w1     = MakeUbTensor<int32_t>(oAddr + 12U * p1TileB, p1Tile);
+        auto w2     = MakeUbTensor<int32_t>(oAddr + 13U * p1TileB, p1Tile);
+        auto w5     = MakeUbTensor<int32_t>(oAddr + 14U * p1TileB, p1Tile);
+        auto floats = MakeUbTensor<float>(oAddr + 15U * p1TileB, p1Tile);
+
+        auto logicalG = MakeGmTensor<int32_t>(d.pLogical);
+        auto srcPageG = MakeGmTensor<int32_t>(d.pSource);
+        auto resPageG = MakeGmTensor<int32_t>(d.pResident);
+        auto stageG   = MakeGmTensor<int32_t>(d.pPhysical);
+        auto devG     = MakeGmTensor<int32_t>(d.pAttention);
+        auto hostG    = MakeGmTensor<int32_t>(d.pResolved);
+
+        const int64_t logicalStride = d.logicalStride;
+        const int64_t devStride = d.attentionStride;
+        const int32_t hostRowsLim = int32_t(d.hostRows);
+        const int32_t maxSrcPage = hostRowsLim > 0 ? int32_t((int64_t(hostRowsLim) + 127) / 128) : 0;
+        const int32_t nullBlock = int32_t(d.residentNullBlock);
+
+        GatherMaskParams params;
+        params.repeatTimes = 1;
+        params.src0BlockStride = 1;
+        params.src0RepeatStride = 8;
+        params.src1RepeatStride = 8;
+
+        Duplicate(winUpper, winCap - 1, p1Tile);
+        Duplicate(maxColV, int32_t(-1), p1Tile);
+        PipeBarrier<PIPE_V>();
+
+        int32_t coldCnt = 0;
+        int32_t row = locFirst + tStart / tilesPerRow;
+        int32_t colTile = tStart % tilesPerRow;
+        Sync<HardEvent::V_MTE2>();
+        DataCopyPad(MakeUbTensor<int32_t>(tokAddr0, p1Tile),
+                    logicalG[int64_t(row) * logicalStride + colTile * p1Tile],
+                    DataCopyExtParams{1, p1TileB, 0, 0, 0},
+                    DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+        SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+
+        for (int32_t ti = 0; ti < myTiles; ++ti) {
+            const int32_t cur = ti & 1;
+            const event_t inEvCur = cur ? EVENT_ID1 : EVENT_ID0;
+            const event_t inEvNxt = cur ? EVENT_ID0 : EVENT_ID1;
+            const event_t outEvCur = cur ? EVENT_ID3 : EVENT_ID2;
+            const int32_t base = colTile * p1Tile;
+            int32_t nRow = row;
+            int32_t nColTile = colTile + 1;
+            if (nColTile == tilesPerRow) {
+                nColTile = 0;
+                ++nRow;
+            }
+
+            if (ti + 1 < myTiles) {
+                if (ti >= 1) WaitFlag<HardEvent::V_MTE2>(inEvNxt);
+                DataCopyPad(MakeUbTensor<int32_t>(cur ? tokAddr0 : tokAddr1, p1Tile),
+                            logicalG[int64_t(nRow) * logicalStride + nColTile * p1Tile],
+                            DataCopyExtParams{1, p1TileB, 0, 0, 0},
+                            DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+                SetFlag<HardEvent::MTE2_V>(inEvNxt);
+            }
+            WaitFlag<HardEvent::MTE2_V>(inEvCur);
+            const LocalTensor<int32_t> curTok   = MakeUbTensor<int32_t>(cur ? tokAddr1 : tokAddr0, p1Tile);
+            const LocalTensor<int32_t> curHost  = MakeUbTensor<int32_t>(cur ? hostAddr1 : hostAddr0, p1Tile);
+            const LocalTensor<int32_t> curDev   = MakeUbTensor<int32_t>(cur ? devAddr1 : devAddr0, p1Tile);
+            const LocalTensor<int32_t> curStage = MakeUbTensor<int32_t>(cur ? stageAddr1 : stageAddr0, p1Tile);
+
+            Max(w0, curTok, zeros5, p1Tile);
+            Min(w1, curTok, upper5, p1Tile);
+            PipeBarrier<PIPE_V>();
+            Sub(w2, curTok, w0, p1Tile);
+            Sub(w1, curTok, w1, p1Tile);
+            PipeBarrier<PIPE_V>();
+            Or(w2.ReinterpretCast<uint16_t>(), w2.ReinterpretCast<uint16_t>(),
+               w1.ReinterpretCast<uint16_t>(), p1Tile * 2);
+            PipeBarrier<PIPE_V>();
+            Cast(floats, w2, RoundMode::CAST_NONE, p1Tile);
+            Min(w0, w0, upper5, p1Tile);
+            PipeBarrier<PIPE_V>();
+            CompareScalar(vHostMask, floats, 0.0f, CMPMODE::EQ, p1Tile);
+            ShiftRight(colVec.ReinterpretCast<uint32_t>(), w0.ReinterpretCast<uint32_t>(), uint32_t(7), p1Tile);
+            PipeBarrier<PIPE_V>();
+            ShiftLeft(w2.ReinterpretCast<uint32_t>(), colVec.ReinterpretCast<uint32_t>(), uint32_t(7), p1Tile);
+            PipeBarrier<PIPE_V>();
+            Sub(w2, w0, w2, p1Tile);
+            if (ti + 2 < myTiles) SetFlag<HardEvent::V_MTE2>(inEvCur);
+
+            // Track maximum valid column across myTiles (int32 exact).
+            Select(tmpHost.ReinterpretCast<float>(), vHostMask, colVec.ReinterpretCast<float>(),
+                   lower5.ReinterpretCast<float>(), SELMODE::VSEL_TENSOR_TENSOR_MODE, p1Tile);
+            PipeBarrier<PIPE_V>();
+            Max(maxColV, maxColV, tmpHost, p1Tile);
+
+            // vInWin = vHostMask && (colVec <= winCap - 1); w1 = clamped(colVec, 0..winCap-1) << 2.
+            Min(w1, colVec, winUpper, p1Tile);
+            PipeBarrier<PIPE_V>();
+            Sub(w5, colVec, w1, p1Tile);
+            PipeBarrier<PIPE_V>();
+            Cast(floats, w5, RoundMode::CAST_NONE, p1Tile);
+            ShiftLeft(w1.ReinterpretCast<uint32_t>(), w1.ReinterpretCast<uint32_t>(), uint32_t(2), p1Tile);
+            PipeBarrier<PIPE_V>();
+            CompareScalar(vInWin, floats, 0.0f, CMPMODE::EQ, p1Tile);
+            PipeBarrier<PIPE_V>();
+            And(vInWin.ReinterpretCast<uint16_t>(), vInWin.ReinterpretCast<uint16_t>(),
+                vHostMask.ReinterpretCast<uint16_t>(), p1MaskHalf);
+            PipeBarrier<PIPE_V>();
+
+            if (ti >= 2) {
+                WaitFlag<HardEvent::MTE3_V>(outEvCur);
+            }
+            TranslateBlock128TileVec(
+                curHost, curDev, srcPages, resPages, w1, w2, lower5, floats,
+                vInWin, vValidH, vTmpM, hostRowsLim, maxSrcPage, nullBlock, p1Tile);
+            Cast(floats, curHost, RoundMode::CAST_NONE, p1Tile);
+            PipeBarrier<PIPE_V>();
+            CompareScalar(vValidH, floats, 0.0f, CMPMODE::GE, p1Tile);
+            Cast(floats, curDev, RoundMode::CAST_NONE, p1Tile);
+            PipeBarrier<PIPE_V>();
+            CompareScalar(vValidD, floats, 0.0f, CMPMODE::GE, p1Tile);
+            PipeBarrier<PIPE_V>();
+            Not(vCold.ReinterpretCast<uint16_t>(), vValidD.ReinterpretCast<uint16_t>(), p1MaskHalf);
+            PipeBarrier<PIPE_V>();
+            And(vCold.ReinterpretCast<uint16_t>(), vCold.ReinterpretCast<uint16_t>(),
+                vValidH.ReinterpretCast<uint16_t>(), p1MaskHalf);
+            PipeBarrier<PIPE_V>();
+            Select(curStage.ReinterpretCast<float>(), vCold, curHost.ReinterpretCast<float>(),
+                   lower5.ReinterpretCast<float>(), SELMODE::VSEL_TENSOR_TENSOR_MODE, p1Tile);
+            uint64_t coldU64 = 0;
+            GatherMask(w5, curHost, vCold.ReinterpretCast<uint32_t>(), true, uint32_t(p1Tile), params, coldU64);
+            PipeBarrier<PIPE_V>();
+            coldCnt += int32_t(coldU64);
+
+            Sync<HardEvent::V_MTE3>();
+            const int64_t rowOff = int64_t(row) * locTopk + base;
+            DataCopyPad(hostG[rowOff], curHost, DataCopyExtParams{1, p1TileB, 0, 0, 0});
+            DataCopyPad(devG[int64_t(row) * devStride + base], curDev, DataCopyExtParams{1, p1TileB, 0, 0, 0});
+            DataCopyPad(stageG[rowOff], curStage, DataCopyExtParams{1, p1TileB, 0, 0, 0});
+            SetFlag<HardEvent::MTE3_V>(outEvCur);
+            row = nRow;
+            colTile = nColTile;
+        }
+        if (myTiles >= 1) WaitFlag<HardEvent::MTE3_V>(EVENT_ID2);
+        if (myTiles >= 2) WaitFlag<HardEvent::MTE3_V>(EVENT_ID3);
+
+        // Single ReduceMax over maxColV (columns <= INT32_MAX/128 < 2^24 are exact in fp32).
+        Cast(floats, maxColV, RoundMode::CAST_NONE, p1Tile);
+        PipeBarrier<PIPE_V>();
+        ReduceMax(floats, floats, redWork, p1Tile, false);
+        PipeBarrier<PIPE_V>();
+        Sync<HardEvent::V_S>();
+        const int32_t maxColSeen = int32_t(floats.GetValue(0));
+        if (maxColSeen < winCap) {
+            return coldCnt;
+        }
+
+        // Remaining windows [winCap .. maxColSeen]: merge per-window hits into hostG/devG,
+        // and finalize stageG + coldCnt on the last window.
+        coldCnt = 0;
+        PipeBarrier<PIPE_ALL>();
+        for (int32_t winOff = winCap; winOff <= maxColSeen; winOff += winCap) {
+            const int32_t winLen = (p1Cols - winOff < winCap) ? (p1Cols - winOff) : winCap;
+            const bool isLastWin = (winOff + winCap > maxColSeen);
+            bool winPagesLoaded = false;
+            Duplicate(winUpper, winLen - 1, p1Tile);
+            PipeBarrier<PIPE_V>();
+
+            for (int32_t ti = 0; ti < myTiles; ++ti) {
+                const int32_t gTile = tStart + ti;
+                const int32_t wRow = locFirst + gTile / tilesPerRow;
+                const int32_t base = (gTile % tilesPerRow) * p1Tile;
+                const int64_t rowOff = int64_t(wRow) * locTopk + base;
+                const int64_t devOff = int64_t(wRow) * devStride + base;
+                auto curTok = MakeUbTensor<int32_t>(tokAddr0, p1Tile);
+                auto curHost = MakeUbTensor<int32_t>(hostAddr0, p1Tile);
+                auto curDev = MakeUbTensor<int32_t>(devAddr0, p1Tile);
+                auto curStage = MakeUbTensor<int32_t>(stageAddr0, p1Tile);
+
+                Sync<HardEvent::V_MTE2>();
+                DataCopyPad(curTok, logicalG[int64_t(wRow) * logicalStride + base],
+                            DataCopyExtParams{1, p1TileB, 0, 0, 0},
+                            DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+                Sync<HardEvent::MTE2_V>();
+
+                Max(w0, curTok, zeros5, p1Tile);
+                Min(w1, curTok, upper5, p1Tile);
+                PipeBarrier<PIPE_V>();
+                Sub(w2, curTok, w0, p1Tile);
+                Sub(w1, curTok, w1, p1Tile);
+                PipeBarrier<PIPE_V>();
+                Or(w2.ReinterpretCast<uint16_t>(), w2.ReinterpretCast<uint16_t>(),
+                   w1.ReinterpretCast<uint16_t>(), p1Tile * 2);
+                PipeBarrier<PIPE_V>();
+                Cast(floats, w2, RoundMode::CAST_NONE, p1Tile);
+                Min(w0, w0, upper5, p1Tile);
+                PipeBarrier<PIPE_V>();
+                CompareScalar(vHostMask, floats, 0.0f, CMPMODE::EQ, p1Tile);
+                ShiftRight(colVec.ReinterpretCast<uint32_t>(), w0.ReinterpretCast<uint32_t>(), uint32_t(7), p1Tile);
+                PipeBarrier<PIPE_V>();
+                ShiftLeft(w2.ReinterpretCast<uint32_t>(), colVec.ReinterpretCast<uint32_t>(), uint32_t(7), p1Tile);
+                PipeBarrier<PIPE_V>();
+                Sub(w2, w0, w2, p1Tile);
+
+                // localCol = colVec - winOff; vInWin = vHostMask && (0 <= localCol <= winLen - 1).
+                Adds(w0, colVec, -winOff, p1Tile);
+                PipeBarrier<PIPE_V>();
+                Max(w1, w0, zeros5, p1Tile);
+                Min(w5, w0, winUpper, p1Tile);
+                PipeBarrier<PIPE_V>();
+                Sub(tmpHost, w0, w1, p1Tile);
+                Sub(w5, w0, w5, p1Tile);
+                PipeBarrier<PIPE_V>();
+                Or(tmpHost.ReinterpretCast<uint16_t>(), tmpHost.ReinterpretCast<uint16_t>(),
+                   w5.ReinterpretCast<uint16_t>(), p1Tile * 2);
+                PipeBarrier<PIPE_V>();
+                Cast(floats, tmpHost, RoundMode::CAST_NONE, p1Tile);
+                Min(w1, w1, winUpper, p1Tile);
+                PipeBarrier<PIPE_V>();
+                CompareScalar(vInWin, floats, 0.0f, CMPMODE::EQ, p1Tile);
+                ShiftLeft(w1.ReinterpretCast<uint32_t>(), w1.ReinterpretCast<uint32_t>(), uint32_t(2), p1Tile);
+                PipeBarrier<PIPE_V>();
+                And(vInWin.ReinterpretCast<uint16_t>(), vInWin.ReinterpretCast<uint16_t>(),
+                    vHostMask.ReinterpretCast<uint16_t>(), p1MaskHalf);
+                PipeBarrier<PIPE_V>();
+
+                Sync<HardEvent::V_S>();
+                auto *inWinPtr = MakeUbPtr<const uint32_t>(eAddr + 4U * uint32_t(p1MaskWords) * 4U);
+                uint32_t maskOr = 0;
+                for (int32_t mw = 0; mw < p1MaskWords; ++mw) maskOr |= inWinPtr[mw];
+                Sync<HardEvent::S_V>();
+                if (maskOr == 0 && !isLastWin) continue;
+
+                Sync<HardEvent::V_MTE2>();
+                if (maskOr != 0 && !winPagesLoaded) {
+                    DataCopyPad(srcPages, srcPageG[int64_t(request) * d.sourceStride + winOff],
+                                DataCopyExtParams{1, uint32_t(winLen * sizeof(int32_t)), 0, 0, 0},
+                                DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+                    DataCopyPad(resPages, resPageG[int64_t(state) * d.residentStride + winOff],
+                                DataCopyExtParams{1, uint32_t(winLen * sizeof(int32_t)), 0, 0, 0},
+                                DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+                    winPagesLoaded = true;
+                }
+                DataCopyPad(curHost, hostG[rowOff], DataCopyExtParams{1, p1TileB, 0, 0, 0},
+                            DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+                DataCopyPad(curDev, devG[devOff], DataCopyExtParams{1, p1TileB, 0, 0, 0},
+                            DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+                Sync<HardEvent::MTE2_V>();
+
+                if (maskOr != 0) {
+                    TranslateBlock128TileVec(
+                        tmpHost, tmpDev, srcPages, resPages, w1, w2, lower5, floats,
+                        vInWin, vValidH, vTmpM, hostRowsLim, maxSrcPage, nullBlock, p1Tile);
+                    Select(curHost.ReinterpretCast<float>(), vInWin, tmpHost.ReinterpretCast<float>(),
+                           curHost.ReinterpretCast<float>(), SELMODE::VSEL_TENSOR_TENSOR_MODE, p1Tile);
+                    Select(curDev.ReinterpretCast<float>(), vInWin, tmpDev.ReinterpretCast<float>(),
+                           curDev.ReinterpretCast<float>(), SELMODE::VSEL_TENSOR_TENSOR_MODE, p1Tile);
+                    PipeBarrier<PIPE_V>();
+                }
+                if (isLastWin) {
+                    Cast(floats, curHost, RoundMode::CAST_NONE, p1Tile);
+                    PipeBarrier<PIPE_V>();
+                    CompareScalar(vValidH, floats, 0.0f, CMPMODE::GE, p1Tile);
+                    Cast(floats, curDev, RoundMode::CAST_NONE, p1Tile);
+                    PipeBarrier<PIPE_V>();
+                    CompareScalar(vValidD, floats, 0.0f, CMPMODE::GE, p1Tile);
+                    PipeBarrier<PIPE_V>();
+                    Not(vCold.ReinterpretCast<uint16_t>(), vValidD.ReinterpretCast<uint16_t>(), p1MaskHalf);
+                    PipeBarrier<PIPE_V>();
+                    And(vCold.ReinterpretCast<uint16_t>(), vCold.ReinterpretCast<uint16_t>(),
+                        vValidH.ReinterpretCast<uint16_t>(), p1MaskHalf);
+                    PipeBarrier<PIPE_V>();
+                    Select(curStage.ReinterpretCast<float>(), vCold, curHost.ReinterpretCast<float>(),
+                           lower5.ReinterpretCast<float>(), SELMODE::VSEL_TENSOR_TENSOR_MODE, p1Tile);
+                    uint64_t coldU64 = 0;
+                    GatherMask(w5, curHost, vCold.ReinterpretCast<uint32_t>(), true, uint32_t(p1Tile), params, coldU64);
+                    PipeBarrier<PIPE_V>();
+                    coldCnt += int32_t(coldU64);
+                }
+
+                Sync<HardEvent::V_MTE3>();
+                if (maskOr != 0) {
+                    DataCopyPad(hostG[rowOff], curHost, DataCopyExtParams{1, p1TileB, 0, 0, 0});
+                    DataCopyPad(devG[devOff], curDev, DataCopyExtParams{1, p1TileB, 0, 0, 0});
+                }
+                if (isLastWin) {
+                    DataCopyPad(stageG[rowOff], curStage, DataCopyExtParams{1, p1TileB, 0, 0, 0});
+                }
+                Sync<HardEvent::MTE3_V>();
+            }
+            PipeBarrier<PIPE_ALL>();
+        }
+        Sync<HardEvent::V_S>();
+        return coldCnt;
     }
 
     // Shared 512-wide double-buffered page-table translation over tile range [tStart..tEnd).
@@ -2157,32 +2661,45 @@ public:
         int32_t tStart, int32_t tEnd, int32_t p1Cols)
     {
         if (tStart >= tEnd) return 0;
-        constexpr int32_t p1Tile = 512;
+        constexpr int32_t p1Tile = int32_t(kResolverArch22VecChunk);
         constexpr int32_t p1MaskHalf = p1Tile / 16;
-        constexpr int32_t p1MaskWords = p1MaskHalf / 2;
-        const int32_t tilesPerRow = topk / p1Tile;
+        constexpr int32_t p1MaskWords = int32_t(kResolverArch22VecMaskWords);
+        static_assert(16 * p1Tile <= int32_t(kResolverArch22CoopMinOrderWords),
+                      "TranslateTiles512Vec order[] scratch exceeds kResolverArch22CoopMinOrderWords");
+        static_assert(2688 + p1Tile <= int32_t(kResolverArch22CoopMinExtraWords),
+                      "TranslateTiles512Vec multi-window extra[] scratch exceeds kResolverArch22CoopMinExtraWords");
+        const uint32_t oAddr = orderAddr;
+        const uint32_t eAddr = extraAddr;
+        const int32_t locTopk = topk;
+        const int32_t locFirst = first;
+        const int32_t tilesPerRow = locTopk / p1Tile;
         const int32_t myTiles = tEnd - tStart;
+        constexpr uint32_t p1TileB = uint32_t(p1Tile) * 4U;
 
-        auto srcPages = values.ReinterpretCast<int32_t>();
-        auto resPages = keys[0];
-        auto vHostMask = extra[0 * p1MaskWords].ReinterpretCast<uint8_t>();
-        auto vValidH = extra[1 * p1MaskWords].ReinterpretCast<uint8_t>();
-        auto vValidD = extra[2 * p1MaskWords].ReinterpretCast<uint8_t>();
-        auto vCold = extra[3 * p1MaskWords].ReinterpretCast<uint8_t>();
-        auto vTmpM = extra[6 * p1MaskWords].ReinterpretCast<uint8_t>();
+        auto srcPages  = MakeUbTensor<int32_t>(valuesAddr, uint32_t(valuesBytes >> 2));
+        auto resPages  = MakeUbTensor<int32_t>(kKeysAddr, uint32_t(hashSize));
+        auto vHostMask = MakeUbTensor<uint8_t>(eAddr + 0U * uint32_t(p1MaskWords) * 4U, p1MaskWords * 4U);
+        auto vValidH   = MakeUbTensor<uint8_t>(eAddr + 1U * uint32_t(p1MaskWords) * 4U, p1MaskWords * 4U);
+        auto vValidD   = MakeUbTensor<uint8_t>(eAddr + 2U * uint32_t(p1MaskWords) * 4U, p1MaskWords * 4U);
+        auto vCold     = MakeUbTensor<uint8_t>(eAddr + 3U * uint32_t(p1MaskWords) * 4U, p1MaskWords * 4U);
+        auto vTmpM     = MakeUbTensor<uint8_t>(eAddr + 6U * uint32_t(p1MaskWords) * 4U, p1MaskWords * 4U);
 
-        LocalTensor<int32_t> tokenBufs[2] = {order[0 * p1Tile], order[1 * p1Tile]};
-        LocalTensor<int32_t> hostBufs[2] = {order[2 * p1Tile], order[3 * p1Tile]};
-        LocalTensor<int32_t> devBufs[2] = {order[4 * p1Tile], order[5 * p1Tile]};
-        LocalTensor<int32_t> stageBufs[2] = {order[6 * p1Tile], order[7 * p1Tile]};
-        auto lower5 = order[8 * p1Tile];
-        auto upper5 = order[9 * p1Tile];
-        auto zeros5 = order[10 * p1Tile];
-        auto w0 = order[11 * p1Tile];
-        auto w1 = order[12 * p1Tile];
-        auto w2 = order[13 * p1Tile];
-        auto w5 = order[14 * p1Tile];
-        auto floats = order[15 * p1Tile].ReinterpretCast<float>();
+        const uint32_t tokAddr0   = oAddr + 0U * p1TileB;
+        const uint32_t tokAddr1   = oAddr + 1U * p1TileB;
+        const uint32_t hostAddr0  = oAddr + 2U * p1TileB;
+        const uint32_t hostAddr1  = oAddr + 3U * p1TileB;
+        const uint32_t devAddr0   = oAddr + 4U * p1TileB;
+        const uint32_t devAddr1   = oAddr + 5U * p1TileB;
+        const uint32_t stageAddr0 = oAddr + 6U * p1TileB;
+        const uint32_t stageAddr1 = oAddr + 7U * p1TileB;
+        auto lower5 = MakeUbTensor<int32_t>(oAddr + 8U * p1TileB, p1Tile);
+        auto upper5 = MakeUbTensor<int32_t>(oAddr + 9U * p1TileB, p1Tile);
+        auto zeros5 = MakeUbTensor<int32_t>(oAddr + 10U * p1TileB, p1Tile);
+        auto w0     = MakeUbTensor<int32_t>(oAddr + 11U * p1TileB, p1Tile);
+        auto w1     = MakeUbTensor<int32_t>(oAddr + 12U * p1TileB, p1Tile);
+        auto w2     = MakeUbTensor<int32_t>(oAddr + 13U * p1TileB, p1Tile);
+        auto w5     = MakeUbTensor<int32_t>(oAddr + 14U * p1TileB, p1Tile);
+        auto floats = MakeUbTensor<float>(oAddr + 15U * p1TileB, p1Tile);
 
         Duplicate(lower5, int32_t(-1), p1Tile);
         Duplicate(upper5, p1Cols * 128 - 1, p1Tile);
@@ -2190,27 +2707,33 @@ public:
         PipeBarrier<PIPE_V>();
         Sync<HardEvent::V_MTE2>();
 
-        GlobalTensor<int32_t> logicalG, srcPageG, resPageG, hostG, devG, stageG;
-        logicalG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pointers[0]));
-        srcPageG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pointers[3]));
-        resPageG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pointers[4]));
-        stageG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pointers[8]));
-        devG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pointers[9]));
-        hostG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pointers[10]));
+        const int32_t valsCols = valuesBytes / int32_t(sizeof(int32_t));
+        const int32_t winCap = (hashSize < valsCols ? hashSize : valsCols) & ~7;
+        const bool singleWindow = (p1Cols <= winCap);
 
-        const int64_t logicalStride = d.geometry[4];
-        const int64_t devStride = d.geometry[18];
-        const int32_t hostRowsLim = int32_t(d.geometry[3]);
-        const int32_t maxSrcPage = hostRowsLim > 0 ? int32_t((int64_t(hostRowsLim) + 127) / 128) : 0;
-        const int32_t nullBlock = int32_t(d.geometry[15]);
-
-        DataCopyPad(srcPages, srcPageG[int64_t(request) * d.geometry[9]],
-                    DataCopyExtParams{1, uint32_t(p1Cols * sizeof(int32_t)), 0, 0, 0},
+        const int32_t win0Len = singleWindow ? p1Cols : winCap;
+        DataCopyPad(srcPages, MakeGmTensor<int32_t>(d.pSource)[int64_t(request) * d.sourceStride],
+                    DataCopyExtParams{1, uint32_t(win0Len * sizeof(int32_t)), 0, 0, 0},
                     DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
-        DataCopyPad(resPages, resPageG[int64_t(state) * d.geometry[13]],
-                    DataCopyExtParams{1, uint32_t(p1Cols * sizeof(int32_t)), 0, 0, 0},
+        DataCopyPad(resPages, MakeGmTensor<int32_t>(d.pResident)[int64_t(state) * d.residentStride],
+                    DataCopyExtParams{1, uint32_t(win0Len * sizeof(int32_t)), 0, 0, 0},
                     DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
         Sync<HardEvent::MTE2_V>();
+
+        if (!singleWindow) {
+            return TranslateTiles512MultiWindow(tStart, tEnd, p1Cols, winCap);
+        }
+
+        auto logicalG = MakeGmTensor<int32_t>(d.pLogical);
+        auto stageG   = MakeGmTensor<int32_t>(d.pPhysical);
+        auto devG     = MakeGmTensor<int32_t>(d.pAttention);
+        auto hostG    = MakeGmTensor<int32_t>(d.pResolved);
+
+        const int64_t logicalStride = d.logicalStride;
+        const int64_t devStride = d.attentionStride;
+        const int32_t hostRowsLim = int32_t(d.hostRows);
+        const int32_t maxSrcPage = hostRowsLim > 0 ? int32_t((int64_t(hostRowsLim) + 127) / 128) : 0;
+        const int32_t nullBlock = int32_t(d.residentNullBlock);
 
         GatherMaskParams params;
         params.repeatTimes = 1;
@@ -2218,40 +2741,41 @@ public:
         params.src0RepeatStride = 8;
         params.src1RepeatStride = 8;
 
-        static constexpr event_t kInEv[2] = {EVENT_ID0, EVENT_ID1};
-        static constexpr event_t kOutEv[2] = {EVENT_ID2, EVENT_ID3};
-        bool outBusy[2] = {false, false};
         int32_t coldCnt = 0;
-
-        const int32_t r0 = first + tStart / tilesPerRow;
-        const int32_t b0 = (tStart % tilesPerRow) * p1Tile;
-        DataCopyPad(tokenBufs[0], logicalG[int64_t(r0) * logicalStride + b0],
-                    DataCopyExtParams{1, uint32_t(p1Tile * sizeof(int32_t)), 0, 0, 0},
+        int32_t row = locFirst + tStart / tilesPerRow;
+        int32_t colTile = tStart % tilesPerRow;
+        DataCopyPad(MakeUbTensor<int32_t>(tokAddr0, p1Tile),
+                    logicalG[int64_t(row) * logicalStride + colTile * p1Tile],
+                    DataCopyExtParams{1, p1TileB, 0, 0, 0},
                     DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
-        SetFlag<HardEvent::MTE2_V>(kInEv[0]);
+        SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
 
         for (int32_t ti = 0; ti < myTiles; ++ti) {
             const int32_t cur = ti & 1;
-            const int32_t nxt = cur ^ 1;
-            const int32_t gTile = tStart + ti;
-            const int32_t row = first + gTile / tilesPerRow;
-            const int32_t base = (gTile % tilesPerRow) * p1Tile;
+            const event_t inEvCur = cur ? EVENT_ID1 : EVENT_ID0;
+            const event_t inEvNxt = cur ? EVENT_ID0 : EVENT_ID1;
+            const event_t outEvCur = cur ? EVENT_ID3 : EVENT_ID2;
+            const int32_t base = colTile * p1Tile;
+            int32_t nRow = row;
+            int32_t nColTile = colTile + 1;
+            if (nColTile == tilesPerRow) {
+                nColTile = 0;
+                ++nRow;
+            }
 
             if (ti + 1 < myTiles) {
-                if (ti >= 1) WaitFlag<HardEvent::V_MTE2>(kInEv[nxt]);
-                const int32_t nTile = gTile + 1;
-                const int32_t nRow = first + nTile / tilesPerRow;
-                const int32_t nBase = (nTile % tilesPerRow) * p1Tile;
-                DataCopyPad(tokenBufs[nxt], logicalG[int64_t(nRow) * logicalStride + nBase],
-                            DataCopyExtParams{1, uint32_t(p1Tile * sizeof(int32_t)), 0, 0, 0},
+                if (ti >= 1) WaitFlag<HardEvent::V_MTE2>(inEvNxt);
+                DataCopyPad(MakeUbTensor<int32_t>(cur ? tokAddr0 : tokAddr1, p1Tile),
+                            logicalG[int64_t(nRow) * logicalStride + nColTile * p1Tile],
+                            DataCopyExtParams{1, p1TileB, 0, 0, 0},
                             DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
-                SetFlag<HardEvent::MTE2_V>(kInEv[nxt]);
+                SetFlag<HardEvent::MTE2_V>(inEvNxt);
             }
-            WaitFlag<HardEvent::MTE2_V>(kInEv[cur]);
-            auto curTok = tokenBufs[cur];
-            auto curHost = hostBufs[cur];
-            auto curDev = devBufs[cur];
-            auto curStage = stageBufs[cur];
+            WaitFlag<HardEvent::MTE2_V>(inEvCur);
+            const LocalTensor<int32_t> curTok   = MakeUbTensor<int32_t>(cur ? tokAddr1 : tokAddr0, p1Tile);
+            const LocalTensor<int32_t> curHost  = MakeUbTensor<int32_t>(cur ? hostAddr1 : hostAddr0, p1Tile);
+            const LocalTensor<int32_t> curDev   = MakeUbTensor<int32_t>(cur ? devAddr1 : devAddr0, p1Tile);
+            const LocalTensor<int32_t> curStage = MakeUbTensor<int32_t>(cur ? stageAddr1 : stageAddr0, p1Tile);
 
             Max(w0, curTok, zeros5, p1Tile);
             Min(w1, curTok, upper5, p1Tile);
@@ -2273,11 +2797,10 @@ public:
             Sub(w2, w0, w2, p1Tile);
             ShiftLeft(w1.ReinterpretCast<uint32_t>(), w1.ReinterpretCast<uint32_t>(), uint32_t(2), p1Tile);
             PipeBarrier<PIPE_V>();
-            if (ti + 2 < myTiles) SetFlag<HardEvent::V_MTE2>(kInEv[cur]);
+            if (ti + 2 < myTiles) SetFlag<HardEvent::V_MTE2>(inEvCur);
 
-            if (outBusy[cur]) {
-                WaitFlag<HardEvent::MTE3_V>(kOutEv[cur]);
-                outBusy[cur] = false;
+            if (ti >= 2) {
+                WaitFlag<HardEvent::MTE3_V>(outEvCur);
             }
             TranslateBlock128TileVec(
                 curHost, curDev, srcPages, resPages, w1, w2, lower5, floats,
@@ -2302,186 +2825,208 @@ public:
             coldCnt += int32_t(coldU64);
 
             Sync<HardEvent::V_MTE3>();
-            const int64_t rowOff = int64_t(row) * topk + base;
-            DataCopyPad(hostG[rowOff], curHost, DataCopyExtParams{1, uint32_t(p1Tile * sizeof(int32_t)), 0, 0, 0});
-            DataCopyPad(devG[int64_t(row) * devStride + base], curDev,
-                        DataCopyExtParams{1, uint32_t(p1Tile * sizeof(int32_t)), 0, 0, 0});
-            DataCopyPad(stageG[rowOff], curStage, DataCopyExtParams{1, uint32_t(p1Tile * sizeof(int32_t)), 0, 0, 0});
-            SetFlag<HardEvent::MTE3_V>(kOutEv[cur]);
-            outBusy[cur] = true;
+            const int64_t rowOff = int64_t(row) * locTopk + base;
+            DataCopyPad(hostG[rowOff], curHost, DataCopyExtParams{1, p1TileB, 0, 0, 0});
+            DataCopyPad(devG[int64_t(row) * devStride + base], curDev, DataCopyExtParams{1, p1TileB, 0, 0, 0});
+            DataCopyPad(stageG[rowOff], curStage, DataCopyExtParams{1, p1TileB, 0, 0, 0});
+            SetFlag<HardEvent::MTE3_V>(outEvCur);
+            row = nRow;
+            colTile = nColTile;
         }
-        if (outBusy[0]) WaitFlag<HardEvent::MTE3_V>(kOutEv[0]);
-        if (outBusy[1]) WaitFlag<HardEvent::MTE3_V>(kOutEv[1]);
+        if (myTiles >= 1) WaitFlag<HardEvent::MTE3_V>(EVENT_ID2);
+        if (myTiles >= 2) WaitFlag<HardEvent::MTE3_V>(EVENT_ID3);
         Sync<HardEvent::V_S>();
         return coldCnt;
     }
 
-    // Shared 1024/512-wide double-buffered cold-token union into keys[] + ordered hash indices in values[].
-    // Overwrites stageG[first*topk .. end*topk) in-place with resolved hash slots (or -1).
-    // Used by both ProcessCooperative (Step 1B) and ProcessSingleGroupVec (Phase 1B).
-    __aicore__ __attribute__((noinline)) void BuildColdHashTableVec()
+    // Templated compile-time-chunk cold-token union (kChunk = 1024 or 512):
+    // Making kChunk & kKeysAddr compile-time constants folds all 21 UB tensor offsets and all
+    // vector repeat counts into immediate operands, eliminating >100 stack spill loads/stores.
+    template <int32_t kChunk>
+    __aicore__ __attribute__((noinline)) void BuildColdHashTableVecImpl()
     {
-        const bool use1024 = (topk % 1024 == 0) && (orderWords >= 9 * 1024) && (extraWords >= 8 * 1024 + 256);
-        const int32_t chunk = use1024 ? 1024 : 512;
-        const int32_t maskHalf = chunk / 16;
-        const int32_t maskWords = maskHalf / 2;
-        const int32_t totalElems = (end - first) * topk;
-        const int32_t numChunks = totalElems / chunk;
-        const int32_t row0Chunks = topk / chunk;
-        const int64_t grpBase = int64_t(first) * topk;
+        constexpr uint32_t kAddr = kKeysAddr;
+        const uint32_t vAddr = valuesAddr;
+        const uint32_t oAddr = orderAddr;
+        const uint32_t eAddr = extraAddr;
+        const int32_t locTopk = topk;
         const int32_t hSize = hashSize;
+        auto keys = MakeUbTensor<int32_t>(kAddr, uint32_t(hSize));
+        constexpr uint32_t chunkB = uint32_t(kChunk) * 4U;
+        constexpr int32_t maskHalf = kChunk / 16;
+        constexpr int32_t maskWords = maskHalf / 2;
+        constexpr uint32_t maskB = uint32_t(maskWords) * 4U;
+        const int32_t totalElems = (end - first) * locTopk;
+        const int32_t numChunks = totalElems / kChunk;
+        const int32_t row0Chunks = locTopk / kChunk;
+        const int64_t grpBase = int64_t(first) * locTopk;
 
-        LocalTensor<int32_t> inBufs[2] = {order[0 * chunk], order[1 * chunk]};
-        LocalTensor<int32_t> outBufs[2] = {order[2 * chunk], order[3 * chunk]};
-        auto tSafe = order[4 * chunk];
-        auto tA = order[5 * chunk];
-        auto tB = order[6 * chunk];
-        auto tH0 = order[7 * chunk];
-        auto tK0 = order[8 * chunk];
+        const uint32_t inAddr0  = oAddr + 0U * chunkB;
+        const uint32_t inAddr1  = oAddr + 1U * chunkB;
+        const uint32_t outAddr0 = oAddr + 2U * chunkB;
+        const uint32_t outAddr1 = oAddr + 3U * chunkB;
+        auto tSafe = MakeUbTensor<int32_t>(oAddr + 4U * chunkB, kChunk);
+        auto tA    = MakeUbTensor<int32_t>(oAddr + 5U * chunkB, kChunk);
+        auto tB    = MakeUbTensor<int32_t>(oAddr + 6U * chunkB, kChunk);
+        auto tH0   = MakeUbTensor<int32_t>(oAddr + 7U * chunkB, kChunk);
+        auto tK0   = MakeUbTensor<int32_t>(oAddr + 8U * chunkB, kChunk);
 
-        auto tH1 = extra[0 * chunk];
-        auto tTmp1 = extra[1 * chunk];
-        auto tTmp2 = extra[2 * chunk];
-        auto floats = extra[3 * chunk].ReinterpretCast<float>();
-        auto fSafe = extra[4 * chunk].ReinterpretCast<float>();
-        auto idxChunk = extra[5 * chunk];
-        auto zeros = extra[6 * chunk];
-        auto lower = extra[7 * chunk];
-        const int32_t mOff = 8 * chunk;
-        auto vCold = extra[mOff + 0 * maskWords].ReinterpretCast<uint8_t>();
-        auto vHit0 = extra[mOff + 1 * maskWords].ReinterpretCast<uint8_t>();
-        auto vMiss0 = extra[mOff + 2 * maskWords].ReinterpretCast<uint8_t>();
-        auto vTmpM = extra[mOff + 3 * maskWords].ReinterpretCast<uint8_t>();
+        auto tH1      = MakeUbTensor<int32_t>(eAddr + 0U * chunkB, kChunk);
+        auto tTmp1    = MakeUbTensor<int32_t>(eAddr + 1U * chunkB, kChunk);
+        auto tTmp2    = MakeUbTensor<int32_t>(eAddr + 2U * chunkB, kChunk);
+        auto floats   = MakeUbTensor<float>(eAddr + 3U * chunkB, kChunk);
+        auto fSafe    = MakeUbTensor<float>(eAddr + 4U * chunkB, kChunk);
+        auto idxChunk = MakeUbTensor<int32_t>(eAddr + 5U * chunkB, kChunk);
+        auto zeros    = MakeUbTensor<int32_t>(eAddr + 6U * chunkB, kChunk);
+        auto lower    = MakeUbTensor<int32_t>(eAddr + 7U * chunkB, kChunk);
+        const uint32_t mOffB = eAddr + 8U * chunkB;
+        auto vCold  = MakeUbTensor<uint8_t>(mOffB + 0U * maskB, maskB);
+        auto vHit0  = MakeUbTensor<uint8_t>(mOffB + 1U * maskB, maskB);
+        auto vMiss0 = MakeUbTensor<uint8_t>(mOffB + 2U * maskB, maskB);
+        auto vTmpM  = MakeUbTensor<uint8_t>(mOffB + 3U * maskB, maskB);
 
-        CreateVecIndex(idxChunk, int32_t(0), uint32_t(chunk));
-        Duplicate(zeros, int32_t(0), chunk);
-        Duplicate(lower, int32_t(-1), chunk);
+        CreateVecIndex(idxChunk, int32_t(0), uint32_t(kChunk));
+        Duplicate(zeros, int32_t(0), kChunk);
+        Duplicate(lower, int32_t(-1), kChunk);
         Duplicate(keys, int32_t(-1), hSize);
         PipeBarrier<PIPE_V>();
         Sync<HardEvent::V_MTE2>();
 
-        GlobalTensor<int32_t> stageG;
-        stageG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pointers[8]));
+        auto stageG = MakeGmTensor<int32_t>(d.pPhysical);
         GatherMaskParams params;
         params.repeatTimes = 1;
         params.src0BlockStride = 1;
         params.src0RepeatStride = 8;
         params.src1RepeatStride = 8;
 
-        auto *keysPtr = reinterpret_cast<__ubuf__ int32_t *>(keys.GetPhyAddr());
-        auto *orderedPtr = reinterpret_cast<__ubuf__ int16_t *>(values.GetPhyAddr());
-        static constexpr event_t kInEv[2] = {EVENT_ID0, EVENT_ID1};
-        static constexpr event_t kOutEv[2] = {EVENT_ID2, EVENT_ID3};
-        bool outBusy[2] = {false, false};
+        auto *orderedPtr = MakeUbPtr<int16_t>(vAddr);
 
-        DataCopyPad(inBufs[0], stageG[grpBase],
-                    DataCopyExtParams{1, uint32_t(chunk * sizeof(int32_t)), 0, 0, 0},
+        DataCopyPad(MakeUbTensor<int32_t>(inAddr0, kChunk), stageG[grpBase],
+                    DataCopyExtParams{1, chunkB, 0, 0, 0},
                     DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
-        SetFlag<HardEvent::MTE2_V>(kInEv[0]);
+        SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
 
         bool skipProbeDense = false;
         for (int32_t c = 0; c < numChunks; ++c) {
             const int32_t cur = c & 1;
-            const int32_t nxt = cur ^ 1;
-            const int64_t cOff = grpBase + int64_t(c) * chunk;
+            const event_t inEvCur = cur ? EVENT_ID1 : EVENT_ID0;
+            const event_t inEvNxt = cur ? EVENT_ID0 : EVENT_ID1;
+            const event_t outEvCur = cur ? EVENT_ID3 : EVENT_ID2;
+            const int64_t cOff = grpBase + int64_t(c) * kChunk;
             if (c + 1 < numChunks) {
-                if (c >= 1) WaitFlag<HardEvent::V_MTE2>(kInEv[nxt]);
-                DataCopyPad(inBufs[nxt], stageG[cOff + chunk],
-                            DataCopyExtParams{1, uint32_t(chunk * sizeof(int32_t)), 0, 0, 0},
+                if (c >= 1) WaitFlag<HardEvent::V_MTE2>(inEvNxt);
+                DataCopyPad(MakeUbTensor<int32_t>(cur ? inAddr0 : inAddr1, kChunk), stageG[cOff + kChunk],
+                            DataCopyExtParams{1, chunkB, 0, 0, 0},
                             DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
-                SetFlag<HardEvent::MTE2_V>(kInEv[nxt]);
+                SetFlag<HardEvent::MTE2_V>(inEvNxt);
             }
-            WaitFlag<HardEvent::MTE2_V>(kInEv[cur]);
-            auto curIn = inBufs[cur];
-            auto curOut = outBufs[cur];
-            Cast(floats, curIn, RoundMode::CAST_NONE, chunk);
-            Max(tSafe, curIn, zeros, chunk);
+            WaitFlag<HardEvent::MTE2_V>(inEvCur);
+            const uint32_t curOutAddr = cur ? outAddr1 : outAddr0;
+            const LocalTensor<int32_t> curIn  = MakeUbTensor<int32_t>(cur ? inAddr1 : inAddr0, kChunk);
+            const LocalTensor<int32_t> curOut = MakeUbTensor<int32_t>(curOutAddr, kChunk);
+            Cast(floats, curIn, RoundMode::CAST_NONE, kChunk);
+            Max(tSafe, curIn, zeros, kChunk);
             PipeBarrier<PIPE_V>();
-            if (c + 2 < numChunks) SetFlag<HardEvent::V_MTE2>(kInEv[cur]);
-            CompareScalar(vCold, floats, 0.0f, CMPMODE::GE, chunk);
-            if (outBusy[cur]) {
-                WaitFlag<HardEvent::MTE3_V>(kOutEv[cur]);
-                outBusy[cur] = false;
+            if (c + 2 < numChunks) SetFlag<HardEvent::V_MTE2>(inEvCur);
+            CompareScalar(vCold, floats, 0.0f, CMPMODE::GE, kChunk);
+            if (c >= 2) {
+                WaitFlag<HardEvent::MTE3_V>(outEvCur);
             }
             if (c < row0Chunks || skipProbeDense) {
-                ComputeHashVec(curOut, tSafe, tA, tB, chunk);
+                ComputeHashVec(curOut, tSafe, tA, tB, kChunk);
                 uint64_t coldCnt = 0;
-                GatherMask(tTmp2, tSafe, vCold.ReinterpretCast<uint32_t>(), true, uint32_t(chunk), params, coldCnt);
+                GatherMask(tTmp2, tSafe, vCold.ReinterpretCast<uint32_t>(), true, uint32_t(kChunk), params, coldCnt);
                 PipeBarrier<PIPE_V>();
-                if (coldCnt == uint64_t(chunk)) {
+                if (coldCnt == uint64_t(kChunk)) {
                     Sync<HardEvent::V_S>();
-                    auto *khPtr = reinterpret_cast<const __ubuf__ int32_t *>(tSafe.GetPhyAddr());
-                    auto *outPtr = reinterpret_cast<__ubuf__ int32_t *>(curOut.GetPhyAddr());
+                    auto *khPtr = MakeUbPtr<const int32_t>(oAddr + 4U * chunkB);
+                    auto *outPtr = MakeUbPtr<int32_t>(curOutAddr);
                     const int32_t prevU = uniqueCold;
-                    BatchInsertOrderedDenseInPlace(khPtr, outPtr, outPtr, keysPtr, orderedPtr, chunk, hSize);
-                    if (c >= row0Chunks && (uniqueCold - prevU) < (chunk * 3 / 4)) {
+                    BatchInsertOrderedDenseInPlace(khPtr, outPtr, orderedPtr, kChunk);
+                    if (c >= row0Chunks && (uniqueCold - prevU) < (kChunk * 3 / 4)) {
                         skipProbeDense = false;
                     }
                     Sync<HardEvent::S_V>();
                 } else if (coldCnt > 0) {
                     uint64_t posCnt = 0;
-                    GatherMask(tA, idxChunk, vCold.ReinterpretCast<uint32_t>(), true, uint32_t(chunk), params, posCnt);
-                    GatherMask(tB, curOut, vCold.ReinterpretCast<uint32_t>(), true, uint32_t(chunk), params, posCnt);
+                    GatherMask(tA, idxChunk, vCold.ReinterpretCast<uint32_t>(), true, uint32_t(kChunk), params, posCnt);
+                    GatherMask(tB, curOut, vCold.ReinterpretCast<uint32_t>(), true, uint32_t(kChunk), params, posCnt);
                     PipeBarrier<PIPE_V>();
-                    Duplicate(curOut, int32_t(-1), chunk);
+                    Duplicate(curOut, int32_t(-1), kChunk);
                     PipeBarrier<PIPE_V>();
                     Sync<HardEvent::V_S>();
-                    auto *khPtr = reinterpret_cast<const __ubuf__ int32_t *>(tTmp2.GetPhyAddr());
-                    auto *kpPtr = reinterpret_cast<const __ubuf__ int32_t *>(tA.GetPhyAddr());
-                    auto *khsPtr = reinterpret_cast<const __ubuf__ int32_t *>(tB.GetPhyAddr());
-                    auto *outPtr = reinterpret_cast<__ubuf__ int32_t *>(curOut.GetPhyAddr());
+                    auto *khPtr = MakeUbPtr<const int32_t>(eAddr + 2U * chunkB);
+                    auto *kpPtr = MakeUbPtr<const int32_t>(oAddr + 5U * chunkB);
+                    auto *khsPtr = MakeUbPtr<const int32_t>(oAddr + 6U * chunkB);
+                    auto *outPtr = MakeUbPtr<int32_t>(curOutAddr);
                     const int32_t prevU = uniqueCold;
-                    BatchInsertOrderedSparse(khPtr, kpPtr, khsPtr, outPtr, keysPtr, orderedPtr, int32_t(coldCnt), hSize);
+                    BatchInsertOrderedSparse(khPtr, kpPtr, khsPtr, outPtr, orderedPtr, int32_t(coldCnt));
                     if (c >= row0Chunks && (uniqueCold - prevU) < (int32_t(coldCnt) * 3 / 4)) {
                         skipProbeDense = false;
                     }
                     Sync<HardEvent::S_V>();
                 } else {
-                    Duplicate(curOut, int32_t(-1), chunk);
+                    Duplicate(curOut, int32_t(-1), kChunk);
                     PipeBarrier<PIPE_V>();
                 }
             } else {
                 const uint64_t miss0Cnt = VecHash2ProbeCold(
                     tSafe, tA, tB, tH0, tK0, tH1, tTmp1, tTmp2, floats, fSafe,
-                    zeros, vCold, vHit0, vMiss0, vTmpM, params, chunk);
+                    zeros, vCold, vHit0, vMiss0, vTmpM, params, kChunk);
                 Select(curOut.ReinterpretCast<float>(), vHit0, tH0.ReinterpretCast<float>(),
-                       lower.ReinterpretCast<float>(), SELMODE::VSEL_TENSOR_TENSOR_MODE, chunk);
+                       lower.ReinterpretCast<float>(), SELMODE::VSEL_TENSOR_TENSOR_MODE, kChunk);
                 PipeBarrier<PIPE_V>();
-                if (miss0Cnt >= uint64_t(chunk * 3 / 4)) {
+                if (miss0Cnt >= uint64_t(kChunk * 3 / 4)) {
                     skipProbeDense = true;
                 }
                 if (miss0Cnt > 0) {
                     uint64_t posCnt = 0;
-                    GatherMask(tA, idxChunk, vMiss0.ReinterpretCast<uint32_t>(), true, uint32_t(chunk), params, posCnt);
-                    GatherMask(tB, tH0, vMiss0.ReinterpretCast<uint32_t>(), true, uint32_t(chunk), params, posCnt);
+                    GatherMask(tA, idxChunk, vMiss0.ReinterpretCast<uint32_t>(), true, uint32_t(kChunk), params, posCnt);
+                    GatherMask(tB, tH0, vMiss0.ReinterpretCast<uint32_t>(), true, uint32_t(kChunk), params, posCnt);
                     PipeBarrier<PIPE_V>();
                     Sync<HardEvent::V_S>();
-                    auto *khPtr = reinterpret_cast<const __ubuf__ int32_t *>(tTmp2.GetPhyAddr());
-                    auto *kpPtr = reinterpret_cast<const __ubuf__ int32_t *>(tA.GetPhyAddr());
-                    auto *khsPtr = reinterpret_cast<const __ubuf__ int32_t *>(tB.GetPhyAddr());
-                    auto *outPtr = reinterpret_cast<__ubuf__ int32_t *>(curOut.GetPhyAddr());
-                    BatchInsertOrderedSparse(khPtr, kpPtr, khsPtr, outPtr, keysPtr, orderedPtr, int32_t(miss0Cnt), hSize);
+                    auto *khPtr = MakeUbPtr<const int32_t>(eAddr + 2U * chunkB);
+                    auto *kpPtr = MakeUbPtr<const int32_t>(oAddr + 5U * chunkB);
+                    auto *khsPtr = MakeUbPtr<const int32_t>(oAddr + 6U * chunkB);
+                    auto *outPtr = MakeUbPtr<int32_t>(curOutAddr);
+                    BatchInsertOrderedSparse(khPtr, kpPtr, khsPtr, outPtr, orderedPtr, int32_t(miss0Cnt));
                     Sync<HardEvent::S_V>();
                 }
             }
             Sync<HardEvent::V_MTE3>();
-            DataCopyPad(stageG[cOff], curOut, DataCopyExtParams{1, uint32_t(chunk * sizeof(int32_t)), 0, 0, 0});
-            SetFlag<HardEvent::MTE3_V>(kOutEv[cur]);
-            outBusy[cur] = true;
+            DataCopyPad(stageG[cOff], curOut, DataCopyExtParams{1, chunkB, 0, 0, 0});
+            SetFlag<HardEvent::MTE3_V>(outEvCur);
         }
-        if (outBusy[0]) WaitFlag<HardEvent::MTE3_V>(kOutEv[0]);
-        if (outBusy[1]) WaitFlag<HardEvent::MTE3_V>(kOutEv[1]);
+        if (numChunks >= 1) WaitFlag<HardEvent::MTE3_V>(EVENT_ID2);
+        if (numChunks >= 2) WaitFlag<HardEvent::MTE3_V>(EVENT_ID3);
         Sync<HardEvent::V_S>();
+    }
+
+    __aicore__ inline void BuildColdHashTableVec()
+    {
+        static_assert(9 * int32_t(kResolverArch22HashBuildWideChunk) <= int32_t(kResolverArch22CoopMinOrderWords),
+                      "BuildColdHashTableVec 1024-wide order[] scratch exceeds kResolverArch22CoopMinOrderWords");
+        static_assert(8 * int32_t(kResolverArch22VecChunk) + 4 * int32_t(kResolverArch22VecMaskWords) <=
+                          int32_t(kResolverArch22CoopMinExtraWords),
+                      "BuildColdHashTableVec 512-wide extra[] scratch exceeds kResolverArch22CoopMinExtraWords");
+        const bool use1024 = (topk % int32_t(kResolverArch22HashBuildWideChunk) == 0) &&
+                             (orderWords >= int32_t(kResolverArch22CoopMinOrderWords)) &&
+                             (extraWords >= 8 * int32_t(kResolverArch22HashBuildWideChunk) + 256);
+        if (use1024) {
+            BuildColdHashTableVecImpl<int32_t(kResolverArch22HashBuildWideChunk)>();
+        } else {
+            BuildColdHashTableVecImpl<int32_t(kResolverArch22VecChunk)>();
+        }
     }
 
     // Shared PIPE_V helper: map int16 hot-cache slots -> physical block-128 device token indices.
     __aicore__ inline void MapSlotsToDevBlock128Vec(
-        LocalTensor<int32_t> dstDev,
-        LocalTensor<int16_t> srcSlots16,
-        LocalTensor<int32_t> blkTile,
-        LocalTensor<int32_t> tmpA,
-        LocalTensor<int32_t> tmpB,
-        LocalTensor<float> tmpF,
+        const LocalTensor<int32_t> &dstDev,
+        const LocalTensor<int16_t> &srcSlots16,
+        const LocalTensor<int32_t> &blkTile,
+        const LocalTensor<int32_t> &tmpA,
+        const LocalTensor<int32_t> &tmpB,
+        const LocalTensor<float> &tmpF,
         int32_t nVec) const
     {
         Cast(tmpF, srcSlots16, RoundMode::CAST_NONE, nVec);
@@ -2507,15 +3052,16 @@ public:
     // Gathers values[ordTile16[i]], sets vNegMask where values[h] < 0 (miss), populates h32 with
     // int32 hash indices, and compacts miss hash indices into hFiltered, returning miss count.
     __aicore__ inline uint64_t FilterMissSlots512Vec(
-        LocalTensor<uint16_t> hFiltered,
-        LocalTensor<int32_t> h32,
-        LocalTensor<uint8_t> vNegMask,
-        LocalTensor<int16_t> ordTile16,
-        LocalTensor<int32_t> hOff,
-        LocalTensor<int16_t> vGathered,
-        LocalTensor<float> vF,
+        const LocalTensor<uint16_t> &hFiltered,
+        const LocalTensor<int32_t> &h32,
+        const LocalTensor<uint8_t> &vNegMask,
+        const LocalTensor<int16_t> &ordTile16,
+        const LocalTensor<int32_t> &hOff,
+        const LocalTensor<int16_t> &vGathered,
+        const LocalTensor<float> &vF,
         const GatherMaskParams &gm16)
     {
+        auto values = ValuesT();
         Cast(vF, ordTile16, RoundMode::CAST_NONE, 512);
         PipeBarrier<PIPE_V>();
         Cast(h32, vF, RoundMode::CAST_RINT, 512);
@@ -2543,15 +3089,17 @@ public:
         const __ubuf__ int32_t * __restrict__ hostsPtr,
         int32_t n) const
     {
-        int32_t i = 0;
-        for (; i + 3 < n; i += 4) {
-            tagsUbPtr[int32_t(slotsPtr[i])]     = hostsPtr[i];
-            tagsUbPtr[int32_t(slotsPtr[i + 1])] = hostsPtr[i + 1];
-            tagsUbPtr[int32_t(slotsPtr[i + 2])] = hostsPtr[i + 2];
-            tagsUbPtr[int32_t(slotsPtr[i + 3])] = hostsPtr[i + 3];
+        auto *sU16 = reinterpret_cast<const __ubuf__ uint16_t *>(slotsPtr);
+        const uint64_t n64 = uint64_t(uint32_t(n));
+        uint64_t i = 0;
+        for (; i + 3ULL < n64; i += 4ULL) {
+            tagsUbPtr[uint64_t(sU16[i])]     = hostsPtr[i];
+            tagsUbPtr[uint64_t(sU16[i + 1])] = hostsPtr[i + 1];
+            tagsUbPtr[uint64_t(sU16[i + 2])] = hostsPtr[i + 2];
+            tagsUbPtr[uint64_t(sU16[i + 3])] = hostsPtr[i + 3];
         }
-        for (; i < n; ++i) {
-            tagsUbPtr[int32_t(slotsPtr[i])] = hostsPtr[i];
+        for (; i < n64; ++i) {
+            tagsUbPtr[uint64_t(sU16[i])] = hostsPtr[i];
         }
     }
 
@@ -2571,25 +3119,24 @@ public:
         Sync<HardEvent::MTE3_S>();
     }
 
-    struct CoopGroupWorkspace {
-        GlobalTensor<int32_t> keysG;
-        GlobalTensor<int16_t> valuesG;
-        GlobalTensor<int16_t> orderedG;
-        GlobalTensor<uint8_t> bitmapG;
-        GlobalTensor<int32_t> p2HitsG;
-        GlobalTensor<int16_t> p3EvictG;
-        GlobalTensor<int16_t> p3HitsG;
-        GlobalTensor<int32_t> metaG;
+    struct CoopWsAddrs {
+        uint64_t keys;
+        uint64_t values;
+        uint64_t ordered;
+        uint64_t bitmap;
+        uint64_t p2Hits;
+        uint64_t p3Evict;
+        uint64_t p3Hits;
+        uint64_t meta;
     };
 
     // Cooperative Step 2: Parallel 512-wide double-buffered hot-tag scan over contiguous chunks
     // [myChunkOffset .. myChunkOffset + numMyChunks). Preserves ascending slot order across workers
-    // and writes packed (slot << 16 | h) hits to ws.p2HitsG plus 64B bitmaps to ws.bitmapG.
+    // and writes packed (slot << 16 | h) hits to ws.p2Hits plus 64B bitmaps to ws.bitmap.
     // Note: leader (sub == 0) keeps keys[] hot in UB from Step 1B; worker order[0..512) holds
     // prefetched tag chunk 0 when workerPrefetchedTag0 is true.
     __aicore__ __attribute__((noinline)) void CoopScanTagsVec(
-        CoopGroupWorkspace &ws,
-        GlobalTensor<int32_t> &globalTags,
+        const CoopWsAddrs &ws,
         int64_t tagRowBase,
         int32_t sub,
         int32_t s2K,
@@ -2597,40 +3144,55 @@ public:
         int32_t numMyChunks,
         bool workerPrefetchedTag0)
     {
+        constexpr uint32_t kAddr = kKeysAddr;
+        const uint32_t oAddr = orderAddr;
+        const uint32_t eAddr = extraAddr;
+        const uint32_t iAddr = ioAddr;
+        const int32_t hSize = hashSize;
         if (numMyChunks > 0 && sub > 0) {
+            auto wsKeysG = MakeGmTensor<int32_t>(ws.keys);
             Sync<HardEvent::S_MTE2>();
-            DataCopyPad(keys, ws.keysG[0],
-                        DataCopyExtParams{1, uint32_t(hashSize * sizeof(int32_t)), 0, 0, 0},
+            DataCopyPad(MakeUbTensor<int32_t>(kAddr, uint32_t(hSize)), wsKeysG[0],
+                        DataCopyExtParams{1, uint32_t(hSize * sizeof(int32_t)), 0, 0, 0},
                         DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
             Sync<HardEvent::MTE2_S>();
         }
 
         int32_t totalSubHits = 0;
         if (numMyChunks > 0) {
-            constexpr int32_t p2Chunk = 512;
-            constexpr int32_t p2MaskHalf = p2Chunk / 16;
-            constexpr int32_t p2MaskWords = p2MaskHalf / 2;
-            LocalTensor<int32_t> tagBufs[2] = {order[0], order[p2Chunk]};
-            auto tSafe = order[2 * p2Chunk];
-            auto tA = order[3 * p2Chunk];
-            auto tB = order[4 * p2Chunk];
-            auto tH0 = order[5 * p2Chunk];
-            auto tK0 = order[6 * p2Chunk];
-            auto tH1 = order[7 * p2Chunk];
-            auto tTmp1 = order[8 * p2Chunk];
-            auto tTmp2 = order[9 * p2Chunk];
-            auto floats = order[10 * p2Chunk].ReinterpretCast<float>();
-            auto idxTile = order[11 * p2Chunk];
-            const int32_t mOff = 12 * p2Chunk;
-            auto vPosMask = order[mOff + 0 * p2MaskWords].ReinterpretCast<uint8_t>();
-            auto vExact0 = order[mOff + 1 * p2MaskWords].ReinterpretCast<uint8_t>();
-            auto vColl0 = order[mOff + 2 * p2MaskWords].ReinterpretCast<uint8_t>();
-            auto vExact1 = order[mOff + 3 * p2MaskWords].ReinterpretCast<uint8_t>();
-            auto vColl1 = order[mOff + 4 * p2MaskWords].ReinterpretCast<uint8_t>();
-            auto vTmpMask = order[mOff + 5 * p2MaskWords].ReinterpretCast<uint8_t>();
-            auto fSafe = extra[0].ReinterpretCast<float>();
-            auto tZeros = extra[p2Chunk];
-            auto collOutBuf = extra[2 * p2Chunk];
+            auto globalTags = MakeGmTensor<int32_t>(d.pTags);
+            auto wsP2HitsG = MakeGmTensor<int32_t>(ws.p2Hits);
+            auto wsBitmapG = MakeGmTensor<uint8_t>(ws.bitmap);
+            constexpr int32_t p2Chunk = int32_t(kResolverArch22VecChunk);
+            constexpr uint32_t p2ChunkB = uint32_t(p2Chunk) * 4U;
+            constexpr int32_t p2MaskWords = int32_t(kResolverArch22VecMaskWords);
+            constexpr uint32_t p2MaskB = uint32_t(p2MaskWords) * 4U;
+            static_assert(12 * p2Chunk + 6 * p2MaskWords <= int32_t(kResolverArch22CoopMinOrderWords),
+                          "CoopScanTagsVec order[] scratch exceeds kResolverArch22CoopMinOrderWords");
+            static_assert(3 * p2Chunk <= int32_t(kResolverArch22CoopMinExtraWords),
+                          "CoopScanTagsVec extra[] scratch exceeds kResolverArch22CoopMinExtraWords");
+            const uint32_t tagAddr0 = oAddr;
+            const uint32_t tagAddr1 = oAddr + p2ChunkB;
+            auto tSafe   = MakeUbTensor<int32_t>(oAddr + 2U * p2ChunkB, p2Chunk);
+            auto tA      = MakeUbTensor<int32_t>(oAddr + 3U * p2ChunkB, p2Chunk);
+            auto tB      = MakeUbTensor<int32_t>(oAddr + 4U * p2ChunkB, p2Chunk);
+            auto tH0     = MakeUbTensor<int32_t>(oAddr + 5U * p2ChunkB, p2Chunk);
+            auto tK0     = MakeUbTensor<int32_t>(oAddr + 6U * p2ChunkB, p2Chunk);
+            auto tH1     = MakeUbTensor<int32_t>(oAddr + 7U * p2ChunkB, p2Chunk);
+            auto tTmp1   = MakeUbTensor<int32_t>(oAddr + 8U * p2ChunkB, p2Chunk);
+            auto tTmp2   = MakeUbTensor<int32_t>(oAddr + 9U * p2ChunkB, p2Chunk);
+            auto floats  = MakeUbTensor<float>(oAddr + 10U * p2ChunkB, p2Chunk);
+            auto idxTile = MakeUbTensor<int32_t>(oAddr + 11U * p2ChunkB, p2Chunk);
+            const uint32_t mOffB = oAddr + 12U * p2ChunkB;
+            auto vPosMask = MakeUbTensor<uint8_t>(mOffB + 0U * p2MaskB, p2MaskB);
+            auto vExact0  = MakeUbTensor<uint8_t>(mOffB + 1U * p2MaskB, p2MaskB);
+            auto vColl0   = MakeUbTensor<uint8_t>(mOffB + 2U * p2MaskB, p2MaskB);
+            auto vExact1  = MakeUbTensor<uint8_t>(mOffB + 3U * p2MaskB, p2MaskB);
+            auto vColl1   = MakeUbTensor<uint8_t>(mOffB + 4U * p2MaskB, p2MaskB);
+            auto vTmpMask = MakeUbTensor<uint8_t>(mOffB + 5U * p2MaskB, p2MaskB);
+            auto fSafe      = MakeUbTensor<float>(eAddr, p2Chunk);
+            auto tZeros     = MakeUbTensor<int32_t>(eAddr + p2ChunkB, p2Chunk);
+            auto collOutBuf = MakeUbTensor<int32_t>(eAddr + 2U * p2ChunkB, p2Chunk);
             const int64_t wsP2Base = int64_t(myChunkOffset) * p2Chunk;
 
             CreateVecIndex(idxTile, int32_t(0), uint32_t(p2Chunk));
@@ -2644,39 +3206,39 @@ public:
             gParams.src0RepeatStride = 8;
             gParams.src1RepeatStride = 8;
 
-            const int32_t hSize = hashSize;
-            auto *keysPtr = reinterpret_cast<const __ubuf__ int32_t *>(keys.GetPhyAddr());
-            static constexpr event_t kPingEv[2] = {EVENT_ID4, EVENT_ID5};
+            auto *keysPtr = MakeUbPtr<const int32_t>(kAddr);
 
             if (!workerPrefetchedTag0) {
-                DataCopyPad(tagBufs[0], globalTags[tagRowBase + int64_t(myChunkOffset) * p2Chunk],
-                            DataCopyExtParams{1, uint32_t(p2Chunk * sizeof(int32_t)), 0, 0, 0},
+                DataCopyPad(MakeUbTensor<int32_t>(tagAddr0, p2Chunk), globalTags[tagRowBase + int64_t(myChunkOffset) * p2Chunk],
+                            DataCopyExtParams{1, p2ChunkB, 0, 0, 0},
                             DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
             }
-            SetFlag<HardEvent::MTE2_V>(kPingEv[0]);
+            SetFlag<HardEvent::MTE2_V>(EVENT_ID4);
 
             for (int32_t ci = 0; ci < numMyChunks; ++ci) {
                 const int32_t cur = ci & 1;
-                const int32_t nxt = cur ^ 1;
+                const event_t evCur = cur ? EVENT_ID5 : EVENT_ID4;
+                const event_t evNxt = cur ? EVENT_ID4 : EVENT_ID5;
                 // Contiguous chunks guarantee strictly ascending slot order across chunks and workers!
                 const int32_t c = myChunkOffset + ci;
                 const int32_t base = c * p2Chunk;
 
                 if (ci + 1 < numMyChunks) {
-                    if (ci >= 1) WaitFlag<HardEvent::V_MTE2>(kPingEv[nxt]);
-                    const int32_t cNxt = myChunkOffset + ci + 1;
-                    DataCopyPad(tagBufs[nxt], globalTags[tagRowBase + int64_t(cNxt) * p2Chunk],
-                                DataCopyExtParams{1, uint32_t(p2Chunk * sizeof(int32_t)), 0, 0, 0},
+                    if (ci >= 1) WaitFlag<HardEvent::V_MTE2>(evNxt);
+                    const int32_t cNxt = c + 1;
+                    DataCopyPad(MakeUbTensor<int32_t>(cur ? tagAddr0 : tagAddr1, p2Chunk),
+                                globalTags[tagRowBase + int64_t(cNxt) * p2Chunk],
+                                DataCopyExtParams{1, p2ChunkB, 0, 0, 0},
                                 DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
-                    SetFlag<HardEvent::MTE2_V>(kPingEv[nxt]);
+                    SetFlag<HardEvent::MTE2_V>(evNxt);
                 }
-                WaitFlag<HardEvent::MTE2_V>(kPingEv[cur]);
-                auto curTags = tagBufs[cur];
+                WaitFlag<HardEvent::MTE2_V>(evCur);
+                const LocalTensor<int32_t> curTags = MakeUbTensor<int32_t>(cur ? tagAddr1 : tagAddr0, p2Chunk);
 
                 Cast(floats, curTags, RoundMode::CAST_NONE, p2Chunk);
                 Max(tSafe, curTags, tZeros, p2Chunk);
                 PipeBarrier<PIPE_V>();
-                if (ci + 2 < numMyChunks) SetFlag<HardEvent::V_MTE2>(kPingEv[cur]);
+                if (ci + 2 < numMyChunks) SetFlag<HardEvent::V_MTE2>(evCur);
                 CompareScalar(vPosMask, floats, 0.0f, CMPMODE::GE, p2Chunk);
                 const uint64_t coll1Cnt = VecHash2ProbeTags(
                     tSafe, tA, tB, tH0, tK0, tH1, tTmp1, tTmp1, floats, fSafe, tZeros,
@@ -2695,7 +3257,7 @@ public:
                 PipeBarrier<PIPE_V>();
                 if (hitCnt > 0) {
                     Sync<HardEvent::V_MTE3>();
-                    DataCopyPad(ws.p2HitsG[wsP2Base + totalSubHits], tB,
+                    DataCopyPad(wsP2HitsG[wsP2Base + totalSubHits], tB,
                                 DataCopyExtParams{1, uint32_t(hitCnt * sizeof(int32_t)), 0, 0, 0});
                     totalSubHits += int32_t(hitCnt);
                 }
@@ -2706,11 +3268,11 @@ public:
                     GatherMask(tK0, tH1, vColl1.ReinterpretCast<uint32_t>(), true, uint32_t(p2Chunk), gParams, pCnt);
                     PipeBarrier<PIPE_V>();
                     Sync<HardEvent::V_S>();
-                    auto *chPtr = reinterpret_cast<const __ubuf__ int32_t *>(tTmp1.GetPhyAddr());
-                    auto *cpPtr = reinterpret_cast<const __ubuf__ int32_t *>(tTmp2.GetPhyAddr());
-                    auto *csPtr = reinterpret_cast<const __ubuf__ int32_t *>(tK0.GetPhyAddr());
-                    auto *bmPtr = reinterpret_cast<__ubuf__ uint32_t *>(vExact0.GetPhyAddr());
-                    auto *coPtr = reinterpret_cast<__ubuf__ int32_t *>(collOutBuf.GetPhyAddr());
+                    auto *chPtr = MakeUbPtr<const int32_t>(oAddr + 8U * p2ChunkB);
+                    auto *cpPtr = MakeUbPtr<const int32_t>(oAddr + 9U * p2ChunkB);
+                    auto *csPtr = MakeUbPtr<const int32_t>(oAddr + 6U * p2ChunkB);
+                    auto *bmPtr = MakeUbPtr<uint32_t>(mOffB + 1U * p2MaskB);
+                    auto *coPtr = MakeUbPtr<int32_t>(eAddr + 2U * p2ChunkB);
                     const int32_t cCnt = int32_t(coll1Cnt);
                     int32_t resolvedC = 0;
                     for (int32_t i = 0; i < cCnt; ++i) {
@@ -2725,64 +3287,86 @@ public:
                     }
                     Sync<HardEvent::S_MTE3>();
                     if (resolvedC > 0) {
-                        DataCopyPad(ws.p2HitsG[wsP2Base + totalSubHits], collOutBuf,
+                        DataCopyPad(wsP2HitsG[wsP2Base + totalSubHits], collOutBuf,
                                     DataCopyExtParams{1, uint32_t(resolvedC * sizeof(int32_t)), 0, 0, 0});
                         totalSubHits += resolvedC;
                     }
                 } else {
                     Sync<HardEvent::V_MTE3>();
                 }
-                DataCopyPad(ws.bitmapG[c * 64], vExact0, DataCopyExtParams{1, uint32_t(64), 0, 0, 0});
+                DataCopyPad(wsBitmapG[c * 64], vExact0, DataCopyExtParams{1, uint32_t(64), 0, 0, 0});
                 Sync<HardEvent::MTE3_V>();
             }
         }
         if (sub < s2K) {
-            auto mBuf = io[0];
-            mBuf.SetValue(0, totalSubHits);
+            auto wsMetaG = MakeGmTensor<int32_t>(ws.meta);
+            MakeUbPtr<int32_t>(iAddr)[0] = totalSubHits;
             Sync<HardEvent::S_MTE3>();
-            DataCopyPad(ws.metaG[64 + sub * 16 + 1], mBuf, DataCopyExtParams{1, uint32_t(sizeof(int32_t)), 0, 0, 0});
+            DataCopyPad(wsMetaG[kResolverArch22MetaZone1Off + sub * kResolverArch22MetaSlotWords + 1],
+                        MakeUbTensor<int32_t>(iAddr, 8),
+                        DataCopyExtParams{1, uint32_t(sizeof(int32_t)), 0, 0, 0});
             Sync<HardEvent::MTE3_S>();
         }
     }
 
     // Cooperative Step 3 (leader sub == 0): Reverse-order 4x branchless hit merge into values[]
-    // + 512-wide PIPE_V miss extraction into ws.orderedG[0..misses) + ws.valuesG export.
+    // + 512-wide PIPE_V miss extraction into ws.ordered[0..misses) + ws.values export.
     // Leaves values[] hot in leader UB for Step 4 CoopEmitRows.
     __aicore__ __attribute__((noinline)) void CoopMergeAndExtractMisses(
-        CoopGroupWorkspace &ws,
+        const CoopWsAddrs &ws,
         int32_t s2K,
         int32_t s2Q,
         int32_t s2Rem)
     {
-        Duplicate(values, int16_t(-1), hashSize);
+        const uint32_t vAddr = valuesAddr;
+        const uint32_t oAddr = orderAddr;
+        const uint32_t iAddr = ioAddr;
+        const int32_t hSize = hashSize;
+        const int32_t locUnique = uniqueCold;
+        auto wsMetaG = MakeGmTensor<int32_t>(ws.meta);
+        auto wsP2HitsG = MakeGmTensor<int32_t>(ws.p2Hits);
+        auto wsOrderedG = MakeGmTensor<int16_t>(ws.ordered);
+        auto wsValuesG = MakeGmTensor<int16_t>(ws.values);
+        auto values = MakeUbTensor<int16_t>(vAddr, uint32_t(hSize));
+        Duplicate(values, int16_t(-1), hSize);
         PipeBarrier<PIPE_V>();
-        DataCopyPad(order[0], ws.metaG[64], DataCopyExtParams{1, uint32_t(s2K * 16 * sizeof(int32_t)), 0, 0, 0},
+        DataCopyPad(MakeUbTensor<int32_t>(oAddr, uint32_t(s2K * kResolverArch22MetaSlotWords)),
+                    wsMetaG[kResolverArch22MetaZone1Off],
+                    DataCopyExtParams{1, uint32_t(s2K * kResolverArch22MetaSlotWords * sizeof(int32_t)), 0, 0, 0},
                     DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
         Sync<HardEvent::MTE2_S>();
         Sync<HardEvent::V_S>();
+        auto *ordI32Ptr = MakeUbPtr<const int32_t>(oAddr);
+        auto *ioPtr = MakeUbPtr<int32_t>(iAddr);
         int32_t activeCnt = 0;
         for (int32_t s = 0; s < s2K; ++s) {
-            const int32_t cVal = order.GetValue(s * 16 + 1);
+            const int32_t cVal = ordI32Ptr[s * int32_t(kResolverArch22MetaSlotWords) + 1];
             if (cVal > 0) {
-                io.SetValue(activeCnt * 2 + 0, s);
-                io.SetValue(activeCnt * 2 + 1, cVal);
+                ioPtr[activeCnt * 2 + 0] = s;
+                ioPtr[activeCnt * 2 + 1] = cVal;
                 ++activeCnt;
             }
         }
-        auto *valuesPtr = reinterpret_cast<__ubuf__ int16_t *>(values.GetPhyAddr());
+        auto *valuesPtr = MakeUbPtr<int16_t>(vAddr);
         int32_t uniqueHits = 0, totalHits = 0;
-        constexpr int32_t kMergeChunk = 2048;
-        LocalTensor<int32_t> mergeBufs[2] = {order[0], order[kMergeChunk]};
+        constexpr int32_t kMergeChunk = int32_t(kResolverArch22Step2MergeChunk);
+        constexpr int32_t kTaskListOff = int32_t(kResolverArch22MaxStep2Cores) * 2;
+        static_assert(kTaskListOff + int32_t(kResolverArch22MaxStep2MergeTasks) * 2 <= 2 * kTile,
+                      "Step 2 merge task list exceeds ioBuffer");
+        static_assert(2 * kMergeChunk <= int32_t(kResolverArch22CoopMinOrderWords),
+                      "Step 2 merge ping-pong buffers exceed kResolverArch22CoopMinOrderWords");
+        const uint32_t mergeAddr0 = oAddr;
+        const uint32_t mergeAddr1 = oAddr + uint32_t(kMergeChunk) * 4U;
         int32_t taskCnt = 0;
         for (int32_t ai = 0; ai < activeCnt; ++ai) {
-            const int32_t s = io.GetValue(ai * 2 + 0);
-            const int32_t cnt = io.GetValue(ai * 2 + 1);
+            const int32_t s = ioPtr[ai * 2 + 0];
+            const int32_t cnt = ioPtr[ai * 2 + 1];
             const int32_t sOff = s < s2Rem ? s * (s2Q + 1) : s2Rem * (s2Q + 1) + (s - s2Rem) * s2Q;
-            const int32_t wsP2Base32 = sOff * 512;
+            const int32_t wsP2Base32 = sOff * int32_t(kResolverArch22VecChunk);
             for (int32_t off = 0; off < cnt; off += kMergeChunk) {
                 const int32_t n = cnt - off < kMergeChunk ? cnt - off : kMergeChunk;
-                io.SetValue(64 + taskCnt * 2 + 0, wsP2Base32 + off);
-                io.SetValue(64 + taskCnt * 2 + 1, n);
+                ioPtr[kTaskListOff + taskCnt * 2 + 0] = wsP2Base32 + off;
+                ioPtr[kTaskListOff + taskCnt * 2 + 1] = n;
                 totalHits += n;
                 ++taskCnt;
             }
@@ -2790,161 +3374,143 @@ public:
         if (taskCnt > 0) {
             // Process tasks & elements in REVERSE slot order -> blind 4x store with ZERO loads/branches!
             // Exact min-slot semantics even if duplicate tags exist in globalTags.
-            static constexpr event_t kMgEv[2] = {EVENT_ID0, EVENT_ID1};
             Sync<HardEvent::S_MTE2>();
             const int32_t lastIdx = taskCnt - 1;
-            DataCopyPad(mergeBufs[0], ws.p2HitsG[io.GetValue(64 + lastIdx * 2)],
-                        DataCopyExtParams{1, uint32_t(io.GetValue(64 + lastIdx * 2 + 1) * sizeof(int32_t)), 0, 0, 0},
+            DataCopyPad(MakeUbTensor<int32_t>(mergeAddr0, kMergeChunk), wsP2HitsG[ioPtr[kTaskListOff + lastIdx * 2]],
+                        DataCopyExtParams{1, uint32_t(ioPtr[kTaskListOff + lastIdx * 2 + 1] * sizeof(int32_t)), 0, 0, 0},
                         DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
-            SetFlag<HardEvent::MTE2_S>(kMgEv[0]);
+            SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
             for (int32_t step = 0; step < taskCnt; ++step) {
                 const int32_t ti = taskCnt - 1 - step;
                 const int32_t cur = step & 1;
-                const int32_t nxt = cur ^ 1;
+                const event_t evCur = cur ? EVENT_ID1 : EVENT_ID0;
+                const event_t evNxt = cur ? EVENT_ID0 : EVENT_ID1;
                 if (step + 1 < taskCnt) {
-                    if (step >= 1) WaitFlag<HardEvent::S_MTE2>(kMgEv[nxt]);
+                    if (step >= 1) WaitFlag<HardEvent::S_MTE2>(evNxt);
                     const int32_t tiNxt = ti - 1;
-                    DataCopyPad(mergeBufs[nxt], ws.p2HitsG[io.GetValue(64 + tiNxt * 2)],
-                                DataCopyExtParams{1, uint32_t(io.GetValue(64 + tiNxt * 2 + 1) * sizeof(int32_t)), 0, 0, 0},
+                    DataCopyPad(MakeUbTensor<int32_t>(cur ? mergeAddr0 : mergeAddr1, kMergeChunk),
+                                wsP2HitsG[ioPtr[kTaskListOff + tiNxt * 2]],
+                                DataCopyExtParams{1, uint32_t(ioPtr[kTaskListOff + tiNxt * 2 + 1] * sizeof(int32_t)), 0, 0, 0},
                                 DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
-                    SetFlag<HardEvent::MTE2_S>(kMgEv[nxt]);
+                    SetFlag<HardEvent::MTE2_S>(evNxt);
                 }
-                WaitFlag<HardEvent::MTE2_S>(kMgEv[cur]);
-                const int32_t n = io.GetValue(64 + ti * 2 + 1);
-                auto *mp = reinterpret_cast<const __ubuf__ uint32_t *>(mergeBufs[cur].GetPhyAddr());
-                int32_t i = n - 1;
+                WaitFlag<HardEvent::MTE2_S>(evCur);
+                const int64_t n = int64_t(ioPtr[kTaskListOff + ti * 2 + 1]);
+                auto *mp = MakeUbPtr<const uint32_t>(cur ? mergeAddr1 : mergeAddr0);
+                int64_t i = n - 1;
                 for (; i >= 3; i -= 4) {
-                    const uint32_t p0 = mp[i], p1 = mp[i - 1], p2 = mp[i - 2], p3 = mp[i - 3];
-                    valuesPtr[p0 & 0xFFFFU] = int16_t(p0 >> 16);
-                    valuesPtr[p1 & 0xFFFFU] = int16_t(p1 >> 16);
-                    valuesPtr[p2 & 0xFFFFU] = int16_t(p2 >> 16);
-                    valuesPtr[p3 & 0xFFFFU] = int16_t(p3 >> 16);
+                    const uint64_t p0 = uint64_t(mp[i]), p1 = uint64_t(mp[i - 1]),
+                                   p2 = uint64_t(mp[i - 2]), p3 = uint64_t(mp[i - 3]);
+                    valuesPtr[p0 & 0xFFFFULL] = int16_t(p0 >> 16);
+                    valuesPtr[p1 & 0xFFFFULL] = int16_t(p1 >> 16);
+                    valuesPtr[p2 & 0xFFFFULL] = int16_t(p2 >> 16);
+                    valuesPtr[p3 & 0xFFFFULL] = int16_t(p3 >> 16);
                 }
                 for (; i >= 0; --i) {
-                    const uint32_t p = mp[i];
-                    valuesPtr[p & 0xFFFFU] = int16_t(p >> 16);
+                    const uint64_t p = uint64_t(mp[i]);
+                    valuesPtr[p & 0xFFFFULL] = int16_t(p >> 16);
                 }
-                if (step + 2 < taskCnt) SetFlag<HardEvent::S_MTE2>(kMgEv[cur]);
+                if (step + 2 < taskCnt) SetFlag<HardEvent::S_MTE2>(evCur);
             }
         }
 
-        // Single PIPE_V pass over ordBuf[0..uniqueCold) extracts misses AND computes exact uniqueHits!
-        auto ordBuf = order.ReinterpretCast<int16_t>();
-        auto missHashBuf = extra.ReinterpretCast<int16_t>();
+        // Single PIPE_V pass over ordBuf[0..locUnique) extracts misses AND computes exact uniqueHits!
+        auto ordBuf = MakeUbTensor<int16_t>(oAddr, uint32_t(orderWords) * 2U);
         Sync<HardEvent::S_MTE2>();
-        DataCopyPad(ordBuf, ws.orderedG[0],
-                    DataCopyExtParams{1, uint32_t(uniqueCold * sizeof(int16_t)), 0, 0, 0},
+        DataCopyPad(ordBuf, wsOrderedG[0],
+                    DataCopyExtParams{1, uint32_t(locUnique * sizeof(int16_t)), 0, 0, 0},
                     DataCopyPadExtParams<int16_t>{false, 0, 0, 0});
         Sync<HardEvent::MTE2_S>();
-        auto *ordPtr = reinterpret_cast<const __ubuf__ int16_t *>(ordBuf.GetPhyAddr());
-        auto *mhPtr = reinterpret_cast<__ubuf__ int16_t *>(missHashBuf.GetPhyAddr());
+        auto *ordPtr = MakeUbPtr<int16_t>(oAddr);
         int32_t mFound = 0;
-        const int32_t mScratchBase = orderWords - 2624;
+        const uint32_t mScratchBaseB = oAddr + uint32_t(orderWords - int32_t(kResolverArch22MergeScratchWords)) * 4U;
         if (totalHits == 0) {
             // 100% miss fast path: ws.orderedG already holds exact missHashIdx = ordBuf!
-            int32_t i = 0;
-            for (; i + 3 < uniqueCold; i += 4) {
-                valuesPtr[int32_t(ordPtr[i])]     = int16_t(-(i + 2));
-                valuesPtr[int32_t(ordPtr[i + 1])] = int16_t(-(i + 3));
-                valuesPtr[int32_t(ordPtr[i + 2])] = int16_t(-(i + 4));
-                valuesPtr[int32_t(ordPtr[i + 3])] = int16_t(-(i + 5));
+            auto *ordU16 = reinterpret_cast<const __ubuf__ uint16_t *>(ordPtr);
+            const uint64_t u64 = uint64_t(uint32_t(locUnique));
+            uint64_t i = 0;
+            for (; i + 3ULL < u64; i += 4ULL) {
+                valuesPtr[uint64_t(ordU16[i])]     = int16_t(-(int32_t(i) + 2));
+                valuesPtr[uint64_t(ordU16[i + 1])] = int16_t(-(int32_t(i) + 3));
+                valuesPtr[uint64_t(ordU16[i + 2])] = int16_t(-(int32_t(i) + 4));
+                valuesPtr[uint64_t(ordU16[i + 3])] = int16_t(-(int32_t(i) + 5));
             }
-            for (; i < uniqueCold; ++i) {
-                valuesPtr[int32_t(ordPtr[i])] = int16_t(-(i + 2));
+            for (; i < u64; ++i) {
+                valuesPtr[uint64_t(ordU16[i])] = int16_t(-(int32_t(i) + 2));
             }
-            mFound = uniqueCold;
-        } else if (uniqueCold <= extraWords * 2 && uniqueCold <= mScratchBase * 2) {
-            auto h32 = order[mScratchBase + 0];
-            auto hOff = order[mScratchBase + 512];
-            auto vGathered = order[mScratchBase + 1024].ReinterpretCast<int16_t>();
-            auto vF = order[mScratchBase + 1536].ReinterpretCast<float>();
-            auto hFiltered = order[mScratchBase + 2048].ReinterpretCast<uint16_t>();
-            auto vNegMask = order[mScratchBase + 2560].ReinterpretCast<uint8_t>();
+            mFound = locUnique;
+        } else {
+            constexpr int32_t chunk = int32_t(kResolverArch22VecChunk);
+            constexpr uint32_t chunkB = uint32_t(chunk) * 4U;
+            static_assert(5 * chunk + int32_t(kResolverArch22VecMaskWords) <=
+                              int32_t(kResolverArch22MergeScratchWords),
+                          "CoopMergeAndExtractMisses scratch exceeds kResolverArch22MergeScratchWords");
+            auto h32       = MakeUbTensor<int32_t>(mScratchBaseB + 0U * chunkB, chunk);
+            auto hOff      = MakeUbTensor<int32_t>(mScratchBaseB + 1U * chunkB, chunk);
+            auto vGathered = MakeUbTensor<int16_t>(mScratchBaseB + 2U * chunkB, chunk);
+            auto vF        = MakeUbTensor<float>(mScratchBaseB + 3U * chunkB, chunk);
+            auto hFiltered = MakeUbTensor<uint16_t>(mScratchBaseB + 4U * chunkB, chunk);
+            auto vNegMask  = MakeUbTensor<uint8_t>(mScratchBaseB + 5U * chunkB, uint32_t(kResolverArch22VecMaskWords) * 4U);
             GatherMaskParams gm16;
             gm16.repeatTimes = 1;
             gm16.src0BlockStride = 1;
             gm16.src0RepeatStride = 8;
             gm16.src1RepeatStride = 8;
-            const int32_t vecU = (uniqueCold / 512) * 512;
+            const int32_t vecU = (locUnique / chunk) * chunk;
             Sync<HardEvent::S_V>();
-            for (int32_t off = 0; off < vecU; off += 512) {
+            for (int32_t off = 0; off < vecU; off += chunk) {
                 const uint64_t cnt16 = FilterMissSlots512Vec(
-                    hFiltered, h32, vNegMask, ordBuf[off], hOff, vGathered, vF, gm16);
+                    hFiltered, h32, vNegMask, MakeUbTensor<int16_t>(oAddr + uint32_t(off) * 2U, chunk),
+                    hOff, vGathered, vF, gm16);
                 if (cnt16 > 0) {
                     Sync<HardEvent::V_S>();
-                    auto *hfPtr = reinterpret_cast<const __ubuf__ int16_t *>(hFiltered.GetPhyAddr());
-                    const int32_t n = int32_t(cnt16);
-                    int32_t mf = mFound;
-                    int32_t i = 0;
-                    for (; i + 3 < n; i += 4) {
-                        const int32_t h0 = int32_t(hfPtr[i]),     h1 = int32_t(hfPtr[i + 1]),
-                                      h2 = int32_t(hfPtr[i + 2]), h3 = int32_t(hfPtr[i + 3]);
-                        valuesPtr[h0] = int16_t(-(mf + 2)); mhPtr[mf]     = int16_t(h0);
-                        valuesPtr[h1] = int16_t(-(mf + 3)); mhPtr[mf + 1] = int16_t(h1);
-                        valuesPtr[h2] = int16_t(-(mf + 4)); mhPtr[mf + 2] = int16_t(h2);
-                        valuesPtr[h3] = int16_t(-(mf + 5)); mhPtr[mf + 3] = int16_t(h3);
-                        mf += 4;
+                    auto *hfPtr = MakeUbPtr<const uint16_t>(mScratchBaseB + 4U * chunkB);
+                    uint64_t mf = uint64_t(uint32_t(mFound));
+                    uint64_t i = 0;
+                    for (; i + 3ULL < cnt16; i += 4ULL) {
+                        const uint64_t h0 = uint64_t(hfPtr[i]),     h1 = uint64_t(hfPtr[i + 1]),
+                                       h2 = uint64_t(hfPtr[i + 2]), h3 = uint64_t(hfPtr[i + 3]);
+                        valuesPtr[h0] = int16_t(-(int32_t(mf) + 2)); ordPtr[mf]     = int16_t(h0);
+                        valuesPtr[h1] = int16_t(-(int32_t(mf) + 3)); ordPtr[mf + 1] = int16_t(h1);
+                        valuesPtr[h2] = int16_t(-(int32_t(mf) + 4)); ordPtr[mf + 2] = int16_t(h2);
+                        valuesPtr[h3] = int16_t(-(int32_t(mf) + 5)); ordPtr[mf + 3] = int16_t(h3);
+                        mf += 4ULL;
                     }
-                    for (; i < n; ++i) {
-                        const int32_t h = int32_t(hfPtr[i]);
-                        valuesPtr[h] = int16_t(-(mf + 2));
-                        mhPtr[mf++] = int16_t(h);
+                    for (; i < cnt16; ++i) {
+                        const uint64_t h = uint64_t(hfPtr[i]);
+                        valuesPtr[h] = int16_t(-(int32_t(mf) + 2));
+                        ordPtr[mf++] = int16_t(h);
                     }
-                    mFound = mf;
+                    mFound = int32_t(mf);
                     Sync<HardEvent::S_V>();
                 }
             }
             Sync<HardEvent::V_S>();
             int32_t mf = mFound;
-            for (int32_t i = vecU; i < uniqueCold; ++i) {
+            for (int32_t i = vecU; i < locUnique; ++i) {
                 const int32_t h = int32_t(ordPtr[i]);
                 if (valuesPtr[h] < 0) {
                     valuesPtr[h] = int16_t(-(mf + 2));
-                    mhPtr[mf++] = int16_t(h);
+                    ordPtr[mf++] = int16_t(h);
                 }
             }
             mFound = mf;
             if (mFound > 0) {
                 Sync<HardEvent::S_MTE3>();
-                DataCopyPad(ws.orderedG[0], missHashBuf,
+                DataCopyPad(wsOrderedG[0], ordBuf,
                             DataCopyExtParams{1, uint32_t(mFound * sizeof(int16_t)), 0, 0, 0});
-            }
-        } else {
-            int32_t chunkPos = 0, gmOff = 0;
-            constexpr int32_t kFlushCap = 4096;
-            for (int32_t i = 0; i < uniqueCold; ++i) {
-                const int32_t h = int32_t(ordPtr[i]);
-                if (valuesPtr[h] < 0) {
-                    valuesPtr[h] = int16_t(-(mFound + 2));
-                    mhPtr[chunkPos++] = int16_t(h);
-                    ++mFound;
-                    if (chunkPos == kFlushCap) {
-                        Sync<HardEvent::S_MTE3>();
-                        DataCopyPad(ws.orderedG[gmOff], missHashBuf,
-                                    DataCopyExtParams{1, uint32_t(kFlushCap * sizeof(int16_t)), 0, 0, 0});
-                        Sync<HardEvent::MTE3_S>();
-                        gmOff += kFlushCap;
-                        chunkPos = 0;
-                    }
-                }
-            }
-            if (chunkPos > 0) {
-                Sync<HardEvent::S_MTE3>();
-                DataCopyPad(ws.orderedG[gmOff], missHashBuf,
-                            DataCopyExtParams{1, uint32_t(chunkPos * sizeof(int16_t)), 0, 0, 0});
             }
         }
         misses = mFound;
-        uniqueHits = uniqueCold - misses;
+        uniqueHits = locUnique - mFound;
 
-        auto mBuf = io[0];
-        mBuf.SetValue(0, uniqueHits);
-        mBuf.SetValue(1, totalHits);
-        mBuf.SetValue(2, misses);
+        ioPtr[0] = uniqueHits;
+        ioPtr[1] = totalHits;
+        ioPtr[2] = mFound;
         Sync<HardEvent::S_MTE3>();
-        DataCopyPad(ws.valuesG[0], values,
-                    DataCopyExtParams{1, uint32_t(hashSize * sizeof(int16_t)), 0, 0, 0});
-        DataCopyPad(ws.metaG[3], mBuf, DataCopyExtParams{1, uint32_t(3 * sizeof(int32_t)), 0, 0, 0});
+        DataCopyPad(wsValuesG[0], values,
+                    DataCopyExtParams{1, uint32_t(hSize * sizeof(int16_t)), 0, 0, 0});
+        DataCopyPad(wsMetaG[3], MakeUbTensor<int32_t>(iAddr, 8), DataCopyExtParams{1, uint32_t(3 * sizeof(int32_t)), 0, 0, 0});
         Sync<HardEvent::MTE3_S>();
     }
 
@@ -2952,7 +3518,7 @@ public:
     // When fitsFullUb is true (lruInUb == true), evStage16 (keys[]) and htStage16 (values[]) remain
     // resident in worker UB across Barrier 4 so CoopWriteLruSlice writes directly from UB to globalLru.
     __aicore__ __attribute__((noinline)) void CoopPartitionLruWorker(
-        CoopGroupWorkspace &ws,
+        const CoopWsAddrs &ws,
         int32_t w,
         int32_t p3W,
         int32_t totalLruChunks,
@@ -2960,57 +3526,70 @@ public:
         int32_t &lruSubHits,
         int32_t &lruSubEvict)
     {
+        constexpr uint32_t kAddr = kKeysAddr;
+        const uint32_t vAddr = valuesAddr;
+        const uint32_t oAddr = orderAddr;
+        const uint32_t eAddr = extraAddr;
+        const uint32_t iAddr = ioAddr;
+        const int32_t locHot = hot;
         const int32_t cStart = (w * totalLruChunks) / p3W;
         const int32_t cEnd = ((w + 1) * totalLruChunks) / p3W;
         const int32_t myLruChunks = cEnd - cStart;
         int32_t hSub = 0, mSub = 0, errSub = 0;
-        constexpr int32_t p3Chunk = 512;
-        const int32_t hitBitmapBytes = ((hot + 255) / 256) * 32;
-        auto hitBitmap16 = extra[0].ReinterpretCast<uint16_t>();
-        auto bitLut16 = extra[1024].ReinterpretCast<uint16_t>();
+        constexpr int32_t p3Chunk = int32_t(kResolverArch22VecChunk);
+        constexpr uint32_t p3ChunkB16 = uint32_t(p3Chunk) * 2U;
+        static_assert(4112 + int32_t(kResolverArch22VecMaskWords) <= int32_t(kResolverArch22CoopMinOrderWords),
+                      "CoopPartitionLruWorker order[] scratch exceeds kResolverArch22CoopMinOrderWords");
+        static_assert(1024 + 8 <= int32_t(kResolverArch22CoopMinExtraWords),
+                      "CoopPartitionLruWorker extra[] scratch exceeds kResolverArch22CoopMinExtraWords");
+        const int32_t hitBitmapBytes = ((locHot + 255) / 256) * 32;
+        auto hitBitmap16 = MakeUbTensor<uint16_t>(eAddr, uint32_t(hitBitmapBytes >> 1));
+        auto bitLut16    = MakeUbTensor<uint16_t>(eAddr + 1024U * 4U, 16);
         const int32_t evCap = hashSize * 2;
         const int32_t htCap = valuesBytes / 2;
         const int32_t myMaxSlots = myLruChunks * p3Chunk;
         const bool fitsFullUb = (myMaxSlots <= evCap) && (myMaxSlots <= htCap);
-        auto evStage16 = keys[0].ReinterpretCast<int16_t>();
-        auto htStage16 = values;
-        auto *evStagePtr = reinterpret_cast<__ubuf__ int16_t *>(evStage16.GetPhyAddr());
-        auto *htStagePtr = reinterpret_cast<__ubuf__ int16_t *>(htStage16.GetPhyAddr());
+        auto evStage16 = MakeUbTensor<int16_t>(kAddr, uint32_t(evCap));
+        auto htStage16 = MakeUbTensor<int16_t>(vAddr, uint32_t(htCap));
+        auto *evStagePtr = MakeUbPtr<int16_t>(kAddr);
+        auto *htStagePtr = MakeUbPtr<int16_t>(vAddr);
         int32_t evBufCnt = 0, htBufCnt = 0;
 
         if (myLruChunks > 0) {
-            LocalTensor<int16_t> lruBufs[2] = {
-                order[0].ReinterpretCast<int16_t>(),
-                order[256].ReinterpretCast<int16_t>()
-            };
-            auto slot32 = order[512];
-            auto tmp32 = order[1024];
-            auto byteOff = order[1536];
-            auto slotF = order[2048].ReinterpretCast<float>();
-            auto w16 = order[2560].ReinterpretCast<uint16_t>();
-            auto b16 = order[2816].ReinterpretCast<uint16_t>();
-            auto hitOut16 = order[3072].ReinterpretCast<uint16_t>();
-            auto missOut16 = order[3328].ReinterpretCast<uint16_t>();
-            auto minV = order[3584].ReinterpretCast<int16_t>();
-            auto maxV = order[3840].ReinterpretCast<int16_t>();
-            auto hitMask = order[4096].ReinterpretCast<uint8_t>();
-            auto missMask = order[4112].ReinterpretCast<uint8_t>();
+            auto wsBitmapG = MakeGmTensor<uint8_t>(ws.bitmap);
+            auto wsP3EvictG = MakeGmTensor<int16_t>(ws.p3Evict);
+            auto wsP3HitsG = MakeGmTensor<int16_t>(ws.p3Hits);
+            const uint32_t lruAddr0 = oAddr;
+            const uint32_t lruAddr1 = oAddr + 256U * 4U;
+            auto slot32    = MakeUbTensor<int32_t>(oAddr + 512U * 4U, p3Chunk);
+            auto tmp32     = MakeUbTensor<int32_t>(oAddr + 1024U * 4U, p3Chunk);
+            auto byteOff   = MakeUbTensor<int32_t>(oAddr + 1536U * 4U, p3Chunk);
+            auto slotF     = MakeUbTensor<float>(oAddr + 2048U * 4U, p3Chunk);
+            auto w16       = MakeUbTensor<uint16_t>(oAddr + 2560U * 4U, p3Chunk);
+            auto b16       = MakeUbTensor<uint16_t>(oAddr + 2816U * 4U, p3Chunk);
+            auto hitOut16  = MakeUbTensor<uint16_t>(oAddr + 3072U * 4U, p3Chunk);
+            auto missOut16 = MakeUbTensor<uint16_t>(oAddr + 3328U * 4U, p3Chunk);
+            auto minV      = MakeUbTensor<int16_t>(oAddr + 3584U * 4U, p3Chunk);
+            auto maxV      = MakeUbTensor<int16_t>(oAddr + 3840U * 4U, p3Chunk);
+            auto hitMask   = MakeUbTensor<uint8_t>(oAddr + 4096U * 4U, 64);
+            auto missMask  = MakeUbTensor<uint8_t>(oAddr + 4112U * 4U, 64);
 
+            auto *lutPtr = MakeUbPtr<uint16_t>(eAddr + 1024U * 4U);
             for (int32_t bi = 0; bi < 16; ++bi) {
-                bitLut16.SetValue(bi, uint16_t(1U << bi));
+                lutPtr[bi] = uint16_t(1U << bi);
             }
             Sync<HardEvent::S_MTE2>();
-            DataCopyPad(hitBitmap16.ReinterpretCast<uint8_t>(), ws.bitmapG[0],
+            DataCopyPad(MakeUbTensor<uint8_t>(eAddr, uint32_t(hitBitmapBytes)), wsBitmapG[0],
                         DataCopyExtParams{1, uint32_t(hitBitmapBytes), 0, 0, 0},
                         DataCopyPadExtParams<uint8_t>{false, 0, 0, 0});
-            Duplicate(minV, int16_t(hot), p3Chunk);
+            Duplicate(minV, int16_t(locHot), p3Chunk);
             Duplicate(maxV, int16_t(-1), p3Chunk);
             PipeBarrier<PIPE_V>();
             Sync<HardEvent::MTE2_V>();
 
             GlobalTensor<int16_t> globalLru;
-            globalLru.SetGlobalBuffer(reinterpret_cast<__gm__ int16_t *>(d.pointers[7]));
-            const int64_t lruRowBase = int64_t(state) * hot;
+            globalLru.SetGlobalBuffer(reinterpret_cast<__gm__ int16_t *>(d.pLru));
+            const int64_t lruRowBase = int64_t(state) * locHot;
             const int64_t wsSliceBase = int64_t(cStart) * p3Chunk;
 
             GatherMaskParams gParams16;
@@ -3019,44 +3598,45 @@ public:
             gParams16.src0RepeatStride = 8;
             gParams16.src1RepeatStride = 8;
 
-            static constexpr event_t kPingEv[2] = {EVENT_ID4, EVENT_ID5};
-            DataCopyPad(lruBufs[0], globalLru[lruRowBase + wsSliceBase],
-                        DataCopyExtParams{1, uint32_t(p3Chunk * sizeof(int16_t)), 0, 0, 0},
+            DataCopyPad(MakeUbTensor<int16_t>(lruAddr0, p3Chunk), globalLru[lruRowBase + wsSliceBase],
+                        DataCopyExtParams{1, p3ChunkB16, 0, 0, 0},
                         DataCopyPadExtParams<int16_t>{false, 0, 0, 0});
-            SetFlag<HardEvent::MTE2_V>(kPingEv[0]);
+            SetFlag<HardEvent::MTE2_V>(EVENT_ID4);
 
+            auto *hitOutPtr = MakeUbPtr<const int16_t>(oAddr + 3072U * 4U);
+            auto *missOutPtr = MakeUbPtr<const int16_t>(oAddr + 3328U * 4U);
             for (int32_t ci = 0; ci < myLruChunks; ++ci) {
                 const int32_t cur = ci & 1;
-                const int32_t nxt = cur ^ 1;
+                const event_t evCur = cur ? EVENT_ID5 : EVENT_ID4;
+                const event_t evNxt = cur ? EVENT_ID4 : EVENT_ID5;
                 const int32_t base = (cStart + ci) * p3Chunk;
                 if (ci + 1 < myLruChunks) {
-                    if (ci >= 1) WaitFlag<HardEvent::V_MTE2>(kPingEv[nxt]);
-                    DataCopyPad(lruBufs[nxt], globalLru[lruRowBase + base + p3Chunk],
-                                DataCopyExtParams{1, uint32_t(p3Chunk * sizeof(int16_t)), 0, 0, 0},
+                    if (ci >= 1) WaitFlag<HardEvent::V_MTE2>(evNxt);
+                    DataCopyPad(MakeUbTensor<int16_t>(cur ? lruAddr0 : lruAddr1, p3Chunk),
+                                globalLru[lruRowBase + base + p3Chunk],
+                                DataCopyExtParams{1, p3ChunkB16, 0, 0, 0},
                                 DataCopyPadExtParams<int16_t>{false, 0, 0, 0});
-                    SetFlag<HardEvent::MTE2_V>(kPingEv[nxt]);
+                    SetFlag<HardEvent::MTE2_V>(evNxt);
                 }
-                WaitFlag<HardEvent::MTE2_V>(kPingEv[cur]);
-                auto curLru = lruBufs[cur];
+                WaitFlag<HardEvent::MTE2_V>(evCur);
                 uint64_t hitCnt = 0, missCnt = 0;
                 PartitionLru512Vec(
-                    curLru, hitBitmap16, bitLut16, slot32, tmp32, byteOff, slotF,
+                    MakeUbTensor<int16_t>(cur ? lruAddr1 : lruAddr0, p3Chunk),
+                    hitBitmap16, bitLut16, slot32, tmp32, byteOff, slotF,
                     w16, b16, hitOut16, missOut16, minV, maxV, hitMask, missMask,
                     gParams16, hitCnt, missCnt);
-                if (ci + 2 < myLruChunks) SetFlag<HardEvent::V_MTE2>(kPingEv[cur]);
+                if (ci + 2 < myLruChunks) SetFlag<HardEvent::V_MTE2>(evCur);
 
                 const int32_t hc = int32_t(hitCnt);
                 const int32_t mc = int32_t(missCnt);
                 if (fitsFullUb) {
                     Sync<HardEvent::V_S>();
                     if (mc > 0) {
-                        CopyInt16Fast(evStagePtr + mSub,
-                                      reinterpret_cast<const __ubuf__ int16_t *>(missOut16.GetPhyAddr()), mc);
+                        CopyInt16Fast(evStagePtr + mSub, missOutPtr, mc);
                         mSub += mc;
                     }
                     if (hc > 0) {
-                        CopyInt16Fast(htStagePtr + hSub,
-                                      reinterpret_cast<const __ubuf__ int16_t *>(hitOut16.GetPhyAddr()), hc);
+                        CopyInt16Fast(htStagePtr + hSub, hitOutPtr, hc);
                         hSub += hc;
                     }
                     Sync<HardEvent::S_V>();
@@ -3065,26 +3645,24 @@ public:
                     if (mc > 0) {
                         if (evBufCnt + mc > evCap) {
                             Sync<HardEvent::S_MTE3>();
-                            DataCopyPad(ws.p3EvictG[wsSliceBase + mSub - evBufCnt], evStage16,
+                            DataCopyPad(wsP3EvictG[wsSliceBase + mSub - evBufCnt], evStage16,
                                         DataCopyExtParams{1, uint32_t(evBufCnt * sizeof(int16_t)), 0, 0, 0});
                             Sync<HardEvent::MTE3_S>();
                             evBufCnt = 0;
                         }
-                        CopyInt16Fast(evStagePtr + evBufCnt,
-                                      reinterpret_cast<const __ubuf__ int16_t *>(missOut16.GetPhyAddr()), mc);
+                        CopyInt16Fast(evStagePtr + evBufCnt, missOutPtr, mc);
                         evBufCnt += mc;
                         mSub += mc;
                     }
                     if (hc > 0) {
                         if (htBufCnt + hc > htCap) {
                             Sync<HardEvent::S_MTE3>();
-                            DataCopyPad(ws.p3HitsG[wsSliceBase + hSub - htBufCnt], htStage16,
+                            DataCopyPad(wsP3HitsG[wsSliceBase + hSub - htBufCnt], htStage16,
                                         DataCopyExtParams{1, uint32_t(htBufCnt * sizeof(int16_t)), 0, 0, 0});
                             Sync<HardEvent::MTE3_S>();
                             htBufCnt = 0;
                         }
-                        CopyInt16Fast(htStagePtr + htBufCnt,
-                                      reinterpret_cast<const __ubuf__ int16_t *>(hitOut16.GetPhyAddr()), hc);
+                        CopyInt16Fast(htStagePtr + htBufCnt, hitOutPtr, hc);
                         htBufCnt += hc;
                         hSub += hc;
                     }
@@ -3099,19 +3677,19 @@ public:
 
             Sync<HardEvent::S_MTE3>();
             if (fitsFullUb) {
-                // Write ONLY evStage16 to ws.p3EvictG[wsSliceBase]; htStage16 stays hot in UB!
+                // Write ONLY evStage16 to wsP3EvictG[wsSliceBase]; htStage16 stays hot in UB!
                 if (mSub > 0) {
-                    DataCopyPad(ws.p3EvictG[wsSliceBase], evStage16,
+                    DataCopyPad(wsP3EvictG[wsSliceBase], evStage16,
                                 DataCopyExtParams{1, uint32_t(mSub * sizeof(int16_t)), 0, 0, 0});
                 }
                 lruInUb = true;
             } else {
                 if (evBufCnt > 0) {
-                    DataCopyPad(ws.p3EvictG[wsSliceBase + mSub - evBufCnt], evStage16,
+                    DataCopyPad(wsP3EvictG[wsSliceBase + mSub - evBufCnt], evStage16,
                                 DataCopyExtParams{1, uint32_t(evBufCnt * sizeof(int16_t)), 0, 0, 0});
                 }
                 if (htBufCnt > 0) {
-                    DataCopyPad(ws.p3HitsG[wsSliceBase + hSub - htBufCnt], htStage16,
+                    DataCopyPad(wsP3HitsG[wsSliceBase + hSub - htBufCnt], htStage16,
                                 DataCopyExtParams{1, uint32_t(htBufCnt * sizeof(int16_t)), 0, 0, 0});
                 }
             }
@@ -3120,12 +3698,15 @@ public:
         } else {
             lruInUb = true;
         }
-        auto mBuf = io[0];
-        mBuf.SetValue(0, hSub);
-        mBuf.SetValue(1, mSub);
-        mBuf.SetValue(2, errSub);
+        auto wsMetaG = MakeGmTensor<int32_t>(ws.meta);
+        auto *mPtr = MakeUbPtr<int32_t>(iAddr);
+        mPtr[0] = hSub;
+        mPtr[1] = mSub;
+        mPtr[2] = errSub;
         Sync<HardEvent::S_MTE3>();
-        DataCopyPad(ws.metaG[320 + w * 16], mBuf, DataCopyExtParams{1, uint32_t(3 * sizeof(int32_t)), 0, 0, 0});
+        DataCopyPad(wsMetaG[kResolverArch22MetaZone2Off + w * kResolverArch22MetaSlotWords],
+                    MakeUbTensor<int32_t>(iAddr, 8),
+                    DataCopyExtParams{1, uint32_t(3 * sizeof(int32_t)), 0, 0, 0});
         Sync<HardEvent::MTE3_S>();
     }
 
@@ -3133,7 +3714,7 @@ public:
     // partitioned evict/remaining/hit slices into globalLru. Must run BEFORE CoopEmitRows or
     // CoopUpdateGlobalTags reuses keys[] / values[] when lruInUb is true.
     __aicore__ __attribute__((noinline)) void CoopWriteLruSlice(
-        CoopGroupWorkspace &ws,
+        const CoopWsAddrs &ws,
         int32_t w,
         int32_t p3W,
         int32_t totalLruChunks,
@@ -3149,12 +3730,11 @@ public:
             evPrefix += p3EvCnt[j];
             hitPrefix += p3HtCnt[j];
         }
-        GlobalTensor<int16_t> globalLru;
-        globalLru.SetGlobalBuffer(reinterpret_cast<__gm__ int16_t *>(d.pointers[7]));
+        auto globalLru = MakeGmTensor<int16_t>(d.pLru);
         const int64_t lruRowBase = int64_t(state) * hot;
         if (lruInUb) {
-            auto evStage16 = keys[0].ReinterpretCast<int16_t>();
-            auto htStage16 = values;
+            auto evStage16 = MakeUbTensor<int16_t>(kKeysAddr, uint32_t(hashSize) * 2U);
+            auto htStage16 = MakeUbTensor<int16_t>(valuesAddr, uint32_t(valuesBytes >> 1));
             Sync<HardEvent::S_MTE3>();
             int32_t mPart = 0;
             if (evPrefix < misses && lruSubEvict > 0) {
@@ -3167,13 +3747,15 @@ public:
                 WriteAlignedU16(globalLru, lruRowBase + rDst, evStage16, mPart, rPart);
             }
             if (lruSubHits > 0) {
-                DataCopyPad(globalLru[lruRowBase + remaining + misses + hitPrefix], htStage16[0],
+                DataCopyPad(globalLru[lruRowBase + remaining + misses + hitPrefix], htStage16,
                             DataCopyExtParams{1, uint32_t(lruSubHits * sizeof(int16_t)), 0, 0, 0});
             }
             Sync<HardEvent::MTE3_S>();
         } else {
+            auto wsP3EvictG = MakeGmTensor<int16_t>(ws.p3Evict);
+            auto wsP3HitsG = MakeGmTensor<int16_t>(ws.p3Hits);
             const int64_t wsSliceBase = int64_t((w * totalLruChunks) / p3W) * 512;
-            auto stg16 = order.ReinterpretCast<int16_t>();
+            auto stg16 = MakeUbTensor<int16_t>(orderAddr, uint32_t(orderWords) * 2U);
             constexpr int32_t kLruChunk = 4096;
             int32_t mPart = 0;
             if (evPrefix < misses && lruSubEvict > 0) {
@@ -3181,7 +3763,7 @@ public:
                 for (int32_t off = 0; off < mPart; off += kLruChunk) {
                     const int32_t n = mPart - off < kLruChunk ? mPart - off : kLruChunk;
                     Sync<HardEvent::S_MTE2>();
-                    DataCopyPad(stg16, ws.p3EvictG[wsSliceBase + off], DataCopyExtParams{1, uint32_t(n * sizeof(int16_t)), 0, 0, 0},
+                    DataCopyPad(stg16, wsP3EvictG[wsSliceBase + off], DataCopyExtParams{1, uint32_t(n * sizeof(int16_t)), 0, 0, 0},
                                 DataCopyPadExtParams<int16_t>{false, 0, 0, 0});
                     Sync<HardEvent::MTE2_MTE3>();
                     DataCopyPad(globalLru[lruRowBase + remaining + evPrefix + off], stg16,
@@ -3195,7 +3777,7 @@ public:
                 for (int32_t off = 0; off < rPart; off += kLruChunk) {
                     const int32_t n = rPart - off < kLruChunk ? rPart - off : kLruChunk;
                     Sync<HardEvent::S_MTE2>();
-                    DataCopyPad(stg16, ws.p3EvictG[wsSliceBase + mPart + off], DataCopyExtParams{1, uint32_t(n * sizeof(int16_t)), 0, 0, 0},
+                    DataCopyPad(stg16, wsP3EvictG[wsSliceBase + mPart + off], DataCopyExtParams{1, uint32_t(n * sizeof(int16_t)), 0, 0, 0},
                                 DataCopyPadExtParams<int16_t>{false, 0, 0, 0});
                     Sync<HardEvent::MTE2_MTE3>();
                     DataCopyPad(globalLru[lruRowBase + rDst + off], stg16,
@@ -3206,7 +3788,7 @@ public:
             for (int32_t off = 0; off < lruSubHits; off += kLruChunk) {
                 const int32_t n = lruSubHits - off < kLruChunk ? lruSubHits - off : kLruChunk;
                 Sync<HardEvent::S_MTE2>();
-                DataCopyPad(stg16, ws.p3HitsG[wsSliceBase + off], DataCopyExtParams{1, uint32_t(n * sizeof(int16_t)), 0, 0, 0},
+                DataCopyPad(stg16, wsP3HitsG[wsSliceBase + off], DataCopyExtParams{1, uint32_t(n * sizeof(int16_t)), 0, 0, 0},
                             DataCopyPadExtParams<int16_t>{false, 0, 0, 0});
                 Sync<HardEvent::MTE2_MTE3>();
                 DataCopyPad(globalLru[lruRowBase + remaining + misses + hitPrefix + off], stg16,
@@ -3217,119 +3799,131 @@ public:
     }
 
     // Cooperative Step 4 (doesSwapLists on sub == 0): Double-buffered 512-wide PIPE_V generation
-    // of swapHostG and swapDevG from keys[], ws.orderedG[0..misses), and evictSlots16.
+    // of swapHostG and swapDevG from keys[], ws.ordered[0..misses), and evictSlots16.
     __aicore__ __attribute__((noinline)) void CoopEmitSwapListsVec(
-        CoopGroupWorkspace &ws,
+        const CoopWsAddrs &ws,
         bool doesEmit,
         const int32_t *p3EvCnt,
         int32_t p3W,
         int32_t totalLruChunks)
     {
+        constexpr uint32_t kAddr = kKeysAddr;
+        const uint32_t vAddr = valuesAddr;
+        const uint32_t oAddr = orderAddr;
+        const uint32_t eAddr = extraAddr;
+        const int32_t locMisses = misses;
+        const int32_t hSize = hashSize;
+        auto keys = MakeUbTensor<int32_t>(kAddr, uint32_t(hSize));
         if (doesEmit) {
+            auto wsKeysG = MakeGmTensor<int32_t>(ws.keys);
             Sync<HardEvent::S_MTE2>();
-            DataCopyPad(keys, ws.keysG[0],
-                        DataCopyExtParams{1, uint32_t(hashSize * sizeof(int32_t)), 0, 0, 0},
+            DataCopyPad(keys, wsKeysG[0],
+                        DataCopyExtParams{1, uint32_t(hSize * sizeof(int32_t)), 0, 0, 0},
                         DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
             Sync<HardEvent::MTE2_S>();
         }
-        auto evictSlots16 = order.ReinterpretCast<int16_t>();
+        auto evictSlots16 = MakeUbTensor<int16_t>(oAddr, uint32_t(orderWords) * 2U);
         if (!doesEmit) {
-            CoopLoadEvictSlices(evictSlots16, ws.p3EvictG, p3EvCnt, p3W, totalLruChunks);
+            CoopLoadEvictSlices(evictSlots16, ws.p3Evict, p3EvCnt, p3W, totalLruChunks);
         }
         {
-            auto *evPadPtr = reinterpret_cast<__ubuf__ int16_t *>(evictSlots16.GetPhyAddr());
-            const int32_t evPadEnd = (misses + 63) & ~63;
-            for (int32_t z = misses; z < evPadEnd; ++z) evPadPtr[z] = 0;
+            auto *evPadPtr = MakeUbPtr<int16_t>(oAddr);
+            const int32_t evPadEnd = (locMisses + 63) & ~63;
+            for (int32_t z = locMisses; z < evPadEnd; ++z) evPadPtr[z] = 0;
         }
-        // Double-buffered 512-wide PIPE_V swapHostG + swapDevG!
-        // values[] has >= 4096 int32s (8192 for hashSize=16384), extra[] has >= 4224 int32s.
-        auto valAsI32 = values.ReinterpretCast<int32_t>();
-        auto blkTile = valAsI32[0];
+        constexpr int32_t swChunk = int32_t(kResolverArch22VecChunk);
+        static_assert(8 * swChunk == int32_t(kResolverArch22SwapListValuesWords) &&
+                          int32_t(kResolverArch22SwapListValuesWords) * 2 <= int32_t(kResolverArch22CoopMinHashSize),
+                      "CoopEmitSwapListsVec values[] scratch exceeds kResolverArch22CoopMinHashSize");
+        static_assert(swChunk <= int32_t(kResolverArch22CoopMinExtraWords),
+                      "CoopEmitSwapListsVec extra[] scratch exceeds kResolverArch22CoopMinExtraWords");
+        auto blkTile = MakeUbTensor<int32_t>(vAddr, swChunk);
         PreloadHotBlocks(blkTile);
-        LocalTensor<int16_t> mhBufs[2] = {
-            valAsI32[512].ReinterpretCast<int16_t>(),
-            valAsI32[768].ReinterpretCast<int16_t>()
-        };
-        LocalTensor<int32_t> swHostBufs[2] = {valAsI32[1024], valAsI32[1536]};
-        LocalTensor<int32_t> swDevBufs[2] = {valAsI32[2048], valAsI32[2560]};
-        auto tmpA = valAsI32[3072];
-        auto tmpB = valAsI32[3584];
-        auto tmpF = extra[0].ReinterpretCast<float>();
-        Duplicate(mhBufs[0], int16_t(0), 512);
-        Duplicate(mhBufs[1], int16_t(0), 512);
+        const uint32_t mhAddr0     = vAddr + 512U * 4U;
+        const uint32_t mhAddr1     = vAddr + 768U * 4U;
+        const uint32_t swHostAddr0 = vAddr + 1024U * 4U;
+        const uint32_t swHostAddr1 = vAddr + 1536U * 4U;
+        const uint32_t swDevAddr0  = vAddr + 2048U * 4U;
+        const uint32_t swDevAddr1  = vAddr + 2560U * 4U;
+        auto tmpA = MakeUbTensor<int32_t>(vAddr + 3072U * 4U, swChunk);
+        auto tmpB = MakeUbTensor<int32_t>(vAddr + 3584U * 4U, swChunk);
+        auto tmpF = MakeUbTensor<float>(eAddr, swChunk);
+        Duplicate(MakeUbTensor<int16_t>(mhAddr0, 512), int16_t(0), 512);
+        Duplicate(MakeUbTensor<int16_t>(mhAddr1, 512), int16_t(0), 512);
         PipeBarrier<PIPE_V>();
         Sync<HardEvent::V_MTE2>();
         Sync<HardEvent::S_MTE2>();
 
         GlobalTensor<int32_t> swapHostG, swapDevG;
-        swapHostG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pointers[12]));
-        swapDevG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pointers[13]));
+        swapHostG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pSwapHost));
+        swapDevG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pSwapDevice));
         const int64_t swapBase = int64_t(first) * topk;
-        const int32_t numSw = (misses + 511) / 512;
-        static constexpr event_t kInEv[2] = {EVENT_ID0, EVENT_ID1};
-        static constexpr event_t kOutEv[2] = {EVENT_ID2, EVENT_ID3};
-        bool outBusy[2] = {false, false};
+        const int32_t numSw = (locMisses + 511) / 512;
 
-        const int32_t n0 = misses < 512 ? misses : 512;
-        DataCopyPad(mhBufs[0], ws.orderedG[0],
+        auto wsOrderedG = MakeGmTensor<int16_t>(ws.ordered);
+        const int32_t n0 = locMisses < 512 ? locMisses : 512;
+        DataCopyPad(MakeUbTensor<int16_t>(mhAddr0, 512), wsOrderedG[0],
                     DataCopyExtParams{1, uint32_t(n0 * sizeof(int16_t)), 0, 0, 0},
                     DataCopyPadExtParams<int16_t>{false, 0, 0, 0});
-        SetFlag<HardEvent::MTE2_V>(kInEv[0]);
+        SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
 
         for (int32_t ci = 0; ci < numSw; ++ci) {
             const int32_t cur = ci & 1;
-            const int32_t nxt = cur ^ 1;
+            const event_t inEvCur = cur ? EVENT_ID1 : EVENT_ID0;
+            const event_t inEvNxt = cur ? EVENT_ID0 : EVENT_ID1;
+            const event_t outEvCur = cur ? EVENT_ID3 : EVENT_ID2;
             const int32_t r = ci * 512;
-            const int32_t n = misses - r < 512 ? misses - r : 512;
+            const int32_t n = locMisses - r < 512 ? locMisses - r : 512;
             const int32_t nVec = (n + 63) & ~63;
             if (ci + 1 < numSw) {
-                if (ci >= 1) WaitFlag<HardEvent::V_MTE2>(kInEv[nxt]);
-                const int32_t nr = (ci + 1) * 512;
-                const int32_t nn = misses - nr < 512 ? misses - nr : 512;
-                DataCopyPad(mhBufs[nxt], ws.orderedG[nr],
+                if (ci >= 1) WaitFlag<HardEvent::V_MTE2>(inEvNxt);
+                const int32_t nr = r + 512;
+                const int32_t nn = locMisses - nr < 512 ? locMisses - nr : 512;
+                DataCopyPad(MakeUbTensor<int16_t>(cur ? mhAddr0 : mhAddr1, 512), wsOrderedG[nr],
                             DataCopyExtParams{1, uint32_t(nn * sizeof(int16_t)), 0, 0, 0},
                             DataCopyPadExtParams<int16_t>{false, 0, 0, 0});
-                SetFlag<HardEvent::MTE2_V>(kInEv[nxt]);
+                SetFlag<HardEvent::MTE2_V>(inEvNxt);
             }
-            WaitFlag<HardEvent::MTE2_V>(kInEv[cur]);
+            WaitFlag<HardEvent::MTE2_V>(inEvCur);
+            const uint32_t curMhAddr = cur ? mhAddr1 : mhAddr0;
             if (n < nVec) {
                 Sync<HardEvent::V_S>();
-                auto *mhPad = reinterpret_cast<__ubuf__ int16_t *>(mhBufs[cur].GetPhyAddr());
+                auto *mhPad = MakeUbPtr<int16_t>(curMhAddr);
                 for (int32_t z = n; z < nVec; ++z) mhPad[z] = 0;
                 Sync<HardEvent::S_V>();
             }
-            if (outBusy[cur]) {
-                WaitFlag<HardEvent::MTE3_V>(kOutEv[cur]);
-                outBusy[cur] = false;
+            if (ci >= 2) {
+                WaitFlag<HardEvent::MTE3_V>(outEvCur);
             }
-            Cast(tmpF, mhBufs[cur], RoundMode::CAST_NONE, nVec);
+            Cast(tmpF, MakeUbTensor<int16_t>(curMhAddr, nVec), RoundMode::CAST_NONE, nVec);
             PipeBarrier<PIPE_V>();
-            if (ci + 2 < numSw) SetFlag<HardEvent::V_MTE2>(kInEv[cur]);
+            if (ci + 2 < numSw) SetFlag<HardEvent::V_MTE2>(inEvCur);
             Cast(tmpA, tmpF, RoundMode::CAST_RINT, nVec);
             PipeBarrier<PIPE_V>();
             ShiftLeft(tmpA.ReinterpretCast<uint32_t>(), tmpA.ReinterpretCast<uint32_t>(), uint32_t(2), nVec);
             PipeBarrier<PIPE_V>();
-            Gather(swHostBufs[cur], keys, tmpA.ReinterpretCast<uint32_t>(), 0, uint32_t(nVec));
+            const LocalTensor<int32_t> curSwHost = MakeUbTensor<int32_t>(cur ? swHostAddr1 : swHostAddr0, 512);
+            const LocalTensor<int32_t> curSwDev  = MakeUbTensor<int32_t>(cur ? swDevAddr1 : swDevAddr0, 512);
+            Gather(curSwHost, keys, tmpA.ReinterpretCast<uint32_t>(), 0, uint32_t(nVec));
 
-            MapSlotsToDevBlock128Vec(swDevBufs[cur], evictSlots16[r], blkTile, tmpA, tmpB, tmpF, nVec);
+            MapSlotsToDevBlock128Vec(curSwDev, MakeUbTensor<int16_t>(oAddr + uint32_t(r) * 2U, nVec),
+                                     blkTile, tmpA, tmpB, tmpF, nVec);
             Sync<HardEvent::V_MTE3>();
-            DataCopyPad(swapHostG[swapBase + r], swHostBufs[cur],
+            DataCopyPad(swapHostG[swapBase + r], curSwHost,
                         DataCopyExtParams{1, uint32_t(n * sizeof(int32_t)), 0, 0, 0});
-            DataCopyPad(swapDevG[swapBase + r], swDevBufs[cur],
+            DataCopyPad(swapDevG[swapBase + r], curSwDev,
                         DataCopyExtParams{1, uint32_t(n * sizeof(int32_t)), 0, 0, 0});
-            SetFlag<HardEvent::MTE3_V>(kOutEv[cur]);
-            outBusy[cur] = true;
+            SetFlag<HardEvent::MTE3_V>(outEvCur);
         }
-        if (outBusy[0]) WaitFlag<HardEvent::MTE3_V>(kOutEv[0]);
-        if (outBusy[1]) WaitFlag<HardEvent::MTE3_V>(kOutEv[1]);
+        if (numSw >= 1) WaitFlag<HardEvent::MTE3_V>(EVENT_ID2);
+        if (numSw >= 2) WaitFlag<HardEvent::MTE3_V>(EVENT_ID3);
         Sync<HardEvent::V_S>();
     }
 
     // Cooperative Step 4 (doesUpdateTags on tagCore): Independent globalTags update directly from
-    // ws.keysG + ws.orderedG + ws.p3EvictG (runs in parallel with sub == 0 swapLists when tagCore == 1).
+    // ws.keys + ws.ordered + ws.p3Evict (runs in parallel with sub == 0 swapLists when tagCore == 1).
     __aicore__ __attribute__((noinline)) void CoopUpdateGlobalTags(
-        CoopGroupWorkspace &ws,
-        GlobalTensor<int32_t> &globalTags,
+        const CoopWsAddrs &ws,
         int64_t tagRowBase,
         int32_t sub,
         bool doesEmit,
@@ -3338,20 +3932,27 @@ public:
         int32_t p3W,
         int32_t totalLruChunks)
     {
+        auto keys = KeysT();
+        auto values = ValuesT();
+        auto order = OrderT();
+        auto extra = ExtraT();
+        auto globalTags = MakeGmTensor<int32_t>(d.pTags);
+        auto wsOrderedG = MakeGmTensor<int16_t>(ws.ordered);
         if (sub != 0 || (doesEmit && !doesSwapLists)) {
+            auto wsKeysG = MakeGmTensor<int32_t>(ws.keys);
             Sync<HardEvent::S_MTE2>();
-            DataCopyPad(keys, ws.keysG[0],
+            DataCopyPad(keys, wsKeysG[0],
                         DataCopyExtParams{1, uint32_t(hashSize * sizeof(int32_t)), 0, 0, 0},
                         DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
             Sync<HardEvent::MTE2_S>();
         }
-        constexpr int32_t kTagScatterThreshold = 64;
-        const bool canBulkTags = (misses > kTagScatterThreshold) && (hot <= hashSize) &&
+        const int32_t tagScatterThreshold = TagScatterThreshold(hot);
+        const bool canBulkTags = (misses > tagScatterThreshold) &&
                                  (((misses + 63) & ~63) <= orderWords) && (misses <= extraWords * 2);
         if (!canBulkTags) {
             auto evictSlots16 = order.ReinterpretCast<int16_t>();
             if (!doesEmit && !doesSwapLists) {
-                CoopLoadEvictSlices(evictSlots16, ws.p3EvictG, p3EvCnt, p3W, totalLruChunks);
+                CoopLoadEvictSlices(evictSlots16, ws.p3Evict, p3EvCnt, p3W, totalLruChunks);
             }
             auto valAsI32 = values.ReinterpretCast<int32_t>();
             auto scatterStage = valAsI32[512];
@@ -3363,7 +3964,7 @@ public:
             for (int32_t r = 0; r < misses; r += 64) {
                 const int32_t n = misses - r < 64 ? misses - r : 64;
                 Sync<HardEvent::S_MTE2>();
-                DataCopyPad(mhChunk16, ws.orderedG[r],
+                DataCopyPad(mhChunk16, wsOrderedG[r],
                             DataCopyExtParams{1, uint32_t(n * sizeof(int16_t)), 0, 0, 0},
                             DataCopyPadExtParams<int16_t>{false, 0, 0, 0});
                 Sync<HardEvent::MTE2_S>();
@@ -3376,73 +3977,99 @@ public:
             // 2) Gather miss host tokens from keys[] into order[0..misses) using PIPE_V!
             // 3) Now keys[] is free -> load globalTags[0..hot) into keys[], 4x scatter, store back!
             auto evictSlots16 = extra[0].ReinterpretCast<int16_t>();
-            CoopLoadEvictSlices(evictSlots16, ws.p3EvictG, p3EvCnt, p3W, totalLruChunks);
+            CoopLoadEvictSlices(evictSlots16, ws.p3Evict, p3EvCnt, p3W, totalLruChunks);
 
-            auto valAsI32 = values.ReinterpretCast<int32_t>();
-            LocalTensor<int16_t> mhBufs[2] = {
-                valAsI32[0].ReinterpretCast<int16_t>(),
-                valAsI32[256].ReinterpretCast<int16_t>()
-            };
-            auto tmpA = valAsI32[512];
-            auto tmpF = valAsI32[1024].ReinterpretCast<float>();
-            Duplicate(mhBufs[0], int16_t(0), 512);
-            Duplicate(mhBufs[1], int16_t(0), 512);
+            const uint32_t vAddr = valuesAddr;
+            const uint32_t mhAddr0 = vAddr;
+            const uint32_t mhAddr1 = vAddr + 256U * 4U;
+            auto tmpA = MakeUbTensor<int32_t>(vAddr + 512U * 4U, 512);
+            auto tmpF = MakeUbTensor<float>(vAddr + 1024U * 4U, 512);
+            Duplicate(MakeUbTensor<int16_t>(mhAddr0, 512), int16_t(0), 512);
+            Duplicate(MakeUbTensor<int16_t>(mhAddr1, 512), int16_t(0), 512);
             PipeBarrier<PIPE_V>();
             Sync<HardEvent::V_MTE2>();
             Sync<HardEvent::S_MTE2>();
             const int32_t numT = (misses + 511) / 512;
-            static constexpr event_t kTgEv[2] = {EVENT_ID4, EVENT_ID5};
             const int32_t tn0 = misses < 512 ? misses : 512;
-            DataCopyPad(mhBufs[0], ws.orderedG[0],
+            DataCopyPad(MakeUbTensor<int16_t>(mhAddr0, 512), wsOrderedG[0],
                         DataCopyExtParams{1, uint32_t(tn0 * sizeof(int16_t)), 0, 0, 0},
                         DataCopyPadExtParams<int16_t>{false, 0, 0, 0});
-            SetFlag<HardEvent::MTE2_V>(kTgEv[0]);
+            SetFlag<HardEvent::MTE2_V>(EVENT_ID4);
             for (int32_t ti = 0; ti < numT; ++ti) {
                 const int32_t cur = ti & 1;
-                const int32_t nxt = cur ^ 1;
+                const event_t evCur = cur ? EVENT_ID5 : EVENT_ID4;
+                const event_t evNxt = cur ? EVENT_ID4 : EVENT_ID5;
                 const int32_t r = ti * 512;
                 const int32_t n = misses - r < 512 ? misses - r : 512;
                 const int32_t nVec = (n + 63) & ~63;
                 if (ti + 1 < numT) {
-                    if (ti >= 1) WaitFlag<HardEvent::V_MTE2>(kTgEv[nxt]);
-                    const int32_t nr = (ti + 1) * 512;
+                    if (ti >= 1) WaitFlag<HardEvent::V_MTE2>(evNxt);
+                    const int32_t nr = r + 512;
                     const int32_t nn = misses - nr < 512 ? misses - nr : 512;
-                    DataCopyPad(mhBufs[nxt], ws.orderedG[nr],
+                    DataCopyPad(MakeUbTensor<int16_t>(cur ? mhAddr0 : mhAddr1, 512), wsOrderedG[nr],
                                 DataCopyExtParams{1, uint32_t(nn * sizeof(int16_t)), 0, 0, 0},
                                 DataCopyPadExtParams<int16_t>{false, 0, 0, 0});
-                    SetFlag<HardEvent::MTE2_V>(kTgEv[nxt]);
+                    SetFlag<HardEvent::MTE2_V>(evNxt);
                 }
-                WaitFlag<HardEvent::MTE2_V>(kTgEv[cur]);
+                WaitFlag<HardEvent::MTE2_V>(evCur);
+                const uint32_t curMhAddr = cur ? mhAddr1 : mhAddr0;
                 if (n < nVec) {
                     Sync<HardEvent::V_S>();
-                    auto *mp = reinterpret_cast<__ubuf__ int16_t *>(mhBufs[cur].GetPhyAddr());
+                    auto *mp = MakeUbPtr<int16_t>(curMhAddr);
                     for (int32_t z = n; z < nVec; ++z) mp[z] = 0;
                     Sync<HardEvent::S_V>();
                 }
-                Cast(tmpF, mhBufs[cur], RoundMode::CAST_NONE, nVec);
+                Cast(tmpF, MakeUbTensor<int16_t>(curMhAddr, nVec), RoundMode::CAST_NONE, nVec);
                 PipeBarrier<PIPE_V>();
-                if (ti + 2 < numT) SetFlag<HardEvent::V_MTE2>(kTgEv[cur]);
+                if (ti + 2 < numT) SetFlag<HardEvent::V_MTE2>(evCur);
                 Cast(tmpA, tmpF, RoundMode::CAST_RINT, nVec);
                 PipeBarrier<PIPE_V>();
                 ShiftLeft(tmpA.ReinterpretCast<uint32_t>(), tmpA.ReinterpretCast<uint32_t>(), uint32_t(2), nVec);
                 PipeBarrier<PIPE_V>();
-                Gather(order[r], keys, tmpA.ReinterpretCast<uint32_t>(), 0, uint32_t(nVec));
+                Gather(MakeUbTensor<int32_t>(orderAddr + uint32_t(r) * 4U, nVec), keys,
+                       tmpA.ReinterpretCast<uint32_t>(), 0, uint32_t(nVec));
                 PipeBarrier<PIPE_V>();
             }
             Sync<HardEvent::V_S>();
-            Sync<HardEvent::S_MTE2>();
-            DataCopyPad(keys, globalTags[tagRowBase],
-                        DataCopyExtParams{1, uint32_t(hot * sizeof(int32_t)), 0, 0, 0},
-                        DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
-            Sync<HardEvent::MTE2_S>();
             auto *keysPtr = reinterpret_cast<__ubuf__ int32_t *>(keys.GetPhyAddr());
             auto *evPtr = reinterpret_cast<const __ubuf__ int16_t *>(evictSlots16.GetPhyAddr());
             auto *shPtr = reinterpret_cast<const __ubuf__ int32_t *>(order.GetPhyAddr());
-            ScatterTagsInUb4x(keysPtr, evPtr, shPtr, misses);
-            Sync<HardEvent::S_MTE3>();
-            DataCopyPad(globalTags[tagRowBase], keys,
-                        DataCopyExtParams{1, uint32_t(hot * sizeof(int32_t)), 0, 0, 0});
-            Sync<HardEvent::MTE3_S>();
+            if (hot <= hashSize) {
+                Sync<HardEvent::S_MTE2>();
+                DataCopyPad(keys, globalTags[tagRowBase],
+                            DataCopyExtParams{1, uint32_t(hot * sizeof(int32_t)), 0, 0, 0},
+                            DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+                Sync<HardEvent::MTE2_S>();
+                ScatterTagsInUb4x(keysPtr, evPtr, shPtr, misses);
+                Sync<HardEvent::S_MTE3>();
+                DataCopyPad(globalTags[tagRowBase], keys,
+                            DataCopyExtParams{1, uint32_t(hot * sizeof(int32_t)), 0, 0, 0});
+                Sync<HardEvent::MTE3_S>();
+            } else {
+                for (int32_t seg = 0; seg < hot; seg += hashSize) {
+                    const int32_t segLen = (hot - seg < hashSize) ? (hot - seg) : hashSize;
+                    const int32_t segEnd = seg + segLen;
+                    Sync<HardEvent::S_MTE2>();
+                    DataCopyPad(keys, globalTags[tagRowBase + seg],
+                                DataCopyExtParams{1, uint32_t(segLen * sizeof(int32_t)), 0, 0, 0},
+                                DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+                    Sync<HardEvent::MTE2_S>();
+                    bool dirty = false;
+                    for (int32_t i = 0; i < misses; ++i) {
+                        const int32_t sl = int32_t(evPtr[i]);
+                        if (sl >= seg && sl < segEnd) {
+                            keysPtr[sl - seg] = shPtr[i];
+                            dirty = true;
+                        }
+                    }
+                    if (dirty) {
+                        Sync<HardEvent::S_MTE3>();
+                        DataCopyPad(globalTags[tagRowBase + seg], keys,
+                                    DataCopyExtParams{1, uint32_t(segLen * sizeof(int32_t)), 0, 0, 0});
+                        Sync<HardEvent::MTE3_S>();
+                    }
+                }
+            }
         }
     }
 
@@ -3454,34 +4081,30 @@ public:
     //   Step 3 : Leader hit merge & miss extract (CoopMergeAndExtractMisses) || worker LRU partition (CoopPartitionLruWorker)
     //   Step 4 : Parallel direct globalLru write (CoopWriteLruSlice) + CoopEmitRows + swapLists + globalTags
     __aicore__ __attribute__((noinline)) void ProcessCooperative(
-        int32_t validRows, int32_t G, int32_t blockDim, int32_t p1Cols)
+        int32_t validRows, int32_t G, int32_t blockDim, int32_t p1Cols, bool hasGroupStarts)
     {
+        constexpr uint32_t kAddr = kKeysAddr;
+        const uint32_t vAddr = valuesAddr;
+        const uint32_t oAddr = orderAddr;
+        const uint32_t iAddr = ioAddr;
+        const int32_t locHot = hot;
+        const int32_t locHashSize = hashSize;
         const int32_t b = GetBlockIdx();
         const int32_t k = blockDim / G;  // >= 2 guaranteed by caller
         const int32_t myGroup = (b < G * k) ? (b / k) : -1;
         const int32_t sub = (myGroup >= 0) ? (b % k) : -1;
-        // Discover (myFirst, myEnd) from io[0..validRows) before Publish(false) reuses io[].
+        // Discover (myFirst, myEnd) in O(1) from cached groupStarts (order[256..]) before Publish(false) reuses UB.
         int32_t myFirst = 0, myEnd = 0;
         if (myGroup >= 0) {
-            if (!d.pointers[1]) {
+            if (!d.pRequests) {
                 myFirst = myGroup;
                 myEnd = myGroup + 1;
+            } else if (hasGroupStarts) {
+                auto *gsPtr = MakeUbPtr<const int32_t>(oAddr + 256U * 4U);
+                myFirst = gsPtr[myGroup];
+                myEnd = gsPtr[myGroup + 1];
             } else {
-                int32_t groups = 0, previous = -1;
-                myFirst = -1;
-                myEnd = validRows;
-                for (int32_t row = 0; row < validRows; ++row) {
-                    const int32_t req = io.GetValue(row);
-                    if (row == 0 || req != previous) {
-                        if (groups == myGroup) myFirst = row;
-                        else if (groups == myGroup + 1) {
-                            myEnd = row;
-                            break;
-                        }
-                        ++groups;
-                    }
-                    previous = req;
-                }
+                FindGroupBounds(validRows, myGroup, validRows <= 2 * kTile, myFirst, myEnd);
             }
         }
 
@@ -3493,28 +4116,23 @@ public:
             Publish(false);
         }
 
-        // Compute per-group GM workspace pointers (64-byte aligned, identical to tiling.cpp).
-        const uint64_t wsKeysBytes = (uint64_t(hashSize) * sizeof(int32_t) + 63ULL) & ~63ULL;
-        const uint64_t wsValuesBytes = (uint64_t(hashSize) * sizeof(int16_t) + 63ULL) & ~63ULL;
-        const uint64_t wsOrderedBytes = (uint64_t(hashSize) * sizeof(int16_t) + 63ULL) & ~63ULL;
-        const uint64_t wsBitmapBytes = ((((uint64_t(hot) + 255ULL) / 256ULL) * 32ULL) + 63ULL) & ~63ULL;
-        const uint64_t wsP2HitsBytes = (uint64_t(hot) * sizeof(int32_t) + 63ULL) & ~63ULL;
-        const uint64_t wsP3EvictBytes = (uint64_t(hot) * sizeof(int16_t) + 63ULL) & ~63ULL;
-        const uint64_t wsP3HitsBytes = (uint64_t(hot) * sizeof(int16_t) + 63ULL) & ~63ULL;
-        const uint64_t wsBase = myGroup >= 0 ? (d.pointers[19] + uint64_t(myGroup) * d.geometry[26]) : 0ULL;
+        // Compute compact 64-byte GM workspace addresses (replaces 512B CoopGroupWorkspace).
+        const ResolverArch22CoopWsLayout wsLayout = resolver_arch22_coop_ws_layout(
+            uint64_t(locHot), uint64_t(locHashSize), uint64_t(blockDim));
+        const uint64_t wsBase = myGroup >= 0 ? (d.pWorkspace + uint64_t(myGroup) * d.coopGroupStrideBytes) : 0ULL;
 
-        CoopGroupWorkspace ws;
-        if (myGroup >= 0) {
-            uint64_t off = wsBase;
-            ws.keysG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(off)); off += wsKeysBytes;
-            ws.valuesG.SetGlobalBuffer(reinterpret_cast<__gm__ int16_t *>(off)); off += wsValuesBytes;
-            ws.orderedG.SetGlobalBuffer(reinterpret_cast<__gm__ int16_t *>(off)); off += wsOrderedBytes;
-            ws.bitmapG.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t *>(off)); off += wsBitmapBytes;
-            ws.p2HitsG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(off)); off += wsP2HitsBytes;
-            ws.p3EvictG.SetGlobalBuffer(reinterpret_cast<__gm__ int16_t *>(off)); off += wsP3EvictBytes;
-            ws.p3HitsG.SetGlobalBuffer(reinterpret_cast<__gm__ int16_t *>(off)); off += wsP3HitsBytes;
-            ws.metaG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(off));
-        }
+        CoopWsAddrs ws;
+        ws.keys    = wsBase + wsLayout.keys_off;
+        ws.values  = wsBase + wsLayout.values_off;
+        ws.ordered = wsBase + wsLayout.ordered_off;
+        ws.bitmap  = wsBase + wsLayout.bitmap_off;
+        ws.p2Hits  = wsBase + wsLayout.p2_hits_off;
+        ws.p3Evict = wsBase + wsLayout.p3_evict_off;
+        ws.p3Hits  = wsBase + wsLayout.p3_hits_off;
+        ws.meta    = wsBase + wsLayout.meta_off;
+
+        auto *ioPtr = MakeUbPtr<int32_t>(iAddr);
+        auto *ordI32Ptr = MakeUbPtr<const int32_t>(oAddr);
 
         bool groupActive = false;
         if (myGroup >= 0) {
@@ -3522,17 +4140,17 @@ public:
             first = myFirst;
             end = myEnd;
             const bool valid = BindRow(first, validRows);
-            const bool inBounds = valid && request >= 0 && request < int32_t(d.geometry[7]) &&
-                                  state >= 0 && state < int32_t(d.geometry[11]);
+            const bool inBounds = valid && request >= 0 && request < int32_t(d.sourceRows) &&
+                                  state >= 0 && state < int32_t(d.residentRows);
             if (!inBounds) {
                 if (sub == 0) {
                     error = -1;
                     Publish(!valid ? false : true);
-                    auto mBuf = io[0];
-                    mBuf.SetValue(0, int32_t(1));  // GROUP_DONE
-                    for (int32_t j = 1; j < 8; ++j) mBuf.SetValue(j, int32_t(0));
+                    ioPtr[0] = int32_t(1);  // GROUP_DONE
+                    for (int32_t j = 1; j < 8; ++j) ioPtr[j] = int32_t(0);
                     Sync<HardEvent::S_MTE3>();
-                    DataCopyPad(ws.metaG[0], mBuf, DataCopyExtParams{1, uint32_t(8 * sizeof(int32_t)), 0, 0, 0});
+                    DataCopyPad(MakeGmTensor<int32_t>(ws.meta)[0], MakeUbTensor<int32_t>(iAddr, 8),
+                                DataCopyExtParams{1, uint32_t(8 * sizeof(int32_t)), 0, 0, 0});
                     Sync<HardEvent::MTE3_S>();
                 }
             } else {
@@ -3541,10 +4159,8 @@ public:
         }
 
         // STEP 1A: Parallel 512-tile translation across all k cores.
-        const bool canWaveCold = (blockDim * 8 <= hot) && (blockDim * 8 <= orderWords);
-        GlobalTensor<int32_t> wsWaveColdG;
-        wsWaveColdG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(
-            d.pointers[19] + wsKeysBytes + wsValuesBytes + wsOrderedBytes + wsBitmapBytes));
+        const bool canWaveCold = (blockDim * 8 <= locHot) && (blockDim * 8 <= orderWords);
+        auto wsWaveColdG = MakeGmTensor<int32_t>(d.pWorkspace + wsLayout.p2_hits_off);
         int32_t coldCntSub = 0;
         if (groupActive) {
             const int32_t totalTiles = (end - first) * (topk / 512);
@@ -3553,16 +4169,17 @@ public:
             coldCntSub = TranslateTiles512Vec(tStart, tEnd, p1Cols);
         }
         if (canWaveCold) {
-            auto mBuf = io[0];
-            mBuf.SetValue(0, groupActive ? coldCntSub : int32_t(0));
+            ioPtr[0] = groupActive ? coldCntSub : int32_t(0);
             Sync<HardEvent::S_MTE3>();
-            DataCopyPad(wsWaveColdG[b * 8], mBuf, DataCopyExtParams{1, uint32_t(sizeof(int32_t)), 0, 0, 0});
+            DataCopyPad(wsWaveColdG[b * 8], MakeUbTensor<int32_t>(iAddr, 8),
+                        DataCopyExtParams{1, uint32_t(sizeof(int32_t)), 0, 0, 0});
             Sync<HardEvent::MTE3_S>();
         } else if (groupActive) {
-            auto mBuf = io[0];
-            mBuf.SetValue(0, coldCntSub);
+            ioPtr[0] = coldCntSub;
             Sync<HardEvent::S_MTE3>();
-            DataCopyPad(ws.metaG[64 + sub * 16], mBuf, DataCopyExtParams{1, uint32_t(sizeof(int32_t)), 0, 0, 0});
+            DataCopyPad(MakeGmTensor<int32_t>(ws.meta)[kResolverArch22MetaZone1Off + sub * kResolverArch22MetaSlotWords],
+                        MakeUbTensor<int32_t>(iAddr, 8),
+                        DataCopyExtParams{1, uint32_t(sizeof(int32_t)), 0, 0, 0});
             Sync<HardEvent::MTE3_S>();
         }
 
@@ -3572,7 +4189,8 @@ public:
         int32_t myGroupCold = 0;
         if (canWaveCold) {
             Sync<HardEvent::S_MTE2>();
-            DataCopyPad(order[0], wsWaveColdG[0], DataCopyExtParams{1, uint32_t(blockDim * 8 * sizeof(int32_t)), 0, 0, 0},
+            DataCopyPad(MakeUbTensor<int32_t>(oAddr, uint32_t(blockDim * 8)), wsWaveColdG[0],
+                        DataCopyExtParams{1, uint32_t(blockDim * 8 * sizeof(int32_t)), 0, 0, 0},
                         DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
             Sync<HardEvent::MTE2_S>();
             int32_t totalWaveCold = 0;
@@ -3580,14 +4198,14 @@ public:
                 int32_t gCold = 0;
                 const int32_t bStart = g * k;
                 for (int32_t s = 0; s < k; ++s) {
-                    gCold += order.GetValue((bStart + s) * 8);
+                    gCold += ordI32Ptr[(bStart + s) * 8];
                 }
                 totalWaveCold += gCold;
                 if (g == myGroup) myGroupCold = gCold;
             }
             if (totalWaveCold == 0) {
                 if (groupActive) {
-                    auto dummyEv = order.ReinterpretCast<int16_t>();
+                    auto dummyEv = MakeUbTensor<int16_t>(oAddr, uint32_t(orderWords) * 2U);
                     CoopEmitRows(first + sub, k, first, end, 0, 0, true, dummyEv);
                 }
                 return;
@@ -3595,8 +4213,12 @@ public:
         }
 
         // STEP 1B: Leader (sub == 0) builds cold hash table; workers (sub > 0) prefetch globalTags chunk 0.
-        const int32_t totalTagChunks = hot / 512;
-        const int32_t s2MaxK = totalTagChunks > 14 ? 14 : totalTagChunks;
+        // Aim for kResolverArch22Step2ChunksPerCore chunks/core (double buffering) up to kResolverArch22MaxStep2Cores.
+        const int32_t totalTagChunks = locHot / int32_t(kResolverArch22VecChunk);
+        const int32_t s2Div = totalTagChunks / int32_t(kResolverArch22Step2ChunksPerCore);
+        const int32_t s2Target = s2Div > 1 ? s2Div : 1;
+        const int32_t s2MaxK = s2Target < int32_t(kResolverArch22MaxStep2Cores)
+            ? s2Target : int32_t(kResolverArch22MaxStep2Cores);
         const int32_t s2K = k < s2MaxK ? k : s2MaxK;
         const int32_t s2Q = s2K > 0 ? (totalTagChunks / s2K) : 0;
         const int32_t s2Rem = s2K > 0 ? (totalTagChunks % s2K) : 0;
@@ -3604,59 +4226,62 @@ public:
         const int32_t myChunkOffset = (groupActive && sub >= 0 && sub < s2K)
             ? (sub < s2Rem ? sub * (s2Q + 1) : s2Rem * (s2Q + 1) + (sub - s2Rem) * s2Q) : 0;
         bool workerPrefetchedTag0 = false;
-        GlobalTensor<int32_t> globalTags;
-        globalTags.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pointers[6]));
-        const int64_t tagRowBase = groupActive ? (int64_t(state) * hot) : 0;
+        const int64_t tagRowBase = groupActive ? (int64_t(state) * locHot) : 0;
 
         if (groupActive && sub == 0) {
+            auto wsMetaG = MakeGmTensor<int32_t>(ws.meta);
             if (canWaveCold) {
                 references = myGroupCold;
             } else {
-                DataCopyPad(order[0], ws.metaG[64], DataCopyExtParams{1, uint32_t(k * 16 * sizeof(int32_t)), 0, 0, 0},
+                DataCopyPad(MakeUbTensor<int32_t>(oAddr, uint32_t(k * kResolverArch22MetaSlotWords)),
+                            wsMetaG[kResolverArch22MetaZone1Off],
+                            DataCopyExtParams{1, uint32_t(k * kResolverArch22MetaSlotWords * sizeof(int32_t)), 0, 0, 0},
                             DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
                 Sync<HardEvent::MTE2_S>();
                 int32_t totalColdRefs = 0;
                 for (int32_t s = 0; s < k; ++s) {
-                    totalColdRefs += order.GetValue(s * 16);
+                    totalColdRefs += ordI32Ptr[s * int32_t(kResolverArch22MetaSlotWords)];
                 }
                 references = totalColdRefs;
             }
             if (references == 0) {
-                auto mBuf = io[0];
-                mBuf.SetValue(0, int32_t(2));  // FAST_ALL_RESIDENT
-                for (int32_t j = 1; j < 8; ++j) mBuf.SetValue(j, int32_t(0));
+                ioPtr[0] = int32_t(2);  // FAST_ALL_RESIDENT
+                for (int32_t j = 1; j < 8; ++j) ioPtr[j] = int32_t(0);
                 Sync<HardEvent::S_MTE3>();
-                DataCopyPad(ws.metaG[0], mBuf, DataCopyExtParams{1, uint32_t(8 * sizeof(int32_t)), 0, 0, 0});
+                DataCopyPad(wsMetaG[0], MakeUbTensor<int32_t>(iAddr, 8),
+                            DataCopyExtParams{1, uint32_t(8 * sizeof(int32_t)), 0, 0, 0});
                 Sync<HardEvent::MTE3_S>();
             } else {
                 BuildColdHashTableVec();
-                if (!error && uniqueCold > hot) {
+                // The merge scratch is sized for maxUnionRows, which may be smaller than hot.
+                if (!error && uniqueCold > int32_t(d.maxUnionRows)) {
                     error = uniqueCold;
                 }
-                auto mBuf = io[0];
-                mBuf.SetValue(0, error ? int32_t(-1) : int32_t(0));
-                mBuf.SetValue(1, references);
-                mBuf.SetValue(2, uniqueCold);
-                mBuf.SetValue(3, int32_t(0));
-                mBuf.SetValue(4, int32_t(0));
-                mBuf.SetValue(5, int32_t(1));
-                mBuf.SetValue(6, error);
-                mBuf.SetValue(7, int32_t(0));
+                ioPtr[0] = error ? int32_t(-1) : int32_t(0);
+                ioPtr[1] = references;
+                ioPtr[2] = uniqueCold;
+                ioPtr[3] = int32_t(0);
+                ioPtr[4] = int32_t(0);
+                ioPtr[5] = int32_t(1);
+                ioPtr[6] = error;
+                ioPtr[7] = int32_t(0);
                 Sync<HardEvent::S_MTE3>();
                 if (!error) {
-                    DataCopyPad(ws.keysG[0], keys,
-                                DataCopyExtParams{1, uint32_t(hashSize * sizeof(int32_t)), 0, 0, 0});
+                    DataCopyPad(MakeGmTensor<int32_t>(ws.keys)[0], MakeUbTensor<int32_t>(kAddr, uint32_t(locHashSize)),
+                                DataCopyExtParams{1, uint32_t(locHashSize * sizeof(int32_t)), 0, 0, 0});
                     if (uniqueCold > 0) {
-                        DataCopyPad(ws.orderedG[0], values,
+                        DataCopyPad(MakeGmTensor<int16_t>(ws.ordered)[0], MakeUbTensor<int16_t>(vAddr, uint32_t(valuesBytes >> 1)),
                                     DataCopyExtParams{1, uint32_t(uniqueCold * sizeof(int16_t)), 0, 0, 0});
                     }
                 }
-                DataCopyPad(ws.metaG[0], mBuf, DataCopyExtParams{1, uint32_t(8 * sizeof(int32_t)), 0, 0, 0});
+                DataCopyPad(wsMetaG[0], MakeUbTensor<int32_t>(iAddr, 8),
+                            DataCopyExtParams{1, uint32_t(8 * sizeof(int32_t)), 0, 0, 0});
                 Sync<HardEvent::MTE3_S>();
             }
         } else if (groupActive && sub > 0 && numMyChunks > 0) {
             Sync<HardEvent::S_MTE2>();
-            DataCopyPad(order[0], globalTags[tagRowBase + int64_t(myChunkOffset) * 512],
+            DataCopyPad(MakeUbTensor<int32_t>(oAddr, 512),
+                        MakeGmTensor<int32_t>(d.pTags)[tagRowBase + int64_t(myChunkOffset) * 512],
                         DataCopyExtParams{1, uint32_t(512 * sizeof(int32_t)), 0, 0, 0},
                         DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
             Sync<HardEvent::MTE2_S>();
@@ -3669,24 +4294,30 @@ public:
         // STEP 2: Parallel contiguous-chunk hot-tag scan.
         int32_t groupState = 1;
         if (groupActive) {
-            DataCopyPad(io, ws.metaG[0], DataCopyExtParams{1, uint32_t(8 * sizeof(int32_t)), 0, 0, 0},
+            DataCopyPad(MakeUbTensor<int32_t>(iAddr, 8), MakeGmTensor<int32_t>(ws.meta)[0],
+                        DataCopyExtParams{1, uint32_t(8 * sizeof(int32_t)), 0, 0, 0},
                         DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
             Sync<HardEvent::MTE2_S>();
-            groupState = io.GetValue(0);
-            references = io.GetValue(1);
-            uniqueCold = io.GetValue(2);
-            error = io.GetValue(6);
+            groupState = ioPtr[0];
+            references = ioPtr[1];
+            uniqueCold = ioPtr[2];
+            error = ioPtr[6];
         }
         if (groupActive && groupState == 0) {
-            CoopScanTagsVec(ws, globalTags, tagRowBase, sub, s2K, myChunkOffset, numMyChunks, workerPrefetchedTag0);
+            CoopScanTagsVec(ws, tagRowBase, sub, s2K, myChunkOffset, numMyChunks, workerPrefetchedTag0);
         }
 
         // ==================== BARRIER 3 ====================
         SyncAll<true>();
 
         // STEP 3: Leader merges tag hits & extracts misses; workers (1..p3W) partition LRU in parallel.
-        const int32_t totalLruChunks = hot / 512;
-        const int32_t p3W = (k >= 2) ? ((k - 1 < 7) ? (k - 1) : 7) : 0;
+        // Aim for kResolverArch22Step3ChunksPerWorker chunks/worker up to kResolverArch22MaxStep3Workers.
+        const int32_t totalLruChunks = locHot / int32_t(kResolverArch22VecChunk);
+        const int32_t p3Div = totalLruChunks / int32_t(kResolverArch22Step3ChunksPerWorker);
+        const int32_t p3Target = p3Div > 1 ? p3Div : 1;
+        const int32_t p3Cap = p3Target < int32_t(kResolverArch22MaxStep3Workers)
+            ? p3Target : int32_t(kResolverArch22MaxStep3Workers);
+        const int32_t p3W = (k >= 2) ? ((k - 1 < p3Cap) ? (k - 1) : p3Cap) : 0;
         bool lruInUb = false;
         int32_t lruSubHits = 0, lruSubEvict = 0;
         if (groupActive && groupState == 0) {
@@ -3710,33 +4341,38 @@ public:
             return;
         }
         if (groupState == 2) {
-            auto dummyEv = order.ReinterpretCast<int16_t>();
+            auto dummyEv = MakeUbTensor<int16_t>(oAddr, uint32_t(orderWords) * 2U);
             CoopEmitRows(first + sub, k, first, end, 0, 0, true, dummyEv);
             return;
         }
 
-        DataCopyPad(io[0], ws.metaG[0], DataCopyExtParams{1, uint32_t(8 * sizeof(int32_t)), 0, 0, 0},
+        constexpr int32_t kMetaSlotW = int32_t(kResolverArch22MetaSlotWords);
+        auto wsMetaG = MakeGmTensor<int32_t>(ws.meta);
+        DataCopyPad(MakeUbTensor<int32_t>(iAddr, 8), wsMetaG[0],
+                    DataCopyExtParams{1, uint32_t(8 * sizeof(int32_t)), 0, 0, 0},
                     DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
-        DataCopyPad(io[16], ws.metaG[320], DataCopyExtParams{1, uint32_t(p3W * 16 * sizeof(int32_t)), 0, 0, 0},
+        DataCopyPad(MakeUbTensor<int32_t>(iAddr + uint32_t(kMetaSlotW) * 4U, uint32_t(p3W * kMetaSlotW)),
+                    wsMetaG[kResolverArch22MetaZone2Off],
+                    DataCopyExtParams{1, uint32_t(p3W * kMetaSlotW * sizeof(int32_t)), 0, 0, 0},
                     DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
         Sync<HardEvent::MTE2_S>();
-        const int32_t totalHits = io.GetValue(4);
-        misses = io.GetValue(5);
+        const int32_t totalHits = ioPtr[4];
+        misses = ioPtr[5];
         int32_t sumHits = 0, sumEvict = 0, sumErr = 0;
-        int32_t p3EvCnt[8], p3HtCnt[8];
+        int32_t p3EvCnt[kResolverArch22MaxStep3Workers], p3HtCnt[kResolverArch22MaxStep3Workers];
         for (int32_t w = 0; w < p3W; ++w) {
-            const int32_t hW = io.GetValue(16 + w * 16 + 0);
-            const int32_t eW = io.GetValue(16 + w * 16 + 1);
-            const int32_t rW = io.GetValue(16 + w * 16 + 2);
+            const int32_t hW = ioPtr[kMetaSlotW + w * kMetaSlotW + 0];
+            const int32_t eW = ioPtr[kMetaSlotW + w * kMetaSlotW + 1];
+            const int32_t rW = ioPtr[kMetaSlotW + w * kMetaSlotW + 2];
             p3HtCnt[w] = hW;
             p3EvCnt[w] = eW;
             sumHits += hW;
             sumEvict += eW;
             sumErr += rW;
         }
-        const bool lruCorrupt = (sumErr != 0 || sumHits != totalHits || sumEvict != hot - totalHits);
-        const bool unionOverflow = (int64_t(totalHits) + int64_t(misses) > int64_t(d.geometry[21]) ||
-                                    totalHits + misses > hot);
+        const bool lruCorrupt = (sumErr != 0 || sumHits != totalHits || sumEvict != locHot - totalHits);
+        const bool unionOverflow = (int64_t(totalHits) + int64_t(misses) > int64_t(d.maxUnionRows) ||
+                                    totalHits + misses > locHot);
         if (lruCorrupt || unionOverflow) {
             if (sub == 0) {
                 error = lruCorrupt ? -1 : (totalHits + misses);
@@ -3745,7 +4381,7 @@ public:
             return;
         }
 
-        const int32_t remaining = hot - totalHits - misses;
+        const int32_t remaining = locHot - totalHits - misses;
         const int32_t groupRows = end - first;
         if (sub >= 1 && sub <= p3W) {
             CoopWriteLruSlice(ws, sub - 1, p3W, totalLruChunks, remaining,
@@ -3754,7 +4390,7 @@ public:
 
         const bool hasSwap = (misses > 0);
         const bool doesSwapLists = (sub == 0 && hasSwap);
-        const int32_t tagCore = (k >= 2 && misses >= 1536) ? 1 : 0;
+        const int32_t tagCore = (k >= 2 && misses >= int32_t(3 * kResolverArch22VecChunk)) ? 1 : 0;
         const bool doesUpdateTags = (sub == tagCore && hasSwap);
 
         bool doesEmit = false;
@@ -3789,20 +4425,20 @@ public:
         if (doesEmit) {
             if (sub > 0) {
                 Sync<HardEvent::S_MTE2>();
-                DataCopyPad(values, ws.valuesG[0],
-                            DataCopyExtParams{1, uint32_t(hashSize * sizeof(int16_t)), 0, 0, 0},
+                DataCopyPad(MakeUbTensor<int16_t>(vAddr, uint32_t(locHashSize)), MakeGmTensor<int16_t>(ws.values)[0],
+                            DataCopyExtParams{1, uint32_t(locHashSize * sizeof(int16_t)), 0, 0, 0},
                             DataCopyPadExtParams<int16_t>{false, 0, 0, 0});
                 Sync<HardEvent::MTE2_S>();
             }
-            auto evictSlots16 = order.ReinterpretCast<int16_t>();
-            CoopLoadEvictSlices(evictSlots16, ws.p3EvictG, p3EvCnt, p3W, totalLruChunks);
+            auto evictSlots16 = MakeUbTensor<int16_t>(oAddr, uint32_t(orderWords) * 2U);
+            CoopLoadEvictSlices(evictSlots16, ws.p3Evict, p3EvCnt, p3W, totalLruChunks);
             CoopEmitRows(myEmitStart, myEmitStep, first, end, references, misses, false, evictSlots16);
         }
         if (doesSwapLists) {
             CoopEmitSwapListsVec(ws, doesEmit, p3EvCnt, p3W, totalLruChunks);
         }
         if (doesUpdateTags) {
-            CoopUpdateGlobalTags(ws, globalTags, tagRowBase, sub, doesEmit, doesSwapLists,
+            CoopUpdateGlobalTags(ws, tagRowBase, sub, doesEmit, doesSwapLists,
                                  p3EvCnt, p3W, totalLruChunks);
         }
     }
@@ -3813,18 +4449,15 @@ public:
     // VecHash2ProbeTags, PartitionLru512Vec, and CoopEmitRows(first, 1, ...) with multi-core!
     __aicore__ __attribute__((noinline)) void ProcessSingleGroupVec(int32_t p1Cols)
     {
+        auto keys = KeysT();
+        auto values = ValuesT();
+        auto order = OrderT();
+        auto extra = ExtraT();
         const int32_t groupRows = end - first;
         const int32_t hSize = hashSize;
         const int64_t tagRowBase = int64_t(state) * hot;
         const int64_t lruRowBase = int64_t(state) * hot;
         const int64_t swapBase = int64_t(first) * topk;
-
-        GlobalTensor<int32_t> globalTags, swapHostG, swapDevG;
-        globalTags.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pointers[6]));
-        swapHostG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pointers[12]));
-        swapDevG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pointers[13]));
-        GlobalTensor<int16_t> globalLru;
-        globalLru.SetGlobalBuffer(reinterpret_cast<__gm__ int16_t *>(d.pointers[7]));
 
         // PHASE 1A: Shared 512-wide double-buffered page-table translation
         references = TranslateTiles512Vec(0, groupRows * (topk / 512), p1Cols);
@@ -3838,7 +4471,8 @@ public:
         // PHASE 1B: Shared 1024/512-wide double-buffered cold-token union -> keys[] + ordered in values[]
         BuildColdHashTableVec();
         Sync<HardEvent::MTE3_MTE2>();
-        if (error || uniqueCold > hot) {
+        // Check the union before copying it to the bounded orderedSave16 buffer.
+        if (error || uniqueCold > int32_t(d.maxUnionRows)) {
             if (!error) error = uniqueCold;
             Publish(true);
             return;
@@ -3849,39 +4483,52 @@ public:
                       reinterpret_cast<const __ubuf__ int16_t *>(values.GetPhyAddr()), uniqueCold);
 
         // =====================================================================
-        // PHASE 2: 512-wide double-buffered VecHash2ProbeTags in order[0..7776)
-        //          + hitBitmap at order[7808] + miss rank + swapHostG writeback
+        // PHASE 2: 512-wide double-buffered VecHash2ProbeTags in order[0..kHitBmOff)
+        //          + hitBitmap at order[kHitBmOff] + miss rank + swapHostG writeback
         // =====================================================================
-        constexpr int32_t kHitBmOff = 7808;  // 7808 + 512 = 8320 <= 9216 <= orderWords
+        constexpr int32_t p2Chunk = int32_t(kResolverArch22VecChunk);
+        constexpr int32_t p2MaskWords = (p2Chunk / 16) / 2;
+        constexpr int32_t kP2MaskOff = 15 * p2Chunk;
+        constexpr int32_t kP2MaskCount = 6;
+        constexpr int32_t kHitBmOff = int32_t(kResolverArch22HitBitmapOffset);
+        static_assert(kP2MaskOff + kP2MaskCount * p2MaskWords <= kHitBmOff,
+                      "Phase 2 masks overlap the hit bitmap");
+        constexpr int32_t kMaxHitBmWords = ((int32_t(kResolverArch22CoopMaxHotSlots) + 255) / 256) * 8;
+        static_assert(kHitBmOff + kMaxHitBmWords <= int32_t(kResolverArch22CoopMinOrderWords),
+                      "ProcessSingleGroupVec hitBitmap exceeds kResolverArch22CoopMinOrderWords");
         const int32_t hitBitmapWords = (hot + 255) / 256 * 8;
         auto hitBitmap = order[kHitBmOff].ReinterpretCast<uint32_t>();
         int32_t totalHits = 0;
         {
+            auto globalTags = MakeGmTensor<int32_t>(d.pTags);
+            const uint32_t oAddr = orderAddr;
+            constexpr uint32_t p2ChunkB = uint32_t(p2Chunk) * 4U;
+            constexpr uint32_t p2MaskB = uint32_t(p2MaskWords) * 4U;
             Duplicate(values, int16_t(-1), hSize);
-            for (int32_t w = 0; w < hitBitmapWords; ++w) hitBitmap.SetValue(w, uint32_t(0));
-            constexpr int32_t p2Chunk = 512;
-            constexpr int32_t p2MaskWords = (p2Chunk / 16) / 2;
-            LocalTensor<int32_t> tagBufs[2] = {order[0 * p2Chunk], order[1 * p2Chunk]};
-            auto tSafe = order[2 * p2Chunk];
-            auto tA = order[3 * p2Chunk];
-            auto tB = order[4 * p2Chunk];
-            auto tH0 = order[5 * p2Chunk];
-            auto tK0 = order[6 * p2Chunk];
-            auto tH1 = order[7 * p2Chunk];
-            auto tTmp1 = order[8 * p2Chunk];
-            auto tTmp2 = order[9 * p2Chunk];
-            auto floats = order[10 * p2Chunk].ReinterpretCast<float>();
-            auto idxTile = order[11 * p2Chunk];
-            auto fSafe = order[12 * p2Chunk].ReinterpretCast<float>();
-            auto tZeros = order[13 * p2Chunk];
-            auto collOutBuf = order[14 * p2Chunk];
-            const int32_t mOff = 15 * p2Chunk;
-            auto vPosMask = order[mOff + 0 * p2MaskWords].ReinterpretCast<uint8_t>();
-            auto vExact0 = order[mOff + 1 * p2MaskWords].ReinterpretCast<uint8_t>();
-            auto vColl0 = order[mOff + 2 * p2MaskWords].ReinterpretCast<uint8_t>();
-            auto vExact1 = order[mOff + 3 * p2MaskWords].ReinterpretCast<uint8_t>();
-            auto vColl1 = order[mOff + 4 * p2MaskWords].ReinterpretCast<uint8_t>();
-            auto vTmpMask = order[mOff + 5 * p2MaskWords].ReinterpretCast<uint8_t>();
+            auto *bmPtr = MakeUbPtr<uint32_t>(oAddr + uint32_t(kHitBmOff) * 4U);
+            for (int32_t w = 0; w < hitBitmapWords; ++w) bmPtr[w] = uint32_t(0);
+            const uint32_t tagAddr0 = oAddr + 0U * p2ChunkB;
+            const uint32_t tagAddr1 = oAddr + 1U * p2ChunkB;
+            auto tSafe      = MakeUbTensor<int32_t>(oAddr + 2U * p2ChunkB, p2Chunk);
+            auto tA         = MakeUbTensor<int32_t>(oAddr + 3U * p2ChunkB, p2Chunk);
+            auto tB         = MakeUbTensor<int32_t>(oAddr + 4U * p2ChunkB, p2Chunk);
+            auto tH0        = MakeUbTensor<int32_t>(oAddr + 5U * p2ChunkB, p2Chunk);
+            auto tK0        = MakeUbTensor<int32_t>(oAddr + 6U * p2ChunkB, p2Chunk);
+            auto tH1        = MakeUbTensor<int32_t>(oAddr + 7U * p2ChunkB, p2Chunk);
+            auto tTmp1      = MakeUbTensor<int32_t>(oAddr + 8U * p2ChunkB, p2Chunk);
+            auto tTmp2      = MakeUbTensor<int32_t>(oAddr + 9U * p2ChunkB, p2Chunk);
+            auto floats     = MakeUbTensor<float>(oAddr + 10U * p2ChunkB, p2Chunk);
+            auto idxTile    = MakeUbTensor<int32_t>(oAddr + 11U * p2ChunkB, p2Chunk);
+            auto fSafe      = MakeUbTensor<float>(oAddr + 12U * p2ChunkB, p2Chunk);
+            auto tZeros     = MakeUbTensor<int32_t>(oAddr + 13U * p2ChunkB, p2Chunk);
+            auto collOutBuf = MakeUbTensor<int32_t>(oAddr + 14U * p2ChunkB, p2Chunk);
+            const uint32_t mOffB = oAddr + uint32_t(kP2MaskOff) * 4U;
+            auto vPosMask = MakeUbTensor<uint8_t>(mOffB + 0U * p2MaskB, p2MaskB);
+            auto vExact0  = MakeUbTensor<uint8_t>(mOffB + 1U * p2MaskB, p2MaskB);
+            auto vColl0   = MakeUbTensor<uint8_t>(mOffB + 2U * p2MaskB, p2MaskB);
+            auto vExact1  = MakeUbTensor<uint8_t>(mOffB + 3U * p2MaskB, p2MaskB);
+            auto vColl1   = MakeUbTensor<uint8_t>(mOffB + 4U * p2MaskB, p2MaskB);
+            auto vTmpMask = MakeUbTensor<uint8_t>(mOffB + 5U * p2MaskB, p2MaskB);
 
             CreateVecIndex(idxTile, int32_t(0), uint32_t(p2Chunk));
             Duplicate(tZeros, int32_t(0), p2Chunk);
@@ -3893,40 +4540,40 @@ public:
             gParams.src1RepeatStride = 8;
 
             const int32_t tagChunks = hot / p2Chunk;
-            auto *keysPtr = reinterpret_cast<const __ubuf__ int32_t *>(keys.GetPhyAddr());
-            auto *valuesPtr = reinterpret_cast<__ubuf__ int16_t *>(values.GetPhyAddr());
-            auto *bmPtr = reinterpret_cast<__ubuf__ uint32_t *>(hitBitmap.GetPhyAddr());
-            static constexpr event_t kPingEv[2] = {EVENT_ID4, EVENT_ID5};
+            auto *keysPtr = MakeUbPtr<const int32_t>(kKeysAddr);
+            auto *valuesPtr = MakeUbPtr<int16_t>(valuesAddr);
 
             Sync<HardEvent::S_MTE2>();
             Sync<HardEvent::V_MTE2>();
             // Scan chunks in REVERSE slot order (tagChunks-1 down to 0) and hits in reverse order
             // within each chunk: smaller slots always overwrite larger slots -> 100% branchless
             // valuesPtr[h] writes (zero read-compare-branch!) AND direct 16-word vExact0 bitmap copy!
-            DataCopyPad(tagBufs[0], globalTags[tagRowBase + int64_t(tagChunks - 1) * p2Chunk],
-                        DataCopyExtParams{1, uint32_t(p2Chunk * sizeof(int32_t)), 0, 0, 0},
+            DataCopyPad(MakeUbTensor<int32_t>(tagAddr0, p2Chunk), globalTags[tagRowBase + int64_t(tagChunks - 1) * p2Chunk],
+                        DataCopyExtParams{1, p2ChunkB, 0, 0, 0},
                         DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
-            SetFlag<HardEvent::MTE2_V>(kPingEv[0]);
+            SetFlag<HardEvent::MTE2_V>(EVENT_ID4);
             const int32_t mask = int32_t(hashMask);
             const bool pow2 = isPow2Hash;
             for (int32_t ci = 0; ci < tagChunks; ++ci) {
                 const int32_t cur = ci & 1;
-                const int32_t nxt = cur ^ 1;
+                const event_t evCur = cur ? EVENT_ID5 : EVENT_ID4;
+                const event_t evNxt = cur ? EVENT_ID4 : EVENT_ID5;
                 const int32_t c = tagChunks - 1 - ci;
                 const int32_t base = c * p2Chunk;
                 if (ci + 1 < tagChunks) {
-                    if (ci >= 1) WaitFlag<HardEvent::V_MTE2>(kPingEv[nxt]);
-                    DataCopyPad(tagBufs[nxt], globalTags[tagRowBase + int64_t(c - 1) * p2Chunk],
-                                DataCopyExtParams{1, uint32_t(p2Chunk * sizeof(int32_t)), 0, 0, 0},
+                    if (ci >= 1) WaitFlag<HardEvent::V_MTE2>(evNxt);
+                    DataCopyPad(MakeUbTensor<int32_t>(cur ? tagAddr0 : tagAddr1, p2Chunk),
+                                globalTags[tagRowBase + int64_t(c - 1) * p2Chunk],
+                                DataCopyExtParams{1, p2ChunkB, 0, 0, 0},
                                 DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
-                    SetFlag<HardEvent::MTE2_V>(kPingEv[nxt]);
+                    SetFlag<HardEvent::MTE2_V>(evNxt);
                 }
-                WaitFlag<HardEvent::MTE2_V>(kPingEv[cur]);
-                auto curTags = tagBufs[cur];
+                WaitFlag<HardEvent::MTE2_V>(evCur);
+                const LocalTensor<int32_t> curTags = MakeUbTensor<int32_t>(cur ? tagAddr1 : tagAddr0, p2Chunk);
                 Cast(floats, curTags, RoundMode::CAST_NONE, p2Chunk);
                 Max(tSafe, curTags, tZeros, p2Chunk);
                 PipeBarrier<PIPE_V>();
-                if (ci + 2 < tagChunks) SetFlag<HardEvent::V_MTE2>(kPingEv[cur]);
+                if (ci + 2 < tagChunks) SetFlag<HardEvent::V_MTE2>(evCur);
                 CompareScalar(vPosMask, floats, 0.0f, CMPMODE::GE, p2Chunk);
                 PipeBarrier<PIPE_V>();
 
@@ -3959,49 +4606,53 @@ public:
                         bmChunk[10] = vExPtr[10]; bmChunk[11] = vExPtr[11];
                         bmChunk[12] = vExPtr[12]; bmChunk[13] = vExPtr[13];
                         bmChunk[14] = vExPtr[14]; bmChunk[15] = vExPtr[15];
-                        auto *hPtr = reinterpret_cast<const __ubuf__ int32_t *>(tTmp1.GetPhyAddr());
+                        auto *hPtr = reinterpret_cast<const __ubuf__ uint32_t *>(tTmp1.GetPhyAddr());
                         auto *pPtr = reinterpret_cast<const __ubuf__ int32_t *>(tTmp2.GetPhyAddr());
-                        const int32_t eN = int32_t(exactCnt);
-                        totalHits += eN;
-                        int32_t i = eN - 1;
+                        const int64_t eN = int64_t(exactCnt);
+                        totalHits += int32_t(eN);
+                        int64_t i = eN - 1;
                         for (; i >= 3; i -= 4) {
-                            valuesPtr[hPtr[i]]     = int16_t(base + pPtr[i]);
-                            valuesPtr[hPtr[i - 1]] = int16_t(base + pPtr[i - 1]);
-                            valuesPtr[hPtr[i - 2]] = int16_t(base + pPtr[i - 2]);
-                            valuesPtr[hPtr[i - 3]] = int16_t(base + pPtr[i - 3]);
+                            valuesPtr[uint64_t(hPtr[i])]     = int16_t(base + pPtr[i]);
+                            valuesPtr[uint64_t(hPtr[i - 1])] = int16_t(base + pPtr[i - 1]);
+                            valuesPtr[uint64_t(hPtr[i - 2])] = int16_t(base + pPtr[i - 2]);
+                            valuesPtr[uint64_t(hPtr[i - 3])] = int16_t(base + pPtr[i - 3]);
                         }
                         for (; i >= 0; --i) {
-                            valuesPtr[hPtr[i]] = int16_t(base + pPtr[i]);
+                            valuesPtr[uint64_t(hPtr[i])] = int16_t(base + pPtr[i]);
                         }
                     }
                     if (coll1Cnt > 0) {
-                        auto *cHostPtr = reinterpret_cast<const __ubuf__ int32_t *>(collOutBuf.GetPhyAddr());
+                        auto *cHostPtr = reinterpret_cast<const __ubuf__ uint32_t *>(collOutBuf.GetPhyAddr());
                         auto *cPosPtr = reinterpret_cast<const __ubuf__ int32_t *>(tA.GetPhyAddr());
-                        auto *cH1Ptr = reinterpret_cast<const __ubuf__ int32_t *>(tB.GetPhyAddr());
-                        const int32_t cN = int32_t(coll1Cnt);
+                        auto *cH1Ptr = reinterpret_cast<const __ubuf__ uint32_t *>(tB.GetPhyAddr());
+                        const int64_t cN = int64_t(coll1Cnt);
                         if (pow2) {
-                            for (int32_t i = cN - 1; i >= 0; --i) {
-                                const int32_t host = cHostPtr[i];
-                                int32_t h = (cH1Ptr[i] + 1) & mask;
-                                int32_t found = -1;
-                                for (int32_t probe = 0; probe < hSize; ++probe) {
-                                    const int32_t key = keysPtr[h];
-                                    if (key == host) { found = h; break; }
-                                    if (key == -1) break;
-                                    h = (h + 1) & mask;
-                                }
+                            auto *kU32 = MakeUbPtr<const uint32_t>(kKeysAddr);
+                            const uint64_t mask64 = uint64_t(hashMask);
+                            constexpr uint32_t kEmpty = 0xFFFFFFFFU;
+                            for (int64_t i = cN - 1; i >= 0; --i) {
+                                const uint32_t host = cHostPtr[i];
+                                uint64_t h = (uint64_t(cH1Ptr[i]) + 1ULL) & mask64;
+                                int64_t found = -1;
+                                uint64_t rem = mask64 + 1ULL;
+                                do {
+                                    const uint32_t key = kU32[h];
+                                    if (key == host) { found = int64_t(h); break; }
+                                    if (key == kEmpty) break;
+                                    h = (h + 1ULL) & mask64;
+                                } while (--rem);
                                 if (found >= 0) {
                                     const int32_t local = cPosPtr[i];
                                     bmChunk[local >> 5] |= (uint32_t(1) << (local & 31));
                                     ++totalHits;
-                                    valuesPtr[found] = int16_t(base + local);
+                                    valuesPtr[uint64_t(found)] = int16_t(base + local);
                                 }
                             }
                         } else {
-                            for (int32_t i = cN - 1; i >= 0; --i) {
-                                int32_t hStart = cH1Ptr[i] + 1;
+                            for (int64_t i = cN - 1; i >= 0; --i) {
+                                int32_t hStart = int32_t(cH1Ptr[i]) + 1;
                                 if (hStart == hSize) hStart = 0;
-                                const int32_t found = LookupFindAt(cHostPtr[i], hStart, keysPtr, hSize);
+                                const int32_t found = LookupFindAt(int32_t(cHostPtr[i]), hStart, keysPtr, hSize);
                                 if (found >= 0) {
                                     const int32_t local = cPosPtr[i];
                                     bmChunk[local >> 5] |= (uint32_t(1) << (local & 31));
@@ -4018,8 +4669,9 @@ public:
         }
 
         // Vectorized 512-wide PIPE_V miss extraction + PIPE_V Gather(keys) + double-buffered swapHostG!
-        // order[0..7808) is 100% free (hitBitmap sits at order[7808]).
+        // order[0..kHitBmOff) is 100% free (hitBitmap sits at order[kHitBmOff]).
         {
+            auto swapHostG = MakeGmTensor<int32_t>(d.pSwapHost);
             auto *ordPtr = reinterpret_cast<const __ubuf__ int16_t *>(orderedSave16.GetPhyAddr());
             auto *keysPtr = reinterpret_cast<const __ubuf__ int32_t *>(keys.GetPhyAddr());
             auto *valuesPtr = reinterpret_cast<__ubuf__ int16_t *>(values.GetPhyAddr());
@@ -4031,34 +4683,35 @@ public:
                     const int32_t padEnd = (uniqueCold + 63) & ~63;
                     for (int32_t z = uniqueCold; z < padEnd; ++z) op[z] = 0;
                 }
-                auto h32 = order[0];
-                auto hOff = order[512];
-                auto vF = order[1024].ReinterpretCast<float>();
-                LocalTensor<int32_t> swBufs[2] = {order[1536], order[2048]};
-                static constexpr event_t kSwEv[2] = {EVENT_ID2, EVENT_ID3};
-                bool swBusy[2] = {false, false};
+                const uint32_t oAddr = orderAddr;
+                auto h32  = MakeUbTensor<int32_t>(oAddr, 512);
+                auto hOff = MakeUbTensor<int32_t>(oAddr + 512U * 4U, 512);
+                auto vF   = MakeUbTensor<float>(oAddr + 1024U * 4U, 512);
+                const uint32_t swAddr0 = oAddr + 1536U * 4U;
+                const uint32_t swAddr1 = oAddr + 2048U * 4U;
+                int32_t bi = 0;
                 Sync<HardEvent::S_V>();
-                for (int32_t off = 0, bi = 0; off < uniqueCold; off += 512, ++bi) {
+                for (int32_t off = 0; off < uniqueCold; off += 512, ++bi) {
                     const int32_t n = uniqueCold - off < 512 ? uniqueCold - off : 512;
                     const int32_t nVec = (n + 63) & ~63;
                     const int32_t cur = bi & 1;
-                    if (swBusy[cur]) {
-                        WaitFlag<HardEvent::MTE3_V>(kSwEv[cur]);
-                        swBusy[cur] = false;
+                    const event_t swEvCur = cur ? EVENT_ID3 : EVENT_ID2;
+                    if (bi >= 2) {
+                        WaitFlag<HardEvent::MTE3_V>(swEvCur);
                     }
-                    Cast(vF, orderedSave16[off], RoundMode::CAST_NONE, nVec);
+                    const LocalTensor<int32_t> curSw = MakeUbTensor<int32_t>(cur ? swAddr1 : swAddr0, 512);
+                    Cast(vF, MakeUbTensor<int16_t>(extraAddr + uint32_t(off) * 2U, nVec), RoundMode::CAST_NONE, nVec);
                     PipeBarrier<PIPE_V>();
                     Cast(h32, vF, RoundMode::CAST_RINT, nVec);
                     PipeBarrier<PIPE_V>();
                     ShiftLeft(hOff.ReinterpretCast<uint32_t>(), h32.ReinterpretCast<uint32_t>(), uint32_t(2), nVec);
                     PipeBarrier<PIPE_V>();
-                    Gather(swBufs[cur], keys, hOff.ReinterpretCast<uint32_t>(), 0, uint32_t(nVec));
+                    Gather(curSw, keys, hOff.ReinterpretCast<uint32_t>(), 0, uint32_t(nVec));
                     PipeBarrier<PIPE_V>();
                     Sync<HardEvent::V_MTE3>();
-                    DataCopyPad(swapHostG[swapBase + off], swBufs[cur],
+                    DataCopyPad(swapHostG[swapBase + off], curSw,
                                 DataCopyExtParams{1, uint32_t(n * sizeof(int32_t)), 0, 0, 0});
-                    SetFlag<HardEvent::MTE3_V>(kSwEv[cur]);
-                    swBusy[cur] = true;
+                    SetFlag<HardEvent::MTE3_V>(swEvCur);
                 }
                 int32_t i = 0;
                 for (; i + 3 < uniqueCold; i += 4) {
@@ -4068,35 +4721,36 @@ public:
                     valuesPtr[int32_t(ordPtr[i + 3])] = int16_t(-(i + 5));
                 }
                 for (; i < uniqueCold; ++i) valuesPtr[int32_t(ordPtr[i])] = int16_t(-(i + 2));
-                if (swBusy[0]) WaitFlag<HardEvent::MTE3_V>(kSwEv[0]);
-                if (swBusy[1]) WaitFlag<HardEvent::MTE3_V>(kSwEv[1]);
+                if (bi >= 1) WaitFlag<HardEvent::MTE3_V>(EVENT_ID2);
+                if (bi >= 2) WaitFlag<HardEvent::MTE3_V>(EVENT_ID3);
                 Sync<HardEvent::V_S>();
                 mFound = uniqueCold;
             } else {
-                auto h32 = order[0];
-                auto hOff = order[512];
-                auto vGathered = order[1024].ReinterpretCast<int16_t>();
-                auto vF = order[1536].ReinterpretCast<float>();
-                auto hFiltered = order[2048].ReinterpretCast<uint16_t>();
-                auto hMiss32 = order[2560];
-                auto vNegMask = order[3072].ReinterpretCast<uint8_t>();
-                LocalTensor<int32_t> swBufs[2] = {order[3584], order[4096]};
+                const uint32_t oAddr = orderAddr;
+                auto h32       = MakeUbTensor<int32_t>(oAddr, 512);
+                auto hOff      = MakeUbTensor<int32_t>(oAddr + 512U * 4U, 512);
+                auto vGathered = MakeUbTensor<int16_t>(oAddr + 1024U * 4U, 512);
+                auto vF        = MakeUbTensor<float>(oAddr + 1536U * 4U, 512);
+                auto hFiltered = MakeUbTensor<uint16_t>(oAddr + 2048U * 4U, 512);
+                auto hMiss32   = MakeUbTensor<int32_t>(oAddr + 2560U * 4U, 512);
+                auto vNegMask  = MakeUbTensor<uint8_t>(oAddr + 3072U * 4U, 64);
+                const uint32_t swAddr0 = oAddr + 3584U * 4U;
+                const uint32_t swAddr1 = oAddr + 4096U * 4U;
                 GatherMaskParams gm16, gm32;
                 gm16.repeatTimes = 1; gm16.src0BlockStride = 1; gm16.src0RepeatStride = 8; gm16.src1RepeatStride = 8;
                 gm32.repeatTimes = 1; gm32.src0BlockStride = 1; gm32.src0RepeatStride = 8; gm32.src1RepeatStride = 8;
-                static constexpr event_t kSwEv[2] = {EVENT_ID2, EVENT_ID3};
-                bool swBusy[2] = {false, false};
                 int32_t swToggle = 0;
                 const int32_t vecU = (uniqueCold / 512) * 512;
                 Sync<HardEvent::S_V>();
                 for (int32_t off = 0; off < vecU; off += 512) {
                     const uint64_t cnt16 = FilterMissSlots512Vec(
-                        hFiltered, h32, vNegMask, orderedSave16[off], hOff, vGathered, vF, gm16);
+                        hFiltered, h32, vNegMask, MakeUbTensor<int16_t>(extraAddr + uint32_t(off) * 2U, 512),
+                        hOff, vGathered, vF, gm16);
                     if (cnt16 > 0) {
                         const int32_t n = int32_t(cnt16);
                         const int32_t nVec = (n + 63) & ~63;
                         const int32_t cur = swToggle & 1;
-                        ++swToggle;
+                        const event_t swEvCur = cur ? EVENT_ID3 : EVENT_ID2;
                         uint64_t cnt32 = 0;
                         Duplicate(hMiss32, int32_t(0), nVec);
                         PipeBarrier<PIPE_V>();
@@ -4104,20 +4758,20 @@ public:
                         PipeBarrier<PIPE_V>();
                         ShiftLeft(hOff.ReinterpretCast<uint32_t>(), hMiss32.ReinterpretCast<uint32_t>(), uint32_t(2), nVec);
                         PipeBarrier<PIPE_V>();
-                        if (swBusy[cur]) {
-                            WaitFlag<HardEvent::MTE3_V>(kSwEv[cur]);
-                            swBusy[cur] = false;
+                        if (swToggle >= 2) {
+                            WaitFlag<HardEvent::MTE3_V>(swEvCur);
                         }
-                        Gather(swBufs[cur], keys, hOff.ReinterpretCast<uint32_t>(), 0, uint32_t(nVec));
+                        ++swToggle;
+                        const LocalTensor<int32_t> curSw = MakeUbTensor<int32_t>(cur ? swAddr1 : swAddr0, 512);
+                        Gather(curSw, keys, hOff.ReinterpretCast<uint32_t>(), 0, uint32_t(nVec));
                         PipeBarrier<PIPE_V>();
                         Sync<HardEvent::V_MTE3>();
-                        DataCopyPad(swapHostG[swapBase + mFound], swBufs[cur],
+                        DataCopyPad(swapHostG[swapBase + mFound], curSw,
                                     DataCopyExtParams{1, uint32_t(n * sizeof(int32_t)), 0, 0, 0});
-                        SetFlag<HardEvent::MTE3_V>(kSwEv[cur]);
-                        swBusy[cur] = true;
+                        SetFlag<HardEvent::MTE3_V>(swEvCur);
 
                         Sync<HardEvent::V_S>();
-                        auto *hfPtr = reinterpret_cast<const __ubuf__ int16_t *>(hFiltered.GetPhyAddr());
+                        auto *hfPtr = MakeUbPtr<const int16_t>(oAddr + 2048U * 4U);
                         int32_t mf = mFound;
                         int32_t i = 0;
                         for (; i + 3 < n; i += 4) {
@@ -4135,13 +4789,13 @@ public:
                         Sync<HardEvent::S_V>();
                     }
                 }
-                if (swBusy[0]) WaitFlag<HardEvent::MTE3_V>(kSwEv[0]);
-                if (swBusy[1]) WaitFlag<HardEvent::MTE3_V>(kSwEv[1]);
+                if (swToggle >= 1) WaitFlag<HardEvent::MTE3_V>(EVENT_ID2);
+                if (swToggle >= 2) WaitFlag<HardEvent::MTE3_V>(EVENT_ID3);
                 Sync<HardEvent::V_S>();
                 // Tail [vecU..uniqueCold)
                 if (vecU < uniqueCold) {
-                    auto swTail = swBufs[0];
-                    auto *swPtr = reinterpret_cast<__ubuf__ int32_t *>(swTail.GetPhyAddr());
+                    auto swTail = MakeUbTensor<int32_t>(swAddr0, 512);
+                    auto *swPtr = MakeUbPtr<int32_t>(swAddr0);
                     int32_t tailCnt = 0;
                     for (int32_t i = vecU; i < uniqueCold; ++i) {
                         const int32_t h = int32_t(ordPtr[i]);
@@ -4161,7 +4815,7 @@ public:
             }
             misses = mFound;
         }
-        if (int64_t(totalHits) + int64_t(misses) > int64_t(d.geometry[21]) || totalHits + misses > hot) {
+        if (int64_t(totalHits) + int64_t(misses) > int64_t(d.maxUnionRows) || totalHits + misses > hot) {
             error = totalHits + misses;
             Publish(true);
             return;
@@ -4169,34 +4823,45 @@ public:
 
         // =====================================================================
         // PHASE 3: 512-wide double-buffered PartitionLru512Vec -> direct globalLru
-        //   keys[] and extra[] are now 100% free! hitBitmap16 sits at order[7808].
+        //   Reuse the phase 2 tiles below the live bitmap. This leaves all of
+        //   extra[] for hits when the two LRU lists cannot share keys[].
         // =====================================================================
         const bool lruSplitsInKeys = (hot <= hSize);
         auto evictFull16 = keys[0].ReinterpretCast<int16_t>();
         auto hitsFull16 = lruSplitsInKeys ? keys[hot / 2].ReinterpretCast<int16_t>()
-                                          : extra[4160].ReinterpretCast<int16_t>();
+                                          : extra.ReinterpretCast<int16_t>();
+        const int32_t evCap = lruSplitsInKeys ? hot : (hSize * 2);
+        const int32_t htCap = lruSplitsInKeys ? hot : extraWords * 2;
+        const int32_t maxAllowedHits = totalHits < htCap ? totalHits : htCap;
+        auto globalLru = MakeGmTensor<int16_t>(d.pLru);
+        bool lruOverflow = false;
         int32_t hits = 0, evictCnt = 0;
         {
-            constexpr int32_t p3Chunk = 512;
-            auto hitBitmap16 = order[kHitBmOff].ReinterpretCast<uint16_t>();
-            LocalTensor<int16_t> lruBufs[2] = {
-                extra[0].ReinterpretCast<int16_t>(),
-                extra[256].ReinterpretCast<int16_t>()
-            };
-            auto slot32 = extra[512];
-            auto tmp32 = extra[1024];
-            auto byteOff = extra[1536];
-            auto slotF = extra[2048].ReinterpretCast<float>();
-            auto w16 = extra[2560].ReinterpretCast<uint16_t>();
-            auto b16 = extra[2816].ReinterpretCast<uint16_t>();
-            auto hitOut16 = extra[3072].ReinterpretCast<uint16_t>();
-            auto missOut16 = extra[3328].ReinterpretCast<uint16_t>();
-            auto minV = extra[3584].ReinterpretCast<int16_t>();
-            auto maxV = extra[3840].ReinterpretCast<int16_t>();
-            auto hitMask = extra[4096].ReinterpretCast<uint8_t>();
-            auto missMask = extra[4112].ReinterpretCast<uint8_t>();
-            auto bitLut16 = extra[4128].ReinterpretCast<uint16_t>();
-            for (int32_t bi = 0; bi < 16; ++bi) bitLut16.SetValue(bi, uint16_t(1U << bi));
+            auto globalTags = MakeGmTensor<int32_t>(d.pTags);
+            const uint32_t oAddr = orderAddr;
+            constexpr int32_t p3Chunk = int32_t(kResolverArch22VecChunk);
+            constexpr uint32_t p3ChunkB16 = uint32_t(p3Chunk) * 2U;
+            static_assert(4128 + 32 <= int32_t(kResolverArch22LruVecExtraWords) &&
+                              int32_t(kResolverArch22LruVecExtraWords) <= kHitBmOff,
+                          "PartitionLru512Vec scratch overlaps the hit bitmap");
+            auto hitBitmap16 = MakeUbTensor<uint16_t>(oAddr + uint32_t(kHitBmOff) * 4U, uint32_t(hitBitmapWords) * 2U);
+            const uint32_t lruAddr0 = oAddr;
+            const uint32_t lruAddr1 = oAddr + 256U * 4U;
+            auto slot32    = MakeUbTensor<int32_t>(oAddr + 512U * 4U, p3Chunk);
+            auto tmp32     = MakeUbTensor<int32_t>(oAddr + 1024U * 4U, p3Chunk);
+            auto byteOff   = MakeUbTensor<int32_t>(oAddr + 1536U * 4U, p3Chunk);
+            auto slotF     = MakeUbTensor<float>(oAddr + 2048U * 4U, p3Chunk);
+            auto w16       = MakeUbTensor<uint16_t>(oAddr + 2560U * 4U, p3Chunk);
+            auto b16       = MakeUbTensor<uint16_t>(oAddr + 2816U * 4U, p3Chunk);
+            auto hitOut16  = MakeUbTensor<uint16_t>(oAddr + 3072U * 4U, p3Chunk);
+            auto missOut16 = MakeUbTensor<uint16_t>(oAddr + 3328U * 4U, p3Chunk);
+            auto minV      = MakeUbTensor<int16_t>(oAddr + 3584U * 4U, p3Chunk);
+            auto maxV      = MakeUbTensor<int16_t>(oAddr + 3840U * 4U, p3Chunk);
+            auto hitMask   = MakeUbTensor<uint8_t>(oAddr + 4096U * 4U, 64);
+            auto missMask  = MakeUbTensor<uint8_t>(oAddr + 4112U * 4U, 64);
+            auto bitLut16  = MakeUbTensor<uint16_t>(oAddr + 4128U * 4U, 16);
+            auto *lutPtr = MakeUbPtr<uint16_t>(oAddr + 4128U * 4U);
+            for (int32_t bi = 0; bi < 16; ++bi) lutPtr[bi] = uint16_t(1U << bi);
             Sync<HardEvent::S_V>();
             Duplicate(minV, int16_t(hot), p3Chunk);
             Duplicate(maxV, int16_t(-1), p3Chunk);
@@ -4210,46 +4875,56 @@ public:
             const int32_t lruChunks = hot / p3Chunk;
             auto *evDst = reinterpret_cast<__ubuf__ int16_t *>(evictFull16.GetPhyAddr());
             auto *htDst = reinterpret_cast<__ubuf__ int16_t *>(hitsFull16.GetPhyAddr());
-            static constexpr event_t kPingEv[2] = {EVENT_ID4, EVENT_ID5};
 
             Sync<HardEvent::S_MTE2>();
-            DataCopyPad(lruBufs[0], globalLru[lruRowBase],
-                        DataCopyExtParams{1, uint32_t(p3Chunk * sizeof(int16_t)), 0, 0, 0},
+            DataCopyPad(MakeUbTensor<int16_t>(lruAddr0, p3Chunk), globalLru[lruRowBase],
+                        DataCopyExtParams{1, p3ChunkB16, 0, 0, 0},
                         DataCopyPadExtParams<int16_t>{false, 0, 0, 0});
-            SetFlag<HardEvent::MTE2_V>(kPingEv[0]);
+            SetFlag<HardEvent::MTE2_V>(EVENT_ID4);
             for (int32_t c = 0; c < lruChunks; ++c) {
                 const int32_t cur = c & 1;
-                const int32_t nxt = cur ^ 1;
+                const event_t evCur = cur ? EVENT_ID5 : EVENT_ID4;
+                const event_t evNxt = cur ? EVENT_ID4 : EVENT_ID5;
                 if (c + 1 < lruChunks) {
-                    if (c >= 1) WaitFlag<HardEvent::V_MTE2>(kPingEv[nxt]);
-                    DataCopyPad(lruBufs[nxt], globalLru[lruRowBase + (c + 1) * p3Chunk],
-                                DataCopyExtParams{1, uint32_t(p3Chunk * sizeof(int16_t)), 0, 0, 0},
+                    if (c >= 1) WaitFlag<HardEvent::V_MTE2>(evNxt);
+                    DataCopyPad(MakeUbTensor<int16_t>(cur ? lruAddr0 : lruAddr1, p3Chunk),
+                                globalLru[lruRowBase + (c + 1) * p3Chunk],
+                                DataCopyExtParams{1, p3ChunkB16, 0, 0, 0},
                                 DataCopyPadExtParams<int16_t>{false, 0, 0, 0});
-                    SetFlag<HardEvent::MTE2_V>(kPingEv[nxt]);
+                    SetFlag<HardEvent::MTE2_V>(evNxt);
                 }
-                WaitFlag<HardEvent::MTE2_V>(kPingEv[cur]);
+                WaitFlag<HardEvent::MTE2_V>(evCur);
                 uint64_t hitCnt = 0, missCnt = 0;
                 PartitionLru512Vec(
-                    lruBufs[cur], hitBitmap16, bitLut16, slot32, tmp32, byteOff, slotF,
+                    MakeUbTensor<int16_t>(cur ? lruAddr1 : lruAddr0, p3Chunk),
+                    hitBitmap16, bitLut16, slot32, tmp32, byteOff, slotF,
                     w16, b16, hitOut16, missOut16, minV, maxV, hitMask, missMask,
                     gParams16, hitCnt, missCnt);
-                if (c + 2 < lruChunks) SetFlag<HardEvent::V_MTE2>(kPingEv[cur]);
+                if (c + 2 < lruChunks) SetFlag<HardEvent::V_MTE2>(evCur);
                 const int32_t hc = int32_t(hitCnt);
                 const int32_t mc = int32_t(missCnt);
                 if (hc > 0 || mc > 0) {
                     Sync<HardEvent::V_S>();
                     if (hc > 0) {
-                        CopyInt16Fast(htDst + hits, reinterpret_cast<const __ubuf__ int16_t *>(hitOut16.GetPhyAddr()), hc);
-                        hits += hc;
+                        if (hits + hc > maxAllowedHits) {
+                            lruOverflow = true;
+                        } else {
+                            CopyInt16Fast(htDst + hits, reinterpret_cast<const __ubuf__ int16_t *>(hitOut16.GetPhyAddr()), hc);
+                            hits += hc;
+                        }
                     }
                     if (mc > 0) {
-                        CopyInt16Fast(evDst + evictCnt, reinterpret_cast<const __ubuf__ int16_t *>(missOut16.GetPhyAddr()), mc);
-                        evictCnt += mc;
+                        if (evictCnt + mc > evCap) {
+                            lruOverflow = true;
+                        } else {
+                            CopyInt16Fast(evDst + evictCnt, reinterpret_cast<const __ubuf__ int16_t *>(missOut16.GetPhyAddr()), mc);
+                            evictCnt += mc;
+                        }
                     }
                     Sync<HardEvent::S_V>();
                 }
             }
-            if (!ValidateLruMinMax512Vec(minV, maxV, slotF, slot32) ||
+            if (lruOverflow || !ValidateLruMinMax512Vec(minV, maxV, slotF, slot32) ||
                 hits != totalHits || evictCnt != hot - totalHits) {
                 error = -1;
                 Publish(true);
@@ -4286,6 +4961,9 @@ public:
         // PHASE 4: 512-wide PIPE_V swapDevG + globalTags update (keys[] is free!)
         // =====================================================================
         if (misses > 0) {
+            auto swapDevG = MakeGmTensor<int32_t>(d.pSwapDevice);
+            auto swapHostG = MakeGmTensor<int32_t>(d.pSwapHost);
+            auto globalTags = MakeGmTensor<int32_t>(d.pTags);
             auto blkTile = keys[0];
             PreloadHotBlocks(blkTile);
             auto swDevBuf = keys[512];
@@ -4304,10 +4982,10 @@ public:
             }
             Sync<HardEvent::V_S>();
 
-            constexpr int32_t kTagScatterThreshold = 64;
+            const int32_t tagScatterThreshold = TagScatterThreshold(hot);
             Sync<HardEvent::MTE3_MTE2>();
             auto *evPtr = reinterpret_cast<const __ubuf__ int16_t *>(evictSlots16.GetPhyAddr());
-            if (misses <= kTagScatterThreshold || hot > hSize) {
+            if (misses <= tagScatterThreshold || hot > hSize) {
                 auto swChunk = keys[0];
                 auto scatterStage = keys[512];
                 auto *shPtr = reinterpret_cast<const __ubuf__ int32_t *>(swChunk.GetPhyAddr());
@@ -4353,34 +5031,129 @@ public:
         CoopEmitRows(first, 1, first, end, references, misses, false, evictSlots16);
     }
 
+    __aicore__ inline static int32_t TagScatterThreshold(int32_t hotSlots)
+    {
+        // Bulk RMW bandwidth scales with hotSlots; keep scatter below ~hotSlots/256 clamped to [16, 128].
+        const int32_t thresh = hotSlots / 256;
+        return thresh < 16 ? 16 : (thresh > 128 ? 128 : thresh);
+    }
+
+    __aicore__ inline LocalTensor<int32_t> KeysT() const
+    {
+        return MakeUbTensor<int32_t>(kKeysAddr, uint32_t(hashSize));
+    }
+    __aicore__ inline LocalTensor<int16_t> ValuesT() const
+    {
+        return MakeUbTensor<int16_t>(valuesAddr, uint32_t(valuesBytes >> 1));
+    }
+    __aicore__ inline LocalTensor<int32_t> IoT() const
+    {
+        return MakeUbTensor<int32_t>(ioAddr, uint32_t(2 * kTile));
+    }
+    __aicore__ inline LocalTensor<int32_t> OrderT() const
+    {
+        return MakeUbTensor<int32_t>(orderAddr, uint32_t(orderWords));
+    }
+    __aicore__ inline LocalTensor<int32_t> ExtraT() const
+    {
+        return MakeUbTensor<int32_t>(extraAddr, uint32_t(extraWords > 0 ? extraWords : 8));
+    }
+    __aicore__ inline LocalTensor<int32_t> HotBlkT() const
+    {
+        return MakeUbTensor<int32_t>(hotBlkCacheAddr, uint32_t(kTile));
+    }
+
+    __aicore__ inline void ConfigureWorkSlice(int32_t reqOrderWords)
+    {
+        const int32_t alignedOrd = (reqOrderWords + 7) & ~7;
+        orderWords = alignedOrd < workWords ? alignedOrd : workWords;
+        extraWords = workWords > orderWords ? (workWords - orderWords) : 0;
+        orderAddr = workAddr;
+        extraAddr = workAddr + uint32_t(orderWords) * 4U;
+    }
+
+    __aicore__ inline void FindGroupBounds(
+        int32_t validRows, int32_t targetGroup, bool ioHasAllReqs, int32_t &outFirst, int32_t &outEnd)
+    {
+        const uint32_t iAddr = ioAddr;
+        auto *ioPtr = MakeUbPtr<const int32_t>(iAddr);
+        outFirst = -1;
+        outEnd = validRows;
+        int32_t groups = 0;
+        int32_t prev = -1;
+        if (ioHasAllReqs) {
+            for (int32_t row = 0; row < validRows; ++row) {
+                const int32_t req = ioPtr[row];
+                if (row == 0 || req != prev) {
+                    if (groups == targetGroup) outFirst = row;
+                    else if (groups == targetGroup + 1) {
+                        outEnd = row;
+                        break;
+                    }
+                    ++groups;
+                }
+                prev = req;
+            }
+            return;
+        }
+        auto reqG = MakeGmTensor<int32_t>(d.pRequests);
+        auto io = MakeUbTensor<int32_t>(iAddr, uint32_t(2 * kTile));
+        constexpr int32_t kReqChunk = 2 * kTile;
+        for (int32_t base = 0; base < validRows; base += kReqChunk) {
+            const int32_t cnt = (validRows - base < kReqChunk) ? (validRows - base) : kReqChunk;
+            Sync<HardEvent::S_MTE2>();
+            DataCopyPad(io, reqG[base], DataCopyExtParams{1, uint32_t(cnt * sizeof(int32_t)), 0, 0, 0},
+                        DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+            Sync<HardEvent::MTE2_S>();
+            for (int32_t i = 0; i < cnt; ++i) {
+                const int32_t row = base + i;
+                const int32_t req = ioPtr[i];
+                if (row == 0 || req != prev) {
+                    if (groups == targetGroup) outFirst = row;
+                    else if (groups == targetGroup + 1) {
+                        outEnd = row;
+                        return;
+                    }
+                    ++groups;
+                }
+                prev = req;
+            }
+        }
+    }
+
     __aicore__ inline void ProcessCoopEntry()
     {
+        const uint32_t oAddr = orderAddr;
+        const uint32_t iAddr = ioAddr;
+        auto *ordPtr = MakeUbPtr<const int32_t>(oAddr);
+        auto *ioPtr = MakeUbPtr<const int32_t>(iAddr);
         int32_t validRows = rows;
-        if (d.pointers[18]) {
-            validRows = Read<int32_t>(d.pointers[18]);
+        if (d.pValidRows) {
+            validRows = Read<int32_t>(d.pValidRows);
             validRows = validRows < 0 ? 0 : (validRows > rows ? rows : validRows);
         }
-        if (d.geometry[25] != 0) {
+        if (d.coopEnabled != 0) {
             int32_t G = 0;
             bool allInvalid = true;
-            const int32_t stateRows = int32_t(d.geometry[5]);
-            const int32_t tagRows = int32_t(d.geometry[6]);
+            const int32_t stateRows = int32_t(d.stateIndexCount);
+            const int32_t tagRows = int32_t(d.tagRows);
             bool cachedStates = false;
-            if (validRows > 0 && d.pointers[2] && stateRows > 0 && stateRows <= 512) {
-                GlobalTensor<int32_t> stG;
-                stG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pointers[2]));
-                DataCopyPad(order[0], stG[0], DataCopyExtParams{1, uint32_t(stateRows * sizeof(int32_t)), 0, 0, 0},
+            if (validRows > 0 && d.pStates && stateRows > 0 && stateRows <= 2 * kTile) {
+                auto stG = MakeGmTensor<int32_t>(d.pStates);
+                DataCopyPad(MakeUbTensor<int32_t>(oAddr, uint32_t(stateRows)), stG[0],
+                            DataCopyExtParams{1, uint32_t(stateRows * sizeof(int32_t)), 0, 0, 0},
                             DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
                 Sync<HardEvent::MTE2_S>();
                 cachedStates = true;
             }
+            bool hasGroupStarts = false;
             if (validRows > 0) {
-                if (!d.pointers[1]) {
+                if (!d.pRequests) {
                     G = validRows;
                     for (int32_t r = 0; r < validRows; ++r) {
                         int32_t st = r;
-                        if (d.pointers[2]) {
-                            st = (r < stateRows) ? (cachedStates ? order.GetValue(r) : Read<int32_t>(d.pointers[2], r)) : -1;
+                        if (d.pStates) {
+                            st = (r < stateRows) ? (cachedStates ? ordPtr[r] : Read<int32_t>(d.pStates, r)) : -1;
                         }
                         if (st >= 0 && st < tagRows) {
                             allInvalid = false;
@@ -4388,32 +5161,46 @@ public:
                         }
                     }
                 } else {
-                    GlobalTensor<int32_t> reqG;
-                    reqG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pointers[1]));
-                    DataCopyPad(io, reqG[0], DataCopyExtParams{1, uint32_t(validRows * sizeof(int32_t)), 0, 0, 0},
-                                DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
-                    Sync<HardEvent::MTE2_S>();
+                    auto reqG = MakeGmTensor<int32_t>(d.pRequests);
+                    auto io = MakeUbTensor<int32_t>(iAddr, uint32_t(2 * kTile));
+                    constexpr int32_t kReqChunk = 2 * kTile;
+                    // Cache groupStarts[0..G] in order[256..] when orderWords allows (avoids 2nd scan in ProcessCooperative).
+                    const bool canCacheGs = (orderWords >= 256 + validRows + 1);
+                    auto *gsPtr = MakeUbPtr<int32_t>(oAddr + 256U * 4U);
                     int32_t prev = -1;
-                    for (int32_t r = 0; r < validRows; ++r) {
-                        const int32_t req = io.GetValue(r);
-                        if (r == 0 || req != prev) {
-                            ++G;
-                            prev = req;
-                            if (allInvalid) {
-                                int32_t st = req;
-                                if (d.pointers[2]) {
-                                    st = (req >= 0 && req < stateRows)
-                                        ? (cachedStates ? order.GetValue(req) : Read<int32_t>(d.pointers[2], req))
-                                        : -1;
+                    for (int32_t base = 0; base < validRows; base += kReqChunk) {
+                        const int32_t cnt = (validRows - base < kReqChunk) ? (validRows - base) : kReqChunk;
+                        if (base > 0) Sync<HardEvent::S_MTE2>();
+                        DataCopyPad(io, reqG[base], DataCopyExtParams{1, uint32_t(cnt * sizeof(int32_t)), 0, 0, 0},
+                                    DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+                        Sync<HardEvent::MTE2_S>();
+                        for (int32_t i = 0; i < cnt; ++i) {
+                            const int32_t r = base + i;
+                            const int32_t req = ioPtr[i];
+                            if (r == 0 || req != prev) {
+                                if (canCacheGs) gsPtr[G] = r;
+                                ++G;
+                                prev = req;
+                                if (allInvalid) {
+                                    int32_t st = req;
+                                    if (d.pStates) {
+                                        st = (req >= 0 && req < stateRows)
+                                            ? (cachedStates ? ordPtr[req] : Read<int32_t>(d.pStates, req))
+                                            : -1;
+                                    }
+                                    if (st >= 0 && st < tagRows) allInvalid = false;
                                 }
-                                if (st >= 0 && st < tagRows) allInvalid = false;
                             }
                         }
                     }
+                    if (canCacheGs) {
+                        gsPtr[G] = validRows;
+                        hasGroupStarts = true;
+                    }
                 }
             }
-            const int32_t blockDim = int32_t(d.geometry[27]);
-            const int32_t p1Cols = int32_t(d.geometry[8]);
+            const int32_t blockDim = int32_t(d.usedCoreNum);
+            const int32_t p1Cols = int32_t(d.sourceColumns);
             const int32_t b = GetBlockIdx();
             if (validRows == 0 || allInvalid) {
                 for (int32_t r = b; r < rows; r += blockDim) {
@@ -4430,15 +5217,17 @@ public:
             // groups independently via ProcessSingleGroup with ZERO SyncAll and ZERO
             // GM workspace traffic. Otherwise, a single cooperative wave (k >= kMinCoopCores)
             // spreads each request group across multiple AIV cores.
-            constexpr int32_t kMinCoopCores = 2;
+            constexpr int32_t kMinCoopCores = int32_t(kResolverArch22MinCoopCores);
             if (G * kMinCoopCores <= blockDim) {
-                ProcessCooperative(validRows, G, blockDim, p1Cols);
+                // Re-slice unified work[] for cooperative path: order only needs coopOrdW,
+                // maximizing extraWords for large hot buffers (e.g. 24K..32K).
+                ConfigureWorkSlice(int32_t(resolver_arch22_coop_order_words(uint64_t(d.maxUnionRows))));
+                ProcessCooperative(validRows, G, blockDim, p1Cols, hasGroupStarts);
                 return;
             }
             // High-concurrency single-core-per-group path (zero SyncAll, zero workspace):
-            // Track whether io[0..validRows) still holds req_ids: Publish(false) and
-            // ProcessSingleGroup* overwrite io, so any subsequent group scan must reload reqG.
-            bool ioReqValid = true;
+            // Track whether io[0..validRows) still holds req_ids when validRows <= 2 * kTile.
+            bool ioReqValid = (validRows <= 2 * kTile);
             // 1. Clear tail graph-padding rows [validRows..rows).
             for (int32_t r = validRows + b; r < rows; r += blockDim) {
                 ResetGroupState();
@@ -4448,34 +5237,25 @@ public:
                 ioReqValid = false;
             }
             // 2. Process assigned request groups g = b, b + blockDim, ...
+            const int32_t maxU = int32_t(d.maxUnionRows) < hashSize ? int32_t(d.maxUnionRows) : hashSize;
+            const int32_t ordSaveW = ((maxU + 63) & ~63) / 2;
+            const int32_t minVecExW = ordSaveW > int32_t(kResolverArch22CoopMinExtraWords)
+                ? ordSaveW : int32_t(kResolverArch22CoopMinExtraWords);
+            // Keep the wide build when it fits. Otherwise use 512-wide tiles
+            // and start extra[] just after the last live order[] region.
+            const int32_t compactOrdW = int32_t(resolver_arch22_single_order_words(hot, maxU));
+            const int32_t wideOrdW = int32_t(kResolverArch22CoopMinOrderWords);
+            const int32_t vecOrdW = compactOrdW < wideOrdW && workWords >= wideOrdW + minVecExW
+                ? wideOrdW : compactOrdW;
+            const int32_t vecExW = workWords > vecOrdW ? (workWords - vecOrdW) : 0;
+            const bool hasVecSingleUb =
+                (workWords >= vecOrdW) && (vecExW >= minVecExW) && (hot <= 2 * hashSize);
             for (int32_t g = b; g < G; g += blockDim) {
                 int32_t gFirst = g;
                 int32_t gEnd = g + 1;
-                if (d.pointers[1]) {
-                    if (!ioReqValid) {
-                        GlobalTensor<int32_t> reqG;
-                        reqG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pointers[1]));
-                        Sync<HardEvent::S_MTE2>();
-                        DataCopyPad(io, reqG[0], DataCopyExtParams{1, uint32_t(validRows * sizeof(int32_t)), 0, 0, 0},
-                                    DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
-                        Sync<HardEvent::MTE2_S>();
-                        ioReqValid = true;
-                    }
-                    int32_t groups = 0, prev = -1;
-                    gFirst = -1;
-                    gEnd = validRows;
-                    for (int32_t row = 0; row < validRows; ++row) {
-                        const int32_t req = io.GetValue(row);
-                        if (row == 0 || req != prev) {
-                            if (groups == g) gFirst = row;
-                            else if (groups == g + 1) {
-                                gEnd = row;
-                                break;
-                            }
-                            ++groups;
-                        }
-                        prev = req;
-                    }
+                if (d.pRequests) {
+                    FindGroupBounds(validRows, g, ioReqValid, gFirst, gEnd);
+                    ioReqValid = (validRows <= 2 * kTile);
                 }
                 if (gFirst >= 0 && gFirst < gEnd) {
                     ioReqValid = false;
@@ -4487,12 +5267,14 @@ public:
                         Publish(false);
                     } else if (!PublishResident()) {
                         const bool canVecSingle =
-                            request >= 0 && request < int32_t(d.geometry[7]) &&
-                            state >= 0 && state < int32_t(d.geometry[11]) &&
-                            ((hot <= hashSize) || (hot / 2 <= hashSize && extraWords >= 4160 + hot / 2));
+                            hasVecSingleUb &&
+                            request >= 0 && request < int32_t(d.sourceRows) &&
+                            state >= 0 && state < int32_t(d.residentRows);
                         if (canVecSingle) {
+                            ConfigureWorkSlice(vecOrdW);
                             ProcessSingleGroupVec(p1Cols);
                         } else {
+                            ConfigureWorkSlice(int32_t(resolver_arch22_order_words(uint64_t(hot))));
                             ProcessSingleGroup();
                         }
                     }
@@ -4505,18 +5287,18 @@ public:
     __aicore__ inline void ProcessLegacyEntry()
     {
         int32_t validRows = rows;
-        if (d.pointers[18]) {
-            validRows = Read<int32_t>(d.pointers[18]);
+        if (d.pValidRows) {
+            validRows = Read<int32_t>(d.pValidRows);
             validRows = validRows < 0 ? 0 : (validRows > rows ? rows : validRows);
         }
-        const bool grouped = d.pointers[1] && rows <= 2 * kTile;
+        const bool grouped = d.pRequests && rows <= 2 * kTile;
         first = GetBlockIdx();
         end = first + 1;
         bool valid = BindRow(first, validRows);
         if (!grouped) {
             if (valid && PublishResident()) return;
-            if (first < validRows && first && d.pointers[1] && Request(first - 1) == request) return;
-            while (d.pointers[1] && end < validRows && Request(end) == request) ++end;
+            if (first < validRows && first && d.pRequests && Request(first - 1) == request) return;
+            while (d.pRequests && end < validRows && Request(end) == request) ++end;
         } else {
             if (!SelectGroup(validRows)) return;
             valid = BindRow(first, validRows);
@@ -4534,6 +5316,11 @@ public:
     // + first/end + BindRow(first, validRows) already completed for a valid group.
     __aicore__ __attribute__((noinline)) void ProcessSingleGroup()
     {
+        auto keys = KeysT();
+        auto values = ValuesT();
+        auto order = OrderT();
+        auto extra = ExtraT();
+        auto io = IoT();
         if (PublishResident(true)) return;
         // One vector Duplicate replaces the scalar clear; the hash must be
         // ready before the first Lookup insert.
@@ -4543,12 +5330,12 @@ public:
         // Descriptor fields are hoisted into locals: the compiler cannot
         // prove the opaque UB tensor ops do not alias the descriptor, so
         // every d.* access would otherwise re-load UB inside the hot loop.
-        const uint64_t logicalBase = d.pointers[0];
-        const int64_t logicalStride = d.geometry[4];
+        const uint64_t logicalBase = d.pLogical;
+        const int64_t logicalStride = d.logicalStride;
         // The output buffer is not written until Publish, so it carries the cold
         // host id for the later passes. A resident token stores -1 and never
         // enters the union.
-        const uint64_t stagingBase = d.pointers[8];
+        const uint64_t stagingBase = d.pPhysical;
         // The scratch (14 tiles, 3 masks, two page rows) is carved out of
         // order[], so a Hot row that cannot hold it keeps the scalar path instead
         // of writing past the buffer. The page rows sit above the tiles and that
@@ -4565,20 +5352,20 @@ public:
         // either row, and compares host ids in fp32, which cannot tell adjacent
         // ids apart once hostRows passes 2^24.
         const int32_t pageBudget = orderWords > kPageBase ? (orderWords - kPageBase) / 2 / 8 * 8 : 0;
-        const int32_t wantedColumns = d.geometry[8] < pageBudget ? d.geometry[8] : pageBudget;
+        const int32_t wantedColumns = d.sourceColumns < pageBudget ? d.sourceColumns : pageBudget;
         const int32_t windowColumns = (wantedColumns + 7) / 8 * 8 > pageBudget
             ? pageBudget : (wantedColumns + 7) / 8 * 8;
-        const int32_t windows = windowColumns > 0 ? (d.geometry[8] + windowColumns - 1) / windowColumns : 0;
-        const bool vecUnion = d.pointers[3] && d.pointers[4] && d.geometry[8] > 0 &&
-            d.geometry[8] == d.geometry[12] &&
-            d.geometry[10] == 128 && d.geometry[14] == 128 &&
+        const int32_t windows = windowColumns > 0 ? (d.sourceColumns + windowColumns - 1) / windowColumns : 0;
+        const bool vecUnion = d.pSource && d.pResident && d.sourceColumns > 0 &&
+            d.sourceColumns == d.residentColumns &&
+            d.sourceBlockSize == 128 && d.residentBlockSize == 128 &&
             windowColumns > 0 && orderWords >= kPageBase + 2 * windowColumns &&
             topk >= 64 && topk % 64 == 0 &&
-            request >= 0 && request < d.geometry[7] &&
-            state >= 0 && state < d.geometry[11] && d.geometry[3] <= (1 << 24) &&
-            d.geometry[8] <= int64_t(INT32_MAX) / 128 &&
+            request >= 0 && request < d.sourceRows &&
+            state >= 0 && state < d.residentRows && d.hostRows <= kResolverFp32ExactLimit &&
+            d.sourceColumns <= int64_t(INT32_MAX) / int64_t(kResolverArch22FastBlockSize) &&
             // At 2^24 an adjacent int32 block ID can round to the sentinel.
-            d.geometry[15] < kResidentNullBlockFp32Limit;
+            d.residentNullBlock < kResidentNullBlockFp32Limit;
         // The union pass already computes host and device per reference, so it
         // hands them to GM: staging keeps its meaning in pointers[8], the device
         // id goes to pointers[9] (Attention, overwritten by the emit) and the
@@ -4589,16 +5376,16 @@ public:
         // resolved is allocated rows x top-k.
         // The scalar union stages in order[0 .. kTile] and order[kTile .. 2 * kTile],
         // so handoff checks orderWords covers both tiles.
-        const bool handoff = !d.pointers[15] && d.pointers[9] && d.pointers[10] &&
-            d.geometry[16] == 128 &&
-            d.geometry[18] >= topk && d.geometry[19] <= int64_t(INT32_MAX) &&
+        const bool handoff = !d.pMissMask && d.pAttention && d.pResolved &&
+            d.hotBlockSize == 128 &&
+            d.attentionStride >= topk && d.attentionBlockStride <= int64_t(INT32_MAX) &&
             orderWords >= 2 * kTile;
         const int32_t emitBase = permWords;
         const int32_t vecEmitMask = emitBase + 8 * kTile + 64;
         const int32_t vecEmitTagStage = emitBase + 9 * kTile;
         const bool vecEmitGM = handoff && topk >= 64 && topk % 64 == 0 &&
             emitBase + 10 * kTile <= orderWords;
-        if (vecUnion && windows == 1) LoadUnionPages(0, windowColumns, int32_t(d.geometry[8]));
+        if (vecUnion && windows == 1) LoadUnionPages(0, windowColumns, int32_t(d.sourceColumns));
         for (int32_t row = first; row < end; ++row) {
             for (int32_t base = 0; base < topk; base += kTile) {
                 const int32_t n = topk - base < kTile ? topk - base : kTile;
@@ -4630,8 +5417,8 @@ public:
                 }
                 Store(stagingBase, int64_t(row) * topk + base, io, n);
                 if (handoff) {
-                    Store(d.pointers[10], int64_t(row) * topk + base, hostS, n);
-                    Store(d.pointers[9], int64_t(row) * int64_t(d.geometry[18]) + base, devS, n);
+                    Store(d.pResolved, int64_t(row) * topk + base, hostS, n);
+                    Store(d.pAttention, int64_t(row) * int64_t(d.attentionStride) + base, devS, n);
                 }
             }
         }
@@ -4648,7 +5435,7 @@ public:
         auto hitBitmap = order[permWords].ReinterpretCast<uint32_t>();
         for (int32_t w = 0; w < hitBitmapWords; ++w) hitBitmap.SetValue(w, uint32_t(0));
         GlobalTensor<int32_t> globalTags;
-        globalTags.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pointers[6]));
+        globalTags.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pTags));
         const int64_t tagRowBase = int64_t(state) * hot;
         static constexpr event_t kPingEv[2] = {EVENT_ID4, EVENT_ID5};
         int32_t uniqueHits = 0;
@@ -4829,10 +5616,12 @@ public:
         // LRU is oldest-first and always a permutation of the hot slots.
         auto perm = order.ReinterpretCast<int16_t>();
         GlobalTensor<int16_t> globalLru;
-        globalLru.SetGlobalBuffer(reinterpret_cast<__gm__ int16_t *>(d.pointers[7]));
+        globalLru.SetGlobalBuffer(reinterpret_cast<__gm__ int16_t *>(d.pLru));
         const int64_t lruRowBase = int64_t(state) * hot;
         int32_t hits = 0, evictable = 0;
-        const bool vecLegacyLru = (hot % 512 == 0) && (hot <= 32766) && (extraWords >= 4160);
+        const bool vecLegacyLru = (hot % int32_t(kResolverArch22VecChunk) == 0) &&
+                                  (hot <= int32_t(kResolverArch22CoopMaxHotSlots)) &&
+                                  (extraWords >= int32_t(kResolverArch22LruVecExtraWords));
         if (vecLegacyLru) {
             constexpr int32_t p3Chunk = 512;
             auto hitBitmap16 = order[permWords].ReinterpretCast<uint16_t>();
@@ -4957,22 +5746,22 @@ public:
         // uniqueHits counts the distinct hash entries matched during the tag
         // scan, so misses = uniqueCold - uniqueHits without rescanning keys[].
         misses = uniqueCold - uniqueHits;
-        if (int64_t(hits) + int64_t(misses) > int64_t(d.geometry[21]) || hits + misses > hot) error = hits + misses;
+        if (int64_t(hits) + int64_t(misses) > int64_t(d.maxUnionRows) || hits + misses > hot) error = hits + misses;
         if (error) { Publish(true); return; }
 
         // The union pass already resolved every cold token, and a slot is
         // assigned on the first reference, so this pass emits the final
         // output/attention directly instead of leaving it to a third pass.
         // The miss mask keeps the old path: it needs the finished hash.
-        const bool compact = d.geometry[23] != 0;
-        const uint64_t hostOut = d.pointers[10];
-        const uint64_t attentionOut = d.pointers[9];
-        const int64_t attentionStride = d.geometry[18];
-        const int32_t blockSpan = d.geometry[16];
-        const int64_t attentionGap = d.geometry[19];
-        const int64_t attentionCapacity = d.geometry[23];
+        const bool compact = d.attentionCapacity != 0;
+        const uint64_t hostOut = d.pResolved;
+        const uint64_t attentionOut = d.pAttention;
+        const int64_t attentionStride = d.attentionStride;
+        const int32_t blockSpan = d.hotBlockSize;
+        const int64_t attentionGap = d.attentionBlockStride;
+        const int64_t attentionCapacity = d.attentionCapacity;
         const bool emitFits = emitBase + 4 * kTile <= orderWords;
-        const bool emitInline = !d.pointers[15] && emitFits;
+        const bool emitInline = !d.pMissMask && emitFits;
         auto outTile = order[emitBase];
         auto hostTile = order[emitBase + kTile];
         auto rowOut = order[emitBase + 2 * kTile];
@@ -4980,16 +5769,17 @@ public:
         int32_t tagSlots[kTagBatch];
         int32_t rank = 0, buffered = 0, tagCount = 0;
         const int64_t swapBase = int64_t(first) * topk;
-        const bool bulkTagRmw = vecEmitGM && d.pointers[6] && d.pointers[12] && hot <= hashSize && misses > 128;
+        const bool bulkTagRmw = vecEmitGM && d.pTags && d.pSwapHost &&
+                                hot <= hashSize && misses > TagScatterThreshold(hot);
         if (vecEmitGM) {
             EmitHandoff(emitBase, vecEmitMask, vecEmitTagStage, bulkTagRmw);
             if (bulkTagRmw) {
                 // High-miss path: keys[0..hashSize) is dead after EmitHandoff
-                // (!d.pointers[15] guarantees Publish is not called). Patch the
+                // (!d.pMissMask guarantees Publish is not called). Patch the
                 // entire hot-tag row in UB from swap_host + perm and write back
                 // in one contiguous MTE3 transfer instead of thousands of 4B stores.
                 GlobalTensor<int32_t> swapHostG;
-                swapHostG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pointers[12]));
+                swapHostG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pSwapHost));
                 Sync<HardEvent::S_MTE2>();
                 DataCopyPad(keys, globalTags[tagRowBase],
                             DataCopyExtParams{1, uint32_t(hot * sizeof(int32_t)), 0, 0, 0},
@@ -5010,7 +5800,7 @@ public:
                         keysPtr[int32_t(permPtr[hot - 1 - (r + i)])] = ioPtr[i];
                     }
                 }
-                Store(d.pointers[6], tagRowBase, keys, uint32_t(hot));
+                Store(d.pTags, tagRowBase, keys, uint32_t(hot));
             }
         } else {
             if (emitBase + 5 * kTile <= orderWords) PreloadHotBlocks(order[emitBase + 4 * kTile]);
@@ -5040,8 +5830,8 @@ public:
                                     io.SetValue(kTile + buffered, physical);
                                     ++rank;
                                     if (++buffered == kTile || rank == misses) {
-                                        Store(d.pointers[12], swapBase + rank - buffered, io, buffered);
-                                        Store(d.pointers[13], swapBase + rank - buffered, io[kTile], buffered);
+                                        Store(d.pSwapHost, swapBase + rank - buffered, io, buffered);
+                                        Store(d.pSwapDevice, swapBase + rank - buffered, io[kTile], buffered);
                                         buffered = 0;
                                     }
                                     device = physical;
@@ -5061,7 +5851,7 @@ public:
                         }
                     }
                     if (!emitInline) continue;
-                    Store(d.pointers[8], int64_t(row) * topk + base, outTile, extent);
+                    Store(d.pPhysical, int64_t(row) * topk + base, outTile, extent);
                     Store(hostOut, int64_t(row) * topk + base, hostTile, extent);
                     if (attentionOut) {
                         int32_t kept = 0;
@@ -5092,18 +5882,18 @@ public:
                 // io[] may still hold buffered swap rows, so the per-row scalars
                 // use their own scratch slot.
                 rowOut.SetValue(0, count);
-                Store(d.pointers[11], int64_t(row) * d.geometry[20], rowOut, 1);
+                Store(d.pCounts, int64_t(row) * d.countsStride, rowOut, 1);
                 int32_t swaps = misses - (row - first) * topk;
                 swaps = swaps < 0 ? 0 : (swaps > topk ? topk : swaps);
                 rowOut.SetValue(0, swaps);
-                Store(d.pointers[14], row, rowOut, 1);
+                Store(d.pSwapCounts, row, rowOut, 1);
                 for (int32_t i = 0; i < 8; ++i) rowOut.SetValue(i, 0);
                 if (row == first) {
                     rowOut.SetValue(0, error);
                     rowOut.SetValue(1, error ? 0 : references - misses);
                     rowOut.SetValue(2, error ? 0 : misses);
                 }
-                Store(d.pointers[17], int64_t(row) * 8, rowOut, 8);
+                Store(d.pErrors, int64_t(row) * 8, rowOut, 8);
             }
             FlushTags(globalTags, tagStage, tagSlots, tagCount);
             hotBlkCached = false;
@@ -5111,10 +5901,13 @@ public:
         int32_t remaining = hot - hits - misses;
         // Write back globalLru using 2 x 4 KiB Ping-Pong buffers above perm[]
         // (order[permWords .. permWords + 2048), always <= 10 * kTile).
-        constexpr int32_t kLruOutChunk = 2048;  // 4 KiB = 1024 int32 words
+        constexpr int32_t kLruOutChunk = 2048;
+        constexpr int32_t kLruOutChunkWords = kLruOutChunk / int32_t(sizeof(int32_t) / sizeof(int16_t));
+        static_assert(2 * kLruOutChunkWords <= int32_t(kResolverArch22OrderScratchWords),
+                      "Legacy LRU ping-pong buffers exceed order scratch above perm[]");
         LocalTensor<int16_t> lruOutBufs[2] = {
             order[permWords].ReinterpretCast<int16_t>(),
-            order[permWords + 1024].ReinterpretCast<int16_t>(),
+            order[permWords + kLruOutChunkWords].ReinterpretCast<int16_t>(),
         };
         bool lruBusy[2] = {false, false};
         int32_t lruBufIdx = 0;
@@ -5143,7 +5936,7 @@ public:
             for (int32_t p = s3Start; p < endP; ++p) {
                 lruOutPtr[p - base] = permPtr[p - remPlusMiss];
             }
-            if (d.pointers[7]) {
+            if (d.pLru) {
                 SetFlag<HardEvent::S_MTE3>(kPingEv[lruBufIdx]);
                 WaitFlag<HardEvent::S_MTE3>(kPingEv[lruBufIdx]);
                 DataCopyPad(globalLru[lruRowBase + base], lruOut,
@@ -5164,24 +5957,28 @@ public:
 
     __aicore__ __attribute__((noinline)) void Publish(bool valid)
     {
+        auto keys = KeysT();
+        auto values = ValuesT();
+        auto order = OrderT();
+        auto io = IoT();
         // Recompute translations; never read another program's output or
         // scalar-cache data that has just been updated by MTE3. Descriptor
         // fields are hoisted into locals: the compiler cannot prove the
         // opaque UB tensor ops do not alias the descriptor, so every d.*
         // access would otherwise re-load UB inside the hot loop.
-        const bool compact = d.geometry[23] != 0;
-        const uint64_t logicalBase = d.pointers[0];
-        const int64_t logicalStride = d.geometry[4];
-        const uint64_t deviceOut = d.pointers[8];
-        const uint64_t stagingBase = d.pointers[8];
-        const uint64_t hostOut = d.pointers[10];
-        const uint64_t attentionOut = d.pointers[9];
-        const int64_t attentionStride = d.geometry[18];
-        const int32_t blockSpan = d.geometry[16];
-        const int64_t attentionGap = d.geometry[19];
-        const int64_t attentionCapacity = d.geometry[23];
-        const uint64_t maskOut = d.pointers[15];
-        const bool byteMask = d.geometry[24] != 0;
+        const bool compact = d.attentionCapacity != 0;
+        const uint64_t logicalBase = d.pLogical;
+        const int64_t logicalStride = d.logicalStride;
+        const uint64_t deviceOut = d.pPhysical;
+        const uint64_t stagingBase = d.pPhysical;
+        const uint64_t hostOut = d.pResolved;
+        const uint64_t attentionOut = d.pAttention;
+        const int64_t attentionStride = d.attentionStride;
+        const int32_t blockSpan = d.hotBlockSize;
+        const int64_t attentionGap = d.attentionBlockStride;
+        const int64_t attentionCapacity = d.attentionCapacity;
+        const uint64_t maskOut = d.pMissMask;
+        const bool byteMask = d.byteMissMask != 0;
         if (!valid) {
             // Vectorized empty-row fill for idle DP ranks / padded rows / invalid state:
             // eliminates scalar per-element Publish(false) stalls (~653 us -> ~15 us).
@@ -5196,16 +5993,16 @@ public:
             if (deviceOut) devG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(deviceOut));
             if (hostOut) hostG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(hostOut));
             if (attentionOut) attnG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(attentionOut));
-            if (d.pointers[11]) vcG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pointers[11]));
-            if (d.pointers[14]) scG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pointers[14]));
-            if (d.pointers[17]) errG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pointers[17]));
+            if (d.pCounts) vcG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pCounts));
+            if (d.pSwapCounts) scG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pSwapCounts));
+            if (d.pErrors) errG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pErrors));
             GlobalTensor<uint8_t> maskB;
             GlobalTensor<int32_t> maskW;
             if (maskOut) {
                 if (byteMask) maskB.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t *>(maskOut));
                 else maskW.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(maskOut));
             }
-            const int64_t vcStride = d.geometry[20];
+            const int64_t vcStride = d.countsStride;
             for (int32_t row = first; row < end; ++row) {
                 for (int32_t base = 0; base < topk; base += negChunk) {
                     const uint32_t bytes = uint32_t((topk - base < negChunk ? topk - base : negChunk) * sizeof(int32_t));
@@ -5231,13 +6028,13 @@ public:
                         }
                     }
                 }
-                if (d.pointers[11]) {
+                if (d.pCounts) {
                     DataCopyPad(vcG[int64_t(row) * vcStride], zeroBuf, DataCopyExtParams{1, uint32_t(sizeof(int32_t)), 0, 0, 0});
                 }
-                if (d.pointers[14]) {
+                if (d.pSwapCounts) {
                     DataCopyPad(scG[row], zeroBuf, DataCopyExtParams{1, uint32_t(sizeof(int32_t)), 0, 0, 0});
                 }
-                if (d.pointers[17]) {
+                if (d.pErrors) {
                     DataCopyPad(errG[int64_t(row) * 8], zeroBuf, DataCopyExtParams{1, uint32_t(8 * sizeof(int32_t)), 0, 0, 0});
                 }
             }
@@ -5321,23 +6118,23 @@ public:
                 }
                 count = compactCount;
             }
-            Scalar(d.pointers[11], int64_t(row) * d.geometry[20], count);
+            Scalar(d.pCounts, int64_t(row) * d.countsStride, count);
             int32_t swaps = misses - (row - first) * topk;
             swaps = swaps < 0 ? 0 : (swaps > topk ? topk : swaps);
-            Scalar(d.pointers[14], row, error ? 0 : swaps);
+            Scalar(d.pSwapCounts, row, error ? 0 : swaps);
             for (int32_t i = 0; i < 8; ++i) io.SetValue(i, 0);
             if (row == first) {
                 io.SetValue(0, error);
                 io.SetValue(1, error ? 0 : references - misses);
                 io.SetValue(2, error ? 0 : misses);
             }
-            Store(d.pointers[17], int64_t(row) * 8, io, 8);
+            Store(d.pErrors, int64_t(row) * 8, io, 8);
         }
     }
 
 private:
-    const HiSparseArch22Descriptor &d;
-    int32_t rows, topk, hot, hashSize, permWords, orderWords, valuesBytes, extraWords = 0;
+    HiSparseArch22Params d;
+    int32_t rows, topk, hot, hashSize, permWords, workWords = 0, orderWords = 0, valuesBytes, extraWords = 0;
     int32_t first = 0, end = 0, request = -1, state = -1;
     int32_t references = 0, uniqueCold = 0, misses = 0, error = 0;
     bool hotBlkCached = false;
@@ -5347,9 +6144,8 @@ private:
     uint32_t hashKeepShift = 0;
     // Last valid page/block-table entries cached by Translate/Physical.
     int32_t reqCol = -1, reqPage = 0, stCol = -1, stPage = 0, blkCol = -1, blkPage = 0;
-    TBuf<TPosition::VECCALC> keysBuffer, valuesBuffer, orderBuffer, ioBuffer, extraBuffer;
-    LocalTensor<int32_t> keys, order, io, extra, hotBlkCache;
-    LocalTensor<int16_t> values;
+    static constexpr uint32_t kKeysAddr = 0U;
+    uint32_t valuesAddr = 0, ioAddr = 0, workAddr = 0, orderAddr = 0, extraAddr = 0, hotBlkCacheAddr = 0;
 };
 
 }  // namespace

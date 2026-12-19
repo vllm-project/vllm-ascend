@@ -14,10 +14,18 @@ namespace vllm_ascend::hisparse {
 
 inline bool is_arch22_soc()
 {
-    // Runtime SoC dispatch, the same pattern as the tiling stage; the only
-    // registered non-arch22 target is the Ascend950 SIMT family.
-    const char* socName = aclrtGetSocName();
-    return (socName == nullptr) || (std::string(socName).find("Ascend950") == std::string::npos);
+    // Match TileResolve's platform_ascendc::SocVersion whitelist (ASCEND910B / ASCEND910_93).
+    static const bool cached = []() -> bool {
+        const char* socName = aclrtGetSocName();
+        auto* platform = platform_ascendc::PlatformAscendCManager::GetInstance(socName);
+        if (platform != nullptr) {
+            const auto socVersion = platform->GetSocVersion();
+            return socVersion == platform_ascendc::SocVersion::ASCEND910B ||
+                   socVersion == platform_ascendc::SocVersion::ASCEND910_93;
+        }
+        return (socName == nullptr) || (std::string(socName).find("Ascend950") == std::string::npos);
+    }();
+    return cached;
 }
 
 inline void validate_resolver_scratch(int64_t hot, int64_t union_rows)
@@ -26,7 +34,8 @@ inline void validate_resolver_scratch(int64_t hot, int64_t union_rows)
     // platform-specific UB budget again at launch time. One body serves both
     // targets: the scratch formulas are constexpr and selected by the runtime
     // SoC name, exactly like the tiling dispatch.
-    TORCH_CHECK(union_rows > 0 && union_rows <= hot && hot <= 32768,
+    TORCH_CHECK(union_rows > 0 && union_rows <= hot &&
+                    hot <= static_cast<int64_t>(kResolverMaxHotSlots),
                 "HiSparse union must fit the hot cache and int16 LRU slots");
     uint64_t platform_ub_bytes = 0;
     auto* platform = platform_ascendc::PlatformAscendCManager::GetInstance(aclrtGetSocName());
@@ -92,12 +101,17 @@ inline void resolve_residency(
     const int64_t miss_mask_bytes = static_cast<int64_t>(miss_mask.has_value() && miss_mask->element_size() == 1);
     const bool arch22 = is_arch22_soc();
     const bool may_alloc_coop_workspace =
-        hot_block_size == 128 && source_block_size == 128 && resident_block_size == 128 &&
-        topk >= 512 && (topk % 512 == 0) &&
-        dgi.size(1) >= 512 && (dgi.size(1) % 512 == 0) &&
+        hot_block_size == static_cast<int64_t>(kResolverArch22FastBlockSize) &&
+        source_block_size == static_cast<int64_t>(kResolverArch22FastBlockSize) &&
+        resident_block_size == static_cast<int64_t>(kResolverArch22FastBlockSize) &&
+        topk >= static_cast<int64_t>(kResolverArch22VecChunk) &&
+        (topk % static_cast<int64_t>(kResolverArch22VecChunk) == 0) &&
+        dgi.size(1) >= static_cast<int64_t>(kResolverArch22VecChunk) &&
+        (dgi.size(1) % static_cast<int64_t>(kResolverArch22VecChunk) == 0) &&
         source.has_value() && resident.has_value() &&
         attention.has_value() && swap_host.has_value() && !miss_mask.has_value() &&
-        resident_null_block >= 0 && resident_null_block < 16777216;
+        resident_null_block >= 0 &&
+        resident_null_block < static_cast<int64_t>(kResolverFp32ExactLimit);
     if (arch22 && (stats_t.defined() || may_alloc_coop_workspace)) {
         // Submit queued side-stream waits before EXEC_NPU_CMD or arch22 stats reduction allocates graph temporaries.
         c10_npu::getCurrentNPUStream().stream();
