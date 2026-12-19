@@ -42,7 +42,7 @@ variants:
       - '--gpu-memory-utilization'
       - '0.9'
       - '--additional-config'
-      - '{"ascend_compilation_config": {"fuse_norm_quant": false,"enable_npu_graph_ex":false}}'
+      - '{"ascend_compilation_config": {"fuse_norm_quant": false,"enable_npugraph_ex":false}}'
       - '--compilation-config'
       - '{"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1,4]}'
     extra_env:
@@ -76,7 +76,7 @@ guide_sections:
       --dtype float16 \
       --max-model-len 4096 \
       --gpu-memory-utilization 0.9 \
-      --additional-config '{"ascend_compilation_config": {"fuse_norm_quant": false,"enable_npu_graph_ex":false}}' \
+      --additional-config '{"ascend_compilation_config": {"fuse_norm_quant": false,"enable_npugraph_ex":false}}' \
       --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1,4]}' \
       --port 8000
     ```
