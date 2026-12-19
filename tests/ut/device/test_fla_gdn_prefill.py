@@ -23,7 +23,8 @@ kernel, verifying the optimized parameter contract:
 * q/k normalization is delegated to the kernel (use_qk_l2norm_in_kernel=True);
 * beta arrives already sigmoided from fused_gdn_gating, so the kernel must not
   apply it again (use_beta_sigmoid_in_kernel=False);
-* the recurrent state keeps its [N, Hv, Dk, Dv] layout (state_v_first=True);
+* the recurrent state is passed to the kernel as [N, Hv, Dk, Dv] (state_v_first=False)
+  and returned to callers in V-first [N, Hv, Dv, Dk] layout;
 * use_exp2=False, disable_recompute=False for the A2/A3 optimized path.
 """
 
@@ -99,7 +100,7 @@ class TestFlaGdnPrefillAdaptor(TestCase):
         # kernel would double-sigmoid the values.
         self.assertFalse(call["use_beta_sigmoid_in_kernel"])
         self.assertFalse(call["disable_recompute"])
-        self.assertTrue(call["state_v_first"])
+        self.assertFalse(call["state_v_first"])
         self.assertFalse(call["allow_neg_eigval"])
         self.assertTrue(call["output_final_state"])
         self.assertEqual(call["layout"], "BSND")
@@ -157,25 +158,29 @@ class TestFlaGdnPrefillAdaptor(TestCase):
         self.assertEqual(calls[0]["layout"], "BSND")
 
     # ------------------------------------------------------------------ #
-    # 3. State passthrough: state_v_first=True, no transpose, no copy.   #
+    # 3. Boundary states: transpose into (K, V) and back to caller layout.#
     # ------------------------------------------------------------------ #
-    def test_recurrent_state_is_passed_through_untransposed(self):
-        """initial_state must reach the kernel as-is (state_v_first=True)."""
+    def test_boundary_state_is_transposed_to_and_from_v_first_false(self):
+        """initial_state reaches the kernel in (K, V) and comes back in (V, K)."""
         from vllm_ascend.device.device_op import BaseDeviceAdaptor
 
-        state = make_state(fill=7.0)
-        original_ptr = state.data_ptr()
-
+        state = torch.arange(STATE_SLOTS * HV * HEAD_DIM * HEAD_DIM).reshape(
+            STATE_SLOTS, HV, HEAD_DIM, HEAD_DIM
+        ).to(torch.bfloat16)
+        original_state = state.clone()
         calls = []
 
         def fused_fwd(q_in, k_in, v_in, g_in, beta_in, **kwargs):
             calls.append(kwargs)
-            self.assertEqual(kwargs["initial_state"].data_ptr(), original_ptr)
             return torch.zeros_like(q_in), kwargs["initial_state"].clone()
 
         q, k, v, g, beta = make_inputs()
         output, final = BaseDeviceAdaptor.fla_gdn_prefill(q, k, v, g, beta, state, 0.125, make_meta(), fused_fwd)
-        self.assertTrue(torch.equal(final, state))
+        self.assertFalse(calls[0]["state_v_first"])
+        self.assertTrue(calls[0]["initial_state"].is_contiguous())
+        torch.testing.assert_close(calls[0]["initial_state"], state.transpose(-2, -1))
+        torch.testing.assert_close(final, state)
+        torch.testing.assert_close(state, original_state)
 
     # ------------------------------------------------------------------ #
     # 4. keep_meta: scatter kept segments, preserve empty ones.           #
@@ -205,7 +210,9 @@ class TestFlaGdnPrefillAdaptor(TestCase):
         def fused_fwd(q_in, k_in, v_in, g_in, beta_in, **kwargs):
             self.assertEqual(kwargs["cu_seqlens"], (0, 33, 98))
             self.assertEqual(kwargs["initial_state"].shape[0], 2)
-            torch.testing.assert_close(kwargs["initial_state"], original_state[[1, 3]])
+            torch.testing.assert_close(
+                kwargs["initial_state"], original_state[[1, 3]].transpose(-2, -1)
+            )
             return torch.zeros_like(q_in), kernel_final
 
         output, final = BaseDeviceAdaptor.fla_gdn_prefill(q, k, v, gate, raw_beta, state, 0.125, meta, fused_fwd)
@@ -314,7 +321,9 @@ class TestFlaGdnPrefillAdaptor(TestCase):
             for actual in (q, k, v):
                 self.assertTrue(actual.is_contiguous())
             torch.testing.assert_close(beta, raw_beta)
-            torch.testing.assert_close(kwargs["initial_state"], original_state[[1, 3]])
+            torch.testing.assert_close(
+                kwargs["initial_state"], original_state[[1, 3]].transpose(-2, -1)
+            )
             self.assertEqual(kwargs["cu_seqlens"], (0, 33, 98))
             return qkv.clone(), kwargs["initial_state"] + 1000
 
