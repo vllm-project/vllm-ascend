@@ -1,0 +1,6 @@
+pr: 26142
+entries:
+  - category: performance
+    text: >-
+      Qwen3.5 eager TP8 prefill on eight A5 NPUs can now overlap BF16 attention output projection
+      with ReduceScatter for 16,384-token chunks when sequence parallelism and HCCL_OP_EXPANSION_MODE=CCU_SCHED are enabled.
