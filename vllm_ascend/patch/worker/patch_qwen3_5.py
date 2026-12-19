@@ -44,6 +44,7 @@ from vllm_ascend.models.qwen_gdn_recoverssm import (
     gdn_mamba_state_dtype_from_config,
     gdn_mamba_state_shape_from_config,
 )
+from vllm_ascend.ops.gdn_agmm import try_gdn_agmm
 from vllm_ascend.ops.gdn_checkpoint import initialize_gdn_checkpoints
 
 _GDN_PATCH_TARGET = _GDNBaseCls
@@ -230,14 +231,22 @@ class AscendQwen3_5DecoderLayer(Qwen3_5DecoderLayer):
         else:
             hidden_states, residual = self.input_layernorm(hidden_states, residual)
 
-        if use_sp:
+        fused_input = None
+        if use_sp and self.layer_type == "linear_attention":
+            fused_input = try_gdn_agmm(self.linear_attn, hidden_states, full_num_tokens)
+        if use_sp and fused_input is None:
             # Attention (full and GDN) needs the full token sequence; the
             # sequence-parallel output projection above it leaves partial
             # sums that the reduce-scatter below completes on the shard.
             hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
 
         if self.layer_type == "linear_attention":
-            hidden_states = self.linear_attn(hidden_states=hidden_states)
+            if fused_input is None:
+                hidden_states = self.linear_attn(hidden_states=hidden_states)
+            else:
+                # The BA projection still needs the gathered input.
+                hidden_states = self.linear_attn(hidden_states=fused_input[0], projected_qkvz=fused_input[1])
+                del fused_input
         elif self.layer_type == "full_attention":
             hidden_states = self.self_attn(
                 hidden_states=hidden_states,
