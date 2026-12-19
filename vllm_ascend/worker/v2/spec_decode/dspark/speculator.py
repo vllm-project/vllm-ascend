@@ -326,6 +326,29 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
 
     _update_draft_attn_metadata = update_draft_attn_metadata
 
+    def _store_hidden_states(
+        self,
+        num_tokens: int,
+        last_hidden_states: torch.Tensor,
+        aux_hidden_states: list[torch.Tensor] | None,
+        num_graph_tokens: int = 0,
+    ) -> None:
+        chunk_size = getattr(self.model, "aux_projection_chunk_size", None)
+        if num_graph_tokens or not aux_hidden_states or not chunk_size or num_tokens <= chunk_size:
+            return super()._store_hidden_states(num_tokens, last_hidden_states, aux_hidden_states, num_graph_tokens)
+
+        # Let the first cat determine the promoted dtype. Reuse its storage
+        # on the same stream, including for the shorter final chunk.
+        packed: torch.Tensor | None = None
+        for start in range(0, num_tokens, chunk_size):
+            end = min(start + chunk_size, num_tokens)
+            packed = torch.cat(
+                [h[start:end] for h in aux_hidden_states],
+                dim=-1,
+                out=packed[: end - start] if packed is not None else None,
+            )
+            self.hidden_states[start:end].copy_(self.model.combine_hidden_states(packed.to(self.dtype)))
+
     def propose(
         self,
         input_batch: InputBatch,
