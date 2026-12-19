@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
-"""Unit tests for the 310P kernel-granular block-table layout."""
+"""Unit tests for the 310P manager-granular block-table layout."""
 
 from unittest.mock import MagicMock, patch
 
@@ -20,7 +20,6 @@ def test_block_tables_use_cpu_metadata_for_gather_and_slot_mapping(_pin_memory) 
         max_num_batched_tokens=8,
         max_num_blocks_per_group=[4],
         device=torch.device("cpu"),
-        kernel_block_sizes=[4],
     )
     block_tables.append_block_ids(0, ([10, 11],), overwrite=True)
     block_tables.append_block_ids(1, ([20],), overwrite=True)
@@ -43,17 +42,28 @@ def test_block_tables_use_cpu_metadata_for_gather_and_slot_mapping(_pin_memory) 
 
 
 @patch("vllm_ascend._310p.worker.v2.block_table.is_pin_memory_available", return_value=False)
-def test_block_table_expands_logical_blocks_to_310p_kernel_blocks(_pin_memory) -> None:
+def test_block_table_keeps_manager_blocks_and_computes_equivalent_slots(_pin_memory) -> None:
     block_tables = Ascend310PBlockTables(
         block_sizes=[128],
         max_num_reqs=1,
-        max_num_batched_tokens=2,
+        max_num_batched_tokens=4,
         max_num_blocks_per_group=[1],
         device=torch.device("cpu"),
-        kernel_block_sizes=[64],
     )
     block_tables.append_block_ids(0, ([7],), overwrite=True)
-    assert block_tables.block_tables_cpu[0][0, :2].tolist() == [14, 15]
+    assert block_tables.block_tables_cpu[0][0, :1].tolist() == [7]
+
+    slots = block_tables.compute_slot_mappings(
+        np.array([0], dtype=np.int32),
+        np.array([0, 4], dtype=np.int32),
+        np.array([0, 63, 64, 127], dtype=np.int64),
+        num_tokens_padded=4,
+    )
+    # Manager block 7 spans contiguous 64-token kernel blocks 14 and 15.
+    torch.testing.assert_close(
+        slots,
+        torch.tensor([[7 * 128, 7 * 128 + 63, 7 * 128 + 64, 7 * 128 + 127]], dtype=torch.int32),
+    )
 
 
 @pytest.mark.skipif(
@@ -62,18 +72,29 @@ def test_block_table_expands_logical_blocks_to_310p_kernel_blocks(_pin_memory) -
 )
 @pytest.mark.parametrize("for_capture", [False, True])
 @patch("vllm_ascend._310p.worker.v2.block_table.is_pin_memory_available", return_value=False)
-def test_attention_metadata_uses_preexpanded_310p_block_table(_pin_memory, for_capture: bool) -> None:
+def test_attention_group_maps_310p_manager_block_table(_pin_memory, for_capture: bool) -> None:
+    from vllm.v1.attention.backend import CommonAttentionMetadata
+
     block_tables = Ascend310PBlockTables(
         block_sizes=[128],
         max_num_reqs=1,
         max_num_batched_tokens=2,
         max_num_blocks_per_group=[1],
         device=torch.device("cpu"),
-        kernel_block_sizes=[64],
     )
     block_tables.append_block_ids(0, ([7],), overwrite=True)
-    (kernel_block_table,) = block_tables.gather_block_tables(np.array([0]), num_reqs_padded=1)
-    common_metadata = MagicMock(block_table_tensor=kernel_block_table)
+    (manager_block_table,) = block_tables.gather_block_tables(np.array([0]), num_reqs_padded=1)
+    common_metadata = CommonAttentionMetadata(
+        query_start_loc=torch.tensor([0, 2], dtype=torch.int32),
+        query_start_loc_cpu=torch.tensor([0, 2], dtype=torch.int32),
+        seq_lens=torch.tensor([2], dtype=torch.int32),
+        num_reqs=1,
+        num_actual_tokens=2,
+        max_query_len=2,
+        max_seq_len=128,
+        block_table_tensor=manager_block_table,
+        slot_mapping=torch.tensor([7 * 128, 7 * 128 + 1], dtype=torch.int32),
+    )
     builder = MagicMock()
     group = AttentionGroup(
         backend=MagicMock(),
@@ -81,9 +102,10 @@ def test_attention_metadata_uses_preexpanded_310p_block_table(_pin_memory, for_c
         kv_cache_spec=MagicMock(block_size=128),
         kv_cache_group_id=0,
         kernel_block_size=64,
+        kernel_block_table=torch.zeros((1, 1, 2), dtype=torch.int32),
+        kernel_block_offsets=torch.arange(2, dtype=torch.int32),
         metadata_builders=[builder],
     )
-    builder.block_table_is_kernel_granular = True
 
     if for_capture:
         group.build_metadata_for_cudagraph_capture(common_metadata)
@@ -92,5 +114,4 @@ def test_attention_metadata_uses_preexpanded_310p_block_table(_pin_memory, for_c
         group.build_metadata(common_metadata)
         _, received_metadata = builder.build.call_args.args
 
-    assert received_metadata.block_table_tensor is kernel_block_table
     assert received_metadata.block_table_tensor.tolist() == [[14, 15]]

@@ -9,6 +9,7 @@ from unittest.mock import MagicMock, Mock, patch
 import numpy as np
 import pytest
 import torch
+from vllm.v1.worker.utils import AttentionGroup
 
 import vllm_ascend._310p.worker.v2.model_runner as model_runner_module
 from vllm_ascend._310p.worker.v2.model_runner import NPUModelRunner310V2
@@ -67,6 +68,7 @@ def test_runner_binds_materialized_kv_cache(monkeypatch) -> None:
     runner = MagicMock()
     runner.device = torch.device("cpu")
     runner.max_model_len = 512
+    runner.max_num_reqs = 2
     runner.speculator = None
     runner.compilation_config.static_forward_context = layers
     runner._allocate_kv_cache_tensors.return_value = caches
@@ -76,7 +78,8 @@ def test_runner_binds_materialized_kv_cache(monkeypatch) -> None:
     )
 
     monkeypatch.setattr(model_runner_module, "init_attn_backend", Mock(return_value=([], MagicMock(), [128])))
-    monkeypatch.setattr(model_runner_module, "Ascend310PBlockTables", Mock())
+    block_tables = SimpleNamespace(input_block_tables=[torch.zeros((2, 2), dtype=torch.int32)])
+    monkeypatch.setattr(model_runner_module, "Ascend310PBlockTables", Mock(return_value=block_tables))
     monkeypatch.setattr(model_runner_module, "initialize_mamba_ssu_backend", Mock())
     monkeypatch.setattr(model_runner_module, "ModelAclGraphManager310", Mock())
     monkeypatch.setattr(model_runner_module, "check_attention_cp_compatibility", Mock())
@@ -749,34 +752,57 @@ def test_copy_kv_cache_blocks_flattens_mamba_lists() -> None:
     assert copies_arg is copies
 
 
-def test_initialize_kv_cache_marks_310p_target_and_draft_groups(monkeypatch) -> None:
-    target_group = SimpleNamespace(metadata_builders=[SimpleNamespace()])
-    draft_group = SimpleNamespace(metadata_builders=[SimpleNamespace()])
+def test_310p_kernel_block_table_is_contiguous_when_manager_width_is_odd() -> None:
+    group = AttentionGroup(
+        backend=MagicMock(),
+        layer_names=["layer"],
+        kv_cache_spec=MagicMock(block_size=192),
+        kv_cache_group_id=0,
+        kernel_block_size=64,
+        kernel_block_table=torch.zeros((1, 2, 12), dtype=torch.int32),
+        kernel_block_offsets=torch.arange(3, dtype=torch.int32),
+    )
+    model_runner_module._initialize_310p_kernel_block_table_buffers([group], 3, [3])
+
+    manager_table = torch.tensor([[2, 3, 6], [5, 8, 10]], dtype=torch.int32)
+    mapped = group.map_to_kernel_block_table(manager_table)
+    assert mapped.is_contiguous()
+    assert mapped.tolist() == [[6, 7, 8, 9, 10, 11, 18, 19, 20], [15, 16, 17, 24, 25, 26, 30, 31, 32]]
+
+
+def test_initialize_kv_cache_initializes_310p_kernel_block_table_buffers(monkeypatch) -> None:
+    target_group = SimpleNamespace(
+        kv_cache_spec=SimpleNamespace(block_size=128),
+        kv_cache_group_id=0,
+        kernel_block_size=64,
+        kernel_block_table=torch.zeros((1, 2, 4), dtype=torch.int32),
+    )
+    draft_group = SimpleNamespace(
+        kv_cache_spec=SimpleNamespace(block_size=128),
+        kv_cache_group_id=0,
+        kernel_block_size=64,
+        kernel_block_table=torch.zeros((1, 2, 4), dtype=torch.int32),
+    )
     target_groups = [[target_group]]
     runner = MagicMock()
     runner.device = torch.device("cpu")
     runner.max_model_len = 512
+    runner.max_num_reqs = 4
     runner.speculator = MagicMock(spec=model_runner_module.DraftModelSpeculator)
     kv_cache_config = SimpleNamespace(
-        kv_cache_groups=[SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=256), uses_slot_mapping=True)],
+        kv_cache_groups=[SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=128), uses_slot_mapping=True)],
         needs_kv_cache_zeroing=False,
     )
-
-    def set_draft_attn(model_state, config, block_tables, input_buffers, attn_groups, *, kernel_block_sizes=None):
-        assert block_tables is runner.block_tables
-        assert attn_groups is target_groups
-        runner.speculator.attn_groups = [[draft_group]]
+    mock_block_tables = SimpleNamespace(input_block_tables=[torch.zeros((4, 6), dtype=torch.int32)])
+    runner.speculator.attn_groups = [[draft_group]]
 
     def init_draft_graph(cudagraph_mode):
-        assert target_group.metadata_builders[0].block_table_is_kernel_granular
-        assert draft_group.metadata_builders[0].block_table_is_kernel_granular
+        assert target_group.kernel_block_table.shape == (1, 4, 12)
+        assert draft_group.kernel_block_table.shape == (1, 4, 12)
 
-    runner.speculator.set_attn.side_effect = set_draft_attn
     runner.speculator.init_cudagraph_manager.side_effect = init_draft_graph
-    monkeypatch.setattr(
-        model_runner_module, "init_attn_backend", Mock(return_value=(target_groups, MagicMock(), [128]))
-    )
-    monkeypatch.setattr(model_runner_module, "Ascend310PBlockTables", Mock())
+    monkeypatch.setattr(model_runner_module, "init_attn_backend", Mock(return_value=(target_groups, MagicMock(), [64])))
+    monkeypatch.setattr(model_runner_module, "Ascend310PBlockTables", Mock(return_value=mock_block_tables))
     monkeypatch.setattr(model_runner_module, "initialize_mamba_ssu_backend", Mock())
     monkeypatch.setattr(model_runner_module, "ModelAclGraphManager310", Mock())
     monkeypatch.setattr(model_runner_module, "check_attention_cp_compatibility", Mock())
@@ -785,7 +811,14 @@ def test_initialize_kv_cache_marks_310p_target_and_draft_groups(monkeypatch) -> 
     monkeypatch.setattr(model_runner_module, "get_kv_connector", Mock())
 
     NPUModelRunner310V2.initialize_kv_cache(runner, kv_cache_config)
-
+    runner.speculator.set_attn.assert_called_once_with(
+        runner.model_state,
+        runner.kv_cache_config,
+        runner.block_tables,
+        runner.input_buffers,
+        target_groups,
+        kernel_block_sizes=[64],
+    )
     runner.speculator.init_cudagraph_manager.assert_called_once()
 
 
@@ -820,8 +853,10 @@ def test_kv_cache_allocation_uses_separate_nz_k_and_v() -> None:
     runner = object.__new__(NPUModelRunner310V2)
     runner.device = torch.device("cpu")
     runner.cache_config = SimpleNamespace(cache_dtype="auto")
-    runner.kernel_block_sizes = [64]
-    runner.attn_groups = [[SimpleNamespace(backend=FakeBackend, layer_names=["model.layers.0.self_attn"])]]
+    runner.kernel_block_sizes = [128]
+    runner.attn_groups = [
+        [SimpleNamespace(backend=FakeBackend, kernel_block_size=64, layer_names=["model.layers.0.self_attn"])]
+    ]
 
     allocations = []
 
@@ -837,6 +872,7 @@ def test_kv_cache_allocation_uses_separate_nz_k_and_v() -> None:
         caches = runner._allocate_kv_cache_tensors(kv_cache_config, {})
 
     k_cache, v_cache = caches["model.layers.0.self_attn"]
+    assert k_cache.shape == v_cache.shape == (4, 16, 64, 16)
     assert k_cache.data_ptr() != v_cache.data_ptr()
     assert len(allocations) == 2
     assert all(allocation[3] == model_runner_module.ACL_FORMAT_FRACTAL_NZ for allocation in allocations)
@@ -894,7 +930,7 @@ def test_main_attention_descriptor_allocates_private_kv_per_layer() -> None:
     runner.device = torch.device("cpu")
     runner.cache_config = SimpleNamespace(cache_dtype="auto")
     runner.kernel_block_sizes = [64]
-    runner.attn_groups = [[SimpleNamespace(backend=FakeBackend, layer_names=layer_names)]]
+    runner.attn_groups = [[SimpleNamespace(backend=FakeBackend, kernel_block_size=None, layer_names=layer_names)]]
     allocations = []
 
     def empty_with_format(*, size, dtype, device, acl_format):
@@ -950,55 +986,31 @@ def test_worker_selects_v2_runner_on_310p() -> None:
 
 
 @pytest.mark.parametrize(
-    ("block_sizes", "head_sizes", "expected_kernel_size"),
-    [([64], [128], 64), ([128], [128], 128), ([128], [256], 64), ([256], [128], 128), ([128, 64], [128, 128], 64)],
+    ("manager_block_size", "head_sizes", "expected_kernel_size"),
+    [
+        (64, [128], 64),
+        (256, [128], 128),
+        (128, [128, 256], 64),
+    ],
 )
-def test_adjust_kernel_block_sizes_respects_physical_blocks(block_sizes, head_sizes, expected_kernel_size):
-    class FakeAttentionSpec:
-        def __init__(self, block_size, head_size):
-            self.block_size = block_size
-            self.head_size = head_size
+def test_310p_select_common_block_size_respects_head_size_limit(
+    manager_block_size: int, head_sizes: list[int], expected_kernel_size: int
+) -> None:
+    from vllm.v1.worker.utils import select_common_block_size
 
-    from vllm_ascend.core import kv_cache_compat
+    from vllm_ascend._310p.attention.attention_v1 import AscendAttentionBackend310
 
-    class FakeUniformTypeKVCacheSpecs:
-        def __init__(self, specs):
-            self.kv_cache_specs = dict(enumerate(specs))
-
-    specs = [FakeAttentionSpec(b, h) for b, h in zip(block_sizes, head_sizes)]
-    group_spec = specs[0] if len(specs) == 1 else FakeUniformTypeKVCacheSpecs(specs)
-    runner = object.__new__(NPUModelRunner310V2)
-    runner.kernel_block_sizes = [128]
-    runner.attn_groups = [
-        [SimpleNamespace(backend=SimpleNamespace(get_supported_kernel_block_sizes=lambda: [128, 64]))]
-    ]
-    config = SimpleNamespace(
-        kv_cache_groups=[SimpleNamespace(kv_cache_spec=group_spec, layer_names=list(range(len(specs))))]
-    )
-    with (
-        patch.object(model_runner_module, "AttentionSpec", FakeAttentionSpec),
-        patch.object(kv_cache_compat, "UniformTypeKVCacheSpecs", FakeUniformTypeKVCacheSpecs),
-    ):
-        runner._adjust_kernel_block_sizes(config)
-    assert runner.kernel_block_sizes == [expected_kernel_size]
-    assert all(b % expected_kernel_size == 0 for b in block_sizes)
+    specs = [SimpleNamespace(block_size=manager_block_size, head_size=h) for h in head_sizes]
+    backends = [AscendAttentionBackend310] * len(specs)
+    selected = select_common_block_size(manager_block_size, backends, specs)
+    assert selected == expected_kernel_size
 
 
-def test_adjust_kernel_block_sizes_rejects_incompatible_physical_blocks():
-    class FakeAttentionSpec:
-        block_size = 96
-        head_size = 128
+def test_310p_select_common_block_size_rejects_incompatible_block_size() -> None:
+    from vllm.v1.worker.utils import select_common_block_size
 
-    runner = object.__new__(NPUModelRunner310V2)
-    runner.kernel_block_sizes = [128]
-    runner.attn_groups = [
-        [SimpleNamespace(backend=SimpleNamespace(get_supported_kernel_block_sizes=lambda: [128, 64]))]
-    ]
-    config = SimpleNamespace(
-        kv_cache_groups=[SimpleNamespace(kv_cache_spec=FakeAttentionSpec(), layer_names=["layer"])]
-    )
-    with (
-        patch.object(model_runner_module, "AttentionSpec", FakeAttentionSpec),
-        pytest.raises(NotImplementedError, match="divides every attention cache block size"),
-    ):
-        runner._adjust_kernel_block_sizes(config)
+    from vllm_ascend._310p.attention.attention_v1 import AscendAttentionBackend310
+
+    spec = SimpleNamespace(block_size=96, head_size=128)
+    with pytest.raises(ValueError, match="No common block size"):
+        select_common_block_size(96, [AscendAttentionBackend310], [spec])

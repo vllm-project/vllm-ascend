@@ -22,6 +22,7 @@ import torch
 from tests.ut.base import TestBase
 from vllm_ascend._310p import kv_block_zeroer
 from vllm_ascend._310p.kv_block_zeroer import AscendKVBlockZeroer310
+from vllm_ascend._310p.worker.v2.kv_block_zeroer import AscendKVBlockZeroer310V2
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
 
 
@@ -116,3 +117,32 @@ class TestAscendKVBlockZeroer310(TestBase):
         self.assertTrue(torch.all(kv[:2] == 1))
         self.assertTrue(torch.all(kv[2:4] == 0))
         self.assertTrue(torch.all(kv[4:] == 1))
+
+    def test_zero_block_ids_uses_per_group_page_ratio(self):
+        groups = []
+        context = {}
+        for group_id, (head_size, kernel_size) in enumerate(((128, None), (256, 64))):
+            name = f"layer_{group_id}"
+            spec = FullAttentionSpec(block_size=128, num_kv_heads=2, head_size=head_size, dtype=torch.float16)
+            groups.append(
+                SimpleNamespace(
+                    kv_cache_spec=spec, kv_cache_group_id=group_id, kernel_block_size=kernel_size, layer_names=[name]
+                )
+            )
+            context[name] = SimpleNamespace(kv_cache=(torch.ones(6, 2, 3), torch.ones(6, 2, 3)))
+
+        zeroer = AscendKVBlockZeroer310V2(torch.device("cpu"), pin_memory=False)
+        zeroer.init_meta(
+            attn_groups_iter=groups,
+            kernel_block_sizes=[128, 128],
+            cache_dtype="float16",
+            runner_only_attn_layers=set(),
+            static_forward_context=context,
+        )
+        zeroer.zero_block_ids([1])
+
+        for name, pages in (("layer_0", slice(1, 2)), ("layer_1", slice(2, 4))):
+            expected = torch.ones(6, 2, 3)
+            expected[pages] = 0
+            for cache in context[name].kv_cache:
+                torch.testing.assert_close(cache, expected)
