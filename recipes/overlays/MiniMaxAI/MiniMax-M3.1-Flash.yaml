@@ -302,8 +302,8 @@ presets:
       receive `kv_port=25000`. Keep the generated proxy with these commands.
       Changing the proxy alone would send requests to unused ports on D2.
 
-      **Tutorial ports.** Use the [BF16 KV](https://github.com/vllm-project/vllm-ascend/blob/87365b58a38c45efe4123d036a6e406f4f198828/docs/source/tutorials/models/MiniMax-M3.1-Flash.md?plain=1#L880) or
-      [INT8 KV](https://github.com/vllm-project/vllm-ascend/blob/b73438a48774be68cb353ac69e1548529919ea59/docs/source/tutorials/models/MiniMax-M3.1-Flash.md?plain=1#L905) scripts for the selected input length
+      **Tutorial ports.** Use the [BF16 KV](https://github.com/vllm-project/vllm-ascend/blob/87365b58a38c45efe4123d036a6e406f4f198828/docs/source/tutorials/models/MiniMax-M3.1-Flash.md#53-pd-disaggregation-1p1d--53-pd-disaggregation-1p1d-:~:text=The%20A3%20Prefill%20and%20Decode%20scripts) or
+      [INT8 KV](https://github.com/vllm-project/vllm-ascend/blob/b73438a48774be68cb353ac69e1548529919ea59/docs/source/tutorials/models/MiniMax-M3.1-Flash.md#531-direct-pd-disaggregation--531-direct-pd-disaggregation-:~:text=Configure%20the%20scripts%20for%20your%20workload) scripts for the selected input length
       in place of the generated launch commands. Set each host's IP, NIC and
       checkpoint path. D1 coordinates a single DP8 group on port 16920.
 
@@ -837,7 +837,7 @@ presets:
       **Generated commands.** Both Decode hosts receive `kv_port=21000`.
       The HTTP ports match the tutorial. To assign the tutorial's per-rank KV
       bases, use `launch_online_dp.py` and the templates for
-      [1M total](https://github.com/vllm-project/vllm-ascend/blob/b73438a48774be68cb353ac69e1548529919ea59/docs/source/tutorials/models/MiniMax-M3.1-Flash.md?plain=1#L2964) or [1M input](https://github.com/vllm-project/vllm-ascend/blob/87365b58a38c45efe4123d036a6e406f4f198828/docs/source/tutorials/models/MiniMax-M3.1-Flash.md?plain=1#L2658) in place of
+      [1M total](https://github.com/vllm-project/vllm-ascend/blob/b73438a48774be68cb353ac69e1548529919ea59/docs/source/tutorials/models/MiniMax-M3.1-Flash.md#551-preparation) or [1M input](https://github.com/vllm-project/vllm-ascend/blob/87365b58a38c45efe4123d036a6e406f4f198828/docs/source/tutorials/models/MiniMax-M3.1-Flash.md#551-preparation) in place of
       the generated role commands.
 
       | Host | `DP_RANK_START` | Global ranks | HTTP | KV bases |
@@ -847,7 +847,7 @@ presets:
       | D2 | 2 | 2, 3 | 31260, 31261 | 21128, 21192 |
 
       1. Start Prefill. Clear `VLLM_PP_LAYER_PARTITION` on both Decode hosts.
-      2. Set `DP_ADDRESS` to D1's IP and `DP_RPC_PORT=31422` on both Decode hosts. [Launch D1 and D2](https://github.com/vllm-project/vllm-ascend/blob/b73438a48774be68cb353ac69e1548529919ea59/docs/source/tutorials/models/MiniMax-M3.1-Flash.md?plain=1#L3552) concurrently. D1 waits for D2 during initialization.
+      2. Set `DP_ADDRESS` to D1's IP and `DP_RPC_PORT=31422` on both Decode hosts. [Launch D1 and D2](https://github.com/vllm-project/vllm-ascend/blob/b73438a48774be68cb353ac69e1548529919ea59/docs/source/tutorials/models/MiniMax-M3.1-Flash.md#553-start-the-services:~:text=First%20Decode%20node%3A%20global) concurrently. D1 waits for D2 during initialization.
       3. Check that all five APIs return HTTP 200 from `/health`. Use the generated proxy's four Decode endpoints in rank order and append `--workers 1` to the proxy command. Verify KV capacity on each engine before sending a long request.
     router_port: 19080
     select:
@@ -972,7 +972,7 @@ presets:
       **Generated commands.** Each Decode host exposes 31060 and 31061.
       Keep the generated four-endpoint proxy with those commands.
 
-      **One endpoint per Decode host.** Use the [W8A8-MXFP8](https://github.com/vllm-project/vllm-ascend/blob/87365b58a38c45efe4123d036a6e406f4f198828/docs/source/tutorials/models/MiniMax-M3.1-Flash.md?plain=1#L1209) scripts
+      **One endpoint per Decode host.** Use the [W8A8-MXFP8](https://github.com/vllm-project/vllm-ascend/blob/87365b58a38c45efe4123d036a6e406f4f198828/docs/source/tutorials/models/MiniMax-M3.1-Flash.md#53-pd-disaggregation-1p1d--53-pd-disaggregation-1p1d-:~:text=SERVICE_PORT%3D31050) scripts
       in place of the generated commands. Set each host's IP, NIC and checkpoint
       path. Start `run_prefill.sh` on P (HTTP 31050, KV base 30000). Run
       `run_decode_head.sh` on D1 and `run_decode_worker.sh` on D2 once each.
@@ -1245,8 +1245,8 @@ presets:
       **Generated commands.** Each Decode host exposes 31060 and 31061.
       Keep the generated four-endpoint proxy with those commands.
 
-      **One endpoint per Decode host.** Use the [W4A4 1M](https://github.com/vllm-project/vllm-ascend/blob/b73438a48774be68cb353ac69e1548529919ea59/docs/source/tutorials/models/MiniMax-M3.1-Flash.md?plain=1#L3211) or
-      [W8A8-MXFP8 1M](https://github.com/vllm-project/vllm-ascend/blob/87365b58a38c45efe4123d036a6e406f4f198828/docs/source/tutorials/models/MiniMax-M3.1-Flash.md?plain=1#L2905) scripts
+      **One endpoint per Decode host.** Use the [W4A4 1M](https://github.com/vllm-project/vllm-ascend/blob/b73438a48774be68cb353ac69e1548529919ea59/docs/source/tutorials/models/MiniMax-M3.1-Flash.md#552-service-scripts:~:text=1.%20Prefill%20node%3A%20%60run_prefill.sh%60) or
+      [W8A8-MXFP8 1M](https://github.com/vllm-project/vllm-ascend/blob/87365b58a38c45efe4123d036a6e406f4f198828/docs/source/tutorials/models/MiniMax-M3.1-Flash.md#552-service-scripts:~:text=1.%20Prefill%20node%3A%20%60run_prefill.sh%60) scripts
       in place of the generated commands. Set each host's IP, NIC and checkpoint
       path. Start `run_prefill.sh` on P (HTTP 31050, KV base 30000). Run
       `run_decode_head.sh` on D1 and `run_decode_worker.sh` on D2 once each.
@@ -1374,13 +1374,13 @@ presets:
       **Generated commands.** The Decode HTTP ports match the tutorial. Each
       host starts one supervisor with `kv_port=25000` and no per-rank HCCL range.
 
-      **Tutorial ports.** Use the [950DT W4A4 scripts](https://github.com/vllm-project/vllm-ascend/blob/b73438a48774be68cb353ac69e1548529919ea59/docs/source/tutorials/models/MiniMax-M3.1-Flash.md?plain=1#L1323)
+      **Tutorial ports.** Use the [950DT W4A4 scripts](https://github.com/vllm-project/vllm-ascend/blob/b73438a48774be68cb353ac69e1548529919ea59/docs/source/tutorials/models/MiniMax-M3.1-Flash.md#531-direct-pd-disaggregation--531-direct-pd-disaggregation-:~:text=SERVICE_PORT%3D31050)
       for the selected input length in place of the generated role commands.
       Set each host's IP, NIC and checkpoint path. Both Decode hosts use D1's
       IP for `DECODE_HEAD_IP` and port 6885 for the shared DP4 group.
 
       1. Start `run_prefill.sh` on P (HTTP 31050, KV base 30000).
-      2. Start [run_decode_head.sh](https://github.com/vllm-project/vllm-ascend/blob/b73438a48774be68cb353ac69e1548529919ea59/docs/source/tutorials/models/MiniMax-M3.1-Flash.md?plain=1#L1430) on D1 and [run_decode_worker.sh](https://github.com/vllm-project/vllm-ascend/blob/b73438a48774be68cb353ac69e1548529919ea59/docs/source/tutorials/models/MiniMax-M3.1-Flash.md?plain=1#L1549) on D2 within a few seconds. On each host, launch two processes in parallel, passing local index `0` to one and `1` to the other.
+      2. Start [run_decode_head.sh](https://github.com/vllm-project/vllm-ascend/blob/b73438a48774be68cb353ac69e1548529919ea59/docs/source/tutorials/models/MiniMax-M3.1-Flash.md#531-direct-pd-disaggregation--531-direct-pd-disaggregation-:~:text=Decode%20Head%20Node) on D1 and [run_decode_worker.sh](https://github.com/vllm-project/vllm-ascend/blob/b73438a48774be68cb353ac69e1548529919ea59/docs/source/tutorials/models/MiniMax-M3.1-Flash.md#531-direct-pd-disaggregation--531-direct-pd-disaggregation-:~:text=Decode%20Worker%20Node) on D2 within a few seconds. On each host, launch two processes in parallel, passing local index `0` to one and `1` to the other.
 
       | Local index | Rank on D1 / D2 | NPUs | HTTP | KV base | `HCCL_NPU_SOCKET_PORT_RANGE` |
       | --- | --- | --- | --- | --- | --- |
@@ -1389,7 +1389,7 @@ presets:
 
       Once all five APIs return HTTP 200 from `/health`, start one router on
       19080. Append `--max-retries 0 --workers 4` to the generated Python proxy
-      command or follow the [MindIE Motor instructions](https://github.com/vllm-project/vllm-ascend/blob/b73438a48774be68cb353ac69e1548529919ea59/docs/source/tutorials/models/MiniMax-M3.1-Flash.md?plain=1#L1736) in the tutorial.
+      command or follow the [MindIE Motor instructions](https://github.com/vllm-project/vllm-ascend/blob/b73438a48774be68cb353ac69e1548529919ea59/docs/source/tutorials/models/MiniMax-M3.1-Flash.md#531-direct-pd-disaggregation--531-direct-pd-disaggregation-:~:text=%3D%3D%3D%20%22MindIE%20Motor%20Coordinator%22) in the tutorial.
       Both routers use all four Decode endpoints in global rank order.
     router_port: 19080
     select: *mx_pd_select
