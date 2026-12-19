@@ -1,0 +1,4 @@
+pr: 26605
+entries:
+  - category: performance
+    text: Qwen4Exp can write E4M3 Indexer scales during compression and compute packed MXFP8 query lengths during sparse attention preparation, reducing separate kernel launches.
