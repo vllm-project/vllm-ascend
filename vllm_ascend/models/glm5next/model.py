@@ -80,6 +80,7 @@ from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 
 from vllm_ascend.models.common.ops.fused_norm_quant import maybe_fused_rms_norm_quant
+from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import DeepGemmPackedWeights
 from vllm_ascend.utils import pad_sequence_parallel_tokens
 
 from .attention import Glm5NextMLAAttention
@@ -256,6 +257,14 @@ class Glm5NextMoE(nn.Module):
             n_shared_experts=None,
             router_logits_dtype=self.gate.out_dtype,
             swiglu_limit=swiglu_limit,
+            # Restrict DeepGEMM MegaMoE to the verified native W4A4 (fp4xfp4)
+            # layout for now; relax once the W4A8 (fp8xfp4) path is verified.
+            routed_experts_args={
+                "deepgemm_packed_weights": DeepGemmPackedWeights(
+                    num_shared_experts=config.n_shared_experts or 0,
+                    mma_type="fp4xfp4",
+                )
+            },
         )
 
     def forward(

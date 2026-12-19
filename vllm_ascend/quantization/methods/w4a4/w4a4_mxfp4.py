@@ -330,6 +330,8 @@ class AscendW4A4MXFP4DynamicFusedMoEMethod(AscendMoEScheme):
 
     @staticmethod
     def get_eplb_weight_views(layer: torch.nn.Module) -> list:
+        if getattr(layer, "_deepgemm_mega_moe", None) is not None:
+            return [layer.w13_weight, layer.w2_weight, layer.w13_weight_scale, layer.w2_weight_scale]
         if hasattr(layer, "cann_mega_moe_w13_weight_list"):
             # EPLB must migrate the same tensors MegaMoe reads after the batched weights are released.
             return [
@@ -349,6 +351,17 @@ class AscendW4A4MXFP4DynamicFusedMoEMethod(AscendMoEScheme):
         self._swiglu_oai_weight_ready = False
         _rename_packed_weight_parameter(layer, "w13_weight")
         _rename_packed_weight_parameter(layer, "w2_weight")
+        moe_config = getattr(layer, "moe_config", None)
+        if getattr(moe_config, "deepgemm_mega_moe", False) is True:
+            if self.group_size != 32:
+                raise ValueError(
+                    f"Native W4A4 DeepGEMM MegaMoE requires MXFP4 group_size=32, got group_size={self.group_size}."
+                )
+            from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import DeepGemmExperts
+
+            # The native packer consumes the original checkpoint weights and scales.
+            layer._deepgemm_mega_moe = DeepGemmExperts(layer)
+            return
 
         g_num, n_size, k_size = layer.w13_weight_scale.shape
         # The NPU scale layout packs two adjacent MX scales together. Append

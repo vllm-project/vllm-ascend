@@ -408,7 +408,7 @@ jobs:
           source /usr/local/Ascend/ascend-toolkit/set_env.sh
           PIP_EXTRA_INDEX_URL="https://repo.huaweicloud.com/ascend/repos/pypi https://repo.huaweicloud.com/ascend/repos/pypi/nightly" \
           python3 -m pip install --no-cache-dir --no-deps --force-reinstall --only-binary=:all: \
-            "deep-gemm-ascend===0.1.6+gfd5d22d.cann9.3.0.20261203200000" \
+            "deep-gemm-ascend===0.1.6+gfd5d22d.r2.cann9.3.0.20261203200000" \
             "deep-gemm-pod===0.1.6+gd488218.cann9.3.0.20261203200000" \
             "deep-ep-ascend===1.1.0+ga161447.cann9.3.0.20261203200000" \
             "deep-select-ascend===1.0.0+gbfa4507.cann9.3.0.20261203200000" \

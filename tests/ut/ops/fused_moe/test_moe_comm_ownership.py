@@ -95,3 +95,71 @@ def test_local_prepare_preserves_an_empty_rank(monkeypatch):
     assert prepared.hidden_states is tokens and prepared.router_logits is logits
     assert local.pad_and_split_input_ids(ids) is ids
     assert local.finalize(tokens, False) is tokens
+
+
+@pytest.mark.parametrize(
+    ("quant_type", "is_opt", "expected"),
+    [
+        (comm.QuantType.W4A8MXFP, False, "DeepGemmFusedMC2CommImpl"),
+        (comm.QuantType.W4A8MXFP, True, "DeepGemmFusedMC2CommImpl"),
+        (comm.QuantType.W4A4MXFP, False, "DeepGemmFusedMC2CommImpl"),
+        (comm.QuantType.W4A4MXFP, True, "FusedMC2CommImpl"),
+        (comm.QuantType.W8A8MXFP, False, "FusedMC2CommImpl"),
+    ],
+)
+def test_setup_moe_comm_method_supports_w4a4_only_on_standard_deepgemm_backend(
+    monkeypatch, quant_type, is_opt, expected
+):
+    monkeypatch.setattr(comm, "_MoECommMethods", {})
+    monkeypatch.setattr(comm, "is_deepgemm_mega_moe_requested", lambda: True)
+    monkeypatch.setattr(comm, "is_optimized_deepgemm_mega_moe_requested", lambda: is_opt)
+    for name in (
+        "AllGatherCommImpl",
+        "AlltoAllCommImpl",
+        "MC2CommImpl",
+        "FusedMC2CommImpl",
+        "DeepGemmFusedMC2CommImpl",
+    ):
+        monkeypatch.setattr(comm, name, lambda config, name=name: SimpleNamespace(moe_config=config, backend=name))
+    monkeypatch.setattr(comm, "get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda _: True))
+    monkeypatch.setattr(comm, "deepgemm_device_supported", lambda _: True)
+
+    cfg = SimpleNamespace(ep_group=object(), ep_size=8, num_experts=384, num_local_experts=48)
+    mma_type = "fp4xfp4" if quant_type == comm.QuantType.W4A4MXFP else "fp8xfp4"
+    packed = DeepGemmPackedWeights(1, mma_type=mma_type)
+    comm.setup_moe_comm_method(cfg, quant_type, packed_weights=packed)
+
+    assert cfg.deepgemm_mega_moe is (expected == "DeepGemmFusedMC2CommImpl")
+    assert comm.get_moe_comm_method(MoECommType.FUSED_MC2, cfg).backend == expected
+
+
+@pytest.mark.parametrize(
+    ("quant_type", "mma_type"),
+    [
+        (comm.QuantType.W4A8MXFP, "fp4xfp4"),
+        (comm.QuantType.W4A4MXFP, "fp8xfp4"),
+        (comm.QuantType.NONE, "fp4xfp4"),
+    ],
+)
+def test_setup_moe_comm_method_ignores_mismatched_packed_weights_mma_type(monkeypatch, quant_type, mma_type):
+    monkeypatch.setattr(comm, "_MoECommMethods", {})
+    monkeypatch.setattr(comm, "is_deepgemm_mega_moe_requested", lambda: True)
+    monkeypatch.setattr(comm, "is_optimized_deepgemm_mega_moe_requested", lambda: False)
+    for name in (
+        "AllGatherCommImpl",
+        "AlltoAllCommImpl",
+        "MC2CommImpl",
+        "FusedMC2CommImpl",
+        "DeepGemmFusedMC2CommImpl",
+    ):
+        monkeypatch.setattr(comm, name, lambda config, name=name: SimpleNamespace(moe_config=config, backend=name))
+    monkeypatch.setattr(comm, "get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda _: True))
+    monkeypatch.setattr(comm, "deepgemm_device_supported", lambda _: True)
+
+    cfg = SimpleNamespace(ep_group=object(), ep_size=8, num_experts=384, num_local_experts=48)
+    packed = DeepGemmPackedWeights(1, mma_type=mma_type)
+    comm.setup_moe_comm_method(cfg, quant_type, packed_weights=packed)
+
+    assert cfg.deepgemm_mega_moe is False
+    assert cfg.deepgemm_packed_weights is None
+    assert comm.get_moe_comm_method(MoECommType.FUSED_MC2, cfg).backend == "FusedMC2CommImpl"

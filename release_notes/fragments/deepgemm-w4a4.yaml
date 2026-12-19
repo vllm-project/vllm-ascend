@@ -1,0 +1,8 @@
+pr: TODO
+entries:
+  - category: feature
+    text: >-
+      Enabled native W4A4 (fp4xfp4) DeepGEMM MegaMoE execution for GLM-5.3 on
+      Ascend 950 via `--kernel-config '{"moe_backend":"deep_gemm_mega_moe"}'`,
+      supporting FP4xFP4 routed experts alongside FP8xFP8 shared experts.
+    hardware: [A5]
