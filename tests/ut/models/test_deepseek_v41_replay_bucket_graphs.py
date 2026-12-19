@@ -5,9 +5,11 @@
 The ordinary unit tests only check buffer addresses, gathers and padding
 clearing. This case captures actual NPU graphs for several buckets, alternates
 them with fresh deterministic data and compares every replay with an eager
-reference; it also runs an inner replay graph from an outer graph's break.
-All graphs are captured before any replay, as at engine startup. It runs only
-where a real NPU is available.
+reference. It also runs an inner replay graph from an outer graph's break, with
+a segment after the break consuming the fixed break buffers, and varies the
+inner bucket between 128 and 256 under a 2048-row outer graph. All graphs are
+captured before any replay, as at engine startup. It runs only where a real NPU
+is available.
 """
 
 import contextlib
@@ -24,6 +26,7 @@ pytestmark = pytest.mark.skipif(not torch.npu.is_available(), reason="requires r
 
 SIZES = [128, 256, 512]
 HC, HIDDEN = 2, 4
+OUTER_ROWS = 2048
 
 
 def _run_layers(hidden_states, pre_mix, positions, input_ids):
@@ -76,6 +79,35 @@ def _inputs(device, total, step):
     return hidden, pre_mix, positions, input_ids
 
 
+def _wrap_cuda_to_npu(monkeypatch):
+    # The runner enters torch_cuda_wrapper() for the whole process; a shared
+    # test process must restore the patched torch.cuda globals afterwards.
+    import vllm.compilation.breakable_cudagraph as breakable_mod
+
+    from vllm_ascend.compilation.updatable_graph import UpdatableGraph
+    from vllm_ascend.utils import weak_ref_tensor, weak_ref_tensors
+    from vllm_ascend.worker.v2.utils import torch_npu_graph_wrapper
+
+    for name in (
+        "Event",
+        "Stream",
+        "stream",
+        "default_stream",
+        "current_stream",
+        "graph_pool_handle",
+        "synchronize",
+        "set_stream",
+        "current_device",
+        "mem_get_info",
+        "is_current_stream_capturing",
+    ):
+        monkeypatch.setattr(torch.cuda, name, getattr(torch.npu, name))
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", UpdatableGraph)
+    monkeypatch.setattr(torch.cuda, "graph", torch_npu_graph_wrapper)
+    monkeypatch.setattr(breakable_mod, "weak_ref_tensor", weak_ref_tensor)
+    monkeypatch.setattr(breakable_mod, "weak_ref_tensors", weak_ref_tensors)
+
+
 def _mock_breakable(monkeypatch, forward_context):
     import vllm.compilation.breakable_cudagraph as breakable_mod
     import vllm.distributed.parallel_state as parallel_state
@@ -100,34 +132,48 @@ def test_bucket_graphs_on_real_npu(monkeypatch):
     )
 
     from vllm_ascend.compilation.breakable_aclgraph import BreakableACLGraphWrapper
-    from vllm_ascend.worker.v2.utils import torch_cuda_wrapper
 
     device = torch.device("npu")
     forward_context = _ForwardContext()
     _mock_breakable(monkeypatch, forward_context)
+    _wrap_cuda_to_npu(monkeypatch)
 
-    with torch_cuda_wrapper():
+    try:
         buckets = _manager(_config(), device)
         inner = _manager(_config(), device)
-        holder = {"run": None}
+        holder = {"run": None, "kept": None}
         break_outputs = {}
 
         @eager_break_during_capture
         def break_call(hidden_states, pre_mix, positions, input_ids):
             run = holder["run"]
             if run is None:
+                # Graph capture: the break runs the full batch eagerly and
+                # records the fixed output buffers the next segment reads.
                 outputs = _run_layers(hidden_states, pre_mix, positions, input_ids)
+                if "buffers" not in break_outputs:
+                    break_outputs["buffers"] = [torch.empty_like(out) for out in outputs]
+                for buffer, out in zip(break_outputs["buffers"], outputs):
+                    buffer.copy_(out)
             else:
-                rows = torch.arange(hidden_states.shape[0], dtype=torch.int64, device=hidden_states.device)
-                bucket = acl_mod.replay_bucket(SIZES, hidden_states.shape[0])
+                buffers = break_outputs["buffers"]
+                total = buffers[0].shape[0]
+                kept = holder["kept"]
+                rows = torch.arange(total - kept, total, dtype=torch.int64, device=hidden_states.device)
+                bucket = acl_mod.replay_bucket(SIZES, rows.shape[0])
                 forward_context.batch_descriptor = BatchDescriptor(num_tokens=bucket)
-                outputs = run(rows, hidden_states, pre_mix, positions, input_ids, bucket=bucket)
-            if "buffers" not in break_outputs:
-                break_outputs["buffers"] = [torch.empty_like(out) for out in outputs]
-            return tuple(buf[: out.shape[0]].copy_(out) for buf, out in zip(break_outputs["buffers"], outputs))
+                row_hidden, row_pre_mix = run(rows, hidden_states, pre_mix, positions, input_ids, bucket=bucket)
+                buffers[0].zero_()
+                buffers[1].zero_()
+                buffers[0].index_copy_(0, rows, row_hidden)
+                buffers[1].index_copy_(0, rows, row_pre_mix)
+            return tuple(break_outputs["buffers"])
 
         def outer_layers(hidden_states, pre_mix, positions, input_ids):
-            return break_call(hidden_states * 1.5, pre_mix + 1.0, positions, input_ids)
+            broken_hidden, broken_pre_mix = break_call(hidden_states * 1.5, pre_mix + 1.0, positions, input_ids)
+            # A graph segment after the break consumes the fixed buffers.
+            positions_f = positions.to(hidden_states.dtype).view(-1, 1, 1)
+            return broken_hidden * 0.5 + positions_f, broken_pre_mix * 3.0
 
         def prepare(bucket):
             forward_context.batch_descriptor = BatchDescriptor(num_tokens=bucket)
@@ -136,14 +182,14 @@ def test_bucket_graphs_on_real_npu(monkeypatch):
         # Capture phase: every graph is captured before any replay.
         buckets.capture(prepare)
         outer = BreakableACLGraphWrapper(outer_layers, _config())
-        forward_context.batch_descriptor = BatchDescriptor(num_tokens=512)
-        outer_hidden = torch.empty(512, HC, HIDDEN, dtype=torch.float32, device=device)
-        outer_pre_mix = torch.empty(512, HC, dtype=torch.float32, device=device)
-        outer_positions = torch.empty(512, dtype=torch.int64, device=device)
-        outer_input_ids = torch.empty(512, dtype=torch.int32, device=device)
+        forward_context.batch_descriptor = BatchDescriptor(num_tokens=OUTER_ROWS)
+        outer_hidden = torch.empty(OUTER_ROWS, HC, HIDDEN, dtype=torch.float32, device=device)
+        outer_pre_mix = torch.empty(OUTER_ROWS, HC, dtype=torch.float32, device=device)
+        outer_positions = torch.empty(OUTER_ROWS, dtype=torch.int64, device=device)
+        outer_input_ids = torch.empty(OUTER_ROWS, dtype=torch.int32, device=device)
 
         def load(step):
-            hidden, pre_mix, positions, input_ids = _inputs(device, 512, step)
+            hidden, pre_mix, positions, input_ids = _inputs(device, OUTER_ROWS, step)
             outer_hidden.copy_(hidden)
             outer_pre_mix.copy_(pre_mix)
             outer_positions.copy_(positions)
@@ -177,22 +223,32 @@ def test_bucket_graphs_on_real_npu(monkeypatch):
                 pre_mix[rows] + input_ids[rows].to(torch.float32).view(-1, 1),
             )
 
-        # Nested replay: outer graph segment -> break callback -> inner graph.
-        for step in (1, 2):
+        # Nested replay: outer 2048 graph -> break -> inner 128/256 graph ->
+        # outer post-break segment reading the fixed break buffers.
+        for step, kept in enumerate((128, 256, 128), start=1):
             hidden, pre_mix, positions, input_ids = load(step)
-            forward_context.batch_descriptor = BatchDescriptor(num_tokens=512)
+            holder["kept"] = kept
+            forward_context.batch_descriptor = BatchDescriptor(num_tokens=OUTER_ROWS)
             out_hidden, out_pre_mix = outer(outer_hidden, outer_pre_mix, outer_positions, outer_input_ids)
             torch.npu.synchronize()
+
             scaled_hidden = hidden * 1.5
             scaled_pre_mix = pre_mix + 1.0
-            torch.testing.assert_close(
-                out_hidden,
-                scaled_hidden * 2.0 + positions.to(torch.float32).view(-1, 1, 1),
+            rows = torch.arange(OUTER_ROWS - kept, OUTER_ROWS, dtype=torch.int64, device=device)
+            kept_hidden, kept_pre_mix = _run_layers(
+                scaled_hidden[rows], scaled_pre_mix[rows], positions[rows], input_ids[rows]
             )
-            torch.testing.assert_close(out_pre_mix, scaled_pre_mix + input_ids.to(torch.float32).view(-1, 1))
+            trimmed_hidden = torch.zeros(OUTER_ROWS, HC, HIDDEN, dtype=torch.float32, device=device)
+            trimmed_pre_mix = torch.zeros(OUTER_ROWS, HC, dtype=torch.float32, device=device)
+            trimmed_hidden[rows] = kept_hidden
+            trimmed_pre_mix[rows] = kept_pre_mix
+            positions_f = positions.to(torch.float32).view(-1, 1, 1)
+            torch.testing.assert_close(out_hidden, trimmed_hidden * 0.5 + positions_f)
+            torch.testing.assert_close(out_pre_mix, trimmed_pre_mix * 3.0)
 
         outer.clear_graphs()
         inner.breakable.clear_graphs()
         buckets.breakable.clear_graphs()
         torch.npu.synchronize()
+    finally:
         BreakableCUDAGraphCapture._tls.active = None
