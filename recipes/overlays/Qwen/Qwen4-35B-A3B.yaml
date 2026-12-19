@@ -402,7 +402,7 @@ presets:
       - '--max-num-batched-tokens'
       - '8192'
       - '--gpu-memory-utilization'
-      - '0.9'
+      - '0.85'
       - '--compilation-config'
       - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
     env:
@@ -478,7 +478,7 @@ presets:
           - '--master-port'
           - '29612'
           - '--gpu-memory-utilization'
-          - '0.9'
+          - '0.85'
           - '--enforce-eager'
           - '--enable-prefix-caching'
         env:
