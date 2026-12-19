@@ -854,3 +854,47 @@ def test_graph_uses_replay_batch_starts_at_the_threshold():
 
     assert not replay.graph_uses_replay_batch(7)
     assert replay.graph_uses_replay_batch(8)
+
+
+def test_capture_inner_cudagraphs_uses_the_prefill_capture_range(monkeypatch):
+    from unittest.mock import Mock
+
+    from vllm_ascend.worker.v2.model_states.default import AscendModelState
+
+    # Prefill graphs stop at 256 while FULL decode graphs reach 512. A 400-token
+    # prefill is beyond the prefill capture range and runs eagerly, so it can
+    # still use the replay graphs even with the trim threshold above 512.
+    state = SimpleNamespace(
+        decoder_replay_state=SimpleNamespace(layers=SimpleNamespace(trim_threshold=768, window=128)),
+        max_num_reqs=16,
+        device=torch.device("cpu"),
+        vllm_config=SimpleNamespace(
+            compilation_config=SimpleNamespace(
+                cudagraph_mode=CUDAGraphMode.PIECEWISE,
+                use_breakable_cudagraph=True,
+                max_cudagraph_capture_size=512,
+                max_prefill_cudagraph_capture_tokens=256,
+                prefill_cudagraph_capture_token_sizes=[128, 256],
+                decoder_replay_cudagraph_capture_sizes=None,
+            ),
+            scheduler_config=SimpleNamespace(max_num_batched_tokens=512),
+            parallel_config=SimpleNamespace(tensor_parallel_size=8, use_sequence_parallel_moe=False),
+        ),
+    )
+    manager_class = Mock()
+    monkeypatch.setattr(
+        "vllm_ascend.models.deepseek_v41.decoder_replay_aclgraph.DecoderReplayAclGraphManager",
+        manager_class,
+    )
+
+    AscendModelState.capture_inner_cudagraphs(
+        state,
+        SimpleNamespace(input_ids=torch.zeros(1, dtype=torch.int32)),
+        None,
+        None,
+        None,
+        None,
+    )
+
+    manager_class.assert_called_once()
+    assert state.decoder_replay_state.graphs is manager_class.return_value

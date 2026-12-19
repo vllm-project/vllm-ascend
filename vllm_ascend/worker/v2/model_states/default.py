@@ -260,9 +260,9 @@ class AscendModelState(DefaultModelState):
 
         Vision models on MegaMoE pass an extra per-token image token mask to the
         replay layers, so their steps have five inputs and the four-input replay
-        graphs never run. The feature is off for those configurations entirely:
-        keeping the outer break would add a break and an eager tail with no graph
-        replay to show for it.
+        graphs never run. PIECEWISE trimming and the dedicated replay graphs are
+        disabled for those configurations, while the existing eager bounded
+        replay path is preserved.
         """
         from vllm_ascend.ascend_forward_context import MoECommType, select_moe_comm_method
         from vllm_ascend.models.deepseek_v41.decoder_replay_layers import supports_replay_graph_mode
@@ -373,20 +373,29 @@ class AscendModelState(DefaultModelState):
         )
         if not sizes:
             return
+        # A PIECEWISE break only happens in token-keyed (prefill/mixed) graphs, so
+        # the widest graph that can break is the largest prefill capture size.
+        # The global max may belong to the FULL decode graphs when prefill and
+        # decode have separate capture ranges.
+        max_prefill_capture = getattr(compilation, "max_prefill_cudagraph_capture_tokens", None)
+        if max_prefill_capture is None:
+            prefill_sizes = getattr(compilation, "prefill_cudagraph_capture_token_sizes", None)
+            max_prefill_capture = max(prefill_sizes) if prefill_sizes else compilation.max_cudagraph_capture_size
         if (
-            compilation.max_cudagraph_capture_size < layers.trim_threshold
-            and self.vllm_config.scheduler_config.max_num_batched_tokens <= compilation.max_cudagraph_capture_size
+            max_prefill_capture < layers.trim_threshold
+            and self.vllm_config.scheduler_config.max_num_batched_tokens <= max_prefill_capture
         ):
-            # No captured model graph reaches the break threshold and every step
-            # fits a captured graph, so neither a break nor an eager replay batch
-            # can select these graphs; skip the capture instead of paying for
-            # graphs that are never used. Keep the graphs when eager prefill steps
-            # can exceed the capture range: those steps replay them regardless of
-            # the threshold, so a threshold-only "off" configuration still uses
-            # the inner graphs for eager prefills.
+            # No PIECEWISE graph reaches the break threshold and every batch that
+            # can be trimmed (a prefill or mixed batch) fits a captured graph, so
+            # neither a break nor an eager replay batch can select these graphs;
+            # skip the capture instead of paying for graphs that are never used.
+            # Keep the graphs when eager prefill steps can exceed the prefill
+            # capture range: those steps replay them regardless of the threshold,
+            # so a threshold-only "off" configuration still uses the inner graphs
+            # for eager prefills.
             logger.info_once(
-                "Decoder bounded replay: no captured graph (%d tokens) reaches the trim threshold (%d)",
-                compilation.max_cudagraph_capture_size,
+                "Decoder bounded replay: no captured prefill graph (%d tokens) reaches the trim threshold (%d)",
+                max_prefill_capture,
                 layers.trim_threshold,
             )
             return
