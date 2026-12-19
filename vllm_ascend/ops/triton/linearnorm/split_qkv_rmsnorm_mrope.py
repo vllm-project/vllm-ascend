@@ -714,6 +714,7 @@ def triton_split_qkv_indexer_qk_rmsnorm_mrope_with_gate_out(
     mrope_section: list[int],
     rope_dim: int,
     index_projection: torch.Tensor | None = None,
+    planar_kv: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Prepare QKV, Indexer QK and PCP payloads from packed or separate projections.
 
@@ -751,7 +752,13 @@ def triton_split_qkv_indexer_qk_rmsnorm_mrope_with_gate_out(
 
     num_tokens = projection.shape[0]
     q_output = torch.empty((num_tokens, q_size), dtype=projection.dtype, device=projection.device)
-    kv_output = torch.empty((num_tokens, 2, kv_size), dtype=projection.dtype, device=projection.device)
+    # C8 quantizers consume K and V separately. Preserve the token-major
+    # payload by default for PCP all-gather.
+    kv_output = (
+        projection.new_empty((2, num_tokens, kv_size)).transpose(0, 1)
+        if planar_kv
+        else projection.new_empty((num_tokens, 2, kv_size))
+    )
     index_q_output = torch.empty(
         (num_tokens, index_num_q_heads, index_head_size),
         dtype=projection.dtype,
@@ -847,6 +854,7 @@ def triton_split_qkv_indexer_qk_rmsnorm_mrope_with_gate_out_fake(
     mrope_section: list[int],
     rope_dim: int,
     index_projection: torch.Tensor | None = None,
+    planar_kv: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     del (
         q_weight,
@@ -862,7 +870,11 @@ def triton_split_qkv_indexer_qk_rmsnorm_mrope_with_gate_out_fake(
     )
     rows = projection.shape[0]
     q = projection.new_empty((rows, num_q_heads * head_size))
-    kv = projection.new_empty((rows, 2, num_kv_heads * head_size))
+    kv = (
+        projection.new_empty((2, rows, num_kv_heads * head_size)).transpose(0, 1)
+        if planar_kv
+        else projection.new_empty((rows, 2, num_kv_heads * head_size))
+    )
     index_q = projection.new_empty((rows, index_num_q_heads, index_head_size))
     index_k = projection.new_empty((rows, 1, index_head_size))
     payload = torch.empty((rows, _index_payload_width(index_head_size)), dtype=torch.int32, device=projection.device)
