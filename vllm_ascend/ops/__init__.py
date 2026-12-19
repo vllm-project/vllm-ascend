@@ -16,8 +16,10 @@
 #
 
 import torch
+from vllm.logger import init_logger
 from vllm.triton_utils import HAS_TRITON
 
+import vllm_ascend.envs as envs
 import vllm_ascend.ops.fused_moe.fused_moe  # noqa
 import vllm_ascend.ops.layernorm  # noqa
 import vllm_ascend.ops.register_custom_ops  # noqa
@@ -40,6 +42,8 @@ import vllm_ascend.ops.vocab_parallel_embedding  # noqa
 from vllm_ascend.ops.activation import AscendQuickGELU, AscendSiluAndMul
 from vllm_ascend.ops.rotary_embedding import AscendDeepseekScalingRotaryEmbedding, AscendRotaryEmbedding
 
+logger = init_logger(__name__)
+
 
 class dummyFusionOp:
     default = None
@@ -58,5 +62,22 @@ def register_dummy_fusion_op() -> None:
     torch.ops._C_ascend.fused_add_rms_norm_static_fp8_quant = dummyFusionOp(name="fused_add_rms_norm_static_fp8_quant")
     torch.ops._C_ascend.rms_norm_dynamic_per_token_quant = dummyFusionOp(name="rms_norm_dynamic_per_token_quant")
 
+
+# Opt-in: a no-op unless VLLM_ASCEND_FP8_DEEP_GEMM=1. The kernel module needs
+# vLLM's linear-kernel registry, so keep an ImportError there from taking the
+# rest of this package down with it.
+if envs.VLLM_ASCEND_FP8_DEEP_GEMM:
+    try:
+        from vllm_ascend.ops.fp8_deep_gemm_linear import (  # noqa: E402
+            register_fp8_deep_gemm_linear,
+        )
+    except ImportError as e:
+        logger.warning(
+            "VLLM_ASCEND_FP8_DEEP_GEMM=1 but the DeepGEMM FP8 kernel could not be "
+            "loaded (%s); FP8 linear layers keep the default Ascend path.",
+            e,
+        )
+    else:
+        register_fp8_deep_gemm_linear()
 
 __all__ = ["AscendQuickGELU", "AscendSiluAndMul", "AscendRotaryEmbedding", "AscendDeepseekScalingRotaryEmbedding"]
