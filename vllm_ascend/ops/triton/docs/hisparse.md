@@ -20,7 +20,8 @@
 
 Source: `vllm_ascend/ops/triton/hisparse.py`. Launch wrappers are in
 `vllm_ascend/hisparse/cache_ops.py` and
-`vllm_ascend/hisparse/recycled_invalidate.py`.
+`vllm_ascend/hisparse/recycled_invalidate.py`. For URMA, `prefetch_followers`
+in `vllm_ascend/hisparse/urma_prefetch.py` calls the public wrapper in `hisparse.py`.
 
 ## Parameters
 
@@ -62,6 +63,71 @@ and runtime share one `AscendTritonJitKernel` instance, registered by the select
 Warmup compiles metadata without executing atomics. Runtime uses explicitly bound
 arguments to avoid repeated Python signature binding. The launcher retains no
 request tensors or outputs.
+
+### `build_urma_descriptors`
+
+On Ascend 950, HiSparse FULL decode uses one launch to prepare the three
+follower packets. The operator computes addresses only. The caller retains
+the registered buffers and submits the copies on the URMA stream.
+
+| Parameter | Direction | Description | Type and layout |
+| --- | --- | --- | --- |
+| `source`, `destination` | Input | Host and Hot row indices | Contiguous INT32 [rows, topk] |
+| `counts` | Input | Number of entries per row | Contiguous INT32 [rows] |
+| `bank` | Output, in place | Three packets with a 64-byte aligned packet stride | Contiguous UINT8 [3, stride_bytes] |
+| `bindings` | Input | Three tuples of arena, Host base, Hot base and shared zero-row address | Runtime byte addresses |
+| `layouts` | Input | Host rows, Hot rows, row bytes, page rows and page stride in bytes per follower | Three integer tuples |
+| `block`, `lanes` | Optional | Tile width (default 128) and programs per row (chosen from rows and topk by default) | Launch parameters |
+
+The caller provides same-device tensors, 1 to 1024 rows and a positive topk
+with fewer than 2^31 slots. Counts are clamped to [0, topk]. Each row starts
+after the sum of preceding clamped counts. Negative indices or out-of-range
+destinations produce zero-length entries. An out-of-range nonnegative source
+with a valid destination reads from the zero row.
+
+For N = rows × topk, a packet contains N source and N target INT64 byte
+addresses, N INT32 lengths and one INT32 used count per batch of up to
+`MAX_BATCH = 65,536` entries. Column offsets, active byte span and 64-byte
+aligned packet stride are defined once in `vllm_ascend/hisparse/urma_layout.py`
+and shared by bank allocation, Triton descriptor generation and frame unpacking.
+Column offsets use actual N even in a larger bank, while the physical packet
+stride comes from the allocated bank. The wrapper returns `None`. Ignore hole
+addresses and unused packet tails.
+
+When `lanes` is omitted, the wrapper chooses
+`lanes = min(max(1, 32 // rows), ceil_div(topk, block))` and launches
+`grid = rows * lanes` programs (`_URMA_DESCRIPTOR_TARGET_PROGRAMS = 32`). This
+small-batch scheduling heuristic splits column tiles across multiple programs
+for small `rows` while ensuring at least one program per row for larger batches.
+Capping `lanes` by `ceil_div(topk, block)` avoids empty column tiles and limits
+repeated per-program `counts` prefix scans. `32` is a scheduling target rather
+than a hardware core count or global optimum claim; for `topk = 2048` and
+`block = 128`, `rows = 1, 4, 32, 128` yield `grid = 16, 32, 32, 128`.
+
+#### URMA descriptor JIT specialization
+
+During FULL graph capture, `prefetch_followers` calls
+`build_urma_descriptors` once for each participating group. Groups can reuse
+a compiled kernel when their specialization keys match.
+
+- `ROWS`, `TOPK`, `BLOCK` and `LANES` determine the plan dimensions and
+  tiling. The prefix scan width (`R`), packet offsets, batch count (`BINS`)
+  and count vector width (`B`) follow from the plan shape and the fixed
+  `MAX_BATCH_SIZE`. The two packet strides (`STRIDE64` and `STRIDE32`)
+  express the same allocated bank stride in different element units.
+- Each of the three followers contributes five compile-time values
+  (Host rows, Hot rows, row bytes, page rows and page stride in bytes).
+  A change in any of these values can produce a distinct specialization.
+- The six Host and Hot base addresses and the shared zero-row address use
+  `do_not_specialize`. Their scalar types still matter. Tensor pointer types
+  and alignment classes, the target and effective compiler options can also
+  affect reuse. Changing only plan contents or the launch grid does not add
+  a specialization.
+
+Replaying an existing graph executes its captured kernel. Capturing another
+bucket may require a different variant. For measurements, distinguish a
+compiler invocation from loading a cached artifact in a fresh process and
+from replaying an already captured graph.
 
 ### `gather_rows_kernel`
 
@@ -225,6 +291,14 @@ the maximum INT64 sentinel. Sorting is performed by the Python wrapper.
 
 ## Test Cases
 
+The URMA test compares packet fields against a CPU reference on Ascend 950.
+The PR integration test replays a graph across the 65,536-entry boundary.
+
+```bash
+pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hisparse.py -k urma
+pytest -sv tests/e2e/pull_request/one_card/test_hisparse_integration.py -k urma_triton_descriptors
+```
+
 The operator suite covers compact and masked refill, page gaps, padding, changing
 Graph inputs, direct/sorted written-slot invalidation, packed KV write/read,
 Resident BF16-576 and C8-656 rows, recycled-block bucket boundaries, and
@@ -262,4 +336,12 @@ runtime.cache_ops.hisparse_gather_compact(
     miss_device_rows,
     miss_counts,
 )
+```
+
+With the follower bindings, layouts and bank prepared by the runtime:
+
+```python
+from vllm_ascend.ops.triton.hisparse import build_urma_descriptors
+
+build_urma_descriptors(source, destination, counts, bank, bindings, layouts)
 ```

@@ -35,6 +35,12 @@ from vllm_ascend.hisparse import cache_ops
 from vllm_ascend.hisparse.binding import PA_BLOCK_ALIGNMENT
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, c8_storage_view
 from vllm_ascend.hisparse.pcp import hisparse_write_target, prepare_pcp_query_metadata, prepare_pcp_query_states
+from vllm_ascend.hisparse.urma_group import (
+    register_urma_index_layer,
+    resolve_direct,
+    resolve_urma_mode,
+    select_batch_resolver,
+)
 from vllm_ascend.ops.triton.hisparse import _TRITON_SCATTER_MIN_REPRESENTATIVES, scatter_min_representatives
 from vllm_ascend.utils import vllm_version_is
 
@@ -242,12 +248,21 @@ class AscendHiSparseImpl(AscendSFAImpl):
             row_width = C8_ROW_BYTES
         else:
             row_width = self.kv_lora_rank + self.qk_rope_head_dim
-        self.index_group, self.index_group_index = builder.register_layer(
-            self.has_indexer and not self.skip_topk,
-            self.vllm_config,
-            row_width=row_width,
-            kv_cache_dtype=self.vllm_config.cache_config.cache_dtype,
-        )
+        if resolve_urma_mode(self.vllm_config).enabled:
+            self.index_group, self.index_group_index = register_urma_index_layer(
+                builder,
+                self.has_indexer and not self.skip_topk,
+                self.vllm_config,
+                row_width=row_width,
+                kv_cache_dtype=self.vllm_config.cache_config.cache_dtype,
+            )
+        else:
+            self.index_group, self.index_group_index = builder.register_layer(
+                self.has_indexer and not self.skip_topk,
+                self.vllm_config,
+                row_width=row_width,
+                kv_cache_dtype=self.vllm_config.cache_config.cache_dtype,
+            )
         if not isinstance(self.index_group, HiSparseMLAIndexGroup):
             raise RuntimeError("Ascend HiSparse was initialized without a HiSparse index group")
         self.hisparse_cache = self.index_group.cache(self.index_group_index)
@@ -437,6 +452,9 @@ class AscendHiSparseImpl(AscendSFAImpl):
         self.index_group.prepare_for_batch(self.index_group_index, attn_metadata)
         if self.index_group_index == 0:
             prepare_pcp_query_states(self.hisparse_cache, attn_metadata)
+            # Core has refreshed every member's prefetch flags. Replace the previous
+            # selection even for dummy, mixed and non-captured batches.
+            self.index_group._ascend_resolve_and_wait = select_batch_resolver(self.hisparse_cache, attn_metadata)
         return super().forward(layer_name, hidden_states, kv_cache, attn_metadata, output)
 
     def exec_kv(self, kv_no_split, cos, sin, kv_cache, slots, attn_metadata, *, defer_wait=False):
@@ -762,7 +780,10 @@ class AscendHiSparseImpl(AscendSFAImpl):
             # Keep mixed prefill/decode batches on the NPU residency resolver.
             # The generic index-group resident shortcut uses the CUDA sparse
             # index converter when a batch also contains prefill tokens.
-            physical = resolve_residency(
+            resolve_and_wait = getattr(self.index_group, "_ascend_resolve_and_wait", resolve_direct)
+            physical = resolve_and_wait(
+                cache,
+                resolve_residency,
                 metadata.req_id_per_token[:num_decode],
                 block_table=host_block_table,
                 logical_topk_indices=logical[:num_decode],
