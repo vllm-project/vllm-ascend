@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import threading
 from collections import defaultdict
 from collections.abc import Callable
@@ -124,6 +125,10 @@ class LayerBatchBuilder:
         self.group_id = group_id
         self.layer_byte_offset = layer_byte_offset
         self._block_len_np = np.asarray(token_database.group_block_len[group_id], dtype=np.int64)
+        self._entry_gva_offsets = np.empty(len(self._block_len_np) + 1, dtype=np.int64)
+        self._entry_gva_offsets[0] = 0
+        np.cumsum(self._block_len_np, out=self._entry_gva_offsets[1:])
+        self._entry_gva_offsets += layer_byte_offset
         self._kv_caches_base_addr_np = np.asarray(
             token_database.group_kv_caches_base_addr[group_id],
             dtype=np.int64,
@@ -182,39 +187,35 @@ class LayerBatchBuilder:
         layer_base_addrs = self._kv_caches_base_addr_np[base_offset:end_offset]
         layer_block_len = self._block_len_np[base_offset:end_offset]
         layer_block_stride = self._block_stride_np[base_offset:end_offset]
-        # Per-cache inner offsets within one layer's page: [0, len0, len0+len1, ...].
-        layer_inner_offsets = np.concatenate(
-            (np.zeros(1, dtype=np.int64), np.cumsum(layer_block_len[:-1], dtype=np.int64))
-        )
-        rank_layer_offset = self.layer_byte_offset + int(self._block_len_np[:base_offset].sum())
-        if base_gvas_arr.size > 0 and np.any(base_gvas_arr <= 0):
-            # Zero GVAs here are expected: blocks already committed in the
-            # pool or excluded by masks are intentionally not allocated.
-            # Real batch_alloc failures are logged as errors by the caller.
-            zero_count = int(np.sum(base_gvas_arr <= 0))
+        layer_gva_offsets = self._entry_gva_offsets[base_offset : max(end_offset, base_offset + 1)]
+        if logger.isEnabledFor(logging.DEBUG):
+            # Already committed or masked blocks may have no allocated GVA.
+            zero_count = np.count_nonzero(base_gvas_arr <= 0)
+            if zero_count:
+                logger.debug(
+                    "[KVPOOL] build_transfer layer=%d detected %d zero/negative base_gvas "
+                    "(base_gvas_sample=%s); these blocks will be skipped in batch_copy",
+                    layer_id,
+                    zero_count,
+                    base_gvas_arr[:5].tolist(),
+                )
+            rank_layer_offset = int(layer_gva_offsets[0])
             logger.debug(
-                "[KVPOOL] build_transfer layer=%d detected %d zero/negative base_gvas "
-                "(base_gvas_sample=%s); these blocks will be skipped in batch_copy",
+                "[KVPOOL] build_transfer layer=%d page_size=%d caches_per_layer=%d "
+                "rank_layer_offset=%d layer_block_len=%s layer_inner_offsets=%s "
+                "base_gvas=%s",
                 layer_id,
-                zero_count,
-                base_gvas_arr[:5].tolist(),
+                self.page_size_bytes,
+                end_offset - base_offset,
+                rank_layer_offset,
+                layer_block_len.tolist(),
+                (layer_gva_offsets - rank_layer_offset).tolist(),
+                base_gvas_arr.tolist(),
             )
-        logger.debug(
-            "[KVPOOL] build_transfer layer=%d page_size=%d caches_per_layer=%d "
-            "rank_layer_offset=%d layer_block_len=%s layer_inner_offsets=%s "
-            "base_gvas=%s",
-            layer_id,
-            self.page_size_bytes,
-            end_offset - base_offset,
-            rank_layer_offset,
-            layer_block_len.tolist(),
-            layer_inner_offsets.tolist(),
-            base_gvas_arr.tolist(),
-        )
 
         addr_arr = layer_base_addrs[None, :] + block_ids_arr[:, None] * layer_block_stride[None, :]
         size_arr = np.broadcast_to(layer_block_len, addr_arr.shape)
-        gvas_arr = base_gvas_arr[:, None] + rank_layer_offset + layer_inner_offsets[None, :]
+        gvas_arr = base_gvas_arr[:, None] + layer_gva_offsets[None, :]
 
         return (
             addr_arr.ravel(),
