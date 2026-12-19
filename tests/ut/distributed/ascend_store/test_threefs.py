@@ -73,6 +73,26 @@ def test_whole_block(sdk, options):
     lib.three_close.assert_called_once()
 
 
+@pytest.mark.parametrize(
+    "options, expected",
+    [
+        ({}, 16),
+        ({"threefs_read_concurrency": 1}, 1),
+        ({"threefs_read_concurrency": 4}, 4),
+        ({"threefs_read_concurrency": 16}, 16),
+    ],
+)
+def test_layerwise_read_concurrency(sdk, options, expected):
+    config = dict(CONFIG, use_layerwise=True, **options)
+    with patch.object(threefs_layerwise, "ThreadPoolExecutor") as executor:
+        store = get_backend_class("threefs")(PARALLEL, extra_config=config)
+        try:
+            executor.assert_called_once_with(expected, thread_name_prefix="threefs")
+            assert store._layers._depth == expected
+        finally:
+            store.close()
+
+
 @pytest.mark.parametrize("depth", [0, 17, True, "2"])
 def test_depth(depth):
     with pytest.raises(ValueError, match="threefs_read_concurrency"):

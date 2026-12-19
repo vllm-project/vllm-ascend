@@ -4,5 +4,5 @@ entries:
     text: >-
       Select `backend="threefs"` in AscendStore for experimental single-device KV reuse
       with the optional 3FS SDK bridge. The default transfers whole blocks.
-      Set `use_layerwise=true` for concurrent layerwise reads when the scheduler
-      and worker share a process.
+      When the scheduler and worker share a process, set `use_layerwise=true` for up to
+      16 concurrent reads by default and tune `threefs_read_concurrency` from 1 to 16.

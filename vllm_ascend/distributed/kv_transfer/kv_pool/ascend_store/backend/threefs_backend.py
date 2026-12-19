@@ -53,7 +53,7 @@ class ThreeFSBackend(Backend):
             raise ValueError("use_layerwise must be a boolean")
         if use_layerwise and extra_config.get("use_scheduler_lookup"):
             raise ValueError("ThreeFS layerwise mode does not support scheduler address lookup")
-        depth = extra_config.get("threefs_read_concurrency", 1)
+        depth = extra_config.get("threefs_read_concurrency", 16)
         if use_layerwise and (type(depth) is not int or not 1 <= depth <= 16):
             raise ValueError("threefs_read_concurrency must be an integer from 1 to 16")
         if parallel_config.tensor_parallel_size != 1 or parallel_config.pipeline_parallel_size != 1:
