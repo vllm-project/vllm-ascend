@@ -1397,10 +1397,13 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
     def _finalize_metadata(self, metadata: GDNAttentionMetadata, fused: bool = False) -> GDNAttentionMetadata:
         return metadata
 
-    def _finalize_updated_metadata(
-        self, metadata: GDNAttentionMetadata, graph_state_updates: list | None
-    ) -> GDNAttentionMetadata:
-        """Let builders refresh group-local descriptors after state writes."""
+    def _requires_post_update_finalize(self, metadata: GDNAttentionMetadata) -> bool:
+        """Whether update_block_table() must rebuild caller-visible descriptors."""
+        return False
+
+    def _finalize_updated_metadata(self, metadata: GDNAttentionMetadata) -> GDNAttentionMetadata:
+        if self._requires_post_update_finalize(metadata):
+            return self._finalize_metadata(metadata)
         return metadata
 
     def update_block_table(
@@ -1469,7 +1472,11 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                     spec,
                     spec_causal_conv1d=replace(spec.spec_causal_conv1d, cache_indices=view),
                 )
-            return self._finalize_updated_metadata(result, graph_state_updates)
+            if self._requires_post_update_finalize(result):
+                # Indices must be refreshed only after the batched state writes
+                # below reach the captured destination buffer.
+                graph_state_updates.append(lambda result=result: self._finalize_updated_metadata(result))
+            return result
         block_table = blk_table[: m.gdn_num_reqs]
         # vLLM #58737 derives num_reqs from the block table and asserts that
         # seq_lens has the same number of rows. Ascend's unpadded() keeps the
@@ -1601,7 +1608,11 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                     decode.causal_conv1d, cache_indices=conv_cache_indices[: m.non_spec_query_start_loc.size(0) - 1]
                 ),
             )
-        return self._finalize_updated_metadata(result, graph_state_updates)
+        if graph_state_updates is not None:
+            if self._requires_post_update_finalize(result):
+                graph_state_updates.append(lambda result=result: self._finalize_updated_metadata(result))
+            return result
+        return self._finalize_updated_metadata(result)
 
     def _build_prefill_has_initial_state(
         self,
@@ -1890,25 +1901,20 @@ class AscendGDNHostMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         metadata.pcp_context = getattr(common_attn_metadata, "pcp_context", None)
         return metadata
 
-    def _finalize_updated_metadata(
-        self, metadata: GDNAttentionMetadata, graph_state_updates: list | None
-    ) -> GDNAttentionMetadata:
-        if self._conv_output_buffer is None and self._spec_conv_indices is None:
-            return metadata
-        # Ordinary graph decode already binds a contiguous state vector to
-        # both consumers. Avoid scheduling a no-op callback for every group.
-        if self._conv_output_buffer is None and metadata.num_prefills == 0 and metadata.num_spec_decodes == 0:
-            decode = metadata.non_spec_decode_metadata
-            if decode is None:
-                return metadata
-            indices = decode.causal_conv1d.cache_indices
-            if indices.ndim == 1 and indices.is_contiguous():
-                return metadata
-        if graph_state_updates is None:
-            return self._finalize_metadata(metadata)
-        # Convolution indices may read the captured destination of a queued write.
-        graph_state_updates.append(lambda: self._finalize_metadata(metadata))
-        return metadata
+    def _requires_post_update_finalize(self, metadata: GDNAttentionMetadata) -> bool:
+        if self._conv_output_buffer is not None:
+            return True
+        if self._spec_conv_indices is None:
+            return False
+        if metadata.num_prefills or metadata.num_spec_decodes:
+            return True
+
+        # Ordinary decode can reuse a contiguous state vector for convolution.
+        decode = metadata.non_spec_decode_metadata
+        if decode is None:
+            return False
+        indices = decode.causal_conv1d.cache_indices
+        return indices.ndim != 1 or not indices.is_contiguous()
 
     def update_block_table(
         self,
