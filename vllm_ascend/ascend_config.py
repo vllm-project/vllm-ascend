@@ -715,6 +715,7 @@ class AscendConfig:
             "msmonitor_use_daemon": false,
             "torch_npu_profiler_with_stack": false,
             "enable_transpose_kv_cache_by_block": true,
+            "qsa_kv_slot_alignment": 128,
             "weight_nz_mode": 1,
             "fp8_mode": "mxfp8",
             "enable_shared_expert_dp": false,
@@ -888,6 +889,11 @@ class AscendConfig:
     # only takes effect when profiler_config.torch_profiler_with_stack is true.
     torch_npu_profiler_with_stack: bool = False
     enable_transpose_kv_cache_by_block: bool = True
+    # Byte alignment for BF16 QSA KV cache slab slot stride (default 128).
+    # Opt-in 4096 aligns each QSA layer's r0 base to 4KB pages, cutting BF16
+    # Union GBSA kernel latency by ~16% on Ascend Atlas A3 (910C) at ~0.07%
+    # per-slot padding overhead.
+    qsa_kv_slot_alignment: int = 128
     weight_nz_mode: int = 1
     fp8_mode: Literal["mxfp8", "native"] = "mxfp8"
     # NPU operator execution timeout in seconds (default: 60; values below 1 are invalid).
@@ -939,6 +945,17 @@ class AscendConfig:
             raise ValueError("force_eplb_peak_to_mean > 1 requires enable_force_eplb=true")
         if self.weight_nz_mode not in (0, 1, 2):
             raise ValueError(f"weight_nz_mode must be one of 0, 1, or 2; got {self.weight_nz_mode}")
+        if isinstance(self.qsa_kv_slot_alignment, bool) or self.qsa_kv_slot_alignment not in (
+            128,
+            256,
+            512,
+            1024,
+            2048,
+            4096,
+        ):
+            raise ValueError(
+                f"qsa_kv_slot_alignment must be a power of two in [128, 4096]; got {self.qsa_kv_slot_alignment}"
+            )
         # TODO(zzzzwwjj): Currently, there are many problems with the megamoe op.
         # We will first roll back the megamoe internally and keep `enable_fused_mc2=2`
         # to enable the megamoe for testing capabilities.
