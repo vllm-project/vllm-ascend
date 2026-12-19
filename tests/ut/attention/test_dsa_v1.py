@@ -42,7 +42,6 @@ from vllm_ascend.attention.dsa_v1 import (
     build_compressor_metadata_out,
     build_dspark_swa_indices,
     build_vision_bidirectional_swa_indices,
-    get_dspark_num_query_per_req,
 )
 from vllm_ascend.attention.mixed_quant_sparse_flash_mla import (
     mixed_quant_sparse_flash_mla_metadata_fp8,
@@ -134,12 +133,16 @@ def test_build_vision_bidirectional_swa_indices_rejects_oversized_span():
 @pytest.mark.parametrize(("anchor_first", "width"), [(True, 128), (False, 256)])
 @pytest.mark.parametrize("logical", [False, True])
 def test_dspark_swa_keeps_last_query_at_alignment_boundary(anchor_first, width, logical):
-    spec = SimpleNamespace(
-        method="dspark",
-        num_speculative_tokens=4,
-        draft_model_config=SimpleNamespace(hf_config=SimpleNamespace(sample_from_anchor=anchor_first)),
+    config = _make_vllm_config(num_speculative_tokens=4)
+    config.model_config.hf_config.sliding_window = 124
+    config.speculative_config.method = "dspark"
+    config.speculative_config.draft_model_config = SimpleNamespace(
+        hf_config=SimpleNamespace(sample_from_anchor=anchor_first)
     )
-    queries = get_dspark_num_query_per_req(spec)
+    builder = _make_builder(1, vllm_config=config)
+    queries = builder.dspark_num_query_per_req()
+    buffer = builder.dspark_swa_indices_buffer
+    assert buffer is not None
     block_size = 16
     # Non-identity physical mapping distinguishes slots from logical positions.
     table = torch.arange(1, 18, dtype=torch.int32).unsqueeze(0)
@@ -151,11 +154,13 @@ def test_dspark_swa_keeps_last_query_at_alignment_boundary(anchor_first, width, 
         torch.tensor([0, queries]),
         torch.tensor([248 + queries]),
         queries,
+        buffer=buffer,
         use_logical_indices=logical,
         num_query_per_req=queries,
     )
     positions = torch.arange(124, 248 + queries, dtype=torch.int32)
     expected = positions if logical else positions + block_size
+    assert indices.data_ptr() == buffer.data_ptr()
     assert indices.shape == (queries, 1, width)
     assert lengths.tolist() == [len(expected)] * queries
     torch.testing.assert_close(indices[:, 0, : len(expected)], expected.expand(queries, -1))
@@ -228,7 +233,12 @@ def _make_vllm_config(num_speculative_tokens: int | None = None) -> SimpleNamesp
             max_num_seqs=4,
         ),
         speculative_config=(
-            None if num_speculative_tokens is None else SimpleNamespace(num_speculative_tokens=num_speculative_tokens)
+            None
+            if num_speculative_tokens is None
+            else SimpleNamespace(
+                num_speculative_tokens=num_speculative_tokens,
+                speculator_config=SimpleNamespace(num_scheduled_spec_tokens=num_speculative_tokens),
+            )
         ),
         compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE),
         parallel_config=SimpleNamespace(tensor_parallel_size=2),
@@ -248,8 +258,11 @@ def _make_kv_cache_spec(compressor_ratio: int) -> SimpleNamespace:
 def _make_builder(
     compressor_ratio: int = 4,
     num_speculative_tokens: int | None = None,
+    *,
+    vllm_config: SimpleNamespace | None = None,
 ) -> AscendDSAMetadataBuilder:
-    vllm_config = _make_vllm_config(num_speculative_tokens)
+    if vllm_config is None:
+        vllm_config = _make_vllm_config(num_speculative_tokens)
     properties = SimpleNamespace(cube_core_num=48, vector_core_num=96)
     with patch.object(torch.npu, "get_device_properties", return_value=properties):
         builder = AscendDSAMetadataBuilder(
@@ -290,6 +303,18 @@ def test_sas_metadata_buffers_match_selected_operator(
     assert len(builder.spec_sas_metadata) == 3
     assert all(buffer.numel() == expected_sas_size for buffer in builder.spec_sas_metadata)
     assert builder.qli_metadata_buffer.numel() == QLI_METADATA_BUFFER_SIZE
+
+
+@pytest.mark.parametrize(("configured_tokens", "draft_steps"), [(16, 0), (5, 5)])
+def test_prefill_dsa_buffers_follow_drafter_when_target_skips_verification(configured_tokens, draft_steps):
+    config = _make_vllm_config(num_speculative_tokens=configured_tokens)
+    config.num_scheduled_spec_tokens = 0
+    config.speculative_config.speculator_config.num_scheduled_spec_tokens = draft_steps
+    builder = _make_builder(1, vllm_config=config)
+    assert builder.decode_threshold == builder.reorder_batch_threshold == 1 + draft_steps
+    assert len(builder.spec_slot_mapping or []) == draft_steps
+    assert (builder.dspark_swa_indices_buffer is not None) == bool(draft_steps)
+    assert builder.slot_mapping.shape[0] == config.scheduler_config.max_num_batched_tokens
 
 
 @pytest.mark.parametrize(
@@ -1925,9 +1950,13 @@ def test_prepared_cache_rejects_multistream_before_cache_access():
 
 
 def test_dsa_backend_selects_pcp():
-    with (
-        patch("vllm_ascend.attention.dsa_v1.is_pcp_enabled", return_value=True),
-    ):
+    from vllm.compilation.backends import set_model_tag
+
+    config = SimpleNamespace(parallel_config=SimpleNamespace(prefill_context_parallel_size=8))
+    with patch("vllm_ascend.attention.utils.get_current_vllm_config", return_value=config):
+        with set_model_tag("dspark_head"):
+            assert AscendDSABackend.get_builder_cls() is AscendDSAMetadataBuilder
+            assert AscendDSABackend.get_impl_cls() is AscendDSAImpl
         assert AscendDSABackend.get_builder_cls() is AscendDSAPCPMetadataBuilder
         assert AscendDSABackend.get_impl_cls() is AscendDSAPCPImpl
         assert (
@@ -1942,7 +1971,6 @@ def test_dsa_backend_selects_pcp():
 def test_pcp_metadata_builds_global_view_when_batch_has_prefill():
     """Keep the PCP global path for mixed prefill/decode batches."""
     builder = AscendDSAPCPMetadataBuilder.__new__(AscendDSAPCPMetadataBuilder)
-    builder.use_pcp = True
     builder._is_decode_sharded = False
     builder._pcp_world_size = 2
     builder._pcp_rank = 1
@@ -2034,6 +2062,7 @@ def test_pcp_metadata_builds_global_view_when_batch_has_prefill():
         autospec=True,
         return_value=local_metadata,
     ) as build_local:
+        common_attn_metadata.pcp_partitioned = True
         common_attn_metadata.pcp_context = pcp_context
         common_attn_metadata.pcp_cache_group_idx = 1
         actual = builder.build(
@@ -2084,7 +2113,6 @@ def test_pcp_graph_decode_builds_only_local_metadata(is_dummy: bool):
     seq_lens = torch.ones(graph_size, dtype=torch.int32) if is_dummy else torch.tensor([8, 9, 0, 0], dtype=torch.int32)
 
     builder = AscendDSAPCPMetadataBuilder.__new__(AscendDSAPCPMetadataBuilder)
-    builder.use_pcp = True
     builder._is_decode_sharded = False
     builder._pcp_world_size = 2
     builder._pcp_rank = 1

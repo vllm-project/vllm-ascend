@@ -39,19 +39,20 @@ def can_skip_qwen_cpu_length_sync(runner: Any) -> bool:
             AscendGDNHostMetadataBuilder,
         )
         from vllm_ascend.models.qwen4_exp import qsa as ascend_qsa
+        from vllm_ascend.models.qwen4_exp.hisparse import AscendQSAHiSparseBackend, AscendQSAHiSparseMetadataBuilder
         from vllm_ascend.models.qwen4_exp.model_state import AscendQwen4ExpModelState
         from vllm_ascend.models.qwen4_exp.qsa import (
             AscendQSABackend,
             AscendQSAImpl,
             AscendQSAMetadataBuilder,
         )
+        from vllm_ascend.models.qwen4_exp.recoverssm_config import QWEN4_GDN_ARCHITECTURES
         from vllm_ascend.worker.v2.spec_decode.mtp.speculator import AscendMTPSpeculator
 
         state = runner.model_state
-        if type(state) is not AscendQwen4ExpModelState or runner.model_config.architecture not in (
-            "Qwen4ExpForCausalLM",
-            "Qwen4ExpForConditionalGeneration",
-            "Qwen4MoeForConditionalGeneration",
+        if (
+            type(state) is not AscendQwen4ExpModelState
+            or runner.model_config.architecture not in QWEN4_GDN_ARCHITECTURES
         ):
             return False
 
@@ -100,6 +101,16 @@ def can_skip_qwen_cpu_length_sync(runner: Any) -> bool:
             for group in cache_groups
         )
         if type(runner.speculator) is AscendMTPSpeculator:
+            if getattr(getattr(runner, "cache_config", None), "use_replayssm", False):
+                from vllm_ascend.attention.gdn_recoverssm_metadata import (
+                    AscendGDNRecoverSSMAttentionBackend,
+                    AscendGDNRecoverSSMMetadataBuilder,
+                )
+                from vllm_ascend.models.qwen4_exp.ple import AscendPLEBackend, AscendPLEMetadataBuilder
+
+                allowed_builders[AscendGDNRecoverSSMAttentionBackend] = (AscendGDNRecoverSSMMetadataBuilder,)
+                allowed_builders[AscendPLEBackend] = (AscendPLEMetadataBuilder,)
+                allowed_builders[PleShortConvAttentionBackend] += (AscendPLEMetadataBuilder,)
             draft_supported = (
                 any(backend is AscendQSABackend for backend, _ in draft_pairs)
                 and runner.speculator.attn_architecture == "QSA"
@@ -125,11 +136,15 @@ def can_skip_qwen_cpu_length_sync(runner: Any) -> bool:
             allowed_builders.update(flash_builders)
             draft_backends = {backend for backend, _ in draft_pairs}
             draft_supported = len(draft_backends) == 1 and draft_backends.issubset(flash_builders)
+        # HiSparse sizes prefill staging from a CPU upper bound. Rejection-corrected
+        # lengths and positions come from the device, just as for dense QSA.
+        target_builders = {**allowed_builders, AscendQSAHiSparseBackend: (AscendQSAHiSparseMetadataBuilder,)}
         return (
             draft_supported
             and bool(draft_pairs)
-            and all(builder in allowed_builders.get(backend, ()) for backend, builder in (*target_pairs, *draft_pairs))
-            and any(backend is AscendQSABackend for backend, _ in target_pairs)
+            and all(builder in allowed_builders.get(backend, ()) for backend, builder in draft_pairs)
+            and all(builder in target_builders.get(backend, ()) for backend, builder in target_pairs)
+            and any(backend in (AscendQSABackend, AscendQSAHiSparseBackend) for backend, _ in target_pairs)
             and AscendQSABackend.get_impl_cls() is AscendQSAImpl
         )
     except Exception:

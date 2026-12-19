@@ -12,7 +12,7 @@ MiniMax-M3.1-Flash is a multimodal Mixture-of-Experts model with approximately 4
 
 This document covers supported features, environment and model preparation, single-node deployment, PD separation, functional verification, accuracy and performance evaluation, performance tuning, and troubleshooting.
 
-MiniMax-M3.1-Flash is supported on the vLLM Ascend `main` branch and in `v0.32.0rc`. This guide is written based on the `main` branch. Use the deployment image for your hardware from [Section 4](#4-installation).
+MiniMax-M3.1-Flash was first supported in vLLM Ascend v0.32.0rc. This document is refreshed for MiniMax-M3.1-Flash based on the vLLM Ascend `main` branch and the `v0.35.0rc1` branch. Use the deployment image for your hardware from [Section 4](#4-installation).
 
 The features described below are those enabled by the deployment commands in this guide. Refer to [Supported Features](#2-supported-features) for the model support matrix.
 
@@ -28,7 +28,7 @@ The official release of MiniMax-M3.1-Flash is available on [Hugging Face](https:
 
 | Weight Version | Deployment | Model Path |
 | --- | --- | --- |
-| MiniMax-M3.1-Flash-W4A8 | Atlas 800I A2, two-node PD colocation <br> Atlas 800I A3, single-node deployment or three-host PD disaggregation (1P1D, Decode spans two hosts) | [ModelScope](https://www.modelscope.cn/models/vllm-ascend/MiniMax-M3.1-Flash-W4A8) |
+| MiniMax-M3.1-Flash-W4A8 | Atlas 800I A2, two-node PD colocation or six-host PD disaggregation (1P1D, Prefill spans two hosts, Decode spans four hosts) <br> Atlas 800I A3, single-node deployment or three-host PD disaggregation (1P1D, Decode spans two hosts) | [ModelScope](https://www.modelscope.cn/models/vllm-ascend/MiniMax-M3.1-Flash-W4A8) |
 | MiniMax-M3.1-Flash-W8A8-MXFP8 | 950DT products, single-node deployment or three-host PD disaggregation (1P1D, Decode spans two hosts) | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Minimax-M3.1-Flash-w8a8-mxfp8) |
 
 Download the weight variant used by the serving commands to the same model directory on all participating nodes. It is recommended to place the model weight in a shared cache directory.
@@ -46,7 +46,7 @@ On each host, use `ip addr` or `ifconfig` to identify the host communication IP 
 
 ### 3.3 MegaMoE Dependency
 
-For A3 and 950DT configurations that set `enable_fused_mc2=3`, ensure that `cann_ops_transformer` is available inside every container running that configuration. The PD launchers in [Section 5.3](#53-pd-disaggregation-1p1d) and [Section 5.4](#54-prefill-decode-disaggregation-with-kv-cache-pool) use this mode on Prefill and both Decode hosts, so all three containers require the package.
+MiniMax-M3.1-Flash configurations that set `enable_fused_mc2` to `2` or `3` require the `cann_ops_transformer` package inside every container running that configuration. Without the package, `enable_fused_mc2` falls back to `1` and the MiniMax-M3.1-Flash startup check aborts the engine. This includes the A2 six-host PD launchers in [Section 5.3](#53-pd-disaggregation-1p1d) (`2` on all six containers: Prefill P1/P2 and Decode D1–D4) and the A3 and 950DT PD and KV-pool launchers in Sections 5.3 and 5.4 (`3` on every Prefill and Decode container).
 
 ## 4 Installation {: #4-installation }
 
@@ -184,6 +184,7 @@ For descriptions of the standard `vllm serve` arguments used in the deployment e
 | --- | --- |
 | Single-node, A3 or 950DT products | 133000 |
 | PD colocation, A2 | 133000 |
+| PD disaggregation, A2 | 133000 |
 | PD disaggregation, A3 | 133000 |
 | PD disaggregation, 950DT products | 133000 |
 | 1M PD disaggregation, A3 or 950DT products ([Section 5.5](#55-1m-token-context-deployment)) | 1050624 |
@@ -517,17 +518,62 @@ There are two A2 nodes, DP4 × TP4 / EP16 in total. The following values match t
 
 ### 5.3 PD Disaggregation (1P1D) {: #53-pd-disaggregation-1p1d }
 
-Both platforms use a 1P1D topology: one Prefill service on one host and one distributed Decode service spanning two hosts. The two Decode hosts share one global data-parallel group; D1 and D2 identify physical hosts within that service. Multiple Decode API endpoints represent ranks or local rank groups within the same distributed service. Prefill processes the prompt, Decode generates tokens, and a proxy forwards requests between them while Mooncake transfers the KV cache. For the general workflow, refer to [Mooncake](../features/pd_disaggregation_mooncake_multi_node.md). Both platforms use DSpark speculative decoding with seven draft tokens. Configure the host-specific values at the beginning of each Prefill and Decode script before starting the service.
+All three examples use a 1P1D topology. The A2 example uses six hosts: one Prefill service spanning two hosts and one distributed Decode service spanning four hosts. The A3 and 950DT examples use three hosts: one Prefill host and one distributed Decode service spanning two hosts. The Decode hosts of each example share one global data-parallel group; D1–D4 (A2) or D1–D2 (A3 and 950DT) identify physical hosts within that service. Multiple Decode API endpoints represent ranks or local rank groups within the same distributed service. Prefill processes the prompt, Decode generates tokens, and a proxy forwards requests between them while Mooncake transfers the KV cache. For the general workflow, refer to [Mooncake](../features/pd_disaggregation_mooncake_multi_node.md). All examples use DSpark speculative decoding with seven draft tokens. Configure the host-specific values at the beginning of each Prefill and Decode script before starting the service.
 
-The scripts keep Prefill and its DSpark draft eager, and enable target graph execution on Decode. A3 Decode also enables draft graphs; 950DT Decode keeps the draft eager on both Decode nodes. See [DSpark and KV Cache Configuration](#921-dspark-and-kv-cache-configuration).
+The scripts keep Prefill and its DSpark draft eager, and enable target graph execution on Decode. A3 Decode also enables draft graphs; A2 and 950DT Decode keep the draft eager on all Decode hosts. See [DSpark and KV Cache Configuration](#921-dspark-and-kv-cache-configuration).
 
-The A3 Decode scripts use the default capture cap of 512 tokens. With seven draft tokens, that covers up to 64 uniform decode requests per replica per step (`64 × (1 + 7) = 512`). If your actual decode batches exceed 512 tokens per replica and need graph coverage, set `max_cudagraph_capture_size` on both A3 Decode hosts to cover the observed batch size. For example, a full batch of 128 requests requires a cap of 1024 tokens (`128 × (1 + 7) = 1024`).
+The A3 Decode scripts use the default capture cap of 512 tokens. With seven draft tokens, that covers up to 64 uniform decode requests per replica per step (`64 × (1 + 7) = 512`). If your actual decode batches exceed 512 tokens per replica and need graph coverage, set `max_cudagraph_capture_size` on both A3 Decode hosts to cover the observed batch size. For example, a full batch of 128 requests requires a cap of 1024 tokens (`128 × (1 + 7) = 1024`). The A2 Decode scripts also leave `max_cudagraph_capture_size` unset; with two local DP engines per host, follow the 950DT and A2 Decode graph capture sizing note below for all four A2 Decode hosts.
 
-Capturing larger decode shapes can increase HBM usage and reduce the memory available for KV cache. CPU dispatch tests verified graph selection at the two caps. The additional HBM cost and performance impact were not measured on A3 hardware.
+Capturing larger decode shapes can increase HBM usage and reduce the memory available for KV cache. CPU dispatch tests verified graph selection at the two caps. The additional HBM cost and performance impact were not measured on A3, 950DT, or A2 hardware.
 
-Start Prefill, D1, and D2 within a few seconds of each other, and start the proxy only after every engine prints `Application startup complete`. Do not wait for one role to become ready before starting the next: a role that is still missing blocks the distributed rendezvous, and the roles started earlier fail when `VLLM_ENGINE_READY_TIMEOUT_S` expires before the group is complete.
+Start all Prefill and Decode hosts within a few seconds of each other, and start the proxy only after every HTTP-serving instance prints `Application startup complete`. Do not wait for one role to become ready before starting the next: a role that is still missing blocks the distributed rendezvous, and the roles started earlier fail when `VLLM_ENGINE_READY_TIMEOUT_S` expires before the group is complete.
 
 Monitor the role logs while weights load and graph capture completes. Startup duration depends on storage, hardware, and the selected configuration; use continuing log progress to monitor initialization, and wait for `Application startup complete` on every HTTP-serving instance to judge readiness. If logs stop progressing or report an error, follow [Startup Troubleshooting](#102-model-loading-is-still-in-progress-or-startup-fails) before starting the proxy.
+
+**A2 series (W4A8) deployment configuration**
+
+Use two Prefill hosts and four Decode hosts (1P1D), each with all eight NPUs and the W4A8 weights. This example uses the same W4A8 checkpoint as the two-node PD colocation example in [Section 5.2](#52-multi-node-deployment) and the A2 container in [Section 4.1](#41-docker-image-installation). Mount the checkpoint at `/models/MiniMax-M3.1-Flash-W4A8` in every container.
+
+Prefill uses DP1 × TP4 × PP4 as one engine across the two hosts. P1 is node rank 0, the rendezvous head, and the only host that starts the API server on port 8000; P2 is node rank 1 and adds `--headless`, so it joins the same distributed Prefill engine without opening an HTTP endpoint. The proxy therefore registers the P1 Prefill endpoint only. Both Prefill and Decode roles set `enable_fused_mc2=2`, so every Prefill and Decode container requires `cann_ops_transformer` ([Section 3.3](#33-megamoe-dependency)). Decode uses one global DP8 × TP4 × PP1 group across the four hosts: each host runs two DP ranks, each rank is one TP4 replica on four local NPUs, and D1 is the DP master. Every Decode rank exposes its own HTTP API, and the proxy registers all eight Decode endpoints.
+
+The following values match the scripts below and summarize the host-specific settings.
+
+| Parameter | Prefill | Decode |
+| --- | --- | --- |
+| Hosts | P1, P2 | D1–D4 |
+| DP × TP × PP | 1 × 4 × 4 across two hosts | 8 × 4 × 1 across four hosts |
+| Global DP ranks | 0 | D1: 0–1; D2: 2–3; D3: 4–5; D4: 6–7 |
+| API port | 8000 on P1 only (`--headless` on P2) | 8000 and 8001 on every host |
+| DP RPC port | — | 12321, D1 is the DP master |
+| KV port | 24000 | 36200 |
+| PP layer partition | 17,15,15,13 | — |
+| max-num-seqs | 16 | 128 |
+| max-num-batched-tokens | 32768 | 2048 |
+| max-num-scheduled-tokens | 32768 | vLLM default |
+| long-prefill-token-threshold | 32768 | vLLM default |
+| gpu-memory-utilization | 0.86 | 0.92 |
+| Execution mode | Eager (target and draft) | FULL_DECODE_ONLY; draft eager |
+| HCCL_BUFFSIZE (MB) | 2048 | 1024 |
+| Weight | W4A8 | W4A8 |
+| KV connector | MooncakeConnectorV2 | MooncakeConnectorV2 |
+
+**Prefill host values**
+
+| Host | `PREFILL_NODE_RANK` | `PREFILL_HEAD_IP` | API port |
+| --- | --- | --- | --- |
+| P1 | 0 | P1 business IP | 8000 |
+| P2 | 1 | P1 business IP | — (`--headless`) |
+
+**Decode host values**
+
+All Decode hosts use `DECODE_HEAD_IP` set to the D1 business IP and `DP_RPC_PORT=12321`. On each host, start one rank with `LOCAL_RANK=0` and one with `LOCAL_RANK=1`.
+
+| Host | `HOST_INDEX` | Local ranks | Global DP ranks | API ports | Visible NPUs per rank |
+| --- | --- | --- | --- | --- | --- |
+| D1 | 0 | 0, 1 | 0, 1 | 8000, 8001 | 0–3 / 4–7 |
+| D2 | 1 | 0, 1 | 2, 3 | 8000, 8001 | 0–3 / 4–7 |
+| D3 | 2 | 0, 1 | 4, 5 | 8000, 8001 | 0–3 / 4–7 |
+| D4 | 3 | 0, 1 | 6, 7 | 8000, 8001 | 0–3 / 4–7 |
 
 **A3 series (W4A8) deployment configuration**
 
@@ -580,13 +626,256 @@ All three scripts use `MAX_MODEL_LEN=133000`, which covers a 128k prompt plus 1K
 | Decode `--compilation-config` | `{"cudagraph_mode":"FULL_DECODE_ONLY"}` | `{"cudagraph_mode":"FULL_DECODE_ONLY"}` |
 | All other parameters | Unchanged | Unchanged; keep `MAX_MODEL_LEN=133000` and `MAX_BATCHED_TOKENS=8192` |
 
-**950DT Decode graph capture sizing**
+**950DT and A2 Decode graph capture sizing**
 
-As with the A3 Decode scripts, the 950DT Decode scripts leave `max_cudagraph_capture_size` unset. With `MAX_NUM_SEQS=128` and seven draft tokens, the default cap is 512 tokens, covering up to 64 uniform decode requests per DP engine per step (`64 × (1 + 7) = 512`). Each Decode host runs two local DP engines; size the graphs for one engine's actual batch, rather than the combined DP group. Keeping the DSpark draft eager (`"enforce_eager":true`) does not disable the target model's `FULL_DECODE_ONLY` graphs.
+As with the A3 Decode scripts, the 950DT and A2 Decode scripts leave `max_cudagraph_capture_size` unset. With `MAX_NUM_SEQS=128` and seven draft tokens, the default cap is 512 tokens, covering up to 64 uniform decode requests per DP engine per step (`64 × (1 + 7) = 512`). Each 950DT or A2 Decode host runs two local DP engines; size the graphs for one engine's actual batch, rather than the combined DP group. Keeping the DSpark draft eager (`"enforce_eager":true`) does not disable the target model's `FULL_DECODE_ONLY` graphs.
 
-If observed decode batches exceed 512 tokens per DP engine and need graph coverage, increase `max_cudagraph_capture_size` on both 950DT Decode hosts to cover the actual batch. A full batch of 128 requests per engine requires a cap of 1024 tokens (`128 × (1 + 7) = 1024`). Larger captures can increase HBM usage and leave less memory for KV cache. The additional HBM cost and performance impact have not been measured on 950DT hardware.
+If observed decode batches exceed 512 tokens per DP engine and need graph coverage, increase `max_cudagraph_capture_size` on both 950DT Decode hosts or all four A2 Decode hosts to cover the actual batch. A full batch of 128 requests per engine requires a cap of 1024 tokens (`128 × (1 + 7) = 1024`). Larger captures can increase HBM usage and leave less memory for KV cache. The additional HBM cost and performance impact have not been measured on 950DT or A2 hardware.
 
 **Deployment scripts**
+
+=== "A2 series (W4A8)"
+
+    **Prefill Nodes (P1 and P2)**
+
+    Save the following as `run_prefill.sh` on both Prefill hosts. Set `PREFILL_NODE_RANK=0` on P1 and `1` on P2; keep `PREFILL_HEAD_IP` set to the P1 business IP on both hosts. P2 runs with `--headless`, so only P1 exposes the Prefill API. Start both hosts within a few seconds of each other.
+
+    ```bash
+    #!/usr/bin/env bash
+    set -e
+
+    # Configure these values for the current host.
+    MODEL_PATH="/models/MiniMax-M3.1-Flash-W4A8"
+    LOCAL_IP="<CURRENT_NODE_IP>"
+    NIC_NAME="<CURRENT_NODE_NIC>"
+    PREFILL_HEAD_IP="<P1_IP>"
+    PREFILL_NODE_RANK=0  # Set to 1 on P2.
+    SERVICE_PORT=8000
+    KV_PORT=24000
+    MAX_NUM_SEQS=16
+    MAX_MODEL_LEN=133000
+    MAX_BATCHED_TOKENS=32768
+    MAX_SCHEDULED_TOKENS=32768
+    LONG_PREFILL_TOKEN_THRESHOLD=32768
+    GPU_MEMORY_UTILIZATION=0.86
+
+    # Fixed runtime configuration.
+    export VLLM_PP_LAYER_PARTITION=17,15,15,13
+    export VLLM_USE_V2_MODEL_RUNNER=1
+    export VLLM_USE_FASTOKENS=1
+    export ASCEND_LOCAL_COMM_RES='{"version":"1.2"}'
+    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+    export HCCL_BUFFSIZE=2048
+    export HCCL_IF_IP="$LOCAL_IP"
+    unset HCCL_INTRA_ROCE_ENABLE
+    export HCCL_OP_EXPANSION_MODE=AIV
+    export HCCL_SOCKET_IFNAME="$NIC_NAME"
+    export GLOO_SOCKET_IFNAME="$NIC_NAME"
+    export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+
+    # P1 serves the API; P2 joins the same engine as a headless worker.
+    if [ "$PREFILL_NODE_RANK" -eq 1 ]; then
+        EXTRA_SERVE_ARGS=(--headless)
+    else
+        EXTRA_SERVE_ARGS=()
+    fi
+
+    vllm serve "$MODEL_PATH" \
+        --host 0.0.0.0 \
+        --port "$SERVICE_PORT" \
+        --served-model-name minimax-m3.1-flash \
+        --trust-remote-code \
+        --hf-overrides '{"architectures":["MiniMaxM3SparseForCausalLM"]}' \
+        --language-model-only \
+        --quantization ascend \
+        --dtype bfloat16 \
+        --tensor-parallel-size 4 \
+        --pipeline-parallel-size 4 \
+        --enable-expert-parallel \
+        --data-parallel-size 1 \
+        --nnodes 2 \
+        --distributed-executor-backend mp \
+        --master-port 29501 \
+        --master-addr "$PREFILL_HEAD_IP" \
+        --node-rank "$PREFILL_NODE_RANK" \
+        "${EXTRA_SERVE_ARGS[@]}" \
+        --seed 1024 \
+        --max-model-len "$MAX_MODEL_LEN" \
+        --max-num-seqs "$MAX_NUM_SEQS" \
+        --max-num-batched-tokens "$MAX_BATCHED_TOKENS" \
+        --max-num-scheduled-tokens "$MAX_SCHEDULED_TOKENS" \
+        --gpu-memory-utilization "$GPU_MEMORY_UTILIZATION" \
+        --block-size 128 \
+        --long-prefill-token-threshold "$LONG_PREFILL_TOKEN_THRESHOLD" \
+        --enable-chunked-prefill \
+        --enable-prefix-caching \
+        --disable-hybrid-kv-cache-manager \
+        --enforce-eager \
+        --kv-cache-dtype bfloat16 \
+        --speculative-config '{"method":"dspark","num_speculative_tokens":7,"enforce_eager":true,"kv_cache_dtype":"bfloat16"}' \
+        --reasoning-parser minimax_m3 \
+        --additional-config '{
+            "enable_cpu_binding":true,
+            "multistream_overlap_shared_expert":false,
+            "enable_shared_expert_dp":true,
+            "weight_nz_mode":1,
+            "enable_flashcomm1":true,
+            "enable_fused_mc2":2
+        }' \
+        --kv-transfer-config '{
+            "kv_connector":"MooncakeConnectorV2",
+            "kv_role":"kv_producer",
+            "kv_port":'"$KV_PORT"',
+            "engine_id":"m31flash-p-dp0",
+            "kv_connector_extra_config":{
+                "use_ascend_direct":true,
+                "prefill":{"dp_size":1,"tp_size":4,"pp_size":4,"pp_layer_partition":"17,15,15,13"},
+                "decode":{"dp_size":8,"tp_size":4,"pp_size":1}
+            }
+        }'
+    ```
+
+    Start the Prefill engine on P1 and P2:
+
+    ```bash
+    nohup bash run_prefill.sh > prefill.log 2>&1 &
+    ```
+
+    **Decode Nodes (D1–D4)**
+
+    Save the following as `run_decode.sh` on all four Decode hosts. On each host, set `HOST_INDEX` to the value from the Decode host values table (`0` on D1, `1` on D2, `2` on D3, `3` on D4) and keep `DECODE_HEAD_IP` set to the D1 business IP.
+
+    ```bash
+    #!/usr/bin/env bash
+    set -e
+
+    # Configure these values for the current host.
+    MODEL_PATH="/models/MiniMax-M3.1-Flash-W4A8"
+    LOCAL_IP="<CURRENT_NODE_IP>"
+    NIC_NAME="<CURRENT_NODE_NIC>"
+    DECODE_HEAD_IP="<D1_IP>"
+    HOST_INDEX=${HOST_INDEX:-0}  # D1=0, D2=1, D3=2, D4=3.
+    LOCAL_RANK=${LOCAL_RANK:-0}  # Start twice per host with LOCAL_RANK=0 and 1.
+    DP_RANK=$((HOST_INDEX * 2 + LOCAL_RANK))
+    SERVICE_PORT=$((8000 + LOCAL_RANK))
+    DP_RPC_PORT=12321
+    KV_PORT=36200
+    MAX_NUM_SEQS=128
+    MAX_MODEL_LEN=133000
+    MAX_BATCHED_TOKENS=2048
+    GPU_MEMORY_UTILIZATION=0.92
+
+    # Fixed runtime configuration.
+    export VLLM_USE_V2_MODEL_RUNNER=1
+    export ASCEND_LOCAL_COMM_RES='{"version":"1.2"}'
+    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+    export HCCL_BUFFSIZE=1024
+    export HCCL_IF_IP="$LOCAL_IP"
+    unset HCCL_INTRA_ROCE_ENABLE
+    export HCCL_OP_EXPANSION_MODE=AIV
+    export HCCL_SOCKET_IFNAME="$NIC_NAME"
+    export GLOO_SOCKET_IFNAME="$NIC_NAME"
+    export ASCEND_RT_VISIBLE_DEVICES="$((LOCAL_RANK*4)),$((LOCAL_RANK*4+1)),$((LOCAL_RANK*4+2)),$((LOCAL_RANK*4+3))"
+
+    vllm serve "$MODEL_PATH" \
+        --host 0.0.0.0 \
+        --port "$SERVICE_PORT" \
+        --served-model-name minimax-m3.1-flash \
+        --trust-remote-code \
+        --hf-overrides '{"architectures":["MiniMaxM3SparseForCausalLM"]}' \
+        --language-model-only \
+        --quantization ascend \
+        --dtype bfloat16 \
+        --tensor-parallel-size 4 \
+        --pipeline-parallel-size 1 \
+        --enable-expert-parallel \
+        --distributed-executor-backend mp \
+        --seed 1024 \
+        --max-model-len "$MAX_MODEL_LEN" \
+        --max-num-seqs "$MAX_NUM_SEQS" \
+        --max-num-batched-tokens "$MAX_BATCHED_TOKENS" \
+        --gpu-memory-utilization "$GPU_MEMORY_UTILIZATION" \
+        --block-size 128 \
+        --kv-cache-dtype bfloat16 \
+        --enable-chunked-prefill \
+        --enable-prefix-caching \
+        --disable-hybrid-kv-cache-manager \
+        --speculative-config '{"method":"dspark","num_speculative_tokens":7,"enforce_eager":true,"kv_cache_dtype":"bfloat16"}' \
+        --reasoning-parser minimax_m3 \
+        --data-parallel-size 8 \
+        --data-parallel-size-local 1 \
+        --data-parallel-rank "$DP_RANK" \
+        --data-parallel-address "$DECODE_HEAD_IP" \
+        --data-parallel-rpc-port "$DP_RPC_PORT" \
+        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+        --additional-config '{
+            "enable_cpu_binding":true,
+            "multistream_overlap_shared_expert":false,
+            "enable_shared_expert_dp":true,
+            "enable_flashcomm1":true,
+            "weight_nz_mode":1,
+            "enable_fused_mc2":2
+        }' \
+        --kv-transfer-config '{
+            "kv_connector":"MooncakeConnectorV2",
+            "kv_role":"kv_consumer",
+            "kv_port":'"$KV_PORT"',
+            "engine_id":"m31flash-d-dp'"$DP_RANK"'",
+            "kv_connector_extra_config":{
+                "use_ascend_direct":true,
+                "prefill":{"dp_size":1,"tp_size":4,"pp_size":4,"pp_layer_partition":"17,15,15,13"},
+                "decode":{"dp_size":8,"tp_size":4,"pp_size":1}
+            }
+        }'
+    ```
+
+    On each Decode host, start both local ranks:
+
+    ```bash
+    for local_rank in 0 1; do
+        LOCAL_RANK=$local_rank nohup bash run_decode.sh > "decode-$local_rank.log" 2>&1 &
+    done
+    ```
+
+    **Load-balance Proxy**
+
+    Download [load_balance_proxy_server_example.py](https://github.com/vllm-project/vllm-ascend/blob/main/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py) and save it as `/workspace/load_balance_proxy_server_example.py` on a node that can reach the P1 Prefill and all Decode API ports. Save the following block as `proxy_server.sh` on that node, then start it after P1 and all eight Decode ranks print `Application startup complete`:
+
+    ```bash
+    #!/usr/bin/env bash
+    set -e
+
+    export no_proxy="${no_proxy:+${no_proxy},}<P1_IP>,<D1_IP>,<D2_IP>,<D3_IP>,<D4_IP>"
+    export NO_PROXY="$no_proxy"
+
+    PREFILL1_IP="<P1_IP>"
+    DECODE1_IP="<D1_IP>"
+    DECODE2_IP="<D2_IP>"
+    DECODE3_IP="<D3_IP>"
+    DECODE4_IP="<D4_IP>"
+
+    python3 /workspace/load_balance_proxy_server_example.py \
+        --host 0.0.0.0 \
+        --port 1999 \
+        --prefiller-hosts "$PREFILL1_IP" \
+        --prefiller-ports 8000 \
+        --decoder-hosts \
+            "$DECODE1_IP" "$DECODE1_IP" \
+            "$DECODE2_IP" "$DECODE2_IP" \
+            "$DECODE3_IP" "$DECODE3_IP" \
+            "$DECODE4_IP" "$DECODE4_IP" \
+        --decoder-ports \
+            8000 8001 \
+            8000 8001 \
+            8000 8001 \
+            8000 8001
+    ```
+
+    ```bash
+    bash proxy_server.sh
+    ```
+
+    Send requests to port `1999` with model name `minimax-m3.1-flash`.
 
 === "A3 series (W4A8)"
 
@@ -2323,7 +2612,7 @@ Both platforms use a text-only 1P1D topology: one Prefill service on one host an
                          └─ D2: ranks 2–3 (:31260, :31261)
     ```
 
-    This text-only W4A8 profile uses a 1P1D topology: one Prefill service on one host and one distributed Decode service spanning two hosts. The two Decode hosts share one global DP4 × TP8 × PP1 group. All three hosts are Atlas 800I A3 machines, each with 16 visible 64 GB NPU devices. Here, 1M means **1,048,576 input tokens**. The total context limit is `1050624`, reserving 2048 positions for generation; the verification request below caps generation at 256 tokens. Use the model image and shared W4A8 checkpoint from Sections 3 and 4 on every node.
+    This text-only W4A8 profile uses a 1P1D topology: one Prefill service on one host and one distributed Decode service spanning two hosts. The two Decode hosts share one global DP4 × TP8 × PP1 group. All three hosts are Atlas 800I A3 machines, each with 16 visible 64GB NPU devices. Here, 1M means **1,048,576 input tokens**. The total context limit is `1050624`, reserving 2048 positions for generation; the verification request below caps generation at 256 tokens. Use the model image and shared W4A8 checkpoint from Sections 3 and 4 on every node.
 
     | Host | Global DP / TP / PP | Local DP ranks | API ports | Batched-token budget |
     | --- | --- | --- | --- | --- |
@@ -2337,7 +2626,7 @@ Both platforms use a text-only 1P1D topology: one Prefill service on one host an
 
 === "950DT products"
 
-    This text-only W8A8-MXFP8 profile uses three 950DT products hosts, each with eight 96 GB NPUs (24 NPUs in total). One Prefill service uses DP1 × TP4 × PP2 on the first host. One distributed Decode service uses a global DP4 × TP4 × PP1 / EP16 group across the other two hosts: D1 serves ranks 0–1 and D2 serves ranks 2–3. Each Decode host exposes one HTTP API for its two local ranks; D2 also serves HTTP and must not use `--headless`.
+    This text-only W8A8-MXFP8 profile uses three 950DT products hosts, each with eight 96GB NPUs (24 NPUs in total). One Prefill service uses DP1 × TP4 × PP2 on the first host. One distributed Decode service uses a global DP4 × TP4 × PP1 / EP16 group across the other two hosts: D1 serves ranks 0–1 and D2 serves ranks 2–3. Each Decode host exposes one HTTP API for its two local ranks; D2 also serves HTTP and must not use `--headless`.
 
     ```text
     Client → Proxy (:19080) → Prefill (DP1 × TP4 × PP2, :31050)
@@ -3410,7 +3699,7 @@ models = [
 ]
 ```
 
-`host_ip` and `host_port` must point at the endpoint you deployed: `127.0.0.1` and `11223` for the single-node or A2 colocated service, and the proxy host and `19080` for the PD and KV-pool topologies in Sections 5.3 and 5.4.
+`host_ip` and `host_port` must point at the endpoint you deployed: `127.0.0.1` and `11223` for the single-node or A2 two-node colocated service; the proxy host and `1999` for the A2 six-host PD example in Section 5.3; and the proxy host and `19080` for the A3/950DT PD examples in Section 5.3 and the KV-pool and 1M topologies in Sections 5.4 and 5.5.
 
 **Run the performance evaluation using the GSM8K dataset as an example:**
 
@@ -3438,15 +3727,17 @@ Use the commands in [Section 5](#5-online-service-deployment) as starting config
 
 The single-node examples in Section 5.1 and Decode examples in Sections 5.3 and 5.4 use platform-specific DSpark draft execution modes:
 
-| Setting | A3 | 950DT products |
-| --- | --- | --- |
-| Target `--compilation-config` | `"cudagraph_mode":"FULL_DECODE_ONLY"` | `"cudagraph_mode":"FULL_DECODE_ONLY"` |
-| Draft `--speculative-config` | `"enforce_eager":false` | `"enforce_eager":true` |
-| `ascend_compilation_config` inside `--additional-config` | Keep the existing fusion settings. | Keep the original fusion settings. |
+| Setting | A2 | A3 | 950DT products |
+| --- | --- | --- | --- |
+| Target `--compilation-config` | `"cudagraph_mode":"FULL_DECODE_ONLY"` (Decode; Prefill uses `--enforce-eager`) | `"cudagraph_mode":"FULL_DECODE_ONLY"` | `"cudagraph_mode":"FULL_DECODE_ONLY"` |
+| Draft `--speculative-config` | `"enforce_eager":true` | `"enforce_eager":false` | `"enforce_eager":true` |
+| `ascend_compilation_config` inside `--additional-config` | Not set. | Keep the existing fusion settings. | Keep the original fusion settings. |
 
 For this release, 950DT products keep DSpark drafts eager to avoid the draft graph performance regression.
 
-For the PD deployments in Sections 5.3 and 5.4, keep Prefill's `--enforce-eager` and draft `"enforce_eager":true` on both platforms. Only A3 Decode enables draft graphs; 950DT Decode keeps its draft eager. To run the A3 draft eagerly again, set `"enforce_eager":true` inside `--speculative-config`. Draft execution mode is independent of the target model's `FULL_DECODE_ONLY` setting. The A2 multi-node and 950DT KV cache pool / 1M examples retain their eager draft configuration; the A3 1M profile disables speculative decoding.
+For the PD deployments in Sections 5.3 and 5.4, keep Prefill's `--enforce-eager` and draft `"enforce_eager":true` on every platform. Only A3 Decode enables draft graphs; A2 and 950DT Decode keep their drafts eager. To run the A3 draft eagerly again, set `"enforce_eager":true` inside `--speculative-config`. Draft execution mode is independent of the target model's `FULL_DECODE_ONLY` setting. The A2 six-host PD and A2 multi-node colocation examples, and the 950DT KV cache pool / 1M examples, retain their eager draft configuration; the A3 1M profile disables speculative decoding.
+
+The A2 six-host PD commands in Section 5.3 set `enable_fused_mc2=2` on Prefill and Decode; the A3 and 950DT PD and KV-pool commands in Sections 5.3 and 5.4 set `enable_fused_mc2=3`.
 
 The examples explicitly enable FlashComm1 and seven-token DSpark. On 950DT products, the PD main model uses FP8 KV cache while the DSpark draft uses BF16 KV cache. Preserve that distinction when tuning; the draft cache dtype is configured inside `--speculative-config`.
 
@@ -3488,10 +3779,10 @@ The scripts in Section 5.3 already include this setting. It changes only the dra
 
 **Cause:** Weight loading, initialization, and graph capture depend on storage speed, the hardware, and the selected configuration. Elapsed time alone does not distinguish ongoing initialization from a failure.
 
-**Resolution:** Follow the foreground logs for single-node deployment. For PD deployment, use `tail -f prefill.log` on Prefill; use `tail -f decode-0.log decode-1.log decode-2.log decode-3.log` on A3 D1 and `tail -f decode-4.log decode-5.log decode-6.log decode-7.log` on A3 D2; use `tail -f decode.log` on each 950DT products Decode node. Allow initialization to continue while logs show progress. Send requests or start the PD proxy after every required service prints `Application startup complete`; the single-node health check must return `200`.
+**Resolution:** Follow the foreground logs for single-node deployment. For PD deployment, use `tail -f prefill.log` on each Prefill host; use `tail -f decode-0.log decode-1.log` on each A2 Decode host; use `tail -f decode-0.log decode-1.log decode-2.log decode-3.log` on A3 D1 and `tail -f decode-4.log decode-5.log decode-6.log decode-7.log` on A3 D2; use `tail -f decode.log` on each 950DT products Decode node. Allow initialization to continue while logs show progress. Send requests or start the PD proxy after every HTTP-serving Prefill and Decode instance prints `Application startup complete`; the single-node health check must return `200`.
 
 If logs stop progressing or the process exits, inspect the first error in every affected role log. Check that `MODEL_PATH` points to the matching weight variant mounted in Section 4, confirm the expected devices are visible with `npu-smi info`, and compare the actual startup command with the corresponding platform example. For PD communication failures, also recheck `LOCAL_IP`, `NIC_NAME`, and [inter-node connectivity](#32-verify-multi-node-communication). For memory errors, review the context budget and concurrency described in [Section 5](#5-online-service-deployment) and the [out-of-memory FAQ](../../faqs.md#12-how-to-handle-the-out-of-memory-issue).
 
-### 10.3 Container Start Fails with a Glibc Version Error {: #docker-runtime-glibc-faq }
+### 10.3 Container Start Fails with a glibc Version Error {: #docker-runtime-glibc-faq }
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}

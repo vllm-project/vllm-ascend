@@ -10,8 +10,8 @@ from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager, Ful
 from vllm.v1.kv_cache_interface import KVCacheSpec
 
 from vllm_ascend.core.kv_cache_interface import (
+    AscendIndexerKPoolSpec,
     AscendIndexerKPoolTailSpec,
-    AscendMLAAttentionSpec,
 )
 
 
@@ -102,9 +102,9 @@ class Glm5NextIndexerCache(nn.Module, AttentionLayerBase):
         spec = self.get_kv_cache_spec(vllm_config)
         return FullAttentionManager.layer_config(spec)
 
-    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
+    def get_kv_cache_spec(self, vllm_config: VllmConfig | None) -> KVCacheSpec:
         del vllm_config
-        return AscendMLAAttentionSpec(
+        return AscendIndexerKPoolSpec(
             block_size=self.cache_config.block_size,
             num_kv_heads=1,
             head_size=self.head_dim,

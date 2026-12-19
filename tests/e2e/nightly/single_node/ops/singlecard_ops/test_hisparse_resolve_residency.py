@@ -823,13 +823,12 @@ def test_hisparse_resolve_residency_empty_state_tables():
 
 
 @requires_npu_graph
-@_arch22_only
+@pytest.mark.usefixtures("resolver")
 @pytest.mark.parametrize(
-    "state_count,mask_dtype,compact,resident_base,cols",
-    [
-        (1, torch.uint8, False, 131073, 9),
-        (4, torch.int32, True, 256, 1024),
-    ],
+    "state_count,mask_dtype,compact,resident_base,cols,topk",
+    [(1, torch.int32, True, 256, 1024, topk) for topk in (515, 2051)]
+    if DEVICE_TYPE == AscendDeviceType.A5
+    else [(1, torch.uint8, False, 131073, 9, 2048), (4, torch.int32, True, 256, 1024, 2048)],
 )
 def test_hisparse_resolve_residency_resident_fast_path_dynamic_graph(
     state_count,
@@ -837,10 +836,11 @@ def test_hisparse_resolve_residency_resident_fast_path_dynamic_graph(
     compact,
     resident_base,
     cols,
+    topk,
 ):
     """Replay mixed tables with unselected/selected cold pages and padded rows."""
     torch.manual_seed(19)
-    rows, topk, hot, block = 4, 2048, 4096, 128
+    rows, hot, block = 4, 4096, 128
     source_cpu = torch.arange(1, state_count * cols + 1, dtype=torch.int32).view(state_count, cols)
     hot_table = torch.arange(1, state_count * (hot // block) + 1, dtype=torch.int32).view(state_count, -1).npu()
     states_cpu = torch.arange(state_count - 1, -1, -1, dtype=torch.int32)

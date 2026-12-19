@@ -35,6 +35,7 @@ def _make_runner(max_num_reqs=8, decode_query_len=2, vocab=6):
     a bare MagicMock.
     """
     runner = object.__new__(NPUModelRunner)
+    runner.kv_block_zeroer = None
     runner.input_buffers = SimpleNamespace(dummy_num_tokens=None)
     runner.compilation_config = SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE)
     runner.vllm_config = MagicMock()
@@ -54,6 +55,7 @@ def _make_runner(max_num_reqs=8, decode_query_len=2, vocab=6):
     # states inherit these hooks, so mirror them on the bare CPU double.
     runner.model_state = SimpleNamespace(
         kvpp_is_dummy_run=False,
+        select_sample_hidden_states=lambda hidden, batch: hidden[batch.logits_indices],
         compute_sample_logits=lambda hidden: runner.model.compute_logits(hidden),
         dummy_sampler_run=lambda *args, **kwargs: False,
     )
