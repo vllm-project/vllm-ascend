@@ -35,6 +35,7 @@
 #include "attention/fast_concat_qkv_beta/fast_concat_qkv_beta_torch_adpt.h"
 #include "attention/fused_transpose_gated_rmsnorm/fused_transpose_gated_rmsnorm_torch_adpt.h"
 #include "attention/mega_post_sfa_gate/mega_post_sfa_gate_torch_adpt.h"
+#include "attention/qmla_fast_meta/qmla_fast_meta_torch_adpt.h"
 #include "mc2/dispatch_ffn_combine/dispatch_ffn_combine_torch_adpt.h"
 #include "gmm/grouped_matmul_swiglu_quant_weight_nz_tensor_list/grouped_matmul_swiglu_quant_torch_adpt.h"
 #include "gmm/grouped_matmul_swiglu_quant_v2/grouped_matmul_swiglu_quant_v2_torch_adpt.h"
@@ -3189,6 +3190,15 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     );
     ops.impl("npu_fused_quant_lightning_indexer_manage", torch::kPrivateUse1,
              &vllm_ascend::npu_fused_quant_lightning_indexer_manage);
+
+#ifndef VLLM_ENABLE_ATB_AND_DIRECT_KERNELS
+    ops.def("qmla_fast_meta(Tensor lengths, Tensor cu, Tensor? used, int heads, bool grouped=False) -> Tensor");
+    ops.def("qmla_fast_meta.out(Tensor lengths, Tensor cu, Tensor? used, int heads, bool grouped=False, *, Tensor(a!) out) -> ()");
+    ops.impl("qmla_fast_meta", torch::kPrivateUse1, &qmla_meta::buildFastMeta);
+    ops.impl("qmla_fast_meta.out", torch::kPrivateUse1, &qmla_meta::buildFastMetaOut);
+    ops.impl("qmla_fast_meta", torch::kMeta, &qmla_meta::inferSchedule);
+    ops.impl("qmla_fast_meta.out", torch::kMeta, &qmla_meta::inferScheduleOut);
+#endif
 
     ops.def(
         "npu_sparse_flash_attention(Tensor query, Tensor key, Tensor value,"
