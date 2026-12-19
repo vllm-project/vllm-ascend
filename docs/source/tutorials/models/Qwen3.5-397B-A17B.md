@@ -261,6 +261,81 @@ Single-node deployment runs both Prefill and Decode on the same node. It is suit
 
     For W8A8 deployment, 2 Atlas 800I A2 (64 GB x 8) nodes are required. Refer to [Section 5.2](#52-multi-node-deployment-with-mp-recommended) for multi-node MP deployment.
 
+    ```shell
+    #!/usr/bin/env bash
+    set -euo pipefail
+
+    unset ftp_proxy
+    unset https_proxy
+    unset http_proxy
+
+    export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
+    export R223_R6_SPLIT_W4A8=1
+
+    nic_name="<NETWORK_INTERFACE>"
+    local_ip="<PREFILL_NODE_IP>"
+    export IP_ADDRESS="${local_ip}"
+    export NETWORK_CARD_NAME="${nic_name}"
+
+    export HCCL_IF_IP="${local_ip}"
+    export GLOO_SOCKET_IFNAME="${nic_name}"
+    export HCCL_SOCKET_IFNAME="${nic_name}"
+
+    export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+    export LD_LIBRARY_PATH=/usr/local/Ascend/cann/opp/vendors/custom_transformer/op_api/lib:$LD_LIBRARY_PATH
+    export LD_LIBRARY_PATH=/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:$LD_LIBRARY_PATH
+    export ASCEND_BUFFER_POOL="0:0"
+    export FLASHINFER_NPU_JIT_DISABLE=1
+
+    export ASCEND_CUSTOM_OPP_PATH=$(python3 -c "
+    import json
+    from flashinfer._resources import data_root
+    prefixes=('ascendc/attention/quant_flash_attn/native/',
+              'ascendc/attention/quant_flash_attn_metadata/native/')
+    matched={p: [] for p in prefixes}
+    for m in sorted((data_root()/'op_packages').glob('*/manifest.json')):
+        kid=str(json.loads(m.read_text())['spec'].get('kernel_id',''))
+        for p in prefixes:
+            if kid.startswith(p):
+                pkg=json.loads((m.parent/'op-package.json').read_text())
+                matched[p].append(str(m.parent/pkg['vendor_path']))
+    for p, vs in matched.items():
+        if len(vs) != 1:
+            if not vs:
+                reason='the operator package is missing (non-standard flashinfer wheel?)'
+            else:
+                reason='several SoC variants are installed (uninstall the flashinfer wheel that does not match this machine)'
+            raise SystemExit('%s: expected exactly one vendor path, got %d (%s); %s'
+                             % (p, len(vs), ', '.join(vs) or 'none', reason))
+    print(':'.join(v[0] for v in matched.values()))")
+    echo "ASCEND_CUSTOM_OPP_PATH=$ASCEND_CUSTOM_OPP_PATH"  # must show two colon-joined vendor paths
+
+    export VLLM_USE_MODELSCOPE=True
+    export HCCL_BUFFSIZE=1024
+    export HCCL_OP_EXPANSION_MODE="AIV"
+
+    # Ensure the model path matches the directory recorded during download
+    MODEL_PATH="<LOCAL_MODEL_PATH>"
+    vllm serve "${MODEL_PATH}" \
+      --host 0.0.0.0 \
+      --port 8000 \
+      --data-parallel-size 1 \
+      --tensor-parallel-size 8 \
+      --enable-expert-parallel \
+      --seed 1024 \
+      --quantization ascend \
+      --served-model-name qwen3.5 \
+      --max-num-seqs 128 \
+      --max-model-len 133000 \
+      --max-num-batched-tokens 16384 \
+      --trust-remote-code \
+      --gpu-memory-utilization 0.90 \
+      --enable-prefix-caching \
+      --speculative-config '{"method": "qwen3_5_mtp", "num_speculative_tokens": 3, "enforce_eager": true}' \
+      --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+      --additional-config '{"enable_cpu_binding": true, "enable_flashcomm1": true}'
+    ```
+
 Common Issues Tip: If the service fails to start, HBM is insufficient, or requests are not scheduled as expected, refer to [Public FAQs](../../faqs.md) first, and then check the model-specific FAQ in [Section 10](#10-faq).
 
 **Key parameters:**
@@ -277,7 +352,7 @@ Common Issues Tip: If the service fails to start, HBM is insufficient, or reques
 - `--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'` enables full decode ACLGraph replay to reduce dispatch overhead.
 - `--additional-config` configures Ascend-specific optimizations: `enable_cpu_binding=true` enables Ascend-native CPU binding; `enable_fused_mc2=1` selects dispatch-FFN-combine and is used by the single-node 950DT and A3 examples for compatibility with the documented MTP and batching configurations; `2` selects CANN MegaMoe and should only be enabled with a matching CANN/operator stack and supported token-shape limits; `0` disables the fused path. `enable_flashcomm1=true` enables MoE sequence parallelism across TP ranks and requires `--enable-expert-parallel` with a TP size greater than 1.
 
-### 5.2 Multi-Node Deployment with MP (Recommended)
+### 5.2 Multi-Node Deployment
 
 Multi-node MP deployment uses vLLM data parallelism across nodes and tensor parallelism within each node. It is recommended for the W8A8 model on 2 Atlas 800I A2 (64 GB x 8) nodes.
 
@@ -1236,13 +1311,15 @@ unset https_proxy
 unset http_proxy
 
 export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
+export R223_R6_SPLIT_W4A8=1
 
-# Get these values through ifconfig.
-# nic_name is the network interface name corresponding to local_ip.
 nic_name="<NETWORK_INTERFACE>"
 local_ip="<PREFILL_NODE_IP>"
 export IP_ADDRESS="${local_ip}"
 export NETWORK_CARD_NAME="${nic_name}"
+
+# Ensure the model path matches the directory recorded during download
+MODEL_PATH="<LOCAL_MODEL_PATH>"
 
 export HCCL_IF_IP="${local_ip}"
 export GLOO_SOCKET_IFNAME="${nic_name}"
@@ -1251,34 +1328,89 @@ export HCCL_SOCKET_IFNAME="${nic_name}"
 export HCCL_BUFFSIZE=1024
 export HCCL_OP_EXPANSION_MODE=AIV
 export VLLM_USE_FASTOKENS=1
-export ASCEND_RT_VISIBLE_DEVICES="$1"
+export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+export LD_LIBRARY_PATH=/usr/local/Ascend/cann/opp/vendors/custom_transformer/op_api/lib:$LD_LIBRARY_PATH
+export LD_LIBRARY_PATH=/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:$LD_LIBRARY_PATH
+export ASCEND_BUFFER_POOL="0:0"
+export FLASHINFER_NPU_JIT_DISABLE=1
 
-vllm serve Eco-Tech/Qwen3.5-397B-A17B-w4a8-mtp \
+export ASCEND_CUSTOM_OPP_PATH=$(python3 -c "
+import json
+from flashinfer._resources import data_root
+prefixes=('ascendc/attention/quant_flash_attn/native/',
+          'ascendc/attention/quant_flash_attn_metadata/native/')
+matched={p: [] for p in prefixes}
+for m in sorted((data_root()/'op_packages').glob('*/manifest.json')):
+    kid=str(json.loads(m.read_text())['spec'].get('kernel_id',''))
+    for p in prefixes:
+        if kid.startswith(p):
+            pkg=json.loads((m.parent/'op-package.json').read_text())
+            matched[p].append(str(m.parent/pkg['vendor_path']))
+for p, vs in matched.items():
+    if len(vs) != 1:
+        if not vs:
+            reason='the operator package is missing (non-standard flashinfer wheel?)'
+        else:
+            reason='several SoC variants are installed (uninstall the flashinfer wheel that does not match this machine)'
+        raise SystemExit('%s: expected exactly one vendor path, got %d (%s); %s'
+                         % (p, len(vs), ', '.join(vs) or 'none', reason))
+print(':'.join(v[0] for v in matched.values()))")
+echo "ASCEND_CUSTOM_OPP_PATH=$ASCEND_CUSTOM_OPP_PATH"  # must show two colon-joined vendor paths
+vllm serve "${MODEL_PATH}" \
   --host "${local_ip}" \
-  --port "$2" \
-  --data-parallel-size "$3" \
-  --data-parallel-size-local 1 \
-  --tensor-parallel-size "$7" \
+  --port 30050 \
+  --data-parallel-size 1 \
+  --tensor-parallel-size 8 \
   --enable-expert-parallel \
-  --seed 1024 \
   --served-model-name qwen3.5 \
-  --max-model-len 133120 \
-  --max-num-batched-tokens 16384 \
-  --max-num-seqs 64 \
-  --enforce-eager \
+  --seed 1024 \
+  --max-model-len 262144 \
+  --max-num-batched-tokens 32768 \
+  --max-num-seqs 256 \
   --trust-remote-code \
   --allowed-local-media-path / \
   --gpu-memory-utilization 0.90 \
   --quantization ascend \
+  --kv-cache-dtype int8 \
   --enable-prefix-caching \
+  --prefix-match-unit 64 \
   --async-scheduling \
+  --all2all-backend allgather_reducescatter \
   --mm-processor-cache-gb 0 \
   --mm-encoder-tp-mode data \
   --distributed-executor-backend mp \
   --no-disable-hybrid-kv-cache-manager \
-  --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3}' \
-  --additional-config '{"enable_flashcomm1":true,"ascend_compilation_config":{"enable_npugraph_ex":false,"enable_static_kernel":false}, "weight_nz_mode":1, "enable_shared_expert_dp":true,"scheduler_config":{"recompute_scheduler_enable":false}}' \
-  --kv-transfer-config '{"kv_connector":"MooncakeConnectorV1","kv_buffer_device":"npu","kv_role":"kv_producer","kv_port":"55220","engine_id":"0","kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":8},"decode":{"dp_size":1,"tp_size":8}}}'
+  --compilation-config '{
+    "cudagraph_mode": "PIECEWISE",
+    "prefill_cudagraph_capture_token_sizes": [256, 512, 1024, 2048, 4096]
+}' \
+  --speculative-config '{
+    "method": "qwen3_5_mtp",
+    "num_speculative_tokens": 3
+}' \
+  --additional-config '{
+    "enable_flashcomm1": true,
+    "ascend_compilation_config": {
+        "enable_npugraph_ex": false,
+        "enable_static_kernel": false
+    },
+    "weight_nz_mode": 1,
+    "enable_cpu_binding": true,
+    "enable_shared_expert_dp": true,
+    "multistream_overlap_shared_expert": false,
+    "scheduler_config": {"recompute_scheduler_enable": false}
+}' \
+  --kv-transfer-config '{
+    "kv_connector": "MooncakeConnectorV2",
+    "kv_buffer_device": "npu",
+    "kv_role": "kv_producer",
+    "kv_port": "55220",
+    "engine_id": "0",
+    "kv_connector_extra_config": {
+        "prefill": {"dp_size": 1, "tp_size": 8},
+        "decode": {"dp_size": 4, "tp_size": 2}
+    }
+}'
 ```
 
 #### 5.6.2 Decode Node
@@ -1294,12 +1426,13 @@ unset http_proxy
 
 export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
 
-# Get these values through ifconfig.
-# nic_name is the network interface name corresponding to local_ip.
 nic_name="<NETWORK_INTERFACE>"
 local_ip="<DECODE_NODE_IP>"
 export IP_ADDRESS="${local_ip}"
 export NETWORK_CARD_NAME="${nic_name}"
+
+# Ensure the model path matches the directory recorded during download
+MODEL_PATH="<LOCAL_MODEL_PATH>"
 
 export HCCL_IF_IP="${local_ip}"
 export GLOO_SOCKET_IFNAME="${nic_name}"
@@ -1310,37 +1443,89 @@ export HCCL_OP_EXPANSION_MODE=AIV
 
 export VLLM_USE_FASTOKENS=1
 export VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS=0
-export ASCEND_RT_VISIBLE_DEVICES="$1"
+export ASCEND_RT_VISIBLE_DEVICES="${1:-0,1,2,3,4,5,6,7}"
+export LD_LIBRARY_PATH=/usr/local/Ascend/cann/opp/vendors/custom_transformer/op_api/lib:$LD_LIBRARY_PATH
+export LD_LIBRARY_PATH=/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:$LD_LIBRARY_PATH
+export ASCEND_BUFFER_POOL="0:0"
+export FLASHINFER_NPU_JIT_DISABLE=1
 
-vllm serve Eco-Tech/Qwen3.5-397B-A17B-w4a8-mtp \
+export ASCEND_CUSTOM_OPP_PATH=$(python3 -c "
+import json
+from flashinfer._resources import data_root
+prefixes=('ascendc/attention/quant_flash_attn/native/',
+          'ascendc/attention/quant_flash_attn_metadata/native/')
+matched={p: [] for p in prefixes}
+for m in sorted((data_root()/'op_packages').glob('*/manifest.json')):
+    kid=str(json.loads(m.read_text())['spec'].get('kernel_id',''))
+    for p in prefixes:
+        if kid.startswith(p):
+            pkg=json.loads((m.parent/'op-package.json').read_text())
+            matched[p].append(str(m.parent/pkg['vendor_path']))
+for p, vs in matched.items():
+    if len(vs) != 1:
+        if not vs:
+            reason='the operator package is missing (non-standard flashinfer wheel?)'
+        else:
+            reason='several SoC variants are installed (uninstall the flashinfer wheel that does not match this machine)'
+        raise SystemExit('%s: expected exactly one vendor path, got %d (%s); %s'
+                         % (p, len(vs), ', '.join(vs) or 'none', reason))
+print(':'.join(v[0] for v in matched.values()))")
+echo "ASCEND_CUSTOM_OPP_PATH=$ASCEND_CUSTOM_OPP_PATH"  # must show two colon-joined vendor paths
+
+vllm serve "${MODEL_PATH}" \
   --host "${local_ip}" \
-  --port "$2" \
-  --data-parallel-size "$3" \
-  --data-parallel-size-local 1 \
-  --data-parallel-rank "$4" \
-  --data-parallel-address "$5" \
-  --data-parallel-rpc-port "$6" \
-  --tensor-parallel-size "$7" \
+  --port 30060 \
+  --data-parallel-size 4 \
+  --tensor-parallel-size 2 \
   --enable-expert-parallel \
-  --seed 1024 \
   --served-model-name qwen3.5 \
-  --max-model-len 133120 \
-  --max-num-batched-tokens 300 \
-  --max-num-seqs 200 \
+  --seed 1024 \
+  --max-model-len 262144 \
+  --max-num-batched-tokens 4096 \
+  --max-num-seqs 256 \
   --trust-remote-code \
   --allowed-local-media-path / \
   --gpu-memory-utilization 0.90 \
   --quantization ascend \
-  --enable-prefix-caching \
+  --kv-cache-dtype int8 \
+  --no-enable-prefix-caching \
   --async-scheduling \
+  --all2all-backend allgather_reducescatter \
   --mm-processor-cache-gb 0 \
   --mm-encoder-tp-mode data \
   --distributed-executor-backend mp \
   --no-disable-hybrid-kv-cache-manager \
-  --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3}' \
-  --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
-  --additional-config '{"ascend_compilation_config":{"enable_npugraph_ex":true,"enable_static_kernel":false}, "weight_nz_mode":1, "enable_shared_expert_dp":false, "scheduler_config":{"recompute_scheduler_enable":true}}' \
-  --kv-transfer-config '{"kv_connector":"MooncakeConnectorV1","kv_buffer_device":"npu","kv_role":"kv_consumer","kv_port":"56010","engine_id":"2","kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":8},"decode":{"dp_size":1,"tp_size":8}}}'
+  --compilation-config '{
+    "cudagraph_mode": "FULL_DECODE_ONLY"
+}' \
+  --speculative-config '{
+    "method": "qwen3_5_mtp",
+    "num_speculative_tokens": 3
+}' \
+  --additional-config '{
+    "enable_flashcomm1": true,
+    "ascend_compilation_config": {
+        "enable_npugraph_ex": true,
+        "enable_static_kernel": false,
+        "enable_super_kernel": false
+    },
+    "weight_nz_mode": 1,
+    "enable_cpu_binding": true,
+    "enable_shared_expert_dp": true,
+    "multistream_overlap_shared_expert": false,
+    "scheduler_config": {"recompute_scheduler_enable": true}
+}' \
+  --kv-transfer-config '{
+    "kv_connector": "MooncakeConnectorV2",
+    "kv_buffer_device": "npu",
+    "kv_role": "kv_consumer",
+    "kv_port": "55320",
+    "engine_id": "2",
+    "kv_connector_extra_config": {
+        "prefill": {"dp_size": 1, "tp_size": 8},
+        "decode": {"dp_size": 4, "tp_size": 2}
+    }
+}'
 ```
 
 Common Issues Tip: If the decode node fails to initialize, check that `--tensor-parallel-size` is 8, `--data-parallel-size-local` matches the global decode DP size (1), and `kv_connector_extra_config.decode.dp_size` matches the global decode DP size.
@@ -1384,9 +1569,9 @@ DECODE_HOST="<DECODE_NODE_IP>"
 
 python3 load_balance_proxy_server_example.py \
   --prefiller-hosts "${PREFILL_HOST}" \
-  --prefiller-ports 30060 \
+  --prefiller-ports 30050 \
   --decoder-hosts "${DECODE_HOST}" \
-  --decoder-ports 30050 \
+  --decoder-ports 30060 \
   --host "${PREFILL_HOST}" \
   --port 8000
 ```
