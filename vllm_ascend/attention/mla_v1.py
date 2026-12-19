@@ -560,6 +560,11 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
                 max_query_len=self.decode_threshold,
             )
 
+    @property
+    def uses_device_seq_lens(self) -> bool:
+        """FlashMLA and A3 sink share device-side decode state. FIA needs host lengths."""
+        return self.flashmla_state is not None
+
     def _build_external_flashmla(self, common_prefix_len, common, *, retain_for_graph: bool = False):
         """Keep FIA prefill metadata, but build decode inputs from device state."""
         state = self.flashmla_state
@@ -719,7 +724,7 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
         common_attn_metadata: AscendCommonAttentionMetadata,
         fast_build: bool = False,
     ) -> AscendMLAMetadata:
-        if self.flashmla_state is not None:
+        if self.uses_device_seq_lens:
             return self._build_external_flashmla(common_prefix_len, common_attn_metadata)
         pcp_partitioned = common_attn_metadata.pcp_partitioned
         num_reqs = common_attn_metadata.num_reqs
@@ -1030,9 +1035,9 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
         capture_metadata = copy(common_attn_metadata)
         if capture_metadata.attn_state is None:
             capture_metadata.attn_state = AscendAttentionState.ChunkedPrefill
-        if (self.use_dcp or self.flashmla_state is not None) and capture_metadata.is_prefilling is None:
+        if (self.use_dcp or self.uses_device_seq_lens) and capture_metadata.is_prefilling is None:
             capture_metadata.is_prefilling = torch.zeros(capture_metadata.num_reqs, dtype=torch.bool)
-        if self.flashmla_state is not None:
+        if self.uses_device_seq_lens:
             assert capture_metadata.num_reqs <= capture_metadata.num_actual_tokens * self.reorder_batch_threshold
             assert capture_metadata.max_query_len <= self.reorder_batch_threshold
             return self._build_external_flashmla(0, capture_metadata, retain_for_graph=True)

@@ -11,9 +11,9 @@ import torch
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 
 
-def uses_device_seq_lens(backend: Any) -> bool:
-    """Only opt in backends that consume both draft Q and KV lengths on device."""
-    return getattr(backend, "uses_device_seq_lens", False) is True
+def uses_device_seq_lens(source: Any) -> bool:
+    """A backend or its configured builder can opt into device Q and KV lengths for decode."""
+    return getattr(source, "uses_device_seq_lens", False) is True
 
 
 def active_draft_request_count(speculator: Any) -> int:

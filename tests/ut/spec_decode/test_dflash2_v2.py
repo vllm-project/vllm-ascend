@@ -56,23 +56,27 @@ def _loader_config(**fields):
 
 
 @pytest.mark.parametrize(
-    ("a3_sinks", "expected"),
-    [([True], (False, True)), ([False], (True, False)), ([True, False], (False, False))],
+    ("providers", "expected"),
+    [
+        (["a3"], (False, True)),
+        (["flashmla"], (True, False)),
+        (["fia"], (False, False)),
+        (["a3", "flashmla"], (False, False)),
+        (["flashmla", "fia"], (False, False)),
+        (["fia", "a3"], (False, False)),
+    ],
 )
-def test_mla_provider_requires_uniform_draft_groups(monkeypatch, a3_sinks, expected):
-    from vllm_ascend.attention.mla_v1 import AscendMLABackend
+def test_mla_provider_requires_uniform_draft_groups(monkeypatch, providers, expected):
+    from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLAMetadataBuilder
 
     monkeypatch.setattr(AscendMLABackend, "get_impl_cls", staticmethod(lambda: object))
-    groups = [
-        AttentionGroup(
-            AscendMLABackend,
-            ["draft"],
-            MagicMock(),
-            0,
-            metadata_builders=[SimpleNamespace(flashmla_state=object(), use_a3_mla_sink=sink)],
-        )
-        for sink in a3_sinks
-    ]
+    groups = []
+    for provider in providers:
+        builder = AscendMLAMetadataBuilder.__new__(AscendMLAMetadataBuilder)
+        builder.use_a3_mla_sink = provider == "a3"
+        builder.flashmla_state = None if provider == "fia" else object()
+        assert builder.uses_device_seq_lens == (provider != "fia")
+        groups.append(AttentionGroup(AscendMLABackend, ["draft"], MagicMock(), 0, metadata_builders=[builder]))
     assert dflash_module.detect_draft_attn_architecture([groups]) == ("MLA", *expected)
 
 
