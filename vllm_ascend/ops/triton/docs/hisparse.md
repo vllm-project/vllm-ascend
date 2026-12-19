@@ -92,6 +92,11 @@ tags and avoid the cross-program locking of masked scatter stores. INT64
 written slots are range-checked before INT32 comparison. Larger writes and
 950PR&950DT Products retain the existing direct/sorted dispatch.
 
+On 950PR&950DT Products, the direct scan uses 4,096 slots per tile for
+1–48 writes with 22 groups, 60 state rows and 14,336 Hot slots per row.
+The last tile masks the trailing 2,048 slots. Other direct scans use 256
+slots per tile. The sort threshold still uses the 256-slot tile count.
+
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |
 | --- | --- | --- | --- | --- |
 | `tables` | Input | Pointers to each group's Hot tag table | INT64 | `[groups]` |

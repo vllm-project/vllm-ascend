@@ -607,6 +607,46 @@ def test_missing_native_resolver_raises_instead_of_falling_back(monkeypatch):
         hisparse_ops._load_resolver()
 
 
+@pytest.mark.parametrize(
+    "a5,writes,hot,rows,groups,block",
+    [
+        (True, 1, 14336, 60, 22, 4096),
+        (True, 48, 14336, 60, 22, 4096),
+        (True, 49, 14336, 60, 22, 256),
+        (True, 6, 14337, 60, 22, 256),
+        (True, 6, 14336, 59, 22, 256),
+        (True, 6, 14336, 60, 21, 256),
+        (False, 6, 14336, 60, 22, 2048),
+    ],
+)
+def test_written_slot_scan_grid(monkeypatch, a5, writes, hot, rows, groups, block):
+    launches = []
+
+    class Scan:
+        def __getitem__(self, grid):
+            return lambda *args, **kwargs: launches.append((grid, kwargs["BLOCK"]))
+
+    def vector(size, dtype):
+        return NS(
+            device=NS(type="npu"), dtype=dtype, ndim=1, shape=(size,), numel=lambda: size, is_contiguous=lambda: True
+        )
+
+    monkeypatch.setattr(hisparse_ops, "is_950", lambda: a5)
+    monkeypatch.setattr(hisparse_ops, "triton", NS(cdiv=lambda n, d: (n + d - 1) // d))
+    monkeypatch.setattr(hisparse_ops, "invalidate_kernel", Scan())
+    monkeypatch.setattr(hisparse_ops, "invalidate_written_slots_batched", Scan())
+    hisparse_ops.HiSparseNPUOps.hisparse_invalidate_written_slots(
+        vector(groups, torch.int64),
+        vector(rows, torch.int32),
+        vector(writes, torch.int32),
+        vector(writes, torch.int64),
+        rows,
+        hot,
+    )
+    tiles = math.ceil(hot / block)
+    assert launches == [((writes, tiles, groups) if a5 else (tiles, groups), block)]
+
+
 @pytest.fixture
 def indexer_spec():
     return AscendSFAIndexerCacheSpec(

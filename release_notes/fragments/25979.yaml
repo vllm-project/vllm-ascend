@@ -1,0 +1,4 @@
+pr: 25979
+entries:
+  - category: performance
+    text: Ascend 950 HiSparse decode reduces the direct invalidation scan from 56 tiles to four per slot and group for up to 48 writes with 22 index groups, 60 state rows and 14,336 Hot slots per row. No configuration changes are required.

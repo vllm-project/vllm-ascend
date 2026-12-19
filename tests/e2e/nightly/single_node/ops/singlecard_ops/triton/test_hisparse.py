@@ -199,6 +199,37 @@ def test_invalidate_hot_capacity_graph(hot_capacity):
             torch.testing.assert_close(dgi.cpu(), expected)
 
 
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+def test_invalidate_decode_partial_tile_graph(dtype):
+    # Fill the unused half of the last tile with matching tags to catch unmasked stores.
+    rows, hot = 60, 14336
+    initial = torch.full((rows * hot + 2048,), 7, dtype=torch.int32)
+    initial[rows * hot - 2] = 8
+    tables = [initial.npu() for _ in range(22)]
+    groups = torch.tensor([table.data_ptr() for table in tables], dtype=torch.int64, device="npu")
+    states = torch.tensor([rows - 1, -1], dtype=torch.int32, device="npu")
+    requests = torch.tensor([0, 0, 0, 1, -1, 2], dtype=torch.int32, device="npu")
+    writes = torch.tensor([7, 7, -1, 8, 7, 8], dtype=dtype, device="npu")
+
+    def forward():
+        HiSparseNPUOps.hisparse_invalidate_written_slots(groups, states, requests, writes, rows, hot)
+
+    with _invalidation_graph(forward) as (graph, stream):
+        with torch.npu.graph(graph, stream=stream):
+            forward()
+        for state in (0, rows - 1):
+            states[0] = state
+            for table in tables:
+                table.copy_(initial)
+            graph.replay()
+            torch.npu.synchronize()
+            expected = initial.clone()
+            row = expected[state * hot : (state + 1) * hot]
+            row[row == 7] = -1
+            for table in tables:
+                torch.testing.assert_close(table.cpu(), expected)
+
+
 @pytest.mark.parametrize("dtype,width", [(torch.bfloat16, 576), (torch.float8_e4m3fn, 656)])
 @pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64])
 @pytest.mark.parametrize("num_rows", [1, 8, 9])
