@@ -897,7 +897,7 @@ class AscendDSAV41Impl:
             shared.candidates[: candidates.shape[0]].copy_(candidates)
         return shared.topk_indices[:num_tokens]
 
-    def _forward_attention(self, attn, q, metadata, compressed_indices, *, source_cache=None):
+    def _forward_attention(self, attn, q, metadata, compressed_indices, *, source_cache=None, swa_cache=None):
         """Run SparseFlashMla with the same PA metadata for both operator stages."""
         if source_cache is None and self.role.has_long_context:
             source_cache = get_forward_context().no_compile_layers[self.long_kv_source_prefix].kv_cache
@@ -908,7 +908,7 @@ class AscendDSAV41Impl:
                 compressed_lengths = attn.shared_state.topk_lengths[: q.shape[0]]
             return backend.qsmla(
                 q,
-                attn.dsa_attn.swa_cache_layer.kv_cache,
+                attn.dsa_attn.swa_cache_layer.kv_cache if swa_cache is None else swa_cache,
                 source_cache,
                 metadata,
                 compressed_indices,

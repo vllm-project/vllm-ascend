@@ -473,6 +473,7 @@ def builders(monkeypatch):
             cache_config=SimpleNamespace(block_size=8),
             model_config=SimpleNamespace(
                 architecture="DeepseekV41ForCausalLM",
+                enforce_eager=False,
                 hf_text_config=SimpleNamespace(
                     sliding_window=4,
                     num_attention_heads=2,
@@ -963,6 +964,41 @@ class TestPCPMetadata:
             global_layout = plane.global_metadata.dcp_read_layout
             assert layout.local_page_ids is global_layout.local_page_ids
             torch.testing.assert_close(layout.block_table, global_layout.block_table[list(rows)])
+
+    def test_prefill_reuses_logical_plans_only_within_one_batch(self, builders):
+        owners = builders(dcp=2)
+        owners = {kind: owners[kind] for kind in ("long_kv", "index_k")}
+        for owner in owners.values():
+            owner._uses_a5_packed_cache = True
+            owner.vllm_config.speculative_config = None
+            owner.vllm_config.model_config.enforce_eager = True
+            owner.vllm_config.parallel_config.pipeline_parallel_size = 1
+
+        def build():
+            batch = _batch(2, 0, "prefill")
+            batch.context = replace(batch.context, local_to_global_req_indices=(0, 0, 1, 1))
+            planes = _build_planes(owners, batch)
+            kv, index = (planes[PREFIXES[kind]] for kind in owners)
+            assert kv.reuse_dcp_long_kv and not index.reuse_dcp_long_kv
+            assert kv.global_metadata.dcp_read_layout.block_table is index.global_metadata.dcp_read_layout.block_table
+            assert kv.packed_read_layout.block_table is index.packed_read_layout.block_table
+            return kv
+
+        first, second = build(), build()
+        assert (
+            first.global_metadata.dcp_read_layout.block_table is not second.global_metadata.dcp_read_layout.block_table
+        )
+        assert first.packed_read_layout.block_table is not second.packed_read_layout.block_table
+
+    def test_page_lengths_require_an_exact_host_mirror(self):
+        lengths = dsa_v41_cp.AscendDSAV41PCPMetadataBuilder._page_lengths
+        plane = SimpleNamespace(
+            seq_lens=torch.tensor([4, 0]), seq_lens_cpu=torch.tensor([4, 999]), num_reqs=2, num_actual_reqs=1
+        )
+        assert lengths(plane, True).tolist() == [4, 0]
+        assert lengths(plane, False) is plane.seq_lens
+        plane.seq_lens_cpu = None
+        assert lengths(plane, True) is plane.seq_lens
 
     @pytest.mark.parametrize("role", [None, "kv_consumer", "kv_both"])
     def test_replicated_pcp_keeps_ordinary_metadata(self, builders, role):

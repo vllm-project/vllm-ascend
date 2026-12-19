@@ -106,7 +106,7 @@ def test_partial_last_stripe_on_multiple_ranks(world_size):
         assert block_table[2].count_nonzero() == 0
 
 
-def test_empty_query_rank_supplies_all_dcp_planes(monkeypatch):
+def test_empty_query_rank_supplies_folded_index_and_long_kv(monkeypatch):
     from vllm_ascend.attention import dsa_v41
     from vllm_ascend.attention.context_parallel import dsa_v41_cp
 
@@ -164,4 +164,111 @@ def test_empty_query_rank_supplies_all_dcp_planes(monkeypatch):
         ),
     )
     impl.forward(attn, torch.empty(0), torch.empty(0, 1))
-    assert calls == [10, 11, 12, 13]
+    assert calls == [12, 13]
+
+
+@pytest.mark.parametrize("window,expected", [(None, [9, 3, 8, 2, 7, 5, 1]), (3, [3, 8, 2, 5, 1])])
+def test_packed_read_layout_preserves_logical_page_order_and_chunk_history(window, expected):
+    from vllm_ascend.attention.context_parallel.dsa_v41_dcp import PackedPageReadLayout
+
+    table = torch.tensor([[9, 3, 8, 2], [7, 5, 1, 0], [0, 0, 0, 0]])
+    lengths = torch.tensor([13, 9, 12])
+    # Two live fragments and one padded row. Their visible windows cross pages.
+    offsets = torch.tensor([0, 5, 6, 6])
+    plan = PackedPageReadLayout.build(table, lengths, offsets, 13, 4, window)
+    assert plan.page_ids.tolist() == expected
+    for row, cols in enumerate([range(4), range(3)] if window is None else [range(1, 4), range(1, 3)]):
+        for col in cols:
+            assert plan.page_ids[plan.block_table[row, col]] == table[row, col]
+    assert plan.block_table[2].count_nonzero() == 0
+
+
+@pytest.mark.parametrize("empty", [False, True])
+def test_dcp_long_kv_reuse_is_scoped_to_source_write_and_last_consumer(monkeypatch, empty):
+    from vllm_ascend.attention.context_parallel import dsa_v41_cp
+
+    layout = DCPReadLayout.build(torch.tensor([[1]]), torch.tensor([2]), 2, 1, 2)
+    if empty:
+        layout = layout.for_query_rows((), 0)
+    plane = SimpleNamespace(dcp_read_layout=layout, reuse_dcp_long_kv=True, dcp_long_kv_snapshot=None)
+    cache = torch.tensor([0, 10])
+    calls = []
+
+    class Pair:
+        def all_gather(self, local, dim):
+            calls.append(local.clone())
+            return torch.cat((local, local + 100), dim=dim)
+
+    monkeypatch.setattr(dsa_v41_cp, "get_dcp_group", Pair)
+    impl = dsa_v41_cp.AscendDSAV41PCPImpl.__new__(dsa_v41_cp.AscendDSAV41PCPImpl)
+    impl.long_kv_source_prefix = "kv"
+    impl.last_dcp_consumer = 2
+    for value in (10, 20):
+        cache[1] = value
+        for layer in range(3):
+            impl.role = SimpleNamespace(layer_idx=layer, is_kv_source=layer == 0)
+            assert impl._read_dcp_long_kv(plane, cache).tolist() == [value, value + 100]
+        assert plane.dcp_long_kv_snapshot is None
+    assert len(calls) == 2
+
+
+def test_packed_long_kv_reuse_checks_layout_and_source_writes(monkeypatch):
+    from vllm_ascend.attention.context_parallel import dsa_v41_cp
+
+    layout = DCPReadLayout.build(torch.tensor([[1]]), torch.tensor([2]), 2, 1, 2)
+    plane = SimpleNamespace(dcp_read_layout=layout, reuse_dcp_long_kv=True, dcp_long_kv_snapshot=None)
+    cache = torch.tensor([0, 10])
+    packed_calls = []
+
+    class Pair:
+        def all_gather(self, local, dim):
+            return torch.cat((local, local + 100), dim=dim)
+
+    class Ordered:
+        def __init__(self, ids):
+            self.ids = ids
+
+        def gather(self, pages):
+            packed_calls.append(self)
+            return pages[self.ids]
+
+    first = Ordered([1, 0])
+    second = Ordered([0, 1])
+    impl = dsa_v41_cp.AscendDSAV41PCPImpl.__new__(dsa_v41_cp.AscendDSAV41PCPImpl)
+    impl.long_kv_source_prefix = "source"
+    impl.last_dcp_consumer = 4
+    monkeypatch.setattr(dsa_v41_cp, "get_dcp_group", Pair)
+    for value in (10, 20):
+        cache[1] = value
+        # Empty-query ranks request the raw view. Other consumers may use different layouts.
+        for layer, order in enumerate((None, first, first, second, second)):
+            impl.role = SimpleNamespace(layer_idx=layer, is_kv_source=layer == 0)
+            actual = impl._read_dcp_long_kv(plane, cache, order)
+            raw = torch.tensor([value, value + 100])
+            assert torch.equal(actual, raw if order is None else raw[order.ids])
+        assert plane.dcp_long_kv_snapshot is None
+    assert packed_calls == [first, second, first, second]
+
+
+def test_page_plans_do_not_share_physical_ids_or_mix_geometries():
+    from vllm_ascend.attention.context_parallel.dsa_v41_dcp import PackedPageReadLayout
+
+    plans: dict = {}
+    lengths = torch.tensor([9, 4])
+    first = torch.tensor([[8, 0, 3, 0], [6, 0, 2, 0]])[:, ::2]
+    second = first + 10
+    left = DCPReadLayout.build(first, lengths, 9, 4, 2, plans=plans)
+    right = DCPReadLayout.build(second, lengths, 9, 4, 2, plans=plans)
+    assert left.block_table is right.block_table
+    assert left.local_page_ids.tolist() == [8, 3, 6]
+    assert right.local_page_ids.tolist() == [18, 13, 16]
+    wider = DCPReadLayout.build(first, lengths, 9, 4, 4, plans=plans)
+    assert wider.block_table is not left.block_table
+    assert wider.local_page_ids.tolist() == [8, 6]
+    offsets = torch.tensor([0, 1, 2])
+    packed = PackedPageReadLayout.build(first, lengths, offsets, 9, 8, plans=plans)
+    other = PackedPageReadLayout.build(second, lengths, offsets, 9, 8, plans=plans)
+    assert packed.block_table is other.block_table
+    assert other.page_ids.tolist() == [18, 13, 16]
+    swa = PackedPageReadLayout.build(second, lengths, offsets, 9, 8, window_size=1, plans=plans)
+    assert swa.page_ids.tolist() == [13, 16]
