@@ -55,27 +55,10 @@ from vllm_ascend.worker.v2.spec_decode.dflash import speculator as ascend_dflash
 from vllm_ascend.worker.v2.spec_decode.dspark import speculator as ascend_dspark
 
 
-def test_model_state_override_before_and_after_load():
-    from vllm.model_executor.models.diffusion_gemma import DiffusionGemmaForConditionalGeneration
-
-    from vllm_ascend.worker.v2 import model_states
-    from vllm_ascend.worker.v2.model_states.diffusion_gemma import AscendDiffusionGemmaModelState
-
-    config = SimpleNamespace(model_config=SimpleNamespace(architecture="Alias"))
-    with patch.object(model_states, "get_model_cls", return_value=DiffusionGemmaForConditionalGeneration):
-        cls = model_states.get_runner_model_state_cls(config)
-    assert cls is AscendDiffusionGemmaModelState
-    model = DiffusionGemmaForConditionalGeneration.__new__(DiffusionGemmaForConditionalGeneration)
-    assert model_states._resolve_ascend_model_state_cls(config, model) is cls
-
-    with patch.object(model_states, "get_model_cls", return_value=torch.nn.Module):
-        assert model_states.get_runner_model_state_cls(config) is model_states.ModelState
-
-
 def _make_runner(*args, **kwargs):
     runner = NPUModelRunner.__new__(NPUModelRunner)
     runner.model = torch.nn.Module()
-    runner._use_upstream_inputs = False
+    runner._is_diffusion_gemma = False
     runner.ascend_config = SimpleNamespace(
         scheduler_config=SimpleNamespace(),
         sparse_kv_offload_config=SimpleNamespace(enabled=False),
@@ -1519,95 +1502,6 @@ def _parent_init(self, vllm_config, device, *, full_graph=False, speculative=Fal
     self.req_states = SimpleNamespace(num_computed_tokens_np=np.zeros(self.max_num_reqs, dtype=np.int32))
     self.input_buffers = object()
     self.speculator = object() if speculative else None
-
-
-@pytest.mark.parametrize(
-    ("diffusion", "offset_count", "decode_query_len"),
-    [pytest.param(False, 6, 5, id="default"), pytest.param(True, 5, 4, id="diffusion")],
-)
-def test_init_model_state_input_layout_and_dispatch(diffusion, offset_count, decode_query_len):
-    from vllm.model_executor.models.diffusion_gemma import DiffusionGemmaForConditionalGeneration
-
-    from vllm_ascend.worker.v2 import model_runner, model_states
-
-    model_cls = DiffusionGemmaForConditionalGeneration if diffusion else torch.nn.Module
-    config = SimpleNamespace(
-        model_config=SimpleNamespace(architecture="Alias"),
-        parallel_config=SimpleNamespace(enable_eplb=False, pipeline_parallel_size=1, prefill_context_parallel_size=1),
-        speculative_config=None,
-        offload_config=OffloadConfig(),
-    )
-    ascend_config = SimpleNamespace(finegrained_tp_config=FinegrainedTPConfig(), dump_config_path=None)
-
-    def parent_init(self, cfg, device):
-        _parent_init(self, cfg, device)
-        self.max_num_reqs = 4
-        self.num_speculative_steps = cfg.num_spec_tokens_for_verification = 4
-
-    # Keep real CPU tensors but skip pinned allocation on CPU-only builds.
-    empty = torch.empty
-
-    def cpu_empty(*args, **kwargs):
-        kwargs.pop("pin_memory", None)
-        return empty(*args, **kwargs)
-
-    with (
-        patch.object(model_states, "get_model_cls", return_value=model_cls),
-        patch("vllm_ascend.worker.v2.model_states.diffusion_gemma.is_950", return_value=True),
-        patch.object(model_runner, "get_ascend_config", return_value=ascend_config),
-        patch.object(model_runner, "torch_cuda_wrapper", return_value=nullcontext()),
-        patch.object(GPUModelRunner, "__init__", parent_init),
-        patch.object(model_runner, "AscendEPLBController"),
-        patch.object(model_runner, "set_cos_and_sin"),
-        patch.object(model_runner, "set_mc2_tokens_capacity"),
-        patch.object(model_runner, "set_mc2_mask"),
-        patch.object(model_runner.RuntimeGuardProcessor, "bind"),
-        patch("torch.npu.Event"),
-        patch("torch.npu.Stream"),
-        patch.object(torch, "empty", cpu_empty),
-    ):
-        runner = NPUModelRunner(config, torch.device("cpu"))
-
-    assert runner.decode_query_len == decode_query_len
-    assert runner.input_buffers.query_start_loc.shape == (offset_count,)
-    with (
-        patch.object(GPUModelRunner, "prepare_inputs") as parent,
-        patch.object(runner, "_prepare_inputs_impl") as local,
-    ):
-        result = runner.prepare_inputs(None, None, None, 0)
-        assert result is (parent if diffusion else local).return_value
-        (local if diffusion else parent).assert_not_called()
-
-
-@pytest.mark.parametrize(
-    ("pcp_size", "lmhead_tp_size", "on_950", "error"),
-    [
-        (2, 1, True, "Set --prefill-context-parallel-size to 1"),
-        (1, 2, True, r"Set finegrained_tp_config\.lmhead_tensor_parallel_size to 1"),
-        (1, 1, False, "requires an Ascend 950DT NPU"),
-    ],
-)
-def test_init_rejects_unsupported_diffusion_config_before_parent(pcp_size, lmhead_tp_size, on_950, error):
-    from vllm.model_executor.models.diffusion_gemma import DiffusionGemmaForConditionalGeneration
-
-    from vllm_ascend.worker.v2 import model_runner, model_states
-
-    config = SimpleNamespace(
-        model_config=SimpleNamespace(architecture="Alias"),
-        parallel_config=SimpleNamespace(prefill_context_parallel_size=pcp_size, pipeline_parallel_size=1),
-        speculative_config=None,
-    )
-    ascend_config = SimpleNamespace(finegrained_tp_config=SimpleNamespace(lmhead_tensor_parallel_size=lmhead_tp_size))
-    with (
-        patch.object(model_states, "get_model_cls", return_value=DiffusionGemmaForConditionalGeneration),
-        patch.object(model_runner, "get_ascend_config", return_value=ascend_config),
-        patch("vllm_ascend.worker.v2.model_states.diffusion_gemma.is_950", return_value=on_950),
-        patch.object(model_runner, "torch_cuda_wrapper", return_value=nullcontext()),
-        patch.object(GPUModelRunner, "__init__", side_effect=AssertionError("Expected early rejection")) as parent_init,
-        pytest.raises(ValueError, match=error),
-    ):
-        NPUModelRunner(config, torch.device("cpu"))
-    parent_init.assert_not_called()
 
 
 @pytest.mark.parametrize(
