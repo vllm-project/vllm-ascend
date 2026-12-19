@@ -4,8 +4,10 @@
 """Full-vocabulary token selection for the XPress draft head."""
 
 import torch
+from vllm.model_executor.warmup.jit_warmup_triton_helper import TritonWarmupTensor
 from vllm.triton_utils import tl, triton
 
+from vllm_ascend.ops.triton.spec_decode.xpress_warmup import XPressJitKernel
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
 
 DEFAULT_VOCAB_TILE_SIZE = 4096
@@ -85,6 +87,44 @@ def _argmax_to_block_kernel(val_ptr, idx_ptr, blk_ptr, chunks, steps, val_stride
     tl.store(blk_ptr + row + row // steps + 1, token)
 
 
+_SCAN = XPressJitKernel(_argmax_partial_kernel, multibuffer=True)
+_MERGE = XPressJitKernel(_argmax_to_block_kernel)
+
+
+def _scan_width(block_v, dtype):
+    return min(2 * block_v, 8192 if dtype == torch.bfloat16 else 4096)
+
+
+def _layout(rows, vocab, block_v, dtype, cores):
+    chunks = triton.cdiv(vocab, block_v)
+    # Split short batches across cores. For enough rows, write directly to blk.
+    target = 5 if rows * 5 <= cores else (2 if rows * 2 <= cores else 1)
+    width = _scan_width(block_v, dtype)
+    group_size = triton.cdiv(triton.cdiv(vocab, width), min(target, chunks)) * width
+    groups = triton.cdiv(vocab, group_size)
+    return width, group_size, groups
+
+
+def register_argmax_warmup(head, steps):
+    vocab, dtype, limit = head.vocab_size, head.w1.weight.dtype, head.max_num_reqs
+    chunks = triton.cdiv(vocab, DEFAULT_VOCAB_TILE_SIZE)
+    score = TritonWarmupTensor(dtype)
+    val, idx = TritonWarmupTensor(torch.float32), TritonWarmupTensor(torch.int64)
+
+    # All production group sizes are multiples of the same aligned scan width.
+    width = _scan_width(DEFAULT_VOCAB_TILE_SIZE, dtype)
+    _SCAN.register_warmup([(score, score, val, idx, idx, vocab, steps, width, vocab, vocab, chunks, chunks, width)])
+
+    def merges():
+        init_device_properties_triton()
+        cores = get_vectorcore_num()
+        groups = {_layout(n * steps, vocab, DEFAULT_VOCAB_TILE_SIZE, dtype, cores)[2] for n in range(1, limit + 1)}
+        for count in sorted(groups - {1}):
+            yield val, idx, idx, count, steps, chunks, chunks, triton.next_power_of_2(count)
+
+    _MERGE.register_warmup(merges)
+
+
 def fused_add_argmax_to_blk(
     base: torch.Tensor,
     bias: torch.Tensor,
@@ -111,36 +151,12 @@ def fused_add_argmax_to_blk(
     if rows == 0:
         return
     init_device_properties_triton()
-    cores = get_vectorcore_num()
-    # Split short batches across cores. For enough rows, write directly to blk.
-    target = 5 if rows * 5 <= cores else (2 if rows * 2 <= cores else 1)
-    width = min(2 * block_v, 8192 if base.dtype == torch.bfloat16 else 4096)
-    group_size = triton.cdiv(triton.cdiv(vocab, width), min(target, chunks)) * width
-    groups = triton.cdiv(vocab, group_size)
-    _argmax_partial_kernel[(groups, rows)](
-        base,
-        bias,
-        out_val,
-        out_idx,
-        blk,
-        vocab,
-        block - 1,
-        group_size,
-        base.stride(0),
-        bias.stride(0),
-        out_val.stride(0),
-        out_idx.stride(0),
-        width,
-        multibuffer=True,
+    steps = block - 1
+    width, size, groups = _layout(rows, vocab, block_v, base.dtype, get_vectorcore_num())
+    strides = out_val.stride(0), out_idx.stride(0)
+    _SCAN(
+        (base, bias, out_val, out_idx, blk, vocab, steps, size, base.stride(0), bias.stride(0), *strides, width),
+        (groups, rows),
     )
     if groups > 1:
-        _argmax_to_block_kernel[(rows,)](
-            out_val,
-            out_idx,
-            blk,
-            groups,
-            block - 1,
-            out_val.stride(0),
-            out_idx.stride(0),
-            triton.next_power_of_2(groups),
-        )
+        _MERGE((out_val, out_idx, blk, groups, steps, *strides, triton.next_power_of_2(groups)), (rows,))

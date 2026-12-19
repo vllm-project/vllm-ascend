@@ -93,3 +93,24 @@ def test_xpress_short_block_scratch(xpress_config, xpress_head):
     assert buffers["lat"].shape == (2, 3, 1)
     assert buffers["base"].shape == buffers["bias"].shape == (6, 3)
     assert buffers["ov"].shape == buffers["oi"].shape == (6, 1)
+
+
+@pytest.mark.parametrize(("topc", "steps", "tiles"), [(512, 7, []), (0, 3, [2, 8]), (0, 7, [2, 8]), (0, 15, [2])])
+def test_xpress_warmup(monkeypatch, xpress_config, xpress_head, topc, steps, tiles):
+    from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
+
+    from vllm_ascend.ops.triton.spec_decode import fused_add_argmax_to_blk as argmax
+    from vllm_ascend.ops.triton.spec_decode.xpress_warmup import XPressJitKernel
+
+    monkeypatch.setattr(argmax, "init_device_properties_triton", lambda: None)
+    monkeypatch.setattr(argmax, "get_vectorcore_num", lambda: 48)
+    compiled = []
+    monkeypatch.setattr(XPressJitKernel, "compile", lambda self, key: compiled.append((self, key)))
+    xpress_config.speculative_config.num_speculative_tokens = steps
+    xpress_head.topc, xpress_head.vocab_size, xpress_head.max_num_reqs = topc, 151936, 32
+    registry = JitWarmupRegistry(None)
+    with registry.activate():
+        AscendQwen3XPressForCausalLM(vllm_config=xpress_config)
+    registry.warmup()
+    assert len(compiled) == 3 + int(not topc) + len(tiles)
+    assert sorted(key[-1] for kernel, key in compiled if kernel is argmax._MERGE) == tiles

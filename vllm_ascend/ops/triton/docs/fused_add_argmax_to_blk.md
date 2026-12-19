@@ -24,6 +24,10 @@ The kernel scans each row in vocabulary order. It adds scores in FP32, rounds to
 
 Only the winning tile in each group is reloaded to find the token ID. Ties select the lowest ID, including ties between signed zeros. A row of only NaNs and negative infinities selects ID 0. A single group writes directly to `blk`. When multiple groups scan a row in parallel, a second kernel selects the winner from their scores and IDs in the workspace.
 
+## JIT warmup
+
+For `xpress_topc=0`, model initialization registers the scan and all reachable merge variants. With JIT warmup enabled, the worker compiles any variants missed by memory profiling before graph capture. On a 48-vector-core A3 with seven draft steps, profiling at 32 requests skipped the merge. Registry warmup compiled both `TILE=2` and `TILE=8`. Top-C skips this operator.
+
 ## A3 measurements
 
 Ascend910_9382, vLLM `c5e0ae883657bf60ef160c7bbd2f49a244a0fb51`, torch-npu 2.13.0.post1, triton-ascend 3.6.0.post2. Latencies use BF16 and V = 151936.
