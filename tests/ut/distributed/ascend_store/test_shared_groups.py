@@ -17,7 +17,15 @@ from vllm_ascend.utils import vllm_version_is
 
 def description():
     # Group 1 is draft-only; group 2 is a request-lifetime ring.
-    return {"version": 1, "group_count": 4, "target_groups": [0, 2, 3], "prefix_groups": [0, 3], "stateful": True}
+    return {
+        "version": 1,
+        "group_count": 4,
+        "target_groups": [0, 2, 3],
+        "prefix_groups": [0, 3],
+        "stateful": True,
+        "pcp_compatible": False,
+        "pcp_handoff_schema": None,
+    }
 
 
 @pytest.mark.parametrize(
@@ -31,6 +39,9 @@ def description():
         {"prefix_groups": [1]},
         {"prefix_groups": []},
         {"stateful": None},
+        {"pcp_compatible": 1},
+        {"pcp_compatible": True},
+        {"pcp_compatible": True, "pcp_handoff_schema": "bad"},
     ],
 )
 def test_malformed_group_manifest_rejected(change):
@@ -42,9 +53,12 @@ def test_malformed_group_manifest_rejected(change):
 def test_registered_layouts_are_authoritative():
     transfer = object.__new__(SharedPoolTransfer)
     transfer._registered = False
-    transfer.worker = SimpleNamespace(kv_cache_config=SimpleNamespace(kv_cache_groups=[None] * 4))
+    transfer.worker = SimpleNamespace(
+        kv_cache_config=SimpleNamespace(kv_cache_groups=[None] * 4),
+        vllm_config=SimpleNamespace(parallel_config=SimpleNamespace(decode_context_parallel_size=1)),
+    )
     transfer.layouts = {0: SimpleNamespace(specs={}, family="full"), 3: SimpleNamespace(specs={}, family="state")}
-    transfer.request_states = {2: SimpleNamespace(metadata=SimpleNamespace(cache_family="ring"))}
+    transfer.request_states = {2: SimpleNamespace(specs={}, metadata=SimpleNamespace(cache_family="ring"))}
     transfer.draft_layouts = {}
     transfer.draft_request_states = {}
     with pytest.raises(RuntimeError, match="not been registered"):

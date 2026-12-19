@@ -43,6 +43,9 @@ CHECK_IMPORTS = {
             "vllm_ascend/distributed/kv_transfer/kv_pool/cpu_offload/metadata.py",
             "vllm_ascend/distributed/weight_transfer/npu_ipc_engine.py",
             "tests/ut/distributed/test_hccl_weight_transfer.py",
+            # Round-trip locally constructed scheduler/worker metadata only.
+            "tests/ut/distributed/ascend_store/test_pool_parallel.py",
+            "tests/ut/distributed/ascend_store/test_pd_handoff_completion.py",
         },
     ),
     "re": ForbiddenImport(

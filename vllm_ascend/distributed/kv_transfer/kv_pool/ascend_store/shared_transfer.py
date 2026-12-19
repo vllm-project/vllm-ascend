@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import math
 import threading
+import zlib
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, replace
@@ -24,7 +25,14 @@ from vllm.v1.kv_cache_interface import (
 )
 
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, get_group_layer_layouts, get_group_layout
-from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec, requires_padded_page_layout
+from vllm_ascend.core.kv_cache_interface import (
+    AscendIndexerKPoolTailSpec,
+    AscendMLAAttentionSpec,
+    AscendSFAIndexerCacheSpec,
+    is_circular_kv_cache_spec,
+    requires_padded_page_layout,
+)
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import get_spec_dcp_size
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import query_block_hits
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import BufferDescriptor
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_transfer import (
@@ -41,7 +49,10 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_io import (
     MemCacheAllocationError,
     MemcacheStoreLayoutIO,
 )
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_layout import RequestStateLayout, SharedPoolLayout
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_layout import (
+    RequestStateLayout,
+    SharedPoolLayout,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_mtp import draft_block_digest, transfers_mtp_cache
 from vllm_ascend.utils import speculator_uses_target_hidden_states
 
@@ -62,7 +73,7 @@ def shared_draft_names(cache_config, modules=None):
     as draft. Use the same main/indexer name relation as that runner instead
     of assuming the indexer flag is populated, or guessing from layer numbers.
     """
-    from vllm_ascend.core.kv_cache_interface import AscendIndexerKPoolTailSpec, AscendSFAIndexerCacheSpec
+    from vllm_ascend.core.kv_cache_interface import AscendIndexerKPoolTailSpec
 
     all_specs = {
         name: spec for group in cache_config.kv_cache_groups for name, spec in get_group_layer_layouts(group).items()
@@ -90,6 +101,104 @@ def shared_pool_uses_layerwise(config):
     # pool I/O at the runner's step boundaries whenever graphs may run.
     extra = config.kv_transfer_config.kv_connector_extra_config
     return bool(extra.get("use_layerwise", False)) and config.model_config.enforce_eager
+
+
+def shared_pcp_replica_spec(spec):
+    """Initial PCP format: plain target attention with a complete sequence replica."""
+    if type(spec) not in (FullAttentionSpec, MLAAttentionSpec, AscendMLAAttentionSpec):
+        return False
+    if (
+        getattr(spec, "is_draft", False)
+        or spec.tokens_per_state != 1
+        or spec.dtype not in (torch.float16, torch.bfloat16, torch.float32)
+        or spec.kv_quant_mode != KVQuantMode.NONE
+        or getattr(spec, "store_on_host", False)
+        or getattr(spec, "non_causal", False)
+        or getattr(spec, "non_causal_multi_token_decode", False)
+        or getattr(spec, "sliding_window", None) is not None
+        or getattr(spec, "attention_chunk_size", None) is not None
+    ):
+        return False
+    if type(spec) is FullAttentionSpec:
+        expected = (spec.head_size + spec.head_size_v) * torch.empty((), dtype=spec.dtype).element_size()
+        return spec.num_heads == spec.num_kv_heads and spec.state_content_size_bytes == expected
+    return (
+        spec.num_kv_heads == 1
+        and getattr(spec, "scale_dim", 0) == 0
+        and getattr(spec, "model_version", None) is None
+        and not getattr(spec, "indexes_kv_by_block_stride", False)
+        and not any(
+            getattr(spec, name, False)
+            for name in ("cache_sparse_sfa_c8", "cache_sparse_sfa_turboquant", "cache_sparse_sfa_hif8")
+        )
+    )
+
+
+def shared_pcp_component_kind(spec):
+    """PCP ownership for the explicit ordinary-attention/GLM cache contract."""
+    from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+
+    if getattr(spec, "store_on_host", False) or getattr(spec, "non_causal_multi_token_decode", False):
+        return None
+    if isinstance(spec, MambaSpec):
+        if (
+            spec.mamba_type == MambaAttentionBackendEnum.GDN_ATTN
+            and spec.mamba_cache_mode == "align"
+            and len(spec.shapes) == 2
+            and len(spec.shapes[0]) == 2
+            and len(spec.shapes[1]) == 3
+            and not getattr(spec, "tp_replicated", False)
+        ):
+            return "head_state"
+        return None
+    if type(spec) is AscendIndexerKPoolTailSpec:
+        return "snapshot_replica"
+    if type(spec) is AscendMLAAttentionSpec and spec.model_version == "glm5_next":
+        # Main MLA and the independent compressed K-pool cache are both
+        # replicated over TP/PCP at DCP=1. Registered views carry data/scales
+        # separately; the request ring carries incomplete compression groups.
+        if (
+            spec.num_kv_heads == 1
+            and spec.tokens_per_state >= 1
+            and int(spec.tokens_per_state) == spec.tokens_per_state
+            and spec.block_size % spec.tokens_per_state == 0
+            and spec.dtype
+            in (
+                torch.float16,
+                torch.bfloat16,
+                torch.float32,
+                torch.float8_e4m3fn,
+                torch.int8,
+                torch.uint8,
+            )
+        ):
+            return "replica"
+        return None
+    # Draft ownership is checked separately; ordinary MTP KV uses the same
+    # physical adapter and stays in its existing separate key namespace.
+    ordinary = replace(spec, is_draft=False) if getattr(spec, "is_draft", False) else spec
+    return "replica" if shared_pcp_replica_spec(ordinary) else None
+
+
+def _validate_shared_parallel(config):
+    p = config.parallel_config
+    if p.pipeline_parallel_size != 1 or p.decode_context_parallel_size != 1:
+        raise ValueError("Shared pool PCP currently requires PP=DCP=1")
+    if p.prefill_context_parallel_size == 1:
+        return False
+    transfer = config.kv_transfer_config
+    if getattr(transfer, "kv_role", None) == "kv_consumer":
+        raise ValueError("Pool PD decode requires PCP=1")
+    if getattr(transfer, "kv_connector", None) != "LayerwisePoolConnector" or transfer.kv_role != "kv_producer":
+        raise ValueError("Shared pool PCP requires the Pool PD producer")
+    if (
+        not config.model_config.enforce_eager
+        or (config.speculative_config is not None and getattr(config.speculative_config, "method", None) != "mtp")
+        or p.distributed_executor_backend != "mp"
+        or getattr(p, "enable_fault_tolerance", False)
+    ):
+        raise ValueError("Pool PD PCP requires eager execution, no non-MTP speculation, and non-FT mp workers")
+    return True
 
 
 def _head_ownership(specs, config, *, draft=False):
@@ -136,12 +245,7 @@ def validate_shared_pool(config, cache_config, *, worker=True):
         raise ValueError("Shared pool requires an explicit cache_prefix for model weights/epoch")
     if cache_config is None or not cache_config.kv_cache_groups:
         raise ValueError("Shared pool requires the actual cache configuration")
-    p = config.parallel_config
-    if any(
-        size != 1
-        for size in (p.pipeline_parallel_size, p.prefill_context_parallel_size, p.decode_context_parallel_size)
-    ):
-        raise ValueError("Shared pool currently requires PP=PCP=DCP=1")
+    pcp_enabled = _validate_shared_parallel(config)
     if extra.get("backend", "mooncake").lower() != "memcache" or extra.get("load_async", False):
         raise ValueError("Shared pool currently requires MemCache with synchronous reads")
     if extra.get("discard_partial_chunks", True) is not True:
@@ -157,6 +261,15 @@ def validate_shared_pool(config, cache_config, *, worker=True):
     modules = getattr(getattr(config, "compilation_config", None), "static_forward_context", {})
     draft_names = shared_draft_names(cache_config, modules)
     speculative = getattr(config, "speculative_config", None)
+    if pcp_enabled and (
+        (draft_names and not transfers_mtp_cache(config))
+        or any(
+            shared_pcp_component_kind(spec) is None
+            for group in cache_config.kv_cache_groups
+            for spec in get_group_layer_layouts(group).values()
+        )
+    ):
+        raise ValueError("Pool PD PCP requires ordinary attention or supported GLM cache components")
     if speculative is not None and speculator_uses_target_hidden_states(speculative):
         if (
             not draft_names
@@ -350,6 +463,8 @@ class SharedPoolTransfer:
         self.layer_bundles = {}
         self._executing_owner = None
         self._registered = False
+        self._source_state_layouts = {}
+        self._source_state_lock = threading.Lock()
         self._sender = None
         self._prefetch_enabled = (
             extra.get("shared_pool_prefetch", False)
@@ -460,17 +575,21 @@ class SharedPoolTransfer:
                 identity, specs, tensors, config.num_blocks, extra["cache_prefix"], worker.tp_rank
             )
         else:
+            state = all(isinstance(item, MambaSpec) for item in specs.values())
+            sharded = state and all(shared_pcp_component_kind(item) == "head_state" for item in specs.values())
+            pcp = getattr(worker, "pcp_size", 1) if sharded else 1
             layout = SharedPoolLayout(
                 identity,
                 _head_ownership(specs, worker.vllm_config, draft=draft),
-                local_tp=worker.tp_size,
-                store_tp=extra["store_tp_size"] if store_tp is None else store_tp,
-                rank=worker.tp_rank,
+                local_tp=worker.tp_size * pcp,
+                store_tp=(extra["store_tp_size"] if store_tp is None else store_tp) * pcp,
+                rank=worker.tp_rank * pcp + (worker.pcp_rank if pcp > 1 else 0),
                 chunk_size=chunk_size,
                 hash_block_size=worker.hash_block_size,
                 cache_prefix=extra["cache_prefix"],
             )
             layout.register(tensors, config.num_blocks)
+            layout.pcp_head_sharded = sharded
             layouts[gid] = layout
         if store_tp is None:
             for entries in tensors.values():
@@ -515,20 +634,104 @@ class SharedPoolTransfer:
         yield from self.request_states.items()
         yield from self.draft_request_states.items()
 
+    def state_layout_for_source(self, layout, source):
+        """Bind D's existing state views to this request's producer objects."""
+        if not getattr(layout, "pcp_head_sharded", False) or source is None:
+            return layout
+        store_tp = self.worker.vllm_config.kv_transfer_config.kv_connector_extra_config["store_tp_size"]
+        store_tp *= source.pcp_size
+        if any(spec.shapes[1][0] * layout.local_tp % store_tp for spec in layout.specs.values()):
+            raise ValueError("Producer TP x PCP must divide every global state head count")
+        if layout.store_tp == store_tp:
+            return layout
+        identity = (id(layout), store_tp)
+        with self._source_state_lock:
+            if identity not in self._source_state_layouts:
+                if store_tp % layout.local_tp:
+                    raise ValueError("Producer state shards must be divisible by decode TP")
+                bound = SharedPoolLayout(
+                    layout.metadata,
+                    layout.specs,
+                    local_tp=layout.local_tp,
+                    store_tp=store_tp,
+                    rank=layout.rank,
+                    chunk_size=layout.chunk_size,
+                    hash_block_size=layout.hash_block_size,
+                    cache_prefix=layout.cache_prefix,
+                )
+                bound.register(layout.registered_caches, layout.num_blocks)
+                bound.pcp_head_sharded = True
+                self._source_state_layouts[identity] = bound
+            return self._source_state_layouts[identity]
+
+    def owns_write(self, layout, key):
+        """Elect one PCP/TP replica for an immutable attention object.
+
+        Replicas use AscendStore's key-stable save mask. Head-sharded KDA
+        objects already have distinct canonical shard IDs; every owner writes.
+        DCP sequence shards still require a separate adapter.
+        """
+        pcp_size = getattr(self.worker, "pcp_size", 1)
+        if getattr(layout, "pcp_head_sharded", False):
+            return True  # Every TP-major/PCP-minor head partition is distinct.
+        if pcp_size == 1:
+            return not layout.replicated or layout.writer_rank == 0
+        if (getattr(layout, "state", False) and not isinstance(layout, RequestStateLayout)) or any(
+            get_spec_dcp_size(spec, self.worker.dcp_size) != 1 for spec in layout.specs.values()
+        ):
+            raise ValueError("Shared PCP replica election requires attention components with effective DCP=1")
+        replicas = self.worker.tp_size // getattr(layout, "local_tp", 1)
+        writer_count = pcp_size * replicas
+        writer_rank = self.worker.pcp_rank * replicas + layout.writer_rank
+        return zlib.crc32(key.encode("utf-8")) % writer_count == writer_rank
+
+    def write_objects(self, layout, objects):
+        # Preserve the existing no-PCP path, whose callers already skip TP
+        # replicas before constructing physical ranges.
+        if getattr(self.worker, "pcp_size", 1) == 1:
+            return objects
+        return tuple(plan for plan in objects if self.owns_write(layout, plan.key))
+
+    @staticmethod
+    def _pcp_schema(layouts):
+        """Compare logical KDA heads and KV encoding across different PCP sizes."""
+        logical, encoding = [], []
+        for gid, layout, draft, family in layouts:
+            if not layout.specs:
+                return None
+            for owner, spec in layout.specs.items():
+                if shared_pcp_component_kind(spec) is None:
+                    return None
+                if isinstance(spec, MLAAttentionSpec):
+                    encoding.append(
+                        (gid, draft, owner, str(spec.kv_quant_mode), getattr(spec, "cache_sparse_sfa_hif8", False))
+                    )
+            if getattr(layout, "pcp_head_sharded", False):
+                family = layout.global_state_schema()
+            logical.append((draft, gid, family))
+        if not logical:
+            return None
+        return hashlib.sha256(repr((sorted(logical), sorted(encoding))).encode()).hexdigest()
+
     def describe_groups(self, store_tp=None):
         if not self._registered:
             raise RuntimeError("Shared pool caches have not been registered")
         prefix_groups = set(self.layouts) | set(self.draft_layouts)
         state_groups = set(self.request_states) | set(self.draft_request_states)
-        families = [(draft, gid, layout.family) for gid, layout, draft in self.prefix_layouts(store_tp)]
+        dcp_size = self.worker.vllm_config.parallel_config.decode_context_parallel_size
+        all_layouts = [(gid, layout, draft, layout.family) for gid, layout, draft in self.prefix_layouts(store_tp)]
         for draft, states in ((False, self.request_states), (True, self.draft_request_states)):
-            families.extend((draft, gid, layout.metadata.cache_family) for gid, layout in states.items())
+            all_layouts.extend((gid, layout, draft, layout.metadata.cache_family) for gid, layout in states.items())
+        families = [(draft, gid, family) for gid, _, draft, family in all_layouts]
+        pcp_schema = self._pcp_schema(all_layouts) if dcp_size == 1 else None
         return {
             "version": 1,
             "handoff_schema": hashlib.sha256(repr(sorted(families)).encode()).hexdigest(),
             "group_count": len(self.worker.kv_cache_config.kv_cache_groups),
             "target_groups": sorted(prefix_groups | state_groups),
             "prefix_groups": sorted(prefix_groups),
+            "pcp_compatible": pcp_schema is not None,
+            "pcp_handoff_schema": pcp_schema,
             "stateful": bool(state_groups)
             or any(
                 isinstance(spec, MambaSpec) or getattr(spec, "tokens_per_state", 1) != 1
@@ -542,7 +745,7 @@ class SharedPoolTransfer:
         # Ordinary loads (including preemption recovery) must read the same
         # keys lookup() checked. PD restores use PoolPDWorker._plans directly.
         for gid, layout, draft in self.prefix_layouts(request.store_tp if writing else None):
-            if writing and layout.replicated and layout.writer_rank != 0:
+            if writing and getattr(self.worker, "pcp_size", 1) == 1 and layout.replicated and layout.writer_rank != 0:
                 continue
             length = request.save_end_token if writing else load.kvpool_cached_tokens
             start = request.save_start_token if writing else load.vllm_cached_tokens
@@ -605,7 +808,11 @@ class SharedPoolTransfer:
         return tuple(
             plan
             for layout, start, block, digest in self._chunks(request, writing=writing)
-            for plan in layout.objects(start, block, digest)
+            for plan in (
+                self.write_objects(layout, layout.objects(start, block, digest))
+                if writing
+                else layout.objects(start, block, digest)
+            )
         )
 
     def _write_plans(self, request, seen):
@@ -620,7 +827,11 @@ class SharedPoolTransfer:
         for layout, start, block, digest in self._chunks(request, writing=True):
             if block >= layout.num_blocks:
                 raise ValueError("Invalid local block or Store chunk boundary")
-            chunk_keys = [key for shard in layout.local_shards if (key := layout.key(shard, digest)) not in seen]
+            chunk_keys = [
+                key
+                for shard in layout.local_shards
+                if (key := layout.key(shard, digest)) not in seen and self.owns_write(layout, key)
+            ]
             if chunk_keys:
                 chunks.append((layout, start, block, digest, chunk_keys))
                 keys.extend(chunk_keys)

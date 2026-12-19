@@ -10,7 +10,7 @@ from vllm.logger import logger
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import block_hash_to_str
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_mtp import draft_block_digest
-from vllm_ascend.distributed.kv_transfer.pd_pool.handoff import HandoffReleases, pin
+from vllm_ascend.distributed.kv_transfer.pd_pool.handoff import HandoffReleases, handoff_reference_count, pin
 
 
 class PoolPDWorker:
@@ -34,12 +34,29 @@ class PoolPDWorker:
 
     def _plans(self, request, *, tail_only, writing, keys_only=False):
         plans = []
+        parallel_worker = getattr(self.transfer, "worker", self.pool)
+        pcp_size = getattr(parallel_worker, "pcp_size", 1)
 
         def add_keys(layout, keys):
             shards = getattr(layout, "store_tp", 1)
-            divisor = shards if writing else max(self.pool.tp_size, shards)
             store_tp = self.handoff_store_tp if request.store_tp is None else request.store_tp
-            plans.extend(list(keys) * (store_tp // divisor))
+            if writing and pcp_size > 1:
+                # Pin exactly the objects owned by this replica, including
+                # existing pool hits. Data-write deduplication is insufficient:
+                # each new handoff still needs its own references.
+                keys = tuple(key for key in keys if self.transfer.owns_write(layout, key))
+            shares = handoff_reference_count(
+                # State objects partition TP x PCP heads, rather than the
+                # physical TP used by attention. Each state object gets one
+                # share; D releases exactly the finer shards it consumes.
+                shards if getattr(layout, "pcp_head_sharded", False) else store_tp,
+                shards,
+                consumer_tp=None if writing else parallel_worker.tp_size,
+            )
+            plans.extend(list(keys) * shares)
+
+        def add_objects(layout, objects):
+            plans.extend(self.transfer.write_objects(layout, objects) if writing else objects)
 
         # Async receive reserves only the remotely computed prompt prefix.
         # The final prompt token is recomputed locally; if it is alone in a
@@ -49,7 +66,7 @@ class PoolPDWorker:
         if not writing and not keys_only and request.local_tokens >= receive_end:
             return ()
         for gid, layout in self.transfer.request_state_layouts():
-            if writing and layout.writer_rank != 0:
+            if writing and pcp_size == 1 and layout.writer_rank != 0:
                 continue
             blocks = request.block_ids[gid]
             if not keys_only and len(blocks) != 1:
@@ -57,9 +74,11 @@ class PoolPDWorker:
             if keys_only:
                 add_keys(layout, (layout.snapshot_key(None, request.prompt_digest, cache_end),))
             else:
-                plans.extend(layout.snapshot(blocks[0], request.prompt_digest, cache_end))
+                add_objects(layout, layout.snapshot(blocks[0], request.prompt_digest, cache_end))
         for gid, layout, draft in self.transfer.prefix_layouts(request.store_tp):
-            if writing and layout.replicated and layout.writer_rank != 0:
+            if not writing and getattr(layout, "pcp_head_sharded", False):
+                layout = self.transfer.state_layout_for_source(layout, request.producer_parallel)
+            if writing and pcp_size == 1 and layout.replicated and layout.writer_rank != 0:
                 continue
             complete, remainder = divmod(cache_end, layout.chunk_size)
             blocks = request.block_ids[gid]
@@ -73,7 +92,7 @@ class PoolPDWorker:
                 if keys_only:
                     add_keys(layout, layout.object_keys(digest))
                 else:
-                    plans.extend(layout.objects(0, blocks[index], digest))
+                    add_objects(layout, layout.objects(0, blocks[index], digest))
                 continue
             first = 0 if keys_only else request.local_tokens // layout.chunk_size
             unhashed = None
@@ -104,7 +123,7 @@ class PoolPDWorker:
                     if keys_only:
                         add_keys(layout, layout.object_keys(digest))
                     else:
-                        plans.extend(layout.objects(index * layout.chunk_size, block_id, digest))
+                        add_objects(layout, layout.objects(index * layout.chunk_size, block_id, digest))
             needs_tail = keys_only or writing or receive_end > complete * layout.chunk_size
             if remainder and needs_tail and (keys_only or request.local_tokens < request.prompt_tokens):
                 if not keys_only and (complete >= len(blocks) or blocks[complete] <= 0):
@@ -112,12 +131,18 @@ class PoolPDWorker:
                 if unhashed is not None and blocks[complete] not in unhashed:
                     raise ValueError("PD tail requires a private destination block")
                 if keys_only:
-                    add_keys(layout, layout.object_keys(layout.partial_digest(request.prompt_digest, remainder)))
+                    keys = (
+                        layout.partial_object_keys(request.prompt_digest, remainder)
+                        if hasattr(layout, "partial_object_keys")
+                        else layout.object_keys(layout.partial_digest(request.prompt_digest, remainder))
+                    )
+                    add_keys(layout, keys)
                 else:
-                    plans.extend(
+                    add_objects(
+                        layout,
                         layout.partial_objects(
                             complete * layout.chunk_size, blocks[complete], request.prompt_digest, remainder
-                        )
+                        ),
                     )
         return tuple(plans)
 

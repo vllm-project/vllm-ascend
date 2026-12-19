@@ -13,6 +13,7 @@ from vllm.utils.hashing import sha256_cbor
 from vllm.v1.core.kv_cache_utils import generate_block_hash_extra_keys
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import AscendConnectorMetadata
+from vllm_ascend.distributed.kv_transfer.pd_pool.parallel import PoolPDParallelConfig
 
 POOL_PD_PROTOCOL = "ascend_shared_softpin_v1"
 POOL_PD_MTP_PROTOCOL = "ascend_shared_mtp_softpin_v2"
@@ -70,6 +71,7 @@ class PoolPDRequest:
     handoff_id: str | None = None
     store_tp: int | None = None
     handoff_schema: str | None = None
+    producer_parallel: PoolPDParallelConfig | None = None
 
 
 @dataclass
