@@ -18,7 +18,9 @@ def reset_mc2_tokens_capacity(monkeypatch):
     monkeypatch.setattr(
         afc,
         "get_ascend_config",
-        lambda: SimpleNamespace(enable_prefill_mc2=False, enable_fused_mc2=0, megamoe_shared_expert_fusion=False),
+        lambda: SimpleNamespace(
+            enable_prefill_mc2=False, enable_fused_mc2=0, megamoe_shared_expert_fusion=False, moe_comm_method="auto"
+        ),
     )
 
 
@@ -92,6 +94,7 @@ def _patch_select_moe_comm_method_deps(
     enable_fused_mc2: int = 0,
     deepgemm_mega_moe: bool = False,
     is_moe: bool = True,
+    moe_comm_method: str = "auto",
 ):
     monkeypatch.setattr(afc, "is_moe_model", lambda _: is_moe)
     monkeypatch.setattr(afc, "get_mc2_tokens_capacity", lambda: capacity)
@@ -102,7 +105,7 @@ def _patch_select_moe_comm_method_deps(
     monkeypatch.setattr(
         afc,
         "get_ascend_config",
-        lambda: SimpleNamespace(enable_fused_mc2=enable_fused_mc2),
+        lambda: SimpleNamespace(enable_fused_mc2=enable_fused_mc2, moe_comm_method=moe_comm_method),
     )
 
 
@@ -302,6 +305,65 @@ def test_select_moe_comm_method_a2_uses_mc2_within_capacity(monkeypatch, num_tok
     vllm_config = _make_vllm_config(world_size=16, num_experts=128)
 
     assert afc.select_moe_comm_method(num_tokens, vllm_config) == expected
+
+
+@pytest.mark.parametrize(
+    ("num_tokens", "expected"),
+    [
+        # Even inside the MC2 capacity window, the "allgather" override wins.
+        (128, MoECommType.ALLGATHER),
+        # Large batches keep ALLGATHER as before (no behavior change).
+        (129, MoECommType.ALLGATHER),
+    ],
+)
+def test_select_moe_comm_method_allgather_override_skips_mc2(monkeypatch, num_tokens, expected):
+    _patch_select_moe_comm_method_deps(
+        monkeypatch,
+        device_type=AscendDeviceType.A2,
+        capacity=128,
+        ep_world_size=16,
+        moe_comm_method="allgather",
+    )
+    vllm_config = _make_vllm_config(world_size=16, num_experts=128)
+
+    assert afc.select_moe_comm_method(num_tokens, vllm_config) == expected
+
+
+@pytest.mark.parametrize(
+    ("num_tokens", "expected"),
+    [
+        # "mc2" override forces MC2 even beyond the capacity threshold.
+        (128, MoECommType.MC2),
+        (4096, MoECommType.MC2),
+    ],
+)
+def test_select_moe_comm_method_mc2_override_forces_mc2(monkeypatch, num_tokens, expected):
+    _patch_select_moe_comm_method_deps(
+        monkeypatch,
+        device_type=AscendDeviceType.A2,
+        capacity=128,
+        ep_world_size=16,
+        moe_comm_method="mc2",
+    )
+    vllm_config = _make_vllm_config(world_size=16, num_experts=128)
+
+    assert afc.select_moe_comm_method(num_tokens, vllm_config) == expected
+
+
+def test_select_moe_comm_method_override_loses_to_lora_ep(monkeypatch):
+    """LoRA + EP keeps ALLTOALL even when moe_comm_method forces a method:
+    the LoRA path cannot be patched onto MC2/FusedMC2, so it must win."""
+    _patch_select_moe_comm_method_deps(
+        monkeypatch,
+        device_type=AscendDeviceType.A2,
+        capacity=128,
+        ep_world_size=16,
+        moe_comm_method="mc2",
+    )
+    vllm_config = _make_vllm_config(world_size=16, num_experts=128)
+    vllm_config.lora_config = SimpleNamespace(max_lora_rank=16)
+
+    assert afc.select_moe_comm_method(128, vllm_config) == MoECommType.ALLTOALL
 
 
 @pytest.mark.parametrize(
