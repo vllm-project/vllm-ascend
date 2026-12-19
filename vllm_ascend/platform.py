@@ -48,6 +48,7 @@ from vllm_ascend.device.hardware_profile import (
 )
 
 # isort: off
+from vllm_ascend.model_loader.preload import check_preload_supported
 from vllm_ascend.utils import (
     vllm_version_is,
     ASCEND_QUANTIZATION_METHOD,
@@ -240,6 +241,7 @@ class NPUPlatform(Platform):
     _enum = PlatformEnum.OOT
     device_name: str = "npu"
     device_type: str = "npu"
+    dist_backend: str = "hccl"
     simple_compile_backend: str = "eager"  # Disable torch.compile()
     ray_device_key: str = "NPU"
     device_control_env_var: str = "ASCEND_RT_VISIBLE_DEVICES"
@@ -446,7 +448,7 @@ class NPUPlatform(Platform):
         device_props = torch.npu.get_device_properties(device_id)
         if not hasattr(device_props, "uuid") or device_props.uuid is None:
             raise RuntimeError(f"Device {device_id} does not have a valid UUID.")
-        return device_props.uuid
+        return str(device_props.uuid)
 
     @classmethod
     def get_device_total_memory(cls, device_id: int = 0) -> int:
@@ -901,6 +903,7 @@ class NPUPlatform(Platform):
         _validate_draft_decode_context_parallel_config(vllm_config)
         _validate_parallel_config(vllm_config)
         _validate_engram_config(vllm_config)
+        _validate_preload_config(vllm_config)
 
         # 3.Auto detect quantization method and verify cache dtype
         maybe_auto_detect_quantization(vllm_config)
@@ -2674,6 +2677,12 @@ def _validate_engram_config(vllm_config: VllmConfig) -> None:
     load_format = vllm_config.load_config.load_format
     if load_format not in ("auto", "safetensors", "rfork", "dummy"):
         raise ValueError("Ascend Engram requires indexed safetensors (auto/safetensors/rfork), or dummy weights.")
+
+
+def _validate_preload_config(vllm_config: VllmConfig) -> None:
+    load_config = getattr(vllm_config, "load_config", None)
+    if getattr(load_config, "load_format", None) == "ipc_cache":
+        check_preload_supported()
 
 
 def _validate_parallel_config(vllm_config: VllmConfig) -> None:
