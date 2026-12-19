@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from vllm.v1.core.block_pool import BlockPool
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.in_flight_save_blocks import (
@@ -124,3 +125,62 @@ def test_aggregated_worker_counts_release_source():
     tracker.complete(completed.completed_events, pool)
     pool.free_blocks.assert_called_once_with([1])
     assert not tracker.has_pending_work()
+
+
+@pytest.mark.parametrize("copies", [1, 2, 4])
+@pytest.mark.parametrize("workers", [1, 2, 4])
+def test_bulk_save_reclaims_real_pool_references_after_block_reuse(copies, workers):
+    """Repeated sources must not strand blocks after request teardown (#18030)."""
+    pool = BlockPool(num_gpu_blocks=5, enable_caching=False, hash_block_size=16)
+    initial_free = pool.get_num_free_blocks()
+    tracker = InFlightSaveBlockTracker(workers, swa_group_ids={1})
+    previous_ids = None
+
+    for _ in range(3):
+        # Exhaust the pool so the next iteration must recycle physical IDs.
+        blocks = pool.get_new_blocks(initial_free)
+        ids = [block.block_id for block in blocks]
+        if previous_ids is not None:
+            assert set(ids) == previous_ids
+        previous_ids = set(ids)
+        first = ReqMeta(
+            "r",
+            token_len_chunk=16,
+            can_save=True,
+            block_ids_by_group=[[], [0, ids[0], ids[1], ids[0]]],
+            boundary_puts=[BoundaryPut(0, ids[0], 16)] * copies,
+        )
+        second = ReqMeta(
+            "r",
+            can_save=True,
+            boundary_puts=[BoundaryPut(0, ids[0], 32), BoundaryPut(0, ids[2], 32)] * copies,
+        )
+        tracker.retain(first, pool)
+        tracker.retain(first, pool)  # Finish-time metadata may be emitted again.
+        tracker.retain(second, pool)
+        assert [block.ref_cnt for block in blocks] == [3, 2, 2, 1]
+        assert pool.null_block.ref_cnt == 0
+
+        # Completion must use the retained snapshot, even if tables are reused.
+        first.block_ids_by_group[1][:] = [ids[3]]
+        pool.free_blocks(blocks)
+        assert pool.get_num_free_blocks() == 1
+        for worker in range(workers):
+            tracker.complete({second.event_id: 1}, pool)
+            if worker + 1 < workers:
+                assert blocks[2].ref_cnt == 1
+                assert pool.get_num_free_blocks() == 1
+        assert [block.ref_cnt for block in blocks] == [1, 1, 0, 0]
+        assert pool.get_num_free_blocks() == 2
+        for worker in range(workers):
+            tracker.complete({first.event_id: 1}, pool)
+            if worker + 1 < workers:
+                assert pool.get_num_free_blocks() == 2
+        assert all(block.ref_cnt == 0 for block in blocks)
+        assert pool.get_num_free_blocks() == initial_free
+        assert not tracker.has_tracked_blocks()
+
+        # A late report cannot release an already completed save a second time.
+        tracker.complete({second.event_id: workers}, pool)
+        assert pool.get_num_free_blocks() == initial_free
+        assert all(block.ref_cnt == 0 for block in blocks)
