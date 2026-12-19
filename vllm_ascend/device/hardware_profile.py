@@ -199,6 +199,8 @@ class HardwareCapability(Enum):
     NPUGRAPH_EX = auto()
     # Use ``torch_npu.npu_top_k_top_p`` for sampling instead of pytorch fallback.
     NPU_TOP_K_TOP_P = auto()
+    # Short-history bitmap packing and tiled counter initialization.
+    SHORT_HISTORY_BINCOUNT = auto()
     # Allow shared paged-attention decode when graph mode, shape, and model checks pass.
     PAGED_ATTENTION = auto()
     # Use eight-row Qwen4Exp HC gate-mix tiles for large prefill batches.
@@ -509,6 +511,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                 HardwareCapability.GLM_DSA_PACKED_INT8_QSFA,
                 HardwareCapability.FUSED_CATEGORICAL_SAMPLING,
                 HardwareCapability.MOE_DISPATCH_EXTRA_ARGS,
+                HardwareCapability.SHORT_HISTORY_BINCOUNT,
                 HardwareCapability.NPU_TOP_K_TOP_P,
                 HardwareCapability.QFA_INT8_PAGED_ATTENTION,
             },
