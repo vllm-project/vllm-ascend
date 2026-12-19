@@ -1,0 +1,10 @@
+pr: 24952
+entries:
+  - category: performance
+    text: >-
+      On Ascend, Model Runner V2 automatically avoids repeated QSA indexer
+      metadata builds between draft decode steps for supported fixed-step Qwen4
+      MTP configurations with BF16 KV caches and more than one speculative token. In the metadata
+      microbenchmark on one Ascend 910B3 with a 32,768-token cached context and
+      1, 8, 32, or 128 live requests, in-place updates achieved a 2.08x to 2.63x
+      speedup during ACL Graph replay.

@@ -82,6 +82,7 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
     """
 
     model_state: "AscendModelState"
+    _use_model_draft_metadata_update = False
 
     def supports_batch_sharded_draft_logits(self) -> bool:
         # NPU draft-logits kernels index the cache by request state.
@@ -420,6 +421,29 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
             self.attn_architecture = "FA3"
         else:
             raise ValueError(f"Unsupported attention backend: {self.attn_backend}")
+
+    def _configure_decode_metadata_update(self) -> None:
+        use_model_update = False
+        configure = getattr(self.model, "configure_draft_decode_metadata_update", None)
+        if callable(configure):
+            parallel_config = self.vllm_config.parallel_config
+            enabled = (
+                self.speculative_config.method == "mtp"
+                and self.num_speculative_steps > 1
+                and parallel_config.prefill_context_parallel_size == 1
+                and parallel_config.decode_context_parallel_size == 1
+                and not self.enable_adaptive_verification
+                and not self.speculative_config.uses_dynamic_speculative_decoding()
+                and not get_ascend_config().sparse_kv_offload_config.enabled
+            )
+            use_model_update = configure(self.attn_groups, model_state=self.model_state, enabled=enabled)
+        super()._configure_decode_metadata_update()
+        self._use_model_draft_metadata_update = use_model_update and self.supports_decode_metadata_update
+
+    def _update_draft_decode_metadata(self, attn_metadata: dict[str, Any], num_reqs: int) -> None:
+        super()._update_draft_decode_metadata(attn_metadata, num_reqs)
+        if self._use_model_draft_metadata_update:
+            self.model.prepare_draft_decode_metadata(attn_metadata)
 
     def capture(self) -> None:
         self._eplb_dummy_run = True
