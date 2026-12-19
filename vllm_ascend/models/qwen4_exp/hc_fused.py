@@ -180,21 +180,28 @@ class AscendTextGatedResidual(GatedResidual):
         down, up = self._merged_textgr_down(), self._textgr_up
         if (
             any(
-                weight.dtype != torch.bfloat16
-                or weight.device.type != "npu"
-                or weight.ndim != 2
-                or any(dim == 0 or dim % 16 for dim in weight.shape)
+                weight.dtype != torch.bfloat16 or weight.device.type != "npu" or weight.ndim != 2
                 for weight in (down, up)
             )
+            or down.shape[0] == 0
+            or down.shape[1] == 0
+            or down.shape[1] % 16 != 0
+            or any(dim == 0 or dim % 16 != 0 for dim in up.shape)
             or not _textgr_decomposed_nz_supported()
         ):
             self._textgr_nz_down = self._textgr_nz_up = None
             return False
         import torch_npu
 
+        pad_rows = (16 - (down.shape[0] % 16)) % 16
+        # Combined TextGR down weights have shape [hc_lowrank + hc_count, C*H]
+        # (e.g., [260, 8192] for Qwen4Exp). Zero-pad trailing rows to a 16-row
+        # FRACTAL_NZ boundary; _textgr_decomposed_mix only slices [:lowrank]
+        # and [lowrank : lowrank + hc_count].
+        down_aligned = F.pad(down, (0, 0, 0, pad_rows)).contiguous() if pad_rows else down.contiguous()
         try:
-            nz_down = torch_npu.npu_format_cast(down.contiguous(), ACL_FORMAT_FRACTAL_NZ)
-            nz_up = torch_npu.npu_format_cast(up, ACL_FORMAT_FRACTAL_NZ)
+            nz_down = torch_npu.npu_format_cast(down_aligned, ACL_FORMAT_FRACTAL_NZ)
+            nz_up = torch_npu.npu_format_cast(up.contiguous(), ACL_FORMAT_FRACTAL_NZ)
         except RuntimeError as exc:
             logger.warning_once("TextGR NZ weight preparation failed, retaining the stock path: %s", exc)
             self._textgr_nz_down = self._textgr_nz_up = None
