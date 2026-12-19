@@ -394,6 +394,30 @@
 #    Future Plan:
 #       Remove this patch after the NPU branch is available upstream.
 #
+# ** File: platform/patch_import_utils.py **
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   1. `vllm.utils.import_utils._has_module`
+#    Why:
+#       `importlib.util.find_spec()` imports the parent package of a dotted
+#       name first and raises `ModuleNotFoundError` instead of returning
+#       `None` when the parent is not installed. vLLM 0.35 logs a false
+#       "Module torchcodec.decoders was found but failed to import" warning
+#       with a full traceback at startup, which nightly CI triages as a
+#       startup failure although image decoding falls back to Pillow.
+#    How:
+#       Wrap `_has_module` to probe the top-level parent up front: a missing
+#       parent means the optional module is simply not installed (silent
+#       `False`); an installed-but-broken module still goes through the
+#       upstream probe and keeps warning.
+#    Related PR (if no, explain why):
+#       https://github.com/vllm-project/vllm/pull/71398
+#       https://github.com/vllm-project/vllm/pull/71645
+#       https://github.com/vllm-project/vllm/pull/74217
+#    Future Plan:
+#       Remove this patch once the pinned vLLM version includes the upstream
+#       fix (next Main2Main bump); the wrapped probe then behaves identically
+#       to the upstream `_has_module`.
+#
 # * Worker Patch:
 # ========#
 # Entries are listed in alphabetical order by file name.
