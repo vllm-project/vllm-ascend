@@ -488,6 +488,10 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             )
             self.int8_v_scale.weight_loader = self._load_int8_v_scale
             self.register_buffer("int8_p_scale", torch.full((1,), 127.0, dtype=torch.float32), persistent=False)
+            # Shape-constant once the int8 scale cache is bound: rebuilt only
+            # when the cache's block size or device changes instead of once
+            # per sparse layer per step.
+            self._gbsa_scale_head_offsets: tuple[int, torch.Tensor] | None = None
 
     @property
     def kv_cache(self):
@@ -518,8 +522,16 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         # GBSA stores scales in [block, head, token] order.
         block_size = k_scale_cache.shape[2]
         page_stride = k_scale_cache.stride(0)
-        head_offsets = torch.arange(self.num_kv_heads, device=slots.device) * block_size
-        scale_slots = slots[:, None] + (slots[:, None] // block_size * (page_stride - block_size) + head_offsets)
+        # getattr keeps lightweight fixtures (and any holder that skips the
+        # int8 __init__ branch) working; the block size participates in the
+        # key so a rebound scale cache cannot silently reuse stale offsets.
+        cached = getattr(self, "_gbsa_scale_head_offsets", None)
+        if cached is None or cached[0] != block_size or cached[1].device != slots.device:
+            cached = (block_size, torch.arange(self.num_kv_heads, device=slots.device) * block_size)
+            self._gbsa_scale_head_offsets = cached
+        scale_slots = slots[:, None] + (
+            slots[:, None] // block_size * (page_stride - block_size) + cached[1]
+        )
         # Index a flat alias of the physical storage without writing the gaps between scale pages.
         scale_span = (k_scale_cache.shape[0] - 1) * page_stride + self.num_kv_heads * block_size
         torch.ops._C_ascend.npu_scatter_nd_update_sk(

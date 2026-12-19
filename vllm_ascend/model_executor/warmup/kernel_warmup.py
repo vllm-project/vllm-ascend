@@ -119,6 +119,71 @@ def _register_dspark_swa_indices_warmup(worker: NPUWorker) -> int:
     return registered
 
 
+def _register_minimax_m3_warmup(worker: NPUWorker) -> int:
+    """Late-register the MiniMax-M3 prefill prepare kernel; returns the
+    number of distinct layer configs registered.
+
+    The kernel's constexpr set (index heads, init/local blocks, block sizes)
+    is pinned by the model config and is only final once the sparse attention
+    layers exist in the static forward context, so this runs from here rather
+    than during model construction.
+    """
+    runner = worker.model_runner
+    if not hasattr(runner, "jit_warmup_registry"):
+        return 0
+
+    from vllm_ascend.models.minimax_m3.minimax_m3 import MiniMaxM3SparseAttention
+    from vllm_ascend.models.minimax_m3.ops.msa_m3_npu import _minimax_m3_index_prefill_topk
+    from vllm_ascend.models.minimax_m3.ops.msa_m3_triton import (
+        minimax_m3_index_topk,
+        register_minimax_m3_prefill_prepare_warmup,
+    )
+
+    # The owner wraps the pure-Triton topk fallback. Register it only when
+    # msa_m3_npu's runtime selection actually wires that implementation:
+    # FP8-attention-capable profiles select the AscendC operator instead, so
+    # warming the Triton kernel there would only add an unused startup
+    # compile.
+    if _minimax_m3_index_prefill_topk is not minimax_m3_index_topk:
+        return 0
+
+    registered = 0
+    seen = set()
+    with runner.jit_warmup_registry.activate():
+        for layer in worker.vllm_config.compilation_config.static_forward_context.values():
+            if not isinstance(layer, MiniMaxM3SparseAttention):
+                continue
+            init_blocks = getattr(layer, "init_blocks", None)
+            local_blocks = getattr(layer, "local_blocks", None)
+            if init_blocks is None or local_blocks is None:
+                # The layer hands the blocks to its indexer (or the impl
+                # behind it); read them from wherever this config stored them.
+                indexer = getattr(layer, "indexer", None)
+                for holder in (indexer, getattr(indexer, "impl", None)):
+                    if holder is None:
+                        continue
+                    init_blocks = getattr(holder, "init_blocks", init_blocks)
+                    local_blocks = getattr(holder, "local_blocks", local_blocks)
+            params = (
+                int(layer.num_idx_heads),
+                int(init_blocks or 0),
+                int(local_blocks or 0),
+                int(layer.sparse_block_size),
+            )
+            if params in seen:
+                continue
+            seen.add(params)
+            registered += int(
+                register_minimax_m3_prefill_prepare_warmup(
+                    num_index_heads=params[0],
+                    init_blocks=params[1],
+                    local_blocks=params[2],
+                    sparse_block_size=params[3],
+                )
+            )
+    return registered
+
+
 def _register_dcp_warmup(worker: NPUWorker) -> None:
     """Bind target and draft attention owners after their group/layout setup."""
     from vllm_ascend.attention.context_parallel.mla_cp import AscendMlaDCPImpl
@@ -223,11 +288,14 @@ def kernel_warmup(worker: NPUWorker) -> None:
 
         _register_dcp_warmup(worker)
         dspark_registered = _register_dspark_swa_indices_warmup(worker)
+        minimax_m3_registered = _register_minimax_m3_warmup(worker)
     pruned = _prune_unlaunchable_registrations(registry)
-    if dspark_registered or pruned:
+    if dspark_registered or minimax_m3_registered or pruned:
         logger.info(
-            "JIT warmup registrations adjusted: %d dspark group(s) added, %d non-Ascend registration(s) pruned.",
+            "JIT warmup registrations adjusted: %d dspark group(s), %d minimax-m3 kernel(s) added, "
+            "%d non-Ascend registration(s) pruned.",
             dspark_registered,
+            minimax_m3_registered,
             pruned,
         )
 

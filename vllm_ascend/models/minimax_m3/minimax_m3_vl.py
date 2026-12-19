@@ -42,6 +42,7 @@ from vllm.sequence import IntermediateTensors
 from vllm.utils.import_utils import import_from_path
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+from vllm_ascend.models.common.ops.sequence_parallel import sp_shard
 from vllm_ascend.models.minimax_m3.minimax_m3 import MiniMaxM3SparseForCausalLM
 from vllm_ascend.utils import is_vl_model
 
@@ -105,6 +106,13 @@ def _install_fused_allreduce_norm_fallback() -> None:
                         hidden_states, (0, 0) * (hidden_states.ndim - 1) + (0, padding)
                     )
                 hidden_states = tensor_model_parallel_reduce_scatter(hidden_states, 0)
+                # Residual is already fully reduced and replicated on every
+                # rank, so reduce-scattering it would sum the identical
+                # copies and inflate it by tp_size. Shard it locally instead;
+                # sp_shard applies the same padding, keeping its rows aligned
+                # with the reduce-scattered hidden states for the row-wise
+                # residual add inside the norm below.
+                residual = sp_shard(residual)
             else:
                 hidden_states = tensor_model_parallel_all_reduce(hidden_states)
         return norm(hidden_states, residual)

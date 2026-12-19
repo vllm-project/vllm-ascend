@@ -44,6 +44,8 @@ elif get_current_hardware_profile().supports(HardwareCapability.RUNTIME_CUSTOM_O
     from vllm_ascend.models.minimax_m3.ops.msa_m3_triton import (
         minimax_m3_index_topk as _minimax_m3_index_prefill_topk,
     )
+else:
+    _minimax_m3_index_prefill_topk = None
 
 
 def _as_ascendc_index_kv_cache(
@@ -700,6 +702,11 @@ def minimax_m3_index_prefill(
         * _MSA_SCORE_BLOCK_ALIGNMENT
     )
     score = score[..., :logical_score_width]
+    if _minimax_m3_index_prefill_topk is None:
+        raise RuntimeError(
+            "MiniMax-M3 prefill index TopK requires a hardware profile with "
+            "FP8 attention or runtime custom ops support"
+        )
     return _minimax_m3_index_prefill_topk(
         score,
         cu_seqlens_q,
@@ -726,20 +733,30 @@ def minimax_m3_index_decode_sharded(
     local_blocks: int,
     local_page_limits: torch.Tensor,
     local_start_loc: torch.Tensor,
+    expand_cache: list[torch.Tensor | None] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Exchange local TopK using the builder's zero start buffer, then restore MSA pages."""
     group = get_tp_group()
     if local_blocks == 0 and decode_query_len > 1:
         # Sharding changes causal offsets. Score each query against its own
         # visible prefix so a partial tail cannot expose later queries' keys.
-        offsets = torch.arange(1, decode_query_len + 1, dtype=seq_lens.dtype, device=seq_lens.device)
-        local_seq_lens = (seq_lens[:, None] - decode_query_len + offsets).clamp_min_(0).flatten()
-        build_local_key_lengths(
-            local_seq_lens, local_seq_lens, group.world_size, group.rank_in_group, _MSA_INDEX_BLOCK_SIZE
-        )
-        local_table = local_table.repeat_interleave(decode_query_len, dim=0)
-        local_start_loc = local_start_loc.repeat_interleave(decode_query_len)
-        cu_seqlens_q = torch.arange(idx_q.shape[0] + 1, dtype=cu_seqlens_q.dtype, device=cu_seqlens_q.device)
+        if expand_cache is not None and expand_cache[0] is not None:
+            # Same step, later expansion-needing layer: every expand input
+            # (seq_lens, shapes, tables) is step-constant, so reuse the first
+            # layer's result. The cache is only consulted behind this gate —
+            # layers with local_blocks > 0 keep their own unexpanded metadata.
+            local_seq_lens, local_table, local_start_loc, cu_seqlens_q = expand_cache
+        else:
+            offsets = torch.arange(1, decode_query_len + 1, dtype=seq_lens.dtype, device=seq_lens.device)
+            local_seq_lens = (seq_lens[:, None] - decode_query_len + offsets).clamp_min_(0).flatten()
+            build_local_key_lengths(
+                local_seq_lens, local_seq_lens, group.world_size, group.rank_in_group, _MSA_INDEX_BLOCK_SIZE
+            )
+            local_table = local_table.repeat_interleave(decode_query_len, dim=0)
+            local_start_loc = local_start_loc.repeat_interleave(decode_query_len)
+            cu_seqlens_q = torch.arange(idx_q.shape[0] + 1, dtype=cu_seqlens_q.dtype, device=cu_seqlens_q.device)
+            if expand_cache is not None:
+                expand_cache[:] = [local_seq_lens, local_table, local_start_loc, cu_seqlens_q]
     columns, values = _minimax_m3_index_score_topk(
         idx_q, kv, local_table, cu_seqlens_q, local_seq_lens, local_start_loc, None, topk=topk, return_values=True
     )

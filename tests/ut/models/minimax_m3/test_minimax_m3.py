@@ -55,6 +55,9 @@ def test_c8_key_scales_follow_physical_page_stride():
         patch.object(torch.ops._C_ascend, "npu_scatter_nd_update_sk", side_effect=scatter, create=True),
     ):
         MiniMaxM3SparseAttention._quantize_kv_int8(layer, key, key, cache, slots)
+        # Second call exercises the cached head-offset path (device and block
+        # size unchanged) and must land on identical slots.
+        MiniMaxM3SparseAttention._quantize_kv_int8(layer, key, key, cache, slots)
 
     expected = torch.zeros_like(raw)
     expected[[0, 0, 1, 1, 2, 2], [8, 12, 9, 13, 11, 15]] = scales[[0, 1, 4, 5, 6, 7]]

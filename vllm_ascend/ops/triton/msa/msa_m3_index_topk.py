@@ -13,7 +13,6 @@ expected by the migrated kernels.
 
 from __future__ import annotations
 
-import os
 from collections.abc import Callable
 from functools import lru_cache
 from typing import Any
@@ -99,11 +98,6 @@ def _sparse_attn_num_stages_kwarg() -> dict:
     return _SPARSE_ATTN_NUM_STAGES_KWARG
 
 
-# Set VLLM_MINIMAX_M3_DECODE_INDEX_SCORE_KQ=1 to use dot(k, q) with [N,D] K load.
-_USE_DECODE_INDEX_SCORE_KQ = os.environ.get("VLLM_MINIMAX_M3_DECODE_INDEX_SCORE_KQ", "0") == "1"
-
-_DECODE_INDEX_SCORE_MAX_GRID = 512
-
 # Per-query decode-score launch policy. This kernel uses tl.dot and runs on
 # AI_CORE, so size the grid from the detected AICore count rather than AIV count.
 # Keep 32 only as a conservative fallback/minimum target.
@@ -125,21 +119,6 @@ def _decode_qk_score_target_programs() -> int:
         return _DECODE_QK_SCORE_MIN_PROGRAMS
 
     return max(_DECODE_QK_SCORE_MIN_PROGRAMS, aicore_count)
-
-
-_DECODE_INDEX_SCORE_AUTOTUNE_CONFIGS = [
-    triton.Config({"num_kv_chunks": num_kv_chunks}, num_stages=num_stages)
-    for num_kv_chunks in [1, 2, 4, 8, 16, 32, 64, 128, 256]
-    for num_stages in [1, 2]
-]
-
-
-def _prune_decode_index_score_configs(configs, nargs, **kwargs):
-    num_reqs = max(1, nargs["num_reqs"])
-    max_chunks = max(1, _DECODE_INDEX_SCORE_MAX_GRID // num_reqs)
-    max_chunks = 1 << (max_chunks.bit_length() - 1)
-    pruned = [c for c in configs if c.kwargs["num_kv_chunks"] <= max_chunks]
-    return pruned or configs[:1]
 
 
 @triton.jit(do_not_specialize_on_alignment=["seq_lens", "prefix_lens"])
@@ -656,106 +635,8 @@ def _topk_index_mask_invalid_prefill_kernel(
 
 
 # ---------------------------------------------------------------------------
-# Decode init/local bool masks for index scoring. fp32 intermediates; split-K
-# over max_block with shape-constant chunk count (cudagraph-safe).
-# ---------------------------------------------------------------------------
-@triton.jit(do_not_specialize=["decode_query_len", "max_block", "chunk_blocks"])
-def _decode_index_score_masks_kernel(
-    init_mask_ptr,  # [total_q, score_block_stride] bool out
-    local_mask_ptr,  # [total_q, score_block_stride] bool out
-    seq_lens,  # [num_reqs] int32
-    block_size: tl.constexpr,  # sparse block size (128)
-    max_block,
-    decode_query_len,
-    chunk_blocks,
-    init_blocks: tl.constexpr,
-    local_blocks: tl.constexpr,
-    stride_mask_q,
-    stride_mask_k,
-    BLOCK_SIZE_K: tl.constexpr,
-):
-    pid_q = tl.program_id(0)
-    pid_chunk = tl.program_id(1)
-    req_id = pid_q // decode_query_len
-    q_offset = pid_q - req_id * decode_query_len
-
-    seq_len = tl.load(seq_lens + req_id).to(tl.float32)
-    query_pos = seq_len - decode_query_len + q_offset
-    kv_len = tl.maximum(query_pos + 1.0, 0.0)
-    valid_blocks = tl.floor((query_pos + block_size * 1.0) / (block_size * 1.0))
-    local_start = tl.maximum(
-        tl.floor((kv_len + (block_size - 1) * 1.0) / (block_size * 1.0)) - local_blocks * 1.0,
-        0.0,
-    )
-
-    chunk_start = pid_chunk * chunk_blocks
-    chunk_end = tl.minimum(chunk_start + chunk_blocks, max_block)
-    if chunk_start >= chunk_end:
-        return
-
-    num_blks = chunk_end - chunk_start
-    off_k = tl.arange(0, BLOCK_SIZE_K)
-    for i in tl.range(0, num_blks, BLOCK_SIZE_K):
-        blk = chunk_start + i + off_k
-        store_mask = (i + off_k) < num_blks
-        blk_f = blk * 1.0
-        blk_valid = blk_f < valid_blocks
-        is_init = (blk_f < init_blocks * 1.0) & blk_valid
-        is_local = (blk_f >= local_start) & blk_valid
-        mask_ptrs = init_mask_ptr + pid_q * stride_mask_q + blk * stride_mask_k
-        tl.store(mask_ptrs, is_init, mask=store_mask)
-        tl.store(
-            local_mask_ptr + pid_q * stride_mask_q + blk * stride_mask_k,
-            is_local,
-            mask=store_mask,
-        )
-
-
-# ---------------------------------------------------------------------------
 # Python wrappers
 # ---------------------------------------------------------------------------
-@torch.no_grad()
-def _build_decode_index_score_masks(
-    seq_lens: torch.Tensor,
-    decode_query_len: int,
-    init_blocks: int,
-    local_blocks: int,
-    max_block: int,
-    score_block_stride: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Build bool init/local masks for decode index scoring via Triton."""
-    total_q = seq_lens.shape[0] * decode_query_len
-    init_mask = torch.zeros(
-        (total_q, score_block_stride),
-        dtype=torch.bool,
-        device=seq_lens.device,
-    )
-    local_mask = torch.zeros(
-        (total_q, score_block_stride),
-        dtype=torch.bool,
-        device=seq_lens.device,
-    )
-    MASK_TARGET_GRID = 64
-    MAX_MASK_CHUNKS = 16
-    mask_target = max(1, min(MAX_MASK_CHUNKS, MASK_TARGET_GRID // max(1, total_q)))
-    chunk_blocks = (max_block + mask_target - 1) // mask_target
-    _decode_index_score_masks_kernel[(total_q, mask_target)](
-        init_mask,
-        local_mask,
-        seq_lens,
-        SPARSE_BLOCK_SIZE,
-        max_block,
-        decode_query_len,
-        chunk_blocks,
-        init_blocks,
-        local_blocks,
-        init_mask.stride(0),
-        init_mask.stride(1),
-        BLOCK_SIZE_K=2048,
-    )
-    return init_mask, local_mask
-
-
 @torch.no_grad()
 def minimax_m3_index_score(
     idx_q: torch.Tensor,  # [total_q, num_idx_heads, head_dim]
@@ -1419,21 +1300,25 @@ def _merge_topk_attn_out_kernel(
 
     off_c = tl.arange(0, NUM_TOPK_CHUNKS)
     off_d = tl.arange(0, BLOCK_SIZE_D)
-    o_ptrs = tl.make_block_ptr(
-        base=o_ptr + pid_b * stride_o_b + pid_h * stride_o_h,
-        shape=(NUM_TOPK_CHUNKS, head_dim),
-        strides=(stride_o_c, stride_o_d),
-        offsets=(0, 0),
-        block_shape=(NUM_TOPK_CHUNKS, BLOCK_SIZE_D),
-        order=(1, 0),
-    )
     lse_ptrs = lse_ptr + pid_b * stride_l_b + pid_h * stride_l_h + off_c * stride_l_c
-    o = tl.load(o_ptrs, boundary_check=(0, 1), padding_option="zero")
     lse = tl.load(lse_ptrs)  # empty chunks contribute -inf -> weight 0
+    # Guard against fully-masked rows (every chunk LSE -inf): the raw
+    # exp2(lse - lse_max) would evaluate -inf - -inf = NaN and poison the
+    # output. Mirrors the guarded merge kernel in msa_m3_triton.py.
+    valid_chunk = lse > float("-inf")
+    o = tl.load(
+        o_ptr + off_c[:, None] * stride_o_c + pid_b * stride_o_b + pid_h * stride_o_h + off_d[None, :] * stride_o_d,
+        mask=valid_chunk[:, None] & (off_d[None, :] < head_dim),
+        other=0.0,
+    )
     lse_max = tl.max(lse, axis=0)
-    weights = tl.exp2(lse - lse_max)
-    weights = weights / tl.sum(weights, axis=0)
-    o_merged = tl.sum(o * weights[:, None], axis=0)
+    has_lse = lse_max > float("-inf")
+    safe_lse_max = tl.where(has_lse, lse_max, 0.0)
+    weights = tl.where(lse > float("-inf"), tl.exp2(lse - safe_lse_max), 0.0)
+    denom = tl.sum(weights, axis=0)
+    denom_safe = tl.where(denom > 0.0, denom, 1.0)
+    o_merged = tl.sum(o * weights[:, None], axis=0) / denom_safe
+    o_merged = tl.where(has_lse, o_merged, tl.zeros((BLOCK_SIZE_D,), dtype=tl.float32))
     out_ptrs = out_ptr + pid_b * stride_out_n + pid_h * stride_out_h + off_d * stride_out_d
     tl.store(out_ptrs, o_merged.to(out_ptr.dtype.element_ty), mask=off_d < head_dim)
 

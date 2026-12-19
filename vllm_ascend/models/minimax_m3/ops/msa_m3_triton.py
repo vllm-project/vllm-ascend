@@ -11,13 +11,18 @@ split cache layout does not need to be materialized into the GPU
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any
 
 import torch
+from vllm.model_executor.warmup.jit_warmup import kernel_launcher
+from vllm.model_executor.warmup.jit_warmup_triton_helper import LaunchSpec, TritonWarmupTensor
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import round_up
+
+from vllm_ascend.ops.triton.ascend_jit_warmup import AscendTritonJitKernel
 
 get_aicore_num: Callable[[], Any] | None
 init_device_properties_triton: Callable[[], Any] | None
@@ -701,7 +706,13 @@ def _mask_decode_topk_indices_kernel(
 # regular vector addresses. The invalid tail is also written with a common
 # column vector and a row mask; no per-query dynamic scatter is used.
 # ---------------------------------------------------------------------------
-@triton.jit(do_not_specialize=["score_block_count"])
+@triton.jit(
+    do_not_specialize=["score_block_count", "base_queries", "extra_programs"],
+    # A mixed decode+prefill batch slices prefix_lens out of an int32 buffer
+    # at a four-byte-shifted offset, so this pointer legitimately arrives in
+    # both alignment classes; keep one compiled variant for both.
+    do_not_specialize_on_alignment=["prefix_lengths_ptr"],
+)
 def _prepare_prefill_topk_scores_kernel(
     score_ptr,
     query_start_offsets_ptr,
@@ -713,9 +724,9 @@ def _prepare_prefill_topk_scores_kernel(
     score_head_stride,
     score_token_stride,
     score_block_stride,
+    base_queries,
+    extra_programs,
     sparse_block_size: tl.constexpr,
-    MAX_QUERY_LEN: tl.constexpr,
-    PROGRAMS_PER_BATCH_HEAD: tl.constexpr,
     BLOCK_SIZE_FORCE: tl.constexpr,
 ):
     """Applies init/local priorities with contiguous block stores."""
@@ -727,8 +738,9 @@ def _prepare_prefill_topk_scores_kernel(
     # Programs are divided across each (batch, head) group. Each program owns
     # one contiguous query range; query is a scalar loop dimension, while the
     # vector dimension is always the contiguous score block dimension.
-    base_queries: tl.constexpr = MAX_QUERY_LEN // PROGRAMS_PER_BATCH_HEAD
-    extra_programs: tl.constexpr = MAX_QUERY_LEN % PROGRAMS_PER_BATCH_HEAD
+    # base_queries / extra_programs arrive as runtime values: folding the
+    # per-step max_query_len into constexpr (as MAX_QUERY_LEN once was)
+    # re-specialized the kernel for every chunked-prefill length.
     query_count = base_queries + tl.where(query_program_id < extra_programs, 1, 0)
     query_start = query_program_id * base_queries + tl.minimum(query_program_id, extra_programs)
 
@@ -1409,6 +1421,154 @@ def minimax_m3_index_score(
     return score
 
 
+class _PrefillPrepareKernelOwner(AscendTritonJitKernel["_PrefillPrepareKernelOwner.CompileKey"]):
+    """JIT-warmup owner of the prefill prepare kernel.
+
+    After the constexpr fold became runtime base/extra arguments, the
+    kernel's whole constexpr set is pinned by the model config, so every
+    deployment compiles exactly one variant. The score stride classes are
+    shape-stable: the contiguous ``[heads, total_q, 16-div]`` fp32 buffer
+    keeps stride(2) at 1 and the outer strides 16-divisible for any batch.
+    """
+
+    kernel = _prepare_prefill_topk_scores_kernel
+
+    @dataclass(frozen=True)
+    class CompileKey:
+        index_head_count: int
+        init_block_count: int
+        local_block_count: int
+        sparse_block_size: int
+        block_size_force: int
+        head_stride_rep: int
+        token_stride_rep: int
+        block_stride_rep: int
+
+    def dispatch(
+        self,
+        *,
+        index_head_count: int,
+        init_block_count: int,
+        local_block_count: int,
+        sparse_block_size: int,
+        block_size_force: int,
+        head_stride_rep: int,
+        token_stride_rep: int,
+        block_stride_rep: int,
+    ) -> "_PrefillPrepareKernelOwner.CompileKey":
+        return self.CompileKey(
+            index_head_count=int(index_head_count),
+            init_block_count=int(init_block_count),
+            local_block_count=int(local_block_count),
+            sparse_block_size=int(sparse_block_size),
+            block_size_force=int(block_size_force),
+            head_stride_rep=int(head_stride_rep),
+            token_stride_rep=int(token_stride_rep),
+            block_stride_rep=int(block_stride_rep),
+        )
+
+    def get_warmup_keys(
+        self,
+        *,
+        num_index_heads: int,
+        init_blocks: int,
+        local_blocks: int,
+        sparse_block_size: int,
+    ) -> list["_PrefillPrepareKernelOwner.CompileKey"]:
+        # The whole constexpr set is pinned by the startup configuration, so
+        # each registration expands to exactly one key.
+        return self._trace_dispatch(self.dispatch)(
+            index_head_count=int(num_index_heads),
+            init_block_count=int(init_blocks),
+            local_block_count=int(local_blocks),
+            sparse_block_size=int(sparse_block_size),
+            block_size_force=triton.next_power_of_2(max(1, int(init_blocks), int(local_blocks))),
+            head_stride_rep=16,
+            token_stride_rep=16,
+            block_stride_rep=1,
+        )
+
+    def warmup_inputs(self, compile_key: "_PrefillPrepareKernelOwner.CompileKey") -> dict[str, Any]:
+        # Kernels are compiled, never launched, during warmup: shapes only
+        # feed the specialization, so minimal sizes suffice.
+        return dict(
+            score=TritonWarmupTensor(
+                torch.float32,
+                shape=(1, 1, 16),
+                strides=(compile_key.head_stride_rep, compile_key.token_stride_rep, compile_key.block_stride_rep),
+            ),
+            cu_seqlens_q=TritonWarmupTensor(torch.int32, shape=(2,)),
+            prefix_lens=TritonWarmupTensor(torch.int32, shape=(1,)),
+            index_head_count=compile_key.index_head_count,
+            init_block_count=compile_key.init_block_count,
+            local_block_count=compile_key.local_block_count,
+            score_block_count=16,
+            base_queries=1,
+            extra_programs=0,
+            sparse_block_size=compile_key.sparse_block_size,
+            block_size_force=compile_key.block_size_force,
+            grid=(1, 1),
+        )
+
+    @kernel_launcher
+    def __call__(
+        self,
+        score: torch.Tensor,
+        cu_seqlens_q: torch.Tensor,
+        prefix_lens: torch.Tensor,
+        *,
+        index_head_count: int,
+        init_block_count: int,
+        local_block_count: int,
+        score_block_count: int,
+        base_queries: int,
+        extra_programs: int,
+        sparse_block_size: int,
+        block_size_force: int,
+        grid: tuple[int, int],
+    ) -> LaunchSpec:
+        return (grid,), dict(
+            score_ptr=score,
+            query_start_offsets_ptr=cu_seqlens_q,
+            prefix_lengths_ptr=prefix_lens,
+            index_head_count=int(index_head_count),
+            init_block_count=int(init_block_count),
+            local_block_count=int(local_block_count),
+            score_block_count=int(score_block_count),
+            score_head_stride=score.stride(0),
+            score_token_stride=score.stride(1),
+            score_block_stride=score.stride(2),
+            base_queries=int(base_queries),
+            extra_programs=int(extra_programs),
+            sparse_block_size=int(sparse_block_size),
+            BLOCK_SIZE_FORCE=int(block_size_force),
+        )
+
+
+_MINIMAX_M3_PREFILL_PREPARE_KERNEL = _PrefillPrepareKernelOwner()
+
+
+def register_minimax_m3_prefill_prepare_warmup(
+    *,
+    num_index_heads: int,
+    init_blocks: int,
+    local_blocks: int,
+    sparse_block_size: int,
+) -> bool:
+    """Register the prefill prepare kernel for JIT warmup before capture.
+
+    Callers run this inside an open registry window once the model config is
+    final; see ``kernel_warmup`` for the activation site.
+    """
+    _MINIMAX_M3_PREFILL_PREPARE_KERNEL.register_warmup(
+        num_index_heads=int(num_index_heads),
+        init_blocks=int(init_blocks),
+        local_blocks=int(local_blocks),
+        sparse_block_size=int(sparse_block_size),
+    )
+    return True
+
+
 @torch.no_grad()
 def minimax_m3_index_topk(
     score: torch.Tensor,
@@ -1434,21 +1594,22 @@ def minimax_m3_index_topk(
     programs_per_batch_head = max(1, triton.cdiv(target_program_count, batch_head_count))
     programs_per_batch_head = min(programs_per_batch_head, max(1, max_query_len))
     prepare_grid = (programs_per_batch_head, batch_head_count)
-    _prepare_prefill_topk_scores_kernel[prepare_grid](
-        score,
-        cu_seqlens_q,
-        prefix_lens,
-        index_head_count,
-        init_blocks,
-        local_blocks,
-        score_block_count,
-        score.stride(0),
-        score.stride(1),
-        score.stride(2),
+    capped_query_len = max(1, max_query_len)
+    _MINIMAX_M3_PREFILL_PREPARE_KERNEL(
+        score=score,
+        cu_seqlens_q=cu_seqlens_q,
+        prefix_lens=prefix_lens,
+        index_head_count=index_head_count,
+        init_block_count=init_blocks,
+        local_block_count=local_blocks,
+        score_block_count=score_block_count,
+        # Host-side query partition, replacing the constexpr fold so varying
+        # chunked-prefill lengths reuse one compiled kernel.
+        base_queries=capped_query_len // programs_per_batch_head,
+        extra_programs=capped_query_len % programs_per_batch_head,
         sparse_block_size=SPARSE_BLOCK_SIZE,
-        MAX_QUERY_LEN=max(1, max_query_len),
-        PROGRAMS_PER_BATCH_HEAD=programs_per_batch_head,
-        BLOCK_SIZE_FORCE=force_tile_size,
+        block_size_force=force_tile_size,
+        grid=prepare_grid,
     )
 
     total_query_rows = max(1, max_query_len * batch_size * index_head_count)
