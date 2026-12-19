@@ -23,7 +23,7 @@ def _activation_id(activation: str) -> int:
 
 @triton.heuristics({"HAS_BIAS": lambda args: args["B"] is not None})
 @triton.heuristics({"HAS_Z": lambda args: args["Z"] is not None})
-@triton.jit(do_not_specialize=["stride_x_row", "stride_y_row", "stride_z_row", "M", "N", "eps"])
+@triton.jit(do_not_specialize=["stride_x_row", "stride_y_row", "stride_z_row", "stride_z_token", "M", "N", "eps"])
 def _layer_norm_fwd_1pass_kernel_npu(
     X,  # pointer to the input
     Y,  # pointer to the output
@@ -35,6 +35,7 @@ def _layer_norm_fwd_1pass_kernel_npu(
     stride_x_row,  # how much to increase the pointer when moving by 1 row
     stride_y_row,
     stride_z_row,
+    stride_z_token,
     M,  # number of rows in X
     N,  # number of columns in X
     eps,  # epsilon to avoid division by zero
@@ -45,6 +46,7 @@ def _layer_norm_fwd_1pass_kernel_npu(
     NORM_BEFORE_GATE: tl.constexpr,
     IS_RMS_NORM: tl.constexpr,
     ACTIVATION: tl.constexpr,
+    Z_HEADS: tl.constexpr,
 ):
     # Map the program id to the row of X and Y it should compute.
     pid_m = tl.program_id(0)
@@ -75,7 +77,11 @@ def _layer_norm_fwd_1pass_kernel_npu(
 
     # Load Z if needed
     if HAS_Z:
-        z_ptrs = Z + rows[:, None] * stride_z_row + cols[None, :] + group * N
+        if Z_HEADS:
+            z_offsets = (rows // Z_HEADS) * stride_z_token + (rows % Z_HEADS) * stride_z_row
+        else:
+            z_offsets = rows * stride_z_row
+        z_ptrs = Z + z_offsets[:, None] + cols[None, :] + group * N
         z = tl.load(z_ptrs, mask=row_mask[:, None] & col_mask[None, :]).to(tl.float32)
         if not NORM_BEFORE_GATE:
             if ACTIVATION == 0:
@@ -139,7 +145,7 @@ def layer_norm_fwd_npu(
     assert x.stride(-1) == 1
     if z is not None:
         assert z.stride(-1) == 1
-        assert z.shape == (M, N)
+        assert z.shape == (M, N) or (z.ndim == 3 and z.shape[0] * z.shape[1] == M and z.shape[2] == N)
     assert weight.shape == (N,)
     assert weight.stride(-1) == 1
     if bias is not None:
@@ -174,10 +180,12 @@ def layer_norm_fwd_npu(
         rstd,
         x.stride(0),
         out.stride(0),
-        z.stride(0) if z is not None else 0,
+        z.stride(-2) if z is not None else 0,
+        z.stride(0) if z is not None and z.ndim == 3 else 0,
         M,
         group_size,
         eps,
+        Z_HEADS=z.shape[1] if z is not None and z.ndim == 3 else 0,
         BLOCK_M=BLOCK_M,
         BLOCK_N=BLOCK_N,
         NORM_BEFORE_GATE=norm_before_gate,
