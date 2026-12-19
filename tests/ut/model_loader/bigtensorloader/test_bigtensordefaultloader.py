@@ -16,7 +16,12 @@ from vllm_ascend.model_loader.bigtensorloader.bigtensordefaultloader import (
 
 class TestBigTensorDefaultLoader(unittest.TestCase):
     def test_prepare_weights_masquerades_without_mutating_shared_config(self):
-        config = LoadConfig(load_format="bigtensorloader")
+        extra_config = {"fast_restore": True, "checkpoint_path": "unused"}
+        original_extra_config = extra_config.copy()
+        config = LoadConfig(
+            load_format="bigtensorloader",
+            model_loader_extra_config=extra_config,
+        )
         loader = BigTensorDefaultLoader(config)
 
         seen = {}
@@ -33,14 +38,30 @@ class TestBigTensorDefaultLoader(unittest.TestCase):
         self.assertEqual(seen["format"], "safetensors")
         # ...while the shared config object was never mutated (draft/target
         # models can load concurrently off one LoadConfig)
+        self.assertIs(loader.load_config, config)
         self.assertEqual(config.load_format, "bigtensorloader")
+        self.assertEqual(config.model_loader_extra_config, original_extra_config)
 
     def test_copy_load_config_copies_without_mutation(self):
-        config = LoadConfig(load_format="bigtensorloader")
+        extra_config = {
+            "fast_restore": True,
+            "checkpoint_path": "unused",
+            "num_threads": 2,
+        }
+        original_extra_config = extra_config.copy()
+        config = LoadConfig(
+            load_format="bigtensorloader",
+            model_loader_extra_config=extra_config,
+        )
+
         copied = _copy_load_config(config, "safetensors")
+
         self.assertEqual(copied.load_format, "safetensors")
+        self.assertEqual(copied.model_loader_extra_config, {"num_threads": 2})
         self.assertIsNot(copied, config)
+        self.assertIsNot(copied.model_loader_extra_config, config.model_loader_extra_config)
         self.assertEqual(config.load_format, "bigtensorloader")
+        self.assertEqual(config.model_loader_extra_config, original_extra_config)
 
     def test_prepare_weights_passthrough_for_other_formats(self):
         loader = BigTensorDefaultLoader(LoadConfig(load_format="safetensors"))
