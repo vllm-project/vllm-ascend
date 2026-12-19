@@ -253,6 +253,7 @@ class NPUPlatform(Platform):
         COMPRESSED_TENSORS_METHOD,
         FP8_METHOD,
         "deepseek_v4_fp8",
+        "inkling2",
         "modelopt_mxfp8",
         "mxfp8",
     ]
