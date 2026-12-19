@@ -585,15 +585,22 @@ class BatchJobAwareRequestQueue(RequestQueue):
         # Sort jobs
         ordered_jobs = self._sort_jobs(admission_budget, long_jobs, short_jobs)
 
+        fallback = None
         for job_name, _ in ordered_jobs:
             bucket = self._job_buckets.get(job_name)
             if bucket is None or bucket.is_empty():
                 continue
             request = bucket.peek_best_fit_request(admission_budget)
-            if request is not None:
+            if request is None:
+                continue
+            # A bucket can return its smallest oversized prompt for chunked
+            # prefill. In mixed queues prefer a fitting job before using it.
+            if not long_jobs or not short_jobs or request.num_prompt_tokens <= admission_budget:
                 return request
+            if fallback is None:
+                fallback = request
 
-        return None
+        return fallback
 
     def _sort_jobs(
         self, admission_budget: int, long_jobs: list[tuple[str, int]], short_jobs: list[tuple[str, int]]
@@ -602,7 +609,7 @@ class BatchJobAwareRequestQueue(RequestQueue):
 
         if len(long_jobs) > 0 and len(short_jobs) > 0:
             long_jobs.sort(key=lambda x: x[1], reverse=True)
-            short_jobs.sort(key=lambda x: x[1], reverse=True)
+            short_jobs.sort(key=lambda x: x[1])
             ordered_jobs = long_jobs + short_jobs if prioritize_long else short_jobs + long_jobs
         else:
             long_jobs.sort(key=lambda x: x[1], reverse=prioritize_long)
