@@ -860,9 +860,9 @@ Send client requests to `http://<HOST_IP>:8199`.
 
 **Key differences from the A3 example in [Section 5.2](#52-prefill-decode-disaggregation-atlas-800i-a3):**
 
-- On A2, `HCCL_BUFFSIZE=1024` is used on both roles (the A3 example uses `512`), matching the validated A2 deployment.
+- On A2, `HCCL_BUFFSIZE=1024` is used on both roles, matching the validated A2 deployment.
 - `VLLM_ASCEND_ENABLE_FLASHCOMM1=1` is exported on both roles to enable the FlashComm communication optimization for TP2 groups. It is equivalent to `--additional-config '{"enable_flashcomm1": true}'` and enables sequence parallelism for dense Qwen3-family checkpoints, which reduces tensor-parallel communication for this dense model.
-- `--async-scheduling` and `--distributed-executor-backend mp` are used on both roles (the A3 example does not set them).
+- `--async-scheduling` and `--distributed-executor-backend mp` are used on both roles (the A3 example does not set `--async-scheduling`).
 - Prefill uses `--max-num-batched-tokens 131072` with `--max-num-seqs 1`, so a 128K prompt is prefilled in a single chunk with the full HBM activation budget of the TP2 group; a longer prompt, up to the 262144-token context, is split into multiple rounds. Both roles use the same `--max-model-len 262144`.
 - Decode uses `--max-num-seqs 12` with `cudagraph_capture_sizes` stepping by 5 up to 160 (plus 180 and 200 for headroom): each capture size is a multiple of `num_speculative_tokens + 1 = 5`. The A3 example uses `num_speculative_tokens = 3` with 4-multiples instead.
 - `HCCL_NPU_SOCKET_PORT_RANGE` pins the HCCL socket port range per role (`61400-61499` for Prefill and `61500-61599` for Decode) so that concurrent P and D launches on the same host do not contend for ports; adjust the ranges when running multiple PD deployments on one host.
