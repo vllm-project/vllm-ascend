@@ -4,10 +4,7 @@
 #if defined(__CCE_AICORE__) && __CCE_AICORE__ == 220
 
 // arch22 (A2/A3) entry: the Resolver consumes the legacy pointer/geometry ABI
-// directly, keeping the classic AscendC UB path used on these SoCs. One block
-// per logical row, exactly like the former csrc/hisparse launcher. Stats
-// accumulate in the adapter, so this entry only serves the resolve launch
-// (invalidation runs as the shared Triton kernel on every SoC).
+// directly. Both tiling paths publish the same per-row hit/miss counters.
 #include "arch22/hisparse_resolver_kernel.h"
 
 extern "C" __global__ __aicore__ void hisparse_resolve_residency(
@@ -34,6 +31,7 @@ extern "C" __global__ __aicore__ void hisparse_resolve_residency(
     GET_TILING_DATA(tilingData, tiling);
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     KERNEL_TASK_TYPE(1, KERNEL_TYPE_MIX_AIV_1_0);
+    KERNEL_TASK_TYPE(2, KERNEL_TYPE_MIX_AIV_1_0);
 
     HiSparseArch22Descriptor descriptor{};
     descriptor.pointers[0] = reinterpret_cast<uintptr_t>(logical);
@@ -90,6 +88,10 @@ extern "C" __global__ __aicore__ void hisparse_resolve_residency(
     Resolver resolver(descriptor, pipe);
     if (TILING_KEY_IS(1)) {
         resolver.ProcessCoopEntry();
+        resolver.AccumulateStats();
+    } else if (TILING_KEY_IS(2)) {
+        resolver.ProcessLegacyEntry();
+        resolver.AccumulateStats();
     } else if (TILING_KEY_IS(0)) {
         resolver.ProcessLegacyEntry();
     }

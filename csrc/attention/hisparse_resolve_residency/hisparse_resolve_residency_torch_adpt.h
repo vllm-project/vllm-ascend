@@ -20,7 +20,7 @@ inline bool is_arch22_soc()
     return (socName == nullptr) || (std::string(socName).find("Ascend950") == std::string::npos);
 }
 
-inline void validate_resolver_scratch(int64_t hot, int64_t union_rows)
+inline int64_t resolver_workspace_size(int64_t hot, int64_t union_rows, int64_t rows)
 {
     // Fail fast at workspace construction; the tiling stage enforces the same
     // platform-specific UB budget again at launch time. One body serves both
@@ -43,6 +43,10 @@ inline void validate_resolver_scratch(int64_t hot, int64_t union_rows)
                 " needs at least ", minimum_bytes,
                 " UB bytes; the target allows ", budget,
                 ". Lower device_buffer_size or speculative tokens.");
+    if (!arch22 || rows == 0 || hot % 512 != 0) return 0;
+    const auto hash_size = resolver_arch22_hash_capacity(hot, union_rows, budget);
+    const auto aiv = platform->GetCoreNumAiv();
+    return resolver_workspace_bytes(rows, aiv, resolver_coop_stride(hot, hash_size, aiv));
 }
 
 /**
@@ -51,8 +55,7 @@ inline void validate_resolver_scratch(int64_t hot, int64_t union_rows)
  * wrapper signature (inputs, attributes, outputs). Invalidation runs as the
  * shared Triton kernel on every SoC, so it never reaches this aclnn wrapper.
  * The aclnn wrapper selects the arch22 scalar-UB kernel or the A5 SIMT kernel
- * through the registered SoC configs. arch22 stats are accumulated below
- * with INT64 tensor operations; the SIMT kernel accumulates stats inline.
+ * through the registered SoC configs. Both kernels accumulate INT64 stats inline.
  */
 inline void resolve_residency(
     const at::Tensor &logical, const at::Tensor &hot_table,
@@ -66,7 +69,8 @@ inline void resolve_residency(
     const std::optional<at::Tensor> &miss_mask, const std::optional<at::Tensor> &stats,
     int64_t host_rows, int64_t hot_block_size, int64_t source_block_size,
     int64_t resident_block_size, int64_t resident_null_block,
-    int64_t attention_block_stride, int64_t union_rows, int64_t attention_capacity)
+    int64_t attention_block_stride, int64_t union_rows, int64_t attention_capacity,
+    const std::optional<at::Tensor> &workspace = std::nullopt)
 {
     const int64_t topk = logical.size(1);
     // EXEC_NPU_CMD binds arguments to non-const lvalue references, so every
@@ -98,12 +102,16 @@ inline void resolve_residency(
         source.has_value() && resident.has_value() &&
         attention.has_value() && swap_host.has_value() && !miss_mask.has_value() &&
         resident_null_block >= 0 && resident_null_block < 16777216;
-    if (arch22 && (stats_t.defined() || may_alloc_coop_workspace)) {
-        // Submit queued side-stream waits before EXEC_NPU_CMD or arch22 stats reduction allocates graph temporaries.
+    if (arch22 && may_alloc_coop_workspace) {
+        // Submit queued side-stream waits before EXEC_NPU_CMD allocates graph temporaries.
         c10_npu::getCurrentNPUStream().stream();
     }
-    EXEC_NPU_CMD(
-        aclnnHisparseResolveResidency,
+    const auto scratch = workspace.value_or(at::Tensor());
+    TORCH_CHECK(!scratch.defined() || (scratch.device() == logical.device() &&
+                scratch.scalar_type() == at::kByte && scratch.is_contiguous()),
+                "Resolver workspace must be contiguous bytes on the input device");
+    EXEC_NPU_CMD_WITH_WORKSPACE(
+        aclnnHisparseResolveResidency, scratch,
         logical, hot_table,
         requests_t, states_t,
         source_t, resident_t,
@@ -119,11 +127,6 @@ inline void resolve_residency(
         swap_host_t, swap_device_t,
         swap_counts_t, miss_mask_t,
         stats_t);
-    if (stats_t.defined() && arch22) {
-        // arch22 DMA atomics cannot carry between the words of an INT64 counter.
-        // Reduce per-request counts on the same stream, including during replay.
-        stats_t.add_(errors.slice(1, 1, 3).sum(at::IntArrayRef{0}, false, at::kLong));
-    }
 }
 
 }  // namespace vllm_ascend::hisparse
