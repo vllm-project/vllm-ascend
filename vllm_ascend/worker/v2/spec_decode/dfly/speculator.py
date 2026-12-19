@@ -8,6 +8,7 @@ from typing import Any
 
 import torch
 from vllm.config import CUDAGraphMode, VllmConfig, set_current_vllm_config
+from vllm.config.aux_output import AuxOutputConfig
 from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
 from vllm.model_executor.model_loader.utils import get_draft_load_config, process_weights_after_loading
 from vllm.model_executor.models.utils import WeightsMapper
@@ -72,6 +73,7 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, HYV4DFlySpeculator):
         self._step_cols = self.offsets[:-1].to(torch.int32)
         self.cudagraph_manager: CudaGraphManager | None = None
         self._draft_vllm_config = copy(vllm_config)
+        self._draft_vllm_config.aux_output_config = AuxOutputConfig()
         self._draft_vllm_config.model_config = self.draft_model_config
         self._draft_vllm_config.parallel_config = copy(self.speculative_config.draft_parallel_config)
         self._draft_vllm_config.parallel_config.enable_expert_parallel = False
