@@ -123,8 +123,6 @@ class HardwareCapability(Enum):
     FLA_GDN_PREFILL = auto()
     # FLA recurrentGDN V2 can fuse Q/K L2 norm, gate and beta sigmoid.
     FLA_GDN_RECURRENT_FUSION = auto()
-    # FP32 dot projections and split commits for paged GDN verification.
-    GDN_RECOVERSSM_PROJECTION = auto()
     # Mixed Cube/Vector six-position verify and grouped AIV commit.
     GDN_RECOVERSSM_ASCENDC = auto()
     # Hardware eligibility for A5 chunk32.
@@ -415,7 +413,6 @@ _STANDARD_CAPABILITIES = frozenset(
         HardwareCapability.BGMV_SGMV_META_REGISTRATION,
         HardwareCapability.FLA_GDN_PREFILL,
         HardwareCapability.FLA_GDN_RECURRENT_FUSION,
-        HardwareCapability.GDN_RECOVERSSM_PROJECTION,
         HardwareCapability.FUSED_ROTARY_MUL_INTERLEAVE,
         HardwareCapability.FUSED_SWIGLU_TUNING_ARGS,
         HardwareCapability.GRAPH_MM_REDUCE_SCATTER_FUSION,
@@ -589,7 +586,6 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.DYNAMIC_MX_QUANT_SCALE_ALG_ONE,
                     HardwareCapability.FLA_GDN_PREFILL,
                     HardwareCapability.FLA_GDN_RECURRENT_FUSION,
-                    HardwareCapability.GDN_RECOVERSSM_PROJECTION,
                     HardwareCapability.FLA_GDN_PREFILL_CHUNK32,
                     HardwareCapability.FP8_ATTENTION,
                     HardwareCapability.CROSS_DP_HBM_ENGRAM,

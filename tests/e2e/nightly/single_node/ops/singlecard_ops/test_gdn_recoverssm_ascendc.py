@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Check projected GDN windows and page ownership on Ascend."""
+"""Check A3 Ascend C RecoverSSM dispatch, replay records and page ownership."""
 
 from itertools import accumulate
 
@@ -17,12 +17,10 @@ from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.gdn_recoverssm_test
     npu_device,
     packed_layer,
     replay_commit,
-    trace_launches,
     verify,
 )
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile  # noqa: E402
 from vllm_ascend.ops.triton.gdn import gdn_recoverssm_commit as commit_mod  # noqa: E402
-from vllm_ascend.ops.triton.gdn import gdn_recoverssm_verify as verify_mod  # noqa: E402
 
 npu = pytest.fixture(npu_device, name="npu")
 
@@ -30,24 +28,17 @@ npu = pytest.fixture(npu_device, name="npu")
 @pytest.mark.parametrize(
     "batch,hk,hv,window,graph_mode,state_dtype",
     [
-        (7, 8, 16, 6, False, torch.float32),  # Below the work threshold.
-        (8, 8, 16, 4, True, torch.bfloat16),
-        (8, 8, 24, 5, False, torch.float32),
-        (8, 8, 32, 2, False, torch.float32),
-        (8, 8, 32, 9, False, torch.float32),  # Outside the projection tile.
-        (9, 5, 15, 6, True, torch.float32),  # Odd HV keeps single-head commit on A5.
-        (16, 8, 8, 8, True, torch.bfloat16),
+        (8, 8, 32, 6, False, torch.float32),
+        (8, 8, 32, 4, False, torch.float32),  # Unsupported window.
+        (8, 8, 16, 6, False, torch.float32),  # Different local head count.
         (32, 8, 32, 6, True, torch.float32),
         (36, 8, 32, 6, True, torch.float32),  # 34 requests plus two graph padding rows.
         (8, 8, 32, 6, False, torch.bfloat16),  # FP32-only native dispatch falls back.
-        (40, 4, 8, 6, False, torch.float32),
     ],
 )
 def test_window_pages(npu, batch, hk, hv, window, graph_mode, state_dtype, record_property, monkeypatch):
     """Check strided QKV, mixed lengths, checkpoint ownership and dispatch."""
     lengths = [min(x, window) for x in [window, 3, 0, 1, 2, 4, 5, window, window, window] * 4]
-    if batch == 16:
-        lengths[batch - 1] = 0  # Offset equals T for the trailing empty row.
     if batch == 36:
         lengths = [window] * 34 + [0, 0]
     offsets = list(accumulate(lengths[:batch], initial=0))
@@ -72,17 +63,9 @@ def test_window_pages(npu, batch, hk, hv, window, graph_mode, state_dtype, recor
 
         monkeypatch.setattr(torch.ops._C_ascend, name, record)
 
-    if native:
-        trace_native("gdn_recoverssm_verify6")
-        trace_native("gdn_recoverssm_commit6")
-    seen = []
-    real_verify = verify_mod.verify_window
-
-    def traced(*args, **kwargs):
-        seen.append(True)
-        return real_verify(*args, **kwargs)
-
-    monkeypatch.setattr(verify_mod, "verify_window", traced)
+    for name in ("gdn_recoverssm_verify6", "gdn_recoverssm_commit6"):
+        if hasattr(torch.ops._C_ascend, name):
+            trace_native(name)
 
     def index(items):
         return torch.tensor(items, device=npu, dtype=torch.int32)
@@ -143,12 +126,6 @@ def test_window_pages(npu, batch, hk, hv, window, graph_mode, state_dtype, recor
         layers.append((state, replay))
         backings.append(raw)
         del expected, histories, records, previous, states
-    supported = get_current_hardware_profile().supports(HardwareCapability.GDN_RECOVERSSM_PROJECTION)
-    eligible = supported and batch * hv >= 128 and window <= 8
-    verify_calls = 4 if batch == 36 else 2
-    assert len(seen) == (verify_calls if eligible else 0)
-    ordinary, grouped = "_commit_gdn_state_kernel", "_commit_gdn_state_grouped_kernel"
-    launches = trace_launches(monkeypatch, commit_mod, ordinary, grouped)
     table = torch.tensor(
         [[[x.data_ptr() for x in group], [x.stride(0) for x in group]] for group in zip(*layers)],
         device=npu,
@@ -159,25 +136,11 @@ def test_window_pages(npu, batch, hk, hv, window, graph_mode, state_dtype, recor
         commit_mod.gdn_recoverssm_commit(*layers[0], table, sources, *plan, spec_query_len=window, align_mode=True)
 
     replay_commit(launch, backings, graph_mode)
-    use_grouped = commit_mod.is_950() and hv % 2 == 0
     if native:
-        assert native_calls.count("gdn_recoverssm_verify6") == verify_calls
+        assert native_calls.count("gdn_recoverssm_verify6") == (4 if batch == 36 else 2)
         assert "gdn_recoverssm_commit6" in native_calls
-        assert not launches
     else:
-        assert {name for name, _, _ in launches} == {grouped if use_grouped else ordinary}
-    tiles = {args["ALIGN_MODE"]: args["BV"] for _, _, args in launches}
-    # Use the production UB budgets to distinguish a split from a single
-    # launch on a device whose two tile sizes happen to coincide.
-    capacity = commit_mod.get_ub_size_bytes() // (128 * 4 * (2 if use_grouped else 1))
-
-    def tile(matrices):
-        return min(64, 1 << (max(1, capacity // matrices - 2).bit_length() - 1))
-
-    split = eligible and tile(2) > tile(6)
-    if not native:
-        assert tiles == ({False: tile(2), True: tile(6)} if split else {True: tile(6)})
-    assert all(args["SPLIT_COMMIT"] == split for _, _, args in launches)
+        assert not native_calls
     for layer_id, (state, _) in enumerate(layers):
         touched = {
             dst[i] for i in range(batch) for dst in (boundary, final) if counts[i] and pages[i] > 0 and dst[i] > 0

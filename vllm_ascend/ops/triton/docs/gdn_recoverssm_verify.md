@@ -1,7 +1,5 @@
 # GDN RecoverSSM Verify
 
-On A3, eligible six-position calls use the [Ascend C verify path](gdn_recoverssm_window.md#ascend-c-on-a3).
-
 ## Description
 
 - **Function**: Verify a speculative Gated DeltaNet (GDN) window from a paged
@@ -9,10 +7,9 @@ On A3, eligible six-position calls use the [Ascend C verify path](gdn_recoverssm
   records for [state commit](gdn_recoverssm_commit.md).
 - **Formula**: Apply raw GDN gates, optional Q/K normalization, and the forward
   recurrence below.
-- **Algorithm flow**: Eligible [projected windows](gdn_recoverssm_window.md)
-  apply prior corrections to the initial state projections. The general kernel
-  advances a temporary state sequentially with value-dimension tiling. Both
-  leave the persistent checkpoint unchanged.
+- **Algorithm flow**: Each request and value head advances a temporary state
+  sequentially over the request's tokens, with value-dimension tiling. The
+  persistent checkpoint remains unchanged.
 - **Supported modes**: Eager execution with Ascend 950 and ordinary non-950
   launch paths. See [historical NPU results](#recorded-npu-results)
   for tested configurations.
@@ -46,7 +43,7 @@ tensor's dtype.
 
 ### Kernel launch
 
-The general kernel uses grid `(ceil(V / BV), HV, B)`, `BK=next_power_of_2(K)` and normally
+The grid is `(ceil(V / BV), HV, B)`. Verify uses `BK=next_power_of_2(K)` and normally
 `BV=min(next_power_of_2(V), 64)`. The Ascend 950 branch can select a 128-wide value
 tile when its occupancy checks retain at least 96 programs. Verify uses four
 warps and disables FP fusion. Shapes, inner strides, head geometry and activation

@@ -2,9 +2,6 @@ pr: 27137
 entries:
   - category: performance
     text: >-
-      On Ascend A2, A3 and A5, eligible GDN models such as Qwen3.5-397B
-      with RecoverSSM enabled avoid repeated full state updates during
-      speculative verification of 2 to 8 positions. Requests that only
-      save a final checkpoint can use larger tiles during aligned commits.
-      A3 also fuses six-position verification and batches checkpoint
-      writes across layers with Ascend C for compatible FP32 caches.
+      On Ascend A3, GDN models such as Qwen3.5-397B can use Ascend C
+      to fuse six-position RecoverSSM verification and batch aligned
+      checkpoint writes across layers with compatible FP32 caches.
