@@ -41,7 +41,7 @@ def load_cpu_adapter(enabled):
         "torch": torch,
         **runpy.run_path(str(ROOT / "vllm_ascend/ops/gbsa.py")),
         **runpy.run_path(str(ROOT / "vllm_ascend/ops/triton/qwen4_exp/qsa_layout.py")),
-        "batch_invariant_enabled": lambda: enabled,
+        "envs": SimpleNamespace(VLLM_BATCH_INVARIANT=enabled),
         "prepare_qsa_gbsa_inputs": load_cpu_preparation(),
         "pack_selected_kv": load_cpu_packing(),
     }

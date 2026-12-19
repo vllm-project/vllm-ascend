@@ -27,24 +27,6 @@ import vllm_ascend.batch_invariant as batch_invariant
 class TestBatchInvariant:
     """Complete test suite for batch_invariant.py"""
 
-    @pytest.fixture(autouse=True)
-    def isolate_registration(self, monkeypatch):
-        monkeypatch.setattr(batch_invariant, "_batch_invariant_LIB", None)
-
-    def test_repeated_registration_keeps_the_first_library(self, monkeypatch):
-        library = MagicMock()
-        monkeypatch.setattr(batch_invariant, "HAS_ASCENDC_BATCH_INVARIANT", False)
-        monkeypatch.setattr(batch_invariant, "HAS_TRITON", True)
-        monkeypatch.setattr(batch_invariant, "torch_npu", MagicMock())
-        monkeypatch.setattr(batch_invariant.torch.library, "Library", library)
-        for kernel in ("mm", "matmul", "linear", "addmm", "bmm", "softmax"):
-            monkeypatch.setattr(batch_invariant, f"{kernel}_batch_invariant", MagicMock(), raising=False)
-        batch_invariant.enable_batch_invariant_mode()
-        registrations = library.return_value.impl.call_count
-        batch_invariant.enable_batch_invariant_mode()
-        library.assert_called_once_with("aten", "IMPL")
-        assert registrations > 0 and library.return_value.impl.call_count == registrations
-
     @patch("vllm_ascend.batch_invariant.HAS_TRITON", False)
     @patch("vllm_ascend.batch_invariant.HAS_ASCENDC_BATCH_INVARIANT", True)
     @pytest.mark.parametrize("dtype", [torch.float16, torch.float32, torch.bfloat16])

@@ -12,8 +12,7 @@ from vllm import envs
 from vllm.model_executor.layers.linear import MergedColumnParallelLinear
 from vllm.models.qwen4_exp.amd.model_state import Qwen4ExpModelState
 
-from vllm_ascend.batch_invariant import select_batch_invariant
-from vllm_ascend.models.qwen4_exp.hc_fused import AscendTextGatedResidual, prepare_model_textgr_weights
+from vllm_ascend.models.qwen4_exp.hc_fused import AscendTextGatedResidual, GatedResidual, prepare_model_textgr_weights
 from vllm_ascend.models.qwen4_exp.model_state import AscendQwen4ExpModelState
 
 
@@ -55,7 +54,6 @@ def _make_textgr_down_projection(use_combine):
 
 @pytest.mark.parametrize("use_combine", [True, False])
 def test_textgr_refills_derived_gamma_in_place_and_reads_live_params(monkeypatch, use_combine):
-    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", False)
     seen: dict[str, Any] = {}
 
     def fake_op(hidden, w_down, w_up, *, w_gate, gamma, **_kwargs):
@@ -119,9 +117,16 @@ def test_textgr_refills_derived_gamma_in_place_and_reads_live_params(monkeypatch
         assert seen["w_gate"] is None and injection is None
 
 
-@pytest.mark.parametrize(("per_branch_norm", "batch_invariant"), [(False, False), (True, True)])
-def test_textgr_disabled_preserves_upstream_hc_and_nz_conversion(monkeypatch, per_branch_norm, batch_invariant):
-    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", batch_invariant)
+def test_textgr_binding_matches_worker_mode():
+    from vllm_ascend.models.qwen4_exp import model
+
+    expected = GatedResidual if envs.VLLM_BATCH_INVARIANT else AscendTextGatedResidual
+    assert model.upstream_hc.GatedResidual is expected
+    assert model.upstream_model.GatedResidual is expected
+
+
+@pytest.mark.parametrize(("per_branch_norm", "residual_cls"), [(False, AscendTextGatedResidual), (True, GatedResidual)])
+def test_textgr_disabled_preserves_upstream_hc_and_nz_conversion(per_branch_norm, residual_cls):
     down = _make_textgr_down_projection(use_combine=True)
     up = torch.nn.Linear(4, 16, bias=False, dtype=torch.bfloat16)
 
@@ -133,12 +138,9 @@ def test_textgr_disabled_preserves_upstream_hc_and_nz_conversion(monkeypatch, pe
         self.input_mix_weight_down_block_inject = down
         self.input_mix_weight_up = up
 
-    base = AscendTextGatedResidual.__bases__[0]
-    with patch.object(base, "__init__", fake_init):
-        selected = select_batch_invariant(AscendTextGatedResidual, base)
-        module = selected()
+    with patch.object(GatedResidual, "__init__", fake_init):
+        module = residual_cls()
 
-    assert type(module) is (base if batch_invariant else AscendTextGatedResidual)
     assert not getattr(module, "_textgr_enabled", False)
     assert not hasattr(down, "skip_weight_nz_conversion")
     assert not hasattr(up, "skip_weight_nz_conversion")
@@ -149,13 +151,13 @@ def test_textgr_disabled_preserves_upstream_hc_and_nz_conversion(monkeypatch, pe
     hidden = torch.zeros((3, 16), dtype=torch.bfloat16)
     output = torch.zeros((3, 8), dtype=torch.bfloat16)
     logits = torch.full((3, 2), -1.0, dtype=torch.bfloat16)
-    with patch.object(base, "mix", return_value=(hidden, output, logits)) as mix:
+    with patch.object(GatedResidual, "mix", return_value=(hidden, output, logits)) as mix:
         assert module.mix(hidden)[2] is logits
         mix.assert_called_once_with(hidden)
-    with patch.object(base, "combine_and_mix") as combine_and_mix:
+    with patch.object(GatedResidual, "combine_and_mix") as combine_and_mix:
         assert module.combine_and_mix(hidden, output, logits) is combine_and_mix.return_value
         combine_and_mix.assert_called_once_with(hidden, output, logits)
-    with patch.object(base, "combine") as combine:
+    with patch.object(GatedResidual, "combine") as combine:
         assert module.combine(hidden, output, logits) is combine.return_value
         combine.assert_called_once_with(hidden, output, logits)
 

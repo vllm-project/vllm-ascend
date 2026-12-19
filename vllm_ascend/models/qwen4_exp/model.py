@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING
 
 import torch
 from typing_extensions import Self
+from vllm import envs
 from vllm.config import VllmConfig
 from vllm.distributed import get_pcp_group, get_pp_group, get_tp_group
 from vllm.forward_context import get_forward_context
@@ -67,7 +68,8 @@ upstream_hc.hc_combine = hc_combine
 upstream_hc.hc_combine_norm = hc_combine_norm
 upstream_hc.hc_gate_mix = hc_gate_mix
 upstream_hc.hc_silu = hc_silu
-upstream_hc.GatedResidual = bi.select_batch_invariant(AscendTextGatedResidual, upstream_hc.GatedResidual)
+if not envs.VLLM_BATCH_INVARIANT:
+    upstream_hc.GatedResidual = AscendTextGatedResidual
 
 # PLE's depthwise F.conv1d otherwise lowers to ACLop Conv2D when torch-npu
 # internal formats are enabled. Scope the graph-safe option override to the

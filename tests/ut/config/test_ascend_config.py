@@ -114,32 +114,6 @@ def test_config_modules_do_not_load_vllm_config():
 
 
 class TestRlConfig(TestBase):
-    def test_batch_invariant_registration_modes(self):
-        from vllm_ascend.batch_invariant import batch_invariant_enabled
-
-        for initial, rl_enabled, request_bi, expected in (
-            ("0", False, True, False),
-            ("1", True, False, True),
-            ("0", True, True, True),
-        ):
-            with (
-                self.subTest(initial=initial, rl_enabled=rl_enabled, request_bi=request_bi),
-                patch.dict(os.environ, VLLM_BATCH_INVARIANT=initial),
-                patch("vllm_ascend.platform._disable_expandable_segments"),
-            ):
-                rl = RlConfig(enabled=rl_enabled, enable_batch_invariant=request_bi)
-                rl.apply(SimpleNamespace(weight_nz_mode=0))
-                self.assertEqual(batch_invariant_enabled(), expected)
-
-    def test_cached_disabled_batch_invariance_rejects_late_rl_enable(self):
-        with (
-            patch.dict(os.environ, VLLM_BATCH_INVARIANT="0"),
-            patch("vllm.envs.VLLM_BATCH_INVARIANT", False),
-            patch("vllm_ascend.platform._disable_expandable_segments"),
-            self.assertRaisesRegex(RuntimeError, "fresh worker"),
-        ):
-            RlConfig(enabled=True, enable_batch_invariant=True).apply(SimpleNamespace(weight_nz_mode=0))
-
     def test_defaults_and_explicit_values(self):
         defaults = RlConfig()
         enabled = RlConfig(

@@ -5,13 +5,13 @@ from enum import Enum
 from typing import Any
 
 import torch
+from vllm import envs
 from vllm.config import CUDAGraphMode, VllmConfig, set_current_vllm_config
 from vllm.distributed import get_dp_group, get_ep_group, get_tensor_model_parallel_world_size
 from vllm.forward_context import BatchDescriptor, get_forward_context, set_forward_context
 from vllm.logger import logger
 
 from vllm_ascend.ascend_config import get_ascend_config, is_deepgemm_mega_moe_requested, is_mega_moe_supported
-from vllm_ascend.batch_invariant import batch_invariant_enabled
 from vllm_ascend.device.hardware_profile import (
     HardwareCapability,
     MoECommPolicy,
@@ -457,17 +457,6 @@ _MOE_COMM_SELECTORS = {
 }
 
 
-def _fixed_moe_comm_method(vllm_config: VllmConfig) -> MoECommType | None:
-    """Resolve token-count independent routes before the hardware policy."""
-    if not vllm_config.parallel_config.enable_expert_parallel or get_ep_group().world_size == 1:
-        return MoECommType.ALLGATHER
-    # LoRA cannot patch fused dispatch/FFN/combine. BI must use the same
-    # collectives across all batch sizes, including the profiling run.
-    if getattr(vllm_config, "lora_config", None) is not None or batch_invariant_enabled():
-        return MoECommType.ALLTOALL
-    return None
-
-
 def select_moe_comm_method(
     num_tokens: int,
     vllm_config: VllmConfig,
@@ -495,18 +484,26 @@ def select_moe_comm_method(
 
     mc2_tokens_capacity = get_standard_mc2_capacity(vllm_config.parallel_config.tensor_parallel_size)
     moe_comm_policy = get_current_hardware_profile().moe_comm_policy
-    moe_comm_type = _fixed_moe_comm_method(vllm_config)
-    if moe_comm_type is None:
-        if moe_comm_policy is MoECommPolicy.ALLGATHER:
-            moe_comm_type = MoECommType.ALLGATHER
-        else:
-            moe_comm_type = _MOE_COMM_SELECTORS[moe_comm_policy](
-                num_tokens,
-                vllm_config,
-                mc2_tokens_capacity,
-                is_draft_model,
-                draft_moe_quant_type,
-            )
+    lora_config = getattr(vllm_config, "lora_config", None)
+    if not vllm_config.parallel_config.enable_expert_parallel or get_ep_group().world_size == 1:
+        moe_comm_type = MoECommType.ALLGATHER
+    elif lora_config is not None or envs.VLLM_BATCH_INVARIANT:
+        # BI keeps the same collective across token counts, including profiling.
+        # LoRA + EP requires AlltoAll because the MC2/FusedMC2 paths
+        # Ascend MoE LoRA cannot patch FusedMC2 path for dispatch_ffn_combine/mega_moe
+        # is a single fused C++ op. This covers both normal model
+        # forward and _dummy_run during profile_run.
+        moe_comm_type = MoECommType.ALLTOALL
+    elif moe_comm_policy is MoECommPolicy.ALLGATHER:
+        moe_comm_type = MoECommType.ALLGATHER
+    else:
+        moe_comm_type = _MOE_COMM_SELECTORS[moe_comm_policy](
+            num_tokens,
+            vllm_config,
+            mc2_tokens_capacity,
+            is_draft_model,
+            draft_moe_quant_type,
+        )
     logger.debug(
         "MoE comm method selected: policy=%s, method=%s, num_tokens=%d, mc2_capacity=%s, "
         "is_draft_model=%s, draft_moe_quant_type=%r",
