@@ -1010,19 +1010,25 @@ def test_metadata_builder_registers_representative_warmup(monkeypatch):
     assert registry._registrations[launcher] == [((config,), {})]
 
 
+# The fixture below swaps this builder for a stub; the remap test needs the real one.
+_REAL_STAGING_PLAN = sfa_hisparse.build_hisparse_prefill_staging_plan
+
+
 @pytest.fixture
-def prefill_mask_builder(monkeypatch):
+def prefill_mask_builder(monkeypatch, request):
     builder = AscendHiSparseMetadataBuilder.__new__(AscendHiSparseMetadataBuilder)
     builder.device = torch.device("cpu")
     builder._row_capacity = 16
     builder._request_row_buffers = {}
+    builder._fused_decode_rows = getattr(request, "param", True)
     monkeypatch.setattr(AscendSFAMetadataBuilder, "_build", lambda self, common, *args: common.metadata)
     monkeypatch.setattr(sfa_hisparse, "compute_token_to_req_indices", lambda query, buffer, actual, rows: buffer[:rows])
     monkeypatch.setattr(sfa_hisparse, "build_hisparse_prefill_staging_plan", lambda *args: NS())
 
-    def build(boundaries, rows, num_decodes=0, draft_index=None):
+    def build(boundaries, rows, num_decodes=0, draft_index=None, seq_lens=None, block_table=None, staging_plan=None):
         query = torch.tensor(boundaries, dtype=torch.int32)
         num_reqs = len(boundaries) - 1
+        lengths = torch.diff(query) if seq_lens is None else torch.tensor(seq_lens, dtype=torch.int32)
         metadata = NS(
             num_input_tokens=rows,
             num_actual_tokens=boundaries[-1],
@@ -1031,12 +1037,14 @@ def prefill_mask_builder(monkeypatch):
             num_decodes=num_decodes,
             num_decode_tokens=num_decodes,
             num_prefills=num_reqs - num_decodes,
-            seq_lens_cpu=torch.diff(query),
-            seq_lens=torch.diff(query),
-            block_table=torch.ones((num_reqs, 1), dtype=torch.int32),
+            seq_lens_cpu=lengths,
+            seq_lens=lengths,
+            block_table=torch.ones((num_reqs, 1), dtype=torch.int32) if block_table is None else block_table,
             block_size=128,
             prefill_valid_token_mask=None,
         )
+        if staging_plan is not None:
+            monkeypatch.setattr(sfa_hisparse, "build_hisparse_prefill_staging_plan", staging_plan)
         common = NS(num_reqs=num_reqs, query_start_loc_cpu=query, metadata=metadata)
         return builder._build(common, draft_index=draft_index)
 
@@ -1055,6 +1063,7 @@ def test_prefill_mask_is_reused_without_mutating_layer_topk(
 
     observed = []
     impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
+    impl._fused_plan = None
     impl.index_group_index = 0
     impl.index_group = NS(set_logical_topk_ready=lambda index: None, physical_kv_cache=lambda index: None)
     impl.enable_sparse_sfa_c8 = False
@@ -1105,6 +1114,40 @@ def test_prefill_mask_refreshes_for_new_batches_and_draft_owners(prefill_mask_bu
 def test_decode_metadata_does_not_allocate_prefill_mask(prefill_mask_builder):
     metadata = prefill_mask_builder([0, 1, 2], 8, num_decodes=2)
     assert metadata.prefill_valid_token_mask is None
+
+
+def test_negative_prefill_length_stages_only_the_valid_pages(prefill_mask_builder):
+    capacities = []
+
+    def staging_plan(table, lengths, block_size, capacity, *args):
+        capacities.append(capacity)
+        return _REAL_STAGING_PLAN(table, lengths, block_size, capacity, *args)
+
+    # The dirty row floor-divides to -2 blocks. Unclamped, the capacity came
+    # out as 0 and Core's cumulative block counts as [-2, 0], so neither
+    # allocated offset reached the valid request.
+    table = torch.tensor([[7, 8], [30, 31]], dtype=torch.int32)
+    metadata = prefill_mask_builder([0, 1, 3], 3, seq_lens=[-256, 130], block_table=table, staging_plan=staging_plan)
+    assert capacities == [2]
+    plan = metadata.prefill.host_staging_plan
+    # One staged slot per valid page: Core's null block, then the two pages of
+    # the 130-token request. Nothing of the dirty row is staged.
+    assert (plan.row_ids[0, ::128] // 128).tolist() == [0, 30, 31]
+    assert plan.block_table.tolist() == [[0, 0], [1, 2]]
+
+
+@pytest.mark.parametrize(
+    "prefill_mask_builder,fused",
+    [(True, True), (False, False)],
+    indirect=["prefill_mask_builder"],
+    ids=["fused", "unfused"],
+)
+def test_longest_decode_row_is_read_only_for_the_fused_planner(prefill_mask_builder, fused):
+    # From the scheduler's CPU query boundaries: [15, 1] must not pass as an
+    # average of 8 rows. Unfused, the builder leaves the field at its default.
+    expected = 15 if fused else 0
+    assert prefill_mask_builder([0, 15, 16], 16, num_decodes=2).max_decode_query_len == expected
+    assert prefill_mask_builder([0, 4], 4, num_decodes=0).max_decode_query_len == 0
 
 
 @pytest.mark.parametrize("dtype", [torch.int8, torch.float8_e4m3fn])

@@ -1,0 +1,9 @@
+pr: 25943
+entries:
+  - category: feature
+    text: >-
+      Added an optional fused decode path for HiSparse sparse attention on Ascend
+      with the C8 KV cache offloaded to Host memory. One decode step then selects
+      the TopK tokens, refills the hot cache from Host and computes the attention
+      with two operators that ship in the vllm-ascend wheel. The path is off by
+      default; set VLLM_ASCEND_HISPARSE_FUSED=1 to enable it.

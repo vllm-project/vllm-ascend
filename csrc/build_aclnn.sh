@@ -129,6 +129,8 @@ elif [[ "$SOC_VERSION" =~ ^ascend910b ]]; then
         "fused_sparse_attention_overlap"
         "fused_lightning_indexer_manage"
         "fused_quant_lightning_indexer_manage"
+        "hisparse_fused_quant_lightning_indexer_manage"
+        "hisparse_fused_scatter_copy_quant_sparse_flash_attention"
         "fused_scatter_copy_sparse_flash_attention"
     )
 
@@ -182,6 +184,8 @@ elif [[ "$SOC_VERSION" =~ ^ascend910_93 ]]; then
         "fused_sparse_attention_overlap"
         "fused_lightning_indexer_manage"
         "fused_quant_lightning_indexer_manage"
+        "hisparse_fused_quant_lightning_indexer_manage"
+        "hisparse_fused_scatter_copy_quant_sparse_flash_attention"
         "fused_scatter_copy_sparse_flash_attention"
     )
 
@@ -217,6 +221,8 @@ elif [[ "$SOC_VERSION" =~ ^ascend950 ]]; then
         "hc_pre"
         "swiglu_group_quant"
         "gmm_swiglu_oai_mx_quant"
+        "hisparse_fused_quant_lightning_indexer_manage"
+        "hisparse_fused_scatter_copy_quant_sparse_flash_attention"
         "grouped_matmul_situ_quant"
         "indexer_compress_epilog_v2"
         "attn_res_fwd"
