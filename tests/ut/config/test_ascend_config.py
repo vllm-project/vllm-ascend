@@ -638,6 +638,21 @@ class TestAscendConfig(TestBase):
         self.assertTrue(ascend_fusion_config.fusion_ops_gmmswigluquant)
         self.assertFalse(ascend_config.rl_config.enabled)
         self.assertEqual(ascend_config.fp8_mode, "mxfp8")
+        self.assertFalse(ascend_config.enable_bf16_pretrans_linear)
+
+    @_clean_up_ascend_config
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_init_ascend_config_enable_bf16_pretrans_linear(self, mock_fix_incompatible_config):
+        test_vllm_config = VllmConfig()
+        test_vllm_config.additional_config = {"enable_bf16_pretrans_linear": True}
+        ascend_config = init_ascend_config(test_vllm_config)
+        self.assertTrue(ascend_config.enable_bf16_pretrans_linear)
+
+        clear_ascend_config()
+        rl_cfg = VllmConfig()
+        rl_cfg.additional_config = {"enable_bf16_pretrans_linear": True, "rl_config": {"enabled": True}}
+        ascend_rl = init_ascend_config(rl_cfg)
+        self.assertFalse(ascend_rl.enable_bf16_pretrans_linear)
 
     @_clean_up_ascend_config
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
