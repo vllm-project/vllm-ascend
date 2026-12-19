@@ -36,3 +36,4 @@ class MoeRouterInput:
     mc2_mask: torch.Tensor | None
     apply_router_weight_on_input: bool
     pertoken_scale: torch.Tensor | None = None
+    use_expert_range_mask: bool = False
