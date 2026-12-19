@@ -11,6 +11,11 @@ from vllm.v1.worker.gpu.sample.gumbel import _log1p_neg_stable
 from vllm.v1.worker.gpu.spec_decode.dflash2 import speculator as dflash2_speculator
 
 import vllm_ascend.patch.worker.patch_dflash_speculator  # noqa: F401
+from vllm_ascend.ops.triton.spec_decode.dflash_candidate_sampler import (
+    _cache_draft_logits_kernel_ascend,
+    _selector_walk_kernel_ascend,
+    sample_dflash_candidates,
+)
 from vllm_ascend.worker.v2.sample.gumbel import _gumbel_sample
 from vllm_ascend.worker.v2.spec_decode.rejection_sampler_utils import rejection_sample
 
@@ -268,3 +273,358 @@ def test_probabilistic_candidate_walk_caches_realized_conditional_distribution(t
         observed = torch.bincount(returned, minlength=4).float() / returned.numel()
         tolerance = 5.0 * (0.25 / returned.numel()) ** 0.5
         torch.testing.assert_close(observed, target.cpu(), atol=tolerance, rtol=0.0)
+
+
+def _golden_greedy_walk_and_cache(
+    candidate_ids: torch.Tensor,
+    scores: torch.Tensor,
+    idx_mapping: torch.Tensor,
+    draft_tokens: torch.Tensor,
+    realized_scores: torch.Tensor,
+    draft_logits: torch.Tensor,
+    cached_candidate_ids: torch.Tensor,
+    row_mapping: torch.Tensor | None,
+    num_reqs: int,
+    num_steps: int,
+) -> None:
+    """Pure-PyTorch reference matching greedy sample_dflash_candidates walk + cache scatter."""
+    top_k = candidate_ids.shape[2]
+    realized_flat = realized_scores.view(-1, top_k)
+    for r in range(num_reqs):
+        req_state = int(idx_mapping[r * num_steps].item())
+        if req_state < 0:
+            continue
+        prev = 0
+        for step in range(num_steps):
+            flat = r * num_steps + step
+            step_scores = scores[r, step, prev].float()
+            nan_positions = torch.nonzero(torch.isnan(step_scores), as_tuple=False)
+            idx = int(nan_positions[0].item()) if nan_positions.numel() > 0 else int(torch.argmax(step_scores).item())
+            realized_flat[flat] = step_scores.to(realized_scores.dtype)
+            draft_tokens[r, step] = candidate_ids[r, step, idx].to(draft_tokens.dtype)
+            prev = idx
+
+    for flat in range(num_reqs * num_steps):
+        req_state = int(idx_mapping[flat].item())
+        if req_state < 0:
+            continue
+        row = req_state if row_mapping is None else int(row_mapping[req_state].item())
+        if row < 0:
+            continue
+        step = flat % num_steps
+        r = flat // num_steps
+        draft_logits[row, step, cached_candidate_ids[row, step].long()] = -float("inf")
+        toks = candidate_ids[r, step]
+        draft_logits[row, step, toks.long()] = realized_flat[flat].to(draft_logits.dtype)
+        cached_candidate_ids[row, step] = toks.to(cached_candidate_ids.dtype)
+
+
+@pytest.mark.parametrize("top_k", [3, 4, 6])
+@pytest.mark.parametrize("sharded", [False, True])
+def test_narrowed_dynamic_k_exact_match_and_bounds(top_k: int, sharded: bool):
+    """Bit-exact dynamic-K wide->narrow->wide walk/cache parity, OOB masks, and NaN tie-break."""
+    device = torch.device("npu")
+    max_reqs, num_reqs, max_steps, vocab = 6, 4, 7, 256
+    num_cache_rows = 3 if sharded else max_reqs
+    row_mapping_cpu = torch.tensor([1, -1, 0, -1, 2, -1], dtype=torch.int32) if sharded else None
+    row_mapping = row_mapping_cpu.to(device) if row_mapping_cpu is not None else None
+
+    sentinel_tok = -77
+    sentinel_score = -123.5
+    draft_tokens = torch.full((max_reqs, max_steps), sentinel_tok, dtype=torch.int64, device=device)
+    realized_scores = torch.full((max_reqs, max_steps, top_k), sentinel_score, dtype=torch.float32, device=device)
+    cached_ids = torch.zeros((max_reqs, max_steps, top_k), dtype=torch.int64, device=device)
+    draft_logits = torch.full((num_cache_rows, max_steps, vocab), -float("inf"), dtype=torch.float32, device=device)
+
+    ref_tokens = draft_tokens.cpu().clone()
+    ref_realized = realized_scores.cpu().clone()
+    ref_cached = cached_ids.cpu().clone()
+    ref_logits = draft_logits.cpu().clone()
+
+    temperature = torch.zeros(max_reqs, dtype=torch.float32, device=device)
+    seeds = torch.arange(max_reqs, dtype=torch.int64, device=device)
+    sample_pos = torch.arange(max_reqs * max_steps, dtype=torch.int64, device=device) + 10
+    # Include an active local row, a remote-shard row, a second local row, and a padded (-1) row.
+    req_states = [0, 1, 2, -1]
+
+    gen = torch.Generator().manual_seed(17 + top_k + int(sharded))
+    for pass_idx, active_k in enumerate((3, max_steps, 2, 1, max_steps)):
+        # Distinct token ranges per pass verify stale entries are cleared back to -inf.
+        base = (pass_idx * 37 + 1) % (vocab - num_reqs * active_k * top_k)
+        cands_cpu = (
+            torch.arange(base, base + num_reqs * active_k * top_k, dtype=torch.int64)
+            .remainder(vocab)
+            .view(num_reqs, active_k, top_k)
+        )
+        scores_cpu = torch.randn((num_reqs, active_k, top_k, top_k), generator=gen, dtype=torch.float32)
+        if active_k >= 2 and top_k >= 3:
+            # Verify greedy first-NaN tie-break matches torch.argmax even with +inf present.
+            scores_cpu[0, 0, 0, 0] = float("inf")
+            scores_cpu[0, 0, 0, 1] = float("nan")
+            scores_cpu[0, 0, 0, 2] = float("nan")
+        idx_map_cpu = torch.tensor(req_states, dtype=torch.int32).repeat_interleave(active_k)
+
+        sample_dflash_candidates(
+            candidate_ids=cands_cpu.to(device),
+            scores=scores_cpu.to(device),
+            sample_pos=sample_pos,
+            idx_mapping=idx_map_cpu.to(device),
+            temperature=temperature,
+            seeds=seeds,
+            draft_tokens=draft_tokens,
+            realized_scores=realized_scores,
+            num_reqs=num_reqs,
+            num_steps=active_k,
+            top_k=top_k,
+            cached_candidate_ids=cached_ids,
+            cache_steps=max_steps,
+            draft_logits=draft_logits,
+            draft_logits_row_mapping=row_mapping,
+            use_fp64=False,
+        )
+        _golden_greedy_walk_and_cache(
+            cands_cpu,
+            scores_cpu,
+            idx_map_cpu,
+            ref_tokens,
+            ref_realized,
+            ref_logits,
+            ref_cached,
+            row_mapping_cpu,
+            num_reqs,
+            active_k,
+        )
+
+        assert torch.equal(draft_tokens.cpu(), ref_tokens)
+        if pass_idx == 0:
+            # Initial narrow pass must leave trailing columns and untouched steps at sentinels.
+            assert torch.equal(
+                draft_tokens[:num_reqs, active_k:].cpu(),
+                torch.full((num_reqs, max_steps - active_k), sentinel_tok, dtype=torch.int64),
+            )
+            assert torch.isneginf(draft_logits[:, active_k:].cpu()).all()
+        assert torch.equal(draft_tokens[3].cpu(), torch.full((max_steps,), sentinel_tok, dtype=torch.int64))
+        assert torch.equal(
+            draft_tokens[num_reqs:].cpu(),
+            torch.full((max_reqs - num_reqs, max_steps), sentinel_tok, dtype=torch.int64),
+        )
+        torch.testing.assert_close(realized_scores.cpu(), ref_realized, rtol=0.0, atol=0.0, equal_nan=True)
+        torch.testing.assert_close(draft_logits.cpu(), ref_logits, rtol=0.0, atol=0.0, equal_nan=True)
+        assert torch.equal(cached_ids.cpu(), ref_cached)
+
+
+@pytest.mark.parametrize("active_k", [1, 3, 5])
+def test_narrowed_probabilistic_matches_full_width_prefix(active_k: int):
+    """Narrowed probabilistic sampling must match the full-width walk prefix bit-for-bit."""
+    device = torch.device("npu")
+    max_reqs, num_reqs, max_steps, top_k, vocab = 4, 3, 7, 4, 128
+    gen = torch.Generator().manual_seed(123 + active_k)
+    full_cands_cpu = torch.stack(
+        [torch.stack([torch.randperm(vocab, generator=gen)[:top_k] for _ in range(max_steps)]) for _ in range(num_reqs)]
+    ).to(torch.int64)
+    full_cands = full_cands_cpu.to(device)
+    full_scores = torch.randn((num_reqs, max_steps, top_k, top_k), generator=gen, dtype=torch.float32).to(device)
+    temperature = torch.tensor([0.7, 1.2, 0.0, 0.9], dtype=torch.float32, device=device)
+    seeds = torch.tensor([11, 22, 33, 44], dtype=torch.int64, device=device)
+
+    full_pos = torch.arange(10, 10 + max_steps, dtype=torch.int64, device=device).repeat(num_reqs)
+    full_idx = torch.arange(num_reqs, dtype=torch.int32, device=device).repeat_interleave(max_steps)
+    full_tokens = torch.full((num_reqs, max_steps), -1, dtype=torch.int64, device=device)
+    full_dl, full_logits = _make_draft_logits(max_reqs, max_steps, vocab, device)
+    sampler = dflash2_speculator.CandidateSampler(max_reqs, max_steps, top_k, device)
+    sampler.sample(
+        full_cands, full_scores, num_reqs, full_pos, full_idx, temperature, seeds, full_tokens, full_dl, use_fp64=False
+    )
+
+    narrow_pos = torch.arange(10, 10 + active_k, dtype=torch.int64, device=device).repeat(num_reqs)
+    narrow_idx = torch.arange(num_reqs, dtype=torch.int32, device=device).repeat_interleave(active_k)
+    narrow_tokens = torch.full((max_reqs, max_steps), -99, dtype=torch.int64, device=device)
+    narrow_realized = torch.empty((max_reqs, max_steps, top_k), dtype=torch.float32, device=device)
+    narrow_cached = torch.zeros((max_reqs, max_steps, top_k), dtype=torch.int64, device=device)
+    narrow_logits = torch.full((max_reqs, max_steps, vocab), -float("inf"), dtype=torch.float32, device=device)
+    sample_dflash_candidates(
+        candidate_ids=full_cands[:, :active_k],
+        scores=full_scores[:, :active_k],
+        sample_pos=narrow_pos,
+        idx_mapping=narrow_idx,
+        temperature=temperature,
+        seeds=seeds,
+        draft_tokens=narrow_tokens,
+        realized_scores=narrow_realized,
+        num_reqs=num_reqs,
+        num_steps=active_k,
+        top_k=top_k,
+        cached_candidate_ids=narrow_cached,
+        cache_steps=max_steps,
+        draft_logits=narrow_logits,
+        use_fp64=False,
+    )
+
+    assert torch.equal(narrow_tokens[:num_reqs, :active_k].cpu(), full_tokens[:, :active_k].cpu())
+    assert torch.equal(
+        narrow_tokens[:num_reqs, active_k:].cpu(),
+        torch.full((num_reqs, max_steps - active_k), -99, dtype=torch.int64),
+    )
+    assert torch.equal(narrow_logits[:num_reqs, :active_k].cpu(), full_logits[:num_reqs, :active_k].cpu())
+
+
+def test_dynamic_k_zero_serving_recompilation():
+    """Switching dynamic K and buffer alignments after startup warmup must trigger 0 recompilations."""
+    walk_params = {p.name: p for p in _selector_walk_kernel_ascend.params}
+    for name in ("num_steps", "top_k", "tokens_stride"):
+        assert not walk_params[name].is_constexpr
+        assert walk_params[name].do_not_specialize
+    for name in (
+        "scores_ptr",
+        "candidate_ptr",
+        "sample_pos_ptr",
+        "req_state_ptr",
+        "temperature_ptr",
+        "seeds_ptr",
+        "tokens_ptr",
+        "realized_scores_ptr",
+    ):
+        assert walk_params[name].do_not_specialize_on_alignment
+
+    cache_params = {p.name: p for p in _cache_draft_logits_kernel_ascend.params}
+    for name in ("draft_logits_stride_0", "draft_logits_stride_1", "num_steps", "cache_steps", "top_k"):
+        assert not cache_params[name].is_constexpr
+        assert cache_params[name].do_not_specialize
+    for name in (
+        "draft_logits_ptr",
+        "cached_candidate_ptr",
+        "candidate_ptr",
+        "scores_ptr",
+        "req_state_ptr",
+        "draft_logits_row_mapping_ptr",
+    ):
+        assert cache_params[name].do_not_specialize_on_alignment
+
+    device = torch.device("npu")
+    device_id = torch.npu.current_device()
+    max_reqs, num_reqs, max_steps, top_k, vocab = 8, 4, 7, 4, 128
+    temperature = torch.full((max_reqs,), 0.8, dtype=torch.float32, device=device)
+    seeds = torch.arange(max_reqs, dtype=torch.int64, device=device)
+    sample_pos = torch.arange(max_reqs * max_steps + 1, dtype=torch.int64, device=device) + 10
+    draft_tokens = torch.full((max_reqs + 1, max_steps), -1, dtype=torch.int64, device=device)
+    realized = torch.empty((max_reqs, max_steps, top_k), dtype=torch.float32, device=device)
+    cached_ids = torch.zeros((max_reqs, max_steps, top_k), dtype=torch.int64, device=device)
+    draft_logits = torch.full((max_reqs, max_steps, vocab), -float("inf"), dtype=torch.float32, device=device)
+
+    def _run_step(k_steps: int, offset: int = 0) -> None:
+        cands = torch.randint(0, vocab, (num_reqs, k_steps, top_k), dtype=torch.int64, device=device)
+        scores = torch.randn((num_reqs, k_steps, top_k, top_k), dtype=torch.float32, device=device)
+        idx_map = torch.arange(num_reqs, dtype=torch.int32, device=device).repeat_interleave(k_steps)
+        sample_dflash_candidates(
+            candidate_ids=cands,
+            scores=scores,
+            sample_pos=sample_pos[offset:],
+            idx_mapping=idx_map,
+            temperature=temperature,
+            seeds=seeds,
+            draft_tokens=draft_tokens[offset:],
+            realized_scores=realized,
+            num_reqs=num_reqs,
+            num_steps=k_steps,
+            top_k=top_k,
+            cached_candidate_ids=cached_ids,
+            cache_steps=max_steps,
+            draft_logits=draft_logits,
+            use_fp64=False,
+        )
+
+    # Startup compile at max_steps.
+    _run_step(max_steps, offset=0)
+    torch.npu.synchronize()
+    walk_cache_before = len(_selector_walk_kernel_ascend.device_caches[device_id][0])
+    cache_cache_before = len(_cache_draft_logits_kernel_ascend.device_caches[device_id][0])
+    assert walk_cache_before >= 1
+    assert cache_cache_before >= 1
+
+    # Serving phase: vary K across 1..max_steps, shift pointer alignment, and mix upstream
+    # default tokens_stride=0 (via CandidateSampler) with narrowed tokens_stride=max_steps.
+    upstream_sampler = dflash2_speculator.CandidateSampler(max_reqs, max_steps, top_k, device)
+    upstream_dl, _ = _make_draft_logits(max_reqs, max_steps, vocab, device)
+    upstream_tokens = torch.full((num_reqs, max_steps), -1, dtype=torch.int64, device=device)
+    upstream_sampler.sample(
+        torch.randint(0, vocab, (num_reqs, max_steps, top_k), dtype=torch.int64, device=device),
+        torch.randn((num_reqs, max_steps, top_k, top_k), dtype=torch.float32, device=device),
+        num_reqs,
+        sample_pos[: num_reqs * max_steps],
+        torch.arange(num_reqs, dtype=torch.int32, device=device).repeat_interleave(max_steps),
+        temperature,
+        seeds,
+        upstream_tokens,
+        upstream_dl,
+        use_fp64=False,
+    )
+    for k_steps, offset in ((1, 1), (2, 0), (3, 1), (5, 0), (max_steps, 1)):
+        _run_step(k_steps, offset=offset)
+    torch.npu.synchronize()
+    assert len(_selector_walk_kernel_ascend.device_caches[device_id][0]) == walk_cache_before
+    assert len(_cache_draft_logits_kernel_ascend.device_caches[device_id][0]) == cache_cache_before
+
+
+@pytest.mark.parametrize("float_dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("int_dtype", [torch.int32])
+def test_narrowed_mixed_dtypes_exact_match(float_dtype: torch.dtype, int_dtype: torch.dtype):
+    """Declared fp16/bf16 score/logits and int32 token/cache dtypes must match golden bit-for-bit."""
+    device = torch.device("npu")
+    max_reqs, num_reqs, max_steps, top_k, vocab = 4, 3, 5, 3, 128
+    draft_tokens = torch.full((max_reqs, max_steps), -1, dtype=int_dtype, device=device)
+    realized_scores = torch.full((max_reqs, max_steps, top_k), -9.0, dtype=float_dtype, device=device)
+    cached_ids = torch.zeros((max_reqs, max_steps, top_k), dtype=int_dtype, device=device)
+    draft_logits = torch.full((max_reqs, max_steps, vocab), -float("inf"), dtype=float_dtype, device=device)
+    ref_tokens = draft_tokens.cpu().clone()
+    ref_realized = realized_scores.cpu().clone()
+    ref_cached = cached_ids.cpu().clone()
+    ref_logits = draft_logits.cpu().clone()
+
+    temperature = torch.zeros(max_reqs, dtype=float_dtype, device=device)
+    seeds = torch.arange(max_reqs, dtype=torch.int64, device=device)
+    sample_pos = torch.arange(max_reqs * max_steps, dtype=int_dtype, device=device) + 10
+    gen = torch.Generator().manual_seed(71)
+
+    for pass_idx, active_k in enumerate((max_steps, 2)):
+        base = pass_idx * 41 + 1
+        cands_cpu = (
+            torch.arange(base, base + num_reqs * active_k * top_k, dtype=torch.int64)
+            .remainder(vocab)
+            .view(num_reqs, active_k, top_k)
+        )
+        scores_cpu = torch.randn((num_reqs, active_k, top_k, top_k), generator=gen, dtype=torch.float32).to(float_dtype)
+        idx_map_cpu = torch.tensor([0, 2, -1], dtype=int_dtype).repeat_interleave(active_k)
+
+        sample_dflash_candidates(
+            candidate_ids=cands_cpu.to(device),
+            scores=scores_cpu.to(device),
+            sample_pos=sample_pos,
+            idx_mapping=idx_map_cpu.to(device),
+            temperature=temperature,
+            seeds=seeds,
+            draft_tokens=draft_tokens,
+            realized_scores=realized_scores,
+            num_reqs=num_reqs,
+            num_steps=active_k,
+            top_k=top_k,
+            cached_candidate_ids=cached_ids,
+            cache_steps=max_steps,
+            draft_logits=draft_logits,
+            use_fp64=False,
+        )
+        _golden_greedy_walk_and_cache(
+            cands_cpu,
+            scores_cpu,
+            idx_map_cpu,
+            ref_tokens,
+            ref_realized,
+            ref_logits,
+            ref_cached,
+            None,
+            num_reqs,
+            active_k,
+        )
+        assert torch.equal(draft_tokens.cpu(), ref_tokens)
+        assert torch.equal(realized_scores.cpu(), ref_realized)
+        assert torch.equal(draft_logits.cpu(), ref_logits)
+        assert torch.equal(cached_ids.cpu(), ref_cached)
