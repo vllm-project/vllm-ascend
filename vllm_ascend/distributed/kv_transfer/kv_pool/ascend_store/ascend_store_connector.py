@@ -208,7 +208,6 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         else:
             self.use_layerwise = extra_config.get("use_layerwise", False)
         self.save_decode_cache = extra_config.get("save_decode_cache", False)
-        self.supports_attention_prefetch_gate = self.use_layerwise and not self.shared_pool_enabled
         self.backend_name = extra_config.get("backend", "mooncake").lower()
         if has_hisparse_cache_layout(kv_cache_config):
             incompatibilities = []
@@ -502,7 +501,7 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         )
         self.connector_worker.start_load_kv(metadata)
 
-    def wait_for_layer_load_ready(self, layer_name: str) -> None:
+    def wait_for_kvpp_layer_load_ready(self, layer_name: str) -> None:
         """Let KVPP observe a layer's loads without advancing attention hooks."""
         if not self.use_layerwise:
             return
@@ -510,12 +509,14 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         if self.shared_pool_enabled:
             self._get_shared_transfer().load_layer(layer_name, execution=False)
             return
-        cast(LayerwiseKVPoolWorker, self.connector_worker).wait_for_layer_load_ready(layer_name)
+        cast(LayerwiseKVPoolWorker, self.connector_worker).wait_for_kvpp_layer_load_ready(layer_name)
 
     def finish_forward(self) -> None:
         if self.use_layerwise and not self.shared_pool_enabled and self.has_connector_metadata():
             assert self.connector_worker is not None
-            cast(LayerwiseKVPoolWorker, self.connector_worker).load_dflash_draft_kv()
+            worker = cast(LayerwiseKVPoolWorker, self.connector_worker)
+            worker._check_npu_reuse_forward_complete()
+            worker.load_dflash_draft_kv()
 
     def wait_for_layer_load(self, layer_name: str) -> None:
         if not self.use_layerwise:
@@ -541,6 +542,11 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         # and for layers whose copy already ran.
         if self._mamba_state is not None:
             self._mamba_state.do_mamba_copy_for_layer(layer_name)
+
+    def submit_early_tail_save(self) -> None:
+        if self.use_layerwise and not self.shared_pool_enabled and self.has_connector_metadata():
+            assert self.connector_worker is not None
+            cast(LayerwiseKVPoolWorker, self.connector_worker).submit_early_tail_save()
 
     def prepare_mamba_state_copy(self, mamba_state_or_copy_bufs) -> bool:
         """Take over the mamba align pre-copy for this step.
@@ -598,6 +604,7 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         if self.use_layerwise:
             assert self.connector_worker is not None
             worker = cast(LayerwiseKVPoolWorker, self.connector_worker)
+            worker._check_npu_reuse_forward_complete()
             if self.has_connector_metadata():
                 worker.save_dflash_draft_kv(self._get_connector_metadata())
             return

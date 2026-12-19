@@ -318,6 +318,20 @@ class TestKVTransferThread(unittest.TestCase):
         self.assertEqual(transfer._batch_copy(*arrays, 1, uses_scheduler_lease=True), 0)
         batch_copy.assert_called_once_with(*arrays, 1, 1)
 
+        handle = 1 << 40
+        for lease, flag in ((False, 0), (True, 1)):
+            batch_copy.reset_mock()
+            self.assertEqual(transfer._batch_copy(*arrays, 1, uses_scheduler_lease=lease, stream=handle), 0)
+            batch_copy.assert_called_once_with(*arrays, 1, flag, stream=handle)
+            batch_copy.reset_mock()
+            ret = transfer._batch_copy(*arrays, 1, uses_scheduler_lease=lease, stream=handle, async_get_flag=2)
+            self.assertEqual(ret, 0)
+            batch_copy.assert_called_once_with(*arrays, 1, flag | 2, stream=handle)
+
+        batch_copy.reset_mock()
+        self.assertEqual(transfer._batch_copy(*arrays, 0, stream=handle), 0)
+        batch_copy.assert_called_once_with(*arrays, 0)
+
     def test_queue_lifecycle(self):
         t, _ = self._make_thread()
         req = MagicMock()
@@ -609,6 +623,34 @@ class TestGVALayerReceivingTaskOwnership(unittest.TestCase):
                 self.assertFalse(request.can_save)
                 self.assertEqual(thread.request_queue.unfinished_tasks, 0)
                 thread.raise_if_failed()
+
+    def test_mooncake_range_fences_retire_once_before_session_end(self):
+        thread, _, _, _ = self._make_thread()
+        thread._load_stream_handle = 123
+        async_fence = MagicMock(enqueued=True)
+        sync_fence = MagicMock(enqueued=False)
+        thread.m_store.batch_copy_get_on_stream.side_effect = [([25], async_fence), ([25], sync_fence)]
+        meta = LayerRangeReqMeta(
+            req_ids=["r1"],
+            layer_id=0,
+            block_ids=[1],
+            keys=["k0"],
+            all_buffers=[[100]],
+            all_sizes=[[25]],
+            all_offsets=[[1000]],
+        )
+        shared = SharedBlockData(
+            block_ids_arr=np.asarray([1]), block_gvas_arr=None, req_ids=["r1"], is_last_chunks=[False]
+        )
+        for _ in range(2):
+            self.assertTrue(thread._handle_range_request(meta, shared))
+        thread.m_store.batch_copy_get.assert_not_called()
+        thread.m_store.batch_copy_get_on_stream.assert_called_with(["k0"], [[100]], [[25]], [[1000]], 123)
+        async_fence.wait.assert_not_called()
+        thread.finish_async_gets()
+        thread.finish_async_gets()
+        async_fence.wait.assert_called_once_with()
+        sync_fence.wait.assert_not_called()
 
     def test_range_load_submits_complete_segments_and_tracks_failed_blocks(self):
         thread, _, _, _ = self._make_thread()

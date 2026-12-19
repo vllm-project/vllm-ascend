@@ -1,0 +1,18 @@
+pr: 25238
+entries:
+  - category: other
+    text: >-
+      Layerwise Memcache and Mooncake pooling supports multiple KV cache groups
+      and PIECEWISE graph execution without requiring --enforce-eager.
+      The host can continue dispatching work while the NPU waits for
+      prefetched KV data. A failed multi-group or reused-buffer restore
+      terminates the worker to prevent use of incomplete KV or state.
+  - category: config
+    text: >-
+      Layerwise GETs now use a dedicated NPU stream automatically in eager
+      mode without KVPP, shared KV or external slot management. Memcache
+      requires stream-aware Memcache and MemFabric builds, host_shm and
+      MF_PIN_HOST_SHM=1. Mooncake requires a stream-aware Store and buffer
+      reuse disabled. Other configurations keep synchronous GETs. To opt out,
+      set memcache_load_stream or mooncake_load_stream to false for your
+      backend in kv_connector_extra_config and omit memcache_async_get.

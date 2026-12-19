@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 import torch
 
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import AttentionLoadGate
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.load_completion import LayerLoadCompletion
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     ReqMeta,
 )
@@ -221,6 +221,6 @@ class LayerLoadTask:
     wait_for_save_layers: tuple[int, ...]
     transfer_tasks: list[LayerTransferTask]
     layer_id: int
-    load_gate: AttentionLoadGate | None = None
     compute_boundary: torch.npu.Event | None = None
     uses_scheduler_lease: bool = False
+    completion: LayerLoadCompletion | None = None

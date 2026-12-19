@@ -789,6 +789,20 @@ class MooncakeBackend(Backend):
     def batch_get_start(self, keys: list[str]) -> list[int]:
         return self._call_layerwise_batch("batch_get_session_start", keys, keys)
 
+    def supports_stream_reads(self) -> bool:
+        self.ensure_initialized()
+        return callable(getattr(self.store, "batch_get_into_multi_buffer_ranges_on_stream", None))
+
+    def batch_copy_get_on_stream(
+        self,
+        keys: list[str],
+        buffers: list[list[int]],
+        sizes: list[list[int]],
+        offsets: list[list[int]],
+        stream: int,
+    ) -> tuple[list[int], Any]:
+        return self.store.batch_get_into_multi_buffer_ranges_on_stream(keys, buffers, sizes, offsets, stream)
+
     def batch_copy_get(
         self,
         keys: list[str],
