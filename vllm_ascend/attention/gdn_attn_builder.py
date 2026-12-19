@@ -408,6 +408,11 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
     _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
     build_device_chunk_metadata = True
 
+    def _supports_block_table_update(self) -> bool:
+        # Derived builders can own additional per-group state (e.g. RecoverSSM).
+        # Require them to opt in explicitly.
+        return type(self) in (AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder)
+
     def _get_mamba_block_table(
         self, block_table: torch.Tensor, seq_lens: torch.Tensor, cache_mode: str
     ) -> torch.Tensor:
@@ -443,7 +448,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         ):
             raise ValueError("Internal GDN checkpoint specs require Ascend-owned checkpoint-capable layers")
         self.supports_update_block_table = (
-            type(self) in (AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder)
+            self._supports_block_table_update()
             # Checkpoint offsets are masked against each group's actual state pages.
             and not self._ascend_gdn_checkpoints
             and vllm_config.parallel_config.prefill_context_parallel_size == 1
@@ -1387,12 +1392,12 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
     def _finalize_metadata(self, metadata: GDNAttentionMetadata, fused: bool = False) -> GDNAttentionMetadata:
         return metadata
 
-    def _requires_post_update_finalize(self) -> bool:
+    def _requires_post_update_finalize(self, metadata: GDNAttentionMetadata) -> bool:
         """Whether update_block_table() must rebuild caller-visible descriptors."""
         return False
 
     def _finalize_updated_metadata(self, metadata: GDNAttentionMetadata) -> GDNAttentionMetadata:
-        if self._requires_post_update_finalize():
+        if self._requires_post_update_finalize(metadata):
             return self._finalize_metadata(metadata)
         return metadata
 
@@ -1462,7 +1467,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                     spec,
                     spec_causal_conv1d=replace(spec.spec_causal_conv1d, cache_indices=view),
                 )
-            if self._requires_post_update_finalize():
+            if self._requires_post_update_finalize(result):
                 # Indices must be refreshed only after the batched state writes
                 # below reach the captured destination buffer.
                 graph_state_updates.append(lambda result=result: self._finalize_updated_metadata(result))
@@ -1599,7 +1604,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                 ),
             )
         if graph_state_updates is not None:
-            if self._requires_post_update_finalize():
+            if self._requires_post_update_finalize(result):
                 graph_state_updates.append(lambda result=result: self._finalize_updated_metadata(result))
             return result
         return self._finalize_updated_metadata(result)
@@ -1891,8 +1896,20 @@ class AscendGDNHostMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         metadata.pcp_context = getattr(common_attn_metadata, "pcp_context", None)
         return metadata
 
-    def _requires_post_update_finalize(self) -> bool:
-        return self._conv_output_buffer is not None or self._spec_conv_indices is not None
+    def _requires_post_update_finalize(self, metadata: GDNAttentionMetadata) -> bool:
+        if self._conv_output_buffer is not None:
+            return True
+        if self._spec_conv_indices is None:
+            return False
+        if metadata.num_prefills or metadata.num_spec_decodes:
+            return True
+
+        # Ordinary decode can reuse a contiguous state vector for convolution.
+        decode = metadata.non_spec_decode_metadata
+        if decode is None:
+            return False
+        indices = decode.causal_conv1d.cache_indices
+        return indices.ndim != 1 or not indices.is_contiguous()
 
     def update_block_table(
         self,

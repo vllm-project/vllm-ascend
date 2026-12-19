@@ -37,6 +37,7 @@ from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.models.glm5next.kda import Glm5NextGDNHostMetadataBuilder
 from vllm_ascend.models.glm5next.recoverssm_metadata import Glm5NextRecoverSSMMetadataBuilder
 from vllm_ascend.models.kimi_k3.recoverssm_metadata import AscendKimiKDARecoverSSMMetadataBuilder
+from vllm_ascend.ops.kimi_kda import KimiKDAHostMetadataBuilder
 from vllm_ascend.ops.triton.fla import utils as fla_utils
 from vllm_ascend.ops.triton.fla.utils import (
     prepare_chunk_indices as runtime_prepare_chunk_indices,
@@ -189,7 +190,9 @@ def test_rebind_gdn_group_matches_full_build(
             assert lengths is getattr(source, name).actual_seq_lengths
 
 
-@pytest.mark.parametrize("builder_cls", [AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder])
+@pytest.mark.parametrize(
+    "builder_cls", [AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder, KimiKDAHostMetadataBuilder]
+)
 @pytest.mark.parametrize("mamba_cache_mode", ["none", "align"])
 @pytest.mark.parametrize("adaptive", [False, True])
 def test_batched_update_preserves_spec_descriptor_policy(builder_cls, mamba_cache_mode, adaptive):
@@ -534,13 +537,16 @@ def test_rebound_gdn_graph_keeps_addresses_and_clears_inactive_state():
     assert torch.all(captured.spec_decode_metadata.actual_seq_lengths == 0)
 
 
-@pytest.mark.parametrize("builder_cls", [AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder])
+@pytest.mark.parametrize(
+    "builder_cls", [AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder, KimiKDAHostMetadataBuilder]
+)
 @pytest.mark.parametrize("pcp_size", [1, 2])
 def test_gdn_block_table_reuse_requires_non_pcp_builder(builder_cls, pcp_size):
     config = _make_vllm_config(num_speculative_tokens=3)
     config.parallel_config.prefill_context_parallel_size = pcp_size
     spec = LegacyMambaSpec(block_size=16, shapes=((1,), (1,)), dtypes=(torch.float32,), num_speculative_blocks=3)
-    builder = builder_cls(spec, ["layer0"], config, torch.device("cpu"))
+    with patch("vllm_ascend.ops.recurrent_pcp.get_pcp_group", return_value=SimpleNamespace(rank_in_group=0)):
+        builder = builder_cls(spec, ["layer0"], config, torch.device("cpu"))
     assert builder.supports_update_block_table is (pcp_size == 1)
 
 
@@ -850,7 +856,9 @@ def _make_builder(
     return builder_cls(spec, ["layer0"], vllm_config, device)
 
 
-@pytest.mark.parametrize("builder_cls", [AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder])
+@pytest.mark.parametrize(
+    "builder_cls", [AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder, KimiKDAHostMetadataBuilder]
+)
 @pytest.mark.parametrize("mamba_cache_mode", ["none", "align"])
 @pytest.mark.parametrize("adaptive", [False, True])
 def test_decode_layout_reuse_refreshes_offsets_lengths_and_physical_states(builder_cls, mamba_cache_mode, adaptive):
@@ -1356,7 +1364,8 @@ def test_host_builder_materializes_device_chunks_for_checkpoint_enabled_prefill(
     builder.checkpoint_builder.build.assert_called_once_with(common, [0])
 
 
-def test_checkpoint_offsets_follow_each_groups_reserved_page(monkeypatch):
+@pytest.mark.parametrize("builder_cls", [AscendGDNHostMetadataBuilder, KimiKDAHostMetadataBuilder])
+def test_checkpoint_offsets_follow_each_groups_reserved_page(monkeypatch, builder_cls):
     _patch_missing_runtime_cdiv(monkeypatch)
     config = _make_vllm_config(mamba_cache_mode="align")
     config.cache_config.hash_block_size = 16
@@ -1377,7 +1386,7 @@ def test_checkpoint_offsets_follow_each_groups_reserved_page(monkeypatch):
     spec = MambaSpec(block_size=128, shapes=((1,), (1,)), dtypes=(torch.float32,))
     offsets = []
     for name, page in (("g0", NULL_BLOCK_ID), ("g1", 42)):
-        builder = AscendGDNHostMetadataBuilder(spec, [name], config, torch.device("cpu"))
+        builder = builder_cls(spec, [name], config, torch.device("cpu"))
         assert not builder.supports_update_block_table
         common = create_common_attn_metadata(BatchSpec([160], [160]), 128, torch.device("cpu"))
         common.block_table_tensor = torch.tensor([[page, 77]], dtype=torch.int32)

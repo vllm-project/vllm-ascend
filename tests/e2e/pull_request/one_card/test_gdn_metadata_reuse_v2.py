@@ -8,12 +8,14 @@ import pytest
 import torch
 import torch_npu  # noqa: F401
 from vllm.config.compilation import CUDAGraphMode
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.kv_cache_interface import MambaSpec
 from vllm.v1.worker.mamba_utils import MambaSpecDecodeGPUContext
 from vllm.v1.worker.utils import AttentionGroup
 
-from tests.ut.ops.test_gdn_attn_builder import _make_vllm_config
+from tests.ut.ops.test_gdn_attn_builder import BatchSpec, _make_vllm_config, create_common_attn_metadata
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionBackend, AscendGDNHostMetadataBackend
+from vllm_ascend.ops.kimi_kda import KimiKDAHostMetadataBuilder
 from vllm_ascend.ops.triton.mamba.cached_decode import materialize_cached_gdn_decode
 from vllm_ascend.ops.triton.mamba.graph_state import GDNGraphStateUpdater
 from vllm_ascend.utils import adapt_patch
@@ -251,6 +253,69 @@ def test_gdn_shared_metadata_aclgraph_reads_updated_group_states(backend, mode):
         assert query.cpu().tolist() == [min(i, count) * width for i in range(graph_reqs + 1)]
         assert masks.cpu().tolist() == [True] * count + [False] * (graph_reqs - count)
         assert lengths.cpu().tolist() == [0] + [width] * count + [0] * (graph_reqs - count)
+
+
+@pytest.mark.parametrize("cache_mode", ["none", "align"])
+def test_kimi_kda_graph_reads_current_state_after_table_replacement(cache_mode):
+    """Replay the captured convolution and recurrence inputs without rebinding the graph."""
+    torch.npu.set_device(0)
+    rows, num_groups = 8, 69
+    device = torch.device("npu")
+    spec = MambaSpec(block_size=128, shapes=((1,), (1,)), dtypes=(torch.float32, torch.float32))
+    config = _make_vllm_config(
+        max_num_seqs=rows,
+        max_num_batched_tokens=rows,
+        cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+        mamba_cache_mode=cache_mode,
+    )
+    names = [f"kda.{i}" for i in range(num_groups)]
+    config.compilation_config.static_forward_context = {
+        name: SimpleNamespace(use_contiguous_conv_indices=True) for name in names
+    }
+    builders = [KimiKDAHostMetadataBuilder(spec, [name], config, device) for name in names]
+    seq_lens = [127, 128, 129, 255, 256, 257, 383, 384]
+    common = create_common_attn_metadata(BatchSpec(seq_lens, [1] * rows), spec.block_size, device)
+    pages = 3 if cache_mode == "align" else 1
+    columns = (torch.tensor(seq_lens) - 1) // spec.block_size if cache_mode == "align" else 0
+
+    def prepare(tables, count, capture=False):
+        inputs = common.replace(block_table_tensor=tables[0], num_actual_tokens=count)
+        owner = builders[0]
+        leader = owner.build_for_cudagraph_capture(inputs) if capture else owner.build(0, inputs, num_actual_reqs=count)
+        writes = []
+        followers = [
+            builder.update_block_table(leader, table, graph_state_updates=writes)
+            for builder, table in zip(builders[1:], tables[1:])
+        ]
+        owner.graph_state_updater.apply(writes)
+        return [leader, *followers]
+
+    stream, graph = torch.npu.Stream(), torch.npu.NPUGraph()
+    snapshots = []
+    with torch.npu.stream(stream):
+        stream.wait_stream(torch.npu.default_stream())
+        captured = prepare(torch.zeros(num_groups, rows, pages, dtype=torch.int32, device=device), rows, capture=True)
+        states = [m.non_spec_state_indices_tensor for m in captured]
+        conv = [m.non_spec_decode_metadata.causal_conv1d.cache_indices for m in captured]
+        query_start_loc = captured[0].non_spec_query_start_loc
+        torch.stack(states + conv)
+        torch.npu.synchronize()
+        with torch.npu.graph(graph, stream=stream):
+            state_out = torch.stack(states + conv)
+            query_out = query_start_loc.clone()
+        for step, count in enumerate([8, 3, 0, 8]):
+            # New source pointers and non-null padding on every step.
+            tables = torch.arange(num_groups * rows * pages, dtype=torch.int32).view(num_groups, rows, pages)
+            tables += 1 + step * 1000
+            prepare(tables.to(device), count)
+            graph.replay()
+            expected = tables[:, torch.arange(rows), columns]
+            snapshots.append((count, expected, state_out.clone(), query_out.clone()))
+    torch.npu.synchronize()
+    for count, source, state_values, query_values in snapshots:
+        source[:, count:] = NULL_BLOCK_ID
+        torch.testing.assert_close(state_values.cpu(), source.repeat(2, 1), rtol=0, atol=0)
+        assert query_values.cpu().tolist() == [min(i, count) for i in range(rows + 1)]
 
 
 def test_cached_decode_replays_strided_inputs_and_preserves_tail():

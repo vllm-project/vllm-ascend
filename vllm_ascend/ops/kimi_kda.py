@@ -246,7 +246,8 @@ def _prepare_beta(
 
 
 class KimiKDAHostMetadataBuilder(PCPRecurrentMetadataBuilderMixin, AscendGDNHostMetadataBuilder):
-    pass
+    def _supports_block_table_update(self) -> bool:
+        return type(self) is KimiKDAHostMetadataBuilder
 
 
 class KimiKDAHostMetadataBackend(AscendGDNHostMetadataBackend):
