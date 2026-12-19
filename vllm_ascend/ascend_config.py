@@ -44,6 +44,33 @@ _KVPP_SUPPORTED_CONNECTORS = ("MooncakeConnectorV2", "MooncakePushConnector", "A
 _MEGA_MOE_SUPPORTED = None
 
 
+def _glm53_domain_ep_prequantized_allowed(vllm_config: VllmConfig) -> bool:
+    """Check launch eligibility; workers verify actual chip placement together."""
+    parallel = vllm_config.parallel_config
+    transfer = vllm_config.kv_transfer_config
+    assigned = parallel.assigned_physical_gpu_ids
+    tp_size = parallel.tensor_parallel_size
+    ep_size = tp_size * parallel.data_parallel_size
+    domain_size = 4
+    return (
+        transfer is not None
+        and transfer.is_kv_consumer
+        and not transfer.is_kv_producer
+        and ep_size >= 2 * domain_size
+        and ep_size % domain_size == 0
+        and parallel.data_parallel_size_local == parallel.data_parallel_size
+        and parallel.prefill_context_parallel_size == parallel.decode_context_parallel_size == 1
+        and parallel.pipeline_parallel_size == parallel.nnodes_within_dp == 1
+        # The parent may hold all device IDs; each EngineCore gets a TP shard.
+        # TP1 and TP2 expose only a fragment of a domain, and visibility may
+        # renumber the IDs. Verify physical order after the worker binds.
+        and (assigned is None or (len(assigned) in (tp_size, ep_size) and len(set(assigned)) == len(assigned)))
+        and parallel.data_parallel_backend != "ray"
+        and parallel.distributed_executor_backend not in ("ray", "external_launcher")
+        and not parallel.enable_elastic_ep
+    )
+
+
 def is_mega_moe_supported() -> bool:
     """Whether the megamoe op is available at runtime.
 
@@ -541,6 +568,7 @@ class AscendConfig:
             "multistream_dsv4_dsa_overlap": true,
             "multistream_engram_overlap": true,
             "enable_prefill_mc2": false,
+            "moe_comm_method": "auto",
             "multistream_overlap_shared_expert": false,
             "enable_kv_nz": false,
             "kv_trace": {"enabled": false, "action": "log"},
@@ -676,6 +704,10 @@ class AscendConfig:
         )
     )
     enable_prefill_mc2: bool = False
+    # Explicit non-MC2 EP communication for topologies without UB Memory links.
+    # "auto" preserves hardware/token-based selection. Overrides also cover
+    # profile/warmup and decode, where small batches otherwise select MC2.
+    moe_comm_method: Literal["auto", "allgather", "alltoall"] = "auto"
     multistream_overlap_shared_expert: bool = False
     enable_kv_nz: bool = False
     kv_trace: KVTraceConfig = dataclasses.field(default_factory=KVTraceConfig)
@@ -717,6 +749,13 @@ class AscendConfig:
     # the operator instead of the separate shared-expert forward. enable_fused_mc2=2
     # keeps the shared expert separate. Internal flag, not user-settable.
     megamoe_shared_expert_fusion: bool = False
+    # Opt in to four 950PR UB domains linked by same-lane PCIe exchange for
+    # GLM-5.3 grouped domain EP (any EP size that is a multiple of 4; see
+    # ep16_domain_transport.py).
+    enable_glm53_ep16_transport: bool = False
+    # Quantize FP4 activations before the EP8 domain exchange on DP2×TP4
+    # Decode. Domain combine and the return lane stay in BF16.
+    enable_glm53_ep8_prequantized_dispatch: bool = False
     enable_mlapo: bool = True
     # When True, keep MLAPO prefill weights on NPU instead of freeing them
     # on kv_consumer D nodes. Trades NPU memory for stability — D nodes have
@@ -783,6 +822,14 @@ class AscendConfig:
         if self.enable_fused_mc2 in (0, 1):
             # When enable_fused_mc2=1, roll back to dispatch_ffn_combine.
             self._megamoe_supported = False
+        elif self.enable_glm53_ep16_transport:
+            # GLM-5.3 domain transport replaces MegaMoe with flat MC2 plus
+            # the UB-domain token dispatcher; the full eligibility
+            # (GlmMoeDsa on 950PR, any TP*DP multiple of 4 such as
+            # TP4xDP2=EP8 / TP4xDP4=EP16 / TP4xDP8=EP32, linear EP) is
+            # validated in derive_and_validate.
+            self._megamoe_supported = False
+            self.enable_fused_mc2 = 0
         elif self.enable_fused_mc2 in (2, 3):
             # =2: MegaMoe with the shared expert kept separate; =3: MegaMoe
             # with the shared expert fused into the operator.
@@ -836,6 +883,41 @@ class AscendConfig:
                 "switch for measuring the EPLB performance ceiling and must not be "
                 "used in production."
             )
+        if self.enable_glm53_ep8_prequantized_dispatch and (
+            not self.enable_glm53_ep16_transport or not _glm53_domain_ep_prequantized_allowed(vc)
+        ):
+            raise ValueError(
+                "GLM-5.3 prequantized dispatch requires a grouped domain EP built from "
+                "contiguous four-rank UB domains on a single-node Decode node."
+            )
+        if self.enable_glm53_ep16_transport and vc.model_config is not None:
+            parallel = vc.parallel_config
+            architecture = getattr(vc.model_config, "architecture", "")
+            ep_size = (
+                parallel.data_parallel_size * parallel.prefill_context_parallel_size * parallel.tensor_parallel_size
+            )
+            if (
+                not is_950()
+                or architecture != "GlmMoeDsaForCausalLM"
+                # The EP group spans DP*PCP*TP ranks laid out as DP chunks of
+                # PCP*TP ranks. A PCP*TP chunk of whole UB domains is the
+                # classic shape (TP4xDP2 / TP4xDP4); chunk-1 layouts such as
+                # TP1xDP8 are also accepted as long as the whole EP group is a
+                # multiple of four, so UB domains cut across DP chunks on
+                # contiguous physical ranks.
+                or ep_size % 4
+                or not parallel.enable_expert_parallel
+                or parallel.expert_placement_strategy != "linear"
+                or self.enable_fused_mc2
+                or self.get_mc2_comm_alg() == "hierarchy"
+                or self.moe_comm_method != "auto"
+                or vc.lora_config is not None
+            ):
+                raise ValueError(
+                    "GLM-5.3 grouped domain EP requires GlmMoeDsaForCausalLM on 950PR, "
+                    "an EP group size that is a multiple of 4, linear EP, "
+                    "moe_comm_method='auto', flat MC2 and no LoRA."
+                )
         self._check_mooncake_c8_kv_cache_quant(vc)
 
         # enable_shared_expert_dp = val and ep and tp>1
@@ -1038,6 +1120,10 @@ class AscendConfig:
 
         self._validate_mc2_comm_alg(vc)
         self._validate_megamoe_shared_expert_fusion(vc)
+        if self.moe_comm_method != "auto" and self.enable_fused_mc2:
+            raise ValueError("Explicit moe_comm_method requires enable_fused_mc2=0.")
+        if self.moe_comm_method == "allgather" and vc.lora_config is not None:
+            raise ValueError("MoE LoRA requires moe_comm_method='auto' or 'alltoall'.")
 
         # mega_moe_max_tokens range (0 = let the MegaMoe operator auto-compute)
         if self.mega_moe_max_tokens < 0:

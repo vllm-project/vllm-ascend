@@ -1,0 +1,11 @@
+{
+  "data-parallel-size": 2,
+  "tensor-parallel-size": 4,
+  "additional-config": {
+    "moe_comm_method": "auto",
+    "enable_glm53_ep16_transport": true,
+    "enable_glm53_ep8_prequantized_dispatch": true,
+    "enable_fused_mc2": 0,
+    "mc2_comm_alg": ""
+  }
+}
