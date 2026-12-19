@@ -116,3 +116,20 @@ def test_unconfirmed_transfer_stops_without_releasing_buffers(sdk, monkeypatch, 
     with pytest.raises(SystemExit):
         getattr(backend, operation)(["a"], [[PAGE + 8]], [[32]], memory_location=MemoryLocation.HOST)
     sdk.unregister_buffer.assert_not_called()
+
+
+@pytest.mark.parametrize("failure,close_result", [(-1, 0), (RuntimeError("unregister failed"), -2), (-1, OSError())])
+def test_recovery_releases_remaining_buffers_after_unregister_failure(sdk, failure, close_result):
+    backend = MooncakeMemFabricBackend(MagicMock())
+    regions = buffers()
+    backend.register_buffer(regions)
+    sdk.unregister_buffer.side_effect = [failure, 0]
+    sdk.close.side_effect = [close_result]
+
+    with pytest.raises(RuntimeError, match="[Uu]nregister") as error:
+        backend.release_for_recovery()
+    if close_result:
+        assert isinstance(error.value.__cause__, (RuntimeError, OSError))
+    backend.close()
+    assert sdk.unregister_buffer.call_args_list == [call(region.address) for region in reversed(regions)]
+    sdk.close.assert_called_once()
