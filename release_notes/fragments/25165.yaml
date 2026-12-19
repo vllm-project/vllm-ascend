@@ -1,0 +1,4 @@
+pr: 25165
+entries:
+  - category: performance
+    text: Reduced DCP decode latency on Ascend A2 and A3 by accelerating combining partial attention outputs after exchange.
