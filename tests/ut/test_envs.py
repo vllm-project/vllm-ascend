@@ -50,6 +50,8 @@ class TestEnvVariables(TestBase):
                         test_vals = ["1", "0"]
                     elif "int(" in handler_source or "_positive_int_env(" in handler_source:
                         test_vals = ["123", "456"]
+                    elif "_float_env(" in handler_source:
+                        test_vals = ["0.5", "0.25"]
                     else:
                         test_vals = [f"test_{var_name}", f"custom_{var_name}"]
 

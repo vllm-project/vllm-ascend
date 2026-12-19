@@ -28,3 +28,7 @@ entries:
     text: HiSparse Decode now admits an imported request only when the free pages of the pool also cover the transition watermark and the pages that the running requests still have on the device. Before, a fourth 1M-token request was admitted although it could not be restored, and the whole batch ran on the slower row-fetch decode graph. Set VLLM_ASCEND_HISPARSE_ADMISSION_HOLD=0 to keep the previous admission rule.
     model: glm-5.3-flash
     hardware: [A3]
+  - category: performance
+    text: HiSparse Decode now keeps 3 % of the KV cache block pool free for restoring imported pages instead of 10 %, and a request that can read from the Host keeps its pages on the device while the pool holds another 3 % of its blocks free. Before, the third 1M-token request stayed 16 % on the Host and the whole batch ran on the slower row-fetch decode graph. VLLM_ASCEND_HISPARSE_TRANSITION_WATERMARK and VLLM_ASCEND_HISPARSE_PIN_WATERMARK set the two shares; set them to 0.1 and 0 to restore the previous behaviour.
+    model: glm-5.3-flash
+    hardware: [A3]

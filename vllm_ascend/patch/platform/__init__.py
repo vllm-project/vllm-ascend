@@ -39,9 +39,11 @@ if (
     import vllm_ascend.patch.platform.patch_flash_hisparse  # noqa
     import vllm_ascend.patch.platform.patch_mamba_block_aligned_split  # noqa
 
-# HiSparse Decode: admit an import only when the pool can keep it resident.
+# HiSparse Decode: admit an import only when the pool can keep it resident,
+# and size the watermarks of the residency coordinator for long contexts.
 if supports_hybrid_hisparse_core():
     import vllm_ascend.patch.platform.patch_hisparse_admission_hold  # noqa
+    import vllm_ascend.patch.platform.patch_hisparse_watermarks  # noqa
 
 if profile.supports(HardwareCapability.STANDARD_MAMBA_PATCH):
     import vllm_ascend.patch.platform.patch_mamba_config  # noqa
@@ -153,6 +155,39 @@ import vllm_ascend.patch.platform.patch_example_connector  # noqa
 #    Future Plan:
 #       Propose a residency-aware admission in vLLM core and remove the patch
 #       when both supported vLLM versions carry it.
+
+# ** File: platform/patch_hisparse_watermarks.py **
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   1. `vllm.v1.hisparse.coordinator.HiSparseCoordinator.__init__`
+#      (`transition_watermark`)
+#   2. `vllm.v1.hisparse.coordinator.HiSparseCoordinator.update_residency`
+#   3. `vllm.v1.hisparse.coordinator.HiSparseCoordinator._unpin_clean_pages`
+#    Why:
+#       Core fixes the share of the pool that stays free for imports at one
+#       tenth and releases every clean page of a request that can read from
+#       Host rows. With three 1M-token requests in a 25,861-block pool the
+#       tenth leaves the third request partly on Host, and the whole batch runs
+#       on the slower row-fetch decode graph. The watermarks are attributes of
+#       the coordinator with no configuration hook, and `update_residency` has
+#       no parameter for keeping pages pinned while the pool has room.
+#    How:
+#       The constructor wrapper keeps Core's constructor and then sets the
+#       transition watermark to `VLLM_ASCEND_HISPARSE_TRANSITION_WATERMARK`
+#       (default 0.03) of the pool, still never below the hot-region cost of one
+#       request. `update_residency` and `_unpin_clean_pages` are installed as
+#       Core's versions with the pin watermark: while the pool holds
+#       `VLLM_ASCEND_HISPARSE_PIN_WATERMARK` (default 0.03) of its blocks free,
+#       a Host-readable request keeps its pages pinned; below that line it
+#       releases pages tail first until the pool reaches it. "0" restores
+#       Core's release of every clean page. Anchor lines of the three Core
+#       methods are checked, and a method whose Core version changed is left
+#       untouched with a warning.
+#    Related PR (if no, explain why):
+#       No upstream PR. The validated shares depend on the long-context
+#       workload and on the decode graphs of the Ascend HiSparse backend.
+#    Future Plan:
+#       Propose configurable watermarks and a pin watermark in vLLM core and
+#       remove the patch when both supported vLLM versions carry them.
 
 import vllm_ascend.patch.platform.patch_kv_cache_coordinator  # noqa: F401,E402
 

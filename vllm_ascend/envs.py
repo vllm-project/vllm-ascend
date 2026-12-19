@@ -18,6 +18,7 @@
 # limitations under the License.
 #
 
+import math
 import os
 from collections.abc import Callable
 from typing import Any
@@ -40,6 +41,24 @@ def _bool_env(name: str, default: bool) -> bool:
     if value == "0":
         return False
     raise ValueError(f"Invalid value for environment variable {name}: {raw!r}. Expected '0' or '1'.")
+
+
+def _float_env(name: str, default: float) -> float:
+    """Parse a float environment variable that holds a share from 0 to 1.
+
+    Unset or empty values fall back to ``default``. A value that is not a
+    finite non-negative number raises ValueError naming the variable.
+    """
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        raise ValueError(f"Invalid value for environment variable {name}: {raw!r}. Expected a number.") from None
+    if not math.isfinite(value) or value < 0:
+        raise ValueError(f"Invalid value for environment variable {name}: {raw!r}. Expected a non-negative number.")
+    return value
 
 
 # The begin-* and end* here are used by the documentation generator
@@ -102,6 +121,19 @@ env_variables: dict[str, Callable[[], Any]] = {
     # have resident. "1" applies the hold (default), "0" uses Core's admission,
     # which counts the resident pages of live requests as free. Not sensitive.
     "VLLM_ASCEND_HISPARSE_ADMISSION_HOLD": lambda: _bool_env("VLLM_ASCEND_HISPARSE_ADMISSION_HOLD", True),
+    # HiSparse Decode: share of the KV cache block pool, as a fraction from 0
+    # to 1, that stays free for restoring imported pages (transition
+    # watermark). The default is 0.03; Core fixes the share at one tenth. The
+    # watermark never drops below the hot-region cost of one request, and
+    # "0.1" reproduces Core's rule. Not sensitive.
+    "VLLM_ASCEND_HISPARSE_TRANSITION_WATERMARK": lambda: _float_env("VLLM_ASCEND_HISPARSE_TRANSITION_WATERMARK", 0.03),
+    # HiSparse Decode: share of the KV cache block pool, as a fraction from 0
+    # to 1, below which a request that can read from the Host releases its
+    # resident pages (pin watermark). While the pool holds this many free
+    # blocks, the pages stay pinned and the request reads from the device.
+    # The default is 0.03; "0" releases every clean page on each step, as Core
+    # does. Not sensitive.
+    "VLLM_ASCEND_HISPARSE_PIN_WATERMARK": lambda: _float_env("VLLM_ASCEND_HISPARSE_PIN_WATERMARK", 0.03),
 }
 
 # end-env-vars-definition
