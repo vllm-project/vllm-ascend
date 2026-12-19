@@ -562,6 +562,22 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         self._conv_state_dim_first = is_conv_state_dim_first()
         # Only piecewise capture needs a stable output address across the eager break.
         self._needs_output_buffer = compilation_config.cudagraph_mode.has_piecewise_cudagraphs()
+        self._kda_ag_verify_oproj = None
+        self._use_kda_ag_verify_oproj = bool(
+            get_ascend_config().enable_kda_ag_verify_oproj
+            and self.use_recoverssm
+            and self.projection_tp is not None
+            and self.projection_tp.size == 8
+            and self.pcp_size == 1
+            and self.num_heads == 96
+            and self.local_num_heads == 96
+            and self.head_dim == 128
+            and self.hidden_size == 7168
+            and self.conv_size == 4
+            and 1 <= self.num_spec <= 7
+            and vllm_config.lora_config is None
+            and get_current_hardware_profile().supports(HardwareCapability.KDA_AG_VERIFY_OPROJ)
+        )
 
     @torch.inference_mode()
     def process_weights_after_loading(self, act_dtype: torch.dtype | None = None) -> None:
@@ -583,6 +599,10 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             self._merged_conv_weight = merged
         else:
             self._merged_conv_weight.copy_(merged)
+        if getattr(self, "_use_kda_ag_verify_oproj", False):
+            from vllm_ascend.models.glm5next.kda_ag_verify_oproj import KdaAgVerifyOprojBinding
+
+            self._kda_ag_verify_oproj = KdaAgVerifyOprojBinding.prepare(self)
 
     def _dt_bias_weight_loader(self, param, loaded_weight):
         shard_size = param.shape[0]
@@ -682,6 +702,15 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             # ranks with no local requests and requests whose owner changes.
             # State heads are sharded across the combined TP and PCP ranks.
             hidden_states = self.pcp_group.all_gather(hidden_states, dim=0)[pcp_context.hidden_restore_idx]
+        if (
+            not gather_pcp_tokens
+            and self._kda_ag_verify_oproj is not None
+            and self._kda_ag_verify_oproj.can_run(self, hidden_states, attn_metadata)
+        ):
+            wait_for_kv_layer_from_connector(self.prefix)
+            result = self._kda_ag_verify_oproj.run(self, hidden_states, attn_metadata, output_buffer)
+            maybe_save_kv_layer_to_connector(self.prefix, [])
+            return result
         if self.projection_tp is not None:
             projections = self.projection_tp.project(self, hidden_states)
             if projections is None:
