@@ -104,7 +104,7 @@ def _ple_conv_kernel(
         read_state = tl.full([], False, tl.int1)
 
         # The filter is constant for every request in the tile.
-        weights = ()
+        weights = ()  # type: tuple[tl.tensor, ...]
         for k in tl.static_range(KERNEL_SIZE):
             weights += (tl.load(w_ptr + k * C + c_offs, mask=c_mask, other=0.0).to(tl.float32),)
 
@@ -134,7 +134,7 @@ def _ple_conv_kernel(
             if (not has_token_map) & out_ok & (j >= STATE_LEN):
                 # Hot interior fast path: no state boundary, no token remap.
                 # Accumulate sequentially so only one tap buffer is live in UB.
-                t_i64 = t.to(tl.int64)
+                t_i64 = tl.cast(t, tl.int64)
                 acc = tl.zeros([BLOCK_C], tl.float32)
                 for k in tl.static_range(KERNEL_SIZE):
                     offset = (t_i64 - STATE_LEN + k * DILATION) * C + c_offs
