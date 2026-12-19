@@ -32,6 +32,7 @@ from vllm_ascend.worker.v2.attn_utils import build_attn_metadata_factory, build_
 from vllm_ascend.worker.v2.spec_decode.draft_metadata import prepare_draft_fia_lengths, update_draft_attn_metadata
 from vllm_ascend.worker.v2.spec_decode.lmhead_tp_utils import LmheadTPDraftSamplingMixin
 from vllm_ascend.worker.v2.spec_decode.pcp_utils import prepare_replicated_draft_profile_inputs
+from vllm_ascend.worker.v2.spec_decode.target_embed_utils import TargetEmbedCleanupMixin
 
 
 def detect_draft_attn_architecture(attn_groups: Any) -> tuple[str | None, bool, bool]:
@@ -109,7 +110,7 @@ def _prepare_dflash_inputs_with_block_stride(
     )
 
 
-class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
+class AscendDFlashSpeculator(TargetEmbedCleanupMixin, LmheadTPDraftSamplingMixin, DFlashSpeculator):
     # Cache builder metadata for FIA parameter updates during UpdatableGraph replay.
     draft_graph_replay_metadata: dict[str, Any] | None = None
 
