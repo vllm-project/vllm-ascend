@@ -506,6 +506,19 @@ flowchart LR
 
     - **HIXL `ADXL` 80-second `EVENT` logs (A2 and A3 classic path)**: Search CANN `plog` for `Direct transfer statistic info`. An `avg size` below `64 KB` indicates small uncoalesced transfers. A large gap between `transfer` time and `real copy` time on `FabricMem` indicates queuing or host CPU scheduling delay.
 
+#### 4.2.1 Hit Rate Is Not Chunk Survival
+
+The metrics above are aggregate counters. They do not identify the lifecycle of an individual KV chunk:
+
+- `vllm:external_prefix_cache_hits_total` divided by `vllm:external_prefix_cache_queries_total` is an aggregate external-pool hit rate. A miss does not by itself prove that a chunk was evicted.
+- `vllm:ascend_store_load_get_*` describes load operations. It does not say whether a key was never written, expired, or was evicted.
+- MemCache `memcache_evict_operations_total` and Mooncake `Eviction` count backend eviction operations for the whole pool. They are not per-key events and cannot be joined to a request, block, or cache key.
+- A connector-side pin or soft-pin request is not a hard survival guarantee unless the backend documents it as one. The backend eviction policy remains authoritative.
+
+A miss can have several causes: the KV was never stored, was evicted, exceeded a TTL or lease, used a different key/hash, or failed during transfer. Use the [Zero (0%) External Prefix Cache Hit Rate](#case-zero-hit) checks and the backend counters to narrow the cause. `kv_load_failure_policy=recompute` preserves correctness when a load misses; it does not preserve the stored entry.
+
+If per-chunk survival or eviction attribution is required, the backend must expose a per-key eviction event or an equivalent lookup/event API. A controlled probe with known keys can validate behavior for diagnosis, but sampled results must not be presented as an exact survival rate.
+
 ### 4.3 Common Performance Bottlenecks
 
 | Bottleneck | Evidence Source | Root Cause | Fix |
