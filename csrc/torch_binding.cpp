@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include <utility>
 #include <torch/extension.h>
 #include <torch/library.h>
 #include <torch/version.h>
@@ -39,6 +40,9 @@
 #include "gmm/grouped_matmul_swiglu_quant_weight_nz_tensor_list/grouped_matmul_swiglu_quant_torch_adpt.h"
 #include "gmm/grouped_matmul_swiglu_quant_v2/grouped_matmul_swiglu_quant_v2_torch_adpt.h"
 #include "gmm/gmm_swiglu_oai_mx_quant/gmm_swiglu_oai_mx_quant_torch_adpt.h"
+#ifdef VLLM_ENABLE_GDN_RECOVERSSM
+#include "attention/gdn_recoverssm/gdn_recoverssm_torch_adpt.h"
+#endif
 #include "attention/sparse_flash_attention_vllm/sparse_flash_attention_vllm_torch_adpt.h"
 #include "attention/sparse_flash_mla_vllm/sparse_flash_mla_vllm_torch_adpt.h"
 #include "attention/kv_compress_epilog_v2/kv_compress_epilog_v2_torch_adpt.h"
@@ -3070,6 +3074,34 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         "sgmv_expand(Tensor x, Tensor weight, Tensor lora_indices, Tensor seq_len, Tensor(a!) y,"
         "            int slice_offset, int slice_size) -> ()");
     ops.impl("sgmv_expand", torch::kPrivateUse1, &vllm_ascend::sgmv_expand);
+
+#ifdef VLLM_ENABLE_GDN_RECOVERSSM
+    ops.def(
+        "gdn_recoverssm_compact(Tensor! conv_state_ref, Tensor base_addr, Tensor block_strides,"
+        "                       Tensor token_strides, Tensor source, Tensor counts, Tensor finals,"
+        "                       Tensor boundaries, Tensor lengths, int null_page, int history,"
+        "                       int tile, bool align) -> ()");
+    ops.impl("gdn_recoverssm_compact", torch::kPrivateUse1, &vllm_ascend::gdn_recoverssm_compact);
+
+    ops.def(
+        "gdn_recoverssm_prepare_metadata(Tensor starts, Tensor slots, Tensor! meta, int tokens, int pages,"
+        "                         int page_rows) -> ()");
+    ops.impl("gdn_recoverssm_prepare_metadata", torch::kPrivateUse1, &vllm_ascend::gdn_recoverssm_prepare_metadata);
+
+    ops.def(
+        "gdn_recoverssm_verify_bf16(Tensor q, Tensor k, Tensor a, Tensor b, Tensor alog, Tensor bias,"
+        "                           Tensor meta, Tensor! packed, Tensor! gates, Tensor! yws,"
+        "                           Tensor! gws, Tensor state, Tensor v, Tensor! replay,"
+        "                           Tensor! output, Tensor norm_z, Tensor norm_w, float norm_eps,"
+        "                           bool prefetch_state, int norm_mode) -> ()");
+    ops.impl("gdn_recoverssm_verify_bf16", torch::kPrivateUse1, &vllm_ascend::gdn_recoverssm_verify_bf16);
+
+    ops.def(
+        "gdn_recoverssm_commit_bf16(Tensor! state, Tensor replay, Tensor table, Tensor src,"
+        "                           Tensor counts, Tensor finals, Tensor bounds, Tensor prefixes,"
+        "                           bool align) -> ()");
+    ops.impl("gdn_recoverssm_commit_bf16", torch::kPrivateUse1, &vllm_ascend::gdn_recoverssm_commit_bf16);
+#endif
 
     ops.def("swap_blocks(Tensor! x, Tensor! y, Tensor z) -> ()");
     ops.impl("swap_blocks", torch::kPrivateUse1, &vllm_ascend::swap_blocks);
