@@ -88,8 +88,9 @@ class HardwareCapability(Enum):
     # CANN device-side FlashAttn metadata with strided paged GQA K/V.
     DEVICE_LENGTH_FLASH_ATTN = auto()
     # Optional flash_attn_npu_3 device-tiling ABI on A2/A3/A5.
-    # Model eligibility is checked separately by the attention selector.
     FLASH_ATTN_NPU_3 = auto()
+    # A replicated DSpark draft can use FA3 independently of the target KV cache.
+    FA3_LOCAL_DSPARK = auto()
     # QFA INT8 paged attention (quant_flash_attn, quant_mode=12): the fused
     # INT8 GQA operator only ships kernels for the A2/A3 arches.
     QFA_INT8_PAGED_ATTENTION = auto()
@@ -271,18 +272,6 @@ class AttentionBackendFamily(Enum):
     COMPATIBILITY = auto()
 
 
-class FlashAttentionNpu3Model(Enum):
-    """Model families eligible for the optional flash-attention-npu backend.
-
-    Model architectures and runtime configuration are checked by the selector.
-    """
-
-    MINIMAX = auto()
-    STEP5 = auto()
-    QWEN = auto()
-    QWEN3 = auto()
-
-
 class CPUBindingMode(Enum):
     """CPU binding policies selected for worker processes."""
 
@@ -351,9 +340,6 @@ class HardwareProfile:
     native_weight_formats: frozenset[WeightFormat]
     # Independent, additive contracts queried with ``supports``.
     capabilities: frozenset[HardwareCapability]
-
-    # Operator availability alone does not determine which model route to use.
-    flash_attn_npu_3_models: frozenset[FlashAttentionNpu3Model] = frozenset()
 
     # A5 streams rank contributions across eight output rows per tile.
     dcp_head_scatter_mode: int = DCP_HEAD_SCATTER_SINGLE_ROW
@@ -454,7 +440,6 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
     {
         AscendDeviceType.A2: HardwareProfile(
             _device_type=AscendDeviceType.A2,
-            flash_attn_npu_3_models=frozenset({FlashAttentionNpu3Model.MINIMAX, FlashAttentionNpu3Model.QWEN}),
             attention_backend_family=AttentionBackendFamily.STANDARD,
             cpu_binding_mode=CPUBindingMode.TOPO_AFFINITY,
             default_worker_cls=_DEFAULT_WORKER_CLS,
@@ -487,9 +472,6 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
         ),
         AscendDeviceType.A3: HardwareProfile(
             _device_type=AscendDeviceType.A3,
-            flash_attn_npu_3_models=frozenset(
-                {FlashAttentionNpu3Model.MINIMAX, FlashAttentionNpu3Model.QWEN, FlashAttentionNpu3Model.QWEN3}
-            ),
             attention_backend_family=AttentionBackendFamily.STANDARD,
             cpu_binding_mode=CPUBindingMode.GLOBAL_SLICE,
             default_worker_cls=_DEFAULT_WORKER_CLS,
@@ -506,6 +488,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                 HardwareCapability.CANN_MEGAMOE,
                 HardwareCapability.CANN_MEGAMOE_SHARED_EXPERT_FUSION,
                 HardwareCapability.FLASH_ATTN_NPU_3,
+                HardwareCapability.FA3_LOCAL_DSPARK,
                 HardwareCapability.GLM_DSA_PACKED_INT8_QSFA,
                 HardwareCapability.FUSED_CATEGORICAL_SAMPLING,
                 HardwareCapability.MOE_DISPATCH_EXTRA_ARGS,
@@ -545,7 +528,6 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
             # ecosystem FA3 operator because CANN flash_attn does not support it.
             # TODO: Route Step5 back to CANN flash_attn and remove this exception
             # once CANN supports Step5 and the integration is validated.
-            flash_attn_npu_3_models=frozenset({FlashAttentionNpu3Model.STEP5}),
             qwen4exp_hc_gate_mix_row_block_min_rows=1024,
             dcp_head_scatter_mode=DCP_HEAD_SCATTER_MULTI_ROW,
             requires_2d_nz_linear_input=True,

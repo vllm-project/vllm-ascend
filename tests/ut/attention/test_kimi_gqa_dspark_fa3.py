@@ -19,7 +19,6 @@ from vllm_ascend.patch.platform.patch_kimi_k31_config import KimiK31Config
         ({}, True),
         ({"head_size": 128}, True),
         ({"model_type": "kimi-k31"}, True),
-        ({"supports_device_lengths": False}, False),
         ({"device": AscendDeviceType.A2}, False),
         ({"device": AscendDeviceType.A5}, False),
         ({"model_tag": "backbone"}, False),
@@ -39,7 +38,6 @@ def test_kimi_gqa_dspark_fa3_routing(monkeypatch, overrides, expected):
         "has_config": True,
         "has_spec": True,
         "model_type": KimiK31Config.model_type,
-        "supports_device_lengths": KimiK31Config.supports_dspark_device_length_flash_attn,
         "head_size": 64,
         "dtype": torch.bfloat16,
         "kv_cache_dtype": "bfloat16",
@@ -52,7 +50,6 @@ def test_kimi_gqa_dspark_fa3_routing(monkeypatch, overrides, expected):
         hf_config=SimpleNamespace(
             architectures=["KimiK31ForConditionalGeneration"],
             model_type=options["model_type"],
-            supports_dspark_device_length_flash_attn=options["supports_device_lengths"],
         ),
     )
     config = SimpleNamespace(
@@ -80,10 +77,10 @@ def test_kimi_gqa_dspark_fa3_routing(monkeypatch, overrides, expected):
     monkeypatch.setattr(platform, "get_current_hardware_profile", lambda: profile)
     monkeypatch.setattr("vllm_ascend.device.device_config.get_ascend_device_type", lambda: options["device"])
     monkeypatch.setattr(
-        platform, "util", SimpleNamespace(find_spec=lambda _: object() if options["has_wheel"] else None)
+        "vllm_ascend.attention.flash_attn_selector.util",
+        SimpleNamespace(find_spec=lambda _: object() if options["has_wheel"] else None),
     )
     monkeypatch.setattr(platform, "_validate_fa3_backend", lambda *_: False)
-    monkeypatch.setattr(platform, "_validate_flash_attn_backend", lambda *_: False)
 
     selector = AttentionSelectorConfig(
         head_size=options["head_size"],

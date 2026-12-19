@@ -20,6 +20,7 @@ from vllm_ascend.attention.attention_v1 import (
     AscendMetadata,
 )
 from vllm_ascend.attention.context_parallel.common_cp import get_cp_max_num_reqs
+from vllm_ascend.attention.flash_attn_selector import CANN_FLASH_ATTN
 from vllm_ascend.attention.utils import KVCacheRuntimeShapes
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
 
@@ -173,6 +174,12 @@ class AscendFlashAttentionMetadataBuilder(AscendAttentionMetadataBuilder):
 class AscendFlashAttentionBackend(AscendAttentionBackend):
     # Draft Q boundaries and KV lengths are read from device tensors.
     uses_device_seq_lens = True
+    supported_dtypes = list(CANN_FLASH_ATTN.dtypes)
+    supported_kv_cache_dtypes = list(CANN_FLASH_ATTN.kv_cache_dtypes)
+
+    @classmethod
+    def supports_sink(cls) -> bool:
+        return CANN_FLASH_ATTN.supports_sink
 
     @classmethod
     def supports_pcp(cls) -> bool:
@@ -197,7 +204,7 @@ class AscendFlashAttentionBackend(AscendAttentionBackend):
     @staticmethod
     def get_supported_head_sizes():
         # Logical 192-wide heads use zero padding to the native 256-wide kernel.
-        return [64, 72, 128, 192, 256]
+        return list(CANN_FLASH_ATTN.head_sizes)
 
     @staticmethod
     def get_padded_head_size(head_size):

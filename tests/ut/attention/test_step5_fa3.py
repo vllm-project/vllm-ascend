@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """CPU routing tests for A5 Step5 ecosystem attention."""
 
-from dataclasses import replace
 from types import SimpleNamespace as NS
 
 import pytest
@@ -16,19 +15,12 @@ selection = test_minimax_fa3.selection
 
 
 @pytest.mark.parametrize("arch,method", [("DSparkMiniMaxDraftModel", "dspark"), ("Step5MTP", "mtp")])
-def test_fa3_profile_can_enable_multiple_model_families(selection, monkeypatch, arch, method):
+def test_cann_takes_priority_when_both_backends_are_available(selection, arch, method):
     r = selection
     r.device = r.profiles.AscendDeviceType.A5
-    model = r.profiles.FlashAttentionNpu3Model
-    # Exercise a future profile without changing the registered A5 support.
-    profile = replace(
-        r.profiles.get_hardware_profile(r.device),
-        flash_attn_npu_3_models=frozenset({model.MINIMAX, model.STEP5}),
-    )
-    monkeypatch.setattr(r.profiles, "get_hardware_profile", lambda _: profile)
     r.config.model_config = NS(hf_config=NS(architectures=[arch]))
     r.config.speculative_config.method = method
-    assert "flash_attention_v3" in r.select()
+    assert "fa_v1." in r.select()
 
 
 @pytest.mark.parametrize("device", ["A2", "A3", "A5", "_310P"])
@@ -45,7 +37,9 @@ def test_step5_hardware_and_model_routing(selection, device, installed, arch, sp
     )
     r.config.parallel_config.tensor_parallel_size = 4
     r.config.parallel_config.data_parallel_size = 4
-    assert ("flash_attention_v3" in r.select()) == (device == "A5" and installed and spec_state == "mtp")
+    backend = r.select()
+    assert ("fa_v1." in backend) == (device == "A5" and spec_state == "mtp")
+    assert ("flash_attention_v3" in backend) == (device in ("A2", "A3") and installed and spec_state == "mtp")
 
 
 @pytest.mark.parametrize(
@@ -69,9 +63,10 @@ def test_step5_hardware_and_model_routing(selection, device, installed, arch, sp
         "use_mla",
     ],
 )
-def test_step5_unsupported_configurations_fall_back(selection, fault):
+@pytest.mark.parametrize("device", ["A3", "A5"])
+def test_step5_unsupported_configurations_fall_back(selection, fault, device):
     r = selection
-    r.device = r.profiles.AscendDeviceType.A5
+    r.device = getattr(r.profiles.AscendDeviceType, device)
     r.config.model_config = NS(hf_config=NS(architectures=["Step5ForConditionalGeneration"]))
     r.config.speculative_config = NS(method="mtp", draft_model_config=NS())
     if fault.endswith("parallel_size"):
@@ -88,6 +83,7 @@ def test_step5_unsupported_configurations_fall_back(selection, fault):
         assert fault in ("use_sparse", "use_compress")
     else:
         assert "flash_attention_v3" not in result
+        assert ("fa_v1." in result) == (device == "A5" and fault == "has_sink")
 
 
 @pytest.mark.parametrize("num_reqs", [1, 2, 4])
@@ -121,11 +117,11 @@ def test_step5_mtp_graph_padding_bounds_scheduler_batch(fa3, num_reqs):
     builder.build(0, common)
 
 
-def test_step5_pcp_uses_fa3(selection):
+def test_step5_pcp_uses_cann(selection):
     r = selection
     r.device = r.profiles.AscendDeviceType.A5
     r.config.model_config = NS(hf_config=NS(architectures=["Step5ForConditionalGeneration"]))
     r.config.speculative_config = NS(method="mtp", draft_model_config=NS())
     r.config.parallel_config.prefill_context_parallel_size = 2
     r.selector.use_pcp = True
-    assert "flash_attention_v3" in r.select()
+    assert "fa_v1." in r.select()

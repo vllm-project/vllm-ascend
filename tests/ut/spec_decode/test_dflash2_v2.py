@@ -86,7 +86,7 @@ def test_mla_provider_requires_uniform_draft_groups(monkeypatch, providers, expe
         ("glm_moe_dsa", "A5", False, "fa_v1.AscendFlashAttentionBackend"),
         ("glm5_next_text", "A5", False, "fa_v1.AscendFlashAttentionBackend"),
         ("qwen4_exp", "A5", False, "fa_v1.AscendFlashAttentionBackend"),
-        # Exercise FA3 routing by architecture when the text config has no model type.
+        # FA3 selection does not require a model type.
         (None, "A3", True, "flash_attention_v3.AscendFlashAttentionBackend"),
         ("qwen4_exp", "A3", False, "attention_v1.AscendAttentionBackend"),
     ],
@@ -147,7 +147,10 @@ def test_v2_loader_selects_flash_attn_and_restores_target_context(
     monkeypatch.setattr(loader, "get_target_lm_head", lambda *_: None)
     profile = get_hardware_profile(AscendDeviceType[device])
     monkeypatch.setattr(platform, "get_current_hardware_profile", lambda: profile)
-    monkeypatch.setattr(platform, "util", SimpleNamespace(find_spec=lambda _: object() if fa3_installed else None))
+    monkeypatch.setattr(
+        "vllm_ascend.attention.flash_attn_selector.util",
+        SimpleNamespace(find_spec=lambda _: object() if fa3_installed else None),
+    )
     monkeypatch.setattr(platform, "_validate_fa3_backend", lambda *_: False)
     monkeypatch.setattr("vllm.platforms.current_platform", platform.NPUPlatform)
     monkeypatch.setattr(selector_module, "resolve_obj_by_qualname", lambda path: path)

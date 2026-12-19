@@ -9,6 +9,7 @@ import sys
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import ModuleType
 from types import SimpleNamespace as NS
 from typing import Any
 from unittest.mock import Mock, patch
@@ -122,6 +123,7 @@ def selection(monkeypatch, profiles):
         quant_config=None,
     )
     runtime.selector = NS(
+        head_size=128,
         use_mla=False,
         use_sparse=False,
         use_pcp=False,
@@ -132,35 +134,18 @@ def selection(monkeypatch, profiles):
     monkeypatch.setitem(sys.modules, "vllm.config", NS(get_current_vllm_config_or_none=lambda: runtime.config))
     monkeypatch.setitem(sys.modules, "vllm.v1.attention.backend", NS(AttentionType=NS(DECODER="decoder")))
     monkeypatch.setitem(sys.modules, "vllm.compilation", NS(backends=NS(model_tag="backbone")))
+    monkeypatch.setitem(sys.modules, "vllm_ascend.device.hardware_profile", profiles)
+    module = ModuleType("vllm_ascend.attention.flash_attn_selector")
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    source = ROOT / "vllm_ascend/attention/flash_attn_selector.py"
+    exec(compile(source.read_text(), str(source), "exec"), module.__dict__)
+    module.util = NS(find_spec=lambda _: object() if runtime.installed else None)
     namespace = {
-        "torch": torch,
-        "HardwareCapability": profiles.HardwareCapability,
         "AttentionBackendFamily": profiles.AttentionBackendFamily,
-        "FlashAttentionNpu3Model": profiles.FlashAttentionNpu3Model,
         "get_current_hardware_profile": lambda: profiles.get_hardware_profile(runtime.device),
-        "util": NS(find_spec=lambda _: object() if runtime.installed else None),
-        "_MINIMAX_M3_ARCHITECTURES": frozenset(
-            {"MiniMaxM3SparseForCausalLM", "MiniMaxM3SparseForConditionalGeneration"}
-        ),
-        "QWEN_FA3_TARGETS": frozenset(),
         "_validate_fa3_backend": lambda *args: False,
-        "_validate_flash_attn_backend": lambda *args: False,
     }
     path = ROOT / "vllm_ascend/platform.py"
-    execute_nodes(
-        path,
-        {
-            "_validate_flash_attn_npu_3",
-            "_validate_fa3_common_constraints",
-            "_validate_fa3_global_constraints",
-            "_uses_minimax_fa3",
-            "_uses_step5_fa3",
-            "_uses_qwen_fa3",
-            "_supports_device_length_flash_attn",
-            "_is_supported_flash_attn_draft",
-        },
-        namespace,
-    )
     cls = next(n for n in ast.parse(path.read_text()).body if isinstance(n, ast.ClassDef) and n.name == "NPUPlatform")
     method = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "_select_attn_backend_cls")
     method.decorator_list = []
@@ -188,14 +173,16 @@ def test_hardware_and_model_routing(selection, device, installed, arch):
     r.installed = installed
     r.config.model_config = NS(hf_config=NS(architectures=[arch]))
     actual = r.select()
-    if device in ("A2", "A3") and installed and arch not in ("Other", "MiniMaxM3SparseForCausalLM"):
+    if device == "A5":
+        assert actual == "vllm_ascend.attention.fa_v1.AscendFlashAttentionBackend"
+    elif device in ("A2", "A3") and installed:
         assert actual == "vllm_ascend.attention.flash_attention_v3.AscendFlashAttentionBackend"
     else:
         assert "flash_attention_v3" not in actual
 
 
 @pytest.mark.parametrize("tag", [None, "backbone", "dspark_head", "other"])
-def test_minimax_routing_uses_explicit_model_config(selection, monkeypatch, tag):
+def test_minimax_routing_uses_live_loader_role(selection, monkeypatch, tag):
     r = selection
     r.device = r.profiles.AscendDeviceType.A3
     backends = NS() if tag is None else NS(model_tag=tag)
@@ -204,7 +191,7 @@ def test_minimax_routing_uses_explicit_model_config(selection, monkeypatch, tag)
     draft = NS(hf_config=NS(architectures=["DSparkMiniMaxDraftModel"]))
     for model in (target, draft, target):
         r.config.model_config = model
-        assert ("flash_attention_v3" in r.select()) == (model is draft)
+        assert ("flash_attention_v3" in r.select()) == (tag in ("backbone", "dspark_head"))
 
 
 @pytest.mark.parametrize(
@@ -212,8 +199,8 @@ def test_minimax_routing_uses_explicit_model_config(selection, monkeypatch, tag)
     [
         "no_config",
         "no_model",
-        "other_target",
-        "other_method",
+        "head_size",
+        "use_hisparse",
         "dtype",
         "kv_cache_dtype",
         "cache_dtype",
@@ -240,10 +227,8 @@ def test_unsupported_configurations_fall_back(selection, fault):
         r.config = None
     elif fault == "no_model":
         r.config.model_config = None
-    elif fault == "other_target":
-        r.config.speculative_config.target_model_config = NS(hf_config=NS(architectures=["Other"]))
-    elif fault == "other_method":
-        r.config.speculative_config.method = "mtp"
+    elif fault == "head_size":
+        r.selector.head_size = 160
     elif fault.endswith("parallel_size"):
         setattr(r.config.parallel_config, fault, 2)
     elif fault == "cache_dtype":
@@ -267,6 +252,8 @@ def fa3(monkeypatch):
     from vllm.v1.attention.backend import AttentionMetadataBuilder
     from vllm.v1.kv_cache_layout import KVCacheLayout
 
+    from vllm_ascend.attention.flash_attn_selector import FA3
+
     # Contract tests must stay on CPU even when torch_npu is installed.
     if hasattr(torch, "npu"):
         monkeypatch.setattr(torch.npu, "is_available", lambda: False)
@@ -286,6 +273,7 @@ def fa3(monkeypatch):
         "field": field,
         "KVCacheLayout": KVCacheLayout,
         "AttentionBackend": Base,
+        "FA3": FA3,
         "AttentionMetadata": Base,
         "AttentionMetadataBuilder": AttentionMetadataBuilder,
         "AttentionImpl": Base,
@@ -528,7 +516,7 @@ def test_glm_dflash_local_draft_routing(selection, device, eager, fault, model_t
     elif fault == "no_model":
         r.config.model_config = None
     actual = r.select()
-    assert ("flash_attention_v3" in actual) == (fault is None)
+    assert ("flash_attention_v3" in actual) == (fault in (None, "other_target", "missing_text_config", "other_draft"))
 
 
 @pytest.mark.parametrize("layout", ["NHD", "HND", "LBHNC", "BLHNC"])
@@ -961,7 +949,7 @@ def test_glm_dflash_missing_loader_tag_falls_back(selection):
     [
         ("dflash", "DFlashDraftModel", "dflash_head"),
         ("dspark", "Qwen3DSparkModel", "dspark_head"),
-        ("draft_model", "OtherDraftModel", "other"),
+        ("draft_model", "OtherDraftModel", "draft_model"),
     ],
 )
 def test_qwen3_pcp_target_and_replicated_draft_select_fa3(selection, method, arch, head):

@@ -219,11 +219,10 @@ def select_flash_attn(monkeypatch):
     profile = SimpleNamespace(
         supports=lambda _: True,
         attention_backend_family=AttentionBackendFamily.STANDARD,
-        flash_attn_npu_3_models=frozenset(),
     )
     monkeypatch.setattr(platform, "get_current_hardware_profile", lambda: profile)
     monkeypatch.setattr(platform, "_validate_fa3_backend", lambda *_: False)
-    monkeypatch.setattr(platform, "util", SimpleNamespace(find_spec=lambda _: None))
+    monkeypatch.setattr("vllm_ascend.attention.flash_attn_selector.util", SimpleNamespace(find_spec=lambda _: None))
 
     def select(config, selector, tag="dflash_head"):
         monkeypatch.setattr("vllm.config.get_current_vllm_config_or_none", lambda: config)
@@ -236,7 +235,7 @@ def select_flash_attn(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "architecture,head_size,enforce_eager,capability",
+    "architecture,head_size,enforce_eager,sharded_target",
     [
         ("MiniMaxM3SparseForCausalLM", 128, False, False),
         ("MiniMaxM3SparseForConditionalGeneration", 128, False, False),
@@ -249,44 +248,26 @@ def select_flash_attn(monkeypatch):
     ],
 )
 def test_dspark_selects_flash_attn_for_eager_and_graph_drafts(
-    select_flash_attn, dflash2_config, architecture, enforce_eager, head_size, capability
+    select_flash_attn, dflash2_config, architecture, enforce_eager, head_size, sharded_target
 ):
     select, _ = select_flash_attn
     config = dflash2_config
     spec = config.speculative_config
     spec.method = "dspark"
     spec.enforce_eager = enforce_eager
-    if capability:
+    if sharded_target:
         config.parallel_config.decode_context_parallel_size = 8
-    spec.target_model_config = SimpleNamespace(
-        hf_config=SimpleNamespace(architectures=[architecture], supports_dspark_device_length_flash_attn=capability)
-    )
+    spec.target_model_config = SimpleNamespace(hf_config=SimpleNamespace(architectures=[architecture]))
     spec.draft_model_config.architectures = ["Qwen3DSparkModel"]
     selector = AttentionSelectorConfig(head_size=head_size, block_size=128, dtype=torch.bfloat16, kv_cache_dtype="auto")
 
     assert select(config, selector, "dspark_head")
-    assert not select(config, selector, "backbone")
+    assert select(config, selector, "backbone") is not sharded_target
     assert not select(config, selector, "dflash_head")
     assert not select(config, selector._replace(kv_cache_dtype="fp8"), "dspark_head")
-    spec.draft_model_config.architectures = ["DFlash2DraftModel"]
-    assert not select(config, selector, "dspark_head")
-    spec.draft_model_config.architectures = ["Qwen3DSparkModel"]
+    spec.draft_model_config.architectures = ["OtherDraft"]
     spec.target_model_config.hf_config = SimpleNamespace(architectures=["OtherModel"])
-    assert not select(config, selector, "dspark_head")
-
-
-@pytest.mark.parametrize("capability", [False, None])
-def test_dspark_requires_target_capability(select_flash_attn, dflash2_config, capability):
-    select, _ = select_flash_attn
-    spec = dflash2_config.speculative_config
-    spec.method = "dspark"
-    target = SimpleNamespace(architectures=["KimiK31ForConditionalGeneration"])
-    if capability is not None:
-        target.supports_dspark_device_length_flash_attn = capability
-    spec.target_model_config = SimpleNamespace(hf_config=target)
-    spec.draft_model_config.architectures = ["Qwen3DSparkModel"]
-    selector = AttentionSelectorConfig(head_size=64, block_size=128, dtype=torch.bfloat16, kv_cache_dtype="auto")
-    assert not select(dflash2_config, selector, "dspark_head")
+    assert select(config, selector, "dspark_head")
 
 
 @pytest.mark.parametrize("model_type", ["glm_moe_dsa", "glm5_next_text"])
@@ -305,16 +286,11 @@ def test_flash_attn_is_selected_for_supported_glm53_dflash2_targets(select_flash
     assert not select(None, selector)
 
 
-@pytest.mark.parametrize("tag", ["backbone", "eagle_head", "dflash2_candidate_selector"])
-def test_flash_attn_requires_live_dflash_loader_tag(monkeypatch, select_flash_attn, dflash2_config, tag):
-    from vllm.compilation import backends
-
-    from vllm_ascend import platform
-
-    monkeypatch.setattr("vllm.config.get_current_vllm_config_or_none", lambda: dflash2_config)
-    monkeypatch.setattr(backends, "model_tag", tag)
+@pytest.mark.parametrize("tag", ["eagle_head", "dflash2_candidate_selector", None])
+def test_flash_attn_rejects_unrelated_loader_roles(select_flash_attn, dflash2_config, tag):
+    select, _ = select_flash_attn
     selector = AttentionSelectorConfig(head_size=128, block_size=128, dtype=torch.bfloat16, kv_cache_dtype="auto")
-    assert not platform._validate_flash_attn_backend((False, False, False), selector)
+    assert not select(dflash2_config, selector, tag)
 
 
 @pytest.mark.parametrize("enforce_eager", [False, True])
@@ -333,10 +309,12 @@ def test_flash_attn_selection_is_independent_of_draft_sampling(select_flash_attn
     assert select(dflash2_config, selector)
 
 
-@pytest.mark.parametrize("tag", ["backbone", "eagle_head", "dflash_head", "dspark_head"])
+@pytest.mark.parametrize("tag", ["backbone", "eagle_head", "dflash_head"])
 def test_qwen3_selects_cann_flash_attn_with_pcp(select_flash_attn, dflash2_config, tag):
     select, _ = select_flash_attn
     dflash2_config.model_config.hf_config.architectures = ["Qwen3ForCausalLM"]
+    if tag == "eagle_head":
+        dflash2_config.speculative_config.method = "eagle3"
     selector = AttentionSelectorConfig(
         head_size=128, block_size=128, dtype=torch.bfloat16, kv_cache_dtype="auto", use_pcp=True
     )
@@ -354,7 +332,7 @@ FIA = "vllm_ascend.attention.attention_v1.AscendAttentionBackend"
         ("Qwen3_5ForConditionalGeneration", "DFlash2DraftModel", "backbone", FA3),
         ("Qwen3_5ForConditionalGeneration", "DFlash2DraftModel", "dflash_head", FA3),
         ("Qwen4ExpForCausalLM", "DFlash2DraftModel", "dflash_head", FA3),
-        ("Qwen3_5ForConditionalGeneration", "Qwen3DFlashForCausalLM", "backbone", FIA),
+        ("Qwen3_5ForConditionalGeneration", "Qwen3DFlashForCausalLM", "backbone", FA3),
         ("Qwen3_5ForConditionalGeneration", "DFlash2DraftModel", "eagle_head", FIA),
     ],
 )
@@ -372,7 +350,7 @@ def test_qwen_dflash2_fa3_routing(monkeypatch, dflash2_config, target, draft, ta
     monkeypatch.setattr("vllm.compilation.backends.model_tag", tag)
     monkeypatch.setattr(platform, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A3))
     monkeypatch.setattr(platform, "_validate_fa3_backend", lambda *_: False)
-    monkeypatch.setattr(platform, "util", SimpleNamespace(find_spec=lambda _: object()))
+    monkeypatch.setattr("vllm_ascend.attention.flash_attn_selector.util", SimpleNamespace(find_spec=lambda _: object()))
     selector = AttentionSelectorConfig(head_size=128, dtype=torch.bfloat16, kv_cache_dtype="auto", block_size=128)
     assert platform.NPUPlatform._select_attn_backend_cls(selector) == expected
 
@@ -386,19 +364,19 @@ def test_qwen_dflash2_fa3_routing(monkeypatch, dflash2_config, target, draft, ta
         ("architectures", None),
     ],
 )
-def test_other_drafts_retain_legacy_backend(select_flash_attn, dflash2_config, field, value):
+def test_dflash_requires_matching_method_not_architecture(select_flash_attn, dflash2_config, field, value):
     select, _ = select_flash_attn
     spec = dflash2_config.speculative_config
     setattr(spec.draft_model_config if field == "architectures" else spec, field, value)
     selector = AttentionSelectorConfig(head_size=128, block_size=128, dtype=torch.bfloat16, kv_cache_dtype="auto")
-    assert not select(dflash2_config, selector)
+    assert select(dflash2_config, selector) == (field == "architectures")
 
 
-def test_other_target_architectures_retain_legacy_backend(select_flash_attn, dflash2_config):
+def test_other_target_architectures_use_device_lengths(select_flash_attn, dflash2_config):
     select, _ = select_flash_attn
     dflash2_config.speculative_config.target_model_config.hf_text_config.model_type = "qwen3"
     selector = AttentionSelectorConfig(head_size=128, block_size=128, dtype=torch.bfloat16, kv_cache_dtype="auto")
-    assert not select(dflash2_config, selector)
+    assert select(dflash2_config, selector)
 
 
 @pytest.mark.parametrize(
