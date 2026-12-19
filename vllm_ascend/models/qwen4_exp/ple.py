@@ -18,13 +18,14 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from copy import copy
+from dataclasses import replace
 from functools import wraps
 from typing import Any, Literal
 
 import torch
 import torch.nn.functional as F
 import torch_npu
-from vllm.distributed import get_pcp_group
+from vllm.distributed import get_pcp_group, get_pp_group
 from vllm.logger import logger
 from vllm.models.qwen4_exp.amd.ple_layer import Qwen4ExpPLELayer
 from vllm.v1.attention.backends.short_conv_attn import (
@@ -33,6 +34,7 @@ from vllm.v1.attention.backends.short_conv_attn import (
 )
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.utils import wait_for_kv_layer_from_connector
 from vllm_ascend.ops.recurrent_pcp import PCPRecurrentMetadataBuilderMixin, pcp_gather_tokens, pcp_scatter_tokens
 from vllm_ascend.ops.triton_ple import (
@@ -307,11 +309,17 @@ def _wrap_ple_short_conv(original: Callable[..., Any]) -> Callable[..., Any]:
                 pcp_size = get_pcp_group().world_size
                 conv_inputs = pcp_gather_tokens(inputs, pcp_size, self.prefix)
                 conv_residual = torch.zeros_like(conv_inputs)
+            checkpoint = layer_attn_metadata.checkpoint
+            # Upstream main can export inside its dispatcher, which expects DS
+            # state. Ascend dispatches with SD state and exports the DS view below.
+            dispatch_metadata = (
+                layer_attn_metadata if checkpoint is None else replace(layer_attn_metadata, checkpoint=None)
+            )
             self._short_conv_dilated_dispatch(
                 inputs=conv_inputs,
                 residual=conv_residual,
                 outer_residual=None if use_pcp else outer_residual,
-                metadata=layer_attn_metadata,
+                metadata=dispatch_metadata,
                 conv_state=conv_state,
                 conv_weights=conv_weights.to(dtype=inputs.dtype),
             )
@@ -319,6 +327,19 @@ def _wrap_ple_short_conv(original: Callable[..., Any]) -> Callable[..., Any]:
                 residual.add_(pcp_scatter_tokens(conv_residual, pcp_size, self.prefix))
                 if outer_residual is not None:
                     residual.add_(outer_residual)
+            if not use_pcp and checkpoint is not None:
+                # Checkpoint rows include regular decodes but exclude spec
+                # decodes. Use the whole non-spec token map, including decodes.
+                cu_seqlens = layer_attn_metadata.non_spec_query_start_loc
+                if cu_seqlens is None:
+                    raise ValueError("non_spec_query_start_loc is required for PLE checkpoints")
+                self._checkpoint_exporter.export(
+                    checkpoint,
+                    raw_qkv=inputs,
+                    conv_state=conv_state[:, : self.conv_state_len, :].transpose(-1, -2),
+                    cu_seqlens=cu_seqlens,
+                    token_indices=layer_attn_metadata.non_spec_token_indx,
+                )
             return None
         finally:
             _set_allow_internal_format(previous)
@@ -347,8 +368,30 @@ class AscendPLEBackend(PleShortConvAttentionBackend):
 
 
 class AscendPLELayer(Qwen4ExpPLELayer):
-    def get_attn_backend(self) -> type[AscendPLEBackend]:
-        return AscendPLEBackend
+    requires_grid_checkpoint_alignment = True
+
+    def get_attn_backend(self) -> type[PleShortConvAttentionBackend]:
+        if self.cache_config.use_replayssm:
+            return AscendPLEBackend
+        return super().get_attn_backend()
+
+    def get_cache_checkpoint_alignment(self) -> int | None:
+        # vLLM aligns offsets to a multiple of the prefix unit, or to the
+        # Mamba block size when no prefix unit is configured. Every positive
+        # offset must cover the entire input history without reading prior KV.
+        cache = self.cache_config
+        if not cache.enable_prefix_caching or cache.use_replayssm:
+            return None
+        grid = cache.prefix_match_unit if cache.prefix_match_unit is not None else cache.mamba_block_size
+        if grid is None or not 0 < self.conv_state_len <= grid:
+            return None
+        if (
+            get_ascend_config().gdn_internal_prefill_checkpoints
+            and get_pp_group().world_size == 1
+            and self.get_state_dtype()[0] in (self.model_config.dtype, torch.float32)
+        ):
+            return 1
+        return None
 
 
 class AscendPCPPLEMetadataBuilder(PCPRecurrentMetadataBuilderMixin, AscendPLEMetadataBuilder):
@@ -366,6 +409,9 @@ class AscendPCPPLEBackend(PleShortConvAttentionBackend):
 
 
 class AscendPCPPLELayer(AscendPLELayer):
+    def get_cache_checkpoint_alignment(self) -> int | None:
+        return None
+
     def get_attn_backend(self) -> type[AscendPCPPLEBackend]:
         return AscendPCPPLEBackend
 
@@ -390,7 +436,6 @@ def _patch_legacy_prefill(ple_layer_cls: type[Any]) -> None:
 def patch_upstream_ple_short_conv() -> None:
     """Install Ascend PLE runtime adaptations on the upstream classes."""
     from vllm.models.qwen4_exp.amd import ple_layer as upstream_ple_layer
-    from vllm.models.qwen4_exp.amd.ple_layer import Qwen4ExpPLELayer
 
     from vllm_ascend.models.qwen4_exp.ple_quant import patch_modelslim_ple
 
@@ -409,4 +454,4 @@ def patch_upstream_ple_short_conv() -> None:
     _patch_legacy_prefill(Qwen4ExpPLELayer)
 
 
-__all__ = ["patch_upstream_ple_short_conv"]
+__all__ = ["AscendPLELayer", "patch_upstream_ple_short_conv"]

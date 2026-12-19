@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
@@ -145,8 +146,11 @@ def test_set_internal_format_without_any_api_only_warns(
     ple._set_allow_internal_format(False)  # must not raise
 
 
+@dataclass
 class _DummyPLEMetadata:
-    pass
+    checkpoint: object | None = None
+    non_spec_query_start_loc: torch.Tensor | None = None
+    non_spec_token_indx: torch.Tensor | None = None
 
 
 def _install_ple_forward_context(monkeypatch: pytest.MonkeyPatch, attn_metadata: object) -> object:
@@ -228,6 +232,109 @@ def test_ple_wrap_transposes_dim_first_state(monkeypatch: pytest.MonkeyPatch) ->
     conv_state = calls[0]["conv_state"]
     assert conv_state.shape == (3, 12, 4)
     assert conv_state.untyped_storage().data_ptr() == state.untyped_storage().data_ptr()
+
+
+@pytest.mark.parametrize(
+    "history,dtype,unit,block,expected",
+    [
+        (9, torch.bfloat16, 64, 128, 1),
+        (9, torch.float32, None, 128, 1),
+        (9, torch.float16, 64, 128, None),
+        (9, torch.bfloat16, None, None, None),
+        (9, torch.bfloat16, 8, 128, None),
+        (9, torch.bfloat16, None, 8, None),
+        (0, torch.bfloat16, 64, 128, None),
+    ],
+)
+def test_ple_checkpoint_window(monkeypatch, history, dtype, unit, block, expected):
+    layer = SimpleNamespace(
+        cache_config=SimpleNamespace(
+            enable_prefix_caching=True, use_replayssm=False, prefix_match_unit=unit, mamba_block_size=block
+        ),
+        model_config=SimpleNamespace(dtype=torch.bfloat16),
+        conv_state_len=history,
+        get_state_dtype=lambda: (dtype,),
+    )
+    monkeypatch.setattr(ple, "get_ascend_config", lambda: SimpleNamespace(gdn_internal_prefill_checkpoints=True))
+    monkeypatch.setattr(ple, "get_pp_group", lambda: SimpleNamespace(world_size=1))
+    assert ple.AscendPLELayer.requires_grid_checkpoint_alignment
+    assert ple.AscendPLELayer.get_cache_checkpoint_alignment(layer) == expected
+
+
+@pytest.mark.parametrize(
+    "opt_in,prefix_caching,pp_size,replay,expected",
+    [
+        (True, True, 1, False, 1),
+        (False, True, 1, False, None),
+        (True, True, 2, False, None),
+        (True, False, 1, False, None),
+        (True, True, 1, True, None),
+    ],
+)
+def test_ple_checkpoint_capability(monkeypatch, opt_in, prefix_caching, pp_size, replay, expected):
+    layer = ple.AscendPLELayer.__new__(ple.AscendPLELayer)
+    torch.nn.Module.__init__(layer)
+    layer.cache_config = SimpleNamespace(
+        enable_prefix_caching=prefix_caching, use_replayssm=replay, prefix_match_unit=64
+    )
+    layer.model_config = SimpleNamespace(dtype=torch.bfloat16)
+    layer.conv_state_len = 9
+    monkeypatch.setattr(layer, "get_state_dtype", lambda: (torch.bfloat16,))
+    monkeypatch.setattr(ple, "get_ascend_config", lambda: SimpleNamespace(gdn_internal_prefill_checkpoints=opt_in))
+    monkeypatch.setattr(ple, "get_pp_group", lambda: SimpleNamespace(world_size=pp_size))
+    assert layer.get_cache_checkpoint_alignment() == expected
+    assert layer.get_attn_backend() is (ple.AscendPLEBackend if replay else ple.PleShortConvAttentionBackend)
+
+
+@pytest.mark.parametrize("dim_first", [False, True])
+def test_ple_wrap_exports_history_with_non_spec_token_map(monkeypatch: pytest.MonkeyPatch, dim_first: bool) -> None:
+    monkeypatch.setattr(ple, "_get_allow_internal_format", lambda: True)
+    monkeypatch.setattr(ple, "_set_allow_internal_format", lambda _enabled: None)
+    monkeypatch.setattr(ple, "wait_for_kv_layer_from_connector", Mock())
+    exporter = Mock()
+    state = torch.randn(3, 14, 4)
+    cache = state.transpose(-1, -2) if dim_first else state
+    layer = _make_ple_layer(cache, Mock())
+    layer._checkpoint_exporter = exporter
+    metadata = _DummyPLEMetadata()
+    metadata.checkpoint = object()
+    metadata.non_spec_query_start_loc = torch.tensor([0, 1, 12])
+    metadata.non_spec_token_indx = torch.tensor([0, *range(4, 15)])
+    mamba_utils = _install_ple_forward_context(monkeypatch, {layer.prefix: metadata})
+    monkeypatch.setattr(mamba_utils, "is_conv_state_dim_first", lambda: dim_first)
+    inputs = torch.randn(15, 4)
+
+    ple._wrap_ple_short_conv(Mock())(layer, inputs, torch.zeros_like(inputs), None)
+
+    args, kwargs = exporter.export.call_args
+    assert args == (metadata.checkpoint,)
+    assert layer._short_conv_dilated_dispatch.call_args.kwargs["metadata"].checkpoint is None
+    exporter.export.assert_called_once()
+    assert kwargs["raw_qkv"] is inputs
+    assert kwargs["cu_seqlens"] is metadata.non_spec_query_start_loc
+    assert kwargs["token_indices"] is metadata.non_spec_token_indx
+    cache_window = kwargs["conv_state"]
+    expected = state[:, 2:11].transpose(1, 2)
+    assert cache_window.data_ptr() == expected.data_ptr()
+    assert cache_window.shape == expected.shape
+    assert cache_window.stride() == expected.stride()
+
+
+def test_ple_checkpoint_requires_non_spec_query_starts(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ple, "_get_allow_internal_format", lambda: True)
+    updates: list[bool] = []
+    monkeypatch.setattr(ple, "_set_allow_internal_format", updates.append)
+    monkeypatch.setattr(ple, "wait_for_kv_layer_from_connector", Mock())
+    layer = _make_ple_layer(torch.randn(3, 14, 4), Mock())
+    metadata = _DummyPLEMetadata()
+    metadata.checkpoint = object()
+    metadata.non_spec_query_start_loc = None
+    mamba_utils = _install_ple_forward_context(monkeypatch, {layer.prefix: metadata})
+    monkeypatch.setattr(mamba_utils, "is_conv_state_dim_first", lambda: False)
+
+    with pytest.raises(ValueError, match="non_spec_query_start_loc"):
+        ple._wrap_ple_short_conv(Mock())(layer, torch.randn(2, 4), torch.zeros(2, 4), None)
+    assert updates == [False, True]
 
 
 def test_ple_wrap_is_a_noop_without_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -325,3 +432,40 @@ def test_legacy_prefill_patch_skips_removed_upstream_method() -> None:
         "_ascend_original_short_conv_dilated_prefill_batched",
     )
     assert not hasattr(FusedPLELayer, "_short_conv_dilated_prefill_batched")
+
+
+def test_pcp_ple_does_not_advertise_internal_checkpoints() -> None:
+    layer = ple.AscendPCPPLELayer.__new__(ple.AscendPCPPLELayer)
+    assert layer.get_cache_checkpoint_alignment() is None
+
+
+def test_pcp_wrap_preserves_gather_scatter_without_checkpoint_export(monkeypatch) -> None:
+    monkeypatch.setattr(ple, "_get_allow_internal_format", lambda: True)
+    monkeypatch.setattr(ple, "_set_allow_internal_format", Mock())
+    monkeypatch.setattr(ple, "wait_for_kv_layer_from_connector", Mock())
+    monkeypatch.setattr(ple, "get_pcp_group", lambda: SimpleNamespace(world_size=2))
+    exporter = Mock()
+    gathered = torch.randn(4, 4)
+    monkeypatch.setattr(ple, "pcp_gather_tokens", lambda *_args: gathered)
+    monkeypatch.setattr(ple, "pcp_scatter_tokens", lambda tensor, *_args: tensor[:2])
+    calls = []
+
+    def dispatch(**kwargs):
+        calls.append(kwargs)
+        kwargs["residual"].fill_(2)
+
+    layer = _make_ple_layer(torch.randn(3, 14, 4), dispatch)
+    metadata = _DummyPLEMetadata()
+    layer._checkpoint_exporter = exporter
+    metadata.pcp_restore_idx = object()
+    metadata.checkpoint = object()  # PCP must never export from rank-local inputs.
+    mamba_utils = _install_ple_forward_context(monkeypatch, {layer.prefix: metadata})
+    monkeypatch.setattr(mamba_utils, "is_conv_state_dim_first", lambda: False)
+    residual = torch.zeros(2, 4)
+    ple._wrap_ple_short_conv(Mock())(layer, torch.randn(2, 4), residual, torch.ones(2, 4))
+
+    assert calls[0]["inputs"] is gathered
+    assert calls[0]["outer_residual"] is None
+    assert calls[0]["metadata"].checkpoint is None
+    torch.testing.assert_close(residual, torch.full_like(residual, 3))
+    exporter.export.assert_not_called()
