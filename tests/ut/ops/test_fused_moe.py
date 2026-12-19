@@ -88,21 +88,33 @@ def test_latent_moe_uses_existing_shared_multistream_setting(
     assert runner._use_latent_moe_overlap() is expected
 
 
-@pytest.mark.parametrize("has_capture_callback", [False, True])
-def test_latent_moe_topk_stream_waits_for_down_quant(monkeypatch, has_capture_callback):
+@pytest.mark.parametrize(
+    ("hidden_size", "num_experts", "has_capture_callback", "use_auxiliary"),
+    [
+        pytest.param(100, 64, False, True, id="valid-experts-indivisible-hidden"),
+        pytest.param(256, 60, False, False, id="indivisible-experts"),
+        pytest.param(256, 64, True, False, id="capture-on-main"),
+    ],
+)
+def test_latent_moe_topk_stream_waits_for_down_quant(
+    monkeypatch, hidden_size, num_experts, has_capture_callback, use_auxiliary
+):
     routed = AscendRoutedExperts.__new__(AscendRoutedExperts)
     nn.Module.__init__(routed)
-    router = AscendFusedTopKRouter(top_k=2, global_num_experts=16)
+    router = AscendFusedTopKRouter(
+        top_k=8, global_num_experts=num_experts, use_grouped_topk=True, num_expert_group=8, topk_group=4
+    )
     if has_capture_callback:
         router.capture_fn = MagicMock()
     routed.router = router
     order = MagicMock()
     routed._select_experts = order.select
     main, auxiliary, logits = order.main, order.auxiliary, order.logits
+    logits.shape = (3, num_experts)
     weights, ids = order.weights, order.ids
-    latent, quant_done = torch.empty(3, 8), object()
+    latent, quant_done = torch.empty(3, hidden_size), object()
     stream_state = {"current": main}
-    expected_stream = main if has_capture_callback else auxiliary
+    expected_stream = auxiliary if use_auxiliary else main
 
     @contextmanager
     def switch_stream(stream):
@@ -124,7 +136,7 @@ def test_latent_moe_topk_stream_waits_for_down_quant(monkeypatch, has_capture_ca
 
     selected = routed._select_experts_with_overlap(latent, logits, False, quant_done)
 
-    if has_capture_callback:
+    if not use_auxiliary:
         assert selected == (weights, ids, main.record_event.return_value)
         assert order.mock_calls == [call.select(latent, logits, False), call.main.record_event()]
     else:
@@ -306,6 +318,66 @@ def test_mixed_draft_experts_and_reduction_use_the_preselected_layer_route(monke
         assert runner._fused_output_is_reduced is expected_reduced
         assert custom_ops._routed_output_is_reduced(name) is expected_reduced
     assert context.additional_kwargs["draft_moe_comm_types"] == routes
+
+
+@pytest.mark.parametrize(
+    ("num_experts", "num_groups", "topk_group", "top_k", "supported"),
+    [
+        pytest.param(128, None, None, 8, True, id="single-group-default"),
+        pytest.param(16, 8, 1, 2, False, id="two-experts-per-group"),
+        pytest.param(64, 8, 1, 8, True, id="exact-group-capacity"),
+        pytest.param(64, 8, 1, 16, False, id="insufficient-group-capacity"),
+    ],
+)
+def test_fused_topk_group_limits(num_experts, num_groups, topk_group, top_k, supported):
+    router = AscendFusedTopKRouter(
+        top_k=top_k, global_num_experts=num_experts, num_expert_group=num_groups, topk_group=topk_group
+    )
+    assert router.is_fused_supported(torch.empty(3, num_experts)) is supported
+
+
+@pytest.mark.parametrize(
+    ("hidden_size", "num_experts", "num_groups", "topk_group", "uses_fused_op"),
+    [
+        pytest.param(250, 64, 8, 4, True, id="hidden-size-not-divisible"),
+        pytest.param(240, 64, 8, 4, True, id="top-k-fits-in-selected-groups"),
+        pytest.param(1280, 1040, 80, 1, False, id="aligned-experts-exceed-kernel-limit"),
+    ],
+)
+def test_fused_grouped_topk_checks_expert_groups(
+    monkeypatch, hidden_size, num_experts, num_groups, topk_group, uses_fused_op
+):
+    hidden_states = torch.zeros(2, hidden_size)
+    router_logits = torch.arange(num_experts, dtype=torch.float32).repeat(2, 1) / num_experts
+    weights = torch.ones(2, 8, dtype=torch.float32)
+    ids = torch.zeros(2, 8, dtype=torch.int32)
+    gating_op = MagicMock(return_value=(weights, ids, None))
+    monkeypatch.setattr(fused_topk_router_module.torch_npu, "npu_moe_gating_top_k", gating_op, raising=False)
+    monkeypatch.setattr(fused_topk_router_module, "get_current_hardware_profile", lambda: None)
+    router = AscendFusedTopKRouter(
+        top_k=8,
+        global_num_experts=num_experts,
+        use_grouped_topk=True,
+        num_expert_group=num_groups,
+        topk_group=topk_group,
+    )
+
+    actual_weights, actual_ids = router._compute_routing(hidden_states, router_logits, torch.int32)
+
+    if uses_fused_op:
+        gating_op.assert_called_once()
+        assert gating_op.call_args.args[0] is router_logits
+        assert gating_op.call_args.kwargs["k_group"] == topk_group
+        assert gating_op.call_args.kwargs["group_count"] == num_groups
+        assert actual_weights is weights
+        assert actual_ids is ids
+    else:
+        gating_op.assert_not_called()
+        expected_weights, expected_ids = AscendGroupedTopKRouter._compute_routing(
+            router, hidden_states, router_logits, torch.int32
+        )
+        torch.testing.assert_close(actual_weights, expected_weights)
+        torch.testing.assert_close(actual_ids, expected_ids)
 
 
 def test_prepared_linear_input_import_does_not_cycle_through_moe():
