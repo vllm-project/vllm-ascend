@@ -19,6 +19,7 @@ from vllm.model_executor.offloader.base import NoopOffloader, get_offloader, set
 from vllm.model_executor.offloader.base import create_offloader as create_vllm_offloader
 from vllm.sequence import IntermediateTensors
 from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.worker.gpu import model_runner as vllm_model_runner
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.model_runner import BatchReqState, ExecuteModelState, GPUModelRunner
@@ -1164,6 +1165,89 @@ def test_load_model_original_profiler_counts_post_load_weights(monkeypatch, with
     runner.get_kv_cache_spec.assert_not_called()
     for layer in layers.values():
         layer.impl._build_prolog_v3_weights.assert_called_once_with()
+
+
+@pytest.mark.parametrize("use_pcp", [False, True])
+def test_pool_non_last_pp_rank_counts_each_chunk_once(monkeypatch, use_pcp):
+    runner = _make_runner()
+    runner.use_pp = runner.is_pooling_model = True
+    counts = torch.zeros(1, dtype=torch.int32)
+    runner.req_states = SimpleNamespace(num_computed_tokens=SimpleNamespace(gpu=counts))
+    kv_output = KVConnectorOutput(finished_sending={"done"})
+    runner.kv_connector = Mock()
+    runner.kv_connector.post_forward.return_value = kv_output
+    runner.kv_connector.add_kv_checksums.side_effect = lambda output: output
+    if use_pcp:
+        runner.pcp_manager = Mock()
+
+    def update_counts(indices, counts, offsets):
+        counts.index_add_(0, indices, offsets.diff())
+
+    monkeypatch.setattr(vllm_model_runner, "post_update_num_computed_tokens", update_counts)
+    for chunk_size, expected in [(64, 64), (64, 128), (28, 156)]:
+        batch = SimpleNamespace(
+            idx_mapping=torch.tensor([0]), query_start_loc=torch.tensor([0, chunk_size], dtype=torch.int32)
+        )
+        if use_pcp:
+            runner.pcp_manager.global_batch = batch
+            # The two local segments belong to the same global request.
+            batch = SimpleNamespace(
+                idx_mapping=torch.tensor([0, 0]),
+                query_start_loc=torch.tensor([0, chunk_size // 4, chunk_size // 2], dtype=torch.int32),
+            )
+        runner.execute_model_state = ExecuteModelState(batch, None, None, None, None, None, {"done"}, None, None, 0)
+
+        output = runner.pool()
+
+        assert counts.tolist() == [expected]
+        assert runner.execute_model_state is None
+        assert output.kv_connector_output is kv_output
+
+    assert runner.kv_connector.post_forward.call_args_list == [call({"done"})] * 3
+    if use_pcp:
+        runner.pcp_manager.restore_hidden_states.assert_not_called()
+
+
+def test_pool_last_pp_rank_restores_pcp_token_order(monkeypatch):
+    runner = _make_runner()
+    runner.use_pp = runner.is_pooling_model = runner.is_last_pp_rank = True
+    runner.req_states = Mock()
+    runner.kv_connector = Mock()
+    runner.kv_connector.add_kv_checksums.side_effect = lambda output: output
+    runner.main_stream = runner.output_copy_stream = Mock()
+    runner.pooling_runner = Mock()
+    runner.pooling_runner.pool.return_value = ([], [True])
+    runner.postprocess_num_computed_tokens = Mock()
+    monkeypatch.setattr(
+        vllm_model_runner, "AsyncPoolingOutput", lambda model_runner_output, **kwargs: model_runner_output
+    )
+
+    manager = AscendPCPManager(2, 0, torch.device("cpu"))
+    runner.pcp_manager = manager
+    global_batch = SimpleNamespace(req_ids=["q"], num_tokens=7, num_tokens_after_padding=7)
+    manager._global_batch = global_batch
+    manager._hidden_restore_idx = torch.tensor([0, 1, 4, 5, 6, 7, 2])
+    local_batch = SimpleNamespace(req_ids=["q", "q"])
+    local_hidden = torch.tensor([[0.0], [1.0], [6.0], [-1.0]])
+    runner.execute_model_state = ExecuteModelState(
+        local_batch, None, None, local_hidden, None, None, set(), None, None, 0
+    )
+
+    with patch("vllm.v1.worker.gpu.pcp_manager.get_pcp_group") as group:
+        gather = group.return_value.all_gather
+        gather.return_value = torch.cat([local_hidden, torch.arange(2, 6).float().view(-1, 1)])
+        output = runner.pool()
+        assert runner.execute_model_state is None
+        assert runner.pool() is None
+
+    gather.assert_called_once_with(local_hidden, dim=0)
+    runner.pooling_runner.pool.assert_called_once()
+    hidden, batch, req_states = runner.pooling_runner.pool.call_args.args
+    torch.testing.assert_close(hidden, torch.arange(7).float().view(-1, 1))
+    assert batch is global_batch
+    assert req_states is runner.req_states
+    assert output.req_ids == ["q"]
+    runner.postprocess_num_computed_tokens.assert_called_once_with(global_batch)
 
 
 def test_pool_closes_dump_cycle_for_pooling_models():

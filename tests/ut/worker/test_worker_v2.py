@@ -381,6 +381,15 @@ class TestNPUWorkerV2(TestBase):
                     self.assertEqual(call_order, ["isend", "pool"])
                     self.assertIs(worker._pp_send_work, send_handles)
                     self.assertIs(result, pooling_output)
+                    send_handles[0].wait.assert_not_called()
+
+                    # Even an idle next step must drain the previous send.
+                    scheduler_output.total_num_scheduled_tokens = 0
+                    worker.model_runner.execute_model.return_value = pooling_output
+                    self.assertIs(worker.execute_model(scheduler_output), pooling_output)
+                    send_handles[0].wait.assert_called_once_with()
+                    self.assertEqual(worker._pp_send_work, [])
+                    self.assertEqual(call_order, ["isend", "pool"])
 
     @patch("vllm_ascend.worker.worker.get_ascend_config")
     @patch("vllm_ascend.worker.worker.get_pp_group")

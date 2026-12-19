@@ -443,7 +443,20 @@ class NPUModelRunner(GPUModelRunner):
             mirror.join_pending()
         return output
 
+    @torch.inference_mode()
     def pool(self):
+        state = self.execute_model_state
+        if state is not None and self.pcp_manager is not None:
+            # PCP can split one request into multiple local rows. Account for
+            # the global batch on every stage, but gather only for the pooler.
+            hidden_states = state.hidden_states
+            if self.is_last_pp_rank:
+                assert hidden_states is not None
+                hidden_states = self.pcp_manager.restore_hidden_states(hidden_states)
+            self.execute_model_state = state._replace(
+                input_batch=self.pcp_manager.global_batch, hidden_states=hidden_states
+            )
+
         output = super().pool()
         # Pooling models never go through sample_tokens() in the v2
         # architecture: the worker calls pool() directly, and the engine skips
