@@ -107,7 +107,7 @@ def _compress_qsa_groups_norm_mrope_store_segments_kernel(
                 mask=first < chunk_start,
                 other=-1,
             )
-            state_valid = (state_block >= 0) & (state_block < num_compressor_state_blocks)
+            state_valid = (state_block > 0) & (state_block < num_compressor_state_blocks)
             accumulator_lo = tl.zeros((HALF_ROPE,), tl.float32)
             accumulator_hi = tl.zeros((HALF_ROPE,), tl.float32)
             accumulator_tail = tl.zeros((TAIL_DIM,), tl.float32)

@@ -221,9 +221,7 @@ def _compress_qsa_groups_kernel(
         mask=valid_request,
         other=-1,
     )
-    valid_compressor_state_block = (compressor_state_block >= 0) & (
-        compressor_state_block < num_compressor_state_blocks
-    )
+    valid_compressor_state_block = (compressor_state_block > 0) & (compressor_state_block < num_compressor_state_blocks)
     valid_row = (
         (row < num_rows)
         & valid_request
@@ -1050,9 +1048,7 @@ def _compress_qsa_groups_norm_mrope_store_kernel(
         mask=row_mask & valid_request,
         other=-1,
     )
-    valid_compressor_state_block = (compressor_state_block >= 0) & (
-        compressor_state_block < num_compressor_state_blocks
-    )
+    valid_compressor_state_block = (compressor_state_block > 0) & (compressor_state_block < num_compressor_state_blocks)
     safe_compressor_state_block = tl.minimum(
         tl.maximum(compressor_state_block, 0),
         num_compressor_state_blocks - 1,

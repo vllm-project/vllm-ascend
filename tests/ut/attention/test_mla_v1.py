@@ -1227,6 +1227,7 @@ class TestAscendMLAMetadataBuilderBuild(TestBase):
                     if partitioned
                     else None
                 )
+                common_attn_metadata.pcp_partitioned = partitioned
                 common_attn_metadata.slot_mapping = torch.arange(3 * pcp_size if partitioned else 3)
                 metadata = builder.build(0, common_attn_metadata)
                 self.assertEqual(metadata.pcp_partitioned, partitioned)

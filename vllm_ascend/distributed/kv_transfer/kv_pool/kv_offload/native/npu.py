@@ -88,6 +88,8 @@ class NPUTieringOffloadingSpec(_NPUWorkerMixin, _TieringOffloadingSpec):
             kv_bytes_per_chunk=self.kv_bytes_per_chunk,
             cpu_page_size=self.cpu_page_size_per_worker,
         )
+        if not vllm_version_is("0.35.0"):
+            region_kwargs["unlink_owner"] = False
         # The scheduler must use exactly the same backing files as workers.
         # v0.32 predates segmented mappings and sharded population.
         num_segments = getattr(cpu_spec, "REGION_SEGMENTS", getattr(cpu_spec, "_REGION_SEGMENTS", None))

@@ -37,6 +37,7 @@ from vllm_ascend.core.kv_cache_interface import (
     AscendSFAIndexerCacheSpec,
     register_ascend_kv_cache_specs,
 )
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2 import attn_utils
 
 
@@ -244,7 +245,7 @@ def test_glm52_53_unified_pool_supports_all_sfa_and_indexer_formats(
         "model.layers.1.self_attn.indexer.k_cache": indexer_spec,
         "model.mtp.layers.0.self_attn.attn": replace(main_spec, is_draft=True, non_causal_multi_token_decode=True),
     }
-    config = _build_glm_plan(runtime, specs, num_blocks=3)
+    config = _build_glm_plan(runtime, specs, num_blocks=3)  # type: ignore[arg-type]
     raw, caches = _allocate_unified(config, runtime)
 
     # Every component across main, indexer, and MTP draft aliases the single backing buffer.
@@ -416,7 +417,7 @@ def test_glm_with_full_attention_draft_uses_unified_pool(head_size_v, kernel_blo
         "model.layers.0.self_attn.indexer.k_cache": indexer,
         "draft.layers.0.self_attn.attn": draft,
     }
-    config = _build_glm_plan(runtime, specs, num_blocks=3)
+    config = _build_glm_plan(runtime, specs, num_blocks=3)  # type: ignore[arg-type]
     raw, caches = _allocate_unified(config, runtime, kernel_block_sizes=[kernel_block_size])
 
     assert {part.untyped_storage().data_ptr() for components in caches.values() for part in components} == {
@@ -493,7 +494,7 @@ def test_glm_with_flash_attention_draft_uses_unified_pool(
         "model.layers.0.self_attn.indexer.k_cache": indexer,
         "draft.layers.0.self_attn.attn": draft,
     }
-    config = _build_glm_plan(runtime, specs, num_blocks=3)
+    config = _build_glm_plan(runtime, specs, num_blocks=3)  # type: ignore[arg-type]
     raw, caches = _allocate_unified(
         config,
         runtime,
@@ -614,7 +615,12 @@ def test_specialized_or_incompatible_layouts_route_to_legacy_allocator(monkeypat
     monkeypatch.setattr(attn_utils, "_reshape_kv_cache_v2", lambda **kw: kw["kv_cache_raw_tensors"])
 
     sizes = [get_group_layout(group).block_size for group in config.kv_cache_groups]
-    assert attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), layout, sizes) is legacy.return_value
+    caches = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), layout, sizes)
+    if vllm_version_is("0.35.0"):
+        assert caches is legacy.return_value
+    else:
+        assert caches == {}
+        assert caches is not legacy.return_value
     legacy.assert_called_once()
 
 
@@ -712,7 +718,7 @@ def test_mooncake_exports_per_component_addresses_for_glm(connector, monkeypatch
             cache_sparse_li_c8=True,
         ),
     }
-    config = _build_glm_plan(runtime, specs, num_blocks=3)
+    config = _build_glm_plan(runtime, specs, num_blocks=3)  # type: ignore[arg-type]
     _, caches = _allocate_unified(config, runtime)
     metadata = _register_mooncake_worker(config, caches, monkeypatch)
     assert set(metadata.layer_names) == set(caches)
@@ -877,7 +883,7 @@ def test_sfa_indexer_dsa_backends_accept_explicit_hnd_layout(monkeypatch):
     # Heterogeneous DCP (sharded target + replicated draft with different page
     # sizes) narrows candidates to block-outermost layouts and must not fail.
     dcp_specs = {
-        "model.layers.0.self_attn.attn": replace(main_spec, dcp_sharded=True),
+        "model.layers.0.self_attn.attn": replace(main_spec, dcp_sharded=True),  # type: ignore[call-arg]
         "draft.layers.0.self_attn.attn": FullAttentionSpec(
             block_size=4,
             num_kv_heads=2,
@@ -907,7 +913,7 @@ def test_sfa_indexer_dsa_backends_accept_explicit_hnd_layout(monkeypatch):
     assert resolved is KVCacheLayout.LBHNC
     assert hnd_runtime.cache_config.kv_cache_layout == "LBHNC"
 
-    config = _build_glm_plan(hnd_runtime, specs, num_blocks=3)
+    config = _build_glm_plan(hnd_runtime, specs, num_blocks=3)  # type: ignore[arg-type]
     _, caches = _allocate_unified(config, hnd_runtime)
     nope_view, rope_view = caches["model.layers.0.self_attn.attn"]
     key_view, scale_view = caches["model.layers.0.self_attn.indexer.k_cache"]
@@ -1127,7 +1133,15 @@ def test_glm5_next_strided_c8_main_cache_scatters_without_clobbering_mamba_paddi
     k_nope = torch.arange(4 * 512, dtype=torch.int8).remainder(100).view(4, 512)
     k_pe = torch.empty((4, 0), dtype=torch.int8)
     scales = torch.linspace(0.5, 4.25, 16, dtype=torch.float32).view(4, 4).view(torch.int8)
-    AscendSFAImpl._store_packed_kv_cache(impl, k_pe, k_nope, scales, (c8_cache,), slots, metadata)
+    AscendSFAImpl._store_packed_kv_cache(  # type: ignore[arg-type, type-var]
+        impl,  # type: ignore[arg-type, type-var]
+        k_pe,
+        k_nope,
+        scales,
+        (c8_cache,),
+        slots,
+        metadata,
+    )
 
     writer.assert_called_once()
     written_cache, written_updates, written_slots = writer.call_args.args
