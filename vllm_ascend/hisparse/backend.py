@@ -13,10 +13,10 @@ import torch
 from vllm.logger import logger
 from vllm.v1.hisparse.backend import HiSparseBackend
 
-from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.utils import get_aux_stream, vllm_version_is
 
 if TYPE_CHECKING:
-    from vllm.v1.hisparse.runtime import HiSparseRuntime
+    from vllm.v1.hisparse.runtime import HiSparseIndexGroup, HiSparseRuntime
     from vllm.v1.kv_cache_interface import KVCacheConfig
 
     from vllm_ascend.hisparse.cache_ops import HiSparseNPUOps
@@ -95,6 +95,7 @@ def prepare_hisparse_workspaces(forward_context: dict[str, Any]) -> None:
     """
     from vllm.v1.worker.workspace import current_workspace_manager
 
+    prefetch_groups: dict[torch.device, list[HiSparseIndexGroup]] = {}
     for layer in forward_context.values():
         cache = getattr(layer, "hisparse_cache", None)
         if cache is None:
@@ -110,8 +111,16 @@ def prepare_hisparse_workspaces(forward_context: dict[str, Any]) -> None:
                 key, lambda runtime=runtime: _allocate_resolver_workspace(runtime)
             )
             group._ascend_profiled_resolver = workspace
+            if getattr(group.leader, "_ascend_c8_cache", None) is not None and group.followers:
+                prefetch_groups.setdefault(runtime.device, []).append(group)
         if not hasattr(runtime, "_ascend_profiled_cache_ops"):
             runtime._ascend_profiled_cache_ops = workspace, _allocate_attention_lengths(runtime)
+
+    # Try all Core copy streams before requesting another stream from the NPU pool.
+    for device, groups in prefetch_groups.items():
+        stream = get_aux_stream(device, "hisparse_prefetch", (group.copy_stream for group in groups))
+        for group in groups:
+            group.copy_stream = stream
 
 
 class AscendHiSparseBackend(HiSparseBackend):
@@ -186,7 +195,8 @@ class AscendHiSparseBackend(HiSparseBackend):
         attention_capacity = 0
         attention_block_stride = None
         attention_lengths = None
-        if runtime.kv_dtype in (torch.int8, torch.float8_e4m3fn):
+        is_c8 = runtime.kv_dtype in (torch.int8, torch.float8_e4m3fn)
+        if is_c8:
             from vllm_ascend.hisparse.c8 import c8_storage_view
 
             # The resolver consumes virtual page rows. Attention consumes dense
@@ -228,7 +238,7 @@ class AscendHiSparseBackend(HiSparseBackend):
             attention_block_stride=attention_block_stride,
             attention_lengths=attention_lengths,
         )
-        if attention_capacity:
+        if is_c8:
             _bind_overlap_host_cache(runtime, ops)
         if prepared is not None:
             del runtime._ascend_profiled_cache_ops

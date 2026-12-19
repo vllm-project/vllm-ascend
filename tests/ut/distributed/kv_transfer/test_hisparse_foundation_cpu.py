@@ -553,6 +553,7 @@ def test_resolver_scratch_follows_group_geometry_and_is_not_shared_across_groups
     def group(*, overlap=False):
         owner = NS(
             copy_stream=NS(device=torch.device("cpu")),
+            followers=[],
             shared_topk=NS(device_topk_rows=torch.empty((max_rows, union_rows), dtype=torch.int32)),
         )
         leader = NS(
@@ -986,13 +987,13 @@ def test_unsupported_indexer_formats_are_rejected_before_pool_binding(indexer_sp
 
 
 def test_capture_metadata_prevents_warmup_host_mirrors(monkeypatch):
-    capture_metadata = NS(hisparse_for_capture=False, c8_overlap_prefix=True)
+    capture_metadata = NS(hisparse_for_capture=False, num_prefills=1, c8_overlap=True)
     monkeypatch.setattr(
         AscendSFAMetadataBuilder, "build_for_cudagraph_capture", lambda *args, **kwargs: capture_metadata
     )
     builder = AscendHiSparseMetadataBuilder.__new__(AscendHiSparseMetadataBuilder)
     builder.build_for_cudagraph_capture(NS())
-    assert not capture_metadata.c8_overlap_prefix
+    assert not capture_metadata.c8_overlap
     real_metadata = NS(hisparse_for_capture=False)
     submitted = []
     cache = NS(finish_kv_update=lambda: submitted.append(True))
@@ -1095,6 +1096,42 @@ def test_prefill_mask_is_reused_without_mutating_layer_topk(
         assert metadata.prefill_valid_token_mask is mask
     torch.testing.assert_close(logical, original)
     torch.testing.assert_close(mask, expected_mask)
+
+
+@pytest.mark.parametrize("prepare_workspaces", [True], indirect=True)
+@pytest.mark.parametrize("second_id", [8, 9])
+def test_c8_prefetch_prefers_existing_copy_streams(monkeypatch, prepare_workspaces, second_id):
+    from vllm.utils import torch_utils
+
+    from vllm_ascend.hisparse import backend
+
+    device = torch.device("cpu")
+
+    def stream(idx):
+        return NS(device=device, stream_id=idx)
+
+    def leader(idx, followers):
+        group = NS(copy_stream=stream(idx), followers=followers)
+        group.leader = NS(index_group=group, device=device, kv_dtype=torch.int8, max_swap_rows=1, _ascend_c8_cache=NS())
+        return group.leader
+
+    monkeypatch.setattr(backend, "_allocate_resolver_workspace", lambda runtime: object())
+    monkeypatch.setattr(torch.npu, "default_stream", lambda device: stream(0), raising=False)
+    monkeypatch.setattr(torch.accelerator, "current_stream", lambda index: stream(7))
+    monkeypatch.setattr(torch_utils, "current_stream", lambda: stream(8))
+    allocate = Mock(side_effect=[stream(0), stream(7), stream(8), stream(10)])
+    monkeypatch.setattr(torch, "Stream", allocate)
+    first, second, single = leader(7, [NS()]), leader(second_id, [NS()]), leader(11, [])
+    original = second.index_group.copy_stream
+    prepare_workspaces([first, second, single])
+    selected = first.index_group.copy_stream
+    assert second.index_group.copy_stream is selected
+    assert single.index_group.copy_stream.stream_id == 11
+    if second_id == 9:
+        assert selected is original
+        allocate.assert_not_called()
+    else:
+        assert selected.stream_id == 10
 
 
 def test_c8_overlap_waits_for_each_follower_on_consecutive_steps(monkeypatch):
@@ -1227,9 +1264,10 @@ def test_c8_overlap_refreshes_shared_route_on_every_leader_forward(prefill_mask_
     monkeypatch.setattr(sfa_hisparse.AscendSFAImpl, "forward", lambda self, *args: self.index_group._ascend_c8_decode)
     pure = prefill_mask_builder([0, 4], 4, num_decodes=1)
     mixed = prefill_mask_builder([0, 1, 5], 8, num_decodes=1)
-    verify_prefix = prefill_mask_builder([0, 4, 9], 9, num_decodes=1)
+    verify_prefix = prefill_mask_builder([0, 1, 5, 12], 16, num_decodes=2)
     assert impl.forward("leader", None, None, pure)
     assert not impl.forward("leader", None, None, mixed)
+    assert not impl.forward("leader", None, None, verify_prefix)
     cache.runtime.cache_ops.overlap_host_cache = None
     assert not impl.forward("leader", None, None, pure)
     cache.runtime.cache_ops.overlap_host_cache = object()
@@ -1240,7 +1278,8 @@ def test_c8_overlap_refreshes_shared_route_on_every_leader_forward(prefill_mask_
     assert not impl.forward("leader", None, None, mixed)
     context.cudagraph_runtime_mode = sfa_hisparse.CUDAGraphMode.NONE
     assert impl.forward("leader", None, None, mixed)
-    assert not impl.forward("leader", None, None, verify_prefix)
+    assert impl.forward("leader", None, None, verify_prefix)
+    assert not impl.forward("leader", None, None, prefill_mask_builder([0, 7], 8))
     cache.draft_layer = True
     assert not impl.forward("leader", None, None, mixed)
 

@@ -23,6 +23,7 @@ import functools
 import json
 import math
 import os
+from collections.abc import Iterable
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from functools import lru_cache
@@ -868,6 +869,30 @@ def current_stream() -> torch.npu.Stream:
         # we return the default stream.
         _CURRENT_STREAM = torch.npu.current_stream()
     return _CURRENT_STREAM
+
+
+def get_aux_stream(device: torch.device, name: str, candidates: Iterable[torch.Stream] = ()) -> torch.Stream:
+    """Share a named stream within a workspace, preferring existing streams at initialization."""
+    from vllm.utils.torch_utils import current_stream as vllm_current_stream
+    from vllm.v1.worker.workspace import current_workspace_manager
+
+    def allocate() -> torch.Stream:
+        # Different Python wrappers can refer to the same stream in the NPU pool.
+        busy = {
+            torch.npu.default_stream(device).stream_id,
+            torch.accelerator.current_stream(device.index).stream_id,
+            vllm_current_stream().stream_id,
+        }
+        for stream in candidates:
+            if stream.device == device and stream.stream_id not in busy:
+                return stream
+        for _ in range(len(busy) + 1):
+            stream = torch.Stream(device=device)
+            if stream.stream_id not in busy:
+                return stream
+        raise RuntimeError(f"Could not allocate a separate {name} stream on {device}")
+
+    return current_workspace_manager().get_persistent_resource(("ascend_aux_stream", device, name), allocate)
 
 
 def global_stream() -> torch.npu.Stream:

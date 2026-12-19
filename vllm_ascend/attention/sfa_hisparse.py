@@ -11,7 +11,6 @@ from torch.overrides import TorchFunctionMode
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import get_pcp_group
 from vllm.forward_context import get_forward_context
-from vllm.utils.torch_utils import current_stream
 from vllm.v1.attention.backends.mla.index_group import (
     HiSparseMLAIndexGroup,
     SparseMLAIndexGroupBuilder,
@@ -147,14 +146,14 @@ class AscendHiSparseMetadata(AscendSFAMetadata):
     prefill: AscendHiSparsePrefillMetadata | None = None
     prefill_valid_token_mask: torch.Tensor | None = None
     hisparse_for_capture: bool = False
-    c8_overlap_decode: bool = False
-    c8_overlap_prefix: bool = False
+    c8_overlap: bool = False
 
 
 class AscendHiSparseMetadataBuilder(AscendSFAMetadataBuilder):
     def build_for_cudagraph_capture(self, common_attn_metadata, **kwargs):
         metadata = cast(AscendHiSparseMetadata, super().build_for_cudagraph_capture(common_attn_metadata, **kwargs))
-        metadata.c8_overlap_prefix = False
+        if metadata.num_prefills:
+            metadata.c8_overlap = False
         metadata.hisparse_for_capture = True
         return metadata
 
@@ -176,9 +175,7 @@ class AscendHiSparseMetadataBuilder(AscendSFAMetadataBuilder):
     def _build(self, common_attn_metadata, draft_index=None):
         metadata = cast(AscendHiSparseMetadata, super()._build(common_attn_metadata, draft_index))
         metadata.num_reqs = common_attn_metadata.num_reqs
-        decode_tokens = metadata.num_decode_tokens
-        metadata.c8_overlap_decode = decode_tokens > 0 and not metadata.num_prefills
-        metadata.c8_overlap_prefix = metadata.num_prefills > 0 and 0 < decode_tokens == metadata.num_decodes
+        metadata.c8_overlap = metadata.num_decode_tokens > 0
         if draft_index not in self._request_row_buffers:
             self._request_row_buffers[draft_index] = torch.empty(
                 self._row_capacity, device=self.device, dtype=torch.int32
@@ -224,23 +221,6 @@ class AscendHiSparseMetadataBuilder(AscendSFAMetadataBuilder):
                 )
             )
         return metadata
-
-
-def _get_prefetch_stream(device: torch.device) -> torch.Stream:
-    def allocate():
-        # The NPU stream pool can return a new wrapper for a busy stream.
-        busy = {
-            torch.npu.default_stream(device).stream_id,
-            torch.accelerator.current_stream().stream_id,
-            current_stream().stream_id,
-        }
-        for _ in range(len(busy) + 1):
-            stream = torch.Stream(device=device)
-            if stream.stream_id not in busy:
-                return stream
-        raise RuntimeError("HiSparse could not allocate a separate prefetch stream")
-
-    return current_workspace_manager().get_persistent_resource(("ascend_hisparse_prefetch", device), allocate)
 
 
 class AscendHiSparseImpl(AscendSFAImpl):
@@ -295,10 +275,6 @@ class AscendHiSparseImpl(AscendSFAImpl):
             self.index_group._ascend_c8_enabled = eligible
         if self.index_group._ascend_c8_enabled:
             self.ascend_hisparse_cache_handle = AscendHiSparseCacheHandle(self.hisparse_cache)
-            if self.index_group_index == 1:
-                # A group needs a prefetch stream only once it has a follower.
-                runtime = self.hisparse_cache.runtime
-                runtime.index_group.copy_stream = _get_prefetch_stream(runtime.device)
         max_rows = max(
             self.vllm_config.scheduler_config.max_num_batched_tokens,
             self.vllm_config.compilation_config.max_cudagraph_capture_size or 0,
@@ -489,19 +465,19 @@ class AscendHiSparseImpl(AscendSFAImpl):
                 cache = self.hisparse_cache
                 if (
                     attn_metadata is None
+                    or not attn_metadata.c8_overlap
                     or not self.index_group._ascend_c8_enabled
                     or cache.runtime.cache_ops.overlap_host_cache is None
                 ):
                     use_overlap = False
-                elif attn_metadata.c8_overlap_decode:
-                    use_overlap = cache.prefetch_decode_group or self.index_group.num_layers == 1
-                else:
+                elif attn_metadata.num_prefills:
                     use_overlap = (
-                        attn_metadata.c8_overlap_prefix
-                        and self.index_group.num_layers == 1
+                        self.index_group.num_layers == 1
                         and not cache.draft_layer
                         and get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.NONE
                     )
+                else:
+                    use_overlap = cache.prefetch_decode_group or self.index_group.num_layers == 1
                 self.index_group._ascend_c8_decode = use_overlap
         return super().forward(layer_name, hidden_states, kv_cache, attn_metadata, output)
 
