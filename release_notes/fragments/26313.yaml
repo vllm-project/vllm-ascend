@@ -1,0 +1,9 @@
+pr: 26313
+entries:
+  - category: bugfix
+    text: >-
+      Fixed silent corruption in grammar/structured-output (xgrammar, outlines)
+      bitmask masking that occurred when a single prefill batch held more than
+      2**31 / vocab_size tokens (e.g. ~14k tokens at vocab=151936). The grammar
+      bitmask kernel no longer wraps the logits-row offset to int32, so grammar
+      masking applies to the correct logits row for large batches.
