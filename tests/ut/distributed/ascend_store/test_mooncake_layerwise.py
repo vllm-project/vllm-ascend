@@ -15,6 +15,7 @@
 # This file is a part of the vllm-ascend project.
 #
 
+import ctypes
 import json
 import threading
 import unittest
@@ -22,6 +23,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 # isort: off
+import torch
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import mooncake_backend
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.session_tracker import (
@@ -30,12 +32,14 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.session_tr
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import KVTransferThread
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise import kv_transfer
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_transfer import (
+    KVCacheStoreLayerRecvingThread,
     KVCacheStoreLayerSendingThread,
     LayerBatchBuilder,
     _build_range_debug_payload,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import (
     LayerBlockRange,
+    LayerLoadTask,
     LayerRangeReqMeta,
     LayerTransferTask,
 )
@@ -454,6 +458,196 @@ class TestLayerwiseSessionTracker(unittest.TestCase):
         tracker.record_get_result("k0", ["r1"], succeeded=True)
         self.assertEqual(tracker.release_terminal({"r1"}), ["k0"])
         self.assertEqual(tracker.prepare_load_entries("r1", []), [])
+
+
+class TestMooncakeLayerLoadD2DDedup(unittest.TestCase):
+    @staticmethod
+    def _make_tensor_db_and_caches(num_blocks: int = 8):
+        k_caches = [torch.zeros((num_blocks, 4), dtype=torch.float32) for _ in range(2)]
+        v_caches = [torch.zeros((num_blocks, 4), dtype=torch.float32) for _ in range(2)]
+        entry_bytes = 4 * 4
+        database = ChunkedTokenDatabase([KeyMetadata("model", 0, 0, 0)], [16], None)
+        database.set_group_buffers(
+            {0: [k_caches[0].data_ptr(), v_caches[0].data_ptr(), k_caches[1].data_ptr(), v_caches[1].data_ptr()]},
+            {0: [entry_bytes] * 4},
+            {0: [entry_bytes] * 4},
+            group_num_layers={0: 2},
+            group_layer_cache_entry_offsets={0: [0, 2, 4]},
+        )
+        layer_cache_tensors = [[k_caches[0], v_caches[0]], [k_caches[1], v_caches[1]]]
+        builder = LayerBatchBuilder(
+            database,
+            page_size_bytes=entry_bytes * 4,
+            num_layers=2,
+            layer_cache_tensors=layer_cache_tensors,
+        )
+        return database, builder, k_caches, v_caches
+
+    @staticmethod
+    def _make_recv_thread(store, database, builder):
+        return KVCacheStoreLayerRecvingThread(
+            m_store=store,
+            token_database=database,
+            block_size=16,
+            tp_rank=0,
+            dcp_size=1,
+            page_size_bytes=builder.page_size_bytes,
+            ready_event=threading.Event(),
+            layer_load_finished_events=[threading.Event(), threading.Event()],
+            layer_save_finished_events=[threading.Event(), threading.Event()],
+            sync_save_events=[MagicMock(), MagicMock()],
+            num_layers=2,
+            group_builders=[builder],
+        )
+
+    def test_shared_prefix_load_deduplicates_dram_get_and_broadcasts_tensor_data(self):
+        database, builder, k_caches, v_caches = self._make_tensor_db_and_caches()
+        get_calls: list[list[str]] = []
+        payloads = {
+            "k0": torch.tensor([1.0, 2.0, 3.0, 4.0], dtype=torch.float32),
+            "k1": torch.tensor([5.0, 6.0, 7.0, 8.0], dtype=torch.float32),
+            "k2": torch.tensor([9.0, 10.0, 11.0, 12.0], dtype=torch.float32),
+        }
+
+        def fake_copy_get(keys, buffers, sizes, offsets):
+            get_calls.append(list(keys))
+            for key, buf_row, size_row, off_row in zip(keys, buffers, sizes, offsets, strict=True):
+                layer_scale = 1.0 if off_row[0] == 0 else 10.0
+                for seg_idx, (buf_ptr, seg_size) in enumerate(zip(buf_row, size_row, strict=True)):
+                    src = payloads[key] * (layer_scale + seg_idx)
+                    ctypes.memmove(buf_ptr, src.data_ptr(), seg_size)
+            return [sum(s) for s in sizes]
+
+        store = MagicMock()
+        store.batch_copy_get.side_effect = fake_copy_get
+        recv_thread = self._make_recv_thread(store, database, builder)
+
+        req1 = ReqMeta("r1", block_ids=[0, 1], block_hashes=[])
+        req1.load_block_keys = ["k0", "k1"]
+        req2 = ReqMeta("r2", block_ids=[2, 3, 4], block_hashes=[])
+        req2.load_block_keys = ["k0", "k1", "k2"]
+
+        seed_task = LayerTransferTask(
+            layer_id=0,
+            layer_idx_in_group=0,
+            block_ranges=[LayerBlockRange(req1, 0, 2), LayerBlockRange(req2, 0, 3)],
+            use_key_major_ranges=True,
+        )
+        shared = builder.build_shared(seed_task, is_save=False)
+        assert shared is not None
+        self.assertEqual(shared.block_keys, ["k0", "k1", "k2"])
+        self.assertEqual(shared.block_ids_arr.tolist(), [0, 1, 4])
+        self.assertEqual(shared.dup_src_list, [0, 1])
+        self.assertEqual(shared.dup_dst_list, [2, 3])
+        self.assertEqual(shared.dup_dependents, {0: [2], 1: [3]})
+
+        for layer_id in range(2):
+            task = LayerTransferTask(
+                layer_id=layer_id,
+                layer_idx_in_group=layer_id,
+                block_ranges=seed_task.block_ranges,
+                shared_block_data=shared,
+                use_key_major_ranges=True,
+                final_group_layer=(layer_id == 1),
+            )
+            load_task = LayerLoadTask(wait_for_save_layers=(), transfer_tasks=[task], layer_id=layer_id)
+            recv_thread.request_queue.put(load_task)
+            recv_thread._handle_range_layer_task(load_task)
+
+        self.assertEqual(get_calls, [["k0", "k1", "k2"], ["k0", "k1", "k2"]])
+        for layer_id in range(2):
+            self.assertTrue(torch.equal(k_caches[layer_id][2], k_caches[layer_id][0]))
+            self.assertTrue(torch.equal(v_caches[layer_id][2], v_caches[layer_id][0]))
+            self.assertTrue(torch.equal(k_caches[layer_id][3], k_caches[layer_id][1]))
+            self.assertTrue(torch.equal(v_caches[layer_id][3], v_caches[layer_id][1]))
+            self.assertFalse(torch.equal(k_caches[layer_id][4], torch.zeros(4)))
+        self.assertEqual(recv_thread._invalid_block_ids, set())
+
+    def test_shared_prefix_load_propagates_primary_failure_to_duplicate_dependents(self):
+        database, builder, k_caches, v_caches = self._make_tensor_db_and_caches()
+        get_calls: list[list[str]] = []
+
+        def fake_copy_get(keys, buffers, sizes, offsets):
+            get_calls.append(list(keys))
+            results = []
+            for key, buf_row, size_row in zip(keys, buffers, sizes, strict=True):
+                if key == "k0":
+                    results.append(-1)
+                    continue
+                for seg_idx, (buf_ptr, seg_size) in enumerate(zip(buf_row, size_row, strict=True)):
+                    src = torch.full((4,), float(seg_idx + 7), dtype=torch.float32)
+                    ctypes.memmove(buf_ptr, src.data_ptr(), seg_size)
+                results.append(sum(size_row))
+            return results
+
+        store = MagicMock()
+        store.batch_copy_get.side_effect = fake_copy_get
+        recv_thread = self._make_recv_thread(store, database, builder)
+
+        req1 = ReqMeta("r1", block_ids=[0, 1], block_hashes=[])
+        req1.load_block_keys = ["k0", "k1"]
+        req2 = ReqMeta("r2", block_ids=[2, 3], block_hashes=[])
+        req2.load_block_keys = ["k0", "k1"]
+
+        seed_task = LayerTransferTask(
+            layer_id=0,
+            layer_idx_in_group=0,
+            block_ranges=[LayerBlockRange(req1, 0, 2), LayerBlockRange(req2, 0, 2)],
+            use_key_major_ranges=True,
+        )
+        shared = builder.build_shared(seed_task, is_save=False)
+        assert shared is not None
+
+        for layer_id in range(2):
+            task = LayerTransferTask(
+                layer_id=layer_id,
+                layer_idx_in_group=layer_id,
+                block_ranges=seed_task.block_ranges,
+                shared_block_data=shared,
+                use_key_major_ranges=True,
+                final_group_layer=(layer_id == 1),
+            )
+            load_task = LayerLoadTask(wait_for_save_layers=(), transfer_tasks=[task], layer_id=layer_id)
+            recv_thread.request_queue.put(load_task)
+            recv_thread._handle_range_layer_task(load_task)
+
+        # Layer 0 probes k0 & k1; layer 1 skips failed k0 and probes k1 only.
+        self.assertEqual(get_calls, [["k0", "k1"], ["k1"]])
+        # Both primary block 0 and dependent duplicate block 2 are marked invalid.
+        self.assertEqual(recv_thread._invalid_block_ids, {0, 2})
+        # Succeeding primary key k1 is still broadcast to duplicate slot 3 across both layers.
+        for layer_id in range(2):
+            self.assertTrue(torch.equal(k_caches[layer_id][2], torch.zeros(4)))
+            self.assertTrue(torch.equal(k_caches[layer_id][3], k_caches[layer_id][1]))
+            self.assertTrue(torch.equal(v_caches[layer_id][3], v_caches[layer_id][1]))
+
+    def test_d2d_dedup_disabled_when_cache_tensors_missing_or_non_contiguous(self):
+        database, _, k_caches, v_caches = self._make_tensor_db_and_caches()
+        req1 = ReqMeta("r1", block_ids=[0, 1], block_hashes=[])
+        req1.load_block_keys = ["k0", "k1"]
+        req2 = ReqMeta("r2", block_ids=[2, 3], block_hashes=[])
+        req2.load_block_keys = ["k0", "k1"]
+        task = LayerTransferTask(
+            layer_id=0,
+            layer_idx_in_group=0,
+            block_ranges=[LayerBlockRange(req1, 0, 2), LayerBlockRange(req2, 0, 2)],
+            use_key_major_ranges=True,
+        )
+
+        for tensors in (None, [[k_caches[0], v_caches[0]], None]):
+            builder = LayerBatchBuilder(
+                database,
+                page_size_bytes=64,
+                num_layers=2,
+                layer_cache_tensors=tensors,
+            )
+            shared = builder.build_shared(task, is_save=False)
+            assert shared is not None
+            self.assertEqual(shared.block_keys, ["k0", "k1", "k0", "k1"])
+            self.assertEqual(shared.block_ids_arr.tolist(), [0, 1, 2, 3])
+            self.assertIsNone(shared.dup_src_list)
+            self.assertIsNone(shared.dup_dst_list)
+            self.assertIsNone(shared.dup_dependents)
 
 
 if __name__ == "__main__":
