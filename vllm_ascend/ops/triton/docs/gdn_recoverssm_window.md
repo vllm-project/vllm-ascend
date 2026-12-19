@@ -24,7 +24,8 @@ remain [verify](gdn_recoverssm_verify.md) and [commit](gdn_recoverssm_commit.md)
 
 ## Constraints
 
-A2, A3 and A5 share the projection capability. Dispatch depends on the
+A2, A3 and A5 share the Triton projection capability. When an adapter selects
+TileLang, its existing priority and implementation are unchanged. Triton dispatch depends on the
 local shapes, independent of model name or draft method. W ranges from 2
 through 8, with up to 128 local value heads. At least 128 row and value-head pairs amortize the extra launches.
 The verify wrapper also checks packed layouts, unit-stride offsets and gate

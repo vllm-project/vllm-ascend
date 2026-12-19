@@ -66,7 +66,8 @@ def _gdn_pack(
         n = tl.load(starts_ptr + b + 1) - first
         t = tl.arange(0, 8)
         k = tl.arange(0, 128)
-        pos = first + t
+        # An empty trailing row can start one past the last physical token.
+        pos = tl.where(t < n, first + t, 0)
         q = tl.load(q_ptr + pos[:, None] * SQ + h * 128 + k[None, :], t[:, None] < n, other=0.0).to(tl.float32)
         key = tl.load(k_ptr + pos[:, None] * SK + h * 128 + k[None, :], t[:, None] < n, other=0.0).to(tl.float32)
         q = q * tl.rsqrt(tl.sum(q * q, axis=1) + 1e-6)[:, None]
@@ -78,6 +79,7 @@ def _gdn_pack(
         j = i - ROWS * HK
         heads = tl.arange(0, BLOCK_H)
         valid = heads < HV
+        heads = tl.where(valid, heads, 0)
         x = tl.load(a_ptr + j * SA + heads, valid, other=0.0).to(tl.float32)
         x += tl.load(bias_ptr + heads, valid, other=0.0).to(tl.float32)
         neg_a = -tl.exp(tl.load(a_log_ptr + heads, valid, other=0.0).to(tl.float32))
@@ -156,8 +158,9 @@ def _gdn_solve(
         return
     page = tl.load(pages_ptr + b * SI).to(tl.int64)
     if page <= 0:
-        for tok in range(n):
-            tl.store(out_ptr + (bos + tok) * SO + h * 128 + v, 0.0)
+        for tok in tl.static_range(WINDOW):
+            if tok < n:
+                tl.store(out_ptr + (bos + tok) * SO + h * 128 + v, 0.0)
         return
     g = gates_ptr + bos * (2 * HV) + h
     p = projection_ptr + i * 2048
@@ -198,6 +201,8 @@ def verify_window(A_log, a, b, dt_bias, q, k, v, checkpoint, replay, starts, pag
     tokens, hk = q.shape[1:3]
     hv = v.shape[2]
     sizes = _scratch_sizes(rows, tokens, hk, hv)
+    # This buffer is stream-local and graph capture reuses its address on replay.
+    # A global cache could alias concurrent requests on different streams.
     scratch = torch.empty(sum(sizes), device=q.device, dtype=torch.float32)
     packed, projections, gram, gates = scratch.split(sizes)
     _gdn_pack[(rows * hk + tokens,)](

@@ -44,6 +44,8 @@ npu = pytest.fixture(npu_device, name="npu")
 def test_window_pages(npu, batch, hk, hv, window, graph_mode, state_dtype, record_property, monkeypatch):
     """Check strided QKV, mixed lengths, checkpoint ownership and dispatch."""
     lengths = [min(x, window) for x in [window, 3, 0, 1, 2, 4, 5, window, window, window] * 4]
+    if batch == 16:
+        lengths[batch - 1] = 0  # Offset equals T for the trailing empty row.
     offsets = list(accumulate(lengths[:batch], initial=0))
     pages = list(range(1, batch + 1))
     if batch >= 8:
