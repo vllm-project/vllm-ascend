@@ -35,6 +35,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import (
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import get_sharded_mamba_group_ids
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
+from vllm_ascend.distributed.kv_transfer.utils.utils import QOS_KEY
 from vllm_ascend.distributed.parallel_state import get_global_rank
 
 DEFAULT_GLOBAL_SEGMENT_SIZE = 1073741824  # 1.0 GiB
@@ -224,12 +225,8 @@ def _ssd_setup_kwargs(config: "MooncakeStoreConfig") -> dict[str, object]:
 def _validate_store_qos() -> None:
     """Validate the store QoS configured via ASCEND_GLOBAL_RESOURCE_CONFIG.
 
-    KV pool transfers go through the Mooncake store, whose HIXL QoS comes from
-    the ``store.comm_resource_config.qos`` field. The top-level
-    ``comm_resource_config.qos`` belongs to other HIXL users and is not
-    validated here. Only integers in [QOS_VALUE_MIN, QOS_VALUE_MAX] are
-    supported; an invalid value fails fast with a clear error instead of an
-    obscure failure inside the transfer engine.
+    HIXL looks up the literal key ``comm_resource_config.qos`` inside the
+    Store configuration. The same key at the top level belongs to P/D.
     """
     config_str = os.getenv("ASCEND_GLOBAL_RESOURCE_CONFIG")
     if not config_str:
@@ -239,17 +236,14 @@ def _validate_store_qos() -> None:
     except json.JSONDecodeError as e:
         raise ValueError(
             f"ASCEND_GLOBAL_RESOURCE_CONFIG is not valid JSON: {e}. "
-            'Expected e.g. \'{"store": {"comm_resource_config": {"qos": 3}}}\'.'
+            'Expected e.g. \'{"store": {"comm_resource_config.qos": 3}}\'.'
         ) from e
     if not isinstance(config, dict):
         return
     store_config = config.get("store")
-    if not isinstance(store_config, dict):
+    if not isinstance(store_config, dict) or QOS_KEY not in store_config:
         return
-    comm_resource_config = store_config.get("comm_resource_config")
-    if not isinstance(comm_resource_config, dict) or "qos" not in comm_resource_config:
-        return
-    qos = comm_resource_config["qos"]
+    qos = store_config[QOS_KEY]
     if isinstance(qos, bool) or not isinstance(qos, int) or not (QOS_VALUE_MIN <= qos <= QOS_VALUE_MAX):
         raise ValueError(
             f"Invalid store QoS {qos!r} in ASCEND_GLOBAL_RESOURCE_CONFIG "
@@ -266,15 +260,7 @@ def _validate_store_qos() -> None:
 
 
 def _inject_store_qos(extra_config: dict[str, Any] | None) -> None:
-    """Inject the QoS from kv_connector_extra_config into the
-    ``store.comm_resource_config.qos`` field of ASCEND_GLOBAL_RESOURCE_CONFIG.
-
-    The QoS is parsed from the connector's extra_config passed by the pool
-    worker; the call is a no-op when no qos is configured. Merges into the
-    existing config so other HIXL fields (protocol_desc, listen_port, ...)
-    are preserved. An explicit extra-config value overrides a qos already
-    present in the environment.
-    """
+    """Override only the Mooncake Store engine's HIXL QoS when explicitly configured."""
     qos = parse_qos_from_extra_config(extra_config)
     if qos is None:
         return
@@ -286,22 +272,20 @@ def _inject_store_qos(extra_config: dict[str, Any] | None) -> None:
         except json.JSONDecodeError as e:
             raise ValueError(
                 f"ASCEND_GLOBAL_RESOURCE_CONFIG is not valid JSON: {e}. "
-                'Expected e.g. \'{"store": {"comm_resource_config": {"qos": 3}}}\'.'
+                'Expected e.g. \'{"store": {"comm_resource_config.qos": 3}}\'.'
             ) from e
         if not isinstance(config, dict):
             raise ValueError(
                 "ASCEND_GLOBAL_RESOURCE_CONFIG must be a JSON object when qos_priority "
                 "is set in kv_connector_extra_config."
             )
-    store_config = config.setdefault("store", {})
+    # Preserve shared HIXL options when creating a separate Store configuration.
+    if "store" not in config:
+        config["store"] = {key: value for key, value in config.items() if key != QOS_KEY}
+    store_config = config["store"]
     if not isinstance(store_config, dict):
         raise ValueError("The 'store' field of ASCEND_GLOBAL_RESOURCE_CONFIG must be a JSON object.")
-    comm_resource_config = store_config.setdefault("comm_resource_config", {})
-    if not isinstance(comm_resource_config, dict):
-        raise ValueError(
-            "The 'store.comm_resource_config' field of ASCEND_GLOBAL_RESOURCE_CONFIG must be a JSON object."
-        )
-    existing_qos = comm_resource_config.get("qos")
+    existing_qos = store_config.get(QOS_KEY)
     if existing_qos is not None and existing_qos != qos:
         logger.warning(
             "Overriding store.comm_resource_config.qos=%s from ASCEND_GLOBAL_RESOURCE_CONFIG "
@@ -309,7 +293,7 @@ def _inject_store_qos(extra_config: dict[str, Any] | None) -> None:
             existing_qos,
             qos,
         )
-    comm_resource_config["qos"] = qos
+    store_config[QOS_KEY] = qos
     os.environ["ASCEND_GLOBAL_RESOURCE_CONFIG"] = json.dumps(config)
     logger.info(
         "Injected store.comm_resource_config.qos=%d from kv_connector_extra_config into ASCEND_GLOBAL_RESOURCE_CONFIG.",
@@ -369,16 +353,17 @@ class MooncakeBackend(Backend):
                     )
             if getattr(cache_config, "prefix_match_unit", None) is not None:
                 raise ValueError("Mooncake layerwise DCP does not support prefix_match_unit.")
-        mooncake_layerwise.validate_pp_groups(kv_cache_config, parallel)
+        pp_size = parallel.pipeline_parallel_size
+        owner_stages = mooncake_layerwise.get_pp_group_owner_stages(kv_cache_config, pp_size)
+        mooncake_layerwise.validate_pp_groups(kv_cache_config, parallel, owner_stages)
         if stacked_cp:
             namespace = mooncake_layerwise.stacked_cp_layout_namespace(vllm_config, kv_cache_config, grouped_block_size)
         else:
             namespace = mooncake_layerwise.layerwise_topology_namespace(vllm_config, kv_cache_config)
-        pp_size = parallel.pipeline_parallel_size
         pcp_sharded_group_ids = get_sharded_mamba_group_ids(kv_cache_config)
         if pp_size > 1:
             logger.info(
-                "Mooncake PP namespace=%s rank=%d pp_size=%d config_block_size=%s group_block_sizes=%s",
+                "Mooncake PP namespace=%s rank=%d pp_size=%d config_block_size=%s group_block_sizes=%s owners=%s",
                 namespace,
                 parallel.rank,
                 pp_size,
@@ -386,6 +371,7 @@ class MooncakeBackend(Backend):
                 [mooncake_layerwise.group_block_size_signature(g) for g in kv_cache_config.kv_cache_groups]
                 if kv_cache_config is not None
                 else [],
+                owner_stages,
             )
         if use_hybrid:
             layout = mooncake_layerwise.hybrid_layout_id(
@@ -404,12 +390,16 @@ class MooncakeBackend(Backend):
                     pp_rank=stage if pp_size > 1 else None,
                 )
 
-            return LayerwiseKeyBuilder(make_key, pp_size, pcp_size, pcp_sharded_group_ids, dcp_size)
+            return LayerwiseKeyBuilder(
+                make_key, pp_size, pcp_size, pcp_sharded_group_ids, dcp_size, owner_stages=owner_stages
+            )
 
         def make_single_group_key(group: int, block_hash: str, head: int, stage: int) -> str:
             return mooncake_layerwise.make_block_key(model_name, block_hash, head, namespace=namespace, pp_rank=stage)
 
-        return LayerwiseKeyBuilder(make_single_group_key, pp_size, pcp_size, pcp_sharded_group_ids, dcp_size)
+        return LayerwiseKeyBuilder(
+            make_single_group_key, pp_size, pcp_size, pcp_sharded_group_ids, dcp_size, owner_stages=owner_stages
+        )
 
     @classmethod
     def send_fence_backlog(cls) -> int:
@@ -813,9 +803,12 @@ class MooncakeBackend(Backend):
         keys: list[str],
         addrs: list[list[int]],
         sizes: list[list[int]],
+        session_ids: list[str] | None = None,
         *,
         memory_location: MemoryLocation | None = None,
     ) -> list[bool] | bool:
+        # session_ids (per-key session affinity) is a MemCache-only placement
+        # hint; mooncake placement is governed by its own replicate config.
         if memory_location is MemoryLocation.HOST:
             raise ValueError("Mooncake does not support Host pool transfers")
         self.ensure_initialized()

@@ -14,17 +14,24 @@ def validate_sparse_sfa_hif8(vllm_config, hif8_quant_layers) -> None:
     """Hardware and parallel-mode checks for ``--kv-cache-dtype hif8``.
 
     aclnnQuantSparseFlashMla (and the HIF8 quantize/dequantize chain) only
-    ships for Ascend 950PR/950DT. PCP/DCP gather flows would also have to
-    move the packed HIF8 payload; reject them until they are explicitly
-    qualified.
+    ships for Ascend 950PR/950DT. PCP is supported: the KV all-gather
+    exchanges the pre-quantization latent KV and every rank quantizes and
+    writes the gathered rows locally, so the HIF8 cache stays
+    rank-replicated like the bf16 latent cache. DCP is rejected: the DCP
+    attention dispatch does not cover the uint8 HIF8 cache layout or the
+    HIF8 quantization parameters.
     """
     if not get_current_hardware_profile().supports_weight_format(WeightFormat.HIF8):
         raise ValueError("--kv-cache-dtype hif8 (HIF8 C8 KV cache) requires Ascend 950PR/950DT products.")
     if not hif8_quant_layers:
         raise ValueError("--kv-cache-dtype hif8 requires ModelSlim QK_HIF8_PER_TENSOR layer recipes.")
     parallel_config = vllm_config.parallel_config
-    if parallel_config.prefill_context_parallel_size * parallel_config.decode_context_parallel_size > 1:
-        raise ValueError("--kv-cache-dtype hif8 does not support context parallel (PCP/DCP) yet.")
+    if parallel_config.decode_context_parallel_size > 1:
+        raise ValueError(
+            "--kv-cache-dtype hif8 does not support decode context parallel (DCP) yet: "
+            "the DCP attention dispatch does not cover the uint8 HIF8 cache layout "
+            "and quantization parameters."
+        )
 
 
 def _hif8_quant_scale_weight_loader(param: torch.Tensor, loaded_weight: torch.Tensor) -> None:

@@ -14,7 +14,6 @@ from vllm.triton_utils import tl, triton
         "num_tokens",
         "num_actual_reqs",
         "num_actual_tokens",
-        "skip_update",
     ]
 )
 def _build_c2_ring_metadata_kernel(
@@ -33,7 +32,6 @@ def _build_c2_ring_metadata_kernel(
     num_tokens,
     num_actual_reqs,
     num_actual_tokens,
-    skip_update,
     query_start_stride,
     seq_lens_stride,
     position_stride,
@@ -73,13 +71,13 @@ def _build_c2_ring_metadata_kernel(
     ).to(tl.int32)
     query_lens = ends - starts
     used = tl.maximum(tl.minimum(ends, num_actual_tokens) - starts, 0)
-    live = reqs < num_actual_reqs
-    used = tl.where(live & (skip_update == 0), used, 0)
     first_blocks = tl.load(
         block_table_ptr + reqs * block_table_row_stride + 0 * block_table_col_stride,
         mask=req_mask,
         other=0,
     ).to(tl.int32)
+    live = (reqs < num_actual_reqs) & (first_blocks > 0)
+    used = tl.where(live, used, 0)
     ring0 = tl.maximum(seq_lens - query_lens, 0)
     ring4 = tl.where(used > 0, first_blocks, 0)
     tl.store(
@@ -117,7 +115,27 @@ def _build_c2_ring_metadata_kernel(
     ).to(tl.int64)
     valid_end = tl.load(query_start_loc_ptr + num_actual_reqs * query_start_stride).to(tl.int32)
     valid_end = tl.minimum(valid_end, num_actual_tokens)
-    complete = token_mask & (tokens < valid_end) & ((positions % 2) == 1) & (skip_update == 0)
+    lo = tl.zeros([TOKEN_BLOCK], dtype=tl.int32)
+    hi = tl.full([TOKEN_BLOCK], num_actual_reqs, dtype=tl.int32)
+    search_span = num_actual_reqs
+    while search_span > 0:
+        mid = (lo + hi) // 2
+        mid_mask = token_mask & (mid < num_actual_reqs)
+        end_mid = tl.load(
+            query_start_loc_ptr + (mid + 1) * query_start_stride,
+            mask=mid_mask,
+            other=0,
+        ).to(tl.int32)
+        go_right = mid_mask & (tokens >= end_mid)
+        lo = tl.where(go_right, mid + 1, lo)
+        hi = tl.where(go_right, hi, mid)
+        search_span = search_span // 2
+    token_req_block = tl.load(
+        block_table_ptr + lo * block_table_row_stride + 0 * block_table_col_stride,
+        mask=token_mask & (lo < num_actual_reqs),
+        other=0,
+    ).to(tl.int32)
+    complete = token_mask & (tokens < valid_end) & ((positions % 2) == 1) & (token_req_block > 0)
     source_positions = tl.where(complete, positions - 1, 0)
     tl.store(
         complete_mask_ptr + tokens * complete_stride,
@@ -152,7 +170,6 @@ def build_c2_ring_metadata(
     num_actual_reqs: int,
     num_actual_tokens: int,
     *,
-    skip_update: bool,
     ring_metadata_output: torch.Tensor,
     complete_mask_output: torch.Tensor,
     source_positions_output: torch.Tensor,
@@ -200,7 +217,6 @@ def build_c2_ring_metadata(
         num_tokens,
         num_actual_reqs,
         num_actual_tokens,
-        int(skip_update),
         query_start_loc.stride(0),
         seq_lens.stride(0),
         positions.stride(0),
