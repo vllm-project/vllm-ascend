@@ -13,6 +13,9 @@ import torch
 import torch.nn.functional as F
 from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import get_forward_context, is_forward_context_available
+
+_QWEN4_RL_ALIGNMENT = __import__("os").environ.get("QWEN4_RL_ALIGNMENT") == "1"
+
 from vllm.logger import logger
 from vllm.model_executor.utils import refill_derived
 from vllm.models.qwen4_exp.amd.hyperconnection import GatedResidual
@@ -287,19 +290,27 @@ class AscendTextGatedResidual(GatedResidual):
         else:
             w_down = down.weight.detach()
             w_gate = None
-        outputs = torch.ops.cann_ops_transformer.text_gated_residual(
-            hidden_states.unsqueeze(0),
-            w_down,
-            self.input_mix_weight_up.weight.detach(),
-            w_gate=w_gate,
-            channels=self.hc_count,
-            gamma=self._textgr_gamma,
-            eps=self.config.rms_norm_eps,
-            need_backward=False,
-        )
-        mixed = outputs[0]
-        injection = outputs[1].squeeze(0) if self.use_combine else None
-        return hidden_states, mixed.squeeze(0), injection
+        if _QWEN4_RL_ALIGNMENT:
+            mixed, inject = torch.ops.q4_a5.textgr_capped(
+                hidden_states, w_down, self.input_mix_weight_up.weight.detach(), w_gate,
+                self._textgr_gamma, self.hc_count, self.config.rms_norm_eps, 128,
+            )
+            injection = inject if self.use_combine else None
+            return hidden_states, mixed, injection
+        else:
+            outputs = torch.ops.cann_ops_transformer.text_gated_residual(
+                hidden_states.unsqueeze(0),
+                w_down,
+                self.input_mix_weight_up.weight.detach(),
+                w_gate=w_gate,
+                channels=self.hc_count,
+                gamma=self._textgr_gamma,
+                eps=self.config.rms_norm_eps,
+                need_backward=False,
+            )
+            mixed = outputs[0]
+            injection = outputs[1].squeeze(0) if self.use_combine else None
+            return hidden_states, mixed.squeeze(0), injection
 
     def combine_and_mix(self, hidden_states, prev_block_output, prev_injection):
         if not getattr(self, "_textgr_enabled", True):
@@ -344,3 +355,178 @@ def prepare_model_textgr_weights(model: torch.nn.Module) -> None:
                 nz_bytes += sum(weight.untyped_storage().nbytes() for weight in (nz_down, nz_up))
     if nz_modules:
         logger.info("Prepared TextGR FRACTAL_NZ copies for %d modules (%d bytes)", nz_modules, nz_bytes)
+
+
+if _QWEN4_RL_ALIGNMENT:
+    from pathlib import Path
+    from typing import Optional
+
+    @lru_cache(maxsize=1)
+    def build_qwen4_textgr_chunks():
+        import torch_npu  # noqa: F401
+        from cann_ops_transformer.ops.mhc.text_gated_residual.text_gated_residual import (
+            text_gated_residual_op_builder,
+        )
+        from torch.utils.cpp_extension import load
+
+        cfg = text_gated_residual_op_builder
+        cfg.ensure_initialized()
+        return load(
+            name="_vllm_ascend_textgr_chunks",
+            sources=[str(Path(__file__).with_name("textgr_chunks.cpp"))],
+            extra_include_paths=cfg.get_absolute_paths(cfg.include_paths()),
+            extra_cflags=cfg.cxx_args(),
+            extra_ldflags=cfg.extra_ldflags(),
+            verbose=True,
+        )
+
+    @lru_cache(maxsize=1)
+    def _qwen4_textgr_operator():
+        from importlib import import_module
+        from importlib.util import find_spec
+
+        module = f"{__package__}._vllm_ascend_textgr_chunks"
+        if find_spec(module) is not None:
+            return import_module(module).forward
+        return build_qwen4_textgr_chunks().forward
+
+    def _qwen4_textgr_forward(*args):
+        return _qwen4_textgr_operator()(*args)
+
+    @lru_cache(maxsize=128)
+    def qwen4_pack_wide(layout):
+        """Preserve 128- and 512-row arithmetic and group only the 1K–8K prompt tiles."""
+        result = []
+        index = 0
+        while index < len(layout):
+            offset, count, pad, width = layout[index]
+            index += 1
+            if width < 1024:
+                result.append((offset, count, pad, width))
+                continue
+            end = offset + count
+            while index < len(layout) and layout[index][0] == end and layout[index][3] >= 1024:
+                end += layout[index][1]
+                index += 1
+            while offset < end:
+                real = min(8192, end - offset)
+                target = max(1024, 1 << (real - 1).bit_length())
+                result.append((offset, real, 0, target))
+                offset += real
+        return tuple(result)
+
+    @lru_cache(maxsize=64)
+    def _qwen4_textgr_plan(spans, rows):
+        """Return (packed row, real count, left padding, canonical width); width 0 uses 128-row caps."""
+        if spans is None:
+            return ()
+        parts = []
+        packed = 0
+        for start, count, cut in spans:
+            if min(start, count, cut) < 0:
+                raise ValueError("Invalid prompt span")
+            # Short prompts and all generated rows use the established 128-row kernel.
+            wide_end = cut // 512 * 512
+            left, end = start, min(start + count, wide_end)
+            while left < end:
+                # Pick the same tile from the complete prompt for both full and interrupted prefill.
+                block_start = left // 8192 * 8192
+                remaining = wide_end - block_start
+                tile = 8192
+                while tile >= 512:
+                    if remaining >= tile:
+                        if left < block_start + tile:
+                            break
+                        block_start += tile
+                        remaining -= tile
+                    tile //= 2
+                size = min(end, block_start + tile) - left
+                if tile < 512 or size <= 0:
+                    raise ValueError("Invalid native prompt tile boundary")
+                parts.append((packed + left - start, size, left - block_start, tile))
+                left += size
+            packed += count
+        if packed > rows:
+            raise ValueError("Scheduled rows exceed the hidden state tensor")
+        if not parts:
+            return ()
+        layout = []
+        cursor = 0
+        for offset, count, pad, tile in parts:
+            if cursor < offset:
+                layout.append((cursor, offset - cursor, 0, 0))
+            layout.append((offset, count, pad, tile))
+            cursor = offset + count
+        if cursor < rows:
+            layout.append((cursor, rows - cursor, 0, 0))
+
+        return qwen4_pack_wide(tuple(layout))
+
+    def _execute_qwen4_textgr(x, down, up, gate, gamma, channels, eps, save, layout):
+
+        parts = []
+        for offset, count, pad, width in layout:
+            block = x[:, offset : offset + count].contiguous()
+            if width:
+                if count != width:
+                    block = F.pad(block, (0, 0, pad, width - count - pad))
+                values = torch.ops.cann_ops_transformer.text_gated_residual(
+                    block, down, up, w_gate=gate, channels=channels, gamma=gamma, eps=eps, need_backward=save
+                )
+                if count != width:
+                    values = tuple(v[:, pad : pad + count] if v.numel() else v for v in values)
+            else:
+                values = _qwen4_textgr_forward(block, down, up, gate, gamma, channels, eps, save)
+            parts.append(values)
+        if len(parts) == 1:
+            return parts[0]
+        return tuple(
+            torch.cat(tensors, 1) if tensors[0].numel() else tensors[0]
+            for tensors in zip(*parts, strict=True)
+        )
+
+    @torch.library.custom_op("q4_a5::textgr_capped", mutates_args=(), device_types="npu")
+    def qwen4_textgr_capped(
+        x: torch.Tensor,
+        down: torch.Tensor,
+        up: torch.Tensor,
+        gate: Optional[torch.Tensor],
+        gamma: torch.Tensor,
+        channels: int,
+        eps: float,
+        cap: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        def evaluate(rows):
+            outputs = torch.ops.cann_ops_transformer.text_gated_residual(
+                rows.unsqueeze(0),
+                down,
+                up,
+                w_gate=gate,
+                channels=channels,
+                gamma=gamma,
+                eps=eps,
+                need_backward=False,
+            )
+            return outputs[0].squeeze(0), outputs[1].squeeze(0) if gate is not None else x.new_empty((0,))
+
+        if x.shape[0] == 0:
+            return _qwen4_textgr_shapes(x, down, up, gate, gamma, channels, eps, cap)
+        from vllm_ascend.ascend_forward_context import qwen4_scheduled_rows
+
+        layout = _qwen4_textgr_plan(qwen4_scheduled_rows.get(), x.shape[0])
+        if not layout and x.shape[0] <= cap:
+            return evaluate(x)
+        rows = x.contiguous().unsqueeze(0)
+        if layout:
+            mixed, inject, *_ = _execute_qwen4_textgr(
+                rows, down, up, gate, gamma, channels, eps, False, layout
+            )
+        else:
+            mixed, inject, *_ = _qwen4_textgr_forward(rows, down, up, gate, gamma, channels, eps, False)
+        return mixed[0], inject[0] if gate is not None else x.new_empty((0,))
+
+    @qwen4_textgr_capped.register_fake
+    def _qwen4_textgr_shapes(x, down, up, gate, gamma, channels, eps, cap):
+        return x.new_empty((x.shape[0], x.shape[1] // channels)), (
+            x.new_empty((x.shape[0], channels)) if gate is not None else x.new_empty((0,))
+        )

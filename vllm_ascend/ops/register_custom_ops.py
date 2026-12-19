@@ -15,6 +15,9 @@ from vllm_ascend.ops.rotary_embedding import rope_forward_oot
 from vllm_ascend.ops.triton.muls_add import muls_add_triton
 
 
+
+_QWEN4_RL_ALIGNMENT = __import__("os").environ.get("QWEN4_RL_ALIGNMENT") == "1"
+
 def _get_ep_local_sizes(dp_metadata, ep_group) -> list[int] | None:
     """Return the SP token layout when the MoE runner installed it."""
     if dp_metadata is None:
@@ -181,6 +184,14 @@ def _tensor_model_parallel_all_reduce_inplace(tensor: torch.Tensor) -> None:
         if reduced is not tensor:
             tensor.copy_(reduced)
         return
+    if _QWEN4_RL_ALIGNMENT:
+        if (tp_group.world_size == 4 and tensor.dtype == torch.bfloat16
+                and tensor.ndim == 2 and tensor.shape[1] == 2048 and tensor.shape[0] > 1024):
+            for block in tensor.split(2048, dim=0):
+                parts = block.split(1024, dim=0) if 1024 < block.shape[0] < 2048 else (block,)
+                for part in parts:
+                    torch.distributed.all_reduce(part, group=tp_group.device_group)
+            return
     torch.distributed.all_reduce(tensor, group=tp_group.device_group)
 
 

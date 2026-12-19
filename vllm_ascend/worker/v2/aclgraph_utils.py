@@ -51,6 +51,9 @@ from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.utils import communicator_switch
 
 
+
+_QWEN4_RL_ALIGNMENT = __import__("os").environ.get("QWEN4_RL_ALIGNMENT") == "1"
+
 def _get_graph_update_backend(
     attn_groups: list[list[AttentionGroup]],
 ) -> type[AttentionBackend]:
@@ -237,18 +240,37 @@ class ModelWithContext(nn.Module):
         if self.is_draft_model_prefill:
             _EXTRA_CTX.is_draft_model_prefill = True
 
-        try:
-            if self.device_metadata is not None:
-                self.device_metadata.begin_forward()
-            return self.original_model(*args, **kwargs)
-        finally:
-            # Breakable PIECEWISE records metadata events before capture.
-            # run_pw_graph retires unused producers after the last segment closes.
-            if self.device_metadata is not None and (
-                forward_context.cudagraph_runtime_mode != CUDAGraphMode.PIECEWISE
-                or not BreakableCUDAGraphCapture.is_active()
-            ):
-                self.device_metadata.finish()
+        if _QWEN4_RL_ALIGNMENT:
+            try:
+                if self.device_metadata is not None:
+                    self.device_metadata.begin_forward()
+                from vllm_ascend.models.qwen4_exp.gbsa import qwen4_decode_scope
+                token = qwen4_decode_scope.set({})
+                try:
+                    return self.original_model(*args, **kwargs)
+                finally:
+                    qwen4_decode_scope.reset(token)
+            finally:
+                # Breakable PIECEWISE records metadata events before capture.
+                # run_pw_graph retires unused producers after the last segment closes.
+                if self.device_metadata is not None and (
+                    forward_context.cudagraph_runtime_mode != CUDAGraphMode.PIECEWISE
+                    or not BreakableCUDAGraphCapture.is_active()
+                ):
+                    self.device_metadata.finish()
+        else:
+            try:
+                if self.device_metadata is not None:
+                    self.device_metadata.begin_forward()
+                return self.original_model(*args, **kwargs)
+            finally:
+                # Breakable PIECEWISE records metadata events before capture.
+                # run_pw_graph retires unused producers after the last segment closes.
+                if self.device_metadata is not None and (
+                    forward_context.cudagraph_runtime_mode != CUDAGraphMode.PIECEWISE
+                    or not BreakableCUDAGraphCapture.is_active()
+                ):
+                    self.device_metadata.finish()
 
     def get_original_model(self):
         return self.original_model

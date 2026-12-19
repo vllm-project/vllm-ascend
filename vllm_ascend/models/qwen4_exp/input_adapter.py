@@ -24,6 +24,9 @@ from .gbsa import GBSA_COMPRESS_RATIO, GBSA_PAGE_SIZE, resolve_qsa_kv_layout
 from .lightning_indexer import can_pair_mxfp4_indexer_pages, request_batched_decode_width
 from .qsa_quantization import INDEXER_HEAD_DIM, INDEXER_METADATA_FIELDS, indexer_quant_mode
 
+
+_QWEN4_RL_ALIGNMENT = __import__("os").environ.get("QWEN4_RL_ALIGNMENT") == "1"
+
 _QLI_READ64_MANAGER_TOKENS = 1792
 
 
@@ -241,42 +244,87 @@ class Qwen4ExpPreparedInputAdapter:
     ) -> None:
         """Attach QSA schedules to model metadata before graph replay."""
         prepared_this_step: dict[tuple[object, ...], Any] = {}
-        for layer in self._layers:
-            main = metadata.get(layer.layer_name)
-            raw = metadata.get(layer.indexer.raw_key_cache.prefix)
-            compressed = metadata.get(layer.indexer.compressed_key_cache.prefix)
-            if main is None or raw is None or compressed is None:
-                continue
-            if getattr(main, "qsa_dcp_batches", None) is not None:
-                # Each gathered view uses its own request boundaries and page table.
-                continue
-            if getattr(layer.indexer, "use_qli_read64", False):
-                compressed.qsa_qli_read_block_table = self._prepare_qli_read_table(
-                    layer, main, compressed, prepared_this_step
-                )
-            self._prepare_lightning(
-                layer,
-                compressed,
-                full_graph=full_graph,
-                prepared_this_step=prepared_this_step,
-            )
-            # Mixed Prefill/Decode dispatch slices GBSA rows dynamically.  Keep
-            # its existing per-span fallback; the hot decode-only path has no
-            # host request plan and can safely reuse one prepared schedule.
-            # HiSparse prepares GBSA against the pages produced by the connector.
-            if (
-                getattr(main, "qsa_request_plan", None) is None
-                and getattr(main, "c8_prefill_kv_length", None) is None
-                and getattr(layer, "hisparse_cache", None) is None
-            ):
-                self._prepare_gbsa(
+        if _QWEN4_RL_ALIGNMENT:
+            for layer in self._layers:
+                main = metadata.get(layer.layer_name)
+                raw = metadata.get(layer.indexer.raw_key_cache.prefix)
+                compressed = metadata.get(layer.indexer.compressed_key_cache.prefix)
+                if main is None or raw is None or compressed is None:
+                    continue
+                if getattr(main, "qsa_dcp_batches", None) is not None:
+                    # Each gathered view uses its own request boundaries and page table.
+                    continue
+                from vllm_ascend.ascend_forward_context import qwen4_captured_geometry, qwen4_replay_key, qwen4_dense_replay_metadata
+                active = qwen4_replay_key.get()
+                private = active is not None and (active, id(layer)) in qwen4_captured_geometry
+                if private and qwen4_dense_replay_metadata.get() and not _layer_indexer_quant_mode(layer):
+                    continue
+                if getattr(layer.indexer, "use_qli_read64", False):
+                    compressed.qsa_qli_read_block_table = self._prepare_qli_read_table(
+                        layer, main, compressed, prepared_this_step
+                    )
+                self._prepare_lightning(
                     layer,
-                    main,
-                    raw,
+                    compressed,
                     full_graph=full_graph,
-                    kv_format=layer_kv_format(layer),
                     prepared_this_step=prepared_this_step,
                 )
+                if private:
+                    continue
+                # Mixed Prefill/Decode dispatch slices GBSA rows dynamically.  Keep
+                # its existing per-span fallback; the hot decode-only path has no
+                # host request plan and can safely reuse one prepared schedule.
+                # HiSparse prepares GBSA against the pages produced by the connector.
+                if (
+                    getattr(main, "qsa_request_plan", None) is None
+                    and getattr(main, "c8_prefill_kv_length", None) is None
+                    and getattr(layer, "hisparse_cache", None) is None
+                ):
+                    self._prepare_gbsa(
+                        layer,
+                        main,
+                        raw,
+                        full_graph=full_graph,
+                        kv_format=layer_kv_format(layer),
+                        prepared_this_step=prepared_this_step,
+                    )
+        else:
+            for layer in self._layers:
+                main = metadata.get(layer.layer_name)
+                raw = metadata.get(layer.indexer.raw_key_cache.prefix)
+                compressed = metadata.get(layer.indexer.compressed_key_cache.prefix)
+                if main is None or raw is None or compressed is None:
+                    continue
+                if getattr(main, "qsa_dcp_batches", None) is not None:
+                    # Each gathered view uses its own request boundaries and page table.
+                    continue
+                if getattr(layer.indexer, "use_qli_read64", False):
+                    compressed.qsa_qli_read_block_table = self._prepare_qli_read_table(
+                        layer, main, compressed, prepared_this_step
+                    )
+                self._prepare_lightning(
+                    layer,
+                    compressed,
+                    full_graph=full_graph,
+                    prepared_this_step=prepared_this_step,
+                )
+                # Mixed Prefill/Decode dispatch slices GBSA rows dynamically.  Keep
+                # its existing per-span fallback; the hot decode-only path has no
+                # host request plan and can safely reuse one prepared schedule.
+                # HiSparse prepares GBSA against the pages produced by the connector.
+                if (
+                    getattr(main, "qsa_request_plan", None) is None
+                    and getattr(main, "c8_prefill_kv_length", None) is None
+                    and getattr(layer, "hisparse_cache", None) is None
+                ):
+                    self._prepare_gbsa(
+                        layer,
+                        main,
+                        raw,
+                        full_graph=full_graph,
+                        kv_format=layer_kv_format(layer),
+                        prepared_this_step=prepared_this_step,
+                    )
 
     def _prepare_qli_read_table(
         self, layer: Any, main: Any, compressed: Any, prepared_this_step: dict[tuple[object, ...], Any]

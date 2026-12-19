@@ -66,6 +66,9 @@ from vllm_ascend.ops.triton.qwen4_exp.fused_gdn_prepare import fused_gdn_prepare
 from vllm_ascend.ops.triton.qwen4_exp.gdn_layer_norm_scatter import gdn_layer_norm_scatter_npu
 from vllm_ascend.utils import npu_stream_switch
 
+
+_QWEN4_RL_ALIGNMENT = __import__("os").environ.get("QWEN4_RL_ALIGNMENT") == "1"
+
 _PACKED_CONV_WEIGHT_NAME = "ascend_conv1d_weight"
 _GDN_BA_STREAM: torch.npu.Stream | None = None
 
@@ -1193,192 +1196,243 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             core_attn_out_decode = None
 
         # 2.3: Process the remaining part
-        if attn_metadata.num_prefills > 0:
-            prefill_query_start_loc = attn_metadata.prefill_query_start_loc
-            prefill_state_indices = attn_metadata.prefill_state_indices
-            prefill_has_initial_state = attn_metadata.prefill_has_initial_state
-            assert prefill_query_start_loc is not None
-            assert prefill_state_indices is not None
-            assert prefill_has_initial_state is not None
-            assert a_non_spec is not None
-            assert b_non_spec is not None
-            if split_non_spec:
-                if not split_conv:
-                    query_non_spec = query_non_spec[:, num_decode_tokens:]
-                    key_non_spec = key_non_spec[:, num_decode_tokens:]
-                    value_non_spec = value_non_spec[:, num_decode_tokens:]
-                a_non_spec = a_non_spec[num_decode_tokens:]
-                b_non_spec = b_non_spec[num_decode_tokens:]
-
-            # Both fused prefill kernels (torch_npu.npu_chunk_gated_delta_rule and
-            # fla_npu's chunk_gated_delta_rule_fwd) only support bfloat16 inputs.
-            # Gate on the model dtype so fp16 models (e.g. ColQwen3.5) fall back
-            # to the Triton pipeline instead of hitting an aclnn dtype error.
-            use_checkpoint_prefill = (
-                getattr(self, "_ascend_internal_checkpoint_enabled", False) and self._exports_checkpoints
-            )
-            supports_fused_prefill = (
-                query_non_spec.dtype == torch.bfloat16
-                and not use_checkpoint_prefill
-                and (head_sharded_pcp or get_pcp_group().world_size == 1)
-            )
-            use_fla_gdn_prefill = supports_fused_prefill and get_current_hardware_profile().supports(
-                HardwareCapability.FLA_GDN_PREFILL
-            )
-            fla_gdn_prefill_op = _get_fla_gdn_prefill_op() if use_fla_gdn_prefill else None
-            use_chunk32 = fla_gdn_prefill_op is not None and get_current_hardware_profile().supports(
-                HardwareCapability.FLA_GDN_PREFILL_CHUNK32
-            )
-            if not use_chunk32 and (use_recoverssm or (split_non_spec and not fuse_recurrent)):
-                # RecoverSSM already prepared the non-spec gates. Without spec
-                # decode, prefill reuses the suffix of the ordinary gates.
-                assert g_non_spec is not None and beta_non_spec is not None
+        if _QWEN4_RL_ALIGNMENT:
+            if attn_metadata.num_prefills > 0:
+                prefill_query_start_loc = attn_metadata.prefill_query_start_loc
+                prefill_state_indices = attn_metadata.prefill_state_indices
+                prefill_has_initial_state = attn_metadata.prefill_has_initial_state
+                assert prefill_query_start_loc is not None
+                assert prefill_state_indices is not None
+                assert prefill_has_initial_state is not None
+                assert a_non_spec is not None
+                assert b_non_spec is not None
                 if split_non_spec:
-                    g_non_spec = g_non_spec[:, num_decode_tokens:]
-                    beta_non_spec = beta_non_spec[:, num_decode_tokens:]
-            else:
-                g_non_spec, beta_non_spec = DeviceOperator.fused_gdn_gating(
-                    self.A_log,
-                    a_non_spec.contiguous(),
-                    b_non_spec.contiguous(),
-                    self.dt_bias,
-                    # Chunk32 applies sigmoid internally.
-                    output_raw_beta=use_chunk32,
+                    if not split_conv:
+                        query_non_spec = query_non_spec[:, num_decode_tokens:]
+                        key_non_spec = key_non_spec[:, num_decode_tokens:]
+                        value_non_spec = value_non_spec[:, num_decode_tokens:]
+                    a_non_spec = a_non_spec[num_decode_tokens:]
+                    b_non_spec = b_non_spec[num_decode_tokens:]
+                core_attn_out_non_spec = qwen4_gdn_packet_forward(
+                    query_non_spec, key_non_spec, value_non_spec, a_non_spec, b_non_spec,
+                    prefill_query_start_loc, prefill_state_indices, prefill_has_initial_state,
+                    ssm_state, recurrent_fusion_kwargs, self, getattr(attn_metadata, 'q4_recur_layout', None),
+                    getattr(attn_metadata, 'q4_phase_plan', None),
                 )
-            # The built-in fused operator is NPU-only. Keep CPU/unit-test
-            # dispatch on the Triton-compatible path even when its availability
-            # probe was cached globally.
-            use_fused_chunk = (
-                fla_gdn_prefill_op is None
-                and supports_fused_prefill
-                and query_non_spec.device.type != "cpu"
-                and AscendGatedDeltaNetAttention._probe_fused_chunk()
-            )
-            # Keep the same numerical recurrence on cold requests and
-            # cache-hit tails, even when the tail creates no new checkpoint.
-            if use_checkpoint_prefill:
-                initial_state = gather_ssm_states(ssm_state, prefill_state_indices, prefill_has_initial_state)
-                core_attn_out_non_spec, last_recurrent_state = run_gdn_checkpoint_prefill(
-                    self,
-                    attn_metadata,
-                    raw_prefill_qkv,
-                    query_non_spec,
-                    key_non_spec,
-                    value_non_spec,
-                    g_non_spec,
-                    beta_non_spec,
-                    initial_state,
-                )
-                scatter_ssm_states_(ssm_state, prefill_state_indices, last_recurrent_state.to(ssm_state.dtype))
-            elif fla_gdn_prefill_op is not None:
-                initial_state = gather_ssm_states(
+                if split_non_spec:
+                    core_attn_out_non_spec = torch.cat(
+                        [core_attn_out_decode, core_attn_out_non_spec],
+                        dim=1,
+                    )
+            elif attn_metadata.num_decodes > 0:
+                actual_seq_lengths = attn_metadata.non_spec_decode_metadata.actual_seq_lengths
+                if not fuse_recurrent:
+                    query_non_spec = l2norm_fwd(query_non_spec)
+                    key_non_spec = l2norm_fwd(key_non_spec)
+                core_attn_out_non_spec = recurrent_gated_delta_rule(
+                    query_non_spec.squeeze(0),
+                    key_non_spec.squeeze(0),
+                    value_non_spec.squeeze(0),
                     ssm_state,
-                    prefill_state_indices,
-                    prefill_has_initial_state,
-                )
-                (core_attn_out_non_spec, last_recurrent_state) = DeviceOperator.fla_gdn_prefill(
-                    q=query_non_spec,
-                    k=key_non_spec,
-                    v=value_non_spec,
-                    g=g_non_spec,
-                    beta=beta_non_spec,
-                    initial_state=initial_state,
+                    g=g_non_spec.squeeze(0) if g_non_spec is not None else g_non_spec,
+                    beta=beta_non_spec.squeeze(0) if beta_non_spec is not None else beta_non_spec,
                     scale=key_non_spec.shape[-1] ** -0.5,
-                    prebuilt_meta=attn_metadata.non_spec_prefill_metadata.chunk,
-                    fused_fwd=fla_gdn_prefill_op,
+                    actual_seq_lengths=actual_seq_lengths,
+                    ssm_state_indices=_flatten_recurrent_state_indices(
+                        non_spec_state_indices_tensor,
+                        num_decode_tokens,
+                    ),
+                    **recurrent_fusion_kwargs,
+                ).unsqueeze(0)
+            else:
+                core_attn_out_non_spec, last_recurrent_state = None, None
+        else:
+            if attn_metadata.num_prefills > 0:
+                prefill_query_start_loc = attn_metadata.prefill_query_start_loc
+                prefill_state_indices = attn_metadata.prefill_state_indices
+                prefill_has_initial_state = attn_metadata.prefill_has_initial_state
+                assert prefill_query_start_loc is not None
+                assert prefill_state_indices is not None
+                assert prefill_has_initial_state is not None
+                assert a_non_spec is not None
+                assert b_non_spec is not None
+                if split_non_spec:
+                    if not split_conv:
+                        query_non_spec = query_non_spec[:, num_decode_tokens:]
+                        key_non_spec = key_non_spec[:, num_decode_tokens:]
+                        value_non_spec = value_non_spec[:, num_decode_tokens:]
+                    a_non_spec = a_non_spec[num_decode_tokens:]
+                    b_non_spec = b_non_spec[num_decode_tokens:]
+
+                # Both fused prefill kernels (torch_npu.npu_chunk_gated_delta_rule and
+                # fla_npu's chunk_gated_delta_rule_fwd) only support bfloat16 inputs.
+                # Gate on the model dtype so fp16 models (e.g. ColQwen3.5) fall back
+                # to the Triton pipeline instead of hitting an aclnn dtype error.
+                use_checkpoint_prefill = (
+                    getattr(self, "_ascend_internal_checkpoint_enabled", False) and self._exports_checkpoints
                 )
-                scatter_ssm_states_(
-                    ssm_state,
-                    prefill_state_indices,
-                    last_recurrent_state.to(ssm_state.dtype).contiguous(),
+                supports_fused_prefill = (
+                    query_non_spec.dtype == torch.bfloat16
+                    and not use_checkpoint_prefill
+                    and (head_sharded_pcp or get_pcp_group().world_size == 1)
                 )
-            elif use_fused_chunk:
-                # Gather only the selected rows. Generic advanced indexing first
-                # materializes the complete cache when ssm_state has a padded
-                # batch stride under the hybrid KV-cache manager.
-                initial_state = gather_ssm_states(
-                    ssm_state,
-                    prefill_state_indices,
-                    prefill_has_initial_state,
-                    output_dtype=torch.bfloat16,
+                use_fla_gdn_prefill = supports_fused_prefill and get_current_hardware_profile().supports(
+                    HardwareCapability.FLA_GDN_PREFILL
                 )
-                core_attn_out_non_spec, last_recurrent_state = (
-                    AscendGatedDeltaNetAttention._chunk_gated_delta_rule_fused(
+                fla_gdn_prefill_op = _get_fla_gdn_prefill_op() if use_fla_gdn_prefill else None
+                use_chunk32 = fla_gdn_prefill_op is not None and get_current_hardware_profile().supports(
+                    HardwareCapability.FLA_GDN_PREFILL_CHUNK32
+                )
+                if not use_chunk32 and (use_recoverssm or (split_non_spec and not fuse_recurrent)):
+                    # RecoverSSM already prepared the non-spec gates. Without spec
+                    # decode, prefill reuses the suffix of the ordinary gates.
+                    assert g_non_spec is not None and beta_non_spec is not None
+                    if split_non_spec:
+                        g_non_spec = g_non_spec[:, num_decode_tokens:]
+                        beta_non_spec = beta_non_spec[:, num_decode_tokens:]
+                else:
+                    g_non_spec, beta_non_spec = DeviceOperator.fused_gdn_gating(
+                        self.A_log,
+                        a_non_spec.contiguous(),
+                        b_non_spec.contiguous(),
+                        self.dt_bias,
+                        # Chunk32 applies sigmoid internally.
+                        output_raw_beta=use_chunk32,
+                    )
+                # The built-in fused operator is NPU-only. Keep CPU/unit-test
+                # dispatch on the Triton-compatible path even when its availability
+                # probe was cached globally.
+                use_fused_chunk = (
+                    fla_gdn_prefill_op is None
+                    and supports_fused_prefill
+                    and query_non_spec.device.type != "cpu"
+                    and AscendGatedDeltaNetAttention._probe_fused_chunk()
+                )
+                # Keep the same numerical recurrence on cold requests and
+                # cache-hit tails, even when the tail creates no new checkpoint.
+                if use_checkpoint_prefill:
+                    initial_state = gather_ssm_states(ssm_state, prefill_state_indices, prefill_has_initial_state)
+                    core_attn_out_non_spec, last_recurrent_state = run_gdn_checkpoint_prefill(
+                        self,
+                        attn_metadata,
+                        raw_prefill_qkv,
+                        query_non_spec,
+                        key_non_spec,
+                        value_non_spec,
+                        g_non_spec,
+                        beta_non_spec,
+                        initial_state,
+                    )
+                    scatter_ssm_states_(ssm_state, prefill_state_indices, last_recurrent_state.to(ssm_state.dtype))
+                elif fla_gdn_prefill_op is not None:
+                    initial_state = gather_ssm_states(
+                        ssm_state,
+                        prefill_state_indices,
+                        prefill_has_initial_state,
+                    )
+                    (core_attn_out_non_spec, last_recurrent_state) = DeviceOperator.fla_gdn_prefill(
                         q=query_non_spec,
                         k=key_non_spec,
                         v=value_non_spec,
                         g=g_non_spec,
                         beta=beta_non_spec,
                         initial_state=initial_state,
-                        cu_seqlens=prefill_query_start_loc,
                         scale=key_non_spec.shape[-1] ** -0.5,
+                        prebuilt_meta=attn_metadata.non_spec_prefill_metadata.chunk,
+                        fused_fwd=fla_gdn_prefill_op,
                     )
-                )
-                scatter_ssm_states_(
-                    ssm_state,
-                    prefill_state_indices,
-                    last_recurrent_state,
-                )
-            else:
-                # Under the hybrid KV-cache manager the state cache is a view
-                # over padded physical pages, so ``ssm_state[indices]`` would
-                # first copy the entire cache on NPU. Gather only the selected
-                # rows there; a packed contiguous cache keeps the plain index.
-                padded_state = ssm_state.stride(0) != ssm_state[0].numel()
-                if padded_state:
+                    scatter_ssm_states_(
+                        ssm_state,
+                        prefill_state_indices,
+                        last_recurrent_state.to(ssm_state.dtype).contiguous(),
+                    )
+                elif use_fused_chunk:
+                    # Gather only the selected rows. Generic advanced indexing first
+                    # materializes the complete cache when ssm_state has a padded
+                    # batch stride under the hybrid KV-cache manager.
                     initial_state = gather_ssm_states(
                         ssm_state,
                         prefill_state_indices,
                         prefill_has_initial_state,
+                        output_dtype=torch.bfloat16,
+                    )
+                    core_attn_out_non_spec, last_recurrent_state = (
+                        AscendGatedDeltaNetAttention._chunk_gated_delta_rule_fused(
+                            q=query_non_spec,
+                            k=key_non_spec,
+                            v=value_non_spec,
+                            g=g_non_spec,
+                            beta=beta_non_spec,
+                            initial_state=initial_state,
+                            cu_seqlens=prefill_query_start_loc,
+                            scale=key_non_spec.shape[-1] ** -0.5,
+                        )
+                    )
+                    scatter_ssm_states_(
+                        ssm_state,
+                        prefill_state_indices,
+                        last_recurrent_state,
                     )
                 else:
-                    initial_state = ssm_state[prefill_state_indices]
-                    clear_ssm_states(initial_state, prefill_has_initial_state)
-                (core_attn_out_non_spec, last_recurrent_state) = chunk_gated_delta_rule(
-                    q=query_non_spec,
-                    k=key_non_spec,
-                    v=value_non_spec,
-                    g=g_non_spec,
-                    beta=beta_non_spec,
-                    initial_state=initial_state.transpose(-1, -2).contiguous(),
-                    output_final_state=True,
-                    cu_seqlens=prefill_query_start_loc,
-                    prebuilt_meta=attn_metadata.non_spec_prefill_metadata.chunk,
-                    head_first=False,
-                    use_qk_l2norm_in_kernel=True,
-                )
-                final_state = last_recurrent_state.transpose(-1, -2).contiguous().to(ssm_state.dtype)
-                if padded_state:
-                    scatter_ssm_states_(ssm_state, prefill_state_indices, final_state)
-                else:
-                    ssm_state[prefill_state_indices] = final_state
-            if split_non_spec:
-                core_attn_out_non_spec = torch.cat(
-                    [core_attn_out_decode, core_attn_out_non_spec],
-                    dim=1,
-                )
-        elif attn_metadata.num_decodes > 0:
-            actual_seq_lengths = attn_metadata.non_spec_decode_metadata.actual_seq_lengths
-            if not fuse_recurrent:
-                query_non_spec = l2norm_fwd(query_non_spec)
-                key_non_spec = l2norm_fwd(key_non_spec)
-            core_attn_out_non_spec = recurrent_gated_delta_rule(
-                query_non_spec.squeeze(0),
-                key_non_spec.squeeze(0),
-                value_non_spec.squeeze(0),
-                ssm_state,
-                g=g_non_spec.squeeze(0) if g_non_spec is not None else g_non_spec,
-                beta=beta_non_spec.squeeze(0) if beta_non_spec is not None else beta_non_spec,
-                scale=key_non_spec.shape[-1] ** -0.5,
-                actual_seq_lengths=actual_seq_lengths,
-                ssm_state_indices=_flatten_recurrent_state_indices(
-                    non_spec_state_indices_tensor,
-                    num_decode_tokens,
-                ),
-                **recurrent_fusion_kwargs,
-            ).unsqueeze(0)
-        else:
-            core_attn_out_non_spec, last_recurrent_state = None, None
+                    # Under the hybrid KV-cache manager the state cache is a view
+                    # over padded physical pages, so ``ssm_state[indices]`` would
+                    # first copy the entire cache on NPU. Gather only the selected
+                    # rows there; a packed contiguous cache keeps the plain index.
+                    padded_state = ssm_state.stride(0) != ssm_state[0].numel()
+                    if padded_state:
+                        initial_state = gather_ssm_states(
+                            ssm_state,
+                            prefill_state_indices,
+                            prefill_has_initial_state,
+                        )
+                    else:
+                        initial_state = ssm_state[prefill_state_indices]
+                        clear_ssm_states(initial_state, prefill_has_initial_state)
+                    (core_attn_out_non_spec, last_recurrent_state) = chunk_gated_delta_rule(
+                        q=query_non_spec,
+                        k=key_non_spec,
+                        v=value_non_spec,
+                        g=g_non_spec,
+                        beta=beta_non_spec,
+                        initial_state=initial_state.transpose(-1, -2).contiguous(),
+                        output_final_state=True,
+                        cu_seqlens=prefill_query_start_loc,
+                        prebuilt_meta=attn_metadata.non_spec_prefill_metadata.chunk,
+                        head_first=False,
+                        use_qk_l2norm_in_kernel=True,
+                    )
+                    final_state = last_recurrent_state.transpose(-1, -2).contiguous().to(ssm_state.dtype)
+                    if padded_state:
+                        scatter_ssm_states_(ssm_state, prefill_state_indices, final_state)
+                    else:
+                        ssm_state[prefill_state_indices] = final_state
+                if split_non_spec:
+                    core_attn_out_non_spec = torch.cat(
+                        [core_attn_out_decode, core_attn_out_non_spec],
+                        dim=1,
+                    )
+            elif attn_metadata.num_decodes > 0:
+                actual_seq_lengths = attn_metadata.non_spec_decode_metadata.actual_seq_lengths
+                if not fuse_recurrent:
+                    query_non_spec = l2norm_fwd(query_non_spec)
+                    key_non_spec = l2norm_fwd(key_non_spec)
+                core_attn_out_non_spec = recurrent_gated_delta_rule(
+                    query_non_spec.squeeze(0),
+                    key_non_spec.squeeze(0),
+                    value_non_spec.squeeze(0),
+                    ssm_state,
+                    g=g_non_spec.squeeze(0) if g_non_spec is not None else g_non_spec,
+                    beta=beta_non_spec.squeeze(0) if beta_non_spec is not None else beta_non_spec,
+                    scale=key_non_spec.shape[-1] ** -0.5,
+                    actual_seq_lengths=actual_seq_lengths,
+                    ssm_state_indices=_flatten_recurrent_state_indices(
+                        non_spec_state_indices_tensor,
+                        num_decode_tokens,
+                    ),
+                    **recurrent_fusion_kwargs,
+                ).unsqueeze(0)
+            else:
+                core_attn_out_non_spec, last_recurrent_state = None, None
 
         # 3. Merge core attention output
         if has_spec_decode and core_attn_out_non_spec is not None:
@@ -1548,3 +1602,220 @@ direct_register_custom_op(
     mutates_args=["core_attn_out"],
     dispatch_key="PrivateUse1",
 )
+
+
+if _QWEN4_RL_ALIGNMENT:
+
+    def qwen4_prefill_layout(starts, rows):
+        if starts.numel() == 2:
+            lengths = starts.to(torch.int32).contiguous()
+            indices = torch.ones(rows, dtype=torch.int32, device=starts.device)
+        else:
+            lengths = torch.cat((starts[:1], starts[1:] - starts[:-1])).to(torch.int32).contiguous()
+            sequence = torch.arange(rows, dtype=starts.dtype, device=starts.device)
+            indices = torch.bucketize(sequence, starts[1:].contiguous(), right=True).int() + 1
+        return lengths, indices
+
+    def qwen4_q4_recur_prefill(
+        query, key, value, raw_a, raw_b, starts, slots, has_state, state, params, layer, layout=None
+    ):
+        from fla_npu.ops.ascendc import recurrent_gated_delta_rule
+        from vllm_ascend.ops.triton.mamba.state_index import (
+            gather_ssm_states,
+            scatter_ssm_states_,
+        )
+
+        q, k, v = (x.squeeze(0).contiguous() for x in (query, key, value))
+        if q.shape[0] == 0:
+            return v.unsqueeze(0)
+        if params:
+            g, beta = raw_a.contiguous(), raw_b.contiguous()
+        else:
+            from vllm_ascend.attention.gdn import l2norm_fwd
+            from vllm_ascend.device.device_op import DeviceOperator
+
+            g, beta = DeviceOperator.fused_gdn_gating(
+                layer.A_log, raw_a.contiguous(), raw_b.contiguous(), layer.dt_bias
+            )
+            g, beta = g.squeeze(0).contiguous(), beta.squeeze(0).contiguous()
+            q, k = [l2norm_fwd(x.unsqueeze(0)).squeeze(0) for x in (q, k)]
+        initial = gather_ssm_states(state, slots, has_state).contiguous()
+        scratch = torch.cat((torch.zeros_like(initial[:1]), initial))
+        # The A5 FLA arch35 kernel reads the leading offset, then individual lengths.
+        # The caller provides cumulative token boundaries and persistent state slots.
+        lengths, indices = layout if layout is not None else qwen4_prefill_layout(starts, len(q))
+        out = recurrent_gated_delta_rule(
+            q,
+            k,
+            v,
+            scratch,
+            g=g,
+            beta=beta,
+            scale=k.shape[-1] ** -0.5,
+            actual_seq_lengths=lengths,
+            ssm_state_indices=indices,
+            **params,
+        )
+        scatter_ssm_states_(state, slots, scratch[1:])
+        return out.unsqueeze(0)
+
+    @lru_cache(maxsize=64)
+    def qwen4_gdn_layout(lengths):
+        offsets, chunks = [0], []
+        for i, length in enumerate(lengths):
+            if length <= 0 or length % 32:
+                raise ValueError(f"Unaligned GDN prefix span: {length}")
+            offsets.append(offsets[-1] + length)
+            for j in range(length // 32):
+                chunks.extend((i, j))
+        return tuple(offsets), tuple(chunks)
+
+    def qwen4_gdn_prefix_forward(q, k, v, a, b, alog, bias, state, lengths):
+        from fla_npu.ops.ascendc import chunk_gated_delta_rule_fwd
+        from vllm_ascend.ops.triton.fused_gdn_gating import fused_gdn_gating_patch
+        from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
+
+        init_device_properties_triton()
+        offsets, chunks = qwen4_gdn_layout(tuple(lengths))
+        gate, beta = fused_gdn_gating_patch(alog, a.contiguous(), b.contiguous(), bias, output_raw_beta=True)
+        out, end, *_ = chunk_gated_delta_rule_fwd(
+            q.contiguous().unsqueeze(0),
+            k.contiguous().unsqueeze(0),
+            v.contiguous().unsqueeze(0),
+            gate.reshape(1, len(q), -1).float().contiguous(),
+            beta.reshape(1, len(q), -1).to(v.dtype).contiguous(),
+            initial_state=state.contiguous(),
+            output_final_state=True,
+            chunk_size=32,
+            cu_seqlens=offsets,
+            chunk_indices=chunks,
+            scale=k.shape[-1] ** -0.5,
+            layout="BSND",
+            use_exp2=False,
+            use_qk_l2norm_in_kernel=True,
+            use_beta_sigmoid_in_kernel=True,
+            allow_neg_eigval=False,
+            disable_recompute=False,
+            state_v_first=True,
+        )
+        return out.reshape_as(v), end
+
+    def make_qwen4_gdn_plan(spans, lengths, num_decodes, starts):
+        if spans is None:
+            return None
+        bounds = [0]
+        for length in lengths:
+            bounds.append(bounds[-1] + length)
+        rows = spans[num_decodes : num_decodes + len(lengths)]
+        if len(rows) < len(lengths) and not any(lengths[len(rows) :]):
+            rows = (*rows, *((0, 0, 0),) * (len(lengths) - len(rows)))
+        if len(rows) != len(lengths) or any(
+            count != length for (_, count, _), length in zip(rows, lengths, strict=True)
+        ):
+            raise ValueError(f"GDN scheduler and attention layouts differ: {rows}, {lengths}")
+        cuts = [max(0, min(count, end - start)) for start, count, end in rows]
+        if not any(cuts):
+            return None
+        if any(cut and (cut % 32 or start % 32) for cut, (start, _, _) in zip(cuts, rows, strict=True)):
+            raise ValueError(f"A scheduled chunk crosses the agreed 32-token boundary: {rows}")
+
+        def group(part):
+            indexes, tokens, sizes = [], [], []
+            for i, (begin, cut, length) in enumerate(zip(bounds[:-1], cuts, lengths, strict=True)):
+                lo, hi = (begin, begin + cut) if part == "prefix" else (begin + cut, begin + length)
+                if hi > lo:
+                    indexes.append(i)
+                    tokens.extend(range(lo, hi))
+                    sizes.append(hi - lo)
+            size = len(tokens)
+            if size == 0:
+                return None
+            if size == bounds[-1]:
+                selection = None
+            elif tokens[-1] - tokens[0] + 1 == size:
+                selection = slice(tokens[0], tokens[-1] + 1)
+            else:
+                selection = torch.tensor(tokens, device=starts.device, dtype=torch.long)
+            states = (
+                None
+                if len(indexes) == len(lengths)
+                else torch.tensor(indexes, device=starts.device, dtype=torch.long)
+            )
+            head = (tuple(sizes), selection, states)
+            if part == "prefix":
+                return head
+
+            offsets = torch.tensor([0, *sizes], device=starts.device, dtype=torch.int32).cumsum(
+                0, dtype=torch.int32
+            )
+            return (*head, qwen4_prefill_layout(offsets, size))
+
+        return group("prefix"), group("tail")
+
+    def qwen4_gdn_packet_forward(
+        query, key, value, a, b, starts, slots, has_state, state, params, layer, normal_layout, plan
+    ):
+
+        if plan is None:
+            return qwen4_q4_recur_prefill(
+                query, key, value, a, b, starts, slots, has_state, state, params, layer, normal_layout
+            )
+        from fla_npu.ops.ascendc import recurrent_gated_delta_rule
+        from vllm_ascend.ops.triton.mamba.state_index import (
+            gather_ssm_states,
+            scatter_ssm_states_,
+        )
+
+        q, k, v = (t.squeeze(0) for t in (query, key, value))
+        buffers = (q, k, v, a, b)
+        initial = gather_ssm_states(state, slots, has_state).contiguous()
+        output = torch.empty_like(v)
+        for chunk, group in enumerate(plan):
+            if group is None:
+                continue
+            sizes, selection, states = group[:3]
+            if isinstance(selection, slice):
+                qq, kk, vv, aa, bb = (t[selection] for t in buffers)
+            else:
+                qq, kk, vv, aa, bb = (
+                    t.index_select(0, selection) if selection is not None else t for t in buffers
+                )
+            h = initial.index_select(0, states) if states is not None else initial
+            if chunk == 0:
+                y, new = qwen4_gdn_prefix_forward(qq, kk, vv, aa, bb, layer.A_log, layer.dt_bias, h, sizes)
+            else:
+                scratch = torch.cat((torch.zeros_like(h[:1]), h))
+                cu, ids = group[3]
+                # Both phase paths consume raw gate and beta, including mixed packets.
+                args = dict(
+                    use_qk_l2norm_in_kernel=True,
+                    use_gate_in_kernel=True,
+                    use_beta_sigmoid_in_kernel=True,
+                    A_log=layer.A_log.float().contiguous(),
+                    dt_bias=layer.dt_bias.float().contiguous(),
+                )
+                y = recurrent_gated_delta_rule(
+                    qq.contiguous(),
+                    kk.contiguous(),
+                    vv.contiguous(),
+                    scratch,
+                    g=aa.contiguous(),
+                    beta=bb.contiguous(),
+                    scale=kk.shape[-1] ** -0.5,
+                    actual_seq_lengths=cu,
+                    ssm_state_indices=ids,
+                    **args,
+                )
+                new = scratch[1:]
+            if states is None:
+                initial = new
+            else:
+                initial.index_copy_(0, states, new)
+            if selection is None:
+                output = y.reshape_as(v)
+            elif isinstance(selection, slice):
+                output[selection].copy_(y.reshape_as(vv))
+            else:
+                output.index_copy_(0, selection, y.reshape_as(vv))
+        scatter_ssm_states_(state, slots, initial)
+        return output.unsqueeze(0)
