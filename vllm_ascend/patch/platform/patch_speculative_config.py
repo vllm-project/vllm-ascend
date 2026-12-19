@@ -255,7 +255,17 @@ def _install_qwen4_exp_speculative_patch() -> None:
         draft_model_config = getattr(spec_config, "draft_model_config", None)
         draft_architectures = getattr(draft_model_config, "architectures", None) or ()
         is_dflash2 = getattr(spec_config, "method", None) == "dflash" and "DFlash2DraftModel" in draft_architectures
-        if not is_dflash2:
+        # Remove this exception with the local block-input hooks once
+        # https://github.com/vllm-project/vllm/pull/72364 reaches both pins.
+        draft_hf_config = getattr(draft_model_config, "hf_config", None)
+        parallel_config = getattr(vllm_config, "parallel_config", None)
+        is_dspark = (
+            getattr(spec_config, "method", None) == "dspark"
+            and "Qwen3DSparkModel" in draft_architectures
+            and getattr(draft_hf_config, "aux_hidden_state", None) == "block_input"
+            and getattr(parallel_config, "pipeline_parallel_size", 1) == 1
+        )
+        if not (is_dflash2 or is_dspark):
             _upstream(vllm_config)
             return
 
