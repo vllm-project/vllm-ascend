@@ -7,7 +7,9 @@ namespace copy_sfa_hisparse {
 #else
 #define HISPARSE_CONTRACT constexpr
 #endif
-constexpr int TopKCapacity = 2048, CopyCapacity = 32768, FusedCapacity = 512;
+constexpr int TopKCapacity = 2048, CopyCapacity = 32768;
+// Maximum per-request union for interleaved refill. A larger union serializes the active batch.
+constexpr int FusedCapacity = 1024;
 constexpr int MaxRoutes = 16;
 HISPARSE_CONTRACT bool IsPadding(int previous, int end) { return end == 0 || end == previous; }
 HISPARSE_CONTRACT bool IsPageSize(int64_t page) {
