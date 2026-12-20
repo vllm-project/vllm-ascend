@@ -362,6 +362,27 @@ def test_deferred_capture_falls_back_to_immediate_when_unsupported(
         collective.assert_called_once()
 
 
+def test_deferred_gather_rejects_oversized_restore_after_collective():
+    capturer = SimpleNamespace(device_buffer=torch.full((3, 2, 2), -1, dtype=torch.int32))
+    gather = routed_experts_capture.DeferredRoutingGather(
+        comm_type=MoECommType.ALLTOALL,
+        tp_size=2,
+        total_rows=5,
+        shard_rows=3,
+        local_rows=5,
+        replace_allreduce=False,
+        prepare_num_tokens=None,
+    )
+    with (
+        patch.object(routed_experts_capture, "get_tp_group"),
+        patch.object(routed_experts_capture.dist, "all_gather") as collective,
+        pytest.raises(ValueError, match="Cannot restore 5 routed-expert rows into a capture buffer with 3 rows"),
+    ):
+        routed_experts_capture.finalize_deferred_routing_gather(capturer, gather)
+    collective.assert_called_once()
+    assert torch.all(capturer.device_buffer == -1)
+
+
 def test_deferred_capture_rejects_inconsistent_layer_layout(capture_runtime):
     _, _, tp_group, _ = capture_runtime
     tp_group.world_size = 2
