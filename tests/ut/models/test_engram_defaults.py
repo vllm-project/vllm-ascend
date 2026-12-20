@@ -144,12 +144,15 @@ def test_deep_ep_engram_host_offload_auto_selection(
     ("topology", "expected"),
     [
         ("clos", True),
+        ("single_rank_entry", True),
         ("multi_domain", False),
         ("missing", False),
-        ("mixed", RuntimeError),
-        ("device_error", RuntimeError),
-        ("peer_error", RuntimeError),
-        ("timeout", RuntimeError),
+        ("non_clos", False),
+        ("unmatched_device", "Cannot identify physical device 7"),
+        ("mixed", "disagree"),
+        ("device_error", "TopoAddrInfoGet failed"),
+        ("peer_error", "rank 1 probe failed: device"),
+        ("timeout", "timed out"),
     ],
 )
 def test_deep_ep_host_topology(monkeypatch, topology, expected):
@@ -159,13 +162,19 @@ def test_deep_ep_host_topology(monkeypatch, topology, expected):
 
     group = SimpleNamespace(world_size=2, device_group=object(), cpu_group=object())
     clos: dict[str, object] = {"net_layer": "1", "net_type": "CLOS"}
-    mesh = {"net_layer": 0, "net_type": "FullMesh"}
+    mesh = {"net_layer": 0, "net_type": "TOPO_FILE_DESC"}
 
     def read():
         if topology == "device_error":
             raise RuntimeError("TopoAddrInfoGet failed")
+        if topology == "single_rank_entry":
+            return 3, {"rank_list": [{"level_list": [mesh, clos]}]}
         levels = [mesh] if topology in ("mixed", "missing") else [mesh, clos]
-        return 3, {"rank_list": [{"device_id": 0, "level_list": [clos]}, {"device_id": "3", "level_list": levels}]}
+        if topology == "non_clos":
+            levels = [mesh, {"net_layer": 1, "net_type": "TOPO_FILE_DESC"}]
+        physical = 7 if topology == "unmatched_device" else 3
+        ranks = [{"device_id": 0, "level_list": [clos]}, {"device_id": "3", "level_list": levels}]
+        return physical, {"rank_list": ranks}
 
     def gather(reports, status, **kwargs):
         assert kwargs["group"] is group.cpu_group
@@ -176,8 +185,8 @@ def test_deep_ep_host_topology(monkeypatch, topology, expected):
 
     def probe(device_group):
         assert device_group is group.device_group
-        assert topology in ("clos", "multi_domain"), "must not enter the native probe without CLOS"
-        return (1, 2) if topology == "clos" else (2, 1)
+        assert topology in ("clos", "single_rank_entry", "multi_domain"), "must not enter the native probe without CLOS"
+        return (2, 1) if topology == "multi_domain" else (1, 2)
 
     monkeypatch.setattr(edp_buffer, "_read_engram_topology", read)
     monkeypatch.setattr(edp_buffer.dist, "all_gather_object", gather)
@@ -200,8 +209,8 @@ def test_deep_ep_host_topology(monkeypatch, topology, expected):
             has_shared_pool=False,
         )
 
-    if expected is RuntimeError:
-        with pytest.raises(RuntimeError, match="TopoAddrInfoGet|disagree|device|timed out"):
+    if isinstance(expected, str):
+        with pytest.raises(RuntimeError, match=expected):
             select()
     else:
         assert select() is expected
