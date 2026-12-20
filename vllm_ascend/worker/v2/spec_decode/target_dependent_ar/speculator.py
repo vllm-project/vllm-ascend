@@ -734,7 +734,7 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         draft_attn_metadatas = []
         # attn_metadata is build in vllm's super class.
         # We need to update attn_state for each layer's metadata.
-        draft_seq_lens_cpus = self.input_buffers.draft_seq_lens_cpus
+        draft_seq_lens_cpus = getattr(self.input_buffers, "draft_seq_lens_cpus", [])
         if num_speculative_steps is not None:
             draft_seq_lens_cpus = draft_seq_lens_cpus[: max(num_speculative_steps - 1, 0)]
         for seq_lens_cpu in draft_seq_lens_cpus:

@@ -175,7 +175,10 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
                 pruned[mode] = descs
             elif specialize_width:
                 pruned[mode] = [
-                    SpeculatorBatchDescriptor(**vars(desc), num_speculative_tokens=k)
+                    SpeculatorBatchDescriptor(
+                        **{field: val for field, val in vars(desc).items() if field != "num_speculative_tokens"},
+                        num_speculative_tokens=k,
+                    )
                     for desc in descs
                     for k in widths
                     if (desc, k) in reachable
@@ -292,7 +295,7 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
             self.is_draft_model_prefill,
             **spec_steps_kwargs,
         )
-        if not self.graphs[desc].tasks:
+        if not self.graphs[desc].tasks or not draft_attn_metadatas:
             return super().run_fullgraph(desc)
         return self._updatable_graph_replay(desc, draft_attn_metadatas)
 
