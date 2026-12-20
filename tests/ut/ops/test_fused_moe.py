@@ -1469,14 +1469,6 @@ def test_routed_experts_forward_impl_runs_current_flow(monkeypatch, return_with_
     )
 
 
-@pytest.mark.parametrize(
-    ("no_lora", "expected_publication"),
-    [
-        (None, "none"),
-        (True, "clear_only"),
-        (False, "publish_then_clear"),
-    ],
-)
 def test_routed_experts_forward_impl_keeps_publishing_when_a_peer_can_send_adapters(
     monkeypatch,
 ):
@@ -1554,6 +1546,14 @@ def test_routed_experts_forward_impl_keeps_publishing_when_a_peer_can_send_adapt
     assert published[-1] is None
 
 
+@pytest.mark.parametrize(
+    ("no_lora", "expected_publication"),
+    [
+        (None, "none"),
+        (True, "clear_only"),
+        (False, "publish_then_clear"),
+    ],
+)
 def test_routed_experts_forward_impl_publishes_lora_context_only_for_active_batch(
     monkeypatch, no_lora, expected_publication
 ):
