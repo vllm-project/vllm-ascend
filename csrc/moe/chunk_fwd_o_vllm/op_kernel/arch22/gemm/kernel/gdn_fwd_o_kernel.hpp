@@ -7,14 +7,20 @@
  * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
  */
 
-#if defined(__CCE_AICORE__) && __CCE_AICORE__ == 310
+#if (defined(__CCE_AICORE__) && __CCE_AICORE__ == 310) || \
+    (defined(__NPU_ARCH__) && ((__NPU_ARCH__ == 9201) || (__NPU_ARCH__ == 9202)))
+// A6 (Ascend960DT/PR) shares A5's include set, but CATLASS_ARCH must be 9201;
+// otherwise it falls into the AtlasA2 branch below and computes wrong results.
+#if defined(__NPU_ARCH__) && ((__NPU_ARCH__ == 9201) || (__NPU_ARCH__ == 9202))
+#define CATLASS_ARCH 9201
+#else
 #define CATLASS_ARCH 3510
+#endif
 
 #include "catlass/arch/arch.hpp"
 #include "catlass/arch/cross_core_sync.hpp"
 #include "catlass/arch/resource.hpp"
 #include "catlass/catlass.hpp"
-#include "catlass/debug.hpp"
 #include "catlass/epilogue/block/block_epilogue.hpp"
 #include "../../epilogue/block/block_epilogue_gdn_fwdo_qkmask.hpp"
 #include "../../epilogue/block/block_epilogue_gdn_fwdo_output.hpp"
@@ -56,7 +62,6 @@ using _65536 = tla::Int<65536>;
 #include "catlass/arch/cross_core_sync.hpp"
 #include "catlass/arch/resource.hpp"
 #include "catlass/catlass.hpp"
-#include "catlass/debug.hpp"
 #include "catlass/epilogue/block/block_epilogue.hpp"
 #include "../../epilogue/block/block_epilogue_gdn_fwdo_qkmask.hpp"
 #include "../../epilogue/block/block_epilogue_gdn_fwdo_output.hpp"
@@ -90,6 +95,10 @@ public:
     
 #if defined(__CCE_AICORE__) && __CCE_AICORE__ == 310
     using ArchTag = Arch::Ascend950;
+#elif defined(__NPU_ARCH__) && ((__NPU_ARCH__ == 9201) || (__NPU_ARCH__ == 9202))
+    // A6 must use Ascend960DT; the AtlasA2 ArchTag selects TileCopy types
+    // (CopyGmToL1A/CopyL0CToDst) that do not match and fail to compile.
+    using ArchTag = Arch::Ascend960DT;
 #else
     using ArchTag = Arch::AtlasA2;
 #endif

@@ -298,9 +298,11 @@ at::Tensor npu_sparse_flash_mla_metadata_meta(
     int64_t ori_mask_mode, int64_t cmp_mask_mode,
     int64_t ori_win_left, int64_t ori_win_right,
     c10::string_view layout_q, c10::string_view layout_kv,
-    bool has_ori_kv, bool has_cmp_kv)
+    bool has_ori_kv, bool has_cmp_kv, int64_t metadata_size)
 {
-    return at::empty_symint(c10::SymDimVector{c10::SymInt(1024)},
+    // Keep the traced output shape identical to the device operator's: 0 means
+    // "use this CANN release's default size".
+    return at::empty_symint(c10::SymDimVector{c10::SymInt(metadata_size > 0 ? metadata_size : 1024)},
                             at::TensorOptions().dtype(at::kInt).device(c10::kMeta));
 }
 
@@ -1734,15 +1736,19 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("causal_conv1d_update_packed_qkv_beta",
              &vllm_ascend::meta::causal_conv1d_update_packed_qkv_beta_meta);
     ops.impl("attn_res_fwd_with_expert_add", &vllm_ascend::meta::attn_res_fwd_with_expert_add_meta);
-    // Sparse flash attention
+#ifndef ASCEND_PLATFORM_960
+    // Sparse flash attention (A6 does not build the custom SFA kernel; delivered op is used)
     ops.impl("npu_sparse_flash_attention", &vllm_ascend::meta::npu_sparse_flash_attention_meta);
+#endif
     ops.impl("npu_generic_block_sparse_attention_metadata",
              &vllm_ascend::meta::npu_generic_block_sparse_attention_metadata_meta);
     ops.impl("npu_sparse_flash_mla_metadata", &vllm_ascend::meta::npu_sparse_flash_mla_metadata_meta);
     ops.impl("npu_sparse_flash_mla", &vllm_ascend::meta::npu_sparse_flash_mla_meta);
     ops.impl("npu_hy4_kv_quant_sparse_flash_attention", &vllm_ascend::meta::npu_hy4_kv_quant_sparse_flash_attention_meta);
+#ifndef ASCEND_PLATFORM_960
     ops.impl("npu_kv_quant_sparse_flash_attention_vllm",
              &vllm_ascend::meta::npu_kv_quant_sparse_flash_attention_vllm_meta);
+#endif
     // Fused sparse attention overlap
     ops.impl("npu_fused_sparse_attention_overlap", &vllm_ascend::meta::npu_fused_sparse_attention_overlap_meta);
     // Fused lightning indexer manage
@@ -1753,8 +1759,10 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
              &vllm_ascend::meta::npu_fused_scatter_copy_sparse_flash_attention_meta);
     // MoE dispatch-ffn-combine
     ops.impl("dispatch_ffn_combine", &vllm_ascend::meta::dispatch_ffn_combine_meta);
-    // Add_Rms_Norm_Bias
+#ifndef ASCEND_PLATFORM_960
+    // Add_Rms_Norm_Bias (A6 uses PTA)
     ops.impl("npu_add_rms_norm_bias", &vllm_ascend::meta::npu_add_rms_norm_bias_meta);
+#endif
     ops.impl("npu_rms_norm_cast", &vllm_ascend::meta::npu_rms_norm_cast_meta);
     ops.impl("fast_concat_qkv_beta", &vllm_ascend::fastConcatQkvBetaMeta);
     ops.impl("fused_transpose_gated_rmsnorm", &vllm_ascend::fusedTransposeGatedRmsnormMeta);
@@ -1763,23 +1771,36 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     // transpose_kv_cache_by_block
     ops.impl("transpose_kv_cache_by_block", &vllm_ascend::meta::transpose_kv_cache_by_block_meta);
     ops.impl("moe_gating_top_k_hash", &vllm_ascend::meta::moe_gating_top_k_hash_meta);
+#ifndef ASCEND_PLATFORM_960
+    // A6 uses the CANN delivered npu_compressor; compressor_metadata stays registered.
     ops.impl("compressor", &vllm_ascend::meta::compressor_meta);
+#endif
     ops.impl("compressor_metadata", &vllm_ascend::meta::compressor_metadata_meta);
+#ifndef ASCEND_PLATFORM_960
     ops.impl("npu_quant_lightning_indexer_v2", &vllm_ascend::meta::npu_quant_lightning_indexer_v2_meta);
     ops.impl("npu_quant_lightning_indexer_v2_metadata", &vllm_ascend::meta::npu_quant_lightning_indexer_v2_metadata_meta);
+#endif
     ops.impl("npu_quant_sparse_lightning_indexer_metadata",
              &vllm_ascend::meta::npu_quant_sparse_lightning_indexer_metadata_meta);
     ops.impl("npu_sparse_attn_sharedkv", &vllm_ascend::meta::npu_sparse_attn_sharedkv_meta);
     ops.impl("npu_sparse_attn_sharedkv_metadata", &vllm_ascend::meta::npu_sparse_attn_sharedkv_metadata_meta);
+#ifndef ASCEND_PLATFORM_960
     ops.impl("npu_hc_post", &vllm_ascend::meta::npu_hc_post_meta);
     ops.impl("npu_hc_pre_v2", &vllm_ascend::meta::npu_hc_pre_meta);
     ops.impl("npu_hc_pre_v3", &vllm_ascend::meta::npu_hc_pre_v3_meta);
+#endif
+#ifndef ASCEND_PLATFORM_960
     ops.impl("inplace_partial_rotary_mul", &vllm_ascend::meta::inplace_partial_rotary_mul_meta);
+#endif
     ops.impl("npu_rms_norm_dynamic_quant", &vllm_ascend::meta::npu_rms_norm_dynamic_quant_meta);
+#ifndef ASCEND_PLATFORM_960
     ops.impl("kv_compress_epilog_v2", &vllm_ascend::meta::kv_compress_epilog_v2_meta);
+#endif
     ops.impl("npu_kv_quant_sparse_attn_sharedkv", &vllm_ascend::meta::npu_kv_quant_sparse_attn_sharedkv_meta);
+#ifndef ASCEND_PLATFORM_960
     ops.impl("npu_kv_quant_sparse_attn_sharedkv_metadata",
              &vllm_ascend::meta::npu_kv_quant_sparse_attn_sharedkv_metadata_meta);
+#endif
     ops.impl("npu_swiglu_group_quant", &vllm_ascend::meta::npu_swiglu_group_quant_meta);
     ops.impl("indexer_compress_epilog_v2", &vllm_ascend::meta::indexer_compress_epilog_v2_meta);
     ops.impl("npu_dequant_swiglu_quant", &vllm_ascend::meta::npu_dequant_swiglu_quant_meta);

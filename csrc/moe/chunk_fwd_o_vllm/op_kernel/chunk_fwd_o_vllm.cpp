@@ -27,7 +27,11 @@ extern "C" __global__ __aicore__ void chunk_fwd_o_vllm(GM_ADDR q, GM_ADDR k, GM_
                                                          GM_ADDR g, GM_ADDR cu_seqlens, GM_ADDR chunk_offsets,
                                                          GM_ADDR o, GM_ADDR workspace, GM_ADDR tiling)
 {
-#ifdef CATLASS_UNIFIED_CORE
+#if defined(__NPU_ARCH__) && ((__NPU_ARCH__ == 9201) || (__NPU_ARCH__ == 9202))
+    // A6 (Ascend960DT/PR) uses a 1:1 Cube:Vector ratio. The A5 1:2 mix makes
+    // the AIC wait for an AIV partition that was never launched (507014).
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_1);
+#elif defined(CATLASS_UNIFIED_CORE)
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC);
 #else
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);

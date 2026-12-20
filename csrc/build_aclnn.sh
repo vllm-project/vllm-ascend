@@ -227,6 +227,30 @@ elif [[ "$SOC_VERSION" =~ ^ascend950 ]]; then
 
     CUSTOM_OPS=$(IFS=';'; echo "${CUSTOM_OPS_ARRAY[*]}")
     SOC_ARG="ascend950"
+elif [[ "$SOC_VERSION" =~ ^ascend960 ]]; then
+    log "matched SOC branch: ascend960"
+    # dependency: catlass
+    setup_catlass_dependency
+
+    CUSTOM_OPS_ARRAY=(
+        "chunk_gated_delta_rule_fwd_h_vllm"
+        "scatter_nd_update_sk"
+        "moe_gating_top_k_hash"
+        #"compressor"  # A6: served by delivered cann_ops_transformer.compressor
+        "compressor_metadata"
+        #"hc_post"  # A6: served by PTA torch_npu.npu_mhc_post
+        #"hc_pre"   # A6: served by delivered cann_ops_transformer.mhc_pre_sinkhorn
+        "swiglu_group_quant"
+        "grouped_matmul_situ_quant"
+        "indexer_compress_epilog_v2"
+        "attn_res_fwd"
+        "chunk_fwd_o_vllm"
+    )
+
+    SOC_ARG="${SOC_VERSION%%_*}"
+    SOC_ARG="${SOC_ARG,,}"
+    [[ "$SOC_ARG" =~ ^ascend960(dt|pr)$ ]] || SOC_ARG="ascend960dt"
+    CUSTOM_OPS=$(IFS=';'; echo "${CUSTOM_OPS_ARRAY[*]}")
 else
     # others
     # currently, no custom aclnn ops for other series
