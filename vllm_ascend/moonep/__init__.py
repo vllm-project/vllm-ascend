@@ -32,16 +32,11 @@ def _load_package_shmem_libs():
         "aclshmem_bootstrap_config_store.so",
         "libshmem.so",
     ]
-    optional_libs = [
-        "aclshmem_bootstrap_uid.so",
-    ]
     mode = getattr(os, "RTLD_NOW", 0) | getattr(ctypes, "RTLD_GLOBAL", 0)
-    for lib_name in required_libs + optional_libs:
+    for lib_name in required_libs:
         lib_path = lib_dir / lib_name
         if not lib_path.exists():
-            if lib_name in required_libs:
-                raise ImportError(f"required SHMEM shared library not found: {lib_path}")
-            continue
+            raise ImportError(f"required SHMEM shared library not found: {lib_path}")
         try:
             ctypes.CDLL(str(lib_path), mode=mode)
         except OSError as exc:
