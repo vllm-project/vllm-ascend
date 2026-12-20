@@ -29,11 +29,11 @@ class TestBatchInvariant:
     """Complete test suite for batch_invariant.py"""
 
     @pytest.mark.parametrize(
-        ("alpha", "beta", "values"),
-        [(alpha, beta, [torch.nan, torch.inf, -torch.inf]) for alpha in (1, 2.5) for beta in (0, 0.0)]
-        + [(1, 1, [3.0]), (1, 2.0, [1.0, -2.0, 0.5])],
+        ("alpha", "beta", "values", "expect_fused"),
+        [(alpha, beta, [torch.nan, torch.inf, -torch.inf], False) for alpha in (1, 2.5) for beta in (0, 0.0)]
+        + [(1, 1, [3.0], False), (1, 2.0, [1.0, -2.0, 0.5], True)],
     )
-    def test_addmm_batch_invariant(self, alpha, beta, values):
+    def test_addmm_batch_invariant(self, alpha, beta, values, expect_fused):
         input_ = torch.tensor(values, dtype=torch.float16)
         a = torch.arange(4, dtype=input_.dtype).reshape(2, 2)
         b = torch.arange(6, dtype=input_.dtype).reshape(2, 3)
@@ -47,8 +47,8 @@ class TestBatchInvariant:
 
         torch.testing.assert_close(actual, torch.addmm(input_, a, b, alpha=alpha, beta=beta))
         bias = mock_matmul.call_args.kwargs.get("bias")
-        if beta == 2.0:
-            torch.testing.assert_close(bias, input_.float() * beta)
+        if expect_fused:
+            torch.testing.assert_close(bias, input_ if beta == 1 else input_.float() * beta)
         else:
             assert bias is None
 

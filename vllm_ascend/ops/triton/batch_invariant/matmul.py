@@ -387,9 +387,9 @@ def addmm_batch_invariant(input_, a, b, *, beta=1, alpha=1):
     result = matmul_persistent(a, b, bias=fused_bias)
     if fused_bias is None:
         if alpha != 1:
-            result = result * alpha
+            result.mul_(alpha)
         if beta != 0:
-            result = result + (input_ if beta == 1 else beta * input_)
+            result.add_(input_ if beta == 1 else beta * input_)
     return result
 
 
