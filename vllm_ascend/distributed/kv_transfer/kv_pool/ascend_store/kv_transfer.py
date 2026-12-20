@@ -365,9 +365,14 @@ class KVTransferThread(threading.Thread):
         if not (len(all_buffers) == len(all_sizes) == len(all_offsets) == len(keys)):
             raise ValueError("Layerwise range metadata must contain one buffer/size/offset row per key")
         has_zero_size = False
+        previous_sizes = None
         for buffers, sizes, offsets in zip(all_buffers, all_sizes, all_offsets, strict=True):
             if not (len(buffers) == len(sizes) == len(offsets)):
                 raise ValueError("Layerwise range rows must align buffers, sizes, and offsets")
+            # Shared layouts need one size scan, but still check every row's shape.
+            if sizes is previous_sizes:
+                continue
+            previous_sizes = sizes
             if sizes:
                 smallest = min(sizes)
                 if smallest < 0:
