@@ -1,12 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 import torch_npu  # noqa: F401
 from torch._dynamo.backends.common import aot_autograd
 from vllm.triton_utils import triton
 
+from vllm_ascend.attention.gdn import _can_overlap_gdn_projections, _project_gdn_inputs
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.ops.layernorm import AscendRMSNormGated
 from vllm_ascend.ops.triton.fla.fused_gdn_prepare import (
     _GDN_PREPARE_KERNEL,
     GdnPrepareWarmupDescriptor,
@@ -62,6 +67,51 @@ def test_kernels_exact_copy_zero(tp, dtype, tokens, padding):
     check_outputs(outputs, x, ba, width, heads)
     torch.testing.assert_close(x, before_x, rtol=0, atol=0)
     torch.testing.assert_close(ba, before_ba, rtol=0, atol=0)
+
+
+class _LocalProjection(torch.nn.Linear):
+    gather_output = False
+
+    @property
+    def output_size_per_partition(self):
+        return self.out_features
+
+    def forward(self, x):
+        return super().forward(x), None
+
+
+@pytest.mark.parametrize("tokens,heads,dim", [(1, 4, 64), (17, 8, 96), (120, 32, 128), (33, 4, 256)])
+@torch.inference_mode()
+def test_gdn_projection_and_strided_gate(tokens, heads, dim):
+    if not get_current_hardware_profile().supports(HardwareCapability.GDN_PROJECTION_OVERLAP):
+        pytest.skip("Requires GDN projection overlap")
+    width = (heads + 2) * dim
+    options = dict(device="npu", dtype=torch.bfloat16, bias=False)
+    layer = SimpleNamespace(
+        in_proj_qkvz=_LocalProjection(128, width + heads * dim, **options),
+        in_proj_ba=_LocalProjection(128, 2 * heads, **options),
+        tp_size=64 // heads,
+        num_v_heads=64,
+        out_proj=None,
+    )
+    hidden = torch.randn(tokens, 128, device="npu", dtype=torch.bfloat16)
+    assert _can_overlap_gdn_projections(layer, hidden) == (tokens > 1)
+    packed, ba = _project_gdn_inputs(layer, hidden, packed=False)
+    torch.testing.assert_close(packed, layer.in_proj_qkvz(hidden)[0], rtol=0, atol=0)
+    torch.testing.assert_close(ba, layer.in_proj_ba(hidden)[0], rtol=0, atol=0)
+
+    # Include three inactive rows, as in a padded decode bucket.
+    packed = torch.nn.functional.pad(packed, (0, 0, 0, 3))
+    ba = torch.nn.functional.pad(ba, (0, 0, 0, 3))
+    _, z, _, _, out = fused_gdn_prepare(packed, ba, width, heads, dim)
+    assert z.data_ptr() == packed[:, width:].data_ptr()
+    x = torch.randn_like(out[:tokens])
+    norm = AscendRMSNormGated(dim, norm_before_gate=True, device=x.device, dtype=x.dtype)
+    expected = norm.forward_oot(x, z[:tokens].contiguous())
+    result = norm.forward_oot(x, z[:tokens], out=out[:tokens])
+    assert result.data_ptr() == out.data_ptr()
+    torch.testing.assert_close(out[:tokens], expected, rtol=0, atol=0)
+    torch.testing.assert_close(out[tokens:], torch.zeros_like(out[tokens:]), rtol=0, atol=0)
 
 
 def test_aclgraph_replay_refreshes_outputs():

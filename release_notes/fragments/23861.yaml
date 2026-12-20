@@ -1,0 +1,4 @@
+pr: 23861
+entries:
+  - category: performance
+    text: On Ascend A3, multi-token eager inference with compatible Gated DeltaNet layers can overlap the QKVZ and BA projections without changing the model configuration.

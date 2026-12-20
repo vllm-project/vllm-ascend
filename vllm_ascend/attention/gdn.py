@@ -78,6 +78,50 @@ def _gdn_ba_stream() -> torch.npu.Stream:
     return _GDN_BA_STREAM
 
 
+def _can_overlap_gdn_projections(layer: nn.Module, hidden_states: torch.Tensor) -> bool:
+    """Only overlap independent, rank-local projections on the adaptive prepare path."""
+    if (
+        hidden_states.device.type != "npu"
+        or hidden_states.size(0) <= 1
+        or not get_current_hardware_profile().supports(HardwareCapability.GDN_PROJECTION_OVERLAP)
+        or getattr(layer.out_proj, "pcp_group", None) is not None
+        or (layer.tp_size > 1 and getattr(layer, "disable_tp_for_ba_proj", False))
+        or torch.npu.is_current_stream_capturing()
+    ):
+        return False
+
+    # A gather or a custom communication path can introduce collectives whose
+    # launch order must stay identical across ranks.
+    for proj in (layer.in_proj_qkvz, layer.in_proj_ba):
+        if getattr(proj, "gather_output", True) or getattr(proj, "custom_op", None) is not None:
+            return False
+    return getattr(layer.in_proj_ba, "output_size_per_partition", None) == 2 * (layer.num_v_heads // layer.tp_size)
+
+
+def _project_gdn_inputs(
+    layer: nn.Module, hidden_states: torch.Tensor, *, packed: bool
+) -> tuple[torch.Tensor, torch.Tensor]:
+    # Keep the packed caller's existing stream policy. The adaptive caller
+    # shares just the projection schedule, not the packed prepare operator.
+    if torch.compiler.is_compiling() or not (packed or _can_overlap_gdn_projections(layer, hidden_states)):
+        qkvz, _ = layer.in_proj_qkvz(hidden_states)
+        ba, _ = layer.in_proj_ba(hidden_states)
+        return qkvz, ba
+
+    main_stream = torch.npu.current_stream()
+    ba_stream = _gdn_ba_stream()
+    hidden_ready = main_stream.record_event()
+    hidden_states.record_stream(ba_stream)
+    with npu_stream_switch(ba_stream):
+        ba_stream.wait_event(hidden_ready)
+        ba, _ = layer.in_proj_ba(hidden_states)
+        ba_ready = ba_stream.record_event()
+    qkvz, _ = layer.in_proj_qkvz(hidden_states)
+    ba.record_stream(main_stream)
+    main_stream.wait_event(ba_ready)
+    return qkvz, ba
+
+
 @lru_cache(maxsize=1)
 def _get_fla_gdn_prefill_op():
     # FLA availability is independent of chunk32 hardware support.
@@ -610,30 +654,13 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             a = a.contiguous()
         else:
             if not self.gqa_interleaved_layout and getattr(self, "use_packed_gdn", False):
-                if torch.compiler.is_compiling():
-                    # Stream/event lifetime operations are eager-only and cannot
-                    # be represented in the FX graph used for ACLGraph capture.
-                    packed_qkvz, _ = self.in_proj_qkvz(hidden_states)
-                    packed_ba, _ = self.in_proj_ba(hidden_states)
-                else:
-                    main_stream = torch.npu.current_stream()
-                    ba_stream = _gdn_ba_stream()
-                    hidden_ready = main_stream.record_event()
-                    hidden_states.record_stream(ba_stream)
-                    with npu_stream_switch(ba_stream):
-                        ba_stream.wait_event(hidden_ready)
-                        packed_ba, _ = self.in_proj_ba(hidden_states)
-                        ba_ready = ba_stream.record_event()
-                    packed_qkvz, _ = self.in_proj_qkvz(hidden_states)
-                    packed_ba.record_stream(main_stream)
-                    main_stream.wait_event(ba_ready)
+                packed_qkvz, packed_ba = _project_gdn_inputs(self, hidden_states, packed=True)
                 num_tokens = packed_qkvz.size(0)
             elif not self.gqa_interleaved_layout:
-                mixed_qkvz, _ = self.in_proj_qkvz(hidden_states)
+                mixed_qkvz, ba = _project_gdn_inputs(self, hidden_states, packed=False)
                 num_tokens = mixed_qkvz.size(0)
                 qkv_size = (self.key_dim * 2 + self.value_dim) // self.tp_size
                 z_size = self.value_dim // self.tp_size
-                ba, _ = self.in_proj_ba(hidden_states)
                 local_v_heads = self.num_v_heads // self.tp_size
                 # A single token already provides contiguous QKV/B/A views.
                 if (
