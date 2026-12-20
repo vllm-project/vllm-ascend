@@ -7,6 +7,7 @@ from __future__ import annotations
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from copy import copy
+from inspect import signature
 
 import torch
 from vllm.distributed.kv_transfer.kv_connector.v1.hisparse import worker as _core
@@ -39,16 +40,21 @@ class AscendHiSparseConnectorWorker(_core.HiSparseConnectorWorker):
             manager = AscendHiSparseOffloadManager.from_host_pool(pool)
             is_host_writer = manager.is_host_writer
         host_leader_kwargs = {"host_leader_rank": host_leader_rank}
-        super().initialize(
+        initialize = super().initialize
+        initialize_kwargs = {
+            "shared_host_region": None,
+            "is_host_writer": is_host_writer,
+        }
+        if "host_leader_rank" in signature(initialize).parameters:
+            initialize_kwargs.update(host_leader_kwargs)
+        initialize(
             cache_handles,
             cache_layer_names,
             max_num_reqs,
             host_num_blocks,
             device,
             pinned_host_pools,
-            shared_host_region=None,
-            is_host_writer=is_host_writer,
-            **host_leader_kwargs,
+            **initialize_kwargs,
         )
         self.cache_layer_names = tuple(cache_layer_names)
         self.unified_memory_pool = UnifiedMemoryPool(self.host_num_blocks)
