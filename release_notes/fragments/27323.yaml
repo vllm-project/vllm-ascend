@@ -1,0 +1,4 @@
+pr: 27323
+entries:
+  - category: performance
+    text: SFA with a replicated DCP indexer cache on Atlas A2 now builds cache-write slot addresses faster, without configuration changes.
