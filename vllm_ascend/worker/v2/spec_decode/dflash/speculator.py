@@ -5,10 +5,12 @@
 from collections.abc import Mapping
 from contextlib import ExitStack
 from dataclasses import replace
+from functools import partial
 from typing import Any, cast
 
 import numpy as np
 import torch
+from vllm import envs
 from vllm.compilation.backends import set_model_tag
 from vllm.config import VllmConfig, get_layers_from_vllm_config
 from vllm.config.compilation import CUDAGraphMode
@@ -144,27 +146,19 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
         return model
 
     def _bind_sp_aux_projection(self, target_model: torch.nn.Module, draft: torch.nn.Module) -> bool:
-        """Move only the replicated, token-wise DFlash FC across the target SP gather."""
+        """Connect the target and draft hooks once, before graph capture."""
         language_model = getattr(target_model, "language_model", target_model)
         target = getattr(language_model, "model", None)
-        if not hasattr(target, "sp_aux_projection"):
+        bind = getattr(target, "bind_sp_aux_projection", None)
+        if not callable(bind):
             return False
 
-        from vllm import envs
-        from vllm.model_executor.layers.linear import ReplicatedLinear, UnquantizedLinearMethod
-        from vllm.model_executor.models.qwen3_dflash import DFlashQwen3ForCausalLM
-
-        from vllm_ascend.models.glm5next.model import Glm5NextModel
-
-        if not isinstance(target, Glm5NextModel):
-            return False
-        target.sp_aux_projection = None
+        get_projection = getattr(draft, "get_sp_aux_projection", None)
         config = self.vllm_config
         # DFlash can replace the target's context parallel sizes with its own.
         parallel = getattr(getattr(language_model, "vllm_config", None), "parallel_config", None)
-        project = getattr(draft, "combine_hidden_states", None)
         if (
-            not target.is_sequence_parallel
+            not callable(get_projection)
             # Changing the GEMM row count can change BF16 rounding.
             or envs.VLLM_BATCH_INVARIANT
             or parallel is None
@@ -177,28 +171,10 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
             or config.kv_transfer_config is not None
             or config.speculative_config is None
             or config.speculative_config.method != "dflash"
-            or not isinstance(draft, DFlashQwen3ForCausalLM)
-            or not draft.model.use_aux_hidden_state
-            or getattr(project, "__func__", None) is not DFlashQwen3ForCausalLM.combine_hidden_states
         ):
+            bind(None)
             return False
-
-        fc = draft.model.fc
-        layers = len(target.aux_hidden_state_layers)
-        if (
-            layers < 2
-            or not isinstance(fc, ReplicatedLinear)
-            or not isinstance(fc.quant_method, UnquantizedLinearMethod)
-            or fc.bias is not None
-            or fc.return_bias
-            or fc.params_dtype != self.dtype
-            or self.dtype != torch.bfloat16
-            or fc.input_size != layers * target.config.hidden_size
-            or fc.output_size != self.hidden_size
-        ):
-            return False
-        target.sp_aux_projection = project
-        return True
+        return bind(partial(get_projection, output_size=self.hidden_size, dtype=self.dtype)) is True
 
     def _store_hidden_states(
         self,

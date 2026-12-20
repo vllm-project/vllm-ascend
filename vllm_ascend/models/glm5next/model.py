@@ -96,6 +96,8 @@ _MHC_TAU = 0.05
 _MHC_POST_MULT_VALUE = 2.0
 _LOGIT_SCALE = 1.0
 
+_AuxProjection = Callable[[torch.Tensor], torch.Tensor]
+
 
 def _is_moe(config: Glm5NextTextConfig) -> bool:
     return config.n_routed_experts is not None
@@ -601,7 +603,7 @@ class Glm5NextDecoderLayer(nn.Module):
 class Glm5NextModel(nn.Module, EagleModelMixin):
     supports_aux_hidden_states_over_pp = True
     # The draft owns the FC weights. Keep its callable out of the target state dict.
-    sp_aux_projection: Callable[[torch.Tensor], torch.Tensor] | None = None
+    sp_aux_projection: _AuxProjection | None = None
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
@@ -686,6 +688,17 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
+
+    def bind_sp_aux_projection(self, get_projection: Callable[[int], _AuxProjection | None] | None) -> bool:
+        """Offer the width of GLM's concatenated local taps to an opted-in draft."""
+        self.sp_aux_projection = None
+        if get_projection is None or not self.is_sequence_parallel:
+            return False
+        num_taps = len(self.aux_hidden_state_layers)
+        if num_taps < 2:
+            return False
+        self.sp_aux_projection = get_projection(num_taps * self.config.hidden_size)
+        return self.sp_aux_projection is not None
 
     def _aux_hidden_state(
         self,

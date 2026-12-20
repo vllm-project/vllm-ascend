@@ -280,7 +280,19 @@ def test_aux_hidden_states_follow_global_layer_order(monkeypatch, stage_sizes):
 
 
 @pytest.mark.parametrize(
-    "fallback", [None, "pcp", "target_dcp", "batch_invariant", "quantized", "override", "input_width", "output_width"]
+    "fallback",
+    [
+        None,
+        "unregistered_target",
+        "unregistered_draft",
+        "pcp",
+        "target_dcp",
+        "batch_invariant",
+        "quantized",
+        "override",
+        "input_width",
+        "output_width",
+    ],
 )
 def test_dflash_projects_sequence_shards_before_gather(monkeypatch, fallback):
     from vllm import envs
@@ -288,6 +300,7 @@ def test_dflash_projects_sequence_shards_before_gather(monkeypatch, fallback):
     from vllm.model_executor.models.qwen3_dflash import DFlashQwen3ForCausalLM
     from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 
+    from vllm_ascend.models.qwen3_dflash2 import DFlash2Qwen3ForCausalLM
     from vllm_ascend.worker.v2.spec_decode.dflash.speculator import AscendDFlashSpeculator
 
     monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", fallback == "batch_invariant")
@@ -308,7 +321,13 @@ def test_dflash_projects_sequence_shards_before_gather(monkeypatch, fallback):
         return torch.cat((x, x))
 
     monkeypatch.setattr(glm5next_model, "sp_all_gather", gather)
-    draft = DFlashQwen3ForCausalLM.__new__(DFlashQwen3ForCausalLM)
+    if fallback == "unregistered_target":
+        monkeypatch.setattr(model, "bind_sp_aux_projection", None, raising=False)
+    else:
+        # Loading a different draft must also clear any previous projection.
+        model.sp_aux_projection = lambda x: x
+    draft_cls = DFlashQwen3ForCausalLM if fallback == "unregistered_draft" else DFlash2Qwen3ForCausalLM
+    draft = draft_cls.__new__(draft_cls)
     nn.Module.__init__(draft)
     fc = ReplicatedLinear.__new__(ReplicatedLinear)
     nn.Module.__init__(fc)
@@ -337,6 +356,7 @@ def test_dflash_projects_sequence_shards_before_gather(monkeypatch, fallback):
             decode_context_parallel_size=1,
         ),
         speculative_config=SimpleNamespace(method="dflash"),
+        quant_config=None,
         lora_config=None,
         kv_transfer_config=None,
     )
@@ -353,6 +373,7 @@ def test_dflash_projects_sequence_shards_before_gather(monkeypatch, fallback):
     hidden, aux = model(None, torch.arange(3), None, inputs_embeds=inputs)
     torch.testing.assert_close(hidden, inputs + 1)
     if fallback:
+        assert model.sp_aux_projection is None
         assert gathered == [(2, HIDDEN_SIZE)] * 3
         torch.testing.assert_close(aux, [inputs, inputs + 1])
         assert spec._aux_staging is not None
@@ -365,3 +386,12 @@ def test_dflash_projects_sequence_shards_before_gather(monkeypatch, fallback):
         spec._store_hidden_states(3, hidden, aux, graph_tokens)
         torch.testing.assert_close(spec.hidden_states[:3], aux[0])
         assert not torch.count_nonzero(spec.hidden_states[3])
+
+    # An adapter exposing just the hooks needs no model-specific attributes.
+    target_adapter = SimpleNamespace(bind_sp_aux_projection=model.bind_sp_aux_projection)
+    draft_adapter = SimpleNamespace(get_sp_aux_projection=draft.get_sp_aux_projection)
+    model.sp_aux_projection = None
+    assert spec._bind_sp_aux_projection(
+        SimpleNamespace(model=target_adapter, vllm_config=lm.vllm_config), draft_adapter
+    )
+    assert model.sp_aux_projection == draft.combine_hidden_states
