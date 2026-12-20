@@ -1127,8 +1127,8 @@
 # worker/patch_qwen3_5.py: QuaRot MTP checkpoints.
 # Target: Qwen3_5MTP.load_weights and Qwen3_5MultiTokenPredictor.forward.
 # Why: MTP has its own norm but shares a head with the target norm scale folded into it.
-# How: For QuaRot MTP manifests, adapt the INT8 gate, restore the target gain through the draft
-# model's prepare_target_hidden_states hook, and separate head input from draft feedback.
+# How: Keep native weight loading, restore the target gain through the draft model's
+# prepare_target_hidden_states hook, and separate head input from draft feedback.
 # Related PR: No upstream equivalent for this checkpoint format.
 # Future plan: Remove when upstream supports the rotated MTP norm and shared-head scaling.
 

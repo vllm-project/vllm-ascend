@@ -8,7 +8,6 @@ import pytest
 import torch
 from safetensors.torch import save
 
-from vllm_ascend.patch.worker.gate_adapter import adapt_mtp_shared_expert_gate
 from vllm_ascend.patch.worker.quarot_mtp_boundary import (
     QUAROT_MTP_SCHEME,
     load_quarot_mtp_boundary,
@@ -35,7 +34,9 @@ def _write_boundary(root, rotation, gamma):
     return sidecar
 
 
-def test_gate_conversion_only_for_quarot_checkpoints(tmp_path):
+@pytest.mark.parametrize("with_boundary", [False, True])
+@pytest.mark.parametrize("dtype", [torch.int8, torch.bfloat16])
+def test_mtp_loader_preserves_native_gate_weights(tmp_path, with_boundary, dtype):
     model = torch.nn.Module()
     model.norm = torch.nn.LayerNorm(32)
     draft = SimpleNamespace(
@@ -43,27 +44,35 @@ def test_gate_conversion_only_for_quarot_checkpoints(tmp_path):
         config=SimpleNamespace(hidden_size=32),
         vllm_config=SimpleNamespace(model_config=SimpleNamespace(model=str(tmp_path))),
     )
-    weight = torch.arange(-16, 16, dtype=torch.int8).reshape(1, 32)
-    weights = [
-        (_GATE + ".weight_scale", torch.tensor([[0.125]])),
-        ("mtp.norm.weight", torch.zeros(32)),
-        (_GATE + ".weight", weight),
-        (_GATE + ".weight_offset", torch.zeros(1, 1)),
-    ]
-
-    def collect(draft, items):
-        return dict(items)
-
-    plain = load_quarot_mtp_weights(draft, iter(weights), collect)
-    assert plain == dict(weights)
-    assert not hasattr(model, "quarot_mtp_rotation")
+    weight = torch.arange(-16, 16, dtype=dtype).reshape(1, 32)
+    weights = {"mtp.norm.weight": torch.zeros(32), _GATE + ".weight": weight}
+    if dtype == torch.int8:
+        # Dequantizing first would truncate every value to zero on copy into an INT8 gate.
+        weights[_GATE + ".weight_scale"] = torch.tensor([[0.000274658203125]])
+        weights[_GATE + ".weight_offset"] = torch.zeros(1, 1)
 
     rotation = torch.eye(32).roll(1, 0)
     gamma = torch.linspace(0.5, 1.5, 32)
-    _write_boundary(tmp_path, rotation, gamma)
-    loaded = load_quarot_mtp_weights(draft, iter(weights), collect)
-    assert set(loaded) == {"mtp.norm.weight", _GATE + ".weight"}
-    torch.testing.assert_close(loaded[_GATE + ".weight"], (weight.float() / 8).bfloat16())
+    if with_boundary:
+        _write_boundary(tmp_path, rotation, gamma)
+
+    params = {name: torch.empty_like(tensor) for name, tensor in weights.items()}
+
+    def load_into_parameters(draft, items):
+        loaded = set()
+        for name, tensor in items:
+            params[name].copy_(tensor)
+            loaded.add(name)
+        return loaded
+
+    loaded = load_quarot_mtp_weights(draft, iter(weights.items()), load_into_parameters)
+    assert loaded == set(weights)
+    torch.testing.assert_close(params, weights)
+    if not with_boundary:
+        assert not hasattr(model, "quarot_mtp_rotation")
+        assert not hasattr(model, "quarot_mtp_main_gamma")
+        return
+
     torch.testing.assert_close(model.quarot_mtp_rotation, rotation)
     torch.testing.assert_close(model.quarot_mtp_main_gamma, gamma)
     assert not any(key.startswith("quarot_mtp_") for key in model.state_dict())
@@ -82,18 +91,6 @@ def test_reject_invalid_boundary_before_drafting(tmp_path, corruption):
         sidecar.write_bytes(b"truncated")
     with pytest.raises(ValueError, match="hash mismatch|Invalid QuaRot|not orthogonal"):
         load_quarot_mtp_boundary(str(tmp_path), 32)
-
-
-@pytest.mark.parametrize("offset", [None, 1.0])
-def test_reject_incomplete_or_asymmetric_gate(offset):
-    weights = [
-        (_GATE + ".weight", torch.ones(1, 32, dtype=torch.int8)),
-        (_GATE + ".weight_scale", torch.ones(1, 1)),
-    ]
-    if offset is not None:
-        weights.append((_GATE + ".weight_offset", torch.tensor([[offset]])))
-    with pytest.raises(ValueError, match="missing|must be zero"):
-        list(adapt_mtp_shared_expert_gate(weights, hidden_size=32))
 
 
 @pytest.mark.parametrize("use_residual", [True, False])
