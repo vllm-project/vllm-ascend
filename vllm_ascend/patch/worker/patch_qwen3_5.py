@@ -17,6 +17,7 @@
 # mypy: ignore-errors
 
 
+import logging
 import os
 from functools import wraps
 
@@ -141,8 +142,6 @@ def _uses_multimodal_rope(attention: Qwen3NextAttention) -> bool:
 # math == rms(x) * (1 + w), so the fast path passes w1 = 1.0 + weight
 # explicitly. Falls back to the original GemmaRMSNorm path when torch_npu /
 # npu_rms_norm is unavailable, and inside the op on any runtime failure.
-import logging
-
 _rms_norm_logger = logging.getLogger(__name__)
 _fast_rms_norm = None
 try:
