@@ -74,6 +74,40 @@ def test_xpress_argmax_rounding_and_nan(vocab, dtype):
     check()
 
 
+def test_xpress_argmax_five_group_replay():
+    init_device_properties_triton()
+    steps, vocab = 7, 151936
+    if get_vectorcore_num() < steps * 5:
+        pytest.skip("Five groups per row require at least 35 vector cores")
+
+    base = torch.full((steps, vocab), -1.0, dtype=torch.bfloat16, device="npu")
+    bias = torch.zeros_like(base)
+    blk = torch.full((1, steps + 1), -17, dtype=torch.int64, device="npu")
+    # A masked lane winning the TILE=8 merge would beat either valid score.
+    val = torch.full((steps, (vocab + 4095) // 4096), 19.0, dtype=torch.float32, device="npu")
+    idx = torch.full_like(val, -17, dtype=torch.int64)
+
+    def check(token):
+        assert blk.cpu().tolist() == [[-17] + [token] * steps]
+        assert (val[:, 5:] == 19.0).all()
+        assert (idx[:, 5:] == -17).all()
+
+    base[:, 1] = 1.0
+    fused_add_argmax_to_blk(base, bias, val, idx, blk)
+    check(1)
+
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        fused_add_argmax_to_blk(base, bias, val, idx, blk)
+
+    # Move the winner from the first group to the last token of the fifth.
+    base[:, -1] = 2.0
+    graph.replay()
+    check(vocab - 1)
+    assert (idx[:, 4] == vocab - 1).all()
+    assert (val[:, 4] == 2.0).all()
+
+
 def test_xpress_argmax_strided_tail():
     # Row strides vary independently. The last tile has one valid lane.
     rows, vocab, block_v = 4, 65, 32
