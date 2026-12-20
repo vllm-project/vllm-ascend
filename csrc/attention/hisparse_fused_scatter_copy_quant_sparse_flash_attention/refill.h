@@ -2,12 +2,13 @@
 #include "arguments.h"
 
 namespace copy_sfa_hisparse {
-// Both phases stripe the caller's request-level plan across all AIVs.
+// Each phase stripes the caller's request-level plan across its participating AIVs.
 // Steady misses are already deduplicated by LIM; per-query counts only
 // decide when attention must wait for the Hot rows to become visible.
 class Refill {
     const Arguments& a;
     int request = 0, column, pending = 0;
+    int stride = copy_sfa_pipeline::Cores * 2;
     int64_t destinations[16];
     bool preCopy, published = false, visible = false;
     __aicore__ inline int Count(int b) const {
@@ -35,7 +36,24 @@ public:
         for (int b = 0; b < a.batch; ++b) total += Count(b);
         any = total > 0;
         enabled = !pre && any;
-        budget = total > 2048 ? 2 : 1;
+        // With at least eight spare cores, 16 idle AIVs can drain a small
+        // batch while the others compute. This limit counts aggregate
+        // steady rows, independently of the per-request pre-copy gate.
+        constexpr int MinIdleCores = 8;
+        constexpr int IdleRows = 1024;
+        const bool spare = a.queries <= copy_sfa_pipeline::Cores - MinIdleCores;
+        budget = total > (spare ? IdleRows : 2048) ? 2 : 1;
+        if (enabled && spare && total <= IdleRows) {
+            // Partition assigns one query per core in this range. Keep
+            // every AIV in the publication barrier, even with no rows.
+            const int active = int(a.queries) * 2;
+            if (worker < active) {
+                request = a.batch;
+            } else {
+                column -= active;
+                stride -= active;
+            }
+        }
         Normalize();
     }
     __aicore__ inline void Prepare() { if (!enabled) Finish(); }
@@ -58,7 +76,7 @@ public:
                 cannbotdsl_92::cannbotdsl_copy_gm2ub_align(RefillBuffer() + loaded * RawPitch,
                     a.dram + from, 1, RowBytes, 0, 0, false, uint8_t(0), uint64_t(0), 0);
             ++loaded;
-            column += Cores * 2;
+            column += stride;
             Normalize();
         }
         asc_unlock(PIPE_MTE2, RefillLock);

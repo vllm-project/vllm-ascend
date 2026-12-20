@@ -140,6 +140,13 @@ affinity after allocation. MemFabric and shared pools keep their existing
 placement. Set `enable_cpu_binding` to `false` in `--additional-config` to
 disable CPU binding.
 
+For BF16 queries with 64 heads, the Ascend 950 pipeline can interleave
+steady refills with attention when every active request needs at most
+1,024 distinct rows. One larger request makes the batch finish transfers
+before attention. First fills and incremental appends also complete before
+attention. When at least eight cores are free and the batch needs at most
+1,024 steady rows in total, idle vector lanes handle the transfers.
+
 Check a complete pure decode step on GLM-5.2 with MTP3. With both options
 enabled, expect 22 calls each to `HisparsePreparePlan`,
 `HisparseFusedQuantLightningIndexerHit` and `HisparseFindEvict`, plus

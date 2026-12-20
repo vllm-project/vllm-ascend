@@ -142,6 +142,84 @@ def test_qlih_fe_graph_refills_the_slots_consumed_by_copy_sfa():
         mapping.close()
 
 
+def test_copy_sfa_refill_partitions_on_graph_replay():
+    """Compare refilled KV and attention to an already resident cache across scheduling boundaries."""
+    device = torch.device("npu", torch.npu.current_device())
+    batch, q, k, block = 7, 4, 2048, 128
+    ops = AscendHiSparseFusedOps(device=device, max_num_reqs=batch, max_rows=batch * q)
+    native = ops._load_native()
+    copy_sfa = native.hisparse_fused_scatter_copy_quant_sparse_flash_attention.split_query
+    rng = torch.Generator().manual_seed(25943)
+
+    def ints(values):
+        return torch.as_tensor(values, dtype=torch.int32).contiguous().to(device)
+
+    host = allocate_mapped_host((block + batch * k, 656), torch.int8)
+    mapping = host._hisparse_registration
+    graph = None
+    try:
+        host.zero_()
+        host[:, :512].copy_(torch.randint(23, 54, (len(host), 512), generator=rng, dtype=torch.int8))
+        host[:, 640:].view(torch.float32).fill_(1)
+        dram = host.view(-1, block, 1, 656)
+        view = native.hisparse_c8_host_view(dram, mapping.address_of(dram), device)
+        hbm = dram.to(device, copy=True)
+        query = torch.randn(batch * q, 64, 512, generator=rng).mul_(0.1).bfloat16().to(device)
+        rope = torch.zeros(batch * q, 64, 64, dtype=torch.bfloat16, device=device)
+        out = torch.zeros_like(query)
+        table = ints(torch.arange(1, batch * k // block + 1).reshape(batch, -1))
+        topk = ints(torch.arange(k).expand(batch * q, 1, k))
+        plan = ints(torch.arange(32768).expand(batch, 1, 32768))
+        ends = ints(torch.arange(1, batch + 1) * q)
+        counts, misses = ints([0] * batch), ints([0] * (batch * q))
+        args = (
+            query,
+            hbm,
+            view,
+            0,
+            table,
+            torch.zeros_like(table),
+            table,
+            ends,
+            ints([k] * batch),
+            ints([0] * batch),
+            topk,
+            topk.clone(),
+            misses,
+            plan,
+            plan.clone(),
+            counts,
+            0.04,
+            out,
+            rope,
+        )
+        copy_sfa(*args)
+        torch.npu.synchronize()
+        expected = out.float().cpu()
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            copy_sfa(*args)
+        # Six active requests leave 16 AIVs idle. A seventh request changes
+        # the partition, and its stale count must be ignored when padded.
+        for active, left, right in ((6, 513, 511), (6, 513, 512), (7, 1024, 0), (6, 1025, 1), (6, 1024, 0)):
+            ends[-1] = batch * q if active == batch else 0
+            rows = [left, right] + [0] * (batch - 3) + [0 if active == batch else 3333]
+            counts.copy_(ints(rows))
+            misses.copy_(ints([n for n in rows[:active] for _ in range(q)] + [0] * ((batch - active) * q)))
+            for start, size in ((block, left), (block + k, right)):
+                if size:
+                    hbm.view(-1, 656)[start : start + size].zero_()
+            out.zero_()
+            graph.replay()
+            torch.npu.synchronize()
+            assert torch.equal(hbm.cpu(), dram)
+            torch.testing.assert_close(out[: active * q].float().cpu(), expected[: active * q], atol=0.004, rtol=0.01)
+    finally:
+        torch.npu.synchronize()
+        del graph
+        mapping.close()
+
+
 def test_native_resolver_validates_ub_before_allocating_workspace():
     # This is the same validator called by workspace construction and launch.
     validate = torch.ops._C_ascend.hisparse_resolver_validate_scratch
