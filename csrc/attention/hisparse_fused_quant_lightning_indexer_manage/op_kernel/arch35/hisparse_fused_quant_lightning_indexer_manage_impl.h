@@ -222,7 +222,14 @@ __aicore__ inline void PrepareMetadata(
                     const uint32_t offloadLength = offloaded.count * k;
                     const uint64_t budget = static_cast<uint64_t>(populated.count) * k;
                     const uint32_t maxTopk = q * lim_request_limits::TOPK;
-                    if (populated.end == populated.count && offloadLength >= lim_request_limits::TOPK &&
+                    if (populated.end == populated.count && offloadLength < budget &&
+                        budget <= lim_cache_budget::MAX_CACHE_TOKENS) {
+                        // Dense LI uses the bitmap for both contiguous and scattered pages.
+                        length = offloadLength;
+                        capacity = static_cast<uint32_t>(budget);
+                        state = lim_request_limits::IDENTITY_STATE;
+                        mixedRequest = fill == 1 ? MIXED_FIRST_FILL : MIXED_STEADY;
+                    } else if (populated.end == populated.count && offloadLength >= lim_request_limits::TOPK &&
                         budget > 0U && budget <= offloadLength && budget <= lim_cache_budget::MAX_CACHE_TOKENS &&
                         (offloadLength <= maxTopk ? budget == offloadLength : budget >= maxTopk)) {
                         length = offloadLength;

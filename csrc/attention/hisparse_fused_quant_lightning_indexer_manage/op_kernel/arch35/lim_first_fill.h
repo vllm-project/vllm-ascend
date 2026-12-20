@@ -30,11 +30,12 @@ __aicore__ inline void ClearPool(
 }
 
 __aicore__ inline void PublishDestinations(
-    GlobalTensor<int32_t> destinations, LocalTensor<int32_t> scratch, uint32_t budget, uint32_t chunk)
+    GlobalTensor<int32_t> destinations, LocalTensor<int32_t> scratch, uint32_t budget, uint32_t chunk,
+    uint32_t slotBase = 0U)
 {
     for (uint32_t offset = 0; offset < budget; offset += chunk) {
         const uint32_t length = budget - offset < chunk ? budget - offset : chunk;
-        Arange<int32_t>(scratch, static_cast<int32_t>(offset), 1, static_cast<int32_t>(chunk));
+        Arange<int32_t>(scratch, static_cast<int32_t>(slotBase + offset), 1, static_cast<int32_t>(chunk));
         PipeBarrier<PIPE_V>();
         Sync<HardEvent::V_MTE3>();
         DataCopyPad(destinations[offset], scratch,

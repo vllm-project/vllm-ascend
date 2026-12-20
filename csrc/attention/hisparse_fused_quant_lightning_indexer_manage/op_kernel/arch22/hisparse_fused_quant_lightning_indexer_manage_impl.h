@@ -200,7 +200,12 @@ __aicore__ inline void PrepareMetadata(
                         offloadBitmap, bitmapTile);
                     const uint64_t budget = uint64_t(hotBlocks.count) * k;
                     const uint32_t maxTopk = routes * HisparseLIMQuantConfig::TOPK;
-                    if (hotBlocks.end == hotBlocks.count && length >= HisparseLIMQuantConfig::TOPK &&
+                    if (hotBlocks.end == hotBlocks.count && length < budget &&
+                        budget <= HisparseLIMQuantConfig::MAX_CACHE_TOKENS) {
+                        capacity = static_cast<uint32_t>(budget);
+                        state = fill == 1 ? HisparseLIMQuantConfig::REQUEST_STATE_MIXED_FIRST_FILL
+                                          : HisparseLIMQuantConfig::REQUEST_STATE_MIXED_STEADY;
+                    } else if (hotBlocks.end == hotBlocks.count && length >= HisparseLIMQuantConfig::TOPK &&
                         budget > 0U && budget <= length && budget <= HisparseLIMQuantConfig::MAX_CACHE_TOKENS &&
                         (length <= maxTopk ? budget == length : budget >= maxTopk)) {
                         capacity = static_cast<uint32_t>(budget);

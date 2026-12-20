@@ -68,7 +68,7 @@ A2/A3 使用 arch22 实现，Query 和 Key 采用 INT8，反量化系数采用 F
 
 - `num_valid_rows` 的有效值为 `0 <= B_valid <= B`。有效请求占请求维度的连续前缀，累计 Query 结束位置严格递增，最后一个有效结束位置为 `T_valid <= T`。每个有效请求有 `Q = 1～14` 路 Query。图填充区域保持原值，`B_valid = 0` 时直接返回。
 - 设该请求最后一路 Query 可见长度为 `A`，则 `Q <= A <= TOKEN_CAPACITY`。Index Key 表须覆盖 `ceil(A / 128)` 个逻辑块，主 KV 映射须覆盖 `ceil(A / K)` 个逻辑块。所有被访问的物理块索引须落入对应缓存的有效范围。
-- 设 `L` 为已卸载满块的 Token 总数，`C` 为 Hot 缓存可用 Token 数。只有已写满且有可读 Host 副本的块才能卸载，其逻辑块号 `j` 须满足 `(j + 1) * K <= A`。未写满的尾块保持 Resident。存在卸载时，`L >= 2048`，`L` 与 `C` 均为 `K` 的倍数，且 `0 < C <= min(L, 32640)`。当 `L <= Q * 2048` 时要求 `C = L`，否则要求 `Q * 2048 <= C <= min(L, 32640)`。
+- 设 `L` 为已卸载满块的 Token 总数，`C` 为 Hot 缓存可用 Token 数。只有已写满且有可读 Host 副本的块才能卸载，其逻辑块号 `j` 须满足 `(j + 1) * K <= A`。未写满的尾块保持 Resident。存在卸载时，`L` 与 `C` 均为 `K` 的倍数，且 `0 < C <= 32640`。当 `L < C` 时，保留完整的 Hot 块表，只填充前 `L` 个 Slot。当 `L >= C` 时，容量须能容纳本轮选中的卸载 Token 并集。
 - 存在卸载时，Hot 表的有效块从第 0 列连续排列，后续列填空块标记。有效 Hot 物理块须唯一。Hot 可写区域须与本轮使用的 Resident 区域及其他请求的可写区域互不重叠。
 - `is_first_fill` 取 0 或 1。有效请求的 `req_pool_entries` 必须落在 `[0, POOL_SIZE)`，同一调用内互不重复，同一请求生命周期内保持固定。
 
@@ -83,15 +83,16 @@ A2/A3 使用 arch22 实现，Query 和 Key 采用 INT8，反量化系数采用 F
 | 请求状态 | 行为 |
 |:---|:---|
 | 非卸载 | 实际范围内没有卸载块。逐路和请求级 Miss 计数均为 0。 `is_first_fill=0` 时跳过池行读写，`is_first_fill=1` 时将池行清为 `INT32_MIN`。 |
-| 首次填充 | 有卸载块且 `is_first_fill=1`。先将各路 TopK 中的卸载 Token 去重并按源 ID 递增排列，再从其余卸载 Token 按源 ID 递增补到 `C` 项。清理池行并重建映射，目标 Slot 为 `[0, C)`，`miss_counts[b] = C`。 |
-| 稳态卸载 | 有卸载块且 `is_first_fill=0`。跨 Query 去重并按源 ID 递增输出缺失项，从本轮所有 Query 都未选中的 Hot Token 回收 Slot。有效计划中的目标 Slot 互不重复。 |
+| 增量填充 | `0 < L < C`。首轮按源 ID 顺序填充，随后只追加新卸载的整页。Copy-SFA 在 Attention 前完成本轮追加，首次达到容量时重新首填。 |
+| 首次填充 | `L >= C` 且 `is_first_fill=1`。先将各路 TopK 中的卸载 Token 去重并按源 ID 递增排列，再从其余卸载 Token 按源 ID 递增补到 `C` 项。清理池行并重建映射，目标 Slot 为 `[0, C)`，`miss_counts[b] = C`。 |
+| 稳态卸载 | `L >= C` 且 `is_first_fill=0`。跨 Query 去重并按源 ID 递增输出缺失项，从本轮所有 Query 都未选中的 Hot Token 回收 Slot。有效计划中的目标 Slot 互不重复。 |
 
-Resident 映射优先于 Hot 映射。池按完整源 Token ID 索引，池中无效位置使用 `INT32_MIN`。合法稳态中，恰好 `C` 个已缓存的卸载 Token 与 `[0, C)` 的 Hot Slot 一一对应。
+Resident 映射优先于 Hot 映射。池按完整源 Token ID 索引，池中无效位置使用 `INT32_MIN`。有效映射中，恰好 `min(L, C)` 个已缓存的卸载 Token 与 `[0, min(L, C))` 的 Hot Slot 一一对应。
 
 - A5 的连续卸载和 Resident/Offloaded 混排在稳态下采用低分优先的淘汰策略。对本轮所有 Query 均未选中的 Hot Token，以各路 Query 得分的最小值作为淘汰分数。在淘汰分数相同且候选超过剩余回收名额时，优先回收编号较小的 Hot Slot。
 - 全 Resident 时，A2/A3 的有效 TopK 按分数降序，同分项的次序未约定。A5 沿用 histogram TopK 的收集顺序，可见长度不足 2048 时按源 ID 递增输出全部可见 Token。全 Resident 请求的目的 Slot 均为 `-1`。
 - 有卸载块时，每路 TopK 依次为 Miss、Hit 和填充。Miss 段和 Hit 段各自按源 ID 递增，Resident Hit 的目的 Slot 为 `-1`，填充位置的源 ID 和目的 Slot 均为 `-1`。
-- 首填中，逐路 Miss 计数等于该路 TopK 的卸载 Token 数；即使所有路的 TopK 都命中 Resident，该请求仍需补齐到 `C` 项。每条请求级搬运计划只使用前 `miss_counts[b]` 项。首填的去重段和补齐段分别有序，稳态的整个有效前缀有序。
+- 当 `L >= C` 时，首填中逐路 Miss 计数等于该路 TopK 的卸载 Token 数；即使所有路的 TopK 都命中 Resident，该请求仍需补齐到 `C` 项。每条请求级搬运计划只使用前 `miss_counts[b]` 项。首填的去重段和补齐段分别有序，稳态的整个有效前缀有序。
 
 同一请求跨调用保持池行归属。第一次出现卸载块时须完成首填并实际执行回填计划，之后再进入稳态。池行复用、Hot 容量变化、Hot 物理页重排，或 Resident 归属及序列长度变化导致旧映射失效时，须重新首填。新增卸载满块后，若旧映射和 Hot 容量仍有效，可继续稳态。退出卸载后，可用全 Resident 请求并传入 `is_first_fill=1` 清理旧映射。
 

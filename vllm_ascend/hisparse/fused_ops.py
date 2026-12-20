@@ -179,6 +179,7 @@ class FusedPlan:
     source_table: torch.Tensor
     resident_table: torch.Tensor
     hot_table: torch.Tensor
+    copy_is_first_fill: torch.Tensor | None = None
 
 
 class AscendHiSparseFusedOps:
@@ -231,6 +232,7 @@ class AscendHiSparseFusedOps:
         # Aligned per-request metadata.
         self.pool_entries = torch.zeros(reqs, dtype=torch.int32, device=device)
         self.is_first_fill = torch.zeros(reqs, dtype=torch.int32, device=device)
+        self.copy_is_first_fill = torch.zeros_like(self.is_first_fill)
         self.num_valid_rows = torch.zeros(1, dtype=torch.int32, device=device)
         # State rows whose request already ran a LIM call that advanced the
         # kernel's history. -1 means "never seen", i.e. the row's first LIM call
@@ -245,6 +247,7 @@ class AscendHiSparseFusedOps:
         # scratch slot as _seen_state; the pages are allocated at the first
         # plan, once the hot table width is known.
         self._last_hot_pages: torch.Tensor | None = None
+        self._last_offload_pages = torch.zeros_like(self._seen_state)
         self._last_seq = torch.zeros(reqs + 1, dtype=torch.int32, device=device)
         self.query_ends = torch.ones(reqs, dtype=torch.int32, device=device)
         self.seq_lens = torch.ones(reqs, dtype=torch.int32, device=device)
@@ -560,15 +563,13 @@ class AscendHiSparseFusedOps:
         valid_page = self._page_ids_for(resident_pages)[None, :resident_pages] < pages[:, None]
         offloaded_pages = ((resident[:, :resident_pages] == self.resident_null_block) & valid_page).sum(dim=1)
         has_hot = active_valid & (offloaded_pages > 0)
-        # LIM takes the hot budget from the request's leading valid hot
-        # columns and requires it to be min(offloaded length, 32,640 rows): at
-        # most 255 pages, and never more than the request has offloaded. The
-        # hot cache is a cache, so the pages beyond the budget are still
-        # reached through the miss list; a budget outside that range makes the
-        # request's attention come out as zeros.
-        hot_limit = offloaded_pages.clamp_max(_LIM_MAX_HOT_PAGES)
-        hot_columns = self._page_ids_for(hot.shape[1])[None, : hot.shape[1]]
-        hot.masked_fill_(~has_hot[:, None] | (hot_columns >= hot_limit[:, None]), self.resident_null_block)
+        # Below capacity, LIM appends newly offloaded pages to the existing
+        # dense prefix. Keep the full region visible so it can distinguish
+        # this state from a cache that needs ranked eviction.
+        capacity = min(hot_pages, _LIM_MAX_HOT_PAGES)
+        hot.masked_fill_(~has_hot[:, None], self.resident_null_block)
+        if capacity < hot_pages:
+            hot[:, capacity:hot_pages].fill_(self.resident_null_block)
         no_residency = ~active_valid[:, None]
         resident.masked_fill_(no_residency, self.resident_null_block)
         source.masked_fill_(no_residency, self.resident_null_block)
@@ -597,13 +598,22 @@ class AscendHiSparseFusedOps:
         region_kept = (last_pages == hot[:, :hot_pages]).all(dim=1)
         seen = self._seen_state.index_select(0, state_rows_i64)
         last_seq = self._last_seq.index_select(0, state_rows_i64)
-        ready = active_valid & (seen >= 0) & region_kept & (last_seq <= seq_lens)
+        previous = self._last_offload_pages.index_select(0, state_rows_i64)
+        # Restart on shrinkage or the transition to ranked eviction.
+        extend = (previous <= offloaded_pages) & ((previous >= capacity) | (offloaded_pages < capacity))
+        ready = active_valid & (seen >= 0) & region_kept & (last_seq <= seq_lens) & extend
         self.is_first_fill[:num_decodes].copy_((active_valid & ~ready).to(torch.int32))
+        # Dense appends can touch rows outside this query's TopK. Complete
+        # their transfer before attention without restarting LIM's history.
+        partial = has_hot & (offloaded_pages < capacity)
+        self.copy_is_first_fill[:num_decodes].copy_((active_valid & ~ready) | partial)
         # Publish the rows whose LIM call advances the kernel's history: mark
         # them seen and keep their pages. The other rows go to the scratch slot
         # so state rows are written exactly once.
         scratch = torch.full_like(state_rows_i64, self.max_num_reqs)
         index = torch.where(active_valid, state_rows_i64, scratch)
+        self._seen_state.fill_(-1)
+        self._last_offload_pages.scatter_(0, index, offloaded_pages.to(torch.int32))
         self._seen_state.scatter_(0, index, torch.where(active_valid, state_rows.to(torch.int32), seen))
         self._last_hot_pages_for(hot_pages).scatter_(0, index[:, None].expand(-1, hot_pages), hot[:, :hot_pages])
         self._last_seq.scatter_(0, index, torch.where(active_valid, seq_lens, last_seq))
@@ -616,6 +626,7 @@ class AscendHiSparseFusedOps:
             num_valid_rows=self.num_valid_rows,
             pool_entries=self.pool_entries[:num_decodes],
             is_first_fill=self.is_first_fill[:num_decodes],
+            copy_is_first_fill=self.copy_is_first_fill[:num_decodes],
             query_ends=self.query_ends[:num_decodes],
             seq_lens=self.seq_lens[:num_decodes],
             source_table=source,
@@ -969,7 +980,7 @@ class AscendHiSparseFusedOps:
             hot_block_table=plan.hot_table,
             actual_seq_lengths_query=plan.query_ends,
             actual_seq_lengths_key=plan.seq_lens,
-            is_first_fill=plan.is_first_fill,
+            is_first_fill=plan.copy_is_first_fill if plan.copy_is_first_fill is not None else plan.is_first_fill,
             topk_src_ids=self.topk_src[rows],
             topk_dst_slots=self.topk_dst[rows],
             topk_miss_counts=self.topk_miss_counts[rows],

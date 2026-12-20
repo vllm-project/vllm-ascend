@@ -1,6 +1,7 @@
 #ifndef HISPARSE_FUSED_QUANT_LIGHTNING_INDEXER_MANAGE_UNION_H
 #define HISPARSE_FUSED_QUANT_LIGHTNING_INDEXER_MANAGE_UNION_H
 
+#include "../lim_incremental.h"
 #include "kernel_operator.h"
 #include "hisparse_fused_quant_lightning_indexer_manage_common.h"
 #include "hisparse_fused_quant_lightning_indexer_manage_constants.h"
@@ -671,7 +672,7 @@ private:
 
     __aicore__ inline void PublishFirstDecodeLists(
         uint32_t batch, uint32_t cacheCount,
-        LocalTensor<int32_t> residentSources, bool sourcesAlreadyPublished)
+        LocalTensor<int32_t> residentSources, bool sourcesAlreadyPublished, uint32_t slotBase = 0U)
     {
         const uint64_t missBase =
             static_cast<uint64_t>(batch) * MISS_CAPACITY;
@@ -711,7 +712,7 @@ private:
         // the same 4096-element Arange form used by the proven -3 identity
         // fill; generating 8192+ elements in one Arange corrupts some -2
         // transfer lists on the target platform.
-        Arange<int32_t>(identityBase, 0, 1,
+        Arange<int32_t>(identityBase, static_cast<int32_t>(slotBase), 1,
                         static_cast<int32_t>(FIRST_DECODE_LIST_CHUNK));
         PipeBarrier<PIPE_V>();
         for (uint32_t slot = 0U; slot < cacheCount;
@@ -3215,6 +3216,60 @@ private:
             }
             lengths[route - queryStart] = count;
             occurrences += count;
+        }
+        if (static_cast<uint32_t>(candidateLengthsGm.GetValue(batch)) < cacheCount) {
+            // Every offloaded token fits. Skip the query union and publish bitmap runs in order.
+            const uint32_t length = static_cast<uint32_t>(candidateLengthsGm.GetValue(batch));
+            uint32_t cached = 0U;
+            if (firstFill) {
+                ClearFirstDecodePool(row);
+            } else if (!lim_incremental::CountCached(offloadBitmapGm[bitmapBase], cacheSlotsGm[cacheBase],
+                                                     kvBlockShift, length, actual, cached)) {
+                return false;
+            }
+            const uint32_t copies = length - cached;
+            if (occurrences > 0U && copies == 0U) return false;
+            if (copies == 0U) {
+                PublishCounts(batch, queryStart, queryEnd, 0, 0);
+                return true;
+            }
+            // Keep Arange's seed separate from the slice being read by MTE3.
+            auto identity = pairInBuf.Get<int32_t>();
+            auto ids = identity[FIRST_DECODE_LIST_CHUNK];
+            Arange<int32_t>(identity, 0, 1, static_cast<int32_t>(FIRST_DECODE_LIST_CHUNK));
+            PipeBarrier<PIPE_V>();
+            const uint32_t page = 1U << kvBlockShift;
+            uint32_t written = 0U;
+            for (uint32_t end = 0U; end < actual && written < copies;) {
+                uint32_t start = NextOffloadedRun(bitmapBase, actual, end);
+                while (start < end) {
+                    if (!firstFill && cacheSlotsGm.GetValue(cacheBase + start) >= 0) {
+                        start += page;
+                        continue;
+                    }
+                    const uint32_t limit = LIMtpC8Common::Min(end, start + FIRST_DECODE_LIST_CHUNK);
+                    uint32_t stop = firstFill ? limit : start + page;
+                    while (stop < limit && cacheSlotsGm.GetValue(cacheBase + stop) < 0) stop += page;
+                    const uint32_t count = stop - start;
+                    if (count > copies - written) return false;
+                    Adds(ids, identity, static_cast<int32_t>(start), count);
+                    PipeBarrier<PIPE_V>();
+                    Sync<HardEvent::V_MTE3>(HardEvent::V_MTE3);
+                    DataCopyPad(missSourcesGm[missBase + written], ids,
+                                {1, static_cast<uint16_t>(count * sizeof(int32_t)), 0, 0});
+                    for (uint32_t i = 0U; i < count; ++i) {
+                        cacheSlotsGm.SetValue(cacheBase + start + i, static_cast<int32_t>(cached + written + i));
+                    }
+                    Sync<HardEvent::MTE3_V>(HardEvent::MTE3_V);
+                    written += count;
+                    start = stop;
+                }
+            }
+            if (written != copies) return false;
+            PublishFirstDecodeLists(batch, copies, ids, true, cached);
+            ResolveFirstDecodeTopk(queryStart, queryEnd, 0U, ids, row, true);
+            PublishCounts(batch, queryStart, queryEnd, copies, ROUTE_COUNTS_FROM_WORKSPACE);
+            return true;
         }
         if (occurrences == 0U && !firstFill) {
             PublishCounts(batch, queryStart, queryEnd, 0, 0);

@@ -201,9 +201,7 @@ def test_first_offload_exposes_hot_region_then_settles():
     assert ops.plan_for_batch(cache, leader, _make_metadata([1], [seq + 3])).is_first_fill[0] == 0
 
 
-def test_hot_budget_follows_the_offloaded_length():
-    # LIM rejects a hot budget above the offloaded length and above 32,640
-    # rows. The plan shows the kernel only min(offloaded, 255) hot pages.
+def test_partial_offload_appends_before_switching_to_ranked_eviction():
     ops = _make_ops()
     cache, leader = _make_handles(resident_pages=300, hot_width=300)
     cache.runtime.request_state_indices[0] = 0
@@ -213,8 +211,12 @@ def test_hot_budget_follows_the_offloaded_length():
     _offload_pages(cache, 0, 20)
     plan = ops.plan_for_batch(cache, leader, _make_metadata([1], [seq]))
     exposed = plan.hot_table[0, :hot_width]
-    assert exposed[:20].tolist() == cache.runtime.hot_block_table[0, :20].tolist()
-    assert torch.all(exposed[20:] == RESIDENT_NULL_BLOCK)
+    assert exposed[:255].tolist() == cache.runtime.hot_block_table[0, :255].tolist()
+    assert torch.all(exposed[255:] == RESIDENT_NULL_BLOCK)
+    assert plan.is_first_fill[0] == 1
+    _offload_pages(cache, 0, 21)
+    plan = ops.plan_for_batch(cache, leader, _make_metadata([1], [seq]))
+    assert plan.is_first_fill[0] == 0 and plan.copy_is_first_fill[0] == 1
 
     # 255 offloaded pages is the largest budget LIM takes.
     _offload_pages(cache, 0, 255)
@@ -222,11 +224,14 @@ def test_hot_budget_follows_the_offloaded_length():
     assert torch.all(exposed[:255] != RESIDENT_NULL_BLOCK)
     assert torch.all(exposed[255:] == RESIDENT_NULL_BLOCK)
 
+    assert ops.is_first_fill[0] == 1
+
     # 256 offloaded pages: the budget stays at 255 pages.
     _offload_pages(cache, 0, 256)
     exposed = ops.plan_for_batch(cache, leader, _make_metadata([1], [seq])).hot_table[0, :hot_width]
     assert torch.all(exposed[:255] != RESIDENT_NULL_BLOCK)
     assert torch.all(exposed[255:] == RESIDENT_NULL_BLOCK)
+    assert ops.is_first_fill[0] == 0 and ops.copy_is_first_fill[0] == 0
 
 
 def test_hot_region_reallocation_fills_again():
