@@ -24,7 +24,6 @@ from vllm.config import get_current_vllm_config
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
-from vllm_ascend.device import cann_nn_ops
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, WeightFormat, get_current_hardware_profile
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_fused_experts_input
@@ -187,10 +186,6 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
             if self.group_size == 32 and is_deepseek_v41(text)
             else None
         )
-        if get_current_hardware_profile().supports(HardwareCapability.SWIGLU_GROUP_QUANT_DELIVERED):
-            # Import the delivered cann_ops_nn package before graph capture so
-            # the first forward does not compile/import it inside a captured region.
-            cann_nn_ops.warmup_cann_nn_ops()
 
     def validate_weight_shapes(self, layer: torch.nn.Module, intermediate_size_per_partition: int) -> None:
         # With 32-channel MXFP groups, routed GMM2 requires a reduction width
@@ -550,30 +545,14 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
             group_index = mlp_compute_input.group_list[-1:]
         else:
             group_index = cumsum_group_list(mlp_compute_input.group_list, mlp_compute_input.group_list_type, 1)
-        input_width = hidden_states.shape[-1]
-        delivered_alignment = cann_nn_ops.SWIGLU_DELIVERED_MX_INPUT_ALIGNMENT
-        if (
-            get_current_hardware_profile().supports(HardwareCapability.SWIGLU_GROUP_QUANT_DELIVERED)
-            and input_width >= delivered_alignment
-            and input_width % delivered_alignment == 0
-        ):
-            hidden_states, out_scale, _ = cann_nn_ops.swiglu_group_quant(
-                hidden_states,
-                topk_weight=None,
-                group_index=group_index,
-                dst_type=torch.float8_e4m3fn,
-                quant_mode=2,
-                clamp_value=mlp_compute_input.swiglu_limit,
-            )
-        else:
-            hidden_states, out_scale, _ = torch.ops._C_ascend.npu_swiglu_group_quant(
-                hidden_states,
-                topk_weight=None,
-                group_index=group_index,
-                dst_type=torch.float8_e4m3fn,
-                quant_mode=2,
-                clamp_value=mlp_compute_input.swiglu_limit,
-            )
+        hidden_states, out_scale, _ = torch.ops._C_ascend.npu_swiglu_group_quant(
+            hidden_states,
+            topk_weight=None,
+            group_index=group_index,
+            dst_type=torch.float8_e4m3fn,
+            quant_mode=2,
+            clamp_value=mlp_compute_input.swiglu_limit,
+        )
         return hidden_states, maybe_normalize_mxfp_scale_layout(out_scale)
 
     def apply_gmm1(self, mlp_compute_input: MoEMlpComputeInput):

@@ -355,6 +355,7 @@ class SparseMLAMetadataState:
         if block_size <= 0 or block_size % kernel_block_size:
             raise ValueError("Sparse MLA block size must be a positive multiple of the SFA kernel block size.")
         self.split = block_size // kernel_block_size
+        # Keep SMLA scoped to A5 until A6 SMLA metadata/kernel execution is verified.
         self.use_smla = get_current_hardware_profile().device_adaptor_family == DeviceAdaptorFamily.FP8_OPTIMIZED
         if self.use_smla:
             config = get_ascend_config()

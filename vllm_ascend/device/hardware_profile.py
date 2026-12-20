@@ -143,12 +143,6 @@ class HardwareCapability(Enum):
     # Hash-placement MoE gating (text-only rows) can use PTA
     # ``npu_moe_gating_top_k`` instead of the in-tree ``moe_gating_top_k_hash``.
     MOE_GATING_TOP_K_HASH_PTA = auto()
-    # SwiGLU group-quant can use the ``cann_ops_nn`` delivered operator.
-    # NOTE: kept OFF on A6 for now -- the delivered kernel segfaults inside
-    # ``aclnnSwigluGroupQuantGetWorkspaceSize`` during GLM-5.3's profile forward.
-    # The in-tree custom op stays in the A6 build list; the gated wiring in
-    # ``cann_nn_ops`` is ready to re-enable once fixed in CANN.
-    SWIGLU_GROUP_QUANT_DELIVERED = auto()
     # Node-local shared INT8 Engram tables can use the A3 Host VMM backend.
     ENGRAM_LOCAL_HOST_VMM = auto()
     # Enable dynamic-MX norm fusion and the associated ``wo_a`` weight-layout contract.
@@ -752,7 +746,6 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.COMPRESSOR_DELIVERED,
                     HardwareCapability.INDEXER_QUANT_CACHE_DELIVERED,
                     HardwareCapability.MOE_GATING_TOP_K_HASH_PTA,
-                    # HardwareCapability.SWIGLU_GROUP_QUANT_DELIVERED,  # disabled: delivered swiglu segfaults (see enum note)
                 }
             ),
         ),

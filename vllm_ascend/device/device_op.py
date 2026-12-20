@@ -2404,10 +2404,6 @@ class A6DeviceAdaptor(BaseDeviceAdaptor):
     def dsa_indexer_scatter_scale_part3(kv_scale, indexer_scale_cache, slot_mapping):
         return A5DeviceAdaptor.dsa_indexer_scatter_scale_part3(kv_scale, indexer_scale_cache, slot_mapping)
 
-    @staticmethod
-    def warmup_indexer_quant_scatter(hidden_states, slot_mapping):
-        return A5DeviceAdaptor.warmup_indexer_quant_scatter(hidden_states, slot_mapping)
-
     # --- lightning indexer op selection: delivered QLI v2 (A6 fp8 kernel) ---
 
     @staticmethod
