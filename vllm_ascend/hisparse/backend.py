@@ -13,12 +13,13 @@ import torch
 from vllm.logger import logger
 from vllm.v1.hisparse.backend import HiSparseBackend
 
-from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.utils import get_aux_stream, vllm_version_is
 
 if TYPE_CHECKING:
-    from vllm.v1.hisparse.runtime import HiSparseRuntime
+    from vllm.v1.hisparse.runtime import HiSparseIndexGroup, HiSparseRuntime
     from vllm.v1.kv_cache_interface import KVCacheConfig
 
+    from vllm_ascend.hisparse.cache_ops import HiSparseNPUOps
     from vllm_ascend.hisparse.host_pool import MappedHostTensor
 
 
@@ -50,7 +51,29 @@ def _allocate_resolver_workspace(runtime: HiSparseRuntime):
         max_union_rows=runtime.max_union_rows,
         device=runtime.device,
         max_topk=runtime.index_group.shared_topk.device_topk_rows.shape[1],
+        overlap=getattr(runtime, "_ascend_c8_cache", None) is not None,
     )
+
+
+def _bind_overlap_host_cache(runtime: HiSparseRuntime, ops: HiSparseNPUOps) -> None:
+    """Only a fully bound group may publish the leader's refill plan."""
+    group = runtime.index_group
+    leader_ops = ops if runtime is group.leader else group.leader.cache_ops
+    if runtime is not group.leader and leader_ops.overlap_host_cache is None:
+        return
+    cache = getattr(runtime, "_ascend_c8_cache", None)
+    assert ops.workspace is not None
+    if (
+        cache is not None
+        and ops.attention_capacity >= ops.workspace.max_topk
+        and not (group.followers and cache.draft_layer)
+    ):
+        host = runtime.host_cache.unsqueeze(1)
+        address = ops.host_mapping.address_of(host)
+        ops.overlap_host_cache = torch.ops._C_ascend.hisparse_mapped_host_view(host, address)
+        return
+    # Bindings are leader-first. An ineligible follower disables overlap for this binding.
+    leader_ops.overlap_host_cache = None
 
 
 def _allocate_attention_lengths(runtime: HiSparseRuntime) -> tuple[torch.Tensor, torch.Tensor] | None:
@@ -72,6 +95,7 @@ def prepare_hisparse_workspaces(forward_context: dict[str, Any]) -> None:
     """
     from vllm.v1.worker.workspace import current_workspace_manager
 
+    prefetch_groups: dict[torch.device, list[HiSparseIndexGroup]] = {}
     for layer in forward_context.values():
         cache = getattr(layer, "hisparse_cache", None)
         if cache is None:
@@ -87,8 +111,38 @@ def prepare_hisparse_workspaces(forward_context: dict[str, Any]) -> None:
                 key, lambda runtime=runtime: _allocate_resolver_workspace(runtime)
             )
             group._ascend_profiled_resolver = workspace
+            if getattr(group.leader, "_ascend_c8_cache", None) is not None and group.followers:
+                prefetch_groups.setdefault(runtime.device, []).append(group)
         if not hasattr(runtime, "_ascend_profiled_cache_ops"):
             runtime._ascend_profiled_cache_ops = workspace, _allocate_attention_lengths(runtime)
+
+    for device, groups in prefetch_groups.items():
+        stream = get_aux_stream(device, "hisparse_prefetch")
+        for group in groups:
+            group.copy_stream = stream
+
+
+def ensure_hisparse_prefetch_streams(forward_context: dict[str, Any]) -> None:
+    """Re-select shared prefetch streams in capture warmup if capture aliases their pool slot."""
+    if torch.npu.is_current_stream_capturing():
+        return
+    prefetch_groups: dict[torch.device, list[HiSparseIndexGroup]] = {}
+    seen: set[int] = set()
+    for layer in forward_context.values():
+        cache = getattr(layer, "hisparse_cache", None)
+        if cache is None:
+            continue
+        runtime = cache.runtime
+        group = runtime.index_group
+        if id(group) in seen:
+            continue
+        seen.add(id(group))
+        if getattr(group.leader, "_ascend_c8_cache", None) is not None and group.followers:
+            prefetch_groups.setdefault(runtime.device, []).append(group)
+    for device, groups in prefetch_groups.items():
+        stream = get_aux_stream(device, "hisparse_prefetch", avoid_current=True)
+        for group in groups:
+            group.copy_stream = stream
 
 
 class AscendHiSparseBackend(HiSparseBackend):
@@ -163,7 +217,8 @@ class AscendHiSparseBackend(HiSparseBackend):
         attention_capacity = 0
         attention_block_stride = None
         attention_lengths = None
-        if runtime.kv_dtype in (torch.int8, torch.float8_e4m3fn):
+        is_c8 = runtime.kv_dtype in (torch.int8, torch.float8_e4m3fn)
+        if is_c8:
             from vllm_ascend.hisparse.c8 import c8_storage_view
 
             # The resolver consumes virtual page rows. Attention consumes dense
@@ -205,6 +260,8 @@ class AscendHiSparseBackend(HiSparseBackend):
             attention_block_stride=attention_block_stride,
             attention_lengths=attention_lengths,
         )
+        if is_c8:
+            _bind_overlap_host_cache(runtime, ops)
         if prepared is not None:
             del runtime._ascend_profiled_cache_ops
         return ops
