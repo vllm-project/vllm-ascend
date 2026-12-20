@@ -34,14 +34,16 @@ def _restore_receiver_transfers(worker, tracker_factory: Callable) -> None:
         recv.task_tracker = tracker_factory()
         recv.request_task_counts.clear()
         recv.finished_request_markers.clear()
-        with recv.proc_not_transfer_request_lock:
-            recv.proc_not_transfer_request.clear()
 
 
 def _restore_hybrid_transfers(self) -> None:
     from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_hybrid_connector import KVCacheTaskTracker
 
     _restore_receiver_transfers(self, KVCacheTaskTracker)
+    recv = self.kv_recv_thread
+    if recv is not None:
+        with recv.proc_not_transfer_request_lock:
+            recv.proc_not_transfer_request.clear()
 
 
 def _restore_v1_transfers(self) -> None:
@@ -154,7 +156,7 @@ def _transfer_recovery_handlers(worker, require_supported: bool = True):
 
         if type(worker) is HybridConnectorWorker:
             return _release_receiver_transfers, _restore_hybrid_transfers
-    elif module.endswith(".mooncake_connector"):
+    elif module.endswith(".mooncake_v1.pull.worker"):
         from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector import MooncakeConnectorWorker
 
         if type(worker) is MooncakeConnectorWorker:

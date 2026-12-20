@@ -1,0 +1,14 @@
+pr: 21455
+entries:
+  - category: bugfix
+    text: Fixed incorrect generated text in Mooncake layerwise prefill/decode deployments using interleaved KV caches. Upgrade both prefill and decode endpoints when using non-contiguous KV caches; legacy contiguous-cache metadata remains supported.
+  - category: bugfix
+    text: Mooncake layerwise now reports transfer failures by request across multiple KV cache groups. The default policy fails affected requests. Supported non-hybrid deployments can opt into recomputation.
+  - category: bugfix
+    text: Fixed layerwise Mamba state transfers with padded cache pages and prevented source cache reuse before queued sends finish. Both prefill and decode endpoints must be upgraded for non-contiguous caches.
+  - category: bugfix
+    text: Fixed stale and early layerwise completion notifications during request retries, HTTP failures being treated as successful registrations, and cancelled producer request references being retained. Upgrade both endpoints to isolate completion notifications across retries; ambiguous HTTP failures retain receive blocks until senders finish.
+  - category: bugfix
+    text: Mooncake workers now surface recorded fatal transfer-thread failures during result polling and retain ownership of partial memory registrations for startup rollback retries.
+  - category: bugfix
+    text: Mooncake layerwise skips shared prefix blocks and preserves the decoder destination of each uncached prompt in a batch. Upgrade the example proxy and both endpoints together for mixed prefix hits.

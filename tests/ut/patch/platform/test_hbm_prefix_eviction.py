@@ -289,7 +289,11 @@ def test_abort_recovery_releases_pd_requests_before_prefix_reset(hbm):
     freed: list[object] = []
     scheduler = NS(
         requests=requests,
-        connector=NS(connector_scheduler=NS(_reqs_in_batch=set(), _reqs_need_recv={}, _reqs_need_send={})),
+        connector=NS(
+            connector_scheduler=NS(
+                _reqs_in_batch=set(), _reqs_need_recv={}, _reqs_need_send={}, _discarded_sends={"prefill"}
+            )
+        ),
         ec_connector=None,
         running=[],
         waiting=NS(remove_requests=Mock()),
@@ -334,6 +338,7 @@ def test_abort_recovery_releases_pd_requests_before_prefix_reset(hbm):
     sentinel.engine.model_executor.kv_output_aggregator = aggregator
     sentinel._recover_and_vote(request(), False)
     assert not requests and not owned and len(freed) == 2
+    assert not scheduler.connector.connector_scheduler._discarded_sends
     assert not scheduler._aborted_kv_loads and not scheduler._kv_transfer_req_ids
     assert not scheduler.deferred_frees
     assert all(not value for value in vars(aggregator).values())

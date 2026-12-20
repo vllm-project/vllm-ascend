@@ -211,16 +211,26 @@ def get_local_remote_block_port_mappings(
     req_meta,
     total_num_kv_heads: int,
     req_id: str,
+    *,
+    complete_cp_group: bool = False,
 ):
     p_head_group_size = p_parallel_info.tp_size // p_parallel_info.dcp_size
     d_head_group_size = d_parallel_info.tp_size // d_parallel_info.dcp_size
     world_size = d_parallel_info.pcp_size * d_head_group_size * d_parallel_info.dcp_size
+    p_cp_size = p_parallel_info.pcp_size * p_parallel_info.dcp_size
+    d_cp_size = d_parallel_info.pcp_size * d_parallel_info.dcp_size
+    first_block = req_meta.remote_cache_tokens // block_size
+    # With different attention page sizes, each group can have a different
+    # set of writers. All CP ranks then signal completion after draining the
+    # last layer, including idle ranks. Otherwise only cover idle D ranks.
+    required = p_cp_size if complete_cp_group else d_cp_size
+    route_end = max(to_trans_idx, first_block + required) if req_meta.chunk_finish else to_trans_idx
     # Compute which logic_block_idx corresponds to each tp_rank
     p_rank_block_mapping: list[list[list[list[int]]]] = [
         [[[] for _ in range(p_parallel_info.dcp_size)] for _ in range(p_head_group_size)]
         for _ in range(p_parallel_info.pcp_size)
     ]
-    for logic_block_idx in range(to_trans_idx):
+    for logic_block_idx in range(first_block, route_end):
         pcp_rank = (logic_block_idx // p_parallel_info.dcp_size) % p_parallel_info.pcp_size
         dcp_rank = logic_block_idx % p_parallel_info.dcp_size
         for p_head_group_rank in range(p_head_group_size):
@@ -229,7 +239,7 @@ def get_local_remote_block_port_mappings(
 
     # Find the remote device that holds the logic_block_idx
     d_block_rank_mapping: dict[int, dict[int, dict[str, Any]]] = defaultdict(lambda: defaultdict(dict))
-    for logic_block_idx in range(to_trans_idx):
+    for logic_block_idx in range(first_block, route_end):
         pcp_rank = (logic_block_idx // d_parallel_info.dcp_size) % d_parallel_info.pcp_size
         for d_head_group_rank in range(d_head_group_size):
             if d_head_group_rank in selected_d_cp_group:
@@ -252,29 +262,17 @@ def get_local_remote_block_port_mappings(
                     "port": port,
                     "block_idx": block_idx,
                 }
-    # Get how many times each device should receive done_single for this request
+    # Count distinct P ranks over the *whole* suffix, not the current
+    # chunk. P stripes repeat after p_cp_size blocks and start at first_block.
     d_trans_count_mapping = {}
-    trans_block_size = math.ceil(prompt_len / block_size)  # Total number of blocks
-    transed_block_size = math.ceil(req_meta.remote_cache_tokens / block_size)  # Number of prefix cache hit blocks
-    d_cp_size = d_parallel_info.pcp_size * d_parallel_info.dcp_size
+    suffix_blocks = math.ceil(prompt_len / block_size) - first_block
+    participants = min(p_cp_size, max(suffix_blocks, required))
+    full_stripes, tail = divmod(participants, d_cp_size)
     for d_pcp_rank in range(d_parallel_info.pcp_size):
         for d_head_group_rank in range(d_head_group_size):
             for d_dcp_rank in range(d_parallel_info.dcp_size):
-                if trans_block_size >= (p_parallel_info.pcp_size * p_parallel_info.dcp_size):
-                    trans_count = (p_parallel_info.pcp_size * p_parallel_info.dcp_size) // d_cp_size
-                else:
-                    current_rank_idx = d_pcp_rank * d_parallel_info.dcp_size + d_dcp_rank
-                    total_global_blocks = transed_block_size + trans_block_size
-
-                    target_total_count = total_global_blocks // d_cp_size
-                    if current_rank_idx < (total_global_blocks % d_cp_size):
-                        target_total_count += 1
-
-                    prev_processed_count = transed_block_size // d_cp_size
-                    if current_rank_idx < (transed_block_size % d_cp_size):
-                        prev_processed_count += 1
-
-                    trans_count = target_total_count - prev_processed_count
+                d_cp_rank = d_pcp_rank * d_parallel_info.dcp_size + d_dcp_rank
+                trans_count = full_stripes + int((d_cp_rank - first_block) % d_cp_size < tail)
                 world_rank = (
                     d_pcp_rank * d_head_group_size * d_parallel_info.dcp_size
                     + d_head_group_rank * d_parallel_info.dcp_size
@@ -331,29 +329,41 @@ def get_transfer_mappings(
     tp_rank: int,
     pcp_rank: int,
     dcp_rank: int,
+    *,
+    first_data_block: int = 0,
 ):
     transfer_mappings: dict[tuple[str, int], dict[str, Any]] = {}
     p_head_group_rank = (tp_rank - dcp_rank) // p_parallel_info.dcp_size
     p_block_idxs: list[int] = p_rank_block_mapping[pcp_rank][p_head_group_rank][dcp_rank]
     p_block_ids = req_meta.local_block_ids[block_group_idx]
     d_block_ids = req_meta.remote_block_ids[block_group_idx]
-    for p_block_idx, logic_block_idx in enumerate(p_block_idxs):
-        if logic_block_idx < transed_idx or logic_block_idx >= to_trans_idx:
+    for logic_block_idx in p_block_idxs:
+        copy_block = transed_idx <= logic_block_idx < to_trans_idx
+        # Past writers and idle D ranks still need their final callback.
+        # Never index either block table for these completion-only routes.
+        if not copy_block and (not req_meta.chunk_finish or transfer_mappings):
             continue
         for d_head_group_rank in pd_head_mapping[p_head_group_rank]:
-            p_block_id = p_block_ids[p_block_idx]
             remote_host = d_block_rank_mapping[logic_block_idx][d_head_group_rank]["host"]
             remote_port = d_block_rank_mapping[logic_block_idx][d_head_group_rank]["port"]
             d_block_idx = d_block_rank_mapping[logic_block_idx][d_head_group_rank]["block_idx"]
-            d_block_id = d_block_ids[d_block_idx]
             if (remote_host, remote_port) not in transfer_mappings:
                 transfer_mappings[(remote_host, remote_port)] = {
                     "local_block_ids": [],
                     "remote_block_ids": [],
                     "trans_count": 0,
                 }
-            transfer_mappings[(remote_host, remote_port)]["local_block_ids"].append(p_block_id)
-            transfer_mappings[(remote_host, remote_port)]["remote_block_ids"].append(d_block_id)
+            if copy_block:
+                # Preserve the completion route even if every block in this
+                # group has already fallen outside D's sliding window.
+                d_block_id = d_block_ids[d_block_idx]
+                if d_block_id < first_data_block:
+                    continue
+                # PCP distributes the writes across replicas. Only DCP
+                # shards the scheduler's block table, which includes the prefix.
+                p_block_id = p_block_ids[logic_block_idx // p_parallel_info.dcp_size]
+                transfer_mappings[(remote_host, remote_port)]["local_block_ids"].append(p_block_id)
+                transfer_mappings[(remote_host, remote_port)]["remote_block_ids"].append(d_block_id)
     for (host, port), block_dict in transfer_mappings.items():
         block_dict["trans_count"] = d_trans_count_mapping[(host, port)]
     logger.debug("MooncakeLayerwiseConnector Request %s transfer tasks: %s", req_id, transfer_mappings)
