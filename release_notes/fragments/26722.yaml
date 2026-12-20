@@ -4,5 +4,5 @@ entries:
     text: >-
       Users can enable MoonEP on Ascend 950 to balance expert workloads across
       expert-parallel ranks. Use --enable-expert-parallel and --enforce-eager
-      with --additional-config '{"enable_moonep": true}' and disable EPLB.
+      with --additional-config '{"moonep_config": {"enable_moonep": true}}' and disable EPLB.
       MoonEP requires static weights, so restart the service to load new weights.

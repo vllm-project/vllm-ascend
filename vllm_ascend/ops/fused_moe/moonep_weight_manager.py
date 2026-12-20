@@ -36,7 +36,6 @@ from typing import TYPE_CHECKING, NamedTuple
 
 import torch
 
-from vllm_ascend import envs
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEFusedExpertsInput, MoEWeights
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import build_mlp_compute_input
@@ -48,10 +47,6 @@ if TYPE_CHECKING:
 
 # Limit each BF16 carrier row to 64 KiB so it fits in the prefetch UB tile.
 _MAX_CARRIER_ROW_ELEMS = 32768
-
-# Optional per-layer cache reuses remote weights across steps. Snapshot the
-# configured capacity once so layers do not read the environment on each step.
-_CACHED_EXPERT_COUNT = envs.MOONEP_CACHED_REDUNDANT_EXPERT_COUNT
 
 
 @dataclass(frozen=True)
@@ -231,7 +226,7 @@ def _slot_pool_key(layout: _LayerWeightLayout, rank: int, dev: int) -> tuple:
     return (layout.E, layout.H, layout.F, layout.epn, rank, dev, payloads)
 
 
-def _build_slot_states(entries, rank: int, dev: int) -> list:
+def _build_slot_states(entries, rank: int, dev: int, cached_expert_count: int) -> list:
     """Size every pool from unique registered layers before any pool allocation."""
     layers, counts, seen = [], {}, set()
     for entry in entries:
@@ -254,6 +249,7 @@ def _build_slot_states(entries, rank: int, dev: int) -> list:
             layout,
             rank,
             dev,
+            cached_expert_count=cached_expert_count,
             cache_layer_index=cache_index,
             cache_layer_count=counts[key],
         )
@@ -273,10 +269,12 @@ class _SharedSlots:
     _pools: dict[tuple, dict] = {}
 
     @classmethod
-    def get(cls, layout: _LayerWeightLayout, rank: int, dev: int, *, cache_layers: int) -> dict:
+    def get(
+        cls, layout: _LayerWeightLayout, rank: int, dev: int, *, cache_layers: int, cached_expert_count: int
+    ) -> dict:
         if cache_layers < 1:
             raise ValueError("MoonEP Slot cache requires at least one registered layer per pool")
-        key = _slot_pool_key(layout, rank, dev)
+        key = (_slot_pool_key(layout, rank, dev), cached_expert_count)
         with cls._lock:
             pool = cls._pools.get(key)
             if pool is not None and pool["cache_layers"] != cache_layers:
@@ -294,10 +292,10 @@ class _SharedSlots:
                 # One contiguous cache allocation per payload, sized to the
                 # actual unique registered layers using this exact Slot pool.
                 cache = {}
-                if _CACHED_EXPERT_COUNT > 0:
+                if cached_expert_count > 0:
                     for spec in layout.specs:
                         rows, cols = spec.carrier
-                        c = create_vmm_physical([cache_layers, _CACHED_EXPERT_COUNT, rows, cols], torch.bfloat16, dev)
+                        c = create_vmm_physical([cache_layers, cached_expert_count, rows, cols], torch.bfloat16, dev)
                         c.zero_()
                         cache[spec.name] = c
                 pool = {"slots": slots, "cache": cache, "cache_layers": cache_layers}
@@ -315,6 +313,7 @@ class _LayerWeightState:
         rank: int,
         dev: int,
         *,
+        cached_expert_count: int,
         cache_layer_index: int,
         cache_layer_count: int,
     ):
@@ -333,11 +332,13 @@ class _LayerWeightState:
         self.E, self.H, self.F, self.epn = E, H, F, epn
         self._specs = layout.specs
 
-        shared = _SharedSlots.get(layout, rank, dev, cache_layers=cache_layer_count)
+        shared = _SharedSlots.get(
+            layout, rank, dev, cache_layers=cache_layer_count, cached_expert_count=cached_expert_count
+        )
         for spec in self._specs:
             cached = shared["cache"].get(spec.name)
-            if _CACHED_EXPERT_COUNT > 0 and (
-                cached is None or tuple(cached.shape) != (cache_layer_count, _CACHED_EXPERT_COUNT, *spec.carrier)
+            if cached_expert_count > 0 and (
+                cached is None or tuple(cached.shape) != (cache_layer_count, cached_expert_count, *spec.carrier)
             ):
                 raise RuntimeError("MoonEP Slot cache allocation does not match registered layers")
         self.slots: dict[str, torch.Tensor] = {}
@@ -364,7 +365,7 @@ class _LayerWeightState:
         # Each layer has a private cache slice even when its slots are shared.
         self.cache_layer_index = cache_layer_index
         self.caches = dict(shared.get("cache") or {})
-        self.cache_experts = [-1] * max(_CACHED_EXPERT_COUNT, 1)
+        self.cache_experts = [-1] * cached_expert_count
         self.cache_next = 0
         self._vmm_tensors = list(self.homes.values())
         # Read-only metadata is stable for the life of this layer's aliases.
@@ -614,10 +615,6 @@ def _packed_alias(home: torch.Tensor, slot: torch.Tensor, dev: int, spec: _Paylo
     return tensor
 
 
-# Stream events order prefetch, consumption and slot reuse without a peer barrier.
-# Join before GEMM1 in dispatch mode, or after Home GEMM1 in dispatch|home_gemm1 mode.
-_PREFETCH_OVERLAP = envs.MOONEP_PREFETCH_SIDE_STREAM_OVERLAP
-
 _PF: dict = {"stream": None, "cur_key": None}
 
 
@@ -638,7 +635,7 @@ def select_prefetch_layer(layer) -> None:
 
 def _prepare_slot_cache(state, plan):
     """Mask cache hits before issuing remote GETs; consume once per layer call."""
-    if _CACHED_EXPERT_COUNT <= 0 or state.caches.get("w13") is None:
+    if not state.cache_experts:
         return plan, None, False
     from vllm.distributed.parallel_state import get_ep_group
 
@@ -672,15 +669,10 @@ def _apply_slot_cache_updates(
                 state.slots[name][slot_index].copy_(cache[state.cache_layer_index, cache_index])
         for expert_id, slot_index in misses:
             cache_index = state.cache_next
-            state.cache_next = (cache_index + 1) % max(_CACHED_EXPERT_COUNT, 1)
+            state.cache_next = (cache_index + 1) % len(state.cache_experts)
             for name, cache in state.caches.items():
                 cache[state.cache_layer_index, cache_index].copy_(state.slots[name][slot_index])
             state.cache_experts[cache_index] = expert_id
-
-
-def udma_prefetch_overlap_requested(use_udma: bool) -> bool:
-    """Only overlapping UDMA transfers require a dedicated prefetch queue."""
-    return use_udma and _PREFETCH_OVERLAP != "none"
 
 
 def _pf_stream_hook(buffer, lookup_slot_state: Callable[[int], _LayerWeightState | None]):
@@ -693,7 +685,7 @@ def _pf_stream_hook(buffer, lookup_slot_state: Callable[[int], _LayerWeightState
     def _after(plan):
         ctx = buffer._require_ctx()
         # Overlapped UDMA prefetch must use a dedicated queue.
-        if _PREFETCH_OVERLAP != "none" and ctx["use_udma"] and not ctx.get("udma_prefetch_overlap_ready", False):
+        if ctx["config"].requires_prefetch_queue and not ctx.get("udma_prefetch_overlap_ready", False):
             raise RuntimeError("UDMA prefetch overlap requires dedicated QP initialization")
         try:
             key = _PF.get("cur_key")
@@ -759,22 +751,19 @@ def run_slot_forward(
     if capturing:
         raise RuntimeError(
             "MoonEP slot mode cannot run inside captured graphs; "
-            "run with --enforce-eager (or disable graph capture) when enable_moonep is on."
+            "run with --enforce-eager (or disable graph capture) when MoonEP is enabled."
         )
-    home_overlap = _PREFETCH_OVERLAP == "dispatch|home_gemm1"
-    if home_overlap and _CACHED_EXPERT_COUNT > 0:
-        raise RuntimeError(
-            "Home GEMM overlap currently requires cache disabled (MOONEP_CACHED_REDUNDANT_EXPERT_COUNT=0)"
-        )
+    ctx = buffer._require_ctx()
+    overlap = ctx["config"].prefetch_overlap
+    home_overlap = overlap == "dispatch|home_gemm1"
     plan_use = plan
     # Install before the next dispatch; first use safely takes the main-stream
     # path. When the hook ran, reuse its cache decision and completion event.
     prefetched = None
-    if _PREFETCH_OVERLAP != "none":
-        _pf_ctx = buffer._require_ctx()
-        if _pf_ctx.get("after_planning_hook") is None:
-            _pf_ctx["after_planning_hook"] = _pf_stream_hook(buffer, lookup_slot_state)
-        prefetched = _pf_ctx.pop("slot_prefetch_ready", None)
+    if overlap != "none":
+        if ctx.get("after_planning_hook") is None:
+            ctx["after_planning_hook"] = _pf_stream_hook(buffer, lookup_slot_state)
+        prefetched = ctx.pop("slot_prefetch_ready", None)
     pf_ev = None
     if prefetched is not None:
         if prefetched.state is not state:

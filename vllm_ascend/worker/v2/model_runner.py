@@ -342,7 +342,7 @@ class NPUModelRunner(GPUModelRunner):
         # TODO: remove set_cos_and_sin (together with update_cos_sin) when mla can properly handle cos/sin internally
         set_cos_and_sin(vllm_config, self.max_num_reqs, self.decode_query_len, self.dtype, self.device)
         set_mc2_tokens_capacity(vllm_config, self.max_num_reqs, self.decode_query_len)
-        if getattr(self.ascend_config, "enable_moonep", False):
+        if self.ascend_config.moonep_config.enable_moonep:
             set_moonep_tokens_capacity(vllm_config)
         set_mc2_mask(vllm_config, self.device)
 
@@ -386,7 +386,7 @@ class NPUModelRunner(GPUModelRunner):
             with track_host_offload_owners() as owners:
                 try:
                     super().load_model(load_dummy_weights, *args, **kwargs)
-                    if getattr(get_ascend_config(), "enable_moonep", False):
+                    if get_ascend_config().moonep_config.enable_moonep:
                         from vllm_ascend.ops.fused_moe.moonep_comm import ensure_runtime_initialized
 
                         # The parent measured live Torch allocations before MoonEP built its

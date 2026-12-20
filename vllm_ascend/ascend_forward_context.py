@@ -500,7 +500,7 @@ def select_moe_comm_method(
     if not is_moe:
         return None
 
-    if getattr(get_ascend_config(), "enable_moonep", False):
+    if get_ascend_config().moonep_config.enable_moonep:
         if not vllm_config.parallel_config.enable_expert_parallel or get_ep_group().world_size <= 1:
             raise RuntimeError("MoonEP requires expert parallel over more than one rank")
         if getattr(vllm_config, "lora_config", None) is not None:

@@ -7,7 +7,6 @@
 #include <torch/extension.h>
 
 #include "../../aclnn_torch_adapter/op_api_common.h"
-#include "../moonep_planning/moonep_planning_torch_adpt.h"
 #include "ascend_moonep/kernels/types.h"
 #include "csrc/aclnn_buffer.h"
 #include "csrc/ops/tensor_checks.h"
@@ -242,11 +241,11 @@ void MoonEPMxfp8Dispatch(
     int64_t K,
     int64_t R,
     int64_t rank,
+    bool use_source_dedup,
     bool use_udma) {
     constexpr int64_t group_size = 32;
     constexpr int64_t hidden_alignment = 1024;
     constexpr int64_t max_hidden = 16384;
-    const bool use_source_dedup = !PlanningSkipsSourceDup();
     TORCH_CHECK(packed_input.has_value() == use_udma,
                 "Only UDMA MXFP8 dispatch requires a send workspace");
     TORCH_CHECK(input.dim() == 2 && input.scalar_type() == at::ScalarType::Float8_e4m3fn,

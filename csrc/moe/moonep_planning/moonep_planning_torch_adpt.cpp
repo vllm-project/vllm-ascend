@@ -4,8 +4,6 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
-#include <cstdlib>
-#include <cstring>
 #include <limits>
 #include <torch/extension.h>
 
@@ -98,33 +96,6 @@ constexpr int64_t kOwnerReduceMaxExperts = 64;
 constexpr int64_t kOwnerReduceTotalBytes = kUbAlignBytes;
 constexpr uint64_t kPlanningUbSizeBytes = 216 * 1024;
 constexpr int64_t kCursorWorkerScratchRowElems = kAlignElems;
-
-ascend_moonep::PlanningLoadStatsBarrierMode GetPlanningLoadStatsBarrierMode() {
-    using Mode = ascend_moonep::PlanningLoadStatsBarrierMode;
-    // Cache only the first successful parse. Set consistently before startup
-    // on every EP rank; this is not a runtime-switchable collective setting.
-    static const Mode mode = []() {
-        const char* value =
-            std::getenv("MOONEP_PLANNING_LOAD_STATS_BARRIER_MODE");
-        if (value == nullptr) {
-            return Mode::kAuto;
-        }
-        TORCH_CHECK(
-            std::strcmp(value, "auto") == 0 ||
-                std::strcmp(value, "pull") == 0 ||
-                std::strcmp(value, "push") == 0,
-            "MOONEP_PLANNING_LOAD_STATS_BARRIER_MODE must be auto, pull or push, got '",
-            value, "'");
-        if (std::strcmp(value, "pull") == 0) {
-            return Mode::kPull;
-        }
-        if (std::strcmp(value, "push") == 0) {
-            return Mode::kPush;
-        }
-        return Mode::kAuto;
-    }();
-    return mode;
-}
 
 struct WorkspaceSlice {
     int64_t offset;
@@ -480,23 +451,6 @@ torch::Tensor SliceWorkspace(
 
 namespace ascend_moonep::ops {
 
-bool PlanningSkipsSourceDup() {
-    // Cache the first successful read, shared by planning and weighted combine.
-    static const bool skip_source_dup = []() {
-        const char* value =
-            std::getenv("MOONEP_PLANNING_SOURCE_DEDUPLICATION_ENABLED");
-        if (value == nullptr) {
-            return true;
-        }
-        TORCH_CHECK(
-            (value[0] == '0' || value[0] == '1') && value[1] == '\0',
-            "MOONEP_PLANNING_SOURCE_DEDUPLICATION_ENABLED must be 0 or 1, got '",
-            value, "'");
-        return value[0] == '0';
-    }();
-    return skip_source_dup;
-}
-
 int64_t PlanningSymmetricWorkspaceBytes(
     int64_t num_experts,
     int64_t num_max_tokens_per_rank,
@@ -549,6 +503,8 @@ void Planning(
     int64_t core_num,
     int64_t rank,
     int64_t world_size,
+    bool enable_source_deduplication,
+    int64_t load_stats_barrier_mode,
     const c10::optional<torch::Tensor>& local_counts) {
     TORCH_CHECK(rank == ReadRuntimeState().rank, "rank does not match the active CANN-SHMEM PE");
     CheckNpuInt32(topk_idx, "topk_idx");
@@ -657,11 +613,13 @@ void Planning(
             core_num,
             static_cast<int64_t>(kPlanningUbSizeBytes)));
     // All EP ranks must agree on whether to exchange duplicate-route metadata.
-    const bool skip_source_dup = PlanningSkipsSourceDup();
-    tiling.skip_source_dup = static_cast<uint8_t>(skip_source_dup ? 1u : 0u);
-
-    // This setting only controls the barrier before the load statistics gather.
-    tiling.load_stats_barrier_mode = GetPlanningLoadStatsBarrierMode();
+    tiling.skip_source_dup = static_cast<uint8_t>(!enable_source_deduplication);
+    using BarrierMode = ascend_moonep::PlanningLoadStatsBarrierMode;
+    TORCH_CHECK(load_stats_barrier_mode == static_cast<int64_t>(BarrierMode::kAuto) ||
+                load_stats_barrier_mode == static_cast<int64_t>(BarrierMode::kPush) ||
+                load_stats_barrier_mode == static_cast<int64_t>(BarrierMode::kPull),
+                "Invalid MoonEP load stats barrier mode: ", load_stats_barrier_mode);
+    tiling.load_stats_barrier_mode = static_cast<BarrierMode>(load_stats_barrier_mode);
 
     auto tpe_all = SliceWorkspace(local_workspace, layout.tpe_all);
     auto tpe_prefix = SliceWorkspace(local_workspace, layout.tpe_prefix);

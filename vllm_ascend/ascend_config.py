@@ -24,7 +24,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from statistics import NormalDist
-from typing import TYPE_CHECKING, Any, ClassVar, Literal
+from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Literal
 from urllib.parse import urlparse
 
 from pydantic import ConfigDict, Field, TypeAdapter, field_validator, model_validator
@@ -663,6 +663,44 @@ class ExpertOffloadConfig:
         return self
 
 
+@config(config=ConfigDict(frozen=True, extra="forbid"))
+class MoonEPConfig:
+    """MoonEP settings shared by all expert-parallel ranks for the lifetime of a service."""
+
+    enable_moonep: bool = Field(default=False, strict=True)
+    transport_type: Literal["mte", "udma"] = "mte"
+    enable_source_deduplication: bool = Field(default=False, strict=True)
+    prefetch_overlap: Literal["none", "dispatch", "dispatch|home_gemm1"] = "dispatch"
+    cached_expert_count: int = Field(default=0, ge=0, strict=True)
+    shmem_bootstrap_type: Literal["ipport", "uid"] = "ipport"
+    shmem_bootstrap_port: int = Field(default=28765, ge=1, le=65535, strict=True)
+    pool_token_capacity_tiers: tuple[Annotated[int, Field(gt=0, strict=True)], ...] | None = None
+    pool_max_tier_count: int = Field(default=32, gt=0, strict=True)
+    pool_memory_budget_mib: int = Field(default=2048, strict=True)
+    planning_num_cores: Annotated[int, Field(ge=8, le=56, strict=True)] | None = None
+    planning_load_stats_barrier_mode: Literal["auto", "push", "pull"] = "auto"
+
+    @field_validator("pool_token_capacity_tiers")
+    @classmethod
+    def _normalize_tiers(cls, tiers: tuple[int, ...] | None) -> tuple[int, ...] | None:
+        return tuple(sorted(set(tiers))) if tiers else None
+
+    @model_validator(mode="after")
+    def _validate_overlap(self) -> MoonEPConfig:
+        if self.prefetch_overlap == "dispatch|home_gemm1" and self.cached_expert_count:
+            raise ValueError("MoonEP overlap with Home GEMM1 requires cached_expert_count=0.")
+        return self
+
+    @property
+    def use_udma(self) -> bool:
+        return self.transport_type == "udma"
+
+    @property
+    def requires_prefetch_queue(self) -> bool:
+        """Overlapping UDMA transfers require a dedicated prefetch queue."""
+        return self.use_udma and self.prefetch_overlap != "none"
+
+
 @config
 class AscendConfig:
     """Configuration Object for additional_config from vllm.configs.
@@ -834,7 +872,6 @@ class AscendConfig:
         )
     )
     enable_prefill_mc2: bool = False
-    enable_moonep: bool = False
     multistream_overlap_shared_expert: bool = False
     enable_kv_nz: bool = False
     kv_pool_range_debug: bool = False
@@ -899,6 +936,7 @@ class AscendConfig:
     ascend_fusion_config: AscendFusionConfig = dataclasses.field(default_factory=AscendFusionConfig)
     ascend_warmup_config: AscendWarmupConfig = dataclasses.field(default_factory=AscendWarmupConfig)
     eplb_config: EplbConfig = dataclasses.field(default_factory=EplbConfig)
+    moonep_config: MoonEPConfig = dataclasses.field(default_factory=MoonEPConfig)
     rejection_sampler_config: RejectionSamplerConfig = dataclasses.field(default_factory=RejectionSamplerConfig)
     rl_config: RlConfig = dataclasses.field(default_factory=RlConfig)
     quantized_all_reduce_config: QuantizedAllReduceConfig = dataclasses.field(default_factory=QuantizedAllReduceConfig)
@@ -966,8 +1004,8 @@ class AscendConfig:
     def derive_and_validate(self, vllm_config: VllmConfig) -> AscendConfig:
         from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
 
-        if self.enable_moonep and not is_950():
-            raise ValueError("enable_moonep requires Ascend950 (A5).")
+        if self.moonep_config.enable_moonep and not is_950():
+            raise ValueError("moonep_config.enable_moonep requires Ascend950 (A5).")
         vc = vllm_config
         validate_expert_offload_config(self.expert_offload_config, vc, self)
         shared_config = self.shared_engram

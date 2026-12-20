@@ -51,6 +51,8 @@ def launch_planning_op(
     rank: int,
     world_size: int,
     *,
+    enable_source_deduplication: bool,
+    load_stats_barrier_mode: int,
     local_counts: torch.Tensor | None,
 ) -> None:
     torch.ops._C_ascend.moonep_planning(
@@ -73,6 +75,8 @@ def launch_planning_op(
         core_num,
         rank,
         world_size,
+        enable_source_deduplication,
+        load_stats_barrier_mode,
         local_counts,
     )
 
@@ -153,6 +157,7 @@ def launch_fused_mxfp8_dispatch(
         int(ctx["K"]),
         int(ctx["R"]),
         int(ctx["rank"]),
+        ctx["config"].enable_source_deduplication,
         ctx["use_udma"],
     )
 

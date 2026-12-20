@@ -42,6 +42,7 @@ from vllm_ascend.ascend_config import (
     EplbConfig,
     FinegrainedTPConfig,
     KVPPConfig,
+    MoonEPConfig,
     QuantizedAllReduceConfig,
     RejectionSamplerConfig,
     RlConfig,
@@ -59,6 +60,32 @@ from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.platform import _fix_upstream_eplb_config, _validate_parallel_config
 from vllm_ascend.utils import clear_enable_sp, enable_sp, shared_expert_dp_enabled
+
+
+def test_moonep_config_rejects_invalid_settings():
+    import pytest
+
+    for options in (
+        {"enable_moonep": 1},
+        {"transport_type": "rdma"},
+        {"enable_source_deduplication": "false"},
+        {"prefetch_overlap": "unknown"},
+        {"cached_expert_count": -1},
+        {"cached_expert_count": 1, "prefetch_overlap": "dispatch|home_gemm1"},
+        {"shmem_bootstrap_type": "tcp"},
+        {"shmem_bootstrap_port": 0},
+        {"shmem_bootstrap_port": 65536},
+        {"pool_token_capacity_tiers": [128, 0]},
+        {"pool_token_capacity_tiers": "16,32"},
+        {"pool_max_tier_count": 0},
+        {"pool_memory_budget_mib": 0.5},
+        {"planning_num_cores": 7},
+        {"planning_num_cores": 57},
+        {"planning_load_stats_barrier_mode": "sync"},
+        {"unknown": True},
+    ):
+        with pytest.raises(ValidationError):
+            MoonEPConfig(**options)
 
 
 def test_shared_engram_config_schema():
@@ -638,6 +665,45 @@ class TestAscendConfig(TestBase):
         self.assertTrue(ascend_fusion_config.fusion_ops_gmmswigluquant)
         self.assertFalse(ascend_config.rl_config.enabled)
         self.assertEqual(ascend_config.fp8_mode, "mxfp8")
+        self.assertEqual(ascend_config.moonep_config, MoonEPConfig())
+        self.assertFalse(ascend_config.moonep_config.enable_moonep)
+
+    @_clean_up_ascend_config
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    @patch("vllm_ascend.ascend_config.is_950", return_value=True)
+    def test_init_moonep_config(self, mock_is_950, mock_fix_incompatible_config):
+        settings = {
+            "enable_moonep": True,
+            "transport_type": "udma",
+            "enable_source_deduplication": True,
+            "prefetch_overlap": "none",
+            "cached_expert_count": 2,
+            "shmem_bootstrap_type": "uid",
+            "shmem_bootstrap_port": 34567,
+            "pool_token_capacity_tiers": [64, 16, 64],
+            "pool_max_tier_count": 16,
+            "pool_memory_budget_mib": 512,
+            "planning_num_cores": 56,
+            "planning_load_stats_barrier_mode": "pull",
+        }
+        vc = VllmConfig()
+        vc.additional_config = {"moonep_config": settings}
+        config = init_ascend_config(vc).moonep_config
+        self.assertEqual(dataclasses.asdict(config), {**settings, "pool_token_capacity_tiers": (16, 64)})
+        self.assertEqual(settings["pool_token_capacity_tiers"], [64, 16, 64])
+
+    @_clean_up_ascend_config
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    @patch("vllm_ascend.ascend_config.is_950", return_value=False)
+    def test_moonep_requires_a5(self, mock_is_950, mock_fix_incompatible_config):
+        vc = VllmConfig()
+        vc.additional_config = {"moonep_config": {"enable_moonep": True}}
+        with self.assertRaisesRegex(ValueError, "requires Ascend950"):
+            init_ascend_config(vc)
+
+    def test_moonep_rejects_top_level_switch(self):
+        with self.assertRaisesRegex(ValidationError, "enable_moonep"):
+            AscendConfig(**{"enable_moonep": True})
 
     @_clean_up_ascend_config
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")

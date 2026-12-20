@@ -17,8 +17,6 @@ int64_t PlanningSymmetricWorkspaceBytes(
     int64_t num_max_tokens_per_rank,
     int64_t world_size);
 
-bool PlanningSkipsSourceDup();
-
 void Planning(
     torch::Tensor topk_idx,
     torch::Tensor dst,
@@ -39,6 +37,8 @@ void Planning(
     int64_t core_num,
     int64_t rank,
     int64_t world_size,
+    bool enable_source_deduplication,
+    int64_t load_stats_barrier_mode,
     const c10::optional<torch::Tensor>& local_counts);
 
 }  // namespace ascend_moonep::ops

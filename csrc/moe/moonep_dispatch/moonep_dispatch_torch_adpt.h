@@ -43,6 +43,7 @@ void MoonEPMxfp8Dispatch(
     int64_t K,
     int64_t R,
     int64_t rank,
+    bool use_source_dedup,
     bool use_udma);
 
 }  // namespace ascend_moonep::ops

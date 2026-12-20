@@ -551,7 +551,7 @@ class NPUWorker(GPUWorker):
     def _check_moonep_weight_update() -> None:
         # MoonEP publishes Home weights once. Reloads can invalidate their mappings
         # and leave other EP ranks with stale cached experts.
-        if get_ascend_config().enable_moonep:
+        if get_ascend_config().moonep_config.enable_moonep:
             raise NotImplementedError(
                 "MoonEP does not support runtime weight updates. Restart the service to load new weights."
             )

@@ -7,6 +7,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from vllm_ascend.ascend_config import MoonEPConfig
 from vllm_ascend.ascend_forward_context import MoECommType
 from vllm_ascend.ops.fused_moe import moe_comm_method as comm
 from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import DeepGemmPackedWeights
@@ -20,6 +21,7 @@ def test_model_snapshots_and_layer_lookup_survive_draft_registration(
     monkeypatch, ep_size, requested, target_declares, draft_declares
 ):
     monkeypatch.setattr(comm, "_MoECommMethods", {})
+    monkeypatch.setattr(comm, "get_ascend_config", lambda: SimpleNamespace(moonep_config=MoonEPConfig()))
     monkeypatch.setattr(comm, "is_deepgemm_mega_moe_requested", lambda: requested)
     for name in (
         "AllGatherCommImpl",
@@ -51,13 +53,33 @@ def test_model_snapshots_and_layer_lookup_survive_draft_registration(
         assert draft_snapshot[MoECommType.FUSED_MC2].backend == (
             "DeepGemmFusedMC2CommImpl" if requested and draft_declares else "FusedMC2CommImpl"
         )
-    kinds = list(MoECommType) if ep_size > 1 else [MoECommType.ALLGATHER]
+    assert target_snapshot[MoECommType.MOONEP_SHMEM] is None
+    assert draft_snapshot[MoECommType.MOONEP_SHMEM] is None
+    kinds = [MoECommType.ALLGATHER]
+    if ep_size > 1:
+        kinds.extend((MoECommType.ALLTOALL, MoECommType.MC2, MoECommType.FUSED_MC2))
     for kind in kinds:
         assert target_snapshot[kind] is not None
         assert draft_snapshot[kind] is not None
         assert target_snapshot[kind] is comm.get_moe_comm_method(kind, target)
         assert draft_snapshot[kind] is comm.get_moe_comm_method(kind, draft)
         assert target_snapshot[kind] is not draft_snapshot[kind]
+
+
+def test_moonep_registers_only_shmem_for_ep_layers(monkeypatch):
+    from vllm_ascend.ops.fused_moe import moonep_comm
+
+    config = SimpleNamespace(moonep_config=MoonEPConfig(enable_moonep=True))
+    monkeypatch.setattr(comm, "get_ascend_config", lambda: config)
+    monkeypatch.setattr(comm, "_MoECommMethods", {})
+    backend = object()
+    monkeypatch.setattr(moonep_comm, "MoonEPCommImpl", lambda _: backend)
+    layer = SimpleNamespace(ep_group=object(), ep_size=8, num_experts=256, num_local_experts=32)
+    comm.setup_moe_comm_method(layer)
+    for kind in MoECommType:
+        expected = backend if kind == MoECommType.MOONEP_SHMEM else None
+        assert comm.get_moe_comm_method(kind, layer) is expected
+        assert comm.get_moe_comm_method(kind) is expected
 
 
 def test_deepgemm_uses_common_prepare_execute_finalize_contract(monkeypatch):

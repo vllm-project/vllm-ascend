@@ -41,7 +41,7 @@ from vllm.distributed.parallel_state import get_dp_group, get_ep_group
 from vllm.forward_context import get_forward_context
 from vllm.logger import logger
 
-from vllm_ascend import envs
+from vllm_ascend.ascend_config import MoonEPConfig, get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, get_moonep_tokens_capacity
 from vllm_ascend.ops.fused_moe.dataclass.token_dispatcher import (
     MoETokenDispatchInput,
@@ -72,26 +72,21 @@ _moonep_layer_registry: list[dict] = []
 _registry_lock = threading.Lock()
 
 
-def _moonep_pool_capacities(s_max: int, cost_per_token: int) -> list[int]:
-    """Capacity ladder for the buffer pool (MOONEP_POOL_TOKEN_CAPACITY_TIERS overrides).
+def _moonep_pool_capacities(s_max: int, cost_per_token: int, config: MoonEPConfig) -> list[int]:
+    """Build the capacity ladder for one buffer pool.
 
     Each rung fixes receive capacity at S*K rows, independently of the real
     token count used for planning, routing and expert computation. Powers of
     two cover small steps through 512; uniformly spaced rungs cover larger
-    steps. Spacing is chosen using MOONEP_POOL_MAX_TIER_COUNT (default 32) and
-    MOONEP_POOL_MEMORY_BUDGET_MB (default 2048 MiB).
+    steps. The tier count and memory budget guide automatic spacing.
 
     ``cost_per_token`` estimates hidden-buffer bytes per token of capacity
     (K*H*2). The budget guides rung spacing, not a hard cap on total memory:
     operator workspaces and other buffers also occupy device memory. Every
     rung is created before collective SHMEM initialization.
     """
-    override = envs.MOONEP_POOL_TOKEN_CAPACITY_TIERS
-    if override:
-        caps = sorted({int(c) for c in override.split(",") if c.strip()})
-        if not caps or caps[-1] != int(s_max):
-            caps = sorted(set(caps) | {int(s_max)})
-        return [c for c in caps if c <= int(s_max)]
+    if config.pool_token_capacity_tiers:
+        return [c for c in config.pool_token_capacity_tiers if c < s_max] + [s_max]
     s_max = int(s_max)
     caps: list[int] = []
 
@@ -106,8 +101,8 @@ def _moonep_pool_capacities(s_max: int, cost_per_token: int) -> list[int]:
     #
     # Keep the existing spacing heuristic for shape-specific plans and outputs.
     # All tiers in this geometry share the largest tier's SHMEM allocation.
-    max_rungs = envs.MOONEP_POOL_MAX_TIER_COUNT
-    budget = envs.MOONEP_POOL_MEMORY_BUDGET_MB * 2**20
+    max_rungs = config.pool_max_tier_count
+    budget = config.pool_memory_budget_mib * 2**20
     base = [c for c in (16, 32, 64, 128, 256, 512) if c <= s_max]
     for c in base:
         _add(c)
@@ -218,9 +213,19 @@ def _warmup_aicpu_custom_scheduler() -> bool:
     return True
 
 
-def _bootstrap_shmem(shmem_runtime, group, *, use_udma: bool, prefetch_overlap: bool) -> None:
+def _check_moonep_rank_config(config: MoonEPConfig, ep_group) -> None:
+    """Check the collective settings once, before any symmetric allocations."""
+    configs = [None] * ep_group.world_size
+    torch.distributed.all_gather_object(configs, config, group=ep_group.cpu_group)
+    if any(other != config for other in configs):
+        raise ValueError("All EP ranks must use the same moonep_config.")
+
+
+def _bootstrap_shmem(shmem_runtime, group, config: MoonEPConfig) -> None:
     """Bootstrap SHMEM through the rank-zero config store or a UID broadcast."""
-    bootstrap = envs.MOONEP_SHMEM_BOOTSTRAP_TYPE
+    bootstrap = config.shmem_bootstrap_type
+    use_udma = config.use_udma
+    prefetch_overlap = config.requires_prefetch_queue
     logger.info(
         "[moonep-init r%s] stage=shmem-init-enter bootstrap_type=%s",
         get_ep_group().rank_in_group,
@@ -231,7 +236,7 @@ def _bootstrap_shmem(shmem_runtime, group, *, use_udma: bool, prefetch_overlap: 
 
         from vllm_ascend.moonep.buffer_c import symmetric_descriptors
 
-        port = envs.MOONEP_SHMEM_BOOTSTRAP_PORT
+        port = config.shmem_bootstrap_port
         parallel = get_current_vllm_config().parallel_config
         bootstrap_ip = parallel.data_parallel_master_ip
         local_dp = parallel.data_parallel_size_local or parallel.data_parallel_size
@@ -303,7 +308,9 @@ class _MoonEPRuntime:
         if capacity is None or capacity <= 0:
             raise RuntimeError("MoonEP: token capacity S was not configured (set_moonep_tokens_capacity).")
         # Fix the transport once before creating Buffers and SHMEM contexts.
-        use_udma = envs.MOONEP_TRANSPORT_TYPE == "udma"
+        config = get_ascend_config().moonep_config
+        _check_moonep_rank_config(config, ep_group)
+        use_udma = config.use_udma
 
         keys = sorted(_registry_keys())
         if not keys:
@@ -327,7 +334,7 @@ class _MoonEPRuntime:
                 raise ValueError(f"MoonEP: combine requires H % 16 == 0, got H={H}.")
             if K * H * capacity >= 2**31:
                 raise ValueError("MoonEP requires S*K*H < 2^31.")
-            capacities = _moonep_pool_capacities(int(capacity), cost_per_token=K * H * 2)
+            capacities = _moonep_pool_capacities(int(capacity), cost_per_token=K * H * 2, config=config)
             self._buffers[(E, K, H)] = Buffer.create_capacity_pool(
                 capacities,
                 H,
@@ -336,7 +343,7 @@ class _MoonEPRuntime:
                 R,
                 group=group,
                 explicitly_destroy=True,
-                use_udma=use_udma,
+                config=config,
             )
             logger.info(
                 "[moonep-init r%s] stage=pool-ready E=%s K=%s H=%s capacities=%s",
@@ -361,18 +368,16 @@ class _MoonEPRuntime:
             entries = list(_moonep_layer_registry)
         # All loaded payload layouts and per-pool counts are known before
         # allocating caches; no new descriptors may be added after SHMEM init.
-        self._states = states = _build_slot_states(entries, rank, dev)
+        self._states = states = _build_slot_states(entries, rank, dev, config.cached_expert_count)
         self._state_by_w13 = {id(st._w13_src): st for st in states}
 
-        from vllm_ascend.ops.fused_moe.moonep_weight_manager import udma_prefetch_overlap_requested
-
-        prefetch_overlap = udma_prefetch_overlap_requested(use_udma)
+        prefetch_overlap = config.requires_prefetch_queue
         if prefetch_overlap:
             ShmemRuntime.validate_udma_prefetch_overlap()
         if not ShmemRuntime.is_initialized():
             # Bootstrap maps peer memory, so the AICPU scheduler must start first.
             _warmup_aicpu_custom_scheduler()
-            _bootstrap_shmem(ShmemRuntime, group, use_udma=use_udma, prefetch_overlap=prefetch_overlap)
+            _bootstrap_shmem(ShmemRuntime, group, config)
         qp_layout = ShmemRuntime.require_udma_prefetch_overlap() if prefetch_overlap else None
         if qp_layout is not None:
             logger.info(
@@ -435,9 +440,7 @@ def ensure_runtime_initialized() -> None:
     Warm up the AICPU scheduler before establishing cross-device mappings.
     All EP ranks must enter SHMEM initialization with the same buffer layout.
     """
-    from vllm_ascend.ascend_config import get_ascend_config
-
-    if not get_ascend_config().enable_moonep:
+    if not get_ascend_config().moonep_config.enable_moonep:
         return
     if get_ep_group().world_size <= 1:
         return
@@ -524,7 +527,7 @@ class TokenDispatcherWithMoonEP(MoETokenDispatcher[TMoECombineMetadata]):
         if _EXTRA_CTX.capturing:
             raise RuntimeError(
                 "MoonEP dispatch cannot run inside captured graphs; "
-                "run with --enforce-eager (or disable graph capture) when enable_moonep is on."
+                "run with --enforce-eager (or disable graph capture) when MoonEP is enabled."
             )
         if token_dispatch_input.routing.apply_router_weight_on_input:
             raise NotImplementedError(
@@ -546,7 +549,7 @@ class TokenDispatcherWithMoonEP(MoETokenDispatcher[TMoECombineMetadata]):
         if s_max is None or T > s_max:  # noqa: SIM300 - retain the original token-bound check
             raise RuntimeError(
                 f"MoonEP: step has {T} tokens > static capacity S={s_max}. "
-                "Raise --max-num-batched-tokens or disable enable_moonep."
+                "Raise --max-num-batched-tokens or disable MoonEP."
             )
         # Every EP rank picks the same pooled capacity (see _step_token_count).
         # Kernels bound their row loops by the real T (num_valid_tokens), so
@@ -555,7 +558,7 @@ class TokenDispatcherWithMoonEP(MoETokenDispatcher[TMoECombineMetadata]):
         hidden_c = pads["hidden"][:capacity]
         topk_c = pads["topk"][:capacity]
         dispatch_route_weights = None
-        if not buffer._require_ctx()["planning_skips_source_dup"]:
+        if buffer._require_ctx()["config"].enable_source_deduplication:
             if "route" not in pads:
                 pads["route"] = torch.zeros_like(pads["topk"], dtype=torch.float32)
             dispatch_route_weights = pads["route"][:capacity]

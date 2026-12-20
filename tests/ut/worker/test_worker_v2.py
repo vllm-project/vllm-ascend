@@ -694,7 +694,7 @@ class TestNPUWorkerV2WeightUpdate(TestBase):
         super().setUp()
         ascend_config = patch(
             "vllm_ascend.worker.worker.get_ascend_config",
-            return_value=SimpleNamespace(weight_nz_mode=0, enable_moonep=False),
+            return_value=SimpleNamespace(weight_nz_mode=0, moonep_config=SimpleNamespace(enable_moonep=False)),
         )
         ascend_config.start()
         self.addCleanup(ascend_config.stop)

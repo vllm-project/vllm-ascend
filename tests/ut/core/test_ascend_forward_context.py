@@ -7,6 +7,7 @@ import pytest
 from vllm.config import CUDAGraphMode
 
 from vllm_ascend import ascend_forward_context as afc
+from vllm_ascend.ascend_config import MoonEPConfig
 from vllm_ascend.ascend_forward_context import MoECommType
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
@@ -19,7 +20,12 @@ def reset_mc2_tokens_capacity(monkeypatch):
     monkeypatch.setattr(
         afc,
         "get_ascend_config",
-        lambda: SimpleNamespace(enable_prefill_mc2=False, enable_fused_mc2=0, megamoe_shared_expert_fusion=False),
+        lambda: SimpleNamespace(
+            moonep_config=MoonEPConfig(),
+            enable_prefill_mc2=False,
+            enable_fused_mc2=0,
+            megamoe_shared_expert_fusion=False,
+        ),
     )
 
 
@@ -103,7 +109,7 @@ def _patch_select_moe_comm_method_deps(
     monkeypatch.setattr(
         afc,
         "get_ascend_config",
-        lambda: SimpleNamespace(enable_fused_mc2=enable_fused_mc2),
+        lambda: SimpleNamespace(moonep_config=MoonEPConfig(), enable_fused_mc2=enable_fused_mc2),
     )
 
 
@@ -120,6 +126,7 @@ def test_set_mc2_tokens_capacity_with_cudagraph_uses_capture_size_and_aligns(mon
         afc,
         "get_ascend_config",
         lambda: SimpleNamespace(
+            moonep_config=MoonEPConfig(),
             enable_prefill_mc2=False,
             enable_fused_mc2=0,
             scheduler_config=SimpleNamespace(recompute_scheduler_enable=True),
@@ -141,7 +148,7 @@ def test_set_mc2_tokens_capacity_prefill_mc2_uses_max_num_batched_tokens(monkeyp
     monkeypatch.setattr(
         afc,
         "get_ascend_config",
-        lambda: SimpleNamespace(enable_prefill_mc2=True, enable_fused_mc2=0),
+        lambda: SimpleNamespace(moonep_config=MoonEPConfig(), enable_prefill_mc2=True, enable_fused_mc2=0),
     )
     vllm_config = _make_vllm_config(tensor_parallel_size=8, max_num_batched_tokens=513)
 
@@ -248,7 +255,7 @@ def test_select_moe_comm_method_with_moonep_skips_native_selection(monkeypatch, 
     monkeypatch.setattr(
         afc,
         "get_ascend_config",
-        lambda: SimpleNamespace(enable_moonep=True, enable_fused_mc2=enable_fused_mc2),
+        lambda: SimpleNamespace(moonep_config=MoonEPConfig(enable_moonep=True), enable_fused_mc2=enable_fused_mc2),
     )
     monkeypatch.setattr(afc, "get_moonep_tokens_capacity", lambda: 128)
     native_policy = MagicMock(side_effect=AssertionError("MoonEP used the native communication policy"))
@@ -260,7 +267,9 @@ def test_select_moe_comm_method_with_moonep_skips_native_selection(monkeypatch, 
 @pytest.mark.parametrize("capacity", [None, 128])
 def test_select_moe_comm_method_with_moonep_requires_capacity(monkeypatch, capacity):
     _patch_select_moe_comm_method_deps(monkeypatch, device_type=AscendDeviceType.A5)
-    monkeypatch.setattr(afc, "get_ascend_config", lambda: SimpleNamespace(enable_moonep=True))
+    monkeypatch.setattr(
+        afc, "get_ascend_config", lambda: SimpleNamespace(moonep_config=MoonEPConfig(enable_moonep=True))
+    )
     monkeypatch.setattr(afc, "get_moonep_tokens_capacity", lambda: capacity)
 
     with pytest.raises(RuntimeError, match=f"MoonEP step has 129 tokens, SHMEM capacity is {capacity}"):
@@ -684,7 +693,9 @@ def test_prefill_mc2_capacity_reuses_profile_budget(
     monkeypatch, tp, pcp, dcp, tokens, requests, query, method, expected, prefill_mc2
 ):
     monkeypatch.setattr(
-        afc, "get_ascend_config", lambda: SimpleNamespace(enable_prefill_mc2=prefill_mc2, enable_fused_mc2=1)
+        afc,
+        "get_ascend_config",
+        lambda: SimpleNamespace(moonep_config=MoonEPConfig(), enable_prefill_mc2=prefill_mc2, enable_fused_mc2=1),
     )
     monkeypatch.setattr(afc, "use_cann_megamoe", lambda _: True)
     config = _make_vllm_config(tensor_parallel_size=tp, max_num_batched_tokens=tokens)
@@ -703,7 +714,10 @@ def test_decode_mc2_capacity_keeps_local_graph_and_request_budget(monkeypatch, p
         afc,
         "get_ascend_config",
         lambda: SimpleNamespace(
-            enable_prefill_mc2=False, enable_fused_mc2=int(mega_moe), megamoe_shared_expert_fusion=False
+            moonep_config=MoonEPConfig(),
+            enable_prefill_mc2=False,
+            enable_fused_mc2=int(mega_moe),
+            megamoe_shared_expert_fusion=False,
         ),
     )
     monkeypatch.setattr(afc, "use_cann_megamoe", lambda _: mega_moe)
@@ -734,6 +748,7 @@ def test_shared_expert_megamoe_capacity_covers_decode_profiling(monkeypatch, dev
         afc,
         "get_ascend_config",
         lambda: SimpleNamespace(
+            moonep_config=MoonEPConfig(),
             enable_prefill_mc2=False,
             enable_fused_mc2=1,
             megamoe_shared_expert_fusion=shared_fusion,
@@ -761,7 +776,9 @@ def test_shared_expert_megamoe_capacity_covers_decode_profiling(monkeypatch, dev
 @pytest.mark.parametrize("fused,mega_moe,expected", [(0, False, 1024), (1, False, 1024), (1, True, 32768)])
 def test_prefill_mc2_capacity_keeps_per_rank_operator_limit(monkeypatch, fused, mega_moe, expected):
     monkeypatch.setattr(
-        afc, "get_ascend_config", lambda: SimpleNamespace(enable_prefill_mc2=True, enable_fused_mc2=fused)
+        afc,
+        "get_ascend_config",
+        lambda: SimpleNamespace(moonep_config=MoonEPConfig(), enable_prefill_mc2=True, enable_fused_mc2=fused),
     )
     monkeypatch.setattr(afc, "use_cann_megamoe", lambda _: mega_moe)
     config = _make_vllm_config(tensor_parallel_size=2, max_num_batched_tokens=524288)

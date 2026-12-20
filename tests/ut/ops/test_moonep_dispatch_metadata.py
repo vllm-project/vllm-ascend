@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import sys
 from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -8,13 +9,14 @@ import pytest
 import torch
 from vllm.forward_context import override_forward_context
 
+from vllm_ascend.ascend_config import MoonEPConfig
 from vllm_ascend.ops.fused_moe import moonep_comm, moonep_weight_manager
 
 
 @pytest.mark.parametrize("use_mxfp8", [False, True], ids=["bf16", "mxfp8"])
 @pytest.mark.parametrize("send_weights", [False, True], ids=["no-dedup", "dedup"])
 def test_moonep_dispatch_metadata(monkeypatch, use_mxfp8, send_weights):
-    capabilities = {"planning_skips_source_dup": not send_weights}
+    capabilities = {"config": MoonEPConfig(enable_source_deduplication=send_weights)}
     expected_counts = torch.tensor([3, 0, 4], dtype=torch.int64)
     cu = torch.tensor([0, 0, 3, 3, 7], dtype=torch.int32)
     plan = SimpleNamespace(local_counts=expected_counts)
@@ -218,9 +220,82 @@ def test_moonep_rejects_input_weighting_before_planning(monkeypatch):
 
 @pytest.mark.parametrize("mode", ["none", "dispatch", "dispatch|home_gemm1"])
 @pytest.mark.parametrize("use_udma", [False, True])
-def test_prefetch_queue_requirement(monkeypatch, mode, use_udma):
-    monkeypatch.setattr(moonep_weight_manager, "_PREFETCH_OVERLAP", mode)
-    assert moonep_weight_manager.udma_prefetch_overlap_requested(use_udma) == (use_udma and mode != "none")
+def test_prefetch_queue_requirement(mode, use_udma):
+    config = MoonEPConfig(transport_type="udma" if use_udma else "mte", prefetch_overlap=mode)
+    assert config.requires_prefetch_queue == (use_udma and mode != "none")
+
+
+def test_capacity_tiers_include_max_and_drop_oversized_entries():
+    config = MoonEPConfig(pool_token_capacity_tiers=(64, 32, 64, 2048))
+    assert moonep_comm._moonep_pool_capacities(512, 1024, config) == [32, 64, 512]
+    assert moonep_comm._moonep_pool_capacities(64, 1024, config) == [32, 64]
+
+
+def test_auto_capacity_tiers_honor_budget_and_count():
+    def tiers(**kwargs):
+        return moonep_comm._moonep_pool_capacities(4096, 8192, MoonEPConfig(**kwargs))
+
+    assert tiers(pool_memory_budget_mib=0) == tiers()
+    assert len(tiers(pool_memory_budget_mib=1)) < len(tiers())
+    assert len(tiers(pool_max_tier_count=8)) < len(tiers())
+
+
+@pytest.mark.parametrize("bootstrap", ["ipport", "uid"])
+def test_shmem_uses_moonep_config(monkeypatch, bootstrap):
+    config = MoonEPConfig(transport_type="udma", shmem_bootstrap_type=bootstrap, shmem_bootstrap_port=29123)
+    monkeypatch.setattr(moonep_comm, "get_ep_group", lambda: SimpleNamespace(rank_in_group=0))
+    runtime, group = Mock(), object()
+    if bootstrap == "ipport":
+        parallel = SimpleNamespace(
+            data_parallel_master_ip="127.0.0.1", data_parallel_size=2, data_parallel_size_local=2
+        )
+        monkeypatch.setattr("vllm.config.get_current_vllm_config", lambda: SimpleNamespace(parallel_config=parallel))
+        monkeypatch.setitem(
+            sys.modules, "vllm_ascend.moonep.buffer_c", SimpleNamespace(symmetric_descriptors=lambda: [])
+        )
+    moonep_comm._bootstrap_shmem(runtime, group, config)
+    if bootstrap == "ipport":
+        runtime.init_with_ip_port.assert_called_once_with(
+            group=group,
+            ip_port="tcp://127.0.0.1:29123",
+            descriptors=[],
+            enable_udma=True,
+            qp_count=0,
+            prefetch_overlap=True,
+        )
+        runtime.init_with_buffer.assert_not_called()
+    else:
+        runtime.init_with_buffer.assert_called_once_with(group=group, enable_udma=True, prefetch_overlap=True)
+        runtime.init_with_ip_port.assert_not_called()
+
+
+def test_cache_reuses_slots_only_within_configured_capacity():
+    state = SimpleNamespace(
+        cache_experts=[-1, -1],
+        cache_next=0,
+        cache_layer_index=0,
+        caches={"w13": torch.zeros(1, 2, 1)},
+        slots={"w13": torch.tensor([[10.0], [20.0], [30.0]])},
+    )
+    moonep_weight_manager._apply_slot_cache_updates(state, ([], [(1, 0), (2, 1), (3, 2)]))
+    assert state.cache_experts == [3, 2]
+    assert state.cache_next == 1
+    moonep_weight_manager._apply_slot_cache_updates(state, ([(0, 0)], []))
+    assert state.slots["w13"][0].item() == 30.0
+
+
+def test_moonep_checks_configuration_before_shmem(monkeypatch):
+    group = SimpleNamespace(world_size=2, cpu_group=object())
+    config = MoonEPConfig(enable_moonep=True)
+    peer = MoonEPConfig(enable_moonep=True, enable_source_deduplication=True)
+
+    def gather(result, local, *, group):
+        result[:] = [local, peer]
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    with pytest.raises(ValueError, match="same moonep_config"):
+        moonep_comm._check_moonep_rank_config(config, group)
+    moonep_comm._check_moonep_rank_config(peer, group)
 
 
 @pytest.fixture
@@ -231,17 +306,19 @@ def prefetch_streams(monkeypatch):
     monkeypatch.setattr(torch_npu.npu, "current_stream", lambda: main)
     monkeypatch.setattr(torch_npu.npu, "stream", lambda stream: nullcontext(stream))
     monkeypatch.setattr(moonep_weight_manager, "_PF", {"stream": side, "cur_key": None})
-    monkeypatch.setattr(moonep_weight_manager, "_PREFETCH_OVERLAP", "dispatch")
-    monkeypatch.setattr(moonep_weight_manager, "_CACHED_EXPERT_COUNT", 0)
     return main, side
 
 
 @pytest.mark.parametrize("use_udma", [False, True], ids=["mte", "udma"])
 def test_prefetch_failure_aborts_dispatch(prefetch_streams, use_udma):
     _, side = prefetch_streams
-    ctx = {"use_udma": use_udma, "udma_prefetch_overlap_ready": True}
+    ctx = {
+        "config": MoonEPConfig(transport_type="udma" if use_udma else "mte"),
+        "use_udma": use_udma,
+        "udma_prefetch_overlap_ready": True,
+    }
     layer = SimpleNamespace(w13_weight=object())
-    state = SimpleNamespace(prefetch_views=lambda: ["w13", "w2"])
+    state = SimpleNamespace(cache_experts=[], prefetch_views=lambda: ["w13", "w2"])
     moonep_weight_manager.select_prefetch_layer(layer)
     buffer = SimpleNamespace(
         _require_ctx=lambda: ctx, prefetch_projections=Mock(side_effect=RuntimeError("partial GET"))
@@ -261,10 +338,15 @@ def test_prefetch_uses_current_layer_and_joins_before_mlp(monkeypatch, prefetch_
     from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
 
     main, side = prefetch_streams
-    ctx = {"use_udma": use_udma, "udma_prefetch_overlap_ready": True, "kernels": {"planning": Mock()}}
+    ctx = {
+        "config": MoonEPConfig(transport_type="udma" if use_udma else "mte"),
+        "use_udma": use_udma,
+        "udma_prefetch_overlap_ready": True,
+        "kernels": {"planning": Mock()},
+    }
     buffer = SimpleNamespace(_require_ctx=lambda: ctx, prefetch_projections=Mock(), combine_output=None)
     layers = [SimpleNamespace(w13_weight=object()) for _ in range(2)]
-    states = {id(layer.w13_weight): Mock() for layer in layers}
+    states = {id(layer.w13_weight): Mock(cache_experts=[]) for layer in layers}
     plan = object()
     monkeypatch.setattr(moonep_weight_manager, "_EXTRA_CTX", SimpleNamespace(capturing=False))
     mlp_input = MoEMlpComputeInput(
@@ -313,4 +395,4 @@ def test_rejects_mismatched_local_weight_count_before_allocating_slots(monkeypat
     monkeypatch.setattr(moonep_weight_manager, "_layer_weight_layout", lambda *_: SimpleNamespace(epn=16))
     entries = [{"layer": layer, "E": 256, "H": 128, "nle": 32}]
     with pytest.raises(ValueError, match="expected 32 local experts, got 16"):
-        moonep_weight_manager._build_slot_states(entries, rank=0, dev=0)
+        moonep_weight_manager._build_slot_states(entries, rank=0, dev=0, cached_expert_count=0)

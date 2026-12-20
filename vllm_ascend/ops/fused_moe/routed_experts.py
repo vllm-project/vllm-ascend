@@ -443,7 +443,7 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         self.global_redundant_expert_num: int = 0
         self.ascend_pertoken_scale: torch.Tensor | None = None
         self.ascend_mc2_mask: torch.Tensor | None = None
-        if ascend_config.enable_moonep:
+        if ascend_config.moonep_config.enable_moonep:
             if (
                 self.mix_placement
                 or vllm_config.parallel_config.enable_eplb

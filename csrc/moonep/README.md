@@ -31,7 +31,7 @@ both planes to GMM. UDMA sends dense activations from its registered workspace
 and overlaps the MTE transfer of the scales.
 
 Both MXFP8 Dispatch variants accept source-side deduplication with
-`MOONEP_PLANNING_SOURCE_DEDUPLICATION_ENABLED=1`. Start all expert-parallel ranks
+`moonep_config.enable_source_deduplication` set to `true`. Start all EP ranks
 with the same setting. Dispatch expands duplicate rows in both receive planes,
 and weighted Combine applies the original weight to each expert output.
 

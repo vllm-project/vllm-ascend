@@ -11,6 +11,8 @@ import torch
 import torch.distributed as dist
 import torch_npu
 
+from vllm_ascend.ascend_config import MoonEPConfig
+
 from .buffer_c import (
     _OWNER_SOURCE_VA_ATTR,
     _SLOT_SOURCE_VA_ATTR,
@@ -54,15 +56,10 @@ def _is_ascend950(device: int, props) -> bool:
     return any("ascend950" in "".join(c for c in str(name).lower() if c.isalnum()) for name in names)
 
 
-def _planning_num_sms(default: int, routes: int) -> int:
-    """Use fewer blocks for small plans to limit synchronization overhead.
-
-    Larger route counts benefit from parallel scans. MOONEP_PLANNING_NUM_SMS
-    overrides this choice without changing the other operators.
-    """
-    raw = os.environ.get("MOONEP_PLANNING_NUM_SMS")
-    if raw:
-        value = int(raw)
+def _planning_num_sms(default: int, routes: int, override: int | None) -> int:
+    """Use fewer blocks for small plans unless the service fixes the core count."""
+    if override is not None:
+        value = override
     elif routes <= 8192:
         value = 8
     else:
@@ -140,7 +137,7 @@ def _create_context(
     num_sms: int | None,
     group: "dist.ProcessGroup | None",
     rank: int | None,
-    use_udma: bool,
+    config: MoonEPConfig,
 ) -> dict:
     """Allocate the registered buffers and the local Planning workspace.
 
@@ -168,6 +165,7 @@ def _create_context(
     props = torch.npu.get_device_properties(device)
     udma_supported = _is_ascend950(device, props)
 
+    use_udma = config.use_udma
     if use_udma and not udma_supported:
         raise RuntimeError("MoonEP UDMA requires Ascend 950")
 
@@ -179,9 +177,10 @@ def _create_context(
     assert 0 < N < int32_max, f"planning requires 0 < S*K < int32_max: S={S}, K={K}, S*K={N}, int32_max={int32_max}"
     # The planning workspace layout is derived from the planning block dim, so
     # this must resolve before the sizing call and be reused by PlanningOp.
-    planning_num_sms = _planning_num_sms(num_sms, N)
+    planning_num_sms = _planning_num_sms(num_sms, N, config.planning_num_cores)
     planning_local_elems, planning_symmetric_bytes = planning_workspace_sizes(S, K, E, NvS, R, planning_num_sms)
-    skips_source_dup = torch.ops._C_ascend.moonep_planning_skips_source_dup()
+    # Match PlanningLoadStatsBarrierMode in the native tiling descriptor.
+    barrier_mode = {"auto": 0, "push": 1, "pull": 2}[config.planning_load_stats_barrier_mode]
     # Register source allocations before collective SHMEM initialization.
     # _ensure_shmem_views translates their addresses after all buffers are registered.
     hidden_buf = create_vmm_physical([NvS, H], torch.bfloat16, device)
@@ -226,7 +225,8 @@ def _create_context(
         "NvS": NvS,
         "num_sms": num_sms,
         "planning_num_sms": planning_num_sms,
-        "planning_skips_source_dup": skips_source_dup,
+        "config": config,
+        "load_stats_barrier_mode": barrier_mode,
         "device": device,
         "use_udma": use_udma,
         "hidden_buf": hidden_buf,
@@ -319,15 +319,13 @@ class Buffer:
         group: "dist.ProcessGroup | None" = None,
         explicitly_destroy: bool = False,
         rank: int | None = None,
-        use_udma: bool = False,
+        config: MoonEPConfig,
     ):
         """Allocate and hold all communication buffers.
 
         ``rank`` may be supplied by bootstrap paths that do not create a
         torch.distributed process group.
         """
-        if not isinstance(use_udma, bool):
-            raise TypeError("use_udma must be a bool")
         self.explicitly_destroy = explicitly_destroy
         self._destroyed = False
         self._ctx = _create_context(
@@ -339,7 +337,7 @@ class Buffer:
             num_sms=num_sms,
             group=group,
             rank=rank,
-            use_udma=use_udma,
+            config=config,
         )
 
     @classmethod
@@ -778,7 +776,7 @@ class _CapacityView(Buffer):
     def __init__(self, owner: Buffer, capacity: int):
         physical = owner._require_ctx()
         rows = capacity * physical["K"]
-        blocks = _planning_num_sms(physical["num_sms"], rows)
+        blocks = _planning_num_sms(physical["num_sms"], rows, physical["config"].planning_num_cores)
         local_elems, symmetric_bytes = planning_workspace_sizes(
             capacity, physical["K"], physical["E"], rows, physical["R"], blocks
         )

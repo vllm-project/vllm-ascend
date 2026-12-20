@@ -44,7 +44,7 @@ loads, each rank publishes its local expert weights in shared memory
 
 ## Enable MoonEP
 
-The `enable_moonep` boolean in
+The `moonep_config.enable_moonep` boolean in
 [additional configuration](../configuration/additional_config.md)
 defaults to `false`. Set it to `true` to select MoonEP for routed experts.
 Keep the same MoonEP settings on all EP ranks.
@@ -57,8 +57,6 @@ Replace the model path with your local checkpoint.
 
 ```bash
 MODEL_PATH=/path/to/Qwen3-30B-A3B-Instruct-2507
-export MOONEP_TRANSPORT_TYPE=mte
-export MOONEP_PLANNING_SOURCE_DEDUPLICATION_ENABLED=0
 
 vllm serve "$MODEL_PATH" \
     --served-model-name moonep-demo \
@@ -68,7 +66,7 @@ vllm serve "$MODEL_PATH" \
     --tensor-parallel-size 1 \
     --enable-expert-parallel \
     --enforce-eager \
-    --additional-config '{"enable_moonep": true}'
+    --additional-config '{"moonep_config": {"enable_moonep": true}}'
 ```
 
 ### Verify the configuration
@@ -93,44 +91,49 @@ once per quantization type and hidden size.
 
 ## Configuration
 
-The following environment variables are optional. Set them before
-starting the server.
+Set MoonEP options under `moonep_config` in `--additional-config`.
+The example below uses UDMA with source deduplication. Omitted fields
+use their defaults. Restart the service to change these settings.
+
+```json
+{
+  "moonep_config": {
+    "enable_moonep": true,
+    "transport_type": "udma",
+    "enable_source_deduplication": true
+  }
+}
+```
 
 ### Communication and prefetch
 
-| Variable | Default | Values and effect |
+| Field | Default | Values and effect |
 | --- | --- | --- |
-| `MOONEP_TRANSPORT_TYPE` | `mte` | Select `mte` or `udma` for Dispatch, Combine and Prefetch. Planning always uses MTE. |
-| `MOONEP_PLANNING_SOURCE_DEDUPLICATION_ENABLED` | `0` | Set to `1` to send a token's activation once when multiple routes share a destination rank. The receiver expands the rows before expert computation. |
-| `MOONEP_PREFETCH_SIDE_STREAM_OVERLAP` | `dispatch` | Use `none` for serial prefetch or `dispatch` to overlap with Dispatch. See below to extend the overlap. |
-| `MOONEP_CACHED_REDUNDANT_EXPERT_COUNT` | `0` | Nonnegative integer. A positive value caches remote experts across steps. Keep this at `0` for overlap with the first home matrix multiplication. |
-| `MOONEP_SHMEM_BOOTSTRAP_TYPE` | `ipport` | Use the data-parallel master address and a port (`ipport`) or exchange a unique ID (`uid`). |
-| `MOONEP_SHMEM_BOOTSTRAP_PORT` | `28765` | Choose a free TCP port on the data-parallel master for `ipport`. For multiple nodes, set `--data-parallel-address` to an address reachable from all nodes. |
+| `enable_moonep` | `false` | Enable MoonEP on Ascend 950. |
+| `transport_type` | `"mte"` | Select `mte` or `udma` for Dispatch, Combine and Prefetch. Planning always uses MTE. |
+| `enable_source_deduplication` | `false` | Send a token's activation once per destination rank. The receiver expands the rows for expert computation. |
+| `prefetch_overlap` | `"dispatch"` | Use `none` for serial prefetch, `dispatch` to overlap with Dispatch, or `dispatch\|home_gemm1` to extend overlap through the first Home GEMM. The last mode requires `cached_expert_count=0`. |
+| `cached_expert_count` | `0` | Nonnegative number of remote experts cached per layer and EP rank across steps. Zero disables caching. |
+| `shmem_bootstrap_type` | `"ipport"` | Use the data-parallel master address and a port (`ipport`) or exchange a unique ID (`uid`). |
+| `shmem_bootstrap_port` | `28765` | TCP port from 1 to 65535 for `ipport`. Use a free port on the DP master. For multiple nodes, set `--data-parallel-address` to an address reachable from all nodes. |
 
-To overlap prefetch with both Dispatch and the first grouped matrix
-multiplication for home experts, set
-`MOONEP_PREFETCH_SIDE_STREAM_OVERLAP='dispatch|home_gemm1'`. Quote the
-value in the shell and keep `MOONEP_CACHED_REDUNDANT_EXPERT_COUNT=0`.
+### Planning and buffer sizing
 
-Planning chooses its synchronization algorithm automatically. To override
-the barrier before gathering expert loads, set `MOONEP_PLANNING_LOAD_STATS_BARRIER_MODE`
-to `pull` or `push` on every EP rank before startup. The default is `auto`.
+All ranks choose a common capacity tier for each step. For each expert
+configuration, smaller tiers reuse the largest tier's SHMEM allocation.
+The real token count determines how many rows the experts process.
 
-### Buffer sizing
-
-Ranks select a common token capacity for each step. For each expert
-configuration, smaller capacity tiers reuse the largest tier's SHMEM
-allocation. Actual token counts determine how many rows the experts process.
-
-| Variable | Default | Values and effect |
+| Field | Default | Values and effect |
 | --- | --- | --- |
-| `MOONEP_POOL_TOKEN_CAPACITY_TIERS` | Automatic | Comma-separated positive token counts. The runtime includes the maximum capacity and ignores larger values. |
-| `MOONEP_POOL_MAX_TIER_COUNT` | `32` | Integer target for the number of automatically selected tiers. |
-| `MOONEP_POOL_MEMORY_BUDGET_MB` | `2048` | Estimated budget in MiB for automatic tier spacing per expert configuration. Total device memory can exceed this estimate. |
+| `planning_num_cores` | `null` | Use automatic selection per capacity tier, or set an integer from 8 to 56 for all tiers. |
+| `planning_load_stats_barrier_mode` | `"auto"` | Select `auto`, `pull` or `push` for synchronization before gathering expert loads. |
+| `pool_token_capacity_tiers` | `null` | Set a JSON array of positive integers, such as `[128, 512, 2048]`. The runtime sorts and deduplicates it, includes the maximum capacity and drops larger values. An empty array selects automatic sizing. |
+| `pool_max_tier_count` | `32` | Positive target count for automatic sizing. The runtime keeps base tiers and the maximum capacity. |
+| `pool_memory_budget_mib` | `2048` | Estimated MiB budget per expert configuration for automatic tier spacing. Nonpositive values disable this budget. Total device memory can exceed the estimate. |
 
 ## Tuning
 
-- Compare with native EP by setting `enable_moonep` to `false` and keeping
+- Compare with native EP by setting `moonep_config.enable_moonep` to `false` and keeping
   the model, parallelism, eager mode, input data and concurrency unchanged.
 - Test source deduplication when several experts selected by the same token
   run on one remote rank. It reduces repeated transfers but adds planning

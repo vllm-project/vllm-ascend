@@ -18,6 +18,7 @@ from tests.ut.kvpp_utils import (
     make_kvpp_specs,
     make_layer_cache_configs,
 )
+from vllm_ascend.ascend_config import MoonEPConfig
 from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
     KVCacheGroupSpec,
@@ -1756,7 +1757,7 @@ class TestNPUWorker(TestBase):
 class TestNPUWorkerWeightUpdate(TestBase):
     def setUp(self):
         super().setUp()
-        self.ascend_config = SimpleNamespace(weight_nz_mode=0, enable_moonep=False)
+        self.ascend_config = SimpleNamespace(weight_nz_mode=0, moonep_config=MoonEPConfig())
         config_patch = patch("vllm_ascend.worker.worker.get_ascend_config", return_value=self.ascend_config)
         config_patch.start()
         self.addCleanup(config_patch.stop)
@@ -1789,19 +1790,16 @@ class TestNPUWorkerWeightUpdate(TestBase):
         return worker.model_runner.on_target_weights_replaced
 
     def test_moonep_rejects_reload_before_writing_weights(self):
-        self.ascend_config.enable_moonep = True
         worker = self._make_worker()
         for cached_experts in (0, 2):
-            with (
-                self.subTest(cached_experts=cached_experts),
-                patch("vllm_ascend.ops.fused_moe.moonep_weight_manager._CACHED_EXPERT_COUNT", cached_experts),
-            ):
+            with self.subTest(cached_experts=cached_experts):
+                self.ascend_config.moonep_config = MoonEPConfig(enable_moonep=True, cached_expert_count=cached_experts)
                 with self.assertRaisesRegex(NotImplementedError, "MoonEP"):
                     worker.reload_weights(is_checkpoint_format=False)
                 worker.model_runner.reload_weights.assert_not_called()
 
     def test_moonep_rejects_weight_transfer_before_start(self):
-        self.ascend_config.enable_moonep = True
+        self.ascend_config.moonep_config = MoonEPConfig(enable_moonep=True)
         engine = MagicMock()
         worker = self._make_worker(engine=engine)
         for start in (worker.start_weight_update, worker.start_draft_weight_update):

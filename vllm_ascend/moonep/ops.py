@@ -91,6 +91,8 @@ class PlanningOp:
             int(ctx["planning_num_sms"]),
             rank,
             R,
+            enable_source_deduplication=ctx["config"].enable_source_deduplication,
+            load_stats_barrier_mode=ctx["load_stats_barrier_mode"],
             local_counts=plan.local_counts,
         )
 
