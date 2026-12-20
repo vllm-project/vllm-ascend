@@ -256,6 +256,7 @@ class _SyntheticWeightSource(WeightSource):
     _case: WeightUpdateModelCase
     _metadata: list[ParamMeta]
     _device: torch.device
+    _transfer_device: torch.device | None = None
     seed = FIXED_WEIGHT_SEED
     _num_experts = 0
     _sample_on_cpu = False
@@ -299,8 +300,12 @@ class _SyntheticWeightSource(WeightSource):
             yield meta.name, self._make_tensor(meta)
 
     def iter_full(self) -> Iterator[tuple[str, torch.Tensor]]:
-        with torch.no_grad():
-            yield from self._iter_tensors()
+        if self._transfer_device is None:
+            with torch.no_grad():
+                yield from self._iter_tensors()
+            return
+        for name, tensor in self._iter_tensors():
+            yield name, tensor.to(self._transfer_device)
 
 
 class FixedRandomWeightSource(_SyntheticWeightSource):
@@ -1038,8 +1043,9 @@ class Step5WeightSource(_SyntheticWeightSource):
         from modelscope import snapshot_download
 
         self._case = case
-        self.device = device
+        # Keep checkpoint generation and dtype conversion on CPU. Only live IPC needs device tensors.
         self._device = torch.device("cpu")
+        self._transfer_device = device
         # ModelScope 1.37 restricts mixed patterns to inference/ and skips root tokenizer files.
         self.asset_dir = Path(snapshot_download(case.model, allow_file_pattern=list(CHECKPOINT_ASSET_PATTERNS)))
         backbone_files = ["inference/model.py", "inference/vision_encoder.py", "inference/kernel.py"]
@@ -1050,10 +1056,6 @@ class Step5WeightSource(_SyntheticWeightSource):
         with ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context("spawn")) as pool:
             metadata = pool.submit(_step5_meta_layout, backbone_dir, self.config).result()
         self._metadata = [ParamMeta(name, getattr(torch, dtype), tuple(shape)) for name, shape, dtype in metadata]
-
-    def iter_full(self) -> Iterator[tuple[str, torch.Tensor]]:
-        for name, tensor in self._iter_tensors():
-            yield name, tensor.to(self.device)
 
     def write_checkpoint(self, directory: str | Path) -> None:
         target = _prepare_checkpoint_dir(directory, self.asset_dir)
