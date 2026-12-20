@@ -74,8 +74,10 @@ def _resolve_checkpoint_asset_dir(model: str) -> Path:
     return Path(snapshot_download(model, allow_patterns=patterns))
 
 
-def _copy_checkpoint_assets(asset_dir: Path, target: Path) -> None:
+def _prepare_checkpoint_dir(directory: str | Path, asset_dir: Path) -> Path:
     """Copy config.json and available tokenizer/processor assets without reading weights."""
+    target = Path(directory)
+    target.mkdir(parents=True, exist_ok=True)
     config_path = asset_dir / "config.json"
     if not config_path.is_file():
         raise FileNotFoundError(f"{config_path} is required to build the reference checkpoint")
@@ -85,6 +87,11 @@ def _copy_checkpoint_assets(asset_dir: Path, target: Path) -> None:
             if asset.is_file() and asset.name not in copied:
                 shutil.copyfile(asset, target / asset.name)
                 copied.add(asset.name)
+    return target
+
+
+def _tensor_nbytes(meta: ParamMeta) -> int:
+    return math.prod(meta.shape) * meta.dtype.itemsize
 
 
 def _write_sharded_safetensors(
@@ -425,15 +432,13 @@ class FixedRandomWeightSource(_SyntheticWeightSource):
         """
         from safetensors.torch import save_file
 
-        target = Path(directory)
-        target.mkdir(parents=True, exist_ok=True)
-        _copy_checkpoint_assets(_resolve_checkpoint_asset_dir(self._case.model), target)
+        target = _prepare_checkpoint_dir(directory, _resolve_checkpoint_asset_dir(self._case.model))
         shard_size = self._case.checkpoint_shard_size_bytes
         if shard_size is None:
             state = {name: tensor.detach().to("cpu").contiguous() for name, tensor in self.iter_full()}
             save_file(state, str(target / "model.safetensors"), metadata={"format": "pt"})
         else:
-            required_bytes = sum(math.prod(meta.shape) * meta.dtype.itemsize for meta in self.metadata)
+            required_bytes = sum(_tensor_nbytes(meta) for meta in self.metadata)
             _write_sharded_safetensors(
                 target,
                 self.iter_full(),
@@ -994,9 +999,7 @@ class DeepseekV41WeightSource(_SyntheticWeightSource):
         object holds, which matches neither the published file nor survives
         validation once the layer count is reduced.
         """
-        target = Path(directory)
-        target.mkdir(parents=True, exist_ok=True)
-        _copy_checkpoint_assets(_resolve_checkpoint_asset_dir(self._case.model), target)
+        target = _prepare_checkpoint_dir(directory, _resolve_checkpoint_asset_dir(self._case.model))
         # A few GiB per shard, so the 49 GiB payload never has to sit in host
         # memory all at once.
         _write_sharded_safetensors(target, self.iter_full(), _DSV41_SHARD_BYTES)
@@ -1071,9 +1074,7 @@ class Step5WeightSource(_SyntheticWeightSource):
             yield name, tensor.to(self.device)
 
     def write_checkpoint(self, directory: str | Path) -> None:
-        target = Path(directory)
-        target.mkdir(parents=True, exist_ok=True)
-        _copy_checkpoint_assets(self.asset_dir, target)
+        target = _prepare_checkpoint_dir(directory, self.asset_dir)
         (target / "config.json").write_text(json.dumps(self.config))
         _write_sharded_safetensors(target, self._iter_tensors(), shard_limit=256 << 20)
 
@@ -1086,8 +1087,7 @@ def packed_buffer_size_for(source: WeightSource) -> int:
     raises ``ValueError: Tensor ... exceeds buffer_size_bytes``. Keep the 1 GiB
     floor and add 128 MiB of headroom above the largest tensor.
     """
-    metadata = source.metadata
-    max_tensor_bytes = max(math.prod(meta.shape) * meta.dtype.itemsize for meta in metadata)
+    max_tensor_bytes = max(_tensor_nbytes(meta) for meta in source.metadata)
     return max(max_tensor_bytes + 128 * 2**20, 2**30)
 
 
