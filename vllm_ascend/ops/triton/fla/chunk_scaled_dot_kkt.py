@@ -137,7 +137,6 @@ def chunk_scaled_dot_kkt_fwd_kernel_par(
         tl.store(p_A, b_A.to(p_A.dtype.element_ty), boundary_check=(0, 1))
 
 
-
 def chunk_scaled_dot_kkt_fwd(
     k: torch.Tensor,
     beta: torch.Tensor,
