@@ -150,7 +150,7 @@ def filter_skipped_qsa_scales(
 
 
 class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
-    """Qwen4Exp backbone with Ascend graph and DFlash2 auxiliary outputs."""
+    """Qwen4Exp backbone with Ascend graph and speculative decoding outputs."""
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         parallel = vllm_config.parallel_config
@@ -177,10 +177,10 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
             super().__init__(vllm_config=vllm_config, prefix=prefix)
         spec = vllm_config.speculative_config
         draft_config = spec.draft_model_config.hf_config if spec and spec.draft_model_config else None
-        self.supports_aux_hidden_states_over_pp = (
-            spec is not None
-            and spec.method == "dflash"
-            and "DFlash2DraftModel" in (getattr(draft_config, "architectures", None) or ())
+        draft_architectures = getattr(draft_config, "architectures", None) or ()
+        self.supports_aux_hidden_states_over_pp = spec is not None and (
+            (spec.method == "dflash" and "DFlash2DraftModel" in draft_architectures)
+            or (spec.method == "dspark" and "Qwen3DSparkModel" in draft_architectures and self._uses_hc_mix_aux())
         )
         if self.supports_aux_hidden_states_over_pp and parallel.pipeline_parallel_size > 1:
             if getattr(draft_config, "aux_hidden_state", None) in ("hc_mix", "block_input") and not hasattr(
@@ -291,7 +291,7 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
         inputs_embeds: torch.Tensor | None = None,
         **kwargs: object,
     ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
-        """Reuse the upstream forward except for DFlash2 auxiliary capture."""
+        """Use the local decoder loop when the drafter requests auxiliary states."""
         pp_group = get_pp_group()
         if not pp_group.is_first_rank and self.use_hc_sequence_parallel and intermediate_tensors is not None:
             hidden_states = intermediate_tensors["hidden_states"]
@@ -301,8 +301,8 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
                 )
 
         if self.aux_hidden_state_layers:
-            # Capture DFlash2 taps locally so non-final ranks can pack them for PP.
-            output = self._forward_with_dflash2_aux(
+            # Capture taps locally so non-final ranks can pack them for PP.
+            output = self._forward_with_aux_hidden_states(
                 input_ids,
                 positions,
                 intermediate_tensors=intermediate_tensors,
@@ -324,7 +324,7 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
             output = IntermediateTensors({**output.tensors, "hidden_states": hidden_states[: positions.shape[-1]]})
         return output
 
-    def _forward_with_dflash2_aux(
+    def _forward_with_aux_hidden_states(
         self,
         input_ids: torch.Tensor | None,
         positions: torch.Tensor,
@@ -427,7 +427,7 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
             aux_hidden_states.append(sample_hidden_states)
         if self.use_hc_sequence_parallel:
             # All sequence-parallel outputs are still token-sharded here. Pack
-            # the sample head, the MTP buffer state and the DFlash2 aux taps so
+            # the sample head, the MTP buffer state and the aux taps so
             # one all-gather serves every consumer across the SP boundary.
             parts = [sample_hidden_states]
             split_sizes = [self.config.hidden_size]

@@ -237,6 +237,24 @@ _QWEN4_EXP_SPECULATIVE_METHOD_ERROR = (
 _QWEN4_EXP_PATCH_MARK = "_ascend_qwen4_exp_speculative_patch"
 
 
+def _configure_qwen4_exp_dspark_pp(vllm_config) -> None:
+    spec = vllm_config.speculative_config
+    draft = spec.draft_model_config
+    if draft is None or "Qwen3DSparkModel" not in (draft.architectures or ()):
+        raise NotImplementedError("Qwen4Exp DSpark with pipeline parallelism requires Qwen3DSparkModel")
+    aux_source = getattr(draft.hf_config, "aux_hidden_state", None)
+    if aux_source not in ("block_input", "hc_mix"):
+        raise ValueError(
+            "Qwen4Exp DSpark with pipeline parallelism requires aux_hidden_state='hc_mix' or 'block_input'"
+        )
+
+    from vllm.models.qwen4_exp.common import hyperconnection
+
+    if not callable(getattr(hyperconnection, "resolve_aux_hidden_state_source", None)):
+        raise NotImplementedError("Qwen4Exp DSpark with pipeline parallelism requires native vLLM hc_mix capture")
+    draft.hf_config.aux_hidden_state = "hc_mix"
+
+
 def _install_qwen4_exp_speculative_patch() -> None:
     """Relax the Qwen4Exp draft gate exactly once.
 
@@ -252,6 +270,10 @@ def _install_qwen4_exp_speculative_patch() -> None:
 
     def _ascend_qwen4_exp_verify_and_update_config(vllm_config, _upstream=current) -> None:
         spec_config = getattr(vllm_config, "speculative_config", None)
+        if getattr(spec_config, "method", None) == "dspark" and vllm_config.parallel_config.pipeline_parallel_size > 1:
+            _configure_qwen4_exp_dspark_pp(vllm_config)
+            _upstream(vllm_config)
+            return
         draft_model_config = getattr(spec_config, "draft_model_config", None)
         draft_architectures = getattr(draft_model_config, "architectures", None) or ()
         is_dflash2 = getattr(spec_config, "method", None) == "dflash" and "DFlash2DraftModel" in draft_architectures

@@ -412,3 +412,46 @@ def test_minimax_dspark_draft_config_uses_upstream_override(monkeypatch):
     target = SimpleNamespace(model_type="minimax_m3_vl", architectures=["MiniMaxM3SparseForConditionalGeneration"])
     patch_speculative_config.SpeculativeConfig.hf_config_override(target)
     assert seen == [draft, target]
+
+
+@pytest.mark.parametrize(
+    ("architecture", "aux_source", "native_capture", "error", "message"),
+    [
+        ("Qwen3DSparkModel", "block_input", True, None, None),
+        ("Qwen3DSparkModel", "hc_mix", True, None, None),
+        ("Qwen3DSparkModel", "hc_mean", True, ValueError, "requires aux_hidden_state"),
+        ("Qwen3DSparkModel", "block_input", False, NotImplementedError, "requires native vLLM hc_mix"),
+        ("OtherDSparkModel", "hc_mix", True, NotImplementedError, "requires Qwen3DSparkModel"),
+    ],
+)
+def test_qwen4_dspark_pp_configuration(monkeypatch, architecture, aux_source, native_capture, error, message):
+    from vllm.models.qwen4_exp.common import hyperconnection
+
+    monkeypatch.setattr(
+        hyperconnection,
+        "resolve_aux_hidden_state_source",
+        (lambda _spec: "hc_mix") if native_capture else None,
+        raising=False,
+    )
+    draft = SimpleNamespace(architectures=[architecture], hf_config=SimpleNamespace(aux_hidden_state=aux_source))
+    config = SimpleNamespace(
+        speculative_config=SimpleNamespace(method="dspark", draft_model_config=draft),
+        parallel_config=SimpleNamespace(pipeline_parallel_size=2),
+    )
+    validated_sources = []
+
+    def upstream_verify(config):
+        validated_sources.append(config.speculative_config.draft_model_config.hf_config.aux_hidden_state)
+
+    config_class = patch_speculative_config.Qwen4ExpForConditionalGenerationConfig
+    monkeypatch.setattr(config_class, "verify_and_update_config", staticmethod(upstream_verify))
+    patch_speculative_config._install_qwen4_exp_speculative_patch()
+
+    if error is None:
+        config_class.verify_and_update_config(config)
+        assert validated_sources == ["hc_mix"]
+    else:
+        with pytest.raises(error, match=message):
+            config_class.verify_and_update_config(config)
+        assert validated_sources == []
+        assert draft.hf_config.aux_hidden_state == aux_source
