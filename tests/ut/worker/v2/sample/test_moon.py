@@ -10,7 +10,7 @@ import torch
 from torch.fx.experimental.proxy_tensor import make_fx
 
 from vllm_ascend.worker.v2.sample.moon import moon_or_stock
-from vllm_ascend.worker.v2.sample.moon_dispatch import MoonRoute, try_replay
+from vllm_ascend.worker.v2.sample.moon_dispatch import MoonRoute, try_moon_filter
 
 
 class TestMoon(TestCase):
@@ -131,32 +131,34 @@ class TestMoon(TestCase):
         with patch.object(self.npu, "current_stream", return_value=x, create=True):
             route = MoonRoute(x.device)
         self.ops._moon_device = Mock(return_value=(x, object()))
-        self.assertIsNone(try_replay(x, k, p))
+        self.assertIsNone(try_moon_filter(x, k, p))
         with self.assertRaisesRegex(RuntimeError, "interrupted"), route.scope(sampler, batch):
-            self.assertIs(try_replay(x, k, p), x)
-            self.assertIsNone(try_replay(x, None, p))
+            self.assertIs(try_moon_filter(x, k, p), x)
+            self.assertIsNone(try_moon_filter(x, None, p))
             batch.num_draft_tokens = 1
             with route.scope(sampler, batch):
-                self.assertIsNone(try_replay(x, k, p))
+                self.assertIsNone(try_moon_filter(x, k, p))
             batch.num_draft_tokens = 0
-            self.assertIs(try_replay(x, k, None), x)
+            self.assertIs(try_moon_filter(x, k, None), x)
             raise RuntimeError("interrupted")
-        self.assertIsNone(try_replay(x, k, p))
+        self.assertIsNone(try_moon_filter(x, k, p))
         for mapping in (None, [-1], np.array([0, 1]), np.array([-1, 0]), np.array([3, 0])):
             batch.idx_mapping_np = mapping
             with route.scope(sampler, batch):
-                self.assertIsNone(try_replay(x, k, p))
-        self.ops._moon_wide = Mock(return_value=(x, object()))
+                self.assertIsNone(try_moon_filter(x, k, p))
         batch.idx_mapping_np = np.array([0, 1])
+        with route.scope(sampler, batch):
+            self.assertIsNone(try_moon_filter(x, k, p))
+        self.ops._moon_wide = Mock(return_value=(x, object()))
         for top_k in (32, 40, 128):
             states.top_k.np[1] = top_k
             with route.scope(sampler, batch):
-                self.assertIs(try_replay(x, k, p), x)
-                self.assertIs(try_replay(x, k, None), x)
+                self.assertIs(try_moon_filter(x, k, p), x)
+                self.assertIs(try_moon_filter(x, k, None), x)
         self.assertEqual(self.ops._moon_wide.call_count, 6)
         batch.idx_mapping_np = np.array([2, 2])
         for top_k, top_p in ((0, 1), (129, 1), (248320, 0.95), (20, 0), (20, np.nan)):
             states.top_k.np[2], states.top_p.np[2] = top_k, top_p
             with route.scope(sampler, batch):
-                self.assertIsNone(try_replay(x, k, p))
+                self.assertIsNone(try_moon_filter(x, k, p))
         self.assertEqual(self.ops._moon_device.call_count, 2)
