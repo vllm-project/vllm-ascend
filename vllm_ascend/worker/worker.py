@@ -910,8 +910,12 @@ class NPUWorker(GPUWorker):
         preload_disk_fallback = getattr(self, "_preload_disk_fallback", False)
         # Upstream treats a fallen-back charge as free again when it updates
         # the budget; the sanity check below allows for that release as well.
-        preload_fallback_bytes = self._external_weight_charges.fallback_bytes if preload_disk_fallback else 0
+        preload_fallback_bytes = 0
         if preload_disk_fallback:
+            charges = getattr(self, "_external_weight_charges", None)
+            if charges is not None:
+                preload_fallback_bytes = charges.fallback_bytes
+
             # Non-torch memory is measured device-wide, so a producer that
             # exited during loading or profiling hides this worker's overhead.
             # Add the released charge back, and never count less than the
@@ -1494,9 +1498,11 @@ class NPUWorker(GPUWorker):
 
     def _loaded_model(self) -> torch.nn.Module | None:
         runner = getattr(self, "model_runner", None)
+        if runner is None:
+            return None
         if hasattr(runner, "model"):
             return runner.model
-        return None if runner is None else runner.get_model()
+        return runner.get_model()
 
     def reset_weights(self) -> None:
         require_private_weights(self._loaded_model(), "reset_weights")
