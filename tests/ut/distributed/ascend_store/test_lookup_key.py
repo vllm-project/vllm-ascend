@@ -245,6 +245,11 @@ RESPONSE_SHAPES = [
         {"version": 1, "status": "ok", "hit_tokens": 65, "tail_key_boundaries": []},
         "decode:field_invalid",
     ),
+    (
+        "missing-tail-boundaries",
+        {"version": 1, "status": "ok", "hit_tokens": 8},
+        "decode:field_invalid",
+    ),
     ("error-envelope", err_payload("backend_error"), "server:backend_error"),
 ]
 
