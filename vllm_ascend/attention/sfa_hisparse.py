@@ -30,6 +30,8 @@ from vllm_ascend.attention.sfa_v1 import (
     needs_pcp_kv_gather,
 )
 from vllm_ascend.attention.utils import is_dcp_enabled
+from vllm_ascend.device import dsa_cann_ops
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.hisparse import cache_ops
 from vllm_ascend.hisparse.binding import PA_BLOCK_ALIGNMENT
@@ -552,7 +554,12 @@ class AscendHiSparseImpl(AscendSFAImpl):
         if lengths is None:
             query_ends.fill_(rows)
             key_length.fill_(view.shape[0])
-        result = torch.ops._C_ascend.npu_kv_quant_sparse_flash_attention_vllm(
+        kv_quant_sparse_flash_attention = (
+            dsa_cann_ops.kv_quant_sparse_flash_attention
+            if get_current_hardware_profile().supports(HardwareCapability.KV_QUANT_SPARSE_FLASH_ATTENTION_DELIVERED)
+            else torch.ops._C_ascend.npu_kv_quant_sparse_flash_attention_vllm
+        )
+        result = kv_quant_sparse_flash_attention(
             query=packed_query,
             key=view,
             value=view,
@@ -601,6 +608,11 @@ class AscendHiSparseImpl(AscendSFAImpl):
 
         latent, rope, block_table, indices, query_ends = self._workspace(query.dtype)
         positions = indices.view(1, -1).to(torch.float32)
+        sparse_flash_attention = (
+            dsa_cann_ops.sparse_flash_attention
+            if get_current_hardware_profile().supports(HardwareCapability.SPARSE_FLASH_ATTENTION_DELIVERED)
+            else torch.ops._C_ascend.npu_sparse_flash_attention
+        )
         outputs = []
         for start in range(0, query.shape[0], _ATTENTION_CHUNK_ROWS):
             end = min(start + _ATTENTION_CHUNK_ROWS, query.shape[0])
@@ -618,7 +630,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
             selected_latent, selected_rope = latent[:count], rope[:count]
             pack_attention_rows(packed_cache, physical, selected_latent, selected_rope, self.kv_lora_rank)
             selected_indices = torch.where(valid[:, None, :], indices, -1)
-            result = torch.ops._C_ascend.npu_sparse_flash_attention(
+            result = sparse_flash_attention(
                 query=query[start:end],
                 key=selected_latent.view(-1, 128, 1, self.kv_lora_rank),
                 value=selected_latent.view(-1, 128, 1, self.kv_lora_rank),

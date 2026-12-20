@@ -38,6 +38,14 @@ from vllm_ascend.ops.triton.fused_gdn_gating import fused_gdn_gating_patch
 from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.quantization.utils import QUANT_DTYPES, get_dynamic_mx_quant_scale_alg
 
+
+def _dsa_cann_ops():
+    """Lazy access to the delivered CANN-op shims (avoids an import cycle)."""
+    from vllm_ascend.device import dsa_cann_ops
+
+    return dsa_cann_ops
+
+
 if TYPE_CHECKING:
     from vllm_ascend.attention.indexer import QLIMetadataConfig
     from vllm_ascend.models.deepseek_v41.mixed_quant_attention import MixedQuantPackedCacheOps
@@ -198,6 +206,21 @@ class BaseDeviceAdaptor:
         return None
 
     @staticmethod
+    def get_dsa_lightning_indexer_op():
+        """Return the delivered quant-lightning-indexer operator, if any.
+
+        ``None`` means the in-tree operator runs QLI, which also owns the
+        candidate-block selection; a delivered operator has no candidate
+        semantics and sizes its metadata from its own tiling.
+        """
+        return None
+
+    @staticmethod
+    def get_dsa_lightning_indexer_metadata_op(**kwargs):
+        """Return metadata for the delivered QLI operator, if one is used."""
+        return None
+
+    @staticmethod
     def host_register_flags() -> int:
         """ACL host registration flags for all Ascend device families."""
         # PINNED is unnecessary for UVA and can fail on newer HDK versions.
@@ -219,10 +242,14 @@ class BaseDeviceAdaptor:
         """Adapt rank and inverse-RoPE arguments without copying the destination."""
         work = x.unsqueeze(-2) if x.ndim == 2 else x
         work = work.unsqueeze(1) if work.ndim == 3 else work
-        supports_negate_sin = get_current_hardware_profile().supports(
-            HardwareCapability.INPLACE_PARTIAL_ROTARY_MUL_NEGATE_SIN
+        profile = get_current_hardware_profile()
+        supports_negate_sin = profile.supports(HardwareCapability.INPLACE_PARTIAL_ROTARY_MUL_NEGATE_SIN)
+        inplace_partial_rotary_mul = (
+            _dsa_cann_ops().inplace_partial_rotary_mul
+            if profile.supports(HardwareCapability.INPLACE_PARTIAL_ROTARY_MUL_DELIVERED)
+            else torch.ops._C_ascend.inplace_partial_rotary_mul
         )
-        torch.ops._C_ascend.inplace_partial_rotary_mul(
+        inplace_partial_rotary_mul(
             work,
             cos,
             -sin if inverse and not supports_negate_sin else sin,
@@ -693,7 +720,7 @@ class BaseDeviceAdaptor:
                 ql_nope = F.pad(ql_nope.unflatten(1, (num_kv_heads, query_group_size)), padding).flatten(1, 2)
                 if q_pe is not None:
                     q_pe = F.pad(q_pe.unflatten(1, (num_kv_heads, query_group_size)), padding).flatten(1, 2)
-            result = torch.ops._C_ascend.npu_sparse_flash_attention(
+            sparse_attn_kwargs = dict(
                 query=ql_nope,
                 key=kv,
                 value=kv,
@@ -711,6 +738,12 @@ class BaseDeviceAdaptor:
                 attention_mode=2,
                 return_softmax_lse=return_lse,
             )
+            sparse_flash_attention = (
+                _dsa_cann_ops().sparse_flash_attention
+                if get_current_hardware_profile().supports(HardwareCapability.SPARSE_FLASH_ATTENTION_DELIVERED)
+                else torch.ops._C_ascend.npu_sparse_flash_attention
+            )
+            result = sparse_flash_attention(**sparse_attn_kwargs)
             if pad_query_groups:
                 output, softmax_max, softmax_sum = result
                 output = (
@@ -782,9 +815,14 @@ class BaseDeviceAdaptor:
         use_glm_path = getattr(sfa_impl, "use_glm_int8_qsfa", False) is True
         if use_kimi_path or return_lse or rope_head_dim == 0 or use_glm_path:
             # Kimi requires the LSE path to trim trailing invalid candidates.
-            return torch.ops._C_ascend.npu_kv_quant_sparse_flash_attention_vllm(
-                **kwargs, return_softmax_lse=use_kimi_path or return_lse
+            kv_quant_sparse_flash_attention = (
+                _dsa_cann_ops().kv_quant_sparse_flash_attention
+                if get_current_hardware_profile().supports(
+                    HardwareCapability.KV_QUANT_SPARSE_FLASH_ATTENTION_DELIVERED
+                )
+                else torch.ops._C_ascend.npu_kv_quant_sparse_flash_attention_vllm
             )
+            return kv_quant_sparse_flash_attention(**kwargs, return_softmax_lse=use_kimi_path or return_lse)
         return torch_npu.npu_kv_quant_sparse_flash_attention(**kwargs)
 
     # ===== SWA / Compressor KV Scatter =====
@@ -824,7 +862,13 @@ class BaseDeviceAdaptor:
         return q, q_scale, kv_out, kv_scale_out
 
     @staticmethod
-    def indexer_quant_scatter_part1(kv, indexer_k_cache, indexer_full_cache, slot_mapping):
+    def indexer_quant_scatter_part1(
+        kv,
+        indexer_k_cache,
+        indexer_full_cache,
+        slot_mapping,
+        indexer_scale_cache=None,
+    ):
         """Part1 of multi-stream indexer scatter.
         Non-A5: quantize kv + scatter k_cache.
         Returns (kv_quant, kv_scale) for use in Part3, or (None, None) if kv is None."""
@@ -1597,37 +1641,58 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         return q_quant, q_scale
 
     @staticmethod
-    def indexer_quant_scatter(q, kv, indexer_k_cache, indexer_scale_cache, indexer_full_cache, slot_mapping):
-        """Quantize q (fp8) and scatter kv via fused indexer_compress_epilog_v2.
-        On A5, the fused op handles kv quantization, k_cache scatter, and
-        scale_cache scatter internally. q is quantized separately for use
-        by lightning_indexer."""
-        q, q_scale = torch_npu.npu_dynamic_quant(q, dst_type=torch.float8_e4m3fn)
-
-        kv_out = kv
-        kv_scale_out = None
-        if kv is not None:
-            torch.ops._C_ascend.indexer_compress_epilog_v2(
-                indexer_compress_cache=indexer_full_cache.view(torch.uint8),
-                x=kv,
-                slot_mapping=slot_mapping,
-                layout=2,
+    def _scatter_indexer_kv(kv, indexer_k_cache, indexer_scale_cache, indexer_full_cache, slot_mapping) -> None:
+        if get_current_hardware_profile().supports(HardwareCapability.INDEXER_QUANT_CACHE_DELIVERED):
+            if indexer_scale_cache is None:
+                raise ValueError(
+                    "INDEXER_QUANT_CACHE_DELIVERED requires separate indexer_scale_cache for delivered "
+                    "indexer_quant_cache."
+                )
+            _dsa_cann_ops().indexer_quant_cache(
+                indexer_k_cache,
+                indexer_scale_cache,
+                kv,
+                slot_mapping,
+                quant_mode="fp8",
+                round_scale=True,
             )
-
-        return q, q_scale, kv_out, kv_scale_out
-
-    @staticmethod
-    def indexer_quant_scatter_part1(kv, indexer_k_cache, indexer_full_cache, slot_mapping):
-        """Part1 of multi-stream indexer scatter.
-        A5: fused indexer_compress_epilog_v2 handles both k_cache and scale_cache.
-        Returns (kv, None) to signal Part3 is a no-op."""
-        if kv is None:
-            return None, None
+            return
         torch.ops._C_ascend.indexer_compress_epilog_v2(
             indexer_compress_cache=indexer_full_cache.view(torch.uint8),
             x=kv,
             slot_mapping=slot_mapping,
             layout=2,
+        )
+
+    @staticmethod
+    def indexer_quant_scatter(q, kv, indexer_k_cache, indexer_scale_cache, indexer_full_cache, slot_mapping):
+        """Quantize q (fp8) and scatter kv via delivered ``indexer_quant_cache`` or in-tree custom op."""
+        q, q_scale = torch_npu.npu_dynamic_quant(q, dst_type=torch.float8_e4m3fn)
+
+        kv_out = kv
+        kv_scale_out = None
+        if kv is not None:
+            A5DeviceAdaptor._scatter_indexer_kv(
+                kv, indexer_k_cache, indexer_scale_cache, indexer_full_cache, slot_mapping
+            )
+
+        return q, q_scale, kv_out, kv_scale_out
+
+    @staticmethod
+    def indexer_quant_scatter_part1(
+        kv,
+        indexer_k_cache,
+        indexer_full_cache,
+        slot_mapping,
+        indexer_scale_cache=None,
+    ):
+        """Part1 of multi-stream indexer scatter.
+        Handles both k_cache and scale_cache via delivered ``indexer_quant_cache`` or
+        in-tree ``indexer_compress_epilog_v2``. Returns (kv, None) to signal Part3 is a no-op."""
+        if kv is None:
+            return None, None
+        A5DeviceAdaptor._scatter_indexer_kv(
+            kv, indexer_k_cache, indexer_scale_cache, indexer_full_cache, slot_mapping
         )
         return kv, None
 
@@ -1639,8 +1704,21 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
 
     @staticmethod
     def warmup_indexer_quant_scatter(hidden_states, slot_mapping):
-        """Warmup profiling for indexer quant+scatter.
-        A5: fused indexer_compress_epilog_v2 with dummy cache tensor."""
+        """Warmup profiling for indexer quant+scatter."""
+        if get_current_hardware_profile().supports(HardwareCapability.INDEXER_QUANT_CACHE_DELIVERED):
+            dummy_cache = torch.zeros(
+                (1, 1, 1, hidden_states.shape[-1]), dtype=torch.float8_e4m3fn, device=hidden_states.device
+            )
+            dummy_scale = torch.zeros((1, 1, 1, 1), dtype=torch.float32, device=hidden_states.device)
+            _dsa_cann_ops().indexer_quant_cache(
+                dummy_cache,
+                dummy_scale,
+                hidden_states,
+                slot_mapping,
+                quant_mode="fp8",
+                round_scale=True,
+            )
+            return
         dummy_cache_shape = (1, 1, 1, hidden_states.shape[-1])
         indexer_full_cache_dummy = torch.zeros(dummy_cache_shape, dtype=torch.uint8, device=hidden_states.device)
         torch.ops._C_ascend.indexer_compress_epilog_v2(
@@ -2207,6 +2285,333 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         )
 
 
+class A6DeviceAdaptor(BaseDeviceAdaptor):
+    """A6 adaptations: base behaviour plus the fp8 indexer family.
+
+    Everything the DSA path needs that differs from the base adaptor is decided
+    by one axis: this profile runs the fp8 indexer KV plan (``indexer_kv_dtype
+    == "fp8"``) and therefore carries the A5-shaped compressed cache, i.e. an
+    ``indexer_full_cache`` filled by the fused ``indexer_compress_epilog_v2``.
+    The base adaptor instead does int8 quantisation plus two separate
+    ``npu_scatter_nd_update_sk`` calls, which the A6 host stack rejects
+    (``updates dtype DT_INT8``) and which would also leave the fp8 cache empty.
+
+    FP8 preparation delegates to A5; both BF16 and FP8 indexers and sparse
+    attention use the delivered CANN 9.3 operators via ``dsa_cann_ops``. MoE
+    unpermute preserves the invalid routing indices used by CANN. Other
+    operations retain the base behaviour, including the weight layouts
+    validated with the A6 kernels.
+    """
+
+    @staticmethod
+    def npu_moe_init_routing(
+        hidden_states,
+        topk_ids,
+        *,
+        scale=None,
+        active_num: int,
+        expert_num: int,
+        expert_tokens_num_type: int = 1,
+        expert_tokens_num_flag: bool = True,
+        active_expert_range=None,
+        quant_mode: int = -1,
+        act_quant_type: torch.dtype | None = None,
+    ):
+        routing_kwargs = {}
+        # Packed MXFP4 has uint8 storage, but the routing operator needs its logical dtype.
+        if (
+            hidden_states.dtype == torch.uint8
+            and act_quant_type is not None
+            and act_quant_type == getattr(torch_npu, "float4_e2m1fn_x2", None)
+        ):
+            routing_kwargs["x_dtype"] = act_quant_type
+        return torch_npu.npu_moe_init_routing_v2(
+            hidden_states,
+            topk_ids,
+            scale=scale,
+            active_num=active_num,
+            expert_num=expert_num,
+            expert_tokens_num_type=expert_tokens_num_type,
+            expert_tokens_num_flag=expert_tokens_num_flag,
+            active_expert_range=active_expert_range,
+            quant_mode=quant_mode,
+            **routing_kwargs,
+        )
+
+    @staticmethod
+    def npu_gemma_rms_norm(x, weight, variance_epsilon):
+        x, _ = torch_npu.npu_rms_norm(x, 1.0 + weight, variance_epsilon)
+        return x
+
+    @staticmethod
+    def npu_moe_token_unpermute(permuted_tokens, sorted_indices, probs):
+        # A -1 marks a route to skip. Taking its absolute value would read expert output row 1.
+        return A5DeviceAdaptor.npu_moe_token_unpermute(permuted_tokens, sorted_indices, probs)
+
+    @staticmethod
+    def unpack_dsa_indexer_kv_cache(kv_cache):
+        """A6 carries the A5-shaped compressed cache: recover the packed-page alias
+        (``indexer_full_cache``) from the separate k/scale caches when the tuple has no
+        seventh element, so the fused ``indexer_compress_epilog_v2`` writes both caches."""
+        if len(kv_cache) > 6:
+            _, _, _, indexer_state_cache, indexer_k_cache, indexer_scale_cache, indexer_full_cache = kv_cache[:7]
+            return indexer_state_cache, indexer_k_cache, indexer_scale_cache, indexer_full_cache
+        return A5DeviceAdaptor.unpack_dsa_indexer_kv_cache(kv_cache)
+
+    # --- indexer quantisation: fp8 (A5 contract) instead of int8 ---
+
+    @staticmethod
+    def get_dsa_indexer_quant_mode() -> int:
+        # A6 runs the fp8 indexer plan (``--attention_config.indexer_kv_dtype
+        # fp8``), so its compressed indexer cache has the A5 layout and uses
+        # the same quantisation contract (QUANT_MODE_FP8 = 1). The in-tree QLI
+        # v2 only compiles INT8 (arch22) kernels for A6, so fp8 calls must go
+        # through the delivered package (see get_dsa_lightning_indexer_op).
+        return A5DeviceAdaptor.get_dsa_indexer_quant_mode()
+
+    @staticmethod
+    def prepare_dsa_indexer_weights(weights):
+        return A5DeviceAdaptor.prepare_dsa_indexer_weights(weights)
+
+    @staticmethod
+    def prepare_dsa_indexer_query_scale(q_scale):
+        return A5DeviceAdaptor.prepare_dsa_indexer_query_scale(q_scale)
+
+    @staticmethod
+    def prepare_dsa_indexer_key_scale(indexer_scale_cache):
+        return A5DeviceAdaptor.prepare_dsa_indexer_key_scale(indexer_scale_cache)
+
+    @staticmethod
+    def indexer_quantize_query(q):
+        return A5DeviceAdaptor.indexer_quantize_query(q)
+
+    @staticmethod
+    def indexer_quant_scatter(q, kv, indexer_k_cache, indexer_scale_cache, indexer_full_cache, slot_mapping):
+        return A5DeviceAdaptor.indexer_quant_scatter(
+            q, kv, indexer_k_cache, indexer_scale_cache, indexer_full_cache, slot_mapping
+        )
+
+    @staticmethod
+    def indexer_quant_scatter_part1(
+        kv,
+        indexer_k_cache,
+        indexer_full_cache,
+        slot_mapping,
+        indexer_scale_cache=None,
+    ):
+        return A5DeviceAdaptor.indexer_quant_scatter_part1(
+            kv,
+            indexer_k_cache,
+            indexer_full_cache,
+            slot_mapping,
+            indexer_scale_cache=indexer_scale_cache,
+        )
+
+    @staticmethod
+    def dsa_indexer_scatter_scale_part3(kv_scale, indexer_scale_cache, slot_mapping):
+        return A5DeviceAdaptor.dsa_indexer_scatter_scale_part3(kv_scale, indexer_scale_cache, slot_mapping)
+
+    @staticmethod
+    def warmup_indexer_quant_scatter(hidden_states, slot_mapping):
+        return A5DeviceAdaptor.warmup_indexer_quant_scatter(hidden_states, slot_mapping)
+
+    # --- lightning indexer op selection: delivered QLI v2 (A6 fp8 kernel) ---
+
+    @staticmethod
+    @lru_cache(maxsize=1)
+    def _load_cann_lightning_indexer_ops():
+        cann_ops = _dsa_cann_ops()
+        cann_ops.warmup_cann_ops()
+        names = (
+            "quant_lightning_indexer",
+            "quant_lightning_indexer_metadata",
+            "lightning_indexer",
+            "lightning_indexer_metadata",
+        )
+        resolved = [cann_ops.ot_op(name) for name in names]
+        missing = [name for name, op in zip(names, resolved) if op is None]
+        if missing:
+            raise RuntimeError(
+                f"Delivered cann_ops_transformer ops unavailable on A6: {missing}."
+            )
+        return tuple(resolved)
+
+    @staticmethod
+    def get_dsa_lightning_indexer_op():
+        # A6's fp8 quantisation needs the ascend960dt fp8 kernel, which only
+        # the delivered ``quant_lightning_indexer`` operator provides; the
+        # in-tree v2 kernel only compiles INT8 (arch22) for A6.
+        quant_li_op, _, _, _ = A6DeviceAdaptor._load_cann_lightning_indexer_ops()
+        return quant_li_op
+
+    @staticmethod
+    def get_dsa_lightning_indexer_metadata_op(**kwargs):
+        # The delivered metadata operator has no ``device`` keyword; strip it
+        # before calling.
+        _, metadata_op, _, _ = A6DeviceAdaptor._load_cann_lightning_indexer_ops()
+        kwargs.pop("device", None)
+        return metadata_op(**kwargs)
+
+    @staticmethod
+    def indexer_select_post_process(
+        q_li,
+        q_li_scale,
+        q_li_shape_ori,
+        weights,
+        kv_cache,
+        indexer_k_cache_idx,
+        indexer_scale_cache_idx,
+        attn_metadata,
+        actual_seq_lengths_query,
+        actual_seq_lengths_key,
+        enable_sparse_li_c8,
+        enable_sparse_li_c4,
+        use_torch_npu_lightning_indexer,
+        *,
+        topk: int = 2048,
+    ):
+        """A6: the c8 indexer must use the delivered CANN ops-transformer op.
+
+        ``attention/indexer.py`` is the indexer this DeepSeek-V4 build actually
+        runs; the base/A5 implementations call ``torch_npu.npu_quant_lightning_indexer``
+        (a PTA op, different operator) whereas A6 only has an fp8 ascend960dt
+        kernel for the delivered ``quant_lightning_indexer`` operator
+        (aclnnQuantLightningIndexerV2). Route it through the delivered op.
+
+        Shape rules come from the delivered tiling (CheckScaleShape):
+        ``key_dequant_scale.shape == key.shape[:-1]``; ``weights`` must be 2-D;
+        ``layout_key`` accepts PA_BSND/PA_BBND (both map to PA_BSND); TND query
+        needs ``cu_seqlens_q`` (b+1 cumulative).
+        """
+
+        if enable_sparse_li_c4:
+            raise RuntimeError("C4 lightning indexer is not supported by the A6 adaptor.")
+        if not enable_sparse_li_c8:
+            query = q_li if q_li_shape_ori is None else q_li.view(q_li_shape_ori)
+            key = kv_cache[indexer_k_cache_idx]
+            weights = weights.float()
+            cu_seqlens_q = F.pad(actual_seq_lengths_query.to(torch.int32), (1, 0), value=0)
+            lengths = actual_seq_lengths_key.to(torch.int32)
+            _, _, li_op, li_metadata_op = A6DeviceAdaptor._load_cann_lightning_indexer_ops()
+            metadata = li_metadata_op(
+                query.shape[1],
+                key.shape[2],
+                query.shape[-1],
+                topk,
+                cu_seqlens_q=cu_seqlens_q,
+                seqused_k=lengths,
+                batch_size=lengths.numel(),
+                max_seqlen_q=-1,
+                max_seqlen_k=-1,
+                layout_q="TND",
+                layout_k="PA_BBND",
+                mask_mode=3,
+                cmp_ratio=1,
+            )
+            indices, _ = li_op(
+                query,
+                key,
+                weights,
+                topk,
+                cu_seqlens_q=cu_seqlens_q,
+                seqused_k=lengths,
+                block_table=attn_metadata.block_table,
+                metadata=metadata,
+                max_seqlen_q=-1,
+                layout_q="TND",
+                layout_k="PA_BBND",
+                mask_mode=3,
+                cmp_ratio=1,
+                return_value=0,
+            )
+            return indices
+
+        key = kv_cache[indexer_k_cache_idx]
+        key_scale = kv_cache[indexer_scale_cache_idx]
+        if key_scale.dim() == key.dim():
+            if key_scale.shape[-1] != 1:
+                raise ValueError(
+                    "Expected trailing singleton scale dim when key_scale rank matches key rank, "
+                    f"got key={tuple(key.shape)}, key_scale={tuple(key_scale.shape)}"
+                )
+            key_scale = key_scale.squeeze(-1)
+        if q_li_shape_ori is None or q_li_scale is None:
+            raise ValueError("A6 C8 quant_lightning_indexer requires q_li_shape_ori and q_li_scale.")
+        query = q_li.view(q_li_shape_ori)
+        query_scale = q_li_scale.view(q_li_shape_ori[:-1])
+        cu_seqlens_q = F.pad(actual_seq_lengths_query.to(torch.int32), (1, 0), value=0)
+        seqused_k = actual_seq_lengths_key
+
+        quant_mode = A6DeviceAdaptor.get_dsa_indexer_quant_mode()
+        metadata = A6DeviceAdaptor.get_dsa_lightning_indexer_metadata_op(
+            num_heads_q=query.shape[1],
+            num_heads_k=1,
+            head_dim=query.shape[-1],
+            topk=topk,
+            quant_mode=quant_mode,
+            cu_seqlens_q=cu_seqlens_q,
+            seqused_k=seqused_k,
+            batch_size=seqused_k.shape[0],
+            max_seqlen_q=-1,
+            max_seqlen_k=-1,
+            layout_q="TND",
+            layout_k="PA_BBND",
+            mask_mode=3,
+            cmp_ratio=1,
+        )
+        topk_indices, _ = A6DeviceAdaptor.get_dsa_lightning_indexer_op()(
+            query=query.contiguous(),
+            key=key.contiguous(),
+            weights=weights.to(torch.float32),
+            query_dequant_scale=query_scale,
+            key_dequant_scale=key_scale,
+            topk=topk,
+            quant_mode=quant_mode,
+            cu_seqlens_q=cu_seqlens_q,
+            seqused_k=seqused_k,
+            block_table=attn_metadata.block_table,
+            metadata=metadata,
+            max_seqlen_q=-1,
+            layout_q="TND",
+            layout_k="PA_BBND",
+            mask_mode=3,
+            cmp_ratio=1,
+            return_value=0,
+        )
+        return topk_indices
+
+    @staticmethod
+    def fla_gdn_prefill(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        g: torch.Tensor,
+        beta: torch.Tensor,
+        initial_state: torch.Tensor,
+        scale: float,
+        prebuilt_meta,
+        fused_fwd,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        # A6 shares A5's chunk32/chunk64 metadata selection contract.
+        return A5DeviceAdaptor.fla_gdn_prefill(
+            q, k, v, g, beta, initial_state, scale, prebuilt_meta, fused_fwd
+        )
+
+    # --- decode metadata for the compressed cache ---
+
+    @staticmethod
+    def get_dsa_decode_cu_seqlens_cmp_kv(cmp_kv_tensor):
+        return A5DeviceAdaptor.get_dsa_decode_cu_seqlens_cmp_kv(cmp_kv_tensor)
+
+    @staticmethod
+    def get_dsa_decode_cu_seqlens_ori_kv(
+        decode_ratio_to_sas_metadata, cache_key, seq_lens, num_decodes, zero_i32, fallback_cu_seqlens
+    ):
+        return A5DeviceAdaptor.get_dsa_decode_cu_seqlens_ori_kv(
+            decode_ratio_to_sas_metadata, cache_key, seq_lens, num_decodes, zero_i32, fallback_cu_seqlens
+        )
+
+
 class Ascend310PDeviceAdaptor(BaseDeviceAdaptor):
     @classmethod
     def reshape_and_cache(
@@ -2273,6 +2678,7 @@ def get_device_adaptor() -> type["BaseDeviceAdaptor"]:
     adaptor_by_family = {
         DeviceAdaptorFamily.STANDARD: BaseDeviceAdaptor,
         DeviceAdaptorFamily.FP8_OPTIMIZED: A5DeviceAdaptor,
+        DeviceAdaptorFamily.A6: A6DeviceAdaptor,
         DeviceAdaptorFamily.COMPATIBILITY: Ascend310PDeviceAdaptor,
     }
     return adaptor_by_family[get_current_hardware_profile().device_adaptor_family]

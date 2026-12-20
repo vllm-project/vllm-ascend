@@ -35,6 +35,7 @@ from vllm.model_executor.layers.fused_moe import FusedMoEConfig, FusedMoEMethodB
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
+from vllm_ascend.device import cann_nn_ops
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_shared_expert_tp_group
 from vllm_ascend.lora.fused_moe import has_lora
@@ -196,6 +197,10 @@ class AscendSharedExperts:
         self.is_sequence_parallel = moe_config.is_sequence_parallel
         self.situ_activation = layer.act_fn if isinstance(layer.act_fn, SituAndMul) else None
         self.quant_type = quant_type
+        if get_current_hardware_profile().supports(HardwareCapability.SWIGLU_GROUP_QUANT_DELIVERED):
+            # Import the delivered cann_ops_nn package before graph capture so
+            # the first forward does not compile/import it inside a captured region.
+            cann_nn_ops.warmup_cann_nn_ops()
         self.lora_context = None
         ascend_config = get_ascend_config()
         self.multistream_overlap = ascend_config.multistream_overlap_shared_expert
@@ -1300,12 +1305,8 @@ class AscendSharedExperts:
                 dst_type=SITU_MX_DST_TYPE_E4M3FN,
             )
         else:
-            quantized_x, swiglu_out_scale, _ = torch.ops._C_ascend.npu_swiglu_group_quant(
+            quantized_x, swiglu_out_scale, _ = self._swiglu_group_quant(
                 submitted_gate_up.gate_up,
-                topk_weight=None,
-                group_index=None,
-                dst_type=torch.float8_e4m3fn,
-                quant_mode=2,
                 clamp_value=self.swiglu_limit,
             )
         self._wait_for_routed_stage(
@@ -1336,6 +1337,20 @@ class AscendSharedExperts:
 
         down_proj = self.layer.down_proj
         scheme = getattr(getattr(down_proj, "quant_method", None), "quant_method", None)
+        delivered = get_current_hardware_profile().supports(HardwareCapability.SWIGLU_GROUP_QUANT_DELIVERED)
+        # The delivered MX op needs D >= 64 and D % 64 == 0 (256 is the block-FP8
+        # requirement); the in-tree custom op only needs D % 128 == 0. A width
+        # only the custom op accepts must not enter the fusion path when the
+        # delivered op is selected.
+        input_width = gate_up.shape[-1]
+        delivered_alignment = cann_nn_ops.SWIGLU_DELIVERED_MX_INPUT_ALIGNMENT
+        if delivered:
+            fused_activation_available = input_width >= delivered_alignment and input_width % delivered_alignment == 0
+        else:
+            fused_activation_available = (
+                input_width % SWIGLU_MX_INPUT_ALIGNMENT == 0
+                and hasattr(torch.ops._C_ascend, "npu_swiglu_group_quant")
+            )
         # Prepared input bypasses the scheme's input padding and quantization.
         # Limit fusion to the existing kernel's BF16/default-MX contract.
         return (
@@ -1349,19 +1364,48 @@ class AscendSharedExperts:
             and gate_up.dtype == torch.bfloat16
             and gate_up.ndim == 2
             and gate_up.shape[-1] > 0
-            and gate_up.shape[-1] % SWIGLU_MX_INPUT_ALIGNMENT == 0
-            and hasattr(torch.ops._C_ascend, "npu_swiglu_group_quant")
+            and fused_activation_available
         )
 
-    def _prepare_w8a8_mxfp_down_input(self, gate_up: torch.Tensor) -> LinearInput:
-        """Try fused SwiGLU/MX quant, otherwise use the scheme's preparation."""
-        if self._can_fuse_w8a8_mxfp_activation(gate_up):
-            quantized_x, scale, _ = torch.ops._C_ascend.npu_swiglu_group_quant(
+    @staticmethod
+    def _swiglu_group_quant(gate_up: torch.Tensor, *, clamp_value: float):
+        """Fused SwiGLU+MX quant: delivered cann_ops_nn op on A6, in-tree custom elsewhere.
+
+        Falls back to the in-tree custom op when the delivered MX constraint
+        on D does not hold (D must be >= 64 and D % 64 == 0). Callers pass a
+        2-D ``gate_up``, so the delivered operator's rank constraint is already
+        satisfied and only D alignment selects the fallback.
+        """
+        input_width = gate_up.shape[-1]
+        delivered_alignment = cann_nn_ops.SWIGLU_DELIVERED_MX_INPUT_ALIGNMENT
+        use_delivered = (
+            get_current_hardware_profile().supports(HardwareCapability.SWIGLU_GROUP_QUANT_DELIVERED)
+            and input_width >= delivered_alignment
+            and input_width % delivered_alignment == 0
+        )
+        if use_delivered:
+            return cann_nn_ops.swiglu_group_quant(
                 gate_up,
                 topk_weight=None,
                 group_index=None,
                 dst_type=torch.float8_e4m3fn,
                 quant_mode=SWIGLU_MX_QUANT_MODE,
+                clamp_value=clamp_value,
+            )
+        return torch.ops._C_ascend.npu_swiglu_group_quant(
+            gate_up,
+            topk_weight=None,
+            group_index=None,
+            dst_type=torch.float8_e4m3fn,
+            quant_mode=SWIGLU_MX_QUANT_MODE,
+            clamp_value=clamp_value,
+        )
+
+    def _prepare_w8a8_mxfp_down_input(self, gate_up: torch.Tensor) -> LinearInput:
+        """Try fused SwiGLU/MX quant, otherwise use the scheme's preparation."""
+        if self._can_fuse_w8a8_mxfp_activation(gate_up):
+            quantized_x, scale, _ = self._swiglu_group_quant(
+                gate_up,
                 clamp_value=0.0,
             )
             return PreparedLinearInput(quantized_x, scale, gate_up.dtype)

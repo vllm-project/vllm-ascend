@@ -24,8 +24,10 @@ from vllm.config import get_current_vllm_config
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
+from vllm_ascend.device import cann_nn_ops
+from vllm_ascend.device.device_config import AscendDeviceType, get_ascend_device_type
 from vllm_ascend.device.device_op import DeviceOperator
-from vllm_ascend.device.hardware_profile import WeightFormat
+from vllm_ascend.device.hardware_profile import HardwareCapability, WeightFormat, get_current_hardware_profile
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_fused_experts_input
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
 from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import DeepGemmPackedWeights
@@ -35,7 +37,7 @@ from vllm_ascend.ops.fused_moe.routed_experts import (
     EplbExpertTensorList,
 )
 from vllm_ascend.quantization.nz import NzCastSpec, fp4_packed_nz, fp4_semantic_nz
-from vllm_ascend.utils import FP8_METHOD, dispose_tensor, is_deepseek_v41
+from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ, FP8_METHOD, dispose_tensor, is_deepseek_v41
 
 from ..base import (
     AscendLinearScheme,
@@ -186,6 +188,10 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
             if self.group_size == 32 and is_deepseek_v41(text)
             else None
         )
+        if get_current_hardware_profile().supports(HardwareCapability.SWIGLU_GROUP_QUANT_DELIVERED):
+            # Import the delivered cann_ops_nn package before graph capture so
+            # the first forward does not compile/import it inside a captured region.
+            cann_nn_ops.warmup_cann_nn_ops()
 
     def validate_weight_shapes(self, layer: torch.nn.Module, intermediate_size_per_partition: int) -> None:
         # With 32-channel MXFP groups, routed GMM2 requires a reduction width
@@ -398,8 +404,24 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
             if self._is_situ(layer):
                 # The native GMSQ schema requires FP4 semantic dtype metadata.
                 w13 = w13.view(torch.float4_e2m1fn_x2)
-            layer.w13_weight.data = self._w13_cast_spec(layer).cast(w13)
-            layer.w2_weight.data = fp4_packed_nz().cast(layer.w2_weight.data)
+            if get_ascend_device_type() == AscendDeviceType.A6:
+                # Bare NZ cast: grouped-matmul tiling derives C0 from the tensor's
+                # own dtype. The customize_dtype/input_dtype hints make the packed
+                # FP4 weight look 8-bit, so the NZ weight comes out with C0=32 and
+                # aclnnGroupedMatmulWeightNz rejects it on A6 (EZ1001: "The C0 of
+                # weight with NZ format should be [64], but the actual value is
+                # [32]"). Cast the byte payload (uint8 view) instead; a bare cast
+                # of the FP4 semantic view trips aclnnNpuFormatCast's
+                # "not support recovery format" branch.
+                layer.w13_weight.data = torch_npu.npu_format_cast(
+                    layer.w13_weight.data.view(torch.uint8), ACL_FORMAT_FRACTAL_NZ
+                )
+                layer.w2_weight.data = torch_npu.npu_format_cast(
+                    layer.w2_weight.data.view(torch.uint8), ACL_FORMAT_FRACTAL_NZ
+                )
+            else:
+                layer.w13_weight.data = self._w13_cast_spec(layer).cast(w13)
+                layer.w2_weight.data = fp4_packed_nz().cast(layer.w2_weight.data)
             layer.w13_weight.data = layer.w13_weight.data.transpose(1, 2)
             layer.w2_weight.data = layer.w2_weight.data.transpose(1, 2)
             layer.w13_weight_scale.data = layer.w13_weight_scale.data.transpose(-3, -2)
@@ -524,14 +546,30 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
             group_index = mlp_compute_input.group_list[-1:]
         else:
             group_index = cumsum_group_list(mlp_compute_input.group_list, mlp_compute_input.group_list_type, 1)
-        hidden_states, out_scale, _ = torch.ops._C_ascend.npu_swiglu_group_quant(
-            hidden_states,
-            topk_weight=None,
-            group_index=group_index,
-            dst_type=torch.float8_e4m3fn,
-            quant_mode=2,
-            clamp_value=mlp_compute_input.swiglu_limit,
-        )
+        input_width = hidden_states.shape[-1]
+        delivered_alignment = cann_nn_ops.SWIGLU_DELIVERED_MX_INPUT_ALIGNMENT
+        if (
+            get_current_hardware_profile().supports(HardwareCapability.SWIGLU_GROUP_QUANT_DELIVERED)
+            and input_width >= delivered_alignment
+            and input_width % delivered_alignment == 0
+        ):
+            hidden_states, out_scale, _ = cann_nn_ops.swiglu_group_quant(
+                hidden_states,
+                topk_weight=None,
+                group_index=group_index,
+                dst_type=torch.float8_e4m3fn,
+                quant_mode=2,
+                clamp_value=mlp_compute_input.swiglu_limit,
+            )
+        else:
+            hidden_states, out_scale, _ = torch.ops._C_ascend.npu_swiglu_group_quant(
+                hidden_states,
+                topk_weight=None,
+                group_index=group_index,
+                dst_type=torch.float8_e4m3fn,
+                quant_mode=2,
+                clamp_value=mlp_compute_input.swiglu_limit,
+            )
         return hidden_states, maybe_normalize_mxfp_scale_layout(out_scale)
 
     def apply_gmm1(self, mlp_compute_input: MoEMlpComputeInput):

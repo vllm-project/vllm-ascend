@@ -2229,3 +2229,10 @@ def _is_glm_model(model_config) -> bool:
     hf_text_config = getattr(model_config, "hf_text_config", None)
     model_type = getattr(hf_text_config, "model_type", "") or ""
     return "glm" in str(model_type).lower()
+
+
+def rms_norm_gamma(weight: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+    """Gamma in a dtype aclnnRmsNorm accepts beside x (fp32 stays; else follow x)."""
+    if weight.dtype == torch.float32 or weight.dtype == x.dtype:
+        return weight
+    return weight.to(x.dtype)
