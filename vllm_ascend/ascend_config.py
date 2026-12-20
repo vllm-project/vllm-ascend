@@ -545,6 +545,7 @@ class AscendConfig:
             "enable_kv_nz": false,
             "kv_trace": {"enabled": false, "action": "log"},
             "kv_pool_range_debug": false,
+            "kv_pool_get_merge_layers": 1,
             "sfa_dcp_force_tmajor_restore": false,
             "enable_force_eplb": false,
             "enable_pcp_o_proj_weight_sharding": true,
@@ -680,6 +681,7 @@ class AscendConfig:
     enable_kv_nz: bool = False
     kv_trace: KVTraceConfig = dataclasses.field(default_factory=KVTraceConfig)
     kv_pool_range_debug: bool = False
+    kv_pool_get_merge_layers: int = Field(default=1, ge=1, strict=True)
     sfa_dcp_force_tmajor_restore: bool = False
     enable_force_eplb: bool = False
     enable_pcp_o_proj_weight_sharding: bool = True

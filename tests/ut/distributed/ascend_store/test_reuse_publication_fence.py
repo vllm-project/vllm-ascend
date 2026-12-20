@@ -64,6 +64,7 @@ class TestReusePublicationFence(unittest.TestCase):
                     worker.use_layerwise = True
                     worker.use_kvpp = False
                     worker.use_layerwise_transfer = transfer
+                    worker.use_block_key_layerwise = not transfer
                     worker.layerwise_offload = reuse
                     worker.pcp_size = pcp_size
                     worker.tp_size = tp_size

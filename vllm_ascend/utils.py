@@ -26,6 +26,7 @@ import os
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from functools import lru_cache
+from importlib.util import find_spec
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -547,6 +548,26 @@ def bootstrap_custom_op_env(*, include_vendor_lib: bool = False) -> None:
         vendor_lib_path = os.path.join(vendor_path, "op_api", "lib")
         if os.path.exists(vendor_lib_path):
             _prepend_env_path("LD_LIBRARY_PATH", vendor_lib_path)
+
+
+@lru_cache(maxsize=1)
+def bootstrap_flashinfer_op_env() -> None:
+    """Import flashinfer before CANN snapshots ``ASCEND_CUSTOM_OPP_PATH``.
+
+    The wheel registers its vendor directories at import time, but CANN
+    reads the variable once at the first NPU call -- the attention path's
+    lazy import is too late. No-op when the wheel is absent.
+    """
+    try:
+        if find_spec("flashinfer") is None:
+            return
+        import flashinfer  # noqa: F401
+    except Exception:
+        logger.warning(
+            "flashinfer package found but failed to import; "
+            "the INT8 KV cache (C8) path will not be available. "
+            "Fix or uninstall the flashinfer package if this is unexpected."
+        )
 
 
 def _custom_pad(x, pad_dims):

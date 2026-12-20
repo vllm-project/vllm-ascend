@@ -51,6 +51,7 @@ import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
 from tests.ut.distributed.ascend_store.cache_config_helpers import make_resolved_cache_config
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import create_kv_pool_scheduler
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import backend_map, get_backend_class
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import BatchResultShapeError
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator import AscendStoreCoordinator
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.dspark_prefix_cache import DSparkPrefixKeys
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.in_flight_save_blocks import InFlightSaveBlockTracker
@@ -60,7 +61,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import MEMCACHE_SSD_HIT_GVA
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_scheduler import LayerwiseKVPoolScheduler
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key import get_zmq_rpc_path_lookup
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key import RESP_ERR, get_zmq_rpc_path_lookup
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     AscendConnectorMetadata,
     AscendStoreKVConnectorWorkerMetadata,
@@ -153,6 +154,9 @@ def test_layerwise_readability_probes_all_keys_once_and_folds_variable_width_blo
     assert scheduler._query_layerwise_block_hits([]) == []
     assert scheduler._query_layerwise_block_hits([["a"], ["b", "c"]]) == [True, False]
     probe.assert_called_once_with(["a", "b", "c"])
+
+    probe.side_effect = BatchResultShapeError("invalid states")
+    assert scheduler._query_layerwise_block_hits([["a"], ["b", "c"]]) == [False, False]
 
 
 @pytest.mark.parametrize("dspark", [False, True])
@@ -642,6 +646,43 @@ class TestKVPoolScheduler(unittest.TestCase):
         )
         self.assertEqual(scheduler.swa_group_ids, set())
 
+    def test_mooncake_next_chunk_skips_only_complete_pool_hits(self):
+        config = self._make_config(extra_config={"backend": "mooncake", "use_layerwise": True})
+        scheduler = create_kv_pool_scheduler(
+            config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=True
+        )
+        tokens = list(range(80))
+        request = MagicMock(block_hashes=[b"a", b"b", b"c", b"d", b"e"], all_token_ids=tokens)
+        for hit, stored, prior, expected in (
+            (32, None, 0, 32),
+            (31, None, 0, 16),
+            (32, 0, 0, 0),
+            (64, None, 0, 48),
+            (16, None, 32, 32),
+        ):
+            with self.subTest(hit=hit, stored=stored, prior=prior):
+                tracker = RequestTracker(
+                    "r1", 48, allocated_block_ids=[[1, 2, 3, 4, 5]], num_prompt_tokens=80, num_saved_tokens=prior
+                )
+                load = LoadSpec(0, hit, True, kvpool_store_skip_tokens=stored)
+                first = scheduler._build_req_meta(tracker, request, load, tokens, False)
+                self.assertFalse(first.can_save)
+                tracker.token_len = 80
+                second = scheduler._build_req_meta(tracker, request, None, tokens, False)
+                self.assertTrue(second.can_save)
+                self.assertEqual((second.save_start_token, second.save_end_token), (expected, 80))
+
+    def test_unloadable_hit_does_not_skip_put(self):
+        config = self._make_config(extra_config={"backend": "mooncake", "use_layerwise": True})
+        scheduler = create_kv_pool_scheduler(
+            config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=True
+        )
+        tracker = RequestTracker("r1", 48, allocated_block_ids=[[1, 2, 3]], num_prompt_tokens=48)
+        request = MagicMock(block_hashes=[b"a", b"b", b"c"])
+        meta = scheduler._build_req_meta(tracker, request, LoadSpec(0, 32, False), list(range(48)), False)
+        self.assertTrue(meta.can_save)
+        self.assertEqual(meta.save_start_token, 0)
+
     def test_mooncake_layerwise_hit_requires_every_saving_rank(self):
         config = self._make_config(extra_config={"backend": "mooncake", "use_layerwise": True})
         config.parallel_config.tensor_parallel_size = 2
@@ -1114,6 +1155,60 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
         scheduler, _, sched_output = self._new_request_step(self._make_config())
         meta = self._build_connector_meta(scheduler, sched_output)
         self.assertTrue(len(meta.requests) >= 1)
+
+    def _make_async_load_output(self):
+        # r1 is waiting for an async remote load, so it is not part of this
+        # scheduler step and Core exposes no current block table for it.
+        sched_output = MagicMock()
+        sched_output.finished_req_ids = set()
+        sched_output.preempted_req_ids = set()
+        sched_output.scheduled_new_reqs = []
+        sched_output.num_scheduled_tokens = {}
+        sched_output.scheduled_cached_reqs.req_ids = []
+        sched_output.scheduled_cached_reqs.new_block_ids = []
+        sched_output.kv_connector_block_state = KVConnectorBlockState(
+            req_ids=set(),
+            resolve_block_ids=lambda req_id: None,
+            boundary_state_offloads={},
+        )
+        return sched_output
+
+    def _make_async_load_scheduler(self, can_load):
+        config = self._make_config(kv_role="kv_consumer")
+        scheduler = KVPoolScheduler(config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False)
+        request = MagicMock()
+        request.request_id = "r1"
+        request.prompt_token_ids = list(range(32))
+        request.num_prompt_tokens = 32
+        request.num_computed_tokens = 0
+        request.all_token_ids = list(range(32))
+        request.block_hashes = [b"h0", b"h1"]
+        scheduler._unfinished_requests["r1"] = (request, [[0, 1]])
+        scheduler.load_specs["r1"] = LoadSpec(0, 32, can_load=can_load)
+        return scheduler
+
+    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
+    def test_async_load_without_loadable_spec_emits_no_save(self, mock_client_cls):
+        # MultiConnector forwards external tokens only to the selected loader, so
+        # a kv_consumer keeps a retained LoadSpec with can_load=False. That spec
+        # must never turn into a save job: #21167 asserts every can_save meta has
+        # a current Core block table, which an unscheduled request does not have.
+        scheduler = self._make_async_load_scheduler(can_load=False)
+
+        meta = scheduler.build_connector_meta(self._make_async_load_output())
+
+        self.assertFalse(any(req.can_save for req in meta.requests))
+        self.assertFalse(any(req.load_spec is not None for req in meta.requests))
+
+    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
+    def test_async_load_with_loadable_spec_still_dispatches_load(self, mock_client_cls):
+        scheduler = self._make_async_load_scheduler(can_load=True)
+
+        meta = scheduler.build_connector_meta(self._make_async_load_output())
+
+        loads = [req for req in meta.requests if req.load_spec is not None]
+        self.assertEqual(len(loads), 1)
+        self.assertFalse(any(req.can_save for req in meta.requests))
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
     def test_build_connector_meta_same_step_preempt_and_resume(self, mock_client_cls):
@@ -2944,9 +3039,10 @@ def test_lookup_returns_length_and_tail_boundaries(mock_context_cls, mock_make_s
     config.parallel_config.data_parallel_index = 0
     config.kv_transfer_config.kv_connector_extra_config = {}
     socket = mock_make_socket.return_value
-    socket.recv_multipart.return_value = MsgpackEncoder().encode((32, boundaries))
+    socket.recv_multipart.side_effect = [[RESP_ERR], MsgpackEncoder().encode((32, boundaries))]
     client = LookupKeyClient(config)
     try:
+        assert client.lookup(48, [b"hash"], [0, 1]) == StoreLookupResult(0)
         assert client.lookup(48, [b"hash"], [0, 1], hbm_hit_tokens=16) == StoreLookupResult(32, boundaries)
     finally:
         client.close()
