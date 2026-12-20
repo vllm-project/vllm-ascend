@@ -4,6 +4,8 @@
 using namespace AscendC;
 using namespace moon;
 namespace {
+constexpr int deviceTiles = 8;
+constexpr int deviceSpan = scanWidth / deviceTiles;
 constexpr int pairs = 32;
 constexpr int pairWords = lanes * pairs * 2;
 constexpr int scratchWords = pairWords;
@@ -24,8 +26,8 @@ constexpr int limitsOffset = rankedOffset + 4 * pairs * 2;
 constexpr int vectorWords = 256 / sizeof(float);
 constexpr int flagOffset = limitsOffset + vectorWords;
 constexpr int tileOffset = flagOffset + vectorWords;
-constexpr int finishBufferWords = tileOffset + span;
-static_assert(scratchBytes <= 9216 && span <= 16384);
+constexpr int finishBufferWords = tileOffset + deviceSpan;
+static_assert(scratchBytes <= 9216 && deviceSpan % dmaWords == 0 && scanWidth % deviceTiles == 0);
 __aicore__ inline float rankLane(int lane, ScanQueue& in, LocalTensor<float> rankedPairs) {
     auto mergedGroups = rankedPairs[scanMergeOffset];
     auto selectedScores = rankedPairs[scoresOffset];
@@ -190,7 +192,7 @@ __aicore__ inline void finishLane(GM_ADDR input, GM_ADDR scratch, GM_ADDR output
     auto load = in.AllocTensor<float>();
     DataCopy(load, ws, scratchWords);
     in.EnQue(load);
-    Duplicate(outputTile, maskValue, span);
+    Duplicate(outputTile, maskValue, deviceSpan);
     auto data = in.DeQue<float>();
     Duplicate(limits, maskValue, vectorWords);
     mergeFour<pairs, 8>(mergeInput, data);
@@ -222,24 +224,24 @@ __aicore__ inline void finishLane(GM_ADDR input, GM_ADDR scratch, GM_ADDR output
             DataCopy(packet, ranked, 2 * pairs);
         }
     }
-    for (int tile = lane; count && tile < outputTiles; tile += writers) {
-        int start = tile * span;
+    for (int tile = lane; count && tile < deviceTiles; tile += writers) {
+        int start = tile * deviceSpan;
         if (tile != lane) {
             // Finish reading the previous DMA source before reusing it.
             SetFlag<HardEvent::MTE3_V>(0);
             WaitFlag<HardEvent::MTE3_V>(0);
-            Duplicate(outputTile, maskValue, span);
+            Duplicate(outputTile, maskValue, deviceSpan);
             SetFlag<HardEvent::V_S>(0);
             WaitFlag<HardEvent::V_S>(0);
         }
         for (int i = 0; i < count; i++) {
             uint32_t off = ranked.ReinterpretCast<uint32_t>().GetValue(2 * i + 1) - start;
-            if (off < span)
+            if (off < deviceSpan)
                 outputTile.SetValue(off, ranked.GetValue(i * 2));
         }
         SetFlag<HardEvent::S_MTE3>(0);
         WaitFlag<HardEvent::S_MTE3>(0);
-        DataCopyPad(dst[start], outputTile, DataCopyExtParams(1, span * 4, 0, 0, 0));
+        DataCopy(dst[start], outputTile, deviceSpan);
     }
     in.FreeTensor(data);
 }
@@ -273,9 +275,9 @@ extern "C" int launch_moon_scan(uint8_t *input, uint8_t *output, uint8_t *status
         return -1;
     auto scratch = status + statusWords * sizeof(uint32_t) * rows;
     uint32_t capacity = blocks < rows ? 1 : blocks / rows;
-    if (capacity > outputTiles) capacity = outputTiles;
-    uint32_t tiles = (outputTiles + capacity - 1) / capacity;
-    uint32_t writers = (outputTiles + tiles - 1) / tiles;
+    if (capacity > deviceTiles) capacity = deviceTiles;
+    uint32_t tiles = (deviceTiles + capacity - 1) / capacity;
+    uint32_t writers = (deviceTiles + tiles - 1) / tiles;
     uint32_t finishBlocks = blocks < writers * rows ? blocks : writers * rows;
     moon_device_scan<<<blocks, nullptr, stream>>>(input, scratch, rows);
     moon_device_finish<<<finishBlocks, nullptr, stream>>>(input, scratch, output, status, ks, ps ? ps : ks,
