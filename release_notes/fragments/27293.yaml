@@ -1,0 +1,9 @@
+pr: 27293
+entries:
+  - category: performance
+    text: >-
+      Added the l2norm_fwd_dual primitive for q/k L2 normalization: both
+      tensors are normalized in one launch with a fully parallel grid, giving
+      about 1.076x at the operator level and about 0.6 ms lower end-to-end time
+      at T=8192 on Ascend 910B4. Existing callers are unchanged in this release
+      and keep using l2norm_fwd until they adopt the new wrapper.
