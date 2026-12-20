@@ -1,0 +1,7 @@
+pr: 27269
+entries:
+  - category: bugfix
+    text: >-
+      Users running Model Runner V2 with EPLB and redundant experts
+      (`--eplb-config.num-redundant-experts > 0`) on Ascend A2, A6, or 310P
+      no longer hit silent output corruption on AllGather MoE paths.
