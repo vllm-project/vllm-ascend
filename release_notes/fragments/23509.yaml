@@ -1,0 +1,13 @@
+pr: 23509
+entries:
+  - category: bugfix
+    text: >-
+      Fixed unnecessary single-slot LoRA (`--max-loras 1`) decode overhead under
+      Model Runner V2 with `FULL_DECODE_ONLY` ACLGraph replay and `torch.compile`:
+      eligible LoRA batches now use the fused Triton LoRA fast path instead of
+      falling back to packed matmul, and base-only batches skip adapter compute
+      during graph replay. On single-card Ascend A2 serving Qwen2.5-7B-Instruct
+      (BF16, rank-16 QKV LoRA), pure-base decode TPOT p50 decreased by
+      10.9%-12.7% at six tested concurrency levels from 1 to 64, with no
+      configuration changes required.
+    hardware: [A2, A3]

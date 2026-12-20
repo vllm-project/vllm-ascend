@@ -1,5 +1,7 @@
 # Prepare inputs for model forwarding
 
+This document explains how vLLM obtains the model inputs (token IDs and token positions) and their corresponding attention metadata during a model forward pass, and is intended for developers who need to understand or contribute to the inputs preparation logic.
+
 ## Purpose
 
 Information required to perform model forward pass:
@@ -33,7 +35,7 @@ The workflow of obtaining inputs:
 
 3. Get `Token IDs`: using token indices to retrieve the Token IDs from **token id table**.
 
-At last, these `Token IDs` are required to be fed into a model, and `positions` should also be sent into the model to create `RoPE` (Rotary positional embedding). Both of them are the inputs of the model.
+At last, these `Token IDs` are required to be fed into a model, and `positions` should also be sent into the model to create `RoPE` (Rotary Position Embedding). Both of them are the inputs of the model.
 
 **Note**: The `Token IDs` are the inputs of a model, so we also call them `Input IDs`.
 
@@ -59,7 +61,7 @@ There are mainly three types of variables.
 - request level: represents one attribute of each scheduled request, whose length usually is the number of scheduled requests. (`query start location` is a special case, which has one more element.)
 - system level:
   1. **Token IDs table**: stores the token IDs (i.e. the inputs of a model) of each request. The shape of this table is `(max num request, max model len)`. Here, `max num request` is the maximum count of concurrent requests allowed in a forward batch and `max model len` is the maximum token count that can be handled at one request sequence in this model.
-  2. **Block table**: translates the logical address (within its sequence) of each block to its global physical address in the device's memory. The shape of this table is `(max num request, max model len / block size)`
+  2. **Block table**: translates the logical address (within its sequence) of each block to its global physical address in the device's memory. The shape of this table is `(max num request, max model len / block size)`.
 
 **Note**: Both of these two tables come from the `_update_states` method before **preparing inputs**. You can take a look if you need more inspiration.
 
@@ -68,7 +70,7 @@ There are mainly three types of variables.
 Simply put, a `token ID` is an **integer** (usually `int32`), which represents a token.
 Example of `Token ID`:
 
-```shell
+```text
 | Token ID     | Token         | 
 |--------------|---------------|
 | 0            | [PAD]         |
@@ -120,7 +122,7 @@ Why are these `T_2_5`, `T_2_6`, `T_2_7` in this table without being scheduled?
 
 - We fill all Token IDs in one request sequence to this table at once, but we only retrieve the tokens we scheduled this time. Then we retrieve the remaining Token IDs next time.
 
-```shell
+```text
 | T_0_0 | T_0_1 | T_0_2 |   ?   |   ?   |   ?   |   ?   |   ?   |   ?   |   ?   |   ?   |   ?   |
 | T_1_0 | T_1_1 |   ?   |   ?   |   ?   |   ?   |   ?   |   ?   |   ?   |   ?   |   ?   |   ?   |
 | T_2_0 | T_2_1 | T_2_2 | T_2_3 | T_2_4 | T_2_5 | T_2_6 | T_2_7 |   ?   |   ?   |   ?   |   ?   |
@@ -140,7 +142,7 @@ So `token indices` = `[0 + 0 * M, 1 + 0 * M, 2 + 0 * M, 0 + 1 * M, 1 + 1 * M, 0 
 
 We use `token indices` to select out the corresponding `Input IDs` from the token table. The pseudocode is as follows:
 
-```shell
+```python
 input_ids = token_table[token_indices]
 ```
 
@@ -152,7 +154,7 @@ As mentioned before, we refer to these `Token IDs` as `Input IDs`.
 
 In the current **Block Table**, we use the first block (i.e. block_0) to mark the unused block. The shape of the block is `(max num request, max model len / block size)`, where `max model len / block size = 12 / 2 = 6`.
 
-```shell
+```text
 | 1  | 2  | 0  | 0  | 0  | 0  |
 | 3  | 0  | 0  | 0  | 0  | 0  |
 | 4  | 5  | 6  | 0  | 0  | 0  |
@@ -164,7 +166,7 @@ In the current **Block Table**, we use the first block (i.e. block_0) to mark th
 
 The KV cache block in the device memory is like:
 
-```shell
+```text
 | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | ...... 
 ```
 
@@ -219,7 +221,7 @@ Scheduled token of each request: `{'0': 1, '1': 1, '2': 3}`
 
       Current **Token IDs table**:
 
-      ```shell
+      ```text
       | T_0_0 | T_0_1 | T_0_2 | T_0_3 |   ?   |   ?   |   ?   |   ?   |   ?   |   ?   |   ?   |   ?   |
       | T_1_0 | T_1_1 | T_1_2 |   ?   |   ?   |   ?   |   ?   |   ?   |   ?   |   ?   |   ?   |   ?   |
       | T_2_0 | T_2_1 | T_2_2 | T_2_3 | T_2_4 | T_2_5 | T_2_6 | T_2_7 |   ?   |   ?   |   ?   |   ?   |
@@ -240,7 +242,7 @@ We allocate the blocks `7` and `8` to `request_1` and `request_2` respectively, 
 
 Current **Block Table**:
 
-```shell
+```text
 | 1  | 2  | 0  | 0  | 0  | 0  |
 | 3  | 7  | 0  | 0  | 0  | 0  |
 | 4  | 5  | 6  | 8  | 0  | 0  |
@@ -252,7 +254,7 @@ Current **Block Table**:
 
 KV cache block in the device memory:
 
-```shell
+```text
 | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | ...... 
 ```
 
