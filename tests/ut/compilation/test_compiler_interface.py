@@ -160,3 +160,136 @@ def test_patch_restored_after_compile_failure(monkeypatch, cache_dir):
         )
 
     assert Compiler._get_compiled_gm is original
+
+
+def test_disable_static_kernel_compile_cache_forwarded_when_supported():
+    vllm_config = SimpleNamespace(
+        compilation_config=SimpleNamespace(
+            cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+            cudagraph_capture_sizes=[1, 2],
+        ),
+    )
+    ascend_compilation_config = SimpleNamespace(enable_static_kernel=True, enable_super_kernel=False)
+    captured: dict = {}
+
+    def process_kwargs_options(config, payload):
+        captured.clear()
+        captured.update(payload["options"])
+
+    with (
+        patch("vllm_ascend.compilation.compiler_interface._compute_decode_cudagraph_batch_sizes", return_value=[1, 2]),
+        patch("vllm_ascend.compilation.compiler_interface.envs.VLLM_DISABLE_COMPILE_CACHE", True),
+    ):
+        _configure_backend(
+            SimpleNamespace(disable_static_kernel_compile_cache=False),
+            ascend_compilation_config,
+            vllm_config,
+            process_kwargs_options,
+        )
+        assert captured["disable_static_kernel_compile_cache"] is True
+
+        # Older npugraph_ex CompilerConfig without this attribute must stay compatible.
+        _configure_backend(
+            SimpleNamespace(),
+            ascend_compilation_config,
+            vllm_config,
+            process_kwargs_options,
+        )
+        assert "disable_static_kernel_compile_cache" not in captured
+
+
+def test_static_kernel_compile_jobs_forwarded_and_compat_guarded():
+    vllm_config = SimpleNamespace(
+        compilation_config=SimpleNamespace(
+            cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+            cudagraph_capture_sizes=[1, 2],
+        ),
+    )
+    ascend_compilation_config = SimpleNamespace(
+        enable_static_kernel=True,
+        enable_super_kernel=False,
+        static_kernel_compile_jobs=16,
+    )
+    captured: dict = {}
+
+    def process_kwargs_options(config, payload):
+        captured.clear()
+        captured.update(payload["options"])
+
+    with (
+        patch("vllm_ascend.compilation.compiler_interface._compute_decode_cudagraph_batch_sizes", return_value=[1, 2]),
+        patch("vllm_ascend.compilation.compiler_interface.logger.warning_once") as mock_warn,
+    ):
+        _configure_backend(
+            SimpleNamespace(static_kernel_compile_jobs=None),
+            ascend_compilation_config,
+            vllm_config,
+            process_kwargs_options,
+        )
+        assert captured["static_kernel_compile_jobs"] == 16
+        mock_warn.assert_not_called()
+
+        # Older npugraph_ex CompilerConfig without this attribute must warn instead of raising.
+        _configure_backend(
+            SimpleNamespace(),
+            ascend_compilation_config,
+            vllm_config,
+            process_kwargs_options,
+        )
+        assert "static_kernel_compile_jobs" not in captured
+        mock_warn.assert_called_once()
+
+
+def test_prepare_static_kernels_forwards_compile_jobs():
+    from vllm_ascend.compilation.static_kernel import prepare_static_kernels
+
+    captured_configs: list[dict] = []
+
+    def fake_compile_static_kernel(collect_fn, config=None):
+        captured_configs.append(dict(config or {}))
+        collect_fn()
+
+    fake_mod = ModuleType("npugraph_ex._acl_concrete_graph.static_kernel")
+    fake_mod.compile_static_kernel = fake_compile_static_kernel  # type: ignore[attr-defined]
+    fake_modules = {
+        "npugraph_ex": ModuleType("npugraph_ex"),
+        "npugraph_ex._acl_concrete_graph": ModuleType("npugraph_ex._acl_concrete_graph"),
+        "npugraph_ex._acl_concrete_graph.static_kernel": fake_mod,
+    }
+
+    with (
+        patch.dict(sys.modules, fake_modules),
+        patch("vllm_ascend.compilation.static_kernel.torch.npu.synchronize"),
+        patch("vllm_ascend.compilation.static_kernel.envs.VLLM_DISABLE_COMPILE_CACHE", True),
+    ):
+        prepare_static_kernels(
+            lambda _mode: None,
+            SimpleNamespace(enable_super_kernel=True, static_kernel_compile_jobs=8),  # type: ignore[arg-type]
+        )
+        prepare_static_kernels(
+            lambda _mode: None,
+            SimpleNamespace(enable_super_kernel=False, static_kernel_compile_jobs=None),  # type: ignore[arg-type]
+        )
+
+    assert captured_configs[0]["static_kernel_compile_jobs"] == 8
+    assert captured_configs[0]["disable_static_kernel_compile_cache"] is True
+    assert "static_kernel_compile_jobs" not in captured_configs[1]
+
+
+def test_ascend_compilation_config_static_kernel_compile_jobs_validation():
+    from pydantic import ValidationError
+
+    from vllm_ascend.ascend_config import AscendCompilationConfig
+
+    mock_profile = MagicMock()
+    mock_profile.supports.return_value = True
+    with patch("vllm_ascend.device.hardware_profile.get_current_hardware_profile", return_value=mock_profile):
+        default_cfg = AscendCompilationConfig()
+        assert default_cfg.static_kernel_compile_jobs is None
+
+        cfg = AscendCompilationConfig(enable_static_kernel=True, static_kernel_compile_jobs=16)
+        assert cfg.static_kernel_compile_jobs == 16
+
+        for bad_val in (0, -4, True, "16"):
+            with pytest.raises(ValidationError):
+                AscendCompilationConfig(enable_static_kernel=True, static_kernel_compile_jobs=bad_val)  # type: ignore[arg-type]

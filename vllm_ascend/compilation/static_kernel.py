@@ -6,6 +6,7 @@ import logging
 import os
 import signal
 from collections.abc import Callable
+from typing import Any
 
 import torch
 from vllm import envs
@@ -70,12 +71,15 @@ def initialize_static_kernel_runtime(vllm_config: VllmConfig, *, capture: bool =
 def prepare_static_kernels(forward_fn: Callable[[CUDAGraphMode], None], config: AscendCompilationConfig) -> None:
     from npugraph_ex._acl_concrete_graph.static_kernel import compile_static_kernel
 
-    options = {
+    options: dict[str, Any] = {
         "force_eager": True,
         "static_kernel_compile": True,
         "super_kernel_optimize": config.enable_super_kernel,
         "disable_static_kernel_compile_cache": envs.VLLM_DISABLE_COMPILE_CACHE,
     }
+    compile_jobs = getattr(config, "static_kernel_compile_jobs", None)
+    if compile_jobs is not None:
+        options["static_kernel_compile_jobs"] = compile_jobs
     forward_started = False
 
     def collect() -> None:

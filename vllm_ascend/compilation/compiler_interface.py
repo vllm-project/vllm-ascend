@@ -29,6 +29,7 @@ from torch._dynamo.backends.common import aot_autograd
 from torch._inductor.compile_fx import graph_returns_tuple, make_graph_return_tuple
 from torch._inductor.decomposition import select_decomp_table
 from torch.fx import GraphModule
+from vllm import envs
 from vllm.compilation.compiler_interface import CompilerInterface
 from vllm.config import VllmConfig
 from vllm.config.utils import Range
@@ -143,6 +144,18 @@ def _configure_backend(
                 options["_vllm_aclnn_static_kernel_sym_range"] = _compute_decode_cudagraph_batch_sizes(vllm_config)
             if ascend_compilation_config.enable_super_kernel:
                 options["super_kernel_optimize"] = True
+            if envs.VLLM_DISABLE_COMPILE_CACHE and hasattr(config, "disable_static_kernel_compile_cache"):
+                options["disable_static_kernel_compile_cache"] = True
+            compile_jobs = getattr(ascend_compilation_config, "static_kernel_compile_jobs", None)
+            if compile_jobs is not None:
+                if hasattr(config, "static_kernel_compile_jobs"):
+                    options["static_kernel_compile_jobs"] = compile_jobs
+                else:
+                    logger.warning_once(
+                        "Ignoring static_kernel_compile_jobs=%s because the installed npugraph_ex "
+                        "CompilerConfig does not support it.",
+                        compile_jobs,
+                    )
         process_kwargs_options(config, {"options": options})
     else:
         # torchair (reduce-overhead): use nested config structure directly.
