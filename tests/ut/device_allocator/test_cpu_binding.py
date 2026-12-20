@@ -141,6 +141,23 @@ class TestDeviceInfo(unittest.TestCase):
         )
 
     @patch("vllm_ascend.cpu_binding.execute_command")
+    def test_get_npu_map_info_handles_empty_or_malformed_output(self, mock_execute_command):
+        for name, output in (
+            ("empty", ""),
+            ("missing_header", "Error: npu-smi failed\n"),
+        ):
+            with self.subTest(case=name):
+                mock_execute_command.return_value = (output, 1)
+                with self.assertRaises(RuntimeError):
+                    self.device_info.get_npu_map_info()
+
+        mock_execute_command.return_value = (
+            "NPU ID  Chip ID  Chip Logic ID  Chip Name\ntruncated\n0 0 0 Ascend\n",
+            0,
+        )
+        self.assertEqual(self.device_info.get_npu_map_info(), {"0": {"0": "0"}})
+
+    @patch("vllm_ascend.cpu_binding.execute_command")
     def test_get_running_npus(self, mock_execute_command):
         mock_execute_command.side_effect = [
             ("| NPU Chip | Process id |\n| 0 1 | 1236 | vllm | 56000 |", 0),
@@ -389,6 +406,35 @@ class TestCpuAlloc(unittest.TestCase):
         self.cpu_alloc.device_info.allowed_cpus = [0, 1, 3]
         result = self.cpu_alloc.extend_numa([0, 1])
         self.assertEqual(result, [0, 1, 3])
+
+    def test_extend_numa_non_contiguous_nodes(self):
+        cases = (
+            (
+                "skip_node_1",
+                {0: 0, 1: 0, 4: 2, 5: 2},
+                defaultdict(list, {0: [0, 1], 2: [4, 5]}),
+                [0, 1, 4, 5],
+                [0, 1],
+                [0, 1, 4, 5],
+                {0, 2},
+            ),
+            (
+                "wrap_odd_nodes",
+                {2: 1, 3: 1, 6: 3, 7: 3},
+                defaultdict(list, {1: [2, 3], 3: [6, 7]}),
+                [2, 3, 6, 7],
+                [6, 7],
+                [2, 3, 6, 7],
+                {1, 3},
+            ),
+        )
+        for name, cpu_node, numa_map, allowed_cpus, cpu_list, expected, expected_keys in cases:
+            with self.subTest(case=name):
+                self.cpu_alloc.cpu_node = cpu_node
+                self.cpu_alloc.numa_to_cpu_map = numa_map
+                self.cpu_alloc.device_info.allowed_cpus = allowed_cpus
+                self.assertEqual(self.cpu_alloc.extend_numa(cpu_list), expected)
+                self.assertEqual(set(self.cpu_alloc.numa_to_cpu_map.keys()), expected_keys)
 
     @patch("vllm_ascend.cpu_binding.execute_command")
     def test_build_cpu_node_map(self, mock_execute_command):
