@@ -145,7 +145,8 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
 
     def _bind_sp_aux_projection(self, target_model: torch.nn.Module, draft: torch.nn.Module) -> bool:
         """Move only the replicated, token-wise DFlash FC across the target SP gather."""
-        target = getattr(getattr(target_model, "language_model", target_model), "model", None)
+        language_model = getattr(target_model, "language_model", target_model)
+        target = getattr(language_model, "model", None)
         if not hasattr(target, "sp_aux_projection"):
             return False
 
@@ -158,14 +159,17 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
             return False
         target.sp_aux_projection = None
         config = self.vllm_config
-        parallel = config.parallel_config
+        # DFlash can replace the target's context parallel sizes with its own.
+        parallel = getattr(getattr(language_model, "vllm_config", None), "parallel_config", None)
         project = getattr(draft, "combine_hidden_states", None)
         if (
             not target.is_sequence_parallel
+            or parallel is None
             or parallel.tensor_parallel_size <= 1
             or parallel.pipeline_parallel_size != 1
             or parallel.prefill_context_parallel_size != 1
             or parallel.decode_context_parallel_size != 1
+            or config.parallel_config.decode_context_parallel_size != 1
             or config.lora_config is not None
             or config.kv_transfer_config is not None
             or config.speculative_config is None
