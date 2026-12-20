@@ -185,7 +185,7 @@ For descriptions of the standard `vllm serve` arguments used in the deployment e
 | Single-node, A3 or 950DT products | 133000 |
 | PD colocation, A2 | 133000 |
 | PD disaggregation, A2 | 133000 |
-| Three-host PD with or without KV cache pooling, A3 | 1048576 |
+| Three-host PD with or without KV cache pooling, A3 | 133000 |
 | Three-host PD with or without KV cache pooling, 950DT products | 1048576 |
 | 1M PD disaggregation, A3 or 950DT products ([Section 5.5](#55-1m-token-context-deployment)) | 1048576 |
 
@@ -520,9 +520,9 @@ There are two A2 nodes, DP4 × TP4 / EP16 in total. The following values match t
 
 Each 1P1D deployment has one Prefill service and one distributed Decode service. On A2, Prefill spans two hosts (P1 and P2) and Decode spans four hosts (D1–D4). On A3 and 950DT, Prefill runs on one host and Decode spans two hosts (D1 and D2). All Decode ranks share one data-parallel group, with one HTTP endpoint per rank. The proxy or, on 950DT, MindIE Motor Coordinator routes requests while [Mooncake](../features/pd_disaggregation_mooncake_multi_node.md) transfers the KV cache. Configure the IP addresses and network interfaces for each host before starting the services.
 
-Both 950DT configurations use `MooncakeConnectorV2` for live KV transfer from Prefill to Decode. Choose the configuration that matches your caching needs.
+On A3 and 950DT, both configurations use `MooncakeConnectorV2` for live KV transfer from Prefill to Decode. Choose the configuration that matches your caching needs.
 
-| 950DT deployment | KV pool backend | Storage |
+| A3 or 950DT deployment | KV pool backend | Storage |
 | --- | --- | --- |
 | [Direct PD](#531-direct-pd-disaggregation) | None | NPU KV cache |
 | [PD with Memcache and SSD caching](#54-prefill-decode-disaggregation-with-kv-cache-pool) | `AscendStoreConnector` with `backend=memcache` | NPU KV cache, pooled host memory and SSD |
@@ -531,9 +531,9 @@ Both 950DT configurations use `MooncakeConnectorV2` for live KV transfer from Pr
 
 All three configurations use DSpark with seven draft tokens. Prefill runs the target and draft models in eager mode. Decode uses `FULL_DECODE_ONLY` for the target model. The A2 draft runs eagerly, A3 enables draft graphs, and 950DT uses the default draft execution mode. See [DSpark and KV Cache Configuration](#921-dspark-and-kv-cache-configuration).
 
-The A2 and A3 Decode scripts use the default graph capture limit of 512 tokens per DP engine. With seven draft tokens, that covers up to 64 uniform requests per engine per step (`64 × (1 + 7) = 512`). Each A2 Decode host runs two local DP engines. Size the graph for the batch on one engine. If a full batch of 128 requests needs graph coverage, set `max_cudagraph_capture_size` to `1024` on all four A2 Decode hosts or both A3 Decode hosts. For 950DT, follow the [input-specific Decode settings](#950dt-decode-settings).
+A2 uses the default graph capture limit of 512 tokens per DP engine. A3 sets this limit explicitly. With seven draft tokens, that covers up to 64 uniform requests per engine per step (`64 × (1 + 7) = 512`). Each A2 Decode host runs two local DP engines. Size the graph for the batch on one engine. If a full batch of 128 requests needs graph coverage, set `max_cudagraph_capture_size` to `1024` on all four A2 Decode hosts. The A3 default limits each engine to 64 requests. For 950DT, follow the [input-specific Decode settings](#950dt-decode-settings).
 
-Capturing larger decode shapes can increase HBM usage and reduce the memory available for KV cache. CPU dispatch tests verified graph selection at the two caps. The additional HBM cost and performance impact were not measured on A3, 950DT, or A2 hardware.
+Capturing larger decode shapes can increase HBM usage and reduce the memory available for KV cache. CPU dispatch tests verified graph selection at the two caps. These tests do not quantify the HBM or throughput impact of changing only the capture limit.
 
 Start all Prefill and Decode hosts within a few seconds of each other. Waiting for one role to become ready before starting the next can cause the distributed rendezvous to time out. Start the proxy or, on 950DT, the Coordinator after every HTTP-serving instance prints `Application startup complete`.
 
@@ -588,7 +588,7 @@ All Decode hosts use `DECODE_HEAD_IP` set to the D1 business IP and `DP_RPC_PORT
 
 Use one Prefill host and two hosts for the distributed Decode service (1P1D), each with all 16 NPUs and the W4A8 weights. Prefill uses DP1 × TP4 × PP4. Decode uses one global DP8 × TP4 × PP1 group across the two hosts: D1 runs global DP ranks 0–3 and D2 runs ranks 4–7, and each rank starts one TP4 replica on four local NPUs. Every Decode rank exposes its own HTTP API, and the proxy registers all eight Decode endpoints. Use the same image and weights on all three hosts.
 
-Use these defaults for direct PD and three-tier caching. For [4K Prefill](#a3-prefill-settings) and [128K Decode](#a3-decode-settings), apply the overrides on the indicated hosts before starting the services.
+Use these defaults for direct PD and three-tier caching. For isolated stage measurements, see [4K Prefill](#a3-prefill-settings) and [128K Decode](#a3-decode-settings). Keep the defaults for end-to-end traffic, including requests with a 128K input.
 
 | Parameter | Prefill | Decode |
 | --- | --- | --- |
@@ -598,12 +598,14 @@ Use these defaults for direct PD and three-tier caching. For [4K Prefill](#a3-pr
 | DP RPC port | Not set (DP size 1) | 16920, D1 is the DP master |
 | KV port | 24000 | 25000 + rank × 32 (D1); 26000 + local rank × 32 (D2) |
 | PP layer partition | 17,15,15,13 | — |
-| max-num-seqs | 16 | 128 per replica |
+| max-model-len | 133000 | 133000 |
+| LM head and embedding TP | Standard TP4 | Fine-grained TP4 for both |
+| max-num-seqs | 16 | 64 per replica |
 | max-num-batched-tokens | 16384 | 1024 |
 | max-num-scheduled-tokens | 16384 | vLLM default |
 | long-prefill-token-threshold | 16384 | vLLM default |
-| gpu-memory-utilization | 0.86 | 0.95 |
-| Execution mode | Eager | FULL_DECODE_ONLY with the default 512-token capture cap |
+| gpu-memory-utilization | 0.86 | 0.94 |
+| Execution mode | Eager | FULL_DECODE_ONLY with a 512-token capture cap |
 | HCCL_BUFFSIZE (MB) | 512 | 256 |
 | Target `--kv-cache-dtype` | `int8` | `int8` |
 | DSpark draft `kv_cache_dtype` | `bfloat16` | `bfloat16` |
@@ -612,6 +614,8 @@ Use these defaults for direct PD and three-tier caching. For [4K Prefill](#a3-pr
 | `enable_fused_mc2` | `3` | `3` |
 
 Use the W4A8 checkpoint with `fa_v.scale` tensors for INT8 KV caching (C8). Keep layers `0 1 2 57 58 59` in BF16 on all three hosts. For Indexer DCP, the `cann_ops_transformer` package on each Decode host must support `return_choice=2` in both `msa_index_score` and `msa_index_score_v2`.
+
+Set `finegrained_tp_config` only on Decode, where PP is 1. Prefill uses PP4, which does not support fine-grained TP.
 
 The A3 scripts use `M31_DRAFT_KV` and `M31_INDEXER_CP` as shell variables for `--speculative-config` and `--attention-config`. DSpark uses standard rejection sampling with seven draft tokens. Enable Indexer DCP only on D1 and D2, with the interleave size set to the KV block size of `128`.
 
@@ -921,7 +925,7 @@ The `1048576`-token limit on Prefill and Decode includes the formatted prompt an
     SERVICE_PORT=19100
     KV_PORT=24000
     MAX_NUM_SEQS=16
-    MAX_MODEL_LEN=1048576
+    MAX_MODEL_LEN=133000
     MAX_BATCHED_TOKENS=16384
     MAX_SCHEDULED_TOKENS=16384
     LONG_PREFILL_TOKEN_THRESHOLD=16384
@@ -1011,7 +1015,7 @@ The `1048576`-token limit on Prefill and Decode includes the formatted prompt an
     **A3 Prefill settings for 4K input**
     {: #a3-prefill-settings }
 
-    !!! note "4K input on P"
+    !!! note "Isolated 4K Prefill measurement"
 
         In `run_prefill.sh`, replace the three `16384` token limits with the following values. Keep `--enforce-eager` and leave both Decode scripts unchanged.
 
@@ -1030,21 +1034,21 @@ The `1048576`-token limit on Prefill and Decode includes the formatted prompt an
     **A3 Decode settings for 128K input**
     {: #a3-decode-settings }
 
-    !!! note "128K input tokens and 1K output tokens on D1 and D2"
+    !!! note "Isolated 128K Decode measurement with 1K output tokens"
 
-        In both `run_decode_d1.sh` and `run_decode_d2.sh`, replace the settings below before starting any Decode rank. Keep Prefill unchanged.
+        For a Decode-only benchmark with the full deployment online, apply these changes in `run_decode_d1.sh` and `run_decode_d2.sh` before starting the eight Decode ranks. Restore the defaults for end-to-end requests.
 
         | Decode setting | Default | 128K input |
         | --- | --- | --- |
-        | `MAX_NUM_SEQS` per DP engine | `128` | `28` |
+        | `MAX_NUM_SEQS` per DP engine | `64` | `16` |
         | `MAX_BATCHED_TOKENS` | `1024` | `256` |
-        | `GPU_MEMORY_UTILIZATION` | `0.95` | `0.97` |
+        | `GPU_MEMORY_UTILIZATION` | `0.94` | `0.97` |
         | `HCCL_BUFFSIZE` (MB) | `256` | `128` |
 
-        Replace `COMPILATION_CONFIG` with the following assignment. The largest graph covers 28 requests per DP engine with seven draft tokens each (`28 × (1 + 7) = 224`). Check the available KV cache capacity before increasing concurrency.
+        Set the capture limit to cover 16 requests per engine with seven draft tokens each (`16 × (1 + 7) = 128`). Check the available KV cache capacity on every rank before increasing concurrency. If the host has insufficient free device memory for `0.97`, lower `GPU_MEMORY_UTILIZATION` and recalculate the limit.
 
         ```bash
-        COMPILATION_CONFIG='{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[8,16,32,48,64,80,88,96,104,112,120,128,160,192,208,216,224]}'
+        COMPILATION_CONFIG='{"cudagraph_mode":"FULL_DECODE_ONLY","max_cudagraph_capture_size":128}'
         ```
 
     **Decode Node 1 (D1, DP ranks 0–3)**
@@ -1068,11 +1072,11 @@ The `1048576`-token limit on Prefill and Decode includes the formatted prompt an
     SERVICE_PORT=$((19200 + DP_RANK))
     DP_RPC_PORT=16920
     KV_PORT=$((25000 + DP_RANK*32))
-    MAX_NUM_SEQS=128
-    MAX_MODEL_LEN=1048576
+    MAX_NUM_SEQS=64
+    MAX_MODEL_LEN=133000
     MAX_BATCHED_TOKENS=1024
-    GPU_MEMORY_UTILIZATION=0.95
-    COMPILATION_CONFIG='{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+    GPU_MEMORY_UTILIZATION=0.94
+    COMPILATION_CONFIG='{"cudagraph_mode":"FULL_DECODE_ONLY","max_cudagraph_capture_size":512}'
 
     M31_DRAFT_KV=bfloat16
     M31_INDEXER_CP=true
@@ -1141,6 +1145,7 @@ The `1048576`-token limit on Prefill and Decode includes the formatted prompt an
             "enable_shared_expert_dp":true,
             "enable_flashcomm1":true,
             "weight_nz_mode":1,
+            "finegrained_tp_config":{"lmhead_tensor_parallel_size":4,"embedding_tensor_parallel_size":4},
             "enable_fused_mc2":3
         }' \
         --kv-transfer-config '{
@@ -1187,11 +1192,11 @@ The `1048576`-token limit on Prefill and Decode includes the formatted prompt an
     SERVICE_PORT=$((19300 + LOCAL_RANK))
     DP_RPC_PORT=16920
     KV_PORT=$((26000 + LOCAL_RANK*32))
-    MAX_NUM_SEQS=128
-    MAX_MODEL_LEN=1048576
+    MAX_NUM_SEQS=64
+    MAX_MODEL_LEN=133000
     MAX_BATCHED_TOKENS=1024
-    GPU_MEMORY_UTILIZATION=0.95
-    COMPILATION_CONFIG='{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+    GPU_MEMORY_UTILIZATION=0.94
+    COMPILATION_CONFIG='{"cudagraph_mode":"FULL_DECODE_ONLY","max_cudagraph_capture_size":512}'
 
     M31_DRAFT_KV=bfloat16
     M31_INDEXER_CP=true
@@ -1260,6 +1265,7 @@ The `1048576`-token limit on Prefill and Decode includes the formatted prompt an
             "enable_shared_expert_dp":true,
             "enable_flashcomm1":true,
             "weight_nz_mode":1,
+            "finegrained_tp_config":{"lmhead_tensor_parallel_size":4,"embedding_tensor_parallel_size":4},
             "enable_fused_mc2":3
         }' \
         --kv-transfer-config '{
@@ -1770,72 +1776,70 @@ The `1048576`-token limit on Prefill and Decode includes the formatted prompt an
 
 This section adds pooled host memory and a local SSD tier to the NPU KV cache in [Section 5.3.1](#531-direct-pd-disaggregation). Keep the same three hosts and select the tab for your hardware in each step.
 
-| Hardware | `AscendStoreConnector` backend | Start on Prefill (P) | Configure on P, D1 and D2 |
+| Hardware | `AscendStoreConnector` backend | Start on Prefill (P) | Host configuration |
 | --- | --- | --- | --- |
-| Atlas 800I A3 | `mooncake` | Mooncake Master | `mooncake.json` and an SSD directory |
+| Atlas 800I A3 | `memcache` | MetaService and one storage process on P | P uses SDMA, host DRAM and a dedicated SSD. D1 and D2 use direct transfer only. |
 | 950DT products | `memcache` | Memcache MetaService | `mmc-local.conf` and a dedicated SSD block device |
 
-On both platforms, `MultiConnector` combines two connectors. `MooncakeConnectorV2` transfers the current request's KV cache from Prefill to Decode. `AscendStoreConnector` lets Prefill store and reuse prefixes across requests. The 950DT deployment uses Mooncake only for P→D transfer, so it does not need Mooncake Master or `mooncake.json`.
+On both platforms, `MultiConnector` combines two connectors. `MooncakeConnectorV2` transfers the current request's KV cache from Prefill to Decode. `AscendStoreConnector` lets Prefill store and reuse prefixes across requests. Both deployments use Mooncake only for P→D transfer. Neither requires Mooncake Master or `mooncake.json`.
 
 #### 5.4.1 Prerequisites
 
 === "A3 series (W4A8)"
 
-    Mount the host HCCN config into every A3 container that participates in pooling:
+    **Prepare one storage process on Prefill**
+
+    Install the [MemCache dependencies](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend) on P. Keep the Mooncake transfer dependencies on all three hosts. Mount the host HCCN configuration in the Prefill container. Pass one dedicated cache device through to that container. D1 and D2 need no storage device.
+
+    !!! warning "Use an empty, dedicated device"
+
+        The example sets `ubsio.standalone.force_new_disk=true`. Starting the storage process reinitializes the device and destroys existing data. Use only an unmounted, disposable device with no filesystem or other users. Never point it at a system disk or a disk holding model weights.
+
+    In the Prefill script directory, set `P_IP` to the local service IP and `CACHE_DEVICE` to the dedicated block device inside the container. The example runs one storage process for all 16 workers. Budget 32 GiB of DRAM for the store and 384 GiB for the UBS IO buffer **once per host**. Leave memory for the model, operating system and other processes. The workers attach to the store without allocating additional storage pools.
 
     ```bash
-    -v /etc/hccn.conf:/etc/hccn.conf:ro
+    : "${P_IP:?Set the Prefill host IP}"
+    : "${CACHE_DEVICE:?Set a dedicated disposable cache device}"
+    test -b "$CACHE_DEVICE" || exit 1
+
+    cat > mmc-common.conf <<EOF
+    ock.mmc.meta_service_url = tcp://${P_IP}:50281
+    ock.mmc.meta_service.config_store_url = tcp://${P_IP}:50282
+    ock.mmc.meta_service.metrics_url = http://127.0.0.1:50283
+    ock.mmc.log_level = info
+    ock.mmc.log_output_target = screen
+    EOF
+    cp mmc-common.conf mmc-meta.conf
+    cat >> mmc-meta.conf <<'EOF'
+    ock.mmc.evict_threshold_high = 40
+    ock.mmc.evict_threshold_low = 25
+    EOF
+
+    cat >> mmc-common.conf <<'EOF'
+    ock.mmc.local_service.protocol = device_sdma
+    ock.mmc.local_service.world_size = 64
+    ock.mmc.local_service.max.dram.size = 512GB
+    ock.mmc.local_service.hbm.size = 0GB
+    EOF
+    cp mmc-common.conf mmc-worker.conf
+    cat >> mmc-worker.conf <<'EOF'
+    ock.mmc.local_service.dram.size = 0GB
+    ock.mmc.local_service.storage.enabled = false
+    EOF
+
+    cp mmc-common.conf mmc-storage.conf
+    cat >> mmc-storage.conf <<EOF
+    ock.mmc.local_service.dram.size = 32GB
+    ock.mmc.local_service.storage.enabled = true
+    ubsio.disk.path = ${CACHE_DEVICE}
+    ubsio.mem.size_in_gb = 384
+    ubsio.standalone.device_count = 1
+    ubsio.standalone.force_new_disk = true
+    ubsio.wcache.evict_water_level = 0
+    ubsio.wcache.disk_evict_water_level = 90
+    EOF
+    chmod 600 mmc-*.conf
     ```
-
-    Use a directory on each host's local SSD for Mooncake Store. The example mounts it at `/nvme/mooncake_offload` inside the container.
-
-    On each host, first identify the local SSD and its mount point:
-
-    ```bash
-    lsblk -o NAME,TYPE,SIZE,ROTA,FSTYPE,MOUNTPOINTS,MODEL
-    df -hT
-    ```
-
-    Use `MODEL` to identify the SSD and `MOUNTPOINTS` to find its mounted filesystem. `ROTA=0` indicates a non-rotational device; confirm the storage type with the machine's disk information, especially for RAID or virtual disks. Choose an existing local SSD filesystem with enough free space. A shared network filesystem is not the local SSD tier.
-
-    For example, if the SSD is mounted at `/data/nvme`, create the offload directory there before starting the container. Replace `/data/nvme` below with the actual SSD mount point:
-
-    ```bash
-    mkdir -p /data/nvme/mooncake_offload
-    findmnt -T /data/nvme/mooncake_offload
-    df -hT /data/nvme/mooncake_offload
-    ```
-
-    Confirm that `findmnt` reports the selected SSD filesystem and that `df` shows enough available space. Creating a directory named `/nvme` alone does not mount an SSD or ensure that data is stored on one.
-
-    Add this bind mount when creating each model container:
-
-    ```bash
-    -v /data/nvme/mooncake_offload:/nvme/mooncake_offload
-    ```
-
-    The left side is the directory on that host's SSD; the right side is the directory visible inside the container. With this mapping, keep `"ssd_offload_path": "/nvme/mooncake_offload"` in `mooncake.json`. If the container path changes, update `ssd_offload_path` to match. Use an absolute path that exists and is writable by the vLLM process; do not use a symlink. Repeat this setup on P and every D host: identical path strings refer to separate local SSD storage on each host. The backend creates per-rank subdirectories beneath it. The installed Mooncake package must support the `enable_ssd_offload` and `ssd_offload_path` arguments in `MooncakeDistributedStore.setup()`; use the dependencies in the [KV Cache Pool Deployment Guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md).
-
-    Place `mooncake.json` next to the role scripts on every node (`run_prefill.sh` and the two Decode scripts). Use the same reachable Mooncake Master address and `tenant_id` across P and D. `global_segment_size` is allocated per worker rank, not per node; a non-zero value must be aligned to `1GB`. If `MOONCAKE_GLOBAL_SEGMENT_SIZE` is already exported, update it to the intended size or unset it before startup because it overrides the JSON value.
-
-    Use the following `mooncake.json` on P, D1, and D2. Replace `<MOONCAKE_MASTER_IP>` with the actual Master IP.
-
-    ```json
-    {
-      "metadata_server": "P2PHANDSHAKE",
-      "protocol": "ascend",
-      "device_name": "",
-      "master_server_address": "<MOONCAKE_MASTER_IP>:50088",
-      "global_segment_size": "4GB",
-      "preferred_segment": false,
-      "prefer_alloc_in_same_node": true,
-      "enable_ssd_offload": true,
-      "ssd_offload_path": "/nvme/mooncake_offload",
-      "tenant_id": "default"
-    }
-    ```
-
-    The A3 example uses `4GB` per worker rank on P and both D nodes. Adjust this value to each machine's available allocatable memory and fragmentation after reserving memory for vLLM and other processes. Allow additional space for the SSD I/O buffer and allocation headroom, and account for all contributing worker ranks on the node.
 
 === "950DT products"
 
@@ -1909,33 +1913,15 @@ On both platforms, `MultiConnector` combines two connectors. `MooncakeConnectorV
 
 === "A3 series (W4A8)"
 
-    The A3 scripts in Section 5.4.3 include the following Mooncake Store settings and export `ASCEND_ENABLE_USE_FABRIC_MEM=1` for HCCS. For layerwise access on P, use a Mooncake client with session and range APIs. See the [KV Cache Pool Deployment Guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md) for software and hardware requirements.
+    Save `memcache_env.sh` in the Prefill script directory. The storage process and the Prefill workers use separate configuration files. Keep the direct Decode environment unchanged.
 
     ```bash
-    # Optional: only if Mooncake is installed in a non-standard path.
-    if [ -n "${MOONCAKE_LIB_DIRS:-}" ]; then
-        export LD_LIBRARY_PATH="${MOONCAKE_LIB_DIRS}:${LD_LIBRARY_PATH:-}"
-    fi
-    export MOONCAKE_CONFIG_PATH="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/mooncake.json"
-    unset MOONCAKE_MASTER MOONCAKE_GLOBAL_SEGMENT_SIZE
+    MMC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    export MMC_LOCAL_CONFIG_PATH="$MMC_DIR/mmc-worker.conf"
+    export ASCEND_ENABLE_USE_FABRIC_MEM=1
+    export ACL_OP_INIT_MODE=1
     export PYTHONHASHSEED=0
-    # SSD I/O buffer per worker: 1GB.
-    export MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES=1073741824
-    # SSD disk budget per NPU worker rank: 10 GiB.
-    export MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES=$((10 * 1024 * 1024 * 1024))
-    export MOONCAKE_OFFLOAD_BUCKET_MAX_TOTAL_SIZE=$((10 * 1024 * 1024 * 1024))
-    export MOONCAKE_OFFLOAD_BUCKET_EVICTION_POLICY=lru
     ```
-
-    The SSD I/O buffer is allocated separately from `global_segment_size`. The `1GB` value above is an aligned starting point; size it for the KV read/write batches and include it in the per-rank memory budget.
-
-    For this three-tier (NPU, host memory, and SSD) example, the recommended starting SSD budget is **10 GiB per NPU worker rank** on every Prefill and Decode node. The two capacity limits describe the same SSD budget; they do not add up to 20 GiB:
-
-    - `MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES` sets the per-worker SSD capacity reported to Mooncake Master. Its default is `2TiB` per worker; this is advertised capacity, not an immediate disk allocation.
-    - `MOONCAKE_OFFLOAD_BUCKET_MAX_TOTAL_SIZE` sets the local bucket size limit. Its default is `0`, meaning 90% of the physical disk capacity. Set it explicitly alongside the reported capacity.
-    - `MOONCAKE_OFFLOAD_BUCKET_EVICTION_POLICY=lru` enables least-recently-used eviction, removing old SSD cache entries to make room for new writes within the configured bucket limit.
-
-    Adjust both values to the workload and usable SSD space, allowing for all workers sharing that disk and leaving room for other data. Count TP and PP worker ranks, not just DP ranks or physical cards: an A3 node with 16 logical NPU workers has a combined budget of 160 GiB at 10 GiB per worker. These limits control SSD usage; they do not change the host-memory pool or SSD I/O buffer size. For details, see [Mooncake SSD Offload Parameter Tuning](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#mooncake-ssd-offload-parameter-tuning).
 
 === "950DT products"
 
@@ -1955,14 +1941,16 @@ On both platforms, `MultiConnector` combines two connectors. `MooncakeConnectorV
 
 #### 5.4.3 Prefill / Decode Scripts
 
-Use the pooled scripts below in place of the scripts in [Section 5.3.1](#531-direct-pd-disaggregation). Set `kv_role` on both child connectors as well as on `MultiConnector`. Use `kv_producer` on P and `kv_consumer` on D1 and D2.
+On A3, change only the Prefill script from [Section 5.3.1](#531-direct-pd-disaggregation). On 950DT, use the pooled scripts on all three hosts. When using `MultiConnector`, set `kv_role` on the parent and both child connectors.
 
 | Child connector | Configuration |
 | --- | --- |
 | `MooncakeConnectorV2` | Keep the P→D transfer settings from Section 5.3.1. On 950DT, `kv_port` is `30000` on P. Local indices `0` and `1` use `25000` and `25032` on each Decode host. |
-| `AscendStoreConnector` | Set `backend` to `mooncake` on A3 or `memcache` on 950DT. Set `lookup_rpc_port` to `37000` on P. Use `37100 + DP_RANK` on Decode. On 950DT, this gives `37100` and `37101` on D1 and `37102` and `37103` on D2. |
+| `AscendStoreConnector` | Set `backend` to `memcache`. On A3, use `lookup_rpc_port=39700` on P only. On 950DT, use `37000` on P and `37100 + DP_RANK` on Decode. |
 
-On A3 and 950DT, use the same `AscendStoreConnector` settings for each role. Prefill queries the pool for matching prefixes and reads or writes KV data layer by layer. Decode workers contribute host memory and SSD capacity to the pool. They receive each request's KV cache from Prefill through `MooncakeConnectorV2`.
+On A3, Prefill reads and writes the local MemCache pool in batches with `use_layerwise=false`. Both Decode hosts receive KV directly through `MooncakeConnectorV2`.
+
+On 950DT, Prefill queries the pool for matching prefixes and transfers KV layer by layer. Decode workers contribute storage. Use these settings on 950DT.
 
 | Pool setting | P | D1 and D2 |
 | --- | --- | --- |
@@ -1974,431 +1962,46 @@ Keep these settings for all input lengths. Use a fresh pool when changing the Pr
 
 === "A3 series (W4A8)"
 
-    The A3 configuration uses one `DP1 × TP4 × PP4` Prefill service and one `DP8 × TP4 × PP1` Decode service with four local DP ranks on each Decode host.
-
-    **1. Prefill node**
-
-    Save as `run_prefill.sh` alongside `mooncake.json`. The A3 Prefill and Decode pooling scripts select CANN MegaMoE with shared-expert fusion (`enable_fused_mc2=3`) and require `cann_ops_transformer` in every Prefill and Decode container. For 4K inputs, apply the [A3 Prefill settings](#a3-prefill-settings) to this script.
+    Use the three A3 scripts from [Section 5.3.1](#531-direct-pd-disaggregation). Keep `run_decode_d1.sh`, `run_decode_d2.sh` and the router unchanged. In `run_prefill.sh`, add the following line before `vllm serve`.
 
     ```bash
-    #!/usr/bin/env bash
-    set -e
-
-    # Configure these values for the current host.
-    MODEL_PATH="/models/MiniMax-M3.1-Flash-W4A8"
-    LOCAL_IP="<CURRENT_NODE_IP>"
-    NIC_NAME="<CURRENT_NODE_NIC>"
-    SERVICE_PORT=19100
-    KV_PORT=24000
-    MAX_NUM_SEQS=16
-    MAX_MODEL_LEN=1048576
-    MAX_BATCHED_TOKENS=16384
-    MAX_SCHEDULED_TOKENS=16384
-    LONG_PREFILL_TOKEN_THRESHOLD=16384
-    GPU_MEMORY_UTILIZATION=0.86
-
-    M31_DRAFT_KV=bfloat16
-    M31_INDEXER_CP=false
-
-    # Fixed runtime configuration.
-    export VLLM_HOST_IP="$LOCAL_IP"
-    export VLLM_PP_LAYER_PARTITION=17,15,15,13
-    export VLLM_USE_V2_MODEL_RUNNER=1
-    export HCCL_BUFFSIZE=512
-    export HCCL_IF_IP="$LOCAL_IP"
-    unset HCCL_INTRA_ROCE_ENABLE
-    export HCCL_OP_EXPANSION_MODE=AIV
-    export HCCL_SOCKET_IFNAME="$NIC_NAME"
-    export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
-    export GLOO_SOCKET_IFNAME="$NIC_NAME"
-    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-    export ASCEND_LOCAL_COMM_RES='{"version":"1.2"}'
-    export VLLM_USE_FASTOKENS=1
-
-    # Optional: only if Mooncake is installed in a non-standard path.
-    if [ -n "${MOONCAKE_LIB_DIRS:-}" ]; then
-        export LD_LIBRARY_PATH="${MOONCAKE_LIB_DIRS}:${LD_LIBRARY_PATH:-}"
-    fi
-    export MOONCAKE_CONFIG_PATH="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/mooncake.json"
-    unset MOONCAKE_MASTER MOONCAKE_GLOBAL_SEGMENT_SIZE
-    export ASCEND_ENABLE_USE_FABRIC_MEM=1
-    export PYTHONHASHSEED=0
-    # SSD I/O buffer per worker: 1GB, aligned for A3 fabric memory.
-    export MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES=1073741824
-    # SSD disk budget per NPU worker rank: 10 GiB.
-    export MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES=$((10 * 1024 * 1024 * 1024))
-    export MOONCAKE_OFFLOAD_BUCKET_MAX_TOTAL_SIZE=$((10 * 1024 * 1024 * 1024))
-    export MOONCAKE_OFFLOAD_BUCKET_EVICTION_POLICY=lru
-    KV_ROLE=kv_producer
-    LOOKUP_RPC_PORT=37000
-
-    vllm serve "$MODEL_PATH" \
-        --host 0.0.0.0 \
-        --port "$SERVICE_PORT" \
-        --served-model-name minimax-m3.1-flash \
-        --trust-remote-code \
-        --limit-mm-per-prompt '{"image":8,"video":0}' \
-        --enable-request-id-headers \
-        --quantization ascend \
-        --dtype bfloat16 \
-        --tensor-parallel-size 4 \
-        --pipeline-parallel-size 4 \
-        --enable-expert-parallel \
-        --enable-eplb \
-        --eplb-config '{"num_redundant_experts":4,"window_size":200,"step_interval":200,"use_async":true}' \
-        --distributed-executor-backend mp \
-        --seed 1024 \
-        --max-model-len "$MAX_MODEL_LEN" \
-        --max-num-seqs "$MAX_NUM_SEQS" \
-        --max-num-batched-tokens "$MAX_BATCHED_TOKENS" \
-        --max-num-scheduled-tokens "$MAX_SCHEDULED_TOKENS" \
-        --gpu-memory-utilization "$GPU_MEMORY_UTILIZATION" \
-        --block-size 128 \
-        --kv-cache-dtype int8 \
-        --kv-cache-dtype-skip-layers 0 1 2 57 58 59 \
-        --enable-chunked-prefill \
-        --enable-prefix-caching \
-        --disable-hybrid-kv-cache-manager \
-        --speculative-config '{
-            "method":"dspark",
-            "num_speculative_tokens":7,
-            "rejection_sample_method":"standard",
-            "enforce_eager":true,
-            "kv_cache_dtype":"'"$M31_DRAFT_KV"'"
-        }' \
-        --attention-config '{"indexer_decode_cp":'"$M31_INDEXER_CP"'}' \
-        --reasoning-parser minimax_m3 \
-        --data-parallel-size 1 \
-        --enforce-eager \
-        --long-prefill-token-threshold "$LONG_PREFILL_TOKEN_THRESHOLD" \
-        --additional-config '{
-            "eplb_config":{"mode":"dynamic","load_collection_phase":"all"},
-            "enable_cpu_binding":true,
-            "multistream_overlap_shared_expert":false,
-            "enable_shared_expert_dp":true,
-            "weight_nz_mode":1,
-            "enable_flashcomm1":true,
-            "enable_fused_mc2":3
-        }' \
-        --kv-transfer-config '{
-            "kv_connector": "MultiConnector",
-            "kv_role": "'"$KV_ROLE"'",
-            "kv_connector_extra_config": {
-                "connectors": [
-                    {
-                        "kv_connector": "MooncakeConnectorV2",
-                        "kv_buffer_device": "npu",
-                        "kv_role": "'"$KV_ROLE"'",
-                        "kv_port": '"$KV_PORT"',
-                        "kv_connector_extra_config": {
-                            "use_ascend_direct": true,
-                            "prefill": {"dp_size": 1, "tp_size": 4, "pp_size": 4, "pp_layer_partition": "17,15,15,13"},
-                            "decode": {"dp_size": 8, "tp_size": 4, "pp_size": 1}
-                        }
-                    },
-                    {
-                        "kv_connector": "AscendStoreConnector",
-                        "kv_role": "'"$KV_ROLE"'",
-                        "kv_connector_extra_config": {
-                            "backend": "mooncake",
-                            "lookup_rpc_port": '"$LOOKUP_RPC_PORT"',
-                            "use_layerwise": true,
-                            "enable_lookup": true,
-                            "save_decode_cache": false
-                        }
-                    }
-                ]
-            }
-        }'
+    source "$(dirname "${BASH_SOURCE[0]}")/memcache_env.sh"
     ```
 
-    **2. First Decode node**
-
-    Save as `run_decode_d1.sh` alongside `mooncake.json`. For 128K inputs, apply the [A3 Decode settings](#a3-decode-settings) to both `run_decode_d1.sh` and `run_decode_d2.sh`. Keep the Mooncake Store configuration unchanged.
+    Replace the final `--kv-transfer-config` argument of `vllm serve` on P with the following block. The first connector sends KV to the eight Decode ranks. The second connector stores and retrieves prefixes on P.
 
     ```bash
-    #!/usr/bin/env bash
-    set -e
-
-    # Configure these values for the current host.
-    MODEL_PATH="/models/MiniMax-M3.1-Flash-W4A8"
-    LOCAL_IP="<CURRENT_NODE_IP>"
-    NIC_NAME="<CURRENT_NODE_NIC>"
-    LOCAL_RANK=${1:-}
-    if [[ ! "$LOCAL_RANK" =~ ^[0-3]$ ]]; then
-        echo "Usage: bash $0 <0|1|2|3>" >&2
-        exit 2
-    fi
-    DP_RANK=$LOCAL_RANK
-    SERVICE_PORT=$((19200 + DP_RANK))
-    DP_RPC_PORT=16920
-    KV_PORT=$((25000 + DP_RANK*32))
-    MAX_NUM_SEQS=128
-    MAX_MODEL_LEN=1048576
-    MAX_BATCHED_TOKENS=1024
-    GPU_MEMORY_UTILIZATION=0.95
-    COMPILATION_CONFIG='{"cudagraph_mode":"FULL_DECODE_ONLY"}'
-
-    M31_DRAFT_KV=bfloat16
-    M31_INDEXER_CP=true
-
-    # Fixed runtime configuration.
-    export VLLM_HOST_IP="$LOCAL_IP"
-    export VLLM_USE_V2_MODEL_RUNNER=1
-    export HCCL_BUFFSIZE=256
-    export HCCL_IF_IP="$LOCAL_IP"
-    unset HCCL_INTRA_ROCE_ENABLE
-    export HCCL_OP_EXPANSION_MODE=AIV
-    export HCCL_SOCKET_IFNAME="$NIC_NAME"
-    export ASCEND_RT_VISIBLE_DEVICES="$((DP_RANK*4)),$((DP_RANK*4+1)),$((DP_RANK*4+2)),$((DP_RANK*4+3))"
-    export GLOO_SOCKET_IFNAME="$NIC_NAME"
-    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-    export ASCEND_LOCAL_COMM_RES='{"version":"1.2"}'
-
-    # Optional: only if Mooncake is installed in a non-standard path.
-    if [ -n "${MOONCAKE_LIB_DIRS:-}" ]; then
-        export LD_LIBRARY_PATH="${MOONCAKE_LIB_DIRS}:${LD_LIBRARY_PATH:-}"
-    fi
-    export MOONCAKE_CONFIG_PATH="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/mooncake.json"
-    unset MOONCAKE_MASTER MOONCAKE_GLOBAL_SEGMENT_SIZE
-    export ASCEND_ENABLE_USE_FABRIC_MEM=1
-    export PYTHONHASHSEED=0
-    # SSD I/O buffer per worker: 1GB, aligned for A3 fabric memory.
-    export MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES=1073741824
-    # SSD disk budget per NPU worker rank: 10 GiB.
-    export MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES=$((10 * 1024 * 1024 * 1024))
-    export MOONCAKE_OFFLOAD_BUCKET_MAX_TOTAL_SIZE=$((10 * 1024 * 1024 * 1024))
-    export MOONCAKE_OFFLOAD_BUCKET_EVICTION_POLICY=lru
-    KV_ROLE=kv_consumer
-    LOOKUP_RPC_PORT=$((37100 + DP_RANK))
-
-    vllm serve "$MODEL_PATH" \
-        --host 0.0.0.0 \
-        --port "$SERVICE_PORT" \
-        --served-model-name minimax-m3.1-flash \
-        --trust-remote-code \
-        --limit-mm-per-prompt '{"image":8,"video":0}' \
-        --enable-request-id-headers \
-        --quantization ascend \
-        --dtype bfloat16 \
-        --tensor-parallel-size 4 \
-        --pipeline-parallel-size 1 \
-        --enable-expert-parallel \
-        --enable-eplb \
-        --eplb-config '{"num_redundant_experts":32,"window_size":200,"step_interval":200,"use_async":true}' \
-        --distributed-executor-backend mp \
-        --seed 1024 \
-        --max-model-len "$MAX_MODEL_LEN" \
-        --max-num-seqs "$MAX_NUM_SEQS" \
-        --max-num-batched-tokens "$MAX_BATCHED_TOKENS" \
-        --gpu-memory-utilization "$GPU_MEMORY_UTILIZATION" \
-        --block-size 128 \
-        --kv-cache-dtype int8 \
-        --kv-cache-dtype-skip-layers 0 1 2 57 58 59 \
-        --enable-chunked-prefill \
-        --enable-prefix-caching \
-        --disable-hybrid-kv-cache-manager \
-        --speculative-config '{
-            "method":"dspark",
-            "num_speculative_tokens":7,
-            "rejection_sample_method":"standard",
-            "enforce_eager":false,
-            "kv_cache_dtype":"'"$M31_DRAFT_KV"'"
-        }' \
-        --attention-config '{"indexer_decode_cp":'"$M31_INDEXER_CP"'}' \
-        --reasoning-parser minimax_m3 \
-        --data-parallel-size 8 \
-        --data-parallel-size-local 1 \
-        --data-parallel-rank "$DP_RANK" \
-        --data-parallel-address "$LOCAL_IP" \
-        --data-parallel-rpc-port "$DP_RPC_PORT" \
-        --cp-kv-cache-interleave-size 128 \
-        --no-enable-batch-sharded-sampling \
-        --compilation-config "$COMPILATION_CONFIG" \
-        --additional-config '{
-            "eplb_config":{"mode":"dynamic","load_collection_phase":"all"},
-            "enable_cpu_binding":true,
-            "multistream_overlap_shared_expert":false,
-            "enable_shared_expert_dp":true,
-            "enable_flashcomm1":true,
-            "weight_nz_mode":1,
-            "enable_fused_mc2":3
-        }' \
-        --kv-transfer-config '{
-            "kv_connector": "MultiConnector",
-            "kv_role": "'"$KV_ROLE"'",
-            "kv_connector_extra_config": {
-                "connectors": [
-                    {
-                        "kv_connector": "MooncakeConnectorV2",
-                        "kv_buffer_device": "npu",
-                        "kv_role": "'"$KV_ROLE"'",
-                        "kv_port": '"$KV_PORT"',
-                        "kv_connector_extra_config": {
-                            "use_ascend_direct": true,
-                            "prefill": {"dp_size": 1, "tp_size": 4, "pp_size": 4, "pp_layer_partition": "17,15,15,13"},
-                            "decode": {"dp_size": 8, "tp_size": 4, "pp_size": 1}
-                        }
-                    },
-                    {
-                        "kv_connector": "AscendStoreConnector",
-                        "kv_role": "'"$KV_ROLE"'",
-                        "kv_connector_extra_config": {
-                            "backend": "mooncake",
-                            "lookup_rpc_port": '"$LOOKUP_RPC_PORT"',
-                            "use_layerwise": false,
-                            "enable_lookup": false,
-                            "save_decode_cache": false
-                        }
+    --kv-transfer-config '{
+        "kv_connector":"MultiConnector",
+        "kv_role":"kv_producer",
+        "engine_id":"m31flash-p-dp0",
+        "kv_load_failure_policy":"fail",
+        "kv_connector_extra_config":{
+            "connectors":[
+                {
+                    "kv_connector":"MooncakeConnectorV2",
+                    "kv_role":"kv_producer",
+                    "kv_port":'"$KV_PORT"',
+                    "kv_load_failure_policy":"fail",
+                    "kv_connector_extra_config":{
+                        "use_ascend_direct":true,
+                        "use_layerwise":false,
+                        "prefill":{"dp_size":1,"tp_size":4,"pp_size":4,"pp_layer_partition":"17,15,15,13"},
+                        "decode":{"dp_size":8,"tp_size":4,"pp_size":1}
                     }
-                ]
-            }
-        }'
-    ```
-
-    **3. Second Decode node**
-
-    Save as `run_decode_d2.sh` alongside `mooncake.json`.
-
-    ```bash
-    #!/usr/bin/env bash
-    set -e
-
-    # Configure these values for the current host.
-    MODEL_PATH="/models/MiniMax-M3.1-Flash-W4A8"
-    LOCAL_IP="<CURRENT_NODE_IP>"
-    NIC_NAME="<CURRENT_NODE_NIC>"
-    DECODE_HEAD_IP="<DECODE1_NODE_IP>"
-    LOCAL_RANK=${1:-}
-    if [[ ! "$LOCAL_RANK" =~ ^[0-3]$ ]]; then
-        echo "Usage: bash $0 <0|1|2|3>" >&2
-        exit 2
-    fi
-    DP_RANK=$((LOCAL_RANK + 4))
-    SERVICE_PORT=$((19300 + LOCAL_RANK))
-    DP_RPC_PORT=16920
-    KV_PORT=$((26000 + LOCAL_RANK*32))
-    MAX_NUM_SEQS=128
-    MAX_MODEL_LEN=1048576
-    MAX_BATCHED_TOKENS=1024
-    GPU_MEMORY_UTILIZATION=0.95
-    COMPILATION_CONFIG='{"cudagraph_mode":"FULL_DECODE_ONLY"}'
-
-    M31_DRAFT_KV=bfloat16
-    M31_INDEXER_CP=true
-
-    # Fixed runtime configuration.
-    export VLLM_HOST_IP="$LOCAL_IP"
-    export VLLM_USE_V2_MODEL_RUNNER=1
-    export HCCL_BUFFSIZE=256
-    export HCCL_IF_IP="$LOCAL_IP"
-    unset HCCL_INTRA_ROCE_ENABLE
-    export HCCL_OP_EXPANSION_MODE=AIV
-    export HCCL_SOCKET_IFNAME="$NIC_NAME"
-    export ASCEND_RT_VISIBLE_DEVICES="$((LOCAL_RANK*4)),$((LOCAL_RANK*4+1)),$((LOCAL_RANK*4+2)),$((LOCAL_RANK*4+3))"
-    export GLOO_SOCKET_IFNAME="$NIC_NAME"
-    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-    export ASCEND_LOCAL_COMM_RES='{"version":"1.2"}'
-
-    # Optional: only if Mooncake is installed in a non-standard path.
-    if [ -n "${MOONCAKE_LIB_DIRS:-}" ]; then
-        export LD_LIBRARY_PATH="${MOONCAKE_LIB_DIRS}:${LD_LIBRARY_PATH:-}"
-    fi
-    export MOONCAKE_CONFIG_PATH="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/mooncake.json"
-    unset MOONCAKE_MASTER MOONCAKE_GLOBAL_SEGMENT_SIZE
-    export ASCEND_ENABLE_USE_FABRIC_MEM=1
-    export PYTHONHASHSEED=0
-    # SSD I/O buffer per worker: 1GB, aligned for A3 fabric memory.
-    export MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES=1073741824
-    # SSD disk budget per NPU worker rank: 10 GiB.
-    export MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES=$((10 * 1024 * 1024 * 1024))
-    export MOONCAKE_OFFLOAD_BUCKET_MAX_TOTAL_SIZE=$((10 * 1024 * 1024 * 1024))
-    export MOONCAKE_OFFLOAD_BUCKET_EVICTION_POLICY=lru
-    KV_ROLE=kv_consumer
-    LOOKUP_RPC_PORT=$((37100 + DP_RANK))
-
-    vllm serve "$MODEL_PATH" \
-        --host 0.0.0.0 \
-        --port "$SERVICE_PORT" \
-        --served-model-name minimax-m3.1-flash \
-        --trust-remote-code \
-        --limit-mm-per-prompt '{"image":8,"video":0}' \
-        --enable-request-id-headers \
-        --quantization ascend \
-        --dtype bfloat16 \
-        --tensor-parallel-size 4 \
-        --pipeline-parallel-size 1 \
-        --enable-expert-parallel \
-        --enable-eplb \
-        --eplb-config '{"num_redundant_experts":32,"window_size":200,"step_interval":200,"use_async":true}' \
-        --distributed-executor-backend mp \
-        --seed 1024 \
-        --max-model-len "$MAX_MODEL_LEN" \
-        --max-num-seqs "$MAX_NUM_SEQS" \
-        --max-num-batched-tokens "$MAX_BATCHED_TOKENS" \
-        --gpu-memory-utilization "$GPU_MEMORY_UTILIZATION" \
-        --block-size 128 \
-        --kv-cache-dtype int8 \
-        --kv-cache-dtype-skip-layers 0 1 2 57 58 59 \
-        --enable-chunked-prefill \
-        --enable-prefix-caching \
-        --disable-hybrid-kv-cache-manager \
-        --speculative-config '{
-            "method":"dspark",
-            "num_speculative_tokens":7,
-            "rejection_sample_method":"standard",
-            "enforce_eager":false,
-            "kv_cache_dtype":"'"$M31_DRAFT_KV"'"
-        }' \
-        --attention-config '{"indexer_decode_cp":'"$M31_INDEXER_CP"'}' \
-        --reasoning-parser minimax_m3 \
-        --data-parallel-size 8 \
-        --data-parallel-size-local 1 \
-        --data-parallel-rank "$DP_RANK" \
-        --data-parallel-address "$DECODE_HEAD_IP" \
-        --data-parallel-rpc-port "$DP_RPC_PORT" \
-        --cp-kv-cache-interleave-size 128 \
-        --no-enable-batch-sharded-sampling \
-        --compilation-config "$COMPILATION_CONFIG" \
-        --additional-config '{
-            "eplb_config":{"mode":"dynamic","load_collection_phase":"all"},
-            "enable_cpu_binding":true,
-            "multistream_overlap_shared_expert":false,
-            "enable_shared_expert_dp":true,
-            "enable_flashcomm1":true,
-            "weight_nz_mode":1,
-            "enable_fused_mc2":3
-        }' \
-        --kv-transfer-config '{
-            "kv_connector": "MultiConnector",
-            "kv_role": "'"$KV_ROLE"'",
-            "kv_connector_extra_config": {
-                "connectors": [
-                    {
-                        "kv_connector": "MooncakeConnectorV2",
-                        "kv_buffer_device": "npu",
-                        "kv_role": "'"$KV_ROLE"'",
-                        "kv_port": '"$KV_PORT"',
-                        "kv_connector_extra_config": {
-                            "use_ascend_direct": true,
-                            "prefill": {"dp_size": 1, "tp_size": 4, "pp_size": 4, "pp_layer_partition": "17,15,15,13"},
-                            "decode": {"dp_size": 8, "tp_size": 4, "pp_size": 1}
-                        }
-                    },
-                    {
-                        "kv_connector": "AscendStoreConnector",
-                        "kv_role": "'"$KV_ROLE"'",
-                        "kv_connector_extra_config": {
-                            "backend": "mooncake",
-                            "lookup_rpc_port": '"$LOOKUP_RPC_PORT"',
-                            "use_layerwise": false,
-                            "enable_lookup": false,
-                            "save_decode_cache": false
-                        }
+                },
+                {
+                    "kv_connector":"AscendStoreConnector",
+                    "kv_role":"kv_producer",
+                    "kv_connector_extra_config":{
+                        "backend":"memcache",
+                        "lookup_rpc_port":39700,
+                        "use_layerwise":false
                     }
-                ]
-            }
-        }'
+                }
+            ]
+        }
+    }'
     ```
 
 === "950DT products"
@@ -2784,66 +2387,33 @@ Keep these settings for all input lengths. Use a fresh pool when changing the Pr
 
 === "A3 series (W4A8)"
 
-    1. Start `mooncake_master` on the Prefill node or another reachable host, and use its actual IP in every `mooncake.json`. Confirm port `50088` is reachable from all model nodes:
+    Run the following commands in the Prefill script directory. Start the MetaService first and confirm that its metrics endpoint is available.
 
-        ```bash
-        mooncake_master \
-        --port 50088 \
-        --eviction_high_watermark_ratio 0.9 \
-        --eviction_ratio 0.1 \
-        --default_kv_lease_ttl 11000 \
-        --enable_offload=true \
-        --client_ttl=120
-        ```
+    ```bash
+    MMC_META_CONFIG_PATH="$PWD/mmc-meta.conf" nohup python3 -u -c \
+        'from memcache_hybrid import MetaService; MetaService.main()' > meta.log 2>&1 &
+    curl --retry 30 --retry-connrefused --retry-delay 1 -fsS http://127.0.0.1:50283/metrics >/dev/null
+    ```
 
-        These are example Master settings: `default_kv_lease_ttl=11000` is in milliseconds, while `client_ttl=120` is in seconds. The eviction ratios are dimensionless; see the [Mooncake Master parameter table](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#step-2-configure-mooncakejson-and-start-mooncake_master) for their meanings and supported ranges. Keep `enable_offload=true` for this SSD-offload deployment.
+    Start one storage process on P. Keep it running for the lifetime of the pool. Wait for `LocalService READY` in `storage.log` before launching the model.
 
-        Before starting the model services, run this TCP connectivity check from each model container, replacing the Master IP. Continue only after it succeeds and the Master logs show successful startup. If it fails, check the Master process, bind address, and network access, then retry:
+    ```bash
+    source ./memcache_env.sh
+    MMC_LOCAL_CONFIG_PATH="$PWD/mmc-storage.conf" nohup python3 -u -c '
+    import time
+    from memcache_hybrid import DistributedObjectStore
 
-        ```bash
-        python3 - <<'PYCODE'
-        import socket
+    store = DistributedObjectStore()
+    rc = store.init(0)
+    if rc != 0:
+        raise RuntimeError(rc)
+    print("LocalService READY", flush=True)
+    while True:
+        time.sleep(2)
+    ' > storage.log 2>&1 &
+    ```
 
-        with socket.create_connection(("<MOONCAKE_MASTER_IP>", 50088), timeout=5):
-            print("Mooncake Master TCP endpoint is reachable")
-        PYCODE
-        ```
-
-        This checks the TCP listener; successful worker registration and KV operations are verified in Section 5.4.5.
-
-    2. Start the first A3 Decode node (global DP ranks 0–3). Use the pooled `run_decode_d1.sh`, not the normal-PD script:
-
-        ```bash
-        for rank in 0 1 2 3; do
-            nohup bash run_decode_d1.sh "$rank" > "decode-$rank.log" 2>&1 &
-        done
-        ```
-
-        Wait for rank 0 to print `Started DP Coordinator process`. Start the second node from another shell; initialization needs both D nodes.
-
-    3. Start the second A3 Decode node (global DP ranks 4–7; A3 only). `LOCAL_IP` is the second node's IP, but `DECODE_HEAD_IP` remains the first Decode node's IP:
-
-        ```bash
-        for rank in 0 1 2 3; do
-            nohup bash run_decode_d2.sh "$rank" > "decode-$((rank+4)).log" 2>&1 &
-        done
-        ```
-
-        D1 exposes API ports `19200`–`19203`; D2 exposes `19300`–`19303`. Wait for all eight DP ranks to print `Application startup complete`.
-
-    4. Start Prefill using the pooled `run_prefill.sh`:
-
-        ```bash
-        nohup bash run_prefill.sh > prefill.log 2>&1 &
-        ```
-
-        Wait for Prefill to print `Application startup complete` on port `19100`.
-
-    5. Start the request router. Use the `proxy_server.sh` from Section 5.3.1 to register one Prefill endpoint and eight Decode endpoints.
-
-        ```bash
-        bash proxy_server.sh
-        ```
+    Start the modified `run_prefill.sh` on P and the original Decode scripts on D1 and D2 as in [Section 5.3.1](#531-direct-pd-disaggregation). Start all three hosts within a few seconds of each other. When all nine API endpoints are healthy, start `proxy_server.sh`.
 
 === "950DT products"
 
@@ -2896,12 +2466,17 @@ Keep these settings for all input lengths. Use a fresh pool when changing the Pr
 
 #### 5.4.5 Verification
 
-1. Check the pool on each host.
-    - **A3** — Verify that Mooncake Master runs with `--enable_offload=true` on port `50088`. Check that workers register their `4GB` segments under the same `tenant_id` and initialize SSD storage under `ssd_offload_path`.
+1. Check the pool on each host that provides storage.
+    - **A3** — Check for `LocalService READY` in `storage.log` on P. Record the initial MemCache counters with `curl -fsS http://127.0.0.1:50283/metrics`.
+
     - **950DT** — Check `meta.log` and the worker logs for LocalService registration and UBS IO initialization. Confirm that each host uses the dedicated device in its `mmc-local.conf`. Verify that the router lists four Decode endpoints, two per host.
 2. Send a request to the selected router on port `19080` with model name `minimax-m3.1-flash` as shown in [Section 6](#6-functional-verification). Check that Decode receives KV from Prefill through `MooncakeConnectorV2`.
 3. Repeat a long prefix after it leaves the local Prefill cache. Check the Prefill logs for a successful pool lookup and load. On 950DT, `--enable-prompt-tokens-details` lets the example proxy report `usage.prompt_tokens_details.cached_tokens`. This count alone cannot identify the cache tier.
-4. To test SSD reuse, warm up enough distinct prefixes to evict the first prefix from DRAM. Request it again while the pool is still running. Check for a corresponding SSD write and read in Mooncake Store on A3 or UBS IO on 950DT. A DRAM hit alone does not verify SSD reuse.
+4. To test SSD reuse, warm up enough distinct prefixes to evict the first prefix from DRAM. Request it again while the pool is still running. Check the MemCache counters and UBS IO logs for the corresponding SSD write and read. A DRAM hit alone does not verify SSD reuse.
+
+For a replay test on A3, prepare 32 distinct prefixes of 117,760 tokens each. For warmup, repeat the last token once so that each request has 117,761 input tokens. For replay, replace that extra token with a fresh 13,312-token suffix to reach 131,072 input tokens. Send the prefixes in the same order and keep their token IDs and cache salt unchanged. Increase the number of prefixes if they all fit in the local cache.
+
+On A3, compare counters before and after replay. A rise in `vllm:external_prefix_cache_hits_total` on **P** shows that the store supplied tokens. A rise on **D** measures the P→D handoff. For SSD reuse, also verify that `memcache_get_hits_ssd_total` increases and `memcache_rewarm_failed_total` stays unchanged. A prefix served entirely from P's HBM does not exercise the store read path.
 
 ### 5.5 1M-Token Context Deployment {: #55-1m-token-context-deployment }
 
@@ -4031,7 +3606,7 @@ Use the commands in [Section 5](#5-online-service-deployment) as starting config
 
 | Scenario | Starting Configuration | Parameters to Evaluate | Validation |
 | --- | --- | --- | --- |
-| Long context | Three-host PD on A3 and 950DT uses `1048576` tokens with or without KV cache pooling. Single-node and A2 examples use `133000`. | Set `MAX_MODEL_LEN` for the combined input and output budget and reduce `--max-num-seqs` if KV cache capacity is insufficient. | Confirm the requested context fits at the target concurrency before increasing load. |
+| Long context | The A3 direct and pooled examples use `133000` tokens, as do single-node and A2 deployments. The 950DT three-host examples and [1M deployment](#55-1m-token-context-deployment) use `1048576`. | Set `MAX_MODEL_LEN` for the combined input and output budget and reduce `--max-num-seqs` if KV cache capacity is insufficient. | Confirm the requested context fits at the target concurrency before increasing load. |
 | Low latency | Single-node examples in Section 5.1. | Reduce request concurrency and compare `--max-num-seqs` and `--max-num-batched-tokens` settings. | Compare TTFT and TPOT alongside output-token throughput. |
 | High throughput | PD examples in Section 5.3. | Adjust `MAX_NUM_SEQS` and `MAX_BATCHED_TOKENS` on Prefill and Decode separately while keeping both connector topology declarations consistent. | Increase offered load gradually and check throughput, latency, and failed requests. |
 
