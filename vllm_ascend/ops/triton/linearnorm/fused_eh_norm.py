@@ -3,6 +3,16 @@
 import torch
 from vllm.triton_utils import tl, triton
 
+from vllm_ascend.device.device_config import get_ascend_device_type
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
+
+# Only the large, dense GLM MTP prefill benefits from amortizing the two
+# weight loads on A2. Keep small batches on the one-program-per-token kernel.
+_GLM_HIDDEN_SIZE = 4096
+_PERSISTENT_MIN_TOKENS = 4096
+_PROGRAMS_PER_VECTOR_CORE = 2
+
 
 @triton.jit
 def _rms_norm(x, w, eps, HIDDEN_SIZE: tl.constexpr):
@@ -53,6 +63,33 @@ def _fused_eh_norm_kernel(
     tl.store(out_ptr + tok * out_stride + H + off, p_normed, mask=mask)
 
 
+@triton.jit(do_not_specialize=["num_tokens"])
+def _dense_mtp_norm_kernel(
+    pos_ptr,
+    embeds_ptr,
+    prev_ptr,
+    enorm_w_ptr,
+    hnorm_w_ptr,
+    eps,
+    out_ptr,
+    num_tokens,
+    H: tl.constexpr,
+):
+    """Reuse both weight vectors across dense, full-width rows."""
+    cols = tl.arange(0, H)
+    ew = tl.load(enorm_w_ptr + cols).to(tl.float32)
+    hw = tl.load(hnorm_w_ptr + cols).to(tl.float32)
+    for row in range(tl.program_id(0), num_tokens, tl.num_programs(0)):
+        # Offsets in the concatenated output can exceed INT32_MAX.
+        offset = row.to(tl.int64) * H
+        pos = tl.load(pos_ptr + row)
+        embeds = tl.load(embeds_ptr + offset + cols)
+        prev = tl.load(prev_ptr + offset + cols)
+        embeds = tl.where(pos == 0, 0.0, embeds.to(tl.float32))
+        tl.store(out_ptr + 2 * offset + cols, _rms_norm(embeds, ew, eps, H))
+        tl.store(out_ptr + 2 * offset + H + cols, _rms_norm(prev, hw, eps, H))
+
+
 def fused_eh_norm(
     positions: torch.Tensor | None,
     inputs_embeds: torch.Tensor,
@@ -74,6 +111,22 @@ def fused_eh_norm(
         raise ValueError("RMSNorm concatenation inputs must have matching shapes")
     n, h = inputs_embeds.shape
     out = torch.empty(n, 2 * h, dtype=inputs_embeds.dtype, device=inputs_embeds.device)
+    if (
+        not torch.compiler.is_compiling()
+        and n >= _PERSISTENT_MIN_TOKENS
+        and h == _GLM_HIDDEN_SIZE
+        and positions is not None
+        and hidden_eps is None
+        and enable_fp_fusion
+        and inputs_embeds.dtype == previous_hidden.dtype == enorm_w.dtype == hnorm_w.dtype == torch.bfloat16
+        and inputs_embeds.is_contiguous()
+        and previous_hidden.is_contiguous()
+        and get_ascend_device_type() == AscendDeviceType.A2
+    ):
+        init_device_properties_triton()
+        programs = _PROGRAMS_PER_VECTOR_CORE * get_vectorcore_num()
+        _dense_mtp_norm_kernel[(programs,)](positions, inputs_embeds, previous_hidden, enorm_w, hnorm_w, eps, out, n, h)
+        return out
     _fused_eh_norm_kernel[(n,)](
         positions,
         inputs_embeds,

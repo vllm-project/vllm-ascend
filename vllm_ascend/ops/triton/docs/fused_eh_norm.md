@@ -14,11 +14,17 @@
   ```
 
 - **Algorithm flow** (processed row by row, independently):
-  1. Launch one Triton program per token, with a block padded to the next power of two of the hidden size.
+  1. The general kernel launches one program per token and pads the hidden size to the next power of two. On A2, large dense GLM MTP batches use the persistent variant described below.
   2. Mask out padded channels and zero the embedding at position zero. Previous hidden states are not position-masked.
   3. Normalize the two inputs independently, using their respective weights and the same epsilon by default; `hidden_eps` can supply a distinct second epsilon.
   4. Store the normalized embedding and hidden state side by side, casting to the embedding dtype.
 - **Supported modes**: Ascend NPU inference with Triton-Ascend. GLM defaults retain their existing behavior; HY4 uses the unmasked variant.
+
+### A2 dense prefill
+
+For BF16 activations and weights, contiguous activation rows, `H=4096` and at least 4,096 tokens, the persistent kernel keeps both weight vectors in each program across rows. It launches two programs per vector core to overlap the row loads and reductions. Each program processes a disjoint set of rows at a fixed grid stride. The output uses 64-bit row offsets and requires no additional workspace.
+
+This path requires positions, the default shared epsilon and compiler FP fusion. The wrapper keeps the general kernel for Dynamo tracing, other devices, smaller batches, strided activations, different epsilons and the unmasked HY4 caller.
 
 ## Parameters
 
@@ -44,7 +50,7 @@ The first six parameters are required; the keyword-only options have defaults.
 - Test coverage uses positive `N` and `H`; empty batches are not covered.
 - Hidden-size padding is masked and the RMS denominator is `H`, not the padded block width. The block must fit the target device's compilation/resource limits.
 - Forward inference only; no autograd backward implementation is provided.
-- Graph-mode support: not validated by the added tests, which exercise eager execution.
+- The tests below exercise eager execution. Separate A2 checks compared NPU graph replay against the general kernel with updated inputs.
 
 ## Origin and Differences
 
@@ -63,7 +69,8 @@ The test imports the operator from its new location and compares NPU results wit
 - Checks include output shape/dtype/device, zero embedding output at position zero, zero input rows, and preservation of input activations.
 - Tolerances follow the existing normalization tests: `(rtol, atol)` is `(2e-3, 2e-2)` for fp16, `(2e-2, 5e-2)` for bf16, and `(1e-4, 1e-4)` for fp32.
 - The single HY4 BF16 B32 case additionally exercises no position masking, different epsilons and non-unit column strides through `test_hy4_dfly_dual_rms_concat.py`.
-- The JIT key includes input/weight dtypes, hidden width, input column strides, position-mask presence and compiler fusion mode. Epsilons are runtime scalars; token count only changes the grid.
+- Dense BF16 cases exercise 4,095, 4,096 and 4,097 tokens on A2. They compare against both the CPU reference and the general kernel, including masked positions in the first and last rows.
+- The general kernel's JIT key includes input and weight dtypes, hidden width, input column strides, position-mask presence and compiler fusion mode. The dense kernel specializes on the full hidden width. Its token count is a runtime scalar with value specialization disabled. Changing the number of tokens within this path reuses the compiled variant for the same pointer types and alignment. Crossing the cutoff can compile the other kernel on first use. The two position dtypes have different signatures.
 - These are NPU tests. Syntax/lint validation on a CPU host does not establish kernel correctness; run the following command in a configured Ascend environment.
 
 ```bash
