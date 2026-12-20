@@ -1272,15 +1272,31 @@ class TestMooncakeBackendMethods(unittest.TestCase):
         b.store.batch_get_into_multi_buffer_ranges.return_value = [0]
 
         self.assertEqual(b.batch_copy_put(["k"], [[100]], [[16]], [[32]]), [0])
-        self.assertEqual(b.batch_copy_get(["k"], [[200]], [[16]], [[32]]), [0])
+        result = b.batch_copy_get(["k"], [[200]], [[16]], [[32]])
+        self.assertEqual(result, [0])
+        self.assertIsNot(result, b.store.batch_get_into_multi_buffer_ranges.return_value)
         b.store.batch_put_from_multi_buffer_ranges.assert_called_once_with(["k"], [[100]], [[16]], [[32]])
         b.store.batch_get_into_multi_buffer_ranges.assert_called_once_with(["k"], [[200]], [[16]], [[32]])
+
+    def test_layerwise_batch_normalizes_integral_results(self):
+        class Code(int):
+            pass
+
+        b = self._make_backend()
+        b.store.batch_get_session_start.return_value = iter([0, Code(-1)])
+        results = b.batch_get_start(["a", "b"])
+        self.assertEqual(results, [0, -1])
+        self.assertIs(type(results[1]), int)
 
     def test_layerwise_batch_result_shape_is_rejected(self):
         b = self._make_backend()
         b.store.batch_get_session_start.return_value = []
         with self.assertRaisesRegex(RuntimeError, "returned 0 results for 1 keys"):
             b.batch_get_start(["k"])
+        for invalid in (False, True, 1.0, "1", None):
+            b.store.batch_get_session_start.return_value = [0, invalid]
+            with self.subTest(value=invalid), self.assertRaisesRegex(backend_base.BatchResultShapeError, "non-integer"):
+                b.batch_get_start(["a", "b"])
 
     def test_register_buffer_with_store_independent_te(self):
         b = self._make_backend()
