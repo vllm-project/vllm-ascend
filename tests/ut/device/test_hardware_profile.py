@@ -70,6 +70,7 @@ _EXPECTED_CAPABILITIES = {
         HardwareCapability.FLASH_ATTN_NPU_3,
         HardwareCapability.QFA_INT8_PAGED_ATTENTION,
         HardwareCapability.FUSED_CATEGORICAL_SAMPLING,
+        HardwareCapability.SFA_DCP_REPLICATED_SLOTS,
     },
     AscendDeviceType.A3: _STANDARD_CAPABILITIES
     | {

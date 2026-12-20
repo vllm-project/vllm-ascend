@@ -184,6 +184,21 @@ def build_sfa_dcp_replicated_slot_mapping(
     num_reqs = common_attn_metadata.num_reqs
     num_input_tokens = common_attn_metadata.num_input_tokens
     num_actual_tokens = min(common_attn_metadata.num_actual_tokens, num_input_tokens)
+    if num_reqs > 0 and num_actual_tokens > 0 and slot_mapping_output.device.type == "npu":
+        from vllm_ascend.ops.triton.sfa_dcp_slots import try_build_replicated_slots
+
+        if try_build_replicated_slots(
+            common_attn_metadata.query_start_loc,
+            common_attn_metadata.positions,
+            block_table_replicated_view,
+            slot_mapping_output,
+            num_reqs,
+            num_input_tokens,
+            num_actual_tokens,
+            replicated_view_block_size,
+            device,
+        ):
+            return slot_mapping_output
     slot_mapping_output.fill_(-1)
     if num_reqs == 0 or num_actual_tokens == 0:
         return slot_mapping_output
