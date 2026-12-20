@@ -65,6 +65,38 @@ class TestEnvVariables(TestBase):
                     else:
                         os.environ[var_name] = original_val
 
+    def test_import_hot_pages_sentinel_and_int_minimum(self):
+        # IMPORT_HOT_PAGES uses -1 as the "keep Core's rule" sentinel, so its
+        # parser must admit -1 while still rejecting anything below it. The
+        # other count variables keep the non-negative lower bound.
+        hot = "VLLM_ASCEND_HISPARSE_IMPORT_HOT_PAGES"
+        defer = "VLLM_ASCEND_HISPARSE_DEFERRED_RESTORE"
+        saved = {k: os.environ.get(k) for k in (hot, defer)}
+        try:
+            for val, expected in (("-1", -1), ("0", 0), ("8", 8), (" 8 ", 8)):
+                os.environ[hot] = val
+                self.assertEqual(getattr(envs_ascend, hot), expected)
+            os.environ.pop(hot, None)
+            self.assertEqual(getattr(envs_ascend, hot), -1)
+            os.environ[hot] = ""
+            self.assertEqual(getattr(envs_ascend, hot), -1)
+            for bad in ("-2", "abc", "1.5"):
+                os.environ[hot] = bad
+                with self.assertRaises(ValueError) as ctx:
+                    getattr(envs_ascend, hot)
+                self.assertIn(hot, str(ctx.exception))
+            # A plain count variable still rejects negatives.
+            os.environ[defer] = "-1"
+            with self.assertRaises(ValueError) as ctx:
+                getattr(envs_ascend, defer)
+            self.assertIn(defer, str(ctx.exception))
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
     def test_dir_and_getattr(self):
         self.assertEqual(sorted(envs_ascend.__dir__()), sorted(self.env_vars))
         for var_name in self.env_vars:
@@ -82,6 +114,7 @@ class TestEnvVariables(TestBase):
             "VERBOSE": False,
             "VLLM_ASCEND_HISPARSE_MAPPED_RESTORE_ON_HOST_WRITER": True,
             "VLLM_ASCEND_HISPARSE_ADMISSION_HOLD": True,
+            "VLLM_ASCEND_HISPARSE_RESIDENCY_HEAL": False,
         }
         # Fail loudly if a boolean variable is added without covering it here.
         self.assertEqual(set(expected_defaults), self.boolean_vars)

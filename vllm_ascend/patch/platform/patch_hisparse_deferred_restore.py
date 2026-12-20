@@ -116,6 +116,25 @@ def _release_inflight(self: HiSparseCoordinator, request_id: str, state: Any, pa
     return None
 
 
+def _cap_import_hot_pages(
+    self: HiSparseCoordinator,
+    pages: list[int],
+) -> list[int]:
+    """Cap the bulk pages an import promotes to the device (hot-set policy).
+
+    ``VLLM_ASCEND_HISPARSE_IMPORT_HOT_PAGES`` caps the promotion: -1 keeps Core's
+    spare-truncated list, 0 keeps only the writable tail page (which
+    ``complete_host_import`` adds separately), and a positive N keeps the first N
+    bulk pages. Capping the cold prefix avoids spending the free pool on pages a
+    short-lived request never re-reads; the residency-heal pass restores the rest
+    once the pool frees up.
+    """
+    cap = envs.VLLM_ASCEND_HISPARSE_IMPORT_HOT_PAGES
+    if cap < 0:
+        return pages
+    return pages[:cap]
+
+
 def complete_host_import(
     self: HiSparseCoordinator, request_id: str, num_computed_tokens: int, *, restore: bool = True
 ) -> None:
@@ -166,6 +185,7 @@ def _promote_imported_pages(
     pages = [page_idx for page_idx, blocks in zip(candidates, zip(*columns)) if all(block.is_null for block in blocks)][
         : max(spare, 0) // num_managers
     ]
+    pages = _cap_import_hot_pages(self, pages)
     if not pages:
         return []
     blocks = self.gpu_pool.get_new_blocks(len(pages) * num_managers)

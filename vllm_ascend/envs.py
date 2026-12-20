@@ -61,11 +61,13 @@ def _float_env(name: str, default: float) -> float:
     return value
 
 
-def _int_env(name: str, default: int) -> int:
-    """Parse an int environment variable that holds a non-negative count.
+def _int_env(name: str, default: int, minimum: int = 0) -> int:
+    """Parse an int environment variable with a lower bound.
 
-    Unset or empty values fall back to ``default``. A value that is not a
-    non-negative integer raises ValueError naming the variable.
+    Unset or empty values fall back to ``default``. A value below ``minimum``
+    (0 by default, i.e. a non-negative count) or a value that is not an integer
+    raises ValueError naming the variable. ``minimum=-1`` admits the -1 sentinel
+    that IMPORT_HOT_PAGES uses for "keep Core's rule".
     """
     raw = os.getenv(name)
     if raw is None or not raw.strip():
@@ -74,8 +76,9 @@ def _int_env(name: str, default: int) -> int:
         value = int(raw)
     except ValueError:
         raise ValueError(f"Invalid value for environment variable {name}: {raw!r}. Expected an integer.") from None
-    if value < 0:
-        raise ValueError(f"Invalid value for environment variable {name}: {raw!r}. Expected a non-negative integer.")
+    if value < minimum:
+        bound = "a non-negative integer" if minimum == 0 else f"an integer >= {minimum}"
+        raise ValueError(f"Invalid value for environment variable {name}: {raw!r}. Expected {bound}.")
     return value
 
 
@@ -163,6 +166,30 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Experimental: the performance gain of the deferred restore is still
     # being measured; 8 was checked for correctness on 14 prompts.
     "VLLM_ASCEND_HISPARSE_DEFERRED_RESTORE": lambda: _int_env("VLLM_ASCEND_HISPARSE_DEFERRED_RESTORE", 0),
+    # HiSparse Decode: cap on the bulk pages (every page before the writable
+    # tail page) that an import promotes to the device at arrival. -1 (the
+    # default) keeps Core's rule and restores as many pages as the pool has
+    # spare above the transition watermark; 0 keeps only the writable tail page
+    # on the device and reads the cold prefix from Host rows; a positive N caps
+    # the promotion at N pages. Capping the cold prefix avoids spending the
+    # free pool on pages a short-lived request never re-reads. Not sensitive.
+    "VLLM_ASCEND_HISPARSE_IMPORT_HOT_PAGES": lambda: _int_env("VLLM_ASCEND_HISPARSE_IMPORT_HOT_PAGES", -1, minimum=-1),
+    # HiSparse Decode: heal a request whose import was truncated to the writable
+    # tail page (or to a small bulk) once the pool frees up. "1" runs one healing
+    # pass per scheduler step: it picks the Host-readable request with the most
+    # pages still on Host and, only when the spare pool can make its whole
+    # remaining context resident, restores those pages. "0" (the default) keeps
+    # Core's rule, which promotes pages once at import and never revisits them.
+    # Requires the pin watermark to be positive so healing does not reuse pages
+    # the residency policy unpinned. Not sensitive.
+    "VLLM_ASCEND_HISPARSE_RESIDENCY_HEAL": lambda: _bool_env("VLLM_ASCEND_HISPARSE_RESIDENCY_HEAL", False),
+    # HiSparse Decode: per-step cap on the pages a healing pass restores for one
+    # request, bounding the copy issued in a single scheduler step. The default
+    # is 4096 pages; the full-residency gate still applies, so a request is only
+    # healed when its whole remaining context fits. Not sensitive.
+    "VLLM_ASCEND_HISPARSE_RESIDENCY_HEAL_MAX_PAGES": lambda: _int_env(
+        "VLLM_ASCEND_HISPARSE_RESIDENCY_HEAL_MAX_PAGES", 4096
+    ),
 }
 
 # end-env-vars-definition

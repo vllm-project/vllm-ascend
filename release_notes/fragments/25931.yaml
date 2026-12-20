@@ -36,3 +36,11 @@ entries:
     text: HiSparse Decode can restore the bulk pages of an imported request on a side stream while the request already decodes from the Host rows, instead of waiting for the copy of the whole context before the first decode step. The option is experimental and off by default; set VLLM_ASCEND_HISPARSE_DEFERRED_RESTORE to the minimum number of bulk pages of an import that is restored this way. Its performance gain is still being measured.
     model: glm-5.3-flash
     hardware: [A3]
+  - category: config
+    text: HiSparse Decode can limit how many bulk pages of an imported request are promoted to the device when the import completes. Set VLLM_ASCEND_HISPARSE_IMPORT_HOT_PAGES to 0 to keep only the tail page on the device, or to a positive number to cap the bulk pages restored per import; the default keeps the previous behavior.
+    model: glm-5.3-flash
+    hardware: [A3]
+  - category: config
+    text: HiSparse Decode can restore truncated residency between decode steps. With VLLM_ASCEND_HISPARSE_RESIDENCY_HEAL=1, when the free pages above the transition watermark cover a host-readable request's remaining bulk pages, one such request per step is restored in full, capped by VLLM_ASCEND_HISPARSE_RESIDENCY_HEAL_MAX_PAGES (default 4096). The option is experimental and off by default, and it only acts while the pin watermark keeps pages resident.
+    model: glm-5.3-flash
+    hardware: [A3]

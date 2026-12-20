@@ -46,6 +46,7 @@ if supports_hybrid_hisparse_core():
     import vllm_ascend.patch.platform.patch_hisparse_admission_hold  # noqa
     import vllm_ascend.patch.platform.patch_hisparse_watermarks  # noqa
     import vllm_ascend.patch.platform.patch_hisparse_deferred_restore  # noqa
+    import vllm_ascend.patch.platform.patch_hisparse_residency_heal  # noqa
 
 if profile.supports(HardwareCapability.STANDARD_MAMBA_PATCH):
     import vllm_ascend.patch.platform.patch_mamba_config  # noqa
