@@ -12,17 +12,24 @@ MRoPE cache gather.
 from __future__ import annotations
 
 from collections.abc import Iterable
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
+from vllm import envs
+from vllm.distributed import get_tp_group, model_parallel_is_initialized
 
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.gbsa import generic_block_sparse_attention_metadata
 from vllm_ascend.ops.triton.qwen4_exp.prepare_qli_query import qli_padded_query_heads
 
 from .c8_formats import QSAIndexerFormat, QSAKVCacheFormat, layer_kv_format
 from .gbsa import GBSA_COMPRESS_RATIO, GBSA_PAGE_SIZE, resolve_qsa_kv_layout
+from .indexer_tp import prepare_tp_indexer
 from .lightning_indexer import can_pair_mxfp4_indexer_pages, request_batched_decode_width
 from .qsa_quantization import INDEXER_HEAD_DIM, INDEXER_METADATA_FIELDS, indexer_quant_mode
+
+if TYPE_CHECKING:
+    from .attention_dispatch import QSARequestPlan
 
 _QLI_READ64_MANAGER_TOKENS = 1792
 
@@ -257,6 +264,7 @@ class Qwen4ExpPreparedInputAdapter:
             self._prepare_lightning(
                 layer,
                 compressed,
+                request_plan=getattr(main, "qsa_request_plan", None),
                 full_graph=full_graph,
                 prepared_this_step=prepared_this_step,
             )
@@ -442,8 +450,10 @@ class Qwen4ExpPreparedInputAdapter:
         *,
         full_graph: bool = True,
         prepared_this_step: dict[tuple[object, ...], Any],
+        request_plan: QSARequestPlan | None = None,
     ) -> None:
         mode = _layer_indexer_quant_mode(layer)
+        metadata.qsa_tp_indexer = None
         if mode == QSAIndexerFormat.INT8_DYNAMIC.quant_mode:
             self._prepare_int8_lightning(
                 layer,
@@ -474,6 +484,32 @@ class Qwen4ExpPreparedInputAdapter:
             _tensor_storage_signature(lengths),
             _tensor_storage_signature(query_start_loc),
         )
+        # Only eager, replicated BF16 indexers can split prefill queries.
+        # DCP views bypass this method. HiSparse has no Union request plan.
+        if (
+            not mode
+            and not full_graph
+            and request_plan is not None
+            and getattr(metadata, "pcp_context", None) is None
+            and not envs.VLLM_BATCH_INVARIANT
+            and get_current_hardware_profile().supports(HardwareCapability.QSA_TP_PREFILL_INDEXER)
+            and model_parallel_is_initialized()
+        ):
+            tp_key = ("tp", id(request_plan), _tensor_storage_signature(metadata.block_table), *signature)
+            if tp_key not in prepared_this_step:
+                prepared_this_step[tp_key] = prepare_tp_indexer(
+                    request_plan,
+                    metadata.block_table,
+                    rows,
+                    get_tp_group(),
+                    layer.indexer.index_n_heads,
+                    head_dim,
+                    block_topk,
+                    GBSA_COMPRESS_RATIO,
+                )
+            metadata.qsa_tp_indexer = prepared_this_step[tp_key]
+            if metadata.qsa_tp_indexer is not None:
+                return
         prepared = prepared_this_step.get(signature)
         if prepared is not None:
             setattr(metadata, field, prepared)

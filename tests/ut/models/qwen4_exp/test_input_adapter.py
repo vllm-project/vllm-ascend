@@ -635,3 +635,49 @@ def test_shared_lightning_schedule_cache_hit_skips_derived_tensor_ops(monkeypatc
     with NoDerivedLengths():
         adapter._prepare_lightning(layer, metadata, full_graph=False, prepared_this_step=prepared)
     assert calls["li"] == 1
+
+
+@pytest.mark.parametrize("fallback", ["graph", "batch_invariant", "pcp"])
+def test_tp_prefill_shares_shard_metadata_and_clears_stale_plan(monkeypatch, fallback):
+    from vllm_ascend.models.qwen4_exp.attention_dispatch import build_qsa_request_plan, prepare_qsa_union_batches
+
+    adapter_cls, calls = _load_adapter(monkeypatch)
+    layer = AscendQwen4ExpQSAAttention()
+    next_layer = AscendQwen4ExpQSAAttention()
+    next_layer.layer_name = "model.layers.1.self_attn"
+    next_layer.indexer.compressed_key_cache.prefix = "next_compressed"
+    adapter = adapter_cls([layer, next_layer])
+    monkeypatch.setattr(input_adapter, "model_parallel_is_initialized", lambda: True)
+    monkeypatch.setattr(input_adapter, "get_tp_group", lambda: SimpleNamespace(world_size=4, rank_in_group=0))
+    monkeypatch.setattr(input_adapter, "get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda _: True))
+    monkeypatch.setattr(input_adapter.envs, "VLLM_BATCH_INVARIANT", False)
+    lengths = torch.tensor([8191], dtype=torch.int32)
+    offsets = torch.tensor([0, 4097], dtype=torch.int32)
+    table = torch.arange(64, dtype=torch.int32).view(1, -1)
+    plan = build_qsa_request_plan(offsets, 4097, torch.tensor([True]))
+    main = SimpleNamespace(qsa_request_plan=prepare_qsa_union_batches(plan, lengths, table, candidate_slots=512))
+    compressed = SimpleNamespace(
+        seq_lens=lengths,
+        query_start_loc=offsets,
+        num_actual_tokens=4097,
+        block_table=table,
+    )
+    next_compressed = SimpleNamespace(**vars(compressed))
+    metadata = {
+        layer.layer_name: main,
+        next_layer.layer_name: main,
+        "raw": object(),
+        "compressed": compressed,
+        "next_compressed": next_compressed,
+    }
+    adapter.prepare_attention_metadata(metadata, full_graph=False)
+    assert compressed.qsa_tp_indexer.shard.rows.numel() == 1025
+    assert compressed.qsa_tp_indexer is next_compressed.qsa_tp_indexer
+    assert calls["li"] == 1
+    # A later step can reuse the metadata objects without sharding.
+    monkeypatch.setattr(input_adapter.envs, "VLLM_BATCH_INVARIANT", fallback == "batch_invariant")
+    if fallback == "pcp":
+        compressed.pcp_context = next_compressed.pcp_context = object()
+    adapter.prepare_attention_metadata(metadata, full_graph=fallback == "graph")
+    assert compressed.qsa_tp_indexer is None and next_compressed.qsa_tp_indexer is None
+    torch.testing.assert_close(compressed.qsa_lightning_v2_metadata, torch.tensor([1, 2047, 4097], dtype=torch.int32))
