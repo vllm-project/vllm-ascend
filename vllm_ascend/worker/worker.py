@@ -1160,7 +1160,7 @@ class NPUWorker(GPUWorker):
             )
 
     def compile_or_warm_up_model(self) -> CompilationTimes:
-        if self.vllm_config.attention_config.hisparse_config is not None:
+        if getattr(getattr(self.vllm_config, "attention_config", None), "hisparse_config", None) is not None:
             from vllm_ascend.hisparse.backend import synchronize_hisparse_initialization
 
             synchronize_hisparse_initialization(self.vllm_config)
