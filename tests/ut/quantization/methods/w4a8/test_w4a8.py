@@ -32,9 +32,7 @@ class TestAscendW4A8DynamicFusedMoEMethod(TestBase):
             max_num_batched_tokens=2048, max_model_len=2048, enable_chunked_prefill=False
         )
         get_current_vllm_config.return_value = mock_vllm_config
-        config = SimpleNamespace(moonep_config=SimpleNamespace(enable_moonep=False))
-        with patch("vllm_ascend.quantization.methods.w4a8.w4a8.get_ascend_config", return_value=config):
-            self.quant_method = AscendW4A8DynamicFusedMoEMethod()
+        self.quant_method = AscendW4A8DynamicFusedMoEMethod()
 
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8.get_tensor_model_parallel_world_size")
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8.get_current_vllm_config")
