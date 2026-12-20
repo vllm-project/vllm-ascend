@@ -1,6 +1,7 @@
 from importlib import import_module
 
 from vllm import ModelRegistry
+from vllm.reasoning import ReasoningParserManager
 
 # Keep scheduler-side layout selection independent of the model's device code.
 _KV_TRANSFER_ADAPTERS = {
@@ -32,6 +33,19 @@ def register_model():
     ModelRegistry.register_model(
         "HYV4FlashVLForConditionalGeneration",
         "vllm_ascend.models.hy_v4_flash.model:AscendHYV4FlashVLForConditionalGeneration",
+    )
+    ReasoningParserManager.register_lazy_module(
+        "muse_glimmer",
+        "vllm_ascend.models.muse_glimmer_parser",
+        "MuseGlimmerReasoningParser",
+    )
+    ModelRegistry.register_model(
+        "MuseGlimmerForCausalLM",
+        "vllm_ascend.models.muse_glimmer:MuseGlimmerForCausalLM",
+    )
+    ModelRegistry.register_model(
+        "MuseGlimmerForConditionalGeneration",
+        "vllm_ascend.models.muse_glimmer:MuseGlimmerForCausalLM",
     )
     ModelRegistry.register_model(
         "Lfm2VlForConditionalGeneration",
