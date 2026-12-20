@@ -2,6 +2,7 @@
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 
 import contextlib
+import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -82,8 +83,6 @@ def test_cpu_storage_ships_by_value():
 
 
 def test_npu_storage_exports_handle_and_retargets_device(monkeypatch):
-    import torch_npu.multiprocessing.reductions as npu_reductions
-
     buffer = Mock(device=SimpleNamespace(type="npu"))
     monkeypatch.setattr(npu_ipc, "storage_bytes", lambda _: buffer)
     reducer = Mock(return_value=(object(), tuple(range(12))))
@@ -93,7 +92,9 @@ def test_npu_storage_exports_handle_and_retargets_device(monkeypatch):
 
     rebuilt = Mock(device=SimpleNamespace(type="npu"))
     rebuild = Mock(return_value=rebuilt)
-    monkeypatch.setattr(npu_reductions, "rebuild_npu_tensor", rebuild)
+    monkeypatch.setitem(
+        sys.modules, "torch_npu.multiprocessing.reductions", SimpleNamespace(rebuild_npu_tensor=rebuild)
+    )
     record = entry.rebuild(device_index=5)
     args = rebuild.call_args.args
     assert args[npu_ipc.IPC_DEVICE_INDEX] == 5

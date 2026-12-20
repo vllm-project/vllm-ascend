@@ -51,13 +51,13 @@ class NPUStorageEntry:
         return cls(ipc_args=ipc_args)
 
     def rebuild(self, device_index: int, cache: dict | None = None) -> StorageRecord:
-        from torch_npu.multiprocessing.reductions import rebuild_npu_tensor
-
         if self.ipc_args is None:
             if self.cpu_tensor is None:
                 raise ValueError("NPU IPC entry has neither a storage handle nor CPU data")
             buffer = self.cpu_tensor
         else:
+            from torch_npu.multiprocessing.reductions import rebuild_npu_tensor
+
             args = list(self.ipc_args)
             # The daemon and engine can map different visible devices.
             args[IPC_DEVICE_INDEX] = device_index

@@ -1494,6 +1494,8 @@ class NPUWorker(GPUWorker):
 
     def _loaded_model(self) -> torch.nn.Module | None:
         runner = getattr(self, "model_runner", None)
+        if hasattr(runner, "model"):
+            return runner.model
         return None if runner is None else runner.get_model()
 
     def reset_weights(self) -> None:
