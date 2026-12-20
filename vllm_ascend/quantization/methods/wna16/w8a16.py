@@ -29,6 +29,51 @@ from ..registry import register_scheme
 _INT8_VALUES_PER_INT32 = 4
 
 
+def _positive_int(value: Any) -> int | None:
+    return value if type(value) is int and value > 0 else None
+
+
+def _positive_int_sizes(values: Any) -> tuple[int, ...] | None:
+    if not isinstance(values, (list, tuple)) or not values:
+        return None
+    if not all(type(dim) is int and dim > 0 for dim in values):
+        return None
+    return tuple(values)
+
+
+def _checkpoint_output_sizes(layer: torch.nn.Module) -> tuple[int, ...] | None:
+    """Return per-shard output sizes as stored in the checkpoint."""
+    explicit_sizes = _positive_int_sizes(getattr(layer, "_checkpoint_output_sizes", None))
+    if explicit_sizes is not None:
+        return explicit_sizes
+
+    output_sizes = _positive_int_sizes(getattr(layer, "output_sizes", None))
+    if output_sizes is None:
+        return None
+
+    shard_ids = getattr(layer, "shard_ids", ())
+    if isinstance(shard_ids, (list, tuple)) and len(shard_ids) >= 3 and tuple(shard_ids[:3]) == ("q", "k", "v"):
+        total_num_heads = _positive_int(getattr(layer, "total_num_heads", None))
+        total_num_kv_heads = _positive_int(getattr(layer, "total_num_kv_heads", None))
+        head_size = _positive_int(getattr(layer, "head_size", None))
+        v_head_size = _positive_int(getattr(layer, "v_head_size", head_size))
+        if all(dim is not None for dim in (total_num_heads, total_num_kv_heads, head_size, v_head_size)):
+            qkv_sizes = (
+                total_num_heads * head_size,
+                total_num_kv_heads * head_size,
+                total_num_kv_heads * v_head_size,
+            )
+            if len(shard_ids) == 3:
+                return qkv_sizes
+            if len(shard_ids) == 5 and tuple(shard_ids[3:]) == ("index_q", "index_k"):
+                total_num_index_heads = _positive_int(getattr(layer, "total_num_index_heads", None))
+                index_head_size = _positive_int(getattr(layer, "index_head_size", None))
+                if total_num_index_heads is not None and index_head_size is not None:
+                    return qkv_sizes + (total_num_index_heads * index_head_size, index_head_size)
+
+    return output_sizes
+
+
 def _packed_weight_shape_is_compatible(
     layer: torch.nn.Module,
     actual_shape: tuple[int, int],
@@ -37,15 +82,47 @@ def _packed_weight_shape_is_compatible(
     """Check a packed checkpoint shard against the allocated linear weight."""
     if len(source_shape) != 2:
         return False
+
+    actual_output, actual_input = actual_shape
+    source_output, source_input = source_shape
+    if not all(type(dim) is int and dim > 0 for dim in (actual_output, actual_input, source_output, source_input)):
+        return False
+
     partition_shape = (
         getattr(layer, "output_size_per_partition", None),
         getattr(layer, "input_size_per_partition", None),
     )
     if all(type(dim) is int and dim > 0 for dim in partition_shape):
-        return actual_shape == partition_shape
+        if actual_shape != partition_shape:
+            return False
 
-    actual_output, actual_input = actual_shape
-    source_output, source_input = int(source_shape[0]), int(source_shape[1])
+    input_size = _positive_int(getattr(layer, "input_size", None))
+    if input_size is not None and source_input not in (input_size, actual_input):
+        return False
+
+    output_partition_sizes = _positive_int_sizes(getattr(layer, "output_partition_sizes", None))
+    if output_partition_sizes is not None and sum(output_partition_sizes) != actual_output:
+        return False
+
+    checkpoint_output_sizes = _checkpoint_output_sizes(layer)
+    output_size = _positive_int(getattr(layer, "output_size", None))
+    valid_output_sizes: set[int] | None = None
+    if checkpoint_output_sizes is not None:
+        valid_output_sizes = set(checkpoint_output_sizes)
+        valid_output_sizes.add(sum(checkpoint_output_sizes))
+        valid_output_sizes.add(actual_output)
+        if output_partition_sizes is not None:
+            valid_output_sizes.update(output_partition_sizes)
+        if output_size is not None and len(checkpoint_output_sizes) == 1:
+            valid_output_sizes.add(output_size)
+    elif output_size is not None:
+        valid_output_sizes = {output_size, actual_output}
+        if output_partition_sizes is not None:
+            valid_output_sizes.update(output_partition_sizes)
+
+    if valid_output_sizes is not None:
+        return source_output in valid_output_sizes
+
     output_compatible = source_output % actual_output == 0 or actual_output % source_output == 0
     input_compatible = source_input % actual_input == 0 or actual_input % source_input == 0
 

@@ -101,7 +101,7 @@ class TestAscendW8A16LinearMethod(TestBase):
             requires_grad=False,
         )
         layer.weight_shape = torch.nn.Parameter(
-            torch.tensor((unpacked_weight.shape[0], unpacked_weight.shape[1] * 2)),
+            torch.tensor((unpacked_weight.shape[0], unpacked_weight.shape[1])),
             requires_grad=False,
         )
         layer.weight_scale = torch.nn.Parameter(torch.randn(128, 1), requires_grad=False)
@@ -141,20 +141,85 @@ class TestAscendW8A16LinearMethod(TestBase):
         self.assertEqual(layer.weight_scale.data.shape, (256,))
         self.assertEqual(layer.weight_offset.data.shape, (256,))
 
+    @patch("vllm_ascend.utils.get_ascend_config")
+    @patch("torch_npu.npu_format_cast")
+    def test_process_packed_weights_rejects_mismatched_source_shape(self, mock_npu_format_cast, mock_get_config):
+        mock_config = MagicMock()
+        mock_config.weight_nz_mode = 1
+        mock_get_config.return_value = mock_config
+        mock_npu_format_cast.side_effect = identity
+
+        unpacked_weight = torch.randint(-128, 127, (128, 256), dtype=torch.int8)
+        layer = torch.nn.Module()
+        layer.output_size = 256
+        layer.input_size = 256
+        layer.output_size_per_partition = 128
+        layer.input_size_per_partition = 256
+        layer.output_partition_sizes = [128]
+        layer.weight_packed = torch.nn.Parameter(
+            pack_to_int32(unpacked_weight, 8),
+            requires_grad=False,
+        )
+        layer.weight_shape = torch.nn.Parameter(torch.tensor((96, 256)), requires_grad=False)
+        layer.weight_scale = torch.nn.Parameter(torch.randn(128, 1), requires_grad=False)
+        layer.weight_offset = torch.nn.Parameter(torch.zeros(128, 1), requires_grad=False)
+
+        with self.assertRaisesRegex(ValueError, "incompatible"):
+            self.method.process_weights_after_loading(layer)
+
     def test_packed_weight_shape_accepts_stacked_and_tensor_parallel_partitions(self):
         stacked_layer = torch.nn.Module()
+        stacked_layer.output_size = 256
+        stacked_layer.input_size = 128
+        stacked_layer.output_size_per_partition = 256
+        stacked_layer.input_size_per_partition = 128
+        stacked_layer.output_partition_sizes = [128, 128]
+        stacked_layer.output_sizes = [128, 128]
+        stacked_layer.shard_ids = (0, 1)
         self.assertTrue(_packed_weight_shape_is_compatible(stacked_layer, (256, 128), (128, 128)))
+        self.assertTrue(_packed_weight_shape_is_compatible(stacked_layer, (256, 128), (256, 128)))
+        self.assertFalse(_packed_weight_shape_is_compatible(stacked_layer, (256, 128), (192, 128)))
 
         row_parallel_layer = torch.nn.Module()
+        row_parallel_layer.output_size = 128
+        row_parallel_layer.input_size = 128
         row_parallel_layer.output_size_per_partition = 128
         row_parallel_layer.input_size_per_partition = 64
+        row_parallel_layer.output_partition_sizes = [128]
         self.assertTrue(_packed_weight_shape_is_compatible(row_parallel_layer, (128, 64), (128, 128)))
+        self.assertFalse(_packed_weight_shape_is_compatible(row_parallel_layer, (128, 64), (128, 96)))
 
         column_parallel_layer = torch.nn.Module()
+        column_parallel_layer.output_size = 128
+        column_parallel_layer.input_size = 128
         column_parallel_layer.output_size_per_partition = 64
         column_parallel_layer.input_size_per_partition = 128
+        column_parallel_layer.output_partition_sizes = [64]
         self.assertTrue(_packed_weight_shape_is_compatible(column_parallel_layer, (64, 128), (128, 128)))
+        self.assertFalse(_packed_weight_shape_is_compatible(column_parallel_layer, (64, 128), (96, 128)))
+
+    def test_packed_weight_shape_accepts_qkv_replicated_checkpoint_shards(self):
+        layer = torch.nn.Module()
+        layer.output_size = 5120
+        layer.input_size = 4096
+        layer.output_size_per_partition = 1280
+        layer.input_size_per_partition = 4096
+        layer.output_partition_sizes = [1024, 128, 128]
+        layer.output_sizes = [4096, 512, 512]
+        layer.shard_ids = ("q", "k", "v")
+        layer.total_num_heads = 32
+        layer.total_num_kv_heads = 2
+        layer.head_size = 128
+        layer.v_head_size = 128
+        layer.num_kv_head_replicas = 2
+
+        self.assertTrue(_packed_weight_shape_is_compatible(layer, (1280, 4096), (4096, 4096)))
+        self.assertTrue(_packed_weight_shape_is_compatible(layer, (1280, 4096), (256, 4096)))
+        self.assertTrue(_packed_weight_shape_is_compatible(layer, (1280, 4096), (4608, 4096)))
+        self.assertFalse(_packed_weight_shape_is_compatible(layer, (1280, 4096), (512, 4096)))
 
     def test_packed_weight_shape_rejects_unrelated_partition(self):
         layer = torch.nn.Module()
+        layer.output_size_per_partition = 128
+        layer.input_size_per_partition = 128
         self.assertFalse(_packed_weight_shape_is_compatible(layer, (96, 128), (128, 128)))
