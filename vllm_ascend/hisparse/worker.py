@@ -13,6 +13,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.hisparse import worker as _cor
 
 from vllm_ascend.hisparse.backend import initialize_worker_dma
 from vllm_ascend.hisparse.host_pool import AscendHiSparseOffloadManager, uses_memfabric_pd
+from vllm_ascend.distributed.kv_transfer.unified_memory_pool import UnifiedMemoryPool
 
 
 class AscendHiSparseConnectorWorker(_core.HiSparseConnectorWorker):
@@ -50,9 +51,22 @@ class AscendHiSparseConnectorWorker(_core.HiSparseConnectorWorker):
             **host_leader_kwargs,
         )
         self.cache_layer_names = tuple(cache_layer_names)
+        self.unified_memory_pool = UnifiedMemoryPool(self.host_num_blocks)
+        for layer_name, host_cache in zip(
+            self.cache_layer_names, self.host_caches, strict=True
+        ):
+            self.unified_memory_pool.register_tensor(
+                layer_name, host_cache, self.kernel_block_size
+            )
         self.shared_host_region = manager.shared_region if manager is not None else None
         self._host_write_sync = (
             torch.zeros(1, dtype=torch.int32, device=device) if self.shared_host_region is not None else None
+        )
+
+    def lookup_tensor_rows(self, layer_name, block_ids, rows):
+        """Resolve HiSparse TopK rows through the unified pool index."""
+        return self.unified_memory_pool.lookup_tensor_rows(
+            layer_name, block_ids, rows
         )
 
     def _init_dma(self):

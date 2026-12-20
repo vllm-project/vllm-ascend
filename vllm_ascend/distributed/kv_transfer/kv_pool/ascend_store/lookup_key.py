@@ -30,6 +30,7 @@ SHARED_MTP_LOOKUP_MSG = b"shared_mtp_lookup"
 
 
 DESCRIBE_SHARED_GROUPS_MSG = b"ascend_shared_groups_v1"
+UMBP_KEYS_LOOKUP_MSG = b"ascend_umbp_keys_v1"
 
 
 def validate_shared_groups(description, group_count):
@@ -89,6 +90,7 @@ class LookupKeyClient:
     def __init__(self, vllm_config: VllmConfig):
         self.encoder = MsgpackEncoder()
         self.decoder = MsgpackDecoder(tuple[int, tuple[TailKeyBoundary, ...]])
+        self.raw_decoder = MsgpackDecoder(list[bool])
         self.ctx = zmq.Context()  # type: ignore[attr-defined]
         socket_path = get_zmq_rpc_path_lookup(vllm_config)
         self.socket = make_zmq_socket(
@@ -166,6 +168,23 @@ class LookupKeyClient:
             # Each client owns a private context. Close it too so repeated
             # lookup failures do not leak ZeroMQ IO threads.
             self.ctx.term()
+
+    def lookup_umbp_keys(self, entries: list[tuple[int, str]]) -> list[bool]:
+        """Check exact shared-pool objects for UMBP logical keys.
+
+        UMBP lookups can contain non-contiguous candidates during lazy
+        offload. The prefix-length lookup above cannot represent those
+        candidates, so this path asks the worker to expand each logical key
+        to the Store shards and check all of them.
+        """
+        if self._closed:
+            return [False] * len(entries)
+        self.socket.send_multipart([UMBP_KEYS_LOOKUP_MSG, *self.encoder.encode(entries)])
+        response = self.socket.recv_multipart()
+        values = self.raw_decoder.decode(response)
+        if len(values) != len(entries) or any(type(value) is not bool for value in values):
+            raise RuntimeError("UMBP key lookup returned an invalid response")
+        return values
 
     @property
     def closed(self) -> bool:
@@ -246,6 +265,29 @@ class LookupKeyServer:
                                 else shared.describe_groups()
                             )
                             response = [json.dumps(groups).encode()]
+                        elif msg_type == UMBP_KEYS_LOOKUP_MSG:
+                            entries = self.decoder.decode(all_frames[1:])
+                            shared = self.pool_worker.shared_pool
+                            if shared is None:
+                                raise ValueError("Shared pool is not enabled")
+                            expanded = []
+                            widths = []
+                            for group_id, digest in entries:
+                                layout = shared.layouts.get(int(group_id))
+                                if layout is None:
+                                    raise ValueError(f"Unknown shared pool group {group_id}")
+                                keys = [layout.key(shard, str(digest)) for shard in range(layout.store_tp)]
+                                expanded.extend(keys)
+                                widths.append(len(keys))
+                            readable = self.pool_worker.m_store.batch_is_readable(expanded)
+                            if len(readable) != len(expanded):
+                                raise RuntimeError("Shared pool readability response is incomplete")
+                            values = []
+                            offset = 0
+                            for width in widths:
+                                values.append(all(readable[offset : offset + width]))
+                                offset += width
+                            response = self.encoder.encode(values)
                         elif msg_type == RESET_MSG:
                             self.pool_worker.reset_store()
                             logger.info("AscendStore reset via remove_all succeeded.")
