@@ -18,6 +18,7 @@ from vllm.v1.attention.backends.mla.index_group import (
     get_sparse_mla_index_group_max_rows,
 )
 from vllm.v1.attention.ops.metadata import compute_token_to_req_indices
+from vllm.v1.hisparse import runtime as hisparse_runtime
 from vllm.v1.hisparse.runtime import HiSparsePrefillStagingPlan
 from vllm.v1.hisparse.runtime import build_hisparse_prefill_staging_plan as build_core_prefill_plan
 from vllm.v1.worker.workspace import current_workspace_manager
@@ -827,8 +828,14 @@ class AscendHiSparseImpl(AscendSFAImpl):
                 )
                 overlap_inputs = plan, host
             else:
-                if overlap is not None and not cache.runtime._swap_staged:
-                    raise RuntimeError("HiSparse overlap leader did not prefetch the follower swap")
+                if overlap is not None:
+                    staged = (
+                        cache.runtime._swap_staged
+                        if vllm_version_is("0.35.0")
+                        else cache.runtime._swap_staged[hisparse_runtime._ubatch_key()]
+                    )
+                    if not staged:
+                        raise RuntimeError("HiSparse overlap leader did not prefetch the follower swap")
                 host_block_table = get_host_block_table(cache)
                 assert host_block_table is not None
                 physical = get_residency_resolver(cache)(
