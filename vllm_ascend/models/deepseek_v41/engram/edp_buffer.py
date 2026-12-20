@@ -24,11 +24,13 @@ def _read_engram_topology() -> tuple[int, dict]:
     size = ctypes.c_size_t()
     topo.TopoAddrInfoGetSize.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_size_t)]
     topo.TopoAddrInfoGet.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_char), ctypes.POINTER(ctypes.c_size_t)]
-    if topo.TopoAddrInfoGetSize(physical, ctypes.byref(size)) != 0 or not size.value:
-        raise RuntimeError("TopoAddrInfoGetSize failed")
+    rc = topo.TopoAddrInfoGetSize(physical, ctypes.byref(size))
+    if rc != 0 or not size.value:
+        raise RuntimeError(f"TopoAddrInfoGetSize failed for device {physical} (rc={rc}, size={size.value})")
     data = ctypes.create_string_buffer(size.value)
-    if topo.TopoAddrInfoGet(physical, data, ctypes.byref(size)) != 0:
-        raise RuntimeError("TopoAddrInfoGet failed")
+    rc = topo.TopoAddrInfoGet(physical, data, ctypes.byref(size))
+    if rc != 0:
+        raise RuntimeError(f"TopoAddrInfoGet failed for device {physical} (rc={rc})")
     return physical, json.loads(data.value)
 
 
@@ -43,15 +45,14 @@ def _local_engram_has_clos() -> bool:
             raise RuntimeError(f"Cannot identify physical device {physical}")
     for level in local["level_list"]:
         if int(level["net_layer"]) == 1:
-            if level["net_type"] != "CLOS":
-                raise RuntimeError("Expected a CLOS network at layer 1")
-            return True
+            return level["net_type"] == "CLOS"
     return False
 
 
 def _engram_group_has_clos(group) -> bool:
     # Some wheels abort inside get_physical_domain_size when layer 1 is absent.
     # Agree on the CPU group first so no rank enters a native collective alone.
+    # TODO: Remove this pre-check once supported DeepEP wheels can probe mesh without aborting.
     try:
         status = "clos" if _local_engram_has_clos() else "missing"
     except (OSError, ImportError, AttributeError, ValueError, TypeError, KeyError, RuntimeError) as exc:
