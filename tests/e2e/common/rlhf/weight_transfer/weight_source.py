@@ -28,7 +28,6 @@ import shutil
 import struct
 import sys
 import tempfile
-from abc import abstractmethod
 from collections.abc import Iterator
 from concurrent.futures import ProcessPoolExecutor
 from functools import cache, cached_property
@@ -256,6 +255,14 @@ class _SyntheticWeightSource(WeightSource):
 
     _case: WeightUpdateModelCase
     _metadata: list[ParamMeta]
+    _device: torch.device
+    seed = FIXED_WEIGHT_SEED
+    _num_experts = 0
+    _sample_on_cpu = False
+    _norm_suffixes: tuple[str, ...] = ("norm.weight",)
+    _integer_topk_names: tuple[str, ...] | None = None
+    _fixed_values: tuple[tuple[str, float], ...] = ()
+    _buffer_values: dict[str, torch.Tensor] | None = None
 
     @property
     def case_id(self) -> str:
@@ -265,8 +272,27 @@ class _SyntheticWeightSource(WeightSource):
     def metadata(self) -> list[ParamMeta]:
         return self._metadata
 
-    @abstractmethod
-    def _make_tensor(self, meta: ParamMeta) -> torch.Tensor: ...
+    def _make_tensor(self, meta: ParamMeta) -> torch.Tensor:
+        name, shape, dtype = meta.name, meta.shape, meta.dtype
+        if self._buffer_values is not None and name in self._buffer_values:
+            buffer = self._buffer_values[name]
+            if tuple(buffer.shape) != shape or buffer.dtype != dtype:
+                raise ValueError(f"Buffer metadata mismatch: {name}")
+            return buffer.to(device=self._device, dtype=dtype, copy=True)
+        for suffix, value in self._fixed_values:
+            if name.endswith(suffix):
+                return torch.full(shape, value, dtype=dtype, device=self._device)
+        return _sampled_tensor(
+            name,
+            shape,
+            dtype,
+            self._device,
+            payload_seed=self.seed,
+            num_experts=self._num_experts,
+            sample_on_cpu=self._sample_on_cpu,
+            norm_suffixes=self._norm_suffixes,
+            integer_topk_names=self._integer_topk_names,
+        )
 
     def _iter_tensors(self) -> Iterator[tuple[str, torch.Tensor]]:
         for meta in self.metadata:
@@ -386,25 +412,6 @@ class FixedRandomWeightSource(_SyntheticWeightSource):
         if case.checkpoint_name_map is not None:
             return case.checkpoint_name_map(name)
         return name
-
-    def _make_tensor(self, meta: ParamMeta) -> torch.Tensor:
-        name, shape, dtype = meta.name, meta.shape, meta.dtype
-        if name in self._buffer_values:
-            buffer = self._buffer_values[name]
-            if tuple(buffer.shape) != shape or buffer.dtype != dtype:
-                raise ValueError(f"Buffer metadata mismatch: {name}")
-            return buffer.to(device=self._device, dtype=dtype, copy=True)
-        return _sampled_tensor(
-            name,
-            shape,
-            dtype,
-            self._device,
-            payload_seed=self.seed,
-            num_experts=self._num_experts,
-            sample_on_cpu=False,
-            norm_suffixes=("norm.weight",),
-            integer_topk_names=None,
-        )
 
     def write_checkpoint(self, directory: str | Path) -> None:
         """Materialize this source's payload as a normally-loadable checkpoint.
@@ -850,7 +857,9 @@ class DeepseekV41WeightSource(_SyntheticWeightSource):
     because nothing is synthesised through an HF model first.
     """
 
-    seed = FIXED_WEIGHT_SEED
+    _sample_on_cpu = True
+    _norm_suffixes = ("norm.weight", "attn_sink")
+    _integer_topk_names = ("tid2eid", "eid2tid")
 
     def __init__(self, case: Any, device: torch.device) -> None:
         text = _dsv41_text_config(case)
@@ -969,19 +978,6 @@ class DeepseekV41WeightSource(_SyntheticWeightSource):
         )
         return specs
 
-    def _make_tensor(self, meta: ParamMeta) -> torch.Tensor:
-        return _sampled_tensor(
-            meta.name,
-            meta.shape,
-            meta.dtype,
-            self._device,
-            payload_seed=self.seed,
-            num_experts=self._num_experts,
-            sample_on_cpu=True,
-            norm_suffixes=("norm.weight", "attn_sink"),
-            integer_topk_names=("tid2eid", "eid2tid"),
-        )
-
     def write_checkpoint(self, directory: str | Path) -> None:
         """Materialise this source's payload as a normally-loadable checkpoint.
 
@@ -1034,13 +1030,16 @@ def _step5_meta_layout(backbone_dir: Path, reduced_config: dict) -> list[tuple[s
 class Step5WeightSource(_SyntheticWeightSource):
     """Generate identical CPU-sampled weights for startup loading and IPC."""
 
-    seed = FIXED_WEIGHT_SEED
+    _sample_on_cpu = True
+    _norm_suffixes = ("norm.weight", "ln_pre.weight", "ln_1.weight", "ln_2.weight")
+    _fixed_values = ((".gamma", 0.1), (".ssmax_s", 1.0), (".bias", 0.0))
 
     def __init__(self, case: WeightUpdateModelCase, device: torch.device) -> None:
         from modelscope import snapshot_download
 
         self._case = case
         self.device = device
+        self._device = torch.device("cpu")
         # ModelScope 1.37 restricts mixed patterns to inference/ and skips root tokenizer files.
         self.asset_dir = Path(snapshot_download(case.model, allow_file_pattern=list(CHECKPOINT_ASSET_PATTERNS)))
         backbone_files = ["inference/model.py", "inference/vision_encoder.py", "inference/kernel.py"]
@@ -1051,23 +1050,6 @@ class Step5WeightSource(_SyntheticWeightSource):
         with ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context("spawn")) as pool:
             metadata = pool.submit(_step5_meta_layout, backbone_dir, self.config).result()
         self._metadata = [ParamMeta(name, getattr(torch, dtype), tuple(shape)) for name, shape, dtype in metadata]
-
-    def _make_tensor(self, meta: ParamMeta) -> torch.Tensor:
-        cpu = torch.device("cpu")
-        for suffix, value in ((".gamma", 0.1), (".ssmax_s", 1.0), (".bias", 0.0)):
-            if meta.name.endswith(suffix):
-                return torch.full(meta.shape, value, dtype=meta.dtype, device=cpu)
-        return _sampled_tensor(
-            meta.name,
-            meta.shape,
-            meta.dtype,
-            cpu,
-            payload_seed=self.seed,
-            num_experts=0,
-            sample_on_cpu=True,
-            norm_suffixes=("norm.weight", "ln_pre.weight", "ln_1.weight", "ln_2.weight"),
-            integer_topk_names=None,
-        )
 
     def iter_full(self) -> Iterator[tuple[str, torch.Tensor]]:
         for name, tensor in self._iter_tensors():
