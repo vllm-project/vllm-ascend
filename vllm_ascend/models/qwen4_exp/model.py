@@ -14,6 +14,7 @@
 
 """Ascend wrappers for the upstream Qwen4Exp model implementation."""
 
+from bisect import bisect_left
 from collections.abc import Callable, Iterable
 from itertools import islice
 from typing import TYPE_CHECKING
@@ -22,9 +23,12 @@ import torch
 from typing_extensions import Self
 from vllm.config import VllmConfig
 from vllm.distributed import get_pcp_group, get_pp_group, get_tp_group
+from vllm.distributed.parallel_state import model_parallel_is_initialized
 from vllm.forward_context import get_forward_context
+from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from vllm.model_executor.models.interfaces import EagleModelMixin, SupportsEagle3
 from vllm.model_executor.models.qwen3_vl import Qwen3VLDummyInputsBuilder
+from vllm.model_executor.models.utils import PPMissingLayer, spec_decode_needs_target_embed
 from vllm.models.qwen4_exp.amd import hyperconnection as upstream_hc
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.sequence import IntermediateTensors
@@ -171,6 +175,22 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
         self._share_qsa_topk_buffers = not use_pcp and not parallel.use_ubatching
         with share_target_topk_buffers(self._share_qsa_topk_buffers):
             super().__init__(vllm_config=vllm_config, prefix=prefix)
+        spec = vllm_config.speculative_config
+        draft_config = spec.draft_model_config.hf_config if spec and spec.draft_model_config else None
+        self.supports_aux_hidden_states_over_pp = (
+            spec is not None
+            and spec.method == "dflash"
+            and "DFlash2DraftModel" in (getattr(draft_config, "architectures", None) or ())
+        )
+        if self.supports_aux_hidden_states_over_pp and parallel.pipeline_parallel_size > 1:
+            if getattr(draft_config, "aux_hidden_state", None) in ("hc_mix", "block_input") and not hasattr(
+                self, "_aux_hidden_state_source"
+            ):
+                raise ValueError("Qwen4Exp DFlash2 with hc_mix requires native vLLM hc_mix capture")
+            if isinstance(self.embed_tokens, PPMissingLayer) and spec_decode_needs_target_embed(vllm_config):
+                self.embed_tokens = VocabParallelEmbedding(
+                    self.vocab_size, self.config.hidden_size, prefix=f"{prefix}.embed_tokens"
+                )
         self._head_parallel_group = head_parallel_group
         model_layers = self.layers[self.start_layer : self.end_layer]
         # The host metadata builder can prepare the first block-table column
@@ -194,6 +214,38 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
             self._dynamic_arg_dims = {
                 name: dims for name, dims in dynamic_arg_dims.items() if name != "query_start_loc"
             }
+
+    def _uses_hc_mix_aux(self) -> bool:
+        return getattr(self, "_aux_hidden_state_source", "hc_mean") == "hc_mix"
+
+    def _cache_aux_pp_layout(self) -> None:
+        super()._cache_aux_pp_layout()
+        if self._uses_hc_mix_aux() and model_parallel_is_initialized() and not get_pp_group().is_first_rank:
+            # hc_mix uses the next layer's attention input at a stage boundary.
+            self._aux_slot_base_cached = bisect_left(self.aux_hidden_state_layers, self.start_layer)
+
+    def aux_hidden_state_slot_keys(self) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        if not self._uses_hc_mix_aux():
+            return super().aux_hidden_state_slot_keys()
+        base = self._aux_slot_base_cached
+        end = base if get_pp_group().is_last_rank else bisect_left(self.aux_hidden_state_layers, self.end_layer)
+        key = self.AUX_HIDDEN_STATE_KEY
+        return tuple(f"{key}{i}" for i in range(base)), tuple(f"{key}{i}" for i in range(base, end))
+
+    def mono_forward(
+        self,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        intermediate_tensors: IntermediateTensors | None,
+        inputs_embeds: torch.Tensor | None,
+        query_start_loc: torch.Tensor | None,
+        ngram_context: torch.Tensor | None,
+    ) -> torch.Tensor | None:
+        if self.aux_hidden_state_layers:
+            return None
+        return super().mono_forward(
+            input_ids, positions, intermediate_tensors, inputs_embeds, query_start_loc, ngram_context
+        )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         return super().load_weights(filter_skipped_qsa_scales(self.layers, weights))
@@ -249,8 +301,7 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
                 )
 
         if self.aux_hidden_state_layers:
-            # Upstream does not expose completed decoder-layer HC states. Only
-            # DFlash2 uses the local loop that captures and returns them.
+            # Capture DFlash2 taps locally so non-final ranks can pack them for PP.
             output = self._forward_with_dflash2_aux(
                 input_ids,
                 positions,
@@ -283,7 +334,8 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
         ngram_context: torch.Tensor | None = None,
         deepstack_input_embeds: IntermediateTensors | None = None,
     ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
-        if get_pp_group().is_first_rank:
+        pp_group = get_pp_group()
+        if pp_group.is_first_rank:
             if inputs_embeds is not None:
                 hidden_states = inputs_embeds
             else:
@@ -303,9 +355,16 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
         injection = None
         last_layer = None
         aux_hidden_states: list[torch.Tensor] = []
+        use_hc_mix = self._uses_hc_mix_aux()
+        if not use_hc_mix and pp_group.is_first_rank and 0 in self.aux_hidden_state_layers:
+            aux_hidden_states.append(
+                hidden_states.unflatten(-1, (self.config.hc_count, self.config.hidden_size)).mean(-2)
+            )
         for layer_idx, layer in islice(enumerate(self.layers), self.start_layer, self.end_layer):
             last_layer = layer
-            hidden_states, block_output, injection = layer(
+            capture_hc_mix = use_hc_mix and layer_idx in self.aux_hidden_state_layers
+            layer_output = layer(
+                **({"return_aux_hidden_state": True} if capture_hc_mix else {}),
                 hidden_states=hidden_states,
                 prev_block_output=block_output,
                 prev_injection=injection,
@@ -314,15 +373,11 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
                 query_start_loc=query_start_loc,
                 ngram_context=ngram_context,
             )
-            if layer_idx + 1 in self.aux_hidden_state_layers:
-                # This DFlash2 checkpoint consumes the mean of the completed
-                # layer's HC streams. Reuse the materialized BF16 state in the
-                # backbone instead of combining the same pending output again.
-                combined = layer.mlp_hyper_connection.combine(hidden_states, block_output, injection)
-                aux_hidden_states.append(combined.view(-1, self.config.hc_count, self.config.hidden_size).mean(dim=-2))
-                hidden_states = combined
-                block_output = None
-                injection = None
+            if capture_hc_mix:
+                hidden_states, block_output, injection, aux_state = layer_output
+                aux_hidden_states.append(aux_state)
+            else:
+                hidden_states, block_output, injection = layer_output
             if deepstack_input_embeds is not None and layer_idx < len(deepstack_input_embeds):
                 deepstack_embed = deepstack_input_embeds[f"deepstack_input_embeds_{layer_idx}"]
                 if self.use_hc_sequence_parallel:
@@ -341,11 +396,24 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
                     block_output = None
                     injection = None
                 hidden_states = hidden_states + deepstack_embed
+            if not use_hc_mix and layer_idx + 1 in self.aux_hidden_state_layers:
+                if block_output is not None:
+                    hidden_states = layer.mlp_hyper_connection.combine(hidden_states, block_output, injection)
+                    block_output = None
+                    injection = None
+                aux_hidden_states.append(
+                    hidden_states.unflatten(-1, (self.config.hc_count, self.config.hidden_size)).mean(-2)
+                )
 
-        if not get_pp_group().is_last_rank:
+        if not pp_group.is_last_rank:
             if last_layer is not None and block_output is not None:
                 hidden_states = last_layer.mlp_hyper_connection.combine(hidden_states, block_output, injection)
-            return IntermediateTensors({"hidden_states": hidden_states})
+            if self.use_hc_sequence_parallel and aux_hidden_states:
+                gathered = sp_all_gather(torch.cat(aux_hidden_states, dim=-1))[:full_num_tokens]
+                aux_hidden_states = [part.contiguous() for part in gathered.split(self.config.hidden_size, dim=-1)]
+            return IntermediateTensors(
+                {"hidden_states": hidden_states, **self.pack_local_aux_hidden_states(aux_hidden_states)}
+            )
 
         final_mixer = self.hyper_connection_mixer
         assert final_mixer is not None
@@ -355,6 +423,8 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
             multi_hidden, sample_hidden_states, _ = final_mixer.mix(hidden_states)
         else:
             multi_hidden, sample_hidden_states, _ = final_mixer.combine_and_mix(hidden_states, block_output, injection)
+        if use_hc_mix and self.config.num_hidden_layers in self.aux_hidden_state_layers:
+            aux_hidden_states.append(sample_hidden_states)
         if self.use_hc_sequence_parallel:
             # All sequence-parallel outputs are still token-sharded here. Pack
             # the sample head, the MTP buffer state and the DFlash2 aux taps so
@@ -381,9 +451,9 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
         if self._mtp_hidden_buffer is not None:
             num_tokens = multi_hidden.shape[0]
             self._mtp_hidden_buffer[:num_tokens].copy_(multi_hidden)
-        if aux_hidden_states:
-            return sample_hidden_states, aux_hidden_states
-        return sample_hidden_states
+        # The release runner collects upstream taps in the model. Main merges
+        # them in PPHandler and this compatibility method returns an empty list.
+        return sample_hidden_states, self.collect_remote_aux_hidden_states(intermediate_tensors) + aux_hidden_states
 
 
 # Qwen4ExpForCausalLM resolves this module global when it creates the backbone.
