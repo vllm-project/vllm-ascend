@@ -731,7 +731,7 @@ def _attend_eager(
             )
             processed_until = loop_stop
         chunk = 1 if verify else QUERY_CHUNK
-        early_fusion = layer.use_eager_prefill_fusions and is_prefill and snapshot is None
+        early_fusion = (layer.use_eager_prefill_fusions or mixed_c8) and is_prefill and snapshot is None
         sparse_prefill = None
         if use_cann_sparse:
             prefill_cls = getattr(layer, "prefill_attention_cls", _SparsePrefillAttention)
