@@ -57,7 +57,12 @@ def _checkpoint_output_sizes(layer: torch.nn.Module) -> tuple[int, ...] | None:
         total_num_kv_heads = _positive_int(getattr(layer, "total_num_kv_heads", None))
         head_size = _positive_int(getattr(layer, "head_size", None))
         v_head_size = _positive_int(getattr(layer, "v_head_size", head_size))
-        if all(dim is not None for dim in (total_num_heads, total_num_kv_heads, head_size, v_head_size)):
+        if (
+            total_num_heads is not None
+            and total_num_kv_heads is not None
+            and head_size is not None
+            and v_head_size is not None
+        ):
             qkv_sizes = (
                 total_num_heads * head_size,
                 total_num_kv_heads * head_size,
