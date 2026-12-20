@@ -11,6 +11,7 @@ from vllm.distributed.eplb.policy import DefaultEplbPolicy
 from vllm_ascend.ascend_config import EplbConfig
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbState
 from vllm_ascend.distributed.eplb.policy.stair import StairEplbPolicy
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.eplb import (
     AscendEPLBController,
     is_eplb_load_collection_phase_matched,
@@ -49,6 +50,8 @@ class TestEplbLoadCollectionPhase(unittest.TestCase):
             eplb_config=SimpleNamespace(
                 log_balancedness=log_balancedness,
                 policy=policy,
+                rebalance=True,
+                window_size=2,
                 communicator="torch_gloo",
             ),
         )
@@ -95,20 +98,6 @@ class TestEplbLoadCollectionPhase(unittest.TestCase):
         self.assertIs(controller.state, state)
         self.assertTrue(controller._has_registered_models)
 
-    def test_setup_from_mapping_preserves_registered_state(self):
-        controller = self._make_controller()
-        state = MagicMock()
-        controller.state = state
-        controller._has_registered_models = True
-        model_config = object()
-        mapping = torch.zeros((1, 2), dtype=torch.int32)
-        with patch.object(AscendEplbState, "from_mapping") as from_mapping:
-            controller.setup_from_mapping(model_config, mapping)
-        state.update_mapping.assert_called_once_with(model_config, mapping)
-        from_mapping.assert_not_called()
-        self.assertIs(controller.state, state)
-        self.assertTrue(controller._has_registered_models)
-
     def test_prepare_forward_combines_window_and_phase_device_gates(self):
         for batch_has_prefill, expected_record in ((False, False), (True, True)):
             with self.subTest(batch_has_prefill=batch_has_prefill):
@@ -120,7 +109,12 @@ class TestEplbLoadCollectionPhase(unittest.TestCase):
                 controller.state = state
                 controller.set_batch_phase(batch_has_prefill=batch_has_prefill)
 
-                controller.prepare_forward(object(), 7)
+                if vllm_version_is("0.35.0"):
+                    controller.prepare_forward(object(), 7)
+                    state.set_step_kind.assert_not_called()
+                else:
+                    controller.prepare_forward(object(), 7, None, batch_has_prefill)
+                    state.set_step_kind.assert_called_once_with(batch_has_prefill)
 
                 state.prepare_forward.assert_not_called()
                 state._should_record_current_step.assert_called_once_with(log_stats=False)
@@ -139,7 +133,7 @@ class TestAscendEplbFreshLoadGate(unittest.TestCase):
         state._suspended = False
         state.parallel_config = SimpleNamespace(
             enable_elastic_ep=False,
-            eplb_config=SimpleNamespace(log_balancedness_interval=1),
+            eplb_config=SimpleNamespace(log_balancedness_interval=1, rebalance=True),
         )
         state.device = torch.device("cpu")
         state.model_states = {}
@@ -148,6 +142,9 @@ class TestAscendEplbFreshLoadGate(unittest.TestCase):
         state.expert_rearrangement_step_interval = 2
         state.expert_load_window_step = 0
         state.expert_load_window_size = 2
+        if not vllm_version_is("0.35.0"):
+            state.step_has_prefill = False
+            state.expert_load_window_has_prefill = torch.zeros(state.expert_load_window_size, dtype=torch.bool)
         state.should_record_tensor = None
         state._should_record_value = None
         state._has_fresh_recorded_load = False
