@@ -1,0 +1,8 @@
+pr: 27276
+entries:
+  - category: bugfix
+    text: >-
+      Users enabling batch-invariant mode (VLLM_BATCH_INVARIANT=1) without
+      AscendC batch_invariant_ops now get broadcasted torch.matmul outputs for
+      2D and higher-rank tensors, and torch.bmm now rejects mismatched batch
+      dimensions and handles empty batches without crashing.
