@@ -12,7 +12,7 @@
   2. Per output tile: loop over `K` in `BLOCK_K` chunks; load the `x` row-block and `y` column-block with boundary masks (`other=0.0`), cast to fp32, accumulate `tl.dot` into `acc`.
   3. If `has_bias`: load the `bias[n]` slice (row-broadcast) and add it to `acc`.
   4. Store `acc` cast to the input dtype with an `(m < M) & (n < N)` mask, so arbitrary (non-aligned) `M`/`N`/`K` are handled without padding.
-- **Supported modes**: Atlas A2 and Atlas A3. Used by every model layer that goes through `torch.mm` / `torch.addmm` / `torch.bmm` / `torch.matmul` while batch-invariant mode is enabled (e.g. linear layers, attention score/value projections); works in both eager and graph-capture modes.
+- **Supported modes**: Atlas A2 and Atlas A3. Used by every model layer that goes through `torch.mm` / `torch.addmm` / `torch.matmul` (2D and 3D-by-2D paths) while batch-invariant mode is enabled (e.g. linear layers, attention projections); works in both eager and graph-capture modes.
 
 ## Parameters
 
