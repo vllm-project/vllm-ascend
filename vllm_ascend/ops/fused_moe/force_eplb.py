@@ -14,7 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-"""[Role] Build cached synthetic MoE routes for performance analysis.
+"""[Role] Build cached synthetic MoE routes for performance analysis and padding redistribution.
 [Invariants] A route contains distinct expert IDs per token under linear placement.
 [Timeouts & Locks] Uses the active forward context without waits or locks.
 [Side-Effect Policy] Allocates route tensors on cache misses and leaves router output untouched.
@@ -94,6 +94,55 @@ def get_force_eplb_topk(
         peak_to_mean=peak_to_mean,
         replicated_tokens=replicated_tokens,
     )
+
+
+def redistribute_padding_topk(
+    topk_ids: torch.Tensor,
+    num_source_tokens: int,
+    num_logical_experts: int,
+    *,
+    num_shared_experts: int = 0,
+) -> torch.Tensor:
+    """Spread trailing padding rows across experts, leaving source rows intact.
+
+    DP alignment pads a sequence-parallel shard with zero hidden states and
+    router logits. When the MegaMoE operator cannot consume an active mask
+    (Ascend 950 / A5 takes ``x_active_mask=None``), those identical padding
+    rows route to the same few experts and concentrate dispatch work that
+    finalize then discards. Replacing only the padding rows' routed expert
+    IDs with a round-robin table keeps the uniform shape the operator needs
+    without touching real token routes or routing weights. Shared-expert
+    columns appended by mix placement are preserved as-is.
+    """
+    if num_source_tokens < 0:
+        raise ValueError(f"num_source_tokens must be non-negative, got {num_source_tokens}")
+    if num_shared_experts < 0 or num_shared_experts >= topk_ids.shape[1]:
+        # Fail open like the other guards below: this is a performance fix on
+        # a path that already runs today, so keep the router's padding routes
+        # instead of failing the forward on an unexpected layout.
+        return topk_ids
+    if num_source_tokens >= topk_ids.shape[0]:
+        return topk_ids
+
+    # This is a performance fix on a path that already runs today; if the
+    # expert layout cannot form a round-robin table, keep the router's
+    # padding routes instead of failing the forward.
+    moe_comm_method = _EXTRA_CTX.moe_comm_method
+    if moe_comm_method is not None:
+        ep_size = moe_comm_method.moe_config.ep_size
+        if ep_size <= 0 or num_logical_experts % ep_size != 0:
+            return topk_ids
+
+    routed_width = topk_ids.shape[1] - num_shared_experts
+    balanced = get_force_eplb_topk(
+        topk_ids[num_source_tokens:, :routed_width],
+        num_logical_experts,
+    )
+    if balanced is None:
+        return topk_ids
+    if num_shared_experts:
+        balanced = torch.cat([balanced, topk_ids[num_source_tokens:, routed_width:]], dim=1)
+    return torch.cat([topk_ids[:num_source_tokens], balanced], dim=0)
 
 
 def _build_round_robin_topk(

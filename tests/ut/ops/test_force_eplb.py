@@ -149,3 +149,51 @@ def test_get_force_eplb_topk_requires_forward_context():
 
     with pytest.raises(AssertionError, match="Forward context is not set"):
         force_eplb.get_force_eplb_topk(topk_ids, num_logical_experts=8)
+
+
+def test_redistribute_padding_topk_spreads_only_padding_rows():
+    # Two source rows followed by eight identical zero-logit padding rows,
+    # as DP alignment produces on an idle sequence-parallel shard.
+    topk_ids = torch.tensor([[1, 2], [3, 4]] + [[0, 0]] * 8, dtype=torch.int32)
+    extras = SimpleNamespace(moe_comm_method=_make_moe_comm_method())
+    with patch.object(force_eplb, "_EXTRA_CTX", extras):
+        result = force_eplb.redistribute_padding_topk(topk_ids, num_source_tokens=2, num_logical_experts=8)
+
+    torch.testing.assert_close(result[:2], topk_ids[:2])
+    padding_counts = torch.bincount(result[2:].flatten().to(torch.int64), minlength=8)
+    assert padding_counts.tolist() == [2] * 8
+
+
+def test_redistribute_padding_topk_preserves_shared_expert_columns():
+    topk_ids = torch.tensor([[1, 2, 8]] + [[0, 0, 8]] * 8, dtype=torch.int32)
+    extras = SimpleNamespace(moe_comm_method=_make_moe_comm_method())
+    with patch.object(force_eplb, "_EXTRA_CTX", extras):
+        result = force_eplb.redistribute_padding_topk(
+            topk_ids,
+            num_source_tokens=1,
+            num_logical_experts=8,
+            num_shared_experts=1,
+        )
+
+    torch.testing.assert_close(result[:1], topk_ids[:1])
+    assert (result[1:, 2] == 8).all()
+    padding_counts = torch.bincount(result[1:, :2].flatten().to(torch.int64), minlength=8)
+    assert padding_counts.tolist() == [2] * 8
+
+
+def test_redistribute_padding_topk_without_padding_or_comm_method_is_identity():
+    topk_ids = torch.tensor([[1, 2], [3, 4]], dtype=torch.int32)
+    extras = SimpleNamespace(moe_comm_method=_make_moe_comm_method())
+    with patch.object(force_eplb, "_EXTRA_CTX", extras):
+        assert force_eplb.redistribute_padding_topk(topk_ids, num_source_tokens=2, num_logical_experts=8) is topk_ids
+
+    padded = torch.tensor([[1, 2], [0, 0]], dtype=torch.int32)
+    extras = SimpleNamespace(moe_comm_method=None)
+    with patch.object(force_eplb, "_EXTRA_CTX", extras):
+        assert force_eplb.redistribute_padding_topk(padded, num_source_tokens=1, num_logical_experts=8) is padded
+
+    # A layout that cannot form a round-robin table keeps the router routes
+    # instead of failing a forward that runs today.
+    extras = SimpleNamespace(moe_comm_method=_make_moe_comm_method())
+    with patch.object(force_eplb, "_EXTRA_CTX", extras):
+        assert force_eplb.redistribute_padding_topk(padded, num_source_tokens=1, num_logical_experts=7) is padded
