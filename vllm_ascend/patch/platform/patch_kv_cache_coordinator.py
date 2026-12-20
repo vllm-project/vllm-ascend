@@ -38,21 +38,23 @@ def get_kv_cache_coordinator(
     metrics_collector=None,
     num_hash_lookahead_tokens=0,
     allow_partial_hash_hits=True,
+    pcp_world_size=1,
 ):
     # Bounded-replay SWA can allocate private pages without caching a prefix.
     has_cacheable_groups = any(group.prefix_cacheable for group in kv_cache_config.kv_cache_groups)
     return _native_factory(
-        kv_cache_config,
-        max_model_len,
-        max_in_flight_tokens,
-        enable_caching and has_cacheable_groups,
-        enable_kv_cache_events,
-        dcp_world_size,
-        scheduler_block_size,
-        hash_block_size,
-        metrics_collector,
-        num_hash_lookahead_tokens,
-        allow_partial_hash_hits,
+        kv_cache_config=kv_cache_config,
+        max_model_len=max_model_len,
+        max_in_flight_tokens=max_in_flight_tokens,
+        enable_caching=enable_caching and has_cacheable_groups,
+        enable_kv_cache_events=enable_kv_cache_events,
+        dcp_world_size=dcp_world_size,
+        pcp_world_size=pcp_world_size,
+        scheduler_block_size=scheduler_block_size,
+        hash_block_size=hash_block_size,
+        metrics_collector=metrics_collector,
+        num_hash_lookahead_tokens=num_hash_lookahead_tokens,
+        allow_partial_hash_hits=allow_partial_hash_hits,
     )
 
 

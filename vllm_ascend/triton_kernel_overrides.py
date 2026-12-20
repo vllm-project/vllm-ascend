@@ -73,6 +73,7 @@ to lose.
 from __future__ import annotations
 
 import functools
+import importlib.util
 from collections.abc import Callable
 from typing import Any
 
@@ -290,7 +291,14 @@ def register_triton_kernels() -> None:
     from vllm.triton_utils.dispatcher import register_kernels
 
     overrides = TRITON_KERNEL_OVERRIDES
-    if not vllm_version_is("0.34.0"):
+    try:
+        has_hy_v4_dfly_kernel = (
+            importlib.util.find_spec("vllm.models.hy_v4.common.dfly_inputs")
+            is not None
+        )
+    except ModuleNotFoundError:
+        has_hy_v4_dfly_kernel = False
+    if not vllm_version_is("0.34.0") and has_hy_v4_dfly_kernel:
         overrides = {
             **overrides,
             # Triton-Ascend loads bool as i8; the upstream mask requires i1.

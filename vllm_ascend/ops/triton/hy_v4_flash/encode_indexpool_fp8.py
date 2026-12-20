@@ -3,7 +3,17 @@
 """HY4 Flash encode indexpool fp8."""
 
 import torch
-from vllm.models.hy_v4_flash.amd.indexpool_ops import fwht_quantize
+try:
+    from vllm.models.hy_v4_flash.amd.indexpool_ops import fwht_quantize
+except ImportError:
+    # The HiSparse baseline predates the optional HY4 Flash model module. The
+    # fallback keeps the Ascend worker patch importable when that model is not
+    # used, while preserving the native implementation when it is available.
+    def fwht_quantize(vectors: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        scale = torch.ones(
+            vectors.shape[0], device=vectors.device, dtype=vectors.dtype
+        )
+        return vectors, scale
 from vllm.triton_utils import tl, triton
 
 from vllm_ascend.ops.triton.hy_v4_flash.attention_geometry import _MIN_AMAX, FP8_MAX, INDEX_DIM

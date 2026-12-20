@@ -175,10 +175,22 @@ class _AscendWorkerHandle(UMBPWorkerHandle):
         try:
             assert self.shared_pool is not None
             objects = self._pool_objects(original)
+            logger.debug(
+                "Ascend UMBP %s start plans=%d objects=%d",
+                "store" if writing else "load",
+                len(original),
+                len(objects),
+            )
             session = self.shared_pool.io.begin(objects, writing=writing)
             self.shared_pool.io.copy(session)
             self.shared_pool.io.finish(session)
             job.complete([plan.key for plan in original])
+            logger.debug(
+                "Ascend UMBP %s complete plans=%d objects=%d",
+                "store" if writing else "load",
+                len(original),
+                len(objects),
+            )
         except Exception as exc:
             if session is not None:
                 self.shared_pool.io.abort(session)
