@@ -34,15 +34,18 @@ struct Shard {
         }
     }
 
-    // Only for uniform groups (cores % jobs == 0) and
-    // at least three AICs per job. The first four AIVs may be merging
-    // TopK rows. The next AIV prepares the allocation in its own UB.
-    // Transposition keeps every (request, prefetch part) assigned once.
-    __aicore__ inline uint32_t AllocationLane(uint32_t lane, uint32_t jobs) const
+    // With at least three AICs per request, the fifth AIV can prepare
+    // slots while the first four merge TopK. Give each request one lane
+    // in [0, jobs), then number all readers without gaps or duplicates.
+    __aicore__ inline uint32_t AllocationLane(uint32_t lane, uint32_t jobs, bool uniform) const
     {
         const uint32_t local = lane - 2 * base;
-        const uint32_t role = local == MAX_ROUTES ? 0 : (local < MAX_ROUTES ? local + 1 : local);
-        return role * jobs + job;
+        if (local == MAX_ROUTES) return job;
+        if (local < MAX_ROUTES) return (local + 1) * jobs + job;
+        if (uniform) return local * jobs + job;
+        // Uneven shards have different numbers of extra readers. Preserve
+        // their physical order, skipping the first five AIVs of each shard.
+        return lane + (MAX_ROUTES + 1) * (jobs - job - 1);
     }
 
     __aicore__ inline void Split(uint32_t core, uint32_t visible, uint32_t active)

@@ -125,34 +125,39 @@ public:
                 } else {
                     s.Assign(core, t.usedCoreNum, jobs);
                     Process(s, true);
-                    // Even, wide H32 shards: at most four AIVs merge rows.
-                    // Assign the fifth to allocation, keeping its UB live
-                    // across SyncAll. Transpose the other AIVs into the
-                    // existing (part, request) order used by StageScore.
-                    if (!t.stage && groups == 1 && s.span >= 3 && t.usedCoreNum % active == 0) {
-                        lane = s.AllocationLane(lane, active);
-                        // Partial early reads overlap the merge. The remaining
-                        // slots are distributed across all seven readers.
-                        earlyScore = prefetch && s.span == 4 && t.bitmapWords >= EARLY_WORDS;
-                        if (earlyScore && lane / active > MAX_ROUTES) {
-                            Request r;
-                            const uint32_t b = lane % active;
-                            if (Read(r, b) && CanPrefetch(r)) {
-                                const uint32_t part = lane / active - MAX_ROUTES - 1;
-                                auto rev = x.reverse + uint64_t(r.row) * t.bitmapWords * WARP;
-                                auto output = (__gm__ uint16_t *)(x.copyDst + uint64_t(b) * PLAN + HOT_START);
-                                asc_vf_call<EarlyScore>(dim3(LANES), rev,
-                                    (__gm__ const uint16_t *)scores + uint64_t(b) * MAX_ROUTES * t.sourceCapacity,
-                                    output, EARLY_WORDS * WARP, t.sourceCapacity, r.a, r.q,
-                                    part, EARLY_PARTS);
-                                VectorPipeBarrier();
-                            }
+                }
+                if (!t.stage && groups == 1 && t.usedCoreNum >= 3U * active) {
+                    const bool uniform = t.usedCoreNum % active == 0;
+                    if (balanced) {
+                        // Striped merges already use row-major lanes. Rotate
+                        // the first idle row into the allocation role.
+                        if (lane < MAX_ROUTES * active) lane += active;
+                        else if (lane < (MAX_ROUTES + 1) * active) lane -= MAX_ROUTES * active;
+                    } else {
+                        lane = s.AllocationLane(lane, active, uniform);
+                    }
+                    // Keep the existing uniform schedule. For uneven shards
+                    // require enough idle readers for every request.
+                    const bool readers = uniform ? s.span == 4 : t.usedCoreNum >= 4U * active;
+                    earlyScore = prefetch && readers && t.bitmapWords >= EARLY_WORDS;
+                    if (earlyScore && lane / active > MAX_ROUTES && lane / active <= MAX_ROUTES + EARLY_PARTS) {
+                        Request r;
+                        const uint32_t b = lane % active;
+                        if (Read(r, b) && CanPrefetch(r)) {
+                            const uint32_t part = lane / active - MAX_ROUTES - 1;
+                            auto rev = x.reverse + uint64_t(r.row) * t.bitmapWords * WARP;
+                            auto output = (__gm__ uint16_t *)(x.copyDst + uint64_t(b) * PLAN + HOT_START);
+                            asc_vf_call<EarlyScore>(dim3(LANES), rev,
+                                (__gm__ const uint16_t *)scores + uint64_t(b) * MAX_ROUTES * t.sourceCapacity,
+                                output, EARLY_WORDS * WARP, t.sourceCapacity, r.a, r.q,
+                                part, EARLY_PARTS);
+                            VectorPipeBarrier();
                         }
-                        if (lane < active && Read(req, lane) && !req.first && req.a <= 32 * UNION_WORDS &&
-                            t.bitmapWords <= 2 * CAP / WARP && req.OwnsRow(x.rows, active)) {
-                            Configure(req, true);
-                            prepared = true;
-                        }
+                    }
+                    if (lane < active && Read(req, lane) && !req.first && req.a <= 32 * UNION_WORDS &&
+                        t.bitmapWords <= 2 * CAP / WARP && req.OwnsRow(x.rows, active)) {
+                        Configure(req, true);
+                        prepared = true;
                     }
                 }
                 GlobalWritePipeBarrier();
