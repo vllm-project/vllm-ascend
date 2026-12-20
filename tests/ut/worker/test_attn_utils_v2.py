@@ -781,8 +781,8 @@ def test_v2_single_raw_mla_path_excludes_unsupported_modes(monkeypatch):
 
     blocked_spec = replace(spec, indexes_kv_by_block_stride=True)
     assert not blocked_spec.supports_single_raw_backing
-    assert not replace(spec, tokens_per_state=2).supports_single_raw_backing
-    assert not replace(spec, model_version="deepseek_v4").supports_single_raw_backing
+    assert not replace(spec, tokens_per_state=2).supports_single_raw_backing  # type: ignore[call-arg]
+    assert not replace(spec, model_version="deepseek_v4").supports_single_raw_backing  # type: ignore[call-arg]
     assert not attn_utils._uses_single_raw_mla_cache(vllm_config, layer_name, blocked_spec)
 
 
@@ -1046,7 +1046,7 @@ def test_null_block_and_recycled_blocks(monkeypatch, pages, shared):
     expected[pages : 2 * pages].copy_(expected[:pages])
     backing[:pages].fill_(2)
     expected[:pages].fill_(2)
-    zeroer.zero_block_ids([1])
+    zeroer.zero_block_ids([1])  # type: ignore[union-attr]
     assert torch.equal(backing.view(torch.uint8), expected.view(torch.uint8))
 
 
@@ -1945,7 +1945,7 @@ def test_v2_fused_offload_splits_target_and_draft_metadata_in_one_sfa_group(for_
         def __init__(self):
             self.calls = []
 
-        def build(self, common_prefix_len, common_attn_metadata, **kwargs):
+        def build(self, common_prefix_len, common_attn_metadata, **kwargs):  # type: ignore[override]
             self.calls.append(common_attn_metadata)
             return SimpleNamespace(common=common_attn_metadata)
 
@@ -2040,7 +2040,7 @@ def test_v2_fused_offload_prepares_request_ownership_and_restores_tails(monkeypa
     )
     block_table = torch.zeros((1, 1), dtype=torch.int32)
     result = state.prepare_attn(
-        batch,
+        batch,  # type: ignore[arg-type]
         CUDAGraphMode.NONE,
         (block_table,),
         torch.zeros((1, 1), dtype=torch.int32),
@@ -2426,7 +2426,7 @@ def test_mrv2_builds_shared_dsa_metadata_for_each_execution_mode(
         model_state.vllm_config = SimpleNamespace(
             parallel_config=parallel_config,
         )
-        model_state.pcp_manager = pcp_manager
+        model_state.pcp_manager = pcp_manager  # type: ignore[assignment]
         input_batch = SimpleNamespace(
             num_reqs=2,
             num_reqs_after_padding=4,
@@ -2445,7 +2445,7 @@ def test_mrv2_builds_shared_dsa_metadata_for_each_execution_mode(
             attn_state=None,
         )
         metadata = model_state.prepare_attn(
-            input_batch=input_batch,
+            input_batch=input_batch,  # type: ignore[arg-type]
             cudagraph_mode=cudagraph_mode,
             block_tables=block_tables,
             slot_mappings=slot_mappings,
@@ -2672,12 +2672,15 @@ def test_dsa_builder_receives_full_graph_mode(capture, full_graph):
 
 
 @pytest.mark.parametrize("for_cudagraph_capture", [False, True])
-def test_build_attn_metadata_propagates_prefill_and_pcp_context(for_cudagraph_capture):
+@pytest.mark.parametrize("pcp_partitioned", [True, False], ids=["partitioned", "unpartitioned"])
+def test_build_attn_metadata_propagates_prefill_and_pcp_context(for_cudagraph_capture, pcp_partitioned):
     builder = _CaptureStateBuilder() if for_cudagraph_capture else _PrefillStateBuilder()
     attn_group = _metadata_test_group(["layer.0"], builder)
     kv_cache_config = _empty_kv_cache_config()
     is_prefilling = torch.tensor([True])
-    pcp_context: SimpleNamespace = SimpleNamespace(for_attention_group=lambda _: pcp_context)
+    pcp_context: SimpleNamespace | None = (
+        SimpleNamespace(for_attention_group=lambda _: pcp_context) if pcp_partitioned else None
+    )
 
     metadata = attn_utils.build_attn_metadata(
         attn_groups=[[attn_group]],
@@ -2692,7 +2695,8 @@ def test_build_attn_metadata_propagates_prefill_and_pcp_context(for_cudagraph_ca
         slot_mappings=(torch.zeros(1, dtype=torch.int64),),
         kv_cache_config=kv_cache_config,
         is_prefilling=is_prefilling,
-        pcp_context=pcp_context,
+        pcp_context=pcp_context,  # type: ignore[arg-type]
+        pcp_partitioned=pcp_partitioned,
         seq_lens_np=np.array([1], dtype=np.int32),
         positions=torch.tensor([0], dtype=torch.int64),
         for_cudagraph_capture=for_cudagraph_capture,
@@ -2703,7 +2707,8 @@ def test_build_attn_metadata_propagates_prefill_and_pcp_context(for_cudagraph_ca
     assert builder.extra_kwargs == {}
     assert builder.common_attn_metadata is not None
     assert builder.common_attn_metadata.pcp_context is pcp_context
-    assert builder.common_attn_metadata.pcp_cache_group_idx == 0
+    assert builder.common_attn_metadata.pcp_cache_group_idx == (0 if pcp_partitioned else None)
+    assert builder.common_attn_metadata.pcp_partitioned is pcp_partitioned
     assert builder.common_attn_metadata.draft_index == 1
 
 
@@ -2962,13 +2967,15 @@ def test_sfa_indexer_allocates_and_reshapes_scale_views(
         )
     assert caches["alias"] is caches[layer_name]
     if hybrid_backing:
-        assert indexer_k.data_ptr() == raw[layer_name].data_ptr()
+        assert indexer_k.data_ptr() == raw[layer_name].data_ptr()  # type: ignore[union-attr]
         if scale_dim:
             key_page_bytes = raw_k.numel() // (num_blocks * kernel_parts * dcp_size)
-            assert parts[1].data_ptr() == raw[layer_name].data_ptr() + key_page_bytes
+            assert parts[1].data_ptr() == raw[layer_name].data_ptr() + key_page_bytes  # type: ignore[union-attr]
             assert parts[1].dtype == scale_dtype
             row_bytes = spec.page_size_bytes // (spec.block_size * dcp_size)
-            main = raw[layer_name].view(num_blocks, spec.block_size * dcp_size, 1, row_bytes)
+            main = raw[layer_name].view(  # type: ignore[union-attr]
+                num_blocks, spec.block_size * dcp_size, 1, row_bytes
+            )
             main_spec = AscendMLAAttentionSpec(
                 block_size=spec.block_size * dcp_size, num_kv_heads=1, head_size=row_bytes, dtype=torch.int8
             )
@@ -2988,12 +2995,12 @@ def test_sfa_indexer_allocates_and_reshapes_scale_views(
             # Use the real zeroer's address table and verify that recycling
             # scheduler block 1 never clears the neighboring live block 0.
             backing = raw[layer_name]
-            backing.fill_(23)
+            backing.fill_(23)  # type: ignore[union-attr]
             for component in zeroer._zeroers:
                 addresses, strides, spans, *_ = component._meta
                 for address, stride, span in zip(addresses.tolist(), strides.tolist(), spans.tolist()):
-                    offset = address - backing.data_ptr() + stride * 4
-                    backing[offset : offset + span * 4].zero_()
+                    offset = address - backing.data_ptr() + stride * 4  # type: ignore[union-attr]
+                    backing[offset : offset + span * 4].zero_()  # type: ignore[union-attr]
             assert torch.all(backing[: spec.page_size_bytes] == 23)
             assert torch.all(backing[spec.page_size_bytes :] == 0)
 
@@ -3016,8 +3023,10 @@ def test_sparse_hybrid_page_alignment_preserves_native_component_pages(indexer_d
     # PR4's paired planner aligns recurrent states to main pages separately.
     # Enlarging token blocks to equalize MLA/indexer bytes changes ownership.
     assert specs == original
-    assert specs["main"].page_size_bytes == 147456
-    assert specs["indexer"].page_size_bytes == (32768 if indexer_scale_dim == 0 else 16640)
+    assert specs["main"].page_size_bytes == 147456  # type: ignore[attr-defined]
+    assert specs["indexer"].page_size_bytes == (  # type: ignore[attr-defined]
+        32768 if indexer_scale_dim == 0 else 16640
+    )
 
 
 def test_sfa_indexer_li_c4_allocates_and_reshapes_scale_views(monkeypatch):
@@ -3703,7 +3712,7 @@ def test_hybrid_mla_manager_pages_do_not_alias_other_mamba_blocks(
         dtypes=(dtype, torch.float32),
     )
     page_bytes = max(mla_spec.page_size_bytes, mamba_spec.page_size_bytes) + page_padding_bytes
-    mla_spec = replace(mla_spec, page_size_padded=page_bytes)
+    mla_spec = replace(mla_spec, page_size_padded=page_bytes)  # type: ignore[call-arg]
     mamba_spec = replace(mamba_spec, page_size_padded=page_bytes)
     layer_bytes = num_blocks * page_bytes
     backing_bytes = raw_offset_bytes + layer_bytes + guard_bytes
@@ -3984,13 +3993,13 @@ def test_step5_align_hybrid_attention_page_sizes_excludes_sparse_summary_layers(
 
     # Dense layers still align: the sliding-window page doubles its block
     # to reach the main page.
-    assert specs["model.layers.1.self_attn"].block_size == 2 * STEP5_BLOCK
-    assert specs["model.layers.1.self_attn"].real_page_size_bytes == STEP5_MAIN_PAGE
-    assert specs[STEP5_L0].block_size == STEP5_BLOCK
+    assert specs["model.layers.1.self_attn"].block_size == 2 * STEP5_BLOCK  # type: ignore[attr-defined]
+    assert specs["model.layers.1.self_attn"].real_page_size_bytes == STEP5_MAIN_PAGE  # type: ignore[attr-defined]
+    assert specs[STEP5_L0].block_size == STEP5_BLOCK  # type: ignore[attr-defined]
     # The auxiliary summary page is left exactly as the planner wrote it.
     assert specs[STEP5_SUMMARY] is summary_before
-    assert specs[STEP5_SUMMARY].block_size == STEP5_BLOCK
-    assert specs[STEP5_SUMMARY].real_page_size_bytes == 4096
+    assert specs[STEP5_SUMMARY].block_size == STEP5_BLOCK  # type: ignore[attr-defined]
+    assert specs[STEP5_SUMMARY].real_page_size_bytes == 4096  # type: ignore[attr-defined]
 
 
 def test_step5_align_hybrid_attention_page_sizes_rejects_incompatible_dense_kv_ratio() -> None:
@@ -4797,7 +4806,7 @@ def test_create_kv_cache_runtime_views_padded_hybrid_strided_and_contiguous_erro
     from vllm.v1.attention.backends.gdn_attn import GDNAttentionBackend
 
     full_spec = FullAttentionSpec(block_size=128, num_kv_heads=2, head_size=64, dtype=torch.float16)
-    padded_full_spec = replace(full_spec, page_size_padded=full_spec.page_size_bytes + 128)
+    padded_full_spec = replace(full_spec, page_size_padded=full_spec.page_size_bytes + 128)  # type: ignore[call-arg]
     mamba_spec = MambaSpec(block_size=128, shapes=((4, 16),), dtypes=(torch.bfloat16,))
 
     hybrid_cfg, hybrid_backing, hybrid_groups, hybrid_offsets = _build_runtime_view_fixture(

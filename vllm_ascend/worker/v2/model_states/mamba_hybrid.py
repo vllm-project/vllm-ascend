@@ -661,6 +661,7 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
             attn_state=input_batch.attn_state,
             model_specific_attn_metadata=self.with_idle_dp_attn_metadata(model_specific_metadata),
             pcp_context=pcp_context,
+            pcp_partitioned=pcp_context is not None,
             full_graph_mode=cudagraph_mode == CUDAGraphMode.FULL,
             for_cudagraph_capture=for_capture,
             common_metadata_callback=(

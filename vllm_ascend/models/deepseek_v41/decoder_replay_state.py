@@ -667,6 +667,7 @@ class DecoderReplayState:
                 replay_start=self.replay_start[:num_reqs],
                 pcp_context=self.replay_pcp_context,
                 pcp_cache_group_idx=group_id if self.replay_pcp_context is not None else None,
+                pcp_partitioned=self.replay_pcp_context is not None,
             )
             value = builder.build(
                 0,

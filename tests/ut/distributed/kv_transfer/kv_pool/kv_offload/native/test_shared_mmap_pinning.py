@@ -19,6 +19,9 @@ from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 
 import vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.cpu_npu as cpu_npu_mod
 import vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.npu as npu_mod
+from vllm_ascend.utils import vllm_version_is
+
+_REGION_KWARGS = {} if vllm_version_is("0.35.0") else {"unlink_owner": False}
 
 
 @pytest.fixture
@@ -54,6 +57,7 @@ def test_registers_real_mmap_ranges_without_copy(pin_ops, slot_only):
         rank=2,
         kv_bytes_per_chunk=4 * page_size,
         cpu_page_size=page_size,
+        **_REGION_KWARGS,
     )
     worker = _worker(region)
     use_slots = slot_only and hasattr(region, "iter_worker_slot_ranges")
@@ -350,6 +354,7 @@ def test_failed_constructor_keeps_registered_mapping_alive(monkeypatch, pin_ops,
             rank=0,
             kv_bytes_per_chunk=2 * page_size,
             cpu_page_size=page_size,
+            **_REGION_KWARGS,
         )
         region_ref = weakref.ref(region)
         mapping_ref = weakref.ref(region.mmap_obj)
@@ -385,7 +390,10 @@ def test_failed_constructor_keeps_registered_mapping_alive(monkeypatch, pin_ops,
         assert len(unregister_attempts) == (expected_attempts if release_failure == "unregister" else 0)
         assert region_ref() is not None
         assert not Path(path).exists()
-        assert not region_ref()._creator
+        if vllm_version_is("0.35.0"):
+            assert not region_ref()._creator
+        else:
+            assert not region_ref()._created_for_peers
         mapping = mapping_ref()
         assert mapping is not None and not mapping.closed
         mapping[0] = 73
@@ -426,7 +434,13 @@ def test_failed_worker_process_unlinks_only_creator_files(monkeypatch, pin_ops, 
         pytest.skip("This vLLM version does not register multiple slots")
     # Exercise all segment names with small real mappings, not GiBs of memory.
     page_size = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
-    kwargs = dict(num_chunks=8, rank=0, kv_bytes_per_chunk=2 * page_size, cpu_page_size=page_size)
+    kwargs = dict(
+        num_chunks=8,
+        rank=0,
+        kv_bytes_per_chunk=2 * page_size,
+        cpu_page_size=page_size,
+        **_REGION_KWARGS,
+    )
     if hasattr(region_mod, "_MIN_SEGMENT_BYTES"):
         monkeypatch.setattr(region_mod, "_MIN_SEGMENT_BYTES", page_size)
         kwargs["num_segments"] = 4
@@ -457,7 +471,10 @@ def test_failed_worker_process_unlinks_only_creator_files(monkeypatch, pin_ops, 
     def fail_in_child():
         receive.close()
         region = SharedOffloadRegion(engine_id=engine_id, **kwargs)
-        assert region._creator is creator
+        if vllm_version_is("0.35.0"):
+            assert region._creator is creator
+        else:
+            assert region._created_for_peers is creator
         paths = [entry[0] for entry in getattr(region, "_segments", [(region.mmap_path, 0, 0)])]
         caches = SimpleNamespace(
             tensors=[SimpleNamespace(tensor=torch.empty((4, 4), dtype=torch.int8), page_size_bytes=4)],
@@ -516,6 +533,7 @@ def test_failed_shutdown_unlinks_creator_files_without_unmapping(pin_ops, failur
         rank=0,
         kv_bytes_per_chunk=page_size,
         cpu_page_size=page_size,
+        **_REGION_KWARGS,
     )
     worker = _worker(region)
     worker._store_handler = SimpleNamespace(shutdown=Mock())
@@ -527,7 +545,10 @@ def test_failed_shutdown_unlinks_creator_files_without_unmapping(pin_ops, failur
         with pytest.raises(RuntimeError, match="release failed"):
             worker.shutdown()
         assert not Path(region.mmap_path).exists()
-        assert not region._creator
+        if vllm_version_is("0.35.0"):
+            assert not region._creator
+        else:
+            assert not region._created_for_peers
         assert not region.mmap_obj.closed
         assert worker._pinned_tensors
         region.mmap_obj[0] = 91

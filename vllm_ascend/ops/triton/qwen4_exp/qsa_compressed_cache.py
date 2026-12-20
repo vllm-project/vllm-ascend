@@ -6,6 +6,7 @@ import torch
 from vllm.triton_utils import HAS_TRITON, tl, triton
 
 from vllm_ascend.ops.triton.triton_utils import insert_slice
+from vllm_ascend.utils import vllm_version_is
 
 # QSA ratio-4 keys use a NeoX rotary prefix and an unrotated suffix.
 _COMPRESS_RATIO = 4
@@ -66,6 +67,7 @@ def _compress_qsa_groups_norm_mrope_store_segments_kernel(
     COMPRESSOR_STATE_SIZE: tl.constexpr,
     LOAD_ROPE_POSITIONS: tl.constexpr,
     USE_SOURCE_ROW_MAP: tl.constexpr,
+    STATE_BLOCK_ZERO_VALID: tl.constexpr,
     RAW_POSITION_OFFSET: tl.constexpr,
     norm_weight_ptr,
     rotary_cache_ptr,
@@ -107,7 +109,10 @@ def _compress_qsa_groups_norm_mrope_store_segments_kernel(
                 mask=first < chunk_start,
                 other=-1,
             )
-            state_valid = (state_block >= 0) & (state_block < num_compressor_state_blocks)
+            if STATE_BLOCK_ZERO_VALID:
+                state_valid = (state_block >= 0) & (state_block < num_compressor_state_blocks)
+            else:
+                state_valid = (state_block > 0) & (state_block < num_compressor_state_blocks)
             accumulator_lo = tl.zeros((HALF_ROPE,), tl.float32)
             accumulator_hi = tl.zeros((HALF_ROPE,), tl.float32)
             accumulator_tail = tl.zeros((TAIL_DIM,), tl.float32)
@@ -366,6 +371,7 @@ def try_qsa_compress_groups_norm_rope_store(
         COMPRESSOR_STATE_SIZE=compressor_state_cache.shape[1],
         LOAD_ROPE_POSITIONS=load_rope_positions,
         USE_SOURCE_ROW_MAP=source_row_map is not None,
+        STATE_BLOCK_ZERO_VALID=vllm_version_is("0.35.0"),
         RAW_POSITION_OFFSET=position_offset,
         norm_weight_ptr=norm_weight,
         rotary_cache_ptr=rotary_cache,

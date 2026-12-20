@@ -171,7 +171,7 @@ class SparseHCCLTrainerWeightTransferEngine(SparseNCCLTrainerWeightTransferEngin
 
         engine = cls(client=client, source=source, is_sender=init_info.is_sender)
         if not vllm_version_is("0.35.0"):
-            engine._apply_pause_config(init_info)
+            engine._apply_pause_config(init_info)  # type: ignore[attr-defined]
         if not engine.is_sender:
             return engine
         worker_init_info = HCCLWeightTransferInitInfo(
@@ -181,13 +181,14 @@ class SparseHCCLTrainerWeightTransferEngine(SparseNCCLTrainerWeightTransferEngin
             world_size=init_info.world_size,
         )
 
+        # 0.35.0 has no pause hook; main wraps the collective init in pause.
+        rendezvous = (
+            nullcontext() if vllm_version_is("0.35.0") else engine._pause_for_init()  # type: ignore[attr-defined]
+        )
         with ExitStack() as cleanup:
             cleanup.callback(engine.shutdown)
             # Trainer and workers must enter HCCL initialization concurrently.
-            with (
-                nullcontext() if vllm_version_is("0.35.0") else engine._pause_for_init(),
-                ThreadPoolExecutor(max_workers=1) as exe,
-            ):
+            with ThreadPoolExecutor(max_workers=1) as exe, rendezvous:
                 future = exe.submit(
                     engine.client.init_weight_transfer_engine,
                     asdict(worker_init_info),

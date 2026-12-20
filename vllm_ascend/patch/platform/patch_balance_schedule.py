@@ -850,6 +850,10 @@ class BalanceScheduler(Scheduler):
                 if num_external_computed_tokens > 0:
                     # load_kv_async is False here
                     has_sync_kv_loads = True
+                    if not vllm_version_is("0.35.0"):
+                        self._sync_kv_load_blocks[request.request_id] = self.kv_cache_manager.get_block_ids_from_token(
+                            request.request_id, num_new_local_computed_tokens
+                        )
                 if self.collect_stats:
                     request.record_event(EngineCoreEventType.SCHEDULED, scheduled_timestamp)
                 if request.status == RequestStatus.WAITING:
@@ -938,7 +942,7 @@ class BalanceScheduler(Scheduler):
                 req,
                 req_to_new_blocks[req.request_id].get_block_ids()
                 if vllm_version_is("0.35.0")
-                else req_to_new_blocks[req.request_id].get_block_ids(packed=True),
+                else req_to_new_blocks[req.request_id].get_block_ids(packed=True),  # type: ignore[call-arg]
                 req._all_token_ids,
                 uses_mrope=self.model_uses_mrope,
             )

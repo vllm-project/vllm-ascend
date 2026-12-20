@@ -27,7 +27,6 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
 )
 from vllm.v1.utils import CpuGpuBuffer
-from vllm.v1.worker.cp_utils import check_attention_cp_compatibility
 from vllm.v1.worker.gpu.attn_utils import (
     get_shared_kv_cache_layers,
     init_attn_backend,
@@ -70,6 +69,12 @@ from vllm_ascend.utils import (
 from vllm_ascend.worker.v2.attn_utils import build_attn_state
 from vllm_ascend.worker.v2.input_batch import mamba_prefill_checkpoint_fields
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
+
+if vllm_version_is("0.35.0"):
+    from vllm.v1.worker import cp_utils  # type: ignore[import-not-found]
+else:
+    from vllm.v1.worker.gpu import cp_utils  # type: ignore[import-not-found]
+check_attention_cp_compatibility = cp_utils.check_attention_cp_compatibility
 
 _ATTENTION_BLOCK_SIZE_LIMIT = 128 * 128
 

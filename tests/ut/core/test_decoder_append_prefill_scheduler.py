@@ -205,7 +205,7 @@ def make_scheduler(cls):
         include_finished_set=True,
     )
     empty_blocks = SimpleNamespace(
-        get_block_ids=lambda *, packed=False: (array("i"),) if packed else ([],), blocks=([],)
+        get_block_ids=lambda *, packed=False, **_: (array("i"),) if packed else ([],), blocks=([],)
     )
     manager = scheduler.kv_cache_manager
     manager.get_blocks.return_value = empty_blocks

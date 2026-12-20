@@ -20,6 +20,7 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import (
     MXFP8_HEAD_DIM,
     resolve_qsa_kv_layout,
 )
+from vllm_ascend.utils import vllm_version_is
 
 _FUSED_INDEX_HEAD_DIM = 128
 _PACKED_KEY_WORDS = _FUSED_INDEX_HEAD_DIM // 2  # Two BF16 key values per INT32 word.
@@ -184,6 +185,7 @@ def _compress_qsa_groups_kernel(
     BLOCK_D: tl.constexpr,
     LOAD_ROPE_POSITIONS: tl.constexpr,
     USE_SOURCE_ROW_MAP: tl.constexpr,
+    STATE_BLOCK_ZERO_VALID: tl.constexpr = False,
     norm_weight_ptr=None,
     rotary_cache_ptr=None,
     compressed_cache_ptr=None,
@@ -221,9 +223,14 @@ def _compress_qsa_groups_kernel(
         mask=valid_request,
         other=-1,
     )
-    valid_compressor_state_block = (compressor_state_block >= 0) & (
-        compressor_state_block < num_compressor_state_blocks
-    )
+    if STATE_BLOCK_ZERO_VALID:
+        valid_compressor_state_block = (compressor_state_block >= 0) & (
+            compressor_state_block < num_compressor_state_blocks
+        )
+    else:
+        valid_compressor_state_block = (compressor_state_block > 0) & (
+            compressor_state_block < num_compressor_state_blocks
+        )
     valid_row = (
         (row < num_rows)
         & valid_request
@@ -827,6 +834,7 @@ def qsa_compress_groups_with_ratio(
         HEAD_DIM=raw_keys.shape[2],
         LOAD_ROPE_POSITIONS=load_rope_positions,
         USE_SOURCE_ROW_MAP=source_row_map is not None,
+        STATE_BLOCK_ZERO_VALID=vllm_version_is("0.35.0"),
         BLOCK_D=triton.next_power_of_2(raw_keys.shape[2]),
         norm_weight_ptr=norm_weight,
         rotary_cache_ptr=rotary_cache,
@@ -1011,6 +1019,7 @@ def _compress_qsa_groups_norm_mrope_store_kernel(
     BLOCK_D: tl.constexpr,
     LOAD_ROPE_POSITIONS: tl.constexpr,
     USE_SOURCE_ROW_MAP: tl.constexpr,
+    STATE_BLOCK_ZERO_VALID: tl.constexpr,
     norm_weight_ptr,
     rotary_cache_ptr,
     compressed_cache_ptr,
@@ -1050,9 +1059,14 @@ def _compress_qsa_groups_norm_mrope_store_kernel(
         mask=row_mask & valid_request,
         other=-1,
     )
-    valid_compressor_state_block = (compressor_state_block >= 0) & (
-        compressor_state_block < num_compressor_state_blocks
-    )
+    if STATE_BLOCK_ZERO_VALID:
+        valid_compressor_state_block = (compressor_state_block >= 0) & (
+            compressor_state_block < num_compressor_state_blocks
+        )
+    else:
+        valid_compressor_state_block = (compressor_state_block > 0) & (
+            compressor_state_block < num_compressor_state_blocks
+        )
     safe_compressor_state_block = tl.minimum(
         tl.maximum(compressor_state_block, 0),
         num_compressor_state_blocks - 1,
@@ -1717,6 +1731,7 @@ def qsa_compress_norm_mrope_store(
         BLOCK_M=block_m,
         LOAD_ROPE_POSITIONS=load_rope_positions,
         USE_SOURCE_ROW_MAP=source_row_map is not None,
+        STATE_BLOCK_ZERO_VALID=vllm_version_is("0.35.0"),
         BLOCK_D=triton.next_power_of_2(raw_keys.shape[2]),
         norm_weight_ptr=norm_weight,
         rotary_cache_ptr=rotary_cache,

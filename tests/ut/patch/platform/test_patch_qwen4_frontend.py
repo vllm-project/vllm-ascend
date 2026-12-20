@@ -195,7 +195,13 @@ def _call_preprocess_chat(serving: Any, request: ChatCompletionRequest, default_
     if default_kwargs is not None:
         from vllm.renderers.types import ChatTemplateConfig
 
-        serving.renderer.chat_template_config = ChatTemplateConfig(default_chat_template_kwargs=default_kwargs)
+        chat_template_config = ChatTemplateConfig(default_chat_template_kwargs=default_kwargs)
+        if not hasattr(chat_template_config, "resolve_content_format"):
+            try:
+                chat_template_config.resolve_content_format = lambda content_format: content_format
+            except (AttributeError, TypeError):
+                pass
+        serving.renderer.chat_template_config = chat_template_config
     return asyncio.run(OnlineRenderer.preprocess_chat(serving, request, request.messages))
 
 

@@ -8,7 +8,7 @@ from vllm.config.speculative import SpeculativeConfig
 from vllm.model_executor.models.config import Qwen4ExpForConditionalGenerationConfig
 from vllm.transformers_utils.configs.speculators import SpeculatorsConfig
 
-from vllm_ascend.utils import is_deepseek_v41
+from vllm_ascend.utils import is_deepseek_v41, vllm_version_is
 
 _orig_post_init = SpeculativeConfig.__post_init__
 _orig_hf_config_override = SpeculativeConfig.hf_config_override
@@ -251,6 +251,11 @@ def _install_qwen4_exp_speculative_patch() -> None:
         return
 
     def _ascend_qwen4_exp_verify_and_update_config(vllm_config, _upstream=current) -> None:
+        if not vllm_version_is("0.35.0"):
+            # Upstream enables DFlash/DSpark/extract_hidden_states for
+            # out-of-tree platforms, which includes Ascend.
+            _upstream(vllm_config)
+            return
         spec_config = getattr(vllm_config, "speculative_config", None)
         draft_model_config = getattr(spec_config, "draft_model_config", None)
         draft_architectures = getattr(draft_model_config, "architectures", None) or ()

@@ -139,7 +139,7 @@ class RejectionSampler310V2(RejectionSampler):
     ) -> SamplerOutput:
         if num_drafts is not None:
             raise NotImplementedError("310P cannot verify draft_early_exit placeholders.")
-        del draft_logits
+        del draft_logits, num_drafts
         num_reqs = input_batch.num_reqs
         idx_mapping_np = input_batch.idx_mapping_np
         expanded_idx_mapping = input_batch.expanded_idx_mapping

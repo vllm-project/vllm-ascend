@@ -57,7 +57,7 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker.gpu.attn_utils import get_shared_kv_cache_layers
 from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
-from vllm.v1.worker.utils import AttentionGroup, select_common_block_size
+from vllm.v1.worker.utils import AttentionGroup, layer_kernel_block_size, select_common_block_size
 
 from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config
 from vllm_ascend.attention.attention_c8_mxfp import mxfp_cache_views_for_spec
@@ -531,10 +531,9 @@ def build_attn_metadata(
             dcp_local_seq_lens_cpu=dcp_local_seq_lens_cpu,
             pcp_context=pcp_context,
             pcp_cache_group_idx=i if pcp_context is not None else None,
+            pcp_partitioned=pcp_partitioned,
             **common_attn_metadata_extra_kwargs,
         )
-        if not vllm_version_is("0.35.0"):
-            common_attn_metadata.pcp_partitioned = pcp_partitioned
         if common_metadata_callback is not None:
             common_metadata_callback(i, common_attn_metadata)
 
@@ -1649,6 +1648,32 @@ if not vllm_version_is("0.35.0"):
             raise NotImplementedError("KV connectors requiring pool-relative spans need a unified Ascend KV cache.")
 
 
+def _kv_cache_memory_spans(kv_cache_config: KVCacheConfig, layout: KVCacheLayout) -> tuple[Any, dict[str, Any]]:
+    """Build Core memory spans while normalizing legacy zero layer strides.
+
+    Ascend descriptors use ``layer_stride == 0`` to overlay aliased layers (and
+    for single-layer placements). Core's span helpers reject zero fixed strides,
+    so expand those descriptors into positive-stride single-layer entries at
+    the same offset before asking Core for segments and layer spans.
+    """
+    if all(tensor.layer_stride > 0 for tensor in kv_cache_config.kv_cache_tensors):
+        return kv_cache_config.segments(layout), kv_cache_config.layer_spans(layout)
+    tensors = []
+    for tensor in kv_cache_config.kv_cache_tensors:
+        if tensor.layer_stride > 0:
+            tensors.append(tensor)
+            continue
+        stride = tensor.block_stride * kv_cache_config.num_blocks_of(tensor)
+        if len(tensor.layers) == 1:
+            tensors.append(replace(tensor, layer_stride=stride))
+        else:
+            tensors.extend(
+                replace(tensor, layers=[layer_name], layer_stride=stride) for layer_name in tensor.layers
+            )
+    normalized = replace(kv_cache_config, kv_cache_tensors=tensors)
+    return normalized.segments(layout), normalized.layer_spans(layout)
+
+
 def unified_allocate_kv_cache(
     kv_cache_config: KVCacheConfig,
     device: torch.device,
@@ -1682,7 +1707,7 @@ def unified_allocate_kv_cache(
     # Preserve the existing 2 MiB base-address alignment for KV transfer.
     logger.info("Allocating unified KV cache: %d bytes", backing_size)
     buf = _allocate_int8_cache_tensor(backing_size, KV_CACHE_BUFFER_ALIGNMENT, device)
-    caches = create_kv_cache_runtime_views(
+    views = create_kv_cache_runtime_views(
         kv_cache_config,
         buf,
         attn_groups,
@@ -1691,24 +1716,10 @@ def unified_allocate_kv_cache(
         layout,
     )
     if vllm_version_is("0.35.0"):
-        return caches
-    # Ascend uses zero layer stride for singleton and rotating slots.
-    # Core requires a positive stride. Give each alias a singleton descriptor
-    # at the same offset without mutating the planner's sharing information.
-    placement = kv_cache_config
-    if any(t.layer_stride == 0 for t in kv_cache_config.kv_cache_tensors):
-        tensors = []
-        for tensor in kv_cache_config.kv_cache_tensors:
-            if tensor.layer_stride:
-                tensors.append(tensor)
-                continue
-            # Unified allocation only admits layer-outermost layouts.
-            stride = tensor.block_stride * kv_cache_config.num_blocks_of(tensor)
-            for name in tensor.layers:
-                tensors.append(replace(tensor, layers=[name], layer_stride=stride))
-        placement = replace(kv_cache_config, kv_cache_tensors=tensors)
-    memory = KVCacheMemory((buf,), ((buf,),), placement.segments(layout), placement.layer_spans(layout))
-    return KVCacheViews(caches, memory, group_sizes)
+        return views
+    segments, layer_spans = _kv_cache_memory_spans(kv_cache_config, layout)
+    memory = KVCacheMemory((buf,), ((buf,),), segments, layer_spans)
+    return KVCacheViews(views, memory, group_sizes)
 
 
 _UNIFIED_KV_CACHE_MODEL_TYPES = (
@@ -1786,7 +1797,7 @@ def allocate_kv_cache_main(
         device=device,
     )
 
-    caches = _reshape_kv_cache_v2(
+    views = _reshape_kv_cache_v2(
         attn_groups=attn_groups,
         kv_cache_raw_tensors=raw_tensors,
         cache_dtype=vllm_config.cache_config.cache_dtype,
@@ -1795,16 +1806,16 @@ def allocate_kv_cache_main(
         kv_cache_config=kv_cache_config,
     )
     if vllm_version_is("0.35.0"):
-        return caches
+        return views
     group_sizes = tuple(
         layer_kernel_block_size(i, kernel_block_sizes) or group.block_size
         for i, group in enumerate(kv_cache_config.kv_cache_groups)
     )
     if not kv_cache_config.kv_cache_tensors:
-        return KVCacheViews(caches, KVCacheMemory((), (), (), {}), group_sizes)
+        return KVCacheViews(views, KVCacheMemory((), (), (), {}), group_sizes)
     # Ascend connectors register the layer tensors directly. Never expose
     # offsets from a single-buffer plan as addresses into disjoint buffers.
-    return _SplitKVCacheViews(caches, group_sizes)
+    return _SplitKVCacheViews(views, group_sizes)
 
 
 def _reshape_mamba_kv_cache(

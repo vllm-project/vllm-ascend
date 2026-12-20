@@ -245,7 +245,7 @@ class HCCLTrainerWeightTransferEngine(NCCLTrainerWeightTransferEngine):
             packed_num_buffers=init_info.packed_num_buffers,
         )
         if not vllm_version_is("0.35.0"):
-            engine._apply_pause_config(init_info)
+            engine._apply_pause_config(init_info)  # type: ignore[attr-defined]
         # Only the sender joins the trainer-to-worker group and drives the
         # inference side; the other trainer ranks just join the trainer-side
         # collectives in `_broadcast`.
@@ -264,10 +264,13 @@ class HCCLTrainerWeightTransferEngine(NCCLTrainerWeightTransferEngine):
         )
         # The worker-side init blocks inside the HCCL rendezvous, so drive the
         # RPC on a side thread while this rank opens rank 0.
-        executor = ThreadPoolExecutor(max_workers=1)
+        # 0.35.0 has no pause hook; main wraps the collective init in pause.
+        rendezvous = (
+            nullcontext() if vllm_version_is("0.35.0") else engine._pause_for_init()  # type: ignore[attr-defined]
+        )
         try:
             # Keep the HCCL warmup collective separate from live inference.
-            with nullcontext() if vllm_version_is("0.35.0") else engine._pause_for_init():
+            with ThreadPoolExecutor(max_workers=1) as executor, rendezvous:
                 future = executor.submit(client.init_weight_transfer_engine, worker_init_payload(worker_init_info))
                 engine.model_update_group = hccl_common.trainer_init(init_info, rank=init_info.rank)
                 future.result()
@@ -275,8 +278,6 @@ class HCCLTrainerWeightTransferEngine(NCCLTrainerWeightTransferEngine):
             with suppress(Exception):
                 engine.shutdown()
             raise
-        finally:
-            executor.shutdown(wait=False)
         return engine
 
     def send_weights(self) -> None:

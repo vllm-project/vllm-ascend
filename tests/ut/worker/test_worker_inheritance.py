@@ -236,6 +236,8 @@ def test_shutdown_weight_transfer_engine_releases_trainer_connection(configured)
     worker._staging_future = None
     worker._weight_update_active = False
     worker.weight_transfer_engine = engine
+    worker._staging_executor = None
+    worker._staging_future = None
 
     worker.shutdown_weight_transfer_engine()
 
@@ -249,6 +251,7 @@ def test_shutdown_weight_transfer_engine_rejects_active_update():
     worker = object.__new__(NPUWorker)
     worker._weight_update_active = True
     worker.weight_transfer_engine = Mock()
+    worker._staging_future = None
 
     with pytest.raises(RuntimeError, match="during a weight update"):
         worker.shutdown_weight_transfer_engine()

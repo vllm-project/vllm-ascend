@@ -474,24 +474,45 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
     # Target verification and the initial draft pass both use index zero.
     draft_index: int = 0
 
-    # Ascend attaches a context to target batches. Main also marks dummy
-    # batches that use partitioned slot mappings without a global context.
-    _pcp_partitioned: bool = field(default=False, init=False, repr=False)
+    if vllm_version_is("0.35.0"):
+        # vLLM main added CommonAttentionMetadata.pcp_partitioned; keep the
+        # field on the Ascend subclass for the 0.35.0 lane and pass it through
+        # explicitly.
+        pcp_partitioned: bool = False
 
-    @property
-    def pcp_partitioned(self) -> bool:
-        return self.pcp_context is not None or self._pcp_partitioned
+        def replace(self, **kwargs):
+            if "pcp_partitioned" not in kwargs:
+                if "pcp_context" in kwargs:
+                    kwargs["pcp_partitioned"] = kwargs["pcp_context"] is not None or (
+                        self.pcp_context is None and self.pcp_partitioned
+                    )
+                else:
+                    kwargs["pcp_partitioned"] = self.pcp_partitioned
+            return super().replace(**kwargs)
+    else:
+        # Ascend attaches a context to target batches. Main also marks dummy
+        # batches that use partitioned slot mappings without a global context.
+        _pcp_partitioned: bool = field(default=False, init=False, repr=False)
 
-    @pcp_partitioned.setter
-    def pcp_partitioned(self, value: bool) -> None:
-        self._pcp_partitioned = value
+        @property
+        def pcp_partitioned(self) -> bool:
+            return self.pcp_context is not None or self._pcp_partitioned
 
-    def replace(self, **kwargs):
-        if not vllm_version_is("0.35.0"):
+        @pcp_partitioned.setter
+        def pcp_partitioned(self, value: bool) -> None:
+            self._pcp_partitioned = value
+
+        def replace(self, **kwargs):
             # dataclasses.replace would copy the derived True when switching
             # from a target context to replicated draft attention.
-            kwargs.setdefault("pcp_partitioned", self._pcp_partitioned)
-        return super().replace(**kwargs)
+            if "pcp_partitioned" not in kwargs:
+                if "pcp_context" in kwargs:
+                    kwargs["pcp_partitioned"] = kwargs["pcp_context"] is not None or (
+                        self.pcp_context is None and self._pcp_partitioned
+                    )
+                else:
+                    kwargs["pcp_partitioned"] = self._pcp_partitioned
+            return super().replace(**kwargs)
 
     # TODO: Remove it when vLLM no longer uses this function.
     def unpadded(self, num_actual_tokens: int, num_actual_reqs: int) -> "AscendCommonAttentionMetadata":
@@ -510,8 +531,8 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
             num_actual_tokens=num_actual_tokens,
             max_query_len=self.max_query_len,
             pcp_context=self.pcp_context,
-            **({} if vllm_version_is("0.35.0") else {"pcp_partitioned": self._pcp_partitioned}),
             pcp_cache_group_idx=self.pcp_cache_group_idx,
+            pcp_partitioned=self.pcp_partitioned,
             draft_index=self.draft_index,
             decode_token_per_req=self.decode_token_per_req,
             # NOTE: keep all tokens for block_table_tensor and slot_mapping otherwise

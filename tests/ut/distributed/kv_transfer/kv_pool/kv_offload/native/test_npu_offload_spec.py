@@ -11,6 +11,7 @@ import torch
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
     OffloadingConnectorWorker,
 )
+from vllm.v1.kv_cache_interface import KVCacheTensor
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 
 import vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.cpu_npu as cpu_npu_mod
@@ -20,6 +21,7 @@ from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.offloading_connector import (
     AscendOffloadingConnectorWorker,
 )
+from vllm_ascend.utils import vllm_version_is
 
 
 def test_npu_worker_routes_store_and_load_by_direction() -> None:
@@ -326,11 +328,30 @@ def test_upstream_compatible_layout_uses_upstream_canonicalization(
         head_size=3,
         dtype=torch.bfloat16,
     )
-    worker, _ = _make_layout_worker(
+    # Packed pages use a physical block stride larger than the logical page.
+    row_stride_elements = 16
+    element_size = torch.empty((), dtype=torch.bfloat16).element_size()
+    block_stride_bytes = row_stride_elements * element_size
+    backing = torch.empty(1 + 4 * row_stride_elements, dtype=torch.bfloat16)
+    layer_cache = torch.as_strided(
+        backing,
+        (4, 2, 1, 6),
+        (row_stride_elements, 6, 6, 1),
+        storage_offset=1,
+    )
+    worker, captured = _make_layout_worker(
         SimpleNamespace(
             num_blocks=4,
             kv_cache_groups=[SimpleNamespace(layer_names=[layer_name], kv_cache_spec=spec)],
-            kv_cache_tensors=[],
+            kv_cache_tensors=[
+                KVCacheTensor(
+                    size=backing.numel() * element_size,
+                    layers=[layer_name],
+                    offset=0,
+                    layer_stride=4 * block_stride_bytes,
+                    block_stride=block_stride_bytes,
+                )
+            ],
             # The connector offloads the groups vLLM selects, not all of them.
             prefix_cacheable_group_ids=(0,),
             hisparse_host_num_blocks=None,
@@ -347,11 +368,71 @@ def test_upstream_compatible_layout_uses_upstream_canonicalization(
         "register_kv_caches",
         capture_upstream,
     )
-    caches = {layer_name: torch.empty((4, 2, 1, 6), dtype=torch.bfloat16)}
+    caches = {layer_name: layer_cache}
 
     worker.register_kv_caches(caches)
 
-    assert calls == [caches]
+    if vllm_version_is("0.35.0"):
+        assert calls == [caches]
+    else:
+        assert calls == []
+        assert len(captured) == 1
+        canonical = captured[0]
+        tensor = canonical.tensors[0].tensor
+        assert tensor.shape == (4, spec.page_size_bytes)
+        assert tensor.data_ptr() == layer_cache.data_ptr()
+        assert tensor.stride(0) == block_stride_bytes
+
+
+def test_kernel_block_split_attention_cache_is_canonicalized(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    layer_name = "model.layers.0.self_attn"
+    spec = FullAttentionSpec(
+        block_size=4,
+        num_kv_heads=1,
+        head_size=3,
+        dtype=torch.bfloat16,
+    )
+    page_size_bytes = spec.page_size_bytes
+    worker, captured = _make_layout_worker(
+        SimpleNamespace(
+            num_blocks=4,
+            kv_cache_groups=[KVCacheGroupSpec([layer_name], spec)],
+            kv_cache_tensors=[
+                KVCacheTensor(
+                    size=2 * 4 * page_size_bytes,
+                    layers=[layer_name],
+                    offset=0,
+                    layer_stride=4 * page_size_bytes,
+                    block_stride=page_size_bytes,
+                )
+            ],
+            # The connector offloads the groups vLLM selects, not all of them.
+            prefix_cacheable_group_ids=(0,),
+            hisparse_host_num_blocks=None,
+        ),
+        monkeypatch,
+    )
+    # Each manager block splits into two 2-token kernel blocks.
+    key = torch.empty((8, 2, 1, 3), dtype=torch.bfloat16)
+    value = torch.empty((8, 2, 1, 3), dtype=torch.bfloat16)
+
+    worker.register_kv_caches({layer_name: (key, value)})
+
+    canonical = captured[0]
+    assert [tensor.tensor.shape for tensor in canonical.tensors] == [
+        (4, page_size_bytes // 2),
+        (4, page_size_bytes // 2),
+    ]
+    assert [ref.page_size_bytes for ref in canonical.group_data_refs[0]] == [
+        page_size_bytes // 2,
+        page_size_bytes // 2,
+    ]
+    assert canonical.tensors[0].tensor.data_ptr() == key.data_ptr()
+    assert canonical.tensors[1].tensor.data_ptr() == value.data_ptr()
+    assert canonical.tensors[0].tensor.stride(0) == page_size_bytes // 2
+    assert canonical.tensors[1].tensor.stride(0) == page_size_bytes // 2
 
 
 def test_split_attention_cache_is_zero_copy(

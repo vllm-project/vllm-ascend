@@ -1,3 +1,4 @@
+# mypy: disable-error-code="arg-type, assignment, call-arg, list-item, method-assign, union-attr"
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """GLM-Next cache specs and compressed-cache addressing."""
@@ -184,10 +185,10 @@ def test_tail_manager_retains_one_private_block_until_free():
     assert a[0].block_hash is None
     assert not manager.prefix_cacheable(manager.manager_config)
     assert "a" not in manager.num_cached_block
-    manager.free("a")
+    manager.block_pool.free_blocks(reversed(manager.pop_blocks_for_free("a")))
     assert pool.get_num_free_blocks() == initially_free - 1
     assert manager.req_to_blocks["b"] == b
-    manager.free("b")
+    manager.block_pool.free_blocks(reversed(manager.pop_blocks_for_free("b")))
     assert pool.get_num_free_blocks() == initially_free
 
 
@@ -219,10 +220,10 @@ def test_tail_manager_prefix_hit_has_no_shared_blocks():
     assert manager.take_new_block_ids() == []
     manager.allocate_external_computed_blocks("hit", 1024, 512)
     assert len(manager.req_to_blocks["hit"]) == 1
-    manager.free("hit")
+    manager.block_pool.free_blocks(reversed(manager.pop_blocks_for_free("hit")))
     manager.allocate_external_computed_blocks("zero", 0, 512, record_for_zeroing=True)
     assert manager.take_new_block_ids() == [manager.req_to_blocks["zero"][0].block_id]
-    manager.free("zero")
+    manager.block_pool.free_blocks(reversed(manager.pop_blocks_for_free("zero")))
 
 
 @pytest.mark.parametrize("ratio", [0, 1, 3])

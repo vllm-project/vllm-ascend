@@ -585,6 +585,9 @@ def _make_balance_scheduler(*, dp_size=2, max_num_seqs=16, policy="fcfs", num_bl
         model_config.hf_text_config = MagicMock()
         model_config.hf_text_config.is_encoder_decoder = False
         model_config.runner_type = "generate"
+        # vLLM main's VllmConfig validator reads use_mla -> model_arch_config;
+        # the patched __post_init__ no longer initializes it.
+        model_config.model_arch_config = MagicMock(is_deepseek_mla=False)
         scheduler_config = SchedulerConfig(
             max_num_seqs=max_num_seqs,
             policy=policy,
