@@ -9,8 +9,6 @@ from pathlib import Path
 import torch
 from safetensors.torch import load
 
-from .gate_adapter import adapt_mtp_shared_expert_gate
-
 # Existing checkpoint manifests serialize this exact identifier. Keep it stable across code renames.
 QUAROT_MTP_SCHEME = "R6 MTP final norm original-basis evaluation + main-head gamma compensation"
 _SIDECAR = "optional/mtp-boundary.safetensors"
@@ -54,11 +52,13 @@ def load_quarot_mtp_boundary(model_path: str, hidden_size: int) -> tuple[torch.T
 
 
 def load_quarot_mtp_weights(draft, weights, original_load):
-    """Adapt the shared gate and register the rotation and gain for QuaRot MTP checkpoints."""
+    """Let the native loader handle quantization and register optional QuaRot MTP buffers."""
     boundary = load_quarot_mtp_boundary(draft.vllm_config.model_config.model, draft.config.hidden_size)
+    # The native shared-expert gate may need the INT8 weight, scale and offset together.
+    loaded = original_load(draft, weights)
     if boundary is None:
-        return original_load(draft, weights)
-    loaded = original_load(draft, adapt_mtp_shared_expert_gate(weights, hidden_size=draft.config.hidden_size))
+        return loaded
+
     rotation, gamma = boundary
     device = draft.model.norm.weight.device
     draft.model.register_buffer("quarot_mtp_rotation", rotation.to(device), persistent=False)
