@@ -102,34 +102,28 @@ on both endpoints to push each layer from Prefill as it becomes ready, and use t
 
 #### Fused C8 decode with LIM and Copy-SFA
 
-Use Model Runner V2, block size 128, TopK 2048 and a C8 cache. Set
-`VLLM_ASCEND_HISPARSE_FUSED=1` before starting the engine. The wheel
-includes the operators. Rebuild the extension and the custom operators
-together after updating a source installation.
-
-The default fused path uses one Torch plan and one QLIM selection per
-index group. All layers in the group use the same TopK and refill plan.
-During mixed steps, only the decode prefix uses Copy-SFA. Unsupported
-decode layouts raise an error. Unset the switch to use the standard
-HiSparse residency resolver.
+Set `enable_hisparse_fused` in `--additional-config` to enable LIM and
+Copy-SFA together. The default is `false` and uses HisparseResolveResidency.
+Use Model Runner V2, HiSparseConnector, PCP=1, PP=1, block size 128, TopK 2048
+and a C8 cache. Rebuild the extension and custom operators together when
+updating a source installation.
 
 For GLM-5.2 on Ascend 950 with FP8 KV and indexer caches, add these flags
-to the colocated example with `HiSparseConnector`, PCP=1 and PP=1.
+to the colocated example.
 
 ```bash
 --spec-method mtp --spec-tokens 3 \
---additional-config '{"hisparse_plan_backend":"aicpu","hisparse_indexer_backend":"qlih_fe"}'
+--additional-config '{"enable_hisparse_fused":true}'
 ```
 
-- `hisparse_plan_backend` defaults to `torch`. On A3 and Ascend 950,
-  `aicpu` prepares block tables and fill flags for the next index group
-  during pure decode. The first plan overlaps the query projections.
-  Mixed batches, piecewise graphs and microbatches use the Torch planner.
-- `hisparse_indexer_backend` defaults to `qlim`. On Ascend 950, `qlih_fe`
-  selects TopK rows and detects misses on AI Core. An AICPU stream updates
-  the slot mappings and chooses eviction candidates while Copy-SFA runs.
-  This option accepts one to four query rows per request. It also works
-  without speculative decoding.
+- A3 and Ascend 950 prepare block tables and fill flags for the next index
+  group on AICPU during pure decode. Mixed batches, piecewise graphs and
+  microbatches use the Torch planner. All layers in the group share one
+  selection and refill plan. Unsupported fused decode layouts raise an error.
+- Ascend 950 with FP8 indexer caches uses QLIH for TopK selection and hit
+  detection on AI Core. FE updates slot mappings and selects eviction
+  candidates on AICPU while Copy-SFA runs. Use zero to three speculative
+  tokens. INT8 indexers use QLIM.
 - With MTP3, keep `index_share_for_mtp_iteration` enabled for the single
   draft attention layer. The first draft pass selects rows. The next two
   reuse the source IDs and destination slots of the accepted row.
@@ -147,7 +141,7 @@ before attention. First fills and incremental appends also complete before
 attention. When at least eight cores are free and the batch needs at most
 1,024 steady rows in total, idle vector lanes handle the transfers.
 
-Check a complete pure decode step on GLM-5.2 with MTP3. With both options
+Check a complete pure decode step on GLM-5.2 with MTP3. With fusion
 enabled, expect 22 calls each to `HisparsePreparePlan`,
 `HisparseFusedQuantLightningIndexerHit` and `HisparseFindEvict`, plus
 81 Copy-SFA calls. A fused step should have no `HisparseResolveResidency`

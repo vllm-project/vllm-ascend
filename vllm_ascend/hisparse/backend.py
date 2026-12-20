@@ -306,7 +306,7 @@ class AscendHiSparseBackend(HiSparseBackend):
             if leader_ops is None:
                 from vllm_ascend.ascend_config import get_ascend_config
 
-                ops.fused.require_qlih_fe = get_ascend_config().hisparse_indexer_backend == "qlih_fe"
+                ops.fused.require_qlih_fe = get_ascend_config().use_hisparse_qlih_fe
         return ops
 
     def validate_kv_cache_config(self, kv_cache_config: KVCacheConfig) -> None:

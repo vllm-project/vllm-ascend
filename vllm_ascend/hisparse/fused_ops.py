@@ -18,7 +18,7 @@ Layering (design doc §5):
   prefill suffix keeps the ordinary Lightning-Indexer TopK (inside ``lim_select``)
   and the existing prefill attention path in ``AscendHiSparseImpl._execute_prefill``.
 
-Operators (``VLLM_ASCEND_HISPARSE_FUSED`` turns the path on): the C8 kernels
+Operators (``enable_hisparse_fused`` turns the path on): the C8 kernels
 ``torch.ops._C_ascend.hisparse_fused_quant_lightning_indexer_manage`` and
 ``torch.ops._C_ascend.hisparse_fused_scatter_copy_quant_sparse_flash_attention``,
 compiled into the vllm-ascend wheel together with their vendored custom-op tree
@@ -52,7 +52,6 @@ from __future__ import annotations
 
 import importlib
 import logging
-import os
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
@@ -61,6 +60,7 @@ import torch
 from vllm.forward_context import get_forward_context
 from vllm.logger import logger
 
+from vllm_ascend.ascend_config import is_hisparse_fused_enabled
 from vllm_ascend.attention.indexer import INDEXER_K_CACHE_SLOT, INDEXER_SCALE_CACHE_SLOT
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.device.device_op import DeviceOperator
@@ -110,12 +110,7 @@ _LIM_MAX_HOT_PAGES = 32640 // LIM_CACHE_BLOCK_SIZE
 
 
 def fused_ops_enabled() -> bool:
-    """Bring-up switch; replace with an AscendConfig field once the kernel lands."""
-    return os.environ.get("VLLM_ASCEND_HISPARSE_FUSED", "").lower() in (
-        "1",
-        "copy_sfa",
-        "true",
-    )
+    return is_hisparse_fused_enabled()
 
 
 def host_block_table(cache: HiSparseCacheHandle) -> torch.Tensor | None:

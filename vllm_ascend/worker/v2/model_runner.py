@@ -681,24 +681,17 @@ class NPUModelRunner(GPUModelRunner):
         self.model_state.kvpp_runtime = self.kvpp
 
         if self.vllm_config.attention_config.hisparse_config is not None:
-            from vllm_ascend.hisparse.fused_ops import fused_ops_enabled
-
-            self._lim_enabled = fused_ops_enabled()
-            if self._lim_enabled and getattr(self.speculator, "share_mtp_topk_indices", False):
-                self._bind_lim_mtp_rows(draft_layer_names)
+            self._lim_enabled = self.ascend_config.enable_hisparse_fused
             self._eviction_stream = None
-            self._eviction_stream = None
-            if self.ascend_config.hisparse_indexer_backend == "qlih_fe":
-                from vllm_ascend.hisparse.qlih_fe import bind_qlih_fe
-
-                if not self._lim_enabled:
-                    raise ValueError("hisparse_indexer_backend=qlih_fe requires VLLM_ASCEND_HISPARSE_FUSED=1")
-                self._eviction_stream = bind_qlih_fe(self.compilation_config.static_forward_context)
-            if self.ascend_config.hisparse_plan_backend == "aicpu":
+            if self._lim_enabled:
                 from vllm_ascend.hisparse.plan_pipeline import AicpuPlanPipeline
 
-                if not self._lim_enabled:
-                    raise ValueError("hisparse_plan_backend=aicpu requires VLLM_ASCEND_HISPARSE_FUSED=1")
+                if getattr(self.speculator, "share_mtp_topk_indices", False):
+                    self._bind_lim_mtp_rows(draft_layer_names)
+                if self.ascend_config.use_hisparse_qlih_fe:
+                    from vllm_ascend.hisparse.qlih_fe import bind_qlih_fe
+
+                    self._eviction_stream = bind_qlih_fe(self.compilation_config.static_forward_context)
                 self.model_state.hisparse_plan_pipeline = AicpuPlanPipeline(
                     self.compilation_config.static_forward_context, draft_layer_names
                 )

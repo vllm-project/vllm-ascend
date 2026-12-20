@@ -2,8 +2,7 @@ pr: 25943
 entries:
   - category: feature
     text: >-
-      Users can enable fused HiSparse C8 decode with VLLM_ASCEND_HISPARSE_FUSED=1.
-      On Ascend 950 with FP8 caches, setting hisparse_plan_backend to aicpu and
-      hisparse_indexer_backend to qlih_fe in --additional-config overlaps planning
-      and eviction with decode. GLM-5.2 MTP3 reuses the first draft selection on
-      subsequent passes. Unsupported fused decode layouts raise an error.
+      Users can enable fused HiSparse C8 decode by setting enable_hisparse_fused
+      to true in --additional-config. On Ascend 950 with FP8 indexer caches,
+      planning and eviction overlap with decode. GLM-5.2 MTP3 reuses the first
+      draft selection on subsequent passes. Fusion is off by default.

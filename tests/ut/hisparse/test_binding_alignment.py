@@ -8,6 +8,9 @@ stride the slab packs at 560 rows per block slot, no alias exists, and the fused
 plan bails on every forward (observed as 0/16 ranks live during graph capture).
 """
 
+from types import SimpleNamespace
+
+import pytest
 import torch
 from vllm.v1.attention.backend import MultipleOf
 from vllm.v1.kv_cache_interface import MLAAttentionSpec, SparseCacheRole
@@ -16,7 +19,22 @@ from vllm_ascend.hisparse.binding import PA_BLOCK_ALIGNMENT, customize_hisparse_
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 from vllm_ascend.hisparse.fused_ops import LIM_CACHE_BLOCK_SIZE
 
-FUSED_ENV = "VLLM_ASCEND_HISPARSE_FUSED"
+
+def _set_fused(monkeypatch, enabled):
+    monkeypatch.setattr("vllm_ascend.ascend_config._ASCEND_CONFIG", SimpleNamespace(enable_hisparse_fused=enabled))
+
+
+@pytest.mark.parametrize(
+    "options,enabled",
+    [({}, False), ({"enable_hisparse_fused": "false"}, False), ({"enable_hisparse_fused": True}, True)],
+)
+def test_alignment_before_config_publication(monkeypatch, options, enabled):
+    monkeypatch.setattr("vllm_ascend.ascend_config._ASCEND_CONFIG", None)
+    monkeypatch.setattr(
+        "vllm.config.get_current_vllm_config_or_none", lambda: SimpleNamespace(additional_config=options)
+    )
+    stride = customize_hisparse_source_spec(_c8_spec()).get_block_stride_alignment()
+    assert (stride % (LIM_CACHE_BLOCK_SIZE * C8_ROW_BYTES) == 0) == enabled
 
 
 def _c8_spec(**overrides) -> MLAAttentionSpec:
@@ -32,7 +50,7 @@ def _c8_spec(**overrides) -> MLAAttentionSpec:
 
 
 def test_subpage_alignment_when_fused_disabled(monkeypatch):
-    monkeypatch.delenv(FUSED_ENV, raising=False)
+    _set_fused(monkeypatch, False)
     spec = customize_hisparse_source_spec(_c8_spec())
     assert spec.block_stride_alignment == MultipleOf(PA_BLOCK_ALIGNMENT)
     # Sub-page packing: strides stay multiples of 16 rows, not whole pages.
@@ -40,7 +58,7 @@ def test_subpage_alignment_when_fused_disabled(monkeypatch):
 
 
 def test_whole_page_alignment_when_fused_enabled(monkeypatch):
-    monkeypatch.setenv(FUSED_ENV, "1")
+    _set_fused(monkeypatch, True)
     spec = customize_hisparse_source_spec(_c8_spec())
     page_bytes = LIM_CACHE_BLOCK_SIZE * C8_ROW_BYTES
     # MultipleOf(base >= block_size) degenerates to no constraint, so the
@@ -52,7 +70,7 @@ def test_whole_page_alignment_when_fused_enabled(monkeypatch):
 
 
 def test_whole_page_alignment_absorbs_existing_multiple_of(monkeypatch):
-    monkeypatch.setenv(FUSED_ENV, "1")
+    _set_fused(monkeypatch, True)
     spec = customize_hisparse_source_spec(_c8_spec(block_stride_alignment=MultipleOf(32)))
     page_bytes = LIM_CACHE_BLOCK_SIZE * C8_ROW_BYTES
     assert isinstance(spec.block_stride_alignment, int)
@@ -60,7 +78,7 @@ def test_whole_page_alignment_absorbs_existing_multiple_of(monkeypatch):
 
 
 def test_whole_page_alignment_bytes_branch(monkeypatch):
-    monkeypatch.setenv(FUSED_ENV, "1")
+    _set_fused(monkeypatch, True)
     existing = 4 * C8_ROW_BYTES
     spec = customize_hisparse_source_spec(_c8_spec(block_stride_alignment=existing))
     page_bytes = LIM_CACHE_BLOCK_SIZE * C8_ROW_BYTES
@@ -70,6 +88,6 @@ def test_whole_page_alignment_bytes_branch(monkeypatch):
 
 
 def test_non_c8_spec_untouched(monkeypatch):
-    monkeypatch.setenv(FUSED_ENV, "1")
+    _set_fused(monkeypatch, True)
     spec = customize_hisparse_source_spec(_c8_spec(head_size=C8_ROW_BYTES // 2, cache_role=None))
     assert spec.block_stride_alignment == 1

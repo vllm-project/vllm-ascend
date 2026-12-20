@@ -233,6 +233,31 @@ class TestQuantizedAllReduceConfig(TestBase):
 
 
 class TestAscendConfig(TestBase):
+    def test_hisparse_fusion_routes(self):
+        vc = SimpleNamespace(
+            attention_config=SimpleNamespace(hisparse_config={}, indexer_kv_dtype="fp8"),
+            kv_transfer_config=SimpleNamespace(kv_connector="HiSparseConnector"),
+            parallel_config=SimpleNamespace(prefill_context_parallel_size=1, pipeline_parallel_size=1),
+            speculative_config=SimpleNamespace(num_speculative_tokens=3),
+        )
+        for enabled, a5, dtype, expect_qlih in (
+            (False, True, "fp8", False),
+            (True, False, "int8", False),
+            (True, True, "int8", False),
+            (True, True, "fp8", True),
+        ):
+            with self.subTest(enabled=enabled, a5=a5, dtype=dtype):
+                vc.attention_config.indexer_kv_dtype = dtype
+                config = AscendConfig(sparse_kv_offload_config=None, enable_hisparse_fused=enabled)
+                with patch("vllm_ascend.ascend_config.is_950", return_value=a5):
+                    config._configure_hisparse(vc)
+                self.assertEqual(config.use_hisparse_qlih_fe, expect_qlih)
+
+        config = AscendConfig(sparse_kv_offload_config=None, enable_hisparse_fused=True)
+        vc.kv_transfer_config = None
+        with self.assertRaisesRegex(ValueError, "HiSparseConnector"):
+            config._configure_hisparse(vc)
+
     @staticmethod
     def _clean_up_ascend_config(func):
         def wrapper(*args, **kwargs):
