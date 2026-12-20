@@ -59,15 +59,15 @@ class MoonBenchmark:
 
         runner = self.model_runner
         if not hasattr(self, "_benchmark_route"):
-            if not isinstance(getattr(runner, "_moon_graphs", None), MoonRoute):
+            if not isinstance(getattr(runner, "_moon_route", None), MoonRoute):
                 raise RuntimeError("Moon was not enabled by the worker. Check model, device and installed wheel.")
-            self._benchmark_route = runner._moon_graphs
+            self._benchmark_route = runner._moon_route
             self._benchmark_check = None
         previous = ([], 0)
         if self._benchmark_check is not None:
             self._benchmark_check.__exit__(None, None, None)
             previous = (self._benchmark_check.calls, self._benchmark_check.repairs)
-        runner._moon_graphs = self._benchmark_route if enabled else None
+        runner._moon_route = self._benchmark_route if enabled else None
         self._benchmark_check = observer() if validate else None
         if self._benchmark_check is not None:
             self._benchmark_check.__enter__()

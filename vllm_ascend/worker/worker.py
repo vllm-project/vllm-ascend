@@ -1412,7 +1412,7 @@ class NPUWorker(GPUWorker):
                 and enable_custom_op()
                 and get_current_hardware_profile().supports_moon_sampling(torch.npu.get_device_name(self.device))
             ):
-                self.model_runner._moon_graphs = MoonRoute(self.device)
+                self.model_runner._moon_route = MoonRoute(self.device)
 
         # Reset the seed to ensure that the random state is not affected by
         # the model initialization and profiling.

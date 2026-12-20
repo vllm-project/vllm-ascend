@@ -5,7 +5,7 @@ import torch_npu
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.utils import vllm_version_is
-from vllm_ascend.worker.v2.sample.moon_dispatch import try_replay
+from vllm_ascend.worker.v2.sample.moon_dispatch import try_moon_filter
 
 if TYPE_CHECKING or not vllm_version_is("0.35.0"):
     from vllm.v1.worker.gpu.sample.topk_topp_sampler import apply_top_k_top_p_pytorch
@@ -29,7 +29,7 @@ def _apply_top_k_top_p_npu(  # type: ignore[misc]
     if k is None and p is None:
         return logits
     if k is not None:
-        output = try_replay(logits, k, p)
+        output = try_moon_filter(logits, k, p)
         if output is not None:
             return output
     return torch_npu.npu_top_k_top_p(logits, k=k, p=p)

@@ -1,27 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
-#include "kernel_operator.h"
+#include "moon_common.h"
 
 using namespace AscendC;
+using namespace moon;
 
 namespace {
-constexpr int dmaWords = 32 / sizeof(float);
-constexpr int statusWords = dmaWords;
-constexpr int scanWidth = 248320;
 constexpr int pairs = 32;
-constexpr int stripeSize = 256;
-constexpr int lanes = 32;
-constexpr int stepSize = lanes * stripeSize;
-constexpr int groupSize = 64;
-constexpr int groupsPerStripe = stripeSize / groupSize;
 constexpr int pairWords = lanes * pairs * 2;
 constexpr int scratchWords = pairWords + lanes * dmaWords;
 constexpr uint32_t scratchBytes = scratchWords * sizeof(float);
-constexpr int outputTiles = 16;
-constexpr int span = scanWidth / outputTiles;
-constexpr float maskValue = -__builtin_inff();
 
 // Unified buffer offsets in 32-bit words. Sort records contain a score and an ID.
-constexpr int groupCount = stepSize / groupSize;
 constexpr int selectedGroups = 8;
 constexpr int selectedCount = selectedGroups * groupSize;
 constexpr int scanMergeOffset = 2 * selectedCount;
@@ -39,30 +28,7 @@ constexpr int vectorWords = 256 / sizeof(float);
 constexpr int flagOffset = limitsOffset + vectorWords;
 constexpr int tileOffset = flagOffset + vectorWords;
 constexpr int finishBufferWords = tileOffset + span;
-static_assert(scanWidth % stripeSize == 0 && scanWidth % outputTiles == 0);
 static_assert(scratchBytes == 9216 && span <= 16384);
-using ScanQueue = TQue<QuePosition::VECIN, 2>;
-
-template <int len, int times> __aicore__ inline void mergeFour(LocalTensor<float> dst, LocalTensor<float> src) {
-    const uint16_t lens[4] = {len, len, len, len};
-    MrgSort(dst, MrgSortSrcList<float>(src, src[2 * len], src[4 * len], src[6 * len]),
-            MrgSort4Info(lens, false, 15, times));
-    PipeBarrier<PIPE_V>();
-}
-
-constexpr int extraStripes = scanWidth % stepSize / stripeSize;
-__aicore__ inline int fullStripes(int lane) { return scanWidth / stepSize + (lane < extraStripes); }
-
-__aicore__ inline void readStripe(GlobalTensor<float> src, int lane, ScanQueue& in) {
-    // Unlike DataCopyPad, DataCopy uses 32-byte blocks for both strides and lengths.
-    int full = fullStripes(lane);
-    int start = lane * stripeSize;
-    auto load = in.AllocTensor<float>();
-    DataCopy(load, src[start], DataCopyParams(static_cast<uint16_t>(full), stripeSize / 8,
-                                             (stepSize - stripeSize) / 8, 0));
-    in.EnQue(load);
-}
-
 __aicore__ inline float rankLane(int lane, ScanQueue& in, LocalTensor<float> rankedPairs) {
     auto mergedGroups = rankedPairs[scanMergeOffset];
     auto selectedScores = rankedPairs[scoresOffset];
@@ -134,30 +100,6 @@ __aicore__ inline void scanStream(GM_ADDR input, GM_ADDR scratch, uint32_t rows)
     }
 }
 
-// A stable ascending scan removes the smallest IDs
-// first. Rank only tied peers and move the raw score and ID together.
-__aicore__ inline void stableSplit(LocalTensor<float> t, int count, int k) {
-    float edge = t.GetValue(2 * count);
-    int lo = count - 1, hi = count + 1;
-    while (lo && t.GetValue(2 * lo - 2) == edge) --lo;
-    while (hi < k && t.GetValue(2 * hi) == edge) ++hi;
-    auto bits = t.ReinterpretCast<uint32_t>();
-    uint32_t mask = 0;
-    for (int i = lo; i < hi; ++i) {
-        uint32_t id = bits.GetValue(2 * i + 1);
-        int larger = 0;
-        for (int j = lo; j < hi; ++j) larger += bits.GetValue(2 * j + 1) > id;
-        if (larger < count - lo) mask |= 1u << i;
-    }
-    int dst = lo;
-    for (int i = lo; i < hi; ++i) {
-        if (!(mask & (1u << i))) continue;
-        bits.SetValue(2 * dst, bits.GetValue(2 * i));
-        bits.SetValue(2 * dst + 1, bits.GetValue(2 * i + 1));
-        ++dst;
-    }
-}
-
 // Match the short combined path of ops-nn 57a2c53e, including explicit p=1.
 __aicore__ inline uint32_t shortCount(LocalTensor<float> ranked, LocalTensor<float> ascendingScores,
                                       LocalTensor<float> weights, int k, float p) {
@@ -202,7 +144,7 @@ __aicore__ inline uint32_t selectCount(LocalTensor<float> t, LocalTensor<float> 
     if (!hasP) return k;
     uint32_t count = shortCount(t, ascendingScores, weights, k, p);
     if (count && count < k && t.GetValue(2 * count - 2) == t.GetValue(2 * count))
-        stableSplit(t, count, k);
+        stableSplit<pairs>(t, count, k);
     return count;
 }
 
