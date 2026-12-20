@@ -49,6 +49,7 @@ class MoonRoute:
         route = None
         if (
             get_ident() == self.owner
+            and mapping is not None
             and getattr(batch, "num_draft_tokens", 0) == 0
             and (limit := select_k_limit(getattr(sampler, "sampling_states", None), mapping)) is not None
         ):
