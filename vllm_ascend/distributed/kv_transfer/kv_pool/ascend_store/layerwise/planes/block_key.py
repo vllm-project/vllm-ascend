@@ -24,6 +24,7 @@ from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, RSWASpec, get_group_layer_layouts
 from vllm_ascend.core.kv_cache_interface import supports_bounded_replay
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import BatchResultShapeError
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.base import (
     LayerwiseDataPlane,
 )
@@ -411,6 +412,10 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
                 if new:
                     try:
                         codes = worker._start_layerwise_put_keys(new, sum(worker.group_block_len[group]))
+                    except BatchResultShapeError as exc:
+                        worker._queue_layerwise_revoke_keys(new)
+                        logger.error("Invalid batch_put_start results for group %d: %s", group, exc)
+                        codes = [-1] * len(new)
                     except Exception:
                         worker._queue_layerwise_revoke_keys(new)
                         raise

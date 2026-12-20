@@ -54,6 +54,7 @@ from vllm_ascend.core.kv_cache_compat import (
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import create_kv_pool_scheduler
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import backend_map, get_backend_class
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import BatchResultShapeError
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator import AscendStoreCoordinator
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.dspark_prefix_cache import DSparkPrefixKeys
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.in_flight_save_blocks import InFlightSaveBlockTracker
@@ -63,7 +64,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import MEMCACHE_SSD_HIT_GVA
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_scheduler import LayerwiseKVPoolScheduler
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key import get_zmq_rpc_path_lookup
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key import RESP_ERR, get_zmq_rpc_path_lookup
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     AscendConnectorMetadata,
     AscendStoreKVConnectorWorkerMetadata,
@@ -157,6 +158,9 @@ def test_layerwise_readability_probes_all_keys_once_and_folds_variable_width_blo
     assert scheduler._query_layerwise_block_hits([]) == []
     assert scheduler._query_layerwise_block_hits([["a"], ["b", "c"]]) == [True, False]
     probe.assert_called_once_with(["a", "b", "c"])
+
+    probe.side_effect = BatchResultShapeError("invalid states")
+    assert scheduler._query_layerwise_block_hits([["a"], ["b", "c"]]) == [False, False]
 
 
 @pytest.mark.parametrize("dspark", [False, True])
@@ -3172,9 +3176,10 @@ def test_lookup_returns_length_and_tail_boundaries(mock_context_cls, mock_make_s
     config.parallel_config.data_parallel_index = 0
     config.kv_transfer_config.kv_connector_extra_config = {}
     socket = mock_make_socket.return_value
-    socket.recv_multipart.return_value = MsgpackEncoder().encode((32, boundaries))
+    socket.recv_multipart.side_effect = [[RESP_ERR], MsgpackEncoder().encode((32, boundaries))]
     client = LookupKeyClient(config)
     try:
+        assert client.lookup(48, [b"hash"], [0, 1]) == StoreLookupResult(0)
         assert client.lookup(48, [b"hash"], [0, 1], hbm_hit_tokens=16) == StoreLookupResult(32, boundaries)
     finally:
         client.close()
@@ -3545,12 +3550,11 @@ def test_review_layer_reuse_rechecks_evicted_early_prefix(contiguous_review_sche
     assert scheduler._get_layerwise_hit_tokens(request, 48, local_tokens) == 0
 
 
-def test_review_readability_count_mismatch_raises(contiguous_review_scheduler):
+def test_review_readability_count_mismatch_is_a_miss(contiguous_review_scheduler):
     scheduler = contiguous_review_scheduler
     scheduler.store_scheduler = SimpleNamespace(batch_is_readable=lambda keys: [True])
 
-    with pytest.raises(RuntimeError, match="invalid results"):
-        scheduler._query_layerwise_block_hits([["a"], ["b"], ["c"]])
+    assert scheduler._query_layerwise_block_hits([["a"], ["b"], ["c"]]) == [False] * 3
 
 
 def _make_hybrid_lookup_scheduler(mode, family, lookahead):
