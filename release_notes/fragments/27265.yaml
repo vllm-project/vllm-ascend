@@ -1,0 +1,8 @@
+pr: 27265
+entries:
+  - category: documentation
+    text: >-
+      The Muse Glimmer 1.5 30B text-only deployment guide shows how to use
+      FULL_DECODE_ONLY on Ascend 950DT. With BF16 and TP4, median time per
+      output token fell by 69–80% compared with eager execution for 2K and
+      8K inputs at batch sizes 1, 4 and 8.
