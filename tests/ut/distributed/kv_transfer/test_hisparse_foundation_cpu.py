@@ -46,7 +46,10 @@ from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts, get_group_
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.hisparse import cache_ops as hisparse_ops
 from vllm_ascend.hisparse import host_pool
-from vllm_ascend.hisparse.backend import AscendHiSparseBackend  # noqa: E402
+from vllm_ascend.hisparse.backend import (  # noqa: E402
+    AscendHiSparseBackend,
+    synchronize_hisparse_initialization,
+)
 from vllm_ascend.hisparse.binding import (
     _bind_indexer_views,
     align_hisparse_indexer_specs,
@@ -60,6 +63,47 @@ from vllm_ascend.hisparse.c8 import (
 )
 from vllm_ascend.ops.triton import sfa_indexer_store
 from vllm_ascend.utils import vllm_version_is
+
+
+@pytest.mark.parametrize("hisparse,ep,size", [(False, True, 4), (True, False, 4), (True, True, 1)])
+def test_host_pool_initialization_does_not_join_unrelated_workers(monkeypatch, hisparse, ep, size):
+    config = NS(
+        attention_config=NS(hisparse_config=NS() if hisparse else None), parallel_config=NS(enable_expert_parallel=ep)
+    )
+
+    def get_group():
+        assert hisparse and ep
+        return NS(world_size=size)
+
+    def unexpected_barrier(**kwargs):
+        raise AssertionError("Independent workers must not enter a collective")
+
+    monkeypatch.setattr("vllm.distributed.get_ep_group", get_group)
+    monkeypatch.setattr(torch.distributed, "barrier", unexpected_barrier)
+    synchronize_hisparse_initialization(config)
+
+
+def test_host_pool_initialization_holds_fast_worker_until_peer_ready(monkeypatch):
+    config = NS(attention_config=NS(hisparse_config=NS()), parallel_config=NS(enable_expert_parallel=True))
+    cpu_group = object()
+    group = NS(world_size=2, unique_name="ep:0", cpu_group=cpu_group)
+    arrived = threading.Event()
+    peers = threading.Barrier(2, timeout=5)
+
+    def cpu_barrier(*, group):
+        assert group is cpu_group
+        arrived.set()
+        peers.wait()
+
+    monkeypatch.setattr("vllm.distributed.get_ep_group", lambda: group)
+    monkeypatch.setattr(torch.distributed, "barrier", cpu_barrier)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        fast = executor.submit(synchronize_hisparse_initialization, config)
+        assert arrived.wait(5)
+        assert not fast.done(), "The fast replica reached device warmup before its peer finished Host initialization"
+        slow = executor.submit(synchronize_hisparse_initialization, config)
+        fast.result(timeout=5)
+        slow.result(timeout=5)
 
 
 @pytest.fixture(params=[False, True], ids=["standalone", "profiled"])
