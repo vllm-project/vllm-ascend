@@ -12,7 +12,12 @@ from __future__ import annotations
 from copy import copy
 from typing import TYPE_CHECKING, NamedTuple
 
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import require_aligned_batch_results
+from vllm.logger import logger
+
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import (
+    BatchResultShapeError,
+    require_aligned_batch_results,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import get_partial_block_index
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.block_key import selected
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
@@ -156,8 +161,12 @@ def _open_puts(worker, slots):
         rejected = [key for key, code in zip(missing, codes, strict=True) if code != 0]
         # A competing writer may have committed since the existence probe.
         # An unfinished competing PUT is not a safe offload destination.
-        if rejected and worker._filter_pool_existing_keys(rejected):
-            raise RuntimeError("Mooncake offload could not open a required PUT session")
+        if rejected and (failed := worker._filter_pool_existing_keys(rejected)):
+            logger.error("Mooncake offload could not open a required PUT session, failed=%d", len(failed))
+    except BatchResultShapeError as exc:
+        worker._queue_layerwise_revoke_keys(list(started))
+        logger.error("Invalid offload PUT results: %s", exc)
+        return
     except Exception:
         worker._queue_layerwise_revoke_keys(list(started))
         raise
