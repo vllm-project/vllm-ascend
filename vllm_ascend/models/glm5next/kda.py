@@ -717,6 +717,8 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             result = self._kda_ag_verify_oproj.run(self, hidden_states, attn_metadata, output_buffer)
             maybe_save_kv_layer_to_connector(self.prefix, [])
             return result
+        if self._kda_ag_verify_oproj is not None:
+            self._kda_ag_verify_oproj.maybe_flush_before_fallback(self, attn_metadata)
         if self.projection_tp is not None:
             projections = self.projection_tp.project(self, hidden_states)
             if projections is None:

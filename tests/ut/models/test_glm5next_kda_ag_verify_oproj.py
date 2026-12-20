@@ -13,8 +13,11 @@ import torch
 from vllm_ascend.models.glm5next import kda_ag_verify_oproj as mega_mod
 from vllm_ascend.models.glm5next.kda_ag_verify_oproj import (
     KdaAgVerifyOprojBinding,
+    WatermarkPendingTracker,
     _extract_bf16_linear_weight,
     _extract_mxfp8_weight_and_scale,
+    compute_watermark_record_window,
+    flush_lazy_records,
     initialize_prepared,
     shutdown_prepared,
 )
@@ -27,6 +30,9 @@ def _make_fake_layer(
     verify_dtype: torch.dtype = torch.float32,
     transposed_weights: bool = False,
     packed_scales: bool = False,
+    record_window: int = 20,
+    num_spec: int = 5,
+    commit_watermark: int | None = None,
     group: object | None = None,
 ):
     in_w_shape = (7168, 4876) if transposed_weights else (4876, 7168)
@@ -50,16 +56,18 @@ def _make_fake_layer(
     )
     recurrent_state = torch.zeros((4, 96, 128, 128), dtype=checkpoint_dtype)
     records = SimpleNamespace(
-        correction=torch.zeros((4, 96, 6, 128), dtype=torch.float32),
-        key_gate=torch.zeros((4, 96, 6, 256), dtype=torch.bfloat16),
-        decay_cache=torch.zeros((4, 96, 6, 128), dtype=verify_dtype),
-        normalized_key_cache=torch.zeros((4, 96, 6, 128), dtype=verify_dtype),
+        correction=torch.zeros((4, 96, record_window, 128), dtype=torch.float32),
+        key_gate=torch.zeros((4, 96, record_window, 256), dtype=torch.bfloat16),
+        decay_cache=torch.zeros((4, 96, record_window, 128), dtype=verify_dtype),
+        normalized_key_cache=torch.zeros((4, 96, record_window, 128), dtype=verify_dtype),
     )
     if group is None:
         group = SimpleNamespace(rank_in_group=3, barrier=lambda: None, broadcast_object=lambda obj, src=0: obj)
     return SimpleNamespace(
         _use_kda_ag_verify_oproj=True,
         _kda_ag_verify_oproj=None,
+        _kda_commit_watermark=commit_watermark,
+        num_spec=num_spec,
         projection_tp=SimpleNamespace(size=8, group=group),
         in_proj_qkvbfg_a=in_proj,
         o_proj=o_proj,
@@ -93,19 +101,25 @@ def _make_metadata(*, num_spec_decodes=2, num_prefills=0, num_decodes=0, deferre
     return meta
 
 
-def _make_kda_verify_metadata():
-    return SimpleNamespace(
-        kda_verify=SimpleNamespace(
-            query_start_loc=torch.tensor([0, 6, 12], dtype=torch.int32),
-            cache_indices=torch.tensor([1, 2], dtype=torch.int32),
-            num_accepted_tokens=torch.tensor([1, 2], dtype=torch.int32),
-            record_rows=torch.tensor([0, 1, 2, 3], dtype=torch.int32),
-            pending=torch.tensor([2, 1, 0, 0], dtype=torch.int32),
-        )
+def _make_kda_verify_metadata(*, commit_watermark=None):
+    kv = SimpleNamespace(
+        query_start_loc=torch.tensor([0, 6, 12], dtype=torch.int32),
+        cache_indices=torch.tensor([1, 2], dtype=torch.int32),
+        num_accepted_tokens=torch.tensor([1, 2], dtype=torch.int32),
+        record_rows=torch.tensor([0, 1, 2, 3], dtype=torch.int32),
+        pending=torch.tensor([13, 5, 0, 0], dtype=torch.int32),
     )
+    if commit_watermark is not None:
+        kv.commit_watermark = commit_watermark
+    return SimpleNamespace(kda_verify=kv)
 
 
-def test_weight_extractors_standard_and_transposed_packed():
+def test_weight_extractors_and_record_window_helper():
+    assert compute_watermark_record_window(5, 1) == 6
+    assert compute_watermark_record_window(5, 12) == 20
+    assert compute_watermark_record_window(7, 12) == 20
+    assert compute_watermark_record_window(7, 16) == 24
+
     layer = _make_fake_layer()
     w_in, s_in, packed_in = _extract_mxfp8_weight_and_scale(layer.in_proj_qkvbfg_a, 4876, 7168)
     assert tuple(w_in.shape) == (4876, 7168) and tuple(s_in.shape) == (4876, 224) and packed_in is None
@@ -126,7 +140,7 @@ def test_weight_extractors_standard_and_transposed_packed():
     assert tuple(w_gb.shape) == (12288, 128)
 
 
-def test_lifecycle_admission_capture_gate_and_run(monkeypatch):
+def test_lifecycle_admission_watermark_and_run(monkeypatch):
     mega_mod._SHARED_COMM_CTX.clear()
     calls = []
     ctx_creations = []
@@ -147,8 +161,21 @@ def test_lifecycle_admission_capture_gate_and_run(monkeypatch):
         def warmup(self, comm_ctx, *, channel_first=False):
             warmups.append((comm_ctx, channel_first))
 
-    def fake_mega_op(*args, comm_ctx, lower_bound, norm_eps, out=None):
-        calls.append((args, comm_ctx, lower_bound, norm_eps, out))
+    def fake_prepare_in_proj(w, s):
+        w_pad = torch.zeros((4880, 7168), dtype=w.dtype)
+        w_pad[:4620] = w[:4620]
+        w_pad[4624:4880] = w[4620:4876]
+        s_pad = torch.zeros((112, 4880, 2), dtype=s.dtype)
+        s_kn = s.reshape(4876, 112, 2).permute(1, 0, 2).contiguous()
+        s_pad[:, :4620, :] = s_kn[:, :4620, :]
+        s_pad[:, 4624:4880, :] = s_kn[:, 4620:4876, :]
+        return w_pad, s_pad
+
+    def fake_prepare_o_proj(w, s):
+        return w, s.reshape(7168, 192, 2).permute(1, 0, 2).contiguous()
+
+    def fake_mega_op(*args, comm_ctx, lower_bound, norm_eps, out=None, commit_watermark=None):
+        calls.append((args, comm_ctx, lower_bound, norm_eps, out, commit_watermark))
         hidden = args[0]
         res = torch.full_like(hidden, 2.0)
         if out is not None:
@@ -156,8 +183,11 @@ def test_lifecycle_admission_capture_gate_and_run(monkeypatch):
             return out
         return res
 
+    fake_mega_op.supports_commit_watermark = True
     fake_mega_op.comm_context_cls = FakeCommCtx
-    fake_mega_op.pack_mxfp8_weight_nz = lambda w, s: (w, s)
+    fake_mega_op.pack_mxfp8_weight_nz = fake_prepare_o_proj
+    fake_mega_op.prepare_in_proj_weights = fake_prepare_in_proj
+    fake_mega_op.prepare_o_proj_weights = fake_prepare_o_proj
     fake_mega_op.get_runner = lambda: FakeRunner()
 
     fake_flashinfer = types.ModuleType("flashinfer")
@@ -168,8 +198,11 @@ def test_lifecycle_admission_capture_gate_and_run(monkeypatch):
     monkeypatch.setitem(sys.modules, "flashinfer.glm", fake_glm)
 
     shared_group = SimpleNamespace(rank_in_group=3, barrier=lambda: None, broadcast_object=lambda obj, src=0: obj)
-    layer1 = _make_fake_layer(dim_first=False, transposed_weights=True, packed_scales=True, group=shared_group)
-    layer2 = _make_fake_layer(dim_first=True, group=shared_group)
+    # layer1 has W_buf=20 -> supports default watermark=12; layer2 has W_buf=6 -> auto-clamped to watermark=1!
+    layer1 = _make_fake_layer(
+        dim_first=False, transposed_weights=True, packed_scales=True, record_window=20, group=shared_group
+    )
+    layer2 = _make_fake_layer(dim_first=True, record_window=6, group=shared_group)
     fake_model = SimpleNamespace(modules=lambda: [layer1, layer2])
 
     ctx = initialize_prepared(fake_model)
@@ -177,15 +210,19 @@ def test_lifecycle_admission_capture_gate_and_run(monkeypatch):
     assert layer1._kda_ag_verify_oproj is not None and layer2._kda_ag_verify_oproj is not None
     b1, b2 = layer1._kda_ag_verify_oproj, layer2._kda_ag_verify_oproj
     assert b1.comm_ctx is ctx and b2.comm_ctx is ctx
+    assert b1.effective_commit_watermark == 12
+    assert b2.effective_commit_watermark == 1
     assert len(ctx_creations) == 1
     assert set(warmups) == {(ctx, False), (ctx, True)}
-    # Packed (K//64, N, 2) scales are shared directly with the fallback weight scale.
-    assert tuple(b1.s_in.shape) == (112, 4876, 2)
+    # in_proj uses 4880-aligned E8M0 scale; o_proj shares pre-packed (192, 7168, 2) scale directly!
+    assert tuple(b1.s_in.shape) == (112, 4880, 2)
+    assert (b1.s_in[:, 4620:4624, :] == 0).all()
     assert tuple(b1.s_o.shape) == (192, 7168, 2)
+    assert b1.s_o.data_ptr() == layer1.o_proj.weight_scale.data_ptr()
 
-    # Reject BF16 decay_cache/normalized_key_cache at prepare time.
-    bf16_layer = _make_fake_layer(verify_dtype=torch.bfloat16)
-    assert KdaAgVerifyOprojBinding.prepare(bf16_layer, comm_ctx=ctx, warmup=False) is None
+    # Reject BF16 decay_cache/normalized_key_cache and oversized record_window > 24 at prepare time.
+    assert KdaAgVerifyOprojBinding.prepare(_make_fake_layer(verify_dtype=torch.bfloat16), comm_ctx=ctx, warmup=False) is None
+    assert KdaAgVerifyOprojBinding.prepare(_make_fake_layer(record_window=25), comm_ctx=ctx, warmup=False) is None
 
     hidden = torch.randn((12, 7168), dtype=torch.bfloat16)
     meta_eager = _make_metadata(deferred=False)
@@ -202,34 +239,80 @@ def test_lifecycle_admission_capture_gate_and_run(monkeypatch):
     assert b1.can_run(layer1, hidden, meta_eager) is True
     assert b1.can_run(layer1, hidden, meta_deferred) is True
     assert b1.can_run(layer1, hidden, meta_kda_verify) is True
-    # Reject prefill, mixed batch, oversized capacity, BF16 checkpoint, and BF16 verify records.
+    assert b1.can_run(layer1, hidden, _make_kda_verify_metadata(commit_watermark=torch.tensor([1.0]))) is False
     assert b1.can_run(layer1, hidden, _make_metadata(num_prefills=1)) is False
     assert b1.can_run(layer1, hidden, _make_metadata(num_decodes=1)) is False
     assert b1.can_run(layer1, torch.randn((97, 7168), dtype=torch.bfloat16), meta_eager) is False
     assert b1.can_run(_make_fake_layer(checkpoint_dtype=torch.bfloat16), hidden, meta_eager) is False
     assert b1.can_run(_make_fake_layer(verify_dtype=torch.bfloat16), hidden, meta_eager) is False
 
-    # Test DP capacity padding + output_buffer copy + eager fallback record_rows/pending.
+    # Test DP capacity padding + output_buffer copy + default watermark=12 tensor passed to op.
     monkeypatch.setattr(mega_mod._EXTRA_CTX, "max_tokens_across_dp", 16)
     out_buf = torch.zeros_like(hidden)
     ret = b1.run(layer1, hidden, meta_eager, out_buf)
     assert ret is None
     assert torch.equal(out_buf, torch.full_like(hidden, 2.0))
-    call_args = calls[-1][0]
+    call_args, _, _, _, _, call_wm = calls[-1]
     assert tuple(call_args[0].shape) == (16, 7168)
-    assert torch.equal(call_args[16], torch.tensor([0, 1], dtype=torch.int32))
-    assert torch.equal(call_args[17], torch.tensor([0, 0], dtype=torch.int32))
+    assert torch.equal(call_wm, torch.tensor([12], dtype=torch.int32))
 
-    # Test GLM-CSA kda_verify metadata passthrough + DS conv_history transpose.
+    # Test explicit metadata commit_watermark override + DS conv_history transpose.
     monkeypatch.setattr(mega_mod._EXTRA_CTX, "max_tokens_across_dp", 12)
-    out_direct = b2.run(layer2, hidden, meta_kda_verify, None)
+    override_wm = torch.tensor([1], dtype=torch.int32)
+    meta_kv_override = _make_kda_verify_metadata(commit_watermark=override_wm)
+    out_direct = b2.run(layer2, hidden, meta_kv_override, None)
     assert out_direct is not None and tuple(out_direct.shape) == (12, 7168)
-    call_args_kv = calls[-1][0]
+    call_args_kv, _, _, _, _, call_wm_kv = calls[-1]
     assert tuple(call_args_kv[8].shape) == (4, 8, 36864)
     assert call_args_kv[8].stride(1) == 1
-    assert torch.equal(call_args_kv[16], torch.tensor([0, 1], dtype=torch.int32))
-    assert torch.equal(call_args_kv[17], meta_kda_verify.kda_verify.pending)
+    assert call_wm_kv is override_wm
 
     shutdown_prepared(ctx)
     assert ctx_freed == [ctx]
     assert mega_mod._SHARED_COMM_CTX == {}
+
+
+def test_watermark_pending_tracker_and_fallback_flush():
+    tracker = WatermarkPendingTracker(max_records=4, device="cpu", commit_watermark=12)
+    recs = torch.tensor([0, 2], dtype=torch.int32)
+    pages = torch.tensor([1, 2], dtype=torch.int32)
+
+    # Step 0 -> 1: accumulate [5, 4]
+    tracker.advance(recs, torch.tensor([5, 4], dtype=torch.int32), pages)
+    assert tracker.pending.tolist() == [5, 0, 4, 0]
+
+    # Step 1 -> 2: accumulate [6, 5] -> [11, 9] (both < 12, stay lazy)
+    tracker.advance(recs, torch.tensor([6, 5], dtype=torch.int32), pages)
+    assert tracker.pending.tolist() == [11, 0, 9, 0]
+
+    # Step 2 -> 3: accept [6, 2] -> [17, 11] (slot 0 >= 12 will flush in Step 3!)
+    tracker.advance(recs, torch.tensor([6, 2], dtype=torch.int32), pages)
+    assert tracker.pending.tolist() == [17, 0, 11, 0]
+
+    # Step 3 -> 4: since slot 0 had prev=17 >= 12, it flushed in Step 3 and resets to new acc=3; slot 2 accumulates 11+3=14!
+    tracker.advance(recs, torch.tensor([3, 3], dtype=torch.int32), pages)
+    assert tracker.pending.tolist() == [3, 0, 14, 0]
+
+    # Verify fallback flush folds exact FP32 state and clears pending.
+    layer = _make_fake_layer(record_window=20)
+    layer.kv_cache[1].fill_(0.5)
+    layer.recoverssm_records.decay_cache.fill_(0.9)
+    layer.recoverssm_records.normalized_key_cache.fill_(0.125)
+    layer.recoverssm_records.correction.fill_(0.25)
+
+    ref_state_p1 = layer.kv_cache[1][1].clone()
+    for _ in range(3):
+        ref_state_p1 = ref_state_p1 * 0.9 + 0.25 * 0.125
+
+    flushed = flush_lazy_records(
+        layer.kv_cache[1],
+        layer.recoverssm_records.correction,
+        layer.recoverssm_records.decay_cache,
+        layer.recoverssm_records.normalized_key_cache,
+        pages,
+        recs,
+        tracker.pending,
+    )
+    assert flushed == 2
+    assert tracker.pending.tolist() == [0, 0, 0, 0]
+    assert torch.allclose(layer.kv_cache[1][1], ref_state_p1, atol=1e-6)
