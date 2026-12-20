@@ -1,0 +1,7 @@
+pr: 27335
+entries:
+  - category: performance
+    text: >-
+      Users running Kimi K3.1 with Qwen3 GQA DSpark drafts on Ascend A5 can
+      avoid the per-step host length wait when the unsharded target uses
+      device-resident lengths. No configuration changes are required.
