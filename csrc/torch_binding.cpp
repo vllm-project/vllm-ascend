@@ -523,9 +523,9 @@ static aclrtMemcpyKind resolve_swap_blocks_memcpy_kind(const torch::Device& src_
 }
 
 void swap_blocks_impl(torch::Tensor& src, torch::Tensor& dst,
-                      const torch::Tensor& block_mapping, aclrtStream stream)
+                      const torch::Tensor& block_mapping,
+                      const aclrtMemcpyKind memcpy_type, aclrtStream stream)
 {
-    const aclrtMemcpyKind memcpy_type = resolve_swap_blocks_memcpy_kind(src.device(), dst.device());
     TORCH_CHECK(src.dim() >= 1, "src must have at least one dimension");
     TORCH_CHECK(dst.dim() >= 1, "dst must have at least one dimension");
     TORCH_CHECK(src.is_contiguous(), "src must be contiguous");
@@ -601,10 +601,10 @@ void swap_blocks(torch::Tensor &x, torch::Tensor &y, const torch::Tensor &z)
 {
     // Validate device pairing before constructing OptionalNPUGuard so non-NPU
     // inputs raise a clear error instead of entering the NPU guard.
-    resolve_swap_blocks_memcpy_kind(x.device(), y.device());
+    const aclrtMemcpyKind memcpy_type = resolve_swap_blocks_memcpy_kind(x.device(), y.device());
     const c10_npu::OptionalNPUGuard npuGuard(x.device().is_privateuseone() ? x.device() : y.device());
     aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
-    swap_blocks_impl(x, y, z, stream);
+    swap_blocks_impl(x, y, z, memcpy_type, stream);
 }
 
 #endif
