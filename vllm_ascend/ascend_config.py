@@ -974,7 +974,11 @@ class AscendConfig:
             or vc.parallel_config.pipeline_parallel_size != 1
         ):
             raise ValueError("enable_hisparse_fused requires HiSparseConnector with HiSparse, PCP=1 and PP=1")
-        self.use_hisparse_qlih_fe = is_950() and vc.attention_config.indexer_kv_dtype == "fp8"
+        qlih_dtype = get_current_hardware_profile().hisparse_qlih_dtype
+        indexer_dtype = vc.attention_config.indexer_kv_dtype
+        if qlih_dtype == "int8" and (vc.cache_config.cache_dtype != "int8" or indexer_dtype != "int8"):
+            raise ValueError("A3 fused HiSparse requires both --kv-cache-dtype int8 and indexer_kv_dtype=int8")
+        self.use_hisparse_qlih_fe = qlih_dtype is not None and indexer_dtype == qlih_dtype
         if self.use_hisparse_qlih_fe and vc.speculative_config is not None:
             if (vc.speculative_config.num_speculative_tokens or 0) > 3:
                 raise ValueError("HiSparse QLIH supports at most three speculative tokens")

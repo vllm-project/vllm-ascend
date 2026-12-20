@@ -402,8 +402,10 @@ def test_hma_page_stride_scales_device_tables():
     assert int(plan.hot_table[0, 0]) == (100 + 0) * 2
 
 
-@pytest.mark.parametrize("stride_rows", [544, 576])
-def test_copy_sfa_uses_physical_layer_stride_once(stride_rows):
+@pytest.mark.parametrize(
+    "stride_rows,dtype", [(544, torch.float8_e4m3fn), (560, torch.int8), (576, torch.float8_e4m3fn)]
+)
+def test_copy_sfa_uses_physical_layer_stride_once(stride_rows, dtype):
     ops = _make_ops()
     cache, leader = _make_handles()
     _use_c8_caches(cache)
@@ -414,7 +416,7 @@ def test_copy_sfa_uses_physical_layer_stride_once(stride_rows):
     cache.block_table[0, :2] = torch.tensor([0, 2])
     slab = torch.zeros(4, stride_rows, 656, dtype=torch.int8)
     cache.runtime.hot.attention_block_stride = stride_rows
-    cache.runtime.hot.attention_cache = slab[:, BLOCK : 2 * BLOCK].view(torch.float8_e4m3fn)
+    cache.runtime.hot.attention_cache = slab[:, BLOCK : 2 * BLOCK].view(dtype)
     plan = ops.plan_for_batch(cache, leader, _make_metadata([4], [256]))
     ops.copy_sfa(plan, cache, torch.zeros(4, 8, 512, dtype=torch.bfloat16), torch.zeros(4, 8, 64), 0.125)
     call = ops._native.copy_sfa

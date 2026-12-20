@@ -14,6 +14,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec, MLAAttentionS
 
 from vllm_ascend.core.kv_cache_compat import SlidingWindowSpec, get_group_layer_layouts, get_group_layout
 from vllm_ascend.core.kv_cache_interface import AlignedKVCacheTensor, AscendSFAIndexerCacheSpec
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.hisparse.layout import HISPARSE_PAGE_TYPES, get_hisparse_layout
 
 # Ascend PA_BSND requires block_size >= 16 and divisible by 16.
@@ -39,7 +40,11 @@ def _align_c8_sparse_mla_spec(spec: MLAAttentionSpec, packed_row_bytes: int) -> 
     from vllm_ascend.hisparse.fused_ops import LIM_CACHE_BLOCK_SIZE, fused_ops_enabled
 
     existing = spec.block_stride_alignment
-    if fused_ops_enabled():
+    # A3 keeps the logical 128-row page. PagedCacheView.bind exposes
+    # the physical pitch in stride(0) when no dense page alias exists.
+    if fused_ops_enabled() and not (
+        spec.dtype == torch.int8 and get_current_hardware_profile().supports(HardwareCapability.HISPARSE_STRIDED_INT8)
+    ):
         # Prefer a dense whole-page alias when Core can choose the geometry.
         # An explicitly padded layer view can also be consumed by Copy-SFA
         # via its physical pitch (AscendHiSparseFusedOps._page_stride).
@@ -61,8 +66,8 @@ def _align_c8_sparse_mla_spec(spec: MLAAttentionSpec, packed_row_bytes: int) -> 
 def customize_hisparse_source_spec(spec: MLAAttentionSpec) -> MLAAttentionSpec:
     """Declare sub-page/row stride alignment so customize_attention_spec skips MultipleOf(128).
 
-    With fused ops enabled the C8 declaration rises from 16 rows to whole LIM pages so the
-    shared slab keeps the dense whole-page alias the fused kernels address."""
+    Fused C8 layouts that require a dense whole-page alias retain LIM page alignment.
+    Strided INT8 kernels can use the same sub-page packing as Resolve."""
     if is_hisparse_c8_source_spec(spec):
         spec = _align_c8_sparse_mla_spec(spec, spec.head_size)
     if spec.block_stride_alignment is None:

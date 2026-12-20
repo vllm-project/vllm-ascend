@@ -25,6 +25,8 @@ from tests.ut.hisparse.test_fused_ops_plan import (
     _make_ops,
     _use_c8_caches,
 )
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.hisparse.plan_pipeline import AicpuPlanPipeline
 from vllm_ascend.hisparse.qlih_fe import bind_qlih_fe
 
@@ -119,6 +121,10 @@ class TestPreparePlan(unittest.TestCase):
 
 class TestPlanPipeline(unittest.TestCase):
     def setUp(self):
+        profile = patch("vllm_ascend.hisparse.qlih_fe.get_current_hardware_profile")
+        self.qlih_profile = profile.start()
+        self.addCleanup(profile.stop)
+        self.qlih_profile.return_value = get_hardware_profile(AscendDeviceType.A5)
         self.log = []
         self.layers = {}
         self.metadata = {}
@@ -252,7 +258,7 @@ class TestPlanPipeline(unittest.TestCase):
             ops = cache.runtime.cache_ops.fused
             with self.pipe.layer(self.ctx, name, cache, self.metadata[name]) as plan:
                 if not impl.skip_topk:
-                    self._select_fp8(ops, cache, plan)
+                    self._select_qlih(ops, cache, plan)
                 ops.copy_sfa(plan, cache, torch.zeros(4, 8, 512), torch.zeros(4, 8, 64), 0.125)
         self.assertEqual(
             self.log,
@@ -287,17 +293,58 @@ class TestPlanPipeline(unittest.TestCase):
         self.assertEqual(worker.epochs.tolist(), [2, 0, 0, 1, 0, 0, 0, 0, -1])
 
     @staticmethod
-    def _select_fp8(ops, cache, plan):
+    def _select_qlih(ops, cache, plan, dtype=torch.float8_e4m3fn):
         tokens = plan.num_decode_tokens
         return ops.lim_select(
             plan,
             cache,
-            torch.zeros(tokens, 32, 128, dtype=torch.uint8).view(torch.float8_e4m3fn),
+            torch.zeros(tokens, 32, 128, dtype=torch.uint8).view(dtype),
             torch.zeros(tokens, 32, dtype=torch.bfloat16),
-            _make_c8_indexer(32, torch.float8_e4m3fn, torch.float32),
+            _make_c8_indexer(32, dtype),
             SimpleNamespace(block_table=torch.zeros(plan.num_decodes, 16, dtype=torch.int32)),
             torch.ones(tokens, 32),
         )
+
+    def test_int8_split_selector_checks_bound_caches_and_dispatches_all_query_lengths(self):
+        self.qlih_profile.return_value = get_hardware_profile(AscendDeviceType.A3)
+        first = next(iter(self.layers))
+        cache = self.layers[first].impl.hisparse_cache
+        ops = self.leaders[0]
+        ops.require_qlih_fe = True
+        native = ops._native
+
+        def select(**args):
+            self.assertEqual(args["query"].dtype, torch.int8)
+            self.assertEqual(args["index_key_cache"].dtype, torch.int8)
+            self.assertEqual(args["query_dequant_scale"].dtype, torch.float16)
+            self.assertEqual(args["index_key_dequant_scale"].dtype, torch.float16)
+            self.assertEqual(args["score_keys"].dtype, torch.uint16)
+            args["topk_src_ids"].fill_(42)
+            args["miss_counts"].fill_(1)
+
+        native.hisparse_fused_quant_lightning_indexer_hit = select
+        cache.runtime.kv_dtype = torch.float8_e4m3fn
+        with self.assertRaisesRegex(ValueError, "INT8 KV cache"):
+            bind_qlih_fe({first: self.layers[first]})
+        cache.runtime.kv_dtype = torch.int8
+        with self.assertRaisesRegex(RuntimeError, "Missing hisparse_find_evict"):
+            bind_qlih_fe({first: self.layers[first]})
+        plan = ops.plan_for_batch(cache, cache, self.metadata[first])
+        with self.assertRaisesRegex(RuntimeError, "bound eviction stream"):
+            self._select_qlih(ops, cache, plan, torch.int8)
+        native.hisparse_find_evict = Mock()
+        worker = bind_qlih_fe({first: self.layers[first]})
+        with self.assertRaisesRegex(ValueError, "torch.int8 indexer"):
+            self._select_qlih(ops, cache, plan)
+        for q in range(1, 5):
+            with self.subTest(q=q):
+                plan = ops.plan_for_batch(cache, cache, _make_metadata([q], [256 + q]))
+                result = self._select_qlih(ops, cache, plan, torch.int8)
+                self.assertEqual(result[:, 0, 0].tolist(), [42] * q)
+                self.assertEqual(native.hisparse_find_evict.call_args.args[5].tolist(), [1])
+                worker.join()
+        self.assertEqual(native.hisparse_find_evict.call_count, 4)
+        self.assertNotIn("lim", self.log)
 
     def test_split_selector_rejects_missing_ops_and_drains_failed_commit(self):
         with self.assertRaisesRegex(RuntimeError, "Missing hisparse_fused_quant_lightning_indexer_hit"):
@@ -312,7 +359,7 @@ class TestPlanPipeline(unittest.TestCase):
             self.assertRaisesRegex(RuntimeError, "FE failed"),
             self.pipe.layer(self.ctx, first, cache, self.metadata[first]) as plan,
         ):
-            self._select_fp8(self.leaders[0], cache, plan)
+            self._select_qlih(self.leaders[0], cache, plan)
         self.assertFalse(self.pipe.active)
         self.assertIsNone(worker.pending)
         self.assertEqual(self.log, ["fork", ("prepare", [256]), "join", "fork", "join"])
@@ -362,6 +409,13 @@ class TestPlanPipeline(unittest.TestCase):
             self.assertIsNot(events[0].args[0], events[1].args[0])
 
     def test_split_draft_reuses_accepted_rows_without_resubmitting_fe(self):
+        for device, dtype in ((AscendDeviceType.A5, torch.float8_e4m3fn), (AscendDeviceType.A3, torch.int8)):
+            with self.subTest(device=device):
+                self.qlih_profile.return_value = get_hardware_profile(device)
+                self._check_split_draft_reuse(dtype)
+
+    def _check_split_draft_reuse(self, dtype):
+        torch.npu.is_current_stream_capturing = lambda: False
         last = torch.tensor([1, 6], dtype=torch.int32)
         ops, cache = _draft_ops(last)
         cache.runtime.cache_ops.fused = ops
@@ -371,6 +425,7 @@ class TestPlanPipeline(unittest.TestCase):
         meta = _make_metadata([4, 4], [256, 512])
         ctx = SimpleNamespace(attn_metadata={name: meta})
         native = ops._native
+        cache.runtime.kv_dtype = dtype
 
         def select(**kw):
             kw["topk_src_ids"][:, 0, 0] = torch.arange(8)
@@ -387,7 +442,7 @@ class TestPlanPipeline(unittest.TestCase):
         for captures, accepted in enumerate(([1, 6], [3, 4]), start=1):
             last.copy_(torch.tensor(accepted))
             with draft.layer(ctx, name, cache, meta) as plan:
-                selected = self._select_fp8(ops, cache, plan)[:, 0]
+                selected = self._select_qlih(ops, cache, plan, dtype)[:, 0]
                 ops.prepare_mtp_reuse(cache, meta, selected, plan)
                 ops.copy_sfa(plan, cache, torch.zeros(8, 8, 512, dtype=torch.bfloat16), torch.zeros(8, 8, 64), 0.125)
             self.assertIsNone(worker.pending)

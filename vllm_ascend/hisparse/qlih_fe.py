@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-"""A5 split HiSparse selection and asynchronous eviction for fused decode."""
+"""Split HiSparse selection and asynchronous eviction for fused decode."""
 
 from __future__ import annotations
 
@@ -8,6 +8,8 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 from vllm.logger import logger
+
+from vllm_ascend.device.hardware_profile import get_current_hardware_profile
 
 if TYPE_CHECKING:
     from vllm_ascend.hisparse.fused_ops import AscendHiSparseFusedOps
@@ -26,7 +28,10 @@ class EvictionStream:
     if it belongs to a different group. Each graph closes its own fork.
     """
 
-    def __init__(self, device: torch.device, max_reqs: int, request_state_indices: torch.Tensor) -> None:
+    def __init__(
+        self, device: torch.device, max_reqs: int, request_state_indices: torch.Tensor, index_dtype: torch.dtype
+    ) -> None:
+        self.index_dtype = index_dtype
         self.request_state_indices = request_state_indices
         self.stream = torch.npu.Stream()
         self.device = device
@@ -129,6 +134,10 @@ class QlihFeGroup:
 
 def bind_qlih_fe(layers: dict[str, Any]) -> EvictionStream:
     """Bind after Core has assigned the real hot tables, before any capture."""
+    variant = get_current_hardware_profile().hisparse_qlih_dtype
+    if variant is None:
+        raise RuntimeError("HiSparse QLIH is unavailable on this device")
+    index_dtype = torch.int8 if variant == "int8" else torch.float8_e4m3fn
     worker = None
     groups = 0
     for name, layer in layers.items():
@@ -136,6 +145,10 @@ def bind_qlih_fe(layers: dict[str, Any]) -> EvictionStream:
         if cache is None:
             continue
         runtime = cache.runtime
+        # Check the logical dtype on followers and draft layers too. Both C8
+        # payload formats expose the same INT8 byte view to Copy-SFA.
+        if index_dtype == torch.int8 and runtime.kv_dtype != torch.int8:
+            raise ValueError(f"A3 HiSparse QLIH requires an INT8 KV cache at {name}")
         ops: AscendHiSparseFusedOps | None = getattr(runtime.cache_ops, "fused", None)
         if ops is None or runtime.hot_block_table is None:
             raise RuntimeError(f"HiSparse QLIH requires bound fused caches at {name}")
@@ -144,9 +157,9 @@ def bind_qlih_fe(layers: dict[str, Any]) -> EvictionStream:
         native = ops._load_native()
         for op in ("hisparse_fused_quant_lightning_indexer_hit", "hisparse_find_evict"):
             if not hasattr(native, op):
-                raise RuntimeError(f"Missing {op}. Rebuild the A5 HiSparse operators and extension.")
+                raise RuntimeError(f"Missing {op}. Rebuild the HiSparse operators and extension.")
         if worker is None:
-            worker = EvictionStream(ops.device, ops.max_num_reqs, runtime.request_state_indices)
+            worker = EvictionStream(ops.device, ops.max_num_reqs, runtime.request_state_indices, index_dtype)
         if runtime.request_state_indices is None or runtime.request_state_indices is not worker.request_state_indices:
             raise RuntimeError("HiSparse QLIH requires a shared request state mapping across all groups")
         if ops.max_num_reqs != worker.max_reqs or ops.device != worker.device or ops.qlih_fe is not None:
@@ -155,5 +168,6 @@ def bind_qlih_fe(layers: dict[str, Any]) -> EvictionStream:
         groups += 1
     if worker is None:
         raise RuntimeError("HiSparse QLIH found no bound index group")
-    logger.info("[hisparse] A5 QLIH + asynchronous FE enabled for %d index groups", groups)
+    label = "A3 INT8" if index_dtype == torch.int8 else "A5"
+    logger.info("[hisparse] %s QLIH + asynchronous FE enabled for %d index groups", label, groups)
     return worker

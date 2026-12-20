@@ -1,12 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-"""C8 source-spec stride alignment: PA sub-page by default, whole LIM pages with fused ops.
-
-The fused LIM/Copy-SFA kernels address the hot slab through the dense whole-page
-alias Core derives from this spec (PagedCacheView.bind). With a 16-row sub-page
-stride the slab packs at 560 rows per block slot, no alias exists, and the fused
-plan bails on every forward (observed as 0/16 ranks live during graph capture).
-"""
+"""C8 alignment preserves logical pages and the target kernel pitch contract."""
 
 from types import SimpleNamespace
 
@@ -15,9 +9,18 @@ import torch
 from vllm.v1.attention.backend import MultipleOf
 from vllm.v1.kv_cache_interface import MLAAttentionSpec, SparseCacheRole
 
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.hisparse.binding import PA_BLOCK_ALIGNMENT, customize_hisparse_source_spec
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 from vllm_ascend.hisparse.fused_ops import LIM_CACHE_BLOCK_SIZE
+
+
+@pytest.fixture(autouse=True)
+def _default_target(monkeypatch):
+    monkeypatch.setattr(
+        "vllm_ascend.hisparse.binding.get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5)
+    )
 
 
 def _set_fused(monkeypatch, enabled):
@@ -55,6 +58,24 @@ def test_subpage_alignment_when_fused_disabled(monkeypatch):
     assert spec.block_stride_alignment == MultipleOf(PA_BLOCK_ALIGNMENT)
     # Sub-page packing: strides stay multiples of 16 rows, not whole pages.
     assert spec.get_block_stride_alignment() % (LIM_CACHE_BLOCK_SIZE * C8_ROW_BYTES) != 0
+
+
+@pytest.mark.parametrize(
+    "target,dtype,rows",
+    [
+        (AscendDeviceType.A3, torch.int8, 16),
+        (AscendDeviceType.A3, torch.float8_e4m3fn, 128),
+        (AscendDeviceType.A2, torch.int8, 128),
+    ],
+)
+def test_fused_int8_pitch(monkeypatch, target, dtype, rows):
+    _set_fused(monkeypatch, True)
+    monkeypatch.setattr(
+        "vllm_ascend.hisparse.binding.get_current_hardware_profile", lambda: get_hardware_profile(target)
+    )
+    spec = customize_hisparse_source_spec(_c8_spec(dtype=dtype))
+    assert spec.get_block_stride_alignment() == rows * C8_ROW_BYTES
+    assert spec.block_size == LIM_CACHE_BLOCK_SIZE
 
 
 def test_whole_page_alignment_when_fused_enabled(monkeypatch):

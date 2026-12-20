@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import struct
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -833,3 +834,213 @@ def test_lim_invalid_kv_block_size(npu, block_size):
     case["kv_block_size"] = block_size
     with pytest.raises(RuntimeError, match="kv_block_size"):
         call_custom(case, case["cache_seed"].clone(), make_outputs(case))
+
+
+def _check_fe_selection(scores, previous_cursor, used_slots, reverse, bitmap, candidates, count):
+    """Recompute the AICPU candidate list from full source scores and the committed slot owners."""
+    slots = torch.arange(len(reverse))
+    used = torch.zeros_like(slots, dtype=torch.bool)
+    used[used_slots] = True
+    assert torch.equal(((bitmap[slots // 32] >> (slots % 32)) & 1).bool(), used)
+
+    # With 10,240 slots and at most 4 * 2,048 selections the sample path is
+    # always taken. All offloaded sources precede the causal resident tail.
+    window = (slots + previous_cursor) % len(slots)
+    window = window[~used[window]][:4096]
+    keys = scores[:, reverse[window].long()].amin(dim=0)
+    samples = keys[torch.arange(256) * len(window) // 256].sort().values
+    threshold = samples[(len(candidates) * len(samples) - 1) // len(window)]
+    expected = torch.cat((window[keys < threshold], window[keys == threshold]))[: len(candidates)]
+    assert count == len(expected)
+    assert torch.equal(candidates[:count], expected)
+    return expected
+
+
+def _check_qlih_step(case, reference, outputs, before, entries, prior):
+    """Reconstruct the whole pool from the public QLIH copy plans, including unused rows."""
+    src, dst, route_counts, copy_src, copy_dst, counts = [tensor.cpu() for tensor in outputs]
+    expected = before.clone()
+    visible = visible_lengths(case)
+    used_slots = []
+    begin = 0
+    for b, row in enumerate(entries):
+        length, capacity = case["offload_key"][b], case["cache_tokens"][b]
+        end = case["query_ends"][b]
+        misses = []
+        for route in range(begin, end):
+            chosen = src[route, 0].long()
+            assert chosen.unique().numel() == TOPK and chosen.min() >= 0 and chosen.max() < visible[route]
+            _assert_topk_members(case, reference, chosen, b, route)
+            missing = chosen[(chosen < length) & (before[row, chosen] < 0)].sort().values
+            assert route_counts[route] == len(missing)
+            assert torch.equal(chosen[: len(missing)], missing)
+            misses.append(missing)
+
+        union = torch.cat(misses).unique(sorted=True)
+        count = int(counts[b])
+        selected = src[begin:end, 0].long()
+        slots = copy_dst[b, :count]
+        if row not in prior:
+            assert count == capacity
+            sources = torch.arange(length)
+            refill = torch.cat((union, sources[~torch.isin(sources, union)]))[:capacity]
+            assert torch.equal(copy_src[b, :count], refill)
+            assert torch.equal(slots, torch.arange(capacity))
+            expected[row, refill] = slots
+        else:
+            assert count == len(union)
+            assert torch.equal(copy_src[b, :count], union)
+            expected[row] = _expected_steady_row(
+                before[row], length=length, capacity=capacity, selected=selected.flatten(), incoming=union, slots=slots
+            )
+            if count:
+                # FE first, then slots unused in both steps, then slots used
+                # last step. Never require an order within a priority class.
+                previous_used, prepared = prior[row]
+                priority = torch.ones(capacity, dtype=torch.int32)
+                priority[previous_used] = 2
+                priority[prepared] = 0
+                protected = before[row, selected]
+                priority[protected[protected >= 0].long()] = 3
+                assert torch.equal(priority[slots.long()], priority.sort().values[:count])
+        mapped = expected[row, selected]
+        assert torch.all(mapped[selected < length] >= 0)
+        mapped[selected >= length] = -1
+        assert torch.equal(dst[begin:end, 0], mapped)
+        used_slots.append(mapped[mapped >= 0].long())
+        begin = end
+    return expected, used_slots
+
+
+@pytest.mark.parametrize(("routes", "offload", "pad"), [((4, 4), 32768, 0), ((1, 2, 3, 4), 65536, 2)])
+def test_a3_qlih_fe_mtp3_graph_reorder(npu, routes, offload, pad):
+    """Replay two INT8 MTP3 groups sharing one eviction stream across fills, hits and request reordering."""
+    from vllm_ascend.device.device_config import get_ascend_device_type
+    from vllm_ascend.device.hardware import AscendDeviceType
+    from vllm_ascend.hisparse.qlih_fe import EvictionStream, QlihFeGroup
+
+    if get_ascend_device_type() is not AscendDeviceType.A3:
+        pytest.skip("requires A3 INT8 QLIH and AICPU FE")
+
+    batch, capacity = len(routes), 10240
+    case = build_device_case(npu, 32, routes, [-2] * batch, offload, cache_capacity=capacity)
+    if pad:
+        # Cross a score tile with four visible lengths and leave two graph
+        # rows outside the final cumulative query length.
+        case["actual_key"] = [offload + max(routes)] * batch
+        case["metadata"][1].fill_(case["actual_key"][0])
+        for key in ("query", "weights"):
+            case[key] = torch.cat((case[key], case[key][:pad]))
+    case["weights"].abs_()
+    seed = case["cache_seed"]
+    pool, width = seed.shape
+    pool_entries = case["metadata"][2]
+    worker = EvictionStream(seed.device, pool - 1, pool_entries, torch.int8)
+    worker.epochs[:-1].copy_(torch.arange(1, pool, dtype=torch.int32, device=seed.device))
+    scores = worker.score_buffer(width)[:batch].view(torch.int16)
+    snapshot = worker.snapshot[:batch]
+    # Distinct queries and budgets make either scratch buffer's premature reuse observable.
+    second = dict(case, query=-case["query"], cache_tokens=[capacity + BLOCK] * batch)
+    # _custom_inputs and make_outputs use QLIM's positional ABI. select supplies all split-only arguments.
+    native = torch.ops._C_ascend
+    schema = native.hisparse_fused_quant_lightning_indexer_manage.default._schema
+    names = [arg.name for arg in schema.arguments]
+    groups = []
+    for data in (case, second):
+        forward = seed.clone()
+        inputs = _custom_inputs(data, forward)
+        outputs = make_outputs(data)
+        groups.append(
+            SimpleNamespace(
+                data=data,
+                selector=QlihFeGroup(worker, data["cache_tokens"][0]),
+                args=dict(zip(names, (*inputs, *outputs), strict=True)),
+                outputs=outputs,
+                reference=native_topk_int8(data).cpu(),
+                keys=torch.empty_like(scores),
+                snapshot=torch.empty_like(snapshot),
+                expected=seed.cpu(),
+                prior={},
+            )
+        )
+
+    with pytest.raises(RuntimeError, match="stage=0"):
+        groups[0].selector.select(native, dict(groups[0].args, stage=1))
+
+    def step():
+        for group in groups:
+            group.selector.select(native, group.args)
+            # These reads on the model stream may overlap FE. Only the next
+            # selector (or the final join) waits before scratch can be reused.
+            group.keys.copy_(scores)
+            group.snapshot.copy_(snapshot)
+        worker.join()
+
+    step()
+    torch.npu.synchronize()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        step()
+    torch.npu.synchronize()
+    for group in groups:
+        group.args["cache_slots_pool"].copy_(seed)
+        group.selector.reverse.fill_(-1)
+        group.selector.state.zero_()
+        group.selector.bitmap.zero_()
+        group.selector.counts.zero_()
+
+    order = case["req_entries"]
+    # Moving the pool rows under fixed query inputs gives each request a new
+    # selection. More than 1,024 misses force a supplement beyond FE's list.
+    for iteration, entries in enumerate((order, order, order[::-1], order[::-1])):
+        first = iteration == 0
+        pool_entries.copy_(pool_entries.new_tensor(entries))
+        scores.fill_(-1)
+        for group in groups:
+            group.args["is_first_fill"].fill_(int(first))
+            group.previous = group.selector.state.cpu()
+            for tensor in group.outputs:
+                tensor.fill_(-313)
+        graph.replay()
+        torch.npu.synchronize()
+        assert not torch.equal(groups[0].keys.cpu()[:, :, :offload], groups[1].keys.cpu()[:, :, :offload])
+        for group in groups:
+            op = group.selector
+            group.expected, used = _check_qlih_step(
+                group.data, group.reference, group.outputs, group.expected, entries, group.prior
+            )
+            assert torch.equal(group.args["cache_slots_pool"].cpu(), group.expected)
+            if pad:
+                for tensor, value in zip(group.outputs[:3], (-1, -1, 0), strict=True):
+                    assert (tensor[-pad:].cpu() == value).all()
+            if iteration == 2:
+                assert (group.outputs[-1].cpu() > op.candidates.shape[1]).any()
+            elif not first:
+                assert group.outputs[-1].cpu().count_nonzero() == 0
+
+            keys = group.keys.cpu().view(torch.uint16).int()
+            for b, row in enumerate(entries):
+                length = group.data["offload_key"][b]
+                budget = group.data["cache_tokens"][b]
+                mode = 4 if first else 5  # REBUILD, STEADY
+                q = routes[b]
+                actual = group.data["actual_key"][b]
+                assert group.snapshot[b].tolist() == [mode, row, row + 1, q, actual, budget, (1 << q) - 1, length]
+                offloaded_keys = keys[b, :q, :length]
+                assert (offloaded_keys != 0xFFFF).all()
+                assert (offloaded_keys.amin(dim=1) < offloaded_keys.amax(dim=1)).all()
+                owners = op.reverse[row].cpu().long()
+                assert ((owners >= 0) & (owners < length)).all()
+                assert torch.equal(group.expected[row, owners], torch.arange(budget))
+                cursor = int(group.previous[row, 3])
+                assert op.state[row].tolist() == [row + 1, 1, budget, (cursor + 4099) % budget]
+                prepared = _check_fe_selection(
+                    keys[b, :q],
+                    cursor,
+                    used[b],
+                    owners,
+                    op.bitmap[row].cpu(),
+                    op.candidates[row].cpu(),
+                    op.counts[row].item(),
+                )
+                group.prior[row] = used[b], prepared

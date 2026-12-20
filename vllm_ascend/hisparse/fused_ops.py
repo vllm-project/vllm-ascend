@@ -18,11 +18,9 @@ Layering (design doc §5):
   prefill suffix keeps the ordinary Lightning-Indexer TopK (inside ``lim_select``)
   and the existing prefill attention path in ``AscendHiSparseImpl._execute_prefill``.
 
-Operators (``enable_hisparse_fused`` turns the path on): the C8 kernels
-``torch.ops._C_ascend.hisparse_fused_quant_lightning_indexer_manage`` and
-``torch.ops._C_ascend.hisparse_fused_scatter_copy_quant_sparse_flash_attention``,
-compiled into the vllm-ascend wheel together with their vendored custom-op tree
-(one pip install); the csrc interface docs are the contract. Both read the Core-owned
+With ``enable_hisparse_fused``, Copy-SFA consumes the output of either QLIM
+or the split QLIH + FE path. The C8 kernels are compiled into the vllm-ascend
+wheel together with their vendored custom-op tree. Both paths read the Core-owned
 ``resident / hot_block_table`` and derive from them what the old interface took
 as arguments: the hot budget is the number of leading non-null
 ``hot_block_table`` entries times ``kv_block_size``, an offloaded block is a null
@@ -954,6 +952,11 @@ class AscendHiSparseFusedOps:
         # The kernel takes BF16 weights and, per index-key dtype, one scale
         # dtype: FP16 scales for the INT8 C8 indexer (A3), FP32 for the FP8
         # E4M3FN one (A5). The query shares the key dtype.
+        if self.qlih_fe is not None and index_cache.dtype != self.qlih_fe.worker.index_dtype:
+            raise ValueError(
+                f"HiSparse QLIH requires {self.qlih_fe.worker.index_dtype} indexer keys and queries, "
+                f"got {index_cache.dtype} keys"
+            )
         scale_dtype = _LIM_SCALE_DTYPES.get(index_cache.dtype)
         if scale_dtype is None:
             raise ValueError(
@@ -1048,8 +1051,6 @@ class AscendHiSparseFusedOps:
         if plan.pipeline is not None:
             plan.pipeline.wait_for_lim(plan)
         if self.qlih_fe is not None:
-            if index_cache.dtype != torch.float8_e4m3fn:
-                raise ValueError("HiSparse QLIH requires FP8 indexer keys and queries")
             plan.eviction = self.qlih_fe.worker
             if plan.pipeline is not None:
                 plan.pipeline.eviction = plan.eviction
