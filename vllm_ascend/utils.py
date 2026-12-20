@@ -870,6 +870,47 @@ def current_stream() -> torch.npu.Stream:
     return _CURRENT_STREAM
 
 
+def _busy_stream_ids(device: torch.device) -> set[int]:
+    from vllm.utils.torch_utils import current_stream as vllm_current_stream
+
+    # Different Python wrappers can refer to the same stream in the NPU pool.
+    busy = {
+        torch.npu.default_stream(device).stream_id,
+        torch.accelerator.current_stream(device.index).stream_id,
+    }
+    vllm_stream = vllm_current_stream()
+    if vllm_stream.device == device:
+        busy.add(vllm_stream.stream_id)
+    return busy
+
+
+def _allocate_aux_stream(device: torch.device, name: str, busy: set[int]) -> torch.Stream:
+    for _ in range(len(busy) + 1):
+        stream = torch.Stream(device=device)
+        if stream.stream_id not in busy:
+            return stream
+    raise RuntimeError(f"Could not allocate a separate {name} stream on {device}")
+
+
+def get_aux_stream(device: torch.device, name: str, *, avoid_current: bool = False) -> torch.Stream:
+    """Share a named stream within a workspace, avoiding default/current pool aliases."""
+    from vllm.v1.worker.workspace import current_workspace_manager
+
+    def allocate() -> list[torch.Stream]:
+        return [_allocate_aux_stream(device, name, _busy_stream_ids(device))]
+
+    slot = current_workspace_manager().get_persistent_resource(("ascend_aux_stream", device, name), allocate)
+    stream = slot[0]
+    if avoid_current:
+        busy = _busy_stream_ids(device)
+        if stream.stream_id in busy:
+            replacement = _allocate_aux_stream(device, name, busy)
+            replacement.wait_stream(stream)
+            slot[0] = replacement
+            stream = replacement
+    return stream
+
+
 def global_stream() -> torch.npu.Stream:
     global _GLOBAL_STREAM
     if _GLOBAL_STREAM is None:

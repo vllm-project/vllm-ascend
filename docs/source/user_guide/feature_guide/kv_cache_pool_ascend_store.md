@@ -1975,3 +1975,9 @@ RuntimeError: No device metadata submission is in flight
     For how this environment variable and the `CompilationConfig.use_breakable_cudagraph` field are resolved at startup, see the upstream [CompilationConfig.use_breakable_cudagraph](https://docs.vllm.ai/en/v0.34.0/api/vllm/config/compilation/#vllm.config.compilation.CompilationConfig.use_breakable_cudagraph) documentation.
 
 2. Verify after restart: PIECEWISE graph capture reaches 100%, and the service becomes ready without the `RuntimeError` above.
+
+### Issue 10: Why does the KV pool miss part of a shared prefix with DCP?
+
+If a shared prefix ends inside a Decode Context Parallelism (DCP) block, the KV pool may reuse only the preceding full blocks. Layerwise transfers do not yet support fine-grained prefix cache hits within the final DCP block, so vLLM may recompute the matching tokens in that block.
+
+For DCP deployments, we recommend setting `"use_layerwise": false` in `kv_connector_extra_config` and enabling local prefix caching with `--enable-prefix-caching`. See [RFC #27253](https://github.com/vllm-project/vllm-ascend/issues/27253) for progress on fine-grained matching.

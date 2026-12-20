@@ -278,6 +278,8 @@ def test_pcp_builder_reuses_state_input_without_per_draft_buffers(monkeypatch):
         return NS(
             query_start_loc=common.query_start_loc_cpu,
             num_input_tokens=4,
+            num_decode_tokens=4,
+            num_decodes=common.num_reqs,
             num_prefills=0,
             pcp_partitioned=draft_index is None and common.pcp_partitioned,
         )
@@ -574,6 +576,7 @@ def _make_prefill_case(
     row_width = C8_ROW_BYTES if c8 else 12
     impl = sfa_hisparse.AscendHiSparseImpl.__new__(sfa_hisparse.AscendHiSparseImpl)
     impl.enable_sparse_sfa_c8 = c8
+    impl.ascend_hisparse_cache_handle = None
     impl.kv_lora_rank, impl.qk_rope_head_dim, impl.index_group_index = 8, 4, 0
 
     backing = torch.zeros(offset_rows + pages * stride_rows, row_width, dtype=dtype)
