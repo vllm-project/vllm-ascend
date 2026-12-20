@@ -16,12 +16,23 @@
 # This file is a part of the vllm-ascend project.
 #
 
+from functools import partial
 
 from vllm.v1.worker.gpu.spec_decode.autoregressive import speculator as ar_speculator
 from vllm.v1.worker.gpu.spec_decode.target_dependent_ar import speculator as target_speculator
 
-from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph import AutoRegressiveAclGraphManager
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 
-# #60989 moved decode graph construction to the shared AR base class.
-target_speculator.SpeculatorCudaGraphManager = AutoRegressiveAclGraphManager
-ar_speculator.SpeculatorCudaGraphManager = AutoRegressiveAclGraphManager
+if get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKER_PATCHES):
+    from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph import AutoRegressiveAclGraphManager
+else:
+    from vllm_ascend._310p.worker.v2.spec_decode.aclgraph import (
+        AutoRegressiveAclGraphManager310 as AutoRegressiveAclGraphManager,
+    )
+
+# The target-dependent speculator creates prefill graphs, the shared AR base creates decode graphs.
+# TODO(#25332): Remove is_draft_model_prefill once device-side tiling and
+# upstream fused decode capture/replay alignment are complete, and sharded
+# draft PCP has been verified.
+target_speculator.SpeculatorCudaGraphManager = partial(AutoRegressiveAclGraphManager, is_draft_model_prefill=True)
+ar_speculator.SpeculatorCudaGraphManager = partial(AutoRegressiveAclGraphManager, is_draft_model_prefill=False)

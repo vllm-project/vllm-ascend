@@ -86,6 +86,52 @@ class WeightUpdateModelCase:
         ]
 
 
+def _step5_weight_source(case: WeightUpdateModelCase, device: torch.device) -> WeightSource:
+    from tests.e2e.common.rlhf.weight_transfer.weight_source import Step5WeightSource
+
+    return Step5WeightSource(case, device)
+
+
+STEP5_CASE = WeightUpdateModelCase(
+    id="step5-vl-tp2",
+    model="stepfun-ai/Step-5-Preview-BF16",
+    hf_overrides={
+        "text_config": {
+            # Keep three sliding-attention layers and one full-attention DSA/MoE layer.
+            "num_hidden_layers": 4,
+            "layer_types": ["sliding_attention"] * 3 + ["full_attention"],
+            "rope_theta": [10_000.0] * 3 + [10_000_000.0],
+            "partial_rotary_factors": [1.0] * 3 + [1 / 3],
+            "swiglu_limits": [7.0] * 4,
+            "swiglu_limits_shared": [7.0] * 4,
+            "num_nextn_predict_layers": 0,
+            "moe_num_experts": 16,
+            "moe_layer_list": [3],
+            "moe_layers_enum": "3",
+            # TP2 leaves one local KV head per rank in the DSA layer.
+            "num_attention_heads": 32,
+            "num_sliding_attention_heads": 32,
+            "num_attention_groups": 2,
+            "num_attention_groups_full_attention": 2,
+            "num_attention_groups_sliding_attention": 2,
+            "attention_other_setting": {"num_attention_heads": 32, "num_attention_groups": 2},
+            # Keep one past region so the indexer must rank candidates on the image request.
+            "sparse_config": {"sparse_indexer_num_heads": 8, "num_provider_groups": 2, "topk": 1},
+        },
+        "vision_config": {"layers": 2},
+    },
+    weight_source_factory=_step5_weight_source,
+    image_prompt=True,
+    extra_server_args=(
+        "--no-enable-prefix-caching",
+        "--max-num-seqs",
+        "1",
+        "--mm-processor-cache-gb",
+        "0",
+    ),
+)
+
+
 QWEN35_CASE = WeightUpdateModelCase(
     id="qwen3.5-35b-a3b-moe-layout",
     model="Qwen/Qwen3.5-35B-A3B",
@@ -203,12 +249,6 @@ DEEPSEEK_V4_CASE = WeightUpdateModelCase(
 DEEPSEEK_CASES = (DEEPSEEK_V4_CASE,)
 
 
-# Turning Engram back on needs all of: `engram_layer_ids` pointing at a kept layer,
-# the vocabulary reductions (`engram_vocab_size`, `engram_num_embeddings`), and
-# `("--engram-config", '{"cpu_offload": false}')` in `extra_server_args` - plus the
-# loader change that installs a transferred table (see the scope note above).
-
-
 def _deepseek_v41_weight_source(case: WeightUpdateModelCase, device: torch.device) -> WeightSource:
     """Payload source for DeepSeek-V4.1, which has no Transformers meta model."""
     # Imported lazily: ``weight_source`` imports this module, and the header
@@ -218,15 +258,20 @@ def _deepseek_v41_weight_source(case: WeightUpdateModelCase, device: torch.devic
     return DeepseekV41WeightSource(case, device)
 
 
-# DeepSeek-V4.1 weight-transfer coverage.
+# DeepSeek-V4.1 weight-transfer coverage, including one Engram layer.
 #
-# TODO(#22162): Engram is off (`engram_layer_ids: []`) until the loader installs a
-# transferred table; serving a synthesised checkpoint instead would only make the
-# lane look green.
+# The Engram table is shrunk on purpose: `engram_vocab_size` drives the row count
+# (EngramLayout draws one prime per n-gram size and head pair near it), not
+# `engram_num_embeddings`, so the released 384M x 256 BF16 tables (~183 GiB) become
+# ~241 MiB per rank at TP=2 and fit the two cards with the rest of the payload.
+# The table is offloaded to host memory (`cpu_offload: true`), which is the
+# configuration the OOM and the stale-rows bug were reported for: the lookup reads
+# the registered host range, so the layerwise reload must keep the table out of the
+# meta device (upstream #68048, through `_skip_layerwise_reload`).
 #
 # `full_transfer_matrix=False` keeps the case on the unpacked NPU IPC path only.
 DEEPSEEK_V41_CASE = WeightUpdateModelCase(
-    id="deepseek-v4.1-flash-bf16-6l",
+    id="deepseek-v4.1-flash-engram-6l",
     # Served from the published repo like the V4 lanes (config/tokenizer via HF cache).
     model="deepseek-ai/DeepSeek-V4.1-Flash",
     # Flat keys: ``DeepseekV41Config`` flattens ``text_config`` before vLLM applies
@@ -246,8 +291,17 @@ DEEPSEEK_V41_CASE = WeightUpdateModelCase(
         "n_routed_experts": 8,
         "num_nextn_predict_layers": 0,
         "dspark_noise_token_id": None,
-        # No Engram table: see the scope note above.
-        "engram_layer_ids": [],
+        # One Engram table on layer 1 (a kept, ratio-0 layer), sized down from the
+        # released 384M rows so the payload fits two cards; see the note above.
+        "engram_layer_ids": [1],
+        "engram_vocab_size": 40960,
+        "engram_num_embeddings": [1048576],
+        "engram_rotation_config": {
+            "value_projection_rotated": True,
+            "value_basis": "quarot_global",
+            "key_and_gate_basis": "original",
+            "runtime_delta_rotation": False,
+        },
         "max_position_embeddings": 4096,
         "rope_scaling": {
             "rope_type": "yarn",
@@ -261,7 +315,13 @@ DEEPSEEK_V41_CASE = WeightUpdateModelCase(
         "dtype": "bfloat16",
         "quantization_config": None,
     },
-    extra_server_args=("--tokenizer-mode", "deepseek_v41"),
+    extra_server_args=(
+        "--tokenizer-mode",
+        "deepseek_v41",
+        # Host-offloaded table: the configuration the reported bug was about.
+        "--engram-config",
+        '{"cpu_offload": true}',
+    ),
     weight_source_factory=_deepseek_v41_weight_source,
 )
 

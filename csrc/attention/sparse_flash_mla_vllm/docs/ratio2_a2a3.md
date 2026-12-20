@@ -2,7 +2,7 @@
 
 ## 1. 范围与结果
 
-本次为前向 SparseFlashMlaVllm 的 CSA 增加压缩倍率 1 和 2，配套修改 SparseFlashMlaMetadata。A2/A3 HCA 保持仅支持 128 的原有逻辑。950 的倍率范围不变；不涉及梯度算子、压缩算子或上游索引器的实现。
+本次为前向 SparseFlashMlaVllm 的 CSA 增加压缩倍率 1 和 2，配套修改 SparseFlashMlaMetadataVllm。A2/A3 HCA 保持仅支持 128 的原有逻辑。950 的倍率范围不变；不涉及梯度算子、压缩算子或上游索引器的实现。
 
 | A2/A3 模式 | 修改前 | 修改后 |
 | --- | --- | --- |
@@ -31,8 +31,8 @@
 | 层次 | 文件 / 符号 | 本次处理 |
 | --- | --- | --- |
 | 主算子 Host | [sparse_flash_mla_vllm_tiling.cpp](../op_host/sparse_flash_mla_vllm_tiling.cpp)，`CheckSingleParaCmpRatio` | CSA 增加 1/2；保持 HCA=128，SWA 改用 0，更新报错 |
-| Metadata Host | [metadata_check.h](../../sparse_flash_mla_metadata/op_host/sparse_flash_mla_metadata_check.h)，`IsCmpRatioSupportSmla` | 与主算子允许集合一致，更新错误信息 |
-| Metadata AICPU | [metadata_aicpu.cpp](../../sparse_flash_mla_metadata/op_kernel_aicpu/sparse_flash_mla_metadata_aicpu.cpp) | 保留已有运行时乘除公式、residual 范围校验及 block/cost 逻辑 |
+| Metadata Host | [metadata_check.h](../../sparse_flash_mla_metadata_vllm/op_host/sparse_flash_mla_metadata_vllm_check.h)，`IsCmpRatioSupportSmla` | 与主算子允许集合一致，更新错误信息 |
+| Metadata AICPU | [metadata_aicpu.cpp](../../sparse_flash_mla_metadata_vllm/op_kernel_aicpu/sparse_flash_mla_metadata_vllm_aicpu.cpp) | 保留已有运行时乘除公式、residual 范围校验及 block/cost 逻辑 |
 | CSA Kernel | [csa_kernel.h](../op_kernel/arch22/sparse_flash_mla_vllm_csa_kernel.h) | 已通过 cmpRatio 计算长度和 cmpS2IdLimit，无需新增 ratio 模板 |
 | CSA gather | [csa_block_vector.h](../op_kernel/arch22/sparse_flash_mla_vllm_csa_block_vector.h) | 沿用 cmpS2IdLimit 检查索引，重点验证 causal 边界 |
 | HCA Kernel / mask | [swa_kernel.h](../op_kernel/arch22/sparse_flash_mla_vllm_swa_kernel.h) | 保持原有实现，不增加倍率 1/2 支持 |

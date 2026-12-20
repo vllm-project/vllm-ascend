@@ -3,6 +3,7 @@ meta:
     ascend_910c: supported
 variants:
   ascend_w8a8:
+    hub: modelscope
     label: W8A8 (ASCEND)
     model_id: vllm-ascend/MiniMax-M2.7-w8a8-QuaRot
     precision: int8
@@ -43,12 +44,11 @@ variants:
       OMP_NUM_THREADS: "1"
       TASK_QUEUE_ENABLE: "1"
       PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
-      VLLM_USE_MODELSCOPE: 'True'
-      MODELSCOPE_CACHE: /root/.cache/huggingface/modelscope
+      MODELSCOPE_CACHE: /root/.cache/modelscope
     hardware_overrides:
       ascend_910c:
         docker_image: quay.io/ascend/vllm-ascend:v0.30.0-a3-openeuler
-        docker_serve_command: env --chdir=/root/.cache/huggingface/modelscope/models vllm serve
+        docker_serve_command: env --chdir=/root/.cache/modelscope/models vllm serve
         install:
           pip: false
 features:
@@ -152,13 +152,13 @@ guide_sections:
 
     MiniMax-M2.7 is a sparse MoE language model for coding, reasoning and tool calling. These A3 examples use W8A8-QuaRot weights and an EAGLE3 draft model. The Guide covers short and long context on one node and Prefill/Decode separation across two nodes (1P1D), all tested on vLLM Ascend v0.30.0.
 
-    Select the [A3 W8A8 / Python configuration](?hardware=ascend_910c&variant=ascend_w8a8&strategy=single_node_dep&frontend=python&features=tool_calling%2Creasoning). Its Docker and Serve cards cover single-node **short context** (TP4 × DP4 + EP, 40,690 tokens). The Docker command mounts the host's standard Hugging Face cache. To stage the verified checkpoints in that mount, run this export, then run the **Prepare local checkpoints** block below in the same Linux host shell.
+    Select the [A3 W8A8 / Python configuration](?hardware=ascend_910c&variant=ascend_w8a8&strategy=single_node_dep&frontend=python&features=tool_calling%2Creasoning). Its Docker and Serve cards cover single-node **short context** (TP4 × DP4 + EP, 40,690 tokens). The Docker command mounts the host's ModelScope cache. To stage the verified checkpoints in that mount, run this export, then run the **Prepare local checkpoints** block below in the same Linux host shell.
 
     ```bash
-    export WEIGHTS_ROOT="$HOME/.cache/huggingface/modelscope/models"
+    export WEIGHTS_ROOT="$HOME/.cache/modelscope/models"
     ```
 
-    The preparation block downloads the two ModelScope checkpoints and checks the SHA-256 of 76 files. Docker starts from the models directory so EAGLE3 can find `optional/quarot.safetensors` using a relative path. For an existing container with that cache mount, run `cd /root/.cache/huggingface/modelscope/models` inside the container before running the Serve Copy. The Serve Copy exports the cache path after this directory change.
+    The preparation block downloads the two ModelScope checkpoints and checks the SHA-256 of 76 files. Docker starts from the models directory so EAGLE3 can find `optional/quarot.safetensors` using a relative path. For an existing container with that cache mount, run `cd /root/.cache/modelscope/models` inside the container before running the Serve Copy. The Serve Copy exports the cache path after this directory change.
 
     Start the generated worker on port 8100, then start the generated vLLM Router on port 8000. Use the generated request to verify routing. If it reaches its 32-token limit before returning final text, increase `max_tokens` to 512 for the same request.
 

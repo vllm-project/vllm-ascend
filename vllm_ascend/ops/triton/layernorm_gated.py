@@ -8,7 +8,6 @@
 
 import torch
 from vllm.triton_utils import tl, triton
-from vllm.utils.torch_utils import direct_register_custom_op
 
 _ACTIVATION_SWISH = 0
 _ACTIVATION_SIGMOID = 1
@@ -24,7 +23,7 @@ def _activation_id(activation: str) -> int:
 
 @triton.heuristics({"HAS_BIAS": lambda args: args["B"] is not None})
 @triton.heuristics({"HAS_Z": lambda args: args["Z"] is not None})
-@triton.jit(do_not_specialize=["stride_x_row", "stride_y_row", "stride_z_row", "M", "N", "eps"])
+@triton.jit(do_not_specialize=["stride_x_row", "stride_y_row", "stride_z_row", "stride_z_token", "M", "N", "eps"])
 def _layer_norm_fwd_1pass_kernel_npu(
     X,  # pointer to the input
     Y,  # pointer to the output
@@ -33,9 +32,10 @@ def _layer_norm_fwd_1pass_kernel_npu(
     Z,  # pointer to the other branch
     Mean,  # pointer to the mean
     Rstd,  # pointer to the 1/std
-    stride_x_row,  # how much to increase the pointer when moving by 1 row
-    stride_y_row,
-    stride_z_row,
+    stride_x_row: tl.int64,  # how much to increase the pointer when moving by 1 row
+    stride_y_row: tl.int64,
+    stride_z_row: tl.int64,
+    stride_z_token: tl.int64,
     M,  # number of rows in X
     N,  # number of columns in X
     eps,  # epsilon to avoid division by zero
@@ -46,9 +46,7 @@ def _layer_norm_fwd_1pass_kernel_npu(
     NORM_BEFORE_GATE: tl.constexpr,
     IS_RMS_NORM: tl.constexpr,
     ACTIVATION: tl.constexpr,
-    GDN_HEADS: tl.constexpr = 0,
-    X_TOKEN_STRIDE: tl.constexpr = -1,
-    Z_HEAD_OFFSET: tl.constexpr = 0,
+    Z_HEADS: tl.constexpr,
 ):
     # Map the program id to the row of X and Y it should compute.
     pid_m = tl.program_id(0)
@@ -74,22 +72,16 @@ def _layer_norm_fwd_1pass_kernel_npu(
         b = tl.load(B + cols, mask=col_mask).to(tl.float32)
 
     # Load X: shape [BLOCK_M, BLOCK_N]
-    if GDN_HEADS and X_TOKEN_STRIDE >= 0:
-        x_row = (rows // GDN_HEADS) * X_TOKEN_STRIDE + (rows % GDN_HEADS) * stride_x_row
-    else:
-        x_row = rows * stride_x_row
-    x_ptrs = X + x_row[:, None] + cols[None, :] + group * N
+    x_ptrs = X + rows[:, None] * stride_x_row + cols[None, :] + group * N
     x = tl.load(x_ptrs, mask=row_mask[:, None] & col_mask[None, :]).to(tl.float32)
 
     # Load Z if needed
     if HAS_Z:
-        if GDN_HEADS:
-            # One row per value head, while packed QKVZ advances by one
-            # token only after all local value heads have been read.
-            z_row = (rows // GDN_HEADS) * stride_z_row + ((rows % GDN_HEADS) + Z_HEAD_OFFSET) * N
+        if Z_HEADS:
+            z_offsets = (rows // Z_HEADS) * stride_z_token + (rows % Z_HEADS) * stride_z_row
         else:
-            z_row = rows * stride_z_row
-        z_ptrs = Z + z_row[:, None] + cols[None, :] + group * N
+            z_offsets = rows * stride_z_row
+        z_ptrs = Z + z_offsets[:, None] + cols[None, :] + group * N
         z = tl.load(z_ptrs, mask=row_mask[:, None] & col_mask[None, :]).to(tl.float32)
         if not NORM_BEFORE_GATE:
             if ACTIVATION == 0:
@@ -153,7 +145,7 @@ def layer_norm_fwd_npu(
     assert x.stride(-1) == 1
     if z is not None:
         assert z.stride(-1) == 1
-        assert z.shape == (M, N)
+        assert z.shape == (M, N) or (z.ndim == 3 and z.shape[0] * z.shape[1] == M and z.shape[2] == N)
     assert weight.shape == (N,)
     assert weight.stride(-1) == 1
     if bias is not None:
@@ -188,10 +180,12 @@ def layer_norm_fwd_npu(
         rstd,
         x.stride(0),
         out.stride(0),
-        z.stride(0) if z is not None else 0,
+        z.stride(-2) if z is not None else 0,
+        z.stride(0) if z is not None and z.ndim == 3 else 0,
         M,
         group_size,
         eps,
+        Z_HEADS=z.shape[1] if z is not None and z.ndim == 3 else 0,
         BLOCK_M=BLOCK_M,
         BLOCK_N=BLOCK_N,
         NORM_BEFORE_GATE=norm_before_gate,
@@ -200,86 +194,3 @@ def layer_norm_fwd_npu(
         # Remove multibuffer if not needed
     )
     return out, mean, rstd
-
-
-def _gdn_rms_norm_packed_z_impl(
-    x: torch.Tensor,
-    qkvz: torch.Tensor,
-    weight: torch.Tensor,
-    eps: float,
-    z_head_offset: int,
-    activation: str,
-) -> torch.Tensor:
-    num_tokens, num_heads, head_size = x.shape
-    assert x.dtype == qkvz.dtype == torch.bfloat16
-    assert z_head_offset >= 0
-    assert qkvz.shape == (num_tokens, (z_head_offset + num_heads) * head_size)
-    assert weight.shape == (head_size,)
-    assert x.stride(-1) == qkvz.stride(-1) == weight.stride(-1) == 1
-    out = x.new_empty((num_tokens, num_heads * head_size))
-    if num_tokens == 0:
-        return out
-    num_rows = num_tokens * num_heads
-    rstd = torch.empty((num_rows,), dtype=torch.float32, device=x.device)
-    block_m = 64
-    _layer_norm_fwd_1pass_kernel_npu[(triton.cdiv(num_rows, block_m), 1)](
-        x,
-        out,
-        weight,
-        None,
-        qkvz,
-        None,
-        rstd,
-        x.stride(1),
-        head_size,
-        qkvz.stride(0),
-        num_rows,
-        head_size,
-        eps,
-        BLOCK_M=block_m,
-        BLOCK_N=triton.next_power_of_2(head_size),
-        NORM_BEFORE_GATE=True,
-        IS_RMS_NORM=True,
-        ACTIVATION=_activation_id(activation),
-        GDN_HEADS=num_heads,
-        X_TOKEN_STRIDE=x.stride(0) if x.stride(0) != num_heads * x.stride(1) else -1,
-        Z_HEAD_OFFSET=z_head_offset,
-    )
-    return out
-
-
-def _gdn_rms_norm_packed_z_fake(
-    x: torch.Tensor,
-    qkvz: torch.Tensor,
-    weight: torch.Tensor,
-    eps: float,
-    z_head_offset: int,
-    activation: str,
-) -> torch.Tensor:
-    return x.new_empty((x.size(0), x.size(1) * x.size(2)))
-
-
-direct_register_custom_op(
-    op_name="ascend_gdn_rms_norm_packed_z",
-    op_func=_gdn_rms_norm_packed_z_impl,
-    fake_impl=_gdn_rms_norm_packed_z_fake,
-    mutates_args=[],
-    dispatch_key="PrivateUse1",
-)
-
-
-def gdn_rms_norm_packed_z(
-    x: torch.Tensor,
-    qkvz: torch.Tensor,
-    weight: torch.Tensor,
-    eps: float,
-    z_head_offset: int,
-    activation: str,
-) -> torch.Tensor:
-    """Normalize [token, head, feature] X and read Z from packed QKVZ.
-
-    X and QKVZ must have unit feature stride, but token strides may be
-    padded. The returned [token, head * feature] tensor is dense for GEMM.
-    Allocations and writes stay inside the functional op during graph capture.
-    """
-    return torch.ops.vllm.ascend_gdn_rms_norm_packed_z(x, qkvz, weight, eps, z_head_offset, activation)

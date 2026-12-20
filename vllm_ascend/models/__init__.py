@@ -1,17 +1,58 @@
+from importlib import import_module
+
 from vllm import ModelRegistry
+
+# Keep scheduler-side layout selection independent of the model's device code.
+_KV_TRANSFER_ADAPTERS = {
+    "MiniMaxM3SparseForCausalLM": ".minimax_m3.fp8_wire_cache",
+    "MiniMaxM3SparseForConditionalGeneration": ".minimax_m3.fp8_wire_cache",
+}
+
+
+def configure_kv_transfer(config) -> None:
+    """Select a model-specific producer through the standard connector factory."""
+    if getattr(getattr(config, "kv_transfer_config", None), "kv_role", None) != "kv_producer":
+        return
+    model = getattr(config, "model_config", None)
+    architectures = getattr(getattr(model, "hf_config", None), "architectures", None)
+    if isinstance(architectures, (list, tuple)):
+        for name in architectures:
+            if module := _KV_TRANSFER_ADAPTERS.get(name):
+                import_module(module, __name__).configure(config)
+                return
 
 
 def register_model():
+    # Both upstream HY4 architecture names need the Ascend cache/Engram adapter.
+    # String registrations keep model imports lazy in non-worker processes.
+    ModelRegistry.register_model(
+        "HYV4FlashForCausalLM",
+        "vllm_ascend.models.hy_v4_flash.model:AscendHYV4FlashForCausalLM",
+    )
+    ModelRegistry.register_model(
+        "HYV4FlashVLForConditionalGeneration",
+        "vllm_ascend.models.hy_v4_flash.model:AscendHYV4FlashVLForConditionalGeneration",
+    )
     ModelRegistry.register_model(
         "Lfm2VlForConditionalGeneration",
         "vllm_ascend.models.lfm2_vl:AscendLfm2VLForConditionalGeneration",
     )
+    # Ascend's DFly draft requires the target-specific Ascend speculator config.
+    from vllm.v1.worker.gpu.spec_decode import speculator_config
+
+    target_configs = getattr(speculator_config, "_CONFIG_BY_TARGET_MODEL_TYPE", {}).get("dfly", {})
+    if "hy_v4_flash" in target_configs:
+        target_configs["hy_v4_flash"] = "vllm_ascend.models.hy_v4_flash.dfly_config.AscendFlashDFlyConfig"
     ModelRegistry.register_model(
         "Qwen4ExpForCausalLM",
         "vllm_ascend.models.qwen4_exp:AscendQwen4ExpForCausalLM",
     )
     ModelRegistry.register_model(
         "Qwen4ExpForConditionalGeneration",
+        "vllm_ascend.models.qwen4_exp:AscendQwen4ExpForConditionalGeneration",
+    )
+    ModelRegistry.register_model(
+        "Qwen4MoeForConditionalGeneration",
         "vllm_ascend.models.qwen4_exp:AscendQwen4ExpForConditionalGeneration",
     )
     ModelRegistry.register_model(
@@ -92,6 +133,10 @@ def register_model():
         "DFlash2DraftModel",
         "vllm_ascend.models.qwen3_dflash2:DFlash2Qwen3ForCausalLM",
     )
+    ModelRegistry.register_model(
+        "DSpineDraftModel",
+        "vllm_ascend.models.qwen3_dspine:AscendDSpineQwen3ForCausalLM",
+    )
     ModelRegistry.register_model("DeepSeekMTPModel", "vllm_ascend.models.deepseek_mtp:AscendDeepSeekMTP")
     ModelRegistry.register_model("DeepseekV32MTPModel", "vllm_ascend.models.deepseek_mtp:AscendDeepSeekMTP")
     ModelRegistry.register_model("GlmMoeDsaForCausalLM", "vllm_ascend.models.deepseek_mtp:AscendGlmMoeDsaForCausalLM")
@@ -147,3 +192,18 @@ def register_model():
         "Step5MTP",
         "vllm_ascend.models.step5.mtp:AscendStep5MTP",
     )
+
+    # The minimal HY4 target owns checkpoint/Engram loading. When both split
+    # components are installed, select the native backend by default. Keeping
+    # this registration last makes the selection independent of merge order.
+    from importlib.util import find_spec
+
+    if find_spec("vllm_ascend.models.hy_v4_flash.engram") is not None:
+        ModelRegistry.register_model(
+            "HYV4FlashForCausalLM",
+            "vllm_ascend.models.hy_v4_flash.native_model:AscendHYV4FlashForCausalLM",
+        )
+        ModelRegistry.register_model(
+            "HYV4FlashVLForConditionalGeneration",
+            "vllm_ascend.models.hy_v4_flash.vl_model:HYV4FlashVLForConditionalGeneration",
+        )

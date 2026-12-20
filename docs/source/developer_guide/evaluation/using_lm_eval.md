@@ -131,7 +131,7 @@ lm_eval \
 
 After 30 min, the output is as shown below:
 
-```shell
+```output
 The results in Markdown format are as follows:
 
 |Tasks|Version|     Filter     |n-shot|  Metric   |   |Value |   |Stderr|
@@ -143,9 +143,9 @@ The results in Markdown format are as follows:
 
 ## Offline Server
 
-### 1. Run docker container
+### 1. Run Docker container
 
-You can run docker container on a single NPU:
+You can run Docker container on a single NPU:
 
 ```bash
 # Update ASCEND_VISIBLE_DEVICES according to the NPU you want (/dev/davinci[0-7])
@@ -194,7 +194,7 @@ lm_eval \
 
 After 1 to 2 min, the output is shown below:
 
-```shell
+```output
 The markdown format results are as below:
 
 |Tasks|Version|     Filter     |n-shot|  Metric   |   |Value |   |Stderr|
@@ -306,7 +306,7 @@ dataset_kwargs:
   trust_remote_code: true{% endraw %}
 ```
 
-You can see more usage on [Lm-eval Docs][5].
+You can see more usage on [lm-eval Docs][5].
 
 [1]: https://github.com/EleutherAI/lm-evaluation-harness
 [2]: https://github.com/EleutherAI/lm-evaluation-harness/blob/main/docs/new_task_guide.md#using-local-datasets
