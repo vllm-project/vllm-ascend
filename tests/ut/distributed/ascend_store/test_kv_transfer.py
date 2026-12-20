@@ -512,7 +512,9 @@ class TestGVALayerReceivingTaskOwnership(unittest.TestCase):
             block_ids_arr=np.asarray([1, 2]), block_gvas_arr=None, req_ids=["r1"], is_last_chunks=[False]
         )
 
-        thread._handle_range_request(meta, shared)
+        with self.assertLogs("vllm", level="ERROR") as logs:
+            thread._handle_range_request(meta, shared)
+        self.assertIn("('k1', -1)", logs.output[0])
 
         thread.m_store.batch_copy_get.assert_called_once_with(
             ["k0", "k1"], [[100], [200]], [[25], [5]], [[1000], [2000]]
@@ -1811,7 +1813,7 @@ class TestKVCacheStoreRecvingThread(unittest.TestCase):
         req = ReqMeta(
             req_id="r1",
             token_len_chunk=32,
-            block_ids=[0, 1],
+            block_ids=[1, 2],
             block_hashes=[b"h0", b"h1"],  # type: ignore[arg-type]
             load_spec=load_spec,
         )
@@ -1820,6 +1822,28 @@ class TestKVCacheStoreRecvingThread(unittest.TestCase):
         self.assertEqual(len(store.get_calls), 1)
         finished = t.get_and_clear_finished_requests()
         self.assertIn("r1", finished)
+
+        with patch.object(store, "get", return_value=[0]), self.assertLogs("vllm", level="ERROR") as logs:
+            t.request_queue.put(req)
+            t._handle_request(req)
+        self.assertIn("KV GET count mismatch req=r1 expected=2 actual=1", " ".join(logs.output))
+        self.assertEqual(t.get_and_clear_finished_requests(), {"r1"})
+        self.assertEqual(t._invalid_block_ids, set())
+
+    def test_malformed_bulk_get_fails_only_current_receive(self):
+        store = MagicMock(spec=MemcacheBackend)
+        store.get.side_effect = [[], [0]]
+        thread = KVCacheStoreRecvingThread(
+            store, make_projected_database(), [16, 16], tp_rank=0, host_memory_group_ids=frozenset({0})
+        )
+        for req_id in ("bad", "good"):
+            request = make_projected_request(1, for_load=True)
+            request.req_id = req_id
+            thread.request_queue.put(request)
+            thread._handle_request(request)
+
+        self.assertEqual(thread.get_and_clear_receive_results({"bad", "good"}, set()), ({"bad", "good"}, {"bad"}))
+        self.assertEqual(thread.request_queue.unfinished_tasks, 0)
 
     def test_async_get_uses_only_locally_projected_groups(self):
         store = FakeStore()

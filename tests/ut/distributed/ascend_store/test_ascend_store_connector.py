@@ -208,7 +208,7 @@ class TestLookupKeyServer(unittest.TestCase):
                 socket.recv_multipart.side_effect = None
                 socket.recv_multipart.return_value = response
                 self.assertEqual(client.lookup(48, [b"hash"], [0, 1]), result)
-                socket.recv_multipart.return_value = [b"\x00"]
+                socket.recv_multipart.return_value = encoder.encode((32,))  # Missing tail-key boundaries.
                 with self.assertRaises(ValidationError):
                     client.lookup(48, [b"hash"])
                 client.close()
