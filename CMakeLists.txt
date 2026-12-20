@@ -252,6 +252,7 @@ if(SOC_VERSION MATCHES "^(ascend950|ascend910_93)")
 endif()
 
 if(SOC_VERSION MATCHES "^ascend950")
+  target_sources(vllm_ascend_C PRIVATE csrc/attention/hisparse_fused_quant_lightning_indexer_hit/hisparse_qlih_fe_torch_adpt.cpp)
   target_compile_definitions(vllm_ascend_C PRIVATE VLLM_HISPARSE_LIM_ARCH35 VLLM_HISPARSE_COPY_SFA_PIPELINE)
   include(csrc/attention/hisparse_fused_scatter_copy_quant_sparse_flash_attention/pipeline/build.cmake)
 endif()

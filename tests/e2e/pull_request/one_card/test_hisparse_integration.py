@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """HiSparse native resolver, Host DMA and Target/draft integration tests."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 import torch_npu  # noqa: F401
@@ -13,7 +15,9 @@ from vllm_ascend.hisparse.cache_ops import (
     pack_attention_rows,
     scatter_packed_kv,
 )
+from vllm_ascend.hisparse.fused_ops import AscendHiSparseFusedOps, FusedPlan
 from vllm_ascend.hisparse.host_pool import MappedHostTensor, allocate_mapped_host
+from vllm_ascend.hisparse.qlih_fe import bind_qlih_fe
 from vllm_ascend.utils import vllm_version_is
 
 
@@ -25,6 +29,117 @@ def _require_mapped_host_device():
     # Focused -k selections must load their native dependency independently;
     # they cannot rely on the private-Host-pool test running first.
     AscendHiSparseBackend().check_available()
+
+
+def test_qlih_fe_graph_refills_the_slots_consumed_by_copy_sfa():
+    """Replay MTP3 selection with different queries and check actual Host-to-hot copies."""
+    device = torch.device("npu", torch.npu.current_device())
+    pages, hot_pages, q, block = 128, 80, 4, 128
+    length = pages * block
+    rng = torch.Generator().manual_seed(25943)
+
+    def fp8(*shape):
+        data = torch.randn(*shape, generator=rng).to(torch.float8_e4m3fn)
+        return data.view(torch.uint8).to(device).view(torch.float8_e4m3fn)
+
+    def ints(*values):
+        return torch.tensor(values, dtype=torch.int32, device=device)
+
+    table = torch.arange(1, pages + 1, device=device, dtype=torch.int32)[None, :]
+    hot = torch.zeros_like(table)
+    hot[:, :hot_pages].copy_(table[:, :hot_pages])
+    plan = FusedPlan(
+        num_decode_tokens=q,
+        num_prefill_tokens=0,
+        num_decodes=1,
+        block_size=block,
+        shared_rows=slice(0, q),
+        num_valid_rows=ints(1),
+        pool_entries=ints(1),
+        is_first_fill=ints(1),
+        copy_is_first_fill=ints(1),
+        query_ends=ints(q),
+        seq_lens=ints(length),
+        source_table=table,
+        resident_table=torch.zeros_like(table),
+        hot_table=hot,
+    )
+    ops = AscendHiSparseFusedOps(device=device, max_num_reqs=2, max_rows=q)
+    ops.configure_payload(num_heads=64, kv_lora_rank=512, qk_rope_head_dim=64, dtype=torch.bfloat16)
+    hbm = torch.zeros((hot_pages + 1, block, 656), dtype=torch.int8, device=device)
+    host = allocate_mapped_host(((pages + 1) * block, 656), torch.int8)
+    mapping = host._hisparse_registration
+    graph = None
+    try:
+        host.zero_()
+        host[:, :512].copy_(torch.randn(len(host), 512, generator=rng).to(torch.float8_e4m3fn).view(torch.int8))
+        host[:, 640:].view(torch.float32).fill_(1)
+        runtime = SimpleNamespace(
+            is_group_leader=True,
+            request_state_indices=ints(1, -1),
+            host_cache=host,
+            hot_block_table=hot[:, :hot_pages],
+            hot=SimpleNamespace(attention_cache=hbm, block_size=block),
+            cache_ops=SimpleNamespace(host_mapping=mapping, fused=ops),
+        )
+        cache = SimpleNamespace(runtime=runtime)
+        worker = bind_qlih_fe({"attn": SimpleNamespace(impl=SimpleNamespace(hisparse_cache=cache))})
+        worker.admit(torch.tensor([1], device=device, dtype=torch.long))
+        keys = fp8(pages + 1, block, 1, 128)
+        scales = torch.ones(pages + 1, block, 1, dtype=torch.float32, device=device)
+        indexer = SimpleNamespace(enable_sparse_li_c8=True, n_head=32, k_cache=SimpleNamespace(kv_cache=[keys, scales]))
+        metadata = SimpleNamespace(block_table=table)
+        query = fp8(q, 32, 128)
+        weights = torch.ones(q, 32, device=device, dtype=torch.bfloat16)
+        scale = torch.ones(q, 32, device=device, dtype=torch.float32)
+        nope = torch.zeros((q, 64, 512), dtype=torch.bfloat16, device=device)
+        rope = torch.zeros((q, 64, 64), dtype=torch.bfloat16, device=device)
+
+        def forward():
+            ops.lim_select(plan, cache, query, weights, indexer, metadata, scale)
+            ops.copy_sfa(plan, cache, nope, rope, 0.04)
+            worker.join()
+
+        def check_mapping():
+            src = ops.topk_src[:, 0].cpu().long()
+            dst = ops.topk_dst[:, 0].cpu().long()
+            assert ((src >= 0) & (src < length)).all()
+            assert ((dst >= 0) & (dst < hot_pages * block)).all()
+            assert torch.equal(ops.cache_slots[1].cpu()[src], dst)
+            assert torch.equal(ops.qlih_fe.reverse[1].cpu()[dst], src)
+            assert torch.equal(hbm[1:].cpu().reshape(-1, 656)[dst], host[block:][src])
+
+        forward()
+        torch.npu.synchronize()
+        assert ops.miss_counts[0].item() == hot_pages * block
+        check_mapping()
+        plan.is_first_fill.zero_()
+        plan.copy_is_first_fill.zero_()
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            forward()
+        for _ in range(2):
+            query.view(torch.uint8).copy_(fp8(q, 32, 128).view(torch.uint8))
+            graph.replay()
+            torch.npu.synchronize()
+            assert 0 < ops.miss_counts[0].item() <= q * 2048
+            check_mapping()
+
+        # An idle DP rank replays with a short dummy query and no resident
+        # blocks. The unbound row must bypass FE and preserve the live maps.
+        prior = ops.qlih_fe.state.clone()
+        plan.pool_entries.fill_(worker.max_reqs)
+        plan.seq_lens.fill_(q)
+        plan.hot_table.zero_()
+        graph.replay()
+        torch.npu.synchronize()
+        assert worker.snapshot[0, 0].item() == 0
+        assert ops.miss_counts[0].item() == 0
+        assert torch.equal(ops.qlih_fe.state, prior)
+    finally:
+        torch.npu.synchronize()
+        del graph
+        mapping.close()
 
 
 def test_native_resolver_validates_ub_before_allocating_workspace():

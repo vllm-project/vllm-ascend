@@ -303,6 +303,10 @@ class AscendHiSparseBackend(HiSparseBackend):
                 # HBM allocation starts empty: its kernel history starts over.
                 prepared_fused.on_rebind()
             ops.fused = prepared_fused or create_fused_ops(runtime=runtime, leader_ops=leader_ops)
+            if leader_ops is None:
+                from vllm_ascend.ascend_config import get_ascend_config
+
+                ops.fused.require_qlih_fe = get_ascend_config().hisparse_indexer_backend == "qlih_fe"
         return ops
 
     def validate_kv_cache_config(self, kv_cache_config: KVCacheConfig) -> None:

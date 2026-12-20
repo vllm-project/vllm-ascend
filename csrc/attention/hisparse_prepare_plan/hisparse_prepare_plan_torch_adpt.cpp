@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-#include "../../aclnn_torch_adapter/op_api_common.h"
+#include "../../aclnn_torch_adapter/hisparse_op_api.h"
 #include <torch_npu/csrc/core/npu/NPUGuard.h>
 
 namespace {
@@ -50,7 +50,8 @@ void prepare_plan(const at::Tensor& starts, const at::Tensor& requests, const at
   }
   if constexpr (!meta) {
     c10_npu::NPUGuard guard(device);
-    EXEC_NPU_CMD(aclnnHisparsePreparePlan, starts, requests, lengths, states, src, res,
+    static const vllm_ascend::hisparse::OrderedOp launch("aclnnHisparsePreparePlan");
+    launch(keepalive, starts, requests, lengths, states, src, res,
                          hot_ids, last_hot, last_pages, last_seq, tables, valid, entries, ends, seq, first,
                          bulk, page_stride, sw, ss, rw, rs, hw, hs);
   }

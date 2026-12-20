@@ -10,7 +10,7 @@
 #include <torch/library.h>
 #include "torch_npu/csrc/core/npu/NPUGuard.h"
 #include "torch_npu/csrc/core/npu/NPUGraphsUtils.h"
-#include "../../aclnn_torch_adapter/op_api_common.h"
+#include "../../aclnn_torch_adapter/hisparse_op_api.h"
 #include "api.h"
 #include "contract.h"
 #include "architecture.h"
@@ -100,16 +100,6 @@ inline void Reference(ARGS) {
 }
 
 #ifdef VLLM_HISPARSE_COPY_SFA_PIPELINE
-inline void UseStreamResource(aclrtStream stream)
-{
-    using Function = aclError (*)(aclrtStream);
-    static auto handle = dlopen("libascendcl.so", RTLD_NOW | RTLD_LOCAL);
-    static auto use_stream = handle
-        ? reinterpret_cast<Function>(dlsym(handle, "aclrtUseStreamResInCurrentThread")) : nullptr;
-    TORCH_CHECK(use_stream != nullptr, "aclrtUseStreamResInCurrentThread is unavailable");
-    TORCH_CHECK(use_stream(stream) == ACL_SUCCESS, "aclrtUseStreamResInCurrentThread failed");
-}
-
 inline at::Tensor AllocatePipelineWorkspace(uint64_t bytes)
 {
     auto options = at::TensorOptions(torch_npu::utils::get_npu_device_type()).dtype(at::kByte);
@@ -147,7 +137,7 @@ inline void LaunchA5(ARGS, const at::Tensor* rope) {
     TORCH_CHECK(copy_sfa_hisparse::Architecture(soc) == kArchitecture,
         "A5 HiSparse pipeline requires an Ascend950 build/device; got ", soc ? soc : "unknown");
     auto stream = c10_npu::getCurrentNPUStream().stream(false);
-    if (c10_npu::check_enqueue_need_use(stream)) hisparse_copy_sfa::UseStreamResource(stream);
+    if (c10_npu::check_enqueue_need_use(stream)) hisparse::UseStreamResource(stream);
     auto workspace = PipelineWorkspace(CopySfaHisparseWorkspaceBytes(ends.numel(), q.size(0)), stream);
     std::array<at::Tensor, 18> keepalive{q, hbm, dram, source, resident, hot, ends, lens, fill,
                                       src, dst, qm, cs, cd, cc, out, workspace, rope ? *rope : at::Tensor()};
@@ -155,7 +145,7 @@ inline void LaunchA5(ARGS, const at::Tensor* rope) {
     for (int i = 0; i < 17; ++i) tensors[i] = Describe(keepalive[i]);
     auto ropeDesc = rope ? Describe(*rope) : CopySfaPipelineTensor{};
     auto call = [tensors, ropeDesc, keepalive, stream, nullValue, scale]() -> int {
-        if (c10_npu::check_dequeue_need_use(stream)) hisparse_copy_sfa::UseStreamResource(stream);
+        if (c10_npu::check_dequeue_need_use(stream)) hisparse::UseStreamResource(stream);
         int status;
         if (keepalive.back().defined()) {
             status = HisparseCopySfaSplitQueryLaunch(stream, tensors.data(), &ropeDesc, int32_t(nullValue), float(scale));

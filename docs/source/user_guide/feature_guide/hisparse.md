@@ -100,6 +100,47 @@ On both endpoints, set `transfer_backend` to `"memfabric"` in the Mooncake conne
 on both endpoints to push each layer from Prefill as it becomes ready, and use the
 [D-first proxy](layerwise_and_sparse_kv_cache_offloading.md#4-start-the-pd-proxy).
 
+#### Fused C8 decode with LIM and Copy-SFA
+
+Use Model Runner V2, block size 128, TopK 2048 and a C8 cache. Set
+`VLLM_ASCEND_HISPARSE_FUSED=1` before starting the engine. The wheel
+includes the operators. Rebuild the extension and the custom operators
+together after updating a source installation.
+
+The default fused path uses one Torch plan and one QLIM selection per
+index group. All layers in the group use the same TopK and refill plan.
+During mixed steps, only the decode prefix uses Copy-SFA. Unsupported
+decode layouts raise an error. Unset the switch to use the standard
+HiSparse residency resolver.
+
+For GLM-5.2 on Ascend 950 with FP8 KV and indexer caches, add these flags
+to the colocated example with `HiSparseConnector`, PCP=1 and PP=1.
+
+```bash
+--spec-method mtp --spec-tokens 3 \
+--additional-config '{"hisparse_plan_backend":"aicpu","hisparse_indexer_backend":"qlih_fe"}'
+```
+
+- `hisparse_plan_backend` defaults to `torch`. On A3 and Ascend 950,
+  `aicpu` prepares block tables and fill flags for the next index group
+  during pure decode. The first plan overlaps the query projections.
+  Mixed batches, piecewise graphs and microbatches use the Torch planner.
+- `hisparse_indexer_backend` defaults to `qlim`. On Ascend 950, `qlih_fe`
+  selects TopK rows and detects misses on AI Core. An AICPU stream updates
+  the slot mappings and chooses eviction candidates while Copy-SFA runs.
+  This option accepts one to four query rows per request. It also works
+  without speculative decoding.
+- With MTP3, keep `index_share_for_mtp_iteration` enabled for the single
+  draft attention layer. The first draft pass selects rows. The next two
+  reuse the source IDs and destination slots of the accepted row.
+
+Check a complete pure decode step on GLM-5.2 with MTP3. With both options
+enabled, expect 22 calls each to `HisparsePreparePlan`,
+`HisparseFusedQuantLightningIndexerHit` and `HisparseFindEvict`, plus
+81 Copy-SFA calls. A fused step should have no `HisparseResolveResidency`
+calls. Check for positive refill counts to confirm that Host offload
+occurred. Resident-only requests can use the same operators.
+
 #### Prefill DCP with HiSparse on Decode
 
 Use P/D Pull mode (`use_layerwise` unset or `false`, with `"transfer_backend": "memfabric"` on

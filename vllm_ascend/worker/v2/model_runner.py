@@ -687,6 +687,13 @@ class NPUModelRunner(GPUModelRunner):
             if self._lim_enabled and getattr(self.speculator, "share_mtp_topk_indices", False):
                 self._bind_lim_mtp_rows(draft_layer_names)
             self._eviction_stream = None
+            self._eviction_stream = None
+            if self.ascend_config.hisparse_indexer_backend == "qlih_fe":
+                from vllm_ascend.hisparse.qlih_fe import bind_qlih_fe
+
+                if not self._lim_enabled:
+                    raise ValueError("hisparse_indexer_backend=qlih_fe requires VLLM_ASCEND_HISPARSE_FUSED=1")
+                self._eviction_stream = bind_qlih_fe(self.compilation_config.static_forward_context)
             if self.ascend_config.hisparse_plan_backend == "aicpu":
                 from vllm_ascend.hisparse.plan_pipeline import AicpuPlanPipeline
 
@@ -837,6 +844,9 @@ class NPUModelRunner(GPUModelRunner):
         if dump_forward and not dummy_run:
             self._start_dump_data(scheduled_tokens=scheduler_output.num_scheduled_tokens)
 
+        if dummy_run and (eviction := getattr(self, "_eviction_stream", None)) is not None:
+            # Idle DP ranks replay captured graphs without connector staging.
+            eviction.prepare_dummy()
         self.model_state.kvpp_is_dummy_run = dummy_run or is_profile
         # Reduced LMHead padding needs synchronized token buckets for V2,
         # DCP=1. Share the MC2 dispatcher's policy so active masks agree;
@@ -1016,6 +1026,8 @@ class NPUModelRunner(GPUModelRunner):
         for _, fused in self._lim_leaders(include_draft=True):
             if indices is None:
                 indices = async_copy_to_gpu(np.asarray(rows, dtype=np.int64), device=self.device)
+                if (eviction := getattr(self, "_eviction_stream", None)) is not None:
+                    eviction.admit(indices)
             fused.invalidate_request_rows(indices)
 
     def update_requests(self, scheduler_output: SchedulerOutput) -> None:

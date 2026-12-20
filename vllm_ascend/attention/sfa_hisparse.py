@@ -645,8 +645,12 @@ class AscendHiSparseImpl(AscendSFAImpl):
                 )
             return super().forward(layer_name, hidden_states, kv_cache, attn_metadata, output)
         finally:
+            plan = self._fused_plan
             self._fused_plan = None
             self._fused_ops_current = None
+            # Mixed batches and standalone Torch plans may cross graph boundaries.
+            if plan is not None and plan.pipeline is None and plan.eviction is not None:
+                plan.eviction.join()
 
     def exec_kv(self, kv_no_split, cos, sin, kv_cache, slots, attn_metadata, *, defer_wait=False):
         if not needs_pcp_kv_gather(attn_metadata, self.is_pcp_decode_sharded):

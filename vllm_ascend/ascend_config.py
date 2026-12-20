@@ -912,6 +912,7 @@ class AscendConfig:
     sparse_kv_offload_config: Any = dataclasses.field(kw_only=True)
     kvpp_config: KVPPConfig = dataclasses.field(default_factory=KVPPConfig, kw_only=True)
     hisparse_plan_backend: Literal["torch", "aicpu"] = "torch"
+    hisparse_indexer_backend: Literal["qlim", "qlih_fe"] = "qlim"
     expert_offload_config: ExpertOffloadConfig = dataclasses.field(default_factory=ExpertOffloadConfig)
 
     # ---- derived fields: sentinel default, after-validator overwrites ----
@@ -969,14 +970,21 @@ class AscendConfig:
         from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
 
         vc = vllm_config
-        if self.hisparse_plan_backend == "aicpu" and (
+        split_indexer = self.hisparse_indexer_backend == "qlih_fe"
+        if split_indexer:
+            if not is_950():
+                raise ValueError("hisparse_indexer_backend=qlih_fe requires Ascend 950")
+            if vc.speculative_config is not None and (vc.speculative_config.num_speculative_tokens or 0) > 3:
+                raise ValueError("HiSparse QLIH supports at most three speculative tokens")
+        if (self.hisparse_plan_backend == "aicpu" or split_indexer) and (
             vc.attention_config.hisparse_config is None
             or vc.kv_transfer_config is None
             or vc.kv_transfer_config.kv_connector != "HiSparseConnector"
             or vc.parallel_config.prefill_context_parallel_size != 1
             or vc.parallel_config.pipeline_parallel_size != 1
         ):
-            raise ValueError("hisparse_plan_backend=aicpu requires HiSparseConnector with HiSparse, PCP=1 and PP=1")
+            option = "hisparse_indexer_backend=qlih_fe" if split_indexer else "hisparse_plan_backend=aicpu"
+            raise ValueError(f"{option} requires HiSparseConnector with HiSparse, PCP=1 and PP=1")
         validate_expert_offload_config(self.expert_offload_config, vc, self)
         shared_config = self.shared_engram
         offload_config = shared_config if isinstance(shared_config, EngramOffloadConfig) else None

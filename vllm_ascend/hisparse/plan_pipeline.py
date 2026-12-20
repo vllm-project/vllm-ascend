@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from vllm.v1.hisparse.runtime import HiSparseCacheHandle
 
     from vllm_ascend.attention.sfa_hisparse import AscendHiSparseMetadata
+    from vllm_ascend.hisparse.qlih_fe import EvictionStream
 
 
 class AicpuPlanStream:
@@ -77,6 +78,7 @@ class AicpuPlanStream:
         self._current_events = self._eager_events
         self._ctx: ForwardContext | None = None
         self._plan: FusedPlan | None = None
+        self.eviction: EvictionStream | None = None
         self._group = self._layer = 0
         self._waiting = False
         for impl in target.values():
@@ -166,6 +168,10 @@ class AicpuPlanStream:
             ):
                 raise RuntimeError(f"Incompatible HiSparse AICPU plan at {name}")
             yield plan
+            # After the last projection, close the final FE fork inside the
+            # graph. Earlier groups join at the next selector's score reuse.
+            if self._ctx is None:
+                self._join_eviction()
             if self._ctx is not None and (group, layer) == (self._group, self._layer):
                 raise RuntimeError(f"HiSparse AICPU plan was not consumed at {name}")
         except BaseException:
@@ -202,8 +208,14 @@ class AicpuPlanStream:
         for names in self.groups:
             self.target[names[0]].hisparse_cache.runtime.cache_ops.fused._last_offload_pages.fill_(-1)
 
+    def _join_eviction(self) -> None:
+        if self.eviction is not None:
+            self.eviction.join()
+            self.eviction = None
+
     def finish(self, *, failed: bool) -> None:
         """Drain an interrupted forward before any later step can reuse its inputs."""
+        self._join_eviction()
         if self._ctx is None:
             return
         if self._waiting:

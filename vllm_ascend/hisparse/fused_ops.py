@@ -72,6 +72,7 @@ if TYPE_CHECKING:
 
     from vllm_ascend.attention.sfa_v1 import AscendSFAMetadata
     from vllm_ascend.hisparse.plan_pipeline import AicpuPlanStream
+    from vllm_ascend.hisparse.qlih_fe import EvictionStream, QlihFeGroup
 
 # Mirror the kernel constants of sfa_kv_offload (kept local to avoid importing
 # the KV-offload manager from the HiSparse package).
@@ -179,6 +180,7 @@ class FusedPlan:
     copy_is_first_fill: torch.Tensor | None = None
     reuse_topk: bool = False
     pipeline: AicpuPlanStream | None = None
+    eviction: EvictionStream | None = None
 
 
 class _MTPReuse:
@@ -324,6 +326,8 @@ class AscendHiSparseFusedOps:
         self._plan_context: Any = None
         self._group_plan: FusedPlan | None = None
         self.mtp: _MTPReuse | None = None
+        self.require_qlih_fe = False
+        self.qlih_fe: QlihFeGroup | None = None
 
     # --------------------------------------------------------------- tables
     def configure_payload(
@@ -419,12 +423,14 @@ class AscendHiSparseFusedOps:
                     index_blocks,
                     scope="local",
                 )
-            self.cache_slots = torch.full(
-                (self.max_num_reqs + 1, width),
-                CACHE_SLOT_NULL,
-                dtype=torch.int32,
-                device=self.device,
-            )
+            shape = (self.max_num_reqs + 1, width)
+            if self.qlih_fe is not None and torch.npu.is_current_stream_capturing():
+                # A captured fill would erase committed maps on every replay.
+                # QLIH ignores the old mapping on first fill and FE initializes
+                # the entire row before the next selection can read it.
+                self.cache_slots = torch.empty(shape, dtype=torch.int32, device=self.device)
+            else:
+                self.cache_slots = torch.full(shape, CACHE_SLOT_NULL, dtype=torch.int32, device=self.device)
         elif self.cache_slots.shape[1] != width:
             raise RuntimeError("HiSparse fused ops index block table width changed after the first LIM call")
         self._pool_bound = True
@@ -623,7 +629,7 @@ class AscendHiSparseFusedOps:
             or num_decodes > self.max_num_reqs
             or num_prefill < 0
             or num_decode > self.max_rows
-            or longest > LIM_MAX_QUERY_ROWS
+            or longest > (4 if self.qlih_fe is not None else LIM_MAX_QUERY_ROWS)
             or num_reqs != num_decodes + num_prefills
             or attn_metadata.block_size != LIM_CACHE_BLOCK_SIZE
             or attn_metadata.req_id_per_token is None
@@ -1046,7 +1052,17 @@ class AscendHiSparseFusedOps:
         logger.info_once("[hisparse] fused decode forward executed (LIM live)")
         if plan.pipeline is not None:
             plan.pipeline.wait_for_lim(plan)
-        native.hisparse_fused_quant_lightning_indexer_manage(**lim_args)
+        if self.qlih_fe is not None:
+            if index_cache.dtype != torch.float8_e4m3fn:
+                raise ValueError("HiSparse QLIH requires FP8 indexer keys and queries")
+            plan.eviction = self.qlih_fe.worker
+            if plan.pipeline is not None:
+                plan.pipeline.eviction = plan.eviction
+            self.qlih_fe.select(native, lim_args)
+        elif self.require_qlih_fe:
+            raise RuntimeError("HiSparse QLIH requires a bound eviction stream after cache initialization")
+        else:
+            native.hisparse_fused_quant_lightning_indexer_manage(**lim_args)
         return self.topk_src[rows]
 
     # -------------------------------------------------------------- Copy-SFA

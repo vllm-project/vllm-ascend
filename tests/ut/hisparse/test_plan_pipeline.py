@@ -26,6 +26,7 @@ from tests.ut.hisparse.test_fused_ops_plan import (
     _use_c8_caches,
 )
 from vllm_ascend.hisparse.plan_pipeline import AicpuPlanPipeline
+from vllm_ascend.hisparse.qlih_fe import bind_qlih_fe
 
 
 def _make_group():
@@ -69,6 +70,17 @@ def _cpu_kernel(directory):
 
 
 class TestPreparePlan(unittest.TestCase):
+    def test_pool_epochs_survive_reorder_and_reject_stale_fe_commits(self):
+        compiler = shutil.which("c++")
+        if not compiler:
+            self.skipTest("Host C++ compiler unavailable")
+        source = Path(__file__).with_name("qlih_cpu.cpp")
+        include = source.parents[3] / "csrc/attention"
+        with tempfile.TemporaryDirectory() as tmp:
+            executable = Path(tmp) / "qlih_cpu"
+            subprocess.run([compiler, "-std=c++17", "-I", include, source, "-o", executable], check=True)
+            subprocess.run([executable], check=True)
+
     def test_device_algorithm_matches_torch_through_turnover(self):
         with tempfile.TemporaryDirectory() as tmp:
             prepare = _cpu_kernel(tmp)
@@ -111,6 +123,7 @@ class TestPlanPipeline(unittest.TestCase):
         self.layers = {}
         self.metadata = {}
         self.leaders = []
+        request_state_indices = torch.full((8,), -1, dtype=torch.int32)
         for group in (_make_group(), _make_group()[:1]):
             ops = _make_ops()
             ops.configure_payload(num_heads=8, kv_lora_rank=512, qk_rope_head_dim=64)
@@ -123,6 +136,7 @@ class TestPlanPipeline(unittest.TestCase):
             for i, cache in enumerate(group):
                 _use_c8_caches(cache)
                 cache.runtime.cache_ops.fused = ops
+                cache.runtime.request_state_indices = request_state_indices
                 cache.index_group_caches = group
                 name = f"model.layers.{len(self.layers)}.self_attn.attn"
                 impl = SimpleNamespace(hisparse_cache=cache, index_group_index=i, skip_topk=i != 0)
@@ -143,6 +157,31 @@ class TestPlanPipeline(unittest.TestCase):
         mocked_npu.start()
         self.addCleanup(mocked_npu.stop)
         self.pipe = AicpuPlanPipeline(dict(reversed(self.layers.items())), set())
+
+    def test_idle_rank_replay_unbinds_last_real_request(self):
+        name = next(iter(self.layers))
+        layer = self.layers[name]
+        cache = layer.impl.hisparse_cache
+        ops = cache.runtime.cache_ops.fused
+        ops._native.hisparse_fused_quant_lightning_indexer_hit = Mock()
+        ops._native.hisparse_find_evict = Mock()
+        worker = bind_qlih_fe({name: layer})
+        worker.admit(torch.tensor([3]))
+        rows = cache.runtime.request_state_indices
+        rows[0] = 3
+        cache.block_table[3].zero_()
+        with tempfile.TemporaryDirectory() as tmp:
+            ops._native.hisparse_prepare_plan = _cpu_kernel(tmp)
+            dummy = _make_metadata([4], [4])
+            worker.prepare_dummy()
+            plan = ops.plan_for_batch(cache, cache, dummy, pipeline=Mock())
+            self.assertEqual(plan.pool_entries.tolist(), [ops.max_num_reqs])
+            self.assertFalse(plan.hot_table.any())
+            self.assertEqual(worker.epochs[3].item(), 1)
+            rows[0] = 3
+            plan = ops.plan_for_batch(cache, cache, self.metadata[name], pipeline=Mock())
+            self.assertEqual(plan.pool_entries.tolist(), [3])
+            self.assertEqual(plan.is_first_fill.tolist(), [1])
 
     def test_tail_submits_next_group_before_its_prolog(self):
         next_cache = list(self.layers.values())[-1].impl.hisparse_cache
@@ -175,6 +214,109 @@ class TestPlanPipeline(unittest.TestCase):
             + ["enter", "prolog", "copy"] * 3
             + ["fork", ("prepare", [260]), "enter", "prolog", "join", "lim", "copy"],
         )
+
+    def test_split_selector_joins_on_score_reuse_and_graph_exit(self):
+        hits, commits = [], []
+
+        def hit(**kw):
+            self.log.append("hit")
+            hits.append(kw)
+            kw["topk_src_ids"].fill_(len(hits))
+            kw["miss_counts"].fill_(1)
+
+        def commit(*args):
+            self.log.append("fe")
+            commits.append(args)
+            args[8][0, 1] = 1
+
+        def copy(**kw):
+            self.log.append(("copy", int(kw["topk_src_ids"][0, 0, 0])))
+            self.assertEqual(kw["copy_src_ids"].data_ptr(), hits[-1]["miss_src_ids"].data_ptr())
+
+        for ops in self.leaders:
+            ops._native.hisparse_fused_quant_lightning_indexer_hit = hit
+            ops._native.hisparse_find_evict = commit
+            ops._native.hisparse_fused_scatter_copy_quant_sparse_flash_attention = copy
+        side = Mock()
+        side.wait_event.side_effect = lambda event: self.log.append("fe_fork")
+        torch.npu.Stream = lambda: side
+        worker = bind_qlih_fe(self.layers)
+        worker.admit(torch.tensor([3, 0]))
+        for layer in self.layers.values():
+            cache = layer.impl.hisparse_cache
+            cache.runtime.cache_ops.fused.prepare_host_view(cache)
+        torch.npu.is_current_stream_capturing = lambda: True
+        for name, layer in self.layers.items():
+            impl = layer.impl
+            cache = impl.hisparse_cache
+            ops = cache.runtime.cache_ops.fused
+            with self.pipe.layer(self.ctx, name, cache, self.metadata[name]) as plan:
+                if not impl.skip_topk:
+                    self._select_fp8(ops, cache, plan)
+                ops.copy_sfa(plan, cache, torch.zeros(4, 8, 512), torch.zeros(4, 8, 64), 0.125)
+        self.assertEqual(
+            self.log,
+            ["fork", ("prepare", [256]), "join", "hit", "fe_fork", "fe"]
+            + [("copy", 1)] * 4
+            + ["fork", ("prepare", [260]), "join", "join", "hit", "fe_fork", "fe", ("copy", 2), "join"],
+        )
+        self.assertIsNone(worker.pending)
+        self.assertEqual(hits[0]["score_keys"].shape, (1, 4, 16 * 128))
+        self.assertEqual(hits[0]["score_keys"].data_ptr(), hits[1]["score_keys"].data_ptr())
+        self.assertNotEqual(hits[0]["row_state"].data_ptr(), hits[1]["row_state"].data_ptr())
+        for args, selected in zip(commits, hits, strict=True):
+            for i, key in enumerate(
+                (
+                    "snapshot",
+                    "score_keys",
+                    "used_slot_bitmap",
+                    "miss_src_ids",
+                    "miss_dst_slots",
+                    "miss_counts",
+                    "cache_slots_pool",
+                    "slot_src_pool",
+                    "row_state",
+                    "evict_slots",
+                    "evict_counts",
+                )
+            ):
+                self.assertEqual(args[i].data_ptr(), selected[key].data_ptr(), key)
+            self.assertEqual(selected["slot_src_pool"].shape, (9, 6 * 128))
+            self.assertEqual(selected["req_epochs"].tolist(), [1, 0, 0, 1, 0, 0, 0, 0, -1])
+        worker.admit(torch.tensor([0]))
+        self.assertEqual(worker.epochs.tolist(), [2, 0, 0, 1, 0, 0, 0, 0, -1])
+
+    @staticmethod
+    def _select_fp8(ops, cache, plan):
+        tokens = plan.num_decode_tokens
+        return ops.lim_select(
+            plan,
+            cache,
+            torch.zeros(tokens, 32, 128, dtype=torch.uint8).view(torch.float8_e4m3fn),
+            torch.zeros(tokens, 32, dtype=torch.bfloat16),
+            _make_c8_indexer(32, torch.float8_e4m3fn, torch.float32),
+            SimpleNamespace(block_table=torch.zeros(plan.num_decodes, 16, dtype=torch.int32)),
+            torch.ones(tokens, 32),
+        )
+
+    def test_split_selector_rejects_missing_ops_and_drains_failed_commit(self):
+        with self.assertRaisesRegex(RuntimeError, "Missing hisparse_fused_quant_lightning_indexer_hit"):
+            bind_qlih_fe(self.layers)
+        for ops in self.leaders:
+            ops._native.hisparse_fused_quant_lightning_indexer_hit = Mock()
+            ops._native.hisparse_find_evict = Mock(side_effect=RuntimeError("FE failed"))
+        worker = bind_qlih_fe(self.layers)
+        first = next(iter(self.layers))
+        cache = self.layers[first].impl.hisparse_cache
+        with (
+            self.assertRaisesRegex(RuntimeError, "FE failed"),
+            self.pipe.layer(self.ctx, first, cache, self.metadata[first]) as plan,
+        ):
+            self._select_fp8(self.leaders[0], cache, plan)
+        self.assertFalse(self.pipe.active)
+        self.assertIsNone(worker.pending)
+        self.assertEqual(self.log, ["fork", ("prepare", [256]), "join", "fork", "join"])
+        self.assertEqual(self.leaders[0]._last_offload_pages.tolist(), [-1] * 9)
 
     def test_draft_forks_once_per_graph_and_reuses_step_zero_tables(self):
         last = torch.tensor([1, 6], dtype=torch.int32)
@@ -218,6 +360,46 @@ class TestPlanPipeline(unittest.TestCase):
             self.assertEqual(self.log, ["fork", "qkv", "join"] * 2)
             events = self.main.wait_event.call_args_list
             self.assertIsNot(events[0].args[0], events[1].args[0])
+
+    def test_split_draft_reuses_accepted_rows_without_resubmitting_fe(self):
+        last = torch.tensor([1, 6], dtype=torch.int32)
+        ops, cache = _draft_ops(last)
+        cache.runtime.cache_ops.fused = ops
+        name = "model.layers.78.self_attn.attn"
+        impl = SimpleNamespace(hisparse_cache=cache, index_group_index=0, skip_topk=False, _mtp_last_token_indices=last)
+        self.layers[name] = SimpleNamespace(impl=impl)
+        meta = _make_metadata([4, 4], [256, 512])
+        ctx = SimpleNamespace(attn_metadata={name: meta})
+        native = ops._native
+
+        def select(**kw):
+            kw["topk_src_ids"][:, 0, 0] = torch.arange(8)
+            kw["topk_dst_slots"][:, 0, 0] = torch.arange(8) + 20
+            kw["miss_counts"].fill_(2)
+
+        native.hisparse_prepare_plan = Mock()
+        native.hisparse_fused_quant_lightning_indexer_hit = select
+        native.hisparse_find_evict = Mock()
+        worker = bind_qlih_fe({name: self.layers[name]})
+        draft = AicpuPlanPipeline(self.layers, {name}).draft
+        ops.prepare_host_view(cache)
+        torch.npu.is_current_stream_capturing = lambda: True
+        for captures, accepted in enumerate(([1, 6], [3, 4]), start=1):
+            last.copy_(torch.tensor(accepted))
+            with draft.layer(ctx, name, cache, meta) as plan:
+                selected = self._select_fp8(ops, cache, plan)[:, 0]
+                ops.prepare_mtp_reuse(cache, meta, selected, plan)
+                ops.copy_sfa(plan, cache, torch.zeros(8, 8, 512, dtype=torch.bfloat16), torch.zeros(8, 8, 64), 0.125)
+            self.assertIsNone(worker.pending)
+            for step in (1, 2):
+                compact = selected[last.long()]
+                reused = _draft_copy(ops, cache, _make_metadata([1, 1], [256 + step, 512 + step]), compact)
+                self.assertEqual(reused["topk_src_ids"][:, 0, 0].tolist(), accepted)
+                self.assertEqual(reused["topk_dst_slots"][:, 0, 0].tolist(), [x + 20 for x in accepted])
+                self.assertEqual(native.consumed_counts.tolist(), [0, 0])
+            self.assertEqual(native.hisparse_find_evict.call_count, captures)
+        events = ops.qlih_fe.capture_events
+        self.assertIsNot(events[0][1], events[1][1])
 
     def test_mismatched_follower_is_rejected_before_history_is_written(self):
         first, second, *_ = self.layers

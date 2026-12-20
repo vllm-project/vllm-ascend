@@ -2,8 +2,8 @@ pr: 25943
 entries:
   - category: feature
     text: >-
-      Added an optional fused decode path for HiSparse sparse attention on Ascend
-      with the C8 KV cache offloaded to Host memory. One decode step then selects
-      the TopK tokens, refills the hot cache from Host and computes the attention
-      with two operators that ship in the vllm-ascend wheel. The path is off by
-      default; set VLLM_ASCEND_HISPARSE_FUSED=1 to enable it.
+      Users can enable fused HiSparse C8 decode with VLLM_ASCEND_HISPARSE_FUSED=1.
+      On Ascend 950 with FP8 caches, setting hisparse_plan_backend to aicpu and
+      hisparse_indexer_backend to qlih_fe in --additional-config overlaps planning
+      and eviction with decode. GLM-5.2 MTP3 reuses the first draft selection on
+      subsequent passes. Unsupported fused decode layouts raise an error.
