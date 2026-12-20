@@ -2,7 +2,7 @@ import unittest
 from contextlib import AbstractContextManager
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import pytest
 import torch
@@ -542,3 +542,57 @@ def test_flat_eligible_8bit_preserves_pcp_prequantization(monkeypatch, quant_typ
     assert output.hidden_states.shape == (24, 64)
     assert output.pertoken_scale.shape == (24, 1)
     assert len(pcp_inputs) == 3
+
+
+def test_ep_allgather_reuses_prequantized_w8a8(monkeypatch):
+    monkeypatch.setattr(pf, "get_dynamic_mx_quant_scale_alg", lambda: 0)
+    hidden, logits = torch.randn(3, 8, dtype=torch.bfloat16), torch.randn(3, 4)
+    order, event, quantize = MagicMock(), object(), MagicMock()
+    gathered = (torch.randint(-8, 8, (6, 8), dtype=torch.int8), logits.repeat(2, 1), torch.ones(6))
+    order.gather.side_effect = list(gathered)
+    monkeypatch.setattr(pf.torch_npu, "npu_dynamic_quant", quantize)
+    monkeypatch.setattr(pf.torch.npu, "current_stream", lambda: order.stream)
+    monkeypatch.setattr(torch.ops.vllm, "maybe_all_gather_and_maybe_unpad", order.gather, raising=False)
+    layer = PrepareAndFinalizeWithAllGather(SimpleNamespace(is_sequence_parallel=True))
+
+    output = layer.prepare(
+        hidden, logits, quant_type=QuantType.W8A8, prequantized_w8a8=(hidden, order.quant_x, order.scale, event)
+    )
+
+    quantize.assert_not_called()
+    assert all(a is b for a, b in zip((output.hidden_states, output.router_logits, output.pertoken_scale), gathered))
+    assert layer.num_tokens == 6
+    assert order.mock_calls == [
+        call.stream.wait_event(event),
+        call.quant_x.record_stream(order.stream),
+        call.scale.record_stream(order.stream),
+        call.gather(order.quant_x),
+        call.gather(logits),
+        call.gather(order.scale),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("quant_type", "reuse_same"), [(QuantType.W8A8, None), (QuantType.W8A8, False), (QuantType.NONE, True)]
+)
+def test_ep_allgather_prequantized_w8a8_fallbacks(monkeypatch, quant_type, reuse_same):
+    monkeypatch.setattr(pf, "get_dynamic_mx_quant_scale_alg", lambda: 0)
+    hidden, logits = torch.randn(3, 8, dtype=torch.bfloat16), torch.randn(3, 4)
+    fresh = (torch.randint(-8, 8, (3, 8), dtype=torch.int8), torch.ones(3))
+    quantize, stream = MagicMock(return_value=fresh), MagicMock()
+    monkeypatch.setattr(pf.torch_npu, "npu_dynamic_quant", quantize)
+    monkeypatch.setattr(pf.torch.npu, "current_stream", lambda: stream)
+    monkeypatch.setattr(torch.ops.vllm, "maybe_all_gather_and_maybe_unpad", lambda tensor: tensor, raising=False)
+    src = hidden if reuse_same else hidden.clone()
+    prequant = None if reuse_same is None else (src, MagicMock(), MagicMock(), object())
+    layer = PrepareAndFinalizeWithAllGather(SimpleNamespace(is_sequence_parallel=True))
+
+    output = layer.prepare(hidden, logits, quant_type=quant_type, prequantized_w8a8=prequant)
+
+    stream.wait_event.assert_not_called()
+    if quant_type == QuantType.W8A8:
+        quantize.assert_called_once_with(hidden)
+        assert output.hidden_states is fresh[0] and output.pertoken_scale is fresh[1]
+    else:
+        quantize.assert_not_called()
+        assert output.hidden_states is hidden and output.pertoken_scale is None

@@ -657,8 +657,10 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         topk_after: torch.npu.Event | None = None,
         mega_gate: torch.nn.Module | None = None,
         prequantized_mx: tuple[torch.Tensor, ...] | None = None,
+        prequantized_w8a8: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.npu.Event] | None = None,
         image_token_mask: torch.Tensor | None = None,
     ):
+        prequant_kwargs = {"prequantized_w8a8": prequantized_w8a8} if prequantized_w8a8 is not None else {}
         routes = getattr(_EXTRA_CTX, "draft_moe_comm_types", None)
         if routes and self.layer_name in routes:
             with bind_draft_moe_layer(self.layer_name):
@@ -670,6 +672,7 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
                     mega_gate=mega_gate,
                     prequantized_mx=prequantized_mx,
                     image_token_mask=image_token_mask,
+                    **prequant_kwargs,
                 )
         return self._forward_with_preselected_comm(
             hidden_states,
@@ -679,6 +682,7 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             mega_gate=mega_gate,
             prequantized_mx=prequantized_mx,
             image_token_mask=image_token_mask,
+            **prequant_kwargs,
         )
 
     def _forward_with_preselected_comm(
@@ -690,6 +694,7 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         *,
         mega_gate: torch.nn.Module | None,
         prequantized_mx: tuple[torch.Tensor, ...] | None,
+        prequantized_w8a8: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.npu.Event] | None = None,
         image_token_mask: torch.Tensor | None = None,
     ):
         forward_context = get_forward_context()
@@ -751,13 +756,24 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             mc2_mask = None
             padded_hidden_states_shape = None
         else:
-            prepare_output = moe_comm_method.prepare(
-                hidden_states=hidden_states,
-                router_logits=router_logits,
-                # The SP model wrapper already shards and gathers the MoE sequence.
-                replace_allreduce=self.moe_config.is_sequence_parallel,
-                quant_type=prepare_quant_type,
-            )
+            if prequantized_w8a8 is not None and isinstance(moe_comm_method, AllGatherCommImpl):
+                assert isinstance(moe_comm_method.prepare_finalize, PrepareAndFinalizeWithAllGather)
+                prepare_output = moe_comm_method.prepare_finalize.prepare(
+                    hidden_states=hidden_states,
+                    router_logits=router_logits,
+                    # The SP model wrapper already shards and gathers the MoE sequence.
+                    replace_allreduce=self.moe_config.is_sequence_parallel,
+                    quant_type=prepare_quant_type,
+                    prequantized_w8a8=prequantized_w8a8,
+                )
+            else:
+                prepare_output = moe_comm_method.prepare(
+                    hidden_states=hidden_states,
+                    router_logits=router_logits,
+                    # The SP model wrapper already shards and gathers the MoE sequence.
+                    replace_allreduce=self.moe_config.is_sequence_parallel,
+                    quant_type=prepare_quant_type,
+                )
             if prepare_output.hidden_states is not hidden_states:
                 # A changed token order or padded shape needs its own quantization.
                 prequantized_mx = None
