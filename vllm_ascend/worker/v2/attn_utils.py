@@ -795,11 +795,21 @@ def _reshape_combined_attention_kv_cache(
     return component_view(k_shape, 0), component_view(v_shape, k_elements)
 
 
-def _align_memory(tensor: torch.Tensor, alignment: int) -> torch.Tensor:
+def _align_memory(tensor: torch.Tensor, alignment: int, numel: int | None = None) -> torch.Tensor:
     data_ptr = tensor.data_ptr()
     aligned_addr = (data_ptr + alignment - 1) // alignment * alignment
     offset = (aligned_addr - data_ptr) // tensor.element_size()
-    return tensor[int(offset) :]
+    aligned = tensor[int(offset) :] if numel is None else tensor[int(offset) : int(offset) + numel]
+    # Rebase the aligned slice to storage_offset=0 and exact storage size via
+    # zero-copy DLPack so per-process alignment padding does not leak into
+    # downstream KV/Mamba views and invalidate npugraph_ex static-kernel caches.
+    if (
+        type(aligned) is torch.Tensor
+        and not aligned.is_meta
+        and (aligned.storage_offset() != 0 or aligned.untyped_storage().nbytes() != aligned.nbytes)
+    ):
+        return torch.from_dlpack(aligned)
+    return aligned
 
 
 def _align_up(value: int, alignment: int) -> int:
@@ -828,7 +838,7 @@ def _allocate_int8_cache_tensor(
         dtype=torch.int8,
         device=device,
     )
-    return _align_memory(raw_tensor, alignment)[:numel]
+    return _align_memory(raw_tensor, alignment, numel)
 
 
 def _allocate_sparse_c8_indexer_tensors(
@@ -1163,7 +1173,7 @@ def _allocate_kv_cache(
                     dtype=torch.int8,
                     device=device,
                 )
-                tensor = _align_memory(tensor, alignment)[:tensor_size]
+                tensor = _align_memory(tensor, alignment, tensor_size)
             for layer_name in shared_names:
                 kv_cache_raw_tensors[layer_name] = tensor
             continue

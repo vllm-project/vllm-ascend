@@ -4843,3 +4843,78 @@ def test_create_kv_cache_runtime_views_padded_hybrid_strided_and_contiguous_erro
             [128],
             {},
         )
+
+
+def test_align_memory_rebases_to_zero_storage_offset_and_exact_storage_size():
+    alignment = 256
+    numel = 512
+    raw = torch.zeros(numel + alignment * 2, dtype=torch.int8)
+    # Guarantee a non-aligned starting address so alignment padding is strictly non-zero.
+    shift = 1 if raw.data_ptr() % alignment == 0 else 0
+    unaligned = raw[shift:]
+    assert unaligned.data_ptr() % alignment != 0
+
+    expected_ptr = ((unaligned.data_ptr() + alignment - 1) // alignment) * alignment
+    aligned = attn_utils._align_memory(unaligned, alignment, numel)
+
+    assert aligned.data_ptr() == expected_ptr
+    assert aligned.data_ptr() % alignment == 0
+    assert aligned.numel() == numel
+    assert aligned.storage_offset() == 0
+    assert aligned.untyped_storage().nbytes() == numel
+    assert aligned.untyped_storage().data_ptr() == expected_ptr
+
+    # Verify zero-copy aliasing and that backing storage survives dropping raw refs.
+    pad = expected_ptr - raw.data_ptr()
+    raw[pad] = 17
+    raw[pad + numel - 1] = 29
+    assert int(aligned[0].item()) == 17
+    assert int(aligned[-1].item()) == 29
+    del raw, unaligned
+    assert int(aligned[0].item()) == 17
+    assert int(aligned[-1].item()) == 29
+
+
+def test_allocate_int8_cache_tensor_kv_transfer_deterministic_view_offsets(monkeypatch):
+    monkeypatch.setattr(
+        attn_utils,
+        "get_current_vllm_config",
+        lambda: SimpleNamespace(kv_transfer_config=object()),
+    )
+    alignment = 4096
+    block_stride = 64
+    numel = 4 * block_stride
+
+    buf_a = attn_utils._allocate_int8_cache_tensor(numel, alignment, torch.device("cpu"))
+    # Allocate an odd-sized buffer between calls to perturb heap addresses.
+    _perturber = torch.zeros(137, dtype=torch.int8)
+    buf_b = attn_utils._allocate_int8_cache_tensor(numel, alignment, torch.device("cpu"))
+
+    for buf in (buf_a, buf_b):
+        assert buf.data_ptr() % alignment == 0
+        assert buf.storage_offset() == 0
+        assert buf.untyped_storage().nbytes() == numel
+
+    views_a = attn_utils.create_cache_component_views(
+        buf_a,
+        [(4, 2, 8), (4, 1, 16)],
+        [torch.bfloat16, torch.bfloat16],
+        block_stride,
+    )
+    views_b = attn_utils.create_cache_component_views(
+        buf_b,
+        [(4, 2, 8), (4, 1, 16)],
+        [torch.bfloat16, torch.bfloat16],
+        block_stride,
+    )
+    assert [v.storage_offset() for v in views_a] == [v.storage_offset() for v in views_b] == [0, 16]
+    assert [v.untyped_storage().nbytes() for v in views_a] == [numel, numel]
+    assert views_a[0].untyped_storage().data_ptr() == views_a[1].untyped_storage().data_ptr() == buf_a.data_ptr()
+    assert _perturber.numel() == 137
+
+
+def test_align_memory_meta_tensor_skips_dlpack():
+    meta = torch.empty(1024, dtype=torch.int8, device="meta")
+    out = attn_utils._align_memory(meta, 64, 512)
+    assert out.is_meta
+    assert out.numel() == 512
