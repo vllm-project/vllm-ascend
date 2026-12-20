@@ -1,0 +1,4 @@
+pr: 27315
+entries:
+  - category: feature
+    text: Added pipeline-parallel support for Qwen4Exp DSpark drafts trained on mixed Hyper-Connection states on Ascend.
