@@ -42,10 +42,21 @@ def _make(T, seed=0):
     return q, k, v, h, glog
 
 
-def _stock(q, k, v, h, glog, scale=SCALE):
+def _stock(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    h: torch.Tensor,
+    glog: torch.Tensor,
+    scale: float = SCALE,
+) -> torch.Tensor:
     """Replicate the wrapper's stock launch (BK = BV = 128, warps 4)."""
-    B, T, Hg, K_, V_ = *q.shape, v.shape[-1]
-    H_ = v.shape[-2]
+    B: int = q.shape[0]
+    T: int = q.shape[1]
+    Hg: int = q.shape[2]
+    K_: int = q.shape[3]
+    V_: int = v.shape[-1]
+    H_: int = v.shape[-2]
     o = torch.empty_like(v)
     g = glog.transpose(1, 2).contiguous()
 
