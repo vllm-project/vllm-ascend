@@ -81,7 +81,7 @@ def _dense_mtp_norm_kernel(
     hw = tl.load(hnorm_w_ptr + cols).to(tl.float32)
     for row in range(tl.program_id(0), num_tokens, tl.num_programs(0)):
         # Offsets in the concatenated output can exceed INT32_MAX.
-        offset = row.to(tl.int64) * H
+        offset = tl.cast(row, tl.int64) * H
         pos = tl.load(pos_ptr + row)
         embeds = tl.load(embeds_ptr + offset + cols)
         prev = tl.load(prev_ptr + offset + cols)
