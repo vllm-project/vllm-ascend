@@ -211,6 +211,9 @@ class HardwareCapability(Enum):
     IRQ_CPU_RESERVATION = auto()
     # Create the local communication resource used by supported KV-transfer deployments.
     LOCAL_KV_COMM_RESOURCE = auto()
+    # Cast packed FP4 weights to FRACTAL_NZ via a bare uint8 view so tiling does
+    # not derive C0=32 from customize_dtype/input_dtype hints (rejected on A6).
+    BARE_UINT8_FP4_NZ_CAST = auto()
     # Disable PTA op_early_start during device initialization when a chip's
     # runtime rejects or regresses with it enabled.
     DISABLE_OP_EARLY_START = auto()
@@ -683,15 +686,17 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
             quantization_backend_family=QuantizationBackendFamily.STANDARD,
             native_weight_formats=_FP8_WEIGHT_FORMATS,
             # Explicit whitelist matching the A5 profile pattern.
-            # Deliberately excluded from A5's set:
+            # Excluded from A5's set (11):
+            # - ADD_RMS_NORM_BIAS_OP (no aclnnAddRmsNormBias on A6)
             # - DSV41_PACKED_CACHE, SCATTER_ND_CACHE_STORE, SCATTER_ND_FP8_CACHE_STORE
             #   (generic cache writes; packed-cache ops are not registered on A6)
             # - FLASH_ATTN_NPU_3 (no A6 model tiling entry)
-            # - ADD_RMS_NORM_BIAS_OP (no aclnnAddRmsNormBias on A6)
-            # - GRAPH_MM_REDUCE_SCATTER_FUSION (AIV comm mode rejected on A6)
+            # - FLA_GDN_PREFILL, FLA_GDN_PREFILL_CHUNK32, FLA_GDN_RECURRENT_FUSION
+            #   (chunk32 fails with EZ0026 on A6; chunk64 is enabled in the Qwen PR)
             # - FOREACH_ADD_V2 (only in-place V1 exists on A6)
+            # - GRAPH_MM_REDUCE_SCATTER_FUSION (AIV comm mode rejected on A6)
             # - NPU_TOP_K_TOP_P (no ascend960dt TopKTopP binary)
-            # (ATB_EXTENSIONS and ATB_WARMUP are also absent.)
+            # (ATB_EXTENSIONS and ATB_WARMUP are absent from both A5 and A6.)
             capabilities=frozenset(
                 {
                     HardwareCapability.AUTO_ENABLE_CUSTOM_OPS,
@@ -736,6 +741,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.SUPPORT_TILELANG,
                     HardwareCapability.TRITON_BATCH_MEMCPY,
                     HardwareCapability.UNRESTRICTED_MLAPO,
+                    HardwareCapability.BARE_UINT8_FP4_NZ_CAST,
                     HardwareCapability.DISABLE_OP_EARLY_START,
                     HardwareCapability.MHC_PRE_DELIVERED,
                     HardwareCapability.MHC_POST_PTA,

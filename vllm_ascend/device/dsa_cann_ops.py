@@ -82,7 +82,7 @@ def _sync_first_call(op_key: str) -> None:
 # loads its extensions on first import, so the box needs a working C++ toolchain (a missing
 # ``c++`` alone makes the whole package unimportable). That is why the package must be
 # imported and the ops resolved before the first captured forward (see
-# ``device_op.A5DeviceAdaptor`` / the model constructors).
+# ``device_op.A6DeviceAdaptor`` / the model constructors).
 #
 # The package ships inside the CANN install (``/usr/local/Ascend/cann/python/site-packages``,
 # put on ``PYTHONPATH`` by ``cann/set_env.sh``) and registers FLAT names --
@@ -122,7 +122,7 @@ def ot_ops() -> Any:
     try:
         return importlib.import_module(f"{_OT_PACKAGE}.ops")
     except Exception as exc:  # noqa: BLE001 - not installed / import failure
-        logger.debug("%s.ops is not importable (%s: %s)", _OT_PACKAGE, type(exc).__name__, exc)
+        logger.warning("%s.ops is not importable (%s: %s)", _OT_PACKAGE, type(exc).__name__, exc)
         return None
 
 
@@ -208,9 +208,9 @@ def warmup_cann_ops() -> None:
     for name in _OT_OP_NAMES:
         try:
             if ot_op(name) is None:
-                logger.debug("%s warmup: op '%s' is not registered", _OT_PACKAGE, name)
+                logger.warning("%s warmup: op '%s' is not registered", _OT_PACKAGE, name)
         except Exception as exc:  # noqa: BLE001 - warmup must never block construction
-            logger.debug("%s warmup: failed to resolve '%s' (%s: %s)", _OT_PACKAGE, name, type(exc).__name__, exc)
+            logger.warning("%s warmup: failed to resolve '%s' (%s: %s)", _OT_PACKAGE, name, type(exc).__name__, exc)
 
 
 # ===========================================================================
@@ -240,6 +240,24 @@ def inplace_partial_rotary_mul(x, r1, r2, *, rotary_mode="interleave", partial_s
     if negate_sin:
         r2 = -r2
     return fn(x, r1, r2, rotary_mode=rotary_mode, partial_slice=list(partial_slice))
+
+
+def resolve_sparse_flash_attention():
+    """Return the delivered SFA shim or the in-tree custom op per profile capability."""
+    from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+
+    if get_current_hardware_profile().supports(HardwareCapability.SPARSE_FLASH_ATTENTION_DELIVERED):
+        return sparse_flash_attention
+    return torch.ops._C_ascend.npu_sparse_flash_attention
+
+
+def resolve_kv_quant_sparse_flash_attention():
+    """Return the delivered QSFA shim or the in-tree custom op per profile capability."""
+    from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+
+    if get_current_hardware_profile().supports(HardwareCapability.KV_QUANT_SPARSE_FLASH_ATTENTION_DELIVERED):
+        return kv_quant_sparse_flash_attention
+    return torch.ops._C_ascend.npu_kv_quant_sparse_flash_attention_vllm
 
 
 def sparse_flash_attention(**kwargs):
@@ -302,29 +320,35 @@ def _compressor_norm_and_rope(
     with eps inside the sqrt exactly as ``vf/vf_rms_norm.h`` computes it (sum of squares ->
     ``* 1/N`` -> ``+ eps`` -> ``sqrt`` -> divide -> multiply by gamma).
     """
-    if compressed is None or compressed.numel() == 0 or norm_weight is None:
+    if compressed is None or compressed.numel() == 0:
         return compressed
 
-    # ``aclnnRmsNorm`` rejects mismatched float/low-precision pairs (e.g. fp32 x
-    # with bf16 gamma). ``rms_norm_gamma`` keeps fp32 gamma and otherwise aligns
-    # gamma to the activation dtype. Note: CANN trunk's ``compressor`` outputs
-    # ``cmp_kv`` with ``dtype=x.dtype`` (bf16/fp16).
-    norm_weight = rms_norm_gamma(norm_weight, compressed)
-    normalized, _ = torch_npu.npu_rms_norm(compressed, norm_weight, norm_eps)
-    if rope.head_dim > 0 and rope.cos is not None and rope.sin is not None:
-        if normalized.dim() != 2:
+    result = compressed
+    if norm_weight is not None:
+        # ``aclnnRmsNorm`` rejects mismatched float/low-precision pairs (e.g. fp32 x
+        # with bf16 gamma). ``rms_norm_gamma`` keeps fp32 gamma and otherwise aligns
+        # gamma to the activation dtype. Note: CANN trunk's ``compressor`` outputs
+        # ``cmp_kv`` with ``dtype=x.dtype`` (bf16/fp16).
+        norm_weight = rms_norm_gamma(norm_weight, compressed)
+        result, _ = torch_npu.npu_rms_norm(compressed, norm_weight, norm_eps)
+    if rope.head_dim > 0:
+        if rope.cos is None or rope.sin is None:
             raise ValueError(
-                f"compressor partial RoPE epilogue expects 2-D [rows, D] output, got shape {tuple(normalized.shape)}"
+                f"compressor partial RoPE epilogue requires both cos and sin when head_dim={rope.head_dim}"
             )
-        head_dim = normalized.shape[-1]
+        if result.dim() != 2:
+            raise ValueError(
+                f"compressor partial RoPE epilogue expects 2-D [rows, D] output, got shape {tuple(result.shape)}"
+            )
+        head_dim = result.shape[-1]
         if rope.head_dim > head_dim:
             raise ValueError(
                 f"compressor partial RoPE head_dim ({rope.head_dim}) exceeds output dim ({head_dim})"
             )
         # Delivered ``inplace_partial_rotary_mul`` requires 4-D x, cos and sin
         # together (EZ0013 otherwise). Restore unit axes on a view via
-        # ``unsqueeze`` so the in-place write mutates ``normalized``.
-        x4 = normalized.unsqueeze(-2).unsqueeze(-2)
+        # ``unsqueeze`` so the in-place write mutates ``result``.
+        x4 = result.unsqueeze(-2).unsqueeze(-2)
         rows = x4.shape[0]
         inplace_partial_rotary_mul(
             x4,
@@ -333,7 +357,7 @@ def _compressor_norm_and_rope(
             rotary_mode="interleave",
             partial_slice=[head_dim - rope.head_dim, head_dim],
         )
-    return normalized
+    return result
 
 
 def compressor(
@@ -354,7 +378,7 @@ def compressor(
     cmp_ratio: int = 4,
     coff: int = 1,
     norm_eps: float = 1e-6,
-    rotary_mode: int = 0,  # noqa: ARG001 - fork signature; the delivered op has no rotary_mode
+    rotary_mode: int = 0,
     cache_mode: int = 1,
 ):
     """``_C_ascend.compressor`` (18-arg) -> the delivered compressor.
@@ -404,15 +428,15 @@ def compressor(
 
 
 def _storage_shape_exact(tensor: torch.Tensor) -> torch.Tensor:
-    """Return ``tensor`` whose underlying storage holds exactly its own elements.
+    """Return a contiguous ``tensor`` whose storage holds exactly its own elements.
 
     CANN tiling inspects ``GetStorageShape()``, so a view sliced from a larger
     persistent buffer can match ``tensor.shape`` while failing the op's row check.
     """
     element_size = max(tensor.element_size(), 1)
-    if tensor.untyped_storage().size() // element_size == tensor.numel():
+    if tensor.is_contiguous() and tensor.untyped_storage().size() // element_size == tensor.numel():
         return tensor
-    return tensor.clone()
+    return tensor.clone(memory_format=torch.contiguous_format)
 
 
 def indexer_quant_cache(
@@ -448,6 +472,10 @@ def indexer_quant_cache(
         raise ValueError(
             f"indexer_quant_cache quant_mode={quant_mode!r} requires float32 cache_scale, got {cache_scale.dtype}"
         )
+    if x.dim() != 2 or x.dtype not in (torch.bfloat16, torch.float16):
+        raise ValueError(
+            f"indexer_quant_cache expects 2-D bf16/fp16 x, got shape {tuple(x.shape)} and dtype {x.dtype}"
+        )
     x_rows = int(x.shape[0])
     slot_mapping = slot_mapping.reshape(-1)
     if slot_mapping.dtype != torch.int32:
@@ -457,6 +485,7 @@ def indexer_quant_cache(
             f"indexer_quant_cache needs one slot per row: slot_mapping has {slot_mapping.numel()}, x has {x_rows}"
         )
     if slot_mapping.numel() > x_rows:
+        # Graph-padded slot_mapping may be longer than the active token rows.
         slot_mapping = slot_mapping[:x_rows]
     x = _storage_shape_exact(x)
     slot_mapping = _storage_shape_exact(slot_mapping)
@@ -488,6 +517,11 @@ def mhc_pre_sinkhorn(
     ``(hin, h_post, comb)`` when ``out_flag=False`` and
     ``(hin, h_post, comb, h_pre)`` when ``out_flag=True``.
     """
+    if hc_mult != 4 or int(sinkhorn_iters) != 20:
+        raise ValueError(
+            "Delivered mhc_pre_sinkhorn requires hc_mult == 4 and sinkhorn_iters == 20, "
+            f"got hc_mult={hc_mult}, sinkhorn_iters={sinkhorn_iters}"
+        )
     fn = _ot_impl("mhc_pre_sinkhorn")
     added_axis = x.dim() == 3
     if added_axis:
@@ -603,8 +637,8 @@ def moe_gating_top_k_hash_npu(
     """``torch.ops._C_ascend.moe_gating_top_k_hash`` -> ``torch_npu.npu_moe_gating_top_k``
     carrying the hash-placement arguments (``input_ids`` / ``tid2eid``).
 
-    Same A6 kernel as the plain gating op (``A5DeviceAdaptor.moe_gating_top_k``);
-    the hash variant only adds the token-id -> expert re-placement.
+    Same A6 kernel as ``torch_npu.npu_moe_gating_top_k``; the hash variant only
+    adds the token-id -> expert re-placement.
 
     ``x`` and ``k`` are passed positionally to match torch_npu's documented prototype
     (``npu_moe_gating_top_k(x, k, bias=None, input_ids=None, tid2eid=None, ...)``); everything

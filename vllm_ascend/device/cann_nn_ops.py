@@ -81,8 +81,8 @@ _SWIGLU_MX_QUANT_MODE = 1
 
 # fork custom ``dst_type`` is a torch dtype; the delivered schema declares a
 # plain ``int`` (torch dtype / torch_npu extension codes, see the module
-# docstring). ``torch.float4_e2m1fn_x2`` is accepted by the delivered op only
-# in MX mode; no call site uses it yet, so it is listed for completeness.
+# docstring). FP4 codes (296, 297) are accepted via ``_SWIGLU_DST_TYPE_INTS``
+# when callers pass integer codes directly.
 _SWIGLU_DST_TYPE = {
     torch.float8_e5m2: 291,
     torch.float8_e4m3fn: 292,
@@ -109,7 +109,7 @@ def nn_ops() -> Any:
     try:
         return importlib.import_module(f"{_NN_PACKAGE}.ops")
     except Exception as exc:  # noqa: BLE001 - not installed / import failure
-        logger.debug("cann_ops_nn is not importable (%s: %s)", type(exc).__name__, exc)
+        logger.warning("cann_ops_nn is not importable (%s: %s)", type(exc).__name__, exc)
         return None
 
 
@@ -138,6 +138,7 @@ def _nn_impl(name: str):
     return fn
 
 
+@lru_cache(maxsize=1)
 def warmup_cann_nn_ops() -> None:
     """Import ``cann_ops_nn`` and resolve the wrapped ops before graph capture.
 
@@ -151,9 +152,9 @@ def warmup_cann_nn_ops() -> None:
         if nn_ops() is None:
             return
         if nn_op("swiglu_group_quant") is None:
-            logger.debug("cann_ops_nn warmup: op 'swiglu_group_quant' is not registered")
+            logger.warning("cann_ops_nn warmup: op 'swiglu_group_quant' is not registered")
     except Exception as exc:  # noqa: BLE001 - warmup must never block construction
-        logger.debug("cann_ops_nn warmup failed (%s: %s)", type(exc).__name__, exc)
+        logger.warning("cann_ops_nn warmup failed (%s: %s)", type(exc).__name__, exc)
 
 
 def _resolve_dst_type(dst_type) -> int:
@@ -230,6 +231,8 @@ def swiglu_group_quant(
 
     if x.dtype not in (torch.bfloat16, torch.float16):
         raise ValueError(f"swiglu_group_quant needs bf16/fp16 x, got {x.dtype}")
+    if not x.is_contiguous():
+        x = x.contiguous()
     try:
         delivered_mode = _SWIGLU_QUANT_MODE[quant_mode]
     except KeyError:
