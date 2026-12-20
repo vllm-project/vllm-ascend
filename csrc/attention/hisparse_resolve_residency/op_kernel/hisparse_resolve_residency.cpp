@@ -31,63 +31,36 @@ extern "C" __global__ __aicore__ void hisparse_resolve_residency(
     GM_ADDR miss_mask,
     GM_ADDR stats,
     GM_ADDR workspace, GM_ADDR tiling) {
-    GET_TILING_DATA(tilingData, tiling);
+    GET_TILING_DATA_PTR_WITH_STRUCT(HisparseResolveResidencyTilingData, tilingPtr, tiling);
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     KERNEL_TASK_TYPE(1, KERNEL_TYPE_MIX_AIV_1_0);
 
-    HiSparseArch22Descriptor descriptor{};
-    descriptor.pointers[0] = reinterpret_cast<uintptr_t>(logical);
-    descriptor.pointers[1] = reinterpret_cast<uintptr_t>(requests);
-    descriptor.pointers[2] = reinterpret_cast<uintptr_t>(states);
-    descriptor.pointers[3] = reinterpret_cast<uintptr_t>(source);
-    descriptor.pointers[4] = reinterpret_cast<uintptr_t>(resident);
-    descriptor.pointers[5] = reinterpret_cast<uintptr_t>(hot_table);
-    descriptor.pointers[6] = reinterpret_cast<uintptr_t>(tags);
-    descriptor.pointers[7] = reinterpret_cast<uintptr_t>(lru);
-    descriptor.pointers[8] = reinterpret_cast<uintptr_t>(physical);
-    descriptor.pointers[9] = reinterpret_cast<uintptr_t>(attention);
-    descriptor.pointers[10] = reinterpret_cast<uintptr_t>(resolved);
-    descriptor.pointers[11] = reinterpret_cast<uintptr_t>(counts);
-    descriptor.pointers[12] = reinterpret_cast<uintptr_t>(swap_host);
-    descriptor.pointers[13] = reinterpret_cast<uintptr_t>(swap_device);
-    descriptor.pointers[14] = reinterpret_cast<uintptr_t>(swap_counts);
-    descriptor.pointers[15] = reinterpret_cast<uintptr_t>(miss_mask);
-    descriptor.pointers[16] = reinterpret_cast<uintptr_t>(stats);
-    descriptor.pointers[17] = reinterpret_cast<uintptr_t>(errors);
-    descriptor.pointers[18] = reinterpret_cast<uintptr_t>(valid_rows);
-    descriptor.pointers[19] = (tilingData.coopEnabled && workspace != nullptr)
-                                  ? reinterpret_cast<uintptr_t>(AscendC::GetUserWorkspace(workspace))
-                                  : 0;
-    descriptor.geometry[0] = tilingData.rows;
-    descriptor.geometry[1] = tilingData.topk;
-    descriptor.geometry[2] = tilingData.hotSlots;
-    descriptor.geometry[3] = tilingData.hostRows;
-    descriptor.geometry[4] = tilingData.logicalStride;
-    descriptor.geometry[5] = tilingData.stateIndexCount;
-    descriptor.geometry[6] = tilingData.tagRows;
-    descriptor.geometry[7] = tilingData.sourceRows;
-    descriptor.geometry[8] = tilingData.sourceColumns;
-    descriptor.geometry[9] = tilingData.sourceStride;
-    descriptor.geometry[10] = tilingData.sourceBlockSize;
-    descriptor.geometry[11] = tilingData.residentRows;
-    descriptor.geometry[12] = tilingData.residentColumns;
-    descriptor.geometry[13] = tilingData.residentStride;
-    descriptor.geometry[14] = tilingData.residentBlockSize;
-    descriptor.geometry[15] = tilingData.residentNullBlock;
-    descriptor.geometry[16] = tilingData.hotBlockSize;
-    descriptor.geometry[17] = tilingData.hotTableStride;
-    descriptor.geometry[18] = tilingData.attentionStride;
-    descriptor.geometry[19] = tilingData.attentionBlockStride;
-    descriptor.geometry[20] = tilingData.countsStride;
-    descriptor.geometry[21] = tilingData.maxUnionRows;
-    descriptor.geometry[22] = tilingData.hashSize;
-    descriptor.geometry[23] = tilingData.attentionCapacity;
-    descriptor.geometry[24] = tilingData.byteMissMask;
-    descriptor.geometry[25] = tilingData.coopEnabled;
-    descriptor.geometry[26] = tilingData.coopGroupStrideBytes;
-    descriptor.geometry[27] = tilingData.usedCoreNum;
     AscendC::TPipe pipe;
-    Resolver resolver(descriptor, pipe);
+    (void)pipe;
+    Resolver resolver;
+    resolver.Init(
+        reinterpret_cast<uintptr_t>(logical),
+        reinterpret_cast<uintptr_t>(requests),
+        reinterpret_cast<uintptr_t>(states),
+        reinterpret_cast<uintptr_t>(source),
+        reinterpret_cast<uintptr_t>(resident),
+        reinterpret_cast<uintptr_t>(hot_table),
+        reinterpret_cast<uintptr_t>(tags),
+        reinterpret_cast<uintptr_t>(lru),
+        reinterpret_cast<uintptr_t>(physical),
+        reinterpret_cast<uintptr_t>(attention),
+        reinterpret_cast<uintptr_t>(resolved),
+        reinterpret_cast<uintptr_t>(counts),
+        reinterpret_cast<uintptr_t>(swap_host),
+        reinterpret_cast<uintptr_t>(swap_device),
+        reinterpret_cast<uintptr_t>(swap_counts),
+        reinterpret_cast<uintptr_t>(miss_mask),
+        reinterpret_cast<uintptr_t>(errors),
+        reinterpret_cast<uintptr_t>(valid_rows),
+        (tilingPtr->coopEnabled && workspace != nullptr)
+            ? reinterpret_cast<uintptr_t>(AscendC::GetUserWorkspace(workspace))
+            : 0ULL,
+        tilingPtr);
     if (TILING_KEY_IS(1)) {
         resolver.ProcessCoopEntry();
     } else if (TILING_KEY_IS(0)) {
