@@ -214,15 +214,19 @@ class AscendQwen3NextAttention(Qwen3NextAttention):
                 _eps = self.config.rms_norm_eps
                 q = _fast_rms_norm(
                     q.view(-1, self.num_heads, self.head_dim),
-                    (1.0 + self.q_norm.weight).to(q.dtype), _eps,
+                    (1.0 + self.q_norm.weight).to(q.dtype),
+                    _eps,
                 ).view(-1, self.num_heads * self.head_dim)
                 k = _fast_rms_norm(
                     k.view(-1, self.num_kv_heads, self.head_dim),
-                    (1.0 + self.k_norm.weight).to(k.dtype), _eps,
+                    (1.0 + self.k_norm.weight).to(k.dtype),
+                    _eps,
                 ).view(-1, self.num_kv_heads * self.head_dim)
             else:
                 q = self.q_norm(q.view(-1, self.num_heads, self.head_dim)).view(-1, self.num_heads * self.head_dim)
-                k = self.k_norm(k.view(-1, self.num_kv_heads, self.head_dim)).view(-1, self.num_kv_heads * self.head_dim)
+                k = self.k_norm(k.view(-1, self.num_kv_heads, self.head_dim)).view(
+                    -1, self.num_kv_heads * self.head_dim
+                )
 
             q, k = self.rotary_emb(positions, q, k)
 
