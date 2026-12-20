@@ -438,7 +438,14 @@ if get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKER_PA
     # patch_idex_310.py.
     _GDN_PATCH_TARGET._pack_conv_weights = AscendGatedDeltaNetAttention._pack_conv_weights
 
-    _gdn_replayssm_unsupported_reason = _GDN_PATCH_TARGET._replayssm_unsupported_reason
+    # Older vLLM revisions do not expose the ReplaySSM capability check on the
+    # Qwen GDN class. Keep the Ascend patch importable on those revisions and
+    # report ReplaySSM as unavailable when the upstream check is missing.
+    _gdn_replayssm_unsupported_reason = getattr(
+        _GDN_PATCH_TARGET,
+        "_replayssm_unsupported_reason",
+        lambda *_args, **_kwargs: "upstream vLLM does not expose the ReplaySSM capability check",
+    )
 
     def _ascend_gdn_replayssm_unsupported_reason(vllm_config: VllmConfig, beta_scale: float = 1.0) -> str | None:
         # The native ReplaySSM path only supports standard decode. Ascend
