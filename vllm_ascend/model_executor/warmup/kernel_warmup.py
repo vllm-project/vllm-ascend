@@ -26,6 +26,7 @@ from __future__ import annotations
 import time
 from typing import TYPE_CHECKING, Any
 
+from vllm import envs
 from vllm.logger import logger
 from vllm.triton_utils import HAS_TRITON
 
@@ -219,6 +220,11 @@ def kernel_warmup(worker: NPUWorker) -> None:
         with registry.activate():
             register_paged_mqa_rows_warmup(worker.model_runner)
 
+            if envs.VLLM_BATCH_INVARIANT:
+                # Precompile batch-invariant BMM variants before graph capture only when enabled.
+                from vllm_ascend.ops.triton.batch_invariant.matmul import register_bmm_batch_invariant_warmup
+
+                register_bmm_batch_invariant_warmup(worker.vllm_config)
             for layer in worker.vllm_config.compilation_config.static_forward_context.values():
                 indexer = getattr(getattr(layer, "impl", None), "indexer", None)
                 if isinstance(indexer, AscendSFAIndexerBackend):

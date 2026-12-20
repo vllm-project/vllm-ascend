@@ -32,6 +32,7 @@ if HAS_TRITON:
     from vllm_ascend.ops.triton.batch_invariant.matmul import (
         addmm_batch_invariant,
         bmm_batch_invariant,
+        bmm_out_batch_invariant,
         linear_batch_invariant,
         matmul_batch_invariant,
         mm_batch_invariant,
@@ -167,6 +168,7 @@ def enable_batch_invariant_mode():
     if HAS_TRITON:
         _batch_invariant_LIB.impl("aten::addmm", addmm_batch_invariant, "NPU")
         _batch_invariant_LIB.impl("aten::bmm", bmm_batch_invariant, "NPU")
+        _batch_invariant_LIB.impl("aten::bmm.out", bmm_out_batch_invariant, "NPU")
         _batch_invariant_LIB.impl("aten::mean.dim", mean_batch_invariant, "NPU")
         _batch_invariant_LIB.impl("aten::softmax", softmax_batch_invariant, "NPU")
         _batch_invariant_LIB.impl("aten::_softmax", softmax_batch_invariant, "NPU")

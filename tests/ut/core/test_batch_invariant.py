@@ -22,6 +22,7 @@ import torch
 
 # Now import the module under test
 import vllm_ascend.batch_invariant as batch_invariant
+from vllm_ascend.ops.triton.batch_invariant import matmul
 
 
 class TestBatchInvariant:
@@ -183,6 +184,7 @@ class TestBatchInvariant:
             patch.object(batch_invariant.torch.library, "Library", return_value=mock_library),
             patch.object(batch_invariant, "addmm_batch_invariant", kernels["addmm_batch_invariant"], create=True),
             patch.object(batch_invariant, "bmm_batch_invariant", kernels["bmm_batch_invariant"], create=True),
+            patch.object(batch_invariant, "bmm_out_batch_invariant", create=True) as bmm_out,
             patch.object(batch_invariant, "mm_batch_invariant", kernels["mm_batch_invariant"], create=True),
             patch.object(batch_invariant, "matmul_batch_invariant", kernels["matmul_batch_invariant"], create=True),
             patch.object(batch_invariant, "linear_batch_invariant", kernels["linear_batch_invariant"], create=True),
@@ -194,15 +196,49 @@ class TestBatchInvariant:
 
             # Verify operator registrations
             assert mock_torch_npu.npu_add_rms_norm is batch_invariant.add_rms_norm
-            assert mock_library.impl.call_count == 8
+            assert mock_library.impl.call_count == 9
             mock_library.impl.assert_any_call("aten::addmm", kernels["addmm_batch_invariant"], "NPU")
             mock_library.impl.assert_any_call("aten::bmm", kernels["bmm_batch_invariant"], "NPU")
+            mock_library.impl.assert_any_call("aten::bmm.out", bmm_out, "NPU")
             mock_library.impl.assert_any_call("aten::mm", kernels["mm_batch_invariant"], "NPU")
             mock_library.impl.assert_any_call("aten::matmul", kernels["matmul_batch_invariant"], "NPU")
             mock_library.impl.assert_any_call("aten::linear", kernels["linear_batch_invariant"], "NPU")
             mock_library.impl.assert_any_call("aten::mean.dim", mean, "NPU")
             mock_library.impl.assert_any_call("aten::softmax", kernels["softmax_batch_invariant"], "NPU")
             mock_library.impl.assert_any_call("aten::_softmax", kernels["softmax_batch_invariant"], "NPU")
+
+    @patch.object(matmul, "init_device_properties_triton", lambda: None)
+    @patch.object(matmul, "get_aicore_num", lambda: 24)
+    @patch.object(matmul, "_BMM_BATCH_INVARIANT_KERNEL")
+    def test_bmm_batch_invariant(self, launch):
+        bmm = matmul.bmm_batch_invariant
+        base = torch.randn(3, 2, 5)
+        a, b = base[..., :4], torch.randn(3, 4, 4)
+        out = torch.empty(3, 4, 2).transpose(1, 2)
+        launch.side_effect = lambda x, y, dst, *_: dst.copy_(torch.bmm(x, y))
+        for target in (out, base[..., 1:]):
+            expected = torch.bmm(a, b)
+            assert matmul.bmm_out_batch_invariant(a, b, out=target) is target
+            launch.assert_called_once()
+            assert (launch.call_args.args[2] is target) == (target is out)
+            assert torch.equal(target, expected)
+            launch.reset_mock()
+
+        for x, y in ((a[0], b), (a[:1], b), (a, b[:, :2]), (a, b.half()), (a, b.to("meta"))):
+            with pytest.raises(ValueError):
+                bmm(x, y)
+        for invalid in (out[:1], out.half(), out.to("meta"), out[:1].expand_as(out)):
+            for x, y in ((a, b), (a[..., :0], b[:, :0])):
+                with pytest.raises(ValueError):
+                    bmm(x, y, out=invalid)
+        with pytest.raises(NotImplementedError):
+            bmm(a.double(), b.double())
+        for x, y in ((a[:0], b[:0]), (a[:, :0], b), (a, b[..., :0]), (a[..., :0], b[:, :0])):
+            assert torch.equal(bmm(x, y), torch.bmm(x, y))
+        launch.assert_not_called()
+        wide = torch.empty_strided((3, 1, 1), (1 << 30, 1, 1), device="meta")
+        assert matmul._bmm_large_offset(wide.shape, wide.stride())
+        assert not matmul._bmm_large_offset(wide[:2].shape, wide.stride())
 
     @patch("vllm_ascend.batch_invariant.HAS_TRITON", False)
     @patch("vllm_ascend.batch_invariant.HAS_ASCENDC_BATCH_INVARIANT", False)

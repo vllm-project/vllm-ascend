@@ -17,8 +17,17 @@
 # This file is a part of the vllm-ascend project.
 #
 
+from dataclasses import dataclass
+from functools import lru_cache
+from typing import Any
+
 import torch
+from vllm.model_executor.warmup.jit_warmup import kernel_launcher
+from vllm.model_executor.warmup.jit_warmup_triton_helper import LaunchSpec, TritonWarmupTensor
 from vllm.triton_utils import tl, triton
+
+from vllm_ascend.ops.triton.ascend_jit_warmup import AscendTritonJitKernel
+from vllm_ascend.ops.triton.triton_utils import get_aicore_num, init_device_properties_triton
 
 
 @triton.jit
@@ -354,21 +363,289 @@ def mm_batch_invariant(a, b):
     return matmul_persistent(a, b)
 
 
-def bmm_batch_invariant(a, b, *, out=None):
-    # Batched matrix multiply: (B, M, K) x (B, K, N) -> (B, M, N)
-    # Process each batch separately with our persistent kernel
-    if a.ndim == 3 and b.ndim == 3:
-        results = []
-        for i in range(a.shape[0]):
-            results.append(matmul_persistent(a[i], b[i]))
-        result = torch.stack(results, dim=0)
+_BMM_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+# Keep BLOCK_K fixed across all tile shapes so every output element accumulates
+# along K in the exact same reduction order, preserving bitwise batch invariance.
+_BMM_BLOCK_K = 64
+_BMM_TILES = ((16, 128), (32, 128), (64, 128), (128, 128), (128, 64))
+# Compact tile for the general strided fallback so non-constant inner strides stay
+# within Ascend Unified Buffer multi-buffer limits.
+_BMM_STRIDED_TILE = (16, 32)
 
-        if out is not None:
-            out.copy_(result)
-            return out
-        return result
+
+@triton.jit
+def _bmm_load(ptrs, mask, row_stride, col_stride, ROWS: tl.constexpr, COLS: tl.constexpr, STRIDED: tl.constexpr):
+    # Flatten 2D loads when an inner matrix stride is zero (broadcast views) to avoid
+    # Ascend 2D DMA zero-stride faults.
+    if STRIDED and ((row_stride == 0) | (col_stride == 0)):
+        flat = tl.load(tl.reshape(ptrs, (ROWS * COLS,)), tl.reshape(mask, (ROWS * COLS,)), other=0.0)
+        values = tl.reshape(flat, (ROWS, COLS))
     else:
+        values = tl.load(ptrs, mask, other=0.0)
+    return values
+
+
+@triton.jit(
+    do_not_specialize=[
+        "M",
+        "N",
+        "K",
+        "total_tiles",
+        "stride_ab",
+        "stride_am",
+        "stride_ak",
+        "stride_bb",
+        "stride_bk",
+        "stride_bn",
+        "stride_cb",
+        "stride_cm",
+        "stride_cn",
+    ],
+    do_not_specialize_on_alignment=["a_ptr", "b_ptr", "c_ptr"],
+)
+def _bmm_persistent_kernel(
+    a_ptr,
+    b_ptr,
+    c_ptr,
+    M,
+    N,
+    K,
+    total_tiles,
+    stride_ab,
+    stride_am,
+    stride_ak,
+    stride_bb,
+    stride_bk,
+    stride_bn,
+    stride_cb,
+    stride_cm,
+    stride_cn,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    TRANSPOSE_B: tl.constexpr,
+    STRIDED: tl.constexpr,
+    LARGE_OFFSET: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    grid_size = tl.num_programs(0)
+    num_m = tl.cdiv(M, BLOCK_M)
+    num_n = tl.cdiv(N, BLOCK_N)
+    index_type: tl.constexpr = tl.int64 if LARGE_OFFSET else tl.int32
+    # Pin unit inner strides as compile-time constants on the dense fast paths so the
+    # Ascend Triton compiler emits vectorized contiguous loads without extra UB buffering.
+    if not STRIDED:
+        stride_ak = 1
+        if TRANSPOSE_B:
+            stride_bk = 1
+        else:
+            stride_bn = 1
+    for tile_id in range(pid, total_tiles, grid_size):
+        pid_b = (tile_id // num_n // num_m).to(index_type)
+        pid_m = (tile_id // num_n % num_m).to(index_type)
+        pid_n = (tile_id % num_n).to(index_type)
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        offs_k = tl.arange(0, BLOCK_K).to(index_type)
+        a_base = a_ptr + pid_b * stride_ab + offs_m[:, None] * stride_am
+        b_base = b_ptr + pid_b * stride_bb + offs_n[None, :] * stride_bn
+        acc = tl.zeros((BLOCK_M, BLOCK_N), tl.float32)
+        for k in range(0, K, BLOCK_K):
+            kk = offs_k + k
+            a = _bmm_load(
+                a_base + kk[None, :] * stride_ak,
+                (offs_m[:, None] < M) & (kk[None, :] < K),
+                stride_am,
+                stride_ak,
+                BLOCK_M,
+                BLOCK_K,
+                STRIDED,
+            )
+            b = _bmm_load(
+                b_base + kk[:, None] * stride_bk,
+                (kk[:, None] < K) & (offs_n[None, :] < N),
+                stride_bk,
+                stride_bn,
+                BLOCK_K,
+                BLOCK_N,
+                STRIDED,
+            )
+            acc = tl.dot(a, b, acc, input_precision="ieee")
+        c_base = c_ptr + pid_b * stride_cb
+        result = acc.to(c_ptr.dtype.element_ty)
+        # Ascend 2D tl.store requires a unit inner stride; transpose when columns are
+        # contiguous along M, and fall back to a flat 1D scatter store for arbitrary strides.
+        if not STRIDED or stride_cn == 1:
+            ptrs = c_base + offs_m[:, None] * stride_cm + offs_n[None, :]
+            tl.store(ptrs, result, (offs_m[:, None] < M) & (offs_n[None, :] < N))
+        elif stride_cm == 1:
+            transposed = c_base + offs_n[:, None] * stride_cn + offs_m[None, :]
+            tl.store(transposed, tl.trans(result), (offs_n[:, None] < N) & (offs_m[None, :] < M))
+        else:
+            idx = tl.arange(0, BLOCK_M * BLOCK_N).to(index_type)
+            rows = pid_m * BLOCK_M + idx // BLOCK_N
+            cols = pid_n * BLOCK_N + idx % BLOCK_N
+            scattered = c_base + rows * stride_cm + cols * stride_cn
+            tl.store(scattered, tl.reshape(result, (BLOCK_M * BLOCK_N,)), (rows < M) & (cols < N))
+
+
+def _bmm_large_offset(shape: tuple[int, ...], stride: tuple[int, ...]) -> bool:
+    # Account for padded tile lanes up to the largest tile extent (128) along matrix axes
+    # so masked tail pointer arithmetic never overflows signed 32-bit offsets.
+    padded = (shape[0], triton.cdiv(shape[1], 128) * 128, triton.cdiv(shape[2], 128) * 128)
+    return sum((s - 1) * abs(st) for s, st in zip(padded, stride) if s > 0) >= (1 << 31)
+
+
+def _bmm_strides(stride: tuple[int, ...], rows: int, cols: int) -> tuple[int, ...]:
+    # Normalize unused strides on singleton matrix dimensions to positive canonical values.
+    # Valid indices along a size-1 axis are always 0, while passing stride 0 to 2D Ascend
+    # FIXP stores triggers a hardware parameter error.
+    if rows != 1 and cols != 1:
+        return stride
+    return stride[0], max(cols, 1) if rows == 1 else stride[1], 1 if cols == 1 else stride[2]
+
+
+class BmmBatchInvariantKernel(AscendTritonJitKernel["BmmBatchInvariantKernel.CompileKey"]):
+    kernel = _bmm_persistent_kernel
+    bind_launch_inputs = False
+
+    @dataclass(frozen=True)
+    class CompileKey:
+        dtype: torch.dtype
+        block_m: int
+        block_n: int
+        transpose_b: bool = False
+        strided: bool = False
+        large_offset: bool = False
+
+    @classmethod
+    @lru_cache(maxsize=128)
+    def _select_key(cls, dtype, batch, m, k, n, a_stride, b_stride, out_stride, cores) -> CompileKey:
+        large = (
+            _bmm_large_offset((batch, m, k), a_stride)
+            or _bmm_large_offset((batch, k, n), b_stride)
+            or _bmm_large_offset((batch, m, n), out_stride)
+        )
+        a_dense = a_stride[2] == 1 and a_stride[1] > 0
+        b_dense = b_stride[2] == 1 and b_stride[1] > 0
+        b_transposed = b_stride[1] == 1 and b_stride[2] > 0
+        if large or not a_dense or not (b_dense or b_transposed) or out_stride[2] != 1:
+            return cls.CompileKey(dtype, *_BMM_STRIDED_TILE, strided=True, large_offset=large)
+        # Split M into smaller power-of-two tiles when doing so fits within the same
+        # AI-Core wave count, improving core utilization for small-M decode and low-batch shapes.
+        columns = batch * triton.cdiv(n, 128)
+        waves = triton.cdiv(columns * triton.cdiv(m, 128), cores)
+        rows_per_tile = triton.cdiv(m, waves * cores // columns)
+        block_m = max(16, triton.next_power_of_2(rows_per_tile))
+        block_n = 64 if n <= 64 and block_m == 128 else 128
+        return cls.CompileKey(dtype, block_m, block_n, transpose_b=not b_dense)
+
+    def get_warmup_keys(self, vllm_config) -> list[CompileKey]:
+        dtype = vllm_config.model_config.dtype
+        if dtype not in _BMM_DTYPES:
+            return []
+        return [
+            *(self.CompileKey(dtype, m, n, transpose_b=t) for t in (False, True) for m, n in _BMM_TILES),
+            *(self.CompileKey(dtype, *_BMM_STRIDED_TILE, strided=True, large_offset=large) for large in (False, True)),
+        ]
+
+    def warmup_inputs(self, compile_key: CompileKey) -> dict[str, Any]:
+        m, n, k = compile_key.block_m, compile_key.block_n, _BMM_BLOCK_K
+        dtype = compile_key.dtype
+        return dict(
+            a=TritonWarmupTensor(dtype, shape=(1, m, k)),
+            b=TritonWarmupTensor(dtype, shape=(1, k, n), strides=(k * n, 1, k) if compile_key.transpose_b else None),
+            out=TritonWarmupTensor(dtype, shape=(1, m, n)),
+            key=compile_key,
+            cores=1,
+        )
+
+    @kernel_launcher
+    def __call__(
+        self, a: torch.Tensor, b: torch.Tensor, out: torch.Tensor, cores: int, key: CompileKey | None = None
+    ) -> LaunchSpec:
+        batch, m, k = a.shape
+        n = b.shape[2]
+        a_stride = _bmm_strides(a.stride(), m, k)
+        b_stride = _bmm_strides(b.stride(), k, n)
+        out_stride = _bmm_strides(out.stride(), m, n)
+        if key is None:
+            key = self._select_key(a.dtype, batch, m, k, n, a_stride, b_stride, out_stride, cores)
+        total_tiles = batch * triton.cdiv(m, key.block_m) * triton.cdiv(n, key.block_n)
+        grid_size = min(total_tiles, cores, 65535)
+        return (grid_size,), dict(
+            a_ptr=a,
+            b_ptr=b,
+            c_ptr=out,
+            M=m,
+            N=n,
+            K=k,
+            total_tiles=total_tiles,
+            stride_ab=a_stride[0],
+            stride_am=a_stride[1],
+            stride_ak=a_stride[2] if key.strided else None,
+            stride_bb=b_stride[0],
+            stride_bk=None if key.transpose_b else b_stride[1],
+            stride_bn=b_stride[2] if key.strided or key.transpose_b else None,
+            stride_cb=out_stride[0],
+            stride_cm=out_stride[1],
+            stride_cn=out_stride[2] if key.strided else None,
+            BLOCK_M=key.block_m,
+            BLOCK_N=key.block_n,
+            BLOCK_K=_BMM_BLOCK_K,
+            TRANSPOSE_B=key.transpose_b,
+            STRIDED=key.strided,
+            LARGE_OFFSET=key.large_offset,
+        )
+
+
+_BMM_BATCH_INVARIANT_KERNEL = BmmBatchInvariantKernel()
+
+
+def register_bmm_batch_invariant_warmup(vllm_config) -> None:
+    _BMM_BATCH_INVARIANT_KERNEL.register_warmup(vllm_config)
+
+
+def bmm_batch_invariant(a: torch.Tensor, b: torch.Tensor, *, out: torch.Tensor | None = None) -> torch.Tensor:
+    """Batch-invariant 3D batched matrix multiplication ``a @ b`` on NPU."""
+    if a.ndim != 3 or b.ndim != 3:
         raise ValueError(f"bmm_batch_invariant expects 3D tensors, got shapes {a.shape} and {b.shape}")
+    batch, m, k = a.shape
+    if batch != b.shape[0] or k != b.shape[1]:
+        raise ValueError(f"bmm batch and contracting dimensions must match, got {a.shape} and {b.shape}")
+    if a.dtype != b.dtype or a.device != b.device:
+        raise ValueError("bmm inputs must have the same dtype and device")
+    if a.dtype not in _BMM_DTYPES:
+        raise NotImplementedError(f"Unsupported bmm dtype {a.dtype}")
+    shape = (batch, m, b.shape[2])
+    if out is not None and (
+        not isinstance(out, torch.Tensor) or out.shape != shape or out.dtype != a.dtype or out.device != a.device
+    ):
+        raise ValueError(f"bmm out must have shape {shape}, dtype {a.dtype} and device {a.device}")
+    result = a.new_empty(shape) if out is None else out
+    if result.numel() == 0:
+        return result
+    if out is not None and any(size > 1 and stride == 0 for size, stride in zip(shape, out.stride())):
+        raise ValueError("bmm out cannot have overlapping elements")
+    if k == 0:
+        return result.zero_()
+    # Avoid overwriting unread input elements when the caller supplies an aliased output buffer.
+    if out is not None and (torch._C._overlaps(out, a) or torch._C._overlaps(out, b)):
+        result = a.new_empty(shape)
+
+    init_device_properties_triton()
+    cores = get_aicore_num()
+    x, y, dst = a, b, result
+    # For single-column outputs (N == 1), compute (b^T @ a^T)^T so the wide M dimension
+    # maps onto BLOCK_N=128 tiles instead of underutilized 1-column N tiles.
+    if shape[2] == 1 and b.stride(1) == a.stride(2) == result.stride(1) == 1:
+        x, y, dst = b.transpose(1, 2), a.transpose(1, 2), result.transpose(1, 2)
+    _BMM_BATCH_INVARIANT_KERNEL(x, y, dst, cores)
+    return result if out is None or result is out else out.copy_(result)
+
+
+def bmm_out_batch_invariant(a: torch.Tensor, b: torch.Tensor, *, out: torch.Tensor) -> torch.Tensor:
+    return bmm_batch_invariant(a, b, out=out)
 
 
 def addmm_batch_invariant(input_, a, b, *, beta=1, alpha=1):

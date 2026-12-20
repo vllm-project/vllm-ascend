@@ -18,6 +18,7 @@ from tests.ut.model_executor.warmup.helpers import (
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.ops.triton import rms_norm
+from vllm_ascend.ops.triton.batch_invariant.matmul import _BMM_BATCH_INVARIANT_KERNEL
 from vllm_ascend.ops.triton.dcp import dcp_a2a, dcp_warmup
 from vllm_ascend.ops.triton.dcp.dcp_jit import DcpJitKernel
 
@@ -58,6 +59,24 @@ def test_skips_when_jit_warmup_disabled():
     registry.warmup = MagicMock()
     kw.kernel_warmup(worker)
     registry.warmup.assert_not_called()
+
+
+@patch.object(kw, "HAS_TRITON", True)
+@pytest.mark.parametrize("enabled", [False, True])
+def test_batch_invariant_bmm_warmup(enabled):
+    worker, registry = _make_worker()
+    registry.warmup = MagicMock()
+    with patch.object(kw.envs, "VLLM_BATCH_INVARIANT", enabled):
+        kw.kernel_warmup(worker)
+    assert len(registry) == int(enabled)
+    assert registry.warmup.call_count == int(enabled)
+    if enabled:
+        kernel = _BMM_BATCH_INVARIANT_KERNEL
+        [(args, kwargs)] = registry._registrations[kernel]
+        keys = kernel.get_warmup_keys(*args, **kwargs)
+        assert keys
+        for key in keys:
+            inspect.signature(kernel.__call__).bind(**kernel.warmup_inputs(key))
 
 
 @patch.object(kw, "HAS_TRITON", True)
