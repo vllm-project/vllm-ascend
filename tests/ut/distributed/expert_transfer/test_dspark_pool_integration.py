@@ -356,6 +356,7 @@ def test_existing_batch_hook_clears_stale_pool_before_a_failed_forward(load_hook
             # This isolated runner owns no delayed-D2H buffers.
             "d2h_retire": lambda *args: None,
             "vllm_version_is": vllm_version_is,
+            "get_routed_experts_capturer": lambda _: None,
         },
     )
     runner = runner_class()
