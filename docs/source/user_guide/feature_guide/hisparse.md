@@ -134,6 +134,12 @@ to the colocated example with `HiSparseConnector`, PCP=1 and PP=1.
   draft attention layer. The first draft pass selects rows. The next two
   reuse the source IDs and destination slots of the accepted row.
 
+On Ascend 950 the private pinned Host pool is allocated on CPUs local to
+the NPU when the worker's CPU mask permits it. The worker restores its CPU
+affinity after allocation. MemFabric and shared pools keep their existing
+placement. Set `enable_cpu_binding` to `false` in `--additional-config` to
+disable CPU binding.
+
 Check a complete pure decode step on GLM-5.2 with MTP3. With both options
 enabled, expect 22 calls each to `HisparsePreparePlan`,
 `HisparseFusedQuantLightningIndexerHit` and `HisparseFindEvict`, plus

@@ -63,7 +63,7 @@ def is_arm_cpu() -> bool:
     return False
 
 
-def execute_command(cmd: list[str]) -> tuple[str, int]:
+def execute_command(cmd: list[str], *, timeout: float = 1000) -> tuple[str, int]:
     # Force a C locale so subprocess output remains parseable on localized OSes.
     env = os.environ.copy()
     env["LC_ALL"] = "C"
@@ -71,7 +71,7 @@ def execute_command(cmd: list[str]) -> tuple[str, int]:
     env["LC_MESSAGES"] = "C"
     with subprocess.Popen(cmd, shell=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env) as p:
         try:
-            out, _ = p.communicate(timeout=1000)
+            out, _ = p.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
             p.kill()
             out, _ = p.communicate()
@@ -208,18 +208,19 @@ class DeviceInfo:
                     return self.expand_cpu_list(line.split()[1])
         raise RuntimeError("Can not found specific 'Cpus_allowed_list' in the '/proc/self/status' file.")
 
-    def parse_topo_affinity(self) -> dict[int, list[int]]:
+    @classmethod
+    def parse_topo_affinity(cls, *, timeout: float = 1000) -> dict[int, list[int]]:
+        """Read just the topology, including before worker CPU pools have been built."""
         affinity: dict[int, list[int]] = {}
-        affinity_message, _ = execute_command(["npu-smi", "info", "-t", "topo"])
+        affinity_message, status = execute_command(["npu-smi", "info", "-t", "topo"], timeout=timeout)
+        if status:
+            return affinity
         for line in affinity_message.splitlines():
-            if line.startswith("NPU"):
-                parts = line.split()
-                npu_match = re.fullmatch(r"NPU(\d+)", parts[0])
-                if not npu_match:
-                    continue
+            parts = line.split()
+            if len(parts) >= 2 and (npu_match := re.fullmatch(r"NPU(\d+)", parts[0])):
                 last_part = parts[-1]
-                if self.is_cpu_list(last_part):
-                    affinity[int(npu_match.group(1))] = self.expand_cpu_list(last_part)
+                if cls.is_cpu_list(last_part):
+                    affinity[int(npu_match.group(1))] = cls.expand_cpu_list(last_part)
         return affinity
 
 
