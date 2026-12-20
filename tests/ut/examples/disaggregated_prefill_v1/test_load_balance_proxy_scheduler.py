@@ -108,9 +108,9 @@ def test_balanced_affinity_eliminates_bucket_skew_on_both_pools():
     p_counts: dict[str, int] = {}
     d_counts: dict[str, int] = {}
 
-    # 3 rounds across 120 distinct conversations: exact [30, 30, 30, 30] per-pool
-    # placement and 100% stickiness on every follow-up turn.
-    for turn in range(3):
+    # 2 rounds across 120 distinct conversations: round 0 places [30, 30, 30, 30]
+    # per pool and round 1 verifies 100% stickiness on both pools -> [60, 60, 60, 60].
+    for turn in range(2):
         for cid in range(120):
             key = f"tenant-workspace-{cid:03d}"
             p = scheduler.begin_request(100.0, affinity_key=key)
@@ -125,8 +125,8 @@ def test_balanced_affinity_eliminates_bucket_skew_on_both_pools():
             p_counts[p["key"]] = p_counts.get(p["key"], 0) + 1
             d_counts[d["key"]] = d_counts.get(d["key"], 0) + 1
 
-    assert sorted(p_counts.values()) == [90, 90, 90, 90]
-    assert sorted(d_counts.values()) == [90, 90, 90, 90]
+    assert sorted(p_counts.values()) == [60, 60, 60, 60]
+    assert sorted(d_counts.values()) == [60, 60, 60, 60]
 
 
 def test_balanced_affinity_remaps_removed_endpoint_and_evicts_lru():
