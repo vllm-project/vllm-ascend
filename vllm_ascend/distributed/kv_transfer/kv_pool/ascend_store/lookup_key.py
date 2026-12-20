@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import json
 import threading
-from typing import TYPE_CHECKING
+from collections.abc import Iterator, Sequence
+from typing import TYPE_CHECKING, Any
 
 import vllm.envs as envs
 import zmq
@@ -18,7 +19,12 @@ from vllm.utils.network_utils import make_zmq_socket
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
 
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator import (
+    AscendStoreCoordinator,
+    ExternalCachedBlockPool,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import StoreLookupResult, TailKeyBoundary
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_keys import block_hash_to_bytes, block_hash_to_str
 
 if TYPE_CHECKING:
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import BaseKVPoolWorker
@@ -30,6 +36,75 @@ SHARED_MTP_LOOKUP_MSG = b"shared_mtp_lookup"
 
 
 DESCRIBE_SHARED_GROUPS_MSG = b"ascend_shared_groups_v1"
+
+
+def iter_present_lookup_candidates(store: Any, keys: list[str], variant_counts: list[int]) -> Iterator[int]:
+    """Yield a candidate's index when all of its rank keys exist."""
+    if not keys:
+        return
+    values = store.exists(keys)
+    if values is None or len(values) != len(keys):
+        raise ValueError("Incomplete Store existence response")
+    offset = 0
+    for index, count in enumerate(variant_counts):
+        end = offset + count
+        if count and all(value == 1 for value in values[offset:end]):
+            yield index
+        offset = end
+
+
+def lookup_partial_hashes(
+    coordinator: AscendStoreCoordinator,
+    hashes: Sequence[BlockHash],
+    token_len: int,
+    hbm_hit_tokens: int,
+    prefixes: dict[int, list[str]],
+    store: Any,
+    kv_role: str,
+) -> StoreLookupResult:
+    """Resolve a recoverable prefix and its page keys for local and RPC lookups."""
+    hash_block_size = coordinator.hash_block_size
+    hashes = hashes[: token_len // hash_block_size]
+    keys: list[str] = []
+    candidates, counts = [], []
+    for group in coordinator.cacheable_group_ids:
+        for value in hashes:
+            digest = block_hash_to_str(value)
+            keys.extend(prefix + digest for prefix in prefixes[group])
+            candidates.append((group, block_hash_to_bytes(value)))
+            counts.append(len(prefixes[group]))
+    if not keys:
+        return StoreLookupResult(0)
+    present = {candidates[i] for i in iter_present_lookup_candidates(store, keys, counts)}
+    pool = ExternalCachedBlockPool(
+        hash_block_size, present, num_hash_lookahead_tokens=coordinator.num_hash_lookahead_tokens
+    )
+    # Match _skips_eagle_block_drop for dedicated Prefill so the GDN
+    # checkpoint stays recoverable. Under MultiConnector, HBM/GDN use
+    # the process-wide roles and this worker sees the AscendStore child role.
+    hit = coordinator.find_partial_hit_tokens(
+        hashes,
+        token_len,
+        pool,
+        hbm_hit_tokens=hbm_hit_tokens,
+        apply_eagle=kv_role != "kv_producer",
+    )
+    if hit <= hbm_hit_tokens:
+        return StoreLookupResult(hit)
+    boundaries = []
+    hit_index = hit // hash_block_size - 1
+    for group in coordinator.cacheable_group_ids:
+        page = coordinator.group_effective_block_sizes[group]
+        # A later key in this page can contain all Attention bytes
+        # needed at hit. Mamba managers require an exact state key.
+        page_end = min(((hit - 1) // page + 1) * page // hash_block_size, len(hashes))
+        for index in range(hit_index, page_end):
+            if pool.contains(group, hashes[index]):
+                boundaries.append(TailKeyBoundary(group, (index + 1) * hash_block_size))
+                break
+        else:
+            raise ValueError(f"No recoverable tail value for group {group} at {hit}")
+    return StoreLookupResult(hit, tuple(boundaries))
 
 
 def validate_shared_groups(description, group_count):

@@ -515,7 +515,7 @@ class TestMooncakeHybrid(unittest.TestCase):
         scheduler.cache_coordinator.find_reachable_hit_tokens.side_effect = lookup
         scheduler.store_scheduler.batch_is_readable.side_effect = [[True, True], [True, False]]
         req = SimpleNamespace(request_id="r", block_hashes=[b"h0", b"h1"])
-        self.assertEqual(scheduler._lookup_layerwise_with_coordinator(req, 32), 0)
+        self.assertEqual(scheduler._lookup_with_coordinator(req, 32), 0)
         scheduler.store_scheduler.batch_is_exist.assert_not_called()
         scheduler.store_scheduler.batch_get_key_info.assert_not_called()
         keys = scheduler.store_scheduler.batch_is_readable.call_args_list[0].args[0]

@@ -1,4 +1,6 @@
 from abc import ABC, abstractmethod
+from collections.abc import Sequence
+from functools import cached_property
 from typing import Any
 
 from vllm.config import VllmConfig
@@ -7,6 +9,7 @@ from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
+from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager, RSWAManager, SlidingWindowManager
 from vllm.v1.kv_cache_interface import (
@@ -16,19 +19,36 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
 
+from vllm_ascend.ascend_config import KVPPConfig
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
     resolve_backend,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_layerwise import (
+    get_pp_group_owner_stages,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import (
     PoolCachePolicy,
+    get_group_cache_family,
+    get_sharded_mamba_group_ids,
     infer_group_cache_families,
     infer_tp_mismatch_info,
     uses_hybrid_kv_cache,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator import AscendStoreCoordinator
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout import has_hisparse_cache_layout
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout import (
+    build_pool_key_namespace,
+    has_hisparse_cache_layout,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.in_flight_save_blocks import InFlightSaveBlockTracker
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key import LookupKeyClient
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import (
+    KeyHeadMode,
+    group_lookup_key_coordinates,
+)
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key import (
+    LookupKeyClient,
+    iter_present_lookup_candidates,
+    lookup_partial_hashes,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     AscendConnectorMetadata,
     AscendStoreKVConnectorWorkerMetadata,
@@ -36,6 +56,12 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     LoadSpec,
     ReqMeta,
     StoreLookupResult,
+)
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_keys import (
+    KeyMetadata,
+    PoolKey,
+    block_hash_to_str,
+    get_block_hashes,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.request_state import (
     RequestTracker,
@@ -91,6 +117,11 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
             else [0]
         )
         self.kv_cache_group_families = infer_group_cache_families(kv_cache_groups, self.compress_ratios, self.hf_config)
+        self.sharded_mamba_group_ids = get_sharded_mamba_group_ids(kv_cache_config)
+        self.kvpp_size = (
+            KVPPConfig.from_vllm_config(vllm_config).size if getattr(vllm_config, "additional_config", None) else 1
+        )
+        self._align_groups: set[int] = set()
         self.num_mamba_speculative_blocks_by_group = {} if self.capacity_only else self._infer_mamba_groups()
         kv_event_config = vllm_config.kv_events_config
         self.enable_kv_events = bool(kv_event_config and kv_event_config.enable_kv_cache_events)
@@ -141,6 +172,7 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
             use_hybrid=self.use_hybrid,
         )
         self.tp_mismatch = tp_mismatch_info.enabled
+        self.effective_tp_size = tp_mismatch_info.effective_tp_size
         self.shared_pool_enabled = "store_tp_size" in extra_config
 
         if backend_class is None:
@@ -237,6 +269,7 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
                 raise NotImplementedError(
                     "AscendStore requires prefix caching for Mamba layers. Start vLLM with --enable-prefix-caching."
                 )
+            self._align_groups.add(group_id)
             if self.use_hybrid:
                 num_mamba_speculative_blocks_by_group[group_id] = params.num_speculative_blocks
         return num_mamba_speculative_blocks_by_group
@@ -249,6 +282,81 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
         if (self.use_eagle and not self.num_hash_lookahead_tokens) or self._requires_aligned_state:
             return self._floor_to_cache_transfer_granularity(limit)
         return limit
+
+    @abstractmethod
+    def _query_blocks(self, group_id: int, hashes: Sequence[BlockHash | str]) -> list[bool]:
+        """Return one hit per logical block, requiring every physical shard."""
+        ...
+
+    def _lookup_with_coordinator(self, request: "Request", token_len: int, num_computed_tokens: int = 0) -> int:
+        """Probe reachable group blocks and let the cache managers select a common prefix."""
+        coordinator = self.cache_coordinator
+        assert coordinator is not None
+
+        def query_group_hits(
+            group_id: int,
+            group_block_hashes: Sequence[BlockHash | str],
+            lookup_mask: Sequence[bool] | None,
+        ) -> list[BlockHash | str]:
+            size = self.grouped_block_size[group_id]
+            if token_len % size and not self.use_layerwise:
+                # A bounded lookup can end inside a stored page. Keep its terminal
+                # hash if available, without extending the coordinator's reuse limit.
+                end = cdiv(token_len, size) * size // self.hash_block_size
+                group_block_hashes = get_block_hashes(request.block_hashes[:end], size, self.hash_block_size)
+            allowed_hashes: list[BlockHash | str] = []
+            local_blocks = num_computed_tokens // size
+            for block_idx, block_hash in enumerate(group_block_hashes):
+                if block_idx < local_blocks:
+                    continue
+                if lookup_mask is not None and not (block_idx < len(lookup_mask) and lookup_mask[block_idx]):
+                    continue
+                allowed_hashes.append(block_hash)
+            block_hits = self._query_blocks(group_id, allowed_hashes)
+            return [block_hash for block_hash, hit in zip(allowed_hashes, block_hits) if hit]
+
+        return coordinator.find_reachable_hit_tokens(
+            request.block_hashes,
+            token_len,
+            query_group_hits,
+            log_context=f"hit_check: req={request.request_id}",
+            hbm_hit_tokens=num_computed_tokens,
+        )
+
+    def _query_contiguous_group_hits(
+        self,
+        request: "Request",
+        token_len: int,
+        group_block_sizes: Sequence[int],
+        skip_tokens: int,
+    ) -> list[tuple[int, int, int]]:
+        """Return (hit tokens, hit blocks, probed blocks) for each group."""
+        num_hash_blocks = token_len // self.hash_block_size
+        block_hashes_to_check = request.block_hashes[:num_hash_blocks]
+        results: list[tuple[int, int, int]] = []
+
+        for group_id, effective_block_size in enumerate(group_block_sizes):
+            group_block_hashes = get_block_hashes(block_hashes_to_check, effective_block_size, self.hash_block_size)
+            query_start_block = min(skip_tokens // effective_block_size, len(group_block_hashes))
+            group_block_hashes = group_block_hashes[query_start_block:]
+            if not group_block_hashes:
+                # Nothing left to probe: the skipped prefix stands as the hit.
+                results.append((query_start_block * effective_block_size, query_start_block, 0))
+                continue
+
+            block_hits = self._query_blocks(group_id, group_block_hashes)
+            # Align-state checkpoints can have gaps before the last valid state.
+            num_hit_blocks = 0
+            for index, hit in enumerate(block_hits, 1):
+                if hit:
+                    num_hit_blocks = index
+                elif self.use_layerwise or group_id not in self._align_groups:
+                    break
+
+            hit_blocks = query_start_block + num_hit_blocks
+            results.append((hit_blocks * effective_block_size, hit_blocks, len(group_block_hashes)))
+
+        return results
 
     def _max_pool_prefix_tokens(self, num_prompt_tokens: int, reuse_limit: int | None = None) -> int:
         token_len = max(0, num_prompt_tokens - self.vllm_config.num_hash_lookahead_tokens)
@@ -1067,6 +1175,69 @@ class KVPoolScheduler(BaseKVPoolScheduler):
         # The store job owns exact block refs, so request cleanup need not wait.
         return False
 
+    @cached_property
+    def _lookup_prefixes(self) -> dict[int, list[str]] | None:
+        """Build the physical key prefixes once, using the same rank layout as the writers."""
+        if self.shared_pool_enabled or self.backend_name not in ("mooncake", "memcache"):
+            return None
+        if has_hisparse_cache_layout(self.kv_cache_config):
+            # Only workers have the tensor block strides used in HiSparse keys.
+            return None
+        owners = get_pp_group_owner_stages(self.kv_cache_config, self.pp_size)
+        if self.pp_size > 1 and not all(group in owners for group in self.cacheable_group_ids):
+            # Older configurations only expose PP ownership to workers.
+            return None
+        kvpp = self.kvpp_size > 1
+        namespace = build_pool_key_namespace(
+            self.vllm_config, self.kv_cache_config, self.dcp_size, self.cache_transfer_granularity
+        )
+        prefixes = {}
+        for group in self.cacheable_group_ids:
+            if group in self.sharded_mamba_group_ids:
+                mode = KeyHeadMode.TP_PCP_IDX
+            elif group in self._align_groups:
+                mode = KeyHeadMode.TP_RANK
+            else:
+                mode = KeyHeadMode.PCP_TP_IDX if kvpp else KeyHeadMode.TP_STEP
+            if self.tp_mismatch:
+                ranks = [(head, dcp) for dcp in range(self.dcp_size) for head in range(self.effective_tp_size)]
+            else:
+                ranks = group_lookup_key_coordinates(mode, self.tp_size, self.pcp_size, self.dcp_size, self.put_step)
+            family = get_group_cache_family(self.kv_cache_group_families, group)
+            prefixes[group] = [
+                PoolKey(KeyMetadata(namespace, head, dcp, stage, group, cache_family=family), "").to_string()
+                for stage in owners.get(group, (0,))
+                for head, dcp in ranks
+            ]
+        return prefixes
+
+    def _query_blocks(self, group_id: int, hashes: Sequence[BlockHash | str]) -> list[bool]:
+        assert self._lookup_prefixes is not None
+        prefixes = self._lookup_prefixes[group_id]
+        keys = [prefix + digest for digest in map(block_hash_to_str, hashes) for prefix in prefixes]
+        hits = [False] * len(hashes)
+        for index in iter_present_lookup_candidates(self.store_scheduler, keys, [len(prefixes)] * len(hashes)):
+            hits[index] = True
+        return hits
+
+    def _lookup_store(self, request: Request, token_len: int, num_computed_tokens: int) -> StoreLookupResult:
+        coordinator = self.cache_coordinator
+        if coordinator is None:
+            hit, _, _ = self._query_contiguous_group_hits(request, token_len, [self._block_size], 0)[0]
+            return StoreLookupResult(self._floor_to_cache_transfer_granularity(hit))
+        if coordinator.enable_partial_hash_hits:
+            assert self._lookup_prefixes is not None
+            return lookup_partial_hashes(
+                coordinator,
+                request.block_hashes,
+                token_len,
+                num_computed_tokens,
+                self._lookup_prefixes,
+                self.store_scheduler,
+                self.kv_role,
+            )
+        return StoreLookupResult(self._lookup_with_coordinator(request, token_len, num_computed_tokens))
+
     def _lookup_external_hit_tokens(
         self, request: Request, num_computed_tokens: int, reuse_limit: int | None = None
     ) -> StoreLookupResult | None:
@@ -1089,6 +1260,12 @@ class KVPoolScheduler(BaseKVPoolScheduler):
             token_len = min(token_len, reuse_limit)
         if token_len < self.cache_transfer_granularity or num_computed_tokens >= token_len:
             return None
+        if self._lookup_prefixes is not None:
+            try:
+                return self._lookup_store(request, token_len, num_computed_tokens)
+            except Exception:
+                logger.exception("KV pool scheduler lookup failed for request %s", request.request_id)
+                return StoreLookupResult(0)
         if self.client is None or self.client.closed:
             self.client = LookupKeyClient(self.vllm_config)
         kwargs = {}
