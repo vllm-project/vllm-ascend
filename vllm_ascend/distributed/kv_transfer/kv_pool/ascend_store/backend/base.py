@@ -14,6 +14,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import Buff
 
 # QoS range supported by the pooled KV store backends. A larger value
 # means a higher transfer priority.
+QOS_DEFAULT = 4
 QOS_VALUE_MIN = 0
 QOS_VALUE_MAX = 7
 QOS_WARNING_THRESHOLD = 4
