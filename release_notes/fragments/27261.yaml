@@ -1,0 +1,7 @@
+pr: 27261
+entries:
+  - category: bugfix
+    text: >-
+      Rebase 2 MiB-aligned KV cache slices to zero `storage_offset` and exact
+      storage size via zero-copy DLPack so `npugraph_ex` static-kernel caches
+      hit across restarts when KV transfer is enabled.
