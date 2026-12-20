@@ -31,6 +31,9 @@ _SORT_BUFFER_LIMIT_BYTES = 768 * 1024
 # Bound sequential writes per tile on the arch22 decode path.
 _BATCH_INVALIDATE_MAX_WRITES = 64
 _BATCH_INVALIDATE_TILE = 2048
+# Limit the wide A5 direct scan to the tuned (Hot slots, state rows, groups) layout.
+_A5_WIDE_SCAN_LAYOUT = (14336, 60, 22)
+_A5_WIDE_SCAN_MAX_WRITES = 48
 
 
 def _load_resolver():
@@ -394,7 +397,8 @@ class HiSparseNPUOps:
             return
         if region_stride == 0 or num_state_rows == 0 or groups == 0:
             return
-        if not is_950() and num_tokens <= _BATCH_INVALIDATE_MAX_WRITES:
+        on_a5 = is_950()
+        if not on_a5 and num_tokens <= _BATCH_INVALIDATE_MAX_WRITES:
             invalidate_written_slots_batched[(triton.cdiv(region_stride, _BATCH_INVALIDATE_TILE), groups)](
                 group_table,
                 request_state_indices,
@@ -441,10 +445,18 @@ class HiSparseNPUOps:
                 HOT=region_stride,
                 TILE=tile,
                 STEPS=search_steps,
-                UNROLL_SEARCH=is_950(),
+                UNROLL_SEARCH=on_a5,
                 multibuffer=False,
             )
             return
+        # Keep the original sort threshold. Only the direct scan uses wider tiles.
+        if (
+            on_a5
+            and num_tokens <= _A5_WIDE_SCAN_MAX_WRITES
+            and (region_stride, num_state_rows, groups) == _A5_WIDE_SCAN_LAYOUT
+        ):
+            tile = 4096
+            hot_tiles = triton.cdiv(region_stride, tile)
         invalidate_kernel[(num_tokens, hot_tiles, groups)](
             group_table,
             request_state_indices,
