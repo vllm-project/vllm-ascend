@@ -431,6 +431,6 @@ For common environment, installation, and general parameter issues, refer to [Pu
 
 **Solution:** Enable chat template application in the evaluation configuration. For lm_eval-based multimodal tasks, set `apply_chat_template` to true.
 
-### Container Start Fails with a Glibc Version Error {: #docker-runtime-glibc-faq }
+### Container Start Fails with a glibc Version Error {: #docker-runtime-glibc-faq }
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}

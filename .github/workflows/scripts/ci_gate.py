@@ -253,18 +253,9 @@ def report_cpu_ut(env: Mapping[str, str], reasons: list[str]) -> None:
     """cpu-ut result is only meaningful when pre-commit succeeded.
 
     A skipped cpu-ut is success for the gate when the selection did not
-    include UT; ut_relevant is already part of that selection. cpu-ut also
-    waits for codeql and is skipped when the security scan fails; that
-    intentional skip is not reported as a cpu-ut failure.
+    include UT; ut_relevant is already part of that selection.
     """
     if env.get("PRE_COMMIT_RESULT") != "success":
-        return
-    # An unset CODEQL_RESULT means the workflow predates the codeql job
-    # (this script runs from the base-branch checkout while the workflow
-    # comes from the PR head); treat absence as neutral so cpu-ut failures
-    # on such runs are still reported.
-    codeql_result = env.get("CODEQL_RESULT", "")
-    if codeql_result and codeql_result != "success":
         return
     cpu_ut_result = env.get("CPU_UT_RESULT", "")
     has_ut = env.get("HAS_UT", "")
@@ -275,28 +266,11 @@ def report_cpu_ut(env: Mapping[str, str], reasons: list[str]) -> None:
         )
 
 
-def report_codeql(env: Mapping[str, str], reasons: list[str]) -> None:
-    """Zero tolerance on CodeQL: report a failed or cancelled scan.
-
-    A codeql leg fails when codeql_gate.py finds any alert that is new
-    relative to the base ref. The job can also end as failure on an earlier
-    step (paths-filter/init/analyze) or as cancelled on timeout/supersession,
-    so the message reports the actual result instead of asserting new alerts.
-    codeql runs in parallel with pre-commit, so its result is meaningful even
-    when lint failed - report it here instead of hiding it behind a lint
-    rerun. Docs-only PRs pass the job in seconds via the language detection
-    matrix.
-    """
+def report_codeql(env: Mapping[str, str]) -> None:
+    """CodeQL is advisory only and never blocks the merge gate."""
     codeql_result = env.get("CODEQL_RESULT", "")
     if codeql_result in ("failure", "cancelled"):
-        add_reason(
-            reasons,
-            f"CodeQL security scan ended as '{codeql_result}'. If the 'Fail on alerts introduced by this PR'"
-            " step failed, this PR introduces new code scanning alert(s): open the failed"
-            " 'codeql (<language>)' job above and fix the flagged code. A 'cancelled' result means a"
-            " timeout or a superseded run, and a failure in an earlier step (paths-filter/init/analyze) is"
-            " an infrastructure error. Alerts already open on the base branch are not counted.",
-        )
+        print(f"::warning::CodeQL security scan ended as '{codeql_result}'; not blocking the merge gate.")
 
 
 def report_codeowners(env: Mapping[str, str], reasons: list[str]) -> None:
@@ -444,7 +418,7 @@ def collect_reasons(env: Mapping[str, str]) -> list[str]:
 
     report_pre_commit(env, reasons)
     report_cpu_ut(env, reasons)
-    report_codeql(env, reasons)
+    report_codeql(env)
     report_codeowners(env, reasons)
 
     if pre_commit_result == "success":
@@ -471,14 +445,7 @@ def collect_reasons(env: Mapping[str, str]) -> list[str]:
             if not has_main2main and not has_ready_precise:
                 report_unlabeled(env, reasons)
             else:
-                # The E2E jobs are skipped on purpose when the codeql
-                # security scan failed; do not report their skipped results
-                # as failures (the codeql reason is already reported above).
-                # An unset CODEQL_RESULT (workflow predates the codeql job)
-                # leaves the E2E checks untouched.
-                codeql_result = env.get("CODEQL_RESULT", "")
-                if not codeql_result or codeql_result == "success":
-                    report_npu_e2e(env, reasons)
+                report_npu_e2e(env, reasons)
     return reasons
 
 

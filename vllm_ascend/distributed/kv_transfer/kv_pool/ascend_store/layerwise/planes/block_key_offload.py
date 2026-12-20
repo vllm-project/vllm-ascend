@@ -12,6 +12,8 @@ from __future__ import annotations
 from copy import copy
 from typing import TYPE_CHECKING, NamedTuple
 
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+
 from vllm_ascend.core.kv_cache_compat import UniformTypeKVCacheSpecs, get_group_layout
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import require_aligned_batch_results
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import (
@@ -84,7 +86,7 @@ def _load_entries(worker, request, group, hashes, mask):
     if running and worker.group_uses_align_state[group] and end:
         index = end - 1
         snapshot = snapshots.get(index)
-        if ids[index] == 0 or snapshot is None or snapshot.endpoint != tokens:
+        if ids[index] == NULL_BLOCK_ID or snapshot is None or snapshot.endpoint != tokens:
             raise ValueError("Mooncake recurrent restore requires its exact saved snapshot endpoint")
         return [(snapshot.key, index)]
 
@@ -97,7 +99,7 @@ def _load_entries(worker, request, group, hashes, mask):
                 continue
         elif index not in snapshots and not selected(mask, index):
             continue
-        if ids[index] == 0:
+        if ids[index] == NULL_BLOCK_ID:
             if live_window:
                 continue
             raise ValueError("Mooncake offload restore selected a null block")
@@ -145,7 +147,7 @@ def _save_entries(worker, request, view, group, hashes, snapshots, snapshot_scop
     view.partial_block_index = partial
 
     ids = request.block_ids_by_group[group]
-    if end > len(ids) or (partial is not None and (partial >= len(ids) or ids[partial] == 0)):
+    if end > len(ids) or (partial is not None and (partial >= len(ids) or ids[partial] == NULL_BLOCK_ID)):
         raise ValueError("Mooncake offload save has no allocated checkpoint or block")
     mask = request.transfer.store_masks[group] if request.transfer.store_masks is not None else None
     snapshot_start = None
@@ -158,7 +160,7 @@ def _save_entries(worker, request, view, group, hashes, snapshots, snapshot_scop
 
     entries = []
     for index in range(start, end):
-        if ids[index] == 0:
+        if ids[index] == NULL_BLOCK_ID:
             continue
         private = index >= len(hashes) or (snapshot_start is not None and index >= snapshot_start)
         masked = mask is not None and index < len(mask) and not mask[index]

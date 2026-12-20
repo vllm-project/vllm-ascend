@@ -795,11 +795,19 @@ def test_mooncake_asymmetric_kvpp_prefill_to_unified_decode(monkeypatch, li_c4, 
 
 
 def test_sfa_indexer_dsa_backends_accept_explicit_hnd_layout(monkeypatch):
+    import sys
+
     import vllm.envs as vllm_envs
     import vllm.v1.attention.backends.utils as attn_backend_utils
     from vllm.v1.attention.backends.utils import (
         get_supported_kv_cache_layouts,
         resolve_kv_cache_layout,
+    )
+
+    monkeypatch.setitem(
+        sys.modules,
+        "flash_attn_npu_3",
+        SimpleNamespace(flash_attn_with_kvcache=None, get_scheduler_metadata=None),
     )
 
     from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheBackend
