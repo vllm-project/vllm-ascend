@@ -43,7 +43,7 @@ def _swiglu_quant_single_pass_kernel(
     inv_dmax: tl.constexpr = 1.0 / DTYPE_MAX
 
     for row_idx in range(pid, total_rows, NUM_CORES):
-        row_idx_i64 = row_idx.to(tl.int64)
+        row_idx_i64 = tl.cast(row_idx, tl.int64)
         row_x_ptr = x_ptr + row_idx_i64 * TOTAL_COLS
         x1 = tl.load(row_x_ptr + c_offs, mask=c_mask, other=0.0).to(tl.float32)
         x2 = tl.load(row_x_ptr + HALF_COLS + c_offs, mask=c_mask, other=0.0).to(tl.float32)
@@ -97,7 +97,7 @@ def _swiglu_quant_tiled_kernel(
     inv_dmax: tl.constexpr = 1.0 / DTYPE_MAX
 
     for row_idx in range(pid, total_rows, NUM_CORES):
-        row_idx_i64 = row_idx.to(tl.int64)
+        row_idx_i64 = tl.cast(row_idx, tl.int64)
         row_x_ptr = x_ptr + row_idx_i64 * TOTAL_COLS
         row_out_ptr = out_ptr + row_idx_i64 * HALF_COLS
         if SCALE:

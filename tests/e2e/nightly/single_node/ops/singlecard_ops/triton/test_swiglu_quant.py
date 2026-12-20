@@ -387,15 +387,15 @@ def test_token_dispatcher_with_all_gather_quant(
         assert swiglu_limit == 0.0
         assert (group_list >= 0).all().item()
         assert group_list.sum().item() == hidden_states.shape[0]
-        result = swiglu_quant(
+        output, scale = swiglu_quant(
             hidden_states,
             group_list,
             group_list_type,
             need_quant=need_quant,
             swiglu_limit=swiglu_limit,
         )
-        _assert_quantized_result(hidden_states, *result, swiglu_limit=swiglu_limit)
-        return result
+        _assert_quantized_result(hidden_states, output, scale, swiglu_limit=swiglu_limit)
+        return output, scale
 
     # Exercise the real local kernel and verify the MLP hands it valid data.
     with patch(
