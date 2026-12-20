@@ -349,11 +349,13 @@ def _supports_gated_norm_out(norm: torch.nn.Module, ascend_norm_cls: type | None
         return False
     method = getattr(norm, "_forward_method", None)
     forward_oot = vars(ascend_norm_cls).get("forward_oot")
+    forward = getattr(ascend_norm_cls, "forward", None)
     return (
         forward_oot is not None
         and getattr(method, "__self__", None) is norm
         and getattr(method, "__func__", None) is forward_oot
-        and type(norm).forward is ascend_norm_cls.forward
+        and forward is not None
+        and getattr(type(norm), "forward", None) is forward
     )
 
 
