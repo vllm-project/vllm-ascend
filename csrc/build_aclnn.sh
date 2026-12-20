@@ -241,7 +241,7 @@ elif [[ "$SOC_VERSION" =~ ^ascend960 ]]; then
         #"hc_post"  # A6: served by PTA torch_npu.npu_mhc_post
         #"hc_pre"   # A6: served by delivered cann_ops_transformer.mhc_pre_sinkhorn
         "swiglu_group_quant"
-        "grouped_matmul_situ_quant"
+        #"grouped_matmul_situ_quant"  # A6: op_host/CMakeLists.txt skips 960 and kernel body is __NPU_ARCH__==3510 only
         "indexer_compress_epilog_v2"
         "attn_res_fwd"
         "chunk_fwd_o_vllm"
@@ -249,7 +249,10 @@ elif [[ "$SOC_VERSION" =~ ^ascend960 ]]; then
 
     SOC_ARG="${SOC_VERSION%%_*}"
     SOC_ARG="${SOC_ARG,,}"
-    [[ "$SOC_ARG" =~ ^ascend960(dt|pr)$ ]] || SOC_ARG="ascend960dt"
+    if [[ ! "$SOC_ARG" =~ ^ascend960(dt|pr)$ ]]; then
+        log "WARN: unrecognized ascend960 variant '${SOC_VERSION}', falling back to ascend960dt"
+        SOC_ARG="ascend960dt"
+    fi
     CUSTOM_OPS=$(IFS=';'; echo "${CUSTOM_OPS_ARRAY[*]}")
 else
     # others

@@ -3408,7 +3408,7 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
 
 #ifndef ASCEND_PLATFORM_960
     // A6: the compressor kernel is not built (csrc/build_aclnn.sh); A6 uses the
-    // CANN delivered npu_compressor. compressor_metadata/_out stay registered.
+    // CANN delivered cann_ops_transformer.compressor. compressor_metadata/_out stay registered.
     ops.def(
         "compressor("
             "Tensor x, Tensor wkv, Tensor wgate, "

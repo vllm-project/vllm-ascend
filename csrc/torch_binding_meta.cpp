@@ -300,8 +300,8 @@ at::Tensor npu_sparse_flash_mla_metadata_meta(
     c10::string_view layout_q, c10::string_view layout_kv,
     bool has_ori_kv, bool has_cmp_kv, int64_t metadata_size)
 {
-    // Keep the traced output shape identical to the device operator's: 0 means
-    // "use this CANN release's default size".
+    // Keep the traced output shape identical to the device operator's: <= 0
+    // means "use this CANN release's default size" (schema default is -1).
     return at::empty_symint(c10::SymDimVector{c10::SymInt(metadata_size > 0 ? metadata_size : 1024)},
                             at::TensorOptions().dtype(at::kInt).device(c10::kMeta));
 }
@@ -994,6 +994,7 @@ at::Tensor npu_quant_lightning_indexer_v2_metadata_meta(
     return output;
 }
 
+#ifndef ASCEND_PLATFORM_960
 at::Tensor construct_hc_post_output_tensor(const at::Tensor& residual)
 {
     c10::SymIntArrayRef output_size = residual.sym_sizes();
@@ -1071,6 +1072,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> npu_hc_pre_v3_meta(
 
     return std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor>(y, post, comb_frag, pre);
 }
+#endif
 
 void inplace_partial_rotary_mul_meta(
     at::Tensor &x,

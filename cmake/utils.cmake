@@ -32,6 +32,7 @@ function (link_asc_runtime_libs TARGET LIB_DIR)
     message(FATAL_ERROR "Required ${LIB_DIR}/libascendc_runtime.a not found for ASC target ${TARGET}.")
   endif()
   set(_runtime_libs "${LIB_DIR}/libascendc_runtime.a")
+  # Optional version-dependent runtime/profiler shim libraries present in LIB_DIR.
   foreach(_shim profapi mmpa unified_dlog ascend_dump runtime error_manager c_sec)
     if(EXISTS "${LIB_DIR}/lib${_shim}.so")
       list(APPEND _runtime_libs "${_shim}")
