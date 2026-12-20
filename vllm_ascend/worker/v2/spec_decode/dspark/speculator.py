@@ -162,6 +162,16 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
         # It needs this speculator to update full-graph params, so set it here.
         self.query_cudagraph_manager.speculator = self
         self.query_cudagraph_manager.update_stream = self.update_stream
+        # Anchor sampling can use N queries where the target verifies N + 1.
+        # Register the actual draft descriptors before the first capture.
+        sizes = getattr(self.query_cudagraph_manager, "capture_sizes", None)
+        if sizes:
+            for groups in self.attn_groups:
+                for group in groups:
+                    builder = group.get_metadata_builder(0)
+                    register = getattr(builder, "register_dspark_graph_sizes", None)
+                    if register is not None:
+                        register(sizes, self.num_query_per_req)
 
     @torch.inference_mode()
     def get_draft_context_group_layout(self) -> tuple[tuple[int, ...], tuple[int, ...], dict[int, int]]:

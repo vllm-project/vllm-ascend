@@ -198,6 +198,13 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
         # preserve the device addresses recorded by graph capture.
         self.scheduler_buffers: dict[tuple, dict[tuple, torch.Tensor]] = {}
 
+    def register_dspark_graph_sizes(self, sizes: list[int], query_len: int) -> None:
+        # This builder belongs to the draft attention groups. Use the exact
+        # graph sizes so capture and replay share persistent tiling storage.
+        self.capture_sizes = set(sizes)
+        self.capture_query_len = query_len
+        self._dspark_uniform_graphs = True
+
     @classmethod
     def get_cudagraph_support(cls, vllm_config: VllmConfig, kv_cache_spec: AttentionSpec) -> AttentionCGSupport:
         return AttentionCGSupport.ALWAYS
@@ -213,13 +220,18 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
         # The runner can append zero-length or dummy requests for graph padding.
         # Its CPU offsets identify the active prefix without a device sync.
         # Keep one empty request for dummy forwards: the operator requires B > 0.
+        active_tokens = common.num_actual_tokens
+        if getattr(self, "_dspark_uniform_graphs", False) and num_reqs:
+            # FULL replay passes the padded extent. CPU query offsets repeat
+            # the last live boundary for all trailing empty requests.
+            active_tokens = min(active_tokens, int(common.query_start_loc_cpu[num_reqs]))
         active_reqs = max(
             1,
             # With MTP graph padding, num_actual_tokens can exceed the last
             # CPU query offset, so searchsorted returns num_reqs + 1.
             # Clamp to num_reqs to match the available per-request metadata.
             min(
-                num_reqs, int(torch.searchsorted(common.query_start_loc_cpu[: num_reqs + 1], common.num_actual_tokens))
+                num_reqs, int(torch.searchsorted(common.query_start_loc_cpu[: num_reqs + 1], active_tokens))
             ),
         )
         # The runner owns graph-stable buffers. Device tiling limits reads to
