@@ -230,21 +230,32 @@ def _min_free_bytes_across_ranks(free_bytes: int) -> int:
 
 
 def _warmup_token_budget(
-    free_bytes: int, headroom: int, max_num_tokens: int, max_num_seqs: int, tokens_per_req: int
+    free_bytes: int,
+    headroom: int,
+    max_num_tokens: int,
+    max_num_seqs: int,
+    tokens_per_req: int,
+    *,
+    speculative: bool = False,
 ) -> int:
-    """Halve the feasible V2 warmup batch for each halving of available headroom."""
+    """Return a tiered V2 token budget, or zero to skip synthetic forwards."""
+    # An empty speculative batch still indexes request 0 in the decode step.
+    num_reqs = min(max_num_seqs, max_num_tokens // tokens_per_req)
+    if num_reqs == 0 or free_bytes <= 0:
+        return 0
     if free_bytes >= headroom:
         return max_num_tokens
 
     # Short synthetic prompts often hit the sequence limit first. Scaling the
     # token budget alone can leave the entire batch unchanged (e.g. 256 x 5
     # tokens still fit after reducing an 8192-token budget to 2852).
-    num_reqs = min(max_num_seqs, max_num_tokens // tokens_per_req)
-    while free_bytes < headroom and num_reqs > 1:
-        num_reqs //= 2
+    # The mixed draft/no-draft step needs two requests. Never exceed the
+    # original limits when only one synthetic prompt fits.
+    min_reqs = min(2, num_reqs) if speculative else 1
+    while free_bytes < headroom and num_reqs > min_reqs:
+        num_reqs = max(min_reqs, num_reqs // 2)
         headroom //= 2
-    # Keep one complete request whenever it fits the original token budget.
-    return min(max_num_tokens, max(1, num_reqs) * tokens_per_req)
+    return num_reqs * tokens_per_req
 
 
 class NPUWorker(GPUWorker):
@@ -1228,7 +1239,42 @@ class NPUWorker(GPUWorker):
             # An encoder-only worker builds the upstream MMEncoderModelRunner,
             # which has no supports_v2_triton_warmup(); default to not warming.
             supports_v2_triton_warmup = getattr(self.model_runner, "supports_v2_triton_warmup", None)
+            scaled_max_num_tokens = 0
             if HAS_TRITON and supports_v2_triton_warmup is not None and supports_v2_triton_warmup():
+                # Synthetic forwards run collectives, so all ranks must pick
+                # the same tier (including the decision to skip warmup).
+                free_bytes = _min_free_bytes_across_ranks(torch.npu.mem_get_info()[0])
+                original_max_num_tokens = self.model_runner.max_num_tokens
+                # Match vLLM's _warmup_kernels prompt length and the extra
+                # drafting slots charged by _cap_num_warmup_reqs.
+                spec_config = getattr(self.model_runner, "speculative_config", None)
+                draft_slots = spec_config.max_num_new_slots_for_drafting if spec_config is not None else 0
+                tokens_per_req = self.model_runner.decode_query_len + 1 + draft_slots
+                scaled_max_num_tokens = _warmup_token_budget(
+                    free_bytes,
+                    16 << 30,  # transient activation buffers plus a margin
+                    original_max_num_tokens,
+                    self.model_runner.scheduler_config.max_num_seqs,
+                    tokens_per_req,
+                    speculative=spec_config is not None,
+                )
+                if not scaled_max_num_tokens:
+                    logger.warning(
+                        "Skipping V2 warmup: %.1f GiB free, %d tokens available, %d required per request.",
+                        free_bytes / (1 << 30),
+                        original_max_num_tokens,
+                        tokens_per_req,
+                    )
+                elif scaled_max_num_tokens != original_max_num_tokens:
+                    logger.info(
+                        "V2 warmup: %.1f GiB free, capping the batch at %d requests (%d of %d tokens).",
+                        free_bytes / (1 << 30),
+                        scaled_max_num_tokens // tokens_per_req,
+                        scaled_max_num_tokens,
+                        original_max_num_tokens,
+                    )
+
+            if scaled_max_num_tokens:
                 from contextlib import nullcontext
 
                 from vllm.v1.worker.gpu.warmup import warmup_kernels
@@ -1254,35 +1300,9 @@ class NPUWorker(GPUWorker):
                 # (measured: A2 single card running MTP spec decode, 57.8 of
                 # 61.0 GiB already allocated, a 5.98 GiB transient) that pushes
                 # the allocator over the edge and the engine fails to start.
-                # Smaller batches keep the prefill and decode warmup paths.
-                # Specializations for larger batches may compile on first use.
-                warmup_headroom = 16 << 30  # bytes; transient plus a margin
-                # Use one budget for all ranks: the synthetic forwards below run
-                # collectives, so a rank that scales differently would hang them.
-                free_bytes = _min_free_bytes_across_ranks(torch.npu.mem_get_info()[0])
-                original_max_num_tokens = self.model_runner.max_num_tokens
-                # Match vLLM's _warmup_kernels prompt length and the extra
-                # drafting slots charged by _cap_num_warmup_reqs.
-                spec_config = self.model_runner.speculative_config
-                draft_slots = spec_config.max_num_new_slots_for_drafting if spec_config is not None else 0
-                tokens_per_req = self.model_runner.decode_query_len + 1 + draft_slots
-                scaled_max_num_tokens = _warmup_token_budget(
-                    free_bytes,
-                    warmup_headroom,
-                    original_max_num_tokens,
-                    self.model_runner.scheduler_config.max_num_seqs,
-                    tokens_per_req,
-                )
-                if scaled_max_num_tokens != original_max_num_tokens:
-                    self.model_runner.max_num_tokens = scaled_max_num_tokens
-                    logger.info(
-                        "V2 warmup: %.1f GiB free, capping the batch at %d requests (%d of %d tokens).",
-                        free_bytes / (1 << 30),
-                        scaled_max_num_tokens // tokens_per_req,
-                        self.model_runner.max_num_tokens,
-                        original_max_num_tokens,
-                    )
+                # Smaller batches may defer larger specializations to first use.
                 try:
+                    self.model_runner.max_num_tokens = scaled_max_num_tokens
                     torch.npu.empty_cache()
                     with (
                         eplb.suppress() if eplb is not None else nullcontext(),
