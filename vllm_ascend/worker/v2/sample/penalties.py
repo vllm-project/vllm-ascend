@@ -22,11 +22,16 @@ import torch
 from vllm.triton_utils import tl, triton
 
 from vllm_ascend.ascend_config import is_short_bincount_enabled
+from vllm_ascend.device.hardware_profile import get_current_hardware_profile
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
 
 # Fixed tile and packed-mask format; request/work counts remain runtime values.
 WORDS_PER_BLOCK = 128
 SHORT_MAX_ROWS = 64
+# A2/A3 benefit from limiting concurrent atomic writers after a separate clear.
+# Use the measured limits for the 16-token and 64-token tiles, respectively.
+SHORT_16_PROGRAMS = 4
+SHORT_64_PROGRAMS = 5
 CLEAR_BLOCK_SIZE = 4096
 BITS_PER_WORD = tl.constexpr(32)
 FLAGS_PER_LOAD = tl.constexpr(4)
@@ -447,8 +452,12 @@ def bincount(
                 BLOCK=CLEAR_BLOCK_SIZE,
             )
         if not dense:
-            # On A3 the split path trades concurrency for lower atomic contention.
-            programs = num_requests if inline_clear else (4 if small else 5)
+            if inline_clear:
+                programs = num_requests
+            elif get_current_hardware_profile().short_bincount_use_full_grid:
+                programs = min(num_requests, vector_cores)
+            else:
+                programs = SHORT_16_PROGRAMS if small else SHORT_64_PROGRAMS
             _short_bincount_kernel[(programs,)](
                 expanded_idx_mapping,
                 all_token_ids,

@@ -7,8 +7,8 @@ from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_
 from vllm_ascend.worker.v2.sample.penalties import WORDS_PER_BLOCK, apply_penalties, bincount
 
 pytestmark = pytest.mark.skipif(
-    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3),
-    reason="Preserves A2/A3 test scope; A5 nightly validation is outside this PR's verified scope",
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2, A3 or A5",
 )
 
 MAX_NUM_REQS = 64

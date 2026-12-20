@@ -70,6 +70,7 @@ _EXPECTED_CAPABILITIES = {
         HardwareCapability.FLASH_ATTN_NPU_3,
         HardwareCapability.QFA_INT8_PAGED_ATTENTION,
         HardwareCapability.FUSED_CATEGORICAL_SAMPLING,
+        HardwareCapability.SHORT_HISTORY_BINCOUNT,
     },
     AscendDeviceType.A3: _STANDARD_CAPABILITIES
     | {
@@ -114,6 +115,7 @@ _EXPECTED_CAPABILITIES = {
     AscendDeviceType.A5: frozenset(
         {
             HardwareCapability.AUTO_ENABLE_CUSTOM_OPS,
+            HardwareCapability.SHORT_HISTORY_BINCOUNT,
             HardwareCapability.SCATTER_ND_CACHE_STORE,
             HardwareCapability.SCATTER_ND_FP8_CACHE_STORE,
             HardwareCapability.CANN_MEGAMOE,
@@ -323,6 +325,14 @@ def test_hardware_profile_capability_matrix(device_type: AscendDeviceType) -> No
 def test_gdn_fixed_spec_recurrent_fallback_policy(device_type, expected_min_query_len):
     profile = get_hardware_profile(device_type)
     assert profile.gdn_fixed_spec_recurrent_fallback_min_query_len == expected_min_query_len
+
+
+@pytest.mark.parametrize(
+    "device_type,expected",
+    [(AscendDeviceType.A2, False), (AscendDeviceType.A3, False), (AscendDeviceType.A5, True)],
+)
+def test_short_bincount_use_full_grid(device_type, expected):
+    assert get_hardware_profile(device_type).short_bincount_use_full_grid is expected
 
 
 @pytest.mark.parametrize(
