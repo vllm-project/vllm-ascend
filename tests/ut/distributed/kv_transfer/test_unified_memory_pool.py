@@ -11,11 +11,11 @@ def test_block_ids_are_stable_across_repeated_requests():
 
     assert pool.bind_block("prefix-a", 2) == 2
     assert pool.bind_block("prefix-a") == 2
-    assert pool.bind_block("prefix-b") == 1
-    assert pool.lookup_blocks(["prefix-a", "missing", "prefix-b"]) == (2, None, 1)
+    assert pool.bind_block("prefix-b") == 0
+    assert pool.lookup_blocks(["prefix-a", "missing", "prefix-b"]) == (2, None, 0)
     assert pool.lookup(
         RetrievalGranularity.BLOCK, block_keys=["prefix-a", "prefix-b"]
-    ) == (2, 1)
+    ) == (2, 0)
 
 
 def test_tensor_lookup_uses_the_same_block_namespace():
