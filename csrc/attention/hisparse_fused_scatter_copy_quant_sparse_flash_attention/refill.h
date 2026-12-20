@@ -56,13 +56,18 @@ public:
         }
         Normalize();
     }
-    __aicore__ inline void Prepare() { if (!enabled) Finish(); }
+    __aicore__ inline void Prepare() {
+        // Even AIVs without assigned rows must publish once and join the
+        // visibility barrier in Finish() before consuming refilled rows.
+        if (enabled) PublishIfDone();
+        else Finish();
+    }
     __aicore__ inline int QueryMisses(int query) const {
         return enabled && !a.firstFill[RequestOf(a, query)] ? a.queryMisses[query] : 0;
     }
     __aicore__ inline void Submit(int rows) {
         using namespace copy_sfa_pipeline;
-        if (visible) return;
+        if (visible || published) return;
         int loaded = 0;
         asc_lock(PIPE_MTE2, RefillLock);
         while (loaded < rows && request < a.batch) {

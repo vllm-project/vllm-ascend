@@ -28,24 +28,21 @@ template<class Context, class Refiller> class VectorPipeline {
         }
         // Sorting inside each pair is safe: QK, softmax and PV see the SAME order.
         // A repeated last valid row (partial tile) disables pairing for this group.
+        // All 16 rows share a raw buffer. Release it only after the last DMA.
+        asc_lock(PIPE_MTE2, lock);
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
             if (pairs) {
-                asc_lock(PIPE_MTE2, lock);
                 cannbotdsl_92::cannbotdsl_copy_gm2ub_align(raw + i * 2 * RawPitch,
                     a.hbm + low[i], 2, RowBytes, 0, 0, false, uint8_t(cacheHint), uint64_t(distance[i]), RawPitch);
-                asc_unlock(PIPE_MTE2, lock);
             } else {
-                asc_lock(PIPE_MTE2, lock);
                 cannbotdsl_92::cannbotdsl_copy_gm2ub_align(raw + i * 2 * RawPitch,
                     a.hbm + first[i], 1, RowBytes, 0, 0, false, uint8_t(cacheHint), uint64_t(0), 0);
-                asc_unlock(PIPE_MTE2, lock);
-                asc_lock(PIPE_MTE2, lock);
                 cannbotdsl_92::cannbotdsl_copy_gm2ub_align(raw + (i * 2 + 1) * RawPitch,
                     a.hbm + second[i], 1, RowBytes, 0, 0, false, uint8_t(cacheHint), uint64_t(0), 0);
-                asc_unlock(PIPE_MTE2, lock);
             }
         }
+        asc_unlock(PIPE_MTE2, lock);
     }
 
     __aicore__ inline void PrepareKvHalf(const TileTask& task, int half) {
