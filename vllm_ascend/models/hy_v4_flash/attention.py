@@ -819,7 +819,7 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
             0 < index_ratio <= 128 and (index_ratio & (index_ratio - 1)) == 0 and 0 < index_budget <= 2048
         )
         self.use_c8_prefill_li = (
-            self.use_cann_prefill
+            (self.use_cann_prefill or self.mixed_c8_prefill)
             and is_a5
             and not self.is_window_layer
             and c8_index_geometry
