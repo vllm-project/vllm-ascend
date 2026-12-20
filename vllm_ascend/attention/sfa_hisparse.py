@@ -618,18 +618,31 @@ class AscendHiSparseImpl(AscendSFAImpl):
         # again and so picks up a rebind.
         fused = self._fused_ops()
         self._fused_ops_current = fused
-        self._fused_plan = (
-            fused.plan_for_forward(
-                self.hisparse_cache,
-                self._fused_leader(),
-                attn_metadata,
-                layer_name=layer_name,
-                reuse_topk=self.hisparse_cache.draft_layer and self.skip_topk,
-            )
-            if fused is not None
-            else None
-        )
         try:
+            pipeline = getattr(self, "_plan_pipeline", None)
+            if pipeline is not None and attn_metadata is not None:
+                ctx = get_forward_context()
+                if (
+                    ctx.cudagraph_runtime_mode != CUDAGraphMode.PIECEWISE
+                    and not ctx.ubatch_slices
+                    and not (self.hisparse_cache.draft_layer and self.skip_topk)
+                    and not attn_metadata.num_prefills
+                    and attn_metadata.num_decode_tokens > 0
+                    and attn_metadata.num_decode_tokens == attn_metadata.num_actual_tokens
+                ):
+                    with pipeline.layer(ctx, layer_name, self.hisparse_cache, attn_metadata) as plan:
+                        self._fused_plan = plan
+                        return super().forward(layer_name, hidden_states, kv_cache, attn_metadata, output)
+                if pipeline.active:
+                    raise RuntimeError(f"Cannot change HiSparse planning paths inside a forward at {layer_name}")
+            if fused is not None:
+                self._fused_plan = fused.plan_for_forward(
+                    self.hisparse_cache,
+                    self._fused_leader(),
+                    attn_metadata,
+                    layer_name=layer_name,
+                    reuse_topk=self.hisparse_cache.draft_layer and self.skip_topk,
+                )
             return super().forward(layer_name, hidden_states, kv_cache, attn_metadata, output)
         finally:
             self._fused_plan = None

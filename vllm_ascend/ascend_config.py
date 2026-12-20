@@ -911,6 +911,7 @@ class AscendConfig:
     scheduler_config: SchedulerConfig = dataclasses.field(default_factory=lambda: SchedulerConfig())
     sparse_kv_offload_config: Any = dataclasses.field(kw_only=True)
     kvpp_config: KVPPConfig = dataclasses.field(default_factory=KVPPConfig, kw_only=True)
+    hisparse_plan_backend: Literal["torch", "aicpu"] = "torch"
     expert_offload_config: ExpertOffloadConfig = dataclasses.field(default_factory=ExpertOffloadConfig)
 
     # ---- derived fields: sentinel default, after-validator overwrites ----
@@ -968,6 +969,14 @@ class AscendConfig:
         from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
 
         vc = vllm_config
+        if self.hisparse_plan_backend == "aicpu" and (
+            vc.attention_config.hisparse_config is None
+            or vc.kv_transfer_config is None
+            or vc.kv_transfer_config.kv_connector != "HiSparseConnector"
+            or vc.parallel_config.prefill_context_parallel_size != 1
+            or vc.parallel_config.pipeline_parallel_size != 1
+        ):
+            raise ValueError("hisparse_plan_backend=aicpu requires HiSparseConnector with HiSparse, PCP=1 and PP=1")
         validate_expert_offload_config(self.expert_offload_config, vc, self)
         shared_config = self.shared_engram
         offload_config = shared_config if isinstance(shared_config, EngramOffloadConfig) else None

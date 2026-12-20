@@ -260,7 +260,7 @@ def test_fully_resident_request_publishes_without_budget():
     plan = ops.plan_for_batch(cache, leader, _make_metadata([1], [256]))
     # No -3 any more: the first LIM call fills from scratch and publishes.
     assert plan.is_first_fill[0] == 1
-    assert int(ops._seen_state[0]) == 0
+    assert int(ops._last_offload_pages[0]) == 0
     assert torch.all(plan.hot_table[0] == RESIDENT_NULL_BLOCK)
     assert torch.equal(plan.resident_table[0, : cache.block_table.shape[1]], cache.block_table[0])
     assert torch.all(plan.resident_table[0, cache.block_table.shape[1] :] == RESIDENT_NULL_BLOCK)
@@ -282,7 +282,7 @@ def test_unbound_row_carries_no_residency():
     assert torch.all(plan.source_table[0] == RESIDENT_NULL_BLOCK)
     assert torch.all(plan.hot_table[0] == RESIDENT_NULL_BLOCK)
     assert plan.pool_entries.tolist() == [ops.max_num_reqs]
-    assert int(ops._seen_state[0]) == -1
+    assert int(ops._last_offload_pages[0]) == -1
 
 
 def test_padded_rows_follow_num_valid_rows():
@@ -377,7 +377,7 @@ def test_capture_forwards_derive_rows_from_the_live_state_buffer(monkeypatch):
     assert plan is not None
     assert plan.num_valid_rows.tolist() == [0]
     assert ops.pool_entries[:1].tolist() == [ops.max_num_reqs]
-    assert ops._seen_state.tolist() == [-1] * ops._seen_state.numel()
+    assert ops._last_offload_pages[:-1].tolist() == [-1] * ops.max_num_reqs
     # A bound row stays valid under the capture flag: an op baked at capture
     # time (zeros_like) replays forever and would null every real decode.
     cache.runtime.request_state_indices[0] = 0
@@ -742,7 +742,7 @@ def test_host_view_is_cached_per_registration_address_and_size(monkeypatch):
     cache.runtime.host_cache = backing[: 2 * BLOCK]
     ops.on_rebind()
     assert ops._host_views == {}
-    assert int(ops._seen_state[0]) == -1
+    assert int(ops._last_offload_pages[0]) == -1
     ops.copy_sfa(plan, cache, query, query_rope, 0.125)
     assert len(stub.host_views) == opened + 1
 
@@ -862,7 +862,7 @@ def test_mtp3_prefill_copies_only_cold_topk_once(mixed):
     logical[7, :4] = torch.tensor([5, 130, 266, 180])
     ops.topk_dst[1, 0, 0] = 42
     ops.miss_src[0, 0, 0] = 123
-    ops._seen_state.fill_(99)
+    ops._last_offload_pages.fill_(99)
     plan = ops.plan_for_batch(cache, cache, meta)
     ops.prepare_mtp_reuse(cache, meta, logical, plan)
     if mixed:
@@ -878,7 +878,7 @@ def test_mtp3_prefill_copies_only_cold_topk_once(mixed):
         assert args["copy_dst_slots"][1, 0, :2].tolist() == [0, 1]
         assert ops._native.consumed_counts.tolist() == [0, 2 if step == 1 else 0]
         assert args["is_first_fill"][1] == 1
-    assert ops._seen_state[1] == -1
+    assert ops._last_offload_pages[1] == -1
 
 
 def test_mtp3_reuse_masks_stale_rows_when_draft_bucket_is_larger():

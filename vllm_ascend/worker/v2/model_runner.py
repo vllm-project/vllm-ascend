@@ -687,6 +687,14 @@ class NPUModelRunner(GPUModelRunner):
             if self._lim_enabled and getattr(self.speculator, "share_mtp_topk_indices", False):
                 self._bind_lim_mtp_rows(draft_layer_names)
             self._eviction_stream = None
+            if self.ascend_config.hisparse_plan_backend == "aicpu":
+                from vllm_ascend.hisparse.plan_pipeline import AicpuPlanPipeline
+
+                if not self._lim_enabled:
+                    raise ValueError("hisparse_plan_backend=aicpu requires VLLM_ASCEND_HISPARSE_FUSED=1")
+                self.model_state.hisparse_plan_pipeline = AicpuPlanPipeline(
+                    self.compilation_config.static_forward_context, draft_layer_names
+                )
             self.kv_connector = adapt_pcp_hisparse_connector(self)
             self.kv_connector = overlap_target_host_mirror(self)
 
@@ -871,8 +879,13 @@ class NPUModelRunner(GPUModelRunner):
                 if dummy_buffers is not None:
                     dummy_buffers.dummy_batch_shape = previous_dummy_shape
                 finish_execution = getattr(self.model_state, "finish_execution", None)
-                if finish_execution is not None:
-                    finish_execution(failed=forward_failed)
+                try:
+                    pipeline = getattr(self.model_state, "hisparse_plan_pipeline", None)
+                    if pipeline is not None:
+                        pipeline.finish(failed=forward_failed)
+                finally:
+                    if finish_execution is not None:
+                        finish_execution(failed=forward_failed)
         if not dummy_run and not is_profile:
             self._maybe_send_draft_kv(scheduler_output)
         self.model_state.kvpp_is_dummy_run = False

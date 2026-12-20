@@ -191,7 +191,8 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
     ) -> None:
         """Capture CUDA graphs for model forward pass."""
         metadata = getattr(model_state, "device_metadata", None)
-        model = ModelWithContext(model, device_metadata=metadata)
+        pipeline = getattr(model_state, "hisparse_plan_pipeline", None)
+        model = ModelWithContext(model, device_metadata=metadata, plan_pipeline=pipeline)
         # vLLM main supplies a handler for layout-aware PP capture.
         capture_kwargs: dict[str, Any] = {} if vllm_version_is("0.35.0") else {"pp_handler": pp_handler}
         try:
@@ -211,6 +212,9 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
                     **capture_kwargs,
                 )
         finally:
+            # Captures may have run dummy batches against persistent history.
+            if pipeline is not None:
+                pipeline.reset_history()
             # Input preparation can fail before ModelWithContext.forward runs.
             if metadata is not None:
                 metadata.finish()
@@ -221,12 +225,20 @@ class ModelWithContext(nn.Module):
     so we can inherit vllm's CudaGraphManager._capture_full_graph.
     """
 
-    def __init__(self, original_model, is_draft_model=False, is_draft_model_prefill=False, device_metadata=None):
+    def __init__(
+        self,
+        original_model,
+        is_draft_model=False,
+        is_draft_model_prefill=False,
+        device_metadata=None,
+        plan_pipeline=None,
+    ):
         super().__init__()
         self.original_model = original_model
         self.is_draft_model = is_draft_model
         self.is_draft_model_prefill = is_draft_model_prefill
         self.device_metadata = device_metadata
+        self.plan_pipeline = plan_pipeline
 
     def forward(self, *args, **kwargs):
         forward_context = get_forward_context()
@@ -244,7 +256,15 @@ class ModelWithContext(nn.Module):
         try:
             if self.device_metadata is not None:
                 self.device_metadata.begin_forward()
-            return self.original_model(*args, **kwargs)
+            if self.plan_pipeline is None:
+                return self.original_model(*args, **kwargs)
+            failed = True
+            try:
+                result = self.original_model(*args, **kwargs)
+                failed = False
+                return result
+            finally:
+                self.plan_pipeline.finish(failed=failed)
         finally:
             # Breakable PIECEWISE records metadata events before capture.
             # run_pw_graph retires unused producers after the last segment closes.
