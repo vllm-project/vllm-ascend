@@ -19,6 +19,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_transfer im
     validate_shared_pool,
 )
 from vllm_ascend.distributed.kv_transfer.pd_pool.metadata import PoolPDMetadata
+from vllm_ascend.distributed.kv_transfer.pd_pool.parallel import PoolPDParallelConfig
 from vllm_ascend.distributed.kv_transfer.pd_pool.scheduler import PoolPDScheduler
 from vllm_ascend.distributed.kv_transfer.pd_pool.worker import PoolPDWorker
 
@@ -67,6 +68,9 @@ class LayerwisePoolConnector(KVConnectorBase_V1, SupportsHMA):
                 handoff_schema=groups["handoff_schema"],
                 transfer_mtp=transfers_mtp_cache(vllm_config),
                 mtp_tokens=getattr(vllm_config.speculative_config, "num_speculative_tokens", 0),
+                parallel_config=PoolPDParallelConfig.from_parallel_config(vllm_config.parallel_config),
+                pcp_compatible=groups.get("pcp_compatible", False),
+                pcp_handoff_schema=groups.get("pcp_handoff_schema"),
             )
         else:
             pool = KVPoolWorker(vllm_config, False, kv_cache_config)

@@ -51,6 +51,13 @@ def validate_shared_groups(description, group_count):
         raise ValueError("Shared prefix groups must belong to target groups")
     if type(description.get("stateful")) is not bool:
         raise ValueError("Shared pool description is missing stateful semantics")
+    if "pcp_compatible" in description:
+        if type(description["pcp_compatible"]) is not bool:
+            raise ValueError("Invalid shared pool PCP component capability")
+        if description["pcp_compatible"] and (
+            not isinstance(description.get("pcp_handoff_schema"), str) or len(description["pcp_handoff_schema"]) != 64
+        ):
+            raise ValueError("Shared pool PCP capability requires its registered schema")
     return description
 
 

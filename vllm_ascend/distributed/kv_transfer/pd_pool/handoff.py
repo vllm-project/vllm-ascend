@@ -7,6 +7,26 @@ from threading import Lock
 from vllm.logger import logger
 
 
+def handoff_reference_count(store_tp, object_shards, *, consumer_tp=None):
+    """Shares for one object in the existing DCP1, consumer-PCP1 format.
+
+    Its unique producer reserves Store-TP/object-shards shares. Every consumer
+    TP rank drops its fraction, including local hits and TP replicas. Producer
+    PCP replicas do not increase this budget.
+
+    ``store_tp`` is this component's reference budget: configured physical
+    Store TP for attention/rings, and source TP x PCP Store shards for KDA.
+    A distinct KDA shard reserves one share and its sole D owner releases it.
+    """
+    sizes = (store_tp, object_shards) if consumer_tp is None else (store_tp, object_shards, consumer_tp)
+    if any(type(size) is not int or size <= 0 for size in sizes):
+        raise ValueError("Pool PD handoff sizes must be positive integers")
+    divisor = object_shards if consumer_tp is None else max(object_shards, consumer_tp)
+    if store_tp % divisor:
+        raise ValueError("Pool PD handoff reference shares must divide Store TP")
+    return store_tp // divisor
+
+
 def unpin(backend, keys):
     if keys:
         try:

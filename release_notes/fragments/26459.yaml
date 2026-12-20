@@ -1,0 +1,4 @@
+pr: 26459
+entries:
+  - category: feature
+    text: LayerwisePoolConnector supports prefill context parallelism on the producer with PCP=1 on decode, PP=DCP=1 and compatible cache page and hash layouts.

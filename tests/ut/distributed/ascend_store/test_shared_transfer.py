@@ -3,6 +3,7 @@
 """Real upstream layouts and ordinary ReqMeta, with only device I/O simulated."""
 
 import threading
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from types import SimpleNamespace
@@ -10,10 +11,12 @@ from unittest.mock import MagicMock
 
 import pytest
 import torch
+from vllm.config import ParallelConfig
 
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, UniformTypeKVCacheSpecs
 from vllm_ascend.core.kv_cache_compat import LegacyMambaSpec as MambaSpec
 from vllm_ascend.core.kv_cache_compat import LegacyMLAAttentionSpec as MLAAttentionSpec
+from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     AscendConnectorMetadata,
     LoadSpec,
@@ -28,11 +31,13 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_transfer im
     _disjoint_buffer_owners,
     _exclusive_group_blocks,
     _SharedSlot,
+    shared_pcp_replica_spec,
     validate_shared_pool,
 )
 
 from .test_shared_io import MemoryBackend
 from .test_shared_layout import attention
+from .test_shared_mla import mla
 
 
 @pytest.mark.parametrize("cancel", [False, True])
@@ -269,6 +274,54 @@ def saved_request():
         hash_block_size=2,
         is_last_chunk=False,
     )
+
+
+@pytest.mark.parametrize("pcp_size", [1, 2, 3])
+@pytest.mark.parametrize("tp", [2, 4])
+@pytest.mark.parametrize("family", ["gqa", "mla"])
+def test_pcp_full_warm_and_pd_tail_plans_have_one_writer(pcp_size, tp, family):
+    from vllm_ascend.distributed.kv_transfer.pd_pool.metadata import PoolPDRequest
+    from vllm_ascend.distributed.kv_transfer.pd_pool.worker import PoolPDWorker
+
+    full, tail = Counter(), Counter()
+    references = []
+    for pcp_rank in range(pcp_size):
+        for rank in range(tp):
+            common, caches = transfer(MemoryBackend(), tp, rank, False, True)
+            common.worker.pcp_size, common.worker.pcp_rank = pcp_size, pcp_rank
+            if family == "mla":
+                layout, caches = mla(tp, rank, True)
+                common.layouts = {0: layout}
+            else:
+                layout = common.layouts[0]
+            references.append((common, caches))
+            request = saved_request()
+            plans = common._plans(request, writing=True)
+            full.update(plan.key for plan in plans)
+            request.shared_pool_prefix_end = 4
+            assert common._write_plans(request, set()) == plans
+            pd = PoolPDWorker(SimpleNamespace(shared_pool=common))
+            partial = PoolPDRequest("p", 3, "prompt", [[1]], [b"h2"])
+            tail.update(plan.key for plan in pd._plans(partial, tail_only=True, writing=True))
+    # Count every rank's proposed writes BEFORE any object is published, so
+    # an existence hit cannot conceal two concurrent writers for one key.
+    expected_full = {layout.key(shard, block_hash_to_str(b"hash4")) for shard in range(layout.store_tp)}
+    expected_tail = {layout.key(shard, layout.partial_digest("prompt", 3)) for shard in range(layout.store_tp)}
+    assert full == Counter({key: 1 for key in expected_full})
+    assert tail == Counter({key: 1 for key in expected_tail})
+    for common, _ in references:
+        common.close()
+
+
+def test_pcp_replica_election_rejects_state_and_sequence_shards():
+    common, _ = transfer(MemoryBackend(), 2, 0, False, True)
+    common.worker.pcp_size, common.worker.pcp_rank = 2, 0
+    layout, caches = mla(2, 0, True)
+    common.worker.dcp_size = 2
+    for unsupported in (SimpleNamespace(state=True), layout):
+        with pytest.raises(ValueError, match="effective DCP=1"):
+            common.owns_write(unsupported, "key")
+    common.close()
 
 
 def test_pd_decode_skips_published_pages_including_private_terminal_draft(monkeypatch):
@@ -983,6 +1036,11 @@ def test_supported_contract_and_fail_fast_on_unsupported_features():
     )
     cache_config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec, layer_names=["layer.0"])])
     validate_shared_pool(config, cache_config)
+    for field in ("pipeline_parallel_size", "prefill_context_parallel_size", "decode_context_parallel_size"):
+        setattr(config.parallel_config, field, 2)
+        with pytest.raises(ValueError, match="Shared pool"):
+            validate_shared_pool(config, cache_config)
+        setattr(config.parallel_config, field, 1)
     config.model_config.enforce_eager = False
     validate_shared_pool(config, cache_config)
     for changed in (replace(spec, non_causal=True), replace(spec, tokens_per_state=2)):
@@ -1025,6 +1083,200 @@ def test_supported_contract_and_fail_fast_on_unsupported_features():
         tokens_per_state=4,
     )
     validate_shared_pool(config, cache_config)
+
+
+def producer_pcp_config(spec):
+    config = SimpleNamespace(
+        kv_transfer_config=SimpleNamespace(
+            kv_connector="LayerwisePoolConnector",
+            kv_role="kv_producer",
+            kv_connector_extra_config={"store_tp_size": 4, "cache_prefix": "weights-v1", "backend": "memcache"},
+        ),
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=4,
+            pipeline_parallel_size=1,
+            prefill_context_parallel_size=2,
+            decode_context_parallel_size=1,
+            distributed_executor_backend="mp",
+        ),
+        model_config=SimpleNamespace(enforce_eager=True),
+        speculative_config=None,
+        kv_events_config=None,
+    )
+    cache = SimpleNamespace(kv_cache_groups=[SimpleNamespace(layer_names=["target"], kv_cache_spec=spec)])
+    return config, cache
+
+
+@pytest.mark.parametrize("family", ["gqa", "mla"])
+@pytest.mark.parametrize("role", ["kv_producer", "kv_consumer"])
+def test_pcp_plain_attention_retains_component_guards(family, role):
+    spec_type = FullAttentionSpec if family == "gqa" else AscendMLAAttentionSpec
+    spec = spec_type(block_size=4, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)
+    assert shared_pcp_replica_spec(spec)
+    config, cache = producer_pcp_config(spec)
+    config.kv_transfer_config.kv_role = role
+    assert config.parallel_config.pcp_shard_decode_requests
+    if role == "kv_consumer":
+        with pytest.raises(ValueError, match="decode requires PCP=1"):
+            validate_shared_pool(config, cache)
+        return
+    validate_shared_pool(config, cache)
+    assert replace(config.parallel_config).pcp_shard_decode_requests
+    non_causal_field = "non_causal" if family == "gqa" else "non_causal_multi_token_decode"
+    for changed in (
+        replace(spec, is_draft=True),
+        replace(spec, tokens_per_state=2),
+        replace(spec, dtype=torch.int8),
+        replace(spec, **{non_causal_field: True}),
+    ):
+        assert not shared_pcp_replica_spec(changed)
+        cache.kv_cache_groups[0].kv_cache_spec = changed
+        with pytest.raises(ValueError, match="supported GLM"):
+            validate_shared_pool(config, cache)
+
+
+def test_producer_pcp_excludes_special_mla_formats_and_unknown_spec_types():
+    spec = AscendMLAAttentionSpec(block_size=4, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)
+    for field, value in (
+        ("scale_dim", 1),
+        ("model_version", "special"),
+        ("indexes_kv_by_block_stride", True),
+        ("cache_sparse_sfa_c8", True),
+        ("cache_sparse_sfa_turboquant", True),
+        ("cache_sparse_sfa_hif8", True),
+        ("store_on_host", True),
+    ):
+        assert not shared_pcp_replica_spec(replace(spec, **{field: value}))
+    indexer = AscendSFAIndexerCacheSpec(block_size=4, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)
+    assert not shared_pcp_replica_spec(indexer)
+
+    class UnknownMLASpec(AscendMLAAttentionSpec):
+        pass
+
+    assert not shared_pcp_replica_spec(UnknownMLASpec(block_size=4, num_kv_heads=1, head_size=8, dtype=torch.bfloat16))
+
+
+@pytest.mark.parametrize(
+    "section,field,value",
+    [
+        ("kv_transfer_config", "kv_connector", "AscendStoreConnector"),
+        ("kv_transfer_config", "kv_role", "kv_both"),
+        ("parallel_config", "pipeline_parallel_size", 2),
+        ("parallel_config", "decode_context_parallel_size", 2),
+        ("parallel_config", "distributed_executor_backend", "ray"),
+        ("parallel_config", "enable_fault_tolerance", True),
+        ("model_config", "enforce_eager", False),
+    ],
+)
+def test_producer_pcp_rejects_unvalidated_execution_modes(section, field, value):
+    spec = FullAttentionSpec(block_size=4, num_kv_heads=2, head_size=8, dtype=torch.float16)
+    config, cache = producer_pcp_config(spec)
+    setattr(getattr(config, section), field, value)
+    with pytest.raises(ValueError):
+        validate_shared_pool(config, cache)
+
+
+def test_producer_pcp_rejects_non_mtp_speculation_and_store_tp_times_pcp():
+    spec = FullAttentionSpec(block_size=4, num_kv_heads=2, head_size=8, dtype=torch.float16)
+    config, cache = producer_pcp_config(spec)
+    config.speculative_config = SimpleNamespace(use_eagle=lambda: False)
+    with pytest.raises(ValueError, match="non-MTP"):
+        validate_shared_pool(config, cache)
+    config.speculative_config = None
+    config.kv_transfer_config.kv_connector_extra_config["store_tp_size"] = 8
+    with pytest.raises(ValueError, match="equal to producer TP"):
+        validate_shared_pool(config, cache)
+
+
+def test_producer_pcp_inspects_each_owner_instead_of_a_group_representative():
+    spec = FullAttentionSpec(block_size=4, num_kv_heads=2, head_size=8, dtype=torch.float16)
+    config, cache = producer_pcp_config(spec)
+    group = cache.kv_cache_groups[0]
+    group.layer_names = ["target", "special"]
+    group.kv_cache_spec = UniformTypeKVCacheSpecs(
+        block_size=4, kv_cache_specs={"target": spec, "special": replace(spec, non_causal=True)}
+    )
+    # Scheduler projections cannot certify worker geometry. Worker registration
+    # must inspect every owner before any native client is constructed.
+    validate_shared_pool(config, cache, worker=False)
+    with pytest.raises(ValueError, match="supported GLM"):
+        validate_shared_pool(config, cache)
+    group.kv_cache_spec = spec
+    group.host_resident = True
+    with pytest.raises(ValueError, match="host-resident"):
+        validate_shared_pool(config, cache)
+
+
+@pytest.mark.parametrize("family", ["gqa", "mla"])
+def test_registered_plain_attention_schema_is_independent_of_pcp_and_consumer_tp(family):
+    from vllm.v1.request import RequestStatus
+
+    from vllm_ascend.distributed.kv_transfer.pd_pool.parallel import PoolPDParallelConfig
+    from vllm_ascend.distributed.kv_transfer.pd_pool.scheduler import PoolPDScheduler
+
+    transfers = []
+    try:
+        descriptions = []
+        keys = []
+        for tp, pcp in ((4, 1), (4, 2), (4, 3), (2, 1)):
+            common, _ = transfer(MemoryBackend(), tp, 0, True, True)
+            if family == "mla":
+                _, caches = mla(tp, 0, True)
+                caches = {name: values for name, values in caches.items() if not name.endswith("indexer")}
+                worker = common.worker
+                common.close()
+                spec = AscendMLAAttentionSpec(
+                    block_size=4,
+                    num_kv_heads=1,
+                    head_size=8,
+                    dtype=torch.float32,
+                    kv_lora_rank=5,
+                    qk_rope_head_dim=3,
+                )
+                worker.kv_cache_config.kv_cache_groups = [SimpleNamespace(layer_names=list(caches), kv_cache_spec=spec)]
+                common = SharedPoolTransfer(worker)
+                common.register(caches)
+            transfers.append(common)
+            common.worker.pcp_size, common.worker.pcp_rank = pcp, 0
+            common.worker.vllm_config.parallel_config = SimpleNamespace(decode_context_parallel_size=1)
+            descriptions.append(common.describe_groups())
+            keys.append(common.layouts[0].objects(0, 1, "same-prefix")[0].key)
+        assert all(item["pcp_compatible"] for item in descriptions)
+        assert len({item["handoff_schema"] for item in descriptions}) == 1
+        assert len(set(keys)) == 1
+        consumer = PoolPDScheduler(
+            MagicMock(),
+            local_tp=2,
+            store_tp=4,
+            handoff_schema=descriptions[-1]["handoff_schema"],
+            pcp_handoff_schema=descriptions[-1]["pcp_handoff_schema"],
+            pcp_compatible=descriptions[-1]["pcp_compatible"],
+        )
+        for pcp, description in zip((1, 2, 3), descriptions[:3], strict=True):
+            source = PoolPDParallelConfig(tp_size=4, pcp_size=pcp)
+            producer = PoolPDScheduler(
+                MagicMock(),
+                local_tp=4,
+                parallel_config=source,
+                handoff_schema=description["handoff_schema"],
+                pcp_handoff_schema=description["pcp_handoff_schema"],
+                pcp_compatible=description["pcp_compatible"],
+            )
+            req = SimpleNamespace(
+                request_id=f"pcp{pcp}",
+                prompt_token_ids=list(range(7)),
+                kv_transfer_params={"do_remote_decode": True},
+                status=RequestStatus.FINISHED_LENGTH_CAPPED,
+            )
+            producer.tail_scheduled.add(req.request_id)
+            _, req.kv_transfer_params = producer.request_finished(req, [[1, 2]])
+            assert consumer.get_num_new_matched_tokens(req, 0) == (6, True)
+            assert consumer.producer_parallel[req.request_id] == source
+        common.worker.vllm_config.parallel_config.decode_context_parallel_size = 2
+        assert not common.describe_groups()["pcp_compatible"]
+    finally:
+        for common in transfers:
+            common.close()
 
 
 def test_cpu_gqa_replica_ownership_uses_target_and_draft_architectures():

@@ -17,6 +17,7 @@ from vllm_ascend.distributed.kv_transfer.pd_pool.metadata import (
     PoolPDRequest,
     prompt_digest,
 )
+from vllm_ascend.distributed.kv_transfer.pd_pool.parallel import PoolPDParallelConfig
 
 
 class PoolPDScheduler:
@@ -33,12 +34,25 @@ class PoolPDScheduler:
         handoff_schema=None,
         request_hash_block_size=None,
         hash_lookahead=0,
+        parallel_config=None,
+        pcp_compatible=False,
+        pcp_handoff_schema=None,
     ):
         if type(mtp_tokens) is not int or mtp_tokens < 0:
             raise ValueError("Pool PD requires a nonnegative speculative token count")
         self.handoff_ttl_s = handoff_ttl_s
         self.handoff_schema = handoff_schema
         self.local_tp = local_tp
+        self.parallel_config = parallel_config or PoolPDParallelConfig(tp_size=local_tp)
+        if self.parallel_config.tp_size != local_tp:
+            raise ValueError("Pool PD local TP differs from parallel layout")
+        self.pcp_compatible = pcp_compatible is True
+        self.pcp_handoff_schema = pcp_handoff_schema
+        if self.pcp_compatible and not self.pcp_handoff_schema:
+            raise ValueError("Pool PD PCP components require a registered logical schema")
+        if self.parallel_config.pcp_size > 1 and (self.parallel_config.dcp_size != 1 or not self.pcp_compatible):
+            raise ValueError("Pool PD producer PCP requires a registered compatible component schema")
+        self.producer_parallel: dict[str, PoolPDParallelConfig | None] = {}
         self.store_tp = local_tp if store_tp is None else store_tp
         self._handoff_schemas = {self.store_tp: handoff_schema}
         self.handoff_ids = {}
@@ -67,9 +81,24 @@ class PoolPDScheduler:
                 request, hash_block_size=self.request_hash_block_size, lookahead=self.hash_lookahead
             )
 
+    def _uses_pcp(self, source):
+        return source is not None and source.pcp_size > 1
+
+    def _validate_source(self, params):
+        source = self.parallel_config.validate_receive(params, allow_producer_pcp=self.pcp_compatible)
+        if not self._uses_pcp(source):
+            return source
+
+        # Even a full local hit needs the source layout to release its keys.
+        compatible = params.get("pool_pd_pcp_schema") == self.pcp_handoff_schema
+        if not compatible or params["pool_pd_store_tp"] != self.store_tp:
+            raise ValueError("Pool PD producer PCP requires matching registered cache schemas and Store TP")
+        return source
+
     def get_num_new_matched_tokens(self, request, num_computed_tokens):
         self.requests[request.request_id] = request
         self.pd_load_requests.discard(request.request_id)
+        self.producer_parallel.pop(request.request_id, None)
         params = request.kv_transfer_params or {}
         if not params.get("do_remote_prefill"):
             return self.pool.get_num_new_matched_tokens(request, num_computed_tokens)
@@ -81,6 +110,8 @@ class PoolPDScheduler:
         length = len(request.prompt_token_ids or ())
         if params.get("remote_num_prompt_tokens") != length:
             raise ValueError("Pool PD handoff prompt length differs from the decode request")
+        source = self._validate_source(params)
+        self.producer_parallel[request.request_id] = source
         # Keep the CPD last-token recomputation on D.
         count = max(0, length - 1 - num_computed_tokens)
         if count:
@@ -92,6 +123,11 @@ class PoolPDScheduler:
         remote_tp = receive.store_tp
         if type(remote_tp) is not int or remote_tp < self.local_tp or remote_tp % self.local_tp:
             return f"Incompatible pool PD Store TP: producer {remote_tp!r}, consumer TP {self.local_tp}"
+        # _validate_source already checked the topology-independent PCP
+        # schema. Physical state objects can differ across PCP layouts.
+        if self._uses_pcp(receive.producer_parallel):
+            receive.handoff_schema = None
+            return None
         if self.handoff_schema is None:
             return None
         if receive.handoff_schema is None:
@@ -174,6 +210,11 @@ class PoolPDScheduler:
                 else (request.kv_transfer_params or {}).get("pool_pd_store_tp", self.local_tp)
             ),
             handoff_schema=(request.kv_transfer_params or {}).get("pool_pd_schema"),
+            producer_parallel=(
+                self.parallel_config
+                if (request.kv_transfer_params or {}).get("do_remote_decode")
+                else self.producer_parallel.get(request.request_id)
+            ),
         )
 
     def build_connector_meta(self, output):
@@ -181,6 +222,7 @@ class PoolPDScheduler:
         self.tail_scheduled.difference_update(released)
         for rid in released:
             self.handoff_ids.pop(rid, None)
+            self.producer_parallel.pop(rid, None)
         for rid in output.finished_req_ids:
             self.pd_load_requests.discard(rid)
             self.original_prompts.pop(rid, None)
@@ -236,6 +278,7 @@ class PoolPDScheduler:
                 "do_remote_decode": False,
                 "pool_pd_protocol": self.handoff_protocol,
                 "pool_pd_store_tp": self.store_tp,
+                "pool_pd_parallel": self.parallel_config.to_wire(),
                 "remote_num_prompt_tokens": self.original_prompts.get(
                     request.request_id, (len(request.prompt_token_ids), None)
                 )[0],
@@ -244,6 +287,8 @@ class PoolPDScheduler:
                 handoff["pool_pd_handoff_id"] = self.handoff_ids[request.request_id]
             if self.handoff_schema is not None:
                 handoff["pool_pd_schema"] = self.handoff_schema
+            if self.pcp_compatible:
+                handoff["pool_pd_pcp_schema"] = self.pcp_handoff_schema
             if self.need_truncate or self.mtp_tokens:
                 handoff["pool_pd_mtp_tokens"] = self.mtp_tokens
             logger.info(

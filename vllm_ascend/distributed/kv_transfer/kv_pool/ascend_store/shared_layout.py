@@ -427,6 +427,10 @@ class SharedPoolLayout:
     def register(self, caches: Mapping[str, Sequence[torch.Tensor]], num_blocks: int):
         if num_blocks <= 0 or self.num_blocks:
             raise ValueError("Register a positive block count exactly once")
+        # Preserve the actual registered views for request-specific state
+        # resharding on D. A second descriptor references the same storage;
+        # it does not allocate, pack or change the model's cache.
+        self.registered_caches = {name: tuple(values) for name, values in caches.items()}
         views = []
         layer_layouts = {}
         for name, spec in self.specs.items():
@@ -525,5 +529,42 @@ class SharedPoolLayout:
                             cursor += size
                             token += count
             key = self.key(shard, self.partial_digest(digest, valid_tokens))
-            result.append(PoolObject(key, cursor, block_id, tuple(ranges)))
+            # An incomplete compression group has no persistent row yet.
+            # Its content lives entirely in the separately transferred ring.
+            if cursor:
+                result.append(PoolObject(key, cursor, block_id, tuple(ranges)))
         return tuple(result)
+
+    def partial_object_keys(self, digest: str, valid_tokens: int) -> tuple[str, ...]:
+        if self.state or not 0 < valid_tokens < self.chunk_size:
+            raise ValueError("Partial keys require an incomplete attention chunk")
+        if not any(
+            valid_tokens // component.tokens_per_state
+            for parts in self.component_views.values()
+            for component, _ in parts
+        ):
+            return ()
+        return self.object_keys(self.partial_digest(digest, valid_tokens))
+
+    def global_state_schema(self):
+        """Logical GDN/KDA state, independent of TP/PCP and page padding."""
+        if not self.state or not getattr(self, "pcp_head_sharded", False):
+            raise ValueError("Global state schema requires a registered head-sharded state")
+        from vllm.model_executor.layers.mamba.mamba_utils import get_conv_state_layout
+
+        orientation = get_conv_state_layout()
+        channel_axis = 1 if orientation == "SD" else 0
+        owners = []
+        for name, spec in self.specs.items():
+            conv, recurrent = (list(shape) for shape in spec.shapes)
+            conv[channel_axis] *= self.local_tp
+            recurrent[0] *= self.local_tp
+            owners.append((name, tuple(conv), tuple(recurrent), tuple(map(str, spec.dtypes)), str(spec.mamba_type)))
+        return (
+            "shared_pcp_gdn_v1",
+            self.cache_prefix,
+            self.block_size,
+            self.hash_block_size,
+            orientation,
+            tuple(owners),
+        )
