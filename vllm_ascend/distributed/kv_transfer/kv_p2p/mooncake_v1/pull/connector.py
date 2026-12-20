@@ -21,9 +21,9 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.pull.scheduler impor
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.pull.worker import MooncakeConnectorWorker
 
 if TYPE_CHECKING:
+    from vllm.forward_context import ForwardContext
     from vllm.v1.attention.backend import AttentionMetadata
     from vllm.v1.request import Request
-    from vllm.v1.worker.gpu_model_runner import ForwardContext  # type: ignore[import-not-found]
 
 
 class MooncakeConnector(MooncakeConnectorBase):

@@ -1,7 +1,6 @@
 import contextlib
 import ctypes
 import importlib.util
-import inspect
 import os
 import sys
 import threading
@@ -85,9 +84,7 @@ for _k, _v in _saved_modules.items():
 
 from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector  # noqa: E402
 
-# The deferred-finalize hook only exists on the newer connector API; the
-# release lane finalizes inside post_forward().
-DEFERS_FINALIZE = "defer_finalize" in inspect.signature(ActiveKVConnector.post_forward).parameters
+from vllm_ascend.utils import vllm_version_is  # noqa: E402
 
 GET_META_MSG = b"get_meta_msg"
 DONE_SENDING_MSG = b"done_sending_msg"
@@ -1537,7 +1534,11 @@ class TestMooncakeLayerwiseStepLifecycle(unittest.TestCase):
             patch("vllm.v1.worker.gpu.kv_connector.get_forward_context", return_value=SimpleNamespace()),
             patch("torch.npu.Event", side_effect=lambda: MagicMock()),
         ):
-            runner = ActiveKVConnector(self.worker.vllm_config, {})
+            if vllm_version_is("0.35.0"):
+                runner = ActiveKVConnector(self.worker.vllm_config, {})
+            else:
+                self.worker.vllm_config.kv_transfer_config.enable_kv_checksum = False
+                runner = ActiveKVConnector(self.worker.vllm_config, MagicMock(), {}, MagicMock())
             for step in range(2):
                 metadata = MooncakeLayerwiseConnectorMetadata()
                 metadata.requests["req"] = SimpleNamespace(local_block_ids=[[3]], remote_block_ids=[[5]])
@@ -1584,10 +1585,6 @@ class TestMooncakeLayerwiseStepLifecycle(unittest.TestCase):
                 self.assertEqual(self.worker.wait_for_save.call_count, step + 1)
                 self.assertFalse(self.connector.has_connector_metadata())
 
-    @unittest.skipUnless(
-        DEFERS_FINALIZE,
-        "the connector API has no deferred finalize hook on this vLLM version",
-    )
     def test_producer_step_lifecycle_deferred_and_pre_forward_loads(self):
         # has_sync_kv_loads=False: deferred load prepares the first forward
         # and preserves MTP across steps.

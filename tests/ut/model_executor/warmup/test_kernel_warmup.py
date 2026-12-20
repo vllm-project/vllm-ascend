@@ -118,6 +118,7 @@ def _make_dspark_builder(*, device_metadata=True):
     builder.model_config.hf_config.sliding_window = 4096
     builder.speculative_config.num_speculative_tokens = 3
     group = MagicMock()
+    group.metadata_builders = [builder]
     group.get_metadata_builder.return_value = builder
     group.kv_cache_group_id = 0
     return group, builder
@@ -134,7 +135,9 @@ def test_dspark_walker_v2_speculator_path_registers_nested_groups(mock_register)
     worker, _ = _make_worker()
     group, _ = _make_dspark_builder()
     nested_group, _ = _make_dspark_builder()
-    worker.model_runner.speculator = SimpleNamespace(attn_groups=[[group], nested_group])
+    worker.model_runner.speculator = SimpleNamespace(
+        attn_groups=[[group, SimpleNamespace(metadata_builders=[])], nested_group]
+    )
     block_table = MagicMock()
     block_table.get_device_tensor.return_value.shape = [0, 1024]
     worker.model_runner.input_batch = SimpleNamespace(block_table=[block_table])
@@ -147,14 +150,16 @@ def test_dspark_walker_v2_speculator_path_registers_nested_groups(mock_register)
 
 @patch("vllm_ascend.ops.triton.dspark_swa_indices.register_dspark_swa_indices_warmup")
 @patch.object(kw, "HAS_TRITON", True)
-def test_dspark_walker_skips_eager_builders(mock_register):
-    """Eager-path builders compile lazily at first call; no pre-capture key."""
-    worker, _ = _make_worker()
-    group, _ = _make_dspark_builder(device_metadata=False)
+@pytest.mark.parametrize("context_only", [False, True], ids=["eager", "context-only"])
+def test_dspark_walker_skips_unused_warmup(mock_register, context_only):
+    worker, _ = _make_worker(speculative_config=SimpleNamespace(prefill_context_kv_only=context_only))
+    group, _ = _make_dspark_builder(device_metadata=context_only)
     worker.model_runner.speculator = SimpleNamespace(attn_groups=[group])
 
     assert kw._register_dspark_swa_indices_warmup(worker) == 0
     mock_register.assert_not_called()
+    if context_only:
+        group.get_metadata_builder.assert_not_called()
 
 
 def test_v2_initialize_kv_cache_upstream_holds_registry_window():

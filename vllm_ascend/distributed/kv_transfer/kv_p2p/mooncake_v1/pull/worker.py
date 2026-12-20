@@ -91,7 +91,6 @@ from vllm_ascend.utils import (
     get_kv_cache_tensor_layers,
     get_mamba_cache_mode,
     model_uses_sfa_sparse,
-    vllm_version_is,
 )
 
 MooncakeAgentMetadata = PullAgentMetadata
@@ -658,28 +657,6 @@ class MooncakeConnectorWorker(MooncakeConnectorWorkerBase):
 
         return self._merge_overlapping_register_regions(ptrs, lengths)
 
-    def _get_registered_kv_tensor_buffers_hybrid(
-        self, kv_caches: dict[str, torch.Tensor]
-    ) -> tuple[list[int], list[int]]:
-        ptrs: list[int] = []
-        lengths: list[int] = []
-
-        for kv_cache_tensor in self.kv_cache_config.kv_cache_tensors:
-            shared_addrs: list[int] = []
-            for layer_name in get_kv_cache_tensor_layers(kv_cache_tensor):
-                for single_kv_cache in self._as_kv_cache_tuple(kv_caches[layer_name]):
-                    shared_addrs.append(single_kv_cache.data_ptr())
-
-            if not shared_addrs:
-                continue
-            base_addr = min(shared_addrs)
-            if base_addr % KV_CACHE_BUFFER_ALIGNMENT != 0:
-                raise RuntimeError(f"Tensor start addr {base_addr} is not aligned to 2 MiB.")
-            ptrs.append(base_addr)
-            lengths.append(kv_cache_tensor.size)
-
-        return ptrs, lengths
-
     def _get_registered_layer_buffers(self, kv_caches: dict[str, torch.Tensor]) -> tuple[list[int], list[int]]:
         ptrs: list[int] = []
         lengths: list[int] = []
@@ -739,13 +716,10 @@ class MooncakeConnectorWorker(MooncakeConnectorWorkerBase):
                 self.block_size_scale[layer_idx].append(block_size_scale)
                 self.kv_caches_base_addr[layer_idx].append(single_kv_cache.data_ptr())
 
-        if has_mamba_group or (self.use_hybrid and not vllm_version_is("0.34.0")):
+        if has_mamba_group or self.use_hybrid:
             # Native group descriptors can put a layer view at an offset from
             # the aligned backing buffer, including hybrid groups without Mamba.
             ptrs, lengths = self._get_registered_kv_tensor_buffers(kv_caches)
-            register_regions = RegisterRegions(ptrs=ptrs, lengths=lengths)
-        elif self.use_hybrid:
-            ptrs, lengths = self._get_registered_kv_tensor_buffers_hybrid(kv_caches)
             register_regions = RegisterRegions(ptrs=ptrs, lengths=lengths)
         else:
             # For normal attention / sparse-c8 KV cache, keep metadata at the

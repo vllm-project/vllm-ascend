@@ -10,6 +10,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorRole,
     KVConnectorTransferResults,
 )
+from vllm.logger import logger
 from vllm.v1.kv_cache_interface import KVCacheConfig
 
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.base.connector import (
@@ -22,10 +23,10 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.layerwise.scheduler 
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.layerwise.worker import MooncakeLayerwiseConnectorWorker
 
 if TYPE_CHECKING:
+    from vllm.forward_context import ForwardContext
     from vllm.v1.attention.backend import AttentionMetadata
     from vllm.v1.outputs import KVConnectorOutput
     from vllm.v1.request import Request
-    from vllm.v1.worker.gpu_model_runner import ForwardContext  # type: ignore[import-not-found]
 
 
 class MooncakeLayerwiseConnector(MooncakeConnectorBase):
@@ -46,6 +47,10 @@ class MooncakeLayerwiseConnector(MooncakeConnectorBase):
         self._connector_metadata = MooncakeLayerwiseConnectorMetadata()
 
         if role == KVConnectorRole.SCHEDULER:
+            logger.warning_once(
+                "MooncakeLayerwiseConnector is deprecated. Migrate both Prefill and Decode to "
+                "MooncakeConnectorV2 with kv_connector_extra_config.use_layerwise=true."
+            )
             self.connector_scheduler: MooncakeLayerwiseConnectorScheduler | None = MooncakeLayerwiseConnectorScheduler(
                 vllm_config, kv_cache_config, str(self.engine_id)
             )

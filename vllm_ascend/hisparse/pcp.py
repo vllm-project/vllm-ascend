@@ -8,14 +8,15 @@ Core retains residency scheduling, DMA and the Host write completion fence.
 
 import torch
 from vllm.forward_context import get_forward_context, is_forward_context_available
+from vllm.v1.core.single_type_kv_cache_manager import HiSparseHotManager
 from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector
 
 from vllm_ascend.utils import vllm_version_is
 
-if vllm_version_is("0.34.0"):
-    from vllm.v1.kv_cache_interface import HiSparseHotSpec, HiSparseResidentSpec
+if vllm_version_is("0.35.0"):
+    from vllm.v1.core.single_type_kv_cache_manager import HiSparseResidentManager as HiSparseDeviceManager
 else:
-    from vllm.v1.core.single_type_kv_cache_manager import HiSparseHotManager, HiSparseResidentManager
+    from vllm.v1.core.single_type_kv_cache_manager import HiSparseDeviceManager
 
 
 def prepare_pcp_query_metadata(metadata, states, local_states, world_size):
@@ -80,29 +81,19 @@ class PCPHiSparseConnector(ActiveKVConnector):
         self._pcp_write_request_ids = None
         self._global_block_tables = block_tables
         groups = hisparse_worker.kv_cache_config.kv_cache_groups
-        if vllm_version_is("0.34.0"):
-            resident_groups = [
-                i for i, group in enumerate(groups) if isinstance(group.kv_cache_spec, HiSparseResidentSpec)
-            ]
-            hot_groups = [
-                i
-                for i, group in enumerate(groups)
-                if isinstance(group.kv_cache_spec, HiSparseHotSpec)
-                for _ in group.layer_names
-            ]
-        else:
-            resident_groups = [
-                i for i, group in enumerate(groups) if issubclass(group.manager_cls, HiSparseResidentManager)
-            ]
-            hot_groups = [
-                i
-                for i, group in enumerate(groups)
-                if issubclass(group.manager_cls, HiSparseHotManager)
-                for _ in group.layer_names
-            ]
+        resident_groups = [i for i, group in enumerate(groups) if issubclass(group.manager_cls, HiSparseDeviceManager)]
+        hot_groups = [
+            i
+            for i, group in enumerate(groups)
+            if issubclass(group.manager_cls, HiSparseHotManager)
+            for _ in group.layer_names
+        ]
         self._pcp_bindings = []
         for cache, hot_group in zip(hisparse_worker.cache_handles, hot_groups, strict=True):
-            self._pcp_bindings.append((cache, resident_groups[cache.runtime.resident_source_index], hot_group))
+            group_index = (
+                cache.runtime.resident_source_index if vllm_version_is("0.35.0") else cache.runtime.device_group_index
+            )
+            self._pcp_bindings.append((cache, resident_groups[group_index], hot_group))
         self._pcp_host_group_id = host_group_id
         # Bind before graph capture, which bypasses connector.pre_forward.
         slots = manager._gathered_kv_slot_mappings
@@ -115,7 +106,10 @@ class PCPHiSparseConnector(ActiveKVConnector):
         cache.slot_mapping = slots[group_id]
         cache.mirror_slot_mapping = slots[self._pcp_host_group_id]
         # Resident keeps its persistent state table; Source/Hot use query rows.
-        cache.source_block_table = tables[self._pcp_host_group_id]
+        if vllm_version_is("0.35.0"):
+            cache.source_block_table = tables[self._pcp_host_group_id]
+        else:
+            cache.host_block_table = tables[self._pcp_host_group_id]
         cache.runtime.hot_block_table = tables[hot_group_id]
 
     def prepare_draft_prefill(self):

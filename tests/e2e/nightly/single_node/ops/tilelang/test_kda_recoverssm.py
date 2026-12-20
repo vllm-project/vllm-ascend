@@ -87,11 +87,11 @@ def worker_workspace():
     reset_workspace_manager()
 
 
-def make_case(heads, window):
+def make_case(heads, window, batch=3):
     """Build the packed, bounded-gate Kimi serving layout."""
-    device, dim, batch = torch.device("npu", 0), HEAD_DIM, 3
+    device, dim = torch.device("npu", 0), HEAD_DIM
     capacity = batch + 2
-    starts = list(accumulate((window, window - 1, 1), initial=0))
+    starts = list(accumulate((window, window - 1, 1)[:batch], initial=0))
     blocks = list(range(1, batch + 1))
     indices = torch.tensor(blocks, dtype=torch.int32, device=device)[:, None].repeat(1, window)[:, 0]
     q, k, v = torch.randn(1, starts[-1], 3 * heads, dim, dtype=torch.bfloat16, device=device).split(heads, dim=2)
@@ -177,11 +177,11 @@ def check_replay(graph, cases):
         assert_result(case)
 
 
-@pytest.mark.parametrize("window,heads", [(4, 96), (8, 3)])
+@pytest.mark.parametrize("window,heads,second_batch", [(4, 96, 1), (8, 3, 2)])
 @torch.inference_mode()
-def test_warmed_multilayer_graph_replay(window, heads, worker_workspace, monkeypatch):
+def test_warmed_multilayer_graph_replay(window, heads, second_batch, worker_workspace, monkeypatch):
     """First capture reuses warmed kernels and scratch without mixing layers."""
-    cases = [make_case(heads, window) for _ in range(2)]
+    cases = [make_case(heads, window), make_case(heads, window, second_batch)]
     assert cases[0].owner.kernel is None
     cases[0].call["out"] = None
     registry = JitWarmupRegistry(None)
@@ -190,8 +190,8 @@ def test_warmed_multilayer_graph_replay(window, heads, worker_workspace, monkeyp
     registry.warmup()
     owner = cases[0].owner
     assert owner.kernel is cases[1].owner.kernel
-    key = kda_verify.VerifyCompileKey(3, True, window, heads * HEAD_DIM, True)
-    assert key in owner.kernel._compiled_cache
+    key = kda_verify.VerifyCompileKey(True, window, heads * HEAD_DIM, True)
+    assert len(owner.kernel._compiled_cache) == 2
     executor = Mock(wraps=owner.kernel.executor)
     unexpected = Mock(side_effect=AssertionError("Capture must reuse startup executors"))
     monkeypatch.setattr(owner.kernel, "executor", executor)
@@ -206,8 +206,8 @@ def test_warmed_multilayer_graph_replay(window, heads, worker_workspace, monkeyp
     assert executor.call_args_list == [call(key)] * len(cases)
     for blocks in ([1, 2, 3], [0, 1, 2]):
         for case in cases:
-            case.blocks = blocks
-            case.call["state_indices"].copy_(torch.tensor(blocks, dtype=torch.int32, device="npu"))
+            case.blocks = blocks[: len(case.starts) - 1]
+            case.call["state_indices"].copy_(torch.tensor(case.blocks, dtype=torch.int32, device="npu"))
             case.call["q"].mul_(-0.5)
             case.call["v"].mul_(-1)
             case.call["raw_beta"].add_(0.125)

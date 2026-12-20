@@ -65,6 +65,10 @@ def harness():
         patch.object(mmrs, "get_forward_context", return_value=context),
         patch.object(mmrs, "get_current_vllm_config", return_value=make_config()),
         patch.object(mmrs, "get_current_hardware_profile", return_value=profile),
+        # The op is built in tests without init_ascend_config, so the fused
+        # MC2 check reads a patched inactive configuration.
+        patch.object(mmrs, "get_ascend_config", return_value=SimpleNamespace(enable_fused_mc2=0)),
+        patch.object(mmrs, "is_mega_moe_supported", return_value=False),
         patch.object(
             mmrs.torch_npu, "get_npu_format", return_value=mmrs.ACL_FORMAT_FRACTAL_ND, create=True
         ) as weight_format,
@@ -302,7 +306,7 @@ def test_non_parallel_input_is_split_before_fallback(harness):
     h.fused.assert_not_called()
 
 
-@pytest.mark.parametrize("gate", ["lora", "decode_node", "pcp", "dcp", "hardware"])
+@pytest.mark.parametrize("gate", ["lora", "decode_node", "pcp", "dcp", "hardware", "megamoe"])
 def test_config_and_hardware_gates_only_disable_fusion(harness, gate):
     # Every former install-time rejection now means: installed, but the
     # dynamic gate never leaves the fallback path.
@@ -325,6 +329,11 @@ def test_config_and_hardware_gates_only_disable_fusion(harness, gate):
     with (
         patch.object(mmrs, "get_current_vllm_config", return_value=config),
         patch.object(mmrs, "get_current_hardware_profile", return_value=profile),
+        # "megamoe": CANN MegaMoe (requested as 2/3) owns the AI CPU (KFC)
+        # communication resources, so the op must stay on the fallback path
+        # (#25581); the other gates keep the default inactive MegaMoe.
+        patch.object(mmrs, "get_ascend_config", return_value=SimpleNamespace(enable_fused_mc2=int(gate == "megamoe"))),
+        patch.object(mmrs, "is_mega_moe_supported", return_value=gate == "megamoe"),
     ):
         op = make_op(h.layer)
     assert op._static_reason is not None
@@ -332,6 +341,22 @@ def test_config_and_hardware_gates_only_disable_fusion(harness, gate):
     torch.testing.assert_close(op.run(x), h.scatter(h.projection(h.layer, x, None)))
     h.fused.assert_not_called()
     h.reduce_scatter.assert_called_once()
+
+
+def test_dispatch_ffn_combine_keeps_the_fused_path(harness):
+    # #25581: plain dispatch-FFN-combine (enable_fused_mc2=1) does not hold
+    # the AI CPU (KFC) communication resources, so fusion stays available.
+    h = harness
+    profile = Mock()
+    profile.supports.return_value = True
+    with (
+        patch.object(mmrs, "get_current_vllm_config", return_value=make_config()),
+        patch.object(mmrs, "get_current_hardware_profile", return_value=profile),
+        patch.object(mmrs, "get_ascend_config", return_value=SimpleNamespace(enable_fused_mc2=1)),
+        patch.object(mmrs, "is_mega_moe_supported", return_value=False),
+    ):
+        op = make_op(h.layer)
+    assert op._static_reason is None
 
 
 @pytest.mark.parametrize(
