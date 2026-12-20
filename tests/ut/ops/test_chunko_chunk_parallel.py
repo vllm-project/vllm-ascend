@@ -12,7 +12,6 @@
 
 import pytest
 import torch
-
 from vllm.triton_utils import triton
 
 from vllm_ascend.ops.triton.fla.chunk_o import chunk_fwd_kernel_o, chunk_fwd_o
@@ -28,7 +27,7 @@ H = 128
 K = 32
 V = 32
 DTYPE = torch.bfloat16
-SCALE = 32 ** -0.5
+SCALE = 32**-0.5
 
 
 def _make(T, seed=0):
@@ -108,8 +107,8 @@ def test_gate_fallback_large_state_tile():
     NT = T // BT
     h = torch.randn(1, NT, H, K_, V_, dtype=DTYPE, device=DEVICE)
     glog = -torch.rand(1, T, H, dtype=torch.float32, device=DEVICE)
-    fast = chunk_fwd_o(q, k, v, h, glog, scale=K_ ** -0.5)
-    assert torch.equal(fast, _stock(q, k, v, h, glog, scale=K_ ** -0.5))
+    fast = chunk_fwd_o(q, k, v, h, glog, scale=K_**-0.5)
+    assert torch.equal(fast, _stock(q, k, v, h, glog, scale=K_**-0.5))
 
 
 def test_torch_reference_sanity():
@@ -137,7 +136,7 @@ def test_torch_reference_sanity():
             gl = glog.float()[n, sl]  # [BT, H_]
             gth = gl.t()  # [H_, BT]
             qh = torch.einsum("thk,hkv->thv", qc, hc)  # [BT, H_, V_]
-            qk = torch.einsum("thk,shk->ths", qc, kc)  # [BT, H_, BT]
+            qk = torch.einsum("ahk,bhk->ahb", qc, kc)  # [BT, H_, BT]
             diff = gth[:, :, None] - gth[:, None, :]  # [H_, t, s]
             qk = qk.permute(1, 0, 2) * torch.exp(torch.where(diff <= 0, diff, neg_inf))
             qk = torch.where(causal, qk, 0.0)  # t >= s
