@@ -22,7 +22,9 @@
 
 ### A2 dense prefill
 
-For BF16 activations and weights, contiguous activation rows, `H=4096` and at least 4,096 tokens, the persistent kernel keeps both weight vectors in each program across rows. It launches two programs per vector core to overlap the row loads and reductions. Each program processes a disjoint set of rows at a fixed grid stride. The output uses 64-bit row offsets and requires no additional workspace.
+GLM MTP registers `GLM_MTP_EH_NORM` for warmup and passes the same instance as `persistent_kernel` in forward. The model selects a hidden size of 4,096 and a minimum of 4,096 tokens. Warmup checks the scheduler's token budget. Forward checks the actual number of rows. Callers that omit the argument always use the general kernel, even for a matching shape.
+
+For BF16 activations and weights with contiguous activation rows, the persistent kernel keeps both weight vectors in each program across rows. It launches two programs per vector core to overlap the row loads and reductions. Each program processes a disjoint set of rows at a fixed grid stride. The output uses 64-bit row offsets and requires no additional workspace.
 
 This path requires positions, the default shared epsilon and compiler FP fusion. The wrapper keeps the general kernel for Dynamo tracing, other devices, smaller batches, strided activations, different epsilons and the unmasked HY4 caller.
 
@@ -42,6 +44,7 @@ The first six parameters are required; the keyword-only options have defaults.
 | `eps` | Attribute | Positive finite normalization epsilon | float | Scalar |
 | `hidden_eps` | Attribute | Optional second epsilon; defaults to `eps` | float / None | Scalar |
 | `enable_fp_fusion` | Attribute | Compiler FP fusion, default True; HY4 passes False to retain its rounding | bool | Scalar |
+| `persistent_kernel` | Attribute | Optional model-owned launcher. Defaults to `None` | PersistentEhNormKernel / None | — |
 | Return value | Output | Concatenated normalized values, shape `[N, 2H]` | Same as `inputs_embeds` | Contiguous ND |
 
 ## Constraints

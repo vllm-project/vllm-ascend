@@ -12,10 +12,6 @@ from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.ops.triton.ascend_jit_warmup import AscendTritonJitKernel
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
 
-# Only the large, dense GLM MTP prefill benefits from amortizing the two
-# weight loads on A2. Keep small batches on the one-program-per-token kernel.
-_GLM_HIDDEN_SIZE = 4096
-_PERSISTENT_MIN_TOKENS = 4096
 _PROGRAMS_PER_VECTOR_CORE = 2
 
 
@@ -95,23 +91,38 @@ def _dense_mtp_norm_kernel(
         tl.store(out_ptr + 2 * offset + H + cols, _rms_norm(prev, hw, eps, H))
 
 
-class _DenseMtpNormKernel(AscendTritonJitKernel[torch.dtype]):
+class PersistentEhNormKernel(AscendTritonJitKernel[torch.dtype]):
+    """A model's explicit opt-in, shared by JIT warmup and forward."""
+
     kernel = _dense_mtp_norm_kernel
     bind_launch_inputs = False
 
+    def __init__(self, *, hidden_size: int, min_tokens: int) -> None:
+        super().__init__()
+        # The unmasked tl.arange spans exactly one row.
+        if hidden_size <= 0 or hidden_size & (hidden_size - 1):
+            raise ValueError("Persistent EH norm requires a power-of-two hidden size")
+        if min_tokens <= 0:
+            raise ValueError("Persistent EH norm requires a positive token cutoff")
+        self.hidden_size = hidden_size
+        self.min_tokens = min_tokens
+
+    def supports(self, hidden_size: int, dtype: torch.dtype, num_tokens: int) -> bool:
+        return (
+            num_tokens >= self.min_tokens
+            and hidden_size == self.hidden_size
+            and dtype == torch.bfloat16
+            and get_ascend_device_type() == AscendDeviceType.A2
+        )
+
     def get_warmup_keys(self, hidden_size: int, dtype: torch.dtype, max_tokens: int) -> list[torch.dtype]:
-        if (
-            hidden_size != _GLM_HIDDEN_SIZE
-            or dtype != torch.bfloat16
-            or max_tokens < _PERSISTENT_MIN_TOKENS
-            or get_ascend_device_type() != AscendDeviceType.A2
-        ):
+        if not self.supports(hidden_size, dtype, max_tokens):
             return []
-        # GLM MTP takes positions from the runner's aligned INT64 input buffer.
+        # The runner uses an aligned INT64 positions buffer.
         return [torch.int64]
 
     def warmup_inputs(self, compile_key: torch.dtype) -> dict[str, Any]:
-        n, h = _PERSISTENT_MIN_TOKENS, _GLM_HIDDEN_SIZE
+        n, h = self.min_tokens, self.hidden_size
         return dict(
             pos=TritonWarmupTensor(compile_key, shape=(n,)),
             embeds=TritonWarmupTensor(torch.bfloat16, shape=(n, h)),
@@ -135,11 +146,8 @@ class _DenseMtpNormKernel(AscendTritonJitKernel[torch.dtype]):
             eps=eps,
             out_ptr=out,
             num_tokens=num_tokens,
-            H=_GLM_HIDDEN_SIZE,
+            H=self.hidden_size,
         )
-
-
-DENSE_MTP_NORM = _DenseMtpNormKernel()
 
 
 def fused_eh_norm(
@@ -152,12 +160,14 @@ def fused_eh_norm(
     *,
     hidden_eps: float | None = None,
     enable_fp_fusion: bool = True,
+    persistent_kernel: PersistentEhNormKernel | None = None,
 ) -> torch.Tensor:
     """Concatenate two weighted RMSNorms, masking embeds only with positions.
 
     None positions leave both inputs unchanged, as required by HY4 DFly.
-    Defaults retain GLM's position-zero masking, shared epsilon and compiler
-    fusion. HY4 can preserve its distinct epsilons and unfused FP32 arithmetic.
+    The general kernel is the default. A model may pass the same persistent
+    kernel it registered for warmup. HY4 keeps its distinct epsilons and
+    unfused FP32 arithmetic.
     """
     if inputs_embeds.shape != previous_hidden.shape:
         raise ValueError("RMSNorm concatenation inputs must have matching shapes")
@@ -170,20 +180,19 @@ def fused_eh_norm(
     n, h = inputs_embeds.shape
     out = torch.empty(n, 2 * h, dtype=inputs_embeds.dtype, device=inputs_embeds.device)
     if (
-        not torch.compiler.is_compiling()
-        and n >= _PERSISTENT_MIN_TOKENS
-        and h == _GLM_HIDDEN_SIZE
+        persistent_kernel is not None
+        and not torch.compiler.is_compiling()
+        and persistent_kernel.supports(h, inputs_embeds.dtype, n)
         and positions is not None
         and hidden_eps is None
         and enable_fp_fusion
-        and inputs_embeds.dtype == previous_hidden.dtype == enorm_w.dtype == hnorm_w.dtype == torch.bfloat16
+        and inputs_embeds.dtype == previous_hidden.dtype == enorm_w.dtype == hnorm_w.dtype
         and inputs_embeds.is_contiguous()
         and previous_hidden.is_contiguous()
-        and get_ascend_device_type() == AscendDeviceType.A2
     ):
         init_device_properties_triton()
         programs = _PROGRAMS_PER_VECTOR_CORE * get_vectorcore_num()
-        DENSE_MTP_NORM(positions, inputs_embeds, previous_hidden, enorm_w, hnorm_w, eps, out, n, programs)
+        persistent_kernel(positions, inputs_embeds, previous_hidden, enorm_w, hnorm_w, eps, out, n, programs)
         return out
     _fused_eh_norm_kernel[(n,)](
         positions,

@@ -7,6 +7,7 @@ import torch.nn.functional as F
 
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.models.glm5next.mtp import GLM_MTP_EH_NORM
 from vllm_ascend.ops.triton.linearnorm.fused_eh_norm import fused_eh_norm
 
 TOLERANCES = {
@@ -90,10 +91,8 @@ def test_dense_mtp_prefill(num_tokens):
     previous = torch.randn_like(embeds)
     ew, hw = torch.randn_like(embeds[0]), torch.randn_like(embeds[0])
     eps = 1e-5
-    actual = fused_eh_norm(pos, embeds, previous, ew, hw, eps)
-
-    # Supplying the second epsilon explicitly uses the general kernel.
-    baseline = fused_eh_norm(pos, embeds, previous, ew, hw, eps, hidden_eps=eps)
+    actual = fused_eh_norm(pos, embeds, previous, ew, hw, eps, persistent_kernel=GLM_MTP_EH_NORM)
+    baseline = fused_eh_norm(pos, embeds, previous, ew, hw, eps)
     torch.testing.assert_close(actual, baseline, rtol=0, atol=0)
     expected = fused_eh_norm_ref(pos.cpu(), embeds.cpu(), previous.cpu(), ew.cpu(), hw.cpu(), eps)
     torch.testing.assert_close(actual.cpu(), expected, rtol=2**-6, atol=2**-6)

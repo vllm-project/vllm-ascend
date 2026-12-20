@@ -88,8 +88,12 @@ def test_mtp_sp_preserves_full_recycled_states(monkeypatch, use_sp, num_tokens, 
     predictor.mtp_block = decoder
     predictor.shared_head = nn.Module()
     predictor.shared_head.norm = _Norm()
-    # Isolate the unrelated fused input normalization kernel.
-    monkeypatch.setattr(mtp_module, "fused_eh_norm", lambda p, e, h, *args: e + h)
+
+    def input_norm(p, e, h, *args, persistent_kernel):
+        assert persistent_kernel is mtp_module.GLM_MTP_EH_NORM
+        return e + h
+
+    monkeypatch.setattr(mtp_module, "fused_eh_norm", input_norm)
 
     collectives: list[str] = []
 

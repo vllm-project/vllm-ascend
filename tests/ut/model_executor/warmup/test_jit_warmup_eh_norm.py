@@ -7,12 +7,13 @@ import torch
 
 from tests.ut.model_executor.warmup.helpers import make_registry
 from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.models.glm5next.mtp import GLM_MTP_EH_NORM
 from vllm_ascend.ops.triton.linearnorm import fused_eh_norm as eh
 
 
 def test_dense_mtp_warmup(monkeypatch):
     monkeypatch.setattr(eh, "get_ascend_device_type", lambda: AscendDeviceType.A2)
-    owner = eh.DENSE_MTP_NORM
+    owner = GLM_MTP_EH_NORM
     config = (4096, torch.bfloat16, 4096)
     registry = make_registry()
     owner.register_warmup(*config)
@@ -28,19 +29,32 @@ def test_dense_mtp_warmup(monkeypatch):
     assert not owner.get_warmup_keys(*config)
 
 
-@pytest.mark.parametrize("n", [4095, 4096])
-def test_mtp_layout_and_launch(monkeypatch, n):
-    monkeypatch.setattr(eh, "get_ascend_device_type", lambda: AscendDeviceType.A2)
+@pytest.mark.parametrize("width,cutoff", [(0, 1), (3072, 1), (4096, 0)])
+def test_persistent_kernel_requires_full_rows_and_positive_cutoff(width, cutoff):
+    with pytest.raises(ValueError):
+        eh.PersistentEhNormKernel(hidden_size=width, min_tokens=cutoff)
+
+
+@pytest.mark.parametrize(
+    "n,case",
+    [(4095, "glm"), (4096, "glm"), (4096, "default"), (4096, "strided"), (4096, "fp16"), (4096, "a3")],
+)
+def test_mtp_layout_and_launch(monkeypatch, n, case):
+    device = AscendDeviceType.A3 if case == "a3" else AscendDeviceType.A2
+    monkeypatch.setattr(eh, "get_ascend_device_type", lambda: device)
     monkeypatch.setattr(eh, "init_device_properties_triton", lambda: None)
     monkeypatch.setattr(eh, "get_vectorcore_num", lambda: 40)
     general = MagicMock()
     monkeypatch.setattr(eh, "_fused_eh_norm_kernel", general)
-    x = torch.empty((n, 4096), dtype=torch.bfloat16, device="meta")
+    dtype = torch.float16 if case == "fp16" else torch.bfloat16
+    stride = 2 if case == "strided" else 1
+    x = torch.empty((n, 4096 * stride), dtype=dtype, device="meta")[:, ::stride]
     pos = torch.arange(2 * n)[::2]
-    ew = torch.randn(8192, dtype=torch.bfloat16)[::2]
-    hw = torch.randn(8192, dtype=torch.bfloat16)[1::2]
-    if n < 4096:
-        eh.fused_eh_norm(pos, x, x, ew, hw, 1e-5)
+    ew = torch.randn(8192, dtype=dtype)[::2]
+    hw = torch.randn(8192, dtype=dtype)[1::2]
+    if n < 4096 or case != "glm":
+        kwargs = {} if case == "default" else {"persistent_kernel": GLM_MTP_EH_NORM}
+        eh.fused_eh_norm(pos, x, x, ew, hw, 1e-5, **kwargs)
         general.__getitem__.assert_called_once_with((n,))
         args = general.__getitem__.return_value.call_args.args
         vectors = args[0], args[5], args[6]
@@ -59,12 +73,13 @@ def test_mtp_layout_and_launch(monkeypatch, n):
         )
         # The launcher caches argument names. Keep the mock off the model's
         # shared wrapper so later tests still inspect the real kernel.
-        owner = eh._DenseMtpNormKernel()
-        monkeypatch.setattr(eh, "DENSE_MTP_NORM", owner)
+        owner = eh.PersistentEhNormKernel(
+            hidden_size=GLM_MTP_EH_NORM.hidden_size, min_tokens=GLM_MTP_EH_NORM.min_tokens
+        )
         monkeypatch.setattr(owner, "kernel", dense)
         owner.compile(torch.int64)
         dense.__getitem__.assert_not_called()
-        out = eh.fused_eh_norm(pos, x, x, ew, hw, 1e-5)
+        out = eh.fused_eh_norm(pos, x, x, ew, hw, 1e-5, persistent_kernel=owner)
         general.__getitem__.assert_not_called()
         dense.__getitem__.assert_called_once_with((80,))
         launch = dense.__getitem__.return_value.call_args.kwargs
