@@ -79,6 +79,11 @@ def finalize_deferred_routing_gather(
         local_shard,
         get_tp_group().device_group,
     )
+    # Check after the collective so a rank-local error cannot strand its peers in all_gather.
+    if gather.local_rows > buf.shape[0]:
+        raise ValueError(
+            f"Cannot restore {gather.local_rows} routed-expert rows into a capture buffer with {buf.shape[0]} rows"
+        )
     if gather.comm_type != MoECommType.ALLTOALL and gather.replace_allreduce:
         assert gather.prepare_num_tokens is not None
         # Use the pre-MC2 shard length, which can include graph padding.
