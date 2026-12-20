@@ -21,8 +21,7 @@
 import torch
 from vllm.triton_utils import tl, triton
 
-from vllm_ascend.ascend_config import is_short_bincount_enabled
-from vllm_ascend.device.hardware_profile import get_current_hardware_profile
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
 
 # Fixed tile and packed-mask format; request/work counts remain runtime values.
@@ -418,7 +417,7 @@ def bincount(
         0 < max_prefill_len <= 64
         and 8 <= num_requests <= SHORT_MAX_ROWS
         and output_bin_counts.shape[0] <= 2**31
-        and is_short_bincount_enabled()
+        and get_current_hardware_profile().supports(HardwareCapability.SHORT_HISTORY_BINCOUNT)
     ):
         vocab_size = output_bin_counts.shape[1]
         # Small batches can initialize each row in the same program. For

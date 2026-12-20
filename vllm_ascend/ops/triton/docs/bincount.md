@@ -19,9 +19,7 @@ Let R be the number of mapping entries, L the host-provided maximum prefill
 length (prompt plus existing output), V the vocabulary size and W the
 packed width `ceil(V / 32)`. The short path requires all of the following.
 
-- The hardware profile supports `SHORT_HISTORY_BINCOUNT` (A2, A3 and A5)
-  and `enable_short_bincount` is enabled (default). To force the general path
-  use `--additional-config '{"enable_short_bincount":false}'`.
+- The hardware profile supports `SHORT_HISTORY_BINCOUNT` (A2, A3 and A5).
 - `8 <= R <= 64`, `1 <= L <= 64` and at most `2**31` persistent count rows.
   Valid slot IDs then fit in signed int32. Row offsets use int64 before
   stride multiplication on both paths.
@@ -68,9 +66,9 @@ Lazy compilation can still add first-request latency for unseen signatures.
 There is no extra persistent workspace or startup warmup registration.
 
 The existing `tests/e2e/pull_request/two_card/ops/triton/test_bincount.py`
-checks duplicate mappings, row reuse, opt-out and chained penalty logits
+checks duplicate mappings, row reuse and chained penalty logits
 against the PyTorch reference. The hardware capability table is checked in
-`tests/ut/device/test_hardware_profile.py` and the launch grids in
+`tests/ut/device/test_hardware_profile.py` and the launch grids and fallback in
 `tests/ut/worker/v2/test_penalties.py`. The historical measurements
 below refer to their stated revisions and predate this dispatch.
 

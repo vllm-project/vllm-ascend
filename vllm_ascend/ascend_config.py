@@ -699,7 +699,6 @@ class AscendConfig:
             "enable_prefill_mc2": false,
             "multistream_overlap_shared_expert": false,
             "enable_kv_nz": false,
-            "enable_short_bincount": true,
             "kv_pool_range_debug": false,
             "kv_pool_get_merge_layers": 1,
             "sfa_dcp_force_tmajor_restore": false,
@@ -838,7 +837,6 @@ class AscendConfig:
     enable_prefill_mc2: bool = False
     multistream_overlap_shared_expert: bool = False
     enable_kv_nz: bool = False
-    enable_short_bincount: bool = Field(default=True, strict=True)
     kv_pool_range_debug: bool = False
     kv_pool_get_merge_layers: int = Field(default=1, ge=1, strict=True)
     sfa_dcp_force_tmajor_restore: bool = False
@@ -2436,13 +2434,6 @@ def clear_ascend_config():
     from vllm_ascend.utils import clear_enable_sp
 
     clear_enable_sp()
-
-
-def is_short_bincount_enabled() -> bool:
-    """Standalone operator callers have no engine config and use the hardware default."""
-    return (_ASCEND_CONFIG is None or _ASCEND_CONFIG.enable_short_bincount) and get_current_hardware_profile().supports(
-        HardwareCapability.SHORT_HISTORY_BINCOUNT
-    )
 
 
 def get_ascend_config():
