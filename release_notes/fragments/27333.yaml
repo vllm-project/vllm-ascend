@@ -1,0 +1,10 @@
+pr: 27333
+entries:
+  - category: performance
+    text: >-
+      Users enabling `--enable-return-routed-experts` with TP > 1 and Expert
+      Parallelism (ALLTOALL, MC2, or FUSED_MC2) no longer incur per-layer
+      routed-experts TP gather latency overhead. On 8x Ascend 910B3 with
+      Qwen3-30B-A3B (TP8/EP8, ALLTOALL, eager), routing capture overhead drops
+      by 74.8%, and FULL ACLGraph routing gather latency drops from ~6.8 ms to
+      ~0.8 ms per decode step.
