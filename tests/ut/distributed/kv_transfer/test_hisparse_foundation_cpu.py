@@ -106,6 +106,37 @@ def test_c8_prolog_requires_matching_fp8_weight_scheme(mxfp8, cache_dtype):
     assert impl._fused_preprocess_type() is expected
 
 
+@pytest.mark.parametrize(
+    ("layer", "dtype", "fp8_supported", "quant_description", "expected"),
+    [
+        (78, "fp8", True, {}, True),
+        (78, "fp8", True, {"model.layers.78.self_attn.indexer.wq_b.weight": "FLOAT"}, True),
+        (78, "fp8", True, {"language_model.model.layers.78.self_attn.indexer.quant_type": "BF16"}, False),
+        (77, "fp8", True, {}, False),
+        (78, "fp8", False, {}, False),
+        (78, "bf16", True, {}, False),
+    ],
+)
+def test_hisparse_glm_mtp_indexer_inherits_fp8(layer, dtype, fp8_supported, quant_description, expected, monkeypatch):
+    from vllm_ascend.attention import indexer as indexer_module
+
+    monkeypatch.setattr(indexer_module, "get_ascend_config", lambda: NS(is_sparse_li_c8_layer=lambda _: False))
+    monkeypatch.setattr(indexer_module, "get_current_hardware_profile", lambda: NS(supports=lambda _: fp8_supported))
+    backend = AscendHiSparseIndexerBackend.__new__(AscendHiSparseIndexerBackend)
+    torch.nn.Module.__init__(backend)
+    backend.head_dim = 128
+    backend.k_cache = NS(prefix=f"model.layers.{layer}.self_attn.indexer.k_cache")
+    target = NS(hf_config=NS(model_type="glm_moe_dsa", num_hidden_layers=78))
+    config = NS(
+        model_config=NS(hf_config=NS(model_type="glm_moe_dsa_mtp")),
+        attention_config=NS(indexer_kv_dtype=dtype),
+        speculative_config=NS(method="mtp", target_model_config=target),
+        quant_config=NS(quant_description=quant_description),
+    )
+
+    assert backend._uses_c8_cache(config) is expected
+
+
 @pytest.mark.parametrize("hisparse", [False, True], ids=["sfa", "hisparse"])
 def test_indexer_backend_choice_survives_model_construction_context(hisparse, monkeypatch):
     from vllm.config import CacheConfig, VllmConfig, get_layers_from_vllm_config, set_current_vllm_config
