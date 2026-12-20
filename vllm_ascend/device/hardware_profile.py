@@ -205,6 +205,8 @@ class HardwareCapability(Enum):
     # A2, A3, and A5 validated parity and a performance benefit at the
     # family-specific dispatch threshold; other profiles retain one-row dispatch.
     QWEN4EXP_HC_GATE_MIX_ROW_BLOCK = auto()
+    # Use indexed BF16 projections for small Qwen4Exp top-8 batches.
+    QWEN4EXP_INDEXED_EXPERT_MV = auto()
     # Inspect PCIe topology to distinguish 310P Root-Complex and endpoint deployments.
     RC_DEVICE_DISCOVERY = auto()
     # Fused RMSNorm+cast is available for the A2/A3 (CANN 9.1) path.
@@ -442,6 +444,7 @@ _A3_CAPABILITIES = _STANDARD_CAPABILITIES | {
     HardwareCapability.NATIVE_INT8_SPARSE,
     HardwareCapability.MINIMAX_M3_GBSA_METADATA_REUSE,
     HardwareCapability.ENGRAM_ROTATED_GATE,
+    HardwareCapability.QWEN4EXP_INDEXED_EXPERT_MV,
     HardwareCapability.MINIMAX_M3_INT8_SPARSE_ATTENTION,
     HardwareCapability.RMS_NORM_DYNAMIC_QUANT,
     HardwareCapability.MC2_FULLMESH_V2_COMM,

@@ -390,3 +390,50 @@ def test_owner_producer_refreshes_shared_routing_ids(monkeypatch):
     ids = torch.tensor([3, 4])
     layer.forward_impl(hidden_states=torch.ones(2, 64), router_logits=torch.zeros(2, 8), input_ids=ids)
     refresh_ids.assert_called_once_with(ids, 16)
+
+
+@pytest.mark.parametrize(
+    "rows,override,expect_indexed",
+    [
+        (0, {}, False),
+        (1, {}, True),
+        (2, {}, True),
+        (3, {}, True),
+        (4, {}, True),
+        (5, {}, False),
+        (2, {"activation": "gelu"}, False),
+        (2, {"apply_router_weight_on_input": True}, False),
+        (2, {"moe_config": SimpleNamespace(swiglu_limit=7.0)}, False),
+        (2, {"ascend_expert_map": torch.arange(256)}, False),
+        (2, {"router": SimpleNamespace(eplb_state=object())}, False),
+        (2, {"_ascend_moe_lora_context": object()}, False),
+    ],
+)
+def test_indexed_expert_dispatch(monkeypatch, rows, override, expect_indexed):
+    comm = Mock(spec=routed_experts_module.AllGatherCommImpl)
+    comm.fused_experts.return_value = "grouped"
+    monkeypatch.setattr(routed_experts_module, "_EXTRA_CTX", SimpleNamespace(moe_comm_method=comm))
+    monkeypatch.setattr(routed_experts_module, "build_fused_experts_input", lambda **kwargs: kwargs)
+    layer = SimpleNamespace(
+        activation="silu",
+        ascend_expert_map=None,
+        global_redundant_expert_num=0,
+        apply_router_weight_on_input=False,
+        ascend_mc2_mask=None,
+        ascend_pertoken_scale=None,
+        router=SimpleNamespace(eplb_state=None),
+        moe_config=SimpleNamespace(swiglu_limit=0.0),
+    )
+    vars(layer).update(override)
+    method = SimpleNamespace(
+        _indexed_order=torch.arange(32, dtype=torch.int32),
+        lora_context=None,
+        _apply_indexed_experts=lambda *args: "indexed",
+    )
+    x = torch.empty(rows, 2048, dtype=torch.bfloat16)
+    ids = torch.zeros(rows, 8, dtype=torch.int32)
+    apply = routed_experts_module.AscendUnquantizedFusedMoEMethod.apply
+    result = apply(method, layer, x, torch.ones(rows, 8), ids, None, None)
+    assert result == ("indexed" if expect_indexed else "grouped")
+    method._indexed_order = None
+    assert apply(method, layer, x, torch.ones(rows, 8), ids, None, None) == "grouped"

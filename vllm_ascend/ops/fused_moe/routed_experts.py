@@ -20,6 +20,7 @@ from typing import cast
 
 import torch
 import torch_npu
+from vllm import envs
 from vllm.config import get_current_vllm_config
 from vllm.distributed.utils import is_weak_contiguous
 from vllm.forward_context import get_forward_context
@@ -28,6 +29,7 @@ from vllm.model_executor.layers.fused_moe import FusedMoERouter, RoutedExperts
 from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
 from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import UnquantizedFusedMoEMethod
 from vllm.model_executor.utils import replace_parameter
+from vllm.triton_utils import HAS_TRITON
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import (
@@ -38,6 +40,7 @@ from vllm_ascend.ascend_forward_context import (
     get_mrv2_draft_routing_config,
     use_cann_megamoe,
 )
+from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.expert_transfer.expert_offload_utils import expert_offload_weights
 from vllm_ascend.lora.fused_moe import sync_lora_context
@@ -52,6 +55,7 @@ from vllm_ascend.ops.fused_moe.moe_comm_method import (
     FusedExpertsResult,
     get_moe_comm_method,
 )
+from vllm_ascend.ops.fused_moe.moe_mlp import maybe_record_event
 from vllm_ascend.ops.fused_moe.moe_utils import get_moe_num_logical_experts
 from vllm_ascend.ops.fused_moe.prepare_finalize import PrepareAndFinalizeWithAllGather
 from vllm_ascend.ops.fused_moe.router.fused_topk_router import AscendFusedTopKRouter
@@ -59,6 +63,7 @@ from vllm_ascend.ops.fused_moe.router.grouped_topk_router import AscendGroupedTo
 from vllm_ascend.quantization.nz import NzCastSpec
 from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import (
+    ACL_FORMAT_FRACTAL_ND,
     ACL_FORMAT_FRACTAL_NZ,
     _should_trans_nz,
     maybe_trans_nz,
@@ -83,6 +88,7 @@ class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
     """
 
     quant_type = QuantType.NONE
+    _indexed_order: torch.Tensor | None = None
 
     def __init__(self, moe: FusedMoEConfig = None):
         super().__init__(moe=moe)
@@ -170,6 +176,72 @@ class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
             layer.w13_weight.data = maybe_trans_nz(layer.w13_weight.data)
             layer.w2_weight.data = maybe_trans_nz(layer.w2_weight.data)
 
+        self._indexed_order = self._prepare_indexed_order(layer)
+
+    def _prepare_indexed_order(self, layer) -> torch.Tensor | None:
+        """Allocate the identity permutation once, outside graph capture."""
+        if not HAS_TRITON or envs.VLLM_BATCH_INVARIANT or self.moe is None or self.moe.has_bias:
+            return None
+        w1, w2 = self.get_mlp_weights(layer)
+        if not (
+            isinstance(w1, torch.Tensor)
+            and isinstance(w2, torch.Tensor)
+            and w1.device.type == "npu"
+            and w2.device == w1.device
+            and w1.dtype == w2.dtype == torch.bfloat16
+            and w1.shape == (256, 2048, 256)
+            and w2.shape == (256, 128, 2048)
+            and w1.is_contiguous()
+            and w2.is_contiguous()
+            and get_current_hardware_profile().supports(HardwareCapability.QWEN4EXP_INDEXED_EXPERT_MV)
+        ):
+            return None
+        config = get_current_vllm_config()
+        ascend = get_ascend_config()
+        if not (
+            config.model_config.hf_text_config.model_type in ("qwen4_exp", "qwen4_exp_text")
+            and config.speculative_config is None
+            and config.lora_config is None
+            and self.moe.tp_size == 4
+            and self.moe.ep_size == 1
+            and config.parallel_config.data_parallel_size == 1
+            and config.parallel_config.pipeline_parallel_size == 1
+            and self.moe.pcp_size == 1
+            and not self.moe.is_sequence_parallel
+            and not ascend.enable_fused_mc2
+            and not ascend.ascend_compilation_config.enable_super_kernel
+            and torch_npu.get_npu_format(w1) == torch_npu.get_npu_format(w2) == ACL_FORMAT_FRACTAL_ND
+        ):
+            return None
+        # Preserve the captured address when reloading the same weight layout.
+        if self._indexed_order is not None and self._indexed_order.device == w1.device:
+            return self._indexed_order
+        return torch.arange(4 * 8, device=w1.device, dtype=torch.int32)
+
+    def _apply_indexed_experts(self, layer, x, topk_weights, topk_ids) -> FusedExpertsResult:
+        from vllm_ascend.ops.triton.qwen4_exp.indexed_expert_mv import indexed_expert_mv
+
+        assert self._indexed_order is not None
+        w1, w2 = self.get_mlp_weights(layer)
+        before_dispatch = maybe_record_event()
+        ids = topk_ids.contiguous()
+        gate_up = indexed_expert_mv(x, w1, ids)
+        activated = torch_npu.npu_swiglu(gate_up)
+        before_down = maybe_record_event()
+        down = indexed_expert_mv(activated, w2, ids)
+        before_combine = maybe_record_event()
+        # Each route already occupies its original position, including duplicate ids.
+        routed = DeviceOperator.npu_moe_token_unpermute(
+            permuted_tokens=down, sorted_indices=self._indexed_order[: ids.numel()], probs=topk_weights.to(x.dtype)
+        )
+        return FusedExpertsResult(
+            routed_out=routed,
+            before_dispatch_evt=before_dispatch,
+            before_gmm2_evt=before_down,
+            before_combine_evt=before_combine,
+            shared_activation_overlap_start_evt=before_down,
+        )
+
     def apply(
         self,
         layer,
@@ -184,6 +256,28 @@ class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
             activation = "swigluoai_uninterleave"
 
         moe_comm_method = _EXTRA_CTX.moe_comm_method
+        if (
+            self._indexed_order is not None
+            and isinstance(moe_comm_method, AllGatherCommImpl)
+            and x.ndim == 2
+            and 1 <= x.shape[0] <= 4
+            and x.shape[1] == 2048
+            and x.device == self._indexed_order.device
+            and x.dtype == torch.bfloat16
+            and x.is_contiguous()
+            and topk_ids.shape == topk_weights.shape == (x.shape[0], 8)
+            and topk_ids.device == topk_weights.device == x.device
+            and topk_ids.dtype in (torch.int32, torch.int64)
+            and getattr(activation, "value", activation) == "silu"
+            and not getattr(layer.moe_config, "swiglu_limit", None)
+            and layer.ascend_expert_map is None
+            and not layer.apply_router_weight_on_input
+            and not layer.global_redundant_expert_num
+            and layer.router.eplb_state is None
+            and getattr(layer, "_ascend_moe_lora_context", None) is None
+            and self.lora_context is None
+        ):
+            return self._apply_indexed_experts(layer, x, topk_weights, topk_ids)
         return moe_comm_method.fused_experts(
             fused_experts_input=build_fused_experts_input(
                 hidden_states=x,

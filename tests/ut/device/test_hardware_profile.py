@@ -76,6 +76,7 @@ _EXPECTED_CAPABILITIES = {
         HardwareCapability.GMM1_SITU_QUANT_MSD,
         HardwareCapability.ENGRAM_LOCAL_HOST_VMM,
         HardwareCapability.ENGRAM_ROTATED_GATE,
+        HardwareCapability.QWEN4EXP_INDEXED_EXPERT_MV,
         HardwareCapability.KDA_INT8_QUANT_OVERLAP,
         HardwareCapability.KIMI_DECODE_FUSED_OPS,
         HardwareCapability.KDA_CHUNKED_VERIFY,
