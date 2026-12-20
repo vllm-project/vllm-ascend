@@ -279,7 +279,9 @@ def test_aux_hidden_states_follow_global_layer_order(monkeypatch, stage_sizes):
         torch.testing.assert_close(snapshot, inputs + value)
 
 
-@pytest.mark.parametrize("fallback", [None, "pcp", "quantized", "override", "input_width", "output_width"])
+@pytest.mark.parametrize(
+    "fallback", [None, "pcp", "target_dcp", "quantized", "override", "input_width", "output_width"]
+)
 def test_dflash_projects_sequence_shards_before_gather(monkeypatch, fallback):
     from vllm.model_executor.layers.linear import ReplicatedLinear, UnquantizedLinearMethod
     from vllm.model_executor.models.qwen3_dflash import DFlashQwen3ForCausalLM
@@ -337,7 +339,12 @@ def test_dflash_projects_sequence_shards_before_gather(monkeypatch, fallback):
         kv_transfer_config=None,
     )
     monkeypatch.setattr(DFlashSpeculator, "load_draft_model", lambda *args: draft)
-    spec.model = spec.load_draft_model(SimpleNamespace(model=model), set())
+    # A replicated draft can have DCP=1 even when the target uses DCP.
+    target_parallel = SimpleNamespace(**vars(spec.vllm_config.parallel_config))
+    if fallback == "target_dcp":
+        target_parallel.decode_context_parallel_size = 2
+    lm = SimpleNamespace(model=model, vllm_config=SimpleNamespace(parallel_config=target_parallel))
+    spec.model = spec.load_draft_model(SimpleNamespace(language_model=lm), set())
 
     # Two equal local shards, with one padded row at the end of the second.
     inputs = torch.tensor([0, 1, 0], dtype=spec.dtype)[:, None].expand(-1, HIDDEN_SIZE)
