@@ -7,9 +7,9 @@
 #include <torch/extension.h>
 
 #include "../../aclnn_torch_adapter/op_api_common.h"
-#include "csrc/aclnn_buffer.h"
-#include "csrc/ops/tensor_checks.h"
-#include "csrc/runtime_state.h"
+#include "runtime/aclnn_buffer.h"
+#include "runtime/ops/tensor_checks.h"
+#include "runtime/runtime_state.h"
 
 namespace ascend_moonep::ops {
 

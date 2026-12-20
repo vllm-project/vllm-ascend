@@ -11,7 +11,7 @@ endif()
 add_ops_compile_options(
     OP_NAME MoonepHomeGmm
     OPTIONS --cce-auto-sync=off
-        "-I${PROJECT_SOURCE_DIR}/moe/moonep_home_gmm/op_kernel"
+        "-I${CMAKE_CURRENT_SOURCE_DIR}/../op_kernel"
         "-I${GMM_ROOT}"
         "-I${GMM_ROOT}/arch35/weight_quant_basic_block"
         "-I${CANN_IMPL}/ops_nn/ascendc/weight_quant_batch_matmul_v2"

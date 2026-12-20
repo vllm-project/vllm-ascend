@@ -37,6 +37,7 @@ resolve_op_dir() {
     local candidate_dir
     for candidate_dir in \
         "${ROOT_DIR}/csrc/moe/${op_name}" \
+        "${ROOT_DIR}/csrc/moonep/${op_name}" \
         "${ROOT_DIR}/csrc/gmm/${op_name}" \
         "${ROOT_DIR}/csrc/attention/${op_name}" \
         "${ROOT_DIR}/csrc/mc2/${op_name}" \

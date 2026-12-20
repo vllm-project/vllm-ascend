@@ -37,12 +37,12 @@
 #include "attention/mega_post_sfa_gate/mega_post_sfa_gate_torch_adpt.h"
 #include "mc2/dispatch_ffn_combine/dispatch_ffn_combine_torch_adpt.h"
 #ifdef VLLM_ASCEND_ENABLE_MOONEP_OPS
-#include "moe/moonep_planning/moonep_planning_torch_adpt.h"
-#include "moe/moonep_dispatch/moonep_dispatch_torch_adpt.h"
-#include "moe/moonep_prefetch/moonep_prefetch_torch_adpt.h"
-#include "moe/moonep_combine_publish/moonep_combine_publish_torch_adpt.h"
-#include "moe/moonep_combine_weighted/moonep_combine_weighted_torch_adpt.h"
-#include "moe/moonep_home_gmm/moonep_home_gmm_torch_adpt.h"
+#include "moonep/moonep_planning/moonep_planning_torch_adpt.h"
+#include "moonep/moonep_dispatch/moonep_dispatch_torch_adpt.h"
+#include "moonep/moonep_prefetch/moonep_prefetch_torch_adpt.h"
+#include "moonep/moonep_combine_publish/moonep_combine_publish_torch_adpt.h"
+#include "moonep/moonep_combine_weighted/moonep_combine_weighted_torch_adpt.h"
+#include "moonep/moonep_home_gmm/moonep_home_gmm_torch_adpt.h"
 #endif
 #include "gmm/grouped_matmul_swiglu_quant_weight_nz_tensor_list/grouped_matmul_swiglu_quant_torch_adpt.h"
 #include "gmm/grouped_matmul_swiglu_quant_v2/grouped_matmul_swiglu_quant_v2_torch_adpt.h"

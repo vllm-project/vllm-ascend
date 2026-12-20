@@ -6,8 +6,8 @@
 
 #include "../../aclnn_torch_adapter/op_api_common.h"
 #include "ascend_moonep/kernels/types.h"
-#include "csrc/aclnn_buffer.h"
-#include "csrc/ops/tensor_checks.h"
+#include "runtime/aclnn_buffer.h"
+#include "runtime/ops/tensor_checks.h"
 #include "moonep_combine_udma_weighted.h"
 
 namespace {

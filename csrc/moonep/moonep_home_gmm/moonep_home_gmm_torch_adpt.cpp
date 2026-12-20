@@ -4,7 +4,7 @@
 #include <torch/extension.h>
 
 #include "../../aclnn_torch_adapter/op_api_common.h"
-#include "csrc/aclnn_buffer.h"
+#include "runtime/aclnn_buffer.h"
 
 namespace ascend_moonep::ops {
 int64_t HomeGmmCoreCount()

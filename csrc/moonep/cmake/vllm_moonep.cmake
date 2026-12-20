@@ -8,18 +8,18 @@ endif()
 
 target_compile_definitions(vllm_ascend_C PRIVATE VLLM_ASCEND_ENABLE_MOONEP_OPS)
 target_sources(vllm_ascend_C PRIVATE
-  "${MOONEP_ROOT}/../moe/moonep_combine_publish/moonep_combine_publish_torch_adpt.cpp"
-  "${MOONEP_ROOT}/../moe/moonep_combine_weighted/moonep_combine_udma_weighted.cpp"
-  "${MOONEP_ROOT}/../moe/moonep_combine_weighted/moonep_combine_weighted_torch_adpt.cpp"
-  "${MOONEP_ROOT}/../moe/moonep_dispatch/moonep_dispatch_torch_adpt.cpp"
-  "${MOONEP_ROOT}/../moe/moonep_home_gmm/moonep_home_gmm_torch_adpt.cpp"
-  "${MOONEP_ROOT}/../moe/moonep_home_gmm/moonep_gmm2_out.cpp"
-  "${MOONEP_ROOT}/../moe/moonep_home_gmm/moonep_gmm2_tensor_list.cpp"
-  "${MOONEP_ROOT}/../moe/moonep_planning/moonep_planning_torch_adpt.cpp"
-  "${MOONEP_ROOT}/../moe/moonep_prefetch/moonep_prefetch_torch_adpt.cpp"
+  "${MOONEP_ROOT}/moonep_combine_publish/moonep_combine_publish_torch_adpt.cpp"
+  "${MOONEP_ROOT}/moonep_combine_weighted/moonep_combine_udma_weighted.cpp"
+  "${MOONEP_ROOT}/moonep_combine_weighted/moonep_combine_weighted_torch_adpt.cpp"
+  "${MOONEP_ROOT}/moonep_dispatch/moonep_dispatch_torch_adpt.cpp"
+  "${MOONEP_ROOT}/moonep_home_gmm/moonep_home_gmm_torch_adpt.cpp"
+  "${MOONEP_ROOT}/moonep_home_gmm/moonep_gmm2_out.cpp"
+  "${MOONEP_ROOT}/moonep_home_gmm/moonep_gmm2_tensor_list.cpp"
+  "${MOONEP_ROOT}/moonep_planning/moonep_planning_torch_adpt.cpp"
+  "${MOONEP_ROOT}/moonep_prefetch/moonep_prefetch_torch_adpt.cpp"
 )
 # torch_npu's op-plugin selects the named tensor API using CURRENT_VERSION.
-set_property(SOURCE "${MOONEP_ROOT}/../moe/moonep_home_gmm/moonep_gmm2_tensor_list.cpp"
+set_property(SOURCE "${MOONEP_ROOT}/moonep_home_gmm/moonep_gmm2_tensor_list.cpp"
   APPEND PROPERTY COMPILE_DEFINITIONS "CURRENT_VERSION=V${Torch_VERSION_MAJOR}R${Torch_VERSION_MINOR}")
 
 target_include_directories(vllm_ascend_C PRIVATE
@@ -27,14 +27,14 @@ target_include_directories(vllm_ascend_C PRIVATE
   "${TORCH_NPU_PATH}/include/third_party/op-plugin")
 
 pybind11_add_module(vllm_moonep_C NO_EXTRAS
-  "${MOONEP_ROOT}/csrc/acl_shared_buffer.cpp"
-  "${MOONEP_ROOT}/csrc/pybind.cpp"
+  "${MOONEP_ROOT}/runtime/acl_shared_buffer.cpp"
+  "${MOONEP_ROOT}/runtime/pybind.cpp"
 )
 add_dependencies(vllm_ascend_C vllm_moonep_C)
 set_target_properties(vllm_moonep_C PROPERTIES OUTPUT_NAME _C INSTALL_RPATH "$ORIGIN/lib:$ORIGIN/../_cann_ops_custom/vendors/custom_transformer/op_api/lib")
 target_compile_definitions(vllm_moonep_C PRIVATE TORCH_EXTENSION_NAME=_C)
 target_include_directories(vllm_moonep_C PRIVATE
-  "${MOONEP_ROOT}" "${MOONEP_ROOT}/include" "${MOONEP_ROOT}/csrc"
+  "${MOONEP_ROOT}" "${MOONEP_ROOT}/include" "${MOONEP_ROOT}/runtime"
   "${MOONEP_SHMEM_DIR}/include" "${MOONEP_SHMEM_DIR}/src"
   "${TORCH_NPU_PATH}/.." "${ASCEND_HOME_PATH}/include"
   "${ASCEND_HOME_PATH}/aarch64-linux/pkg_inc/runtime"

@@ -123,9 +123,6 @@ function(op_add_subdirectory OP_LIST OP_DIR_LIST)
             get_filename_component(OP_DIR "${OP_CMAKE_FILE}" DIRECTORY)
         endif()
         get_filename_component(OP_NAME "${OP_DIR}" NAME)
-        if (OP_NAME MATCHES "^moonep_" AND NOT "ascend950" IN_LIST ASCEND_COMPUTE_UNIT)
-            continue()
-        endif()
 
         if (NOT BUILD_OPEN_PROJECT)
             if (EXISTS ${TOP_DIR}/asl/ops/cann/ops/built-in/tbe/impl/ascendc/${OP_NAME})
@@ -692,7 +689,7 @@ function(add_bin_compile_target)
                 # per-operator source directory.
                 foreach(_moon_header_dir
                         moonep/include
-                        moe/moonep_dispatch/op_kernel
+                        moonep/moonep_dispatch/op_kernel
                         third_party/shmem/install/shmem/include
                         third_party/shmem/install/shmem/src)
                     if (IS_DIRECTORY "${CMAKE_SOURCE_DIR}/${_moon_header_dir}")

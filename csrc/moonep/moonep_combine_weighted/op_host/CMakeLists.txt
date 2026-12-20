@@ -13,7 +13,7 @@ add_ops_compile_options(
         "-I${SHMEM_DEVICE_ROOT}/src/device"
         "-I${SHMEM_DEVICE_ROOT}/src/device_simt"
         "-I${PROJECT_SOURCE_DIR}/moonep/include"
-        "-I${PROJECT_SOURCE_DIR}/moe/moonep_combine_weighted/op_kernel"
+        "-I${CMAKE_CURRENT_SOURCE_DIR}/../op_kernel"
 )
 if (NOT BUILD_OPS_RTY_KERNEL)
     add_modules_sources(OPTYPE moonep_combine_weighted ACLNNTYPE aclnn)
