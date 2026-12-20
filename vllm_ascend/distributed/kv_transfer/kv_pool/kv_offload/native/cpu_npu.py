@@ -645,8 +645,9 @@ class NPUOffloadingWorker(OffloadingWorker):
 
             self._pin_shared_region(pin_shared_mmap, worker_slot_only)
             if mmap_region is None and pin_memory and cpu_tensors:
-                # PyTorch's pinned allocator registered host memory too. A
-                # later process-wide migratepages must skip it as well.
+                # Both exact-size ACL slabs and PyTorch's pinned allocator
+                # register host memory; a later process-wide migratepages
+                # must skip it as well.
                 register_pinned_host_memory()
 
             self._store_handler = SingleDirectionNPUOffloadingHandler(

@@ -185,8 +185,10 @@ def test_worker_shutdown_releases_exact_slab_and_preserves_external_view(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     fake = _FakeAclHostRuntime()
+    pinned_registrations: list[bool] = []
     monkeypatch.setattr(cpu_npu_mod, "_get_acl_host_runtime", fake.as_runtime)
     monkeypatch.setattr(cpu_npu_mod, "is_pin_memory_available", lambda: True)
+    monkeypatch.setattr(cpu_npu_mod, "register_pinned_host_memory", lambda: pinned_registrations.append(True))
 
     class _FakeHandler:
         def __init__(self, **kwargs):
@@ -213,6 +215,7 @@ def test_worker_shutdown_releases_exact_slab_and_preserves_external_view(
     )
     assert len(fake.alloc_calls) == 1
     assert fake.freed_addrs == []
+    assert len(pinned_registrations) == 1
 
     worker.shutdown()
     gc.collect()
@@ -224,6 +227,7 @@ def test_worker_shutdown_releases_exact_slab_and_preserves_external_view(
         blocks_per_chunk=2,
         num_cpu_blocks=3,
     )
+    assert len(pinned_registrations) == 2
     leaked_view = worker2._load_handler.cpu_tensors[0]  # type: ignore[attr-defined]
     leaked_view.fill_(42)
     worker2.shutdown()
@@ -240,8 +244,10 @@ def test_worker_validation_failure_does_not_allocate_slab(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     fake = _FakeAclHostRuntime()
+    pinned_registrations: list[bool] = []
     monkeypatch.setattr(cpu_npu_mod, "_get_acl_host_runtime", fake.as_runtime)
     monkeypatch.setattr(cpu_npu_mod, "is_pin_memory_available", lambda: True)
+    monkeypatch.setattr(cpu_npu_mod, "register_pinned_host_memory", lambda: pinned_registrations.append(True))
 
     kv_caches = SimpleNamespace(
         tensors=[
@@ -260,6 +266,7 @@ def test_worker_validation_failure_does_not_allocate_slab(
         )
 
     assert fake.alloc_calls == []
+    assert pinned_registrations == []
 
 
 def test_free_exact_pinned_ptr_survives_shutdown_cleared_globals(
