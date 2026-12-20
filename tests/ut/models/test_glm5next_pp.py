@@ -280,15 +280,17 @@ def test_aux_hidden_states_follow_global_layer_order(monkeypatch, stage_sizes):
 
 
 @pytest.mark.parametrize(
-    "fallback", [None, "pcp", "target_dcp", "quantized", "override", "input_width", "output_width"]
+    "fallback", [None, "pcp", "target_dcp", "batch_invariant", "quantized", "override", "input_width", "output_width"]
 )
 def test_dflash_projects_sequence_shards_before_gather(monkeypatch, fallback):
+    from vllm import envs
     from vllm.model_executor.layers.linear import ReplicatedLinear, UnquantizedLinearMethod
     from vllm.model_executor.models.qwen3_dflash import DFlashQwen3ForCausalLM
     from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 
     from vllm_ascend.worker.v2.spec_decode.dflash.speculator import AscendDFlashSpeculator
 
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", fallback == "batch_invariant")
     model = _stub_model(mhc=True)
     model.is_sequence_parallel = True
     model._active_layers = [_DeferredStateLayer()]

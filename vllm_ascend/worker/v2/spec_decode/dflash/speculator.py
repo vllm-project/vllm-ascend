@@ -150,6 +150,7 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
         if not hasattr(target, "sp_aux_projection"):
             return False
 
+        from vllm import envs
         from vllm.model_executor.layers.linear import ReplicatedLinear, UnquantizedLinearMethod
         from vllm.model_executor.models.qwen3_dflash import DFlashQwen3ForCausalLM
 
@@ -164,6 +165,8 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
         project = getattr(draft, "combine_hidden_states", None)
         if (
             not target.is_sequence_parallel
+            # Changing the GEMM row count can change BF16 rounding.
+            or envs.VLLM_BATCH_INVARIANT
             or parallel is None
             or parallel.tensor_parallel_size <= 1
             or parallel.pipeline_parallel_size != 1
