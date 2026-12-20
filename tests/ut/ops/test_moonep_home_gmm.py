@@ -7,6 +7,7 @@ import torch
 import torch_npu
 
 from vllm_ascend.moonep.home_gmm import HomeGmmRange
+from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights
 
 
 @pytest.mark.parametrize("mxfp4", [False, True], ids=["bf16", "mxfp4"])
@@ -74,7 +75,7 @@ def test_gmm2_uses_the_symmetric_destination(monkeypatch, mxfp4):
         group_list_type=1,
         need_trans=not mxfp4,
         quant=SimpleNamespace(quant_type=QuantType.W4A8MXFP if mxfp4 else None, is_quant=mxfp4),
-        weights=SimpleNamespace(w2=w.transpose(1, 2) if mxfp4 else w, w2_scale=ws, w2_bias=None),
+        weights=MoEWeights(w1=torch.empty(0), w2=w.transpose(1, 2) if mxfp4 else w, w2_scale=ws),
     )
     op = Mock()
     monkeypatch.setattr(torch.ops._C_ascend, "moonep_gmm2_out", op, raising=False)
@@ -86,3 +87,42 @@ def test_gmm2_uses_the_symmetric_destination(monkeypatch, mxfp4):
     assert weight_scale is ws and act_scale is xs and bias is None
     torch.testing.assert_close(counts, mci.group_list.long())
     method.apply_gmm2.assert_not_called()
+
+
+def test_bf16_home_gemm_uses_slot_weights_without_expert_bias(monkeypatch):
+    from vllm_ascend.ops.fused_moe import moonep_mlp
+    from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
+    from vllm_ascend.ops.fused_moe.dataclass.moe_quant import MoEQuantParams
+
+    x = torch.empty(4, 64, dtype=torch.bfloat16)
+    weights = MoEWeights(w1=x.new_empty(2, 64, 64), w2=x.new_empty(2, 32, 64))
+    layer = moonep_mlp.SlotMLPLayerView(SimpleNamespace(w13_bias=None, w2_bias=None), weights)
+    assert layer.w13_weight is weights.w1 and layer.w2_weight is weights.w2
+    assert layer.w13_bias is None and layer.w2_bias is None
+    mci = MoEMlpComputeInput(
+        hidden_states=x,
+        group_list=torch.tensor([1, 3]),
+        group_list_type=1,
+        dynamic_scale=None,
+        topk_scales=None,
+        weights=weights,
+        quant=MoEQuantParams(),
+        fusion=False,
+    )
+    kernel = Mock()
+    op = Mock()
+    monkeypatch.setattr(torch_npu.npu, "current_stream", Mock())
+    monkeypatch.setattr(moonep_mlp, "_bf16_activation", Mock(return_value=x.new_empty(4, 32)))
+    monkeypatch.setattr(torch.ops._C_ascend, "moonep_gmm2_out", op, raising=False)
+    out = torch.empty_like(x)
+    result, _ = moonep_mlp.home_gemm_apply_mlp(
+        mlp_compute_input=mci,
+        home_experts=1,
+        intermediate_size=32,
+        range_kernel=kernel,
+        quant_method=Mock(),
+        combine_output=out,
+    )
+    assert result is out
+    assert [call.args[-2:] for call in kernel.bf16.call_args_list] == [(0, 1), (1, 2)]
+    assert op.call_args.args[4] is None

@@ -25,8 +25,6 @@ _WEIGHT_FIELDS = MappingProxyType(
         "w2_weight": "w2",
         "w13_weight_scale": "w1_scale",
         "w2_weight_scale": "w2_scale",
-        "w13_bias": "w1_bias",
-        "w2_bias": "w2_bias",
         "w13_weight_scale_bias": "w1_scale_bias",
         "w2_weight_scale_bias": "w2_scale_bias",
         "w13_weight_offset": "w1_offset",
@@ -64,10 +62,8 @@ def _apply_gmm2(mci, quant_method, hidden, act_scale, out):
     if not mx and mci.need_trans:
         weight = weight.transpose(1, 2)
     scale = _one_tensor(mci.weights.w2_scale, "w2_scale") if mx else None
-    bias = None if mx else mci.weights.w2_bias
-    if bias is not None:
-        bias = bias.to(torch.float32)
-    torch.ops._C_ascend.moonep_gmm2_out(hidden, weight, scale, act_scale, bias, mci.group_list.long(), out)
+    # MoonEP rejects expert bias at layer registration.
+    torch.ops._C_ascend.moonep_gmm2_out(hidden, weight, scale, act_scale, None, mci.group_list.long(), out)
     return out
 
 
@@ -150,10 +146,10 @@ def home_gemm_apply_mlp(
         raise NotImplementedError("Home GEMM range does not support MoE LoRA")
     weights = mci.weights
     if any(
-        getattr(weights, name) is not None
-        for name in ("w1_bias", "w2_bias", "w1_scale_bias", "w2_scale_bias", "w1_offset", "w2_offset")
+        value is not None
+        for value in (weights.w1_scale_bias, weights.w2_scale_bias, weights.w1_offset, weights.w2_offset)
     ):
-        raise NotImplementedError("Home GEMM range does not support bias/antiquant offsets")
+        raise NotImplementedError("Home GEMM range does not support scale bias or antiquant offsets")
     x = mci.hidden_states
     counts = mci.group_list
     if counts.dtype != torch.int64:
