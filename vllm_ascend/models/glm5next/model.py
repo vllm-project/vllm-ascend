@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from typing import Any, ClassVar, Literal
 
 import torch
@@ -600,6 +600,8 @@ class Glm5NextDecoderLayer(nn.Module):
 
 class Glm5NextModel(nn.Module, EagleModelMixin):
     supports_aux_hidden_states_over_pp = True
+    # The draft owns the FC weights. Keep its callable out of the target state dict.
+    sp_aux_projection: Callable[[torch.Tensor], torch.Tensor] | None = None
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
@@ -773,9 +775,10 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
             hidden_states = sp_shard(pad_sequence_parallel_tokens(hidden_states))
 
         aux_hidden_states: list[torch.Tensor] = []
+        gather_aux = self.is_sequence_parallel and self.sp_aux_projection is None
         if pp_group.is_first_rank and 0 in self.aux_hidden_state_layers:
             aux_hidden_state = hidden_states
-            if self.is_sequence_parallel:
+            if gather_aux:
                 aux_hidden_state = sp_all_gather(aux_hidden_state)[:full_num_tokens]
             aux_hidden_states.append(aux_hidden_state)
 
@@ -785,7 +788,7 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
             hidden_states, residual, post, comb = layer(positions, hidden_states, residual, post, comb)
             if layer_idx + 1 in self.aux_hidden_state_layers:
                 aux_hidden_state = self._aux_hidden_state(hidden_states, residual, post, comb)
-                if self.is_sequence_parallel:
+                if gather_aux:
                     aux_hidden_state = sp_all_gather(aux_hidden_state)[:full_num_tokens]
                 aux_hidden_states.append(aux_hidden_state)
 
@@ -803,6 +806,11 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
             hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
 
         hidden_states = self.norm(hidden_states)
+        if self.sp_aux_projection is not None:
+            # Each tap has the same padded token partition. Project the local
+            # rows once and drop padding only after restoring global token order.
+            projected = self.sp_aux_projection(torch.cat(aux_hidden_states, dim=-1))
+            aux_hidden_states = [sp_all_gather(projected)[:full_num_tokens]]
         aux_hidden_states = self.collect_remote_aux_hidden_states(intermediate_tensors) + aux_hidden_states
         if aux_hidden_states:
             return hidden_states, aux_hidden_states

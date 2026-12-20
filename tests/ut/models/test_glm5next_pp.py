@@ -277,3 +277,82 @@ def test_aux_hidden_states_follow_global_layer_order(monkeypatch, stage_sizes):
     assert len(aux) == 4
     for snapshot, value in zip(aux, (0, 6, 7, 8)):
         torch.testing.assert_close(snapshot, inputs + value)
+
+
+@pytest.mark.parametrize("fallback", [None, "pcp", "quantized", "override", "input_width", "output_width"])
+def test_dflash_projects_sequence_shards_before_gather(monkeypatch, fallback):
+    from vllm.model_executor.layers.linear import ReplicatedLinear, UnquantizedLinearMethod
+    from vllm.model_executor.models.qwen3_dflash import DFlashQwen3ForCausalLM
+    from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
+
+    from vllm_ascend.worker.v2.spec_decode.dflash.speculator import AscendDFlashSpeculator
+
+    model = _stub_model(mhc=True)
+    model.is_sequence_parallel = True
+    model._active_layers = [_DeferredStateLayer()]
+    model.norm = nn.Identity()
+    model._set_aux_hidden_state_layers((0, 1))
+    monkeypatch.setattr(model, "_aux_hidden_state", lambda hidden, *args: hidden)
+    group = SimpleNamespace(is_first_rank=True, is_last_rank=True, world_size=1)
+    monkeypatch.setattr(glm5next_model, "get_pp_group", lambda: group)
+    monkeypatch.setattr(glm5next_model, "pad_sequence_parallel_tokens", lambda x: x)
+    monkeypatch.setattr(glm5next_model, "sp_shard", lambda x: x[:2])
+    gathered = []
+
+    def gather(x):
+        gathered.append(x.shape)
+        return torch.cat((x, x))
+
+    monkeypatch.setattr(glm5next_model, "sp_all_gather", gather)
+    draft = DFlashQwen3ForCausalLM.__new__(DFlashQwen3ForCausalLM)
+    nn.Module.__init__(draft)
+    fc = ReplicatedLinear.__new__(ReplicatedLinear)
+    nn.Module.__init__(fc)
+    fc.input_size = 2 * HIDDEN_SIZE + int(fallback == "input_width")
+    fc.output_size = HIDDEN_SIZE + int(fallback == "output_width")
+    fc.params_dtype = torch.bfloat16
+    fc.return_bias = False
+    fc.bias = None
+    fc.quant_method = object() if fallback == "quantized" else UnquantizedLinearMethod()
+    fc.forward = lambda x: x[:, :HIDDEN_SIZE] + 2 * x[:, HIDDEN_SIZE:]
+    draft.model = SimpleNamespace(fc=fc, use_aux_hidden_state=True)
+    if fallback == "override":
+        draft.combine_hidden_states = lambda x: x
+
+    spec = AscendDFlashSpeculator.__new__(AscendDFlashSpeculator)
+    spec.dtype = torch.bfloat16
+    spec.hidden_size = HIDDEN_SIZE
+    spec.pcp_manager = None
+    spec.hidden_states = torch.zeros(4, HIDDEN_SIZE, dtype=spec.dtype)
+    spec._aux_staging = torch.zeros(4, 2 * HIDDEN_SIZE, dtype=spec.dtype)
+    spec.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=2,
+            pipeline_parallel_size=1,
+            prefill_context_parallel_size=2 if fallback == "pcp" else 1,
+            decode_context_parallel_size=1,
+        ),
+        speculative_config=SimpleNamespace(method="dflash"),
+        lora_config=None,
+        kv_transfer_config=None,
+    )
+    monkeypatch.setattr(DFlashSpeculator, "load_draft_model", lambda *args: draft)
+    spec.model = spec.load_draft_model(SimpleNamespace(model=model), set())
+
+    # Two equal local shards, with one padded row at the end of the second.
+    inputs = torch.tensor([0, 1, 0], dtype=spec.dtype)[:, None].expand(-1, HIDDEN_SIZE)
+    hidden, aux = model(None, torch.arange(3), None, inputs_embeds=inputs)
+    torch.testing.assert_close(hidden, inputs + 1)
+    if fallback:
+        assert gathered == [(2, HIDDEN_SIZE)] * 3
+        torch.testing.assert_close(aux, [inputs, inputs + 1])
+        assert spec._aux_staging is not None
+        return
+    assert gathered == [(2, HIDDEN_SIZE)] * 2
+    torch.testing.assert_close(aux, [3 * inputs + 2])
+    assert spec._aux_staging is None
+    for graph_tokens in (0, 2, 4):
+        spec.hidden_states.zero_()
+        spec._store_hidden_states(3, hidden, aux, graph_tokens)
+        torch.testing.assert_close(spec.hidden_states[:3], aux[0])
+        assert not torch.count_nonzero(spec.hidden_states[3])

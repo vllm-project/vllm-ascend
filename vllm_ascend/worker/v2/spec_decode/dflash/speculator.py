@@ -110,6 +110,8 @@ def _prepare_dflash_inputs_with_block_stride(
 
 
 class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
+    _sp_aux_projected = False
+
     # Cache builder metadata for FIA parameter updates during UpdatableGraph replay.
     draft_graph_replay_metadata: dict[str, Any] | None = None
 
@@ -134,7 +136,74 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
         # target layers, using the target Ascend configuration.
         if hasattr(model, "post_process"):
             model.post_process(self.vllm_config)
+        self._sp_aux_projected = self._bind_sp_aux_projection(target_model, model)
+        if self._sp_aux_projected:
+            # FULL graphs now read the same fixed-address hidden_states buffer
+            # as drafts without an auxiliary FC. Never project the prefix twice.
+            self._aux_staging = None
         return model
+
+    def _bind_sp_aux_projection(self, target_model: torch.nn.Module, draft: torch.nn.Module) -> bool:
+        """Move only the replicated, token-wise DFlash FC across the target SP gather."""
+        target = getattr(getattr(target_model, "language_model", target_model), "model", None)
+        if not hasattr(target, "sp_aux_projection"):
+            return False
+
+        from vllm.model_executor.layers.linear import ReplicatedLinear, UnquantizedLinearMethod
+        from vllm.model_executor.models.qwen3_dflash import DFlashQwen3ForCausalLM
+
+        from vllm_ascend.models.glm5next.model import Glm5NextModel
+
+        if not isinstance(target, Glm5NextModel):
+            return False
+        target.sp_aux_projection = None
+        config = self.vllm_config
+        parallel = config.parallel_config
+        project = getattr(draft, "combine_hidden_states", None)
+        if (
+            not target.is_sequence_parallel
+            or parallel.tensor_parallel_size <= 1
+            or parallel.pipeline_parallel_size != 1
+            or parallel.prefill_context_parallel_size != 1
+            or parallel.decode_context_parallel_size != 1
+            or config.lora_config is not None
+            or config.kv_transfer_config is not None
+            or config.speculative_config is None
+            or config.speculative_config.method != "dflash"
+            or not isinstance(draft, DFlashQwen3ForCausalLM)
+            or not draft.model.use_aux_hidden_state
+            or getattr(project, "__func__", None) is not DFlashQwen3ForCausalLM.combine_hidden_states
+        ):
+            return False
+
+        fc = draft.model.fc
+        layers = len(target.aux_hidden_state_layers)
+        if (
+            layers < 2
+            or not isinstance(fc, ReplicatedLinear)
+            or not isinstance(fc.quant_method, UnquantizedLinearMethod)
+            or fc.bias is not None
+            or fc.return_bias
+            or fc.params_dtype != self.dtype
+            or self.dtype != torch.bfloat16
+            or fc.input_size != layers * target.config.hidden_size
+            or fc.output_size != self.hidden_size
+        ):
+            return False
+        target.sp_aux_projection = project
+        return True
+
+    def _store_hidden_states(
+        self,
+        num_tokens: int,
+        last_hidden_states: torch.Tensor,
+        aux_hidden_states: list[torch.Tensor] | None,
+        num_graph_tokens: int = 0,
+    ) -> None:
+        if self._sp_aux_projected and aux_hidden_states:
+            (last_hidden_states,) = aux_hidden_states
+            aux_hidden_states = None
+        super()._store_hidden_states(num_tokens, last_hidden_states, aux_hidden_states, num_graph_tokens)
 
     def _build_attn_metadata(
         self,
