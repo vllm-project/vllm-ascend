@@ -19,6 +19,7 @@ the host pool as a device-address view and LIM's miss plan as the copy lists.
 
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -474,7 +475,7 @@ def _make_c8_indexer(heads=32, key_dtype=torch.int8, scale_dtype=None, scale_pag
     )
 
 
-def _call_lim(ops, cache, leader, **indexer_args):
+def _call_lim(ops, cache, leader, weights=None, **indexer_args):
     """Run LIM once for one request that owns two query rows."""
     heads = indexer_args.pop("heads", 32)
     key_dtype = indexer_args.get("key_dtype", torch.int8)
@@ -485,7 +486,7 @@ def _call_lim(ops, cache, leader, **indexer_args):
         plan,
         cache,
         torch.zeros(2, heads, 128, dtype=query_dtype),
-        torch.zeros(2, heads, dtype=torch.bfloat16),
+        weights if weights is not None else torch.zeros(2, heads, dtype=torch.bfloat16),
         indexer,
         # Wider than every KV-side table: the pool must follow this width.
         SimpleNamespace(block_table=torch.zeros(ops.max_num_reqs, 20, dtype=torch.int32)),
@@ -894,3 +895,19 @@ def test_mtp3_reuse_masks_stale_rows_when_draft_bucket_is_larger():
         args = _draft_copy(ops, cache, padded, compact)
         assert args["topk_src_ids"][:, 0, 0].tolist() == [9, 19 if count == 2 else -1]
         assert compact[1, 0] == 19
+
+
+@pytest.mark.parametrize("a5,step", [(True, 1), (True, 2), (False, 1)])
+def test_lim_preserves_row_strided_weight_view_only_on_a5(a5, step):
+    ops = _make_ops()
+    cache, leader = _make_handles()
+    stub = ops._native = _KernelStub()
+    weights = torch.arange(384).reshape(2, 192).bfloat16()[:, 128 : 128 + 32 * step : step]
+    with patch("vllm_ascend.hisparse.fused_ops.is_950", return_value=a5):
+        _call_lim(ops, cache, leader, weights=weights)
+    actual = stub.lim["index_weights"]
+    torch.testing.assert_close(actual, weights)
+    if a5 and step == 1:
+        assert actual.data_ptr() == weights.data_ptr() and actual.stride() == weights.stride()
+    else:
+        assert actual.is_contiguous()

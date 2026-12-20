@@ -62,6 +62,7 @@ from vllm.forward_context import get_forward_context
 from vllm.logger import logger
 
 from vllm_ascend.attention.indexer import INDEXER_K_CACHE_SLOT, INDEXER_SCALE_CACHE_SLOT
+from vllm_ascend.device.device_config import is_950
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 from vllm_ascend.utils import bootstrap_custom_op_env, vllm_version_is
@@ -898,8 +899,13 @@ class AscendHiSparseFusedOps:
         # The indexer may still hold the query scale in another dtype (deferred cast).
         query_scale = query_scale.view(-1, n_head)[:tokens].to(scale_dtype).contiguous()
         index_table = indexer_metadata.block_table[: plan.num_decodes].contiguous()
+        # A5 LIM takes a uint32 row stride, so the BF16 slice after the
+        # projected key can be read in place. A3 requires packed weights.
+        index_weights = weights[:tokens]
+        if not (is_950() and index_weights.stride(1) == 1 and n_head <= index_weights.stride(0) <= 0xFFFFFFFF):
+            index_weights = index_weights.contiguous()
         lim_args = dict(
-            index_weights=weights[:tokens].contiguous(),
+            index_weights=index_weights,
             query_dequant_scale=query_scale,
             query=query.view(-1, n_head, 128)[:tokens].contiguous(),
             index_key_dequant_scale=key_scale,
@@ -932,7 +938,7 @@ class AscendHiSparseFusedOps:
         # Both inspections walk the argument dictionary, so they only run at
         # debug level and each marks itself complete after its first pass.
         if not self._noncontig_logged and logger.isEnabledFor(logging.DEBUG):
-            stride_tolerated = {"index_key_cache", "index_key_dequant_scale"}
+            stride_tolerated = {"index_key_cache", "index_key_dequant_scale", "index_weights"}
             hits = [
                 (name, tuple(value.shape), tuple(value.stride()))
                 for name, value in lim_args.items()

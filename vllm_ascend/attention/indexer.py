@@ -1879,6 +1879,8 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         buffer_key: object,
         use_cached_rope: bool,
         copy_rope: bool,
+        *,
+        lim_decode: bool = False,
         **kwargs,
     ) -> AscendSFAIndexerMetadata:
         num_reqs = common_attn_metadata.num_reqs
@@ -2006,7 +2008,9 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             sin=sin,
             cos=cos,
             block_size=block_size,
-            cache_scatter_indices=self._build_cache_scatter_indices(
+            cache_scatter_indices=None
+            if lim_decode
+            else self._build_cache_scatter_indices(
                 slot_mapping,
                 num_input_tokens,
                 common_attn_metadata.num_actual_tokens,
@@ -2023,6 +2027,10 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             query_start_loc=query_start_loc,
             kv_gather_block_ids=kv_gather_block_ids,
         )
+        if lim_decode:
+            # C8 writes use linear slots. LIM and MTP TopK reuse both exit
+            # before the regular QLI call, including during graph replay.
+            return metadata
         if self._qli_metadata_buffers is not None and num_reqs:
             # All layers in this group consume the same lengths and CANN
             # contract. Refresh before each forward, including graph replay.
@@ -2041,9 +2049,20 @@ class AscendHiSparseIndexerMetadataBuilder(AscendSFAIndexerMetadataBuilder):
     """Map logical indexer pages into HiSparse's shared device allocation."""
 
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
+        from vllm_ascend.hisparse.fused_ops import fused_ops_enabled
+
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         context = vllm_config.compilation_config.static_forward_context
         self._cache_layers = [context[name] for name in layer_names]
+        self._lim_c8 = (
+            fused_ops_enabled()
+            and not self.use_pcp
+            and vllm_config.parallel_config.decode_context_parallel_size == 1
+            and bool(self._cache_layers)
+            and all(
+                getattr(getattr(layer, "cache_spec", None), "cache_sparse_li_c8", False) for layer in self._cache_layers
+            )
+        )
         self._physical_metadata_buffers: dict[object, tuple[torch.Tensor, torch.Tensor]] = {}
         max_capture = vllm_config.compilation_config.max_cudagraph_capture_size or 0
         self._table_capacity = (
@@ -2052,7 +2071,11 @@ class AscendHiSparseIndexerMetadataBuilder(AscendSFAIndexerMetadataBuilder):
         )
 
     def _build(self, common_attn_metadata, buffer_key, use_cached_rope, copy_rope, **kwargs):
-        metadata = super()._build(common_attn_metadata, buffer_key, use_cached_rope, copy_rope, **kwargs)
+        # Match non-CP SFA's short-extend rule using the host-side upper bound.
+        lim_decode = self._lim_c8 and 0 < common_attn_metadata.max_query_len <= self.decode_threshold
+        metadata = super()._build(
+            common_attn_metadata, buffer_key, use_cached_rope, copy_rope, lim_decode=lim_decode, **kwargs
+        )
         strides = {getattr(layer, "hisparse_block_stride", 1) for layer in self._cache_layers}
         if len(strides) != 1:
             raise RuntimeError("HiSparse indexers sharing metadata must have the same physical block stride")

@@ -41,6 +41,7 @@ def _make_builder(
     interleave: int = 128,
     hisparse_stride: int | None = None,
     capture_size: int = 0,
+    c8: bool = False,
 ) -> AscendSFAIndexerMetadataBuilder:
     kv_cache_spec = FullAttentionSpec(
         block_size=physical_block_size,
@@ -80,7 +81,9 @@ def _make_builder(
         if hisparse_stride is not None:
             vllm_config.compilation_config.max_cudagraph_capture_size = capture_size
             vllm_config.compilation_config.static_forward_context = {
-                layer_names[0]: SimpleNamespace(hisparse_block_stride=hisparse_stride)
+                layer_names[0]: SimpleNamespace(
+                    hisparse_block_stride=hisparse_stride, cache_spec=SimpleNamespace(cache_sparse_li_c8=c8)
+                )
             }
             builder_cls = indexer_module.AscendHiSparseIndexerMetadataBuilder
         return builder_cls(
@@ -995,6 +998,28 @@ def test_indexer_owner_tracks_runtime_cache_requirement(monkeypatch, mtp):
         if enabled:
             assert specs["cache_owner"] == replace(spec, block_stride_alignment=MultipleOf(_KERNEL_BLOCK_SIZE))
             assert owner.cache_spec == spec
+
+
+@pytest.mark.parametrize("fused,c8", [(True, True), (False, True), (True, False)])
+def test_only_fused_hisparse_c8_decode_skips_scatter_and_qli(monkeypatch, fused, c8):
+    monkeypatch.setattr("vllm_ascend.hisparse.fused_ops.fused_ops_enabled", lambda: fused)
+    builder = _make_builder(num_speculative_tokens=3, hisparse_stride=2, c8=c8)
+    builder._qli_metadata_buffers = QLIMetadataBuffers(QLIMetadataConfig(32, 128, 1), 4)
+    op = Mock(side_effect=lambda **kw: kw["seqused_k"].clone())
+    monkeypatch.setattr(indexer_module.DeviceOperator, "get_indexer_metadata_op", lambda: op)
+    monkeypatch.setattr(indexer_module, "get_cos_and_sin_mla", lambda *a, **kw: (torch.zeros(5, 1, 1, 8),) * 2)
+    common = _make_common_metadata()
+    common.slot_mapping[1] = 129
+    decode = builder.build(0, common)
+    assert decode.slot_mapping[1] == 257
+    skip = fused and c8
+    assert (decode.cache_scatter_indices is None) == skip
+    assert (decode.qli_inputs is None) == skip
+    assert op.call_count == int(not skip)
+    # The next step can include prefill and must still produce both inputs.
+    mixed = builder.build(0, common.replace(max_query_len=5))
+    assert mixed.cache_scatter_indices.shape[-1] == 2
+    torch.testing.assert_close(mixed.qli_inputs.metadata, common.seq_lens[:2].to(torch.int32))
 
 
 @pytest.mark.parametrize("quant_mode", [1, 5])
