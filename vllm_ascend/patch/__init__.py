@@ -760,6 +760,15 @@
 #       when using mrope.
 #    Future Plan:
 #       Remove this patch when vllm-ascend supports pattern matching for this fused kernel.
+#   4. Target: `vllm.model_executor.models.qwen3_vl.Qwen3_VisionTransformer.rot_pos_emb`
+#    Why:
+#       Ascend NeoX RoPE needs full-width coefficients, shared by all vision blocks.
+#    How:
+#       Expand the two tables once when preparing encoder metadata for the batch.
+#    Related PR:
+#       No upstream PR. The full-width input layout is specific to Ascend rotary multiply.
+#    Future Plan:
+#       Remove this patch when vLLM lets the rotary backend prepare shared vision tables.
 #
 # ** 20. File: worker/patch_step3p5.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

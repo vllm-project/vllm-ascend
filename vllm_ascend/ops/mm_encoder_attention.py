@@ -32,6 +32,8 @@ import torch_npu
 from vllm.model_executor.layers.attention.mm_encoder_attention import MMEncoderAttention  # type: ignore
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
+from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.utils import weak_ref_tensors
 from vllm_ascend.worker.encoder_acl_graph import (
     EncoderGraphKey,
@@ -43,6 +45,8 @@ from vllm_ascend.worker.encoder_acl_graph import (
 
 MIN_PAD_SIZE: int = 64
 MAX_PAD_SIZE: int = 128
+# Largest individual sequence covered by the A5 encoder benchmarks.
+NATIVE_D72_MAX_SEQ_LEN: int = 8192
 SWA_INT_MAX: int = 2147483647
 FIA_BLOCK_SIZE: int = 128
 
@@ -95,6 +99,23 @@ class AscendMMEncoderAttention(MMEncoderAttention):
         )
 
         self.enable_pad = self.head_size > MIN_PAD_SIZE and self.head_size < MAX_PAD_SIZE
+        self._native_d72 = (
+            self.head_size == 72
+            and self.num_heads == self.num_kv_heads == 16
+            and get_ascend_config().enable_mm_encoder_native_head_size
+            and get_current_hardware_profile().supports(HardwareCapability.MM_ENCODER_FIA_D72)
+        )
+
+    @staticmethod
+    def _supports_native_d72_lengths(endpoints: list[int], num_tokens: int) -> bool:
+        # FIA already has the cumulative endpoints on the host. Bound each
+        # sequence independently so packing multiple small images is safe.
+        start = 0
+        for end in endpoints:
+            if not 0 < end - start <= NATIVE_D72_MAX_SEQ_LEN:
+                return False
+            start = end
+        return start == num_tokens and start > 0
 
     def _reshape_qkv_to_3d(
         self,
@@ -235,7 +256,17 @@ class AscendMMEncoderAttention(MMEncoderAttention):
             key.shape[0],
             cudagraph_mm_encoder=False,
         )
-        q, k, v, origin_head_dim = self._maybe_pad_qkv(query, key, value)
+        # Keep graph capture on its fixed padded layout. Eager requests can
+        # choose the layout per batch without mutating the layer's padding policy.
+        if (
+            self._native_d72
+            and query.dtype == key.dtype == value.dtype == torch.bfloat16
+            and query.shape == key.shape == value.shape
+            and self._supports_native_d72_lengths(actual_seq_lengths_q, query.shape[0])
+        ):
+            q, k, v, origin_head_dim = query, key, value, None
+        else:
+            q, k, v, origin_head_dim = self._maybe_pad_qkv(query, key, value)
         k = k.contiguous()
         v = v.contiguous()
         context_layer = self._run_vit_fia(q, k, v, actual_seq_lengths_q, actual_seq_lengths_kv)
