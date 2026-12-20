@@ -326,6 +326,7 @@ class BackendServer:
     ordinal: int
     active_tokens: float = 0.0
     active_kv_cache: float = 0.0
+    active_requests: int = 0
     heap_seq: int = 0
 
 
@@ -416,6 +417,7 @@ class SharedProxyScheduler:
         *,
         affinity_strategy: str = "rendezvous",
         affinity_max_entries: int = 4096,
+        decode_affinity_max_slack: int | None = None,
     ):
         if affinity_strategy not in ("rendezvous", "balanced"):
             raise ValueError(
@@ -423,6 +425,8 @@ class SharedProxyScheduler:
             )
         if affinity_max_entries < 1:
             raise ValueError("affinity_max_entries must be >= 1")
+        if decode_affinity_max_slack is not None and decode_affinity_max_slack < 0:
+            raise ValueError("decode_affinity_max_slack must be >= 0 or None")
         self._lock = threading.RLock()
         self.request_num = 0
         self.waiting_nodes: dict[str, tuple[str, tuple[str, int], int]] = {}
@@ -433,6 +437,7 @@ class SharedProxyScheduler:
         self._ordinal = 0
         self._affinity_strategy = affinity_strategy
         self._affinity_max_entries = affinity_max_entries
+        self._decode_affinity_max_slack = decode_affinity_max_slack
 
         for host, port in prefiller_instances:
             self._add_server_no_lock(ServerRole.PREFILL, host, port)
@@ -588,12 +593,20 @@ class SharedProxyScheduler:
     ) -> dict[str, Any]:
         if affinity_key:
             key = self._pick_affinity_endpoint(role, affinity_key)
+            if role is ServerRole.DECODE and self._decode_affinity_max_slack is not None:
+                pool = self._pool(role)
+                candidates = pool.servers.keys() - pool.tainted
+                if len(candidates) > 1:
+                    min_reqs = min(pool.servers[k].active_requests for k in candidates)
+                    if pool.servers[key].active_requests > min_reqs + self._decode_affinity_max_slack:
+                        key = self._pop_valid(role)
             logger.debug("%s affinity key=%s backend=%s", role.value.capitalize(), affinity_key[:16], key)
         else:
             key = self._pop_valid(role)
         entry = self._pool(role).servers[key]
         if active_tokens:
             entry.active_tokens += load
+            entry.active_requests += 1
         if kv_cache:
             entry.active_kv_cache += load
         self._push_heap(role, key)
@@ -613,6 +626,7 @@ class SharedProxyScheduler:
         entry = self._pool(role).servers[key]
         if active_tokens:
             entry.active_tokens -= load
+            entry.active_requests = max(0, entry.active_requests - 1)
         if kv_cache:
             entry.active_kv_cache = max(0.0, entry.active_kv_cache - load)
         self._push_heap(role, key)
@@ -914,6 +928,16 @@ def parse_args() -> argparse.Namespace:
         default=4096,
         help="Maximum cached conversation affinity keys per role pool when --affinity-strategy=balanced.",
     )
+    parser.add_argument(
+        "--decode-affinity-max-slack",
+        type=int,
+        default=None,
+        help=(
+            "Optional bounded-load overflow slack (in active decode requests above the least-loaded "
+            "decode endpoint) for --enable-decode-affinity. Prevents hot-tenant decode tail collapse "
+            "under skewed traffic while keeping prefill affinity strict. Disabled (strict) by default."
+        ),
+    )
     parser.add_argument("--max-retries", type=int, default=3, help="Maximum number of retries for HTTP requests")
     parser.add_argument(
         "--retry-delay", type=float, default=0.001, help="Base delay (seconds) for exponential backoff retries"
@@ -978,6 +1002,7 @@ def bootstrap_parent_process(args: argparse.Namespace) -> None:
         args.decoder_instances,
         affinity_strategy=getattr(args, "affinity_strategy", "rendezvous"),
         affinity_max_entries=getattr(args, "affinity_max_entries", 4096),
+        decode_affinity_max_slack=getattr(args, "decode_affinity_max_slack", None),
     )
     NodeListener(shared_scheduler)
 
@@ -999,6 +1024,7 @@ def _ensure_scheduler(args) -> SharedProxyScheduler:
         args.decoder_instances,
         affinity_strategy=getattr(args, "affinity_strategy", "rendezvous"),
         affinity_max_entries=getattr(args, "affinity_max_entries", 4096),
+        decode_affinity_max_slack=getattr(args, "decode_affinity_max_slack", None),
     )
     NodeListener(shared_scheduler)
     return shared_scheduler

@@ -158,6 +158,35 @@ def test_balanced_affinity_validates_init_args():
         proxy.SharedProxyScheduler([("127.0.0.1", 19701)], [("127.0.0.1", 19702)], affinity_strategy="invalid")
     with pytest.raises(ValueError, match="affinity_max_entries"):
         proxy.SharedProxyScheduler([("127.0.0.1", 19701)], [("127.0.0.1", 19702)], affinity_max_entries=0)
+    with pytest.raises(ValueError, match="decode_affinity_max_slack"):
+        proxy.SharedProxyScheduler(
+            [("127.0.0.1", 19701)], [("127.0.0.1", 19702)], decode_affinity_max_slack=-1
+        )
+
+
+def test_decode_affinity_bounded_load_overflow_keeps_prefill_strict():
+    scheduler = proxy.SharedProxyScheduler(
+        prefiller_instances=[("127.0.0.1", 19711), ("127.0.0.1", 19712)],
+        decoder_instances=[("127.0.0.1", 19721), ("127.0.0.1", 19722)],
+        affinity_strategy="balanced",
+        decode_affinity_max_slack=2,
+    )
+    hot_key = "viral-tenant-0"
+    p_keys = [scheduler.begin_request(100.0, affinity_key=hot_key)["key"] for _ in range(5)]
+    # Prefill remains strictly pinned even under heavy skew (zero cold-prefill spills).
+    assert len(set(p_keys)) == 1
+
+    # Decode accepts home up to min_active + slack (0 + 2 = 2 -> 3rd triggers active=2<=2, 4th has 3>0+2 -> spills).
+    d_picks = [scheduler.pick_decoder(100.0, affinity_key=hot_key)["key"] for _ in range(5)]
+    home_d = d_picks[0]
+    other_d = next(k for k in scheduler.decoders if k != home_d)
+    assert d_picks[:3] == [home_d, home_d, home_d]
+    assert d_picks[3] == other_d
+    # Home mapping remains intact; once load drains, hot_key returns directly to home_d.
+    for dk in d_picks:
+        scheduler.release_decoder(dk, 100.0)
+    assert all(s.active_requests == 0 for s in scheduler.decoders.values())
+    assert scheduler.pick_decoder(100.0, affinity_key=hot_key)["key"] == home_d
 
 
 @pytest.mark.parametrize("enable_decode_affinity", [False, True])
