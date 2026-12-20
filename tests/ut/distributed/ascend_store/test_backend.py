@@ -1493,11 +1493,20 @@ class TestMooncakeStoreQosInjection(unittest.TestCase):
                 {"store": {"comm_resource_config.qos": 3}},
             )
 
-    def test_inject_noop_without_qos(self):
+    def test_inject_noop_without_extra_config(self):
         with patch.dict(os.environ, {}, clear=True):
             _inject_store_qos(_qos_config(None))
             self.assertNotIn(self._ENV, os.environ)
 
+    def test_default_preserves_pd_priority(self):
+        with patch.dict(os.environ, {self._ENV: '{"comm_resource_config.qos": 1}'}):
+            _inject_store_qos({})
+            self.assertEqual(
+                json.loads(os.environ[self._ENV]),
+                {"comm_resource_config.qos": 1, "store": {"comm_resource_config.qos": 4}},
+            )
+
+    def test_default_preserves_store_priority(self):
         existing = _store_qos_env(2)
         with patch.dict(os.environ, existing):
             _inject_store_qos({})
@@ -1601,10 +1610,20 @@ class TestMemcacheQosInjection(unittest.TestCase):
             _inject_device_ub_qos(_qos_config(3))
             self.assertEqual(os.environ[self._ENV], "3")
 
-    def test_inject_noop_without_qos(self):
+    def test_inject_noop_without_extra_config(self):
         with patch.dict(os.environ, {}, clear=True):
             _inject_device_ub_qos(_qos_config(None))
             self.assertNotIn(self._ENV, os.environ)
+
+    def test_default_priority(self):
+        with patch.dict(os.environ, {}, clear=True):
+            _inject_device_ub_qos({})
+            self.assertEqual(os.environ[self._ENV], "4")
+
+    def test_default_preserves_env_priority(self):
+        with patch.dict(os.environ, {self._ENV: "0"}):
+            _inject_device_ub_qos({})
+            self.assertEqual(os.environ[self._ENV], "0")
 
     def test_inject_overrides_existing_value(self):
         with (
