@@ -8,7 +8,7 @@ when penalty-using requests are admitted. This implementation continues
 Commit `129aa539530513236225e6cc60f40077ae885304` migrates that operator source
 and its tests verbatim; the optimization is a separate signed commit.
 
-## Short histories on A3
+## Short histories
 
 In MRV2, `PenaltiesState.apply_staged_writes` calls `bincount` at admission
 or readmission for requests using penalties. The decode loop reuses the
@@ -19,8 +19,8 @@ Let R be the number of mapping entries, L the host-provided maximum prefill
 length (prompt plus existing output), V the vocabulary size and W the
 packed width `ceil(V / 32)`. The short path requires all of the following.
 
-- The hardware profile supports `SHORT_HISTORY_BINCOUNT` (currently A3) and
-  `enable_short_bincount` is enabled (default). To force the general path
+- The hardware profile supports `SHORT_HISTORY_BINCOUNT` (A2, A3 and A5)
+  and `enable_short_bincount` is enabled (default). To force the general path
   use `--additional-config '{"enable_short_bincount":false}'`.
 - `8 <= R <= 64`, `1 <= L <= 64` and at most `2**31` persistent count rows.
   Valid slot IDs then fit in signed int32. Row offsets use int64 before
@@ -35,7 +35,18 @@ Dispatch uses host metadata without reading device tensors.
 | L = 1 | Write both final rows directly, including zero entries. |
 | L > 16, R >= 24 and V < 65536 | Clear counts and dense scratch in balanced tiles, then use 64-token statistics and the general pack kernel. |
 | Otherwise, R <= 12 or (L <= 16 and R <= 16) | Clear and pack in one program per entry with a barrier before packing. |
-| Remaining batches | Distribute the flattened 4096-count tiles across up to `min(R, Vector cores)` programs, then pack with four programs for L <= 16 or five otherwise. |
+| Remaining batches | Distribute 4096-element count tiles across `min(R, vector cores)` programs, then count and pack using the grid below. |
+
+Only the direct counting step after a separate clear uses a profile-specific
+grid. A2 and A3 limit concurrent atomic writers to four programs for L <= 16
+and five otherwise. On A5 those limits increased latency when many tokens
+updated the same counter, so the grid uses `min(R, vector cores)` programs.
+All three profiles use the same kernels.
+
+The 64-entry and 64-token bounds keep slot and token comparisons within
+fixed tiles. The batch cutoffs balance the cost of launching a separate
+clear against parallelizing it. With many rows and a small vocabulary, a
+dense scan can cost less than comparing pairs of tokens in a 64-lane tile.
 
 The direct packer groups prompt IDs by word in a 16-, 32- or 64-lane block.
 The first valid lane for a word stores its bits after an OR reduction (16)
@@ -59,7 +70,8 @@ There is no extra persistent workspace or startup warmup registration.
 The existing `tests/e2e/pull_request/two_card/ops/triton/test_bincount.py`
 checks duplicate mappings, row reuse, opt-out and chained penalty logits
 against the PyTorch reference. The hardware capability table is checked in
-`tests/ut/device/test_hardware_profile.py`. The historical measurements
+`tests/ut/device/test_hardware_profile.py` and the launch grids in
+`tests/ut/worker/v2/test_penalties.py`. The historical measurements
 below refer to their stated revisions and predate this dispatch.
 
 ## General path and ownership

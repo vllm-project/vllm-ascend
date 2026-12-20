@@ -21,6 +21,9 @@ from collections.abc import Callable
 import pytest
 import torch
 
+from vllm_ascend import ascend_config
+from vllm_ascend.device import hardware_profile
+from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.worker.v2.sample import penalties
 from vllm_ascend.worker.v2.sample.penalties import VOCAB_BLOCK_SIZE, apply_penalties
 
@@ -92,6 +95,42 @@ def _set_cores(monkeypatch: pytest.MonkeyPatch, num_cores: int) -> None:
 # --------------------------------------------------------------------------
 # Grid
 # --------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    "device_type,rows,length,programs",
+    [
+        (AscendDeviceType.A2, 64, 16, 4),
+        (AscendDeviceType.A3, 64, 17, 5),
+        (AscendDeviceType.A5, 64, 16, 56),
+        (AscendDeviceType.A5, 24, 64, 24),
+    ],
+)
+def test_split_bincount_grid(
+    monkeypatch: pytest.MonkeyPatch, device_type: AscendDeviceType, rows: int, length: int, programs: int
+) -> None:
+    """A separate clear uses the full grid even when counting limits concurrent writers."""
+    monkeypatch.setattr(ascend_config, "_ASCEND_CONFIG", None)
+    monkeypatch.setattr(
+        hardware_profile, "_CURRENT_HARDWARE_PROFILE", hardware_profile.get_hardware_profile(device_type)
+    )
+    monkeypatch.setattr(penalties, "init_device_properties_triton", lambda: None)
+    _set_cores(monkeypatch, 56)
+    clear, count = _FakeKernel(), _FakeKernel()
+    monkeypatch.setattr(penalties, "_clear_bincount_kernel", clear)
+    monkeypatch.setattr(penalties, "_short_bincount_kernel", count)
+
+    # Only shapes and strides are needed to select the grid.
+    with torch.device("meta"):
+        mapping = torch.arange(rows, dtype=torch.int32)
+        tokens = torch.empty(rows, length, dtype=torch.int32)
+        lengths = torch.full((rows,), length, dtype=torch.int32)
+        mask = torch.empty(rows, 65536 // 32, dtype=torch.int32)
+        counts = torch.empty(rows, 65536, dtype=torch.int32)
+        penalties.bincount(mapping, tokens, lengths, lengths, mask, counts, length)
+
+    assert clear.grid == (min(rows, 56),)
+    assert count.grid == (programs,)
+
+
 @pytest.mark.parametrize("num_cores", [1, 48, 64])
 @pytest.mark.parametrize("num_tokens", [1, 256])
 def test_grid_is_one_program_per_vector_core(

@@ -329,14 +329,6 @@ def test_gdn_fixed_spec_recurrent_fallback_policy(device_type, expected_min_quer
 
 
 @pytest.mark.parametrize(
-    "device_type,expected",
-    [(AscendDeviceType.A2, False), (AscendDeviceType.A3, False), (AscendDeviceType.A5, True)],
-)
-def test_short_bincount_use_full_grid(device_type, expected):
-    assert get_hardware_profile(device_type).short_bincount_use_full_grid is expected
-
-
-@pytest.mark.parametrize(
     "device_type,expected_min_rows",
     [
         (AscendDeviceType.A2, 2048),

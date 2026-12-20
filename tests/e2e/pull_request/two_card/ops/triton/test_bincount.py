@@ -1,6 +1,9 @@
+from types import SimpleNamespace
+
 import pytest
 import torch
 
+from vllm_ascend import ascend_config
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
@@ -282,7 +285,7 @@ def test_bincount_duplicate_mapping(dtype, mapping, prompts, prefills, vocab_siz
 def test_bincount_disabled(monkeypatch):
     from vllm_ascend.worker.v2.sample import penalties
 
-    monkeypatch.setattr(penalties, "is_short_bincount_enabled", lambda: False)
+    monkeypatch.setattr(ascend_config, "_ASCEND_CONFIG", SimpleNamespace(enable_short_bincount=False))
     # Both short-path launchers must stay unused even for an eligible split batch.
     monkeypatch.setattr(penalties, "_short_bincount_kernel", None)
     monkeypatch.setattr(penalties, "_clear_bincount_kernel", None)

@@ -2,6 +2,6 @@ pr: 26982
 entries:
   - category: performance
     text: >-
-      On Ascend A3, Model Runner V2 initializes sampling penalties faster
+      Model Runner V2 initializes sampling penalties faster on Ascend A2, A3 and A5
       for batches of 8 to 64 requests with up to 64 history tokens per request.
       To use the general path, set `--additional-config '{"enable_short_bincount":false}'`.
