@@ -26,17 +26,19 @@ For BF16 activations and weights, contiguous activation rows, `H=4096` and at le
 
 This path requires positions, the default shared epsilon and compiler FP fusion. The wrapper keeps the general kernel for Dynamo tracing, other devices, smaller batches, strided activations, different epsilons and the unmasked HY4 caller.
 
+The GLM MTP layer registers the dense kernel during model construction. For eligible A2 configurations the shared JIT warmup registry prepares the aligned INT64 positions used by the runner. The token count is dynamic. Direct calls with INT32 positions or unaligned storage can compile a separate variant on first use.
+
 ## Parameters
 
 The first six parameters are required; the keyword-only options have defaults.
 
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |
 | --- | --- | --- | --- | --- |
-| `positions` | Input | Position of each token, shape `[N]`; zero masks the embedding. `None` disables masking | int32 / int64 | Contiguous 1D |
+| `positions` | Input | Position of each token, shape `[N]`; zero masks the embedding. `None` disables masking | int32 / int64 | 1D |
 | `inputs_embeds` | Input | Token embeddings, shape `[N, H]` | fp16 / bf16 / fp32 | ND, row/column strides supported |
 | `previous_hidden` | Input | Previous hidden states, shape `[N, H]` | Same as embeddings in the tests | ND, row/column strides supported |
-| `enorm_w` | Input | Embedding RMSNorm weights, shape `[H]` | Same as embeddings in the tests | Contiguous 1D |
-| `hnorm_w` | Input | Hidden-state RMSNorm weights, shape `[H]` | Same as embeddings in the tests | Contiguous 1D |
+| `enorm_w` | Input | Embedding RMSNorm weights, shape `[H]` | Same as embeddings in the tests | 1D |
+| `hnorm_w` | Input | Hidden-state RMSNorm weights, shape `[H]` | Same as embeddings in the tests | 1D |
 | `eps` | Attribute | Positive finite normalization epsilon | float | Scalar |
 | `hidden_eps` | Attribute | Optional second epsilon; defaults to `eps` | float / None | Scalar |
 | `enable_fp_fusion` | Attribute | Compiler FP fusion, default True; HY4 passes False to retain its rounding | bool | Scalar |
@@ -46,7 +48,7 @@ The first six parameters are required; the keyword-only options have defaults.
 
 - All tensor inputs must be on the same NPU. The wrapper checks matching activation shapes; callers ensure compatible weights and devices.
 - The test contract uses matching floating-point dtypes and finite values. Mixed floating-point dtypes are not covered.
-- The two activation tensors may have different row and channel strides. Position and weight strides must be one.
+- The two activation tensors may have different row and channel strides. The wrapper makes strided position and weight vectors contiguous before either launch. Already contiguous vectors are reused.
 - Test coverage uses positive `N` and `H`; empty batches are not covered.
 - Hidden-size padding is masked and the RMS denominator is `H`, not the padded block width. The block must fit the target device's compilation/resource limits.
 - Forward inference only; no autograd backward implementation is provided.

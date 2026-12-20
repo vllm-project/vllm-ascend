@@ -1,10 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from typing import Any
+
 import torch
+from vllm.model_executor.warmup.jit_warmup import kernel_launcher
+from vllm.model_executor.warmup.jit_warmup_triton_helper import LaunchSpec, TritonWarmupTensor
 from vllm.triton_utils import tl, triton
 
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.ops.triton.ascend_jit_warmup import AscendTritonJitKernel
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
 
 # Only the large, dense GLM MTP prefill benefits from amortizing the two
@@ -90,6 +95,53 @@ def _dense_mtp_norm_kernel(
         tl.store(out_ptr + 2 * offset + H + cols, _rms_norm(prev, hw, eps, H))
 
 
+class _DenseMtpNormKernel(AscendTritonJitKernel[torch.dtype]):
+    kernel = _dense_mtp_norm_kernel
+    bind_launch_inputs = False
+
+    def get_warmup_keys(self, hidden_size: int, dtype: torch.dtype, max_tokens: int) -> list[torch.dtype]:
+        if (
+            hidden_size != _GLM_HIDDEN_SIZE
+            or dtype != torch.bfloat16
+            or max_tokens < _PERSISTENT_MIN_TOKENS
+            or get_ascend_device_type() != AscendDeviceType.A2
+        ):
+            return []
+        # GLM MTP takes positions from the runner's aligned INT64 input buffer.
+        return [torch.int64]
+
+    def warmup_inputs(self, compile_key: torch.dtype) -> dict[str, Any]:
+        n, h = _PERSISTENT_MIN_TOKENS, _GLM_HIDDEN_SIZE
+        return dict(
+            pos=TritonWarmupTensor(compile_key, shape=(n,)),
+            embeds=TritonWarmupTensor(torch.bfloat16, shape=(n, h)),
+            prev=TritonWarmupTensor(torch.bfloat16, shape=(n, h)),
+            enorm_w=TritonWarmupTensor(torch.bfloat16, shape=(h,)),
+            hnorm_w=TritonWarmupTensor(torch.bfloat16, shape=(h,)),
+            eps=1e-5,
+            out=TritonWarmupTensor(torch.bfloat16, shape=(n, 2 * h)),
+            num_tokens=n,
+            programs=1,
+        )
+
+    @kernel_launcher
+    def __call__(self, pos, embeds, prev, enorm_w, hnorm_w, eps, out, num_tokens, programs) -> LaunchSpec:
+        return (programs,), dict(
+            pos_ptr=pos,
+            embeds_ptr=embeds,
+            prev_ptr=prev,
+            enorm_w_ptr=enorm_w,
+            hnorm_w_ptr=hnorm_w,
+            eps=eps,
+            out_ptr=out,
+            num_tokens=num_tokens,
+            H=_GLM_HIDDEN_SIZE,
+        )
+
+
+DENSE_MTP_NORM = _DenseMtpNormKernel()
+
+
 def fused_eh_norm(
     positions: torch.Tensor | None,
     inputs_embeds: torch.Tensor,
@@ -109,6 +161,12 @@ def fused_eh_norm(
     """
     if inputs_embeds.shape != previous_hidden.shape:
         raise ValueError("RMSNorm concatenation inputs must have matching shapes")
+    # Both kernels index these vectors with unit stride. Normal model buffers
+    # already have this layout, so contiguous() returns them without a copy.
+    if positions is not None:
+        positions = positions.contiguous()
+    enorm_w = enorm_w.contiguous()
+    hnorm_w = hnorm_w.contiguous()
     n, h = inputs_embeds.shape
     out = torch.empty(n, 2 * h, dtype=inputs_embeds.dtype, device=inputs_embeds.device)
     if (
@@ -125,7 +183,7 @@ def fused_eh_norm(
     ):
         init_device_properties_triton()
         programs = _PROGRAMS_PER_VECTOR_CORE * get_vectorcore_num()
-        _dense_mtp_norm_kernel[(programs,)](positions, inputs_embeds, previous_hidden, enorm_w, hnorm_w, eps, out, n, h)
+        DENSE_MTP_NORM(positions, inputs_embeds, previous_hidden, enorm_w, hnorm_w, eps, out, n, programs)
         return out
     _fused_eh_norm_kernel[(n,)](
         positions,
