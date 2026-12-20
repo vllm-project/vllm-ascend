@@ -18,3 +18,7 @@ constexpr int64_t CopySfaHisparseWorkspaceBytes(int64_t /*batch*/, int64_t queri
 }
 extern "C" int32_t HisparseFusedScatterCopyQuantSparseFlashAttentionLaunch(void* stream,
     const CopySfaPipelineTensor* tensors, int32_t residentNull, float scale);
+// Keep the original 17-descriptor ABI for packed queries. A separate symbol
+// prevents a stale pipeline library from treating NoPE as a packed row.
+extern "C" int32_t HisparseCopySfaSplitQueryLaunch(void* stream, const CopySfaPipelineTensor* tensors,
+    const CopySfaPipelineTensor* rope, int32_t residentNull, float scale);

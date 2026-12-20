@@ -28,10 +28,17 @@ inline constexpr int kArchitecture = 220;
     const at::Tensor& cs, const at::Tensor& cd, const at::Tensor& cc, double scale, const at::Tensor& out
 #define VALUES q, hbm, dram, nullValue, source, resident, hot, ends, lens, fill, src, dst, qm, cs, cd, cc, scale, out
 
-inline void Check(ARGS) {
-    TORCH_CHECK(q.dim() == 3 && q.size(0) > 0 && q.size(2) == 576 && q.size(1) > 0 &&
+inline bool FastLayout(const at::Tensor& q, const at::Tensor& hbm, const at::Tensor& ends,
+                const at::Tensor& resident, const at::Tensor& hot, double scale) {
+    return static_cast<float>(scale) > 0 && q.scalar_type() == at::kBFloat16 && q.size(1) == 64 &&
+        ends.numel() <= 128 && q.size(0) <= 2048 && resident.size(1) <= 8192 && hot.size(1) <= 8192 &&
+        hbm.size(0) * hbm.size(1) <= INT32_MAX;
+}
+
+inline void Check(ARGS, const at::Tensor* rope = nullptr) {
+    TORCH_CHECK(q.dim() == 3 && q.size(0) > 0 && q.size(2) == (rope ? 512 : 576) && q.size(1) > 0 &&
         q.size(1) <= 128 && (q.size(1) & (q.size(1) - 1)) == 0,
-        "query requires [T,H,576], H in {1,2,4,8,16,32,64,128}");
+        "query requires [T,H,576] packed or [T,H,512] with separate RoPE, H in {1,2,4,8,16,32,64,128}");
     TORCH_CHECK(q.scalar_type() == at::kHalf || q.scalar_type() == at::kBFloat16, "query requires BF16/FP16");
     TORCH_CHECK(q.is_meta() || q.device().is_privateuseone(), "HiSparse requires NPU/Meta");
     TORCH_CHECK(ends.dim() == 1 && ends.numel() > 0 && ends.numel() <= INT32_MAX / 16 &&
@@ -64,8 +71,18 @@ inline void Check(ARGS) {
     TORCH_CHECK(std::isfinite(static_cast<float>(scale)), "scale_value must be finite float32");
     for (auto v : {&q, &hbm, &dram, &source, &resident, &hot, &ends, &lens, &fill, &src, &dst, &qm, &cs, &cd, &cc, &out})
         TORCH_CHECK(v->device() == q.device(), "all tensors including mapped DRAM must use the query device");
-    for (auto v : {&q, &ends, &lens, &fill, &src, &dst, &qm, &cs, &cd, &cc, &out})
-        TORCH_CHECK(v->is_contiguous(), "query/output/lengths/flags/plans must be contiguous");
+    for (auto v : {&ends, &lens, &fill, &src, &dst, &qm, &cs, &cd, &cc, &out})
+        TORCH_CHECK(v->is_contiguous(), "output/lengths/flags/plans must be contiguous");
+    if (rope) {
+        TORCH_CHECK(FastLayout(q, hbm, ends, resident, hot, scale), "split queries require the A5 BF16 H64 pipeline");
+        TORCH_CHECK(rope->device() == q.device() && rope->scalar_type() == q.scalar_type() &&
+            rope->sizes() == at::IntArrayRef({t, 64, 64}), "query_rope requires BF16 [T,64,64] on the query device");
+        for (auto v : {&q, rope})
+            TORCH_CHECK(v->stride(2) == 1 && v->stride(1) >= v->size(2) && v->stride(1) <= INT32_MAX / 2,
+                "split queries require dense features and a head pitch in bytes that fits int32");
+    } else {
+        TORCH_CHECK(q.is_contiguous(), "packed query must be contiguous");
+    }
 }
 
 inline void Reference(ARGS) {
@@ -120,20 +137,11 @@ inline CopySfaPipelineTensor Describe(const at::Tensor& tensor) {
     for (int i = 0; i < tensor.dim(); ++i) { result.shape[i] = tensor.size(i); result.stride[i] = tensor.stride(i); }
     return result;
 }
-#endif
-inline void Npu(ARGS) {
-#ifndef VLLM_HISPARSE_COPY_SFA_PIPELINE
-    // Same caller-owned ABI/metadata contract; A3 decodes INT8 C8 in arch22.
-    // No dav-3510 raw binary is linked into the A3 extension.
-    Reference(VALUES);
-#else
-    Check(VALUES);
+inline void LaunchA5(ARGS, const at::Tensor* rope) {
+    Check(VALUES, rope);
     // Shape/dtype-only dispatch is capture-safe. First-fill/miss/padding decisions
     // remain DEVICE-side and can change on every replay with the same graph.
-    bool fast = static_cast<float>(scale) > 0 && q.scalar_type() == at::kBFloat16 && q.size(1) == 64 &&
-        ends.numel() <= 128 && q.size(0) <= 2048 && resident.size(1) <= 8192 && hot.size(1) <= 8192 &&
-        hbm.size(0) * hbm.size(1) <= INT32_MAX;
-    if (!fast) { Reference(VALUES); return; }
+    if (!rope && !FastLayout(q, hbm, ends, resident, hot, scale)) { Reference(VALUES); return; }
     const c10_npu::OptionalNPUGuard guard(q.device());
     const char* soc = aclrtGetSocName();
     TORCH_CHECK(copy_sfa_hisparse::Architecture(soc) == kArchitecture,
@@ -141,18 +149,34 @@ inline void Npu(ARGS) {
     auto stream = c10_npu::getCurrentNPUStream().stream(false);
     if (c10_npu::check_enqueue_need_use(stream)) hisparse_copy_sfa::UseStreamResource(stream);
     auto workspace = PipelineWorkspace(CopySfaHisparseWorkspaceBytes(ends.numel(), q.size(0)), stream);
-    std::array<at::Tensor, 17> keepalive{q, hbm, dram, source, resident, hot, ends, lens, fill,
-                                      src, dst, qm, cs, cd, cc, out, workspace};
+    std::array<at::Tensor, 18> keepalive{q, hbm, dram, source, resident, hot, ends, lens, fill,
+                                      src, dst, qm, cs, cd, cc, out, workspace, rope ? *rope : at::Tensor()};
     std::array<CopySfaPipelineTensor, 17> tensors{};
     for (int i = 0; i < 17; ++i) tensors[i] = Describe(keepalive[i]);
-    auto call = [tensors, keepalive, stream, nullValue, scale]() -> int {
-        (void)keepalive;
+    auto ropeDesc = rope ? Describe(*rope) : CopySfaPipelineTensor{};
+    auto call = [tensors, ropeDesc, keepalive, stream, nullValue, scale]() -> int {
         if (c10_npu::check_dequeue_need_use(stream)) hisparse_copy_sfa::UseStreamResource(stream);
-        int status = HisparseFusedScatterCopyQuantSparseFlashAttentionLaunch(stream, tensors.data(), int32_t(nullValue), float(scale));
+        int status;
+        if (keepalive.back().defined()) {
+            status = HisparseCopySfaSplitQueryLaunch(stream, tensors.data(), &ropeDesc, int32_t(nullValue), float(scale));
+        } else {
+            status = HisparseFusedScatterCopyQuantSparseFlashAttentionLaunch(stream, tensors.data(), int32_t(nullValue), float(scale));
+        }
         TORCH_CHECK(status == 0, "HisparseFusedScatterCopyQuantSparseFlashAttentionLaunch failed: ", status);
         return status;
     };
     at_npu::native::OpCommand::RunOpApiV2("HisparseFusedScatterCopyQuantSparseFlashAttention", call);
+}
+inline void SplitNpu(ARGS, const at::Tensor& rope) { LaunchA5(VALUES, &rope); }
+inline void SplitMeta(ARGS, const at::Tensor& rope) { Check(VALUES, &rope); }
+#endif
+inline void Npu(ARGS) {
+#ifndef VLLM_HISPARSE_COPY_SFA_PIPELINE
+    // Same caller-owned ABI/metadata contract; A3 decodes INT8 C8 in arch22.
+    // No dav-3510 raw binary is linked into the A3 extension.
+    Reference(VALUES);
+#else
+    LaunchA5(VALUES, nullptr);
 #endif
 }
 inline void Meta(ARGS) { Check(VALUES); }

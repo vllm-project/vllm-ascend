@@ -3243,6 +3243,17 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         "Tensor(b!) attention_out) -> ()");
     ops.impl("hisparse_fused_scatter_copy_quant_sparse_flash_attention", torch::kPrivateUse1,
              &vllm_ascend::hisparse_copy_sfa::Npu);
+#ifdef VLLM_HISPARSE_COPY_SFA_PIPELINE
+    ops.def(
+        "hisparse_fused_scatter_copy_quant_sparse_flash_attention.split_query(Tensor query, Tensor(a!) hbm_kv_bytes, Tensor dram_kv_bytes, "
+        "int resident_block_null_value, Tensor source_block_table, Tensor resident_block_table, Tensor hot_block_table, "
+        "Tensor actual_seq_lengths_query, Tensor actual_seq_lengths_key, Tensor is_first_fill, "
+        "Tensor topk_src_ids, Tensor topk_dst_slots, Tensor topk_miss_counts, "
+        "Tensor copy_src_ids, Tensor copy_dst_slots, Tensor copy_counts, float scale_value, "
+        "Tensor(b!) attention_out, Tensor query_rope) -> ()");
+    ops.impl("hisparse_fused_scatter_copy_quant_sparse_flash_attention.split_query", torch::kPrivateUse1,
+             &vllm_ascend::hisparse_copy_sfa::SplitNpu);
+#endif
 
     // fused_quant_lightning_indexer_manage (nanovllm fused_li_manage_mtp port, quantized C8 variant)
     ops.def(

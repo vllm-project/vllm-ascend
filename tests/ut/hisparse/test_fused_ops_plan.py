@@ -19,7 +19,7 @@ the host pool as a device-address view and LIM's miss plan as the copy lists.
 
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -911,3 +911,30 @@ def test_lim_preserves_row_strided_weight_view_only_on_a5(a5, step):
         assert actual.data_ptr() == weights.data_ptr() and actual.stride() == weights.stride()
     else:
         assert actual.is_contiguous()
+
+
+@pytest.mark.parametrize("a5,feature_step", [(True, 1), (True, 2), (False, 1)])
+def test_copy_sfa_split_query_preserves_head_and_token_strides(a5, feature_step):
+    ops = _make_ops()
+    cache, leader = _make_handles()
+    _use_c8_caches(cache)
+    cache.runtime.request_state_indices[0] = 0
+    ops.configure_payload(num_heads=64, kv_lora_rank=512, qk_rope_head_dim=64)
+    plan = ops.plan_for_batch(cache, leader, _make_metadata([2], [256]))
+    native = ops._native = _KernelStub()
+    record = native.hisparse_fused_scatter_copy_quant_sparse_flash_attention
+    op = Mock(side_effect=record)
+    op.split_query.side_effect = record
+    native.hisparse_fused_scatter_copy_quant_sparse_flash_attention = op
+    q = torch.randn(2, 64, 544, dtype=torch.bfloat16)[:, :, 16:528]
+    rope = torch.randn(64, 2, 128, dtype=q.dtype).transpose(0, 1)[:, :, : 64 * feature_step : feature_step]
+    with patch("vllm_ascend.hisparse.fused_ops.is_950", return_value=a5):
+        ops.copy_sfa(plan, cache, q, rope, 0.125)
+    call = native.copy_sfa
+    if a5 and feature_step == 1:
+        for key, tensor in (("query", q), ("query_rope", rope)):
+            assert call[key].data_ptr() == tensor.data_ptr()
+            assert call[key].stride() == tensor.stride()
+    else:
+        assert "query_rope" not in call
+        torch.testing.assert_close(call["query"], torch.cat((q, rope), dim=-1))

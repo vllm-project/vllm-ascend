@@ -10,7 +10,9 @@ using copy_sfa_pipeline::QueryRange;
 // Launch parameters are read-only. Mutable active-prefix state belongs to the
 // per-core context below, never to the runtime-owned kernel argument block.
 struct LaunchParameters {
-    __gm__ bfloat16_t* query;
+    __gm__ bfloat16_t *query, *queryRope;
+    int64_t queryTokenStride, ropeTokenStride;
+    int32_t queryHeadStride, ropeHeadStride;
     __gm__ uint8_t *hbm, *dram;
     __gm__ int32_t *sourceTable, *residentTable, *hotTable;
     __gm__ int32_t *sources, *slots, *queryMisses, *queryEnds, *kvLengths, *firstFill;

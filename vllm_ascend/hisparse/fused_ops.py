@@ -1144,8 +1144,23 @@ class AscendHiSparseFusedOps:
         # its device address (the cached view, see _host_view) and writes the
         # misses into the hot slots.
         out = payload[rows][:tokens]
+        nope, rope = query[:tokens], query_rope[:tokens]
+        # Match the native A5 pipeline contract without reading device
+        # scalars. The packed operator also handles A3 and reference layouts.
+        split_query = (
+            is_950()
+            and nope.dtype == rope.dtype == torch.bfloat16
+            and nope.shape == (tokens, 64, 512)
+            and rope.shape == (tokens, 64, 64)
+            and all(x.stride(2) == 1 and x.size(2) <= x.stride(1) <= 0x3FFFFFFF for x in (nope, rope))
+            and scale > 0
+            and tokens <= 2048
+            and plan.num_decodes <= 128
+            and max(plan.resident_table.shape[1], plan.hot_table.shape[1]) <= 8192
+            and hbm_bytes.size(0) * hbm_bytes.size(1) <= 0x7FFFFFFF
+        )
         copy_sfa_args = dict(
-            query=torch.cat((query[:tokens], query_rope[:tokens]), dim=-1),
+            query=nope if split_query else torch.cat((nope, rope), dim=-1),
             hbm_kv_bytes=hbm_bytes,
             dram_kv_bytes=self._host_view(cache),
             source_block_table=plan.source_table,
@@ -1166,9 +1181,11 @@ class AscendHiSparseFusedOps:
             # keeps 0 as its null page.
             resident_block_null_value=self.resident_null_block,
         )
-        # The compiled Copy-SFA is the rewritten upstream operator; the glue
-        # passes the same keyword contract the delivered v1 call used.
-        native.hisparse_fused_scatter_copy_quant_sparse_flash_attention(**copy_sfa_args)
+        op = native.hisparse_fused_scatter_copy_quant_sparse_flash_attention
+        if split_query:
+            op.split_query(**copy_sfa_args, query_rope=rope)
+        else:
+            op(**copy_sfa_args)
         if plan.pipeline is not None:
             plan.pipeline.after_copy(plan, cache)
         if mtp is not None:

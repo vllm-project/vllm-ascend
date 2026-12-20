@@ -1726,6 +1726,10 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
              &vllm_ascend::hisparse_fused_quant_lightning_indexer_manage_meta);
     ops.impl("hisparse_fused_scatter_copy_quant_sparse_flash_attention",
              &vllm_ascend::hisparse_copy_sfa::Meta);
+#ifdef VLLM_HISPARSE_COPY_SFA_PIPELINE
+    ops.impl("hisparse_fused_scatter_copy_quant_sparse_flash_attention.split_query",
+             &vllm_ascend::hisparse_copy_sfa::SplitMeta);
+#endif
 
     // fused_quant_lightning_indexer_manage meta implementation
     ops.impl("npu_fused_quant_lightning_indexer_manage", &vllm_ascend::meta::npu_fused_quant_lightning_indexer_manage_meta);

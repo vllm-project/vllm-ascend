@@ -11,8 +11,18 @@ template<class Context> class CubePipeline {
         for (int half = 0; half < 2; ++half) {
             asc_lock(PIPE_MTE2, half);
             set_mte2_nz_para((uint64_t(32) << 32) | (uint64_t(1) << 16) | 1);
-            asc_copy_gm2l1_nd2nz(Q(half), a.query + int64_t(query) * Heads * Dim + half * 32 * Dim,
-                1152, 4, 32, Dim, 0, false);
+            if (a.queryRope != nullptr) {
+                // The same 32 NZ rows as the packed path. A full 512 columns
+                // end on a C0 boundary. MTE1 sees both pieces after unlock.
+                auto nope = a.query + int64_t(query) * a.queryTokenStride + half * 32 * a.queryHeadStride;
+                auto rope = a.queryRope + int64_t(query) * a.ropeTokenStride + half * 32 * a.ropeHeadStride;
+                asc_copy_gm2l1_nd2nz(Q(half), nope, 2 * a.queryHeadStride, 4, 32, ValueDim, 0, false);
+                asc_copy_gm2l1_nd2nz(Q(half) + 32 * ValueDim, rope, 2 * a.ropeHeadStride,
+                    4, 32, Dim - ValueDim, 0, false);
+            } else {
+                asc_copy_gm2l1_nd2nz(Q(half), a.query + int64_t(query) * Heads * Dim + half * 32 * Dim,
+                    1152, 4, 32, Dim, 0, false);
+            }
             asc_unlock(PIPE_MTE2, half);
         }
     }

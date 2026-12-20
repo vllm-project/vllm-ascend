@@ -19,6 +19,7 @@ add_custom_command(
     OUTPUT "${copy_sfa_pipeline_library}"
     COMMAND "${HISPARSE_BISHENG}" -shared -fPIC --npu-arch=dav-3510
             -o "${copy_sfa_pipeline_library}" "${copy_sfa_pipeline_object}" -lm
+            "-Wl,-soname,libhisparse_pipeline.so"
             "-Wl,--version-script=${copy_sfa_source}/exports.map"
     DEPENDS "${copy_sfa_pipeline_object}" "${copy_sfa_source}/exports.map"
     VERBATIM
