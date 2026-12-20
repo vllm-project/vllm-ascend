@@ -1334,6 +1334,7 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
 
     ```bash
     local_ip="<LOCAL_SERVICE_IP>"
+    nic_name="<SERVICE_NETWORK_INTERFACE>"
 
     unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy
 
@@ -1344,6 +1345,10 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
     export VLLM_KV_CACHE_LAYOUT=BLHNC
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     export VLLM_HOST_IP="${local_ip}"
+    export HCCL_IF_IP="${local_ip}"
+    export GLOO_SOCKET_IFNAME="${nic_name}"
+    export TP_SOCKET_IFNAME="${nic_name}"
+    export HCCL_SOCKET_IFNAME="${nic_name}"
     export MMC_LOCAL_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-local.conf"
     export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
     export OMP_NUM_THREADS=1
@@ -1383,6 +1388,7 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
 
     ```bash
     local_ip="<LOCAL_SERVICE_IP>"
+    nic_name="<SERVICE_NETWORK_INTERFACE>"
 
     unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy
 
@@ -1393,6 +1399,10 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
     export VLLM_KV_CACHE_LAYOUT=BLHNC
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     export VLLM_HOST_IP="${local_ip}"
+    export HCCL_IF_IP="${local_ip}"
+    export GLOO_SOCKET_IFNAME="${nic_name}"
+    export TP_SOCKET_IFNAME="${nic_name}"
+    export HCCL_SOCKET_IFNAME="${nic_name}"
     export MMC_LOCAL_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-local.conf"
     export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
     export OMP_NUM_THREADS=1
