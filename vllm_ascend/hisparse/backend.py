@@ -16,10 +16,31 @@ from vllm.v1.hisparse.backend import HiSparseBackend
 from vllm_ascend.utils import vllm_version_is
 
 if TYPE_CHECKING:
+    from vllm.config import VllmConfig
     from vllm.v1.hisparse.runtime import HiSparseRuntime
     from vllm.v1.kv_cache_interface import KVCacheConfig
 
     from vllm_ascend.hisparse.host_pool import MappedHostTensor
+
+
+def synchronize_hisparse_initialization(vllm_config: VllmConfig) -> None:
+    """Keep slow Host allocation out of another replica's device warmup.
+
+    Each executor joins its local TP/PP cache initialization before calling
+    warmup. Joining the EP peers here therefore covers their complete local
+    caches too, including pipeline stages without a HiSparse attention layer.
+    Use the CPU group: a device collective would itself wait on an NPU while
+    another replica is still allocating its Host pool.
+    """
+    if vllm_config.attention_config.hisparse_config is None or not vllm_config.parallel_config.enable_expert_parallel:
+        return
+    from vllm.distributed import get_ep_group
+
+    group = get_ep_group()
+    if group.world_size > 1:
+        logger.info("Waiting for HiSparse Host pools before warmup: group=%s", group.unique_name)
+        torch.distributed.barrier(group=group.cpu_group)
+        logger.info("HiSparse Host pools ready for warmup: group=%s", group.unique_name)
 
 
 def initialize_worker_dma(worker) -> None:
