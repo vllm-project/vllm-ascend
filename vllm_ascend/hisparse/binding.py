@@ -40,10 +40,9 @@ def _align_c8_sparse_mla_spec(spec: MLAAttentionSpec, packed_row_bytes: int) -> 
 
     existing = spec.block_stride_alignment
     if fused_ops_enabled():
-        # The fused LIM/Copy-SFA kernels address the hot slab through the dense
-        # whole-page alias Core derives from this source spec (see
-        # PagedCacheView.bind). A 16-row sub-page stride (35x16 rows observed)
-        # leaves no such alias, so the fused plan bails on every forward.
+        # Prefer a dense whole-page alias when Core can choose the geometry.
+        # An explicitly padded layer view can also be consumed by Copy-SFA
+        # via its physical pitch (AscendHiSparseFusedOps._page_stride).
         # MultipleOf cannot express this: base >= block_size degenerates to no
         # constraint. Declare whole LIM pages in absolute bytes, as
         # _prepare_c8_sources does for the hybrid layout; whole pages still

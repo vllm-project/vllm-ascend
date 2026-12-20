@@ -321,6 +321,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
         # to cache_ops.fused while binding the KV caches; it is resolved lazily on
         # the first forward. The resolved state and ``_fused_plan`` live for one
         # layer forward only.
+        self._mtp_last_token_indices: torch.Tensor | None = None
         self._fused_checked = False
         self._fused_enabled = False
         self._fused_plan: Any | None = None
@@ -330,6 +331,13 @@ class AscendHiSparseImpl(AscendSFAImpl):
             self.vllm_config.compilation_config.max_cudagraph_capture_size or 0,
         )
         self._kv_staging_capacity = (max_rows + 127) // 128 * 128
+
+    def bind_mtp_topk(self, last_token_indices: torch.Tensor) -> None:
+        """Use Core's draft TopK compaction rows across KV rebinds and graph replay."""
+        if not self.has_indexer or self.topk_indices_buffer is None:
+            raise RuntimeError("HiSparse MTP requires a draft indexer and a shared TopK buffer")
+        self.use_index_cache = True
+        self._mtp_last_token_indices = last_token_indices
 
     def _fused_ops(self):
         """This index group's Ascend fused-op state, or ``None`` when disabled."""
@@ -356,19 +364,18 @@ class AscendHiSparseImpl(AscendSFAImpl):
         # Resolve per call: a KV-cache rebind creates fresh cache_ops; the
         # configured payload geometry is identical, so re-configuring is a no-op.
         if self.hisparse_cache.runtime.cache_ops is None:
-            # The KV caches are not bound yet (the memory-profiling dummy run
-            # forwards before bind_host_cache). Take the swap_in path, which
-            # the profile workspace hook pre-allocates, until the first real
-            # binding attaches the fused ops.
+            # Memory profiling may run before the KV caches are bound.
             return None
         ops = getattr(self.hisparse_cache.runtime.cache_ops, "fused", None)
         if ops is None:
             raise RuntimeError("Ascend HiSparse fused ops are missing from the bound cache operations")
+        if self._mtp_last_token_indices is not None and ops.mtp is None:
+            ops.bind_mtp(self._mtp_last_token_indices)
         ops.configure_payload(
             num_heads=self.num_heads,
             kv_lora_rank=self.kv_lora_rank,
             qk_rope_head_dim=self.qk_rope_head_dim,
-            dtype=self.hisparse_cache.runtime.kv_dtype,
+            dtype=self.vllm_config.model_config.dtype,
         )
         cache = self.hisparse_cache
         host_table = host_block_table(cache)
@@ -390,7 +397,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
 
     def _prepare_indexer_metadata(self, indexer_metadata, attn_metadata) -> None:
         # LIM runs inside the indexer in place of the ordinary TopK. The plan was
-        # built for this layer forward in forward(); None means the swap_in path.
+        # built in forward() for layers with a decode prefix.
         # Only the group leader may select: the fused LIM advances group-shared
         # state, so a second non-skip follower would consume it twice.
         #
@@ -612,7 +619,13 @@ class AscendHiSparseImpl(AscendSFAImpl):
         fused = self._fused_ops()
         self._fused_ops_current = fused
         self._fused_plan = (
-            fused.plan_for_forward(self.hisparse_cache, self._fused_leader(), attn_metadata)
+            fused.plan_for_forward(
+                self.hisparse_cache,
+                self._fused_leader(),
+                attn_metadata,
+                layer_name=layer_name,
+                reuse_topk=self.hisparse_cache.draft_layer and self.skip_topk,
+            )
             if fused is not None
             else None
         )
@@ -950,6 +963,13 @@ class AscendHiSparseImpl(AscendSFAImpl):
         # scalar. Keep that validation at the producer of physical indices.
         num_decode = metadata.num_decode_tokens
         fused_plan = self._fused_plan
+        if self._fused_enabled and self.hisparse_cache.draft_layer and not self.skip_topk:
+            # Step 0 can be all prefill. Save before Core compacts logical
+            # sources. Cold copies use only the suffix outside LIM's requests.
+            fused = self._fused_ops_current
+            if fused is None:
+                raise RuntimeError("HiSparse MTP requires bound fused cache operations")
+            fused.prepare_mtp_reuse(self.hisparse_cache, metadata, logical, fused_plan)
         cache = self.hisparse_cache
         overlap = self.ascend_hisparse_cache_handle
         if overlap is not None and not overlap.is_active:
@@ -961,20 +981,10 @@ class AscendHiSparseImpl(AscendSFAImpl):
             if fused_plan is not None:
                 # LIM already replaced the decode rows' TopK in _lim_select;
                 # Copy-SFA only computes these rows of the fused forward.
-                outputs.append(self._execute_fused(fused_plan, ql_nope, q_pe))
+                outputs.append(self._execute_fused(fused_plan, ql_nope, q_pe, logical))
             else:
-                # A draft layer keeps the swap_in path every step and owns hot
-                # rows that only the resolver writes; any other layer reaching
-                # this branch fell back, and the two hot bookkeepings part here.
-                # Warmup/capture forwards run this resolver on dummy rows, so
-                # the hook drops no history and skips the cross-stream reset
-                # that graph capture rejects (EE1016).
-                fused = getattr(cache.runtime.cache_ops, "fused", None)
-                if fused is not None and not cache.draft_layer:
-                    fused.on_native_decode(
-                        cache.runtime,
-                        capture=metadata.hisparse_for_capture or torch.npu.is_current_stream_capturing(),
-                    )
+                if self._fused_enabled:
+                    raise RuntimeError("HiSparse fused decode requires a bound LIM plan")
                 request_ids = metadata.req_id_per_token[:num_decode]
                 valid_rows = metadata.query_start_loc[-1:]
                 decode_query = ql_nope[:num_decode]
@@ -1035,7 +1045,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
             result = torch.cat((result, torch.zeros_like(ql_nope[result.shape[0] :])), dim=0)
         return result
 
-    def _execute_fused(self, fused_plan, ql_nope, q_pe):
+    def _execute_fused(self, fused_plan, ql_nope, q_pe, logical):
         """Copy-SFA on the decode rows of a fused forward; ``[T,N,512]``."""
         fused = self._fused_ops_current
         assert fused is not None
@@ -1046,6 +1056,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
             ql_nope[:num_decode],
             q_pe[:num_decode] if q_pe is not None else None,
             self.scale,
+            logical_topk=logical if fused_plan.reuse_topk else None,
         )
 
     def _execute_prefill(

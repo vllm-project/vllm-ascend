@@ -338,55 +338,8 @@ def test_plan_is_built_once_per_forward_and_shared_by_followers(monkeypatch):
     assert ops.plan_for_forward(cache, leader, _make_metadata([1], [257])).is_first_fill.tolist() == [0]
     # A forward whose leader did not run must not reuse the previous plan.
     context = object()
-    assert ops.plan_for_forward(follower, leader, _make_metadata([1], [258])) is None
-
-
-def test_native_decode_drops_both_hot_bookkeepings(monkeypatch):
-    ops = _make_ops()
-    cache, leader = _make_handles()
-    cache.runtime.request_state_indices[0] = 0
-    resets: list[None] = []
-    cache.runtime.reset_hot_state = lambda: resets.append(None)
-    context = object()
-    monkeypatch.setattr(fused_ops, "get_forward_context", lambda: context)
-    ops.plan_for_forward(cache, leader, _make_metadata([1], [256]))
-    assert ops.plan_for_forward(cache, leader, _make_metadata([1], [257])).is_first_fill.tolist() == [0]
-    # Two layers of the forward fall back to swap_in: Core's resolver rewrote
-    # their hot rows, so LIM's history is dropped and the next plan refills
-    # from scratch although the region and the sequence did not change. Core's
-    # own bookkeeping is dropped once per forward.
-    ops.on_native_decode(cache.runtime)
-    ops.on_native_decode(cache.runtime)
-    assert resets == [None]
-    assert ops.plan_for_forward(cache, leader, _make_metadata([1], [258])).is_first_fill.tolist() == [1]
-    # The next forward starts from plan_for_forward again, as every layer's
-    # forward does, and drops Core's bookkeeping anew when a layer falls back.
-    context = object()
-    ops.plan_for_forward(cache, leader, _make_metadata([1], [259]))
-    ops.on_native_decode(cache.runtime)
-    assert resets == [None, None]
-
-
-def test_native_decode_skips_warmup_and_capture_forwards(monkeypatch):
-    ops = _make_ops()
-    cache, leader = _make_handles()
-    cache.runtime.request_state_indices[0] = 0
-    resets: list[None] = []
-    cache.runtime.reset_hot_state = lambda: resets.append(None)
-    context = object()
-    monkeypatch.setattr(fused_ops, "get_forward_context", lambda: context)
-    ops.plan_for_forward(cache, leader, _make_metadata([1], [256]))
-    ops.plan_for_forward(cache, leader, _make_metadata([1], [257]))
-    # The warmup/capture forward's resolver runs on dummy rows: no history is
-    # dropped (the next plan stays incremental) and reset_hot_state never
-    # runs, so its cross-stream waits cannot break graph capture (EE1016).
-    ops.on_native_decode(cache.runtime, capture=True)
-    assert resets == []
-    assert ops.plan_for_forward(cache, leader, _make_metadata([1], [258])).is_first_fill.tolist() == [0]
-    # A real fallback in the same forward still drops both bookkeepings.
-    ops.on_native_decode(cache.runtime)
-    assert resets == [None]
-    assert ops.plan_for_forward(cache, leader, _make_metadata([1], [259])).is_first_fill.tolist() == [1]
+    with pytest.raises(RuntimeError, match="leader plan"):
+        ops.plan_for_forward(follower, leader, _make_metadata([1], [258]))
 
 
 def test_rebind_restarts_the_history_with_identical_page_ids():
@@ -448,6 +401,27 @@ def test_hma_page_stride_scales_device_tables():
     assert int(plan.hot_table[0, 0]) == (100 + 0) * 2
 
 
+@pytest.mark.parametrize("stride_rows", [544, 576])
+def test_copy_sfa_uses_physical_layer_stride_once(stride_rows):
+    ops = _make_ops()
+    cache, leader = _make_handles()
+    _use_c8_caches(cache)
+    ops.configure_payload(num_heads=8, kv_lora_rank=512, qk_rope_head_dim=64, dtype=torch.bfloat16)
+    ops._native = _KernelStub()
+    cache.runtime.request_state_indices[0] = 0
+    cache.runtime.hot_block_table[0, 0] = 1
+    cache.block_table[0, :2] = torch.tensor([0, 2])
+    slab = torch.zeros(4, stride_rows, 656, dtype=torch.int8)
+    cache.runtime.hot.attention_block_stride = stride_rows
+    cache.runtime.hot.attention_cache = slab[:, BLOCK : 2 * BLOCK].view(torch.float8_e4m3fn)
+    plan = ops.plan_for_batch(cache, leader, _make_metadata([4], [256]))
+    ops.copy_sfa(plan, cache, torch.zeros(4, 8, 512, dtype=torch.bfloat16), torch.zeros(4, 8, 64), 0.125)
+    call = ops._native.copy_sfa
+    view = call["hbm_kv_bytes"]
+    assert view[call["hot_block_table"][0, 0], 0].data_ptr() == slab[1, BLOCK].data_ptr()
+    assert view[call["resident_block_table"][0, 1], -1].data_ptr() == slab[2, 2 * BLOCK - 1].data_ptr()
+
+
 class _KernelStub:
     """Stands in for ``torch.ops._C_ascend`` and records what the glue passes."""
 
@@ -467,6 +441,7 @@ class _KernelStub:
 
     def hisparse_fused_scatter_copy_quant_sparse_flash_attention(self, **kwargs):
         self.copy_sfa = kwargs
+        self.consumed_counts = kwargs["copy_counts"].clone()
 
 
 def _make_c8_indexer(heads=32, key_dtype=torch.int8, scale_dtype=None, scale_page_padding=0, scale_pages=None):
@@ -527,34 +502,19 @@ def _use_c8_caches(cache):
     cache.runtime.cache_ops = SimpleNamespace(host_mapping=_HashableNamespace(address_of=lambda view: view.data_ptr()))
 
 
-def test_long_decode_request_falls_back():
+def test_long_decode_request_is_rejected():
     ops = _make_ops()
     cache, leader = _make_handles()
     cache.runtime.request_state_indices[:2] = torch.tensor([0, 1], dtype=torch.int32)
     # [15, 1] passes an average-length check, but the first request exceeds
-    # LIM's 14 query rows; the plan then falls back to swap_in.
+    # LIM's 14 query rows; the plan must be rejected.
     metadata = _make_metadata([15, 1], [256, 256])
     metadata.max_decode_query_len = 15
-    assert ops.plan_for_batch(cache, leader, metadata) is None
+    with pytest.raises(RuntimeError, match="longest=15"):
+        ops.plan_for_batch(cache, leader, metadata)
     metadata = _make_metadata([14, 1], [256, 256])
     metadata.max_decode_query_len = 14
     assert ops.plan_for_batch(cache, leader, metadata) is not None
-
-
-def test_capture_fallback_reports_the_gate_that_fired(caplog):
-    ops = _make_ops()
-    cache, leader = _make_handles()
-    cache.runtime.request_state_indices[:2] = torch.tensor([0, 1], dtype=torch.int32)
-    # [15, 1] trips the LIM query-row gate during a capture forward. The skip
-    # must name the gate and its values: a capture fallback bakes the resolver
-    # into the replayed graph, so the fused kernels would never run.
-    metadata = _make_metadata([15, 1], [256, 256])
-    metadata.max_decode_query_len = 15
-    metadata.hisparse_for_capture = True
-    with caplog.at_level("WARNING", logger="vllm_ascend.hisparse.fused_ops"):
-        assert ops.plan_for_batch(cache, leader, metadata) is None
-    assert "batch gates" in caplog.text
-    assert "num_decode=16" in caplog.text
 
 
 def test_payload_is_allocated_once_and_keeps_the_activation_dtype():
@@ -823,15 +783,114 @@ def test_block_table_width_is_fixed_after_binding():
         ops.plan_for_batch(cache, leader, _make_metadata([1], [256]))
 
 
-def test_draft_forward_falls_back_to_swap_in():
+@pytest.mark.parametrize(("flag", "reason"), [("draft_layer", "TopK binding"), ("dummy_batch", "dummy cache")])
+def test_decode_never_uses_resolver_as_fallback(flag, reason):
     ops = _make_ops()
     cache, leader = _make_handles()
+    setattr(cache, flag, True)
+    with pytest.raises(RuntimeError, match=reason):
+        ops.plan_for_batch(cache, leader, _make_metadata([1], [256]))
+
+
+def _draft_ops(last_rows):
+    ops = _make_ops()
+    cache, _ = _make_handles(hot_width=16)
+    cache.index_group_caches = [cache]
     cache.draft_layer = True
-    assert ops.plan_for_batch(cache, leader, _make_metadata([1], [256])) is None
+    cache.runtime.request_state_indices[:2] = torch.tensor([3, 1])
+    _use_c8_caches(cache)
+    ops.configure_payload(num_heads=8, kv_lora_rank=512, qk_rope_head_dim=64, dtype=torch.bfloat16)
+    ops._native = _KernelStub()
+    ops.bind_mtp(last_rows)
+    return ops, cache
 
 
-def test_dummy_batch_falls_back():
-    ops = _make_ops()
-    cache, leader = _make_handles()
-    cache.dummy_batch = True
-    assert ops.plan_for_batch(cache, leader, _make_metadata([1], [256])) is None
+def _draft_copy(ops, cache, metadata, compact):
+    plan = ops.plan_for_batch(cache, cache, metadata, reuse_topk=True)
+    assert plan.reuse_topk
+    ops.copy_sfa(
+        plan,
+        cache,
+        torch.zeros(2, 8, 512, dtype=torch.bfloat16),
+        torch.zeros(2, 8, 64),
+        0.125,
+        logical_topk=compact,
+    )
+    return ops._native.copy_sfa
+
+
+def test_mtp3_reuses_accepted_rows_without_advancing_lim_history():
+    last_rows = torch.tensor([1, 6], dtype=torch.int32)
+    ops, cache = _draft_ops(last_rows)
+    cache.block_table[[3, 1], 0] = RESIDENT_NULL_BLOCK
+    meta = _make_metadata([4, 4], [256, 512])
+    for accepted in ([1, 6], [3, 4]):
+        # The same captured tensor addresses see different rejection counts.
+        last_rows.copy_(torch.tensor(accepted))
+        plan = ops.plan_for_batch(cache, cache, meta)
+        assert not plan.reuse_topk
+        ops.topk_src[:8, 0, 0] = torch.arange(8)
+        ops.topk_dst[:8, 0, 0] = torch.arange(8) + 20
+        ops.topk_miss_counts[:8].fill_(1)
+        ops.miss_counts[:2].fill_(1)
+        ops.prepare_mtp_reuse(cache, meta, ops.topk_src[:8, 0], plan)
+        compact = ops.topk_src[last_rows.long(), 0]
+        history = ops._last_seq.clone()
+        for step in (1, 2):
+            copy_args = _draft_copy(ops, cache, _make_metadata([1, 1], [256 + step, 512 + step]), compact)
+            assert copy_args["topk_src_ids"][:, 0, 0].tolist() == accepted
+            assert copy_args["topk_dst_slots"][:, 0, 0].tolist() == [i + 20 for i in accepted]
+            assert ops._native.consumed_counts.tolist() == [0, 0]
+            assert copy_args["topk_miss_counts"].tolist() == [0, 0]
+            assert torch.equal(ops._last_seq, history)
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_mtp3_prefill_copies_only_cold_topk_once(mixed):
+    last_rows = torch.tensor([1, 7])
+    ops, cache = _draft_ops(last_rows)
+    cache.block_table[1, 1] = RESIDENT_NULL_BLOCK
+    cache.source_block_table[1, 1] = 17
+    cache.runtime.hot.attention_block_stride = BLOCK * 2
+    meta = _make_metadata([3, 5], [256, 384])
+    meta.num_decodes = int(mixed)
+    meta.num_decode_tokens = 3 if mixed else 0
+    meta.num_prefills = 2 - meta.num_decodes
+    logical = torch.full_like(ops.topk_src[:8, 0], -1)
+    logical[1, 0] = 4
+    logical[7, :4] = torch.tensor([5, 130, 266, 180])
+    ops.topk_dst[1, 0, 0] = 42
+    ops.miss_src[0, 0, 0] = 123
+    ops._seen_state.fill_(99)
+    plan = ops.plan_for_batch(cache, cache, meta)
+    ops.prepare_mtp_reuse(cache, meta, logical, plan)
+    if mixed:
+        assert ops.miss_src[0, 0, 0] == 123  # Step 0's LIM copy list is still live.
+    for step in (1, 2):
+        args = _draft_copy(ops, cache, _make_metadata([1, 1], [256 + step, 384 + step]), logical[last_rows])
+        assert args["topk_dst_slots"][0, 0, 0] == (42 if mixed else -1)
+        assert args["topk_dst_slots"][1, 0, :5].tolist() == [-1, 0, -1, 1, -1]
+        assert args["source_block_table"][1, 1] == 17
+        assert args["resident_block_table"][1, :2].tolist() == [18, 0]
+        assert args["hot_block_table"][1, 0] == 232
+        assert args["copy_src_ids"][1, 0, :2].tolist() == [130, 180]
+        assert args["copy_dst_slots"][1, 0, :2].tolist() == [0, 1]
+        assert ops._native.consumed_counts.tolist() == [0, 2 if step == 1 else 0]
+        assert args["is_first_fill"][1] == 1
+    assert ops._seen_state[1] == -1
+
+
+def test_mtp3_reuse_masks_stale_rows_when_draft_bucket_is_larger():
+    # A smaller step-0 batch must not expose the previous request's slots
+    # when a different graph bucket pads the subsequent draft steps.
+    ops, cache = _draft_ops(torch.tensor([0, 1]))
+    compact = torch.full_like(ops.topk_src[:2, 0], -1)
+    compact[:, 0] = torch.tensor([9, 19])
+    for count in (2, 1):
+        meta = _make_metadata([1] * count, [256] * count)
+        plan = ops.plan_for_batch(cache, cache, meta)
+        ops.prepare_mtp_reuse(cache, meta, compact[:count], plan)
+        padded = _make_metadata([1, 1], [257, 257])
+        args = _draft_copy(ops, cache, padded, compact)
+        assert args["topk_src_ids"][:, 0, 0].tolist() == [9, 19 if count == 2 else -1]
+        assert compact[1, 0] == 19

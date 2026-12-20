@@ -1102,6 +1102,7 @@ def test_prefill_mask_is_reused_without_mutating_layer_topk(
     impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
     impl.ascend_hisparse_cache_handle = None
     impl._fused_plan = None
+    impl._fused_enabled = False
     impl.index_group_index = 0
     impl.index_group = NS(set_logical_topk_ready=lambda index: None, physical_kv_cache=lambda index: None)
     impl.enable_sparse_sfa_c8 = False

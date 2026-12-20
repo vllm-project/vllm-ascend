@@ -35,6 +35,8 @@ def _stub_impl():
         host_block_table=_table(4, 64),
     )
     return types.SimpleNamespace(
+        _mtp_last_token_indices=None,
+        vllm_config=types.SimpleNamespace(model_config=types.SimpleNamespace(dtype=mock.sentinel.dtype)),
         _fused_checked=False,
         _fused_enabled=False,
         enable_sparse_sfa_c8=True,

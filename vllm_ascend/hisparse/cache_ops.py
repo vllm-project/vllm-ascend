@@ -180,6 +180,8 @@ class HiSparseNPUOps:
         evicting LRU slots. Update residency and output plans in place using the
         persistent workspace; host KV payloads are copied by the gather stage.
         """
+        if getattr(self, "fused", None) is not None:
+            raise RuntimeError("HiSparse fused decode cannot call HisparseResolveResidency")
         workspace = self.workspace
         if workspace is None:
             raise RuntimeError("HiSparse resolver workspace must be prepared before forward")

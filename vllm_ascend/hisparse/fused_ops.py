@@ -67,7 +67,7 @@ from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 from vllm_ascend.utils import bootstrap_custom_op_env, vllm_version_is
 
 if TYPE_CHECKING:
-    from vllm.v1.hisparse.runtime import HiSparseCacheHandle, HiSparseRuntime
+    from vllm.v1.hisparse.runtime import HiSparseCacheHandle
 
     from vllm_ascend.attention.sfa_v1 import AscendSFAMetadata
 
@@ -136,11 +136,6 @@ def _stream_capturing() -> bool:
     return torch.npu.is_current_stream_capturing()
 
 
-def _capture_forward(attn_metadata: Any) -> bool:
-    """Whether this forward records a decode graph (HiSparse capture batches)."""
-    return getattr(attn_metadata, "hisparse_for_capture", False)
-
-
 def _native_namespace() -> Any:
     """The kernels' torch namespace, importing their package once to register it."""
     namespace = getattr(torch.ops, _NATIVE_NAMESPACE)
@@ -180,6 +175,26 @@ class FusedPlan:
     resident_table: torch.Tensor
     hot_table: torch.Tensor
     copy_is_first_fill: torch.Tensor | None = None
+    reuse_topk: bool = False
+
+
+class _MTPReuse:
+    """One draft layer's companion to Core's compacted logical TopK buffer.
+
+    Core compacts sources after draft step 0. Select the same rows from LIM's
+    destination slots before the next forward, using the device indices that
+    account for rejected tokens. Keep all buffers stable across graph replays.
+    """
+
+    def __init__(self, last_token_indices: torch.Tensor, max_reqs: int):
+        self.last_token_indices = last_token_indices
+        device = last_token_indices.device
+        self.slots = torch.full((max_reqs, 1, LIM_TOPK), -1, device=device, dtype=torch.int32)
+        self.inactive = torch.ones(max_reqs, device=device, dtype=torch.bool)
+        self.pending = torch.zeros(max_reqs, device=device, dtype=torch.int32)
+        self.no_misses = torch.zeros_like(self.pending)
+        self.bulk = torch.ones_like(self.pending)
+        self.columns = torch.arange(LIM_TOPK, device=device, dtype=torch.int32)
 
 
 class AscendHiSparseFusedOps:
@@ -262,9 +277,7 @@ class AscendHiSparseFusedOps:
         # reused by its followers (see plan_for_forward).
         self._plan_context: Any = None
         self._group_plan: FusedPlan | None = None
-        # Whether a non-draft layer of this group already dropped Core's hot
-        # bookkeeping in the forward in progress (see on_native_decode).
-        self._native_decode_seen = False
+        self.mtp: _MTPReuse | None = None
 
     # --------------------------------------------------------------- tables
     def configure_payload(
@@ -277,7 +290,7 @@ class AscendHiSparseFusedOps:
     ) -> None:
         """Bind the model's payload geometry once, from the attention implementation.
 
-        ``dtype`` (the bound KV dtype) allocates the payload buffer on the first
+        ``dtype`` (the activation dtype) allocates the payload buffer on the first
         call, before profiling and graph capture, instead of on the first
         Copy-SFA call. It is never re-typified here: this runs on every layer's
         lookup, and a model whose activations differ re-typifies the buffer
@@ -386,28 +399,149 @@ class AscendHiSparseFusedOps:
         return self._block_tables
 
     # ------------------------------------------------------------------ plan
+    def bind_mtp(self, last_token_indices: torch.Tensor) -> None:
+        """Bind the speculator's stable row mapping for a single shared MTP layer."""
+        if last_token_indices.ndim != 1 or last_token_indices.device != self.topk_src.device:
+            raise ValueError("HiSparse MTP requires a device vector of last-token indices")
+        self.mtp = _MTPReuse(last_token_indices, self.max_num_reqs)
+
+    def invalidate_request_rows(self, rows: torch.Tensor) -> None:
+        """Fence recycled pool rows before the first forward of a new admission."""
+        self._seen_state.index_fill_(0, rows, -1)
+
+    @staticmethod
+    def _page_stride(cache: HiSparseCacheHandle, layer_name: str) -> int:
+        hot_view = cache.runtime.hot
+        view = hot_view.attention_cache
+        block_stride = hot_view.attention_block_stride * view.stride(1)
+        view_stride = view.stride(0)
+        page_stride, remainder = divmod(block_stride, view_stride) if view_stride > 0 else (0, 0)
+        if hot_view.block_size != LIM_CACHE_BLOCK_SIZE or page_stride < 1 or remainder:
+            raise RuntimeError(
+                f"Incompatible HiSparse fused KV layout for layer={layer_name}: block_size={hot_view.block_size}, "
+                f"physical_stride_rows={hot_view.attention_block_stride}, view_stride={view.stride()}"
+            )
+        return page_stride
+
+    def _stage_tables(
+        self,
+        cache: HiSparseCacheHandle,
+        leader: HiSparseCacheHandle,
+        requests: slice,
+        state_rows: torch.Tensor,
+        layer_name: str,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Gather one request range into the persistent Copy-SFA tables."""
+        runtime = leader.runtime
+        host_table = host_block_table(cache)
+        assert cache.block_table is not None and host_table is not None
+        assert runtime.hot_block_table is not None
+        # Core exposes either a dense alias spanning padding or the original
+        # strided pages. Copy-SFA already uses the view's stride(0) in bytes.
+        # Convert block IDs to view pages exactly once. For a 576-row physical
+        # stride and a 128-row strided view the IDs stay unchanged.
+        page_stride = self._page_stride(cache, layer_name)
+        tables = self._block_table_buffer(
+            cache.block_table.shape[1], host_table.shape[1], runtime.hot_block_table.shape[1]
+        )
+        source = tables[_SOURCE_TABLE, requests]
+        resident = tables[_RESIDENT_TABLE, requests]
+        hot = tables[_HOT_TABLE, requests]
+        # Each Core table keeps its own width: copy it into the leading columns
+        # and leave the padding null. The hot table uses the same null marker as
+        # the resident table.
+        source.fill_(self.resident_null_block)
+        resident.fill_(self.resident_null_block)
+        hot.fill_(self.resident_null_block)
+        source_pages = host_table.shape[1]
+        resident_pages = cache.block_table.shape[1]
+        hot_pages = runtime.hot_block_table.shape[1]
+        source[:, :source_pages].copy_(host_table[requests])
+        resident[:, :resident_pages].copy_(cache.block_table.index_select(0, state_rows))
+        hot[:, :hot_pages].copy_(runtime.hot_block_table[requests])
+        if page_stride > 1:
+            # Only the dense alias needs scaled IDs. The null marker (0) stays zero.
+            resident[:, :resident_pages].mul_(page_stride)
+            hot[:, :hot_pages].mul_(page_stride)
+        return source, resident, hot
+
+    def prepare_mtp_reuse(
+        self,
+        cache: HiSparseCacheHandle,
+        metadata: AscendSFAMetadata,
+        logical: torch.Tensor,
+        plan: FusedPlan | None,
+    ) -> None:
+        """Save step-0 slots and prepare a one-shot refill for prefill rows.
+
+        The decode prefix has already run LIM. The prefill suffix ran ordinary
+        TopK, so its selected host-only rows have no slot yet. Assign them
+        consecutive temporary slots. Step 0 invalidates LIM history for every
+        prefill request, so its next selection will rebuild the hot region.
+        """
+        mtp = self.mtp
+        if mtp is None:
+            raise RuntimeError("HiSparse MTP draft step 0 requires shared TopK indices")
+        count, decodes = metadata.num_reqs, metadata.num_decodes
+        if count > self.max_num_reqs or count > mtp.last_token_indices.numel():
+            raise RuntimeError(f"HiSparse MTP batch exceeds the draft row capacity ({count=})")
+        runtime = cache.runtime
+        if runtime.request_state_indices is None or metadata.query_start_loc is None:
+            raise RuntimeError("HiSparse MTP requires request state indices and query boundaries")
+        # Draft capture buckets can have different padding from step 0.
+        mtp.inactive.fill_(True)
+        padding = metadata.query_start_loc[:count] >= metadata.query_start_loc[-1:]
+        mtp.inactive[:count].copy_((runtime.request_state_indices[:count] < 0) | padding)
+        mtp.pending.zero_()
+        if decodes:
+            if plan is None or plan.reuse_topk:
+                raise RuntimeError("HiSparse MTP step 0 has no LIM selection for the decode prefix")
+            # Padding may point beyond the selected prefix. Its rows are never
+            # consumed, but the gather also has to be safe during capture.
+            rows = mtp.last_token_indices[:decodes].clamp(0, plan.num_decode_tokens - 1).long()
+            mtp.slots[:decodes].copy_(self.topk_dst[plan.shared_rows].index_select(0, rows))
+        if not metadata.num_prefills:
+            return
+
+        if cache.block_table is None or host_block_table(cache) is None or runtime.hot_block_table is None:
+            raise RuntimeError("HiSparse MTP prefill requires bound residency and hot tables")
+        if metadata.block_size != LIM_CACHE_BLOCK_SIZE:
+            raise RuntimeError(f"HiSparse MTP requires block_size={LIM_CACHE_BLOCK_SIZE}")
+        if runtime.hot_block_table.shape[1] * metadata.block_size < LIM_TOPK:
+            raise RuntimeError("HiSparse MTP prefill requires a hot region large enough for one TopK")
+        prefill = slice(decodes, count)
+        rows = mtp.last_token_indices[prefill].clamp(0, logical.shape[0] - 1).long()
+        src = logical.index_select(0, rows).to(torch.int32)
+        states = runtime.request_state_indices[prefill].clamp_min(0)
+        source, resident, hot = self._stage_tables(cache, cache, prefill, states, "MTP prefill")
+        inactive = mtp.inactive[prefill, None]
+        source.masked_fill_(inactive, self.resident_null_block)
+        resident.masked_fill_(inactive, self.resident_null_block)
+        pages = (src.clamp_min(0) // metadata.block_size).long()
+        valid = ~inactive & (src >= 0) & (src < metadata.seq_lens[prefill, None])
+        missing = valid & (resident.gather(1, pages.clamp_max(resident.shape[1] - 1)) == self.resident_null_block)
+        hot.masked_fill_(~missing.any(dim=1, keepdim=True), self.resident_null_block)
+        ranks = missing.cumsum(dim=1, dtype=torch.int32) - 1
+        mtp.slots[prefill, 0].copy_(ranks.masked_fill(~missing, -1))
+        mtp.pending[prefill].copy_(ranks[:, -1] + 1)
+        # Keep the copy list dense without a variable-length nonzero or a
+        # device-to-host sync. Non-misses write distinct unused suffix slots.
+        indices = torch.where(missing, ranks, LIM_TOPK + mtp.columns)
+        self.miss_src[prefill, 0].scatter_(1, indices.long(), src)
+        self.miss_dst[prefill, 0, :LIM_TOPK].copy_(mtp.columns)
+
     def plan_for_batch(
         self,
         cache: HiSparseCacheHandle,
         leader: HiSparseCacheHandle,
         attn_metadata: AscendSFAMetadata | None,
+        *,
+        layer_name: str = "<unknown>",
+        reuse_topk: bool = False,
     ) -> FusedPlan | None:
-        """Return this forward's plan, or ``None`` to fall back to ``swap_in``.
-
-        Handles decode-only and mixed decode/prefill batches. LIM/Copy-SFA run
-        on the decode prefix; prefill rows keep the ordinary TopK and the
-        existing prefill attention path (design doc §4.5). One plan is built
-        per forward (see plan_for_forward): the leader layer runs LIM, the
-        skip-topk followers consume its outputs from the same rows.
-        """
+        """Plan the decode prefix or fail before mixing two incompatible hot caches."""
         runtime = leader.runtime
-        if attn_metadata is None or cache.dummy_batch:
-            return None
-        if cache.draft_layer or leader.draft_layer:
-            # MTP draft steps reuse the target's TopK and must not advance LIM
-            # history. The v2 interface dropped the old "no bookkeeping" mode
-            # (request_state=-3), so draft forwards keep the swap_in path until
-            # the draft contract is settled.
+        if attn_metadata is None:
             return None
         host_table = host_block_table(cache)
         tokens = int(attn_metadata.num_actual_tokens)
@@ -416,11 +550,31 @@ class AscendHiSparseFusedOps:
         num_reqs = attn_metadata.num_reqs
         num_decodes = attn_metadata.num_decodes
         num_prefills = attn_metadata.num_prefills
+        if reuse_topk and (
+            not cache.draft_layer or self.mtp is None or num_prefills or num_prefill or num_decode > num_decodes
+        ):
+            raise RuntimeError(
+                f"HiSparse MTP TopK reuse requires a bound single-query draft decode (layer={layer_name})"
+            )
+        if num_decode == 0:
+            if cache.runtime.is_group_leader:
+                # A prefill-only step can recycle a row without a decode plan.
+                self._seen_state.fill_(-1)
+            return None
+        if cache.dummy_batch:
+            raise RuntimeError(f"HiSparse fused decode received a dummy cache for layer={layer_name}")
+        if (cache.draft_layer or leader.draft_layer) and self.mtp is None:
+            raise RuntimeError(
+                f"HiSparse MTP draft layer has no shared TopK binding (layer={layer_name}). "
+                "Resolver fallback is disabled."
+            )
         # Query rows of the longest decode request. The metadata carries it from
         # the scheduler's CPU boundaries; without it the average bounds it.
         longest = getattr(attn_metadata, "max_decode_query_len", 0) or -(-num_decode // max(num_decodes, 1))
         if (
-            num_decode <= 0
+            num_decode < 0
+            or num_decodes <= 0
+            or num_decodes > self.max_num_reqs
             or num_prefill < 0
             or num_decode > self.max_rows
             or longest > LIM_MAX_QUERY_ROWS
@@ -437,29 +591,10 @@ class AscendHiSparseFusedOps:
             or getattr(attn_metadata, "uses_pcp_sharded_layout", False)
             or getattr(attn_metadata, "pcp_has_global_prefill", False)
         ):
-            if _capture_forward(attn_metadata):
-                # A capture fallback bakes the resolver into the replayed graph,
-                # so the fused kernels never run: name the gate that fired.
-                logger.warning_once(
-                    "[hisparse] fused decode fell back during graph capture (batch gates): "
-                    "num_decode=%d num_prefill=%d num_reqs=%s num_decodes=%s num_prefills=%s "
-                    "longest=%s max_rows=%d block=%s tables_none=%s",
-                    num_decode,
-                    num_prefill,
-                    num_reqs,
-                    num_decodes,
-                    num_prefills,
-                    longest,
-                    self.max_rows,
-                    attn_metadata.block_size,
-                    (
-                        cache.block_table is None,
-                        host_table is None,
-                        runtime.hot_block_table is None,
-                        runtime.request_state_indices is None,
-                    ),
-                )
-            return None
+            raise RuntimeError(
+                f"Unsupported HiSparse fused decode for {layer_name}: {num_decode=}, {num_decodes=}, "
+                f"{longest=}, block_size={attn_metadata.block_size}. Check bound tables and PCP layout."
+            )
         # Every layer of the group shares one LIM result, so all of them must
         # land on the same rows: read this layer's runtime swap step without
         # consuming it (the resolver consumes it in swap_in), and the followers
@@ -468,33 +603,30 @@ class AscendHiSparseFusedOps:
         step = layer_runtime._swap_step
         shared_rows = slice(step * num_decode, (step + 1) * num_decode)
         if shared_rows.stop > layer_runtime.max_swap_rows:
-            if _capture_forward(attn_metadata):
-                logger.warning_once(
-                    "[hisparse] fused decode fell back during graph capture (swap rows): "
-                    "step=%d num_decode=%d stop=%d max_swap_rows=%d",
-                    step,
-                    num_decode,
-                    shared_rows.stop,
-                    layer_runtime.max_swap_rows,
-                )
-            return None
-        # Resident and hot pages live in one slab. Its dense alias carries the
-        # HMA padding pages between blocks, so both device tables are scaled by
-        # the page stride below, as the resident prefill path does.
-        hot_view = layer_runtime.hot
-        page_stride, remainder = divmod(hot_view.attention_block_stride, hot_view.block_size)
-        if remainder or not hot_view.attention_cache.is_contiguous():
-            # The kernels address the dense alias by page: no alias without whole pages.
-            if _capture_forward(attn_metadata):
-                logger.warning_once(
-                    "[hisparse] fused decode fell back during graph capture (hot view): "
-                    "stride=%d block=%d remainder=%d contiguous=%s",
-                    hot_view.attention_block_stride,
-                    hot_view.block_size,
-                    remainder,
-                    hot_view.attention_cache.is_contiguous(),
-                )
-            return None
+            raise RuntimeError(f"HiSparse fused decode exceeds swap rows for {layer_name}: {shared_rows=}")
+        # No request is scheduled or moved between draft iterations. The
+        # step-0 graph already staged all three tables, including prefill.
+        if reuse_topk:
+            tables = self._block_tables
+            if tables is None or self.mtp is None:
+                raise RuntimeError(f"HiSparse MTP requires step-0 tables and slots (layer={layer_name})")
+            return FusedPlan(
+                num_decode_tokens=num_decode,
+                num_prefill_tokens=0,
+                num_decodes=num_decodes,
+                block_size=attn_metadata.block_size,
+                shared_rows=shared_rows,
+                num_valid_rows=self.num_valid_rows,
+                pool_entries=self.pool_entries[:num_decodes],
+                is_first_fill=self.mtp.no_misses[:num_decodes],
+                copy_is_first_fill=self.mtp.bulk[:num_decodes],
+                query_ends=attn_metadata.query_start_loc[1 : num_decodes + 1].to(torch.int32),
+                seq_lens=attn_metadata.seq_lens[:num_decodes].to(torch.int32),
+                source_table=tables[_SOURCE_TABLE, :num_decodes],
+                resident_table=tables[_RESIDENT_TABLE, :num_decodes],
+                hot_table=tables[_HOT_TABLE, :num_decodes],
+                reuse_topk=True,
+            )
         block = attn_metadata.block_size
         request_state_indices = runtime.request_state_indices
         # LIM/Copy-SFA take per-decode-request rows; decode requests are the
@@ -528,31 +660,9 @@ class AscendHiSparseFusedOps:
         active_valid = raw_state_rows >= 0
         state_rows = raw_state_rows.clamp_min(0)
         state_rows_i64 = state_rows.to(torch.long)
-        tables = self._block_table_buffer(
-            cache.block_table.shape[1],
-            host_table.shape[1],
-            runtime.hot_block_table.shape[1],
-        )
-        source = tables[_SOURCE_TABLE, :num_decodes]
-        resident = tables[_RESIDENT_TABLE, :num_decodes]
-        hot = tables[_HOT_TABLE, :num_decodes]
-        # Each Core table keeps its own width: copy it into the leading columns
-        # and leave the padding null. The hot table uses the same null marker as
-        # the resident table.
-        source.fill_(self.resident_null_block)
-        resident.fill_(self.resident_null_block)
-        hot.fill_(self.resident_null_block)
-        source_pages = host_table.shape[1]
+        source, resident, hot = self._stage_tables(cache, leader, slice(0, num_decodes), state_rows, layer_name)
         resident_pages = cache.block_table.shape[1]
         hot_pages = runtime.hot_block_table.shape[1]
-        source[:, :source_pages].copy_(host_table[:num_decodes])
-        resident[:, :resident_pages].copy_(cache.block_table.index_select(0, state_rows))
-        hot[:, :hot_pages].copy_(runtime.hot_block_table[:num_decodes])
-        if page_stride > 1:
-            # Scale the device tables by the HMA page stride; the null marker
-            # (0) survives a multiply.
-            resident[:, :resident_pages].mul_(page_stride)
-            hot[:, :hot_pages].mul_(page_stride)
         seq_lens = attn_metadata.seq_lens[:num_decodes].to(torch.int32)
         # Core unpins a page only once the request holds a hot region
         # (HiSparseCoordinator._unpin_page), so an offloaded page within the
@@ -639,70 +749,24 @@ class AscendHiSparseFusedOps:
         cache: HiSparseCacheHandle,
         leader: HiSparseCacheHandle,
         attn_metadata: AscendSFAMetadata | None,
+        *,
+        layer_name: str = "<unknown>",
+        reuse_topk: bool = False,
     ) -> FusedPlan | None:
-        """The index group's plan for this forward, or ``None`` for the swap_in path.
-
-        The leader layer builds it once per forward and the followers reuse it:
-        every layer of a group shares the tables, the first-fill flags and the
-        swap rows. Built per layer, the plan published the kernel history in
-        the first layer, so each follower saw ``is_first_fill=0`` for requests
-        the leader had just filled from scratch, and repeated the table copies
-        and reductions for every layer. The forward context identifies the
-        run: layers of one forward share it and each run gets a new one. A
-        forward without its leader therefore finds no plan and falls back
-        instead of reusing the previous forward's.
-
-        Warmup and draft forwards fall back; capture forwards do not. The
-        whole plan chain is device ops over persistent buffers that read the
-        runner-owned live inputs (request ids, query boundaries, block
-        tables), so a captured graph replays it against each step's real
-        inputs: only buffer bindings freeze, never plan contents. The two
-        addresses that do freeze are made safe up front -- every buffer is
-        bound before capture (bind_block_tables / prepare_host_view), and
-        plan_for_batch masks a capture batch to the unbound path so the
-        recorded kernels do no work and no history state moves.
-        """
-        if attn_metadata is None or cache.dummy_batch or cache.draft_layer or leader.draft_layer:
-            if attn_metadata is not None and _capture_forward(attn_metadata):
-                logger.warning_once(
-                    "[hisparse] fused decode fell back during graph capture (forward gate): "
-                    "dummy_batch=%s draft_layer=%s/%s",
-                    cache.dummy_batch,
-                    cache.draft_layer,
-                    leader.draft_layer,
-                )
-            # Warmup runs before the tables are bound; draft layers must not
-            # advance LIM history (see plan_for_batch).
+        """Share the leader's plan only within the current forward context."""
+        if attn_metadata is None:
             return None
         context = get_forward_context()
         if context is not self._plan_context:
             self._plan_context = context
             self._group_plan = None
-            self._native_decode_seen = False
         if cache.runtime.is_group_leader:
-            self._group_plan = self.plan_for_batch(cache, leader, attn_metadata)
+            self._group_plan = self.plan_for_batch(
+                cache, leader, attn_metadata, layer_name=layer_name, reuse_topk=reuse_topk
+            )
+        if attn_metadata.num_decode_tokens and self._group_plan is None:
+            raise RuntimeError(f"HiSparse fused decode is missing its leader plan for {layer_name}")
         return self._group_plan
-
-    def on_native_decode(self, runtime: HiSparseRuntime, capture: bool = False) -> None:
-        """A layer of this group resolved its decode rows through Core's swap_in.
-
-        The resolver rewrote that layer's hot rows by its own bookkeeping,
-        which the fused layers never update: LIM's mappings are stale for
-        these rows afterwards, and Core's state is stale for the rows LIM
-        manages. Drop LIM's history, so the next fused plan fills from
-        scratch, and Core's hot bookkeeping, once per forward.
-
-        Warmup and graph-capture forwards pass ``capture=True``: their
-        resolver runs on dummy rows, so there is no history to drop, and the
-        cross-stream waits in ``reset_hot_state`` are rejected while a graph
-        is being captured (EE1016).
-        """
-        if capture:
-            return
-        self._seen_state.fill_(-1)
-        if not self._native_decode_seen:
-            self._native_decode_seen = True
-            runtime.reset_hot_state()
 
     def on_rebind(self) -> None:
         """Start the kernel history over for a new binding of the leader's cache.
@@ -945,6 +1009,8 @@ class AscendHiSparseFusedOps:
         query: torch.Tensor,
         query_rope: torch.Tensor | None,
         scale: float,
+        *,
+        logical_topk: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Run Copy-SFA for this layer's decode rows; ``[T,N,512]``.
 
@@ -954,6 +1020,22 @@ class AscendHiSparseFusedOps:
         payload = self._ensure_payload(query.dtype)
         native = self._load_native()
         tokens, rows = plan.num_decode_tokens, plan.shared_rows
+        requests = slice(None, plan.num_decodes)
+        mtp = self.mtp if plan.reuse_topk else None
+        if plan.reuse_topk:
+            if mtp is None or logical_topk is None:
+                raise RuntimeError("HiSparse MTP reuse requires compacted TopK sources and slots")
+            # Core already compacted the logical sources using last_token_indices.
+            # Step-0 decode misses are now hits. Only cold prefill rows can
+            # require a bulk refill, once on the first subsequent iteration.
+            src = logical_topk[:tokens].masked_fill(mtp.inactive[:tokens, None], -1).unsqueeze(1)
+            dst = mtp.slots[:tokens]
+            query_misses = mtp.no_misses[:tokens]
+            copies = mtp.pending[requests]
+        else:
+            src, dst = self.topk_src[rows], self.topk_dst[rows]
+            query_misses = self.topk_miss_counts[rows]
+            copies = self.miss_counts[requests]
         if query_rope is None:
             raise ValueError("Ascend HiSparse Copy-SFA requires the RoPE part of the query")
         hot = cache.runtime.hot
@@ -981,12 +1063,12 @@ class AscendHiSparseFusedOps:
             actual_seq_lengths_query=plan.query_ends,
             actual_seq_lengths_key=plan.seq_lens,
             is_first_fill=plan.copy_is_first_fill if plan.copy_is_first_fill is not None else plan.is_first_fill,
-            topk_src_ids=self.topk_src[rows],
-            topk_dst_slots=self.topk_dst[rows],
-            topk_miss_counts=self.topk_miss_counts[rows],
+            topk_src_ids=src,
+            topk_dst_slots=dst,
+            topk_miss_counts=query_misses,
             copy_src_ids=self.miss_src[: plan.num_decodes],
             copy_dst_slots=self.miss_dst[: plan.num_decodes],
-            copy_counts=self.miss_counts[: plan.num_decodes],
+            copy_counts=copies,
             scale_value=float(scale),
             attention_out=out,
             # The same Resident null marker as the LIM call; the source table
@@ -996,6 +1078,8 @@ class AscendHiSparseFusedOps:
         # The compiled Copy-SFA is the rewritten upstream operator; the glue
         # passes the same keyword contract the delivered v1 call used.
         native.hisparse_fused_scatter_copy_quant_sparse_flash_attention(**copy_sfa_args)
+        if mtp is not None:
+            copies.zero_()
         return out
 
     # -------------------------------------------------------------- kernels
@@ -1029,8 +1113,7 @@ def create_fused_ops(
         return fused
     # The hot tables and request state bind after the source cache during core
     # init (bind_source_cache is the only create_cache_ops site). plan_for_batch
-    # re-checks them per forward and falls back to swap_in until they are bound,
-    # so the fused state is constructed without them.
+    # validates the binding on the first decode forward.
     fused = AscendHiSparseFusedOps(
         device=runtime.device,
         max_num_reqs=runtime.max_num_reqs,
