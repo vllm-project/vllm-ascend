@@ -338,8 +338,6 @@ install_aisbench() {
         -r requirements/api.txt \
         -r requirements/extra.txt
 
-    python3 -m pip cache purge || echo "WARNING: pip cache purge failed, but proceeding..."
-
 }
 
 show_triton_ascend_info() {
@@ -730,6 +728,14 @@ main() {
     show_vllm_info
     show_triton_ascend_info
     cd "$WORKSPACE/vllm-ascend"
+    if [[ "${CONFIG_BASE_PATH:-}" == "${LOG_PREFIX}/recipe" ]]; then
+        # Use the same Recipe launcher revision in both Pods, including reused images.
+        echo "Multi-node launch path: Recipe (hardware=$BISECT_SOC, node=${LWS_WORKER_INDEX:-?}, config=${CONFIG_YAML_PATH:-})"
+        cp "$CONFIG_BASE_PATH"/external_dp/{external_dp_config,runtime}.py \
+            tests/e2e/common/multi_node/external_dp/
+    else
+        echo "Multi-node launch path: SIT (hardware=$BISECT_SOC, node=${LWS_WORKER_INDEX:-?}, config=${CONFIG_YAML_PATH:-})"
+    fi
     run_tests_with_log
 }
 

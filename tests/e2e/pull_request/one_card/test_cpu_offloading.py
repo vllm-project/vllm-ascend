@@ -5,11 +5,64 @@ from typing import Any
 
 import msgspec
 import msgspec.msgpack
+import numpy as np
 import pytest
+import torch
 import zmq
 from vllm import LLM, SamplingParams, TokensPrompt
 from vllm.config import KVEventsConfig, KVTransferConfig
 from vllm.distributed.kv_events import BlockStored, KVEventBatch
+from vllm.v1.kv_offload.base import CanonicalKVCacheRef, DevicePointers, TransferResult
+from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
+
+from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.cpu_npu import SingleDirectionNPUOffloadingHandler
+from vllm_ascend.utils import enable_custom_op
+
+
+@pytest.mark.parametrize("store", [True, False], ids=["npu_to_cpu", "cpu_to_npu"])
+def test_partial_cpu_offload_copy(monkeypatch, store):
+    assert enable_custom_op()
+    page_bytes = 4096
+    host = torch.empty((2, page_bytes), dtype=torch.int8, pin_memory=True)
+    device = torch.empty_like(host, device="npu")
+    source, destination = (device, host) if store else (host, device)
+    source.fill_(1)
+    destination.zero_()
+    torch.npu.synchronize()
+    handler = SingleDirectionNPUOffloadingHandler(
+        [device], [host], 1, [[CanonicalKVCacheRef(tensor_idx=0, page_size_bytes=page_bytes)]], npu_to_cpu=store
+    )
+    pointers = DevicePointers(
+        ptrs=np.array([row.data_ptr() for row in device], dtype=np.uint64),
+        sizes=np.full(2, page_bytes, dtype=np.uint64),
+        group_block_counts=(2,),
+        group_data_ref_counts=(1,),
+        block_indices=(0,),
+    )
+    blocks = CPULoadStoreSpec([0, 1])
+    src, dst = (pointers, blocks) if store else (blocks, pointers)
+    swap = torch.ops._C_ascend.swap_blocks_batch
+
+    def partial_copy(src_ptrs, dst_ptrs, sizes, direction):
+        swap(src_ptrs[:1], dst_ptrs[:1], sizes[:1], direction)
+        raise RuntimeError("injected failure after first copy")
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(torch.ops._C_ascend, "swap_blocks_batch", partial_copy)
+            assert handler.transfer_async(1, src, dst)
+        torch.npu.synchronize()
+        assert handler.get_finished() == [TransferResult(job_id=1, success=False)]
+        assert destination[0].cpu().eq(1).all()
+        assert destination[1].cpu().eq(0).all()
+
+        assert handler.transfer_async(2, src, dst)
+        handler.wait({2})
+        (result,) = handler.get_finished()
+        assert result.job_id == 2 and result.success
+        assert torch.equal(host, device.cpu())
+    finally:
+        handler.shutdown()
 
 
 class MockSubscriber:

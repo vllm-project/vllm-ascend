@@ -985,6 +985,22 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
                 req_meta = builder.build_addrs(shared, task.layer_idx_in_group)
                 if not isinstance(req_meta, LayerRangeReqMeta):
                     raise TypeError(f"Expected layerwise range metadata, got {type(req_meta).__name__}")
+                if data.merged_layer_tasks:
+                    # The shared metadata fixes the key order. Extend each
+                    # key's destination ranges with the following layers.
+                    sizes = req_meta.all_sizes[0].copy()
+                    offsets = req_meta.all_offsets[0].copy()
+                    for next_task in data.merged_layer_tasks:
+                        assert next_task.shared_block_data is shared
+                        next_meta = builder.build_addrs(shared, next_task.layer_idx_in_group)
+                        if not isinstance(next_meta, LayerRangeReqMeta):
+                            raise TypeError(f"Expected layerwise range metadata, got {type(next_meta).__name__}")
+                        for buffers, next_buffers in zip(req_meta.all_buffers, next_meta.all_buffers, strict=True):
+                            buffers.extend(next_buffers)
+                        sizes.extend(next_meta.all_sizes[0])
+                        offsets.extend(next_meta.all_offsets[0])
+                    req_meta.all_sizes = [sizes] * len(req_meta.keys)
+                    req_meta.all_offsets = [offsets] * len(req_meta.keys)
                 req_meta.layer_id = layer_id
                 # Resident and shared layers can select different requests within one group.
                 previous = self._group_load_indices.get(task.group_id)
@@ -1002,6 +1018,8 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
             self._load_abort_event.set()
             raise
         finally:
+            for task in data.merged_layer_tasks:
+                self.layer_load_finished_events[task.layer_id].set()
             if not self.layer_load_finished_events[layer_id].is_set():
                 self.layer_load_finished_events[layer_id].set()
             self.request_queue.task_done()
@@ -1106,7 +1124,7 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
         size_array = np.concatenate(all_sizes) if len(all_sizes) > 1 else all_sizes[0]
         if self.external_slot_release_waiter is not None:
             self.external_slot_release_waiter(layer_id)
-        res = self._batch_copy(gvas_array, addr_array, size_array, 1)
+        res = self._batch_copy(gvas_array, addr_array, size_array, 1, uses_scheduler_lease=data.uses_scheduler_lease)
         if layer_id <= 2 or res != 0:
             logger.debug(
                 "load_thread: layer=%d groups=%d blocks=%d res=%d",

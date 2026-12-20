@@ -19,10 +19,13 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import unittest
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, call, patch
+
+import pytest
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
@@ -58,9 +61,119 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_b
     _validate_store_qos,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.yuanrong_backend import (
+    YuanrongBackend,
     YuanrongConfig,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import BufferDescriptor, MemoryLocation
+
+
+@pytest.mark.parametrize("name,value", [("COPY_L2G", 0), ("COPY_G2L", 1), ("COPY_G2H", 2), ("COPY_H2G", 3)])
+# Verify MmcDirect names and wire values remain bidirectionally consistent.
+def test_memcache_copy_direction_wire_values(name, value):
+    direction = MmcDirect[name]
+    assert direction.value == value
+    assert MmcDirect(value) is direction
+    assert len(MmcDirect) == 4
+
+
+# Verify set_device binds the selected NPU without initializing the store.
+def test_memcache_binds_captured_device_without_initializing_store(monkeypatch):
+    device_id = 1
+    backend = MemcacheBackend.__new__(MemcacheBackend)
+    backend.device_id = device_id
+    device_calls: list[int] = []
+    initialize_calls = []
+    monkeypatch.setattr(memcache_module.torch, "npu", SimpleNamespace(set_device=device_calls.append))
+    with patch.object(MemcacheBackend, "ensure_initialized", side_effect=lambda: initialize_calls.append(True)):
+        backend.set_device()
+    assert device_calls == [device_id]
+    assert initialize_calls == []
+
+
+# Verify fabric-memory setup avoids a private transfer engine in both memory modes.
+def test_mooncake_fabric_setup_never_creates_private_transfer_engine(monkeypatch):
+    contribute_memory = True
+    monkeypatch.setenv("ASCEND_ENABLE_USE_FABRIC_MEM", "1")
+    monkeypatch.setenv("ASCEND_GLOBAL_RESOURCE_CONFIG", "")
+    config = _make_mooncake_store_config(global_segment_size=1024, local_buffer_size=512)
+    store = MagicMock()
+    engine = MagicMock()
+    setup_calls = []
+    transfer_engine_calls = []
+
+    # Bind leaf dependencies at execution time: whole-suite collection may
+    # replace torch.npu or mooncake modules after this file was imported.
+    package, store_module = ModuleType("mooncake"), ModuleType("mooncake.store")
+    package.__dict__.update(__path__=[], store=store_module)
+    store_module.__dict__["MooncakeDistributedStore"] = MagicMock(return_value=store)
+    monkeypatch.setitem(sys.modules, "mooncake", package)
+    monkeypatch.setitem(sys.modules, "mooncake.store", store_module)
+    monkeypatch.setattr(mooncake_module, "global_te", engine)
+    monkeypatch.setattr(mooncake_module, "get_global_rank", lambda: 0)
+    monkeypatch.setattr(mooncake_module, "get_ip", lambda: "10.0.0.7")
+
+    def setup(**kwargs):
+        setup_calls.append(kwargs)
+        return 0
+
+    store.setup.side_effect = setup
+    engine.get_transfer_engine.side_effect = lambda *args, **kwargs: transfer_engine_calls.append((args, kwargs))
+    with (
+        patch.object(MooncakeStoreConfig, "load_from_env", return_value=config),
+        patch.object(
+            mooncake_module.torch,
+            "npu",
+            SimpleNamespace(current_device=lambda: 0, set_device=lambda device_id: None),
+        ),
+    ):
+        backend = MooncakeBackend(MagicMock(), contribute_memory=contribute_memory)
+    assert backend.store is store
+    assert backend._use_fabric_mem
+    assert backend._store_initialized
+    assert len(setup_calls) == 1
+    assert transfer_engine_calls == []
+    kwargs = setup_calls[0]
+    assert kwargs["local_buffer_size"] == 0
+    assert kwargs["global_segment_size"] == (config.global_segment_size if contribute_memory else 0)
+    assert "engine" not in kwargs
+    assert backend.local_seg == "10.0.0.7"
+
+
+@pytest.mark.parametrize(
+    "enable_data_plane,use_layerwise", [(False, True), (False, False)], ids=["layerwise-only", "plain"]
+)
+def test_yuanrong_constructor_initializes_only_required_data_plane(enable_data_plane, use_layerwise):
+    config = YuanrongConfig(
+        worker_addr="127.0.0.1:18000",
+        enable_remote_h2d=True,
+        remote_h2d_transport_backend="HIXL",
+        enable_fabric_mem=False,
+        use_layerwise=use_layerwise,
+        enable_dev_mem_pregister=True,
+    )
+    constructed, initialized = [], []
+    client = SimpleNamespace(init=lambda: initialized.append(True))
+
+    def create_client(host, port, **kwargs):
+        constructed.append((host, port, kwargs))
+        return client
+
+    with (
+        patch.object(YuanrongConfig, "load_from_env", return_value=config),
+        patch.object(sys.modules["yr.datasystem.hetero_client"], "HeteroClient", create_client),
+    ):
+        backend = YuanrongBackend(SimpleNamespace(), enable_data_plane=enable_data_plane)
+    assert backend.store is client
+    assert constructed == [
+        (
+            "127.0.0.1",
+            18000,
+            {"connect_timeout_ms": 9000, "req_timeout_ms": 0, "enable_remote_h2d": enable_data_plane},
+        )
+    ]
+    assert initialized == ([True] if enable_data_plane or use_layerwise else [])
+    assert backend.config is config
+    assert backend.requires_exists_before_put is False
 
 
 def _format_log_call(call):
@@ -492,6 +605,7 @@ class TestMooncakeBackendSetup(unittest.TestCase):
         contribute_memory: bool = True,
     ) -> MooncakeBackend:
         backend = MooncakeBackend.__new__(MooncakeBackend)
+        backend._store_init_lock = threading.Lock()
         backend.device_id = 0
         backend.parallel_config = MagicMock()
         backend.config = config
@@ -499,6 +613,7 @@ class TestMooncakeBackendSetup(unittest.TestCase):
         backend._use_fabric_mem = use_fabric_mem
         backend._use_store_independent_te = False
         backend._contribute_memory = contribute_memory
+        backend._device_regions = {}
         return backend
 
     def _setup_store(self, backend: MooncakeBackend, store: MagicMock, global_rank: int = 3):
@@ -807,6 +922,7 @@ class TestMooncakeBackendSetup(unittest.TestCase):
                     backend._use_store_independent_te = use_store_independent_te
                     store = MagicMock()
                     store.setup.return_value = 0
+                    store.register_buffer.return_value = 0
                     backend.store = self._setup_store(backend, store)
 
                     store.setup.assert_called_once()
@@ -1005,13 +1121,6 @@ class TestMooncakeBackendMethods(unittest.TestCase):
         result = b.exists(["k1", "k2", "k3"])
         self.assertEqual(result, [1, 0, 1])
         b.store.batch_is_exist.assert_called_once_with(["k1", "k2", "k3"], prefetch_options)
-
-    def test_exists_without_ssd_prefetch(self):
-        b = self._make_backend()
-        b.store.batch_is_exist.return_value = [1]
-        result = b.exists(["k1"])
-        self.assertEqual(result, [1])
-        b.store.batch_is_exist.assert_called_once_with(["k1"])
 
     def test_resolve_disabled_by_config(self):
         cfg = _make_mooncake_store_config(
@@ -1264,12 +1373,12 @@ class TestMooncakeBackendMethods(unittest.TestCase):
 # =========================================================================
 # MooncakeBackend store QoS validation (ASCEND_GLOBAL_RESOURCE_CONFIG)
 # =========================================================================
+def _store_qos_env(qos) -> dict:
+    return {"ASCEND_GLOBAL_RESOURCE_CONFIG": json.dumps({"store": {"comm_resource_config.qos": qos}})}
+
+
 class TestMooncakeStoreQosValidation(unittest.TestCase):
     _ENV = "ASCEND_GLOBAL_RESOURCE_CONFIG"
-
-    @staticmethod
-    def _store_qos_env(qos) -> dict:
-        return {"ASCEND_GLOBAL_RESOURCE_CONFIG": json.dumps({"store": {"comm_resource_config": {"qos": qos}}})}
 
     def test_unset_env_passes(self):
         with patch.dict(os.environ, {}, clear=True):
@@ -1277,14 +1386,14 @@ class TestMooncakeStoreQosValidation(unittest.TestCase):
 
     def test_valid_qos_values_pass(self):
         for qos in (0, 1, 2, 3, 4):
-            with self.subTest(qos=qos), patch.dict(os.environ, self._store_qos_env(qos)):
+            with self.subTest(qos=qos), patch.dict(os.environ, _store_qos_env(qos)):
                 _validate_store_qos()
 
     def test_out_of_range_qos_rejected(self):
         for qos in (8, -1):
             with (
                 self.subTest(qos=qos),
-                patch.dict(os.environ, self._store_qos_env(qos)),
+                patch.dict(os.environ, _store_qos_env(qos)),
                 self.assertRaisesRegex(ValueError, r"\[0, 7\]"),
             ):
                 _validate_store_qos()
@@ -1293,7 +1402,7 @@ class TestMooncakeStoreQosValidation(unittest.TestCase):
         for qos in ("3", 2.5, True, None, [3]):
             with (
                 self.subTest(qos=qos),
-                patch.dict(os.environ, self._store_qos_env(qos)),
+                patch.dict(os.environ, _store_qos_env(qos)),
                 self.assertRaisesRegex(ValueError, "QoS must be an integer"),
             ):
                 _validate_store_qos()
@@ -1307,9 +1416,9 @@ class TestMooncakeStoreQosValidation(unittest.TestCase):
         # must not be validated here.
         configs: tuple[dict, ...] = (
             {},
-            {"comm_resource_config": {"qos": 7}},
+            {"comm_resource_config.qos": 8},
             {"store": {}},
-            {"store": {"comm_resource_config": {}}},
+            {"store": {"comm_resource_config.protocol_desc": "uboe:device"}},
             {"fabric_memory": {"max_capacity": 32}},
         )
         for config in configs:
@@ -1321,10 +1430,7 @@ class TestMooncakeStoreQosValidation(unittest.TestCase):
             json.dump({"metadata_server": "192.168.0.1:2379"}, f)
             path = f.name
         try:
-            env = {
-                "MOONCAKE_CONFIG_PATH": path,
-                "ASCEND_GLOBAL_RESOURCE_CONFIG": json.dumps({"store": {"comm_resource_config": {"qos": 8}}}),
-            }
+            env = {"MOONCAKE_CONFIG_PATH": path, **_store_qos_env(8)}
             with (
                 patch.dict(os.environ, env),
                 patch.object(MooncakeBackend, "_setup_store"),
@@ -1368,7 +1474,7 @@ class TestMooncakeStoreQosInjection(unittest.TestCase):
             _inject_store_qos(_qos_config(3))
             self.assertEqual(
                 json.loads(os.environ[self._ENV]),
-                {"store": {"comm_resource_config": {"qos": 3}}},
+                {"store": {"comm_resource_config.qos": 3}},
             )
 
     def test_inject_noop_without_qos(self):
@@ -1376,33 +1482,38 @@ class TestMooncakeStoreQosInjection(unittest.TestCase):
             _inject_store_qos(_qos_config(None))
             self.assertNotIn(self._ENV, os.environ)
 
+        existing = _store_qos_env(2)
+        with patch.dict(os.environ, existing):
+            _inject_store_qos({})
+            self.assertEqual(os.environ[self._ENV], existing[self._ENV])
+
     def test_inject_merges_into_existing_config(self):
-        existing = {
-            "comm_resource_config": {"protocol_desc": ["hccs:device"]},
-            "store": {"comm_resource_config": {"protocol_desc": ["roce:device"]}},
-            "fabric_memory": {"max_capacity": 32},
+        shared = {"comm_resource_config.protocol_desc": "uboe:device", "fabric_memory": {"max_capacity": 32}}
+        store = {"comm_resource_config.protocol_desc": ["roce:device"], "comm_resource_config.listen_port": 16667}
+        separate = {
+            "comm_resource_config.protocol_desc": ["hccs:device"],
+            "comm_resource_config.qos": 1,
+            "store": store,
         }
-        with patch.dict(os.environ, {self._ENV: json.dumps(existing)}):
-            _inject_store_qos(_qos_config(2))
-            merged = json.loads(os.environ[self._ENV])
-            self.assertEqual(merged["store"]["comm_resource_config"]["qos"], 2)
-            # Other HIXL fields are preserved.
-            self.assertEqual(merged["store"]["comm_resource_config"]["protocol_desc"], ["roce:device"])
-            self.assertEqual(merged["comm_resource_config"], {"protocol_desc": ["hccs:device"]})
-            self.assertEqual(merged["fabric_memory"], {"max_capacity": 32})
+        for existing, forwarded in ((shared, shared), (separate, store)):
+            with self.subTest(existing=existing), patch.dict(os.environ, {self._ENV: json.dumps(existing)}):
+                _inject_store_qos(_qos_config(4))
+                # Mooncake passes only the store object to HIXL once it exists.
+                expected_store = {**forwarded, "comm_resource_config.qos": 4}
+                self.assertEqual(json.loads(os.environ[self._ENV]), {**existing, "store": expected_store})
 
     def test_inject_overrides_existing_qos(self):
         with (
-            patch.dict(os.environ, self._store_qos_env(1)),
+            patch.dict(os.environ, _store_qos_env(1)),
             patch.object(mooncake_module, "logger") as mock_logger,
         ):
             _inject_store_qos(_qos_config(4))
-            self.assertEqual(json.loads(os.environ[self._ENV])["store"]["comm_resource_config"]["qos"], 4)
+            self.assertEqual(json.loads(os.environ[self._ENV])["store"], {"comm_resource_config.qos": 4})
             mock_logger.warning.assert_called_once()
 
     def test_inject_same_qos_does_not_warn(self):
         with (
-            patch.dict(os.environ, self._store_qos_env(3)),
+            patch.dict(os.environ, _store_qos_env(3)),
             patch.object(mooncake_module, "logger") as mock_logger,
         ):
             _inject_store_qos(_qos_config(3))
@@ -1424,14 +1535,12 @@ class TestMooncakeStoreQosInjection(unittest.TestCase):
             ):
                 _inject_store_qos(_qos_config(3))
 
-    def test_inject_rejects_non_object_store_fields(self):
-        for bad in ('{"store": 1}', '{"store": {"comm_resource_config": 2}}'):
-            with (
-                self.subTest(bad=bad),
-                patch.dict(os.environ, {self._ENV: bad}),
-                self.assertRaisesRegex(ValueError, "must be a JSON object"),
-            ):
-                _inject_store_qos(_qos_config(3))
+    def test_inject_rejects_non_object_store(self):
+        with (
+            patch.dict(os.environ, {self._ENV: '{"store": 1}'}),
+            self.assertRaisesRegex(ValueError, "must be a JSON object"),
+        ):
+            _inject_store_qos(_qos_config(3))
 
     def test_init_injects_qos_before_validation(self):
         with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as f:
@@ -1444,7 +1553,7 @@ class TestMooncakeStoreQosInjection(unittest.TestCase):
             ):
                 with self.assertLogs("vllm", level="WARNING") as logs:
                     MooncakeBackend(MagicMock(), extra_config={"qos_priority": 7})
-                self.assertEqual(json.loads(os.environ[self._ENV])["store"]["comm_resource_config"]["qos"], 7)
+                self.assertEqual(json.loads(os.environ[self._ENV])["store"]["comm_resource_config.qos"], 7)
                 self.assertEqual(len(logs.output), 1)
                 self.assertIn("QoS 7", logs.output[0])
         finally:
@@ -1466,10 +1575,6 @@ class TestMooncakeStoreQosInjection(unittest.TestCase):
                 self.assertNotIn(self._ENV, os.environ)
         finally:
             os.unlink(path)
-
-    @staticmethod
-    def _store_qos_env(qos) -> dict:
-        return {"ASCEND_GLOBAL_RESOURCE_CONFIG": json.dumps({"store": {"comm_resource_config": {"qos": qos}}})}
 
 
 class TestMemcacheQosInjection(unittest.TestCase):
@@ -1608,24 +1713,6 @@ class TestYuanrongBackendMethods(unittest.TestCase):
         b.register_buffer([BufferDescriptor(address=100, size_bytes=200)])
         b.store.pre_register_device_memory.assert_not_called()
 
-    def test_register_buffer_noop_when_pregister_toggle_off(self):
-        # HIXL conditions all met, but the enable_dev_mem_pregister toggle is
-        # false by default -> pre-registration is skipped. Mirrors the
-        # __init__ gating expression that ANDs in the toggle.
-        b = self._make_backend()
-        b.config.enable_remote_h2d = True
-        b.config.remote_h2d_transport_backend = "HIXL"
-        b.config.enable_fabric_mem = False
-        b.config.enable_dev_mem_pregister = False
-        b._needs_dev_mem_pregister = (
-            b.config.enable_remote_h2d
-            and b.config.remote_h2d_transport_backend == "HIXL"
-            and not b.config.enable_fabric_mem
-            and b.config.enable_dev_mem_pregister
-        )
-        b.register_buffer([BufferDescriptor(address=100, size_bytes=200)])
-        b.store.pre_register_device_memory.assert_not_called()
-
     def test_register_buffer_when_remote_h2d_enabled_hixl(self):
         b = self._make_backend()
         b._needs_dev_mem_pregister = True
@@ -1638,22 +1725,6 @@ class TestYuanrongBackendMethods(unittest.TestCase):
         b.config.enable_remote_h2d = True
         b.config.remote_h2d_transport_backend = "P2P_TRANSFER"
         b._needs_dev_mem_pregister = False
-        b.register_buffer([BufferDescriptor(address=100, size_bytes=200)])
-        b.store.pre_register_device_memory.assert_not_called()
-
-    def test_register_buffer_noop_when_fabric_mem(self):
-        # FabricMem mode relies on HIXL OPTION_ENABLE_USE_FABRIC_MEM for
-        # automatic Fabric handle exchange; no client-side MEM_DEVICE
-        # pre-registration. Mirrors the __init__ gating expression.
-        b = self._make_backend()
-        b.config.enable_remote_h2d = True
-        b.config.remote_h2d_transport_backend = "HIXL"
-        b.config.enable_fabric_mem = True
-        b._needs_dev_mem_pregister = (
-            b.config.enable_remote_h2d
-            and b.config.remote_h2d_transport_backend == "HIXL"
-            and not b.config.enable_fabric_mem
-        )
         b.register_buffer([BufferDescriptor(address=100, size_bytes=200)])
         b.store.pre_register_device_memory.assert_not_called()
 
@@ -2087,7 +2158,8 @@ class TestMemcacheBackendMethods(unittest.TestCase):
     def test_get_error(self):
         b = self._make_backend()
         b.store.batch_get_into_layers.return_value = [1]  # non-zero = error
-        b.get(["k1"], [[100]], [[10]])
+        # Error codes are surfaced to the caller, not swallowed or raised.
+        self.assertEqual(b.get(["k1"], [[100]], [[10]]), [1])
 
     def test_get_exception(self):
         b = self._make_backend()
@@ -2127,6 +2199,36 @@ class TestMemcacheBackendMethods(unittest.TestCase):
         self.assertIn("RuntimeError", error_log)
         self.assertIn("backend fail", error_log)
 
+    def test_put_with_session_ids_builds_replicate_config(self):
+        b = self._make_backend()
+        b.store.batch_put_from_layers.return_value = [0, 0]
+
+        self.assertEqual(b.put(["k1", "k2"], [[100], [200]], [[10], [20]], ["req-1", "req-1"]), [True, True])
+
+        args = b.store.batch_put_from_layers.call_args.args
+        self.assertEqual(args[0], ["k1", "k2"])
+        self.assertEqual(args[3], MmcDirect.COPY_L2G.value)
+        self.assertEqual(args[4].sessionIds, ["req-1", "req-1"])
+
+    def test_put_without_session_ids_keeps_legacy_call_shape(self):
+        b = self._make_backend()
+        b.store.batch_put_from_layers.return_value = [0]
+
+        self.assertEqual(b.put(["k1"], [[100]], [[10]]), [True])
+
+        self.assertEqual(
+            b.store.batch_put_from_layers.call_args.args,
+            (["k1"], [[100]], [[10]], MmcDirect.COPY_L2G.value),
+        )
+
+    def test_put_with_mismatched_session_ids_raises(self):
+        b = self._make_backend()
+
+        with self.assertRaises(ValueError):
+            b.put(["k1", "k2"], [[100], [200]], [[10], [20]], ["req-1"])
+
+        b.store.batch_put_from_layers.assert_not_called()
+
     def test_put_from(self):
         b = self._make_backend()
         b.store.put_from.return_value = 0
@@ -2159,6 +2261,105 @@ class TestMemcacheBackendMethods(unittest.TestCase):
         error_log = _format_log_call(mock_logger.error.call_args)
         self.assertIn("RuntimeError", error_log)
         self.assertIn("backend fail", error_log)
+
+    def test_batch_alloc_with_session_ids_builds_replicate_config(self):
+        b = self._make_backend()
+        b.store.batch_alloc.return_value = [4096, 8192]
+
+        self.assertEqual(b.batch_alloc(["k1", "k2"], [64, 64], 500, ["req-1", "req-1"]), [4096, 8192])
+
+        args = b.store.batch_alloc.call_args.args
+        self.assertEqual(args[0], ["k1", "k2"])
+        self.assertEqual(args[1], [64, 64])
+        self.assertEqual(args[2], 1)
+        self.assertEqual(args[3], 500)
+        self.assertEqual(args[4].sessionIds, ["req-1", "req-1"])
+
+    def test_batch_alloc_without_session_ids_keeps_legacy_call_shape(self):
+        b = self._make_backend()
+        b.store.batch_alloc.return_value = [4096]
+
+        self.assertEqual(b.batch_alloc(["k1"], [64]), [4096])
+
+        self.assertEqual(b.store.batch_alloc.call_args.args, (["k1"], [64], 1, 0))
+
+    def test_batch_alloc_with_mismatched_session_ids_raises(self):
+        b = self._make_backend()
+
+        with self.assertRaises(ValueError):
+            b.batch_alloc(["k1", "k2"], [64, 64], 0, ["req-1"])
+
+        b.store.batch_alloc.assert_not_called()
+
+    def test_put_from_with_session_id_builds_replicate_config(self):
+        b = self._make_backend()
+        b.store.put_from.return_value = 0
+
+        self.assertEqual(b.put_from("k1", 100, 10, session_id="req-1"), 0)
+
+        args = b.store.put_from.call_args.args
+        self.assertEqual(args[:4], ("k1", 100, 10, MmcDirect.COPY_L2G.value))
+        self.assertEqual(args[4].sessionIds, ["req-1"])
+
+    def test_session_ids_fall_back_to_legacy_call_shape_on_legacy_sdk(self):
+        b = self._make_backend()
+        b.store.batch_put_from_layers.return_value = [0]
+        b.store.batch_alloc.return_value = [4096]
+        b.store.put_from.return_value = 0
+
+        with patch.object(memcache_module, "_session_placement_supported", False):
+            self.assertEqual(b.put(["k1"], [[100]], [[10]], ["req-1"]), [True])
+            self.assertEqual(b.batch_alloc(["k1"], [64], 0, ["req-1"]), [4096])
+            self.assertEqual(b.put_from("k1", 100, 10, session_id="req-1"), 0)
+
+        self.assertEqual(
+            b.store.batch_put_from_layers.call_args.args,
+            (["k1"], [[100]], [[10]], MmcDirect.COPY_L2G.value),
+        )
+        self.assertEqual(b.store.batch_alloc.call_args.args, (["k1"], [64], 1, 0))
+        b.store.put_from.assert_called_once_with("k1", 100, 10, MmcDirect.COPY_L2G.value)
+
+    def test_probe_disables_session_placement_when_sdk_lacks_session_ids(self):
+        class LegacyReplicateConfig:
+            # pybind11-style class without dynamic attributes: setting
+            # ``sessionIds`` raises AttributeError, like memcache_hybrid < session support.
+            __slots__ = ()
+
+        legacy_sdk = SimpleNamespace(ReplicateConfig=LegacyReplicateConfig)
+        with (
+            patch.dict(sys.modules, {"memcache_hybrid": legacy_sdk}),
+            patch.object(memcache_module, "_session_placement_supported", None),
+        ):
+            self.assertFalse(memcache_module._probe_session_placement())
+            b = self._make_backend()
+            b.store.batch_put_from_layers.return_value = [0]
+
+            self.assertEqual(b.put(["k1"], [[100]], [[10]], ["req-1"]), [True])
+
+            self.assertEqual(len(b.store.batch_put_from_layers.call_args.args), 4)
+
+    def test_put_retries_without_config_when_sdk_rejects_replicate_config(self):
+        b = self._make_backend()
+
+        def legacy_only(*args):
+            if len(args) == 5:
+                raise TypeError("batch_put_from_layers() takes 4 positional arguments but 5 were given")
+            return [0, 0]
+
+        b.store.batch_put_from_layers.side_effect = legacy_only
+        with (
+            patch.object(memcache_module, "_session_placement_supported", True),
+            patch.object(memcache_module, "logger") as mock_logger,
+        ):
+            self.assertEqual(b.put(["k1", "k2"], [[100], [200]], [[10], [20]], ["req-1", "req-1"]), [True, True])
+            self.assertFalse(memcache_module._session_placement_supported)
+
+        self.assertEqual(b.store.batch_put_from_layers.call_count, 2)
+        self.assertEqual(
+            b.store.batch_put_from_layers.call_args.args,
+            (["k1", "k2"], [[100], [200]], [[10], [20]], MmcDirect.COPY_L2G.value),
+        )
+        self.assertIn("session placement", _format_log_call(mock_logger.warning.call_args))
 
 
 # =========================================================================

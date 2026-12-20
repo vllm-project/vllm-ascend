@@ -21,6 +21,7 @@ from vllm_ascend._310p.worker.v2.spec_utils import (
     set_draft_step_host,
     update_draft_inputs_cpu,
 )
+from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.speculator import AscendTargetDependentARSpeculator
 
 
 class TestMRv2Mtp310(TestBase):
@@ -264,107 +265,127 @@ class TestMRv2Mtp310(TestBase):
         self.assertEqual(speculator.input_buffers.positions[:num_reqs].tolist(), [5, 6, 7])
         self.assertEqual(speculator.input_buffers.seq_lens.tolist(), [11, 12, 15, 0])
 
-    def test_multi_step_decode_k3_with_full_graph_falls_back_to_eager(self):
-        """K>2 with FULL decode graph configured must run eager so each draft writes its own slot."""
+    def test_multi_step_decode_full_graph_replay(self):
+        for num_steps, packed in ((2, False), (3, False), (3, True)):
+            with self.subTest(num_steps=num_steps, packed=packed):
+                self._check_full_graph_replay(num_steps, packed)
+
+    def _check_full_graph_replay(self, num_steps: int, packed: bool):
+        """Replays publish each draft and feed subsequent steps."""
         num_reqs = 2
+        num_padded = 2 if num_steps == 2 else 4
+        padding = [0] * (num_padded - num_reqs)
         speculator = object.__new__(AscendMTPSpeculator310)
         speculator.device = torch.device("cpu")
+        speculator.max_num_reqs = num_padded
         speculator.current_draft_step = torch.zeros(1, dtype=torch.int32)
         speculator.idx_mapping = torch.tensor([0, 1], dtype=torch.int32)
-        speculator.draft_tokens = torch.full((num_reqs, 3), -1, dtype=torch.int32)
+        speculator.draft_tokens = torch.full((num_reqs, num_steps), -1, dtype=torch.int32)
         speculator.draft_tokens[:, 0] = torch.tensor([10, 20], dtype=torch.int32)
+        speculator.hidden_states = torch.zeros((num_reqs, 2))
+        speculator.sample_src_positions = torch.tensor([4, 5])
+        speculator.vllm_config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=128))
         speculator.input_buffers = SimpleNamespace(
+            input_ids=torch.tensor([10, 20] + padding, dtype=torch.int32),
             positions=torch.tensor([4, 5], dtype=torch.int64),
             query_start_loc=torch.tensor([0, 1, 2], dtype=torch.int32),
+            seq_lens=torch.tensor([10, 12], dtype=torch.int32),
         )
         speculator.decode_cudagraph_manager = SimpleNamespace(run_fullgraph=MagicMock())
         speculator._compute_draft_slot_mappings = MagicMock(return_value={})
-        seen_cg_modes: list[CUDAGraphMode] = []
-
-        def fake_build_meta(**kwargs):
-            seen_cg_modes.append(kwargs["cg_mode"])
-            return None
-
-        speculator._build_draft_attn_metadata = fake_build_meta
-        eager_steps: list[tuple[int, CUDAGraphMode]] = []
-
-        def fake_generate_draft(
-            n_reqs,
-            n_tokens_padded,
-            attn_metadata,
-            slot_mappings,
-            num_tokens_across_dp=None,
-            cudagraph_runtime_mode=CUDAGraphMode.NONE,
-            num_speculative_steps=None,
-        ):
-            del n_tokens_padded, attn_metadata, slot_mappings, num_tokens_across_dp, num_speculative_steps
-            step = int(speculator.current_draft_step.item())
-            eager_steps.append((step, cudagraph_runtime_mode))
-            speculator.draft_tokens[:n_reqs, step] = torch.tensor(
-                [100 * step + 1, 100 * step + 2],
-                dtype=torch.int32,
+        if packed:
+            speculator._last_decode_idx_mapping_np = np.array([1, 0], dtype=np.int64)
+            speculator._last_decode_target_seq_np = np.array([10, 12], dtype=np.int64)
+            speculator._last_num_rejected_cpu = torch.tensor([1, 0], dtype=torch.int32)
+            speculator.block_tables = SimpleNamespace(
+                num_kv_cache_groups=2,
+                kernel_block_sizes=[16, 16],
+                block_tables_cpu=[np.array([[3], [5]]), np.array([[7], [9]])],
+                _slot_mapping_enabled=[True, False],
+                slot_mappings=torch.zeros((2, num_padded), dtype=torch.int64),
             )
-
-        speculator._generate_draft = fake_generate_draft
-        batch_desc = BatchExecutionDescriptor(
-            cg_mode=CUDAGraphMode.FULL,
-            num_tokens=num_reqs,
-            num_reqs=num_reqs,
-        )
-
-        AscendMTPSpeculator310._multi_step_decode(
-            speculator,
-            num_reqs=num_reqs,
-            skip_attn=False,
-            batch_desc=batch_desc,
-            num_tokens_across_dp=None,
-            seq_lens_cpu_upper_bound=torch.tensor([10, 12], dtype=torch.int32),
-            num_speculative_steps=3,
-        )
-
-        speculator.decode_cudagraph_manager.run_fullgraph.assert_not_called()
-        self.assertEqual(seen_cg_modes, [CUDAGraphMode.NONE, CUDAGraphMode.NONE])
-        self.assertEqual(eager_steps, [(1, CUDAGraphMode.NONE), (2, CUDAGraphMode.NONE)])
-        self.assertEqual(speculator.draft_tokens[:, 1].tolist(), [101, 102])
-        self.assertEqual(speculator.draft_tokens[:, 2].tolist(), [201, 202])
-
-    def test_multi_step_decode_k2_with_full_graph_uses_fullgraph(self):
-        """K=2 with FULL decode graph still replays the captured single-step graph."""
-        num_reqs = 2
-        speculator = object.__new__(AscendMTPSpeculator310)
-        speculator.device = torch.device("cpu")
-        speculator.current_draft_step = torch.zeros(1, dtype=torch.int32)
-        speculator.idx_mapping = torch.tensor([0, 1], dtype=torch.int32)
-        speculator.input_buffers = SimpleNamespace(
-            positions=torch.tensor([4, 5], dtype=torch.int64),
-            query_start_loc=torch.tensor([0, 1, 2], dtype=torch.int32),
-        )
-        speculator.decode_cudagraph_manager = SimpleNamespace(run_fullgraph=MagicMock())
-        speculator._compute_draft_slot_mappings = MagicMock(return_value={})
         seen_cg_modes: list[CUDAGraphMode] = []
 
         def fake_build_meta(**kwargs):
             seen_cg_modes.append(kwargs["cg_mode"])
+            if packed:
+                return {"layer": SimpleNamespace(seq_lens=torch.zeros(num_padded, dtype=torch.int32))}
             return None
 
         speculator._build_draft_attn_metadata = fake_build_meta
+        first_hidden_states = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
+
+        def replay(desc):
+            self.assertEqual(desc, batch_desc)
+            step = int(speculator.current_draft_step.item())
+            if packed:
+                meta = speculator._pending_draft_attn_metadata["layer"]
+                self.assertEqual(meta.seq_lens.tolist(), [9 + step, 12 + step, 0, 0])
+                self.assertEqual(
+                    speculator.block_tables.slot_mappings.tolist(),
+                    [[88 + step, 59 + step, -1, -1], [-1, -1, -1, -1]],
+                )
+            if step == 1:
+                # Model the padded IDs that could otherwise survive from an earlier step.
+                speculator.input_buffers.input_ids[num_reqs:].fill_(999)
+                return torch.tensor([101, 102], dtype=torch.int64), first_hidden_states
+            self.assertEqual(step, 2)
+            self.assertEqual(speculator.input_buffers.input_ids.tolist(), [101, 102, 0, 0])
+            torch.testing.assert_close(speculator.hidden_states, first_hidden_states)
+            return torch.tensor([201, 202], dtype=torch.int32), torch.ones_like(first_hidden_states)
+
+        speculator.decode_cudagraph_manager.run_fullgraph.side_effect = replay
         speculator._generate_draft = MagicMock()
         batch_desc = BatchExecutionDescriptor(
             cg_mode=CUDAGraphMode.FULL,
-            num_tokens=num_reqs,
-            num_reqs=num_reqs,
+            num_tokens=num_padded,
+            num_reqs=num_padded,
         )
 
-        AscendMTPSpeculator310._multi_step_decode(
-            speculator,
-            num_reqs=num_reqs,
-            skip_attn=False,
-            batch_desc=batch_desc,
-            num_tokens_across_dp=None,
-            seq_lens_cpu_upper_bound=torch.tensor([10, 12], dtype=torch.int32),
-            num_speculative_steps=2,
-        )
+        with patch(
+            "vllm_ascend._310p.worker.v2.spec_utils.copy_prefix_310p",
+            side_effect=lambda dest, values, offsets: dest.index_copy_(0, offsets[: values.numel()], values),
+        ):
+            AscendMTPSpeculator310._multi_step_decode(
+                speculator,
+                num_reqs=num_reqs,
+                skip_attn=False,
+                batch_desc=batch_desc,
+                num_tokens_across_dp=None,
+                seq_lens_cpu_upper_bound=torch.tensor([10, 12] + padding, dtype=torch.int32),
+                num_speculative_steps=num_steps,
+            )
 
-        speculator.decode_cudagraph_manager.run_fullgraph.assert_called_once_with(batch_desc)
+        self.assertEqual(speculator.decode_cudagraph_manager.run_fullgraph.call_count, num_steps - 1)
         speculator._generate_draft.assert_not_called()
-        self.assertEqual(seen_cg_modes, [CUDAGraphMode.FULL])
+        self.assertEqual(seen_cg_modes, [CUDAGraphMode.FULL] * (1 if packed else num_steps - 1))
+        if packed:
+            speculator._compute_draft_slot_mappings.assert_not_called()
+        expected = [[10, 101, 201], [20, 102, 202]]
+        self.assertEqual(speculator.draft_tokens.tolist(), [row[:num_steps] for row in expected])
+
+    def test_propose_does_not_reuse_dummy_rejection_counts(self):
+        speculator = object.__new__(AscendMTPSpeculator310)
+        speculator._last_num_rejected_cpu = torch.tensor([3], dtype=torch.int32)
+        counts_seen = []
+
+        def propose(**kwargs):
+            counts_seen.append(speculator._last_num_rejected_cpu.tolist())
+
+        kwargs = dict(
+            input_batch=SimpleNamespace(num_reqs=1),
+            attn_metadata={},
+            slot_mappings={},
+            last_hidden_states=None,
+            aux_hidden_states=None,
+            num_sampled=None,
+            last_sampled=None,
+            next_prefill_tokens=None,
+            temperature=None,
+            seeds=None,
+        )
+        with patch.object(AscendTargetDependentARSpeculator, "propose", side_effect=propose):
+            speculator.propose(**kwargs, num_rejected=torch.zeros(1, dtype=torch.int32), dummy_run=True)
+            speculator.propose(**kwargs, num_rejected=torch.tensor([2], dtype=torch.int32))
+        self.assertEqual(counts_seen, [[0], [2]])
+        self.assertIsNone(speculator._last_num_rejected_cpu)
