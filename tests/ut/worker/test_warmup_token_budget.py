@@ -45,19 +45,23 @@ def _fake_dist(monkeypatch, *, world_size: int, min_free_bytes: int | None = Non
     return all_reduce
 
 
-def test_budget_is_unchanged_when_headroom_is_available():
-    assert _warmup_token_budget(HEADROOM, HEADROOM, 1024) == 1024
-    assert _warmup_token_budget(HEADROOM * 2, HEADROOM, 1024) == 1024
-
-
-def test_budget_scales_with_free_memory():
-    # The value measured on the hung run: 2.31 GiB free out of a 16 GiB budget.
-    assert _warmup_token_budget(2_483_011_584, HEADROOM, 1024) == 147
-    assert _warmup_token_budget(2_538_110_976, HEADROOM, 1024) == 151
-
-
-def test_budget_never_drops_to_zero():
-    assert _warmup_token_budget(0, HEADROOM, 1024) == 1
+@pytest.mark.parametrize(
+    "free_bytes,max_tokens,max_seqs,tokens_per_req,expected_tokens",
+    [
+        (HEADROOM, 8192, 256, 5, 8192),
+        (HEADROOM - 1, 8192, 256, 5, 128 * 5),
+        (8 << 30, 8192, 256, 5, 128 * 5),
+        ((8 << 30) - 1, 8192, 256, 5, 64 * 5),
+        (5600 << 20, 8192, 256, 5, 64 * 5),  # MTP3, sequence limited
+        (4 << 30, 8192, 192, 5, 48 * 5),
+        (4 << 30, 1024, 256, 5, 51 * 5),  # token limited
+        (2 << 30, 8192, 65, 2, 8 * 2),  # odd batch, no speculation
+        (0, 8192, 256, 5, 5),
+        (0, 3, 1, 5, 3),  # never exceed the configured budget
+    ],
+)
+def test_warmup_token_budget(free_bytes, max_tokens, max_seqs, tokens_per_req, expected_tokens):
+    assert _warmup_token_budget(free_bytes, HEADROOM, max_tokens, max_seqs, tokens_per_req) == expected_tokens
 
 
 def test_min_free_bytes_without_distributed():
@@ -88,9 +92,9 @@ def test_min_free_bytes_reduces_across_ranks(monkeypatch):
 
 
 def test_all_ranks_derive_the_same_budget(monkeypatch):
-    """Two ranks with the free-memory values from the bug report agree after reduction."""
-    readings = [2_483_011_584, 2_538_110_976, 2_537_418_752, 2_537_795_584]
+    """Ranks on opposite sides of a tier boundary must run the same batch."""
+    readings = [(8 << 30) - 1, 8 << 30, 9 << 30, 16 << 30]
     _fake_dist(monkeypatch, world_size=len(readings), min_free_bytes=min(readings))
 
-    budgets = {_warmup_token_budget(_min_free_bytes_across_ranks(read), HEADROOM, 1024) for read in readings}
-    assert budgets == {147}
+    budgets = {_warmup_token_budget(_min_free_bytes_across_ranks(read), HEADROOM, 8192, 256, 5) for read in readings}
+    assert budgets == {64 * 5}
