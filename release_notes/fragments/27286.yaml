@@ -1,0 +1,6 @@
+pr: 27286
+entries:
+  - category: bugfix
+    text: >-
+      Fixed stale FA3 attention schedules during DSpark graph replay when the
+      draft query width differs from the target or the batch includes padded requests.
