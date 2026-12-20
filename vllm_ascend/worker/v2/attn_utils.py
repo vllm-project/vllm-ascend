@@ -131,40 +131,6 @@ from vllm_ascend.core.kv_cache_compat import bridge_attention_layout
 QSAMetadataBuilder = qsa_indexer.QSAIndexerMetadataBuilder
 
 
-def _align_hybrid_attention_page_sizes(kv_cache_specs: dict[str, KVCacheSpec], minimum_page_size: int = 0) -> None:
-    """Align dense K/V segments before padding a shared Attention/Mamba pool."""
-    if any(isinstance(spec, AscendSFAIndexerCacheSpec) for spec in kv_cache_specs.values()):
-        # Paired SFA has two physical page classes. Row byte ratios must never
-        # change the logical token ownership or checkpoint granularity.
-        return
-    # MLA and compressed-cache subclasses manage their own storage layouts.
-    attention_specs = {
-        name: spec
-        for name, spec in kv_cache_specs.items()
-        if type(spec) in (FullAttentionSpec, SlidingWindowSpec) and not name.endswith((".sparse_summary_cache",))
-    }
-    if not attention_specs:
-        return
-    reference = max(attention_specs.values(), key=lambda spec: spec.real_page_size_bytes)
-    page_size = reference.real_page_size_bytes
-    for layer_name, spec in attention_specs.items():
-        if spec.head_size * reference.head_size_v != reference.head_size * spec.head_size_v:
-            raise ValueError(
-                f"Cannot align hybrid attention K/V pages for {layer_name}: "
-                "the shared contiguous cache requires matching K/V size ratios."
-            )
-        if page_size % spec.real_page_size_bytes:
-            # Keep the logical block size and let the caller pad the physical page.
-            continue
-        ratio = page_size // spec.real_page_size_bytes
-        if ratio > 1:
-            kv_cache_specs[layer_name] = replace(
-                spec,
-                block_size=spec.block_size * ratio,
-                page_size_padded=max(spec.page_size_padded, page_size) if spec.page_size_padded is not None else None,
-            )
-
-
 def get_kv_cache_spec(vllm_config: VllmConfig) -> dict[str, KVCacheSpec]:
     """Build Ascend-specific KV cache specs for v2 worker patching."""
     return _collect_cache_layouts(vllm_config)[0]
@@ -178,8 +144,6 @@ def get_kv_cache_layer_configs(vllm_config: VllmConfig) -> dict[str, KVCacheLaye
 def _collect_cache_layouts(vllm_config: VllmConfig):
     kv_cache_spec: dict[str, KVCacheSpec] = {}
     configs: dict[str, Any] = {}
-    attention_layer_names: list[str] = []
-    mamba_specs: dict[str, MambaSpec] = {}
     attention_config = getattr(vllm_config, "attention_config", None)
     hisparse_enabled = getattr(attention_config, "hisparse_config", None) is not None
     layer_type = AttentionLayerBase
@@ -215,12 +179,6 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
         # Apply the upstream ownership tag before Ascend rebuilds MLA specs.
         configs[layer_name] = replace(config, is_draft=config.is_draft or attn_module.is_draft_layer)
 
-        if isinstance(spec, MambaSpec):
-            # Keep Mamba groups after attention groups. Ascend graph parameter
-            # updates rely on this stable backend ordering.
-            mamba_specs[layer_name] = spec
-            continue
-
         if isinstance(spec, AttentionSpec):
             # Match upstream customization, including kernel-block stride alignment.
             config = customize_layer_config(attn_module.get_attn_backend(), configs[layer_name], layer_name)
@@ -232,52 +190,6 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
             spec = qfa_int8_cache_spec(spec)
         spec = bridge_attention_layout(replace(configs[layer_name], spec=spec))
         kv_cache_spec[layer_name] = spec
-        is_hisparse_mla = type(spec) is MLAAttentionSpec and hisparse_enabled
-        if (
-            isinstance(spec, AttentionSpec)
-            and not is_hisparse_mla
-            and getattr(attn_module, "align_kv_cache_with_mamba", True)
-        ):
-            attention_layer_names.append(layer_name)
-            continue
-
-    # Keep native pages for paired SFA and for recurrent layers with a dedicated planner.
-    if (
-        mamba_specs
-        and not any(isinstance(spec, AscendSFAIndexerCacheSpec) for spec in kv_cache_spec.values())
-        and not any(getattr(attn_layers[name], "defer_hybrid_cache_alignment", False) is True for name in mamba_specs)
-    ):
-        # QSA/CSA hybrid models (descriptor-native cache owners) need
-        # the descriptor-native cache alignment: every align_kv_cache_with_mamba
-        # attention layer (including the QSA main owners) pads its page up
-        # to the Mamba page, while Mamba keeps its own page size. The
-        # Qwen4 hybrid planner and the upstream page-size unification then
-        # receive the same geometry the Qwen4 cache planner requires.
-        descriptor_native_attn = {
-            name
-            for name, layer in attn_layers.items()
-            if isinstance(kv_cache_spec.get(name), AttentionSpec)
-            and getattr(layer.get_attn_backend(), "uses_descriptor_cache_view", False)
-        }
-        if descriptor_native_attn:
-            mamba_page_size = max(spec.page_size_bytes for spec in mamba_specs.values())
-            for layer_name in attention_layer_names:
-                spec = kv_cache_spec[layer_name]
-                if spec.page_size_bytes < mamba_page_size:
-                    kv_cache_spec[layer_name] = replace(spec, page_size_padded=mamba_page_size)
-        else:
-            _align_hybrid_attention_page_sizes(kv_cache_spec)
-            common_page_size = max(spec.page_size_bytes for spec in (*kv_cache_spec.values(), *mamba_specs.values()))
-            for layer_name in attention_layer_names:
-                spec = kv_cache_spec[layer_name]
-                page_size_padded = (
-                    common_page_size if spec.page_size_bytes < common_page_size else spec.page_size_padded
-                )
-                kv_cache_spec[layer_name] = replace(spec, page_size_padded=page_size_padded)
-            for layer_name, spec in mamba_specs.items():
-                if spec.page_size_bytes < common_page_size:
-                    mamba_specs[layer_name] = replace(spec, page_size_padded=common_page_size)
-    kv_cache_spec.update(mamba_specs)
 
     if hisparse_enabled:
         from vllm_ascend.hisparse.binding import resolve_ascend_hisparse_specs

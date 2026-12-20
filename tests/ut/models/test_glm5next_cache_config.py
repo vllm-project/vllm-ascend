@@ -26,7 +26,6 @@ from vllm_ascend.models.glm5next.cache_config import (
     get_glm5_next_kv_cache_groups,
     get_glm5_next_pool_bytes_per_block,
 )
-from vllm_ascend.models.glm5next.kda import Glm5NextLinearAttention
 from vllm_ascend.utils import get_kv_cache_tensor_layers
 from vllm_ascend.worker.v2.attn_utils import create_kv_cache_runtime_views
 
@@ -435,10 +434,6 @@ def test_worker_defers_glm5_next_page_alignment_to_planner(monkeypatch, method, 
             get_kv_cache_config=lambda _config, spec=spec: make_layer_cache_configs({"layer": spec})["layer"],
             get_attn_backend=lambda: None,
             is_draft_layer=name in draft_specs,
-            align_kv_cache_with_mamba="indexer" not in name,
-            defer_hybrid_cache_alignment=(
-                isinstance(spec, MambaSpec) and Glm5NextLinearAttention.defer_hybrid_cache_alignment
-            ),
         )
         for name, spec in (specs | draft_specs).items()
     }
