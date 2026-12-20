@@ -10,18 +10,37 @@ import torch
 import vllm_ascend.models.glm5next.kda as model_kda
 
 
-@pytest.mark.parametrize("mode", ["inference", "native", "grad", "compiling"])
+@pytest.mark.parametrize("mode", ["inference", "native", "missing", "override", "wrapper", "grad", "compiling"])
 def test_regular_tp_norm_reuses_only_the_private_inference_buffer(monkeypatch, mode):
+    class AscendNorm(torch.nn.Module):
+        def forward_oot(self, x, gate, *, out=None):
+            return torch.mul(x, gate, out=out)
+
+        def forward_native(self, x, gate):
+            return x * gate
+
+        def forward(self, x, gate, **kwargs):
+            return getattr(self, "_forward_method", self.forward_native)(x, gate, **kwargs)
+
+    class Override(AscendNorm):
+        forward_oot = AscendNorm.forward_native
+
+    class Wrapper(AscendNorm):
+        forward = AscendNorm.forward_native
+
     layer = model_kda.Glm5NextLinearAttention.__new__(model_kda.Glm5NextLinearAttention)
     torch.nn.Module.__init__(layer)
     layer.local_num_heads, layer.head_dim = 1, 4
-    layer._reuse_norm_output = mode != "native"
+    norm = {"override": Override, "wrapper": Wrapper}.get(mode, AscendNorm)()
+    if mode != "missing":
+        norm._forward_method = norm.forward_native if mode == "native" else norm.forward_oot
+    layer.o_norm = norm
+    layer._reuse_norm_output = model_kda._supports_gated_norm_out(norm, AscendNorm)
     monkeypatch.setattr(torch.compiler, "is_compiling", lambda: mode == "compiling")
     hidden = torch.arange(12, dtype=torch.float32).view(3, 4)
     gate = torch.full((3, 1, 4), 2.0)
     layer._input_projection = lambda x: (x, None, None, gate)
     layer._forward_core = Mock(side_effect=lambda x, g1, beta, out: out.copy_(x.view_as(out)))
-    layer.o_norm = (lambda x, g: x * g) if mode == "native" else torch.mul
     layer.o_proj = lambda x: (x, None)
 
     with torch.set_grad_enabled(mode == "grad"):
