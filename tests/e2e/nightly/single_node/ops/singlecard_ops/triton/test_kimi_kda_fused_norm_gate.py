@@ -66,6 +66,26 @@ def test_kimi_kda_fused_rms_norm_sigmoid_gate(dtype, tokens, heads, head_dim, st
     get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
 )
 @torch.inference_mode()
+@pytest.mark.parametrize("tokens", [1, 4097])
+def test_glm5next_kda_norm_reuses_contiguous_core_output(tokens):
+    # GLM-5.3-Flash at TP8 has eight local heads and an unpacked gate.
+    x = torch.randn(1, tokens, 8, 128, device="npu", dtype=torch.bfloat16)
+    gate = torch.randn_like(x[0])
+    weight = torch.randn_like(x[0, 0, 0])
+    gate_before = gate.clone()
+    expected = rms_norm_gated(x, gate, weight, None, "sigmoid", eps=1e-5)
+
+    actual = rms_norm_gated(x, gate, weight, None, "sigmoid", eps=1e-5, out=x)
+
+    assert actual is x
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    torch.testing.assert_close(gate, gate_before, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
+)
+@torch.inference_mode()
 @pytest.mark.parametrize(
     "residual_dtype,elementwise_affine",
     [(None, False), (None, True), (torch.bfloat16, False), (torch.float32, True)],

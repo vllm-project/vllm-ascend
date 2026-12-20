@@ -10,6 +10,29 @@ import torch
 import vllm_ascend.models.glm5next.kda as model_kda
 
 
+@pytest.mark.parametrize("mode", ["inference", "native", "grad", "compiling"])
+def test_regular_tp_norm_reuses_only_the_private_inference_buffer(monkeypatch, mode):
+    layer = model_kda.Glm5NextLinearAttention.__new__(model_kda.Glm5NextLinearAttention)
+    torch.nn.Module.__init__(layer)
+    layer.local_num_heads, layer.head_dim = 1, 4
+    layer._reuse_norm_output = mode != "native"
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: mode == "compiling")
+    hidden = torch.arange(12, dtype=torch.float32).view(3, 4)
+    gate = torch.full((3, 1, 4), 2.0)
+    layer._input_projection = lambda x: (x, None, None, gate)
+    layer._forward_core = Mock(side_effect=lambda x, g1, beta, out: out.copy_(x.view_as(out)))
+    layer.o_norm = (lambda x, g: x * g) if mode == "native" else torch.mul
+    layer.o_proj = lambda x: (x, None)
+
+    with torch.set_grad_enabled(mode == "grad"):
+        output = layer._forward_regular_tp(hidden)
+
+    core = layer._forward_core.call_args.args[3]
+    assert (output.data_ptr() == core.data_ptr()) == (mode == "inference")
+    torch.testing.assert_close(output, hidden * 2)
+    torch.testing.assert_close(gate, torch.full_like(gate, 2.0))
+
+
 @pytest.mark.parametrize("needs_output_buffer", [False, True])
 def test_projection_tp_uses_live_metadata(monkeypatch, needs_output_buffer):
     layer = model_kda.Glm5NextLinearAttention.__new__(model_kda.Glm5NextLinearAttention)

@@ -347,6 +347,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
     # The cache planner sizes the physical pages shared by KDA and MLA.
     use_contiguous_conv_indices = True
     use_shared_conv_output = True
+    _reuse_norm_output = False
 
     tp_size: int
     head_dim: int
@@ -536,7 +537,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         # Triton Ascend versions make these queries safe before device selection.
         from vllm_ascend.utils import register_ascend_fla_customop
 
-        register_ascend_fla_customop()
+        ascend_norm_cls = register_ascend_fla_customop()
         from vllm.third_party.flash_linear_attention.ops.kda import FusedRMSNormGated
 
         self.o_norm = FusedRMSNormGated(self.head_dim, activation="sigmoid")
@@ -562,6 +563,12 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         self._conv_state_dim_first = is_conv_state_dim_first()
         # Only piecewise capture needs a stable output address across the eager break.
         self._needs_output_buffer = compilation_config.cudagraph_mode.has_piecewise_cudagraphs()
+        # The native FLA dispatch does not accept out=, even on the Ascend subclass.
+        self._reuse_norm_output = (
+            not self._needs_output_buffer
+            and type(self.o_norm) is ascend_norm_cls
+            and self.o_norm._forward_method == self.o_norm.forward_oot
+        )
 
     @torch.inference_mode()
     def process_weights_after_loading(self, act_dtype: torch.dtype | None = None) -> None:
@@ -630,7 +637,11 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
 
         self._forward_core(qkv, g1, beta, core_attn_out)
 
-        output = self.o_norm(core_attn_out, g2)
+        # The core buffer is private and each gated norm row reads only its own input.
+        if self._reuse_norm_output and not torch.compiler.is_compiling() and not torch.is_grad_enabled():
+            output = self.o_norm(core_attn_out, g2, out=core_attn_out)
+        else:
+            output = self.o_norm(core_attn_out, g2)
         output = output.reshape(output.size(1), -1)
         return self.o_proj(output)[0]
 
