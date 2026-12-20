@@ -113,28 +113,6 @@ class HardwareCapability(Enum):
     ENGRAM_MXFP8 = auto()
     # Enable the DeepGEMM MegaMHC integration on supported devices.
     DEEPGEMM_MEGA_MHC = auto()
-    # Route the DeepSeek-V4 mHC pre-mix through the delivered
-    # ``mhc_pre_sinkhorn`` operator instead of the in-tree
-    # ``npu_hc_pre_v2``/``npu_hc_pre_v3``.
-    # --- A6 delivered-operator capabilities ---
-    # CANN 9.3's ``cann_ops_transformer`` ships A6 (ascend960dt) kernels for
-    # the DeepSeek-V4 fused ops below, and the A6 profile routes them through
-    # ``vllm_ascend.device.dsa_cann_ops`` (or PTA for the hash-gating variant).
-    # Other SoCs do not declare these contracts and keep the in-tree
-    # ``torch.ops._C_ascend`` custom kernel (or their original PTA path).
-    # SFA: BF16 sparse flash attention comes from the delivered package.
-    # QSFA: quantized-KV sparse flash attention comes from the delivered package.
-    # Partial RoPE in-place mul comes from the delivered package (its schema has
-    # no ``negate_sin``; the shim folds the sign into the sine operand).
-    # DeepSeek-V4 compressor comes from the delivered package; its kernel stops
-    # before RMSNorm + partial RoPE, which the shim applies after the call.
-    # Indexer quant+scatter uses the delivered ``cann_ops_transformer.indexer_quant_cache``
-    # operator (4-D K cache + 4-D fp32 scale cache) instead of the in-tree
-    # ``indexer_compress_epilog_v2`` custom op.
-    # Route mHC post-mix through PTA ``torch_npu.npu_mhc_post`` instead of the
-    # in-tree ``npu_hc_post`` custom op.
-    # Hash-placement MoE gating (text-only rows) can use PTA
-    # ``npu_moe_gating_top_k`` instead of the in-tree ``moe_gating_top_k_hash``.
     # Node-local shared INT8 Engram tables can use the A3 Host VMM backend.
     ENGRAM_LOCAL_HOST_VMM = auto()
     # Enable dynamic-MX norm fusion and the associated ``wo_a`` weight-layout contract.
@@ -731,7 +709,6 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.UNRESTRICTED_MLAPO,
                     HardwareCapability.BARE_UINT8_FP4_NZ_CAST,
                     HardwareCapability.DISABLE_OP_EARLY_START,
-                    # CANN 9.3 delivered/PTA routes for the DSv4 fused ops; A2/A3/A5 keep custom.
                 }
             ),
         ),

@@ -198,7 +198,7 @@ if(SOC_VERSION MATCHES "ascend310p.*")
     target_compile_definitions(vllm_ascend_C PRIVATE -DASCEND_PLATFORM_310P -DVLLM_ENABLE_LORA_DIRECT_KERNELS)
 endif()
 
-# Skip registering custom ops replaced by CANN delivered ops on A6 (see csrc/build_aclnn.sh).
+# Expose ASCEND_PLATFORM_960 to vllm_ascend_C bindings for A6 (ascend960).
 if(SOC_VERSION MATCHES "ascend960")
     target_compile_definitions(vllm_ascend_C PRIVATE -DASCEND_PLATFORM_960)
 endif()

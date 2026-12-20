@@ -231,19 +231,12 @@ elif [[ "$SOC_VERSION" =~ ^ascend950 ]]; then
     SOC_ARG="ascend950"
 elif [[ "$SOC_VERSION" =~ ^ascend960 ]]; then
     log "matched SOC branch: ascend960"
-    # dependency: catlass
-    setup_catlass_dependency
 
     CUSTOM_OPS_ARRAY=(
         "scatter_nd_update_sk"
         "moe_gating_top_k_hash"
-        #"compressor"  # A6: served by delivered cann_ops_transformer.compressor
         "compressor_metadata"
-        #"hc_post"  # A6: served by PTA torch_npu.npu_mhc_post
-        #"hc_pre"   # A6: served by delivered cann_ops_transformer.mhc_pre_sinkhorn
         "swiglu_group_quant"
-        #"grouped_matmul_situ_quant"  # A6: op_host/CMakeLists.txt skips 960 and kernel body is __NPU_ARCH__==3510 only
-        "indexer_compress_epilog_v2"
         "attn_res_fwd"
     )
 
