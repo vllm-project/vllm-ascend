@@ -1505,7 +1505,10 @@ class TestNPUWorker(TestBase):
             worker.model_runner = MagicMock()
             worker.model_runner.model_memory_usage = model_memory
             worker.model_runner.capture_model.return_value = npugraph_memory
-            worker.vllm_config = MagicMock(attention_config=SimpleNamespace(hisparse_config=object()))
+            worker.vllm_config = MagicMock(
+                attention_config=SimpleNamespace(hisparse_config=object()),
+                parallel_config=SimpleNamespace(enable_expert_parallel=False),
+            )
             worker.vllm_config.compilation_config.compile_sizes = []
             worker.vllm_config.compilation_config.cudagraph_capture_sizes = []
             worker.vllm_config.compilation_config.get_compile_ranges.return_value = []
