@@ -302,7 +302,6 @@ presets:
         data_parallel_lb: internal
         devices: [2, 3]
         instances: [{engine_id: '2'}]
-        remove_args: ['--enable-prefix-caching']
         args:
           - '--host'
           - '$DECODE_NODE_1'
@@ -316,7 +315,7 @@ presets:
           - '$DECODE_NODE_1'
           - '--master-port'
           - '29460'
-          - '--no-enable-prefix-caching'
+          - '--enable-prefix-caching'
         env:
           VLLM_HOST_IP: '$DECODE_NODE_1'
           HCCL_IF_IP: '$DECODE_NODE_1'
@@ -403,7 +402,7 @@ presets:
       - '--max-num-batched-tokens'
       - '8192'
       - '--gpu-memory-utilization'
-      - '0.9'
+      - '0.85'
       - '--compilation-config'
       - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
     env:
@@ -479,7 +478,7 @@ presets:
           - '--master-port'
           - '29612'
           - '--gpu-memory-utilization'
-          - '0.9'
+          - '0.85'
           - '--enforce-eager'
           - '--enable-prefix-caching'
         env:
@@ -500,7 +499,6 @@ presets:
         pp: 1
         devices: [3]
         instances: [{engine_id: '3'}]
-        remove_args: ['--enable-prefix-caching']
         args:
           - '--host'
           - '$DECODE_NODE_1'
@@ -510,7 +508,7 @@ presets:
           - '29613'
           - '--gpu-memory-utilization'
           - '0.85'
-          - '--no-enable-prefix-caching'
+          - '--enable-prefix-caching'
         env:
           ASCEND_LOCAL_COMM_RES: '{"version":"1.3"}'
           HCCL_IF_IP: '$DECODE_NODE_1'

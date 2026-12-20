@@ -14,6 +14,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import Buff
 
 # QoS range supported by the pooled KV store backends. A larger value
 # means a higher transfer priority.
+QOS_DEFAULT = 4
 QOS_VALUE_MIN = 0
 QOS_VALUE_MAX = 7
 QOS_WARNING_THRESHOLD = 4
@@ -73,12 +74,15 @@ def require_aligned_batch_results(
 ) -> list[int]:
     """Return integer results after validating one result per input key."""
     try:
-        raw_values = list(results) if results is not None else []
+        values = list(results) if results is not None else []
     except (TypeError, ValueError) as exc:
         raise BatchResultShapeError(f"{operation} returned non-integer batch results") from exc
-    if any(isinstance(value, bool) or not isinstance(value, Integral) for value in raw_values):
-        raise BatchResultShapeError(f"{operation} returned non-integer batch results")
-    values = [int(value) for value in raw_values]
+    # Native backends return Python ints for each block on every layer. Keep the
+    # snapshot above, but avoid ABC checks and conversion for these exact ints.
+    if not all(type(value) is int for value in values):
+        if any(isinstance(value, bool) or not isinstance(value, Integral) for value in values):
+            raise BatchResultShapeError(f"{operation} returned non-integer batch results")
+        values = [int(value) for value in values]
     if len(values) != len(keys):
         raise BatchResultShapeError(f"{operation} returned {len(values)} results for {len(keys)} keys")
     return values
@@ -171,6 +175,10 @@ class Backend(ABC):
     def exists(self, keys: list[str]) -> list[int]:
         pass
 
+    def exists_for_save(self, keys: list[str]) -> list[int]:
+        """Check key existence before an optional save, propagating SDK errors."""
+        return self.exists(keys)
+
     def batch_is_exist(self, keys: list[str]) -> list[int]:
         return self.exists(keys)
 
@@ -218,6 +226,7 @@ class Backend(ABC):
         all_sizes: list[list[int]],
         all_dst_offsets: list[list[int]],
     ) -> list[int]:
+        """Treat size and offset rows as read-only because keys may share them."""
         raise NotImplementedError(f"{type(self).__name__} does not support batch_copy_put")
 
     def batch_commit(self, keys: list[str]) -> list[int]:
@@ -236,6 +245,7 @@ class Backend(ABC):
         all_sizes: list[list[int]],
         all_src_offsets: list[list[int]],
     ) -> list[int]:
+        """Treat size and offset rows as read-only because keys may share them."""
         raise NotImplementedError(f"{type(self).__name__} does not support batch_copy_get")
 
     def batch_get_end(self, keys: list[str]) -> int:
