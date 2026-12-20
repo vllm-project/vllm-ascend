@@ -317,10 +317,10 @@ presets:
     variants: [ascend_w4a8]
     default: true
     description: >-
-      Sixteen A3 hosts with 16 logical devices each. Two independent four-host
-      Prefill instances (DP1 / PP4 / PCP16 / DCP16 / TP1) share one eight-host
-      Decode instance (DP128 / TP1 / DCP1 / PP1) with 16 ranks per host.
-      Both roles use INT8 attention and indexer caches. Choose 204800 tokens or 1M.
+      Sixteen hosts, each with 16 logical Ascend devices (eight dual-die cards).
+      Each of the two Prefill instances uses DP1 / PP4 / PCP16 / DCP16 / TP1 with layer partition 24,24,24,21. One
+      Decode instance uses DP128 / TP1 / DCP1 / PP1. Both roles use INT8
+      attention and indexer caches. Choose 204800 tokens or 1M.
     source:
       label: Kimi K3.1 Pro A3 basic and 1M PD
       href: https://github.com/vllm-project/vllm-ascend/blob/main/docs/source/tutorials/models/Kimi-K3.1-Pro.md#51-pd-deployment
@@ -348,6 +348,8 @@ presets:
       - '1024'
       - '--max-model-len'
       - '1048576'
+      - '--max-num-batched-tokens'
+      - '8192'
       - '--kv-cache-dtype'
       - int8
       - '--attention_config.indexer_kv_dtype'
@@ -418,8 +420,6 @@ presets:
           - '0.90'
           - '--port'
           - '29088'
-          - '--max-num-batched-tokens'
-          - '8192'
           - '--enable-prefix-caching'
           - '--enforce-eager'
           - '--additional-config'
@@ -494,12 +494,13 @@ presets:
         label: Basic (204800 tokens)
         args: ['--max-model-len', '204800']
     runbook: |
-      Use eight Prefill hosts and eight Decode hosts, each with 16 logical
-      Ascend devices. Reserve 64 GiB of extra host memory on each Decode
-      node for preemption offload (4 GiB per rank). Set `PREFILL_NODE_1`
-      through `PREFILL_NODE_8` and `DECODE_NODE_1` through `DECODE_NODE_8`
-      to their data-network addresses. Set `IFACE_NAME` to the local NIC.
-      For openEuler, use `quay.io/ascend/vllm-ascend:v0.34.0rc1-a3-openeuler`.
+      Use eight Atlas 800I A3 Prefill hosts and eight Decode hosts.
+      Each host has eight dual-die cards exposing 16 logical Ascend devices.
+
+      Set `PREFILL_NODE_1` through `PREFILL_NODE_8` and `DECODE_NODE_1`
+      through `DECODE_NODE_8` to the data-network IP addresses. Set
+      `IFACE_NAME` to the current host's data-network
+      interface. For openEuler, use `quay.io/ascend/vllm-ascend:v0.34.0rc1-a3-openeuler`.
 
       Use the [A3 target checkpoint](https://www.modelscope.cn/models/Eco-Tech/Kimi-K3.1-Pro-w4a8)
       and the [DSpark sliding-window draft](https://www.modelscope.cn/models/Inferact/Kimi-K3.1-Pro-DSpark)
@@ -507,18 +508,19 @@ presets:
       Mount any local checkpoint directories at the same container path on
       every host.
 
-      Start P0 and P4, then their headless peers. P0–P3 and P4–P7 each
-      use node ranks 0–3, master port 29501 and DP RPC port 16341.
-      Unset `HCCL_OP_EXPANSION_MODE` on Prefill. On Decode, unset
-      `VLLM_PP_LAYER_PARTITION` and start D0 first. Each host serves 16
-      ranks on ports 29000–29015. D0 is the DP master on port 16331.
-      The multi-port launcher starts all local ranks together. Port
-      29016 is reserved for the supervisor.
+      Both points disable Decode prefix caching. Unset `HCCL_OP_EXPANSION_MODE` on Prefill and `VLLM_PP_LAYER_PARTITION` on Decode.
 
-      Set `ROUTER_HOST` to the router host's IP and `ROUTER_PORT` to `30000`.
-      Register P0 and P4 on port 29088 and all 128 Decode endpoints.
-      Send requests with model `kimi-k3.1-pro`. The context limit counts
-      input and output tokens together.
+      Start P0 and P4 before their headless peers. P0–P3 and P4–P7 each
+      form a PP4 group with master port 29501 and API port 29088.
+      Start D0 before the other Decode ranks. Each Decode host serves
+      16 ranks on ports 29000–29015. All eight hosts share D0's
+      address and DP RPC port 16331. Reserve 29016 for the supervisor.
+
+      Set `ROUTER_HOST` to the router host's IP reachable by clients and
+      `ROUTER_PORT` to `30000`. Start Ascend Router after P0, P4 and all 128
+      Decode endpoints are ready.
+      Send requests with model `kimi-k3.1-pro`. The router registers P0, P4 and
+      D0–D7. The context limit counts input and output tokens together.
 
   ascend_a5_mxfp_4p4d:
     label: MXFP PP4/PCP8 + DP4
@@ -710,57 +712,38 @@ presets:
   ascend_a3_w4a8_memcache:
     label: A3 W4A8 8P+8D · 1M with MemCache
     description: >-
-      Two four-host Prefill instances share one eight-host DP128 Decode
-      instance. Add AscendStoreConnector to both roles in the 1M preset.
-      Run the four-host Prefill steps twice and use the two-group proxy
-      command in the runbook.
+      Sixteen A3 engine hosts each run one 1 GiB provider and a zero-capacity
+      engine client. A separate host runs the proxy and, for a new pool, MetaService.
+      Repeat the Prefill steps for P4–P7 and register both APIs as described below.
     runbook: |
-      The generated pooled steps describe one reusable PP4 group. Run
-      the Prefill steps twice to deploy all eight Prefill hosts, and
-      start the shared Decode group only once.
+      Set `HOST_META` to the proxy host's address. For a new pool, start
+      MetaService there first. All 16 P/D hosts need access to ports
+      5000 and 6000. Check port 8099 for sixteen 1 GiB segments before
+      starting the engines. Each engine must use `mmc-local.conf`, separate
+      from the provider's `mmc-local-standalone.conf`.
+      Check `world_size` for the installed runtime. Allow at least 272
+      participants if all 256 workers and 16 providers register separately.
+      For an existing pool, keep both approved configuration files readable
+      on each engine host for the preflight checks. Reuse the running
+      providers and MetaService. On the proxy host, point the proxy command
+      at the matching Ascend checkout if the image path is unavailable.
 
-      1. Start MetaService on `HOST_META` or reuse a healthy pool.
-         Prepare the client file, provider file and runtime on all 16 hosts.
-         Apply the P0–P3 provider and container steps on P4–P7 as well,
-         substituting their own addresses for `HOST_P0` through `HOST_P3`.
-         Check ports 5000 and 6000 and verify 16 GiB on port 8099 before
-         starting the engines. Each host contributes 1 GiB through its
-         standalone provider. Engine clients use the zero-capacity file.
-         Check `world_size` in both files before launch. Allow for at
-         least 272 participants if all 256 workers and 16 providers
-         register separately.
-      2. Start P0–P3 with P0 as master. In separate shells on P4–P7,
-         reuse the P0–P3 commands with `HOST_P0` through `HOST_P3` set to
-         the addresses of P4–P7 in order. P4 is the second master.
-         Keep both API ports at 29088. Start D0, then D1–D7.
-      3. Use the following proxy command for both groups in place of
-         the generated single-group proxy command. On the proxy host,
-         set `HOST_P0`, `HOST_P4` and `HOST_D0` through `HOST_D7` to the
-         actual addresses. Adjust the checkout path if needed.
-
-      ```bash
-      hosts=()
-      ports=()
-      for ip in "$HOST_D0" "$HOST_D1" "$HOST_D2" "$HOST_D3" \
-                "$HOST_D4" "$HOST_D5" "$HOST_D6" "$HOST_D7"; do
-          for ((port = 29000; port <= 29015; port++)); do
-              hosts+=("$ip")
-              ports+=("$port")
-          done
-      done
-      python /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py \
-          --host 0.0.0.0 --port 30000 --workers 1 \
-          --prefiller-hosts "$HOST_P0" "$HOST_P4" --prefiller-ports 29088 29088 \
-          --decoder-hosts "${hosts[@]}" --decoder-ports "${ports[@]}"
-      ```
+      Repeat the P0–P3 container, provider and engine steps on P4–P7.
+      In those shells, set `HOST_P0` through `HOST_P3` to the P4–P7 IPs
+      in order. Use P4 as the second master. Start D0–D7 only once.
+      On the proxy host, set `HOST_P0` and `HOST_P4` to the actual master
+      IPs. Replace only the two Prefill flags in the generated command with
+      `--prefiller-hosts "$HOST_P0" "$HOST_P4" --prefiller-ports 29088 29088`.
+      Keep all 128 Decode endpoints.
     hardware: ascend_910c
     strategy: pd_cluster
     variants: [ascend_w4a8]
     router_port: 30000
     image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a3
-    source:
-      label: Kimi K3.1 Pro §5.3 pooled PD on A3
-      href: https://github.com/vllm-project/vllm-ascend/blob/main/docs/source/tutorials/models/Kimi-K3.1-Pro.md#53-pooled-pd
+    source: &kimi_pool_source
+      label: Kimi K3.1 Pro §5.3 pooled PD
+      href: &kimi_pool_url https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Kimi-K3.1-Pro.html#53-pooled-pd
+      revision: bc2b242f9b2630e3cee7ff5ccf20185de5148785
     select: &kimi_pool_selection
       frontend: python
       pd_router: ascend
@@ -779,7 +762,7 @@ presets:
             prefill: { pp_size: 4, pcp_size: 16, dcp_size: 16, dp_size: 1, tp_size: 1, pp_layer_partition: '24,24,24,21' }
             decode: { pp_size: 1, pcp_size: 1, dcp_size: 1, dp_size: 128, tp_size: 1 }
     pd_launch:
-      setup_url: https://github.com/vllm-project/vllm-ascend/blob/main/docs/source/tutorials/models/Kimi-K3.1-Pro.md#53-pooled-pd
+      setup_url: *kimi_pool_url
       memcache_storage: dram
       memcache_client_only: true
       hosts: [p0, p1, p2, p3, d0, d1, d2, d3, d4, d5, d6, d7, meta]
@@ -796,7 +779,7 @@ presets:
       container: &kimi_container
         shm_size: 1g
         note: >-
-          Use this NPU container on P0–P7 and D0–D7. Repeat the P0–P3 steps for P4–P7. Prepare the DSpark draft in the ModelScope cache.
+          Use this NPU container on P0–P7 and D0–D7. Prepare the DSpark draft in the ModelScope cache.
           On meta, skip the worker container. Use a prepared proxy and MetaService environment
           with MEMCACHE_CONFIG_DIR and runtime_env.sh. No checkpoint is needed there.
           Follow §5.3.1 to install the MF packages and source runtime_env.sh in each pool client shell.
@@ -962,10 +945,7 @@ presets:
     variants: [ascend_mxfp]
     router_port: 30000
     image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
-    source:
-      label: Kimi K3.1 Pro §5.3 pooled PD
-      href: &kimi_pool_url https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Kimi-K3.1-Pro.html#53-pooled-pd
-      revision: bc2b242f9b2630e3cee7ff5ccf20185de5148785
+    source: *kimi_pool_source
     select: *kimi_pool_selection
     remove_args: ['--override-generation-config']
     args: *kimi_a5_args
@@ -1089,10 +1069,9 @@ guide_sections:
     The A3 and 950DT examples allow local media under `/`. Before exposing the API,
     remove `--allowed-local-media-path /` or restrict it to a trusted directory.
 
-    The direct presets default to 1M tokens. A3 uses 8P+8D with two
-    PP4 Prefill groups sharing one DP128 Decode instance. Reserve 64 GiB
-    per A3 Decode host for preemption offload. The Basic point uses
-    204800 tokens on A3 and 140000 on 950DT. The separate
+    The direct presets default to 1M tokens. A3 uses 8P+8D and 950DT uses 4P+4D.
+    The Basic point uses 204800 tokens on A3 and 140000 on 950DT. On A3,
+    reserve 64 GiB per Decode host for CPU KV offload. The separate
     [high-throughput 950DT preset](https://github.com/vllm-project/vllm-ascend/blob/bc2b242f9b2630e3cee7ff5ccf20185de5148785/docs/source/tutorials/models/Kimi-K3.1-Pro.md#L2299-L2649)
     uses eight Decode hosts. Budget 32 GiB of CPU offload memory per Decode
     host in addition to process and OS memory. Both platforms use
@@ -1109,15 +1088,13 @@ guide_sections:
     Check [KV pool prerequisites](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/user_guide/feature_guide/kv_cache_pool_ascend_store.html)
     and either reuse a healthy pool or prepare fresh files.
 
-    - On A3, use a separate host for the proxy and new MetaService.
-      Each of the 16 engine hosts runs one 1 GiB provider over `device_sdma`,
-      giving 16 GiB total. Use the zero-capacity client file on both roles.
-      Repeat the Prefill steps for P4–P7 and register both P0 and P4
-      with the proxy as described in the preset runbook.
+    - On A3, reserve a separate host for the proxy and new MetaService.
+      Each engine host runs one 1 GiB provider over `device_sdma`, giving
+      16 GiB total. Use the zero-capacity client file on both P and D.
     - On 950DT, a new MetaService runs on P0. Only Prefill uses
       `device_urma`. The `1GB` DRAM setting applies per LocalService instance.
       Check actual registrations before estimating total capacity.
       Decode uses only MooncakeConnectorV2 for live KV transfer.
-    - Start each Prefill master and its three headless peers, then D0,
-      the other Decode hosts and the proxy. Repeat a long prefix and
-      verify the lookup, load and save logs as well as the model response.
+    - Start each Prefill master, its three headless peers, D0, the other Decode ranks and
+      the proxy in order. Repeat a long prefix and verify the lookup, load
+      and save logs as well as the model response.
