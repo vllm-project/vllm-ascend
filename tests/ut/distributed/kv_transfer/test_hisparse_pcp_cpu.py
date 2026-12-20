@@ -350,6 +350,7 @@ def test_builder_padding_uses_safe_prefill_request_without_forward_ops(
     builder = sfa_hisparse.AscendHiSparseMetadataBuilder.__new__(sfa_hisparse.AscendHiSparseMetadataBuilder)
     builder.device = torch.device("cpu")
     builder.is_pcp_decode_sharded = True
+    builder._share_masked_topk = False
     builder._row_capacity = padded
     builder._request_row_buffers = {}
     builder._pcp_request_state_indices = torch.empty(num_reqs, dtype=torch.int32)
@@ -628,7 +629,7 @@ def _make_prefill_case(
         req_id_per_token=torch.zeros(total_rows, dtype=torch.int32),
         query_start_loc=torch.tensor([actual_tokens], dtype=torch.int32),
         prefill_valid_token_mask=torch.tensor([[i < actual_tokens] for i in range(total_rows)]),
-        prefill=NS(host_staging_plan=NS(block_size=block_size)),
+        prefill=NS(host_staging_plan=NS(block_size=block_size), share_masked_topk=False),
         block_size=block_size,
     )
     query_ends = torch.tensor([1, 3] if num_decodes else [2], dtype=torch.int32)
@@ -638,6 +639,42 @@ def _make_prefill_case(
     pa_bsnd = Mock(return_value=torch.ones(2, 1, 8))
     monkeypatch.setattr(AscendSFAImpl, "_execute_sparse_flash_attention_process", pa_bsnd)
     return impl, meta, query_ends, key_lengths, pa_bsnd
+
+
+@pytest.mark.parametrize("mode", ["resident", "staged", "capture", "piecewise", "stride", "width"])
+def test_c8_unpadded_prefill_checks_runtime_once_per_forward(monkeypatch, mode):
+    from vllm_ascend.attention import sfa_hisparse
+
+    impl, meta, ends, lengths, attention = _make_prefill_case(
+        monkeypatch,
+        c8=True,
+        block_size=128,
+        stride_rows=128,
+        all_resident=mode != "staged",
+        num_decodes=1,
+        pad_tokens=0,
+        dtype=torch.float8_e4m3fn,
+    )
+    impl.topk = 8 if mode == "width" else 4
+    monkeypatch.setattr(impl, "_attention_physical", lambda query, *args, **kwargs: query)
+    meta.num_input_tokens = meta.num_actual_tokens
+    meta.prefill_valid_token_mask = None
+    graph = sfa_hisparse.CUDAGraphMode
+    context = Mock(return_value=NS(cudagraph_runtime_mode=graph.PIECEWISE if mode == "piecewise" else graph.NONE))
+    capturing = Mock(return_value=mode == "capture")
+    monkeypatch.setattr(sfa_hisparse, "get_forward_context", context)
+    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", capturing)
+    topk = torch.arange(24, dtype=torch.int32).view(3, 8)
+    topk = topk[:, ::2] if mode == "stride" else topk[:, :4]
+    impl._execute_sparse_flash_attention_process(
+        torch.zeros(3, 1, 8), torch.zeros(3, 1, 4), (), topk, meta, ends, lengths
+    )
+    selected = attention.call_args.args[3]
+    torch.testing.assert_close(selected, topk[1:, None])
+    assert (selected.data_ptr() == topk[1:].data_ptr()) == (mode in ("resident", "staged"))
+    assert impl.index_group.stage_prefill_rows.called == (mode in ("capture", "piecewise", "staged"))
+    context.assert_called_once()
+    assert capturing.call_count == (mode != "piecewise")
 
 
 @pytest.mark.parametrize("stride_rows", [128, 256, 576, 544, 528, 568])
