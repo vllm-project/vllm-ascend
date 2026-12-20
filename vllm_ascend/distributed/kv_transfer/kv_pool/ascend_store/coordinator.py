@@ -15,6 +15,7 @@ from vllm.v1.core.kv_cache_coordinator import replay_boundaries
 from vllm.v1.core.kv_cache_utils import BlockHash, BlockHashList, KVCacheBlock
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SingleTypeKVCacheManager
 from vllm.v1.kv_cache_interface import (
+    KVCacheGroup,
     KVCacheSpec,
     MambaSpec,
 )
@@ -22,9 +23,9 @@ from vllm.v1.kv_cache_interface import (
 from vllm_ascend.core.kv_cache_compat import (
     KVCacheGroupSpec,
     UniformTypeKVCacheSpecs,
-    get_group_layout,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import (
+    get_lookup_group_layout,
     infer_cacheable_group_ids,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_keys import (
@@ -126,7 +127,7 @@ class AscendStoreCoordinator:
 
     def __init__(
         self,
-        kv_cache_groups: list[KVCacheGroupSpec],
+        kv_cache_groups: Sequence[KVCacheGroup | KVCacheGroupSpec],
         scheduler_block_size: int,
         hash_block_size: int,
         group_block_sizes: list[int],
@@ -151,11 +152,6 @@ class AscendStoreCoordinator:
         # Internal capability resolved from Core's cache plan, never an extra
         # connector option. IO still addresses physical pages.
         self.enable_partial_hash_hits = enable_partial_hash_hits
-        self.mamba_group_ids = {
-            group_id
-            for group_id, group in enumerate(kv_cache_groups)
-            if isinstance(_unwrap_spec(get_group_layout(group)), MambaSpec)
-        }
         self.group_block_sizes = group_block_sizes
         self.group_cache_families = group_cache_families
         self.group_effective_block_sizes = list(group_block_sizes)
@@ -168,6 +164,9 @@ class AscendStoreCoordinator:
             )
 
         self._verify_and_split_kv_cache_groups()
+        self.mamba_group_ids = {
+            group_id for group_id, spec in enumerate(self.group_effective_specs) if isinstance(spec, MambaSpec)
+        }
         # Do not keep the coordinator alive through its cache while GC is frozen.
         self._cached_reachable_masks = lru_cache(maxsize=_REACHABLE_MASK_CACHE_SIZE)(
             partial(type(self)._reachable_masks, proxy(self))
@@ -182,7 +181,7 @@ class AscendStoreCoordinator:
         self.group_effective_specs: list[KVCacheSpec] = []
 
         for group_id, group in enumerate(self.kv_cache_groups):
-            spec = _unwrap_spec(get_group_layout(group))
+            spec = _unwrap_spec(get_lookup_group_layout(group))
             effective_spec = _copy_spec_with_block_size(spec, self.group_effective_block_sizes[group_id])
             self.group_effective_specs.append(effective_spec)
             if group_id not in self.cacheable_group_ids:

@@ -9,14 +9,16 @@ from dataclasses import dataclass
 from typing import Any
 
 from vllm.logger import logger
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, MambaSpec
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, KVCacheSpec, MambaSpec
 
 from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
     UniformTypeKVCacheSpecs,
+    _legacy_group_spec,
     get_group_layout,
 )
 from vllm_ascend.core.kv_cache_interface import is_prefix_cacheable
+from vllm_ascend.utils import vllm_version_is
 
 
 def is_kv_save_role(kv_role: str, save_decode_cache: bool) -> bool:
@@ -138,10 +140,26 @@ def _get_layer_compress_ratio(
     return compress_ratios[extract_layer_index(layer_name)]
 
 
+def get_lookup_groups(config: KVCacheConfig) -> Sequence[KVCacheGroup]:
+    """Use whole-model groups for lookup. Registration still uses the worker's local layers."""
+    if not vllm_version_is("0.35.0") and isinstance(config, KVCacheConfig) and config.global_kv_cache_groups:
+        return config.global_kv_cache_groups
+    return config.kv_cache_groups
+
+
+def get_lookup_group_layout(group) -> KVCacheSpec:
+    # Before vLLM #71176 each projected group retained its whole-model specs.
+    # An empty stage still needs a representative spec with the group's manager policy.
+    if isinstance(group, KVCacheGroup) and not group.kv_cache_specs and vllm_version_is("0.35.0"):
+        return _legacy_group_spec(group, group.distinct_specs[0])
+    return get_group_layout(group)
+
+
 def _get_group_spec_ratios(group: object) -> set[int | None]:
     if isinstance(group, KVCacheGroup):
         # Projected PP groups still need the whole group's physical layouts.
-        return {getattr(spec, "compress_ratio", None) for spec in group.kv_cache_specs.values()}
+        specs = group.distinct_specs if vllm_version_is("0.35.0") else group.kv_cache_specs.values()
+        return {getattr(spec, "compress_ratio", None) for spec in specs}
     kv_cache_spec = getattr(group, "kv_cache_spec", None)
     if kv_cache_spec is None:
         return set()
@@ -192,7 +210,7 @@ def uses_hybrid_kv_cache(scheduler_config: Any, kv_cache_groups: Sequence[Any] |
         kv_cache_groups
         and not getattr(scheduler_config, "disable_hybrid_kv_cache_manager", False)
         and len(kv_cache_groups) > 1
-        and any(not isinstance(get_group_layout(group), FullAttentionSpec) for group in kv_cache_groups)
+        and any(not isinstance(get_lookup_group_layout(group), FullAttentionSpec) for group in kv_cache_groups)
     )
 
 

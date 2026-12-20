@@ -21,12 +21,12 @@ from vllm_ascend.core.kv_cache_compat import (
     RSWASpec,
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
-    get_group_layout,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
     resolve_backend,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import (
+    get_lookup_group_layout,
     infer_cache_transfer_granularity,
     infer_cacheable_group_ids,
     infer_group_block_sizes,
@@ -126,7 +126,7 @@ class BaseKVPoolScheduler(ABC):
         self.swa_group_ids: set[int] = set()
         if kv_cache_groups is not None:
             for group_id in self.cacheable_group_ids:
-                layout = get_group_layout(kv_cache_groups[group_id])
+                layout = get_lookup_group_layout(kv_cache_groups[group_id])
                 specs = layout.kv_cache_specs.values() if isinstance(layout, UniformTypeKVCacheSpecs) else (layout,)
                 if any(isinstance(spec, (SlidingWindowSpec, RSWASpec)) for spec in specs):
                     self.swa_group_ids.add(group_id)
@@ -266,7 +266,7 @@ class BaseKVPoolScheduler(ABC):
 
         num_mamba_speculative_blocks_by_group: dict[int, int] = {}
         for group_id, kv_cache_group in enumerate(self.kv_cache_config.kv_cache_groups):
-            kv_cache_spec = get_group_layout(kv_cache_group)
+            kv_cache_spec = get_lookup_group_layout(kv_cache_group)
             if isinstance(kv_cache_spec, UniformTypeKVCacheSpecs):
                 kv_cache_spec = next(iter(kv_cache_spec.kv_cache_specs.values()))
             if not isinstance(kv_cache_spec, MambaSpec):

@@ -1345,6 +1345,54 @@ class TestLayerwiseAttentionSave(unittest.TestCase):
         self.assertFalse(worker.use_hybrid)
         self.assertEqual(worker._recurrent_layers, {0})
 
+    def test_pp_lookup_keeps_remote_mamba_group_without_registering_its_layers(self):
+        from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
+
+        from tests.ut.kvpp_utils import make_layer_cache_configs
+        from vllm_ascend.utils import vllm_version_is
+
+        layers = make_layer_cache_configs(
+            {
+                "model.layers.0.ple": LegacyMambaSpec(
+                    block_size=16, shapes=((8,),), dtypes=(torch.float32,), mamba_cache_mode="align", tp_replicated=True
+                ),
+                "model.layers.1.attn": FullAttentionSpec(
+                    block_size=16, num_kv_heads=1, head_size=8, dtype=torch.float32
+                ),
+            }
+        )
+        groups = [KVCacheGroup.from_layers({name: layer}) for name, layer in layers.items()]
+        local = {"model.layers.1.attn": layers["model.layers.1.attn"]}
+        if vllm_version_is("0.35.0"):
+            from vllm.v1.core.kv_cache_planning import _project_kv_cache_groups_to_worker
+
+            projected = _project_kv_cache_groups_to_worker(groups, local)
+        else:
+            projected = [group.for_layers(local) for group in groups]
+        cache = KVCacheConfig(
+            num_blocks=4,
+            kv_cache_tensors=[],
+            kv_cache_groups=projected,
+            hash_block_size=16,
+            cache_hit_alignment_tokens=16,
+        )
+        if not vllm_version_is("0.35.0"):
+            cache.global_kv_cache_groups = tuple(groups)
+
+        worker = make_worker(
+            self,
+            num_layers=1,
+            pp_rank=1,
+            pp_partition=(1, 1),
+            extra_config={"backend": "memcache"},
+            use_layerwise=True,
+            kv_cache_config=cache,
+        )
+        self.assertEqual(worker.cache_coordinator.mamba_group_ids, {0})
+        self.assertEqual(worker.group_uses_align_state, [True, False])
+        self.assertEqual(worker.kv_cache_config.kv_cache_groups[0].layer_names, [])
+        self.assertEqual(worker.physical_layer_to_group_layers, {0: [(1, 0)]})
+
     def test_pp_maps_global_mamba_layer_to_local_post_compute_save(self):
         from vllm_ascend.core.kv_cache_compat import UniformTypeKVCacheSpecs
 
