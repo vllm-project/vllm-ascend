@@ -188,6 +188,7 @@ class TestGLM53Store(unittest.TestCase):
                 self.assertEqual(worker.cacheable_group_ids, [0, 2, 3, 4])
                 self.assertEqual(scheduler.kv_cache_group_ids, [0, 1, 2, 3, 4])
                 self.assertEqual(worker.cache_transfer_granularity, 512)
+                scheduler._lookup_prefixes = None  # Exercise the worker RPC path.
                 for prompt_len, expected in ((512, 0), (1024, 512), (1025, 1024)):
                     scheduler.client = MagicMock()
                     scheduler.client.closed = False
