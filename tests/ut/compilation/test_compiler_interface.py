@@ -48,6 +48,7 @@ def _run_configure_backend(mode, capture_sizes, enable_super_kernel=False):
     ascend_compilation_config = SimpleNamespace(
         enable_static_kernel=True,
         enable_super_kernel=enable_super_kernel,
+        static_kernel_compile_jobs=None,
     )
     options = {}
 
@@ -111,7 +112,11 @@ def test_sym_range_covers_split_prefill_and_decode_grids():
             decode_cudagraph_capture_request_sizes=[16, 2048],
         ),
     )
-    ascend_compilation_config = SimpleNamespace(enable_static_kernel=True, enable_super_kernel=False)
+    ascend_compilation_config = SimpleNamespace(
+        enable_static_kernel=True,
+        enable_super_kernel=False,
+        static_kernel_compile_jobs=None,
+    )
     captured = {}
 
     def process_kwargs_options(config, payload):
@@ -169,12 +174,28 @@ def test_disable_static_kernel_compile_cache_forwarded_when_supported():
             cudagraph_capture_sizes=[1, 2],
         ),
     )
-    ascend_compilation_config = SimpleNamespace(enable_static_kernel=True, enable_super_kernel=False)
+    ascend_compilation_config = SimpleNamespace(
+        enable_static_kernel=True,
+        enable_super_kernel=False,
+        static_kernel_compile_jobs=None,
+    )
     captured: dict = {}
 
     def process_kwargs_options(config, payload):
         captured.clear()
         captured.update(payload["options"])
+
+    with (
+        patch("vllm_ascend.compilation.compiler_interface._compute_decode_cudagraph_batch_sizes", return_value=[1, 2]),
+        patch("vllm_ascend.compilation.compiler_interface.envs.VLLM_DISABLE_COMPILE_CACHE", False),
+    ):
+        _configure_backend(
+            SimpleNamespace(disable_static_kernel_compile_cache=False),
+            ascend_compilation_config,
+            vllm_config,
+            process_kwargs_options,
+        )
+        assert captured["disable_static_kernel_compile_cache"] is False
 
     with (
         patch("vllm_ascend.compilation.compiler_interface._compute_decode_cudagraph_batch_sizes", return_value=[1, 2]),

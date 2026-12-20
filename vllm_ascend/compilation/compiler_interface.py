@@ -144,9 +144,9 @@ def _configure_backend(
                 options["_vllm_aclnn_static_kernel_sym_range"] = _compute_decode_cudagraph_batch_sizes(vllm_config)
             if ascend_compilation_config.enable_super_kernel:
                 options["super_kernel_optimize"] = True
-            if envs.VLLM_DISABLE_COMPILE_CACHE and hasattr(config, "disable_static_kernel_compile_cache"):
-                options["disable_static_kernel_compile_cache"] = True
-            compile_jobs = getattr(ascend_compilation_config, "static_kernel_compile_jobs", None)
+            if hasattr(config, "disable_static_kernel_compile_cache"):
+                options["disable_static_kernel_compile_cache"] = envs.VLLM_DISABLE_COMPILE_CACHE
+            compile_jobs = ascend_compilation_config.static_kernel_compile_jobs
             if compile_jobs is not None:
                 if hasattr(config, "static_kernel_compile_jobs"):
                     options["static_kernel_compile_jobs"] = compile_jobs

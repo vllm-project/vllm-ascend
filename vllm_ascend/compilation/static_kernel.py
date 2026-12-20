@@ -77,7 +77,7 @@ def prepare_static_kernels(forward_fn: Callable[[CUDAGraphMode], None], config: 
         "super_kernel_optimize": config.enable_super_kernel,
         "disable_static_kernel_compile_cache": envs.VLLM_DISABLE_COMPILE_CACHE,
     }
-    compile_jobs = getattr(config, "static_kernel_compile_jobs", None)
+    compile_jobs = config.static_kernel_compile_jobs
     if compile_jobs is not None:
         options["static_kernel_compile_jobs"] = compile_jobs
     forward_started = False

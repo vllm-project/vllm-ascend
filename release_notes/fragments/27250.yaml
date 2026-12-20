@@ -1,0 +1,4 @@
+pr: 27250
+entries:
+  - category: config
+    text: Added optional `static_kernel_compile_jobs` to `additional_config.ascend_compilation_config` to bound per-worker `op_compiler` concurrency when running multiple co-located static-kernel instances, and consistently forwarded `VLLM_DISABLE_COMPILE_CACHE` to `npugraph_ex` graph compilation.
