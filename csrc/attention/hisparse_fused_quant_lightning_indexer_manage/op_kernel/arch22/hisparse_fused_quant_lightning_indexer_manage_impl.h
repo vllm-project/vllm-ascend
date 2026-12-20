@@ -123,7 +123,8 @@ __aicore__ inline void PrepareMetadata(
     __gm__ uint8_t *firstFillAddr, __gm__ uint8_t *entriesAddr, __gm__ uint8_t *poolAddr,
     __gm__ uint8_t *lengthAddr, __gm__ uint8_t *capacityAddr, __gm__ uint8_t *stateAddr,
     __gm__ uint8_t *offloadStartAddr, __gm__ uint8_t *offloadBitmapAddr,
-    const HisparseFusedQuantLightningIndexerManageTilingData *tilingData, uint32_t batchSize, TPipe &pipe)
+    const HisparseFusedQuantLightningIndexerManageTilingData *tilingData, uint32_t batchSize, TPipe &pipe,
+    bool clearResidentMap = true)
 {
     GlobalTensor<int32_t> resident, hot, queryEnds, keyLengths, firstFill, entries, pool;
     GlobalTensor<int32_t> lengths, capacities, states, offloadStarts;
@@ -190,7 +191,8 @@ __aicore__ inline void PrepareMetadata(
                 length = offloaded.count * k;
                 if (length == 0U) {
                     state = HisparseLIMQuantConfig::REQUEST_STATE_NON_OFFLOAD;
-                    if (fill == 1) {
+                    // QLIH defers all persistent map changes to FE.
+                    if (clearResidentMap && fill == 1) {
                         auto rowSlots = pool[uint64_t(row) * tilingData->cacheSlotsSize];
                         InitGlobalMemory(rowSlots, tilingData->cacheSlotsSize, INT32_MIN);
                     }

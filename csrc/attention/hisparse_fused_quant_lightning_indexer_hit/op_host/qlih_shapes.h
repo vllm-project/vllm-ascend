@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include "../op_kernel/qli_v2_contract.h"
+#include "../op_kernel/qlih_tiling.h"
 
 namespace qlih {
 enum Input : size_t {

@@ -1,7 +1,12 @@
 #pragma once
 #include <cstdint>
 
-// Shared layout for the A5 host tiler and AI Core kernel.
+namespace qlih {
+// One bit per logical KV page in the arch22 fill planner's UB.
+constexpr uint32_t ARCH22_PAGE_WORDS = 2048;
+} // namespace qlih
+
+// Shared layout for the host tiler and AI Core kernel.
 struct QlihTilingData {
     uint32_t usedCoreNum;
     uint32_t batchSize;

@@ -184,8 +184,14 @@ inline void npu_hisparse_fused_quant_lightning_indexer_manage(
 
 namespace vllm_ascend {
 
-// The caller preallocates the six outputs and the persistent pool.
-inline void npu_hisparse_fused_quant_lightning_indexer_manage(
+// QLIM and QLIH use the same packed INT8 inputs and six plan outputs.
+// Return the normalized strides so a single-page view can have any outer stride.
+struct HisparseIndexStrides {
+  int64_t key;
+  int64_t scale;
+};
+
+inline HisparseIndexStrides check_hisparse_fused_quant_lightning_indexer_manage(
     const at::Tensor& index_weights, const at::Tensor& query_dequant_scale,
     const at::Tensor& query, const at::Tensor& index_key_dequant_scale,
     const at::Tensor& index_key_cache, const at::Tensor& index_block_table,
@@ -194,10 +200,10 @@ inline void npu_hisparse_fused_quant_lightning_indexer_manage(
     const at::Tensor& actual_seq_lengths_query,
     const at::Tensor& actual_seq_lengths_key,
     const at::Tensor& num_valid_rows, const at::Tensor& is_first_fill,
-    const at::Tensor& req_pool_entries, at::Tensor cache_slots_pool,
-    at::Tensor topk_src_ids, at::Tensor topk_dst_slots,
-    at::Tensor topk_miss_counts, at::Tensor miss_src_ids,
-    at::Tensor miss_dst_slots, at::Tensor miss_counts) {
+    const at::Tensor& req_pool_entries, const at::Tensor& cache_slots_pool,
+    const at::Tensor& topk_src_ids, const at::Tensor& topk_dst_slots,
+    const at::Tensor& topk_miss_counts, const at::Tensor& miss_src_ids,
+    const at::Tensor& miss_dst_slots, const at::Tensor& miss_counts) {
   constexpr int64_t kTopK = HisparseLIMQuantConfig::TOPK;
   constexpr int64_t kMissCapacity = HisparseLIMQuantConfig::MISS_CAPACITY;
   constexpr int64_t kBlockSize = HisparseLIMQuantConfig::CACHE_BLOCK_SIZE;
@@ -206,7 +212,6 @@ inline void npu_hisparse_fused_quant_lightning_indexer_manage(
                    query.size(1) == HisparseLIMQuantConfig::QUERY_HEADS_LARGE) &&
                   query.size(2) == HisparseLIMQuantConfig::HEAD_DIM && query.size(0) > 0,
               "LIM-QUANT query must be [T, H, 128], H=32 or 64 and T>0.");
-  TORCH_CHECK(query.device().is_privateuseone(), "LIM-QUANT tensors must be on NPU.");
   const int64_t total_queries = query.size(0);
   TORCH_CHECK(index_weights.dim() == 2 && index_weights.size(0) == total_queries &&
                   index_weights.size(1) == query.size(1),
@@ -304,7 +309,31 @@ inline void npu_hisparse_fused_quant_lightning_indexer_manage(
     TORCH_CHECK(tensor.device() == device, "all LIM-QUANT tensors must be on the same NPU.");
     TORCH_CHECK(tensor.is_contiguous(), "all LIM-QUANT tensors except key and key-scale must be contiguous.");
   }
+  return {key_stride, scale_stride};
+}
 
+inline void npu_hisparse_fused_quant_lightning_indexer_manage(
+    const at::Tensor& index_weights, const at::Tensor& query_dequant_scale,
+    const at::Tensor& query, const at::Tensor& index_key_dequant_scale,
+    const at::Tensor& index_key_cache, const at::Tensor& index_block_table,
+    int64_t kv_block_size, int64_t resident_hot_block_null_value,
+    const at::Tensor& resident_block_table, const at::Tensor& hot_block_table,
+    const at::Tensor& actual_seq_lengths_query,
+    const at::Tensor& actual_seq_lengths_key,
+    const at::Tensor& num_valid_rows, const at::Tensor& is_first_fill,
+    const at::Tensor& req_pool_entries, at::Tensor cache_slots_pool,
+    at::Tensor topk_src_ids, at::Tensor topk_dst_slots,
+    at::Tensor topk_miss_counts, at::Tensor miss_src_ids,
+    at::Tensor miss_dst_slots, at::Tensor miss_counts) {
+  TORCH_CHECK(query.device().is_privateuseone(), "LIM-QUANT tensors must be on NPU.");
+  const auto strides = check_hisparse_fused_quant_lightning_indexer_manage(
+      index_weights, query_dequant_scale, query, index_key_dequant_scale, index_key_cache,
+      index_block_table, kv_block_size, resident_hot_block_null_value, resident_block_table,
+      hot_block_table, actual_seq_lengths_query, actual_seq_lengths_key, num_valid_rows,
+      is_first_fill, req_pool_entries, cache_slots_pool, topk_src_ids, topk_dst_slots,
+      topk_miss_counts, miss_src_ids, miss_dst_slots, miss_counts);
+  const int64_t key_stride = strides.key;
+  const int64_t scale_stride = strides.scale;
   const c10_npu::OptionalNPUGuard guard(query.device());
   const int64_t weight_stride = index_weights.stride(0);
   EXEC_NPU_CMD(aclnnHisparseFusedQuantLightningIndexerManage,

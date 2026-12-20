@@ -9,10 +9,42 @@
 #define __aicore__
 #define __gm__
 #include "hisparse_fused_quant_lightning_indexer_hit/op_kernel/qlih_schedule.h"
+#define __ubuf__
+#include "hisparse_fused_quant_lightning_indexer_hit/op_kernel/qlih_arch22_plan.h"
+#undef __ubuf__
 #undef __gm__
 #undef __aicore__
 
+// Two overlapping routes, one all-hit route and an independent miss.
+// The FE list includes a hit on a different route and a duplicate slot.
+static void TestArch22Merge() {
+  using namespace qlih22;
+  std::vector<int32_t> src(kUnion, -1), slots(kUnion, -1), ids(kUnion), dest(kUnion);
+  src[0] = 100;
+  src[1] = src[kTop] = 300;
+  src[kTop + 1] = 500;
+  src[3 * kTop] = 200;
+  slots[2 * kTop] = 3;
+  slots[2 * kTop + 1] = 7;
+  uint32_t used[2]{}, previous[2]{0xFFFFFFFFu, 0xFFFFFFFEu};
+  int32_t candidates[] = {3, 5, 5, 7, 63};
+  Merge merge{src.data(), slots.data(), ids.data(), dest.data(), used, previous,
+              candidates, {2, 2, 0, 1}, 4,          64,          5,    61};
+  assert(merge.MarkHits(64));
+  int n = merge.MergePrefixes(512);
+  assert(n == 4 && ids[0] == 100 && ids[1] == 200 && ids[2] == 300 && ids[3] == 500);
+  assert(merge.AssignSteady(n));
+  merge.ResolveRanks();
+  assert(slots[0] == 5 && slots[3 * kTop] == 63);
+  assert(slots[1] == 32 && slots[kTop] == 32 && slots[kTop + 1] == 61);
+  assert(slots[2 * kTop] == 3 && slots[2 * kTop + 1] == 7);
+  assert(used[0] == 0xA8u && used[1] == 0xA0000001u);
+  src[1] = 99;
+  assert(merge.MergePrefixes(512) == -1);
+}
+
 int main() {
+  TestArch22Merge();
   namespace fe = hisparse::fe;
   QlihTilingData t{};
   t.poolSize = 4;

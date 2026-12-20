@@ -57,7 +57,10 @@ void hit(const at::Tensor& index_weights, const at::Tensor& query_dequant_scale,
          at::Tensor topk_src_ids, at::Tensor topk_dst_slots, at::Tensor topk_miss_counts,
          at::Tensor miss_src_ids, at::Tensor miss_dst_slots, at::Tensor miss_counts,
          int64_t stage, const std::optional<at::Tensor>& slot_src_pool) {
-  // FP8 layout, prefix-sum query lengths and six output layouts match QLIM.
+  // Share QLIM's per-architecture dtype, layout and stride validation.
+#ifndef VLLM_HISPARSE_LIM_ARCH35
+  [[maybe_unused]] const auto strides =
+#endif
   vllm_ascend::check_hisparse_fused_quant_lightning_indexer_manage(
       index_weights, query_dequant_scale, query, index_key_dequant_scale,
       index_key_cache, index_block_table, kv_block_size, resident_hot_block_null_value,
@@ -66,6 +69,11 @@ void hit(const at::Tensor& index_weights, const at::Tensor& query_dequant_scale,
       topk_dst_slots, topk_miss_counts, miss_src_ids, miss_dst_slots, miss_counts);
   const auto device = query.device();
   const auto batch = index_block_table.size(0);
+#ifndef VLLM_HISPARSE_LIM_ARCH35
+  TORCH_CHECK(stage == 0, "A3 INT8 QLIH supports only stage=0 (full selection and allocation).");
+  TORCH_CHECK(cache_slots_pool.size(1) <= 32LL * qlih::ARCH22_PAGE_WORDS * kv_block_size,
+              "A3 QLIH supports at most 65536 logical KV pages per request.");
+#endif
   check_state(device, batch, cache_slots_pool.size(0), cache_slots_pool.size(1),
               snapshot, score_keys, used_slot_bitmap, row_state, evict_slots, evict_counts, stage);
   TORCH_CHECK(query.size(0) <= batch * qlih::MAX_ROUTES, "QLIH supports up to four queries per row.");
@@ -89,9 +97,15 @@ void hit(const at::Tensor& index_weights, const at::Tensor& query_dequant_scale,
         req_pool_entries, cache_slots_pool, req_epochs, row_state, evict_slots,
         evict_counts, used_slot_bitmap, reverse_input, score_keys, snapshot, topk_src_ids,
         topk_dst_slots, topk_miss_counts, miss_src_ids, miss_dst_slots, miss_counts);
+#ifdef VLLM_HISPARSE_LIM_ARCH35
     const int64_t key_stride = index_key_cache.stride(0);
     const int64_t scale_stride = index_key_dequant_scale.stride(0);
     const int64_t weight_stride = index_weights.stride(0);
+#else
+    const int64_t key_stride = strides.key;
+    const int64_t scale_stride = strides.scale;
+    const int64_t weight_stride = index_weights.size(1);
+#endif
     // Previous usage is read before overwriting the same bitmap. No other
     // persistent state is modified until FE consumes this step's plan.
     static const vllm_ascend::hisparse::OrderedOp launch("aclnnHisparseFusedQuantLightningIndexerHit");

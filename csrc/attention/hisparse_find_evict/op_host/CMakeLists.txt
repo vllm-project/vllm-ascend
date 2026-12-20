@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-if (NOT "ascend950" IN_LIST ASCEND_COMPUTE_UNIT)
+if (NOT "ascend910_93" IN_LIST ASCEND_COMPUTE_UNIT AND NOT "ascend950" IN_LIST ASCEND_COMPUTE_UNIT)
     return()
 endif()
 add_op_to_compiled_list()

@@ -31,7 +31,9 @@ using namespace LIMtpC8ServiceVec;
 constexpr uint32_t BASE_TOPK = 2048;
 constexpr uint32_t LD_PARAM_NUM = 16;
 constexpr uint32_t EXACT_PACKED_SOURCE_TOKENS = 1U << PACKED_SOURCE_BITS;
+#ifndef HISPARSE_QLIH_ARCH22_KERNEL
 constexpr uint32_t MTP_THRESHOLD_STRIDE = 8U;
+#endif
 constexpr uint32_t MTP_ROUTE_COUNT_STRIDE = 8U;
 constexpr uint32_t MTP_MISS_KEY_BASE_BITS = 0x40000000U;
 
@@ -100,10 +102,14 @@ protected:
     GlobalTensor<uint32_t> offloadStartsGm;
     GlobalTensor<uint32_t> offloadBitmapGm;
     GlobalTensor<int32_t> cacheTokensGm;
+#ifdef HISPARSE_QLIH_ARCH22_KERNEL
+    GlobalTensor<uint16_t> scoreKeysGm_;
+#else
     GlobalTensor<float> unionPair0Gm;
     GlobalTensor<float> unionPair1Gm;
     GlobalTensor<float> scoreScratchGm;
     GlobalTensor<float> thresholdScratchGm;
+#endif
     GlobalTensor<int32_t> routeMissCountsGm;
     // =================================常量区=================================
 
@@ -161,7 +167,9 @@ private:
 
     struct LIMtpC8Common::ConstInfo constInfo_;
     uint32_t cacheSlotsSize_ = 0;
+#ifndef HISPARSE_QLIH_ARCH22_KERNEL
     uint32_t scoreStride_ = 0;
+#endif
     uint32_t batchSize_ = 0;
     static constexpr uint32_t BITMAP_WINDOW_WORDS = MtpC8Workspace::OFFLOAD_BITMAP_WINDOW_WORDS;
     uint32_t bitmapStride_ = 0;
@@ -285,10 +293,12 @@ __aicore__ inline void LIVectorMtpC8<LIT>::InitParams(const struct LIMtpC8Common
     cacheSlotsSize_ = tilingData->cacheSlotsSize;
     bitmapStride_ = MtpC8Workspace::OffloadBitmapStride(cacheSlotsSize_, tilingData->kvBlockSize);
     kvBlockShift_ = 63U - AscendC::ScalarCountLeadingZero(static_cast<uint64_t>(tilingData->kvBlockSize));
+#ifndef HISPARSE_QLIH_ARCH22_KERNEL
     // Match the uint32 stride used by the eviction reader.  The generic
     // uint64 CeilDiv path produced a zero stride on Ascend910_93.
     const uint32_t scoreBlock = static_cast<uint32_t>(s2BaseSize_);
     scoreStride_ = ((tilingData->s2Size + scoreBlock - 1U) / scoreBlock) * scoreBlock;
+#endif
 
     // group ub 切分因子当前按照UB空间强制为16
     groupInner_ = 16;
@@ -334,10 +344,17 @@ LIVectorMtpC8<LIT>::InitVec1GlobalTensor(GlobalTensor<MM1_OUT_T> mm1ResGm, Globa
     this->batchSize_ = batchSize;
     offloadBitmapGm.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t *>(offloadBitmap));
     cacheTokensGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(cacheTokens));
+#ifdef HISPARSE_QLIH_ARCH22_KERNEL
+    (void)unionPair0;
+    (void)unionPair1;
+    (void)thresholdScratch;
+    scoreKeysGm_.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t *>(scoreScratch));
+#else
     this->unionPair0Gm.SetGlobalBuffer((__gm__ float *)unionPair0);
     this->unionPair1Gm.SetGlobalBuffer((__gm__ float *)unionPair1);
     this->scoreScratchGm.SetGlobalBuffer((__gm__ float *)scoreScratch);
     this->thresholdScratchGm.SetGlobalBuffer((__gm__ float *)thresholdScratch);
+#endif
     this->routeMissCountsGm.SetGlobalBuffer((__gm__ int32_t *)routeMissCounts);
 }
 
@@ -826,6 +843,14 @@ __aicore__ inline void LIVectorMtpC8<LIT>::DecodeTopkHitMiss(
     }
     const uint32_t routeMissCount = low;
     const uint32_t route = static_cast<uint32_t>(outputOffset / BASE_TOPK);
+#ifdef HISPARSE_QLIH_ARCH22_KERNEL
+    // QLIH joins the public source rows directly, without QLIM's pair scratch.
+    (void)routeInBatch;
+    (void)routeCount;
+    if (validCount == BASE_TOPK) {
+        SetWaitFlag<HardEvent::V_MTE3>(HardEvent::V_MTE3);
+    }
+#else
     const uint64_t pairOffset = static_cast<uint64_t>(batch) * BASE_TOPK * 4U +
                                 (routeInBatch % 2U) * BASE_TOPK * 2U;
     const bool publishMissPairs = batch < batchSize_ && routeCount >= 1U && routeCount <= 4U &&
@@ -854,6 +879,7 @@ __aicore__ inline void LIVectorMtpC8<LIT>::DecodeTopkHitMiss(
                                   routeMissCount * 2U);
         }
     }
+#endif
     if (validCount < BASE_TOPK) {
         SetWaitFlag<HardEvent::S_MTE3>(HardEvent::S_MTE3);
         SetWaitFlag<HardEvent::V_MTE3>(HardEvent::V_MTE3);
@@ -999,6 +1025,56 @@ __aicore__ inline void LIVectorMtpC8<LIT>::ProcessVec0(const LIMtpC8Common::RunI
     outQueue_.FreeTensor(resUb);
 }
 
+#ifdef HISPARSE_QLIH_ARCH22_KERNEL
+// Use three disjoint 4 KiB lanes of the existing 32 KiB sort workspace.
+// Leave both the full-precision TopK input and its long-index tags intact.
+__aicore__ inline void PublishQlihScoreKeys(const GlobalTensor<uint16_t> &dst,
+                                           const LocalTensor<float> &scores,
+                                           const LocalTensor<float> &sortScratch, uint32_t count)
+{
+    constexpr uint32_t TILE = MtpC8Workspace::S2_BASE_SIZE;
+    static_assert(3U * TILE * sizeof(int16_t) <= 4U * BASE_TOPK * sizeof(float));
+    LocalTensor<int16_t> bits = sortScratch.ReinterpretCast<int16_t>();
+    LocalTensor<int16_t> mask = bits[TILE];
+    LocalTensor<int16_t> tmp = bits[2U * TILE];
+    Cast(bits.ReinterpretCast<bfloat16_t>(), scores, RoundMode::CAST_ROUND, count);
+    PipeBarrier<PIPE_V>();
+
+    // Match A5 Bf16ToSortable. The sign of ~(x - n) & (x - n - 1)
+    // selects x == n. Replace 0x7fc0 with 0xffff so its key becomes zero.
+    Adds(mask, bits, static_cast<int16_t>(-0x7fc0), count);
+    Adds(tmp, bits, static_cast<int16_t>(-0x7fc1), count);
+    PipeBarrier<PIPE_V>();
+    Not(mask, mask, count);
+    PipeBarrier<PIPE_V>();
+    And(mask, mask, tmp, count);
+    PipeBarrier<PIPE_V>();
+    ShiftRight(mask, mask, static_cast<int16_t>(15), count);
+    PipeBarrier<PIPE_V>();
+    Or(bits, bits, mask, count);
+    PipeBarrier<PIPE_V>();
+
+    // Negative values flip all bits and nonnegative values flip only
+    // the sign bit. Use (a | b) & ~(a & b) for XOR on arch22.
+    ShiftRight(mask, bits, static_cast<int16_t>(15), count);
+    Duplicate(tmp, static_cast<int16_t>(-32768), count);
+    PipeBarrier<PIPE_V>();
+    Or(mask, mask, tmp, count);
+    PipeBarrier<PIPE_V>();
+    Or(tmp, bits, mask, count);
+    PipeBarrier<PIPE_V>();
+    And(mask, bits, mask, count);
+    PipeBarrier<PIPE_V>();
+    Not(mask, mask, count);
+    PipeBarrier<PIPE_V>();
+    And(bits, tmp, mask, count);
+    SetWaitFlag<HardEvent::V_MTE3>(HardEvent::V_MTE3);
+    LIMtpC8ServiceVec::CopyOut(dst, bits.ReinterpretCast<uint16_t>(), count);
+    // DataCopyPad publishes just the causal tail. Sort immediately reuses UB.
+    SetWaitFlag<HardEvent::MTE3_V>(HardEvent::MTE3_V);
+}
+#endif
+
 template <typename LIT>
 __aicore__ inline void LIVectorMtpC8<LIT>::ProcessVec(const LIMtpC8Common::RunInfo &info)
 {
@@ -1038,7 +1114,9 @@ __aicore__ inline void LIVectorMtpC8<LIT>::ProcessVec(const LIMtpC8Common::RunIn
     const int32_t requestState = requestStateGm.GetValue(info.bIdx);
     const bool contiguousCache = UsesContiguousCache(requestState);
     const bool packedSlots = contiguousCache || UsesMixedCache(requestState);
+#ifndef HISPARSE_QLIH_ARCH22_KERNEL
     const bool mixedSteady = requestState == HisparseLIMQuantConfig::REQUEST_STATE_MIXED_STEADY;
+#endif
     const int32_t offloadStart = contiguousCache ? offloadStartsGm.GetValue(info.bIdx) : 0;
     const int32_t offloadEnd = contiguousCache ? offloadStart + offloadLengthsGm.GetValue(info.bIdx) : 0;
     const bool hasLongIndexTag = packedSlots && info.actS2Size > EXACT_PACKED_SOURCE_TOKENS;
@@ -1064,7 +1142,9 @@ __aicore__ inline void LIVectorMtpC8<LIT>::ProcessVec(const LIMtpC8Common::RunIn
     // Each AIV has at most two routes per tile and a raw-score buffer for each.
     static_assert(MtpC8Workspace::S1_BASE_SIZE <= 4,
                   "Deferred score writes require one raw-score buffer per AIV route");
+#ifndef HISPARSE_QLIH_ARCH22_KERNEL
     bool scoreWritePending = false;
+#endif
     for (int innerS1Idx = 0; innerS1Idx < cuS1ProcNumPerAiv; innerS1Idx++) {
         ++cuRealAcSeq;
         int32_t cuS2Len = cuBaseS2Idx + s2BaseSize_ >= cuRealAcSeq ? cuRealAcSeq - cuBaseS2Idx : s2BaseSize_;
@@ -1108,6 +1188,7 @@ __aicore__ inline void LIVectorMtpC8<LIT>::ProcessVec(const LIMtpC8Common::RunIn
                 TagLongIndex(sortScoreUb, cuBaseS2Idx, cuS2Len);
             }
 
+#ifndef HISPARSE_QLIH_ARCH22_KERNEL
             // Raw scores are consumed only by offload eviction.  Avoid the
             // full L-float GM write for state=-3.
             const uint64_t routeIndex =
@@ -1124,7 +1205,18 @@ __aicore__ inline void LIVectorMtpC8<LIT>::ProcessVec(const LIMtpC8Common::RunIn
                     reduceOutInner[scratchStart - cuBaseS2Idx], scratchEnd - scratchStart);
                 scoreWritePending = true;
             }
+#endif
             LocalTensor<float> tmpSortBuf = outQueue_.AllocTensor<float>();
+#ifdef HISPARSE_QLIH_ARCH22_KERNEL
+            // FE indexes [batch, 4, sourceCapacity], even for ragged TND
+            // rows and initial fill. Copy before Sort borrows tmpSortBuf.
+            constexpr uint32_t SCORE_ROUTES = 4U;
+            if (static_cast<uint32_t>(cuS1Idx) < SCORE_ROUTES) {
+                const uint64_t row = static_cast<uint64_t>(info.bIdx) * SCORE_ROUTES + cuS1Idx;
+                PublishQlihScoreKeys(scoreKeysGm_[row * cacheSlotsSize_ + cuBaseS2Idx],
+                                     reduceOutInner, tmpSortBuf, static_cast<uint32_t>(cuS2Len));
+            }
+#endif
             if (info.actS1Size > 4) {
                 // info.actS1Size > 4 则单个vector核内处理的 s1>2，缓存方案无法处理
                 // The in-place SortAll overload consumes [score, source-id].
@@ -1182,6 +1274,7 @@ __aicore__ inline void LIVectorMtpC8<LIT>::ProcessVec(const LIMtpC8Common::RunIn
                     SetWaitFlag<HardEvent::V_S>(HardEvent::V_S);
                     LocalTensor<float> valueULocal = outQueue_.AllocTensor<float>();
                     if (packedSlots) {
+#ifndef HISPARSE_QLIH_ARCH22_KERNEL
                         if (requestState == HisparseLIMQuantConfig::REQUEST_STATE_STEADY || mixedSteady) {
                             valueULocal.SetValue(
                                 0U, globalTopkUb_[innerS1Idx * BASE_TOPK * 2]
@@ -1194,6 +1287,7 @@ __aicore__ inline void LIVectorMtpC8<LIT>::ProcessVec(const LIMtpC8Common::RunIn
                                 valueULocal, {1, static_cast<uint16_t>(sizeof(float)), 0, 0});
                             SetWaitFlag<HardEvent::MTE3_V>(HardEvent::MTE3_V);
                         }
+#endif
                         SortTopkBySlotIndex(globalTopkUb_[innerS1Idx * BASE_TOPK * 2], valueULocal,
                                             hasLongIndexTag, LIMtpC8Common::Min<uint32_t>(cuRealAcSeq, BASE_TOPK));
                     }
@@ -1279,11 +1373,13 @@ __aicore__ inline void LIVectorMtpC8<LIT>::ProcessVec(const LIMtpC8Common::RunIn
         }
     }
 
+#ifndef HISPARSE_QLIH_ARCH22_KERNEL
     // Drain after TopK so the next tile can reuse both buffers and the
     // subsequent cross-core eviction stage can read the published scores.
     if (scoreWritePending) {
         SetWaitFlag<HardEvent::MTE3_V>(HardEvent::MTE3_V);
     }
+#endif
 
     // BNSD场景无效S1 输出-1
     if (LAYOUT_T == LI_LAYOUT::BSND) {
@@ -1481,6 +1577,7 @@ __aicore__ inline void LIVectorMtpC8<LIT>::ProcessLD()
         LocalTensor<uint32_t> outIdxUb = ldOutIdxBuf_.Get<uint32_t>();
         if (!constInfo_.returnValue) {
             const int32_t requestState = requestStateGm.GetValue(bIdx);
+#ifndef HISPARSE_QLIH_ARCH22_KERNEL
             if (requestState == HisparseLIMQuantConfig::REQUEST_STATE_STEADY ||
                 requestState == HisparseLIMQuantConfig::REQUEST_STATE_MIXED_STEADY) {
                 SetWaitFlag<HardEvent::V_S>(HardEvent::V_S);
@@ -1497,6 +1594,7 @@ __aicore__ inline void LIVectorMtpC8<LIT>::ProcessLD()
                     {1, static_cast<uint16_t>(sizeof(float)), 0, 0});
                 SetWaitFlag<HardEvent::MTE3_V>(HardEvent::MTE3_V);
             }
+#endif
             if (requestState != HisparseLIMQuantConfig::REQUEST_STATE_NON_OFFLOAD) {
                 SortTopkBySlotIndex(curValueIdxUb, tmpUb, hasLongIndexTag,
                                     LIMtpC8Common::Min<uint32_t>(s2ActSeq, BASE_TOPK));

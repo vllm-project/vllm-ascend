@@ -7,6 +7,9 @@
 #include "qlih_shapes.h"
 #include "register/op_impl_registry.h"
 #include "tiling/platform/platform_ascendc.h"
+#ifdef VLLM_HISPARSE_QLIH_ARCH22
+#include "../../hisparse_fused_quant_lightning_indexer_manage/op_kernel/arch22/hisparse_fused_quant_lightning_indexer_manage_workspace.h"
+#endif
 
 namespace optiling {
 namespace {
@@ -24,8 +27,12 @@ bool Matches(const gert::Shape &shape, std::initializer_list<int64_t> dims)
 
 bool ReadShapes(gert::TilingContext *context, QlihTilingData &data)
 {
+#ifdef VLLM_HISPARSE_QLIH_ARCH22
+    constexpr ge::DataType quantTypes[] = {ge::DT_BF16, ge::DT_FLOAT16, ge::DT_INT8, ge::DT_FLOAT16, ge::DT_INT8};
+#else
     constexpr ge::DataType quantTypes[] = {ge::DT_BF16, ge::DT_FLOAT, ge::DT_FLOAT8_E4M3FN,
                                           ge::DT_FLOAT, ge::DT_FLOAT8_E4M3FN};
+#endif
     for (size_t i = 0; i < INPUT_COUNT; ++i) {
         const auto *desc = context->GetInputDesc(i);
         if (!desc || !context->GetInputShape(i) ||
@@ -122,8 +129,27 @@ bool ReadAttrs(gert::TilingContext *context, QlihTilingData &data)
     data.scaleStride = static_cast<uint32_t>(*scale);
     data.weightStride = static_cast<uint32_t>(*weight);
     data.stage = static_cast<uint32_t>(*stage);
+#ifdef VLLM_HISPARSE_QLIH_ARCH22
+    if (data.sourceCapacity > 32ULL * ARCH22_PAGE_WORDS * data.kvBlockSize) return false;
+    // The arch22 TopK implementation reads packed [T,H] weights.
+    if (data.totalQueryRows > 1 && data.weightStride != data.indexHeads) return false;
+#endif
     return true;
 }
+
+#ifdef VLLM_HISPARSE_QLIH_ARCH22
+// Pair0 holds per-route hit maps. Counts can start at Pair1 because Hit
+// publishes scores directly to the caller and needs no QLIM sort scratch.
+uint64_t Arch22WorkspaceBytes(const QlihTilingData &data)
+{
+    const uint64_t rows = data.totalQueryRows;
+    const uint64_t batch = data.batchSize;
+    const uint64_t counts = MtpC8Workspace::Pair1Offset(data.usedCoreNum, data.indexHeads, batch);
+    return counts + rows * MtpC8Workspace::ROUTE_COUNT_STRIDE * sizeof(int32_t) +
+        MtpC8Workspace::METADATA_FIELDS * MtpC8Workspace::MetadataStride(batch) * sizeof(int32_t) +
+        batch * MtpC8Workspace::OffloadBitmapStride(data.sourceCapacity, data.kvBlockSize) * sizeof(uint32_t);
+}
+#endif
 
 ge::graphStatus TileHit(gert::TilingContext *context)
 {
@@ -133,6 +159,21 @@ ge::graphStatus TileHit(gert::TilingContext *context)
     if (!data || !workspace || !ReadShapes(context, *data) || !ReadAttrs(context, *data))
         return ge::GRAPH_FAILED;
     platform_ascendc::PlatformAscendC platform(context->GetPlatformInfo());
+#ifdef VLLM_HISPARSE_QLIH_ARCH22
+    if (data->stage != 0) return ge::GRAPH_FAILED;
+    const uint32_t aic = platform.GetCoreNumAic();
+    const uint32_t aiv = platform.GetCoreNumAiv();
+    // Some A3 platforms report the shared arch22 family ID, as in QLIM.
+    // The build and operator registration still target ascend910_93 only.
+    const auto soc = platform.GetSocVersion();
+    if ((soc != platform_ascendc::SocVersion::ASCEND910_93 &&
+         soc != platform_ascendc::SocVersion::ASCEND910B) || !aic || !aiv)
+        return ge::GRAPH_FAILED;
+    data->usedCoreNum = platform.CalcTschBlockDim(std::min(aiv, 2U * aic), aic, aiv);
+    if (!data->usedCoreNum) return ge::GRAPH_FAILED;
+    workspace[0] = platform.GetLibApiWorkSpaceSize() + Arch22WorkspaceBytes(*data);
+    context->SetBlockDim(data->usedCoreNum);
+#else
     const uint32_t cores = std::min<uint32_t>(platform.GetCoreNumAic(), platform.GetCoreNumAiv() / 2U);
     if (cores == 0U) return ge::GRAPH_FAILED;
     data->usedCoreNum = cores;
@@ -144,6 +185,7 @@ ge::graphStatus TileHit(gert::TilingContext *context)
     // 256 KiB UB minus 32 KiB SIMT DCache and 8 KiB runtime storage.
     if (context->SetLocalMemorySize(UB_BYTES) != ge::GRAPH_SUCCESS)
         return ge::GRAPH_FAILED;
+#endif
     return ge::GRAPH_SUCCESS;
 }
 
