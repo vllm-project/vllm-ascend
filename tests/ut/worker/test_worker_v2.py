@@ -528,8 +528,7 @@ class TestNPUWorkerV2(TestBase):
             patch("vllm_ascend.worker.worker.get_ascend_config", return_value=ascend_config),
             patch("vllm_ascend.worker.worker.get_current_hardware_profile") as profile,
             patch("vllm_ascend.worker.worker.set_random_seed"),
-            # 2 GiB free against the 16 GiB headroom: an eighth fits.
-            patch.object(torch.npu, "mem_get_info", return_value=(2 << 30, 64 << 30)),
+            patch.object(torch.npu, "mem_get_info", return_value=(5600 << 20, 64 << 30)),
             patch.object(torch.npu, "empty_cache"),
         ):
             profile.return_value = get_hardware_profile(AscendDeviceType.A2)
@@ -538,6 +537,9 @@ class TestNPUWorkerV2(TestBase):
             worker.model_runner.supports_v2_triton_warmup.return_value = True
             worker.model_runner._finegrained_tp_requires_graph = False
             worker.model_runner.max_num_tokens = 8192
+            worker.model_runner.scheduler_config.max_num_seqs = 256
+            worker.model_runner.decode_query_len = 4
+            worker.model_runner.speculative_config = SimpleNamespace(max_num_new_slots_for_drafting=0)
             worker.vllm_config = MagicMock(attention_config=AttentionConfig())
             worker.vllm_config.kernel_config = MagicMock()
             worker.vllm_config.kernel_config.enable_jit_warmup = True
@@ -558,9 +560,10 @@ class TestNPUWorkerV2(TestBase):
             worker.compile_or_warm_up_model()
 
             mock_warmup_kernels.assert_called_once()
-            # Scaled to 2/8 of 8192 while warming, restored afterwards.
-            assert seen_max_num_tokens == [1024]
+            # The old token-only budget still admitted all 256 five-token prompts.
+            assert seen_max_num_tokens == [64 * 5]
             assert worker.model_runner.max_num_tokens == 8192
+            assert worker.model_runner.scheduler_config.max_num_seqs == 256
 
     def test_compile_or_warm_up_model_survives_warmup_oom(self):
         """A warmup OOM must not fail engine startup.
@@ -581,6 +584,7 @@ class TestNPUWorkerV2(TestBase):
 
         def oom_warmup(*args, **kwargs):
             seen_suppressed.append(manager.observation_suppressed)
+            assert worker.model_runner.max_num_tokens == 48 * (4 + 1 + 1)
             raise torch.OutOfMemoryError("NPU out of memory")
 
         with (
@@ -602,6 +606,9 @@ class TestNPUWorkerV2(TestBase):
             worker.model_runner.supports_v2_triton_warmup.return_value = True
             worker.model_runner._finegrained_tp_requires_graph = False
             worker.model_runner.max_num_tokens = 8192
+            worker.model_runner.scheduler_config.max_num_seqs = 192
+            worker.model_runner.decode_query_len = 4
+            worker.model_runner.speculative_config = SimpleNamespace(max_num_new_slots_for_drafting=1)
             worker.model_runner.model = SimpleNamespace(_expert_offload_manager=manager)
             worker.vllm_config = MagicMock(attention_config=AttentionConfig())
             worker.vllm_config.kernel_config = MagicMock()
