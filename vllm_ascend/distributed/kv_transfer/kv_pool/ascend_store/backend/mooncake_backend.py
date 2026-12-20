@@ -870,11 +870,12 @@ class MooncakeBackend(Backend):
             len(keys),
             keys[:3],
         )
+        raw_results = None
         try:
             _emit_whole_key_debug_event("get", len(keys))
-            res = self.store.batch_get_into_multi_buffers(keys, addrs, sizes)
-            res_list = list(res)
-            failed_codes = [int(value) for value in res_list if value < 0]
+            raw_results = self.store.batch_get_into_multi_buffers(keys, addrs, sizes)
+            res_list = require_aligned_batch_results("Mooncake get", keys, raw_results)
+            failed_codes = [value for value in res_list if value < 0]
             failed_count = len(failed_codes)
             error_codes = sorted(set(failed_codes))
             if failed_count:
@@ -889,6 +890,16 @@ class MooncakeBackend(Backend):
                 if value > 0:
                     res_list[i] = 0
             return res_list
+        except BatchResultShapeError as e:
+            logger.error(
+                "Failed to get %d keys out of %d. Invalid batch result shape: %s. "
+                "Check key existence and memory state.",
+                len(keys),
+                len(keys),
+                e,
+            )
+            logger.debug("Failed to get key details. keys=%s, result=%r", keys, raw_results)
+            return None
         except Exception as e:
             logger.error(
                 "Failed to get %d keys out of %d. type=%s, error=%s. Check store state and network.",

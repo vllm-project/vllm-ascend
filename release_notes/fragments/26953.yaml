@@ -1,0 +1,8 @@
+pr: 26953
+entries:
+  - category: bugfix
+    text: >-
+      Fixed AscendStore KV cache loads when Mooncake returns malformed or
+      incomplete batch results, or when a hybrid multi-group load partially
+      fails. Affected requests now fail the cache load and recompute instead of
+      silently using incomplete KV cache data.
