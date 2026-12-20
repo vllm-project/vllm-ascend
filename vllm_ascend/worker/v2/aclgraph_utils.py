@@ -238,8 +238,10 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
             routing_capture_max_rows=capturer.device_buffer.shape[0] if capturer is not None else None,
             on_fullgraph_routing_gather=record_fullgraph_gather if capturer is not None else None,
         )
-        base_graphs = self.graphs
+        # Without routing capture, leave the graph table untouched.
+        base_graphs: dict[BatchExecutionDescriptor, Any] | None = None
         if capturer is not None:
+            base_graphs = self.graphs
             self.graphs = _RoutingGatherGraphDict(base_graphs, pop_fullgraph_gather, self._fullgraph_routing_gathers)
         # vLLM main supplies a handler for layout-aware PP capture.
         capture_kwargs: dict[str, Any] = {} if vllm_version_is("0.35.0") else {"pp_handler": pp_handler}
@@ -265,7 +267,7 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
                     assert self.capture_stream is not None
                     torch.npu.current_stream().wait_stream(self.capture_stream)
         finally:
-            if capturer is not None:
+            if base_graphs is not None:
                 self.graphs = base_graphs
             # Input preparation can fail before ModelWithContext.forward runs.
             if metadata is not None:
