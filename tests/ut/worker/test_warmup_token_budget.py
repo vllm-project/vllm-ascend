@@ -56,8 +56,9 @@ def _fake_dist(monkeypatch, *, world_size: int, min_free_bytes: int | None = Non
         (4 << 30, 8192, 192, 5, 48 * 5),
         (4 << 30, 1024, 256, 5, 51 * 5),  # token limited
         (2 << 30, 8192, 65, 2, 8 * 2),  # odd batch, no speculation
-        (0, 8192, 256, 5, 5),
-        (0, 3, 1, 5, 3),  # never exceed the configured budget
+        (0, 8192, 256, 5, 0),  # no free memory
+        (HEADROOM, 4, 1, 5, 0),  # even the full budget cannot fit a prompt
+        (4 << 30, 8192, 3, 2, 2),  # a non-speculative batch may shrink to one
     ],
 )
 def test_warmup_token_budget(free_bytes, max_tokens, max_seqs, tokens_per_req, expected_tokens):
