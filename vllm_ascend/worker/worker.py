@@ -625,14 +625,17 @@ class NPUWorker(GPUWorker):
         return utilization
 
     def _configure_op_early_start(self) -> None:
-        enabled = get_ascend_config().enable_op_early_start
+        user_enabled = get_ascend_config().enable_op_early_start
+        enabled = user_enabled
         if enabled is None and get_current_hardware_profile().supports(HardwareCapability.DISABLE_OP_EARLY_START):
             enabled = False
         if enabled is None:
             return
         set_early_start = getattr(torch.npu, "set_op_early_start", None)
         if set_early_start is None:
-            raise RuntimeError("torch.npu.set_op_early_start is not available in this torch_npu build.")
+            if user_enabled is not None:
+                raise RuntimeError("torch.npu.set_op_early_start is not available in this torch_npu build.")
+            return
         set_early_start(int(enabled))
 
     def _init_device(self):

@@ -99,9 +99,7 @@ class AscendRMSNorm(RMSNorm):
         if residual is not None:
             # The fused custom op needs aclnnAddRmsNormBias, which A6 lacks;
             # the capability check keeps A6 on the native fused op.
-            if enable_custom_op() and get_current_hardware_profile().supports(
-                HardwareCapability.ADD_RMS_NORM_BIAS_OP
-            ):
+            if enable_custom_op() and get_current_hardware_profile().supports(HardwareCapability.ADD_RMS_NORM_BIAS_OP):
                 x, _, residual = torch.ops._C_ascend.npu_add_rms_norm_bias(
                     x, residual, self.weight, self.bias, self.variance_epsilon
                 )

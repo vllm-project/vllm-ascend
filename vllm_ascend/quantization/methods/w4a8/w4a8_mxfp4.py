@@ -413,10 +413,10 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
                 # of the FP4 semantic view trips aclnnNpuFormatCast's
                 # "not support recovery format" branch.
                 layer.w13_weight.data = torch_npu.npu_format_cast(
-                    layer.w13_weight.data.view(torch.uint8), ACL_FORMAT_FRACTAL_NZ
+                    layer.w13_weight.data.contiguous().view(torch.uint8), ACL_FORMAT_FRACTAL_NZ
                 )
                 layer.w2_weight.data = torch_npu.npu_format_cast(
-                    layer.w2_weight.data.view(torch.uint8), ACL_FORMAT_FRACTAL_NZ
+                    layer.w2_weight.data.contiguous().view(torch.uint8), ACL_FORMAT_FRACTAL_NZ
                 )
             else:
                 layer.w13_weight.data = self._w13_cast_spec(layer).cast(w13)
