@@ -212,7 +212,9 @@ vLLM Ascend revision.
 === "950DT products"
 
     This example uses DP8/TP1/EP8 on one eight-NPU server. Set `MODEL_PATH`
-    to the local checkpoint path.
+    to the local checkpoint path. Cold starts can exceed the default 600-second
+    wait for the engine to become ready. This example allows 3,600 seconds for
+    startup and keeps the model execution timeout at 3,000 seconds.
 
     ```bash
     #!/usr/bin/env bash
@@ -225,6 +227,7 @@ vLLM Ascend revision.
     export HCCL_BUFFSIZE=1600
     export HCCL_CONNECT_TIMEOUT=1200
     export HCCL_EXEC_TIMEOUT=3600
+    export VLLM_ENGINE_READY_TIMEOUT_S=3600
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
     export OMP_PROC_BIND=false
     export OMP_NUM_THREADS=10
