@@ -284,6 +284,7 @@ presets:
     variants: [ascend_w4a8, ascend_w4a8_1214]
     default: true
     data_parallel_lb: internal
+    remove_env: [PYTHONUNBUFFERED, NCCL_SOCKET_IFNAME]
     select:
       frontend: python
       nodes: 2
@@ -432,9 +433,10 @@ presets:
           kv_connector_extra_config:
             pull_transfer_mode: batch
     # The base recipe's pd_cluster env sets VLLM_DEEP_GEMM_WARMUP=skip for the
-    # NVIDIA lane; DeepGEMM is not built on Ascend, so restate vLLM's default.
+    # NVIDIA lane; DeepGEMM is not built on Ascend, so drop it. PYTHONUNBUFFERED
+    # is inert in the A2 launcher scripts and is dropped to match them.
+    remove_env: [PYTHONUNBUFFERED, VLLM_DEEP_GEMM_WARMUP]
     env:
-      VLLM_DEEP_GEMM_WARMUP: relax
       HCCL_OP_EXPANSION_MODE: AIV
     # The renderer omits PP1 by default. Mirror the A2 launcher templates in #26051.
     args: ['--gpu-memory-utilization', '0.97', '--pipeline-parallel-size', '1']
@@ -477,7 +479,6 @@ presets:
         env:
           HCCL_BUFFSIZE: '1024'
           HCCL_IF_IP: $PREFILL_NODE_1
-          VLLM_HOST_IP: $PREFILL_NODE_1
           HCCL_SOCKET_IFNAME: $IFACE_NAME
           GLOO_SOCKET_IFNAME: $IFACE_NAME
           TP_SOCKET_IFNAME: $IFACE_NAME
@@ -517,7 +518,6 @@ presets:
         env:
           HCCL_BUFFSIZE: '1800'
           HCCL_IF_IP: $DECODE_NODE_1
-          VLLM_HOST_IP: $DECODE_NODE_1
           HCCL_SOCKET_IFNAME: $IFACE_NAME
           GLOO_SOCKET_IFNAME: $IFACE_NAME
           TP_SOCKET_IFNAME: $IFACE_NAME
@@ -1972,6 +1972,7 @@ presets:
       revision: *a2_pd_revision
     description: Two eight-NPU W4A8 hosts use batch KV transfer and embedded device_rdma LocalServices with 50 GB of DRAM on the Prefill host and 200 GB on the Decode host.
     select: *dsv41_memcache_selection
+    remove_env: [PYTHONUNBUFFERED]
     router_port: 2999
     pd_launch:
       setup_url: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#5331-prepare-memcache
@@ -2065,7 +2066,9 @@ presets:
             - <<: *a2_local_config
               note: >-
                 Every worker restart clears the dedicated cache SSD. Before first use, verify a free 200 GB device
-                per host with lsblk and sudo wipefs --no-act as in §5.3.3.1. Reserve another 80 GiB per host for UBS IO.
+                per host with lsblk and sudo wipefs --no-act as in §5.3.3.1. Expose it to the container with
+                `--device <DEDICATED_SSD_DEVICE>` (set `SSD_DEVICE_PATH`; for example `/dev/loop3`).
+                Reserve another 80 GiB per host for UBS IO.
               text: |
                 ock.mmc.meta_service_url = tcp://${HOST_P}:5000
                 ock.mmc.local_service.config_store_url = tcp://${HOST_P}:6000

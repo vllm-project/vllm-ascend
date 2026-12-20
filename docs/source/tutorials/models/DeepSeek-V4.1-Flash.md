@@ -777,6 +777,19 @@ vLLM Ascend revision.
         --decoder-ports 7100 7101 7102 7103 7104 7105 7106 7107
     ```
 
+    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+
+    ```shell
+    P_IP="<PREFILL_IP>"
+    D_IP="<DECODE_IP>"
+
+    python3 -m coord \
+        --host 0.0.0.0 \
+        --port 1999 \
+        --prefill "${P_IP}:7100,7101,7102,7103,7104,7105,7106,7107" \
+        --decode "${D_IP}:7100,7101,7102,7103,7104,7105,7106,7107"
+    ```
+
     Check `GET /health` on every backend API endpoint (`7100-7107` on each
     node) before sending requests through the proxy. The proxy's
     `/healthcheck` reports configured instance counts, not backend readiness.
@@ -890,7 +903,7 @@ vLLM Ascend revision.
 
 === "A3 series"
 
-    This example uses W4A8 weights and model runner V2 on two Atlas 800 A3
+    This example uses W4A8 weights and model runner V2 on two Atlas 800I A3
     servers. The Prefill node runs DP4/PCP4/TP1, and the Decode node runs
     DP16/TP1. The Prefill and Decode nodes each use all 16 logical devices on
     their respective servers. Mooncake transfers KV cache from the Prefill
@@ -1260,6 +1273,19 @@ vLLM Ascend revision.
         --decoder-ports {7100..7115}
     ```
 
+    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+
+    ```shell
+    P_IP="<PREFILL_IP>"
+    D_IP="<DECODE_IP>"
+
+    python3 -m coord \
+        --host "$P_IP" \
+        --port 1999 \
+        --prefill "${P_IP}:7100,7101,7102,7103" \
+        --decode "${D_IP}:7100,7101,7102,7103,7104,7105,7106,7107,7108,7109,7110,7111,7112,7113,7114,7115"
+    ```
+
     `--workers 4` starts four proxy worker processes with shared scheduling
     state. This does not change the number of Prefill or Decode engines.
     For more details, see
@@ -1321,7 +1347,7 @@ vLLM Ascend revision.
     - `--engram-config '{"cpu_offload":true,"dp_shared_memory":true}'` keeps the
       Engram table in host memory and lets local DP ranks share the host-memory
       allocation. `dp_shared_memory` is required on A3 when `cpu_offload` is
-      enabled and either the DP or PCP size exceeds 1. Under MRV2, dummy DP
+      enabled and either the DP or PCP size exceeds 1. Under Model Runner V2, dummy DP
       ranks skip Engram hash computation. If the tables were sharded across
       DP ranks, even dummy ranks would have to participate in each lookup
       collective. Sharing the host tables across local DP and PCP ranks avoids
@@ -1645,6 +1671,18 @@ vLLM Ascend revision.
         --prefiller-ports 7100 7101 \
         --decoder-hosts "$DECODE_NODE_IP" "$DECODE_NODE_IP" "$DECODE_NODE_IP" "$DECODE_NODE_IP" "$DECODE_NODE_IP" "$DECODE_NODE_IP" "$DECODE_NODE_IP" "$DECODE_NODE_IP" \
         --decoder-ports 7100 7101 7102 7103 7104 7105 7106 7107
+    ```
+
+    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+
+    ```shell
+    P_IP="<PREFILL_IP>"
+    D_IP="<DECODE_IP>"
+
+    python3 -m coord \
+        --host 0.0.0.0 --port 2999 \
+        --prefill "${P_IP}:7100,7101" \
+        --decode "${D_IP}:7100,7101,7102,7103,7104,7105,7106,7107"
     ```
 
     #### 5.2.2.5 Key Parameter Descriptions
@@ -2078,6 +2116,19 @@ Select the tab for the target hardware.
         --prefiller-ports 7100 7101 7102 7103 7104 7105 7106 7107 \
         --decoder-hosts "$D_IP" "$D_IP" "$D_IP" "$D_IP" "$D_IP" "$D_IP" "$D_IP" "$D_IP" \
         --decoder-ports 7100 7101 7102 7103 7104 7105 7106 7107
+    ```
+
+    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+
+    ```shell
+    P_IP="<PREFILL_IP>"
+    D_IP="<DECODE_IP>"
+
+    python3 -m coord \
+        --host 0.0.0.0 \
+        --port 1999 \
+        --prefill "${P_IP}:7100,7101,7102,7103,7104,7105,7106,7107" \
+        --decode "${D_IP}:7100,7101,7102,7103,7104,7105,7106,7107"
     ```
 
     Check `GET /health` on every backend API endpoint (`7100-7107` on each
@@ -2533,6 +2584,19 @@ Select the tab for the target hardware.
                         "$D_IP" "$D_IP" "$D_IP" "$D_IP" \
                         "$D_IP" "$D_IP" "$D_IP" "$D_IP" \
         --decoder-ports {7100..7115}
+    ```
+
+    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+
+    ```shell
+    P_IP="<PREFILL_IP>"
+    D_IP="<DECODE_IP>"
+
+    python3 -m coord \
+        --host "$P_IP" \
+        --port 1999 \
+        --prefill "${P_IP}:7100,7101,7102,7103" \
+        --decode "${D_IP}:7100,7101,7102,7103,7104,7105,7106,7107,7108,7109,7110,7111,7112,7113,7114,7115"
     ```
 
     `--workers 4` starts four proxy worker processes with shared scheduling
@@ -3243,7 +3307,7 @@ No production performance baseline is published for this configuration.
 
 The A3 validation snapshot compares eager and graph execution for the draft
 model on DeepSeek-V4.1-Flash-1017-HW-W8A8 (`20261020_01`). Both runs used colocated
-prefill and decode on 16 logical devices with DP4/TP4 and expert parallelism,
+Prefill and Decode on 16 logical devices with DP4/TP4 and expert parallelism,
 Model Runner V2, five speculative tokens with adaptive verification,
 target `FULL_DECODE_ONLY` with capture size 192, async scheduling, disabled
 prefix caching, the same frozen adaptive verification cost tables,
@@ -3432,7 +3496,7 @@ because the kernel can fall back to smaller pages under memory pressure.
 For common environment, installation, and parameter issues, refer to the
 [Public FAQs](../../faqs.md).
 
-### 10.3 Container Start Fails with a Glibc Version Error {: #docker-runtime-glibc-faq }
+### 10.3 Container Start Fails with a glibc Version Error {: #docker-runtime-glibc-faq }
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}
 
