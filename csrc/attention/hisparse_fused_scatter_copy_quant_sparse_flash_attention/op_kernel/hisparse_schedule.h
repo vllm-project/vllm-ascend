@@ -23,7 +23,15 @@
 #define HISPARSE_COPY_SFA_C8_SCHEDULE_INLINE constexpr
 #endif
 namespace hisparse_detail {
+// Arch22 gathers a miss prefix across S2 tiles directly from DRAM. Its
+// request-level gate can change without resizing a tile or the A5 workspace.
+#if defined(VLLM_HISPARSE_COPY_SFA_A3) && defined(__CCE_AICORE__) && __CCE_AICORE__ == 220
+constexpr int32_t ARCH22_A3_UNION_COPY_THRESHOLD = 512;
+static_assert(ARCH22_A3_UNION_COPY_THRESHOLD <= TOPK_CAPACITY, "miss prefix exceeds TopK");
+constexpr int32_t UNION_COPY_THRESHOLD = ARCH22_A3_UNION_COPY_THRESHOLD;
+#else
 constexpr int32_t UNION_COPY_THRESHOLD = static_cast<int32_t>(FUSED_MISS_CAPACITY);
+#endif
 constexpr uint32_t GATHER_REGION_SIZE = FUSED_MISS_CAPACITY;
 constexpr uint32_t GATHER_REGION_COUNT = TOPK_CAPACITY / GATHER_REGION_SIZE;
 constexpr uint32_t GATHER_TILES_PER_REGION = GATHER_REGION_SIZE / A5_S2_TILE;
@@ -57,7 +65,9 @@ static_assert(OWNER_SLOT_CAPACITY >= COPY_CAPACITY,
     "owner bitmap must cover every request-level miss destination slot");
 static_assert(OWNER_SLOT_CAPACITY - COPY_CAPACITY < BITMAP_WORD_BITS,
     "owner bitmap must not contain an unnecessary full word");
-// Request-level union count, not per-query misses or the sum over the batch.
+// Every active request participates, including first fills. A single count
+// above the limit selects pre-copy for the entire batch. Otherwise only
+// first fills use the pre-copy phase, and steady requests gather inline.
 HISPARSE_COPY_SFA_C8_SCHEDULE_INLINE bool NeedsUnionCopy(int32_t unionCount)
 {
     return unionCount > UNION_COPY_THRESHOLD;

@@ -174,10 +174,12 @@ def make_case(
         raise ValueError("page must be a power of two in 1..4096")
     if source_len % page or cache % page or cache < TOPK or cache > COPY:
         raise ValueError("source/cache must be page aligned; 2048<=C<=32768")
-    if union < 0 or union > cache or (per_query is None and union > TOPK):
+    unions = [union] * batch if isinstance(union, int) else list(union)
+    if len(unions) != batch or any(u < 0 or u > cache or (per_query is None and u > TOPK) for u in unions):
         raise ValueError("union must fit the Hot cache and be <= 2048 for fully shared misses")
     if per_query is not None:
-        miss_partition(union, per_query)
+        for count in unions:
+            miss_partition(count, per_query)
         if any(r != 4 for r in routes):
             raise ValueError("explicit U/M workload requires R=4")
     first_fill = first_fill or [False] * batch
@@ -189,7 +191,7 @@ def make_case(
     nsource, nhot = source_len // page, cache // page
     nresident = (resident_tokens + page - 1) // page
     resident_len = nresident * page
-    if source_len < resident_len + cache + union + max(routes):
+    if source_len < resident_len + cache + max(unions) + max(routes):
         raise ValueError("source_len must leave space for private misses beyond resident+cache")
     source = torch.stack([1 + b * nsource + torch.randperm(nsource, generator=g).int() for b in range(batch)])
     # Resident may be narrower than Source. All later logical pages are offloaded.
@@ -230,6 +232,7 @@ def make_case(
         g.manual_seed(logical_seed)
     start = 0
     for b, r in enumerate(routes):
+        union = unions[b]
         cached = torch.arange(resident_len, resident_len + cache)
         miss_ids = (
             resident_len + cache + torch.randperm(source_len - resident_len - cache - max(routes), generator=g)[:union]
@@ -360,9 +363,17 @@ class DeviceCase:
         self.reset()
 
 
-def dynamic_graph(device, seed, dtype, kv_encoding):
+def dynamic_graph(device, seed, dtype, kv_encoding, heads=64):
+    # H32 exercises TP2 INT8 with the same zero null value as the worker.
     opts = dict(
-        batch=4, routes=[1, 2, 3, 4], seed=seed, null_value=-1, resident_zero=True, kv_encoding=kv_encoding, dtype=dtype
+        batch=4,
+        heads=heads,
+        routes=[1, 2, 3, 4],
+        seed=seed,
+        null_value=0 if heads == 32 else -1,
+        resident_zero=heads != 32,
+        kv_encoding=kv_encoding,
+        dtype=dtype,
     )
     base = make_case(**opts, union=0)
     d = DeviceCase(base, device)
@@ -383,6 +394,13 @@ def dynamic_graph(device, seed, dtype, kv_encoding):
         make_case(**{**opts, "routes": [4, 1, 2, 3]}, union=100),
         make_case(**{**opts, "routes": [2, 3, 4, 1]}, union=100, first_fill=[True, False, False, True]),
         make_case(**opts, union=513),
+        # Reuse one graph and the same physical source pages. Vary the
+        # plans across the 512-row tile and 1,024-row per-request gate,
+        # then drop back below both to expose stale pre-copy decisions.
+        make_case(**opts, union=[511, 512, 513, 1023], dram_data=base.dram),
+        make_case(**opts, union=[0, 512, 1024, 511], dram_data=base.dram),
+        make_case(**opts, union=[513, 1023, 1024, 1025], dram_data=base.dram),
+        make_case(**opts, union=[0, 511, 512, 0], dram_data=base.dram),
         base,
     )
     for case in variants:
@@ -507,8 +525,13 @@ def test_copy_sfa_page_and_request_layout(device_encoding, page, plan):
         pytest.param(316, 256, id="half-tile"),
         pytest.param(317, 257, id="half-tile-plus-one"),
         pytest.param(301, None, id="steady-union-301"),
+        pytest.param(511, None, id="union-511"),
         pytest.param(512, None, id="union-512"),
         pytest.param(513, None, id="union-513"),
+        pytest.param(1023, None, id="union-1023"),
+        pytest.param(1024, None, id="union-1024"),
+        pytest.param(1025, None, id="union-1025"),
+        pytest.param(1025, 512, id="union-1025-query-512"),
     ],
 )
 def test_copy_sfa_miss_boundary(device_encoding, union, per_query):
@@ -534,9 +557,10 @@ def test_copy_sfa_generic_path(device_encoding, heads, dtype):
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
-def test_copy_sfa_graph_replay(device_encoding, dtype):
+@pytest.mark.parametrize("heads", [32, 64])
+def test_copy_sfa_graph_replay(device_encoding, dtype, heads):
     device, encoding = device_encoding
-    dynamic_graph(device, seed=7, dtype=dtype, kv_encoding=encoding)
+    dynamic_graph(device, seed=7, dtype=dtype, kv_encoding=encoding, heads=heads)
 
 
 def test_copy_sfa_two_streams(device_encoding):

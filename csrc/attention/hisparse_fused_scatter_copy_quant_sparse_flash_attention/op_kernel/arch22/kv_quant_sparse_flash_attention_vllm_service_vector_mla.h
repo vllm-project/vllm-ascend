@@ -356,22 +356,47 @@ template <typename QSFAT> __aicore__ inline void QSFAVectorService<QSFAT>::InitB
             constInfo.sparseBlockSize == 1 && (QSFAT::customGather || constInfo.kvCacheBlockSize == 128) &&
             constInfo.s2BaseSize == 512;
     }
-    if (vec2Resident_) {
-        rawSlotRows_ = RESIDENT_KV_ROWS;
+#if defined(VLLM_HISPARSE_COPY_SFA_A3) && defined(__CCE_AICORE__) && __CCE_AICORE__ == 220
+    bool h32 = false;
+    if constexpr (QSFAT::customGather && TEMPLATE_MODE == V_TEMPLATE && PAGE_ATTENTION &&
+                  LAYOUT_T == QSFA_LAYOUT::TND && !QSFAT::noRope && !QSFAT::adaptiveAddresses && !FLASH_DECODE) {
+        h32 = workspaceKvPages_ == 0 && constInfo.gSize == 32 &&
+            constInfo.mBaseSize == 32 && constInfo.headDim == 512 && constInfo.sparseBlockSize == 1 &&
+            constInfo.s2BaseSize == 512;
+    }
+    if (h32) {
+        // Each AIV accumulates 16 x 512 FP32 values. Keep the usual 32-row
+        // dequant chunks and issue a single NZ write for KV + RoPE.
+        vec2Resident_ = true;
+        rawSlotRows_ = DEFAULT_KV_SLOT_ROWS;
         mte2SlotElems_ = rawSlotRows_ * combineDimAlign_;
-    }
-    pipe->InitBuffer(inputBuff1, ConstInfo::BUFFER_SIZE_BYTE_32K * (vec2Resident_ ? 1 : 2));
-    pipe->InitBuffer(inputBuff2, ConstInfo::BUFFER_SIZE_BYTE_32K);
-    pipe->InitBuffer(outputBuff1, vec2Resident_ ? RESIDENT_KV_ROWS * (512 + 64) * sizeof(K_ROPE_T) :
-        ConstInfo::BUFFER_SIZE_BYTE_32K);
-    pipe->InitBuffer(outputBuff2, vec2Resident_ ? ConstInfo::BUFFER_SIZE_BYTE_1K :
-        ConstInfo::BUFFER_SIZE_BYTE_4K);
+        pipe->InitBuffer(inputBuff1, 2 * DEFAULT_KV_SLOT_ROWS * 672);
+        pipe->InitBuffer(inputBuff2, ConstInfo::BUFFER_SIZE_BYTE_32K);
+        pipe->InitBuffer(outputBuff1, DEFAULT_KV_SLOT_ROWS * (512 + 64) * sizeof(K_ROPE_T));
+        pipe->InitBuffer(outputBuff2, ConstInfo::BUFFER_SIZE_BYTE_1K);
+        pipe->InitBuffer(tmpBuff1, ConstInfo::BUFFER_SIZE_BYTE_32K / 2);
+        pipe->InitBuffer(vec2AccumBuff, ConstInfo::BUFFER_SIZE_BYTE_32K);
+        pipe->InitBuffer(tmpBuff2, 5 * ConstInfo::BUFFER_SIZE_BYTE_1K);
+    } else
+#endif
+    {
+        if (vec2Resident_) {
+            rawSlotRows_ = RESIDENT_KV_ROWS;
+            mte2SlotElems_ = rawSlotRows_ * combineDimAlign_;
+        }
+        pipe->InitBuffer(inputBuff1, ConstInfo::BUFFER_SIZE_BYTE_32K * (vec2Resident_ ? 1 : 2));
+        pipe->InitBuffer(inputBuff2, ConstInfo::BUFFER_SIZE_BYTE_32K);
+        pipe->InitBuffer(outputBuff1, vec2Resident_ ? RESIDENT_KV_ROWS * (512 + 64) * sizeof(K_ROPE_T) :
+            ConstInfo::BUFFER_SIZE_BYTE_32K);
+        pipe->InitBuffer(outputBuff2, vec2Resident_ ? ConstInfo::BUFFER_SIZE_BYTE_1K :
+            ConstInfo::BUFFER_SIZE_BYTE_4K);
 
-    pipe->InitBuffer(tmpBuff1, vec2Resident_ ? ConstInfo::BUFFER_SIZE_BYTE_32K / 2 : ConstInfo::BUFFER_SIZE_BYTE_32K);
-    if (vec2Resident_) {
-        pipe->InitBuffer(vec2AccumBuff, 2 * ConstInfo::BUFFER_SIZE_BYTE_32K);
+        pipe->InitBuffer(tmpBuff1, vec2Resident_ ? ConstInfo::BUFFER_SIZE_BYTE_32K / 2 : ConstInfo::BUFFER_SIZE_BYTE_32K);
+        if (vec2Resident_) {
+            pipe->InitBuffer(vec2AccumBuff, 2 * ConstInfo::BUFFER_SIZE_BYTE_32K);
+        }
+        pipe->InitBuffer(tmpBuff2, vec2Resident_ ? 5 * ConstInfo::BUFFER_SIZE_BYTE_1K : ConstInfo::BUFFER_SIZE_BYTE_8K);
     }
-    pipe->InitBuffer(tmpBuff2, vec2Resident_ ? 5 * ConstInfo::BUFFER_SIZE_BYTE_1K : ConstInfo::BUFFER_SIZE_BYTE_8K);
     pipe->InitBuffer(v0ValidSizeBuff, ConstInfo::BUFFER_SIZE_BYTE_8K);
 
     pipe->InitBuffer(softmaxMaxBuff, ConstInfo::BUFFER_SIZE_BYTE_512B * constInfo.preLoadNum);
@@ -391,6 +416,11 @@ template <typename QSFAT> __aicore__ inline void QSFAVectorService<QSFAT>::InitB
     kvMergUb_ = inputBuff1.Get<KV_T>();
 
     v0ValidSizeUb_ = v0ValidSizeBuff.Get<int32_t>();
+#if defined(VLLM_HISPARSE_COPY_SFA_A3) && defined(__CCE_AICORE__) && __CCE_AICORE__ == 220
+    if (h32) {
+        pipe->InitBuffer(addressTableBuff_, ConstInfo::BUFFER_SIZE_BYTE_4K);
+    } else
+#endif
     pipe->InitBuffer(addressTableBuff_, vec2Resident_ ? RESIDENT_PAGE_TABLE_BYTES : ConstInfo::BUFFER_SIZE_BYTE_4K);
 }
 
@@ -1927,6 +1957,13 @@ __aicore__ inline void QSFAVectorService<QSFAT>::MergeKvOptimized(const RunInfo&
             sparseBlockCount_ == 2048 && sparseBlockSize_ == 1 && s2BaseSize_ == 512;
         gather.BeginTile(kvVecRunInfo.bIdx, topkGmBaseOffset / sparseBlockCount_,
             kvVecRunInfo.gS1Idx / constInfo.gSize, fourFullTiles, qsfaS2GmStartOffset, topkGm_, v0ValidSizeUb_[512]);
+#if defined(VLLM_HISPARSE_COPY_SFA_A3) && defined(__CCE_AICORE__) && __CCE_AICORE__ == 220
+        if (kvVecRunInfo.s2Idx == 0) {
+            gather.PrepareRows(fourFullTiles && constInfo.gSize == 32 && constInfo.mBaseSize == 32,
+                qsfaS2GmStartOffset, topkGm_, inputBuff1.Get<int32_t>(), inputBuff2.Get<int32_t>(),
+                addressTableBuff_.Get<int32_t>());
+        }
+#endif
         const int64_t sourceTile = gather.SourceTileStart(kvVecRunInfo.s2Idx, s2BaseSize_);
         for (int64_t pos = qsfaS2GmStartOffset; pos < qsfaS2GmLimit; pos += rawSlotRows_) {
             const uint32_t rows = Min<int64_t>(rawSlotRows_, qsfaS2GmLimit - pos);

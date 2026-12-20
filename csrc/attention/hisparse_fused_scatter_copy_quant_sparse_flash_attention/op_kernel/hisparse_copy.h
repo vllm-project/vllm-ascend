@@ -82,8 +82,16 @@ __aicore__ inline void UnionCopy(TPipe &pipe, GM_ADDR hbm, GM_ADDR dram,
     GM_ADDR copyCounts, GM_ADDR firstFill, bool copyAll,
     const HisparseFusedScatterCopyQuantSparseFlashAttentionTilingData &td)
 {
+    // Keep both event pairs. A3 queues several independent mapped Host reads per event.
+#if defined(VLLM_HISPARSE_COPY_SFA_A3) && defined(__CCE_AICORE__) && __CCE_AICORE__ == 220
+#define HISPARSE_A3_GROUPED_UNION
+    constexpr uint32_t ROWS_PER_SLOT = 8;
+#else
+    constexpr uint32_t ROWS_PER_SLOT = 1;
+#endif
+    static_assert(2 * ROWS_PER_SLOT * ALIGNED_KV_ROW_BYTES <= 16 * 1024, "union staging exceeds 16 KiB");
     TBuf<TPosition::VECIN> storage;
-    pipe.InitBuffer(storage, 2 * ALIGNED_KV_ROW_BYTES);
+    pipe.InitBuffer(storage, 2 * ROWS_PER_SLOT * ALIGNED_KV_ROW_BYTES);
     if ASCEND_IS_AIV {
         GlobalTensor<int8_t> hg, dg;
         GlobalTensor<int32_t> hot, source, sources, dests, sizes, fill;
@@ -98,13 +106,80 @@ __aicore__ inline void UnionCopy(TPipe &pipe, GM_ADDR hbm, GM_ADDR dram,
         auto buffers = storage.Get<int8_t>();
         event_t readReady[2], writeDone[2];
         bool wrote[2] = {false, false};
-        int64_t pendingDst[2];
+        int64_t pendingDst[2 * ROWS_PER_SLOT];
         uint32_t issued = 0, finished = 0;
         for (uint32_t slot = 0; slot < 2; ++slot) {
             readReady[slot] = static_cast<event_t>(pipe.AllocEventID<HardEvent::MTE2_MTE3>());
             writeDone[slot] = static_cast<event_t>(pipe.AllocEventID<HardEvent::MTE3_MTE2>());
         }
         const uint32_t lanes = td.singleCoreParams.usedCoreNum * 2;
+#ifdef HISPARSE_A3_GROUPED_UNION
+        // issued and finished count groups. Carry partial groups across requests.
+        uint32_t lane = GetBlockIdx(), filled = 0;
+        for (uint32_t b = 0; b < td.baseParams.batchSize; ++b) {
+            if (!UsesCopyList(copyAll, fill.GetValue(b))) continue;
+            const uint32_t n = sizes.GetValue(b);
+            uint32_t i = lane;
+            for (; i < n; i += lanes) {
+                const uint64_t p = static_cast<uint64_t>(b) * COPY_CAPACITY + i;
+                const auto so = RowOffsetInRequest(source, td.sourceWidth,
+                    td.dramPhysicalBlocks, static_cast<uint64_t>(b) * td.sourceTableStride,
+                    td.dramPageStride, sources.GetValue(p), td);
+                const auto dest = RowOffsetInRequest(hot, td.hotWidth,
+                    td.hbmPhysicalBlocks, static_cast<uint64_t>(b) * td.hotTableStride,
+                    td.hbmPageStride, dests.GetValue(p), td, true);
+                ASSERT(so >= 0 && dest >= 0);
+                if (so < 0 || dest < 0) continue;
+                const uint32_t slot = issued % 2;
+                if (wrote[slot]) {
+                    WaitFlag<HardEvent::MTE3_MTE2>(writeDone[slot]);
+                    wrote[slot] = false;
+                }
+                const uint32_t row = slot * ROWS_PER_SLOT + filled;
+                auto buf = buffers[row * ALIGNED_KV_ROW_BYTES];
+                DataCopyPad(buf, dg[so], DataCopyExtParams{1, PACKED_KV_ROW_BYTES, 0, 0, 0},
+                    DataCopyPadExtParams<int8_t>{false, 0, 0, 0});
+                pendingDst[row] = dest;
+                if (++filled != ROWS_PER_SLOT) continue;
+                filled = 0;
+                SetFlag<HardEvent::MTE2_MTE3>(readReady[slot]);
+                ++issued;
+                if (issued - finished == 2) {
+                    const uint32_t out = finished % 2;
+                    WaitFlag<HardEvent::MTE2_MTE3>(readReady[out]);
+                    for (uint32_t r = 0; r < ROWS_PER_SLOT; ++r) {
+                        const uint32_t src = out * ROWS_PER_SLOT + r;
+                        DataCopyPad(hg[pendingDst[src]], buffers[src * ALIGNED_KV_ROW_BYTES],
+                            DataCopyExtParams{1, PACKED_KV_ROW_BYTES, 0, 0, 0});
+                    }
+                    SetFlag<HardEvent::MTE3_MTE2>(writeDone[out]);
+                    wrote[out] = true;
+                    ++finished;
+                }
+            }
+            // The global stream continues at this lane's next row in the next
+            // participating request, even when this request had no work here.
+            lane = i - n;
+        }
+        if (filled != 0) {
+            SetFlag<HardEvent::MTE2_MTE3>(readReady[issued % 2]);
+            ++issued;
+        }
+        while (finished != issued) {
+            const uint32_t out = finished % 2;
+            WaitFlag<HardEvent::MTE2_MTE3>(readReady[out]);
+            const uint32_t rows = filled != 0 && issued - finished == 1 ? filled : ROWS_PER_SLOT;
+            for (uint32_t r = 0; r < rows; ++r) {
+                const uint32_t src = out * ROWS_PER_SLOT + r;
+                DataCopyPad(hg[pendingDst[src]], buffers[src * ALIGNED_KV_ROW_BYTES],
+                    DataCopyExtParams{1, PACKED_KV_ROW_BYTES, 0, 0, 0});
+            }
+            SetFlag<HardEvent::MTE3_MTE2>(writeDone[out]);
+            wrote[out] = true;
+            ++finished;
+        }
+#undef HISPARSE_A3_GROUPED_UNION
+#else
         for (uint32_t b = 0; b < td.baseParams.batchSize; ++b) {
             if (!UsesCopyList(copyAll, fill.GetValue(b))) continue;
             const uint32_t n = sizes.GetValue(b);
@@ -149,6 +224,7 @@ __aicore__ inline void UnionCopy(TPipe &pipe, GM_ADDR hbm, GM_ADDR dram,
             wrote[out] = true;
             ++finished;
         }
+#endif
         for (uint32_t slot = 0; slot < 2; ++slot) {
             if (wrote[slot]) WaitFlag<HardEvent::MTE3_MTE2>(writeDone[slot]);
             pipe.ReleaseEventID<HardEvent::MTE2_MTE3>(readReady[slot]);

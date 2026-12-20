@@ -12,6 +12,9 @@
 #define HISPARSE_QUANT_SFA_ARCH22_GATHER_H
 
 #include "../hisparse_copy.h"
+#if defined(VLLM_HISPARSE_COPY_SFA_A3) && defined(__CCE_AICORE__) && __CCE_AICORE__ == 220
+#include "hisparse_a3_rows.h"
+#endif
 
 namespace hisparse_detail {
 class Arch22Gather {
@@ -89,11 +92,25 @@ public:
         return firstTile_ < 0 ? step * tileRows : ((uint32_t(firstTile_) - step) & 3U) * tileRows;
     }
 
+#if defined(VLLM_HISPARSE_COPY_SFA_A3) && defined(__CCE_AICORE__) && __CCE_AICORE__ == 220
+    __aicore__ inline void PrepareRows(bool full, uint32_t first, GlobalTensor<int32_t> &sources,
+        LocalTensor<int32_t> work, LocalTensor<int32_t> tables, LocalTensor<int32_t> out)
+    {
+        cache_.Prepare(full, *td_, batch_, static_cast<uint64_t>(query_) * TOPK_CAPACITY, first,
+            sources, slots_, resident_, hot_, work, tables, out);
+    }
+#endif
     template<uint32_t maxRows>
     __aicore__ inline uint32_t LoadRows(LocalTensor<int8_t> raw, GlobalTensor<int32_t> &sources,
         uint64_t rowBase, uint32_t first, uint32_t rows)
     {
         ASSERT(rows <= maxRows);
+#if defined(VLLM_HISPARSE_COPY_SFA_A3) && defined(__CCE_AICORE__) && __CCE_AICORE__ == 220
+        if (cache_.Active() && first >= misses_ && rows == 32) {
+            cache_.Load(raw, hbm_, first);
+            return rows;
+        }
+#endif
         int64_t destinations[maxRows];
         const DataCopyExtParams copy{1, PACKED_KV_ROW_BYTES, 0, 0, 0};
         const DataCopyPadExtParams<int8_t> pad{true, 0, KV_ROW_PADDING_BYTES, 0};
@@ -182,6 +199,9 @@ private:
     const HisparseFusedScatterCopyQuantSparseFlashAttentionTilingData *td_ = nullptr;
     GlobalTensor<int8_t> hbm_, dram_;
     GlobalTensor<int32_t> source_, resident_, hot_, ends_, fill_, slots_, missCounts_;
+#if defined(VLLM_HISPARSE_COPY_SFA_A3) && defined(__CCE_AICORE__) && __CCE_AICORE__ == 220
+    A3CachedRows cache_;
+#endif
     LocalTensor<uint32_t> owners_;
     uint32_t batch_ = 0, misses_ = 0;
     int32_t query_ = -1, firstQuery_ = 0;
