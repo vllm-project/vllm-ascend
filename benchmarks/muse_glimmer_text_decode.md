@@ -1,5 +1,30 @@
 # Muse Glimmer 1.5 30B text-only accuracy on Ascend 950DT
 
+## Recommended decode configuration
+
+Use `FULL_DECODE_ONLY` for repeated text generation. Prefill stays eager.
+The following configuration targets TP4 with up to eight concurrent sequences.
+
+```bash
+vllm serve meta-models/Muse-Glimmer-1.5-30B \
+    --revision 4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa \
+    --language-model-only --dtype bfloat16 --tensor-parallel-size 4 \
+    --max-model-len 12288 --max-num-seqs 8 --max-num-batched-tokens 8192 \
+    --gpu-memory-utilization 0.70 --enable-chunked-prefill --no-enable-prefix-caching \
+    --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,2,4,8]}'
+```
+
+To compare against eager execution, replace the compilation option with
+`--enforce-eager`. Check the worker log for `ACL graph replay is active`.
+
+Offline TPOT measurements used three batches per shape, 128 output tokens
+and greedy decoding on `cdf2b29d5`. Median per-request TPOT fell from
+51.68–61.98 ms to 10.30–19.10 ms across 2,048 and 8,192 input tokens
+at batch sizes 1, 4 and 8. The context and capture sizes below apply to
+the separate accuracy runs.
+
+## Accuracy summary
+
 FULL_DECODE_ONLY preserved the AIME score in the matched historical comparison.
 It gained one correct answer on GSM8K and lost three on GPQA Diamond and
 thirteen on MMLU-Pro. These runs do not establish numerical or accuracy parity.
