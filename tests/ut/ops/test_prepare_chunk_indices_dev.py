@@ -101,12 +101,21 @@ def test_builder_returns_an_empty_tensor_without_sequences():
 
 
 def test_device_builder_does_not_read_back_to_the_host():
-    """The point of the helper: no ``.tolist()``/``.item()`` on the device->host path."""
+    """The point of the helper: no host read-back calls on the device->host path."""
+    import ast
     import inspect
 
     # Unwrap a possible @tensor_cache wrapper so the helper's own body is inspected.
     source = inspect.getsource(getattr(prepare_chunk_indices_dev, "__wrapped__", prepare_chunk_indices_dev))
+    tree = ast.parse(source)
+    host_readback_calls = [
+        node.func.attr
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr in {"tolist", "item", "cpu"}
+    ]
 
-    assert ".tolist()" not in source
-    assert ".item()" not in source
-    assert ".cpu()" not in source
+    assert not host_readback_calls, (
+        f"device builder calls host read-back methods: {host_readback_calls}"
+    )
