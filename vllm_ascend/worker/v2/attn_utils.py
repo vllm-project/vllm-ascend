@@ -1645,8 +1645,7 @@ def _kv_cache_memory_spans(kv_cache_config: KVCacheConfig, layout: KVCacheLayout
             tensors.extend(
                 replace(tensor, layers=[layer_name], layer_stride=tensor.block_stride) for layer_name in tensor.layers
             )
-    normalized = copy(kv_cache_config)
-    normalized.kv_cache_tensors = tensors
+    normalized = replace(kv_cache_config, kv_cache_tensors=tensors)
     return normalized.segments(layout), normalized.layer_spans(layout)
 
 

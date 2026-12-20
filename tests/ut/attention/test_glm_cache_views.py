@@ -608,7 +608,8 @@ def test_specialized_or_incompatible_layouts_route_to_legacy_allocator(monkeypat
         for name, spec in specs.items()
     }
     runtime.compilation_config.static_forward_context = layers
-    legacy = MagicMock(return_value={})
+    legacy_views = {name: object() for name in specs}
+    legacy = MagicMock(return_value=legacy_views)
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
     monkeypatch.setattr(attn_utils, "_allocate_kv_cache", legacy)
@@ -617,10 +618,11 @@ def test_specialized_or_incompatible_layouts_route_to_legacy_allocator(monkeypat
     sizes = [get_group_layout(group).block_size for group in config.kv_cache_groups]
     caches = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), layout, sizes)
     if vllm_version_is("0.35.0"):
-        assert caches is legacy.return_value
+        assert caches is legacy_views
     else:
-        assert caches == {}
-        assert caches is not legacy.return_value
+        assert caches is not legacy_views
+        for layer_name, view in legacy_views.items():
+            assert caches[layer_name] is view
     legacy.assert_called_once()
 
 

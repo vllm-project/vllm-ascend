@@ -442,6 +442,32 @@ def test_validate_adaptive_preserves_other_configs(adaptive, cp_size):
     _validate_adaptive_verification_config(config)
 
 
+@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Main-only draft_early_exit guard")
+def test_validate_adaptive_rejects_draft_early_exit():
+    config = SimpleNamespace(
+        speculative_config=SimpleNamespace(draft_early_exit=True, enable_adaptive_verification=True),
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=1, decode_context_parallel_size=1),
+    )
+    with pytest.raises(ValueError, match="draft_early_exit is not supported on Ascend NPU"):
+        _validate_adaptive_verification_config(config)
+
+
+@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Main-only draft_early_exit guard")
+@pytest.mark.parametrize("draft_early_exit", [False, None])
+def test_validate_adaptive_disabled_draft_early_exit_preserves_checks(draft_early_exit):
+    config = SimpleNamespace(
+        speculative_config=SimpleNamespace(
+            draft_early_exit=draft_early_exit,
+            enable_adaptive_verification=True,
+        ),
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=1, decode_context_parallel_size=1),
+    )
+    _validate_adaptive_verification_config(config)
+    config.parallel_config.prefill_context_parallel_size = 2
+    with pytest.raises(ValueError, match="Adaptive verification.*PCP=2, DCP=1"):
+        _validate_adaptive_verification_config(config)
+
+
 @pytest.mark.parametrize(
     "use_mla,pcp_size,dcp_size",
     [

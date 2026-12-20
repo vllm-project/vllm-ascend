@@ -268,9 +268,8 @@ class HCCLTrainerWeightTransferEngine(NCCLTrainerWeightTransferEngine):
         rendezvous = (
             nullcontext() if vllm_version_is("0.35.0") else engine._pause_for_init()  # type: ignore[attr-defined]
         )
-        executor = ThreadPoolExecutor(max_workers=1)
         try:
-            with rendezvous:
+            with ThreadPoolExecutor(max_workers=1) as executor, rendezvous:
                 future = executor.submit(client.init_weight_transfer_engine, worker_init_payload(worker_init_info))
                 engine.model_update_group = hccl_common.trainer_init(init_info, rank=init_info.rank)
                 future.result()
@@ -278,8 +277,6 @@ class HCCLTrainerWeightTransferEngine(NCCLTrainerWeightTransferEngine):
             with suppress(Exception):
                 engine.shutdown()
             raise
-        finally:
-            executor.shutdown(wait=False)
         return engine
 
     def send_weights(self) -> None:

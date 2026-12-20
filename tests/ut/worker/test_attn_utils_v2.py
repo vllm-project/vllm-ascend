@@ -2579,14 +2579,17 @@ def test_dsa_builder_receives_full_graph_mode(capture, full_graph):
 
 
 @pytest.mark.parametrize("for_cudagraph_capture", [False, True])
-def test_build_attn_metadata_propagates_prefill_and_pcp_context(for_cudagraph_capture):
+@pytest.mark.parametrize("pcp_partitioned", [True, False], ids=["partitioned", "unpartitioned"])
+def test_build_attn_metadata_propagates_prefill_and_pcp_context(for_cudagraph_capture, pcp_partitioned):
     builder = _CaptureStateBuilder() if for_cudagraph_capture else _PrefillStateBuilder()
     attn_group = _metadata_test_group(["layer.0"], builder)
     kv_cache_config = SimpleNamespace(
         kv_cache_groups=[SimpleNamespace(kv_cache_spec=object())],
     )
     is_prefilling = torch.tensor([True])
-    pcp_context: SimpleNamespace = SimpleNamespace(for_attention_group=lambda _: pcp_context)
+    pcp_context: SimpleNamespace | None = (
+        SimpleNamespace(for_attention_group=lambda _: pcp_context) if pcp_partitioned else None
+    )
 
     metadata = attn_utils.build_attn_metadata(
         attn_groups=[[attn_group]],
@@ -2602,7 +2605,7 @@ def test_build_attn_metadata_propagates_prefill_and_pcp_context(for_cudagraph_ca
         kv_cache_config=kv_cache_config,
         is_prefilling=is_prefilling,
         pcp_context=pcp_context,  # type: ignore[arg-type]
-        pcp_partitioned=True,
+        pcp_partitioned=pcp_partitioned,
         seq_lens_np=np.array([1], dtype=np.int32),
         positions=torch.tensor([0], dtype=torch.int64),
         for_cudagraph_capture=for_cudagraph_capture,
@@ -2613,7 +2616,8 @@ def test_build_attn_metadata_propagates_prefill_and_pcp_context(for_cudagraph_ca
     assert builder.extra_kwargs == {}
     assert builder.common_attn_metadata is not None
     assert builder.common_attn_metadata.pcp_context is pcp_context
-    assert builder.common_attn_metadata.pcp_cache_group_idx == 0
+    assert builder.common_attn_metadata.pcp_cache_group_idx == (0 if pcp_partitioned else None)
+    assert builder.common_attn_metadata.pcp_partitioned is pcp_partitioned
     assert builder.common_attn_metadata.draft_index == 1
 
 

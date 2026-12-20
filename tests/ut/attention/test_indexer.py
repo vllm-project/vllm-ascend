@@ -27,6 +27,7 @@ from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, LegacyMLAAttentionSpec
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.device.device_op import A5DeviceAdaptor
+from vllm_ascend.utils import vllm_version_is
 
 _KERNEL_BLOCK_SIZE = 128
 
@@ -442,11 +443,27 @@ def test_sfa_indexer_metadata_builder_builds_pcp_dcp_slots(
 
 
 @pytest.mark.parametrize(
-    "decode_tokens,actual_tokens,sharded_layout,shard_decode",
-    [(0, 4, True, False), (1, 4, True, False), (4, 4, True, True), (4, 4, True, False), (4, 3, False, False)],
-    ids=["prefill", "mixed", "sharded-decode", "replicated-decode", "replicated-draft-padding"],
+    "decode_tokens,actual_tokens,sharded_layout,shard_decode,local_slot_rows",
+    [
+        pytest.param(0, 4, True, False, False, id="prefill"),
+        pytest.param(1, 4, True, False, False, id="mixed"),
+        pytest.param(4, 4, True, True, False, id="sharded-decode"),
+        pytest.param(4, 4, True, False, False, id="replicated-decode"),
+        pytest.param(4, 3, False, False, False, id="replicated-draft-padding"),
+        pytest.param(
+            2,
+            4,
+            True,
+            False,
+            True,
+            id="local-slot-rows",
+            marks=pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Main-lane PCP slice branch"),
+        ),
+    ],
 )
-def test_c4_pcp_gather_preserves_packed_bytes(monkeypatch, decode_tokens, actual_tokens, sharded_layout, shard_decode):
+def test_c4_pcp_gather_preserves_packed_bytes(
+    monkeypatch, decode_tokens, actual_tokens, sharded_layout, shard_decode, local_slot_rows
+):
     indexer = AscendSFAIndexerBackend.__new__(AscendSFAIndexerBackend)
     indexer.pcp_size = 2
     indexer.enable_sparse_li_c4 = True
@@ -456,7 +473,7 @@ def test_c4_pcp_gather_preserves_packed_bytes(monkeypatch, decode_tokens, actual
     key = torch.arange(256, dtype=torch.uint8).reshape(4, 64)
     scale_bytes = torch.tensor([0, 1, 127, 255] * 4, dtype=torch.uint8).reshape(4, 2, 2)
     scale = scale_bytes.view(torch.float8_e8m0fnu)
-    slots = torch.arange(8 if sharded_layout else 4)
+    slots = torch.arange(4 if local_slot_rows else (8 if sharded_layout else 4))
     metadata = SimpleNamespace(
         slot_mapping=slots,
         num_decode_tokens=decode_tokens,
@@ -476,6 +493,9 @@ def test_c4_pcp_gather_preserves_packed_bytes(monkeypatch, decode_tokens, actual
 
     sync_gather = Mock(side_effect=all_gather_sync)
     async_gather = Mock(side_effect=all_gather_async)
+    gather_helper = Mock(side_effect=AssertionError("Main-lane slice must not call prefill gather"))
+    if local_slot_rows:
+        monkeypatch.setattr(indexer_module, "_gather_prefill_cache_inputs", gather_helper)
     monkeypatch.setattr(pcp, "get_pcp_group", lambda: SimpleNamespace(world_size=2, all_gather=sync_gather))
     monkeypatch.setattr(indexer_module, "get_pcp_group", lambda: SimpleNamespace(world_size=2))
     monkeypatch.setattr(indexer_module, "all_gather_async", async_gather)
@@ -483,7 +503,14 @@ def test_c4_pcp_gather_preserves_packed_bytes(monkeypatch, decode_tokens, actual
     replicated = (0 if shard_decode else decode_tokens) if sharded_layout else actual_tokens
     assert callable(gathered) == (sharded_layout and replicated == 0)
     actual_key, actual_scale, actual_slots = gathered() if callable(gathered) else gathered
-    if sharded_layout and replicated == 0:
+    if local_slot_rows:
+        expected_key = key[:replicated]
+        expected_scale = scale_bytes[:replicated]
+        expected_slots = slots[:replicated]
+        sync_gather.assert_not_called()
+        async_gather.assert_not_called()
+        gather_helper.assert_not_called()
+    elif sharded_layout and replicated == 0:
         expected_key = torch.cat((key, key.bitwise_xor(128)))
         expected_scale = torch.cat((scale_bytes, scale_bytes.bitwise_xor(128)))
         expected_slots = slots
