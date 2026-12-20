@@ -389,3 +389,24 @@ class TestMRv2Mtp310(TestBase):
             speculator.propose(**kwargs, num_rejected=torch.tensor([2], dtype=torch.int32))
         self.assertEqual(counts_seen, [[0], [2]])
         self.assertIsNone(speculator._last_num_rejected_cpu)
+
+    def test_310p_dynamic_k_prunes_unreachable_batch_sizes_without_width_duplication(self):
+        manager = object.__new__(AutoRegressiveAclGraphManager310)
+        manager.is_draft_model_prefill = False
+        manager.max_num_reqs = 8
+        d1 = BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=1, num_reqs=1, uniform_token_count=1)
+        d4 = BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=4, num_reqs=4, uniform_token_count=1)
+        d8 = BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=8, num_reqs=8, uniform_token_count=1)
+        manager._capture_descs = {CUDAGraphMode.FULL: [d8, d4, d1]}
+        manager._decode_descs = {(1, 0, 1): [d1, d1, d4, d4, d4, d8, d8, d8, d8]}
+        spec_cfg = SimpleNamespace(
+            num_speculative_tokens_per_batch_size=[(1, 2, 4), (3, 4, 2), (5, 6, 1), (7, 8, 0)],
+            num_speculative_tokens=4,
+            uses_dynamic_speculative_decoding=lambda: True,
+        )
+        manager.vllm_config = SimpleNamespace(speculative_config=spec_cfg, num_speculative_tokens=4)
+        manager.speculator = SimpleNamespace(speculative_config=spec_cfg)
+
+        manager._prune_unreachable_dynamic_k_capture_descs(specialize_width=False)
+        # 310P reuses one single-step decode graph per reachable size; skips batch 8 (K<=1).
+        self.assertEqual(manager._capture_descs[CUDAGraphMode.FULL], [d4, d1])

@@ -175,6 +175,8 @@ class AutoRegressiveAclGraphManager310(AutoRegressiveAclGraphManager):
             device=self.speculator.device,
         )
         self._decode_step_hidden_states = torch.empty_like(self.speculator.hidden_states[: self.max_num_reqs])
+        if self._should_specialize_spec_tokens():
+            self._prune_unreachable_dynamic_k_capture_descs(specialize_width=False)
         with communicator_switch(), model_capture_wrapper(self.speculator, False):
 
             def create_forward_fn(desc: BatchExecutionDescriptor):
