@@ -14,7 +14,7 @@ This guide covers the validated Atlas 800I A3 and 950DT Products platforms. A2 a
 
 Kimi K3.1 Pro is a multimodal Mixture-of-Experts (MoE) model developed by Moonshot AI as an evolution of Kimi K3. It retains the hybrid attention and Latent MoE architecture and introduces DSA sparse attention. The model supports visual understanding and a one-million-token context, combining language understanding, reasoning, and tool calling for coding, long-document processing, and multi-step agent tasks.
 
-This guide provides basic and 1M configurations with one four-node Prefill (P) instance and one four-node Decode (D) instance (1P1D) for Atlas 800I A3 and 950DT Products. Use the parallelism, cache types, and parsers specified by each platform's templates. [Section 5.3](#53-pooled-pd) provides the Atlas 800I A3 pooled reference and the 950DT Products pooled configuration.
+For basic and 1M PD separation, Atlas 800I A3 uses 16 model nodes (8P+8D). Two four-node Prefill instances share one eight-node Decode instance. The 950DT Products examples use one four-node Prefill instance and one four-node Decode instance. [Section 5.3](#53-pooled-pd) covers pooled deployment on both platforms.
 
 Kimi K3.1 Pro is supported in **vLLM-Ascend v0.30.0 and later**. In **vLLM-Ascend v0.34.0**, Kimi K3.1 Pro supports PD separation and W4A8C8 quantization on both Atlas 800I A3 and 950DT Products. This guide follows the deployment configurations on the vLLM-Ascend `releases/v0.34.0` branch for both Atlas 800I A3 and 950DT Products, using **vLLM v0.34.0** as a reference. See [Section 4.1](#41-docker-image-installation) for the platform-specific images. Supported scenarios, performance, and configuration interfaces may evolve in later releases.
 
@@ -30,7 +30,7 @@ Refer to the [feature guide](../../user_guide/feature_guide/index.md) for featur
 
 | Weight Version | Hardware Requirements | Download Links | Notes |
 |---|---|---|---|
-| Kimi K3.1 Pro target model (A3)<br>`Kimi-K3.1-Pro-w4a8` | PD separation:<br>1 Prefill instance (4 nodes) + 1 Decode instance (4 nodes), 8 Atlas 800I A3 servers total, with 16 devices per node (64 GB × 16). | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Kimi-K3.1-Pro-w4a8) | Use the W4A8 quantized checkpoint for A3 with `--quantization ascend`. See [Section 5](#5-online-service-deployment) for the topology and loading options. |
+| Kimi K3.1 Pro target model (A3)<br>`Kimi-K3.1-Pro-w4a8` | PD separation:<br>2 Prefill instances (4 nodes each) + 1 shared Decode instance (8 nodes), 16 Atlas 800I A3 servers total, with 16 devices per node (64 GB × 16). | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Kimi-K3.1-Pro-w4a8) | Use the W4A8 quantized checkpoint for A3 with `--quantization ascend`. See [Section 5](#5-online-service-deployment) for the topology and loading options. |
 | Kimi K3.1 Pro target model (950DT Products)<br>`Kimi-K3.1-Pro-w4a8-mxfp` | Basic, 1M, and pooled PD separation:<br>1 Prefill instance (4 nodes) + 1 Decode instance (4 nodes), 8 950DT servers total.<br>High-throughput PD ([Section 5.4](#54-high-throughput-decode)):<br>1 Prefill instance (4 nodes) + 1 Decode instance (8 nodes), 12 950DT servers total.<br>Each node has 8 NPUs with 96 GB per device (96 GB × 8). | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Kimi-K3.1-Pro-w4a8-mxfp) | Use the W4A8_MXFP quantized checkpoint for 950DT Products with `--quantization ascend`. See the [950DT server specifications](https://www.hiascend.com/hardware/ai-server) and the host RAM/storage planning guidance below. |
 | Kimi K3.1 Pro DSpark draft (A3 and 950DT Products)<br>`Kimi-K3.1-Pro-DSpark-preview` | Atlas 800I A3 and 950DT Products | [Hugging Face](https://huggingface.co/Inferact/Kimi-K3.1-Pro-DSpark-preview) | The same draft checkpoint supports both A3 and 950DT Products. Download it in addition to the platform-specific target model. |
 | Kimi K3.1 Pro DSpark sliding-window draft (A3 and 950DT Products)<br>`Kimi-K3.1-Pro-DSpark` | Atlas 800I A3 and 950DT Products | [ModelScope](https://www.modelscope.cn/models/Inferact/Kimi-K3.1-Pro-DSpark) | The same draft checkpoint supports both A3 and 950DT Products. Download it in addition to the platform-specific target model. |
@@ -49,7 +49,7 @@ The following recommendations are capacity-planning allowances. Size each host f
 
 | Resource | Planning recommendation |
 |---|---|
-| Host RAM | Budget for checkpoint loading, all local workers, the OS, and any CPU KV or Memcache allocations. In [Section 5.4](#54-high-throughput-decode), each Decode host runs 8 ranks. The [CPU offload budget](../../user_guide/feature_guide/preempt_offload_connector.md#configuration-parameters) is 4 GiB per rank (`cpu_bytes_to_use_per_rank=4294967296`), so allow `8 × 4 GiB = 32 GiB` per Decode host for CPU KV cache alone. Check available RAM and actual cache allocations in the startup logs. |
+| Host RAM | Budget for checkpoint loading, all local workers, the OS, and any CPU KV or Memcache allocations. Each A3 Decode host runs 16 ranks. Allow `16 × 4 GiB = 64 GiB` per host for CPU KV offload. In [Section 5.4](#54-high-throughput-decode), each Decode host runs 8 ranks. The [CPU offload budget](../../user_guide/feature_guide/preempt_offload_connector.md#configuration-parameters) is 4 GiB per rank (`cpu_bytes_to_use_per_rank=4294967296`), so allow `8 × 4 GiB = 32 GiB` per Decode host for CPU KV cache alone. Check available RAM and actual cache allocations in the startup logs. |
 | Model storage | As a planning recommendation, reserve available space of at least `2 × (target checkpoint size + draft checkpoint size)` on the filesystem holding a complete checkpoint copy, allowing for a download/cache copy and a serving copy. Budget container images, logs, and any pool/offload files separately. A shared checkpoint filesystem is counted once for capacity, but must be accessible from every model host. |
 
 After downloading the complete checkpoints, check their sizes, the backing filesystems, and available host RAM on every model host:
@@ -162,19 +162,19 @@ MegaMoE refers to the fused MoE computation path controlled by `enable_fused_mc2
 
 ### 5.1 Basic Multi-node PD Separation Deployment {: #51-pd-deployment}
 
-In both platform examples, one Prefill instance spans nodes P0–P3 and one Decode instance spans nodes D0–D3, for a total of eight model nodes. The four Decode nodes run data-parallel ranks 0–3 of the same Decode instance. The examples use a 1:1 ratio. Choose the number of Prefill and Decode instances independently to match your workload.
+On Atlas 800I A3, P0–P3 and P4–P7 form two independent Prefill instances that share one Decode instance on D0–D7 (8P+8D). On 950DT Products, one Prefill instance spans P0–P3 and one Decode instance spans D0–D3.
 
 #### 5.1.1 Create the Engine Templates {: #511-create-the-engine-templates}
 
 === "A3 series"
 
-    On A3, the Prefill instance uses **DP1 / PP4 / PCP16 / TP1 / DCP16**, with layer partition `24,24,24,21`, and the Decode instance uses **DP4 / DCP16 / TP16**. Only P0 exposes the Prefill API; each of the four Decode nodes exposes its own API.
+    Each A3 Prefill instance uses **DP1 / PP4 / PCP16 / TP1 / DCP16** with layer partition `24,24,24,21`. P0 and P4 expose the Prefill APIs. Decode uses **DP128 / PP1 / PCP1 / TP1 / DCP1** with expert parallelism. Each of the eight Decode nodes runs 16 ranks, one per logical NPU. The seven components in `finegrained_tp_config` use local TP16 across those ranks.
 
-    Both roles use Model Runner V2, ReplaySSM, and MooncakeConnectorV2 through MultiConnector, with a maximum model length of `204800`. Prefill uses eager execution and a GPU memory utilization setting of `0.90`, and enables PCP16, DCP16, and MegaMoE. Shared-expert DP is disabled on Prefill because it uses TP1. Decode uses `FULL_DECODE_ONLY` and a GPU memory utilization setting of `0.80`, with shared-expert multistream overlap, scheduler recomputation, and MLAPO enabled.
+    Both roles use Model Runner V2, ReplaySSM, BLHNC layout and INT8 attention and indexer caches with block size `768`. The basic example limits context to `204800` tokens. Prefill uses eager execution, prefix caching, FlashComm1, MegaMoE and shared-expert DP. Decode disables prefix caching and uses `FULL_DECODE_ONLY`, dynamic EPLB, shared-expert overlap, scheduler recomputation and MLAPO.
 
-    Leave `HCCL_OP_EXPANSION_MODE` unset on Prefill and set it to `AIV` on Decode. Use `HCCL_BUFFSIZE=2048` on Prefill and `HCCL_BUFFSIZE=1024` on Decode. The main attention cache and indexer K cache use INT8, with a block size and interleave size of `768` on both roles. The Prefill topology in the connector configuration on both roles is TP1 / PCP16 / PP4 / DCP16.
+    Both roles use `MooncakeConnectorV2` through `MultiConnector`. Decode also uses `PreemptOffloadConnector`. Budget 4 GiB of host memory per Decode rank (64 GiB per Decode node) in addition to model and system memory. Use `--allowed-local-media-path /` only in a trusted environment. For other deployments, restrict it to a dedicated media directory or omit the option.
 
-    DSpark is optional and enabled in the templates. To run without DSpark, remove `--speculative-config` and `--use-replayssm` from both roles. Draft TP is 1 on Prefill and 16 on Decode and must match the target TP on each role; both roles use three speculative tokens. Refer to the [Mooncake PD disaggregation guide](../../tutorials/features/pd_disaggregation_mooncake_multi_node.md) for the general service workflow.
+    DSpark is optional and enabled in the templates. To run without DSpark, remove `--speculative-config` and `--use-replayssm` from both roles. Both roles use draft TP1 and three speculative tokens. Refer to the [Mooncake PD disaggregation guide](../../tutorials/features/pd_disaggregation_mooncake_multi_node.md) for the general service workflow.
 
     MooncakeConnectorV2 exchanges actual layer metadata through its handshake and does not read `pp_layer_partition` from `kv_connector_extra_config`. Keep `VLLM_PP_LAYER_PARTITION=24,24,24,21` on every Prefill node for model layer partitioning; leave the environment variable unset on Decode. Use the same partition in the connector's `prefill` configuration on both roles. This applies to the basic, 1M, and pooled templates.
 
@@ -184,23 +184,24 @@ In both platform examples, one Prefill instance spans nodes P0–P3 and one Deco
 
     === "Prefill"
 
-        Save the Prefill template below as `run_dp_template.sh`. Fill in the local IP, NIC, model paths, KV/HCCL ports, and the top-level `API_PORT`, `NODE_RANK`, `MASTER_ADDR`, and `MASTER_PORT` variables, then start it directly with Bash. The script automatically sets `--headless` on P1–P3.
+        Save the template as `run_dp_template.sh`. Set the local IP, NIC, model paths, `NODE_RANK` and `MASTER_ADDR` for each four-node group as shown in [Section 5.1.2](#512-start-the-engines-and-proxy). Only P0 and P4 run without `--headless`.
 
         ```bash
         #!/usr/bin/env bash
         set -euo pipefail
 
-        API_PORT="<PREFILL_API_PORT>"
+        API_PORT="29088"
         NODE_RANK="<PREFILL_NODE_RANK>"
         MASTER_ADDR="<PREFILL_MASTER_IP>"
-        MASTER_PORT="<PREFILL_MASTER_PORT>"
-        PREFILL_DP_RPC_PORT='<PREFILL_DP_RPC_PORT>'
+        MASTER_PORT="29501"
+        PREFILL_DP_RPC_PORT='16341'
+        [[ $NODE_RANK =~ ^[0-3]$ ]] || { echo "Set NODE_RANK to 0–3 within this PP group." >&2; exit 2; }
         headless_args=()
         if (( NODE_RANK > 0 )); then
             headless_args=(--headless)
         fi
 
-        KV_PORT='<PREFILL_KV_PORT>'
+        KV_PORT='33100'
         nic_name='<PREFILL_NIC_NAME>'
         local_ip='<PREFILL_LOCAL_IP>'
 
@@ -212,10 +213,12 @@ In both platform examples, one Prefill instance spans nodes P0–P3 and one Deco
         export GLOO_SOCKET_IFNAME="$nic_name"
         export HCCL_BUFFSIZE=2048
         export HCCL_CONNECT_TIMEOUT=1200
-        export HCCL_IF_BASE_PORT='<PREFILL_HCCL_BASE_PORT>'
-        export HCCL_HOST_SOCKET_PORT_RANGE='<PREFILL_HCCL_PORT_RANGE>'
+        export HCCL_IF_BASE_PORT='45000'
+        export HCCL_HOST_SOCKET_PORT_RANGE='45000-45511'
         export HCCL_NPU_SOCKET_PORT_RANGE=auto
         export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+        export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
+        export VLLM_KV_CACHE_LAYOUT=BLHNC
         export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
         export PYTHONHASHSEED=0
         export VLLM_USE_V2_MODEL_RUNNER=1
@@ -227,7 +230,7 @@ In both platform examples, one Prefill instance spans nodes P0–P3 and one Deco
         export FLA_STABLE_DEBUG_DESC=0
 
         vllm serve '/root/.cache/Kimi-K3.1-Pro-w4a8' \
-            --host "$local_ip" \
+            --host 0.0.0.0 \
             --port "$API_PORT" \
             --quantization ascend \
             --enable-auto-tool-choice \
@@ -259,8 +262,6 @@ In both platform examples, one Prefill instance spans nodes P0–P3 and one Deco
             --trust-remote-code \
             --gpu-memory-utilization 0.90 \
             --block-size 768 \
-            --cp-kv-cache-interleave-size 768 \
-            --num-gpu-blocks-override 246 \
             --kv-cache-dtype int8 \
             --attention_config.indexer_kv_dtype int8 \
             --speculative-config '{"method":"dspark","model":"<YOUR_DRAFT_MODEL_PATH>","num_speculative_tokens":3,"draft_tensor_parallel_size":1,"draft_sample_method":"greedy","kv_cache_dtype":"bfloat16","enforce_eager":true}' \
@@ -269,7 +270,9 @@ In both platform examples, one Prefill instance spans nodes P0–P3 and one Deco
             --skip-mm-profiling \
             --enable-prefix-caching \
             --use-replayssm \
-            --additional-config '{"multistream_overlap_shared_expert":false,"enable_fused_mc2":2,"enable_shared_expert_dp":false}' \
+            --allowed-local-media-path / \
+            --model-loader-extra-config '{"enable_multithread_load":true,"num_threads":128}' \
+            --additional-config '{"enable_flashcomm1":true,"multistream_overlap_shared_expert":false,"enable_fused_mc2":2,"enable_shared_expert_dp":true}' \
             --limit-mm-per-prompt '{"vision_chunk":2}' \
             --kv-transfer-config '{
               "kv_connector": "MultiConnector",
@@ -279,7 +282,7 @@ In both platform examples, one Prefill instance spans nodes P0–P3 and one Deco
                   {
                     "kv_connector": "MooncakeConnectorV2",
                     "kv_role": "kv_producer",
-                    "kv_port": "'"$KV_PORT"'",
+                    "kv_port": '"$KV_PORT"',
                     "kv_connector_extra_config": {
                       "prefill": {
                         "dp_size": 1,
@@ -290,11 +293,11 @@ In both platform examples, one Prefill instance spans nodes P0–P3 and one Deco
                         "pp_layer_partition": "24,24,24,21"
                       },
                       "decode": {
-                        "dp_size": 4,
-                        "tp_size": 16,
+                        "dp_size": 128,
+                        "tp_size": 1,
                         "pp_size": 1,
                         "pcp_size": 1,
-                        "dcp_size": 16
+                        "dcp_size": 1
                       }
                     }
                   }
@@ -313,23 +316,14 @@ In both platform examples, one Prefill instance spans nodes P0–P3 and one Deco
 
     === "Decode"
 
-        Save the Decode template below as `run_dp_template.sh` on each Decode node. Fill in the local IP, network interface, and model path. Fill in the KV port for your environment, avoiding port conflicts.
+        Save the template as `run_dp_template.sh` on D0–D7. Set the local IP, network interface and model paths. Use the launcher in [Section 5.1.2](#512-start-the-engines-and-proxy) to supply the rank and port for each process.
 
         ```bash
         #!/usr/bin/env bash
         set -euo pipefail
 
-        # Start one Decode DP rank. The script requires $1-$7 and provides no defaults.
-        # $1  Comma-separated local NPU IDs (0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15 here).
-        # $2  API port for this rank (1-65535, launcher default 9000).
-        # $3  Global Decode DP size (positive integer, 4 here).
-        # $4  Global DP rank (0 to DP size minus 1, launcher starts at 0 by default).
-        # $5  Decode master IP (use D0's IP on every rank).
-        # $6  DP RPC port on D0 (1-65535, same on all ranks, launcher default 12345).
-        # $7  TP size (number of visible NPUs, 16 here, launcher default 1).
-        # Use distinct, free ports for the API, DP RPC and KV transfer on the same host.
-
-        # launch_online_dp.py also passes $8 (PCP) and $9 (PP), both fixed at 1 here.
+        # One process per NPU. The launcher supplies the device, port, global DP size,
+        # global rank, D0 IP, RPC port and TP size, followed by optional PCP and PP.
         if (( $# != 7 && $# != 9 )); then
             echo "Usage: bash $0 <npu_ids> <api_port> <dp_size> <dp_rank> <master_ip> <dp_rpc_port> <tp_size> [1 1]" >&2
             exit 2
@@ -339,7 +333,13 @@ In both platform examples, one Prefill instance spans nodes P0–P3 and one Deco
             exit 2
         fi
 
-        KV_PORT='<DECODE_KV_PORT>'
+        if [[ $3 != 128 || $7 != 1 || ! $4 =~ ^[0-9]+$ ]] || (( $4 >= 128 )); then
+            echo "Expected DP128, TP1 and global rank 0–127." >&2
+            exit 2
+        fi
+
+        KV_PORT='33500'
+        engine_id="kimi-k31-d-$4"
         nic_name='<DECODE_NIC_NAME>'
         local_ip='<DECODE_LOCAL_IP>'
 
@@ -350,10 +350,12 @@ In both platform examples, one Prefill instance spans nodes P0–P3 and one Deco
         export HCCL_SOCKET_IFNAME="$nic_name"
         export GLOO_SOCKET_IFNAME="$nic_name"
         export HCCL_OP_EXPANSION_MODE=AIV
-        export HCCL_BUFFSIZE=1024
+        export HCCL_BUFFSIZE=500
         export HCCL_CONNECT_TIMEOUT=1200
         export ASCEND_RT_VISIBLE_DEVICES="$1"
-        export PYTORCH_NPU_ALLOC_CONF=expandable_segments:False
+        export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
+        export VLLM_KV_CACHE_LAYOUT=BLHNC
+        export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
         export PYTHONHASHSEED=0
         export VLLM_USE_V2_MODEL_RUNNER=1
         export VLLM_ENGINE_READY_TIMEOUT_S=1800
@@ -363,7 +365,7 @@ In both platform examples, one Prefill instance spans nodes P0–P3 and one Deco
         export FLA_STABLE_DEBUG_DESC=0
 
         vllm serve '/root/.cache/Kimi-K3.1-Pro-w4a8' \
-            --host "$local_ip" \
+            --host 0.0.0.0 \
             --port "$2" \
             --quantization ascend \
             --enable-auto-tool-choice \
@@ -379,38 +381,65 @@ In both platform examples, one Prefill instance spans nodes P0–P3 and one Deco
             --tensor-parallel-size "$7" \
             --pipeline-parallel-size 1 \
             --prefill-context-parallel-size 1 \
-            --decode-context-parallel-size 16 \
-            --cp-kv-cache-interleave-size 768 \
+            --decode-context-parallel-size 1 \
             --block-size 768 \
             --enable-expert-parallel \
             --seed 1024 \
             --served-model-name kimi-k3.1-pro \
             --max-model-len 204800 \
-            --max-num-batched-tokens 8192 \
-            --max-num-seqs 32 \
+            --max-num-batched-tokens 128 \
+            --max-num-seqs 8 \
             --trust-remote-code \
-            --gpu-memory-utilization 0.80 \
+            --gpu-memory-utilization 0.92 \
             --kv-cache-dtype int8 \
             --attention_config.indexer_kv_dtype int8 \
-            --speculative-config '{"method":"dspark","model":"<YOUR_DRAFT_MODEL_PATH>","num_speculative_tokens":3,"draft_tensor_parallel_size":16,"draft_sample_method":"greedy","kv_cache_dtype":"bfloat16","enforce_eager":false}' \
+            --speculative-config '{"method":"dspark","model":"<YOUR_DRAFT_MODEL_PATH>","num_speculative_tokens":3,"draft_tensor_parallel_size":1,"draft_sample_method":"greedy","kv_cache_dtype":"bfloat16","enforce_eager":false}' \
             --mm-encoder-tp-mode data \
             --mm-processor-cache-gb 1 \
             --skip-mm-profiling \
             --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
-            --enable-prefix-caching \
+            --no-enable-prefix-caching \
             --use-replayssm \
-            --additional-config '{"multistream_overlap_shared_expert":true,"enable_mlapo":true,"scheduler_config":{"recompute_scheduler_enable":true}}' \
+            --allowed-local-media-path / \
+            --model-loader-extra-config '{"enable_multithread_load":true,"num_threads":128}' \
+            --enable-eplb \
+            --eplb-config.window_size 512 \
+            --eplb-config.step_interval 1024 \
+            --eplb-config.num_redundant_experts 128 \
+            --additional-config '{
+              "finegrained_tp_config": {
+                "qkv_iproj_tensor_parallel_size": 16,
+                "gproj_tensor_parallel_size": 16,
+                "oproj_tensor_parallel_size": 16,
+                "mlp_tensor_parallel_size": 16,
+                "shared_expert_tensor_parallel_size": 16,
+                "embedding_tensor_parallel_size": 16,
+                "lmhead_tensor_parallel_size": 16
+              },
+              "enable_shared_expert_dp": false,
+              "enable_mlapo": true,
+              "multistream_overlap_shared_expert": true,
+              "enable_force_eplb": false,
+              "scheduler_config": {
+                "recompute_scheduler_enable": true
+              },
+              "eplb_config": {
+                "mode": "dynamic"
+              }
+            }' \
             --limit-mm-per-prompt '{"vision_chunk":2}' \
             --kv-transfer-config '{
               "kv_connector": "MultiConnector",
               "kv_role": "kv_consumer",
+              "engine_id": "'"$engine_id"'",
               "kv_connector_extra_config": {
                 "connectors": [
                   {
                     "kv_connector": "MooncakeConnectorV2",
                     "kv_role": "kv_consumer",
-                    "kv_port": "'"$KV_PORT"'",
+                    "kv_port": '"$KV_PORT"',
                     "kv_connector_extra_config": {
+                      "transfer_max_workers": 4,
                       "prefill": {
                         "dp_size": 1,
                         "tp_size": 1,
@@ -420,12 +449,19 @@ In both platform examples, one Prefill instance spans nodes P0–P3 and one Deco
                         "pp_layer_partition": "24,24,24,21"
                       },
                       "decode": {
-                        "dp_size": 4,
-                        "tp_size": 16,
+                        "dp_size": 128,
+                        "tp_size": 1,
                         "pp_size": 1,
                         "pcp_size": 1,
-                        "dcp_size": 16
+                        "dcp_size": 1
                       }
+                    }
+                  },
+                  {
+                    "kv_connector": "PreemptOffloadConnector",
+                    "kv_role": "kv_consumer",
+                    "kv_connector_extra_config": {
+                      "cpu_bytes_to_use_per_rank": 4294967296
                     }
                   }
                 ]
@@ -438,7 +474,7 @@ In both platform examples, one Prefill instance spans nodes P0–P3 and one Deco
         The `vllm serve` command above includes the following DSpark option. Use the same draft checkpoint and three speculative tokens on both roles.
 
         ```bash
-        --speculative-config '{"method":"dspark","model":"<YOUR_DRAFT_MODEL_PATH>","num_speculative_tokens":3,"draft_tensor_parallel_size":16,"draft_sample_method":"greedy","kv_cache_dtype":"bfloat16","enforce_eager":false}'
+        --speculative-config '{"method":"dspark","model":"<YOUR_DRAFT_MODEL_PATH>","num_speculative_tokens":3,"draft_tensor_parallel_size":1,"draft_sample_method":"greedy","kv_cache_dtype":"bfloat16","enforce_eager":false}'
         ```
 
 === "950DT Products"
@@ -731,115 +767,112 @@ The Decode launcher is located at [`vllm-ascend/examples/external_online_dp/laun
 
 === "A3 series"
 
-    **Start Prefill (P0–P3)**
+    **Start Prefill (P0–P7)**
 
-    Save the matching Prefill template as `run_dp_template.sh` on each P node, fill in its variables, and run it directly without positional arguments. This deployment uses DP=1 and PP=4 on Prefill, with one PP stage per node.
+    Save the Prefill template as `run_dp_template.sh` on every Prefill node. Set `NODE_RANK` and `MASTER_ADDR` separately for the two independent PP4 groups. Keep `--nnodes 4` in both groups.
 
-    On A3, Prefill uses TP1, PCP16, and DCP16, with 16 NPU devices per node.
+    | Nodes | `NODE_RANK` in order | `MASTER_ADDR` | API endpoint |
+    |---|---|---|---|
+    | P0–P3 | `0, 1, 2, 3` | P0 IP | `<P0_IP>:29088` |
+    | P4–P7 | `0, 1, 2, 3` | P4 IP | `<P4_IP>:29088` |
+
+    Start P0 and P4 first, then run the same command on their headless peers. Each group uses master port `29501`, DP RPC port `16341` and Mooncake KV port `33100` on its own hosts.
 
     ```bash
     bash run_dp_template.sh
     ```
 
-    | Prefill script variable | Configuration |
-    |---|---|
-    | `NODE_RANK` | Set to `0, 1, 2, 3` on P0–P3 respectively; this is the PP node rank. |
-    | `MASTER_ADDR` | Use the P0 IP on all four P nodes. |
-    | `MASTER_PORT` | Use the same Prefill master port on all four P nodes. |
-    | `PREFILL_DP_RPC_PORT` | Use the same DP RPC port on all four P nodes, distinct from `MASTER_PORT`. The reference uses `16341`. |
-    | `API_PORT` | P0 API listening port; register the P0 IP and port with the Proxy. P1–P3 use `--headless` and do not expose an API service. |
+    **Start Decode (D0–D7)**
 
-    The template automatically adds `--headless` on P1–P3. Start P0 before P1–P3, keeping model paths, layer partitioning, and parallelism settings consistent across all four P nodes.
-
-    **Start Decode (D0–D3)**
-
-    Deploy `launch_online_dp.py` on the D nodes and save the matching Decode template as `run_dp_template.sh` in the same directory. Run the following command from that directory on each Decode node to start its local data-parallel rank.
-
-    The Decode templates use the first seven positional arguments passed by the repository launcher. DCP is explicitly set in the Decode template: `16` for A3 and `8` for 950DT Products. Use a launcher that matches the template; leave the launcher's optional PCP and PP settings at their defaults for Decode.
+    Place the Decode template and `launch_online_dp.py` in the same directory. Start D0 first. Set `NODE_INDEX` to `0` through `7` on D0–D7, respectively, and use D0's IP for `<DECODE_MASTER_IP>` on every host.
 
     ```bash
+    NODE_INDEX="<DECODE_NODE_INDEX>"
+    [[ $NODE_INDEX =~ ^[0-7]$ ]] || { echo "Set NODE_INDEX to 0–7." >&2; exit 2; }
     python launch_online_dp.py \
-        --dp-size 4 \
-        --tp-size 16 \
-        --dp-size-local 1 \
-        --dp-rank-start '<DECODE_DP_RANK>' \
+        --dp-size 128 \
+        --tp-size 1 \
+        --dp-size-local 16 \
+        --dp-rank-start "$((16 * NODE_INDEX))" \
         --dp-address '<DECODE_MASTER_IP>' \
-        --dp-rpc-port '<DECODE_DP_RPC_PORT>' \
-        --vllm-start-port '<DECODE_API_PORT>'
+        --dp-rpc-port 16331 \
+        --vllm-start-port 29000
     ```
 
-    Set `<DECODE_DP_RANK>` to `0, 1, 2, 3` on D0–D3 respectively. Use the D0 IP for `<DECODE_MASTER_IP>` and the same `<DECODE_DP_RPC_PORT>` on all four D nodes. Set `<DECODE_API_PORT>` to each node's actual API port. Start D0 before D1–D3.
-
-    The launcher still passes Decode arguments `$1`–`$7`: device list, API port, DP size, DP rank, Decode master IP, DP RPC port, and TP size. Configure master addresses and ports separately for P and D, and register the actual API endpoints with the Proxy.
+    The starting global DP ranks are `0, 16, 32, 48, 64, 80, 96, 112`. The launcher starts 16 processes per host on devices `0–15` with API ports `29000–29015`. Each process uses `--data-parallel-size-local 1` and receives its global rank from the launcher.
 
     **Start the Proxy**
 
-    Once the P0 API and all four Decode APIs are ready, run the following command in the configured environment on the Proxy node:
-
+    After both Prefill APIs and all 128 Decode APIs are ready, replace the host and path placeholders and run the following commands on the Proxy host.
 
     ```bash
+    DECODER_IPS=(
+        "<D0_IP>" "<D1_IP>" "<D2_IP>" "<D3_IP>"
+        "<D4_IP>" "<D5_IP>" "<D6_IP>" "<D7_IP>"
+    )
+    DECODER_HOSTS=()
+    DECODER_PORTS=()
+    for decoder_ip in "${DECODER_IPS[@]}"; do
+        for ((port = 29000; port <= 29015; port++)); do
+            DECODER_HOSTS+=("$decoder_ip")
+            DECODER_PORTS+=("$port")
+        done
+    done
+
     python '<VLLM_ASCEND_SOURCE_DIR>/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py' \
         --host 0.0.0.0 \
         --port '<PROXY_PORT>' \
         --workers 1 \
-        --prefiller-hosts '<P0_IP>' \
-        --prefiller-ports '<P0_API_PORT>' \
-        --decoder-hosts '<D0_IP>' '<D1_IP>' '<D2_IP>' '<D3_IP>' \
-        --decoder-ports '<D0_API_PORT>' '<D1_API_PORT>' '<D2_API_PORT>' '<D3_API_PORT>'
+        --prefiller-hosts '<P0_IP>' '<P4_IP>' \
+        --prefiller-ports 29088 29088 \
+        --decoder-hosts "${DECODER_HOSTS[@]}" \
+        --decoder-ports "${DECODER_PORTS[@]}"
     ```
 
-    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+    Alternatively, use the MindIE-Motor Coordinator. Run the array setup above, then start the Coordinator in place of the Python proxy.
 
     ```bash
-    PROXY_PORT="<PROXY_PORT>"
-    P0_IP="<P0_IP>"
-    P0_API_PORT="<P0_API_PORT>"
-    D0_IP="<D0_IP>"
-    D0_API_PORT="<D0_API_PORT>"
-    D1_IP="<D1_IP>"
-    D1_API_PORT="<D1_API_PORT>"
-    D2_IP="<D2_IP>"
-    D2_API_PORT="<D2_API_PORT>"
-    D3_IP="<D3_IP>"
-    D3_API_PORT="<D3_API_PORT>"
-
+    DECODE_ENDPOINTS=()
+    for i in "${!DECODER_HOSTS[@]}"; do
+        DECODE_ENDPOINTS+=("${DECODER_HOSTS[i]}:${DECODER_PORTS[i]}")
+    done
     python3 -m coord \
         --host 0.0.0.0 \
-        --port "${PROXY_PORT}" \
-        --prefill "${P0_IP}:${P0_API_PORT}" \
-        --decode "${D0_IP}:${D0_API_PORT};${D1_IP}:${D1_API_PORT};${D2_IP}:${D2_API_PORT};${D3_IP}:${D3_API_PORT}"
+        --port '<PROXY_PORT>' \
+        --prefill '<P0_IP>:29088;<P4_IP>:29088' \
+        --decode "$(IFS=';'; echo "${DECODE_ENDPOINTS[*]}")"
     ```
 
-    Register only P0 as the Prefill service. Send client inference requests to the Proxy, which forwards them to P0 and the four Decode nodes. The Decode APIs also support health checks, metrics queries, and profiling.
+    Send client requests to the Proxy. Both Prefill instances share the same set of Decode endpoints.
 
     **Key PD Settings:**
 
     | Setting | A3 Prefill | A3 Decode |
     |---|---|---|
-    | DP / TP / PP | `1 / 1 / 4` | `4 / 16 / 1` |
-    | PCP / DCP | `16 / 16` | `1 / 16` |
+    | DP / TP / PP | `1 / 1 / 4` | `128 / 1 / 1` |
+    | PCP / DCP | `16 / 16` | `1 / 1` |
     | `VLLM_PP_LAYER_PARTITION` | `24,24,24,21` | Unset |
     | `--block-size` | `768` | `768` |
-    | `--cp-kv-cache-interleave-size` | `768` | `768` |
-    | `--max-num-batched-tokens` | `8192` | `8192` |
-    | `--max-num-seqs` | `32` | `32` |
-    | `HCCL_BUFFSIZE` | `2048` | `1024` |
+    | `VLLM_KV_CACHE_LAYOUT` | `BLHNC` | `BLHNC` |
+    | `--max-num-batched-tokens` | `8192` | `128` |
+    | `--max-num-seqs` | `32` | `8` |
+    | `HCCL_BUFFSIZE` | `2048` | `500` |
     | `HCCL_OP_EXPANSION_MODE` | Unset | `AIV` |
     | `--max-model-len` | `204800` | `204800` |
-    | `--gpu-memory-utilization` | `0.90` | `0.80` |
+    | `--gpu-memory-utilization` | `0.90` | `0.92` |
     | Graph mode | Eager | `FULL_DECODE_ONLY` |
     | `--quantization` | `ascend` | `ascend` |
     | `--kv-cache-dtype` | `int8` | `int8` |
     | `--attention_config.indexer_kv_dtype` (indexer K cache) | `int8` | `int8` |
     | `enable_fused_mc2` | `2` | Not explicitly set |
-    | `enable_shared_expert_dp` | `false` | Not explicitly set |
+    | `enable_shared_expert_dp` | `true` | `false` |
     | `multistream_overlap_shared_expert` | `false` | `true` |
     | `enable_mlapo` | Not explicitly set | `true` |
     | `scheduler_config.recompute_scheduler_enable` | Not explicitly set | `true` |
-    | Prefix Cache | Enabled | Enabled |
+    | Prefix Cache | Enabled | Disabled |
     | Model Runner | V2 | V2 |
-    | KV connector | `MultiConnector` with `MooncakeConnectorV2` | `MultiConnector` with `MooncakeConnectorV2` |
-    | Draft TP (optional DSpark) | `1` | `16` |
+    | KV connectors in `MultiConnector` | `MooncakeConnectorV2` | `MooncakeConnectorV2` and `PreemptOffloadConnector` |
+    | Draft TP (optional DSpark) | `1` | `1` |
     | Draft `enforce_eager` (optional DSpark) | `true` | `false` |
     | Draft KV dtype (optional DSpark) | `bfloat16` | `bfloat16` |
     | `num_speculative_tokens` (optional DSpark) | `3` | `3` |
@@ -951,13 +984,13 @@ The Decode launcher is located at [`vllm-ascend/examples/external_online_dp/laun
 
 ### 5.2 Long-Context and 1M PD Separation Deployment {: #52-long-context}
 
-The 1M examples use the same layout as [Section 5.1](#51-pd-deployment), with one four-node Prefill instance and one four-node Decode instance. The examples use a 1:1 ratio. Choose the number of Prefill and Decode instances independently to match your workload.
+The 1M examples use the platform-specific layouts in [Section 5.1](#51-pd-deployment).
 
 #### 5.2.1 Create the Engine Templates {: #521-create-the-engine-templates}
 
 === "A3 series"
 
-    A3 1M deployment uses the same layout as [Section 5.1](#51-pd-deployment), with one four-node Prefill instance and one four-node Decode instance. Prefill uses DP1 / PP4 / PCP16 / TP1 / DCP16 and Decode uses DP4 / DCP16 / TP16. The basic configuration already enables DCP16 on both roles. Both 1M templates set `--max-model-len 1048576` and `VLLM_KV_CACHE_LAYOUT=BLHNC`. Prefill omits `--num-gpu-blocks-override`. Decode sets `--gpu-memory-utilization 0.90` and disables prefix caching with `--no-enable-prefix-caching`.
+    Use the 16-node A3 layout (8P+8D) from [Section 5.1](#51-pd-deployment). Set `--max-model-len 1048576` on both roles. All other engine settings stay the same.
 
     The 1M limit includes both input and output tokens. Reserve space for the generated response.
 
@@ -965,23 +998,24 @@ The 1M examples use the same layout as [Section 5.1](#51-pd-deployment), with on
 
     === "Prefill"
 
-        Save the Prefill template below as `run_dp_template.sh`. Fill in the local IP, NIC, model paths, KV/HCCL ports, and the top-level `API_PORT`, `NODE_RANK`, `MASTER_ADDR`, and `MASTER_PORT` variables, then start it directly with Bash. The script automatically sets `--headless` on P1–P3.
+        Save the template as `run_dp_template.sh`. Set the local IP, NIC, model paths, `NODE_RANK` and `MASTER_ADDR` for each four-node group as shown in [Section 5.1.2](#512-start-the-engines-and-proxy). Only P0 and P4 run without `--headless`.
 
         ```bash
         #!/usr/bin/env bash
         set -euo pipefail
 
-        API_PORT="<PREFILL_API_PORT>"
+        API_PORT="29088"
         NODE_RANK="<PREFILL_NODE_RANK>"
         MASTER_ADDR="<PREFILL_MASTER_IP>"
-        MASTER_PORT="<PREFILL_MASTER_PORT>"
-        PREFILL_DP_RPC_PORT='<PREFILL_DP_RPC_PORT>'
+        MASTER_PORT="29501"
+        PREFILL_DP_RPC_PORT='16341'
+        [[ $NODE_RANK =~ ^[0-3]$ ]] || { echo "Set NODE_RANK to 0–3 within this PP group." >&2; exit 2; }
         headless_args=()
         if (( NODE_RANK > 0 )); then
             headless_args=(--headless)
         fi
 
-        KV_PORT='<PREFILL_KV_PORT>'
+        KV_PORT='33100'
         nic_name='<PREFILL_NIC_NAME>'
         local_ip='<PREFILL_LOCAL_IP>'
 
@@ -993,23 +1027,24 @@ The 1M examples use the same layout as [Section 5.1](#51-pd-deployment), with on
         export GLOO_SOCKET_IFNAME="$nic_name"
         export HCCL_BUFFSIZE=2048
         export HCCL_CONNECT_TIMEOUT=1200
-        export HCCL_IF_BASE_PORT='<PREFILL_HCCL_BASE_PORT>'
-        export HCCL_HOST_SOCKET_PORT_RANGE='<PREFILL_HCCL_PORT_RANGE>'
+        export HCCL_IF_BASE_PORT='45000'
+        export HCCL_HOST_SOCKET_PORT_RANGE='45000-45511'
         export HCCL_NPU_SOCKET_PORT_RANGE=auto
         export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+        export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
+        export VLLM_KV_CACHE_LAYOUT=BLHNC
         export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
         export PYTHONHASHSEED=0
         export VLLM_USE_V2_MODEL_RUNNER=1
         export VLLM_ENGINE_READY_TIMEOUT_S=1800
         export VLLM_SSM_CONV_STATE_LAYOUT=SD
-        export VLLM_KV_CACHE_LAYOUT=BLHNC
         export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
         export VLLM_HOST_IP="$local_ip"
         export VLLM_PP_LAYER_PARTITION="24,24,24,21"
         export FLA_STABLE_DEBUG_DESC=0
 
         vllm serve '/root/.cache/Kimi-K3.1-Pro-w4a8' \
-            --host "$local_ip" \
+            --host 0.0.0.0 \
             --port "$API_PORT" \
             --quantization ascend \
             --enable-auto-tool-choice \
@@ -1041,7 +1076,6 @@ The 1M examples use the same layout as [Section 5.1](#51-pd-deployment), with on
             --trust-remote-code \
             --gpu-memory-utilization 0.90 \
             --block-size 768 \
-            --cp-kv-cache-interleave-size 768 \
             --kv-cache-dtype int8 \
             --attention_config.indexer_kv_dtype int8 \
             --speculative-config '{"method":"dspark","model":"<YOUR_DRAFT_MODEL_PATH>","num_speculative_tokens":3,"draft_tensor_parallel_size":1,"draft_sample_method":"greedy","kv_cache_dtype":"bfloat16","enforce_eager":true}' \
@@ -1050,7 +1084,9 @@ The 1M examples use the same layout as [Section 5.1](#51-pd-deployment), with on
             --skip-mm-profiling \
             --enable-prefix-caching \
             --use-replayssm \
-            --additional-config '{"multistream_overlap_shared_expert":false,"enable_fused_mc2":2,"enable_shared_expert_dp":false}' \
+            --allowed-local-media-path / \
+            --model-loader-extra-config '{"enable_multithread_load":true,"num_threads":128}' \
+            --additional-config '{"enable_flashcomm1":true,"multistream_overlap_shared_expert":false,"enable_fused_mc2":2,"enable_shared_expert_dp":true}' \
             --limit-mm-per-prompt '{"vision_chunk":2}' \
             --kv-transfer-config '{
               "kv_connector": "MultiConnector",
@@ -1060,7 +1096,7 @@ The 1M examples use the same layout as [Section 5.1](#51-pd-deployment), with on
                   {
                     "kv_connector": "MooncakeConnectorV2",
                     "kv_role": "kv_producer",
-                    "kv_port": "'"$KV_PORT"'",
+                    "kv_port": '"$KV_PORT"',
                     "kv_connector_extra_config": {
                       "prefill": {
                         "dp_size": 1,
@@ -1071,11 +1107,11 @@ The 1M examples use the same layout as [Section 5.1](#51-pd-deployment), with on
                         "pp_layer_partition": "24,24,24,21"
                       },
                       "decode": {
-                        "dp_size": 4,
-                        "tp_size": 16,
+                        "dp_size": 128,
+                        "tp_size": 1,
                         "pp_size": 1,
                         "pcp_size": 1,
-                        "dcp_size": 16
+                        "dcp_size": 1
                       }
                     }
                   }
@@ -1086,23 +1122,14 @@ The 1M examples use the same layout as [Section 5.1](#51-pd-deployment), with on
 
     === "Decode"
 
-        Save the 1M Decode template below as `run_dp_template.sh` on each Decode node. Fill in the local IP, network interface, model path, and KV port as described in [Section 5.1.1](#511-create-the-engine-templates).
+        Save the template as `run_dp_template.sh` on D0–D7. Set the local IP, network interface and model paths. Use the launcher in [Section 5.1.2](#512-start-the-engines-and-proxy) to supply the rank and port for each process.
 
         ```bash
         #!/usr/bin/env bash
         set -euo pipefail
 
-        # Start one Decode DP rank. The script requires $1-$7 and provides no defaults.
-        # $1  Comma-separated local NPU IDs (0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15 here).
-        # $2  API port for this rank (1-65535, launcher default 9000).
-        # $3  Global Decode DP size (positive integer, 4 here).
-        # $4  Global DP rank (0 to DP size minus 1, launcher starts at 0 by default).
-        # $5  Decode master IP (use D0's IP on every rank).
-        # $6  DP RPC port on D0 (1-65535, same on all ranks, launcher default 12345).
-        # $7  TP size (number of visible NPUs, 16 here, launcher default 1).
-        # Use distinct, free ports for the API, DP RPC and KV transfer on the same host.
-
-        # launch_online_dp.py also passes $8 (PCP) and $9 (PP), both fixed at 1 here.
+        # One process per NPU. The launcher supplies the device, port, global DP size,
+        # global rank, D0 IP, RPC port and TP size, followed by optional PCP and PP.
         if (( $# != 7 && $# != 9 )); then
             echo "Usage: bash $0 <npu_ids> <api_port> <dp_size> <dp_rank> <master_ip> <dp_rpc_port> <tp_size> [1 1]" >&2
             exit 2
@@ -1112,7 +1139,13 @@ The 1M examples use the same layout as [Section 5.1](#51-pd-deployment), with on
             exit 2
         fi
 
-        KV_PORT='<DECODE_KV_PORT>'
+        if [[ $3 != 128 || $7 != 1 || ! $4 =~ ^[0-9]+$ ]] || (( $4 >= 128 )); then
+            echo "Expected DP128, TP1 and global rank 0–127." >&2
+            exit 2
+        fi
+
+        KV_PORT='33500'
+        engine_id="kimi-k31-d-$4"
         nic_name='<DECODE_NIC_NAME>'
         local_ip='<DECODE_LOCAL_IP>'
 
@@ -1123,21 +1156,22 @@ The 1M examples use the same layout as [Section 5.1](#51-pd-deployment), with on
         export HCCL_SOCKET_IFNAME="$nic_name"
         export GLOO_SOCKET_IFNAME="$nic_name"
         export HCCL_OP_EXPANSION_MODE=AIV
-        export HCCL_BUFFSIZE=1024
+        export HCCL_BUFFSIZE=500
         export HCCL_CONNECT_TIMEOUT=1200
         export ASCEND_RT_VISIBLE_DEVICES="$1"
-        export PYTORCH_NPU_ALLOC_CONF=expandable_segments:False
+        export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
+        export VLLM_KV_CACHE_LAYOUT=BLHNC
+        export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
         export PYTHONHASHSEED=0
         export VLLM_USE_V2_MODEL_RUNNER=1
         export VLLM_ENGINE_READY_TIMEOUT_S=1800
         export VLLM_SSM_CONV_STATE_LAYOUT=SD
-        export VLLM_KV_CACHE_LAYOUT=BLHNC
         export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
         export VLLM_HOST_IP="$local_ip"
         export FLA_STABLE_DEBUG_DESC=0
 
         vllm serve '/root/.cache/Kimi-K3.1-Pro-w4a8' \
-            --host "$local_ip" \
+            --host 0.0.0.0 \
             --port "$2" \
             --quantization ascend \
             --enable-auto-tool-choice \
@@ -1153,38 +1187,65 @@ The 1M examples use the same layout as [Section 5.1](#51-pd-deployment), with on
             --tensor-parallel-size "$7" \
             --pipeline-parallel-size 1 \
             --prefill-context-parallel-size 1 \
-            --decode-context-parallel-size 16 \
-            --cp-kv-cache-interleave-size 768 \
+            --decode-context-parallel-size 1 \
             --block-size 768 \
             --enable-expert-parallel \
             --seed 1024 \
             --served-model-name kimi-k3.1-pro \
             --max-model-len 1048576 \
-            --max-num-batched-tokens 8192 \
-            --max-num-seqs 32 \
+            --max-num-batched-tokens 128 \
+            --max-num-seqs 8 \
             --trust-remote-code \
-            --gpu-memory-utilization 0.90 \
+            --gpu-memory-utilization 0.92 \
             --kv-cache-dtype int8 \
             --attention_config.indexer_kv_dtype int8 \
-            --speculative-config '{"method":"dspark","model":"<YOUR_DRAFT_MODEL_PATH>","num_speculative_tokens":3,"draft_tensor_parallel_size":16,"draft_sample_method":"greedy","kv_cache_dtype":"bfloat16","enforce_eager":false}' \
+            --speculative-config '{"method":"dspark","model":"<YOUR_DRAFT_MODEL_PATH>","num_speculative_tokens":3,"draft_tensor_parallel_size":1,"draft_sample_method":"greedy","kv_cache_dtype":"bfloat16","enforce_eager":false}' \
             --mm-encoder-tp-mode data \
             --mm-processor-cache-gb 1 \
             --skip-mm-profiling \
             --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
             --no-enable-prefix-caching \
             --use-replayssm \
-            --additional-config '{"multistream_overlap_shared_expert":true,"enable_mlapo":true,"scheduler_config":{"recompute_scheduler_enable":true}}' \
+            --allowed-local-media-path / \
+            --model-loader-extra-config '{"enable_multithread_load":true,"num_threads":128}' \
+            --enable-eplb \
+            --eplb-config.window_size 512 \
+            --eplb-config.step_interval 1024 \
+            --eplb-config.num_redundant_experts 128 \
+            --additional-config '{
+              "finegrained_tp_config": {
+                "qkv_iproj_tensor_parallel_size": 16,
+                "gproj_tensor_parallel_size": 16,
+                "oproj_tensor_parallel_size": 16,
+                "mlp_tensor_parallel_size": 16,
+                "shared_expert_tensor_parallel_size": 16,
+                "embedding_tensor_parallel_size": 16,
+                "lmhead_tensor_parallel_size": 16
+              },
+              "enable_shared_expert_dp": false,
+              "enable_mlapo": true,
+              "multistream_overlap_shared_expert": true,
+              "enable_force_eplb": false,
+              "scheduler_config": {
+                "recompute_scheduler_enable": true
+              },
+              "eplb_config": {
+                "mode": "dynamic"
+              }
+            }' \
             --limit-mm-per-prompt '{"vision_chunk":2}' \
             --kv-transfer-config '{
               "kv_connector": "MultiConnector",
               "kv_role": "kv_consumer",
+              "engine_id": "'"$engine_id"'",
               "kv_connector_extra_config": {
                 "connectors": [
                   {
                     "kv_connector": "MooncakeConnectorV2",
                     "kv_role": "kv_consumer",
-                    "kv_port": "'"$KV_PORT"'",
+                    "kv_port": '"$KV_PORT"',
                     "kv_connector_extra_config": {
+                      "transfer_max_workers": 4,
                       "prefill": {
                         "dp_size": 1,
                         "tp_size": 1,
@@ -1194,12 +1255,19 @@ The 1M examples use the same layout as [Section 5.1](#51-pd-deployment), with on
                         "pp_layer_partition": "24,24,24,21"
                       },
                       "decode": {
-                        "dp_size": 4,
-                        "tp_size": 16,
+                        "dp_size": 128,
+                        "tp_size": 1,
                         "pp_size": 1,
                         "pcp_size": 1,
-                        "dcp_size": 16
+                        "dcp_size": 1
                       }
+                    }
+                  },
+                  {
+                    "kv_connector": "PreemptOffloadConnector",
+                    "kv_role": "kv_consumer",
+                    "kv_connector_extra_config": {
+                      "cpu_bytes_to_use_per_rank": 4294967296
                     }
                   }
                 ]
@@ -1476,7 +1544,7 @@ The 1M examples use the same layout as [Section 5.1](#51-pd-deployment), with on
 
     Using the 1M templates above, follow [Section 5.1.2](#512-start-the-engines-and-proxy) to run Bash directly on each P node and the Python launcher on each D node, then start the Proxy.
 
-    Check the logs for model length `1048576`, PCP16 / TP1 / DCP16 on Prefill, and DCP16 / TP16 on Decode. First check the service and complete a short request as described in [Section 6](#6-functional-verification), then validate long requests through the Proxy. Total input and output tokens must remain within the configured limit. Record the actual lengths, concurrency, memory usage, and request completion status.
+    Check the logs for model length `1048576`, PCP16 / TP1 / DCP16 on Prefill, and DP128 / DCP1 / TP1 on Decode. First check the service and complete a short request as described in [Section 6](#6-functional-verification), then validate long requests through the Proxy. Total input and output tokens must remain within the configured limit. Record the actual lengths, concurrency, memory usage, and request completion status.
 
 === "950DT Products"
 
@@ -1484,13 +1552,13 @@ The 1M examples use the same layout as [Section 5.1](#51-pd-deployment), with on
 
 ### 5.3 Pooled PD Separation Deployment {: #53-pooled-pd}
 
-Both pooled examples use one Prefill instance on P0–P3 and one Decode instance on D0–D3, with four nodes per instance. The examples use a 1:1 ratio. Choose the number of Prefill and Decode instances independently to match your workload.
+Pooled PD uses the same model nodes and parallelism as [Section 5.2](#52-long-context). On A3, two four-node Prefill instances share one eight-node Decode instance. On 950DT Products, one four-node Prefill instance serves one four-node Decode instance.
 
-The pooling flow differs by platform: A3 uses a separate MetaService, eight standalone Memcache providers, and zero-capacity engine clients. 950DT Products uses the same MetaService startup procedure without standalone providers. See [Section 5.3.2](#532-prepare-the-memcache-configuration-files) for configuration.
+The pooling flow differs by platform: A3 uses a separate MetaService, 16 standalone Memcache providers, and zero-capacity engine clients. 950DT Products uses the same MetaService startup procedure without standalone providers. See [Section 5.3.2](#532-prepare-the-memcache-configuration-files) for configuration.
 
-The supplied A3 reference uses **DP1 / PP4 / PCP16 / TP1 / DCP16** on Prefill and **DP4 / PP1 / PCP1 / TP16 / DCP16** on Decode. Both roles use a maximum model length of `1048576`, INT8 attention/indexer caches, and DSpark. Layerwise pool transfer is enabled on Prefill (`use_layerwise=true`) and disabled on Decode (`use_layerwise=false`). The pooled example uses a separate MetaService host and one 1 GiB DRAM provider per P/D node. The 950DT Products engine templates below follow [Section 5.1.1](#511-create-the-engine-templates); see [Section 5.3.5](#535-create-the-engine-templates) for their lookup identifier assignments.
+On A3, add `AscendStoreConnector` with `backend=memcache` and `use_layerwise=false` to both 1M connector lists. Keep `MooncakeConnectorV2` on both roles and `PreemptOffloadConnector` on Decode. Each model node contributes 1 GiB of DRAM through its standalone provider. The 950DT Products engine templates below follow [Section 5.1.1](#511-create-the-engine-templates). See [Section 5.3.5](#535-create-the-engine-templates) for their lookup identifiers.
 
-These are supplied deployment references. Environment readiness does not establish model-side pool hits, output correctness, or performance. Verify those on the deployed runtime as described in [Section 5.3.7](#537-verify-the-pool-and-model-service). The A3 reference retains different P/D TP sizes; the equal-TP settings in the [pooled PD engine templates in the Kimi K3 guide](Kimi-K3.md#545-create-the-pooled-vllm-engine-templates) are not a universal pooling requirement. Do not infer support for another cache layout from this reference.
+Verify model-side pool hits, output correctness and performance on the deployed runtime as described in [Section 5.3.7](#537-verify-the-pool-and-model-service).
 
 #### 5.3.1 Prepare the MF Components {: #531-prepare-the-mf-components}
 
@@ -1550,7 +1618,7 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
 
 === "A3 series"
 
-    Select one MetaService host, which may be separate from the eight model nodes. Create `<MEMCACHE_CONFIG_DIR>/mmc-meta.conf` on that host. The supplied environment uses ports `5000`, `6000`, and `8099`:
+    Select one MetaService host, which may be separate from the 16 model nodes. Create `<MEMCACHE_CONFIG_DIR>/mmc-meta.conf` on that host. The supplied environment uses ports `5000`, `6000`, and `8099`:
 
     ```ini
     ock.mmc.meta_service_url = tcp://<META_SERVICE_IP>:5000
@@ -1583,7 +1651,7 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
     ock.mmc.local_service.max.dram.size = 1024GB
     ```
 
-    `world_size=256` is the LocalService communication capacity, not the number of standalone providers to start. The reference starts one provider on each of the eight P/D nodes. Its eight 1 GiB DRAM segments total 8GiB.
+    `world_size=256` specifies the LocalService communication capacity. Check the limit for your installed runtime before launch. If each of the 256 NPU workers and 16 providers registers separately, increase the capacity in both files to cover at least 272 participants. The 16 standalone providers contribute 16 GiB in total at 1 GiB per model node.
 
 === "950DT Products"
 
@@ -1651,7 +1719,7 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
     "$MEMC_PYTHON" -u '<MEMCACHE_CONFIG_DIR>/memcache_standalone.py'
     ```
 
-    Wait for `Successfully initialized memcache.` on all eight nodes. Confirm that each process is still alive and that MetaService reports the expected registered DRAM capacity before starting the engines.
+    Wait for `Successfully initialized memcache.` on all 16 model nodes. Confirm that each process is still alive and that MetaService reports the expected registered DRAM capacity before starting the engines.
 
     The provider uses `mmc-local-standalone.conf`; each vLLM engine must use `mmc-local.conf`. Passing the provider configuration to engine workers can allocate DRAM repeatedly.
 
@@ -1663,11 +1731,11 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
 
 === "A3 series"
 
-    Prefill sets its PP node rank and master address/port through script variables and starts directly with Bash. Decode uses the launcher's first seven positional arguments. Use the pooled template for each role and consistent model paths on all nodes.
+    Save the matching template on each host as `run_dp_template.sh`. Use the same Prefill groups, Decode ranks, model paths and service ports as in [Section 5.1.2](#512-start-the-engines-and-proxy).
 
-    Fill in the A3 pooled templates' KV ports, lookup identifiers, HCCL ports, and profiling directory for your environment. Reference values are `33100/33500` for `<PREFILL_KV_PORT>` / `<DECODE_KV_PORT>`, `0/0` for `<PREFILL_LOOKUP_RPC_PORT>` / `<DECODE_LOOKUP_RPC_PORT>`, and Prefill HCCL base port `45000` with range `45000-45511`. Avoid service-port conflicts on the same host and use a writable `<PROFILER_OUTPUT_DIR>`.
+    Replace `<MEMCACHE_CONFIG_DIR>` with the local directory containing `runtime_env.sh` and the zero-capacity client file `mmc-local.conf`. Both roles use lookup identifier `0`. The Mooncake KV ports are `33100` for Prefill and `33500` for Decode.
 
-    The reference uses the same compatible DSpark draft checkpoint on both roles, with three speculative tokens and BF16 draft caches. Draft TP is 1 on Prefill and 16 on Decode; the Prefill draft uses eager execution and the Decode draft uses `enforce_eager=false`. Fill in the local directory of a draft checkpoint compatible with the A3 target model.
+    Both roles use the same DSpark draft with three speculative tokens, draft TP1 and BF16 draft caches. The draft uses eager execution on Prefill and `enforce_eager=false` on Decode.
 
 
 
@@ -1677,76 +1745,81 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
         #!/usr/bin/env bash
         set -euo pipefail
 
-        API_PORT="<PREFILL_API_PORT>"
+        API_PORT="29088"
         NODE_RANK="<PREFILL_NODE_RANK>"
         MASTER_ADDR="<PREFILL_MASTER_IP>"
-        MASTER_PORT="<PREFILL_MASTER_PORT>"
-
-        local_ip='<PREFILL_LOCAL_IP>'
-        PREFILL_DP_RPC_PORT='<PREFILL_DP_RPC_PORT>'
-        worker_args=()
-        if [[ "$NODE_RANK" != 0 ]]; then
-            worker_args+=(--headless)
+        MASTER_PORT="29501"
+        PREFILL_DP_RPC_PORT='16341'
+        [[ $NODE_RANK =~ ^[0-3]$ ]] || { echo "Set NODE_RANK to 0–3 within this PP group." >&2; exit 2; }
+        headless_args=()
+        if (( NODE_RANK > 0 )); then
+            headless_args=(--headless)
         fi
-        nic_name='<PREFILL_NIC_NAME>'
 
-        unset ftp_proxy FTP_PROXY https_proxy HTTPS_PROXY http_proxy HTTP_PROXY
+        KV_PORT='33100'
+        nic_name='<PREFILL_NIC_NAME>'
+        local_ip='<PREFILL_LOCAL_IP>'
+
+        unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY
         unset LD_PRELOAD HCCL_OP_EXPANSION_MODE VLLM_PP_LAYER_PARTITION
 
         export HCCL_IF_IP="$local_ip"
         export HCCL_SOCKET_IFNAME="$nic_name"
         export GLOO_SOCKET_IFNAME="$nic_name"
         export HCCL_BUFFSIZE=2048
-        export HCCL_IF_BASE_PORT='<PREFILL_HCCL_BASE_PORT>'
-        export HCCL_HOST_SOCKET_PORT_RANGE='<PREFILL_HCCL_PORT_RANGE>'
-        export HCCL_NPU_SOCKET_PORT_RANGE=auto
         export HCCL_CONNECT_TIMEOUT=1200
+        export HCCL_IF_BASE_PORT='45000'
+        export HCCL_HOST_SOCKET_PORT_RANGE='45000-45511'
+        export HCCL_NPU_SOCKET_PORT_RANGE=auto
         export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
-
         source '<MEMCACHE_CONFIG_DIR>/runtime_env.sh'
         export MMC_LOCAL_CONFIG_PATH='<MEMCACHE_CONFIG_DIR>/mmc-local.conf'
         test -r "$MMC_LOCAL_CONFIG_PATH"
-        export VLLM_PP_LAYER_PARTITION="24,24,24,21"
+        export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
+        export VLLM_KV_CACHE_LAYOUT=BLHNC
         export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
         export PYTHONHASHSEED=0
-        export VLLM_HOST_IP="$local_ip"
         export VLLM_USE_V2_MODEL_RUNNER=1
         export VLLM_ENGINE_READY_TIMEOUT_S=1800
         export VLLM_SSM_CONV_STATE_LAYOUT=SD
         export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
+        export VLLM_HOST_IP="$local_ip"
+        export VLLM_PP_LAYER_PARTITION="24,24,24,21"
         export FLA_STABLE_DEBUG_DESC=0
 
-        exec vllm serve '/root/.cache/Kimi-K3.1-Pro-w4a8' \
-            --host "$local_ip" --port "$API_PORT" \
+        vllm serve '/root/.cache/Kimi-K3.1-Pro-w4a8' \
+            --host 0.0.0.0 \
+            --port "$API_PORT" \
             --quantization ascend \
-            --tensor-parallel-size 1 \
-            --nnodes 4 \
-            --node-rank "$NODE_RANK" \
-            --master-addr "$MASTER_ADDR" \
-            --master-port "$MASTER_PORT" \
-            "${worker_args[@]}" \
-            --prefill-context-parallel-size 16 \
-            --pipeline-parallel-size 4 \
-            --decode-context-parallel-size 16 \
-            --data-parallel-size "1" \
-            --data-parallel-size-local 1 \
-            --data-parallel-address "$MASTER_ADDR" \
-            --data-parallel-rpc-port "$PREFILL_DP_RPC_PORT" \
-            --distributed-executor-backend mp \
-            --enable-expert-parallel --seed 1024 \
-            --tokenizer-mode kimi_k3 \
             --enable-auto-tool-choice \
             --reasoning-parser kimi_k3 \
             --tool-call-parser kimi_k3 \
+            --tokenizer-mode kimi_k3 \
+            --data-parallel-size "1" \
+            --pipeline-parallel-size 4 \
+            --prefill-context-parallel-size 16 \
+            --decode-context-parallel-size 16 \
+            --nnodes 4 \
+            --node-rank "$NODE_RANK" \
+            "${headless_args[@]}" \
+            --distributed-executor-backend mp \
+            --data-parallel-backend mp \
+            --data-parallel-size-local 1 \
+            --data-parallel-address "$MASTER_ADDR" \
+            --data-parallel-rpc-port "$PREFILL_DP_RPC_PORT" \
+            --master-addr "$MASTER_ADDR" \
+            --master-port "$MASTER_PORT" \
+            --tensor-parallel-size 1 \
+            --enable-expert-parallel \
+            --seed 1024 \
             --served-model-name kimi-k3.1-pro \
             --max-model-len 1048576 \
             --max-num-batched-tokens 8192 \
             --max-num-seqs 32 \
-            --enforce-eager --trust-remote-code \
-            --gpu-memory-utilization 0.9 \
+            --enforce-eager \
+            --trust-remote-code \
+            --gpu-memory-utilization 0.90 \
             --block-size 768 \
-            --cp-kv-cache-interleave-size 768 \
-            --num-gpu-blocks-override 246 \
             --kv-cache-dtype int8 \
             --attention_config.indexer_kv_dtype int8 \
             --speculative-config '{"method":"dspark","model":"<YOUR_DRAFT_MODEL_PATH>","num_speculative_tokens":3,"draft_tensor_parallel_size":1,"draft_sample_method":"greedy","kv_cache_dtype":"bfloat16","enforce_eager":true}' \
@@ -1755,9 +1828,10 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
             --skip-mm-profiling \
             --enable-prefix-caching \
             --use-replayssm \
+            --allowed-local-media-path / \
+            --model-loader-extra-config '{"enable_multithread_load":true,"num_threads":128}' \
+            --additional-config '{"enable_flashcomm1":true,"multistream_overlap_shared_expert":false,"enable_fused_mc2":2,"enable_shared_expert_dp":true}' \
             --limit-mm-per-prompt '{"vision_chunk":2}' \
-            --profiler-config '{"profiler":"torch","torch_profiler_dir":"<PROFILER_OUTPUT_DIR>","torch_profiler_with_stack":true}' \
-            --additional-config '{"multistream_overlap_shared_expert":false,"enable_fused_mc2":2,"enable_shared_expert_dp":false}' \
             --kv-transfer-config '{
               "kv_connector": "MultiConnector",
               "kv_role": "kv_producer",
@@ -1766,7 +1840,7 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
                   {
                     "kv_connector": "MooncakeConnectorV2",
                     "kv_role": "kv_producer",
-                    "kv_port": "<PREFILL_KV_PORT>",
+                    "kv_port": '"$KV_PORT"',
                     "kv_connector_extra_config": {
                       "prefill": {
                         "dp_size": 1,
@@ -1777,11 +1851,11 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
                         "pp_layer_partition": "24,24,24,21"
                       },
                       "decode": {
-                        "dp_size": 4,
-                        "tp_size": 16,
+                        "dp_size": 128,
+                        "tp_size": 1,
                         "pp_size": 1,
                         "pcp_size": 1,
-                        "dcp_size": 16
+                        "dcp_size": 1
                       }
                     }
                   },
@@ -1789,9 +1863,9 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
                     "kv_connector": "AscendStoreConnector",
                     "kv_role": "kv_producer",
                     "kv_connector_extra_config": {
+                      "lookup_rpc_port": "0",
                       "backend": "memcache",
-                      "lookup_rpc_port": "<PREFILL_LOOKUP_RPC_PORT>",
-                      "use_layerwise": true
+                      "use_layerwise": false
                     }
                   }
                 ]
@@ -1805,17 +1879,8 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
         #!/usr/bin/env bash
         set -euo pipefail
 
-        # Start one Decode DP rank. The script requires $1-$7 and provides no defaults.
-        # $1  Comma-separated local NPU IDs (0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15 here).
-        # $2  API port for this rank (1-65535, launcher default 9000).
-        # $3  Global Decode DP size (positive integer, 4 here).
-        # $4  Global DP rank (0 to DP size minus 1, launcher starts at 0 by default).
-        # $5  Decode master IP (use D0's IP on every rank).
-        # $6  DP RPC port on D0 (1-65535, same on all ranks, launcher default 12345).
-        # $7  TP size (number of visible NPUs, 16 here, launcher default 1).
-        # Use distinct, free ports for the API, DP RPC and KV transfer on the same host.
-
-        # launch_online_dp.py also passes $8 (PCP) and $9 (PP), both fixed at 1 here.
+        # One process per NPU. The launcher supplies the device, port, global DP size,
+        # global rank, D0 IP, RPC port and TP size, followed by optional PCP and PP.
         if (( $# != 7 && $# != 9 )); then
             echo "Usage: bash $0 <npu_ids> <api_port> <dp_size> <dp_rank> <master_ip> <dp_rpc_port> <tp_size> [1 1]" >&2
             exit 2
@@ -1825,79 +1890,116 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
             exit 2
         fi
 
-        local_ip='<DECODE_LOCAL_IP>'
-        nic_name='<DECODE_NIC_NAME>'
+        if [[ $3 != 128 || $7 != 1 || ! $4 =~ ^[0-9]+$ ]] || (( $4 >= 128 )); then
+            echo "Expected DP128, TP1 and global rank 0–127." >&2
+            exit 2
+        fi
 
-        unset ftp_proxy FTP_PROXY https_proxy HTTPS_PROXY http_proxy HTTP_PROXY
+        KV_PORT='33500'
+        engine_id="kimi-k31-d-$4"
+        nic_name='<DECODE_NIC_NAME>'
+        local_ip='<DECODE_LOCAL_IP>'
+
+        unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY
         unset LD_PRELOAD VLLM_PP_LAYER_PARTITION
 
         export HCCL_IF_IP="$local_ip"
         export HCCL_SOCKET_IFNAME="$nic_name"
         export GLOO_SOCKET_IFNAME="$nic_name"
-        export HCCL_BUFFSIZE=1024
         export HCCL_OP_EXPANSION_MODE=AIV
+        export HCCL_BUFFSIZE=500
         export HCCL_CONNECT_TIMEOUT=1200
         export ASCEND_RT_VISIBLE_DEVICES="$1"
-
         source '<MEMCACHE_CONFIG_DIR>/runtime_env.sh'
         export MMC_LOCAL_CONFIG_PATH='<MEMCACHE_CONFIG_DIR>/mmc-local.conf'
         test -r "$MMC_LOCAL_CONFIG_PATH"
-
-        export PYTORCH_NPU_ALLOC_CONF=expandable_segments:False
+        export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
+        export VLLM_KV_CACHE_LAYOUT=BLHNC
+        export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
         export PYTHONHASHSEED=0
-        export VLLM_HOST_IP="$local_ip"
         export VLLM_USE_V2_MODEL_RUNNER=1
         export VLLM_ENGINE_READY_TIMEOUT_S=1800
         export VLLM_SSM_CONV_STATE_LAYOUT=SD
         export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
+        export VLLM_HOST_IP="$local_ip"
         export FLA_STABLE_DEBUG_DESC=0
 
-        exec vllm serve '/root/.cache/Kimi-K3.1-Pro-w4a8' \
-            --host "$local_ip" --port "$2" \
+        vllm serve '/root/.cache/Kimi-K3.1-Pro-w4a8' \
+            --host 0.0.0.0 \
+            --port "$2" \
             --quantization ascend \
-            --tensor-parallel-size "$7" \
-            --data-parallel-size "$3" \
-            --data-parallel-size-local 1 \
-            --distributed-executor-backend mp \
-            --data-parallel-rank "$4" \
-            --data-parallel-address "$5" \
-            --data-parallel-rpc-port "$6" \
-            --decode-context-parallel-size 16 \
-            --cp-kv-cache-interleave-size 768 \
-            --block-size 768 \
-            --enable-expert-parallel --seed 1024 \
-            --tokenizer-mode kimi_k3 \
             --enable-auto-tool-choice \
             --reasoning-parser kimi_k3 \
             --tool-call-parser kimi_k3 \
+            --tokenizer-mode kimi_k3 \
+            --data-parallel-size "$3" \
+            --data-parallel-size-local 1 \
+            --data-parallel-rank "$4" \
+            --data-parallel-address "$5" \
+            --data-parallel-rpc-port "$6" \
+            --distributed-executor-backend mp \
+            --tensor-parallel-size "$7" \
+            --pipeline-parallel-size 1 \
+            --prefill-context-parallel-size 1 \
+            --decode-context-parallel-size 1 \
+            --block-size 768 \
+            --enable-expert-parallel \
+            --seed 1024 \
             --served-model-name kimi-k3.1-pro \
             --max-model-len 1048576 \
-            --max-num-batched-tokens 8192 \
-            --max-num-seqs 32 \
+            --max-num-batched-tokens 128 \
+            --max-num-seqs 8 \
             --trust-remote-code \
-            --gpu-memory-utilization 0.80 \
+            --gpu-memory-utilization 0.92 \
             --kv-cache-dtype int8 \
             --attention_config.indexer_kv_dtype int8 \
-            --speculative-config '{"method":"dspark","model":"<YOUR_DRAFT_MODEL_PATH>","num_speculative_tokens":3,"draft_tensor_parallel_size":16,"draft_sample_method":"greedy","kv_cache_dtype":"bfloat16","enforce_eager":false}' \
-            --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+            --speculative-config '{"method":"dspark","model":"<YOUR_DRAFT_MODEL_PATH>","num_speculative_tokens":3,"draft_tensor_parallel_size":1,"draft_sample_method":"greedy","kv_cache_dtype":"bfloat16","enforce_eager":false}' \
             --mm-encoder-tp-mode data \
             --mm-processor-cache-gb 1 \
             --skip-mm-profiling \
-            --enable-prefix-caching \
+            --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+            --no-enable-prefix-caching \
             --use-replayssm \
+            --allowed-local-media-path / \
+            --model-loader-extra-config '{"enable_multithread_load":true,"num_threads":128}' \
+            --enable-eplb \
+            --eplb-config.window_size 512 \
+            --eplb-config.step_interval 1024 \
+            --eplb-config.num_redundant_experts 128 \
+            --additional-config '{
+              "finegrained_tp_config": {
+                "qkv_iproj_tensor_parallel_size": 16,
+                "gproj_tensor_parallel_size": 16,
+                "oproj_tensor_parallel_size": 16,
+                "mlp_tensor_parallel_size": 16,
+                "shared_expert_tensor_parallel_size": 16,
+                "embedding_tensor_parallel_size": 16,
+                "lmhead_tensor_parallel_size": 16
+              },
+              "enable_shared_expert_dp": false,
+              "enable_mlapo": true,
+              "multistream_overlap_shared_expert": true,
+              "enable_force_eplb": false,
+              "scheduler_config": {
+                "recompute_scheduler_enable": true
+              },
+              "eplb_config": {
+                "mode": "dynamic"
+              }
+            }' \
             --limit-mm-per-prompt '{"vision_chunk":2}' \
-            --profiler-config '{"profiler":"torch","torch_profiler_dir":"<PROFILER_OUTPUT_DIR>","torch_profiler_with_stack":false}' \
-            --additional-config '{"multistream_overlap_shared_expert":true,"enable_mlapo":true,"scheduler_config":{"recompute_scheduler_enable":true}}' \
             --kv-transfer-config '{
               "kv_connector": "MultiConnector",
               "kv_role": "kv_consumer",
+              "engine_id": "'"$engine_id"'",
               "kv_connector_extra_config": {
                 "connectors": [
                   {
                     "kv_connector": "MooncakeConnectorV2",
                     "kv_role": "kv_consumer",
-                    "kv_port": "<DECODE_KV_PORT>",
+                    "kv_port": '"$KV_PORT"',
                     "kv_connector_extra_config": {
+                      "transfer_max_workers": 4,
                       "prefill": {
                         "dp_size": 1,
                         "tp_size": 1,
@@ -1907,20 +2009,27 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
                         "pp_layer_partition": "24,24,24,21"
                       },
                       "decode": {
-                        "dp_size": 4,
-                        "tp_size": 16,
+                        "dp_size": 128,
+                        "tp_size": 1,
                         "pp_size": 1,
                         "pcp_size": 1,
-                        "dcp_size": 16
+                        "dcp_size": 1
                       }
+                    }
+                  },
+                  {
+                    "kv_connector": "PreemptOffloadConnector",
+                    "kv_role": "kv_consumer",
+                    "kv_connector_extra_config": {
+                      "cpu_bytes_to_use_per_rank": 4294967296
                     }
                   },
                   {
                     "kv_connector": "AscendStoreConnector",
                     "kv_role": "kv_consumer",
                     "kv_connector_extra_config": {
+                      "lookup_rpc_port": "0",
                       "backend": "memcache",
-                      "lookup_rpc_port": "<DECODE_LOOKUP_RPC_PORT>",
                       "use_layerwise": false
                     }
                   }
@@ -2235,72 +2344,29 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
 
 === "A3 series"
 
-    Before starting pooled engines, ensure MetaService and all eight standalone providers are ready. Use the pooled templates in this section, which load `runtime_env.sh` and the client configuration. Keep A3 Prefill `<PREFILL_DP_RPC_PORT>` identical on all four P nodes and distinct from `MASTER_PORT`; Prefill DP rank remains `0`.
+    Wait for MetaService and all 16 standalone providers. Use the pooled templates from [Section 5.3.5](#535-create-the-engine-templates), which load `runtime_env.sh` and select the local engine client file.
 
-    **Start Prefill (P0–P3)**
-
-    Save the matching Prefill template as `run_dp_template.sh` on each P node, fill in its variables, and run it directly without positional arguments. This deployment uses DP=1 and PP=4 on Prefill, with one PP stage per node.
-
-    On A3, Prefill uses TP1, PCP16, and DCP16, with 16 NPU devices per node.
-
-    ```bash
-    bash run_dp_template.sh
-    ```
-
-    | Prefill script variable | Configuration |
-    |---|---|
-    | `NODE_RANK` | Set to `0, 1, 2, 3` on P0–P3 respectively; this is the PP node rank. |
-    | `MASTER_ADDR` | Use the P0 IP on all four P nodes. |
-    | `MASTER_PORT` | Use the same Prefill master port on all four P nodes. |
-    | `PREFILL_DP_RPC_PORT` | Use the same DP RPC port on all four P nodes, distinct from `MASTER_PORT`. The reference uses `16341`. |
-    | `API_PORT` | P0 API listening port; register the P0 IP and port with the Proxy. P1–P3 use `--headless` and do not expose an API service. |
-
-    The template automatically adds `--headless` on P1–P3. Start P0 before P1–P3, keeping model paths, layer partitioning, and parallelism settings consistent across all four P nodes.
-
-    **Start Decode (D0–D3)**
-
-    Deploy `launch_online_dp.py` on the D nodes and save the matching Decode template as `run_dp_template.sh` in the same directory. Run the following command from that directory on each Decode node to start its local data-parallel rank.
-
-    The Decode templates use the first seven positional arguments passed by the repository launcher. DCP is explicitly set in the Decode template: `16` for A3 and `8` for 950DT Products. Use a launcher that matches the template; leave the launcher's optional PCP and PP settings at their defaults for Decode.
-
-    ```bash
-    python launch_online_dp.py \
-        --dp-size 4 \
-        --tp-size 16 \
-        --dp-size-local 1 \
-        --dp-rank-start '<DECODE_DP_RANK>' \
-        --dp-address '<DECODE_MASTER_IP>' \
-        --dp-rpc-port '<DECODE_DP_RPC_PORT>' \
-        --vllm-start-port '<DECODE_API_PORT>'
-    ```
-
-    Set `<DECODE_DP_RANK>` to `0, 1, 2, 3` on D0–D3 respectively. Use the D0 IP for `<DECODE_MASTER_IP>` and the same `<DECODE_DP_RPC_PORT>` on all four D nodes. Set `<DECODE_API_PORT>` to each node's actual API port. Start D0 before D1–D3.
-
-    The launcher still passes Decode arguments `$1`–`$7`: device list, API port, DP size, DP rank, Decode master IP, DP RPC port, and TP size. Configure master addresses and ports separately for P and D, and register the actual API endpoints with the Proxy.
-
-    The supplied lookup identifier is `0` on both Prefill and Decode, separate from the Mooncake KV ports `33100` and `33500`. `lookup_rpc_port` identifies the local pool scheduler/worker IPC endpoint; it is not the MetaService address, PP node rank, or an automatically assigned Memcache registration rank. Engine processes on separate hosts can reuse the identifier. Give additional engine processes on the same host distinct identifiers and non-conflicting service ports.
-
-    Once P0 and all four Decode APIs are ready, start the Proxy with the command in [Section 5.1.2](#512-start-the-engines-and-proxy), registering only P0 as the prefiller and D0–D3 as decoders. Use their actual API ports. Clients use the same `kimi-k3.1-pro` name through the Proxy.
+    Follow [Section 5.1.2](#512-start-the-engines-and-proxy) to launch both PP4 Prefill groups (P0–P3 and P4–P7) and the shared DP128 Decode instance (D0–D7). Use `--dp-size-local 16` and starting ranks `0, 16, 32, 48, 64, 80, 96, 112`. Register P0 and P4 on port `29088` and all 128 Decode endpoints on ports `29000–29015` with the Proxy.
 
     | Setting | A3 pooled Prefill | A3 pooled Decode |
     |---|---|---|
-    | DP / TP / PP | `1 / 1 / 4` | `4 / 16 / 1` |
-    | PCP / DCP | `16 / 16` | `1 / 16` |
+    | DP / TP / PP | `1 / 1 / 4` | `128 / 1 / 1` |
+    | PCP / DCP | `16 / 16` | `1 / 1` |
     | Maximum model length | `1048576` | `1048576` |
-    | Block size / CP interleave | `768 / 768` | `768 / 768` |
+    | Block size | `768` | `768` |
     | Main / indexer cache dtype | `int8 / int8` | `int8 / int8` |
-    | Batched tokens / maximum sequences | `8192 / 32` | `8192 / 32` |
-    | GPU memory utilization | `0.90` | `0.80` |
+    | Batched tokens / maximum sequences | `8192 / 32` | `128 / 8` |
+    | GPU memory utilization | `0.90` | `0.92` |
     | Graph mode | Eager | `FULL_DECODE_ONLY` |
-    | DSpark tokens / draft TP | `3 / 1` | `3 / 16` |
+    | DSpark tokens / draft TP | `3 / 1` | `3 / 1` |
     | Draft cache / eager | `bfloat16 / true` | `bfloat16 / false` |
-    | Shared-expert DP | `false` | Not explicitly set |
+    | Shared-expert DP | `true` | `false` |
     | Shared-expert overlap / MLAPO | `false` / not explicitly set | `true / true` |
-    | Allocator expandable segments | `True` | `False` |
-    | Pool backend / layerwise | `memcache / true` | `memcache / false` |
+    | Allocator expandable segments | `True` | `True` |
+    | Pool backend / layerwise | `memcache / false` | `memcache / false` |
     | Pool role | `kv_producer` | `kv_consumer` |
 
-    Use the pooled template's engine and connector settings together when adapting the basic deployment in [Section 5.1](#51-pd-deployment).
+    Keep the 1M engine settings from [Section 5.2](#52-long-context) when enabling the pool.
 
 === "950DT Products"
 
@@ -2319,7 +2385,7 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
 
 === "A3 series"
 
-    The registered capacities below assume the reference configuration of 1 GiB per provider. After changing DRAM capacity, verify registration against the actual configuration rather than a fixed 8 GiB total.
+    The registered capacities below assume the reference configuration of 1 GiB per provider. After changing DRAM capacity, verify registration against the actual configuration rather than a fixed 16 GiB total.
 
 
     Check the current provider PID and its current initialization log on every node. Query the configured MetaService, bypassing HTTP proxies:
@@ -2330,15 +2396,15 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
         | grep -E '^memcache_(segment_capacity_bytes|total_capacity_bytes)'
     ```
 
-    For the eight-provider 1 GiB reference, expect eight DRAM segments of 1GiB and a total of 8GiB. Memcache registration ranks are dynamic; do not map a segment rank directly to a model P/D rank. MetaService metrics establish provider registration and capacity, not model-side cache hits.
+    With one 1 GiB provider on each of the 16 model nodes, expect 16 DRAM segments and 16 GiB in total. Memcache registration ranks are dynamic. Check model-side cache hits separately from provider registration.
 
-    After the engines and Proxy are ready, send the text and multimodal requests in [Section 6](#6-functional-verification) using `kimi-k3.1-pro`. Inspect the active engine configuration for `MultiConnector`, `backend=memcache`, and the client `MMC_LOCAL_CONFIG_PATH`. Confirm `use_layerwise=true` on Prefill and `use_layerwise=false` on Decode. Repeat a request with the same sufficiently long prefix and correlate the engine's external-cache lookup/load/save logs or metrics with the request and the returned output. Local prefix caching is also enabled; a faster repeated request alone does not prove a Memcache hit.
+    After the engines and Proxy are ready, send the text and multimodal requests in [Section 6](#6-functional-verification) using `kimi-k3.1-pro`. Inspect the active engine configuration for `MultiConnector`, `backend=memcache`, and the client `MMC_LOCAL_CONFIG_PATH`. Confirm `use_layerwise=false` on both roles. Repeat a request with the same sufficiently long prefix and correlate the engine's external-cache lookup/load/save logs or metrics with the request and the returned output. Prefill also uses local prefix caching. A faster repeated request alone does not prove a Memcache hit.
 
     Validate model-side pool reuse, output correctness, and accuracy before recording the deployment as accepted. Measure performance separately with the same runtime, topology, and cache state. Starting the provider or passing `bash -n` does not establish those results.
 
 === "950DT Products"
 
-    Do not apply the A3 eight-standalone-provider or 8 GiB registration criteria to 950DT Products. Inspect MetaService and Prefill engine/worker logs for the effective `MMC_LOCAL_CONFIG_PATH`, the matching node configuration adjusted to available capacity (reference value: `1GB`), cache initialization, and observed registered capacity. Confirm `AscendStoreConnector` with `backend=memcache` and `use_layerwise=true` on Prefill, and only `MooncakeConnectorV2` in the Decode connector list. Do not infer registration from node count alone. With synthetic acceptance disabled, validate request outputs and external-cache reuse through the Proxy, recording accuracy and performance separately.
+    Do not apply the A3 standalone-provider checks to 950DT Products. Inspect MetaService and Prefill engine/worker logs for the effective `MMC_LOCAL_CONFIG_PATH`, the matching node configuration adjusted to available capacity (reference value: `1GB`), cache initialization, and observed registered capacity. Confirm `AscendStoreConnector` with `backend=memcache` and `use_layerwise=true` on Prefill, and only `MooncakeConnectorV2` in the Decode connector list. Do not infer registration from node count alone. With synthetic acceptance disabled, validate request outputs and external-cache reuse through the Proxy, recording accuracy and performance separately.
 
 ### 5.4 High-Throughput PD Configuration (950DT Products) {: #54-high-throughput-decode}
 
