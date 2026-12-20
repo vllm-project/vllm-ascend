@@ -25,7 +25,6 @@ from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
 from vllm_ascend.device import cann_nn_ops
-from vllm_ascend.device.device_config import AscendDeviceType, get_ascend_device_type
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, WeightFormat, get_current_hardware_profile
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_fused_experts_input
@@ -404,7 +403,12 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
             if self._is_situ(layer):
                 # The native GMSQ schema requires FP4 semantic dtype metadata.
                 w13 = w13.view(torch.float4_e2m1fn_x2)
-            if get_ascend_device_type() == AscendDeviceType.A6:
+            if get_current_hardware_profile().supports(HardwareCapability.BARE_UINT8_FP4_NZ_CAST):
+                if self._is_situ(layer):
+                    raise NotImplementedError(
+                        "Bare uint8 FRACTAL_NZ cast cannot preserve FP4 semantic dtype metadata required by SiTU "
+                        "grouped matmul; validate SiTU NZ casting on A6 before enabling this path."
+                    )
                 # Bare NZ cast: grouped-matmul tiling derives C0 from the tensor's
                 # own dtype. The customize_dtype/input_dtype hints make the packed
                 # FP4 weight look 8-bit, so the NZ weight comes out with C0=32 and

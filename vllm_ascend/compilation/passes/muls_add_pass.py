@@ -125,10 +125,9 @@ class MulsAddFusionPass(VllmInductorPass):
         if get_current_hardware_profile().supports(HardwareCapability.FOREACH_ADD_V2):
             # These two patterns are traced with torch._foreach_add, which lowers
             # to aclnnForeachAddListV2. That binary has no ascend960dt build, so
-            # tracing them raises 561103 (AclOpKernelInit failed) on A6. A6 model
-            # code emits a plain ``x * scale + y`` instead (see
-            # ops/fused_moe/fused_moe.py), which the two plain patterns already
-            # cover.
+            # tracing them raises 561103 (AclOpKernelInit failed) on A6. Plain
+            # ``x * scale + y`` is emitted when ``enable_super_kernel`` is off
+            # (see ``_plain_tail_add`` in ops/fused_moe/fused_moe.py).
             pattern_types += [MulsForeachAddPattern, MulsForeachAddSharedFirstPattern]
         for pattern_type in pattern_types:
             pattern_type(vllm_config, scale=routed_scaling_factor).register(self.pattern_match_passes)

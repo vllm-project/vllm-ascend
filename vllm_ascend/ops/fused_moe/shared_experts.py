@@ -1338,14 +1338,16 @@ class AscendSharedExperts:
         down_proj = self.layer.down_proj
         scheme = getattr(getattr(down_proj, "quant_method", None), "quant_method", None)
         delivered = get_current_hardware_profile().supports(HardwareCapability.SWIGLU_GROUP_QUANT_DELIVERED)
-        # The delivered MX op needs D >= 64 and D % 64 == 0 (256 is the block-FP8
-        # requirement); the in-tree custom op only needs D % 128 == 0. A width
-        # only the custom op accepts must not enter the fusion path when the
-        # delivered op is selected.
+        # The delivered MX op accepts D >= 64 and D % 64 == 0 (256 is block-FP8);
+        # the in-tree custom op requires D % SWIGLU_MX_INPUT_ALIGNMENT (128) == 0.
         input_width = gate_up.shape[-1]
         delivered_alignment = cann_nn_ops.SWIGLU_DELIVERED_MX_INPUT_ALIGNMENT
         if delivered:
-            fused_activation_available = input_width >= delivered_alignment and input_width % delivered_alignment == 0
+            fused_activation_available = (
+                input_width >= delivered_alignment
+                and input_width % delivered_alignment == 0
+                and cann_nn_ops.nn_op("swiglu_group_quant") is not None
+            )
         else:
             fused_activation_available = (
                 input_width % SWIGLU_MX_INPUT_ALIGNMENT == 0

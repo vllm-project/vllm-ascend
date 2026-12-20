@@ -1,6 +1,6 @@
 # A6 (Ascend960) Real-Hardware Verification Checklist
 
-This document lists the items from the `0d7df79c3..5dd1a93db` review that **cannot be verified offline** without Ascend NPU hardware / CANN 9.3 toolchain. Please verify each item on the target hardware and record the exact result (pass/fail + logs/versions).
+This document lists the items that **cannot be verified offline** without Ascend NPU hardware / CANN 9.3 toolchain. Please verify each item on the target hardware and record the exact result (pass/fail + logs/versions). Remove this scratchpad before opening the final upstream PR.
 
 ---
 
@@ -14,27 +14,28 @@ This document lists the items from the `0d7df79c3..5dd1a93db` review that **cann
     3. Does `bisheng` accept `LINKER:--wrap=aclrtGetSocName`?
     4. Should `CMakeLists.txt` distinguish `ascend960pr` (`dav-9201`) vs `ascend960dt` (`dav-9202`)?
     5. Verify whether `ascend960pr` full SOC name in `csrc/cmake/scripts/util/const_var.py` should stay `Ascend960PR_969A1` (matching CANN trunk) or if the target SKU requires `Ascend960_9689`.
-- [ ] **310P LoRA direct kernels build** (`CMakeLists.txt:56-92`)
-  - Re-enabled `vllm_ascend_kernels` + `ASCEND_PLATFORM_310P` interface macro. Confirm 310P CI builds and imports `vllm_ascend_C` cleanly.
-- [ ] **`csrc/CMakeLists.txt:39` `BUILD_WITH_3_8_PACKAGE`**
+- [ ] **310P LoRA direct kernels build** (`CMakeLists.txt`)
+  - Verify 310P CI still builds and imports `vllm_ascend_C` cleanly alongside the A6 `ASC` toolchain changes.
+- [ ] **`csrc/CMakeLists.txt:42` `BUILD_WITH_3_8_PACKAGE`**
   - Currently checks only `"ascend950" IN_LIST ASCEND_COMPUTE_UNIT`. Confirm whether `ascend960dt`/`ascend960pr` also need `BUILD_WITH_3_8_PACKAGE=ON`.
-- [ ] **`csrc/attention/attn_res_fwd/op_host/CMakeLists.txt:18`**
-  - Passes `-mllvm -cce-aicore-dcci-before-kernel-end=false` on `ascend950` only. Verify whether A6 needs the same flag.
+- [ ] **`csrc/attention/attn_res_fwd/op_host/CMakeLists.txt:18` & `attn_res_fwd_tiling.cpp:73`**
+  - Passes `-mllvm -cce-aicore-dcci-before-kernel-end=false` and `compileInfo_.regBase = true` on `ascend950` only. Verify whether A6 needs the same flag/tiling branch.
 - [ ] **`csrc/third_party/catlass` submodule bump (`41bf90da` → `4f693de1`)**
   - Verify A2 / A3 / A5 / A6 custom op builds against `catlass` `4f693de1` (especially GDN `gdn_fwd_h_kernel.hpp`, `gdn_fwd_o_kernel.hpp`, `copy_l0c_to_ub.hpp`).
-  - Confirm whether `catlass` `4f693de1` removed `catlass/debug.hpp` (explaining why A2/A3 headers dropped that include).
+  - Confirm whether `catlass` `4f693de1` removed `catlass/debug.hpp` — `gdn_fwd_h_kernel.hpp` under `arch22/` and root `gemm/kernel/` still include it, so A2/A3 builds will fail if it was removed.
   - Verify `Arch::Ascend960DT` vs `Arch::Ascend950` selection in `gdn_fwd_o_kernel.hpp` and `gdn_fwd_h_kernel.hpp` for `9201` (PR) vs `9202` (DT).
+- [ ] **`DeviceAdaptorFamily.A6` audit**
+  - Five sites still check `== DeviceAdaptorFamily.FP8_OPTIMIZED` (`sfa_v1.py:363` `use_smla`, `ascend_config.py:837`, `expert_offload_config.py:39`, `msa_m3.py:159,723`). Verify on A6 which sites should include A6 or migrate to `HardwareCapability`.
 
 ---
 
 ## 2. Custom Operator Kernel & Tiling Verification on A6
 
-- [ ] **`grouped_matmul_situ_quant` on A6** (`csrc/moe/grouped_matmul_situ_quant/`)
-  - `op_host/CMakeLists.txt:1` omits `ascend960dt`/`ascend960pr`, and `grouped_matmul_situ_quant.cpp:41`, `gmsq_vcv_controller.h:18`, `situ_epilogue.h:19` guard the kernel body under `__NPU_ARCH__ == 3510`.
-  - Decision needed: either **remove** `grouped_matmul_situ_quant` from A6 `build_aclnn.sh` + `*_def.cpp`, or complete `9201`/`9202` support and run a numeric check.
-- [ ] **`scatter_nd_update_sk` host tiling dispatch**
-  - `csrc/moe/scatter_nd_update_sk/op_host/scatter_nd_update_sk_tiling.cpp:530` checks `SocVersion::ASCEND950` only.
-  - Confirm on A6 whether `dav-9201`/`9202` defines `__DAV_C310__` and runs regbase tiling keys `1000-1003` or legacy keys `0/1`, and verify `scatter_nd_update_sk` runs numerically cleanly on A6 and A5.
+- [x] **`grouped_matmul_situ_quant` removed from A6 build** (`csrc/moe/grouped_matmul_situ_quant/`)
+  - Removed from A6 `build_aclnn.sh` and reverted `*_def.cpp`/`*.cpp` because `op_host/CMakeLists.txt:1` skips `ascend960*` and the kernel body is `#if __NPU_ARCH__ == 3510` only. Re-enable only after `9201`/`9202` kernel support is implemented and validated.
+- [ ] **`scatter_nd_update_sk` & `moe_gating_top_k_hash` host tiling dispatch**
+  - `scatter_nd_update_sk_tiling.cpp:532` and `moe_gating_top_k_hash_tiling.cpp:685` check `SocVersion::ASCEND950` only.
+  - Confirm on A6 whether `dav-9201`/`9202` defines `__DAV_C310__` and runs regbase tiling keys or legacy keys, and verify whether `moe_gating_top_k_hash` is still needed in A6 `build_aclnn.sh`.
 - [ ] **`hc_pre` / `hc_post` removed from A6 build**
   - `csrc/moe/hc_pre/` and `csrc/moe/hc_post/op_host/hc_post_def.cpp` have been reverted to `main`, removed from A6 `build_aclnn.sh`, and guarded by `#ifndef ASCEND_PLATFORM_960` in `csrc/torch_binding*.cpp`.
   - Verify on A6 that DeepSeek-V4, DeepSeek-V4.1, and GLM-5-Next all run cleanly via delivered `mhc_pre_sinkhorn` (`hc_mult == 4, hc_sinkhorn_iters == 20`) and PTA `torch_npu.npu_mhc_post`.
@@ -78,5 +79,7 @@ This document lists the items from the `0d7df79c3..5dd1a93db` review that **cann
   - `tests/ut/models/test_deepseek_v4_weight_loader_reload.py:83` (`reset_weight_dependent_caches`)
   - `tests/ut/models/test_deepseek_v41_layer_plan.py:58,66` (pure-config `build_layer_plan()` check)
 - [ ] Add CPU unit tests: `tests/ut/device/test_dsa_cann_ops.py` (and `test_cann_nn_ops.py` in PR 2).
-- [ ] Document `enable_op_early_start` in `docs/source/user_guide/configuration/additional_config.md`.
+- [ ] **`BARE_UINT8_FP4_NZ_CAST` (`w4a8_mxfp4.py`)**
+  - Verify `npu_grouped_matmul` accepts bare `uint8` `FRACTAL_NZ` weights on A6, and confirm whether `use_expert_weight_list` (EPLB/MegaMoe) or SiTU layers need separate A6 NZ casting.
+- [x] Document `enable_op_early_start` in `docs/source/user_guide/configuration/additional_config.md`.
 - [ ] Run `bash format.sh ci` and mypy (Python 3.10/3.11/3.12).

@@ -496,7 +496,7 @@ class NPUWorker(GPUWorker):
             self._check_nz_disabled()
         self.sleep_mode_backend.resume(tags)
         if wake_weights:
-            self._reset_weight_dependent_caches(self.model_runner.model)
+            self._reset_weight_dependent_caches(self.model_runner.get_model())
         wake_kv = tags is None or "kv_cache" in tags
         clear_null_block = wake_kv and isinstance(self.model_runner, NPUModelRunner)
         if clear_null_block and not wake_weights:
@@ -570,7 +570,8 @@ class NPUWorker(GPUWorker):
 
     def update_weights(self, update_info: dict) -> None:
         super().update_weights(update_info)
-        self._reset_weight_dependent_caches(self.model_runner.model)
+        # Keep in case a caller invokes update_weights without finish_weight_update.
+        self._reset_weight_dependent_caches(self.model_runner.get_model())
 
     def finish_weight_update(self) -> None:
         super().finish_weight_update()
