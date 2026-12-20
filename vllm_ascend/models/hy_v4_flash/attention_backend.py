@@ -558,6 +558,7 @@ def _attend_eager(
             parts.append((start, stop, value))
 
     snapshot = layer.topk_snapshot
+    mixed_c8 = getattr(layer, "mixed_c8_prefill", False)
     all_prefill = layer.use_cann_prefill and is_prefill_batch(meta)
     index_query, index_weight, can_store_bf16 = _encode_eager_index_queries(
         layer, meta, cache, hidden, q_c, positions, query, all_prefill, projected=index_projections
@@ -620,7 +621,7 @@ def _attend_eager(
             and query.dtype == torch.bfloat16
             and query.is_contiguous()
             and cache.dtype == torch.uint8
-            and layer.use_eager_prefill_fusions
+            and (layer.use_eager_prefill_fusions or mixed_c8)
         )
         fuse_sparse_prefill = (
             is_prefill
@@ -652,7 +653,7 @@ def _attend_eager(
                 shared_positions = torch.arange(history_start, shared_end, device=hidden.device)
             if (
                 batch_early_window
-                and layer.use_cann_prefill
+                and (layer.use_cann_prefill or mixed_c8)
                 and layer.use_fp8_cache
                 and HAS_TRITON
                 and get_ascend_device_type() is AscendDeviceType.A5
