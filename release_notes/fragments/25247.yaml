@@ -1,0 +1,4 @@
+pr: 25247
+entries:
+  - category: bugfix
+    text: Fixed missing activation clipping in the W8A8 dynamic MoE prefill path for models with a positive SwiGLU limit, including GLM-5.3-Flash.

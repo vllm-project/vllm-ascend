@@ -243,6 +243,31 @@ class TestW8A8FusedMoEMethod(unittest.TestCase):
         self.assertEqual((out, scale), ("quant_out", "qscale"))
         mock_clipped.assert_called_once_with("gmm1_out", swiglu_limit=7.0, swiglu_alpha=1.702, swiglu_beta=1.0)
 
+    def test_unclipped_silu_keeps_plain_activation_with_nondefault_clip_parameters(self):
+        method = self._make_method()
+        mod = "vllm_ascend.quantization.methods.w8a8.w8a8_dynamic"
+        for triton_enabled, limit in ((True, 0.0), (False, -1.0)):
+            mlp_input = _mlp_compute_input(layer=_w8a8_layer(), swiglu_limit=limit, swiglu_alpha=1.702, swiglu_beta=1.0)
+            with (
+                self.subTest(triton=triton_enabled, limit=limit),
+                patch(f"{mod}._EXTRA_CTX", SimpleNamespace(moe_comm_type=MoECommType.ALLGATHER)),
+                patch(f"{mod}.HAS_TRITON", triton_enabled),
+                patch.object(method, "apply_gmm1", return_value="gate_up"),
+                patch(f"{mod}.DeviceOperator.clipped_swiglu") as clipped,
+                patch("vllm_ascend.ops.triton.activation.swiglu_quant.swiglu_quant", return_value=("q", "s")) as fused,
+                patch("torch_npu.npu_swiglu", return_value="act", create=True) as plain,
+                patch("torch_npu.npu_dynamic_quant", return_value=("q", "s"), create=True),
+            ):
+                self.assertEqual(method.apply_gmm1_act_quant(mlp_input), ("q", "s"))
+                clipped.assert_not_called()
+                if triton_enabled:
+                    fused.assert_called_once()
+                    self.assertLessEqual(fused.call_args.kwargs["swiglu_limit"], 0.0)
+                    plain.assert_not_called()
+                else:
+                    plain.assert_called_once_with("gate_up")
+                    fused.assert_not_called()
+
     def test_apply_gmm1_uses_soft_quant_matmul(self):
         method = self._make_method()
         layer = _w8a8_layer()

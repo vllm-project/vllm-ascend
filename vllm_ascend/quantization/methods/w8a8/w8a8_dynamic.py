@@ -533,7 +533,9 @@ class AscendW8A8DynamicFusedMoEMethod(AscendMoEScheme):
                 swiglu_limit = float(mlp_compute_input.swiglu_limit or 0.0)
                 swiglu_alpha = 1.0 if mlp_compute_input.swiglu_alpha is None else float(mlp_compute_input.swiglu_alpha)
                 swiglu_beta = 0.0 if mlp_compute_input.swiglu_beta is None else float(mlp_compute_input.swiglu_beta)
-                if HAS_TRITON and swiglu_alpha == 1.0 and swiglu_beta == 0.0:
+                # Plain SiLU uses neither of the clipped activation's parameters.
+                use_custom_clip = swiglu_limit > 0.0 and (swiglu_alpha != 1.0 or swiglu_beta != 0.0)
+                if HAS_TRITON and not use_custom_clip:
                     from vllm_ascend.ops.triton.activation.swiglu_quant import swiglu_quant
 
                     hidden_states, swiglu_out_scale = swiglu_quant(

@@ -146,6 +146,8 @@ def swiglu_quant(x, group_list, group_list_type, need_quant=True, swiglu_limit: 
     if group_list_type not in [0, 1]:
         raise ValueError(f"swiglu_quant: group_list_type must be 0 or 1, but got {group_list_type}")
     s, h = x.shape
+    if h % 2:
+        raise ValueError(f"swiglu_quant: expected an even input width for gate and up, got {h}")
     half_cols = h // 2
     out_dtype = torch.int8 if need_quant else x.dtype
     out = torch.empty((s, half_cols), dtype=out_dtype, device=x.device)

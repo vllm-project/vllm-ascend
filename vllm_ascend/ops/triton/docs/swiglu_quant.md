@@ -3,7 +3,7 @@
 ## Description
 
 - **Location**: [`activation/swiglu_quant.py`](../activation/swiglu_quant.py), wrapper `swiglu_quant` and kernels `_swiglu_quant_single_pass_kernel` (`N <= 2048`) and `_swiglu_quant_tiled_kernel` (`N > 2048`).
-- **Function**: Computes (optionally clipped) SwiGLU from concatenated gate/up activations, optionally followed by per-token symmetric INT8 quantization. The W8A8 Dynamic MoE non-fused, non-MC2 path calls this implementation when Triton is available and `swiglu_alpha == 1.0`, `swiglu_beta == 0.0`.
+- **Function**: Computes (optionally clipped) SwiGLU from concatenated gate/up activations, optionally followed by per-token symmetric INT8 quantization. For standard SiLU, W8A8 dynamic MoE uses this Triton path when available. A positive limit with nondefault alpha or beta uses the device's clipped activation instead. With clipping disabled, the SiLU path keeps the standard gate formula regardless of those parameters.
 - **Formula** for input `x` with shape `[S, 2N]`, per token `i`:
     - `gate = x[i, :N].to(fp32)`, `up = x[i, N:].to(fp32)`.
     - When `swiglu_limit > 0`: `gate = min(gate, swiglu_limit)`, `up = clamp(up, -swiglu_limit, swiglu_limit)`.
@@ -11,7 +11,7 @@
     - With `need_quant=True`: `scale[i] = max(abs(y)) / 127`; `safe_inv = 1 / scale[i]` if `scale[i] > 0` else `0`; `out[i] = saturating_int8(cast_to_input_dtype(y * safe_inv))`.
     - With `need_quant=False`: `out[i] = cast_to_input_dtype(y)`.
 - **Algorithm flow**:
-    1. Return early on empty inputs (`S == 0` or `N == 0`), and normalize non-contiguous `x` to row-major contiguous layout.
+    1. Reject odd input widths before splitting the gate and up halves. Return early on empty inputs (`S == 0` or `N == 0`), and normalize non-contiguous `x` to row-major contiguous layout.
     2. Read the number of valid token rows from the expert group metadata: the last cumulative count for `group_list_type=0`, or the sum of counts for `group_list_type=1`. Return early if `total_rows <= 0`.
     3. Distribute rows in a grid-stride loop across vector cores (`range(pid, total_rows, NUM_CORES)`).
     4. Dispatch by hidden width `N`:
@@ -29,7 +29,7 @@
 | `group_list` | Input | Per-expert cumulative token counts or individual counts, shape `[num_experts]` | INT32 / INT64 | ND |
 | `group_list_type` | Attribute | `0` for cumulative counts; `1` for individual counts | Python int | Scalar |
 | `need_quant` | Attribute | Enable per-token INT8 quantization; default `True` | Python bool | Scalar |
-| `swiglu_limit` | Attribute | Optional SwiGLU clamp bound (`gate <= limit`, `|up| <= limit`); `<= 0` disables clipping; default `0.0` | Python float | Scalar |
+| `swiglu_limit` | Attribute | Optional SwiGLU clamp bound (`gate <= limit`, `abs(up) <= limit`). Nonpositive values disable clipping. Defaults to `0.0`. | Python float | Scalar |
 | `out` | Output | Shape `[S, N]`; INT8 when quantization is enabled, otherwise the input dtype | INT8 / FP16 / BF16 | ND |
 | `scale` | Output | Shape `[S]`; per-token quantization scale. Its values are only defined when `need_quant=True` | FP32 | ND |
 
@@ -75,7 +75,7 @@ Final output dtypes are unchanged: quantized output is INT8 with FP32 scales, an
 - Zero-row guard and downstream GMM2 finiteness: single-pass (`N=1536`) and tiled (`N=3072`) BF16 inputs with an all-zero row (`swiglu_limit=10.0`), verifying `out[0] == 0`, `scale[0] == 0.0`, and finite zero output from `torch_npu.npu_grouped_matmul`.
 - Caller contracts: four BF16 W8A8 AllGather combinations verifying that `apply_moe_mlp` invokes `swiglu_quant` once with contiguous BF16 activations, INT64 count-mode metadata, and `swiglu_limit=0.0`.
 - Non-quantized correctness (`swiglu_limit=0.0`): FP16 and BF16 `[9, 4096]`, including a zero-token expert.
-- Invalid metadata: unsupported `group_list_type` and unsupported group-list dtype.
+- Invalid inputs: odd gate/up width, unsupported `group_list_type`, and unsupported group-list dtype.
 
 The numerical reference computes (optionally clipped) SwiGLU in FP32. Quantized output is checked with `rtol=0, atol=1`; scale tolerances are `(rtol=5e-3, atol=1e-5)` for FP16 and `(rtol=2e-2, atol=1e-4)` for BF16. Non-quantized output uses `rtol=atol=5e-3` for FP16 and `rtol=atol=2e-2` for BF16.
 
