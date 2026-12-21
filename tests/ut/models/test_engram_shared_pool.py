@@ -473,6 +473,7 @@ def test_model_construction_rolls_back_first_layer_when_second_attach_fails(pool
         shared_pool_endpoint=["pool"],
         shared_pool_identity="model-a",
         shared_config=types.SimpleNamespace(timeout_seconds=None),
+        get_ascend_config=lambda: types.SimpleNamespace(align_shared_engram=False),
         should_use_deep_ep_host_offload=lambda *args, **kwargs: False,
         offload_config=None,
         cpu_offload=True,
@@ -568,7 +569,7 @@ def test_no_pool_model_uses_uva_and_initializes_replay(dp_shared_memory):
         HardwareCapability=types.SimpleNamespace(ENGRAM_MXFP8="mxfp8", ENGRAM_LOCAL_HOST_VMM="host_vmm"),
         remote_reader=None,
         should_use_deep_ep_host_offload=lambda *args, **kwargs: False,
-        get_ascend_config=lambda: types.SimpleNamespace(multistream_engram_overlap=False),
+        get_ascend_config=lambda: types.SimpleNamespace(multistream_engram_overlap=False, align_shared_engram=True),
         EngramSharedInitError=type("EngramSharedInitError", (RuntimeError,), {}),
         get_rotation_path=lambda _: "rotation",
         load_engram_rotation_block=lambda *args: rotation,
@@ -586,6 +587,7 @@ def test_no_pool_model_uses_uva_and_initializes_replay(dp_shared_memory):
     assert options.get("local_vmm", False) is False
     assert options["deep_ep_offload"] is False
     assert options["dp_shared_memory"] is dp_shared_memory
+    assert options["align_shared_engram"] is True
     assert options["offload_pool"] is None
     assert options["remote_reader"] is None
     assert options["shared_pool_endpoint"] is None

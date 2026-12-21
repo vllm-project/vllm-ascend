@@ -11,7 +11,7 @@ from unittest.mock import Mock, PropertyMock
 import pytest
 import torch
 
-from vllm_ascend.models.deepseek_v41.engram import npu
+from vllm_ascend.models.deepseek_v41.engram import aligned_shm, npu
 
 
 @pytest.fixture
@@ -43,7 +43,7 @@ def shared_buffer_factory(monkeypatch):
     monkeypatch.setattr(npu.dist, "all_gather_object", lambda errors, error, **kw: errors.__setitem__(0, error))
     group = SimpleNamespace(cpu_group=None, rank_in_group=0, world_size=2)
 
-    def construct(buffer_name="shared", checkpoint_layer_id=None, module=None):
+    def construct(buffer_name="shared", checkpoint_layer_id=None, module=None, *, aligned=False):
         try:
             owner = npu.SharedUvaBuffer(
                 (8, 32),
@@ -53,6 +53,7 @@ def shared_buffer_factory(monkeypatch):
                 buffer_name,
                 module if module is not None else torch.nn.Module(),
                 checkpoint_layer_id=checkpoint_layer_id,
+                align_shared_engram=aligned,
             )
         except npu.HostUvaBufferCleanupError as exc:
             owners.append(weakref.ref(exc.host_buffer))
@@ -108,6 +109,58 @@ def test_shared_engram_registration_events(shared_buffer_factory, monkeypatch, c
     ]
     with pytest.raises(FileNotFoundError):
         real_shm(name=names[0])
+
+
+def test_aligned_registration_reports_failed_range_and_unmaps(shared_buffer_factory, monkeypatch, caplog):
+    construct, lib, names, real_shm = shared_buffer_factory
+    caplog.set_level(logging.INFO, logger=npu.logger.name)
+    events = []
+    monkeypatch.setattr(npu.logger, "info", lambda fmt, *args: events.append(fmt % args))
+    mapping = aligned_shm.AlignedSharedMapping
+    close = Mock(side_effect=mapping.close)
+    monkeypatch.setattr(mapping, "close", lambda self: close(self))
+    lib.aclrtHostRegisterV2.return_value = 207001
+    with pytest.raises(RuntimeError, match="rc=207001 size=2097152"):
+        construct("_scales_uva", 14, aligned=True)
+    pointer, size, _ = lib.aclrtHostRegisterV2.call_args.args
+    assert size == 2 * 1024 * 1024 and pointer.value % size == 0
+    reports = [event for event in events if "Shared Engram THP" in event]
+    assert len(reports) == 2 and "before" in reports[0] and "after" in reports[1]
+    assert all("rank=1 layer=14 table=scales bytes=512" in event and "coverage_pct=" in event for event in reports)
+    lib.aclrtHostUnregister.assert_not_called()
+    close.assert_called_once()
+    with pytest.raises(FileNotFoundError):
+        real_shm(name=names[0])
+
+
+def test_failed_aligned_remap_releases_only_its_reservation(monkeypatch):
+    base = 0x401000
+    size = 2 * 1024 * 1024
+    lib = Mock()
+    lib.mmap.side_effect = [base, aligned_shm._MAP_FAILED]
+    lib.munmap.return_value = 0
+    monkeypatch.setattr(aligned_shm, "_libc", lambda: lib)
+    with pytest.raises(OSError, match="Cannot map aligned Engram"):
+        aligned_shm.AlignedSharedMapping(Mock(size=size, _fd=7), size)
+    assert lib.mmap.call_args.args[0] == 0x600000
+    assert lib.mmap.call_args.args[-2:] == (7, 0)
+    lib.munmap.assert_called_once_with(base, size + aligned_shm.ALIGNMENT)
+
+
+def test_pmd_coverage_excludes_aliases_and_distinguishes_missing_from_zero():
+    # One unrelated alias followed by two contiguous VMAs in the registered range.
+    lines = [
+        "200000-400000 rw-s 00000000 00:01 1 /dev/shm/psm_1",
+        "ShmemPmdMapped: 2048 kB",
+        "600000-800000 rw-s 00000000 00:01 1 /dev/shm/psm_1",
+        "ShmemPmdMapped: 0 kB",
+        "800000-a00000 rw-s 00200000 00:01 1 /dev/shm/psm_1 (deleted)",
+        "ShmemPmdMapped: 2048 kB",
+    ]
+    assert aligned_shm._pmd_kb(lines, 0x600000, 0x400000) == 2048
+    assert aligned_shm._pmd_kb(lines, 0x600000, 0x200000) == 0
+    assert aligned_shm._pmd_kb(lines[:-1], 0x600000, 0x400000) is None
+    assert aligned_shm._pmd_kb(lines, 0x700000, 0x200000) is None
 
 
 @pytest.mark.parametrize(("layer", "level"), [(None, logging.INFO), (14, logging.WARNING)])
@@ -199,24 +252,28 @@ def test_failed_initialization_unlinks_shared_name(shared_buffer_factory, monkey
     assert lib.aclrtHostUnregister.call_count == int(failure != "register")
 
 
-def test_failed_unregister_retains_mapping_for_retry(shared_buffer_factory):
+@pytest.mark.parametrize("aligned", [False, True])
+def test_failed_unregister_retains_mapping_for_retry(shared_buffer_factory, aligned):
     construct, lib, names, real_shm = shared_buffer_factory
     lib.aclrtHostGetDevicePointer.side_effect = lambda *args: 1
     lib.aclrtHostUnregister.return_value = 1
     with pytest.raises(npu.HostUvaBufferCleanupError, match="cleanup failed") as caught:
-        construct()
+        construct(aligned=aligned)
     owner = caught.value.host_buffer
     reference = weakref.ref(owner)
     del caught
     gc.collect()
     assert reference() is owner
     assert owner.pointer.value and owner.shm is not None
+    if aligned:
+        assert owner._aligned.address == owner.pointer.value
     with pytest.raises(FileNotFoundError):
         real_shm(name=names[0])
     lib.aclrtHostUnregister.return_value = 0
     owner.close()
     owner.close()
     assert owner.shm is None and not owner.pointer.value
+    assert owner._aligned is None
     assert lib.aclrtHostUnregister.call_count == 2
 
 
