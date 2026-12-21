@@ -102,7 +102,7 @@ def _load_production():
         and any(isinstance(target, ast.Name) and target.id == "_PCP_DCP_KEY_NAMESPACE" for target in node.targets)
     ]
     exec(compile(ast.Module(body=constants, type_ignores=[]), "memcache_constants", "exec"), namespace)
-    load("backend/layerwise_keys.py", {"LayerwiseKeyBuilder", "layerwise_cp_layout_digest"})
+    load("backend/layerwise_keys.py", {"LayerwiseKeyBuilder", "global_mamba_block_size", "layerwise_cp_layout_digest"})
     load("backend/memcache_backend.py", {"_cp_layout_namespace"})
     load("backend/memcache_backend.py", {"bind_layerwise_keys"}, "MemcacheBackend")
     load("pool_worker.py", {"_global_group_alloc_size"}, "BaseKVPoolWorker")
