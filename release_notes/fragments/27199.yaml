@@ -1,0 +1,8 @@
+pr: 27199
+entries:
+  - category: performance
+    text: >-
+      Deduplicated redundant per-group sequence-length device-to-host syncs on
+      Ascend attention metadata builders and enabled decode metadata length
+      reuse for eligible speculative decoding backends.
+    hardware: [A2, A3]
