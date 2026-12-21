@@ -77,11 +77,9 @@ def test_wake_up_does_not_return_before_npu_work_is_done():
         rl_config=SimpleNamespace(enabled=False, sleep_mode_extra_cleanup=False),
     )
 
-    with (
-        patch("vllm_ascend.worker.worker.get_ascend_config", return_value=ascend_config),
-        patch("vllm_ascend.worker.worker.CaMemAllocator"),
-    ):
+    with patch("vllm_ascend.worker.worker.get_ascend_config", return_value=ascend_config):
         worker = NPUWorker.__new__(NPUWorker)
+        worker.vllm_config = SimpleNamespace(model_config=SimpleNamespace(enable_nccl_comm_suspend=False))
         worker.model_runner = SimpleNamespace(model=MagicMock())
         worker._extra_cleanup_pending = False
         worker._sleep_mode_backend = MagicMock()
