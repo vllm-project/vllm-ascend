@@ -266,3 +266,6 @@ estimated_times:
   tests/e2e/pull_request/one_card/test_mistral_large4.py: 360
   tests/e2e/pull_request/two_card/test_mistral_large4.py: 360
   tests/e2e/pull_request/four_card/fault_tolerance/test_fault_tolerance_e2e.py: 900
+  # A5 pool watch cases: first estimate for two A/B legs + weight load.
+  tests/e2e/pull_request/four_card_a5/pool/test_deepseek_v4_1_pool.py: 1500
+  tests/e2e/pull_request/four_card_a5/pool/test_deepseek_v4_1_pool_mooncake.py: 1500

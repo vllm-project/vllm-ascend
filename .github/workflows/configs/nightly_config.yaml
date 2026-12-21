@@ -396,3 +396,11 @@ a5:
         os: linux-aarch64-a5-fed-8
         config_file_path: Step-5-Preview-w8a8-mxfp8-E176.yaml
         config_base_path: tests/SIT/cases/models/configs/Step
+      # A5 KV-pool A/B watch cases (PR e2e tests). Both legs need the 8-die
+      # A5 runner; each entry runs one pytest file directly.
+      - name: a5-dsv41-flash-pool-ab-p2-dp8
+        os: linux-aarch64-a5-wlcb002-8
+        tests: tests/e2e/pull_request/four_card_a5/pool/test_deepseek_v4_1_pool.py
+      - name: a5-dsv41-flash-pool-ab-p4-dp4tp2
+        os: linux-aarch64-a5-wlcb002-8
+        tests: tests/e2e/pull_request/four_card_a5/pool/test_deepseek_v4_1_pool_mooncake.py
