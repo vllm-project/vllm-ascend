@@ -1,0 +1,11 @@
+pr: 27239
+entries:
+  - category: performance
+    hardware: [A2, A3, A5]
+    text: >-
+      Improved compiled decode throughput for models using persistent
+      slice-updated buffers (such as MTP speculative decoding) by eliminating
+      redundant full-buffer copies in graph mode; on single-card Atlas A5
+      Qwen4-35B-A3B + MTP-3 (1k/1k serving), output throughput improved by
+      +2.67% at c=1, +2.28% at c=4, +5.27% at c=8, and +14.52% at c=16.
+      Enabled automatically with no configuration change required.
