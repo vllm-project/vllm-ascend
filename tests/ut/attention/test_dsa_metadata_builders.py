@@ -8,6 +8,7 @@ from unittest.mock import ANY, Mock, patch
 
 import torch
 
+from tests.ut.attention.utils import BatchSpec, create_common_attn_metadata
 from vllm_ascend.attention import dsa_v1
 from vllm_ascend.attention.context_parallel import dsa_cp
 from vllm_ascend.attention.dsa_v1 import build_dspark_swa_indices
@@ -560,72 +561,35 @@ class TestDSAMetadataBuilders(TestCase):
                 self.assertIsNone(empty_req.vision_swa_indices)
 
     def test_short_extend_in_decode_partition_is_batch_invariant(self):
-        builder = make_builder(dsa_v1.AscendDSASWAMetadataBuilder, ratio=0)
+        builder = self.builder
         builder.decode_threshold = 1
-        builder.model_config.hf_config.sliding_window = 4
         builder.model_config.hf_config.vision_n_layers = 1
         builder.model_config.hf_config.vision_max_n_token = 8
         builder.set_num_actual_tokens = dsa_v1.AscendDSAMetadataBuilder.set_num_actual_tokens.__get__(builder)
 
+        def build(batch: BatchSpec, ranges: dict[int, list[tuple[int, int]]]):
+            common = create_common_attn_metadata(batch, builder.storage_block_size, torch.device("cpu"))
+            n = common.num_actual_tokens
+            common = common.replace(
+                num_input_tokens=n,
+                _seq_lens_cpu=common.seq_lens,
+                block_table_tensor=torch.tensor([[10, 11, 12], [20, 0, 0]][: batch.batch_size], dtype=torch.int32),
+                slot_mapping=torch.tensor([48, 80, 81][:n], dtype=torch.int32),
+                positions=torch.tensor([8, 0, 1][:n]),
+                mm_req_doc_ranges=ranges,
+            )
+            return builder.build(0, common, common_ratio_to_sas_metadata={})
+
+        solo = BatchSpec(seq_lens=[9], query_lens=[1])
+        mixed = BatchSpec(seq_lens=[9, 2], query_lens=[1, 2])
         with patch.object(dsa_v1, "split_decodes_and_prefills", side_effect=split_decodes_and_prefills):
-            # Solo 1-token in-image short-extend is classified as decode and skips vision indices.
-            solo_q = torch.tensor([0, 1], dtype=torch.int32)
-            solo_seq = torch.tensor([9], dtype=torch.int32)
-            solo = builder.build(
-                0,
-                self.common.replace(
-                    causal=True,
-                    max_query_len=1,
-                    max_seq_len=9,
-                    num_reqs=1,
-                    num_actual_tokens=1,
-                    num_input_tokens=1,
-                    query_start_loc=solo_q,
-                    query_start_loc_cpu=solo_q,
-                    seq_lens=solo_seq,
-                    _seq_lens_cpu=solo_seq,
-                    block_table_tensor=torch.tensor([[10, 11, 12]], dtype=torch.int32),
-                    slot_mapping=torch.tensor([48], dtype=torch.int32),
-                    positions=torch.tensor([8]),
-                    mm_req_doc_ranges={0: [(1, 8)]},
-                ),
-                common_ratio_to_sas_metadata={},
-            )
-            self.assertEqual((solo.num_decodes, solo.num_prefills), (1, 0))
-            self.assertIsNone(solo.req_metadata.vision_swa_indices)
+            for name, batch, expected_split in (("solo", solo, (1, 0)), ("mixed_text", mixed, (1, 1))):
+                with self.subTest(case=name):
+                    meta = build(batch, {0: [(1, 8)]})
+                    self.assertEqual((meta.num_decodes, meta.num_prefills), expected_split)
+                    self.assertIsNone(meta.req_metadata.vision_swa_indices)
 
-            # Mixing the same 1-token request with a text prefill keeps it in the decode
-            # partition and must not flip it to full-image bidirectional indices.
-            mix_q = torch.tensor([0, 1, 3], dtype=torch.int32)
-            mix_seq = torch.tensor([9, 2], dtype=torch.int32)
-            mix_common = self.common.replace(
-                causal=True,
-                max_query_len=2,
-                max_seq_len=9,
-                num_reqs=2,
-                num_actual_tokens=3,
-                num_input_tokens=3,
-                query_start_loc=mix_q,
-                query_start_loc_cpu=mix_q,
-                seq_lens=mix_seq,
-                _seq_lens_cpu=mix_seq,
-                block_table_tensor=torch.tensor([[10, 11, 12], [20, 0, 0]], dtype=torch.int32),
-                slot_mapping=torch.tensor([48, 80, 81], dtype=torch.int32),
-                positions=torch.tensor([8, 0, 1]),
-                mm_req_doc_ranges={0: [(1, 8)]},
-            )
-            mixed_text = builder.build(0, mix_common, common_ratio_to_sas_metadata={})
-            self.assertEqual((mixed_text.num_decodes, mixed_text.num_prefills), (1, 1))
-            self.assertIsNone(mixed_text.req_metadata.vision_swa_indices)
-
-            # Mixing with an image prefill expands only the prefill request (req 1),
-            # keeping req 0 on its causal 4-token window [45..48].
-            mixed_vision = builder.build(
-                0,
-                mix_common.replace(mm_req_doc_ranges={0: [(1, 8)], 1: [(0, 1)]}),
-                common_ratio_to_sas_metadata={},
-            )
-            indices = mixed_vision.req_metadata.vision_swa_indices
+            indices = build(mixed, {0: [(1, 8)], 1: [(0, 1)]}).req_metadata.vision_swa_indices
             self.assertIsNotNone(indices)
             self.assertEqual(indices[0, 0, :5].tolist(), [45, 46, 47, 48, -1])
             self.assertEqual(indices[1, 0, :3].tolist(), [80, 81, -1])

@@ -468,72 +468,43 @@ def test_kimi_k3_like_groups_are_not_classified_as_deepseek_v4():
     assert is_deepseek_v4_groups([group]) is False
 
 
-def _make_dsv4_swa_cache(window_size: int = 128, block_size: int = 128) -> AscendDeepseekV4SWACache:
+def _swa_layer_config(*, mm_prefix=True, layers=2, max_tokens=384, has_mm=True, image_limit=2, lm_only=False):
     swa_cache = object.__new__(AscendDeepseekV4SWACache)
     swa_cache.head_dim = 512
-    swa_cache.window_size = window_size
+    swa_cache.window_size = 128
     swa_cache.dtype = torch.bfloat16
-    swa_cache.block_size = block_size
+    swa_cache.block_size = 128
     swa_cache.cache_config = SimpleNamespace(cache_dtype="auto")
-    return swa_cache
-
-
-def _dsv4_swa_vllm_config(
-    *,
-    is_mm_prefix_lm: bool,
-    vision_n_layers: int,
-    vision_max_n_token: int,
-    has_mm_config: bool,
-    image_limit: int = 2,
-    language_model_only: bool = False,
-) -> SimpleNamespace:
     mm_config = (
-        SimpleNamespace(
-            language_model_only=language_model_only,
-            get_limit_per_prompt=lambda modality: image_limit if modality == "image" else 0,
-        )
-        if has_mm_config
+        SimpleNamespace(language_model_only=lm_only, get_limit_per_prompt=lambda m: image_limit if m == "image" else 0)
+        if has_mm
         else None
     )
-    return SimpleNamespace(
+    vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(
-            is_mm_prefix_lm=is_mm_prefix_lm,
-            hf_config=SimpleNamespace(
-                vision_n_layers=vision_n_layers,
-                vision_max_n_token=vision_max_n_token,
-            ),
+            is_mm_prefix_lm=mm_prefix,
+            hf_config=SimpleNamespace(vision_n_layers=layers, vision_max_n_token=max_tokens),
             multimodal_config=mm_config,
         )
     )
+    return swa_cache.get_kv_cache_config(vllm_config)
 
 
 @pytest.mark.parametrize(
-    ("is_mm_prefix_lm", "vision_n_layers", "vision_max_n_token", "has_mm", "image_limit", "lm_only", "expected"),
+    ("overrides", "expected"),
     [
-        pytest.param(True, 2, 384, True, 2, False, 384, id="vision-enabled"),
-        pytest.param(True, 2, 64, True, 2, False, 128, id="vision-span-smaller-than-window"),
-        pytest.param(False, 2, 384, False, 2, False, 128, id="text-only-causal-lm"),
-        pytest.param(True, 2, 384, False, 2, False, 128, id="missing-multimodal-config"),
-        pytest.param(False, 2, 384, True, 2, False, 128, id="non-mm-prefix-lm"),
-        pytest.param(True, 0, 384, True, 2, False, 128, id="zero-vision-layers"),
-        pytest.param(True, 2, 384, True, 0, False, 128, id="image-limit-zero"),
-        pytest.param(True, 2, 384, True, 2, True, 128, id="language-model-only"),
+        pytest.param({}, 384, id="vision-enabled"),
+        pytest.param({"max_tokens": 64}, 128, id="vision-span-smaller-than-window"),
+        pytest.param({"mm_prefix": False, "has_mm": False}, 128, id="text-only-causal-lm"),
+        pytest.param({"has_mm": False}, 128, id="missing-multimodal-config"),
+        pytest.param({"mm_prefix": False}, 128, id="non-mm-prefix-lm"),
+        pytest.param({"layers": 0}, 128, id="zero-vision-layers"),
+        pytest.param({"image_limit": 0}, 128, id="image-limit-zero"),
+        pytest.param({"lm_only": True}, 128, id="language-model-only"),
     ],
 )
-def test_deepseek_v4_swa_cache_retention_window_gating(
-    is_mm_prefix_lm, vision_n_layers, vision_max_n_token, has_mm, image_limit, lm_only, expected
-):
-    swa_cache = _make_dsv4_swa_cache(window_size=128, block_size=128)
-    cfg = _dsv4_swa_vllm_config(
-        is_mm_prefix_lm=is_mm_prefix_lm,
-        vision_n_layers=vision_n_layers,
-        vision_max_n_token=vision_max_n_token,
-        has_mm_config=has_mm,
-        image_limit=image_limit,
-        language_model_only=lm_only,
-    )
-    layer_cfg = swa_cache.get_kv_cache_config(cfg)
-
+def test_deepseek_v4_swa_cache_retention_window_gating(overrides, expected):
+    layer_cfg = _swa_layer_config(**overrides)
     assert layer_cfg.manager_cls is SlidingWindowManager
     assert layer_cfg.spec.sliding_window == expected
     assert layer_cfg.manager_config.params.sliding_window == expected
@@ -553,23 +524,11 @@ def test_deepseek_v4_swa_cache_retention_window_gating(
 def test_deepseek_v4_vision_swa_manager_retains_image_blocks_on_interior_apc_hit(
     vision_enabled, hit_length, expected_null_mask
 ):
-    swa_cache = _make_dsv4_swa_cache(window_size=128, block_size=128)
-    layer_cfg = swa_cache.get_kv_cache_config(
-        _dsv4_swa_vllm_config(
-            is_mm_prefix_lm=vision_enabled,
-            vision_n_layers=2 if vision_enabled else 0,
-            vision_max_n_token=384,
-            has_mm_config=vision_enabled,
-        )
-    )
+    layer_cfg = _swa_layer_config(mm_prefix=vision_enabled, layers=2 if vision_enabled else 0, has_mm=vision_enabled)
     pool = BlockPool(num_gpu_blocks=16, enable_caching=True, hash_block_size=128)
     group = KVCacheGroup.from_layers({"layer.0.swa_cache": layer_cfg})
     manager = SlidingWindowManager(
-        group,
-        block_pool=pool,
-        enable_caching=True,
-        kv_cache_group_id=0,
-        scheduler_block_size=128,
+        group, block_pool=pool, enable_caching=True, kv_cache_group_id=0, scheduler_block_size=128
     )
     hashes = [BlockHash(f"blk-{i}".encode()) for i in range(4)]
     cached = pool.get_new_blocks(4)
