@@ -83,8 +83,7 @@ It combines Python package availability with the hardware profile's
 
 Keep Triton imports inside the capability branch. Apply the same rule before
 worker patch registration, custom-op registration, and kernel warmup. The worker
-bundle imports the AscendC patch and the remaining Triton host-helper shim only
-on eligible hardware. The platform hook applies the same eligibility check
+bundle imports the AscendC patch only on eligible hardware. The platform hook applies the same eligibility check
 before importing the official Triton dispatcher override table; 310P retains
 its separate native sampling registration.
 

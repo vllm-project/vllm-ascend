@@ -7,28 +7,18 @@ from typing import TYPE_CHECKING
 import vllm.envs as envs
 import zmq
 from vllm.config import VllmConfig
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.protocol import (
+    LOOKUP_MSG,
+    RESET_MSG,
+    RESP_ERR,
+    RESP_OK,
+)
 from vllm.logger import logger
 from vllm.utils.network_utils import make_zmq_socket
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import StoreLookupResult, TailKeyBoundary
-from vllm_ascend.utils import vllm_version_is
-
-if vllm_version_is("0.34.0"):
-    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.protocol import (  # type: ignore[import-not-found]
-        LOOKUP_MSG,
-        RESET_MSG,
-        RESP_ERR,
-        RESP_OK,
-    )
-else:
-    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.protocol import (
-        LOOKUP_MSG,
-        RESET_MSG,
-        RESP_ERR,
-        RESP_OK,
-    )
 
 if TYPE_CHECKING:
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import BaseKVPoolWorker
@@ -64,12 +54,12 @@ def validate_shared_groups(description, group_count):
     return description
 
 
-def get_shared_groups(vllm_config, cache_config):
+def get_shared_groups(vllm_config, cache_config, *, store_tp: int | None = None):
     # Worker registration precedes scheduler construction. Use its full owner
     # metadata: scheduler configs may retain only one representative per group.
     client = LookupKeyClient(vllm_config)
     try:
-        return client.describe_shared_groups(len(cache_config.kv_cache_groups))
+        return client.describe_shared_groups(len(cache_config.kv_cache_groups), store_tp=store_tp)
     finally:
         client.close()
 
@@ -142,6 +132,9 @@ class LookupKeyClient:
             self.close()
             return StoreLookupResult(0)
 
+        if resp == [RESP_ERR]:
+            logger.error("KV pool lookup returned an error, reporting 0 hit tokens")
+            return StoreLookupResult(0)
         hit_length, boundaries = self.decoder.decode(resp)
         return StoreLookupResult(hit_length, boundaries)
 
@@ -151,11 +144,14 @@ class LookupKeyClient:
         resp = self.socket.recv()
         return bytes(resp) == RESP_OK
 
-    def describe_shared_groups(self, group_count):
+    def describe_shared_groups(self, group_count, *, store_tp: int | None = None):
         if self._closed:
             raise RuntimeError("Shared pool lookup client is closed")
         try:
-            self.socket.send(DESCRIBE_SHARED_GROUPS_MSG)
+            frames = [DESCRIBE_SHARED_GROUPS_MSG]
+            if store_tp is not None:
+                frames.append(str(store_tp).encode())
+            self.socket.send_multipart(frames)
             response = self.socket.recv()
             return validate_shared_groups(json.loads(response), group_count)
         except Exception:
@@ -247,7 +243,12 @@ class LookupKeyServer:
                             shared = self.pool_worker.shared_pool
                             if shared is None:
                                 raise ValueError("Shared pool is not enabled")
-                            response = [json.dumps(shared.describe_groups()).encode()]
+                            groups = (
+                                shared.describe_groups(int(all_frames[1]))
+                                if len(all_frames) > 1
+                                else shared.describe_groups()
+                            )
+                            response = [json.dumps(groups).encode()]
                         elif msg_type == RESET_MSG:
                             self.pool_worker.reset_store()
                             logger.info("AscendStore reset via remove_all succeeded.")

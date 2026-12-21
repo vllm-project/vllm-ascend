@@ -3,6 +3,7 @@ import sys
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import pytest
 import torch
 from vllm.config import AttentionConfig, set_current_vllm_config
 from vllm.distributed.parallel_state import GroupCoordinator
@@ -665,7 +666,7 @@ class TestAscendSFAKPathFusion(TestBase):
     @patch("vllm_ascend.attention.sfa_v1.torch_npu.npu_kv_rmsnorm_rope_cache", create=True)
     def test_exec_kv_reuses_int64_slots_across_layers(self, mock_kv_cache_op):
         impl = AscendSFAImpl.__new__(AscendSFAImpl)
-        impl.pcp_enabled = False
+        impl.is_pcp_decode_sharded = False
         impl.enable_sparse_sfa_c8 = False
         impl.enable_sparse_sfa_turboquant = False
         impl.num_kv_heads = 1
@@ -680,7 +681,7 @@ class TestAscendSFAKPathFusion(TestBase):
         sin = torch.randn(2, 64)
         kv_cache = (torch.zeros(128, 128), torch.zeros(128, 64))
         slots = torch.arange(2, dtype=torch.int32)
-        metadata = SimpleNamespace()
+        metadata = SimpleNamespace(pcp_partitioned=False)
 
         impl.exec_kv(kv_no_split, cos, sin, kv_cache, slots, metadata)
         impl.exec_kv(kv_no_split, cos, sin, kv_cache, slots, metadata)
@@ -715,7 +716,7 @@ class TestAscendSFAKPathFusion(TestBase):
         indexer.wq_b = MagicMock(return_value=(torch.randn(num_tokens, n_head * head_dim), None))
         indexer.use_torch_npu_lightning_indexer = False
         indexer.k_cache = SimpleNamespace(kv_cache=torch.zeros(2, 16, 1, 128))
-        indexer.use_pcp = False
+        indexer.pcp_size = 1
         indexer._use_fused_cache_store = False
         indexer._sharded_dcp = False
         indexer._local_topk = False
@@ -725,6 +726,7 @@ class TestAscendSFAKPathFusion(TestBase):
         cos = torch.randn(num_tokens, 1, 1, 64)
         sin = torch.randn(num_tokens, 1, 1, 64)
         indexer_metadata = SimpleNamespace(
+            pcp_partitioned=False,
             num_actual_tokens=num_tokens,
             kv_gather_block_ids=None,
             cos=cos,
@@ -858,12 +860,6 @@ class TestAscendSFAMetadataBuilder(TestBase):
 
         assert builder.device == device
         assert builder.vllm_config == vllm_config
-        assert builder.use_pcp is False
-        vllm_config.parallel_config.prefill_context_parallel_size = 2
-        pcp_builder = AscendSFAMetadataBuilder(
-            kv_cache_spec=kv_cache_spec, layer_names=layer_names, vllm_config=vllm_config, device=device
-        )
-        assert pcp_builder.use_pcp is True
 
     @patch("vllm_ascend.attention.sfa_v1.get_current_vllm_config")
     @patch("vllm_ascend.attention.sfa_v1.get_cos_and_sin_mla")
@@ -898,7 +894,7 @@ class TestAscendSFAMetadataBuilder(TestBase):
             kv_cache_spec=kv_cache_spec, layer_names=layer_names, vllm_config=vllm_config, device=device
         )
 
-        common_attn_metadata = MagicMock()
+        common_attn_metadata = MagicMock(pcp_partitioned=False)
         common_attn_metadata.decode_token_per_req = 1
         common_attn_metadata.max_query_len = 10
         common_attn_metadata.num_reqs = 10
@@ -961,7 +957,7 @@ class TestAscendSFAMetadataBuilder(TestBase):
             kv_cache_spec=kv_cache_spec, layer_names=layer_names, vllm_config=vllm_config, device=device
         )
 
-        common_attn_metadata = MagicMock()
+        common_attn_metadata = MagicMock(pcp_partitioned=False)
         common_attn_metadata.decode_token_per_req = 1
         common_attn_metadata.max_query_len = 10
         common_attn_metadata.num_reqs = 10
@@ -989,6 +985,43 @@ class TestAscendSFAMetadataBuilder(TestBase):
 
         assert isinstance(attn_metadata, AscendSFAMetadata)
         assert attn_metadata.attn_state == AscendAttentionState.DecodeOnly
+
+
+@pytest.mark.parametrize("batch_invariant, expected_fused_tokens", [(False, [2]), (True, [2, 65536])])
+def test_sfa_q_projection_across_packed_token_limit(batch_invariant, expected_fused_tokens):
+    impl = SimpleNamespace(
+        q_proj=lambda x: (x,),
+        local_num_heads=2,
+        qk_head_dim=4,
+        qk_nope_head_dim=2,
+        qk_rope_head_dim=2,
+        W_UK_T=torch.arange(12, dtype=torch.bfloat16).view(2, 2, 3),
+    )
+
+    fused_token_counts = []
+
+    def mock_fused_bmm(query, weight, *, perm_x1, perm_x2, perm_y):
+        # Emulate the fused op on CPU by applying its input and output permutations.
+        fused_token_counts.append(query.shape[0])
+        result = torch.bmm(query.permute(perm_x1).float(), weight.permute(perm_x2).float())
+        return result.permute(perm_y).to(query.dtype)
+
+    # Keep the same two tokens at the front and pad the batch to the non-BI torch.bmm cutoff.
+    request = torch.arange(16, dtype=torch.bfloat16).view(2, 8)
+    packed_input = torch.zeros(65536, 8, dtype=request.dtype)
+    packed_input[:2] = request
+    with (
+        patch("vllm_ascend.attention.sfa_v1.envs_vllm.VLLM_BATCH_INVARIANT", batch_invariant),
+        patch("vllm_ascend.attention.sfa_v1.torch_npu.npu_transpose_batchmatmul", mock_fused_bmm, create=True),
+    ):
+        solo, _ = AscendSFAImpl._q_proj_and_k_up_proj(impl, request)
+        packed, _ = AscendSFAImpl._q_proj_and_k_up_proj(impl, packed_input)
+        empty, _ = AscendSFAImpl._q_proj_and_k_up_proj(impl, request[:0])
+
+    assert torch.equal(packed[:2], solo)
+    assert empty.shape == (0, 2, 3)
+    # The CPU mock and fallback can give identical values, so check which calls reached the fused op.
+    assert fused_token_counts == expected_fused_tokens
 
 
 class TestAscendSFAImpl(TestBase):
@@ -1150,6 +1183,7 @@ class TestAscendSFAImpl(TestBase):
 
         hidden = torch.zeros(2, 4)
         metadata = SimpleNamespace(
+            pcp_partitioned=False,
             cos=None,
             sin=None,
             slot_mapping=torch.arange(2),
@@ -1491,7 +1525,7 @@ class TestAscendSFAImpl(TestBase):
         )
         mock_custom_kv_rmsnorm_rope.return_value = fake_result
 
-        result = self.impl.exec_kv(kv_no_split, cos, sin, kv_cache, slots, MagicMock())
+        result = self.impl.exec_kv(kv_no_split, cos, sin, kv_cache, slots, MagicMock(pcp_partitioned=False))
         self.assertIs(result, fake_result)
         mock_custom_kv_rmsnorm_rope.assert_called_once()
         mock_npu_kv_rmsnorm_rope_cache.assert_not_called()
@@ -1771,7 +1805,7 @@ class TestAscendSFATurboQuantLatentCache(TestBase):
         """exec_kv with enable_sparse_sfa_turboquant delegates to the TQ4 helper."""
         impl = AscendSFAImpl.__new__(AscendSFAImpl)
         impl.use_rope = True
-        impl.pcp_enabled = False
+        impl.is_pcp_decode_sharded = False
         impl.enable_sparse_sfa_turboquant = True
         impl.enable_sparse_sfa_c8 = False
         impl.kv_lora_rank = self.KV_LORA_RANK
@@ -1790,7 +1824,7 @@ class TestAscendSFATurboQuantLatentCache(TestBase):
             torch.randn(tokens, self.ROPE_HEAD_DIM),
             (torch.zeros(4, 8),),
             torch.arange(tokens),
-            MagicMock(),
+            MagicMock(pcp_partitioned=False),
         )
 
         self.assertIs(result, sentinel)

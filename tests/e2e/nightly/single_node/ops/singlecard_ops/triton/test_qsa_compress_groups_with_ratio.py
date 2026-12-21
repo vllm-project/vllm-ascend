@@ -15,7 +15,8 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa_rmsnorm_mrope import triton_qsa_rmsnor
 
 pytestmark = [
     pytest.mark.skipif(
-        get_ascend_device_type() not in (AscendDeviceType.A3, AscendDeviceType.A5), reason="Requires Ascend A3/A5"
+        get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+        reason="Requires Ascend A2/A3/A5",
     ),
     pytest.mark.skipif(not HAS_TRITON, reason="Triton is not available"),
 ]

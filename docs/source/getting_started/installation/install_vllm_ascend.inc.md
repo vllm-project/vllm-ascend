@@ -1,4 +1,4 @@
-First, install the system dependencies for the Container operating system and configure the pip mirror.
+First, install the system dependencies for the container operating system and configure the pip mirror.
 
 For Ubuntu:
 

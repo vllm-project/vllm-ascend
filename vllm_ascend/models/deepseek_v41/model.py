@@ -49,6 +49,7 @@ from vllm.model_executor.layers.linear import (
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead, VocabParallelEmbedding
+from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader, maybe_remap_kv_scale_name
 from vllm.model_executor.models.interfaces import (
     EagleModelMixin,
@@ -84,6 +85,7 @@ from vllm_ascend.attention.dsa_v41 import (
     DeepseekV41CacheLayer,
     scatter_cache_sk,
 )
+from vllm_ascend.attention.utils import is_pcp_enabled
 from vllm_ascend.core.kv_cache_interface import resolve_bounded_replay
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
@@ -109,7 +111,6 @@ from vllm_ascend.utils import (
     oproj_tp_enable,
     speculator_uses_target_hidden_states,
     supports_triton,
-    vllm_version_is,
 )
 from vllm_ascend.worker.v2.pp_transport import (
     PPDependencyTransport,
@@ -139,7 +140,7 @@ from .engram import (
     engram_enabled,
 )
 from .engram.common import load_engram_rotation_block
-from .engram.edp_buffer import EngramEpdBuffer, allocate_mxfp8_lookup
+from .engram.edp_buffer import EngramEpdBuffer, allocate_mxfp8_lookup, should_use_deep_ep_host_offload
 from .engram.embedding import (
     AscendParallelEngramEmbedding,
     EngramSharedLoadError,
@@ -161,16 +162,9 @@ from .engram_lifecycle import close_engram_on_init_failure
 from .indexer import DeepseekV41Indexer
 
 if TYPE_CHECKING:
+    from vllm_ascend.ops.triton.dsv41_flashmla_prefill import PrefillPlan
+
     from .engram.shared_rdma import RemoteReader, ShardedRemoteReader
-
-if TYPE_CHECKING or not vllm_version_is("0.34.0"):
-    from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
-else:
-
-    class WeightReloadValidator:
-        # v0.34.0 validates at the Ascend worker entry point. The compile
-        # decorator appends another mixin, so this base cannot be object itself.
-        pass
 
 
 def _retain_local_engram_tables(model):
@@ -692,7 +686,8 @@ class DeepseekV41SharedAttentionState:
         self.topk_lengths = topk_lengths
         self.flashmla_prefill_epoch = object()
         self.flashmla_prefill_last_group: tuple | None = None
-        self.flashmla_prefill_segments: tuple[dict[tuple, tuple[torch.Tensor, torch.Tensor]], ...] = ({}, {})
+        self.flashmla_prefill_plans: dict[tuple, PrefillPlan] = {}
+        self.flashmla_prefill_positions: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = {}
         self.flashmla_decode_long_slots: dict[tuple, torch.Tensor] = {}
 
     def begin_flashmla_forward(self) -> None:
@@ -701,8 +696,8 @@ class DeepseekV41SharedAttentionState:
 
     def reset(self):
         self.flashmla_prefill_last_group = None
-        for segments in self.flashmla_prefill_segments:
-            segments.clear()
+        self.flashmla_prefill_plans.clear()
+        self.flashmla_prefill_positions.clear()
         self.flashmla_decode_long_slots.clear()
         # Source layers overwrite the active rows before any consumer reads
         # them. Keeping the storage intact avoids replay depending on Python
@@ -931,6 +926,7 @@ class DeepseekV41SWAAttention(nn.Module):
         *,
         use_yarn=False,
         use_flashmla=False,
+        register_inner_attention=True,
     ):
         super().__init__()
         self.layer_idx = int(prefix.split(".")[-2])
@@ -1001,6 +997,7 @@ class DeepseekV41SWAAttention(nn.Module):
             window_size=self.window_size,
             compress_ratio=self.compress_ratio,
             dsa_modules=dsa_modules,
+            register_inner_attention=register_inner_attention,
             cache_config=cache_config,
             quant_config=quant_config,
             # prefix=f'{prefix}.attn',
@@ -1051,6 +1048,8 @@ class DeepseekV41Attention(DeepseekV41SWAAttention):
             reduce_results=reduce_results,
             use_yarn=role.has_long_context,
             use_flashmla=use_flashmla,
+            # Producer DCP uses the nested DSA impl for projections; v41_attn executes attention.
+            register_inner_attention=vllm_config.parallel_config.decode_context_parallel_size == 1,
         )
         block_size = vllm_config.cache_config.block_size
         self.role = role
@@ -1156,6 +1155,24 @@ def prepare_mega_gate_image_mask(input_ids: torch.Tensor | None, config) -> torc
     return deepseek_v4_image_token_mask(input_ids.reshape(-1), base)
 
 
+def _uses_masked_mc2_graph(vllm_config, moe_config, is_draft_layer: bool) -> bool:
+    from vllm_ascend.ascend_forward_context import use_cann_megamoe
+    from vllm_ascend.ops.fused_moe.moe_comm_method import get_moe_comm_method
+    from vllm_ascend.ops.fused_moe.token_dispatcher import TokenDispatcherWithMC2
+
+    if not vllm_config.compilation_config.cudagraph_mode.has_full_cudagraphs() or moe_config.deepgemm_mega_moe:
+        return False
+    # A5 MegaMoE writes every row. Draft quantization can still fall back to
+    # plain MC2 after weight loading, so only exempt the target here.
+    if not is_draft_layer and get_ascend_config().megamoe_shared_expert_fusion and use_cann_megamoe(vllm_config):
+        return False
+
+    # Uniform MC2 can leave masked rows unwritten. MegaMHC can then propagate
+    # stale NaNs to valid tokens in the same tile during graph replay.
+    mc2 = get_moe_comm_method(MoECommType.MC2, moe_config)
+    return mc2 is not None and typing.cast(TokenDispatcherWithMC2, mc2.token_dispatcher).global_bs == 0
+
+
 class DeepseekV41DecoderLayer(nn.Module):
     """V4.1 block with the checkpoint's delayed mHC coefficient handoff."""
 
@@ -1177,6 +1194,8 @@ class DeepseekV41DecoderLayer(nn.Module):
         quant_config = vllm_config.quant_config
         parallel_config = vllm_config.parallel_config
         self.prefill_context_parallel_size = parallel_config.prefill_context_parallel_size
+        # Capture the layer layout while the DSpark draft tag is still active.
+        self.use_pcp = is_pcp_enabled(vllm_config)
 
         self.hidden_size = config.hidden_size
         max_position_embeddings = config.rope_parameters["original_max_position_embeddings"]
@@ -1212,6 +1231,7 @@ class DeepseekV41DecoderLayer(nn.Module):
             and config.hidden_size % 1024 == 0
             and config.hc_sinkhorn_iters >= 1
             and supports_deepgemm_mega_mhc()
+            and not _uses_masked_mc2_graph(vllm_config, self.mlp.experts.moe_config, is_draft_layer)
         )
         self.input_layernorm = RMSNorm(config.hidden_size, eps=self.norm_eps)
         self.post_attention_layernorm = RMSNorm(config.hidden_size, eps=self.norm_eps)
@@ -1319,7 +1339,7 @@ class DeepseekV41DecoderLayer(nn.Module):
             if (
                 fused_ffn is not None
                 and not self.use_sequence_parallel
-                and self.prefill_context_parallel_size == 1
+                and not self.use_pcp
                 and self.mlp.tp_size == 1
                 and x.shape[0] > 0
             ):
@@ -1365,7 +1385,7 @@ class DeepseekV41DecoderLayer(nn.Module):
     def _can_emit_packed_attention_input(self, x):
         if (
             self.use_sequence_parallel
-            or self.prefill_context_parallel_size != 1
+            or self.use_pcp
             or x.dtype != torch.bfloat16
             or not hasattr(self.self_attn, "packed_qkv_weight")
             or not is_forward_context_available()
@@ -1497,10 +1517,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
         needs_mtp_hidden_states = (
             spec_config is not None
             and not spec_config.use_dspark()
-            and (
-                speculator_uses_target_hidden_states(spec_config)
-                or (vllm_version_is("0.34.0") and spec_config.uses_draft_model())
-            )
+            and speculator_uses_target_hidden_states(spec_config)
         )
         self._mtp_hidden_buffer = (
             torch.empty(
@@ -1638,6 +1655,13 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                         torch.device("npu", torch.npu.current_device()),
                     )
                     self.engram_dp_shared_memory = True
+                deep_ep_offload = should_use_deep_ep_host_offload(
+                    vllm_config,
+                    cpu_offload=cpu_offload,
+                    dp_shared_memory=self.engram_dp_shared_memory,
+                    storage_dtypes=tuple(storage_dtypes.values()),
+                    has_shared_pool=shared_config is not None or offload_config is not None,
+                )
                 for slot, (layer_id, rows) in enumerate(zip(config.engram_layer_ids, config.engram_num_embeddings)):
                     if layer_id not in self.local_engram_layer_ids:
                         continue
@@ -1652,6 +1676,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                             checkpoint_layer_id=layer_id,
                             storage_dtype=storage_dtype,
                             cpu_offload=cpu_offload,
+                            deep_ep_offload=deep_ep_offload,
                             dp_shared_memory=self.engram_dp_shared_memory,
                             # Mapped storage requires an explicit pool backend.
                             local_vmm=False,
@@ -1727,12 +1752,17 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
 
     def validate_weight_reload(self) -> None:
         if self._engram_edp_buffer is not None:
-            raise RuntimeError(
-                "Cross-DP HBM Engram does not support weight reload; restart the model to load new weights"
-            )
+            raise RuntimeError("Cross-DP Engram does not support weight reload; restart the model to load new weights")
+
+        if self.has_engram:
+            for layer_id in self.local_engram_layer_ids:
+                table = self.layers[layer_id].engram.embed_tokens
+                validate = getattr(table, "_validate_weight_update_storage", None)
+                if validate is not None:
+                    validate()
 
     def process_weights_after_loading(self) -> None:
-        """Publish row-sharded Engram tables into the EDP HBM buffer."""
+        """Publish row-sharded Engram tables into the DeepEP buffer."""
         if self._engram_edp_buffer is not None or not self.has_engram:
             return
         tables = tuple(self.layers[layer_id].engram.embed_tokens for layer_id in self.local_engram_layer_ids)
