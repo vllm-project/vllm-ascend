@@ -1055,9 +1055,8 @@ that includes that change to get the optimization with the same serving flags.
     `MooncakeConnectorV2` uses its default non-layerwise pull mode.
 
     Prefill enables EPLB with the `stair` policy and 16 redundant experts across
-    the EP group. The `64`-step load window and `128`-step rearrangement interval
-    suit short benchmarks. For production, use `window_size: 1000` and
-    `step_interval: 3000` as described in the
+    the EP group. It measures load over 100 steps and rebalances every 200
+    steps using the `torch_gloo` communicator. See the
     [EPLB guide](../../user_guide/feature_guide/expert_parallelism_load_balancer.md).
 
     `multistream_engram_overlap` uses an auxiliary NPU stream to overlap Engram
@@ -1246,6 +1245,8 @@ that includes that change to get the optimization with the same serving flags.
     # Replace <YOUR_MODEL_PATH> with the checkpoint path recorded in Section 3.1.
     MODEL_PATH="<YOUR_MODEL_PATH>"
 
+    export VLLM_USE_V2_MODEL_RUNNER=1
+    export VLLM_USE_FASTOKENS=1
     export VLLM_HOST_IP="$LOCAL_IP"
     export HCCL_IF_IP="$LOCAL_IP"
     export GLOO_SOCKET_IFNAME="$NIC_NAME"
@@ -1292,9 +1293,9 @@ that includes that change to get the optimization with the same serving flags.
         --enable-auto-tool-choice \
         --trust-remote-code \
         --renderer-num-workers 4 \
-        --enable-prefix-caching \
+        --no-enable-prefix-caching \
         --no-swa-bounded-replay \
-        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","max_decode_cudagraph_capture_requests":86}' \
+        --compilation-config '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY","max_decode_cudagraph_capture_requests":86}' \
         --speculative-config '{"method":"dspark","num_speculative_tokens":5}' \
         --additional-config '{
             "multistream_engram_overlap": false,
@@ -1341,6 +1342,8 @@ that includes that change to get the optimization with the same serving flags.
     # Replace <YOUR_MODEL_PATH> with the checkpoint path recorded in Section 3.1.
     MODEL_PATH="<YOUR_MODEL_PATH>"
 
+    export VLLM_USE_V2_MODEL_RUNNER=1
+    export VLLM_USE_FASTOKENS=1
     export VLLM_HOST_IP="$LOCAL_IP"
     export HCCL_IF_IP="$LOCAL_IP"
     export GLOO_SOCKET_IFNAME="$NIC_NAME"
@@ -1373,10 +1376,11 @@ that includes that change to get the optimization with the same serving flags.
         --enable-expert-parallel \
         --enable-eplb \
         --eplb-config '{
-            "window_size": 64,
-            "step_interval": 128,
+            "window_size": 100,
+            "step_interval": 200,
             "policy": "stair",
-            "num_redundant_experts": 16
+            "num_redundant_experts": 16,
+            "communicator": "torch_gloo"
         }' \
         --max-model-len 1048576 \
         --max-num-batched-tokens 8192 \
@@ -1453,16 +1457,18 @@ that includes that change to get the optimization with the same serving flags.
         --decoder-ports 7100 7101 7102 7103 7104 7105 7106 7107
     ```
 
-    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+    Alternatively, run MindIE-Motor Coordinator on the Prefill node after
+    all Prefill and Decode endpoints pass their `/health` checks.
 
     ```shell
     P_IP="<PREFILL_IP>"
     D_IP="<DECODE_IP>"
     unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY ALL_PROXY all_proxy
 
-    python3 -m coord \
-        --host 0.0.0.0 \
+    python3 -u -m coord \
+        --host "$P_IP" \
         --port 1999 \
+        --dispatch-mode cpcd \
         --prefill "${P_IP}:7100,7101,7102,7103,7104,7105,7106,7107" \
         --decode "${D_IP}:7100,7101,7102,7103,7104,7105,7106,7107"
     ```
@@ -1490,7 +1496,7 @@ that includes that change to get the optimization with the same serving flags.
     - On Prefill, enable local prefix caching and `--swa-bounded-replay`.
       After a prefix hit, the engine reuses cached non-SWA blocks and
       recomputes the trailing SWA window.
-    - On Decode, enable local prefix caching and set
+    - On Decode, disable local prefix caching and set
       `scheduler_config.recompute_scheduler_enable` to `true`. The recompute
       scheduler cannot perform bounded replay, so use `--no-swa-bounded-replay`.
     - Set `--max-num-batched-tokens` to `8192` on Prefill and `1024` on Decode.
@@ -2757,8 +2763,8 @@ Select the tab for the target hardware.
     `--max-num-batched-tokens` at `8192`, enable local prefix caching and
     `--swa-bounded-replay`, and keep `multistream_engram_overlap: false`.
     On Decode, set `--max-num-batched-tokens` to `1024` and `--max-num-seqs` to
-    `86`. Keep local prefix caching and the recompute scheduler enabled,
-    and disable SWA bounded replay.
+    `86`. Enable the recompute scheduler and disable both local prefix
+    caching and SWA bounded replay.
     Local Prefill hits can bypass the external pool; use the verification
     procedure below to distinguish them.
 
@@ -2780,7 +2786,7 @@ Select the tab for the target hardware.
     [Memcache backend guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend).
     Use `device_urma` for Device UB, or `device_uboe` for UBOE.
 
-    Create `meta.conf` on the MetaService node:
+    For a new pool, create `meta.conf` on the MetaService node:
 
     ```ini
     ock.mmc.meta_service_url = tcp://<META_SERVICE_IP>:5000
@@ -2789,12 +2795,19 @@ Select the tab for the target hardware.
     ock.mmc.log_level = error
     ```
 
-    The current Memcache release does not support SSD fault recovery.
+    For an existing pool, keep the running MetaService and the approved
+    configuration files on both hosts. Verify that
+    `ubsio.standalone.force_new_disk = false` as shown below. Skip the
+    disk setup and MetaService startup steps. This setting does not
+    provide SSD fault recovery.
+
+    For a new SSD pool, follow the Memcache backend guide and change
+    `ubsio.standalone.force_new_disk` to `true` on both hosts before startup.
     With `ubsio.standalone.force_new_disk = true`, **each startup reinitializes
     the SSD cache and can erase data on the selected device**. Use only a
     dedicated, disposable NVMe device on each host.
 
-    Create `mmc-local.conf` on both Prefill and Decode nodes, using the same
+    Use the following `mmc-local.conf` template on both nodes with the same
     MetaService IP:
 
     ```ini
@@ -2802,7 +2815,7 @@ Select the tab for the target hardware.
     ock.mmc.local_service.config_store_url = tcp://<META_SERVICE_IP>:6000
     ock.mmc.local_service.world_size = 256
     ock.mmc.local_service.protocol = device_urma
-    ock.mmc.local_service.dram.size = 25GB
+    ock.mmc.local_service.dram.size = 20GB
     ock.mmc.local_service.max.dram.size = 128GB
     ock.mmc.local_service.hbm.size = 0GB
     ock.mmc.local_service.max.hbm.size = 0GB
@@ -2810,13 +2823,13 @@ Select the tab for the target hardware.
     ubsio.disk.path = <DEDICATED_NVME_DEVICE>
     ubsio.mem.size_in_gb = 5
     ubsio.standalone.device_count = 8
-    ubsio.standalone.force_new_disk = true
+    ubsio.standalone.force_new_disk = false
     ock.mmc.log_level = error
     ```
 
     Each vLLM worker starts an embedded LocalService. `dram.size` is the DRAM
-    contributed by each LocalService. With eight workers per node, `25GB`
-    reserves about 200 GiB per node, or 400 GiB across the two servers.
+    contributed by each LocalService. With eight workers per node, `20GB`
+    reserves about 160 GiB per node, or 320 GiB across the two servers.
     `max.dram.size` must be at least the largest `dram.size` contributed by any
     LocalService; it does not limit the total pool capacity. Adjust both values
     to the host memory available after Engram offloading and model loading.
@@ -2834,7 +2847,7 @@ Select the tab for the target hardware.
     path to check for existing signatures. If the check succeeds and lists no
     signatures, set `ubsio.disk.path` to the disk's absolute device path.
 
-    Start one MetaService before starting vLLM:
+    For a new pool, start one MetaService before starting vLLM:
 
     ```shell
     export MMC_META_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/meta.conf"
@@ -2860,6 +2873,8 @@ Select the tab for the target hardware.
     MODEL_PATH="<YOUR_MODEL_PATH>"
     MEMCACHE_CONFIG_DIR="<MEMCACHE_CONFIG_DIR>"
 
+    export VLLM_USE_V2_MODEL_RUNNER=1
+    export VLLM_USE_FASTOKENS=1
     export VLLM_HOST_IP="$LOCAL_IP"
     export HCCL_IF_IP="$LOCAL_IP"
     export GLOO_SOCKET_IFNAME="$NIC_NAME"
@@ -2909,9 +2924,9 @@ Select the tab for the target hardware.
         --enable-auto-tool-choice \
         --trust-remote-code \
         --renderer-num-workers 4 \
-        --enable-prefix-caching \
+        --no-enable-prefix-caching \
         --no-swa-bounded-replay \
-        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","max_decode_cudagraph_capture_requests":86}' \
+        --compilation-config '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY","max_decode_cudagraph_capture_requests":86}' \
         --speculative-config '{"method":"dspark","num_speculative_tokens":5}' \
         --additional-config '{
             "multistream_engram_overlap": false,
@@ -2966,6 +2981,8 @@ Select the tab for the target hardware.
     MODEL_PATH="<YOUR_MODEL_PATH>"
     MEMCACHE_CONFIG_DIR="<MEMCACHE_CONFIG_DIR>"
 
+    export VLLM_USE_V2_MODEL_RUNNER=1
+    export VLLM_USE_FASTOKENS=1
     export VLLM_HOST_IP="$LOCAL_IP"
     export HCCL_IF_IP="$LOCAL_IP"
     export GLOO_SOCKET_IFNAME="$NIC_NAME"
@@ -3001,10 +3018,11 @@ Select the tab for the target hardware.
         --enable-expert-parallel \
         --enable-eplb \
         --eplb-config '{
-            "window_size": 64,
-            "step_interval": 128,
+            "window_size": 100,
+            "step_interval": 200,
             "policy": "stair",
-            "num_redundant_experts": 16
+            "num_redundant_experts": 16,
+            "communicator": "torch_gloo"
         }' \
         --max-model-len 1048576 \
         --max-num-batched-tokens 8192 \
@@ -3083,16 +3101,18 @@ Select the tab for the target hardware.
         --decoder-ports 7100 7101 7102 7103 7104 7105 7106 7107
     ```
 
-    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+    Alternatively, run MindIE-Motor Coordinator on the Prefill node after
+    all Prefill and Decode endpoints pass their `/health` checks.
 
     ```shell
     P_IP="<PREFILL_IP>"
     D_IP="<DECODE_IP>"
     unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY ALL_PROXY all_proxy
 
-    python3 -m coord \
-        --host 0.0.0.0 \
+    python3 -u -m coord \
+        --host "$P_IP" \
         --port 1999 \
+        --dispatch-mode cpcd \
         --prefill "${P_IP}:7100,7101,7102,7103,7104,7105,7106,7107" \
         --decode "${D_IP}:7100,7101,7102,7103,7104,7105,7106,7107"
     ```
@@ -3116,7 +3136,7 @@ Select the tab for the target hardware.
     [Section 6.1](#61-text-request). Check the P/D logs for successful KV transfer.
 
     Send a long prompt to populate the pool, then reuse its prefix with a
-    different suffix. Local prefix caching is enabled in this recipe, so an
+    different suffix. Local prefix caching is enabled on Prefill, so an
     HBM cache hit alone does not demonstrate Memcache reuse. For an external-pool
     validation run, start all Prefill ranks with `--no-enable-prefix-caching`,
     populate the pool, and then repeat the prefix. Restore
