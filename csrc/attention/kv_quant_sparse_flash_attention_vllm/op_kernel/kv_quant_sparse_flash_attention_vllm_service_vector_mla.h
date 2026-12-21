@@ -1514,7 +1514,6 @@ __aicore__ inline void QSFAVectorService<QSFAT>::DealBmm2ResBaseBlock(const RunI
     DataCopy(tmpBmm2ResUb, mm2ResGm[srcGmOffset + batchBase], vec2ComputeSize);
     SetFlag<AscendC::HardEvent::MTE2_V>(SYNC_INPUT_BUF1_FLAG);
     WaitFlag<AscendC::HardEvent::MTE2_V>(SYNC_INPUT_BUF1_FLAG);
-    PipeBarrier<PIPE_V>();
     DataCopy(kvBmm2ResultUb, tmpBmm2ResUb, vec2ComputeSize);
     SetFlag<AscendC::HardEvent::V_MTE2>(SYNC_INPUT_BUF1_FLAG + pingpongFlag);
 
@@ -1937,9 +1936,7 @@ __aicore__ inline int64_t QSFAVectorService<QSFAT>::GetKeyBNBOffsetOptimized(int
             blkTableGm_.GetValue(blkTableBase + blkTableIdx) * static_cast<int64_t>(kvVecConstInfo.kvCacheBlockSize) +
             blkTableOffset;
     } else {
-        realKeyBNBOffset =
-            (kvVecRunInfo.tensorBOffset + realS2Idx * kvVecConstInfo.kvHeadNum * kvVecConstInfo.combineHeadDim) /
-            kvVecConstInfo.combineHeadDim;
+        realKeyBNBOffset = blkTableBase + realS2Idx * kvVecConstInfo.kvHeadNum;
     }
     return realKeyBNBOffset;
 }
@@ -1970,7 +1967,7 @@ __aicore__ inline void QSFAVectorService<QSFAT>::CopyInSingleKvOptimized(int64_t
         padParams.paddingValue = 0;
         DataCopyPad(
             kvMergUb_[(mergeMte3Idx % MTE2_SLOT_NUM) * mte2SlotElems_ + (mte2Size - mte3Size) * combineDimAlign_],
-            keyGm_[GetPackedKvOffset(keyBNBOffset, combineDim_)], intriParams, padParams);
+            keyGm_[keyBNBOffset * combineDim_], intriParams, padParams);
     }
     mte2Size += validS2Count;
 }
@@ -1987,10 +1984,10 @@ __aicore__ inline void QSFAVectorService<QSFAT>::CopyInKvOptimized(int64_t& mte2
         return;
     }
 
-    const int64_t firstOffset = GetPackedKvOffset(keyBNBOffset1, combineBytes_);
-    const int64_t secondOffset = GetPackedKvOffset(keyBNBOffset2, combineBytes_);
-    const int64_t offsetDistance = firstOffset > secondOffset ? firstOffset - secondOffset : secondOffset - firstOffset;
-    const int64_t keySrcStride = offsetDistance - static_cast<int64_t>(kvVecConstInfo.sparseBlockSize) * combineBytes_;
+    // vllm-ascend #24684: one multiplication for the pair's byte stride instead of
+    // one per row offset.
+    const int64_t rowDistance = keyBNBOffset1 > keyBNBOffset2 ? keyBNBOffset1 - keyBNBOffset2 : keyBNBOffset2 - keyBNBOffset1;
+    const int64_t keySrcStride = (rowDistance - sparseBlockSize_) * static_cast<int64_t>(combineBytes_);
     if (unlikely(keySrcStride >= INT32_MAX || keySrcStride < 0 ||
                  realS2Idx1 + kvVecConstInfo.sparseBlockSize >= s2IdLimit ||
                  realS2Idx2 + kvVecConstInfo.sparseBlockSize >= s2IdLimit) ||
@@ -2019,7 +2016,7 @@ __aicore__ inline void QSFAVectorService<QSFAT>::CopyInKvOptimized(int64_t& mte2
             padParams.paddingValue = 0;
             DataCopyPad(
                 kvMergUb_[(mergeMte3Idx % MTE2_SLOT_NUM) * mte2SlotElems_ + (mte2Size - mte3Size) * combineDimAlign_],
-                keyGm_[GetPackedKvOffset(startGmOffset, combineDim_)], intriParams, padParams);
+                keyGm_[startGmOffset * combineDim_], intriParams, padParams);
         }
         mte2Size += ((keyBNBOffset1 > -1) + (keyBNBOffset2 > -1)) * kvVecConstInfo.sparseBlockSize;
     }
@@ -2523,7 +2520,17 @@ __aicore__ inline void QSFAVectorService<QSFAT>::MergeKvOptimized(const RunInfo&
         s2IdLimit =
             kvVecRunInfo.curActualSeqLenOri - kvVecRunInfo.actS1Size + kvVecRunInfo.gS1Idx / kvVecConstInfo.gSize + 1;
     }
-    int64_t blkTableBase = kvVecRunInfo.bIdx * kvVecConstInfo.maxBlockNumPerBatch;
+    int64_t blkTableBase;
+    if constexpr (PAGE_ATTENTION) {
+        blkTableBase = kvVecRunInfo.bIdx * kvVecConstInfo.maxBlockNumPerBatch;
+    } else {
+        // vllm-ascend #24684 ("hoist flat C8 KV address calculation"): the
+        // batch/head offset is constant throughout this S2 segment and every
+        // sparse index adds one whole KV row, so divide once here instead of
+        // once per row in GetKeyBNBOffsetOptimized.
+        const uint64_t offset = kvVecRunInfo.tensorBOffset;
+        blkTableBase = offset == 0 ? 0 : static_cast<int64_t>(offset / kvVecConstInfo.combineHeadDim);
+    }
     int64_t s2Step = sparseBlockSize_ << 1;
     int64_t globalPos = qsfaS2GmStartOffset + kvVecRunInfo.s2Idx * s2BaseSize_;
     int64_t topkIdx = globalPos / sparseBlockSize_;
@@ -2952,7 +2959,6 @@ __aicore__ inline void QSFAVectorService<QSFAT>::CopyOutMrgeResultOptimized(int6
         Copy(antiKvTensorAsB16Nz[i * repeatElementNum], antiKvTensorAsB16[i * dataBlocks * kvVecConstInfo.headDim],
              mask, repeatTimes, {1, 32, static_cast<uint16_t>(dealRow), 1});
     }
-    PipeBarrier<PIPE_V>();
     SetFlag<AscendC::HardEvent::V_MTE3>(SYNC_OUTPUT_BUF1_FLAG);
     WaitFlag<AscendC::HardEvent::V_MTE3>(SYNC_OUTPUT_BUF1_FLAG);
     DataCopyExtParams dataCopyParams;
