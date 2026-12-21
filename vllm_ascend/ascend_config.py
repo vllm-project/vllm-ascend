@@ -871,6 +871,7 @@ class AscendConfig:
                 or parallel.expert_placement_strategy != "linear"
                 or self.enable_fused_mc2
                 or self.get_mc2_comm_alg() == "hierarchy"
+                or self.moe_comm_method != "auto"
                 or vc.lora_config is not None
             ):
                 raise ValueError(
