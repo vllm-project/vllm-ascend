@@ -384,6 +384,12 @@ def make_page_strided_cache_view(
     )
 
 
+def iter_forward_context_layers(model_runner: Any) -> Iterator[Any]:
+    config = getattr(model_runner, "compilation_config", None)
+    if config is not None:
+        yield from config.static_forward_context.values()
+
+
 def restore_model_state_on_wake(model_runner: Any, tags: list[str] | None) -> None:
     """Clear the KV null block before restoring scales for graph recapture."""
     from vllm_ascend.worker.v2.model_runner import NPUModelRunner
@@ -399,9 +405,7 @@ def restore_model_state_on_wake(model_runner: Any, tags: list[str] | None) -> No
         else:
             model_runner._zero_null_block()
 
-    config = getattr(model_runner, "compilation_config", None)
-    if config is not None:
-        restore_mxfp_v_scales(config.static_forward_context.values(), tags)
+    restore_mxfp_v_scales(iter_forward_context_layers(model_runner), tags)
 
 
 @contextmanager

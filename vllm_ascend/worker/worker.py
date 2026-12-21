@@ -140,7 +140,7 @@ from vllm_ascend.utils import (
     vllm_version_is,
 )
 from vllm_ascend.worker.sentinel.npu_worker_sentinel import WorkerSentinel, fault_barrier_wrapper
-from vllm_ascend.worker.utils import restore_model_state_on_wake
+from vllm_ascend.worker.utils import iter_forward_context_layers, restore_model_state_on_wake
 
 if vllm_version_is("0.35.0"):
     from vllm.v1.worker.gpu_worker import AsyncIntermediateTensors  # type: ignore[attr-defined]
@@ -444,11 +444,6 @@ class NPUWorker(GPUWorker):
             drain = getattr(target, "drain_queued_saves", None)
             if drain is not None:
                 drain()
-
-    def _forward_context_layers(self) -> Iterator[Any]:
-        config = getattr(self.model_runner, "compilation_config", None)
-        if config is not None:
-            yield from config.static_forward_context.values()
 
     def wake_up(self, tags: list[str] | None = None) -> None:
         if tags is None or "weights" in tags:
@@ -1682,7 +1677,9 @@ class NPUWorker(GPUWorker):
 
     def _refresh_after_weight_update(self) -> None:
         self._refresh_recurrent_gate_biases()
-        refresh_mxfp_v_scales(self._forward_context_layers(), kv_resident=CaMemAllocator.is_tag_resident("kv_cache"))
+        refresh_mxfp_v_scales(
+            iter_forward_context_layers(self.model_runner), kv_resident=CaMemAllocator.is_tag_resident("kv_cache")
+        )
 
     def reload_weights(self, *args, **kwargs) -> None:
         self.model_runner.reload_weights(*args, **kwargs)
