@@ -5,7 +5,29 @@ import torch.nn as nn
 
 from tests.ut.base import TestBase
 from tests.ut.quantization.conftest_quantization import create_mock_vllm_config
-from vllm_ascend.quantization.methods.wna16.w4a16_mxfp4 import AscendW4A16MXFP4FusedMoEMethod
+from vllm_ascend.quantization.methods.wna16.w4a16_mxfp4 import (
+    AscendW4A16MXFP4FusedMoEMethod,
+    unpack_uint8_to_fp4_return_float32,
+)
+
+
+def test_unpack_mxfp4_all_byte_values():
+    magnitudes = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], dtype=torch.float32)
+    values = torch.cat((magnitudes, -magnitudes))
+    packed = torch.arange(256, dtype=torch.uint8).reshape(2, 8, 16).transpose(1, 2)
+    expected = torch.empty((2, 16, 16), dtype=torch.float32)
+    expected[..., 0::2] = values[(packed & 0x0F).long()]
+    expected[..., 1::2] = values[(packed >> 4).long()]
+
+    actual = unpack_uint8_to_fp4_return_float32(packed)
+    assert actual.dtype == torch.float32
+    # Compare bits to distinguish the two signed zeros.
+    assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
+
+
+def test_unpack_mxfp4_empty_experts():
+    packed = torch.empty((0, 16, 8), dtype=torch.uint8)
+    assert unpack_uint8_to_fp4_return_float32(packed).shape == (0, 16, 16)
 
 
 class TestAscendW4A16MXFP4MoEMethod(TestBase):

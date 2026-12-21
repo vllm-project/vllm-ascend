@@ -34,20 +34,18 @@ from vllm_ascend.utils import dispose_tensor
 from ..base import AscendMoEScheme, QuantType, require_mx_weight_format
 from ..registry import register_scheme
 
+_E2M1_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0)
+# The low nibble varies fastest and is the first value in each decoded pair.
+_MXFP4_BYTE_LUT = torch.tensor(
+    [(low, high) for high in _E2M1_VALUES for low in _E2M1_VALUES], dtype=torch.float32, device="cpu"
+)
 
-# Unpack the weights to FP4 and return them in float32 format
+
 def unpack_uint8_to_fp4_return_float32(packed: torch.Tensor) -> torch.Tensor:
-    low = packed & 0x0F
-    high = packed // 16
-    # The high 4 bits and low 4 bits are arranged alternately, with the low 4 bits in front.
-    unpacked = torch.stack([low, high], dim=-1).reshape(*packed.shape[:-1], -1)
-    # A 4-digit integer is mapped to mxfp4 based on its value.
-    fp4_values = torch.tensor(
-        [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
-        dtype=torch.float32,
-        device=packed.device,
-    )
-    return fp4_values[unpacked.to(torch.long)]
+    """Decode two E2M1 weights per byte using one int32 index per pair."""
+    lut = _MXFP4_BYTE_LUT.to(packed.device, non_blocking=True)
+    pairs = lut.index_select(0, packed.flatten().int())
+    return pairs.view(*packed.shape[:-1], packed.shape[-1] * 2)
 
 
 @register_scheme("W4A16_MXFP4", "moe")
