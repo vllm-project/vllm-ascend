@@ -1,4 +1,4 @@
-# Qwen4-35B-A3B (Experimental)
+# Qwen4-35B-A3B
 
 ## 1 Introduction
 
@@ -12,7 +12,7 @@ Qwen4-35B-A3B is a multimodal Mixture-of-Experts (MoE) model in the Qwen4 series
 
 This tutorial covers preparation, deployment, verification, and evaluation on A2 series, A3 series, and 950DT products, including colocated, PD separation, and Memcache KV cache pooling deployment.
 
-`Qwen4-35B-A3B` was first supported in **vLLM Ascend v0.34.0rc1** as an initial 0-day experimental adaptation for evaluation and validation rather than a production support commitment, and this document has been refreshed based on **vLLM Ascend v0.35.0rc1** for colocated (Section 5.1), PD separation (Section 5.2), and Memcache KV cache pooling (Section 5.3) deployments — using W4A8C8 checkpoints on A3 series and 950DT products and the updated `Qwen4-35B-A3B-w4a8-mtp` checkpoint on A2 series. See the image-and-checkpoint pairing notes in [Section 3.1](#31-model-weight) and [Section 4.1](#41-docker-image-installation) if reproducing the earlier 0-day images, and validate external DRAM hits and (when third-tier storage is enabled) SSD eviction and readback on your target runtime image.
+`Qwen4-35B-A3B` was first supported in **vLLM Ascend v0.34.0rc1**, and this document has been refreshed based on **vLLM Ascend v0.35.0rc1** for colocated (Section 5.1), PD separation (Section 5.2), and Memcache KV cache pooling (Section 5.3) deployments — using W4A8C8 checkpoints on A3 series and 950DT products and the updated `Qwen4-35B-A3B-w4a8-mtp` checkpoint on A2 series. See the image-and-checkpoint pairing notes in [Section 3.1](#31-model-weight) and [Section 4.1](#41-docker-image-installation) if reproducing the earlier 0-day images, and validate external DRAM hits and (when third-tier storage is enabled) SSD eviction and readback on your target runtime image.
 
 ## 2 Supported Features
 
@@ -1280,7 +1280,7 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
         -d '{"model":"Qwen4-35B-A3B-C8","messages":[{"role":"user","content":"Reply with OK"}],"temperature":0,"max_tokens":32,"chat_template_kwargs":{"enable_thinking":false}}'
     ```
 
-    After basic completion succeeds, perform the two-tier external DRAM hit check (and, when `storage.enabled = true`, the experimental third-tier SSD eviction/readback check) at the end of Section 5.3.
+    After basic completion succeeds, perform the two-tier external DRAM hit check (and, when `storage.enabled = true`, the third-tier SSD eviction/readback check) at the end of Section 5.3.
 
 === "950DT products"
 
@@ -1470,7 +1470,7 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
 
 1. **Service & P-to-D generation:** Check `/health` and `/v1/models` on the Prefill and Decode ports directly, confirm registered capacity in `MetaService` metrics (`memcache_total_capacity_bytes` > 0 for DRAM and, when enabled, SSD), verify the pooling proxy (`18510` on A2/A3, `8110` MindIE Coordinator on 950DT; `/healthcheck` on the A3 layerwise proxy), and send `/v1/chat/completions` through the proxy. If a benchmark client probes `/v1/models` before sending traffic, point its model-list check at the Prefill/Decode backend port while keeping inference requests on the proxy.
 2. **Two-tier external DRAM reuse (`HBM + DRAM`):** Warm multiple distinct long prefixes so they are written into Memcache. To isolate external pool hits from local HBM cache hits on a dedicated test service, either exceed local HBM retention or reset only local prefix cache after in-flight requests drain (for builds supporting `/reset_prefix_cache?reset_running_requests=false&reset_external=false`), then re-send those prefixes with distinct suffixes. Measure Prefill-side Prometheus counter deltas (`Δvllm:external_prefix_cache_hits_total / Δvllm:prompt_tokens_total`, tracked separately from local `vllm:prefix_cache_hits_total`; exclude Decode's external token counters, which include P→D KV transfer).
-3. **Three-tier SSD eviction and readback experiment (`storage.enabled = true`, experimental `🟡`):** Third-tier DRAM→SSD eviction/readback remains experimental (with known DRAM→SSD readback limitations under active platform validation, particularly on A2). When experimenting with third-tier UBS IO storage on a dedicated block/loop device:
+3. **Three-tier SSD eviction and readback (`storage.enabled = true`):** When enabling third-tier UBS IO storage on a dedicated block/loop device (validate DRAM→SSD readback on your target runtime image, particularly on A2):
    - Prime one distinct long prefix `P0` into the pool, then send enough other distinct long prefixes (`P1..Pk`) on an isolated host so total KV volume exceeds both HBM and the Memcache DRAM high watermark (`evict_threshold_high`), evicting `P0` to the dedicated SSD / loop device.
    - Re-send `P0` with a new suffix while `MetaService`, standalone provider (on A3), and P/D remain running, and verify **all three** signals in the same measurement window: Prefill external cache hit increment (`vllm:external_prefix_cache_hits_total`), Memcache restore byte/count increments (`memcache_rewarm_bytes_total`, checking `memcache_rewarm_failed_total` == 0), and dedicated block/loop device read sector/byte increments, alongside HTTP 200 completion. HTTP 200 output, SSD write volume, or external hit rate alone cannot prove third-tier SSD readback.
 
@@ -1488,7 +1488,7 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
 
 ## 6 Functional Verification {: #6-functional-verification }
 
-The examples below use the colocated service (`http://localhost:8000`, `qwen4-35B`). For PD separation in [Section 5.2](#52-basic-pd-separation-deployment) or KV cache pooling in [Section 5.3](#53-pd-separation-with-kv-cache-pool), replace the endpoint and `model` value with the matching row below. Section 5.2 and Section 5.3 reuse default proxy and backend ports (`18510` and `18511`/`18513` on A2, `18510` and `18347`/`18348` on A3, `8110` and `8111`/`8112` on 950DT) as mutually exclusive deployment modes — stop one mode before starting the other on the same host. On A3 Section 5.3 deployments, `load_balance_proxy_layerwise_server_example.py` exposes `/healthcheck` and generation routes rather than `/v1/models`; query `/health` and `/v1/models` on the Prefill and Decode ports directly first, and follow the two-tier external hit verification (plus the optional experimental third-tier SSD check when enabled) in [Section 5.3](#53-pd-separation-with-kv-cache-pool).
+The examples below use the colocated service (`http://localhost:8000`, `qwen4-35B`). For PD separation in [Section 5.2](#52-basic-pd-separation-deployment) or KV cache pooling in [Section 5.3](#53-pd-separation-with-kv-cache-pool), replace the endpoint and `model` value with the matching row below. Section 5.2 and Section 5.3 reuse default proxy and backend ports (`18510` and `18511`/`18513` on A2, `18510` and `18347`/`18348` on A3, `8110` and `8111`/`8112` on 950DT) as mutually exclusive deployment modes — stop one mode before starting the other on the same host. On A3 Section 5.3 deployments, `load_balance_proxy_layerwise_server_example.py` exposes `/healthcheck` and generation routes rather than `/v1/models`; query `/health` and `/v1/models` on the Prefill and Decode ports directly first, and follow the two-tier external hit verification (plus the optional third-tier SSD check when enabled) in [Section 5.3](#53-pd-separation-with-kv-cache-pool).
 
 | Deployment | API address | Model name |
 | --- | --- | --- |
@@ -1587,7 +1587,7 @@ vllm bench serve \
     --ignore-eos
 ```
 
-Confirm that all requests succeed, then record throughput, TTFT, and TPOT from the benchmark summary. Note that `--dataset-name random` (`1024` input / `128` output, `100` requests, concurrency `8`) only measures uncached baseline throughput; to evaluate two-tier KV cache pool hit rates (or experiment with third-tier SSD eviction/readback when `storage.enabled = true`, experimental `🟡`) for [Section 5.3](#53-pd-separation-with-kv-cache-pool), run a shared-prefix workload (for example long shared prefixes with distinct suffixes) and record the Prefill external hit and Memcache restore counters described in Section 5.3. Refer to [vLLM benchmark](https://docs.vllm.ai/en/latest/benchmarking/) for more details.
+Confirm that all requests succeed, then record throughput, TTFT, and TPOT from the benchmark summary. Note that `--dataset-name random` (`1024` input / `128` output, `100` requests, concurrency `8`) only measures uncached baseline throughput; to evaluate two-tier KV cache pool hit rates (or third-tier SSD eviction/readback when `storage.enabled = true`) for [Section 5.3](#53-pd-separation-with-kv-cache-pool), run a shared-prefix workload (for example long shared prefixes with distinct suffixes) and record the Prefill external hit and Memcache restore counters described in Section 5.3. Refer to [vLLM benchmark](https://docs.vllm.ai/en/latest/benchmarking/) for more details.
 
 ## 9 Performance Tuning
 
