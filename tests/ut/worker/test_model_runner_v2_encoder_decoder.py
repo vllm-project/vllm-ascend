@@ -104,11 +104,6 @@ def test_ascend_encoder_decoder_state_builds_ascend_attention_metadata(
     # Since vLLM 0.31 (#58149), max_model_len is exposed as a read-only property backed by
     # model_config.
     state.model_config = SimpleNamespace(max_model_len=32)
-    parallel_config = SimpleNamespace(
-        decode_context_parallel_size=2,
-        cp_kv_cache_interleave_size=1,
-    )
-    state.vllm_config = SimpleNamespace(parallel_config=parallel_config)
     encoder_seq_lens = {
         0: (
             torch.tensor([7, 11], dtype=torch.int32),
@@ -172,7 +167,7 @@ def test_ascend_encoder_decoder_state_builds_ascend_attention_metadata(
     assert kwargs["positions"] is input_batch.positions
     assert kwargs["seq_lens_cpu_upper_bound"] is input_batch.seq_lens_cpu_upper_bound
     assert kwargs["dcp_local_seq_lens"] is input_batch.dcp_local_seq_lens
-    assert kwargs["parallel_config"] is parallel_config
+    assert "parallel_config" not in kwargs
     model_metadata = kwargs["model_specific_attn_metadata"]
     assert isinstance(model_metadata, EncoderDecoderAttnMetadata)
     assert model_metadata.encoder_seq_lens is encoder_seq_lens

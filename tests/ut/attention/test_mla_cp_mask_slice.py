@@ -40,7 +40,7 @@ def test_mla_dcp_decode_metadata_slices_lengths_to_decode_batch(mock_build, dcp_
     result = builder.build_decode_metadata(
         common_prefix_len=0,
         common_attn_metadata=SimpleNamespace(
-            dcp_local_seq_lens_cpu=local_lengths[:, dcp_rank],
+            dcp_local_seq_lens=local_lengths[:, dcp_rank],
         ),
     )
 

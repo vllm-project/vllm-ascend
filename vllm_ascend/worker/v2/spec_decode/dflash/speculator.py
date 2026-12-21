@@ -179,7 +179,6 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
                         num_tokens,
                         seq_lens_cpu=seq_lens_cpu,
                         attn_state=AscendAttentionState.ChunkedPrefill,
-                        parallel_config=self.attn_vllm_config.parallel_config,
                     )
                 )
             attn_metadata = super()._build_attn_metadata(

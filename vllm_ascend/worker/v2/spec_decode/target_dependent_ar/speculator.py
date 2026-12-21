@@ -17,7 +17,7 @@
 # This file is a part of the vllm-ascend project.
 #
 import logging
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from contextlib import contextmanager
 from copy import copy
 from typing import TYPE_CHECKING, Any
@@ -29,7 +29,6 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.config.utils import hash_config_cached
 from vllm.distributed import get_dcp_group
 from vllm.v1.attention.backend import AttentionBackend
-from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
@@ -635,7 +634,6 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
             is_prefilling,
             seq_lens_cpu=seq_lens_cpu,
             draft_index=step,
-            parallel_config=self.draft_vllm_config.parallel_config,
             offload_kwargs=offload_kwargs,
         ):
             attn_metadata = super()._build_attn_metadata(
@@ -746,38 +744,43 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         if self.attn_architecture in ("DSA", "SFA", "QSA", "FA3", "CANN_FLASH_ATTN"):
             return
 
-        attn_meta = next(iter(attn_metadata.values()))
+        # A draft can mix FlashMLA and FIA groups. Only FIA has host lengths.
+        metadata_values: Collection[Any] = attn_metadata.values()
+        if self.attn_architecture == "MLA" and self.use_dcp:
+            metadata_values = [
+                m
+                for m in metadata_values
+                if m is not None and m.decode is not None and getattr(m, "external_flashmla", None) is None
+            ]
+        if not metadata_values:
+            return
+        attn_meta = next(iter(metadata_values))
         num_reqs_padded = attn_meta.seq_lens_cpu.shape[0]
         seq_lens_cpu = self._get_seq_lens_cpu(num_reqs_padded)
         if num_reqs is None:
             num_reqs = num_reqs_padded
         next_seq_lens_cpu = self._calc_next_seq_lens_cpu(seq_lens_cpu, num_reqs, num_reqs_padded, step)
 
-        dcp_local_seq_lens_cpu = None
+        local_lens = None
         if self.use_dcp:
             assert self.dcp_manager is not None
-            dcp_local_seq_lens_cpu = self.dcp_manager.prepare_dcp_local_seq_lens_cpu(next_seq_lens_cpu)
+            # Every draft decode query has one token. Partition both views once per step.
+            history = (next_seq_lens_cpu - 1).clamp_min(0)
+            local_lens = self.dcp_manager.prepare_dcp_local_seq_lens_cpu(
+                torch.stack((next_seq_lens_cpu, history))
+            ).tolist()
 
         query_lens_list = [i for i in range(1, num_reqs_padded + 1)]
         seq_lens_list = next_seq_lens_cpu.tolist()
-        for metadata in attn_metadata.values():
+        for metadata in metadata_values:
             if hasattr(metadata, "decode"):
                 decode_metadata = metadata.decode
             else:
                 decode_metadata = metadata
             decode_metadata.seq_lens_list = seq_lens_list
             decode_metadata.actual_seq_lengths_q = query_lens_list
-            if dcp_local_seq_lens_cpu is not None:
-                assert self.dcp_manager is not None
-                parallel_config = self.draft_vllm_config.parallel_config
-                decode_metadata.update_dcp_seq_lens_cpu(
-                    next_seq_lens_cpu,
-                    dcp_local_seq_lens_cpu,
-                    torch.ones_like(next_seq_lens_cpu),
-                    dcp_size=parallel_config.decode_context_parallel_size,
-                    dcp_rank=self.dcp_manager.dcp_world_rank,
-                    cp_kv_cache_interleave_size=parallel_config.cp_kv_cache_interleave_size,
-                )
+            if local_lens is not None:
+                decode_metadata.update_dcp_seq_lens_cpu(*local_lens)
 
             metadata.seq_lens_cpu.copy_(next_seq_lens_cpu)
 
@@ -858,7 +861,13 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         assert self.dcp_manager is not None
         assert not is_draft_model_prefill
         assert self.input_batch is not None
-        parallel_config = self.draft_vllm_config.parallel_config
+        fia_layers = [
+            name
+            for name in self.draft_attn_layer_names
+            if draft_attn_metadata[name].decode is not None and draft_attn_metadata[name].external_flashmla is None
+        ]
+        if not fia_layers:
+            return []
         num_reqs = active_draft_request_count(self)
         fia_params: list[dict[str, Any]] = []
         for step in range(1, self.num_speculative_steps):
@@ -867,16 +876,8 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
             ]
             seq_lens.extend([0] * (num_reqs_padded - num_reqs))
             kv_lens_cpu = torch.tensor(seq_lens, dtype=torch.int32)
-            local_kv_lens = get_dcp_local_seq_lens(
-                kv_lens_cpu,
-                dcp_size=parallel_config.decode_context_parallel_size,
-                dcp_rank=self.dcp_manager.dcp_world_rank,
-                cp_kv_cache_interleave_size=parallel_config.cp_kv_cache_interleave_size,
-            ).tolist()
-            for layer_name in self.draft_attn_layer_names:
-                metadata = draft_attn_metadata[layer_name]
-                if metadata.decode is None or metadata.external_flashmla is not None:
-                    continue
+            local_kv_lens = self.dcp_manager.prepare_dcp_local_seq_lens_cpu(kv_lens_cpu).tolist()
+            for layer_name in fia_layers:
                 params = {
                     "layer_name": (layer_name, CPKVScope.FULL),
                     "actual_seq_kvlen": local_kv_lens,

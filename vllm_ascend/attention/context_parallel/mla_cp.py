@@ -20,6 +20,7 @@ from vllm_ascend.attention.mla_v1 import (
     AscendMLAImpl,
     AscendMLAMetadata,
     AscendMLAMetadataBuilder,
+    MLADCPLensCache,
 )
 # isort: on
 
@@ -94,29 +95,12 @@ class AscendMLADCPDecodeMetadata(AscendMLADecodeMetadata):
     dcp_mtp_attn_mask: torch.Tensor = None
     cp_history_seq_len: list[int] | None = None
 
-    def update_dcp_seq_lens_cpu(
-        self,
-        seq_lens_cpu: torch.Tensor,
-        dcp_local_seq_lens_cpu: torch.Tensor,
-        query_lens_cpu: torch.Tensor,
-        *,
-        dcp_size: int,
-        dcp_rank: int,
-        cp_kv_cache_interleave_size: int,
-    ) -> None:
-        """Consume producer-local lengths and derive MLA's cached history."""
-        self.cp_seq_len = dcp_local_seq_lens_cpu.tolist()
-        # Queries must be subtracted globally before partitioning history.
-        history_lens = (seq_lens_cpu - query_lens_cpu).clamp(min=0)
-        cp_history_seq_len = get_dcp_local_seq_lens(
-            history_lens,
-            dcp_size=dcp_size,
-            dcp_rank=dcp_rank,
-            cp_kv_cache_interleave_size=cp_kv_cache_interleave_size,
-        ).tolist()
+    def update_dcp_seq_lens_cpu(self, full: list[int], history: list[int]) -> None:
+        """Pad history for this group's query layout without modifying shared lengths."""
         assert self.actual_seq_lengths_q is not None
-        num_padded = len(self.actual_seq_lengths_q) - len(cp_history_seq_len)
-        self.cp_history_seq_len = cp_history_seq_len + [0] * num_padded
+        self.cp_seq_len = full
+        num_padded = len(self.actual_seq_lengths_q) - len(history)
+        self.cp_history_seq_len = history + [0] * num_padded if num_padded > 0 else history
 
 
 class AscendMlaDCPMetadataBuilder(
@@ -302,31 +286,29 @@ class AscendMlaDCPMetadataBuilder(
         self,
         common_prefix_len: int,
         common_attn_metadata: AscendCommonAttentionMetadata,
+        *,
+        dcp_lens_cache: MLADCPLensCache | None = None,
     ) -> AscendMLADecodeMetadata:
         decode_metadata = super().build_decode_metadata(common_prefix_len, common_attn_metadata)
         assert isinstance(decode_metadata, AscendMLADCPDecodeMetadata)
-        seq_lens_cpu = self.seq_lens[: self.num_decodes]
-        dcp_local_seq_lens_cpu = common_attn_metadata.dcp_local_seq_lens_cpu
-        if dcp_local_seq_lens_cpu is None:
-            # Draft-speculator builds have no device dcp_local_seq_lens when
-            # the draft runs replicated (draft DCP=1) while reusing the
-            # target's DCP builders. Derive the local lengths host-side with
-            # this builder's own DCP geometry, same as the common-metadata
-            # path computes from the identical seq_lens_cpu.
-            dcp_local_seq_lens_cpu = get_dcp_local_seq_lens(
-                seq_lens_cpu,
+        # Groups in this build share global lengths and query boundaries. Only
+        # the decode prefix and the builder's DCP layout can change the result.
+        key = (self.dcp_size, self.dcp_rank, self.cp_local_block_size, self.num_decodes)
+        local = dcp_lens_cache.get(key) if dcp_lens_cache is not None else None
+        if local is None:
+            full = self.seq_lens[: self.num_decodes]
+            # Subtract queries globally before interleave-aware partitioning.
+            history = (full - self.query_lens[: self.num_decodes]).clamp_min(0)
+            full_local, history_local = get_dcp_local_seq_lens(
+                torch.stack((full, history)),
                 dcp_size=self.dcp_size,
                 dcp_rank=self.dcp_rank,
                 cp_kv_cache_interleave_size=self.cp_local_block_size,
-            )
-        decode_metadata.update_dcp_seq_lens_cpu(
-            seq_lens_cpu,
-            dcp_local_seq_lens_cpu[: self.num_decodes],
-            self.query_lens[: seq_lens_cpu.shape[0]],
-            dcp_size=self.dcp_size,
-            dcp_rank=self.dcp_rank,
-            cp_kv_cache_interleave_size=self.cp_local_block_size,
-        )
+            ).tolist()
+            local = (full_local, history_local)
+            if dcp_lens_cache is not None:
+                dcp_lens_cache[key] = local
+        decode_metadata.update_dcp_seq_lens_cpu(*local)
         decode_metadata.dcp_mtp_attn_mask = None
         return decode_metadata
 
