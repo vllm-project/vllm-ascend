@@ -28,11 +28,20 @@ def test_tensor_lookup_uses_the_same_block_namespace():
     assert rows[0].address == cache.data_ptr() + 5 * cache.stride(0) * cache.element_size()
     assert rows[0].size_bytes == cache[0].numel() * cache.element_size()
     assert pool.lookup(
-        RetrievalGranularity.TENSOR,
+        "tensor",
         tensor_name="indexer",
         block_ids=[2],
         rows=[1],
     ) == (rows[0],)
+
+
+def test_tensor_lookup_rejects_a_block_beyond_the_registered_tensor():
+    pool = UnifiedMemoryPool(4)
+    cache = torch.empty((4, 4), dtype=torch.float32)
+    pool.register_tensor("indexer", cache, rows_per_block=2)
+
+    with pytest.raises(ValueError, match="out of bounds"):
+        pool.lookup_tensor_rows("indexer", [2], [0])
 
 
 def test_recycled_block_invalidates_old_key_and_can_be_reactivated():

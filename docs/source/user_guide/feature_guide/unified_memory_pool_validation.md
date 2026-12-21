@@ -56,10 +56,11 @@ The local reproduction script is
 
 ### Unit and HiSparse operator tests
 
-The unified memory pool unit test completed with the following result.
+The unified memory pool unit test completed with the following result after the
+review fixes.
 
 ```text
-3 passed, 3 warnings in 0.10s
+4 passed, 3 warnings in 6.33s
 ```
 
 The A2 HiSparse operator and resolver tests completed with the following
@@ -109,7 +110,22 @@ After moving the implementation into `vllm_ascend.hisparse`, the same probe was
 rerun with the new import path and completed with the same result. The registry
 loader also resolved the configured connector to
 `vllm_ascend.hisparse.umbp_connector.HiSparseUnifiedMemoryPoolConnector`, and
-the unified memory pool unit test completed with `3 passed, 3 warnings`.
+the unified memory pool unit test completed with `4 passed, 3 warnings`.
+
+### Long-duration shared lifecycle soak
+
+The repository now contains `tools/hisparse_unified_pool_soak.py`. It runs two
+workers on A2 NPU 1 and NPU 2 against one shared host KV mmap. The owner
+alternates every iteration, so each cycle covers stable block ID reuse, prefix
+binding, tensor-row H2D, recall, invalidation, and reacquisition.
+
+The final A2 run completed 1000 iterations and 1000 row H2D operations.
+
+```text
+HISPARSE_UMBP_SOAK_WORKER role=writer iterations=1000 row_h2d=500 elapsed=34.05s
+HISPARSE_UMBP_SOAK_WORKER role=reader iterations=1000 row_h2d=500 elapsed=33.48s
+HISPARSE_UMBP_SOAK_RESULT PASS iterations=1000 row_h2d=1000
+```
 
 The full Qwen3-4B producer and consumer run was not repeated to completion
 after the relocation. One A2 container lacked the driver version mount needed

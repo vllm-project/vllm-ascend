@@ -308,6 +308,7 @@ nav:
         - user_guide/feature_guide/index.md
         - user_guide/feature_guide/hisparse.md
         - user_guide/feature_guide/unified_memory_pool_validation.md
+        - user_guide/feature_guide/unified_memory_pool_validation_zh.md
         - user_guide/feature_guide/graph_mode.md
         - user_guide/feature_guide/cpu_binding.md
         - user_guide/feature_guide/Ai_QoS_introduction_en.md

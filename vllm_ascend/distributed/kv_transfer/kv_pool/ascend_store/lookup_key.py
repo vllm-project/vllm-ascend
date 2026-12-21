@@ -179,12 +179,17 @@ class LookupKeyClient:
         """
         if self._closed:
             return [False] * len(entries)
-        self.socket.send_multipart([UMBP_KEYS_LOOKUP_MSG, *self.encoder.encode(entries)])
-        response = self.socket.recv_multipart()
-        values = self.raw_decoder.decode(response)
-        if len(values) != len(entries) or any(type(value) is not bool for value in values):
-            raise RuntimeError("UMBP key lookup returned an invalid response")
-        return values
+        try:
+            self.socket.send_multipart([UMBP_KEYS_LOOKUP_MSG, *self.encoder.encode(entries)])
+            response = self.socket.recv_multipart()
+            values = self.raw_decoder.decode(response)
+            if len(values) != len(entries) or any(type(value) is not bool for value in values):
+                raise RuntimeError("UMBP key lookup returned an invalid response")
+            return values
+        except Exception as exc:
+            logger.warning("UMBP key lookup failed: %s, falling back to False", exc)
+            self.close()
+            return [False] * len(entries)
 
     @property
     def closed(self) -> bool:

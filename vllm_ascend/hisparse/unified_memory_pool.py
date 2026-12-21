@@ -151,6 +151,8 @@ class UnifiedMemoryPool:
             if not 0 <= row < layout.rows_per_block:
                 raise ValueError(f"row={row} is outside tensor block {layout.rows_per_block}")
             physical_row = block_id * layout.rows_per_block + row
+            if physical_row >= layout.tensor.shape[0]:
+                raise ValueError(f"Calculated physical row {physical_row} is out of bounds for tensor {name!r}")
             result.append(
                 TensorRowAddress(
                     tensor_name=name,
@@ -171,9 +173,9 @@ class UnifiedMemoryPool:
         block_ids: Sequence[int] = (),
         rows: Sequence[int] = (),
     ) -> tuple[Any, ...]:
-        if granularity is RetrievalGranularity.BLOCK:
+        if granularity == RetrievalGranularity.BLOCK:
             return self.lookup_blocks(block_keys)
-        if granularity is RetrievalGranularity.TENSOR:
+        if granularity == RetrievalGranularity.TENSOR:
             if tensor_name is None:
                 raise ValueError("tensor_name is required for tensor lookup")
             return self.lookup_tensor_rows(tensor_name, block_ids, rows)
