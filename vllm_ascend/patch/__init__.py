@@ -246,6 +246,11 @@
 #       module so model imports pick up the Ascend runner. `worker/patch_fused_moe.py`
 #       reuses this platform patch to avoid double-wrapping the factory during
 #       worker initialization.
+#       Compose explicit `routed_experts_cls` subclasses with the registered OOT
+#       `RoutedExperts` class only when OOT registration is active, and forward
+#       `n_shared_experts` into `routed_experts_args` only when the resolved
+#       `RoutedExperts` implementation accepts it so non-worker processes preserve
+#       upstream `RoutedExperts` initialization semantics.
 #       The existing Ascend EPLB mapping hook reads the router's fixed fusion
 #       choice to avoid remapping physical IDs, preserving upstream
 #       BaseRouter._select_experts. Remove this check when upstream exposes

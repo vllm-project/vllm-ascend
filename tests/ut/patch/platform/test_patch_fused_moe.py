@@ -7,7 +7,11 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+from vllm.config import VllmConfig, set_current_vllm_config
+from vllm.model_executor.custom_op import op_registry_oot
+from vllm.model_executor.layers.fused_moe.config import RoutedScaleMode
 from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
+from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
 
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbLayerState
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
@@ -28,6 +32,21 @@ class _Router:
 class _CustomRoutedExperts(RoutedExperts):
     def weight_loader(self):
         return "custom-loader"
+
+
+class _CustomInitRoutedExperts(RoutedExperts):
+    def __init__(self, *args, custom_flag: bool = False, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.custom_flag = custom_flag
+
+
+class _AscendRoutedExperts310Stub(AscendRoutedExperts):
+    pass
+
+
+class _ClosedAscendSubclass(AscendRoutedExperts):
+    def __init__(self, *args):
+        super().__init__(*args)
 
 
 def test_factory_adapts_only_the_returned_router():
@@ -193,8 +212,6 @@ def test_factory_preserves_native_scaling_modes(mode_name):
     router_factory = MagicMock(return_value=router)
     original_factory = MagicMock(return_value=SimpleNamespace(router=router))
     scaling: dict[str, Any] = {}
-    from vllm.model_executor.layers.fused_moe.config import RoutedScaleMode
-
     scaling["routed_scale_mode"] = RoutedScaleMode[mode_name]
     with (
         patch.object(patch_fused_moe, "_original_FusedMoE", original_factory),
@@ -240,3 +257,84 @@ def test_ling_routed_experts_use_swiglustep_only_for_a_configured_limit():
         activations.append(original_factory.call_args.kwargs["activation"])
 
     assert activations == ["silu", "swiglustep", "silu"]
+
+
+@pytest.mark.parametrize(
+    ("oot_entries", "routed_experts_cls", "expect_forwarded", "expect_oot_base"),
+    [
+        ({}, None, False, None),
+        ({}, RoutedExperts, False, None),
+        ({}, _CustomRoutedExperts, False, None),
+        ({}, _CustomInitRoutedExperts, False, None),
+        ({}, AscendRoutedExperts, True, None),
+        ({}, _ClosedAscendSubclass, False, None),
+        ({"RoutedExperts": AscendRoutedExperts}, None, True, None),
+        ({"RoutedExperts": AscendRoutedExperts}, RoutedExperts, True, None),
+        ({"RoutedExperts": AscendRoutedExperts}, _CustomRoutedExperts, True, AscendRoutedExperts),
+        ({"RoutedExperts": AscendRoutedExperts}, _CustomInitRoutedExperts, True, AscendRoutedExperts),
+        ({"RoutedExperts": _AscendRoutedExperts310Stub}, None, True, None),
+        ({"RoutedExperts": _AscendRoutedExperts310Stub}, AscendRoutedExperts, True, None),
+        ({"RoutedExperts": _AscendRoutedExperts310Stub}, _CustomRoutedExperts, True, _AscendRoutedExperts310Stub),
+    ],
+)
+def test_factory_forwards_n_shared_experts_only_when_supported(
+    oot_entries,
+    routed_experts_cls,
+    expect_forwarded,
+    expect_oot_base,
+):
+    router = _Router()
+    original_factory = MagicMock(return_value=SimpleNamespace(router=router))
+
+    with (
+        patch.dict(op_registry_oot, oot_entries, clear=True),
+        patch.object(patch_fused_moe, "_original_FusedMoE", original_factory),
+    ):
+        patch_fused_moe._ascend_FusedMoE(
+            num_experts=8,
+            top_k=2,
+            router=router,
+            n_shared_experts=2,
+            routed_experts_cls=routed_experts_cls,
+        )
+
+    kwargs = original_factory.call_args.kwargs
+    assert kwargs["n_shared_experts"] == 2
+    if expect_forwarded:
+        assert kwargs["routed_experts_args"]["n_shared_experts"] == 2
+    else:
+        assert "n_shared_experts" not in kwargs["routed_experts_args"]
+    if expect_oot_base is not None:
+        adapted_cls = kwargs["routed_experts_cls"]
+        assert issubclass(adapted_cls, routed_experts_cls)
+        assert issubclass(adapted_cls, expect_oot_base)
+    else:
+        assert kwargs["routed_experts_cls"] is routed_experts_cls
+
+
+def test_factory_constructs_upstream_moe_runner_when_oot_unregistered():
+    vllm_config = VllmConfig()
+    shared_experts = torch.nn.Linear(16, 16, bias=False)
+
+    with (
+        patch.dict(op_registry_oot, {}, clear=True),
+        set_current_vllm_config(vllm_config),
+    ):
+        runner = patch_fused_moe._ascend_FusedMoE(
+            num_experts=4,
+            top_k=2,
+            hidden_size=16,
+            intermediate_size=32,
+            params_dtype=torch.float16,
+            tp_size=1,
+            dp_size=1,
+            pcp_size=1,
+            n_shared_experts=1,
+            shared_experts=shared_experts,
+            routed_scaling_factor=2.5,
+            routed_scale_mode=RoutedScaleMode.OUTPUT,
+        )
+
+    assert type(runner) is MoERunner
+    assert type(runner.routed_experts) is RoutedExperts
+    assert runner.routed_scale_mode is RoutedScaleMode.OUTPUT
