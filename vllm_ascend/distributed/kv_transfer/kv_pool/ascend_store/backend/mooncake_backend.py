@@ -501,10 +501,16 @@ class MooncakeBackend(Backend):
             ssd_kwargs["ssd_offload_path"] = rank_path
         # The config-dict overload (needed to forward knobs) cannot share the
         # global TransferEngine; the keyword path keeps shared-TE mode.
-        if self._prefetch_conf.use_dict_setup:
-            ret = self._setup_store_config_dict(store, local_hostname, ssd_kwargs)
-        else:
-            ret = self._setup_store_kwargs(store, local_hostname, ssd_kwargs)
+        import vllm_ascend.envs as ascend_envs
+
+        from .pool_numa import store_memory_node
+
+        storage_node = ascend_envs.VLLM_ASCEND_MOONCAKE_STORE_NUMA_NODE if self._contribute_memory else None
+        with store_memory_node(storage_node):
+            if self._prefetch_conf.use_dict_setup:
+                ret = self._setup_store_config_dict(store, local_hostname, ssd_kwargs)
+            else:
+                ret = self._setup_store_kwargs(store, local_hostname, ssd_kwargs)
 
         if ret != 0:
             msg = "Initialize mooncake failed."
