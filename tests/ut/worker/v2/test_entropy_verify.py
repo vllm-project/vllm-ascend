@@ -190,3 +190,12 @@ def test_narrower_draft_vocab_launches_match_upstream_lane(inputs, launches):
             assert args[draft_width_index + 1] is None
     stats_args = launches["_compute_block_stats_kernel"].call_args.args
     assert stats_args[-2] == (2 if vllm_version_is("0.35.0") else 3)
+
+
+def test_draft_stats_use_installed_kernel_signature_on_release_build(monkeypatch, inputs, launches):
+    monkeypatch.setattr(utils, "vllm_version_is", lambda version: version == "0.35.0")
+    utils._compute_block_stats_kernel.arg_names = ["draft_vocab_size", "draft_temp_ptr"]
+    utils.rejection_sample(**inputs, use_entropy_verify=False)
+    call = launches["_compute_block_stats_kernel"].call_args
+    assert call.args[15] == inputs["target_logits"].shape[-1]
+    assert call.kwargs["draft_temp_ptr"] is inputs["temperature"]
