@@ -124,6 +124,25 @@ def _fia_builder(rank, interleave):
 
 
 @pytest.mark.parametrize("for_capture", [False, True])
+@pytest.mark.parametrize("use_dcp,flashmla_state", [(False, None), (True, object())], ids=["no-dcp", "flashmla"])
+def test_mla_groups_skip_unneeded_fia_cache(for_capture, use_dcp, flashmla_state):
+    fia = _fia_builder(1, 4)
+    other = _fia_builder(1, 4)
+    other.use_dcp = use_dcp
+    other.flashmla_state = flashmla_state
+    assert fia.needs_dcp_lens_cache
+    assert not other.needs_dcp_lens_cache
+    lengths = torch.tensor([37, 128, 0, 0], dtype=torch.int32)
+
+    # A preceding FIA group already populated the cache for this layout.
+    method = "build_for_cudagraph_capture" if for_capture else "build"
+    with patch.object(other, method) as build:
+        result = _build_groups([fia, other], lengths, None, for_capture)
+    assert result["layer0"].decode.cp_seq_len == _local_lengths(lengths.tolist(), 8, 1, 4)
+    assert "dcp_lens_cache" not in build.call_args.kwargs
+
+
+@pytest.mark.parametrize("for_capture", [False, True])
 @pytest.mark.parametrize("second_layout", [(1, 4), (0, 4), (1, 1)], ids=["shared", "other-rank", "other-interleave"])
 def test_fia_shares_local_lengths_only_within_batch_and_layout(for_capture, second_layout):
     layouts = [(1, 4), second_layout]

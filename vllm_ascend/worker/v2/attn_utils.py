@@ -566,8 +566,7 @@ def build_attn_metadata(
                     attn_metadata_extra_kwargs["formatted_slot_mapping"] = formatted_slot_mappings[i]
             elif (
                 isinstance(attn_metadata_builder, AscendMLAMetadataBuilder)
-                and attn_metadata_builder.use_dcp
-                and attn_metadata_builder.flashmla_state is None
+                and attn_metadata_builder.needs_dcp_lens_cache
             ):
                 if mla_dcp_lens_cache is None:
                     mla_dcp_lens_cache = {}
