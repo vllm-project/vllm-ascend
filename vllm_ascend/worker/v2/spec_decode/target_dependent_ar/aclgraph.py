@@ -166,10 +166,18 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
         }
         widths = sorted(set(dense_schedule), reverse=True)
         reachable_descs = {desc for desc, _ in reachable}
+        base_capture_descs = getattr(self, "_base_capture_descs", None)
+        if base_capture_descs is None:
+            # Snapshot the original unspecialized descriptors so repeated
+            # capture passes (e.g. after release_graphs()) stay idempotent
+            # instead of matching SpeculatorBatchDescriptor against base
+            # BatchExecutionDescriptor entries in self._decode_descs.
+            base_capture_descs = {mode: list(descs) for mode, descs in self._capture_descs.items()}
+            self._base_capture_descs = base_capture_descs
         pruned: dict[CUDAGraphMode, list[BatchExecutionDescriptor]] = {}
-        for mode, descs in self._capture_descs.items():
+        for mode, descs in base_capture_descs.items():
             if mode != CUDAGraphMode.FULL:
-                pruned[mode] = descs
+                pruned[mode] = list(descs)
             elif specialize_width:
                 pruned[mode] = [
                     SpeculatorBatchDescriptor(

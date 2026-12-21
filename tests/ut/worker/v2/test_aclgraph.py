@@ -646,6 +646,17 @@ def test_dynamic_k_pruning_respects_alltoall_truncation_and_keeps_piecewise():
     assert full_pairs == [(4, 4), (4, 2), (1, 4)]
     assert manager._capture_descs[CUDAGraphMode.PIECEWISE] == [piecewise_desc]
 
+    # Second capture pass after release_graphs() must remain idempotent and keep
+    # the exact same 3 specialized descriptors rather than dropping to 0.
+    manager.graphs = {d: object() for d in manager._capture_descs[CUDAGraphMode.FULL]}
+    manager._graphs_captured = True
+    manager.breakable_cg_runner = None
+    manager.release_graphs()
+    manager._prune_unreachable_dynamic_k_capture_descs(specialize_width=True)
+    full_pairs_second = [(d.num_tokens, d.num_speculative_tokens) for d in manager._capture_descs[CUDAGraphMode.FULL]]
+    assert full_pairs_second == [(4, 4), (4, 2), (1, 4)]
+    assert manager._capture_descs[CUDAGraphMode.PIECEWISE] == [piecewise_desc]
+
 
 def test_updatable_graph_replay_forwards_specialized_spec_steps():
     """Dynamic-K SpeculatorBatchDescriptor passes its K to metadata and param builders."""
