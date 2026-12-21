@@ -356,7 +356,6 @@ def test_replay_selects_capture_axis_graph(axis_keys):
     assert result is graph_meta.output_buffer
 
 
-
 def _setup_two_block_graph_params(budget: int = 2048):
     set_encoder_graph_params([budget])
     params = get_encoder_graph_params()
