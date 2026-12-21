@@ -100,7 +100,7 @@ def test_xpress_warmup(monkeypatch, xpress_config, xpress_head, topc, steps, til
     from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
 
     from vllm_ascend.ops.triton.spec_decode import fused_add_argmax_to_blk as argmax
-    from vllm_ascend.ops.triton.spec_decode.xpress_warmup import XPressJitKernel
+    from vllm_ascend.ops.triton.spec_decode.xpress_latent_pass import XPressJitKernel
 
     monkeypatch.setattr(argmax, "init_device_properties_triton", lambda: None)
     monkeypatch.setattr(argmax, "get_vectorcore_num", lambda: 48)

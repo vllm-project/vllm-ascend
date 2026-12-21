@@ -7,7 +7,7 @@ import torch
 from vllm.model_executor.warmup.jit_warmup_triton_helper import TritonWarmupTensor
 from vllm.triton_utils import tl, triton
 
-from vllm_ascend.ops.triton.spec_decode.xpress_warmup import XPressJitKernel
+from vllm_ascend.ops.triton.spec_decode.xpress_latent_pass import XPressJitKernel
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
 
 DEFAULT_VOCAB_TILE_SIZE = 4096
