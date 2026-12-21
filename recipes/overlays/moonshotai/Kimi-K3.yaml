@@ -310,19 +310,24 @@ presets:
     # only preset: selecting the hardware and the strategy renders this lane.
     # Picking Baseline drops it and renders the plain pool.
     default: true
+    # Preset-level image pin: the image the first-party run actually used
+    # (overrides the ascend_w4a8 variant's kimi-k3-a3 tag for this lane).
+    image:
+      vllm: quay.io/ascend/vllm-ascend:v0.34.0rc1-a3
     select:
       nodes: 4
       frontend: python
     data_parallel_lb: internal
     workload: 'Mixed serving (DP4 x TP16 / EP64), 4 nodes x 16-die Atlas 800 A3'
     source:
-      label: "Kimi-K3 tutorial, section 5.1 (current page, captured 2026-12-16)"
-      href: https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/Kimi-K3.html#51-prefilldecode
+      label: "Kimi-K3 tutorial, section 5.1 (current page, captured 2026-12-21)"
+      href: https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/Kimi-K3.html#51-mixed-prefilldecode-deployment
       key: kimi-k3-a3-w4a8-four-node
-      revision: "2026-12-16"
+      revision: "2026-12-21"
     args:
       # Serving flags of the tutorial's section 5.1 A3 command (current page;
-      # the 2026-12-09 snapshot carries the same values). Topology flags
+      # the 2026-12-09 and 2026-12-16 snapshots carry the same values).
+      # Topology flags
       # (--tensor-parallel-size 16 per node, --data-parallel-size 4,
       # --data-parallel-size-local 1 and the rendezvous address) are rendered
       # by the multi_node_tp_dp emitter; the remaining section 5.1 flags are
@@ -370,8 +375,8 @@ presets:
       ## Evidence and versions
 
       - Source: the tutorial's section 5.1 A3 command as captured on
-        2026-12-16 (current page; the 2026-12-09 snapshot carries the same
-        values). Except for two equivalent additions named below, every
+        2026-12-21 (current page; the 2026-12-09 and 2026-12-16 snapshots
+        carry the same values; the zh tutorial page keeps the old anchor). Except for two equivalent additions named below, every
         serving flag in this lane is value-by-value the tutorial's form, and
         the first-party run used the same command form.
       - First-party run on four Atlas 800 A3 nodes with the section 5.1
