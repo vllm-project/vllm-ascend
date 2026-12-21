@@ -334,7 +334,9 @@ def _prefill_plan(sizes, history, phases=None):
     "sizes,history,phases",
     [
         ([3583], [0], [True]),
-        ([6143, 1], [0, 0], [True, True]),
+        ([2047], [8192], [True]),
+        ([511, 1], [117376, 0], [True, True]),
+        ([4096, 5], [0, -1], [True, True]),
         ([8191, 1], [16384, 32], [True, False]),
         ([4096], [4096], [False]),
         ([1024, 1024, 1024, 1024], [0] * 4, [True] * 4),
@@ -349,16 +351,18 @@ def test_tp_indexer_rejects_short_or_decode_batches(sizes, history, phases):
 
 
 @pytest.mark.parametrize(
-    "sizes,history,split",
+    "sizes,history,world_size",
     [
-        ([3584], [0], [True]),
-        ([4097], [3], [True]),
-        ([6144, 1], [0, 0], [True, False]),
-        ([2560, 31, 1281, 975, 4101], [4096, 117964, 16384, 0, 2], [True, False, True, False, True]),
-        ([768, 0, 2049, 513], [65536, 0, 8193, 98304], [True, False, True, True]),
+        ([3584], [0], 4),
+        ([4097], [3], 8),
+        ([3584, 1], [0, 0], 2),
+        ([1, 3, 512], [0, 4097, 117376], 8),
+        ([256, 7168], [130816, 117376], 4),
+        ([2560, 31, 1281, 975, 4101], [4096, 117964, 16384, 0, 2], 4),
+        ([768, 0, 2049, 513], [65536, 0, 8193, 98304], 4),
     ],
 )
-def test_tp_indexer_restores_causal_rows_and_only_gathers_split_requests(selector, monkeypatch, sizes, history, split):
+def test_tp_indexer_restores_causal_rows_and_gathers_the_whole_batch(selector, monkeypatch, sizes, history, world_size):
     from vllm_ascend.models.qwen4_exp import indexer_tp
 
     module, bindings, packing, _ = selector
@@ -367,7 +371,6 @@ def test_tp_indexer_restores_causal_rows_and_only_gathers_split_requests(selecto
     ids = torch.arange(rows, dtype=torch.int32)
     query = ids[:, None, None]
     weights = torch.ones(rows, 4)
-    sharded = torch.repeat_interleave(torch.tensor(split), torch.tensor(sizes))
     expected_req = torch.repeat_interleave(table[:, 0], torch.tensor(sizes))
     visible = torch.cat([torch.arange(n) + start + 1 for n, start in zip(sizes, history)])
 
@@ -375,6 +378,8 @@ def test_tp_indexer_restores_causal_rows_and_only_gathers_split_requests(selecto
         # Encode the causal mask and the request's physical page in the result.
         lengths = kw["seqused_k"] * 4 + kw["cmp_residual_k"]
         widths = kw["cu_seqlens_q"].diff()
+        assert torch.all(widths > 0)
+        assert q.shape[0] == w.shape[0] == widths.sum()
         ends = torch.cat([torch.arange(end - width + 1, end + 1) for end, width in zip(lengths, widths)])
         page = torch.repeat_interleave(kw["block_table"][:, 0], widths)
         return torch.stack((q[:, 0, 0], ends, page), dim=1).unsqueeze(1), None
@@ -383,16 +388,17 @@ def test_tp_indexer_restores_causal_rows_and_only_gathers_split_requests(selecto
     packing.pack_qsa_group_indices_npu.side_effect = None
     plans = []
     gathered_inputs = []
-    cap = (int(sharded.sum()) + 3) // 4
-    for rank in range(4):
-        group = SimpleNamespace(world_size=4, rank_in_group=rank)
+    cap = (rows + world_size - 1) // world_size
+    for rank in range(world_size):
+        group = SimpleNamespace(world_size=world_size, rank_in_group=rank)
         tp = indexer_tp.prepare_tp_indexer(plan, table, rows, group, 4, 128, 512, 4)
         assert tp is not None
         part = tp.shard.select(query, table, weights, 512)
         assert cap - 1 <= part.shape[0] <= cap
-        assert sharded[part[:, 0, 0]].all()
         gathered_inputs.append(torch.nn.functional.pad(part, (0, 0, 0, 0, 0, cap - len(part)), value=-1))
         plans.append(tp)
+    assert bindings.lightning_indexer_v2_metadata.call_count == world_size
+    bindings.lightning_indexer_v2.reset_mock()
 
     inputs = _inputs()
     inputs.update(query=query, out=None)
@@ -404,13 +410,14 @@ def test_tp_indexer_restores_causal_rows_and_only_gathers_split_requests(selecto
     metadata.query_start_loc = torch.tensor([0, *sizes]).cumsum(0)
     metadata.num_actual_tokens = rows
     for rank, tp in enumerate(plans):
-        work = Mock()
-        gather = Mock(return_value=(torch.cat(gathered_inputs), work))
+        gather = Mock(return_value=(torch.cat(gathered_inputs), None))
         monkeypatch.setattr(indexer_tp, "all_gather_async", gather)
         metadata.qsa_tp_indexer = tp
         module.qsa_select_paged_tokens_lightning_v2(**inputs)
         result = packing.pack_qsa_group_indices_npu.call_args.args[0]
+        gather.assert_called_once()
         torch.testing.assert_close(gather.call_args.args[0], gathered_inputs[rank])
-        assert gather.call_args.kwargs["async_op"] == bool((~sharded).any())
-        assert work.wait.called == bool((~sharded).any())
+        assert gather.call_args.kwargs["async_op"] is False
         torch.testing.assert_close(result, torch.stack((ids, visible, expected_req), dim=1))
+    assert bindings.lightning_indexer_v2.call_count == world_size
+    assert bindings.lightning_indexer_v2_metadata.call_count == world_size
