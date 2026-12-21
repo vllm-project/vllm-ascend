@@ -5,14 +5,17 @@
 
 from dataclasses import dataclass, field
 from typing import ClassVar
+from weakref import WeakKeyDictionary
 
 import torch
+import torch.distributed as dist
 import vllm.envs as envs_vllm
 from flash_attn_npu_3 import (  # type: ignore[import-not-found,import-untyped]
     flash_attn_with_kvcache,
     get_scheduler_metadata,
 )
 from vllm.config import CUDAGraphMode, VllmConfig, get_current_vllm_config_or_none
+from vllm.distributed import get_tp_group, model_parallel_is_initialized
 from vllm.logger import logger
 from vllm.v1.attention.backend import (
     AttentionBackend,
@@ -135,6 +138,25 @@ class AscendFlashAttentionMetadata(AttentionMetadata):
 
 
 _FA3_WARMUP_KEYS: set[tuple] = set()
+_FA3_TP_DEVICES: WeakKeyDictionary[dist.ProcessGroup, set[int]] = WeakKeyDictionary()
+
+
+def _ensure_fa3_tp_communicator(device: torch.device) -> None:
+    # HCCL initializes its communicator lazily. On A2, issuing the first FA3
+    # AICPU tiling before a device collective can cause ComputeFAMetadataV3
+    # to fail with 0x2a during capture or inference (#25395).
+    if not (dist.is_available() and dist.is_initialized() and model_parallel_is_initialized()):
+        return
+    tp_group = get_tp_group()
+    if tp_group.world_size <= 1:
+        return
+
+    group = tp_group.device_group
+    device_id = device.index if device.index is not None else torch.npu.current_device()
+    devices = _FA3_TP_DEVICES.setdefault(group, set())
+    if device_id not in devices:
+        dist.barrier(group=group, device_ids=[device_id])
+        devices.add(device_id)
 
 
 def _initialize_fa3_scheduler(device: torch.device, scheduler_specs: set[tuple], block_size: int) -> None:
@@ -143,6 +165,9 @@ def _initialize_fa3_scheduler(device: torch.device, scheduler_specs: set[tuple],
     Registration belongs to the FA3 backend, irrespective of the model or
     speculative method. The constructor owns config and device eligibility.
     """
+    # A new TP group can reuse a cached tiling. Conversely, target and draft
+    # tilings can differ while sharing a single communicator.
+    _ensure_fa3_tp_communicator(device)
     key = (device.index, frozenset(scheduler_specs), block_size)
     if key in _FA3_WARMUP_KEYS:
         return
