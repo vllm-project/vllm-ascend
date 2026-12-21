@@ -1717,6 +1717,7 @@ _UNIFIED_KV_CACHE_MODEL_TYPES = (
     "glm5_next_mtp",
     "glm5_next_text",
     "glm_moe_dsa",
+    "kimi_linear",
     "qwen3_5_text",
     "qwen3_5_moe_text",
 )
