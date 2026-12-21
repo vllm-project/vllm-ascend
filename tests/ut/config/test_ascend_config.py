@@ -346,13 +346,6 @@ class TestAscendConfig(TestBase):
         with self.assertRaises(ValueError):
             AscendConfig(sparse_kv_offload_config=sparse_kv_offload_config, npu_op_timeout_seconds=0)
 
-    def test_infer_pcp_token_embedding(self):
-        kwargs = {"sparse_kv_offload_config": SimpleNamespace(enabled=False)}
-        self.assertTrue(AscendConfig(**kwargs).infer_pcp_token_embedding)
-        self.assertFalse(AscendConfig(**kwargs, infer_pcp_token_embedding=False).infer_pcp_token_embedding)
-        with self.assertRaises(ValidationError):
-            AscendConfig(**kwargs, infer_pcp_token_embedding="false")
-
     def test_eplb_load_collection_phase_defaults_to_all(self):
         self.assertEqual(EplbConfig().load_collection_phase, "all")
 

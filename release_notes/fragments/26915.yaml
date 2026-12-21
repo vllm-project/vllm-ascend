@@ -4,5 +4,5 @@ entries:
     text: >-
       With PCP weight sharding enabled, models that omit the input embedding
       name can now shard that table across PCP ranks instead of keeping duplicate
-      weights. If an unnamed auxiliary table has the same shape, set
-      `infer_pcp_token_embedding` to false in the additional configuration.
+      weights. Models with tied weights retain the full vocabulary, and idle
+      PCP ranks join the embedding exchange when prompt embeddings are enabled.

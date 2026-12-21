@@ -45,7 +45,6 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 )
 from vllm.model_executor.utils import set_weight_attrs
 
-from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.distributed.parallel_state import (
     GroupCoordinator,
     get_embed_tp_group,
@@ -107,8 +106,8 @@ def _matches_input_embedding(model: ModelConfig | None, shape: tuple[int, int]) 
 
     Prefer an explicit embed_tokens prefix. Supported upstream versions still
     construct some token tables without one, before the parent assigns a name.
-    Shape is not a unique identifier. Disable inference for ambiguous models
-    and remove this fallback when supported upstream constructors supply names.
+    Skip known shape collisions. Remove this fallback when supported upstream
+    constructors supply names.
     """
     if model is None or shape != (model.get_vocab_size(), model.get_inputs_embeds_size()):
         return False
@@ -138,10 +137,8 @@ def _resolve_vocab_parallel_plan(
     candidate = is_token_embedding or is_lm_head or unnamed_embedding_shape is not None
     if candidate and config is not None and enable_pcp_embedding_lmhead_weight_sharding():
         pcp_enabled = config.parallel_config.prefill_context_parallel_size > 1
-        if pcp_enabled and not prefix and unnamed_embedding_shape is not None:
-            is_token_embedding = get_ascend_config().infer_pcp_token_embedding and _matches_input_embedding(
-                config.model_config, unnamed_embedding_shape
-            )
+        if pcp_enabled and unnamed_embedding_shape is not None:
+            is_token_embedding = _matches_input_embedding(config.model_config, unnamed_embedding_shape)
 
     if pcp_enabled and (is_token_embedding or is_lm_head):
         pcp_group = get_pcp_group()
@@ -531,6 +528,47 @@ class AscendParallelLMHead(ParallelLMHead):
             )
         else:
             self.register_parameter("bias", None)
+
+    def tie_weights(self, embed_tokens: VocabParallelEmbedding):
+        # A head named "output" or left unnamed can start on standard TP even
+        # when the input uses PCP. The shared weight determines the logits gather.
+        mode = getattr(embed_tokens, "parallel_mode", None)
+        if VocabParallelMode.PCP_X_TP not in (self.parallel_mode, mode):
+            return super().tie_weights(embed_tokens)
+
+        if (
+            self.num_embeddings != embed_tokens.num_embeddings
+            or self.org_vocab_size != embed_tokens.org_vocab_size
+            or self.embedding_dim != embed_tokens.embedding_dim
+        ):
+            raise ValueError("Tied PCP weights require matching vocabulary sizes and embedding widths.")
+        if self.parallel_mode == mode:
+            if self.shard_indices != embed_tokens.shard_indices:
+                raise ValueError("Tied PCP weights require matching vocabulary shards.")
+        else:
+            # Only a plain projection can change layout without repartitioning
+            # auxiliary parameters such as bias or quantization scales.
+            if (
+                VocabParallelMode.STANDARD not in (self.parallel_mode, mode)
+                or self.bias is not None
+                or not isinstance(self.quant_method, UnquantizedEmbeddingMethod)
+                or not isinstance(embed_tokens.quant_method, UnquantizedEmbeddingMethod)
+            ):
+                raise ValueError("Incompatible tied PCP layout. Disable PCP embedding and LM head weight sharding.")
+            self.parallel_mode = mode
+            self.tp_rank = embed_tokens.tp_rank
+            self.tp_size = embed_tokens.tp_size
+            self.padding_size = embed_tokens.padding_size
+            self.org_vocab_size_padded = embed_tokens.org_vocab_size_padded
+            self.num_embeddings_padded = embed_tokens.num_embeddings_padded
+            self.shard_indices = embed_tokens.shard_indices
+            self.num_embeddings_per_partition = embed_tokens.num_embeddings_per_partition
+            self.num_org_embeddings_per_partition = embed_tokens.num_org_embeddings_per_partition
+            self.num_added_embeddings_per_partition = embed_tokens.num_added_embeddings_per_partition
+            self.output_size = self.num_embeddings_padded
+            self.output_size_per_partition = self.num_embeddings_per_partition
+            self.output_partition_sizes = [self.num_embeddings_per_partition]
+        return super().tie_weights(embed_tokens)
 
 
 def requires_draft_vocab_dp_sync(embedding: VocabParallelEmbedding, lm_head: ParallelLMHead) -> bool:

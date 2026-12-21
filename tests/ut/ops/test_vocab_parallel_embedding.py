@@ -378,7 +378,6 @@ def _exchange_embedding(monkeypatch, mode, tp_rank=0, tp_size=1, exchange_rank=0
         ("get_embed_tp_group", exchange_group),
         ("get_current_vllm_config", config),
         ("get_current_vllm_config_or_none", config),
-        ("get_ascend_config", SimpleNamespace(infer_pcp_token_embedding=True)),
         ("get_potential_max_tokens", 8),
         ("enable_pcp_embedding_lmhead_weight_sharding", mode is VocabParallelMode.PCP_X_TP),
         ("embedding_tp_enable", mode is VocabParallelMode.FINE_GRAINED),
@@ -1050,11 +1049,6 @@ def test_issue26735_unnamed_embedding_roles(monkeypatch):
     ):
         assert layer.parallel_mode is VocabParallelMode.STANDARD
 
-    ops.get_ascend_config().infer_pcp_token_embedding = False
-    assert AscendVocabParallelEmbedding(128, 16).parallel_mode is VocabParallelMode.STANDARD
-    assert AscendVocabParallelEmbedding(128, 16, prefix="embed_tokens").parallel_mode is VocabParallelMode.PCP_X_TP
-    assert AscendParallelLMHead(128, 16, prefix="lm_head").parallel_mode is VocabParallelMode.PCP_X_TP
-    ops.get_ascend_config().infer_pcp_token_embedding = True
     text.max_position_embeddings = 128
     assert AscendVocabParallelEmbedding(128, 16).parallel_mode is VocabParallelMode.STANDARD
     assert AscendVocabParallelEmbedding(128, 16, prefix="embed_tokens").parallel_mode is VocabParallelMode.PCP_X_TP
@@ -1065,3 +1059,50 @@ def test_issue26735_unnamed_embedding_roles(monkeypatch):
     assert AscendVocabParallelEmbedding(128, 16).parallel_mode is VocabParallelMode.STANDARD
     monkeypatch.setattr(ops, "get_current_vllm_config_or_none", lambda: None)
     assert AscendVocabParallelEmbedding(128, 16).parallel_mode is VocabParallelMode.STANDARD
+
+
+@pytest.mark.parametrize("prefix", ["", "output"])
+def test_issue26735_tied_head_gathers_full_vocab(monkeypatch, prefix):
+    model = SimpleNamespace(
+        get_vocab_size=lambda: 128, get_inputs_embeds_size=lambda: 16, hf_text_config=SimpleNamespace()
+    )
+    weight = torch.arange(128, dtype=torch.float32).view(-1, 1).repeat(1, 16)
+    hidden = torch.ones(1, 16)
+    heads = []
+    for rank in range(2):
+        _exchange_embedding(monkeypatch, VocabParallelMode.PCP_X_TP, exchange_rank=rank, model_config=model)
+        layer = AscendVocabParallelEmbedding(128, 16)
+        layer.weight_loader(layer.weight, weight)
+        heads.append(AscendParallelLMHead(128, 16, prefix=prefix).tie_weights(layer))
+
+    config = MagicMock()
+    config.model_config.head_dtype = None
+    with set_current_vllm_config(config):
+        processor = AscendLogitsProcessor(vocab_size=128)
+        partials = [processor._get_logits(hidden, head, skip_gather=True) for head in heads]
+        for rank, head in enumerate(heads):
+
+            def gather(local, dim, rank=rank):
+                torch.testing.assert_close(local, partials[rank])
+                return torch.cat(partials, dim=dim)
+
+            group = SimpleNamespace(world_size=2, rank_in_group=rank, all_gather=gather)
+            monkeypatch.setattr("vllm_ascend.ops.vocab_parallel_embedding.get_pcp_group", lambda group=group: group)
+            torch.testing.assert_close(processor._get_logits(hidden, head), hidden @ weight.T)
+            assert head.shard_indices.org_vocab_start_index == rank * 64
+            assert head.shard_indices.org_vocab_end_index == (rank + 1) * 64
+
+
+def test_issue26735_tied_head_respects_ambiguous_input_layout(monkeypatch):
+    model = SimpleNamespace(
+        get_vocab_size=lambda: 128,
+        get_inputs_embeds_size=lambda: 16,
+        hf_text_config=SimpleNamespace(max_position_embeddings=128),
+    )
+    _exchange_embedding(monkeypatch, VocabParallelMode.PCP_X_TP, model_config=model)
+    layer = AscendVocabParallelEmbedding(128, 16)
+    head = AscendParallelLMHead(128, 16, prefix="lm_head").tie_weights(layer)
+    assert head.parallel_mode is VocabParallelMode.STANDARD
+    assert head.shard_indices == layer.shard_indices
+    with pytest.raises(ValueError, match="Incompatible tied PCP layout"):
+        AscendParallelLMHead(128, 16, prefix="lm_head", bias=True).tie_weights(layer)

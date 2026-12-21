@@ -14,9 +14,8 @@ def _input_partition(model):
 
 
 @wait_until_npu_memory_free()
-def _generate(infer: bool):
-    # Llama builds its input table without a prefix. Hold PCP and LM head
-    # sharding constant to isolate the input table's contribution.
+def _generate(sharding: bool):
+    # Llama builds its input table without a prefix. Keep PCP topology fixed.
     with VllmRunner(
         "TinyLlama/TinyLlama-1.1B-Chat-v1.0",
         tensor_parallel_size=1,
@@ -24,7 +23,7 @@ def _generate(infer: bool):
         block_size=128,
         enforce_eager=True,
         enable_prefix_caching=False,
-        additional_config={"enable_pcp_embedding_lmhead_weight_sharding": True, "infer_pcp_token_embedding": infer},
+        additional_config={"enable_pcp_embedding_lmhead_weight_sharding": sharding},
     ) as runner:
         partitions = sorted(runner.model.apply_model(_input_partition))
         prompts = ["The capital of France is", "One two three four. " * 40 + "The next number is"]
