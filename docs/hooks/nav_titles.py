@@ -167,6 +167,10 @@ TITLES = {
         "zh": "MiniMax-M3.1-Flash",
     },
     "tutorials/models/Minitron-8B-Base.md": {"en": "Minitron-8B-Base", "zh": "Minitron-8B-Base"},
+    "tutorials/models/MuseGlimmer.md": {
+        "en": "Muse Glimmer 1.5 30B (Experimental)",
+        "zh": "Muse Glimmer 1.5 30B (Experimental)",
+    },
     "tutorials/models/Mixtral-8x7B-Instruct-v0.1.md": {
         "en": "Mixtral-8x7B-Instruct-v0.1",
         "zh": "Mixtral-8x7B-Instruct-v0.1",
