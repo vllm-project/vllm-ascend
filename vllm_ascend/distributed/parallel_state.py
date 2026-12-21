@@ -29,6 +29,8 @@ _GPROJ_TP: GroupCoordinator | None = None
 _P_TP: GroupCoordinator | None = None
 
 _KVPP: GroupCoordinator | None = None
+_UB_DOMAIN: GroupCoordinator | None = None
+_UB_LANE: GroupCoordinator | None = None
 
 
 class ReplicatedGroup:
@@ -135,6 +137,25 @@ def init_ascend_model_parallel(
                 group_name="edp",
                 use_device_communicator=not shared,
             )
+
+    global _UB_DOMAIN, _UB_LANE
+    if getattr(get_ascend_config(), "enable_ub_domain_moe", False):
+        if world_size % 4 != 0 or world_size <= 4 or not parallel_config.enable_expert_parallel:
+            raise ValueError("enable_ub_domain_moe requires expert parallelism with world_size > 4 and divisible by 4")
+        domain_grid = all_ranks.reshape(-1, 4)
+        local_rank = get_world_group().local_rank
+        _UB_DOMAIN = init_model_parallel_group(
+            domain_grid.tolist(),
+            local_rank,
+            backend,
+            group_name="ub_domain",
+        )
+        _UB_LANE = init_model_parallel_group(
+            domain_grid.t().tolist(),
+            local_rank,
+            backend,
+            group_name="ub_lane",
+        )
 
     kvpp_size = get_ascend_config().kvpp_config.size
     global _KVPP
@@ -300,7 +321,25 @@ def get_kvpp_group() -> GroupCoordinator:
     return _KVPP
 
 
+def get_ub_domain_group() -> GroupCoordinator:
+    assert _UB_DOMAIN is not None, "UB domain group is not initialized"
+    return _UB_DOMAIN
+
+
+def get_ub_lane_group() -> GroupCoordinator:
+    assert _UB_LANE is not None, "UB lane group is not initialized"
+    return _UB_LANE
+
+
 def destroy_ascend_model_parallel():
+    global _UB_DOMAIN, _UB_LANE
+    if _UB_DOMAIN is not None:
+        _UB_DOMAIN.destroy()
+    if _UB_LANE is not None:
+        _UB_LANE.destroy()
+    _UB_DOMAIN = None
+    _UB_LANE = None
+
     global _KVPP
     if _KVPP:
         _KVPP.destroy()
