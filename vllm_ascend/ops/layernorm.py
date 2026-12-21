@@ -65,9 +65,12 @@ class AscendRMSNorm(RMSNorm):
         self.bias = None
         self.bias_loaded = False
 
-        # quantization with anti_method m4 will generate none-zero norm bias
-        quant_description = getattr(getattr(vllm_config, "quant_config", None), "quant_description", None) or {}
-        if _quant_description_has_norm_bias(quant_description):
+        quant_config = getattr(vllm_config, "quant_config", None)
+        has_norm_bias = getattr(quant_config, "rms_norm_has_bias", None)
+        if not isinstance(has_norm_bias, bool):
+            quant_description = getattr(quant_config, "quant_description", None) or {}
+            has_norm_bias = _quant_description_has_norm_bias(quant_description)
+        if has_norm_bias:
             self.bias = torch.nn.Parameter(torch.zeros(hidden_size), requires_grad=False)
             self.bias.weight_loader = self._bias_weight_loader
 
