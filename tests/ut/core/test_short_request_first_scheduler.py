@@ -15,13 +15,13 @@
 # limitations under the License.
 """Unit tests for the ShortRequestFirst waiting queue."""
 
-from collections import deque
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from vllm.v1.core.sched.request_queue import SchedulingPolicy
+import pytest
+from vllm.v1.core.sched.request_queue import FCFSRequestQueue, SchedulingPolicy
 
-from vllm_ascend.core.short_request_first_scheduler import ShortRequestFirstRequestQueue
+from vllm_ascend.core.short_request_first_scheduler import ShortRequestFirstRequestQueue, _SJFRequestQueue
 
 THRESHOLD = 256
 
@@ -96,8 +96,13 @@ def test_short_runs_before_long_without_aging():
     assert q._select_schedulable_queue() is q._short_queue
 
 
-def test_sjf_snapshots_size_and_breaks_ties_by_arrival_then_insertion():
-    q = ShortRequestFirstRequestQueue(SchedulingPolicy.FCFS, THRESHOLD, 0.0, short_queue_policy="sjf")
+@pytest.mark.parametrize("wrapped", [False, True], ids=["heap", "srf"])
+def test_sjf_snapshots_size_and_breaks_ties_by_arrival_then_insertion(wrapped):
+    q = (
+        ShortRequestFirstRequestQueue(SchedulingPolicy.FCFS, THRESHOLD, 0.0, short_queue_policy="sjf")
+        if wrapped
+        else _SJFRequestQueue()
+    )
     later = make_request("a", 8, num_tokens=8, arrival_time=2.0)
     first = make_request("z", 8, num_tokens=8, arrival_time=1.0)
     second = make_request("b", 8, num_tokens=8, arrival_time=1.0)
@@ -110,12 +115,15 @@ def test_sjf_snapshots_size_and_breaks_ties_by_arrival_then_insertion():
     assert q.peek_request() is q.pop_request() is tiny
     q.prepend_request(tiny)
     assert q.peek_request() is first
-    skipped = deque()
-    skipped.appendleft(q.pop_request())
-    skipped.appendleft(q.pop_request())
+    skipped = FCFSRequestQueue()
+    skipped.prepend_request(q.pop_request())
+    skipped.prepend_request(q.pop_request())
     q.prepend_requests(skipped)
     assert list(q) == [first, second, later, tiny]
     q.remove_request(first)
+    with pytest.raises(ValueError, match="not found"):
+        q.remove_request(first)
+    assert list(q) == [second, later, tiny]
     q.remove_requests([second, tiny])
     assert q.pop_request() is later
     assert not q
