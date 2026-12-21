@@ -19,6 +19,9 @@ pytest.importorskip("torch_npu")
 
 from vllm_ascend.device.device_config import get_ascend_device_type  # noqa: E402
 from vllm_ascend.device.hardware import AscendDeviceType  # noqa: E402
+from vllm_ascend.hisparse.c8 import C8_ROW_BYTES  # noqa: E402
+from vllm_ascend.hisparse.cache_ops import HiSparseNPUOps  # noqa: E402
+from vllm_ascend.hisparse.host_pool import allocate_mapped_host  # noqa: E402
 from vllm_ascend.utils import bootstrap_custom_op_env  # noqa: E402
 
 DEVICE_TYPE = get_ascend_device_type()
@@ -271,6 +274,379 @@ def test_hisparse_resolve_residency_matches_torch_reference_mixed():
     expected = reference(topk, requests, states, source, resident, hot_table, dgi, lru, block)
     actual, _ = run_resolver(topk, hot_table, requests, states, source, resident, dgi, lru, block=block, union_rows=16)
     assert_matches_reference(actual, expected)
+
+
+@_a5_only
+@pytest.mark.e2e_coverage(
+    arch="", feature="", parallel="", deploy="", hardware="A5", quantization="", graph_mode="eager"
+)
+def test_overlap_plan_keeps_duplicates_and_compacts_with_attention():
+    device = torch.device("npu:0")
+    device_kwargs = {"device": device, "dtype": torch.int32}
+    topk = hot_slots = 2048
+    resident_page = 700
+    first = [0] * topk
+    first[0] = first[13] = -1
+    first[5] = 4
+    # With two earlier holes, the Host groups straddle positions 31/32
+    # and 1023/1024. The last duplicate also sets bitmap bit 63.
+    first[33] = first[34] = first[2047] = 5
+    first[1025] = first[1026] = 8
+    second = [5, 8, -1, 0] + [-1] * (topk - 4)
+    logical = torch.tensor([first, second, [5] * topk], **device_kwargs)
+    hot_table = torch.arange(1, hot_slots // 4 + 1, dtype=torch.int32).unsqueeze(0).to(device)
+    requests = torch.zeros(3, **device_kwargs)
+    states = torch.zeros(1, **device_kwargs)
+    source = torch.tensor([[1, 2, 3, 4]], **device_kwargs)
+    resident = torch.tensor([[resident_page, 0, 0, 0]], **device_kwargs)
+    valid_rows = torch.tensor([2], **device_kwargs)
+    tags = torch.tensor([[8] + [-1] * (hot_slots - 1)], **device_kwargs)
+    lru = torch.arange(hot_slots, dtype=torch.int16).unsqueeze(0).to(device)
+    output = torch.empty_like(logical)
+    plan = torch.full((3, topk + 8), 17, **device_kwargs)
+    errors = torch.zeros((3, 8), **device_kwargs)
+    attention = torch.empty_like(logical)
+
+    def resolve_plan():
+        _resolve_op().c8(
+            logical,
+            hot_table,
+            requests,
+            states,
+            source,
+            resident,
+            valid_rows,
+            tags,
+            lru,
+            output,
+            plan,
+            errors,
+            attention,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            64,
+            4,
+            4,
+            4,
+            0,
+            8,
+            hot_slots,
+            (resident_page + 1) * 8,
+        )
+
+    resolve_plan()
+    expected_attention = torch.full((3, topk), -1, dtype=torch.int32)
+    expected_plan = torch.full_like(expected_attention, -1)
+    expected_attention[1, :3] = torch.tensor([9, 10, resident_page * 8], dtype=torch.int32)
+    expected_plan[1, :2] = torch.tensor([-11, -14], dtype=torch.int32)
+    expected_attention[0, :-2] = resident_page * 8
+    positions = [31, 32, 1023, 1024, 2045]
+    expected_attention[0, 4] = 8
+    expected_attention[0, positions] = torch.tensor([9, 9, 10, 10, 9], dtype=torch.int32)
+    expected_plan[0, positions] = torch.tensor([9, -11, 12, -14, -11], dtype=torch.int32)
+    expected_bitmap = torch.zeros((3, 8), dtype=torch.int32)
+    expected_bitmap[0, :2] = torch.tensor([-2147483645, -2147483647], dtype=torch.int32)
+    expected_bitmap[1, 0] = 1
+    torch.testing.assert_close(plan[:, topk:].cpu(), expected_bitmap)
+    torch.testing.assert_close(attention.cpu(), expected_attention)
+    torch.testing.assert_close(plan[:, :topk].cpu(), expected_plan)
+    torch.testing.assert_close(errors.cpu(), torch.zeros_like(errors, device="cpu"))
+
+    resolve_plan()
+    torch.testing.assert_close(attention.cpu(), expected_attention)
+    torch.testing.assert_close(plan[:, :topk].cpu(), torch.full_like(expected_plan, -1))
+    torch.testing.assert_close(plan[:, topk:].cpu(), torch.zeros_like(expected_bitmap))
+
+
+@_a5_only
+@pytest.mark.e2e_coverage(
+    arch="", feature="", parallel="", deploy="", hardware="A5", quantization="", graph_mode="eager"
+)
+def test_overlap_plan_requires_bitmap_and_preserves_device_row_zero():
+    def rows(values):
+        return torch.tensor([values], device="npu", dtype=torch.int32)
+
+    # One Resident hit at physical row zero without a Host mapping, then
+    # five misses spanning two Hot pages. The duplicate reads Host only.
+    logical = rows([0, 4, 5, 6, 7, 8, 4, -1])
+    hot_table = rows([1, 2])
+    source = rows([0, 1, 2])
+    resident = rows([0, -1, -1])
+    tags = torch.full_like(logical, -1)
+    lru = torch.arange(8, dtype=torch.int16).unsqueeze(0).npu()
+    output = torch.empty_like(logical)
+    plan = torch.empty((1, 16), device="npu", dtype=torch.int32)
+    errors = torch.zeros_like(logical)
+    attention = torch.empty_like(logical)
+    swap_host, swap_device = torch.full_like(logical, -9), torch.full_like(logical, -9)
+    swap_counts = torch.empty(1, device="npu", dtype=torch.int32)
+
+    def resolve(signed, *, emit_plan=True):
+        op = _resolve_op().c8 if emit_plan else _resolve_op()
+        op(
+            logical,
+            hot_table,
+            None,
+            None,
+            source,
+            resident,
+            None,
+            tags,
+            lru,
+            output,
+            signed,
+            errors,
+            attention,
+            None,
+            swap_host,
+            swap_device,
+            swap_counts,
+            None,
+            None,
+            16,
+            4,
+            4,
+            4,
+            -1,
+            8,
+            8,
+            20,
+        )
+
+    with pytest.raises(RuntimeError, match=r"K \+ 8"):
+        resolve(torch.empty_like(logical))
+
+    resolve(plan)
+    assert errors[0, 0].item() == 0 and swap_counts.item() == 5
+    torch.testing.assert_close(attention, rows([0, 8, 9, 10, 11, 16, 8, -1]))
+    torch.testing.assert_close(plan, rows([-1, 4, 5, 6, 7, 8, -6, -1, 1, 0, 0, 0, 0, 0, 0, 0]))
+
+    # Switching modes on the same buffer must select a new tiling variant.
+    # Spare columns alone must never enable planning for an ordinary lookup.
+    plan.fill_(17)
+    resolve(plan, emit_plan=False)
+    assert swap_counts.item() == 0
+    torch.testing.assert_close(plan[:, 8:], rows([17] * 8))
+    resolve(plan)
+    assert swap_counts.item() == 0
+    torch.testing.assert_close(plan, rows([-1] * 8 + [0] * 8))
+
+
+def assert_dual_plan_consumers(geometry, attention, plan, compact, refills, expected_attention):
+    block, stride, pages, host_rows = geometry
+    capacity = (pages - 1) * stride + block
+    latent_width, rope_width = 512, 64
+    scale = 0.125
+    dtype = torch.float8_e4m3fn
+    host_values = torch.arange(host_rows, dtype=torch.float32) % 16
+    packed = torch.empty((host_rows, C8_ROW_BYTES), dtype=torch.uint8)
+    packed[:, :latent_width] = host_values.to(dtype).view(torch.uint8)[:, None]
+    rope = host_values[:, None].expand(-1, rope_width).to(torch.bfloat16).contiguous()
+    rope[:, 0] = torch.arange(host_rows) // 16  # Distinguish packed rows with equal latent values.
+    packed[:, latent_width:-16] = rope.view(torch.uint8)
+    packed[:, -16:] = torch.full((host_rows, 4), scale, dtype=torch.float32).view(torch.uint8)
+    initial = packed[1].expand(capacity, -1).clone()
+    existing_host_row = 2 * block
+    initial[stride] = packed[existing_host_row]
+    gathered, fused = (initial.npu().view(dtype).unsqueeze(1) for _ in range(2))
+    paged = gathered.as_strided((pages, block, C8_ROW_BYTES), (stride * C8_ROW_BYTES, C8_ROW_BYTES, 1))
+    host = allocate_mapped_host(tuple(packed.shape), dtype)
+    registration = host._hisparse_registration
+    try:
+        host.view(torch.uint8).copy_(packed)
+        mapped = torch.ops._C_ascend.hisparse_mapped_host_view(host, registration.address_of(host)).unsqueeze(1)
+        HiSparseNPUOps(registration).hisparse_gather_compact(host, paged, *compact)
+        query = torch.zeros((attention.size(0), 8, latent_width + rope_width), dtype=torch.bfloat16, device="npu")
+        q_end = torch.tensor([query.size(0)], dtype=torch.int32, device="npu")
+        kv_end = torch.tensor([capacity], dtype=torch.int32, device="npu")
+        overlap = torch.ops._C_ascend.npu_fused_sparse_attention_overlap.c8
+        device_plan = torch.full_like(plan, -1)
+        device_plan[:, attention.size(1) :] = 0
+        results = [
+            overlap(query, key, attention.unsqueeze(1), mapped, load_plan.unsqueeze(1), q_end, kv_end, scale)[0].cpu()
+            for key, load_plan in ((gathered, device_plan), (fused, plan))
+        ]
+        torch.testing.assert_close(results[0], results[1], atol=0, rtol=0)
+        host_ids, raw_hot_ids = refills
+        expected = initial.clone()
+        destinations = raw_hot_ids // block * stride + raw_hot_ids % block
+        expected[destinations] = packed[host_ids]
+        for key in (gathered, fused):
+            torch.testing.assert_close(key.view(torch.uint8).squeeze(1).cpu(), expected)
+        # Zero query logits give uniform weights over the independently
+        # specified valid positions, including repeated indices.
+        values = torch.ones(capacity)
+        values[stride] = host_values[existing_host_row]
+        values[destinations] = host_values[host_ids]
+        valid = expected_attention >= 0
+        means = (values[expected_attention.clamp_min(0)] * valid).sum(1) / valid.sum(1).clamp_min(1)
+        reference_output = (means * scale).to(torch.bfloat16).view(-1, 1, 1).expand_as(results[1])
+        torch.testing.assert_close(results[1], reference_output, atol=0.001, rtol=0)
+    finally:
+        torch.npu.synchronize()
+        registration.close()
+
+
+@_a5_only
+@pytest.mark.e2e_coverage(
+    arch="", feature="", parallel="", deploy="", hardware="A5", quantization="", graph_mode="eager"
+)
+@pytest.mark.parametrize(
+    ("topk", "block"), [(8, 4), (2048, 4), (2048, 128)], ids=["small", "bitmap", "production-bitmap"]
+)
+def test_overlap_plan_co_emits_compact_refills_for_four_queries(topk, block):
+    device = torch.device("npu:0")
+    production = block == 128
+    fixture_block = 4
+    attention_stride = block if production else 2 * block
+    hot_slots = 10240 if production else max(16, topk)
+    resident_page = hot_slots // block + 1 if production else 700
+    resident_attention = resident_page * attention_stride
+    host_rows = max(64, 6 * block)
+    rows, valid_rows = 5, 4
+    # At four 2,048-wide queries the 950DT tiler chooses a 16,384-entry hash.
+    # With 10,240 Hot slots and 128-row pages this exercises the specialized resolver.
+    union_rows = valid_rows * topk if production else hot_slots
+
+    def expand_page_rows(indices):
+        return torch.where(indices >= 0, indices // fixture_block * block + indices % fixture_block, indices)
+
+    logical = torch.full((rows, topk), -1, dtype=torch.int32)
+    logical[:valid_rows, :8] = torch.tensor(
+        [
+            [0, -1, 4, 5, 4, 8, -1, -1],
+            [5, -1, 6, 9, 10, 4, 1, -1],
+            [-1, 9, 11, 12, 13, 5, -1, 2],
+            [13, 14, -1, 15, 16, 0, 6, -1],
+        ]
+    )
+    logical[-1] = 5  # The padded row would hit a legitimate page if visited.
+    logical = expand_page_rows(logical).to(device)
+    hot_table = torch.arange(1, hot_slots // block + 1, dtype=torch.int32, device=device).unsqueeze(0)
+    requests = torch.zeros(rows, dtype=torch.int32, device=device)
+    states = torch.zeros(1, dtype=torch.int32, device=device)
+    source = torch.tensor([[1, 2, 3, 4, 5]], dtype=torch.int32, device=device)
+    resident = torch.tensor([[resident_page, 0, 0, 0, 0]], dtype=torch.int32, device=device)
+    valid = torch.tensor([valid_rows], dtype=torch.int32, device=device)
+
+    # Slot zero holds the first row in Host page two. The eleven misses fill
+    # slots 1..11 in first-reference order. The small case spans two swap rows.
+    refill_host = expand_page_rows(torch.tensor([9, 12, 10, 13, 14, 15, 16, 17, 18, 19, 20], dtype=torch.int32))
+    refill_hot = torch.arange(block + 1, block + 12, dtype=torch.int32)
+    initial_tags = torch.tensor([[2 * block] + [-1] * (hot_slots - 1)], dtype=torch.int32)
+    expected_tags = initial_tags.clone()
+    expected_tags[0, 1:12] = refill_host
+    initial_lru = torch.arange(hot_slots, dtype=torch.int16).unsqueeze(0)
+    expected_lru = torch.cat((initial_lru[:, 12:], initial_lru[:, 1:12], initial_lru[:, :1]), dim=1)
+    raw_resident = resident_page * block
+    expected_output = torch.full((rows, topk), -1, dtype=torch.int32)
+    expected_output[:valid_rows, :8] = torch.tensor(
+        [
+            [raw_resident, -1, block, block + 1, block, block + 2, -1, -1],
+            [block + 1, -1, block + 3, block + 4, block + 5, block, raw_resident + 1, -1],
+            [-1, block + 4, block + 6, block + 7, block + 8, block + 1, -1, raw_resident + 2],
+            [block + 8, block + 9, -1, block + 10, block + 11, raw_resident, block + 3, -1],
+        ]
+    )
+    expected_attention = torch.full((rows, topk), -1, dtype=torch.int32)
+    for row, physical in zip(expected_attention, expected_output):
+        valid_physical = physical[physical >= 0]
+        row[: valid_physical.numel()] = valid_physical // block * attention_stride + valid_physical % block
+    expected_plan = torch.full((rows, topk + 8), -1, dtype=torch.int32)
+    expected_plan[:, topk:] = 0
+    cold_plan = expected_plan.clone()
+    fixture_plan = torch.tensor(
+        [
+            [-1, -1, 9, -1, 12, -1],
+            [-11, 10, 13, 14, -1, -1],
+            [-15, 15, 16, 17, -11, -1],
+            [-19, 18, 19, 20, -1, -12],
+        ]
+    )
+    duplicates = fixture_plan < -1
+    host = expand_page_rows(torch.where(duplicates, -2 - fixture_plan, fixture_plan))
+    cold_plan[:valid_rows, :6] = torch.where(duplicates, -2 - host, host)
+    cold_plan[:valid_rows, topk] = 1
+
+    for mode in ("dual", "compact", "signed") if production else ("dual",):
+        tags = initial_tags.to(device)
+        lru = initial_lru.to(device)
+        emit_signed = mode != "compact"
+        emit_compact = mode != "signed"
+        for warm in (False, True):
+            output = torch.empty_like(logical)
+            attention = torch.full_like(logical, 17)
+            plan_shape = cold_plan.shape if emit_signed else logical.shape
+            plan = torch.full(plan_shape, 17, dtype=torch.int32, device=device)
+            counts = torch.full((rows,), 17, dtype=torch.int32, device=device)
+            swap_counts = torch.full_like(counts, 17) if emit_compact else None
+            swap_host = torch.full_like(logical, 17) if emit_compact else None
+            swap_device = torch.full_like(logical, 17) if emit_compact else None
+            stats = torch.zeros(2, dtype=torch.int64, device=device)
+            errors = torch.zeros((rows, 8), dtype=torch.int32, device=device)
+
+            resolve = _resolve_op().c8 if emit_signed else _resolve_op()
+            resolve(
+                logical,
+                hot_table,
+                requests,
+                states,
+                source,
+                resident,
+                valid,
+                tags,
+                lru,
+                output,
+                plan,
+                errors,
+                attention,
+                counts,
+                swap_host,
+                swap_device,
+                swap_counts,
+                None,
+                stats,
+                host_rows,
+                block,
+                block,
+                block,
+                0,
+                attention_stride,
+                union_rows,
+                resident_attention + block,
+            )
+
+            torch.testing.assert_close(errors.cpu(), torch.zeros_like(errors, device="cpu"))
+            torch.testing.assert_close(output.cpu(), expected_output)
+            torch.testing.assert_close(attention.cpu(), expected_attention)
+            torch.testing.assert_close(counts.cpu(), torch.tensor([5, 6, 6, 6, 0], dtype=torch.int32))
+            torch.testing.assert_close(tags.cpu(), expected_tags)
+            torch.testing.assert_close(lru.cpu(), expected_lru)
+            torch.testing.assert_close(stats.cpu(), torch.tensor([19, 0] if warm else [8, 11], dtype=torch.int64))
+            if emit_signed:
+                torch.testing.assert_close(plan.cpu(), expected_plan if warm else cold_plan)
+            if emit_compact:
+                expected_counts = torch.zeros(rows, dtype=torch.int32)
+                if not warm:
+                    expected_counts[0] = min(topk, len(refill_host))
+                    expected_counts[1] = len(refill_host) - expected_counts[0]
+                torch.testing.assert_close(swap_counts.cpu(), expected_counts)
+                if not warm:
+                    torch.testing.assert_close(swap_host.cpu().flatten()[: len(refill_host)], refill_host)
+                    torch.testing.assert_close(swap_device.cpu().flatten()[: len(refill_hot)], refill_hot)
+            if mode == "dual" and topk == 2048 and not warm:
+                assert_dual_plan_consumers(
+                    (block, attention_stride, resident_page + 1, host_rows),
+                    attention,
+                    plan,
+                    (swap_host, swap_device, swap_counts),
+                    (refill_host, refill_hot),
+                    expected_attention,
+                )
 
 
 @_a5_only
@@ -823,13 +1199,12 @@ def test_hisparse_resolve_residency_empty_state_tables():
 
 
 @requires_npu_graph
-@_arch22_only
+@pytest.mark.usefixtures("resolver")
 @pytest.mark.parametrize(
-    "state_count,mask_dtype,compact,resident_base,cols",
-    [
-        (1, torch.uint8, False, 131073, 9),
-        (4, torch.int32, True, 256, 1024),
-    ],
+    "state_count,mask_dtype,compact,resident_base,cols,topk",
+    [(1, torch.int32, True, 256, 1024, topk) for topk in (515, 2051)]
+    if DEVICE_TYPE == AscendDeviceType.A5
+    else [(1, torch.uint8, False, 131073, 9, 2048), (4, torch.int32, True, 256, 1024, 2048)],
 )
 def test_hisparse_resolve_residency_resident_fast_path_dynamic_graph(
     state_count,
@@ -837,10 +1212,11 @@ def test_hisparse_resolve_residency_resident_fast_path_dynamic_graph(
     compact,
     resident_base,
     cols,
+    topk,
 ):
     """Replay mixed tables with unselected/selected cold pages and padded rows."""
     torch.manual_seed(19)
-    rows, topk, hot, block = 4, 2048, 4096, 128
+    rows, hot, block = 4, 4096, 128
     source_cpu = torch.arange(1, state_count * cols + 1, dtype=torch.int32).view(state_count, cols)
     hot_table = torch.arange(1, state_count * (hot // block) + 1, dtype=torch.int32).view(state_count, -1).npu()
     states_cpu = torch.arange(state_count - 1, -1, -1, dtype=torch.int32)

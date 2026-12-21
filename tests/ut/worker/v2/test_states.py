@@ -14,7 +14,7 @@ from vllm_ascend.worker.v2.states import AscendRequestState
 @pytest.mark.parametrize("dense", [False, True])
 def test_request_state_preserves_dense_history_option(dense):
     """Forward the dense history option to the upstream request state."""
-    counts = np.zeros(2, dtype=np.int32)
+    counts: np.ndarray = np.zeros(2, dtype=np.int32)
     dense_options = []
 
     def current_parent_init(

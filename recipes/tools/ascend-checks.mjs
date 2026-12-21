@@ -117,7 +117,7 @@ export function checkScenario(scenario) {
       if (expectedPD?.connector && config.kv_connector !== expectedPD.connector) {
         add("ASC011", `PD connector is ${config.kv_connector}; expected ${expectedPD.connector}.`, "Check the generated configuration against the Ascend tutorial.", "error", worker.role);
       }
-      const expectedRole = worker.role === "prefill" ? "kv_producer" : "kv_consumer";
+      const expectedRole = (worker.pdRole ?? worker.role) === "prefill" ? "kv_producer" : "kv_consumer";
       if (![expectedRole, "kv_both"].includes(config.kv_role)) {
         add("ASC014", `Invalid ${worker.role} KV role: ${config.kv_role}.`, `Use ${expectedRole} or the connector's documented kv_both mode.`, "error", worker.role);
       }
