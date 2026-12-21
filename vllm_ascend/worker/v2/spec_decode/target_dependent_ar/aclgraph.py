@@ -133,7 +133,7 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
         if spec_cfg is None:
             spec_cfg = getattr(getattr(self, "vllm_config", None), "speculative_config", None)
         uses_dynamic = getattr(spec_cfg, "uses_dynamic_speculative_decoding", None)
-        return bool(uses_dynamic()) if callable(uses_dynamic) else False
+        return (uses_dynamic() is True) if callable(uses_dynamic) else False
 
     def _prune_unreachable_dynamic_k_capture_descs(self, *, specialize_width: bool = True) -> None:
         """Prune unreachable dynamic-K decode graph descriptors (vLLM #74881).

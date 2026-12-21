@@ -612,7 +612,11 @@ def test_dynamic_k_pruning_respects_alltoall_truncation_and_keeps_piecewise():
     manager.is_draft_model_prefill = False
     manager.max_num_reqs = 8
     manager._capture_descs, manager._decode_descs = _make_decode_descs([1, 4, 8])
-    piecewise_desc = cudagraph_utils.BatchExecutionDescriptor(cg_mode=CUDAGraphMode.PIECEWISE, num_tokens=16)
+    piecewise_desc = cudagraph_utils.BatchExecutionDescriptor(
+        cg_mode=CUDAGraphMode.PIECEWISE,
+        num_tokens=16,
+        num_reqs=16,
+    )
     manager._capture_descs[CUDAGraphMode.PIECEWISE] = [piecewise_desc]
     manager._candidates = {}
     spec_cfg = SimpleNamespace(
