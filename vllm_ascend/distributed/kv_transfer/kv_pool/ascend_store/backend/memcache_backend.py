@@ -12,6 +12,7 @@ from vllm.config import ParallelConfig
 from vllm.logger import logger
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import (
+    QOS_DEFAULT,
     QOS_VALUE_MAX,
     QOS_VALUE_MIN,
     QOS_WARNING_THRESHOLD,
@@ -217,16 +218,15 @@ def make_full_key(
 
 
 def _inject_device_ub_qos(extra_config: dict[str, Any] | None) -> None:
-    """Inject the QoS from kv_connector_extra_config into MF_DEVICE_UB_QOS.
-
-    The QoS is parsed from the connector's extra_config passed by the pool
-    worker; the call is a no-op when no QoS is configured. An explicit
-    extra-config value overrides a value already present in the environment.
-    """
-    qos = parse_qos_from_extra_config(extra_config)
-    if qos is None:
+    """Use the worker connector priority, then the environment, then the pool default."""
+    if extra_config is None:  # Scheduler client
         return
+    qos = parse_qos_from_extra_config(extra_config)
     current = os.getenv("MF_DEVICE_UB_QOS")
+    if qos is None:
+        if current and current.strip():
+            return
+        qos = QOS_DEFAULT
     if current is not None and current.strip() and current.strip() != str(qos):
         logger.warning(
             "Overriding MF_DEVICE_UB_QOS=%s with qos=%s from kv_connector_extra_config.",
@@ -234,7 +234,7 @@ def _inject_device_ub_qos(extra_config: dict[str, Any] | None) -> None:
             qos,
         )
     os.environ["MF_DEVICE_UB_QOS"] = str(qos)
-    logger.info("Injected MF_DEVICE_UB_QOS=%d from kv_connector_extra_config.", qos)
+    logger.info("Injected MF_DEVICE_UB_QOS=%d.", qos)
 
 
 def _make_session_replicate_config(session_ids: list[str]) -> Any:

@@ -16,6 +16,7 @@ from vllm_ascend.ascend_config import KVPPConfig
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
     resolve_backend,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import BatchResultShapeError
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import (
     get_sharded_mamba_group_ids,
 )
@@ -536,9 +537,14 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
                 return [False] * len(keys_by_block)
             readable = [status == 1 for status in existence_statuses]
         else:
-            readable = self.store_scheduler.batch_is_readable(all_keys)
-            if len(readable) != len(all_keys) or any(type(state) is not bool for state in readable):
-                raise RuntimeError("Layerwise readability probe returned invalid results")
+            try:
+                readable = self.store_scheduler.batch_is_readable(all_keys)
+            except BatchResultShapeError as exc:
+                logger.error("Invalid readability results for %d keys, treating as misses: %s", len(all_keys), exc)
+                return [False] * len(keys_by_block)
+            if readable is None or len(readable) != len(all_keys) or any(type(state) is not bool for state in readable):
+                logger.error("Invalid layerwise readability results for %d keys, treating as misses", len(all_keys))
+                return [False] * len(keys_by_block)
 
         block_hits = []
         offset = 0
