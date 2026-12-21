@@ -17,7 +17,6 @@
 # This file is a part of the vllm-ascend project.
 #
 
-from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
@@ -35,7 +34,7 @@ from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.attention.utils import apply_prefill_as_decode_mask, has_requests_to_run_as_prefill
 from vllm_ascend.ops.rotary_embedding import update_cos_sin
-from vllm_ascend.utils import get_max_replicated_pcp_prefill
+from vllm_ascend.utils import is_pd_decode_recompute_scheduler_enabled
 from vllm_ascend.worker.v2.attn_utils import build_attn_state
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
 
@@ -236,17 +235,23 @@ class AscendPCPManager(PCPManager):
 
         Request lifecycle state remains in ``is_prefilling_np``. The separate
         mask controls graph dispatch and PCP partitioning for every attention
-        backend, without making a fresh one-token prompt use decode.
-        This classification only applies to PCP-only decode request sharding.
+        backend. Fresh prompts normally stay on the prefill path.
+        A PD consumer recomputes the last prompt token as decode, so DCP
+        must replicate that query before attention splits the local batch.
         """
-        if batch_state is None or not self.shard_decode_requests or not batch_state.has_prefill:
+        if batch_state is None or not batch_state.has_prefill:
+            return batch_state
+        pd_recompute = self.dcp_world_size > 1 and is_pd_decode_recompute_scheduler_enabled(self.vllm_config)
+        if not self.shard_decode_requests and not pd_recompute:
             return batch_state
 
         num_new_tokens = batch_state.num_scheduled_tokens
         num_draft_tokens = getattr(batch_state, "num_draft_tokens_np", None)
         if num_draft_tokens is not None:
             num_new_tokens = num_new_tokens - num_draft_tokens
-        one_token_ext = (num_new_tokens == 1) & (batch_state.num_computed_prefill_tokens_np > 0)
+        one_token_ext = num_new_tokens == 1
+        if not pd_recompute:
+            one_token_ext &= batch_state.num_computed_prefill_tokens_np > 0
         prefill_runs_as_decode = batch_state.is_prefilling_np & one_token_ext
         if not prefill_runs_as_decode.any():
             return batch_state
@@ -264,52 +269,15 @@ class AscendPCPManager(PCPManager):
         """
         self._dispatch_prefill_runs_as_decode_np = getattr(batch_state, "prefill_runs_as_decode_np", None)
 
-    # TODO: Move PCP+DCP short-prefill replication and tail balancing into upstream
-    # vLLM's PCPManager. Remove both overrides once all supported versions include it.
+    # TODO: Remove this override once all supported vLLM versions handle
+    # empty PCP chunks without replicating prefills under DCP.
     def replicated_requests(self, num_scheduled_tokens: np.ndarray, is_prefilling: np.ndarray) -> np.ndarray:
-        if self.dcp_world_size <= 1:
-            return super().replicated_requests(num_scheduled_tokens, is_prefilling)
-
-        pcp_size = self.pcp_world_size
-        query_lens = np.asarray(num_scheduled_tokens, dtype=np.int64)
-        # Below 3P tokens, only a length of 2P gives every rank a full head
-        # chunk and at least one tail token.
-        lacks_tail = (query_lens <= get_max_replicated_pcp_prefill(pcp_size)) & (query_lens != 2 * pcp_size)
-        return ~np.asarray(is_prefilling, dtype=np.bool_) | lacks_tail
-
-    def _iter_rank_chunks(
-        self, rank: int, num_scheduled_tokens: np.ndarray, is_prefilling: np.ndarray
-    ) -> Iterator[tuple[int, int, int]]:
-        if self.dcp_world_size <= 1:
-            yield from super()._iter_rank_chunks(rank, num_scheduled_tokens, is_prefilling)
-            return
-
-        pcp_size = self.pcp_world_size
-        num_chunks = 2 * pcp_size
-        tail_index = pcp_size - 1 - rank
-        replicated = self.replicated_requests(num_scheduled_tokens, is_prefilling)
-        for req_idx, num_tokens in enumerate(num_scheduled_tokens):
-            query_len = int(num_tokens)
-            if query_len == 0:
-                continue
-            if replicated[req_idx]:
-                yield req_idx, 0, query_len
-                continue
-
-            head_len = (query_len + num_chunks - 1) // num_chunks
-            yield req_idx, rank * head_len, head_len
-            if (num_chunks - 1) * head_len < query_len:
-                # All fixed-width chunks exist. Keep the original DualChunkSwap layout.
-                tail_offset = (pcp_size + tail_index) * head_len
-                tail_len = min(head_len, query_len - tail_offset)
-            else:
-                # Balance only the tails. Each rank keeps a full head so sparse
-                # attention charges the same two head-width chunks on every rank.
-                heads_end = pcp_size * head_len
-                tail_width, extra = divmod(query_len - heads_end, pcp_size)
-                tail_offset = heads_end + tail_index * tail_width + min(tail_index, extra)
-                tail_len = tail_width + int(tail_index < extra)
-            yield req_idx, tail_offset, tail_len
+        # Upstream replicates short prefills because empty chunks can give
+        # the sparse MLA indexer different local row counts and DCP gather
+        # plans across ranks. Ascend plans KV gathers from the global batch,
+        # so even ranks with no local queries participate. Only decode needs
+        # replicated queries.
+        return ~np.asarray(is_prefilling, dtype=np.bool_)
 
     def get_num_tokens_for_dispatch(
         self,
