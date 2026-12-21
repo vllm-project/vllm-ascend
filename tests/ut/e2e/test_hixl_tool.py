@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 import yaml
 
-from tests.e2e.common.single_node.hixl_tool import prepare_pd_commands
+from tests.e2e.common.single_node.pd_hixl_tool import prepare_pd_commands
 
 
 class TestHixlTool(unittest.TestCase):
