@@ -19,6 +19,7 @@ import copy
 import tempfile
 import time
 import unittest
+from array import array
 from contextlib import ExitStack
 from dataclasses import replace
 from threading import Lock
@@ -1342,17 +1343,20 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
         )
         scheduler._unfinished_requests["turn-2"] = (request, [[0, 1]])
         # scheduled_new_reqs carries NewRequestData, which has no session_id.
-        new_request = NewRequestData(
+        request_fields = dict(
             req_id="turn-2",
             prompt_token_ids=list(range(32)),
             mm_features=[],
             sampling_params=None,
             pooling_params=None,
-            block_ids=([0, 1],),
             num_computed_tokens=0,
             lora_request=None,
-            prefill_token_ids=None,
+            prefill_token_ids=list(range(32)),
         )
+        if vllm_version_is("0.35.0"):
+            new_request = NewRequestData(**request_fields, block_ids=([0, 1],))
+        else:
+            new_request = NewRequestData(**request_fields, packed_block_ids=(array("i", [0, 1]),))
         output = MagicMock(num_scheduled_tokens={"turn-2": 32})
 
         scheduler._process_new_request(new_request, output, force_skip_save=False)

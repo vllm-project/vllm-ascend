@@ -37,6 +37,7 @@ from vllm_ascend.core.kv_cache_interface import (
     AscendSFAIndexerCacheSpec,
     register_ascend_kv_cache_specs,
 )
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2 import attn_utils
 
 
@@ -614,7 +615,21 @@ def test_specialized_or_incompatible_layouts_route_to_legacy_allocator(monkeypat
     monkeypatch.setattr(attn_utils, "_reshape_kv_cache_v2", lambda **kw: kw["kv_cache_raw_tensors"])
 
     sizes = [get_group_layout(group).block_size for group in config.kv_cache_groups]
-    assert attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), layout, sizes) is legacy.return_value
+    caches = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), layout, sizes)
+    if vllm_version_is("0.35.0"):
+        assert caches is legacy.return_value
+    else:
+        from vllm.v1.kv_cache_interface import KVCacheViews
+
+        assert isinstance(caches, KVCacheViews)
+        assert caches == legacy.return_value
+        assert caches.kernel_block_sizes == tuple(sizes)
+        with pytest.raises(NotImplementedError, match="unified Ascend KV cache"):
+            _ = caches.memory
+        caches["layer"] = torch.empty(1)
+        caches.clear()
+        assert not caches
+        caches.clear()
     legacy.assert_called_once()
 
 
