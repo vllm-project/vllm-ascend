@@ -247,7 +247,8 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
                 get_current_vllm_config().scheduler_config.max_num_batched_tokens,
             )
             self.embedding_tp_capacity = self.embedding_tp_max_capacity
-            if _embedding_tp_decode_only():
+            self.embedding_tp_decode_only = _embedding_tp_decode_only()
+            if self.embedding_tp_decode_only:
                 # Static span = decode ceiling: the one shape every rank -
                 # including idle DP shards joining via capacity-sized dummy
                 # calls - can predict without communicating. Graph replay
@@ -429,7 +430,7 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
             # Boot-only oversize is group-uniform, so a decode-only engine
             # stretches for that call; a prefill-capable engine's oversize
             # is a real bug, not a startup phase.
-            if not _embedding_tp_decode_only():
+            if not self.embedding_tp_decode_only:
                 raise ValueError(
                     f"embedding exchange span {exchange_tokens} must cover {num_tokens} tokens "
                     f"and fit the static capacity {capacity}."
