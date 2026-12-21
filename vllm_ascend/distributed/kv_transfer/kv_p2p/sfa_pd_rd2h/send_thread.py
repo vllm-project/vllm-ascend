@@ -6,6 +6,7 @@ from __future__ import annotations
 import queue
 import threading
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any
 
@@ -34,6 +35,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.protocol import (
 )
 
 THREAD_SHUTDOWN_TIMEOUT_SECONDS = 5.0
+PD_READ_TIMEOUT_SECONDS = 300.0
 
 
 @dataclass
@@ -77,9 +79,11 @@ class MembPullSendingThread(threading.Thread):
         ready_event: threading.Event,
         state: ProducerSendState,
         device_id: int,
+        pd_read_timeout_s: float = PD_READ_TIMEOUT_SECONDS,
     ) -> None:
         super().__init__(daemon=True, name="SfaPDMembPullSendingThread")
         self.timeout = 100.0
+        self.pd_read_timeout_s = pd_read_timeout_s
         self._mf_meta_sent_paths: set[str] = set()
         self._peer_engine_ids: dict[str, str | None] = {}
         self._state = state
@@ -92,8 +96,10 @@ class MembPullSendingThread(threading.Thread):
         self._dealers: dict[str, Any] = {}
         self._stopped = False
         self.startup_error: BaseException | None = None
+        self._pending_lock = threading.RLock()
         self._pending_reads_by_layer: dict[int, int] = {}
         self._pending_read_paths_by_layer: dict[int, set[str]] = {}
+        self._pending_read_start_times: dict[int, float] = {}
         num_storage_slots = (
             max(
                 (slot for slots in state.layer_storage_slots.values() for slot in slots),
@@ -140,7 +146,8 @@ class MembPullSendingThread(threading.Thread):
         changed |= not known and remote_engine_id is not None and path in self._mf_meta_sent_paths
         if changed:
             self._drain_read_replies(msgspec.msgpack.Decoder(type=tuple))
-            peer_layers = [layer for layer, paths in self._pending_read_paths_by_layer.items() if path in paths]
+            with getattr(self, "_pending_lock", nullcontext()):
+                peer_layers = [layer for layer, paths in self._pending_read_paths_by_layer.items() if path in paths]
             if peer_layers:
                 error = "SFAPD Decode process changed with outstanding KV reads; refusing storage reuse"
                 for layer_idx in peer_layers:
@@ -199,6 +206,8 @@ class MembPullSendingThread(threading.Thread):
                 try:
                     if self._dealers:
                         self._drain_read_replies(decoder)
+                    else:
+                        self._check_pending_read_timeouts()
                 except Exception as e:
                     logger.error("MembPull read-reply drain error: %s: %s", type(e).__name__, e)
         except BaseException as error:
@@ -210,10 +219,10 @@ class MembPullSendingThread(threading.Thread):
                 if thread_error is not None
                 else "send thread stopped before D completed all pending reads"
             )
-            for layer_idx in list(self._pending_reads_by_layer):
-                self._record_layer_error(layer_idx, pending_error)
-                self._pending_reads_by_layer.pop(layer_idx, None)
-                self._signal_layer_done(layer_idx)
+            with getattr(self, "_pending_lock", nullcontext()):
+                pending_layers = list(self._pending_reads_by_layer)
+            for layer_idx in pending_layers:
+                self._fail_layer(layer_idx, pending_error)
             while True:
                 try:
                     draft_kv_task = self.dspark_draft_kv_queue.get_nowait()
@@ -333,9 +342,10 @@ class MembPullSendingThread(threading.Thread):
 
     def mark_layer_pending(self, layer_idx: int) -> None:
         """Close all gates protecting storage written by ``layer_idx``."""
-        for slot_id in self._state.layer_storage_slots.get(layer_idx, ()):
-            self.storage_send_done_events[slot_id].clear()
-            self._storage_read_errors.pop(slot_id, None)
+        with getattr(self, "_pending_lock", nullcontext()):
+            for slot_id in self._state.layer_storage_slots.get(layer_idx, ()):
+                self.storage_send_done_events[slot_id].clear()
+                self._storage_read_errors.pop(slot_id, None)
 
     def _process_send_task(self, send_task: SendTask, encoder: msgspec.msgpack.Encoder) -> None:
         layer_idx = send_task.layer_idx
@@ -431,11 +441,16 @@ class MembPullSendingThread(threading.Thread):
                 if path not in self._mf_meta_sent_paths:
                     self._send_mf_meta(path, dealer, encoder)
                 endpoint_dealers[endpoint] = dealer
-            self.mark_layer_pending(layer_idx)
-            self._pending_reads_by_layer[layer_idx] = len(endpoint_payloads)
-            self._pending_read_paths_by_layer[layer_idx] = {
-                make_zmq_path("tcp", *endpoint) for endpoint in endpoint_payloads
-            }
+            with getattr(self, "_pending_lock", nullcontext()):
+                self.mark_layer_pending(layer_idx)
+                self._pending_reads_by_layer[layer_idx] = len(endpoint_payloads)
+                self._pending_read_paths_by_layer[layer_idx] = {
+                    make_zmq_path("tcp", *endpoint) for endpoint in endpoint_payloads
+                }
+                start_times = getattr(self, "_pending_read_start_times", None)
+                if start_times is None:
+                    start_times = self._pending_read_start_times = {}
+                start_times[layer_idx] = time.monotonic()
             # Contributor identity is a P-rank attribute, identical for every
             # request this rank sends; read it once from any request meta.
             any_meta = next(iter(send_task.send_request.values()))
@@ -533,38 +548,72 @@ class MembPullSendingThread(threading.Thread):
                         error,
                     )
                     self._complete_peer_read(path, layer_idx, str(error))
+        self._check_pending_read_timeouts()
+
+    def _check_pending_read_timeouts(self) -> None:
+        timeout_s = getattr(self, "pd_read_timeout_s", PD_READ_TIMEOUT_SECONDS)
+        if timeout_s is None or timeout_s <= 0:
+            return
+        now = time.monotonic()
+        expired: list[tuple[int, float, list[str]]] = []
+        with getattr(self, "_pending_lock", nullcontext()):
+            start_times = getattr(self, "_pending_read_start_times", None)
+            if not start_times:
+                return
+            for layer_idx, start_time in list(start_times.items()):
+                elapsed = now - start_time
+                if elapsed >= timeout_s:
+                    pending_paths = sorted(self._pending_read_paths_by_layer.get(layer_idx, ()))
+                    expired.append((layer_idx, elapsed, pending_paths))
+        for layer_idx, elapsed, pending_paths in expired:
+            error = (
+                f"Timed out waiting for D to read layer {layer_idx} after {elapsed:.1f}s "
+                f"(timeout={timeout_s:.1f}s, pending_peers={pending_paths})"
+            )
+            logger.error("MembPull P read timed out: %s", error)
+            self._fail_layer(layer_idx, error)
 
     def _complete_peer_read(self, path: str, layer_idx: int, error: str | None = None) -> None:
-        paths = self._pending_read_paths_by_layer.get(layer_idx)
-        if paths is None or path not in paths:
-            logger.debug("MembPull P ignoring stale/duplicate read reply: layer=%s, endpoint=%s", layer_idx, path)
-            return
-        paths.remove(path)
-        if error is not None:
-            self._record_layer_error(layer_idx, error)
-        self._signal_layer_done(layer_idx)
+        with getattr(self, "_pending_lock", nullcontext()):
+            paths = self._pending_read_paths_by_layer.get(layer_idx)
+            if paths is None or path not in paths:
+                logger.debug("MembPull P ignoring stale/duplicate read reply: layer=%s, endpoint=%s", layer_idx, path)
+                return
+            paths.remove(path)
+            if error is not None:
+                self._record_layer_error(layer_idx, error)
+            self._signal_layer_done(layer_idx)
 
     def _signal_layer_done(self, layer_idx: int) -> None:
-        pending = self._pending_reads_by_layer.get(layer_idx)
-        if pending is not None:
-            if pending > 1:
-                self._pending_reads_by_layer[layer_idx] = pending - 1
-                return
-            self._pending_reads_by_layer.pop(layer_idx, None)
-        self._pending_read_paths_by_layer.pop(layer_idx, None)
-        for slot_id in self._state.layer_storage_slots.get(layer_idx, ()):
-            self.storage_send_done_events[slot_id].set()
+        with getattr(self, "_pending_lock", nullcontext()):
+            pending = self._pending_reads_by_layer.get(layer_idx)
+            if pending is not None:
+                if pending > 1:
+                    self._pending_reads_by_layer[layer_idx] = pending - 1
+                    return
+                self._pending_reads_by_layer.pop(layer_idx, None)
+            self._pending_read_paths_by_layer.pop(layer_idx, None)
+            start_times = getattr(self, "_pending_read_start_times", None)
+            if start_times is not None:
+                start_times.pop(layer_idx, None)
+            for slot_id in self._state.layer_storage_slots.get(layer_idx, ()):
+                self.storage_send_done_events[slot_id].set()
         logger.debug("MembPull P layer send complete: layer=%d", layer_idx)
 
     def _fail_layer(self, layer_idx: int, error: str) -> None:
-        self._pending_reads_by_layer.pop(layer_idx, None)
-        self._pending_read_paths_by_layer.pop(layer_idx, None)
-        self._record_layer_error(layer_idx, error)
-        self._signal_layer_done(layer_idx)
+        with getattr(self, "_pending_lock", nullcontext()):
+            self._pending_reads_by_layer.pop(layer_idx, None)
+            self._pending_read_paths_by_layer.pop(layer_idx, None)
+            start_times = getattr(self, "_pending_read_start_times", None)
+            if start_times is not None:
+                start_times.pop(layer_idx, None)
+            self._record_layer_error(layer_idx, error)
+            self._signal_layer_done(layer_idx)
 
     def _record_layer_error(self, layer_idx: int, error: str) -> None:
-        for slot_id in self._state.layer_storage_slots.get(layer_idx, ()):
-            self._storage_read_errors[slot_id] = error
+        with getattr(self, "_pending_lock", nullcontext()):
+            for slot_id in self._state.layer_storage_slots.get(layer_idx, ()):
+                self._storage_read_errors[slot_id] = error
 
     def get_storage_send_event(self, slot_id: int) -> threading.Event | None:
         if 0 <= slot_id < len(self.storage_send_done_events):
@@ -572,4 +621,5 @@ class MembPullSendingThread(threading.Thread):
         return None
 
     def get_storage_error(self, slot_id: int) -> str | None:
-        return self._storage_read_errors.get(slot_id)
+        with getattr(self, "_pending_lock", nullcontext()):
+            return self._storage_read_errors.get(slot_id)
