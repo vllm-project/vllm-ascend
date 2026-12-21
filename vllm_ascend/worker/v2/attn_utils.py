@@ -86,7 +86,6 @@ from vllm_ascend.core.kv_cache_interface import (
     AscendSFAIndexerCacheSpec,
     get_shared_backing_layers,
 )
-from vllm_ascend.core.kv_cache_placement import get_kvpp_allocation_plan
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import KV_CACHE_BUFFER_ALIGNMENT
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     allocate_cache_backing,
@@ -1628,7 +1627,7 @@ def _can_use_unified_kv_cache(
 ) -> bool:
     """Return whether ``allocate_kv_cache_main`` should route through ``unified_allocate_kv_cache``."""
     model_type = getattr(getattr(vllm_config.model_config, "hf_text_config", None), "model_type", None)
-    if model_type not in _UNIFIED_KV_CACHE_MODEL_TYPES and get_kvpp_allocation_plan(kv_cache_config) is None:
+    if model_type not in _UNIFIED_KV_CACHE_MODEL_TYPES:
         return can_use_unified_kv_cache(vllm_config, kv_cache_config.kv_cache_groups)
     layer_specs = _get_layer_kv_cache_specs(kv_cache_config)
     if any(getattr(spec, "store_on_host", False) for spec in layer_specs.values()):
@@ -1672,12 +1671,6 @@ def allocate_kv_cache_main(
             attn_groups=attn_groups,
             shared_layers=shared_layers,
         )
-
-    additional_config = getattr(vllm_config, "additional_config", None) or {}
-    if get_kvpp_allocation_plan(kv_cache_config) is not None or (
-        additional_config.get("enable_kvpp") and KVPPConfig.from_vllm_config(vllm_config).size > 1
-    ):
-        raise ValueError("KVPP requires unified KV cache allocation.")
 
     raw_tensors = _allocate_kv_cache(
         kv_cache_config,

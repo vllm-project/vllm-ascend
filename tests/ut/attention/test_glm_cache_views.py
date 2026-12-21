@@ -650,40 +650,6 @@ def test_specialized_or_incompatible_layouts_route_to_legacy_allocator(monkeypat
     legacy.assert_called_once()
 
 
-def test_kvpp_plan_rejects_fallback_to_legacy_allocator(monkeypatch):
-    from vllm_ascend.core.kv_cache_placement import apply_kvpp_kv_cache_plan, create_kvpp_cache_allocation_plan
-
-    runtime = _make_glm_runtime(enable_kvpp=True)
-    runtime.speculative_config = None
-    main = AscendMLAAttentionSpec(
-        block_size=4,
-        num_kv_heads=1,
-        head_size=12,
-        num_query_heads=16,
-        dtype=torch.float16,
-        kv_lora_rank=8,
-        qk_rope_head_dim=4,
-        store_on_host=True,
-    )
-    specs = {"main.0": main, "main.1": main}
-    layers = {
-        name: SimpleNamespace(get_attn_backend=lambda: AscendSFABackend, num_heads=1, _kvpp_is_draft=False)
-        for name in specs
-    }
-    runtime.compilation_config = SimpleNamespace(static_forward_context=layers)
-    logical_config = _build_glm_plan(runtime, specs, num_blocks=3)
-    plan = create_kvpp_cache_allocation_plan(runtime, specs, kvpp_rank=0)
-    worker_config = apply_kvpp_kv_cache_plan(logical_config, plan)
-    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
-    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
-
-    sizes = [get_group_layout(group).block_size for group in worker_config.kv_cache_groups]
-    with pytest.raises(ValueError, match="KVPP requires unified KV cache allocation"):
-        attn_utils.allocate_kv_cache_main(worker_config, torch.device("cpu"), KVCacheLayout.LBNHC, sizes)
-    with pytest.raises(ValueError, match="KVPP requires unified KV cache allocation"):
-        attn_utils.allocate_kv_cache_main(logical_config, torch.device("cpu"), KVCacheLayout.LBNHC, sizes)
-
-
 @pytest.mark.parametrize("model_type", ["deepseek_v41", "glm_moe_dsa", "glm5_next_text"])
 def test_unified_models_fail_fast_on_mismatched_descriptor_sizes(monkeypatch, model_type):
     """Unified models must never silently fall back to legacy allocation on invalid descriptors."""
