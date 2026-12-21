@@ -504,6 +504,26 @@ def test_c4_pcp_gather_preserves_packed_bytes(monkeypatch, decode_tokens, actual
     assert torch.equal(actual_slots, expected_slots)
 
 
+@pytest.mark.parametrize("rows", [2, 4])
+def test_pcp_dcp_decode_writes_only_the_replicated_prefix(monkeypatch, rows):
+    indexer = AscendSFAIndexerBackend.__new__(AscendSFAIndexerBackend)
+    indexer.pcp_size = 2
+    indexer.enable_sparse_li_c4 = False
+    indexer._is_pcp_decode_sharded = False
+    key = torch.arange(rows * 4).reshape(rows, 4)
+    scale = torch.arange(rows)
+    slots = torch.arange(rows) + 10
+    metadata = SimpleNamespace(pcp_partitioned=True, slot_mapping=slots, num_decode_tokens=2, num_actual_tokens=2)
+    gather = Mock(side_effect=AssertionError("Replicated decode must not gather"))
+    monkeypatch.setattr(indexer_module, "all_gather_async", gather)
+
+    keys, scales, indices = indexer._gather_cache_inputs(key, scale, metadata)
+    torch.testing.assert_close(keys, key[:2])
+    torch.testing.assert_close(scales, scale[:2])
+    torch.testing.assert_close(indices, slots[:2])
+    gather.assert_not_called()
+
+
 def test_c4_without_pcp_preserves_inputs(monkeypatch):
     indexer = AscendSFAIndexerBackend.__new__(AscendSFAIndexerBackend)
     indexer.pcp_size = 1

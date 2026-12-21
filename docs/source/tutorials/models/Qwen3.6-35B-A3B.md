@@ -28,9 +28,9 @@ Refer to [Feature Guide](../../user_guide/feature_guide/index.md) to get feature
 
 |  Weight Version  | Hardware Requirements | Download Links |
 |------------------|-----------------------|----------------|
-| `Qwen3.6-35B-A3B` (BF16 version) | 1 950DT Products (96GB x 8) node, 1 A3 series (64GB x 16) node, 1 A2 series (64GB x 8) node, or Atlas 300I Duo | [ModelScope](https://www.modelscope.cn/models/Qwen/Qwen3.6-35B-A3B) |
-| `Qwen3.6-35B-A3B-w8a8` (quantized version) | 1 A3 series (64GB x 16) node, 1 A2 series (64GB x 8) node, or Atlas 300I Duo | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.6-35B-A3B-w8a8) |
-| `Qwen3.6-35B-A3B-w4a8c8` (quantized version) | 1 A3 series (64GB x 16) node | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.6-35B-A3B-w4a8c8) |
+| `Qwen3.6-35B-A3B` (BF16 version) | 1 950DT Products (96GB x 8) node, 1 A3 Series (64GB x 16) node, 1 A2 Series (64GB x 8) node, or Atlas 300I Duo | [ModelScope](https://www.modelscope.cn/models/Qwen/Qwen3.6-35B-A3B) |
+| `Qwen3.6-35B-A3B-w8a8` (quantized version) | 1 A3 Series (64GB x 16) node, 1 A2 Series (64GB x 8) node, or Atlas 300I Duo | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.6-35B-A3B-w8a8) |
+| `Qwen3.6-35B-A3B-w4a8c8` (quantized version) | 1 A3 Series (64GB x 16) node | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.6-35B-A3B-w4a8c8) |
 | `Qwen3.6-35B-A3B-w8a8-mxfp8` (quantized version) | 1 950DT Products (96GB x 8) node | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.6-35B-A3B-w8a8-mxfp8) |
 | `Qwen3.6-35B-A3B-w8a8c8-mxfp8` (quantized version) | 1 950DT Products (96GB x 8) node | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.6-35B-A3B-w8a8c8-mxfp8) |
 | `Qwen3.6-35B-A3B-w4a8-mxfp` (quantized version) | 1 950DT Products (96GB x 8) node | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.6-35B-A3B-w4a8-mxfp) |
@@ -47,7 +47,7 @@ It is recommended to download the model weight to the shared directory of multip
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_warning.inc.md" %}
 
-Refer to [using Docker](../../getting_started/installation.md#installation-prebuilt-image) for the complete installation guide.
+Refer to [using Docker](../../getting_started/installation.md#installation-ascend-docker-runtime) for the complete installation guide.
 
 === "950DT Products"
 
@@ -162,7 +162,7 @@ python -c "import vllm, vllm_ascend; print('vllm and vllm_ascend are ready')"
 
 ### 4.2 Source Code Installation
 
-You can also build and install `vllm-ascend` from source. Refer to [set up using Python](../../getting_started/installation.md#installation-existing-cann-install).
+You can also build and install `vllm-ascend` from source. Refer to [set up using Python](../../getting_started/installation.md#installation-software-environment).
 
 !!! note
 
@@ -176,7 +176,7 @@ You can also build and install `vllm-ascend` from source. Refer to [set up using
 
 ### 5.1 Single-Node Online Deployment
 
-Single-node deployment runs both Prefill and Decode on the same node. `Qwen3.6-35B-A3B-w8a8` can be deployed on 1 A3 series (64GB x 16) or 1 A2 series (64GB x 8), or Atlas 300I Duo. `Qwen3.6-35B-A3B-w8a8-mxfp8` can be deployed on a single NPU of a 950DT Products (96GB x 8) node. The quantized versions need `--quantization ascend`.
+Single-node deployment runs both Prefill and Decode on the same node. `Qwen3.6-35B-A3B-w8a8` can be deployed on 1 A3 Series (64GB x 16) or 1 A2 Series (64GB x 8), or Atlas 300I Duo. `Qwen3.6-35B-A3B-w8a8-mxfp8` can be deployed on a single NPU of a 950DT Products (96GB x 8) node. The quantized versions need `--quantization ascend`.
 
 === "950DT Products"
 
@@ -655,6 +655,18 @@ For other deployments, use their configured API port. The Atlas 300I Duo example
       --port 8000
     ```
 
+    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+
+    ```bash
+    LOCAL_SERVICE_IP="<LOCAL_SERVICE_IP>"
+
+    python3 -m coord \
+        --host "${LOCAL_SERVICE_IP}" \
+        --port 8000 \
+        --prefill "${LOCAL_SERVICE_IP}:30060" \
+        --decode "${LOCAL_SERVICE_IP}:30050"
+    ```
+
     Send client requests to `http://<LOCAL_SERVICE_IP>:8000`. The proxy backends use the P and D **HTTP ports**, not the Mooncake KV transfer ports.
 
     Check all three HTTP endpoints, then send a generation request through the proxy:
@@ -703,7 +715,7 @@ For other deployments, use their configured API port. The Atlas 300I Duo example
 
     Create `run_p.sh` inside the A2 container and set its NIC and IP. This service uses device 0, TP=1, DP=1, and HTTP port `30080`.
 
-        ```bash
+    ```bash
     #!/usr/bin/env bash
     set -eo pipefail
 
@@ -821,7 +833,7 @@ For other deployments, use their configured API port. The Atlas 300I Duo example
 
     Create `run_d.sh` inside the same A2 container. Set the same NIC and IP as P. D uses devices 1,2, TP=1, DP=2, and HTTP port `30070`. It is a separate service instance, so no cross-node DP rank or DP RPC port is needed.
 
-        ```bash
+    ```bash
     #!/usr/bin/env bash
     set -eo pipefail
 
@@ -993,7 +1005,7 @@ For other deployments, use their configured API port. The Atlas 300I Duo example
     Before starting:
 
     - Prepare the A3 container and initialize each serving shell as described in [Section 4.1](#41-docker-image-installation). Use an image that supports INT8 KV cache for this checkpoint, and expose dies `0` through `3`.
-    - Follow the [Mooncake component setup](../features/pd_disaggregation_mooncake_single_node.md#4-mooncake-component-preparation). Mount a vLLM-Ascend checkout matching the installed version for the proxy, for example with `-v /path/to/vllm-ascend:/workspace/vllm-ascend`.
+    - Follow the [Mooncake component setup](../features/pd_disaggregation_mooncake_single_node.md#4-mooncake-component-preparation). Mount a vLLM Ascend checkout matching the installed version for the proxy, for example with `-v /path/to/vllm-ascend:/workspace/vllm-ascend`.
     - Replace `<LOCAL_SERVICE_IP>` with the service IP. In the worker scripts, set `<SERVICE_NETWORK_INTERFACE>` to the interface that owns this IP inside the container.
     - Download the W4A8C8 checkpoint from [Section 3.1](#31-model-weight) and set `<YOUR_MODEL_PATH>` in both launchers to the same checkpoint directory inside the container. For example, download it under `/root/.cache/`, which the A3 Docker command in [Section 4.1](#41-docker-image-installation) mounts into the container. To download from ModelScope at launch, set `model` to `Eco-Tech/Qwen3.6-35B-A3B-w4a8c8` instead and ensure the container can reach ModelScope.
 
@@ -1157,7 +1169,7 @@ For other deployments, use their configured API port. The Atlas 300I Duo example
 
     #### Proxy and Functional Verification {: #52-a3-proxy-and-functional-verification }
 
-    Save the following as `run_proxy.sh` and run it from the vLLM-Ascend repository root in a separate terminal. The script checks that all four HTTP endpoints respond before starting the proxy on port `8000`. Confirm that each response lists `qwen3.6-35b`. If a probe fails, wait for the worker to become ready and rerun the script.
+    Save the following as `run_proxy.sh` and run it from the vLLM Ascend repository root in a separate terminal. The script checks that all four HTTP endpoints respond before starting the proxy on port `8000`. Confirm that each response lists `qwen3.6-35b`. If a probe fails, wait for the worker to become ready and rerun the script.
 
     ```bash
     #!/usr/bin/env bash
@@ -1181,6 +1193,19 @@ For other deployments, use their configured API port. The Atlas 300I Duo example
         --decoder-ports 30050 30051
     ```
 
+    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+
+    ```bash
+    local_ip="<LOCAL_SERVICE_IP>"
+
+    python3 -m coord \
+        --host "${local_ip}" \
+        --port 8000 \
+        --prefill "${local_ip}:30060" \
+        --prefill "${local_ip}:30061" \
+        --decode "${local_ip}:30050,30051"
+    ```
+
     Send a short request through the proxy:
 
     ```bash
@@ -1192,7 +1217,7 @@ For other deployments, use their configured API port. The Atlas 300I Duo example
 
     Check that the response contains generated text and inspect the Prefill and Decode logs for a successful Mooncake KV transfer.
 
-    **Key settings in this example**
+    **Key settings in this example:**
 
     - Adjust the ratio of Prefill instances to Decode replicas to suit your workload. Start with DP1 for each independent Prefill instance and DP2 for each Decode group.
     - Use `PIECEWISE` graph mode for Prefill and `FULL_DECODE_ONLY` for Decode.
@@ -1202,15 +1227,15 @@ For other deployments, use their configured API port. The Atlas 300I Duo example
 
 ### 5.3 Pooled Prefill-Decode Disaggregation {: #53-pooled-prefill-decode-disaggregation }
 
-Add a shared MemCache DRAM KV cache pool to the ordinary PD deployment for your hardware. Prefill (P) looks up and stores reusable prefixes through AscendStore. Decode (D) pulls the current request's KV from P through `MooncakeConnectorV2`.
+Add a shared Memcache DRAM KV cache pool to the ordinary PD deployment for your hardware. Prefill (P) looks up and stores reusable prefixes through AscendStore. Decode (D) pulls the current request's KV from P through `MooncakeConnectorV2`.
 
 <a id="541-prepare-memcache"></a>
 
-#### 5.3.1 Prepare MemCache {: #531-prepare-memcache }
+#### 5.3.1 Prepare Memcache {: #531-prepare-memcache }
 
-Both examples run on one host. A3 runs P, D, the standalone LocalService, and MetaService in one container. 950DT uses two host-networked serving containers and runs MetaService in the Prefill container. Prepare the container using the [A3](#52-a3-series) or [950DT](#52-950dt-products) tab in Section 5.2, then check the hardware requirements in the corresponding tab below. Use the same checkpoint revision and tokenizer for P and D. Check that the selected vLLM Ascend image has compatible MemCache and MemFabric packages, each at least version 1.3.0.
+Both examples run on one host. A3 runs P, D, the standalone LocalService, and MetaService in one container. 950DT uses two host-networked serving containers and runs MetaService in the Prefill container. Prepare the container using the [A3](#52-a3-series) or [950DT](#52-950dt-products) tab in Section 5.2, then check the hardware requirements in the corresponding tab below. Use the same checkpoint revision and tokenizer for P and D. Check that the selected vLLM Ascend image has compatible Memcache and MemFabric packages, each at least version 1.3.0.
 
-If either package is missing, follow the software installation step in the [MemCache deployment guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend) using the Python environment that runs `vllm`. Ensure that `/etc/hccn.conf` and the host Ascend driver directory are available in the container. Check that `/usr/local/Ascend/driver/version.info` is readable and that MemFabric supports the driver.
+If either package is missing, follow the software installation step in the [Memcache deployment guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend) using the Python environment that runs `vllm`. Ensure that `/etc/hccn.conf` and the host Ascend driver directory are available in the container. Check that `/usr/local/Ascend/driver/version.info` is readable and that MemFabric supports the driver.
 
 Choose an absolute `<MEMCACHE_CONFIG_DIR>` inside the container for `memcache-env.sh` and the configuration files in the tab for your hardware. Save the environment settings below as `memcache-env.sh`. Set each library path to the corresponding package's `Location` from `pip show` plus `/memcache_hybrid/lib` or `/memfabric_hybrid/lib`. Source this file when starting MetaService, the A3 standalone pool provider, and the vLLM workers to load the libraries and use the same `PYTHONHASHSEED`.
 
@@ -1235,7 +1260,7 @@ export PYTHONHASHSEED=0
 
 !!! note "Check host huge pages if pooling stalls"
 
-    On A3 and 950DT (A5), if MemCache DRAM initialization stalls in the standalone LocalService or in a P/D worker, check the host kernel log for repeated `alloc_contig_range ... PFNs busy` messages. On each affected host, check the reserved 1 GiB HugeTLB pages. The following example assumes NUMA nodes 0–7.
+    On A3 and 950DT products, if Memcache DRAM initialization stalls in the standalone LocalService or in a P/D worker, check the host kernel log for repeated `alloc_contig_range ... PFNs busy` messages. On each affected host, check the reserved 1 GiB HugeTLB pages. The following example assumes NUMA nodes 0–7.
 
     ```bash
     for n in 0 1 2 3 4 5 6 7; do
@@ -1244,7 +1269,7 @@ export PYTHONHASHSEED=0
     done
     ```
 
-    To test with preallocated huge pages, run the following command on the host before starting the processes that allocate memory for the MemCache pool. Use root privileges and adjust the node IDs and page count to fit the host. Writing `32` to `nr_hugepages` sets the target total to 32 pages per selected node (32 GiB per node, or 256 GiB across eight nodes). Check the current count first and leave enough memory for the MemCache provider, vLLM, and the operating system. [Linux HugeTLB documentation](https://docs.kernel.org/admin-guide/mm/hugetlbpage.html#per-node-hugepages-attributes)
+    To test with preallocated huge pages, run the following command on the host before starting the processes that allocate memory for the Memcache pool. Use root privileges and adjust the node IDs and page count to fit the host. Writing `32` to `nr_hugepages` sets the target total to 32 pages per selected node (32 GiB per node, or 256 GiB across eight nodes). Check the current count first and leave enough memory for the Memcache provider, vLLM, and the operating system. [Linux HugeTLB documentation](https://docs.kernel.org/admin-guide/mm/hugetlbpage.html#per-node-hugepages-attributes)
 
     ```bash
     for n in 0 1 2 3 4 5 6 7; do
@@ -1258,14 +1283,14 @@ export PYTHONHASHSEED=0
 
     This tab extends the W8A8 MXFP8 950DT deployment in [Section 5.2](#52-950dt-products).
 
-    | Service | Physical NPU | TP | DP | HTTP port | Mooncake KV port | MemCache lookup |
+    | Service | Physical NPU | TP | DP | HTTP port | Mooncake KV port | Memcache lookup |
     | ------- | ------------ | -- | -- | --------- | ---------------- | --------------- |
     | Prefill | 0 | 1 | 1 | 30060 | 55440 | Enabled |
     | Decode | 1 | 1 | 1 | 30050 | 56460 | Disabled |
 
     ##### Start MetaService {: #53-950dt-start-metaservice }
 
-    The two 950DT containers use host networking. Replace `<META_SERVICE_IP>` with `127.0.0.1` in both INI files. For separate network namespaces, use an IP address on the MetaService host that both P and D containers can reach. Apply it in `mmc-meta.conf`, every `mmc-local.conf`, and the readiness check below. See the [MemCache deployment guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend) for network and transport requirements. Use free ports for MetaService (`55037`), ConfigStore (`56037`), and metrics (`58037`). If you change a port, update the corresponding endpoint in the INI files and the readiness check.
+    The two 950DT containers use host networking. Replace `<META_SERVICE_IP>` with `127.0.0.1` in both INI files. For separate network namespaces, use an IP address on the MetaService host that both P and D containers can reach. Apply it in `mmc-meta.conf`, every `mmc-local.conf`, and the readiness check below. See the [Memcache deployment guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend) for network and transport requirements. Use free ports for MetaService (`55037`), ConfigStore (`56037`), and metrics (`58037`). If you change a port, update the corresponding endpoint in the INI files and the readiness check.
 
     Save the following as `mmc-meta.conf` in `<MEMCACHE_CONFIG_DIR>` on the MetaService side.
 
@@ -1304,7 +1329,7 @@ export PYTHONHASHSEED=0
 
     Prepare the Prefill and Decode containers, service NIC and IP, and Pull proxy as described in the [950DT tab of Section 5.2](#52-950dt-products). Place the configuration files and `memcache-env.sh` in a host directory mounted at the same path in both containers. Use the same `Eco-Tech/Qwen3.6-35B-A3B-w8a8-mxfp8` checkpoint and tokenizer on both sides.
 
-    This example uses `device_urma` for UB. Follow the 950DT container and UB prerequisites in the [MemCache deployment guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend). These include exposing `/dev/ummu` and `/dev/uburma` and mounting `/usr/bin/urma_admin`, `/lib/route.conf`, and `/etc/hccl_rootinfo.json`.
+    This example uses `device_urma` for UB. Follow the 950DT container and UB prerequisites in the [Memcache deployment guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend). These include exposing `/dev/ummu` and `/dev/uburma` and mounting `/usr/bin/urma_admin`, `/lib/route.conf`, and `/etc/hccl_rootinfo.json`.
 
     Save the following as `mmc-local.conf` in the configuration directory for both P and D. Replace `<META_SERVICE_IP>` with the address chosen in [Start MetaService](#53-950dt-start-metaservice) above. The AscendStore workers initialize LocalService inside vLLM.
 
@@ -1420,16 +1445,16 @@ export PYTHONHASHSEED=0
 
     Reuse the [A3 deployment in Section 5.2](#52-a3-series), including the W4A8C8 checkpoint, INT8 KV cache, device assignments, parallelism, and proxy. The two independent Prefill instances each use TP1/DP1. The two Decode ranks form one TP1/DP2 group and share DP RPC port `39550`.
 
-    | Role | Die | TP | DP rank | HTTP port | Mooncake KV base port | MemCache lookup |
+    | Role | Die | TP | DP rank | HTTP port | Mooncake KV base port | Memcache lookup |
     | --- | --- | --- | --- | --- | --- | --- |
     | Prefill 0 | 0 | 1 | 0 (independent DP1 instance) | 30060 | 55440 | Enabled |
     | Prefill 1 | 1 | 1 | 0 (independent DP1 instance) | 30061 | 55540 | Enabled |
     | Decode 0 | 2 | 1 | 0 of 2 | 30050 | 56460 | Disabled |
     | Decode 1 | 3 | 1 | 1 of 2 | 30051 | 56460 | Disabled |
 
-    ##### Configure the MemCache processes
+    ##### Configure the Memcache processes
 
-    Prepare the container and initialize the serving shells as described in Section 5.2. Expose dies `0` through `3` and reserve enough host DRAM for the four workers and the pool. This example uses `device_sdma` for HCCS and requires LingQu Computing Network 1.5 or later. See the [MemCache deployment guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend) for A3 requirements.
+    Prepare the container and initialize the serving shells as described in Section 5.2. Expose dies `0` through `3` and reserve enough host DRAM for the four workers and the pool. This example uses `device_sdma` for HCCS and requires LingQu Computing Network 1.5 or later. See the [Memcache deployment guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend) for A3 requirements.
 
     Save the following three files in `<MEMCACHE_CONFIG_DIR>`. Replace `<META_SERVICE_IP>` with the actual IP address of the host running MetaService. Use an address that the standalone LocalService and all Prefill and Decode workers can reach. Use the same address in all three files and the readiness check.
 
@@ -1448,7 +1473,7 @@ export PYTHONHASHSEED=0
 
     **`mmc-standalone.conf` — standalone LocalService process**
 
-    This process contributes `30GB` of host DRAM to the shared MemCache pool. Adjust this capacity to the available host memory, leaving room for vLLM and the operating system.
+    This process contributes `30GB` of host DRAM to the shared Memcache pool. Adjust this capacity to the available host memory, leaving room for vLLM and the operating system.
 
     ```ini
     ock.mmc.meta_service_url = tcp://<META_SERVICE_IP>:32100
@@ -1527,7 +1552,7 @@ export PYTHONHASHSEED=0
 
     Use the complete Prefill and Decode launchers below, or apply the pooling fragment to both `run_p.sh` and `run_d.sh` from Section 5.2. Insert the fragment after the existing `kv_config` assignment and before `vllm serve`. Keep `--kv-transfer-config "$kv_config"`.
 
-    This wraps the original Mooncake configuration in `MultiConnector`, keeping the engine ID only on the outer config and preserving the KV port and TP/DP layout. Prefill uses layerwise MemCache access and prefetches three layers. Decode keeps `use_layerwise=false` and uses the MemCache defaults for `kv_consumer`. Keep the `PIECEWISE` Prefill and `FULL_DECODE_ONLY` Decode graph modes from Section 5.2. `lookup_rpc_port` is a local IPC identifier assigned here from each launcher's `die` value.
+    This wraps the original Mooncake configuration in `MultiConnector`, keeping the engine ID only on the outer config and preserving the KV port and TP/DP layout. Prefill uses layerwise Memcache access and prefetches three layers. Decode keeps `use_layerwise=false` and uses the Memcache defaults for `kv_consumer`. Keep the `PIECEWISE` Prefill and `FULL_DECODE_ONLY` Decode graph modes from Section 5.2. `lookup_rpc_port` is a local IPC identifier assigned here from each launcher's `die` value.
 
     ```bash
     memcache_config_dir="<MEMCACHE_CONFIG_DIR>"
@@ -1572,7 +1597,7 @@ export PYTHONHASHSEED=0
 
     ##### Complete Prefill launcher {: #53-a3-pooled-prefill-launcher }
 
-    Save the following as `run_p_pool.sh`. In both launchers, set `<LOCAL_SERVICE_IP>`, `<SERVICE_NETWORK_INTERFACE>`, and `<YOUR_MODEL_PATH>` as in Section 5.2. Set `<MEMCACHE_CONFIG_DIR>` to the directory containing your MemCache configuration files and `memcache-env.sh`.
+    Save the following as `run_p_pool.sh`. In both launchers, set `<LOCAL_SERVICE_IP>`, `<SERVICE_NETWORK_INTERFACE>`, and `<YOUR_MODEL_PATH>` as in Section 5.2. Set `<MEMCACHE_CONFIG_DIR>` to the directory containing your Memcache configuration files and `memcache-env.sh`.
 
     ```bash
     #!/usr/bin/env bash
@@ -1620,7 +1645,7 @@ export PYTHONHASHSEED=0
     EOF
     )
 
-    # Configure MemCache pooling.
+    # Configure Memcache pooling.
     memcache_config_dir="<MEMCACHE_CONFIG_DIR>"
     source "$memcache_config_dir/memcache-env.sh"
     export MMC_LOCAL_CONFIG_PATH="$memcache_config_dir/mmc-local.conf"
@@ -1737,7 +1762,7 @@ export PYTHONHASHSEED=0
     EOF
     )
 
-    # Configure MemCache pooling.
+    # Configure Memcache pooling.
     memcache_config_dir="<MEMCACHE_CONFIG_DIR>"
     source "$memcache_config_dir/memcache-env.sh"
     export MMC_LOCAL_CONFIG_PATH="$memcache_config_dir/mmc-local.conf"
@@ -1815,11 +1840,11 @@ export PYTHONHASHSEED=0
     - **A3:** Run `bash run_p_pool.sh 0`, `bash run_p_pool.sh 1`, `bash run_d_pool.sh 0`, and `bash run_d_pool.sh 1` in four separate terminals. If you applied the pooling fragment directly to `run_p.sh` and `run_d.sh`, use those filenames with the same arguments.
     - **950DT:** Run `bash run_p.sh` in the Prefill container and `bash run_d.sh` in the Decode container.
 
-    Verify LocalService registration and DRAM capacity in the MemCache logs or at the configured MetaService metrics endpoint.
+    Verify LocalService registration and DRAM capacity in the Memcache logs or at the configured MetaService metrics endpoint.
 
 2. Follow the proxy and functional verification steps in the [A3 tab](#52-a3-proxy-and-functional-verification) or the [950DT tab](#52-950dt-proxy-and-functional-verification) of Section 5.2. Wait for all four A3 HTTP endpoints or both 950DT HTTP endpoints to respond before starting the proxy. Check that a short request returns generated text and that the P and D logs show a successful Mooncake KV transfer.
 3. Send a long prompt through the proxy to model `qwen3.6-35b` on A3 or `qwen3.6` on 950DT. After Prefill saves the prefix to MemCache, send another request with the same token prefix and a different suffix.
-4. Use Prefill logs or metrics to correlate the repeat request with external cache lookup and load activity. Confirm that the proxy returns a valid response. A faster repeat request can also result from a local prefix-cache hit, so use external cache logs or metrics to confirm MemCache reuse.
+4. Use Prefill logs or metrics to correlate the repeat request with external cache lookup and load activity. Confirm that the proxy returns a valid response. A faster repeat request can also result from a local prefix-cache hit, so use external cache logs or metrics to confirm Memcache reuse.
 
 ## 6 Functional Verification
 
@@ -1849,8 +1874,8 @@ to download [AI-ModelScope/MMMU](https://modelscope.cn/datasets/AI-ModelScope/MM
 
 | dataset | metric | mode | hardware | vllm-api-general-chat |
 | ------- | ------ | ---- | -------- | --------------------- |
-| mmmu | accuracy | gen | 1 A3 series (64GB x 16) node | 83.3 |
-| gpqa | accuracy | gen | 1 A3 series (64GB x 16) node | 83.3 |
+| mmmu | accuracy | gen | 1 A3 Series (64GB x 16) node | 83.3 |
+| gpqa | accuracy | gen | 1 A3 Series (64GB x 16) node | 83.3 |
 
 ### 7.2 Using Language Model Evaluation Harness
 
@@ -1941,7 +1966,7 @@ By default, prefix caching matches whole blocks only, so a shared prefix aligned
 
 ## 10 FAQ
 
-For common environment, installation, and general parameter issues, refer to [Public FAQs](../../faqs.md). This section covers model-specific issues for Qwen3.6-35B-A3B and the container startup error described under [Glibc version error when starting the container](#docker-runtime-glibc-faq).
+For common environment, installation, and general parameter issues, refer to [Public FAQs](../../faqs.md). This section covers model-specific issues for Qwen3.6-35B-A3B and the container startup error described under [glibc version error when starting the container](#docker-runtime-glibc-faq).
 
 ### 10.1 Why does the service report OOM during startup or soon after accepting requests?
 
@@ -1959,6 +1984,6 @@ For common environment, installation, and general parameter issues, refer to [Pu
 
 **Solution:** Enable prefix caching for repeated-prefix workloads. For random benchmark datasets or memory-constrained long-context workloads, compare with `--no-enable-prefix-caching`.
 
-### 10.3 Container Start Fails with a Glibc Version Error {: #docker-runtime-glibc-faq }
+### 10.3 Container Start Fails with a glibc Version Error {: #docker-runtime-glibc-faq }
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}

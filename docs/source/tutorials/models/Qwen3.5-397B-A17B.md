@@ -30,14 +30,14 @@ Refer to the [Feature Guide](../../user_guide/feature_guide/index.md) for featur
 
 | Weight Version                                       | Hardware Requirements | KV Cache Selection | Download Links |
 |------------------------------------------------------|-----------------------|--------------------|----------------|
-| `Qwen3.5-397B-A17B` (BF16 version)                   | 2 950DT Products (96 GB x 8) nodes or 2 Atlas 800I A3 (64 GB x 16) nodes or 4 Atlas 800I A2 (64 GB x 8) nodes | `auto` for the baseline | [ModelScope](https://www.modelscope.cn/models/Qwen/Qwen3.5-397B-A17B) |
-| `Qwen3.5-397B-A17B-w8a8-mtp` (quantized version)     | 1 Atlas 800I A3 (64 GB x 16) node or 2 Atlas 800I A2 (64 GB x 8) nodes | Follow the checkpoint KV quantization recipe | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.5-397B-A17B-w8a8-mtp) |
-| `Qwen3.5-397B-A17B-w4a8-mtp` (quantized version)     | 1 Atlas 800I A3 (64 GB x 16) node or 2 Atlas 800I A2 (64 GB x 8) nodes | Follow the checkpoint KV quantization recipe | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.5-397B-A17B-w4a8-mtp) |
-| `Qwen3.5-397B-A17B-w8a8-mxfp8` (quantized version)   | 1 950DT Products (96 GB x 8) node | Check KV metadata; the model name alone is insufficient | [ModelScope](https://modelscope.cn/models/Eco-Tech/Qwen3.5-397B-A17B-w8a8-mxfp8) |
-| `Qwen3.5-397B-A17B-w4a4-mxfp4` (quantized version)   | 1 950DT Products (96 GB x 8) node | Check KV metadata; the model name alone is insufficient | [ModelScope](https://modelscope.cn/models/Eco-Tech/Qwen3.5-397B-A17B-w4a4-mxfp4) |
-| `Qwen3.5-397B-A17B-w8a8c8-mxfp8` (quantized version) | 1 950DT Products (96 GB x 8) node | `mxfp8` for the supported C8 recipe | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.5-397B-A17B-w8a8c8-mxfp8) |
-| `Qwen3.5-397B-A17B-w4a8c8-mxfp` (quantized version)  | 1 950DT Products (96 GB x 8) node | `mxfp8` for the C8 recipe in [Section 5.5](#55-prefill-decode-disaggregation-950dt-products) | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.5-397B-A17B-w4a8c8-mxfp) |
-| `Qwen3.5-397B-A17B-w4a8c8` (quantized version)        | 2 Atlas 800I A3 (64 GB x 16) nodes | `int8` for the A3 C8 recipe in Sections [5.4.4](#544-w4a8c8-prefill-service-group), [5.4.5](#545-w4a8c8-decode-service-group), [5.4.6](#546-w4a8c8-proxy), and [5.9.4](#594-w4a8c8-pooled-deployment-validation-only) | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.5-397B-A17B-w4a8c8) |
+| `Qwen3.5-397B-A17B` (BF16 version)                   | 2 950DT Products (96GB x 8) nodes or 2 Atlas 800I A3 (64GB x 16) nodes or 4 Atlas 800I A2 (64GB x 8) nodes | `auto` for the baseline | [ModelScope](https://www.modelscope.cn/models/Qwen/Qwen3.5-397B-A17B) |
+| `Qwen3.5-397B-A17B-w8a8-mtp` (quantized version)     | 1 Atlas 800I A3 (64GB x 16) node or 2 Atlas 800I A2 (64GB x 8) nodes | Follow the checkpoint KV quantization recipe | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.5-397B-A17B-w8a8-mtp) |
+| `Qwen3.5-397B-A17B-w4a8-mtp` (quantized version)     | 1 Atlas 800I A3 (64GB x 16) node or 2 Atlas 800I A2 (64GB x 8) nodes | Follow the checkpoint KV quantization recipe | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.5-397B-A17B-w4a8-mtp) |
+| `Qwen3.5-397B-A17B-w8a8-mxfp8` (quantized version)   | 1 950DT Products (96GB x 8) node | Check KV metadata; the model name alone is insufficient | [ModelScope](https://modelscope.cn/models/Eco-Tech/Qwen3.5-397B-A17B-w8a8-mxfp8) |
+| `Qwen3.5-397B-A17B-w4a4-mxfp4` (quantized version)   | 1 950DT Products (96GB x 8) node | Check KV metadata; the model name alone is insufficient | [ModelScope](https://modelscope.cn/models/Eco-Tech/Qwen3.5-397B-A17B-w4a4-mxfp4) |
+| `Qwen3.5-397B-A17B-w8a8c8-mxfp8` (quantized version) | 1 950DT Products (96GB x 8) node | `mxfp8` for the supported C8 recipe | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.5-397B-A17B-w8a8c8-mxfp8) |
+| `Qwen3.5-397B-A17B-w4a8c8-mxfp` (quantized version)  | 1 950DT Products (96GB x 8) node | `mxfp8` for the C8 recipe in [Section 5.5](#55-prefill-decode-disaggregation-950dt-products) | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.5-397B-A17B-w4a8c8-mxfp) |
+| `Qwen3.5-397B-A17B-w4a8c8` (quantized version)        | 2 Atlas 800I A3 (64GB x 16) nodes | `int8` for the A3 C8 recipe in Sections [5.4.4](#544-w4a8c8-prefill-service-group), [5.4.5](#545-w4a8c8-decode-service-group), [5.4.6](#546-w4a8c8-proxy), and [5.9.4](#594-w4a8c8-pooled-deployment-validation-only) | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.5-397B-A17B-w4a8c8) |
 
 !!! note
 
@@ -141,7 +141,7 @@ sysctl kernel.sched_migration_cost_ns=50000
 
 !!! note
 
-    `--shm-size=64g` is recommended for the documented 397B long-context deployment recipes. Use both sufficient shared memory and an unlimited memlock setting: a 1 GB shared memory or the default 64 MB locked-memory limit is too small, and worker startup and memory profiling can fail with `torch.OutOfMemoryError` / `aclrtMallocHostWithCfg error 207001` (host memory allocation failure) and HCCL link setup can time out. If the container runtime does not permit `--ulimit memlock=-1`, configure the host/runtime policy or grant the minimum required capability. Increasing `--shm-size` alone does not remove the memlock limit.
+    `--shm-size=64g` is recommended for the documented 397B long-context deployment recipes. Use both sufficient shared memory and an unlimited memlock setting: a 1GB shared memory or the default 64 MB locked-memory limit is too small, and worker startup and memory profiling can fail with `torch.OutOfMemoryError` / `aclrtMallocHostWithCfg error 207001` (host memory allocation failure) and HCCL link setup can time out. If the container runtime does not permit `--ulimit memlock=-1`, configure the host/runtime policy or grant the minimum required capability. Increasing `--shm-size` alone does not remove the memlock limit.
 
     The CPU governor and `sysctl` tuning commands must run on the host before starting the container; see the host preparation block at the top of this section. Do not run them inside the serving container, where `/sys` and `/proc/sys` are read-only.
 
@@ -187,7 +187,7 @@ Single-node deployment runs both Prefill and Decode on the same node. It is suit
 
 === "950DT Products"
 
-    Run the following script for online inference on one 950DT Products node (96 GB x 8). The quantized versions (`Qwen3.5-397B-A17B-w8a8-mxfp8` and `Qwen3.5-397B-A17B-w4a4-mxfp4`) can be deployed on a single node and require `--quantization ascend`.
+    Run the following script for online inference on one 950DT Products node (96GB x 8). The quantized versions (`Qwen3.5-397B-A17B-w8a8-mxfp8` and `Qwen3.5-397B-A17B-w4a4-mxfp4`) can be deployed on a single node and require `--quantization ascend`.
 
     ```shell
     #!/bin/sh
@@ -225,7 +225,7 @@ Single-node deployment runs both Prefill and Decode on the same node. It is suit
 
 === "A3 series"
 
-    Run the following script for online inference with a 133k context on one Atlas 800I A3 node (64 GB x 16). W8A8 deployment requires `--quantization ascend`.
+    Run the following script for online inference with a 133k context on one Atlas 800I A3 node (64GB x 16). W8A8 deployment requires `--quantization ascend`.
 
     ```shell
     #!/bin/sh
@@ -259,7 +259,7 @@ Single-node deployment runs both Prefill and Decode on the same node. It is suit
 
 === "A2 series"
 
-    For W8A8 deployment, 2 Atlas 800I A2 (64 GB x 8) nodes are required. Refer to [Section 5.2](#52-multi-node-deployment-with-mp-recommended) for multi-node MP deployment.
+    For W8A8 deployment, 2 Atlas 800I A2 (64GB x 8) nodes are required. Refer to [Section 5.2](#52-multi-node-deployment) for multi-node MP deployment.
 
     ```shell
     #!/usr/bin/env bash
@@ -354,7 +354,7 @@ Common Issues Tip: If the service fails to start, HBM is insufficient, or reques
 
 ### 5.2 Multi-Node Deployment
 
-Multi-node MP deployment uses vLLM data parallelism across nodes and tensor parallelism within each node. It is recommended for the W8A8 model on 2 Atlas 800I A2 (64 GB x 8) nodes.
+Multi-node MP deployment uses vLLM data parallelism across nodes and tensor parallelism within each node. It is recommended for the W8A8 model on 2 Atlas 800I A2 (64GB x 8) nodes.
 
 Assume you have 2 Atlas 800I A2 nodes and want to deploy `Qwen3.5-397B-A17B-w8a8-mtp` across them. Replace `nic_name`, `local_ip`, and `node0_ip` with the actual network interface and IP addresses in your environment.
 
@@ -735,6 +735,22 @@ python3 load_balance_proxy_server_example.py \
   --decoder-ports 30050 \
   --host "${LOCAL_SERVICE_IP}" \
   --port 8000
+```
+
+Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+
+```shell
+unset ftp_proxy
+unset https_proxy
+unset http_proxy
+
+LOCAL_SERVICE_IP="<LOCAL_SERVICE_IP>"
+
+python3 -m coord \
+    --host "${LOCAL_SERVICE_IP}" \
+    --port 8000 \
+    --prefill "${LOCAL_SERVICE_IP}:30060" \
+    --decode "${LOCAL_SERVICE_IP}:30050"
 ```
 
 Send client requests to `http://<LOCAL_SERVICE_IP>:8000`.
@@ -1266,6 +1282,23 @@ python3 load_balance_proxy_server_example.py \
   --port 8000
 ```
 
+Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+
+```shell
+unset ftp_proxy
+unset https_proxy
+unset http_proxy
+
+PREFILL_HOST="<P_HIGH_SPEED_SERVICE_IP>"
+DECODE_HOST="<D_HIGH_SPEED_SERVICE_IP>"
+
+python3 -m coord \
+    --host "${PREFILL_HOST}" \
+    --port 8000 \
+    --prefill "${PREFILL_HOST}:30060" \
+    --decode "${DECODE_HOST}:30050"
+```
+
 Send client requests to `http://<P_HIGH_SPEED_SERVICE_IP>:8000`. Before testing generation, check the P endpoint, D endpoint, and proxy health as described in [Section 6](#6-functional-verification).
 
 #### 5.5.4 C8 Accuracy and Compatibility Requirements
@@ -1291,10 +1324,10 @@ PD disaggregation separates Prefill and Decode into different service groups. Pr
 
 We recommend using Mooncake for deployment. Refer to [Prefill-Decode Disaggregation](../features/pd_disaggregation_mooncake_multi_node.md) for the general PD disaggregation workflow.
 
-For Atlas 800I A2 (64 GB x 8), we recommend deploying 1P1D with 2 nodes for `Qwen3.5-397B-A17B-w4a8-mtp`:
+For Atlas 800I A2 (64GB x 8), we recommend deploying 1P1D with 2 nodes for the W4A8C8 QuaRot checkpoint (`Qwen3.5-397B-A17B-w4a8c8-mtp-quarot`, int8 KV cache):
 
-- 1 Prefill node: 1 Atlas 800I A2 (64 GB x 8).
-- 1 Decode node: 1 Atlas 800I A2 (64 GB x 8).
+- 1 Prefill node: 1 Atlas 800I A2 (64GB x 8), DP1/TP8, HTTP port 30050.
+- 1 Decode node: 1 Atlas 800I A2 (64GB x 8), DP4/TP2, HTTP port 30060.
 
 Deploy `run_p.sh` and `run_d.sh` on the corresponding nodes, and deploy a proxy script on the prefill master node to forward requests. For details about how to deploy the agent script, see [Section 5.7](#57-request-forwarding).
 
@@ -1528,34 +1561,36 @@ vllm serve "${MODEL_PATH}" \
 }'
 ```
 
-Common Issues Tip: If the decode node fails to initialize, check that `--tensor-parallel-size` is 8, `--data-parallel-size-local` matches the global decode DP size (1), and `kv_connector_extra_config.decode.dp_size` matches the global decode DP size.
+Common Issues Tip: If the decode node fails to initialize, check that `--data-parallel-size` is 4 and `--tensor-parallel-size` is 2, and that `kv_connector_extra_config.decode` matches DP4/TP2 on both Prefill and Decode.
 
 **Key parameters for PD disaggregation:**
 
 - `--distributed-executor-backend mp` uses multiprocessing on each node for the local workers.
 - Prefill uses `--data-parallel-size 1` and `--tensor-parallel-size 8`. This creates 1 DP group with TP8.
-- Decode uses `--data-parallel-size 1` and `--tensor-parallel-size 8`. This creates 1 DP group with TP8.
-- `--data-parallel-address` and `--data-parallel-rpc-port` define the DP control plane.
+- Decode uses `--data-parallel-size 4` and `--tensor-parallel-size 2`. This creates 4 DP groups with TP2 on one node, and the EP world size stays 8.
 - `--max-num-batched-tokens` is larger on the prefill node and smaller on the decode node because prefill is prompt-token intensive while decode is latency sensitive.
+- `--kv-cache-dtype int8` enables int8 KV cache and must match the checkpoint's KV quantization recipe.
+- Prefix caching is enabled on Prefill and disabled on Decode in this recipe.
 - `scheduler_config.recompute_scheduler_enable` sends requests back to the prefill side to recompute KV cache when decode KV cache is insufficient. Enable it only on the decode node in PD mode.
-- `--kv-transfer-config` sets the Mooncake connector. `kv_role` is `kv_producer` on prefill and `kv_consumer` on decode.
+- `--kv-transfer-config` sets `MooncakeConnectorV2`. `kv_role` is `kv_producer` on prefill and `kv_consumer` on decode, and both sides must declare the same topology: prefill DP1/TP8 and decode DP4/TP2.
 - `kv_connector_extra_config.prefill.dp_size/tp_size` and `decode.dp_size/tp_size` must match the actual global DP and TP layout.
 - `--compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}'` is recommended on the decode node to reduce decode dispatch overhead.
+- `ASCEND_CUSTOM_OPP_PATH` points to the FlashInfer NPU operator packages. The inline Python snippet fails fast when exactly one vendor path per kernel prefix cannot be resolved.
 
-Run the two scripts on their respective hosts after filling in each host's NIC and IP. The examples use seven argument positions: visible devices, HTTP port, global DP size, DP rank, DP master address, DP RPC port, and TP size. P reads only positions 1-3 and 7; positions 4-6 are unused and retained for invocation compatibility. D uses all seven positions; its argument 5 is the D host's service IP. Use DP1/TP8 to match the fixed KV topology; changing topology also requires updating the connector JSON and device allocation. Set the A2 proxy's `--prefiller-ports` and `--decoder-ports` in [Section 5.6.3](#563-proxy) to the HTTP ports passed as argument 2 to the respective scripts.
+Run the two scripts on their respective hosts after filling in each host's NIC, IP, and model path. The HTTP ports are fixed in the scripts: Prefill uses 30050 and Decode uses 30060. Both device lists default to NPUs 0-7; `run_d.sh` accepts an optional device list as its first argument. The connector topology is fixed to prefill DP1/TP8 and decode DP4/TP2; changing it also requires updating the connector JSON on both sides and the device allocation. Set the A2 proxy's `--prefiller-ports` and `--decoder-ports` in [Section 5.6.3](#563-proxy) to 30050 and 30060.
 
-Prefill uses the self-contained DP1 mode and therefore does not set the DP address or RPC port. Decode explicitly sets `--data-parallel-rank`, so the launcher also supplies its DP control-plane address and RPC port. In this DP1/rank0 example, the Decode address points to the Decode host itself. The Prefill and Decode services are separate vLLM instances and do not share a DP group. Do not mistake the DP RPC port for the HTTP port; the proxy always uses the HTTP ports (argument 2), never the DP RPC port.
+The Prefill and Decode services are separate vLLM instances and do not share a DP group. Do not mistake the Mooncake KV-transfer port for the HTTP port; the proxy always uses the HTTP ports.
 
 ```shell
 # On P:
-bash run_p.sh 0,1,2,3,4,5,6,7 30060 1 0 "<P_SERVICE_IP>" 6884 8
+bash run_p.sh
 # On D:
-bash run_d.sh 0,1,2,3,4,5,6,7 30050 1 0 "<D_SERVICE_IP>" 6884 8
+bash run_d.sh            # optional first argument: NPU device list
 ```
 
 #### 5.6.3 Proxy
 
-After both services report ready, start the standard Pull proxy on the Prefill host. Use the same service IPs configured as `local_ip` in the two scripts and the HTTP ports passed as argument 2.
+After both services report ready, start the standard Pull proxy on the Prefill host. Use the same service IPs configured as `local_ip` in the two scripts and the HTTP ports configured in the scripts (Prefill 30050, Decode 30060).
 
 Run the command from the directory containing `load_balance_proxy_server_example.py`:
 
@@ -1576,7 +1611,24 @@ python3 load_balance_proxy_server_example.py \
   --port 8000
 ```
 
-Send client requests to `http://<PREFILL_NODE_IP>:8000`. Use the Decode HTTP port `30050`, not the DP RPC port `6884`.
+Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+
+```shell
+unset ftp_proxy
+unset https_proxy
+unset http_proxy
+
+PREFILL_HOST="<PREFILL_NODE_IP>"
+DECODE_HOST="<DECODE_NODE_IP>"
+
+python3 -m coord \
+    --host "${PREFILL_HOST}" \
+    --port 8000 \
+    --prefill "${PREFILL_HOST}:30050" \
+    --decode "${DECODE_HOST}:30060"
+```
+
+Send client requests to `http://<PREFILL_NODE_IP>:8000`. Use the Decode HTTP port `30060`, not the Mooncake KV-transfer port `55320`.
 
 ### 5.7 Request Forwarding
 
@@ -1584,10 +1636,9 @@ Use the proxy paired with the actual connector, rather than choosing it by hardw
 
 | Connector | Request Order | Proxy | Scope |
 |-----------|---------------|-------|-------|
-| `MooncakeConnectorV1` | Proxy calls P, then D; D pulls KV. | `load_balance_proxy_server_example.py` | A2 PD recipe in [Section 5.6](#56-prefill-decode-disaggregation-a2) |
-| `MooncakeConnectorV2` | Proxy calls P, then D; D pulls KV. | `load_balance_proxy_server_example.py` | A3 PD in [Section 5.4](#54-prefill-decode-disaggregation-a3) and [pooled A3 PD in Section 5.9](#59-pooled-prefill-decode-disaggregation-a3), plus 950DT W4A8C8 unequal-TP PD in [Section 5.5](#55-prefill-decode-disaggregation-950dt-products) and [pooled 950DT PD in Section 5.8](#58-pooled-prefill-decode-disaggregation-950dt-products) |
+| `MooncakeConnectorV2` | Proxy calls P, then D; D pulls KV. | `load_balance_proxy_server_example.py` | A2 PD recipe in [Section 5.6](#56-prefill-decode-disaggregation-a2), A3 PD in [Section 5.4](#54-prefill-decode-disaggregation-a3) and [pooled A3 PD in Section 5.9](#59-pooled-prefill-decode-disaggregation-a3), plus 950DT W4A8C8 unequal-TP PD in [Section 5.5](#55-prefill-decode-disaggregation-950dt-products) and [pooled 950DT PD in Section 5.8](#58-pooled-prefill-decode-disaggregation-950dt-products) |
 
-Equal TP sizes do not make these connectors interchangeable. For unequal TP, verify the direction, divisibility, replicated KV heads, hybrid state layout, and quantization support of the selected implementation. The A3 example uses TP8-to-TP4, while both 950DT examples use TP8-to-TP2. The two-host A3 W4A8C8 example uses TP16-to-TP2. These examples document only the listed ratios and directions. Use scripts from the same vLLM Ascend revision as the serving stack.
+Equal TP sizes do not make these connectors interchangeable. For unequal TP, verify the direction, divisibility, replicated KV heads, hybrid state layout, and quantization support of the selected implementation. The A3 example uses TP8-to-TP4, while the A2 example and both 950DT examples use TP8-to-TP2. The two-host A3 W4A8C8 example uses TP16-to-TP2. These examples document only the listed ratios and directions. Use scripts from the same vLLM Ascend revision as the serving stack.
 
 Use the complete proxy command for the selected deployment:
 
@@ -1600,7 +1651,7 @@ Do not use a DP RPC port or Mooncake KV-transfer port as a proxy backend. If req
 
 ### 5.8 Pooled Prefill-Decode Disaggregation (950DT Products)
 
-This example deploys Qwen3.5-397B-A17B W4A8C8 on two 8-NPU 950DT hosts connected over UB. It adds a shared MemCache DRAM pool to the PD workflow in [Section 5.5](#55-prefill-decode-disaggregation-950dt-products). Prefill loads reusable prefixes from the pool through AscendStore. Decode receives the current request's KV from Prefill through Mooncake.
+This example deploys Qwen3.5-397B-A17B W4A8C8 on two 8-NPU 950DT hosts connected over UB. It adds a shared Memcache DRAM pool to the PD workflow in [Section 5.5](#55-prefill-decode-disaggregation-950dt-products). Prefill loads reusable prefixes from the pool through AscendStore. Decode receives the current request's KV from Prefill through Mooncake.
 
 | Role | DP / TP | HTTP port | Mooncake KV port | Pool backend / layerwise | AscendStore behavior |
 | --- | --- | --- | --- | --- | --- |
@@ -1609,9 +1660,9 @@ This example deploys Qwen3.5-397B-A17B W4A8C8 on two 8-NPU 950DT hosts connected
 
 #### 5.8.1 Prepare MemCache
 
-Use the same W4A8C8 checkpoint revision and tokenizer on both nodes. Use a Model Runner V2 build that supports Qwen3.5 hybrid attention and MemCache layerwise loading with MultiConnector. Verify MXFP8 KV-scale preservation with this connector configuration as described in [Section 5.5.4](#554-c8-accuracy-and-compatibility-requirements). Keep the hybrid KV cache manager enabled.
+Use the same W4A8C8 checkpoint revision and tokenizer on both nodes. Use a Model Runner V2 build that supports Qwen3.5 hybrid attention and Memcache layerwise loading with MultiConnector. Verify MXFP8 KV-scale preservation with this connector configuration as described in [Section 5.5.4](#554-c8-accuracy-and-compatibility-requirements). Keep the hybrid KV cache manager enabled.
 
-In each serving container, check the installed packages with `python3 -m pip show memcache-hybrid memfabric-hybrid`. Both packages must be at least version 1.3.0 and compatible with the image's vLLM Ascend, HDK, and CANN versions. Follow the UB prerequisites in the [MemCache deployment guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend) and retain the host-specific communication resources from [Section 3.2](#32-verify-multi-node-communication).
+In each serving container, check the installed packages with `python3 -m pip show memcache-hybrid memfabric-hybrid`. Both packages must be at least version 1.3.0 and compatible with the image's vLLM Ascend, HDK, and CANN versions. Follow the UB prerequisites in the [Memcache deployment guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend) and retain the host-specific communication resources from [Section 3.2](#32-verify-multi-node-communication).
 
 Use `<MEMCACHE_CONFIG_DIR>` for the absolute path to `memcache_hybrid/config` under the `Location` reported for `memcache-hybrid` in each environment.
 
@@ -1639,7 +1690,7 @@ ock.mmc.local_service.max.dram.size = 1024GB
 ock.mmc.local_service.storage.enabled = false
 ```
 
-Each MemCache LocalService instance contributes `1GB` of host DRAM to the pool. Size the pool according to the host memory available after reserving memory for vLLM and the operating system.
+Each Memcache LocalService instance contributes `1GB` of host DRAM to the pool. Size the pool according to the host memory available after reserving memory for vLLM and the operating system.
 
 Start MetaService and keep it running. Wait for it to initialize and verify that both serving containers can reach its TCP ports `5000` and `6000`.
 
@@ -1867,22 +1918,22 @@ Create `run_p_pool.sh` on Prefill and `run_d_pool.sh` on Decode. Set the NIC, se
 
 #### 5.8.3 Start and verify the pooled service
 
-1. Start the P and D launchers after MetaService is ready. Check the MemCache logs or the MetaService metrics endpoint at `http://<META_SERVICE_IP>:8001/metrics` for LocalService registration and the configured DRAM capacity.
+1. Start the P and D launchers after MetaService is ready. Check the Memcache logs or the MetaService metrics endpoint at `http://<META_SERVICE_IP>:8001/metrics` for LocalService registration and the configured DRAM capacity.
 2. When the P and D HTTP endpoints are ready, start the standard Pull proxy from [Section 5.5.3](#553-proxy). Send the requests in [Section 6](#6-functional-verification) through the proxy.
-3. Warm the pool with a long prompt. Send a second request with the same token prefix and a different suffix. Correlate the repeated request with the Prefill engine's external-cache lookup and layerwise load logs or metrics. Confirm that the request completes through the proxy with a valid response. Local prefix caching is also enabled, so a faster repeated request alone does not establish MemCache reuse.
+3. Warm the pool with a long prompt. Send a second request with the same token prefix and a different suffix. Correlate the repeated request with the Prefill engine's external-cache lookup and layerwise load logs or metrics. Confirm that the request completes through the proxy with a valid response. Local prefix caching is also enabled, so a faster repeated request alone does not establish Memcache reuse.
 
 ### 5.9 Pooled Prefill-Decode Disaggregation (A3) {: #59-pooled-prefill-decode-disaggregation-a3 }
 
-This section covers two pooled deployments. Sections 5.9.1–5.9.3 add a shared MemCache DRAM pool to the single-host A3 W4A8-MTP deployment in [Section 5.4](#54-prefill-decode-disaggregation-a3); both service groups run on one 16-NPU host and use the same W4A8-MTP checkpoint revision and tokenizer. [Section 5.9.4](#594-w4a8c8-pooled-deployment-validation-only) covers the validation-only two-host A3 W4A8C8 variant.
+This section covers two pooled deployments. Sections 5.9.1–5.9.3 add a shared Memcache DRAM pool to the single-host A3 W4A8-MTP deployment in [Section 5.4](#54-prefill-decode-disaggregation-a3); both service groups run on one 16-NPU host and use the same W4A8-MTP checkpoint revision and tokenizer. [Section 5.9.4](#594-w4a8c8-pooled-deployment-validation-only) covers the validation-only two-host A3 W4A8C8 variant.
 
 | Role | Physical devices | DP / TP | HTTP port | Mooncake KV port | Pool backend / layerwise |
 | --- | --- | --- | --- | --- | --- |
 | Prefill | 0-7 | 1 / 8 | 30060 | 55220 | `memcache / true` |
 | Decode | 8-15 | 2 / 4 | 30050 | 56010 | `memcache / false` |
 
-#### 5.9.1 Prepare MemCache {: #591-prepare-memcache }
+#### 5.9.1 Prepare Memcache {: #591-prepare-memcache }
 
-Use matching `memcache-hybrid` and `memfabric-hybrid` packages, each at least version 1.3.0. The A3 HCCS example uses `device_sdma`, which requires LingQu Computing Network 1.5 or later. See the [MemCache deployment guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend).
+Use matching `memcache-hybrid` and `memfabric-hybrid` packages, each at least version 1.3.0. The A3 HCCS example uses `device_sdma`, which requires LingQu Computing Network 1.5 or later. See the [Memcache deployment guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend).
 
 Start one MetaService using the `mmc-meta.conf` and startup command in [Section 5.8.1](#581-prepare-memcache). Set `<META_SERVICE_IP>` to an address reachable from both service groups. Use the following `mmc-local.conf` in both vLLM environments.
 
@@ -1908,7 +1959,7 @@ export MMC_LOCAL_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-local.conf"
 export PYTHONHASHSEED=0
 ```
 
-Replace each script's `--kv-transfer-config` JSON with the corresponding block below. `MooncakeConnectorV2` transfers the current request's KV to Decode. Prefill queries and populates the shared MemCache pool through AscendStore. The lookup identifiers distinguish the two AscendStore instances on the same host.
+Replace each script's `--kv-transfer-config` JSON with the corresponding block below. `MooncakeConnectorV2` transfers the current request's KV to Decode. Prefill queries and populates the shared Memcache pool through AscendStore. The lookup identifiers distinguish the two AscendStore instances on the same host.
 
 === "Prefill"
 
@@ -1991,17 +2042,17 @@ Replace each script's `--kv-transfer-config` JSON with the corresponding block b
 
 #### 5.9.3 Start and verify the pooled service {: #593-start-and-verify-the-pooled-service }
 
-After the standalone providers register their DRAM capacity, start the Prefill and Decode launchers. Check registration and capacity in the MemCache logs or at the MetaService metrics endpoint. Start the Pull proxy using [Section 5.4.3](#543-proxy).
+After the standalone providers register their DRAM capacity, start the Prefill and Decode launchers. Check registration and capacity in the Memcache logs or at the MetaService metrics endpoint. Start the Pull proxy using [Section 5.4.3](#543-proxy).
 
-Send a long prompt through the proxy. After Prefill saves its prefix to the pool, send another request with the same token prefix and a different suffix. Correlate the repeated request with Prefill's external-cache lookup and load logs or metrics, and confirm the proxy returns a valid response. A faster repeat can also result from local prefix caching, so use the external-cache logs or metrics to establish MemCache reuse.
+Send a long prompt through the proxy. After Prefill saves its prefix to the pool, send another request with the same token prefix and a different suffix. Correlate the repeated request with Prefill's external-cache lookup and load logs or metrics, and confirm the proxy returns a valid response. A faster repeat can also result from local prefix caching, so use the external-cache logs or metrics to establish Memcache reuse.
 
 #### 5.9.4 W4A8C8 Pooled Deployment (validation only) {: #594-w4a8c8-pooled-deployment-validation-only }
 
 !!! warning "Validation only"
 
-    MemCache KV pooling is not supported for Qwen3.5-397B-A17B on A2/A3 according to the [model support matrix](../../user_guide/support_matrix/supported_models.md). Use this example only to validate the configuration.
+    Memcache KV pooling is not supported for Qwen3.5-397B-A17B on A2/A3 according to the [model support matrix](../../user_guide/support_matrix/supported_models.md). Use this example only to validate the configuration.
 
-This example adds the shared MemCache DRAM pool to the two-host W4A8C8 deployment in Sections [5.4.4](#544-w4a8c8-prefill-service-group), [5.4.5](#545-w4a8c8-decode-service-group), and [5.4.6](#546-w4a8c8-proxy). Prepare MemCache as in [Section 5.9.1](#591-prepare-memcache). Prefill queries and populates the pool through AscendStore; Decode receives the current request's KV from Prefill through Mooncake.
+This example adds the shared Memcache DRAM pool to the two-host W4A8C8 deployment in Sections [5.4.4](#544-w4a8c8-prefill-service-group), [5.4.5](#545-w4a8c8-decode-service-group), and [5.4.6](#546-w4a8c8-proxy). Prepare Memcache as in [Section 5.9.1](#591-prepare-memcache). Prefill queries and populates the pool through AscendStore; Decode receives the current request's KV from Prefill through Mooncake.
 
 | Role | Host | DP / TP | HTTP port | Mooncake KV port range | Pool backend / layerwise |
 | --- | --- | --- | --- | --- | --- |
@@ -2245,7 +2296,7 @@ The table summarizes the deployment examples in [Section 5](#5-online-service-de
 | ------------------ | --------- | ---- | -- | ----------------- | ------------- | ------------ | ---------------------- | ---------- | ------------ |
 | [5.1 A3 single node](#51-single-node-online-deployment) | Mixed | 16 | 16 | 1/1 | 133000 | 128 | 16384 | 3 | On |
 | [5.1 950DT single node](#51-single-node-online-deployment) | Mixed | 8 | 8 | 1/1 | 133000 | 128 | 8192 | 3 | On |
-| [5.2 A2 MP](#52-multi-node-deployment-with-mp-recommended) | Mixed, 2 nodes | 8 | 8 | 2/1 | 32768 | 16 | 4096 | 3 | Off |
+| [5.2 A2 MP](#52-multi-node-deployment) | Mixed, 2 nodes | 8 | 8 | 2/1 | 32768 | 16 | 4096 | 3 | Off |
 | [5.4 A3 PD](#54-prefill-decode-disaggregation-a3) | Prefill | 8 | 8 | 1/1 | 133120 | 64 | 20480 | 3 | On |
 | [5.4 A3 PD](#54-prefill-decode-disaggregation-a3) | Decode | 8 | 4 | 2/2 | 133120 | 100 per DP | 300 per DP | 3 | On |
 | [5.4 A3 W4A8C8 PD](#544-w4a8c8-prefill-service-group) | Prefill | 16 | 16 | 1/1 | 262144 | 256 | 32768 | 3 | On |
@@ -2285,7 +2336,7 @@ Use the settings in the selected deployment script as a starting point. Merge th
 | Fused MC2 | `enable_fused_mc2` | `1`: dispatch-FFN-combine; `2`: CANN MegaMoe with matching operators. `0` disables fusion. The A3 PD performance case uses `2`; the 950DT W4A8C8 and A2 PD examples use `0` or do not enable it. The A3 W4A8C8 examples use `1`. |
 | MoE sequence parallelism | `enable_flashcomm1=true` | Requires `--enable-expert-parallel` and TP greater than 1. |
 | Shared expert data parallelism | `enable_shared_expert_dp=true` | Enabled on both P and D in [Section 5.4](#54-prefill-decode-disaggregation-a3) and [Section 5.5](#55-prefill-decode-disaggregation-950dt-products), and on Prefill in [Section 5.6](#56-prefill-decode-disaggregation-a2). Requires EP and TP greater than 1; increases weight memory usage. |
-| Shared expert overlap | `multistream_overlap_shared_expert=true` | See [Section 5.2](#52-multi-node-deployment-with-mp-recommended) for multi-node deployment with MP. |
+| Shared expert overlap | `multistream_overlap_shared_expert=true` | See [Section 5.2](#52-multi-node-deployment) for multi-node deployment with MP. |
 | Recompute scheduler | `scheduler_config.recompute_scheduler_enable=true` | Enabled on PD Decode, where `kv_role=kv_consumer`; keep it nested under `scheduler_config`. |
 | CPU binding | `enable_cpu_binding=true` | Explicitly enabled in the single-node, MP, A3 PD, and 950DT W4A8C8 PD scripts. |
 
@@ -2299,7 +2350,7 @@ Check that the weight precision and device allocation match [Section 3.1](#31-mo
 
 ### Q2: Why does multi-node MP deployment hang during initialization?
 
-Verify connectivity using [Section 3.2](#32-verify-multi-node-communication). Set `HCCL_IF_IP` to the selected NIC's IP and `HCCL_SOCKET_IFNAME`/`GLOO_SOCKET_IFNAME` to its interface name. Check the DP master address, matching RPC ports, non-overlapping rank ranges, and the worker node's `--headless` option against [Section 5.2](#52-multi-node-deployment-with-mp-recommended).
+Verify connectivity using [Section 3.2](#32-verify-multi-node-communication). Set `HCCL_IF_IP` to the selected NIC's IP and `HCCL_SOCKET_IFNAME`/`GLOO_SOCKET_IFNAME` to its interface name. Check the DP master address, matching RPC ports, non-overlapping rank ranges, and the worker node's `--headless` option against [Section 5.2](#52-multi-node-deployment).
 
 ### Q3: Can I enable prefix caching in PD disaggregation?
 
@@ -2325,6 +2376,6 @@ Inspect predictions for empty responses, truncated outputs, and answer-extractio
 
 HTTP readiness does not verify KV transfer. Check P/D service IPs, NICs, routes, physical NPU IDs, communication resource mounts, and KV ports using [Section 3.2](#32-verify-multi-node-communication) and the [Prefill-Decode Disaggregation](../features/pd_disaggregation_mooncake_multi_node.md). Ensure both nodes use matching runtime environments. After correcting the configuration, restart both services and send a request through the proxy as described in [Section 6](#6-functional-verification).
 
-### Container Start Fails with a Glibc Version Error {: #docker-runtime-glibc-faq }
+### Container Start Fails with a glibc Version Error {: #docker-runtime-glibc-faq }
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}

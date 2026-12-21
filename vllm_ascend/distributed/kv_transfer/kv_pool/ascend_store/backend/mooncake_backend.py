@@ -18,6 +18,7 @@ from vllm.utils.network_utils import get_ip
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import mooncake_layerwise
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import (
+    QOS_DEFAULT,
     QOS_VALUE_MAX,
     QOS_VALUE_MIN,
     QOS_WARNING_THRESHOLD,
@@ -260,10 +261,10 @@ def _validate_store_qos() -> None:
 
 
 def _inject_store_qos(extra_config: dict[str, Any] | None) -> None:
-    """Override only the Mooncake Store engine's HIXL QoS when explicitly configured."""
-    qos = parse_qos_from_extra_config(extra_config)
-    if qos is None:
+    """Set the worker Store QoS without changing the P/D priority."""
+    if extra_config is None:  # Scheduler client
         return
+    qos = parse_qos_from_extra_config(extra_config)
     config_str = os.getenv("ASCEND_GLOBAL_RESOURCE_CONFIG")
     config: dict[str, Any] = {}
     if config_str is not None and config_str.strip():
@@ -275,16 +276,17 @@ def _inject_store_qos(extra_config: dict[str, Any] | None) -> None:
                 'Expected e.g. \'{"store": {"comm_resource_config.qos": 3}}\'.'
             ) from e
         if not isinstance(config, dict):
-            raise ValueError(
-                "ASCEND_GLOBAL_RESOURCE_CONFIG must be a JSON object when qos_priority "
-                "is set in kv_connector_extra_config."
-            )
+            raise ValueError("ASCEND_GLOBAL_RESOURCE_CONFIG must be a JSON object for Store QoS.")
     # Preserve shared HIXL options when creating a separate Store configuration.
     if "store" not in config:
         config["store"] = {key: value for key, value in config.items() if key != QOS_KEY}
     store_config = config["store"]
     if not isinstance(store_config, dict):
         raise ValueError("The 'store' field of ASCEND_GLOBAL_RESOURCE_CONFIG must be a JSON object.")
+    if qos is None:
+        if QOS_KEY in store_config:
+            return
+        qos = QOS_DEFAULT
     existing_qos = store_config.get(QOS_KEY)
     if existing_qos is not None and existing_qos != qos:
         logger.warning(
@@ -296,7 +298,7 @@ def _inject_store_qos(extra_config: dict[str, Any] | None) -> None:
     store_config[QOS_KEY] = qos
     os.environ["ASCEND_GLOBAL_RESOURCE_CONFIG"] = json.dumps(config)
     logger.info(
-        "Injected store.comm_resource_config.qos=%d from kv_connector_extra_config into ASCEND_GLOBAL_RESOURCE_CONFIG.",
+        "Injected store.comm_resource_config.qos=%d into ASCEND_GLOBAL_RESOURCE_CONFIG.",
         qos,
     )
 
@@ -647,11 +649,12 @@ class MooncakeBackend(Backend):
             for ptr, size in zip(ptrs, sizes):
                 ret = self.store.register_buffer(ptr, size)
                 if ret != 0:
-                    logger.error(
-                        "Failed to register buffer via store: ptr=%s, length=%s, ret=%s",
-                        ptr,
-                        size,
-                        ret,
+                    # Fail fast, matching GlobalTE.register_buffer(): KV transfer
+                    # threads must not start over partially registered regions.
+                    raise RuntimeError(
+                        f"Failed to register buffer via store: ptr={ptr}, length={size}, ret={ret}. "
+                        "Aborting KV cache initialization to avoid starting transfers over "
+                        "partially registered regions."
                     )
                 else:
                     self._device_regions[ptr] = size

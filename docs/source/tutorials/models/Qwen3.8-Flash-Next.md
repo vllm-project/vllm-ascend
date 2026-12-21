@@ -3336,6 +3336,6 @@ Model Runner V2 automatically reduces CPU synchronization during decode when the
 
 For common environment, installation, and parameter issues, refer to the [Public FAQs](../../faqs.md).
 
-### Container Start Fails with a Glibc Version Error {: #docker-runtime-glibc-faq }
+### Container Start Fails with a glibc Version Error {: #docker-runtime-glibc-faq }
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}
