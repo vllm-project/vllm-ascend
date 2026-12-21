@@ -69,6 +69,7 @@ _EXPECTED_CAPABILITIES = {
         HardwareCapability.NPU_TOP_K_TOP_P,
         HardwareCapability.FLASH_ATTN_NPU_3,
         HardwareCapability.QFA_INT8_PAGED_ATTENTION,
+        HardwareCapability.FUSED_CATEGORICAL_SAMPLING,
     },
     AscendDeviceType.A3: _STANDARD_CAPABILITIES
     | {
@@ -93,6 +94,7 @@ _EXPECTED_CAPABILITIES = {
         HardwareCapability.MOE_DISPATCH_EXTRA_ARGS,
         HardwareCapability.NPU_TOP_K_TOP_P,
         HardwareCapability.QWEN4EXP_HC_GATE_MIX_ROW_BLOCK,
+        HardwareCapability.FUSED_CATEGORICAL_SAMPLING,
     },
     AscendDeviceType._310P: frozenset(
         {
@@ -134,6 +136,7 @@ _EXPECTED_CAPABILITIES = {
             HardwareCapability.FLA_GDN_RECURRENT_FUSION,
             HardwareCapability.FLA_GDN_PREFILL_CHUNK32,
             HardwareCapability.FP8_ATTENTION,
+            HardwareCapability.HISPARSE_C8_OVERLAP,
             HardwareCapability.INDEXER_QUANT_CACHE,
             HardwareCapability.FUSED_ROTARY_MUL_INTERLEAVE,
             HardwareCapability.GRAPH_MM_REDUCE_SCATTER_FUSION,

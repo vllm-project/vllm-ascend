@@ -61,17 +61,26 @@ jobs:
             echo "User $ACTOR is the PR author, authorized."
             echo "authorized=true" >> "$GITHUB_OUTPUT"
           else
-            ROLE_NAME=$(gh api "repos/$REPO/collaborators/$ACTOR/permission" --jq '.role_name' 2>/dev/null || true)
+            PERMISSION_JSON=$(gh api "repos/$REPO/collaborators/$ACTOR/permission" 2>/dev/null || echo '{}')
+            ROLE_NAME=$(echo "$PERMISSION_JSON" | jq -r '.role_name // empty')
+            LEGACY_PERMISSION=$(echo "$PERMISSION_JSON" | jq -r '.permission // empty')
+            # The legacy `permission` field also accepts a custom repository
+            # role that grants push (its role_name is the custom role's name
+            # and its `permission` reports write).
+            TRIAGE_PLUS="false"
             case "$ROLE_NAME" in
-              triage|write|maintain|admin)
-                echo "User $ACTOR has $ROLE_NAME role, authorized."
-                echo "authorized=true" >> "$GITHUB_OUTPUT"
-                ;;
-              *)
-                echo "::error::User $ACTOR is not the PR author and does not have triage+ permission."
-                echo "authorized=false" >> "$GITHUB_OUTPUT"
-                ;;
+              triage|write|maintain|admin) TRIAGE_PLUS="true" ;;
             esac
+            case "$LEGACY_PERMISSION" in
+              write|admin) TRIAGE_PLUS="true" ;;
+            esac
+            if [ "$TRIAGE_PLUS" = "true" ]; then
+              echo "User $ACTOR has $ROLE_NAME role, authorized."
+              echo "authorized=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "::error::User $ACTOR is not the PR author and does not have triage+ permission."
+              echo "authorized=false" >> "$GITHUB_OUTPUT"
+            fi
           fi
 
       - name: Check ready label prerequisite
