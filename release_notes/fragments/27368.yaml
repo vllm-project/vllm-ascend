@@ -1,0 +1,9 @@
+pr: 27368
+entries:
+  - category: bugfix
+    text: Fixed a crash (HCCL error 507018, HcclAllocComResourceByTiling) on A2 deployments
+      running `enable_fused_mc2=2/3` (CANN MegaMoe) with sequence parallelism: prefill
+      requests in the 256-16383 token window aborted the engine on the first batch.
+      While MegaMoe is active, sequence-parallel GEMM+ReduceScatter fusion now stays
+      off and those projections use plain matmul plus ReduceScatter; `enable_fused_mc2=1`
+      keeps the fusion.
