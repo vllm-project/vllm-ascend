@@ -1,0 +1,7 @@
+pr: 27542
+entries:
+  - category: bugfix
+    text: >-
+      Repeated prompts can reuse cached prefixes with Mooncake Store when
+      pipeline parallelism and layerwise KV offload are enabled and the
+      resolved Mamba block size differs from the initial setting.
