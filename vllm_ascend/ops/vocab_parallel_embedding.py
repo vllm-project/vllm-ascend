@@ -20,6 +20,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum, auto
 from math import lcm
+from typing import TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
@@ -57,6 +58,9 @@ from vllm_ascend.utils import (
     lmhead_tp_enable,
     lmhead_tp_pad_rows,
 )
+
+if TYPE_CHECKING:
+    from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbeddingShardIndices
 
 
 class VocabParallelMode(Enum):
@@ -490,6 +494,13 @@ class AscendParallelLMHead(ParallelLMHead):
     """
     Register ParallelLMHead as a custom op for Ascend."""
 
+    if TYPE_CHECKING:
+        # These fields are initialized by AscendVocabParallelEmbedding.__init__.
+        parallel_mode: VocabParallelMode
+        tp_size: int
+        num_embeddings_per_partition: int
+        shard_indices: VocabParallelEmbeddingShardIndices
+
     def __init__(
         self,
         num_embeddings: int,
@@ -549,7 +560,8 @@ class AscendParallelLMHead(ParallelLMHead):
             # Only a plain projection can change layout without repartitioning
             # auxiliary parameters such as bias or quantization scales.
             if (
-                VocabParallelMode.STANDARD not in (self.parallel_mode, mode)
+                mode is None
+                or VocabParallelMode.STANDARD not in (self.parallel_mode, mode)
                 or self.bias is not None
                 or not isinstance(self.quant_method, UnquantizedEmbeddingMethod)
                 or not isinstance(embed_tokens.quant_method, UnquantizedEmbeddingMethod)
