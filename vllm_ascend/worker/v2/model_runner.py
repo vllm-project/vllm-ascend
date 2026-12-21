@@ -349,6 +349,11 @@ class NPUModelRunner(GPUModelRunner):
         return AscendPCPManager
 
     def load_model(self, load_dummy_weights: bool = False, *args, **kwargs) -> None:
+        self.autocore = self.core_variants = None
+        if self.ascend_config.megamoe_autocore.get("mode", "off") != "off":
+            from .megamoe_autocore.runtime import setup
+
+            self.core_variants = setup(self)
         expert_offload.validate_loading(self, load_dummy_weights)
         from vllm_ascend.model_executor.warmup.nz_warmup import (
             join_nz_warm_thread,
@@ -446,6 +451,8 @@ class NPUModelRunner(GPUModelRunner):
         self._finalize_dump_data()
         if isinstance(mirror := getattr(self, "kv_connector", None), HostMirrorConnector):
             mirror.join_pending()
+        if getattr(self, "autocore", None) is not None and self.autocore.plan is not None:
+            self.autocore.finish(output, state.input_batch, state.num_spec_tokens_to_schedule)
         return output
 
     def pool(self):
@@ -687,6 +694,9 @@ class NPUModelRunner(GPUModelRunner):
     def shutdown(self) -> None:
         from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
 
+        if getattr(self, "autocore", None) is not None:
+            self.core_variants.invalidate()
+            self.autocore = None
         expert_offload.shutdown(self)
         cow_page_views = getattr(self, "_cow_page_views", None)
         if cow_page_views is not None:
@@ -780,6 +790,9 @@ class NPUModelRunner(GPUModelRunner):
         # EncoderRunner uses vLLM's generic graph_capture(), whose communicator
         # type check expects the CUDA symbol. Temporarily bind that symbol to
         # NPUCommunicator, as is already done for decoder ACL graph capture.
+        variants = getattr(self, "core_variants", None)
+        if variants is not None and not profile_only:
+            self.cudagraph_manager.variants = variants
         with torch_cuda_wrapper(), communicator_switch():
             if "profile_only" not in inspect.signature(GPUModelRunner.capture_model).parameters:
                 if profile_only:
@@ -789,6 +802,13 @@ class NPUModelRunner(GPUModelRunner):
                 size = super().capture_model(profile_only=profile_only)
         if not profile_only:
             self._zero_null_block()
+            if variants is not None:
+                from .megamoe_autocore.runtime import Runtime
+
+                variants.verify(self)
+                self.autocore = variants.runtime = Runtime(self, variants)
+                self.cudagraph_manager.batch_policy = self.autocore
+                logger.info("MegaMoE ready: %s", variants.ledger)
         return size
 
     # runtime_guard_step must stay INNER (below @torch.inference_mode()) so the
@@ -806,6 +826,11 @@ class NPUModelRunner(GPUModelRunner):
         valid_dummy_state_slots: bool = False,
         randomize_inputs: bool = False,
     ):
+        policy = getattr(self, "autocore", None)
+        # A no-forward scheduler notification is followed by the engine's
+        # lockstep dummy. Vote once on that actual forward, never twice.
+        if policy is not None and (dummy_run or scheduler_output.total_num_scheduled_tokens):
+            policy.begin(scheduler_output, dummy_run or is_profile)
         if isinstance(mirror := getattr(self, "kv_connector", None), HostMirrorConnector):
             mirror.begin_execution(not dummy_run and not is_profile)
 
@@ -832,6 +857,8 @@ class NPUModelRunner(GPUModelRunner):
         skip_dp_metadata_sync = should_skip_allreduce_across_dp_group(
             self.vllm_config, includes_draft_vote=True
         ) and not requires_lmhead_dp_sync(self.vllm_config)
+        if policy is not None:
+            skip_dp_metadata_sync = False
         dp_coordination_context = skip_dp_coordination() if skip_dp_metadata_sync else nullcontext()
         profile_kwargs = {"randomize_inputs": randomize_inputs}
         forward_failed = True
@@ -883,6 +910,8 @@ class NPUModelRunner(GPUModelRunner):
             )
             self.model.compute_logits(self.execute_model_state.hidden_states[dummy_indices])
         self.kvpp.complete_forward()
+        if policy is not None and (dummy_run or is_profile) and policy.plan is not None:
+            policy.finish()
 
         if dump_forward:
             if dummy_run:
@@ -1026,6 +1055,8 @@ class NPUModelRunner(GPUModelRunner):
                 manager._batch_budget = (drafts, batch_state.num_scheduled_tokens - drafts, budget)
         if self.pcp_manager is not None:
             self.pcp_manager.set_dispatch_batch_req_state(batch_state)
+        if getattr(self, "autocore", None) is not None:
+            self.autocore.batch = batch_state
         expert_offload.prepare_batch(self, batch_state)
         return batch_state, uniform_token_count
 

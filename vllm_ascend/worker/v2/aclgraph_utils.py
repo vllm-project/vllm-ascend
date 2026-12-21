@@ -115,9 +115,17 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         )
         self.breakable_cg_runner: BreakableACLGraphWrapper | None = None
         self.model_runner = model_runner
+        self.batch_policy = None
+        self.variants = None
         self.update_stream = self.model_runner.update_stream
         expert_offload.prepare_graph_capture(self, super().needs_capture)
         self.recovery_replayed_graphs: set[BatchExecutionDescriptor] | None = None
+
+    def release_graphs(self):
+        if self.variants is not None:
+            self.variants.invalidate()
+            self.model_runner.autocore = self.batch_policy = None
+        super().release_graphs()
 
     def run_pw_graph(self, model: nn.Module, model_inputs: dict[str, Any]) -> Any:
         try:
@@ -130,6 +138,11 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
 
     def run_fullgraph(self, desc: BatchExecutionDescriptor) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         """Override run_fullgraph to update full graph params in run_fullgraph."""
+        if self.variants is not None:
+            if self.variants.probe:
+                return self.variants.replay(desc, self.variants.probe)
+            if self.batch_policy is not None and self.batch_policy.selected:
+                return self.batch_policy.replay(desc)
         num_tokens = desc.num_tokens
         assert self.update_stream is not None
         attn_metadata = self.model_runner.model_state.attn_metadata
@@ -196,20 +209,28 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         capture_kwargs: dict[str, Any] = {} if vllm_version_is("0.35.0") else {"pp_handler": pp_handler}
         try:
             with communicator_switch():
-                return super().capture(
-                    model,
-                    model_state,
-                    input_buffers,
-                    intermediate_tensors,
-                    block_tables,
-                    attn_groups,
-                    kv_cache_config,
-                    pcp_manager=pcp_manager,
-                    use_aux_hidden_state_outputs=use_aux_hidden_state_outputs,
-                    lora_capture_hook=lora_capture_hook,
-                    progress_bar_desc=progress_bar_desc,
-                    **capture_kwargs,
-                )
+
+                def capture_native(manager):
+                    # Each variant owns its capture state, so bind the parent method to that manager.
+                    return super(ModelAclGraphManager, manager).capture(  # noqa: UP008
+                        model,
+                        model_state,
+                        input_buffers,
+                        intermediate_tensors,
+                        block_tables,
+                        attn_groups,
+                        kv_cache_config,
+                        pcp_manager=pcp_manager,
+                        use_aux_hidden_state_outputs=use_aux_hidden_state_outputs,
+                        lora_capture_hook=lora_capture_hook,
+                        progress_bar_desc=progress_bar_desc,
+                        **capture_kwargs,
+                    )
+
+                result = capture_native(self)
+                if self.variants is not None:
+                    self.variants.prepare(self, capture_native)
+                return result
         finally:
             # Input preparation can fail before ModelWithContext.forward runs.
             if metadata is not None:

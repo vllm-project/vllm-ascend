@@ -73,6 +73,7 @@ class AscendEPLBController(EPLBController):
         self.load_collection_phase = ascend_eplb_config.load_collection_phase
         self.expert_placement_path = ascend_eplb_config.expert_placement_path
         self.mode = ascend_eplb_config.mode
+        self.mapping_epoch = 0
         # The communicator choice needs one binding class on every EPLB rank,
         # so reach a group consensus before the policy or state is built.
         self.eplb_policy = None
@@ -125,6 +126,19 @@ class AscendEPLBController(EPLBController):
         if not load_dummy_weights and self.state is not None and self.expert_placement_path is not None:
             self.state.setup_pp_placement_export()
         super().maybe_start_async_loop(eplb_models_added, load_dummy_weights)
+
+    def step(self, is_dummy=False, is_profile=False):
+        if not getattr(self, "track_mapping", False):
+            return super().step(is_dummy, is_profile)
+        state = self.state
+        before = getattr(state, "expert_rearrangement_step", 0)
+        pending = state is not None and state._async_rearrangement_in_progress()
+        super().step(is_dummy, is_profile)
+        if state is not None and (
+            pending or state.expert_rearrangement_step < before or state._async_rearrangement_in_progress()
+        ):
+            # Invalidate every step spanning a multi-layer async relocation.
+            self.mapping_epoch += 1
 
     def set_batch_phase(self, batch_has_prefill: bool) -> None:
         self._load_collection_phase_matched = is_eplb_load_collection_phase_matched(
