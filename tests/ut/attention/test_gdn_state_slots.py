@@ -21,9 +21,16 @@ piecewise replays rely on a stable address) and non-index arguments pass
 through unchanged.
 """
 
+from types import SimpleNamespace
+
 import torch
 
-from vllm_ascend.attention.gdn import _bound_gdn_state_slots
+import vllm_ascend.attention.gdn as gdn
+from vllm_ascend.attention.gdn import (
+    _bound_gdn_state_slots,
+    _stable_token_index,
+    _token_index_capacity,
+)
 
 
 def test_out_of_range_slots_map_to_null_block_id():
@@ -55,3 +62,39 @@ def test_none_and_empty_inputs_pass_through():
 def test_zero_slots_disables_masking():
     index = torch.tensor([7, 4096], dtype=torch.int64)
     assert _bound_gdn_state_slots(index, num_slots=0).tolist() == [7, 4096]
+
+
+def test_token_index_capacity_covers_max_num_batched_tokens(monkeypatch):
+    fake_config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=16384)
+    )
+    monkeypatch.setattr(gdn, "get_current_vllm_config", lambda: fake_config)
+
+    assert _token_index_capacity(3) == 16384
+    assert _token_index_capacity(32768) == 32768
+
+
+def test_token_index_capacity_falls_back_with_floor_without_config(monkeypatch):
+    def _raise_no_config():
+        raise AssertionError("Current vLLM config is not set")
+
+    monkeypatch.setattr(gdn, "get_current_vllm_config", _raise_no_config)
+
+    assert _token_index_capacity(3) == 8192
+    assert _token_index_capacity(9000) == 9000
+
+
+def test_stable_token_index_refreshes_content_at_a_stable_address(monkeypatch):
+    def _raise_no_config():
+        raise AssertionError("Current vLLM config is not set")
+
+    monkeypatch.setattr(gdn, "get_current_vllm_config", _raise_no_config)
+
+    owner = torch.nn.Module()
+    first = _stable_token_index(owner, torch.tensor([3, 1, 2], dtype=torch.int64), "_buf")
+    address = first.data_ptr()
+    second = _stable_token_index(owner, torch.tensor([0, 2], dtype=torch.int64), "_buf")
+
+    assert second.data_ptr() == address
+    assert second.tolist() == [0, 2]
+    assert first[:2].tolist() == [0, 2]

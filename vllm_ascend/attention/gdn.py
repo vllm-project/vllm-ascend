@@ -15,6 +15,7 @@
 # limitations under the License.
 #
 
+import logging
 from functools import lru_cache, partial, wraps
 from inspect import signature
 
@@ -28,6 +29,7 @@ from fla_npu.ops.ascendc import (
 )
 from torch import nn
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
+from vllm.config import get_current_vllm_config
 from vllm.distributed import get_pcp_group
 from vllm.distributed.parallel_state import GroupCoordinator
 from vllm.forward_context import get_forward_context
@@ -65,6 +67,8 @@ from vllm_ascend.ops.triton.mamba.state_index import gather_ssm_states, scatter_
 from vllm_ascend.ops.triton.qwen4_exp.fused_gdn_prepare import fused_gdn_prepare
 from vllm_ascend.ops.triton.qwen4_exp.gdn_layer_norm_scatter import gdn_layer_norm_scatter_npu
 from vllm_ascend.utils import npu_stream_switch
+
+logger = logging.getLogger(__name__)
 
 _PACKED_CONV_WEIGHT_NAME = "ascend_conv1d_weight"
 _GDN_BA_STREAM: torch.npu.Stream | None = None
@@ -407,6 +411,23 @@ def _rearrange_decode_qkv(
     )
 
 
+_TOKEN_INDEX_CAPACITY_FLOOR = 8192
+
+
+def _token_index_capacity(n: int) -> int:
+    """Return a capacity large enough that a captured graph never reallocates."""
+    capacity = max(n, _TOKEN_INDEX_CAPACITY_FLOOR)
+    try:
+        vllm_config = get_current_vllm_config()
+    except AssertionError:
+        vllm_config = None
+    if vllm_config is not None:
+        max_num_batched_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+        if max_num_batched_tokens:
+            capacity = max(capacity, int(max_num_batched_tokens))
+    return capacity
+
+
 def _stable_token_index(
     owner: nn.Module,
     index: torch.Tensor,
@@ -419,7 +440,8 @@ def _stable_token_index(
     slices for the spec/non-spec token indices. Recording a temporary tensor
     bakes its address into the graph, so the replay reads another batch's
     indices. Refreshing a buffer owned by the layer keeps the address fixed and
-    the content current.
+    the content current. The capacity covers ``max_num_batched_tokens`` so a
+    captured graph is never invalidated by a later growth.
     """
     n = int(index.shape[0])
     buf = getattr(owner, attr, None)
@@ -429,8 +451,22 @@ def _stable_token_index(
         or buf.dtype != index.dtype
         or buf.device != index.device
     ):
-        buf = torch.empty(max(n, 8192), dtype=index.dtype, device=index.device)
+        capacity = _token_index_capacity(n)
+        if buf is not None:
+            logger.warning(
+                "Reallocating GDN token-index buffer %s (numel %d -> %d, dtype %s -> %s, device %s -> %s); "
+                "captured graphs holding the old address would read stale data",
+                attr,
+                buf.numel(),
+                capacity,
+                buf.dtype,
+                index.dtype,
+                buf.device,
+                index.device,
+            )
+        buf = torch.empty(capacity, dtype=index.dtype, device=index.device)
         setattr(owner, attr, buf)
+    assert buf.numel() >= n
     buf[:n].copy_(index)
     return buf[:n]
 
