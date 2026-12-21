@@ -27,6 +27,15 @@ from vllm_ascend.ops.triton.triton_utils import (
 )
 
 FP8_E4M3_MAX = 448.0
+# Q spans 16 heads per row. The single-head KV tiles also hold index Q/K
+# and, for C8, the quantization intermediates.
+_BF16_Q_ROWS = 4
+_BF16_KV_ROWS = 32
+_C8_KV_ROWS = 16
+# The second launch only pays off on larger eager batches. C8 also
+# amortizes row quantization, so it breaks even earlier than BF16.
+_C8_MIN_PREFILL_TOKENS = 1536
+_BF16_MIN_PREFILL_TOKENS = 4096
 
 
 @triton.jit
@@ -370,6 +379,273 @@ def _minimax_qknorm_rope_cache_kernel(
             )
 
 
+@triton.jit
+def _quantize_int8(x, scale):
+    q = tl.extra.cann.libdevice.nearbyint(tl.div_rn(x, scale))
+    return tl.minimum(tl.maximum(q, -127.0), 127.0).to(tl.int8)
+
+
+@triton.jit
+def _quantize_rows(y):
+    x = y.to(tl.float32)
+    peak = tl.max(tl.abs(x), axis=1)
+    scale = tl.where(peak > 0.0, peak * (1.0 / 127.0), 1.0)
+    return _quantize_int8(x, scale[:, None]), scale
+
+
+# Each packed TP4 row contains Q followed by K, V, index Q and index K.
+@triton.jit
+def _write_disjoint_rows(
+    key_ptr,
+    value_ptr,
+    scale_ptr,
+    slot_ptr,
+    base,
+    key,
+    value,
+    scale,
+    ROWS: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    CACHE_PAGE_STRIDE: tl.constexpr,
+    SCALE_PAGE_STRIDE: tl.constexpr,
+):
+    # A masked 2-D scatter serializes individual elements on A3. Write one
+    # contiguous head per valid slot, including tiles crossing a page boundary.
+    cols = tl.arange(0, HEAD_DIM)
+    for i in range(0, ROWS):
+        slot_id = tl.load(slot_ptr + base + i).to(tl.int32)
+        if slot_id >= 0:
+            offset = slot_id // PAGE_SIZE * CACHE_PAGE_STRIDE + slot_id % PAGE_SIZE * HEAD_DIM
+            tl.store(key_ptr + offset + cols[None, :], extract_slice(key, (i, 0), (1, HEAD_DIM), (1, 1)))
+            if value_ptr is not None:
+                tl.store(value_ptr + offset + cols[None, :], extract_slice(value, (i, 0), (1, HEAD_DIM), (1, 1)))
+            if scale_ptr is not None:
+                dst = slot_id // PAGE_SIZE * SCALE_PAGE_STRIDE + slot_id % PAGE_SIZE
+                tl.store(scale_ptr + dst + tl.arange(0, 1), extract_slice(scale, (i,), (1,), (1,)))
+
+
+@triton.jit
+def _write_rows(
+    key_ptr,
+    value_ptr,
+    scale_ptr,
+    slot_ptr,
+    base,
+    key,
+    value,
+    scale,
+    ROWS: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    CACHE_PAGE_STRIDE: tl.constexpr,
+    SCALE_PAGE_STRIDE: tl.constexpr,
+):
+    rows = tl.arange(0, ROWS)
+    cols = tl.arange(0, HEAD_DIM)
+    row = base + rows
+    slot = tl.load(slot_ptr + row).to(tl.int32)
+    # Cache strides are in cache elements. Scale strides are in FP32 elements.
+    first = tl.load(slot_ptr + base).to(tl.int32)
+    # A C8 page ends with a scale ledger. Even consecutive slots
+    # cannot be written as one tile when they straddle that ledger.
+    fast = (first >= 0) & (tl.sum((slot != first + rows).to(tl.int32), 0) == 0)
+    if CACHE_PAGE_STRIDE != PAGE_SIZE * HEAD_DIM:
+        fast = fast & (first % PAGE_SIZE + ROWS <= PAGE_SIZE)
+    if fast:
+        start = first // PAGE_SIZE * CACHE_PAGE_STRIDE + first % PAGE_SIZE * HEAD_DIM
+        offs = start + rows[:, None] * HEAD_DIM + cols[None, :]
+        tl.store(key_ptr + offs, key)
+        if value_ptr is not None:
+            tl.store(value_ptr + offs, value)
+        if scale_ptr is not None:
+            tl.store(scale_ptr + first // PAGE_SIZE * SCALE_PAGE_STRIDE + first % PAGE_SIZE + rows, scale)
+    else:
+        _write_disjoint_rows(
+            key_ptr,
+            value_ptr,
+            scale_ptr,
+            slot_ptr,
+            base,
+            key,
+            value,
+            scale,
+            ROWS,
+            PAGE_SIZE,
+            HEAD_DIM,
+            CACHE_PAGE_STRIDE,
+            SCALE_PAGE_STRIDE,
+        )
+
+
+@triton.jit
+def _prefill_cos_sin(cos_sin_ptr, positions_ptr, base, ROWS: tl.constexpr, SCALAR: tl.constexpr):
+    lane = tl.arange(0, 64)
+    if SCALAR:
+        block = tl.full((ROWS, 64), 0.0, tl.bfloat16)
+        for j in tl.static_range(0, ROWS):
+            pos = tl.load(positions_ptr + base + j).to(tl.int32)
+            part = tl.load(cos_sin_ptr + pos * 64 + lane)
+            block = insert_slice(block, part[None, :], (j, 0), (1, 64), (1, 1))
+    else:
+        row = tl.arange(0, ROWS)
+        pos = tl.load(positions_ptr + base + row).to(tl.int32)
+        first = tl.load(positions_ptr + base).to(tl.int32)
+        if tl.sum((pos != first + row).to(tl.int32), 0) == 0:
+            block = tl.load(cos_sin_ptr + (first + row[:, None]) * 64 + lane[None, :])
+        else:
+            block = tl.load(cos_sin_ptr + pos[:, None] * 64 + lane[None, :])
+    z = block.to(tl.float32)
+    c = extract_slice(z, (0, 0), (ROWS, 32), (1, 1))
+    s = extract_slice(z, (0, 32), (ROWS, 32), (1, 1))
+    return c, s
+
+
+@triton.jit
+def _bf16_norm(x, weight, EPS: tl.constexpr):
+    y = x.to(tl.float32)
+    y = y * tl.rsqrt(tl.sum(y * y, 1) / 128 + EPS)[:, None] * weight
+    return y.to(tl.bfloat16)
+
+
+@triton.jit
+def _bf16_rot64(y, c, s, ROWS: tl.constexpr, HEADS: tl.constexpr):
+    # Keep the two exact BF16 rounding points around the FP32 rotation.
+    size: tl.constexpr = ROWS * HEADS
+    a = extract_slice(y, (0, 0), (size, 32), (1, 1)).to(tl.float32)
+    b = extract_slice(y, (0, 32), (size, 32), (1, 1)).to(tl.float32)
+    if HEADS == 1:
+        lo = a * c - b * s
+        hi = b * c + a * s
+    else:
+        a3 = tl.reshape(a, (ROWS, HEADS, 32))
+        b3 = tl.reshape(b, (ROWS, HEADS, 32))
+        lo = tl.reshape(a3 * c[:, None, :] - b3 * s[:, None, :], (size, 32))
+        hi = tl.reshape(b3 * c[:, None, :] + a3 * s[:, None, :], (size, 32))
+    return lo.to(tl.bfloat16), hi.to(tl.bfloat16)
+
+
+@triton.jit
+def _bf16_rope(y, c, s, ROWS: tl.constexpr, HEADS: tl.constexpr):
+    lo, hi = _bf16_rot64(y, c, s, ROWS, HEADS)
+    y = insert_slice(y, lo, (0, 0), (ROWS * HEADS, 32), (1, 1))
+    return insert_slice(y, hi, (0, 32), (ROWS * HEADS, 32), (1, 1))
+
+
+# Main Q stays in BF16 on C8 and BF16 layers. Tile over four adjacent
+# tokens to amortize weight loading and keep each vector core occupied.
+@triton.jit(do_not_specialize=["tokens"])
+def _bf16_prefill_q(
+    packed_ptr,
+    cos_sin_ptr,
+    positions_ptr,
+    q_weight_ptr,
+    query_ptr,
+    tokens,
+    ROWS: tl.constexpr,
+    EPS: tl.constexpr,
+):
+    # TP4 stores 16 query heads and four single-head projections per row.
+    d = tl.arange(0, 128)
+    w = 1.0 + tl.load(q_weight_ptr + d).to(tl.float32)
+    for group in range(tl.program_id(0), tokens // ROWS, tl.num_programs(0)):
+        base = group * ROWS
+        c, s = _prefill_cos_sin(cos_sin_ptr, positions_ptr, base, ROWS, True)
+        x = tl.load(packed_ptr + (base + tl.arange(0, ROWS)[:, None]) * (20 * 128) + tl.arange(0, (16 * 128))[None, :])
+        y = _bf16_norm(tl.reshape(x, (ROWS * 16, 128)), w[None, :], EPS)
+        dest = query_ptr + base * (16 * 128)
+        lo, hi = _bf16_rot64(y, c, s, ROWS, 16)
+        tail = extract_slice(y, (0, 64), (ROWS * 16, 64), (1, 1))
+        ptr = dest + tl.arange(0, ROWS * 16)[:, None] * 128
+        tl.store(ptr + tl.arange(0, 32)[None, :], lo)
+        tl.store(ptr + 32 + tl.arange(0, 32)[None, :], hi)
+        tl.store(ptr + 64 + tl.arange(0, 64)[None, :], tail)
+
+
+@triton.jit(do_not_specialize=["tokens"])
+def _prefill_kv(
+    packed_ptr,
+    cos_sin_ptr,
+    positions_ptr,
+    k_weight_ptr,
+    index_q_weight_ptr,
+    index_k_weight_ptr,
+    key_ptr,
+    value_ptr,
+    index_query_ptr,
+    index_cache_ptr,
+    slots_ptr,
+    index_slots_ptr,
+    k_scale_ptr,
+    v_scale_ptr,
+    index_scale_ptr,
+    tokens,
+    ROWS: tl.constexpr,
+    CACHE_STRIDE: tl.constexpr,
+    SCALE_STRIDE: tl.constexpr,
+    EPS: tl.constexpr,
+):
+    # K, V, index Q and index K follow 16 Q heads. Reuse each tile's
+    # positions for all three rotations and keep the BF16 rounding points.
+    HEAD_DIM: tl.constexpr = 128
+    PAGE_SIZE: tl.constexpr = 128
+    cols = tl.arange(0, HEAD_DIM)
+    k_weight = 1.0 + tl.load(k_weight_ptr + cols).to(tl.float32)
+    iq_weight = 1.0 + tl.load(index_q_weight_ptr + cols).to(tl.float32)
+    ik_weight = 1.0 + tl.load(index_k_weight_ptr + cols).to(tl.float32)
+    if k_scale_ptr is not None:
+        v_scale = tl.load(v_scale_ptr + cols).to(tl.float32)
+    for group in range(tl.program_id(0), tokens // ROWS, tl.num_programs(0)):
+        base = group * ROWS
+        rows = base + tl.arange(0, ROWS)
+        cos, sin = _prefill_cos_sin(cos_sin_ptr, positions_ptr, base, ROWS, False)
+        src = packed_ptr + (rows[:, None] * 20 + 16) * HEAD_DIM + cols[None, :]
+        k = _bf16_rope(_bf16_norm(tl.load(src), k_weight[None, :], EPS), cos, sin, ROWS, 1)
+        v = tl.load(src + HEAD_DIM)
+        if k_scale_ptr is not None:
+            key, k_scale = _quantize_rows(k)
+            value = _quantize_int8(v.to(tl.float32), v_scale[None, :])
+        else:
+            key, value, k_scale = k, v, None
+        _write_rows(
+            key_ptr,
+            value_ptr,
+            k_scale_ptr,
+            slots_ptr,
+            base,
+            key,
+            value,
+            k_scale,
+            ROWS,
+            PAGE_SIZE,
+            HEAD_DIM,
+            CACHE_STRIDE,
+            SCALE_STRIDE,
+        )
+        iq = _bf16_rope(_bf16_norm(tl.load(src + 2 * HEAD_DIM), iq_weight[None, :], EPS), cos, sin, ROWS, 1)
+        tl.store(index_query_ptr + rows[:, None] * HEAD_DIM + cols[None, :], iq)
+        ik = _bf16_rope(_bf16_norm(tl.load(src + 3 * HEAD_DIM), ik_weight[None, :], EPS), cos, sin, ROWS, 1)
+        if index_scale_ptr is not None:
+            index_key, index_scale = _quantize_rows(ik)
+        else:
+            index_key, index_scale = ik, None
+        _write_rows(
+            index_cache_ptr,
+            None,
+            index_scale_ptr,
+            index_slots_ptr,
+            base,
+            index_key,
+            None,
+            index_scale,
+            ROWS,
+            PAGE_SIZE,
+            HEAD_DIM,
+            PAGE_SIZE * HEAD_DIM,
+            PAGE_SIZE,
+        )
+
+
 def minimax_qknorm_rope_cache(
     packed: torch.Tensor,
     cos_sin_cache: torch.Tensor,
@@ -400,6 +676,7 @@ def minimax_qknorm_rope_cache(
     a8c4_cache=None,
     compact_a8c4: bool = False,
     has_prefill: bool = False,
+    tile_prefill: bool = False,
     mxfp4_scales: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return Q/index Q and insert K/V/index K.
@@ -413,6 +690,7 @@ def minimax_qknorm_rope_cache(
     ``query_fp8`` preserves BF16 RoPE-output rounding before saturating to
     E4M3. Use it only when the query consumer accepts FP8; KV/index-cache
     writes and the index-query dtype are unchanged.
+    tile_prefill enables A3 TP4 tiling on pure prefill steps.
     With mxfp4_scales=(query_scales, key_scales), return packed E2M1
     index queries and write the packed index keys, plus both E8M0 scales.
     Otherwise index_key_out can receive BF16 keys for native quantization.
@@ -525,7 +803,85 @@ def minimax_qknorm_rope_cache(
         return query, index_query
     init_device_properties_triton()
     # Each program owns tokens congruent to its id modulo this grid.
-    num_programs = min(num_tokens, get_vectorcore_num())
+    vector_cores = get_vectorcore_num()
+    num_programs = min(num_tokens, vector_cores)
+    if k_scale is not None:
+        kv_rows, min_tokens = _C8_KV_ROWS, _C8_MIN_PREFILL_TOKENS
+    else:
+        kv_rows, min_tokens = _BF16_KV_ROWS, _BF16_MIN_PREFILL_TOKENS
+    # Tiled kernels assume packed TP4 projections and complete, unpadded
+    # tiles. Other layouts retain the existing stride-aware kernel below.
+    if (
+        tile_prefill
+        and num_tokens == num_actual_tokens
+        and num_tokens >= min_tokens
+        and num_tokens % kv_rows == 0
+        and (num_q_heads, num_kv_heads, num_index_heads, head_dim, rotary_dim) == (16, 1, 1, 128, 64)
+        and index_packed is packed
+        and packed.is_contiguous()
+        and packed.numel() < 2**31
+        and not materialize_index_key
+        and index_query_out is None
+        and query.dtype == index_query.dtype == torch.bfloat16
+        and cos_sin_cache.dtype == torch.bfloat16
+        and cos_sin_cache.is_contiguous()
+        and cos_sin_cache.numel() < 2**31
+        and positions.is_contiguous()
+        and all(x.dtype in (torch.int32, torch.int64) for x in (positions, slot_mapping, index_slot_mapping))
+        and all(x.dtype == torch.bfloat16 for x in (q_weight, k_weight, index_q_weight, index_k_weight))
+        and key_cache.shape[1] == 128
+        and index_cache.shape[1:] == (128, 128)
+        and index_cache.is_contiguous()
+        and index_cache.numel() < 2**31
+        and key_cache.dtype == index_cache.dtype
+        and key_cache.shape[0] * key_cache.stride(0) < 2**31
+        and (
+            (torch.bfloat16 == key_cache.dtype and key_cache.is_contiguous() and value_cache.is_contiguous())
+            or (
+                key_cache.dtype == torch.int8
+                and k_scale is not None
+                and key_cache.stride() == value_cache.stride() == (128 * (2 * head_dim + 4), head_dim, head_dim, 1)
+                and k_scale.stride(0) * k_scale.element_size() == key_cache.stride(0)
+            )
+        )
+    ):
+        _bf16_prefill_q[(min(vector_cores, num_tokens // _BF16_Q_ROWS),)](
+            packed,
+            cos_sin_cache,
+            positions,
+            q_weight,
+            query,
+            num_tokens,
+            _BF16_Q_ROWS,
+            eps,
+            enable_fp_fusion=False,
+            multibuffer=False,
+        )
+        _prefill_kv[(min(vector_cores, num_tokens // kv_rows),)](
+            packed,
+            cos_sin_cache,
+            positions,
+            k_weight,
+            index_q_weight,
+            index_k_weight,
+            key_cache,
+            value_cache,
+            index_query,
+            index_cache,
+            slot_mapping,
+            index_slot_mapping,
+            k_scale,
+            v_scale,
+            index_scale,
+            num_tokens,
+            kv_rows,
+            key_cache.stride(0),
+            k_scale.stride(0) if k_scale is not None else 0,
+            eps,
+            enable_fp_fusion=False,
+            multibuffer=False,
+        )
+        return query, index_query
     extras = a8c4_cache if a8c4_cache is not None else (key_cache, value_cache, key_cache, value_cache)
     # For long single-KV-head batches, stage only the new BF16 rows (4 MiB
     # at Q=8192). Reuse the same slot mapping and physical C4 layout.

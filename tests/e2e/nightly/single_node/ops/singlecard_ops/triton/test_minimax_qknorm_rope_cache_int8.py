@@ -324,3 +324,89 @@ def test_minimax_qknorm_rope_cache_int8_v_divides_in_fp32():
         "fused V quantization must divide in FP32 against the unrounded table "
         f"(expected all {expected.flatten()[0].item()}, got {got.flatten()[0].item()} for the review pair)"
     )
+
+
+@pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A3, reason="A3 packed prefill")
+@pytest.mark.parametrize("dtype,minimum,tile", [(torch.int8, 1536, 16), (torch.bfloat16, 4096, 32)])
+@pytest.mark.parametrize("case", ["below", "at", "above", "partial", "cross_page", "invalid"])
+def test_tp4_prefill_tiles(dtype, minimum, tile, case, monkeypatch):
+    """Check the actual dispatch and all outputs against the original kernel."""
+    from vllm_ascend.ops.triton.msa import minimax_qknorm_rope_cache as op
+
+    tokens = {
+        "below": minimum - tile,
+        "at": minimum,
+        "above": minimum + tile,
+        "partial": minimum + 1,
+        "cross_page": 13312,
+        "invalid": 16384,
+    }[case]
+    rng = torch.Generator().manual_seed(7)
+
+    def rand(*shape):
+        return torch.randn(*shape, generator=rng).bfloat16().npu()
+
+    packed = rand(tokens, 20 * 128)
+    original = packed.clone()
+    cos_sin = rand(tokens, 64)
+    weights = [rand(128) for _ in range(4)]
+    positions = torch.arange(tokens, device="npu")
+    slots = positions.clone()
+    index_slots = positions.to(torch.int32)
+    if case == "cross_page":
+        slots = slots.roll(3)
+        positions = positions.flip(0)
+    elif case == "invalid":
+        slots[::17] = -1
+        index_slots = torch.randperm(tokens, generator=rng, dtype=torch.int32).npu()
+        index_slots[::19] = -1
+    pages = (tokens + 127) // 128
+
+    def launch(tiled):
+        index = torch.zeros((pages, 128, 128), device="npu", dtype=dtype)
+        scales = {}
+        if dtype == torch.int8:
+            # Physical C8 page: K, V, then one FP32 K scale per token.
+            page = torch.zeros((pages, 128 * (128 + 128 + 4)), device="npu", dtype=dtype)
+            k, v, scale = page.split([128 * 128, 128 * 128, 128 * 4], dim=1)
+            key, value = k.view(pages, 128, 1, 128), v.view(pages, 128, 1, 128)
+            scales = dict(
+                k_scale=scale.view(torch.float32).view(pages, 1, 128),
+                v_scale=torch.full((1, 128), 0.02, device="npu"),
+                index_scale=torch.zeros((pages, 1, 128), device="npu"),
+            )
+        else:
+            key, value = torch.zeros((2, pages, 128, 1, 128), device="npu", dtype=dtype).unbind()
+        q, iq = minimax_qknorm_rope_cache(
+            packed,
+            cos_sin,
+            positions,
+            *weights,
+            key,
+            value,
+            index,
+            slots,
+            index_slots,
+            tokens,
+            16,
+            1,
+            1,
+            EPS,
+            tile_prefill=tiled,
+            **scales,
+        )
+        return q, iq, key, value, index, *scales.values()
+
+    baseline = launch(False)
+    launches = []
+    run = op._prefill_kv.run
+
+    def record(*args, **kwargs):
+        launches.append(True)
+        return run(*args, **kwargs)
+
+    monkeypatch.setattr(op._prefill_kv, "run", record)
+    for actual, expected in zip(launch(True), baseline, strict=True):
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    assert len(launches) == int(case not in ("below", "partial"))
+    torch.testing.assert_close(packed, original, atol=0, rtol=0)
