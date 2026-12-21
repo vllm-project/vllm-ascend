@@ -16,7 +16,7 @@ import regex as re
 import yaml
 
 # Any label outside pr_test.yaml's run-enabling allowlist
-# (ci-run, ready-precise, main2main, ready-a5, skip_ci) yields an
+# (ci-run, ready-precise, main2main, skip_ci) yields an
 # "E2E (ignored label): <name>" run. The name itself is irrelevant to the
 # prefix filter under test, so use a neutral one here.
 IGNORED_LABEL_RUN_TITLE = "E2E (ignored label): some-unrelated-label"
@@ -239,7 +239,6 @@ def workflow_jq(filename, step_id, variable):
         ("pr_run_command.yml", "inflight", "ACTIVE", "in_progress", "1"),
         ("pr_run_command.yml", "inflight", "AWAITING", "action_required", "1"),
         ("pr_run_command.yml", "inflight", "LAST_CONCLUSION", "completed", "failure"),
-        ("pr_rerun_command.yml", "rerun", "CANDIDATE_RUNS", "completed", "200|E2E|completed|failure|pull_request"),
         (
             "pr_ignore_owner_command.yml",
             "rerun",

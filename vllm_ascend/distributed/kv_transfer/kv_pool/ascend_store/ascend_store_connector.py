@@ -44,9 +44,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout im
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     has_shared_kv_sources,
 )
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.gva import (
-    MemCacheLayerwiseKVPoolScheduler,
-)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_scheduler import (
     LayerwiseKVPoolScheduler,
 )
@@ -76,16 +73,12 @@ if TYPE_CHECKING:
 def create_kv_pool_scheduler(
     vllm_config: VllmConfig, use_layerwise: bool, kv_cache_config: KVCacheConfig | None = None
 ) -> BaseKVPoolScheduler:
-    extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
-    if "store_tp_size" in extra_config:
+    if "store_tp_size" in vllm_config.kv_transfer_config.kv_connector_extra_config:
         # Shared objects have ordinary block ownership even when their copies
         # are submitted per layer. Do not enable shared-HBM offload scheduling.
         return KVPoolScheduler(vllm_config, False, kv_cache_config)
-    if not use_layerwise:
-        return KVPoolScheduler(vllm_config, False, kv_cache_config)
-    if str(extra_config.get("backend", "mooncake")).lower() == "memcache":
-        return MemCacheLayerwiseKVPoolScheduler(vllm_config, True, kv_cache_config)
-    return LayerwiseKVPoolScheduler(vllm_config, True, kv_cache_config)
+    scheduler_class = LayerwiseKVPoolScheduler if use_layerwise else KVPoolScheduler
+    return scheduler_class(vllm_config, use_layerwise, kv_cache_config)
 
 
 def create_kv_pool_worker(
@@ -329,14 +322,10 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
             if self.connector_scheduler is not None:
                 client = self.connector_scheduler.client
                 try:
-                    if isinstance(self.connector_scheduler, MemCacheLayerwiseKVPoolScheduler):
-                        self.connector_scheduler.shutdown_async_lookup()
+                    if client is not None:
+                        client.close()
                 finally:
-                    try:
-                        if client is not None:
-                            client.close()
-                    finally:
-                        self.connector_scheduler.store_scheduler.close()
+                    self.connector_scheduler.store_scheduler.close()
         finally:
             if hasattr(self, "lookup_server"):
                 self.lookup_server.close()
@@ -363,7 +352,7 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         """Ignore P/D handshake metadata because AscendStore handles PP via pool keys."""
         pass
 
-    def get_num_new_matched_tokens(self, request: "Request", num_computed_tokens: int) -> tuple[int | None, bool]:
+    def get_num_new_matched_tokens(self, request: "Request", num_computed_tokens: int) -> tuple[int, bool]:
         assert self.connector_scheduler is not None
         return self.connector_scheduler.get_num_new_matched_tokens(request, num_computed_tokens)
 
@@ -643,9 +632,18 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         )
 
     def get_block_ids_with_load_errors(self) -> set[int]:
-        """Return KV block IDs that failed to load on the worker."""
+        """Drain load failures and report block IDs the scheduler can handle."""
         assert self.connector_worker is not None
-        return self.connector_worker.get_block_ids_with_load_errors()
+        invalid_blocks = self.connector_worker.get_block_ids_with_load_errors()
+        if invalid_blocks and self.use_layerwise and self.connector_worker.num_kv_cache_groups > 1:
+            # The scheduler rejects flat block IDs because IDs can repeat across KV cache groups.
+            logger.error(
+                "Layerwise KV load failed for %d block IDs in a multi-group cache. "
+                "Continuing without scheduler recovery may produce incorrect output.",
+                len(invalid_blocks),
+            )
+            return set()
+        return invalid_blocks
 
     def get_kv_connector_kv_cache_events(self) -> AscendStoreKVEvents | None:
         """Return this poll's events, including an empty batch.

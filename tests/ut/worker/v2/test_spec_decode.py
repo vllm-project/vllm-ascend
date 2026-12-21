@@ -71,6 +71,7 @@ def test_eager_ngram_forwards_current_request_state(monkeypatch):
         "vllm.v1.worker.gpu.spec_decode.ngram.speculator",
         "NgramGPUSpeculator",
     )
+    assert not v2_spec_decode.can_reuse_speculator(config)
     result = init_speculator(config, device, req_states)
     assert result is speculator_cls.return_value
     speculator_cls.assert_called_once()
@@ -103,6 +104,7 @@ def test_draft_compilation_config_respects_enforce_eager(monkeypatch, enforce_ea
         cudagraph_capture_sizes=[6, 12, 24],
         max_cudagraph_capture_size=24,
     )
+    assert not v2_spec_decode.can_reuse_speculator(config)
     target_compilation = config.compilation_config
     speculator_cls = _mock_speculator_module(
         monkeypatch,
@@ -464,6 +466,12 @@ def test_init_speculator_main_supports_custom_speculator(custom_speculators):
     with pytest.raises(ValueError, match="requires request states"):
         init_speculator(cfg_with_req, device, None)
 
+    cfg_with_req.speculative_config.enforce_eager = True
+    cfg_with_req.compilation_config = SimpleNamespace(mode=CompilationMode.NONE)
+    assert v2_spec_decode.can_reuse_speculator(cfg_with_req)
+    cfg_with_req.compilation_config.mode = CompilationMode.VLLM_COMPILE
+    assert not v2_spec_decode.can_reuse_speculator(cfg_with_req)
+
     cfg_invalid = _make_config(
         "eagle",
         custom_method="my_invalid",
@@ -473,10 +481,16 @@ def test_init_speculator_main_supports_custom_speculator(custom_speculators):
         init_speculator(cfg_invalid, device)
 
 
-def test_310p_custom_mtp_receives_request_state(monkeypatch, custom_speculators):
-    _install_310p_spec_decode_patch(monkeypatch)
-    config = _make_config("mtp", "tests.fake_custom_speculator.CustomWithReqStates", custom_method="my_custom_mtp")
+@pytest.mark.parametrize("use_310p", [False, True])
+@pytest.mark.parametrize("takes_states", [False, True])
+def test_custom_mtp_with_builtin_class_name(monkeypatch, custom_speculators, use_310p, takes_states):
+    if use_310p:
+        _install_310p_spec_decode_patch(monkeypatch)
+    cls = custom_speculators.CustomWithReqStates if takes_states else custom_speculators.CustomNoReqStates
+    custom_speculators.MTPSpeculator = cls
+    config = _make_config("mtp", "tests.fake_custom_speculator.MTPSpeculator", custom_method="my_custom_mtp")
     req_states = object()
-    draft = init_speculator(config, torch.device("cpu"), req_states)
-    assert isinstance(draft, custom_speculators.CustomWithReqStates)
-    assert draft.args[2] is req_states
+    device = torch.device("cpu")
+    draft = init_speculator(config, device, req_states)
+    assert isinstance(draft, cls)
+    assert draft.args == ((config, device, req_states) if takes_states else (config, device))

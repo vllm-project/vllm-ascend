@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
-from types import SimpleNamespace
 
 import pytest
 import torch
@@ -9,7 +8,6 @@ import torch
 from vllm_ascend.device.device_op import A5DeviceAdaptor, DeviceOperator
 from vllm_ascend.models.qwen4_exp import qsa
 from vllm_ascend.models.qwen4_exp.c8_formats import QSAKVCacheFormat
-from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 
 
 @torch.inference_mode()
@@ -35,11 +33,6 @@ def test_qsa_v_scale_reload_replays_cache_write(monkeypatch):
         torch.empty((1, 2, 1, 512), dtype=torch.uint8, device="npu"),
     )
     layer.bind_kv_cache(cache)
-    runner = SimpleNamespace(
-        kv_cache_config=SimpleNamespace(num_blocks=1),
-        compilation_config=SimpleNamespace(static_forward_context={"qsa": layer}),
-    )
-    NPUModelRunner._fill_c8_mxfp_v_scale_caches(runner)
     token = torch.ones((1, 1, 256), dtype=torch.bfloat16, device="npu")
     slots = torch.zeros(1, dtype=torch.int64, device="npu")
     impl = qsa.AscendQSAImpl.__new__(qsa.AscendQSAImpl)
@@ -59,7 +52,7 @@ def test_qsa_v_scale_reload_replays_cache_write(monkeypatch):
         before = row.cpu()
         layer.attn.v_cache_scale.fill_(128)
         layer.process_weights_after_loading()
-        NPUModelRunner.refresh_c8_mxfp_v_scale_cpu_copies(runner, kv_resident=True)
+        layer.mxfp_v_scale.refresh(kv_resident=True)
         slots.fill_(1)
         graph.replay()
         replay = cache[1][0, 1].view(torch.uint8).cpu()

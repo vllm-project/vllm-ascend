@@ -217,50 +217,6 @@ def test_external_names_filter_preserves_parent_predicate():
     assert not model.is_unused_checkpoint_weight("ple.shard_1.weight")
 
 
-def test_real_loader_skips_mixed_shard_before_materialization(tmp_path, monkeypatch):
-    from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
-
-    if "filter_unused_per_tensor" not in DefaultModelLoader.Source.__dataclass_fields__:
-        pytest.skip("requires the unmerged vLLM #64395 loader")
-    from vllm.config.load import LoadConfig
-    from vllm.model_executor.model_loader import weight_utils
-
-    class Model(ple.ExternalPLEWeightsMixin, torch.nn.Module):
-        pass
-
-    external = "ple.shard_0.weight"
-    save_file({external: torch.ones(2), "model.weight": torch.zeros(2)}, str(tmp_path / "model.safetensors"))
-    model = Model()
-    model.embedding = torch.nn.Identity()
-    model.embedding.ple_external_checkpoint_names = frozenset({external})
-    seen = []
-    original = weight_utils.safe_open
-
-    class TrackingOpen:
-        def __init__(self, *args, **kwargs):
-            self.inner = original(*args, **kwargs)
-
-        def __enter__(self):
-            self.inner.__enter__()
-            return self
-
-        def __exit__(self, *args):
-            return self.inner.__exit__(*args)
-
-        def keys(self):
-            return self.inner.keys()
-
-        def get_tensor(self, name):
-            seen.append(name)
-            return self.inner.get_tensor(name)
-
-    monkeypatch.setattr(weight_utils, "safe_open", TrackingOpen)
-    loader = DefaultModelLoader(LoadConfig(safetensors_load_strategy="lazy"))
-    result = dict(loader.get_all_weights(SimpleNamespace(model=str(tmp_path), revision=None), model))
-    assert list(result) == ["model.weight"]
-    assert seen == ["model.weight"]
-
-
 def test_remote_model_state_prepares_rows_before_graph(monkeypatch):
     from vllm.models.qwen4_exp.common.ops import ple as ple_ops
 
