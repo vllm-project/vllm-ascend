@@ -132,7 +132,9 @@ def test_hy4_decode_routes_and_outputs(paged):
 
 
 @pytest.mark.parametrize("slots", [1, 6])
-@pytest.mark.parametrize("block,columns", [(64, 37), (192, 8192), (320, 33), (4032, 5), (4096, 1)])
+@pytest.mark.parametrize(
+    "block,columns", [(64, 37), (64, 16384), (192, 8192), (192, 16383), (320, 33), (4032, 5), (4096, 1)]
+)
 @torch.inference_mode()
 def test_hy4_raw_paged_decode_matches_compact_pipeline(slots, block, columns):
     """Compare direct paged reads against the complete pre-fusion IndexPool path."""
@@ -163,7 +165,7 @@ def test_hy4_raw_paged_decode_matches_compact_pipeline(slots, block, columns):
         positions[0, :, 6:9] = torch.arange(boundary - 1, boundary + 2)
     positions[1, :, -1] = columns * block - 1
     positions[-1, -1] = -1
-    positions = positions.npu()
+    positions = positions.int().npu()
     packed = gather_packed_c8_rows(cache, table, block, positions.flatten(1))
     expected = attend_compact_c8(
         query.flatten(0, 1),

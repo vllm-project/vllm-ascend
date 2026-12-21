@@ -226,9 +226,8 @@ __aicore__ inline void Run(GM_ADDR q, GM_ADDR k, GM_ADDR ids, GM_ADDR lens, GM_A
                 // Reuse the raw input banks for the request table only until ResolveIds finishes.
                 constexpr int tableUb = RawPaged ? Ub::Raw : Ub::Table;
                 if constexpr (RawPaged) {
-                    constexpr int idsUb = tableUb + MaxTablePages * sizeof(int32_t);
-                    static_assert(idsUb + Width * sizeof(int64_t) <= Ub::Pack);
-                    DataCopy(Local<int64_t>(idsUb, Width), Global<int64_t>(ids)[request * Width], Width);
+                    static_assert(tableUb + MaxTablePages * sizeof(int32_t) <= Ub::Pack);
+                    DataCopy(idx, src, Width);
                     DataCopyPad(Local<int32_t>(tableUb, MaxTablePages), Global<int32_t>(table)[(request / sq) * columns],
                                 DataCopyExtParams{1, static_cast<uint32_t>(columns * 4), 0, 0, 0},
                                 DataCopyPadExtParams<int32_t>{});
@@ -242,10 +241,10 @@ __aicore__ inline void Run(GM_ADDR q, GM_ADDR k, GM_ADDR ids, GM_ADDR lens, GM_A
                 Fence<HardEvent::MTE2_V>(0);
                 auto cnt = Local<int32_t>(Ub::Stats + 512, 8);
                 if (RawPaged && pageSize != PageUnit) {
-                    ResolveIds<trim, Width, Paged, RawPaged, true>(UbPtr<uint32_t>(Ub::Id), UbPtr<float>(Ub::Bias),
+                    ResolveIds<trim, Width, Paged, true>(UbPtr<uint32_t>(Ub::Id), UbPtr<float>(Ub::Bias),
                         UbPtr<int32_t>(Ub::Stats + 512), visible, UbPtr<uint32_t>(tableUb), pages, pageSize, pageMultiplier);
                 } else {
-                    ResolveIds<trim, Width, Paged, RawPaged>(UbPtr<uint32_t>(Ub::Id), UbPtr<float>(Ub::Bias),
+                    ResolveIds<trim, Width, Paged>(UbPtr<uint32_t>(Ub::Id), UbPtr<float>(Ub::Bias),
                         UbPtr<int32_t>(Ub::Stats + 512), visible, UbPtr<uint32_t>(tableUb), pages, PageUnit, 0);
                 }
                 if constexpr (RawPaged) {

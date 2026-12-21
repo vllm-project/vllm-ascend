@@ -51,7 +51,7 @@ static ge::graphStatus Tiling(gert::TilingContext* context) {
     const auto* indexDesc = context->GetInputDesc(2);
     if (kvDesc == nullptr || indexDesc == nullptr ||
         kvDesc->GetDataType() != (rawPaged ? ge::DT_UINT8 : ge::DT_FLOAT8_E4M3FN) ||
-        indexDesc->GetDataType() != (rawPaged ? ge::DT_INT64 : ge::DT_INT32)) {
+        indexDesc->GetDataType() != ge::DT_INT32) {
         return ge::GRAPH_FAILED;
     }
     const bool original = dense && heads == 32 && width == 2048;

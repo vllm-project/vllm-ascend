@@ -5,7 +5,7 @@
 
 namespace qsfa_a5_bsnd {
 constexpr int RawCacheBytes = 1000;
-constexpr int MaxTablePages = 8192;
+constexpr int MaxTablePages = 16384;
 constexpr int PageUnit = 64;
 constexpr int MaxPageSize = 4096;
 }  // namespace qsfa_a5_bsnd
