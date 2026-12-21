@@ -3341,14 +3341,6 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     ops.impl("npu_kv_quant_sparse_flash_attention_vllm", torch::kPrivateUse1,
              &vllm_ascend::npu_kv_quant_sparse_flash_attention_vllm);
 
-    // Check the installed OPP before the resolver changes residency state.
-    ops.def("hisparse_c8_ops_available() -> bool", []() {
-        static const bool available =
-            GetOpApiFuncAddr("aclnnFusedSparseAttentionOverlapC8") != nullptr &&
-            GetOpApiFuncAddr("aclnnFusedSparseAttentionOverlapC8GetWorkspaceSize") != nullptr &&
-            vllm_ascend::hisparse::resolver_supports_plan();
-        return available;
-    });
     ops.def("npu_fused_sparse_attention_overlap.c8(Tensor query, Tensor(a!) key, Tensor sparse_indices, "
             "Tensor hisparse_host_cache, Tensor hisparse_plan, Tensor actual_seq_lengths_query, "
             "Tensor actual_seq_lengths_kv, float scale_value) -> (Tensor, Tensor, Tensor)");

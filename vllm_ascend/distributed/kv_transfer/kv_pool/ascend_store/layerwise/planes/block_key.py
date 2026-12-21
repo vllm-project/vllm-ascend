@@ -24,6 +24,7 @@ from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, RSWASpec, get_group_layer_layouts
 from vllm_ascend.core.kv_cache_interface import supports_bounded_replay
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import BatchResultShapeError
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.base import (
     LayerwiseDataPlane,
 )
@@ -48,23 +49,30 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
 
     def __init__(self, worker: LayerwiseKVPoolWorker):
         self._worker = worker
+        # Publish the chunk boundary only after all layer loads finish.
+        self._completed_ends: dict[str, int] = {}
+        self._pending_ends: dict[str, int] = {}
         self._retain_running_prefix = self._can_retain_running_prefix(worker)
         if self._retain_running_prefix:
             logger.info("Mooncake layerwise keeps the full-attention prefix resident across prefill chunks")
 
     @staticmethod
     def _can_retain_running_prefix(worker: LayerwiseKVPoolWorker) -> bool:
-        # Running DSv4.1 requests retain their full-attention source pages,
-        # including blocks adopted from local prefix-cache hits. Private
-        # SWA/state groups are outside this plane.
         if not (
-            worker.block_key_hybrid
-            and worker.kv_role == "kv_producer"
+            worker.kv_role == "kv_producer"
             and worker.backend_name == "mooncake"
             and worker.kv_cache_config is not None
             and worker.cacheable_group_ids
-            and supports_bounded_replay(worker.vllm_config.model_config)
         ):
+            return False
+        if not worker.block_key_hybrid:
+            from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+
+            return (
+                worker.num_kv_cache_groups == 1
+                and worker.kv_cache_config.kv_cache_groups[0].manager_cls is FullAttentionManager
+            )
+        if not supports_bounded_replay(worker.vllm_config.model_config):
             return False
         for group_id in worker.cacheable_group_ids:
             specs = get_group_layer_layouts(worker.kv_cache_config.kv_cache_groups[group_id]).values()
@@ -92,7 +100,16 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
 
     def finish_sessions(self) -> None:
         worker = self._worker
-        if worker._layer_load_aborted.is_set() or worker.layerwise_offload:
+        aborted = worker._layer_load_aborted.is_set()
+        if self._pending_ends:
+            with worker._invalid_block_ids_lock:
+                failed = bool(worker._invalid_block_ids or worker._failed_requests)
+            receiver = worker.kv_recv_thread
+            if not aborted and not failed and receiver is not None and not receiver.load_disabled.is_set():
+                self._completed_ends = self._pending_ends
+            self._pending_ends = {}
+        if aborted or worker.layerwise_offload:
+            self._completed_ends.clear()
             req_ids = worker._current_layerwise_request_ids.copy()
             worker._release_layerwise_requests_for_retry(req_ids)
         else:
@@ -110,11 +127,13 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
         worker._layer_load_aborted.clear()
         worker._current_layerwise_request_ids = {request.req_id for request in requests}
         worker._current_layerwise_last_chunk_req_ids = {request.req_id for request in requests if request.is_last_chunk}
+        self._pending_ends.clear()
         get_key_slots: list[tuple[ReqMeta, str, int, int | None]] = []
         for request in requests:
             get_key_slots.extend(
                 (request, key, block_id, slot) for key, block_id, slot in self._prepare_single_get_session(request)
             )
+        self._completed_ends.clear()
         worker._open_layerwise_get_sessions(get_key_slots)
         if on_get_sessions_ready is not None:
             on_get_sessions_ready(len(get_key_slots))
@@ -195,8 +214,20 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
         request.transfer.load_block_keys = []
         request.transfer.load_last_block_key = None
         request.transfer.load_keys = []
-        current_entries: list[tuple[str, int]] = []
         load_spec = request.load_spec
+        if self._retain_running_prefix and not worker.use_kvpp:
+            if not request.is_last_chunk:
+                self._pending_ends[request.req_id] = request.target_token_len
+            # Running full-attention requests append pages. New and resumed
+            # requests have no computed prefix, even when the request ID repeats.
+            if (
+                load_spec is None
+                and request.computed_prefix_tokens > 0
+                and self._completed_ends.get(request.req_id) == request.computed_prefix_tokens
+            ):
+                return []
+
+        current_entries: list[tuple[str, int]] = []
         if load_spec is not None and load_spec.can_load:
             cached_tokens = load_spec.kvpool_cached_tokens
             if not worker.use_eagle:
@@ -381,6 +412,10 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
                 if new:
                     try:
                         codes = worker._start_layerwise_put_keys(new, sum(worker.group_block_len[group]))
+                    except BatchResultShapeError as exc:
+                        worker._queue_layerwise_revoke_keys(new)
+                        logger.error("Invalid batch_put_start results for group %d: %s", group, exc)
+                        codes = [-1] * len(new)
                     except Exception:
                         worker._queue_layerwise_revoke_keys(new)
                         raise

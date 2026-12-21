@@ -272,6 +272,7 @@ Common Issues Tip: If you encounter issues, please refer to the [Public FAQs](..
 
 Service Verification:
 Use the API port configured for the selected deployment. For the 950DT example, use port `8000`.
+Replace `<node0_ip>` with the IP address of the server; for the single-node deployment, use `localhost` when running this command in another terminal or shell in the same container.
 
 ```shell
 curl http://<node0_ip>:8000/v1/chat/completions \
