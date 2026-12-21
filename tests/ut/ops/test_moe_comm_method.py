@@ -17,6 +17,7 @@ from vllm_ascend.ops.fused_moe.moe_comm_method import (
     FusedMC2CommImpl,
     MC2CommImpl,
 )
+from vllm_ascend.ops.fused_moe.prepare_finalize import PrepareAndFinalizeWithMC2
 from vllm_ascend.ops.fused_moe.token_dispatcher import TokenDispatcherWithMC2
 from vllm_ascend.quantization.methods.base import QuantType
 
@@ -119,6 +120,54 @@ class TestMoECommMethod(TestBase):
                 self.assertIn("mega_moe_max_tokens", mock_warning_once.call_args.args[0])
                 mock_warning_once.reset_mock()
                 comm_impl.get_symm_buffer_for_mega_moe.reset_mock()
+
+    @patch("vllm_ascend.ops.fused_moe.moe_comm_method._EXTRA_CTX")
+    @patch(
+        "vllm_ascend.ops.fused_moe.moe_comm_method.moe_utils._get_cann_mega_moe_quant_settings",
+        return_value=(0, None, None),
+    )
+    @patch("vllm_ascend.ops.fused_moe.moe_comm_method.get_current_hardware_profile")
+    def test_mega_moe_padding_routes(self, profile, quant_settings, ctx):
+        comm = self._make_fused_mc2_comm_for_buffer_init()
+        comm.prepare_finalize = MagicMock(spec=PrepareAndFinalizeWithMC2)
+        comm._padding_routes = None
+        comm.mega_moe_symm_buffer = MagicMock()
+        comm.mega_moe = MagicMock(return_value=(torch.empty(0), torch.empty(0)))
+        weights = MoEWeights(w1=[torch.zeros(8, 16)], w2=[torch.zeros(16, 8)])
+        inp = MagicMock()
+        inp.hidden_states = torch.zeros(5, 8)
+        inp.topk_weights = torch.rand(5, 2)
+        inp.topk_ids = torch.tensor([[7, 3]] * 5, dtype=torch.int32)
+        inp.layer.mega_moe_activation_kwargs = {}
+        inp.routing.mc2_mask = torch.ones(5, dtype=torch.bool)
+        for device, padding, profile_run, force, mixed in (
+            (AscendDeviceType.A5, 4, False, False, False),
+            (AscendDeviceType.A5, 5, False, False, False),
+            (AscendDeviceType.A5, 2, False, False, False),
+            (AscendDeviceType.A5, 0, False, False, False),
+            (AscendDeviceType.A3, 4, False, False, False),
+            (AscendDeviceType.A5, 4, True, False, False),
+            (AscendDeviceType.A5, 4, False, True, False),
+            (AscendDeviceType.A5, 4, False, False, True),
+        ):
+            with self.subTest(device=device, padding=padding, profile=profile_run, force=force, mixed=mixed):
+                profile.return_value = get_hardware_profile(device)
+                comm.prepare_finalize.local_padding_rows = padding
+                ctx.in_profile_run = profile_run
+                self.mock_ascend_config.enable_force_eplb = force
+                inp.layer.mix_placement = mixed
+                original = inp.topk_ids.clone()
+                comm._apply_cann_mega_moe(inp, weights)
+                _, ids, scores = comm.mega_moe.call_args.args[:3]
+                torch.testing.assert_close(inp.topk_ids, original)
+                torch.testing.assert_close(scores, inp.topk_weights)
+                if device == AscendDeviceType.A5 and padding and not (profile_run or force or mixed):
+                    torch.testing.assert_close(ids[:-padding], original[:-padding])
+                    counts = torch.bincount(ids[-padding:].flatten(), minlength=8)
+                    self.assertLessEqual(int(counts.max() - counts.min()), 1)
+                    self.assertTrue((ids[-padding:, 0] != ids[-padding:, 1]).all())
+                else:
+                    torch.testing.assert_close(ids, original)
 
     def test_apply_cann_mega_moe_passes_oai_kwargs_when_supported(self):
         captured = {}

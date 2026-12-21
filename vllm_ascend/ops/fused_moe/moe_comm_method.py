@@ -36,6 +36,7 @@ from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput, buil
 from vllm_ascend.ops.fused_moe.dataclass.prepare_finalize import MoEPrepareOutput
 from vllm_ascend.ops.fused_moe.dataclass.token_dispatcher import build_token_dispatch_input
 from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import DeepGemmPackedWeights, deepgemm_device_supported
+from vllm_ascend.ops.fused_moe.force_eplb import _build_round_robin_topk
 from vllm_ascend.ops.fused_moe.moe_mlp import apply_moe_mlp, maybe_record_event
 from vllm_ascend.ops.fused_moe.prepare_finalize import (
     PrepareAndFinalize,
@@ -329,6 +330,7 @@ class FusedMC2CommImpl(MC2CommImpl):
     def __init__(self, moe_config):
         super().__init__(moe_config)
         self._mega_moe_hccl_state_stale = False
+        self._padding_routes: torch.Tensor | None = None
         self.enable_fused_mc2 = get_ascend_config().enable_fused_mc2
         if self.enable_fused_mc2 == 1 and is_mega_moe_supported():
             self.mega_moe_symm_buffer = None
@@ -557,6 +559,39 @@ class FusedMC2CommImpl(MC2CommImpl):
             dispatch_quant_out_dtype=dispatch_quant_out_dtype,
         )
 
+    def _balance_padding_routes(self, ids: torch.Tensor, layer) -> torch.Tensor:
+        """Distribute only the discarded suffix across the physical experts."""
+        prepare = getattr(self, "prepare_finalize", None)
+        if not isinstance(prepare, PrepareAndFinalizeWithMC2) or not prepare.local_padding_rows:
+            return ids
+        padding = prepare.local_padding_rows
+        if padding > ids.shape[0] or getattr(layer, "mix_placement", False):
+            return ids
+        if _EXTRA_CTX.in_profile_run or get_ascend_config().enable_force_eplb:
+            return ids
+
+        top_k = ids.shape[1]
+        experts = self.moe_config.num_experts
+        ep_size = self.token_dispatcher.ep_world_size
+        if not 0 < top_k <= experts or experts % ep_size:
+            return ids
+
+        # Keep one table per communicator, even when the DP imbalance varies
+        # every step. The operator consumes int32 IDs on this device.
+        routes = self._padding_routes
+        if routes is None or routes.shape[0] < padding or routes.shape[1] != top_k or routes.device != ids.device:
+            routes = _build_round_robin_topk(
+                num_tokens=padding,
+                top_k=top_k,
+                num_logical_experts=experts,
+                ep_size=ep_size,
+                ep_rank=self.token_dispatcher.ep_rank_id,
+                device=ids.device,
+                dtype=ids.dtype,
+            )
+            self._padding_routes = routes
+        return torch.cat((ids[:-padding], routes[:padding]))
+
     def _apply_cann_mega_moe(
         self,
         fused_experts_input: MoEFusedExpertsInput,
@@ -602,11 +637,12 @@ class FusedMC2CommImpl(MC2CommImpl):
             self.mega_moe_symm_buffer.dispatch_quant_mode = dispatch_quant_mode
             self.mega_moe_symm_buffer.dispatch_quant_out_dtype = dispatch_quant_out_dtype
 
+        topk_ids = fused_experts_input.topk_ids.to(torch.int32)
         x_active_mask = None
         # Ascend 950 (A5) MegaMoe only support a null x_active_mask, and it
         # must be passed as None. But on A2/A3 it must be valid.
         if get_current_hardware_profile().supports(HardwareCapability.CANN_MEGAMOE_MXFP):
-            x_active_mask = None
+            topk_ids = self._balance_padding_routes(topk_ids, fused_experts_input.layer)
         else:
             if self.token_dispatcher.global_bs == 0 and fused_experts_input.routing.mc2_mask is not None:
                 # mc2_mask comes from the reserved bool buffer in
@@ -695,7 +731,7 @@ class FusedMC2CommImpl(MC2CommImpl):
                 topk_weights = topk_weights * routed_scaling_factor
         out, expert_tokens = self.mega_moe(
             fused_experts_input.hidden_states,
-            fused_experts_input.topk_ids.to(torch.int32),
+            topk_ids,
             topk_weights,
             weight1,
             weight2,

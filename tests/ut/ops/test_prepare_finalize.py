@@ -74,6 +74,7 @@ class TestPrepareAndFinalize(unittest.TestCase):
         # Check padding and split
         self.assertEqual(h_out.shape[0], 4)
         self.assertEqual(r_out.shape[0], 4)
+        self.assertEqual(layer.local_padding_rows, 1)
         self.assertEqual(mask.tolist(), [1, 0, 1])
         self.assertEqual(padded_hidden_states_shape, torch.Size([4, 8]))
 
@@ -103,6 +104,7 @@ class TestPrepareAndFinalize(unittest.TestCase):
                     local = hidden[rank * shard_size : (rank + 1) * shard_size]
                     logits = local[:, :2].clone()
                     prepared = layer.prepare(local, logits, replace_allreduce=True)
+                    self.assertEqual(layer.local_padding_rows, padded_num_tokens // 4 - shard_size)
                     expected_mask = torch.zeros(padded_num_tokens // 4, dtype=torch.bool)
                     expected_mask[:shard_size] = torch.arange(rank * shard_size, (rank + 1) * shard_size) < num_tokens
                     torch.testing.assert_close(prepared.mc2_mask, expected_mask)
@@ -130,6 +132,25 @@ class TestPrepareAndFinalize(unittest.TestCase):
                     torch.testing.assert_close(prepared_ids[:shard_size], local_ids)
                     self.assertEqual(len(prepared_ids), len(expected_mask))
                     torch.testing.assert_close(layer.finalize(prepared.hidden_states, reduce_results=False), local)
+
+    @patch("vllm_ascend.ops.fused_moe.prepare_finalize.get_tensor_model_parallel_world_size", return_value=3)
+    @patch("vllm_ascend.ops.fused_moe.prepare_finalize.get_tensor_model_parallel_rank")
+    @patch("vllm_ascend.ascend_forward_context.get_forward_context")
+    def test_mc2_padding_after_tp_split(self, mock_context, mock_tp_rank, mock_tp_size):
+        # Split eight rows into 3/3/2, with four source rows in the first step.
+        for rank, padding in enumerate((0, 2, 2)):
+            mock_tp_rank.return_value = rank
+            layer = PrepareAndFinalizeWithMC2(self.moe_config)
+            for n, expected in ((4, padding), (8, 0)):
+                with self.subTest(rank=rank, n=n):
+                    mock_context.return_value.additional_kwargs = {
+                        "mc2_mask": torch.arange(8) < n,
+                        "padded_num_tokens": 8,
+                    }
+                    hidden = torch.ones(n, 8)
+                    prepared = layer.prepare(hidden, hidden[:, :2])
+                    self.assertEqual(layer.local_padding_rows, expected)
+                    self.assertEqual(int((prepared.hidden_states[:, 0] == 0).sum()), expected)
 
     @patch("vllm_ascend.ops.fused_moe.prepare_finalize.get_tensor_model_parallel_world_size", return_value=2)
     @patch("vllm_ascend.ops.fused_moe.prepare_finalize.get_tensor_model_parallel_rank", return_value=0)

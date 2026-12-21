@@ -249,6 +249,7 @@ class PrepareAndFinalizeWithMC2(PrepareAndFinalizeWithAll2All):
     def __init__(self, moe_config: FusedMoEConfig):
         super().__init__(moe_config)
         self._restore_tp_across_dp()
+        self.local_padding_rows = 0
 
     def _restore_tp_across_dp(self):
         """
@@ -337,14 +338,17 @@ class PrepareAndFinalizeWithMC2(PrepareAndFinalizeWithAll2All):
         """
         self.replace_allreduce = replace_allreduce
         mc2_mask = _EXTRA_CTX.mc2_mask
+        target_pad_length = _EXTRA_CTX.padded_num_tokens
+        self.local_padding_rows = 0
         if self.replace_allreduce:
             # SP shards use the local token count, not the largest DP batch.
             # Select valid bits before adding padding for uniform MC2 batches.
             self.num_tokens = hidden_states.shape[0]
             start = self.tp_rank * self.num_tokens
             mc2_mask = mc2_mask[start : start + self.num_tokens]
-            pad_size = _EXTRA_CTX.padded_num_tokens // self.tp_size - self.num_tokens
+            pad_size = target_pad_length // self.tp_size - self.num_tokens
             if pad_size > 0:
+                self.local_padding_rows = pad_size
                 hidden_states = nn.functional.pad(hidden_states, (0, 0, 0, pad_size))
                 router_logits = nn.functional.pad(router_logits, (0, 0, 0, pad_size))
                 mc2_mask = nn.functional.pad(mc2_mask, (0, pad_size), value=False)
@@ -356,15 +360,20 @@ class PrepareAndFinalizeWithMC2(PrepareAndFinalizeWithAll2All):
         padded_hidden_states_shape = hidden_states.shape
         if not self.replace_allreduce:
             self.num_tokens, _ = hidden_states.shape
-            target_pad_length = _EXTRA_CTX.padded_num_tokens
             pad_size = target_pad_length - self.num_tokens
 
             if pad_size > 0 and self.tp_size > 1:
+                # The suffix discarded by finalize can fill a whole TP shard,
+                # part of one, or none. Match tensor_split's uneven splits.
+                rows, remainder = divmod(target_pad_length, self.tp_size)
+                end = rows * (self.tp_rank + 1) + min(self.tp_rank + 1, remainder)
                 padded_hidden_states_shape = torch.Size((target_pad_length, *hidden_states.shape[1:]))
                 hidden_states = _pad_and_split_tokens(hidden_states, target_pad_length, self.tp_size, self.tp_rank)
                 router_logits = _pad_and_split_tokens(router_logits, target_pad_length, self.tp_size, self.tp_rank)
+                self.local_padding_rows = min(hidden_states.shape[0], max(0, end - self.num_tokens))
             else:
                 if pad_size > 0:
+                    self.local_padding_rows = pad_size
                     hidden_states = _pad_tokens_with_cat(hidden_states, target_pad_length)
                     router_logits = _pad_tokens_with_cat(router_logits, target_pad_length)
                     padded_hidden_states_shape = hidden_states.shape
