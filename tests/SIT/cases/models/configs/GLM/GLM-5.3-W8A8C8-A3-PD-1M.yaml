@@ -7,6 +7,7 @@ dp_load_balancing: external
 
 routing:
   type: "disaggregated_prefill"
+  proxy_script: "examples/disaggregated_prefill_v1/load_balance_proxy_layerwise_server_example.py"
   groups:
     prefiller: [ 0, 1 ]
     decoder: [ 2, 3 ]
