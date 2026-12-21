@@ -137,8 +137,9 @@ def chunk_fwd_kernel_o_par(
     The wrapper only dispatches here for a single non-varlen sequence
     (B == 1, cu_seqlens is None) with T % BT == 0 and K * V <= 4096 (the
     (K, V) state tile must fit in one block, e.g. K == V == 32 or 64), and
-    H % G == 0 with G == 4 (tuned on 910B4). q/k carry the same head count
-    H as v (no GQA mapping is applied, matching the GDN call sites).
+    H % G == 0 with G == 4 (tuned on 910B4), and Hg == H: q/k are addressed
+    by the value-head count H (no GQA mapping), so GQA inputs stay on the
+    stock kernel.
     h keeps the stock contract: h[i_t] is the BEFORE-state of chunk i_t.
     Bit-exact with the stock kernel on in-domain data (verified:
     torch.equal against the stock kernel at T = 1024 / 4096 / 8192).
@@ -211,9 +212,10 @@ def chunk_fwd_o(
 
     # Chunk-parallel fast path (see kernel docstring): grid
     # (T // BT, H // G) with G == 4 heads per program (tuned on 910B4)
-    # instead of (cdiv(V, BV), N * H).
+    # instead of (cdiv(V, BV), N * H). Hg == H is required: the parallel
+    # kernel addresses q/k by the value-head count H (no GQA mapping).
     _G = 4
-    if B == 1 and cu_seqlens is None and T % BT == 0 and K * V <= 4096 and H % _G == 0:
+    if B == 1 and cu_seqlens is None and T % BT == 0 and K * V <= 4096 and H % _G == 0 and Hg == H:
         chunk_fwd_kernel_o_par[(T // BT, H // _G)](
             q=q,
             k=k,

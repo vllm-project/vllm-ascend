@@ -6,9 +6,9 @@
 # (cdiv(V, BV), N * H) grid that serializes all NT chunks per head).
 #
 # Gate contract (see the wrapper): B == 1, cu_seqlens is None,
-# T % BT == 0, K * V <= 4096, H % 4 == 0. The fast path must be bit-exact
-# with the stock kernel on in-domain inputs; out-of-gate shapes must fall
-# back to the stock kernel and keep working.
+# T % BT == 0, K * V <= 4096, H % 4 == 0, Hg == H. The fast path must be
+# bit-exact with the stock kernel on in-domain inputs; out-of-gate shapes
+# must fall back to the stock kernel and keep working.
 
 import pytest
 import torch
@@ -120,6 +120,21 @@ def test_gate_fallback_large_state_tile():
     glog = -torch.rand(1, T, H, dtype=torch.float32, device=DEVICE)
     fast = chunk_fwd_o(q, k, v, h, glog, scale=K_**-0.5)
     assert torch.equal(fast, _stock(q, k, v, h, glog, scale=K_**-0.5))
+
+
+def test_gate_fallback_gqa():
+    # Hg = 64, H = 128 (GQA): the parallel kernel addresses q/k by the
+    # value-head count H (no GQA mapping), so the gate must keep GQA on the
+    # stock kernel, which maps q/k heads via Hg; output must stay bit-exact.
+    T, Hg_, H_, K_, V_ = 1024, 64, 128, 32, 32
+    q = torch.randn(1, T, Hg_, K_, dtype=DTYPE, device=DEVICE)
+    k = torch.randn(1, T, Hg_, K_, dtype=DTYPE, device=DEVICE)
+    v = torch.randn(1, T, H_, V_, dtype=DTYPE, device=DEVICE)
+    NT = T // BT
+    h = torch.randn(1, NT, H_, K_, V_, dtype=DTYPE, device=DEVICE)
+    glog = -torch.rand(1, T, H_, dtype=torch.float32, device=DEVICE)
+    fast = chunk_fwd_o(q, k, v, h, glog, scale=SCALE)
+    assert torch.equal(fast, _stock(q, k, v, h, glog))
 
 
 def test_torch_reference_sanity():
