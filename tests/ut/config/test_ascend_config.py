@@ -57,7 +57,8 @@ from vllm_ascend.ascend_config import (
 )
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
-from vllm_ascend.platform import _fix_upstream_eplb_config, _validate_parallel_config
+from vllm_ascend.feature_validation import _validate_parallel_config
+from vllm_ascend.platform import _fix_upstream_eplb_config
 from vllm_ascend.utils import clear_enable_sp, enable_sp, shared_expert_dp_enabled
 
 

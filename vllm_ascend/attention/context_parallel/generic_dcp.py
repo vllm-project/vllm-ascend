@@ -5,8 +5,6 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from vllm.logger import logger
 
-from vllm_ascend.utils import model_uses_sfa_sparse, uses_ascend_store_memcache
-
 if TYPE_CHECKING:
     from vllm.config import ModelConfig, ParallelConfig, VllmConfig
     from vllm.v1.kv_cache_interface import KVCacheGroup
@@ -73,6 +71,8 @@ def _get_kv_transfer_kernel_block_size(vllm_config: "VllmConfig", block_size: in
     get_kernel_size = getattr(hf_config, "get_kv_transfer_kernel_block_size", None)
     if transfer_config is None or not callable(get_kernel_size):
         return None
+
+    from vllm_ascend.utils import uses_ascend_store_memcache
 
     # Memcache pooling preserves Mooncake V2's kernel-block transfers.
     if transfer_config.kv_connector in ("MooncakeConnectorV2", "MooncakePullConnector") or (
@@ -149,6 +149,8 @@ def validate_dcp_kv_interleave(vllm_config: "VllmConfig", block_size: int) -> No
             "to match the KV cache block size. "
             f"Got interleave={cp_kv_cache_interleave_size}, block_size={block_size}. {interleave_hint}"
         )
+
+    from vllm_ascend.utils import model_uses_sfa_sparse
 
     if model_uses_sfa_sparse(vllm_config.model_config, include_kpool=True):
         logger.warning_once(
