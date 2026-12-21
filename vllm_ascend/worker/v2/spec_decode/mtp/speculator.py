@@ -24,8 +24,9 @@ from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.speculator import Asc
 
 
 class AscendMTPSpeculator(AscendTargetDependentARSpeculator, MTPSpeculator):
-    """Ascend MTP speculator (MLA/QSA draft). All MLA handling is in the base
-    (AscendTargetDependentARSpeculator)."""
+    """Enable local greedy reduction for compatible Ascend MTP drafts."""
+
+    use_local_argmax_reduction: bool
 
     def _validate_local_argmax_reduction(self) -> None:
         if (

@@ -8,15 +8,12 @@ from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import direct_register_custom_op
 
-_NAN_ORDERED_KEY = 0x7FFFFFFF
-
 
 def _float32_to_ordered_int32_torch(vals: torch.Tensor) -> torch.Tensor:
-    """Encode Ascend ArgMax ordering, including NaNs and signed zero."""
+    """Encode greedy_argmax scores using Ascend's signed-zero ordering."""
+    vals = vals.masked_fill(vals.isnan(), -torch.inf)
     bits = vals.to(torch.float32).contiguous().view(torch.int32)
-    is_nan = torch.bitwise_and(bits, 0x7FFFFFFF) > 0x7F800000
-    ordered = torch.where(bits < 0, torch.bitwise_xor(bits, 0x7FFFFFFF), bits)
-    return torch.where(is_nan, torch.full_like(ordered, _NAN_ORDERED_KEY), ordered)
+    return torch.where(bits < 0, torch.bitwise_xor(bits, 0x7FFFFFFF), bits)
 
 
 @triton.jit(do_not_specialize=["rows", "vocab_start"])
@@ -28,7 +25,6 @@ def _pack_local_argmax_pair_kernel(
     logits_stride_1,
     rows,
     vocab_start,
-    NAN_KEY: tl.constexpr,
     BLOCK_M: tl.constexpr,
 ):
     pid = tl.program_id(0)
@@ -37,12 +33,12 @@ def _pack_local_argmax_pair_kernel(
     local_idx = tl.load(indices_ptr + row, mask=mask, other=0).to(tl.int32)
     offset = row.to(tl.int64) * logits_stride_0 + local_idx.to(tl.int64) * logits_stride_1
     val = tl.load(logits_ptr + offset, mask=mask, other=0.0).to(tl.float32)
+    # greedy_argmax masks NaNs without changing logits. On a shard containing
+    # only NaNs and -inf the selected original value can still be NaN.
+    val = tl.where(val != val, float("-inf"), val)
     bits = val.to(tl.int32, bitcast=True)
-    # Match the full-vocabulary Ascend ArgMax. NaNs precede all numbers and
-    # +0.0 ranks ahead of -0.0. Equal keys keep the first shard during reduction.
-    is_nan = (bits & 0x7FFFFFFF) > 0x7F800000
+    # Ascend ArgMax ranks +0.0 ahead of -0.0. Equal keys keep the first shard.
     ordered_key = tl.where(bits < 0, bits ^ 2147483647, bits)
-    ordered_key = tl.where(is_nan, NAN_KEY, ordered_key)
     global_idx = local_idx + vocab_start
     tl.store(out_pair_ptr + row * 2, ordered_key, mask=mask)
     tl.store(out_pair_ptr + row * 2 + 1, global_idx, mask=mask)
@@ -91,19 +87,15 @@ def pack_local_argmax_pair(
             logits.stride(1),
             rows,
             int(vocab_start),
-            NAN_KEY=_NAN_ORDERED_KEY,
             BLOCK_M=block_m,
             num_warps=1,
         )
         return out_pair
 
-    idx_i64 = local_max_indices.to(torch.int64)
-    row_offsets = torch.arange(rows, device=logits.device, dtype=torch.int64) * logits.shape[-1]
-    vals = logits.contiguous().reshape(-1).index_select(0, row_offsets + idx_i64).float()
-    keys = _float32_to_ordered_int32_torch(vals)
-    global_ids = idx_i64.to(torch.int32) + int(vocab_start)
-    out_pair[:, 0] = keys
-    out_pair[:, 1] = global_ids
+    indices = local_max_indices.to(torch.int64)
+    vals = logits.gather(1, indices[:, None]).squeeze(1)
+    out_pair[:, 0] = _float32_to_ordered_int32_torch(vals)
+    out_pair[:, 1] = indices.to(torch.int32) + vocab_start
     return out_pair
 
 
@@ -118,31 +110,25 @@ def _pack_local_argmax_pair_fake(
 
 def reduce_tp_argmax_pairs(gathered_pair: torch.Tensor, tp_size: int) -> torch.Tensor:
     """Reduce dim=0 gathered [tp_size * rows, 2] int32 pairs to [rows] int64 token IDs."""
-    total_rows = gathered_pair.shape[0]
-    rows = total_rows // int(tp_size)
-    out_ids = torch.empty((rows,), dtype=torch.int64, device=gathered_pair.device)
+    rows = gathered_pair.shape[0] // tp_size
     if rows == 0:
-        return out_ids
+        return gathered_pair.new_empty((0,), dtype=torch.int64)
     if gathered_pair.device.type == "npu" and HAS_TRITON and gathered_pair.is_contiguous():
+        out_ids = gathered_pair.new_empty((rows,), dtype=torch.int64)
         block_m = 16
         _reduce_tp_argmax_pairs_kernel[(cdiv(rows, block_m),)](
             gathered_pair,
             out_ids,
             rows,
-            TP_SIZE=int(tp_size),
+            TP_SIZE=tp_size,
             BLOCK_M=block_m,
             num_warps=1,
         )
         return out_ids
 
-    reshaped = gathered_pair.view(int(tp_size), rows, 2)
-    keys = reshaped[:, :, 0]
-    ids = reshaped[:, :, 1].to(torch.int64)
-    if int(tp_size) == 2:
-        return torch.where(keys[0] >= keys[1], ids[0], ids[1])
-    best_rank = torch.argmax(keys, dim=0).to(torch.int64)
-    col_offsets = torch.arange(rows, device=gathered_pair.device, dtype=torch.int64)
-    return ids.reshape(-1).index_select(0, best_rank * rows + col_offsets)
+    keys, ids = gathered_pair.reshape(tp_size, rows, 2).unbind(dim=-1)
+    best_rank = keys.argmax(dim=0, keepdim=True)
+    return ids.gather(0, best_rank).squeeze(0).to(torch.int64)
 
 
 def _reduce_tp_argmax_pairs_fake(gathered_pair: torch.Tensor, tp_size: int) -> torch.Tensor:
