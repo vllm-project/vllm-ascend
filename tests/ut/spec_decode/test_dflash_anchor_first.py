@@ -184,7 +184,6 @@ def test_decoder_layer_prefers_num_query_tokens_when_available(
         ("qwen3_5_text", "A3", True),
         ("qwen3", "A5", False),
         ("llama", "A2", False),
-        (None, "A3", False),
     ],
 )
 def test_qwen_dflash2_grouped_conv_dispatch(monkeypatch, target_type, device, expected):
@@ -199,6 +198,16 @@ def test_qwen_dflash2_grouped_conv_dispatch(monkeypatch, target_type, device, ex
     for conv in (layer.attention_conv, layer.mlp_conv):
         hidden, delta = conv.prepare(x)
         torch.testing.assert_close(conv.finish(hidden, delta), x + 2 * int(expected))
+
+
+def test_decoder_layer_accepts_null_target_model_type(monkeypatch):
+    _patch_deps(monkeypatch)
+    cfg, draft = _make_cfg(7, subpath="dflash2.config", cls_name="DFlash2SpeculatorConfig")
+    cfg.speculative_config.target_model_config = SimpleNamespace(hf_text_config=SimpleNamespace(model_type=None))
+    monkeypatch.setattr(dflash2, "get_ascend_device_type", lambda: pytest.fail("unexpected device query"))
+    layer = DFlash2Qwen3DecoderLayer(cfg, config=draft, layer_idx=0)
+    assert not layer.attention_conv.use_qwen_two_tap
+    assert not layer.mlp_conv.use_qwen_two_tap
 
 
 def test_decoder_layer_query_width_validation_and_missing_draft_fallback(
