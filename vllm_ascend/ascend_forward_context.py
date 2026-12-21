@@ -11,6 +11,7 @@ from vllm.forward_context import BatchDescriptor, get_forward_context, set_forwa
 from vllm.logger import logger
 
 from vllm_ascend.ascend_config import get_ascend_config, is_deepgemm_mega_moe_requested, is_mega_moe_supported
+from vllm_ascend.device.device_config import AscendDeviceType, get_ascend_device_type
 from vllm_ascend.device.hardware_profile import (
     HardwareCapability,
     MoECommPolicy,
@@ -129,6 +130,23 @@ def use_cann_megamoe(vllm_config: VllmConfig) -> bool:
     )
 
 
+def should_run_megamoe_for_batch(num_tokens: int | None, vllm_config: VllmConfig) -> bool:
+    """Determine whether the current batch should use CANN MegaMoE."""
+    if not use_cann_megamoe(vllm_config):
+        return False
+    # Keep shared-expert fusion consistent across compiled batches.
+    if (
+        get_ascend_device_type() == AscendDeviceType.A2
+        and vllm_config.kv_transfer_config is None
+        and not get_ascend_config().megamoe_shared_expert_fusion
+    ):
+        speculative_config = getattr(vllm_config, "speculative_config", None)
+        num_speculative_tokens = getattr(speculative_config, "num_speculative_tokens", 0) or 0
+        token_bound = vllm_config.scheduler_config.max_num_seqs * (1 + num_speculative_tokens)
+        return num_tokens is not None and 0 < num_tokens <= token_bound
+    return True
+
+
 @contextmanager
 def set_ascend_forward_context(
     attn_metadata: Any,
@@ -195,7 +213,7 @@ def set_ascend_forward_context(
             model_comm_methods[moe_comm_type] if model_comm_methods is not None else get_moe_comm_method(moe_comm_type)
         )
         forward_context.is_decode_only_node = _is_decode_only_node(vllm_config)
-        forward_context.use_mega_moe = use_cann_megamoe(vllm_config)
+        forward_context.use_mega_moe = should_run_megamoe_for_batch(max_num_tokens, vllm_config)
         forward_context.draft_moe_quant_type = draft_moe_quant_type
 
         tp_world_size = get_tensor_model_parallel_world_size()
@@ -366,12 +384,12 @@ def _select_capacity_and_expert_density_moe_comm_method(
     is_draft_model: bool = False,
     draft_moe_quant_type: QuantType = QuantType.NONE,
 ) -> MoECommType:
-    # Prefer FUSED_MC2 whenever the mega_moe operator is available and the
-    # profile grants CANN_MEGAMOE; a plain enable_fused_mc2=1 keeps the
-    # dispatch_ffn_combine path.
+    # Large batches bypass both MegaMoE and dispatch_ffn_combine
+    # and fall back to the standard MC2/ALLGATHER policy.
     if use_cann_megamoe(vllm_config):
-        return MoECommType.FUSED_MC2
-    if get_ascend_config().enable_fused_mc2 == 1 and get_ep_group().world_size <= 32:
+        if should_run_megamoe_for_batch(num_tokens, vllm_config):
+            return MoECommType.FUSED_MC2
+    elif get_ascend_config().enable_fused_mc2 == 1 and get_ep_group().world_size <= 32:
         return MoECommType.FUSED_MC2
     num_experts = vllm_config.model_config.get_num_experts()
     ep_world_size = (
