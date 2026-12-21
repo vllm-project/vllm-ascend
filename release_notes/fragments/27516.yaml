@@ -1,0 +1,9 @@
+pr: 27516
+entries:
+  - category: performance
+    text: >-
+      STAIR can now rebalance experts on one or more nodes with a small
+      positive `rank_transfer_limit` while respecting `cross_node_transfer_limit`.
+      In a CPU replay of six single-node DeepSeek-V4.1-Flash decode windows
+      from Ascend A3, the final predicted mean peak-to-average rank load
+      ratio fell from 2.12 to 1.06 at a rank limit of 2.
