@@ -67,8 +67,7 @@ class KVPPRuntime:
             if name not in plan.layer_owner_ranks:
                 continue
             size = bundle_bytes(bundle, plan.logical_cache_spec, kv_cache_config.num_blocks)
-            bound_cache = kv_caches[name]
-            first = bound_cache[0] if isinstance(bound_cache, (tuple, list)) else bound_cache
+            first = kv_caches[name][0]
             storage = first.untyped_storage()
             base = first.storage_offset() * first.element_size()
             # The allocator binds every component to this contiguous layer span.

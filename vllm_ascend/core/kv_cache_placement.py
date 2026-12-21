@@ -209,7 +209,7 @@ def build_kvpp_kv_cache_tensors(plan: KVPPPhysicalCachePlan, num_blocks: int) ->
                 bundle_offsets[name] = scratch_base + (target_index % KVPP_SCRATCH_BUFFER_COUNT) * scratch_size
             target_index += 1
 
-    backing_size = scratch_base + (KVPP_SCRATCH_BUFFER_COUNT * scratch_size if scratch_size else 0)
+    backing_size = scratch_base + KVPP_SCRATCH_BUFFER_COUNT * scratch_size
     tensors: list[KVCacheTensor] = []
     for name, bundle in plan.layer_bundles.items():
         entry_offset = bundle_offsets[name]
