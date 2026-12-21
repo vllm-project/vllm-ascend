@@ -20,7 +20,6 @@ from dataclasses import dataclass
 from enum import Enum, auto
 from math import lcm
 
-import os
 import torch
 import torch.distributed as dist
 from torch import nn
@@ -104,19 +103,11 @@ class VocabParallelPlan:
 
 
 def _embedding_tp_decode_only() -> bool:
-    """True when this engine never runs serving prefill.
+    """True when this engine never runs serving prefill: a pure kv_consumer.
 
-    Defaults to the PD role (pure kv_consumer); the
-    VLLM_ASCEND_EMBEDDING_TP_DECODE_ONLY env overrides in both
-    directions. Must resolve identically on every rank of the exchange
-    group and stay static across steps (graph-safe).
+    Must resolve identically on every rank of the exchange group and stay
+    static across steps (graph-safe).
     """
-    override = os.getenv("VLLM_ASCEND_EMBEDDING_TP_DECODE_ONLY", "").strip().lower()
-    if override in ("1", "true", "yes"):
-        return True
-    if override in ("0", "false", "no"):
-        return False
-    # Pure consumer only: "kv_both" engines also run prefill.
     kv_cfg = get_current_vllm_config().kv_transfer_config
     return kv_cfg is not None and kv_cfg.kv_role == "kv_consumer"
 
@@ -271,11 +262,9 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
                 self.embedding_tp_capacity = get_potential_max_tokens()
                 logger.info(
                     "Embedding TP exchange span set to the decode ceiling %d "
-                    "(boot ceiling %d) via %s.",
+                    "(boot ceiling %d).",
                     self.embedding_tp_capacity,
                     self.embedding_tp_boot_ceiling,
-                    "env override"
-                    if os.getenv("VLLM_ASCEND_EMBEDDING_TP_DECODE_ONLY") else "kv_role",
                 )
 
         self.num_embeddings = num_embeddings
