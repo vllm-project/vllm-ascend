@@ -22,10 +22,6 @@ _envs: &envs
   PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
   HCCL_BUFFSIZE: "1024"
   TASK_QUEUE_ENABLE: "1"
-  ASCEND_GLOBAL_LOG_LEVEL: "1"
-  ASCEND_SLOG_PRINT_TO_STDOUT: "0"
-  ASCEND_PROCESS_LOG_PATH: "/tmp/test-logs/ascend"
-  ASCEND_LOCAL_COMM_RES: '{"version":"1.3"}'
   # Mooncake forwards this environment variable to HIXL on both P/D engines.
   ASCEND_GLOBAL_RESOURCE_CONFIG: '{"comm_resource_config.link_priority":"PEER2PEER"}'
   PREFILL_PORT: "DEFAULT_PORT"
@@ -40,6 +36,9 @@ test_cases:
   - name: "DeepSeek-V4-Flash-0731-A5-PD-single-node"
     model: "deepseek-ai/DeepSeek-V4-Flash-0731"
     service_mode: "pd"
+    # Run hixl_tool local_comm_res on all eight NPUs before the P/D split.
+    # The runner must provide hixl_tool and a matching libcann_hixl.so.
+    prepare_hixl_comm_resources: true
     envs:
       <<: *envs
     pd_server_cmds:
