@@ -16,13 +16,8 @@
 
 """DSpark speculative decoding under DP with Model Runner V2."""
 
-import faulthandler
 import os
-import threading
-import time
-from collections import deque
 from contextlib import ExitStack, contextmanager
-from functools import wraps
 from typing import Any
 from unittest.mock import patch
 
@@ -94,78 +89,6 @@ def _build_memcache_pool_config() -> MemcacheKVPoolConfig:
 CASE_NAME = "dsv4_dp2_pool_watch"
 
 
-class PoolTraceWorker:
-    """Temporary PR #25751 diagnostics, installed only in the pool leg's worker processes."""
-
-    def init_worker_extension(self):
-        # Import after device initialization so the parent does not load the NPU worker stack.
-        from vllm.v1.worker.gpu import model_runner
-
-        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_backend import MemcacheBackend
-        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import KVCacheStoreSendingThread
-        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
-        from vllm_ascend.models.deepseek_v4.model import DeepseekV4Model
-        from vllm_ascend.worker.v2.model_runner import NPUModelRunner
-        from vllm_ascend.worker.v2.spec_decode.dspark.speculator import AscendDSparkSpeculator
-
-        tag = f"[DSV4_POOL_TRACE dp={self.parallel_config.data_parallel_rank} rank={self.rank} pid={os.getpid()}]"
-        history = deque(maxlen=128)
-        step = 0
-        last_step = None
-
-        def watch():
-            dumped = None
-            while True:
-                time.sleep(5)
-                started = last_step
-                if started is None or started == dumped or time.monotonic() - started < 60:
-                    continue
-                dumped = started
-                print(f"{tag} no new step for 60s, recent events (monotonic seconds):", flush=True)
-                for line in history.copy():
-                    print(f"{tag} {line}", flush=True)
-                faulthandler.dump_traceback(all_threads=True)
-
-        def trace(owner, name, label):
-            original = getattr(owner, name)
-
-            @wraps(original)
-            def traced(*args, **kwargs):
-                nonlocal step, last_step
-                if owner is NPUModelRunner:
-                    output = args[1] if len(args) > 1 else kwargs["scheduler_output"]
-                    if output.num_scheduled_tokens and not kwargs.get("dummy_run", False):
-                        last_step = time.monotonic()
-                        step += 1
-                        tokens = output.total_num_scheduled_tokens
-                        batch = f"{last_step:.6f} step={step} tokens={tokens} reqs={len(output.num_scheduled_tokens)}"
-                        history.append(batch)
-                        if tokens >= POOL_BATCHED_TOKENS and step <= 128:
-                            print(f"{tag} {batch}", flush=True)
-                if last_step is None:
-                    return original(*args, **kwargs)
-                prefix = f"step={step} tid={threading.get_ident():x} {label}"
-                history.append(f"{time.monotonic():.6f} {prefix} begin")
-                try:
-                    return original(*args, **kwargs)
-                finally:
-                    history.append(f"{time.monotonic():.6f} {prefix} end")
-
-            setattr(owner, name, traced)
-
-        trace(NPUModelRunner, "execute_model", "execute")
-        trace(model_runner, "dispatch_cg_and_sync_dp", "dp_sync")
-        trace(DeepseekV4Model, "forward", "target")
-        trace(AscendDSparkSpeculator, "propose", "dspark")
-        trace(KVPoolWorker, "wait_for_previous_save", "wait_previous")
-        trace(KVPoolWorker, "wait_for_save", "submit_save")
-        trace(KVCacheStoreSendingThread, "_handle_stored_request", "sender")
-        trace(MemcacheBackend, "exists", "memcache_exists")
-        trace(MemcacheBackend, "put", "memcache_put")
-        print(f"{tag} enabled async_scheduling={self.scheduler_config.async_scheduling}", flush=True)
-        threading.Thread(target=watch, name="dsv4-pool-watch", daemon=True).start()
-
-
 @contextmanager
 def _leg(use_pool: bool, case_name: str):
     """Leg A enables the memcache pool; leg B keeps everything else identical."""
@@ -201,7 +124,6 @@ def _leg(use_pool: bool, case_name: str):
         if use_pool:
             pool = stack.enter_context(SingleNodeMemcacheManager(_build_memcache_pool_config(), case_name))
             stack.enter_context(patch.dict(os.environ, pool.server_envs))
-            kwargs["worker_extension_cls"] = f"{__name__}.PoolTraceWorker"
             kwargs["kv_transfer_config"] = POOL_KV_TRANSFER_CONFIG
         yield stack.enter_context(DPVllmRunner(DEEPSEEK_V4_DSPARK_MODEL, **kwargs))
 
