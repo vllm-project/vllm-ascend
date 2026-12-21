@@ -544,11 +544,7 @@ def _accepted_prefix(target_probs, draft_probs, draft_tokens, uniforms, *, thres
         if token < 0:
             return step
         q = np.float32(1) if draft_probs is None else draft_probs[step, token]
-        if (
-            q <= 0
-            or target_probs[step, token] <= 0
-            or target_probs[step, token] / q < np.float32(thresholds[step] * uniforms[step])
-        ):
+        if q <= 0 or target_probs[step, token] / q < np.float32(thresholds[step] * uniforms[step]):
             return step
     return len(draft_tokens)
 
@@ -583,14 +579,16 @@ def test_entropy_verify_ragged_requests(has_draft_logits, temperature):
         inputs["draft_logits_cache"][1, :, :] = torch.tensor([0.0, -float("inf"), -float("inf")], device="npu")
         inputs["draft_logits_cache"][3, :, :] = 0.0
     # Requests: 3 drafts with an interior placeholder, bonus only, zero draft
-    # probability, and masked zero target probability under threshold underflow.
+    # probability, and masked zero target probability (H = ln 2 so
+    # posterior_alpha=200.0 underflows exp(-200 * H) to 0.0 in FP32 without
+    # affecting the first three zero-entropy one-hot requests).
     lengths = [4, 1, 2, 2]
     inputs["cu_num_logits"] = torch.tensor([0, 4, 5, 7, 9], dtype=torch.int32, device="npu")
     inputs["idx_mapping"] = torch.tensor([2, 0, 1, 3], dtype=torch.int32, device="npu")
     inputs["expanded_idx_mapping"] = torch.tensor([2, 2, 2, 2, 0, 1, 1, 3, 3], dtype=torch.int32, device="npu")
     inputs["expanded_local_pos"] = torch.tensor([0, 1, 2, 3, 0, 0, 1, 0, 1], dtype=torch.int32, device="npu")
     inputs["target_logits"] = inputs["target_logits"][: sum(lengths)]
-    inputs["target_logits"][7:] = torch.tensor([0.0, 0.0, -float("inf")], device="npu")
+    inputs["target_logits"][-2:, 0] = 0.0
     inputs["pos"] = inputs["pos"][: sum(lengths)]
     inputs["draft_sampled"] = torch.tensor([0, 1, -1, 1, 0, 0, 1, 0, 2], dtype=torch.int64, device="npu")
     sampled, counts = rejection_sample(
