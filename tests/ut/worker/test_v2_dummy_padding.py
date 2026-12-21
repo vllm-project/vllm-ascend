@@ -16,7 +16,7 @@ from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 from vllm_ascend.worker.v2.model_states.default import AscendModelState
-from vllm_ascend.worker.v2.model_states.mamba_hybrid import AscendMambaHybridModelState
+from vllm_ascend.worker.v2.model_states.mamba_hybrid import AscendMambaHybridModelState, _get_prefill_mask
 
 
 @pytest.fixture
@@ -423,3 +423,21 @@ def test_attention_keeps_actual_queries_and_padded_dummy_inputs(
     assert kwargs["max_query_len"] == 2
     assert kwargs["query_start_loc_cpu"].tolist() == [0, 2]
     assert kwargs["seq_lens_np"].tolist() == [2]
+
+
+@pytest.mark.parametrize(
+    "dummy,capture,spec,expected",
+    [(True, False, 3, True), (False, False, 3, False), (True, True, 3, False), (True, False, 0, False)],
+)
+def test_mamba_dummy_verify_window(dummy, capture, spec, expected):
+    flags = np.array([False, False, False, True, True, False])
+    batch = SimpleNamespace(
+        num_reqs=5,
+        is_dummy=dummy,
+        is_prefilling_np=flags,
+        num_scheduled_tokens=np.array([4, 5, 4096, 1, 1, 4096]),
+        prefill_runs_as_decode_np=np.array([False, False, False, False, True, False]),
+    )
+    mask = _get_prefill_mask(batch, capture, spec)
+    assert mask.tolist() == [False, expected, expected, True, False]
+    assert flags.tolist() == [False, False, False, True, True, False]

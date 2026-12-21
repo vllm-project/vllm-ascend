@@ -1,0 +1,4 @@
+pr: 27036
+entries:
+  - category: bugfix
+    text: Fixed a startup failure during warmup when speculative decoding schedules dummy rows larger than the GDN verification window on the V2 model runner.
