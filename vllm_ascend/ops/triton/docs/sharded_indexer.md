@@ -15,6 +15,8 @@
 | world_size, rank, interleave | Attribute | DCP group geometry and token stripe width | int | Scalar |
 | sort_candidates, fuse_sort | Attribute | Establish comparator order; permit workload-based fused preparation | bool | Scalar |
 | visible_lengths | Optional pack input | Per-query local causal prefix `[T]` or `[T,1]` on the candidate device. Zero masks the entire candidate row before reading it. Defaults to `None`. | INT32 | Contiguous ND |
+| page_limits | Optional pack input | Exclusive local page bound per token for head-major MiniMax candidates. | INT32 | Contiguous [tokens] |
+| init_blocks | Attribute | Exclude global page IDs below this forced prefix length. Defaults to zero. | int | Scalar |
 | packed | Pack output / merge input | Exact global ID and FP32 score-bit pairs `[T,K_local,2]` per rank and `[P*T,K_local,2]` after gather | INT32 | Contiguous ND |
 | rows, topk | Attribute | Query count and global winner count | int | Scalar |
 | local_rank | Optional attribute | Owner-local output; None selects global coordinates | int/None | Scalar |
@@ -38,6 +40,25 @@
 
 - **Origin**: DCP candidate exchange developed for token-sharded QLI.
 - **Differences**: Exchanges exact candidates rather than token-history KV. Owner-local output removes a later remap; occupancy-based preparation and grouped merge bound work without chip-model dispatch.
+
+## MiniMax page filtering
+
+MiniMax M3 uses the shared unsorted pack with one page per stripe. Rows are
+ordered by head, then token. Each head reuses the same read-only local page
+limits. Pack drops local IDs at or above the token's limit and global IDs
+below `init_blocks` before writing the pairs. Passing either filter with
+`sort_candidates=True` raises `ValueError` so the fused sorting path cannot
+silently skip a filter.
+
+With page limits and TopK16, a 16 × 16 tile avoids padding to 256 columns.
+At 224 rows on 950DT, 16 rows per program amortized indexing and DMA setup
+better than 4 or 8 in the single-card tile sweep. Without page limits the
+shared pack keeps its existing tiling and sorting rules. The pack kernel
+uses `do_not_specialize` for the runtime row and token counts.
+
+After AllGather, MiniMax uses [`merge_index_pages`](msa_m3_index_topk.md)
+to select ordered pages directly from the gathered heads. Generic K16
+callers use the shared stable-sort path.
 
 ## Fused candidate sorting
 

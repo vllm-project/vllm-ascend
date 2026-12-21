@@ -16,6 +16,8 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 #
+from dataclasses import replace as dataclass_replace
+
 from vllm.config import VllmConfig, replace
 from vllm.v1.worker.gpu.spec_decode.eagle.speculator import EagleSpeculator
 
@@ -37,5 +39,8 @@ class AscendEagleSpeculator(AscendTargetDependentARSpeculator, EagleSpeculator):
             draft_vllm_config.parallel_config,
             enable_expert_parallel=False,
             enable_eplb=False,
+            # ParallelConfig rejects a non-zero redundancy once EPLB is off.
+            # Copy declared fields without transient communicator-selection state.
+            eplb_config=dataclass_replace(draft_vllm_config.parallel_config.eplb_config, num_redundant_experts=0),
         )
         return draft_vllm_config
