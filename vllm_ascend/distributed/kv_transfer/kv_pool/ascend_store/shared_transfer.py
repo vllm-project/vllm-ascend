@@ -37,6 +37,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_trans
     submit_layer_load_window,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import (
+    LayerwiseLoadFailures,
     StoreLayerLoadTask,
     StoreLayerTask,
 )
@@ -333,6 +334,7 @@ class SharedPoolTransfer:
         self.worker = worker
         extra = worker.vllm_config.kv_transfer_config.kv_connector_extra_config
         self.layerwise = shared_pool_uses_layerwise(worker.vllm_config)
+        self.load_failures: LayerwiseLoadFailures | None = None
         self.io = MemcacheStoreLayoutIO(worker.m_store, int(extra.get("store_lease_ttl_ms", 600000)))
         self._coalesce_prefix_reads = (
             extra.get("coalesce_prefix_reads", False)
@@ -649,6 +651,10 @@ class SharedPoolTransfer:
         if self.loads or self.saves:
             raise RuntimeError("Previous shared pool step is not drained")
         self.step = metadata
+        if self.layerwise:
+            self.load_failures = LayerwiseLoadFailures(
+                metadata.requests, len(self.worker.kv_cache_config.kv_cache_groups)
+            )
         seen: set[str] = set()
         try:
             for request in metadata.requests:
@@ -683,11 +689,32 @@ class SharedPoolTransfer:
             self._abort_all()
             raise
 
+    def _record_failed_load(self, request):
+        # The session stops at the first failed batch, so the remaining
+        # objects are also incomplete. Keep the local APC prefix intact.
+        assert self.load_failures is not None
+        groups = {id(layout): gid for gid, layout, _ in self.prefix_layouts()}
+        blocks: dict[int, set[int]] = {}
+        for layout, _, block, _ in self._chunks(request, writing=False):
+            blocks.setdefault(groups[id(layout)], set()).add(block)
+        for gid, ids in blocks.items():
+            self.load_failures.record(gid, ids)
+
     def start_load(self, metadata):
         try:
             for request in metadata.requests:
                 if request.load_spec is not None and request.load_spec.can_load:
-                    session = self.io.begin(self._plans(request, writing=False), writing=False)
+                    plans = self._plans(request, writing=False)
+                    try:
+                        session = self.io.begin(plans, writing=False)
+                    except (RuntimeError, OSError):
+                        if not self.layerwise:
+                            raise
+                        logger.exception("Shared pool layerwise GET failed for %s", request.req_id)
+                        self._record_failed_load(request)
+                        continue
+                    if self.layerwise:
+                        session.read_failed = False
                     self.loads.append((request, session))
                     if not self.layerwise:
                         self.io.copy(session)
@@ -890,6 +917,10 @@ class SharedPoolTransfer:
             self._drain_prefetch()
             self.drain_saves()
             for request, session in self.loads:
+                if self.layerwise and session.read_failed:
+                    self._record_failed_load(request)
+                    self.io.abort(session)
+                    continue
                 self.io.finish(session)
                 if session.logical_read_segments:
                     logger.info(
@@ -908,10 +939,14 @@ class SharedPoolTransfer:
             for request, session in self.saves:
                 if not self.layerwise:
                     self.io.copy(session)
-                self.io.finish(session)
+                if self.load_failures is not None and request.req_id in self.load_failures.affected:
+                    # Release the pin without publishing incomplete objects.
+                    self.io.abort(session)
+                else:
+                    self.io.finish(session)
+                    logger.info("Ascend shared PUT req=%s objects=%d", request.req_id, len(session.plans))
                 if request.event_id is not None:
                     self.completed_events[request.event_id] = 1
-                logger.info("Ascend shared PUT req=%s objects=%d", request.req_id, len(session.plans))
         finally:
             self._abort_all()
 

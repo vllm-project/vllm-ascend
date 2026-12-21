@@ -67,6 +67,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata
     LayerBlockRange,
     LayerLoadTask,
     LayerTransferTask,
+    LayerwiseLoadFailures,
     SharedBlockData,
     get_partial_block_index,
     masked_block_runs,
@@ -99,6 +100,7 @@ _FIRST_MERGED_GET_LAYER = 2
 
 class LayerwiseKVPoolWorker(BaseKVPoolWorker):
     pcp_size: int = 1
+    load_failures: LayerwiseLoadFailures | None = None
 
     def __init__(
         self,
@@ -645,7 +647,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
 
     def get_finished(self, finished_req_ids: set[str], meta: AscendConnectorMetadata) -> tuple[set[str], set[str]]:
         if self._snapshot_keys or self._block_key_snapshots:
-            for req_id in finished_req_ids | meta.preempted_req_ids:
+            for req_id in finished_req_ids:
                 self._snapshot_keys.pop(req_id, None)
                 self._block_key_snapshots.pop(req_id, None)
         if (self._step_load_keys or self._uses_scheduler_lease) and self.kv_recv_thread is not None:
@@ -697,6 +699,10 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         """Prepare per-step hook state when the runner binds metadata."""
         assert self.use_layerwise
         self.wait_for_previous_save()
+        # Retire old snapshots before a preempted ID can be admitted again.
+        for req_id in metadata.preempted_req_ids:
+            self._snapshot_keys.pop(req_id, None)
+            self._block_key_snapshots.pop(req_id, None)
         try:
             # A preempted ID can resume in this step with a new block table.
             if self.use_block_key_layerwise and metadata.preempted_req_ids:
@@ -1049,20 +1055,26 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             keys = self._layerwise_session_tracker.release_failed_get_attempts(request_ids_by_key)
             self._end_layerwise_load_keys(keys)
 
-    def _open_layerwise_get_sessions(self, request_key_slots: list[tuple[ReqMeta, str, int, int | None]]) -> None:
+    def _record_failed_get(self, group: int, block_id: int) -> None:
+        if self.load_failures is not None:
+            self.load_failures.record(group, [block_id])
+        else:
+            self._record_invalid_blocks_ids([block_id])
+
+    def _open_layerwise_get_sessions(self, request_key_slots: list[tuple[ReqMeta, str, int, int | None, int]]) -> None:
         if not request_key_slots:
             return
-        keys = list(dict.fromkeys(key for _, key, _, _ in request_key_slots))
+        keys = list(dict.fromkeys(key for _, key, _, _, _ in request_key_slots))
         request_ids_by_key: dict[str, set[str]] = {}
-        for request, key, _, _ in request_key_slots:
+        for request, key, _, _, _ in request_key_slots:
             request_ids_by_key.setdefault(key, set()).add(request.req_id)
         try:
             results = self._start_layerwise_get_keys(keys)
         except Exception as exc:
             logger.error("Layerwise batch_get_start failed keys=%s error=%s", keys, exc)
             self._release_failed_layerwise_get_attempts(request_ids_by_key)
-            self._record_invalid_blocks_ids([block_id for _, _, block_id, _ in request_key_slots])
-            for request, _, _, slot in request_key_slots:
+            for request, _, block_id, slot, group in request_key_slots:
+                self._record_failed_get(group, block_id)
                 if slot is None:
                     request.transfer.load_last_block_key = None
                 else:
@@ -1075,7 +1087,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         request_load_keys: dict[int, list[str]] = {}
         request_seen_keys: dict[int, set[str]] = {}
         requests_by_id: dict[int, ReqMeta] = {}
-        for request, key, block_id, slot in request_key_slots:
+        for request, key, block_id, slot, group in request_key_slots:
             request_identity = id(request)
             requests_by_id[request_identity] = request
             request_load_keys.setdefault(request_identity, [])
@@ -1085,7 +1097,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                     request_load_keys[request_identity].append(key)
                     request_seen_keys[request_identity].add(key)
                 continue
-            self._record_invalid_blocks_ids([block_id])
+            self._record_failed_get(group, block_id)
             if slot is None:
                 request.transfer.load_last_block_key = None
             else:
@@ -1667,6 +1679,11 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         store_masks: list[tuple[Sequence[bool] | None, ...] | None] | None = None,
         prefetch_first_layer: bool = False,
     ) -> None:
+        self.load_failures = LayerwiseLoadFailures(requests, self.num_kv_cache_groups)
+        if self.kv_recv_thread is not None:
+            self.kv_recv_thread.load_failures = self.load_failures
+        if self.kv_send_thread is not None:
+            self.kv_send_thread.load_failures = self.load_failures
         self._masked_runs_cache.clear()
         # Keep this method safe for direct callers as well as metadata binding.
         # Worker threads may still own the lists from the preceding step.

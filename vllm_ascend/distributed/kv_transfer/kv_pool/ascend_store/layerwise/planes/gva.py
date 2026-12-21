@@ -107,6 +107,8 @@ class GvaDataPlane(LayerwiseDataPlane):
         for request in requests:
             if worker._save_disabled.is_set():
                 break
+            if worker.load_failures is not None and request.req_id in worker.load_failures.affected:
+                request.can_save = False
             if not request.can_save:
                 continue
             if worker.layerwise_offload and (
@@ -367,7 +369,7 @@ class GvaDataPlane(LayerwiseDataPlane):
 
         for (request, groups, _), addresses in zip(plans, self._lease_step_load_gvas(plans), strict=True):
             if addresses is None:
-                self._fail_load_preparation(request)
+                self._fail_load_preparation(request, groups)
                 continue
             partial_gvas = []
             for group, values in zip(groups, addresses, strict=True):
@@ -384,10 +386,23 @@ class GvaDataPlane(LayerwiseDataPlane):
                 request.transfer.partial_load_gva_per_group = partial_gvas
                 request.transfer.load_gva_block_offset = 0
 
-    def _fail_load_preparation(self, request: ReqMeta) -> None:
+    def _fail_load_preparation(self, request: ReqMeta, groups: list[_LoadGroup] | None = None) -> None:
         logger.error("Memcache load preparation failed for %s", request.req_id)
-        self._worker._record_failed_request(request)
         assert request.load_spec is not None
+        failures = self._worker.load_failures
+        if failures is None:
+            self._worker._record_failed_request(request)
+        else:
+            # A running restore may read before vllm_cached_tokens. Use the
+            # actual plan whenever available, including its partial page.
+            for group, ids in enumerate(request.block_ids_by_group):
+                if groups is not None:
+                    failures.record(group, (ids[i] for i in groups[group].block_indices))
+                elif group in self._worker.cacheable_group_ids:
+                    size = self._worker.grouped_block_size[group]
+                    start = 0 if self._worker.layerwise_offload else request.load_spec.vllm_cached_tokens // size
+                    end = (request.load_spec.kvpool_cached_tokens + size - 1) // size
+                    failures.record(group, ids[start:end])
         request.load_spec.can_load = False
 
     def _lease_step_load_gvas(self, plans: list[_LoadPlan]) -> Iterable[list[list[int]] | None]:
@@ -456,6 +471,13 @@ class GvaDataPlane(LayerwiseDataPlane):
             ]
 
     def _lease_load_gvas(self, keys: list[str], *, missing_keys: set[str] | None = None) -> list[int] | None:
+        try:
+            return self._acquire_load_gvas(keys, missing_keys=missing_keys)
+        except Exception:
+            logger.exception("Memcache layerwise GET lease failed")
+            return None
+
+    def _acquire_load_gvas(self, keys: list[str], *, missing_keys: set[str] | None = None) -> list[int] | None:
         if not keys:
             return []
         worker = self._worker

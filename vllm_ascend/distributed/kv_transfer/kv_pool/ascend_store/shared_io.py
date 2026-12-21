@@ -39,6 +39,8 @@ class StoreIOSession:
     layer_ranges: dict[frozenset[str], list[tuple[int, int, PoolRange]]] | None = None
     logical_read_segments: int = 0
     submitted_read_segments: int = 0
+    # Only layerwise GET sessions defer a read failure to finish_step.
+    read_failed: bool | None = None
 
 
 class MemcacheStoreLayoutIO:
@@ -248,6 +250,8 @@ class MemcacheStoreLayoutIO:
                 session.completed_ranges += 1
 
     def copy(self, session: StoreIOSession, layers: set[str] | frozenset[str] | None = None) -> None:
+        if session.read_failed:
+            return
         completed = session.completed
         selected = self._pending_ranges(session, layers)
         coalesce = self._read_bases and not session.writing and layers is not None
@@ -261,9 +265,16 @@ class MemcacheStoreLayoutIO:
                     [part.address_at(session.plans[i].block_id) for i, _, part in batch],
                     [part.size for _, _, part in batch],
                 )
-            result = self.backend.store.batch_copy(*vectors, 0 if session.writing else 1)
-            if result != 0:
-                raise RuntimeError(f"MemCache copy failed: result={result}")
+            try:
+                result = self.backend.store.batch_copy(*vectors, 0 if session.writing else 1)
+                if result != 0:
+                    raise RuntimeError(f"MemCache copy failed: result={result}")
+            except Exception:
+                if session.read_failed is None:
+                    raise
+                logger.exception("Shared pool layerwise GET failed")
+                session.read_failed = True
+                return
             for i, j, _ in batch:
                 completed[i][j] = 1
             session.completed_ranges += len(batch)

@@ -283,7 +283,7 @@ def prepare_offload_sessions(
             view.transfer.load_block_keys = [None] * (max((index for _, index in entries), default=-1) + 1)
             for key, index in entries:
                 view.transfer.load_block_keys[index] = key
-                get_slots.append((view, key, request.block_ids_by_group[group][index], index))
+                get_slots.append((view, key, request.block_ids_by_group[group][index], index, group))
             group_snapshots = snapshots.setdefault(group, previous.get(group, {}).copy())
             saves = _save_entries(worker, request, view, group, hashes, group_snapshots, snapshot_scope)
             put_slots.extend((view, key, slot, sum(worker.group_block_len[group])) for key, slot in saves)
@@ -291,6 +291,8 @@ def prepare_offload_sessions(
     try:
         worker._open_layerwise_get_sessions(get_slots)
         worker._check_hybrid_load_errors()
+        if worker.load_failures is not None and worker.load_failures.affected:
+            put_slots = [slot for slot in put_slots if slot[0].req_id not in worker.load_failures.affected]
         _open_puts(worker, put_slots)
         for views in groups.values():
             for view in views:

@@ -26,6 +26,14 @@
 # Once a new patch is added in vllm-ascend, please add the patch description into this file as well.
 # ----------------------------------------------------------------------------------
 
+# ** File: platform/patch_layerwise_load.py **
+# Target: vLLM main Scheduler.update_from_output (EngineCore).
+# Why: running layerwise reads may have no synchronous load record.
+# How: reconstruct affected suffixes from grouped AscendStore worker
+#      metadata and reuse native synchronous KV failure recovery.
+# Related PR: https://github.com/vllm-project/vllm/issues/76149 (RFC)
+# Future plan: remove when vLLM accepts grouped load failures directly.
+#
 # What's Patched and how it works:
 # --------------------------------
 # * vllm_ascend/hisparse/host_pool.py (HiSparse backend initialization):

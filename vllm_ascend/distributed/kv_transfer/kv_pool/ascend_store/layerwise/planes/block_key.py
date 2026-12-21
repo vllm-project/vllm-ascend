@@ -104,6 +104,8 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
         if self._pending_ends:
             with worker._invalid_block_ids_lock:
                 failed = bool(worker._invalid_block_ids or worker._failed_requests)
+            if worker.load_failures is not None and worker.load_failures.invalid:
+                failed = True
             receiver = worker.kv_recv_thread
             if not aborted and not failed and receiver is not None and not receiver.load_disabled.is_set():
                 self._completed_ends = self._pending_ends
@@ -128,10 +130,10 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
         worker._current_layerwise_request_ids = {request.req_id for request in requests}
         worker._current_layerwise_last_chunk_req_ids = {request.req_id for request in requests if request.is_last_chunk}
         self._pending_ends.clear()
-        get_key_slots: list[tuple[ReqMeta, str, int, int | None]] = []
+        get_key_slots: list[tuple[ReqMeta, str, int, int | None, int]] = []
         for request in requests:
             get_key_slots.extend(
-                (request, key, block_id, slot) for key, block_id, slot in self._prepare_single_get_session(request)
+                (request, key, block_id, slot, 0) for key, block_id, slot in self._prepare_single_get_session(request)
             )
         self._completed_ends.clear()
         worker._open_layerwise_get_sessions(get_key_slots)
@@ -299,7 +301,7 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
         """
         worker = self._worker
         result: dict[int, list[ReqMeta]] = {group: [] for group in range(worker.num_kv_cache_groups)}
-        get_slots: list[tuple[ReqMeta, str, int, int | None]] = []
+        get_slots: list[tuple[ReqMeta, str, int, int | None, int]] = []
         tracker = worker._layerwise_session_tracker
         worker._current_layerwise_request_ids = {request.req_id for request in requests}
         worker._current_layerwise_last_chunk_req_ids = {request.req_id for request in requests if request.is_last_chunk}
@@ -364,7 +366,7 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
                     view.transfer.load_block_keys = [None] * (max((index for _, index in entries), default=-1) + 1)
                     for name, index in entries:
                         view.transfer.load_block_keys[index] = name
-                        get_slots.append((view, name, ids[index], index))
+                        get_slots.append((view, name, ids[index], index, group))
 
                 start = request.save_start_token // block_size
                 end = min(request.save_end_token // block_size, len(hashes), len(ids))

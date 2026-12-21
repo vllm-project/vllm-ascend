@@ -694,7 +694,21 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
 
     def build_connector_worker_meta(self) -> AscendStoreKVConnectorWorkerMetadata | None:
         assert self.connector_worker is not None
-        return self.connector_worker.build_connector_worker_meta()
+        meta = self.connector_worker.build_connector_worker_meta()
+        if self.use_layerwise:
+            owner = (
+                self._get_shared_transfer()
+                if self.shared_pool_enabled
+                else cast(LayerwiseKVPoolWorker, self.connector_worker)
+            )
+            failures = owner.load_failures
+            if failures is not None and failures.invalid:
+                if meta is None:
+                    meta = AscendStoreKVConnectorWorkerMetadata()
+                meta.invalid_block_ids_by_group = failures.invalid
+                # The sender can still reference this step until its queue drains.
+                owner.load_failures = None
+        return meta
 
     def get_kv_connector_stats(self) -> KVConnectorStats | None:
         if self.connector_worker is None:

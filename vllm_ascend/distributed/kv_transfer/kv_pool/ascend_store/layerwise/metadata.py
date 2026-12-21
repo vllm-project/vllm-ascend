@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import threading
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import AttentionLoadGate
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
@@ -35,6 +36,38 @@ class StoreLayerTask:
     io: MemcacheStoreLayoutIO
     sessions: tuple[StoreIOSession, ...]
     owners: frozenset[str]
+
+
+class LayerwiseLoadFailures:
+    """Step-local GET failures shared by the receiver, sender and worker."""
+
+    def __init__(self, requests: list[ReqMeta], num_groups: int):
+        self.requests = requests
+        self.num_groups = num_groups
+        self.invalid: tuple[set[int], ...] = ()
+        self.affected: set[str] = set()
+        self.blocked: tuple[set[int], ...] = ()
+        self.save_keys: set[str] = set()
+        self._lock = threading.Lock()
+
+    def record(self, group: int, block_ids: Iterable[int]) -> None:
+        bad = set(block_ids) - {NULL_BLOCK_ID}
+        if not bad:
+            return
+        with self._lock:
+            if not self.invalid:
+                self.invalid = tuple(set() for _ in range(self.num_groups))
+                self.blocked = tuple(set() for _ in range(self.num_groups))
+            self.invalid[group].update(bad)
+            # The transfer may deduplicate a page shared by several requests.
+            # Exclude their writes in every group, even on already queued layers.
+            for request in self.requests:
+                if request.req_id in self.affected or bad.isdisjoint(request.block_ids_by_group[group]):
+                    continue
+                self.affected.add(request.req_id)
+                for blocked, ids in zip(self.blocked, request.block_ids_by_group):
+                    blocked.update(ids)
+                self.save_keys.update(request.transfer.save_keys or ())
 
 
 @dataclass(frozen=True)
