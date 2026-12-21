@@ -44,3 +44,7 @@ entries:
     text: HiSparse Decode can restore truncated residency between decode steps. With VLLM_ASCEND_HISPARSE_RESIDENCY_HEAL=1, when the free pages above the transition watermark cover a host-readable request's remaining bulk pages, one such request per step is restored in full, capped by VLLM_ASCEND_HISPARSE_RESIDENCY_HEAL_MAX_PAGES (default 4096). The option is experimental and off by default, and it only acts while the pin watermark keeps pages resident.
     model: glm-5.3-flash
     hardware: [A3]
+  - category: performance
+    text: HiSparse Decode now builds the resident request page table once per decode step and shares it across the sparse attention layers, instead of rebuilding it in every layer. The table is bit-identical to the per-layer build and is recomputed from the refreshed input tensors on every step, so ACL graph capture and replay stay correct and the generated tokens are unchanged. No setting is needed.
+    model: glm-5.3-flash
+    hardware: [A3]

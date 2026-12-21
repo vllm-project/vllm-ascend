@@ -97,9 +97,32 @@ def _row_fetch_graph_matches_eager(cache) -> bool:
 def resident_decode_page_table(resident_blocks: torch.Tensor, states: torch.Tensor, page_stride: int) -> torch.Tensor:
     # Capture and padded replay can contain -1 state IDs. Keep their block table
     # entries on the null page and never issue an invalid gather.
-    table = resident_blocks.index_select(0, states.clamp_min(0).long())
-    table.clamp_min_(0).mul_(page_stride)
-    return table.masked_fill_(states[:, None] < 0, 0)
+    # Every sparse layer of one step reads the same block table / state indices
+    # with the same page stride, so build the table once per step instead of
+    # once per layer. The build stays inside the forward: ACL graph capture
+    # records it once and replay recomputes it from the refreshed input
+    # tensors (same per-step memo pattern as _hisparse_kpool_scoring_table).
+    scope = get_forward_context().additional_kwargs.setdefault("hisparse_resident_page_tables", {})
+    key = (
+        resident_blocks.data_ptr(),
+        resident_blocks.size(),
+        resident_blocks.stride(),
+        states.data_ptr(),
+        states.numel(),
+        page_stride,
+        resident_blocks.device,
+        torch.npu.current_stream().npu_stream,
+    )
+    cached = scope.get(key)
+    if cached is None:
+        table = resident_blocks.index_select(0, states.clamp_min(0).long())
+        table.clamp_min_(0).mul_(page_stride)
+        table = table.masked_fill_(states[:, None] < 0, 0)
+        # Keep the inputs alive so their addresses cannot be reused while
+        # the memo lives (same guard as _prolog_slot_mapping).
+        cached = (resident_blocks.untyped_storage(), states.untyped_storage(), table)
+        scope[key] = cached
+    return cached[2]
 
 
 def finish_hisparse_kv_update(cache, metadata) -> None:
