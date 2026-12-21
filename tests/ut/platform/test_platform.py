@@ -37,6 +37,7 @@ from vllm_ascend.platform import (
     _validate_adaptive_verification_config,
     _validate_deepseek_v4_tp_config,
     _validate_draft_decode_context_parallel_config,
+    _validate_draft_early_exit_config,
     _validate_eplb_config,
     _validate_initial_dcp_kv_interleave,
     _validate_parallel_config,
@@ -418,6 +419,13 @@ def test_speculative_watermarking_preserves_other_configs(draft_method, watermar
     spec = SimpleNamespace(draft_sample_method=draft_method, prefill_context_kv_only=kv_only) if draft_method else None
     config = SimpleNamespace(speculative_config=spec, watermark_config=object() if watermark else None)
     _validate_speculative_watermarking(config)
+
+
+@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Draft early exit was introduced in vLLM #63030")
+def test_validate_draft_early_exit_rejects_enabled():
+    config = SimpleNamespace(speculative_config=SimpleNamespace(draft_early_exit=True))
+    with pytest.raises(ValueError, match="draft_early_exit"):
+        _validate_draft_early_exit_config(config)
 
 
 @pytest.mark.parametrize("pcp_size,dcp_size", [(2, 1), (1, 2)])
