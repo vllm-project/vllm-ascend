@@ -767,16 +767,33 @@ def test_fp8_fallback_prefill_uses_native_union_on_a5(monkeypatch, mock_union_op
     assert mock_union_ops[1].call_args.kwargs["quant_mode"] == 5
 
 
-def test_fp8_fallback_without_union_reuses_only_fused_topk(monkeypatch, mock_gbsa_ops):
-    monkeypatch.setattr(
-        msa_m3_module, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5)
-    )
+@pytest.mark.parametrize(
+    "device_type,dtype,cache_format",
+    [
+        (AscendDeviceType.A5, torch.float8_e4m3fn, "fp8_fallback"),
+        (AscendDeviceType.A3, torch.int8, "native"),
+    ],
+)
+def test_non_union_prefill_reuses_only_fused_topk(monkeypatch, mock_gbsa_ops, device_type, dtype, cache_format):
+    is_int8 = dtype == torch.int8
+    monkeypatch.setattr(msa_m3_module, "get_current_hardware_profile", lambda: get_hardware_profile(device_type))
     monkeypatch.setattr(msa_m3_module, "_USE_ASCENDC_INDEX_SCORE_PREFILL", True)
-    monkeypatch.setattr(msa_m3_module, "_can_use_index_score_topk_fusion", lambda topk: topk == 16)
-    impl = AscendMiniMaxM3SparseImpl(
-        16, 128, 0.5, 1, "fp8", topk_blocks=16, sparse_block_size=128, main_kv_cache_format="fp8_fallback"
+    monkeypatch.setattr(
+        msa_m3_module,
+        "_can_use_index_score_topk_fusion",
+        lambda topk, *, use_v2=False: topk == 16 and use_v2 == is_int8,
     )
-    builder = _make_sparse_builder(torch.device("cpu"), torch.float8_e4m3fn, impl=impl)
+    impl = AscendMiniMaxM3SparseImpl(
+        16,
+        128,
+        0.5,
+        1,
+        "int8" if is_int8 else "fp8",
+        topk_blocks=16,
+        sparse_block_size=128,
+        main_kv_cache_format=cache_format,
+    )
+    builder = _make_sparse_builder(torch.device("cpu"), dtype, impl=impl)
     common = _create_common_attn_metadata(BatchSpec([4096], [50]), 128, torch.device("cpu"))
     md = builder.build(0, common)
     monkeypatch.setattr(msa_m3_module, "get_forward_context", lambda: SimpleNamespace(attn_metadata={"attn": md}))
@@ -785,14 +802,17 @@ def test_fp8_fallback_without_union_reuses_only_fused_topk(monkeypatch, mock_gbs
     monkeypatch.setattr(msa_m3_module, "minimax_m3_sparse_attn", native)
     monkeypatch.setattr(msa_m3_npu_module, "_run_generic_block_sparse_attention", run)
     query = torch.empty(50, 16 * 128, dtype=torch.bfloat16)
-    cache = torch.empty(2, 32, 128, 1, 128, dtype=torch.float8_e4m3fn)
+    layer = SimpleNamespace(layer_name="attn")
+    cache = torch.empty(2, 32, 128, 1, 128, dtype=dtype)
+    if is_int8:
+        cache = (cache[0], cache[1], torch.ones(32, 1, 128, 1))
+        layer.int8_v_scale = torch.ones(1, 128)
+        layer.int8_p_scale = torch.full((1,), 127.0)
     indices = torch.arange(16, dtype=torch.int32).repeat(1, 50, 1)
     counts = torch.full((1, 50), 16, dtype=torch.int32)
 
     def forward(selected):
-        return impl.forward(
-            SimpleNamespace(layer_name="attn"), query, cache, (None, selected, None), torch.empty_like(query)
-        )
+        return impl.forward(layer, query, cache, (None, selected, None), torch.empty_like(query))
 
     forward((indices, counts))
     args, kwargs = run.call_args
@@ -800,7 +820,12 @@ def test_fp8_fallback_without_union_reuses_only_fused_topk(monkeypatch, mock_gbs
     assert args[6].dtype == torch.int64 and kwargs["indices_are_sorted"]
     schedule = kwargs["gbsa_metadata_cache"]
     assert schedule is not None
-    forward((indices + 1, counts))
+    if is_int8:
+        torch.testing.assert_close(kwargs["int8_k_scale"], cache[2].squeeze(-1))
+        assert kwargs["int8_v_scale"] is layer.int8_v_scale and kwargs["int8_p_scale"] is layer.int8_p_scale
+    next_indices = indices + 1
+    forward((next_indices, counts))
+    assert run.call_args.args[3] is next_indices
     assert run.call_args.args[6] is args[6]
     assert run.call_args.kwargs["gbsa_metadata_cache"] is schedule
     native.assert_not_called()
