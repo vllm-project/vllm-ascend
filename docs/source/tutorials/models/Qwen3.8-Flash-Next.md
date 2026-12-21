@@ -495,6 +495,7 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
     unset ftp_proxy FTP_PROXY https_proxy HTTPS_PROXY http_proxy HTTP_PROXY
 
     unset VLLM_PP_LAYER_PARTITION
+    export PROMETHEUS_MULTIPROC_DIR=/dev/shm/vllm_metrics && mkdir -p $PROMETHEUS_MULTIPROC_DIR
     export VLLM_USE_V2_MODEL_RUNNER=1
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
     export VLLM_ENGINE_READY_TIMEOUT_S=4800
@@ -547,6 +548,7 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
     unset ftp_proxy FTP_PROXY https_proxy HTTPS_PROXY http_proxy HTTP_PROXY
 
     unset VLLM_PP_LAYER_PARTITION
+    export PROMETHEUS_MULTIPROC_DIR=/dev/shm/vllm_metrics && mkdir -p $PROMETHEUS_MULTIPROC_DIR
     export VLLM_USE_V2_MODEL_RUNNER=1
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
     export VLLM_ENGINE_READY_TIMEOUT_S=4800
@@ -650,6 +652,7 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
     unset all_proxy ALL_PROXY
 
     unset VLLM_PP_LAYER_PARTITION
+    export PROMETHEUS_MULTIPROC_DIR=/dev/shm/vllm_metrics && mkdir -p $PROMETHEUS_MULTIPROC_DIR
     export VLLM_USE_V2_MODEL_RUNNER=1
     export VLLM_USE_FASTOKENS=1
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
@@ -706,6 +709,7 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
     unset all_proxy ALL_PROXY
 
     unset VLLM_PP_LAYER_PARTITION
+    export PROMETHEUS_MULTIPROC_DIR=/dev/shm/vllm_metrics_d && mkdir -p $PROMETHEUS_MULTIPROC_DIR
     export VLLM_USE_V2_MODEL_RUNNER=1
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
     export VLLM_ENGINE_READY_TIMEOUT_S=4800
