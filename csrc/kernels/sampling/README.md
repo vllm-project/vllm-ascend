@@ -4,17 +4,17 @@ Moon filters 248,320 FP32 logits per row. It preserves the input and returns a f
 
 ## Automatic V2 route on Ascend 910B3 and 910_9382
 
-For a single 910B3 or 910_9382 running FULL_DECODE_ONLY, the worker enables a separate device operator when the model vocabulary has 248,320 entries. It excludes speculative decoding, grammar masks, batch-invariant mode and additional ranks. Request slots must publish matching host and device metadata. The runner checks the active host indices on the owner thread. A mixed batch with a disabled K or a K outside 1 to 128 uses the stock filter. Standalone Top-P, custom fill values and unsupported layouts also keep the stock path.
+For a single 910B3 or 910_9382 running FULL_DECODE_ONLY, the worker enables a separate device operator when the model vocabulary has 248,320 entries. It excludes speculative decoding, grammar masks, batch-invariant mode, additional ranks (including data parallel replicas), compilation, TorchScript and FX tracing, and active stream capture. Request slots must publish matching host and device metadata. The runner checks the active host indices on the owner thread. A mixed batch with a disabled K or a K outside 1 to 128 uses the stock filter. Standalone Top-P, custom fill values and unsupported layouts also keep the stock path.
 
 The operator handles 1 to 128 contiguous FP32 rows with finite maxima, no NaNs or positive infinities, and 32-byte aligned inputs. It uses int32 K and optional FP32 P. For batches with K up to 31, it re-reads the original row on the NPU when the 32nd score equals the Kth score. With K alone it keeps all boundary ties. With P it counts the tied entries and reconstructs the prefix before selecting IDs. All launches use the caller stream. No device status is copied to the host for dispatch.
 
-The normalization order targets CANN 9.2.2 on these two chips. Test other runtime versions against CANN before extending support. The timing tables below describe the earlier standalone and eager paths.
+The normalization order targets CANN 9.2.2 on these two chips. An explicit P=1 can drop scores whose probabilities underflow to zero. When ties leave more than 4,096 candidates, recovery uses CANN's finite `-1e30` padding in the first partial reduction block. For extreme scores near or below that value, padding can contribute to normalization, unlike an exact softmax over unpadded candidates. Test other runtime versions against CANN before extending support. The timing tables below describe the earlier standalone and eager paths.
 
 ### Why 32 candidates suffice for K up to 31
 
 1. **Scan.** Each of 32 lanes reads interleaved stripes of 256 logits. It computes a maximum and a group index for each group of 64, then writes its best 32 pairs. A group omitted by one lane already has 32 groups ahead of it or tied with it. Merging the lane lists therefore recovers the global top 32 group maxima, up to ties.
 2. **Gather.** The Kth group maximum is a lower bound on the Kth token score. At least K distinct tokens reach that bound. The kernel gathers the retained groups that reach it, at most 2,048 scores, and ranks individual tokens. If an omitted group could still reach the token cutoff, the retained groups already supply 32 tokens at or above that cutoff. A strictly lower 32nd token rules this out.
-3. **Write or repair.** The normal path writes the output and a positive status. Otherwise a single writer publishes a packet of 32 score and ID pairs. The next kernel skips completed rows. For K alone it compares the row against the inclusive cutoff. For K+P it counts the tied scores, combines their multiplicity with the higher scores, and computes how many to retain. The final pass drops the lowest IDs first within the split tie.
+3. **Write or repair.** Small writes eight output tiles of 31,040 FP32 values per completed row and a positive status. Otherwise a single writer publishes a packet of 32 score and ID pairs. The next kernel skips completed rows. For K alone it compares the row against the inclusive cutoff. For K+P it counts the tied scores, combines their multiplicity with the higher scores, and computes how many to retain. The final pass drops the lowest IDs first within the split tie.
 
 The small device path reserves 9,248 bytes per row including status. A zero status is an internal signal to repair on the same stream. The status is not a validity flag for the final device output. The operator requires the same published K and P values on host and device. Direct callers must uphold these preconditions.
 
@@ -23,6 +23,7 @@ The small device path reserves 9,248 bytes per row including status. A zero stat
 The worker chooses one operator for the active batch from host request metadata.
 The wide operator still reads each row's own K and optional P on the device.
 It reserves 4,424 32-bit words per row (17,696 bytes), including status.
+Wide writes 16 output tiles of 15,520 FP32 values per row on the normal path.
 
 The scan groups 64 logits at a time. Rank groups by their maxima and consider
 the first K groups. Each contributes at least one token at or above the Kth
@@ -47,11 +48,13 @@ Arm A calls the stock NPU operator. Arm B calls the device operator including re
 
 Install the wheel containing both Moon operators in a V2 environment that
 can already serve Qwen3.5. Initialize CANN, ATB and the model's FLA custom
-operators before starting Python. The tested models are Qwen3.5-2B on
-910B3 and Qwen3.5-0.8B on 910_9382. Set MODEL to the local model directory.
+operators before starting Python. Revision `2cfc423` was tested with Qwen3.5-2B on
+910B3 and Qwen3.5-0.8B on 910_9382 using vLLM `d85892a`, CANN 9.2.2,
+PyTorch 2.13.0 and torch-npu 2.13.0. Set MODEL to the local model directory.
 From the checkout containing this benchmark, run
 
 ```bash
+export VLLM_USE_V2_MODEL_RUNNER=1
 python benchmarks/benchmark_moon_generation.py --model "$MODEL" --output moon.jsonl
 ```
 

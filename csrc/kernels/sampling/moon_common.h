@@ -21,6 +21,7 @@ constexpr int groupCount = stepSize / groupSize;
 constexpr int chunk = 4096;
 constexpr int tiles = (scanWidth + chunk - 1) / chunk;
 constexpr int reduceStep = 24416;
+constexpr int ubBytes = 196352;
 constexpr float pad = -1.e30f;
 
 static_assert(scanWidth % stripeSize == 0 && scanWidth % outputTiles == 0);
@@ -45,6 +46,38 @@ __aicore__ inline void readStripe(GlobalTensor<float> src, int lane, ScanQueue& 
     DataCopy(load, src[start], DataCopyParams(static_cast<uint16_t>(full), stripeSize / 8,
                                              (stepSize - stripeSize) / 8, 0));
     in.EnQue(load);
+}
+
+// Match the short combined path of ops-nn 57a2c53e, including explicit p=1.
+template <int sumOffset>
+__aicore__ inline uint32_t shortCount(LocalTensor<float> ranked, LocalTensor<float> ascendingScores,
+                                      LocalTensor<float> weights, int k, float p) {
+    auto sum = ascendingScores[sumOffset];
+    float shift = -ranked.GetValue(0);
+    for (int i = 0; i < k; ++i) ascendingScores.SetValue(i, ranked.GetValue(2 * (k - 1 - i)));
+    SetFlag<HardEvent::S_V>(0);
+    WaitFlag<HardEvent::S_V>(0);
+    Adds(weights, ascendingScores, shift, k);
+    PipeBarrier<PIPE_V>();
+    Exp(weights, weights, k);
+    PipeBarrier<PIPE_V>();
+    ReduceSum(sum, weights, sum, k);
+    SetFlag<HardEvent::V_S>(0);
+    WaitFlag<HardEvent::V_S>(0);
+    float total = sum.GetValue(0);
+    if (!(total > 0.f)) return 0;
+    float inv = 1.f / total;
+    SetFlag<HardEvent::S_V>(0);
+    WaitFlag<HardEvent::S_V>(0);
+    Muls(weights, weights, inv, k);
+    SetFlag<HardEvent::V_S>(0);
+    WaitFlag<HardEvent::V_S>(0);
+    float prefix = 0.f;
+    for (int i = 0; i < k - 1; ++i) {
+        prefix += weights.GetValue(i);
+        if (prefix > 1.f - p) return k - i;
+    }
+    return 1;
 }
 
 // A stable ascending scan removes the smallest IDs
@@ -162,7 +195,7 @@ __aicore__ inline void recover(GM_ADDR input, GM_ADDR output, GM_ADDR packet, fl
     // Workspace for normalization doubles as GatherMask and output storage.
     constexpr int maskWords = scanWidth/32;
     constexpr int workWords = reduceStep + chunk + maskWords + 1024 + 128 + 2*pairs + 64;
-    static_assert(workWords * sizeof(float) < 196352);
+    static_assert(workWords * sizeof(float) < ubBytes);
     pipe.InitBuffer(buf, workWords * sizeof(float));
     auto w = buf.Get<float>();
     auto x = w[reduceStep];

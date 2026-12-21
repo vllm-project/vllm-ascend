@@ -45,6 +45,8 @@ def observer():
                 if not torch.equal(y.view(torch.int32), ref.view(torch.int32)):
                     raise RuntimeError("Moon output differs from CANN")
                 self.calls.append((len(x), 128 if func == ops._moon_wide.default else 31))
+                # .item() synchronizes the NPU to read the repair count. Only diagnostic
+                # pairs (rep < 0) install this observer, and summarize excludes their timings.
                 self.repairs += int((state[: len(x) * STATUS_WORDS_PER_ROW : STATUS_WORDS_PER_ROW] == 0).sum().item())
             return output
 
@@ -74,10 +76,15 @@ class MoonBenchmark:
         return previous
 
 
-def generate(llm, prompts, params):
+def _engine_client(llm):
+    return llm.llm_engine.engine_core
+
+
+def _enqueue_fixed_batch(llm, prompts, params):
+    """Admit the entire batch before the in-process scheduler can step."""
     from vllm.v1.engine.core_client import InprocClient
 
-    client = llm.llm_engine.engine_core
+    client = _engine_client(llm)
     if not isinstance(client, InprocClient):
         raise RuntimeError("Fixed admission requires the in-process engine")
     with patch.object(
@@ -85,6 +92,11 @@ def generate(llm, prompts, params):
     ) as step:
         requests = llm.enqueue(prompts, params, use_tqdm=False)
         step.assert_not_called()
+    return requests
+
+
+def generate(llm, prompts, params):
+    requests = _enqueue_fixed_batch(llm, prompts, params)
     outputs = llm.wait_for_completion(use_tqdm=False)
     by_id = {out.request_id: out for out in outputs}
     external = [key.split("-", 1)[0] for key in requests]
@@ -150,26 +162,26 @@ def schedule():
 def summarize(records):
     groups = {case: [] for case in CASES}
     for record, expected in zip(records, schedule(), strict=True):
-        b, keys, rep, first = expected
+        batch, keys, rep, _ = expected
         if (record["batch"], tuple(record["keys"]), record["repeat"], record["moon_first"]) != expected:
             raise ValueError(f"Missing or out-of-order pair at {expected}")
-        a, c = record["stock_s"], record["moon_s"]
-        if not all(math.isfinite(x) and x > 0 for x in (a, c)):
+        stock_s, moon_s = record["stock_s"], record["moon_s"]
+        if not all(math.isfinite(seconds) and seconds > 0 for seconds in (stock_s, moon_s)):
             raise ValueError("Invalid pair duration")
         if rep >= 0:
-            groups[b, keys].append((a, c))
+            groups[batch, keys].append((stock_s, moon_s))
     for (batch, keys), pairs in groups.items():
         tokens = batch * STEPS * len(pairs)
-        stock = tokens / sum(a for a, _ in pairs)
-        moon = tokens / sum(c for _, c in pairs)
-        gain = statistics.median(100 * (a / c - 1) for a, c in pairs)
+        stock_tps = tokens / sum(stock_s for stock_s, _ in pairs)
+        moon_tps = tokens / sum(moon_s for _, moon_s in pairs)
+        paired_gain_pct = statistics.median(100 * (stock_s / moon_s - 1) for stock_s, moon_s in pairs)
         yield dict(
             batch=batch,
             keys=keys,
-            stock_tps=round(stock, 2),
-            moon_tps=round(moon, 2),
-            paired_gain_pct=round(gain, 2),
-            wins=sum(a > c for a, c in pairs),
+            stock_tps=round(stock_tps, 2),
+            moon_tps=round(moon_tps, 2),
+            paired_gain_pct=round(paired_gain_pct, 2),
+            wins=sum(stock_s > moon_s for stock_s, moon_s in pairs),
         )
 
 
@@ -229,7 +241,7 @@ def run(args, output):
             print(json.dumps(result), file=output, flush=True)
             records.append(result)
     finally:
-        llm.llm_engine.engine_core.shutdown()
+        _engine_client(llm).shutdown()
     return records
 
 

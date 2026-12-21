@@ -1399,16 +1399,13 @@ class NPUWorker(GPUWorker):
             from vllm import envs as vllm_envs
 
             from vllm_ascend.worker.v2.model_runner import NPUModelRunner
-            from vllm_ascend.worker.v2.sample.moon_dispatch import MoonRoute
+            from vllm_ascend.worker.v2.sample.moon_dispatch import MoonRoute, supports_moon_config
 
             if (
                 isinstance(self.model_runner, NPUModelRunner)
-                and not self.model_config.enforce_eager
                 and self.vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
-                and self.vllm_config.speculative_config is None
-                and self.vllm_config.parallel_config.world_size == 1
+                and supports_moon_config(self.vllm_config)
                 and not vllm_envs.VLLM_BATCH_INVARIANT
-                and self.model_config.get_vocab_size() == 248320
                 and enable_custom_op()
                 and get_current_hardware_profile().supports_moon_sampling(torch.npu.get_device_name(self.device))
             ):
