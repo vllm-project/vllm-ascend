@@ -6,7 +6,7 @@
 
 - vLLM 分支为 `review/hisparse-dp-host-pool`，提交为 `23a2535f9a`。
 - vLLM-Ascend 分支为 `feature/unified-memory-pool`。
-- 本轮修改提交将在本文件提交时更新到最新 commit。
+- 当前验证与 review 修复提交为 `6be70ea20`。
 - vLLM 侧的三个通用 UMBP 文件保持用户指定基线内容，统一内存池适配器和检索索引位于 vLLM-Ascend 的 HiSparse 目录。
 
 ## PR 27289 review 处理
