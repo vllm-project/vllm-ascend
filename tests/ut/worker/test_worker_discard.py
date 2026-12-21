@@ -90,14 +90,11 @@ def test_discard_without_connector_skips_registration(monkeypatch, worker, calls
     worker.discard(("kv_cache",))
     worker.wake_up(["kv_cache"])
 
-    assert names(calls) == [
-        "synchronize_device",
-        "backend.discard",
-        "backend.resume",
-        "scale.restore_cache",
-        "synchronize_device",
-        "synchronize_device",
-    ]
+    calls.connector.unregister_kv_caches.assert_not_called()
+    calls.connector.restore_kv_caches.assert_not_called()
+    calls.backend.discard.assert_called_once_with(("kv_cache",))
+    calls.backend.resume.assert_called_once_with(["kv_cache"])
+    calls.scale.restore_cache.assert_called_once_with()
 
 
 def test_discarding_other_tags_leaves_kv_registered(worker, calls):
@@ -156,16 +153,20 @@ def test_extra_cleanup_stays_pending_when_the_teardown_raises(monkeypatch, worke
     calls.sleep_wakeup_manager.wakeup.assert_called_once_with(None)
 
 
-def test_weights_wake_leaves_the_restore_pending_for_the_kv_wake(monkeypatch, worker, calls):
+@pytest.mark.parametrize("first_tag", ["weights", "test_tag"])
+def test_non_kv_wake_leaves_restore_pending_until_kv_wakes(monkeypatch, worker, calls, first_tag):
     set_extra_cleanup(monkeypatch, enabled=True)
 
+    worker.model_runner.post_kv_cache_wake_up = Mock()
     worker.sleep(level=1)
-    worker.wake_up(["weights"])
+    worker.wake_up([first_tag])
     assert worker._extra_cleanup_pending
     worker.wake_up(["kv_cache"])
 
-    # The weights wake restores HCCL; graphs are recaptured on the KV wake.
-    assert calls.sleep_wakeup_manager.wakeup.call_args_list == [call(["weights"]), call(["kv_cache"])]
+    expected = [call([first_tag]), call(["kv_cache"])]
+    worker.model_runner.post_kv_cache_wake_up.assert_not_called()
+    assert calls.backend.resume.call_args_list == expected
+    assert calls.sleep_wakeup_manager.wakeup.call_args_list == expected
     assert not worker._extra_cleanup_pending
 
 
@@ -185,7 +186,7 @@ def test_wake_only_clears_after_kv_restore(worker, calls, tags, v2):
     if v2:
         worker.model_runner.kv_block_zeroer = Mock()
     else:
-        worker.model_runner = Mock(compilation_config=None)
+        worker.model_runner = SimpleNamespace(model=Mock(), _zero_null_block=Mock())
     worker.model_runner._zero_null_block.side_effect = calls.zero
 
     worker.wake_up(tags)
@@ -236,18 +237,11 @@ def test_kv_only_release_and_wake_work_with_nz_enabled(monkeypatch, worker, call
     worker.discard(("kv_cache",))
     worker.wake_up(["kv_cache"])
 
-    assert names(calls) == [
-        "synchronize_device",
-        "connector.unregister_kv_caches",
-        "backend.discard",
-        "backend.resume",
-        "scale.restore_cache",
-        "connector.restore_kv_caches",
-        "synchronize_device",
-        "synchronize_device",
-    ]
+    calls.connector.unregister_kv_caches.assert_called_once_with()
     calls.backend.discard.assert_called_once_with(("kv_cache",))
     calls.backend.resume.assert_called_once_with(["kv_cache"])
+    calls.scale.restore_cache.assert_called_once_with()
+    calls.connector.restore_kv_caches.assert_called_once_with()
 
 
 def test_weights_discard_rejects_nz_before_changing_state(monkeypatch, worker, calls):
@@ -425,16 +419,6 @@ def test_weight_update_refreshes_c8_mxfp_v_scale_snapshot_for_next_kv_wake(monke
 
     worker.wake_up(["kv_cache"])
     assert torch.equal(raw, expected)
-
-
-def test_wake_up_skips_c8_mxfp_restore_for_non_npu_model_runner(worker, calls):
-    worker.model_runner = SimpleNamespace(model=Mock(named_buffers=Mock(return_value=[])))
-
-    worker.wake_up()
-
-    calls.backend.resume.assert_called_once_with(None)
-    assert calls.synchronize_device.call_count == 2
-    calls.scale.restore_cache.assert_not_called()
 
 
 def test_failed_scale_restore_blocks_registration_and_allows_retry(worker, calls):

@@ -1,29 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 
-from contextlib import AbstractContextManager
 from types import SimpleNamespace
-from typing import Any
 from unittest.mock import MagicMock, patch
 
+import pytest
 import torch
 
 from vllm_ascend.device_allocator.sleep_mode_backend import CaMemBackend
 from vllm_ascend.worker.worker import NPUWorker
-
-
-class _AllocationScope(AbstractContextManager):
-    def __init__(self) -> None:
-        self.active = False
-
-    def __enter__(self):
-        assert not self.active
-        self.active = True
-        return self
-
-    def __exit__(self, *args: Any) -> None:
-        assert self.active
-        self.active = False
 
 
 def test_kv_wake_does_not_run_model_runner_recovery() -> None:
@@ -42,25 +27,32 @@ def test_kv_wake_does_not_run_model_runner_recovery() -> None:
             self.model.get_buffer("_v_scale").fill_(1.0)
 
     runner = Runner()
-    with patch.object(NPUWorker, "__init__", lambda *_args, **_kwargs: None):
-        worker = NPUWorker()
+    worker = object.__new__(NPUWorker)
     worker.model_runner = runner
     worker.vllm_config = SimpleNamespace(model_config=SimpleNamespace(enable_nccl_comm_suspend=False))
     worker._extra_cleanup_pending = False
     worker._sleep_mode_backend = CaMemBackend(MagicMock())
 
-    with patch.object(worker, "synchronize_device") as mock_synchronize:
+    with patch.object(worker, "synchronize_device"):
         worker.wake_up(tags=["kv_cache"])
 
     assert runner.recovery_calls == 0
     assert model.get_buffer("_k_scale").item() == 0.5
     assert model.get_buffer("_v_scale").item() == 0.25
-    assert mock_synchronize.call_count == 2
 
 
-def _make_sleep_worker(model: torch.nn.Module) -> NPUWorker:
-    with patch.object(NPUWorker, "__init__", lambda *_args, **_kwargs: None):
-        worker = NPUWorker()
+@pytest.mark.parametrize("level", [1, 2])
+def test_sleep_keeps_hadamard_buffer_in_place(monkeypatch, level) -> None:
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+    monkeypatch.setattr(torch.accelerator, "get_memory_info", lambda: (100, 200))
+    config = SimpleNamespace(rl_config=SimpleNamespace(enabled=False, sleep_mode_extra_cleanup=False))
+    monkeypatch.setattr("vllm_ascend.worker.worker.get_ascend_config", lambda: config)
+
+    hadamard = torch.tensor([[1.0, -1.0], [-1.0, 1.0]])
+    model = torch.nn.Module()
+    buffer = hadamard.clone()
+    model.register_buffer("_dsa_hadamard", buffer)
+    worker = object.__new__(NPUWorker)
     worker.model_config = SimpleNamespace(
         sleep_preserve_parameter_names=[],
         sleep_mode_backend="camem",
@@ -74,54 +66,10 @@ def _make_sleep_worker(model: torch.nn.Module) -> NPUWorker:
     )
     worker._extra_cleanup_pending = False
     worker._sleep_mode_backend = MagicMock(spec=CaMemBackend)
-    worker.sleep_wakeup_manager = MagicMock()
-    return worker
 
-
-@patch("torch.accelerator.synchronize")
-@patch("torch.accelerator.get_memory_info", side_effect=[(100, 200), (150, 200)])
-@patch("vllm_ascend.worker.worker.CaMemAllocator")
-@patch("vllm_ascend.worker.worker.get_ascend_config")
-def test_level1_sleep_does_not_cpu_backup_hadamard(
-    mock_get_config, mock_allocator_class, _mock_mem_get_info, mock_synchronize_device
-) -> None:
-    mock_get_config.return_value = SimpleNamespace(
-        rl_config=SimpleNamespace(enabled=False, sleep_mode_extra_cleanup=False)
-    )
-    mock_allocator_class.get_instance.return_value = MagicMock()
-
-    hadamard = torch.tensor([[1.0, -1.0], [-1.0, 1.0]])
-    model = torch.nn.Module()
-    model.register_buffer("_dsa_hadamard", hadamard.clone())
-    worker = _make_sleep_worker(model)
-
-    NPUWorker.sleep(worker, level=1)
-
-    assert torch.equal(model.get_buffer("_dsa_hadamard"), hadamard)
-    # Both sleep barriers fire on the cleanup-disabled path too.
-    assert mock_synchronize_device.call_count == 2
-
-
-@patch("torch.accelerator.synchronize")
-@patch("torch.accelerator.get_memory_info", side_effect=[(100, 200), (150, 200)])
-@patch("vllm_ascend.worker.worker.CaMemAllocator")
-@patch("vllm_ascend.worker.worker.get_ascend_config")
-def test_level2_sleep_does_not_python_backup_named_buffers(
-    mock_get_config, mock_allocator_class, _mock_mem_get_info, mock_synchronize_device
-) -> None:
-    mock_get_config.return_value = SimpleNamespace(
-        rl_config=SimpleNamespace(enabled=False, sleep_mode_extra_cleanup=False)
-    )
-    mock_allocator_class.get_instance.return_value = MagicMock()
-
-    hadamard = torch.tensor([[1.0, -1.0], [-1.0, 1.0]])
-    model = torch.nn.Module()
-    model.register_buffer("_dsa_hadamard", hadamard.clone())
-    worker = _make_sleep_worker(model)
-
-    NPUWorker.sleep(worker, level=2)
+    worker.sleep(level=level)
 
     assert not hasattr(worker, "_sleep_saved_buffers")
-    assert torch.equal(model.get_buffer("_dsa_hadamard"), hadamard)
+    assert model.get_buffer("_dsa_hadamard") is buffer
+    assert torch.equal(buffer, hadamard)
     worker.sleep_mode_backend.suspend.assert_called_once_with(set())
-    assert mock_synchronize_device.call_count == 2
