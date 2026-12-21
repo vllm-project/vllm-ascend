@@ -528,9 +528,7 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
             raise ValueError(f"MooncakeConnector expects a three-dimensional GQA KV block, got {shape}.")
         # A scale page can have as many groups as heads. Use the layout to disambiguate,
         # but keep the byte-equivalent single-head NHD views handled below.
-        from vllm_ascend.core.kv_cache_layout_compat import is_head_major
-
-        if heads > 1 and is_head_major(kv_cache_layout):
+        if heads > 1 and kv_cache_layout in ("LBHNC", "HND", "BLHNC"):
             if shape[0] != heads:
                 raise ValueError(f"MooncakeConnector HND block shape {shape} does not match {heads} KV heads.")
             if not cache[0].is_contiguous() or cache.stride(0) < math.prod(shape):

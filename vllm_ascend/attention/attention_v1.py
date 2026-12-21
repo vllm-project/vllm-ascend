@@ -79,11 +79,9 @@ _PA_WORKSPACE_KEY = "npu_paged_attention.workspace"
 
 def _uses_hnd_kv_cache(vllm_config: VllmConfig | None) -> bool:
     """Resolve whether dense GQA/MHA KV cache uses HND/BNSD ([B, H, N, D]) layout."""
-    from vllm_ascend.core.kv_cache_layout_compat import is_head_major
-
     config_layout = vllm_config.cache_config.kv_cache_layout if vllm_config is not None else None
     layout = config_layout or envs_vllm.VLLM_KV_CACHE_LAYOUT
-    return is_head_major(layout)
+    return layout in ("LBHNC", "HND", "BLHNC")
 
 
 @register_backend(AttentionBackendEnum.CUSTOM, "ASCEND")

@@ -100,20 +100,7 @@ class LayerwisePoolConnector(KVConnectorBase_V1, SupportsHMA):
 
     @classmethod
     def get_required_kvcache_layout(cls, vllm_config):
-        if vllm_config.model_config.use_mla:
-            return None
-        # Mirror MooncakeConnectorV2: Qwen4Exp GDN backends only declare
-        # BLHNC/BLNHC, so a raw "HND" preference would fail layout negotiation
-        # on multi-head ranks. Request BLHNC when that backend is in play.
-        from vllm_ascend.models.qwen4_exp.recoverssm_config import is_qwen4_exp_gdn_model
-
-        layout = "HND"
-        if (
-            is_qwen4_exp_gdn_model(vllm_config)
-            and vllm_config.model_config.get_num_kv_heads(vllm_config.parallel_config) > 1
-        ):
-            layout = "BLHNC"
-        return layout
+        return None if vllm_config.model_config.use_mla else "HND"
 
     def get_loaded_kv_cache_group_ids(self, request):
         # Ordinary prefix loads do not restore request-lifetime rings. Retain
