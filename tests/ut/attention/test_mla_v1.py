@@ -10,6 +10,8 @@ from vllm.compilation.backends import set_model_tag
 from vllm.config import CacheConfig, CUDAGraphMode, ParallelConfig, SchedulerConfig, SpeculativeConfig, VllmConfig
 from vllm.distributed.parallel_state import GroupCoordinator
 from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
 from vllm.v1.worker.utils import AttentionGroup
 
 from tests.ut.base import TestBase
@@ -1294,7 +1296,8 @@ class TestAscendMLAMetadataBuilderBuild(TestBase):
             kv_cache_group_id=0,
             metadata_builders=[builder],
         )
-        cache_config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(kv_cache_spec=self.kv_cache_spec)])
+        kv_group = KVCacheGroup({"layer_0": self.kv_cache_spec}, FullAttentionManager.config(), 16)
+        cache_config = KVCacheConfig(1, [], [kv_group])
         with (
             patch(
                 "vllm_ascend.worker.v2.model_states.default.get_ascend_config",

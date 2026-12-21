@@ -28,10 +28,10 @@ See [supported features](../../user_guide/support_matrix/supported_features.md) 
 
 | Weight Version | Hardware Requirements | Download Links |
 | --- | --- | --- |
-| `Qwen3.8-Flash-Next-w8a8-mtp` (quantized version) | A3 series | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-Flash-Next-w8a8-mtp) |
+| `Qwen3.8-Flash-Next-w8a8-mtp` (quantized version) | A2 series / A3 series | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-Flash-Next-w8a8-mtp) |
 | `Qwen3.8-Flash-Next-w4a8` (quantized version) | A2 series / A3 series | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-Flash-Next-w4a8) |
 | `Qwen3.8-Flash-Next-w4a8-mxfp` (quantized version) | 950DT products | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-Flash-Next-w4a8-mxfp) |
-| `Qwen3.8-Flash-Next-w4a8c8` (quantized version) | A3 series | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-Flash-Next-w4a8c8) |
+| `Qwen3.8-Flash-Next-w4a8c8` (quantized version) | A2 series / A3 series | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-Flash-Next-w4a8c8) |
 | `Qwen3.8-Flash-Next-w4a8c8-mxfp` (quantized version) | 950DT products | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-Flash-Next-w4a8c8-mxfp) |
 
 The examples use ModelScope model IDs with `VLLM_USE_MODELSCOPE=True`. Both PD roles must load the same checkpoint.
@@ -2600,7 +2600,7 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
     ock.mmc.local_service.max.dram.size = 2048GB
     ock.mmc.local_service.storage.enabled = true
     ubsio.disk.path = <SSD_DEVICE_PATH>
-    ubsio.mem.size_in_gb = 10
+    ubsio.mem.size_in_gb = 50
     ubsio.standalone.device_count = 1
     ubsio.standalone.force_new_disk = true
     ```
@@ -2705,7 +2705,7 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
         --enforce-eager \
         --additional-config '{"enable_shared_expert_dp":true,"enable_flashcomm1":true,"enable_prefill_mc2":true,"enable_fused_mc2":0,"enable_cpu_binding":true,"multistream_overlap_shared_expert":true,"ascend_compilation_config":{"fuse_norm_quant":false}}' \
         --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3,"enforce_eager":true}' \
-        --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_producer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":33470,"kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":2,"pp_size":4,"pcp_size":1},"decode":{"dp_size":4,"tp_size":2,"pp_size":1},"use_layerwise":true}},{"kv_connector":"AscendStoreConnector","kv_role":"kv_producer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"qwen38_pool_p","use_layerwise":true,"layerwise_num_shared_buffers":4,"layerwise_prefetch_layers":4,"layerwise_independent_layers":[0,1,2,3]}}]}}'
+        --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_producer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":33470,"kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":2,"pp_size":4,"pcp_size":1},"decode":{"dp_size":4,"tp_size":2,"pp_size":1},"use_layerwise":true}},{"kv_connector":"AscendStoreConnector","kv_role":"kv_producer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"qwen38_pool_p","use_layerwise":true}}]}}'
     ```
 
     !!! note
@@ -2826,7 +2826,7 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
     ock.mmc.local_service.max.dram.size = 2048GB
     ock.mmc.local_service.storage.enabled = true
     ubsio.disk.path = <SSD_DEVICE_PATH>
-    ubsio.mem.size_in_gb = 10
+    ubsio.mem.size_in_gb = 50
     ubsio.standalone.device_count = 8
     ubsio.standalone.force_new_disk = true
     ubsio.wcache.evict_water_level = 0
@@ -2920,7 +2920,7 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
       --additional-config '{"enable_cpu_binding":true,"enable_shared_expert_dp":true,"enable_fused_mc2":0,"enable_flashcomm1":true,"multistream_overlap_shared_expert":true,"ascend_compilation_config":{"fuse_norm_quant":false,"enable_npugraph_ex":false,"enable_static_kernel":false,"enable_super_kernel":false}}' \
       --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":2}' \
       --api-server-count 1 \
-      --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_producer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":33470,"kv_connector_extra_config":{"prefill":{"dp_size":2,"tp_size":2,"pp_size":1},"decode":{"dp_size":2,"tp_size":2,"pp_size":1},"use_layerwise":true}},{"kv_connector":"AscendStoreConnector","kv_role":"kv_producer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"qwen38_pool_p","use_layerwise":true,"layerwise_num_shared_buffers":4,"layerwise_prefetch_layers":4,"layerwise_independent_layers":[0,1,2,3]}}]}}'
+      --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_producer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":33470,"kv_connector_extra_config":{"prefill":{"dp_size":2,"tp_size":2,"pp_size":1},"decode":{"dp_size":2,"tp_size":2,"pp_size":1},"use_layerwise":true}},{"kv_connector":"AscendStoreConnector","kv_role":"kv_producer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"qwen38_pool_p","use_layerwise":true}}]}}'
     ```
 
     !!! note
@@ -3051,7 +3051,7 @@ Use the startup `CacheConfig` log and Memcache / MemFabric / UBS IO metrics (`me
 | Sub-connector | Prefill (`kv_producer`) | Decode (`kv_consumer`) |
 | --- | --- | --- |
 | `MooncakeConnectorV2` (P→D transfer) | `use_layerwise: true` | `use_layerwise: true` |
-| `AscendStoreConnector` (Memcache pool) | `backend: "memcache"`, `use_layerwise: true`, `layerwise_num_shared_buffers: 4`, `layerwise_prefetch_layers: 4`, `layerwise_independent_layers: [0,1,2,3]` | `backend: "memcache"`, `use_layerwise: false` (do not copy Prefill's `true`) |
+| `AscendStoreConnector` (Memcache pool) | `backend: "memcache"`, `use_layerwise: true` | `backend: "memcache"`, `use_layerwise: false` (do not copy Prefill's `true`) |
 
 ## 6 Functional Verification
 

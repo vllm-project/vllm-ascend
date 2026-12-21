@@ -39,10 +39,8 @@ def base_env(**overrides):
         "CODEQL_RESULT": "success",
         "SELECT_TESTS_RESULT": "success",
         "RUN_SELECTED_TESTS_RESULT": "success",
-        "RUN_SELECTED_TESTS_A5_RESULT": "skipped",
         "HAS_TESTS": "true",
         "HAS_UT": "false",
-        "HAS_TESTS_A5": "false",
         "SRC_FILTER": "true",
         "NON_UT_SRC_FILTER": "true",
         "CI_PIPELINE_LOGIC_FILTER": "false",
@@ -56,7 +54,6 @@ def base_env(**overrides):
         "REVERT_VERIFIED_LABEL_EVENT": "",
         "HAS_MAIN2MAIN": "false",
         "HAS_READY_PRECISE": "true",
-        "HAS_READY_A5": "false",
         "VLLM_TARGET": "main",
         "VLLM_REF": "0f798ba85",
     }
@@ -148,7 +145,7 @@ class TestVerdicts:
         assert "No run-enabling label" in capsys.readouterr().out
 
     def test_select_tests_skipped_with_source_requires_label(self, monkeypatch, tmp_path):
-        """ready-a5 alone: selection skipped while src changed -> blocked."""
+        """Selection skipped while src changed -> blocked."""
         env = base_env(
             SELECT_TESTS_RESULT="skipped",
             HAS_READY_PRECISE="false",
@@ -237,23 +234,6 @@ class TestE2EAndUt:
             code, text = run_gate(monkeypatch, tmp_path, env)
             assert code == 1
             assert f"The {needle} ended as 'cancelled'" in reasons_in(text)[0]
-
-    def test_a5_failure_and_skipped_notice(self, monkeypatch, tmp_path, capsys):
-        """A5 result is judged only when a5 tests were selected."""
-        failing = base_env(HAS_TESTS_A5="true", RUN_SELECTED_TESTS_A5_RESULT="failure")
-        assert run_gate(monkeypatch, tmp_path, failing)[0] == 1
-
-        # ready-a5 not set but a5 output selected: notice, no reason.
-        capsys.readouterr()
-        unrequested = base_env(
-            HAS_TESTS_A5="true",
-            RUN_SELECTED_TESTS_A5_RESULT="skipped",
-            HAS_READY_A5="false",
-            HAS_MAIN2MAIN="true",
-            RUN_SELECTED_TESTS_RESULT="success",
-        )
-        assert run_gate(monkeypatch, tmp_path, unrequested)[0] == 0
-        assert "ready-a5 is not set" in capsys.readouterr().out
 
 
 class TestCodeql:
