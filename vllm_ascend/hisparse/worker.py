@@ -12,9 +12,9 @@ from inspect import signature
 import torch
 from vllm.distributed.kv_transfer.kv_connector.v1.hisparse import worker as _core
 
+from vllm_ascend.distributed.kv_transfer.unified_memory_pool import UnifiedMemoryPool
 from vllm_ascend.hisparse.backend import initialize_worker_dma
 from vllm_ascend.hisparse.host_pool import AscendHiSparseOffloadManager, uses_memfabric_pd
-from vllm_ascend.distributed.kv_transfer.unified_memory_pool import UnifiedMemoryPool
 
 
 class AscendHiSparseConnectorWorker(_core.HiSparseConnectorWorker):
@@ -57,13 +57,10 @@ class AscendHiSparseConnectorWorker(_core.HiSparseConnectorWorker):
             **initialize_kwargs,
         )
         self.cache_layer_names = tuple(cache_layer_names)
-        self.unified_memory_pool = UnifiedMemoryPool(self.host_num_blocks)
-        for layer_name, host_cache in zip(
-            self.cache_layer_names, self.host_caches, strict=True
-        ):
-            self.unified_memory_pool.register_tensor(
-                layer_name, host_cache, self.kernel_block_size
-            )
+        self.unified_memory_pool = UnifiedMemoryPool(host_num_blocks)
+        if self.cache_layer_names:
+            for layer_name, host_cache in zip(self.cache_layer_names, self.host_caches, strict=True):
+                self.unified_memory_pool.register_tensor(layer_name, host_cache, self.kernel_block_size)
         self.shared_host_region = manager.shared_region if manager is not None else None
         self._host_write_sync = (
             torch.zeros(1, dtype=torch.int32, device=device) if self.shared_host_region is not None else None
@@ -71,9 +68,11 @@ class AscendHiSparseConnectorWorker(_core.HiSparseConnectorWorker):
 
     def lookup_tensor_rows(self, layer_name, block_ids, rows):
         """Resolve HiSparse TopK rows through the unified pool index."""
-        return self.unified_memory_pool.lookup_tensor_rows(
-            layer_name, block_ids, rows
-        )
+        return self.unified_memory_pool.lookup_tensor_rows(layer_name, block_ids, rows)
+
+    def _copy_host_blocks(self, host_block_copies, previous_host_write_event):
+        super()._copy_host_blocks(host_block_copies, previous_host_write_event)
+        self.unified_memory_pool.activate_blocks(copy.dst_block_id for copy in host_block_copies)
 
     def _init_dma(self):
         super()._init_dma()
@@ -137,6 +136,7 @@ class AscendHiSparseConnectorWorker(_core.HiSparseConnectorWorker):
             super()._restore_pages(transfers)
 
     def invalidate_blocks(self, block_ids, request_state_indices):
+        self.unified_memory_pool.invalidate_blocks(block_ids)
         owner = getattr(self, "_ascend_recycled_invalidator", None)
         if owner is None or not owner.try_call(self, block_ids, request_state_indices):
             return super().invalidate_blocks(block_ids, request_state_indices)

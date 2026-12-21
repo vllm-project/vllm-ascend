@@ -1,3 +1,4 @@
+import pytest
 import torch
 
 from vllm_ascend.distributed.kv_transfer.unified_memory_pool import (
@@ -13,9 +14,7 @@ def test_block_ids_are_stable_across_repeated_requests():
     assert pool.bind_block("prefix-a") == 2
     assert pool.bind_block("prefix-b") == 0
     assert pool.lookup_blocks(["prefix-a", "missing", "prefix-b"]) == (2, None, 0)
-    assert pool.lookup(
-        RetrievalGranularity.BLOCK, block_keys=["prefix-a", "prefix-b"]
-    ) == (2, 0)
+    assert pool.lookup(RetrievalGranularity.BLOCK, block_keys=["prefix-a", "prefix-b"]) == (2, 0)
 
 
 def test_tensor_lookup_uses_the_same_block_namespace():
@@ -34,3 +33,20 @@ def test_tensor_lookup_uses_the_same_block_namespace():
         block_ids=[2],
         rows=[1],
     ) == (rows[0],)
+
+
+def test_recycled_block_invalidates_old_key_and_can_be_reactivated():
+    pool = UnifiedMemoryPool(2)
+    cache = torch.empty((4, 4), dtype=torch.float32)
+    pool.register_tensor("indexer", cache, rows_per_block=2)
+    pool.bind_block("old-prefix", 1)
+
+    pool.invalidate_blocks([1])
+
+    assert pool.lookup_block("old-prefix") is None
+    with pytest.raises(RuntimeError, match="no longer active"):
+        pool.lookup_tensor_rows("indexer", [1], [0])
+
+    pool.activate_blocks([1])
+    assert pool.bind_block("new-prefix", 1) == 1
+    assert pool.lookup_tensor_rows("indexer", [1], [0])[0].block_id == 1

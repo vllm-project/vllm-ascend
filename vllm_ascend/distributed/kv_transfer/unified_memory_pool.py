@@ -10,7 +10,7 @@ addresses when a request moves between batches.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
@@ -49,6 +49,7 @@ class UnifiedMemoryPool:
         self.num_blocks = num_blocks
         self._block_ids: dict[str, int] = {}
         self._block_keys: dict[int, str] = {}
+        self._invalidated_blocks: set[int] = set()
         self._tensors: dict[str, _TensorLayout] = {}
 
     def bind_block(self, key: str, block_id: int | None = None) -> int:
@@ -67,11 +68,7 @@ class UnifiedMemoryPool:
             return existing
         if block_id is None:
             block_id = next(
-                (
-                    candidate
-                    for candidate in range(self.num_blocks)
-                    if candidate not in self._block_keys
-                ),
+                (candidate for candidate in range(self.num_blocks) if candidate not in self._block_keys),
                 None,
             )
             if block_id is None:
@@ -90,6 +87,21 @@ class UnifiedMemoryPool:
 
     def lookup_blocks(self, keys: Sequence[str]) -> tuple[int | None, ...]:
         return tuple(self.lookup_block(key) for key in keys)
+
+    def activate_blocks(self, block_ids: Iterable[int]) -> None:
+        """Mark recycled block slots usable after their new contents arrive."""
+        for block_id in block_ids:
+            self._validate_block_id(block_id)
+            self._invalidated_blocks.discard(block_id)
+
+    def invalidate_blocks(self, block_ids: Iterable[int]) -> None:
+        """Invalidate keys before their backing block slots can be reused."""
+        for block_id in block_ids:
+            self._validate_block_id(block_id)
+            key = self._block_keys.pop(block_id, None)
+            if key is not None:
+                self._block_ids.pop(key, None)
+            self._invalidated_blocks.add(block_id)
 
     def register_tensor(
         self,
@@ -133,8 +145,9 @@ class UnifiedMemoryPool:
         result = []
         base = layout.tensor.data_ptr()
         for block_id, row in zip(block_ids, rows, strict=True):
-            if not 0 <= block_id < self.num_blocks:
-                raise ValueError(f"block_id={block_id} is outside the unified pool")
+            self._validate_block_id(block_id)
+            if block_id in self._invalidated_blocks:
+                raise RuntimeError(f"block_id={block_id} is no longer active")
             if not 0 <= row < layout.rows_per_block:
                 raise ValueError(f"row={row} is outside tensor block {layout.rows_per_block}")
             physical_row = block_id * layout.rows_per_block + row
@@ -166,3 +179,6 @@ class UnifiedMemoryPool:
             return self.lookup_tensor_rows(tensor_name, block_ids, rows)
         raise ValueError(f"Unsupported retrieval granularity: {granularity!r}")
 
+    def _validate_block_id(self, block_id: int) -> None:
+        if not 0 <= block_id < self.num_blocks:
+            raise ValueError(f"block_id={block_id} is outside the unified pool")
