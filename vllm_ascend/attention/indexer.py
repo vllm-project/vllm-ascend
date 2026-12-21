@@ -2056,7 +2056,7 @@ class AscendHiSparseIndexerMetadataBuilder(AscendSFAIndexerMetadataBuilder):
         self._cache_layers = [context[name] for name in layer_names]
         self._lim_c8 = (
             fused_ops_enabled()
-            and not self.use_pcp
+            and self.pcp_size == 1
             and vllm_config.parallel_config.decode_context_parallel_size == 1
             and bool(self._cache_layers)
             and all(
