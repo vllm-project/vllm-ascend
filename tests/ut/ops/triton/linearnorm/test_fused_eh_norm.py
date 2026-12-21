@@ -125,7 +125,7 @@ class _FakeTL:
 
 class _Arr:
     def __init__(self, arr: np.ndarray):
-        self.arr = arr.astype(np.float32)
+        self.arr: np.ndarray[Any, Any] = arr.astype(np.float32)
 
     def to(self, _dtype: str) -> _Arr:
         return self
@@ -217,7 +217,7 @@ def test_fused_eh_norm_kernel_uses_int64_token_offsets_and_grid_stride():
     prev = torch.randn(n, h, dtype=torch.float32)
     ew = torch.randn(h, dtype=torch.float32)
     hw = torch.randn(h, dtype=torch.float32)
-    out = np.zeros((n, 2 * h), dtype=np.float32)
+    out: np.ndarray[Any, Any] = np.zeros((n, 2 * h), dtype=np.float32)
 
     kernel[(4,)](
         _Buf(pos.numpy()),
