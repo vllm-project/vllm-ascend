@@ -11,7 +11,6 @@ import vllm.v1.core.kv_cache_coordinator as upstream
 from vllm.v1.core.kv_cache_coordinator import get_kv_cache_coordinator as _native_factory
 from vllm.v1.core.sched.scheduler import Scheduler
 
-from vllm_ascend.core.kv_cache_compat import get_dcp_pool_storage_formats
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
     get_layerwise_offload_config,
 )
@@ -37,11 +36,11 @@ class AscendHybridKVCacheCoordinator(upstream.HybridKVCacheCoordinator):
         return lcm(super()._cache_hit_alignment_tokens, tail_alignment)
 
 
-def _uses_shared_dcp_kpool(kv_cache_config, dcp_world_size: int) -> bool:
+def _requires_full_dcp_page_checkpoints(kv_cache_config, dcp_world_size: int) -> bool:
     return (
         dcp_world_size > 1
+        and getattr(kv_cache_config, "requires_full_dcp_page_checkpoints", False)
         and get_layerwise_reuse_backing_bytes(kv_cache_config) is not None
-        and "glm-kpool-dcp-sharded" in get_dcp_pool_storage_formats(kv_cache_config)
     )
 
 
@@ -60,7 +59,7 @@ def get_kv_cache_coordinator(
 ):
     # Bounded-replay SWA can allocate private pages without caching a prefix.
     has_cacheable_groups = any(group.prefix_cacheable for group in kv_cache_config.kv_cache_groups)
-    if _uses_shared_dcp_kpool(kv_cache_config, dcp_world_size):
+    if _requires_full_dcp_page_checkpoints(kv_cache_config, dcp_world_size):
         # Reused layers must reload the same KDA endpoint that Core admits.
         # A longer local tail leaves the last complete DCP page's state slot empty.
         allow_partial_hash_hits = False
@@ -85,7 +84,9 @@ _native_scheduler_init = Scheduler.__init__
 @wraps(_native_scheduler_init)
 def _init_with_dcp_checkpoint_alignment(self: Scheduler, *args, **kwargs) -> None:
     _native_scheduler_init(self, *args, **kwargs)
-    if not self.need_mamba_block_aligned_split or not _uses_shared_dcp_kpool(self.kv_cache_config, self.dcp_world_size):
+    if not self.need_mamba_block_aligned_split or not _requires_full_dcp_page_checkpoints(
+        self.kv_cache_config, self.dcp_world_size
+    ):
         return
     store = get_layerwise_offload_config(self.kv_cache_config.kv_transfer_config)
     if store is not None and store.get("backend") == "memcache":

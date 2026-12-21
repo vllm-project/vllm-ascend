@@ -133,6 +133,26 @@ def make_glm53_caches(plan):
 
 
 class TestGLM53Store(unittest.TestCase):
+    def test_sharded_kpool_exposes_full_page_checkpoints_to_scheduler(self):
+        from vllm.v1.kv_cache_interface import KVCacheGroup
+
+        from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
+
+        config = make_config()
+        config.parallel_config.decode_context_parallel_size = 4
+        groups = make_glm53_plan(dcp_size=4).kv_cache_groups
+        native = [KVCacheGroup(g.kv_cache_specs, g.manager_config, g.block_size, g.dcp_sharded) for g in groups]
+        builder = AscendKVCacheConfigBuilder()
+        for view in (groups, native):
+            worker = builder.get_kv_cache_config_from_groups(config, view, num_blocks=32)
+            self.assertIn("requires_full_dcp_page_checkpoints", worker.scheduler_metadata_fields)
+            self.assertTrue(worker.requires_full_dcp_page_checkpoints)
+
+        # A regular MLA indexer with the same DCP size does not impose this constraint.
+        ordinary = get_glm5_next_kv_cache_groups(config, make_specs(pool=4))
+        worker = builder.get_kv_cache_config_from_groups(config, ordinary, num_blocks=32)
+        self.assertNotIn("requires_full_dcp_page_checkpoints", worker.scheduler_metadata_fields)
+
     def test_native_cache_groups_preserve_memcache_checkpoint_namespace(self):
         from vllm.v1.kv_cache_interface import KVCacheGroup
 
