@@ -201,6 +201,8 @@ separate images.
     Use the same A5 image on both nodes. Verify that it includes DeepInfer,
     DeepSelect and DeepGEMM. If the tag below points to an earlier release,
     replace it with `quay.io/ascend/vllm-ascend:nightly-main-a5` before pulling.
+    Both the Prefill and Decode containers must include `fastokens>=0.3.6`.
+    The 1P1D and Memcache examples both set `VLLM_USE_FASTOKENS=1`.
     Keep the default container entrypoint to initialize CANN on both nodes.
     Set `MODEL_ROOT` to the parent directory of the checkpoint.
 
@@ -983,8 +985,10 @@ vLLM Ascend revision.
     `MooncakeConnectorV2` uses its default non-layerwise pull mode.
 
     Prefill enables EPLB with the `stair` policy and 16 redundant experts across
-    the EP group. It measures load over 100 steps and rebalances every 200
-    steps using the `torch_gloo` communicator. See the
+    the EP group. Both the 1P1D and Memcache benchmarks use `torch_gloo`,
+    `window_size: 100` and `step_interval: 200` to rebalance more frequently
+    during short runs. For production, start with the defaults
+    (`window_size: 1000` and `step_interval: 3000`) documented in the
     [EPLB guide](../../user_guide/feature_guide/expert_parallelism_load_balancer.md).
 
     `multistream_engram_overlap` uses an auxiliary NPU stream to overlap Engram
@@ -2750,6 +2754,11 @@ Select the tab for the target hardware.
     [Memcache backend guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend).
     Use `device_urma` for Device UB, or `device_uboe` for UBOE.
 
+    **Reusing a running pool:** Keep the existing MetaService and approved
+    configuration files on both hosts. Before starting workers, verify that
+    the embedded LocalServices will not reinitialize any SSDs. Skip the rest
+    of this subsection and continue with Section 5.3.2.2.
+
     For a new pool, create `meta.conf` on the MetaService node:
 
     ```ini
@@ -2759,20 +2768,11 @@ Select the tab for the target hardware.
     ock.mmc.log_level = error
     ```
 
-    For an existing pool, keep the running MetaService and the approved
-    configuration files on both hosts. Verify that
-    `ubsio.standalone.force_new_disk = false` as shown below. Skip the
-    disk setup and MetaService startup steps. This setting does not
-    provide SSD fault recovery.
-
-    For a new SSD pool, follow the Memcache backend guide and change
-    `ubsio.standalone.force_new_disk` to `true` on both hosts before startup.
+    For a **new SSD pool**, use the following `mmc-local.conf` template on
+    both nodes with the same MetaService IP.
     With `ubsio.standalone.force_new_disk = true`, **each startup reinitializes
     the SSD cache and can erase data on the selected device**. Use only a
     dedicated, disposable NVMe device on each host.
-
-    Use the following `mmc-local.conf` template on both nodes with the same
-    MetaService IP:
 
     ```ini
     ock.mmc.meta_service_url = tcp://<META_SERVICE_IP>:5000
@@ -2787,7 +2787,7 @@ Select the tab for the target hardware.
     ubsio.disk.path = <DEDICATED_NVME_DEVICE>
     ubsio.mem.size_in_gb = 5
     ubsio.standalone.device_count = 8
-    ubsio.standalone.force_new_disk = false
+    ubsio.standalone.force_new_disk = true
     ock.mmc.log_level = error
     ```
 
