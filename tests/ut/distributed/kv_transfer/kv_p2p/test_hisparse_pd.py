@@ -415,7 +415,7 @@ def test_qsa_pull_rejects_invalid_page_layout(host_bytes, host_stride, peer_stri
     remote.block_shapes = [[(1, 2, 2)] * 2]
     remote.block_lens, remote.block_strides = [[8, 8]], [peer_strides]
     with pytest.raises(ValueError, match=error):
-        thread._host_pull_components(spec, 0, 0, [1000, 2000], remote)
+        thread._host_pull_components(spec, 0, 0, [1000, 2000], remote, 0, 2)
 
 
 def test_pull_reads_one_descriptor_per_packed_mla_page():
@@ -509,12 +509,14 @@ def test_qsa_pull_splits_and_merges_kv_heads(prefill_tp, decode_tp):
     thread.tp_size = decode_tp
     local_heads, remote_heads = max(1, 2 // decode_tp), max(1, 2 // prefill_tp)
     thread.kv_cache_specs = [NS(block_size=3, num_kv_heads=local_heads, head_size=2, dtype=torch.bfloat16)]
-    thread.block_lens = [[24 * local_heads]]
-    thread.block_strides = [[24 * local_heads + 8]]
+    # [K/V, page, head, token]. Leave one extra head as padding after each page.
+    planes = np.arange(2 * 2 * 3 * 3, dtype=np.uint32).reshape(2, 2, 3, 3)
+    head_bytes = planes.strides[2]
+    thread.block_lens = [[2 * head_bytes * local_heads]]
+    thread.block_strides = [[thread.block_lens[0][0] + 8]]
     remote.block_shapes = [[(remote_heads, 3, 2)] * 2]
-    remote.block_lens = [[12 * remote_heads] * 2]
-    remote.block_strides = [[12 * remote_heads + 4] * 2]
-    pages = np.arange(2 * 2 * 3 * 2, dtype=np.uint32).reshape(2, 2, 3, 2)
+    remote.block_lens = [[head_bytes * remote_heads] * 2]
+    remote.block_strides = [[planes.strides[1]] * 2]
     for rank in range(decode_tp):
         thread.tp_rank = rank
         dst = np.full((2, 6 * local_heads + 2), 99, dtype=np.uint32)
@@ -522,22 +524,23 @@ def test_qsa_pull_splits_and_merges_kv_heads(prefill_tp, decode_tp):
         head = rank * 2 // decode_tp
         for src_rank in [0] if prefill_tp == 1 else [prefill_tp - 1, 0]:
             first = src_rank * 2 // prefill_tp
-            planes = [
-                np.pad(x.reshape(2, -1), ((0, 0), (0, 1)))
-                for x in pages[:, first : first + remote_heads].transpose(3, 0, 1, 2)
-            ]
             remote.metadata_by_pcp_rank[0].metadata_by_tp_rank[src_rank] = NS(
-                kv_caches_base_addr=[[x.ctypes.data for x in planes]]
+                kv_caches_base_addr=[[plane[0, first].ctypes.data for plane in planes]]
             )
             local, peer, sizes = [], [], []
             callback = thread._append_spec_transfer_addresses(
                 0, 0, src_rank, 1, prefill_tp, 1, {(0, 0): [("r", [1, 0], [0, 1])]}, remote, local, peer, sizes
             )
-            for target, source, size in zip(*_flatten_chunks(local, peer, sizes), strict=True):
+            targets, sources, lengths = _flatten_chunks(local, peer, sizes)
+            if prefill_tp == 1:
+                assert lengths == [head_bytes] * 4  # Two pages, one READ per K/V plane.
+            else:
+                assert callback is None  # Another producer owns the other head in this page.
+            for target, source, size in zip(targets, sources, lengths, strict=True):
                 ctypes.memmove(int(target), int(source), int(size))
             if callback:
                 callback()
-        expected = pages[::-1, head : head + local_heads].swapaxes(1, 2).reshape(2, -1)
+        expected = planes[:, ::-1, head : head + local_heads].transpose(1, 3, 2, 0).reshape(2, -1)
         np.testing.assert_array_equal(dst[:, :-2], expected)
         assert (dst[:, -2:] == 99).all()
 
