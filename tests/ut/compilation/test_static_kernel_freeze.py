@@ -165,7 +165,7 @@ def test_initialize_static_kernel_runtime_preserves_multi_compiler_graphs(monkey
     stub_pkg = ModuleType("npugraph_ex")
     stub_sub = ModuleType("npugraph_ex._acl_concrete_graph")
     stub_sk = ModuleType("npugraph_ex._acl_concrete_graph.static_kernel")
-    stub_sk._set_static_kernel_blacklist = MagicMock()
+    stub_sk.__dict__["_set_static_kernel_blacklist"] = MagicMock()
     monkeypatch.setitem(sys.modules, "npugraph_ex", stub_pkg)
     monkeypatch.setitem(sys.modules, "npugraph_ex._acl_concrete_graph", stub_sub)
     monkeypatch.setitem(sys.modules, "npugraph_ex._acl_concrete_graph.static_kernel", stub_sk)
