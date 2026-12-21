@@ -1,0 +1,8 @@
+pr: 27383
+entries:
+  - category: performance
+    text: >-
+      AscendStore uses less scheduler CPU time during decode when no KV loads
+      are pending. With 1,024 active requests in a CPU microbenchmark, median
+      time to prepare connector metadata fell from 62.83 to 1.60 microseconds
+      per step.
