@@ -323,9 +323,11 @@ class LayerOffloadBinding:
         if not manager.has_prefill:
             num_tokens = manager.num_observed_tokens
             # Staged ahead of the blocking route copy below, which is the fence that makes it
-            # readable, and only for a step that will read it: a warmup or dummy forward reports
-            # no observed tokens, and scoring its synthetic routes would cost a device pass and a
-            # pinned buffer to answer a question this step does not ask.
+            # readable. The gate is observed tokens, not whether this step goes on to substitute:
+            # a warmup or dummy forward reports none, and scoring its synthetic routes would cost
+            # a device pass and a pinned buffer to answer a question it does not ask. A decode
+            # batch that spills to the full pool below does stage scores it never reads; the test
+            # that would rule it out counts distinct routes, which only the fenced copy provides.
             scores = (
                 substitution.stage_eager_scores(router_logits, num_tokens)
                 if substitution is not None and num_tokens

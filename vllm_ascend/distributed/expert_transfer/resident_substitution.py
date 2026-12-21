@@ -209,8 +209,8 @@ def plan_substitution(
         flat_work[where] = NOT_A_CANDIDATE
 
     # A confident miss is transferred anyway, so its source is kept in every row, which also
-    # keeps it out of `eligible` below. A row that did not rank its own routes is treated the
-    # same way, because its scores cannot be compared with the boundary.
+    # keeps it out of `eligible` below. A row in `forced_rows` is kept the same way: its routes
+    # are not its own best by score, so they cannot be ranked against the boundary at all.
     kept = selected >= (boundary * np.float32(1.0 + threshold))[:, None]
     if forced_rows is not None:
         kept = kept | forced_rows[:, None]
