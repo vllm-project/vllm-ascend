@@ -913,6 +913,10 @@ class AscendConfig:
     kvpp_config: KVPPConfig = dataclasses.field(default_factory=KVPPConfig, kw_only=True)
     expert_offload_config: ExpertOffloadConfig = dataclasses.field(default_factory=ExpertOffloadConfig)
 
+    gdn_replay_length: int = Field(default=0, strict=True)
+    gdn_replay_backend: str = "ascendc"
+    gdn_replay_compact_k: bool = False
+
     # ---- derived fields: sentinel default, after-validator overwrites ----
     # This switches the prefill recurrence; keep opt-in until cold/cache-hit
     # numerical equivalence and performance are qualified on supported NPUs.
@@ -968,6 +972,10 @@ class AscendConfig:
         from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
 
         vc = vllm_config
+        if self.gdn_replay_length or self.gdn_replay_compact_k:
+            from vllm_ascend.models.qwen_gdn_recoverssm import validate_replay
+
+            validate_replay(vc)
         validate_expert_offload_config(self.expert_offload_config, vc, self)
         shared_config = self.shared_engram
         offload_config = shared_config if isinstance(shared_config, EngramOffloadConfig) else None
