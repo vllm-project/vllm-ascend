@@ -14,9 +14,19 @@ from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, MambaSpec
 from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
     UniformTypeKVCacheSpecs,
+    get_group_layer_layouts,
     get_group_layout,
 )
-from vllm_ascend.core.kv_cache_interface import is_prefix_cacheable
+from vllm_ascend.core.kv_cache_interface import is_packed_mla_spec, is_prefix_cacheable
+
+
+def uses_packed_mla_pages(groups: Sequence[KVCacheGroup]) -> bool:
+    """Only opt in when every group contains exclusively packed MLA layers."""
+    for group in groups:
+        specs = get_group_layer_layouts(group)
+        if not specs or not all(is_packed_mla_spec(spec) for spec in specs.values()):
+            return False
+    return bool(groups)
 
 
 def is_kv_save_role(kv_role: str, save_decode_cache: bool) -> bool:

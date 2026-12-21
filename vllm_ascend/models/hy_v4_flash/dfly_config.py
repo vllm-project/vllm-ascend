@@ -10,6 +10,8 @@ class AscendFlashDFlyConfig(HYV4FlashDFlySpeculatorConfig):
     """Use the upstream draft policy with an embedded ModelSlim draft."""
 
     speculator_class = "vllm_ascend.worker.v2.spec_decode.dfly.speculator.AscendFlashDFlySpeculator"
+    # The draft reads the target's pages and never registers private KV layers.
+    uses_target_kv_cache_only = True
 
     @classmethod
     def apply_options(cls, spec) -> None:

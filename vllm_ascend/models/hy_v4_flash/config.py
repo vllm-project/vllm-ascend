@@ -13,6 +13,7 @@ from vllm.triton_utils import HAS_TRITON
 from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
 from vllm_ascend.core.kv_cache_compat import SlidingWindowSpec
+from vllm_ascend.core.kv_cache_interface import PACKED_MLA_CACHE_FORMAT, is_packed_mla_spec
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.ops.triton.hy_v4_flash.attention_geometry import INDEX_DIM
 
@@ -121,7 +122,7 @@ def uses_eager_prefill_fusions(vllm_config) -> bool:
     )
 
 
-PACKED_CACHE_FORMAT = "hy4_packed"
+PACKED_CACHE_FORMAT = PACKED_MLA_CACHE_FORMAT
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -130,7 +131,7 @@ class PackedSlidingWindowSpec(MLAAttentionSpec, SlidingWindowSpec):
 
 
 def is_hy4_packed_cache(spec: KVCacheSpec) -> bool:
-    return isinstance(spec, MLAAttentionSpec) and spec.cache_dtype_str == PACKED_CACHE_FORMAT
+    return is_packed_mla_spec(spec)
 
 
 def group_hy4_packed_cache(configs: dict[str, KVCacheLayerConfig], *, interleave: bool = False) -> list[KVCacheGroup]:

@@ -1,12 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
 
 import pytest
 import torch
 
 from vllm_ascend.core.kv_cache_compat import LegacyMLAAttentionSpec as MLAAttentionSpec
+from vllm_ascend.core.kv_cache_compat import SlidingWindowSpec
+from vllm_ascend.core.kv_cache_interface import PACKED_MLA_CACHE_FORMAT
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import KeyMetadata
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_io import MemcacheStoreLayoutIO
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_layout import SharedPoolLayout, _mla_components
@@ -14,7 +16,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_transfer im
     shared_draft_names,
     target_group_specs,
 )
-from vllm_ascend.models.hy_v4_flash.config import PACKED_CACHE_FORMAT, PackedSlidingWindowSpec
 
 from .test_shared_io import MemoryBackend
 from .test_shared_layout import attention, copy_modes
@@ -73,25 +74,30 @@ def test_mixed_compressed_mla_rows_and_empty_rope(valid, layerwise):
         assert torch.all(actual[rows:] == -7)
 
 
+@dataclass(frozen=True, kw_only=True)
+class WindowedMLASpec(MLAAttentionSpec, SlidingWindowSpec):
+    pass
+
+
 @pytest.mark.parametrize("block_size,kernels", [(64, 1), (128, 1), (128, 2)])
 @pytest.mark.parametrize("sliding", [False, True])
-def test_hy4_packed_pages_restore_pool_keys_without_repacking(block_size, kernels, sliding):
+def test_packed_mla_pages_restore_pool_keys_without_repacking(block_size, kernels, sliding):
     backend = MemoryBackend()
     args = dict(
-        block_size=block_size, num_kv_heads=1, head_size=1000, dtype=torch.uint8, cache_dtype_str=PACKED_CACHE_FORMAT
+        block_size=block_size,
+        num_kv_heads=1,
+        head_size=1000,
+        dtype=torch.uint8,
+        cache_dtype_str=PACKED_MLA_CACHE_FORMAT,
     )
-    spec = (
-        PackedSlidingWindowSpec(**args, sliding_window=512, extra_retained_tokens=1)
-        if sliding
-        else MLAAttentionSpec(**args)
-    )
+    spec = WindowedMLASpec(**args, sliding_window=512, extra_retained_tokens=1) if sliding else MLAAttentionSpec(**args)
     expected = torch.arange(block_size * 1000).to(torch.uint8).view(kernels, 1, block_size // kernels, 1000)
     for source in (True, False):
         value = torch.zeros((3 * kernels, 1, block_size // kernels, 1000), dtype=torch.uint8)
         if source:
             value[kernels : 2 * kernels] = expected
         layout = SharedPoolLayout(
-            KeyMetadata("hy4", 0, 0, 0),
+            KeyMetadata("packed", 0, 0, 0),
             {"attn": spec},
             local_tp=1,
             store_tp=2,
@@ -111,9 +117,9 @@ def test_hy4_packed_pages_restore_pool_keys_without_repacking(block_size, kernel
             assert not value[: 2 * kernels].any()
 
 
-def test_hy4_rejects_truncated_or_overlapping_views():
+def test_packed_mla_rejects_truncated_or_overlapping_views():
     spec = MLAAttentionSpec(
-        block_size=64, num_kv_heads=1, head_size=1000, dtype=torch.uint8, cache_dtype_str=PACKED_CACHE_FORMAT
+        block_size=64, num_kv_heads=1, head_size=1000, dtype=torch.uint8, cache_dtype_str=PACKED_MLA_CACHE_FORMAT
     )
     value = torch.zeros((3, 1, 64, 1000), dtype=torch.uint8)
     for invalid in (value[..., :656].contiguous(), value.float(), value.as_strided(value.shape, (1, 64000, 1000, 1))):
@@ -123,6 +129,29 @@ def test_hy4_rejects_truncated_or_overlapping_views():
         _mla_components(spec, (value, value), 3)
     with pytest.raises(ValueError, match="non-overlapping"):
         _mla_components(replace(spec, cache_dtype_str="fp8"), (value,), 3)
+
+
+def test_only_all_windowed_packed_mla_layers_can_drop_earlier_pages():
+    args = dict(
+        block_size=64, num_kv_heads=1, head_size=1000, dtype=torch.uint8, cache_dtype_str=PACKED_MLA_CACHE_FORMAT
+    )
+    window = WindowedMLASpec(**args, sliding_window=128, extra_retained_tokens=1)
+    for other, retained in (
+        (replace(window, sliding_window=256), 256),
+        (MLAAttentionSpec(**args), 0),
+        (replace(window, cache_dtype_str="fp8"), 0),
+    ):
+        layout = SharedPoolLayout(
+            KeyMetadata("packed", 0, 0, 0),
+            {"first": window, "other": other},
+            local_tp=1,
+            store_tp=2,
+            rank=0,
+            chunk_size=64,
+            hash_block_size=64,
+            cache_prefix="epoch",
+        )
+        assert layout.retained_tokens == retained
 
 
 def mla(tp, rank, source, *, group_id=0):

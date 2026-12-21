@@ -53,6 +53,7 @@ from vllm_ascend.core.kv_cache_compat import (
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
 )
+from vllm_ascend.core.kv_cache_interface import PACKED_MLA_CACHE_FORMAT
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import create_kv_pool_scheduler
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import backend_map, get_backend_class
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import BatchResultShapeError
@@ -831,13 +832,18 @@ class TestKVPoolScheduler(unittest.TestCase):
                     self.assertEqual(scheduler.load_specs[request.request_id].kvpool_store_skip_tokens, lookup_hit)
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
-    def test_hy4_whole_page_lookup_reserves_logit_before_rounding(self, mock_client_cls):
+    def test_packed_mla_lookup_reserves_logit_before_rounding(self, mock_client_cls):
         config = self._make_config(block_size=128)
-        config.model_config.hf_text_config.model_type = "hy_v4_flash"
-        scheduler = KVPoolScheduler(config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False)
+        spec = LegacyMLAAttentionSpec(
+            block_size=128, num_kv_heads=1, head_size=1000, dtype=torch.uint8, cache_dtype_str=PACKED_MLA_CACHE_FORMAT
+        )
+        cache = SimpleNamespace(kv_cache_groups=[KVCacheGroupSpec(["layer.0"], spec)])
+        scheduler = KVPoolScheduler(
+            config, kv_cache_config=make_resolved_cache_config(config, cache), use_layerwise=False
+        )
         lookup = mock_client_cls.return_value.lookup
         lookup.side_effect = lambda length, *args, **kwargs: StoreLookupResult(length)
-        for n, hit in ((128, 0), (129, 128), (2047, 1920), (2048, 1920), (2049, 2048), (4096, 3968)):
+        for n, hit in ((1, 0), (128, 0), (129, 128), (2047, 1920), (2048, 1920), (2049, 2048), (4096, 3968)):
             with self.subTest(prompt=n):
                 request = self._make_lookup_request(prompt_tokens=n, num_tokens=n, num_hashes=n // 128)
                 self.assertEqual(scheduler.get_num_new_matched_tokens(request, 0), (hit, False))
@@ -859,6 +865,20 @@ class TestKVPoolScheduler(unittest.TestCase):
                     self.assertEqual(lookup.call_args.args[0], hit)
                 else:
                     lookup.assert_not_called()
+
+        request = self._make_lookup_request(prompt_tokens=2049, num_tokens=2049, num_hashes=16)
+        scheduler._lookup_external_hit_tokens(request, 0, reuse_limit=2047)
+        self.assertEqual(lookup.call_args.args[0], 1920)
+
+        # Ordinary MLA keeps the existing full-hit policy with the same model settings.
+        cache.kv_cache_groups = [KVCacheGroupSpec(["layer.0"], replace(spec, cache_dtype_str="fp8"))]
+        scheduler = KVPoolScheduler(
+            config, kv_cache_config=make_resolved_cache_config(config, cache), use_layerwise=False
+        )
+        request = self._make_lookup_request(prompt_tokens=2048, num_tokens=2048, num_hashes=16)
+        request.prefill_cache_hit_limit = 1920
+        self.assertEqual(scheduler.get_num_new_matched_tokens(request, 0), (2047, False))
+        self.assertEqual(lookup.call_args.args[0], 2048)
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
     def test_get_num_new_matched_tokens_all_hit(self, mock_client_cls):

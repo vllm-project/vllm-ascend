@@ -32,6 +32,14 @@ from vllm_ascend.core.kv_cache_compat import (
     legacy_block_table_width,
 )
 
+# Keep the serialized layout tag stable across model and connector versions.
+PACKED_MLA_CACHE_FORMAT = "hy4_packed"
+
+
+def is_packed_mla_spec(spec: KVCacheSpec) -> bool:
+    """A single complete MLA row, including its auxiliary data, per token."""
+    return isinstance(spec, MLAAttentionSpec) and spec.cache_dtype_str == PACKED_MLA_CACHE_FORMAT
+
 
 @dataclass(frozen=True)
 class KVCacheBackingLayout:

@@ -33,6 +33,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config impor
     infer_group_cache_families,
     infer_tp_mismatch_info,
     uses_hybrid_kv_cache,
+    uses_packed_mla_pages,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator import AscendStoreCoordinator
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout import has_hisparse_cache_layout
@@ -942,6 +943,11 @@ class KVPoolScheduler(BaseKVPoolScheduler):
         kv_cache_config: KVCacheConfig | None = None,
     ) -> None:
         super().__init__(vllm_config, use_layerwise, kv_cache_config)
+        self._whole_page_lookup = (
+            self._discard_partial_chunks
+            and kv_cache_config is not None
+            and uses_packed_mla_pages(kv_cache_config.kv_cache_groups)
+        )
         self._failed_external_load_req_ids: set[str] = set()
         self._in_flight_save_blocks = InFlightSaveBlockTracker(
             vllm_config.parallel_config.world_size, self.swa_group_ids
@@ -1117,17 +1123,16 @@ class KVPoolScheduler(BaseKVPoolScheduler):
             # The coordinator reserves lookahead from the original prompt length.
             token_len = num_prompt_tokens
         else:
-            token_len = self._max_pool_prefix_tokens(num_prompt_tokens)
-            # HY4 whole-page hits must leave the final logit token before
-            # rounding, just like local APC. Otherwise a 2048-token prompt
-            # resumes at 2047 instead of the 1920-token page boundary.
-            hy4_whole_pages = (
-                self._discard_partial_chunks and getattr(self.hf_config, "model_type", None) == "hy_v4_flash"
+            token_len = self._max_pool_prefix_tokens(
+                num_prompt_tokens, reuse_limit if self._whole_page_lookup else None
             )
-            layout_limit = getattr(request, "prefill_cache_hit_limit", None)
-            if hy4_whole_pages and isinstance(layout_limit, int):
-                token_len = min(token_len, layout_limit)
-            if hy4_whole_pages or (
+            # Apply the replay limit and reserve the final logit token before
+            # rounding. A packed page cannot be restored at a partial offset.
+            if self._whole_page_lookup:
+                layout_limit = getattr(request, "prefill_cache_hit_limit", None)
+                if isinstance(layout_limit, int):
+                    token_len = min(token_len, layout_limit)
+            if self._whole_page_lookup or (
                 reuse_limit is None and len(self.cacheable_group_ids) != len(self.original_block_size)
             ):
                 # Private compressor state is also rebuilt from a whole token page.

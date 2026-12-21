@@ -31,6 +31,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base impor
     query_block_hits,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import BufferDescriptor
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import uses_packed_mla_pages
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_transfer import (
     KVCacheStoreLayerRecvingThread,
     KVCacheStoreLayerSendingThread,
@@ -48,7 +49,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_io import (
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_layout import RequestStateLayout, SharedPoolLayout
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_mtp import draft_block_digest, transfers_mtp_cache
-from vllm_ascend.models.hy_v4_flash.config import is_hy4_packed_cache
 from vllm_ascend.utils import speculator_uses_target_hidden_states
 
 
@@ -163,18 +163,15 @@ def validate_shared_pool(config, cache_config, *, worker=True):
     modules = getattr(getattr(config, "compilation_config", None), "static_forward_context", {})
     draft_names = shared_draft_names(cache_config, modules)
     speculative = getattr(config, "speculative_config", None)
-    # HY4 DFly attends to the target's packed pages and owns no draft KV.
-    reuses_target = (
-        getattr(speculative, "method", None) == "dfly"
-        and not draft_names
-        and all(
-            is_hy4_packed_cache(spec)
-            for group in cache_config.kv_cache_groups
-            for spec in get_group_layer_layouts(group).values()
+    if speculative is not None and speculator_uses_target_hidden_states(speculative):
+        # Missing draft markers alone do not prove that the draft owns no KV.
+        speculator = getattr(speculative, "speculator_config", None)
+        reuses_target = (
+            getattr(speculator, "uses_target_kv_cache_only", False) is True
+            and not draft_names
+            and uses_packed_mla_pages(cache_config.kv_cache_groups)
         )
-    )
-    if speculative is not None and not reuses_target and speculator_uses_target_hidden_states(speculative):
-        if (
+        if not reuses_target and (
             not draft_names
             or not any(target_group_specs(group, draft_names) for group in cache_config.kv_cache_groups)
             or any(

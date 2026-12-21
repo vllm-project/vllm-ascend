@@ -14,6 +14,7 @@ import torch
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, UniformTypeKVCacheSpecs
 from vllm_ascend.core.kv_cache_compat import LegacyMambaSpec as MambaSpec
 from vllm_ascend.core.kv_cache_compat import LegacyMLAAttentionSpec as MLAAttentionSpec
+from vllm_ascend.core.kv_cache_interface import PACKED_MLA_CACHE_FORMAT
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     AscendConnectorMetadata,
     LoadSpec,
@@ -473,7 +474,7 @@ def test_producer_lookup_batches_blocks_and_requires_every_shard(max_blocks, bat
     assert [len(call.args[0]) for call in lookup.call_args_list] == batch_sizes
 
 
-def test_hy4_sliding_pool_requires_only_the_live_window_and_all_full_pages():
+def test_sliding_pool_requires_only_the_live_window_and_all_full_pages():
     executor, _ = transfer(MemoryBackend(), 2, 0, False, False)
     hashes = [b"a", b"b", b"c", b"d"]
 
@@ -1054,15 +1055,29 @@ def test_supported_contract_and_fail_fast_on_unsupported_features():
         with pytest.raises(ValueError):
             validate_shared_pool(config, cache_config)
     cache_config.kv_cache_groups[0].kv_cache_spec = spec
-    config.speculative_config = SimpleNamespace(uses_target_hidden_states=True)
-    config.speculative_config.method = "dfly"
+    config.speculative_config = SimpleNamespace(
+        uses_target_hidden_states=True, speculator_config=SimpleNamespace(uses_target_kv_cache_only=True)
+    )
     with pytest.raises(ValueError, match="ownership"):
         validate_shared_pool(config, cache_config)
-    cache_config.kv_cache_groups[0].kv_cache_spec = MLAAttentionSpec(
-        block_size=64, num_kv_heads=1, head_size=1000, dtype=torch.uint8, cache_dtype_str="hy4_packed"
+    packed = MLAAttentionSpec(
+        block_size=64, num_kv_heads=1, head_size=1000, dtype=torch.uint8, cache_dtype_str=PACKED_MLA_CACHE_FORMAT
     )
+    cache_config.kv_cache_groups[0].kv_cache_spec = packed
     validate_shared_pool(config, cache_config)
-    config.speculative_config.method = "mtp"
+    mixed = UniformTypeKVCacheSpecs(
+        block_size=64, kv_cache_specs={"a": packed, "b": replace(packed, cache_dtype_str="fp8")}
+    )
+    with pytest.raises(ValueError, match="actual cache configuration"):
+        validate_shared_pool(config, SimpleNamespace(kv_cache_groups=[]))
+    for groups in (
+        [SimpleNamespace(kv_cache_spec=packed, layer_names=[])],
+        [SimpleNamespace(kv_cache_spec=mixed, layer_names=["a", "b"])],
+        [*cache_config.kv_cache_groups, SimpleNamespace(kv_cache_spec=spec, layer_names=["other"])],
+    ):
+        with pytest.raises(ValueError, match="ownership"):
+            validate_shared_pool(config, SimpleNamespace(kv_cache_groups=groups))
+    config.speculative_config = SimpleNamespace(uses_target_hidden_states=True)
     with pytest.raises(ValueError, match="ownership"):
         validate_shared_pool(config, cache_config)
     cache_config.kv_cache_groups[0].kv_cache_spec = spec

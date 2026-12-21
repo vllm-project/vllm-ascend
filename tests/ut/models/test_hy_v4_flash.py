@@ -37,11 +37,13 @@ from vllm.v1.request import Request
 from vllm_ascend.core.kv_cache_compat import SlidingWindowMLASpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_scheduler import MooncakePullConnectorScheduler
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import MooncakePullRecvingThread
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_transfer import validate_shared_pool
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 from vllm_ascend.models.deepseek_v41.engram import npu
 from vllm_ascend.models.deepseek_v41.engram.npu import SharedUvaBuffer
 from vllm_ascend.models.hy_v4_flash import attention, attention_backend, engram
 from vllm_ascend.models.hy_v4_flash.config import PACKED_CACHE_FORMAT, PackedSlidingWindowSpec, pd_role
+from vllm_ascend.models.hy_v4_flash.dfly_config import AscendFlashDFlyConfig
 from vllm_ascend.models.hy_v4_flash.engram import (
     FlashEngram,
     FlashNgramHashState,
@@ -1037,6 +1039,21 @@ def test_packed_cache_model_hook_preserves_shared_placement(model_class, dtype, 
     full = configs["layer.0"].spec
     groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, configs, resolve_dcp_interleave=False)
     assert len(resolved) == 1 and len(groups) == 7
+    # The loaded draft reuses the target's full and windowed pages.
+    shared_config = SimpleNamespace(
+        kv_transfer_config=SimpleNamespace(
+            kv_connector_extra_config=dict(backend="memcache", store_tp_size=8, cache_prefix="epoch")
+        ),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=8,
+            pipeline_parallel_size=1,
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=1,
+        ),
+        speculative_config=SimpleNamespace(uses_target_hidden_states=True, speculator_config=AscendFlashDFlyConfig),
+        kv_events_config=None,
+    )
+    validate_shared_pool(shared_config, SimpleNamespace(kv_cache_groups=groups))
     assert [group.layer_names for group in groups] == [
         [f"layer.{index}" for index in range(start, start + 6)] for start in range(0, 42, 6)
     ]
