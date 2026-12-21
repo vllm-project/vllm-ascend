@@ -60,8 +60,8 @@ POOL_PROMPT_TOKENS = POOL_LCM_BLOCK_SIZE + 4
 # Perf prompt: two lcm blocks plus a tail -> 32,768 / 36,408 = 90% hit.
 POOL_PERF_PROMPT_TOKENS = 2 * POOL_LCM_BLOCK_SIZE + 2 * POOL_LCM_BLOCK_SIZE // 9
 POOL_MAX_MODEL_LEN = max(POOL_PROMPT_TOKENS, POOL_PERF_PROMPT_TOKENS) + 128
-# Chunked prefill cap: 4096 = 32 blocks of 128, keeps the activation peak low.
-POOL_BATCHED_TOKENS = 4096
+# Chunked prefill cap: 2048 = 16 blocks of 128, keeps the activation peak low.
+POOL_BATCHED_TOKENS = 2048
 
 POOL_KV_TRANSFER_CONFIG = {
     "kv_connector": "AscendStoreConnector",
