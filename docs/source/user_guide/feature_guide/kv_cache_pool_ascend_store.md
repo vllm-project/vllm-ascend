@@ -1527,11 +1527,14 @@ Set `DATASYSTEM_CLIENT_LOG_DIR` before starting vLLM to keep client SDK logs (no
 
 Point `YR_CONFIG_PATH` to a trusted `yuanrong.json` file. Set `worker_addr` to the local Datasystem Worker address. For HCCS, we recommend setting `data_placement_policy` to `PREFERRED_META_OWNER` so reads and writes are routed by metadata owner.
 
+On **A3**, we recommend setting `enable_local_cache` to `false`, as shown below. If you use `ROCE` with DataSystem v0.10.1, omit this field instead: that SDK requires local caching for remote H2D reads. When the field is omitted, the backend uses the SDK default (`true` in v0.10.1).
+
 ```json
 {
     "worker_addr": "<worker_ip>:31501",
     "connect_timeout_ms": 9000,
     "req_timeout_ms": 0,
+    "enable_local_cache": false,
     "data_placement_policy": "PREFERRED_META_OWNER"
 }
 ```
@@ -1544,6 +1547,7 @@ Point `YR_CONFIG_PATH` to a trusted `yuanrong.json` file. Set `worker_addr` to t
 | `worker_addr` | str | No default | Yes | `<host>:<port>` | Datasystem Worker address, must match `dscli start --worker_address`. |
 | `connect_timeout_ms` | int | 9000 | No | Integer >= 500 | Connection establishment timeout (ms). |
 | `req_timeout_ms` | int | 0 | No | 0 or positive integer (ms) | Request timeout (ms). `0` preserves the Yuanrong SDK behavior of using `connect_timeout_ms` as the request timeout; set a positive value to control request timeout independently. |
+| `enable_local_cache` | bool | SDK default (`true` in v0.10.1) | No | true / false | Prefer the bound Worker for ordinary object operations. For A3, see the recommendation and `ROCE` exception above. |
 | `data_placement_policy` | str | PREFERRED_SAME_NODE | No | PREFERRED_META_OWNER / PREFERRED_SAME_NODE / REQUIRED_SAME_NODE | **Recommended: `PREFERRED_META_OWNER`**. For HCCS, it routes reads to each key's metadata owner and prefers that Worker for writes. The other policies send reads to the bound Worker and prefer or require local writes, respectively. |
 
 </details>

@@ -85,7 +85,6 @@ class YuanrongBackend(Backend):
         self._ds_set_param.existence = ExistenceOpt.NX
 
         client = config.client
-        client.setdefault("enable_local_cache", False)
         if "data_placement_policy" in client:
             policy_name = client["data_placement_policy"]
             if not isinstance(policy_name, str) or policy_name not in DataPlacementPolicy.__members__:

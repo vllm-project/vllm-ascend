@@ -234,13 +234,14 @@ def test_legacy_request_timeout_fails_before_client_init(tmp_path, hetero_client
     hetero_client.return_value.init.assert_not_called()
 
 
-def test_backend_forwards_client_options(tmp_path, hetero_client):
+@pytest.mark.parametrize("enable_local_cache", [True, False])
+def test_backend_forwards_client_options(tmp_path, hetero_client, enable_local_cache):
     _write_config(
         tmp_path,
         tenant_id="test-tenant",
         connect_timeout_ms=12000,
         req_timeout_ms=8000,
-        enable_local_cache=True,
+        enable_local_cache=enable_local_cache,
         data_placement_policy="PREFERRED_META_OWNER",
     )
     backend = YuanrongBackend(MagicMock())
@@ -250,7 +251,7 @@ def test_backend_forwards_client_options(tmp_path, hetero_client):
         tenant_id="test-tenant",
         connect_timeout_ms=12000,
         req_timeout_ms=8000,
-        enable_local_cache=True,
+        enable_local_cache=enable_local_cache,
         data_placement_policy=_Placement.PREFERRED_META_OWNER,
     )
     backend.store.init.assert_called_once_with()
@@ -288,10 +289,15 @@ def test_backend_requires_worker_addr_as_only_address(tmp_path, hetero_client, c
     hetero_client.assert_not_called()
 
 
+def test_backend_preserves_sdk_defaults(tmp_path, hetero_client):
+    _write_config(tmp_path)
+    YuanrongBackend(MagicMock())
+    hetero_client.assert_called_once_with("127.0.0.1", 31501)
+
+
 def test_worker_delegates_registration_to_sdk(tmp_path, hetero_client):
     _write_config(tmp_path)
     backend = YuanrongBackend(MagicMock())
-    hetero_client.assert_called_once_with("127.0.0.1", 31501, enable_local_cache=False)
     backend.register_buffer([])
     buffers = [BufferDescriptor(address=100, size_bytes=200), BufferDescriptor(address=300, size_bytes=400)]
     backend.register_buffer(buffers)
