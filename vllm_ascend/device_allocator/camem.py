@@ -102,6 +102,14 @@ class CaMemAllocator(CuMemAllocator):
             atexit.register(CaMemAllocator._shutdown_singleton)
         return CaMemAllocator.instance
 
+    @classmethod
+    def is_tag_resident(cls, tag: str) -> bool:
+        """Check for unmapped allocations without initializing CaMem on non-sleep workers."""
+        allocator = cls.instance
+        return allocator is None or not any(
+            data.tag == tag and data.is_asleep for data in allocator.pointer_to_data.values()
+        )
+
     @staticmethod
     def _shutdown_singleton() -> None:
         instance = CaMemAllocator.instance
