@@ -804,7 +804,7 @@ def test_host_positions_after_rejection_or_chunk(
     runner.req_states = SimpleNamespace(
         req_id_to_index={"r": 0},
         num_computed_tokens=SimpleNamespace(gpu=torch.tensor([19])),
-        num_computed_tokens_cpu=torch.tensor([35]),
+        num_computed_tokens_np=np.array([35], dtype=np.int32),
     )
     runner.num_computed_tokens_cpu = torch.tensor([35])
     runner.num_computed_tokens_event = SimpleNamespace(synchronize=lambda: events.append("wait"))

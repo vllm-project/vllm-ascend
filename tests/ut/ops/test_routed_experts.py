@@ -14,6 +14,7 @@ from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts, EplbEx
 from vllm_ascend.ops.fused_moe.router import fused_topk_router as routers
 from vllm_ascend.quantization.nz import NzCastSpec
 from vllm_ascend.quantization.quant_type import QuantType
+from vllm_ascend.utils import empty_like_preserving_npu_format
 
 
 class _FakeNpuTensor:
@@ -232,7 +233,7 @@ def test_eplb_expert_buffer_rejects_nonzero_storage_offset(monkeypatch):
     )
 
     with pytest.raises(AssertionError, match="storage_offset=1"):
-        routed_experts_module._empty_like_preserving_npu_format(
+        empty_like_preserving_npu_format(
             source,
         )
 
@@ -261,7 +262,7 @@ def test_eplb_expert_buffer_rejects_stride_mismatch(monkeypatch):
     )
 
     with pytest.raises(AssertionError, match="source=.*buffer="):
-        routed_experts_module._empty_like_preserving_npu_format(
+        empty_like_preserving_npu_format(
             source,
         )
 

@@ -164,7 +164,7 @@ def test_parse_domain_syntax_errors(body: str) -> None:
         ("/image nightly", ["image-build"], True),
         ("/ci e2e tests/e2e/pull_request/a.py", [], False),
         ("/ci e2e tests/e2e/pull_request/a.py", ["ready-precise"], True),
-        ("/ci e2e tests/e2e/pull_request/a.py", ["ready-a5"], True),
+        ("/ci e2e tests/e2e/pull_request/a.py", ["ready-a5"], False),
         ("/ci e2e tests/e2e/pull_request/a.py", ["main2main"], True),
         ("/e2e tests/e2e/pull_request/a.py", [], False),
         ("/review", [], False),
@@ -395,3 +395,89 @@ def test_is_ci_run_authorized(
 
     with mock.patch.object(cr, "github_request", side_effect=fake_request):
         assert cr.is_ci_run_authorized("o/r", actor, pr_author, "tok") is expected
+
+
+def test_cancel_stale_pr_ci_runs_keeps_current_sha_and_cancels_stale() -> None:
+    cancelled_urls: list[str] = []
+
+    def fake_request(
+        method: str,
+        url: str,
+        token: str,
+        payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        if "/commits/newsha/status" in url:
+            return {
+                "statuses": [
+                    {
+                        "context": "ci-e2e",
+                        "state": "pending",
+                        "target_url": "https://github.com/o/r/actions/runs/200",
+                    }
+                ]
+            }
+        if "/actions/workflows/pr_test.yaml/runs" in url:
+            return {
+                "workflow_runs": [
+                    # Stale dispatched run for PR #42 -> MUST cancel
+                    {
+                        "id": 100,
+                        "event": "repository_dispatch",
+                        "status": "in_progress",
+                        "display_title": "PR CI · e2e · PR #42",
+                        "head_sha": "main-tip",
+                    },
+                    # Current dispatched run for PR #42 (in current_run_ids) -> MUST keep
+                    {
+                        "id": 200,
+                        "event": "repository_dispatch",
+                        "status": "in_progress",
+                        "display_title": "PR CI · e2e · PR #42",
+                        "head_sha": "main-tip",
+                    },
+                    # Stale pull_request basic run for PR #42 -> MUST cancel
+                    {
+                        "id": 101,
+                        "event": "pull_request",
+                        "status": "queued",
+                        "display_title": "PR CI · basic · PR #42",
+                        "head_sha": "oldsha",
+                    },
+                    # Current pull_request basic run for PR #42 -> MUST keep
+                    {
+                        "id": 201,
+                        "event": "pull_request",
+                        "status": "in_progress",
+                        "display_title": "PR CI · basic · PR #42",
+                        "head_sha": "newsha",
+                    },
+                    # Another PR -> MUST ignore
+                    {
+                        "id": 300,
+                        "event": "repository_dispatch",
+                        "status": "in_progress",
+                        "display_title": "PR CI · e2e · PR #999",
+                        "head_sha": "main-tip",
+                    },
+                    # Completed run -> MUST ignore
+                    {
+                        "id": 400,
+                        "event": "repository_dispatch",
+                        "status": "completed",
+                        "display_title": "PR CI · e2e · PR #42",
+                        "head_sha": "main-tip",
+                    },
+                ]
+            }
+        if method == "POST" and url.endswith("/cancel"):
+            cancelled_urls.append(url)
+            return None
+        return None
+
+    with mock.patch.object(cr, "github_request", side_effect=fake_request):
+        cancelled = cr.cancel_stale_pr_ci_runs("o/r", 42, "newsha", "gh-tok")
+    assert cancelled == [100, 101]
+    assert cancelled_urls == [
+        "https://api.github.com/repos/o/r/actions/runs/100/cancel",
+        "https://api.github.com/repos/o/r/actions/runs/101/cancel",
+    ]
