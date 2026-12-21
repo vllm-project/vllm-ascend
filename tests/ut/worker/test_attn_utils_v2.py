@@ -4901,7 +4901,7 @@ def test_ascend_model_state_forwards_mm_prefix_ranges_across_pp_stages(monkeypat
     buffers = AscendInputBuffers(4, 32, torch.device("cpu"))
     builder = _CaptureStateBuilder()
     attn_groups = [[_metadata_test_group(["layer.0"], builder)]]
-    kv_cache_config = SimpleNamespace(kv_cache_groups=[SimpleNamespace()])
+    kv_cache_config = _empty_kv_cache_config()
 
     def run(req_ids: list[str], *, for_capture: bool = False, is_dummy: bool = False):
         n = len(req_ids)
