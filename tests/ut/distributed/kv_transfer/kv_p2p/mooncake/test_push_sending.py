@@ -2358,7 +2358,7 @@ def test_step_guard_waits_for_mutable_sources_only(worker, monkeypatch):
 
     def pending(layer, *ranges):
         requests = tuple(SimpleNamespace(request_id="p", start_token=a, end_token=b) for a, b in ranges)
-        return SimpleNamespace(layer_name=layer, requests=requests), Future()
+        return push_worker.LayerTransferBatch(layer, (0, 0, 0), Mock(), requests, Mock(), Mock()), Future()
 
     aligned = pending(name, (0, 4))
     final = pending(name, (8, 10))
