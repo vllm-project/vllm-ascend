@@ -1,0 +1,9 @@
+pr: 27536
+entries:
+  - category: feature
+    text: >-
+      DeepSeek V4.1 Flash users on 16 Ascend 950DT devices can opt into adaptive
+      selection of 20, 24 or 28 AI cores for EP16 MegaMoE target decode.
+      Apply the companion vLLM patch on every worker and provide workload
+      calibration before setting `megamoe_autocore.mode` to `adaptive` in
+      `--additional-config`. The default is `off`.
