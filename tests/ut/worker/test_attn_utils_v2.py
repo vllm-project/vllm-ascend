@@ -11,6 +11,7 @@ from vllm.config import set_current_vllm_config
 from vllm.config.attention import AttentionConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.attention import MLAAttention
+from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.attention.backend import MultipleOf
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager, SlidingWindowManager
 from vllm.v1.kv_cache_interface import (
@@ -113,6 +114,11 @@ def _metadata_test_group(layer_names, builder):
         kv_cache_group_id=0,
         metadata_builders=[builder],
     )
+
+
+def _empty_kv_cache_config(num_groups: int = 1) -> KVCacheConfig:
+    group = KVCacheGroup(kv_cache_specs={}, manager_config=FullAttentionManager.config(), block_size=16)
+    return KVCacheConfig(num_blocks=1, kv_cache_tensors=[], kv_cache_groups=[group] * num_groups)
 
 
 def _make_kv_cache_tensor(size: int, layer_names: list[str], page_size: int = 0) -> KVCacheTensor:
@@ -1183,6 +1189,17 @@ def test_main_dsv4_materializes_real_planner_geometry_once(monkeypatch):
     )
 
     assert allocations == [backing_size]
+    if not vllm_version_is("0.35.0"):
+        from vllm.v1.kv_cache_interface import KVCacheViews
+
+        assert isinstance(caches, KVCacheViews)
+        assert caches.kernel_block_sizes[:2] == (8, 8)
+        (base,) = caches.memory.base_tensors
+        assert caches.memory.registration_tensors[0][0] is base
+        assert base.nbytes == backing_size
+        for name, (view,) in caches.items():
+            (span,) = caches.memory.layer_spans[name]
+            assert caches.memory.address(span) == view.data_ptr()
     cache_views: dict[str, torch.Tensor] = {}
     for layer_name, views in caches.items():
         assert isinstance(views, tuple) and len(views) == 1
@@ -1349,6 +1366,30 @@ def test_draft_layer_specs_keep_ownership_and_sequence_capacity(monkeypatch, is_
     )
 
 
+def test_kimi_uses_unified_cache_only_for_supported_placements():
+    config = SimpleNamespace(
+        additional_config={},
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type="kimi_linear")),
+    )
+    spec = AscendMLAAttentionSpec(
+        block_size=128,
+        num_kv_heads=1,
+        head_size=576,
+        dtype=torch.bfloat16,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        mla_cache_layout="component_major",
+        contiguous_cache_components=False,
+    )
+    group = KVCacheGroupSpec(layer_names=["layer"], kv_cache_spec=spec)
+    plan = KVCacheConfig(num_blocks=2, kv_cache_tensors=[], kv_cache_groups=[group])
+    attn_groups = [AttentionGroup(AscendMLABackend, ["layer"], spec, 0)]
+    assert attn_utils._can_use_unified_kv_cache(config, plan, KVCacheLayout.LBNHC, attn_groups)
+    assert not attn_utils._can_use_unified_kv_cache(config, plan, KVCacheLayout.BLHNC, attn_groups)
+    plan.kv_cache_groups = [replace(group, kv_cache_spec=replace(spec, store_on_host=True))]
+    assert not attn_utils._can_use_unified_kv_cache(config, plan, KVCacheLayout.LBNHC, attn_groups)
+
+
 @pytest.mark.parametrize(
     ("model_type", "expected_num_query_heads"),
     [("kimi_linear", 1), ("deepseek_v3", 12), ("glm_moe_dsa", 12)],
@@ -1386,6 +1427,7 @@ def test_mla_cache_spec_uses_physical_heads_for_kimi_k3(
     layer.kv_lora_rank = 512
     layer.qk_rope_head_dim = 64
     layer.attn_backend = AscendMLABackend
+    layer.impl.use_flashmla = True
     layer.model_version = None
     layer.indexes_kv_by_block_stride = False
     layer.is_draft_layer = is_draft_layer
@@ -1424,6 +1466,9 @@ def test_mla_cache_spec_uses_physical_heads_for_kimi_k3(
     assert isinstance(spec, AscendMLAAttentionSpec)
     assert spec.num_heads == source_spec.num_heads == 1
     assert spec.num_query_heads == expected_num_query_heads
+    assert (spec.kv_lora_rank, spec.qk_rope_head_dim) == (512, 64)
+    assert spec.mla_cache_layout == "token_interleaved"
+    assert not spec.contiguous_cache_components
     assert spec.dcp_sharded is dcp_sharded
     assert spec.page_size_bytes == source_spec.page_size_bytes
     assert spec.is_draft is (source_is_draft or is_draft_layer)
@@ -1575,10 +1620,11 @@ def test_k31_dspark_mla_cache_spec_uses_layer_dtype(
     torch.nn.Module.__init__(layer)
     layer.impl = SimpleNamespace(
         fa_quant_layer=quantized,
+        use_flashmla=quantized,
         enable_sparse_sfa_c8=False,
         enable_sparse_sfa_turboquant=False,
         dtype=torch.float8_e4m3fn if quantized else torch.bfloat16,
-        head_size=512,
+        head_size=source_spec.head_size,
         store_kv_cache_on_host=False,
     )
     layer.num_heads = 96
@@ -1627,8 +1673,11 @@ def test_k31_dspark_mla_cache_spec_uses_layer_dtype(
     assert isinstance(spec, AscendMLAAttentionSpec)
     assert spec.is_draft is is_draft
     assert spec.num_heads == 1
-    assert spec.head_size == 576
+    assert spec.head_size == (640 if quantized else 576)
     assert spec.dtype == expected_dtype
+    assert not spec.contiguous_cache_components
+    if quantized:
+        assert spec.mla_cache_layout == "token_interleaved"
     if quantized or expected_dtype == torch.bfloat16:
         assert spec.cache_dtype_str is None
         assert spec.kv_quant_mode == KVQuantMode.NONE
@@ -1637,7 +1686,8 @@ def test_k31_dspark_mla_cache_spec_uses_layer_dtype(
         assert spec.kv_quant_mode == KVQuantMode.FP8_PER_TENSOR
     assert not spec.cache_sparse_sfa_c8
     assert not spec.store_on_host
-    assert spec.page_size_bytes == 1536 * 576 * torch.empty((), dtype=spec.dtype).element_size()
+    row_bytes = 640 if quantized else 576 * get_dtype_size(spec.dtype)
+    assert spec.page_size_bytes == 1536 * row_bytes
     assert spec.non_causal_multi_token_decode
 
 
@@ -1915,7 +1965,7 @@ def test_v2_fused_offload_splits_target_and_draft_metadata_in_one_sfa_group(for_
         max_seq_len=4096,
         block_tables=(torch.zeros((1, 1), dtype=torch.int32),),
         slot_mappings=(torch.zeros(1, dtype=torch.int32),),
-        kv_cache_config=SimpleNamespace(kv_cache_groups=[SimpleNamespace()]),
+        kv_cache_config=_empty_kv_cache_config(),
         seq_lens_np=np.array([129], dtype=np.int32),
         draft_layer_names={"draft.layer"},
         copy_sfa_restore_tails=True,
@@ -2137,6 +2187,49 @@ def test_tq_batched_slots_use_builder_config_without_global_context(monkeypatch,
         expected = plan.format_dsa_slot_mapping(row[:3], spec.num_states)
         torch.testing.assert_close(call["formatted_slot_mapping"], expected, rtol=0, atol=0)
     get_current.assert_not_called()
+
+
+def test_tq_batched_slots_handles_empty_pp_projection_with_multiple_distinct_specs(monkeypatch):
+    # A PP rank owning only C128 layers can still see an inactive mixed C4+indexer
+    # group with empty local kv_cache_specs and two distinct specs.
+    _, (base_c4, c128_spec), calls, attn_groups, _ = _make_dsa_metadata_groups()
+    lc = FullAttentionManager.layer_config
+    c4_spec = replace(base_c4, head_size=258, dtype=torch.uint8, cache_dtype_str="turboquant_4bit_nc")
+    indexer_spec = replace(base_c4, head_size=128, dtype=torch.int8, scale_dim=1, cache_dtype_str="turboquant_4bit_nc")
+    c128_group = KVCacheGroup.from_layers({"l1": lc(c128_spec)})
+    if vllm_version_is("0.35.0"):
+        cfg = FullAttentionManager.config()
+        empty = KVCacheGroup({}, cfg, c4_spec.block_size, unprojected_specs=(c4_spec, indexer_spec))
+        kv_cache_config = KVCacheConfig(2, [], [empty, c128_group])
+    else:
+        full = KVCacheGroup.from_layers({"l0": lc(c4_spec), "i0": lc(indexer_spec)})
+        empty = full.for_layers(set())
+        kv_cache_config = KVCacheConfig(2, [], [empty, c128_group], global_kv_cache_groups=(full, c128_group))
+    config = SimpleNamespace(cache_config=SimpleNamespace(cache_dtype="turboquant_4bit_nc"))
+    builder = attn_groups[1][0].get_metadata_builder(0)
+    builder.vllm_config = config
+    plan = dsa_attn_kv_plan.get_dsa_attn_kv_plan(config, compress_ratio=4)
+    monkeypatch.setattr(attn_utils, "get_dsa_attn_kv_plan", MagicMock(return_value=plan))
+    slots = torch.tensor([[0, 65, -1, 111], [1, 130, -2, 222]], dtype=torch.int32)
+    qsl = torch.tensor([0, 3], dtype=torch.int32)
+    attn_utils.build_attn_metadata(
+        attn_groups=[[], attn_groups[1]],
+        num_reqs=1,
+        num_tokens=3,
+        query_start_loc_gpu=qsl,
+        query_start_loc_cpu=qsl,
+        max_query_len=3,
+        seq_lens=torch.tensor([3], dtype=torch.int32),
+        max_seq_len=3,
+        block_tables=(torch.zeros((1, 1), dtype=torch.int32),) * 2,
+        slot_mappings=slots,
+        kv_cache_config=kv_cache_config,
+    )
+    expected_sizes = torch.tensor([[c4_spec.num_states], [c128_spec.num_states]], dtype=torch.int32)
+    torch.testing.assert_close(builder.tq_group_block_sizes, expected_sizes, rtol=0, atol=0)
+    assert len(calls) == 1
+    expected = plan.format_dsa_slot_mapping(slots[1, :3], c128_spec.num_states)
+    torch.testing.assert_close(calls[0]["formatted_slot_mapping"], expected, rtol=0, atol=0)
 
 
 def test_prepare_kernel_block_sizes_uses_logical_size_for_dsv4():
@@ -2499,7 +2592,7 @@ def test_v41_capture_keeps_compressed_indexer_branches(monkeypatch, capture, ful
         max_seq_len=1,
         block_tables=(torch.zeros((1, 1), dtype=torch.int32),),
         slot_mappings=(torch.zeros(1, dtype=torch.int64),),
-        kv_cache_config=SimpleNamespace(kv_cache_groups=[SimpleNamespace(kv_cache_spec=object())]),
+        kv_cache_config=_empty_kv_cache_config(),
         seq_lens_np=np.array([1], dtype=np.int32),
         positions=torch.tensor([0], dtype=torch.int64),
         for_cudagraph_capture=capture,
@@ -2544,7 +2637,7 @@ def test_build_attn_metadata_reuses_explicit_slot_mapping_rows():
         block_tables=(torch.zeros((1, 1), dtype=torch.int32),) * 2,
         slot_mappings=slot_view,
         slot_mapping_rows=expected_rows,
-        kv_cache_config=SimpleNamespace(kv_cache_groups=[SimpleNamespace(kv_cache_spec=object())] * 2),
+        kv_cache_config=_empty_kv_cache_config(2),
         seq_lens_np=np.array([4], dtype=np.int32),
         positions=torch.arange(4, dtype=torch.int64),
     )
@@ -2582,9 +2675,7 @@ def test_dsa_builder_receives_full_graph_mode(capture, full_graph):
 def test_build_attn_metadata_propagates_prefill_and_pcp_context(for_cudagraph_capture):
     builder = _CaptureStateBuilder() if for_cudagraph_capture else _PrefillStateBuilder()
     attn_group = _metadata_test_group(["layer.0"], builder)
-    kv_cache_config = SimpleNamespace(
-        kv_cache_groups=[SimpleNamespace(kv_cache_spec=object())],
-    )
+    kv_cache_config = _empty_kv_cache_config()
     is_prefilling = torch.tensor([True])
     pcp_context: SimpleNamespace = SimpleNamespace(for_attention_group=lambda _: pcp_context)
 
@@ -3010,8 +3101,8 @@ def test_attn_state_mla_spec_and_metadata_wrappers(monkeypatch):
         model_config=SimpleNamespace(runner_type="pooling"),
     )
     # Encoder-only models (BERT/BGE) build no KV cache groups at all.
-    empty_kv_cache_config = SimpleNamespace(kv_cache_groups=[])
-    other_kv_cache_config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(kv_cache_spec=object())])
+    empty_kv_cache_config = _empty_kv_cache_config(0)
+    other_kv_cache_config = _empty_kv_cache_config(1)
     mtp = SimpleNamespace(
         model_config=SimpleNamespace(runner_type="generate"),
         speculative_config=SimpleNamespace(method="mtp"),
@@ -3116,7 +3207,7 @@ def test_attn_state_mla_spec_and_metadata_wrappers(monkeypatch):
         max_seq_len=4,
         block_tables=(torch.zeros((1, 1), dtype=torch.int32),),
         slot_mappings=(torch.zeros(1, dtype=torch.int64),),
-        kv_cache_config=SimpleNamespace(kv_cache_groups=[SimpleNamespace(kv_cache_spec=object())]),
+        kv_cache_config=_empty_kv_cache_config(),
     )
 
     monkeypatch.setattr(

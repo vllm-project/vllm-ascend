@@ -915,6 +915,25 @@ def test_save_range_skips_previous_chunks_and_uncommitted_hashes():
         worker._plans(request, writing=True)
 
 
+@pytest.mark.parametrize("warm", [False, True])
+@pytest.mark.parametrize("malformed", [False, True])
+def test_shared_probe_shape_error_skips_save_and_releases_pin(monkeypatch, warm, malformed):
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import BatchResultShapeError
+
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(Event=MagicMock), raising=False)
+    backend = MemoryBackend()
+    writer, _ = transfer(backend, 2, 0, False, True)
+    request = saved_request()
+    request.event_id = 7
+    request.shared_pool_prefix_end = 4 if warm else 0
+    reply = [] if malformed else BatchResultShapeError("invalid metadata")
+    monkeypatch.setattr(backend, "batch_is_readable", MagicMock(side_effect=[reply]))
+    writer.prepare_step(step(request))
+    assert writer.completed_events == {7: 1}
+    assert not writer.saves and not backend.objects and not backend.leases
+    writer.close()
+
+
 @pytest.mark.parametrize("concurrent_publish", [False, True])
 def test_warm_write_skips_address_planning_for_readable_chunks(monkeypatch, concurrent_publish):
     monkeypatch.setattr(torch, "npu", SimpleNamespace(Event=MagicMock), raising=False)

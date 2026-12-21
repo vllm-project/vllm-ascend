@@ -1364,7 +1364,7 @@ def test_stage_dispatch_empty_direct_and_coordinated(tmp_path, monkeypatch, env_
     (out / "data/pr").mkdir(parents=True)
     (out / "data/pr/raw.diff").write_text("")
     manifest = {
-        "repository": {"head_root": str(ws)},
+        "repository": {"head_root": str(ws), "head_worktree": str(ws / "vllm-ascend")},
         "review": {"pr_number": 42, "round": 1, "title": "Fix calculation"},
         "knowledge_base": {"path": str(ws / ".github/agent-review"), "rule_index": []},
         "code": {"pr": {"raw_diff": "pr/raw.diff", "changed_files": []}},
@@ -1379,7 +1379,12 @@ def test_stage_dispatch_empty_direct_and_coordinated(tmp_path, monkeypatch, env_
     def fake_run_agent(stage, prompt, effort, max_reviewers=0, **kwargs):
         calls.append((stage.name, effort, max_reviewers))
         stage.mkdir(parents=True, exist_ok=True)
-        if stage.name == "lead":
+        if stage.name == "reporter":
+            assert kwargs["cwd"] == ws
+            assert stage in kwargs["add_dirs"]
+            assert str(ws / "vllm-ascend") in kwargs["system_suffix"]
+            ai.dump_json(stage / "result.json", {"summary": "Reviewed", "findings": [], "updates": [], "responses": []})
+        elif stage.name == "lead":
             dispatch = json.loads((stage / "lead.json").read_text())["reviewers"]
             for name, grp in dispatch.items():
                 if max_reviewers:
@@ -1426,6 +1431,9 @@ def test_stage_dispatch_empty_direct_and_coordinated(tmp_path, monkeypatch, env_
     assert {"vllm-ascend/vllm_ascend", "vllm/vllm"} <= set(project["include"])
     serena = yaml.safe_load((ws / ".serena/project.yml").read_text())
     assert serena["ls_workspace_folders"] == ["."]
+
+    result = ai.run_reporter(manifest, plan, notes, interactions, out)
+    assert result["summary"] == "Reviewed"
 
     monkeypatch.setenv("AI_REVIEW_MAX_REVIEWERS", "9")
     with pytest.raises(ValueError, match="between 1 and 5"):
