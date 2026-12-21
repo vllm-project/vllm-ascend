@@ -10,7 +10,7 @@ from vllm.triton_utils import tl, triton
 FP8_E4M3_MAX = tl.constexpr(448.0)
 
 
-@triton.jit
+@triton.jit()
 def _keypool_layer_norm(key, norm_weight_ptr, norm_bias_ptr, eps, cols, HEAD_DIM: tl.constexpr):
     valid_cols = cols < HEAD_DIM
     gamma = tl.load(norm_weight_ptr + cols, valid_cols, other=0).to(tl.float32)
@@ -214,7 +214,17 @@ def fused_keypool_and_write_caches(
     )
 
 
-@triton.jit(do_not_specialize=["tail_rows", "tail_blocks", "cache_blocks", "INPUT_STRIDE", "INPUT_WIDTH"])
+@triton.jit(
+    do_not_specialize=[
+        "tail_rows",
+        "tail_blocks",
+        "cache_blocks",
+        "INPUT_STRIDE",
+        "INPUT_WIDTH",
+        "KEY_STRIDE",
+        "GATE_STRIDE",
+    ]
+)
 def _write_keypool_caches_kernel(
     tail,
     cache,

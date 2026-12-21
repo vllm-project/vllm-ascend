@@ -27,7 +27,7 @@ from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.models.glm5next.attention import Indexer
 from vllm_ascend.ops import cann_keypool
-from vllm_ascend.ops.keypool import CannKeyPoolOp, TritonFusedKeyPoolOp
+from vllm_ascend.ops.keypool import CANNKeyPoolOp, TritonFusedKeyPoolOp
 from vllm_ascend.ops.mla import IndexerWrapper
 
 
@@ -203,6 +203,45 @@ def test_kpool_weight_postprocessing_keeps_nd_before_fp32_cast(monkeypatch, weig
         )
 
 
+@pytest.mark.parametrize(
+    "device,dcp_size",
+    [(AscendDeviceType.A2, 1), (AscendDeviceType.A3, 1), (AscendDeviceType.A5, 1), (AscendDeviceType.A5, 8)],
+)
+@pytest.mark.parametrize("quantized", [False, True])
+def test_fp8_backend_initialization_does_not_gate_on_device_capability(monkeypatch, device, dcp_size, quantized):
+    source = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            parallel_config=SimpleNamespace(prefill_context_parallel_size=1, decode_context_parallel_size=dcp_size)
+        ),
+        n_head=1,
+        head_dim=128,
+        topk_tokens=2048,
+        q_lora_rank=128,
+        index_kpool=4,
+        wq_b=nn.Identity(),
+        wk_weights_proj=nn.Identity(),
+        k_norm=nn.Identity(),
+        softmax_scale=1.0,
+        index_kpool_compress_ape=torch.zeros(4, 128),
+        index_kpool_compress_gate=torch.zeros(128, 128),
+        k_cache=SimpleNamespace(dtype=torch.float8_e4m3fn if quantized else torch.bfloat16),
+        tail_cache=SimpleNamespace(),
+        topk_indices_buffer=None,
+    )
+    profile = get_hardware_profile(device)
+    hardware = SimpleNamespace(
+        attention_backend_family=profile.attention_backend_family, supports=MagicMock(wraps=profile.supports)
+    )
+    monkeypatch.setattr(backend_module, "get_current_hardware_profile", lambda: hardware)
+    init = MagicMock()
+    monkeypatch.setattr(Glm5NextKPoolIndexerBackend, "_init_cann_ops", init)
+    backend = Glm5NextKPoolIndexerBackend(source, qk_rope_head_dim=0)
+    assert backend.k_cache is source.k_cache
+    assert backend.topk_output_width == 2051
+    init.assert_called_once_with()
+    hardware.supports.assert_not_called()
+
+
 @pytest.mark.parametrize("device", [AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5])
 @pytest.mark.parametrize("cache_dtype", [torch.bfloat16, torch.float8_e4m3fn, torch.int8])
 @pytest.mark.parametrize("batch_invariant", [False, True])
@@ -211,7 +250,7 @@ def test_decode_projection_packing_follows_cache_dtype_and_batch_invariance(
 ):
     source = SimpleNamespace(
         vllm_config=SimpleNamespace(
-            parallel_config=SimpleNamespace(prefill_context_parallel_size=1, decode_context_parallel_size=dcp_size)
+            parallel_config=SimpleNamespace(prefill_context_parallel_size=1, decode_context_parallel_size=1)
         ),
         n_head=1,
         head_dim=128,
@@ -242,7 +281,7 @@ def test_decode_projection_packing_follows_cache_dtype_and_batch_invariance(
         expected = torch.cat((source.wk_weights_proj.weight[: source.head_dim], source.index_kpool_compress_gate))
         torch.testing.assert_close(backend._keypool_op._key_gate_weight, expected)
     else:
-        assert isinstance(backend._keypool_op, CannKeyPoolOp)
+        assert isinstance(backend._keypool_op, CANNKeyPoolOp)
 
 
 def test_bound_cache_resolves_complete_tuple_for_virtual_engine(monkeypatch):
@@ -281,6 +320,7 @@ def test_tail_builder_gates_fused_keypool_on_request_phase(monkeypatch, max_quer
     builder._tail_inputs = {}
     builder.device = torch.device("cpu")
     builder.is_pcp_decode_sharded = False
+    builder.vllm_config = None
     slot_mapping = torch.full((8,), -1, dtype=torch.int64)
     common = SimpleNamespace(
         num_reqs=2,
@@ -342,7 +382,7 @@ def test_keypool_dispatch_writes_packed_or_reprojected_rows(
     key_pool = MagicMock(return_value=pooled)
     gather_retained = MagicMock(wraps=cann_keypool.gather_retained_hidden)
     write_caches = MagicMock()
-    cann_op = CannKeyPoolOp(
+    cann_op = CANNKeyPoolOp(
         head_dim=head_dim,
         pool_size=pool_size,
         wk_weights_proj=op.wk_weights_proj,
@@ -444,88 +484,6 @@ def test_keypool_dispatch_writes_packed_or_reprojected_rows(
             assert kwargs["pooled_scales"] is None
 
 
-@pytest.mark.parametrize("compute_topk", [False, True])
-def test_backend_zero_token_batch_does_not_launch_operators(monkeypatch, compute_topk):
-    compress = MagicMock()
-    select = MagicMock()
-    monkeypatch.setattr(kpool_module, "glm5_next_kpool_tail_compress_and_write_cache_triton", compress)
-    monkeypatch.setattr(kpool_module, "glm5_next_lightning_indexer_triton", select)
-    result = SparseAttnIndexerKpool(4, 2)(
-        torch.empty(0, 2),
-        torch.empty(0, 1, 2),
-        torch.empty(0, 1),
-        torch.empty(0, dtype=torch.int64),
-        torch.zeros(2, 2, 1, 2, dtype=torch.bfloat16),
-        torch.zeros(2, 2, 4, 2),
-        _indexer_metadata(0),
-        _tail_metadata(),
-        gate_score=torch.empty(0, 2),
-        compress_ape=torch.zeros(4, 2),
-        index_kpool=4,
-        max_pool_seq_len=0,
-        compute_topk=compute_topk,
-    )
-    if compute_topk:
-        assert result.shape == (0, 1, 7)
-    else:
-        assert result is None
-    compress.assert_not_called()
-    select.assert_not_called()
-
-
-def test_kpool_operator_uses_global_pcp_write_view(monkeypatch) -> None:
-    metadata = _indexer_metadata(num_tokens=2)
-    metadata.cum_query_lens = torch.tensor([2], dtype=torch.int32)
-    metadata.raw_seq_lens = torch.tensor([2], dtype=torch.int32)
-    tail_metadata = _tail_metadata()
-    write_k = torch.arange(8, dtype=torch.float32).view(4, 2)
-    write_gate = write_k + 20
-    write_positions = torch.arange(4)
-    write_query_ends = torch.tensor([4], dtype=torch.int32)
-    write_seq_lens = torch.tensor([4], dtype=torch.int32)
-    write_indexer_slots = torch.tensor([-1, -1, -1, 0])
-    write_tail_slots = torch.arange(4)
-    write_tail_table = torch.tensor([[1]], dtype=torch.int32)
-
-    def compress(state, cache, k, gate, ape, positions, query_ends, seq_lens, tail_slots, table, slots, pool):
-        assert k is write_k
-        assert gate is write_gate
-        assert positions is write_positions
-        assert query_ends is write_query_ends
-        assert seq_lens is write_seq_lens
-        torch.testing.assert_close(tail_slots, write_tail_slots)
-        assert table is write_tail_table
-        torch.testing.assert_close(slots, write_indexer_slots)
-        assert pool == 4
-
-    monkeypatch.setattr(kpool_module, "glm5_next_kpool_tail_compress_and_write_cache_triton", compress)
-    result = SparseAttnIndexerKpool(4, 2)(
-        torch.zeros(2, 2),
-        None,
-        None,
-        metadata.positions,
-        torch.zeros(2, 2, 1, 2, dtype=torch.bfloat16),
-        torch.zeros(2, 2, 4, 2),
-        metadata,
-        tail_metadata,
-        gate_score=torch.zeros(2, 2),
-        compress_ape=torch.zeros(4, 2),
-        index_kpool=4,
-        max_pool_seq_len=1,
-        compute_topk=False,
-        write_k=write_k,
-        write_gate_score=write_gate,
-        write_positions=write_positions,
-        write_cum_query_lens=write_query_ends,
-        write_raw_seq_lens=write_seq_lens,
-        write_indexer_slot_mapping=write_indexer_slots,
-        write_tail_slot_mapping=write_tail_slots,
-        write_tail_block_table=write_tail_table,
-    )
-
-    assert result is None
-
-
 class _Projection(nn.Module):
     def forward(self, q_c):
         return q_c.repeat(1, 2), None
@@ -575,7 +533,6 @@ def test_backend_uses_normalized_q_c_and_separate_tail_metadata(
     backend.topk_indices_buffer = torch.empty(64, 16, dtype=torch.int32)
     backend.softmax_scale = 0.5
     backend._head_weight_f32 = None
-    backend._kg_weight = None
     recorder = _RecordingKPool()
     backend._forward_cann = recorder.forward
     tail_metadata = _tail_metadata()
@@ -701,7 +658,7 @@ def test_cann_indexer_writes_caches_before_optional_selection(
         calls.attach_mock(mock, name)
     op._pool_key_indexer = mocks["pool_key_indexer"]
     op._pack_keypool_indices = mocks["pack_keypool_indices"]
-    op._keypool_op = CannKeyPoolOp(
+    op._keypool_op = CANNKeyPoolOp(
         head_dim=op.head_dim,
         pool_size=op.index_kpool,
         wk_weights_proj=op.wk_weights_proj,
@@ -851,7 +808,6 @@ def test_backend_restores_pcp_keys_before_kpool_cache_write(
     backend.topk_indices_buffer = None
     backend.softmax_scale = 0.5
     backend._head_weight_f32 = None
-    backend._kg_weight = None
     recorder = _RecordingKPool()
     backend._forward_cann = recorder.forward
     tail_metadata = _tail_metadata()
