@@ -560,7 +560,8 @@ class TestAscendW4A4MXFP4MoEMethod(TestBase):
                     self.scheme.process_weights_after_loading(layer)
 
                 mock_cast.assert_not_called()
-                self.assertEqual(w2_cast.called, name not in ("eplb", "lora"))
+                # A global LoRA config disables W13 fusion but still allows standard W2 NZ.
+                self.assertEqual(w2_cast.called, not enable_eplb)
                 self.assertFalse(self.scheme._swiglu_oai_weight_ready)
                 self.assertFalse(self.scheme.supports_fused_activation(MoEActivation.SWIGLUOAI_UNINTERLEAVE))
                 self.assertEqual(layer.w13_weight.shape, (experts, packed_k, n))

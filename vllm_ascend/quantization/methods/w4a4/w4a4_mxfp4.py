@@ -412,13 +412,9 @@ class AscendW4A4MXFP4DynamicFusedMoEMethod(AscendMoEScheme):
             else:
                 layer.w13_weight.data = layer.w13_weight.data.transpose(1, 2)
                 layer.w13_weight_scale.data = layer.w13_weight_scale.data.transpose(1, 2)
-            # GMM2 can use standard NZ independently of GMM1 fusion.
-            if (
-                not vllm_config.parallel_config.enable_eplb
-                and vllm_config.lora_config is None
-                # Avoid NZ padding when the packed FP4 K dimension is not 32-byte aligned.
-                and layer.w2_weight.shape[-1] % 32 == 0
-            ):
+            # EPLB copies flattened expert rows, which Ascend 950 cannot do with batched NZ views.
+            # Avoid NZ padding when the packed FP4 K dimension is not 32-byte aligned.
+            if not vllm_config.parallel_config.enable_eplb and layer.w2_weight.shape[-1] % 32 == 0:
                 layer.w2_weight.data = maybe_trans_nz(layer.w2_weight.data)
             layer.w2_weight.data = layer.w2_weight.data.transpose(1, 2)
             layer.w2_weight_scale.data = layer.w2_weight_scale.data.transpose(1, 2)
