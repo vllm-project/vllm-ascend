@@ -679,13 +679,15 @@ class FusedMC2CommImpl(MC2CommImpl):
             # When the shared expert runs inside MegaMoe, the operator output
             # contains routed + shared combined. The runner's output-side
             # routed_scaling_factor would scale the shared contribution too,
-            # so fold the factor into the topk weights instead; the runner
-            # skips its own scaling for the fused call (see FusedMoE.forward).
-            # The factor must come from the runner: with
-            # apply_routed_scale_to_output=True (e.g. GLM MoE models on NPU)
-            # the router and the routed-experts layer both hold 1.0 and only
-            # the runner keeps the real value, so the runner plumbs it down
-            # as ``ascend_megamoe_fold_scale`` before dispatching.
+            # so the factor has to be on the topk weights before the call.
+            # Normally the runner hands it to the router's gating kernel
+            # (``npu_moe_gating_top_k(routed_scaling_factor=...)``) and leaves
+            # ``ascend_megamoe_fold_scale`` at 1.0, so no multiply is emitted
+            # here. This block is the fallback for routers without a
+            # gating-kernel factor, where the runner leaves the real value on
+            # the layer instead. With apply_routed_scale_to_output=True (e.g.
+            # GLM MoE models on NPU) the router and the routed-experts layer
+            # both hold 1.0 and only the runner keeps the real value.
             routed_scaling_factor = getattr(layer, "ascend_megamoe_fold_scale", None)
             if routed_scaling_factor is None:
                 routed_scaling_factor = getattr(layer, "routed_scaling_factor", None)

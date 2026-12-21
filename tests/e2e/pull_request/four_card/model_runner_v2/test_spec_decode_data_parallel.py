@@ -71,6 +71,7 @@ POOL_KV_TRANSFER_CONFIG = {
 
 def _build_memcache_pool_config() -> MemcacheKVPoolConfig:
     return MemcacheKVPoolConfig(
+        standalone_dram_size="40GB",  # DP2 x TP2 x 10GB
         meta_service_port=get_open_port(),
         config_store_port=get_open_port(),
         config={
@@ -127,6 +128,7 @@ def _leg(use_pool: bool, case_name: str):
         yield stack.enter_context(DPVllmRunner(DEEPSEEK_V4_DSPARK_MODEL, **kwargs))
 
 
+@pytest.mark.spec_decode(hccl_buffsize=2048)
 @pytest.mark.e2e_model(DEEPSEEK_V4_DSPARK_MODEL)
 @pytest.mark.e2e_coverage(
     arch="moe",
@@ -142,7 +144,6 @@ def _leg(use_pool: bool, case_name: str):
     {
         "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
         "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
-        "HCCL_BUFFSIZE": "2048",
     },
 )
 @wait_until_npu_memory_free(target_free_percentage=0.8)

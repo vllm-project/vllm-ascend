@@ -9,6 +9,7 @@ from typing import Any, cast
 
 import numpy as np
 import torch
+from vllm.compilation.backends import set_model_tag
 from vllm.config import VllmConfig, get_layers_from_vllm_config
 from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
@@ -17,40 +18,30 @@ from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.spec_decode.dflash import speculator as dflash_speculator
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
+from vllm.v1.worker.utils import groups_with_metadata_builders
 
 from vllm_ascend.ascend_config import draft_config_context
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
 from vllm_ascend.attention.context_parallel.mla_cp import AscendMlaDCPImpl
-from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.flashmla import FlashMLAMetadataBuilder
 from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLAImpl
 from vllm_ascend.ops.triton.spec_decode.prepare_dflash_inputs import prepare_dflash_inputs_triton
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.aclgraph_utils import _get_graph_update_backend
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata_factory, build_attn_metadata_wrapper
-from vllm_ascend.worker.v2.spec_decode.dflash.aclgraph import DFlashAclGraphManager
-from vllm_ascend.worker.v2.spec_decode.draft_metadata import (
-    active_draft_request_count,
-    draft_metadata_request_count,
-    prepare_draft_fia_lengths,
-    update_draft_attn_metadata,
-)
+from vllm_ascend.worker.v2.spec_decode.draft_metadata import prepare_draft_fia_lengths, update_draft_attn_metadata
 from vllm_ascend.worker.v2.spec_decode.lmhead_tp_utils import LmheadTPDraftSamplingMixin
 from vllm_ascend.worker.v2.spec_decode.pcp_utils import prepare_replicated_draft_profile_inputs
 
 
-def detect_draft_attn_architecture(
-    attn_groups: Any, *, inspect_mla_builders: bool = True
-) -> tuple[str | None, bool, bool]:
+def detect_draft_attn_architecture(attn_groups: Any) -> tuple[str | None, bool, bool]:
     """Return the draft architecture and whether all MLA groups use FlashMLA or the A3 sink."""
     backend = _get_graph_update_backend(attn_groups)
     if issubclass(backend, AscendMLABackend):
-        if not inspect_mla_builders:
-            return "MLA", False, False
         builders = [
             group.get_metadata_builder(0)
             for groups in attn_groups
-            for group in groups
+            for group in groups_with_metadata_builders(groups)
             if issubclass(group.backend, AscendMLABackend)
         ]
         use_a3 = all(getattr(builder, "use_a3_mla_sink", False) for builder in builders)
@@ -66,10 +57,7 @@ def detect_draft_attn_architecture(
 
 def install_ascend_dflash_input_preparation() -> None:
     # DFlash and DSpark share the input-preparation symbol in the upstream module.
-    if vllm_version_is("0.34.0"):
-        dflash_speculator.prepare_dflash_inputs = prepare_dflash_inputs_triton
-    else:
-        dflash_speculator.prepare_dflash_inputs = _prepare_dflash_inputs_with_block_stride
+    dflash_speculator.prepare_dflash_inputs = _prepare_dflash_inputs_with_block_stride
 
 
 def _prepare_dflash_inputs_with_block_stride(
@@ -122,6 +110,9 @@ def _prepare_dflash_inputs_with_block_stride(
 
 
 class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
+    # Cache builder metadata for FIA parameter updates during UpdatableGraph replay.
+    draft_graph_replay_metadata: dict[str, Any] | None = None
+
     use_a3_mla_sink: bool = False
     _windowed_fia_layers: tuple[str, ...] = ()
     _windowed_flashmla_builders: tuple[FlashMLAMetadataBuilder, ...] = ()
@@ -145,46 +136,6 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
             model.post_process(self.vllm_config)
         return model
 
-    def build_draft_attn_metadatas(self, num_reqs_padded, seq_lens_cpu_upper_bound):
-        assert self.input_batch is not None
-        num_reqs = active_draft_request_count(self)
-        assert 0 <= num_reqs <= num_reqs_padded, "draft requests exceed graph capacity"
-        num_tokens_padded = num_reqs_padded * self.num_query_per_req
-        # Core delegates the uniform build to the same _build_attn_metadata hook used in eager mode.
-        batch_desc = BatchExecutionDescriptor(
-            cg_mode=CUDAGraphMode.FULL, num_tokens=num_tokens_padded, num_reqs=num_reqs_padded
-        )
-        previous = getattr(self, "_building_replay_metadata", False)
-        self._building_replay_metadata = True
-        try:
-            attn_metadata = super()._build_uniform_attn_metadata(
-                num_reqs=num_reqs,
-                batch_desc=batch_desc,
-                num_query_per_req=self.num_query_per_req,
-                seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
-                step=self.num_query_per_req,
-                causal=self._group_causal,
-            )
-        finally:
-            self._building_replay_metadata = previous
-        return [attn_metadata]
-
-    def _build_uniform_attn_metadata(self, batch_desc: BatchExecutionDescriptor, *args, **kwargs):
-        if batch_desc.cg_mode != CUDAGraphMode.FULL:
-            return super()._build_uniform_attn_metadata(batch_desc, *args, **kwargs)
-        # The FULL graph manager refreshes the captured A3 schedule exactly once.
-        if self.use_a3_mla_sink:
-            return None
-        manager = getattr(self, "query_cudagraph_manager", None)
-        rebuilds_on_replay = (
-            isinstance(manager, DFlashAclGraphManager)
-            and bool(self.attn_backends)
-            and not all(backend is AscendFlashAttentionBackend for backend in self.attn_backends.values())
-        )
-        if rebuilds_on_replay and not getattr(self, "_building_replay_metadata", False):
-            return None
-        return super()._build_uniform_attn_metadata(batch_desc, *args, **kwargs)
-
     def _build_attn_metadata(
         self,
         num_reqs: int,
@@ -197,10 +148,7 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
     ) -> dict[str, Any] | None:
         """Build Ascend draft metadata through the upstream attention hook.
 
-        Eager propose() reaches the builder through this hook with only
-        ``build_attn_metadata_wrapper()`` outside, so the FIA factory
-        context must live here; ``build_draft_attn_metadatas`` alone only
-        covers FULL-graph replay. FIA needs rejection-adjusted host lengths.
+        FIA needs rejection-adjusted host lengths after input preparation.
         A windowed FlashMLA group consumes the device KV lengths directly
         and needs the valid Q prefix when a proposal hits the model limit.
         """
@@ -229,7 +177,6 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
                     build_attn_metadata_factory(
                         self.input_buffers.positions,
                         num_tokens,
-                        is_prefilling=self.draft_is_prefilling[:num_reqs_padded],
                         seq_lens_cpu=seq_lens_cpu,
                         attn_state=AscendAttentionState.ChunkedPrefill,
                         parallel_config=self.attn_vllm_config.parallel_config,
@@ -244,13 +191,15 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
                 causal=causal,
                 dcp_local_seq_lens=dcp_local_seq_lens,
             )
-        if batch_desc.cg_mode == CUDAGraphMode.FULL and attn_metadata is not None and not self.use_a3_mla_sink:
+        if batch_desc.cg_mode == CUDAGraphMode.FULL and attn_metadata is not None:
             # FULL replay uses the captured padded Q, so FIA needs cumulative
             # query lengths through every padded request slot. This covers
             # FIA-backed GQA and MLA drafts alike, as in DSpark.
             self._update_draft_attn_metadata(attn_metadata, num_reqs_padded)
         if use_fia and attn_metadata and valid_queries is not None and any(count < step for count in valid_queries):
             self._split_window_query_padding(attn_metadata, valid_queries)
+        if batch_desc.cg_mode == CUDAGraphMode.FULL and attn_metadata is not None:
+            self.draft_graph_replay_metadata = attn_metadata
         return attn_metadata
 
     def _split_window_query_padding(self, attn_metadata, valid_queries: list[int]) -> None:
@@ -287,7 +236,8 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         super().__init__(vllm_config, device)
-        self._lmhead_tp_validate_draft_sampling()
+        if not self.context_kv_only:
+            self._lmhead_tp_validate_draft_sampling()
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
         if self.speculative_config.enforce_eager:
@@ -306,19 +256,19 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
         block_tables: Any,
         target_input_buffers: Any,
         target_attn_groups: Any,
-        kernel_block_sizes: list[int] | None = None,
+        kernel_block_sizes: list[int],
     ) -> None:
-        assert kernel_block_sizes is not None or vllm_version_is("0.34.0"), (
-            "kernel_block_sizes is required by vLLM main"
-        )
-        super().set_attn(
-            model_state,
-            kv_cache_config,
-            block_tables,
-            target_input_buffers,
-            target_attn_groups,
-            **({} if vllm_version_is("0.34.0") else {"kernel_block_sizes": kernel_block_sizes}),
-        )
+        # Model loading has already restored the backbone tag. Reapply the draft
+        # tag so builder selection accounts for replicated queries even when PCP > 1.
+        with set_model_tag("dflash_head"):
+            super().set_attn(
+                model_state,
+                kv_cache_config,
+                block_tables,
+                target_input_buffers,
+                target_attn_groups,
+                kernel_block_sizes=kernel_block_sizes,
+            )
         self._context_slot_mappings = torch.zeros(
             len(self.draft_kv_cache_group_ids),
             self.max_num_tokens,
@@ -359,19 +309,15 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
 
         self.attn_backends = attn_backends
         self._windowed_fia_layers = tuple(windowed_fia_layers)
-        # vLLM main skips draft metadata builders on context-KV-only prefill.
-        inspect_mla_builders = vllm_version_is("0.34.0") or not self.context_kv_only
-        self._windowed_flashmla_builders = ()
-        if inspect_mla_builders:
-            self._windowed_flashmla_builders = tuple(
-                group.get_metadata_builder(0).flashmla_state
-                for groups in self.attn_groups
-                for group in groups
-                if not windowed_flashmla_layers.isdisjoint(group.layer_names)
-            )
+        self._windowed_flashmla_builders = tuple(
+            group.get_metadata_builder(0).flashmla_state
+            for groups in self.attn_groups
+            for group in groups_with_metadata_builders(groups)
+            if not windowed_flashmla_layers.isdisjoint(group.layer_names)
+        )
         install_ascend_dflash_input_preparation()
         self.attn_architecture, self.use_flashmla, self.use_a3_mla_sink = detect_draft_attn_architecture(
-            self.attn_groups, inspect_mla_builders=inspect_mla_builders
+            self.attn_groups
         )
 
     def propose(
@@ -410,31 +356,23 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
             input_batch, last_hidden_states, aux_hidden_states = prepare_replicated_draft_profile_inputs(
                 input_batch, last_hidden_states, aux_hidden_states, self.input_buffers
             )
-        self.input_batch = input_batch
-        # Upstream trims DP dummy draft requests before selecting its graph,
-        # while input_batch still describes the padded target batch. Replay
-        # metadata must use the same count without mutating the target batch.
-        num_draft_reqs = input_batch.num_reqs
-        if dummy_run and sync_state is not None:
-            num_draft_reqs = min(num_draft_reqs, sync_state.num_reqs)
-        with draft_metadata_request_count(self, num_draft_reqs), build_attn_metadata_wrapper():
-            draft_tokens = super().propose(
-                input_batch,
-                attn_metadata,
-                slot_mappings,
-                last_hidden_states,
-                aux_hidden_states,
-                num_sampled,
-                num_rejected,
-                last_sampled,
-                next_prefill_tokens,
-                temperature,
-                seeds,
-                sync_state,
-                dummy_run,
-                skip_attn_for_dummy_run,
-                mm_inputs,
-                is_profile=is_profile,
-                num_speculative_tokens=num_speculative_tokens,
-            )
-        return draft_tokens
+        self.draft_graph_replay_metadata = None
+        return super().propose(
+            input_batch,
+            attn_metadata,
+            slot_mappings,
+            last_hidden_states,
+            aux_hidden_states,
+            num_sampled,
+            num_rejected,
+            last_sampled,
+            next_prefill_tokens,
+            temperature,
+            seeds,
+            sync_state,
+            dummy_run,
+            skip_attn_for_dummy_run,
+            mm_inputs,
+            is_profile=is_profile,
+            num_speculative_tokens=num_speculative_tokens,
+        )

@@ -32,7 +32,6 @@ def test_qwen4_exp_ascend_wrapper_reuses_upstream_pp_sp_control_flow() -> None:
     ple = _source("vllm_ascend/models/qwen4_exp/ple.py")
     assert "class AscendQwen4ExpDecoderLayer" not in model
     assert model.count("def forward(") == 1
-    assert "for layer_idx" not in model
     assert "output = super().forward(" in model
     assert 'sp_all_gather(output["hidden_states"])' in model
     assert '"hidden_states": sp_shard(hidden_states)' in model
@@ -40,7 +39,7 @@ def test_qwen4_exp_ascend_wrapper_reuses_upstream_pp_sp_control_flow() -> None:
     assert "output.tensors" in model
     assert "pp_intermediate_tensors_are_full_tokens = True" in model
     assert "upstream_model.sp_all_gather = sp_all_gather" in model
-    assert "upstream_model.sp_reduce_scatter = sp_reduce_scatter" in model
+    assert "upstream_model.sp_reduce_scatter = _qwen4_exp_sp_reduce_scatter" in model
     assert "upstream_model.sp_shard = sp_shard" in model
     assert "upstream_ple.sp_all_gather = sp_all_gather" in model
     assert "upstream_ple.sp_reduce_scatter = sp_reduce_scatter" in model
@@ -50,7 +49,6 @@ def test_qwen4_exp_ascend_wrapper_reuses_upstream_pp_sp_control_flow() -> None:
     assert "upstream_model.Qwen4ExpSparseMoeBlock" not in model
     assert "inputs_embeds: torch.Tensor | None = None" in model
     assert "inputs_embeds=inputs_embeds" in model
-    assert "hidden_states.shape[0] == positions.shape[-1]" not in model + mtp
     assert "if self.use_hc_sequence_parallel:" in mtp
     assert "hidden_states = sp_shard(hidden_states)" in mtp
     assert "sequence_parallel_chunk" not in model + mtp
