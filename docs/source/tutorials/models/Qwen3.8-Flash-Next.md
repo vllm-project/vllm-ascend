@@ -1252,7 +1252,7 @@ For A2 and A3, make sure Mooncake is importable in both serving containers befor
         kv_port=$((32700 + rank * 20))
 
         ASCEND_RT_VISIBLE_DEVICES="${first_device},$((first_device + 1))" \
-        vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8 \
+        vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8c8 \
             --host 0.0.0.0 \
             --port "${api_port}" \
             --served-model-name qwen38-flash-next-a3-pd \
