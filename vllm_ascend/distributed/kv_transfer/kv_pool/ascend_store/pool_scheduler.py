@@ -776,7 +776,7 @@ class BaseKVPoolScheduler(ABC):
                 if req_meta is not None:
                     meta.add_request(req_meta)
 
-        if self._unfinished_requests:
+        if self._unfinished_requests and self.load_specs:
             # Index unfinished IDs instead of copying a potentially large decode
             # batch. Keep the original dictionary order when processing them.
             unscheduled_request_ids = set(self._unfinished_requests)
