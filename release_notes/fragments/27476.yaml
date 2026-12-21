@@ -1,0 +1,5 @@
+pr: 27476
+entries:
+  - category: performance
+    text: >-
+      On A3, users with a compatible Qwen3.5 MoE DFlash draft can enable device-side FA3 scheduling with the enable_dflash_fa3 additional configuration option.
