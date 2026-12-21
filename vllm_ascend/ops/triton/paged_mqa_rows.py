@@ -10,11 +10,12 @@ from vllm.triton_utils import tl, triton
 
 _MQA_MAX_ROW_PROGRAMS = 32
 _MQA_MAX_PAGES_PER_TILE = 1024
+_PREFILL_MIN_REQ_BLOCK = 16
 
 
-@triton.jit(do_not_specialize=["row_offset"])
+@triton.jit(do_not_specialize=["row_offset", "Tokens", "Requests"])
 def _paged_mqa_rows_kernel(
-    ends,
+    query_start_loc,
     positions,
     slots,
     used,
@@ -24,8 +25,8 @@ def _paged_mqa_rows_kernel(
     row_pages,
     lengths,
     row_offset,
-    Tokens: tl.constexpr,
-    Requests: tl.constexpr,
+    Tokens,
+    Requests,
     ReqBlock: tl.constexpr,
     Pages: tl.constexpr,
     PageBlock: tl.constexpr,
@@ -36,10 +37,9 @@ def _paged_mqa_rows_kernel(
     Ratio: tl.constexpr,
     PageRows: tl.constexpr,
 ):
-    tl.static_assert(Requests > 0, "Paged MQA requires at least one request")
     req = tl.arange(0, ReqBlock)
-    limits = tl.load(ends + req, req < Requests, 0).to(tl.int32)
-    last = tl.load(ends + Requests - 1).to(tl.int32)
+    limits = tl.load(query_start_loc + 1 + req, req < Requests, 0).to(tl.int32)
+    last = tl.load(query_start_loc + Requests).to(tl.int32)
     columns = tl.arange(0, PageBlock)
     for row in range(tl.program_id(0), Tokens, tl.num_programs(0)):
         batch_row = row_offset + row
@@ -66,12 +66,21 @@ def _paged_mqa_rows_kernel(
 def build_mqa_rows(positions, slots, metadata, topk, lengths, ratio, page_rows, *, row_offset=0):
     tokens = positions.numel()
     pages = metadata.block_table.shape[1]
-    ends = metadata.query_start_loc[1 : metadata.num_reqs + 1]
-    owners = ends.new_empty(tokens, dtype=torch.int32)
-    visible = ends.new_empty(tokens, dtype=torch.int32)
+    # Pass the unsliced cumulative lengths to avoid creating a view on
+    # every chunk and to keep the pointer aligned for compile-only warmup.
+    starts = metadata.query_start_loc
+    requests = metadata.num_reqs
+    if not 0 < requests < starts.numel():
+        raise ValueError("Paged MQA requires a nonempty batch with a terminal query offset")
+    # Only pad the masked reduction lanes. Keep small decode blocks.
+    req_block = _PREFILL_MIN_REQ_BLOCK
+    if slots is not None or requests > req_block:
+        req_block = triton.next_power_of_2(requests)
+    owners = starts.new_empty(tokens, dtype=torch.int32)
+    visible = starts.new_empty(tokens, dtype=torch.int32)
     table = metadata.block_table.new_empty((tokens, pages))
     _paged_mqa_rows_kernel[(min(tokens, _MQA_MAX_ROW_PROGRAMS),)](
-        ends,
+        starts,
         positions,
         positions if slots is None else slots,
         metadata.cache_seq_lens,
@@ -82,8 +91,8 @@ def build_mqa_rows(positions, slots, metadata, topk, lengths, ratio, page_rows, 
         visible if lengths is None else lengths,
         row_offset,
         tokens,
-        ends.numel(),
-        triton.next_power_of_2(ends.numel()),
+        requests,
+        req_block,
         pages,
         min(_MQA_MAX_PAGES_PER_TILE, triton.next_power_of_2(pages)),
         metadata.block_table.stride(0),

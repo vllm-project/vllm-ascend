@@ -1,0 +1,8 @@
+pr: 27408
+entries:
+  - category: performance
+    text: >-
+      DeepSeek V4.1 Flash with DeepSelect on Ascend 950 now warms paged MQA
+      row kernels at startup to reduce compilation stalls during variable-length
+      prefill. This targeted warmup also runs when general JIT warmup is disabled.
+      No configuration changes are required.

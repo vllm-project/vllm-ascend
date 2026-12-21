@@ -36,8 +36,33 @@ copied prefix is defined.
 The caller supplies a nonempty batch and request list, a positive page
 width, and same-device tensors. The request table has unit inner stride.
 Query positions, slots and cache lengths can change across ACL Graph
-replays. Token and request counts, page-table geometry, compression ratio,
-page size, TopK, and the presence of `slots` and `lengths` are launch specializations.
+replays. Token count, request count and row offset are runtime scalars.
+The request reduction uses a power-of-two block and masks inactive lanes.
+Prefill groups 1–16 requests into a 16-lane reduction. Decode keeps the
+small blocks. The query and page-table buffers are never padded to 16 requests.
+Page-table geometry, compression ratio, page size, TopK, and the presence
+of `slots` and `lengths` remain launch specializations.
+
+## JIT warmup
+
+With JIT warmup enabled, A5 V4.1 DeepSelect workers register the layout
+of each index cache after block-table allocation. The worker compiles
+each request block size up to the next power of two of `max_num_seqs`.
+Each prefill block has three variants (C1 producer, C1 split consumer
+and C2 paged prefill). Each decode block has two, one per ratio. At
+`max_num_seqs=16`, this gives 3 prefill and 10 decode keys. Neither the
+number of possible chunk lengths nor the maximum context length multiplies
+this count for a fixed page-table layout. Warmup uses tensor descriptors
+and does not allocate a full per-token page table or run inference.
+
+This covers the standard aligned V4.1 inputs. A different dtype, pointer
+alignment or page-table layout can require a different kernel. Triton
+stores its binary cache separately from DeepGEMM and CANNBotDSL.
+
+When general JIT warmup is disabled (including by `--enforce-eager`),
+A5 V4.1 DeepSelect workers automatically compile just these layouts in
+an isolated registry. No environment variable is needed. This exception
+does not enable graph capture or any other warmup kernels.
 
 ## Contiguous C2 Prefill
 
