@@ -1,0 +1,8 @@
+pr: 27491
+entries:
+  - category: documentation
+    text: >-
+      The Muse Glimmer 1.5 30B recipe now shows how to serve BF16 weights with
+      TP2 on one Ascend 910C module. Choose the 128K default for text and up to
+      one image per request, or the 4K text-only preset for a single request.
+    hardware: [A3]
