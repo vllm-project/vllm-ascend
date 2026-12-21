@@ -1,6 +1,7 @@
 import sys
 from contextlib import contextmanager
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 from vllm.config import CUDAGraphMode
@@ -296,6 +297,53 @@ def test_select_moe_comm_method_uses_deepgemm_across_mc2_threshold(monkeypatch, 
 
 
 @pytest.mark.parametrize(
+    ("enable_expert_parallel", "ep_world_size", "with_lora", "expected"),
+    [
+        (False, 8, False, MoECommType.ALLGATHER),
+        (True, 1, False, MoECommType.ALLGATHER),
+        (True, 8, True, MoECommType.ALLTOALL),
+        (False, 8, True, MoECommType.ALLGATHER),
+        (True, 1, True, MoECommType.ALLGATHER),
+    ],
+)
+def test_select_moe_comm_method_fast_path_skips_lookups_and_logs_decision(
+    monkeypatch, enable_expert_parallel, ep_world_size, with_lora, expected
+):
+    _patch_select_moe_comm_method_deps(
+        monkeypatch,
+        device_type=AscendDeviceType.A3,
+        ep_world_size=ep_world_size,
+    )
+    monkeypatch.setattr(afc, "get_standard_mc2_capacity", lambda _: pytest.fail("capacity should not be queried"))
+    monkeypatch.setattr(
+        afc, "get_current_hardware_profile", lambda: pytest.fail("hardware policy should not be queried")
+    )
+    config = _make_vllm_config(enable_expert_parallel=enable_expert_parallel)
+    if with_lora:
+        config.lora_config = SimpleNamespace()
+    debug = MagicMock()
+    monkeypatch.setattr(afc.logger, "debug", debug)
+
+    assert afc.select_moe_comm_method(16, config) == expected
+    debug.assert_called_once()
+    assert debug.call_args.args[1:] == (None, expected, 16, None, False, QuantType.NONE)
+
+
+@pytest.mark.parametrize("kv_role", [None, "kv_producer", "kv_consumer"])
+@pytest.mark.parametrize("has_draft", [False, True])
+@pytest.mark.parametrize("is_draft_model", [False, True])
+def test_a3_fused_policy_is_independent_of_node_role_and_draft_presence(
+    monkeypatch, kv_role, has_draft, is_draft_model
+):
+    _patch_select_moe_comm_method_deps(monkeypatch, device_type=AscendDeviceType.A3, enable_fused_mc2=1)
+    monkeypatch.setattr(afc, "is_drafter_moe_model", lambda _: True)
+    monkeypatch.setattr(afc, "use_cann_megamoe", lambda _: False)
+    config = _make_vllm_config(kv_role=kv_role)
+    config.speculative_config = SimpleNamespace(draft_model_config=SimpleNamespace()) if has_draft else None
+    assert afc.select_moe_comm_method(4097, config, is_draft_model=is_draft_model) == MoECommType.FUSED_MC2
+
+
+@pytest.mark.parametrize(
     ("num_tokens", "expected"),
     [
         (128, MoECommType.MC2),
@@ -490,23 +538,29 @@ def test_select_moe_comm_method_a3_enable_fused_mc2_mode_1(
 
 
 @pytest.mark.parametrize(
-    ("num_tokens", "expected"),
+    ("capacity", "tp_size", "num_tokens", "expected"),
     [
-        (128, MoECommType.MC2),
-        (129, MoECommType.ALLTOALL),
+        (128, 1, 128, MoECommType.MC2),
+        (128, 1, 129, MoECommType.ALLTOALL),
+        # A larger fused reservation cannot raise the standard MC2 per-rank limit.
+        (4096, 2, 1024, MoECommType.MC2),
+        (4096, 2, 1025, MoECommType.ALLTOALL),
     ],
 )
 def test_select_moe_comm_method_a3_without_fused_mc2(
     monkeypatch,
+    capacity,
+    tp_size,
     num_tokens,
     expected,
 ):
     _patch_select_moe_comm_method_deps(
         monkeypatch,
         device_type=AscendDeviceType.A3,
-        capacity=128,
+        capacity=capacity,
+        enable_fused_mc2=0,
     )
-    vllm_config = _make_vllm_config()
+    vllm_config = _make_vllm_config(tensor_parallel_size=tp_size)
 
     assert afc.select_moe_comm_method(num_tokens, vllm_config) == expected
 
