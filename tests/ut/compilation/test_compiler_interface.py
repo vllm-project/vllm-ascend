@@ -284,7 +284,7 @@ def test_prepare_static_kernels_forwards_compile_jobs():
         patch.dict(sys.modules, fake_modules),
         patch("vllm_ascend.compilation.static_kernel.torch.npu.synchronize"),
         patch("vllm_ascend.compilation.static_kernel.envs.VLLM_DISABLE_COMPILE_CACHE", True),
-        patch("vllm_ascend.compilation.static_kernel.logger.warning_once") as mock_warn,
+        patch("vllm_ascend.compilation.static_kernel.logger.warning") as mock_warn,
     ):
         prepare_static_kernels(
             lambda _mode: None,

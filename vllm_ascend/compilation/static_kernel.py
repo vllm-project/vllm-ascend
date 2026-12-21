@@ -92,7 +92,7 @@ def prepare_static_kernels(forward_fn: Callable[[CUDAGraphMode], None], config: 
         if _npugraph_ex_compiler_config_supports("static_kernel_compile_jobs"):
             options["static_kernel_compile_jobs"] = compile_jobs
         else:
-            logger.warning_once(
+            logger.warning(
                 "Ignoring static_kernel_compile_jobs=%s because the installed npugraph_ex "
                 "CompilerConfig does not support it.",
                 compile_jobs,
