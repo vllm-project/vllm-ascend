@@ -10,7 +10,6 @@ from vllm import envs as vllm_envs
 from vllm.config import ModelConfig, ParallelConfig, VllmConfig
 from vllm.config.cache import _layout_from_name
 from vllm.config.utils import hash_config
-from vllm.utils.math_utils import round_up
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.attention.backends.utils import record_kv_cache_layout
 
@@ -45,7 +44,6 @@ STATE_RING_ROWS = 32
 MLA_HEAD_DIM = 512
 INDEX_HEAD_DIM = 128
 INDEX_FOLD_ROWS = 8
-A3_C1_ALIGNMENT = 512
 FLASHMLA_SWA_BYTES = 528
 FLASHMLA_LONG_BYTES = 288
 
@@ -206,7 +204,6 @@ def make_index_cache_spec(*, block_size, head_size, compress_ratio):
         # The upstream planner uses state width for the stride between layers
         # with the same spec. Include the scale plane so the next K cannot alias it.
         state_content_bytes=head_size * dtype.itemsize + scale_dim * scale_dtype.itemsize if a3_blhnc else None,
-        block_stride_alignment=A3_C1_ALIGNMENT if compress_ratio == 1 and a3_blhnc else None,
     )
 
 
@@ -236,25 +233,6 @@ def coalesce_a3_dspark_swa(groups: list[KVCacheGroup], configs) -> None:
     for group in groups:
         if swaps.keys() & group.kv_cache_specs.keys():
             group.kv_cache_specs = {swaps.get(name, name): spec for name, spec in group.kv_cache_specs.items()}
-
-
-def align_a3_c1_pages(config: KVCacheConfig) -> None:
-    """Use the block's trailing padding to align both C1 long KV and indexer pages."""
-    # Within each group the planner emits descriptors in packing order.
-    # Move the indexer first so the long KV page can use the gap it leaves.
-    group_ids = {name: i for i, group in enumerate(config.kv_cache_groups) for name in group.layer_names}
-    next_offset: dict[int, int] = {}
-    for tensor in reversed(config.kv_cache_tensors):
-        name = tensor.layers[0]
-        group_id = group_ids[name]
-        spec = config.kv_cache_groups[group_id].kv_cache_specs[name]
-        if isinstance(spec, AscendMLAAttentionSpec) and spec.tokens_per_state == 1:
-            offset = round_up(tensor.offset, A3_C1_ALIGNMENT)
-            end = offset + (len(tensor.layers) - 1) * tensor.layer_stride + spec.page_size_bytes
-            if end > next_offset.get(group_id, tensor.block_stride) or tensor.block_stride % A3_C1_ALIGNMENT:
-                raise ValueError("A3 BLHNC has insufficient padding for 512-byte C1 page alignment.")
-            tensor.offset = offset
-        next_offset[group_id] = tensor.offset
 
 
 def make_folded_index_cache_spec(*, block_size):
