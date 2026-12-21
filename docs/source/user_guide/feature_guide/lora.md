@@ -14,12 +14,17 @@ LoRA on vLLM-Ascend is supported on Atlas 300I Duo, Atlas A2, and Atlas A3.
 
 LoRA applies to both dense models and mixture-of-experts (MoE) models. The base model stays frozen. Each request selects an adapter by the `name` registered at startup. The current MoE support status is as follows:
 
-| MoE mode | Tensor parallel (AllGather) | Expert parallelism (All-to-All) |
+| MoE mode | Tensor parallel (AllGather) | Expert parallelism (All-to-All / FULL-graph AllGather) |
 | --- | --- | --- |
 | Non-quantized | Supported | Supported |
 | W8A8 dynamic quantization | Supported | Supported |
 
 Other MoE quantization methods, Fused MC2, and EPLB are not supported with LoRA.
+
+### Expert parallelism, shared experts, and ACLGraph
+
+- **EP and ACLGraph**: With `--enable-lora` and `--enable-expert-parallel` (`ep_size > 1`), `num_experts` must be evenly divisible by the EP size, `--expert-placement-strategy linear` is required with `additional_config.mix_placement` disabled, and `additional_config.enable_fused_mc2` must be `0` across both `DP=1` and `DP > 1`; FX `PIECEWISE` splits MoE custom ops out of captured graph pieces across both `DP=1` and `DP > 1`, while Breakable `PIECEWISE` / `FULL_AND_PIECEWISE` capture is rejected at startup (use FX `PIECEWISE`, `FULL_DECODE_ONLY`, or `--enforce-eager`). Under `--data-parallel-size 1`, eager and FX `PIECEWISE` runs use All-to-All while `FULL` graph execution switches automatically to AllGather, additionally requiring `--prefill-context-parallel-size 1` and FlashComm1 MoE sequence parallelism disabled.
+- **Data parallelism, shared experts, and `--fully-sharded-loras`**: Routed-expert MoE LoRA does not support `--data-parallel-size > 1` or `--fully-sharded-loras` with `tp_size > 1` (in addition to upstream EP + `--fully-sharded-loras` mutual exclusion); for attention/dense/shared-expert-only LoRA in those configurations, exclude routed experts via `--lora-target-modules`. `additional_config.enable_shared_expert_dp` is automatically disabled when `--enable-lora` is enabled.
 
 ## LoRA Parameters
 

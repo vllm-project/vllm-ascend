@@ -202,6 +202,7 @@ def set_ascend_forward_context(
             vllm_config,
             is_draft_model=is_draft_model,
             draft_moe_quant_type=draft_moe_quant_type,
+            cudagraph_runtime_mode=aclgraph_runtime_mode,
         )
 
         forward_context.moe_comm_type = moe_comm_type
@@ -386,11 +387,12 @@ def _select_capacity_and_expert_density_moe_comm_method(
 ) -> MoECommType:
     # Large batches bypass both MegaMoE and dispatch_ffn_combine
     # and fall back to the standard MC2/ALLGATHER policy.
-    if use_cann_megamoe(vllm_config):
-        if should_run_megamoe_for_batch(num_tokens, vllm_config):
+    if getattr(vllm_config, "lora_config", None) is None:
+        if use_cann_megamoe(vllm_config):
+            if should_run_megamoe_for_batch(num_tokens, vllm_config):
+                return MoECommType.FUSED_MC2
+        elif get_ascend_config().enable_fused_mc2 == 1 and get_ep_group().world_size <= 32:
             return MoECommType.FUSED_MC2
-    elif get_ascend_config().enable_fused_mc2 == 1 and get_ep_group().world_size <= 32:
-        return MoECommType.FUSED_MC2
     num_experts = vllm_config.model_config.get_num_experts()
     ep_world_size = (
         vllm_config.parallel_config.world_size_across_dp // vllm_config.parallel_config.pipeline_parallel_size
@@ -412,10 +414,11 @@ def _select_fused_or_capacity_moe_comm_method(
     is_draft_model: bool = False,
     draft_moe_quant_type: QuantType = QuantType.NONE,
 ) -> MoECommType:
-    if use_cann_megamoe(vllm_config):
-        return MoECommType.FUSED_MC2
-    if get_ascend_config().enable_fused_mc2 == 1 and get_ep_group().world_size <= 32:
-        return MoECommType.FUSED_MC2
+    if getattr(vllm_config, "lora_config", None) is None:
+        if use_cann_megamoe(vllm_config):
+            return MoECommType.FUSED_MC2
+        if get_ascend_config().enable_fused_mc2 == 1 and get_ep_group().world_size <= 32:
+            return MoECommType.FUSED_MC2
 
     if num_tokens is None or num_tokens <= mc2_tokens_capacity:
         return MoECommType.MC2
@@ -430,19 +433,23 @@ def _select_capacity_and_world_size_moe_comm_method(
     is_draft_model: bool = False,
     draft_moe_quant_type: QuantType = QuantType.NONE,
 ) -> MoECommType:
-    if is_deepgemm_mega_moe_requested(vllm_config) and getattr(get_ep_group(), "_deepgemm_supported", False) is True:
-        if not is_draft_model or draft_moe_quant_type == QuantType.W4A8MXFP:
-            return MoECommType.FUSED_MC2
-    if get_ascend_config().enable_fused_mc2 == 1:
-        if is_mega_moe_supported():
-            if is_draft_model and draft_moe_quant_type not in A5_SUPPORT_MEGA_MOE_QUANT_TYPES:
-                # The A5 mega moe (FUSED_MC2) operator only supports a subset of
-                # quantized weight layouts. An unquantized (or unsupported-quantized)
-                # MTP draft MoE layer must skip FUSED_MC2 and fall through to the
-                # original MoE path (MC2/ALLGATHER/ALLTOALL) below.
-                pass
-            else:
+    if getattr(vllm_config, "lora_config", None) is None:
+        if (
+            is_deepgemm_mega_moe_requested(vllm_config)
+            and getattr(get_ep_group(), "_deepgemm_supported", False) is True
+        ):
+            if not is_draft_model or draft_moe_quant_type == QuantType.W4A8MXFP:
                 return MoECommType.FUSED_MC2
+        if get_ascend_config().enable_fused_mc2 == 1:
+            if is_mega_moe_supported():
+                if is_draft_model and draft_moe_quant_type not in A5_SUPPORT_MEGA_MOE_QUANT_TYPES:
+                    # The A5 mega moe (FUSED_MC2) operator only supports a subset of
+                    # quantized weight layouts. An unquantized (or unsupported-quantized)
+                    # MTP draft MoE layer must skip FUSED_MC2 and fall through to the
+                    # original MoE path (MC2/ALLGATHER/ALLTOALL) below.
+                    pass
+                else:
+                    return MoECommType.FUSED_MC2
     draft_config = None
     if is_draft_model:
         speculative_config = getattr(vllm_config, "speculative_config", None)
@@ -479,6 +486,7 @@ def select_moe_comm_method(
     vllm_config: VllmConfig,
     is_draft_model: bool = False,
     draft_moe_quant_type: QuantType = QuantType.NONE,
+    cudagraph_runtime_mode: CUDAGraphMode | None = None,
 ) -> MoECommType | None:
     """Select the MoE communication method from the active hardware policy,
     parallel settings, and token count.
@@ -488,6 +496,7 @@ def select_moe_comm_method(
         vllm_config (VllmConfig): Runtime configuration for the model.
         is_draft_model (bool): Whether the model runs in MTP mode.
         draft_moe_quant_type (QuantType): Quantization type of the draft MoE experts.
+        cudagraph_runtime_mode: Graph mode for this forward, or None for an out-of-forward policy query.
     Returns:
         MoECommType | None: The selected MoE communication method.
     """
@@ -502,14 +511,20 @@ def select_moe_comm_method(
     mc2_tokens_capacity = get_standard_mc2_capacity(vllm_config.parallel_config.tensor_parallel_size)
     moe_comm_policy = get_current_hardware_profile().moe_comm_policy
     lora_config = getattr(vllm_config, "lora_config", None)
+
+    def _is_full_graph() -> bool:
+        return cudagraph_runtime_mode == CUDAGraphMode.FULL or (
+            cudagraph_runtime_mode == CUDAGraphMode.NONE and torch.npu.is_current_stream_capturing()
+        )
+
     if not vllm_config.parallel_config.enable_expert_parallel or get_ep_group().world_size == 1:
         moe_comm_type = MoECommType.ALLGATHER
-    elif lora_config is not None and vllm_config.parallel_config.enable_expert_parallel:
-        # LoRA + EP requires AlltoAll because the MC2/FusedMC2 paths
-        # Ascend MoE LoRA cannot patch FusedMC2 path for dispatch_ffn_combine/mega_moe
-        # is a single fused C++ op. This covers both normal model
-        # forward and _dummy_run during profile_run.
-        moe_comm_type = MoECommType.ALLTOALL
+    elif lora_config is not None and getattr(vllm_config.parallel_config, "data_parallel_size", 1) == 1:
+        # DP=1 EP LoRA requires non-MC2 paths because MC2/FusedMC2 lack routed
+        # expert LoRA hooks. Switch to AllGather only during FULL graph execution
+        # (including NONE while recording a FULL graph) so eager and piecewise
+        # batches retain AlltoAllV.
+        moe_comm_type = MoECommType.ALLGATHER if _is_full_graph() else MoECommType.ALLTOALL
     elif moe_comm_policy is MoECommPolicy.ALLGATHER:
         moe_comm_type = MoECommType.ALLGATHER
     else:
@@ -520,6 +535,11 @@ def select_moe_comm_method(
             is_draft_model,
             draft_moe_quant_type,
         )
+        # Under DP > 1 (attention/shared-only LoRA), keep the hardware policy for
+        # MC2/FusedMC2/AllGather, but avoid AlltoAll host waits if a FULL capture
+        # ever falls past MC2 capacity.
+        if lora_config is not None and moe_comm_type is MoECommType.ALLTOALL and _is_full_graph():
+            moe_comm_type = MoECommType.ALLGATHER
     logger.debug(
         "MoE comm method selected: policy=%s, method=%s, num_tokens=%d, mc2_capacity=%s, "
         "is_draft_model=%s, draft_moe_quant_type=%r",
@@ -534,7 +554,7 @@ def select_moe_comm_method(
 
 
 def select_draft_moe_comm_routes(
-    num_tokens: int, vllm_config: VllmConfig
+    num_tokens: int, vllm_config: VllmConfig, cudagraph_runtime_mode: CUDAGraphMode | None = None
 ) -> tuple[MoECommType | None, dict[str, MoECommType | None]]:
     """Select the batch and layer routes from the loaded draft's quantization types."""
     speculative_config = getattr(vllm_config, "speculative_config", None)
@@ -549,14 +569,22 @@ def select_draft_moe_comm_routes(
     if quant_types:
         default_quant_type = next(iter(quant_types)) if len(quant_types) == 1 else QuantType.NONE
     default_route = select_moe_comm_method(
-        num_tokens, vllm_config, is_draft_model=True, draft_moe_quant_type=default_quant_type
+        num_tokens,
+        vllm_config,
+        is_draft_model=True,
+        draft_moe_quant_type=default_quant_type,
+        cudagraph_runtime_mode=cudagraph_runtime_mode,
     )
     if len(quant_types) <= 1 or not get_current_hardware_profile().supports(HardwareCapability.CANN_MEGAMOE_MXFP):
         return default_route, {}
 
     routes = {
         quant_type: select_moe_comm_method(
-            num_tokens, vllm_config, is_draft_model=True, draft_moe_quant_type=quant_type
+            num_tokens,
+            vllm_config,
+            is_draft_model=True,
+            draft_moe_quant_type=quant_type,
+            cudagraph_runtime_mode=cudagraph_runtime_mode,
         )
         for quant_type in quant_types
     }

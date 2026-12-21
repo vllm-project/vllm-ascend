@@ -1,0 +1,20 @@
+pr: 25392
+entries:
+  - category: bugfix
+    text: >-
+      Fixed EP MoE LoRA ACLGraph capture and routing correctness: EP LoRA now
+      switches from AlltoAllV to AllGather only during FULL graph execution
+      (splitting MoE custom ops out of FX PIECEWISE graphs), recovers rank-local
+      expert IDs and masks non-local/padding routes in AllGather EP LoRA, aligns
+      SP/bucket-padded AlltoAll LoRA indices, detects shared-expert-only LoRA
+      wrappers directly, and skips pre-dispatch EP AllGather dynamic quantization
+      when LoRA is active.
+  - category: config
+    text: >-
+      Automatically disables `additional_config.enable_shared_expert_dp` under
+      `--enable-lora`; fails fast on routed MoE LoRA with `data_parallel_size > 1`,
+      routed EP or TP > 1 `--fully-sharded-loras`, EP LoRA with
+      `enable_fused_mc2 != 0`, non-divisible EP expert counts, non-linear
+      placement, or `mix_placement=True` (across both `DP=1` and `DP > 1`),
+      Breakable PIECEWISE EP LoRA capture, and unsupported DP=1 FULL-graph EP
+      LoRA layouts (FlashComm1 SP on or PCP > 1).

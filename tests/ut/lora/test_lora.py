@@ -46,7 +46,7 @@ def _make_base_layer(*, num_local_experts=256, is_act_and_mul=True, shared_exper
             intermediate_size_per_partition=256,
             experts_per_token=8,
             moe_parallel_config=SimpleNamespace(
-                tp_size=8, tp_rank=3, ep_rank=0, use_ep=use_ep, all2all_backend="flashinfer_all2allv"
+                tp_size=8, tp_rank=3, ep_size=1, ep_rank=0, use_ep=use_ep, all2all_backend="flashinfer_all2allv"
             ),
             is_act_and_mul=is_act_and_mul,
         ),

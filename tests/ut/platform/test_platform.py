@@ -1080,6 +1080,7 @@ class TestNPUPlatform(TestBase):
         )
         mock_vllm_config.cache_config = MagicMock()
         mock_vllm_config.attention_config.hisparse_config = None
+        mock_vllm_config.lora_config = None
         mock_vllm_config.scheduler_config = MagicMock(
             max_num_batched_tokens=4096,
             max_num_scheduled_tokens=None,

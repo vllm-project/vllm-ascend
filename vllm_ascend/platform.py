@@ -940,9 +940,10 @@ class NPUPlatform(Platform):
         # 8.Setup worker class and scheduler (ascend_config -> vllm_config).
         _setup_worker_and_scheduler(vllm_config, ascend_config)
 
-        # 9.Validate DCP KV interleave and sequence parallelism (vllm_config).
+        # 9.Validate parallel layouts after resolving the graph mode.
         _validate_initial_dcp_kv_interleave(vllm_config)
         _validate_sequence_parallelism(vllm_config)
+        _validate_full_graph_ep_lora(vllm_config, ascend_config)
 
         # 10.Set pytorch NPU allocator env (vllm_config)
         _set_pytorch_npu_alloc_env(vllm_config)
@@ -1053,10 +1054,12 @@ class NPUPlatform(Platform):
         draft_routing_config = get_mrv2_draft_routing_config()
         draft_moe_comm_types = None
         if draft_routing_config is None:
-            moe_comm_type = select_moe_comm_method(max_tokens_across_dp, vllm_config)
+            moe_comm_type = select_moe_comm_method(
+                max_tokens_across_dp, vllm_config, cudagraph_runtime_mode=cudagraph_runtime_mode
+            )
         else:
             moe_comm_type, draft_moe_comm_types = select_draft_moe_comm_routes(
-                max_tokens_across_dp, draft_routing_config
+                max_tokens_across_dp, draft_routing_config, cudagraph_runtime_mode=cudagraph_runtime_mode
             )
         moe_comm_method = get_moe_comm_method(moe_comm_type)
 
@@ -1843,6 +1846,7 @@ def _setup_compile_backend(
         additional_config["ascend_compilation_config"]["enable_static_kernel"] = False
         additional_config["ascend_compilation_config"]["enable_super_kernel"] = False
     elif is_breakable_cudagraph_enabled(compilation_config):
+        _reject_breakable_piecewise_ep_lora(vllm_config, is_moe=is_moe_model(vllm_config))
         # Breakable splits graphs at runtime, so only the compiled path configures FX splits.
         return
     elif graph_mode.requires_piecewise_compilation():
@@ -1873,6 +1877,15 @@ def _setup_compile_backend(
                 "vllm::step5_sparse_attention_forward",
             ]
         )
+        if _ep_lora_size(vllm_config) > 1 and is_moe_model(vllm_config):
+            # Split MoE custom ops out of FX PIECEWISE pieces so AlltoAllV host waits stay eager.
+            for op_name in (
+                "vllm::moe_forward",
+                "vllm::moe_forward_shared",
+                "vllm::ascend_moe_forward_shared_sp",
+            ):
+                if op_name not in compilation_config.splitting_ops:
+                    compilation_config.splitting_ops.append(op_name)
         # npugraph_ex compiles each piece (force_eager) and runs the static/
         # super kernel passes per piece; keep the user's
         # ascend_compilation_config flags untouched for PIECEWISE.
@@ -2153,6 +2166,83 @@ def _validate_sequence_parallelism(vllm_config: VllmConfig) -> None:
 
         if is_moe_model(vllm_config) and not vllm_config.parallel_config.enable_expert_parallel:
             raise AssertionError("Sequence parallelism requires enable_expert_parallel=True for MoE models.")
+
+
+def _ep_lora_size(vllm_config: VllmConfig) -> int:
+    parallel = vllm_config.parallel_config
+    if getattr(vllm_config, "lora_config", None) is None or not getattr(parallel, "enable_expert_parallel", False):
+        return 0
+    return (
+        getattr(parallel, "tensor_parallel_size", 1)
+        * getattr(parallel, "data_parallel_size", 1)
+        * getattr(parallel, "prefill_context_parallel_size", 1)
+    )
+
+
+def _reject_breakable_piecewise_ep_lora(vllm_config: VllmConfig, *, is_moe: bool) -> None:
+    if (
+        vllm_config.compilation_config.cudagraph_mode.requires_piecewise_compilation()
+        and _ep_lora_size(vllm_config) > 1
+        and is_moe
+    ):
+        raise ValueError(
+            "Breakable PIECEWISE ACLGraph capture is not supported for EP LoRA "
+            "(AlltoAllV requires eager host split synchronization). Disable "
+            "VLLM_USE_BREAKABLE_CUDAGRAPH, use FULL_DECODE_ONLY, or set --enforce-eager."
+        )
+
+
+def _validate_full_graph_ep_lora(vllm_config: VllmConfig, ascend_config: AscendConfig) -> None:
+    """Validate EP LoRA layout and graph capture constraints across eager, PIECEWISE, and FULL modes."""
+    ep_size = _ep_lora_size(vllm_config)
+    if ep_size <= 1 or not vllm_config.model_config.is_moe:
+        return
+
+    if not vllm_config.model_config.enforce_eager:
+        from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
+
+        if is_breakable_cudagraph_enabled(vllm_config.compilation_config):
+            _reject_breakable_piecewise_ep_lora(vllm_config, is_moe=True)
+
+    if getattr(ascend_config, "enable_fused_mc2", 0) != 0:
+        raise ValueError(
+            "LoRA with expert parallelism does not support Fused MC2 "
+            "(additional_config.enable_fused_mc2 != 0). Set additional_config.enable_fused_mc2 to 0."
+        )
+
+    get_num_experts = getattr(vllm_config.model_config, "get_num_experts", None)
+    if callable(get_num_experts):
+        num_experts = get_num_experts()
+        if isinstance(num_experts, int) and num_experts > 0 and num_experts % ep_size != 0:
+            raise ValueError(
+                f"LoRA with expert parallelism requires num_experts ({num_experts}) "
+                f"to be evenly divisible by ep_size ({ep_size})."
+            )
+
+    parallel = vllm_config.parallel_config
+    if parallel.expert_placement_strategy != "linear" or ascend_config.mix_placement:
+        raise ValueError(
+            "LoRA with expert parallelism requires linear expert placement. "
+            "Set --expert-placement-strategy linear and disable additional_config.mix_placement."
+        )
+    if parallel.data_parallel_size != 1:
+        return
+
+    if (
+        vllm_config.model_config.enforce_eager
+        or not vllm_config.compilation_config.cudagraph_mode.has_full_cudagraphs()
+    ):
+        return
+    if parallel.use_sequence_parallel_moe:
+        raise ValueError(
+            "Full-graph LoRA with expert parallelism requires MoE sequence parallelism off. "
+            "Unset additional_config.enable_flashcomm1 and VLLM_ASCEND_ENABLE_FLASHCOMM1 to disable FlashComm1."
+        )
+    if parallel.prefill_context_parallel_size != 1:
+        raise ValueError(
+            "Full-graph LoRA with expert parallelism requires prefill context parallelism size 1. "
+            "Set --prefill-context-parallel-size 1."
+        )
 
 
 def _set_pytorch_npu_alloc_env(vllm_config: VllmConfig) -> None:
