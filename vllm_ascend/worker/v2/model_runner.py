@@ -1409,6 +1409,8 @@ class NPUModelRunner(GPUModelRunner):
                 input_batch,
                 # Draft logits are needed for probabilistic rejection sampling.
                 self.speculator.draft_logits,
+                # Ascend rejects draft early exit during config validation.
+                **({} if vllm_version_is("0.35.0") else {"num_drafts": None}),
             )
 
         return sampler_output, sampler_output.num_sampled, sampler_output.num_rejected

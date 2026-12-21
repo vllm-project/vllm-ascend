@@ -552,7 +552,13 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
         num_accepted_tokens = None
         num_decode_draft_tokens_cpu = None
         num_scheduled_spec_tokens = self.vllm_config.num_scheduled_spec_tokens
-        if not for_capture and num_scheduled_spec_tokens > 0:
+        # PCP local SFA rows can repeat or omit requests. Only the global
+        # Mamba pass consumes the per-request draft counts retained by vLLM #75226.
+        if (
+            not for_capture
+            and num_scheduled_spec_tokens > 0
+            and (pcp_context is None or input_batch is pcp_context.global_batch)
+        ):
             num_accepted_tokens = self.num_accepted_tokens_gpu.new_ones(num_reqs)
             num_accepted_tokens[: input_batch.num_reqs] = self.num_accepted_tokens_gpu[
                 input_batch.idx_mapping[: input_batch.num_reqs]

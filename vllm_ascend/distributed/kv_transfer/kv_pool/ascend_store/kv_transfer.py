@@ -1479,10 +1479,14 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
                 if ret is None or len(ret) != len(key_list) or any(r != 0 for r in ret):
                     self._finish_failed_receives([req_meta])
                     return
-            elif ret is None or any(r != 0 for r in ret):
-                missing_block_ids = record_failed_blocks(block_id_list, ret if ret is not None else [1] * len(key_list))
-                with self._invalid_block_ids_lock:
-                    self._invalid_block_ids.update(missing_block_ids)
+            else:
+                if ret is not None and len(ret) != len(key_list):
+                    logger.error("KV GET count mismatch req=%s expected=%d actual=%d", req_id, len(key_list), len(ret))
+                if ret is None or any(r != 0 for r in ret):
+                    codes = ret if ret is not None else [1] * len(key_list)
+                    missing_block_ids = record_failed_blocks(block_id_list, codes)
+                    with self._invalid_block_ids_lock:
+                        self._invalid_block_ids.update(missing_block_ids)
             logger.debug(
                 "KV pool async recv backend get returned request=%s token_len=%d groups=%s keys=%d",
                 req_id,
@@ -1491,6 +1495,9 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
                 len(key_list),
             )
             self.set_finished_request(req_id)
+        except BatchResultShapeError as exc:
+            logger.error("Invalid KV GET results for request %s: %s", req_meta.req_id, exc)
+            self._finish_failed_receives([req_meta])
         finally:
             self.request_queue.task_done()
 
