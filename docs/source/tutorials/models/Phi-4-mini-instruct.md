@@ -82,7 +82,11 @@ out = llm.generate(messages, SamplingParams(temperature=0, max_tokens=256))
 print(out[0].outputs[0].text)
 ```
 
-A full offline comparison suite (greedy vs a CPU bf16 reference, sampling self-consistency, boundary cases) is available at `tests/e2e/pull_request/one_card/test_phi4_mini_offline.py`.
+A full offline comparison suite (greedy vs a CPU bf16 reference, sampling self-consistency, boundary cases) is available at `tests/e2e/pull_request/one_card/test_phi4_mini_offline.py`. It defaults to the ModelScope id `LLM-Research/Phi-4-mini-instruct` (pre-downloaded in CI); point it at a local weight directory with `PHI4_MODEL_PATH`:
+
+```shell
+PHI4_MODEL_PATH=/path/to/Phi-4-mini-instruct pytest -sv tests/e2e/pull_request/one_card/test_phi4_mini_offline.py
+```
 
 ### 5.2 Online Inference
 
@@ -96,6 +100,12 @@ curl http://localhost:8000/v1/chat/completions \
     "messages": [{"role": "user", "content": "Write a Python function to check palindromes."}],
     "max_tokens": 256
   }'
+```
+
+An automated online-vs-offline parity suite, `tests/e2e/pull_request/one_card/test_phi4_mini_serve.py`, spins up its own server on port 8123 (so it does not conflict with the port-8000 examples above) and asserts that zh/en greedy responses served online match the offline path (at least half of the first 32 tokens equal, output length within ±4). Run it with:
+
+```shell
+PHI4_MODEL_PATH=/path/to/Phi-4-mini-instruct pytest -sv tests/e2e/pull_request/one_card/test_phi4_mini_serve.py
 ```
 
 ## 6 Accuracy Evaluation
