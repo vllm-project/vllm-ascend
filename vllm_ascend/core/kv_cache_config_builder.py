@@ -689,6 +689,8 @@ def _attach_transfer_and_speculation_metadata(
     kv_cache_config.kv_transfer_config = kv_transfer_config
     # Declare names so the scheduler reads the final transfer config after reuse planning.
     kv_cache_config.scheduler_metadata_fields = ("kv_transfer_config",)
+    if getattr(kv_cache_config, "requires_full_dcp_page_checkpoints", False):
+        kv_cache_config.scheduler_metadata_fields += ("requires_full_dcp_page_checkpoints",)
     if kv_transfer_config is not None and any(
         hasattr(group, "kv_cache_spec") for group in kv_cache_config.kv_cache_groups
     ):

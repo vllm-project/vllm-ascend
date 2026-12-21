@@ -117,7 +117,7 @@ def _make_scheduler(
 
 
 def _kpool_scheduler(
-    monkeypatch, *, scheduler_cls=Scheduler, dcp=8, backend="memcache", reuse=True, kpool=True, apc=True
+    monkeypatch, *, scheduler_cls=Scheduler, dcp=8, backend="memcache", reuse=True, full_pages=True, apc=True
 ):
     register_all_kvcache_specs(None)
     register_ascend_kv_cache_specs()
@@ -147,7 +147,7 @@ def _kpool_scheduler(
         ],
     )
     cache.kv_transfer_config = config.kv_transfer_config
-    cache.dcp_pool_storage_formats = ("glm-kpool-dcp-sharded",) if kpool else ()
+    cache.requires_full_dcp_page_checkpoints = full_pages
     return scheduler_cls(
         vllm_config=config,
         kv_cache_config=cache,
@@ -192,7 +192,7 @@ def test_kpool_memcache_keeps_last_reusable_dcp_page(monkeypatch, length, budget
 
 
 @pytest.mark.parametrize(
-    "opts", [{"dcp": 1}, {"reuse": False}, {"backend": "mooncake"}, {"kpool": False}, {"apc": False}]
+    "opts", [{"dcp": 1}, {"reuse": False}, {"backend": "mooncake"}, {"full_pages": False}, {"apc": False}]
 )
 def test_kpool_memcache_split_scope(monkeypatch, opts):
     scheduler = _kpool_scheduler(monkeypatch, **opts)

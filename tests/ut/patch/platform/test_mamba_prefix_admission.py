@@ -126,10 +126,10 @@ def test_external_extension_of_partial_local_hit_counts_state_once():
 
 
 @pytest.mark.parametrize(
-    "reuse, kpool, expected",
+    "reuse, full_pages, expected",
     [(True, True, 9216), (False, True, 13824), (True, False, 13824)],
 )
-def test_dcp8_layerwise_hit_keeps_the_loadable_kda_page(reuse, kpool, expected):
+def test_dcp8_layerwise_hit_keeps_the_loadable_kda_page(reuse, full_pages, expected):
     register_all_kvcache_specs(None)
     register_ascend_kv_cache_specs()
     attention = FullAttentionSpec(block_size=1152, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)
@@ -139,7 +139,11 @@ def test_dcp8_layerwise_hit_keeps_the_loadable_kda_page(reuse, kpool, expected):
         kv_cache_tensors=[],
         kv_cache_groups=[KVCacheGroupSpec(["attn"], attention), KVCacheGroupSpec(["state"], kda)],
     )
-    config.dcp_pool_storage_formats = ("glm-kpool-dcp-sharded",) if kpool else ()
+    # A storage key version alone must neither enable nor disable alignment.
+    if full_pages:
+        config.requires_full_dcp_page_checkpoints = True
+    else:
+        config.dcp_pool_storage_formats = ("glm-kpool-dcp-sharded",)
     if reuse:
         config.kv_transfer_config = SimpleNamespace(kv_connector_extra_config={LAYERWISE_REUSE_BACKING_BYTES: 4096})
     coordinator = get_kv_cache_coordinator(

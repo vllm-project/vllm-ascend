@@ -29,11 +29,13 @@ from vllm.v1.kv_cache_interface import (
 from vllm_ascend.core.kv_cache_compat import (
     KVCacheGroupSpec,
     UniformTypeKVCacheSpecs,
+    get_group_physical_specs,
 )
 from vllm_ascend.core.kv_cache_compat import (
     create_legacy_cache_groups as create_kv_cache_group_specs,
 )
 from vllm_ascend.core.kv_cache_interface import (
+    AscendIndexerKPoolSpec,
     AscendIndexerKPoolTailSpec,
     AscendMLAAttentionSpec,
     get_kv_cache_compression_ratio,
@@ -537,9 +539,15 @@ def get_glm5_next_kv_cache_config(
     offset += layout.small_slot_count * small_slot_bytes
 
     assert offset == backing_size
-    return KVCacheConfig(
+    config = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=tensors,
         kv_cache_groups=groups,
         prefix_cache_retention_interval=vllm_config.cache_config.prefix_cache_retention_interval,
     )
+    # KDA state must be restorable at the same boundary as the sharded indexer page.
+    config.requires_full_dcp_page_checkpoints = bool(layout.mamba_groups) and any(
+        isinstance(spec, AscendIndexerKPoolSpec) and spec.dcp_sharded
+        for spec in get_group_physical_specs(layout.full_group)
+    )
+    return config
