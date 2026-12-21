@@ -571,7 +571,6 @@ Small prefix match units can increase checkpoint traffic.
 
 Validate correctness, quality and performance on the deployment hardware before deploying in production.
 
-
 ## Device-side DFlash scheduling on A3
 
 Pass `--additional-config '{"enable_dflash_fa3": true}'` to opt in. Merge the key
