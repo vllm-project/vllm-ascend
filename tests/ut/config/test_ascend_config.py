@@ -293,6 +293,9 @@ class TestAscendConfig(TestBase):
                 ),
                 False,
             ),
+            # vLLM hands each sub-connector a config that lists only itself.
+            ("hisparse_sub_connector", hisparse, False),
+            ("mooncake_sub_connector", mooncake, False),
             (
                 "multi_connector_without_hisparse",
                 dict(
@@ -302,7 +305,7 @@ class TestAscendConfig(TestBase):
                 ),
                 True,
             ),
-            ("disaggregated_prefill", dict(kv_connector="MooncakeConnectorV2", kv_role="kv_producer"), True),
+            ("unrelated_connector", dict(kv_connector="SharedStorageConnector", kv_role="kv_consumer"), True),
         ]
         config = AscendConfig(sparse_kv_offload_config=None, enable_hisparse_fused=True)
         with patch(

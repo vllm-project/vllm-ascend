@@ -965,12 +965,18 @@ class AscendConfig:
     def _configure_hisparse(self, vc: VllmConfig) -> None:
         if not self.enable_hisparse_fused:
             return
+        kv_transfer_config = vc.kv_transfer_config
         # has_connector() also looks inside MultiConnector, where a disaggregated
-        # Decode instance pairs HiSparseConnector with MooncakeConnectorV2.
+        # Decode instance pairs HiSparseConnector with MooncakeConnectorV2. vLLM hands
+        # each sub-connector a config that lists only itself and validates it again
+        # when the sub-connector builds its worker, so MooncakeConnectorV2 is accepted alone.
         if (
             vc.attention_config.hisparse_config is None
-            or vc.kv_transfer_config is None
-            or not vc.kv_transfer_config.has_connector("HiSparseConnector")
+            or kv_transfer_config is None
+            or not (
+                kv_transfer_config.has_connector("HiSparseConnector")
+                or kv_transfer_config.kv_connector == "MooncakeConnectorV2"
+            )
             or vc.parallel_config.prefill_context_parallel_size != 1
             or vc.parallel_config.pipeline_parallel_size != 1
         ):
