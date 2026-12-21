@@ -261,7 +261,18 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
                 # the kernel-warmup prefill (num_seqs x (query_len + 1),
                 # vllm warmup.py) and capture workspace dummies - are eager
                 # and group-uniform (one RPC stream per step), so the
-                # exchange stretches to them for that call only.
+                # exchange stretches to them for that call only, bounded by
+                # the boot ceiling below: a misdeclared engine that actually
+                # runs serving prefill fails loud at its first real chunk
+                # instead of stretching per-shard sizes that would
+                # desynchronize the collective.
+                cfg = get_current_vllm_config()
+                spec_cfg = cfg.speculative_config
+                spec = getattr(spec_cfg, "num_speculative_tokens", 0) if spec_cfg is not None else 0
+                self.embedding_tp_boot_ceiling = max(
+                    cfg.scheduler_config.max_num_seqs * (spec + 2),
+                    get_potential_max_tokens(),
+                )
                 self.embedding_tp_capacity = get_potential_max_tokens()
 
         self.num_embeddings = num_embeddings
@@ -433,6 +444,18 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
                 raise ValueError(
                     f"embedding exchange span {exchange_tokens} must cover {num_tokens} tokens "
                     f"and fit the static capacity {capacity}."
+                )
+            if num_tokens > self.embedding_tp_boot_ceiling:
+                # Oversize beyond the startup shapes on a decode-only
+                # declaration means the engine is actually running serving
+                # prefill (misdeclared) or a draft-model context pass:
+                # per-shard batches would stretch to different sizes and
+                # desynchronize the collective. Refuse loudly instead.
+                raise ValueError(
+                    f"embedding exchange span {exchange_tokens} got a forward of {num_tokens} "
+                    f"tokens above the decode-only startup ceiling "
+                    f"{self.embedding_tp_boot_ceiling}; such forwards are not covered by the "
+                    f"decode-only declaration."
                 )
             exchange_tokens = num_tokens
         if exchange_tokens > self.embedding_tp_max_capacity:
