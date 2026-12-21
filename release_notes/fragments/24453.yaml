@@ -1,0 +1,5 @@
+pr: 24453
+entries:
+  - category: bugfix
+    text: 310P builds avoid importing optional Triton packages during startup, retain native Mamba and sampling paths, and load Step5 cache helpers and DFlash kernels only when selected.
+    hardware: [310P]

@@ -159,7 +159,7 @@ def test_worker_retains_tilelang_registrations(has_triton, npu_runtime):
     registry._registrations[object()] = [((), {})]
     # Triton late registration is covered by its existing orchestration tests.
     with (
-        patch.object(kw, "HAS_TRITON", has_triton),
+        patch.object(kw, "supports_triton", lambda: has_triton),
         patch.object(kw, "HAS_TILELANG", True),
         patch.object(kw, "_register_dcp_warmup"),
         patch.object(kw, "_register_dspark_swa_indices_warmup", return_value=0),
@@ -198,7 +198,7 @@ def test_worker_filters_unavailable_backends(tilelang_first, has_triton, has_til
     registry._registrations[object()] = [((), {})]
     registry.warmup = MagicMock()
     with (
-        patch.object(kw, "HAS_TRITON", has_triton),
+        patch.object(kw, "supports_triton", lambda: has_triton),
         patch.object(kw, "HAS_TILELANG", has_tilelang),
         patch.object(kw, "_register_dcp_warmup") as register_dcp,
         patch.object(kw, "_register_dspark_swa_indices_warmup", return_value=0) as register_dspark,

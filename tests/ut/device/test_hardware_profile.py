@@ -52,6 +52,7 @@ _STANDARD_CAPABILITIES = frozenset(
         HardwareCapability.STANDARD_MAMBA_PATCH,
         HardwareCapability.STANDARD_WORKER_PATCHES,
         HardwareCapability.TRITON_BATCH_MEMCPY,
+        HardwareCapability.TRITON_KERNELS,
         HardwareCapability.TURBOQUANT_4BIT_NC_CACHE,
     }
 )
@@ -163,6 +164,7 @@ _EXPECTED_CAPABILITIES = {
             HardwareCapability.SWIGLU_OAI_MX_QUANT,
             HardwareCapability.SUPPORT_TILELANG,
             HardwareCapability.TRITON_BATCH_MEMCPY,
+            HardwareCapability.TRITON_KERNELS,
             HardwareCapability.UNRESTRICTED_MLAPO,
         }
     ),
