@@ -1343,6 +1343,8 @@ def test_c8_overlap_follower_requires_prefetched_swap_for_current_ubatch(monkeyp
         key = 7
         monkeypatch.setattr(sfa_hisparse.ubatching, "dbo_current_ubatch_context", lambda: NS(id=key))
         runtime._swap_staged = defaultdict(bool)
+        runtime._swap_staged[key] = False
+        runtime._swap_staged[key + 1] = True
     with pytest.raises(RuntimeError, match="did not prefetch the follower swap"):
         impl._execute_sparse_flash_attention_process(query, None, None, logical, metadata, None, None)
     resolver.assert_not_called()
