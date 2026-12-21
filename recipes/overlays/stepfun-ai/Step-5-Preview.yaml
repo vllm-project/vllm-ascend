@@ -528,8 +528,10 @@ guide_sections:
     ```
 
     For a new pool, use P0's communication IP as `POOL_META_HOST` everywhere.
-    Generate `mmc-meta.conf` on P0 and one shared `mmc-local.conf` used by all
-    six hosts. Start MetaService on P0 and wait for
+    Generate `mmc-meta.conf` on P0. Use the same `mmc-local.conf` template on all six hosts. 
+    With local directories, create the file on each host.
+    With a shared directory and identical settings, write it only once.
+    Start MetaService on P0 and wait for
     `http://${POOL_META_HOST}:8000/metrics` to return HTTP 200. For an existing
     pool, verify the shared client file before starting the engines.
     [The tutorial](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Step-5-Preview.html#53-pd-separation-with-kv-cache-pool)
