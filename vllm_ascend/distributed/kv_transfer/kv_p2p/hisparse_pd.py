@@ -611,6 +611,11 @@ class _QSAHiSparsePullThread(_HiSparsePullThread):
             return {}, exc
         return super()._submit_transfer_group(remote_engine_id, remote_metadata, requests, selection_index_offset)
 
+    def _qsa_total_kv_heads(self, local_heads: int, remote_heads: int, remote_tp_size: int) -> int:
+        return self.num_key_value_heads or self._infer_total_num_kv_heads(
+            local_heads, remote_heads, 1, 1, remote_tp_size, 1, 1, None
+        )
+
     @override
     def _build_remote_transfer_layout(self, remote_metadata: MooncakeTransferMetadataGroups):
         if remote_metadata.pcp_size != 1 or remote_metadata.dcp_size != 1:
@@ -627,8 +632,8 @@ class _QSAHiSparsePullThread(_HiSparsePullThread):
                 if not self.kv_cache_config.kv_cache_groups[self.group_indices[local]].host_resident:
                     continue
                 spec = cast(FullAttentionSpec, self.kv_cache_specs[self.spec_indices[local]])
-                total = self.num_key_value_heads or self._infer_total_num_kv_heads(
-                    spec.num_kv_heads, pp.block_shapes[remote][0][0], 1, 1, remote_metadata.tp_size, 1, 1, None
+                total = self._qsa_total_kv_heads(
+                    spec.num_kv_heads, pp.block_shapes[remote][0][0], remote_metadata.tp_size
                 )
                 for tp in (self.tp_size, remote_metadata.tp_size):
                     if max(tp, total) % min(tp, total):
@@ -662,8 +667,7 @@ class _QSAHiSparsePullThread(_HiSparsePullThread):
         if local_heads == remote_heads:
             partition = (0, 0, local_heads)
         else:
-            # The side with multiple heads per rank has no replicas.
-            total = local_heads * self.tp_size if local_heads > 1 else remote_heads * remote_tp_size
+            total = self._qsa_total_kv_heads(local_heads, remote_heads, remote_tp_size)
             dst, dst_end = self._get_head_interval(self.tp_rank, self.tp_size, total)
             src, src_end = self._get_head_interval(remote_tp_rank, remote_tp_size, total)
             start = max(src, dst)
@@ -874,11 +878,11 @@ class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
 
         for group in device_groups:
             for name in group.layer_names:
+                # Validate the Indexer binding too, but keep its manager view for the original block stride.
                 kv_cache = getattr(context.get(name), "kv_cache", None)
                 parts = as_kv_cache_tensors(kv_cache) if kv_cache is not None else ()
                 if not parts or any(part.numel() == 0 for part in parts):
                     raise RuntimeError(f"QSA HiSparse P/D requires bound KV views for layer {name!r}")
-                # Both transports expand manager blocks into Indexer pages and need the original block stride.
                 if group.role != "hisparse_indexer":
                     caches[name] = parts
 
@@ -954,8 +958,9 @@ class _MemFabricPushWorker(_MemFabricTransport, MooncakePushConnectorWorker):
             for name in local_layers.intersection(pp.hisparse_host_layers):
                 spec = self.kv_cache_specs[self.layer_name_to_spec_index[name]]
                 if isinstance(spec, FullAttentionSpec):
+                    # Multi-head TP1 to TP1 transfers are tracked separately in #27103.
                     if self.tp_size == remote.tp_size and spec.num_kv_heads != 1:
-                        raise ValueError("Equal-TP HiSparse Push requires a single KV head per partition")
+                        raise ValueError("Equal-TP HiSparse Push with multiple KV heads per rank is not yet supported")
                     local = self.transfer_metadata
                     src, dst = self._layer_indices[name], pp.layer_name_to_index[name]
                     tokens = local.layer_block_sizes[src] // local.block_size_scales[src][0]

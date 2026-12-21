@@ -529,7 +529,8 @@ QSA_TP_CASES = [
 
 
 @pytest.mark.parametrize("prefill_tp,decode_tp,total_heads", QSA_TP_CASES)
-def test_qsa_pull_splits_and_merges_kv_heads(prefill_tp, decode_tp, total_heads):
+@pytest.mark.parametrize("use_model_heads", [True, False])
+def test_qsa_pull_splits_and_merges_kv_heads(prefill_tp, decode_tp, total_heads, use_model_heads):
     local_heads, remote_heads = max(1, total_heads // decode_tp), max(1, total_heads // prefill_tp)
     # [K/V, page, head, token]. Leave one extra head as padding after each page.
     planes = np.arange(2 * 2 * (total_heads + 1) * 3, dtype=np.uint32).reshape(2, 2, total_heads + 1, 3)
@@ -538,7 +539,7 @@ def test_qsa_pull_splits_and_merges_kv_heads(prefill_tp, decode_tp, total_heads)
     thread = make_thread(
         thread_cls=_QSAHiSparsePullThread,
         tp_size=decode_tp,
-        num_key_value_heads=total_heads,
+        num_key_value_heads=total_heads if use_model_heads else 0,
         kv_cache_specs=[replace(make_full_spec(3, local_heads), head_size=2, head_size_v=2)],
         block_shapes=[[(local_heads, 3, 4)]],
         block_lens=[[page_bytes]],
