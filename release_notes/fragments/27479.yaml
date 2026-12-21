@@ -1,4 +1,0 @@
-pr: 27479
-entries:
-  - category: hardware
-    text: Added a vLLM-Ascend hardware overlay for qwen4-35b-a3b — measured launch configuration (launch arguments, environment, image pin) captured from a live deployment via the platform collection flow.
