@@ -92,6 +92,25 @@ def get_domain_groups() -> DomainGroups:
     return groups
 
 
+def destroy_domain_groups() -> None:
+    """Destroy the island/lane communicators registered by this module.
+
+    Called from ``destroy_ascend_model_parallel``: HCCL communicators are a
+    finite driver resource and stale ones poison subsequent group
+    initialization (EI0015), so none may outlive the engine. A single-domain
+    EP owns no communicator of its own (its island is the framework EP group,
+    which the model parallel teardown handles), so only the groups created
+    through ``dist.new_group`` are destroyed here.
+    """
+    for groups in list(_DOMAIN_GROUPS.values()):
+        if groups.ep_size > DOMAIN_SIZE:
+            if groups.island is not None:
+                dist.destroy_process_group(groups.island)
+            if groups.link is not None:
+                dist.destroy_process_group(groups.link)
+    _DOMAIN_GROUPS.clear()
+
+
 @dataclass(frozen=True, slots=True)
 class DomainEPCombineMetadata(MoEMC2CombineMetadata):
     transport: DomainTransport = field(kw_only=True)
