@@ -1,0 +1,7 @@
+pr: 27564
+entries:
+  - category: bugfix
+    text: >-
+      Fixed a startup error on Ascend when loading native Kimi K3 and K3.1
+      checkpoints with packed MXFP4 weights. Automatic quantization detection
+      now preserves the checkpoint's compressed-tensors format.
