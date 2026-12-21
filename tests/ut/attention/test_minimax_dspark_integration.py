@@ -48,6 +48,9 @@ def selector_runtime(monkeypatch):
     runtime.select = namespace["_validate_flash_attn_backend"]
     runtime.backends = backends
     runtime.config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=["MiniMaxM3SparseForConditionalGeneration"])
+        ),
         parallel_config=SimpleNamespace(
             pipeline_parallel_size=1, prefill_context_parallel_size=1, decode_context_parallel_size=1
         ),
@@ -87,3 +90,12 @@ def test_flash_draft_selection(selector_runtime, architecture, dtype, model_type
     r.config.speculative_config.target_model_config.hf_text_config.model_type = model_type
     r.selector.dtype = dtype
     assert r.select((False, False, False), r.selector)
+
+
+def test_flash_draft_selection_preserves_physical_pcp_when_selector_clears_use_pcp(selector_runtime):
+    r = selector_runtime
+    r.config.parallel_config.prefill_context_parallel_size = 4
+    r.selector.use_pcp = False
+    assert r.select((False, False, False), r.selector)
+    r.selector.use_pcp = True
+    assert not r.select((False, False, False), r.selector)

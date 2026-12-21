@@ -15,7 +15,9 @@ from vllm_ascend.worker.v2.model_states.mamba_hybrid import _partition_gdn_group
 
 def make_builder():
     builder = AscendGDNRecoverSSMMetadataBuilder.__new__(AscendGDNRecoverSSMMetadataBuilder)
-    builder._context = object()
+    builder.layer_names = []
+    builder.vllm_config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context={}))
+    builder._context = SimpleNamespace(layer_caches=[])
     builder.spec_state_indices_tensor = torch.full((4, 8), -99, dtype=torch.int32)
     builder.mamba_aligned_state_indices = torch.tensor([[4], [6], [8]], dtype=torch.int32)
     builder.graph_state_updater = GDNGraphStateUpdater()
@@ -76,7 +78,9 @@ def test_no_mixed_rows():
 def test_share_only_compatible_full_decodes():
     def group(name, spec):
         builder = make_builder()
-        return SimpleNamespace(get_metadata_builder=lambda _: builder, layer_names=[name], kv_cache_spec=spec)
+        return SimpleNamespace(
+            get_metadata_builder=lambda _: builder, metadata_builders=[builder], layer_names=[name], kv_cache_spec=spec
+        )
 
     groups = [[group("a", 1)], [group("b", 1)], [group("c", 2)]]
     assert not _partition_gdn_groups(groups)[1]
