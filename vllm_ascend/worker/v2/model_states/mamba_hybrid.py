@@ -551,6 +551,7 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
 
         num_accepted_tokens = None
         num_decode_draft_tokens_cpu = None
+        exact_decode_lengths = False
         num_scheduled_spec_tokens = self.vllm_config.num_scheduled_spec_tokens
         # PCP local SFA rows can repeat or omit requests. Only the global
         # Mamba pass consumes the per-request draft counts retained by vLLM #75226.
@@ -584,6 +585,12 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
                 if np.all(padded_query_lens == expected_query_len):
                     num_decode_draft_tokens_np[input_batch.num_reqs :] = padded_query_lens - 1
             num_decode_draft_tokens_cpu = torch.from_numpy(num_decode_draft_tokens_np)
+            exact_decode_lengths = (
+                getattr(input_batch, "has_exact_decode_lengths", False) is True
+                and pcp_context is None
+                and cudagraph_mode == CUDAGraphMode.FULL
+                and bool(spec_decode_mask.all())
+            )
 
         if self.mamba_prefix_caching:
             mamba_group_ids, _ = self._get_mamba_group_info(kv_cache_config)
@@ -657,14 +664,7 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
             dcp_local_seq_lens=input_batch.dcp_local_seq_lens,
             parallel_config=self.vllm_config.parallel_config,
             seq_lens_np=input_batch.seq_lens_np,
-            has_exact_decode_lengths=(
-                getattr(input_batch, "has_exact_decode_lengths", False) is True
-                and not for_capture
-                and pcp_context is None
-                and cudagraph_mode == CUDAGraphMode.FULL
-                and num_decode_draft_tokens_cpu is not None
-                and bool((num_decode_draft_tokens_np[: input_batch.num_reqs] >= 0).all())
-            ),
+            has_exact_decode_lengths=exact_decode_lengths,
             positions=input_batch.positions,
             attn_state=input_batch.attn_state,
             model_specific_attn_metadata=self.with_idle_dp_attn_metadata(model_specific_metadata),
