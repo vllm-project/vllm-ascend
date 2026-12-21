@@ -27,10 +27,10 @@
 # ----------------------------------------------------------------------------------
 
 # ** File: platform/patch_layerwise_load.py **
-# Target: vLLM main Scheduler.update_from_output (EngineCore).
+# Target: Scheduler.update_from_output and _handle_invalid_blocks (EngineCore).
 # Why: running layerwise reads may have no synchronous load record.
-# How: reconstruct affected suffixes from grouped AscendStore worker
-#      metadata and reuse native synchronous KV failure recovery.
+# How: consume grouped worker reports directly, evict dependent suffixes
+#      and reuse the scheduler's failure policy on main and 99330f3.
 # Related PR: https://github.com/vllm-project/vllm/issues/76149 (RFC)
 # Future plan: remove when vLLM accepts grouped load failures directly.
 #
