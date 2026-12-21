@@ -1470,3 +1470,76 @@ def test_commit_window_uses_device_path(
         )
     record_property("commit_kernel", kernel_name)
     record_property("spec_query_len", span)
+
+
+@pytest.mark.parametrize("tp,window", [(16, 4), (8, 8), (8, 4), (16, 8)])
+@pytest.mark.skip_global_cleanup
+@torch.inference_mode()
+def test_kda_rank_major_verify(tp, window):
+    """Replay the same graph with different pages, QKV, lengths and padding."""
+    if not torch.npu.is_available():
+        pytest.skip("requires an Ascend NPU")
+    torch.manual_seed(1947)
+    tokens = 2 * window
+    qkv = torch.randn(1, tokens, 288, 128, device="npu", dtype=torch.bfloat16)
+    q, k, v = qkv.chunk(3, dim=2)
+    gate = torch.randn_like(q)
+    beta = torch.randn(1, tokens, 96, device="npu", dtype=q.dtype)
+    state = torch.randn(3, 96, 128, 128, device="npu") * 0.02
+    saved = state.clone()
+    offsets = torch.tensor([0, window, tokens], device="npu", dtype=torch.int32)
+    pages = torch.tensor([1, 2], device="npu", dtype=torch.int32)
+    a_log = torch.zeros(96, device="npu")
+    bias = torch.zeros(96 * 128, device="npu")
+    token_major = torch.zeros_like(v)
+    packed = torch.empty(tp, tokens, 96 // tp, 128, device="npu", dtype=q.dtype)
+
+    def records():
+        correction = torch.zeros(2, 96, window, 128, device="npu")
+        kg = torch.zeros(2, 96, window, 256, device="npu", dtype=q.dtype)
+        return correction, kg, torch.zeros_like(correction), torch.zeros_like(correction)
+
+    ref, actual = records(), records()
+
+    def run(out, buffers, rank_major):
+        correction, kg, decay, key = buffers
+        kda_recoverssm_verify(
+            q,
+            k,
+            v,
+            gate,
+            beta,
+            a_log,
+            bias,
+            -5.0,
+            state,
+            correction,
+            kg,
+            offsets,
+            pages,
+            window,
+            out=out,
+            decay_cache=decay,
+            normalized_key_cache=key,
+            rank_major_out=rank_major,
+        )
+
+    run(packed, actual, True)
+    torch.npu.synchronize()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        run(packed, actual, True)
+    for page, length in [(2, window), (2, 2), (0, window), (2, 0), (2, window)]:
+        qkv.normal_()
+        offsets[2:].fill_(window + length)
+        pages[1:].fill_(page)
+        token_major.zero_()
+        packed.fill_(float("nan"))
+        for tensor in (*ref, *actual):
+            tensor.zero_()
+        run(token_major, ref, False)
+        graph.replay()
+        torch.testing.assert_close(packed, token_major.view(tokens, tp, 96 // tp, 128).transpose(0, 1), atol=0, rtol=0)
+        for observed, expected in zip(actual, ref):
+            torch.testing.assert_close(observed, expected, atol=0, rtol=0)
+        torch.testing.assert_close(state, saved, atol=0, rtol=0)

@@ -1213,3 +1213,20 @@ def test_kda_forward_preserves_core_override():
     torch.testing.assert_close(norm_input, torch.ones(1, 2, 1, 2))
     torch.testing.assert_close(owner_gate, gate[:2])
     assert attention.o_norm.forward_oot.call_args.kwargs["out"] is output
+
+
+@pytest.mark.parametrize("valid", [0, 2, 4])
+def test_kda_output_send_buffer_preserves_live_heads_and_zeros_padding(valid):
+    layout = common_projection.KDAInputProjectionTPLayout(SimpleNamespace(world_size=16), 96, 128)
+    core = torch.randn(1, 4, 96, 128, dtype=torch.bfloat16)
+    expected = core.clone()
+    expected[:, valid:] = 0
+    core[:, valid:] = float("nan")
+    owner = core[:, :valid] if valid else None
+    send, count = projection_module._kda_output_send_buffer(owner, core, layout)
+    assert count == valid
+    assert send.is_contiguous()
+    torch.testing.assert_close(send, expected.view(4, 16, 6, 128).transpose(0, 1), atol=0, rtol=0)
+    direct, count = projection_module._kda_output_send_buffer(send, core, layout)
+    assert count == 4
+    assert direct.data_ptr() == send.data_ptr()
