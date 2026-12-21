@@ -150,9 +150,10 @@ class TestCaMem(PytestBase):
         assert ptr not in allocator.pointer_to_data
         assert data.cpu_backup_tensor is None
 
+    @patch("vllm_ascend.device_allocator.camem.torch.accelerator.empty_cache")
     @patch("vllm_ascend.device_allocator.camem.unmap_and_release")
     @patch("vllm_ascend.device_allocator.camem.memcpy")
-    def test_sleep_offload_and_discard(self, mock_memcpy, mock_unmap):
+    def test_sleep_offload_and_discard(self, mock_memcpy, mock_unmap, mock_empty_cache):
         allocator = CaMemAllocator.get_instance()
 
         # prepare allocation， one tag match，one not match
