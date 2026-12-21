@@ -455,16 +455,28 @@ class AscendRoutedExperts(RoutedExperts, WeightReloadValidator):  # type: ignore
             draft_model_config.draft_moe_quant_type = self.quant_type
 
     def validate_weight_reload(self, prefix: str = "", preserved: Sequence[str] = ()) -> None:
+        # A layerwise copy updates the shared slot only. The next prefetch
+        # would overwrite it with the previous checkpoint's host bytes.
+        for name in ("w13_weight", "w2_weight"):
+            if getattr(self._parameters.get(name), "_mxfp4_prefetched", False):
+                raise NotImplementedError(f"Cannot reload prefetched MXFP4 expert weights: {self.layer_name}.{name}")
         if not hasattr(getattr(self, "w13_weight", None), "_mxfp4_nz"):
             return
         # The direct checkpoint view aliases NZ bytes. Every local shard must
         # be overwritten before the entire parameter can be converted from ND.
+        config = self.moe_config
+        hidden = config.hidden_dim_unpadded or config.hidden_dim
+        intermediate = config.intermediate_size
+        if not config.tp_shard_with_padding:
+            local_size = config.intermediate_size_per_partition_unpadded or config.intermediate_size_per_partition
+            intermediate = local_size * config.moe_parallel_config.tp_size
+        group_size = self.quant_method.quant_method.group_size
         missing = (1 << self.local_num_experts) - 1
         pending = {
-            self.w13_weight: {"w1": missing, "w3": missing},
-            self.w13_weight_scale: {"w1": missing, "w3": missing},
-            self.w2_weight: {"w2": missing},
-            self.w2_weight_scale: {"w2": missing},
+            self.w13_weight: ((intermediate, hidden // 2), {"w1": missing, "w3": missing}),
+            self.w13_weight_scale: ((intermediate, hidden // group_size), {"w1": missing, "w3": missing}),
+            self.w2_weight: ((hidden, intermediate // 2), {"w2": missing}),
+            self.w2_weight_scale: ((hidden, intermediate // group_size), {"w2": missing}),
         }
         if preserved:
             for name, param in self.named_parameters(prefix=prefix, recurse=False):
@@ -482,22 +494,33 @@ class AscendRoutedExperts(RoutedExperts, WeightReloadValidator):  # type: ignore
         expert_id: int,
         return_success: bool = False,
     ) -> bool | None:
-        loaded = super().weight_loader(param, loaded_weight, weight_name, shard_id, expert_id, return_success=True)
         pending = self.__dict__.get("_mxfp4_reload_shards")
-        if loaded and pending is not None and param in pending:
-            # The upstream loader accepts an entire stack or one expert.
-            # A repeated expert in a later transfer chunk must count only once.
-            if loaded_weight.ndim == 3 and loaded_weight.shape[0] == param.shape[0]:
-                pending[param][shard_id] = 0
+        tracked = pending.get(param) if pending is not None else None
+        if tracked is not None:
+            # The upstream loader narrows padded destinations and can report
+            # success for a short projection. Check the unsharded input first.
+            shape, _ = tracked
+            if loaded_weight.shape not in (shape, (self.local_num_experts, *shape)):
+                raise ValueError(
+                    f"MXFP4 direct reload: {weight_name} {shard_id} for expert {expert_id} expected "
+                    f"{shape} or {(self.local_num_experts, *shape)}, got {tuple(loaded_weight.shape)}"
+                )
+        loaded = super().weight_loader(param, loaded_weight, weight_name, shard_id, expert_id, return_success=True)
+        if loaded and tracked is not None:
+            _, shards = tracked
+            if loaded_weight.ndim == 3:
+                shards[shard_id] = 0
             else:
                 slot = self._map_global_expert_id_to_local_expert_id(expert_id)
-                pending[param][shard_id] &= ~(1 << slot)
+                shards[shard_id] &= ~(1 << slot)
         return loaded if return_success else None
 
     def validate_mxfp4_reload(self) -> None:
         pending = self.__dict__.pop("_mxfp4_reload_shards")
         for name, param in self.named_parameters(recurse=False):
-            for shard, missing in pending.get(param, {}).items():
+            if param not in pending:
+                continue
+            for shard, missing in pending[param][1].items():
                 if missing:
                     raise RuntimeError(
                         f"MXFP4 direct reload: {self.layer_name}.{name} is missing {shard} for local expert "

@@ -1817,16 +1817,19 @@ class TestNPUWorkerWeightUpdate(TestBase):
         layer.layer_name = "model.experts"
         layer.local_num_experts = 2
         layer.quant_config = layer.shared_expert_online_loader = None
-        layer.quant_method = SimpleNamespace()
+        layer.quant_method = SimpleNamespace(quant_method=SimpleNamespace(group_size=32))
         layer.expert_map_manager = SimpleNamespace(
             num_fused_shared_experts=0, map_global_to_local=(-1, 0, -1, 1).__getitem__
         )
         layer.moe_config = SimpleNamespace(
             num_experts=4,
+            hidden_dim_unpadded=64,
+            intermediate_size=128,
+            intermediate_size_per_partition_unpadded=64,
             is_act_and_mul=True,
             tp_rank=0,
             tp_shard_with_padding=False,
-            moe_parallel_config=SimpleNamespace(tp_size=1),
+            moe_parallel_config=SimpleNamespace(tp_size=2),
         )
         for proj, rows in (("w13", 128), ("w2", 64)):
             for suffix, cols in (("weight", 32), ("weight_scale", 2)):
@@ -1849,12 +1852,29 @@ class TestNPUWorkerWeightUpdate(TestBase):
         engine.start_weight_update.assert_not_called()
 
         worker.model_config.sleep_preserve_parameter_names = ["*.embed_tokens.weight"]
+        engine.update_weights.side_effect = lambda info: layer.weight_loader(**info)
+        for name, shard, shape in (
+            ("w2_weight", "w2", (64, 32)),
+            ("w13_weight_scale", "w3", (128, 1)),
+            ("w13_weight", "w1", (1, 128, 32)),
+        ):
+            worker.start_weight_update()
+            param = getattr(layer, name)
+            payload = torch.ones(shape, dtype=param.dtype)
+            with self.assertRaisesRegex(ValueError, f"{name} {shard}.*expected"):
+                worker.update_weights(
+                    dict(param=param, loaded_weight=payload, weight_name=name, shard_id=shard, expert_id=1)
+                )
+            self.assertFalse(param.any())
+            self.assertTrue(worker.has_incomplete_weight_update())
+
         for duplicate in (("w2_weight", "w2"), ("w13_weight", "w3"), ("w13_weight_scale", "w1"), None):
             worker.start_weight_update()
             for expert_id in (1, 3):
                 for name, param in layer.named_parameters():
                     for shard in ("w1", "w3") if name.startswith("w13") else ("w2",):
-                        payload = torch.ones(64, param.shape[-1], dtype=param.dtype)
+                        shape = (64, 2 * param.shape[-1]) if shard == "w2" else (128, param.shape[-1])
+                        payload = torch.ones(shape, dtype=param.dtype)
                         slot = 1 if (name, shard) == duplicate else expert_id
                         layer.weight_loader(param, payload, name, shard, slot)
             if duplicate:
