@@ -494,6 +494,19 @@
 #    Future Plan:
 #       Remove when all vLLM versions supported by this branch include #71191.
 #
+# ** 17b. File: platform/patch_token_budget.py**
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   1. `vllm.renderers.online_renderer.OnlineRenderer.{__init__,render_chat,render_completion,render_responses}`
+#    Why:
+#       Clamping output to the remaining context can leave no room for drafts.
+#    How:
+#       Apply the v0.31 input limit after rendering. Reserve draft slots for
+#       the current step and, with async scheduling, one pending verification.
+#    Related PR:
+#       https://github.com/vllm-project/vllm/pull/57035
+#    Future Plan:
+#       Drop after 0.34.0 and propose opt-in validation upstream if needed.
+#
 # ** 18. File: platform/patch_speculative_config.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.config.speculative.SpeculativeConfig.hf_config_override`
