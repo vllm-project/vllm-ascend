@@ -62,9 +62,9 @@ For SFA models, `MooncakeLayerwiseConnector` can transfer the contiguous packed 
 
 For FP8 main and indexer caches, configure both P and D with `--kv-cache-dtype fp8 --attention_config.indexer_kv_dtype fp8`. Both ends must use matching cache layouts. This path requires main and indexer components to share one KV cache group with the same block-size scale. Noncontiguous packed main caches, TurboQuant, and DCP-replicated indexer layouts with different component block-size scales remain unsupported, except for the opt-in final-prefill export path below.
 
-With `kv_connector_extra_config.final_prefill_export`, a `MooncakeConnectorV1` producer can convert packed SFA pages into the decode cache format (`c8_to_tq4`, `bf16_to_tq4`, or `bf16_to_c8`). The producer must be eager, PCP=DCP=1, and the destination must publish the expected byte ABI for the selected mode. The exporter alternates two registered staging buffers and reuses a buffer only after its synchronous write returns. Conversion failures raise and drain the source pages; the path never silently degrades to a same-dtype copy. Same-dtype transfers keep the existing path.
+With `kv_connector_extra_config.final_prefill_export`, the exporting `MooncakeConnectorV1` child (bare, or inside `MultiConnector` when PP=1 and speculative decoding is off) can convert packed SFA pages into the decode cache format (`c8_to_tq4`, `bf16_to_tq4`, or `bf16_to_c8`). The producer must be eager, PCP=DCP=1, and the destination must publish the expected byte ABI for the selected mode. The exporter alternates two registered staging buffers and reuses a buffer only after its synchronous write returns. Conversion failures raise and drain the source pages; the path never silently degrades to a same-dtype copy. Same-dtype transfers keep the existing path.
 
-This transfer path still requires end-to-end validation on Ascend hardware, including configurations that combine it with `AscendStoreConnector` through `MultiConnector`.
+This path was validated on Ascend hardware on 2026-12-17 (follow-up `c111d1033`): P/D export over PD is non-empty for the miss, producer-pool-hit + cold decode, and producer-hit + decode-prefix paths; a 42K pool workload completed 30/30 with **32.1%** external pool hits on the standalone DRAM backend and **44.6%** with the embedded backend plus SSD offload (`Failed to put=0`). `MultiConnector` with `AscendStoreConnector` is supported on the producer. A DRAM pool requires merging `fabric_memory.max_capacity` into `ASCEND_GLOBAL_RESOURCE_CONFIG` and setting `ASCEND_ENABLE_USE_FABRIC_MEM=1` on A3; the first request after worker startup can race and retry after workers are ready. PD clients must send `do_remote_decode=true` and forward `kv_transfer_params`; a prefill that ends on EOS (`FINISHED_STOPPED`) is exported too, and `max_tokens=1` clients should set `ignore_eos`.
 
 #### Mooncake V2 Layerwise Push Connector
 
@@ -87,7 +87,7 @@ set `use_layerwise` in the Mooncake child's `kv_connector_extra_config`.
 
 Use
 `examples/disaggregated_prefill_v1/load_balance_proxy_layerwise_server_example.py`
-as the proxy. This experimental path supports PCP/TP routing and PP layer
+as the proxy. This V2 layerwise push transfers raw KV pages and does not perform the C8→TQ4 conversion; heterogeneous export must use the final-prefill export path above. This experimental path supports PCP/TP routing and PP layer
 lookup. KVPP can be enabled on P for supported MLA/SFA models with DCP=1 on P.
 Each target layer's persistent owner supplies the layer to every D worker that
 holds it. With DCP on D, the Push transfer selects the destination's token
