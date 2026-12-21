@@ -141,8 +141,11 @@ class _Arr:
 def _load_fused_eh_norm(tl_obj: _FakeTL | None = None, kernel_mock: Any = None):
     tl = tl_obj if tl_obj is not None else _FakeTL()
 
+    captured_jit_kwargs: dict[str, dict[str, Any]] = {}
+
     def _jit(*jit_args, **jit_kwargs):
         def _wrap(fn):
+            captured_jit_kwargs[fn.__name__] = dict(jit_kwargs)
             if kernel_mock is not None and fn.__name__ == "_fused_eh_norm_kernel":
                 return kernel_mock
 
@@ -178,6 +181,7 @@ def _load_fused_eh_norm(tl_obj: _FakeTL | None = None, kernel_mock: Any = None):
     src = _SRC_PATH.read_text(encoding="utf-8").replace("from vllm.triton_utils import tl, triton", "")
     ns: dict[str, Any] = {"torch": torch, "tl": tl, "triton": triton, "range": _triton_range}
     exec(compile(src, str(_SRC_PATH), "exec"), ns)
+    ns["_captured_jit_kwargs"] = captured_jit_kwargs
     return ns, tl
 
 
@@ -285,3 +289,9 @@ def test_fused_eh_norm_kernel_uses_int64_token_offsets_and_grid_stride():
     # Out offset at tok=131072 with out_stride=16384 must be +2**31, never -2**31.
     assert 131072 * 16384 in offsets_seen, f"int32 overflow detected: {offsets_seen}"
     assert all(off >= 0 for off in offsets_seen), f"negative wrapped offset: {offsets_seen}"
+
+
+def test_fused_eh_norm_do_not_specialize_covers_runtime_strides_and_len():
+    ns, _ = _load_fused_eh_norm()
+    dns = set(ns["_captured_jit_kwargs"]["_fused_eh_norm_kernel"].get("do_not_specialize") or ())
+    assert {"embeds_stride", "prev_stride", "out_stride", "num_tokens"}.issubset(dns)
