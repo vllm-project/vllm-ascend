@@ -392,10 +392,14 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
         --max-num-seqs 64 \
         --max-num-batched-tokens 8192 \
         --gpu-memory-utilization 0.9 \
+        --enable-prefix-caching \
+        --prefix-match-unit 128 \
+        --async-scheduling \
+        --mamba-ssm-cache-dtype bfloat16 \
         --enforce-eager \
-        --speculative-config '{"method":"mtp","num_speculative_tokens":3}' \
+        --speculative-config '{"method":"mtp","num_speculative_tokens":3,"enforce_eager":true}' \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":false}' \
-        --additional-config '{"multistream_overlap_shared_expert":true,"enable_fused_mc2":0,"ascend_compilation_config":{"enable_static_kernel":true,"enable_super_kernel":false}}' \
+        --additional-config '{"enable_flashcomm1":true,"enable_cpu_binding":true,"enable_prefill_mc2":false,"enable_fused_mc2":0,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":true,"ascend_compilation_config":{"fuse_norm_quant":false}}' \
         --kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":33610,"kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":1,"pp_size":2},"decode":{"dp_size":2,"tp_size":1,"pp_size":1}}}'
     ```
 
@@ -449,10 +453,13 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
         --max-num-seqs 32 \
         --max-num-batched-tokens 8192 \
         --gpu-memory-utilization 0.9 \
+        --no-enable-prefix-caching \
+        --async-scheduling \
+        --mamba-ssm-cache-dtype bfloat16 \
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
-        --speculative-config '{"method":"mtp","num_speculative_tokens":3}' \
+        --speculative-config '{"method":"mtp","num_speculative_tokens":3,"enforce_eager":false}' \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
-        --additional-config '{"multistream_overlap_shared_expert":true,"enable_fused_mc2":0,"ascend_compilation_config":{"enable_static_kernel":true,"enable_super_kernel":false}}' \
+        --additional-config '{"enable_flashcomm1":true,"enable_cpu_binding":true,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":true,"scheduler_config":{"recompute_scheduler_enable":true},"ascend_compilation_config":{"fuse_norm_quant":false,"enable_npugraph_ex":true,"enable_static_kernel":true,"enable_super_kernel":false}}' \
         --kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":33630,"kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":1,"pp_size":2},"decode":{"dp_size":2,"tp_size":1,"pp_size":1}}}'
     ```
 
@@ -490,7 +497,7 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
 
     - Prefill runs TP1 × PP2 × DP1 on devices `0,1` (`--max-num-seqs 64`), and Decode runs TP1 × PP1 × DP2 on devices `2,3` (`--max-num-seqs 32`), both with `--enable-expert-parallel`, `--max-model-len 1048576`, and `--max-num-batched-tokens 8192`.
     - Prefill uses `--enforce-eager`; Decode uses `FULL_DECODE_ONLY`.
-    - Both roles enable Model Runner V2, `VLLM_KV_CACHE_LAYOUT=BLHNC` (for per-head Mooncake transfer at TP1), `PYTORCH_NPU_ALLOC_CONF=pinned_mem_register:True`, Engram CPU offload (`dp_shared_memory=false` for Prefill and `true` for Decode), three-token MTP, shared expert multistream overlap (`multistream_overlap_shared_expert=true`), `enable_fused_mc2=0`, and `enable_static_kernel=true` (`enable_super_kernel=false`), with separate HCCL socket ranges (`63000-63099` / `63100-63199`) and buffer sizes (`512` / `768`). Both roles set `--limit-mm-per-prompt '{"image":{"count":35,"width":448,"height":448},"video":0}'`.
+    - Both roles enable Model Runner V2, `VLLM_KV_CACHE_LAYOUT=BLHNC` (for per-head Mooncake transfer at TP1), `PYTORCH_NPU_ALLOC_CONF=pinned_mem_register:True`, `--async-scheduling`, `--mamba-ssm-cache-dtype bfloat16`, Engram CPU offload (`dp_shared_memory=false` for Prefill and `true` for Decode), three-token MTP, `enable_flashcomm1`, `enable_cpu_binding`, `enable_shared_expert_dp`, `multistream_overlap_shared_expert`, and `fuse_norm_quant=false` (Decode also enables `recompute_scheduler_enable`, `enable_npugraph_ex`, and `enable_static_kernel=true` with `enable_super_kernel=false`), with separate HCCL socket ranges (`63000-63099` / `63100-63199`) and buffer sizes (`512` / `768`). Both roles set `--limit-mm-per-prompt '{"image":{"count":35,"width":448,"height":448},"video":0}'`.
     - Mooncake connects Prefill (`kv_producer`, port `33610`) and Decode (`kv_consumer`, port `33630`) via `MooncakeConnectorV2`.
 
 === "A3 series"
