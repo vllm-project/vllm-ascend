@@ -35,8 +35,21 @@ from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
 from vllm.v1.kv_cache_interface import KVCacheSpec, MLAAttentionSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
-from vllm_ascend.attention.context_parallel.sfa_dcp_utils import get_sfa_pcp_global_metadata
-from vllm_ascend.attention.utils import AscendCommonAttentionMetadata, has_requests_to_run_as_prefill
+from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
+    _index_select_kv_blocks,
+    as_byte_view,
+    build_sfa_dcp_compact_kv_metadata,
+    get_sfa_dcp_local_block_table,
+    get_sfa_dcp_max_local_block_table_cols,
+    get_sfa_pcp_global_metadata,
+)
+from vllm_ascend.attention.context_parallel.sharded_indexer import distributed_topk
+from vllm_ascend.attention.utils import (
+    AscendCommonAttentionMetadata,
+    KVCacheRuntimeShapes,
+    has_requests_to_run_as_prefill,
+    split_decodes_and_prefills,
+)
 from vllm_ascend.core.kv_cache_interface import (
     AscendIndexerKPoolTailSpec,
     AscendMLAAttentionSpec,
@@ -45,6 +58,7 @@ from vllm_ascend.core.kv_cache_interface import (
 from vllm_ascend.device.hardware_profile import AttentionBackendFamily, get_current_hardware_profile
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.ops.keypool import KeyPoolOp, build_keypool_op, symmetric_int8
+from vllm_ascend.utils import is_pd_decode_recompute_scheduler_enabled
 
 # Below this many query rows per rank, keep every rank scoring the whole
 # batch: short batches spend more on the extra TP gather than the removed
@@ -956,12 +970,7 @@ class AscendIndexerKPoolTailMetadataBuilder(AttentionMetadataBuilder):
         else:
             is_prefilling = getattr(common_attn_metadata, "is_prefilling", None)
             has_prefill = bool(is_prefilling is not None and is_prefilling[:num_reqs].any())
-        decode_query_bound = (
-            safe_query_bound
-            if not has_prefill
-            and getattr(write_common, "max_query_len", self.block_size) <= safe_query_bound
-            else 0
-        )
+        decode_query_bound = safe_query_bound if not has_prefill and max_query_len <= safe_query_bound else 0
         return AscendIndexerKPoolTailMetadata(
             block_table=block_table,
             slot_mapping=slot_mapping,
@@ -1069,12 +1078,7 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
             raise ValueError(
                 f"GLM-Next KPool indexing supports NoPE queries only, got qk_rope_head_dim={qk_rope_head_dim}."
             )
-        parallel_config = vllm_indexer.vllm_config.parallel_config
-        if parallel_config.decode_context_parallel_size > 1:
-            raise NotImplementedError("GLM-Next KPool indexing does not support DCP.")
-
-        hardware = get_current_hardware_profile()
-        if hardware.attention_backend_family is AttentionBackendFamily.COMPATIBILITY:
+        if get_current_hardware_profile().attention_backend_family is AttentionBackendFamily.COMPATIBILITY:
             raise NotImplementedError("KPool sparse attention requires Ascend A2, A3 or A5.")
         self.n_head: int = vllm_indexer.n_head
         self.head_dim: int = vllm_indexer.head_dim
@@ -1119,6 +1123,7 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
             compress_gate=self.index_kpool_compress_gate,
             compress_ape=self.index_kpool_compress_ape,
             k_norm=self.k_norm,
+            tail_cache=self.tail_cache,
         )
         self._init_cann_ops()
         self._head_weight_f32 = None
@@ -1285,7 +1290,7 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
             q_descale.masked_fill_(q_descale == 0, 1.0)
             quant_mode = 0
         else:
-            query, q_descale = self._symmetric_int8(query)
+            query, q_descale = symmetric_int8(query)
             quant_mode = 2
         return self._cann_pool_key_indexer(
             query, cache, weights, tails, q_descale=q_descale, k_descale=k_descale, quant_mode=quant_mode, **kwargs
