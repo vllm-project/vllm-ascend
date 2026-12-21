@@ -37,7 +37,7 @@ from vllm.triton_utils import HAS_TRITON
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.platform import NPUPlatform
-from vllm_ascend.utils import enable_sp, has_rope, is_vl_model
+from vllm_ascend.utils import enable_sp, has_rope, is_vl_model, vllm_version_is
 
 if HAS_TRITON:
     from vllm.model_executor.layers.rotary_embedding.mrope import triton_mrope
@@ -262,15 +262,25 @@ def rope_forward_oot(
     if HAS_TRITON:
         num_tokens = query.shape[0]
         if out_dtype == torch.float8_e4m3fn:
+            if num_tokens == 0:
+                return (
+                    torch.empty(query_shape, dtype=out_dtype, device=query.device),
+                    torch.empty(key_shape, dtype=out_dtype, device=key.device),
+                )
             query_width = query.numel() // num_tokens
             key_width = key.numel() // num_tokens
             if query_width % head_size != 0 or key_width % head_size != 0:
                 head_size = key_width
-                if query_width % head_size != 0:
+                if head_size == 0 or query_width % head_size != 0:
                     raise ValueError(
                         f"Cannot infer the FP8 RoPE head size from query_width={query_width}, key_width={key_width}"
                     )
             rotary_dim = min(rotary_dim, head_size)
+        if out_dtype is None:
+            # Ordinary Triton RoPE rotates its buffers in place. Copy them before calling
+            # the kernel to preserve inputs and honor the custom op's out-of-place schema.
+            query = query.clone(memory_format=torch.contiguous_format)
+            key = key.clone(memory_format=torch.contiguous_format)
         query, key = rope_forward_triton(
             query.view(num_tokens, -1, head_size),
             key.view(num_tokens, -1, head_size),
@@ -326,6 +336,8 @@ class AscendRotaryEmbedding(RotaryEmbedding):
         is_neox_style_override: bool | None = None,
         out_dtype: torch.dtype | None = None,
     ):
+        if offsets is not None:
+            raise NotImplementedError("Batched rotary embedding is currently not supported on NPU.")
         is_neox_style = self.is_neox_style
         if is_neox_style_override is not None:
             is_neox_style = is_neox_style_override
@@ -335,6 +347,10 @@ class AscendRotaryEmbedding(RotaryEmbedding):
             positions = torch.ops.vllm.all_gather(positions.contiguous(), 0, tp_group.world_size, tp_group.unique_name)
 
         if key is None:
+            if out_dtype == torch.float8_e4m3fn:
+                raise ValueError("float8_e4m3fn RoPE output requires a key tensor")
+            if out_dtype is not None:
+                raise NotImplementedError(f"Unsupported RoPE output dtype: {out_dtype}")
             dummy_key = (
                 torch.empty(query.shape[0], 0, self.head_size, dtype=query.dtype, device=query.device)
                 if HAS_TRITON
@@ -444,8 +460,20 @@ class AscendGemma4RotaryEmbedding(Gemma4RotaryEmbedding):
         base: float,
         is_neox_style: bool,
         dtype: torch.dtype,
+        scaling_factor: float = 1.0,
     ) -> None:
-        super().__init__(head_size, rotary_dim, max_position_embeddings, base, is_neox_style, dtype)
+        if vllm_version_is("0.35.0"):
+            super().__init__(head_size, rotary_dim, max_position_embeddings, base, is_neox_style, dtype)
+        else:
+            super().__init__(
+                head_size,
+                rotary_dim,
+                max_position_embeddings,
+                base,
+                is_neox_style,
+                dtype,
+                scaling_factor=scaling_factor,
+            )
         vllm_config = get_current_vllm_config()
         self.use_mtp = vllm_config.speculative_config and vllm_config.speculative_config.method == "mtp"
         _record_cos_sin_cache(self.cos_sin_cache)

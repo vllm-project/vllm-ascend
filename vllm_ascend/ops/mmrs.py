@@ -6,6 +6,7 @@
 # yet, so this is a temporary standalone implementation. Once the benefits
 # are confirmed, it will be moved into RowParallelLinear.
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
 import torch_npu
 from vllm.config import get_current_vllm_config
@@ -13,6 +14,7 @@ from vllm.forward_context import get_forward_context, is_forward_context_availab
 from vllm.logger import logger
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 
+from vllm_ascend.ascend_config import get_ascend_config, is_mega_moe_supported
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.common.ops.sequence_parallel import sp_reduce_scatter
@@ -54,8 +56,6 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
         # A custom op already owning the layer's communication (e.g.
         # fine-grained OTP) keeps ownership; this op only delegates to it.
         self._previous_op = layer.custom_op
-        backend = self.comm_group.device_group._get_backend(torch.device("npu"))
-        self.hcom = backend.get_hccl_comm_name(self.tp_rank)
         self._static_reason = self._find_static_reason()
         if self._static_reason is None:
             logger.info_once("Layer MMRS enabled for %s", self.prefix)
@@ -81,6 +81,10 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
         if weight is None or weight.ndim != 2 or weight.dtype != torch.bfloat16:
             return "requires unquantized BF16 projection weights"
         config = get_current_vllm_config()
+        # MegaMoe holds the device AI CPU (KFC) comm resources; a second MC2
+        # operator in this process fails HcclAllocComResourceByTiling (507018).
+        if get_ascend_config().enable_fused_mc2 and is_mega_moe_supported():
+            return "the fused MC2 MoE operator owns the AI CPU communication resources"
         # Pure decode nodes (PD-disaggregated kv_consumer) never see a
         # prefill batch, so the fused path could never fire.
         transfer = config.kv_transfer_config
@@ -99,10 +103,59 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
             return "hardware does not support the BF16 MM ReduceScatter kernel"
         return None
 
+    @property
+    def hcom(self) -> str:
+        """Current HCCL communicator name from the active TP device group."""
+        backend = self.comm_group.device_group._get_backend(torch.device("npu"))
+        hcom: str = backend.get_hccl_comm_name(self.tp_rank)
+        return hcom
+
+    @property
+    def enabled(self) -> bool:
+        """Whether static preconditions allow this op to own the SP ReduceScatter."""
+        return self._static_reason is None
+
+    def _can_direct_reduce_scatter(self, parallel_output: torch.Tensor, output: torch.Tensor) -> bool:
+        if parallel_output.ndim != 2 or parallel_output.shape[0] == 0:
+            return False
+        if parallel_output.shape[0] % self.tp_size != 0:
+            return False
+        if not output.is_contiguous() or output.dtype != parallel_output.dtype:
+            return False
+        if output.shape != (parallel_output.shape[0] // self.tp_size, parallel_output.shape[1]):
+            return False
+        device_communicator = getattr(self.comm_group, "device_communicator", None)
+        return getattr(device_communicator, "custom_reduce_scatter", None) is None
+
     def apply_impl(self, input_: torch.Tensor):
         if self._previous_op is not None:
             return self._previous_op.apply_impl(input_)
         return self.run(input_), self.bias if self.skip_bias_add else None
+
+    def apply_into(self, input_: torch.Tensor, output: torch.Tensor) -> torch.Tensor:
+        """Write the sharded projection directly into the caller-owned buffer.
+
+        Uses the fused MM+ReduceScatter path for eligible pure-prefill batches,
+        and writes ``dist.reduce_scatter_tensor`` straight into ``output`` for
+        aligned decode/mixed batches when no custom reduce-scatter is installed
+        to avoid an intermediate shard copy.
+        """
+        if self._previous_op is not None:
+            result, _ = self._previous_op.apply_impl(input_)
+            output.copy_(result)
+            return output
+        if self._can_fuse(input_):
+            output.copy_(self._run_fused(input_))
+            return output
+        assert self.quant_method is not None
+        input_parallel = self.get_input_parallel(input_)
+        bias = None if (self.tp_rank > 0 or self.skip_bias_add) else self.bias
+        parallel_output = self.quant_method.apply(self.layer, input_parallel, bias)
+        if self._can_direct_reduce_scatter(parallel_output, output):
+            dist.reduce_scatter_tensor(output, parallel_output.contiguous(), group=self.comm_group.device_group)
+            return output
+        output.copy_(sp_reduce_scatter(parallel_output))
+        return output
 
     def run(self, input_: torch.Tensor) -> torch.Tensor:
         # The only fused/fallback branch; every gate lives in _can_fuse and

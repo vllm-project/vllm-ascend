@@ -19,7 +19,7 @@
 
 NPU vs CPU routing is determined by directory convention, not decorators.
 See ``.github/workflows/scripts/select_tests.py`` and
-``.github/workflows/scripts/test_config.yaml`` for the routing rules.
+``.github/workflows/configs/test_config.yaml`` for the routing rules.
 
 All UTs run on CPU: mock ``torch_npu``/``torch.npu`` are installed when no
 NPU is available. 310P-specific tests live in ``tests/ut/_310p/`` but also
@@ -52,6 +52,9 @@ if not _npu_available:
     torch_npu.npu = MagicMock()  # type: ignore[attr-defined]
     torch_npu.npu_fusion_attention = MagicMock()  # type: ignore[attr-defined]
     torch_npu.npu_format_cast = MagicMock(side_effect=lambda weight, fmt, **kwargs: weight)  # type: ignore[attr-defined]
+    torch_npu.npu_top_k_top_p = MagicMock()  # type: ignore[attr-defined]
+    # Plain tensors report ACL_FORMAT_FRACTAL_ND.
+    torch_npu.get_npu_format = MagicMock(return_value=2)  # type: ignore[attr-defined]
     torch_npu._C = MagicMock()  # type: ignore[attr-defined]
     torch_npu._C._NPUTaskGroupHandle = MagicMock
     # Note: Assign missing attributes with values from real scenarios
@@ -137,6 +140,14 @@ if not _npu_available:
     except RuntimeError:
         pass
 
+    # Renaming the privateuse1 backend makes torch.accelerator resolve the
+    # accelerator to npu even though this torch is not linked against NPU.
+    # On a CPU runner with no accelerator that is the semantically correct
+    # answer anyway, and it keeps torch.compile (Dynamo's SymbolicStreamState
+    # queries torch.accelerator.current_stream() at trace start) from raising
+    # "PyTorch is not linked with support for npu devices".
+    torch.accelerator.is_available = lambda: False
+
     class _NpuStreamStub:
         """Minimal stream stub so record_event / wait_* work in CPU UTs."""
 
@@ -161,6 +172,8 @@ if not _npu_available:
     # Use the mock class so NPUGraph subclasses retain their Python methods.
     torch.npu.NPUGraph = MagicMock
     torch.npu.is_available = MagicMock(return_value=False)
+    # FakeTensor must not use the CPU allocation fallback as an NPU index.
+    torch.npu.is_initialized = MagicMock(return_value=False)
     torch.npu.Stream = _NpuStreamStub
     torch.npu.Event = MagicMock
     torch.npu.current_stream = MagicMock(return_value=_default_npu_stream)
@@ -286,6 +299,15 @@ if not _npu_available:
     torch.npu.is_current_stream_capturing = MagicMock(return_value=False)
     sys.modules["torch.npu"] = torch.npu
 
+    # TritonPlaceholder ships cdiv but not next_power_of_2, which host-side
+    # launch math reads; cpu-ut runs on the placeholder.
+    from vllm.triton_utils import triton as _triton
+
+    if not hasattr(_triton, "next_power_of_2"):
+        from vllm.utils.math_utils import next_power_of_2 as _next_power_of_2
+
+        _triton.next_power_of_2 = _next_power_of_2
+
 # Clean up any stale mock modules that may have been installed by
 # other test files (e.g., ascend_store/_mock_deps.py) which replace
 # real subpackages with MagicMock, breaking later imports.
@@ -326,7 +348,7 @@ def _reset_stream_globals_before_test():
 @pytest.fixture(autouse=True)
 def _mock_ascend_store_deps(request):
     # ascend_store code imports vllm_ascend helpers (AttentionLoadGate,
-    # get_attention_load_gate, reset_attention_gates, ...) which _mock_deps.py no longer
+    # get_attention_load_gate, reset_attention_load_gate, ...) which _mock_deps.py no longer
     # mocks globally (mutating the real modules leaked into other UTs). Mock them
     # per-test, scoped to the ascend_store tests only.
     if "distributed/ascend_store/" not in request.node.nodeid:
@@ -337,7 +359,7 @@ def _mock_ascend_store_deps(request):
     _pfx = "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store"
     with (
         patch(f"{_pfx}.layerwise.pool_worker.get_attention_load_gate"),
-        patch(f"{_pfx}.layerwise.pool_worker.reset_attention_gates", return_value=(MagicMock(), MagicMock())),
+        patch(f"{_pfx}.layerwise.pool_worker.reset_attention_load_gate", return_value=MagicMock()),
         patch(f"{_pfx}.layerwise.metadata.AttentionLoadGate", type("AttentionLoadGate", (), {})),
     ):
         yield

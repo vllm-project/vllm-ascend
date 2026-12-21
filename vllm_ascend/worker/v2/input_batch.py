@@ -16,14 +16,34 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 #
+from collections.abc import Sequence
 from dataclasses import dataclass, fields
+from typing import TypedDict
 
 import numpy as np
 import torch
+from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.ops.rotary_embedding import update_cos_sin
+from vllm_ascend.utils import vllm_version_is
+
+if not vllm_version_is("0.35.0"):
+    from vllm.model_executor.layers.mamba.checkpoint import align_mamba_prefill_checkpoints
+
+
+class _MambaPrefillCheckpointFields(TypedDict, total=False):
+    mamba_prefill_checkpoints: dict[int, dict[int, tuple[int, int]]] | None
+
+
+def mamba_prefill_checkpoint_fields(
+    scheduler_output: SchedulerOutput, req_ids: Sequence[str]
+) -> _MambaPrefillCheckpointFields:
+    if vllm_version_is("0.35.0"):
+        return {}
+    checkpoints = align_mamba_prefill_checkpoints(scheduler_output.mamba_prefill_checkpoints, req_ids)
+    return {"mamba_prefill_checkpoints": checkpoints}
 
 
 class AscendInputBuffers(InputBuffers):
@@ -61,9 +81,9 @@ class AscendInputBuffers(InputBuffers):
         # define seq_lens_np for easier calculation with numpy.
         self.seq_lens_np: np.ndarray = self.seq_lens_cpu.numpy()
 
-        # Logical query token count, scoped to _dummy_run before graph padding.
+        # Logical (request count, token count), scoped to PIECEWISE dummy execution.
         # None keeps the default layout for other dummy/capture paths.
-        self.dummy_num_tokens: int | None = None
+        self.dummy_batch_shape: tuple[int, int] | None = None
 
 
 @dataclass
@@ -87,17 +107,19 @@ class AscendInputBatch(InputBatch):
         input_buffers: AscendInputBuffers,
         max_query_len: int | None = None,
         is_padding: bool = True,
+        uniform_token_count: int | None = None,
+        is_prefill: bool = False,
     ) -> "AscendInputBatch":
         """Override the make_dummy method to calculate seq_lens_np."""
         # The incoming count includes graph padding. Save it for the model input
-        # views below, while building query metadata from the original scheduled
-        # count used for DP synchronization. Only _dummy_run supplies that override.
+        # views below, while building query metadata from the scheduled
+        # shape used for DP synchronization. execute_model scopes it to dummy forwards.
         # TODO: Remove this workaround once upstream dummy-batch preparation
         # preserves logical query lengths separately from graph padding.
         num_tokens_after_padding = num_tokens
-        if input_buffers.dummy_num_tokens is not None:
+        if input_buffers.dummy_batch_shape is not None:
             # PIECEWISE pads model inputs without adding scheduled queries.
-            num_tokens = input_buffers.dummy_num_tokens
+            num_reqs, num_tokens = input_buffers.dummy_batch_shape
             assert num_tokens <= num_tokens_after_padding
         input_batch = InputBatch.make_dummy(
             num_reqs,
@@ -105,6 +127,11 @@ class AscendInputBatch(InputBatch):
             input_buffers,
             max_query_len=max_query_len,
             is_padding=is_padding,
+            **(
+                {}
+                if vllm_version_is("0.35.0")
+                else {"uniform_token_count": uniform_token_count, "is_prefill": is_prefill}
+            ),
         )
         if num_tokens_after_padding != num_tokens:
             input_batch.num_tokens_after_padding = num_tokens_after_padding
@@ -114,17 +141,16 @@ class AscendInputBatch(InputBatch):
             input_batch.input_ids = input_buffers.input_ids[:num_tokens_after_padding]
             input_batch.positions = input_buffers.positions[:num_tokens_after_padding]
             input_batch.is_padding = input_buffers.is_padding[:num_tokens_after_padding]
-        base_tokens = num_tokens // num_reqs
-        num_extra = num_tokens % num_reqs
-        input_buffers.seq_lens_np[: num_reqs - num_extra] = base_tokens
-        input_buffers.seq_lens_np[num_reqs - num_extra : num_reqs] = base_tokens + 1
-        input_buffers.seq_lens_np[num_reqs:] = 0
-        seq_lens_np = input_buffers.seq_lens_np[:num_reqs]
+        # Main can reduce the number of active rows to preserve the uniform
+        # query length. Use the upstream schedule and zero the padded rows.
+        input_buffers.seq_lens_np[: input_batch.num_reqs] = input_batch.num_scheduled_tokens
+        input_buffers.seq_lens_np[input_batch.num_reqs :] = 0
+        seq_lens_np = input_buffers.seq_lens_np[: input_batch.num_reqs_after_padding]
         update_cos_sin(input_batch.positions)
         base_fields = {field.name: getattr(input_batch, field.name) for field in fields(InputBatch)}
         return cls(
             **base_fields,
             seq_lens_np=seq_lens_np,
-            attn_state=AscendAttentionState.DecodeOnly,
+            attn_state=AscendAttentionState.PrefillNoCache if is_prefill else AscendAttentionState.DecodeOnly,
             is_dummy=True,
         )

@@ -37,8 +37,8 @@ Router / proxy             Encoder / producer                    PD / consumer
 
 With caching enabled, Encoders GET embeddings from Store and encode on a
 miss, then publish through asynchronous PUT. Both cached and newly encoded
-outputs reach PD through EC P2P. Store is a shared cache for the Encoders;
-it does not forward requests between the proxy and PD.
+outputs reach PD through EC P2P. Store is a shared cache for the Encoders.
+It does not forward requests between the proxy and PD.
 
 ## Requirements
 
@@ -238,8 +238,8 @@ Store operation, use one of the earlier setups instead.
 ## 2. Start the Encoder and PD
 
 The commands below are a small functional example, not throughput tuning.
-The memory fractions and EC pool sizes must fit the selected model and device;
-increase the pool if concurrent image payloads do not fit. Use real model weights
+The memory fractions and EC pool sizes must fit the selected model and device.
+Increase the pool if concurrent image payloads do not fit. Use real model weights
 on both roles, not `--load-format dummy`, for output validation.
 
 Start E in its own terminal with the common environment and **one** transport
@@ -309,8 +309,8 @@ role; `ec_connector_extra_config` holds connector-specific options:
 | `push_wait_timeout_s` | Extra config, optional | Consumer wait for a matching push; default 60 seconds. |
 
 `--enable-mm-embeds` explicitly enables received-embedding inputs on PD.
-Cross-Encoder caching requires multimodal processor caching to remain enabled;
-the default already satisfies this requirement. Encoder TP/PP/DP must each be
+Cross-Encoder caching requires multimodal processor caching to remain enabled.
+The default already satisfies this requirement. Encoder TP/PP/DP must each be
 one; these example commands use TP=1 and the default PP=1, DP=1.
 
 For the single-worker example, PD listens for EC control requests on `19019`.
@@ -743,6 +743,6 @@ implement this guide's Mooncake EC routing contract.
 
 - [Upstream ECMooncakeConnector documentation PR #59196](https://github.com/vllm-project/vllm/pull/59196)
 - [Upstream cross-Encoder cache guide](https://github.com/vllm-project/vllm/blob/main/docs/features/cross_encoder_cache.md)
-- [Ascend encoder-cache CPU offload](encoder_cache_cpu_offload.md) for shared CPU-memory caching with `ECCPUConnector`
+- [Ascend encoder-cache offload](encoder_cache_offload.md) for shared CPU-memory caching with `ECCPUConnector`
 - [Mooncake PD disaggregation on one node](../../tutorials/features/pd_disaggregation_mooncake_single_node.md)
 - [Mooncake PD disaggregation across nodes](../../tutorials/features/pd_disaggregation_mooncake_multi_node.md)

@@ -25,11 +25,12 @@ name: CI Gate Refresh
 # repository context with a writable token, for same-repo and fork PRs
 # alike, so the actual re-run happens here.
 #
-# This workflow only reads the review-payload artifact produced by the
-# review-event job and talks to the GitHub API - it never checks out or
-# executes code from the PR, which keeps the write token out of reach of
-# untrusted input (the safe pull_request_target-style pattern; the script
+# This workflow never checks out or executes code from the PR (the script
 # comes from this repository's default branch, which a PR cannot alter).
+# The review payload is downloaded and consumed strictly as a data file
+# that refresh_ci_gate.py validates - it never enters this job's
+# environment. The script resolves the PR using the triggering run's
+# branch and SHA against open PRs in GitHub.
 
 on:
   workflow_run:
@@ -41,6 +42,7 @@ on:
 permissions:
   actions: write # POST the rerun endpoints for the pull_request run
   contents: read # checkout this repository's default branch for the script
+  pull-requests: read # the script reads the PR's head/base/author and files
 
 concurrency:
   # Key by head SHA so retrigger runs for the same commit collapse into a
@@ -61,23 +63,14 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Download review payload
+        # Consumed by refresh_ci_gate.py as a validated data file (see the
+        # workflow header); never exported into the environment.
         uses: actions/download-artifact@v4
         with:
           run-id: ${{ github.event.workflow_run.id }}
           name: ci-gate-refresh-${{ github.event.workflow_run.id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
-          path: payload
-
-      - name: Export review payload as env
-        run: |
-          python3 - <<'PY' >> "$GITHUB_ENV"
-          import json
-
-          with open("payload/payload.json") as f:
-              payload = json.load(f)
-          for key, value in payload.items():
-              print(f"{key.upper()}={value}")
-          PY
+          path: ${{ runner.temp }}/ci-gate-refresh
 
       - name: Checkout this repository's default branch
         # The script must come from a tree the PR cannot alter (a PR must not
@@ -95,8 +88,14 @@ jobs:
 
       - name: Re-run the pull_request gate jobs
         id: rerun
+        # Inputs come from the workflow_run event context; the payload file
+        # is validated by the script itself.
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          PAYLOAD_FILE: ${{ runner.temp }}/ci-gate-refresh/payload.json
         run: |
           # Rollout window only: until the PR that introduces this bot is
           # itself merged, the script is not on the default branch yet and
@@ -108,19 +107,34 @@ jobs:
           python3 .github/workflows/scripts/refresh_ci_gate.py
 
       - name: Package gate result
+        id: package
         # Only this job's own outcomes that the re-run pull_request run will
         # not relay (rerun API error, or the expected "no CI run yet" notice
         # from a no-op exit 0) need a PR comment; a successful retrigger
         # hands the verdict back to the re-run pull_request run, whose own
         # packaging step feeds the comment bot.
-        if: ${{ !cancelled() && (failure() || steps.rerun.outputs.needs_comment == 'true') }}
+        if: >-
+          ${{ !cancelled() && steps.rerun.outputs.pr_number != '' &&
+            (failure() || steps.rerun.outputs.needs_comment == 'true') }}
         env:
           CHECK_OUTCOME: ${{ steps.rerun.outcome }}
           GATE_VERDICT: ${{ steps.rerun.outputs.gate_verdict }}
+          PR_NUMBER: ${{ steps.rerun.outputs.pr_number }}
+          HEAD_SHA: ${{ steps.rerun.outputs.head_sha }}
         run: |
           python3 - <<'PY'
           import json
           import os
+          import sys
+
+          pr_raw = os.environ.get("PR_NUMBER", "")
+          head_sha = os.environ.get("HEAD_SHA", "")
+          if not pr_raw.isdigit() or not head_sha:
+              # The rerun step emits these from the trusted event context;
+              # missing outputs mean it died before validating them, and a
+              # red run is the honest signal.
+              print("::error::Missing pr_number/head_sha step outputs; cannot package the gate result.")
+              sys.exit(1)
 
           result_dir = os.path.join(os.environ["RUNNER_TEMP"], "ci-gate-result")
           os.makedirs(result_dir, exist_ok=True)
@@ -141,8 +155,8 @@ jobs:
           result = {
               "conclusion": conclusion,
               "reason": reason,
-              "pr": int(os.environ["PR_NUMBER"]),
-              "head_sha": os.environ["HEAD_SHA"],
+              "pr": int(pr_raw),
+              "head_sha": head_sha,
           }
           with open(os.path.join(result_dir, "ci-gate-result.json"), "w") as f:
               json.dump(result, f)
@@ -151,7 +165,7 @@ jobs:
       - name: Upload gate result for the comment bot
         # Same artifact contract as the ci-gate job: bot_ci_gate_comment.yml
         # (workflow_run, base repo context) posts it to the PR.
-        if: ${{ !cancelled() && (failure() || steps.rerun.outputs.needs_comment == 'true') }}
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
         uses: actions/upload-artifact@v4
         with:
           name: ci-gate-result-${{ github.run_id }}

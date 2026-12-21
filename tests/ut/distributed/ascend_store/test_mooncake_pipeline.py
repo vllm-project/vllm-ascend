@@ -17,10 +17,14 @@ import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
 from tests.ut.distributed.ascend_store.cache_config_helpers import make_resolved_cache_config
 
 # isort: split
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheGroupSpec, SlidingWindowSpec, UniformTypeKVCacheSpecs
-
 from tests.ut.distributed.ascend_store.test_mooncake_hybrid import MemoryRangeStore, cpu_cache
 from tests.ut.distributed.ascend_store.test_pool_worker import make_worker
+from vllm_ascend.core.kv_cache_compat import (
+    FullAttentionSpec,
+    KVCacheGroupSpec,
+    SlidingWindowSpec,
+    UniformTypeKVCacheSpecs,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import create_kv_pool_scheduler
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import mooncake_layerwise as protocol
@@ -52,6 +56,7 @@ class TestMooncakePipeline(unittest.TestCase):
         layers=None,
         num_layers=None,
         pp_partition=(3, 4),
+        use_kvpp=False,
     ):
         # Uneven PP partition; the last stage optionally owns an extra draft
         # layer that is not part of get_num_layers().
@@ -87,6 +92,7 @@ class TestMooncakePipeline(unittest.TestCase):
                 num_hidden_layers=7,
                 kv_cache_config=config,
                 use_layerwise=True,
+                use_kvpp=use_kvpp,
                 pp_rank=stage,
                 pp_partition=pp_partition,
                 tp_size=tp_size,
@@ -166,6 +172,7 @@ class TestMooncakePipeline(unittest.TestCase):
                 pass
             if request.can_save:
                 worker.save_kv_layer(meta)
+        worker.wait_for_previous_save()
 
     def make_scheduler(self: unittest.TestCase, worker, store):
         # Construct the real scheduler from stage 0's projected config, as vLLM
@@ -311,13 +318,22 @@ class TestMooncakePipeline(unittest.TestCase):
         class CacheConfig:
             block_size: int
             cache_dtype: str = "fp8"
+            mamba_block_size: int | None = None
+            enable_prefix_caching: bool = False
+            mamba_cache_mode: str = "align"
 
             def compute_hash(self):
                 # Upstream CacheConfig.compute_hash includes block_size.
                 return f"{self.block_size}:{self.cache_dtype}"
 
             def compile_factors(self):
-                return {"block_size": self.block_size, "cache_dtype": self.cache_dtype}
+                return {
+                    "block_size": self.block_size,
+                    "cache_dtype": self.cache_dtype,
+                    "mamba_block_size": self.mamba_block_size,
+                    "enable_prefix_caching": self.enable_prefix_caching,
+                    "mamba_cache_mode": self.mamba_cache_mode,
+                }
 
         worker, _ = self.make_stage(0, MemoryRangeStore())
         config = worker.vllm_config
@@ -326,6 +342,14 @@ class TestMooncakePipeline(unittest.TestCase):
         self.assertEqual(config.cache_config.block_size, 32)
         config.cache_config = CacheConfig(16)
         self.assertEqual(original, protocol.layerwise_topology_namespace(config, worker.kv_cache_config))
+        # EngineCore and the worker disagree on mamba_block_size (None /
+        # max_model_len vs the platform-resolved block size); it must not split
+        # the namespace.
+        config.cache_config = CacheConfig(32)
+        mamba_namespace = protocol.layerwise_topology_namespace(config, worker.kv_cache_config)
+        for mamba_block_size in (143360, 32):
+            config.cache_config.mamba_block_size = mamba_block_size
+            self.assertEqual(mamba_namespace, protocol.layerwise_topology_namespace(config, worker.kv_cache_config))
         config.cache_config.cache_dtype = "bfloat16"
         self.assertNotEqual(original, protocol.layerwise_topology_namespace(config, worker.kv_cache_config))
 
@@ -423,22 +447,9 @@ class TestMooncakePipeline(unittest.TestCase):
             worker._groups_for_layerwise_transfer(0)
         group = copy(worker.kv_cache_config.kv_cache_groups[0])
         group.layer_names = []
-        with self.assertRaisesRegex(ValueError, "empty groups"):
-            protocol.validate_pp_groups(SimpleNamespace(kv_cache_groups=[group]), worker.vllm_config.parallel_config)
-        config = SimpleNamespace(
-            parallel_config=SimpleNamespace(
-                pipeline_parallel_size=2,
-                prefill_context_parallel_size=2,
-                decode_context_parallel_size=2,
-            )
-        )
-        with self.assertRaisesRegex(ValueError, "supports PCP or DCP, not both"):
-            worker.layerwise_backend.bind_layerwise_keys(
-                vllm_config=config,
-                kv_cache_config=worker.kv_cache_config,
-                model_name="test-model",
-                use_hybrid=False,
-                grouped_block_size=worker.grouped_block_size,
+        with self.assertRaisesRegex(ValueError, "known PP owner"):
+            protocol.validate_pp_groups(
+                SimpleNamespace(kv_cache_groups=[group]), worker.vllm_config.parallel_config, {}
             )
 
     def test_empty_last_layer_waits_for_earlier_put(self):

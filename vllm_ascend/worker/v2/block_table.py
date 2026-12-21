@@ -25,12 +25,11 @@ from vllm_ascend.ops.triton.block_table.compute_slot_mappings import (
     _compute_slot_mappings_kernel,
 )
 
+_SLOT_MAPPING_VIEW_CACHE_SIZE = 32
+
 
 class AscendBlockTables(BlockTables):
     """Block table for Ascend NPUs."""
-
-    # Main vLLM follows #57169: public block tables stay at manager-block
-    # granularity and kernel-block mapping belongs to AttentionGroup.
 
     block_sizes_tensor: torch.Tensor
 
@@ -46,12 +45,8 @@ class AscendBlockTables(BlockTables):
         cp_interleave: int = 1,
         slot_mapping_enabled: list[bool] | None = None,
         dcp_sharded: list[bool] | None = None,
+        sliding_window_reach: list[int] | None = None,
     ):
-        # vLLM #57169 keeps public block tables at KV-cache-manager
-        # granularity. Kernel-specific expansion is handled by AttentionGroup.
-        super_kwargs: dict[str, list[bool]] = {}
-        if dcp_sharded is not None:
-            super_kwargs["dcp_sharded"] = dcp_sharded
         super().__init__(
             block_sizes,
             max_num_reqs,
@@ -62,7 +57,8 @@ class AscendBlockTables(BlockTables):
             cp_rank=cp_rank,
             cp_interleave=cp_interleave,
             slot_mapping_enabled=slot_mapping_enabled,
-            **super_kwargs,
+            dcp_sharded=dcp_sharded,
+            sliding_window_reach=sliding_window_reach,
         )
         self._triton_block_size = 1024
         if block_sizes:
@@ -79,16 +75,27 @@ class AscendBlockTables(BlockTables):
             dtype=torch.int32,
             device=self.device,
         )
+        self._slot_mapping_views: tuple[torch.Tensor, dict[int, torch.Tensor]] | None = None
 
-    def append_block_ids(
-        self,
-        req_index: int,
-        new_block_ids: tuple[list[int], ...],
-        overwrite: bool,
-    ) -> None:
-        # Keep public block IDs at KV-cache-manager granularity. The
-        # AttentionGroup owns the kernel-granularity mapping.
-        return super().append_block_ids(req_index, new_block_ids, overwrite)
+    # TODO(vllm-project/vllm#74277): Remove local slot-mapping view caching
+    # (_SLOT_MAPPING_VIEW_CACHE_SIZE / _slot_mapping_views / _get_slot_mapping_view)
+    # and inherit BlockTables._get_slot_mapping_view once the upstream vLLM PR is merged.
+    def _get_slot_mapping_view(self, num_tokens_padded: int) -> torch.Tensor:
+        slot_mappings = self.slot_mappings
+        cached = self._slot_mapping_views
+        if cached is None or cached[0] is not slot_mappings:
+            views_by_size: dict[int, torch.Tensor] = {}
+            self._slot_mapping_views = (slot_mappings, views_by_size)
+        else:
+            views_by_size = cached[1]
+        cached_view = views_by_size.get(num_tokens_padded)
+        if cached_view is not None:
+            return cached_view
+        if len(views_by_size) >= _SLOT_MAPPING_VIEW_CACHE_SIZE:
+            views_by_size.pop(next(iter(views_by_size)))
+        view = slot_mappings if slot_mappings.shape[1] == num_tokens_padded else slot_mappings[:, :num_tokens_padded]
+        views_by_size[num_tokens_padded] = view
+        return view
 
     def compute_slot_mappings(
         self,
@@ -101,8 +108,9 @@ class AscendBlockTables(BlockTables):
         num_reqs = idx_mapping.shape[0]
         num_groups = self.num_kv_cache_groups
         slot_mappings = self.slot_mappings if out is None else out
+        view = out[:, :num_tokens_padded] if out is not None else self._get_slot_mapping_view(num_tokens_padded)
         if num_groups == 0:
-            return slot_mappings[:, :num_tokens_padded]
+            return view
         slot_mapping_enabled = self.slot_mapping_enabled
         _compute_slot_mappings_kernel[(num_groups, num_reqs + 1)](
             slot_mappings.shape[1],
@@ -124,4 +132,4 @@ class AscendBlockTables(BlockTables):
             HAS_SLOT_MAPPING_ENABLED=True,
             dcp_sharded=self.dcp_sharded,
         )
-        return slot_mappings[:, :num_tokens_padded]
+        return view
