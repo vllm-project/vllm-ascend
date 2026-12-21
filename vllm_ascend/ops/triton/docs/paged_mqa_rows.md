@@ -43,27 +43,8 @@ small blocks. The query and page-table buffers are never padded to 16 requests.
 Page-table geometry, compression ratio, page size, TopK, and the presence
 of `slots` and `lengths` remain launch specializations.
 
-## JIT warmup
-
-With JIT warmup enabled, A5 V4.1 DeepSelect workers register the layout
-of each index cache after block-table allocation. The worker compiles
-each request block size up to the next power of two of `max_num_seqs`.
-Each prefill block has three variants (C1 producer, C1 split consumer
-and C2 paged prefill). Each decode block has two, one per ratio. At
-`max_num_seqs=16`, this gives 3 prefill and 10 decode keys. Neither the
-number of possible chunk lengths nor the maximum context length multiplies
-this count for a fixed page-table layout. Warmup uses tensor descriptors
-and does not allocate a full per-token page table or run inference.
-
-This covers the standard aligned V4.1 inputs. A different dtype, pointer
-alignment or page-table layout can require a different kernel. Triton
-stores its binary cache separately from DeepGEMM and CANNBotDSL.
-
-When `enable_jit_warmup=False` (the usual setting with `--enforce-eager`),
-the worker skips registration and warmup. Triton compiles each variant
-on first use if it is missing from the disk cache. For a prefill-only
-worker with at most 16 requests and the layout above, this means at most
-three prefill variants and no unused decode variants.
+See [JIT warmup for paged MQA rows](paged_mqa_rows_warmup.md) for
+registration, variant counts and cache reuse tests.
 
 ## Contiguous C2 Prefill
 
