@@ -104,8 +104,6 @@ def test_fused_eh_norm_grid_stride_npu():
     ).cpu()
     # Check both head rows and tail rows past the 65535 grid cap.
     for sl in (slice(0, 8), slice(65532, num_tokens)):
-        expected = fused_eh_norm_ref(
-            positions[sl], embeds[sl], previous_hidden[sl], enorm_w, hnorm_w, 1e-5
-        )
+        expected = fused_eh_norm_ref(positions[sl], embeds[sl], previous_hidden[sl], enorm_w, hnorm_w, 1e-5)
         rtol, atol = TOLERANCES[torch.bfloat16]
         torch.testing.assert_close(actual[sl], expected, rtol=rtol, atol=atol)
