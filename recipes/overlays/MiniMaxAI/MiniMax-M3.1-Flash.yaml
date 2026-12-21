@@ -808,7 +808,7 @@ presets:
                 if (++seen > 1 || $1 != "ubsio.disk.path" || $2 != "=" || $3 != dev || NF != 3) exit 1
               }
               END { if (!seen) exit 1 }
-            ' "$MMC_LOCAL_CONFIG_PATH"
+            ' "$MMC_STORAGE_CONFIG_PATH"
             lsblk -nr -o MOUNTPOINTS "$CACHE_DEVICE" | awk 'NF { exit 1 }'
             if blkid -p "$CACHE_DEVICE"; then
               echo "Refusing a device with a signature" >&2
