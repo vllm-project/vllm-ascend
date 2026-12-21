@@ -36,7 +36,16 @@ _MAX_UB_CHANNELS = 4096
 _MAX_BLOCK_SIZE = 16
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "num_rows",
+        "x_stride_row",
+        "delta_stride_row",
+        "delta_stride_tap",
+        "base_stride_tap",
+        "out_stride_row",
+    ]
+)
 def _ascend_dflash2_grouped_conv_taps2_kernel(
     x_ptr,
     delta_ptr,
