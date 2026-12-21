@@ -2,25 +2,28 @@
 
 ## Feature Introduction
 
-MoE expert offload lets you serve a mixture-of-experts (MoE) model on a single
-Ascend 950 NPU when all its routed expert weights would exceed device memory.
-The CPU holds the routed expert weights, and the NPU caches a configurable
-number of experts per layer. Loading weights from the CPU can increase latency.
-
-The default offload path is **lossless**. It preserves the model's choice of
-experts for each token. The [optional DSpark expert pool](#optional-dspark-expert-pool)
-can change those choices and affect accuracy.
+Expert offload reduces NPU memory usage for mixture-of-experts (MoE) models
+by storing routed expert weights in CPU memory and caching a configurable
+number of experts per layer on the NPU. Loading weights from the CPU can
+increase latency.
 
 ### Working Principle
 
 - **Prefill** uses all routed experts in each layer and reuses two NPU buffers across layers.
 - **Decode** reuses experts already on the NPU and loads missing experts from CPU memory as needed.
 
+### Usage Scenarios
+
+Use expert offload when the routed expert weights exceed the available
+memory on a single Ascend 950PR or 950DT.
+
+- **Native routing (default).** Choose this lossless mode to preserve the model's choice of experts for each token.
+- **[DSpark expert pool](#optional-dspark-expert-pool) (optional).** This lossy optimization limits expert choices at some verification positions to reduce weight transfers. Use it only with DSpark and evaluate the impact on accuracy before deployment.
+
 ### Constraints and Limitations
 
-- Use a single Ascend 950PR or 950DT with ModelRunner V2. Keep tensor, data,
-  pipeline, and context parallel sizes at 1. Disable expert parallelism and
-  expert parallel load balancing (EPLB).
+- Keep tensor, data, pipeline, and context parallel sizes at 1. Disable
+  expert parallelism and expert parallel load balancing (EPLB).
 - Expert offload currently supports only W4A8-MXFP and W8A8-MXFP routed experts.
   Support for additional quantization schemes is planned. All offloaded layers
   must share the same expert layout. Supported load formats are `auto`,
@@ -52,7 +55,6 @@ the target checkpoint when you omit `model` from `--speculative-config`.
 ```bash
 export MODEL=/path/to/DeepSeek-V4-Flash-0731
 export ASCEND_RT_VISIBLE_DEVICES=0
-export VLLM_USE_V2_MODEL_RUNNER=1
 
 vllm serve "$MODEL" \
     --served-model-name dsv4 \
@@ -97,12 +99,6 @@ is positive. Then check the server logs during generation.
 
 - **DSpark** logs `SpecDecoding metrics` with a positive number of drafted tokens.
 - **Target graph replay** logs `ACL graph replay is active for the V2 target model` once, on the first replay.
-
-To check individual graph sizes, optionally add `--cudagraph-metrics` to
-`vllm serve` and restart the server. Send two requests concurrently. A row
-with `Unpadded Tokens` and `Padded Tokens` both equal to `12`, `Runtime Mode`
-of `FULL`, and a positive `Count` confirms replay of the 12-token graph.
-Prefill and steps without a matching graph can show `NONE`.
 
 ### Optional DSpark Expert Pool
 

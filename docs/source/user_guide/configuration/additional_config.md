@@ -85,8 +85,8 @@ The details of each configuration option are as follows:
 <span id="expert_offload_config"></span>**expert_offload_config**
 
 Single-device expert offload stores routed expert weights in CPU memory
-and caches selected experts on the NPU. It requires ModelRunner V2, compatible
-quantized expert layers, and Ascend 950 hardware. Tensor, data, pipeline, expert,
+and caches selected experts on the NPU. It requires compatible quantized
+expert layers and Ascend 950 hardware. Tensor, data, pipeline, expert,
 and context parallelism are not supported by this offload path.
 
 See the [MoE Expert Offload Guide](../feature_guide/moe_expert_offload.md)
