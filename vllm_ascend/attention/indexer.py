@@ -312,10 +312,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
 
     @classmethod
     def uses_contiguous_cache_components(cls, spec: KVCacheSpec | None = None) -> bool:
-        # Keep K and scale as contiguous component planes within each layer slice so
-        # A3/A5 indexer ops and all symmetric/asymmetric PD connectors share one layout.
-        del spec
-        return True
+        return getattr(spec, "contiguous_cache_components", True)
 
     # Keep AttentionBackend.supported_kv_cache_layouts() as None because
     # AscendHiSparseIndexerBackend inherits from this class for HiSparse (BLHNC)

@@ -377,10 +377,43 @@ Both actions also write the fixed branch back to the fork's `main2main_baseline`
 ref when the branch's vLLM level is at least the baseline's, so the next daily
 Main2Main run inherits the fixes instead of re-hitting the same conflicts.
 
-The same rebase runs automatically for conflicting `submitter-dev` `main2main`
-PRs: the project's external scheduler fires a `main2main-patrol`
+A two-hourly patrol maintains the newest open `submitter-dev` `main2main` PR:
+the project's external scheduler fires a `main2main-patrol`
 `repository_dispatch` event at the repository every two hours, and the patrol
-jobs of `pr_main2main_command.yml` (which also hosts this command) pick it up.
+job of `pr_main2main_command.yml` (which also hosts this command) inspects the
+PR and comments at most one slash command — it never runs rebase/fix itself.
+Older open PRs are left alone, and a busy PR (pending AI-review/CI statuses,
+active PR CI or main2main command runs, or a head pushed within 15 minutes)
+is skipped until the next round.
+
+Initial PRs are created with the `main2main` + `ai-review` labels and a
+`/review` comment. The patrol then applies this precedence (each command
+carries a hidden marker so the same head + action is not requested twice):
+
+```mermaid
+flowchart TD
+    A["main2main-patrol (every 2 hours)"] --> B["newest open main2main PR"]
+    B --> C{"busy? (pending status / active run / recent push)"}
+    C -- yes --> Z["do nothing"]
+    C -- no --> D{"open AI-review finding?"}
+    D -- yes --> E["comment /pr main2main --resolve-review"]
+    D -- no --> F{"mergeable_state = dirty?"}
+    F -- yes --> G["comment /pr main2main --rebase"]
+    F -- no --> H{"ci-e2e-main2main failed?"}
+    H -- yes --> I{"failed job classification"}
+    I -- "infra only" --> J["comment /ci rerun"]
+    I -- "content/code" --> K["comment /pr main2main --fix"]
+    I -- "rebase/csrc" --> G
+    I -- "unknown" --> Z
+    H -- no --> L{"AI review cleared and CI not started?"}
+    L -- yes --> M["comment /ci run"]
+    L -- no --> Z
+```
+
+`/pr main2main --resolve-review` pushes fixes and requests AI review
+validation but does not request CI; the patrol comments `/ci run` only after
+the review has no open findings. A successful `--rebase` or `--fix`
+write-back requests `/ci run` itself; `/ci rerun` only retries failed jobs.
 PR selection happens server-side, so the scheduler only supplies the event.
 
 The implementation lives in
