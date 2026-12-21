@@ -817,7 +817,7 @@ The Decode launcher is located at [`vllm-ascend/examples/external_online_dp/laun
         --decode "${D0_IP}:${D0_API_PORT};${D1_IP}:${D1_API_PORT};${D2_IP}:${D2_API_PORT};${D3_IP}:${D3_API_PORT}"
     ```
 
-    Register only P0 as the Prefill service. Send client inference requests to the Proxy, which forwards them to P0 and the four Decode nodes. The Decode APIs also support health checks, metrics queries, and profiling.
+    Register only P0 as the Prefill service. Send client inference requests to the Proxy, which forwards them to P0 and the four Decode nodes. The Decode APIs also support health checks and metrics queries.
 
     **Key PD Settings:**
 
@@ -1500,7 +1500,7 @@ Both 1M examples use one Prefill instance on P0–P3 and one Decode instance. De
 
 === "A3 series"
 
-    Use the 1M templates above with the Prefill, Decode, and Proxy launch instructions in [Section 5.3.6](#536-start-the-engines-and-proxy). Skip the Memcache setup and lookup settings. Start 16 Decode ranks per node (`--dp-size 128 --tp-size 1 --dp-size-local 16`). Register P0 and all 128 Decode endpoints with the Proxy.
+    Use the 1M engine templates from [Section 5.2.1](#521-create-the-engine-templates). Reuse only the Prefill and Decode launch commands and Proxy settings from [Section 5.3.6](#536-start-the-engines-and-proxy). Skip the Memcache setup and lookup settings. Start 16 Decode ranks per node (`--dp-size 128 --tp-size 1 --dp-size-local 16`). Register P0 and all 128 Decode endpoints with the Proxy.
 
     Check the logs for model length `1048576`, PCP16 / TP1 / DCP16 on Prefill, and DP128 / TP1 / DCP1 on Decode. First check the service and complete a short request as described in [Section 6](#6-functional-verification), then validate long requests through the Proxy. Total input and output tokens must remain within the configured limit. Record the actual lengths, concurrency, memory usage, and request completion status.
 
@@ -1986,10 +1986,6 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
 
     The 950DT Products pooled templates enable DSpark. Fill in the local directory of a draft checkpoint compatible with the target model. Use the same draft checkpoint on both roles, with draft TP `1/8` on Prefill/Decode matching each target TP, three speculative tokens, draft `enforce_eager=false`, and `kv_cache_dtype=auto`. Model, cache, quantization, and scheduling settings follow [Section 5.1.1](#511-create-the-engine-templates), including eager Prefill and MegaMoE. The pooled scripts use `HCCL_BUFFSIZE=800` and `VLLM_SSM_CONV_STATE_LAYOUT=SD` on both roles. The templates include the `kimi_k3` reasoning and tool-call parsers.
 
-    !!! note "Synthetic Performance Tests"
-
-        The supplied pool scripts also contain `rejection_sample_method=synthetic` and `synthetic_acceptance_length=2.7`. These options simulate acceptance for performance tests and do not establish output correctness. The templates below omit them for functional and accuracy validation. To reproduce the synthetic performance setup, add both fields to the DSpark JSON on both roles, and remove them before validating real requests.
-
     Set `MODEL_PATH` to the local directory of the target checkpoint and `DRAFT_MODEL_PATH` to the compatible DSpark draft directory. Use the same paths on every node.
 
     === "Prefill"
@@ -2347,7 +2343,7 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
     | Prefix cache | Enabled | Disabled |
     | Pool role | `kv_producer` | `kv_consumer` |
 
-    Use the pooled template's engine and connector settings together when adapting the basic deployment in [Section 5.1](#51-pd-deployment).
+    Pooled PD uses the same 4P+8D layout as the 1M deployment in [Section 5.2](#52-long-context). The pooled templates in [Section 5.3.5](#535-create-the-engine-templates) load the Memcache environment and client configuration and add `AscendStoreConnector` on both Prefill and Decode.
 
 === "950DT Products"
 
@@ -3235,7 +3231,7 @@ For common environment, installation, and parameter questions, refer to the [pub
 
 - **Q: How should TP size be selected?** A: The attention-head count in the checkpoint must be divisible by TP size. TP also changes the KDA state layout and expert placement; check memory requirements and communication performance together.
 
-- **Q: How is DSpark enabled in PD separation?** A: Prepare a DSpark draft checkpoint compatible with the target model on this platform and replace `<YOUR_DRAFT_MODEL_PATH>` in both templates with its local directory. Apply the role-specific `--speculative-config` from [Section 5.1](#51-pd-deployment), [Section 5.2](#52-long-context), or [Section 5.3](#53-pooled-pd). Keep the draft checkpoint and `num_speculative_tokens` identical on both sides, and retain `--enforce-eager` for the Prefill target model.
+- **Q: How is DSpark enabled in PD separation?** A: Prepare a DSpark draft checkpoint compatible with the target model on this platform and replace `<YOUR_DRAFT_MODEL_PATH>` in both templates with its local directory. Apply the role-specific `--speculative-config` from [Section 5.1](#51-pd-deployment), [Section 5.2](#52-long-context), [Section 5.3](#53-pooled-pd), or [Section 5.4](#54-high-throughput-decode). Keep the draft checkpoint and `num_speculative_tokens` identical on both sides, and retain `--enforce-eager` for the Prefill target model.
 
 ### Container Start Fails with a glibc Version Error {: #docker-runtime-glibc-faq }
 
