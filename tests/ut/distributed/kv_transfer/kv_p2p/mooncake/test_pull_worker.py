@@ -3036,6 +3036,7 @@ class TestDCPLastPromptToken:
         pp_metadata = replace(
             make_pp_metadata(layer_block_sizes=[block_size], tp_base_addrs={0: [[5000]], 1: [[6000]]}),
             block_size=block_size,
+            num_blocks=256,
             layer_dcp_sizes=[cls.REMOTE_DCP_SIZE],
             cp_kv_cache_interleave_size=block_size,
         )

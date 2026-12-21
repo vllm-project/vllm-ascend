@@ -31,7 +31,11 @@ from vllm_ascend.core.kv_cache_compat import (
     UniformTypeKVCacheSpecs,
     get_group_layout,
 )
-from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
+from vllm_ascend.core.kv_cache_interface import (
+    PartialKVHandoffDescriptor,
+    is_circular_kv_cache_spec,
+    resolve_partial_kv_handoff_descriptor,
+)
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakePCPTransferMetadata,
     MooncakePPTransferMetadata,
@@ -392,6 +396,9 @@ class MooncakeMetadataThread(threading.Thread):
 class MooncakeBaseConnectorScheduler:
     """Scheduler logic shared by Mooncake transfer modes."""
 
+    supports_kv_both: bool = False
+    _partial_kv_handoff: PartialKVHandoffDescriptor | None = None
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -402,9 +409,24 @@ class MooncakeBaseConnectorScheduler:
 
         self.vllm_config = vllm_config
         self.kv_transfer_config = vllm_config.kv_transfer_config
-        if self.kv_transfer_config.is_kv_consumer == self.kv_transfer_config.is_kv_producer:
+        is_consumer = self.kv_transfer_config.is_kv_consumer
+        is_producer = self.kv_transfer_config.is_kv_producer
+        if (not is_consumer and not is_producer) or (is_consumer and is_producer and not self.supports_kv_both):
             raise ValueError(
                 f"Mooncake scheduler requires exactly one KV transfer role, got {self.kv_transfer_config.kv_role!r}"
+            )
+        self._partial_kv_handoff: PartialKVHandoffDescriptor | None = resolve_partial_kv_handoff_descriptor(
+            kv_cache_config, vllm_config
+        )
+        if (
+            is_consumer
+            and is_producer
+            and self._partial_kv_handoff is not None
+            and self._partial_kv_handoff.strict_outbound
+        ):
+            raise ValueError(
+                "Mooncake kv_both refiner nodes require a full-layer KV layout "
+                "and cannot enable strict partial-KV mode."
             )
         self.kv_cache_config = kv_cache_config
         self.engine_id = engine_id
@@ -557,7 +579,13 @@ class MooncakeBaseConnectorScheduler:
         # Truncate before local prefix-cache lookup so its hit count stays
         # consistent with the prompt length used by the scheduler.
         params = request.kv_transfer_params
-        if params is not None and params.get("do_remote_decode") and self.need_truncate:
+        kv_transfer_config = getattr(self, "kv_transfer_config", None)
+        if (
+            params is not None
+            and params.get("do_remote_decode")
+            and self.need_truncate
+            and (kv_transfer_config is None or kv_transfer_config.is_kv_producer)
+        ):
             truncate_request_for_prefill(
                 request,
                 hash_block_size=self.kv_cache_config.hash_block_size,

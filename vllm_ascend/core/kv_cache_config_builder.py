@@ -34,7 +34,7 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
 )
 
-from vllm_ascend.ascend_config import KVPPConfig
+from vllm_ascend.ascend_config import KVPPConfig, uses_layer_pruned_kv_prefill_handoff
 from vllm_ascend.attention.context_parallel.generic_dcp import adjust_dcp_kv_cache_interleave_size
 from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
@@ -48,8 +48,10 @@ from vllm_ascend.core.kv_cache_compat import (
 from vllm_ascend.core.kv_cache_interface import (
     AscendSFAIndexerCacheSpec,
     KVCacheBackingLayout,
+    build_strict_partial_kv_handoff_descriptor,
     get_shared_backing_layers,
     may_override_num_blocks,
+    select_partial_kv_transfer_groups,
 )
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
@@ -250,6 +252,9 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             speculative = getattr(vllm_config, "speculative_config", None)
             if speculative is not None and speculative.method == "dspark":
                 groups = _annotate_dspark_groups(groups, kv_cache_spec)
+
+        if uses_layer_pruned_kv_prefill_handoff(vllm_config):
+            groups = select_partial_kv_transfer_groups(groups)
 
         if resolve_dcp_interleave:
             adjust_dcp_kv_cache_interleave_size(vllm_config, groups)
@@ -661,6 +666,9 @@ def _attach_transfer_and_speculation_metadata(
     kv_cache_config.kv_transfer_config = kv_transfer_config
     # Declare names so the scheduler reads the final transfer config after reuse planning.
     kv_cache_config.scheduler_metadata_fields = ("kv_transfer_config",)
+    if uses_layer_pruned_kv_prefill_handoff(vllm_config):
+        kv_cache_config.partial_kv_handoff = build_strict_partial_kv_handoff_descriptor(kv_cache_config.kv_cache_groups)
+        kv_cache_config.scheduler_metadata_fields += ("partial_kv_handoff",)
     speculative_config = getattr(vllm_config, "speculative_config", None)
     if speculative_config is not None and speculative_config.method == "dspark":
         groups = kv_cache_config.kv_cache_groups

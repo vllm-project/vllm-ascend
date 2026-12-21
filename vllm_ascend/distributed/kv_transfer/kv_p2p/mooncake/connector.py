@@ -34,6 +34,10 @@ from vllm.logger import logger
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import KVConnectorOutput
 
+from vllm_ascend.core.kv_cache_interface import (
+    PartialKVHandoffDescriptor,
+    resolve_partial_kv_handoff_descriptor,
+)
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_scheduler import (
     MooncakeBaseConnectorScheduler,
 )
@@ -42,6 +46,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import (
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeConnectorMetadata,
+    is_partial_kv_handoff_params,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_scheduler import (
     MooncakePullConnectorScheduler,
@@ -74,6 +79,8 @@ def _uses_memfabric(transfer: KVTransferConfig) -> bool:
 class MooncakeBaseConnector(MooncakeKVCacheMixin, KVConnectorBase_V1, SupportsHMA):
     """Common facade for the Mooncake scheduler and worker implementations."""
 
+    supports_partial_kv_handoff: bool = False
+
     @property
     def supports_divergent_local_hybrid_hits(self) -> bool:
         return True
@@ -88,9 +95,26 @@ class MooncakeBaseConnector(MooncakeKVCacheMixin, KVConnectorBase_V1, SupportsHM
         assert vllm_config.kv_transfer_config is not None
         assert vllm_config.kv_transfer_config.engine_id is not None
 
-        self.engine_id: EngineId = vllm_config.kv_transfer_config.engine_id
+        self._partial_kv_handoff: PartialKVHandoffDescriptor | None = resolve_partial_kv_handoff_descriptor(
+            kv_cache_config, vllm_config
+        )
+        transfer = vllm_config.kv_transfer_config
+        if self._partial_kv_handoff is not None and self._partial_kv_handoff.strict_outbound:
+            if (
+                type(self) is not MooncakePullConnector
+                or transfer.kv_connector != "MooncakeConnectorV2"
+                or _uses_memfabric(transfer)
+                or (transfer.is_kv_consumer and transfer.is_kv_producer)
+                or not getattr(getattr(vllm_config, "cache_config", None), "swa_bounded_replay", False)
+            ):
+                raise ValueError(
+                    "Strict partial-KV handoff requires direct Mooncake V2 pull with a dedicated role "
+                    "and SWA bounded replay."
+                )
+
+        self.engine_id: EngineId = transfer.engine_id
         self.kv_cache_config = kv_cache_config
-        self.kv_transfer_config = vllm_config.kv_transfer_config
+        self.kv_transfer_config = transfer
         self.connector_scheduler: MooncakeBaseConnectorScheduler | None = None
         self.connector_worker: MooncakeBaseConnectorWorker | None = None
         self._local_decode_benchmark = self.kv_transfer_config.get_from_extra_config("local_decode_benchmark", False)
@@ -129,10 +153,25 @@ class MooncakeBaseConnector(MooncakeKVCacheMixin, KVConnectorBase_V1, SupportsHM
     def get_loaded_kv_cache_group_ids(self, request: "Request") -> tuple[int, ...]:
         # A virtual receive writes no KV. Reporting a restored group would
         # skip zeroing recycled blocks and incorrectly mark its SWA window as loaded.
-        params = request.kv_transfer_params
-        if params is not None and params.get("do_virtual", False):
+        params = getattr(request, "kv_transfer_params", None)
+        if params is not None and params.get("do_virtual") is True:
             return ()
-        # Real P/D transfers restore every transfer group.
+        # vLLM's scheduler uses this for skip_zeroing_group_ids and for the
+        # bounded SWA replay-window check: a full P/D transfer restores every
+        # transfer group, while a partial-KV handoff restores only transferable
+        # global groups so rebuild groups replay locally.
+        if is_partial_kv_handoff_params(params):
+            descriptor = getattr(self, "_partial_kv_handoff", None)
+            if descriptor is None:
+                descriptor = resolve_partial_kv_handoff_descriptor(
+                    self._kv_cache_config, getattr(self, "_vllm_config", None)
+                )
+            transfer = getattr(self, "kv_transfer_config", None)
+            is_kv_both = bool(transfer is not None and transfer.is_kv_consumer and transfer.is_kv_producer)
+            vllm_config = getattr(self, "_vllm_config", None)
+            has_bounded_replay = bool(getattr(getattr(vllm_config, "cache_config", None), "swa_bounded_replay", False))
+            if descriptor is not None and (descriptor.strict_outbound or (is_kv_both and has_bounded_replay)):
+                return descriptor.transferable_group_ids
         return self._kv_cache_config.transfer_group_ids
 
     def get_num_new_matched_tokens(self, request: "Request", num_computed_tokens: int) -> tuple[int | None, bool]:
@@ -277,6 +316,8 @@ class MooncakeBaseConnector(MooncakeKVCacheMixin, KVConnectorBase_V1, SupportsHM
 class MooncakePullConnector(MooncakeBaseConnector):
     """Pull-based Mooncake KV transfer connector."""
 
+    supports_partial_kv_handoff: bool = True
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -291,6 +332,16 @@ class MooncakePullConnector(MooncakeBaseConnector):
             self.connector_worker = self._create_worker(vllm_config, kv_cache_config)
         else:
             raise ValueError(f"Unsupported KVConnectorRole: {role}")
+
+    def validate_inbound_kv_transfer_request(self, request: Any) -> None:
+        """Validate inbound remote-prefill parameters before scheduler admission."""
+        if getattr(self, "_local_decode_benchmark", False):
+            # Local decode benchmark intentionally replaces incoming routing with
+            # synthetic virtual metadata in on_new_request(); do not reject or
+            # release original routing before that override runs.
+            return
+        if isinstance(self.connector_scheduler, MooncakePullConnectorScheduler):
+            self.connector_scheduler.validate_inbound_request(request)
 
     def _create_scheduler(
         self, vllm_config: VllmConfig, kv_cache_config: "KVCacheConfig"

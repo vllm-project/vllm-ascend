@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 """Metadata types for Mooncake KV transfer connectors."""
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import cached_property
 from typing import Any
@@ -12,6 +12,30 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorHandshakeMetadata,
     KVConnectorMetadata,
 )
+
+# Wire-compatibility markers normalized for inbound partial-KV handoffs (such as
+# three-stage P1 -> R -> D proxies) and cleared on outbound full-KV handoffs.
+PARTIAL_KV_PARAM_KEYS: tuple[str, ...] = (
+    "cache_only",
+    "global_kv_only",
+    "partial_kv_handoff",
+)
+
+
+def is_partial_kv_handoff_params(params: Mapping[str, Any] | None) -> bool:
+    """Return whether kv_transfer_params requests a partial-KV handoff."""
+    if not params:
+        return False
+    return any(params.get(key) is True for key in PARTIAL_KV_PARAM_KEYS)
+
+
+def clear_partial_kv_handoff_params(handoff: dict[str, Any], inbound_params: Mapping[str, Any] | None) -> None:
+    """Explicitly clear partial-KV flags on an outbound full-KV handoff."""
+    handoff["cache_only"] = False
+    if inbound_params:
+        for key in PARTIAL_KV_PARAM_KEYS:
+            if key in inbound_params:
+                handoff[key] = False
 
 
 def _validate_layer_dcp_sizes(layer_names: list[str], layer_dcp_sizes: list[int]) -> None:
@@ -176,6 +200,7 @@ class ReqMeta:
     remote_num_prompt_tokens: int
     local_full_block_ids: BlockIds
     do_virtual: bool = False
+    partial_kv: bool = False
 
 
 @dataclass(frozen=True)
@@ -249,7 +274,8 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
             remote_request_id=kv_transfer_params["remote_request_id"],
             remote_num_prompt_tokens=kv_transfer_params["remote_num_prompt_tokens"],
             local_full_block_ids=local_full_block_ids or tuple(),
-            do_virtual=kv_transfer_params.get("do_virtual", False),
+            do_virtual=kv_transfer_params.get("do_virtual") is True,
+            partial_kv=is_partial_kv_handoff_params(kv_transfer_params),
         )
 
     def add_new_push_req(
@@ -302,7 +328,10 @@ __all__ = [
     "MooncakeTPTransferMetadata",
     "MooncakeTransferMetadata",
     "MooncakeTransferMetadataGroups",
+    "PARTIAL_KV_PARAM_KEYS",
     "PushReqMeta",
     "PushSendReqMeta",
     "ReqMeta",
+    "clear_partial_kv_handoff_params",
+    "is_partial_kv_handoff_params",
 ]

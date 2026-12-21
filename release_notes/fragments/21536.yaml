@@ -1,0 +1,26 @@
+pr: 21536
+entries:
+  - category: feature
+    text: >-
+      Added opt-in layer-pruned global-KV prefill and Mooncake V2 `kv_both`
+      refiner handoff for three-stage `P1 -> R -> D` disaggregated serving
+      (off by default). Enable `additional_config.layer_pruned_kv_prefill`
+      with `MooncakeConnectorV2` and `--swa-bounded-replay` on `kv_producer`
+      (`P1`) nodes to prune post-boundary layers and populate global KV groups,
+      and forward P1's returned `kv_transfer_params` (with `max_tokens=1`) to
+      full-layer `kv_both` (`R`) refiner nodes, which automatically promote
+      outbound handoff (`do_remote_decode=true`), replay local sliding-window
+      states, and hand off full KV caches to `kv_consumer` (`D`) nodes.
+      DeepSeek-V4.1 derives its boundary automatically from its last physical
+      global-KV/index-K source layer.
+    model: deepseek-v4.1
+    hardware: [A2, A3]
+  - category: config
+    text: >-
+      Added `additional_config.layer_pruned_kv_prefill` (bool or dict
+      `{"enabled": bool, "boundary_layer": int | null}`, default `false`) to
+      enable layer-pruned global-KV prefill on `kv_producer` nodes or strict
+      partial-KV consumption on paired `kv_consumer` nodes using direct
+      `MooncakeConnectorV2` with `--swa-bounded-replay`, unpacked KV caches,
+      and non-pre-sharded checkpoint load formats (`sharded_state` and
+      `runai_streamer_sharded` are rejected on `kv_producer`).

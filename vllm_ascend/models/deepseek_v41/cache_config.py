@@ -4,6 +4,7 @@
 
 from dataclasses import replace
 from itertools import chain, zip_longest
+from typing import Any
 
 import torch
 from vllm import envs as vllm_envs
@@ -21,6 +22,7 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
+from vllm_ascend.ascend_config import get_layer_pruned_kv_prefill_config
 from vllm_ascend.core.kv_cache_compat import (
     CircularBufferSpec,
     KVCacheGroupSpec,
@@ -29,12 +31,14 @@ from vllm_ascend.core.kv_cache_compat import (
 from vllm_ascend.core.kv_cache_interface import (
     AscendMLAAttentionSpec,
     AscendSlidingWindowMLASpec,
+    LayerPrunedKVHandoffCapability,
     declared_kwarg,
 )
 from vllm_ascend.device.hardware_profile import (
     HardwareCapability,
     get_current_hardware_profile,
 )
+from vllm_ascend.utils import normalize_deepseek_v41_config
 
 STATE_RING_ROWS = 32
 
@@ -411,3 +415,82 @@ def place_deepseek_v41_cache(vllm_config: VllmConfig, groups, num_blocks: int) -
         kv_cache_groups=groups,
         prefix_cache_retention_interval=vllm_config.cache_config.prefix_cache_retention_interval,
     )
+
+
+def resolve_deepseek_v41_global_kv_boundary(config: Any, *, requested_boundary: int | None = None) -> int:
+    """Derive and validate the inclusive global-KV pruning boundary from a V4.1 text config."""
+    if not hasattr(config, "kv_source_layer_ids") or not hasattr(config, "index_source_layer_ids"):
+        config = normalize_deepseek_v41_config(config)
+
+    num_layers = getattr(config, "num_hidden_layers", None)
+    if isinstance(num_layers, bool) or not isinstance(num_layers, int) or num_layers < 2:
+        raise ValueError(
+            "layer_pruned_kv_prefill requires num_hidden_layers >= 2 for DeepSeek-V4.1, "
+            f"got num_hidden_layers={num_layers!r}."
+        )
+
+    kv_sources = tuple(getattr(config, "kv_source_layer_ids", None) or ())
+    index_sources = tuple(getattr(config, "index_source_layer_ids", None) or ())
+    if not kv_sources or any(
+        isinstance(layer_id, bool) or not isinstance(layer_id, int) or not (0 <= layer_id < num_layers)
+        for layer_id in (*kv_sources, *index_sources)
+    ):
+        raise ValueError(
+            "layer_pruned_kv_prefill requires valid in-range kv_source_layer_ids and index_source_layer_ids: "
+            f"kv={kv_sources!r}, index={index_sources!r}, num_hidden_layers={num_layers}."
+        )
+    if not set(kv_sources).issubset(index_sources):
+        raise ValueError(
+            "layer_pruned_kv_prefill requires index_source_layer_ids to cover all kv_source_layer_ids: "
+            f"kv={kv_sources!r}, index={index_sources!r}."
+        )
+
+    # Persistent global KV (long_kv_cache) and index-K (indexer.k_cache) caches
+    # are physically owned exclusively by kv_source_layer_ids. Later layers in
+    # index_source_layer_ids only run query-side indexer projections against the
+    # last KV source's k_cache and therefore do not need to be retained on P1.
+    derived_boundary = max(kv_sources)
+    if requested_boundary is None:
+        boundary = derived_boundary
+    else:
+        if isinstance(requested_boundary, bool) or not isinstance(requested_boundary, int):
+            raise ValueError(f"layer_pruned_kv_prefill.boundary_layer must be an int, got {requested_boundary!r}.")
+        if requested_boundary < derived_boundary or requested_boundary >= num_layers - 1:
+            raise ValueError(
+                "layer_pruned_kv_prefill.boundary_layer must be in "
+                f"[{derived_boundary}, {num_layers - 2}] to retain all physical global KV/index-K owners "
+                f"and prune at least one trailing layer, got {requested_boundary}."
+            )
+        boundary = requested_boundary
+
+    if boundary >= num_layers - 1:
+        raise ValueError(
+            "layer_pruned_kv_prefill requires at least one post-boundary layer to prune: "
+            f"boundary={boundary}, num_hidden_layers={num_layers}."
+        )
+
+    engram_layers = tuple(getattr(config, "engram_layer_ids", None) or ())
+    if boundary in engram_layers:
+        raise ValueError(
+            f"layer_pruned_kv_prefill does not support an Engram layer on boundary layer {boundary}: "
+            f"engram_layer_ids={engram_layers!r}."
+        )
+    return boundary
+
+
+def validate_global_kv_prefill_config(vllm_config: VllmConfig) -> None:
+    """Validate DeepSeek-V4.1 checkpoint topology, positive SWA window, and unpacked cache layout."""
+    model_config = vllm_config.model_config
+    v41_config = normalize_deepseek_v41_config(getattr(model_config, "hf_text_config", None) or model_config.hf_config)
+    prefill_cfg = get_layer_pruned_kv_prefill_config(vllm_config)
+    resolve_deepseek_v41_global_kv_boundary(v41_config, requested_boundary=prefill_cfg.boundary_layer)
+    sliding_window = getattr(v41_config, "sliding_window", None)
+    if isinstance(sliding_window, bool) or not isinstance(sliding_window, int) or sliding_window <= 0:
+        raise ValueError(f"layer_pruned_kv_prefill requires a positive integer sliding_window, got {sliding_window!r}.")
+    if uses_a5_packed_cache():
+        raise ValueError("layer_pruned_kv_prefill requires unpacked DeepSeek-V4.1 KV caches.")
+
+
+DEEPSEEK_V41_LAYER_PRUNED_KV_HANDOFF_CAPABILITY = LayerPrunedKVHandoffCapability(
+    validate_config=validate_global_kv_prefill_config,
+)

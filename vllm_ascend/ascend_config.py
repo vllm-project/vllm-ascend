@@ -20,7 +20,7 @@ import importlib.util
 import json
 import math
 import os
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from statistics import NormalDist
@@ -625,6 +625,84 @@ def has_deepseek_v41_engram(vllm_config: VllmConfig) -> bool:
     )
 
 
+@config(config=ConfigDict(frozen=True, extra="forbid"))
+class LayerPrunedKVPrefillConfig:
+    """Configuration for model-agnostic layer-pruned global-KV prefill and partial-KV handoff.
+
+    Accepts either a boolean shorthand (``{"layer_pruned_kv_prefill": true}``) or a
+    mapping (``{"layer_pruned_kv_prefill": {"enabled": true, "boundary_layer": 20}}``).
+    When ``boundary_layer`` is ``None``, the model adapter derives the boundary from
+    its global KV source layer topology.
+    """
+
+    enabled: bool = False
+    boundary_layer: int | None = None
+
+    @field_validator("enabled", mode="before")
+    @classmethod
+    def _validate_enabled(cls, v: Any) -> bool:
+        return validate_additional_config_bool(v, "additional_config.layer_pruned_kv_prefill.enabled")
+
+    @field_validator("boundary_layer", mode="before")
+    @classmethod
+    def _validate_boundary_layer(cls, v: Any) -> int | None:
+        if v is None:
+            return None
+        if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+            raise ValueError(
+                f"additional_config.layer_pruned_kv_prefill.boundary_layer must be a non-negative int, got {v!r}."
+            )
+        return v
+
+    @model_validator(mode="after")
+    def _validate_consistency(self) -> LayerPrunedKVPrefillConfig:
+        if self.boundary_layer is not None and not self.enabled:
+            raise ValueError("additional_config.layer_pruned_kv_prefill.boundary_layer requires enabled=True.")
+        return self
+
+    @classmethod
+    def from_additional_config(cls, additional_config: Mapping[str, Any] | None) -> LayerPrunedKVPrefillConfig:
+        if not isinstance(additional_config, Mapping) or "layer_pruned_kv_prefill" not in additional_config:
+            return cls()
+        raw = additional_config["layer_pruned_kv_prefill"]
+        if raw is None:
+            return cls()
+        if isinstance(raw, cls):
+            return raw
+        if isinstance(raw, (bool, str)):
+            return cls(
+                enabled=validate_additional_config_bool(raw, "additional_config.layer_pruned_kv_prefill"),
+            )
+        if isinstance(raw, Mapping):
+            return cls(**raw)
+        raise ValueError(
+            "additional_config.layer_pruned_kv_prefill must be a boolean or mapping "
+            f"with 'enabled'/'boundary_layer', got {raw!r}."
+        )
+
+
+def get_layer_pruned_kv_prefill_config(vllm_config: VllmConfig | None) -> LayerPrunedKVPrefillConfig:
+    """Resolve the model-agnostic layer-pruned global-KV prefill configuration."""
+    if vllm_config is None:
+        return LayerPrunedKVPrefillConfig()
+    return LayerPrunedKVPrefillConfig.from_additional_config(getattr(vllm_config, "additional_config", None))
+
+
+def uses_layer_pruned_kv_prefill_handoff(vllm_config: VllmConfig | None) -> bool:
+    """Return whether strict layer-pruned partial-KV handoff is enabled."""
+    return get_layer_pruned_kv_prefill_config(vllm_config).enabled
+
+
+def is_layer_pruned_kv_prefill_producer(vllm_config: VllmConfig | None) -> bool:
+    """Return whether this engine is a dedicated layer-pruned global-KV prefill producer."""
+    if not uses_layer_pruned_kv_prefill_handoff(vllm_config):
+        return False
+    kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
+    return bool(
+        kv_transfer_config is not None and kv_transfer_config.is_kv_producer and not kv_transfer_config.is_kv_consumer
+    )
+
+
 def normalize_engram_config(vllm_config: VllmConfig) -> None:
     """Resolve the unified input before upstream Engram validation and hashing."""
     additional = getattr(vllm_config, "additional_config", None)
@@ -926,6 +1004,9 @@ class AscendConfig:
     scheduler_config: SchedulerConfig = dataclasses.field(default_factory=lambda: SchedulerConfig())
     sparse_kv_offload_config: Any = dataclasses.field(kw_only=True)
     kvpp_config: KVPPConfig = dataclasses.field(default_factory=KVPPConfig, kw_only=True)
+    layer_pruned_kv_prefill: LayerPrunedKVPrefillConfig = dataclasses.field(
+        default_factory=LayerPrunedKVPrefillConfig, kw_only=True
+    )
     expert_offload_config: ExpertOffloadConfig = dataclasses.field(default_factory=ExpertOffloadConfig)
 
     # ---- derived fields: sentinel default, after-validator overwrites ----
@@ -2321,6 +2402,7 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
         vllm_config, additional_config.get("sparse_kv_offload_config", {})
     )
     kvpp_config = KVPPConfig.from_vllm_config(vllm_config)
+    layer_pruned_kv_prefill = LayerPrunedKVPrefillConfig.from_additional_config(additional_config)
     # dump_config: keep the mutual-exclusion / materialize logic as a factory
     # pre-step; the resolved path is passed as the dump_config_path field.
     dump_config_path = AscendConfig._resolve_dump_config_path(additional_config)
@@ -2360,6 +2442,8 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
         # Factory-injected: derived from additional_config.enable_kvpp + TP.
         "enable_kvpp",
         "kvpp_config",
+        # Factory-injected: accepts bool shorthand or dict for LayerPrunedKVPrefillConfig.
+        "layer_pruned_kv_prefill",
         # Factory-only input: materialized by _resolve_dump_config_path and
         # replaced with the validated dump_config_path field below.
         "dump_config",
@@ -2409,6 +2493,7 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
         sparse_kv_offload_config=sparse_kv,
         eplb_config=eplb_config,
         kvpp_config=kvpp_config,
+        layer_pruned_kv_prefill=layer_pruned_kv_prefill,
         dump_config_path=dump_config_path,
         runtime_config_path=runtime_boot.path,
         runtime_config_hot_reload=runtime_boot.hot_reload,

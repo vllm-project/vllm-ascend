@@ -39,7 +39,12 @@ from vllm_ascend.core.kv_cache_compat import (
     UniformTypeKVCacheSpecs,
     get_group_layout,
 )
-from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec, is_circular_kv_cache_spec
+from vllm_ascend.core.kv_cache_interface import (
+    AscendSFAIndexerCacheSpec,
+    PartialKVHandoffDescriptor,
+    is_circular_kv_cache_spec,
+    resolve_partial_kv_handoff_descriptor,
+)
 from vllm_ascend.core.kv_cache_placement import map_kvpp_layers_to_owners
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeConnectorMetadata,
@@ -326,6 +331,9 @@ class MooncakeTransferAddressMixin:
 class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
     """Worker implementation shared by Mooncake transfer modes."""
 
+    supports_kv_both: bool = False
+    partial_kv_handoff: PartialKVHandoffDescriptor | None = None
+
     @staticmethod
     def _get_transfer_max_workers(vllm_config: VllmConfig, default: int = 32) -> int:
         assert vllm_config.kv_transfer_config is not None
@@ -344,9 +352,24 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
 
         self.vllm_config = vllm_config
         self.kv_transfer_config = vllm_config.kv_transfer_config
-        if self.kv_transfer_config.is_kv_consumer == self.kv_transfer_config.is_kv_producer:
+        is_consumer = self.kv_transfer_config.is_kv_consumer
+        is_producer = self.kv_transfer_config.is_kv_producer
+        if (not is_consumer and not is_producer) or (is_consumer and is_producer and not self.supports_kv_both):
             raise ValueError(
                 f"Mooncake worker requires exactly one KV transfer role, got {self.kv_transfer_config.kv_role!r}"
+            )
+        self.partial_kv_handoff: PartialKVHandoffDescriptor | None = resolve_partial_kv_handoff_descriptor(
+            kv_cache_config, vllm_config
+        )
+        if (
+            is_consumer
+            and is_producer
+            and self.partial_kv_handoff is not None
+            and self.partial_kv_handoff.strict_outbound
+        ):
+            raise ValueError(
+                "Mooncake kv_both refiner nodes require a full-layer KV layout "
+                "and cannot enable strict partial-KV mode."
             )
         self.engine_id = engine_id
         self.kv_cache_config = kv_cache_config
@@ -634,6 +657,12 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
         if layout is None:
             layout = envs_vllm.VLLM_KV_CACHE_LAYOUT
         layout_name = getattr(layout, "name", layout)
+        descriptor = getattr(self, "partial_kv_handoff", None)
+        if descriptor is None:
+            descriptor = resolve_partial_kv_handoff_descriptor(self.kv_cache_config, getattr(self, "vllm_config", None))
+        strict_transfer_group_ids = (
+            set(descriptor.transferable_group_ids) if descriptor is not None and descriptor.strict_outbound else None
+        )
 
         for tensor_config in self.kv_cache_config.kv_cache_tensors:
             for layer_name in get_kv_cache_tensor_layers(tensor_config):
@@ -647,6 +676,9 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
                     raise ValueError(f"No KV cache was registered for configured layer {layer_name!r}.")
 
                 configured_layer_names.add(layer_name)
+                group_index = self.layer_name_to_group_index[layer_name]
+                if strict_transfer_group_ids is not None and group_index not in strict_transfer_group_ids:
+                    continue
                 # Foreign target layers alias scratch. Publish persistent owners
                 # only; MTP caches are absent from owners and remain replicated.
                 owner = self.kvpp_layer_owners.get(layer_name)
@@ -718,7 +750,7 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
                 layer_block_sizes.append(layer_block_size)
                 layer_dcp_sizes.append(get_spec_dcp_size(spec, self.dcp_size))
                 layer_dcp_sharded.append(spec.dcp_sharded)
-                group_indices.append(self.layer_name_to_group_index[layer_name])
+                group_indices.append(group_index)
                 kv_caches_base_addr.append(base_addrs)
                 block_strides_per_layer.append(block_strides)
                 block_lens_per_layer.append(block_lens)

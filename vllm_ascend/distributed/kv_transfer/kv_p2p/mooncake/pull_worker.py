@@ -5,9 +5,9 @@
 import queue
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from typing import Any, TypeVar
 
 import msgspec
@@ -19,7 +19,6 @@ from cachetools import LRUCache
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorTransferResults
 from vllm.logger import logger
-from vllm.utils.math_utils import cdiv
 from vllm.utils.network_utils import make_zmq_path
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
@@ -35,6 +34,7 @@ from vllm_ascend.core.kv_cache_compat import (
 )
 from vllm_ascend.core.kv_cache_interface import (
     AscendSFAIndexerCacheSpec,
+    PartialKVHandoffDescriptor,
     is_circular_kv_cache_spec,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import (
@@ -77,6 +77,12 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
     submission belong in the selected queue-processing strategy.
     """
 
+    partial_kv_handoff: PartialKVHandoffDescriptor | None = None
+    _partial_transferable_groups: frozenset[int] = frozenset()
+    _partial_rebuild_groups: frozenset[int] = frozenset()
+    _partial_transferable_layers: frozenset[str] = frozenset()
+    _allow_missing_rebuild_layers: bool = False
+
     def __init__(
         self,
         engine: Any,
@@ -98,6 +104,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         dcp_size: int,
         device: Any,
         ready_event: threading.Event,
+        partial_kv_handoff: PartialKVHandoffDescriptor | None = None,
     ) -> None:
         super().__init__(daemon=True, name="MooncakePullRecvingThread")
         self.engine = engine
@@ -178,7 +185,67 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         self.finished_requests: queue.SimpleQueue[tuple[str, bool]] = queue.SimpleQueue()
         self.invalid_block_ids: set[int] = set()
         self.invalid_block_ids_lock = threading.Lock()
+        self.partial_kv_handoff = partial_kv_handoff
+        self._partial_transferable_groups: frozenset[int] = (
+            frozenset(partial_kv_handoff.transferable_group_ids) if partial_kv_handoff is not None else frozenset()
+        )
+        self._partial_rebuild_groups: frozenset[int] = (
+            frozenset(partial_kv_handoff.rebuild_group_ids) if partial_kv_handoff is not None else frozenset()
+        )
+        self._partial_transferable_layers: frozenset[str] = (
+            frozenset(partial_kv_handoff.transferable_layer_names) if partial_kv_handoff is not None else frozenset()
+        )
+        self._allow_missing_rebuild_layers = False
         assert self.local_metadata is not None
+
+    @contextmanager
+    def _allow_missing_rebuild_layers_ctx(self, enabled: bool) -> Iterator[None]:
+        prev = self._allow_missing_rebuild_layers
+        self._allow_missing_rebuild_layers = enabled
+        try:
+            yield
+        finally:
+            self._allow_missing_rebuild_layers = prev
+
+    def _is_transferable_local_layer(self, local_layer_index: int) -> bool:
+        """Return whether a local layer belongs to the partial-KV transferable set."""
+        return (
+            self.group_indices[local_layer_index] in self._partial_transferable_groups
+            and self.layer_names[local_layer_index] in self._partial_transferable_layers
+        )
+
+    def _validate_matched_local_layers(
+        self,
+        layer_pairs_by_pp_rank: dict[int, list[tuple[int, int]]],
+        *,
+        allow_missing_rebuild_layers: bool = False,
+    ) -> None:
+        """Ensure producer metadata covers every layer required by this pull."""
+        matched_local_layer_indices = {
+            local_layer_index for layer_pairs in layer_pairs_by_pp_rank.values() for local_layer_index, _ in layer_pairs
+        }
+        missing_local_layer_indices = set(range(len(self.layer_names))) - matched_local_layer_indices
+        if not missing_local_layer_indices:
+            return
+
+        if allow_missing_rebuild_layers and self.partial_kv_handoff is not None:
+            disallowed_missing = [
+                layer_index
+                for layer_index in sorted(missing_local_layer_indices)
+                if self.group_indices[layer_index] not in self._partial_rebuild_groups
+            ]
+            if not disallowed_missing:
+                return
+            missing_transferable_layers = [self.layer_names[layer_index] for layer_index in disallowed_missing]
+            raise ValueError(
+                "Mooncake producer metadata is missing transferable layers required by this worker: "
+                f"{missing_transferable_layers}"
+            )
+
+        missing_local_layers = [self.layer_names[layer_index] for layer_index in sorted(missing_local_layer_indices)]
+        raise ValueError(
+            f"Mooncake producer metadata is missing layers required by this worker: {missing_local_layers}"
+        )
 
     def add_not_transfer_request(self, request_id: str) -> None:
         """Complete a health probe without reading producer KV cache."""
@@ -245,7 +312,9 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
             try:
                 endpoints = {(request.remote_host, request.remote_port) for request in requests.values()}
                 remote_host, remote_port = self._get_remote_endpoint(endpoints)
-                remote_metadata = self._get_remote_metadata(remote_engine_id, remote_host, remote_port)
+                allow_missing_rebuild = bool(requests) and all(request.partial_kv for request in requests.values())
+                with self._allow_missing_rebuild_layers_ctx(allow_missing_rebuild):
+                    remote_metadata = self._get_remote_metadata(remote_engine_id, remote_host, remote_port)
                 start = self._allocate_selection_index_offset(remote_engine_id, len(requests))
             except Exception:
                 # No READs have been submitted, so all requests can finish immediately.
@@ -283,7 +352,9 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
             try:
                 endpoints = {(request.remote_host, request.remote_port) for request in requests.values()}
                 remote_host, remote_port = self._get_remote_endpoint(endpoints)
-                remote_metadata = self._get_remote_metadata(remote_engine_id, remote_host, remote_port)
+                allow_missing_rebuild = bool(requests) and all(request.partial_kv for request in requests.values())
+                with self._allow_missing_rebuild_layers_ctx(allow_missing_rebuild):
+                    remote_metadata = self._get_remote_metadata(remote_engine_id, remote_host, remote_port)
                 start = self._allocate_selection_index_offset(remote_engine_id, len(requests))
                 future_to_task, submission_error = self._submit_transfer_group(
                     remote_engine_id, remote_metadata, requests, start
@@ -493,14 +564,10 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
             layer_pairs_by_pp_rank[remote_pp_rank] = layer_index_pairs
             groups_by_pp_rank[remote_pp_rank] = groups_by_layer_pair
 
-        missing_local_layer_indices = set(range(len(self.layer_names))) - matched_local_layer_indices
-        if missing_local_layer_indices:
-            missing_local_layers = [
-                self.layer_names[layer_index] for layer_index in sorted(missing_local_layer_indices)
-            ]
-            raise ValueError(
-                f"Mooncake producer metadata is missing layers required by this worker: {missing_local_layers}"
-            )
+        self._validate_matched_local_layers(
+            layer_pairs_by_pp_rank,
+            allow_missing_rebuild_layers=self._allow_missing_rebuild_layers,
+        )
         return groups_by_pp_rank, layer_pairs_by_pp_rank
 
     def _get_layer_remote_tp_rank_groups(
@@ -788,8 +855,18 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         for selection_index, (request_id, request_metadata) in enumerate(
             requests.items(), start=selection_index_offset
         ):
+            if request_metadata.partial_kv:
+                if self.partial_kv_handoff is None:
+                    raise ValueError(
+                        f"Mooncake received partial-KV request {request_id!r} without a handoff descriptor"
+                    )
+                partial_kv_end: int | None = request_metadata.num_computed_tokens + request_metadata.num_external_tokens
+            else:
+                partial_kv_end = None
             request_block_ids_by_spec = transfer_block_ids_by_spec.setdefault(request_id, {})
             for local_layer_index, remote_layer_index in layer_pairs:
+                if request_metadata.partial_kv and not self._is_transferable_local_layer(local_layer_index):
+                    continue
                 spec_index = self.spec_indices[local_layer_index]
                 spec = self.kv_cache_specs[spec_index]
                 layer_pair = (local_layer_index, remote_layer_index)
@@ -804,6 +881,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                     remote_metadata.group_indices[remote_layer_index],
                     # Request mappings can span PP ranks with different layouts.
                     (
+                        self.group_indices[local_layer_index],
                         local_dcp_size,
                         layer_remote_dcp_size,
                         remote_metadata.layer_block_sizes[remote_layer_index],
@@ -828,6 +906,28 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                             local_kernel_block_size,
                             remote_kernel_block_size,
                         )
+                    group_is_host_resident = bool(self.kv_cache_config.kv_cache_groups[group_index].host_resident)
+                    local_group_num_blocks = (
+                        getattr(self.kv_cache_config, "hisparse_host_num_blocks", None)
+                        if group_is_host_resident
+                        else getattr(self.local_metadata, "num_blocks", None)
+                    )
+                    if local_group_num_blocks is None:
+                        local_group_num_blocks = getattr(self.local_metadata, "num_blocks", None)
+                    remote_group_num_blocks = getattr(remote_metadata, "num_blocks", None)
+                    compute_kwargs: dict[str, Any] = {
+                        "num_external_tokens": request_metadata.num_external_tokens,
+                        "local_num_blocks": local_group_num_blocks,
+                        "remote_num_blocks": remote_group_num_blocks,
+                    }
+                    if partial_kv_end is not None:
+                        compute_kwargs["partial_kv_end"] = partial_kv_end
+                    remote_group_index = remote_metadata.group_indices[remote_layer_index]
+                    if remote_group_index >= len(request_metadata.remote_block_ids):
+                        raise ValueError(
+                            f"Mooncake request {request_id!r} missing remote_block_ids for remote group "
+                            f"{remote_group_index} (have {len(request_metadata.remote_block_ids)} groups)"
+                        )
                     transfer_block_ids = self._compute_group_block_ids(
                         request_id,
                         remote_tp_rank_groups,
@@ -837,7 +937,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                         remote_metadata.layer_block_sizes[remote_layer_index],
                         request_metadata.local_block_ids[group_index],
                         request_metadata.local_full_block_ids[group_index],
-                        request_metadata.remote_block_ids[remote_metadata.group_indices[remote_layer_index]],
+                        request_metadata.remote_block_ids[remote_group_index],
                         request_metadata.local_num_prompt_tokens,
                         request_metadata.remote_num_prompt_tokens,
                         request_metadata.num_computed_tokens,
@@ -848,7 +948,8 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                         remote_metadata.cp_kv_cache_interleave_size,
                         local_dcp_size,
                         remote_metadata.indexer_replication_sizes[remote_layer_index],
-                        include_last_prompt_token=self.kv_cache_config.kv_cache_groups[group_index].host_resident,
+                        include_last_prompt_token=group_is_host_resident,
+                        **compute_kwargs,
                     )
                     request_block_ids_by_spec[cache_key] = transfer_block_ids
 
@@ -900,6 +1001,10 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         remote_indexer_replication_size: int = 1,
         *,
         include_last_prompt_token: bool = False,
+        partial_kv_end: int | None = None,
+        num_external_tokens: int | None = None,
+        local_num_blocks: int | None = None,
+        remote_num_blocks: int | None = None,
     ) -> list[tuple[int, list[int], list[int]]]:
         """Pair remote TP ranks with local and remote kernel block IDs."""
         if local_dcp_size is None:
@@ -918,6 +1023,21 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                     "Mooncake circular cache requires exactly one block per request: "
                     f"request={request_id!r}, local={local_group_block_ids}, "
                     f"remote={remote_group_block_ids}"
+                )
+            local_bid = local_group_block_ids[0]
+            remote_bid = remote_group_block_ids[0]
+            if (
+                type(local_bid) is not int
+                or local_bid <= 0
+                or (local_num_blocks is not None and local_bid >= local_num_blocks)
+                or type(remote_bid) is not int
+                or remote_bid <= 0
+                or (remote_num_blocks is not None and remote_bid >= remote_num_blocks)
+            ):
+                raise ValueError(
+                    "Mooncake circular cache requires in-range positive integer logical block IDs: "
+                    f"request={request_id!r}, local={local_group_block_ids} (cap={local_num_blocks}), "
+                    f"remote={remote_group_block_ids} (cap={remote_num_blocks})"
                 )
             local_kernel_block_ids = self._expand_block_ids(
                 local_group_block_ids,
@@ -938,15 +1058,108 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
             # P publishes a window-sized suffix. Recover its logical position
             # before intersecting it with D's unhashed suffix; prefix hits and
             # different windows in a uniform group need not start together.
-            remote_start_idx = max(0, cdiv(remote_num_prompt_tokens, remote_block_size) - len(remote_group_block_ids))
+            remote_end_idx = (remote_num_prompt_tokens + remote_block_size - 1) // remote_block_size
+            remote_start_idx = max(0, remote_end_idx - len(remote_group_block_ids))
+            # Non-prefix-cacheable SWA groups (e.g. bounded-replay SWA) do not
+            # retain global-prefix hits locally; only hashed prefix pages owned
+            # by this SWA group count as locally resident history.
+            swa_prefix_cacheable = bool(getattr(spec, "prefix_cacheable", True)) and bool(
+                getattr(spec, "participates_in_prefix_caching", True)
+            )
+            local_swa_resident_tokens = (
+                min(num_computed_tokens, local_unhashed_start_idx * local_block_size) if swa_prefix_cacheable else 0
+            )
+            swa_start_token = local_swa_resident_tokens if num_external_tokens is not None else num_computed_tokens
+            max_transfer_end = (
+                local_num_prompt_tokens if include_last_prompt_token else max(local_num_prompt_tokens - 1, 0)
+            )
+            if num_external_tokens is not None:
+                required_end = min(num_computed_tokens + num_external_tokens, max_transfer_end)
+                if remote_num_prompt_tokens < required_end:
+                    raise ValueError(
+                        "Mooncake SWA remote_num_prompt_tokens does not cover the requested transfer range: "
+                        f"request={request_id!r}, remote_num_prompt_tokens={remote_num_prompt_tokens}, "
+                        f"required_end={required_end}"
+                    )
+            else:
+                required_end = min(max_transfer_end, remote_num_prompt_tokens)
+            # Validate every candidate SWA logical page (type and negotiated pool
+            # capacity) unconditionally BEFORE expansion or alignment—even when
+            # the required live window is empty (e.g. a 1-token prompt).
+            for r_idx, r_bid in enumerate(remote_group_block_ids):
+                if (
+                    type(r_bid) is not int
+                    or r_bid < 0
+                    or (remote_num_blocks is not None and r_bid >= remote_num_blocks)
+                ):
+                    raise ValueError(
+                        "Mooncake SWA remote block table contains an invalid or out-of-range logical page: "
+                        f"request={request_id!r}, remote_offset={r_idx}, block_id={r_bid!r}, "
+                        f"cap={remote_num_blocks}"
+                    )
+            for l_idx, l_bid in enumerate(local_group_block_ids):
+                if type(l_bid) is not int or l_bid < 0 or (local_num_blocks is not None and l_bid >= local_num_blocks):
+                    raise ValueError(
+                        "Mooncake SWA local block table contains an invalid or out-of-range logical page: "
+                        f"request={request_id!r}, local_offset={l_idx}, block_id={l_bid!r}, "
+                        f"cap={local_num_blocks}"
+                    )
+            if num_external_tokens is not None and required_end > swa_start_token:
+                window_history = max(spec.sliding_window - 1, 0) + getattr(spec, "extra_retained_tokens", 0)
+                needed_start_token = max(local_swa_resident_tokens, required_end - window_history)
+                # Every logical page intersecting the live SWA window
+                # [needed_start_token, required_end) must exist and be non-null
+                # in-range on both sides BEFORE expansion or alignment.
+                first_req_remote_page = needed_start_token // remote_block_size
+                end_req_remote_page = (required_end + remote_block_size - 1) // remote_block_size
+                for r_page in range(first_req_remote_page, end_req_remote_page):
+                    r_off = r_page - remote_start_idx
+                    req_r_bid = remote_group_block_ids[r_off] if 0 <= r_off < len(remote_group_block_ids) else None
+                    if (
+                        type(req_r_bid) is not int
+                        or req_r_bid <= 0
+                        or (remote_num_blocks is not None and req_r_bid >= remote_num_blocks)
+                    ):
+                        raise ValueError(
+                            "Mooncake SWA remote block table does not cover the required live window "
+                            f"with in-range non-null pages: request={request_id!r}, "
+                            f"needed=[{needed_start_token}, {required_end}), missing_remote_page={r_page}, "
+                            f"block_id={req_r_bid!r}, cap={remote_num_blocks}"
+                        )
+                first_req_local_page = needed_start_token // local_block_size
+                end_req_local_page = (required_end + local_block_size - 1) // local_block_size
+                for l_page in range(first_req_local_page, end_req_local_page):
+                    req_l_bid = local_full_group_block_ids[l_page] if l_page < len(local_full_group_block_ids) else None
+                    if (
+                        type(req_l_bid) is not int
+                        or req_l_bid <= 0
+                        or (local_num_blocks is not None and req_l_bid >= local_num_blocks)
+                    ):
+                        raise ValueError(
+                            "Mooncake SWA local block table does not cover the required live window "
+                            f"with in-range non-null pages: request={request_id!r}, "
+                            f"needed=[{needed_start_token}, {required_end}), missing_local_page={l_page}, "
+                            f"block_id={req_l_bid!r}, cap={local_num_blocks}"
+                        )
+            else:
+                needed_start_token = swa_start_token
             if local_block_size == remote_block_size:
                 start_idx = max(local_unhashed_start_idx, remote_start_idx)
-                local_kernel_block_ids = self._expand_block_ids(
-                    local_group_block_ids[start_idx - local_unhashed_start_idx :], local_block_size_scale
-                )
-                remote_kernel_block_ids = self._expand_block_ids(
-                    remote_group_block_ids[start_idx - remote_start_idx :], remote_block_size_scale
-                )
+                if num_external_tokens is not None and required_end > swa_start_token:
+                    # Skip leading NULL_BLOCK padding pages strictly below the live window.
+                    start_idx = max(start_idx, needed_start_token // local_block_size)
+                local_swa_slice = local_group_block_ids[start_idx - local_unhashed_start_idx :]
+                remote_swa_slice = remote_group_block_ids[start_idx - remote_start_idx :]
+                if num_external_tokens is not None:
+                    for pair_idx, (l_bid, r_bid) in enumerate(zip(local_swa_slice, remote_swa_slice)):
+                        if l_bid <= 0 or r_bid <= 0:
+                            raise ValueError(
+                                "Mooncake SWA equal-page transfer slice contains a null logical page: "
+                                f"request={request_id!r}, slice_offset={pair_idx}, "
+                                f"local_block={l_bid!r}, remote_block={r_bid!r}"
+                            )
+                local_kernel_block_ids = self._expand_block_ids(local_swa_slice, local_block_size_scale)
+                remote_kernel_block_ids = self._expand_block_ids(remote_swa_slice, remote_block_size_scale)
             else:
                 local_ids, remote_ids = align_swa_blocks(
                     local_group_block_ids,
@@ -957,10 +1170,25 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                     remote_block_size,
                     local_block_size_scale,
                     remote_block_size_scale,
-                    num_computed_tokens,
+                    swa_start_token,
                     remote_num_prompt_tokens,
                 )
                 local_kernel_block_ids, remote_kernel_block_ids = local_ids.tolist(), remote_ids.tolist()
+            if num_external_tokens is not None and required_end > swa_start_token:
+                kernel_block_size = local_block_size // local_block_size_scale
+                if required_end > needed_start_token:
+                    required_kblocks = (
+                        required_end + kernel_block_size - 1
+                    ) // kernel_block_size - needed_start_token // kernel_block_size
+                    if (
+                        len(local_kernel_block_ids) < required_kblocks
+                        or len(remote_kernel_block_ids) < required_kblocks
+                    ):
+                        raise ValueError(
+                            "Mooncake SWA aligned kernel blocks do not cover the required live window: "
+                            f"request={request_id!r}, required_blocks={required_kblocks}, "
+                            f"local={len(local_kernel_block_ids)}, remote={len(remote_kernel_block_ids)}"
+                        )
         elif full_attention:
             if is_dcp_transfer:
                 local_kernel_block_size = local_block_size // local_block_size_scale
@@ -1004,9 +1232,24 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                 #    all remote tokens are required.
                 # 2) Decode consumers like HiSparse Host Source must restore all
                 #    blocks, including the tail block (include_last_prompt_token=True).
-                end_token = min(
-                    local_num_prompt_tokens if include_last_prompt_token else local_num_prompt_tokens - 1,
-                    remote_num_prompt_tokens,
+                max_transfer_end = (
+                    local_num_prompt_tokens if include_last_prompt_token else max(local_num_prompt_tokens - 1, 0)
+                )
+                if partial_kv_end is None and num_external_tokens is not None:
+                    required_end = min(num_computed_tokens + num_external_tokens, max_transfer_end)
+                    if remote_num_prompt_tokens < required_end:
+                        raise ValueError(
+                            "Mooncake DCP remote_num_prompt_tokens does not cover the requested transfer range: "
+                            f"request={request_id!r}, remote_num_prompt_tokens={remote_num_prompt_tokens}, "
+                            f"required_end={required_end}"
+                        )
+                end_token = (
+                    partial_kv_end
+                    if partial_kv_end is not None
+                    else min(
+                        max_transfer_end,
+                        remote_num_prompt_tokens,
+                    )
                 )
                 if end_token <= num_computed_tokens:
                     return []
@@ -1035,14 +1278,26 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                             raise ValueError(
                                 "Mooncake DCP block tables do not cover the requested transfer token range"
                             )
+                        local_block_id = local_full_group_block_ids[local_page]
+                        remote_block_id = remote_group_block_ids[remote_page]
+                        if (
+                            type(local_block_id) is not int
+                            or local_block_id <= 0
+                            or (local_num_blocks is not None and local_block_id >= local_num_blocks)
+                            or type(remote_block_id) is not int
+                            or remote_block_id <= 0
+                            or (remote_num_blocks is not None and remote_block_id >= remote_num_blocks)
+                        ):
+                            raise ValueError(
+                                "Mooncake DCP block tables contain an invalid, null, or out-of-range logical page "
+                                f"in the transfer range: request={request_id!r}, local_page={local_page}, "
+                                f"local_block={local_block_id!r} (cap={local_num_blocks}), "
+                                f"remote_page={remote_page}, remote_block={remote_block_id!r} (cap={remote_num_blocks})"
+                            )
                         local_ids, remote_ids = block_ids_by_remote_dcp_rank.setdefault(remote_dcp_rank, ([], []))
-                        local_ids.append(
-                            local_full_group_block_ids[local_page] * local_block_size_scale
-                            + local_offset // kernel_block_size
-                        )
+                        local_ids.append(local_block_id * local_block_size_scale + local_offset // kernel_block_size)
                         remote_ids.append(
-                            remote_group_block_ids[remote_page] * remote_block_size_scale
-                            + remote_offset // kernel_block_size
+                            remote_block_id * remote_block_size_scale + remote_offset // kernel_block_size
                         )
 
                 transfer_block_ids: list[tuple[int, list[int], list[int]]] = []
@@ -1063,14 +1318,105 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                         for rank, (local_ids, remote_ids) in block_ids_by_remote_dcp_rank.items()
                     )
                 return transfer_block_ids
-            local_kernel_block_ids = self._expand_block_ids(local_group_block_ids, local_block_size_scale)
-            remote_kernel_block_ids = self._expand_block_ids(remote_group_block_ids, remote_block_size_scale)
             kernel_block_size = local_block_size // local_block_size_scale
             remote_start_block_idx = num_computed_tokens // kernel_block_size
-            remote_kernel_block_ids = remote_kernel_block_ids[remote_start_block_idx:]
+            if partial_kv_end is not None:
+                local_kernel_block_ids, remote_kernel_block_ids = self._slice_partial_kv_blocks(
+                    request_id=request_id,
+                    local_full_group_block_ids=local_full_group_block_ids,
+                    remote_group_block_ids=remote_group_block_ids,
+                    local_block_size_scale=local_block_size_scale,
+                    remote_block_size_scale=remote_block_size_scale,
+                    kernel_block_size=kernel_block_size,
+                    num_computed_tokens=num_computed_tokens,
+                    partial_kv_end=partial_kv_end,
+                    local_num_blocks=local_num_blocks,
+                    remote_num_blocks=remote_num_blocks,
+                )
+            else:
+                # Validate coverage and contributing logical pages BEFORE expansion.
+                total_local_kblocks = len(local_group_block_ids) * local_block_size_scale
+                total_remote_kblocks = max(
+                    0, len(remote_group_block_ids) * remote_block_size_scale - remote_start_block_idx
+                )
+                max_transfer_end = (
+                    local_num_prompt_tokens if include_last_prompt_token else max(local_num_prompt_tokens - 1, 0)
+                )
+                if num_external_tokens is not None:
+                    required_end = min(num_computed_tokens + num_external_tokens, max_transfer_end)
+                    if remote_num_prompt_tokens < required_end:
+                        raise ValueError(
+                            "Mooncake full-KV remote_num_prompt_tokens does not cover the requested transfer range: "
+                            f"request={request_id!r}, remote_num_prompt_tokens={remote_num_prompt_tokens}, "
+                            f"required_end={required_end}"
+                        )
+                else:
+                    required_end = min(max_transfer_end, remote_num_prompt_tokens)
+                if required_end > num_computed_tokens:
+                    required_kernel_blocks = (
+                        required_end + kernel_block_size - 1
+                    ) // kernel_block_size - remote_start_block_idx
+                    if total_local_kblocks < required_kernel_blocks or total_remote_kblocks < required_kernel_blocks:
+                        raise ValueError(
+                            "Mooncake full-KV block tables do not cover the requested transfer range: "
+                            f"request={request_id!r}, required_blocks={required_kernel_blocks}, "
+                            f"local={total_local_kblocks}, remote={total_remote_kblocks}, "
+                            f"start_token={num_computed_tokens}, end_token={required_end}, "
+                            f"kernel_block_size={kernel_block_size}"
+                        )
+                transferred_kernel_blocks = min(total_local_kblocks, total_remote_kblocks)
+                if transferred_kernel_blocks > 0:
+                    num_local_pages = (transferred_kernel_blocks + local_block_size_scale - 1) // local_block_size_scale
+                    for l_idx in range(num_local_pages):
+                        local_bid = local_group_block_ids[l_idx]
+                        if (
+                            type(local_bid) is not int
+                            or local_bid <= 0
+                            or (local_num_blocks is not None and local_bid >= local_num_blocks)
+                        ):
+                            raise ValueError(
+                                "Mooncake full-KV local block table contains an invalid, null, or out-of-range "
+                                f"logical page: request={request_id!r}, local_page_offset={l_idx}, "
+                                f"block_id={local_bid!r}, cap={local_num_blocks}"
+                            )
+                    first_remote_page = remote_start_block_idx // remote_block_size_scale
+                    end_remote_page = (
+                        remote_start_block_idx + transferred_kernel_blocks + remote_block_size_scale - 1
+                    ) // remote_block_size_scale
+                    for r_idx in range(first_remote_page, end_remote_page):
+                        remote_bid = remote_group_block_ids[r_idx]
+                        if (
+                            type(remote_bid) is not int
+                            or remote_bid <= 0
+                            or (remote_num_blocks is not None and remote_bid >= remote_num_blocks)
+                        ):
+                            raise ValueError(
+                                "Mooncake full-KV remote block table contains an invalid, null, or out-of-range "
+                                f"logical page: request={request_id!r}, remote_page={r_idx}, "
+                                f"block_id={remote_bid!r}, cap={remote_num_blocks}"
+                            )
+                local_kernel_block_ids = self._expand_block_ids(local_group_block_ids, local_block_size_scale)
+                remote_kernel_block_ids = self._expand_block_ids(remote_group_block_ids, remote_block_size_scale)[
+                    remote_start_block_idx:
+                ]
         elif isinstance(spec, MambaSpec):
-            local_kernel_block_ids = [local_group_block_ids[-spec.num_speculative_blocks - 1]]
-            remote_kernel_block_ids = [remote_group_block_ids[-1]]
+            local_bid = local_group_block_ids[-spec.num_speculative_blocks - 1]
+            remote_bid = remote_group_block_ids[-1]
+            if (
+                type(local_bid) is not int
+                or local_bid <= 0
+                or (local_num_blocks is not None and local_bid >= local_num_blocks)
+                or type(remote_bid) is not int
+                or remote_bid <= 0
+                or (remote_num_blocks is not None and remote_bid >= remote_num_blocks)
+            ):
+                raise ValueError(
+                    "Mooncake Mamba state requires in-range positive integer logical block IDs: "
+                    f"request={request_id!r}, local={local_bid!r} (cap={local_num_blocks}), "
+                    f"remote={remote_bid!r} (cap={remote_num_blocks})"
+                )
+            local_kernel_block_ids = [local_bid]
+            remote_kernel_block_ids = [remote_bid]
         else:
             raise NotImplementedError(f"Mooncake block ID expansion does not support {type(spec).__name__}")
 
@@ -1087,6 +1433,73 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
             )
             for candidate_tp_ranks in remote_tp_rank_groups
         ]
+
+    def _slice_partial_kv_blocks(
+        self,
+        *,
+        request_id: str,
+        local_full_group_block_ids: list[int],
+        remote_group_block_ids: list[int],
+        local_block_size_scale: int,
+        remote_block_size_scale: int,
+        kernel_block_size: int,
+        num_computed_tokens: int,
+        partial_kv_end: int,
+        local_num_blocks: int | None = None,
+        remote_num_blocks: int | None = None,
+    ) -> tuple[list[int], list[int]]:
+        """Align and slice local/remote kernel blocks for a partial-KV range."""
+        if num_computed_tokens % kernel_block_size != 0 or partial_kv_end % kernel_block_size != 0:
+            raise ValueError(
+                "Mooncake partial-KV token boundaries must align to kernel_block_size: "
+                f"request={request_id!r}, start={num_computed_tokens}, end={partial_kv_end}, "
+                f"kernel_block_size={kernel_block_size}"
+            )
+        start_block_idx = num_computed_tokens // kernel_block_size
+        end_block_idx = partial_kv_end // kernel_block_size
+        total_local_kblocks = len(local_full_group_block_ids) * local_block_size_scale
+        total_remote_kblocks = len(remote_group_block_ids) * remote_block_size_scale
+        if end_block_idx > total_local_kblocks or end_block_idx > total_remote_kblocks:
+            raise ValueError(
+                "Mooncake partial-KV block tables do not cover the requested token range: "
+                f"request={request_id!r}, end_block_idx={end_block_idx}, "
+                f"local={total_local_kblocks}, remote={total_remote_kblocks}"
+            )
+        if end_block_idx > start_block_idx:
+            first_local_page = start_block_idx // local_block_size_scale
+            end_local_page = (end_block_idx + local_block_size_scale - 1) // local_block_size_scale
+            for l_idx in range(first_local_page, end_local_page):
+                local_bid = local_full_group_block_ids[l_idx]
+                if (
+                    type(local_bid) is not int
+                    or local_bid <= 0
+                    or (local_num_blocks is not None and local_bid >= local_num_blocks)
+                ):
+                    raise ValueError(
+                        "Mooncake partial-KV local block table contains an invalid, null, or out-of-range "
+                        f"logical page: request={request_id!r}, local_page={l_idx}, "
+                        f"block_id={local_bid!r}, cap={local_num_blocks}"
+                    )
+            first_remote_page = start_block_idx // remote_block_size_scale
+            end_remote_page = (end_block_idx + remote_block_size_scale - 1) // remote_block_size_scale
+            for r_idx in range(first_remote_page, end_remote_page):
+                remote_bid = remote_group_block_ids[r_idx]
+                if (
+                    type(remote_bid) is not int
+                    or remote_bid <= 0
+                    or (remote_num_blocks is not None and remote_bid >= remote_num_blocks)
+                ):
+                    raise ValueError(
+                        "Mooncake partial-KV remote block table contains an invalid, null, or out-of-range "
+                        f"logical page: request={request_id!r}, remote_page={r_idx}, "
+                        f"block_id={remote_bid!r}, cap={remote_num_blocks}"
+                    )
+        local_full_kernel_ids = self._expand_block_ids(local_full_group_block_ids, local_block_size_scale)
+        remote_full_kernel_ids = self._expand_block_ids(remote_group_block_ids, remote_block_size_scale)
+        return (
+            local_full_kernel_ids[start_block_idx:end_block_idx],
+            remote_full_kernel_ids[start_block_idx:end_block_idx],
+        )
 
     @staticmethod
     def _prepare_block_transfer_ranges(
@@ -1427,13 +1840,38 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         dst_chunks: list[npt.NDArray[np.uint64]] = []
         length_chunks: list[npt.NDArray[np.uint64]] = []
         for spec_index, transfer_entries_by_layer in transfer_entries_by_spec.items():
-            # Equal local specs can correspond to different remote sequence
-            # layouts. Only share block/address caches within one such layout.
-            entries_by_dcp_size: dict[int, dict[tuple[int, int], list[tuple[str, list[int], list[int]]]]] = {}
+            # Equal local specs can correspond to different remote group or
+            # sequence layouts. Only share block/address caches within one layout.
+            local_groups = getattr(self, "group_indices", ())
+            remote_groups = getattr(remote_metadata, "group_indices", ())
+            remote_dcp_sizes = getattr(remote_metadata, "layer_dcp_sizes", ())
+            remote_block_sizes = getattr(remote_metadata, "layer_block_sizes", ())
+            remote_scales = getattr(remote_metadata, "block_size_scales", ())
+            remote_indexer_reps = getattr(remote_metadata, "indexer_replication_sizes", ())
+            entries_by_layout: dict[
+                tuple[int, int, int, int, int, int],
+                dict[tuple[int, int], list[tuple[str, list[int], list[int]]]],
+            ] = {}
             for layer_pair, entries in transfer_entries_by_layer.items():
-                layer_dcp_size = remote_metadata.layer_dcp_sizes[layer_pair[1]]
-                entries_by_dcp_size.setdefault(layer_dcp_size, {})[layer_pair] = entries
-            for grouped_entries in entries_by_dcp_size.values():
+                local_layer_index, remote_layer_index = layer_pair
+                layout_key = (
+                    local_groups[local_layer_index] if local_layer_index < len(local_groups) else spec_index,
+                    remote_groups[remote_layer_index] if remote_layer_index < len(remote_groups) else spec_index,
+                    (
+                        remote_dcp_sizes[remote_layer_index]
+                        if remote_layer_index < len(remote_dcp_sizes)
+                        else remote_dcp_size
+                    ),
+                    remote_block_sizes[remote_layer_index] if remote_layer_index < len(remote_block_sizes) else 0,
+                    (
+                        remote_scales[remote_layer_index][0]
+                        if remote_layer_index < len(remote_scales) and remote_scales[remote_layer_index]
+                        else 1
+                    ),
+                    remote_indexer_reps[remote_layer_index] if remote_layer_index < len(remote_indexer_reps) else 0,
+                )
+                entries_by_layout.setdefault(layout_key, {})[layer_pair] = entries
+            for grouped_entries in entries_by_layout.values():
                 post_read_action = self._append_spec_transfer_addresses(
                     spec_index=spec_index,
                     remote_pcp_rank=remote_pcp_rank,
@@ -1567,12 +2005,18 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         # Refresh all three LRUs together; re-fetch an incomplete layout.
         with self.remote_metadata_lock:
             cached_metadata = self.remote_metadata.get(remote_engine_id)
-            if (
-                cached_metadata is not None
-                and self.remote_tp_rank_groups.get(remote_engine_id) is not None
-                and self.remote_layer_index_pairs.get(remote_engine_id) is not None
-            ):
-                return cached_metadata
+            cached_layer_pairs = (
+                self.remote_layer_index_pairs.get(remote_engine_id)
+                if cached_metadata is not None and self.remote_tp_rank_groups.get(remote_engine_id) is not None
+                else None
+            )
+        if cached_metadata is not None and cached_layer_pairs is not None:
+            if getattr(self, "partial_kv_handoff", None) is not None:
+                self._validate_matched_local_layers(
+                    cached_layer_pairs,
+                    allow_missing_rebuild_layers=self._allow_missing_rebuild_layers,
+                )
+            return cached_metadata
 
         path = make_zmq_path("tcp", remote_host, remote_port)
         with zmq_ctx(zmq.REQ, path) as sock:  # type: ignore[attr-defined]
@@ -1612,6 +2056,7 @@ _ReceivingThreadT = TypeVar("_ReceivingThreadT", bound=MooncakePullRecvingThread
 class MooncakePullConnectorWorker(MooncakeBaseConnectorWorker):
     """Worker-side framework for Mooncake pull transfers."""
 
+    supports_kv_both: bool = True
     receiving_thread_cls: type[MooncakePullRecvingThread] | None = None
 
     def __init__(
@@ -1629,6 +2074,8 @@ class MooncakePullConnectorWorker(MooncakeBaseConnectorWorker):
         metadata = self.xfer_handshake_metadata
         if not isinstance(metadata, MooncakeTransferMetadata):
             raise RuntimeError("Mooncake KV caches were registered without transfer metadata")
+        if self.partial_kv_handoff is not None:
+            kwargs.setdefault("partial_kv_handoff", self.partial_kv_handoff)
         return thread_cls(
             engine=self.engine,
             vllm_config=self.vllm_config,
@@ -1711,4 +2158,4 @@ __all__ = [
 
 
 class _MemFabricPullWorker(_MemFabricTransport, MooncakePullConnectorWorker):
-    pass
+    supports_kv_both: bool = False

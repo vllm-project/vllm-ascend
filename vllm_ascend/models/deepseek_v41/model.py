@@ -76,7 +76,9 @@ from vllm_ascend.ascend_config import (
     EngramOffloadConfig,
     SharedEngramConfig,
     get_ascend_config,
+    get_layer_pruned_kv_prefill_config,
     is_deepgemm_mega_moe_requested,
+    is_layer_pruned_kv_prefill_producer,
 )
 from vllm_ascend.ascend_forward_context import MoECommType, select_moe_comm_method
 from vllm_ascend.attention.dsa_v1 import AscendDSAImpl, OProjBufferPool
@@ -127,10 +129,12 @@ from vllm_ascend.worker.v2.pp_transport import (
 )
 
 from .cache_config import (
+    DEEPSEEK_V41_LAYER_PRUNED_KV_HANDOFF_CAPABILITY,
     make_folded_index_cache_spec,
     make_index_cache_spec,
     make_mla_cache_spec,
     make_swa_cache_spec,
+    resolve_deepseek_v41_global_kv_boundary,
     uses_a5_packed_cache,
 )
 from .compressor import DeepseekV41Compressor
@@ -1392,10 +1396,12 @@ class DeepseekV41DecoderLayer(nn.Module):
 
     def write_kv(self, hidden_states, pre_mix, positions, input_ids=None):
         """Project the attention input and write this layer's cache only."""
-        assert not self.use_sequence_parallel and self.prefill_context_parallel_size == 1
-        del positions, input_ids
+        del input_ids
         x, _ = self._prepare_attention_input(hidden_states, pre_mix)
+        if self.use_sequence_parallel:
+            x = sp_all_gather(x)[: positions.shape[0]]
         self.self_attn.write_kv(x)
+        return x
 
     def forward(
         self,
@@ -1435,6 +1441,33 @@ class DeepseekV41DecoderLayer(nn.Module):
         return hidden_states, ffn_mixes.pre
 
 
+def _resolve_global_kv_prefill_cut(config: Any, vllm_config: VllmConfig) -> int | None:
+    """Return the inclusive global-KV boundary layer index when physical pruning is active."""
+    if not is_layer_pruned_kv_prefill_producer(vllm_config):
+        return None
+    parallel = vllm_config.parallel_config
+    if (
+        parallel.pipeline_parallel_size != 1
+        or parallel.prefill_context_parallel_size < 1
+        or parallel.decode_context_parallel_size != 1
+    ):
+        raise ValueError("DeepSeek-V4.1 layer-pruned global-KV prefill requires PP=1, PCP>=1, and DCP=1.")
+    prefill_cfg = get_layer_pruned_kv_prefill_config(vllm_config)
+    return resolve_deepseek_v41_global_kv_boundary(config, requested_boundary=prefill_cfg.boundary_layer)
+
+
+def _is_global_kv_prefill_pruned_weight(name: str, cut_layer: int) -> bool:
+    """Return whether a checkpoint tensor belongs past the pruned global-KV prefill boundary."""
+    clean = name[6:] if name.startswith("model.") else name
+    if clean.startswith(("norm.", "head.", "lm_head.")):
+        return True
+    if clean.startswith("layers."):
+        parts = clean.split(".", 2)
+        if len(parts) >= 2 and parts[1].isdigit():
+            return int(parts[1]) > cut_layer
+    return False
+
+
 class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
     """V4.1 backbone with delayed HC collapse and shared attention state."""
 
@@ -1451,6 +1484,8 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
         config = normalize_deepseek_v41_config(vllm_config.model_config.hf_config)
         quant_config = vllm_config.quant_config
         self.config = config
+        self._global_kv_prefill_cut = _resolve_global_kv_prefill_cut(config, vllm_config)
+        self._global_kv_prefill_pruned = self._global_kv_prefill_cut is not None
         self.has_engram = _engram_enabled_for_runtime(config, vllm_config)
         self.device = current_platform.device_type
         self.use_sequence_parallel_moe = vllm_config.parallel_config.use_sequence_parallel_moe
@@ -1480,8 +1515,11 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
             )
         else:
             self.embed_tokens = PPMissingLayer()
+        num_loaded_layers = (
+            self._global_kv_prefill_cut + 1 if self._global_kv_prefill_cut is not None else config.num_hidden_layers
+        )
         self.start_layer, self.end_layer, self.layers = make_layers(
-            config.num_hidden_layers,
+            num_loaded_layers,
             lambda prefix: self.decoder_layer_cls(
                 vllm_config, prefix, config=config, topk_indices_buffer=topk_indices_buffer
             ),
@@ -1497,7 +1535,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                 impl._oproj_buffer_pool = self._oproj_buffer_pool
                 impl.reserve_oproj_buffers(torch.device(self.device), vllm_config.model_config.dtype)
 
-        if get_pp_group().is_last_rank:
+        if get_pp_group().is_last_rank and not getattr(self, "_global_kv_prefill_pruned", False):
             self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         else:
             self.norm = PPMissingLayer()
@@ -1517,7 +1555,9 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                 dtype=vllm_config.model_config.dtype,
                 device=self.device,
             )
-            if get_pp_group().is_last_rank and needs_mtp_hidden_states
+            if get_pp_group().is_last_rank
+            and needs_mtp_hidden_states
+            and not getattr(self, "_global_kv_prefill_pruned", False)
             else None
         )
         self.make_empty_intermediate_tensors = make_pp_empty_intermediate_tensors(
@@ -1550,6 +1590,10 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
         for layer in self.layers:
             if isinstance(layer, DeepseekV41DecoderLayer):
                 layer.self_attn.shared_state = self.shared_attention_state
+        if self._global_kv_prefill_cut is not None:
+            cut_layer = self.layers[self._global_kv_prefill_cut]
+            if isinstance(cut_layer, DeepseekV41DecoderLayer):
+                cut_layer.self_attn._save_kv_on_write_kv = True
         self.pp_cache_transport = make_pp_cache_transport(
             vllm_config, config, prefix, self.start_layer, self.end_layer, self.shared_attention_state, topology
         )
@@ -1727,7 +1771,9 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
             self.register_buffer("engram_rotation", engram_rotation, persistent=False)
 
             self.decoder_replay_start = self.end_layer
-            self.decoder_replay_layers = make_decoder_replay(self, vllm_config)
+            self.decoder_replay_layers = (
+                None if getattr(self, "_global_kv_prefill_pruned", False) else make_decoder_replay(self, vllm_config)
+            )
 
             self._init_routing_input_ids_cache(vllm_config)
             rollback.pop_all()
@@ -1782,7 +1828,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
         return tuple(
             layer_id
             for layer_id in self.config.engram_layer_ids
-            if not isinstance(self.layers[layer_id], PPMissingLayer)
+            if layer_id < len(self.layers) and not isinstance(self.layers[layer_id], PPMissingLayer)
         )
 
     def _init_routing_input_ids_cache(self, vllm_config: VllmConfig) -> None:
@@ -2433,6 +2479,20 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                 result.update(engram_pending=events, engram_mask_ready_event=mask_ready, engram_graph_events=True)
         return result
 
+    def _validate_global_kv_prefill_runtime(self, pp_group: Any) -> int:
+        """Verify runtime topology and return the inclusive global-KV boundary cut index."""
+        if pp_group.world_size != 1:
+            raise RuntimeError("DeepSeek-V4.1 layer-pruned global-KV prefill requires PP=1.")
+        cut = getattr(self, "_global_kv_prefill_cut", None)
+        if cut is None:
+            cut = resolve_deepseek_v41_global_kv_boundary(self.config)
+        if self.start_layer != 0 or self.end_layer not in (cut + 1, self.config.num_hidden_layers):
+            raise RuntimeError(
+                "DeepSeek-V4.1 layer-pruned global-KV prefill expects layers [0, cut+1) or full backbone, "
+                f"got [{self.start_layer}, {self.end_layer}) for cut={cut}."
+            )
+        return cut
+
     def forward(
         self,
         input_ids,
@@ -2445,9 +2505,16 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
         engram_graph_events=False,
         lookback_token_ids=None,
         engram_mask_ready_event=None,
+        global_kv_prefill: bool = False,
     ):
         use_sequence_parallel = getattr(self, "use_sequence_parallel", False)
         pp_group = get_pp_group()
+        if getattr(self, "_global_kv_prefill_pruned", False) and not global_kv_prefill:
+            raise RuntimeError(
+                "Pruned DeepSeek-V4.1 global-KV prefill model cannot execute full-model forward "
+                "with global_kv_prefill=False."
+            )
+        global_kv_prefill_cut = self._validate_global_kv_prefill_runtime(pp_group) if global_kv_prefill else None
         full_num_tokens = positions.shape[0]
         if pp_group.is_first_rank:
             hidden_states = inputs_embeds if inputs_embeds is not None else self.embed_input_ids(input_ids)
@@ -2499,10 +2566,15 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
         last_layer = None
         image_token_mask = prepare_mega_gate_image_mask(input_ids, self.config) if input_ids is not None else None
         mhc_state = DecoderMHCState(image_token_mask=image_token_mask)
-        fusion_end = self.end_layer if self.decoder_replay_layers is None else self.decoder_replay_start
+        stop_layer = global_kv_prefill_cut if global_kv_prefill_cut is not None else self.end_layer
+        fusion_end = stop_layer if self.decoder_replay_layers is None else min(stop_layer, self.decoder_replay_start)
         aux_hidden_states = get_pp_transport_tensors(intermediate_tensors, PPTransportDataType.AUX_HIDDEN_STATES)
-        for layer in islice(self.layers, self.start_layer, self.end_layer):
-            if self.decoder_replay_layers is not None and layer.layer_idx == self.decoder_replay_start:
+        for layer in islice(self.layers, self.start_layer, stop_layer):
+            if (
+                global_kv_prefill_cut is None
+                and self.decoder_replay_layers is not None
+                and layer.layer_idx == self.decoder_replay_start
+            ):
                 num_late_aux = sum(
                     self.decoder_replay_start <= layer_idx < self.end_layer
                     for layer_idx in self.aux_hidden_state_layers
@@ -2561,6 +2633,10 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
             hidden_states, pre_mix = layer(
                 positions, hidden_states, pre_mix, None, input_ids=input_ids, next_layer=next_layer, mhc_state=mhc_state
             )
+        if global_kv_prefill_cut is not None:
+            result = self.layers[global_kv_prefill_cut].write_kv(hidden_states, pre_mix, positions, input_ids=input_ids)
+            self.shared_attention_state.reset()
+            return result
         self.shared_attention_state.reset()
         if not pp_group.is_last_rank:
             if use_sequence_parallel:
@@ -2612,6 +2688,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
 class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, SupportsPP, SupportsLoRA, SupportsEagle3):
     packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}
     model_cls = DeepseekV41Model
+    layer_pruned_kv_handoff_capability = DEEPSEEK_V41_LAYER_PRUNED_KV_HANDOFF_CAPABILITY
 
     hf_to_vllm_mapper = WeightsMapper(
         # Checkpoints omit the top-level ``model.`` prefix.
@@ -2662,7 +2739,13 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
         self.model.process_weights_after_loading()
 
     def is_unused_checkpoint_weight(self, name: str) -> bool:
-        return self.filter_unused_checkpoint_weights and any(
+        inner_model = getattr(self, "model", None)
+        if getattr(inner_model, "_global_kv_prefill_pruned", False):
+            cut = getattr(inner_model, "_global_kv_prefill_cut", None)
+            if cut is not None and _is_global_kv_prefill_pruned_weight(name, cut):
+                return True
+        filter_engram = getattr(self, "_filter_engram_checkpoint_weights", self.filter_unused_checkpoint_weights)
+        return filter_engram and any(
             name.endswith(f"layers.{layer}.engram.embed.{suffix}")
             for layer in self.config.engram_layer_ids
             for suffix in ("weight", "scale")
@@ -2680,17 +2763,29 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
         self.filter_unused_checkpoint_weights = isinstance(
             shared_config, SharedEngramConfig
         ) and shared_config.backend in ("a2", "a5")
+        self._filter_engram_checkpoint_weights = self.filter_unused_checkpoint_weights
         # A5's packaged cache operators are qualified for eager prefill and
         # full-graph decode. Runtime NONE must bypass the compiled model rather
         # than entering a piecewise torch.compile path.
         self.requires_uncompiled_fallback = DeviceOperator.get_dsv41_packed_cache_ops() is not None
 
         self.model = self.model_cls(vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model"))
+        if getattr(self.model, "_global_kv_prefill_pruned", False):
+            load_config = getattr(vllm_config, "load_config", None)
+            extra = getattr(load_config, "model_loader_extra_config", None) or {}
+            can_lazy_filter = (
+                load_config is not None
+                and getattr(load_config, "load_format", None) == "safetensors"
+                and getattr(load_config, "safetensors_load_strategy", None) in (None, "lazy")
+                and not extra.get("enable_multithread_load")
+            )
+            if can_lazy_filter:
+                self.filter_unused_checkpoint_weights = True
         with ExitStack() as rollback:
             for module in self.model.modules():
                 if getattr(module, "_shared_pool_client", None) is not None:
                     rollback.callback(rollback_shared_engram, module.close_host_offload)
-            if get_pp_group().is_last_rank:
+            if get_pp_group().is_last_rank and not getattr(self.model, "_global_kv_prefill_pruned", False):
                 self.lm_head = ParallelLMHead(
                     config.vocab_size,
                     config.hidden_size,
@@ -2705,8 +2800,12 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
             self.logits_processor = LogitsProcessor(config.vocab_size)
             self.make_empty_intermediate_tensors = self.model.make_empty_intermediate_tensors
             # Set MoE hyperparameters
-            self.num_moe_layers = self.config.num_hidden_layers
             self.set_moe_parameters()
+            self.num_moe_layers = (
+                len(self.moe_layers)
+                if getattr(self.model, "_global_kv_prefill_pruned", False)
+                else self.config.num_hidden_layers
+            )
             from vllm_ascend.ascend_forward_context import MoECommType
             from vllm_ascend.ops.fused_moe.moe_comm_method import get_moe_comm_method
 
@@ -2778,10 +2877,13 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
         engram_mask_ready_event=None,
         engram_query_start_loc=None,
         engram_valid_token_count=None,
+        global_kv_prefill: bool = False,
     ):
         if self.use_flashmla:
             self.model.shared_attention_state.begin_flashmla_forward()
         if engram_query_start_loc is not None:
+            if global_kv_prefill:
+                raise RuntimeError("DeepSeek-V4.1 global-KV prefill does not support captured graph Engram inputs.")
             with self.model.captured_engram_inputs(
                 input_ids, positions, lookback_token_ids, engram_query_start_loc, engram_valid_token_count
             ) as graph_inputs:
@@ -2804,6 +2906,7 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
             engram_graph_events=engram_graph_events,
             lookback_token_ids=lookback_token_ids,
             engram_mask_ready_event=engram_mask_ready_event,
+            global_kv_prefill=global_kv_prefill,
         )
 
     @property
@@ -2918,7 +3021,14 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
         heads_per_rank = self.config.num_attention_heads // tp_size
         head_start = tp_rank * heads_per_rank
 
+        global_kv_prefill_pruned = bool(getattr(self.model, "_global_kv_prefill_pruned", False))
+        global_kv_prefill_cut = getattr(self.model, "_global_kv_prefill_cut", None)
         for name, loaded_weight in weights:
+            if global_kv_prefill_pruned and (
+                (global_kv_prefill_cut is not None and _is_global_kv_prefill_pruned_weight(name, global_kv_prefill_cut))
+                or is_pp_missing_parameter(name, self)
+            ):
+                continue
             spec_layer = get_spec_layer_idx_from_weight_name(self.config, name)
             if spec_layer is not None:
                 continue  # skip spec decode layers for main model
