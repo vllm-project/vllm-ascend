@@ -1,4 +1,5 @@
 import math
+import os
 from contextlib import contextmanager
 from contextvars import ContextVar
 from enum import Enum
@@ -39,6 +40,49 @@ _MRV2_DRAFT_ROUTING_CONFIG: ContextVar[VllmConfig | None] = ContextVar("_MRV2_DR
 _MEGA_MOE_TOKENS_PER_RANK_LIMIT = 16384
 _DISPATCH_FFN_COMBINE_TOKENS_PER_RANK_LIMIT = 512
 _MC2_TOKENS_PER_RANK_LIMIT = 512
+_ASCEND_950PR_UB_DOMAIN_SIZE = 4
+
+
+def _get_a5_soc_name() -> str:
+    """Return the runtime or build-time Ascend 950 SoC name when available."""
+    npu = getattr(torch, "npu", None)
+    if npu is not None:
+        is_available = getattr(npu, "is_available", None)
+        get_device_name = getattr(npu, "get_device_name", None)
+        if callable(is_available) and callable(get_device_name):
+            try:
+                if is_available():
+                    current_device = getattr(npu, "current_device", None)
+                    dev_idx = current_device() if callable(current_device) else 0
+                    name = get_device_name(dev_idx)
+                    if isinstance(name, str) and name:
+                        return name
+            except Exception:
+                pass
+    env_soc = os.getenv("SOC_VERSION", "")
+    if env_soc:
+        return env_soc
+    try:
+        from vllm_ascend import _build_info  # type: ignore[import-not-found]
+
+        soc = getattr(_build_info, "__soc_version__", "")
+        if isinstance(soc, str):
+            return soc
+    except Exception:
+        pass
+    return ""
+
+
+def _get_a5_flat_mc2_max_ep_world_size() -> int | None:
+    """Return the single-UB-domain EP limit on Ascend 950 variants without full-mesh UB.
+
+    Ascend 950PR interconnects cards in 4-card UB domains with PCIe between
+    domains, so flat (non-hierarchical) MC2 and fused MegaMoE cannot span
+    ``ep_world_size > 4``. Ascend 950DT has no such 4-card UB cap.
+    """
+    if "950pr" in _get_a5_soc_name().lower():
+        return _ASCEND_950PR_UB_DOMAIN_SIZE
+    return None
 
 
 def _is_decode_only_node(vllm_config: VllmConfig) -> bool:
@@ -412,11 +456,27 @@ def _select_capacity_and_world_size_moe_comm_method(
     is_draft_model: bool = False,
     draft_moe_quant_type: QuantType = QuantType.NONE,
 ) -> MoECommType:
+    # The EP group spans DP x PCP x TP ranks and never includes PP (each PP
+    # stage owns different layers), so divide out pipeline_parallel_size to get
+    # the real EP group size.
+    ep_world_size = (
+        vllm_config.parallel_config.world_size_across_dp // vllm_config.parallel_config.pipeline_parallel_size
+    )
+    ascend_config = get_ascend_config()
+    max_flat_mc2_ep = _get_a5_flat_mc2_max_ep_world_size()
+    crosses_ub_domain = max_flat_mc2_ep is not None and ep_world_size > max_flat_mc2_ep
+
     if is_deepgemm_mega_moe_requested(vllm_config) and getattr(get_ep_group(), "_deepgemm_supported", False) is True:
         if not is_draft_model or draft_moe_quant_type == QuantType.W4A8MXFP:
             return MoECommType.FUSED_MC2
-    if get_ascend_config().enable_fused_mc2 == 1:
-        if is_mega_moe_supported():
+    if ascend_config.enable_fused_mc2 == 1:
+        if crosses_ub_domain:
+            logger.warning_once(
+                "Ascend 950PR UB domains span %d cards; skipping FUSED_MC2 for ep_world_size=%d.",
+                max_flat_mc2_ep,
+                ep_world_size,
+            )
+        elif is_mega_moe_supported():
             if is_draft_model and draft_moe_quant_type not in A5_SUPPORT_MEGA_MOE_QUANT_TYPES:
                 # The A5 mega moe (FUSED_MC2) operator only supports a subset of
                 # quantized weight layouts. An unquantized (or unsupported-quantized)
@@ -436,14 +496,15 @@ def _select_capacity_and_world_size_moe_comm_method(
         "num_experts_per_tok",
         getattr(text_config, "num_experts_per_token", None) or getattr(text_config, "top_k_experts", 1),
     )
-    # The EP group spans DP x PCP x TP ranks and never includes PP (each PP
-    # stage owns different layers), so divide out pipeline_parallel_size to get
-    # the real EP group size.
-    ep_world_size = (
-        vllm_config.parallel_config.world_size_across_dp // vllm_config.parallel_config.pipeline_parallel_size
-    )
     if (num_tokens is None or num_tokens <= mc2_tokens_capacity) and ep_world_size > 1:
-        return MoECommType.MC2
+        if not crosses_ub_domain or getattr(ascend_config, "mc2_comm_alg", None) == "hierarchy":
+            return MoECommType.MC2
+        logger.warning_once(
+            "Ascend 950PR UB domains span %d cards; falling back from flat MC2 for ep_world_size=%d "
+            "(set mc2_comm_alg='hierarchy' to opt into hierarchical MC2).",
+            max_flat_mc2_ep,
+            ep_world_size,
+        )
     if ep_world_size <= num_experts_per_tok:
         return MoECommType.ALLGATHER
     return MoECommType.ALLTOALL

@@ -743,3 +743,42 @@ def test_prefill_mc2_capacity_keeps_per_rank_operator_limit(monkeypatch, fused, 
     config.speculative_config = None
     afc.set_mc2_tokens_capacity(config, 500, 1)
     assert afc.get_mc2_tokens_capacity() == expected
+
+
+@pytest.mark.parametrize(
+    ("soc_name", "world_size", "top_k_experts", "enable_fused_mc2", "mc2_comm_alg", "expected"),
+    [
+        # Ascend 950PR within a 4-card UB domain keeps MC2 / FUSED_MC2.
+        ("Ascend950PR_9579", 4, 8, 0, None, MoECommType.MC2),
+        ("Ascend950PR_9579", 4, 8, 1, None, MoECommType.FUSED_MC2),
+        # Ascend 950PR across UB domains (ep_world_size > 4) avoids flat MC2 / FUSED_MC2.
+        ("Ascend950PR_9579", 16, 8, 0, None, MoECommType.ALLTOALL),
+        ("Ascend950PR_9579", 16, 8, 1, None, MoECommType.ALLTOALL),
+        ("Ascend950PR_9579", 8, 8, 0, None, MoECommType.ALLGATHER),
+        # Explicit hierarchical MC2 opt-in still selects MC2 on 950PR EP16.
+        ("Ascend950PR_9579", 16, 8, 0, "hierarchy", MoECommType.MC2),
+        # Ascend 950DT has no 4-card UB cap.
+        ("Ascend950DT_9595", 16, 8, 0, None, MoECommType.MC2),
+        ("Ascend950DT_9595", 16, 8, 1, None, MoECommType.FUSED_MC2),
+    ],
+)
+def test_select_moe_comm_method_a5_950pr_ub_domain_guard(
+    monkeypatch, soc_name, world_size, top_k_experts, enable_fused_mc2, mc2_comm_alg, expected
+):
+    _patch_select_moe_comm_method_deps(
+        monkeypatch,
+        device_type=AscendDeviceType.A5,
+        capacity=128,
+        ep_world_size=world_size,
+        enable_fused_mc2=enable_fused_mc2,
+    )
+    monkeypatch.setattr(
+        afc,
+        "get_ascend_config",
+        lambda: SimpleNamespace(enable_fused_mc2=enable_fused_mc2, mc2_comm_alg=mc2_comm_alg),
+    )
+    monkeypatch.setattr(afc, "is_mega_moe_supported", lambda: True)
+    monkeypatch.setattr(afc, "_get_a5_soc_name", lambda: soc_name)
+    vllm_config = _make_vllm_config(world_size=world_size, top_k_experts=top_k_experts)
+
+    assert afc.select_moe_comm_method(64, vllm_config) == expected
