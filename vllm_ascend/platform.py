@@ -1941,19 +1941,15 @@ def _setup_layerwise_offload_scheduler(vllm_config: VllmConfig, ascend_config) -
     if get_layerwise_offload_config(getattr(vllm_config, "kv_transfer_config", None)) is None:
         return
     cfg = vllm_config.scheduler_config
-    if cfg.scheduler_cls is None:
-        if ascend_config.scheduler_config.enable_balance_scheduling:
-            return
-        async_mode = cfg.async_scheduling
-    elif cfg.scheduler_cls in (
-        "vllm.v1.core.sched.scheduler.Scheduler",
-        "vllm.v1.core.sched.async_scheduler.AsyncScheduler",
-    ):
-        async_mode = cfg.scheduler_cls.endswith(".AsyncScheduler")
-    else:
-        return  # Preserve specialized strategies until the cache plan is known.
-    name = "LayerwiseOffloadAsyncScheduler" if async_mode else "LayerwiseOffloadScheduler"
-    cfg.scheduler_cls = f"vllm_ascend.core.layerwise_offload_scheduler.{name}"
+    defaults: dict[str | None, bool] = {
+        "vllm.v1.core.sched.scheduler.Scheduler": False,
+        "vllm.v1.core.sched.async_scheduler.AsyncScheduler": True,
+    }
+    if not ascend_config.scheduler_config.enable_balance_scheduling:
+        defaults[None] = cfg.async_scheduling
+    if cfg.scheduler_cls in defaults:
+        name = "LayerwiseOffloadAsyncScheduler" if defaults[cfg.scheduler_cls] else "LayerwiseOffloadScheduler"
+        cfg.scheduler_cls = f"vllm_ascend.core.layerwise_offload_scheduler.{name}"
 
 
 def _swa_bounded_replay_unsupported_mode(ascend_config) -> str | None:

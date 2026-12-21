@@ -1,13 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Default scheduling strategies with offload-aware local prefix adoption."""
 
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.request import Request
 
 
-class LayerwiseOffloadSchedulerMixin:
+class LayerwiseOffloadScheduler(Scheduler):
     supports_layerwise_offload_prefix = True
 
     def _get_local_prefix_cache_hit(self, request: Request, max_cache_hit_length: int | None = None):
@@ -15,15 +14,9 @@ class LayerwiseOffloadSchedulerMixin:
         limit = prepare(request, max_cache_hit_length) if prepare else None
         if limit is None:
             return super()._get_local_prefix_cache_hit(request, max_cache_hit_length)
-        # Re-query all groups at the safe endpoint: slicing an older SWA block
-        # table cannot recreate the pages required by its earlier window.
-        blocks, num_local, shared_boundary = self.kv_cache_manager.get_computed_blocks(request, limit)
-        return blocks, num_local, shared_boundary, False
+        # Re-query SWA groups at the recoverable endpoint, never slice a later window.
+        return (*self.kv_cache_manager.get_computed_blocks(request, limit), False)
 
 
-class LayerwiseOffloadScheduler(LayerwiseOffloadSchedulerMixin, Scheduler):
-    pass
-
-
-class LayerwiseOffloadAsyncScheduler(LayerwiseOffloadSchedulerMixin, AsyncScheduler):
+class LayerwiseOffloadAsyncScheduler(AsyncScheduler, LayerwiseOffloadScheduler):
     pass

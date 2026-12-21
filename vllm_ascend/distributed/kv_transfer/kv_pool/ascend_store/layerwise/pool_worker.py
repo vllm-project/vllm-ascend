@@ -1419,26 +1419,12 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                 continue
             if request.load_spec is None or not request.load_spec.can_load:
                 continue
-            cached_tokens = request.load_spec.kvpool_cached_tokens
+            spec = request.load_spec
             use_eagle = getattr(self, "use_eagle", False)
-            if not self.layerwise_offload and not use_eagle:
-                cached_tokens = request.load_spec.pool_hit_tokens
-            if use_eagle and request.load_spec.kvpool_cached_tokens == request.target_token_len - 1:
-                # Full-hit path: the trailing block is recomputed and will be
-                # re-stored by the normal save path, so never skip it here.
-                logger.debug(
-                    "Reqid: %s full-hit tail recompute path, tail block will be re-stored",
-                    request.req_id,
-                )
-            group_block_hashes = get_block_hashes(
-                request.block_hashes,
-                block_size,
-                self.hash_block_size,
-            )
-            load_start_block = request.load_spec.vllm_cached_tokens // block_size if not reuses_buffer else 0
-            cached_full_blocks = cached_tokens // block_size
-            if self.layerwise_offload and not use_eagle and not request.load_spec.layerwise_previous_step:
-                cached_full_blocks = request.load_spec.offload_blocks(block_size)
+            cached_tokens = spec.kvpool_cached_tokens if self.layerwise_offload or use_eagle else spec.pool_hit_tokens
+            group_block_hashes = get_block_hashes(request.block_hashes, block_size, self.hash_block_size)
+            load_start_block = 0 if reuses_buffer else spec.vllm_cached_tokens // block_size
+            cached_full_blocks = spec.load_blocks(block_size, self.layerwise_offload, use_eagle)
             full_blocks = min(cached_full_blocks, len(group_block_hashes))
             partial_block_index = None
             if self.layerwise_offload and request.load_spec.layerwise_previous_step:
