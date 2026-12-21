@@ -81,10 +81,10 @@ def _check_sharded_qsa(rank: int, port: int) -> None:
     dist.init_process_group("hccl", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=2)
     try:
         group = SimpleNamespace(world_size=2, rank_in_group=rank, device_group=dist.group.WORLD)
-        # Two ragged prefixes and a short local request. The odd number
-        # of split rows also exercises output-only padding before HCCL.
-        sizes = [3585, 63, 3838]
-        prefixes = [16385, 101, 9837]
+        # The one-row request belongs to only one rank. The odd total
+        # exercises output-only padding before the collective.
+        sizes = [3585, 1, 63, 3838]
+        prefixes = [16385, 4096, 101, 9837]
         rows = sum(sizes)
         starts = torch.tensor([0, *sizes], dtype=torch.int32).cumsum(0, dtype=torch.int32)
         lengths = torch.tensor(sizes, dtype=torch.int32) + torch.tensor(prefixes, dtype=torch.int32)
@@ -113,7 +113,8 @@ def _check_sharded_qsa(rank: int, port: int) -> None:
         plan = prepare_qsa_union_batches(plan, metadata.seq_lens, table, candidate_slots=512)
         reference = qsa_select_paged_tokens_lightning_v2(query, keys, metadata, 2048, 4)
         tp = prepare_tp_indexer(plan, table, rows, group, 4, 128, 512, 4)
-        assert tp is not None and tp.local is not None and tp.local.rows.numel() == sizes[1]
+        assert tp is not None and tp.gather_rows == (rows + 1) // 2
+        assert tp.shard.rows.numel() == (rows + 1 - rank) // 2
         metadata.qsa_tp_indexer = tp
         actual = qsa_select_paged_tokens_lightning_v2(query, keys, metadata, 2048, 4)
         torch.testing.assert_close(actual.cpu(), reference.cpu(), atol=0, rtol=0)
