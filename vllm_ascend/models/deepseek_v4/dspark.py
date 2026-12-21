@@ -138,12 +138,10 @@ class DeepseekV4DSparkModel(nn.Module):
         self.num_dspark_layers = _get_dspark_num_mtp_layers(config)
         self.mtp_start_layer_idx = config.num_hidden_layers
 
-        self.embed_tokens = VocabParallelEmbedding(
-            config.vocab_size,
-            config.hidden_size,
-            quant_config=vllm_config.quant_config,
-            prefix=maybe_prefix(prefix, "embed_tokens"),
-        )
+        # Assigned from the target by load_dspark_model, or created on demand
+        # when the checkpoint ships its own draft embedding. Avoid a transient
+        # full-vocabulary placeholder allocation during DSpark startup.
+        self.embed_tokens: nn.Module | None = None
         self.layers = nn.ModuleDict(
             {
                 str(self.mtp_start_layer_idx + idx): DeepseekV4DecoderLayer(
@@ -351,6 +349,7 @@ class DeepseekV4DSparkModel(nn.Module):
         input_ids: torch.Tensor,
         positions: torch.Tensor,
     ) -> torch.Tensor:
+        assert self.embed_tokens is not None
         hidden_states = self.embed_tokens(input_ids).unsqueeze(-2).repeat(1, self.hc_mult, 1)
         full_num_tokens = positions.shape[0]
         use_sp = self.use_sequence_parallel_moe
@@ -419,6 +418,11 @@ class DeepseekV4DSparkModel(nn.Module):
 @support_torch_compile
 class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV2MixtureOfExperts, SupportsEagle3):
     draft_id_to_target_id = None
+    # Default: the draft aliases the target's embedding and LM head. They are
+    # created on demand only when a checkpoint ships draft-specific (mtp.*)
+    # weights.
+    has_own_embed_tokens = False
+    has_own_lm_head = False
     # Extend the target's checkpoint mapping with the DSpark-specific rename,
     # e.g. mtp.0.ffn.experts.7.w1.weight -> model.mtp.0.mlp.experts.7.gate_proj.weight.
     hf_to_vllm_mapper = AscendDeepseekV4ForCausalLM.hf_to_vllm_mapper | WeightsMapper(
@@ -439,11 +443,10 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV2MixtureOfExperts, Support
             vllm_config=vllm_config,
             prefix=maybe_prefix(prefix, "model"),
         )
-        self.lm_head = ParallelLMHead(
-            self.config.vocab_size,
-            self.config.hidden_size,
-            prefix=maybe_prefix(prefix, "lm_head"),
-        )
+        # Assigned from the target by load_dspark_model, or created on demand
+        # when the checkpoint ships its own draft head. Avoid a transient
+        # full-vocabulary placeholder allocation during DSpark startup.
+        self.lm_head: nn.Module | None = None
         self.logits_processor = LogitsProcessor(self.config.vocab_size)
         self.set_moe_parameters()
 
@@ -491,6 +494,7 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV2MixtureOfExperts, Support
         spec_step_idx: int = 0,
     ) -> torch.Tensor | None:
         del spec_step_idx
+        assert self.lm_head is not None
         return self.model.compute_logits(
             hidden_states,
             self.lm_head,
@@ -529,6 +533,28 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV2MixtureOfExperts, Support
             context_positions,
             context_slot_mapping,
         )
+
+    def _ensure_own_vocab_module(self, name: str) -> None:
+        """Create a draft-owned embedding / head only when the checkpoint ships one."""
+        if name == "model.embed_tokens.weight":
+            if self.model.embed_tokens is None:
+                config = self.model.config
+                self.model.embed_tokens = VocabParallelEmbedding(
+                    config.vocab_size,
+                    config.hidden_size,
+                    quant_config=self.model.vllm_config.quant_config,
+                    prefix="model.embed_tokens",
+                )
+            self.has_own_embed_tokens = True
+            return
+
+        if self.lm_head is None:
+            self.lm_head = ParallelLMHead(
+                self.config.vocab_size,
+                self.config.hidden_size,
+                prefix="lm_head",
+            )
+        self.has_own_lm_head = True
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         """Load the ``mtp.{i}.*`` draft weights from the target checkpoint.
@@ -584,6 +610,18 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV2MixtureOfExperts, Support
                 if mapped_name is None:
                     continue
                 name = mapped_name
+
+            if name in ("model.embed_tokens.weight", "lm_head.weight"):
+                if not is_draft_weight:
+                    # Target-only checkpoint copies; the draft aliases the
+                    # target modules after loading instead of materializing
+                    # them.
+                    continue
+                # The checkpoint ships its own draft embedding / head: create
+                # only that module on demand and keep it if it differs from
+                # the target after loading.
+                self._ensure_own_vocab_module(name)
+                params_dict = dict(self.named_parameters())
 
             # Main-model heads are fallbacks only. Concurrent shard loading can
             # yield either namespace first; an MTP head must always win without
