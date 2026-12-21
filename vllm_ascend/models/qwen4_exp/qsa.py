@@ -64,6 +64,7 @@ from vllm_ascend.attention.utils import (
     maybe_save_kv_layer_to_connector,
     wait_for_kv_layer_from_connector,
 )
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.ops.linear import AscendMergedColumnParallelLinear
@@ -77,6 +78,7 @@ except ModuleNotFoundError as exc:
 
 from vllm_ascend.ops.triton.linearnorm import split_qkv_rmsnorm_mrope as _qsa_split_prepare  # noqa: F401
 from vllm_ascend.ops.triton.qwen4_exp import gate as _qsa_gate  # noqa: F401
+from vllm_ascend.ops.triton.qwen4_exp.kwork import build_qsa_k_work
 
 try:
     _qsa_compressed_cache = importlib.import_module("vllm_ascend.ops.triton.qwen4_exp.qsa_compressed_cache")
@@ -1913,6 +1915,47 @@ QSAIndexerBackend.uses_descriptor_cache_view = True
 QSAIndexerBackend.customize_spec = classmethod(_customize_qsa_indexer_spec)  # type: ignore[method-assign, assignment]
 
 
+def _build_ascend_indexer_metadata(
+    common_attn_metadata: CommonAttentionMetadata,
+    token_to_req_buffer: torch.Tensor,
+    logical_positions_buffer: torch.Tensor,
+    visible_blocks_buffer: torch.Tensor,
+    slot_mapping_buffer: torch.Tensor,
+    *,
+    storage_block_size: int,
+    compress_ratio: int,
+    circular_buffer_size: int = 0,
+    k_work_metadata_buffer: torch.Tensor | None = None,
+    request_capacity: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    query_start = common_attn_metadata.query_start_loc
+    seq_lens = common_attn_metadata.seq_lens
+    use_npu_work = (
+        k_work_metadata_buffer is not None
+        and seq_lens.device.type == "npu"
+        and query_start.device == seq_lens.device == k_work_metadata_buffer.device
+        and 0 < seq_lens.shape[0] <= 32
+        and query_start.shape[0] == seq_lens.shape[0] + 1
+        and compress_ratio == 4
+        and get_current_hardware_profile().supports(HardwareCapability.QWEN4_QSA_K_WORK)
+    )
+    result = qsa_indexer._build_qsa_metadata_torch(
+        common_attn_metadata,
+        token_to_req_buffer,
+        logical_positions_buffer,
+        visible_blocks_buffer,
+        slot_mapping_buffer,
+        storage_block_size=storage_block_size,
+        compress_ratio=compress_ratio,
+        circular_buffer_size=circular_buffer_size,
+        k_work_metadata_buffer=None if use_npu_work else k_work_metadata_buffer,
+        request_capacity=request_capacity,
+    )
+    if use_npu_work and k_work_metadata_buffer is not None:
+        build_qsa_k_work(query_start, seq_lens, k_work_metadata_buffer, compress_ratio)
+    return result
+
+
 # The upstream builder resolves the metadata function from its module globals.
 # Scope the Triton path to the active model's attention preparation.
 def _build_qsa_indexer_metadata(common_attn_metadata: CommonAttentionMetadata, *buffers, **kwargs):
@@ -1937,7 +1980,7 @@ def _build_qsa_indexer_metadata(common_attn_metadata: CommonAttentionMetadata, *
             metadata[0][live:].zero_()
             metadata[1][live:].fill_(-1)
         return metadata
-    return qsa_indexer._build_qsa_metadata_torch(common, *buffers, **kwargs)
+    return _build_ascend_indexer_metadata(common, *buffers, **kwargs)
 
 
 qsa_indexer.build_qsa_metadata = _build_qsa_indexer_metadata
