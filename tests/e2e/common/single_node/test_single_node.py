@@ -15,7 +15,6 @@ import pytest
 import requests
 import vllm
 
-from tests.e2e.common.glm53flash_comm_res import prepare_pd_commands
 from tests.e2e.common.single_node.kv_pool_runtime import (
     create_single_node_kv_pool_manager,
 )
@@ -38,7 +37,6 @@ from tests.e2e.conftest import (
     RemoteEPDServer,
     RemoteOpenAIServer,
     RemotePDServer,
-    _get_pd_server_required_devices,
 )
 from tests.e2e.nightly.scripts.result_postprocess import postprocess_benchmark_results
 from tools.aisbench import run_aisbench_cases
@@ -756,12 +754,12 @@ def _run_benchmarks(config: SingleNodeConfig, port: int) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("config,round_number,round_count", TEST_ROUNDS, ids=[round_id(item) for item in TEST_ROUNDS])
-async def test_single_node(config: SingleNodeConfig, round_number: int, round_count: int, tmp_path: Path) -> None:
+async def test_single_node(config: SingleNodeConfig, round_number: int, round_count: int) -> None:
     with preserve_round(config, round_number, round_count, Path.cwd()):
-        await _run_single_node(config, tmp_path)
+        await _run_single_node(config)
 
 
-async def _run_single_node(config: SingleNodeConfig, tmp_path: Path) -> None:
+async def _run_single_node(config: SingleNodeConfig) -> None:
     # TODO: remove this part after the transformers version upgraded
     if config.special_dependencies:
         for k, v in config.special_dependencies.items():
@@ -794,17 +792,11 @@ async def _run_single_node(config: SingleNodeConfig, tmp_path: Path) -> None:
         if ProfileSpec.from_env().enabled:
             logger.warning("Profiling is not supported for the single-node PD service mode")
             (profile_root() / "serve_manifest.json").unlink(missing_ok=True)
-        commands = config.pd_server_cmds
-        prefiller_ports, decoder_ports = _pd_ports_by_role(commands)
-        if config.extra_config.get("prepare_hixl_comm_resources"):
-            if any(config.pd_server_envs):
-                raise ValueError("HIXL discovery requires a shared P/D communication environment")
-            device_count = sum(_get_pd_server_required_devices(cmd) for cmd in commands)
-            commands = prepare_pd_commands(tmp_path / "hixl", commands, config.envs, device_count)
+        prefiller_ports, decoder_ports = _pd_ports_by_role(config.pd_server_cmds)
         with (
             kv_pool_manager,
             RemotePDServer(
-                vllm_serve_args=commands,
+                vllm_serve_args=config.pd_server_cmds,
                 env_dict={**config.envs, **kv_pool_manager.server_envs},
                 env_dicts=config.pd_server_envs or None,
             ),
