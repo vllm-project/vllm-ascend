@@ -270,7 +270,14 @@ def _validate_finegrained_tp_config(vllm_config: VllmConfig, ascend_config: Asce
 
 
 def validate_features(vllm_config: VllmConfig, ascend_config: AscendConfig) -> None:
-    """Validation hook: run read-only feature checks without mutating ``vllm_config``."""
+    """Validation hook: run feature checks, read-only by default.
+
+    Caution:
+        Do not add configuration mutations unless strictly necessary, with a fully
+        documented justification explaining their necessity and effects.
+        DeepSeek V4.1 producer-DCP validation records ``cache_config.kv_cache_layout``
+        through upstream vLLM when the layout is unset.
+    """
     _validate_target_dcp_config(vllm_config)
     _validate_speculative_watermarking(vllm_config)
     _validate_draft_early_exit_config(vllm_config)
