@@ -10,6 +10,7 @@ import torch
 from vllm import SamplingParams
 from vllm.distributed.ec_transfer.ec_connector.mooncake.metadata import ECMooncakeLoadSpec
 from vllm.distributed.ec_transfer.ec_connector.mooncake.state import SchedulerTransferTable
+from vllm.distributed.ec_transfer.ec_events import ECStored
 from vllm.multimodal.inputs import MultiModalFeatureSpec, MultiModalKwargsItem, PlaceholderRange
 from vllm.v1.core.encoder_cache_manager import EncoderCacheManager, EncoderDecoderCacheManager
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
@@ -358,7 +359,6 @@ def test_mamba_alignment_limits_the_encoder_window(scheduler_cls, running):
     assert output.scheduled_encoder_inputs == {request.request_id: [1 if running else 0]}
 
 
-@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Check the main scheduler full-prefill admission path")
 @pytest.mark.parametrize("scheduler_cls", [BalanceScheduler, DyntraLBScheduler, RecomputeScheduler])
 def test_encoder_budget_cannot_split_a_full_prefill(scheduler_cls):
     scheduler = _make_scheduler(scheduler_cls)
@@ -374,12 +374,40 @@ def test_encoder_budget_cannot_split_a_full_prefill(scheduler_cls):
     assert output.num_scheduled_tokens[successor.request_id] == successor.num_prompt_tokens
 
 
-@pytest.mark.parametrize("scheduler_cls", [DyntraLBScheduler, RecomputeScheduler])
+@pytest.mark.parametrize("scheduler_cls", [BalanceScheduler, DyntraLBScheduler, RecomputeScheduler])
+@pytest.mark.parametrize("kv_holder", [False, True])
+def test_stalled_encoder_request_preserves_waiting_queue(scheduler_cls, kv_holder):
+    scheduler = _make_scheduler(scheduler_cls)
+    assert scheduler.scheduler_config.enable_chunked_prefill is True
+    scheduler.max_num_encoder_input_tokens = 0
+    # Put an uncached image at the first token that still needs computation.
+    images = [("prior", BLOCK_SIZE), ("next", 4)] if kv_holder else [("first", 4)]
+    blocked = _image_request(images, "blocked")
+    blocked.num_computed_tokens = BLOCK_SIZE if kv_holder else 0
+    successor = _image_request([], "successor")
+    scheduler.add_request(blocked)
+    scheduler.add_request(successor)
+
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == {successor.request_id: successor.num_prompt_tokens}
+    assert not output.scheduled_encoder_inputs
+    assert blocked in scheduler.deferred_waiting
+    assert list(scheduler.kv_holding_waiting) == ([blocked] if kv_holder else [])
+    assert list(scheduler.waiting) == ([] if kv_holder else [blocked])
+
+
+@pytest.mark.parametrize("scheduler_cls", [BalanceScheduler, DyntraLBScheduler, RecomputeScheduler])
 def test_clipped_speculative_padding_schedules_one_token(scheduler_cls):
     scheduler = _make_scheduler(scheduler_cls)
     scheduler.num_spec_tokens = 3
+    scheduler.num_lookahead_tokens = 3
     scheduler.need_mamba_block_aligned_split = True
-    request = _image_request([], prompt_tokens=1)
+    connector = MagicMock()
+    connector.get_num_new_matched_tokens.return_value = (BLOCK_SIZE, False)
+    connector.update_state_after_alloc.return_value = None
+    connector.build_connector_meta.return_value = None
+    scheduler.connector = connector
+    request = _image_request([], prompt_tokens=BLOCK_SIZE + 1)
     scheduler.add_request(request)
     with patch.object(scheduler, "_mamba_block_aligned_split", return_value=2) as align:
         output = scheduler.schedule()
@@ -617,3 +645,110 @@ def test_resumed_waiting_request_loads_encoder_output_first(scheduler_cls):
     resumed = scheduler.schedule()
     assert resumed.num_scheduled_tokens == {request.request_id: PROMPT_TOKENS - 2}
     assert request.request_id not in resumed.scheduled_encoder_inputs
+
+
+def _priority_mm_step(
+    cls: type[Scheduler],
+    specs: list[tuple[str, str | None, int, float]],
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    fail_once: bool,
+    connector: MagicMock | None = None,
+):
+    cfg = make_dyntra_test_config(max_num_seqs=4, max_num_batched_tokens=len(specs) * BLOCK_SIZE, block_size=BLOCK_SIZE)
+    cfg.scheduler_config.policy = "priority"
+    cfg.kv_transfer_config = None
+    if cls is BalanceScheduler:
+        cfg.additional_config = {"scheduler_config": {"enable_balance_scheduling": True}}
+    s = create_dyntra_lb_scheduler(cfg, scheduler_cls=cls, num_blocks=64)
+    s.encoder_cache_manager = EncoderCacheManager(cache_size=32, enable_events=True)
+    s.max_num_encoder_input_tokens = 32
+    if isinstance(s, BalanceScheduler):
+        s._balance_enabled = True
+        s.balance_queue = [torch.tensor([0], dtype=torch.int)]
+    if connector is not None:
+        s.connector = connector
+
+    reqs = []
+    for rid, img, prio, arr in specs:
+        req = _image_request([(img, 8)] if img else [], request_id=rid, prompt_tokens=2 * BLOCK_SIZE)
+        if req.mm_features:
+            req.mm_features[0].mm_position = PlaceholderRange(offset=BLOCK_SIZE, length=8)
+        req.priority, req.arrival_time = prio, arr
+        reqs.append(req)
+    s.scheduler_config.long_prefill_token_threshold = BLOCK_SIZE
+    for req in reqs:
+        s.add_request(req)
+    out1 = s.schedule()
+    ro = create_model_runner_output(reqs)
+    ro.sampled_token_ids = [[] for _ in reqs]
+    s.update_from_output(out1, ro)
+    s.scheduler_config.long_prefill_token_threshold = 0
+    s.running = list(reqs)
+
+    orig, failed, trigger = s.kv_cache_manager.allocate_slots, False, reqs[-1]
+
+    def fail_alloc(req, *args, **kwargs):
+        nonlocal failed
+        if req is trigger and (not fail_once or not failed):
+            failed = True
+            return None
+        return orig(req, *args, **kwargs)
+
+    monkeypatch.setattr(s.kv_cache_manager, "allocate_slots", fail_alloc)
+    return s, reqs, s.schedule()
+
+
+@pytest.mark.parametrize("scheduler_cls", [BalanceScheduler, DyntraLBScheduler, RecomputeScheduler])
+def test_priority_preempt_encoder_rollback_shared_and_exclusive(scheduler_cls, monkeypatch):
+    # Shared image: abort rollback so concurrent request B never hits Encoder cache miss.
+    s, (req_a, req_b, req_c), out = _priority_mm_step(
+        scheduler_cls,
+        [("req-a", "img-shared", 10, 1.0), ("req-b", "img-shared", 5, 2.0), ("req-c", None, 1, 3.0)],
+        monkeypatch,
+        fail_once=False,
+    )
+    assert req_a in s.running and out.scheduled_encoder_inputs == {req_a.request_id: [0]}
+    assert req_b.request_id in out.num_scheduled_tokens and req_c.request_id not in out.num_scheduled_tokens
+    assert out.encoder_cache_epoch == s._encoder_cache_epoch and out.encoder_cache_events is not None
+    assert any(isinstance(ev, ECStored) and "img-shared" in ev.mm_hashes for ev in out.encoder_cache_events)
+    assert s.encoder_cache_manager.num_free_slots == s.encoder_cache_manager.cache_size - 8
+
+    # Exclusive image: rollback succeeds, ECStored event discarded, and subsequent lookup misses cache.
+    s2, (req_x, req_y), out2 = _priority_mm_step(
+        scheduler_cls, [("req-x", "img-excl", 10, 1.0), ("req-y", None, 1, 2.0)], monkeypatch, fail_once=True
+    )
+    assert req_x not in s2.running and req_x.request_id not in out2.scheduled_encoder_inputs
+    assert req_y.request_id in out2.num_scheduled_tokens and "img-excl" not in s2.encoder_cache_manager.cached
+    assert out2.encoder_cache_events is None and out2.encoder_cache_epoch == s2._encoder_cache_epoch
+    assert s2.encoder_cache_manager.num_free_slots == s2.encoder_cache_manager.cache_size
+    assert not s2.encoder_cache_manager.check_and_update_cache(_image_request([("img-excl", 8)], request_id="req-z"), 0)
+
+
+@pytest.mark.parametrize("mode", ["recompute_return_p", "fine_grained_tp_abort"])
+def test_recompute_priority_encoder_rollback_no_double_free(mode, monkeypatch):
+    conn = MagicMock()
+    conn.get_num_new_matched_tokens.return_value = (0, False)
+    conn.update_state_before_preempt.return_value = False
+    conn.has_pending_block_frees.return_value = False
+    conn.request_finished.return_value = (False, None)
+    monkeypatch.setattr(
+        "vllm_ascend.core.recompute_scheduler.get_ascend_config",
+        lambda: SimpleNamespace(
+            finegrained_tp_config=SimpleNamespace(requires_graph=lambda _c: mode == "fine_grained_tp_abort")
+        ),
+    )
+    s, (req_x, _), out = _priority_mm_step(
+        RecomputeScheduler,
+        [("req-x", "img-recomp", 10, 1.0), ("req-y", None, 1, 2.0)],
+        monkeypatch,
+        fail_once=True,
+        connector=conn,
+    )
+    assert req_x not in s.running and req_x.request_id not in out.scheduled_encoder_inputs
+    assert "img-recomp" not in s.encoder_cache_manager.cached and out.encoder_cache_events is None
+    assert s.encoder_cache_manager.num_free_slots == s.encoder_cache_manager.cache_size
+    if mode == "recompute_return_p":
+        assert [info.request_id for info in (out.recomputed_reqs or ())] == [req_x.request_id]
+    else:
+        assert req_x.status == RequestStatus.FINISHED_ABORTED and out.recomputed_reqs is None

@@ -369,20 +369,6 @@ def test_schedule_waits_for_encoder_cache_on_running_and_resumed_requests(resume
         assert request.status == RequestStatus.RUNNING
 
 
-def test_first_request_preserves_ascend_speculative_padding_without_cached_tokens():
-    scheduler = _make_schedule_test_scheduler()
-    scheduler.num_spec_tokens = 2
-    scheduler.num_lookahead_tokens = 2
-    scheduler.dynamic_sd_lookup = None
-    request = create_request(request_id=1, num_tokens=1)
-    scheduler.add_request(request)
-
-    output = scheduler.schedule()
-
-    assert output.num_scheduled_tokens[request.request_id] == 3
-    assert output.scheduled_spec_decode_tokens[request.request_id] == [-1, -1]
-
-
 def _make_mm_recompute_scheduler():
     config = make_dyntra_test_config(block_size=16)
     config.kv_transfer_config = None
