@@ -972,6 +972,11 @@ strategy_overrides:
           PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
           HCCL_SOCKET_IFNAME: $IFACE_NAME
           GLOO_SOCKET_IFNAME: $IFACE_NAME
+strategy_min_gpus:
+  ascend_910c:
+    # Both section 5.2 presets use two 16-NPU nodes. Grow the cluster
+    # before the builder filters out multi-node strategies on one node.
+    multi_node_tp_dp: 32
 # Exact hardware profiles override the npu fallback for distributed strategies.
 strategy_hardware:
   single_node_tep:
