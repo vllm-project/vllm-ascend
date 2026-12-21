@@ -379,19 +379,24 @@ def test_pcp_layers_share_workspace_by_capacity(make_pcp_layer):
     assert second._pcp_decode_workspace is first._pcp_decode_workspace is workspace
 
 
-@pytest.mark.parametrize("free_source_weights", [False, True])
-def test_post_load_reuses_mlapo_projection_storage(monkeypatch, free_source_weights):
+@pytest.mark.parametrize(
+    "is_consumer,recompute_enabled,free_source_weights",
+    [(False, False, False), (True, False, False), (True, True, True)],
+)
+def test_post_load_reuses_mlapo_projection_storage(monkeypatch, is_consumer, recompute_enabled, free_source_weights):
     impl = _make_post_load_impl(monkeypatch)
     impl.enable_mlapo = True
-    if free_source_weights:
-        impl.vllm_config.kv_transfer_config = SimpleNamespace(kv_connector="MooncakeConnectorV2", is_kv_consumer=True)
-        monkeypatch.setattr(
-            mla_v1,
-            "get_ascend_config",
-            lambda: SimpleNamespace(
-                sparse_kv_offload_config=SimpleNamespace(enabled=False), mlapo_keep_prefill_weights=False
-            ),
+    if is_consumer:
+        impl.vllm_config.kv_transfer_config = SimpleNamespace(
+            kv_connector="MooncakeConnectorV2", is_kv_consumer=True, is_kv_producer=False
         )
+    config = SimpleNamespace(
+        sparse_kv_offload_config=SimpleNamespace(enabled=False),
+        mlapo_keep_prefill_weights=False,
+        scheduler_config=SimpleNamespace(recompute_scheduler_enable=recompute_enabled),
+    )
+    monkeypatch.setattr(mla_v1, "get_ascend_config", lambda: config)
+    monkeypatch.setattr("vllm_ascend.utils.get_ascend_config", lambda: config)
 
     impl.process_weights_after_loading(torch.bfloat16)
 
@@ -400,9 +405,8 @@ def test_post_load_reuses_mlapo_projection_storage(monkeypatch, free_source_weig
     for name in ("weight_dq", "weight_dkv_kr", "weight_uq_qr", "dequant_scale_w_dq"):
         assert prepared[name] is getattr(impl, name)
     assert prepared["weight_uk"] is impl.mlapo_W_UK_T
-    if free_source_weights:
-        assert impl.fused_qkv_a_proj.weight is None
-        assert impl.q_proj.weight is None
+    assert (impl.fused_qkv_a_proj.weight is None) == free_source_weights
+    assert (impl.q_proj.weight is None) == free_source_weights
 
 
 def test_post_load_refreshes_private_prolog_weights_in_place(monkeypatch):
