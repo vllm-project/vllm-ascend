@@ -581,6 +581,50 @@ def test_v41_producer_dcp_requires_pooled_pcp_producer(monkeypatch, pcp, dcp, tr
         validate_model.assert_not_called()
 
 
+def test_v41_producer_dcp_pool_identity_survives_worker_load(monkeypatch):
+    from multiprocessing.reduction import ForkingPickler
+
+    from transformers import PretrainedConfig
+    from vllm.config import ModelConfig
+    from vllm.config.utils import hash_config
+
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_keys import (
+        layerwise_cp_layout_digest,
+    )
+    from vllm_ascend.models.deepseek_v41 import cache_config
+
+    monkeypatch.setattr(cache_config, "uses_a5_packed_cache", lambda: True)
+    monkeypatch.setattr(ModelConfig, "get_total_num_hidden_layers", lambda self: 40)
+    config = _dcp_kv_transfer_config("MooncakeConnectorV2", block_size=128, interleave=128, dcp_size=2)
+    config.speculative_config = None
+    config.parallel_config.tensor_parallel_size = 1
+    config.kv_transfer_config = _layerwise_pd_transfer_config()
+    config.parallel_config.prefill_context_parallel_size = 2
+    config.attention_config.backend = None
+    model = ModelConfig.__new__(ModelConfig)
+    model._architecture = "DeepseekV41ForCausalLM"
+    model.model = "v41"
+    model.hf_config = PretrainedConfig(num_hidden_layers=40)
+    model.multimodal_config = None
+    model.quantization = None
+    config.model_config = model
+    adapter = _validate_target_dcp_config(config)
+    assert adapter is cache_config
+    # Quantization is auto-detected after DCP validation.
+    model.quantization = "ascend"
+    identity = hash_config(model)
+    cache_config.prepare_pool_model_identity(model)
+    scheduler_digest = layerwise_cp_layout_digest(config, None, [256])
+    worker = ForkingPickler.loads(ForkingPickler.dumps(model))
+    worker.hf_config.worker_metadata = True
+    assert hash_config(worker) != identity
+    cache_config.prepare_pool_model_identity(worker)
+    config.model_config = worker
+    assert layerwise_cp_layout_digest(config, None, [256]) == scheduler_digest
+    worker.code_revision = "another-revision"
+    assert layerwise_cp_layout_digest(config, None, [256]) != scheduler_digest
+
+
 def test_v41_producer_dcp_requires_packed_cache(monkeypatch):
     from vllm_ascend.models.deepseek_v41 import cache_config
 
