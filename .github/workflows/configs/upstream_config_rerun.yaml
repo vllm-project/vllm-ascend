@@ -1,0 +1,125 @@
+e2e-upstream_pr: []
+e2e-upstream_singlecard:
+  - name: tests/v1/kv_offload/fs/test_fs_worker.py
+    estimated_time: 50
+  - name: tests/lora/test_lora_functions.py
+    estimated_time: 370
+  - name: tests/models/language/pooling/test_multilabel_classification_support.py
+    estimated_time: 130
+  - name: tests/models/language/pooling_mteb_test/test_intfloat.py
+    estimated_time: 270
+  - name: tests/multimodal/test_cache.py
+    estimated_time: 170
+  - name: tests/multimodal/test_processing.py
+    estimated_time: 170
+  - name: tests/tokenizers_/test_registry.py
+    estimated_time: 100
+  - name: tests/tool_parsers/test_kimi_k2_tool_parser.py
+    estimated_time: 90
+  - name: tests/tool_parsers/test_xlam_tool_parser.py
+    estimated_time: 70
+  - name: tests/v1/core/test_async_scheduler.py
+    estimated_time: 70
+  - name: tests/v1/core/test_scheduler.py
+    estimated_time: 480
+  - name: tests/v1/spec_decode/test_mtp.py
+    estimated_time: 70
+  - name: tests/models/multimodal/processing/test_qwen3_omni.py
+    estimated_time: 130
+  - name: tests/v1/kv_connector/unit/test_flexkv_connector.py
+    estimated_time: 60
+  - name: tests/entrypoints/openai/test_return_token_ids.py
+    estimated_time: 210
+  - name: tests/models/language/generation_ppl_test/test_gpt.py
+    estimated_time: 340
+  - name: tests/models/multimodal/generation/test_qwen2_vl.py
+    estimated_time: 550
+  - name: tests/reasoning/test_kimi_k2_reasoning_parser.py
+    estimated_time: 60
+  - name: tests/tool_parsers/test_granite_tool_parser.py
+    estimated_time: 70
+  - name: tests/tool_parsers/test_granite_20b_fc_tool_parser.py
+    estimated_time: 70
+  - name: tests/entrypoints/pooling/scoring/test_cross_encoder_offline.py
+    estimated_time: 120
+  - name: tests/entrypoints/openai/responses/test_structured_output.py
+    estimated_time: 200
+  - name: tests/entrypoints/openai/responses/test_stateful.py
+    estimated_time: 300
+  - name: tests/tool_parsers/test_hy_v3_tool_parser.py
+    estimated_time: 60
+  - name: tests/models/language/pooling_mteb_test/test_snowflake_arctic_embed.py
+    estimated_time: 620
+  - name: tests/models/multimodal/processing/test_molmo2.py
+    estimated_time: 50
+  - name: tests/entrypoints/pooling/token_embed/test_offline.py
+    estimated_time: 330
+  - name: tests/lora/test_chatglm3_tp.py
+    estimated_time: 250
+  - name: tests/v1/kv_connector/unit/test_cache_pollution_prevention.py
+    estimated_time: 50
+  - name: tests/v1/kv_connector/unit/test_kv_load_failure_recovery.py
+    estimated_time: 70
+  - name: tests/v1/kv_connector/unit/test_remote_decode_lifecycle.py
+    estimated_time: 50
+  - name: tests/v1/worker/test_gpu_worker.py
+    estimated_time: 90
+  - name: tests/entrypoints/scale_out/render/test_launch_render.py
+    estimated_time: 170
+  - name: tests/entrypoints/multimodal/llm/test_mm_embeds_only.py
+    estimated_time: 160
+  - name: tests/entrypoints/scale_out/token_in_token_out/test_serving_multimodal_tokens.py
+    estimated_time: 170
+  - name: tests/v1/sample/test_head_dtype.py
+    estimated_time: 120
+  - name: tests/config/test_speculative_draft_max_position_embeddings.py
+    estimated_time: 90
+  - name: tests/v1/e2e/test_replayssm_decode.py
+    estimated_time: 690
+  - name: tests/entrypoints/generate/structured_decisions/test_strategies.py
+    estimated_time: 510
+  - name: tests/models/multimodal/processing/test_transformers_video.py
+    estimated_time: 140
+  - name: tests/v1/e2e/spec_decode/mtp/qwen3_5/test_rejected_placeholders.py
+    estimated_time: 750
+  - name: tests/v1/metrics/test_histogram_buckets.py
+    estimated_time: 60
+  - name: tests/entrypoints/scale_out/derender/test_logprobs_endpoint_parity.py
+    estimated_time: 70
+  - name: tests/models/multimodal/processing/test_nemotron_parse.py
+    estimated_time: 70
+  - name: tests/renderers/chat_utils/test_vision_chunk.py
+    estimated_time: 60
+  - name: tests/models/multimodal/pooling/test_jinavl_reranker.py
+    estimated_time: 530
+  - name: tests/reasoning/test_glm4_moe_reasoning_parser.py
+    estimated_time: 70
+  - name: tests/entrypoints/pooling/scoring/test_cross_encoder_online.py
+    estimated_time: 180
+  - name: tests/detokenizer/test_decode_stream_seed.py
+    estimated_time: 209
+  - name: tests/entrypoints/generate/structured_decisions/test_slot_strategy.py
+    estimated_time: 92
+  - name: tests/entrypoints/openai/responses/test_harmony_logprobs.py
+    estimated_time: 85
+  - name: tests/models/multimodal/generation/test_qwen3_vl.py
+    estimated_time: 577
+  - name: tests/models/multimodal/processing/test_lfm3_omni.py
+    estimated_time: 53
+  - name: tests/renderers/test_media_io_kwargs.py
+    estimated_time: 226
+  - name: tests/v1/sample/test_masked_token_ids.py
+    estimated_time: 128
+  - name: tests/entrypoints/llm/test_prompt_validation.py
+    estimated_time: 430
+  - name: tests/entrypoints/multimodal/llm/test_mm_cache_stats.py
+    estimated_time: 310
+  - name: tests/entrypoints/multimodal/openai/chat_completion/test_audio_in_video.py
+    estimated_time: 260
+  - name: tests/entrypoints/openai/correctness/test_lmeval.py
+    estimated_time: 360
+  - name: tests/entrypoints/scale_out/render/test_render_multimodal.py
+    estimated_time: 190
+e2e-upstream_online_1: []
+e2e-upstream_a2_2: []
+e2e-upstream_a2_4: []
