@@ -17,6 +17,7 @@ which needs an NPU and so cannot live here.
 import ast
 import inspect
 from collections.abc import Callable
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -110,6 +111,9 @@ def test_bincount_dispatch(
     monkeypatch: pytest.MonkeyPatch, device_type: AscendDeviceType, rows: int, length: int, programs: int | None
 ) -> None:
     """Check the split grid and fallback for long histories or unsupported profiles."""
+    # vLLM's CPU placeholder returns a plain int for tl.constexpr.
+    if isinstance(penalties.BITS_PER_WORD, int):
+        monkeypatch.setattr(penalties, "BITS_PER_WORD", SimpleNamespace(value=penalties.BITS_PER_WORD))
     monkeypatch.setattr(
         hardware_profile, "_CURRENT_HARDWARE_PROFILE", hardware_profile.get_hardware_profile(device_type)
     )
