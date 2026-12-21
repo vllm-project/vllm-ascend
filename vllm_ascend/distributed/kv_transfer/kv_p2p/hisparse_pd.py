@@ -15,6 +15,7 @@ import numpy.typing as npt
 import torch
 from typing_extensions import override
 from vllm.config import ModelConfig, VllmConfig
+from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.hisparse.binding import _largest_exact_kernel_block_size
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheSpec, MambaSpec, MLAAttentionSpec
@@ -61,7 +62,8 @@ class _BlockRegion(NamedTuple):
 class _MLAComponent(NamedTuple):
     region: _BlockRegion  # P-side component base address and block stride.
     bytes_per_token: int  # Component size per token on both P and D.
-    host_row_offset_bytes: int  # Byte offset within a D-side Host Source row.
+    host_row_offset_bytes: int  # Component byte offset within each D-side KV head's row.
+    num_heads: int = 1  # Independent head-major planes within this component.
 
 
 class _MLAComponentLayout(Enum):
@@ -186,7 +188,7 @@ class _WriteAddresses:
         row_bytes: int,
         host_region: _BlockRegion,
     ) -> None:
-        """Write component-major NoPE and RoPE into token-fused Host Source rows."""
+        """Write head-major components into token-major destination rows."""
         src_addrs, dst_addrs, lengths = self.src_addrs, self.dst_addrs, self.lengths
 
         def append_page(index: int, start_row: int, stop_row: int) -> None:
@@ -194,13 +196,15 @@ class _WriteAddresses:
             host_page_addr: int = host_region.block_addr(int(req.remote_block_ids[index]))
             for component in components:
                 src_block_addr = component.region.block_addr(local_block_id)
-                dst_component_addr = host_page_addr + component.host_row_offset_bytes
-                # Hoist attribute lookup out of the hot loop.
-                component_bytes_per_token = component.bytes_per_token
-                for row in range(start_row, stop_row):
-                    src_addrs.append(src_block_addr + row * component_bytes_per_token)
-                    dst_addrs.append(dst_component_addr + row * row_bytes)
-                    lengths.append(component_bytes_per_token)
+                head_bytes = component.bytes_per_token // component.num_heads
+                host_head_bytes = row_bytes // component.num_heads
+                for head in range(component.num_heads):
+                    src_head_addr = src_block_addr + head * kernel_block_size * head_bytes
+                    dst_head_addr = host_page_addr + head * host_head_bytes + component.host_row_offset_bytes
+                    for row in range(start_row, stop_row):
+                        src_addrs.append(src_head_addr + row * head_bytes)
+                        dst_addrs.append(dst_head_addr + row * row_bytes)
+                        lengths.append(head_bytes)
 
         def append_full_pages(first_page_index: int, page_stop_index: int) -> None:
             for index in range(first_page_index, page_stop_index):
@@ -309,6 +313,45 @@ def _contiguous_page_ranges(
     return local[low], remote[low], (stops - starts).astype(np.uint64)
 
 
+def _token_major_attention(spec, metadata, index: int) -> bool:
+    """Recognize separate, contiguous NHD planes at a HiSparse boundary."""
+    shapes = metadata.block_shapes[index]
+    return (
+        isinstance(spec, FullAttentionSpec)
+        and not isinstance(spec, MLAAttentionSpec)
+        and spec.num_kv_heads > 1
+        and len(shapes) == 2
+        and all(len(shape) == 3 and shape[1] == spec.num_kv_heads for shape in shapes)
+    )
+
+
+def _attention_plane_writes(requests, spec, source, source_index, source_bases, destination, dest_index, dest_bases):
+    """Reuse the component/head contract for separate NPU K/V destinations."""
+    addresses = _WriteAddresses()
+    if len(source_bases) != 2 or len(dest_bases) != 2:
+        raise ValueError("HiSparse full attention requires separate K/V planes")
+    for plane, (src, dst) in enumerate(zip(source_bases, dest_bases, strict=True)):
+        heads, tokens, width = source.block_shapes[source_index][plane]
+        expected = (tokens, heads, width)
+        size = tokens * heads * width * spec.dtype.itemsize
+        if (
+            heads != spec.num_kv_heads
+            or destination.block_shapes[dest_index][plane] != expected
+            or source.block_lens[source_index][plane] != size
+            or destination.block_lens[dest_index][plane] != size
+            or source.block_strides[source_index][plane] < size
+            or destination.block_strides[dest_index][plane] < size
+        ):
+            raise ValueError("HiSparse full-attention plane geometry differs between endpoints")
+        component = _MLAComponent(
+            _BlockRegion(src, source.block_strides[source_index][plane]), size // tokens, 0, heads
+        )
+        region = _BlockRegion(dst, destination.block_strides[dest_index][plane])
+        for request in requests:
+            addresses.append_component_major_mla_page_writes(request, tokens, [component], size // tokens, region)
+    return addresses
+
+
 class _HiSparsePullThread(MooncakePullRecvingThread):
     def _check_host_page_sizes(
         self,
@@ -383,6 +426,32 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
             group = self.kv_cache_config.kv_cache_groups[self.group_indices[local_index]]
             if group.host_resident:
                 host_layers[pair] = entries
+            elif _token_major_attention(spec, self, local_index):
+                tokens = self.block_shapes[local_index][0][0]
+                requests = [
+                    LayerTransferRequest(
+                        request_id,
+                        as_uint64_transfer_array(remote_ids),
+                        as_uint64_transfer_array(local_ids),
+                        0,
+                        len(local_ids) * tokens,
+                    )
+                    for request_id, local_ids, remote_ids in entries
+                ]
+                addresses = _attention_plane_writes(
+                    requests,
+                    spec,
+                    remote_metadata,
+                    remote_index,
+                    peer.kv_caches_base_addr[remote_index],
+                    self,
+                    local_index,
+                    self.kv_caches_base_addr[local_index],
+                )
+                # READ takes local destinations before remote sources.
+                src_list.append(as_uint64_transfer_array(addresses.dst_addrs))
+                dst_list.append(as_uint64_transfer_array(addresses.src_addrs))
+                length_list.append(as_uint64_transfer_array(addresses.lengths))
             elif _is_compressed_indexer(spec) and self.block_size_scales[local_index][0] > 1:
                 size = remote_metadata.block_lens[remote_index][0]
                 base = self.kv_caches_base_addr[local_index][0]
@@ -553,6 +622,31 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
 
 
 class _QSAHiSparsePullThread(_HiSparsePullThread):
+    def _get_layer_remote_tp_rank_groups(
+        self,
+        local_layer_index,
+        remote_layer_index,
+        spec,
+        remote_metadata,
+        remote_pcp_size,
+        remote_tp_size,
+        remote_dcp_size,
+    ):
+        if _token_major_attention(spec, self, local_layer_index):
+            # This adapter admits matching TP and PCP=DCP=1 before grouping.
+            if remote_tp_size != self.tp_size or remote_pcp_size != 1 or remote_dcp_size != 1:
+                raise ValueError("HiSparse token-major attention requires matching TP and PCP=DCP=1")
+            return [[self.tp_rank]]
+        return super()._get_layer_remote_tp_rank_groups(
+            local_layer_index,
+            remote_layer_index,
+            spec,
+            remote_metadata,
+            remote_pcp_size,
+            remote_tp_size,
+            remote_dcp_size,
+        )
+
     @override
     def _submit_transfer_group(self, remote_engine_id, remote_metadata, requests, selection_index_offset=0):
         # Check all PP stages before Mooncake truncates the two page lists
@@ -669,17 +763,37 @@ def _mla_components(
             f"HiSparse MLA component sizes {sizes} must each be divisible by {kernel_block_size} tokens per page"
         )
 
+    heads = spec.num_kv_heads
+    if heads <= 0 or any(size % (kernel_block_size * heads) for size in sizes):
+        raise ValueError("HiSparse components must contain whole rows for every KV head")
     row_offset = 0
     components = []
     for base, stride, size in zip(bases, strides, sizes, strict=True):
         token_bytes = size // kernel_block_size
-        components.append(_MLAComponent(_BlockRegion(base, stride), token_bytes, row_offset))
-        row_offset += token_bytes
-    return row_offset, components
+        components.append(_MLAComponent(_BlockRegion(base, stride), token_bytes, row_offset, heads))
+        row_offset += token_bytes // heads
+    return row_offset * heads, components
 
 
 class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
     _qsa: bool
+
+    @staticmethod
+    def _get_transfer_block_shape(spec, cache, kv_cache_layout=None):
+        shape = tuple(cache.shape[1:])
+        if (
+            isinstance(spec, FullAttentionSpec)
+            and not isinstance(spec, MLAAttentionSpec)
+            and spec.num_kv_heads > 1
+            and kv_cache_layout in ("BLNHC", "LBNHC", "NHD")
+            and len(shape) == 3
+            and shape[1] == spec.num_kv_heads
+            and cache[0].is_contiguous()
+        ):
+            if cache.stride(0) < cache[0].numel():
+                raise ValueError("HiSparse attention pages must not overlap")
+            return shape
+        return MooncakeBaseConnectorWorker._get_transfer_block_shape(spec, cache, kv_cache_layout)
 
     def _register_transfer_buffers(self, ptrs: list[int], lengths: list[int]) -> None:
         # URMA is communication-based: both P sources and D Host/Indexer destinations need MRs.
@@ -840,6 +954,47 @@ class _HiSparsePDWorker(_HiSparseDestinationCaches, _MemFabricPullWorker):
 class _MemFabricPushWorker(_MemFabricTransport, MooncakePushConnectorWorker):
     """Send restored and newly computed P pages while AscendStore holds the layer slot."""
 
+    def _send_done_after_transfers(self, completions, transfers):
+        acknowledged = super()._send_done_after_transfers(completions, transfers)
+        if acknowledged:
+            try:
+                successful = all(future.result() is None for future in transfers)
+            except Exception:
+                successful = False
+            if successful:
+                for params, error in completions:
+                    tokens = params.get("num_external_tokens", 0)
+                    state = self._reqs_send_state.get(params["request_id"])
+                    destination = None if state is None else state.destinations.get(tuple(params["consumer_rank"]))
+                    layers = None if destination is None else destination.required_layers
+                    if error is None and tokens > 0 and layers:
+                        logger.info(
+                            "MemFabric Push completed request=%s producer_rank=%s consumer_rank=%s tokens=%d layers=%d",
+                            params["request_id"],
+                            params["producer_rank"],
+                            params["consumer_rank"],
+                            tokens,
+                            len(layers),
+                        )
+        return acknowledged
+
+    def _compute_transfer_partition(self, layer_name, remote, rank):
+        pp = remote.metadata_by_pp_rank[rank[0]]
+        index = pp.layer_name_to_index.get(layer_name)
+        spec = self.kv_cache_specs[self.layer_name_to_spec_index[layer_name]]
+        if index is not None and pp.hisparse_host_layers and _token_major_attention(spec, pp, index):
+            if (
+                remote.tp_size != self.tp_size
+                or remote.pcp_size != 1
+                or self.pcp_size != 1
+                or remote.dcp_size != 1
+                or self.dcp_size != 1
+            ):
+                raise ValueError("HiSparse token-major attention requires matching TP and PCP=DCP=1")
+            worker = pp.metadata_by_pcp_rank[rank[1]].metadata_by_tp_rank[rank[2]]
+            return (0, 0, spec.num_kv_heads) if rank[2] == self.tp_rank and index in worker.layer_indices else None
+        return super()._compute_transfer_partition(layer_name, remote, rank)
+
     def _get_remote_metadata(self, params: dict[str, Any]) -> MooncakeTransferMetadataGroups:
         remote = super()._get_remote_metadata(params)
         if any(pp.hisparse_host_layers for pp in remote.metadata_by_pp_rank.values()):
@@ -864,6 +1019,23 @@ class _MemFabricPushWorker(_MemFabricTransport, MooncakePushConnectorWorker):
         spec: AttentionSpec,
     ) -> tuple[npt.NDArray[np.uint64], npt.NDArray[np.uint64], npt.NDArray[np.uint64]]:
         host_layer = batch.layer_name in pp.hisparse_host_layers
+        if pp.hisparse_host_layers and not host_layer and _token_major_attention(spec, pp, remote_index):
+            local = self.transfer_metadata
+            addresses = _attention_plane_writes(
+                batch.requests,
+                spec,
+                local,
+                local_index,
+                local.kv_caches_base_addr[local_index],
+                pp,
+                remote_index,
+                worker.kv_caches_base_addr[remote_index],
+            )
+            return (
+                as_uint64_transfer_array(addresses.src_addrs),
+                as_uint64_transfer_array(addresses.dst_addrs),
+                as_uint64_transfer_array(addresses.lengths),
+            )
         packed_indexer = not host_layer and _is_compressed_indexer(spec) and pp.block_size_scales[remote_index][0] > 1
         if not pp.hisparse_host_layers or (
             not host_layer and not packed_indexer and not isinstance(spec, AscendSFAIndexerCacheSpec)
@@ -892,9 +1064,10 @@ class _MemFabricPushWorker(_MemFabricTransport, MooncakePushConnectorWorker):
             local_bases = local.kv_caches_base_addr[local_index]
             if len(local_bases) not in (1, 2) or len(remote_bases) != 1:
                 raise ValueError("HiSparse Push requires one Host Source and one or two P components")
-            # With one local KV head, QSA K/V and MLA latent/RoPE have the same two-plane layout.
-            if isinstance(spec, FullAttentionSpec) and (spec.num_kv_heads != 1 or len(local_bases) != 2):
-                raise ValueError("QSA HiSparse Push requires separate K and V planes with one KV head per rank")
+            # Separate GQA K/V planes use the same component contract as MLA;
+            # the component descriptor retains the head stride for Host rows.
+            if isinstance(spec, FullAttentionSpec) and len(local_bases) != 2:
+                raise ValueError("HiSparse Push requires separate K and V planes for full attention")
             row_bytes, components = _mla_components(
                 kernel_block_size,
                 local_bases,

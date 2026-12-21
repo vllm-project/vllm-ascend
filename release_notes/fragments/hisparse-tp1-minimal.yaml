@@ -1,0 +1,3 @@
+features:
+  - |
+    Support matching-TP multi-KV-head HiSparse PD Pull and Push at the cache transfer boundary.
