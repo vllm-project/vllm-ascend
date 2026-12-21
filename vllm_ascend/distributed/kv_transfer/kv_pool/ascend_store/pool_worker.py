@@ -21,6 +21,7 @@ from vllm.distributed import (
 from vllm.distributed.kv_events import BlockStored
 from vllm.logger import logger
 from vllm.model_executor.model_loader.utils import get_model_cls
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.kv_cache_utils import BlockHash, maybe_convert_block_hash
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
@@ -61,11 +62,14 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout im
     plan_hisparse_store_views,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import (
+    KeyHeadMode,
     KVCacheStoreBatch,
     KVCacheStoreRecvingThread,
     KVCacheStoreSendingThread,
     KVTransferThread,
     dcp_write_layout,
+    group_lookup_key_coordinates,
+    key_head_or_tp_rank,
     record_failed_blocks,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_transfer import (
@@ -94,7 +98,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_keys import (
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.token_database import (
     ChunkedTokenDatabase,
 )
-from vllm_ascend.utils import vllm_version_is
 
 SAVE_BATCH_FAILURE_POLL_INTERVAL_S = 1.0
 DRAIN_QUEUED_SAVES_TIMEOUT_S = 60.0
@@ -254,11 +257,7 @@ class BaseKVPoolWorker(ABC):
         self.use_hybrid = self._compute_use_hybrid(vllm_config, kv_cache_groups)
         self._attention_saved_layers: set[int] = set()
         self.use_mamba = self._uses_mamba_kv_cache(self.use_hybrid, kv_cache_config)
-        speculative_config = getattr(vllm_config, "speculative_config", None)
         self.use_eagle = False
-        if vllm_version_is("0.34.0"):
-            use_eagle_fn = getattr(speculative_config, "use_eagle", None)
-            self.use_eagle = use_eagle_fn() is True if callable(use_eagle_fn) else False
         self.num_hash_lookahead_tokens = vllm_config.num_hash_lookahead_tokens
         self.original_block_size = infer_group_block_sizes(vllm_config.cache_config.block_size, kv_cache_groups)
         self.cacheable_group_ids = infer_cacheable_group_ids(kv_cache_groups)
@@ -321,14 +320,19 @@ class BaseKVPoolWorker(ABC):
 
         if self.num_kv_head < self.tp_size:
             self.put_step = self.tp_size // self.num_kv_head
-            self.head_or_tp_rank = self.tp_rank // self.put_step
         else:
-            self.head_or_tp_rank = self.tp_rank
             self.put_step = 1
         if self.use_kvpp:
             # Every owner saves all blocks of its layer shard, including its MTP replica.
-            self.head_or_tp_rank = self.kvpp_rank
             self.put_step = 1
+        self.head_or_tp_rank = key_head_or_tp_rank(
+            KeyHeadMode.PCP_TP_IDX if self.use_kvpp else KeyHeadMode.TP_STEP,
+            self.tp_rank,
+            self.pcp_rank,
+            self.tp_size,
+            self.pcp_size,
+            self.put_step,
+        )
         self.my_key_index = (
             self.pcp_rank * self.dcp_size * (self.tp_size // self.put_step)
             + self.dcp_rank * (self.tp_size // self.put_step)
@@ -424,10 +428,14 @@ class BaseKVPoolWorker(ABC):
         self.metadata: list[KeyMetadata] = []
         for group_id in range(self.num_kv_cache_groups):
             # the mamba kv_heads is not same with the full attention, can't share the cache data
-            group_tp_rank = self.tp_rank if self.group_uses_align_state[group_id] else self.head_or_tp_rank
-            if group_id in self.sharded_mamba_group_ids:
-                # Layerwise keys carry PCP coordinates in their own suffix.
-                group_tp_rank = self.tp_rank if self.use_layerwise else self.tp_rank * self.pcp_size + self.pcp_rank
+            group_tp_rank = key_head_or_tp_rank(
+                self._group_key_head_mode(group_id),
+                self.tp_rank,
+                self.pcp_rank,
+                self.tp_size,
+                self.pcp_size,
+                self.put_step,
+            )
             self.metadata.append(
                 KeyMetadata(
                     pool_key_namespace,
@@ -988,7 +996,7 @@ class BaseKVPoolWorker(ABC):
             with self._invalid_block_ids_lock:
                 self._failed_requests.add(request.req_id)
         else:
-            self._record_invalid_blocks_ids([block_id for block_id in request.block_ids if block_id > 0])
+            self._record_invalid_blocks_ids([block_id for block_id in request.block_ids if block_id != NULL_BLOCK_ID])
         self._save_disabled.set()
 
     def get_failed_requests(self) -> set[str]:
@@ -1244,20 +1252,45 @@ class BaseKVPoolWorker(ABC):
             value_end = len(key)
         return f"{key[:value_start]}{value}{key[value_end:]}"
 
+    def _group_key_head_mode(self, group_id: int) -> KeyHeadMode:
+        """The write-side ``head_or_tp_rank`` mapping of a cache group."""
+        if group_id in self.sharded_mamba_group_ids:
+            # Layerwise keys carry PCP coordinates in their own suffix.
+            return KeyHeadMode.TP_RANK if self.use_layerwise else KeyHeadMode.TP_PCP_IDX
+        if self.group_uses_align_state[group_id]:
+            return KeyHeadMode.TP_RANK
+        if self.use_kvpp:
+            return KeyHeadMode.PCP_TP_IDX
+        return KeyHeadMode.TP_STEP
+
     def _expand_lookup_keys_by_rank(self, keys: list[str], group_id: int) -> list[str]:
-        # PCP replicas share keys; expand only the physical KV partitions.
-        expanded: list[str] = []
-        num_head_or_tp_ranks = self.get_group_tp_size(group_id)
         # Keep each rank shard's block/layer keys contiguous to match
         # lookup_scheduler()'s [rank_shard][block] result slicing.
+        expanded: list[str] = []
         pp_ranks = self._group_pp_ranks[group_id] if self._group_pp_ranks is not None else range(self.pp_size)
+        if self.tp_mismatch:
+            # TP-mismatch peers publish with a different TP layout; keep the
+            # cross-product expansion over the effective TP size.
+            rank_pairs = [(head, dcp) for dcp in range(self.dcp_size) for head in range(self.effective_tp_size)]
+        else:
+            # Query exactly the coordinates the write side can produce (the
+            # same mapping): a head x dcp cross product invents phantom keys
+            # for groups whose two fields both derive from the flattened rank
+            # index (head-sharded Mamba/KDA under DCP), and phantom keys
+            # permanently fail the all-present hit check.
+            rank_pairs = group_lookup_key_coordinates(
+                self._group_key_head_mode(group_id),
+                self.tp_size,
+                self.pcp_size,
+                self.dcp_size,
+                self.put_step,
+            )
         for pp_rank in pp_ranks:
-            for dcp_rank in range(self.dcp_size):
-                for head_or_tp_rank in range(num_head_or_tp_ranks):
-                    for key in keys:
-                        rank_key = self._replace_key_field(key, "dcp", dcp_rank)
-                        rank_key = self._replace_key_field(rank_key, "head_or_tp_rank", head_or_tp_rank)
-                        expanded.append(self._replace_key_field(rank_key, "pp_rank", pp_rank))
+            for head_or_tp_rank, dcp_rank in rank_pairs:
+                for key in keys:
+                    rank_key = self._replace_key_field(key, "dcp", dcp_rank)
+                    rank_key = self._replace_key_field(rank_key, "head_or_tp_rank", head_or_tp_rank)
+                    expanded.append(self._replace_key_field(rank_key, "pp_rank", pp_rank))
         return expanded
 
     def _expand_lookup_key_variants(self, key: str, group_id: int, include_all_ranks: bool) -> list[str]:
@@ -1677,7 +1710,6 @@ class KVPoolWorker(BaseKVPoolWorker):
                     "no_load_spec" if load_spec is None else f"can_load={load_spec.can_load}",
                 )
                 continue
-            request.skip_null_blocks_by_group = self.group_uses_align_state
             requested_group_ids = request.kv_cache_group_ids or [0]
             token_len = request.token_len_chunk
             if (load_spec.kvpool_cached_tokens % self.cache_transfer_granularity != 0) and (
@@ -1731,7 +1763,6 @@ class KVPoolWorker(BaseKVPoolWorker):
                 block_ids = request.block_ids_by_group[group_id]
                 group_block_size = self.grouped_block_size[group_id]
                 mask_num = load_spec.vllm_cached_tokens // group_block_size * group_block_size
-                skip_null = group_id < len(self.group_uses_align_state) and self.group_uses_align_state[group_id]
 
                 def chunk_filter(start: int, group_id=group_id, load_masks=load_masks) -> bool:
                     return self.token_database.mask_allows_chunk(load_masks, group_id, start)
@@ -1748,7 +1779,6 @@ class KVPoolWorker(BaseKVPoolWorker):
                     block_ids,
                     mask_num,
                     kv_cache_group_id=group_id,
-                    skip_null_blocks=skip_null,
                     chunk_filter=chunk_filter,
                     tail_key_boundary=tail_boundaries.get(group_id),
                 ):
@@ -1840,7 +1870,6 @@ class KVPoolWorker(BaseKVPoolWorker):
             current_event = torch.npu.Event()
             current_event.record()
             for request in requests:
-                request.skip_null_blocks_by_group = self.group_uses_align_state
                 request.current_event = current_event
             wait_final = self.wait_for_final_save and any(request.is_last_chunk for request in requests)
             self._previous_save_batch = send_thread.add_save_batch(requests, track_final=wait_final)
@@ -2076,14 +2105,8 @@ class KVPoolWorker(BaseKVPoolWorker):
             return False
         physical_keys_per_logical_key = len(keys) // logical_key_count
         physical_keys_per_block = self.num_sub_keys * physical_keys_per_logical_key
-        exists_states = send_thread.lookup(keys)
-        if len(exists_states) != len(keys):
-            logger.error(
-                "Invalid TP-mismatch lookup result count for request %s: expected=%d actual=%d",
-                req_id,
-                len(keys),
-                len(exists_states),
-            )
+        exists_states = send_thread.check_keys_exist(keys, req_id=req_id)
+        if exists_states is None:
             return False
         missing_indices = [i for i, exists in enumerate(exists_states) if not exists]
         if not missing_indices:
