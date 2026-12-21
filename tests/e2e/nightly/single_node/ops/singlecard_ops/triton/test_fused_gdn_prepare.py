@@ -322,7 +322,7 @@ def test_registered_warmup_variants_cover_real_npu_launches(tp):
 @torch.inference_mode()
 def test_packed_gdn_prepare_and_norm(tokens):
     from vllm_ascend.ops.layernorm import LayerNormFn
-    from vllm_ascend.ops.triton.fla.packed_gdn_prepare import packed_gdn_prepare
+    from vllm_ascend.ops.triton.qwen4_exp.fused_gdn_prepare import fused_gdn_prepare as packed_gdn_prepare
 
     x = torch.randn(tokens, 10248, dtype=torch.bfloat16, device="npu")[:, :10240]
     ba = torch.randn(tokens, 72, dtype=torch.bfloat16, device="npu")[:, :64]

@@ -22,6 +22,7 @@ from vllm_ascend.attention import gdn_attn_builder as builders
 from vllm_ascend.attention.gdn_recoverssm_metadata import AscendGDNRecoverSSMMetadataBuilder
 from vllm_ascend.ops import head_parallel
 from vllm_ascend.ops.triton.fla import fused_gdn_prepare as ops
+from vllm_ascend.ops.triton.qwen4_exp import fused_gdn_prepare as packed_ops
 
 kw = importlib.import_module("vllm_ascend.model_executor.warmup.kernel_warmup")
 
@@ -296,6 +297,39 @@ def assert_compile_metadata_matches_runtime_launches(owner, keys, tokens_to_chec
         assert launch["num_tokens"] == tokens
 
 
+def test_builder_registers_packed_prepare_for_opted_in_layer():
+    model = layer()
+    model.use_packed_gdn = True
+    worker, registry = worker_for_layers(model)
+    with (
+        patch.object(ops, "register_gdn_prepare_warmup") as shared_register,
+        patch.object(packed_ops, "register_packed_gdn_prepare_warmup") as packed_register,
+        registry.activate(),
+    ):
+        build_metadata(worker.vllm_config, ["0"])
+    packed_register.assert_called_once_with(descriptor())
+    shared_register.assert_not_called()
+
+
+@pytest.mark.parametrize("max_tokens", [31, 32, 3584])
+def test_packed_prepare_warmup_uses_runtime_kernel(monkeypatch, max_tokens):
+    owner = packed_ops.PackedGdnPrepareKernel()
+    kernel = Mock()
+    monkeypatch.setattr(owner, "kernel", kernel)
+    monkeypatch.setattr(packed_ops, "init_device_properties_triton", Mock())
+    monkeypatch.setattr(packed_ops, "get_vectorcore_num", lambda: 48)
+    keys = owner.get_warmup_keys(
+        ops.GdnPrepareWarmupDescriptor(5120, 24, 128, torch.bfloat16, torch.float32, max_tokens)
+    )
+    assert len(keys) == 1
+    with patch.object(torch, "empty", side_effect=AssertionError("warmup must not allocate payloads")):
+        for key in keys:
+            owner.compile(key)
+    kernel.warmup.assert_called_once()
+    assert kernel.warmup.call_args.kwargs["grid"] == (5,)
+    assert kernel.warmup.call_args.args[6:] == (1, 5, 8192, 48, 5120, 24, 3072, 5, 8, 1024)
+
+
 @pytest.mark.parametrize("tp,pcp,model_type", [(1, 2, "qwen4_exp"), (2, 4, "qwen4_exp_text")])
 def test_qwen4_pcp_registers_final_layout_and_matches_runtime_launches(tp, pcp, model_type, monkeypatch):
     model = layer(tp=tp, maximum=4096)
@@ -346,13 +380,3 @@ def test_qwen4_pcp_registers_final_layout_and_matches_runtime_launches(tp, pcp, 
     assert {key.heads for key in keys} == {32 // (tp * pcp)}
     gathered_counts = (pcp, 4 * pcp, 16 * pcp, 1024 * pcp, 8192, 8193, 8192 * pcp)
     assert_compile_metadata_matches_runtime_launches(owner, keys, gathered_counts)
-
-
-def test_packed_gdn_registers_only_packed_layout():
-    from vllm_ascend.ops.triton.fla import packed_gdn_prepare as packed
-
-    model = layer()
-    model.use_packed_gdn = True
-    with patch.object(packed, "register_packed_gdn_prepare_warmup") as register:
-        assert registered_descriptor(model) is None
-    register.assert_called_once_with(descriptor())

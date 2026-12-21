@@ -1,0 +1,6 @@
+pr: 25817
+entries:
+  - category: performance
+    text: >-
+      HiSparse decode on A3 and A5 spends less time invalidating recycled Host blocks.
+      Both devices process index groups together and use a compact lookup table to reduce repeated scans for large sparse batches.
