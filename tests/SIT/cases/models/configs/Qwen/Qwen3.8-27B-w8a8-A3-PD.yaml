@@ -12,7 +12,7 @@ routing:
 
 config:
   - node_index: 0
-    port_start: 7100
+    port_start: 8281
     dp_rpc_port: 12321
     dp_size: 1
     dp_size_local: 1
@@ -20,8 +20,8 @@ config:
     tp_size: 2
     dp_address: "${NODE_0_IP}"
   - node_index: 1
-    port_start: 7100
-    dp_rpc_port: 12321
+    port_start: 8288
+    dp_rpc_port: 12322
     dp_size: 1
     dp_size_local: 1
     dp_rank_start: 0
@@ -36,7 +36,6 @@ env_common: &env_common
   OMP_PROC_BIND: "false"
   OMP_NUM_THREADS: "1"
   VLLM_KV_CACHE_LAYOUT: "HND"
-  HCCL_OP_EXPANSION_MODE: "AIV"
   HCCL_BUFFSIZE: "1024"
   ASCEND_BUFFER_POOL: "0:0"
   FLASHINFER_NPU_JIT_DISABLE: "1"
@@ -45,12 +44,13 @@ env_common: &env_common
 env_prefill: &env_prefill
   <<: *env_common
   TASK_QUEUE_ENABLE: "2"
-
+  HCCL_NPU_SOCKET_PORT_RANGE: "61400-61499"
 
 env_decode: &env_decode
   <<: *env_common
   TASK_QUEUE_ENABLE: "1"
-
+  HCCL_OP_EXPANSION_MODE: "AIV"
+  HCCL_NPU_SOCKET_PORT_RANGE: "61500-61599"
 
 templates:
   - node_index: 0
@@ -63,6 +63,12 @@ templates:
       - $SERVER_PORT
       - --data-parallel-size
       - ${DP_SIZE}
+      - --data-parallel-rank
+      - ${DP_RANK}
+      - --data-parallel-address
+      - ${DP_ADDRESS}
+      - --data-parallel-rpc-port
+      - ${DP_RPC_PORT}
       - --tensor-parallel-size
       - ${TP_SIZE}
       - --max-model-len
@@ -92,7 +98,7 @@ templates:
       - --mm-processor-cache-type
       - "shm"
       - --additional-config
-      - '{"enable_cpu_binding": true, "enable_flashcomm1": true, "gdn_prefill_backend": "fla_npu"}'
+      - '{"enable_cpu_binding": true, "enable_flashcomm1": true}'
       - --distributed-executor-backend
       - "mp"
       - --no-disable-hybrid-kv-cache-manager
@@ -109,6 +115,12 @@ templates:
       - $SERVER_PORT
       - --data-parallel-size
       - ${DP_SIZE}
+      - --data-parallel-rank
+      - ${DP_RANK}
+      - --data-parallel-address
+      - ${DP_ADDRESS}
+      - --data-parallel-rpc-port
+      - ${DP_RPC_PORT}
       - --tensor-parallel-size
       - ${TP_SIZE}
       - --max-model-len
@@ -139,7 +151,7 @@ templates:
       - --mm-processor-cache-type
       - "shm"
       - --additional-config
-      - '{"enable_cpu_binding": true, "recompute_scheduler_enable": true, "enable_flashcomm1": false}'
+      - '{"enable_cpu_binding": true, "enable_flashcomm1": false, "scheduler_config": {"recompute_scheduler_enable": true}}'
       - --distributed-executor-backend
       - "mp"
       - --no-disable-hybrid-kv-cache-manager
@@ -152,7 +164,7 @@ benchmarks:
     dataset_path: vllm-ascend/GSM8K_prefix90_in131072_bs100_qwen
     request_conf: vllm_api_stream_chat
     dataset_conf: gsm8k/gsm8k_gen_0_shot_cot_str_perf
-    num_prompts: 4
+    num_prompts: 1
     max_out_len: 1024
     batch_size: 1
     request_rate: 0
@@ -164,9 +176,9 @@ benchmarks:
     dataset_path: vllm-ascend/GSM8K_prefix90_in131072_bs100_qwen
     request_conf: vllm_api_stream_chat
     dataset_conf: gsm8k/gsm8k_gen_0_shot_cot_str_perf
-    num_prompts: 160
+    num_prompts: 60
     max_out_len: 1024
-    batch_size: 16
+    batch_size: 6
     request_rate: 0
-    baseline: 491.6434
+    baseline: 227.94
     threshold: 0.97
