@@ -2,7 +2,6 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import replace
 from itertools import chain
-from typing import Any
 
 import torch
 from vllm.utils.torch_utils import get_dtype_size
@@ -17,8 +16,6 @@ from vllm.v1.worker.utils import (
     prepare_kernel_block_sizes,
     select_common_block_size,
 )
-
-from vllm_ascend.attention.mxfp_v_scale import restore_mxfp_v_scales
 
 
 def copy_kv_cache_blocks_inplace(
@@ -382,30 +379,6 @@ def make_page_strided_cache_view(
         stride=(page_size_bytes // dtype_size, *strides[1:]),
         storage_offset=storage_offset_bytes // dtype_size,
     )
-
-
-def iter_forward_context_layers(model_runner: Any) -> Iterator[Any]:
-    config = getattr(model_runner, "compilation_config", None)
-    if config is not None:
-        yield from config.static_forward_context.values()
-
-
-def restore_model_state_on_wake(model_runner: Any, tags: list[str] | None) -> None:
-    """Clear the KV null block before restoring scales for graph recapture."""
-    from vllm_ascend.worker.v2.model_runner import NPUModelRunner
-    from vllm_ascend.worker.v2.utils import MXFPVScaleBlockZeroer
-
-    wake_kv = tags is None or "kv_cache" in tags
-    if wake_kv and isinstance(model_runner, NPUModelRunner):
-        zeroer = model_runner.kv_block_zeroer
-        if isinstance(zeroer, MXFPVScaleBlockZeroer):
-            # The CPU snapshot refills all pages below. Skip the per-block
-            # refill because weights may still be unmapped on a KV-only wake.
-            zeroer.delegate.zero_block_ids([0])
-        else:
-            model_runner._zero_null_block()
-
-    restore_mxfp_v_scales(iter_forward_context_layers(model_runner), tags)
 
 
 @contextmanager

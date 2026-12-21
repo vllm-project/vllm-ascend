@@ -83,7 +83,7 @@ from vllm.v1.worker.workspace import init_workspace_manager  # noqa: F401  (re-e
 import vllm_ascend.device_allocator.sleep_mode_backend  # noqa: F401  (registers camem)
 import vllm_ascend.envs as envs_ascend
 from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config, init_ascend_config
-from vllm_ascend.attention.mxfp_v_scale import refresh_mxfp_v_scales
+from vllm_ascend.attention.mxfp_v_scale import refresh_mxfp_v_scales, restore_mxfp_v_scales
 from vllm_ascend.batch_invariant import init_batch_invariance
 from vllm_ascend.compilation.static_kernel import initialize_static_kernel_runtime, release_static_kernels
 from vllm_ascend.core import kv_cache_dtype_handlers  # noqa: F401
@@ -140,7 +140,6 @@ from vllm_ascend.utils import (
     vllm_version_is,
 )
 from vllm_ascend.worker.sentinel.npu_worker_sentinel import WorkerSentinel, fault_barrier_wrapper
-from vllm_ascend.worker.utils import iter_forward_context_layers, restore_model_state_on_wake
 
 if vllm_version_is("0.35.0"):
     from vllm.v1.worker.gpu_worker import AsyncIntermediateTensors  # type: ignore[attr-defined]
@@ -445,12 +444,34 @@ class NPUWorker(GPUWorker):
             if drain is not None:
                 drain()
 
+    def _forward_context_layers(self) -> Iterator[Any]:
+        config = getattr(self.model_runner, "compilation_config", None)
+        if config is not None:
+            yield from config.static_forward_context.values()
+
+    def _restore_model_state_on_wake(self, tags: list[str] | None) -> None:
+        """Clear the KV null block before restoring scales for graph recapture."""
+        from vllm_ascend.worker.v2.model_runner import NPUModelRunner
+        from vllm_ascend.worker.v2.utils import MXFPVScaleBlockZeroer
+
+        wake_kv = tags is None or "kv_cache" in tags
+        if wake_kv and isinstance(self.model_runner, NPUModelRunner):
+            zeroer = self.model_runner.kv_block_zeroer
+            if isinstance(zeroer, MXFPVScaleBlockZeroer):
+                # The CPU snapshot refills all pages below. Skip the per-block
+                # refill because weights may still be unmapped on a KV-only wake.
+                zeroer.delegate.zero_block_ids([0])
+            else:
+                self.model_runner._zero_null_block()
+
+        restore_mxfp_v_scales(self._forward_context_layers(), tags)
+
     def wake_up(self, tags: list[str] | None = None) -> None:
         if tags is None or "weights" in tags:
             self._check_nz_disabled()
 
         super().wake_up(tags)
-        restore_model_state_on_wake(self.model_runner, tags)
+        self._restore_model_state_on_wake(tags)
 
         # Discard leaves HCCL and ACL graphs intact. A weights-only wake
         # restores HCCL but leaves graph recapture pending until KV wakes.
@@ -1677,9 +1698,7 @@ class NPUWorker(GPUWorker):
 
     def _refresh_after_weight_update(self) -> None:
         self._refresh_recurrent_gate_biases()
-        refresh_mxfp_v_scales(
-            iter_forward_context_layers(self.model_runner), kv_resident=CaMemAllocator.is_tag_resident("kv_cache")
-        )
+        refresh_mxfp_v_scales(self._forward_context_layers(), kv_resident=CaMemAllocator.is_tag_resident("kv_cache"))
 
     def reload_weights(self, *args, **kwargs) -> None:
         self.model_runner.reload_weights(*args, **kwargs)
