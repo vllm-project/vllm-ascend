@@ -214,7 +214,7 @@ class _TensorRepr:
         tensor_info: list[str] = [f"shape={tuple(tensor.shape)}"]
         if not tensor.is_contiguous():
             tensor_info.append(f"stride={tensor.stride()}")
-        tensor_info.append(f"dtype={str(tensor.dtype).strip().lstrip('torch.')}")
+        tensor_info.append(f"dtype={str(tensor.dtype).strip().removeprefix('torch.')}")
         if tensor.device.type == "npu" and (tensor_format := torch_npu.get_npu_format(tensor)) != torch_npu.Format.ND:  # type: ignore[attr-defined]
             tensor_info.append(f"format={str(tensor_format)}")
         return f"Tensor({', '.join(tensor_info)})"
