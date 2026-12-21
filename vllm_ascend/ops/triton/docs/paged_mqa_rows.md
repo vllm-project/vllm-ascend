@@ -50,8 +50,13 @@ calls [`register_paged_mqa_rows_warmup(runner)`](../paged_mqa_rows.py)
 after block-table allocation and before graph capture. The helper registers
 `_paged_mqa_rows_kernel` variants for DeepSelect indexers using the A5 packed
 cache. The registry compiles them from tensor descriptors without running
-inference or allocating a full per-token page table. At runtime,
-`build_mqa_rows` launches the same kernel directly with the batch tensors.
+inference or allocating a full per-token page table.
+
+Warmup and `build_mqa_rows` use the same `_ROWS` instance and positional
+argument order. The launcher maps these arguments to Triton names during
+compilation. Runtime uses up to 32 programs, one per row for smaller chunks.
+A bounded cache reuses the scalar dispatch key across chunks. It holds no
+tensors and does not control Triton's binary cache.
 
 With `enable_jit_warmup=False` (the usual setting with `--enforce-eager`),
 the worker skips registration and warmup. Triton compiles each variant
@@ -131,7 +136,9 @@ pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_paged_mqa
 ### Warmup tests
 
 The unit tests cover the warmup switch, missing groups and tables, and
-the keys derived from the index cache layout.
+the keys derived from the index cache layout. They also verify that
+registration occurs inside the worker registry window before compilation
+and that the shared launcher preserves the grid and tensor bindings.
 
 ```bash
 pytest -q tests/ut/model_executor/warmup/test_kernel_warmup.py -k paged_mqa_rows
