@@ -182,7 +182,8 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
                 ]
             else:
                 pruned[mode] = [desc for desc in descs if desc in reachable_descs]
-        self._capture_descs = pruned
+        self._capture_descs.clear()
+        self._capture_descs.update(pruned)
 
     def capture(
         self,
