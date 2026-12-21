@@ -675,6 +675,7 @@ def _mla_components(
 
 class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
     _qsa: bool
+    _preserve_indexer_manager_stride = False
 
     def _register_transfer_buffers(self, ptrs: list[int], lengths: list[int]) -> None:
         # URMA is communication-based: both P sources and D Host/Indexer destinations need MRs.
@@ -776,7 +777,7 @@ class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
                     raise RuntimeError(f"QSA HiSparse P/D requires bound KV views for layer {name!r}")
                 # Push expands Indexer blocks into pages. Preserve the manager
                 # stride so writes skip other layers between packed blocks.
-                if group.role == "hisparse_indexer" and isinstance(self, MooncakePushConnectorWorker):
+                if group.role == "hisparse_indexer" and self._preserve_indexer_manager_stride:
                     continue
                 caches[name] = parts
 
@@ -886,34 +887,15 @@ class _MemFabricPushWorker(_MemFabricTransport, MooncakePushConnectorWorker):
             )
         else:
             local_bases = local.kv_caches_base_addr[local_index]
-            if len(local_bases) not in (1, 2) or len(remote_bases) != 1:
-                raise ValueError("HiSparse Push requires one Host Source and one or two P components")
+            if len(remote_bases) != 1:
+                raise ValueError("HiSparse Push requires one Host Source")
             if isinstance(spec, FullAttentionSpec):
-                # Mooncake selects one source replica per destination head.
-                # P stores each head contiguously. D interleaves K/V within each token.
-                src_head, dst_head, heads = batch.partition
-                dst_heads = pp.block_shapes[remote_index][0][0]
-                width = spec.head_size * spec.dtype.itemsize
-                head_bytes = kernel_block_size * width
-                plane_bytes = spec.num_kv_heads * head_bytes
-                row_bytes = 2 * dst_heads * width
-                strides = local.block_strides[local_index]
-                if (
-                    heads != 1
-                    or not 0 <= src_head < spec.num_kv_heads
-                    or not 0 <= dst_head < dst_heads
-                    or len(local_bases) != 2
-                    or list(local.block_lens[local_index]) != [plane_bytes, plane_bytes]
-                    or any(stride < plane_bytes for stride in strides)
-                    or pp.block_lens[remote_index][0] != kernel_block_size * row_bytes
-                    or pp.block_strides[remote_index][0] < kernel_block_size * row_bytes
-                ):
-                    raise ValueError("QSA HiSparse Push requires one matching head from separate K and V planes")
-                components = [
-                    _MLAComponent(_BlockRegion(base + src_head * head_bytes, stride), width, (2 * dst_head + i) * width)
-                    for i, (base, stride) in enumerate(zip(local_bases, strides, strict=True))
-                ]
+                row_bytes, components = self._qsa_push_components(
+                    batch, spec, local_index, pp, remote_index, kernel_block_size
+                )
             else:
+                if len(local_bases) not in (1, 2):
+                    raise ValueError("HiSparse Push requires one or two P components")
                 row_bytes, components = _mla_components(
                     kernel_block_size,
                     local_bases,
@@ -935,6 +917,50 @@ class _MemFabricPushWorker(_MemFabricTransport, MooncakePushConnectorWorker):
             np.asarray(addresses.dst_addrs, dtype=np.uint64),
             np.asarray(addresses.lengths, dtype=np.uint64),
         )
+
+    def _qsa_push_components(
+        self,
+        batch: LayerTransferBatch,
+        spec: FullAttentionSpec,
+        local_index: int,
+        pp: MooncakePPTransferMetadata,
+        remote_index: int,
+        kernel_block_size: int,
+    ) -> tuple[int, list[_MLAComponent]]:
+        """Map Mooncake's head partition from separate K/V planes to token-major Host rows."""
+        local = self.transfer_metadata
+        bases = local.kv_caches_base_addr[local_index]
+        shape = pp.block_shapes[remote_index][0]
+        head_size = spec.head_size + spec.head_size_v
+        if tuple(shape[1:]) != (kernel_block_size, head_size):
+            raise ValueError(
+                f"HiSparse Push expected Host shape (heads, {kernel_block_size}, {head_size}), got {shape}"
+            )
+        dst_heads = shape[0]
+        src_head, dst_head, heads = batch.partition
+        if heads != 1 or not 0 <= src_head < spec.num_kv_heads or not 0 <= dst_head < dst_heads:
+            raise ValueError(f"HiSparse Push requires a single valid KV head per partition, got {batch.partition}")
+
+        head_bytes = head_size * spec.dtype.itemsize
+        row_bytes = dst_heads * head_bytes
+        page_bytes = kernel_block_size * row_bytes
+        if pp.block_lens[remote_index][0] != page_bytes or pp.block_strides[remote_index][0] < page_bytes:
+            raise ValueError("HiSparse Push Host page size or stride does not match its KV layout")
+
+        widths = (spec.head_size * spec.dtype.itemsize, spec.head_size_v * spec.dtype.itemsize)
+        sizes = local.block_lens[local_index]
+        strides = local.block_strides[local_index]
+        if len(bases) != 2:
+            raise ValueError("HiSparse Push requires separate K and V planes")
+        components = []
+        offset = dst_head * head_bytes
+        for base, size, stride, width in zip(bases, sizes, strides, widths, strict=True):
+            head_span = kernel_block_size * width
+            if size != spec.num_kv_heads * head_span or stride < size:
+                raise ValueError("HiSparse Push requires separate K and V planes matching the attention spec")
+            components.append(_MLAComponent(_BlockRegion(base + src_head * head_span, stride), width, offset))
+            offset += width
+        return row_bytes, components
 
     @staticmethod
     def _host_write_addresses(
@@ -1040,6 +1066,8 @@ class _MemFabricPushWorker(_MemFabricTransport, MooncakePushConnectorWorker):
 
 class _HiSparsePushWorker(_HiSparseDestinationCaches, _MemFabricPushWorker):
     """Publish the D Host Source and the device caches required by each rank."""
+
+    _preserve_indexer_manager_stride = True
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor | list[torch.Tensor]]) -> None:
         self._qsa = is_qsa_hisparse_enabled(self.vllm_config)

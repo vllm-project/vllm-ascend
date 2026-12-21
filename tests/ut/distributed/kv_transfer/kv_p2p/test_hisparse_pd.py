@@ -70,15 +70,21 @@ def test_layerwise_push_prefill_pipeline_to_tp8(monkeypatch, stage_layers):
         worker._get_remote_metadata({})
 
 
-def make_consumer_worker(config, context, *, qsa=False, rank=0, tp_size=1):
+def make_consumer_worker(config, context, *, qsa=False, rank=0, tp_size=1, push=False):
     vllm_config = NS(
         parallel_config=NS(cp_kv_cache_interleave_size=16),
         compilation_config=NS(static_forward_context=context),
     )
-    with patch.object(MooncakePullConnectorWorker, "__init__", return_value=None):
-        worker = _HiSparsePDWorker(vllm_config, "consumer", config, is_qsa=qsa)
+    if push:
+        worker = _HiSparsePushWorker.__new__(_HiSparsePushWorker)
+        worker._transfer_partition_cache = {}
+        vllm_config.model_config = QSA_CONFIG.model_config
+        vllm_config.attention_config = QSA_CONFIG.attention_config
+    else:
+        with patch.object(MooncakePullConnectorWorker, "__init__", return_value=None):
+            worker = _HiSparsePDWorker(vllm_config, "consumer", config, is_qsa=qsa)
     worker.vllm_config = vllm_config
-    worker.kv_transfer_config = NS(is_kv_consumer=True)
+    worker.kv_transfer_config = NS(is_kv_consumer=True, is_kv_producer=False)
     worker.tp_rank, worker.tp_size, worker.pcp_rank = rank, tp_size, 0
     worker.dcp_size = 1
     worker.ascend_config = NS(kvpp_config=NS(size=1))
@@ -573,17 +579,61 @@ def test_qsa_pd_keeps_host_source_and_binds_indexer_pages(qsa_pd_cache, has_inde
     assert caches["indexer"][0] is indexer
 
 
-def test_qsa_push_keeps_indexer_block_stride(qsa_pd_cache):
-    indexer = torch.empty(12, 32, 1, 8)
-    # Another layer occupies the four pages between the two manager blocks.
-    manager = indexer.view(3, 1, 128, 8)[::2]
-    worker = _HiSparsePushWorker.__new__(_HiSparsePushWorker)
-    worker._qsa = True
-    worker.kv_cache_config = qsa_pd_cache
-    worker.vllm_config = NS(compilation_config=NS(static_forward_context={"indexer": NS(kv_cache=indexer)}))
-    caches = {"indexer": manager}
-    worker._prepare_destination_caches(caches, {1})
-    assert caches["indexer"] is manager
+def test_qsa_push_registers_indexer_manager_stride(qsa_pd_cache):
+    from vllm.v1.worker.utils import AttentionGroup, bind_kv_cache_to_layers, map_kv_caches_to_kernel_blocks
+
+    from vllm_ascend.hisparse.binding import prepare_hisparse_cache_views
+    from vllm_ascend.models.qwen4_exp.qsa import AscendQSACompressedKeyCache
+
+    # Each manager block spans two kernel pages, then skips another layer's two pages.
+    spec = _qsa_indexer_spec(1024)
+    slab = torch.empty(4, 1, 256, 8, dtype=spec.dtype)
+    manager = slab[::2]
+    source = torch.empty(2, 128, 2, 16, dtype=spec.dtype).transpose(1, 2)
+    groups = qsa_pd_cache.kv_cache_groups
+    groups[0] = KVCacheGroupSpec(["source"], replace(make_full_spec(128, 2), dtype=spec.dtype), host_resident=True)
+    groups[1] = KVCacheGroupSpec(["indexer"], spec, role="hisparse_indexer")
+    ring = torch.empty(2, 16, 1, 8, dtype=torch.float32)
+    state = make_mamba_spec()
+    planes = [torch.empty(2, *shape, dtype=dtype) for shape, dtype in zip(state.shapes, state.dtypes, strict=True)]
+    gdn = torch.empty(2, sum(plane[0].nbytes for plane in planes), dtype=torch.uint8)
+    stride = manager.stride(0) * manager.element_size()
+    config = KVCacheConfig(
+        num_blocks=2,
+        hisparse_host_num_blocks=2,
+        kv_cache_groups=groups,
+        kv_cache_tensors=[
+            KVCacheTensor(source.nbytes, ["source"], source.nbytes, source[0].nbytes, host_resident=True),
+            KVCacheTensor(slab.nbytes, ["indexer"], manager[0].nbytes, stride),
+            KVCacheTensor(ring.nbytes, ["ring"], ring.nbytes, ring[0].nbytes),
+            KVCacheTensor(gdn.nbytes, ["gdn"], gdn.nbytes, gdn[0].nbytes),
+        ],
+    )
+    context = {"ring": NS(kv_cache=ring), "gdn": NS(kv_cache=planes)}
+    worker = make_consumer_worker(config, context, push=True)
+    layer = AscendQSACompressedKeyCache(
+        vllm_config=worker.vllm_config,
+        cache_config=NS(block_size=512),
+        prefix="indexer",
+        head_size=spec.head_size,
+        dtype=spec.dtype,
+        compress_ratio=4,
+    )
+    caches = {"source": source, "indexer": manager, "ring": ring, "gdn": gdn}
+    prepare_hisparse_cache_views(config, caches, context)
+    group = AttentionGroup(layer.get_attn_backend(), ["indexer"], spec, 1, kernel_block_size=512)
+    mapped = map_kv_caches_to_kernel_blocks({"indexer": caches["indexer"]}, [group])
+    bind_kv_cache_to_layers(mapped, context)
+    assert layer.kv_cache.stride(0) * layer.kv_cache.element_size() == stride // 4
+
+    worker._register_transfer_buffers = MagicMock()
+    with patch("vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_worker.MooncakeDecodeListenerThread"):
+        worker.register_kv_caches(caches)
+    index = worker.transfer_metadata.layer_names.index("indexer")
+    assert worker.transfer_metadata.block_strides[index] == [stride]
+    assert worker.transfer_metadata.block_lens[index] == [manager[0].nbytes]
+    assert worker.xfer_handshake_metadata.block_strides[index] == [stride]
+    assert worker.xfer_handshake_metadata.block_size_scales[index] == [2]
 
 
 @pytest.mark.parametrize("name,spec", [("ring", make_circular_spec()), ("gdn", make_mamba_spec())])
@@ -749,7 +799,9 @@ def _push_request(p_ids, d_ids, start, end):
     )
 
 
-def _push_addresses(layer, spec, requests, src, dst, sizes_p, sizes_d, strides_p, strides_d, *, scales=None):
+def _push_addresses(
+    layer, spec, requests, src, dst, sizes_p, sizes_d, strides_p, strides_d, *, scales=None, host_shape=None
+):
     worker = _MemFabricPushWorker.__new__(_MemFabricPushWorker)
     worker.tp_size = worker.pcp_size = worker.dcp_size = 1
     worker.tp_rank = worker.pcp_rank = 0
@@ -768,6 +820,7 @@ def _push_addresses(layer, spec, requests, src, dst, sizes_p, sizes_d, strides_p
     )
     pp = make_pp_metadata(
         layer_names=[layer],
+        block_shapes=[[host_shape]] if host_shape else None,
         block_lens=[sizes_d],
         block_strides=[strides_d],
         block_size_scales=scales,
@@ -788,18 +841,24 @@ def _push_addresses(layer, spec, requests, src, dst, sizes_p, sizes_d, strides_p
     return src_addrs.tolist(), dst_addrs.tolist(), lengths.tolist()
 
 
-def test_qsa_push_interleaves_partial_kv_rows_in_host_page():
-    spec = replace(make_full_spec(block_size=4), head_size=1, head_size_v=1)
-    src = [ctypes.create_string_buffer(plane) for plane in (b"K0K1K2K3", b"V0V1V2V3")]
-    dst = ctypes.create_string_buffer(b"." * 16)
+@pytest.mark.parametrize(
+    "values,expected", [(b"V0V1V2V3", b"....K1V1K2V2...."), (b"val0val1val2val3", b"......K1val1K2val2......")]
+)
+def test_qsa_push_interleaves_partial_kv_rows_in_host_page(values, expected):
+    spec = replace(make_full_spec(block_size=4), head_size=1, head_size_v=len(values) // 8)
+    src = [ctypes.create_string_buffer(plane) for plane in (b"K0K1K2K3", values)]
+    dst = ctypes.create_string_buffer(b"." * len(expected))
     req = _push_request([0], [0], 1, 3)
-    addresses = _push_addresses("main", spec, [req], src, [dst], [8, 8], [16], [8, 8], [16])
+    sizes = [8, len(values)]
+    page = [sum(sizes)]
+    shape = (1, 4, 1 + spec.head_size_v)
+    addresses = _push_addresses("main", spec, [req], src, [dst], sizes, page, sizes, page, host_shape=shape)
     for source, target, size in zip(*addresses, strict=True):
         ctypes.memmove(target, source, size)
-    assert dst.value == b"....K1V1K2V2...."
+    assert dst.value == expected
 
 
-@pytest.mark.parametrize("p_tp,d_tp", [(4, 2), (2, 4), (1, 2), (1, 4), (2, 1), (4, 1)])
+@pytest.mark.parametrize("p_tp,d_tp", [(4, 2), (2, 4), (1, 2), (1, 4), (2, 1), (4, 1), (2, 2), (4, 4)])
 def test_qsa_push_writes_each_destination_head_once(p_tp, d_tp):
     p_heads, d_heads = max(1, 2 // p_tp), max(1, 2 // d_tp)
     spec = replace(make_full_spec(4, p_heads), head_size=1, head_size_v=1)
@@ -853,11 +912,20 @@ def test_qsa_push_writes_each_destination_head_once(p_tp, d_tp):
         np.testing.assert_array_equal(host, expected)
 
 
-def test_qsa_push_rejects_incomplete_kv_plane():
+@pytest.mark.parametrize(
+    "sizes,shape,error",
+    [
+        ([8, 6], (1, 4, 2), "separate K and V"),
+        ([8, 8], (1, 2, 4), "Host shape"),
+        ([8, 8], (1, 2, 2, 2), "Host shape"),
+    ],
+)
+def test_qsa_push_rejects_incompatible_kv_layout(sizes, shape, error):
     spec = replace(make_full_spec(4), head_size=1, head_size_v=1)
-    src = [ctypes.create_string_buffer(size) for size in (8, 6)]
-    with pytest.raises(ValueError, match="separate K and V"):
-        _push_addresses("main", spec, [], src, [ctypes.create_string_buffer(16)], [8, 6], [16], [8, 8], [16])
+    src = [ctypes.create_string_buffer(size) for size in sizes]
+    dst = [ctypes.create_string_buffer(16)]
+    with pytest.raises(ValueError, match=error):
+        _push_addresses("main", spec, [], src, dst, sizes, [16], [8, 8], [16], host_shape=shape)
 
 
 @pytest.mark.parametrize("packed", [False, True])
