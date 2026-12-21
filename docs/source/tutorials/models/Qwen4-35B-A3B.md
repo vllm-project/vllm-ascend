@@ -301,7 +301,7 @@ Before starting:
         --max-model-len 131072 \
         --max-num-seqs 8 \
         --max-num-batched-tokens 8192 \
-        --gpu-memory-utilization 0.9 \
+        --gpu-memory-utilization 0.85 \
         --engram-config '{"cpu_offload":true}' \
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
         --enable-prefix-caching \
@@ -574,7 +574,7 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
         --max-model-len 135168 \
         --max-num-seqs 64 \
         --max-num-batched-tokens 8192 \
-        --gpu-memory-utilization 0.95 \
+        --gpu-memory-utilization 0.9 \
         --enable-prefix-caching \
         --async-scheduling \
         --enable-expert-parallel \
@@ -623,7 +623,7 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
         --max-model-len 135168 \
         --max-num-seqs 64 \
         --max-num-batched-tokens 8192 \
-        --gpu-memory-utilization 0.95 \
+        --gpu-memory-utilization 0.9 \
         --no-enable-prefix-caching \
         --async-scheduling \
         --enable-expert-parallel \
@@ -670,7 +670,7 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
     | Parallelism | TP1 × DP1 | TP1 × DP1 |
     | API ports | 8111 | 8112 |
     | Maximum context / sequences / batched tokens | 143360 / 128 / 8192 | 143360 / 128 / 8192 |
-    | `--gpu-memory-utilization` | 0.90 | 0.85 |
+    | `--gpu-memory-utilization` | 0.85 | 0.85 |
 
     Both roles load `Eco-Tech/Qwen4-35B-A3B-w4a8c8-mxfp`. Use matching vLLM and vLLM Ascend builds with MXFP8 support. Both commands set `ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'`. If single-device process isolation causes HIXL automatic discovery to fail with `No endpoint edges generated`, prepare the host’s [HIXL endpoint files](../../getting_started/installation.md#installation-multi-node-physical), mount `/etc/hixlep` as shown in Section 4.1, and add `"ascend_local_comm_res_path":"/etc/hixlep"` to `kv_connector_extra_config`.
 
@@ -736,7 +736,7 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
         --max-model-len 143360 \
         --max-num-seqs 128 \
         --max-num-batched-tokens 8192 \
-        --gpu-memory-utilization 0.9 \
+        --gpu-memory-utilization 0.85 \
         --engram-config '{"cpu_offload":true}' \
         --enforce-eager \
         --enable-prefix-caching \
@@ -1162,7 +1162,7 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
         --max-model-len 135168 \
         --max-num-seqs 64 \
         --max-num-batched-tokens 8192 \
-        --gpu-memory-utilization 0.8 \
+        --gpu-memory-utilization 0.9 \
         --enable-prefix-caching \
         --prefix-match-unit 128 \
         --async-scheduling \
@@ -1236,7 +1236,7 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
         --max-model-len 135168 \
         --max-num-seqs 64 \
         --max-num-batched-tokens 8192 \
-        --gpu-memory-utilization 0.8 \
+        --gpu-memory-utilization 0.9 \
         --enable-prefix-caching \
         --prefix-match-unit 128 \
         --async-scheduling \
@@ -1376,7 +1376,7 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
         --max-model-len 143360 \
         --max-num-seqs 128 \
         --max-num-batched-tokens 8192 \
-        --gpu-memory-utilization 0.9 \
+        --gpu-memory-utilization 0.85 \
         --engram-config '{"cpu_offload":true}' \
         --enforce-eager \
         --enable-prefix-caching \
@@ -1430,7 +1430,7 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
         --max-model-len 143360 \
         --max-num-seqs 128 \
         --max-num-batched-tokens 8192 \
-        --gpu-memory-utilization 0.9 \
+        --gpu-memory-utilization 0.85 \
         --engram-config '{"cpu_offload":true}' \
         --additional-config '{"ascend_compilation_config":{"enable_npugraph_ex":true,"enable_static_kernel":false,"enable_super_kernel":false}}' \
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
