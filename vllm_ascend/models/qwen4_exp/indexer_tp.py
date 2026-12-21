@@ -4,9 +4,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from itertools import accumulate
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, Any
 
+import numpy as np
 import torch
 
 from vllm_ascend.distributed.utils import all_gather_async
@@ -17,33 +17,26 @@ if TYPE_CHECKING:
     from .attention_dispatch import QSARequestPlan
 
 
-# Measured on A3 with TP2/4/8, including schedule preparation and the gather of
+# Measured on A3 with TP2/4/8, including input preparation and the gather of
 # 512 INT32 group IDs per row. Lengths are uncompressed cached-history tokens.
 # A hit enables one LI-v2 call for the whole pure-prefill batch.
 _MIN_QUERY_ROWS = (
     (98304, 512),
     (65536, 768),
     (32768, 1024),
-    (16384, 1280),
-    (8192, 2048),
+    (16384, 1536),
+    (8192, 2304),
     (4096, 2560),
-    (0, 3584),
+    (0, 4096),
 )
 
 
-class _Span(NamedTuple):
-    request: int
-    start: int
-    end: int
-    kv_end: int
-
-
-def _partition(plan: QSARequestPlan, tp: int) -> list[list[_Span]] | None:
+def _split_lengths(plan: QSARequestPlan) -> list[int] | None:
     # Pure prefill has one contiguous Union batch. Its CPU lengths include the
     # synchronized live KV length and any cached prefix.
     if len(plan.prepared_union_batches) != 1:
         return None
-    lengths = plan.prepared_union_batches[0].seq_lens_cpu.tolist()
+    lengths: list[int] = plan.prepared_union_batches[0].seq_lens_cpu.tolist()
     if len(lengths) != len(plan.requests):
         return None
 
@@ -53,93 +46,91 @@ def _partition(plan: QSARequestPlan, tp: int) -> list[list[_Span]] | None:
         prefix = length - rows
         if rows <= 0 or prefix < 0:
             return None
-        minimum = next(minimum for history, minimum in _MIN_QUERY_ROWS if prefix >= history)
-        should_split |= rows >= minimum
-    if not should_split:
-        return None
+        if not should_split:
+            minimum = next(minimum for history, minimum in _MIN_QUERY_ROWS if prefix >= history)
+            should_split = rows >= minimum
+    return lengths if should_split else None
 
-    # Zig-zag the first and last Q chunks across TP ranks. Small requests may
-    # produce fewer than 2*TP non-empty chunks. Omitting empty chunks keeps the
-    # LI-v2 metadata valid while every real Q row still has one owner.
-    shards: list[list[_Span]] = [[] for _ in range(tp)]
-    rotation = 0
+
+def _partition(
+    plan: QSARequestPlan,
+    lengths: list[int],
+    group: GroupCoordinator,
+    gather_rows: int,
+    ratio: int,
+    device: torch.device,
+) -> tuple[torch.Tensor, ...]:
+    tp, rank = group.world_size, group.rank_in_group
+    rows = plan.covered_rows
+    # Distribute the remainder of each request starting at query_start % tp.
+    # Across the batch only the first rows % tp ranks get one extra row.
+    local_rows = (rows + tp - 1 - rank) // tp
+    # Each request contributes at most two spans to the local LI-v2 call.
+    max_spans = 2 * len(lengths)
+    fields_start = rows + local_rows
+    # One leading zero, then four INT32 fields per span alongside the row maps.
+    host = torch.empty(
+        fields_start + 1 + 4 * max_spans, dtype=torch.int32, device="cpu", pin_memory=device.type == "npu"
+    )
+    data = host.numpy()
+    restore, query_rows = data[:rows], data[rows:fields_start]
+    indices = np.arange(gather_rows * tp, dtype=np.int32)
+    cursors = [0] * tp
+    offsets = [0]
+    compressed: list[int] = []
+    residuals: list[int] = []
+    requests: list[int] = []
     for request, length in zip(plan.requests, lengths, strict=True):
         start, end = request.query_start, request.query_end
+        rotation = start % tp
         size, remainder = divmod(end - start, 2 * tp)
+        # Pair the first and last Q chunks, omitting empty spans of small requests.
         for part in range(2 * tp):
-            rank = min(part, 2 * tp - 1 - part)
-            order = (rank - rotation) % tp + (tp if part >= tp else 0)
-            stop = start + size + int(order < remainder)
-            if stop > start:
-                shards[rank].append(_Span(request.request_index, start, stop, length - (end - stop)))
+            owner = min(part, 2 * tp - 1 - part)
+            order = (owner - rotation) % tp + (tp if part >= tp else 0)
+            width = size + int(order < remainder)
+            if not width:
+                continue
+            stop = start + width
+            position = cursors[owner]
+            cursors[owner] += width
+            source = owner * gather_rows + position
+            restore[start:stop] = indices[source : source + width]
+            if owner == rank:
+                query_rows[position : position + width] = indices[start:stop]
+                # Expose only the causal KV prefix ending at this span.
+                kv_end = length - (end - stop)
+                offsets.append(position + width)
+                compressed.append(kv_end // ratio)
+                residuals.append(kv_end % ratio)
+                requests.append(request.request_index)
             start = stop
-        rotation = (rotation + remainder) % tp
 
-    # A qualifying request has at least 512 Q rows, so each supported TP rank
-    # receives rows. This also ensures every rank invokes LI-v2 with valid
-    # non-empty metadata and enters the same AllGather.
-    return shards
+    count = len(requests)
+    used = fields_start + 1 + 4 * count
+    data[fields_start:used] = offsets + compressed + residuals + requests
+    # Copy the populated prefix once. All layers in this step share its views.
+    sizes = [rows, local_rows, count + 1, count, count, count]
+    return host[:used].to(device, non_blocking=True).split(sizes)
 
 
 @dataclass
-class _Batch:
+class TPIndexerPlan:
+    group: GroupCoordinator
     rows: torch.Tensor
     kwargs: dict[str, Any]
+    gather_rows: int
+    restore: torch.Tensor
 
-    def select(self, query: torch.Tensor, key: torch.Tensor, weights: torch.Tensor, topk: int) -> torch.Tensor:
+    def select_local(self, query: torch.Tensor, key: torch.Tensor, weights: torch.Tensor, topk: int) -> torch.Tensor:
         # QSA score weights are constant over all rows and heads.
         groups, _ = torch.ops.cann_ops_transformer.lightning_indexer(
             query.index_select(0, self.rows), key, weights[: self.rows.numel()], topk, **self.kwargs
         )
         return groups
 
-
-def _prepare_batch(spans: list[_Span], table: torch.Tensor, heads: int, head_dim: int, topk: int, ratio: int) -> _Batch:
-    device = table.device
-    pin = device.type == "npu"
-    offsets = list(accumulate((span.end - span.start for span in spans), initial=0))
-    rows = torch.empty(offsets[-1], dtype=torch.int64, device="cpu", pin_memory=pin)
-    for span, start, end in zip(spans, offsets[:-1], offsets[1:], strict=True):
-        torch.arange(span.start, span.end, out=rows[start:end])
-    # Each chunk is a causal suffix of its own KV view. Preserve the partially
-    # filled compression group at the end of each chunk.
-    inputs = torch.tensor(
-        offsets
-        + [span.kv_end // ratio for span in spans]
-        + [span.kv_end % ratio for span in spans]
-        + [span.request for span in spans],
-        dtype=torch.int32,
-        device="cpu",
-        pin_memory=pin,
-    ).to(device, non_blocking=True)
-    cu_q, lengths, residuals, requests = inputs.split([len(offsets), len(spans), len(spans), len(spans)])
-    common = dict(
-        cu_seqlens_q=cu_q,
-        seqused_k=lengths,
-        cmp_residual_k=residuals,
-        layout_q="TND",
-        layout_k="PA_BBND",
-        mask_mode=3,
-        cmp_ratio=ratio,
-    )
-    metadata = torch.ops.cann_ops_transformer.lightning_indexer_metadata(
-        heads, 1, head_dim, topk, batch_size=len(spans), **common
-    )
-    return _Batch(
-        rows.to(device, non_blocking=True),
-        dict(metadata=metadata, block_table=table.index_select(0, requests), return_value=0, **common),
-    )
-
-
-@dataclass
-class TPIndexerPlan:
-    group: GroupCoordinator
-    shard: _Batch
-    gather_rows: int
-    restore: torch.Tensor
-
     def select(self, query: torch.Tensor, key: torch.Tensor, weights: torch.Tensor, topk: int) -> torch.Tensor:
-        groups = self.shard.select(query, key, weights, topk)
+        groups = self.select_local(query, key, weights, topk)
         if groups.shape[0] < self.gather_rows:
             groups = torch.nn.functional.pad(groups, (0, 0, 0, 0, 0, self.gather_rows - groups.shape[0]), value=-1)
         gathered, _ = all_gather_async(groups, self.group, async_op=False)
@@ -156,7 +147,7 @@ def prepare_tp_indexer(
     topk: int,
     ratio: int,
 ) -> TPIndexerPlan | None:
-    """Build one rank's schedules once per step and share them across layers."""
+    """Prepare one rank's query rows and causal KV views once per prefill step."""
     tp = group.world_size
     if (
         tp not in (2, 4, 8)
@@ -167,23 +158,25 @@ def prepare_tp_indexer(
     ):
         return None
 
-    shards = _partition(plan, tp)
-    if shards is None:
+    seq_lens = _split_lengths(plan)
+    if seq_lens is None:
         return None
 
-    import cann_ops_transformer  # noqa: F401
-
     gather_rows = (rows + tp - 1) // tp
-    restore = torch.empty(rows, dtype=torch.int64, device="cpu", pin_memory=table.device.type == "npu")
-    for rank, spans in enumerate(shards):
-        offset = rank * gather_rows
-        for span in spans:
-            stop = offset + span.end - span.start
-            torch.arange(offset, stop, out=restore[span.start : span.end])
-            offset = stop
-    return TPIndexerPlan(
-        group,
-        _prepare_batch(shards[group.rank_in_group], table, heads, head_dim, topk, ratio),
-        gather_rows,
-        restore.to(table.device, non_blocking=True),
+    restore, row_ids, cu_q, lengths, residuals, requests = _partition(
+        plan, seq_lens, group, gather_rows, ratio, table.device
     )
+    # The A3 four-head BF16 kernel partitions work on device. Its optional
+    # precomputed schedule only applies to the fast path with at least 8 heads.
+    kwargs = dict(
+        cu_seqlens_q=cu_q,
+        seqused_k=lengths,
+        cmp_residual_k=residuals,
+        block_table=table.index_select(0, requests),
+        layout_q="TND",
+        layout_k="PA_BBND",
+        mask_mode=3,
+        cmp_ratio=ratio,
+        return_value=0,
+    )
+    return TPIndexerPlan(group, row_ids, kwargs, gather_rows, restore)
