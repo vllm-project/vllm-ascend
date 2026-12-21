@@ -28,6 +28,15 @@
 
 # What's Patched and how it works:
 # --------------------------------
+# * device/triton_gate.py (platform/model pre-registration):
+#   Target: vllm.model_executor.models.registry._ModelRegistry inspection/loading.
+#   Why: ModelConfig inspects lazy model modules before the platform config hook;
+#        those modules may import Triton implementations at module scope on 310P.
+#   How: Check active targets before inspection/loading, preserve ordered selection,
+#        and report an error only if the full lookup fails. Native overrides remain valid.
+#   Related PR: No upstream per-candidate eligibility hook exists yet.
+#   Future plan: Remove when upstream can skip ineligible targets before import.
+# --------------------------------
 # * vllm_ascend/hisparse/host_pool.py (HiSparse backend initialization):
 #   Target: vllm.v1.hisparse.runtime.allocate_pinned_host_pool.
 #   Why: AIV mapping alone does not enable DMA to pageable Host storage.
