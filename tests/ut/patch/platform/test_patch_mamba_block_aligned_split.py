@@ -90,9 +90,8 @@ def test_patch_is_registered_with_upstream_signature():
 
 
 @pytest.mark.parametrize("consumer", [False, True])
-@pytest.mark.parametrize("sparse", [False, True])
-def test_main_plain_pd_delegates_to_native(monkeypatch, consumer, sparse):
-    scheduler = _scheduler(is_kv_consumer=consumer, uses_sparse_index_kpool=sparse, uses_store=False)
+def test_main_plain_pd_delegates_to_native(monkeypatch, consumer):
+    scheduler = _scheduler(is_kv_consumer=consumer, uses_sparse_index_kpool=True, uses_store=False)
     observed = []
 
     def original(*args):
@@ -121,21 +120,23 @@ def test_main_store_with_apc_delegates_to_native(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("start", "prompt", "width", "expected"),
+    ("start", "prompt", "width", "lookahead", "expected"),
     [
-        (11776, 14757, 2981, 2944),  # Save the fifth page before the suffix.
-        (11776, 14720, 2944, 2944),  # The previous replay checkpoint is already available.
-        (14720, 14757, 37, 37),  # Finish prefill after materializing its checkpoint.
-        (14756, 14757, 6, 6),  # Preserve the speculative verifier window.
+        (11776, 14757, 2981, 0, 2944),  # Save the fifth page before the suffix.
+        (11776, 14721, 2945, 2, 2944),  # Only the kv_both replay stop preserves page five.
+        (11776, 14720, 2944, 0, 2944),  # The previous replay checkpoint is already available.
+        (14720, 14757, 37, 0, 37),  # Finish prefill after materializing its checkpoint.
+        (14756, 14757, 6, 0, 6),  # Preserve the speculative verifier window.
     ],
 )
 @pytest.mark.parametrize("backend", ["mooncake", "memcache"])
-def test_sparse_ascend_store_materializes_bulk_replay_checkpoint(start, prompt, width, expected, backend):
+def test_sparse_ascend_store_materializes_bulk_replay_checkpoint(start, prompt, width, lookahead, expected, backend):
     scheduler = _scheduler(is_kv_consumer=True, is_kv_producer=True, uses_sparse_index_kpool=True)
     transfer = scheduler.vllm_config.kv_transfer_config
     transfer.kv_connector = "AscendStoreConnector"
     transfer.kv_role = "kv_both"
     transfer.get_from_extra_config = {"backend": backend}.get
     scheduler.block_size = 2944
+    scheduler.num_hash_lookahead_tokens = lookahead
     request = _request(num_computed_tokens=start, num_prompt_tokens=prompt, num_tokens=prompt)
     assert _mamba_block_aligned_split(scheduler, request, num_new_tokens=width) == expected

@@ -344,8 +344,24 @@ def test_kv_store_aligns_mamba_cache_for_prefix_caching():
     assert config.cache_config.mamba_block_size == config.cache_config.block_size
 
 
-def test_store_aligns_blocks_without_enabling_hbm_prefix_cache():
-    config = _config(connector=SimpleNamespace(kv_connector="AscendStoreConnector"))
+@pytest.mark.parametrize(
+    "store, multi, missing_flag",
+    [
+        ("AscendStoreConnector", False, False),
+        ("AscendStoreConnector", False, True),
+        ("MooncakeConnectorStoreV1", False, False),
+        ("MooncakeConnectorStoreV1", True, False),
+    ],
+)
+def test_store_aligns_blocks_without_enabling_hbm_prefix_cache(store, multi, missing_flag):
+    connector = SimpleNamespace(kv_connector=store)
+    if multi:
+        connector = SimpleNamespace(
+            kv_connector="MultiConnector", kv_connector_extra_config={"connectors": [{"kv_connector": store}]}
+        )
+    config = _config(connector=connector)
+    if missing_flag:
+        del config.scheduler_config.disable_hybrid_kv_cache_manager
     _run(config)
     assert config.cache_config.mamba_block_size == config.model_config.max_model_len
     from vllm.config import VllmConfig

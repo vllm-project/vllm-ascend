@@ -1024,11 +1024,12 @@ def using_kv_store(vllm_config: VllmConfig) -> bool:
     transfer = vllm_config.kv_transfer_config
     if transfer is None:
         return False
-    if transfer.kv_connector == "AscendStoreConnector":
+    store_connectors = ("AscendStoreConnector", "MooncakeConnectorStoreV1")
+    if transfer.kv_connector in store_connectors:
         return True
     if transfer.kv_connector == "MultiConnector":
         connectors = (transfer.kv_connector_extra_config or {}).get("connectors") or ()
-        return any(connector.get("kv_connector") == "AscendStoreConnector" for connector in connectors)
+        return any(connector.get("kv_connector") in store_connectors for connector in connectors)
     return False
 
 
@@ -1037,14 +1038,14 @@ def get_mamba_cache_mode(vllm_config: VllmConfig) -> str:
     cache_config = vllm_config.cache_config
     if cache_config.enable_prefix_caching:
         return "align"
-    spec_config = vllm_config.speculative_config
-    if (
-        using_kv_store(vllm_config)
-        and not vllm_config.scheduler_config.disable_hybrid_kv_cache_manager
-        and not (spec_config is not None and spec_config.method == "extract_hidden_states")
+    if not using_kv_store(vllm_config) or getattr(
+        vllm_config.scheduler_config, "disable_hybrid_kv_cache_manager", False
     ):
-        return "align"
-    return "none"
+        return "none"
+    spec_config = vllm_config.speculative_config
+    if spec_config is not None and spec_config.method == "extract_hidden_states":
+        return "none"
+    return "align"
 
 
 def get_kv_cache_tensor_layers(kv_cache_tensor) -> list[str]:
