@@ -8,7 +8,8 @@ Draft coverage updates D1 and restores the initial D0 weights.
 """
 
 import os
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
+from dataclasses import replace
 
 import pytest
 import torch
@@ -29,6 +30,9 @@ from tests.e2e.common.rlhf.weight_transfer.draft import (
 )
 from tests.e2e.common.rlhf.weight_transfer.reference_check import (
     UPDATE_ROUNDS,
+    WORKER_EXTENSION_ARGS,
+    _worker_results,
+    assert_graph_execution_reused,
     generation_signature,
     reference_signature,
     weight_transfer_servers,
@@ -48,7 +52,9 @@ TRAINER_DEVICE_INDEX = INFERENCE_DEVICE_INDEX + 1
 GPU_MEMORY_UTILIZATION = 0.75
 
 
-def run_hccl_weight_transfer_transaction(case: WeightUpdateModelCase, packed: bool, *, reload_mode: str):
+def run_hccl_weight_transfer_transaction(
+    case: WeightUpdateModelCase, packed: bool, *, reload_mode: str, check_mxfp8_graph: bool = False
+):
     if INFERENCE_DEVICE_INDEX < 0 or torch.npu.device_count() <= TRAINER_DEVICE_INDEX:
         pytest.skip("HCCL weight transfer e2e test requires at least 2 NPUs.")
 
@@ -60,6 +66,9 @@ def run_hccl_weight_transfer_transaction(case: WeightUpdateModelCase, packed: bo
         "VLLM_USE_V2_MODEL_RUNNER": "1",
         "ASCEND_RT_VISIBLE_DEVICES": server_visible_devices(INFERENCE_DEVICE_INDEX, INFERENCE_WORLD_SIZE),
     }
+
+    if check_mxfp8_graph:
+        case = replace(case, extra_server_args=(*case.extra_server_args, *WORKER_EXTENSION_ARGS))
 
     seed_a = source.seed
     seeds = (seed_a,) * UPDATE_ROUNDS
@@ -98,7 +107,15 @@ def run_hccl_weight_transfer_transaction(case: WeightUpdateModelCase, packed: bo
         engine = create_hccl_trainer(
             HTTPVLLMWeightSyncClient(base_url=server.url_root, timeout=UPDATE_TIMEOUT), source, packed
         )
-        try:
+        with ExitStack() as cleanup:
+            cleanup.callback(engine.shutdown)
+            if check_mxfp8_graph:
+                # The server has warmed up and captured graphs. Dummy scales are
+                # uninitialized, so the first generation must follow update A.
+                previous = _worker_results(server, "start_graph_execution_capture", INFERENCE_WORLD_SIZE)
+                cleanup.callback(_worker_results, server, "finish_graph_execution_capture", INFERENCE_WORLD_SIZE)
+                addresses = _worker_results(server, "snapshot_mxfp8_projection", INFERENCE_WORLD_SIZE)
+
             for update_round, seed in enumerate(seeds, start=1):
                 source.seed = seed
                 print(f"[trainer] {case.id}: {reload_mode} update round={update_round} seed={seed}", flush=True)
@@ -111,8 +128,15 @@ def run_hccl_weight_transfer_transaction(case: WeightUpdateModelCase, packed: bo
                 assert signature == references[seed], (
                     f"{case.id}: {reload_mode} round {update_round} differs from cold loading seed {seed}"
                 )
-        finally:
-            engine.shutdown()
+                if check_mxfp8_graph:
+                    current = _worker_results(server, "snapshot_graph_execution", INFERENCE_WORLD_SIZE)
+                    assert_graph_execution_reused(
+                        previous, current, tensor_parallel_size=INFERENCE_WORLD_SIZE, roles=("target",)
+                    )
+                    previous = current
+                    assert _worker_results(server, "snapshot_mxfp8_projection", INFERENCE_WORLD_SIZE) == addresses, (
+                        f"{case.id}: MXFP8 weight or scale moved at round {update_round}"
+                    )
 
 
 def create_hccl_trainer(client, source, packed: bool):
