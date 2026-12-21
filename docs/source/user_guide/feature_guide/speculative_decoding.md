@@ -330,6 +330,13 @@ For a target that uses an assistant, such as Gemma 4, set `model` in the
     DeepSeek checkpoints with one MTP prediction layer reuse it for longer
     drafts. Start with `K=1` and check accuracy and throughput before increasing it.
 
+!!! warning "MTP mixed quantization"
+
+    For DeepSeek-R1 quantized deployment, use W8A8 for the target model and
+    float quantization for the MTP layers. Mixed quantization of the MTP layers
+    is not supported. See the [Quantization Guide](quantization.md)
+    for the ModelSlim configuration guidance.
+
 #### DFlash
 
 Set `method` to `dflash` and `model` to a checkpoint trained for the target.

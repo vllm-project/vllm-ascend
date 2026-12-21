@@ -10,6 +10,14 @@ vLLM Ascend supports multiple quantization methods. This guide provides instruct
 > See [Kimi-K2-Instruct-W8A8](https://www.modelscope.cn/models/vllm-ascend/Kimi-K2-Instruct-W8A8).
 > Before you quantize a model, ensure sufficient RAM is available.
 
+!!! warning "MTP mixed quantization"
+
+    Quantized deployment currently supports only W8A8 with float-quantized MTP
+    layers for DeepSeek-R1. Mixed quantization of the target and MTP layers is
+    not supported and can fail during engine startup. When converting the model
+    with ModelSlim, select float quantization for the MTP part before enabling
+    MTP serving.
+
 ## Quantization Tools
 
 vLLM Ascend supports models quantized by two main tools: `ModelSlim` and `LLM-Compressor`.
