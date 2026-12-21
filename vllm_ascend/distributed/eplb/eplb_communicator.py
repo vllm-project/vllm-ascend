@@ -25,12 +25,22 @@ from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.network_utils import get_ip, get_open_port, join_host_port
 
 from vllm_ascend.quantization.nz import NzCastSpec
-from vllm_ascend.utils import ACL_FORMAT_FRACTAL_ND, ACL_FORMAT_FRACTAL_NZ, is_internal_npu_format
+from vllm_ascend.utils import (
+    ACL_FORMAT_FRACTAL_ND,
+    ACL_FORMAT_FRACTAL_NZ,
+    empty_like_preserving_npu_format,
+    is_internal_npu_format,
+)
 
 _HIXL_MEMORY_ALIGNMENT = 2 * 1024 * 1024
 _HIXL_MAX_REGISTERED_REGIONS = 4000
 _TRANSFER_TIMEOUT_SECONDS = 300
 _STATUS_POLL_SECONDS = 0.0005
+# Disable the HIXL relay buffer pool (default "4:8"): EPLB transfers large
+# registered expert-weight blocks, which gain nothing from the relay path and
+# only pay extra registration and teardown for the pool segments. Requires the
+# same value on all engines, so it must be a fixed module-level option.
+_HIXL_INIT_OPTIONS = {"BufferPool": "0:0"}
 
 _ExpertMetadata = dict[tuple[int, int], tuple[tuple[int, ...], int]]
 
@@ -45,28 +55,16 @@ class _HixlTransferTiming:
 
 
 def _resolve_hixl_module() -> Any:
-    """Prefer the official CANN hixl package; fall back to the ctypes binding.
+    """Return the official ``hixl`` Python package shipped with CANN.
 
-    The fallback drives ``libcann_hixl.so`` directly so environments that ship
-    the toolkit library without the Python package (for example CANN 9.1.0)
-    keep the default HIXL transfer path.
+    Ranks without it are degraded to torch_gloo by the group consensus in
+    ``patch_eplb`` before any HIXL session is built.
     """
     try:
         import hixl  # type: ignore[import-not-found]
-    except ImportError:
-        pass
-    else:
-        return hixl
-
-    from vllm_ascend.distributed.eplb import hixl_compat
-
-    try:
-        hixl_compat.ensure_available()
-    except Exception as error:
-        raise RuntimeError(
-            "HIXL EPLB requires the official hixl Python package or a CANN toolkit providing libcann_hixl.so"
-        ) from error
-    return hixl_compat
+    except ImportError as error:
+        raise RuntimeError("HIXL EPLB requires the official hixl Python package shipped with CANN") from error
+    return hixl
 
 
 def _view_cast_specs(views: Sequence[Any]) -> list[NzCastSpec | None]:
@@ -137,14 +135,8 @@ def _allocate_receive_buffer(layer_views: Sequence[Any]) -> list[Any]:
     bare ``empty_like`` silently converts internal formats to ND. The layout
     check below turns a silent mismatch into an error at registration.
     """
-    # Lazy import: importing eplb_state must not load the ops package
-    # (see test_eplb_imports_in_fresh_process).
-    from vllm_ascend.ops.fused_moe.routed_experts import (
-        _empty_like_preserving_npu_format,
-    )
-
     buffer = [
-        _empty_like_preserving_npu_format(view) if hasattr(view, "data_ptr") else torch.empty_like(view)
+        empty_like_preserving_npu_format(view) if hasattr(view, "data_ptr") else torch.empty_like(view)
         for view in layer_views
     ]
     allocated = tuple(_view_layout(tensor) for tensor in buffer)
@@ -411,7 +403,7 @@ class _HixlSession:
             self._check_status(status, "get ACL context")
             self._engine = self._hixl.Hixl()
             local_engine = join_host_port(get_ip(), get_open_port())
-            self._check_status(self._engine.initialize(local_engine, {}), "initialize")
+            self._check_status(self._engine.initialize(local_engine, _HIXL_INIT_OPTIONS), "initialize")
 
         self._initializing = True
         for communicator in communicators.values():
