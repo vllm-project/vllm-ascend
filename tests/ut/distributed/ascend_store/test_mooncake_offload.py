@@ -485,16 +485,24 @@ class TestMooncakeOffload(unittest.TestCase):
         self.assertEqual(result.hit_length, 16)
         scheduler._get_block_key_layerwise_hit_tokens.assert_called_once_with(request, 16, 0)
 
-    def test_shared_kda_rejects_post_acceptance_decode_commits(self):
+    def test_shared_kda_snapshots_post_acceptance_forward_coverage(self):
         worker, _, _ = self.make_ring(hybrid=True)
         worker.vllm_config.speculative_config = SimpleNamespace(method="deepseek_mtp", num_speculative_tokens=3)
         request = self.request(33)
         request.num_prompt_tokens = 32
+        request.forward_end_token = 37  # 33 committed tokens + 4 speculative rows.
         request.block_ids_by_group = [[1, 2, 3, 4], [5, 6, 7, 8]]
         metadata = self.make_metadata()
         metadata.add_request(request)
-        with self.assertRaisesRegex(NotImplementedError, "speculative prefill"):
-            worker.prepare_layerwise_step(metadata)
+        worker.prepare_layerwise_step(metadata)
+        snapshots = worker._block_key_snapshots[request.req_id]
+        # The recurrent group keys its private checkpoint at the forward's own
+        # endpoint: the next running step restores from num_computed_tokens,
+        # which already counts the speculative rows.
+        self.assertEqual(snapshots[1][2].endpoint, 37)
+        # Attention groups keep the committed boundary; speculative rows are
+        # never published beyond the request's hashes.
+        self.assertEqual(snapshots[0][2].endpoint, 33)
 
     def test_unaligned_recurrent_restore_never_uses_a_later_speculative_endpoint(self):
         worker, _, _ = self.make_ring(hybrid=True)

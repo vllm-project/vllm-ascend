@@ -251,10 +251,21 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         skip_save: bool | None,
     ) -> ReqMeta | None:
         request_tuple = self._unfinished_requests.get(request_tracker.req_id)
+        forward_end_token = None
         if self.layerwise_offload and request_tuple is not None:
             # Verifier rows have no corresponding input KV or state to snapshot.
-            request_tracker.token_len = min(request_tracker.token_len, len(request_tuple[0].all_token_ids))
-        return super()._build_req_meta(request_tracker, request, load_spec, prompt_token_ids, skip_save)
+            raw_token_len = request_tracker.token_len
+            request_tracker.token_len = min(raw_token_len, len(request_tuple[0].all_token_ids))
+            if request_tracker.token_len < raw_token_len:
+                # The clamp strips speculative lookahead and verifier rows from
+                # the committed save boundary. Reused recurrent state still has
+                # to checkpoint the forward's own coverage: the next running
+                # step restores from num_computed_tokens, which includes them.
+                forward_end_token = raw_token_len
+        meta = super()._build_req_meta(request_tracker, request, load_spec, prompt_token_ids, skip_save)
+        if meta is not None and forward_end_token is not None:
+            meta.forward_end_token = forward_end_token
+        return meta
 
     def get_running_target_token_len(self, request: Request, num_new_tokens: int) -> int:
         target_token_len = request.num_computed_tokens + num_new_tokens

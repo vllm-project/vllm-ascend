@@ -119,14 +119,15 @@ def _save_entries(worker, request, view, group, hashes, snapshots, snapshot_scop
     recurrent = worker.group_uses_align_state[group]
     reuses_buffer = group in worker._reused_layers_by_group
     reused_state = recurrent and reuses_buffer
-    if (
-        reused_state
-        and worker.vllm_config.speculative_config is not None
-        and request.num_prompt_tokens is not None
-        and request.target_token_len > request.num_prompt_tokens
-    ):
-        raise NotImplementedError("Shared recurrent state supports speculative prefill, not decode commits")
     tokens = request.target_token_len
+    if reused_state and request.forward_end_token is not None:
+        # Speculative lookahead and verifier rows extend this step's forward
+        # beyond committed tokens. The private recurrent snapshot must cover
+        # the forward's own endpoint because the next running step restores
+        # from num_computed_tokens, which includes those rows. Public
+        # full-block saves below stay hash-bounded to committed rows, and the
+        # load-side endpoint check remains the backstop for a stale chain.
+        tokens = max(tokens, request.forward_end_token)
     partial = get_partial_block_index(tokens, size, len(hashes), reuses_buffer and not recurrent)
     if reused_state and tokens > 0:
         partial = (tokens - 1) // size

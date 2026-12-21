@@ -222,6 +222,11 @@ class ReqMeta:
     store_job_id: int | None = None
     boundary_puts: list[BoundaryPut] | None = None
     completed_token_len: int | None = None
+    # Forward coverage of this step before the verifier-rows clamp. Speculative
+    # lookahead and verifier rows extend the forward beyond committed tokens;
+    # reused recurrent state must snapshot at this endpoint so the next step's
+    # restore, which resumes from num_computed_tokens, finds its checkpoint.
+    forward_end_token: int | None = None
     publish_partial_tail: bool = False
     transfer: RequestTransferState = field(default_factory=RequestTransferState)
 
