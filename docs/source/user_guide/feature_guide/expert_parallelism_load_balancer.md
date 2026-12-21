@@ -61,6 +61,64 @@ The following table summarizes the code paths supported by EPLB. W8A8 is covered
 declare EPLB support (`supports_eplb = False`). This rejection is independent
 of hardware generation.
 
+#### When enabling EPLB prevents startup
+
+In the following two cases on 950PR and 950DT, CANN MegaMoE works with EPLB off. With the same model, weights, and parallel configuration, enabling EPLB **causes a startup error and the service exits without falling back to another mode**.
+
+| Affected configuration | EPLB mode | Why startup fails | Workaround |
+| --- | --- | --- | --- |
+| Block-wise FP8 checkpoint converted to MXFP8 at load time (`fp8_mode="mxfp8"`) | Dynamic and static | The framework checks the block-wise FP8 loader before conversion and raises `EPLB is not supported`. | To use both features, load an EPLB-compatible W8A8 MXFP checkpoint directly. To keep the original checkpoint, disable EPLB. Setting `enable_fused_mc2=0` alone does not resolve the error. |
+| W4A4 MXFP on builds without [#25594](https://github.com/vllm-project/vllm-ascend/pull/25594) | Dynamic only | Dynamic EPLB tries to register batched weights for expert migration after CANN MegaMoE has released them. Static EPLB skips this step. | Upgrade to a build with the fix. Until then, use a matching static snapshot to keep CANN MegaMoE or manually set `enable_fused_mc2=0` to keep dynamic EPLB. |
+
+The first row applies only to block-wise FP8 converted at load time. Native block-wise FP8 (`fp8_mode="native"`) cannot use CANN MegaMoE even with EPLB off.
+
+#### CANN MegaMoE settings you can keep
+
+The table lists common configurations you can use with EPLB. For W4A4 MXFP with dynamic EPLB, first check that your build includes the fix in the table above.
+
+<table>
+  <thead>
+    <tr>
+      <th scope="col">Hardware</th>
+      <th scope="col">Routed expert weights</th>
+      <th scope="col" align="center">CANN MegaMoE <code>2</code></th>
+      <th scope="col" align="center">CANN MegaMoE with shared experts <code>3</code></th>
+    </tr>
+  </thead>
+  <tbody style="background-color: rgba(128, 128, 128, 0.12)">
+    <tr>
+      <th scope="rowgroup" rowspan="2" style="vertical-align: middle">Atlas A2</th>
+      <td>Dynamic W8A8 or per-channel W4A8</td><td align="center">✅</td><td align="center">Conditional</td>
+    </tr>
+    <tr><td>BF16</td><td align="center">✅</td><td align="center">❌</td></tr>
+  </tbody>
+  <tbody>
+    <tr>
+      <th scope="rowgroup" rowspan="2" style="vertical-align: middle">Atlas A3</th>
+      <td>Dynamic W8A8 or per-channel W4A8</td><td align="center">✅</td><td align="center">Conditional</td>
+    </tr>
+    <tr><td>BF16</td><td align="center">✅</td><td align="center">❌</td></tr>
+  </tbody>
+  <tbody style="background-color: rgba(128, 128, 128, 0.12)">
+    <tr>
+      <th scope="row" style="vertical-align: middle">950PR<br>950DT</th>
+      <td>Directly loaded MXFP (W8A8, W4A8, or W4A4)</td><td align="center">✅</td><td align="center">Conditional</td>
+    </tr>
+  </tbody>
+  <tbody>
+    <tr>
+      <th scope="row">Atlas 310P</th>
+      <td colspan="3">Model Runner V2 does not support expert parallelism on Atlas 310P, so EPLB is unavailable.</td>
+    </tr>
+  </tbody>
+</table>
+
+✅ means you can keep the setting. ❌ means that the weight format does not support this mode. Conditional support requires an operator that supports the combination of routed and shared expert weights. A2 and A3 require W8A8 shared experts. On A2, the operator package must support shared expert fusion on that platform.
+
+MXFP is a block-scaled floating-point format that differs from integer formats of the same bit width.
+
+**Configure redundant experts separately in EPLB.** On Atlas A2, set `num_redundant_experts` to `0`. Atlas A3 supports redundant experts. In a standard MoE deployment, both the routed expert count and the total including redundant experts must be divisible by the expert parallel group size.
+
 ## Feature Usage
 
 ### Asynchronous EPLB
@@ -166,14 +224,10 @@ Constraints:
 
 #### EPLB Communicator Selection
 
-Automatic selection requires the same HIXL binding class on every EPLB rank:
-each rank resolves either the official `hixl` Python package distributed with
-CANN HIXL or vllm_ascend's ctypes binding, which drives the local toolkit
-libraries directly (`libcann_hixl.so`, for CANN distributions that ship the
-library without the package). The ranks reach a group-wide consensus at
-startup; if any rank has no usable HIXL binding, or the binding classes
-differ between ranks, the whole group falls back to `torch_gloo` CPU staging
-and the decision is logged.
+Automatic selection requires the official `hixl` Python package, distributed
+with CANN HIXL, on every EPLB rank. The ranks reach a group-wide consensus at
+startup; if any rank cannot import the package, the whole group falls back to
+`torch_gloo` CPU staging and the decision is logged.
 
 STAIR leaves both per-rank and cross-node migration limits unrestricted by
 default (`-1`) so that HIXL can use the available bandwidth. When the
@@ -252,6 +306,20 @@ asynchronous movement. It rejects:
 
 Validate the target model, topology, graph mode, and traffic independently
 before production use.
+
+### Configuring Fused MC2 with EPLB
+
+**Adding `--enable-eplb` alone does not enable CANN MegaMoE.** If your service already uses CANN MegaMoE, you can usually keep the existing `enable_fused_mc2` setting when you enable EPLB. Mode `2` runs routed experts with CANN MegaMoE and computes shared experts separately. Mode `3` requests fusion of shared experts into the same operation.
+
+#### Configuration example
+
+Dynamic and static EPLB use the same Fused MC2 setting. To run routed experts with CANN MegaMoE, add the following option to a `vllm serve` command that already includes `--enable-expert-parallel` and `--enable-eplb`.
+
+```bash
+--additional-config '{"enable_fused_mc2":2}'
+```
+
+If the command already includes `--additional-config`, add or update `enable_fused_mc2` at the top level of the existing JSON object and preserve the other fields. For general settings, see [Additional Configuration](../configuration/additional_config.md).
 
 ## Performance Ceiling Analysis (enable_force_eplb)
 

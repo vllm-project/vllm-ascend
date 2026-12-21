@@ -616,6 +616,7 @@ Key Parameter Descriptions:
 Common Issues Tip: If you encounter issues, please refer to the [Public FAQs](../../faqs.md) for troubleshooting.
 
 Service Verification:
+Replace `<node0_ip>` with the IP address of the primary node (Node0) that runs the API server, matching `node0_ip` in the launch scripts above.
 
 ```shell
 curl http://<node0_ip>:8000/v1/chat/completions \
@@ -2639,6 +2640,6 @@ A: For 950PR&950DT products, the W4A4C8 weights of `DeepSeek-V4-Pro-0813` are qu
 
 For W4A4C8 accuracy scores, see [Accuracy Evaluation](#7-accuracy-evaluation).
 
-### Container Start Fails with a Glibc Version Error {: #docker-runtime-glibc-faq }
+### Container Start Fails with a glibc Version Error {: #docker-runtime-glibc-faq }
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}

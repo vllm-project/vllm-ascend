@@ -34,7 +34,7 @@ Add what agents can't infer from the code or public docs. Be specific about whic
 
 For example, “Register the test in CI” leaves the agent guessing which files to edit. Give it the steps that are easy to miss.
 
-> For a new file under `tests/e2e/pull_request/`, add an estimate to `estimated_times.yaml`. If the test runs only on A5, also update `runner_mapping` and `curated_tests.a5` in `test_config.yaml`. See [Add a test to the PR suite](./testing.md#add-a-test-to-the-pr-suite).
+> For a new file under `tests/e2e/pull_request/`, add an estimate to `estimated_times.yaml`. If the test runs only on A5, also update `runner_mapping` in `test_config.yaml`. See [Add a test to the PR suite](./testing.md#add-a-test-to-the-pr-suite).
 
 ### Adding or moving a guide
 

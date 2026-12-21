@@ -4,6 +4,7 @@ from typing import Any, ClassVar, TypeVar
 
 import torch
 import torch_npu
+import vllm.envs as envs_vllm
 from torch import nn
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.config.compilation import CUDAGraphMode
@@ -21,11 +22,12 @@ from vllm.v1.attention.backend import (
     MLAAttentionImpl,
     max_decode_query_len,
 )
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec, MLAAttentionSpec, SparseCacheRole
+from vllm.v1.kv_cache_interface import AttentionSpec, MLAAttentionSpec, SparseCacheRole
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+from vllm_ascend.attention import dsa_attn_kv_plan
 from vllm_ascend.attention.attention_mask import AttentionMaskBuilder
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.context_parallel.common_cp import (
@@ -181,6 +183,21 @@ def _view_cache_as_operator_pages(cache: torch.Tensor, block_size: int) -> torch
         return cache.view(-1, block_size, *cache.shape[2:])
     except RuntimeError as err:
         raise ValueError("Sparse MLA oversized storage pages must support a zero-copy operator-page view.") from err
+
+
+def _write_paged_cache(cache: torch.Tensor, updates: torch.Tensor, slots: torch.Tensor) -> None:
+    """Write flat token updates into a paged [pages, page_size, 1, width] cache.
+
+    Contiguous caches flatten into a 2D row table for DeviceOperator.scatter_cache;
+    block-strided caches delegate to dsa_attn_kv_plan.write_dsa_cache without copying.
+    """
+    if cache.is_contiguous():
+        DeviceOperator.scatter_cache(cache.view(-1, updates.shape[-1]), slots.view(-1, 1), updates)
+        return
+    if cache.element_size() == updates.element_size() == 1 and cache.dtype != torch.int8:
+        dsa_attn_kv_plan.write_dsa_cache(cache.view(torch.int8), updates.view(torch.int8), slots)
+    else:
+        dsa_attn_kv_plan.write_dsa_cache(cache, updates, slots)
 
 
 def sparse_mla(
@@ -422,7 +439,7 @@ class SparseMLAMetadataState:
         return metadata
 
 
-# npu_transpose_batchmatmul rejects operand dimensions >= 65536
+# Preserve the existing BMM cutoff outside batch-invariant mode.
 TRANSPOSE_BMM_MAX_SUPPORTED_DIM = 65536
 
 
@@ -453,12 +470,9 @@ def _get_config_bool(configs: tuple[Any, ...], attr: str) -> bool:
 class AscendSFABackend(AttentionBackend):
     accept_output_buffer: bool = True
 
-    @classmethod
-    def uses_contiguous_cache_components(cls, spec: KVCacheSpec | None = None) -> bool:
-        # Standard Ascend SFA preprocess and attention kernels require each main
-        # cache component (NoPE / RoPE, or packed rows) to stay contiguous
-        # across blocks, except block-strided single-component NoPE pages.
-        return not getattr(spec, "indexes_kv_by_block_stride", False)
+    @staticmethod
+    def uses_contiguous_cache_components(spec: AscendMLAAttentionSpec) -> bool:
+        return spec.contiguous_cache_components
 
     # Keep AttentionBackend.supported_kv_cache_layouts() as None so SFA does not
     # strip block-outermost layouts required by HiSparse (BLHNC), heterogeneous
@@ -1487,7 +1501,7 @@ class AscendSFAImpl(MLAAttentionImpl):
             cache = kv_cache[0]
             write_slots = slots[: values.shape[0]]
             values = values.to(cache.dtype)
-            DeviceOperator.write_paged_cache(cache, values, write_slots)
+            _write_paged_cache(cache, values, write_slots)
             return None, None
         B = kv_no_split.shape[0]
         N = self.num_kv_heads
@@ -1550,10 +1564,12 @@ class AscendSFAImpl(MLAAttentionImpl):
         )
 
         if (
-            q_nope.dtype in [torch.float16, torch.bfloat16]
+            q_nope.dtype in (torch.float16, torch.bfloat16)
             and hasattr(torch_npu, "npu_transpose_batchmatmul")
-            and q_nope.shape[0] < TRANSPOSE_BMM_MAX_SUPPORTED_DIM
+            and (q_nope.shape[0] < TRANSPOSE_BMM_MAX_SUPPORTED_DIM or envs_vllm.VLLM_BATCH_INVARIANT)
         ):
+            if q_nope.shape[0] == 0:
+                return q_nope.new_empty(0, self.local_num_heads, self.W_UK_T.shape[-1]), q_pe
             # Convert from (B, N, P) to (N, B, P) and multiply
             # (N, B, P) x (N, P, L) -> (B, N, L)
             ql_nope = torch_npu.npu_transpose_batchmatmul(
@@ -1564,8 +1580,8 @@ class AscendSFAImpl(MLAAttentionImpl):
                 perm_y=(1, 0, 2),
             )
         else:
-            # Fallback for torch_npu builds without the fused op, unsupported
-            # dtypes, or a token dim beyond the operand limit.
+            # Fall back to torch.bmm for unsupported dtypes, builds without
+            # the fused op, or large batches with batch invariance disabled.
             # Convert from (B, N, P) to (N, B, P)
             q_nope = q_nope.transpose(0, 1)
             # Multiply (N, B, P) x (N, P, L) -> (N, B, L)
@@ -1878,7 +1894,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         packed_head_dim = self.sfa_qsfa_packed_kv_head_dim
         assert packed_kv.shape[-1] == packed_head_dim
         packed_kv = packed_kv.view(-1, packed_head_dim)
-        DeviceOperator.write_paged_cache(kv_cache[0], packed_kv, slot_mapping_sfa[: packed_kv.shape[0]])
+        _write_paged_cache(kv_cache[0], packed_kv, slot_mapping_sfa[: packed_kv.shape[0]])
 
     def _sync_pcp_kv_cache(self, kv_cache: tuple[torch.Tensor, ...], attn_metadata: M) -> None:
         local_slots = attn_metadata.pcp_prolog_local_slots

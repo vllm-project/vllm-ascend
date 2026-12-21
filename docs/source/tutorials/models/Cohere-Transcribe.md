@@ -249,6 +249,6 @@ For common environment, installation, and general parameter issues, see the [Pub
 
 **Solution:** If an out-of-memory error occurs, set `--max-model-len` explicitly to a conservative value (for example `4096`) and increase it only after verifying available NPU memory. Also confirm that `--block-size 128` is used as required by the model.
 
-### Container Start Fails with a Glibc Version Error {: #docker-runtime-glibc-faq }
+### Container Start Fails with a glibc Version Error {: #docker-runtime-glibc-faq }
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}
