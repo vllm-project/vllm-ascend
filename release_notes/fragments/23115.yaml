@@ -1,0 +1,9 @@
+pr: 23115
+entries:
+  - category: breaking
+    text: >-
+      Qwen4 / Qwen3.8-Flash-Next models now use layer-outermost KV cache layouts
+      (`LBNHC` / `LBHNC`) instead of `BLNHC` / `BLHNC`. Users who explicitly set
+      `VLLM_KV_CACHE_LAYOUT=BLHNC` or `VLLM_KV_CACHE_LAYOUT=BLNHC` will hit a
+      startup `ValueError`; migrate `BLHNC` to `LBHNC` and `BLNHC` to `LBNHC`
+      (or unset `VLLM_KV_CACHE_LAYOUT` to use automatic layout negotiation).
