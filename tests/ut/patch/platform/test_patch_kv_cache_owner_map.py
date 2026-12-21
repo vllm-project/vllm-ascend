@@ -63,6 +63,42 @@ class TestPatchKVCacheOwnerMap(unittest.TestCase):
             for config in (planned, *workers):
                 self.assertFalse(hasattr(config, "pp_group_owner_stages"))
 
+    @unittest.skipIf(vllm_version_is("0.35.0"), "Main builds a separate scheduler config")
+    def test_layerwise_store_detects_reuse_on_later_pipeline_stage(self):
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
+            LAYERWISE_REUSE_BACKING_BYTES,
+            get_layerwise_reuse_backing_bytes,
+        )
+
+        for backend in ("memcache", "mooncake"):
+            store = {
+                "kv_connector": "AscendStoreConnector",
+                "kv_connector_extra_config": {
+                    "backend": backend,
+                    "use_layerwise": True,
+                    "layerwise_num_shared_buffers": 4,
+                },
+            }
+            transfer = SimpleNamespace(
+                kv_role="kv_producer",
+                kv_connector="MultiConnector",
+                kv_connector_extra_config={"connectors": [{"kv_connector": "MooncakeConnectorV2"}, store]},
+            )
+            workers = [
+                SimpleNamespace(
+                    scheduler_metadata_fields=("kv_transfer_config",), kv_transfer_config=deepcopy(transfer)
+                )
+                for _ in range(2)
+            ]
+            for backing in (None, 4096):
+                with self.subTest(backend=backend, backing=backing):
+                    if backing is not None:
+                        workers[1].kv_transfer_config.kv_connector_extra_config[LAYERWISE_REUSE_BACKING_BYTES] = backing
+                    with patch.object(kv_cache_planning, "plan_kv_cache", return_value=(SimpleNamespace(), workers)):
+                        scheduler, _ = engine_core.plan_kv_cache(SimpleNamespace(), [{}, {}], [0, 0], [])
+                    self.assertEqual(get_layerwise_reuse_backing_bytes(scheduler), backing)
+                    self.assertIsNone(get_layerwise_reuse_backing_bytes(workers[0]))
+
     def test_owner_map_survives_real_config_copy(self):
         def make_config(layer_names):
             spec = FullAttentionSpec(

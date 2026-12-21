@@ -77,6 +77,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_trans
     _circular_shift,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
+    get_layerwise_reuse_layout,
     get_physical_layer_index,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
@@ -511,8 +512,16 @@ class BaseKVPoolWorker(ABC):
         if self.kv_cache_config is None or not self.use_hybrid:
             return None
         retention_interval = self.kv_cache_config.prefix_cache_retention_interval
+        groups = self.kv_cache_config.kv_cache_groups
+        if self.use_layerwise and self.pp_size > 1:
+            layout = get_layerwise_reuse_layout(self.kv_cache_config)
+            global_groups = getattr(self.kv_cache_config, "global_kv_cache_groups", ())
+            if layout is not None and layout.has_layer_reuse and global_groups:
+                # A stage can own no layers of a state group. The coordinator
+                # still needs its spec to derive the scheduler's prefix masks.
+                groups = [group if group.layer_names else global_groups[i] for i, group in enumerate(groups)]
         return AscendStoreCoordinator(
-            self.kv_cache_config.kv_cache_groups,
+            groups,
             scheduler_block_size=self.cache_transfer_granularity,
             hash_block_size=self.hash_block_size,
             group_block_sizes=self.grouped_block_size,

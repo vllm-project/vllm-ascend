@@ -383,6 +383,36 @@ def test_cache_coordinator_uses_kv_cache_config_retention_interval(retention_int
     assert coordinator_cls.call_args.kwargs["use_eagle"] is True
 
 
+@pytest.mark.parametrize("backend", ["memcache", "mooncake"])
+@pytest.mark.parametrize("reuse", [True, False])
+def test_pp_coordinator_uses_global_spec_only_for_empty_reuse_groups(backend, reuse):
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import pool_worker
+
+    local, empty = SimpleNamespace(layer_names=["layer.0"]), SimpleNamespace(layer_names=[])
+    global_groups = (object(), object())
+    worker = LayerwiseKVPoolWorker.__new__(LayerwiseKVPoolWorker)
+    worker.kv_cache_config = SimpleNamespace(
+        kv_cache_groups=[local, empty],
+        global_kv_cache_groups=global_groups,
+        prefix_cache_retention_interval=None,
+    )
+    worker.use_hybrid = worker.use_layerwise = True
+    worker.backend_name = backend
+    worker.pp_size = 2
+    worker.enable_partial_hash_hits = worker.use_eagle = False
+    worker.cache_transfer_granularity = worker.hash_block_size = 16
+    worker.grouped_block_size = [16, 16]
+    worker.kv_cache_group_families = ["default", "mamba"]
+    worker.num_hash_lookahead_tokens = 0
+    with (
+        patch.object(pool_worker, "get_layerwise_reuse_layout", return_value=SimpleNamespace(has_layer_reuse=reuse)),
+        patch.object(pool_worker, "AscendStoreCoordinator") as coordinator_cls,
+    ):
+        worker._build_cache_coordinator()
+    assert coordinator_cls.call_args.args[0] == [local, global_groups[1] if reuse else empty]
+    assert worker.kv_cache_config.kv_cache_groups == [local, empty]
+
+
 @pytest.mark.parametrize(
     "use_mla,num_layers", [(False, 1), (True, 3), (False, 3), (True, 1)], ids=["dense-1", "mla-3", "dense-3", "mla-1"]
 )

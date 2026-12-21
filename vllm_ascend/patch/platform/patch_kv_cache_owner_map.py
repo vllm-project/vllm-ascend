@@ -84,6 +84,22 @@ else:
         worker = workers[0]
         for field in worker.scheduler_metadata_fields:
             setattr(scheduler, field, getattr(worker, field))
+        # Reuse is planned per stage. PP0 can own only independent layers
+        # while a later stage needs the pool to restore its shared buffers.
+        if len(workers) > 1 and "kv_transfer_config" in worker.scheduler_metadata_fields:
+            from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
+                get_layerwise_offload_config,
+            )
+            from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
+                get_layerwise_reuse_backing_bytes,
+            )
+
+            # The planner sets this marker for both GVA and block-key stores.
+            if get_layerwise_offload_config(worker.kv_transfer_config) is not None:
+                for stage in workers:
+                    if get_layerwise_reuse_backing_bytes(stage) is not None:
+                        scheduler.kv_transfer_config = stage.kv_transfer_config
+                        break
         return scheduler, workers
 
     _engine_core.plan_kv_cache = _plan_kv_cache
