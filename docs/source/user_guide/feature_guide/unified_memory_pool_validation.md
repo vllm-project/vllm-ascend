@@ -131,6 +131,11 @@ DEEPSEEK_HISPARSE_SOAK_RESULT PASS iterations=1000 requests=2000 prompt_tokens=[
 The model uses random weights and validates the sparse model execution path,
 cross-request prefix reuse, and repeated HiSparse Host pool lifecycle.
 
+After the PASS marker, the log recorded that the 0.1 GiB HiSparse Host pool
+was unpinned. The process manager then emitted a force-kill warning for one
+remaining EngineCore, while the main script exited with code 0. Graceful worker
+shutdown remains a follow-up item.
+
 ### Long-duration shared lifecycle soak
 
 The repository now contains `tools/hisparse_unified_pool_soak.py`. It runs two

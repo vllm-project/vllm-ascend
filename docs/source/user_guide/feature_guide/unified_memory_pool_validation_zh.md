@@ -63,6 +63,8 @@ DEEPSEEK_HISPARSE_SOAK_RESULT PASS iterations=1000 requests=2000 prompt_tokens=[
 
 这轮验证完成 1000 轮、2000 个 DeepSeek 稀疏注意力请求。每轮都执行两个共享前缀请求，覆盖同一模型实例中的跨请求、跨 batch prefix reuse 和连续 HiSparse host pool 生命周期。该模型使用随机权重，结果用于验证执行路径和内存生命周期。
 
+PASS 输出后日志记录 HiSparse host pool 已释放 0.1 GiB，进程管理器随后对一个残留 EngineCore 发出 force-kill 警告，主脚本退出码为 0。该关闭阶段现象需要在后续优化 worker graceful shutdown 时继续处理。
+
 ## 底层统一内存池生命周期长效探针
 
 长效脚本位于 `tools/hisparse_unified_pool_soak.py`。它启动两个独立进程，分别绑定 A2 NPU 1 和 NPU 2。两个进程各自创建统一内存池对象，同时映射同一个共享 host KV mmap。
