@@ -192,20 +192,26 @@ def dsa_forward(
     attn_metadata = forward_context.attn_metadata
 
     # A fully qualified LoRA target can replace only the model's canonical
-    # projection, leaving this wrapper's aliases unchanged. Resolve from that
-    # owner before both profiling and inference; legacy callers use this layer.
+    # projections, leaving this wrapper's aliases and the backend impl's cached
+    # references unchanged. Resolve from that owner before both profiling and
+    # inference; legacy callers use this layer.
     owner_ref = getattr(self, "_output_projection_owner_ref", None)
     projection_owner = self if owner_ref is None else owner_ref()
     if projection_owner is None:
         raise RuntimeError("The DSA output projection owner has been released.")
-    for name in ("wo_a", "wo_b"):
-        projection = getattr(projection_owner, name)
-        local_projection = getattr(self, name)
+    for name in ("wq_a", "wq_b", "wkv", "wo_a", "wo_b"):
+        if not hasattr(projection_owner, name) and not hasattr(self, name):
+            continue
+        projection = getattr(projection_owner, name, None)
+        local_projection = getattr(self, name, None)
         # Explicit alias targets remain valid when only the local alias was
         # wrapped. A wrapped canonical projection takes precedence otherwise.
-        if not isinstance(projection, BaseLayerWithLoRA) and isinstance(local_projection, BaseLayerWithLoRA):
+        if projection is None or (
+            not isinstance(projection, BaseLayerWithLoRA) and isinstance(local_projection, BaseLayerWithLoRA)
+        ):
             projection = local_projection
-        setattr(self.dsa_attn.impl, name, projection)
+        if projection is not None:
+            setattr(self.dsa_attn.impl, name, projection)
 
     if attn_metadata is None:
         # Profiling run: forward() handles OTP by running _forward_o_proj on a
