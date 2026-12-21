@@ -795,23 +795,6 @@ def _reshape_combined_attention_kv_cache(
     return component_view(k_shape, 0), component_view(v_shape, k_elements)
 
 
-def _align_memory(tensor: torch.Tensor, alignment: int, numel: int | None = None) -> torch.Tensor:
-    data_ptr = tensor.data_ptr()
-    aligned_addr = (data_ptr + alignment - 1) // alignment * alignment
-    offset = (aligned_addr - data_ptr) // tensor.element_size()
-    aligned = tensor[int(offset) :] if numel is None else tensor[int(offset) : int(offset) + numel]
-    # Rebase the aligned slice to storage_offset=0 and exact storage size via
-    # zero-copy DLPack so per-process alignment padding does not leak into
-    # downstream KV/Mamba views and invalidate npugraph_ex static-kernel caches.
-    if (
-        type(aligned) is torch.Tensor
-        and not aligned.is_meta
-        and (aligned.storage_offset() != 0 or aligned.untyped_storage().nbytes() != aligned.nbytes)
-    ):
-        return torch.from_dlpack(aligned)
-    return aligned
-
-
 def _align_up(value: int, alignment: int) -> int:
     return (value + alignment - 1) // alignment * alignment
 
@@ -824,7 +807,9 @@ def _allocate_int8_cache_tensor(
     """Allocate an int8 raw cache tensor.
 
     When KV transfer is enabled, the returned tensor's data_ptr is aligned
-    to `alignment`. This keeps the original Mooncake/ADXL alignment behavior.
+    to `alignment` and rebased via `UntypedStorage` slicing + `set_` so
+    `storage_offset() == 0` and storage length equals `numel` (preventing
+    per-process alignment padding from invalidating static-kernel caches).
     """
     if numel <= 0:
         raise ValueError(f"Invalid cache tensor size: {numel}")
@@ -838,7 +823,11 @@ def _allocate_int8_cache_tensor(
         dtype=torch.int8,
         device=device,
     )
-    return _align_memory(raw_tensor, alignment, numel)
+    if raw_tensor.is_meta:
+        return raw_tensor[:numel]
+    offset = (-raw_tensor.data_ptr()) % alignment
+    aligned_storage = raw_tensor.untyped_storage()[offset : offset + numel]
+    return raw_tensor.new_empty(0).set_(aligned_storage, 0, (numel,), (1,))
 
 
 def _allocate_sparse_c8_indexer_tensors(
@@ -1164,16 +1153,7 @@ def _allocate_kv_cache(
         # Attention K/V with the aligned tail of the same buffer.
         contains_mamba = any(isinstance(layer_kv_cache_spec[layer_name], MambaSpec) for layer_name in shared_names)
         if contains_mamba or use_hybrid_layout:
-            tensor_size = kv_cache_tensor.size
-            if vllm_config.kv_transfer_config is None:
-                tensor = torch.zeros(tensor_size, dtype=torch.int8, device=device)
-            else:
-                tensor = torch.zeros(
-                    tensor_size + alignment,
-                    dtype=torch.int8,
-                    device=device,
-                )
-                tensor = _align_memory(tensor, alignment, tensor_size)
+            tensor = _allocate_int8_cache_tensor(kv_cache_tensor.size, alignment, device)
             for layer_name in shared_names:
                 kv_cache_raw_tensors[layer_name] = tensor
             continue

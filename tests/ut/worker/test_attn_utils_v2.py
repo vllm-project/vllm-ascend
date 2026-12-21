@@ -4846,17 +4846,30 @@ def test_create_kv_cache_runtime_views_padded_hybrid_strided_and_contiguous_erro
         )
 
 
-def test_align_memory_rebases_to_zero_storage_offset_and_exact_storage_size():
+@pytest.mark.parametrize("misalignment", [0, 17])
+def test_allocate_int8_cache_tensor_rebases_to_zero_offset_and_exact_storage_size(monkeypatch, misalignment: int):
+    monkeypatch.setattr(
+        attn_utils,
+        "get_current_vllm_config",
+        lambda: SimpleNamespace(kv_transfer_config=object()),
+    )
     alignment = 256
     numel = 512
-    raw = torch.zeros(numel + alignment * 2, dtype=torch.int8)
-    # Guarantee a non-aligned starting address so alignment padding is strictly non-zero.
-    shift = 1 if raw.data_ptr() % alignment == 0 else 0
-    unaligned = raw[shift:]
-    assert unaligned.data_ptr() % alignment != 0
+    raw_len = numel + alignment
+    backing = torch.zeros(raw_len + alignment * 2, dtype=torch.int8)
+    base_align_shift = (-backing.data_ptr()) % alignment
+    start = base_align_shift + misalignment
+    # Build a storage_offset == 0 raw tensor with controlled alignment offset.
+    raw_storage = backing.untyped_storage()[start : start + raw_len]
+    raw_tensor = backing.new_empty(0).set_(raw_storage, 0, (raw_len,), (1,))
+    assert raw_tensor.storage_offset() == 0
+    assert raw_tensor.data_ptr() % alignment == misalignment
 
-    expected_ptr = ((unaligned.data_ptr() + alignment - 1) // alignment) * alignment
-    aligned = attn_utils._align_memory(unaligned, alignment, numel)
+    monkeypatch.setattr(torch, "zeros", lambda size, dtype=None, device=None: raw_tensor)
+    expected_offset = (-raw_tensor.data_ptr()) % alignment
+    expected_ptr = raw_tensor.data_ptr() + expected_offset
+
+    aligned = attn_utils._allocate_int8_cache_tensor(numel, alignment, torch.device("cpu"))
 
     assert aligned.data_ptr() == expected_ptr
     assert aligned.data_ptr() % alignment == 0
@@ -4866,12 +4879,11 @@ def test_align_memory_rebases_to_zero_storage_offset_and_exact_storage_size():
     assert aligned.untyped_storage().data_ptr() == expected_ptr
 
     # Verify zero-copy aliasing and that backing storage survives dropping raw refs.
-    pad = expected_ptr - raw.data_ptr()
-    raw[pad] = 17
-    raw[pad + numel - 1] = 29
+    backing[start + expected_offset] = 17
+    backing[start + expected_offset + numel - 1] = 29
     assert int(aligned[0].item()) == 17
     assert int(aligned[-1].item()) == 29
-    del raw, unaligned
+    del backing, raw_storage, raw_tensor
     assert int(aligned[0].item()) == 17
     assert int(aligned[-1].item()) == 29
 
@@ -4914,8 +4926,13 @@ def test_allocate_int8_cache_tensor_kv_transfer_deterministic_view_offsets(monke
     assert _perturber.numel() == 137
 
 
-def test_align_memory_meta_tensor_skips_dlpack():
-    meta = torch.empty(1024, dtype=torch.int8, device="meta")
-    out = attn_utils._align_memory(meta, 64, 512)
+def test_allocate_int8_cache_tensor_meta_device(monkeypatch):
+    monkeypatch.setattr(
+        attn_utils,
+        "get_current_vllm_config",
+        lambda: SimpleNamespace(kv_transfer_config=object()),
+    )
+    out = attn_utils._allocate_int8_cache_tensor(512, 64, torch.device("meta"))
     assert out.is_meta
+    assert out.numel() == 512
     assert out.numel() == 512
