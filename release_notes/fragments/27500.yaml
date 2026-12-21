@@ -1,0 +1,7 @@
+pr: 27500
+entries:
+  - category: performance
+    text: >-
+      DFlash decode with RecoverSSM and aligned prefix caching can reuse the
+      request layout across compatible GDN groups. Eligible colocated Qwen
+      MoE workloads can overlap target state updates with draft generation.
