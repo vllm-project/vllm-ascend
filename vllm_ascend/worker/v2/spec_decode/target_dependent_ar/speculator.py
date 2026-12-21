@@ -808,16 +808,22 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
     ) -> ContextSource | SharedSource:
         if self.use_dcp and self.attn_architecture == "MLA" and is_draft_model_prefill:
             return ContextSource(draft_attn_metadata)
-        spec_steps_kwargs = (
-            {"num_speculative_steps": num_speculative_steps} if num_speculative_steps is not None else {}
-        )
+        if num_speculative_steps is None:
+            return SharedSource(
+                self.build_fia_params(
+                    num_reqs_padded,
+                    draft_attn_metadata,
+                    is_draft_model_prefill,
+                    num_tokens=num_tokens,
+                )
+            )
         return SharedSource(
             self.build_fia_params(
                 num_reqs_padded,
                 draft_attn_metadata,
                 is_draft_model_prefill,
                 num_tokens=num_tokens,
-                **spec_steps_kwargs,
+                num_speculative_steps=num_speculative_steps,
             )
         )
 
@@ -834,11 +840,13 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
     ) -> list[dict[str, Any]]:
         """Build all draft steps' FIA parameters for a single graph update."""
         if self.use_dcp and self.attn_architecture == "MLA":
-            spec_steps_kwargs = (
-                {"num_speculative_steps": num_speculative_steps} if num_speculative_steps is not None else {}
-            )
+            if num_speculative_steps is None:
+                return self.build_fia_params_dcp(num_reqs_padded, draft_attn_metadata, is_draft_model_prefill)
             return self.build_fia_params_dcp(
-                num_reqs_padded, draft_attn_metadata, is_draft_model_prefill, **spec_steps_kwargs
+                num_reqs_padded,
+                draft_attn_metadata,
+                is_draft_model_prefill,
+                num_speculative_steps=num_speculative_steps,
             )
         if is_draft_model_prefill:
             prefill_fia_params: list[dict[str, Any]] = []

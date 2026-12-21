@@ -162,10 +162,7 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
         # K follows the unpadded scheduled request count, so one padded graph
         # size can need several widths while batches with k <= 1 need none.
         reachable = {
-            (desc, k)
-            for table in self._decode_descs.values()
-            for desc, k in zip(table, dense_schedule)
-            if k > 1
+            (desc, k) for table in self._decode_descs.values() for desc, k in zip(table, dense_schedule) if k > 1
         }
         widths = sorted(set(dense_schedule), reverse=True)
         reachable_descs = {desc for desc, _ in reachable}
