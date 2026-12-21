@@ -277,6 +277,54 @@ def _build_chunks(
         return builder.build_chunked_metadata(0, common, **options)
 
 
+@pytest.mark.parametrize("decode", [0, 1])
+def test_idle_prefill_rank_joins_cache_write_then_history_gathers(monkeypatch, decode):
+    # One padded prefill slot, with or without a replicated decode prefix.
+    impl = AscendMlaDCPImpl.__new__(AscendMlaDCPImpl)
+    impl.use_pcp = impl.use_dcp = True
+    impl.is_pcp_decode_sharded = impl.use_quant_flashmla = impl.fa_quant_layer = False
+    impl.enable_mlapo = impl.use_mla_rope = True
+    impl.fused_qkv_a_proj = impl.layerwise_kv_cache_hook = None
+    impl.num_heads = impl.v_head_dim = impl.qk_rope_head_dim = impl.kv_lora_rank = 1
+    impl.dcp_size = 2
+    impl.kv_a_proj_with_mqa = lambda x: (x,)
+    impl._decode_requires_current_kv = lambda _: False
+    impl._cache_requires_prolog_v3_writer = lambda _: False
+    impl._uses_strided_kv_adapter = lambda: False
+    impl.mla_preprocess_decode = lambda *_, projected_q=None: object()
+    impl._forward_decode = lambda *_: torch.ones(1, 1)
+    impl.o_proj = lambda x, **kwargs: (x,)
+    calls = []
+    impl.exec_kv_prefill = lambda kv, *args, **kwargs: calls.append(("write", kv.tolist()))
+    impl._dcp_all_gather = lambda kv, dim: calls.append(("gather", kv.size(0))) or torch.cat([kv, kv])
+    monkeypatch.setattr(mla_v1, "_EXTRA_CTX", SimpleNamespace(num_tokens=decode + 1))
+    monkeypatch.setattr(mla_v1.DeviceOperator, "kv_cache_load", Mock())
+    for name in ("wait_for_kv_layer_from_connector", "notify_kv_cache_written", "maybe_save_kv_layer_to_connector"):
+        monkeypatch.setattr(mla_v1, name, Mock())
+    prefill = SimpleNamespace(
+        pcp_local_num_input_tokens=decode + 1,
+        cos=torch.ones(1, 1),
+        sin=torch.zeros(1, 1),
+        chunked_context=_build_chunks([], 16, dcp_size=2, block_size=4, global_lens=[20], mapping=()),
+    )
+    metadata = SimpleNamespace(
+        pcp_partitioned=True,
+        pcp_idle_prefill=True,
+        num_actual_tokens=decode,
+        num_decodes=decode,
+        num_decode_tokens=decode,
+        num_prefills=0,
+        prefill=prefill,
+        external_flashmla=None,
+        slot_mapping=torch.arange(2 * (1 + decode)),
+    )
+    hidden = torch.arange((decode + 1) * 2).view(-1, 2).bfloat16()
+    cache = (torch.zeros(2, 4, 1, 1).bfloat16(),) * 2
+    output = impl.forward("layer", hidden, cache, metadata, torch.empty(decode + 1, 1))
+    assert output.flatten().tolist() == [1] * decode + [0]
+    assert calls == [("write", hidden[decode:].tolist()), ("gather", 4), ("gather", 4), ("gather", 2)]
+
+
 class TestMLAChunkLayout(TestCase):
     def test_explicit_plan_and_workspace_override_default_budget(self):
         for pcp in (False, True):
@@ -303,6 +351,16 @@ class TestMLAChunkLayout(TestCase):
         self.assertEqual(meta.chunk_seq_lens.tolist(), [[3, 9, 16], [0, 0, 4]])
         self.assertEqual(meta.seq_tot, [7, 2])
         self.assertEqual(meta.padded_local_cu_seq_lens_lst, [[0, 3, 7], [0, 0, 2]])
+
+    def test_empty_rank_uses_the_same_global_chunks_as_query_owners(self):
+        # A mixed batch can leave a rank with only replicated decode rows.
+        # A wholly idle rank may instead carry a zero-token placeholder.
+        for histories, mapping in (([], ()), ([0], (0,)), ([1], (0,)), ([19], (0,))):
+            with self.subTest(histories=histories):
+                meta = _build_chunks(histories, 16, dcp_size=2, block_size=4, global_lens=[20], mapping=mapping)
+                self.assertEqual(meta.seq_tot, [4, 4, 2])
+                self.assertEqual(meta.local_chunk_starts, [[0], [4], [8]])
+                self.assertEqual(meta.cu_seq_lens_lst[-1][-1], max(0, sum(histories) - 16))
 
     def test_empty_history_and_minimum_aligned_workspace(self):
         self.assertIsNone(_build_chunks([0, 0], 128, dcp_size=2))

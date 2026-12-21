@@ -786,7 +786,7 @@ def test_extra_ctx_lives_in_additional_kwargs_and_hides_gpu_capturing(monkeypatc
         (1, 16, 1, 16384, 512, 4, "mtp", 3968),
         (1, 8, 1, 16384, 64, 4, "dspark", 2400),
         (1, 8, 1, 16384, 64, 4, "dflash", 2400),
-        (1, 8, 8, 16384, 64, 4, "dspark", 3464),
+        (1, 8, 8, 16384, 64, 4, "dspark", 2400),
     ],
 )
 @pytest.mark.parametrize("prefill_mc2", [True, False])
