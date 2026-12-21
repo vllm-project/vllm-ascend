@@ -230,9 +230,7 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
             # With MTP graph padding, num_actual_tokens can exceed the last
             # CPU query offset, so searchsorted returns num_reqs + 1.
             # Clamp to num_reqs to match the available per-request metadata.
-            min(
-                num_reqs, int(torch.searchsorted(common.query_start_loc_cpu[: num_reqs + 1], active_tokens))
-            ),
+            min(num_reqs, int(torch.searchsorted(common.query_start_loc_cpu[: num_reqs + 1], active_tokens))),
         )
         # The runner owns graph-stable buffers. Device tiling limits reads to
         # active_reqs, so padding rows need neither copying nor sanitizing.
