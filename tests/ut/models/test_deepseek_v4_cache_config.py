@@ -19,6 +19,10 @@ from types import SimpleNamespace
 import pytest
 import torch
 from vllm.v1.core import kv_cache_planning
+from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.core.kv_cache_utils import BlockHash
+from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+from vllm.v1.kv_cache_interface import KVCacheGroup
 
 from tests.ut.kvpp_utils import make_layer_cache_configs
 from vllm_ascend.core.kv_cache_compat import (
@@ -41,6 +45,7 @@ from vllm_ascend.models.deepseek_v4.cache_config import (
     group_and_unify_kv_cache_specs,
     is_deepseek_v4_groups,
 )
+from vllm_ascend.models.deepseek_v4.model import AscendDeepseekV4SWACache
 
 # dtype itemsize used throughout: torch.float16 -> 2 bytes.
 _DTYPE = torch.float16
@@ -79,8 +84,6 @@ def _page_size_bytes(*, block_size: int, head_size: int, tokens_per_state: int =
 
 
 def _builder_groups(groups):
-    from vllm.v1.kv_cache_interface import KVCacheGroup
-
     return [KVCacheGroup.from_layers(make_layer_cache_configs(get_group_layer_layouts(group))) for group in groups]
 
 
@@ -463,6 +466,138 @@ def test_kimi_k3_like_groups_are_not_classified_as_deepseek_v4():
     group = _uniform_group({"model.layers.0.self_attn.attn": spec})
 
     assert is_deepseek_v4_groups([group]) is False
+
+
+def _make_dsv4_swa_cache(window_size: int = 128, block_size: int = 128) -> AscendDeepseekV4SWACache:
+    swa_cache = object.__new__(AscendDeepseekV4SWACache)
+    swa_cache.head_dim = 512
+    swa_cache.window_size = window_size
+    swa_cache.dtype = torch.bfloat16
+    swa_cache.block_size = block_size
+    swa_cache.cache_config = SimpleNamespace(cache_dtype="auto")
+    return swa_cache
+
+
+def _dsv4_swa_vllm_config(
+    *,
+    is_mm_prefix_lm: bool,
+    vision_n_layers: int,
+    vision_max_n_token: int,
+    has_mm_config: bool,
+    image_limit: int = 2,
+    language_model_only: bool = False,
+) -> SimpleNamespace:
+    mm_config = (
+        SimpleNamespace(
+            language_model_only=language_model_only,
+            get_limit_per_prompt=lambda modality: image_limit if modality == "image" else 0,
+        )
+        if has_mm_config
+        else None
+    )
+    return SimpleNamespace(
+        model_config=SimpleNamespace(
+            is_mm_prefix_lm=is_mm_prefix_lm,
+            hf_config=SimpleNamespace(
+                vision_n_layers=vision_n_layers,
+                vision_max_n_token=vision_max_n_token,
+            ),
+            multimodal_config=mm_config,
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    ("is_mm_prefix_lm", "vision_n_layers", "vision_max_n_token", "has_mm", "image_limit", "lm_only", "expected"),
+    [
+        pytest.param(True, 2, 384, True, 2, False, 384, id="vision-enabled"),
+        pytest.param(True, 2, 64, True, 2, False, 128, id="vision-span-smaller-than-window"),
+        pytest.param(False, 2, 384, False, 2, False, 128, id="text-only-causal-lm"),
+        pytest.param(True, 2, 384, False, 2, False, 128, id="missing-multimodal-config"),
+        pytest.param(False, 2, 384, True, 2, False, 128, id="non-mm-prefix-lm"),
+        pytest.param(True, 0, 384, True, 2, False, 128, id="zero-vision-layers"),
+        pytest.param(True, 2, 384, True, 0, False, 128, id="image-limit-zero"),
+        pytest.param(True, 2, 384, True, 2, True, 128, id="language-model-only"),
+    ],
+)
+def test_deepseek_v4_swa_cache_retention_window_gating(
+    is_mm_prefix_lm, vision_n_layers, vision_max_n_token, has_mm, image_limit, lm_only, expected
+):
+    swa_cache = _make_dsv4_swa_cache(window_size=128, block_size=128)
+    cfg = _dsv4_swa_vllm_config(
+        is_mm_prefix_lm=is_mm_prefix_lm,
+        vision_n_layers=vision_n_layers,
+        vision_max_n_token=vision_max_n_token,
+        has_mm_config=has_mm,
+        image_limit=image_limit,
+        language_model_only=lm_only,
+    )
+    layer_cfg = swa_cache.get_kv_cache_config(cfg)
+
+    assert layer_cfg.manager_cls is SlidingWindowManager
+    assert layer_cfg.spec.sliding_window == expected
+    assert layer_cfg.manager_config.params.sliding_window == expected
+
+
+@pytest.mark.parametrize(
+    ("vision_enabled", "hit_length", "expected_null_mask"),
+    [
+        # Text-only (window=128): hit=384 skips blocks 0..1 as null blocks.
+        pytest.param(False, 384, [True, True, False], id="text-only-hit-384-skips-2-blocks"),
+        # Vision (window=384): hit=384 inside image [115, 460] retains blocks 0..2.
+        pytest.param(True, 384, [False, False, False], id="vision-hit-384-retains-image-start"),
+        # Vision (window=384): hit=512 inside image [243, 588] retains blocks 1..3.
+        pytest.param(True, 512, [True, False, False, False], id="vision-hit-512-retains-3-blocks"),
+    ],
+)
+def test_deepseek_v4_vision_swa_manager_retains_image_blocks_on_interior_apc_hit(
+    vision_enabled, hit_length, expected_null_mask
+):
+    swa_cache = _make_dsv4_swa_cache(window_size=128, block_size=128)
+    layer_cfg = swa_cache.get_kv_cache_config(
+        _dsv4_swa_vllm_config(
+            is_mm_prefix_lm=vision_enabled,
+            vision_n_layers=2 if vision_enabled else 0,
+            vision_max_n_token=384,
+            has_mm_config=vision_enabled,
+        )
+    )
+    pool = BlockPool(num_gpu_blocks=16, enable_caching=True, hash_block_size=128)
+    group = KVCacheGroup.from_layers({"layer.0.swa_cache": layer_cfg})
+    manager = SlidingWindowManager(
+        group,
+        block_pool=pool,
+        enable_caching=True,
+        kv_cache_group_id=0,
+        scheduler_block_size=128,
+    )
+    hashes = [BlockHash(f"blk-{i}".encode()) for i in range(4)]
+    cached = pool.get_new_blocks(4)
+    pool.cache_full_blocks(
+        request=SimpleNamespace(block_hashes=hashes),  # type: ignore[arg-type]
+        blocks=cached,
+        num_cached_blocks=0,
+        num_full_blocks=4,
+        block_size=128,
+        kv_cache_group_id=0,
+    )
+    pool.free_blocks(cached)
+
+    computed_blocks, matched_tokens = SlidingWindowManager.find_longest_cache_hit(
+        hashes,
+        max_length=hit_length,
+        kv_cache_group_ids=[0],
+        block_pool=pool,
+        block_size=128,
+        manager_config=layer_cfg.manager_config,
+        alignment_tokens=128,
+    )
+    expected_blocks = [pool.null_block if is_null else cached[i] for i, is_null in enumerate(expected_null_mask)]
+    assert matched_tokens == hit_length
+    assert computed_blocks[0] == expected_blocks
+
+    manager.add_local_computed_blocks("req-0", computed_blocks[0], hit_length, 0)
+    assert manager.req_to_blocks["req-0"] == expected_blocks
 
 
 @pytest.mark.parametrize(
