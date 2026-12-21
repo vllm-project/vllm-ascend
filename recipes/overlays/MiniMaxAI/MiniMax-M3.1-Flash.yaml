@@ -2258,8 +2258,12 @@ guide_sections:
     generated Docker command on P only.
 
     **Use existing pool** expects running services on P and separate
-    `mmc-worker.conf` and `mmc-storage.conf` files. Set
-    `ubsio.standalone.force_new_disk=false` in the storage file for reuse.
+    `mmc-worker.conf` and `mmc-storage.conf` files. If you copied the
+    tutorial's common settings, check that **both** files also contain
+    `ock.mmc.local_service.config_store_url`. Set it to the ConfigStore
+    address from `mmc-meta.conf` (for example, `tcp://192.0.2.1:50282`
+    when P is 192.0.2.1). The generated files include this key.
+    Set `ubsio.standalone.force_new_disk=false` in the storage file for reuse.
 
     **Prepare new pool erases the cache device when LocalService starts.**
     Use a dedicated, empty, unmounted device with no filesystem or other
