@@ -1,0 +1,7 @@
+pr: 27454
+entries:
+  - category: performance
+    text: >-
+      On Ascend 950, CANN MegaMoE distributes padding work across experts
+      when data parallel ranks process different prompt lengths. This reduces
+      expert load imbalance during prefill with or without sequence parallelism.
