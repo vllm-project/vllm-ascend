@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from enum import Enum, auto
 from math import lcm
 
+import os
 import torch
 import torch.distributed as dist
 from torch import nn
@@ -97,6 +98,22 @@ class VocabParallelPlan:
     token_exchange_group: GroupCoordinator | None = None
     output_reduce_group: GroupCoordinator | None = None
     output_gather_group: GroupCoordinator | None = None
+
+
+def _embedding_tp_decode_only() -> bool:
+    """Declare this engine never runs prefill (PD decode instance).
+
+    When set, the exchange span falls back to the config-derived decode
+    ceiling (get_potential_max_tokens) instead of the prefill-budget
+    capacity - no manual tuning. Engines that may run prefill (mixed or
+    aggregate deployments) must NOT set this: prefill batches scale with
+    max_num_batched_tokens and would trip the overflow guard (ValueError).
+    Must be identical on every rank of the exchange group (deployment sets
+    the same env engine-wide), static across steps -> graph-safe.
+    """
+    return os.getenv("VLLM_ASCEND_EMBEDDING_TP_DECODE_ONLY", "").strip().lower() in ("1", "true", "yes")
+
+
 
 
 def _resolve_vocab_parallel_plan(
@@ -229,10 +246,23 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
         self.tp_size = plan.shard_world_size
 
         if self.token_exchange_group is not None:
-            self.embedding_tp_capacity = max(
+            self.embedding_tp_max_capacity = max(
                 get_potential_max_tokens(),
                 get_current_vllm_config().scheduler_config.max_num_batched_tokens,
             )
+            self.embedding_tp_capacity = self.embedding_tp_max_capacity
+            if _embedding_tp_decode_only():
+                # Decode-only engine: the span is the smallest shape the
+                # whole exchange group can predict without communicating -
+                # the decode ceiling (potential_max_tokens). Every serving
+                # step runs it, eager or baked at graph capture, and idle
+                # DP shards join it via capacity-sized dummy calls
+                # (model_states default.py). Startup forwards above it -
+                # the kernel-warmup prefill (num_seqs x (query_len + 1),
+                # vllm warmup.py) and capture workspace dummies - are eager
+                # and group-uniform (one RPC stream per step), so the
+                # exchange stretches to them for that call only.
+                self.embedding_tp_capacity = get_potential_max_tokens()
 
         self.num_embeddings = num_embeddings
         # Pad to a multiple of the shard count (P*T when composed).
@@ -392,10 +422,23 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
                 num_tokens_padded = self._embedding_num_tokens_padded
                 if num_tokens_padded is not None:
                     exchange_tokens = num_tokens_padded
-        if num_tokens > exchange_tokens or exchange_tokens > capacity:
+        if num_tokens > exchange_tokens:
+            # Decode-only engines: boot-phase forwards above the static
+            # span run eager and identical on every rank of the exchange
+            # group, so stretch to the local token count for that call.
+            # Engines that may run prefill keep the fail-fast contract -
+            # their batches scale with max_num_batched_tokens and an
+            # overflow would mean a real bug, not a startup phase.
+            if not _embedding_tp_decode_only():
+                raise ValueError(
+                    f"embedding exchange span {exchange_tokens} must cover {num_tokens} tokens "
+                    f"and fit the static capacity {capacity}."
+                )
+            exchange_tokens = num_tokens
+        if exchange_tokens > self.embedding_tp_max_capacity:
             raise ValueError(
-                f"embedding exchange span {exchange_tokens} must cover {num_tokens} tokens "
-                f"and fit the static capacity {capacity}."
+                f"embedding exchange span {exchange_tokens} (num_tokens={num_tokens}) exceeds "
+                f"the config-derived ceiling {self.embedding_tp_max_capacity}."
             )
 
         all_gather_input = torch.nn.functional.pad(input_, (0, exchange_tokens - num_tokens))
