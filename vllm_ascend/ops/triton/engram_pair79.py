@@ -81,7 +81,7 @@ def _lookup_pair79_kernel(
         first_tail = (rows // (CORES * UNROLL)) * (CORES * UNROLL)
         for group in range(pid, first_tail, CORES * UNROLL):
             # Issue the independent UVA loads before decoding this group.
-            fetched = ()
+            fetched = ()  # type: tuple[tuple[tl.tensor, tl.tensor, tl.tensor], ...]
             for j in tl.static_range(UNROLL):
                 fetched += (_fetch_row(ptrs, ids_ptr, group + j * CORES, start, end, STRIDE, FIRST, HEADS, PAD),)
             for j in tl.static_range(UNROLL):
