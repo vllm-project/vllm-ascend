@@ -767,6 +767,22 @@ class KVCacheRecvingThread(threading.Thread):
                     self._mark_failed_recv_request(request_id, req_meta["local_block_ids"])
                     logger.exception("Failed to transfer KV cache for request %s: %s", remote_request_id, e)
         finally:
+            self.request_queue.task_done()
+            try:
+                self._send_done_signal_to_free_remote_port(remote_request_id, remote_host, remote_port_send_num)
+            except Exception:
+                # _mark_request_task_done must still run so the task count
+                # drains and the last thread can pop the entry; the send
+                # itself only frees the remote port and must not block the
+                # local bookkeeping cleanup.
+                logger.exception(
+                    "Failed to send done signal to free remote port for request %s.",
+                    remote_request_id,
+                )
+            # Mark done only after _send_done_signal_to_free_remote_port:
+            # the count reaches zero only once every pull has finished its
+            # send, so no thread can re-insert proc_not_transfer_request
+            # after the last thread pops it (gemini critical race on #27466).
             all_tasks_done = self._mark_request_task_done(request_id, all_task_done)
             if all_tasks_done:
                 transfer_failed = transfer_failed or self._is_failed_recv_request(request_id)
@@ -791,9 +807,6 @@ class KVCacheRecvingThread(threading.Thread):
                     self.task_tracker.update_done_task_count(request_id)
                 else:
                     self.task_tracker.update_done_task_count(request_id, report_completion=False)
-            self.request_queue.task_done()
-            self._send_done_signal_to_free_remote_port(remote_request_id, remote_host, remote_port_send_num)
-            if all_tasks_done:
                 # Pop only after _send_done_signal_to_free_remote_port: it
                 # (re-)inserts proc_not_transfer_request[remote_request_id],
                 # so popping first would leak that entry for good.
