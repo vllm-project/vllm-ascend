@@ -79,16 +79,31 @@ class MuseGlimmerReasoningParser(ReasoningParser):
         if _FINAL_RECIPIENT not in text:
             return [] if any(m in text for m in _REASONING_RECIPIENTS) else input_ids
         marker_ids = self.model_tokenizer.encode(_FINAL_RECIPIENT, add_special_tokens=False)
-        if not marker_ids:
-            raise RuntimeError("Muse Glimmer tokenizer cannot encode to=user")
-        matches = [
-            index
-            for index in range(len(input_ids) - len(marker_ids) + 1)
-            if input_ids[index : index + len(marker_ids)] == marker_ids
-        ]
-        if not matches:
+        matches = (
+            [
+                index
+                for index in range(len(input_ids) - len(marker_ids) + 1)
+                if input_ids[index : index + len(marker_ids)] == marker_ids
+            ]
+            if marker_ids
+            else []
+        )
+        if matches:
+            return input_ids[matches[-1] + len(marker_ids) :]
+
+        # Context-sensitive tokenization can split the marker across IDs that
+        # differ from its independently encoded form. Find decoded boundaries.
+        last_boundary = None
+        markers_seen = 0
+        for index in range(1, len(input_ids) + 1):
+            prefix = self.model_tokenizer.decode(input_ids[:index], skip_special_tokens=False)
+            marker_count = prefix.count(_FINAL_RECIPIENT)
+            if marker_count > markers_seen:
+                last_boundary = index
+                markers_seen = marker_count
+        if last_boundary is None:
             raise ValueError("Muse Glimmer final-recipient text has no matching token IDs")
-        return input_ids[matches[-1] + len(marker_ids) :]
+        return input_ids[last_boundary:]
 
     def extract_reasoning(
         self,

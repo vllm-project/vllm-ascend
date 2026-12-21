@@ -92,3 +92,28 @@ class TestMuseGlimmerAdapter(TestCase):
             ReasoningParserManager.get_reasoning_parser("muse_glimmer"),
             MuseGlimmerReasoningParser,
         )
+
+    def test_video_token_limits_do_not_mutate_cached_layout(self):
+        info = object.__new__(MuseGlimmerProcessingInfo)
+        info._video_text_tokens = [1]
+        info.ctx = SimpleNamespace(get_mm_config=lambda: SimpleNamespace(media_io_kwargs={}))
+        info.get_hf_processor = lambda **kwargs: SimpleNamespace(video_processor=SimpleNamespace(num_frames=4, fps=2.0))
+        info.get_tokenizer = lambda: SimpleNamespace(encode=lambda text, add_special_tokens=False: [0] * 7)
+        kwargs = {"temporal_patch_size": 2, "max_video_frame_tokens": 2}
+        first = info._get_video_limits(32768, 1, kwargs)[2]
+        second = info._get_video_limits(32768, 1, kwargs)[2]
+        self.assertEqual(first, second)
+        self.assertEqual(info._video_text_tokens, [1])
+
+    def test_content_ids_fall_back_to_decoded_token_boundaries(self):
+        class ContextTokenizer:
+            pieces = {1: "assistant", 2: " to=", 3: "user", 4: "answer:3"}
+
+            def decode(self, ids, skip_special_tokens=False):
+                return "".join(self.pieces[item] for item in ids)
+
+            def encode(self, text, add_special_tokens=False):
+                return [99]
+
+        parser = MuseGlimmerReasoningParser(ContextTokenizer())
+        self.assertEqual(parser.extract_content_ids([1, 2, 3, 4]), [4])

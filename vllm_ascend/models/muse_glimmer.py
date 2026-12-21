@@ -395,7 +395,7 @@ class MuseGlimmerProcessingInfo(BaseProcessingInfo):
             max_groups = round_up(frames, temporal_patch_size) // temporal_patch_size
         tokenizer = self.get_tokenizer()
         fps = float(video_processor.fps)
-        text_tokens = self._video_text_tokens
+        text_tokens = list(self._video_text_tokens)
         while len(text_tokens) < 2 or (
             len(text_tokens) <= max_groups * max_group_tokens and text_tokens[-1] + len(text_tokens) <= budget
         ):
