@@ -32,6 +32,7 @@ from vllm.model_executor.layers.activation import (
     SwigluOAIAndMul,
 )
 from vllm.model_executor.layers.fused_moe import FusedMoEConfig, FusedMoEMethodBase
+from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
@@ -93,6 +94,16 @@ def shared_expert_gate_add_is_local(mode: SharedExpertParallelMode, tp_size: int
     """Whether shared and routed outputs already have the same local tokens."""
     return mode is SharedExpertParallelMode.SEQUENCE_PARALLEL_SEDP or (
         mode is SharedExpertParallelMode.TENSOR_PARALLEL and tp_size == 1
+    )
+
+
+def _can_use_fused_expert_gate(expert_gate: torch.nn.Module) -> bool:
+    """Whether ``expert_gate`` is a plain unquantized local linear projection."""
+    return (
+        getattr(expert_gate, "bias", None) is None
+        and getattr(expert_gate, "tp_size", 1) == 1
+        and isinstance(getattr(expert_gate, "quant_method", None), UnquantizedLinearMethod)
+        and isinstance(getattr(expert_gate, "weight", None), torch.Tensor)
     )
 
 
@@ -854,9 +865,38 @@ class AscendSharedExperts:
     def _apply_output_gate(
         self, hidden_states: torch.Tensor, shared_out: torch.Tensor, routed_output: PendingRoutedOutput | None = None
     ) -> torch.Tensor:
-        # Qwen3-Next specific gating mechanism
+        # Qwen3-Next / Qwen4Exp specific gating mechanism
         if hasattr(self.layer, "expert_gate") and self.layer.expert_gate is not None:
-            gate_out, _ = self.layer.expert_gate(hidden_states)  # type: ignore
+            expert_gate = self.layer.expert_gate
+            gate_weight = getattr(expert_gate, "weight", None)
+            if _can_use_fused_expert_gate(expert_gate) and isinstance(gate_weight, torch.Tensor):
+                # Lazy import registers the fused custom ops only for models with
+                # gated shared experts, avoiding Triton initialization otherwise.
+                import vllm_ascend.ops.triton.qwen4_exp.moe_gate_add  # noqa: F401
+
+                if routed_output is not None:
+                    routed_tensor, ready = routed_output
+                    # Only the tail reads routed output. Keep activation and Down
+                    # overlapped with routed execution.
+                    torch.npu.current_stream().wait_event(ready)
+                    row_offset = (
+                        self.moe_config.tp_group.rank_in_group * shared_out.shape[0]
+                        if self.parallel_mode() is SharedExpertParallelMode.SHARED_EXPERT_DATA_PARALLEL_ONLY
+                        else None
+                    )
+                    return torch.ops.vllm.qwen4_exp_fused_shared_gate_mul_add(
+                        hidden_states,
+                        gate_weight,
+                        shared_out,
+                        routed_tensor,
+                        row_offset,
+                    )
+                return torch.ops.vllm.qwen4_exp_fused_shared_gate_mul(
+                    hidden_states,
+                    gate_weight,
+                    shared_out,
+                )
+            gate_out, _ = expert_gate(hidden_states)  # type: ignore
             if routed_output is not None:
                 # Lazy loading avoids initializing Triton for models without
                 # gated shared experts. The runner has checked reductions.

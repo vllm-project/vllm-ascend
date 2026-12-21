@@ -1,0 +1,174 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Unit tests for fused decode shared-expert gate projection + sigmoid + mul (+ add)."""
+
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import MagicMock
+
+import pytest
+import torch
+import torch.nn.functional as F
+from torch._subclasses.fake_tensor import FakeTensorMode
+from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+
+from vllm_ascend.ops.fused_moe import shared_experts as shared_experts_module
+from vllm_ascend.ops.triton.qwen4_exp import moe_gate_add
+
+
+@pytest.mark.parametrize(
+    "rows,width,expected",
+    [
+        (1, 2048, True),
+        (64, 2048, True),
+        (128, 8192, True),
+        (16, 3072, True),
+        (0, 2048, False),
+        (129, 2048, False),
+        (512, 2048, False),
+        (4, 0, False),
+        (4, 8193, False),
+    ],
+)
+def test_can_fuse_shared_gate_proj_bounds(rows, width, expected):
+    hidden = torch.empty((rows, width), dtype=torch.bfloat16)
+    weight = torch.empty((1, width), dtype=torch.bfloat16)
+    shared = torch.empty((rows, width), dtype=torch.bfloat16)
+    assert moe_gate_add._can_fuse_shared_gate_proj(hidden, weight, shared) is expected
+
+
+def test_can_fuse_shared_gate_proj_rejects_bad_layout_and_dtype():
+    hidden = torch.empty((4, 64), dtype=torch.bfloat16)
+    weight = torch.empty((1, 64), dtype=torch.bfloat16)
+    shared = torch.empty((4, 64), dtype=torch.bfloat16)
+    assert not moe_gate_add._can_fuse_shared_gate_proj(hidden, weight.to(torch.float16), shared)
+    assert not moe_gate_add._can_fuse_shared_gate_proj(hidden, torch.empty((2, 64), dtype=torch.bfloat16), shared)
+    strided = torch.empty((4, 128), dtype=torch.bfloat16)[:, ::2]
+    assert not moe_gate_add._can_fuse_shared_gate_proj(strided, weight, shared)
+
+
+def test_fused_gate_mul_and_add_launch_triton_for_decode(monkeypatch):
+    mul_launches: list[Any] = []
+    add_launches: list[Any] = []
+
+    class _Recorder:
+        def __init__(self, sink):
+            self._sink = sink
+
+        def __getitem__(self, grid):
+            def _launch(*args, **kwargs):
+                self._sink.append((grid, args, kwargs))
+
+            return _launch
+
+    monkeypatch.setattr(moe_gate_add, "_fused_shared_gate_mul_kernel", _Recorder(mul_launches))
+    monkeypatch.setattr(moe_gate_add, "_fused_shared_gate_mul_add_kernel", _Recorder(add_launches))
+
+    hidden = torch.randn((16, 2048), dtype=torch.bfloat16)
+    weight = torch.randn((1, 2048), dtype=torch.bfloat16)
+    shared = torch.randn((16, 2048), dtype=torch.bfloat16)
+    routed = torch.randn((32, 2048), dtype=torch.bfloat16)
+
+    out_mul = moe_gate_add.fused_shared_expert_gate_mul(hidden, weight, shared)
+    assert out_mul.shape == shared.shape and out_mul.dtype == shared.dtype
+    assert len(mul_launches) == 1
+    assert mul_launches[0][0] == (16,)
+    assert mul_launches[0][2]["WIDTH"] == 2048
+    assert mul_launches[0][2]["BLOCK_N"] == 2048
+    assert mul_launches[0][2]["enable_fp_fusion"] is False
+
+    out_add = moe_gate_add.fused_shared_expert_gate_mul_add(hidden, weight, shared, routed, 16)
+    assert out_add.shape == shared.shape and out_add.dtype == shared.dtype
+    assert len(add_launches) == 1
+    assert add_launches[0][0] == (16,)
+    assert add_launches[0][1][9:11] == (32, 16)
+    assert add_launches[0][2]["enable_fp_fusion"] is False
+
+
+def test_fused_gate_mul_prefill_fallback_matches_reference(monkeypatch):
+    called: list[int] = []
+    monkeypatch.setattr(
+        moe_gate_add,
+        "_fused_shared_gate_mul_kernel",
+        MagicMock(side_effect=lambda *a, **kw: called.append(1)),
+    )
+    hidden = torch.randn((160, 64), dtype=torch.float32)
+    weight = torch.randn((1, 64), dtype=torch.float32)
+    shared = torch.randn((160, 64), dtype=torch.float32)
+    got = moe_gate_add.fused_shared_expert_gate_mul(hidden, weight, shared)
+    ref = F.sigmoid(F.linear(hidden, weight)) * shared
+    assert not called
+    torch.testing.assert_close(got, ref)
+
+
+def test_fused_gate_fake_impl_contract():
+    with FakeTensorMode():
+        hidden = torch.empty((8, 2048), dtype=torch.bfloat16)
+        weight = torch.empty((1, 2048), dtype=torch.bfloat16)
+        shared = torch.empty((8, 2048), dtype=torch.bfloat16)
+        routed = torch.empty((8, 2048), dtype=torch.bfloat16)
+        out_mul = moe_gate_add._fused_shared_expert_gate_mul_fake(hidden, weight, shared)
+        out_add = moe_gate_add._fused_shared_expert_gate_mul_add_fake(hidden, weight, shared, routed, None)
+        assert out_mul.shape == shared.shape and out_mul.dtype == shared.dtype
+        assert out_add.shape == shared.shape and out_add.dtype == shared.dtype
+
+
+def test_apply_output_gate_dispatches_fused_custom_ops(monkeypatch):
+    hidden = torch.randn((4, 64), dtype=torch.bfloat16)
+    shared = torch.randn((4, 64), dtype=torch.bfloat16)
+    routed = torch.randn((8, 64), dtype=torch.bfloat16)
+    weight = torch.randn((1, 64), dtype=torch.bfloat16)
+    expected_mul = torch.randn_like(shared)
+    expected_add = torch.randn_like(shared)
+
+    mul_mock = MagicMock(return_value=expected_mul)
+    add_mock = MagicMock(return_value=expected_add)
+    monkeypatch.setattr(torch.ops.vllm, "qwen4_exp_fused_shared_gate_mul", mul_mock)
+    monkeypatch.setattr(torch.ops.vllm, "qwen4_exp_fused_shared_gate_mul_add", add_mock)
+
+    expert_gate = SimpleNamespace(
+        weight=weight,
+        bias=None,
+        tp_size=1,
+        quant_method=UnquantizedLinearMethod(),
+    )
+    expert = shared_experts_module.AscendSharedExperts.__new__(shared_experts_module.AscendSharedExperts)
+    expert.layer = SimpleNamespace(expert_gate=expert_gate)
+    expert.moe_config = SimpleNamespace(
+        tp_group=SimpleNamespace(world_size=2, rank_in_group=1),
+        is_sequence_parallel=False,
+    )
+    expert.weights_replicated = True
+    expert.finegrained_tp_group = None
+
+    assert expert._apply_output_gate(hidden, shared) is expected_mul
+    mul_mock.assert_called_once_with(hidden, weight, shared)
+
+    events: list[object] = []
+    ready = object()
+    stream = SimpleNamespace(wait_event=lambda ev: events.append(ev))
+    monkeypatch.setattr(torch.npu, "current_stream", lambda: stream)
+    assert expert._apply_output_gate(hidden, shared, (routed, ready)) is expected_add
+    assert events == [ready]
+    add_mock.assert_called_once_with(hidden, weight, shared, routed, 4)
+
+
+def test_apply_output_gate_falls_back_when_gate_has_bias_or_tp():
+    assert not shared_experts_module._can_use_fused_expert_gate(
+        SimpleNamespace(
+            weight=torch.empty((1, 64)),
+            bias=torch.empty((1,)),
+            tp_size=1,
+            quant_method=UnquantizedLinearMethod(),
+        )
+    )
+    assert not shared_experts_module._can_use_fused_expert_gate(
+        SimpleNamespace(
+            weight=torch.empty((1, 64)),
+            bias=None,
+            tp_size=2,
+            quant_method=UnquantizedLinearMethod(),
+        )
+    )
+    assert not shared_experts_module._can_use_fused_expert_gate(
+        SimpleNamespace(weight=torch.empty((1, 64)), bias=None, tp_size=1, quant_method=object())
+    )
