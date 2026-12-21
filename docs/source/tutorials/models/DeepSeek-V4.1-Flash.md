@@ -1037,9 +1037,10 @@ that includes that change to get the optimization with the same serving flags.
     DeepGEMM for linear layers and DeepSelect for sparse indexing. Set
     `OMP_NUM_THREADS=1` and `multistream_engram_overlap: false` on both nodes.
     Prefill uses `deep_gemm_mega_moe` and runs the target and draft models in
-    eager mode. Decode uses `deep_gemm_mega_moe_opt` with JIT warmup disabled,
-    `FULL_DECODE_ONLY` for the target model, `combine_quant_mode: 4` for
-    A4W4 routed experts and the recompute scheduler.
+    eager mode. Decode uses `deep_gemm_mega_moe_opt` for A4W4 routed experts,
+    disables JIT warmup, and enables the recompute scheduler. The target model
+    uses `FULL_DECODE_ONLY`. For MC2 combine communication,
+    `combine_quant_mode: 4` selects MXFP (`float8_e4m3`) quantization.
 
     `--renderer-num-workers 4` starts four input-rendering workers per API
     server; it does not configure the PD proxy's worker count.
