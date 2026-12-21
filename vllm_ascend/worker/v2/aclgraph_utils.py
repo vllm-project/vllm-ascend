@@ -21,6 +21,7 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from functools import partial
+from itertools import groupby
 from typing import Any
 
 import torch
@@ -39,7 +40,7 @@ from vllm.v1.worker.gpu.model_states.interface import ModelState
 from vllm.v1.worker.gpu.ubatch_utils import UBatchRunner
 from vllm.v1.worker.utils import AttentionGroup
 
-from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+from vllm_ascend.ascend_forward_context import BF16_LINEAR_CHUNK_ROWS, _EXTRA_CTX
 from vllm_ascend.compilation.acl_graph import (
     set_graph_params,
     update_full_graph_params,
@@ -49,6 +50,8 @@ from vllm_ascend.compilation.updatable_graph import (
     ContextSource,
     UpdatableGraph,
 )
+from vllm_ascend.device.device_config import get_ascend_device_type
+from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.models.bailing_moe_v3 import (
     DSPARK_GRAPH_QUERY_LEN,
     DSPARK_GRAPH_SEQ_LENS,
@@ -57,6 +60,9 @@ from vllm_ascend.models.bailing_moe_v3 import (
 )
 from vllm_ascend.utils import use_updatable_graph
 from vllm_ascend.worker.v2.utils import communicator_switch
+
+# Four K=5 requests retain the small-batch BF16 GEMM path on A3.
+_LING_LINEAR_CHUNK_ROWS = 4 * DSPARK_GRAPH_QUERY_LEN
 
 
 def collect_sorted_captured_token_sizes(capture_descs: dict) -> list[int]:
@@ -101,6 +107,7 @@ class ModelAclGraphManager(ModelCudaGraphManager):
 
     _ling_dspark_graph = False
     _ling_dual_graph = False
+    _ling_linear_chunking = False
     _ling_required_len: int | None = None
     _ling_replays = 0
 
@@ -130,6 +137,12 @@ class ModelAclGraphManager(ModelCudaGraphManager):
         self.model_runner = model_runner
         self._ling_dspark_graph = use_ling_dspark_graph(vllm_config)
         self._ling_dual_graph = use_ling_dspark_dual_graph(vllm_config)
+        self._ling_linear_chunking = (
+            self._ling_dual_graph
+            and model_runner.ascend_config.enable_ling_dspark_linear_chunking
+            and get_ascend_device_type() == AscendDeviceType.A3
+            and getattr(vllm_config.kv_transfer_config, "kv_role", None) == "kv_consumer"
+        )
         if self._ling_dspark_graph:
             self._init_ling_graphs()
         self.update_stream = self.model_runner.update_stream
@@ -174,6 +187,15 @@ class ModelAclGraphManager(ModelCudaGraphManager):
                 for variants in self._ling_variants.values()
             ]
 
+    def _ling_chunk_rows(self, desc: _LingGraphDescriptor) -> int:
+        if (
+            self._ling_linear_chunking
+            and desc.uniform_token_count == DSPARK_GRAPH_QUERY_LEN
+            and desc.num_tokens > _LING_LINEAR_CHUNK_ROWS
+        ):
+            return _LING_LINEAR_CHUNK_ROWS
+        return 0
+
     def _capture_ling_graphs(self, capture: Callable[[], None], attn_groups: list[list[AttentionGroup]]) -> None:
         # Upstream prepares fresh metadata twice (warmup and capture) without
         # passing the graph key to the builders. Scope each width to both calls.
@@ -196,10 +218,24 @@ class ModelAclGraphManager(ModelCudaGraphManager):
                 bucket = [desc for desc in full if desc.indexer_max_seq_len == capacity]
                 if not bucket:
                     continue
-                self._capture_descs = {CUDAGraphMode.FULL: bucket}
                 for builder in builders:
                     builder.dspark_capture_max_seq_len = capacity
-                capture()
+                # Preserve capture order, the profiling limit and the graph keys.
+                # Both warmup and capture must use the same projection shapes.
+                for rows, group in groupby(bucket, key=self._ling_chunk_rows):
+                    descriptors = list(group)
+                    self._capture_descs = {CUDAGraphMode.FULL: descriptors}
+                    if rows:
+                        logger.info(
+                            "Ling DSpark target BF16 linear chunking: rows=%d, graph sizes=%s",
+                            rows,
+                            [desc.num_tokens for desc in descriptors],
+                        )
+                    token = BF16_LINEAR_CHUNK_ROWS.set(rows)
+                    try:
+                        capture()
+                    finally:
+                        BF16_LINEAR_CHUNK_ROWS.reset(token)
         finally:
             self._capture_descs = plan
             for builder, previous in zip(builders, saved):

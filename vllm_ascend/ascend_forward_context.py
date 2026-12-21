@@ -47,6 +47,10 @@ class MoECommType(Enum):
 
 _MRV2_IN_PROFILE_RUN: ContextVar[bool] = ContextVar("_MRV2_IN_PROFILE_RUN", default=False)
 
+# Set only while warming up and capturing selected target graphs. The captured
+# kernels retain the chunk boundaries. Replay never needs to set this value.
+BF16_LINEAR_CHUNK_ROWS: ContextVar[int] = ContextVar("bf16_linear_chunk_rows", default=0)
+
 
 _MEGA_MOE_TOKENS_PER_RANK_LIMIT = 16384
 _DISPATCH_FFN_COMBINE_TOKENS_PER_RANK_LIMIT = 512

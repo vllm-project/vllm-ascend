@@ -12,6 +12,7 @@ from vllm.v1.worker.gpu.input_batch import set_dummy_context
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 from vllm.v1.worker.utils import get_uniform_decode_token_count
 
+from vllm_ascend.ascend_forward_context import BF16_LINEAR_CHUNK_ROWS
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
@@ -147,6 +148,52 @@ def test_ling_capture_scopes_width_and_restores_plan(buffers):
         manager._capture_ling_graphs(Mock(side_effect=RuntimeError("capture failed")), groups)
     assert manager._capture_descs is plan
     assert builder.dspark_capture_max_seq_len == 40_960
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("limit", [None, 0, 1, 12, 13])
+def test_ling_linear_chunking_preserves_capture_order_and_profile_limit(buffers, enabled, limit):
+    manager = _ling_manager(buffers)
+    manager._ling_linear_chunking = enabled
+    manager._max_full_descs_to_capture = limit
+    plan = manager._capture_descs
+    builder = SimpleNamespace(dspark_capture_max_seq_len=None)
+    seen = []
+
+    def capture():
+        for desc in manager._capture_descs[CUDAGraphMode.FULL]:
+            assert builder.dspark_capture_max_seq_len == desc.indexer_max_seq_len
+            chunked = enabled and desc.uniform_token_count == 6 and desc.num_reqs > 4
+            assert BF16_LINEAR_CHUNK_ROWS.get() == (24 if chunked else 0)
+            seen.append(desc)
+
+    manager._capture_ling_graphs(capture, [[SimpleNamespace(metadata_builders=[builder])]])
+    assert seen == plan[CUDAGraphMode.FULL][:limit]
+    assert manager._capture_descs is plan
+    assert builder.dspark_capture_max_seq_len is None
+    assert BF16_LINEAR_CHUNK_ROWS.get() == 0
+
+
+def test_ling_linear_chunking_restores_outer_context_on_capture_error(buffers):
+    manager = _ling_manager(buffers)
+    manager._ling_linear_chunking = True
+    manager._max_full_descs_to_capture = None
+    plan = manager._capture_descs
+    builder = SimpleNamespace(dspark_capture_max_seq_len=None)
+
+    def fail_capture():
+        assert BF16_LINEAR_CHUNK_ROWS.get() == 24
+        raise RuntimeError("capture failed")
+
+    token = BF16_LINEAR_CHUNK_ROWS.set(8)
+    try:
+        with pytest.raises(RuntimeError, match="capture failed"):
+            manager._capture_ling_graphs(fail_capture, [[SimpleNamespace(metadata_builders=[builder])]])
+        assert BF16_LINEAR_CHUNK_ROWS.get() == 8
+    finally:
+        BF16_LINEAR_CHUNK_ROWS.reset(token)
+    assert manager._capture_descs is plan
+    assert builder.dspark_capture_max_seq_len is None
 
 
 @pytest.mark.parametrize("num_reqs,valid_tokens,padded_tokens", [(1, 2, 16), (3, 6, 8), (3, 7, 16), (2, 4, 4)])

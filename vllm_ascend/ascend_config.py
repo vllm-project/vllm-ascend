@@ -444,6 +444,7 @@ class AscendConfig:
             "multistream_dsv4_dsa_overlap": true,
             "multistream_engram_overlap": true,
             "enable_prefill_mc2": false,
+            "enable_ling_dspark_linear_chunking": false,
             "multistream_overlap_shared_expert": false,
             "enable_kv_nz": false,
             "kv_pool_range_debug": false,
@@ -596,6 +597,8 @@ class AscendConfig:
         )
     )
     enable_prefill_mc2: bool = False
+    # Stabilize BF16 projections across Ling DSpark verification batch sizes on A3.
+    enable_ling_dspark_linear_chunking: bool = False
     multistream_overlap_shared_expert: bool = False
     enable_kv_nz: bool = False
     kv_pool_range_debug: bool = False
