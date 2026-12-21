@@ -581,17 +581,19 @@ def test_v41_producer_dcp_requires_pooled_pcp_producer(monkeypatch, pcp, dcp, tr
         validate_model.assert_not_called()
 
 
-def test_v41_producer_dcp_pool_identity_survives_worker_load(monkeypatch):
+@pytest.mark.parametrize("dspark", [False, True])
+def test_v41_producer_dcp_pool_identity_survives_worker_load(monkeypatch, dspark):
     from multiprocessing.reduction import ForkingPickler
 
     from transformers import PretrainedConfig
-    from vllm.config import ModelConfig
+    from vllm.config import ModelConfig, SpeculativeConfig
     from vllm.config.utils import hash_config
 
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_keys import (
         layerwise_cp_layout_digest,
     )
     from vllm_ascend.models.deepseek_v41 import cache_config
+    from vllm_ascend.utils import normalize_deepseek_v41_config
 
     monkeypatch.setattr(cache_config, "uses_a5_packed_cache", lambda: True)
     monkeypatch.setattr(ModelConfig, "get_total_num_hidden_layers", lambda self: 40)
@@ -608,22 +610,40 @@ def test_v41_producer_dcp_pool_identity_survives_worker_load(monkeypatch):
     model.multimodal_config = None
     model.quantization = None
     config.model_config = model
+    if dspark:
+        spec = SpeculativeConfig.__new__(SpeculativeConfig)
+        spec.method = "dspark"
+        spec.draft_tensor_parallel_size = 1
+        spec.target_model_config = model
+        spec.draft_model_config = deepcopy(model)
+        spec.draft_model_config.hf_text_config = spec.draft_model_config.hf_config
+        config.speculative_config = spec
     adapter = _validate_target_dcp_config(config)
     assert adapter is cache_config
     # Quantization is auto-detected after DCP validation.
     model.quantization = "ascend"
     identity = hash_config(model)
     scheduler_digest = layerwise_cp_layout_digest(config, None, [256])
-    cache_config.prepare_pool_model_identity(model)
+    if dspark:
+        other = deepcopy(config)
+        other.speculative_config.draft_model_config.hf_text_config.n_routed_experts = 128
+        cache_config.prepare_pool_model_identity(other)
+        assert layerwise_cp_layout_digest(other, None, [256]) != scheduler_digest
+
+    cache_config.prepare_pool_model_identity(config)
     assert layerwise_cp_layout_digest(config, None, [256]) == scheduler_digest
-    worker = ForkingPickler.loads(ForkingPickler.dumps(model))
-    worker.hf_config.worker_metadata = True
-    assert hash_config(worker) != identity
+
+    worker = ForkingPickler.loads(ForkingPickler.dumps(config))
+    worker.model_config.hf_config.worker_metadata = True
+    assert hash_config(worker.model_config) != identity
+    if dspark:
+        draft = worker.speculative_config.draft_model_config
+        normalize_deepseek_v41_config(draft.hf_text_config)
+        assert hash_config(worker.speculative_config) != hash_config(config.speculative_config)
     cache_config.prepare_pool_model_identity(worker)
-    config.model_config = worker
-    assert layerwise_cp_layout_digest(config, None, [256]) == scheduler_digest
-    worker.code_revision = "another-revision"
-    assert layerwise_cp_layout_digest(config, None, [256]) != scheduler_digest
+    assert layerwise_cp_layout_digest(worker, None, [256]) == scheduler_digest
+    worker.model_config.code_revision = "another-revision"
+    assert layerwise_cp_layout_digest(worker, None, [256]) != scheduler_digest
 
 
 def test_v41_producer_dcp_requires_packed_cache(monkeypatch):
@@ -1130,8 +1150,8 @@ class TestNPUPlatform(TestBase):
         def detect_quantization(cfg):
             cfg.model_config.quantization = ASCEND_QUANTIZATION_METHOD
 
-        def record_snapshot(model):
-            snapshots.append(model.quantization)
+        def record_snapshot(cfg):
+            snapshots.append(cfg.model_config.quantization)
 
         with (
             patch.object(cache_config, "uses_a5_packed_cache", return_value=True),
