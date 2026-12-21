@@ -1,4 +1,5 @@
 import asyncio
+import dataclasses
 import json
 import logging
 import os
@@ -6,7 +7,6 @@ import shlex
 import subprocess
 import sys
 from collections.abc import Awaitable, Callable
-from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -16,11 +16,11 @@ import pytest
 import requests
 import vllm
 
-from tests.e2e.common.single_node.hixl_tool import prepare_pd_commands
 from tests.e2e.common.single_node.kv_pool_runtime import (
     create_single_node_kv_pool_manager,
 )
 from tests.e2e.common.single_node.nightly_rounds import expand_test_rounds, preserve_round, round_id
+from tests.e2e.common.single_node.pd_hixl_tool import prepare_pd_commands
 from tests.e2e.common.single_node.single_node_config import (
     SingleNodeConfig,
     SingleNodeConfigLoader,
@@ -764,7 +764,7 @@ async def test_single_node(config: SingleNodeConfig, round_number: int, round_co
                 raise ValueError("hixl_tool requires PD servers with a shared communication environment")
             device_count = sum(_get_pd_server_required_devices(cmd) for cmd in config.pd_server_cmds)
             commands = prepare_pd_commands(tmp_path / "hixl", config.pd_server_cmds, config.envs, device_count)
-            config = replace(config, pd_server_cmds=commands)
+            config = dataclasses.replace(config, pd_server_cmds=commands)
         await _run_single_node(config)
 
 
