@@ -179,7 +179,7 @@ protected:
     __aicore__ inline uint32_t GetTotalBaseBlockNum();
     // ================================Process functions================================
     __aicore__ inline void ProcessMain();
-    __aicore__ inline void ProcessBaseBlock(uint32_t loop, uint64_t s2LoopIdx,
+    __aicore__ inline void ProcessBaseBlock(uint32_t loop, uint64_t s2LoopIdx, uint32_t bitmapSlot,
                                             QLIV2Common::RunInfo runInfo[LI_QUANT_PRELOAD_TASK_CACHE_SIZE]);
     __aicore__ inline void ProcessInvalid();
     __aicore__ inline void ProcessDecode();
@@ -612,6 +612,22 @@ __aicore__ inline void QLIV2Preload<QLIV2T>::Init(
         candAuxScaleGm.SetGlobalBuffer((__gm__ half *)(workspace + offset + aiCoreIdx * CAND_AUX_SCALE_BYTES));
         offset += static_cast<uint64_t>(GetBlockNum()) * CAND_AUX_SCALE_BYTES;
     }
+
+    // mode=2 two-level bitmap (9 KiB/AIC) for !hasCandidateBlockLength_ path, strictly within
+    // arch22 host user workspace budget (4,326,400 B/AIC).
+    constexpr uint64_t HOST_USER_WS_PER_CORE_ARCH22 =
+        (256ULL * 2048ULL * 4ULL * 2ULL) + (2ULL * 4ULL * 2ULL * 2048ULL * 4ULL) + (2ULL * 4ULL * 16ULL * 8ULL);
+    uint64_t mode2SingleCoreBytes =
+        QLIV2Common::Align(static_cast<uint64_t>(WS_DOUBLE * 2U * ConstInfo::MODE2_BITMAP_STRIDE_I32 * sizeof(int32_t)),
+                           static_cast<uint64_t>(GM_ALIGN_BYTES));
+    uint64_t perCoreUsed = (GetBlockNum() > 0) ? (offset / GetBlockNum()) : HOST_USER_WS_PER_CORE_ARCH22;
+    bool mode2BitmapValid = (!hasCandidateBlockLength_) && (constInfo.s2BaseSize == 2048U) &&
+                            (perCoreUsed + mode2SingleCoreBytes <= HOST_USER_WS_PER_CORE_ARCH22);
+    GlobalTensor<int32_t> mode2BitmapGm;
+    if (mode2BitmapValid) {
+        mode2BitmapGm.SetGlobalBuffer((__gm__ int32_t *)(workspace + offset + aiCoreIdx * mode2SingleCoreBytes));
+        offset += GetBlockNum() * mode2SingleCoreBytes;
+    }
     if ASCEND_IS_AIV {
         vectorService.InitParams(constInfo, ldInfo, tiling);
         indiceOutGm.SetGlobalBuffer((__gm__ int32_t *)sparseIndices);
@@ -652,6 +668,7 @@ __aicore__ inline void QLIV2Preload<QLIV2T>::Init(
             keyGm, candStagingKeyGm, candidateBlockLengthGm, candScoreGm, candAuxScaleGm,
             (constInfo.candidateMode == CANDIDATE_MODE_CONSUMER && hasCandidateBlockLength_));
         vectorService.InitVecWorkspaceTensor(weightWorkspaceGm, mm1ResGm, vec1ResGm, blockVec1ResGm);
+        vectorService.InitMode2BitmapGm(mode2BitmapGm, mode2BitmapValid);
     } else {
         matmulService.InitParams(constInfo);
         queryGm.SetGlobalBuffer((__gm__ Q_T *)query);
@@ -660,6 +677,7 @@ __aicore__ inline void QLIV2Preload<QLIV2T>::Init(
         }
         keyGm.SetGlobalBuffer((__gm__ K_T *)key);
         matmulService.InitMm1GlobalTensor(blockTableGm, keyGm, queryGm, mm1ResGm, weightWorkspaceGm);
+        matmulService.InitMode2BitmapGm(mode2BitmapGm, mode2BitmapValid);
         // D3b: 候选 QK 的 K 源与分数区（B1+B2 冒烟阶段仅写不读）
         matmulService.InitCandMm1Tensor(candStagingKeyGm, candScoreGm);
     }
@@ -797,6 +815,7 @@ __aicore__ inline void QLIV2Preload<QLIV2T>::CalcRunInfo(uint32_t loop, uint32_t
     runInfo.s2Idx = s2LoopIdx;
     runInfo.bN2Idx = tempLoopInfo.bN2Idx;
     runInfo.isValid = s2LoopIdx < tempLoopInfo.s2LoopEnd;
+    runInfo.activeSubMask = 0xFFFF;
     runInfo.isNeedLD = tempLoopInfo.isNeedLD;
     // B5/v4: 候选任务的全量扫输出写回被抑制（结果由 RunCandTask 的分数消费产生）
     runInfo.suppressOut = tempLoopInfo.candDriven;
@@ -971,7 +990,13 @@ __aicore__ inline void QLIV2Preload<QLIV2T>::ProcessMain()
             if ASCEND_IS_AIV {
                 if (bN2LoopIdx + 1 == constInfo.bN2End && gloop > 0) {
                     CrossCoreWaitFlag(constInfo.syncC1V1);
-                    vectorService.ProcessVec1(runInfo[1 - gloop % LI_QUANT_PRELOAD_TASK_CACHE_SIZE]);
+                    auto &drainInfo = runInfo[1 - gloop % LI_QUANT_PRELOAD_TASK_CACHE_SIZE];
+                    if (constInfo.candidateMode == CANDIDATE_MODE_CONSUMER && !hasCandidateBlockLength_ && drainInfo.isFirstS2InnerLoop) {
+                        uint32_t lastBitmapSlot = drainInfo.loop % WS_DOUBLE;
+                        vectorService.MergePartnerMode2Bitmap(lastBitmapSlot);
+                        drainInfo.activeSubMask = vectorService.GetMode2SubMask(lastBitmapSlot, drainInfo.s2Idx);
+                    }
+                    vectorService.ProcessVec1(drainInfo);
                     CrossCoreSetFlag<QLIV2Common::ConstInfo::FIA_SYNC_MODE2, PIPE_MTE3>(
                         constInfo.syncV1C1); // 反向同步 1
                 }
@@ -1062,9 +1087,23 @@ __aicore__ inline void QLIV2Preload<QLIV2T>::ProcessMain()
             bool isEnd = (bN2LoopIdx + 1 == constInfo.bN2End) && (gS1LoopIdx + 1 == tempLoopInfo.gS1LoopEnd);
             uint32_t extraLoop = isEnd ? LI_QUANT_PRELOAD_TASK_CACHE_SIZE - 1 : 0; // 只preload一轮
 
-            for (uint32_t s2LoopIdx = constInfo.s2Start; s2LoopIdx < (tempLoopInfo.s2LoopEnd + extraLoop);
+            uint32_t s2StartCur = constInfo.s2Start;
+            uint32_t curBitmapSlot = gloop % WS_DOUBLE;
+            for (uint32_t s2LoopIdx = s2StartCur; s2LoopIdx < (tempLoopInfo.s2LoopEnd + extraLoop);
                  s2LoopIdx++) {
-                ProcessBaseBlock(gloop, s2LoopIdx, runInfo);
+                if (constInfo.candidateMode == CANDIDATE_MODE_CONSUMER && !hasCandidateBlockLength_ &&
+                    s2LoopIdx > (s2StartCur + 1U) && (s2LoopIdx + 1U) < tempLoopInfo.s2LoopEnd) {
+                    bool skipTile = false;
+                    if ASCEND_IS_AIC {
+                        skipTile = matmulService.ShouldSkipMode2Tile(curBitmapSlot, s2LoopIdx);
+                    } else {
+                        skipTile = vectorService.ShouldSkipMode2Tile(curBitmapSlot, s2LoopIdx);
+                    }
+                    if (skipTile) {
+                        continue;
+                    }
+                }
+                ProcessBaseBlock(gloop, s2LoopIdx, curBitmapSlot, runInfo);
                 ++gloop;
             }
             constInfo.s2Start = 0;
@@ -1102,7 +1141,8 @@ __aicore__ inline void QLIV2Preload<QLIV2T>::ProcessMain()
 
 template <typename QLIV2T>
 __aicore__ inline void QLIV2Preload<QLIV2T>::ProcessBaseBlock(
-    uint32_t loop, uint64_t s2LoopIdx, QLIV2Common::RunInfo runInfo[LI_QUANT_PRELOAD_TASK_CACHE_SIZE])
+    uint32_t loop, uint64_t s2LoopIdx, uint32_t bitmapSlot,
+    QLIV2Common::RunInfo runInfo[LI_QUANT_PRELOAD_TASK_CACHE_SIZE])
 {
     int32_t curTaskId = loop % LI_QUANT_PRELOAD_TASK_CACHE_SIZE;
     QLIV2Common::RunInfo &curRunInfo = runInfo[curTaskId];
@@ -1114,6 +1154,12 @@ __aicore__ inline void QLIV2Preload<QLIV2T>::ProcessBaseBlock(
         if ASCEND_IS_AIC {
             if (curRunInfo.isFirstS2InnerLoop) {
                 CrossCoreWaitFlag(constInfo.syncV0C1);
+                if (constInfo.candidateMode == CANDIDATE_MODE_CONSUMER && !hasCandidateBlockLength_) {
+                    matmulService.SyncMode2Bitmap(bitmapSlot);
+                }
+            }
+            if (constInfo.candidateMode == CANDIDATE_MODE_CONSUMER && !hasCandidateBlockLength_) {
+                curRunInfo.activeSubMask = matmulService.GetMode2SubMask(bitmapSlot, curRunInfo.s2Idx);
             }
             CrossCoreWaitFlag(constInfo.syncV1C1); // 反向同步 1
             matmulService.ComputeMm1(curRunInfo);
@@ -1125,7 +1171,7 @@ __aicore__ inline void QLIV2Preload<QLIV2T>::ProcessBaseBlock(
         } else {
             if (curRunInfo.isFirstS2InnerLoop) {
                 CrossCoreWaitFlag(constInfo.syncC1V0); // 反向同步 0
-                vectorService.ProcessVec0(curRunInfo);
+                vectorService.ProcessVec0(curRunInfo, bitmapSlot);
                 CrossCoreSetFlag<QLIV2Common::ConstInfo::FIA_SYNC_MODE2, PIPE_MTE3>(constInfo.syncV0C1);
             }
         }
@@ -1134,10 +1180,23 @@ __aicore__ inline void QLIV2Preload<QLIV2T>::ProcessBaseBlock(
     if (lastRunInfo.isValid) {
         if ASCEND_IS_AIV {
             CrossCoreWaitFlag(constInfo.syncC1V1);
+            if (constInfo.candidateMode == CANDIDATE_MODE_CONSUMER && !hasCandidateBlockLength_ && lastRunInfo.isFirstS2InnerLoop) {
+                uint32_t lastBitmapSlot = lastRunInfo.loop % WS_DOUBLE;
+                vectorService.MergePartnerMode2Bitmap(lastBitmapSlot);
+                lastRunInfo.activeSubMask = vectorService.GetMode2SubMask(lastBitmapSlot, lastRunInfo.s2Idx);
+            }
             vectorService.ProcessVec1(lastRunInfo);
             CrossCoreSetFlag<QLIV2Common::ConstInfo::FIA_SYNC_MODE2, PIPE_MTE3>(constInfo.syncV1C1); // 反向同步 1
         }
         lastRunInfo.isValid = false;
+    }
+
+    if (curRunInfo.isValid) {
+        if ASCEND_IS_AIV {
+            if (constInfo.candidateMode == CANDIDATE_MODE_CONSUMER && !hasCandidateBlockLength_ && !curRunInfo.isFirstS2InnerLoop) {
+                curRunInfo.activeSubMask = vectorService.GetMode2SubMask(bitmapSlot, curRunInfo.s2Idx);
+            }
+        }
     }
 }
 
