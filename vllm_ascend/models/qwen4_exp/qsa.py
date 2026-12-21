@@ -20,7 +20,7 @@ from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import copy
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, NoReturn, Protocol, TypeAlias, cast
 
 import torch
@@ -1460,15 +1460,9 @@ def qsa_metadata_build_scope(*, full_graph: bool, use_triton_indexer: bool = Fal
         _qsa_metadata_options.reset(token)
 
 
-@dataclass(frozen=True, eq=False)
-class _UnionConfig:
-    """Static metadata inputs for one bound group. Never cache step-specific counts or schedules."""
-
-    candidate_slots: int
-    gbsa_metadata_config: tuple[int, int, int, str]
-
-
-def _resolve_union_config(context, layer_names: list[str], candidate_slots: int) -> _UnionConfig | None:
+def _resolve_union_config(
+    context, layer_names: list[str], candidate_slots: int
+) -> tuple[int, tuple[int, int, int, str]] | None:
     gbsa_metadata_config = None
     for index, name in enumerate(layer_names):
         member = context.get(name)
@@ -1486,7 +1480,7 @@ def _resolve_union_config(context, layer_names: list[str], candidate_slots: int)
         gbsa_metadata_config = layer_gbsa_metadata_config
     if gbsa_metadata_config is None:
         return None
-    return _UnionConfig(candidate_slots, gbsa_metadata_config)
+    return candidate_slots, gbsa_metadata_config
 
 
 class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
@@ -1638,19 +1632,21 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
 
         # build() only plans quantized Union batches for a dedicated KV producer.
         config = getattr(self, "_union_config", None) if request_plan.union_batches else None
-        if config is not None:
-            candidate_slots = config.candidate_slots
-        else:
+        if config is None:
             candidate_slots = _compact_qsa_width(layer) - 3
             if request_plan.union_batches:
                 config = _resolve_union_config(context, layer_names, candidate_slots)
                 self._union_config = config
+        if config is not None:
+            candidate_slots, gbsa_metadata_config = config
+        else:
+            gbsa_metadata_config = None
         main_metadata.qsa_request_plan = prepare_qsa_union_batches(
             request_plan,
             compressed_metadata.seq_lens,
             main_metadata.block_table,
             candidate_slots=candidate_slots,
-            gbsa_metadata_config=config.gbsa_metadata_config if config is not None else None,
+            gbsa_metadata_config=gbsa_metadata_config,
         )
         self._prepare_request_layout(layer, main_metadata, attn_metadata)
         prepared_metadata_ids.add(id(main_metadata))
