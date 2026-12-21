@@ -1447,7 +1447,7 @@ def _start_stall_watchdog() -> None:
 
 
 def run(backend: str, use_layerwise: bool) -> None:
-    """Run one A/B scenario; see the per-backend test files for parametrize."""
+    """Run one A/B scenario; each per-backend driver file calls this once."""
 
     tier_ssd = use_layerwise
     mode = "layerwise" if use_layerwise else "bulk"
