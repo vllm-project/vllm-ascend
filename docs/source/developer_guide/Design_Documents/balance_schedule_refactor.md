@@ -1,4 +1,4 @@
-# Balance Schedule Refactor
+# Balance Scheduling Refactor
 
 !!! warning "Balance scheduling sunset"
 

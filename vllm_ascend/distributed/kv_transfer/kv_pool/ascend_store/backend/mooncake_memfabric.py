@@ -71,6 +71,10 @@ class MooncakeMemFabricBackend(MooncakeBackend):
             if result != 0:
                 raise RuntimeError(f"Closing the MemFabric Store failed: {result}")
 
+    def release_for_recovery(self) -> None:
+        """Unregister MemFabric buffers and close the store before a rebuild."""
+        self.close()
+
     def _transfer(
         self,
         keys: list[str],
@@ -100,7 +104,8 @@ class MooncakeMemFabricBackend(MooncakeBackend):
             os._exit(1)
         return values
 
-    def put(self, keys, addrs, sizes, *, memory_location: MemoryLocation | None = None) -> list[bool]:
+    def put(self, keys, addrs, sizes, session_ids=None, *, memory_location: MemoryLocation | None = None) -> list[bool]:
+        # session_ids (per-key session affinity) is a MemCache-only placement hint.
         values = self._transfer(keys, addrs, sizes, put=True)
         return [True] * len(values)
 

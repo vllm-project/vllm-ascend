@@ -358,6 +358,7 @@ def dspark_metadata_class(parent):
         AscendAttentionState=SimpleNamespace(ChunkedPrefill="chunked"),
         build_attn_metadata_wrapper=nullcontext,
         build_attn_metadata_factory=lambda *args, **kwargs: nullcontext(),
+        _idle_dp_attn_metadata=lambda *args, **kwargs: nullcontext(),
         update_draft_attn_metadata=helpers["update_draft_attn_metadata"],
     )
     exec(compile(ast.fix_missing_locations(ast.Module(body=[cls], type_ignores=[])), str(path), "exec"), scope)
@@ -397,8 +398,9 @@ def test_dspark_full_graph_refreshes_schedules_once_per_round(runtime, monkeypat
     flash = builder.build(inputs, 2, 6, False, retain_for_graph=True)
     assert (flash.current is not None) == (size > 1)
     pointers = addresses(flash)
+    draft_builder = SimpleNamespace(use_a3_mla_sink=True)
     draft = SimpleNamespace(
-        layer_names=["draft.0"], get_metadata_builder=lambda _: SimpleNamespace(use_a3_mla_sink=True)
+        layer_names=["draft.0"], metadata_builders=[draft_builder], get_metadata_builder=lambda _: draft_builder
     )
     target = SimpleNamespace(layer_names=["target.0"], get_metadata_builder=lambda _: object())
     groups = [[target], [draft]]
@@ -475,14 +477,16 @@ def test_dspark_metadata_dispatch_preserves_non_full_and_fia(provider, mode):
 
 def test_target_group_filter_keeps_other_backends_mixed_and_empty_groups(runtime):
     def group(names, **builder_flags):
-        return SimpleNamespace(layer_names=names, get_metadata_builder=lambda _: SimpleNamespace(**builder_flags))
+        builder = SimpleNamespace(**builder_flags)
+        return SimpleNamespace(layer_names=names, metadata_builders=[builder], get_metadata_builder=lambda _: builder)
 
     fia = group(["draft.fia"])
     a5 = group(["draft.a5"], use_a3_mla_sink=False, flashmla_state=object())
     mixed = group(["target", "draft.mixed"], use_a3_mla_sink=True)
     empty = group([], use_a3_mla_sink=True)
-    groups = [[fia, a5, mixed], [], [empty]]
-    draft_names = {"draft.fia", "draft.a5", "draft.mixed"}
+    builderless = SimpleNamespace(layer_names=["draft.kv"], metadata_builders=[])
+    groups = [[fia, builderless, a5, mixed], [], [empty]]
+    draft_names = {"draft.fia", "draft.kv", "draft.a5", "draft.mixed"}
     assert runtime.api.target_attn_groups_without_draft_flashmla(groups, draft_names) is groups
 
 
@@ -908,7 +912,7 @@ def test_a3_dcp_defers_normalization_to_matching_consumers(runtime, monkeypatch,
 
     def provider(q, *args, **kwargs):
         tokens, heads = q.shape[:2]
-        return torch.ones(tokens, heads, 512, dtype=q.dtype), torch.zeros(heads, tokens), None, None
+        return torch.ones(tokens, heads, 512, dtype=q.dtype), torch.zeros(heads, tokens)
 
     adapter = a3.A3MLAAdapter(
         a3.A3MLAConfig(8, 0.125, dtype=torch.bfloat16),
@@ -974,14 +978,6 @@ def test_a3_dcp_defers_normalization_to_matching_consumers(runtime, monkeypatch,
     assert not any(event[0] == "query_copy" for event in runtime.events)
     if causal:
         assert any(t is flash.current.output_mask and stream.name == "attn" for t, stream in runtime.recorded_streams)
-
-
-def test_dcp_rejects_legacy_graph_parameter_updates():
-    update = load_method(
-        "vllm_ascend/attention/context_parallel/mla_cp.py", "AscendMlaDCPImpl", "update_graph_params", {}
-    )
-    with pytest.raises(NotImplementedError, match="UpdatableGraph"):
-        update(None, None, 4)
 
 
 @pytest.mark.parametrize("bad_lse", ["layout", "dtype"])

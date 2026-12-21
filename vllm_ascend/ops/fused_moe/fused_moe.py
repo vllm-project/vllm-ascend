@@ -30,12 +30,15 @@ from vllm.distributed import (
 from vllm.forward_context import ForwardContext
 from vllm.model_executor.layers.fused_moe import FusedMoEConfig, FusedMoERouter
 from vllm.model_executor.layers.fused_moe.layer import MoERunner
+from vllm.model_executor.layers.fused_moe.router.zero_expert_router import ZeroExpertRouter
 from vllm.model_executor.layers.fused_moe.runner.moe_runner import _moe_forward_shared, _unpack, get_layer_from_name
 from vllm.triton_utils import HAS_TRITON
 from vllm.utils.torch_utils import direct_register_custom_op
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType, get_moe_comm_type_for_layer
+from vllm_ascend.device.device_config import get_ascend_device_type
+from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_mc2_group
 from vllm_ascend.ops.fused_moe.dataclass.shared_experts import PreparedSharedExpertInput, RoutedMoEMilestones
@@ -48,8 +51,9 @@ from vllm_ascend.ops.fused_moe.shared_experts import (
     PreparedSharedExpertExecution,
     SharedExpertParallelMode,
     SubmittedSharedExpertGateUp,
+    shared_expert_gate_add_is_local,
 )
-from vllm_ascend.utils import super_kernel_scope, vllm_version_is
+from vllm_ascend.utils import super_kernel_scope
 
 
 def _ascend_moe_forward_shared_sp_fake(
@@ -156,15 +160,12 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         divide_shared_output_in_fp16=False,
         routed_scale_mode=None,
     ):
-        scaling_kwargs = {}
-        if not vllm_version_is("0.34.0"):
-            from vllm.model_executor.layers.fused_moe.config import RoutedScaleMode
+        from vllm.model_executor.layers.fused_moe.config import RoutedScaleMode
 
-            if routed_scale_mode is None:
-                routed_scale_mode = (
-                    RoutedScaleMode.OUTPUT_FP16_GUARD if divide_shared_output_in_fp16 else RoutedScaleMode.ROUTER
-                )
-            scaling_kwargs["routed_scale_mode"] = routed_scale_mode
+        if routed_scale_mode is None:
+            routed_scale_mode = (
+                RoutedScaleMode.OUTPUT_FP16_GUARD if divide_shared_output_in_fp16 else RoutedScaleMode.ROUTER
+            )
         super().__init__(
             layer_name,
             moe_config,
@@ -177,7 +178,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
             routed_input_transform,
             routed_output_transform,
             routed_scaling_factor,
-            **scaling_kwargs,
+            routed_scale_mode=routed_scale_mode,
         )
         self._gate = gate
         self.hidden_size = moe_config.hidden_dim
@@ -279,9 +280,10 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         input_ids: torch.Tensor | None = None,
         shared_experts_input: torch.Tensor | None = None,
         *,
-        prequantized_mx: tuple[torch.Tensor, torch.Tensor] | None = None,
+        prequantized_mx: tuple[torch.Tensor, ...] | None = None,
         image_token_mask: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+        can_defer_add: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Mirror of upstream ``MoERunner.forward`` (this class is instantiated
         through the OOT PluggableLayer dispatch of ``MoERunner``).
 
@@ -292,10 +294,12 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         form; see that method for the details. Every other step, including the
         runtime-aware reduction hooks (#16550), is inherited unchanged.
 
-        Future plan: once the aclnnAdd_AddAiCore_Add kernel is available via
-        the superkernel integration, the graph modes can use the plain add too
-        and this override can be dropped entirely.
+        With ``can_defer_add``, a caller that can consume both outputs may
+        receive ``(shared, routed)`` instead. The pair must be ready to add
+        and match the original input's shape and dtype with contiguous layout.
+        Callers must also handle the combined tensor when deferral is unsafe.
         """
+        defer_add_input = hidden_states if can_defer_add else None
         # Apply transform for routed experts (e.g., latent projection for
         # latent MoE). When the caller pre-applies the routed input transform
         # outside the runner (e.g. to overlap it on a separate stream), it
@@ -356,9 +360,9 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         # Extract outputs from result
         shared_output, fused_output = _unpack(result)
 
-        if self._megamoe_shared_expert_fused:
-            # MegaMoe already combined the shared contribution into
-            # fused_output, and the forward_impl returned shared_out=None.
+        if self._megamoe_shared_expert_fused or self._shared_gate_add_enabled:
+            # The selected kernel already combined the shared contribution
+            # into fused_output, and forward_impl returned shared_out=None.
             # Force None here too so Dynamo specializes the skip-branch:
             # the _forward_entry custom op's fake impl declares a tensor
             # output, so without this the compiled graph bakes in the
@@ -369,7 +373,12 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         if og_hidden_dim_pre_xform is not None:
             fused_output = fused_output[..., :og_hidden_dim_pre_xform]
 
-        fused_output_is_reduced = self._fused_output_is_reduced
+        # Sharded gate/add performs any missing routed TP reduction inside
+        # the opaque forward entry, before mixing complete shared values.
+        fused_output_is_reduced = self._fused_output_is_reduced or (
+            self._shared_gate_add_enabled
+            and self._get_shared_expert_parallel_mode() is SharedExpertParallelMode.SHARED_EXPERT_DATA_PARALLEL_ONLY
+        )
 
         # Latent routed output has to be reduced before output transform,
         # because the transform may include non-linear normalization.
@@ -382,13 +391,31 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         # See note above re: the two all-reduce points.
         shared_output = self._maybe_reduce_shared_expert_output(shared_output, fused_output_is_reduced)
 
-        result = self._maybe_fused_muls_add(shared_output, fused_output)
+        # The caller may replace the tail add only when there is no work
+        # that must consume the combined expert result here.
+        if defer_add_input is not None and (
+            not self._plain_tail_add
+            or self._needs_final_output_reduction()
+            or isinstance(self.router, ZeroExpertRouter)
+            or (og_hidden_dim_post_xform is not None and 0 < og_hidden_dim_post_xform < defer_add_input.shape[-1])
+        ):
+            defer_add_input = None
+
+        result = self._maybe_fused_muls_add(shared_output, fused_output, defer_add_input=defer_add_input)
+        if isinstance(result, tuple):
+            return result
 
         result = self._maybe_reduce_final_output(result, og_hidden_dim_post_xform, fused_output_is_reduced)
 
         return self._maybe_add_zero_expert_output(result)
 
-    def _maybe_fused_muls_add(self, shared_output: torch.Tensor | None, fused_output: torch.Tensor) -> torch.Tensor:
+    def _maybe_fused_muls_add(
+        self,
+        shared_output: torch.Tensor | None,
+        fused_output: torch.Tensor,
+        *,
+        defer_add_input: torch.Tensor | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Combine expert outputs, using fused scale/add where supported."""
         # When MegaMoe fused the shared expert, the factor was already handed
         # to the gating kernel by ``_sync_router_routed_scaling_factor`` and
@@ -411,6 +438,15 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
             result = self.apply_routed_output_transform(fused_output, residual=shared_output)
         else:
             fused_output = self.apply_routed_output_transform(fused_output)
+            if (
+                defer_add_input is not None
+                and shared_output is not None
+                and shared_output.dtype == fused_output.dtype == defer_add_input.dtype
+                and shared_output.shape == fused_output.shape == defer_add_input.shape
+                and shared_output.is_contiguous()
+                and fused_output.is_contiguous()
+            ):
+                return shared_output, fused_output
             result = (
                 fused_output
                 if shared_output is None
@@ -469,6 +505,28 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         return torch._foreach_add([shared_output], [fused_output])[0]
 
     @property
+    def _shared_gate_add_enabled(self) -> bool:
+        shared = getattr(self, "ascend_shared_experts", None)
+        return (
+            shared is not None
+            and not self._megamoe_shared_expert_fused
+            and self._plain_tail_add
+            and (
+                shared_expert_gate_add_is_local(
+                    shared.parallel_mode(), getattr(getattr(self.moe_config, "tp_group", None), "world_size", 0)
+                )
+                or (
+                    shared.parallel_mode() is SharedExpertParallelMode.SHARED_EXPERT_DATA_PARALLEL_ONLY
+                    and get_ascend_device_type() is AscendDeviceType.A5
+                )
+            )
+            and getattr(shared.layer, "expert_gate", None) is not None
+            and self.routed_scaling_factor == 1
+            and self.routed_output_transform is None
+            and self.moe_config.hidden_dim_unpadded in (0, self.moe_config.hidden_dim)
+        )
+
+    @property
     def is_internal_router(self) -> bool:
         # main (cdc4824a21): vllm#51838 removed the gate branch in
         # DeepseekV2MoE.forward, always passing router_logits=hidden_states.
@@ -506,6 +564,14 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
             and not self.routed_experts.enable_npugraph_ex_static_kernel
             and self.routed_output_transform is not None
             and not self.is_internal_router
+        )
+
+    @property
+    def _shared_gate_add_returns_reduced_output(self) -> bool:
+        """The opaque shard fusion already joined a complete routed result."""
+        return (
+            self._shared_gate_add_enabled
+            and self._get_shared_expert_parallel_mode() is SharedExpertParallelMode.SHARED_EXPERT_DATA_PARALLEL_ONLY
         )
 
     @property
@@ -595,20 +661,21 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
             return fused_output, True
         return fused_output, fused_output_is_reduced
 
+    def _needs_final_output_reduction(self) -> bool:
+        # Keep this policy static across graph capture and replay.
+        return (
+            not self.moe_config.is_sequence_parallel
+            and not self._should_reduce_routed_before_combine()
+            and self.moe_config.tp_group.world_size > 1
+        )
+
     def _maybe_reduce_final_output(  # type: ignore[misc]
         self,
         states: torch.Tensor,
         trunc_size: int | None,
         output_is_reduced: bool | None = None,
     ) -> torch.Tensor:
-        # Do not branch on output_is_reduced: it can describe the tracing
-        # batch rather than the batch replaying this graph. Early reduction
-        # and sequence parallelism are static properties of the layer.
-        if (
-            not self.moe_config.is_sequence_parallel
-            and not self._should_reduce_routed_before_combine()
-            and self.moe_config.tp_group.world_size > 1
-        ):
+        if self._needs_final_output_reduction():
             torch.ops.vllm.maybe_all_reduce_tensor_model_parallel(states, self.layer_name)
         if trunc_size is not None and trunc_size > 0:
             return states[..., :trunc_size]
@@ -764,7 +831,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         shared_experts_input: torch.Tensor | None,
         input_ids: torch.Tensor | None = None,
         *,
-        prequantized_mx: tuple[torch.Tensor, torch.Tensor] | None = None,
+        prequantized_mx: tuple[torch.Tensor, ...] | None = None,
         image_token_mask: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         multistream_overlap = getattr(self.ascend_shared_experts, "multistream_overlap", False)
@@ -838,6 +905,31 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
             if prepared_shared_input.is_gathered:
                 milestones.routed_finalize_done = torch.npu.current_stream().record_event()
 
+            fuse_gate_add = self._shared_gate_add_enabled
+            if (
+                fuse_gate_add
+                and self.ascend_shared_experts.parallel_mode()
+                is SharedExpertParallelMode.SHARED_EXPERT_DATA_PARALLEL_ONLY
+                and not self._fused_output_is_reduced
+            ):
+                # forward_impl queued routed work on the current stream, so
+                # keep its reduction on that producer stream as well. Shared
+                # Gate-Up is already queued on its own stream; forward records
+                # routed_ready after this reduction and only the gate/add tail
+                # waits for it. Do not move the reduction to the shared stream.
+                # ALLGATHER returns TP-partial routed values, which must be
+                # reduced before adding complete replicated shared values.
+                routed_out = tensor_model_parallel_all_reduce(routed_out)
+
+            gate_add_kwargs = {}
+            if fuse_gate_add:
+                gate_add_kwargs["routed_output"] = routed_out
+                if (
+                    self.ascend_shared_experts.parallel_mode()
+                    is SharedExpertParallelMode.SHARED_EXPERT_DATA_PARALLEL_ONLY
+                ):
+                    gate_add_kwargs["routed_output_is_reduced"] = True
+
             if self._megamoe_shared_expert_fused:
                 # The shared expert GMM1 + activation + GMM2 runs inside the
                 # MegaMoe operator on the routed stream, so its contribution
@@ -849,6 +941,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                     prepared_shared_input,
                     milestones,
                     defer_output_wait=defer_shared_output_wait,
+                    **gate_add_kwargs,
                 )
             else:
                 shared_out = self.ascend_shared_experts.forward(
@@ -856,9 +949,12 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                     milestones,
                     defer_output_wait=defer_shared_output_wait,
                     submitted_gate_up=submitted_gate_up,
+                    **gate_add_kwargs,
                 )
             if latent_width is not None:
                 routed_out = routed_out[..., :latent_width]
+            if fuse_gate_add:
+                return None, shared_out
             return shared_out, routed_out
 
     def _try_forward_latent_moe_overlap(
