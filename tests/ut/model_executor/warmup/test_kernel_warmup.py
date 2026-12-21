@@ -169,22 +169,74 @@ def _make_rows_group(ratio):
 
 
 @pytest.mark.parametrize("enabled", [False, True])
+@patch.object(kw, "HAS_TRITON", True)
 def test_paged_mqa_rows_respects_jit_warmup(enabled):
-    from vllm_ascend.ops.triton import paged_mqa_rows as rows
+    from vllm_ascend.ops.triton.paged_mqa_rows import _ROWS, register_paged_mqa_rows_warmup
 
     worker, registry = _make_worker(enable_jit_warmup=enabled)
-    worker.model_runner.attn_groups = [[_make_rows_group(1)]]
-    registry.warmup = MagicMock()
+    runner = worker.model_runner
+    runner.vllm_config.scheduler_config.max_num_seqs = 16
+    runner.vllm_config.model_config.hf_text_config = SimpleNamespace(index_topk=512)
+    runner.attn_groups = [[_make_rows_group(1)], [_make_rows_group(2)]]
+    table = torch.empty((16, 8192), dtype=torch.int32)
+    runner.block_tables = SimpleNamespace(input_block_tables=[table, table])
+
+    def check_before_compile():
+        layouts = registry._registrations[_ROWS]
+        assert len(layouts) == 2
+        keys = {key for args, kwargs in layouts for key in _ROWS.get_warmup_keys(*args, **kwargs)}
+        assert len(keys) == 13
+
     with (
-        patch.object(kw, "HAS_TRITON", True),
-        patch.object(rows, "register_paged_mqa_rows_warmup") as register,
+        patch("vllm_ascend.utils.use_deepselect_indexer", return_value=True),
+        patch.object(kw, "_register_dspark_swa_indices_warmup", return_value=0),
+        patch.object(registry, "warmup", side_effect=check_before_compile) as compile_kernels,
     ):
+        register_paged_mqa_rows_warmup(runner)
+        assert _ROWS not in registry._registrations
         kw.kernel_warmup(worker)
-    if enabled:
-        register.assert_called_once_with(worker.model_runner)
-    else:
-        register.assert_not_called()
-        registry.warmup.assert_not_called()
+    assert compile_kernels.call_count == int(enabled)
+    assert (_ROWS in registry._registrations) == enabled
+
+
+@pytest.mark.parametrize(
+    ("requests", "tokens", "decode", "block"), [(3, 7, False, 16), (17, 40, False, 32), (3, 40, True, 4)]
+)
+def test_paged_mqa_rows_shared_launcher(requests, tokens, decode, block):
+    from vllm_ascend.ops.triton.paged_mqa_rows import _ROWS, _paged_mqa_rows_kernel, build_mqa_rows
+
+    positions = torch.arange(tokens, dtype=torch.int64)
+    slots = torch.arange(tokens, dtype=torch.int64) if decode else None
+    lengths = torch.empty(tokens, dtype=torch.int32) if decode else None
+    metadata = SimpleNamespace(
+        num_reqs=requests,
+        query_start_loc=torch.arange(requests + 1, dtype=torch.int32),
+        cache_seq_lens=torch.ones(requests, dtype=torch.int32),
+        block_table=torch.empty((requests, 12), dtype=torch.int32)[:, :9],
+    )
+    kernel_fn = getattr(_paged_mqa_rows_kernel, "fn", _paged_mqa_rows_kernel)
+    names = inspect.signature(kernel_fn).parameters
+    with patch.object(_ROWS, "launch") as launch:
+        visible, owners, pages = build_mqa_rows(positions, slots, metadata, 32, lengths, 1, 128, row_offset=8)
+        (grid, runtime), _ = launch.call_args.args
+        key = _ROWS.dispatch(requests, 9, 12, 32, 1, 128, decode, decode)
+        _ROWS(**_ROWS.warmup_inputs(key))
+        (_, warm), _ = launch.call_args.args
+
+    runtime = dict(zip(names, runtime, strict=True))
+    warm = dict(zip(names, warm, strict=True))
+    assert grid == (min(tokens, 32),)
+    assert runtime["tokens"] == tokens and runtime["requests"] == requests and runtime["row_offset"] == 8
+    assert runtime["query_start_loc"] is metadata.query_start_loc
+    assert runtime["positions"] is positions
+    assert runtime["used"] is metadata.cache_seq_lens
+    assert runtime["request_pages"] is metadata.block_table
+    assert runtime["owners"] is owners and runtime["visible"] is visible and runtime["row_pages"] is pages
+    assert runtime["slots"] is (slots if decode else positions)
+    assert runtime["lengths"] is (lengths if decode else visible)
+    assert runtime["ReqBlock"] == block
+    for name in ("ReqBlock", "Pages", "PageBlock", "PageStride", "TopK", "HasSlots", "HasLengths", "Ratio", "PageRows"):
+        assert runtime[name] == warm[name]
 
 
 @pytest.mark.parametrize(
