@@ -865,8 +865,6 @@ export MMC_LOCAL_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-local-standalone.conf"
 python3 mmc-local-standalone.py
 ```
 
-Wait for the standalone LocalService to print `Successfully initialized Memcache` and verify that it has registered nonzero DRAM capacity before starting vLLM. Check the LocalService log or the MetaService metrics endpoint at `http://<META_SERVICE_IP>:7001` for the registered DRAM size. The provider capacity must be registered before vLLM starts; otherwise vLLM cannot store or load prefixes from the pool.
-
 #### 5.4.2 Start the Prefill Service Group with Pooling
 
 Create `run_p_mmc.sh` on the A3 host. Set `MODEL_PATH`, `MEMCACHE_CONFIG_DIR`, and `NETWORK_CARD_NAME` for the deployment environment. The script below is for P0; adjust `ASCEND_RT_VISIBLE_DEVICES`, `--port`, and `kv_port` for additional Prefill groups.
@@ -907,6 +905,8 @@ export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-pack
 # Parameters required by the Memcache KV Cache Pool.
 export PYTHONHASHSEED=0
 export MMC_LOCAL_CONFIG_PATH="$MEMCACHE_CONFIG_DIR/mmc-local.conf"
+export LD_LIBRARY_PATH="/usr/local/python3.12.13/lib/python3.12/site-packages/memcache_hybrid/lib/memcache_hybrid/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}:/usr/local/lib/"
+export HCCL_IF_BASE_PORT=61000
 export ACL_OP_INIT_MODE=1
 export ASCEND_ENABLE_USE_FABRIC_MEM=1
 
@@ -998,6 +998,8 @@ export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-pack
 # Parameters required by the Memcache KV Cache Pool.
 export PYTHONHASHSEED=0
 export MMC_LOCAL_CONFIG_PATH="$MEMCACHE_CONFIG_DIR/mmc-local.conf"
+export LD_LIBRARY_PATH="/usr/local/python3.12.13/lib/python3.12/site-packages/memcache_hybrid/lib/memcache_hybrid/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}:/usr/local/lib/"
+export HCCL_IF_BASE_PORT=61000
 export ACL_OP_INIT_MODE=1
 export ASCEND_ENABLE_USE_FABRIC_MEM=1
 
@@ -1072,44 +1074,18 @@ python load_balance_proxy_server_example.py \
 
 Send client requests to `http://<HOST_IP>:8199`.
 
-#### 5.4.5 Pool-Hit Verification {: #545-pool-hit-verification }
+#### 5.4.5 Key Parameter Descriptions
 
-After the proxy is running, verify that the Memcache pool is populated and hit:
-
-1. Check the Prefill and Decode `/health` endpoints on their HTTP ports (`8081` and `8088`). Once both respond successfully, send a short generation request through the proxy to confirm the basic PD data path.
-
-2. Send a long prompt to model `qwen3.8` through the proxy. Wait for the Prefill logs to confirm that the prefix has been saved to MemCache.
-
-    ```bash
-    curl http://<HOST_IP>:8199/v1/completions \
-        -H "Content-Type: application/json" \
-        -d '{
-            "model": "qwen3.8",
-            "prompt": "<LONG_SHARED_PREFIX> <SUFFIX_A>",
-            "max_tokens": 32,
-            "temperature": 0
-        }'
-    ```
-
-3. Clear the local NPU prefix cache by sending the following request directly to Prefill. Replace `<PREFILL_IP>` with the Prefill service IP. `reset_external=false` preserves the stored prefix in the shared DRAM pool.
-
-    ```bash
-    curl --noproxy '*' --fail --silent --show-error -X POST \
-        'http://<PREFILL_IP>:8081/reset_prefix_cache?reset_external=false'
-    ```
-
-4. After the reset succeeds, send another request through the proxy with the same long token prefix and a different suffix. Verify that the request returns generated text, the Prefill logs report positive `kvpool hit tokens` and `need to load` counts, and the MemCache logs show a successful read.
-
-    ```bash
-    curl http://<HOST_IP>:8199/v1/completions \
-        -H "Content-Type: application/json" \
-        -d '{
-            "model": "qwen3.8",
-            "prompt": "<LONG_SHARED_PREFIX> <SUFFIX_B>",
-            "max_tokens": 32,
-            "temperature": 0
-        }'
-    ```
+- `MultiConnector` wraps two child connectors: `MooncakeConnectorV1` for P-to-D KV transfer and `AscendStoreConnector` for Memcache pool access. `kv_role` must be `kv_producer` on Prefill and `kv_consumer` on Decode for both children.
+- `AscendStoreConnector` uses `"backend": "memcache"` and `"use_layerwise": false` on both roles. `lookup_rpc_port` identifies the pool namespace; use distinct values for Prefill (`"qwen38_pool_p"`) and Decode (`"qwen38_pool_d"`).
+- Both roles use `--enable-prefix-caching` so that prefix hits can be stored in and loaded from the external pool. This differs from the ordinary PD deployment in [Section 5.2](#52-prefill-decode-disaggregation-atlas-800i-a3), which disables prefix caching.
+- `MMC_LOCAL_CONFIG_PATH` points to the embedded LocalService config used by each vLLM worker. `MMC_META_CONFIG_PATH` points to the MetaService config. Both must use the same MetaService endpoint.
+- `PYTHONHASHSEED=0` ensures deterministic hash behavior for Memcache key routing.
+- `HCCL_IF_BASE_PORT=61000` sets the base port for HCCL intra-node communication. `ACL_OP_INIT_MODE=1` and `ASCEND_ENABLE_USE_FABRIC_MEM=1` are required for the Memcache runtime on A3.
+- The standalone LocalService (`mmc-local-standalone.py`) contributes DRAM to the pool. Start it after MetaService and before vLLM. Adjust `dram.size` in `mmc-local-standalone.conf` to the available host memory.
+- `protocol` is `device_sdma` for intra-node transfer on A3; use `device_rdma` on A2.
+- Prefill uses `--enforce-eager` and `--max-num-batched-tokens 16384`. Decode uses `FULL_DECODE_ONLY` aclgraph, `--max-num-batched-tokens 512`, and `recompute_scheduler_enable: true`.
+- The Mooncake `kv_port` values must match the ordinary PD deployment: `58010` for Prefill and `58080` for Decode. `engine_id` and `kv_buffer_device` are not used with `MultiConnector`.
 
 ### 5.5 Request Forwarding {: #55-request-forwarding }
 
