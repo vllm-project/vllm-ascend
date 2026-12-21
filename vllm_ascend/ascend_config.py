@@ -235,8 +235,8 @@ class StairConfig:
     """Advanced tuning for the MRv2 STAIR policy.
 
     Balance is the reciprocal of the mean max-to-average rank-load ratio.
-    On a single node, a positive rank transfer limit below the number of
-    slots per rank selects incremental exchanges. Risk quantiles, replica
+    A positive rank transfer limit below the number of slots per rank
+    selects incremental exchanges on any topology. Risk quantiles, replica
     search controls and LPT backtracking apply only to global placement.
 
     Attributes:

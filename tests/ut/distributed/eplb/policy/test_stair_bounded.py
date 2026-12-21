@@ -12,9 +12,9 @@ from vllm_ascend.distributed.eplb.policy.stair import StairEplbPolicy
 
 
 class TestStairBoundedPlanning(unittest.TestCase):
-    def _plan(self, current, loads, limit=1, cross_limit=0, counts=None):
-        # All ranks belong to the same node, so even C=0 permits local transfers.
-        nodes: np.ndarray = np.full(len(current), 3, dtype=np.int64)
+    def _plan(self, current, loads, limit=1, cross_limit=0, counts=None, nodes: np.ndarray | None = None):
+        if nodes is None:
+            nodes = np.full(len(current), 3, dtype=np.int64)
         samples = np.atleast_2d(loads)[:, None, :]
         original = current.copy()
         plan = StairEplbPolicy.plan_rebalance(
@@ -74,9 +74,34 @@ class TestStairBoundedPlanning(unittest.TestCase):
 
     def test_small_rank_budget_skips_global_search(self):
         current = np.arange(8).reshape(4, 2)
-        with patch.object(StairEplbPolicy, "incremental_replica_candidates", side_effect=AssertionError):
-            plan, _ = self._plan(current, np.arange(8), limit=1)
-        self.assertLess(plan.imbalance_ratios[0, 2], plan.imbalance_ratios[0, 0])
+        for nodes in (None, np.array([3, 3, 9, 9])):
+            with (
+                self.subTest(nodes=nodes),
+                patch.object(StairEplbPolicy, "incremental_replica_candidates", side_effect=AssertionError),
+            ):
+                plan, _ = self._plan(current, np.arange(8), limit=1, cross_limit=1, nodes=nodes)
+                self.assertLess(plan.imbalance_ratios[0, 2], plan.imbalance_ratios[0, 0])
+
+    def test_cross_node_budget_is_shared_across_pairs_and_passes(self):
+        current = np.arange(16).reshape(4, 4)
+        nodes = np.array([3, 3, 9, 9])
+        loads: np.ndarray = np.repeat([10, 8, 2, 0], 4)
+        # Each pass could swap both pairs across nodes. Once the budget runs
+        # out, the remaining passes can still improve the balance locally.
+        for cross_limit, peak in ((0, 36), (1, 32), (2, 28), (-1, 20)):
+            with self.subTest(cross_limit=cross_limit):
+                plan, _ = self._plan(current, loads, limit=2, cross_limit=cross_limit, nodes=nodes)
+                self.assertAlmostEqual(plan.predicted_mean_ratios[0], peak / 20)
+
+    def test_one_way_copies_use_directional_node_budgets(self):
+        # Rank 0 copies to 1. Rank 3 can then copy to 2 in the reverse direction,
+        # but cannot send from node 3 again or send to node 9 again.
+        current = np.array([[0, 1, 2], [6, 7, 8], [6, 7, 9], [3, 4, 5]])
+        loads = [14, 0, 0, 10, 0, 0, 0, 0, 0, 1]
+        for nodes, senders in (([3, 9, 3, 9], [0, 3]), ([3, 9, 11, 3], [0]), ([3, 9, 9, 11], [0])):
+            with self.subTest(nodes=nodes):
+                plan, remote = self._plan(current, loads, cross_limit=1, nodes=np.array(nodes))
+                np.testing.assert_array_equal(plan.source_rank_ids[0][remote], senders)
 
     def test_tied_swaps_keep_pair_and_slot_order_across_passes(self):
         current = np.arange(20).reshape(5, 4)
@@ -164,7 +189,7 @@ class TestStairBoundedPlanning(unittest.TestCase):
         current = np.array([[0, 1, 2], [3, 4, 0]])
         samples = np.array([[0.0, 1.0, 0.0, 3.0, 16.0]])
         # A finite cross-node limit alone still requires checking migration sources.
-        for rank_limit, cross_limit in ((-1, 0), (-1, 1), (3, -1), (1, 1)):
+        for rank_limit, cross_limit in ((-1, 0), (-1, 1), (3, -1), (3, 1)):
             config = StairConfig(rank_transfer_limit=rank_limit, cross_node_transfer_limit=cross_limit)
             with (
                 self.subTest(rank_limit=rank_limit, cross_limit=cross_limit),

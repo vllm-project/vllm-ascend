@@ -160,6 +160,28 @@ class _MigrationConstraints:
             self.incoming_counts[rank_id] -= 1
 
 
+class _CrossNodeBudget:
+    """Share directional transfer limits across all passes of one candidate."""
+
+    def __init__(self, nodes: np.ndarray, limit: int) -> None:
+        self.nodes = nodes
+        self.limit = limit
+        self.outgoing, self.incoming = np.full((2, int(nodes.max()) + 1), limit)
+        self.local = nodes[:, None] == nodes
+        self.allowed = np.ones_like(self.local)
+
+    def record(self, src: int, dst: int) -> None:
+        a, b = self.nodes[src], self.nodes[dst]
+        if a == b:
+            return
+        self.outgoing[a] -= 1
+        self.incoming[b] -= 1
+        if self.outgoing[a] == 0:
+            self.allowed[self.nodes == a] = self.local[self.nodes == a]
+        if self.incoming[b] == 0:
+            self.allowed[:, self.nodes == b] = self.local[:, self.nodes == b]
+
+
 class _PairSide(NamedTuple):
     rank: int
     experts: np.ndarray
@@ -1472,6 +1494,7 @@ class StairEplbPolicy(AbstractEplbPolicy):
         copies: np.ndarray,
         blocked: np.ndarray,
         redirect: bool,
+        budget: _CrossNodeBudget | None,
     ) -> tuple[bool, bool]:
         """Use disjoint rank pairs. A copy must come from an original, still present slot."""
         target = plan.rank_expert_ids
@@ -1484,9 +1507,17 @@ class StairEplbPolicy(AbstractEplbPolicy):
 
         distances = pair_distances()
         np.fill_diagonal(distances, -np.inf)
+        if budget is not None and budget.limit == 0:
+            distances[~budget.local] = -np.inf
+            budget = None  # Only local pairs remain, so disjoint swaps can run in a batch.
 
         def pairs() -> Iterator[tuple[int, int]]:
             for _ in range(len(loads) // 2):
+                if budget is not None:
+                    # A direct copy needs only one direction. A swap needs both.
+                    allowed = budget.allowed
+                    eligible = allowed | allowed.T if redirect else allowed & allowed.T
+                    distances[~eligible] = -np.inf
                 left, right = np.unravel_index(np.argmax(distances), distances.shape)
                 if distances[left, right] <= 1e-14:
                     break
@@ -1499,9 +1530,11 @@ class StairEplbPolicy(AbstractEplbPolicy):
             plan.source_rank_ids[dst, slot] = src
             plan.source_slot_ids[dst, slot] = src_slot
             blocked[dst, current[src, src_slot]] = True
+            if budget is not None:
+                budget.record(src, dst)
 
-        if not redirect:
-            # Pure swaps cannot affect unpaired ranks. Score all disjoint pairs together.
+        if not redirect and budget is None:
+            # Disjoint swaps are independent unless they share a cross-node budget.
             batch = list(pairs())
             if not batch:
                 return False, False
@@ -1526,18 +1559,22 @@ class StairEplbPolicy(AbstractEplbPolicy):
             a, b = current[left], current[right]
             valid_a = (a == target[left]) & ~blocked[right, a]
             valid_b = (b == target[right]) & ~blocked[left, b]
+            if budget is not None:
+                valid_a &= budget.allowed[left, right]
+                valid_b &= budget.allowed[right, left]
             x, y = unit[a], unit[b]
             gains, cross, norm_x, norm_y = cls._swap_gains(x, y, loads[left] - loads[right])
             gains[~valid_a, :] = gains[:, ~valid_b] = -np.inf
             i, j = np.unravel_index(np.argmax(gains), gains.shape)
             # (gain, src, dst, outgoing slot or -1, return slot, retired slot)
             best = (2 * gains[i, j], left, right, i, j, i)
-            lhs = _PairSide(left, a, x, norm_x, valid_a)
-            rhs = _PairSide(right, b, y, norm_y, valid_b)
-            for src, dst, xy in ((lhs, rhs, cross), (rhs, lhs, cross.T)):
-                option = cls._replica_move(src, dst, target, owners, copies, loads, xy)
-                if option is not None and option[0] > best[0]:
-                    best = (option[0], src.rank, dst.rank, *option[1:])
+            if redirect:
+                lhs = _PairSide(left, a, x, norm_x, valid_a)
+                rhs = _PairSide(right, b, y, norm_y, valid_b)
+                for src, dst, xy in ((lhs, rhs, cross), (rhs, lhs, cross.T)):
+                    option = cls._replica_move(src, dst, target, owners, copies, loads, xy)
+                    if option is not None and option[0] > best[0]:
+                        best = (option[0], src.rank, dst.rank, *option[1:])
             score, u, v, i, j, k = best
             if score <= 1e-14:
                 continue
@@ -1572,6 +1609,7 @@ class StairEplbPolicy(AbstractEplbPolicy):
         values: np.ndarray,
         counts: np.ndarray,
         current: np.ndarray,
+        node_ids: np.ndarray,
         config: StairConfig,
     ) -> Iterator[PlacementPlan]:
         """Grow feasible prefixes of disjoint exchanges, retaining a swap-only alternative."""
@@ -1581,16 +1619,21 @@ class StairEplbPolicy(AbstractEplbPolicy):
         scale = np.divide(ranks, total, out=np.zeros_like(total), where=total > 0)
         weights = np.ascontiguousarray(values.T * (scale * np.sqrt(counts / counts.sum())))
         has_extras = current.size > len(copies)
+        limit = min(config.rank_transfer_limit, width)
+        cross_limit = config.cross_node_transfer_limit
+        if cross_limit >= 0:
+            _, node_ids, sizes = np.unique(node_ids, return_inverse=True, return_counts=True)
+            # Each pair uses one rank on either side of a node boundary per pass.
+            if cross_limit >= limit * np.minimum(sizes, ranks - sizes).max():
+                cross_limit = -1
         for redirect in (False, True) if has_extras else (False,):
+            budget = _CrossNodeBudget(node_ids, cross_limit) if cross_limit >= 0 else None
             replicas = copies.copy()
             plan = PlacementPlan(current.copy(), *np.indices(current.shape))
             blocked = np.zeros((ranks, len(copies)), dtype=bool)
             blocked[plan.source_rank_ids, current] = True
-            limit = min(config.rank_transfer_limit, width)
-            if has_extras and not redirect:
-                limit = 1
-            for depth in range(limit):
-                moved, redirected = cls._exchange_pairs(current, plan, weights, replicas, blocked, redirect)
+            for depth in range(1 if has_extras and not redirect else limit):
+                moved, redirected = cls._exchange_pairs(current, plan, weights, replicas, blocked, redirect, budget)
                 if not moved:
                     break
                 yield PlacementPlan(
@@ -1613,9 +1656,8 @@ class StairEplbPolicy(AbstractEplbPolicy):
         """Yield aligned targets and their sources. Batched LPT defers source selection."""
         num_ranks, slots_per_rank = current_placement.shape
         if bounded:
-            for plan in cls._bounded_candidates(
-                np.asarray(load_samples, dtype=np.float64), np.asarray(sample_counts), current_placement, config
-            ):
+            values = np.asarray(load_samples, dtype=np.float64)
+            for plan in cls._bounded_candidates(values, np.asarray(sample_counts), current_placement, node_ids, config):
                 yield plan.rank_expert_ids, plan
             if config.rank_transfer_limit < slots_per_rank:
                 return
@@ -1697,10 +1739,10 @@ class StairEplbPolicy(AbstractEplbPolicy):
         Ties minimize cross-node migrations, same-node remote migrations,
         target expert IDs, source rank IDs, then source slot IDs. Return ``None``
         when no candidate is accepted or the winner keeps the current placement.
-        A finite single-node budget requires a strict mean improvement.
+        A positive rank limit requires a strict mean improvement.
         Incremental exchanges use all time bins, and the top global replica
-        candidates are also evaluated if the budget covers all slots. Multi-node and
-        unlimited configurations use LPT. Only unlimited budgets allow batched placement.
+        candidates are also evaluated if the budget covers all slots. An unlimited
+        rank budget uses LPT. Batched LPT requires both limits to be unlimited.
         """
         current_placement = np.asarray(current_rank_expert_ids)
         if current_imbalance is None:
@@ -1715,7 +1757,7 @@ class StairEplbPolicy(AbstractEplbPolicy):
             config.cross_node_transfer_limit,
             config.placement_search_backtrack_limit,
         )
-        bounded = config.rank_transfer_limit > 0 and bool(np.all(node_ids == node_ids[0]))
+        bounded = config.rank_transfer_limit > 0
         accepted: list[tuple[PlacementImbalance, np.ndarray, PlacementPlan | None]] = []
         for aligned_ids, placement in cls._placement_candidates(
             load_samples, sample_counts, current_placement, node_ids, config, bounded=bounded
