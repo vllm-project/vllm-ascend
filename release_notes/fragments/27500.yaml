@@ -5,3 +5,5 @@ entries:
       DFlash decode with RecoverSSM and aligned prefix caching can reuse the
       request layout across compatible GDN groups. Eligible colocated Qwen
       MoE workloads can overlap target state updates with draft generation.
+      Seven-draft GDN verification can read Q, K and V directly from packed
+      convolution output on compatible pure decode batches.

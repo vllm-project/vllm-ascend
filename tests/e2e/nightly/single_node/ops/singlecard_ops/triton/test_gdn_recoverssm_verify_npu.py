@@ -42,6 +42,28 @@ def test_accuracy_gates(dtype, record_property):
         check_accuracy(actual, expected, record_property, "outlier")
 
 
+def test_seven_drafts_packed_verify_matches_dense(npu):
+    hk, hv, dim, window = 16, 32, 128, 8
+    tokens = 2 * window
+    layer, _ = packed_layer(npu, 3, hk, hv, dim, dim, window, torch.float32, True)
+    inputs = model_inputs(npu, tokens, hk, hv, dim, dim)
+    offsets = torch.tensor([0, window, tokens], dtype=torch.int32, device=npu)
+    pages = torch.tensor([1, 2], dtype=torch.int32, device=npu)
+    replay = layer.kv_cache[2]
+    replay.zero_()
+    dense = (*inputs[:4], *(x.contiguous() for x in inputs[4:]))
+    expected = verify(dense, layer, offsets, pages, window)
+    expected_replay = replay.clone()
+    replay.zero_()
+    storage = torch.full((1, tokens + 2, hv, dim), 17, dtype=inputs[-1].dtype, device=npu)
+    out = storage[:, 1:-1]
+    actual = verify(inputs, layer, offsets, pages, window, out=out)
+    assert actual is out
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    torch.testing.assert_close(replay, expected_replay, rtol=0, atol=0)
+    assert (storage[:, 0] == 17).all() and (storage[:, -1] == 17).all()
+
+
 def test_verify_preserves_head_padding(npu, record_property):
     hk, hv, key, value, spec_query_len = 4, 8, 128, 128, 3
     layer, checkpoint_storage, replay_storage = padded_layer(npu, hv, key, value, spec_query_len)
