@@ -1034,7 +1034,22 @@ class AscendModelSlimConfig(QuantizationConfig):
             # Install the ModelSlim-specific loader now so every subsequently
             # registered MoE parameter receives the mapped loader.
             layer.weight_loader = _make_modelslim_moe_weight_loader(layer.weight_loader)
-            scheme = create_scheme_for_layer(quant_type, prefix, "moe")
+            text_config = getattr(vllm_config.model_config, "hf_text_config", None)
+            if (
+                quant_type == "W4A4_MXFP4"
+                and model_type in ("qwen4_exp", "qwen4_moe", "qwen4_exp_mtp", "qwen4_moe_mtp")
+                and getattr(vllm_config.cache_config, "cache_dtype", None) == "mxfp4"
+                and getattr(text_config, "hidden_size", None) == 2048
+                and getattr(text_config, "moe_intermediate_size", None) == 512
+                and vllm_config.parallel_config.tensor_parallel_size == 1
+                and not vllm_config.parallel_config.enable_expert_parallel
+            ):
+                from vllm_ascend.models.qwen4_exp.modelslim_moe import Qwen4ModelSlimMXFP4MoE
+
+                scheme = Qwen4ModelSlimMXFP4MoE()
+                logger.info_once("Qwen4 C4 routed experts use ModelSlim MXFP4 minmax and ties-away at both inputs.")
+            else:
+                scheme = create_scheme_for_layer(quant_type, prefix, "moe")
             logger.debug("Select AscendFusedMoEMethod for %s (layer=%s)", prefix, "FusedMoE")
             return AscendFusedMoEMethod(scheme, layer.moe_config)
         elif isinstance(layer, VocabParallelEmbedding):

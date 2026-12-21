@@ -259,6 +259,50 @@ class TestAscendModelSlimConfig(TestBase):
             return_success=True,
         )
 
+    def test_qwen4_c4_local_expert_scheme(self):
+        from vllm_ascend.models.qwen4_exp.modelslim_moe import Qwen4ModelSlimMXFP4MoE
+        from vllm_ascend.quantization.methods.w4a4.w4a4_mxfp4 import AscendW4A4MXFP4DynamicFusedMoEMethod
+
+        def select(model="qwen4_exp", cache="mxfp4", hidden=2048, intermediate=512, tp=1, ep=False):
+            config = MagicMock()
+            config.model_config.hf_config.model_type = model
+            config.model_config.hf_text_config = SimpleNamespace(hidden_size=hidden, moe_intermediate_size=intermediate)
+            config.cache_config.cache_dtype = cache
+            config.parallel_config.tensor_parallel_size = tp
+            config.parallel_config.enable_expert_parallel = ep
+            config.quant_config.quant_description = {}
+            layer = RoutedExperts.__new__(RoutedExperts)
+            torch.nn.Module.__init__(layer)
+            layer.moe_config = MagicMock()
+            layer.weight_loader = MagicMock()
+            with (
+                patch("vllm_ascend.quantization.configs.modelslim_config.get_current_vllm_config", return_value=config),
+                patch(
+                    "vllm_ascend.quantization.configs.modelslim_config.get_quant_type_for_layer",
+                    return_value="W4A4_MXFP4",
+                ),
+                patch("vllm_ascend.quantization.methods.w4a4.w4a4_mxfp4.get_current_vllm_config", return_value=config),
+                patch("vllm_ascend.quantization.methods.base.get_current_hardware_profile") as profile,
+            ):
+                profile.return_value.supports_weight_format.return_value = True
+                return self.ascend_config.get_quant_method(layer, "model.layers.0.mlp.experts").quant_method
+
+        for model in ("qwen4_exp", "qwen4_moe", "qwen4_exp_mtp", "qwen4_moe_mtp"):
+            with self.subTest(model=model):
+                self.assertIsInstance(select(model=model), Qwen4ModelSlimMXFP4MoE)
+
+        # The specialized scheme subclasses the default, so check the exact fallback type.
+        for case in (
+            {"cache": "mxfp8"},
+            {"model": "other"},
+            {"hidden": 2560},
+            {"intermediate": 640},
+            {"tp": 2},
+            {"ep": True},
+        ):
+            with self.subTest(**case):
+                self.assertIs(type(select(**case)), AscendW4A4MXFP4DynamicFusedMoEMethod)
+
     def test_get_quant_method_for_moe_installs_modelslim_weight_loader(self):
         layer = RoutedExperts.__new__(RoutedExperts)
         torch.nn.Module.__init__(layer)
