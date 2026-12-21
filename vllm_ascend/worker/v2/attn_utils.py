@@ -60,6 +60,10 @@ from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 from vllm.v1.worker.utils import AttentionGroup, select_common_block_size
 
 from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.attention.attention_c4_mxfp import (
+    AscendC4MXFPAttentionBackend,
+    mxfp4_cache_views_for_spec,
+)
 from vllm_ascend.attention.attention_c8_mxfp import mxfp_cache_views_for_spec
 from vllm_ascend.attention.attention_int8_gqa import qfa_int8_cache_spec, qfa_int8_paged_cache_views
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
@@ -103,6 +107,7 @@ from vllm_ascend.utils import (
     calc_split_factor,
     enable_sfa,
     get_kv_cache_tensor_layers,
+    is_c4_mxfp_kv_quant,
     is_c8_mxfp_kv_quant,
     is_hidden_state_cache_spec,
     is_qfa_int8_kv_quant,
@@ -1133,8 +1138,8 @@ def _allocate_kv_cache(
                 if type(layer_spec) is not FullAttentionSpec:
                     kv_cache_raw_tensors[layer_name] = _allocate_int8_cache_tensor(layer_size, alignment, device)
                     continue
-                if is_c8_mxfp_kv_quant(vllm_config):
-                    # One packet-backed allocation holds K, V and both scales.
+                if is_c8_mxfp_kv_quant(vllm_config) or is_c4_mxfp_kv_quant(vllm_config):
+                    # One packet-backed allocation holds K, V and their paged scales.
                     kv_cache_raw_tensors[layer_name] = _allocate_int8_cache_tensor(layer_size, alignment, device)
                     continue
                 if layer_spec.dtype == torch.int8 and is_qfa_int8_kv_quant(vllm_config):
@@ -1782,6 +1787,12 @@ def _reshape_kv_cache_v2(
 
             if isinstance(kv_cache_spec, AscendPackedAttentionSpec):
                 kv_caches[layer_name] = _reshape_packed_attention_cache(
+                    kv_cache_raw_tensors[layer_name], kv_cache_spec, kernel_block_size
+                )
+                continue
+
+            if group.backend is AscendC4MXFPAttentionBackend:
+                kv_caches[layer_name] = mxfp4_cache_views_for_spec(
                     kv_cache_raw_tensors[layer_name], kv_cache_spec, kernel_block_size
                 )
                 continue

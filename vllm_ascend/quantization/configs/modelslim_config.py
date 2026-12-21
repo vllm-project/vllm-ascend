@@ -45,8 +45,10 @@ from vllm.model_executor.models.utils import WeightsMapper
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.utils import (
     ASCEND_QUANTIZATION_METHOD,
+    C4_MXFP_KV_CACHE_DTYPE,
     C8_MXFP_KV_CACHE_DTYPE,
     calc_split_factor,
+    is_c4_mxfp_kv_quant,
     is_hif8_c8_kv_quant,
 )
 
@@ -541,6 +543,7 @@ class AscendModelSlimConfig(QuantizationConfig):
         self.model_type: str | None = None
         self.hf_to_vllm_mapper: WeightsMapper | None = None
         self._mapper_applied = False
+        self.enable_qfa_mxfp_c4_quant: bool = False
         self._add_kvcache_quant_metadata()
 
     @property
@@ -642,16 +645,22 @@ class AscendModelSlimConfig(QuantizationConfig):
         suffix_map: dict[str, str | None] = {}
         regex_map: dict[re.Pattern[str], str | None] = {}
         config = get_current_vllm_config_or_none()
-        # MXFP4 alone does not imply a calibrated V scale. Only claim fa_v.scale
-        # when the checkpoint declares the per-channel static-V recipe.
+        # In-place reload can run without a current vLLM config.
+        use_mxfp4 = self.enable_qfa_mxfp_c4_quant if config is None else is_c4_mxfp_kv_quant(config)
+        # Only claim fa_v.scale for per-channel QSA or dense FA3 checkpoints.
         static_mxfp_v = self.enable_mxfp_c8_quant or (
-            config is not None
-            and config.cache_config.cache_dtype == "mxfp4"
+            use_mxfp4
             and any(
-                key.endswith(".quant_type") and value == _MXFP_C4_LAYER_QUANT_TYPE
+                key.endswith(".quant_type") and value in (_MXFP_C4_LAYER_QUANT_TYPE, "V_MXFP4_PER_CHANNEL")
                 for key, value in self.quant_description.items()
             )
         )
+        if self.enable_qfa_mxfp_c4_quant:
+            from ..methods.kv_cache.mxfp_c4 import C4_CACHE_SUFFIX_MAP
+
+            suffix_map.update(C4_CACHE_SUFFIX_MAP)
+            # Match ModelSlim FP4 before the generic ModelOpt v_scale rule.
+            regex_map[re.compile(r"\.self_attn\.v_proj\.v_scale$")] = ".self_attn.attn.v_cache_scale"
         if self._has_mxfp_c8_recipe and not self.enable_mxfp_c8_quant:
             logger.warning_once(
                 "[quantization] The checkpoint carries an MXFP8 KV recipe, but "
@@ -985,7 +994,14 @@ class AscendModelSlimConfig(QuantizationConfig):
             return AscendLinearMethod(scheme)
 
         elif isinstance(layer, AttentionLayerBase):
-            if self.is_fa_quant_layer(prefix):
+            if getattr(layer, "kv_cache_dtype", None) == C4_MXFP_KV_CACHE_DTYPE and self._is_full_attention_layer(
+                layer
+            ):
+                from ..methods.kv_cache.mxfp_c4 import AscendC4MXFPKVCacheAttentionMethod
+
+                scheme = AscendC4MXFPKVCacheAttentionMethod(self.quant_description, prefix)
+                self.enable_qfa_mxfp_c4_quant = True
+            elif self.is_fa_quant_layer(prefix):
                 fa_quant_type = self.quant_description["fa_quant_type"]
                 scheme = create_scheme_for_layer(fa_quant_type, prefix, "attention")
             elif self.is_indexer_quant_layer(prefix):
