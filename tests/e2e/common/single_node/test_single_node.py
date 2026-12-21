@@ -6,6 +6,7 @@ import shlex
 import subprocess
 import sys
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -15,6 +16,7 @@ import pytest
 import requests
 import vllm
 
+from tests.e2e.common.single_node.hixl_tool import prepare_pd_commands
 from tests.e2e.common.single_node.kv_pool_runtime import (
     create_single_node_kv_pool_manager,
 )
@@ -37,6 +39,7 @@ from tests.e2e.conftest import (
     RemoteEPDServer,
     RemoteOpenAIServer,
     RemotePDServer,
+    _get_pd_server_required_devices,
 )
 from tests.e2e.nightly.scripts.result_postprocess import postprocess_benchmark_results
 from tools.aisbench import run_aisbench_cases
@@ -754,8 +757,14 @@ def _run_benchmarks(config: SingleNodeConfig, port: int) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("config,round_number,round_count", TEST_ROUNDS, ids=[round_id(item) for item in TEST_ROUNDS])
-async def test_single_node(config: SingleNodeConfig, round_number: int, round_count: int) -> None:
+async def test_single_node(config: SingleNodeConfig, round_number: int, round_count: int, tmp_path: Path) -> None:
     with preserve_round(config, round_number, round_count, Path.cwd()):
+        if config.extra_config.get("prepare_hixl_comm_resources"):
+            if config.service_mode != "pd" or any(config.pd_server_envs):
+                raise ValueError("hixl_tool requires PD servers with a shared communication environment")
+            device_count = sum(_get_pd_server_required_devices(cmd) for cmd in config.pd_server_cmds)
+            commands = prepare_pd_commands(tmp_path / "hixl", config.pd_server_cmds, config.envs, device_count)
+            config = replace(config, pd_server_cmds=commands)
         await _run_single_node(config)
 
 
