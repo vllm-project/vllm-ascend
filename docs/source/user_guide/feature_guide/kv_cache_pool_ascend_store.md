@@ -1809,6 +1809,8 @@ Refer to the verification operations in Steps 1-5 of Configuration Examples.
 
 Existing configurations must replace `consumer_is_to_load` with `enable_lookup` and `consumer_is_to_put` with `save_decode_cache`. The latter saves complete Decode KV blocks and fills missing Prefill ancestors when Decode saving starts; it does not save transferred Prefill KV during Prefill. The old options raise an error at startup.
 
+To contribute pool capacity without reading or writing pooled KV on Decode, set the `AscendStoreConnector` role to `kv_consumer`, leave `enable_lookup` and `save_decode_cache` at their default value of `false`, and omit `store_tp_size`. With this configuration, you can use `--no-enable-prefix-caching` on Decode even for hybrid models with Mamba layers. Prefill can still query the pool.
+
 **NOTE:** When using `AscendStoreConnector` together with `MooncakeConnector` (V1) or `MooncakeConnectorV2`, the current TCP port allocations may still overlap ports reserved by other workers or components. This includes V1 worker handshake ports and V2 scheduler control ports. Distinct DP indices do not guarantee disjoint TCP port ranges; check these allocations against worker and component port reservations before deployment. `lookup_rpc_port` only identifies the local IPC endpoint and does not resolve these TCP port conflicts.
 
 ### ASCEND_GLOBAL_RESOURCE_CONFIG

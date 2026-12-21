@@ -259,6 +259,7 @@ def make_worker(
     use_recoverssm=False,
     mamba_copy_funcs=None,
     enforce_eager=False,
+    hybrid_without_prefix=False,
 ):
     module = "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker"
     start_patch(test, f"{module}.get_tensor_model_parallel_rank", return_value=tp_rank)
@@ -321,6 +322,10 @@ def make_worker(
         config.attention_config.indexer_kv_dtype = "auto"
         config.speculative_config = None
     config.additional_config = {"enable_kvpp": use_kvpp}
+    if hybrid_without_prefix:
+        config.kv_transfer_config.kv_connector = "AscendStoreConnector"
+        config.model_config.is_hybrid = True
+        config.cache_config.enable_prefix_caching = False
     config.kv_transfer_config.kv_role = kv_role
     config.kv_transfer_config.kv_connector_extra_config = {
         "backend": "mooncake",
@@ -479,6 +484,77 @@ def test_sync_load_only_reads_pool_suffix_and_tracks_failed_block(hbm_hit_tokens
 
 
 class TestPCPPoolWorker(unittest.TestCase):
+    @patch(
+        "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend."
+        "MooncakeBackend.create_scheduler_client"
+    )
+    def test_capacity_only_hybrid_decode(self, _client):
+        for block_size, hash_size in ((1792, 989184), (1536, 430080)):
+            with self.subTest(block_size=block_size):
+                attention = FullAttentionSpec(block_size=block_size, num_kv_heads=1, head_size=4, dtype=torch.bfloat16)
+                state = LegacyMambaSpec(
+                    block_size=hash_size, shapes=((4,),), dtypes=(torch.float32,), mamba_cache_mode="none"
+                )
+                cache = SimpleNamespace(
+                    kv_cache_groups=[KVCacheGroupSpec(["layer.0"], attention), KVCacheGroupSpec(["layer.1"], state)],
+                    hash_block_size=hash_size,
+                    cache_hit_alignment_tokens=hash_size,
+                    prefix_cache_retention_interval=None,
+                )
+                worker = make_worker(
+                    self,
+                    kv_role="kv_consumer",
+                    hybrid_without_prefix=True,
+                    kv_cache_config=cache,
+                    cache_block_size=block_size,
+                    extra_config={"load_async": True},
+                )
+                scheduler = create_kv_pool_scheduler(worker.vllm_config, False, cache)
+                self.assertIsNone(worker.cache_coordinator)
+                self.assertIsNone(scheduler.cache_coordinator)
+                self.assertEqual(worker.hash_block_size, hash_size)
+                self.assertTrue(worker.load_async)
+                self.assertTrue(scheduler.load_async)
+                request = MagicMock(request_id="decode", block_hashes=[])
+                self.assertEqual(scheduler.get_num_new_matched_tokens(request, 0), (0, False))
+                scheduler.update_state_after_alloc(request, MagicMock(), 0)
+                self.assertIn("decode", scheduler._unfinished_requests)
+                scheduled = SimpleNamespace(
+                    req_id="decode",
+                    num_computed_tokens=0,
+                    block_ids=([1], [2]),
+                    prompt_token_ids=[1],
+                    prefill_token_ids=None,
+                )
+                output = SimpleNamespace(
+                    preempted_req_ids={"old"},
+                    finished_req_ids=set(),
+                    scheduled_new_reqs=[scheduled],
+                    scheduled_cached_reqs=SimpleNamespace(req_ids=[]),
+                    num_scheduled_tokens={"decode": 1},
+                )
+                meta = scheduler.build_connector_meta(output)
+                self.assertEqual(meta.preempted_req_ids, {"old"})
+                self.assertFalse(meta.requests)
+                connector = AscendStoreConnector.__new__(AscendStoreConnector)
+                connector.connector_worker = worker
+                connector.use_layerwise = False
+                connector.bind_connector_metadata(meta)
+                connector.start_load_kv(SimpleNamespace())
+                self.assertEqual(connector.get_finished({"decode"}), (set(), set()))
+                output.finished_req_ids = {"decode"}
+                output.preempted_req_ids = set()
+                output.scheduled_new_reqs.clear()
+                output.num_scheduled_tokens.clear()
+                self.assertFalse(scheduler.build_connector_meta(output).requests)
+                self.assertNotIn("decode", scheduler._unfinished_requests)
+                self.assertNotIn("decode", scheduler._request_trackers)
+                worker.m_store.ensure_initialized.assert_called_once()
+                worker.m_store.get.assert_not_called()
+                worker.m_store.put.assert_not_called()
+                worker.shutdown()
+                worker.m_store.close.assert_called_once()
+
     def test_discard_partial_chunks_false_is_accepted_by_scheduler_and_worker(self):
         from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler import KVPoolScheduler
 
