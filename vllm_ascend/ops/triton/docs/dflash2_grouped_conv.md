@@ -42,8 +42,8 @@ A previously compiled `dflash_head` can still reference the upstream operator. W
 
 ## Origin and Differences
 
-- **Origin** The vLLM `vllm.model_executor.models.qwen3_dflash2.dflash2_grouped_conv` operator and the [two-tap implementation for MLA](https://github.com/vllm-project/vllm-ascend/pull/26297).
-- **Differences** The kernel combines [request-local reuse](https://github.com/vllm-project/vllm-ascend/pull/26961) with [channel tiling](https://github.com/vllm-project/vllm-ascend/pull/26978). Each tile reads its group coefficients contiguously, avoiding repeated per-channel indexing. A 5,120-channel layer uses five tiles per request.
+- **Origin** The reference operator is `vllm.model_executor.models.qwen3_dflash2.dflash2_grouped_conv`. The Qwen kernel uses the same two-tap coefficient broadcast introduced in [#25784](https://github.com/vllm-project/vllm-ascend/pull/25784) and adapted for MLA in [#26297](https://github.com/vllm-project/vllm-ascend/pull/26297).
+- **Differences** The MLA kernel in #26297 processes one row per channel tile. The Qwen kernel processes all rows of a request in each tile. It combines [request-local reuse](https://github.com/vllm-project/vllm-ascend/pull/26961) with [channel tiling](https://github.com/vllm-project/vllm-ascend/pull/26978). Each tile reads its group coefficients contiguously, avoiding repeated per-channel indexing. A 5,120-channel layer uses five tiles per request.
 
 ## Test Cases
 
