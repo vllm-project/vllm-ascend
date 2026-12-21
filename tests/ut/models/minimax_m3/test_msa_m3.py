@@ -68,6 +68,7 @@ from vllm_ascend.models.minimax_m3.ops.msa_m3_npu import (
 )
 from vllm_ascend.ops.triton.msa import msa_m3_index_postprocess
 from vllm_ascend.ops.triton.msa import remap_index_slots as remap_slots_module
+from vllm_ascend.ops.triton.msa.msa_m3_compact_a8c4_cache import compact_a8c4_cache_views
 from vllm_ascend.ops.triton.msa.msa_m3_index_postprocess import FP32_INDEX_SENTINEL
 from vllm_ascend.utils import AscendDeviceType
 
@@ -3445,6 +3446,31 @@ def test_sparse_impl_forward_dispatches_decode_and_prefill_paths(
     assert mock_sparse_attn_decode.call_args.kwargs["indices_are_sorted"] is expected_sorted
     assert "query_lens" not in mock_sparse_attn_decode.call_args.kwargs
     assert mock_sparse_attn_prefill.call_args.args[0].shape == (2, 2, 4)
+
+
+@pytest.mark.parametrize("tp", [1, 2, 4, 8])
+def test_compact_gbsa_layout(tp, mock_gbsa_ops):
+    metadata, attention = mock_gbsa_ops
+    heads = max(1, 4 // tp)
+    q = torch.empty(1, 64 // tp, 128, dtype=torch.float8_e4m3fn)
+    output = torch.empty(q.shape, dtype=torch.bfloat16)
+    attention.return_value = (torch.zeros_like(output), None)
+    pages = torch.empty(2, 2, 128, heads, 80, dtype=torch.float8_e4m3fn)
+    (k, ks), (v, vs) = compact_a8c4_cache_views(pages.unbind(1))
+    minimax_m3_sparse_attn_decode_npu(
+        q,
+        (k, v),
+        torch.zeros(heads, 1, 16, dtype=torch.int32),
+        torch.zeros(1, 1, dtype=torch.int32),
+        torch.ones(1, dtype=torch.int32),
+        heads,
+        128**-0.5,
+        output,
+        1,
+        dequant_scale=(ks, vs),
+    )
+    assert metadata.call_args.kwargs["layout_kv"] == attention.call_args.kwargs["layout_kv"] == "PA_BNBD"
+    assert k.shape[1:3] == v.shape[1:3] == ks.shape[1:3] == vs.shape[1:3] == (heads, 128)
 
 
 @pytest.mark.parametrize("reuse_prefix", [False, True])

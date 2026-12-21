@@ -162,6 +162,10 @@ def _decode_gbsa_metadata_key(
     )
 
 
+def _gbsa_kv_layout(quant_mode: int) -> str:
+    return "PA_BNBD" if quant_mode == _GBSA_Q_FP8_KV_FP4 else "PA_BBND"
+
+
 def _build_generic_block_sparse_attention_metadata(
     topk_idx: torch.Tensor,
     select_num_idx: torch.Tensor,
@@ -189,7 +193,7 @@ def _build_generic_block_sparse_attention_metadata(
         seqused_kv=seq_lens,
         max_seqlen_q=max_query_len,
         layout_q="TND",
-        layout_kv="PA_BBND",
+        layout_kv=_gbsa_kv_layout(quant_mode),
         mask_mode=_GBSA_MASK_MODE_CAUSAL,
         quant_mode=quant_mode,
         softmax_precision=softmax_precision,
@@ -400,7 +404,7 @@ def _run_generic_block_sparse_attention(
         seqused_kv=seq_lens,
         block_table=block_table,
         layout_q="TND",
-        layout_kv="PA_BBND",
+        layout_kv=_gbsa_kv_layout(quant_mode),
         softmax_scale=sm_scale,
         mask_mode=_GBSA_MASK_MODE_CAUSAL,
         quant_mode=quant_mode,
@@ -912,9 +916,11 @@ def minimax_m3_sparse_attn(
             minimax_m3_sparse_attn as _compact_a8c4_sparse_prefill,
         )
 
+        # Triton prefill reads the same head-major pages through token-first views.
+        ks, vs = dequant_scale
         _compact_a8c4_sparse_prefill(
             _to_fp8_e4m3(q),
-            (key, value),
+            (key.transpose(1, 2), value.transpose(1, 2)),
             topk_idx,
             block_table,
             cu_seqlens_q,
@@ -924,7 +930,7 @@ def minimax_m3_sparse_attn(
             num_kv_heads,
             sm_scale,
             output,
-            dequant_scale=dequant_scale,
+            dequant_scale=(ks.transpose(1, 2), vs.transpose(1, 2)),
         )
         return
     # INT8 KV cache uses GBSA quantType=7.

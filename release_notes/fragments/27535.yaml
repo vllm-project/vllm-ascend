@@ -1,0 +1,9 @@
+pr: 27535
+entries:
+  - category: performance
+    text: >-
+      MiniMax-M3.1 Flash on Ascend 950DT now uses head-major A8C4 KV pages at all
+      tensor parallel sizes. This reduced GBSA decode latency by about 21% at TP1 with
+      32 requests, 16K cached tokens and 8 query tokens per request.
+      At TP1 and TP2 the byte order changes, so upgrade prefill and decode workers
+      together and use a fresh external KV cache namespace.
