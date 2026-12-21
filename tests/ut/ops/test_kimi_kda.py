@@ -1213,3 +1213,42 @@ def test_kda_forward_preserves_core_override():
     torch.testing.assert_close(norm_input, torch.ones(1, 2, 1, 2))
     torch.testing.assert_close(owner_gate, gate[:2])
     assert attention.o_norm.forward_oot.call_args.kwargs["out"] is output
+
+
+@pytest.mark.parametrize("case", ["prefill", "decode", "mixed", "profile", "tp", "missing_mask"])
+def test_kda_pcp_output_rows(monkeypatch, case):
+    # Rank 0 owns logical rows 0 and 2. Rank 1 has one padded row.
+    idx = torch.tensor([0, 2, 1, 0])
+    mask = torch.tensor([True, True, True, False])
+    metadata = SimpleNamespace(
+        num_prefills=int(case != "decode"),
+        num_decodes=int(case in ("decode", "mixed")),
+        num_spec_decodes=0,
+        pcp_scatter_idx=idx,
+        pcp_scatter_mask=None if case == "missing_mask" else mask,
+    )
+    layers = None if case == "profile" else {"layer": metadata}
+    monkeypatch.setattr(projection_module, "get_forward_context", lambda: SimpleNamespace(attn_metadata=layers))
+    rows = torch.arange(4).view(4, 1)
+    monkeypatch.setattr(torch.ops.vllm, "pcp_gather_tokens", lambda *_: rows, raising=False)
+    scatter = MagicMock(return_value=rows[[0, 2]])
+    monkeypatch.setattr(torch.ops.vllm, "pcp_scatter_tokens", scatter, raising=False)
+    project = MagicMock(return_value=rows[[0, 2]] if case == "prefill" else rows)
+    layer = SimpleNamespace(
+        qkv_layout=None,
+        prefix="layer",
+        pcp_size=2,
+        tp_size=4 if case == "tp" else 2,
+        uses_mixed_projection=True,
+        o_proj=SimpleNamespace(can_reduce_scatter_rows=lambda n: n % 2 == 0),
+        _forward_projections=project,
+    )
+    positions = torch.arange(4)
+    result = AscendKimiK3DeltaAttention.forward(layer, rows[:2], positions)
+    torch.testing.assert_close(result, rows[[0, 2]])
+    if case == "prefill":
+        project.assert_called_once_with(rows, positions, scatter_idx=idx, scatter_mask=mask)
+        scatter.assert_not_called()
+    else:
+        project.assert_called_once_with(rows, positions)
+        scatter.assert_called_once_with(rows, 2, "layer")
