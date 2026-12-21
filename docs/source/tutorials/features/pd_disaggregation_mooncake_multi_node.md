@@ -474,21 +474,24 @@ directory per process. Keep the development API private. The directory
 contains engine and request identifiers. Delete it when the process exits.
 
 Close admission and wait for the outstanding requests to finish before
-requesting a connector cache reset. The scheduler atomically replaces
-`pull.json` on each reset. Check the new sequence number, engine and role,
-the reset result, `clean`, and every pending counter. A producer DONE may
-precede block release. An expired lease or failed notification invalidates
-the barrier even if the pending counters reach zero. The ledger is bounded
-to 16,384 requests with IDs of at most 256 characters per process. Restart
-the pair after overflow, duplicate entries or any ambiguous state.
+requesting a connector cache reset. Each data-parallel scheduler atomically
+replaces `pull-dp{dp_rank}.json` on reset (and also writes `pull.json` when
+`data_parallel_size == 1`). Check the new sequence number, `dp_rank`,
+`dp_size`, engine and role, the reset result, `clean`, and every pending
+counter. A producer DONE may precede block release. An expired lease or failed
+notification invalidates the barrier even if the pending counters reach zero.
+The ledger is bounded to 16,384 requests with IDs of at most 256 characters per
+process. Restart the pair after overflow, duplicate entries or any ambiguous
+state.
 
-On each decode worker, `get_kv_transfer_quiescence()` includes submitted
-READs awaiting callbacks. To inspect one request, call it with
-`("arm", prefix)` while idle, admit only that request, wait for the pair to
-drain, then call it with `("finish", prefix)`. Match the full native request
-IDs and engine ID to both scheduler records. Check for positive transferred
-bytes on every expected rank and successful consumption on decode. The
-controller must keep admission closed if any proof is missing.
+On each decode worker, `get_kv_transfer_quiescence()` reports `(dp_rank,
+pp_rank, tp_rank)` and includes submitted READs awaiting callbacks. To inspect
+one request, call it with `("arm", prefix)` while idle, admit only that
+request, wait for the pair to drain, then call it with `("finish", prefix)`.
+Match the full native request IDs and engine ID to both scheduler records.
+Check for positive transferred bytes on every expected rank and successful
+consumption on decode. The controller must keep admission closed if any proof
+is missing.
 
 ### 5.3 QoS Configuration {: #qos-configuration}
 

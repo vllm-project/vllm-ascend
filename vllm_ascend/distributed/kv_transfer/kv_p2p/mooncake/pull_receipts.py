@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 """Optional pull diagnostics for a local controller with exclusive admission."""
 
+import contextlib
 import json
 import os
 import stat
@@ -14,8 +15,19 @@ from typing import Any
 class PullReadTracker:
     """Count submitted requests through the last callback, even after queue.task_done()."""
 
-    def __init__(self, rank: int) -> None:
+    def __init__(self, rank: int, dp_rank: int = 0, pp_rank: int = 0) -> None:
+        if (
+            type(rank) is not int
+            or rank < 0
+            or type(dp_rank) is not int
+            or dp_rank < 0
+            or type(pp_rank) is not int
+            or pp_rank < 0
+        ):
+            raise ValueError("PullReadTracker ranks must be non-negative integers")
         self.rank = rank
+        self.dp_rank = dp_rank
+        self.pp_rank = pp_rank
         self.lock = threading.Lock()
         self.pending: set[str] = set()
         self.armed: str | None = None
@@ -54,6 +66,8 @@ class PullReadTracker:
                         num_blocks=sum(map(len, request.remote_block_ids)),
                         bytes_transferred=self.reads.pop(key, 0),
                         failed=failed,
+                        dp_rank=self.dp_rank,
+                        pp_rank=self.pp_rank,
                         tp_rank=self.rank,
                     )
                 )
@@ -70,7 +84,12 @@ class PullReadTracker:
             )
             if self.failed or not receiver.is_alive():
                 raise RuntimeError("Mooncake pull receiver failed")
-            result: dict[str, Any] = {"tp_rank": self.rank, **counts}
+            result: dict[str, Any] = {
+                "dp_rank": self.dp_rank,
+                "pp_rank": self.pp_rank,
+                "tp_rank": self.rank,
+                **counts,
+            }
             if action == "status":
                 return result
             if any(counts.values()) or not prefix:
@@ -89,7 +108,9 @@ class PullReadTracker:
 class PullReceipts:
     """Scheduler-owned request ledger. Publish only at an explicit cache barrier."""
 
-    def __init__(self, directory: str) -> None:
+    def __init__(self, directory: str, dp_rank: int = 0, dp_size: int = 1) -> None:
+        if type(dp_rank) is not int or type(dp_size) is not int or dp_size < 1 or not 0 <= dp_rank < dp_size:
+            raise ValueError("PullReceipts requires 0 <= dp_rank < dp_size")
         self.directory = Path(directory)
         info = self.directory.lstat()
         if (
@@ -99,6 +120,8 @@ class PullReceipts:
             or info.st_mode & 0o077
         ):
             raise ValueError("pull_receipt_dir must be an absolute private directory owned by the scheduler user")
+        self.dp_rank = dp_rank
+        self.dp_size = dp_size
         self.sequence = 0
         self._lock = threading.Lock()
         self._requests: dict[str, dict[str, Any]] = {}
@@ -175,11 +198,31 @@ class PullReceipts:
             sequence=sequence,
             engine_id=str(scheduler.engine_id),
             role=scheduler.kv_transfer_config.kv_role,
+            dp_rank=self.dp_rank,
+            dp_size=self.dp_size,
             failure=failure,
             pending=pending,
             requests=requests,
             clean=failure is None and not any(pending.values()),
         )
+
+    def _atomic_write(self, filename: str, payload: str) -> None:
+        tmp_path: str | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                dir=self.directory,
+                prefix=f".{filename}.",
+                delete=False,
+            ) as out:
+                tmp_path = out.name
+                out.write(payload)
+            os.replace(tmp_path, self.directory / filename)
+            tmp_path = None
+        finally:
+            if tmp_path is not None:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp_path)
 
     def publish(self, scheduler, manager) -> bool:
         # A reset cannot forgive forced release or forget the old IDs. A new
@@ -187,7 +230,8 @@ class PullReceipts:
         with self._lock:
             self.sequence += 1
         status = self.snapshot(scheduler, manager)
-        with tempfile.NamedTemporaryFile(mode="w", dir=self.directory, delete=False) as out:
-            json.dump(status, out)
-        os.replace(out.name, self.directory / "pull.json")
+        payload = json.dumps(status)
+        self._atomic_write(f"pull-dp{self.dp_rank}.json", payload)
+        if self.dp_size == 1:
+            self._atomic_write("pull.json", payload)
         return status["clean"]

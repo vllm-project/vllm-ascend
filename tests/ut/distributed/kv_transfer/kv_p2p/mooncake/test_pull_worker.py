@@ -3122,11 +3122,13 @@ def test_pull_modes_preserve_addresses_and_select_read_granularity(mode, read_co
     assert all(call.args[0] == thread._execute_tp_transfer_bucket for call in thread.executor.submit.call_args_list)
     if mode == "request":
         result = thread.tracker.snapshot(thread, "finish", "a")
+        assert (result["dp_rank"], result["pp_rank"], result["tp_rank"]) == (0, 0, 0)
         (witness,) = result["kv_handoff_witness"]
         assert witness["bytes_transferred"] == 256
         assert witness["num_blocks"] == 2
         assert witness["request_id"] == "a"
         assert witness["remote_request_id"] == "request-p"
+        assert (witness["dp_rank"], witness["pp_rank"], witness["tp_rank"]) == (0, 0, 0)
         assert not witness["failed"]
 
 

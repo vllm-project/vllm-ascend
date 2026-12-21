@@ -110,7 +110,11 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         if transfer is not None and transfer.get_from_extra_config("pull_receipt_dir", None) is not None:
             if self.pull_transfer_mode != "request":
                 raise ValueError("Mooncake handoff probes require request mode")
-            self.tracker = PullReadTracker(tp_rank)
+            parallel = getattr(vllm_config, "parallel_config", None)
+            serving_dp_rank = getattr(parallel, "data_parallel_index", dp_rank)
+            if type(serving_dp_rank) is not int:
+                serving_dp_rank = dp_rank
+            self.tracker = PullReadTracker(tp_rank, dp_rank=serving_dp_rank, pp_rank=pp_rank)
         self._process_next = (
             self._process_next_request if self.pull_transfer_mode == "request" else self._process_next_batch
         )

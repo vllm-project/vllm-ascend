@@ -437,7 +437,12 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
 
         directory = self.kv_transfer_config.get_from_extra_config("pull_receipt_dir", None)
         if directory is not None:
-            self.receipts = PullReceipts(directory)
+            parallel = vllm_config.parallel_config
+            self.receipts = PullReceipts(
+                directory,
+                dp_rank=parallel.data_parallel_index,
+                dp_size=parallel.data_parallel_size,
+            )
 
         logger.debug(
             "MooncakeHeartbeat event=config engine_id=%s kv_role=%s "
