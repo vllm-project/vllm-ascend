@@ -62,9 +62,10 @@ def _make_codegen_kernel(sym_range: list[int]):
         def __call__(self, num_tokens: int) -> int:
             if self.config.get("force_eager", False):
                 if self.config.get("static_kernel_compile", False):
-                    if num_tokens not in self.compiled_shape and num_tokens in self.config[
-                        "_vllm_aclnn_static_kernel_sym_range"
-                    ]:
+                    if (
+                        num_tokens not in self.compiled_shape
+                        and num_tokens in self.config["_vllm_aclnn_static_kernel_sym_range"]
+                    ):
                         self.compiled_shape.add(num_tokens)
                         compiled_shapes.append(num_tokens)
             return num_tokens
@@ -213,6 +214,3 @@ def test_initialize_static_kernel_runtime_preserves_multi_compiler_graphs(monkey
     # 5) A subsequent worker initialization unfreezes cleanly for a new lifecycle.
     sk.initialize_static_kernel_runtime(vllm_config)
     assert sk.is_static_kernel_compilation_frozen() is False
-
-
-
