@@ -13,7 +13,6 @@ def base_env(**overrides):
     env = {
         "HAS_MAIN2MAIN": "false",
         "HAS_READY_PRECISE": "true",
-        "HAS_READY_A5": "false",
         "HAS_NO_RUN_LABEL": "false",
         "CI_PIPELINE_LOGIC": "false",
         "SRC": "true",
@@ -67,7 +66,7 @@ def test_failed_recommendation_errors_instead_of_falling_back():
     assert excinfo.value.code == 1
 
 
-def test_ready_a5_alone_is_a_workflow_bug():
+def test_no_run_label_alone_is_a_workflow_bug():
     """The label combination that select-tests' job if already excludes."""
     with pytest.raises(SystemExit) as excinfo:
         run_decide(

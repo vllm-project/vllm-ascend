@@ -105,7 +105,6 @@ class TestPrCiPrepare(unittest.TestCase):
                 {"ci-basic": ("pending", "https://github.com/o/r/actions/runs/1")},
                 {"ci-basic"},
                 has_ready_precise=False,
-                has_ready_a5=False,
                 has_main2main=False,
             ),
             "busy",
@@ -116,7 +115,6 @@ class TestPrCiPrepare(unittest.TestCase):
                 {"ci-basic": ("pending", "https://github.com/o/r/actions/runs/1")},
                 set(),
                 has_ready_precise=False,
-                has_ready_a5=False,
                 has_main2main=False,
             ),
             "idle",
@@ -127,7 +125,6 @@ class TestPrCiPrepare(unittest.TestCase):
                 {},
                 set(),
                 has_ready_precise=False,
-                has_ready_a5=False,
                 has_main2main=False,
             ),
             "idle",
@@ -138,21 +135,19 @@ class TestPrCiPrepare(unittest.TestCase):
                 {"ci-basic": ("success", "")},
                 set(),
                 has_ready_precise=False,
-                has_ready_a5=False,
                 has_main2main=False,
             ),
             "already_passed",
         )
-        # Incremental A5 after precise passed -> idle
+        # Precise passed -> already_passed (no more incremental A5 suite)
         self.assertEqual(
             prep.classify_e2e_guard(
                 {"ci-basic": ("success", ""), "ci-e2e": ("success", "")},
                 set(),
                 has_ready_precise=True,
-                has_ready_a5=True,
                 has_main2main=False,
             ),
-            "idle",
+            "already_passed",
         )
         # Failed required suite -> already_failed
         self.assertEqual(
@@ -160,7 +155,6 @@ class TestPrCiPrepare(unittest.TestCase):
                 {"ci-basic": ("success", ""), "ci-e2e": ("failure", "")},
                 set(),
                 has_ready_precise=True,
-                has_ready_a5=True,
                 has_main2main=False,
             ),
             "already_failed",
@@ -349,17 +343,10 @@ class TestPrCiPrepare(unittest.TestCase):
             rc, out = self._run_cmd(prep.cmd_resolve, base_env)
         self.assertEqual((rc, out["proceed"], out["accepted"]), (0, "true", "true"))
 
-    def test_cmd_resolve_a5_and_main2main_guards_and_gate_reset(self) -> None:
+    def test_cmd_resolve_main2main_guard_and_gate_reset(self) -> None:
         cases = [
-            ("pr-ci-a5", ["ready-a5"], [], [], "false", []),
-            (
-                "pr-ci-a5",
-                ["ready-a5"],
-                [{"context": "ci-basic", "state": "success"}, {"context": "ci-e2e-a5", "state": "success"}],
-                [],
-                "false",
-                [],
-            ),
+            # ci-e2e-main2main pending and in flight: the duplicate guard returns
+            # early with no writes.
             (
                 "pr-ci-main2main",
                 ["main2main"],
@@ -375,13 +362,15 @@ class TestPrCiPrepare(unittest.TestCase):
                 "false",
                 [],
             ),
+            # ci-basic green, ci-e2e-main2main never posted (idle): the suite
+            # posts its own pending status and resets ci-gate to in_progress.
             (
-                "pr-ci-a5",
-                ["ready-a5"],
+                "pr-ci-main2main",
+                ["main2main"],
                 [{"context": "ci-basic", "state": "success"}],
                 [(201, {}), (200, {"check_runs": []}), (201, {})],
                 "true",
-                ["ci-e2e-a5:pending", "ci-gate:in_progress"],
+                ["ci-e2e-main2main:pending", "ci-gate:in_progress"],
             ),
         ]
         for action, labels, statuses, extra_responses, expected_proceed, expected_posts in cases:
