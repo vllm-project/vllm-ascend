@@ -29,6 +29,12 @@ A2 and A3 support W4A8 and W8A8 weights; W4A8 is recommended for
 performance and used in the examples below. The 950DT examples use the
 official MXFP checkpoint.
 
+For optimal 1P1D inference performance on 950DT products, we recommend
+the latest **950DT DeepInfer** configuration. See
+[Section 5.2](#52-1p1d-pd-disaggregated-deployment) for PD disaggregation and
+[Section 5.3](#53-1p1d-deployment-with-memcache-kv-cache-pool) for deployment
+with a KV cache pool.
+
 DeepSeek-V4.1-Flash is supported in **vLLM Ascend v0.30.0rc1 and later**.
 The examples below follow vLLM Ascend `main`. For source builds, use the
 upstream vLLM revision recorded in `.github/vllm-main-verified.commit`
