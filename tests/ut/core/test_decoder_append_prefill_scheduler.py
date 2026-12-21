@@ -137,6 +137,7 @@ def make_scheduler(cls):
             long_prefill_token_threshold_adaptive=False,
             enable_chunked_prefill=True,
             enable_prefill_hold=False,
+            enable_prefill_progress=False,
             policy="fcfs",
             watermark=0.0,
             scheduler_reserve_full_isl=False,
