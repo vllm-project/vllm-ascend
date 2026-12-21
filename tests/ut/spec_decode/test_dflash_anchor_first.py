@@ -184,7 +184,7 @@ def test_decoder_layer_prefers_num_query_tokens_when_available(
         ("qwen3_5_text", "A3", True),
         ("qwen3", "A5", False),
         ("llama", "A2", False),
-        ("llama", "A3", False),
+        (None, "A3", False),
     ],
 )
 def test_qwen_dflash2_grouped_conv_dispatch(monkeypatch, target_type, device, expected):
@@ -193,7 +193,7 @@ def test_qwen_dflash2_grouped_conv_dispatch(monkeypatch, target_type, device, ex
     cfg.speculative_config.target_model_config = SimpleNamespace(hf_text_config=SimpleNamespace(model_type=target_type))
     monkeypatch.setattr(dflash2, "get_ascend_device_type", lambda: getattr(dflash2.AscendDeviceType, device))
     layer = DFlash2Qwen3DecoderLayer(cfg, config=draft, layer_idx=0)
-    monkeypatch.setattr(dflash2, "ascend_grouped_conv", lambda x, *args: x + 1)
+    monkeypatch.setattr(dflash2, "ascend_dflash2_grouped_conv", lambda x, *args: x + 1)
     monkeypatch.setattr(dflash2, "dflash2_grouped_conv", lambda x, *args: x)
     x = torch.zeros(8, 8)
     for conv in (layer.attention_conv, layer.mlp_conv):
