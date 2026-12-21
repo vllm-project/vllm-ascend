@@ -277,6 +277,10 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
             return kMxfp8Dynamic
         return None
 
+    def can_preserve_for_direct_reload(self, layer: torch.nn.Module, param: str) -> bool:
+        # A checkpoint view cannot undo the physical packing of either buffer.
+        return False
+
     def process_weights_after_loading(self, layer):
         """Process weights after loading for MXFP8 inference.
 
@@ -951,6 +955,13 @@ class AscendW8A8MXFP8DSDynamicLinearMethod(AscendW8A8MXFP8DynamicLinearMethod):
         params_dict["_packed_dim"] = 0
         params_dict["_packed_factor"] = self.block_size
         return params_dict
+
+    def can_preserve_for_direct_reload(self, layer: torch.nn.Module, param: str) -> bool:
+        # Only the output projections materialize their transposes. Other
+        # projections keep checkpoint bytes except for official FP8 block scales.
+        if layer.prefix.endswith(("wo_a", "wo_b")):
+            return False
+        return param == "weight" or (param == "weight_scale" and self.quant_method == ASCEND_QUANTIZATION_METHOD)
 
     def process_weights_after_loading(self, layer):
         if self.block_size % self.group_size != 0:
