@@ -4,6 +4,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 from vllm.config.compilation import CUDAGraphMode
+from vllm.v1.kv_cache_interface import AttentionSpec
 
 import vllm_ascend.attention.attention_v1 as attn_module
 from tests.ut.base import TestBase
@@ -21,7 +22,6 @@ from vllm_ascend.attention.utils import (
     requires_contiguous_pa_kv_cache,
     using_paged_attention,
 )
-from vllm_ascend.core.kv_cache_compat import EncoderOnlyAttentionSpec, FullAttentionSpec
 from vllm_ascend.device.device_op import A5DeviceAdaptor, BaseDeviceAdaptor
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.device.utils import FIA_TND_LARGE_HEAD_FALLBACK_HEAD_SIZE
@@ -34,7 +34,7 @@ class TestAttentionGraphHelpers(TestBase):
     @patch("vllm_ascend.attention.utils.using_paged_attention", return_value=True)
     def test_pa_contiguous_cache_requirement_is_limited_to_normal_impl(self, mock_using_pa):
         config = SimpleNamespace(model_config=SimpleNamespace(runner_type="generate"))
-        spec = FullAttentionSpec(block_size=8, num_kv_heads=2, head_size=128, dtype=torch.float16)
+        spec = AttentionSpec(block_size=8, num_kv_heads=2, head_size=128, dtype=torch.float16)
         for impl_cls in (AscendAttentionBackendImpl, AscendC8AttentionBackendImpl):
             with self.subTest(impl=impl_cls):
                 impl = impl_cls.__new__(impl_cls)
@@ -51,7 +51,7 @@ class TestAttentionGraphHelpers(TestBase):
         config.model_config.runner_type = "pooling"
         self.assertFalse(requires_contiguous_pa_kv_cache(SimpleNamespace(impl=impl), config, spec))
         config.model_config.runner_type = "generate"
-        padded_spec = FullAttentionSpec(
+        padded_spec = AttentionSpec(
             block_size=8,
             num_kv_heads=2,
             head_size=128,
@@ -136,7 +136,7 @@ class TestAscendAttentionBackend(TestBase):
         class DerivedAttentionBackend(AscendAttentionBackend):
             pass
 
-        spec = FullAttentionSpec(block_size=4, num_kv_heads=2, head_size=8, dtype=torch.float16)
+        spec = AttentionSpec(block_size=4, num_kv_heads=2, head_size=8, dtype=torch.float16)
         with self.assertRaisesRegex(NotImplementedError, "does not implement unified runtime shapes"):
             DerivedAttentionBackend.get_runtime_shapes_and_dtypes(spec, 3)
 
@@ -278,22 +278,54 @@ class TestAscendAttentionMetadataBuilder(TestBase):
             seq_lens=None,
             max_seq_len=6,
         )
-        for spec_type, input_causal, expected_causal in (
-            (FullAttentionSpec, True, True),
-            (EncoderOnlyAttentionSpec, True, False),
-            (FullAttentionSpec, False, False),
-        ):
-            with self.subTest(spec=spec_type, causal=input_causal):
-                self.builder.kv_cache_spec = spec_type(
-                    block_size=64, num_kv_heads=2, head_size=128, dtype=torch.bfloat16
-                )
+        self.builder.kv_cache_spec = AttentionSpec(block_size=64, num_kv_heads=2, head_size=128, dtype=torch.bfloat16)
+        for input_causal in (True, False):
+            with self.subTest(causal=input_causal):
                 common_attn_metadata.causal = input_causal
                 with patch.object(self.builder.attn_mask_builder, "get_attention_mask", return_value=None) as mask:
                     self.builder.build(1, common_attn_metadata)
-                mask.assert_called_once_with(expected_causal, self.builder.model_config)
-                self.assertIs(mock_ascend_metadata.call_args.kwargs["causal"], expected_causal)
-                # Group-local overrides must not mutate metadata shared with recurrent layers.
+                mask.assert_called_once_with(input_causal, self.builder.model_config)
+                self.assertIs(mock_ascend_metadata.call_args.kwargs["causal"], input_causal)
                 self.assertIs(common_attn_metadata.causal, input_causal)
+
+    def test_cross_attention_mixed_prefill_decode_retains_encoder_lengths(self):
+        import numpy as np
+        from vllm.model_executor.layers.attention.cross_attention import create_cross_attention_backend
+
+        spec = AttentionSpec(block_size=16, num_kv_heads=2, head_size=64, dtype=torch.bfloat16)
+        builder_cls = create_cross_attention_backend(AscendAttentionBackend).get_builder_cls()
+        builder = builder_cls(spec, ["layer.0"], self.mock_vllm_config, torch.device("cpu"))
+        enc_lens = torch.tensor([23, 11], dtype=torch.int32)
+        qsl = torch.tensor([0, 1, 4], dtype=torch.int32)
+        dec_lens = torch.tensor([5, 3], dtype=torch.int32)
+        common = AscendCommonAttentionMetadata(
+            query_start_loc=qsl,
+            query_start_loc_cpu=qsl,
+            seq_lens=dec_lens,
+            _seq_lens_cpu=dec_lens,
+            seq_lens_cpu=dec_lens,
+            seq_lens_cpu_upper_bound=dec_lens,
+            encoder_seq_lens=enc_lens,
+            encoder_seq_lens_cpu=np.array([23, 11], dtype=np.int32),
+            num_reqs=2,
+            num_actual_tokens=4,
+            num_input_tokens=4,
+            max_query_len=3,
+            max_seq_len=5,
+            block_table_tensor=torch.tensor([[0, 1], [2, 3]], dtype=torch.int32),
+            slot_mapping=torch.arange(4, dtype=torch.int32),
+            causal=True,
+            is_prefilling=torch.tensor([False, True]),
+            attn_state=AscendAttentionState.ChunkedPrefill,
+        )
+        with patch.object(builder.attn_mask_builder, "get_attention_mask", return_value=None):
+            metadata = builder.build(0, common)
+
+        self.assertEqual((metadata.num_decodes, metadata.num_prefills, metadata.slot_mapping.numel()), (1, 1, 11))
+        self.assertEqual(metadata.seq_lens_list, [23, 11])
+        self.assertIs(metadata.seq_lens, enc_lens)
+        self.assertIs(metadata.seq_lens_gpu, enc_lens)
+        self.assertFalse(metadata.causal)
 
 
 def test_pcp_metadata_keeps_expanded_slot_mapping() -> None:
