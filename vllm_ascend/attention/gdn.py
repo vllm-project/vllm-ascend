@@ -54,6 +54,7 @@ from vllm_ascend.device.hardware_profile import (
     get_current_hardware_profile,
 )
 from vllm_ascend.ops.gdn_checkpoint import ensure_gdn_checkpoint_workspace, run_gdn_checkpoint_prefill
+from vllm_ascend.ops.linear import AscendMergedColumnParallelLinear
 from vllm_ascend.ops.tilelang.gdn_recoverssm_adapter import gdn_recoverssm_verify, uses_tilelang_gdn_recovery
 from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule
 from vllm_ascend.ops.triton.fla.fused_gdn_prepare import fused_gdn_prepare as fla_fused_gdn_prepare
@@ -64,6 +65,9 @@ from vllm_ascend.ops.triton.mamba.causal_conv1d import causal_conv1d_update_varl
 from vllm_ascend.ops.triton.mamba.state_index import gather_ssm_states, scatter_ssm_states_
 from vllm_ascend.ops.triton.qwen4_exp.fused_gdn_prepare import fused_gdn_prepare
 from vllm_ascend.ops.triton.qwen4_exp.gdn_layer_norm_scatter import gdn_layer_norm_scatter_npu
+from vllm_ascend.quantization.method_adapters import AscendLinearMethod
+from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicLinearMethod
+from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 from vllm_ascend.utils import npu_stream_switch
 
 _PACKED_CONV_WEIGHT_NAME = "ascend_conv1d_weight"
@@ -98,6 +102,21 @@ def _can_overlap_gdn_projections(layer: nn.Module, hidden_states: torch.Tensor) 
     return getattr(layer.in_proj_ba, "output_size_per_partition", None) == 2 * (layer.num_v_heads // layer.tp_size)
 
 
+def _prepare_gdn_qkvz_input(proj: nn.Module, hidden_states: torch.Tensor) -> PreparedLinearInput | None:
+    """Prepare dynamic INT8 on the main stream before releasing BA."""
+    # Wrappers and hooks may need the original floating-point activation.
+    if (
+        type(proj) is AscendMergedColumnParallelLinear
+        and not proj._forward_pre_hooks
+        and not proj._forward_hooks
+        and type(proj.quant_method) is AscendLinearMethod
+        and type(proj.quant_method.quant_method) is AscendW8A8DynamicLinearMethod
+    ):
+        scheme = proj.quant_method.quant_method
+        return scheme.prepare_input_for_overlap(proj, hidden_states)
+    return None
+
+
 def _project_gdn_inputs(
     layer: nn.Module, hidden_states: torch.Tensor, *, packed: bool
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -110,13 +129,19 @@ def _project_gdn_inputs(
 
     main_stream = torch.npu.current_stream()
     ba_stream = _gdn_ba_stream()
-    hidden_ready = main_stream.record_event()
+    prepared = None if packed else _prepare_gdn_qkvz_input(layer.in_proj_qkvz, hidden_states)
+    projections_ready = main_stream.record_event()
+    if prepared is not None:
+        # Enqueue the longer GEMM first. BA only waits for the preceding
+        # quantization event, so the stream switch can overlap this GEMM.
+        qkvz, _ = layer.in_proj_qkvz(prepared)
     hidden_states.record_stream(ba_stream)
     with npu_stream_switch(ba_stream):
-        ba_stream.wait_event(hidden_ready)
+        ba_stream.wait_event(projections_ready)
         ba, _ = layer.in_proj_ba(hidden_states)
         ba_ready = ba_stream.record_event()
-    qkvz, _ = layer.in_proj_qkvz(hidden_states)
+    if prepared is None:
+        qkvz, _ = layer.in_proj_qkvz(hidden_states)
     ba.record_stream(main_stream)
     main_stream.wait_event(ba_ready)
     return qkvz, ba

@@ -12,12 +12,16 @@ from vllm.triton_utils import triton
 from vllm_ascend.attention.gdn import _can_overlap_gdn_projections, _project_gdn_inputs
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.layernorm import AscendRMSNormGated
+from vllm_ascend.ops.linear import AscendMergedColumnParallelLinear
 from vllm_ascend.ops.triton.fla.fused_gdn_prepare import (
     _GDN_PREPARE_KERNEL,
     GdnPrepareWarmupDescriptor,
     fused_gdn_prepare,
     fused_gdn_prepare_kernel,
 )
+from vllm_ascend.quantization.method_adapters import AscendLinearMethod
+from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicLinearMethod
+from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 
 
 def check_outputs(outputs, x, ba, width, heads):
@@ -78,6 +82,46 @@ class _LocalProjection(torch.nn.Linear):
 
     def forward(self, x):
         return super().forward(x), None
+
+
+@pytest.mark.parametrize("tokens", [4095, 4096, 8191, 8192])
+@torch.inference_mode()
+def test_gdn_dynamic_qkvz_projection(tokens, monkeypatch):
+    if not get_current_hardware_profile().supports(HardwareCapability.GDN_PROJECTION_OVERLAP):
+        pytest.skip("Requires GDN projection overlap")
+
+    # Exercise the real column forward and quantization adapter without TP setup.
+    proj = AscendMergedColumnParallelLinear.__new__(AscendMergedColumnParallelLinear)
+    torch.nn.Module.__init__(proj)
+    proj.custom_op = proj.bias = None
+    proj.skip_bias_add = proj.gather_output = False
+    proj.return_bias = True
+    proj.tp_size = 1
+    proj.tp_rank = 0
+    proj.weight = torch.randint(-32, 32, (4096, 2560), dtype=torch.int8, device="npu")
+    proj.weight_scale = torch.full((2560,), 0.01, dtype=torch.bfloat16, device="npu")
+    scheme = AscendW8A8DynamicLinearMethod()
+    proj.quant_method = AscendLinearMethod(scheme)
+    layer = SimpleNamespace(
+        in_proj_qkvz=proj,
+        in_proj_ba=_LocalProjection(4096, 16, device="npu", dtype=torch.bfloat16, bias=False),
+        tp_size=8,
+        num_v_heads=64,
+        out_proj=None,
+    )
+    hidden = torch.randn(tokens, 4096, device="npu", dtype=torch.bfloat16)
+    expected_qkvz = proj(hidden)[0]
+    expected_ba = layer.in_proj_ba(hidden)[0]
+    apply = scheme.apply
+
+    def check_prepared(module, x, *args, **kwargs):
+        assert isinstance(x, PreparedLinearInput)
+        return apply(module, x, *args, **kwargs)
+
+    monkeypatch.setattr(scheme, "apply", check_prepared)
+    qkvz, ba = _project_gdn_inputs(layer, hidden, packed=False)
+    torch.testing.assert_close(qkvz, expected_qkvz, rtol=0, atol=0)
+    torch.testing.assert_close(ba, expected_ba, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("tokens,heads,dim", [(1, 4, 64), (17, 8, 96), (120, 32, 128), (33, 4, 256)])

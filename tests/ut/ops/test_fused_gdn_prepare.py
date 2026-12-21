@@ -179,12 +179,14 @@ def gdn_dispatch():
         "nn": torch.nn,
         "rearrange": rearrange,
         "supports_gdn_prepare": supports,
+        "PreparedLinearInput": SimpleNamespace,
         "get_forward_context": lambda: SimpleNamespace(attn_metadata={}),
     }
     helpers = [
         n
         for n in tree.body
-        if isinstance(n, ast.FunctionDef) and n.name in {"_project_gdn_inputs", "_can_overlap_gdn_projections"}
+        if isinstance(n, ast.FunctionDef)
+        and n.name in {"_project_gdn_inputs", "_can_overlap_gdn_projections", "_prepare_gdn_qkvz_input"}
     ]
     exec(compile(ast.Module(body=[*helpers, node], type_ignores=[]), "gdn.py", "exec"), scope)
     return scope
@@ -194,6 +196,11 @@ def gdn_dispatch():
     "case",
     [
         "local",
+        "dynamic",
+        "packed",
+        "hook",
+        "unsupported_scheme",
+        "no_preparation",
         "one_token",
         "unsupported_device",
         "capture",
@@ -220,6 +227,12 @@ def test_eager_projection_order(gdn_dispatch, case):
     ops.ba.return_value = (ba, None)
     ops.qkvz.gather_output = case == "gather"
     ops.qkvz.custom_op = None
+    prepared = SimpleNamespace(quantized="int8", scale="scale")
+    ops.quantize.return_value = None if case == "no_preparation" else prepared
+    scheme = SimpleNamespace(prepare_input_for_overlap=ops.quantize)
+    ops.qkvz.quant_method = SimpleNamespace(quant_method=scheme)
+    ops.qkvz._forward_pre_hooks = {1: object()} if case == "hook" else {}
+    ops.qkvz._forward_hooks = {}
     ops.ba.gather_output = False
     ops.ba.custom_op = object() if case == "custom" else None
     ops.ba.output_size_per_partition = 64 if case == "width" else 8
@@ -237,25 +250,31 @@ def test_eager_projection_order(gdn_dispatch, case):
             npu=SimpleNamespace(current_stream=lambda: main, is_current_stream_capturing=lambda: case == "capture"),
         ),
         _gdn_ba_stream=lambda: aux,
+        AscendMergedColumnParallelLinear=object if case == "local" else type(ops.qkvz),
+        AscendLinearMethod=SimpleNamespace,
+        AscendW8A8DynamicLinearMethod=object if case == "unsupported_scheme" else SimpleNamespace,
         npu_stream_switch=ops.switch,
         HardwareCapability=SimpleNamespace(GDN_PROJECTION_OVERLAP="overlap"),
         get_current_hardware_profile=lambda: SimpleNamespace(
             supports=lambda cap: cap == "overlap" and case != "unsupported_device"
         ),
     )
-    assert gdn_dispatch["_project_gdn_inputs"](layer, hidden, packed=False) == ("qkvz", ba)
-    if case == "local":
-        assert ops.mock_calls == [
+    assert gdn_dispatch["_project_gdn_inputs"](layer, hidden, packed=case == "packed") == ("qkvz", ba)
+    if case in {"local", "dynamic", "packed", "hook", "unsupported_scheme", "no_preparation"}:
+        before_event = [call.quantize(ops.qkvz, hidden)] if case in {"dynamic", "no_preparation"} else []
+        expected = before_event + [
             call.main.record_event(),
+            *([call.qkvz(prepared)] if case == "dynamic" else []),
             call.read(aux),
             call.switch(aux),
             call.aux.wait_event("ready"),
             call.ba(hidden),
             call.aux.record_event(),
-            call.qkvz(hidden),
+            *([] if case == "dynamic" else [call.qkvz(hidden)]),
             call.consume(main),
             call.main.wait_event("done"),
         ]
+        assert ops.mock_calls == expected
     else:
         assert ops.mock_calls == [call.qkvz(hidden), call.ba(hidden)]
 
