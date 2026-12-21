@@ -670,6 +670,26 @@ def bootstrap_custom_op_env(*, include_vendor_lib: bool = False) -> None:
             _prepend_env_path("LD_LIBRARY_PATH", vendor_lib_path)
 
 
+@lru_cache(maxsize=1)
+def bootstrap_flashinfer_op_env() -> None:
+    """Import flashinfer before CANN snapshots ``ASCEND_CUSTOM_OPP_PATH``.
+
+    The wheel registers its vendor directories at import time, but CANN
+    reads the variable once at the first NPU call -- the attention path's
+    lazy import is too late. No-op when the wheel is absent.
+    """
+    try:
+        if find_spec("flashinfer") is None:
+            return
+        import flashinfer  # noqa: F401
+    except Exception:
+        logger.warning(
+            "flashinfer package found but failed to import; "
+            "the INT8 KV cache (C8) path will not be available. "
+            "Fix or uninstall the flashinfer package if this is unexpected."
+        )
+
+
 def _custom_pad(x, pad_dims):
     # pad the input tensor to the shape of pad_dims
     # input: (13, 30), pad_dims: [0, 2, 0, 3]
@@ -848,6 +868,47 @@ def current_stream() -> torch.npu.Stream:
         # we return the default stream.
         _CURRENT_STREAM = torch.npu.current_stream()
     return _CURRENT_STREAM
+
+
+def _busy_stream_ids(device: torch.device) -> set[int]:
+    from vllm.utils.torch_utils import current_stream as vllm_current_stream
+
+    # Different Python wrappers can refer to the same stream in the NPU pool.
+    busy = {
+        torch.npu.default_stream(device).stream_id,
+        torch.accelerator.current_stream(device.index).stream_id,
+    }
+    vllm_stream = vllm_current_stream()
+    if vllm_stream.device == device:
+        busy.add(vllm_stream.stream_id)
+    return busy
+
+
+def _allocate_aux_stream(device: torch.device, name: str, busy: set[int]) -> torch.Stream:
+    for _ in range(len(busy) + 1):
+        stream = torch.Stream(device=device)
+        if stream.stream_id not in busy:
+            return stream
+    raise RuntimeError(f"Could not allocate a separate {name} stream on {device}")
+
+
+def get_aux_stream(device: torch.device, name: str, *, avoid_current: bool = False) -> torch.Stream:
+    """Share a named stream within a workspace, avoiding default/current pool aliases."""
+    from vllm.v1.worker.workspace import current_workspace_manager
+
+    def allocate() -> list[torch.Stream]:
+        return [_allocate_aux_stream(device, name, _busy_stream_ids(device))]
+
+    slot = current_workspace_manager().get_persistent_resource(("ascend_aux_stream", device, name), allocate)
+    stream = slot[0]
+    if avoid_current:
+        busy = _busy_stream_ids(device)
+        if stream.stream_id in busy:
+            replacement = _allocate_aux_stream(device, name, busy)
+            replacement.wait_stream(stream)
+            slot[0] = replacement
+            stream = replacement
+    return stream
 
 
 def global_stream() -> torch.npu.Stream:
