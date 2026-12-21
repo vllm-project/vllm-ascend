@@ -195,6 +195,8 @@ def _prefill_groups(request_ranges: list[PrefillRequestRange], kv_row_budget: in
 class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
     """Use pre-RoPE query rows and return MXFP8 attention outputs to WoA."""
 
+    allow_prompt_tail_mqa = True
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         from vllm_ascend.third_party import flashmla

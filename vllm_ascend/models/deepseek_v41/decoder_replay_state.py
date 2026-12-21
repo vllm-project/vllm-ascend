@@ -635,7 +635,7 @@ class DecoderReplayState:
             slot_mappings = inputs.slot_mappings[:, : self.num_tokens]
             query_start_loc = batch.query_start_loc[: num_reqs + 1]
         rope = get_cos_and_sin_dsa(positions, use_cache=False)
-        batch_shared: dict[str, Any] = {}
+        batch_shared: dict[str, Any] = {"prompt_only": bool(batch.is_prefilling_np[:num_reqs].all())}
         group_shared: dict[int, dict[str, Any]] = {}
         metadata: dict[str, AscendDSAV41Metadata] = {}
         query_start_loc_cpu = torch.from_numpy(offsets)
@@ -697,7 +697,7 @@ class DecoderReplayState:
                         0,
                         first_common,
                         num_actual_reqs=num_reqs,
-                        common_v41_batch_metadata={},
+                        common_v41_batch_metadata={"prompt_only": batch_shared["prompt_only"]},
                         common_v41_metadata={},
                         rope_views=rope,
                         smla_plan_ratios=self.layers.first_swa_plan_ratios,

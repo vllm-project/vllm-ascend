@@ -363,7 +363,7 @@ class AscendModelState(DefaultModelState):
         )
         rope = get_cos_and_sin_dsa(common.positions, use_cache=False)
         metadata = {}
-        batch_shared: dict[str, Any] = {}
+        batch_shared: dict[str, Any] = {"prompt_only": bool(input_batch.is_prefilling_np[:num_reqs].all())}
         group_shared: dict[int, dict[str, Any]] = {}
         for group_id, layer_names, builder in self._decoder_replay_builders:
             group_common = common.replace(
@@ -747,6 +747,8 @@ class AscendModelState(DefaultModelState):
             num_actual_tokens=num_actual_tokens,
             num_input_tokens=num_input_tokens,
             is_prefilling=is_prefilling,
+            prompt_only=input_batch.prefill_runs_as_decode_np is not None
+            and bool(input_batch.is_prefilling_np[:num_actual_reqs].all()),
             query_start_loc_gpu=input_batch.query_start_loc,
             query_start_loc_cpu=query_start_loc_cpu,
             max_query_len=max_query_len,

@@ -204,10 +204,15 @@ def test_floor_only_preserves_padding_phase_and_cut_visibility(state, monkeypatc
     seen: dict[str, Any] = {}
 
     def entry(tag):
+        def build(_i, common, **kwargs):
+            # Candidate producers and consumers must agree on MQA eligibility.
+            assert kwargs["common_v41_batch_metadata"]["prompt_only"] is True
+            return seen.setdefault(tag, common)
+
         return (
             0,
             ["cut.swa", "dec.swa"],
-            SimpleNamespace(build=lambda _i, c, **_k: seen.setdefault(tag, c), take_device_metadata_tasks=lambda: []),
+            SimpleNamespace(build=build, take_device_metadata_tasks=lambda: []),
         )
 
     state.builders, state.first_swa_builder = [entry("dec")], entry("cut")

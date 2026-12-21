@@ -229,6 +229,7 @@ class AscendDSAV41Metadata(AttentionMetadata):
     num_actual_reqs: int = 0
     num_decodes: int = 0
     num_decode_tokens: int = 0
+    prompt_only: bool = False
     num_prefills: int = 0
     num_prefill_tokens: int = 0
     logical_block_size: int = 0
@@ -788,6 +789,8 @@ class AscendDSAV41Impl:
             )
         )
 
+    allow_prompt_tail_mqa = False
+
     def _can_use_mqa(self, prepared_indexer, metadata):
         if (
             not self.use_deepselect_indexer
@@ -797,8 +800,12 @@ class AscendDSAV41Impl:
             return False
         swa = metadata.swa
         return self._mqa_decode_batch(swa) or (
-            swa.num_prefills == swa.num_actual_reqs > 0
-            and swa.num_decodes == 0
+            # A cached one-token prompt tail is classified as decode for attention.
+            swa.num_prefills > 0
+            and (
+                (swa.num_prefills == swa.num_actual_reqs and swa.num_decodes == 0)
+                or (self.allow_prompt_tail_mqa and swa.prompt_only and swa.num_decodes > 0)
+            )
             and swa.causal is True
             and prepared_indexer.quantized_query.shape[0] == swa.num_actual_tokens
             and get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.NONE
@@ -1294,6 +1301,7 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         if query_start_loc.shape[0] != num_reqs + 1:
             query_start_loc = query_start_loc[: num_reqs + 1]
         return dict(
+            prompt_only=self.common_v41_batch_metadata.get("prompt_only", False),
             query_start_loc=query_start_loc,
             query_start_loc_cpu=getattr(common, "query_start_loc_cpu", None),
             seq_lens=seq_lens,

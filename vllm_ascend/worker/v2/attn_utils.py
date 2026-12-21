@@ -352,6 +352,7 @@ def build_attn_metadata(
     num_actual_tokens: int | None = None,
     num_input_tokens: int | None = None,
     is_prefilling: torch.Tensor | None = None,
+    prompt_only: bool = False,
     pcp_partitioned: bool = False,
     pcp_context: "AscendPCPAttentionContext | None" = None,
     model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
@@ -426,7 +427,7 @@ def build_attn_metadata(
     step_metadata_builders: list[tuple[list[str], Any]] = []
     # Share request-level DSA metadata across cache groups in one execution.
     common_ratio_to_sas_metadata: dict[Any, Any] = {}
-    common_v41_batch_metadata: dict[Hashable, Any] = {}
+    common_v41_batch_metadata: dict[Hashable, Any] = {"prompt_only": prompt_only}
     flashmla_swa_groups: list[SWAGroup] = []
     packed_slot_groups: list[PackedSlotGroup] | None = (
         [] if full_graph_mode and pcp_context is None and not for_cudagraph_capture else None

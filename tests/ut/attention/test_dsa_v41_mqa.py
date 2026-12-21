@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
+import numpy as np
 import torch
 
 from vllm_ascend import utils
@@ -240,6 +241,40 @@ class TestV41MQADecode(TestCase):
         self.assertEqual(sparse.call_count, 2)
         self.assertIs(sparse.call_args.args[1], query)
         self.assertIs(sparse.call_args.args[5], scheduled)
+
+    def test_prompt_tail_mqa(self):
+        from vllm_ascend.attention.dsa_v41_flashmla import AscendDSAV41FlashMLAImpl
+        from vllm_ascend.attention.utils import apply_prefill_as_decode_mask
+
+        impl = AscendDSAV41FlashMLAImpl.__new__(AscendDSAV41FlashMLAImpl)
+        impl.use_deepselect_indexer = True
+        context = SimpleNamespace(cudagraph_runtime_mode=dsa_v41.CUDAGraphMode.NONE)
+        cache = SimpleNamespace(max_cache_seq_len=8192)
+        swa = SimpleNamespace(num_actual_reqs=2, causal=True)
+        metadata = SimpleNamespace(swa=swa, indexer=SimpleNamespace(cache=cache))
+        with (
+            patch.object(dsa_v41, "get_forward_context", return_value=context),
+            patch.object(dsa_v41, "uses_a5_packed_cache", return_value=True),
+        ):
+            # The tail can include five draft placeholders.
+            for tail, prompt_only, padding, expected in (
+                (1, True, 0, True),
+                (6, True, 0, True),
+                (1, False, 0, False),
+                (1, True, 1, False),
+            ):
+                with self.subTest(tail=tail, prompt_only=prompt_only, padding=padding):
+                    prompts = np.array([prompt_only, True])
+                    mask = apply_prefill_as_decode_mask(prompts, np.array([prompt_only, False]))
+                    swa.prompt_only = bool(prompts.all())
+                    swa.is_prefilling = torch.from_numpy(mask)
+                    swa.num_actual_tokens = tail + 2048
+                    swa.query_start_loc_cpu = torch.tensor([0, tail, swa.num_actual_tokens])
+                    swa.num_decodes, _, swa.num_prefills, _ = dsa_v41._request_counts(swa, 2)
+                    self.assertEqual((swa.num_decodes, swa.num_prefills), (1, 1))
+                    query = torch.empty(swa.num_actual_tokens + padding, 32, 64, device="meta")
+                    prepared = SimpleNamespace(quantized_query=query)
+                    self.assertEqual(impl._can_use_mqa(prepared, metadata), expected)
 
     def test_prefill_and_decode_select_shared_topk(self):
         prefix = "model.layers.0.self_attn.indexer.k_cache"
