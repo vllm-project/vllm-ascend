@@ -1,4 +1,5 @@
 import asyncio
+import errno
 from contextlib import aclosing
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -6,6 +7,8 @@ from unittest.mock import AsyncMock
 import msgspec
 import pytest
 import zmq.asyncio
+from zmq.constants import SocketOption, SocketType
+from zmq.error import ZMQError
 
 from examples.disaggregated_prefill_v1 import load_balance_proxy_server_example as proxy
 
@@ -13,13 +16,13 @@ from examples.disaggregated_prefill_v1 import load_balance_proxy_server_example 
 @pytest.mark.parametrize("host", ["127.0.0.1", "::1"])
 def test_cancel_before_decode_returns_hybrid_hold_to_producer(monkeypatch, host):
     async def run():
-        with zmq.asyncio.Context.instance().socket(zmq.REP) as producer:
+        with zmq.asyncio.Context.instance().socket(SocketType.REP) as producer:
             if host == "::1":
-                producer.setsockopt(zmq.IPV6, 1)
+                producer.setsockopt(SocketOption.IPV6, 1)
                 try:
                     port = producer.bind_to_random_port("tcp://[::1]")
-                except zmq.ZMQError as exc:
-                    if exc.errno not in (zmq.EADDRNOTAVAIL, zmq.EAFNOSUPPORT):
+                except ZMQError as exc:
+                    if exc.errno not in (errno.EADDRNOTAVAIL, errno.EAFNOSUPPORT):
                         raise
                     pytest.skip("IPv6 loopback unavailable")
             else:
