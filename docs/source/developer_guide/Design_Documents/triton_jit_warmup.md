@@ -56,13 +56,13 @@ Place `register_warmup(...)` in the initialization path of the component that se
 | Operator owner | Where to register or integrate | Source reference |
 | --- | --- | --- |
 | Model | Register in the model layer's `__init__`, while the runner constructs the model inside its registry window. | `DeepseekV41Indexer.__init__` registers indexer kernels in [indexer.py](https://github.com/vllm-project/vllm-ascend/blob/main/vllm_ascend/models/deepseek_v41/indexer.py). |
-| Attention | Register in the selected metadata builder's `__init__`. If keys need allocated cache layouts, register after allocation in the runner's cache initialization window. | `AscendDSAMetadataBuilder.__init__` in [dsa_v1.py](https://github.com/vllm-project/vllm-ascend/blob/main/vllm_ascend/attention/dsa_v1.py); `initialize_kv_cache` in the [runner](https://github.com/vllm-project/vllm-ascend/blob/main/vllm_ascend/worker/v2/model_runner.py). |
+| Attention | Register in the selected metadata builder's `__init__`. If keys need allocated cache layouts, register after allocation in the runner's cache initialization window. | `AscendHiSparseMetadataBuilder.__init__` in [sfa_hisparse.py](https://github.com/vllm-project/vllm-ascend/blob/main/vllm_ascend/attention/sfa_hisparse.py); `initialize_kv_cache` in the [runner](https://github.com/vllm-project/vllm-ascend/blob/main/vllm_ascend/worker/v2/model_runner.py). |
 | Sampling | When adding an Ascend sampling wrapper, register it during initialization of the selected sampling component, inside the runner registry window. | Use the [runner](https://github.com/vllm-project/vllm-ascend/blob/main/vllm_ascend/worker/v2/model_runner.py) that constructs the component; the former v1 sampling registration helper has been removed. |
 | Worker / runner | Own registry windows and compilation timing. For keys requiring final component or input-batch metadata, call a late-registration helper before `registry.warmup()`. | `_register_dspark_swa_indices_warmup` and `kernel_warmup` in [kernel_warmup.py](https://github.com/vllm-project/vllm-ascend/blob/main/vllm_ascend/model_executor/warmup/kernel_warmup.py). |
 | Compilation pass | If a pass introduces a wrapped Triton operator, provide its key domain through an initialization or late-registration path above, once its configuration is known. A graph rewrite alone does not register the wrapper. | Follow the wrapper and registration steps in this guide; the current Ascend compilation directory has no dedicated `register_warmup` entry point. |
-| Runtime | Call the same wrapper instance with real tensors. Register variants before serving; a runtime call alone does not populate the warmup registry. | `triton_q_rms` in [rms_norm.py](https://github.com/vllm-project/vllm-ascend/blob/main/vllm_ascend/ops/triton/rms_norm.py). |
+| Runtime | Call the same wrapper instance with real tensors. Register variants before serving; a runtime call alone does not populate the warmup registry. | `scatter_min_representatives` in [hisparse.py](https://github.com/vllm-project/vllm-ascend/blob/main/vllm_ascend/ops/triton/hisparse.py). |
 
-For the Q-RMS path, the runner's `_initialize_kv_cache_upstream` activates the registry around the upstream cache initialization that constructs attention metadata builders. The builder then registers the same wrapper instance used by `triton_q_rms`.
+For HiSparse, the runner's `_initialize_kv_cache_upstream` activates the registry around the upstream cache initialization that constructs attention metadata builders. The builder then registers the same wrapper instance used by `scatter_min_representatives`.
 
 For a new initialization path, check that the caller encloses component construction in `with runner.jit_warmup_registry.activate():`. If it does not, add the window at the runner call site using its existing registry. A late-registration helper must also activate that same registry. Registration outside a window is a no-op; importing a wrapper alone does not register it.
 
@@ -126,10 +126,10 @@ with runner.jit_warmup_registry.activate():
 - Verify warmup argument binding and unchanged runtime output after wrapper migration.
 - On the target device, test cold and warm caches; record compilation separately for dummy runs, explicit warmup, graph capture and serving.
 
-Add tests under `tests/ut/model_executor/warmup/`. Refer to [test_jit_warmup_rms.py](https://github.com/vllm-project/vllm-ascend/blob/main/tests/ut/model_executor/warmup/test_jit_warmup_rms.py) for keys and registration, and [test_kernel_warmup.py](https://github.com/vllm-project/vllm-ascend/blob/main/tests/ut/model_executor/warmup/test_kernel_warmup.py) for orchestration. In a prepared test environment, run:
+Add tests under `tests/ut/model_executor/warmup/`. Refer to [test_hisparse_representatives.py](https://github.com/vllm-project/vllm-ascend/blob/main/tests/ut/model_executor/warmup/test_hisparse_representatives.py) for compile keys and launch arguments, and [test_kernel_warmup.py](https://github.com/vllm-project/vllm-ascend/blob/main/tests/ut/model_executor/warmup/test_kernel_warmup.py) for orchestration. In a prepared test environment, run:
 
 ```bash
-python -m pytest tests/ut/model_executor/warmup/test_jit_warmup_rms.py tests/ut/model_executor/warmup/test_kernel_warmup.py -q
+python -m pytest tests/ut/model_executor/warmup/test_hisparse_representatives.py tests/ut/model_executor/warmup/test_kernel_warmup.py -q
 ```
 
 Mock tests validate registration and scheduling; use device tests for compilation coverage and numerical correctness.

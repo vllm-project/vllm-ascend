@@ -14,7 +14,7 @@ from vllm.model_executor.warmup.jit_warmup_tilelang_helper import kernel_launche
 
 from tests.ut.model_executor.warmup.helpers import make_mock_worker, make_registry
 from vllm_ascend.ops.tilelang import ascend_jit_warmup as jit
-from vllm_ascend.ops.triton import rms_norm
+from vllm_ascend.ops.triton import hisparse
 
 kw = importlib.import_module("vllm_ascend.model_executor.warmup.kernel_warmup")
 
@@ -188,7 +188,7 @@ def test_worker_filters_unavailable_backends(tilelang_first, has_triton, has_til
     worker = make_mock_worker()
     registry = worker.model_runner.jit_warmup_registry
     tilelang_kernel = CopyKernel()
-    triton_kernel = rms_norm._TRITON_Q_RMS_KERNEL
+    triton_kernel = hisparse._TRITON_SCATTER_MIN_REPRESENTATIVES
     registrations = [(triton_kernel, (worker.vllm_config,)), (tilelang_kernel, ([128],))]
     if tilelang_first:
         registrations.reverse()
