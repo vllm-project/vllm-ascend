@@ -3,6 +3,7 @@
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 
 import asyncio
+import contextlib
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any
@@ -197,10 +198,8 @@ def _call_preprocess_chat(serving: Any, request: ChatCompletionRequest, default_
 
         chat_template_config = ChatTemplateConfig(default_chat_template_kwargs=default_kwargs)
         if not hasattr(chat_template_config, "resolve_content_format"):
-            try:
+            with contextlib.suppress(AttributeError, TypeError):
                 chat_template_config.resolve_content_format = lambda content_format: content_format
-            except (AttributeError, TypeError):
-                pass
         serving.renderer.chat_template_config = chat_template_config
     return asyncio.run(OnlineRenderer.preprocess_chat(serving, request, request.messages))
 
