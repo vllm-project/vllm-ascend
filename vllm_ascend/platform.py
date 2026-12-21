@@ -45,15 +45,20 @@ from vllm_ascend.feature_validation import (
     _validate_draft_decode_context_parallel_config,
     _validate_draft_early_exit_config,
     _validate_eplb_config,
+    _validate_finegrained_tp_config,
     _validate_full_graph_ep_lora,
+    _validate_kv_load_failure_policy,
+    _validate_mooncake_connector_v1_role,
     _validate_parallel_config,
     _validate_sequence_parallelism,
+    _validate_sparse_kv_offload_config,
     _validate_speculative_watermarking,
     _validate_target_dcp_config,
 )
 from vllm_ascend.models.config import (
     _configure_minimax_m3_a5_mixed_kv_cache,
     _get_deepseek_v4_variant,
+    _init_deepseek_v41_engram_config,
     _normalize_mistral_large4_kv_cache_dtype,
     _restore_deepseek_v4_compress_ratios,
     _validate_deepseek_v4_tp_config,
@@ -628,12 +633,11 @@ class NPUPlatform(Platform):
         from vllm_ascend.quantization.utils import maybe_auto_detect_quantization
         from vllm_ascend.logger import configure_ascend_file_logging, configure_ascend_logging
 
-        # 1.Configure logging
+        # 1. Configure logging and early exit
         additional_config = vllm_config.additional_config or {}
         configure_ascend_file_logging(additional_config.get("ascend_log_path"))
         configure_ascend_logging()
 
-        # 2.Early exit checks and validate parallel config
         device_config = getattr(vllm_config, "device_config", None)
         if device_config is not None and getattr(device_config, "device_type", cls.device_type) != cls.device_type:
             logger.debug("Skipping Ascend-specific config updates for device type %s.", device_config.device_type)
@@ -646,14 +650,19 @@ class NPUPlatform(Platform):
         if not vllm_version_is("0.35.0") and vllm_config.cache_config.kv_cache_host_pinned:
             raise ValueError("kv_cache_host_pinned is not supported on Ascend.")
 
+        # 2. Complete config prerequisites and initialize AscendConfig
         _validate_model_config(vllm_config.model_config)
-        _validate_speculative_watermarking(vllm_config)
-        _normalize_sleep_backend(vllm_config.model_config)
         _restore_deepseek_v4_compress_ratios(vllm_config)
-        _validate_indexer_pp_config(vllm_config)
-        _validate_deepseek_v4_tp_config(vllm_config)
+        _init_deepseek_v41_engram_config(vllm_config)
+        _normalize_mistral_large4_kv_cache_dtype(vllm_config)
+        maybe_auto_detect_quantization(vllm_config)
+        _fix_incompatible_config(vllm_config)
+        # ascend_config is only used for verification, this object must NOT be modified here
+        ascend_config = init_ascend_config(vllm_config)
 
+        # 3. Validate static feature and model constraints
         producer_dcp = _validate_target_dcp_config(vllm_config)
+        _validate_speculative_watermarking(vllm_config)
         _validate_draft_early_exit_config(vllm_config)
         _validate_adaptive_verification_config(vllm_config)
         _validate_draft_decode_context_parallel_config(vllm_config)
@@ -661,56 +670,53 @@ class NPUPlatform(Platform):
         _validate_eplb_config(vllm_config)
         if vllm_config.kv_transfer_config:
             check_kv_extra_config(vllm_config)
-        _validate_engram_config(vllm_config)
-        _configure_minimax_m3_a5_mixed_kv_cache(vllm_config)
+        _validate_direct_reload_config(vllm_config, ascend_config)
+        _validate_kv_load_failure_policy(vllm_config)
+        _validate_mooncake_connector_v1_role(vllm_config)
+        _validate_sparse_kv_offload_config(vllm_config, ascend_config)
+        _validate_finegrained_tp_config(vllm_config, ascend_config)
 
-        # 3.Auto detect quantization method and verify cache dtype
-        _normalize_mistral_large4_kv_cache_dtype(vllm_config)
-        maybe_auto_detect_quantization(vllm_config)
         from vllm_ascend.quantization.methods.kv_cache.turboquant.config import validate_turboquant
 
         validate_turboquant(vllm_config)
         if vllm_config.cache_config.cache_dtype == "fp8" or vllm_config.attention_config.indexer_kv_dtype == "fp8":
             assert get_current_hardware_profile().supports(HardwareCapability.FP8_ATTENTION)
 
-        # 4.Make sure the config is compatible with Ascend
-        _fix_incompatible_config(vllm_config)
-
-        # 5.Initialize Ascend config and validate Ascend-specific options
-        # (fused MC2 exclusivity + scheduler extension policies)
-        # ascend_config is only used for verification, this object must NOT be modified here
-        ascend_config = init_ascend_config(vllm_config)
         validate_model_config(vllm_config, ascend_config)
+        _validate_indexer_pp_config(vllm_config)
+        _validate_deepseek_v4_tp_config(vllm_config)
+        _validate_engram_config(vllm_config)
+
+        # 4. Apply platform, model, and component configurations
+        _normalize_sleep_backend(vllm_config.model_config)
+        _configure_minimax_m3_a5_mixed_kv_cache(vllm_config)
         _fix_upstream_eplb_config(vllm_config, ascend_config)
-        _validate_direct_reload_config(vllm_config, ascend_config)
         _check_ascend_config(vllm_config, ascend_config)
-
-        # 6.Update compilation / cudagraph modes (ascend_config -> vllm_config).
         _update_compilation_modes(vllm_config, ascend_config)
-
-        # 7.Recompute cudagraph sizes and setup compile backend (vllm_config).
         _setup_compile_backend(
             vllm_config,
             compile_backend=cls.get_compile_backend(),
             enable_shared_expert_dp=ascend_config.enable_shared_expert_dp,
         )
-
-        # 8.Setup worker class and scheduler (ascend_config -> vllm_config).
         _setup_worker_and_scheduler(vllm_config, ascend_config)
-
-        # 9.Validate parallel layouts after resolving the graph mode.
-        _validate_initial_dcp_kv_interleave(vllm_config)
-        _validate_sequence_parallelism(vllm_config)
-        _validate_full_graph_ep_lora(vllm_config, ascend_config)
-
-        # 10.Set pytorch NPU allocator env (vllm_config)
-        _set_pytorch_npu_alloc_env(vllm_config)
 
         # Resolve any model-owned transfer view before scheduler and worker configs diverge.
         if vllm_config.kv_transfer_config is not None:
+            # Make engine_id unique so P/D nodes or restarts never collide;
+            # _engine_id_patched keeps it idempotent.
+            if not getattr(vllm_config.kv_transfer_config, "_engine_id_patched", False):
+                vllm_config.kv_transfer_config.engine_id = f"{vllm_config.kv_transfer_config.engine_id}-{uuid4().hex}"
+                vllm_config.kv_transfer_config._engine_id_patched = True
+
             from vllm_ascend.models import configure_kv_transfer
 
             configure_kv_transfer(vllm_config)
+
+        # 5. Run post-setup validations and set runtime environment
+        _validate_initial_dcp_kv_interleave(vllm_config)
+        _validate_sequence_parallelism(vllm_config)
+        _validate_full_graph_ep_lora(vllm_config, ascend_config)
+        _set_pytorch_npu_alloc_env(vllm_config)
 
         # Capture the pool identity after quantization detection and before worker startup.
         if prepare_identity := getattr(producer_dcp, "prepare_pool_model_identity", None):
@@ -1089,12 +1095,6 @@ def _fix_incompatible_config(vllm_config: VllmConfig) -> None:
                 "parameter=enable_permute_local_kv, action: resetting to False. "
             )
             vllm_config.kv_transfer_config.enable_permute_local_kv = False
-
-        # Make engine_id unique so P/D nodes or restarts never collide;
-        # _engine_id_patched keeps it idempotent.
-        if not getattr(vllm_config.kv_transfer_config, "_engine_id_patched", False):
-            vllm_config.kv_transfer_config.engine_id = f"{vllm_config.kv_transfer_config.engine_id}-{uuid4().hex}"
-            vllm_config.kv_transfer_config._engine_id_patched = True
 
     # ==================== 8. Attention Config ====================
     if vllm_config.attention_config:

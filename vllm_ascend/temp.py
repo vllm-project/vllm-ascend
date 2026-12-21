@@ -18,7 +18,6 @@ from vllm_ascend.device.hardware_profile import (
     HardwareCapability,
     get_current_hardware_profile,
 )
-from vllm_ascend.feature_validation import _validate_kv_load_failure_policy, _validate_mooncake_connector_v1_role
 from vllm_ascend.models.config import _MINIMAX_M3_ARCHITECTURES
 from vllm_ascend.utils import (
     is_decoder_append_prefill_scheduler,
@@ -116,13 +115,6 @@ def _check_ascend_config(vllm_config: VllmConfig, ascend_config) -> None:
     # Validate scheduler extension policies (read ascend_config.scheduler_config)
     from vllm_ascend.core.recompute_scheduler import RecomputeSchedulerConfig
 
-    attention_config = getattr(vllm_config, "attention_config", None)
-    if (
-        getattr(attention_config, "hisparse_config", None) is not None
-        and ascend_config.sparse_kv_offload_config.enabled
-    ):
-        raise ValueError("Sparse KV offload cannot be combined with HiSparse")
-
     additional_config = vllm_config.additional_config
     if additional_config is None:
         vllm_config.additional_config = {}
@@ -146,9 +138,6 @@ def _check_ascend_config(vllm_config: VllmConfig, ascend_config) -> None:
                 "(kv_role='kv_both' or no kv_transfer_config), and is not supported in "
                 "PD-disaggregated mode (kv_role='kv_producer'/'kv_consumer')."
             )
-
-    _validate_kv_load_failure_policy(vllm_config)
-    _validate_mooncake_connector_v1_role(vllm_config)
 
     # short_request_first_config requires FCFS and excludes batch-job and
     # kv-consumer paths. When profiling-chunk is also enabled, the profiling
@@ -236,19 +225,6 @@ def _check_ascend_config(vllm_config: VllmConfig, ascend_config) -> None:
                 decoder_append_prefill=decoder_append,
             )
             vllm_config.scheduler_config = recompute_scheduler_config
-
-    # Checked here, not in AscendConfig: MultiConnector children re-validate the config
-    # with per-child copies that cannot see sibling connectors.
-    kv_transfer_config = vllm_config.kv_transfer_config
-    offload_missing = kv_transfer_config is None or not kv_transfer_config.has_connector("PreemptOffloadConnector")
-    # Only a real split (size > 1) needs the offload guarantee, mirroring the runner gate.
-    ftpc = ascend_config.finegrained_tp_config
-    if offload_missing and ftpc.requires_graph(vllm_config):
-        raise AssertionError(
-            "Fine-grained projection / MLP TP require PreemptOffloadConnector "
-            "(via MultiConnector): a preempted request must not return to the prefill node, "
-            "whose recomputed KV loses precision."
-        )
 
 
 def _update_compilation_modes(vllm_config: VllmConfig, ascend_config: AscendConfig) -> None:

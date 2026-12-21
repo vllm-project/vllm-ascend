@@ -98,8 +98,31 @@ def _normalize_mistral_large4_kv_cache_dtype(vllm_config: VllmConfig) -> None:
         cache_config.cache_dtype = "fp8"
 
 
+def _init_deepseek_v41_engram_config(vllm_config: VllmConfig) -> None:
+    if getattr(vllm_config, "engram_config", None) is not None:
+        return
+    model_config = vllm_config.model_config
+    spec = vllm_config.speculative_config
+    if spec is not None and model_config is spec.draft_model_config:
+        model_config = spec.target_model_config
+    if (
+        model_config is None
+        or model_config.architecture != "DeepseekV41ForCausalLM"
+        or not getattr(model_config.hf_text_config, "engram_layer_ids", None)
+    ):
+        return
+    # Upstream skips automatic Engram defaults on non-CUDA platforms.
+    # Supply its native config here and reuse its resolver and validation.
+    from vllm.config import EngramConfig, VllmConfig
+
+    vllm_config.engram_config = EngramConfig()
+    VllmConfig._resolve_and_verify_engram_config(vllm_config)
+
+
 def _validate_engram_config(vllm_config: VllmConfig) -> None:
     engram_config = getattr(vllm_config, "engram_config", None)
+    if engram_config is None:
+        return
     model_config = vllm_config.model_config
     spec = vllm_config.speculative_config
     if spec is not None and model_config is spec.draft_model_config:
@@ -117,30 +140,16 @@ def _validate_engram_config(vllm_config: VllmConfig) -> None:
         "Qwen4ExpForConditionalGeneration",
         "Qwen4MoeForConditionalGeneration",
     ):
-        if engram_config is not None:
-            if getattr(engram_config, "disk_offload", False):
-                raise ValueError("Qwen PLE disk offload is not supported on Ascend")
-            if engram_config.cpu_offload:
-                if engram_config.embedding_across_dp or engram_config.use_thp:
-                    raise ValueError("Qwen PLE UVA offload requires ETP=TP without THP")
+        if getattr(engram_config, "disk_offload", False):
+            raise ValueError("Qwen PLE disk offload is not supported on Ascend")
+        if engram_config.cpu_offload:
+            if engram_config.embedding_across_dp or engram_config.use_thp:
+                raise ValueError("Qwen PLE UVA offload requires ETP=TP without THP")
         # Qwen4Exp PLE is managed by its model-specific implementation and the
         # upstream ngram_embedding, which reads engram_config directly. Keep the
         # config flowing to upstream instead of clearing it; model/layer/device
         # validation is already patched in patch_engram_config.py.
         return
-    if engram_config is None:
-        if (
-            model_config is None
-            or model_config.architecture != "DeepseekV41ForCausalLM"
-            or not getattr(model_config.hf_text_config, "engram_layer_ids", None)
-        ):
-            return
-        # Upstream skips automatic Engram defaults on non-CUDA platforms.
-        # Supply its native config here and reuse its resolver and validation.
-        from vllm.config import EngramConfig, VllmConfig
-
-        vllm_config.engram_config = engram_config = EngramConfig()
-        VllmConfig._resolve_and_verify_engram_config(vllm_config)
 
     if model_config is None or model_config.architecture != "DeepseekV41ForCausalLM":
         raise ValueError("Ascend Engram requires DeepSeek V4.1.")
