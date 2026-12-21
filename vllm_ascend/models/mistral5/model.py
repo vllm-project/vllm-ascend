@@ -16,6 +16,7 @@ from vllm.models.mistral.mistral5.nvidia import moe  # type: ignore[import-not-f
 from .attention import NanoGDP, NanoMQA
 from .moe import NanoExperts, NanoFFN
 from .ops import copy_expert_shard, dequantize_expert_shard
+from .sparse import validate_sparse_runtime
 
 _MAX_PENDING_EXPERT_BYTES = 64 * 1024 * 1024
 
@@ -105,6 +106,8 @@ class NanoModel(mistral5.Mistral5Model):
         spec_config.index_topk = config.nano_topk
         self.layer_specs = mistral5.get_mistral5_layer_specs(spec_config)
         self.sparse = vllm_config.model_config.max_model_len > config.nano_topk
+        if self.sparse:
+            validate_sparse_runtime()
         self.num_residual_streams = config.num_residual_streams
         self.residual_in_fp32 = getattr(config, "residual_in_fp32", False)
         self.embed_tokens = mistral5.VocabParallelEmbedding(

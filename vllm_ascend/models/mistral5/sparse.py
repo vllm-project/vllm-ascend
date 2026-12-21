@@ -10,6 +10,19 @@ from vllm.model_executor.layers.layernorm import LayerNorm
 from vllm.model_executor.layers.linear import MergedColumnParallelLinear, ReplicatedLinear
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+
+
+def validate_sparse_runtime() -> None:
+    """Reject unsupported sparse execution before allocating model weights."""
+    if not get_current_hardware_profile().supports(HardwareCapability.PACKED_BF16_SPARSE_MQA):
+        raise ValueError("Sparse Mistral 5 Nano requires Ascend 950 with packed BF16 sparse MQA support")
+    if not all(
+        callable(getattr(torch_npu, name, None)) for name in ("npu_lightning_indexer", "npu_sparse_flash_attention")
+    ):
+        raise RuntimeError(
+            "Sparse Mistral 5 Nano requires the CANN LightningIndexer and SparseFlashAttention operators"
+        )
 
 
 def round_index(x, floor):
