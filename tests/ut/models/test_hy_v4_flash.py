@@ -649,6 +649,7 @@ def test_sparse_verification_preserves_indexpool_accuracy_boundary(
         updated_requests.append(request)
 
     monkeypatch.setattr(attention_backend, "get_forward_context", lambda: SimpleNamespace(additional_kwargs={}))
+    monkeypatch.setattr(torch.npu, "current_stream", lambda *args: SimpleNamespace(npu_stream=0))
     monkeypatch.setattr(attention_backend, "_update_decode_pool_batched", update_pool)
     monkeypatch.setattr(attention_backend, "_update_decode_pool", update_one)
     monkeypatch.setattr(attention_backend, "_compact_c8_context", compact)
