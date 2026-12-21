@@ -12,6 +12,9 @@ from vllm.exceptions import VLLMValidationError
 from vllm.inputs import tokens_input
 from vllm.renderers.online_renderer import OnlineRenderer
 
+from tests.ut.core.test_dyntra_lb_scheduler import create_dyntra_lb_scheduler
+from tests.ut.kv_offload.utils import create_request, create_vllm_config
+from vllm_ascend.core.recompute_scheduler import AsyncRecomputeScheduler
 from vllm_ascend.utils import vllm_version_is
 
 
@@ -31,7 +34,8 @@ class TestTokenBudget(IsolatedAsyncioTestCase):
             get_diff_sampling_param=lambda: {"max_tokens": default},
         )
         spec = SimpleNamespace(num_speculative_tokens=drafts) if drafts else None
-        renderer = Mock(tokenizer=None, config=SimpleNamespace(speculative_config=spec))
+        scheduler = SimpleNamespace(async_scheduling=False)
+        renderer = Mock(tokenizer=None, config=SimpleNamespace(speculative_config=spec, scheduler_config=scheduler))
         renderer.render_chat_async = AsyncMock(return_value=([[]], [tokens_input([1] * length)]))
         return OnlineRenderer(
             model, renderer, request_logger=None, chat_template=None, chat_template_content_format="auto"
@@ -66,6 +70,43 @@ class TestTokenBudget(IsolatedAsyncioTestCase):
         request = reused(6)
         await renderer.render_chat(request)
         self.assertEqual(request.max_tokens, 1)
+
+    async def test_async_reserves_unverified_drafts_before_the_next_step(self):
+        config = create_vllm_config(speculative_method="mtp", num_speculative_tokens=3)
+        config.kv_transfer_config = None
+        config.scheduler_config.async_scheduling = True
+        config.model_config.max_model_len = 10
+        renderer = OnlineRenderer(
+            config.model_config,
+            Mock(tokenizer=None, config=config),
+            request_logger=None,
+            chat_template=None,
+            chat_template_content_format="auto",
+        )
+
+        async def render(length, limit=None):
+            request = ChatCompletionRequest(
+                messages=self.messages,
+                max_completion_tokens=limit,
+                kv_transfer_params={"prompt_token_ids": [1] * length},
+            )
+            await renderer.render_chat(request)
+            return request.build_tok_params(renderer.model_config).max_output_tokens
+
+        with self.assertRaises(VLLMValidationError):
+            await render(3, 2)
+        self.assertEqual(await render(6, 1), 1)
+
+        for length, expected_limit, next_width in ((2, 2, 4), (3, 1, 0)):
+            limit = await render(length)
+            self.assertEqual(limit, expected_limit)
+            scheduler = create_dyntra_lb_scheduler(config, scheduler_cls=AsyncRecomputeScheduler)
+            req = create_request(1, num_tokens=length, max_tokens=limit)
+            scheduler.add_request(req)
+            req.num_computed_tokens = length - 1  # Replay the last prompt token.
+            self.assertEqual(scheduler.schedule().num_scheduled_tokens[req.request_id], 4)
+            # Schedule again before verification settles. Never dispatch a clipped query.
+            self.assertEqual(scheduler.schedule().num_scheduled_tokens.get(req.request_id, 0), next_width)
 
     async def test_completion_checks_each_prompt(self):
         renderer = self.make_renderer()

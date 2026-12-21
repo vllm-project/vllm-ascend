@@ -34,24 +34,27 @@ def _check_token_budget(render, get_inputs):
         if not prompts or (not params.max_output_tokens and not drafts):
             return result
 
-        # The last sample is part of the output budget.
+        # Async scheduling can issue the next verification before rejected
+        # drafts roll back. With one output token the scheduler skips that step.
         limit = self.model_config.max_model_len
         output = params.max_output_tokens or 1
-        max_input_tokens = limit - output - drafts
+        in_flight = drafts if self.renderer.config.scheduler_config.async_scheduling else 0
+        reserve = drafts + in_flight if output > 1 else drafts
+        max_input_tokens = limit - output - reserve
         input_len = max(extract_prompt_len(self.model_config, prompt) for prompt in prompts)
         if input_len > max_input_tokens:
             field = params.max_output_tokens_param
             requested = f"{field}={output}" if params.max_output_tokens else "at least one output token"
             raise VLLMValidationError(
                 f"Maximum context length is {limit} tokens. {input_len} input tokens, {requested} "
-                f"and {drafts} speculative tokens require {input_len + output + drafts} tokens. "
+                f"and {reserve} speculative tokens require {input_len + output + reserve} tokens. "
                 "Shorten the prompt or request fewer output tokens.",
                 parameter=field if params.max_output_tokens else "input_tokens",
                 value=params.max_output_tokens or input_len,
             )
 
         if params.max_output_tokens is None:
-            available = limit - input_len - drafts
+            available = max(1, limit - input_len - drafts - in_flight)
             if self._ascend_default_limit is None or self._ascend_default_limit > available:
                 setattr(request, params.max_output_tokens_param, available)
         return result

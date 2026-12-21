@@ -4,4 +4,6 @@ entries:
     text: >-
       On vLLM 0.34.0, Chat Completions, Completions and Responses return
       HTTP 400 if the prompt, requested output and speculative drafts exceed
-      the context limit. Shorten the prompt or lower the output limit.
+      the context limit. With async scheduling, multi-token generation
+      reserves room for two sets of drafts. Shorten the prompt or lower
+      the output limit if needed.

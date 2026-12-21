@@ -500,8 +500,8 @@
 #    Why:
 #       Clamping output to the remaining context can leave no room for drafts.
 #    How:
-#       Apply the v0.31 input limit to rendered prompts, reserving draft
-#       slots even when the client omits the output limit.
+#       Apply the v0.31 input limit after rendering. Reserve draft slots for
+#       the current step and, with async scheduling, one pending verification.
 #    Related PR:
 #       https://github.com/vllm-project/vllm/pull/57035
 #    Future Plan:
