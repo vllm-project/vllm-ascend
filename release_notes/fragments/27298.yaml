@@ -1,8 +1,0 @@
-pr: 27298
-entries:
-  - category: config
-    text: >-
-      Users can now override ``torch.npu.set_op_early_start`` via
-      ``additional_config.enable_op_early_start`` (default ``None`` disables it
-      on Ascend 960 and keeps the runtime default on other Ascend hardware).
-    hardware: [A6]
