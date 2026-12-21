@@ -55,17 +55,6 @@ def _register_with_class_name_alias(name: str, module_path: str, class_name: str
 
 
 def register_connector():
-    # Reuse vLLM's backend-neutral UMBP scheduler and worker lifecycle while
-    # selecting the AscendStore shared-pool runtime for NPU deployments.
-    from vllm.distributed.kv_transfer.kv_connector.v1.umbp.runtime import (
-        UMBPRuntimeFactory,
-    )
-
-    from vllm_ascend.distributed.kv_transfer.umbp_runtime import AscendUMBRuntime
-
-    if "ascend" not in UMBPRuntimeFactory._builders:
-        UMBPRuntimeFactory.register("ascend", AscendUMBRuntime.from_config)
-
     # Override vLLM KV offloading specs with Ascend NPU handlers. The
     # scheduler-side managers stay upstream; only worker-side transfers use
     # torch.npu streams and the Ascend batched memcpy op.
@@ -150,8 +139,8 @@ def register_connector():
 
     KVConnectorFactory.register_connector(
         "AscendUnifiedMemoryPoolConnector",
-        "vllm.distributed.kv_transfer.kv_connector.v1.umbp",
-        "UMBPStoreConnector",
+        "vllm_ascend.hisparse.umbp_connector",
+        "HiSparseUnifiedMemoryPoolConnector",
     )
 
     KVConnectorFactory.register_connector(

@@ -12,9 +12,9 @@ from inspect import signature
 import torch
 from vllm.distributed.kv_transfer.kv_connector.v1.hisparse import worker as _core
 
-from vllm_ascend.distributed.kv_transfer.unified_memory_pool import UnifiedMemoryPool
 from vllm_ascend.hisparse.backend import initialize_worker_dma
 from vllm_ascend.hisparse.host_pool import AscendHiSparseOffloadManager, uses_memfabric_pd
+from vllm_ascend.hisparse.unified_memory_pool import UnifiedMemoryPool
 
 
 class AscendHiSparseConnectorWorker(_core.HiSparseConnectorWorker):

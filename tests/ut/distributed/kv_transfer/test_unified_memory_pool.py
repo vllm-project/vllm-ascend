@@ -1,7 +1,7 @@
 import pytest
 import torch
 
-from vllm_ascend.distributed.kv_transfer.unified_memory_pool import (
+from vllm_ascend.hisparse.unified_memory_pool import (
     RetrievalGranularity,
     UnifiedMemoryPool,
 )

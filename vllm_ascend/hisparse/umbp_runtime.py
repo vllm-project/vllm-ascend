@@ -11,8 +11,10 @@ transport implementation.
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass, replace
 from typing import Any
 
+from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.umbp.data import (
     BlockLoadBatch,
     BlockStoreBatch,
@@ -27,10 +29,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.umbp.runtime.base import (
     UMBPSchedulerHandle,
     UMBPWorkerHandle,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.umbp.runtime.factory import (
-    UMBPRuntimeConfig,
-)
 from vllm.logger import logger
+from vllm.v1.kv_cache_interface import KVCacheConfig
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key import (
     LookupKeyClient,
@@ -44,9 +44,23 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_transfer im
 )
 
 
-def _config_from_runtime(config: UMBPRuntimeConfig):
-    if config.vllm_config is None:
-        raise RuntimeError("Ascend UMBP requires the active vLLM configuration")
+@dataclass(frozen=True, slots=True)
+class HiSparseUMBRuntimeConfig:
+    """Configuration kept inside the Ascend HiSparse integration boundary."""
+
+    vllm_config: VllmConfig
+    kv_cache_config: KVCacheConfig
+    options: dict[str, Any]
+    rank_count: int = 1
+    dp_index: int = 0
+
+    def resolve_for_rank_count(self, rank_count: int) -> HiSparseUMBRuntimeConfig:
+        if rank_count <= 0:
+            raise ValueError("rank_count must be positive")
+        return replace(self, rank_count=rank_count)
+
+
+def _config_from_runtime(config: HiSparseUMBRuntimeConfig) -> VllmConfig:
     return config.vllm_config
 
 
@@ -79,17 +93,13 @@ class _AscendSchedulerHandle(UMBPSchedulerHandle):
 
 
 class _AscendWorkerHandle(UMBPWorkerHandle):
-    def __init__(self, config: UMBPRuntimeConfig, namespace: str):
+    def __init__(self, config: HiSparseUMBRuntimeConfig, namespace: str):
         self.vllm_config = _config_from_runtime(config)
-        if config.kv_cache_config is None:
-            raise RuntimeError("Ascend UMBP requires the active KV cache configuration")
         extra = self.vllm_config.kv_transfer_config.kv_connector_extra_config
         extra.setdefault("backend", "memcache")
         if extra.get("backend", "memcache").lower() != "memcache":
             raise ValueError("Ascend UMBP requires the MemCache backend")
-        extra.setdefault(
-            "store_tp_size", self.vllm_config.parallel_config.tensor_parallel_size
-        )
+        extra.setdefault("store_tp_size", self.vllm_config.parallel_config.tensor_parallel_size)
         extra.setdefault("cache_prefix", namespace)
         validate_shared_pool(self.vllm_config, config.kv_cache_config)
         self.namespace = namespace
@@ -109,8 +119,7 @@ class _AscendWorkerHandle(UMBPWorkerHandle):
         self.shared_pool = self.pool.shared_pool
         if self.shared_pool is None:
             raise RuntimeError(
-                "Ascend UMBP requires the AscendStore shared pool. "
-                "Set store_tp_size in kv_connector_extra_config."
+                "Ascend UMBP requires the AscendStore shared pool. Set store_tp_size in kv_connector_extra_config."
             )
         self._validate_layout()
         if getattr(self.vllm_config.parallel_config, "rank", 0) == 0:
@@ -160,11 +169,7 @@ class _AscendWorkerHandle(UMBPWorkerHandle):
         writing: bool,
     ) -> TransferJobState:
         original = tuple(plans)
-        job_plans = (
-            plans
-            if isinstance(plans, (BlockLoadBatch, BlockStoreBatch))
-            else original
-        )
+        job_plans = plans if isinstance(plans, (BlockLoadBatch, BlockStoreBatch)) else original
         job = TransferJobState(job_plans)
         job.start()
         if not original:
@@ -198,14 +203,10 @@ class _AscendWorkerHandle(UMBPWorkerHandle):
             logger.exception("Ascend UMBP %s failed", "store" if writing else "load")
         return job
 
-    def load_blocks(
-        self, plans: Sequence[BlockTransferPlan]
-    ) -> TransferJobState | None:
+    def load_blocks(self, plans: Sequence[BlockTransferPlan]) -> TransferJobState | None:
         return self._run(plans, writing=False)
 
-    def store_blocks(
-        self, plans: Sequence[BlockTransferPlan]
-    ) -> TransferJobState | None:
+    def store_blocks(self, plans: Sequence[BlockTransferPlan]) -> TransferJobState | None:
         return self._run(plans, writing=True)
 
     def load(self, plans: Sequence[BlockTransferPlan]) -> TransferJobState:
@@ -220,11 +221,16 @@ class _AscendWorkerHandle(UMBPWorkerHandle):
 
     @staticmethod
     def poll(job: TransferJobState) -> TransferJobState | None:
-        return job if job.status in {
-            TransferJobStatus.COMPLETED,
-            TransferJobStatus.FAILED,
-            TransferJobStatus.CANCELLED,
-        } else None
+        return (
+            job
+            if job.status
+            in {
+                TransferJobStatus.COMPLETED,
+                TransferJobStatus.FAILED,
+                TransferJobStatus.CANCELLED,
+            }
+            else None
+        )
 
     @staticmethod
     def publish(job: TransferJobState) -> None:
@@ -256,11 +262,11 @@ class AscendUMBRuntime(IUMBPRuntime):
 
     shares_pool_across_ranks = True
 
-    def __init__(self, config: UMBPRuntimeConfig):
+    def __init__(self, config: HiSparseUMBRuntimeConfig):
         self.config = config
 
     @classmethod
-    def from_config(cls, config: UMBPRuntimeConfig) -> AscendUMBRuntime:
+    def from_config(cls, config: HiSparseUMBRuntimeConfig) -> AscendUMBRuntime:
         _config_from_runtime(config)
         return cls(config)
 
@@ -281,4 +287,3 @@ class AscendUMBRuntime(IUMBPRuntime):
     ) -> UMBPWorkerHandle:
         del topology, layout
         return _AscendWorkerHandle(self.config, namespace)
-
