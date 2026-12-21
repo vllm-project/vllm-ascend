@@ -61,10 +61,6 @@ from vllm_ascend.compilation.updatable_graph import (
     get_capture_resource,
     register_task,
 )
-from vllm_ascend.core.kv_cache_compat import (
-    CrossAttentionSpec,
-    EncoderOnlyAttentionSpec,
-)
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
@@ -391,17 +387,9 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
             vllm_config=self.vllm_config,
         )
         slot_mapping = common_attn_metadata.slot_mapping[:num_actual_tokens]
-        # this slot_mapping override doesn't work since vllm will override it again. We should fix it vllm.
-        # see: https://github.com/vllm-project/vllm/blob/ce88756b967c2c5006746a424c15dd59a284ed8c/vllm/model_executor/layers/attention/cross_attention.py#L117
-        if isinstance(self.kv_cache_spec, CrossAttentionSpec):
-            slot_mapping = common_attn_metadata.slot_mapping.to(torch.int32)
-
         attn_state = common_attn_metadata.attn_state
 
-        # Common metadata is built as causal, including hybrid models that mix
-        # recurrent layers with encoder-only (bidirectional) full-attention
-        # groups. Those groups must attend to the complete request.
-        causal = common_attn_metadata.causal and not isinstance(self.kv_cache_spec, EncoderOnlyAttentionSpec)
+        causal = common_attn_metadata.causal
         # Get attn_mask from singleton AttentionMaskBuilder
         attn_mask = self.attn_mask_builder.get_attention_mask(causal, self.model_config)
 
