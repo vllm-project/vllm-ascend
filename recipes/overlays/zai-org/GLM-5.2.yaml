@@ -3,13 +3,12 @@
 meta:
   default_variant:
     ascend_910b: ascend_w8a8c8
+    ascend_910c: ascend_a3_w8a8c8
     ascend_950dt: ascend_w8a8c8_mxfp8
   hardware:
     ascend_950dt: verified
     ascend_910b: verified
     ascend_910c: verified
-  default_variant:
-    ascend_910c: ascend_a3_w8a8c8
 hardware_notes:
   ascend_950dt: 
     title: mxfp8 W8A8C8 prefill/decode disaggregation on Ascend 950DT
@@ -30,6 +29,7 @@ hardware_notes:
 strategy_hardware:
   single_node_tp:
     ascend_910b: unsupported
+    ascend_910c: supported
     ascend_950dt: unsupported
   single_node_tep:
     npu: unsupported
@@ -46,8 +46,6 @@ strategy_hardware:
     npu: unsupported
     ascend_950dt: supported
     ascend_910b: supported
-    ascend_910c: supported
-  single_node_tp:
     ascend_910c: supported
 strategy_min_gpus:
   ascend_950dt:
