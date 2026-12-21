@@ -787,17 +787,21 @@ class AscendConfig:
         # We will first roll back the megamoe internally and keep `enable_fused_mc2=2`
         # to enable the megamoe for testing capabilities.
         # These codes will be removed after megamoe is ready.
-        if self.enable_fused_mc2 in (0, 1):
-            # When enable_fused_mc2=1, roll back to dispatch_ffn_combine.
-            self._megamoe_supported = False
-        elif self.enable_glm53_ep16_transport:
+        if self.enable_glm53_ep16_transport:
             # GLM-5.3 domain transport replaces MegaMoe with flat MC2 plus
             # the UB-domain token dispatcher; the full eligibility
             # (GlmMoeDsa on 950PR, any TP*DP multiple of 4 such as
             # TP4xDP2=EP8 / TP4xDP4=EP16 / TP4xDP8=EP32, linear EP) is
-            # validated in derive_and_validate.
+            # validated in derive_and_validate. This branch must precede
+            # the enable_fused_mc2 rollback branch below: with an explicit
+            # enable_fused_mc2=1 the first branch would otherwise win and
+            # leave the conflicting value set, tripping the flat-MC2
+            # validation in derive_and_validate.
             self._megamoe_supported = False
             self.enable_fused_mc2 = 0
+        elif self.enable_fused_mc2 in (0, 1):
+            # When enable_fused_mc2=1, roll back to dispatch_ffn_combine.
+            self._megamoe_supported = False
         elif self.enable_fused_mc2 in (2, 3):
             # =2: MegaMoe with the shared expert kept separate; =3: MegaMoe
             # with the shared expert fused into the operator.

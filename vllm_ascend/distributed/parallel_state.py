@@ -360,6 +360,13 @@ def destroy_ascend_model_parallel():
         _P_TP.destroy()
     _P_TP = None
 
+    # Destroy the UB-domain EP island/lane communicators registered by the
+    # GLM-5.3 domain transport; stale HCCL communicators poison subsequent
+    # group initialization (EI0015). Imported lazily to avoid an import cycle.
+    from vllm_ascend.ops.fused_moe.ep16_dispatcher import destroy_domain_groups
+
+    destroy_domain_groups()
+
 
 def get_global_rank(parallel_config: ParallelConfig | None = None) -> int:
     """Return a globally unique rank for the current worker across all parallel

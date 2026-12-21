@@ -183,7 +183,10 @@ def _create_and_warm_group(ranks, warm, label):
             if attempt:
                 logger.info("HCCL group %s initialized after %d attempts", label, attempt + 1)
             return group
-        dist.destroy_process_group(group)
+        # dist.new_group returns None on ranks outside the group; only
+        # members hold a handle that can be destroyed.
+        if group is not None:
+            dist.destroy_process_group(group)
         # The HCCL communicator table frees entries asynchronously at the
         # driver level; rebuilding the same ranks too quickly deadlocks on
         # a stale comm id, so give the cleanup a moment.
@@ -240,18 +243,46 @@ class DomainGroups:
             team = island._get_backend(torch.device("npu")).get_hccl_comm_name(lane)
             return cls(ep_size, domains, domain, lane, island, None, team)
         warm = torch.zeros(1, dtype=torch.float32, device=torch.device("npu"))
-        # Every rank creates all groups in the same order, even when outside
-        # the group: dist.new_group is a world-wide collective.
+        # dist.new_group is a world-wide collective: every rank must create
+        # every group in one globally consistent order. With PP > 1 each
+        # pipeline stage owns its own EP group as a contiguous, EP-size-
+        # aligned block of world ranks, so enumerate the island and lane
+        # groups of ALL stages, not just the local one — per-stage rank
+        # lists fed into the same collective step would desync and hang.
+        world_size = dist.get_world_size()
+        if world_size % ep_size:
+            raise ValueError(
+                f"Domain EP requires a world of {world_size} ranks that is a whole "
+                f"number of EP groups of {ep_size} ranks each"
+            )
+        stage = ep_ranks[0] // ep_size
+        if ep_ranks != list(range(stage * ep_size, (stage + 1) * ep_size)):
+            raise RuntimeError(
+                "Domain EP assumes each PP stage owns a contiguous, EP-size-aligned "
+                f"block of world ranks; EP ranks {ep_ranks} do not form one"
+            )
         island = None
-        for index in range(domains):
-            group = _create_and_warm_group(ep_ranks[index * DOMAIN_SIZE : (index + 1) * DOMAIN_SIZE], warm, f"ep-island-{index}")
-            if index == domain:
-                island = group
+        for stage_index in range(world_size // ep_size):
+            block = range(stage_index * ep_size, (stage_index + 1) * ep_size)
+            for index in range(domains):
+                group = _create_and_warm_group(
+                    list(block[index * DOMAIN_SIZE : (index + 1) * DOMAIN_SIZE]),
+                    warm,
+                    f"ep-island-{stage_index}-{index}",
+                )
+                if stage_index == stage and index == domain:
+                    island = group
         link = None
-        for index in range(DOMAIN_SIZE):
-            group = _create_and_warm_group(ep_ranks[index::DOMAIN_SIZE], warm, f"ep-lane-{index}")
-            if index == lane:
-                link = group
+        for stage_index in range(world_size // ep_size):
+            block = range(stage_index * ep_size, (stage_index + 1) * ep_size)
+            for index in range(DOMAIN_SIZE):
+                group = _create_and_warm_group(
+                    list(block[index::DOMAIN_SIZE]),
+                    warm,
+                    f"ep-lane-{stage_index}-{index}",
+                )
+                if stage_index == stage and index == lane:
+                    link = group
         # The MC2 operators take the island communicator by HCCL comm name;
         # the name is keyed by the rank's position inside that group.
         team = island._get_backend(torch.device("npu")).get_hccl_comm_name(lane)
