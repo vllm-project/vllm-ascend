@@ -37,7 +37,7 @@ test_cases:
     model: "deepseek-ai/DeepSeek-V4-Flash-0731"
     service_mode: "pd"
     # Run hixl_tool local_comm_res on all eight NPUs before the P/D split.
-    # The runner must provide hixl_tool and a matching libcann_hixl.so.
+    # If the CLI is missing, build it with its matching library on the CANN 9.3.0 runner.
     prepare_hixl_comm_resources: true
     envs:
       <<: *envs

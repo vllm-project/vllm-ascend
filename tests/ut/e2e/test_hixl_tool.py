@@ -3,8 +3,10 @@
 
 import json
 import os
+import platform
 import subprocess
 import unittest
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -71,11 +73,78 @@ class TestHixlTool(unittest.TestCase):
         for physical, content in self.originals.items():
             self.assertEqual((self.output / f"ub_endpoint_npu_{physical}.json").read_bytes(), content)
 
-    def test_missing_tool_stops_before_launch(self):
+    def _without_cli(self, version="9.3.0.P253"):
         self.tool.unlink()
-        with self.assertRaisesRegex(FileNotFoundError, "hixl_tool"):
+        home = self.output.parent / "toolkit"
+        info = home / f"{platform.machine()}-linux/ascend_toolkit_install.info"
+        info.parent.mkdir(parents=True)
+        info.write_text(f"package_name=Ascend-cann-toolkit\nversion={version}\narch=aarch64\n")
+        self.env.update(ASCEND_HOME_PATH=str(home), LD_LIBRARY_PATH="/original")
+
+    def _simulate_build(self, command, *, env, cwd=None, fault=None, **kwargs):
+        if command[0] == "git":
+            if command[1] == "fetch":
+                self.assertIn("https://gitcode.com/cann/hixl.git", command)
+                self.assertRegex(command[-1], r"^[a-f0-9]{40}$")
+                if fault == "fetch":
+                    raise subprocess.CalledProcessError(128, command)
+            return
+        if command[0] == "bash":
+            self.assertEqual(command, ["bash", "build.sh", "--examples"])
+            if fault == "build":
+                raise subprocess.TimeoutExpired(command, 1800)
+            self.tool = cwd / "build/scripts/tools/hixl_tool/hixl_tool"
+            self.tool.parent.mkdir(parents=True)
+            self.tool.touch(mode=0o755)
+            if fault != "library":
+                lib = cwd / "build/src/hixl/libcann_hixl.so"
+                lib.parent.mkdir(parents=True)
+                lib.touch()
+            return
+
+        self.assertEqual(command[0], str(self.tool))
+        library_path = env["LD_LIBRARY_PATH"].split(os.pathsep)
+        self.assertTrue((Path(library_path[0]) / "libcann_hixl.so").is_file())
+        self.assertEqual(library_path[-1], "/original")
+        if command[1:] == ["local_comm_res", "--help"]:
+            usage = (
+                "failed to initialize" if fault == "help" else "Usage: hixl_tool local_comm_res --comm_resource_config"
+            )
+            return subprocess.CompletedProcess(command, 1, stdout=usage)
+        self.generate(command, env=env, **kwargs)
+
+    def test_missing_cli_builds_matching_pair_and_keeps_serving_env(self):
+        self._without_cli()
+        original = self.env.copy()
+        with patch("subprocess.run", side_effect=self._simulate_build):
+            prepared = prepare_pd_commands(self.output, self.commands, self.env, 8)
+        self.assertEqual(self.env, original)
+        self.assertNotIn("LD_LIBRARY_PATH", os.environ)
+        self.assertFalse(self.tool.exists())
+        self.assertEqual(len(list(self.output.glob("ub_endpoint_npu_*.json"))), 8)
+        for cmd in prepared:
+            config = json.loads(cmd[cmd.index("--kv-transfer-config") + 1])
+            self.assertEqual(config["kv_connector_extra_config"]["ascend_local_comm_res_path"], str(self.output))
+
+    def test_unsupported_toolkit_stops_before_download(self):
+        self._without_cli(version="9.2.0")
+        with patch("subprocess.run") as run, self.assertRaisesRegex(RuntimeError, "CANN 9.3.0"):
             prepare_pd_commands(self.output, self.commands, self.env, 8)
+        run.assert_not_called()
         self.assertFalse(self.output.exists())
+
+    def test_failed_tool_setup_stops_before_generation(self):
+        self._without_cli()
+        for fault, error in (
+            ("fetch", subprocess.CalledProcessError),
+            ("build", subprocess.TimeoutExpired),
+            ("library", FileNotFoundError),
+            ("help", RuntimeError),
+        ):
+            simulate = partial(self._simulate_build, fault=fault)
+            with self.subTest(fault=fault), patch("subprocess.run", side_effect=simulate), self.assertRaises(error):
+                prepare_pd_commands(self.output, self.commands, self.env, 8)
+            self.assertFalse(self.output.exists())
 
     def test_tool_errors_propagate(self):
         for error in (subprocess.CalledProcessError(1, "hixl_tool"), subprocess.TimeoutExpired("hixl_tool", 1)):
