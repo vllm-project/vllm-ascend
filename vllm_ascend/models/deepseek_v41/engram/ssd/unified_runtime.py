@@ -415,8 +415,8 @@ class UnifiedEngramSSDRuntime:
             torch.npu.current_stream().wait_event(event)
 
     def prepare_idle(self):
-        # Warmup/capture are not synchronized across DP engines. Only serving
-        # demand participates, after the parents have activated every worker.
+        # Idle and demand lookups join the shared wave once the parents have
+        # activated every worker.
         if self._epoch_fn is None or self._epoch_fn():
             if self._active is not None:
                 raise RuntimeError("previous Engram lookup has not been retired")

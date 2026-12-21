@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Coordinate the start of shared SSD lookups after engine warmup.
+"""Coordinate the start of shared SSD lookups after model loading and before warmup.
 
 This uses the engine-parent CPU group, never the worker's per-step group.
 A failed activation is fatal to startup; the process group is not reused.
@@ -19,8 +19,8 @@ class ProtocolEpoch:
     """Process-local epoch, activated by the ordered engine startup RPC.
 
     One worker owns one epoch shared by all Engram layers. Worker construction
-    resets it before warmup; engine parents activate it only after every DP
-    engine has finished warmup. Inference never performs filesystem I/O here.
+    resets it before warmup; engine parents activate it before any DP engine
+    starts warmup. Inference never performs filesystem I/O here.
     """
 
     _value = 0
@@ -47,7 +47,7 @@ class ProtocolEpoch:
 
 
 def activate_workers(model_executor, *, dp_group, worker_count: int, timeout_s: float) -> None:
-    """Rendezvous after warmup, activate local workers, agree global success."""
+    """Rendezvous after model loading and before warmup, then agree global success."""
     if not math.isfinite(timeout_s) or timeout_s <= 0 or worker_count < 1:
         raise ValueError("activation requires a finite positive timeout and a positive worker count")
     deadline = monotonic() + timeout_s
@@ -61,9 +61,8 @@ def activate_workers(model_executor, *, dp_group, worker_count: int, timeout_s: 
     def wait(work) -> None:
         work.wait(timeout=timedelta(seconds=remaining()))
 
-    # No worker may switch from startup-local behavior while a peer is still
-    # profiling/capturing. Parents use a separate group and submit no forwards
-    # between this rendezvous and successful activation agreement.
+    # The parent group activates before memory profiling or graph capture, so
+    # every subsequent warmup and serving lookup has an active epoch.
     if dp_group is not None:
         wait(dist.barrier(group=dp_group, async_op=True))
     local_error = None
@@ -88,7 +87,7 @@ def activate_workers(model_executor, *, dp_group, worker_count: int, timeout_s: 
 
 
 def activate_engine_protocol(engine) -> None:
-    """Activate after warmup when more than one DP or PCP peer participates."""
+    """Activate after model loading and before warmup when more than one DP or PCP peer participates."""
     from vllm_ascend.ascend_config import get_ascend_config
 
     config = get_ascend_config().engram_ssd

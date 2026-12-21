@@ -1324,9 +1324,10 @@
 # Worker retry returns a structured result, consumed before the completion vote.
 # Recovery-result API demo (maintainer fork): https://github.com/fangyuchu/vllm/pull/323
 # Engram SSD startup lifecycle (platform/patch_engine_core.py):
-#   EngineCore.__init__ is wrapped for shared SSD workers. It runs
+#   EngineCore._initialize_kv_caches is wrapped for shared SSD workers. It runs
 #   the SSD engine-parent rendezvous / worker activation RPC / global ack only
-#   when SSD offload shares a cache across DP or PCP, after warmup and before READY.
-#   Existing run_engine_core import path reinstalls it under multiprocessing
-#   spawn. No upstream post-warmup/pre-READY extension point currently exists.
+#   when SSD offload shares a cache across DP or PCP, after model loading and
+#   before memory profiling or graph capture. Existing run_engine_core import
+#   path reinstalls it under multiprocessing spawn. No upstream extension point
+#   currently exists between worker readiness and KV-cache initialization.
 #   Remove this wrapper when upstream exposes that startup lifecycle hook.

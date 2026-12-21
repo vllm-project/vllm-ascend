@@ -1654,10 +1654,10 @@ class NPUWorker(GPUWorker):
     # Lockstep wave sync for idle DP ranks (never burns manual_dump);
     # lives in the runtime_guard hook, see runtime_guard_idle_step.
     def activate_engram_ssd_protocol(self, epoch: int = 1) -> int:
-        """Activate the row-sharing protocol after engine warmup.
+        """Activate the row-sharing protocol after model loading and before warmup.
 
-        Called on every DP worker by the parent process after ALL engine
-        cores finish warmup, before READY; never self-timed inside a worker.
+        Called on every DP worker by the parent process before any engine
+        starts warmup, before READY; never self-timed inside a worker.
         """
         from vllm_ascend.engram_ssd_activation import ProtocolEpoch
 

@@ -56,20 +56,20 @@ def _run_engine_core_patch_func(*args, dp_rank: int = 0, local_dp_rank: int = 0,
 
 
 def _apply_engram_ssd_startup_patch() -> None:
-    # Activate after the engine has finished worker warmup and graph capture.
-    original_init = EngineCore.__init__
+    # Activate after workers are ready and before memory profiling or graph capture.
+    original_init = EngineCore._initialize_kv_caches
     if getattr(original_init, "_engram_ssd_startup", False):
         return
 
     @wraps(original_init)
     def initialize_and_activate(self, *args, **kwargs):
-        original_init(self, *args, **kwargs)
         from vllm_ascend.engram_ssd_activation import activate_engine_protocol
 
         activate_engine_protocol(self)
+        return original_init(self, *args, **kwargs)
 
     initialize_and_activate._engram_ssd_startup = True
-    EngineCore.__init__ = initialize_and_activate
+    EngineCore._initialize_kv_caches = initialize_and_activate
 
 
 def _apply_patch() -> None:
