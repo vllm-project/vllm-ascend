@@ -1258,6 +1258,111 @@ def test_c8_overlap_waits_for_each_follower_on_consecutive_steps(monkeypatch):
             assert follower.hot.cache[0, 0, 0] == index * 10 + step
 
 
+def test_c8_overlap_follower_requires_prefetched_swap_for_current_ubatch(monkeypatch):
+    from vllm_ascend.hisparse import ascend_hisparse_cache_handle as handle_mod
+
+    k = 128
+    shared = NS(physical_topk_indices=torch.zeros((1, k), dtype=torch.int32))
+    group = NS(
+        shared_topk=shared,
+        followers=[],
+        use_c8_overlap=True,
+        set_logical_topk_ready=lambda index: None,
+        physical_kv_cache=lambda index: None,
+    )
+    runtime = hisparse_runtime.HiSparseRuntime.__new__(hisparse_runtime.HiSparseRuntime)
+    if not vllm_version_is("0.35.0"):
+        runtime._swap_step = defaultdict(int)
+        runtime._swap_staged = defaultdict(bool)
+        runtime._layer_ready_events = defaultdict(torch.Event)
+    runtime._reset_binding_state()
+    runtime.index_group = group
+    runtime.is_group_leader = False
+    runtime.device = torch.device("cpu")
+    runtime.hot = NS(
+        cache=torch.zeros(1, k, C8_ROW_BYTES, dtype=torch.int8),
+        block_size=k,
+        attention_block_stride=k,
+    )
+    runtime._host_cache = torch.zeros((k, C8_ROW_BYTES), dtype=torch.int8)
+    runtime.hot_block_table = torch.zeros((1, 1), dtype=torch.int32)
+    runtime.max_union_rows = k
+    if vllm_version_is("0.35.0"):
+        runtime.region_stride = k
+    else:
+        runtime.hot_buffer_stride = k
+    host = runtime._host_cache.unsqueeze(1)
+    runtime.cache_ops = NS(overlap_host_cache=host, attention_capacity=0)
+    group.leader = runtime
+
+    monkeypatch.setattr(
+        handle_mod,
+        "current_workspace_manager",
+        lambda: NS(get_persistent_resource=lambda key, allocate: allocate()),
+    )
+    cache = hisparse_runtime.HiSparseCacheHandle(runtime)
+    cache.view, cache.block_table = runtime.hot.cache, runtime.hot_block_table
+    table = torch.zeros((1, 1), dtype=torch.int32)
+    resolver = Mock(return_value=torch.zeros((1, k), dtype=torch.int32))
+    if vllm_version_is("0.35.0"):
+        cache.source_block_table = table
+        cache.swap_in = resolver
+    else:
+        cache.host_block_table = table
+        cache.resolve_residency = resolver
+    handle = sfa_hisparse.AscendHiSparseCacheHandle(cache)
+    assert handle.is_active
+
+    impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
+    impl.ascend_hisparse_cache_handle = handle
+    impl.hisparse_cache = cache
+    impl.index_group = group
+    impl.index_group_index = 0
+    impl.enable_sparse_sfa_c8 = False
+    attention_calls = []
+
+    def attention_physical(query, query_rope, cache_arg, physical, *, indices_are_mapped, lengths, overlap_inputs):
+        attention_calls.append((query, physical, indices_are_mapped, overlap_inputs))
+        return query
+
+    impl._attention_physical = attention_physical
+    metadata = NS(
+        req_id_per_token=torch.zeros(1, dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 1], dtype=torch.int32),
+        num_prefills=0,
+        num_decode_tokens=1,
+        block_size=k,
+        prefill_valid_token_mask=None,
+    )
+    query = torch.zeros((1, 1, 4))
+    logical = torch.zeros((1, k), dtype=torch.int32)
+
+    if vllm_version_is("0.35.0"):
+        runtime._swap_staged = False
+    else:
+        key = 7
+        monkeypatch.setattr(sfa_hisparse.ubatching, "dbo_current_ubatch_context", lambda: NS(id=key))
+        runtime._swap_staged = defaultdict(bool)
+    with pytest.raises(RuntimeError, match="did not prefetch the follower swap"):
+        impl._execute_sparse_flash_attention_process(query, None, None, logical, metadata, None, None)
+    resolver.assert_not_called()
+    assert not attention_calls
+
+    if vllm_version_is("0.35.0"):
+        runtime._swap_staged = True
+    else:
+        runtime._swap_staged[key] = True
+    result = impl._execute_sparse_flash_attention_process(query, None, None, logical, metadata, None, None)
+    torch.testing.assert_close(result, query)
+    resolver.assert_called_once()
+    assert resolver.call_args.kwargs["block_table"] is table
+    assert len(attention_calls) == 1
+    _, physical, indices_are_mapped, overlap_inputs = attention_calls[0]
+    assert physical is resolver.return_value
+    assert indices_are_mapped
+    assert overlap_inputs is not None and overlap_inputs[0].shape == (1, k + 8)
+
+
 def test_c8_overlap_does_not_retry_after_dispatch(monkeypatch):
     # Run the real packed attention path with CPU storage standing in for NPU tensors.
     class NPUTensor(torch.Tensor):
