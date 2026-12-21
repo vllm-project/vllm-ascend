@@ -1,8 +1,0 @@
-pr: 27391
-entries:
-  - category: bugfix
-    text: >-
-      When a speculative decode step no longer fits the context window under
-      fixed-width graph-only fine-grained TP, only the affected request fails.
-      Prefill producers can optionally set scheduler_config.pd_max_prompt_tokens
-      to reject oversized prompts before prefill.

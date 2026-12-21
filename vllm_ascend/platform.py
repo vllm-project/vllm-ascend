@@ -26,7 +26,6 @@ from uuid import uuid4
 
 import torch
 import vllm.envs as envs_vllm
-from vllm.exceptions import VLLMValidationError
 from vllm.logger import logger
 from vllm.platforms import Platform, PlatformEnum
 
@@ -75,9 +74,6 @@ from vllm_ascend.utils import (
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig, SpeculativeConfig, VllmConfig
-    from vllm.inputs import EngineInput
-    from vllm.pooling_params import PoolingParams
-    from vllm.sampling_params import SamplingParams
     from vllm.utils import FlexibleArgumentParser
     from vllm.v1.attention.backends.mla.prefill.base import MLAPrefillBackend
     from vllm.v1.attention.backends.mla.prefill.selector import MLAPrefillSelectorConfig
@@ -258,33 +254,6 @@ class NPUPlatform(Platform):
         "modelopt_mxfp8",
         "mxfp8",
     ]
-
-    @classmethod
-    def validate_request(cls, processed_inputs: EngineInput, params: SamplingParams | PoolingParams) -> None:
-        # A PD proxy can send max_tokens=1 to P regardless of the requested
-        # generation length. Check the rendered prompt before allocating any KV.
-        extra_args = getattr(params, "extra_args", None) or {}
-        transfer = extra_args.get("kv_transfer_params")
-        if not isinstance(transfer, dict) or not transfer.get("do_remote_decode"):
-            return
-        limit = get_ascend_config().scheduler_config.pd_max_prompt_tokens
-        if limit is None:
-            return
-
-        from vllm.inputs import split_enc_dec_input
-        from vllm.utils import length_from_prompt_token_ids_or_embeds
-
-        _, decoder = split_enc_dec_input(processed_inputs)
-        prompt_len = length_from_prompt_token_ids_or_embeds(
-            decoder.get("prompt_token_ids"), decoder["prompt_embeds"] if decoder["type"] == "embeds" else None
-        )
-        if prompt_len > limit:
-            raise VLLMValidationError(
-                f"Prompt length {prompt_len} exceeds the PD prefill limit of {limit} tokens "
-                "(scheduler_config.pd_max_prompt_tokens).",
-                parameter="prompt",
-                value=prompt_len,
-            )
 
     @classmethod
     def get_kv_cache_config_builder_cls(cls, vllm_config: VllmConfig) -> str:

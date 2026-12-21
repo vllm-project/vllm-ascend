@@ -221,10 +221,8 @@ class RecomputeScheduler(Scheduler):
 
     def _finish_graph_tail(self, request: Request, num_computed_tokens: int) -> tuple[int, EngineCoreOutput]:
         message = (
-            f"Fine-grained TP requires a fixed decode graph with {1 + self.num_spec_tokens} tokens per request. "
-            f"Only {self.max_model_len - num_computed_tokens - self.num_sampled_tokens_per_step} input slots "
-            f"remain after reserving the sampled token (max_model_len={self.max_model_len}, "
-            f"num_computed_tokens={num_computed_tokens})."
+            f"Fine-grained TP needs {1 + self.num_spec_tokens} decode tokens and one sampling slot "
+            f"(num_computed_tokens={num_computed_tokens}, max_model_len={self.max_model_len})."
         )
         logger.error("Ending request %s: %s", request.request_id, message)
         self.finish_requests(request.request_id, RequestStatus.FINISHED_ERROR)
@@ -359,13 +357,12 @@ class RecomputeScheduler(Scheduler):
                 and not request.is_prefill_chunk
                 and self._requires_fixed_decode_graph()
             ):
-                # An in-flight verification can reject drafts and restore enough room,
-                # or finish the request normally. Recheck after its output arrives.
                 if request.num_in_flight_tokens:
+                    # Draft rejection can restore enough room for a full step.
                     req_index += 1
                 else:
-                    graph_errors.append(self._finish_graph_tail(request, request.num_computed_tokens))
                     # finish_requests removed the current item from self.running.
+                    graph_errors.append(self._finish_graph_tail(request, request.num_computed_tokens))
                 continue
             num_new_tokens = min(num_new_tokens, remaining)
 
