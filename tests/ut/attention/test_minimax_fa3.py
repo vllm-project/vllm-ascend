@@ -799,7 +799,7 @@ def test_minimax_fa3_scheduler_api(fa3, causal, padded, softcap):
 def test_fa3_draft_decode_updates_captured_tiling_in_place(fa3):
     builder = object.__new__(fa3.AscendFlashAttentionMetadataBuilder)
     builder.block_size = 128
-    spec = (4, 1, 128, torch.bfloat16, 0.1, 0.0, None)
+    spec = (4, 1, 128, torch.bfloat16, 0.1, 30.0, 4096)
     captured = torch.zeros(1, dtype=torch.int32)
     metadata = NS(
         scheduler_metadata={spec: captured},
@@ -809,7 +809,20 @@ def test_fa3_draft_decode_updates_captured_tiling_in_place(fa3):
         max_query_len=1,
         causal=True,
     )
-    fa3.get_scheduler_metadata.side_effect = lambda **kwargs: kwargs["cache_seqlens"].clone()
+
+    def scheduler(**kwargs):
+        assert kwargs["cache_seqlens"] is metadata.seq_lens
+        assert kwargs["cu_seqlens_q"] is metadata.query_start_loc
+        assert kwargs["batch_size"] == 1
+        assert kwargs["max_seqlen_q"] == 1
+        assert kwargs["max_seqlen_k"] == 256
+        assert kwargs["page_size"] == 128
+        assert kwargs["causal"] is True
+        assert kwargs["has_softcap"] is True
+        assert kwargs["window_size"] == (4095, 0)
+        return kwargs["cache_seqlens"].clone()
+
+    fa3.get_scheduler_metadata.side_effect = scheduler
     for length in (128, 129):
         metadata.seq_lens.fill_(length)
         builder.update_draft_decode_metadata(metadata)
