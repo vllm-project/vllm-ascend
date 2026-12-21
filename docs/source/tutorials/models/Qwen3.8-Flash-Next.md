@@ -16,7 +16,7 @@ Qwen3.8-Flash-Next (experimental) was first supported in `vllm-ascend:v0.26.0rc`
 
 !!! warning
 
-    Automatic prefix caching is experimental. For A2 series and A3 series colocated deployment, enable it with `--enable-prefix-caching --mamba-cache-mode align` and revalidate NPU memory capacity for the target context length and concurrency.
+    Automatic prefix caching is experimental. For A2 series and A3 series colocated deployment, enable it with `--enable-prefix-caching` and revalidate NPU memory capacity for the target context length and concurrency.
 
 ## 2 Supported Features
 
@@ -333,7 +333,7 @@ Before starting:
 - All three examples enable Model Runner V2, async scheduling, expert parallelism, prefix caching, decode graph capture (`FULL_DECODE_ONLY`), and three-token MTP. MTP explicitly sets `enforce_eager=false` to allow graph execution; `true` forces eager execution for MTP.
 - `cpu_offload=true` places Engram embedding tables in host memory; `dp_shared_memory=false` disables sharing for DP1. Use a checkpoint with supported n-gram layers and sufficient host memory.
 - CPU binding, FlashComm1, shared expert DP, and shared expert overlap are enabled. Shared expert DP requires expert parallelism and TP > 1. `enable_fused_mc2=0` disables fused MC2; norm/quantization fusion is disabled.
-- `--mamba-cache-mode align` aligns GDN and PLE state checkpoints for prefix caching. Tool calling and reasoning parsing are covered in [Section 6](#6-functional-verification).
+- `--enable-prefix-caching` enables reuse of aligned GDN and PLE state checkpoints. Tool calling and reasoning parsing are covered in [Section 6](#6-functional-verification).
 - Multimodal requests require a vision encoder; add `--language-model-only` for text-only serving.
 
 === "A2 series"
@@ -361,7 +361,6 @@ Before starting:
         --max-num-batched-tokens 4096 \
         --gpu-memory-utilization 0.93 \
         --enable-prefix-caching \
-        --mamba-cache-mode align \
         --async-scheduling \
         --enable-auto-tool-choice \
         --tool-call-parser qwen3_xml \
@@ -401,7 +400,6 @@ Before starting:
         --max-num-batched-tokens 4096 \
         --gpu-memory-utilization 0.93 \
         --enable-prefix-caching \
-        --mamba-cache-mode align \
         --async-scheduling \
         --enable-auto-tool-choice \
         --tool-call-parser qwen3_xml \
@@ -534,7 +532,6 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
         --enable-prefix-caching \
         --async-scheduling \
         --enable-expert-parallel \
-        --mamba-cache-mode align \
         --mamba-ssm-cache-dtype bfloat16 \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":false}' \
         --enforce-eager \
@@ -586,7 +583,6 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
         --enable-prefix-caching \
         --async-scheduling \
         --enable-expert-parallel \
-        --mamba-cache-mode align \
         --mamba-ssm-cache-dtype bfloat16 \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
@@ -658,7 +654,6 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
 
     unset VLLM_PP_LAYER_PARTITION
     export VLLM_USE_V2_MODEL_RUNNER=1
-    export VLLM_USE_FASTOKENS=1
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
     export VLLM_ENGINE_READY_TIMEOUT_S=4800
     export PYTORCH_NPU_ALLOC_CONF=pinned_mem_register:True
@@ -694,7 +689,6 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
         --enable-prefix-caching \
         --async-scheduling \
         --enable-expert-parallel \
-        --mamba-cache-mode align \
         --mamba-ssm-cache-dtype bfloat16 \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":false}' \
         --enforce-eager \
@@ -702,6 +696,10 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
         --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3,"enforce_eager":true}' \
         --kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":32600,"kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":2,"pp_size":4},"decode":{"dp_size":4,"tp_size":2}}}'
     ```
+
+    !!! note
+
+        When using ModelScope, leave `VLLM_USE_FASTOKENS` unset. If you do not use ModelScope, add `export VLLM_USE_FASTOKENS=1` before `vllm serve` in the Prefill shell only.
 
     **Decode:**
 
@@ -749,7 +747,6 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
         --enable-prefix-caching \
         --async-scheduling \
         --enable-expert-parallel \
-        --mamba-cache-mode align \
         --mamba-ssm-cache-dtype bfloat16 \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
@@ -838,12 +835,10 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
     export VLLM_RPC_TIMEOUT=3600000
     export HCCL_EXEC_TIMEOUT=3600
     export HCCL_CONNECT_TIMEOUT=120
-    export VLLM_ASCEND_ENABLE_MLAPO=1
     export VLLM_USE_V1=1
     export VLLM_USE_MODELSCOPE=True
     export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
     export VLLM_USE_V2_MODEL_RUNNER=1
-    export VLLM_USE_FASTOKENS=1
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
     export VLLM_ENGINE_READY_TIMEOUT_S=4800
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
@@ -877,7 +872,6 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
         --gpu-memory-utilization 0.90 \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
         --enable-prefix-caching \
-        --mamba-cache-mode align \
         --mamba-ssm-cache-dtype bfloat16 \
         --async-scheduling \
         --enable-expert-parallel \
@@ -886,6 +880,10 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
         --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3}' \
         --kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":30000,"kv_connector_extra_config":{"prefill":{"dp_size":2,"tp_size":2},"decode":{"dp_size":2,"tp_size":2}}}'
     ```
+
+    !!! note
+
+        When using ModelScope, leave `VLLM_USE_FASTOKENS` unset. If you do not use ModelScope, add `export VLLM_USE_FASTOKENS=1` before `vllm serve` in the Prefill shell only.
 
     **Decode:**
 
@@ -908,11 +906,9 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
     export VLLM_RPC_TIMEOUT=3600000
     export HCCL_EXEC_TIMEOUT=3600
     export HCCL_CONNECT_TIMEOUT=120
-    export VLLM_ASCEND_ENABLE_MLAPO=1
     export VLLM_USE_V1=1
     export VLLM_USE_MODELSCOPE=True
     export ASCEND_RT_VISIBLE_DEVICES=4,5,6,7
-    unset VLLM_USE_FASTOKENS
     export VLLM_USE_V2_MODEL_RUNNER=1
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
     export VLLM_ENGINE_READY_TIMEOUT_S=4800
@@ -947,7 +943,6 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
         --gpu-memory-utilization 0.90 \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
         --enable-prefix-caching \
-        --mamba-cache-mode align \
         --mamba-ssm-cache-dtype bfloat16 \
         --async-scheduling \
         --enable-expert-parallel \
@@ -1000,7 +995,7 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
 
 - A2 Prefill uses TP4 × PP2 × DP1 (EP4), and A3 Prefill uses TP2 × PP4 × DP1 (EP2). Both run in eager mode with `enable_prefill_mc2=true` and fused MC2 disabled. Check MC2 token limits before increasing the batch budget.
 - A2 and A3 Decode use TP2 × DP4 (EP8), `FULL_DECODE_ONLY`, NPU graph extension, static kernels, and recompute scheduling; super kernels are disabled.
-- Both roles use three MTP draft tokens, with `enforce_eager=true` on P and `false` on D. Batch tokens are 8192; P/D HCCL buffers are 8192/512.
+- Both roles use three MTP draft tokens, with `enforce_eager=true` on P and `false` on D. The batch budget is 8192 tokens. For basic PD, Prefill uses `HCCL_BUFFSIZE=8192` on A2 and A3. Decode uses `HCCL_BUFFSIZE=512` on A2 and `HCCL_BUFFSIZE=1024` on A3. The A3 long-context and pooling examples use `HCCL_BUFFSIZE=512` for Decode.
 - Engram CPU offload requires supported n-gram layers and sufficient host memory. P uses `dp_shared_memory=false`; D uses `true`. Shared-memory DP replicas must share a host and shared-memory namespace.
 - Both roles set prefix caching, Mamba cache mode `align`, and Mamba state dtype `bfloat16`. Keep Mooncake TP/PP/DP declarations consistent with the model commands; clear `VLLM_PP_LAYER_PARTITION` to use the default partition.
 - Prefill sets `enable_fused_mc2=0` while enabling shared expert overlap.
@@ -1456,7 +1451,7 @@ This section extends the model context for PD separation on A2 series, A3 series
 
     The runtime must also size the Qwen4Exp MTP draft's position cache for the configured context length. The 0.32 RC branch applies the Qwen4Exp-specific fix in [PR #21347](https://github.com/vllm-project/vllm-ascend/pull/21347). With main, use a compatible vLLM build with the upstream draft position-cache expansion, such as vLLM v0.34.0, and verify the long-context request on your target image.
 
-On 950DT products, this case reuses ports 8247, 8248, and 8246 from the image-and-text case. Stop that deployment before starting this case.
+On 950DT products, stop the basic PD deployment before starting this case. Both use ports 8088 (Prefill), 8092 (Decode), and 8087 (proxy). The colocated service also uses port 8087.
 
 === "A2 series"
 
@@ -1508,7 +1503,6 @@ On 950DT products, this case reuses ports 8247, 8248, and 8246 from the image-an
         --enable-prefix-caching \
         --async-scheduling \
         --enable-expert-parallel \
-        --mamba-cache-mode align \
         --mamba-ssm-cache-dtype bfloat16 \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":false}' \
         --enforce-eager \
@@ -1562,7 +1556,6 @@ On 950DT products, this case reuses ports 8247, 8248, and 8246 from the image-an
         --enable-prefix-caching \
         --async-scheduling \
         --enable-expert-parallel \
-        --mamba-cache-mode align \
         --mamba-ssm-cache-dtype bfloat16 \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
@@ -1658,7 +1651,6 @@ On 950DT products, this case reuses ports 8247, 8248, and 8246 from the image-an
         --enable-prefix-caching \
         --async-scheduling \
         --enable-expert-parallel \
-        --mamba-cache-mode align \
         --mamba-ssm-cache-dtype bfloat16 \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":false}' \
         --enforce-eager \
@@ -1710,7 +1702,6 @@ On 950DT products, this case reuses ports 8247, 8248, and 8246 from the image-an
         --enable-prefix-caching \
         --async-scheduling \
         --enable-expert-parallel \
-        --mamba-cache-mode align \
         --mamba-ssm-cache-dtype bfloat16 \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
@@ -1756,125 +1747,190 @@ On 950DT products, this case reuses ports 8247, 8248, and 8246 from the image-an
 
 === "950DT products"
 
-    This case uses eight devices on a single 950DT products host, with TP4 × DP1 for both Prefill and Decode. Both roles set the maximum combined input and output length to 1,010,000 tokens, with up to 16 active sequences and 4096 batch tokens. Initialize the environment as described in [Section 4](#4-installation) and run each role in a separate terminal.
+    Use the 950DT configuration from Section 5.2 with the three long-context settings above. Prefill and Decode each use four devices with TP2 × DP2 (EP4), up to 64 active sequences per engine, and a batch budget of 4096 tokens. Initialize CANN and ATB as described in Section 4.1. Set `local_ip` and `nic_name` in separate Prefill and Decode terminals.
 
     **Prefill:**
 
     ```bash
+    local_ip="<LOCAL_SERVICE_IP>"
+    nic_name="<SERVICE_NETWORK_INTERFACE>"
+
     unset CPLUS_INCLUDE_PATH CPATH C_INCLUDE_PATH
     unset ftp_proxy FTP_PROXY https_proxy HTTPS_PROXY http_proxy HTTP_PROXY
+    unset all_proxy ALL_PROXY
 
+    unset HCCL_INTRA_ROCE_ENABLE ASCEND_GLOBAL_RESOURCE_CONFIG ASCEND_LOCAL_COMM_RES HCCL_BUFFSIZE_EP
+    export PYTHONHASHSEED=0
+    export VLLM_HOST_IP="${local_ip}"
+    export HCCL_IF_IP="${local_ip}"
+    export GLOO_SOCKET_IFNAME="${nic_name}"
+    export TP_SOCKET_IFNAME="${nic_name}"
+    export HCCL_SOCKET_IFNAME="${nic_name}"
+    unset VLLM_VERSION
+    export VLLM_RPC_TIMEOUT=3600000
+    export HCCL_EXEC_TIMEOUT=3600
+    export HCCL_CONNECT_TIMEOUT=120
+    export VLLM_USE_V1=1
     export VLLM_USE_MODELSCOPE=True
-    export VLLM_USE_V2_MODEL_RUNNER=1
-    export VLLM_ALLOW_LONG_MAX_MODEL_LEN=1
-    export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
-    export VLLM_ENGINE_READY_TIMEOUT_S=2400
-    export HCCL_NPU_SOCKET_PORT_RANGE=61400-61499
-    export HCCL_BUFFSIZE=512
     export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
-
-    vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8-mxfp \
-        --host 0.0.0.0 \
-        --port 8247 \
-        --served-model-name qwen38-megamoe-sp-pd \
-        --trust-remote-code \
-        --quantization ascend \
-        --tensor-parallel-size 4 \
-        --pipeline-parallel-size 1 \
-        --data-parallel-size 1 \
-        --max-model-len 1010000 \
-        --max-num-seqs 16 \
-        --max-num-batched-tokens 4096 \
-        --gpu-memory-utilization 0.9 \
-        --enable-prefix-caching \
-        --mamba-cache-mode align \
-        --mamba-ssm-cache-dtype bfloat16 \
-        --async-scheduling \
-        --enable-expert-parallel \
-        --engram-config '{"cpu_offload":true,"dp_shared_memory":false}' \
-        --compilation-config '{"cudagraph_mode":"NONE"}' \
-        --additional-config '{"enable_shared_expert_dp":true,"enable_flashcomm1":true,"enable_cpu_binding":true,"ascend_compilation_config":{"fuse_norm_quant":false}}' \
-        --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3,"enforce_eager":true}' \
-        --hf-overrides '{"text_config":{"rope_parameters":{"mrope_interleaved":true,"mrope_section":[11,11,10],"rope_type":"yarn","rope_theta":10000000,"partial_rotary_factor":0.25,"factor":4.0,"original_max_position_embeddings":262144}}}' \
-        --kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":"32470","kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":4},"decode":{"dp_size":1,"tp_size":4}}}'
-    ```
-
-    **Decode:**
-
-    ```bash
-    unset CPLUS_INCLUDE_PATH CPATH C_INCLUDE_PATH
-    unset ftp_proxy FTP_PROXY https_proxy HTTPS_PROXY http_proxy HTTP_PROXY
-
-    export VLLM_USE_MODELSCOPE=True
     export VLLM_USE_V2_MODEL_RUNNER=1
     export VLLM_ALLOW_LONG_MAX_MODEL_LEN=1
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
     export VLLM_ENGINE_READY_TIMEOUT_S=4800
-    export HCCL_NPU_SOCKET_PORT_RANGE=61500-61599
-    export HCCL_BUFFSIZE=512
-    export ASCEND_RT_VISIBLE_DEVICES=4,5,6,7
+    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+    export OMP_PROC_BIND=false
+    export OMP_NUM_THREADS=1
+    export OPENBLAS_NUM_THREADS=1
+    export TASK_QUEUE_ENABLE=1
+    export HCCL_BUFFSIZE=8192
+    export HCCL_OP_EXPANSION_MODE=AIV
+    export ASCEND_BUFFER_POOL=0:0
+    export HCCL_IF_BASE_PORT=62000
+    export HCCL_NPU_SOCKET_PORT_RANGE=61400-61499
+    export no_proxy="localhost,127.0.0.1,${local_ip}"
+    export NO_PROXY="${no_proxy}"
+    export LD_LIBRARY_PATH="$(python -c 'import mooncake; print(next(iter(mooncake.__path__)))'):${LD_LIBRARY_PATH:-}"
 
     vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8-mxfp \
+        --api-server-count 1 \
         --host 0.0.0.0 \
-        --port 8248 \
-        --served-model-name qwen38-megamoe-sp-pd \
+        --port 8088 \
+        --served-model-name qwen38-flash-next-950-dt-pd \
         --trust-remote-code \
         --quantization ascend \
-        --tensor-parallel-size 4 \
-        --data-parallel-size 1 \
+        --tensor-parallel-size 2 \
+        --data-parallel-size 2 \
+        --data-parallel-address "${local_ip}" \
+        --data-parallel-rpc-port 13388 \
         --max-model-len 1010000 \
-        --max-num-seqs 16 \
+        --max-num-seqs 64 \
         --max-num-batched-tokens 4096 \
-        --gpu-memory-utilization 0.9 \
+        --gpu-memory-utilization 0.90 \
+        --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
         --enable-prefix-caching \
-        --mamba-cache-mode align \
         --mamba-ssm-cache-dtype bfloat16 \
         --async-scheduling \
         --enable-expert-parallel \
-        --engram-config '{"cpu_offload":true,"dp_shared_memory":false}' \
+        --compilation-config '{"cudagraph_mode":"NONE"}' \
+        --additional-config '{"enable_cpu_binding":true,"enable_shared_expert_dp":true,"enable_fused_mc2":0,"enable_flashcomm1":true,"multistream_overlap_shared_expert":true,"ascend_compilation_config":{"fuse_norm_quant":false,"enable_npugraph_ex":true,"enable_static_kernel":false,"enable_super_kernel":false}}' \
+        --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3}' \
+        --hf-overrides '{"text_config":{"rope_parameters":{"mrope_interleaved":true,"mrope_section":[11,11,10],"rope_type":"yarn","rope_theta":10000000,"partial_rotary_factor":0.25,"factor":4.0,"original_max_position_embeddings":262144}}}' \
+        --kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":30000,"kv_connector_extra_config":{"prefill":{"dp_size":2,"tp_size":2},"decode":{"dp_size":2,"tp_size":2}}}'
+    ```
+
+    !!! note
+
+        When using ModelScope, leave `VLLM_USE_FASTOKENS` unset. If you do not use ModelScope, add `export VLLM_USE_FASTOKENS=1` before `vllm serve` in the Prefill shell only.
+
+    **Decode:**
+
+    ```bash
+    local_ip="<LOCAL_SERVICE_IP>"
+    nic_name="<SERVICE_NETWORK_INTERFACE>"
+
+    unset CPLUS_INCLUDE_PATH CPATH C_INCLUDE_PATH
+    unset ftp_proxy FTP_PROXY https_proxy HTTPS_PROXY http_proxy HTTP_PROXY
+    unset all_proxy ALL_PROXY
+
+    unset HCCL_INTRA_ROCE_ENABLE ASCEND_GLOBAL_RESOURCE_CONFIG ASCEND_LOCAL_COMM_RES HCCL_BUFFSIZE_EP
+    export PYTHONHASHSEED=0
+    export VLLM_HOST_IP="${local_ip}"
+    export HCCL_IF_IP="${local_ip}"
+    export GLOO_SOCKET_IFNAME="${nic_name}"
+    export TP_SOCKET_IFNAME="${nic_name}"
+    export HCCL_SOCKET_IFNAME="${nic_name}"
+    unset VLLM_VERSION
+    export VLLM_RPC_TIMEOUT=3600000
+    export HCCL_EXEC_TIMEOUT=3600
+    export HCCL_CONNECT_TIMEOUT=120
+    export VLLM_USE_V1=1
+    export VLLM_USE_MODELSCOPE=True
+    export ASCEND_RT_VISIBLE_DEVICES=4,5,6,7
+    export VLLM_USE_V2_MODEL_RUNNER=1
+    export VLLM_ALLOW_LONG_MAX_MODEL_LEN=1
+    export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
+    export VLLM_ENGINE_READY_TIMEOUT_S=4800
+    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+    export OMP_PROC_BIND=false
+    export OMP_NUM_THREADS=1
+    export OPENBLAS_NUM_THREADS=1
+    export TASK_QUEUE_ENABLE=1
+    export HCCL_BUFFSIZE=8192
+    export HCCL_OP_EXPANSION_MODE=AIV
+    export ASCEND_BUFFER_POOL=0:0
+    export HCCL_IF_BASE_PORT=63000
+    export HCCL_NPU_SOCKET_PORT_RANGE=61500-61599
+    export no_proxy="localhost,127.0.0.1,${local_ip}"
+    export NO_PROXY="${no_proxy}"
+    export LD_LIBRARY_PATH="$(python -c 'import mooncake; print(next(iter(mooncake.__path__)))'):${LD_LIBRARY_PATH:-}"
+
+    vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8-mxfp \
+        --api-server-count 1 \
+        --host 0.0.0.0 \
+        --port 8092 \
+        --served-model-name qwen38-flash-next-950-dt-pd \
+        --trust-remote-code \
+        --quantization ascend \
+        --tensor-parallel-size 2 \
+        --data-parallel-size 2 \
+        --data-parallel-address "${local_ip}" \
+        --data-parallel-rpc-port 13389 \
+        --max-model-len 1010000 \
+        --max-num-seqs 64 \
+        --max-num-batched-tokens 4096 \
+        --gpu-memory-utilization 0.90 \
+        --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
+        --enable-prefix-caching \
+        --mamba-ssm-cache-dtype bfloat16 \
+        --async-scheduling \
+        --enable-expert-parallel \
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
-        --additional-config '{"enable_flashcomm1":true,"enable_cpu_binding":true,"multistream_overlap_shared_expert":true,"scheduler_config":{"recompute_scheduler_enable":true},"ascend_compilation_config":{"fuse_norm_quant":false,"enable_npugraph_ex":true,"enable_static_kernel":true,"enable_super_kernel":false}}' \
+        --additional-config '{"enable_cpu_binding":true,"enable_shared_expert_dp":true,"enable_fused_mc2":0,"enable_flashcomm1":true,"multistream_overlap_shared_expert":true,"ascend_compilation_config":{"fuse_norm_quant":false,"enable_npugraph_ex":true,"enable_static_kernel":true,"enable_super_kernel":false},"scheduler_config":{"recompute_scheduler_enable":true}}' \
         --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3,"enforce_eager":false}' \
         --hf-overrides '{"text_config":{"rope_parameters":{"mrope_interleaved":true,"mrope_section":[11,11,10],"rope_type":"yarn","rope_theta":10000000,"partial_rotary_factor":0.25,"factor":4.0,"original_max_position_embeddings":262144}}}' \
-        --kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":"32480","kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":4},"decode":{"dp_size":1,"tp_size":4}}}'
+        --kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":30100,"kv_connector_extra_config":{"prefill":{"dp_size":2,"tp_size":2},"decode":{"dp_size":2,"tp_size":2}}}'
     ```
 
     **Proxy:**
 
-    After both model APIs are ready, run the proxy from the vLLM-Ascend repository root:
+    Confirm TP2 × DP2 (EP4) and `max_model_len=1010000` in both startup logs. Check that both APIs list `qwen38-flash-next-950-dt-pd` before starting the proxy.
 
     ```bash
+    local_ip="<LOCAL_SERVICE_IP>"
+
+    curl --fail "http://${local_ip}:8088/v1/models"
+    curl --fail "http://${local_ip}:8092/v1/models"
+    ```
+
+    Run the proxy from the vLLM Ascend repository root.
+
+    ```bash
+    local_ip="<LOCAL_SERVICE_IP>"
+
     unset ftp_proxy FTP_PROXY https_proxy HTTPS_PROXY http_proxy HTTP_PROXY
 
     python examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py \
-        --host 0.0.0.0 \
-        --port 8246 \
-        --prefiller-hosts 127.0.0.1 \
-        --prefiller-ports 8247 \
-        --decoder-hosts 127.0.0.1 \
-        --decoder-ports 8248
+        --host "${local_ip}" \
+        --port 8087 \
+        --prefiller-hosts "${local_ip}" \
+        --prefiller-ports 8088 \
+        --decoder-hosts "${local_ip}" \
+        --decoder-ports 8092
     ```
 
     **Service Verification:**
 
-    Check the startup logs for TP4 × DP1 on both roles and `max_model_len=1010000`. Prepare `long-context-request.json` as a chat-completion request with `model` set to `qwen38-megamoe-sp-pd`, the long input in `messages`, and `max_tokens` set to the required output budget. Keep the processed input plus output budget within 1,010,000 tokens, then run:
+    Prepare `long-context-request.json` with `model` set to `qwen38-flash-next-950-dt-pd`, the long input in `messages`, and the output budget in `max_tokens`. Keep the total within 1,010,000 tokens. Send the request through the proxy from another terminal.
 
     ```bash
-    curl --fail "http://127.0.0.1:8247/v1/models"
-    curl --fail "http://127.0.0.1:8248/v1/models"
-    curl --fail "http://127.0.0.1:8246/v1/chat/completions" \
+    local_ip="<LOCAL_SERVICE_IP>"
+
+    curl --fail "http://${local_ip}:8087/v1/chat/completions" \
         -H "Content-Type: application/json" \
         --data-binary @long-context-request.json
     ```
 
     Verify the response content and `usage.prompt_tokens` against the test input. Successful API startup alone does not verify long-context inference.
-
-    **Key parameters:**
-
-    - Both roles use TP4 × DP1 without pipeline parallelism. The Mooncake declarations use `tp_size=4` and `dp_size=1` for both roles.
-    - Both roles use Mamba cache mode `align` and Mamba SSM cache dtype `bfloat16`.
-    - Prefill disables graph capture and sets MTP `enforce_eager=true`. Decode uses `FULL_DECODE_ONLY`, sets MTP `enforce_eager=false`, and enables static kernels and recompute scheduling.
-    - Both roles enable Engram CPU offload with `dp_shared_memory=false` and use `HCCL_BUFFSIZE=512`. The supplied configuration sets the engine-ready timeout to 2400 seconds on Prefill and 4800 seconds on Decode; the model-execution timeout is 3000 seconds on both roles.
 
 ### 5.5 PD Separation with MemCache Three-Tier KV Cache Pool
 
@@ -1912,6 +1968,8 @@ export LD_LIBRARY_PATH="${MEMCACHE_LIB_DIR}:${MEMFABRIC_LIB_DIR}:${PYTHON_LIB_DI
 export MEMCACHE_TEMPLATE_DIR="<IMAGE_MEMCACHE_CONFIG_DIR>"
 ls "${MEMCACHE_TEMPLATE_DIR}"
 ```
+
+Set `MEMCACHE_EVICT_HIGH` and `MEMCACHE_EVICT_LOW` to integer percentages of the MemCache DRAM pool capacity, with `1 <= MEMCACHE_EVICT_LOW < MEMCACHE_EVICT_HIGH <= 99`. For example, with a high watermark of 70 and a low watermark of 60, eviction to SSD starts when DRAM usage exceeds 70% and stops when it falls to 60%. Choose both values based on the available DRAM and SSD capacity.
 
 Use the templates shipped inside the selected image: `/usr/local/python3.11.10/lib/python3.11/site-packages/memcache_hybrid/config/` is an example, and the actual path varies with the Python version and installation location. Set `MEMCACHE_TEMPLATE_DIR` to that directory and copy its files into your personal mounted `MEMCACHE_CONFIG_DIR`. Edit only the keys listed below in those copies, preserving the other template entries; `cp -n` leaves existing personal files unchanged. In the INI examples, replace `<MEMCACHE_...>` with the actual value selected in the matching hardware tab; configuration files do not expand shell variables.
 
@@ -2078,7 +2136,6 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
         --enable-prefix-caching \
         --async-scheduling \
         --enable-expert-parallel \
-        --mamba-cache-mode align \
         --mamba-ssm-cache-dtype bfloat16 \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":false}' \
         --enforce-eager \
@@ -2139,7 +2196,6 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
         --enable-prefix-caching \
         --async-scheduling \
         --enable-expert-parallel \
-        --mamba-cache-mode align \
         --mamba-ssm-cache-dtype bfloat16 \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
@@ -2277,7 +2333,6 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
         --enable-prefix-caching \
         --async-scheduling \
         --enable-expert-parallel \
-        --mamba-cache-mode align \
         --mamba-ssm-cache-dtype bfloat16 \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
         --enforce-eager \
@@ -2337,7 +2392,6 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
         --enable-prefix-caching \
         --async-scheduling \
         --enable-expert-parallel \
-        --mamba-cache-mode align \
         --mamba-ssm-cache-dtype bfloat16 \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
@@ -2354,16 +2408,16 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
 
     **Prepare a new pool:**
 
-    For a new pool, use the following values from the supplied 102-server configuration. Its MetaService and ConfigStore use `172.27.24.102`, and its dedicated 500 GiB SSD-backed device is `/dev/loop0`. Replace the address and device for the target deployment, keeping the device consistent with Section 4.3. For an existing pool, skip this preparation block and continue at **Set the service environment** with the existing configuration files.
+    For a new pool, replace `<LOCAL_SERVICE_IP>` with the host address for MetaService, ConfigStore, and metrics. Replace `<SSD_DEVICE_PATH>` with the dedicated SSD device path mapped into the container in Section 4.3. For an existing pool, skip this preparation block and continue at **Set the service environment** with the existing configuration files.
 
     ```bash
-    local_ip="172.27.24.102"
+    local_ip="<LOCAL_SERVICE_IP>"
     export MEMCACHE_META_URL="tcp://${local_ip}:25250"
     export MEMCACHE_CONFIG_STORE_URL="tcp://${local_ip}:25251"
     export MEMCACHE_METRICS_URL="http://${local_ip}:25252"
     export MEMCACHE_EVICT_HIGH=70
     export MEMCACHE_EVICT_LOW=60
-    export MEMCACHE_SSD_PATHS="/dev/loop0"
+    export MEMCACHE_SSD_PATHS="<SSD_DEVICE_PATH>"
     cp -n "${MEMCACHE_TEMPLATE_DIR}/mmc-meta.conf" "${MEMCACHE_CONFIG_DIR}/mmc-meta.conf"
     cp -n "${MEMCACHE_TEMPLATE_DIR}/mmc-local.conf" "${MEMCACHE_CONFIG_DIR}/mmc-local-p.conf"
     cp -n "${MEMCACHE_TEMPLATE_DIR}/mmc-local.conf" "${MEMCACHE_CONFIG_DIR}/mmc-local-d.conf"
@@ -2475,7 +2529,6 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
       --max-num-batched-tokens 4096 \
       --gpu-memory-utilization 0.9 \
       --enable-prefix-caching \
-      --mamba-cache-mode align \
       --mamba-ssm-cache-dtype bfloat16 \
       --async-scheduling \
       --enable-expert-parallel \
@@ -2515,7 +2568,6 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
       --max-num-batched-tokens 4096 \
       --gpu-memory-utilization 0.9 \
       --enable-prefix-caching \
-      --mamba-cache-mode align \
       --mamba-ssm-cache-dtype bfloat16 \
       --async-scheduling \
       --enable-expert-parallel \
@@ -2582,7 +2634,7 @@ Verify generation through `/v1/chat/completions`, using the API address and mode
 | A3 series long-context PD proxy | `http://127.0.0.1:25570` | `qwen38-flash-next-a3-pd` |
 | 950DT products PD proxy | `http://<LOCAL_SERVICE_IP>:8087` | `qwen38-flash-next-950-dt-pd` |
 | 950DT products image-and-text 10k PD proxy | `http://127.0.0.1:8246` | `qwen38-megamoe-sp-pd` |
-| 950DT products long-context PD proxy | `http://127.0.0.1:8246` | `qwen38-megamoe-sp-pd` |
+| 950DT products long-context PD proxy | `http://<LOCAL_SERVICE_IP>:8087` | `qwen38-flash-next-950-dt-pd` |
 | 950DT products three-tier pooling PD proxy | `http://127.0.0.1:8249` | `qwen38-megamoe-sp-pd` |
 
 For PD, first complete the matching startup and proxy checks in [Section 5.2](#52-basic-pd-separation-deployment), [Section 5.3](#53-image-and-text-10k-pd-separation-deployment), [Section 5.4](#54-long-context-pd-separation-deployment), or [Section 5.5](#55-pd-separation-with-memcache-three-tier-kv-cache-pool). Pooling also requires the SSD eviction/restore checks in [Section 5.5](#55-pd-separation-with-memcache-three-tier-kv-cache-pool).
@@ -2808,10 +2860,10 @@ Use the configuration for your hardware and deployment mode. The table summarize
 | 950DT products | Decode (image-and-text 10k) | 4–7 | 2 × 1 × 2 | 143360 | 64 | 8192 |
 | A2 series | Prefill (long-context) | 0–7 on prefill host | 2 × 4 × 1 (EP2) | 1010000 | 32 | 8192 |
 | A3 series | Prefill (long-context) | 0–7 | 2 × 4 × 1 (EP2) | 1010000 | 32 | 8192 |
-| 950DT products | Prefill (long-context) | 0–3 | 4 × 1 × 1 | 1010000 | 16 | 4096 |
+| 950DT products | Prefill (long-context) | 0–3 | 2 × 1 × 2 (EP4) | 1010000 | 64 | 4096 |
 | A2 series | Decode (long-context) | 0–7 on decode host | 2 × 1 × 4 (EP8) | 1010000 | 32 | 8192 |
 | A3 series | Decode (long-context) | 8–15 | 2 × 1 × 4 (EP8) | 1010000 | 32 | 8192 |
-| 950DT products | Decode (long-context) | 4–7 | 4 × 1 × 1 | 1010000 | 16 | 4096 |
+| 950DT products | Decode (long-context) | 4–7 | 2 × 1 × 2 (EP4) | 1010000 | 64 | 4096 |
 | A3 series | Prefill (128k/1k three-tier pooling) | 0–7 | 2 × 2 × 2 (EP4) | 262144 | 32 | 8192 |
 | A3 series | Decode (128k/1k three-tier pooling) | 8–15 | 2 × 1 × 4 (EP8) | 262144 | 32 | 8192 |
 | 950DT products | Prefill (three-tier pooling) | 0–3 | 2 × 1 × 2 (EP4) | 262144 | 64 | 4096 |

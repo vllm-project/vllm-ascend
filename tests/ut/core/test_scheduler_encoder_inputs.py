@@ -92,7 +92,7 @@ def _image_request(
     )
 
 
-@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="vLLM #70242 changed waiting request cleanup on main")
+@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="vLLM #70242 changed waiting request cleanup on main")
 @pytest.mark.parametrize("scheduler_cls", [BalanceScheduler, DyntraLBScheduler, RecomputeScheduler])
 def test_failed_kv_allocation_preserves_encoder_decoder_capacity(scheduler_cls):
     scheduler = _make_scheduler(scheduler_cls)
@@ -110,7 +110,7 @@ def test_failed_kv_allocation_preserves_encoder_decoder_capacity(scheduler_cls):
         assert allocate.call_count == 2
 
 
-@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="vLLM #70242 changed waiting request cleanup on main")
+@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="vLLM #70242 changed waiting request cleanup on main")
 @pytest.mark.parametrize("scheduler_cls", [BalanceScheduler, DyntraLBScheduler, RecomputeScheduler])
 @pytest.mark.parametrize("zero_path", ["lookahead", "unchunked_mm"])
 @pytest.mark.parametrize("shared", [False, True])
@@ -215,7 +215,7 @@ def _finish_prefill_chunk(scheduler: Scheduler, request: Request, scheduler_outp
     scheduler.update_from_output(scheduler_output, runner_output)
 
 
-@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="Prefill hold is a vLLM main scheduler option")
+@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Prefill hold is a vLLM main scheduler option")
 @pytest.mark.parametrize("scheduler_cls", [DyntraLBScheduler, RecomputeScheduler, BalanceScheduler])
 def test_dp_prefill_hold_defers_waiting_prefill_and_records_the_step(scheduler_cls):
     scheduler = _make_scheduler(scheduler_cls)
@@ -240,11 +240,11 @@ def test_dp_prefill_hold_defers_waiting_prefill_and_records_the_step(scheduler_c
 @pytest.mark.parametrize("path", ["waiting", "running"])
 @pytest.mark.parametrize(
     ("lookahead", "chunk_end", "expected_end", "alignment"),
-    [(3, 31, 29, 1), (3, 32, 32, 1), (1, 31, 31, 1)] + ([] if vllm_version_is("0.34.0") else [(1, 31, 24, 8)]),
+    [(3, 31, 29, 1), (3, 32, 32, 1), (1, 31, 31, 1)] + ([] if vllm_version_is("0.35.0") else [(1, 31, 24, 8)]),
 )
 def test_prefill_chunk_reserves_mtp_lookahead(scheduler_cls, path, lookahead, chunk_end, expected_end, alignment):
     scheduler = _make_scheduler(scheduler_cls)
-    if not vllm_version_is("0.34.0"):
+    if not vllm_version_is("0.35.0"):
         scheduler.prefill_chunk_alignment = alignment
     scheduler.num_prefill_lookahead = lookahead
     sampling_params = SamplingParams(max_tokens=4)
@@ -274,7 +274,7 @@ def test_prefill_chunk_reserves_mtp_lookahead(scheduler_cls, path, lookahead, ch
     assert request.num_computed_tokens == expected_end
 
 
-@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="Producer publication reuse was added in vLLM #71228")
+@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Producer publication reuse was added in vLLM #71228")
 @pytest.mark.parametrize("scheduler_cls", [BalanceScheduler, DyntraLBScheduler, RecomputeScheduler])
 @pytest.mark.parametrize("running", [False, True], ids=["waiting", "running"])
 def test_encoder_only_cache_publication_uses_scheduled_window(scheduler_cls, running):
@@ -323,7 +323,7 @@ def test_mamba_alignment_limits_the_encoder_window(scheduler_cls, running):
     assert output.scheduled_encoder_inputs == {request.request_id: [1 if running else 0]}
 
 
-@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="Check the main scheduler full-prefill admission path")
+@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Check the main scheduler full-prefill admission path")
 @pytest.mark.parametrize("scheduler_cls", [BalanceScheduler, DyntraLBScheduler, RecomputeScheduler])
 def test_encoder_budget_cannot_split_a_full_prefill(scheduler_cls):
     scheduler = _make_scheduler(scheduler_cls)
@@ -353,7 +353,7 @@ def test_clipped_speculative_padding_schedules_one_token(scheduler_cls):
     assert request.request_id not in output.scheduled_spec_decode_tokens
 
 
-@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="Detached prefill checkpoints are a main feature")
+@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Detached prefill checkpoints are a main feature")
 @pytest.mark.parametrize("scheduler_cls", [BalanceScheduler, DyntraLBScheduler, RecomputeScheduler])
 def test_cache_copies_and_checkpoints_share_one_step_fence(scheduler_cls):
     scheduler = _make_scheduler(scheduler_cls)
@@ -403,6 +403,37 @@ def test_waiting_duplicate_encoder_input_keeps_cache_reference(scheduler_cls):
     assert manager.get_cached_input_ids(request) == set()
 
 
+@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="vLLM #72409 tracks new running encoder hits on main")
+@pytest.mark.parametrize("scheduler_cls", [BalanceScheduler, DyntraLBScheduler, RecomputeScheduler])
+@pytest.mark.parametrize("kv_exhausted", [False, True])
+def test_running_zero_tokens_releases_only_new_hits(scheduler_cls, kv_exhausted):
+    scheduler = _make_scheduler(scheduler_cls)
+    scheduler.max_num_scheduled_tokens = 1
+    scheduler.num_prefill_lookahead = 0
+    manager = scheduler.encoder_cache_manager
+    running = _image_request([("prior", 2), ("next", 1)], "running", prompt_tokens=4)
+    scheduler.add_request(running)
+    assert scheduler.schedule().num_scheduled_tokens == {"running": 1}
+    assert manager.get_cached_input_ids(running) == {0}
+
+    scheduler.num_prefill_lookahead = 1 if kv_exhausted else 3
+    owner = _image_request([("next", 1)], "owner")
+    manager.allocate(owner, 0)
+    manager.free(owner)
+    with (
+        patch.object(manager, "check_and_update_cache", wraps=manager.check_and_update_cache) as lookup,
+        patch.object(scheduler.kv_cache_manager, "allocate_slots", return_value=None) as allocate,
+        patch.object(scheduler, "_request_blocks_can_be_freed", return_value=False),
+    ):
+        output = scheduler.schedule()
+    assert allocate.call_count == int(kv_exhausted)
+    lookup.assert_any_call(running, 1)
+    assert running.status == RequestStatus.RUNNING
+    assert not output.num_scheduled_tokens
+    assert manager.get_cached_input_ids(running) == {0}
+    assert "next" in manager.freeable
+
+
 @pytest.mark.parametrize("scheduler_cls", SCHEDULER_CLASSES)
 def test_running_duplicate_encoder_input_keeps_cache_reference(scheduler_cls):
     scheduler = _make_scheduler(scheduler_cls)
@@ -423,7 +454,7 @@ def test_running_duplicate_encoder_input_keeps_cache_reference(scheduler_cls):
         output = scheduler.schedule()
 
     assert output.scheduled_encoder_inputs == {request.request_id: [1]}
-    if vllm_version_is("0.34.0"):
+    if vllm_version_is("0.35.0"):
         allocate.assert_called_once_with(request, [1], [2])
     else:
         allocate.assert_called_once_with(request, [1], [], [2], [])

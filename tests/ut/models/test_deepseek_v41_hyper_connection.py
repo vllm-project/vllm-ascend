@@ -13,6 +13,7 @@ pytest.importorskip(
 )
 
 import torch
+from vllm.config import CUDAGraphMode
 
 from tests.deepseek_v41_utils import hc_mixes_reference, hc_post_reference
 from vllm_ascend.models.deepseek_v41 import model as deepseek_v41_module
@@ -29,6 +30,31 @@ def _layer() -> DeepseekV41DecoderLayer:
     layer.use_deepgemm_mega_mhc = False
     layer.use_sequence_parallel = False
     return layer
+
+
+@pytest.mark.parametrize(
+    "mode, backend, draft, global_bs, expected",
+    [
+        (CUDAGraphMode.FULL_DECODE_ONLY, "mc2", False, 0, True),
+        (CUDAGraphMode.FULL, "mc2", False, 384, False),
+        (CUDAGraphMode.NONE, "mc2", False, 0, False),
+        (CUDAGraphMode.FULL, "deepgemm", False, 0, False),
+        (CUDAGraphMode.FULL, "cann", False, 0, False),
+        (CUDAGraphMode.FULL, "cann", True, 0, True),
+        (CUDAGraphMode.FULL, "mc2", False, None, False),
+    ],
+)
+def test_uses_masked_mc2_graph(mode, backend, draft, global_bs, expected):
+    config = SimpleNamespace(compilation_config=SimpleNamespace(cudagraph_mode=mode))
+    moe = SimpleNamespace(deepgemm_mega_moe=backend == "deepgemm")
+    ascend = SimpleNamespace(megamoe_shared_expert_fusion=backend == "cann")
+    mc2 = None if global_bs is None else SimpleNamespace(token_dispatcher=SimpleNamespace(global_bs=global_bs))
+    with (
+        patch.object(deepseek_v41_module, "get_ascend_config", return_value=ascend),
+        patch("vllm_ascend.ascend_forward_context.use_cann_megamoe", return_value=backend == "cann"),
+        patch("vllm_ascend.ops.fused_moe.moe_comm_method.get_moe_comm_method", return_value=mc2),
+    ):
+        assert deepseek_v41_module._uses_masked_mc2_graph(config, moe, draft) is expected
 
 
 def _rms_norm(value, gamma, eps):
@@ -568,16 +594,18 @@ def test_v41_dspark_decoder_uses_draft_experts_instead_of_target_config():
         num_experts_per_tok=3,
     )
     config = SimpleNamespace(
-        model_config=SimpleNamespace(hf_config=SimpleNamespace(n_routed_experts=384)),
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(n_routed_experts=384), dtype=torch.float16),
         parallel_config=SimpleNamespace(use_sequence_parallel_moe=False),
-        speculative_config=SimpleNamespace(draft_model_config=SimpleNamespace(hf_text_config=draft)),
+        speculative_config=SimpleNamespace(
+            prefill_context_kv_only=False, draft_model_config=SimpleNamespace(hf_text_config=draft)
+        ),
         quant_config=None,
     )
 
     def make_layer(*args, **kwargs):
         layer = torch.nn.Module()
         layer.mlp = SimpleNamespace(gate=SimpleNamespace(tid2eid=None, bias_vl=None))
-        layer.self_attn = SimpleNamespace(dsa_attn=SimpleNamespace(dsa_attn=SimpleNamespace(impl=object())))
+        layer.self_attn = SimpleNamespace(dsa_attn=SimpleNamespace(dsa_attn=SimpleNamespace(impl=MagicMock())))
         return layer
 
     factory = MagicMock(side_effect=make_layer)

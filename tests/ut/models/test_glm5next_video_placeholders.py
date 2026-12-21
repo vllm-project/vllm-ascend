@@ -120,6 +120,16 @@ def test_presampled_video_respects_token_budget(frames):
     assert 0 < int(grid.prod()) // processor.merge_size**2 <= budget
 
 
+def test_video_patch_expand_factor_override_is_request_local():
+    processor = Glm5NextVideoProcessor(min_image_tokens=1)
+    video = torch.zeros(2, 3, 28, 28, dtype=torch.uint8)
+    expanded = processor(videos=[video], do_sample_frames=False, patch_expand_factor=2)
+    default = processor(videos=[video], do_sample_frames=False)
+
+    assert expanded["video_grid_thw"].tolist() == [[1, 4, 4]]
+    assert default["video_grid_thw"].tolist() == [[1, 2, 2]]
+
+
 def test_request_overrides_do_not_leak_between_requests(processor):
     with ThreadPoolExecutor(3) as pool:
         results = list(pool.map(lambda kwargs: check_video(processor, 2, kwargs)[1], [{"fps": 1.0}, {"fps": 4.0}, {}]))
@@ -166,6 +176,27 @@ def test_unresized_image_requires_complete_merge_blocks(height, width, merge_siz
     image = torch.zeros(3, height, width, dtype=torch.uint8)
     with pytest.raises(ValueError, match=expected):
         processor(images=[image], **kwargs)
+
+
+@pytest.mark.parametrize("metadata_only", [False, True])
+def test_video_prompt_uses_supplied_timestamps(processor, metadata_only):
+    info = processor.info
+    info.get_hf_config().vision_config = SimpleNamespace(spatial_merge_size=2)
+    mm_config = SimpleNamespace(enable_mm_embeds=True, allow_missing_mm_embeddings=metadata_only)
+    info.ctx.model_config = SimpleNamespace(
+        multimodal_config=mm_config, get_multimodal_config=lambda: mm_config, get_inputs_embeds_size=lambda: 8
+    )
+    data = {"video_grid_thw": torch.tensor([[2, 2, 2]]), "timestamps": torch.tensor([[0, 3]])}
+    if not metadata_only:
+        data["video_embeds"] = torch.zeros(2, 8)
+    items = info.get_data_parser().parse_mm_data({"video": data})
+    output = {key: SimpleNamespace(data=value[0]) for key, value in data.items() if key != "video_embeds"}
+    updates = processor._get_prompt_updates(items, {}, {"video": [output]})
+    replacement = next(update for update in updates if update.modality == "video").replacement(0)
+
+    expected = processor.info._placeholder_from_timestamps([0, 3], data["video_grid_thw"][0])
+    assert replacement.full == expected
+    assert int(replacement.is_embed(replacement.full).sum()) == 2
 
 
 def test_image_prompt_update_is_unchanged(processor):

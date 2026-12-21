@@ -43,6 +43,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_io import (
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_layout import RequestStateLayout, SharedPoolLayout
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_mtp import draft_block_digest, transfers_mtp_cache
+from vllm_ascend.utils import speculator_uses_target_hidden_states
 
 
 def target_group_specs(group, draft_names=()):
@@ -156,7 +157,7 @@ def validate_shared_pool(config, cache_config, *, worker=True):
     modules = getattr(getattr(config, "compilation_config", None), "static_forward_context", {})
     draft_names = shared_draft_names(cache_config, modules)
     speculative = getattr(config, "speculative_config", None)
-    if speculative is not None and speculative.use_eagle():
+    if speculative is not None and speculator_uses_target_hidden_states(speculative):
         if (
             not draft_names
             or not any(target_group_specs(group, draft_names) for group in cache_config.kv_cache_groups)
@@ -222,36 +223,48 @@ def _certified_shared_slots(config, caches):
     from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import KV_CACHE_BUFFER_ALIGNMENT, as_kv_cache_tensors
 
     owner_groups = {name: gid for gid, group in enumerate(config.kv_cache_groups) for name in group.layer_names}
+    blocks = config.num_blocks
+    if blocks <= 0:
+        return {}
+
+    # Group layer placements sharing one physical slot window across both
+    # positive-layer_stride overlay descriptors and legacy layer_stride == 0.
+    candidates: dict[tuple[int, int, int, int, int], list[tuple[str, tuple[torch.Tensor, ...]]]] = {}
+    for descriptor in getattr(config, "kv_cache_tensors", ()):
+        stride = descriptor.block_stride
+        layer_stride = descriptor.layer_stride
+        slot_bytes = stride * blocks
+        if stride <= 0 or layer_stride < 0 or descriptor.offset < 0:
+            continue
+        for layer_idx, name in enumerate(descriptor.layers):
+            slot_offset = descriptor.offset + layer_idx * layer_stride
+            if slot_offset + slot_bytes > descriptor.size or name not in caches:
+                continue
+            parts = tuple(tensor for tensor in as_kv_cache_tensors(caches[name]) if tensor.numel())
+            storages = {(tensor.untyped_storage().data_ptr(), tensor.untyped_storage().nbytes()) for tensor in parts}
+            if not parts or len(storages) != 1:
+                continue
+            ((storage, storage_bytes),) = storages
+            key = (storage, storage_bytes, descriptor.size, slot_offset, stride)
+            candidates.setdefault(key, []).append((name, parts))
+
     slots: dict[str, _SharedSlot] = {}
-    for index, descriptor in enumerate(getattr(config, "kv_cache_tensors", ())):
-        names = descriptor.layers
+    for index, ((storage, storage_bytes, backing_size, slot_offset, stride), entries) in enumerate(candidates.items()):
+        names = [name for name, _ in entries]
         groups = {owner_groups.get(name) for name in names}
-        stride, blocks = descriptor.block_stride, config.num_blocks
+        base = (storage + KV_CACHE_BUFFER_ALIGNMENT - 1) // KV_CACHE_BUFFER_ALIGNMENT * KV_CACHE_BUFFER_ALIGNMENT
+        slot_base = base + slot_offset
         if (
             len(names) < 2
             or len(groups) != len(names)
             or None in groups
-            or not all(name in caches for name in names)
-            or descriptor.layer_stride != 0
-            or descriptor.offset != 0
-            or stride <= 0
-            or blocks <= 0
-            or descriptor.size != stride * blocks
+            or base + backing_size > storage + storage_bytes
+            or slot_base + stride * blocks > storage + storage_bytes
         ):
             continue
-        parts = [tuple(tensor for tensor in as_kv_cache_tensors(caches[name]) if tensor.numel()) for name in names]
-        if not all(parts):
-            continue
-        tensors = [tensor for owner in parts for tensor in owner]
-        storages = {(tensor.untyped_storage().data_ptr(), tensor.untyped_storage().nbytes()) for tensor in tensors}
-        if len(storages) != 1:
-            continue
-        ((storage, storage_bytes),) = storages
-        base = (storage + KV_CACHE_BUFFER_ALIGNMENT - 1) // KV_CACHE_BUFFER_ALIGNMENT * KV_CACHE_BUFFER_ALIGNMENT
-        if base + descriptor.size > storage + storage_bytes:
-            continue
-        if all(_uses_slot_pages(tensor, base, stride, blocks) for tensor in tensors):
-            slots.update((name, _SharedSlot(index, base, stride, blocks, owner_groups[name])) for name in names)
+        tensors = [tensor for _, parts in entries for tensor in parts]
+        if all(_uses_slot_pages(tensor, slot_base, stride, blocks) for tensor in tensors):
+            slots.update((name, _SharedSlot(index, slot_base, stride, blocks, owner_groups[name])) for name in names)
     return slots
 
 

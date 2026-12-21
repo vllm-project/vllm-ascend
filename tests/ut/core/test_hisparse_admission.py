@@ -3,6 +3,7 @@
 # ruff: noqa: E402
 
 from copy import deepcopy
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -14,7 +15,6 @@ from vllm.config.attention import HiSparseConfig
 from vllm.config.kv_transfer import KVTransferConfig
 from vllm.sampling_params import SamplingParams
 from vllm.v1.core.kv_cache_manager import KVCacheManager
-from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
 from vllm.v1.kv_cache_interface import (
@@ -33,14 +33,14 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout im
 from vllm_ascend.hisparse.binding import prepare_hisparse_cache_views
 from vllm_ascend.utils import vllm_version_is
 
-if vllm_version_is("0.34.0"):
+if vllm_version_is("0.35.0"):
     from vllm.v1.core.single_type_kv_cache_manager import HiSparseResidentManager as HiSparseDeviceManager
 else:
     from vllm.v1.core.single_type_kv_cache_manager import HiSparseDeviceManager
 
 
 def _device_managers(coordinator):
-    return coordinator.resident_managers if vllm_version_is("0.34.0") else coordinator.device_managers
+    return coordinator.resident_managers if vllm_version_is("0.35.0") else coordinator.device_managers
 
 
 BLOCK_SIZE = 16
@@ -114,12 +114,9 @@ def _cache_configs(
         cache_role=SparseCacheRole.INDEXER,
     )
     builder = AscendKVCacheConfigBuilder()
-    if vllm_version_is("0.34.0"):
-        groups = builder.get_kv_cache_groups(config, specs)
-    else:
-        groups = builder.get_kv_cache_groups(
-            config, {name: FullAttentionManager.layer_config(spec) for name, spec in specs.items()}
-        )
+    groups = builder.get_kv_cache_groups(
+        config, {name: FullAttentionManager.layer_config(spec) for name, spec in specs.items()}
+    )
     cache = builder.get_kv_cache_config_from_groups(config, groups, num_blocks=device_blocks)
     if host_blocks is not None:
         # Model the number of usable Host pages left after other requests.
@@ -129,8 +126,14 @@ def _cache_configs(
 
 def _cache_manager(config, cache):
     block_size = get_group_layout(cache.kv_cache_groups[0]).block_size
+    if vllm_version_is("0.35.0"):
+        from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
+
+        scheduler_config = generate_scheduler_kv_cache_config([cache])
+    else:
+        scheduler_config = replace(cache, kv_cache_tensors=[])
     return KVCacheManager(
-        generate_scheduler_kv_cache_config([cache]),
+        scheduler_config,
         max_model_len=config.model_config.max_model_len,
         scheduler_block_size=block_size,
         hash_block_size=block_size,
@@ -164,9 +167,8 @@ def test_hybrid_ascendstore_admission_only_replaces_resident():
     assert store_resident.layer_names == resident.layer_names
     assert not isinstance(get_group_layout(resident), AscendStoreHiSparseResidentSpec)
     assert isinstance(get_group_layout(store_resident), AscendStoreHiSparseResidentSpec)
-    if not vllm_version_is("0.34.0"):
-        assert resident.manager_cls is HiSparseDeviceManager
-        assert store_resident.manager_cls is AscendStoreHiSparseResidentManager
+    assert resident.manager_cls is HiSparseDeviceManager
+    assert store_resident.manager_cls is AscendStoreHiSparseResidentManager
 
 
 @pytest.mark.parametrize(("window", "sizing_pages", "hot_units"), [(0, 1, 1), (2, 3, 2), (8, 8, 1), (12, 8, 1)])
@@ -182,19 +184,12 @@ def test_registry_shares_the_spec_window_and_sizes_for_the_import_tail(window, s
         assert type(manager) is AscendStoreHiSparseResidentManager
         group = cache.kv_cache_groups[manager.kv_cache_group_id]
         assert not group.enable_kv_transfer
-        if vllm_version_is("0.34.0"):
-            spec = manager.kv_cache_spec
-            assert manager.max_admission_blocks_per_request == spec.max_admission_blocks_per_request(
-                config.max_in_flight_tokens, config.model_config.max_model_len
-            )
-            assert spec.max_memory_usage_bytes(config) == sizing_pages * spec.page_size_bytes
-        else:
-            assert manager.max_admission_blocks_per_request == manager.max_admission_blocks(
-                group.manager_config, group.block_size, config.max_in_flight_tokens, config.model_config.max_model_len
-            )
-            assert group.max_allocated_blocks_per_request(config) * group.page_size_bytes == (
-                sizing_pages * group.page_size_bytes
-            )
+        assert manager.max_admission_blocks_per_request == manager.max_admission_blocks(
+            group.manager_config, group.block_size, config.max_in_flight_tokens, config.model_config.max_model_len
+        )
+        assert group.max_allocated_blocks_per_request(config) * group.page_size_bytes == (
+            sizing_pages * group.page_size_bytes
+        )
         assert manager.max_admission_blocks_per_request == min(window, 8)
 
 
@@ -332,7 +327,7 @@ def test_failed_resident_import_releases_reservation_and_can_retry_with_another_
     (resident,) = _device_managers(coordinator)
     host = coordinator.host_manager
     assert host is not None
-    pending_imports = coordinator._pending_imports if vllm_version_is("0.34.0") else coordinator._pending_import_tokens
+    pending_imports = coordinator._pending_imports if vllm_version_is("0.35.0") else coordinator._pending_import_tokens
     device_free = manager.block_pool.get_num_free_blocks()
     host_free = host.block_pool.get_num_free_blocks()
     requests = [Request(req_id, list(range(4 * block)), SamplingParams(max_tokens=1), None) for req_id in ("a", "b")]
