@@ -18,6 +18,7 @@ from vllm_ascend.device.hardware_profile import (
     get_current_hardware_profile,
 )
 from vllm_ascend.feature_validation import _validate_kv_load_failure_policy, _validate_mooncake_connector_v1_role
+from vllm_ascend.models.config import _MINIMAX_M3_ARCHITECTURES
 from vllm_ascend.utils import (
     is_decoder_append_prefill_scheduler,
     model_uses_sfa_sparse,
@@ -33,12 +34,6 @@ if TYPE_CHECKING:
 
     from vllm_ascend.ascend_config import AscendConfig
 
-_MINIMAX_M3_ARCHITECTURES = frozenset(
-    {
-        "MiniMaxM3SparseForCausalLM",
-        "MiniMaxM3SparseForConditionalGeneration",
-    }
-)
 QWEN_FA3_TARGETS = frozenset(
     {
         "Qwen3NextForCausalLM",
