@@ -1,0 +1,9 @@
+pr: 27356
+entries:
+  - category: performance
+    text: >-
+      With layerwise KV offload, Qwen linear attention can reuse shared slots
+      after a local copy while Mooncake Push sends the final state. Set
+      `push_staging_size_mb` in the prefill MooncakeConnectorV2 child's
+      `kv_connector_extra_config` to reserve staging memory in MiB per worker.
+      The default of `0` disables staging.
