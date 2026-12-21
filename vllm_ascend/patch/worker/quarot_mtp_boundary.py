@@ -9,6 +9,8 @@ from pathlib import Path
 import torch
 from safetensors.torch import load
 
+from vllm_ascend.models.quarot_utils import rotate_blocks
+
 # Existing checkpoint manifests serialize this exact identifier. Keep it stable across code renames.
 QUAROT_MTP_SCHEME = "R6 MTP final norm original-basis evaluation + main-head gamma compensation"
 _SIDECAR = "optional/mtp-boundary.safetensors"
@@ -66,16 +68,12 @@ def load_quarot_mtp_weights(draft, weights, original_load):
     return loaded
 
 
-def _rotate(hidden: torch.Tensor, matrix: torch.Tensor) -> torch.Tensor:
-    return (hidden.reshape(-1, _BLOCK_SIZE) @ matrix).reshape(hidden.shape)
-
-
 def restore_quarot_target_hidden(
     hidden: torch.Tensor, rotation: torch.Tensor, main_gamma: torch.Tensor
 ) -> torch.Tensor:
     """Restore the target gamma folded into its head before initial drafting."""
-    original_basis = _rotate(hidden.float(), rotation.T)
-    return _rotate(original_basis * main_gamma, rotation).to(hidden.dtype)
+    original_basis = rotate_blocks(hidden.float(), rotation.T)
+    return rotate_blocks(original_basis * main_gamma, rotation).to(hidden.dtype)
 
 
 def quarot_mtp_final_states(
@@ -90,10 +88,10 @@ def quarot_mtp_final_states(
     summed = hidden.float()
     if residual is not None:
         summed = summed + residual.float()
-    original_basis = _rotate(summed, rotation.T)
+    original_basis = rotate_blocks(summed, rotation.T)
     rms_inv = torch.rsqrt(original_basis.square().mean(dim=-1, keepdim=True) + eps)
     normalized = original_basis * rms_inv * (1.0 + norm_weight.float())
 
-    logits_hidden = _rotate(normalized / main_gamma, rotation)
-    feedback_hidden = _rotate(normalized, rotation)
+    logits_hidden = rotate_blocks(normalized / main_gamma, rotation)
+    feedback_hidden = rotate_blocks(normalized, rotation)
     return logits_hidden.to(hidden.dtype), feedback_hidden.to(hidden.dtype)
