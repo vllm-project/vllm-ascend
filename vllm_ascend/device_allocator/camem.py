@@ -65,6 +65,42 @@ def unmap_and_release(allocation_handle: HandleType) -> None:
 _PINNED_HOST_BACKUP_ATTR = "_camem_host_registered"
 
 
+def _noop_empty_cache(*args: object, **kwargs: object) -> None:
+    """Drop-in replacement for empty_cache() while a CaMem pool is active."""
+
+
+def _empty_cache_targets() -> list[tuple[object, str]]:
+    # vLLM main calls torch.accelerator.empty_cache() directly (for example
+    # from BaseModelLoader.load_model()), and its torch 2.13 implementation
+    # goes to C++ without touching the torch.npu/cuda Python functions, so
+    # it needs its own entry. transfer_to_npu also exposes
+    # *.memory.empty_cache as separate bound aliases; replacing the top-level
+    # attribute does not update them.
+    targets: list[tuple[object, str]] = []
+    for module_name in ("npu", "cuda", "accelerator"):
+        module = getattr(torch, module_name, None)
+        if module is None:
+            continue
+        if hasattr(module, "empty_cache"):
+            targets.append((module, "empty_cache"))
+        memory = getattr(module, "memory", None)
+        if memory is not None and hasattr(memory, "empty_cache"):
+            targets.append((memory, "empty_cache"))
+    return targets
+
+
+@contextmanager
+def _suppress_empty_cache():
+    originals = [(module, name, getattr(module, name)) for module, name in _empty_cache_targets()]
+    for module, name, _original in originals:
+        setattr(module, name, _noop_empty_cache)
+    try:
+        yield
+    finally:
+        for module, name, original in originals:
+            setattr(module, name, original)
+
+
 def get_pluggable_allocator(
     python_malloc_fn: Callable[[HandleType], None],
     python_free_func: Callable[[int], HandleType],
@@ -79,10 +115,13 @@ def use_memory_pool_with_allocator(
     python_malloc_fn: Callable[[HandleType], None],
     python_free_func: Callable[[int], HandleType],
 ):
-    new_alloc = get_pluggable_allocator(python_malloc_fn, python_free_func)
-    mem_pool = torch.npu.memory.MemPool(new_alloc._allocator)
-    with torch.npu.memory.use_mem_pool(mem_pool):
-        yield mem_pool, new_alloc
+    # Keep the empty_cache suppression in this NPU-specific pool hook rather
+    # than overriding use_memory_pool, which is inherited from CuMemAllocator.
+    with _suppress_empty_cache():
+        new_alloc = get_pluggable_allocator(python_malloc_fn, python_free_func)
+        mem_pool = torch.npu.memory.MemPool(new_alloc._allocator)
+        with torch.npu.memory.use_mem_pool(mem_pool):
+            yield mem_pool, new_alloc
 
 
 class CaMemAllocator(CuMemAllocator):

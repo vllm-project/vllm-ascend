@@ -296,6 +296,34 @@ class TestCaMem(PytestBase):
             # restore old tag after context manager exits
             assert allocator.current_tag == old_tag
 
+    def test_use_memory_pool_suppresses_empty_cache(self):
+        targets = camem_module._empty_cache_targets()
+        originals = [(module, name, getattr(module, name)) for module, name in targets]
+        assert any(module is torch.accelerator and name == "empty_cache" for module, name in targets)
+        accelerator_calls = []
+        with (
+            patch("vllm_ascend.device_allocator.camem.get_pluggable_allocator", return_value=MagicMock()),
+            patch.object(torch.accelerator, "empty_cache", lambda: accelerator_calls.append(True)),
+            camem_module.use_memory_pool_with_allocator(dummy_malloc, dummy_free),
+        ):
+            for module, name, _original in originals:
+                assert getattr(module, name) is camem_module._noop_empty_cache
+            torch.accelerator.empty_cache()
+            assert accelerator_calls == []
+        for module, name, original in originals:
+            assert getattr(module, name) is original
+
+    def test_use_memory_pool_restores_empty_cache_on_error(self):
+        originals = [(module, name, getattr(module, name)) for module, name in camem_module._empty_cache_targets()]
+        with (
+            patch("vllm_ascend.device_allocator.camem.get_pluggable_allocator", return_value=MagicMock()),
+            pytest.raises(RuntimeError, match="boom"),
+            camem_module.use_memory_pool_with_allocator(dummy_malloc, dummy_free),
+        ):
+            raise RuntimeError("boom")
+        for module, name, original in originals:
+            assert getattr(module, name) is original
+
     def test_use_memory_pool_keeps_all_pools_per_tag(self, monkeypatch):
         allocator = CaMemAllocator.get_instance()
         monkeypatch.setattr(allocator, "allocator_and_pools", {})

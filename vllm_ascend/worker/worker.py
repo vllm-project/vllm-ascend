@@ -28,7 +28,6 @@ from datetime import timedelta
 from threading import RLock
 from types import NoneType
 from typing import TYPE_CHECKING, Any
-from unittest.mock import patch
 
 import torch
 import torch.distributed
@@ -1106,18 +1105,7 @@ class NPUWorker(GPUWorker):
         else:
             context = nullcontext()  # type: ignore
 
-        # vLLM #57516 reclaims cached memory inside `load_model` via
-        # `torch.accelerator.empty_cache()`. Inside the sleep-mode pluggable
-        # memory pool `torch.npu.empty_cache()` trips "captures_underway.empty()",
-        # so neutralize it while weights load on both supported lanes; the pool
-        # is reclaimed by sleep()/wake_up().
-        empty_cache_context: AbstractContextManager[Any]
-        if self.vllm_config.model_config.enable_sleep_mode:
-            empty_cache_context = patch("torch.npu.empty_cache", lambda: None)
-        else:
-            empty_cache_context = nullcontext()
-
-        with empty_cache_context, set_current_vllm_config(self.vllm_config):
+        with set_current_vllm_config(self.vllm_config):
             if self.vllm_config.model_config.enable_sleep_mode and not vllm_version_is("0.35.0"):
                 # Runtime state must survive a weights-only reload.
                 self.model_runner.load_model(
