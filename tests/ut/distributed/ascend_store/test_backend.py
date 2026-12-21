@@ -1101,6 +1101,7 @@ class TestMooncakeBackendMethods(unittest.TestCase):
             backend._use_store_independent_te = False
             backend._prefetch_conf = SsdPrefetchConf.disabled()
             backend._store_init_lock = MagicMock()
+            backend._uses_global_te = False
             backend._device_regions = {}
             backend._released_regions = set()
             backend.local_seg = None
@@ -1242,9 +1243,11 @@ class TestMooncakeBackendMethods(unittest.TestCase):
             patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend.get_ip"),
         ):
             b.register_buffer([BufferDescriptor(address=100, size_bytes=200)])
-            mock_te.register_buffer.assert_called_once()
+            mock_te.register_buffer.assert_called_once_with([100], [200])
             b.unregister_kv_caches()
             b.restore_kv_caches()
+            mock_te.unregister_buffer.assert_called_once_with()
+            mock_te.reregister_buffer.assert_called_once_with()
             b.store.unregister_buffer.assert_not_called()
             b.store.register_buffer.assert_not_called()
 
@@ -1311,7 +1314,10 @@ class TestMooncakeBackendMethods(unittest.TestCase):
             b.store.register_buffer.assert_any_call(100, 200)
             b.store.register_buffer.assert_any_call(101, 201)
             self.assertEqual(b.store.register_buffer.call_count, 2)
-            mock_te.register_buffer.assert_not_called()
+            b.store.unregister_buffer.return_value = 0
+            b.unregister_kv_caches()
+            b.restore_kv_caches()
+            self.assertEqual(mock_te.mock_calls, [])
 
     def test_register_buffer_skips_fabric_mem(self):
         b = self._make_backend()
