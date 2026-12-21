@@ -138,7 +138,10 @@ def test_upstream_recurrent_preserves_previous_checkpoint_for_shorter_verificati
 @pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("compact", [False, True])
 def test_chunk_uses_host_descriptors_and_preserves_vk_cache(monkeypatch, state_dtype, compact):
-    q = torch.ones(1, 3, 1, 128, dtype=torch.bfloat16)
+    q = torch.zeros(1, 16, 1, 128, dtype=torch.bfloat16)
+    k = torch.zeros_like(q)
+    q[..., 0] = 3
+    k[..., 1] = -4
     state = torch.arange(4 * 128 * 128, dtype=torch.float32).reshape(4, 1, 128, 128).to(state_dtype)
     saved = state.clone()
     indices = torch.tensor([3, 1], dtype=torch.int32)
@@ -146,7 +149,7 @@ def test_chunk_uses_host_descriptors_and_preserves_vk_cache(monkeypatch, state_d
     keep = torch.tensor([0]) if compact else None
     metadata = SimpleNamespace(
         keep_meta=keep,
-        cu_seqlens_host=(0, 3) if compact else (0, 1, 3),
+        cu_seqlens_host=(0, 16) if compact else (0, 1, 16),
         cu_seqlens_kern=None,
         chunk_indices_chunk64_host=(0, 0) if compact else (0, 0, 1, 0),
     )
@@ -156,28 +159,42 @@ def test_chunk_uses_host_descriptors_and_preserves_vk_cache(monkeypatch, state_d
         assert kwargs["cu_seqlens"] is metadata.cu_seqlens_host
         assert kwargs["chunk_indices"] is metadata.chunk_indices_chunk64_host
         assert kwargs["initial_state"].dtype == torch.float32
-        assert kwargs["use_qk_l2norm_in_kernel"] is True
-        assert l2norm.call_count == 0
+        assert kwargs["use_qk_l2norm_in_kernel"] is False
+        assert l2norm.call_count == 2
+        torch.testing.assert_close(q_arg, q / 3)
+        torch.testing.assert_close(k_arg, k / 4)
         torch.testing.assert_close(kwargs["initial_state"][0], saved[3].float())
         if not compact:
             assert torch.count_nonzero(kwargs["initial_state"][1]) == 0
         torch.testing.assert_close(beta, torch.full_like(beta, 0.5))
-        return v, torch.full_like(kwargs["initial_state"], 17)
+        return q_arg + k_arg, torch.full_like(kwargs["initial_state"], 17)
 
     monkeypatch.setattr(kda_ops, "chunk_kda_fwd", chunk)
-    l2norm = MagicMock(side_effect=lambda x: x)
+    l2norm = MagicMock(side_effect=lambda x: torch.nn.functional.normalize(x, dim=-1))
     monkeypatch.setattr("vllm.third_party.flash_linear_attention.ops.l2norm.l2norm_fwd", l2norm)
-    out = kda.chunk_kda(
-        q, q, q, q, torch.zeros(1, 3, 1), state, indices, has_initial, metadata, torch.zeros(1), torch.zeros(128), -4
-    )
-    for call in l2norm.call_args_list:
-        assert call.args[0].is_contiguous()
-        torch.testing.assert_close(call.args[0], q)
-    torch.testing.assert_close(out, q)
-    assert (state[3] == 17).all()
-    torch.testing.assert_close(state[0], saved[0])
-    torch.testing.assert_close(state[2], saved[2])
-    if compact:
-        torch.testing.assert_close(state[1], saved[1])
-    else:
-        assert (state[1] == 17).all()
+    expected = saved.clone()
+    expected[3] = 17
+    if not compact:
+        expected[1] = 17
+    for _ in range(2):
+        l2norm.reset_mock()
+        state.copy_(saved)
+        out = kda.chunk_kda(
+            q,
+            k,
+            q,
+            q,
+            torch.zeros(1, 16, 1),
+            state,
+            indices,
+            has_initial,
+            metadata,
+            torch.zeros(1),
+            torch.zeros(128),
+            -4,
+        )
+        for call, raw in zip(l2norm.call_args_list, (q, k), strict=True):
+            assert call.args[0].is_contiguous()
+            torch.testing.assert_close(call.args[0], raw)
+        torch.testing.assert_close(out, q / 3 + k / 4, atol=0, rtol=0)
+        torch.testing.assert_close(state, expected, atol=0, rtol=0)

@@ -106,7 +106,9 @@ def chunk_kda(
         a_log,
         dt_bias,
         lower_bound=lower_bound,
-        use_qk_l2norm_in_kernel=True,
+        # Fused Q/K normalization can produce different states on repeated
+        # short GLM prefills on A3. Normalize both inputs before chunk KDA.
+        use_qk_l2norm_in_kernel=False,
     )
     scatter_states(state, final_state.to(state.dtype), state_indices)
     return output
