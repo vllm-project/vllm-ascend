@@ -1,8 +1,0 @@
-pr: 27462
-entries:
-  - category: performance
-    text: >-
-      MiniMax M3.1 Flash with ModelSlim MXFP4 weights on Ascend 950DT now uses
-      NZ for routed expert down projections when weight_nz_mode is 1 or 2
-      and MegaMoE is disabled. In single-card tests with 272 active rows
-      across eight experts, mean down-projection time fell by about 12.6%.
