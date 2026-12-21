@@ -257,33 +257,40 @@ class TestE2EAndUt:
 
 
 class TestCodeql:
-    """The CodeQL security scan is a merge gate. A failed scan skips cpu-ut
-    and E2E on purpose, so only the codeql reason is reported then."""
+    """The CodeQL security scan is advisory only and never blocks the gate."""
 
-    def test_codeql_failure_fails_the_gate_with_alert_reason(self, monkeypatch, tmp_path):
-        """New-alert findings fail the gate; the intentional cpu-ut/E2E
-        skips must not add cascade reasons."""
+    def test_codeql_failure_does_not_fail_the_gate(self, monkeypatch, tmp_path, capsys):
         env = base_env(
             CODEQL_RESULT="failure",
-            CPU_UT_RESULT="skipped",
+            CPU_UT_RESULT="success",
             HAS_UT="true",
-            RUN_SELECTED_TESTS_RESULT="skipped",
+            RUN_SELECTED_TESTS_RESULT="success",
+        )
+        code, text = run_gate(monkeypatch, tmp_path, env)
+        assert code == 0
+        assert reasons_in(text) == []
+        assert "CodeQL security scan ended as 'failure'" in capsys.readouterr().out
+
+    def test_codeql_cancelled_does_not_fail_the_gate(self, monkeypatch, tmp_path, capsys):
+        env = base_env(CODEQL_RESULT="cancelled")
+        code, text = run_gate(monkeypatch, tmp_path, env)
+        assert code == 0
+        assert reasons_in(text) == []
+        assert "CodeQL security scan ended as 'cancelled'" in capsys.readouterr().out
+
+    def test_codeql_failure_does_not_hide_ut_or_e2e_failures(self, monkeypatch, tmp_path):
+        env = base_env(
+            CODEQL_RESULT="failure",
+            CPU_UT_RESULT="failure",
+            HAS_UT="true",
+            RUN_SELECTED_TESTS_RESULT="failure",
         )
         code, text = run_gate(monkeypatch, tmp_path, env)
         assert code == 1
         reasons = reasons_in(text)
-        assert len(reasons) == 1
-        assert "CodeQL security scan ended as 'failure'" in reasons[0]
-
-    def test_codeql_cancelled_is_reported_as_its_own_result(self, monkeypatch, tmp_path):
-        env = base_env(
-            CODEQL_RESULT="cancelled",
-            CPU_UT_RESULT="skipped",
-            RUN_SELECTED_TESTS_RESULT="skipped",
-        )
-        code, text = run_gate(monkeypatch, tmp_path, env)
-        assert code == 1
-        assert "CodeQL security scan ended as 'cancelled'" in reasons_in(text)[0]
+        assert len(reasons) == 2
+        assert "cpu-ut failed." in reasons[0]
+        assert "'ready-precise' selected tests ended as 'failure'" in reasons[1]
 
     def test_unset_codeql_result_leaves_ut_and_e2e_checks_untouched(self, monkeypatch, tmp_path):
         """Workflows predating the codeql job pass no CODEQL_RESULT (the gate

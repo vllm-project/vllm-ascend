@@ -41,6 +41,7 @@ from vllm_ascend.utils import (
     _is_glm_model,
     get_ascend_config,
     is_pd_decode_recompute_scheduler_enabled,
+    vllm_version_is,
 )
 
 if TYPE_CHECKING:
@@ -475,14 +476,24 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
     # Target verification and the initial draft pass both use index zero.
     draft_index: int = 0
 
-    # TODO(vllm-project/vllm#65643): Remove this read-only property when
-    # CommonAttentionMetadata adds the writable pcp_partitioned field.
-    # Pass `input_batch.pcp is not None` through build_attn_metadata and
-    # preserve the flag in unpadded().
+    # Ascend attaches a context to target batches. Main also marks dummy
+    # batches that use partitioned slot mappings without a global context.
+    _pcp_partitioned: bool = field(default=False, init=False, repr=False)
+
     @property
     def pcp_partitioned(self) -> bool:
-        """Whether this forward uses PCP-partitioned tokens and slots."""
-        return self.pcp_context is not None
+        return self.pcp_context is not None or self._pcp_partitioned
+
+    @pcp_partitioned.setter
+    def pcp_partitioned(self, value: bool) -> None:
+        self._pcp_partitioned = value
+
+    def replace(self, **kwargs):
+        if not vllm_version_is("0.35.0"):
+            # dataclasses.replace would copy the derived True when switching
+            # from a target context to replicated draft attention.
+            kwargs.setdefault("pcp_partitioned", self._pcp_partitioned)
+        return super().replace(**kwargs)
 
     # TODO: Remove it when vLLM no longer uses this function.
     def unpadded(self, num_actual_tokens: int, num_actual_reqs: int) -> "AscendCommonAttentionMetadata":
@@ -501,6 +512,7 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
             num_actual_tokens=num_actual_tokens,
             max_query_len=self.max_query_len,
             pcp_context=self.pcp_context,
+            **({} if vllm_version_is("0.35.0") else {"pcp_partitioned": self._pcp_partitioned}),
             pcp_cache_group_idx=self.pcp_cache_group_idx,
             draft_index=self.draft_index,
             decode_token_per_req=self.decode_token_per_req,

@@ -149,9 +149,6 @@ msgstr ""
 "- **多节点混布部署**：两个节点，Prefill 与 Decode 运行在同一个 DP 组中，面向完整的 1M token 上下文。\n"
 "- **Prefill-Decode（PD）分离部署**：六个节点（2 个 Prefill + 4 个 Decode），可选配 KV cache 池用于前缀复用。"
 
-msgid "Step-5-Preview is supported in **vLLM Ascend v0.34.0rc1 and later**."
-msgstr "**vLLM Ascend v0.34.0rc1 及更高版本**支持 Step-5-Preview。"
-
 msgid "## 2 Supported Features {: #2-supported-features }"
 msgstr "## 2 支持的特性 {: #2-supported-features }"
 
@@ -1522,3 +1519,12 @@ msgid ""
 "### Container Start Fails with a Glibc Version Error {: #docker-runtime-"
 "glibc-faq }"
 msgstr "### 容器启动失败，出现 Glibc 版本错误 {: #docker-runtime-glibc-faq }"
+
+msgid ""
+"Step-5-Preview is supported starting from **vLLM Ascend v0.34.0**. This "
+"document is written based on **vLLM Ascend v0.34.0**. To use the latest "
+"features, it is recommended to use the latest release candidate or official "
+"version."
+msgstr ""
+"Step-5-Preview 从 **vLLM Ascend v0.34.0** 开始支持。本文档基于 **vLLM Ascend v0.34.0** "
+"编写。如需使用最新功能，建议使用最新的候选发布版本或正式版本。"
