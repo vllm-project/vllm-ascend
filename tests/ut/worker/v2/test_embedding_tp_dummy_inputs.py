@@ -224,7 +224,7 @@ def test_other_embedding_plans_do_not_join(monkeypatch, mode):
 def test_issue26735_idle_text_rank_joins_pcp_exchange(monkeypatch):
     monkeypatch.setattr("vllm_ascend.ops.vocab_parallel_embedding.is_forward_context_available", lambda: False)
     monkeypatch.setattr(default, "embedding_tp_enable", lambda: False)
-    events = []
+    events: list[tuple[int, str, tuple[int, ...]]] = []
     gathered_ids = torch.tensor([[5, 0], [0, 0]], dtype=torch.int32)
     for rank, count in enumerate((1, 0)):
         layer, weight = _make_embedding(rank, events, gathered_ids)
