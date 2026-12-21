@@ -124,8 +124,12 @@ def _embedding_tp_decode_only() -> bool:
         return True
     if override in ("0", "false", "no"):
         return False
+    # Same predicate as the codebase's existing kv_role checks (the
+    # is_decode_consumer helper, platform.py, recompute_scheduler): a pure
+    # consumer only - "kv_both" engines also run prefill and must keep the
+    # prefill-budget span.
     kv_cfg = get_current_vllm_config().kv_transfer_config
-    return kv_cfg is not None and bool(kv_cfg.is_kv_consumer) and not bool(kv_cfg.is_kv_producer)
+    return kv_cfg is not None and kv_cfg.kv_role == "kv_consumer"
 
 
 
