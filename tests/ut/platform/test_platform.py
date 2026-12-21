@@ -581,6 +581,71 @@ def test_v41_producer_dcp_requires_pooled_pcp_producer(monkeypatch, pcp, dcp, tr
         validate_model.assert_not_called()
 
 
+@pytest.mark.parametrize("dspark", [False, True])
+def test_v41_producer_dcp_pool_identity_survives_worker_load(monkeypatch, dspark):
+    from multiprocessing.reduction import ForkingPickler
+
+    from transformers import PretrainedConfig
+    from vllm.config import ModelConfig, SpeculativeConfig
+    from vllm.config.utils import hash_config
+
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_keys import (
+        layerwise_cp_layout_digest,
+    )
+    from vllm_ascend.models.deepseek_v41 import cache_config
+    from vllm_ascend.utils import normalize_deepseek_v41_config
+
+    monkeypatch.setattr(cache_config, "uses_a5_packed_cache", lambda: True)
+    monkeypatch.setattr(ModelConfig, "get_total_num_hidden_layers", lambda self: 40)
+    config = _dcp_kv_transfer_config("MooncakeConnectorV2", block_size=128, interleave=128, dcp_size=2)
+    config.speculative_config = None
+    config.parallel_config.tensor_parallel_size = 1
+    config.kv_transfer_config = _layerwise_pd_transfer_config()
+    config.parallel_config.prefill_context_parallel_size = 2
+    config.attention_config.backend = None
+    model = ModelConfig.__new__(ModelConfig)
+    model._architecture = "DeepseekV41ForCausalLM"
+    model.model = "v41"
+    model.hf_config = PretrainedConfig(num_hidden_layers=40)
+    model.multimodal_config = None
+    model.quantization = None
+    config.model_config = model
+    if dspark:
+        spec = SpeculativeConfig.__new__(SpeculativeConfig)
+        spec.method = "dspark"
+        spec.draft_tensor_parallel_size = 1
+        spec.target_model_config = model
+        spec.draft_model_config = deepcopy(model)
+        spec.draft_model_config.hf_text_config = spec.draft_model_config.hf_config
+        config.speculative_config = spec
+    adapter = _validate_target_dcp_config(config)
+    assert adapter is cache_config
+    # Quantization is auto-detected after DCP validation.
+    model.quantization = "ascend"
+    identity = hash_config(model)
+    scheduler_digest = layerwise_cp_layout_digest(config, None, [256])
+    if dspark:
+        other = deepcopy(config)
+        other.speculative_config.draft_model_config.hf_text_config.n_routed_experts = 128
+        cache_config.prepare_pool_model_identity(other)
+        assert layerwise_cp_layout_digest(other, None, [256]) != scheduler_digest
+
+    cache_config.prepare_pool_model_identity(config)
+    assert layerwise_cp_layout_digest(config, None, [256]) == scheduler_digest
+
+    worker = ForkingPickler.loads(ForkingPickler.dumps(config))
+    worker.model_config.hf_config.worker_metadata = True
+    assert hash_config(worker.model_config) != identity
+    if dspark:
+        draft = worker.speculative_config.draft_model_config
+        normalize_deepseek_v41_config(draft.hf_text_config)
+        assert hash_config(worker.speculative_config) != hash_config(config.speculative_config)
+    cache_config.prepare_pool_model_identity(worker)
+    assert layerwise_cp_layout_digest(worker, None, [256]) == scheduler_digest
+    worker.model_config.code_revision = "another-revision"
+    assert layerwise_cp_layout_digest(worker, None, [256]) != scheduler_digest
+
+
 def test_v41_producer_dcp_requires_packed_cache(monkeypatch):
     from vllm_ascend.models.deepseek_v41 import cache_config
 
@@ -1065,6 +1130,40 @@ class TestNPUPlatform(TestBase):
         self.addCleanup(self._enable_sp_patch.stop)
         self.platform = NPUPlatform()
         self.platform.supported_quantization[:] = ["ascend", "compressed-tensors"]
+
+    def test_v41_producer_dcp_snapshots_after_quantization_detection(self):
+        from vllm_ascend.models.deepseek_v41 import cache_config
+
+        config = self.mock_vllm_config()
+        config.model_config.architecture = "DeepseekV41ForCausalLM"
+        config.model_config.quantization = None
+        config.model_config.hf_text_config.engram_layer_ids = []
+        config.parallel_config.prefill_context_parallel_size = 2
+        config.parallel_config.decode_context_parallel_size = 2
+        config.parallel_config.cp_kv_cache_interleave_size = 128
+        config.parallel_config.dcp_kv_cache_interleave_size = 1
+        config.cache_config = CacheConfig(block_size=128)
+        config.cache_config.kv_cache_layout = "LBNHC"
+        config.kv_transfer_config = _layerwise_pd_transfer_config()
+        snapshots: list[str | None] = []
+
+        def detect_quantization(cfg):
+            cfg.model_config.quantization = ASCEND_QUANTIZATION_METHOD
+
+        def record_snapshot(cfg):
+            snapshots.append(cfg.model_config.quantization)
+
+        with (
+            patch.object(cache_config, "uses_a5_packed_cache", return_value=True),
+            patch.object(cache_config, "prepare_pool_model_identity", side_effect=record_snapshot),
+            patch.object(platform, "enable_sp", return_value=False),
+            patch("vllm_ascend.quantization.utils.maybe_auto_detect_quantization", side_effect=detect_quantization),
+            patch.object(platform, "init_ascend_config", return_value=self.mock_vllm_ascend_config()),
+            patch.object(platform, "_fix_incompatible_config"),
+        ):
+            self.platform.check_and_update_config(config)
+
+        self.assertEqual(snapshots, [ASCEND_QUANTIZATION_METHOD])
 
     def test_kimi_k3_gqa_dspark_uses_replicated_draft_dcp_config(self):
         target_parallel = SimpleNamespace(
@@ -1739,7 +1838,7 @@ class TestNPUPlatform(TestBase):
             patch("vllm.distributed.get_tensor_model_parallel_world_size", return_value=4),
             patch("vllm.distributed.get_dp_group", return_value=MagicMock(world_size=1)),
             patch("vllm_ascend.ascend_forward_context.select_moe_comm_method", return_value=MoECommType.FUSED_MC2),
-            patch("vllm_ascend.ascend_forward_context.use_cann_megamoe", return_value=True),
+            patch("vllm_ascend.ascend_forward_context.should_run_megamoe_for_batch", return_value=True),
             patch("vllm_ascend.ascend_forward_context._is_decode_only_node", return_value=False),
             patch("vllm_ascend.ascend_forward_context.get_mc2_mask", return_value=None),
             patch("vllm_ascend.ops.fused_moe.moe_comm_method.get_moe_comm_method", return_value=dummy_comm_method),
@@ -1807,6 +1906,7 @@ class TestNPUPlatform(TestBase):
             patch(
                 "vllm_ascend.ascend_forward_context.get_ascend_config", return_value=SimpleNamespace(enable_fused_mc2=1)
             ),
+            patch("vllm_ascend.ascend_forward_context.get_ascend_device_type", return_value=AscendDeviceType.A5),
             patch(
                 "vllm_ascend.ascend_forward_context.get_current_hardware_profile",
                 return_value=SimpleNamespace(

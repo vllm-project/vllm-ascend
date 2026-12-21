@@ -13,7 +13,8 @@ from vllm.config import AttentionConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.attention.backend import MultipleOf
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor, MambaSpec
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, KVCacheTensor, MambaSpec
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 
 from tests.ut.kvpp_utils import make_layer_cache_configs
@@ -1836,7 +1837,7 @@ def test_gdn_followers_are_materialized_before_qsa_step_hook(for_capture, update
         tuple(torch.full((1, 1), i, dtype=torch.int32) for i in range(4)),
         torch.zeros(4, 1, dtype=torch.int64),
         groups,
-        SimpleNamespace(kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec) for _ in groups]),
+        KVCacheConfig(1, [], [KVCacheGroup.from_layers({"layer": MambaManager.layer_config(spec)}) for _ in groups]),
         for_capture=for_capture,
         use_pcp_padding=False,
     )

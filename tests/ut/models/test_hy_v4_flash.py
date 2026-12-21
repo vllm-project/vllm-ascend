@@ -117,6 +117,26 @@ class TestHYV4Flash(unittest.TestCase):
         captured = builder.build_for_cudagraph_capture(common)
         self.assertIs(captured.decode_seq_lens, common.seq_lens)
 
+    def test_expanded_window_prefill_dispatch_uses_runtime_page_size(self):
+        # A page size outside the old allowlist must reach the expanded-window operator.
+        layer = Mock(
+            kv_cache=torch.empty(2, 1, 256, C8_ROW_BYTES, dtype=torch.uint8),
+            cache_width=C8_ROW_BYTES,
+            topk_snapshot=None,
+            flashmla_cache=None,
+            use_expanded_window_prefill=True,
+        )
+        layer._absorb_query.side_effect = AssertionError("Unexpected fallback for 256-token pages")
+        meta = SimpleNamespace(query_start_loc=(0, 512), decode_seq_lens=None)
+        query = torch.zeros(512, 1)
+        expected = torch.ones_like(query)
+        with patch.object(attention_ops, "attend_expanded_window", return_value=expected) as attend:
+            result = attention_backend.FlashAttentionImpl.forward_paged(
+                layer, meta, None, None, query, query, None, None, None, torch.zeros_like(query)
+            )
+        torch.testing.assert_close(result, expected)
+        self.assertEqual(attend.call_args.kwargs["block_size"], 256)
+
     def test_attention_rejects_unimplemented_geometry_before_allocation(self):
         for changed in ({"kv_lora_rank": 128}, {"gated_mla": False}, {"full_nope": True}):
             fields = dict(
