@@ -1511,3 +1511,15 @@ class TestStairValidatePlan(unittest.TestCase):
             a = dec(lambda: StairEplbPolicy.validate_plan(cur, plan, E, nodes, rtl, cntl))
             b = dec(lambda: _ref_validate_plan(cur, plan, E, nodes, rtl, cntl))
             self.assertEqual(a, b, f"decision mismatch at iter {it}: vec={a} ref={b}")
+    def test_integer_dtype_variants_accepted(self):
+        # placement_replica_counts normalized to int64 before bincount; keep that
+        # contract so narrow/unsigned integer placements neither overflow nor
+        # promote to float (e.g. uint64 + int64 -> float64 breaks bincount).
+        cur, plan, E = self._identity(1, 2, 2)
+        for dtype in (np.int16, np.int32, np.uint8, np.uint64):
+            with self.subTest(dtype=dtype):
+                p = StairPlan(rank_expert_ids=plan.rank_expert_ids.astype(dtype),
+                              source_rank_ids=plan.source_rank_ids.astype(dtype),
+                              source_slot_ids=plan.source_slot_ids.astype(dtype),
+                              predicted_mean_ratios=plan.predicted_mean_ratios)
+                StairEplbPolicy.validate_plan(cur.astype(dtype), p, E, np.array([0, 1]), -1, -1)

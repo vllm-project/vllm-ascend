@@ -1727,6 +1727,7 @@ class StairEplbPolicy(AbstractEplbPolicy):
         for placement, label in ((current, "current"), (target, "target")):
             if np.any(placement < 0) or np.any(placement >= num_experts):
                 raise ValueError("rank_expert_ids contains an out-of-range expert")
+            placement = placement.astype(np.int64, copy=False)
             counts = np.bincount(
                 (placement.reshape(num_layers, -1) + np.arange(num_layers)[:, None] * num_experts).ravel(),
                 minlength=num_layers * num_experts,
