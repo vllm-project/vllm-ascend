@@ -34,7 +34,10 @@ os.environ["VLLM_DISABLE_SHARED_EXPERTS_STREAM"] = "1"
 
 from vllm_ascend.ascend_config import get_ascend_config, init_ascend_config
 from vllm_ascend.attention.backend_selector import _select_attn_backend_cls
-from vllm_ascend.attention.context_parallel.generic_dcp import _validate_initial_dcp_kv_interleave
+from vllm_ascend.attention.context_parallel.generic_dcp import (
+    _validate_initial_dcp_kv_interleave,
+    prepare_producer_dcp_pool_identity,
+)
 from vllm_ascend.device.hardware_profile import (
     DeviceAdaptorFamily,
     HardwareCapability,
@@ -633,7 +636,7 @@ class NPUPlatform(Platform):
         ascend_config = init_ascend_config(vllm_config)
 
         # 3. Validate static feature and model constraints
-        producer_dcp = validate_features(vllm_config, ascend_config)
+        validate_features(vllm_config, ascend_config)
         validate_model_constraints(vllm_config, ascend_config)
 
         # 4. Apply platform, model, and component configurations
@@ -661,15 +664,14 @@ class NPUPlatform(Platform):
 
             configure_kv_transfer(vllm_config)
 
+        # Capture the pool identity after quantization detection and before worker startup.
+        prepare_producer_dcp_pool_identity(vllm_config)
+
         # 5. Run post-setup validations and set runtime environment
         _validate_initial_dcp_kv_interleave(vllm_config)
         _validate_sequence_parallelism(vllm_config)
         _validate_full_graph_ep_lora(vllm_config, ascend_config)
         _set_pytorch_npu_alloc_env(vllm_config)
-
-        # Capture the pool identity after quantization detection and before worker startup.
-        if prepare_identity := getattr(producer_dcp, "prepare_pool_model_identity", None):
-            prepare_identity(vllm_config)
 
     @classmethod
     def set_additional_forward_context(

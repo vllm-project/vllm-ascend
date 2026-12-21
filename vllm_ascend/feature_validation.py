@@ -8,7 +8,6 @@ import vllm.envs as envs_vllm
 
 from vllm_ascend.ascend_config import KVPPConfig
 from vllm_ascend.attention.context_parallel.generic_dcp import (
-    ProducerDCPValidator,
     get_producer_dcp_validator,
     validate_producer_dcp_config,
 )
@@ -153,20 +152,18 @@ def _validate_parallel_config(vllm_config: VllmConfig) -> None:
             )
 
 
-def _validate_target_dcp_config(vllm_config: VllmConfig) -> ProducerDCPValidator | None:
-    """Return the model adapter only for a validated producer DCP deployment."""
+def _validate_target_dcp_config(vllm_config: VllmConfig) -> None:
+    """Validate DCP support for the target model."""
     if vllm_config.parallel_config.decode_context_parallel_size <= 1:
-        return None
+        return
 
     model_config = vllm_config.model_config
     if (validator := get_producer_dcp_validator(model_config)) is not None:
         validate_producer_dcp_config(vllm_config, validator)
-        return validator
-    if not model_supports_dcp(model_config):
+    elif not model_supports_dcp(model_config):
         raise ValueError(
             "Decode Context Parallelism (DCP) is not supported for GQA/MQA models with this attention backend."
         )
-    return None
 
 
 def _validate_speculative_watermarking(vllm_config: VllmConfig) -> None:
@@ -272,9 +269,9 @@ def _validate_finegrained_tp_config(vllm_config: VllmConfig, ascend_config: Asce
         )
 
 
-def validate_features(vllm_config: VllmConfig, ascend_config: AscendConfig) -> ProducerDCPValidator | None:
+def validate_features(vllm_config: VllmConfig, ascend_config: AscendConfig) -> None:
     """Validation hook: run read-only feature checks without mutating ``vllm_config``."""
-    producer_dcp = _validate_target_dcp_config(vllm_config)
+    _validate_target_dcp_config(vllm_config)
     _validate_speculative_watermarking(vllm_config)
     _validate_draft_early_exit_config(vllm_config)
     _validate_adaptive_verification_config(vllm_config)
@@ -294,5 +291,3 @@ def validate_features(vllm_config: VllmConfig, ascend_config: AscendConfig) -> P
     validate_turboquant(vllm_config)
     if vllm_config.cache_config.cache_dtype == "fp8" or vllm_config.attention_config.indexer_kv_dtype == "fp8":
         assert get_current_hardware_profile().supports(HardwareCapability.FP8_ATTENTION)
-
-    return producer_dcp

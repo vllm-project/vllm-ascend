@@ -681,8 +681,7 @@ def test_v41_producer_dcp_pool_identity_survives_worker_load(monkeypatch, dspark
         spec.draft_model_config = deepcopy(model)
         spec.draft_model_config.hf_text_config = spec.draft_model_config.hf_config
         config.speculative_config = spec
-    adapter = _validate_target_dcp_config(config)
-    assert adapter is cache_config
+    _validate_target_dcp_config(config)
     # Quantization is auto-detected after DCP validation.
     model.quantization = "ascend"
     identity = hash_config(model)

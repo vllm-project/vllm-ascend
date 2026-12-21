@@ -30,6 +30,16 @@ def get_producer_dcp_validator(model_config: Any) -> ProducerDCPValidator | None
     return None
 
 
+def prepare_producer_dcp_pool_identity(vllm_config: "VllmConfig") -> None:
+    """Prepare pool identity after producer DCP validation and config setup."""
+    if vllm_config.parallel_config.decode_context_parallel_size <= 1:
+        return
+
+    adapter = get_producer_dcp_validator(vllm_config.model_config)
+    if prepare_identity := getattr(adapter, "prepare_pool_model_identity", None):
+        prepare_identity(vllm_config)
+
+
 def is_pooled_pcp_producer(config: "VllmConfig") -> bool:
     """Check the shared deployment requirements for producer DCP and Engram."""
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
