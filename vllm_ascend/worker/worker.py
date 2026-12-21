@@ -824,7 +824,7 @@ class NPUWorker(GPUWorker):
         if plan is None:
             return available_bytes
         physical_budget = available_bytes
-        if getattr(self.vllm_config, "kv_transfer_config", None) is not None:
+        if self.vllm_config.kv_transfer_config is not None:
             physical_budget = max(0, physical_budget - KV_CACHE_BUFFER_ALIGNMENT)
         num_blocks = plan.get_num_blocks(physical_budget)
         return num_blocks * sum(spec.page_size_bytes for spec in plan.logical_cache_spec.values())
@@ -1561,7 +1561,7 @@ class NPUWorker(GPUWorker):
                 reuse_layout.kv_cache_tensors[0].size,
                 reuse_layout.independent_layers,
             )
-        kvpp_plan = getattr(self, "_kvpp_cache_allocation_plan", None)
+        kvpp_plan = self._kvpp_cache_allocation_plan
         if kvpp_plan is not None:
             if reuse_layout is not None:
                 raise ValueError("KVPP cannot be combined with layerwise shared-buffer KV reuse.")

@@ -245,6 +245,7 @@ def test_worker_registers_draft_ownership_before_sfa_or_layerwise_connector_cons
         speculator=SimpleNamespace(draft_attn_layer_names={"draft.attn"}), initialize_kv_cache=Mock()
     )
     worker.cache_config = SimpleNamespace()
+    worker._kvpp_cache_allocation_plan = None
     cache_config = SimpleNamespace(
         has_mamba_layers=False, needs_kv_cache_zeroing=False, hash_block_size=128, cache_hit_alignment_tokens=128
     )

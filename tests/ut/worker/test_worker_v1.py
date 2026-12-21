@@ -1149,6 +1149,7 @@ class TestNPUWorker(TestBase):
             mock_get_ascend_config.return_value = mock_ascend_config
 
             worker = NPUWorker()
+            worker._kvpp_cache_allocation_plan = None
             worker.model_runner = MagicMock()
             worker.vllm_config = MagicMock()
             worker.vllm_config.parallel_config = MagicMock()
@@ -1194,6 +1195,7 @@ class TestNPUWorker(TestBase):
             mock_get_ascend_config.return_value = mock_ascend_config
 
             worker = NPUWorker()
+            worker._kvpp_cache_allocation_plan = None
             worker.model_runner = MagicMock()
             worker.vllm_config = MagicMock()
             worker.vllm_config.parallel_config = MagicMock()
@@ -1243,6 +1245,7 @@ class TestNPUWorker(TestBase):
         # Create worker mock
         with patch.object(NPUWorker, "__init__", lambda x, **kwargs: None):
             worker = NPUWorker()
+            worker._kvpp_cache_allocation_plan = None
             worker.model_runner = MagicMock()
             worker.vllm_config = MagicMock()
             worker.vllm_config.parallel_config = MagicMock()
@@ -1304,6 +1307,7 @@ class TestNPUWorker(TestBase):
             mock_get_ascend_config.return_value = mock_ascend_config
 
             worker = NPUWorker()
+            worker._kvpp_cache_allocation_plan = None
             worker.model_runner = MagicMock()
             worker.vllm_config = MagicMock()
             worker.vllm_config.parallel_config = MagicMock()
@@ -1338,6 +1342,7 @@ class TestNPUWorker(TestBase):
         # Create worker mock
         with patch.object(NPUWorker, "__init__", lambda x, **kwargs: None):
             worker = NPUWorker()
+            worker._kvpp_cache_allocation_plan = None
             worker.model_runner = MagicMock()
             worker.vllm_config = MagicMock()
             worker.vllm_config.model_config = MagicMock()
@@ -1377,6 +1382,7 @@ class TestNPUWorker(TestBase):
 
         with patch.object(NPUWorker, "__init__", lambda x, **kwargs: None):
             worker = NPUWorker()
+            worker._kvpp_cache_allocation_plan = None
             worker.model_runner = MagicMock()
             worker.vllm_config = MagicMock()
             worker.vllm_config.model_config.enable_sleep_mode = False
@@ -1502,6 +1508,7 @@ class TestNPUWorker(TestBase):
             mock_get_hardware_profile.return_value.supports.return_value = False
 
             worker = NPUWorker()
+            worker._kvpp_cache_allocation_plan = None
             worker.model_runner = MagicMock()
             worker.model_runner.model_memory_usage = model_memory
             worker.model_runner.capture_model.return_value = npugraph_memory
@@ -1536,6 +1543,7 @@ class TestNPUWorker(TestBase):
             patch("vllm_ascend.worker.worker.ensure_kv_transfer_initialized"),
         ):
             worker = NPUWorker()
+            worker._kvpp_cache_allocation_plan = None
             worker.model_runner = MagicMock()
             worker.vllm_config = MagicMock()
             worker.vllm_config.speculative_config = None
@@ -1626,6 +1634,7 @@ class TestNPUWorker(TestBase):
             patch("vllm_ascend.worker.worker.ensure_kv_transfer_initialized"),
         ):
             worker = NPUWorker()
+            worker._kvpp_cache_allocation_plan = None
             worker.model_runner = MagicMock()
             worker.vllm_config = MagicMock()
             worker.vllm_config.speculative_config = None
@@ -1655,6 +1664,7 @@ class TestNPUWorker(TestBase):
 
         with patch.object(NPUWorker, "__init__", lambda x, **kwargs: None):
             worker = NPUWorker()
+            worker._kvpp_cache_allocation_plan = None
             worker.model_runner = MagicMock(speculator=None)
             worker.vllm_config = MagicMock()
             worker.vllm_config.speculative_config = None
@@ -1681,6 +1691,7 @@ class TestNPUWorker(TestBase):
         from vllm_ascend.worker.worker import NPUWorker
 
         worker = object.__new__(NPUWorker)
+        worker._kvpp_cache_allocation_plan = None
         worker.cache_config = SimpleNamespace(
             kv_cache_layout=None,
             cache_dtype="auto",
