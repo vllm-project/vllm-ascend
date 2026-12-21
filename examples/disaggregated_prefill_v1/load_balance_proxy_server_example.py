@@ -385,15 +385,17 @@ def server_key(host: str, port: int) -> str:
     return f"{normalize_host(host)}:{int(port)}"
 
 
-def build_server_url(host: str, port: int) -> str:
-    url = f"http://{host}:{port}"
+def _format_host(host: str) -> str:
+    """Bracket IPv6 literals for both HTTP and ZMQ without loading vLLM in the proxy."""
     try:
-        ip = ipaddress.ip_address(host)
-        if isinstance(ip, ipaddress.IPv6Address):
-            url = f"http://[{host}]:{port}"
-    except Exception:
-        pass
-    return url
+        ipaddress.IPv6Address(host)
+    except ValueError:
+        return host
+    return f"[{host}]"
+
+
+def build_server_url(host: str, port: int) -> str:
+    return f"http://{_format_host(host)}:{port}"
 
 
 def build_base_url(host: str, port: int) -> str:
@@ -1072,28 +1074,40 @@ async def stream_service_response(
 
 async def _abandon_hybrid_prefill(params: dict[str, Any]) -> None:
     """Best effort only before decoder dispatch. Missing ACKs fall back to P's timeout."""
-    if not params or not params.get("can_abandon_hybrid_prefill"):
+    if not isinstance(params, dict) or not params.get("can_abandon_hybrid_prefill"):
         return
 
-    async def notify(host: str, port: int, payload: bytes) -> None:
+    request_id = params.get("remote_request_id")
+    port = params.get("remote_port")
+    if not isinstance(request_id, str) or not request_id or not isinstance(port, int):
+        return
+    peers = params.get("remote_multi_nodes_meta_mapping")
+    if not peers:
+        size = params.get("remote_ptp_size")
+        if not isinstance(size, int) or not params.get("remote_host"):
+            return
+        peers = {rank: {"host": params["remote_host"]} for rank in range(size)}
+    if not isinstance(peers, dict):
+        return
+
+    payload = msgspec.msgpack.encode((b"abandon_hybrid_prefill", request_id))
+
+    async def notify(rank: str | int, peer: dict[str, Any]) -> None:
+        host = _format_host(peer["host"])
         with zmq.asyncio.Context.instance().socket(zmq.REQ) as sock:
             sock.setsockopt(zmq.LINGER, 0)
             sock.setsockopt(zmq.SNDTIMEO, 1000)
             sock.setsockopt(zmq.RCVTIMEO, 1000)
-            sock.connect(f"tcp://{host}:{port}")
+            if host.startswith("["):
+                sock.setsockopt(zmq.IPV6, 1)
+            sock.connect(f"tcp://{host}:{port + int(rank)}")
             await sock.send(payload)
             await sock.recv()
 
-    try:
-        payload = msgspec.msgpack.encode((b"abandon_hybrid_prefill", params["remote_request_id"]))
-        peers = params.get("remote_multi_nodes_meta_mapping") or {
-            str(rank): {"host": params["remote_host"]} for rank in range(params["remote_ptp_size"])
-        }
-        await asyncio.gather(
-            *(notify(peer["host"], params["remote_port"] + int(rank), payload) for rank, peer in peers.items())
-        )
-    except Exception:
-        logger.warning("Could not abandon prefill %s", params.get("remote_request_id"), exc_info=True)
+    results = await asyncio.gather(*(notify(rank, peer) for rank, peer in peers.items()), return_exceptions=True)
+    for rank, result in zip(peers, results):
+        if isinstance(result, BaseException):
+            logger.warning("Could not abandon prefill %s on rank %s: %s", request_id, rank, result)
 
 
 async def _abort_prefill_selection(

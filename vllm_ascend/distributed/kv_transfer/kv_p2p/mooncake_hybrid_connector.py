@@ -253,7 +253,8 @@ class KVCacheTaskTracker:
         self.abandoned: set[str] = set()
 
     def add_req_to_process(self, request_id: str):
-        self.reqs_to_process.add(request_id)
+        with self.done_task_lock:
+            self.reqs_to_process.add(request_id)
 
     def add_not_transfer_request(self, request_id: str):
         with self.done_task_lock:
@@ -452,7 +453,7 @@ class KVCacheSendingThread(threading.Thread):
                     sock.send_multipart((identity, b"", encoder.encode(self.metadata)))
                 elif msg[0] == ABANDON_PREFILL_MSG:
                     self.task_tracker.abandon_prefill(msg[1])
-                    sock.send_multipart((identity, b"", b"ACK"), flags=zmq.NOBLOCK)
+                    sock.send_multipart((identity, b"", b"ACK"), flags=zmq.DONTWAIT)
                 elif msg[0] == DONE_RECVING_MSG:
                     logger.debug("Got DONE_RECVING_MSG for request %s", msg[1])
                     with self.recovery_lock:

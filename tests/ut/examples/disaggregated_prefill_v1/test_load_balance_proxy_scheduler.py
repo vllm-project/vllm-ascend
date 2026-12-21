@@ -10,15 +10,26 @@ import zmq.asyncio
 from examples.disaggregated_prefill_v1 import load_balance_proxy_server_example as proxy
 
 
-def test_cancel_before_decode_returns_hybrid_hold_to_producer(monkeypatch):
+@pytest.mark.parametrize("host", ["127.0.0.1", "::1"])
+def test_cancel_before_decode_returns_hybrid_hold_to_producer(monkeypatch, host):
     async def run():
         with zmq.asyncio.Context.instance().socket(zmq.REP) as producer:
-            port = producer.bind_to_random_port("tcp://127.0.0.1")
+            if host == "::1":
+                producer.setsockopt(zmq.IPV6, 1)
+                try:
+                    port = producer.bind_to_random_port("tcp://[::1]")
+                except zmq.ZMQError as exc:
+                    if exc.errno not in (zmq.EADDRNOTAVAIL, zmq.EAFNOSUPPORT):
+                        raise
+                    pytest.skip("IPv6 loopback unavailable")
+            else:
+                port = producer.bind_to_random_port("tcp://127.0.0.1")
             params = dict(
                 can_abandon_hybrid_prefill=True,
                 remote_port=port,
                 remote_request_id="internal-p",
-                remote_multi_nodes_meta_mapping={"0": {"host": "127.0.0.1"}},
+                # A malformed peer must not stop the other rank from completing.
+                remote_multi_nodes_meta_mapping={"1": {}, "0": {"host": host}},
             )
             response = SimpleNamespace(json=lambda: {"kv_transfer_params": params})
             runtime = SimpleNamespace(
@@ -33,6 +44,7 @@ def test_cancel_before_decode_returns_hybrid_hold_to_producer(monkeypatch):
             monkeypatch.setattr(proxy, "send_request_to_service", AsyncMock(return_value=response))
             task = asyncio.create_task(proxy.assign_instances("/completions", {}, 100, is_initial_request=True))
             payload = await asyncio.wait_for(producer.recv(), 3)
+            assert not task.done()
             await producer.send(b"ACK")
             with pytest.raises(asyncio.CancelledError):
                 await task
