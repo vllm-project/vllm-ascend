@@ -170,7 +170,7 @@ def _make_rows_group(ratio):
 
 @pytest.mark.parametrize("enabled", [False, True])
 def test_paged_mqa_rows_respects_jit_warmup(enabled):
-    from vllm_ascend.ops.triton import paged_mqa_rows_warmup as rows
+    from vllm_ascend.ops.triton import paged_mqa_rows as rows
 
     worker, registry = _make_worker(enable_jit_warmup=enabled)
     worker.model_runner.attn_groups = [[_make_rows_group(1)]]
@@ -191,7 +191,7 @@ def test_paged_mqa_rows_respects_jit_warmup(enabled):
     "runner", [SimpleNamespace(), SimpleNamespace(attn_groups=None), SimpleNamespace(attn_groups=[])]
 )
 def test_paged_mqa_rows_without_groups(runner):
-    from vllm_ascend.ops.triton.paged_mqa_rows_warmup import register_paged_mqa_rows_warmup
+    from vllm_ascend.ops.triton.paged_mqa_rows import register_paged_mqa_rows_warmup
 
     register_paged_mqa_rows_warmup(runner)
 
@@ -205,7 +205,7 @@ def test_paged_mqa_rows_without_groups(runner):
     ],
 )
 def test_paged_mqa_rows_skips_missing_table(attrs):
-    from vllm_ascend.ops.triton import paged_mqa_rows_warmup as rows
+    from vllm_ascend.ops.triton import paged_mqa_rows as rows
 
     worker, registry = _make_worker()
     runner = worker.model_runner
@@ -223,7 +223,7 @@ def test_paged_mqa_rows_skips_missing_table(attrs):
 
 @pytest.mark.parametrize("enabled", [False, True])
 def test_paged_mqa_rows_uses_index_group_layout_and_bounded_keys(enabled):
-    from vllm_ascend.ops.triton.paged_mqa_rows_warmup import _ROWS, register_paged_mqa_rows_warmup
+    from vllm_ascend.ops.triton.paged_mqa_rows import _ROWS, register_paged_mqa_rows_warmup
 
     worker, registry = _make_worker()
     runner = worker.model_runner

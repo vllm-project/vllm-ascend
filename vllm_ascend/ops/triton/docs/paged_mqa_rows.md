@@ -46,7 +46,7 @@ of `slots` and `lengths` remain launch specializations.
 ## JIT warmup
 
 With JIT warmup enabled, the [worker](../../../model_executor/warmup/kernel_warmup.py)
-calls [`register_paged_mqa_rows_warmup(runner)`](../paged_mqa_rows_warmup.py)
+calls [`register_paged_mqa_rows_warmup(runner)`](../paged_mqa_rows.py)
 after block-table allocation and before graph capture. The helper registers
 `_paged_mqa_rows_kernel` variants for DeepSelect indexers using the A5 packed
 cache. The registry compiles them from tensor descriptors without running

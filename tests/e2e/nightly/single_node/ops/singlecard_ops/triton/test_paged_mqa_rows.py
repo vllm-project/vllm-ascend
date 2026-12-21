@@ -70,8 +70,7 @@ def test_paged_mqa_rows_match_reference(ratio, with_lengths, split, use_slots):
 
 
 def test_paged_mqa_rows_warmup_covers_unseen_chunks():
-    from vllm_ascend.ops.triton.paged_mqa_rows import _paged_mqa_rows_kernel, build_mqa_rows
-    from vllm_ascend.ops.triton.paged_mqa_rows_warmup import _ROWS
+    from vllm_ascend.ops.triton.paged_mqa_rows import _ROWS, _paged_mqa_rows_kernel, build_mqa_rows
 
     table = torch.arange(17 * 12, device="npu", dtype=torch.int32).view(17, 12)[:, :9]
     positions = torch.arange(17 * 8, device="npu", dtype=torch.int64)
