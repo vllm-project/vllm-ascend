@@ -4,14 +4,17 @@
 from types import SimpleNamespace
 from typing import Any
 
+import pytest
 import torch
 
 from vllm_ascend.models.qwen4_exp import model as qwen4_model
 
 
-def _make_backbone(*, with_aux: bool = False) -> Any:
+def _make_backbone(*, with_aux: bool = False, do_not_compile: bool | None = False) -> Any:
     backbone: Any = object.__new__(qwen4_model.AscendQwen4ExpModel)
     torch.nn.Module.__init__(backbone)
+    if do_not_compile is not None:
+        backbone.do_not_compile = do_not_compile
     backbone._defer_mtp_hidden_copy = False
     backbone._mtp_hidden_buffer = torch.full((8, 12), -7.0)
     backbone.aux_hidden_state_layers = [1] if with_aux else []
@@ -97,3 +100,51 @@ def test_finalize_deferred_mtp_hidden_passes_through_intermediate_tensors() -> N
     sentinel = object()
     assert backbone._finalize_deferred_mtp_hidden(sentinel) is sentinel
     assert torch.all(backbone._mtp_hidden_buffer == 0.0)
+
+
+@pytest.mark.parametrize("do_not_compile", [None, True])
+def test_undecorated_and_eager_backbone_preserve_forward_hooks(
+    monkeypatch,
+    do_not_compile: bool | None,
+) -> None:
+    monkeypatch.setattr(
+        qwen4_model,
+        "get_pp_group",
+        lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
+    )
+    monkeypatch.setattr(qwen4_model.AscendQwen4ExpModel.__bases__[0], "__call__", torch.nn.Module.__call__)
+
+    super_forward_calls: list[bool] = []
+    hook_outputs: list[Any] = []
+    hook_buffer_ready: list[bool] = []
+    hook_defer_flags: list[bool] = []
+
+    def _fake_upstream_forward(self: Any, *_args: Any, **_kwargs: Any) -> torch.Tensor:
+        super_forward_calls.append(True)
+        self._mtp_hidden_buffer[:2].copy_(self._expected_multi)
+        return self._expected_sample
+
+    monkeypatch.setattr(qwen4_model.AscendQwen4ExpModel.__bases__[0], "forward", _fake_upstream_forward)
+    backbone = _make_backbone(with_aux=False, do_not_compile=do_not_compile)
+
+    def _fail_if_routed_to_local_loop(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("eager/undecorated MTP should stay on super().forward()")
+
+    monkeypatch.setattr(backbone, "_forward_with_dflash2_aux", _fail_if_routed_to_local_loop)
+
+    def _hook(module: Any, _inputs: Any, output: Any) -> None:
+        hook_outputs.append(output)
+        hook_defer_flags.append(module._defer_mtp_hidden_copy)
+        hook_buffer_ready.append(torch.equal(module._mtp_hidden_buffer[:2], module._expected_multi))
+
+    backbone.register_forward_hook(_hook)
+    out = backbone(torch.tensor([1, 2]), torch.tensor([0, 1]))
+
+    assert isinstance(out, torch.Tensor)
+    assert torch.equal(out, backbone._expected_sample)
+    assert super_forward_calls == [True]
+    assert len(hook_outputs) == 1
+    assert isinstance(hook_outputs[0], torch.Tensor)
+    assert torch.equal(hook_outputs[0], backbone._expected_sample)
+    assert hook_buffer_ready == [True]
+    assert hook_defer_flags == [False]

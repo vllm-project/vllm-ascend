@@ -247,7 +247,7 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
         return output
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
-        if getattr(self, "_mtp_hidden_buffer", None) is None:
+        if getattr(self, "_mtp_hidden_buffer", None) is None or getattr(self, "do_not_compile", True):
             return super().__call__(*args, **kwargs)
         prev = getattr(self, "_defer_mtp_hidden_copy", False)
         self._defer_mtp_hidden_copy = True
