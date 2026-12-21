@@ -455,7 +455,35 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
                 return tokens, load_async
             break
 
-        return super().get_num_new_matched_tokens(request, num_computed_tokens)
+        result = super().get_num_new_matched_tokens(request, num_computed_tokens)
+        if result[0] is not None and result[0] > 0:
+            chosen = self._requests_to_connector.get(request.request_id, -1)
+            for index, connector in enumerate(self._connectors):
+                discard = getattr(type(connector), "discard_initial_prefix_load", None)
+                if index != chosen and discard is not None:
+                    discard(connector, request)
+        return result
+
+    def get_local_cache_hit_limit(self, request: "Request", max_cache_hit_length: int | None = None) -> int | None:
+        """Honor existing PD/recompute routing before probing an offload pool."""
+        if getattr(self, "_requires_full_dspark_prompt", False):
+            return None
+        provider = getattr(self, "_dspark_prefix_provider_index", None)
+        if provider is not None:
+            children = [self._connectors[provider]]
+        else:
+            for connector in self._connectors:
+                has_preempted = getattr(connector, "has_preempted_request", None)
+                if has_preempted is not None and has_preempted(request.request_id):
+                    return None
+            children = self._connectors
+        limits = []
+        for connector in children:
+            prepare = getattr(type(connector), "get_local_cache_hit_limit", None)
+            limit = prepare(connector, request, max_cache_hit_length) if prepare is not None else None
+            if limit is not None:
+                limits.append(limit)
+        return min(limits) if limits else None
 
     def update_state_before_preempt(
         self,
