@@ -106,7 +106,7 @@ def _leg(use_pool: bool, case_name: str):
             gpu_memory_utilization=0.93,
             quantization="ascend",
             enforce_eager=False,
-            async_scheduling=True,
+            async_scheduling=False,
             enable_prefix_caching=not use_pool,
             disable_log_stats=False,
             speculative_config={
