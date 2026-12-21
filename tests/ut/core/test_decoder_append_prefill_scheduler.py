@@ -252,6 +252,7 @@ def enqueue(scheduler, request_id="miss", *, marked=True, hits=0, output_tokens=
         _all_token_ids=[0] * 32,
         prefill_token_ids=[0] * 32,
         prefill_stats=None,
+        prefill_remaining_token_num=None,
         aux_objects=None,
         has_encoder_inputs=False,
         num_output_tokens=output_tokens,
