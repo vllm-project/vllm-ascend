@@ -17,8 +17,10 @@ from typing import Any
 import torch
 
 from vllm_ascend.ops.gbsa import generic_block_sparse_attention_metadata
+from vllm_ascend.ops.triton.qwen4_exp import qsa_metadata
 from vllm_ascend.ops.triton.qwen4_exp.prepare_qli_query import qli_padded_query_heads
 
+from . import capabilities
 from .c8_formats import QSAIndexerFormat, QSAKVCacheFormat, layer_kv_format
 from .gbsa import GBSA_COMPRESS_RATIO, GBSA_PAGE_SIZE, resolve_qsa_kv_layout
 from .lightning_indexer import can_pair_mxfp4_indexer_pages, request_batched_decode_width
@@ -529,8 +531,8 @@ class Qwen4ExpPreparedInputAdapter:
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         key = (device, num_kv_heads, max_groups)
         entry = self._gbsa_scratch.get(key)
-        cap_rows = max(rows, 256 if entry is None else int(entry["visible"].shape[0]))
-        if entry is None or int(entry["visible"].shape[0]) < rows:
+        if entry is None or entry["visible"].shape[0] < rows:
+            cap_rows = max(256, rows)
             entry = {
                 "visible": torch.empty((cap_rows,), dtype=torch.int32, device=device),
                 "sparse_count_flat": torch.empty((num_kv_heads * cap_rows,), dtype=torch.int32, device=device),
@@ -562,8 +564,6 @@ class Qwen4ExpPreparedInputAdapter:
         kv_format: QSAKVCacheFormat | None = None,
         prepared_this_step: dict[tuple[object, ...], Any],
     ) -> None:
-        from vllm_ascend.models.qwen4_exp.capabilities import use_fused_step_metadata
-
         if kv_format is None:
             kv_format = layer_kv_format(layer)
         live_rows = int(main.num_actual_tokens)
@@ -645,16 +645,14 @@ class Qwen4ExpPreparedInputAdapter:
             return
         if graph_cu_q is not None and graph_offsets is not None and not fixed_width:
             graph_cu_q.copy_(graph_offsets)
-        if positions.device.type == "npu" and use_fused_step_metadata():
-            from vllm_ascend.ops.triton.qwen4_exp.qsa_metadata import prepare_gbsa_visible_and_counts
-
+        if positions.device.type == "npu" and capabilities.use_fused_step_metadata():
             visible, sparse_count, sparse_idx, scratch_cu_q = self._get_gbsa_scratch(
                 positions.device,
                 num_kv_heads,
                 rows,
                 max_groups,
             )
-            prepare_gbsa_visible_and_counts(
+            qsa_metadata.prepare_gbsa_visible_and_counts(
                 positions,
                 raw.seq_lens,
                 token_to_req,
@@ -667,9 +665,6 @@ class Qwen4ExpPreparedInputAdapter:
             )
             if cu_q is None:
                 cu_q = scratch_cu_q
-                kv_lengths = visible
-            else:
-                kv_lengths = raw.seq_lens
         else:
             # Match both Python indexing and the Triton preparation kernel: a
             # negative request index addresses from the end, so graph-padding -1
@@ -679,8 +674,7 @@ class Qwen4ExpPreparedInputAdapter:
                 positions.add(1).clamp_min(0),
                 raw.seq_lens[req_i64],
             ).to(torch.int32)
-            counts = visible.floor_divide(GBSA_COMPRESS_RATIO)
-            counts = counts.clamp_max(max_groups)
+            counts = visible.floor_divide(GBSA_COMPRESS_RATIO).clamp_max(max_groups)
             sparse_count = counts.unsqueeze(0).expand(num_kv_heads, -1).contiguous()
             sparse_idx = torch.zeros(
                 (num_kv_heads, rows, max_groups),
@@ -689,9 +683,7 @@ class Qwen4ExpPreparedInputAdapter:
             )
             if cu_q is None:
                 cu_q = torch.arange(rows + 1, dtype=torch.int64, device=positions.device)
-                kv_lengths = visible
-            else:
-                kv_lengths = raw.seq_lens
+        kv_lengths = raw.seq_lens if request_layout else visible
         # FULL graph slots can reserve more queries than a padded request has KV.
         # Keep storage offsets for indexing and pass the usable causal span separately.
         used_q = torch.minimum(cu_q.diff().to(torch.int32), kv_lengths) if is_quantized and request_layout else None
