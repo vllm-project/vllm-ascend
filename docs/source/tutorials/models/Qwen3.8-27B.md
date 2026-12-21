@@ -291,7 +291,6 @@ Before starting the service:
     - `--mm-processor-cache-type` sets the cache type used by the multimodal preprocessor and mapper. `shm` uses a shared-memory FIFO cache, while the default `lru` uses a mirrored LRU cache.
     - `--additional-config` contains Ascend-specific optimization options:
         - `"enable_cpu_binding": true` enables Ascend-native CPU binding, which pins the worker process, key runtime threads, memory pages, and NPU IRQs to CPU ranges close to the driven NPU, reducing cross-NUMA traffic and thread preemption and improving latency stability. It is enabled by default starting from vllm-ascend v0.18.0rc1.
-        - `"weight_nz_mode": 2` pre-converts supported GEMM weights to the NZ layout at load time, which reduces the online layout-conversion overhead of the Ascend GEMM kernels on A2.
         - `"enable_flashcomm1": true` enables the FlashComm communication optimization, which splits the tensor-parallel AllReduce into Reduce-Scatter and All-Gather to reduce communication overhead and improve prefill throughput.
 
 === "Atlas 800I A3"
@@ -412,6 +411,7 @@ Before starting the service:
     - `--compilation-config` contains configurations related to the aclgraph graph mode. `cudagraph_mode` is set to `FULL_DECODE_ONLY`, which is recommended. On A2 the validated deployment sets `cudagraph_capture_sizes` to `[4,8,16,32,64,128]`: with `num_speculative_tokens = 3`, each capture size is a multiple of `num_speculative_tokens + 1 = 4`, so the actual decode batch size hits a captured graph.
     - `--additional-config` contains Ascend-specific optimization options:
         - `"enable_cpu_binding": true` enables Ascend-native CPU binding, which pins the worker process, key runtime threads, memory pages, and NPU IRQs to CPU ranges close to the driven NPU, reducing cross-NUMA traffic and thread preemption and improving latency stability. It is enabled by default starting from vllm-ascend v0.18.0rc1.
+        - `"weight_nz_mode": 2` pre-converts supported GEMM weights to the NZ layout at load time, which reduces the online layout-conversion overhead of the Ascend GEMM kernels on A2.
     - `HCCL_OP_EXPANSION_MODE="AIV"` accelerates decode-side small-message collectives; unset it for long-input prefill-heavy workloads, where AIV slows down prefill.
 
 === "Atlas 300I Duo"
