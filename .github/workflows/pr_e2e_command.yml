@@ -92,11 +92,11 @@ jobs:
           REPO: ${{ github.event.client_payload.github.payload.repository.full_name }}
         run: |
           HAS_READY=$(gh api "repos/$REPO/pulls/$PR_NUMBER" \
-            --jq '[.labels[].name] | any(. == "ready-precise" or . == "ready-a5" or . == "main2main")')
+            --jq '[.labels[].name] | any(. == "ready-precise" or . == "main2main")')
           if [ "$HAS_READY" = "true" ]; then
             echo "ready=true" >> "$GITHUB_OUTPUT"
           else
-            echo "::error::PR #$PR_NUMBER does not carry ready-precise, ready-a5, or main2main."
+            echo "::error::PR #$PR_NUMBER does not carry ready-precise or main2main."
             echo "ready=false" >> "$GITHUB_OUTPUT"
           fi
 
@@ -111,7 +111,7 @@ jobs:
             ***
             > [!WARNING]
             > **🤖 vLLM Ascend Bot** · `/ci e2e` blocked
-            > `/ci e2e` requires one of the following labels on this PR: `ready-precise` / `ready-a5` / `main2main`. Ask a maintainer to add it first, then re-comment.
+            > `/ci e2e` requires one of the following labels on this PR: `ready-precise` / `main2main`. Ask a maintainer to add it first, then re-comment.
           reactions: confused
 
       - name: Fail if missing ready label

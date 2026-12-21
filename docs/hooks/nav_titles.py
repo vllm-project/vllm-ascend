@@ -188,8 +188,8 @@ TITLES = {
         "zh": "Qwen3.8-Flash-Next",
     },
     "tutorials/models/Qwen4-35B-A3B.md": {
-        "en": "Qwen4-35B-A3B (Experimental)",
-        "zh": "Qwen4-35B-A3B (实验性支持)",
+        "en": "Qwen4-35B-A3B",
+        "zh": "Qwen4-35B-A3B",
     },
     "tutorials/models/Qwen3-Omni-30B-A3B-Thinking.md": {
         "en": "Qwen3-Omni-30B-A3B-Thinking",
@@ -312,6 +312,8 @@ TITLES = {
 NAV_TITLES = {
     "Getting Started": {"en": "Getting Started", "zh": "快速开始"},
     "Model Tutorials": {"en": "Model Tutorials", "zh": "模型教程"},
+    "Hunyuan": {"en": "Hunyuan", "zh": "混元"},
+    "Other Models": {"en": "Other Models", "zh": "其他模型"},
     "Feature Tutorials": {"en": "Feature Tutorials", "zh": "功能教程"},
     "User Guide": {"en": "User Guide", "zh": "用户指南"},
     "Features and Models": {"en": "Features and Models", "zh": "特性与模型"},
