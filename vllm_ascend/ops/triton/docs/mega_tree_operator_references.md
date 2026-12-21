@@ -35,8 +35,5 @@ These operators implement MegaTree's target-side branch semantics. Construction 
 Run from the repository root on a host with an Ascend NPU.
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_mega_tree_construction.py
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_tree_conv.py
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_gdn_tree_recurrence.py
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_tree_commit.py
+pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_mega_tree_ops.py
 ```
