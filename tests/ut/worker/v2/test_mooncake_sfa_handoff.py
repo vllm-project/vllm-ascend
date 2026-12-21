@@ -39,7 +39,7 @@ def test_first_decode_primes_correct_group_before_graph_or_eager_forward(
     state._offload_live_req_ids = {"r"}
     state._offload_request_states = CopySfaRequestStates()
     for name, dtype in [("_offload_pool_slots", np.int32), ("_offload_pool_active", np.bool_)]:
-        values = np.zeros(4, dtype=dtype)
+        values: np.ndarray = np.zeros(4, dtype=dtype)
         setattr(state, name, SimpleNamespace(np=values, cpu=torch.from_numpy(values)))
     state.pcp_manager = state.device_metadata = state.kvpp_runtime = None
     state.decoder_replay = None
