@@ -130,6 +130,7 @@ from .cache_config import (
     make_index_cache_spec,
     make_mla_cache_spec,
     make_swa_cache_spec,
+    uses_a3_block_outermost,
     uses_a5_packed_cache,
 )
 from .compressor import DeepseekV41Compressor
@@ -875,7 +876,8 @@ class AscendDeepseekV41SWACache(DeepseekV41CacheLayer):
     """Ascend SWA cache registered with the V4.1 allocator."""
 
     def __init__(self, head_dim, window_size, dtype, prefix, cache_config, bounded_replay=False, *, use_flashmla=False):
-        block_size = cache_config.block_size
+        config = get_current_vllm_config()
+        block_size = 32 if uses_a3_block_outermost(config) else cache_config.block_size
         spec = make_swa_cache_spec(
             block_size=block_size,
             window_size=window_size,
@@ -885,7 +887,7 @@ class AscendDeepseekV41SWACache(DeepseekV41CacheLayer):
             bounded_replay=bounded_replay,
             use_flashmla=use_flashmla,
         )
-        super().__init__(get_current_vllm_config(), prefix, spec)
+        super().__init__(config, prefix, spec)
         self.head_dim = head_dim
         self.window_size = window_size
         self.dtype = dtype
@@ -989,7 +991,9 @@ class DeepseekV41SWAAttention(nn.Module):
             window_size=self.window_size,
             compress_ratio=self.compress_ratio,
             dsa_modules=dsa_modules,
-            register_inner_attention=register_inner_attention,
+            # The nested DSA module supplies projections but owns no cache.
+            # Its V4 backend would veto BLHNC for both target and draft.
+            register_inner_attention=register_inner_attention and not uses_a3_block_outermost(vllm_config),
             cache_config=cache_config,
             quant_config=quant_config,
             # prefix=f'{prefix}.attn',

@@ -1937,3 +1937,122 @@ def test_v41_query_bound_is_independent_of_adaptive_policy(method, enabled, num_
 def test_v41_query_bound_without_speculation():
     config = SimpleNamespace(speculative_config=None)
     assert AscendDSAV41MetadataBuilder.get_varlen_cudagraph_max_query_len(config, object()) == 1
+
+
+@pytest.mark.parametrize("device,layout,enabled", [("A3", None, False), ("A3", "BLHNC", True), ("A5", "BLHNC", False)])
+def test_a3_blhnc_selection(monkeypatch, device, layout, enabled):
+    from vllm_ascend.device.hardware import AscendDeviceType
+    from vllm_ascend.device.hardware_profile import get_hardware_profile
+    from vllm_ascend.models.deepseek_v41 import cache_config
+
+    profile = get_hardware_profile(AscendDeviceType[device])
+    monkeypatch.setattr(cache_config, "get_current_hardware_profile", lambda: profile)
+    monkeypatch.setattr(vllm_envs, "VLLM_KV_CACHE_LAYOUT", layout)
+    assert (KVCacheLayout.BLHNC in dsa_v41.DeepseekV41CacheBackend.supported_kv_cache_layouts()) is enabled
+
+
+@pytest.mark.parametrize("with_dspark", [False, True])
+def test_a3_blhnc_upstream_placement(runtime, monkeypatch, with_dspark):
+    from vllm_ascend.device.hardware import AscendDeviceType
+    from vllm_ascend.device.hardware_profile import get_hardware_profile
+    from vllm_ascend.models.deepseek_v41 import cache_config, model
+    from vllm_ascend.models.deepseek_v41.dspark import DeepseekV41DSparkSWACache
+    from vllm_ascend.worker.v2 import attn_utils
+
+    monkeypatch.setattr(cache_config, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A3))
+    monkeypatch.setattr(vllm_envs, "VLLM_KV_CACHE_LAYOUT", "BLHNC")
+    monkeypatch.setattr(model, "get_current_vllm_config", lambda: runtime)
+    runtime.model_config.hf_text_config.model_type = "deepseek_v41_text"
+    runtime.model_config.hf_text_config.head_dim = 512
+    runtime.model_config.hf_text_config.index_head_dim = 128
+    runtime.model_config.supports_kv_cache_grouping = False
+    runtime.cache_config = CacheConfig(block_size=128)
+    specs = collect_specs(runtime)
+    c1 = "model.layers.20.self_attn.indexer.k_cache"
+    long_kv = "model.layers.20.self_attn.long_kv_cache"
+    c2 = [f"model.layers.{layer}.self_attn.indexer.k_cache" for layer in (2, 8, 14)]
+    for name in [*c2, c1]:
+        specs[name] = make_index_cache_spec(block_size=128, head_size=128, compress_ratio=specs[name].tokens_per_state)
+    layers = {}
+    for name, spec in specs.items():
+        if isinstance(spec, AscendSlidingWindowMLASpec):
+            layer = AscendDeepseekV41SWACache(512, 128, torch.bfloat16, name, runtime.cache_config)
+            specs[name] = layer.spec
+            assert layer.spec.block_size == 32
+        else:
+            layer = DeepseekV41CacheLayer(runtime, name, spec)
+        layers[name] = layer
+    builder = AscendKVCacheConfigBuilder()
+    drafts = []
+    if with_dspark:
+        runtime.speculative_config = SimpleNamespace(method="dspark")
+        for i in range(3):
+            name = f"mtp.{i}.self_attn.swa_cache"
+            drafts.append(name)
+            layers[name] = DeepseekV41DSparkSWACache(512, 128, torch.bfloat16, name, runtime.cache_config)
+            specs[name] = layers[name].spec
+            layers[name].is_draft_layer = True
+    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
+    inputs = attn_utils.get_kv_cache_layer_configs(runtime)
+    assert {name for name, conf in inputs.items() if conf.is_draft} == set(drafts)
+    supported = get_supported_kv_cache_layouts([layer.get_attn_backend() for layer in layers.values()])
+    assert resolve_kv_cache_layout(runtime, [[m.name for m in supported]], inputs.values()) is KVCacheLayout.BLHNC
+    groups = builder.get_kv_cache_groups(runtime, inputs, resolve_dcp_interleave=False)
+    upstream = kv_cache_planning.DefaultKVCacheConfigBuilder()
+    baseline = upstream.get_kv_cache_groups(runtime, inputs)
+    if with_dspark:
+        assert len(groups) == len(baseline) == 7
+        assert sum(bool(set(drafts).intersection(g.layer_names)) for g in baseline) == 3
+        assert sum(set(drafts).issubset(g.layer_names) for g in groups) == 1
+        assert [g.page_size_bytes for g in groups] == [g.page_size_bytes for g in baseline]
+        assert sorted(name for g in groups for name in g.layer_names) == sorted(inputs)
+    else:
+        assert groups == baseline
+    planned = builder.get_kv_cache_config_from_groups(runtime, groups, 3)
+    original = upstream.get_kv_cache_config_from_groups(runtime, groups, 3)
+    offsets = {long_kv: 221696, c1: 352768}
+    assert planned.kv_cache_tensors == [
+        replace(t, offset=offsets.get(t.layers[0], t.offset)) for t in original.kv_cache_tensors
+    ]
+    assert next(t for t in planned.kv_cache_tensors if c2[0] in t.layers).layer_stride == 8320
+    stride = _pool_bytes_per_block(runtime, groups)
+    assert stride == 369664
+    assert all(d.size == 3 * stride and d.block_stride == stride for d in planned.kv_cache_tensors)
+    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
+    monkeypatch.setattr(attn_utils, "_allocate_kv_cache", Mock(side_effect=AssertionError("legacy allocation")))
+    caches = attn_utils.allocate_kv_cache_main(
+        planned, torch.device("cpu"), KVCacheLayout.BLHNC, [g.block_size for g in groups]
+    )
+    assert caches.keys() == specs.keys()
+    for components in caches.values():
+        for view in components:
+            assert view.stride(0) * view.element_size() == stride
+    # Later C2 writes must preserve all earlier scales on the same block.
+    for i, name in enumerate(c2):
+        key, scale = caches[name]
+        key[1].fill_(i + 1)
+        scale[1].fill_(i + 4)
+    (long_cache,) = caches[long_kv]
+    assert long_cache.storage_offset() * long_cache.element_size() == 221696
+    long_cache[1].fill_(7)
+    key, scale = caches[c1]
+    assert key.storage_offset() == 352768
+    assert scale.data_ptr() - key.data_ptr() == 128 * 128
+    assert scale.storage_offset() * scale.element_size() + scale[0].nbytes <= stride
+    key[1].fill_(3)
+    scale[1].fill_(5)
+    assert (key[1] == 3).all() and (scale[1] == 5).all()
+    assert not key[2].any() and not scale[2].any()
+    assert (long_cache[1] == 7).all()
+    for i, name in enumerate(c2):
+        key, scale = caches[name]
+        assert (key[1] == i + 1).all() and (scale[1] == i + 4).all()
+        assert not key[2].any() and not scale[2].any()
+
+    if with_dspark:
+        group = next(g for g in groups if drafts[0] in g.layer_names)
+        for i, name in enumerate(group.layer_names):
+            caches[name][0][1].fill_(i + 1)
+        for i, name in enumerate(group.layer_names):
+            assert (caches[name][0][1] == i + 1).all()
+            assert not caches[name][0][2].any()

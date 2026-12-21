@@ -1740,7 +1740,12 @@ def _can_use_unified_kv_cache(
         getattr(spec, "store_on_host", False) for spec in layer_specs.values()
     ):
         return False
-    if not layout.is_block_compact or layout.is_block_outermost:
+    if layout.is_block_outermost:
+        from vllm_ascend.models.deepseek_v41.cache_config import uses_a3_block_outermost
+
+        if model_type not in ("deepseek_v41", "deepseek_v41_text") or not uses_a3_block_outermost(vllm_config):
+            return False
+    if not layout.is_block_compact:
         return False
     if not all(
         _supports_kv_cache_runtime_views(group.backend, _get_layer_kv_cache_spec(group.kv_cache_spec, name))

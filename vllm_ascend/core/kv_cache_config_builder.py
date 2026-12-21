@@ -75,11 +75,14 @@ from vllm_ascend.models.deepseek_v4.cache_config import (
     is_deepseek_v4_groups as _is_deepseek_v4_groups,
 )
 from vllm_ascend.models.deepseek_v41.cache_config import (
+    align_a3_c1_pages,
+    coalesce_a3_dspark_swa,
     get_deepseek_v41_kv_cache_config,
     get_deepseek_v41_pool_bytes_per_block,
     group_layer_configs,
     is_deepseek_v41_cache,
     place_deepseek_v41_cache,
+    uses_a3_block_outermost,
 )
 from vllm_ascend.models.glm5next.cache_config import (
     _get_glm5_next_cache_layout,
@@ -268,6 +271,12 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             return _apply_hisparse_ascendstore_admission(vllm_config, hisparse_groups)
         specs = {name: config.spec for name, config in configs.items()}
         if is_deepseek_v41_cache(specs):
+            if uses_a3_block_outermost(vllm_config):
+                groups = super().get_kv_cache_groups(vllm_config, configs)
+                speculative = vllm_config.speculative_config
+                if speculative is not None and speculative.method == "dspark":
+                    coalesce_a3_dspark_swa(groups, configs)
+                return groups
             return group_layer_configs(configs)
 
         def default_groups(config, layouts):
@@ -322,8 +331,10 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
                 config.kv_cache_groups = kv_cache_groups
                 config.kv_cache_tensors.append(replace(config.kv_cache_tensors[0], layers=draft.layer_names))
                 return _attach_transfer_and_speculation_metadata(vllm_config, config)
-            if hisparse_enabled:
+            if hisparse_enabled or (is_deepseek_v41_cache(kv_cache_groups) and uses_a3_block_outermost(vllm_config)):
                 config = super().get_kv_cache_config_from_groups(vllm_config, kv_cache_groups, num_blocks)
+                if not hisparse_enabled:
+                    align_a3_c1_pages(config)
                 return _attach_transfer_and_speculation_metadata(vllm_config, config)
             legacy_groups = [legacy_group_view(group) for group in kv_cache_groups]
             config = None
@@ -388,6 +399,8 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         """Return the pool cost used to build the native descriptors."""
         if get_shared_backing_layers(kv_cache_groups):
             return _upstream_pool_bytes_per_block(vllm_config, kv_cache_groups[:1])
+        if is_deepseek_v41_cache(kv_cache_groups) and uses_a3_block_outermost(vllm_config):
+            return _upstream_pool_bytes_per_block(vllm_config, kv_cache_groups)
         native_groups = kv_cache_groups
         kv_cache_groups = [legacy_group_view(group) for group in kv_cache_groups]
         if vllm_config.model_config.hf_config.model_type == "kimi_k31":

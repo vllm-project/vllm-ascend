@@ -57,6 +57,7 @@ from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.models.deepseek_v41.cache_config import (
     STATE_RING_ROWS,
     SUPPORTED_KV_CACHE_LAYOUTS,
+    supports_a3_block_outermost,
     uses_a5_packed_cache,
 )
 from vllm_ascend.ops.rope_dsv4 import (
@@ -370,7 +371,7 @@ def scatter_cache_sk(
 ) -> None:
     """Store rows using builder-prepared coordinates and V4's Ascend op.
 
-    V4.1 cache planes can be views into a larger layer-outermost slot, so the
+    V4.1 cache planes can be views into a larger shared allocation, so the
     physical page stride is not necessarily the contiguous stride implied by
     the plane shape. ``npu_scatter_nd_update_sk`` preserves that stride and
     treats the builder's ``[-1, -1]`` coordinates as skipped rows, matching V4.
@@ -2208,6 +2209,8 @@ class DeepseekV41CacheBackend(AttentionBackend):
 
     @classmethod
     def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
+        if supports_a3_block_outermost():
+            return (*SUPPORTED_KV_CACHE_LAYOUTS, KVCacheLayout.BLHNC)
         return SUPPORTED_KV_CACHE_LAYOUTS
 
     @staticmethod
