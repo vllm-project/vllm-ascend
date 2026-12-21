@@ -167,9 +167,9 @@ def _should_skip_dp_metadata_sync(config: VllmConfig, collective_draft: bool) ->
         assert spec is not None
         if spec.method != "dspark" or spec.uses_dynamic_speculative_decoding():
             return False
-        if not should_skip_allreduce_across_dp_group(config, is_draft_model=True, fused_only=True):
+        if not should_skip_allreduce_across_dp_group(config, is_draft_model=True, require_fused_mc2_for_decode=True):
             return False
-    if not should_skip_allreduce_across_dp_group(config, fused_only=collective_draft):
+    if not should_skip_allreduce_across_dp_group(config, require_fused_mc2_for_decode=collective_draft):
         return False
     return not requires_lmhead_dp_sync(config)
 

@@ -147,7 +147,7 @@ def _run_metadata_and_dp_skip_scopes(monkeypatch, dummy, profile, fail, lmhead_t
     monkeypatch.setattr(module + "requires_collective_draft_step", lambda _: True)
     monkeypatch.setattr(
         module + "should_skip_allreduce_across_dp_group",
-        lambda _config, *, fused_only, **kwargs: fused_only and base_can_skip,
+        lambda _config, *, require_fused_mc2_for_decode, **kwargs: require_fused_mc2_for_decode and base_can_skip,
     )
     monkeypatch.setattr(module + "lmhead_tp_enable", lambda: lmhead_tp)
     monkeypatch.setattr(module + "requires_lmhead_dp_sync", lambda _config: lmhead_tp and dcp_size == 1)
@@ -633,7 +633,7 @@ def test_execute_model_skips_dp_coordination_when_safe():
     ):
         runner.execute_model(scheduler_output)
 
-    mock_should_skip.assert_called_once_with(runner.vllm_config, fused_only=False)
+    mock_should_skip.assert_called_once_with(runner.vllm_config, require_fused_mc2_for_decode=False)
     mock_skip_context.assert_called_once_with()
     coordination_context.__enter__.assert_called_once_with()
     coordination_context.__exit__.assert_called_once()
@@ -818,7 +818,7 @@ def test_finalize_dump_data_keeps_window_open_for_graph_debugger():
 def stub_dp_skip_gate(monkeypatch):
     monkeypatch.setattr(
         "vllm_ascend.worker.v2.model_runner.should_skip_allreduce_across_dp_group",
-        lambda _config, *, fused_only: False,
+        lambda _config, *, require_fused_mc2_for_decode: False,
     )
 
 
@@ -1245,7 +1245,9 @@ def test_replicated_draft_profile_keeps_target_sampling_local(
     runner._draft_workspace_lane = int(speculator_cls is ascend_dspark.AscendDSparkSpeculator)
     speculator = object.__new__(speculator_cls)
     speculator.num_query_per_req, speculator.supports_mm_inputs = 3, False
-    speculator.pcp_manager = None  # KV cache initialization has not run.
+    speculator.pcp_manager = None
+    if not is_profile:
+        speculator.model_state = SimpleNamespace(force_draft=False)
     speculator.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(prefill_context_parallel_size=1))
     speculator.use_dcp, speculator.max_num_tokens = False, 32
     speculator.input_buffers = InputBuffers(2, 32, runner.device)
@@ -1459,7 +1461,7 @@ def test_kvpp_history_ignores_padding_and_dummy_work(
     monkeypatch.setattr(GPUModelRunner, "execute_model", forward)
     monkeypatch.setattr(
         "vllm_ascend.worker.v2.model_runner.should_skip_allreduce_across_dp_group",
-        lambda _config, *, fused_only: False,
+        lambda _config, *, require_fused_mc2_for_decode: False,
     )
     scheduler_output = SimpleNamespace(total_num_scheduled_tokens=0, num_scheduled_tokens={})
     assert runner.execute_model(scheduler_output, dummy_run=dummy_run, is_profile=is_profile) is metadata

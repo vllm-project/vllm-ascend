@@ -1717,7 +1717,7 @@ def requires_collective_draft_step(vllm_config: VllmConfig) -> bool:
 
 
 def should_skip_allreduce_across_dp_group(
-    vllm_config: VllmConfig, is_draft_model: bool = False, *, fused_only: bool = False
+    vllm_config: VllmConfig, is_draft_model: bool = False, *, require_fused_mc2_for_decode: bool = False
 ) -> bool:
     """Decide whether to skip the all-reduce across the DP group.
 
@@ -1783,7 +1783,9 @@ def should_skip_allreduce_across_dp_group(
     scheduler_config = vllm_config.scheduler_config
     # potential_max_tokens is read from the set/get global (computed once in init).
     # if mc2 is used in decode max potential tokens case, we can skip allreduce in decode only case.
-    decode_can_skip = needs_mc2(get_potential_max_tokens(), {MoECommType.FUSED_MC2} if fused_only else mc2_methods)
+    decode_can_skip = needs_mc2(
+        get_potential_max_tokens(), {MoECommType.FUSED_MC2} if require_fused_mc2_for_decode else mc2_methods
+    )
     # For prefill, use the scheduler's max_num_batched_tokens for a single batch.
     # if mc2 is used in prefill max potential tokens case and prefill and decode have the same cudagraph mode,
     # we can skip allreduce in chunked prefill case.

@@ -363,7 +363,7 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
         # Profiling can call propose before set_attn binds the shared model state.
         if not is_profile:
             # The runner still masks drafts using the local K.
-            if getattr(getattr(self, "model_state", None), "force_draft", False):
+            if self.model_state.force_draft:
                 num_speculative_tokens = None
             elif sync_state is not None and (lmhead_tp_enable() or embedding_tp_enable()):
                 # Vocabulary collectives need the same query pass on active and idle DP peers.

@@ -806,9 +806,9 @@ def test_projection_tp_dp_coordination_for_moe_target_and_draft(
     )
     assert utils.should_skip_allreduce_across_dp_group(config, is_draft_model=is_draft) is expect_skip
     if is_moe and expect_skip:
-        assert utils.should_skip_allreduce_across_dp_group(config, is_draft_model=is_draft, fused_only=True) is (
-            comm_type == MoECommType.FUSED_MC2
-        )
+        assert utils.should_skip_allreduce_across_dp_group(
+            config, is_draft_model=is_draft, require_fused_mc2_for_decode=True
+        ) is (comm_type == MoECommType.FUSED_MC2)
 
 
 @pytest.mark.parametrize("layer_routes", [{}, {"fused": MoECommType.FUSED_MC2, "fallback": MoECommType.ALLTOALL}])
