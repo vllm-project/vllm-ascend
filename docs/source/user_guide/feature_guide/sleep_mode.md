@@ -17,7 +17,7 @@ With `enable_sleep_mode=True`, the way we manage memory (malloc, free) in vLLM i
 | `kv_cache` | KV cache blocks | Discarded | Remapped empty; contents are undefined |
 | `workspace` | Per-step scratch | Discarded | Remapped empty and reallocated lazily |
 
-ACL graph memory is not allocated through a CaMem tag; it is managed by the optional extra cleanup path described below.
+By default, ACL graph memory is managed by the optional extra cleanup path described below. Graph restoration adds a separate CaMem pool for eligible decode graphs.
 
 The engine (v0/v1) supports two sleep levels to manage memory during idle periods:
 
@@ -86,18 +86,20 @@ cycles; they are released when the allocation is discarded or freed. In
 colocated RL deployments this increases host memory usage during active
 inference.
 
-## Experimental A5 MRV2 graph restoration
+## Experimental MRV2 graph restoration
 
-Set `enable_sleep_mode=True` and `sleep_mode_offload_cudagraph=True` with the
-CaMem backend to keep captured ACL graphs across sleep and wake. The equivalent
-server flags are `--enable-sleep-mode --sleep-mode-offload-cudagraph`.
+Enable graph restoration for RL rollout on Ascend 950DT and 950PR products
+to release graph memory during sleep and reuse the same decode graphs after
+wake. Live graph data is backed up in host memory.
 
-Only the target model's decode graphs use the CaMem pool. The resolved graph
-mode must be `FULL_DECODE_ONLY`, pipeline parallel size must be 1, and
-speculative decoding must be disabled. Pipeline stages can resolve different
-graph modes and must agree on whether to run HCCL cleanup.
-Otherwise, Ascend warns once and ignores graph offload. Capture uses the
-regular pool and `rl_config.sleep_mode_extra_cleanup` retains its usual behavior.
+`sleep_mode_offload_cudagraph` controls whether sleep offloads target decode
+graph memory and restores it on wake. It accepts `True` or `False` and defaults
+to `False`. Use `True` when you need graph reuse across rollout cycles and
+the configuration meets the requirements below.
+
+Enable sleep mode with the CaMem backend and use MRV2 with
+`FULL_DECODE_ONLY`, pipeline parallel size 1, and speculative decoding
+disabled. Single-device replay (`TP=1`) has been validated.
 
 ```python
 llm = LLM(
@@ -105,40 +107,20 @@ llm = LLM(
     dtype="bfloat16",
     enable_sleep_mode=True,
     sleep_mode_offload_cudagraph=True,
-    compilation_config={
-        "mode": 3,
-        "cudagraph_mode": "FULL_DECODE_ONLY",
-        "cudagraph_capture_sizes": [1, 2, 4, 8],
-    },
-    additional_config={
-        "rl_config": {
-            "enabled": True,
-            "sleep_mode_extra_cleanup": True,
-        },
-    },
+    compilation_config={"mode": 3, "cudagraph_mode": "FULL_DECODE_ONLY"},
 )
 ```
 
-When graph offload is active, sleep keeps the graph objects, their virtual addresses and
-their HCCL communicators alive. The capture pool lives until worker shutdown.
-For eligible configurations, enabling `sleep_mode_offload_cudagraph` takes
-precedence over `rl_config.sleep_mode_extra_cleanup`. The worker warns once
-and skips extra cleanup even if the decode capture size list is empty.
+For serving, pass `--enable-sleep-mode --sleep-mode-offload-cudagraph` with
+the same compilation settings. For staged level 2 wake-up, wake weights,
+reload them in place, then wake KV cache before issuing decode requests.
 
-- **At capture**, the opt-in allocates graph pages in the CaMem graph pool.
-  Capture errors propagate to the caller.
-- **During sleep**, CaMem releases the NPU mappings of the graph pool.
-  At both sleep levels, it backs up live graph allocations on the host and
-  discards inactive scratch allocations without copying them.
-- **On wake**, CaMem restores allocations at their original virtual addresses.
-  For a staged level-2 wake, restore weights, reload them in place, then wake
-  KV. The next decode replays the original graphs. Restore exceptions propagate
-  through the worker RPC.
-
-The sleep/wake regression covers A5 MRV2 with BF16 Qwen2.5-0.5B-Instruct,
-the Ascend `attention_v1` backend, `FULL_DECODE_ONLY`, capture sizes
-`[1, 2, 4, 8]`, and `TP=1`. Cross-device HCCL collective replay at `TP>1`
-still needs device coverage.
+On eligible configurations, graph restoration takes precedence over
+`rl_config.sleep_mode_extra_cleanup`. vLLM Ascend warns and skips extra
+cleanup to preserve graphs and HCCL communicators, even with an empty decode
+capture list. If the graph mode, pipeline size, or speculative decoding
+configuration is unsupported, vLLM Ascend warns and uses the regular graph
+pool.
 
 ## Prepare Model Weights
 
