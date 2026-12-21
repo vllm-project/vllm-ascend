@@ -712,7 +712,7 @@ jobs:
         with:
           operator-repo-root: ${{ github.workspace }}
           repo: vllm_ascend
-          github-pr: ${{ github.repository }}#${{ needs.prepare.outputs.pr_number }}
+          github-pr: vllm-project/vllm-ascend#25749
           source-dir: ./vllm-ascend/covstub
           map-file: test_case_map.json
 
