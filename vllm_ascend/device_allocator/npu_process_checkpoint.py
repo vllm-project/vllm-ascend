@@ -23,6 +23,7 @@ from vllm.v1.executor.multiproc_executor import MultiprocExecutor
 from vllm_ascend.device import get_current_hardware_profile
 from vllm_ascend.model_loader.weight_state import collect_transferable_tensors
 
+_DCMI_ERR_CODE_NOT_SUPPORT = -8255
 _RECLAIM_BYTES = 512 * 1024**2
 _RECLAIM_MIN_FREE_BYTES = 1024**3
 
@@ -58,45 +59,68 @@ class _HBMMonitor:
     """Read DCMI from the engine without opening an NPU runtime context."""
 
     def __init__(self, device_ids: list[int]):
-        self.lib = ctypes.CDLL("libdcmi.so")
-        if self.lib.dcmi_init():
-            raise RuntimeError("Cannot initialize DCMI for NPU checkpoint")
-        self.devices = []
-        for logical in device_ids:
-            card, chip = ctypes.c_int(), ctypes.c_int()
-            if self.lib.dcmi_get_card_id_device_id_from_logicid(ctypes.byref(card), ctypes.byref(chip), logical):
-                raise RuntimeError(f"Cannot resolve DCMI device {logical}")
-            self.devices.append((card.value, chip.value))
+        lib = ctypes.CDLL("libdcmi.so")
+        # Drivers may export both ABIs. Ascend 950 rejects dcmi_init even
+        # when the symbol exists, while A3 needs the v1 card/chip mapping.
+        init = getattr(lib, "dcmi_init", None)
+        rc = init() if init is not None else _DCMI_ERR_CODE_NOT_SUPPORT
+        # Store the address arguments for both queries. The first argument
+        # also identifies the card whose HBM budget the reading counts toward.
+        self.devices: list[tuple[int, int] | tuple[int]] = []
+        self._limits: Counter[int] = Counter()
+        use_v2 = rc == _DCMI_ERR_CODE_NOT_SUPPORT
+        if use_v2:
+            rc = lib.dcmiv2_init()
+            if rc:
+                raise RuntimeError(f"Cannot initialize DCMI v2 for NPU checkpoint (rc={rc})")
+            self._get_hbm = lib.dcmiv2_get_device_hbm_info
+            self._get_processes = getattr(lib, "dcmiv2_get_device_proc_mem_info", None)
+            # Each A5 logical device has its own 10 MiB budget.
+            for logical in device_ids:
+                self.devices.append((logical,))
+                self._limits[logical] = 10
+        else:
+            if rc:
+                raise RuntimeError(f"Cannot initialize DCMI for NPU checkpoint (rc={rc})")
+            self._get_hbm = lib.dcmi_get_device_hbm_info
+            self._get_processes = getattr(lib, "dcmi_get_device_resource_info", None)
+            for logical in device_ids:
+                card, chip = ctypes.c_int(), ctypes.c_int()
+                if lib.dcmi_get_card_id_device_id_from_logicid(ctypes.byref(card), ctypes.byref(chip), logical):
+                    raise RuntimeError(f"Cannot resolve DCMI device {logical}")
+                self.devices.append((card.value, chip.value))
+                self._limits[card.value] += 5  # Per participating chip on dual-chip A3 cards.
         self.idle = self.read()
-        logger.info("Pre-worker HBM usage (MiB) for devices %s: %s", device_ids, self.idle)
+        logger.info(
+            "Pre-worker HBM usage (MiB) for devices %s: %s (DCMI v%d)", device_ids, self.idle, 2 if use_v2 else 1
+        )
 
-    def read(self):
+    def read(self) -> list[int]:
         result = []
-        for card, chip in self.devices:
+        for device in self.devices:
             info = _HBMInfo()
-            if self.lib.dcmi_get_device_hbm_info(card, chip, ctypes.byref(info)):
-                raise RuntimeError(f"Cannot read HBM usage on card {card}, chip {chip}")
+            rc = self._get_hbm(*device, ctypes.byref(info))
+            if rc:
+                raise RuntimeError(f"Cannot read HBM usage on DCMI device {device} (rc={rc})")
             result.append(info.memory_usage)
         return result
 
     def _devices_empty(self) -> bool:
-        # dcmi_get_device_resource_info writes up to MAX_PROC_NUM_IN_DEVICE
-        # entries. proc_num is an output parameter, not the buffer length.
-        query = getattr(self.lib, "dcmi_get_device_resource_info", None)
-        if query is None:
+        # Both APIs write up to MAX_PROC_NUM_IN_DEVICE entries. proc_num
+        # is an output parameter, not the buffer length.
+        if self._get_processes is None:
             return False
         processes = (_ProcessInfo * 64)()
-        for card, chip in self.devices:
+        for device in self.devices:
             count = ctypes.c_int(-1)
-            if query(card, chip, processes, ctypes.byref(count)) or count.value != 0:
+            if self._get_processes(*device, processes, ctypes.byref(count)) or count.value != 0:
                 return False
         return True
 
     def wait_for_release(self):
-        # Budget 5 MiB per chip on dual-chip A3 cards. Require consecutive low readings:
-        # the driver may briefly allocate several GiB during asynchronous teardown.
+        # Require consecutive low readings: the driver may briefly allocate
+        # several GiB during asynchronous teardown.
         deadline = time.monotonic() + 30
-        limits = {card: 5 * count for card, count in Counter(card for card, _ in self.devices).items()}
         stable = 0
         # Keep the strict target separate from the fallback for a small,
         # stationary device-wide offset after the last process has gone.
@@ -104,9 +128,9 @@ class _HBMMonitor:
         while True:
             delta = [used - idle for used, idle in zip(self.read(), self.idle)]
             cards: Counter[int] = Counter()
-            for (card, _), change in zip(self.devices, delta):
-                cards[card] += max(change, 0)
-            stable = stable + 1 if all(cards[card] <= limit for card, limit in limits.items()) else 0
+            for device, change in zip(self.devices, delta):
+                cards[device[0]] += max(change, 0)
+            stable = stable + 1 if all(cards[card] <= limit for card, limit in self._limits.items()) else 0
             if stable >= 2:
                 logger.info("HBM change after worker exit (MiB): %s", delta)
                 return

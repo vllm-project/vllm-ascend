@@ -18,11 +18,77 @@ from vllm_ascend.device_allocator import npu_process_checkpoint as storage
 
 
 class TestCheckpointExecutor(TestCase):
+    def make_v1_monitor(self, query=None, devices=(8, 9)):
+        def resolve(card, chip, logical):
+            ctypes.cast(card, ctypes.POINTER(ctypes.c_int))[0] = logical // 2
+            ctypes.cast(chip, ctypes.POINTER(ctypes.c_int))[0] = logical % 2
+            return 0
+
+        def read(card, chip, info):
+            self.assertEqual(card, 4)
+            ctypes.cast(info, ctypes.POINTER(storage._HBMInfo))[0].memory_usage = [3100, 2800][chip]
+            return 0
+
+        lib = SimpleNamespace(
+            dcmi_init=lambda: 0,
+            dcmi_get_card_id_device_id_from_logicid=resolve,
+            dcmi_get_device_hbm_info=read,
+            dcmi_get_device_resource_info=query,
+            dcmiv2_init=lambda: self.fail("A3 must use DCMI v1"),
+        )
+        with patch.object(storage.ctypes, "CDLL", return_value=lib):
+            return storage._HBMMonitor(list(devices))
+
+    @patch.object(storage.time, "sleep")
+    def test_dcmi_v2_waits_for_each_assigned_device(self, sleep):
+        # Baseline, teardown, one low reading, rebound, then two low readings.
+        samples = {6: iter([4825, 5593, 4835, 4824, 4835, 4834]), 4: iter([4822, 4822, 4832, 4833, 4831, 4832])}
+
+        def read(logical, info):
+            ctypes.cast(info, ctypes.POINTER(storage._HBMInfo))[0].memory_usage = next(samples[logical])
+            return 0
+
+        lib = SimpleNamespace(dcmi_init=lambda: -8255, dcmiv2_init=lambda: 0, dcmiv2_get_device_hbm_info=read)
+        with patch.object(storage.ctypes, "CDLL", return_value=lib):
+            monitor = storage._HBMMonitor([6, 4])
+        self.assertEqual(monitor.idle, [4825, 4822])
+        self.assertFalse(monitor._devices_empty())
+        monitor.wait_for_release()
+        self.assertEqual(sleep.call_count, 4)
+
+    def test_dcmi_v2_process_check_and_read_errors(self):
+        def query(logical, processes, count):
+            self.assertEqual(len(processes), 64)
+            ctypes.cast(count, ctypes.POINTER(ctypes.c_int))[0] = 0 if logical == 6 else busy
+            return 0 if logical == 6 else rc
+
+        lib = SimpleNamespace(
+            dcmiv2_init=lambda: 0,
+            dcmiv2_get_device_hbm_info=MagicMock(return_value=0),
+            dcmiv2_get_device_proc_mem_info=query,
+        )
+        with patch.object(storage.ctypes, "CDLL", return_value=lib):
+            monitor = storage._HBMMonitor([6, 4])
+        for busy, rc in [(1, 0), (0, -1), (0, 0)]:
+            with self.subTest(busy=busy, rc=rc):
+                self.assertEqual(monitor._devices_empty(), not busy and not rc)
+        lib.dcmiv2_get_device_hbm_info.return_value = -1
+        with self.assertRaisesRegex(RuntimeError, "Cannot read HBM"):
+            monitor.read()
+
+    def test_dcmi_init_errors(self):
+        for v1, v2 in [(-1, 0), (-8255, -1)]:
+            lib = SimpleNamespace(dcmi_init=MagicMock(return_value=v1), dcmiv2_init=MagicMock(return_value=v2))
+            with (
+                self.subTest(v1=v1, v2=v2),
+                patch.object(storage.ctypes, "CDLL", return_value=lib),
+                self.assertRaisesRegex(RuntimeError, "Cannot initialize DCMI"),
+            ):
+                storage._HBMMonitor([0])
+
     @patch.object(storage.time, "sleep")
     def test_transient_low_hbm_does_not_end_wait(self, sleep):
-        monitor = object.__new__(storage._HBMMonitor)
-        monitor.devices = [(0, 0), (0, 1)]
-        monitor.idle = [3100, 2800]
+        monitor = self.make_v1_monitor()
         samples = [[3100, 2803], [3100, 5300], [3107, 2803], [3104, 2804]]
         with patch.object(monitor, "read", side_effect=samples):
             monitor.wait_for_release()
@@ -30,18 +96,13 @@ class TestCheckpointExecutor(TestCase):
 
     @patch.object(storage.time, "sleep")
     def test_process_free_plateau_is_not_a_successful_hbm_check(self, sleep):
-        monitor = object.__new__(storage._HBMMonitor)
-        monitor.devices = [(4, 0), (4, 1)]
-        monitor.idle = [3100, 2800]
-        monitor.lib = MagicMock()
-
         def empty(card, chip, processes, count):
             self.assertEqual(len(processes), 64)
             ctypes.cast(count, ctypes.POINTER(ctypes.c_int))[0] = 0
             return 0
 
-        query = monitor.lib.dcmi_get_device_resource_info
-        query.side_effect = empty
+        query = MagicMock(side_effect=empty)
+        monitor = self.make_v1_monitor(query)
         # Negative changes on one die cannot offset usage on its peer.
         samples = [[3113, 2795]] * 4 + [[7000, 2800]] + [[3112, 2796]] * 5
         with patch.object(monitor, "read", side_effect=samples), patch.object(storage.logger, "warning") as warning:
@@ -53,17 +114,13 @@ class TestCheckpointExecutor(TestCase):
 
     @patch.object(storage.time, "sleep")
     def test_no_plateau_shortcut_on_busy_devices_or_missing_telemetry(self, sleep):
-        monitor = object.__new__(storage._HBMMonitor)
-        monitor.devices = [(4, 0), (4, 1)]
-        monitor.idle = [3100, 2800]
         for result, count in [(0, 1), (1, 0), (0, -1), (None, 0)]:
-            monitor.lib = MagicMock()
 
             def query(card, chip, processes, num, count=count, result=result):
                 ctypes.cast(num, ctypes.POINTER(ctypes.c_int))[0] = count
                 return result
 
-            monitor.lib.dcmi_get_device_resource_info = query if result is not None else None
+            monitor = self.make_v1_monitor(query if result is not None else None)
             samples = [[3107, 2806]] * 6 + [monitor.idle] * 2
             with patch.object(monitor, "read", side_effect=samples) as read:
                 monitor.wait_for_release()
@@ -71,9 +128,7 @@ class TestCheckpointExecutor(TestCase):
 
     @patch.object(storage.time, "sleep")
     def test_large_residual_keeps_deadline(self, sleep):
-        monitor = object.__new__(storage._HBMMonitor)
-        monitor.devices = [(4, 0)]
-        monitor.idle = [3100]
+        monitor = self.make_v1_monitor(devices=(8,))
         with (
             patch.object(monitor, "read", return_value=[3750]),
             patch.object(monitor, "_devices_empty", return_value=True) as empty,
