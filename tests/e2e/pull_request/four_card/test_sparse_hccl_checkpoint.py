@@ -237,6 +237,9 @@ def test_sparse_checkpoint_matches_native_dense(tmp_path, tp_size, dp_size, use_
         "mp",
         "--gpu-memory-utilization",
         "0.15",
+        # The tiny dense oracle needs a fixed cache budget, independent of other
+        # jobs releasing memory while the server starts.
+        *(["--kv-cache-memory-bytes", "67108864"] if use_load_plan else []),
         "--max-model-len",
         "128",
         "--max-num-seqs",

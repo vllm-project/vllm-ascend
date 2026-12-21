@@ -1,0 +1,8 @@
+pr: 27552
+entries:
+  - category: feature
+    text: >-
+      Users can now reuse a sparse HCCL load plan to update unquantized ND weights that
+      retain their checkpoint layout. Pass `use_load_plan=True` and parameter `metadata`
+      at trainer initialization and set `VLLM_RELOAD_MODE=direct` on the inference server.
+      The load plan is opt-in.
