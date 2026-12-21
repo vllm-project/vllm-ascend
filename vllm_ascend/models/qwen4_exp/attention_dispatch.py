@@ -173,7 +173,7 @@ def prepare_qsa_union_batches(
             cap_start = ((cap_start + 127) // 128) * 128
             words = cap_start + groups * kh
             staging = torch.empty(words, dtype=torch.int32, device="cpu")
-            staging[cap_start:].fill_(capacity)
+            staging[cap_start:].zero_()
         else:
             staging = torch.empty(cap_start, dtype=torch.int32, device="cpu")
         staging[:boundary_words].view(torch.int64).copy_(cu_q_cpu)
@@ -184,7 +184,7 @@ def prepare_qsa_union_batches(
         sparse_counts = packed[count_offset : count_offset + num_rows].view(1, num_rows)
         metadata = None
         if gbsa_metadata_config is not None:
-            # The metadata operator reads the index shape and the count values.
+            # Union schedules query groups with zero placeholder counts. Each layer supplies its actual counts to GBSA.
             capacity_idx = torch.empty((kh, groups, capacity), dtype=torch.int32, device=seq_lens.device)
             metadata = gbsa.generic_block_sparse_attention_metadata(
                 capacity_idx,

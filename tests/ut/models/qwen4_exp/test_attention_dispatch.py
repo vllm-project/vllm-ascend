@@ -240,8 +240,10 @@ def test_union_schedule_reuses_gbsa_metadata_config(builder, monkeypatch, spec, 
         return main.qsa_request_plan.prepared_union_batches[0].gbsa_metadata
 
     # Each step schedules its own groups, even when both layers reuse the same GBSA metadata configuration.
-    torch.testing.assert_close(prepare([9]), torch.tensor([[3, 3]], dtype=torch.int32))
-    torch.testing.assert_close(prepare([3, 17]), torch.full((1, 4), 5, dtype=torch.int32))
+    torch.testing.assert_close(prepare([9]), torch.zeros((1, 2), dtype=torch.int32))
+    assert schedule.call_args.args[0].shape == (1, 2, 3)
+    torch.testing.assert_close(prepare([3, 17]), torch.zeros((1, 4), dtype=torch.int32))
+    assert schedule.call_args.args[0].shape == (1, 4, 5)
     assert resolve.call_count == 2 and schedule.call_count == 2
     assert schedule.call_args.args[2:6] == (12, 1, 256, [8, 4])
     assert schedule.call_args.kwargs["layout_kv"] == layout
