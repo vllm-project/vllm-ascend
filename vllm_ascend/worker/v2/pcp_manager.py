@@ -861,7 +861,23 @@ class AscendPCPManager(PCPManager):
 
 
 class AscendPCPDecodeBalanceManager(AscendPCPManager):
-    """PCP manager that balances sharded decode requests using CPU work estimates."""
+    """Balance sharded PCP decode requests while preserving prefill partitioning.
+
+    Before graph dispatch, each PCP rank independently builds the same plan
+    from CPU metadata without an extra collective. The estimated attention work
+    for each decode request is its scheduled token count times its context length.
+    It assigns the heaviest decode requests first, preferring ranks with fewer
+    decode rows and breaking ties by the least estimated work.
+
+    Prefill chunks reserve rows and tokens on their original ranks. The planner
+    keeps round-robin placement unless the candidate fits the local buffers,
+    stays within the round-robin peak token count, and lowers peak decode work
+    to at most (1 + decode_balance_flatten_guard_tau) times the per-rank mean.
+
+    Graph dispatch uses the peak token count to size the batch. The manager
+    also checks that the planned rows fit the buffers and any full graph.
+    Batch partitioning reuses the same request owners and then clears the plan.
+    """
 
     # Maximum fractional excess over the mean attention work per rank.
     decode_balance_flatten_guard_tau: float = 0.10
