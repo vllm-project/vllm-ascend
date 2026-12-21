@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 
+from unittest.mock import patch
+
 import pytest
 import torch
 import torch_npu  # noqa: F401
@@ -8,23 +10,22 @@ import torch_npu  # noqa: F401
 from vllm_ascend.ops.triton.spec_decode import dflash2_grouped_conv as grouped_conv
 
 
-def _unexpected_fallback(*args):
-    pytest.fail("The standard BF16 draft layer should use the Ascend kernel.")
-
-
+@pytest.mark.parametrize("side", [0, 1])
 @pytest.mark.parametrize(
-    "batch,hidden,block_size,group_size,taps,side",
+    "batch,hidden,block_size,group_size,taps,expect_fallback",
     [
-        (0, 5120, 8, 16, 2, 0),
-        (1, 5120, 8, 16, 2, 0),
-        (32, 5120, 8, 16, 2, 1),
-        (3, 1024, 8, 16, 2, 0),
-        (2, 1536, 5, 32, 3, 1),  # Generic fallback.
+        (0, 5120, 8, 16, 2, False),
+        (1, 5120, 8, 16, 2, False),
+        (32, 5120, 8, 16, 2, False),
+        (3, 1024, 8, 16, 2, False),
+        (3, 5120, 4, 16, 2, False),
+        (3, 5120, 16, 16, 2, False),
+        (3, 5120, 32, 16, 2, False),
+        (2, 5120, 5, 16, 2, True),  # Unsupported query width.
+        (2, 1536, 8, 32, 3, True),  # Generic fallback.
     ],
 )
-def test_dflash2_grouped_conv(batch, hidden, block_size, group_size, taps, side, monkeypatch):
-    if hidden == 5120 and batch:
-        monkeypatch.setattr(grouped_conv, "upstream_grouped_conv", _unexpected_fallback)
+def test_dflash2_grouped_conv(batch, hidden, block_size, group_size, taps, side, expect_fallback):
     generator = torch.Generator().manual_seed(42)
     rows = batch * block_size
     groups = hidden // group_size
@@ -34,7 +35,9 @@ def test_dflash2_grouped_conv(batch, hidden, block_size, group_size, taps, side,
 
     # Slice on device to retain the model's row stride and the second side's storage offset.
     delta = projection.to("npu")[:, side]
-    actual = grouped_conv.dflash2_grouped_conv(x.to("npu"), delta, base.to("npu")[side], block_size, group_size)
+    with patch.object(grouped_conv, "upstream_grouped_conv", wraps=grouped_conv.upstream_grouped_conv) as fallback:
+        actual = grouped_conv.dflash2_grouped_conv(x.to("npu"), delta, base.to("npu")[side], block_size, group_size)
+    assert fallback.called == expect_fallback
 
     # Keep requests separate so the first token cannot read the previous request's tail.
     blocks = x.float().reshape(batch, block_size, hidden)
@@ -55,18 +58,19 @@ def test_dflash2_grouped_conv_inner_slices():
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
-def test_dflash2_grouped_conv_replay_request_boundary():
+@pytest.mark.parametrize("block_size", [4, 8, 16, 32])
+def test_dflash2_grouped_conv_replay_request_boundary(block_size):
     # With unit weights and zero delta the first row of request two must
     # equal its input even when the preceding request ends in NaNs.
-    x = torch.ones(16, 5120, device="npu", dtype=torch.bfloat16)
-    delta = torch.zeros(16, 2, 2, 320, device="npu", dtype=x.dtype)[:, 1]
+    x = torch.ones(2 * block_size, 5120, device="npu", dtype=torch.bfloat16)
+    delta = torch.zeros(2 * block_size, 2, 2, 320, device="npu", dtype=x.dtype)[:, 1]
     base = torch.ones(2, 5120, device="npu", dtype=x.dtype)
-    grouped_conv.dflash2_grouped_conv(x, delta, base, 8, 16)
+    grouped_conv.dflash2_grouped_conv(x, delta, base, block_size, 16)
     graph = torch.npu.NPUGraph()
     with torch.npu.graph(graph):
-        out = grouped_conv.dflash2_grouped_conv(x, delta, base, 8, 16)
-    x[7].fill_(float("nan"))
-    x[8].fill_(3)
+        out = grouped_conv.dflash2_grouped_conv(x, delta, base, block_size, 16)
+    x[block_size - 1].fill_(float("nan"))
+    x[block_size].fill_(3)
     graph.replay()
-    torch.testing.assert_close(out[8], x[8], atol=0, rtol=0)
-    torch.testing.assert_close(out[9], x[8] + x[9], atol=0, rtol=0)
+    torch.testing.assert_close(out[block_size], x[block_size], atol=0, rtol=0)
+    torch.testing.assert_close(out[block_size + 1], x[block_size] + x[block_size + 1], atol=0, rtol=0)

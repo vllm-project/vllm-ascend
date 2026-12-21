@@ -58,7 +58,7 @@ def _dflash2_grouped_conv_impl(
         base = base.contiguous()
 
     if not (
-        block_size == 8
+        block_size in (4, 8, 16, 32)
         and group_size == 16
         and hidden % _CHANNEL_TILE == 0
         and base.shape == (2, hidden)

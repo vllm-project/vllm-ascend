@@ -23,10 +23,11 @@ All parameters are required. Let `N` be the number of token rows, `H` the hidden
 ## Constraints
 
 - The standard Qwen DFlash2 decoder selects this operator on Ascend A2 and A3. MLA layers, other speculators and other devices keep their existing implementation.
-- Inputs reside on the same NPU. The optimized path requires BF16, two taps, a block size of 8, a group size of 16 and a hidden size divisible by 1,024. Other valid configurations use the upstream DFlash2 operator.
+- Inputs reside on the same NPU. The optimized path requires BF16, two taps, a group size of 16 and a hidden size divisible by 1,024.
+- Supported `block_size` values are 4, 8, 16 and 32. These correspond to 3, 7, 15 and 31 proposed tokens plus one anchor in standard Qwen DFlash2. The checkpoint must also support the chosen proposal length. Other valid configurations use the upstream DFlash2 operator.
 - Each request starts on a block boundary. Empty input returns an empty result without launching a kernel.
 - Selecting `projection[:, side]` preserves the original row stride and any storage offset. Only inputs with non-unit innermost stride need a contiguous copy.
-- The number of rows affects the launch grid only. The channel tile and tiles per row are compile-time constants. The operator has a fake implementation for graph capture.
+- The number of requests affects the launch grid only. The request width, channel tile and tiles per row are compile-time constants. Changing the request width selects a separate Triton specialization. The operator has a fake implementation for graph capture.
 - A previously compiled `dflash_head` can still reference the upstream operator. When upgrading in place, use a fresh `VLLM_CACHE_ROOT` and check that the profiler reports `_ascend_dflash2_grouped_conv_kernel`.
 
 ## Origin and Differences
