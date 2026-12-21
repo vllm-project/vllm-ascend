@@ -242,12 +242,7 @@ class FlashAttentionImpl(CacheOnlyAttentionImpl):
             from .flashmla import seed_cache
 
             seed_cache(layer, cache, meta, block_size)
-        if (
-            getattr(layer, "use_expanded_window_prefill", False)
-            and not full_graph
-            and snapshot is None
-            and block_size == 64
-        ):
+        if getattr(layer, "use_expanded_window_prefill", False) and not full_graph and snapshot is None:
             from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import attend_expanded_window
 
             value = attend_expanded_window(
@@ -258,6 +253,7 @@ class FlashAttentionImpl(CacheOnlyAttentionImpl):
                 layer.kv_b_proj.weight,
                 layer.learnable_sink_param,
                 layer.scale,
+                block_size=block_size,
                 projection_weights=layer._expanded_window_kv_projection,
             )
             if value is not None:
