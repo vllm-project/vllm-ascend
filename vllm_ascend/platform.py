@@ -992,7 +992,7 @@ class NPUPlatform(Platform):
             get_mrv2_in_profile_run,
             select_draft_moe_comm_routes,
             select_moe_comm_method,
-            use_cann_megamoe,
+            should_run_megamoe_for_batch,
         )
         from vllm_ascend.ops.fused_moe.moe_comm_method import get_moe_comm_method
         from vllm_ascend.quantization.utils import get_dynamic_mx_quant_scale_alg
@@ -1069,7 +1069,7 @@ class NPUPlatform(Platform):
         extras = {
             "moe_comm_type": moe_comm_type,
             "moe_comm_method": moe_comm_method,
-            "use_mega_moe": use_cann_megamoe(vllm_config),
+            "use_mega_moe": should_run_megamoe_for_batch(max_tokens_across_dp, vllm_config),
             "is_decode_only_node": _is_decode_only_node(vllm_config),
             "capturing": capturing,
             "mmrs_fusion": mmrs_fusion,
