@@ -205,7 +205,7 @@
 /vllm_ascend/worker/v2/spec_decode/pcp_utils.py @weiguihua2 @zhenwenqi2024 @pisceskkk @zhaochuang001 @li1how @wzx0726
 
 # scheduler
-/vllm_ascend/core @DavidJiang9
+/vllm_ascend/core @wei-yubo
 /vllm_ascend/core/recompute_scheduler.py @nwpu-zxr
 
 # kv cache

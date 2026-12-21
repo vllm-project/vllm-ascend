@@ -4,18 +4,17 @@ This page explains what runs on a pull request, how to read the results, and wha
 
 ## What runs on a pull request
 
-One workflow, [`pr_test.yaml`](https://github.com/vllm-project/vllm-ascend/blob/main/.github/workflows/pr_test.yaml) (`PR CI`), serves four modes; the trigger picks the mode and every mode writes its own per-suite commit status on the PR head SHA. The required `ci-gate` GitHub Actions check run is then computed by aggregating them.
+One workflow, [`pr_test.yaml`](https://github.com/vllm-project/vllm-ascend/blob/main/.github/workflows/pr_test.yaml) (`PR CI`), serves three modes; the trigger picks the mode and every mode writes its own per-suite commit status on the PR head SHA. The required `ci-gate` GitHub Actions check run is then computed by aggregating them.
 
 | Mode | When it runs | What it does | Status |
 | --- | --- | --- | --- |
 | `basic` | PR opened or reopened | The lightweight tier: PR title check, secret scan, lint hooks and mypy (`pre-commit`), advisory CodeQL (`codeql`), the coverage recommendation, test selection, and the selected unit tests on CPU (`unit-test`). | `ci-basic` |
-| `e2e` | `/ci run` | Runs whatever the PR's current labels authorize: the lightweight tier if `ci-basic` is not already green on this commit, plus the precise NPU E2E with `ready-precise`. Dispatches the `a5` and `main2main` modes when those labels are present. | `ci-e2e` |
-| `a5` | `/ci run` with `ready-a5` | The curated A5 tests, independently of the precise suite. | `ci-e2e-a5` |
+| `e2e` | `/ci run` | Runs whatever the PR's current labels authorize: the lightweight tier if `ci-basic` is not already green on this commit, plus the precise NPU E2E with `ready-precise`. Dispatches the `main2main` mode when that label is present. | `ci-e2e` |
 | `main2main` | `/ci run` with `main2main` | The full suite on both the verified vLLM main commit and the matched release tag. | `ci-e2e-main2main` |
-| `publish-suite-status` job (last step of `PR CI`) | After each PR CI mode's jobs finish | Packages the suite's verdict artifact; for dispatched modes (`e2e`, `a5`, `main2main`), writes the mode's own suite status and dispatches `ci-gate-evaluate` to `bot_ci_gate_status.yaml`. | `ci-e2e` / `ci-e2e-a5` / `ci-e2e-main2main` |
+| `publish-suite-status` job (last step of `PR CI`) | After each PR CI mode's jobs finish | Packages the suite's verdict artifact; for dispatched modes (`e2e`, `main2main`), writes the mode's own suite status and dispatches `ci-gate-evaluate` to `bot_ci_gate_status.yaml`. | `ci-e2e` / `ci-e2e-main2main` |
 | gate bot | After a `basic` run, a `ci-gate-evaluate` dispatch, or a review | `.github/workflows/bot_ci_gate_status.yaml` is the single writer of the required `ci-gate` GitHub Actions check run (via `GITHUB_TOKEN` `checks: write`): it publishes `ci-basic` for `basic` runs (fork PR runs have no secrets to write it themselves), and runs `ci_gate_status.py` for `basic` runs, review signals, and `ci-gate-evaluate` dispatches (from `publish-suite-status`, `/ci skip`, `/ci ignore-owner`, and the nightly-result bot). | `ci-basic` / `ci-gate` |
 
-Modes run in isolated concurrency groups, so an A5 dispatch never cancels a precise run in flight; the per-suite statuses are what prevents one suite's result from being overwritten by another's.
+Modes run in isolated concurrency groups, so one mode's run never cancels another in flight; the per-suite statuses are what prevents one suite's result from being overwritten by another's.
 
 The last row matters most for you. `ci-gate` is the status that blocks or allows the merge, and it fails when a required suite failed or when something is still missing, such as a test label or an owner approval.
 
@@ -27,7 +26,7 @@ The repository does not run the full test suite on every pull request. The NPU r
 
 The lightweight tier (`basic` mode) runs when a pull request is opened or reopened. A push does not start anything, because an intermediate commit would otherwise occupy the NPU runners: the new commit simply has no `ci-gate` status yet, so the pull request stays blocked until someone comments `/ci run` (or the pull request is reopened), which tests the latest commit for the scopes its current labels authorize.
 
-Labels authorize scopes but never trigger runs by themselves: after a maintainer adds `ready-precise`, `ready-a5` or `main2main`, someone comments `/ci run` to execute the newly authorized suite. Adding any other label starts nothing.
+Labels authorize scopes but never trigger runs by themselves: after a maintainer adds `ready-precise` or `main2main`, someone comments `/ci run` to execute the newly authorized suite. Adding any other label starts nothing.
 
 Which suites `/ci run` executes is decided by the labels and by the changed paths.
 
@@ -35,7 +34,6 @@ Which suites `/ci run` executes is decided by the labels and by the changed path
 | --- | --- |
 | no run-enabling label | The lightweight tier only (skipped when `ci-basic` is already green on this commit). Source changes are reported by the gate as "needs `ready-precise`". |
 | `ready-precise` | The lightweight tier plus the tests that cover the changed lines and every test file the pull request adds or changes. |
-| `ready-a5` | Additionally dispatches the `a5` mode (curated A5 suite). On its own it does not start the recommended E2E suite. |
 | `main2main` | Dispatches the `main2main` mode instead of the precise suite: the full suite, once against the verified vLLM main commit and once against the matched release tag. |
 | A change that only touches the test selection or execution pipeline logic, for example `select_tests.py` | The smoke pair from `curated_tests.smoke`: one unit test and one E2E test, proving the machinery end to end. The E2E part still waits for a label. |
 | A change that touches both the pipeline and source files, for example `requirements.txt` | The recommendation, with the CPU unit tests forced in as a fallback so the dependency change cannot merge with zero tests run. |
@@ -107,7 +105,7 @@ python3 .github/workflows/scripts/select_tests.py \
 
 ## Reading the results
 
-- **Suite statuses and `ci-gate` check run.** Each suite mode posts one commit status on the tested commit (`ci-basic`, `ci-e2e`, `ci-e2e-a5`, `ci-e2e-main2main`), and `ci-gate` — the aggregated GitHub Actions check run — decides whether the pull request can merge. All of them appear in the PR's Checks tab.
+- **Suite statuses and `ci-gate` check run.** Each suite mode posts one commit status on the tested commit (`ci-basic`, `ci-e2e`, `ci-e2e-main2main`), and `ci-gate` — the aggregated GitHub Actions check run — decides whether the pull request can merge. All of them appear in the PR's Checks tab.
 - **Gate comment.** When the gate fails or is pending, a bot posts one comment headed `ci-gate: failure` (or `pending`). It lists every reason: a failed suite, a missing test label, or files that wait for an owner approval. The comment is updated in place after each evaluation, and its header states the commit it describes and the time of that evaluation (UTC+8), so a stale verdict is visible as such. When the gate passes, it flips to a `success` note. Read this comment first.
 - **Coverage comment.** After the tests, a bot posts the lines of your change that the tests did not cover.
 - **Job logs.** Open the failed workflow run in the Checks tab for the log of the failing job.

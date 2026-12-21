@@ -832,7 +832,7 @@ class BaseKVPoolScheduler(ABC):
                 BoundaryPut(group, block, boundary)
                 for group, block, boundary in entries
                 if group in coord.mamba_group_ids
-                and block > 0
+                and block != NULL_BLOCK_ID
                 and boundary <= (tracker.prefill_end_tokens or tracker.num_prompt_tokens or 0)
             ]
             if not accepted:

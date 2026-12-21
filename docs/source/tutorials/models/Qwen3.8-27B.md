@@ -499,7 +499,7 @@ This example deploys **3P1D on one 16-NPU Atlas 800I A3 host** with the `Qwen3.8
 | Prefill P2    | 12,13            | 2  | 1  | 8083      | 58030            | 2           |
 | Decode D0     | 14,15            | 2  | 1  | 8088      | 58080            | 7           |
 
-We recommend using Mooncake for deployment. Refer to [Mooncake](../features/pd_disaggregation_mooncake_multi_node.md) for the general PD disaggregation workflow. This example uses `MooncakeConnectorV1` with the standard Pull proxy in [Section 5.4](#54-request-forwarding).
+We recommend using Mooncake for deployment. Refer to [Mooncake](../features/pd_disaggregation_mooncake_multi_node.md) for the general PD disaggregation workflow. This example uses `MooncakeConnectorV2` with the standard Pull proxy in [Section 5.4](#54-request-forwarding).
 
 #### 5.2.1 Prefill Service Group
 
@@ -546,10 +546,9 @@ vllm serve "${MODEL_PATH}" \
     --kv-cache-dtype int8 \
     --served-model-name "qwen3.8" \
     --max-model-len 262144 \
-    --max-num-batched-tokens 66000 \
-    --max-num-seqs 8 \
+    --max-num-batched-tokens 16384 \
+    --max-num-seqs 32 \
     --gpu-memory-utilization 0.9 \
-    --dtype bfloat16 \
     --enforce-eager \
     --no-enable-prefix-caching \
     --trust-remote-code \
@@ -558,7 +557,7 @@ vllm serve "${MODEL_PATH}" \
     --speculative-config '{"method": "mtp", "num_speculative_tokens": 3}' \
     --additional-config '{"enable_cpu_binding": true, "enable_flashcomm1": true}' \
     --kv-transfer-config '{
-        "kv_connector": "MooncakeConnectorV1",
+        "kv_connector": "MooncakeConnectorV2",
         "kv_buffer_device": "npu",
         "kv_role": "kv_producer",
         "kv_port": "58010",
@@ -630,7 +629,7 @@ vllm serve "${MODEL_PATH}" \
     --speculative-config '{"method": "mtp", "num_speculative_tokens": 3}' \
     --additional-config '{"enable_cpu_binding": true, "enable_flashcomm1": true, "scheduler_config": {"recompute_scheduler_enable": true}}' \
     --kv-transfer-config '{
-        "kv_connector": "MooncakeConnectorV1",
+        "kv_connector": "MooncakeConnectorV2",
         "kv_buffer_device": "npu",
         "kv_role": "kv_consumer",
         "kv_port": "58080",
@@ -691,7 +690,7 @@ The P:D group ratio and the parameter values in the two scripts should be adapte
 - `--distributed-executor-backend mp` runs the local workers as separate processes, and `--no-disable-hybrid-kv-cache-manager` keeps the hybrid KV cache manager enabled: it manages the Gated DeltaNet recurrent state and the full-attention KV cache in one place for this hybrid-attention model.
 
 - The P:D group ratio follows the workload. Workloads dominated by long, uncached inputs (e.g., long-context summarization over unique documents) need more Prefill groups; workloads with a high prefix-cache hit rate spend most wall time in decode and shift capacity toward Decode (e.g., 1P2D).
-- On Prefill, `--max-num-batched-tokens` should be no smaller than the effective uncached input length (within the HBM activation budget), so a prompt is prefilled in a single chunk instead of being split into multiple rounds. The example uses `66000` for a 64K-token 0%-cache-hit input budget; scale it down when prefix caching absorbs most of the input, because a cold request of the full length can transiently exceed the activation budget and cause OOM.
+- On Prefill, `--max-num-batched-tokens` bounds the tokens prefilled per round; a longer prompt is split into multiple rounds. The example uses `16384`, unified with the other PD recipes in this tutorial. Scale it up within the HBM activation budget when a prompt should be prefilled in a single round; a cold request of the full length can transiently exceed the activation budget and cause OOM.
 - `--max-num-seqs` on Prefill bounds concurrent prefill batches per group. Keep it small for long-input workloads so each chunk gets the full HBM activation budget; larger values are reasonable for short inputs.
 - Qwen3.8-27B is a hybrid-attention model: only 16 of 64 layers use full attention, and the other 48 Gated DeltaNet layers carry a recurrent state. To enable prefix caching in PD mode, replace `--no-enable-prefix-caching` with `--enable-prefix-caching` on P and D, and keep the choice identical on both roles; the recurrent-state cache is aligned with the KV blocks automatically, no extra flag is needed.
 - The FLA Ascend C prefill kernel for the linear-attention layers is enabled automatically on hardware profiles that support it, so no extra configuration is needed for prefill throughput.
@@ -747,21 +746,21 @@ vllm serve "${MODEL_PATH}" \
     --data-parallel-size 1 \
     --tensor-parallel-size 2 \
     --max-model-len 262144 \
-    --max-num-batched-tokens 131072 \
-    --max-num-seqs 1 \
+    --max-num-batched-tokens 16384 \
+    --max-num-seqs 32 \
     --gpu-memory-utilization 0.90 \
     --enforce-eager \
     --enable-prefix-caching \
     --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":4}' \
     --trust-remote-code --async-scheduling \
     --allowed-local-media-path / \
-    --quantization ascend --dtype bfloat16 \
+    --quantization ascend \
     --mm-processor-cache-gb 0 --mm-encoder-tp-mode data --mm-processor-cache-type shm \
     --additional-config '{"enable_cpu_binding":true,"gdn_prefill_backend":"fla_npu"}' \
     --distributed-executor-backend mp \
     --no-disable-hybrid-kv-cache-manager \
     --kv-transfer-config '{
-  "kv_connector": "MooncakeConnectorV1",
+  "kv_connector": "MooncakeConnectorV2",
   "kv_buffer_device": "npu",
   "kv_role": "kv_producer",
   "kv_port": "58010",
@@ -831,7 +830,7 @@ vllm serve "${MODEL_PATH}" \
     --distributed-executor-backend mp \
     --no-disable-hybrid-kv-cache-manager \
     --kv-transfer-config '{
-  "kv_connector": "MooncakeConnectorV1",
+  "kv_connector": "MooncakeConnectorV2",
   "kv_buffer_device": "npu",
   "kv_role": "kv_consumer",
   "kv_port": "58080",
@@ -877,7 +876,7 @@ Send client requests to `http://<HOST_IP>:8199`.
 
 - `VLLM_ASCEND_ENABLE_FLASHCOMM1=1` is exported on both roles to enable the FlashComm communication optimization for TP2 groups. It is equivalent to `--additional-config '{"enable_flashcomm1": true}'` and enables sequence parallelism for dense Qwen3-family checkpoints, which reduces tensor-parallel communication for this dense model.
 - `--async-scheduling` and `--distributed-executor-backend mp` are used on both roles (the A3 example does not set them).
-- Prefill uses `--max-num-batched-tokens 131072` with `--max-num-seqs 1`, so a 128K prompt is prefilled in a single chunk with the full HBM activation budget of the TP2 group; a longer prompt, up to the 262144-token context, is split into multiple rounds. Both roles use the same `--max-model-len 262144`.
+- Prefill uses `--max-num-batched-tokens 16384` with `--max-num-seqs 32`, unified with the other PD recipes in this tutorial. Both roles use the same `--max-model-len 262144`.
 - Decode uses `--max-num-seqs 12` with `cudagraph_capture_sizes` stepping by 5 up to 160 (plus 180 and 200 for headroom): each capture size is a multiple of `num_speculative_tokens + 1 = 5`. The A3 example uses `num_speculative_tokens = 3` with 4-multiples instead.
 - `HCCL_NPU_SOCKET_PORT_RANGE` pins the HCCL socket port range per role (`61400-61499` for Prefill and `61500-61599` for Decode) so that concurrent P and D launches on the same host do not contend for ports; adjust the ranges when running multiple PD deployments on one host.
 
@@ -947,11 +946,11 @@ vllm serve "${MODEL_PATH}" \
     --mm-processor-cache-gb 3 \
     --mm-encoder-tp-mode data \
     --mm-processor-cache-type shm \
-    --additional-config '{"enable_cpu_binding": true}' \
+    --additional-config '{"enable_cpu_binding": true, "enable_flashcomm1": true}' \
     --distributed-executor-backend mp \
     --no-disable-hybrid-kv-cache-manager \
     --kv-transfer-config '{
-        "kv_connector": "MooncakeConnectorV1",
+        "kv_connector": "MooncakeConnectorV2",
         "kv_buffer_device": "npu",
         "kv_role": "kv_producer",
         "kv_port": "58010",
@@ -1010,12 +1009,12 @@ vllm serve "${MODEL_PATH}" \
     --mm-processor-cache-gb 3 \
     --mm-encoder-tp-mode data \
     --mm-processor-cache-type shm \
-    --compilation-config '{"cudagraph_capture_sizes": [4,8,12,16,20,24,28,32,36,40,44,48,52,56,60,64,68,72,76,80,84,88,92,96,100,104,108,112,116,120,124,128,132,136,140,144,148,152,156,160,164,168,172,176,180,184,188,192,196,200,204,208,212,216,220,224,228,232,236,240,244,248,252,256], "cudagraph_mode": "FULL_DECODE_ONLY"}' \
+    --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
     --additional-config '{"enable_cpu_binding": true, "scheduler_config": {"recompute_scheduler_enable": true}}' \
     --distributed-executor-backend mp \
     --no-disable-hybrid-kv-cache-manager \
     --kv-transfer-config '{
-        "kv_connector": "MooncakeConnectorV1",
+        "kv_connector": "MooncakeConnectorV2",
         "kv_buffer_device": "npu",
         "kv_role": "kv_consumer",
         "kv_port": "58080",
@@ -1076,7 +1075,7 @@ Use the proxy paired with the actual connector, rather than choosing it by hardw
 
 | Connector | Request Order | Proxy | Scope |
 | --------- | ------------- | ----- | ----- |
-| `MooncakeConnectorV1` | Proxy calls P, then D; D pulls KV | `load_balance_proxy_server_example.py` | A3, A2, and 950PR&950DT PD recipes in [Section 5.2](#52-prefill-decode-disaggregation-atlas-800i-a3), [Section 5.2.4](#524-prefill-decode-disaggregation-atlas-800i-a2), and [Section 5.3](#53-prefill-decode-disaggregation-950pr950dt-products) |
+| `MooncakeConnectorV2` | Proxy calls P, then D; D pulls KV | `load_balance_proxy_server_example.py` | A3, A2, and 950PR&950DT PD recipes in [Section 5.2](#52-prefill-decode-disaggregation-atlas-800i-a3), [Section 5.2.4](#524-prefill-decode-disaggregation-atlas-800i-a2), and [Section 5.3](#53-prefill-decode-disaggregation-950pr950dt-products) |
 
 Do not use a DP RPC port or a Mooncake KV-transfer port as a proxy backend. If requests reach the proxy but return no output, verify the P and D `/health` endpoints from the proxy host, confirm that the configured backend addresses exactly match each service's `--host` and HTTP port, and then run the end-to-end checks in [Section 6](#6-functional-verification).
 
