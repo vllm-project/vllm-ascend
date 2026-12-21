@@ -14,7 +14,7 @@ from vllm_ascend.distributed.eplb.policy.stair import StairEplbPolicy
 class TestStairBoundedPlanning(unittest.TestCase):
     def _plan(self, current, loads, limit=1, cross_limit=0, counts=None):
         # All ranks belong to the same node, so even C=0 permits local transfers.
-        nodes = np.full(len(current), 3, dtype=np.int64)
+        nodes: np.ndarray = np.full(len(current), 3, dtype=np.int64)
         samples = np.atleast_2d(loads)[:, None, :]
         original = current.copy()
         plan = StairEplbPolicy.plan_rebalance(
@@ -32,6 +32,7 @@ class TestStairBoundedPlanning(unittest.TestCase):
         remote = src != np.arange(len(current))[:, None]
         self.assertLessEqual(remote.sum(axis=1).max(), limit)
         self.assertLessEqual(np.bincount(src[remote], minlength=len(current)).max(), limit)
+        assert plan.imbalance_ratios is not None
         before, p95, after, predicted_p95 = plan.imbalance_ratios[0]
         self.assertLessEqual(after, before + 1e-12)
         self.assertLessEqual(predicted_p95, p95 + 1e-12)
@@ -67,6 +68,7 @@ class TestStairBoundedPlanning(unittest.TestCase):
         changed = np.isfinite(plan.predicted_mean_ratios)
         np.testing.assert_array_equal(changed, [False, False, True, False, False])
         np.testing.assert_array_equal(plan.rank_expert_ids[~changed], current[~changed])
+        assert plan.imbalance_ratios is not None
         np.testing.assert_array_equal(plan.imbalance_ratios[~changed, :2], plan.imbalance_ratios[~changed, 2:])
         self.assertLess(plan.imbalance_ratios[2, 2], plan.imbalance_ratios[2, 0])
 
@@ -78,7 +80,7 @@ class TestStairBoundedPlanning(unittest.TestCase):
 
     def test_tied_swaps_keep_pair_and_slot_order_across_passes(self):
         current = np.arange(20).reshape(5, 4)
-        loads = np.repeat([8, 8, 0, 0, 4], 4)
+        loads: np.ndarray = np.repeat([8, 8, 0, 0, 4], 4)
         plan, _ = self._plan(current, loads, limit=2)
 
         # Pair 0 with 2 and 1 with 3. The second pass must skip the exchanged first slot.
@@ -110,7 +112,7 @@ class TestStairBoundedPlanning(unittest.TestCase):
             with self.subTest(pairs=pairs):
                 hot, zero, spare, first, second = np.arange(5 * pairs).reshape(5, pairs)
                 current = np.vstack((np.column_stack((hot, zero, spare)), np.column_stack((first, second, spare))))
-                loads = np.repeat([12, 0, 0, 3, 3], pairs)
+                loads: np.ndarray = np.repeat([12, 0, 0, 3, 3], pairs)
                 plan, remote = self._plan(current, loads)
                 copies = np.bincount(plan.rank_expert_ids.ravel())
                 np.testing.assert_array_equal(copies[hot], 2)
@@ -139,7 +141,7 @@ class TestStairBoundedPlanning(unittest.TestCase):
         for ranks, width, extras in ((5, 6, 3), (8, 7, 16), (4, 6, 8)):
             experts = ranks * width - extras
             for case in range(3):
-                current = np.arange(ranks * width).reshape(ranks, width) % experts
+                current: np.ndarray = np.arange(ranks * width).reshape(ranks, width) % experts
                 for rank in current:
                     rng.shuffle(rank)
                 counts = rng.integers(1, 9, size=9)
@@ -149,11 +151,9 @@ class TestStairBoundedPlanning(unittest.TestCase):
                 previous = np.inf
                 for limit in (1, 2, 3, 5):
                     with self.subTest(ranks=ranks, case=case, limit=limit):
-                        reference = None
-                        for cross_limit in (0, 2, -1):
+                        reference, _ = self._plan(current, sums, limit, cross_limit=0, counts=counts)
+                        for cross_limit in (2, -1):
                             plan, _ = self._plan(current, sums, limit, cross_limit, counts)
-                            if reference is None:
-                                reference = plan
                             for name in ("rank_expert_ids", "source_rank_ids", "source_slot_ids", "imbalance_ratios"):
                                 np.testing.assert_array_equal(getattr(plan, name), getattr(reference, name))
                         score = reference.imbalance_ratios[0, 2]
@@ -217,7 +217,7 @@ class TestStairSingleNodeSources(unittest.TestCase):
     def test_many_demands_do_not_need_one_stack_frame_each(self):
         for distinct in (8, 16):
             with self.subTest(distinct=distinct):
-                current = np.arange(16 * 70).reshape(16, 70) % (distinct * 70)
+                current: np.ndarray = np.arange(16 * 70).reshape(16, 70) % (distinct * 70)
                 sources = self._assign(current, np.roll(current, 1, axis=0), 70)
                 # Send from each lower-numbered rank until it has exhausted its budget.
                 expected = np.roll(np.arange(16).reshape(-1, distinct), 1, axis=1).ravel()
@@ -254,6 +254,7 @@ class TestStairSingleNodeSources(unittest.TestCase):
             result = StairEplbPolicy._migration_sources(
                 current, target, 1, 0, [[0, 1], [2], [3]], np.array([0, 1, 1, 0])
             )
+            assert result is not None
             np.testing.assert_array_equal(result[:, 0], [-1, -1, 1, 0])
 
     def test_lpt_placement_discards_infeasible_incoming_demand(self):
@@ -272,5 +273,5 @@ class TestStairSingleNodeSources(unittest.TestCase):
             backtrack_limit=0,
         )
 
-        self.assertIsNotNone(placement)
+        assert placement is not None
         np.testing.assert_array_equal(placement.rank_expert_ids, [[3, 1], [2, 5], [4, 0]])
