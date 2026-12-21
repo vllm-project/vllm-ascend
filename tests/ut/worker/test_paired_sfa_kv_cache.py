@@ -88,7 +88,6 @@ def make_paired_cache(config, scale_dtype, with_draft=True, local_layers=None, d
                 dtype=dtype,
                 kv_lora_rank=512,
                 qk_rope_head_dim=64,
-                mla_cache_layout="component_major",
                 contiguous_cache_components=False,
                 is_draft=True,
                 non_causal_multi_token_decode=True,

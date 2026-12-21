@@ -23,7 +23,7 @@ from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.dsa_v1 import AscendDSABackend
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
 from vllm_ascend.attention.indexer_kpool import AscendIndexerKPoolBackend, AscendIndexerKPoolTailBackend
-from vllm_ascend.attention.mla_v1 import AscendMLAAttention, AscendMLABackend
+from vllm_ascend.attention.mla_v1 import AscendFlashMLABackend, AscendMLAAttention, AscendMLABackend
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend
 from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
@@ -370,8 +370,8 @@ def test_glm_mla_draft_with_split_blocks_and_replicated_indexer(replicas, flashm
     )
     draft = AscendMLAAttention.__new__(AscendMLAAttention)
     torch.nn.Module.__init__(draft)
-    draft.impl = SimpleNamespace(use_flashmla=flashmla)
-    draft.attn_backend = AscendMLABackend
+    draft.impl = SimpleNamespace()
+    draft.attn_backend = AscendFlashMLABackend if flashmla else AscendMLABackend
     draft.kv_sharing_target_layer_name = None
     draft.num_heads = 12
     draft.kv_lora_rank = 512

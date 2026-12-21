@@ -18,6 +18,7 @@ from tests.ut.base import TestBase
 from vllm_ascend.ascend_config import init_ascend_config
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.mla_v1 import (
+    AscendFlashMLAImpl,
     AscendMLABackend,
     AscendMLAImpl,
     AscendMLAMetadata,
@@ -25,6 +26,7 @@ from vllm_ascend.attention.mla_v1 import (
     AscendMLAPrefillMetadata,
     DecodeMLAPreprocessResult,
     MLAParamProvider,
+    MLAQuantization,
     _mla_nope_zero_rope,
 )
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata, PreprocessType, mark_fused_preprocess_weights
@@ -216,11 +218,11 @@ def test_mxfp8_mla_fused_preprocess_owns_nz_conversion(
         ),
         patch("vllm_ascend.attention.mla_v1.enabling_mlapo", return_value=enable_mlapo),
         patch("vllm_ascend.attention.mla_v1.enable_fa_quant", return_value=fa_quant_layer),
-        patch.object(AscendMLAImpl, "_can_use_quant_flashmla", return_value=fa_quant_layer),
         patch("vllm_ascend.utils._should_trans_nz", return_value=True),
         patch("torch_npu.npu_format_cast", side_effect=lambda weight, fmt, **kwargs: weight.clone()) as cast,
     ):
-        impl = AscendMLAImpl(
+        impl_cls = AscendFlashMLAImpl if fa_quant_layer else AscendMLAImpl
+        impl = impl_cls(
             num_heads=2,
             head_size=64,
             scale=1.0,
@@ -1633,7 +1635,6 @@ class TestAscendMLAImpl(TestBase):
         with (
             patch("vllm_ascend.attention.mla_v1.get_current_vllm_config", return_value=config),
             patch("vllm_ascend.attention.mla_v1.enable_fa_quant", return_value=True) as fa_quant,
-            patch.object(AscendMLAImpl, "_can_use_quant_flashmla", return_value=False) as supported,
         ):
             for tag in ("backbone", "dspark_head"):
                 with (
@@ -1642,16 +1643,20 @@ class TestAscendMLAImpl(TestBase):
                     self.assertRaisesRegex(ValueError, "require QuantFlashMLA"),
                 ):
                     self._rebuild_impl()
-            supported.return_value = True
             with set_model_tag("dspark_head"):
-                self.assertTrue(self._rebuild_impl().use_flashmla)
-            supported.return_value = False
+                self.assertTrue(self._rebuild_impl(AscendFlashMLAImpl).use_quant_flashmla)
             fa_quant.return_value = False
             self.assertFalse(self._rebuild_impl().use_quant_flashmla)
 
-    def _rebuild_impl(self, *, use_mla_rope=True):
+            resolved = MLAQuantization(fa_quant_layer=True, dtype=torch.float8_e4m3fn, is_k3_dspark_draft=True)
+            with self.assertRaisesRegex(ValueError, "require QuantFlashMLA"):
+                self._rebuild_impl(mla_quantization=resolved)
+            self.assertTrue(self._rebuild_impl(AscendFlashMLAImpl, mla_quantization=resolved).use_quant_flashmla)
+
+    def _rebuild_impl(self, impl_cls=AscendMLAImpl, *, mla_quantization=None, use_mla_rope=True):
         """Rebuild the impl from ``setUp`` so tests can tweak projection kwargs."""
-        return AscendMLAImpl(
+        return impl_cls(
+            mla_quantization=mla_quantization,
             num_heads=self.impl.num_heads,
             head_size=self.impl.head_size,
             scale=self.impl.scale,

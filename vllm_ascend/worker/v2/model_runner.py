@@ -76,7 +76,7 @@ from vllm_ascend.ascend_forward_context import (
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.flashmla import prepare_flashmla_batch_req_state, target_attn_groups_without_draft_flashmla
-from vllm_ascend.attention.mla_v1 import AscendMLABackend
+from vllm_ascend.attention.mla_v1 import AscendMLABackendBase
 from vllm_ascend.attention.mxfp_v_scale import MXFPScalePages
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
@@ -198,9 +198,7 @@ class NPUModelRunner(GPUModelRunner):
         self.sparse_kv_offload_manager = None
         self.kvpp = KVPPRuntime()
         self._cow_page_views: dict[int, tuple[tuple[int, ...], list[torch.Tensor]]] = {}
-        # Adaptive verification uses this flag to apply FIA-specific query
-        # boundary and sequence length padding during FULL graph execution.
-        self.use_fia = False
+        self.needs_adaptive_host_lengths = False
         self._target_uses_flashmla = False
         # #56492: inherited dummy runs inspect this even on non-VMM platforms.
         self.extensible_kv_cache = None
@@ -524,6 +522,16 @@ class NPUModelRunner(GPUModelRunner):
                 kv_cache_allocation_context=kv_cache_allocation_context,
             )
 
+    def _target_needs_adaptive_host_lengths(self, draft_layer_names: set[str]) -> bool:
+        # FIA and both dense MLA builders read host query boundaries after
+        # draft compaction. Draft-only groups prepare their own metadata.
+        return any(
+            (group.backend is AscendAttentionBackend or issubclass(group.backend, AscendMLABackendBase))
+            and any(name not in draft_layer_names for name in group.layer_names)
+            for groups in self.attn_groups
+            for group in groups
+        )
+
     def _has_target_flashmla_attention(self) -> bool:
         # Draft attention has its own graph dispatch. Only target layers may
         # restrict target batches containing decode-like PD prompt tails.
@@ -662,19 +670,12 @@ class NPUModelRunner(GPUModelRunner):
 
         self.initialize_spec_cpu_length_sync()
 
-        # Only target-model layers determine whether FIA is in use. This flag
-        # is used for adaptive verification handling.
         draft_layer_names: set[str] = getattr(self.speculator, "draft_attn_layer_names", set())
         # The speculator owns separate builders and graph buffers for these
         # layers. Building them with target lengths submits unused schedules.
         if draft_layer_names:
             self.attn_groups = target_attn_groups_without_draft_flashmla(self.attn_groups, draft_layer_names)
-        self.use_fia = any(
-            (group.backend is AscendAttentionBackend or group.backend is AscendMLABackend)
-            and any(layer_name not in draft_layer_names for layer_name in group.layer_names)
-            for groups in self.attn_groups
-            for group in groups
-        )
+        self.needs_adaptive_host_lengths = self._target_needs_adaptive_host_lengths(draft_layer_names)
 
         self.kvpp = KVPPRuntime.create_from_kv_cache(
             vllm_config=self.vllm_config,
@@ -1190,9 +1191,8 @@ class NPUModelRunner(GPUModelRunner):
                 batch_desc.cg_mode,
             )
 
-            # Non-fia backends skip padding query boundary when using adaptive verification
-            if self.use_fia:
-                self._sync_adaptive_fia_query_start_loc(
+            if self.needs_adaptive_host_lengths:
+                self._sync_adaptive_query_start_loc(
                     query_start_loc_np,
                     query_start_loc,
                     num_reqs,
@@ -1200,9 +1200,9 @@ class NPUModelRunner(GPUModelRunner):
                     total_num_draft_tokens,
                 )
 
-        if self.use_fia and adaptive_verification_manager:
+        if self.needs_adaptive_host_lengths and adaptive_verification_manager:
             if batch_desc.cg_mode == CUDAGraphMode.FULL:
-                query_start_loc_np, num_reqs_padded = self._pad_adaptive_query_start_loc_for_fia(
+                query_start_loc_np, num_reqs_padded = self._pad_adaptive_query_start_loc(
                     num_tokens_after_padding,
                     num_reqs_padded,
                     num_reqs,
@@ -1245,7 +1245,7 @@ class NPUModelRunner(GPUModelRunner):
             self.input_buffers.seq_lens,
         )
         seq_lens = self.input_buffers.seq_lens[:num_reqs_padded]
-        if adaptive_verification_active and self.use_fia:
+        if adaptive_verification_active and self.needs_adaptive_host_lengths:
             self.input_buffers.seq_lens_np[:num_reqs] = seq_lens[:num_reqs].cpu().numpy()
 
         # Pad for full CUDA graph mode.
@@ -1827,7 +1827,7 @@ class NPUModelRunner(GPUModelRunner):
         )
 
     @staticmethod
-    def _sync_adaptive_fia_query_start_loc(
+    def _sync_adaptive_query_start_loc(
         query_start_loc_np: np.ndarray,
         query_start_loc: torch.Tensor,
         num_reqs: int,
@@ -1840,7 +1840,7 @@ class NPUModelRunner(GPUModelRunner):
             query_start_loc_np[: num_reqs + 1] = query_start_loc[: num_reqs + 1].cpu().numpy()
         query_start_loc_np[num_reqs + 1 :] = int(query_start_loc_np[num_reqs])
 
-    def _pad_adaptive_query_start_loc_for_fia(
+    def _pad_adaptive_query_start_loc(
         self,
         num_tokens_padded: int,
         num_reqs_padded: int,
