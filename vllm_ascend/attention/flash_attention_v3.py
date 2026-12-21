@@ -115,6 +115,9 @@ class AscendFlashAttentionBackend(AttentionBackend):
         return AscendFlashAttentionMetadataBuilder
 
 
+_SchedulerSpec = tuple[int, int, int, torch.dtype, float, float, int | None]
+
+
 @dataclass
 class AscendFlashAttentionMetadata(AttentionMetadata):
     num_actual_tokens: int
@@ -131,13 +134,13 @@ class AscendFlashAttentionMetadata(AttentionMetadata):
     # spec -> tiling tensor consumed by each layer's forward. In graph mode this
     # aliases the builder's cache dictionary for the current graph_key; eager
     # execution owns a fresh dictionary. This field only references tiling storage.
-    scheduler_metadata: dict[tuple, torch.Tensor] = field(default_factory=dict)
+    scheduler_metadata: dict[_SchedulerSpec, torch.Tensor] = field(default_factory=dict)
 
 
 _FA3_WARMUP_KEYS: set[tuple] = set()
 
 
-def _initialize_fa3_scheduler(device: torch.device, scheduler_specs: set[tuple], block_size: int) -> None:
+def _initialize_fa3_scheduler(device: torch.device, scheduler_specs: set[_SchedulerSpec], block_size: int) -> None:
     """Initialize generic FA3 registration on the caller-validated NPU device.
 
     Registration belongs to the FA3 backend, irrespective of the model or
@@ -203,7 +206,7 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
             self.capture_query_len = 1 + (speculative.num_speculative_tokens if speculative else 0)
         self.block_size = kv_cache_spec.block_size
         # Deduplicate layer parameters so identical layers share one tiling call.
-        self.scheduler_specs = set()
+        self.scheduler_specs: set[_SchedulerSpec] = set()
         for name in layer_names:
             impl = vllm_config.compilation_config.static_forward_context[name].impl
             # Builders receive the worker allocation config after layout RPC.
@@ -230,7 +233,7 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
         # scheduler_metadata[spec] updates scheduler_buffers[graph_key][spec].
         # Retain these tensors across builds and copy new tiling into them to
         # preserve the device addresses recorded by graph capture.
-        self.scheduler_buffers: dict[tuple, dict[tuple, torch.Tensor]] = {}
+        self.scheduler_buffers: dict[tuple, dict[_SchedulerSpec, torch.Tensor]] = {}
 
     @classmethod
     def get_cudagraph_support(cls, vllm_config: VllmConfig, kv_cache_spec: AttentionSpec) -> AttentionCGSupport:
@@ -284,7 +287,14 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
         else:
             scheduler_metadata = {}
         for spec in self.scheduler_specs:
-            tiling = self._compute_tiling(spec, seq_lens, query_start_loc, block_tables, max_query_len, common.causal)
+            tiling = self._get_scheduler_metadata(
+                spec=spec,
+                seq_lens=seq_lens,
+                query_start_loc=query_start_loc,
+                block_tables=block_tables,
+                max_query_len=max_query_len,
+                causal=common.causal,
+            )
             if spec in scheduler_metadata:
                 buffer = scheduler_metadata[spec]
                 if tiling.numel() * tiling.element_size() > buffer.untyped_storage().nbytes():
@@ -319,7 +329,16 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
             scheduler_metadata=scheduler_metadata,
         )
 
-    def _compute_tiling(self, spec, seq_lens, query_start_loc, block_tables, max_query_len, causal):
+    def _get_scheduler_metadata(
+        self,
+        *,
+        spec: _SchedulerSpec,
+        seq_lens: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        block_tables: torch.Tensor,
+        max_query_len: int,
+        causal: bool,
+    ) -> torch.Tensor:
         num_heads, num_kv_heads, head_size, dtype, _scale, softcap, sliding_window = spec
         return get_scheduler_metadata(
             batch_size=seq_lens.shape[0],
@@ -346,16 +365,15 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
         # lengths can cross page boundaries, but the scheduler metadata must
         # keep the captured shape so we can refresh the same buffer in place.
         for spec, buffer in metadata.scheduler_metadata.items():
-            buffer.copy_(
-                self._compute_tiling(
-                    spec,
-                    metadata.seq_lens,
-                    metadata.query_start_loc,
-                    metadata.block_tables,
-                    metadata.max_query_len,
-                    metadata.causal,
-                )
+            tiling = self._get_scheduler_metadata(
+                spec=spec,
+                seq_lens=metadata.seq_lens,
+                query_start_loc=metadata.query_start_loc,
+                block_tables=metadata.block_tables,
+                max_query_len=metadata.max_query_len,
+                causal=metadata.causal,
             )
+            buffer.copy_(tiling)
 
     def build_for_cudagraph_capture(
         self,
