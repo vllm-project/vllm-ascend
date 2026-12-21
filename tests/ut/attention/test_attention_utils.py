@@ -291,24 +291,26 @@ def test_pcp_draft_override_is_scoped_to_model_tag(monkeypatch, tag):
 
 def test_select_seq_lens_deduplicates_device_to_host_sync_within_batch() -> None:
     class _FakeDeviceTensor:
-        def __init__(self, vals: list[int], ptr: int) -> None:
+        def __init__(self, vals: list[int], ptr: int, calls: list[int] | None = None) -> None:
             self._vals = list(vals)
             self._ptr = ptr
             self.device = SimpleNamespace(type="npu")
             self.shape = (len(vals),)
-            self.to_cpu_calls = 0
+            self._calls = calls if calls is not None else [0]
+
+        @property
+        def to_cpu_calls(self) -> int:
+            return self._calls[0]
 
         def data_ptr(self) -> int:
             return self._ptr
 
         def __getitem__(self, slc):
-            sub = _FakeDeviceTensor(self._vals[slc], self._ptr)
-            sub.to = self.to
-            return sub
+            return _FakeDeviceTensor(self._vals[slc], self._ptr, self._calls)
 
         def to(self, target: str) -> torch.Tensor:
             assert target == "cpu"
-            self.to_cpu_calls += 1
+            self._calls[0] += 1
             return torch.tensor(self._vals, dtype=torch.int32)
 
     fake_npu = _FakeDeviceTensor([12, 34], ptr=0x1000)
