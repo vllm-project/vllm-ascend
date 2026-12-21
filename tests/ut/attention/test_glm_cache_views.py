@@ -680,6 +680,8 @@ def test_kvpp_plan_rejects_fallback_to_legacy_allocator(monkeypatch):
     sizes = [get_group_layout(group).block_size for group in worker_config.kv_cache_groups]
     with pytest.raises(ValueError, match="KVPP requires unified KV cache allocation"):
         attn_utils.allocate_kv_cache_main(worker_config, torch.device("cpu"), KVCacheLayout.LBNHC, sizes)
+    with pytest.raises(ValueError, match="KVPP requires unified KV cache allocation"):
+        attn_utils.allocate_kv_cache_main(logical_config, torch.device("cpu"), KVCacheLayout.LBNHC, sizes)
 
 
 @pytest.mark.parametrize("model_type", ["deepseek_v41", "glm_moe_dsa", "glm5_next_text"])
@@ -1222,7 +1224,8 @@ def test_glm5_next_with_sliding_window_gqa_draft_allocates_unified_views(layout)
 
 
 @pytest.mark.parametrize("kvpp_rank", [0, 1])
-def test_glm_kvpp_unified_allocation_binds_runtime_mooncake_and_ascend_store(monkeypatch, kvpp_rank):
+@pytest.mark.parametrize("packed_sfa_c8", [False, True])
+def test_glm_kvpp_unified_allocation_binds_runtime_mooncake_and_ascend_store(monkeypatch, kvpp_rank, packed_sfa_c8):
     from vllm.model_executor.layers.attention import MLAAttention
 
     from tests.ut.distributed.kv_transfer.kv_p2p.mooncake.helpers import make_pp_metadata
@@ -1252,11 +1255,12 @@ def test_glm_kvpp_unified_allocation_binds_runtime_mooncake_and_ascend_store(mon
     main_spec = AscendMLAAttentionSpec(
         block_size=4,
         num_kv_heads=1,
-        head_size=12,
+        head_size=16 if packed_sfa_c8 else 12,
         num_query_heads=16,
-        dtype=torch.float16,
+        dtype=torch.int8 if packed_sfa_c8 else torch.float16,
         kv_lora_rank=8,
         qk_rope_head_dim=4,
+        cache_sparse_sfa_c8=packed_sfa_c8,
     )
     indexer_spec = AscendSFAIndexerCacheSpec(
         block_size=4,
@@ -1329,9 +1333,10 @@ def test_glm_kvpp_unified_allocation_binds_runtime_mooncake_and_ascend_store(mon
         MagicMock(side_effect=AssertionError("KVPP must not use legacy reshape")),
     )
     sizes = [get_group_layout(group).block_size for group in worker_config.kv_cache_groups]
-    caches = attn_utils.allocate_kv_cache_main(worker_config, torch.device("cpu"), None, sizes)
+    caches = attn_utils.allocate_kv_cache_main(worker_config, torch.device("cpu"), KVCacheLayout.LBNHC, sizes)
     assert len(allocations) == 1
     assert allocations[0].numel() == backing_size
+    assert len(caches[f"model.layers.{kvpp_rank}.self_attn.attn"]) == (1 if packed_sfa_c8 else 2)
     assert caches[f"model.layers.{kvpp_rank}.self_attn.attn"][0].data_ptr() == allocations[0].data_ptr()
     assert allocations[0].data_ptr() % attn_utils.KV_CACHE_BUFFER_ALIGNMENT == 0
 
@@ -1385,44 +1390,60 @@ def test_glm_kvpp_unified_allocation_binds_runtime_mooncake_and_ascend_store(mon
     prefill_meta = worker.xfer_handshake_metadata
     assert set(prefill_meta.layer_names) == {owned_main, owned_indexer, "model.layers.2.self_attn.attn"}
 
-    # Fill owned indexer block 1 and verify byte-exact PD transfer to a unified decode peer.
+    # Fill owned main and indexer block 1 and verify byte-exact PD transfer to a unified decode peer.
     decode_runtime = _make_glm_runtime(connector="MooncakePullConnector", enable_kvpp=False)
-    decode_config = _build_glm_plan(decode_runtime, {owned_indexer: indexer_spec}, num_blocks=2)
+    decode_config = _build_glm_plan(decode_runtime, {owned_main: main_spec, owned_indexer: indexer_spec}, num_blocks=2)
     _, decode_caches = _allocate_unified(decode_config, decode_runtime)
     decode_meta = _register_mooncake_worker(decode_config, decode_caches, monkeypatch)
+    for part_idx, part in enumerate(caches[owned_main]):
+        part[1].view(torch.int8).fill_(17 + part_idx)
     dec_key, dec_scale = decode_caches[owned_indexer]
     pref_key, pref_scale = caches[owned_indexer]
     pref_key[1].fill_(9)
     pref_scale[1].view(torch.int16).fill_(42)
 
-    owned_idx_in_meta = prefill_meta.layer_names.index(owned_indexer)
+    decode_specs_by_name = {owned_main: main_spec, owned_indexer: indexer_spec}
     thread = MooncakePullRecvingThread.__new__(MooncakePullRecvingThread)
-    thread.kv_cache_specs = [indexer_spec]
+    thread.kv_cache_specs = [decode_specs_by_name[name] for name in decode_meta.layer_names]
     thread.layer_names = decode_meta.layer_names
     thread.kv_caches_base_addr = decode_meta.kv_caches_base_addr
     thread.block_lens = decode_meta.block_lens
     thread.block_strides = decode_meta.block_strides
-    remote = make_pp_metadata(
-        tp_base_addrs={0: [prefill_meta.kv_caches_base_addr[owned_idx_in_meta]]},
-        block_lens=[prefill_meta.block_lens[owned_idx_in_meta]],
-        block_strides=[prefill_meta.block_strides[owned_idx_in_meta]],
-    )
     import numpy as np
     import numpy.typing as npt
 
-    local_chunks: list[npt.NDArray[np.uint64]] = []
-    remote_chunks: list[npt.NDArray[np.uint64]] = []
-    length_chunks: list[npt.NDArray[np.uint64]] = []
-    thread._append_spec_transfer_addresses(
-        0, 0, 0, 1, 1, 1, {(0, 0): [("request", [0], [1])]}, remote, local_chunks, remote_chunks, length_chunks
-    )
-    for local, source, length in zip(
-        (int(v) for c in local_chunks for v in c),
-        (int(v) for c in remote_chunks for v in c),
-        (int(v) for c in length_chunks for v in c),
-        strict=True,
-    ):
-        ctypes.memmove(local, source, length)
+    for spec_idx, layer_name_checked in enumerate(decode_meta.layer_names):
+        owned_idx_in_meta = prefill_meta.layer_names.index(layer_name_checked)
+        remote = make_pp_metadata(
+            tp_base_addrs={0: [prefill_meta.kv_caches_base_addr[owned_idx_in_meta]]},
+            block_lens=[prefill_meta.block_lens[owned_idx_in_meta]],
+            block_strides=[prefill_meta.block_strides[owned_idx_in_meta]],
+        )
+        local_chunks: list[npt.NDArray[np.uint64]] = []
+        remote_chunks: list[npt.NDArray[np.uint64]] = []
+        length_chunks: list[npt.NDArray[np.uint64]] = []
+        thread._append_spec_transfer_addresses(
+            spec_idx,
+            0,
+            0,
+            1,
+            1,
+            1,
+            {(0, 0): [("request", [0], [1])]},
+            remote,
+            local_chunks,
+            remote_chunks,
+            length_chunks,
+        )
+        for local, source, length in zip(
+            (int(v) for c in local_chunks for v in c),
+            (int(v) for c in remote_chunks for v in c),
+            (int(v) for c in length_chunks for v in c),
+            strict=True,
+        ):
+            ctypes.memmove(local, source, length)
+    for dec_part, pref_part in zip(decode_caches[owned_main], caches[owned_main], strict=True):
+        assert torch.equal(dec_part[0], pref_part[1])
     assert torch.equal(dec_key[0], pref_key[1])
     assert torch.equal(dec_scale[0], pref_scale[1])
 

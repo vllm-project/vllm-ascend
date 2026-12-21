@@ -5,6 +5,7 @@ from unittest import TestCase
 from unittest.mock import patch
 
 import torch
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from tests.ut.kvpp_utils import (
     indexer_name,
@@ -85,7 +86,7 @@ class TestKVPPAllocation(TestCase):
             patch.object(attn_utils, "get_current_vllm_config", return_value=config),
             patch.object(attn_utils, "get_layers_from_vllm_config", return_value=layers),
         ):
-            caches = attn_utils.allocate_kv_cache_main(worker_config, torch.device("cpu"), None, [2])
+            caches = attn_utils.allocate_kv_cache_main(worker_config, torch.device("cpu"), KVCacheLayout.LBNHC, [2])
         assert set(caches) == set(specs)
         assert len(worker_config.kv_cache_tensors) == len(specs)
         backing_size = worker_config.kv_cache_tensors[0].size
@@ -129,7 +130,7 @@ class TestKVPPAllocation(TestCase):
             patch.object(attn_utils, "get_current_vllm_config", return_value=config),
             patch.object(attn_utils, "get_layers_from_vllm_config", return_value=context),
         ):
-            caches = attn_utils.allocate_kv_cache_main(worker_config, torch.device("cpu"), None, [2])
+            caches = attn_utils.allocate_kv_cache_main(worker_config, torch.device("cpu"), KVCacheLayout.LBNHC, [2])
         draft_ranges = []
         # DSpark populates every draft layer before running the draft network.
         for value, name in enumerate(drafts, 1):

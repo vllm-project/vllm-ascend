@@ -1647,7 +1647,7 @@ def _can_use_unified_kv_cache(
 def allocate_kv_cache_main(
     kv_cache_config: KVCacheConfig,
     device: torch.device,
-    layout: KVCacheLayout | None,
+    layout: KVCacheLayout,
     kernel_block_sizes: list[int],
     *,
     allocate: Callable[[int], torch.Tensor] | None = None,
@@ -1661,20 +1661,22 @@ def allocate_kv_cache_main(
     """
     if allocate is not None:
         raise NotImplementedError("Extensible KV cache allocation is not supported on Ascend.")
-    effective_layout = KVCacheLayout.LBNHC if layout is None else layout
     vllm_config = get_current_vllm_config()
     _, shared_layers, attn_groups = _resolve_cache_attention_groups(vllm_config, kv_cache_config, kernel_block_sizes)
-    if _can_use_unified_kv_cache(vllm_config, kv_cache_config, effective_layout, attn_groups):
+    if _can_use_unified_kv_cache(vllm_config, kv_cache_config, layout, attn_groups):
         return unified_allocate_kv_cache(
             kv_cache_config,
             device,
-            effective_layout,
+            layout,
             kernel_block_sizes,
             attn_groups=attn_groups,
             shared_layers=shared_layers,
         )
 
-    if get_kvpp_allocation_plan(kv_cache_config) is not None:
+    additional_config = getattr(vllm_config, "additional_config", None) or {}
+    if get_kvpp_allocation_plan(kv_cache_config) is not None or (
+        additional_config.get("enable_kvpp") and KVPPConfig.from_vllm_config(vllm_config).size > 1
+    ):
         raise ValueError("KVPP requires unified KV cache allocation.")
 
     raw_tensors = _allocate_kv_cache(

@@ -80,25 +80,23 @@ def register_kvpp_draft_layers(
     if not is_last_pp_rank:
         draft_names = set()
     else:
-        speculator = getattr(model_runner, "speculator", None)
-        if speculator is None or not hasattr(speculator, "draft_attn_layer_names"):
-            raise ValueError("KVPP speculative decoding requires a loaded proposer on the draft stage.")
-        draft_names = set(speculator.draft_attn_layer_names)
-    shared = getattr(model_runner, "shared_kv_cache_layers", {})
+        proposer = getattr(model_runner, "speculator", None)
+        names = getattr(proposer, "draft_attn_layer_names", None)
+        if names is None:
+            raise ValueError("KVPP requires draft cache layer names from the loaded proposer.")
+        draft_names = set(names)
     context = vllm_config.compilation_config.static_forward_context
-    cache_names = tuple(cache_names)
-    for name in dict.fromkeys((*cache_names, *draft_names)):
-        target = shared.get(name) or getattr(context.get(name), "kv_sharing_target_layer_name", None)
-        if (name in draft_names) != (target in draft_names) and target is not None:
-            raise ValueError(f"KVPP does not support draft layers sharing target KV caches ({name} -> {target}).")
+    shared = getattr(model_runner, "shared_kv_cache_layers", {})
+    for name in draft_names:
+        source = shared.get(name) or getattr(context.get(name), "kv_sharing_target_layer_name", None)
+        if source is not None and source not in draft_names:
+            raise ValueError("KVPP does not support draft layers sharing target KV caches.")
     for name in cache_names:
-        layer = context.get(name)
-        if layer is not None:
-            layer._kvpp_is_draft = name in draft_names
+        context[name]._kvpp_is_draft = name in draft_names
 
 
 def find_draft_layers(vllm_config: VllmConfig, local_layer_names: Iterable[str]) -> set[str]:
-    """Return draft cache names marked on this worker's forward context."""
+    """Read exact worker-local ownership, never infer it from layer indices."""
     spec = vllm_config.speculative_config
     if spec is None or not speculator_uses_target_hidden_states(spec):
         return set()
