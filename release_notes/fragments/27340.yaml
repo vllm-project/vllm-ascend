@@ -1,4 +1,4 @@
 pr: 27340
 entries:
   - category: bugfix
-    text: Fixed incorrect generation on repeated prompts when local prefix hits exceeded the prefix available for layerwise KV offload recovery.
+    text: Local prefix caching is now disabled when layers reuse KV buffers to prevent incorrect output on repeated prompts. External KV pool hits remain available.

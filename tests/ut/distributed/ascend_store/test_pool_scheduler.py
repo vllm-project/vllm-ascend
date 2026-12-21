@@ -1409,6 +1409,15 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
         self.assertEqual(meta.requests[0].token_ids, list(range(32, 48)))
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
+    def test_reused_buffers_disable_local_hits_for_store_child(self, mock_client_cls):
+        # A MultiConnector child can have a different role from its producer parent.
+        config = self._make_config(kv_role="kv_both", extra_config={"backend": "memcache", "use_layerwise": True})
+        config.cache_config.enable_prefix_caching = True
+        scheduler = self._make_offload_scheduler(config)
+        self.assertFalse(config.cache_config.enable_prefix_caching)
+        self.assertTrue(scheduler.enable_lookup)
+
+    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
     def test_running_chunk_reloads_prefix_with_layer_reuse(self, mock_client_cls):
         for backend in ("memcache", "mooncake"):
             with self.subTest(backend=backend):
@@ -1419,6 +1428,7 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
                     },
                     num_layers=4,
                 )
+                config.cache_config.enable_prefix_caching = True
                 scheduler = self._make_offload_scheduler(config)
                 self._set_running_chunk(scheduler)
                 request, _ = scheduler._unfinished_requests["r1"]
@@ -1430,6 +1440,8 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
                 meta = self._build_connector_meta(scheduler, output)
 
                 self.assertTrue(scheduler.layerwise_offload)
+                self.assertFalse(config.cache_config.enable_prefix_caching)
+                self.assertTrue(scheduler.enable_lookup)
                 self.assertEqual(len(meta.requests), 1)
                 self.assertEqual(meta.requests[0].target_token_len, 32)
                 self.assertEqual(meta.snapshot_batch_id is not None, backend == "mooncake")
@@ -1488,6 +1500,7 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
             },
             num_layers=4,
         )
+        config.cache_config.enable_prefix_caching = True
         scheduler = create_kv_pool_scheduler(
             config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=True
         )
@@ -1496,6 +1509,7 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
         meta = self._build_connector_meta(scheduler, self._make_running_chunk_output([1]))
 
         self.assertFalse(scheduler.layerwise_offload)
+        self.assertTrue(config.cache_config.enable_prefix_caching)
         self.assertEqual(len(meta.requests), 1)
         self.assertIsNone(meta.requests[0].load_spec)
         self.assertEqual(meta.requests[0].computed_prefix_tokens, 16)

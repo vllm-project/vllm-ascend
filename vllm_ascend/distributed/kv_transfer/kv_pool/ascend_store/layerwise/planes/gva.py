@@ -520,9 +520,19 @@ class GvaDataPlane(LayerwiseDataPlane):
     def _plan_load_gvas_for_request(self, request: ReqMeta) -> tuple[list[_LoadGroup], dict[str, None]] | None:
         worker = self._worker
         assert request.load_spec is not None
-        spec = request.load_spec
-        use_eagle = getattr(worker, "use_eagle", False)
-        cached_tokens = spec.kvpool_cached_tokens if worker.layerwise_offload or use_eagle else spec.pool_hit_tokens
+        cached_tokens = request.load_spec.kvpool_cached_tokens
+        if not getattr(worker, "use_eagle", False):
+            cached_tokens = request.load_spec.pool_hit_tokens
+        if (
+            getattr(worker, "use_eagle", False)
+            and request.load_spec.kvpool_cached_tokens == request.target_token_len - 1
+        ):
+            # Full-hit path: the trailing block is recomputed and will be
+            # re-stored by the normal save path, so never skip it here.
+            logger.debug(
+                "Reqid: %s full-hit tail recompute path, tail block will be re-stored",
+                request.req_id,
+            )
         block_hashes = request.block_hashes
         request.load_masks = worker._compute_reachable_load_masks(request, cached_tokens)
 
@@ -533,11 +543,14 @@ class GvaDataPlane(LayerwiseDataPlane):
             if group_id not in worker.cacheable_group_ids:
                 groups.append(_LoadGroup(np.zeros(0, dtype=np.int64), [], [], False, {}))
                 continue
-            effective_block_size = worker.grouped_block_size[group_id]
+            group_block_size = worker.grouped_block_size[group_id]
+            effective_block_size = group_block_size
 
             group_block_hashes = get_block_hashes(block_hashes, effective_block_size, worker.hash_block_size)
-            load_start_block = 0 if worker.layerwise_offload else spec.vllm_cached_tokens // effective_block_size
-            cached_full_blocks = spec.load_blocks(effective_block_size, worker.layerwise_offload, use_eagle)
+            load_start_block = (
+                0 if worker.layerwise_offload else request.load_spec.vllm_cached_tokens // effective_block_size
+            )
+            cached_full_blocks = cached_tokens // effective_block_size
             full_blocks = min(cached_full_blocks, len(group_block_hashes))
             get_saved_key = None
             partial_block_index = None
