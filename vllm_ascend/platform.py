@@ -1871,6 +1871,7 @@ def _setup_compile_backend(
         compilation_config.splitting_ops.extend(
             [
                 "vllm::mla_forward",
+                "vllm::dsa_forward",
                 "vllm::minimax_m3_sparse_forward",
                 "vllm::minimax_m3_fused_sparse_forward",
                 "vllm::qwen_gdn_attention_core_norm_with_output",
