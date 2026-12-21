@@ -822,12 +822,11 @@ class DeepseekV41WeightSource(_SyntheticWeightSource):
     checkpoint's safetensors headers instead of a Transformers meta model, which
     V4.1 does not have.
 
-    The lane keeps every layer and the released ``hidden_size`` / ``head_dim`` /
-    ``moe_intermediate_size``, so a surviving tensor has the shape the checkpoint
-    gives it; only counts shrink (experts, Engram vocabulary, MTP stages, vision
-    blocks), and that reduction travels as the case's flat ``hf_overrides`` (see
-    ``_dsv41_text_config``).
-    Two deliberate exceptions to "headers are the truth":
+    The reduced layout preserves the released hidden dimensions but limits
+    layers, experts, Engram vocabulary, MTP stages and vision blocks through
+    the case's flat ``hf_overrides`` (see ``_dsv41_text_config``).
+
+    Two details require more than filtering the checkpoint headers:
 
     * the Engram table's row count is derived from the real ``EngramLayout``
       (primes near ``engram_vocab_size``), not from ``engram_num_embeddings``;
@@ -960,31 +959,14 @@ class DeepseekV41WeightSource(_SyntheticWeightSource):
         return specs
 
     def write_checkpoint(self, directory: str | Path) -> None:
-        """Materialise this source's payload as a normally-loadable checkpoint.
+        """Write an indexed checkpoint so Engram preflight can locate its table.
 
-        Unlike ``FixedRandomWeightSource`` this shards the tensors behind a
-        ``model.safetensors.index.json``: the config and tokenizer come from the
-        lane's own model (a directory, or the HuggingFace cache), and a single
-        ``model.safetensors`` is not
-        enough once engram is enabled, because the engram preflight rejects
-        anything that is not an *indexed* checkpoint — "Engram table
-        'layers.N.engram.embed.weight' is not in an indexed safetensors
-        checkpoint ... (found: no index)".
-
-        The config is copied rather than re-serialised on purpose: a
-        re-serialised config would carry the derived fields a runtime config
-        object holds, which matches neither the published file nor survives
-        validation once the layer count is reduced.
+        Keep the published config intact. The server applies the same reduced
+        layout overrides to the reference and live models.
         """
         target = _prepare_checkpoint_dir(directory, _resolve_checkpoint_asset_dir(self._case.model))
-        # A few GiB per shard, so the 49 GiB payload never has to sit in host
-        # memory all at once.
         _write_sharded_safetensors(target, self.iter_full(), _DSV41_SHARD_BYTES)
-        # Every tensor above was materialised on the NPU and then copied to CPU.
-        # The caching allocator keeps those blocks, and at 40 layers the retained
-        # total is enough to starve the server that starts next on the same chip
-        # ("Free memory on device ... is less than desired GPU memory
-        # utilization"), so hand the memory back explicitly.
+        # Release cached trainer allocations before starting the server on the same device.
         _release_device_cache(self._materialization_device)
 
 
@@ -1052,14 +1034,7 @@ def packed_buffer_size_for(source: WeightSource) -> int:
 
 
 def make_weight_source(case: WeightUpdateModelCase, device: torch.device) -> WeightSource:
-    """Build the payload source a case declares, or the default random one.
-
-    Cases whose architecture Transformers can enumerate use
-    ``FixedRandomWeightSource``. DeepSeek-V4.1 cannot - ``AutoConfig`` raises
-    ``KeyError: 'deepseek_v41'`` - so it names the header-driven source that
-    lives in this module too. ``packed_buffer_size_for`` works on either, because
-    both answer ``metadata()`` with the same ``ParamMeta``.
-    """
+    """Use the case-specific weight source when provided, otherwise build the default HF source."""
     if case.weight_source_factory is not None:
         return case.weight_source_factory(case, device)
     return FixedRandomWeightSource(case, device)
