@@ -331,7 +331,7 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
             # Reorder before the NZ cast, one projection at a time, outside graph capture.
             for weight in (layer.w13_weight, layer.w2_weight):
                 dense = weight.detach().cpu().contiguous().view(torch.int32)
-                weight.data = prepack_w4a8_weight(dense, device=weight.device, tiled=True)
+                weight.data = prepack_w4a8_weight(dense, device=weight.device)
             logger.info(
                 "W4A8 panel weights loaded for %s (gate/up %s, down %s)",
                 layer.layer_name,

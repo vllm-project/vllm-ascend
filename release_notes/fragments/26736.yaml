@@ -2,9 +2,8 @@ pr: 26736
 entries:
   - category: performance
     text: >-
-      On eight Ascend A3 NPUs, prepacking DeepSeek-V4.1-Flash W4A8 expert
-      weights reduced mean fused MoE operator latency by 4.46% to 7.08%
-      during decode at batch sizes of 64 to 512.
-      Enable it with `enable_w4a8_weight_prepack=true` and `enable_fused_mc2=1`
-      in `--additional-config` for static expert parallelism (2–32 ranks).
-      Prepacking is disabled by default and increases model loading time.
+      On Ascend A3, set `enable_w4a8_weight_prepack=true` with
+      `enable_fused_mc2=1` in `--additional-config` to prepack routed W4A8
+      expert weights for static expert parallelism (2–32 ranks).
+      This reduces weight transposes during inference at the cost of
+      longer model loading. Prepacking is disabled by default.

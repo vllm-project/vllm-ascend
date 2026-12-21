@@ -27,7 +27,6 @@ struct DispatchFFNCombineW4A8Info {
     uint32_t maxOutputSize;
     uint32_t isTransposeB;
     uint32_t isWeightNz;
-    bool tiledB;
     uint32_t aivNum;
     uint32_t totalUbSize;
     uint32_t topK;

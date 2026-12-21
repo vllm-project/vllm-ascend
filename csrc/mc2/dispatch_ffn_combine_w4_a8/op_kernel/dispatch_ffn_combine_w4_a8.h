@@ -47,27 +47,8 @@ using namespace Catlass;
 using namespace AscendC::HcclContextDef;
 
 namespace DispatchFFNCombineW4A8Impl {
-#define TemplateMMA2AClass typename AType_, typename BType_, typename CType_, bool TB_, bool Nz_, bool TiledB_
-#define TemplateMMA2ACFunc AType_, BType_, CType_, TB_, Nz_, TiledB_
-
-// An output-column panel has exactly the L1 tile width. Its K slices are
-// contiguous in GM, including a partial final slice (e.g. K=2304).
-template <class Base>
-struct PanelTileCopy : Base {
-    struct CopyGmToL1B {
-        CATLASS_DEVICE
-        void operator()(AscendC::LocalTensor<AscendC::int4b_t> const &dst,
-                        AscendC::GlobalTensor<AscendC::int4b_t> const &src,
-                        layout::nZ const &, layout::nZ const &tile)
-        {
-            constexpr uint32_t int4PerBlock = 64;  // 32 bytes
-            AscendC::DataCopyParams copy{};
-            copy.blockCount = 1;
-            copy.blockLen = tile.orgShape(0) * tile.orgShape(1) / int4PerBlock;
-            AscendC::DataCopy(dst, src, copy);
-        }
-    };
-};
+#define TemplateMMA2AClass typename AType_, typename BType_, typename CType_, bool TB_, bool Nz_
+#define TemplateMMA2ACFunc AType_, BType_, CType_, TB_, Nz_
 
 using namespace AscendC;
 template <TemplateMMA2AClass>
@@ -221,10 +202,10 @@ __aicore__ inline void DispatchFFNCombineW4A8<TemplateMMA2ACFunc>::Process()
         typename std::conditional<TB_, layout::ColumnMajor, layout::RowMajor>::type
     >::type;
 
-    using L1TileShape = GemmShape<128, W4A8_PANEL_N, 1024>;  // M, N, K
-    LayoutB layoutB1 = LayoutBInitializer<LayoutB, AscendC::int4b_t>::create(k, TiledB_ ? L1TileShape::N : n);
-    LayoutB layoutB2 = LayoutBInitializer<LayoutB, AscendC::int4b_t>::create(k2, TiledB_ ? L1TileShape::N : n2);
+    LayoutB layoutB1 = LayoutBInitializer<LayoutB, AscendC::int4b_t>::create(k, n);
+    LayoutB layoutB2 = LayoutBInitializer<LayoutB, AscendC::int4b_t>::create(k2, n2);
     using LayoutC = layout::RowMajor;
+    using L1TileShape = GemmShape<128, W4A8_PANEL_N, 1024>;  // M, N, K
 
     constexpr uint32_t workspaceStages = 2;
     constexpr uint32_t preloadStages = 1;
@@ -248,9 +229,8 @@ __aicore__ inline void DispatchFFNCombineW4A8<TemplateMMA2ACFunc>::Process()
         typename std::conditional<std::is_same_v<CType_, bfloat16_t>, Gemm::GemmType<bfloat16_t, layout::RowMajor>,
                                     Gemm::GemmType<CType_, layout::RowMajor>>::type;
     using ScaleGranularity = Catlass::Gemm::Tile::ScaleGranularity;
-    using DefaultTileCopy =
+    using TileCopyMmad =
         Gemm::Tile::QuantTileCopy<ArchTag, AType, BType, CType, void, ScaleGranularity::PER_CHANNEL>;
-    using TileCopyMmad = std::conditional_t<TiledB_, PanelTileCopy<DefaultTileCopy>, DefaultTileCopy>;
     using BlockMmad = Gemm::Block::BlockMmad<DispatchPolicy, L1TileShape, L0TileShape, AType, BType, CType, void, TileCopyMmad>;
     constexpr uint32_t ubStages = 2;
 
@@ -273,7 +253,7 @@ __aicore__ inline void DispatchFFNCombineW4A8<TemplateMMA2ACFunc>::Process()
     using BlockScheduler = typename Gemm::Block::GemmIdentityBlockSwizzle<9, 1>;
     using ElementGroupList = int64_t;
     using MatmulKernel = Gemm::Kernel::DispatchFFNCombineW4A8Kernel<BlockMmad,
-        BlockScheduler, ElementGroupList, BlockEpilogue1, BlockEpilogue2, TiledB_>;
+        BlockScheduler, ElementGroupList, BlockEpilogue1, BlockEpilogue2>;
 
     LayoutA layoutA1{static_cast<uint32_t>(m), static_cast<uint32_t>(k)};
     LayoutA layoutA2{static_cast<uint32_t>(m), static_cast<uint32_t>(k2)};

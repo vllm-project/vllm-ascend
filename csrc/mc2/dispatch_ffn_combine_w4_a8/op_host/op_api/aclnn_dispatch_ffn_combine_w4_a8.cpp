@@ -70,23 +70,16 @@ aclnnStatus aclnnDispatchFFNCombineW4A8(void* workspace, uint64_t workspaceSize,
     return ret;
 }
 
-aclnnStatus aclnnDispatchFFNCombineW4A8V2GetWorkspaceSize(const aclTensor* x, const aclTensorList* weight1, const aclTensorList* weight2,
-                                                    const aclTensor* expertId, const aclTensorList* scale1, const aclTensorList* scale2,
-                                                    const aclTensorList* bias1, const aclTensorList * bias2,
-                                                    const aclTensor* probs, const aclTensor* xActiveMask,
-                                                    const char* group, int64_t maxOutputSize, double swigluLimit, int64_t worldSize, bool transB,
-                                                    const aclTensor* out, const aclTensor* expertTokenNums,
-                                                    uint64_t* workspaceSize, aclOpExecutor** executor)
+aclnnStatus aclnnDispatchFFNCombineW4A8V2GetWorkspaceSize(
+    const aclTensor* x, const aclTensorList* weight1, const aclTensorList* weight2, const aclTensor* expertId,
+    const aclTensorList* scale1, const aclTensorList* scale2, const aclTensorList* bias1, const aclTensorList* bias2,
+    const aclTensor* probs, const aclTensor* xActiveMask, const char* group, int64_t maxOutputSize, double swigluLimit,
+    int64_t worldSize, bool transB, const aclTensor* out, const aclTensor* expertTokenNums,
+    uint64_t* workspaceSize, aclOpExecutor** executor)
 {
-    bool weightNz = true;
-
-    aclnnStatus ret = aclnnInnerDispatchFFNCombineW4A8GetWorkspaceSize(x, weight1, weight2, expertId,
-                                                                    scale1, scale2, bias1, bias2,
-                                                                    probs, xActiveMask,
-                                                                    group, maxOutputSize,
-                                                                    transB, weightNz, swigluLimit, worldSize,
-                                                                    out, expertTokenNums, workspaceSize, executor);
-    return ret;
+    return aclnnInnerDispatchFFNCombineW4A8GetWorkspaceSize(
+        x, weight1, weight2, expertId, scale1, scale2, bias1, bias2, probs, xActiveMask,
+        group, maxOutputSize, transB, true, swigluLimit, worldSize, out, expertTokenNums, workspaceSize, executor);
 }
 
 aclnnStatus aclnnDispatchFFNCombineW4A8V2(void* workspace, uint64_t workspaceSize, aclOpExecutor *executor, aclrtStream stream)
