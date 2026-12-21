@@ -269,9 +269,7 @@ def test_bound_cache_resolves_complete_tuple_for_virtual_engine(monkeypatch):
         pytest.param(9, torch.zeros(2, dtype=torch.bool), 0, id="above-query-bound"),
     ],
 )
-def test_tail_builder_gates_fused_keypool_on_request_phase(
-    monkeypatch, max_query_len, is_prefilling, expected
-):
+def test_tail_builder_gates_fused_keypool_on_request_phase(monkeypatch, max_query_len, is_prefilling, expected):
     builder = backend_module.AscendIndexerKPoolTailMetadataBuilder.__new__(
         backend_module.AscendIndexerKPoolTailMetadataBuilder
     )
