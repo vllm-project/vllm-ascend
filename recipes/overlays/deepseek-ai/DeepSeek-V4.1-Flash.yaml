@@ -880,8 +880,9 @@ presets:
             policy: stair
             num_redundant_experts: 16
           '--kv-transfer-config':
-            kv_port: 26010
-            kv_connector_extra_config: null
+            MooncakeConnectorV2:
+              kv_port: 26010
+              kv_connector_extra_config: null
       decode:
         instances: [{ engine_id: decode-0 }]
         nodes: 1
@@ -916,12 +917,13 @@ presets:
             scheduler_config:
               recompute_scheduler_enable: true
           '--kv-transfer-config':
-            kv_port: 27010
-            kv_connector_extra_config: null
+            MooncakeConnectorV2:
+              kv_port: 27010
+              kv_connector_extra_config: null
     source:
       label: 950DT DeepInfer 1P1D
-      href: https://github.com/vllm-project/vllm-ascend/blob/75e2c66af07b81e34b5d384e61b297b95ed8012d/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L1014-L1476
-      revision: 75e2c66af07b81e34b5d384e61b297b95ed8012d
+      href: https://github.com/vllm-project/vllm-ascend/blob/4796238a10461d689eec7c36f1c096ea42bf2319/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L1014-L1477
+      revision: 4796238a10461d689eec7c36f1c096ea42bf2319
     runbook: >-
       Keep the default image entrypoint on both worker hosts to initialize
       the CANN environment. The recipe uses one multi-port supervisor per
@@ -1182,11 +1184,11 @@ presets:
     select: *dsv41_memcache_selection
     source:
       label: DeepSeek-V4.1-Flash §5.3.2 · 950DT DeepInfer Memcache
-      href: https://github.com/vllm-project/vllm-ascend/blob/75e2c66af07b81e34b5d384e61b297b95ed8012d/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L2714-L3098
-      revision: 75e2c66af07b81e34b5d384e61b297b95ed8012d
+      href: https://github.com/vllm-project/vllm-ascend/blob/4796238a10461d689eec7c36f1c096ea42bf2319/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L2715-L3099
+      revision: 4796238a10461d689eec7c36f1c096ea42bf2319
     router_port: 1999
     pd_launch:
-      setup_url: https://github.com/vllm-project/vllm-ascend/blob/75e2c66af07b81e34b5d384e61b297b95ed8012d/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L2736-L2816
+      setup_url: https://github.com/vllm-project/vllm-ascend/blob/4796238a10461d689eec7c36f1c096ea42bf2319/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L2737-L2817
       hosts: [p, d]
       proxy: {host: p, args: [--workers, '4']}
       model_path: ${MODEL_PATH}
@@ -1322,14 +1324,14 @@ presets:
         env:
           MMC_LOCAL_CONFIG_PATH: ${MEMCACHE_CONFIG_DIR}/mmc-local.conf
     runbook: |
-      For a new pool on each host, follow the [DeepInfer Memcache setup](https://github.com/vllm-project/vllm-ascend/blob/75e2c66af07b81e34b5d384e61b297b95ed8012d/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L2736-L2816) to check the dedicated NVMe device for partitions, mounts and signatures.
+      For a new pool on each host, follow the [DeepInfer Memcache setup](https://github.com/vllm-project/vllm-ascend/blob/4796238a10461d689eec7c36f1c096ea42bf2319/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L2737-L2817) to check the dedicated NVMe device for partitions, mounts and signatures.
       For a new SSD pool, use only empty, dedicated devices. The current Memcache release requires `force_new_disk = true`, which reinitializes the SSD cache at every startup and can erase data.
       For a new pool, select `pool_mode=new`, prepare the configuration files and start MetaService on Prefill.
       For an existing pool, keep `pool_mode=existing` and verify the running MetaService and approved local configuration on both hosts. Do not apply the new-pool SSD settings to an existing pool.
       Start both multi-port DP launches. Check ports 7100-7107 on both hosts before starting the proxy on port 1999.
 
       For an external hit test, restart all Prefill workers with `--no-enable-prefix-caching` and send two long requests with the same prefix and different suffixes.
-      Check [external hits across all Prefill ranks and MetaService DRAM get hits](https://github.com/vllm-project/vllm-ascend/blob/75e2c66af07b81e34b5d384e61b297b95ed8012d/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L3073-L3098). Restore local prefix caching after validation.
+      Check [external hits across all Prefill ranks and MetaService DRAM get hits](https://github.com/vllm-project/vllm-ascend/blob/4796238a10461d689eec7c36f1c096ea42bf2319/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L3074-L3099). Restore local prefix caching after validation.
   ascend_950dt_memcache_pcp8:
     label: Memcache 1P1D(DP1/PCP8, experimental + DP8/TP1)
     hardware: ascend_950dt
