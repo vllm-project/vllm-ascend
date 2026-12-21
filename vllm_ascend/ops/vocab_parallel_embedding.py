@@ -25,7 +25,7 @@ import torch
 import torch.distributed as dist
 from torch import nn
 from torch.nn.parameter import Parameter
-from vllm.config import get_current_vllm_config
+from vllm.config import get_current_vllm_config, get_current_vllm_config_or_none
 from vllm.distributed import divide
 from vllm.distributed.parallel_state import get_pcp_group, get_tp_group
 from vllm.forward_context import is_forward_context_available
@@ -101,10 +101,27 @@ class VocabParallelPlan:
     output_gather_group: GroupCoordinator | None = None
 
 
+def _matches_input_embedding(shape: tuple[int, int]) -> bool:
+    """Conservatively recognize an unnamed input table before allocating PCP shards."""
+    config = get_current_vllm_config_or_none()
+    if config is None or config.parallel_config.prefill_context_parallel_size <= 1:
+        return False
+
+    model = config.model_config
+    if model is None or shape != (model.get_vocab_size(), model.get_inputs_embeds_size()):
+        return False
+
+    # Position and token-type tables may also omit their prefix. If the
+    # dimensions collide, require the caller to identify the token table.
+    text = model.hf_text_config
+    return shape[0] not in (getattr(text, "max_position_embeddings", None), getattr(text, "type_vocab_size", None))
+
+
 def _resolve_vocab_parallel_plan(
     *,
     prefix: str,
     disable_tp: bool,
+    unnamed_embedding_shape: tuple[int, int] | None = None,
 ) -> VocabParallelPlan:
     # vLLM's DSpark Markov head constructs markov_w2 as a ParallelLMHead with
     # disable_tp=True. Resolve it first so its "markov_head" prefix cannot route
@@ -119,6 +136,12 @@ def _resolve_vocab_parallel_plan(
         and enable_pcp_embedding_lmhead_weight_sharding()
         and get_current_vllm_config().parallel_config.prefill_context_parallel_size > 1
     )
+
+    if not prefix and unnamed_embedding_shape is not None and _matches_input_embedding(unnamed_embedding_shape):
+        # This fallback only affects PCP. Keep the original prefix for
+        # quantization and never infer fine-grained TP from dimensions.
+        use_pcp_sharding = enable_pcp_embedding_lmhead_weight_sharding()
+        is_token_embedding = use_pcp_sharding
 
     if use_pcp_sharding:
         pcp_group = get_pcp_group()
@@ -220,6 +243,11 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
         plan = _resolve_vocab_parallel_plan(
             prefix=prefix,
             disable_tp=disable_tp,
+            unnamed_embedding_shape=(
+                (num_embeddings, embedding_dim)
+                if not prefix and not isinstance(self, ParallelLMHead) and org_num_embeddings in (None, num_embeddings)
+                else None
+            ),
         )
         self.parallel_mode = plan.mode
         self.token_exchange_group = plan.token_exchange_group

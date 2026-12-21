@@ -998,18 +998,18 @@ def test_issue26735_qwen4exp_input_shards(monkeypatch, prefix, tp, enabled):
     class EmbeddingBuilt(Exception):
         pass
 
-    factory = upstream.VocabParallelEmbedding
+    config.model_config.get_vocab_size = lambda: vocab
+    config.model_config.get_inputs_embeds_size = lambda: 16
+    monkeypatch.setattr(vocab_parallel_embedding, "get_current_vllm_config_or_none", lambda: config)
 
     def build_embedding(*args, **kwargs):
-        assert upstream.VocabParallelEmbedding is factory
-        assert kwargs["prefix"] == (f"{prefix}.embed_tokens" if prefix else "embed_tokens")
         layer = AscendVocabParallelEmbedding(*args, **kwargs)
         layer.weight_loader(layer.weight, reference)
         shards.append(layer)
-        # Stop before decoder construction and exercise cleanup on failure.
+        # Stop before decoder construction.
         raise EmbeddingBuilt
 
-    monkeypatch.setattr(model, "VocabParallelEmbedding", build_embedding)
+    monkeypatch.setattr(upstream, "VocabParallelEmbedding", build_embedding)
     for rank in range(tp * 2):
         _exchange_embedding(
             monkeypatch, VocabParallelMode.PCP_X_TP, tp_rank=rank // 2, tp_size=tp, exchange_rank=rank % 2
@@ -1017,9 +1017,35 @@ def test_issue26735_qwen4exp_input_shards(monkeypatch, prefix, tp, enabled):
         monkeypatch.setattr(vocab_parallel_embedding, "enable_pcp_embedding_lmhead_weight_sharding", lambda: enabled)
         with pytest.raises(EmbeddingBuilt):
             model.AscendQwen4ExpModel(vllm_config=config, prefix=prefix)
-        assert upstream.VocabParallelEmbedding is factory
-        assert model._pending_input.get() is None
         layer = shards[-1]
         assert layer.parallel_mode is (VocabParallelMode.PCP_X_TP if enabled else VocabParallelMode.STANDARD)
         expected = reference.chunk(tp * 2)[rank] if enabled else reference
         torch.testing.assert_close(layer.weight, expected.to(layer.weight))
+
+
+def test_issue26735_unnamed_embedding_roles(monkeypatch):
+    from vllm_ascend.ops import vocab_parallel_embedding as ops
+
+    _exchange_embedding(monkeypatch, VocabParallelMode.PCP_X_TP)
+    config = ops.get_current_vllm_config()
+    text = SimpleNamespace(max_position_embeddings=64, type_vocab_size=2)
+    config.model_config = SimpleNamespace(
+        get_vocab_size=lambda: 128, get_inputs_embeds_size=lambda: 16, hf_text_config=text
+    )
+    monkeypatch.setattr(ops, "get_current_vllm_config_or_none", lambda: config)
+    assert AscendVocabParallelEmbedding(128, 16).parallel_mode is VocabParallelMode.PCP_X_TP
+    assert AscendVocabParallelEmbedding(128, 16, disable_tp=True).parallel_mode is VocabParallelMode.REPLICATED
+    for layer in (
+        AscendVocabParallelEmbedding(64, 16),
+        AscendVocabParallelEmbedding(2, 16),
+        AscendVocabParallelEmbedding(128, 8),
+        AscendVocabParallelEmbedding(128, 16, prefix="position_embeddings"),
+        AscendParallelLMHead(128, 16),
+    ):
+        assert layer.parallel_mode is VocabParallelMode.STANDARD
+
+    text.max_position_embeddings = 128
+    assert AscendVocabParallelEmbedding(128, 16).parallel_mode is VocabParallelMode.STANDARD
+    assert AscendVocabParallelEmbedding(128, 16, prefix="embed_tokens").parallel_mode is VocabParallelMode.PCP_X_TP
+    monkeypatch.setattr(ops, "get_current_vllm_config_or_none", lambda: None)
+    assert AscendVocabParallelEmbedding(128, 16).parallel_mode is VocabParallelMode.STANDARD
