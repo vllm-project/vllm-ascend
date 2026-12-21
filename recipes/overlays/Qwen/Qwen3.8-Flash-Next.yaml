@@ -208,8 +208,7 @@ variants:
       - ascend_910b
     supported_frontends:
       - python
-    tp:
-      ascend_910b: 8
+    tp: 8
     min_vllm_version: 0.34.0
     hardware_overrides:
       ascend_910b:
