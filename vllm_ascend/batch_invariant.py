@@ -37,6 +37,7 @@ if supports_triton():
         matmul_batch_invariant,
         mm_batch_invariant,
     )
+    from vllm_ascend.ops.triton.batch_invariant.mean import mean_batch_invariant
     from vllm_ascend.ops.triton.batch_invariant.softmax import softmax_batch_invariant
 
 
@@ -167,6 +168,7 @@ def enable_batch_invariant_mode():
     if supports_triton():
         _batch_invariant_LIB.impl("aten::addmm", addmm_batch_invariant, "NPU")
         _batch_invariant_LIB.impl("aten::bmm", bmm_batch_invariant, "NPU")
+        _batch_invariant_LIB.impl("aten::mean.dim", mean_batch_invariant, "NPU")
         _batch_invariant_LIB.impl("aten::softmax", softmax_batch_invariant, "NPU")
         _batch_invariant_LIB.impl("aten::_softmax", softmax_batch_invariant, "NPU")
 

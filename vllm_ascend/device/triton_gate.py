@@ -27,7 +27,13 @@ def _unsupported_architectures(architectures: Iterable[str] | str, registry=None
 
     if registry is None:
         registry = ModelRegistry
-    triton_targets = {entry.model_path for entry in MODEL_REGISTRATIONS.values() if entry.requires_triton}
+    triton_targets = {
+        path
+        for entry in MODEL_REGISTRATIONS.values()
+        if entry.requires_triton
+        for path in (entry.model_path, entry.alternate_model_path)
+        if path is not None
+    }
     if isinstance(architectures, str):
         architectures = (architectures,)
     unsupported = []

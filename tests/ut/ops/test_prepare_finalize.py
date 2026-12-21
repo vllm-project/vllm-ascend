@@ -10,6 +10,8 @@ from vllm.config import set_current_vllm_config
 from vllm.model_executor.layers.fused_moe import FusedMoEConfig
 from vllm.model_executor.models.utils import sequence_parallel_chunk_impl
 
+from vllm_ascend.ascend_forward_context import MoECommType
+from vllm_ascend.device.hardware_profile import HardwareCapability
 from vllm_ascend.ops.fused_moe import prepare_finalize as pf
 from vllm_ascend.ops.fused_moe.prepare_finalize import (
     _MC2_RUNNER_PADDING_MASK_KEY,
@@ -257,6 +259,37 @@ class TestPrepareAndFinalize(unittest.TestCase):
                 self.assertEqual(prepared.mc2_mask.tolist(), [True, True, True, False])
         prepared = PrepareAndFinalizeWithMC2(self.moe_config).prepare(torch.randn(3, 8), torch.randn(3, 2))
         self.assertEqual(prepared.mc2_mask.tolist(), [True, False, False, False])
+
+    @patch("vllm_ascend.ops.fused_moe.prepare_finalize.get_tensor_model_parallel_world_size", return_value=1)
+    @patch("vllm_ascend.ops.fused_moe.prepare_finalize.get_tensor_model_parallel_rank", return_value=0)
+    def test_mc2_skips_runner_padding_mask_for_a5_megamoe(self, mock_tp_rank, mock_tp_size):
+        # A5 (CANN_MEGAMOE_MXFP) MegaMoe takes x_active_mask=None, so the
+        # masked tensor would be computed only for the operator call to drop
+        # it. Every other combination still consumes the mask.
+        is_padding = torch.tensor([False, True, True])
+        context = self._runner_padding_context(torch.tensor([True, True, True, False]), 4, is_padding)
+        cases = {
+            # (moe_comm_type, use_mega_moe, a5, expected mask, cache written)
+            "a5_megamoe": (MoECommType.FUSED_MC2, True, True, [True, True, True, False], False),
+            "a3_megamoe": (MoECommType.FUSED_MC2, True, False, [True, False, False, False], True),
+            "plain_fused_mc2": (MoECommType.FUSED_MC2, False, True, [True, False, False, False], True),
+            "mc2": (MoECommType.MC2, True, True, [True, False, False, False], True),
+        }
+        for name, (comm_type, use_mega_moe, is_a5, expected, cache_written) in cases.items():
+            with (
+                self.subTest(case=name),
+                patch(
+                    "vllm_ascend.ops.fused_moe.prepare_finalize.get_current_hardware_profile",
+                    return_value=SimpleNamespace(
+                        supports=lambda capability, a5=is_a5: a5 and capability is HardwareCapability.CANN_MEGAMOE_MXFP
+                    ),
+                ),
+            ):
+                context.additional_kwargs.update(moe_comm_type=comm_type, use_mega_moe=use_mega_moe)
+                context.additional_kwargs.pop(_MC2_RUNNER_PADDING_MASK_KEY, None)
+                prepared = PrepareAndFinalizeWithMC2(self.moe_config).prepare(torch.randn(3, 8), torch.randn(3, 2))
+                self.assertEqual(prepared.mc2_mask.tolist(), expected)
+                self.assertEqual(_MC2_RUNNER_PADDING_MASK_KEY in context.additional_kwargs, cache_written)
 
     @patch("vllm_ascend.ops.fused_moe.prepare_finalize.get_tensor_model_parallel_world_size", return_value=1)
     @patch("vllm_ascend.ops.fused_moe.prepare_finalize.get_tensor_model_parallel_rank", return_value=0)

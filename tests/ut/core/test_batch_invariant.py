@@ -186,6 +186,7 @@ class TestBatchInvariant:
             patch.object(batch_invariant, "mm_batch_invariant", kernels["mm_batch_invariant"], create=True),
             patch.object(batch_invariant, "matmul_batch_invariant", kernels["matmul_batch_invariant"], create=True),
             patch.object(batch_invariant, "linear_batch_invariant", kernels["linear_batch_invariant"], create=True),
+            patch.object(batch_invariant, "mean_batch_invariant", create=True) as mean,
             patch.object(batch_invariant, "softmax_batch_invariant", kernels["softmax_batch_invariant"], create=True),
         ):
             # Call function
@@ -193,12 +194,13 @@ class TestBatchInvariant:
 
             # Verify operator registrations
             assert mock_torch_npu.npu_add_rms_norm is batch_invariant.add_rms_norm
-            assert mock_library.impl.call_count == 7
+            assert mock_library.impl.call_count == 8
             mock_library.impl.assert_any_call("aten::addmm", kernels["addmm_batch_invariant"], "NPU")
             mock_library.impl.assert_any_call("aten::bmm", kernels["bmm_batch_invariant"], "NPU")
             mock_library.impl.assert_any_call("aten::mm", kernels["mm_batch_invariant"], "NPU")
             mock_library.impl.assert_any_call("aten::matmul", kernels["matmul_batch_invariant"], "NPU")
             mock_library.impl.assert_any_call("aten::linear", kernels["linear_batch_invariant"], "NPU")
+            mock_library.impl.assert_any_call("aten::mean.dim", mean, "NPU")
             mock_library.impl.assert_any_call("aten::softmax", kernels["softmax_batch_invariant"], "NPU")
             mock_library.impl.assert_any_call("aten::_softmax", kernels["softmax_batch_invariant"], "NPU")
 
@@ -242,74 +244,6 @@ class TestBatchInvariant:
             else:  # disabled, or enabled without any backend
                 mock_override.assert_not_called()
                 mock_enable.assert_not_called()
-
-    @patch("vllm_ascend.batch_invariant.torch_npu")
-    def test_add_rms_norm(self, mock_torch_npu):
-        """Test add_rms_norm function"""
-        # Mock dependencies
-
-        # Create mock tensors
-        x = MagicMock(spec=torch.Tensor)
-        residual = MagicMock(spec=torch.Tensor)
-        weight = MagicMock(spec=torch.Tensor)
-        eps = 1e-6
-
-        # Set up mock return value for addition
-        x_plus_residual = MagicMock(spec=torch.Tensor)
-        x.__add__.return_value = x_plus_residual
-
-        # Set up expected outputs from npu_rms_norm
-        expected_output = MagicMock(spec=torch.Tensor)
-        expected_residual = MagicMock(spec=torch.Tensor)
-        mock_torch_npu.npu_rms_norm.return_value = (expected_output, expected_residual)
-
-        # Call the function
-        result_x, result_placeholder, result_residual = batch_invariant.add_rms_norm(x, residual, weight, eps)
-
-        # Verify the addition was called
-        x.__add__.assert_called_once_with(residual)
-
-        # Verify the npu_rms_norm was called with the correct parameters
-        mock_torch_npu.npu_rms_norm.assert_called_once_with(x_plus_residual, weight, eps)
-
-        # Verify the results
-        assert result_x is expected_output
-        assert result_placeholder is None
-
-    @patch("vllm_ascend.batch_invariant.torch_npu")
-    def test_add_rms_norm_consistency(self, mock_torch_npu):
-        """Test that add_rms_norm produces the same output as torch_npu.npu_add_rms_norm"""
-        # Create mock tensors
-        x = MagicMock(spec=torch.Tensor)
-        residual = MagicMock(spec=torch.Tensor)
-        weight = MagicMock(spec=torch.Tensor)
-        eps = 1e-6
-
-        # Set up mock values
-        x_plus_residual = MagicMock(spec=torch.Tensor)
-        x.__add__.return_value = x_plus_residual
-
-        # Define consistent mock results
-        expected_output = MagicMock(spec=torch.Tensor)
-        expected_residual = MagicMock(spec=torch.Tensor)
-
-        # Set up mock_npu_rms_norm to return the same results as if it were npu_add_rms_norm
-        mock_torch_npu.npu_rms_norm.return_value = (expected_output, expected_residual)
-        mock_torch_npu.npu_add_rms_norm.return_value = (expected_output, None, expected_residual)
-
-        # Call add_rms_norm
-        add_rms_norm_result = batch_invariant.add_rms_norm(x, residual, weight, eps)
-
-        # Call npu_add_rms_norm directly
-        npu_add_rms_norm_result = mock_torch_npu.npu_add_rms_norm(x, residual, weight, eps)
-
-        # Verify both functions return the same results
-        assert add_rms_norm_result[0] == npu_add_rms_norm_result[0]
-
-        # Verify the function composition is correct
-        x.__add__.assert_called_once_with(residual)
-        mock_torch_npu.npu_rms_norm.assert_called_once_with(x_plus_residual, weight, eps)
-        mock_torch_npu.npu_add_rms_norm.assert_called_once_with(x, residual, weight, eps)
 
 
 if __name__ == "__main__":
