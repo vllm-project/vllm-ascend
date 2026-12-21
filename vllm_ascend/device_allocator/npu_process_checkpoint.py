@@ -8,6 +8,7 @@ import os
 import tempfile
 import time
 from collections import Counter, deque
+from concurrent.futures import ThreadPoolExecutor
 from copy import copy
 from datetime import timedelta
 from pathlib import Path
@@ -389,10 +390,17 @@ class NPUProcessCheckpoint:
         # Reserve all rank files before issuing any RPC. A sparse mmap on
         # a full tmpfs would otherwise SIGBUS in the middle of a copy.
         self._snapshot = tempfile.TemporaryDirectory(prefix="vllm-sleep-", dir="/dev/shm")
+        directory = Path(self._snapshot.name)
+
+        def reserve_rank(rank: int) -> None:
+            with (directory / str(rank)).open("xb") as f:
+                os.posix_fallocate(f.fileno(), 0, self._sizes[rank])
+
         try:
-            for rank, size in enumerate(self._sizes):
-                with (Path(self._snapshot.name) / str(rank)).open("xb") as f:
-                    os.posix_fallocate(f.fileno(), 0, size)
+            # Join all reservations before copying weights or cleaning up
+            # partially reserved files if a rank fails.
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                list(pool.map(reserve_rank, range(len(self._sizes))))
         except Exception:
             self._discard_backup()
             raise

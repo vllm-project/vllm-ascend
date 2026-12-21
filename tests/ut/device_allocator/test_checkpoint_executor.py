@@ -6,7 +6,7 @@ import ctypes
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Event
+from threading import Barrier, Event
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import MagicMock, patch
@@ -271,8 +271,16 @@ class TestCheckpointExecutor(TestCase):
     def test_backup_failure_keeps_workers_and_removes_partial_files(self):
         executor, old, _ = self.make_executor()
         old.collective_rpc.reset_mock()
+        both_reserving = Barrier(2, timeout=5)
+
+        def reserve(fd, offset, size):
+            # Both rank files must be open concurrently when one reservation fails.
+            both_reserving.wait()
+            if size == 64:
+                raise OSError("tmpfs full")
+
         with (
-            patch.object(storage.os, "posix_fallocate", side_effect=[None, OSError("tmpfs full")]),
+            patch.object(storage.os, "posix_fallocate", side_effect=reserve),
             self.assertRaisesRegex(OSError, "tmpfs full"),
         ):
             executor.sleep(1)
