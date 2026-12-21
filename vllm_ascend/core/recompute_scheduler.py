@@ -208,17 +208,6 @@ class RecomputeScheduler(Scheduler):
             request.client_index,
         )
 
-    def _requires_fixed_decode_graph(self) -> bool:
-        spec = self.vllm_config.speculative_config
-        return (
-            self.num_spec_tokens > 0
-            and self.num_sampled_tokens_per_step == 1
-            and self.dynamic_sd_lookup is None
-            and not (spec and spec.enable_adaptive_verification)
-            and self.vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
-            and get_ascend_config().finegrained_tp_config.requires_graph(self.vllm_config)
-        )
-
     def _finish_graph_tail(self, request: Request, num_computed_tokens: int) -> tuple[int, EngineCoreOutput]:
         message = (
             f"Fine-grained TP needs {1 + self.num_spec_tokens} decode tokens and one sampling slot "
@@ -269,6 +258,18 @@ class RecomputeScheduler(Scheduler):
         token_budget = self.max_num_scheduled_tokens
         spec = self.vllm_config.speculative_config
         draft_slots = spec.max_num_new_slots_for_drafting if spec is not None else 0
+        max_input_len = self.max_model_len - self.num_sampled_tokens_per_step
+        padded_num_tokens = 1 + self.num_spec_tokens
+        last_full_start = max_input_len - padded_num_tokens
+        pad_decode = (
+            self.num_spec_tokens > 0 and self.dynamic_sd_lookup is None and self.num_sampled_tokens_per_step > 0
+        )
+        fixed_graph = (
+            pad_decode
+            and not (spec and spec.enable_adaptive_verification)
+            and self.vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
+            and get_ascend_config().finegrained_tp_config.requires_graph(self.vllm_config)
+        )
         input_budget = self.scheduler_config.max_num_batched_tokens
         if self._pause_state == PauseState.PAUSED_ALL:
             # Do not schedule any requests when paused.
@@ -349,22 +350,14 @@ class RecomputeScheduler(Scheduler):
                 num_new_tokens = self.scheduler_config.long_prefill_token_threshold
             num_new_tokens = min(num_new_tokens, token_budget, input_budget - draft_slots)
 
-            # Make sure the input position does not exceed the max model len.
-            # This is necessary when using spec decoding.
-            remaining = self.max_model_len - request.num_computed_tokens - self.num_sampled_tokens_per_step
-            if (
-                remaining < 1 + self.num_spec_tokens
-                and not request.is_prefill_chunk
-                and self._requires_fixed_decode_graph()
-            ):
+            if fixed_graph and request.num_computed_tokens > last_full_start and not request.is_prefill_chunk:
                 if request.num_in_flight_tokens:
                     # Draft rejection can restore enough room for a full step.
                     req_index += 1
                 else:
-                    # finish_requests removed the current item from self.running.
                     graph_errors.append(self._finish_graph_tail(request, request.num_computed_tokens))
                 continue
-            num_new_tokens = min(num_new_tokens, remaining)
+            num_new_tokens = min(num_new_tokens, max_input_len - request.num_computed_tokens)
 
             # Apply Mamba alignment before encoder caps.
             if self.need_mamba_block_aligned_split:
@@ -686,25 +679,14 @@ class RecomputeScheduler(Scheduler):
                     # Not for diffusion where draft tokens can't be padded.
                     # No scheduled_running_reqs check: disaggregated D nodes never mix long prefills, so padding
                     # always pays off; that check only helps colocated P/D, where prefill_scheduled still guards us.
-                    if (
-                        (self.num_spec_tokens > 0 and self.dynamic_sd_lookup is None)
-                        and self.num_sampled_tokens_per_step > 0
-                        and num_new_tokens == 1
-                        and not prefill_scheduled
-                    ):
-                        padded_num_tokens = 1 + self.num_spec_tokens
-                        # Pad only when there is room for the sampled token(s).
-                        if (
-                            num_computed_tokens + padded_num_tokens + self.num_sampled_tokens_per_step
-                            <= self.max_model_len
-                        ):
+                    if pad_decode and num_new_tokens == 1 and not prefill_scheduled:
+                        if num_computed_tokens <= last_full_start:
                             if padded_num_tokens > request_token_budget:
                                 # Prefer to not schedule than schedule un-padded.
                                 break
                             num_new_tokens = padded_num_tokens
                             pad_spec_decode = True
-                        elif self._requires_fixed_decode_graph():
-                            # A new or resumed PD decode also needs a full first step.
+                        elif fixed_graph:
                             graph_errors.append(self._finish_graph_tail(request, num_computed_tokens))
                             continue
 
@@ -736,7 +718,7 @@ class RecomputeScheduler(Scheduler):
                         )
                         if num_new_tokens == 0:
                             break
-                        if pad_spec_decode and num_new_tokens != 1 + self.num_spec_tokens:
+                        if pad_spec_decode and num_new_tokens != padded_num_tokens:
                             # Alignment clipped the placeholder rows. The split
                             # aligns prefill chunks, but the padded tail rows are
                             # speculative positions, not prefill tokens. A padded
@@ -900,7 +882,7 @@ class RecomputeScheduler(Scheduler):
                 request.status = RequestStatus.RUNNING
                 request.num_computed_tokens = num_computed_tokens
                 if pad_spec_decode:
-                    assert num_new_tokens == 1 + self.num_spec_tokens
+                    assert num_new_tokens == padded_num_tokens
                     scheduled_spec_decode_tokens[request_id] = [-1] * self.num_spec_tokens
                 # Only track requests that will still be prefilling after this chunk.
                 if num_computed_tokens + num_new_tokens < request.num_tokens:
