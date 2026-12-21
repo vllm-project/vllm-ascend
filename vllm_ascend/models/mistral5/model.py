@@ -1,12 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """Mistral 5 Nano BF16 text decoder."""
 
-from unittest.mock import patch
+from copy import copy
+from functools import partial
 
 import torch
+from torch import nn
 from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size
 from vllm.model_executor.layers.linear import StackedColumnParallelLinear
-from vllm.model_executor.models.utils import AutoWeightsLoader
+from vllm.model_executor.models.utils import AutoWeightsLoader, maybe_prefix
 from vllm.models.mistral.common.layer_pattern import blocks_of_sublayers  # type: ignore[import-not-found]
 from vllm.models.mistral.mistral5.nvidia import model as mistral5  # type: ignore[import-not-found]
 from vllm.models.mistral.mistral5.nvidia import moe  # type: ignore[import-not-found]
@@ -18,23 +20,127 @@ from .ops import copy_expert_shard, dequantize_expert_shard
 _MAX_PENDING_EXPERT_BYTES = 64 * 1024 * 1024
 
 
+class NanoMoE(moe.MistralLatentMoE):
+    """Use the upstream shortcut and forward with TP-only grouped experts."""
+
+    def __init__(self, config, prefix):
+        nn.Module.__init__(self)
+        hidden, latent = config.hidden_size, config.moe_latent_size
+        self.shortcut_wide_residual = mistral5.WideResidualReadout(config.num_residual_streams)
+        self.shortcut_norm = mistral5.RMSNorm(hidden, eps=config.rms_norm_eps)
+        self.gate = moe.GateLinear(
+            hidden, config.n_routed_experts, out_dtype=torch.float32, force_fp32_compute=True, prefix=f"{prefix}.gate"
+        )
+        self.router_biases = nn.Parameter(torch.empty(config.n_routed_experts, dtype=torch.float32))
+        self.routed_expert_down_proj = moe.ReplicatedLinear(
+            hidden, latent, bias=False, prefix=f"{prefix}.routed_expert_down_proj"
+        )
+        self.routed_expert_norm = mistral5.RMSNorm(latent, eps=config.rms_norm_eps)
+        self.routed_expert_up_proj = moe.ReplicatedLinear(
+            latent, hidden, bias=False, prefix=f"{prefix}.routed_expert_up_proj"
+        )
+        self.experts = NanoExperts(
+            num_experts=config.n_routed_experts,
+            hidden_size=latent,
+            intermediate_size=config.moe_intermediate_size,
+            top_k=config.num_experts_per_tok,
+            renormalize=getattr(config, "norm_topk_prob", True),
+            custom_routing_function=partial(
+                moe.sigmoid_bias_routing,
+                router_biases=self.router_biases,
+                routed_scale=getattr(config, "routed_scaling_factor", 1.0),
+                bias_space=getattr(config, "router_bias_space", "logit"),
+            ),
+            activation_clamped_relu2_limit=config.activation_tanh_clamp_scale,
+        )
+        self.shared_experts = NanoFFN(
+            hidden_size=hidden,
+            intermediate_size=config.moe_intermediate_size * config.n_shared_experts,
+            clamp_scale=config.activation_tanh_clamp_scale,
+            quant_config=None,
+            prefix=f"{prefix}.shared_experts",
+            reduce_results=True,
+        )
+
+
+class NanoBlock(mistral5.Mistral5DecoderLayer):
+    def __init__(self, vllm_config, spec, prefix, layer_idx, sparse):
+        nn.Module.__init__(self)
+        self.layer_idx = layer_idx
+        self.spec = spec
+        self.fuse_wide_ar = False
+        self.next_wide_reads = None
+        config = vllm_config.model_config.hf_text_config
+        residual_args = (config.num_residual_streams, config.wide_residual_max_forget)
+        self.attention_wide_residual = mistral5.WideResidualConnection(*residual_args)
+        self.input_layernorm = mistral5.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        if spec.is_linear_attention:
+            self.self_attn = NanoGDP(vllm_config=vllm_config, prefix=f"{prefix}.self_attn", reduce_results=True)
+        else:
+            self.self_attn = NanoMQA(vllm_config, f"{prefix}.self_attn", sparse, spec.has_indexer)
+        self.mlp = None
+        if spec.has_ffn:
+            self.ffn_wide_residual = mistral5.WideResidualConnection(*residual_args)
+            self.post_attention_layernorm = mistral5.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+            if spec.is_moe:
+                self.mlp = NanoMoE(config, f"{prefix}.mlp")
+            else:
+                self.mlp = NanoFFN(
+                    hidden_size=config.hidden_size,
+                    intermediate_size=config.intermediate_size,
+                    clamp_scale=config.activation_tanh_clamp_scale,
+                    quant_config=None,
+                    prefix=f"{prefix}.mlp",
+                )
+
+
+class NanoModel(mistral5.Mistral5Model):
+    """Construct local layers without changing any vLLM module globals."""
+
+    def __init__(self, vllm_config, prefix):
+        nn.Module.__init__(self)
+        self.do_not_compile = True
+        self.config = config = vllm_config.model_config.hf_text_config
+        spec_config = copy(config)
+        spec_config.index_topk = config.nano_topk
+        self.layer_specs = mistral5.get_mistral5_layer_specs(spec_config)
+        self.sparse = vllm_config.model_config.max_model_len > config.nano_topk
+        self.num_residual_streams = config.num_residual_streams
+        self.residual_in_fp32 = getattr(config, "residual_in_fp32", False)
+        self.embed_tokens = mistral5.VocabParallelEmbedding(
+            config.vocab_size, config.hidden_size, prefix=maybe_prefix(prefix, "embed_tokens")
+        )
+        self.start_layer, self.end_layer = 0, len(self.layer_specs)
+        self.layers = nn.ModuleList(
+            NanoBlock(vllm_config, spec, f"{prefix}.layers.{i}", i, self.sparse)
+            for i, spec in enumerate(self.layer_specs)
+        )
+        self.wide_residual_readout = mistral5.WideResidualReadout(self.num_residual_streams)
+        self.norm = mistral5.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        for layer, successor in zip(self.layers, self.layers[1:]):
+            layer.next_wide_reads = successor.input_reads
+        self.layers[-1].next_wide_reads = lambda: (mistral5.WideRead(self.wide_residual_readout, self.norm),)
+        self.make_empty_intermediate_tensors = mistral5._make_empty_wide_residual_intermediate_tensors_factory(
+            config.hidden_size, self.num_residual_streams, self.residual_in_fp32
+        )
+
+
 class AscendMistral5NanoForCausalLM(mistral5.Mistral5ForCausalLM):
     def __init__(self, *, vllm_config, prefix=""):
-        config = vllm_config.model_config.hf_text_config
-        # Upstream hard-codes the layer constructors. Scope substitutions to
-        # construction until vLLM exposes factories. Dense MQA needs no indexer,
-        # so give the trunk a zero-width scratch buffer without enabling SFA.
-        with (
-            patch.object(config, "index_topk", 0, create=True),
-            patch.multiple(
-                mistral5,
-                MistralGDPAttention=NanoGDP,
-                MistralSparseMQAAttention=NanoMQA,
-                ClampedReLU2FeedForward=NanoFFN,
-            ),
-            patch.multiple(moe, FusedMoEFactory=NanoExperts, ClampedReLU2FeedForward=NanoFFN),
-        ):
-            super().__init__(vllm_config=vllm_config, prefix=prefix)
+        nn.Module.__init__(self)
+        self.config = config = vllm_config.model_config.hf_text_config
+        self.quant_config = vllm_config.quant_config
+        self.model = NanoModel(vllm_config, maybe_prefix(prefix, "model"))
+        self.lm_head = mistral5.ParallelLMHead(
+            config.vocab_size, config.hidden_size, prefix=maybe_prefix(prefix, "lm_head")
+        )
+        if config.tie_word_embeddings:
+            self.lm_head = self.lm_head.tie_weights(self.model.embed_tokens)
+        self.logits_processor = mistral5.LogitsProcessor(
+            config.vocab_size, soft_cap=getattr(config, "softmax_tanh_gating", None)
+        )
+        self.make_empty_intermediate_tensors = self.model.make_empty_intermediate_tensors
+        self._init_moe_metadata()
 
     def _init_moe_metadata(self):
         # TP-only grouped experts have no FusedMoE expert map or EPLB state.
@@ -65,7 +171,11 @@ class AscendMistral5NanoForCausalLM(mistral5.Mistral5ForCausalLM):
             seen = set()
             for raw_name, tensor in weights:
                 name = mistral5.map_mistral5_weight_name(raw_name, blocks)
-                if name is None or ".indexer." in name or name.endswith((".qscale_weight", ".qscale_act")):
+                if (
+                    name is None
+                    or (".indexer." in name and not self.model.sparse)
+                    or name.endswith((".qscale_weight", ".qscale_act"))
+                ):
                     continue
                 if ".experts." not in name:
                     if name in seen:
