@@ -1038,8 +1038,17 @@ def test_speculator_expects_capture_falls_back_to_owner_steps_when_field_missing
 
 def test_recapture_rejects_dynamic_k_specialized_ar_decode_before_releasing_graphs():
     """Dynamic-K fused AR decode descriptors must be rejected before dropping live graphs."""
+    from dataclasses import dataclass
+
+    @dataclass(frozen=True)
+    class _SpecializedDesc:
+        cg_mode: CUDAGraphMode
+        num_tokens: int
+        num_reqs: int
+        num_speculative_tokens: int
+
     h = _build_harness(num_spec_tokens_for_verification=3)
-    specialized_desc = SimpleNamespace(cg_mode=CUDAGraphMode.FULL, num_tokens=4, num_reqs=4, num_speculative_tokens=3)
+    specialized_desc = _SpecializedDesc(cg_mode=CUDAGraphMode.FULL, num_tokens=4, num_reqs=4, num_speculative_tokens=3)
     decode_mgr = _TestAscendSpecManager(
         mode=CUDAGraphMode.FULL_DECODE_ONLY,
         descs=[specialized_desc],
