@@ -130,6 +130,7 @@ def _check_w4a8_dispatch(as_list, group_type, case, k, n, *, fusion=True):
     scales = list(scale.unbind()) if as_list else [scale]
     assists = list(assist.unbind()) if as_list else [assist]
     method = AscendW4A8DynamicFusedMoEMethod.__new__(AscendW4A8DynamicFusedMoEMethod)
+    method._has_sharded_experts = False
     method.use_expert_weight_list = as_list
     method._quant_hidden_states = Mock(return_value=(x, x_scale))
     method._get_mlp_weights = Mock(return_value=(weights, scales, weights, scales))
