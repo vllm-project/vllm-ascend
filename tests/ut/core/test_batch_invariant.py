@@ -34,6 +34,7 @@ class TestBatchInvariant:
             (1, 0, [torch.nan, torch.inf, -torch.inf], False),
             (2.5, 0, [torch.nan, torch.inf, -torch.inf], False),
             (1, 1, [3.0], False),
+            (2.5, 2.0, [torch.nan, 1.0, -2.0], False),
             (1, 2.0, [1.0, -2.0, 0.5], True),
         ],
     )
@@ -50,7 +51,7 @@ class TestBatchInvariant:
         with patch.object(matmul, "matmul_persistent", side_effect=cpu_matmul) as mock_matmul:
             actual = matmul.addmm_batch_invariant(input_, a, b, alpha=alpha, beta=beta)
 
-        torch.testing.assert_close(actual, torch.addmm(input_, a, b, alpha=alpha, beta=beta))
+        torch.testing.assert_close(actual, torch.addmm(input_, a, b, alpha=alpha, beta=beta), equal_nan=True)
         bias = mock_matmul.call_args.kwargs.get("bias")
         if expect_fused:
             torch.testing.assert_close(bias, input_.float() * beta)
