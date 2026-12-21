@@ -103,7 +103,7 @@ def test_draft_without_hook_preserves_target_capture(monkeypatch):
     assert vars(config) == {"architectures": ["DSparkDraftModel"]}
 
 
-@pytest.mark.parametrize("value,expected", [(None, True), ("0", False), ("1", True)])
+@pytest.mark.parametrize("value,expected", [(None, False), ("0", False), ("1", True)])
 def test_qwen3_target_capture_override(monkeypatch, value, expected):
     if value is None:
         monkeypatch.delenv("VLLM_KIMI_K3_AUX_ATTN_RES_STREAM", raising=False)
@@ -120,13 +120,13 @@ def test_invalid_capture_override(monkeypatch):
         _draft().configure_target_aux_hidden_capture(_target())
 
 
-def test_undeclared_format_uses_materialized_capture(monkeypatch):
+def test_undeclared_format_uses_prefix_by_default(monkeypatch):
     monkeypatch.delenv("VLLM_KIMI_K3_AUX_ATTN_RES_STREAM", raising=False)
     target = _target()
     draft = _draft()
     del draft.config.dspark_aux_hidden_state_format
     draft.configure_target_aux_hidden_capture(target)
-    target.set_dspark_aux_capture_materialized.assert_called_once_with(True)
+    target.set_dspark_aux_capture_materialized.assert_called_once_with(False)
 
 
 def test_wrapped_target_capture(monkeypatch):
@@ -145,7 +145,7 @@ def test_missing_target_setter_preserves_native_behavior(wrapped):
 
 
 def test_configures_capture_after_loading_draft(monkeypatch):
-    monkeypatch.delenv("VLLM_KIMI_K3_AUX_ATTN_RES_STREAM", raising=False)
+    monkeypatch.setenv("VLLM_KIMI_K3_AUX_ATTN_RES_STREAM", "1")
     events = []
     target = _target()
     target.set_dspark_aux_capture_materialized = lambda enabled: events.append(("capture", enabled))

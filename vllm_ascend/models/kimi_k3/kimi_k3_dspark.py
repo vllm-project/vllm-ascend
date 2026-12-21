@@ -7,6 +7,7 @@ from copy import copy
 from dataclasses import replace
 
 import torch
+import vllm.envs as envs
 from torch import nn
 from vllm.config import CacheConfig, VllmConfig
 from vllm.distributed import get_pp_group
@@ -280,11 +281,11 @@ class AscendK3DSparkForCausalLM(UpstreamK3DSparkForCausalLM):
         align_draft_weights(self, self.model.context_proj, vllm_config)
 
     def configure_target_aux_hidden_capture(self, target_model: nn.Module) -> None:
-        """Select the raw-prefix-sum inputs required by this MLA checkpoint."""
+        """Validate the MLA draft inputs and match the target pipeline stages."""
         target = target_model.get_language_model() if hasattr(target_model, "get_language_model") else target_model
         setter = getattr(target, "set_dspark_aux_capture_materialized", None)
         if setter is None:
-            raise ValueError("K3 MLA DSpark requires a target supporting raw-prefix-sum auxiliary capture.")
+            raise ValueError("K3 MLA DSpark requires a target supporting DSpark auxiliary capture.")
         config = self.config
         target_layers = getattr(config, "dspark_target_layer_ids", None) or getattr(config, "target_layer_ids", None)
         boundaries = tuple(int(layer) + 1 for layer in (target_layers or ()))
@@ -295,7 +296,7 @@ class AscendK3DSparkForCausalLM(UpstreamK3DSparkForCausalLM):
             or target.model.config.hidden_size != config.target_hidden_size
         ):
             raise ValueError("K3 MLA draft and target auxiliary states are incompatible.")
-        setter(False)
+        setter(envs.VLLM_KIMI_K3_AUX_ATTN_RES_STREAM)
 
     def get_draft_attn_causal(self) -> list[bool]:
         causal = _uses_causal_draft_attention(self.config)

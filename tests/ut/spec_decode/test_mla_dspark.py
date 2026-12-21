@@ -229,7 +229,12 @@ def test_sparse_mla_metadata_bypasses_fia_update(monkeypatch, backend, metadata_
 
 
 @pytest.mark.parametrize("wrapped", [False, True])
-def test_shared_loader_configures_mla_model(monkeypatch, wrapped):
+@pytest.mark.parametrize("value,expected", [(None, False), ("0", False), ("1", True)])
+def test_shared_loader_configures_mla_model(monkeypatch, wrapped, value, expected):
+    if value is None:
+        monkeypatch.delenv("VLLM_KIMI_K3_AUX_ATTN_RES_STREAM", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_KIMI_K3_AUX_ATTN_RES_STREAM", value)
     spec, target = make_speculator(), make_target()
     config = spec.draft_model_config.hf_config
     draft = make_draft(config)
@@ -242,7 +247,7 @@ def test_shared_loader_configures_mla_model(monkeypatch, wrapped):
     monkeypatch.setattr(DSparkSpeculator, "load_draft_model", load)
     outer = SimpleNamespace(get_language_model=lambda: target) if wrapped else target
     assert spec.load_draft_model(outer, set()) is draft
-    target.set_dspark_aux_capture_materialized.assert_called_once_with(False)
+    target.set_dspark_aux_capture_materialized.assert_called_once_with(expected)
 
 
 @pytest.mark.parametrize(
@@ -256,7 +261,7 @@ def test_shared_loader_configures_mla_model(monkeypatch, wrapped):
         ("target_hidden_size", 8, "incompatible"),
     ],
 )
-def test_rejects_invalid_raw_contract(field, value, message):
+def test_rejects_invalid_aux_contract(field, value, message):
     spec = make_speculator()
     setattr(spec.draft_model_config.hf_config, field, value)
     draft = make_draft(spec.draft_model_config.hf_config)

@@ -254,6 +254,7 @@ def runtime(monkeypatch):
         "cdiv": lambda a, b: (a + b - 1) // b,
         "_use_attn_res_prefill_cache": lambda: False,
         "envs": SimpleNamespace(VLLM_MOE_SKIP_PADDING=True),
+        "logger": logging.getLogger(__name__),
         "is_forward_context_available": lambda: True,
         "get_forward_context": lambda: context.forward,
         "get_pp_group": lambda: context.pp,
@@ -265,7 +266,6 @@ def runtime(monkeypatch):
         "vllm_version_is": lambda _target: True,
         "spec_decode_needs_target_embed": lambda _: False,
     }
-    load_definitions("vllm_ascend/worker/dspark_utils.py", {"use_kimi_gqa_attn_res_stream"}, namespace)
     # Transport and sharding use the repository implementations, including
     # multi-dimensional residuals and zero-length token tensors.
     transport = ast.parse((ROOT / "vllm_ascend/worker/v2/pp_transport.py").read_text())
@@ -604,22 +604,19 @@ def build_aux_model(runtime, stage, spec_config):
 
 
 @pytest.mark.parametrize("stage", range(4))
+@pytest.mark.parametrize("enabled", [False, True])
 @pytest.mark.parametrize(
-    "draft_type,draft_arch,override,materialized",
+    "draft_type,draft_arch",
     [
-        ("qwen3", "DSparkDraftModel", None, True),
-        ("qwen3", "Qwen3DSparkModel", False, False),
-        ("speculators", "Qwen3DSparkModel", None, True),
-        ("speculators", "Qwen3DSparkModel", False, False),
-        ("speculators", "Qwen3DSparkModel", True, True),
-        ("kimi_k3", "K3DSparkModel", True, False),
-        (None, None, True, False),
+        ("qwen3", "DSparkDraftModel"),
+        ("qwen3", "Qwen3DSparkModel"),
+        ("speculators", "Qwen3DSparkModel"),
+        ("k3_dspark", "K3DSparkModel"),
+        (None, None),
     ],
 )
-def test_aux_contract_selected_before_draft_load(runtime, stage, draft_type, draft_arch, override, materialized):
-    envs = runtime[0]["envs"]
-    envs.is_set = lambda name: name == "VLLM_KIMI_K3_AUX_ATTN_RES_STREAM" and override is not None
-    envs.VLLM_KIMI_K3_AUX_ATTN_RES_STREAM = bool(override)
+def test_aux_contract_selected_before_draft_load(runtime, stage, draft_type, draft_arch, enabled):
+    runtime[0]["envs"].VLLM_KIMI_K3_AUX_ATTN_RES_STREAM = enabled
     spec_config = (
         SimpleNamespace(
             method="dspark",
@@ -631,7 +628,7 @@ def test_aux_contract_selected_before_draft_load(runtime, stage, draft_type, dra
         else None
     )
     model = build_aux_model(runtime, stage, spec_config)
-    assert model.dspark_aux_capture_materialized is materialized
+    assert model.dspark_aux_capture_materialized is (enabled and spec_config is not None)
     assert model.use_sequence_parallel is True
 
 
@@ -650,6 +647,7 @@ def test_dflash_pp_aux_stream_and_embedding(runtime, monkeypatch, stage, stream,
 
     namespace, context = runtime
     monkeypatch.setattr(parallel_state, "get_pp_group", lambda: context.pp)
+    namespace["envs"].VLLM_KIMI_K3_AUX_ATTN_RES_STREAM = not materialized
     namespace["spec_decode_needs_target_embed"] = spec_decode_needs_target_embed
     draft_hf = SimpleNamespace()
     if stream is not None:

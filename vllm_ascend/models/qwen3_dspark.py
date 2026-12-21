@@ -1,11 +1,10 @@
 import torch
+import vllm.envs as envs
 from vllm.config import VllmConfig
-from vllm.logger import logger
 from vllm.model_executor.models.qwen3_dspark import Qwen3DSparkForCausalLM
 
 from vllm_ascend.models.quarot_utils import align_draft_weights
 from vllm_ascend.ops.linear_op import dspark_mlp_tp_context
-from vllm_ascend.worker.dspark_utils import use_kimi_gqa_attn_res_stream
 
 
 class AscendQwen3DSparkForCausalLM(Qwen3DSparkForCausalLM):
@@ -36,9 +35,7 @@ class AscendQwen3DSparkForCausalLM(Qwen3DSparkForCausalLM):
             if callable(get_language_model):
                 set_capture_mode = getattr(get_language_model(), "set_dspark_aux_capture_materialized", None)
         if set_capture_mode is not None:
-            materialized = use_kimi_gqa_attn_res_stream()
-            set_capture_mode(materialized)
-            logger.info_once("Kimi GQA DSpark auxiliary stream: %s", "attn_res" if materialized else "prefix_only")
+            set_capture_mode(envs.VLLM_KIMI_K3_AUX_ATTN_RES_STREAM)
 
     def post_process(self, vllm_config: VllmConfig) -> None:
         align_draft_weights(self, self.model.fc, vllm_config)

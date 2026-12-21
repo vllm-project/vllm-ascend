@@ -25,6 +25,7 @@ from vllm.distributed import (
 )
 from vllm.distributed.parallel_state import GroupCoordinator, model_parallel_is_initialized
 from vllm.forward_context import get_forward_context, is_forward_context_available
+from vllm.logger import logger
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEFactory,
     fused_moe_make_expert_params_mapping,
@@ -114,7 +115,6 @@ from vllm_ascend.quantization.methods.base import PreparedLinearInput
 from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicLinearMethod
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
 from vllm_ascend.utils import get_rotation_path, is_950, npu_stream_switch, vllm_version_is
-from vllm_ascend.worker.dspark_utils import use_kimi_gqa_attn_res_stream
 from vllm_ascend.worker.v2.pp_transport import (
     make_empty_intermediate_tensors as make_pp_empty_intermediate_tensors,
 )
@@ -1201,9 +1201,6 @@ class AscendKimiLinearModel(UpstreamKimiLinearModel):
         "g_proj",
     ]
     packed_modules_mapping["wk_weights_proj"] = ["wk", "weights_proj"]
-    # Legacy Qwen3 GQA DSpark checkpoints consume the materialized input
-    # to each selected Kimi layer. MLA DSpark checkpoints consume the raw
-    # prefix-sum stream used by upstream vLLM, so keep that as the default.
     dspark_aux_capture_materialized = False
 
     def _maybe_add_hidden_state(
@@ -1235,14 +1232,11 @@ class AscendKimiLinearModel(UpstreamKimiLinearModel):
         # on every stage before upstream reserves receive buffers/relay slots.
         spec_config = vllm_config.speculative_config
         if spec_config is not None and spec_config.method == "dspark":
-            draft_config = spec_config.draft_model_config.hf_config
-            # Speculators checkpoints expose the normalized architecture under
-            # model_type="speculators". Legacy drafts may still use DSparkDraftModel.
-            architectures = draft_config.architectures or ()
-            is_gqa = "Qwen3DSparkModel" in architectures or (
-                draft_config.model_type == "qwen3" and "DSparkDraftModel" in architectures
+            self.dspark_aux_capture_materialized = envs.VLLM_KIMI_K3_AUX_ATTN_RES_STREAM
+            logger.info(
+                "Kimi DSpark auxiliary stream: %s",
+                "attn_res" if self.dspark_aux_capture_materialized else "prefix_only",
             )
-            self.dspark_aux_capture_materialized = is_gqa and use_kimi_gqa_attn_res_stream()
         elif spec_config is not None and spec_config.method == "dflash":
             draft_hf_config = getattr(spec_config.draft_model_config, "hf_config", None)
             dflash_config = getattr(draft_hf_config, "dflash_config", None)
