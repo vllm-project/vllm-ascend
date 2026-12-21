@@ -35,17 +35,39 @@ class Qwen4ExpJitKernel(AscendTritonJitKernel["Qwen4ExpJitKernel.CompileKey"]):
         self.dynamic_scalars = dynamic_scalars
         super().__init__()
 
+    @property
+    def constexpr_arg_names(self) -> frozenset[str]:
+        """The constexpr parameters the kernel declares.
+
+        Triton keys a constexpr by its exact value and every other integer
+        argument by its specialization class, so the declaration - not the
+        spelling of the argument names - is what decides the compile key.
+        A kernel whose declaration cannot be read is reported instead of
+        guessed: a wrong guess compiles a specialization the production launch
+        never produces, and the first request still pays for the real one.
+        """
+        constexprs = getattr(self.kernel, "constexprs", None)
+        if constexprs is None:
+            raise TypeError(
+                f"kernel {getattr(self.kernel, '__name__', self.kernel)!r} does not declare its constexpr arguments"
+            )
+        names = []
+        for item in constexprs:
+            # Triton records the constexpr parameters by index; a name is
+            # accepted as well so the owner does not depend on that detail.
+            names.append(item if isinstance(item, str) else self.kernel.arg_names[item])
+        return frozenset(names)
+
     def key_from_launch(self, *args, **kwargs):
         inputs = dict(zip(self.kernel.arg_names, args))
         inputs.update(kwargs)
+        constexpr_names = self.constexpr_arg_names
         for name, value in inputs.items():
             if isinstance(value, TritonWarmupTensor):
                 # Pointer dtype and alignment specialize Triton; the shape is
                 # expressed by the explicit scalar launch arguments instead.
                 inputs[name] = TritonWarmupTensor(value.dtype, aligned=value.aligned)
-            # The Qwen4Exp kernels spell their constexpr parameters in
-            # uppercase; every other integer is a runtime scalar.
-            elif type(value) is int and not name.isupper():
+            elif type(value) is int and name not in constexpr_names:
                 representative = triton_scalar_specialization_rep(value)
                 if name in self.dynamic_scalars:
                     # do_not_specialize keeps the integer type, not the
