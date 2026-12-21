@@ -338,7 +338,7 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
     | DP RPC port | 19511 | 19513 |
     | Master port | 29610 | 29630 |
     | Mooncake role / KV port | `kv_producer` / 33610 | `kv_consumer` / 33630 |
-    | Maximum context / sequences / batched tokens | 1048576 / 64 / 8192 | 1048576 / 32 / 8192 |
+    | Maximum context / sequences / batched tokens | 135168 / 64 / 8192 | 135168 / 32 / 8192 |
 
     Both roles load `Eco-Tech/Qwen4-35B-A3B-w4a8-mtp`. Set `local_ip` to the serving host address and `nic_name` to its network interface in each command block. Provide sufficient host memory for Engram CPU offload.
 
@@ -387,7 +387,7 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
         --data-parallel-rpc-port 19511 \
         --master-addr "${local_ip}" \
         --master-port 29610 \
-        --max-model-len 1048576 \
+        --max-model-len 135168 \
         --max-num-seqs 64 \
         --max-num-batched-tokens 8192 \
         --gpu-memory-utilization 0.9 \
@@ -447,7 +447,7 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
         --data-parallel-rpc-port 19513 \
         --master-addr "${local_ip}" \
         --master-port 29630 \
-        --max-model-len 1048576 \
+        --max-model-len 135168 \
         --max-num-seqs 32 \
         --max-num-batched-tokens 8192 \
         --gpu-memory-utilization 0.9 \
@@ -493,7 +493,7 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
 
     **A2 series key parameters:**
 
-    - Prefill runs TP1 × PP2 × DP1 on devices `0,1` (`--max-num-seqs 64`), and Decode runs TP1 × PP1 × DP2 on devices `2,3` (`--max-num-seqs 32`), both with `--enable-expert-parallel`, `--max-model-len 1048576`, and `--max-num-batched-tokens 8192`.
+    - Prefill runs TP1 × PP2 × DP1 on devices `0,1` (`--max-num-seqs 64`), and Decode runs TP1 × PP1 × DP2 on devices `2,3` (`--max-num-seqs 32`), both with `--enable-expert-parallel`, `--max-model-len 135168`, and `--max-num-batched-tokens 8192`.
     - Prefill uses `--enforce-eager`; Decode uses `FULL_DECODE_ONLY`.
     - Both roles enable Model Runner V2, `VLLM_KV_CACHE_LAYOUT=BLHNC` (for per-head Mooncake transfer at TP1), `PYTORCH_NPU_ALLOC_CONF=pinned_mem_register:True`, `--async-scheduling`, `--mamba-ssm-cache-dtype bfloat16`, Engram CPU offload (`dp_shared_memory=false` for Prefill and `true` for Decode), three-token MTP, `enable_flashcomm1`, `enable_cpu_binding`, `enable_shared_expert_dp`, `multistream_overlap_shared_expert`, and `fuse_norm_quant=false` (Decode also enables `recompute_scheduler_enable`, `enable_npugraph_ex`, and `enable_static_kernel=true` with `enable_super_kernel=false`), with separate HCCL socket ranges (`63000-63099` / `63100-63199`) and buffer sizes (`512` / `768`).
     - Mooncake connects Prefill (`kv_producer`, port `33610`) and Decode (`kv_consumer`, port `33630`) via `MooncakeConnectorV2`.
@@ -961,7 +961,7 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
         --data-parallel-rpc-port 19511 \
         --master-addr "${local_ip}" \
         --master-port 29610 \
-        --max-model-len 1048576 \
+        --max-model-len 135168 \
         --max-num-seqs 64 \
         --max-num-batched-tokens 8192 \
         --gpu-memory-utilization 0.9 \
@@ -1021,7 +1021,7 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
         --data-parallel-rpc-port 19513 \
         --master-addr "${local_ip}" \
         --master-port 29630 \
-        --max-model-len 1048576 \
+        --max-model-len 135168 \
         --max-num-seqs 32 \
         --max-num-batched-tokens 8192 \
         --gpu-memory-utilization 0.9 \
@@ -1602,8 +1602,8 @@ The W4A8C8 PD and pooling examples set `--max-model-len` to 135168 on A3 series 
 | A2 series | Colocated (W4A8-MTP) | 0–1 | 2 × 1 × 1 | 1048576 | 32 | 4096 |
 | A3 series | Colocated (W4A8C8) | 0–1 | 2 × 1 × 1 | 1048576 | 8 | 8192 |
 | 950DT products | Colocated (W4A8C8-MXFP) | 2 | 1 × 1 × 1 | 131072 | 8 | 8192 |
-| A2 series | Prefill (W4A8-MTP basic PD & pooling) | 0–1 | 1 × 2 × 1 | 1048576 | 64 | 8192 |
-| A2 series | Decode (W4A8-MTP basic PD & pooling) | 2–3 | 1 × 1 × 2 | 1048576 | 32 | 8192 |
+| A2 series | Prefill (W4A8-MTP basic PD & pooling) | 0–1 | 1 × 2 × 1 | 135168 | 64 | 8192 |
+| A2 series | Decode (W4A8-MTP basic PD & pooling) | 2–3 | 1 × 1 × 2 | 135168 | 32 | 8192 |
 | A3 series | Prefill (W4A8C8 basic PD & pooling) | 0–1 | 1 × 2 × 1 | 135168 | 64 | 8192 |
 | A3 series | Decode (W4A8C8 basic PD & pooling) | 2–3 | 1 × 1 × 2 | 135168 | 64 | 8192 |
 | 950DT products | Prefill (W4A8C8-MXFP basic PD & pooling) | 2 | 1 × 1 × 1 | 143360 | 128 | 8192 |
