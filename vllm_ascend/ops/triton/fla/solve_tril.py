@@ -46,8 +46,8 @@ def solve_tril_16x16_kernel(
     else:
         bos, eos = i_b * T, i_b * T + T
 
-    A = A + (bos * H + i_h).to(tl.int64) * BT
-    Ad = Ad + (bos * H + i_h).to(tl.int64) * 16
+    A = A + (bos.to(tl.int64) * H + i_h) * BT
+    Ad = Ad + (bos.to(tl.int64) * H + i_h) * 16
 
     base_t = i_t * LARGE_BLOCK_T
 
@@ -164,9 +164,9 @@ def merge_16x16_to_32x32_inverse_kernel(
     else:
         bos, eos = i_b * T, i_b * T + T
 
-    A += (bos * H + i_h).to(tl.int64) * 32
-    Ad += (bos * H + i_h).to(tl.int64) * 16
-    Ai += (bos * H + i_h).to(tl.int64) * 32
+    A += (bos.to(tl.int64) * H + i_h) * 32
+    Ad += (bos.to(tl.int64) * H + i_h) * 16
+    Ai += (bos.to(tl.int64) * H + i_h) * 32
 
     p_A_21 = tl.make_block_ptr(A, (T, 32), (H * 32, 1), (i_t * 32 + 16, 0), (16, 16), (1, 0))
     p_Ad_11 = tl.make_block_ptr(Ad, (T, 16), (H * 16, 1), (i_t * 32, 0), (16, 16), (1, 0))
@@ -230,9 +230,9 @@ def merge_16x16_to_64x64_inverse_kernel(
         bos, eos = i_b * T, i_b * T + T
 
     # Base pointers (already offset by batch and head)
-    A += (bos * H + i_h).to(tl.int64) * 64
-    Ad += (bos * H + i_h).to(tl.int64) * 16
-    Ai += (bos * H + i_h).to(tl.int64) * 64
+    A += (bos.to(tl.int64) * H + i_h) * 64
+    Ad += (bos.to(tl.int64) * H + i_h) * 16
+    Ai += (bos.to(tl.int64) * H + i_h) * 64
 
     # int64 rows: offs_m * (H * 64) overflows int32 for one long sequence.
     row_start = (i_t * 64).to(tl.int64)

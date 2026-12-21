@@ -24,7 +24,7 @@ everything the PR description must state — is in the
 - [ ] CPU unit tests, when applicable: `tests/ut/model_executor/warmup/` for warmup and wrapper logic, named after the component they exercise; unit tests mirror the source path under `tests/ut/` (see [Write and run tests](testing.md)).
 - [ ] Repository-wide deliverables: see the [contribution guide](index.md) and [release note guide](https://github.com/vllm-project/vllm-ascend/blob/main/release_notes/README.md).
 
-## CustomOp and `torch.compile` registration
+## CustomOp and torch.compile registration
 
 - Integrate the operator through an existing CustomOp or attention entry
     point. The implementation matches the documented inputs, outputs and
@@ -118,7 +118,7 @@ The worker compiles registered TileLang kernels before ACL Graph capture. Upstre
 
 ### Integrate execution
 
-TileLang's TVM FFI adapter installs the Torch NPU stream callback automatically and reads the current PyTorch NPU stream for each invocation. Validate non-default streams and changing inputs across graph replay.
+TileLang's TVM FFI adapter installs the PyTorch NPU stream callback automatically and reads the current PyTorch NPU stream for each invocation. Validate non-default streams and changing inputs across graph replay.
 
 Allocate persistent workspaces through `current_workspace_manager()` before memory profiling and graph capture, and retain their storage across replay. Test workspace reuse, output addresses and write boundaries, including first execution during capture when supported.
 
