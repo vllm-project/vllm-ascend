@@ -498,18 +498,14 @@
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.renderers.online_renderer.OnlineRenderer.{__init__,render_chat,render_completion,render_responses}`
 #    Why:
-#       vLLM clamps the output limit to the remaining context. Ascend 0.34
-#       deployments require an error when the full request cannot fit.
+#       Clamping output to the remaining context can leave no room for drafts.
 #    How:
-#       Read the draft count and generation default at renderer startup.
-#       Check the final prompt, including expanded media and reused decode
-#       IDs, before dispatch. Leave room for the last verification step
-#       even when the client omits the output limit.
+#       Apply the v0.31 input limit to rendered prompts, reserving draft
+#       slots even when the client omits the output limit.
 #    Related PR:
 #       https://github.com/vllm-project/vllm/pull/57035
 #    Future Plan:
-#       Drop this release-only patch when moving off 0.34.0. If strict
-#       validation is still needed, propose an opt-in policy upstream.
+#       Drop after 0.34.0 and propose opt-in validation upstream if needed.
 #
 # ** 18. File: platform/patch_speculative_config.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
