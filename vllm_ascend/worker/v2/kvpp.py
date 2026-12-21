@@ -8,10 +8,12 @@ import torch
 from vllm.distributed.kv_transfer import get_kv_transfer_group
 
 from vllm_ascend.ascend_config import KVPPConfig
-from vllm_ascend.core.kv_cache_placement import build_kvpp_layer_layout, create_kvpp_cache_allocation_plan
+from vllm_ascend.core.kv_cache_placement import (
+    bundle_bytes,
+    get_kvpp_allocation_plan,
+)
 from vllm_ascend.distributed.kvpp import BroadcastKVPPTransport
 from vllm_ascend.distributed.parallel_state import get_kvpp_group
-from vllm_ascend.worker.kvpp_cache import get_kvpp_cache_specs
 
 
 def _uses_layerwise_store(transfer: Any) -> bool:
@@ -55,17 +57,18 @@ class KVPPRuntime:
                 for name in group.layer_names
             }
         group = get_kvpp_group()
-        plan = create_kvpp_cache_allocation_plan(
-            vllm_config, get_kvpp_cache_specs(kv_cache_config), group.rank_in_group
-        )
+        plan = get_kvpp_allocation_plan(kv_cache_config)
+        if plan is None:
+            raise ValueError("KVPP requires an initialized KVPP allocation plan on kv_cache_config.")
         if not plan.layer_owner_ranks:
             return cls()
         layer_buffers = {}
         for name, bundle in plan.layer_bundles.items():
             if name not in plan.layer_owner_ranks:
                 continue
-            _, size = build_kvpp_layer_layout(bundle, plan.tensor_sizes, kv_cache_config.num_blocks)
-            first = kv_caches[name][0]
+            size = bundle_bytes(bundle, plan.logical_cache_spec, kv_cache_config.num_blocks)
+            bound_cache = kv_caches[name]
+            first = bound_cache[0] if isinstance(bound_cache, (tuple, list)) else bound_cache
             storage = first.untyped_storage()
             base = first.storage_offset() * first.element_size()
             # The allocator binds every component to this contiguous layer span.

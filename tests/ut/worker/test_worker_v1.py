@@ -2062,6 +2062,13 @@ class TestKVPPWorkerBudget(TestBase):
                 for available, expected in ((cost * 3 - 1, 952), (cost * 3, 1428)):
                     self.assertEqual(worker._apply_kvpp_memory_budget(available), expected)
                     self.assertEqual(worker.available_kv_cache_memory_bytes, available)
+        from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import KV_CACHE_BUFFER_ALIGNMENT
+
+        specs = make_kvpp_specs()
+        worker, _ = self.get_specs(make_kvpp_config(3, 1), specs, [layer_name(17)], 0, 1)
+        worker.vllm_config.kv_transfer_config = SimpleNamespace(kv_connector="MooncakeConnectorV2")
+        self.assertEqual(worker._apply_kvpp_memory_budget(392 * 3 - 1 + KV_CACHE_BUFFER_ALIGNMENT), 952)
+        self.assertEqual(worker._apply_kvpp_memory_budget(392 * 3 + KV_CACHE_BUFFER_ALIGNMENT), 1428)
 
     def test_dspark_windowed_drafts_use_full_layout_only_for_kvpp(self):
         for rank in range(3):
@@ -2095,7 +2102,7 @@ class TestKVPPWorkerBudget(TestBase):
                         self.assertIsNot(returned, specs)
                         self.assertEqual(plan.logical_cache_spec, returned)
                         self.assertEqual(plan.layer_owner_ranks, full.layer_owner_ranks)
-                        self.assertEqual(plan.tensor_sizes, full.tensor_sizes)
+                        self.assertEqual(plan.layer_bundles, full.layer_bundles)
                         self.assertEqual(plan.get_num_blocks(8192), full.get_num_blocks(8192))
                         for name, spec in returned.items():
                             if name in drafts:
