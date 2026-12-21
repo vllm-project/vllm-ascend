@@ -1319,7 +1319,8 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         if block_table.shape[0] != num_reqs:
             block_table = block_table[:num_reqs]
 
-        return AscendDSAV41Metadata(
+        metadata_factory = self.common_v41_batch_metadata.get("metadata_factory", AscendDSAV41Metadata)
+        return metadata_factory(
             block_table=block_table,
             slot_mapping=(
                 self._state_slot_replay_views.get((self._slot_mapping,), num_tokens)[0]
