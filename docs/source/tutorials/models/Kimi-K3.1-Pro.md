@@ -184,7 +184,7 @@ On Atlas 800I A3, P0–P3 and P4–P7 form two independent Prefill instances tha
 
     === "Prefill"
 
-        Save the Prefill template below as `run_dp_template.sh`. Fill in the local IP, NIC, model paths, KV/HCCL ports, and the top-level `API_PORT`, `NODE_RANK`, `MASTER_ADDR`, and `MASTER_PORT` variables, then start it directly with Bash. The script automatically sets `--headless` on P1–P3 and P5–P7.
+        Save the Prefill template below as `run_dp_template.sh`. Fill in the local IP, NIC, model paths, KV/HCCL ports, and the top-level `API_PORT`, `NODE_RANK`, `MASTER_ADDR`, and `MASTER_PORT` variables, then start it directly with Bash.
 
         ```bash
         #!/usr/bin/env bash
@@ -752,7 +752,7 @@ The Decode launcher is located at [`vllm-ascend/examples/external_online_dp/laun
 
     Save the matching Prefill template as `run_dp_template.sh` on each P node, fill in its variables, and run it directly without positional arguments. This deployment uses DP=1 and PP=4 on Prefill, with one PP stage per node.
 
-    Each four-node Prefill group uses TP1, PCP16, and DCP16, with 16 NPU devices per node. Set the Prefill KV port to `33100` and the HCCL base port to `45000` with range `45000-45511`.
+    Apply the table below separately to P0–P3 and P4–P7. Each group uses TP1, PCP16 and DCP16 with 16 NPUs per node. Use `29501` for `MASTER_PORT`, `33100` for the Prefill KV port and `45000` for the HCCL base port (range `45000-45511`).
 
     ```bash
     bash run_dp_template.sh
@@ -762,8 +762,8 @@ The Decode launcher is located at [`vllm-ascend/examples/external_online_dp/laun
     |---|---|
     | `NODE_RANK` | Set to `0, 1, 2, 3` within each group (P0–P3 and P4–P7). |
     | `MASTER_ADDR` | Use the P0 IP on P0–P3 and the P4 IP on P4–P7. |
-    | `MASTER_PORT` | Use `29501` in each group. |
-    | `PREFILL_DP_RPC_PORT` | Use the same DP RPC port in each four-node group, distinct from `MASTER_PORT`. The reference uses `16341`. |
+    | `MASTER_PORT` | Use the same Prefill master port on all four P nodes. |
+    | `PREFILL_DP_RPC_PORT` | Use the same DP RPC port on all four P nodes, distinct from `MASTER_PORT`. The reference uses `16341`. |
     | `API_PORT` | Set to `29088`. Only P0 and P4 expose an API. |
 
     The template automatically adds `--headless` on P1–P3 and P5–P7. Start P0 and P4 before their peers, keeping model paths, layer partitioning, and parallelism settings consistent across both groups.
@@ -795,13 +795,9 @@ The Decode launcher is located at [`vllm-ascend/examples/external_online_dp/laun
 
 
     ```bash
-    DECODER_IPS=(
-        "<D0_IP>" "<D1_IP>" "<D2_IP>" "<D3_IP>"
-        "<D4_IP>" "<D5_IP>" "<D6_IP>" "<D7_IP>"
-    )
     DECODER_HOSTS=()
     DECODER_PORTS=()
-    for decoder_ip in "${DECODER_IPS[@]}"; do
+    for decoder_ip in '<D0_IP>' '<D1_IP>' '<D2_IP>' '<D3_IP>' '<D4_IP>' '<D5_IP>' '<D6_IP>' '<D7_IP>'; do
         for ((port = 29000; port <= 29015; port++)); do
             DECODER_HOSTS+=("$decoder_ip")
             DECODER_PORTS+=("$port")
@@ -824,19 +820,9 @@ The Decode launcher is located at [`vllm-ascend/examples/external_online_dp/laun
     PROXY_PORT="<PROXY_PORT>"
     P0_IP="<P0_IP>"
     P4_IP="<P4_IP>"
-    D0_IP="<D0_IP>"
-    D1_IP="<D1_IP>"
-    D2_IP="<D2_IP>"
-    D3_IP="<D3_IP>"
-    D4_IP="<D4_IP>"
-    D5_IP="<D5_IP>"
-    D6_IP="<D6_IP>"
-    D7_IP="<D7_IP>"
     DECODE_ENDPOINTS=()
-    for ip in "$D0_IP" "$D1_IP" "$D2_IP" "$D3_IP" "$D4_IP" "$D5_IP" "$D6_IP" "$D7_IP"; do
-        for ((port = 29000; port <= 29015; port++)); do
-            DECODE_ENDPOINTS+=("$ip:$port")
-        done
+    for ip in '<D0_IP>' '<D1_IP>' '<D2_IP>' '<D3_IP>' '<D4_IP>' '<D5_IP>' '<D6_IP>' '<D7_IP>'; do
+        DECODE_ENDPOINTS+=("$ip":{29000..29015})
     done
 
     python3 -m coord \
@@ -993,7 +979,7 @@ The 1M examples use the same layout as [Section 5.1](#51-pd-deployment) for each
 
 === "A3 series"
 
-    A3 1M deployment uses the same 8P+8D layout as [Section 5.1](#51-pd-deployment). Both 1M templates set `--max-model-len 1048576` and `VLLM_KV_CACHE_LAYOUT=BLHNC`. Decode uses `--gpu-memory-utilization 0.92` and `--no-enable-prefix-caching`.
+    For A3, both 1M templates set `--max-model-len 1048576` and `VLLM_KV_CACHE_LAYOUT=BLHNC`. Decode uses `--gpu-memory-utilization 0.92` and `--no-enable-prefix-caching`.
 
     The 1M limit includes both input and output tokens. Reserve space for the generated response.
 
@@ -1001,7 +987,7 @@ The 1M examples use the same layout as [Section 5.1](#51-pd-deployment) for each
 
     === "Prefill"
 
-        Save the Prefill template below as `run_dp_template.sh`. Fill in the local IP, NIC, model paths, KV/HCCL ports, and the top-level `API_PORT`, `NODE_RANK`, `MASTER_ADDR`, and `MASTER_PORT` variables, then start it directly with Bash. The script automatically sets `--headless` on P1–P3 and P5–P7.
+        Save the 1M Prefill template below as `run_dp_template.sh` on each Prefill node. Set the node and network variables for each four-node group as described in [Section 5.1.2](#512-start-the-engines-and-proxy).
 
         ```bash
         #!/usr/bin/env bash
@@ -2305,13 +2291,13 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
 
 === "A3 series"
 
-    Before starting pooled engines, ensure MetaService and all 16 standalone providers are ready. Use the pooled templates in this section, which load `runtime_env.sh` and the client configuration. Keep A3 Prefill `<PREFILL_DP_RPC_PORT>` identical within each four-node group and distinct from `MASTER_PORT`; Prefill DP rank remains `0`.
+    Before starting pooled engines, ensure MetaService and all 16 standalone providers are ready. Use the pooled templates in this section, which load `runtime_env.sh` and the client configuration. Apply the Prefill table separately to P0–P3 and P4–P7. Both groups use `MASTER_PORT=29501` and Prefill DP rank `0`.
 
     **Start Prefill (P0–P7)**
 
     Save the matching Prefill template as `run_dp_template.sh` on each P node, fill in its variables, and run it directly without positional arguments. This deployment uses DP=1 and PP=4 on Prefill, with one PP stage per node.
 
-    Each four-node Prefill group uses TP1, PCP16, and DCP16, with 16 NPU devices per node. Set the Prefill KV port to `33100` and the HCCL base port to `45000` with range `45000-45511`.
+    On A3, Prefill uses TP1, PCP16, and DCP16, with 16 NPU devices per node.
 
     ```bash
     bash run_dp_template.sh
@@ -2321,8 +2307,8 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
     |---|---|
     | `NODE_RANK` | Set to `0, 1, 2, 3` within each group (P0–P3 and P4–P7). |
     | `MASTER_ADDR` | Use the P0 IP on P0–P3 and the P4 IP on P4–P7. |
-    | `MASTER_PORT` | Use `29501` in each group. |
-    | `PREFILL_DP_RPC_PORT` | Use the same DP RPC port in each four-node group, distinct from `MASTER_PORT`. The reference uses `16341`. |
+    | `MASTER_PORT` | Use the same Prefill master port on all four P nodes. |
+    | `PREFILL_DP_RPC_PORT` | Use the same DP RPC port on all four P nodes, distinct from `MASTER_PORT`. The reference uses `16341`. |
     | `API_PORT` | Set to `29088`. Only P0 and P4 expose an API. |
 
     The template automatically adds `--headless` on P1–P3 and P5–P7. Start P0 and P4 before their peers, keeping model paths, layer partitioning, and parallelism settings consistent across both groups.
@@ -2350,7 +2336,7 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
 
     The supplied lookup identifier is `0` on both Prefill and Decode, separate from the Mooncake KV ports `33100` and `33500`. `lookup_rpc_port` identifies the local pool scheduler/worker IPC endpoint; it is not the MetaService address, PP node rank, or an automatically assigned Memcache registration rank. Engine processes on separate hosts can reuse the identifier.
 
-    Once P0, P4 and all 128 Decode APIs are ready, start the Proxy with the command in [Section 5.1.2](#512-start-the-engines-and-proxy), registering P0 and P4 as prefillers and all 16 ports on each of D0–D7 as decoders. Use their actual API ports. Clients use the same `kimi-k3.1-pro` name through the Proxy.
+    Once P0, P4 and all 128 Decode APIs are ready, register them with the Proxy as shown in [Section 5.1.2](#512-start-the-engines-and-proxy). Clients use the same `kimi-k3.1-pro` name through the Proxy.
 
     | Setting | A3 pooled Prefill | A3 pooled Decode |
     |---|---|---|
@@ -2389,7 +2375,7 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
 
 === "A3 series"
 
-    The registered capacities below assume the reference configuration of 1 GiB per provider. After changing DRAM capacity, verify registration against the actual configuration rather than a fixed 16 GiB total.
+    If you change the DRAM allocation, adjust the expected capacity below to match your configuration.
 
 
     Check the current provider PID and its current initialization log on every node. Query the configured MetaService, bypassing HTTP proxies:
