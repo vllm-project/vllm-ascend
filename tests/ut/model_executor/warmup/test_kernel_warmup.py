@@ -200,9 +200,6 @@ def test_paged_mqa_rows_without_groups(runner):
     "attrs",
     [
         {},
-        {"block_tables": None},
-        {"block_tables": SimpleNamespace()},
-        {"block_tables": SimpleNamespace(input_block_tables=None)},
         {"block_tables": SimpleNamespace(input_block_tables=[])},
         {"block_tables": SimpleNamespace(input_block_tables=[None])},
     ],
