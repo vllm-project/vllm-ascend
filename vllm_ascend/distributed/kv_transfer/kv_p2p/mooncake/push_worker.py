@@ -293,6 +293,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
     """Coordinate P layer batches and D completion accounting."""
 
     delay_free = True
+    guard_step_reuse = False
 
     def __init__(self, vllm_config, engine_id, kv_cache_config) -> None:
         super().__init__(vllm_config, engine_id, kv_cache_config)
@@ -1248,6 +1249,52 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         if last_layer:
             self._send_completions()
 
+    def _can_defer_write(self, batch: LayerTransferBatch) -> bool:
+        """Final chunks are pinned by delay_free. Earlier chunks must cover immutable pages."""
+        name = batch.layer_name
+        for req in batch.requests:
+            state = self._reqs_send_state.get(req.request_id)
+            if state is None or state.error or state.metadata is None:
+                return False
+            if req.end_token >= state.metadata.num_prompt_tokens:
+                continue
+            spec = self.kv_cache_specs[self.layer_name_to_spec_index[name]]
+            if (
+                not name.endswith((".self_attn.attn", ".self_attn.indexer.compressed_key_cache"))
+                or isinstance(spec, MambaSpec)
+                or is_circular_kv_cache_spec(spec)
+                or getattr(spec, "sliding_window", None) is not None
+                or getattr(spec, "num_retained_tokens", None) is not None
+            ):
+                return False
+            idx = self._layer_indices[name]
+            size = self.transfer_metadata.layer_block_sizes[idx]
+            scale = self.transfer_metadata.block_size_scales[idx][0]
+            if size <= 0 or scale <= 0 or size % scale:
+                return False
+            page = size // scale
+            if req.start_token >= req.end_token or req.start_token % page or req.end_token % page:
+                return False
+        return True
+
+    def _wait_for_reusable_sources(self) -> None:
+        # The store may rotate a shared slot before the next forward. Use its
+        # normal release fence even for the last chunk of a pinned request.
+        shared = set()
+        pending = []
+        for batch, future in self._pending_sends:
+            if future.done():
+                continue
+            layer_idx = self._shared_layer_indices.get(batch.layer_name)
+            if layer_idx is not None:
+                shared.add(layer_idx)
+            elif not self._can_defer_write(batch):
+                pending.append(future)
+        for layer_idx in shared:
+            self.wait_for_layer_reuse(layer_idx)
+        if pending:
+            wait_futures(pending)
+
     def wait_for_save(self) -> None:
         if not self.kv_transfer_config.is_kv_producer or not self._reqs_send_state:
             return
@@ -1290,6 +1337,8 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             while self._pending_sends:
                 wait_futures(future for _, future in self._pending_sends)
                 self._process_sending_requests(finish_step=True)
+        elif self.guard_step_reuse:
+            self._wait_for_reusable_sources()
         self._send_completions()
         self._prefilling_request_ids = ()
 
