@@ -16,12 +16,16 @@
 #
 
 
+from typing import get_args, get_type_hints
+
 import pytest
 from vllm import SamplingParams
+from vllm.config import ObservabilityConfig
 from vllm.v1.metrics.reader import Counter, Vector
 
 from tests.e2e.conftest import VllmRunner, wait_until_npu_memory_free
 from tests.e2e.pull_request.one_card.model_runner_v2.utils import calculate_acceptance_per_pos
+from vllm_ascend.observability.anchor_replay import iter_anchor_replay
 
 DSPARK_MAIN_MODEL = ["Qwen/Qwen3-8B"]
 DSPARK_MODELS = ["deepseek-ai/dspark_qwen3_8b_block7"]
@@ -32,18 +36,30 @@ DSPARK_MODELS = ["deepseek-ai/dspark_qwen3_8b_block7"]
 @pytest.mark.parametrize("max_tokens", [32])
 @pytest.mark.parametrize("enforce_eager", [False])
 @pytest.mark.parametrize(
-    ("compilation_config", "enable_adaptive_verification"),
+    ("compilation_config", "enable_adaptive_verification", "replay"),
     [
         pytest.param(
             {"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [4, 8]},
             False,
+            False,
             id="full_decode_only",
         ),
-        pytest.param({}, False, id="default_full_and_piecewise"),
+        pytest.param({}, False, False, id="default_full_and_piecewise"),
         pytest.param(
             {"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [4, 8]},
             True,
+            False,
             id="full_decode_only-adaptive",
+        ),
+        pytest.param(
+            {"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [4, 8]},
+            True,
+            True,
+            id="anchor-replay",
+            marks=pytest.mark.skipif(
+                "replay" not in get_args(get_type_hints(ObservabilityConfig).get("per_request_spec_decode_metrics")),
+                reason="Requires vLLM with per-request replay metrics",
+            ),
         ),
     ],
 )
@@ -55,6 +71,7 @@ def test_dspark_spec_decoding(
     enforce_eager: bool,
     enable_adaptive_verification: bool,
     compilation_config: dict,
+    replay: bool,
 ) -> None:
     prompts = [
         "Hello, my name is",
@@ -78,9 +95,28 @@ def test_dspark_spec_decoding(
             **({"enable_adaptive_verification": True} if enable_adaptive_verification else {}),
         },
         compilation_config=compilation_config,
+        **({"per_request_spec_decode_metrics": "replay"} if replay else {}),
     ) as runner:
-        runner.model.generate(prompts, sampling_params)
+        results = runner.model.generate(prompts, sampling_params)
         metrics = runner.model.get_metrics()
+
+    if replay:
+        accepted = rejected = 0
+        for result in results:
+            output = result.outputs[0]
+            trajectory = [*result.prompt_token_ids, *output.token_ids]
+            anchor = len(result.prompt_token_ids)  # First generated token precedes drafting.
+            for branch in iter_anchor_replay(output.spec_decode_metrics.to_dict()):
+                assert branch.anchor == anchor
+                assert len(branch.proposal_ids) == num_speculative_tokens
+                assert branch.scoring_input_ids(trajectory) == trajectory[: anchor + 1] + list(branch.proposal_ids)
+                accepted += branch.accepted_count
+                anchor += branch.accepted_count + 1
+                if branch.first_rejected_token_id is not None and anchor < len(trajectory):
+                    assert branch.first_rejected_token_id != trajectory[anchor]
+                    rejected += 1
+            assert anchor >= len(trajectory) - 1
+        assert accepted > 0 and rejected > 0
 
     if enable_adaptive_verification:
         return
