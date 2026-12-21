@@ -43,10 +43,6 @@ For each role, `draft_tensor_parallel_size` must match the target model's `--ten
 
 **Draft model paths:** `<YOUR_DRAFT_MODEL_PATH>` denotes the absolute local directory of the DSpark draft checkpoint listed above, which is shared by A3 and 950DT Products. Set `DRAFT_MODEL_PATH` to that directory in the 950DT Products templates, or replace the placeholder in the A3 speculative configuration. Use the same target and draft paths on every node and mount the weight directories inside every container. Weight directory names are independent of the API service name; keep `kimi-k3.1-pro` for both the served model name and the request `model` field.
 
-**GQA DSpark auxiliary hidden states**
-
-For `Kimi-K3.1-Pro-DSpark` (sliding-window GQA), set `VLLM_KIMI_K3_AUX_ATTN_RES_STREAM=0` to pass the running residual sum of the current block to the draft. Set it to `1` or leave it unset to use the pre-normalization AttnRes mixture (the Ascend default). Use the same setting on all Prefill and Decode workers, including every pipeline stage, before starting the service. The MLA preview draft always uses the running sum.
-
 **Host RAM and storage planning for 950DT Products**
 
 The following recommendations are capacity-planning allowances. Size each host for its role, checkpoint revision, and concurrency, then confirm peak memory use during model loading and serving.
