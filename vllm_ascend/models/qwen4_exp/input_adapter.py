@@ -158,7 +158,7 @@ class Qwen4ExpPreparedInputAdapter:
 
     def __init__(self, layers: Iterable[torch.nn.Module]) -> None:
         self._layers: tuple[Any, ...] = ()
-        self._rope_buffers: dict[tuple[int, tuple[int, ...], torch.dtype, torch.device], torch.Tensor] = {}
+        self._rope_buffers: dict[tuple[int, int, torch.dtype, torch.device], torch.Tensor] = {}
         self._graph_query_offsets: dict[tuple[torch.device, int, int], torch.Tensor] = {}
         self._metadata_buffers: dict[tuple[object, ...], torch.Tensor] = {}
         self.register_layers(layers)
@@ -220,12 +220,20 @@ class Qwen4ExpPreparedInputAdapter:
                 gathered = gathered.to(layer.q_norm.weight.device)
             if gathered.dtype != target_dtype:
                 gathered = gathered.to(target_dtype)
-            key = (cache.data_ptr(), tuple(gathered.shape), gathered.dtype, gathered.device)
-            buffer = self._rope_buffers.get(key)
-            if buffer is None:
-                buffer = torch.empty_like(gathered)
-                torch._dynamo.maybe_mark_dynamic(buffer, positions.ndim - 1)
-                self._rope_buffers[key] = buffer
+            # Eager prefill schedules almost every step with a new token count. Round the row count up
+            # to a power of two and share one storage per capacity: otherwise one buffer per count is
+            # retained for the whole process. A storage never moves, so graph replay keeps valid addresses.
+            num_rows = gathered.shape[-2]
+            capacity = 1 << max(num_rows - 1, 0).bit_length()
+            key = (cache.data_ptr(), capacity, gathered.dtype, gathered.device)
+            storage = self._rope_buffers.get(key)
+            if storage is None:
+                shape = list(gathered.shape)
+                shape[-2] = capacity
+                storage = torch.empty(shape, dtype=gathered.dtype, device=gathered.device)
+                self._rope_buffers[key] = storage
+            buffer = storage[..., :num_rows, :]
+            torch._dynamo.maybe_mark_dynamic(buffer, positions.ndim - 1)
             buffer.copy_(gathered)
             if isinstance(layer.rotary_emb, _Qwen4ExpPreparedRotaryEmbedding):
                 layer.rotary_emb.set_prepared_cos_sin(buffer)
