@@ -248,6 +248,7 @@ def test_fused_eh_norm_kernel_uses_int64_token_offsets_and_grid_stride():
     # 2) Int32 overflow regression: tok_idx = 131072, out_stride = 16384 -> 2^31 (wraps in int32!).
     # Inject a strict int32 range wrapper so tok_idx starts at _I32Scalar(131072).
     offsets_seen: list[int] = []
+
     class _OffsetProbeBuf:
         def __add__(self, offset):
             val = offset.value if isinstance(offset, _I32Scalar) else int(offset[0])
