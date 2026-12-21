@@ -873,15 +873,15 @@ class AscendSharedExperts:
                     # Lazy import registers the model-neutral fused custom ops
                     # only for models with gated shared experts, avoiding
                     # Triton initialization otherwise.
-                    from vllm_ascend.ops.triton.fused_shared_expert_gate import _FUSED_GATE_MAX_ROWS
+                    from vllm_ascend.ops.triton.fused_shared_expert_gate import FUSED_GATE_MAX_ROWS
 
                     # Only intercept decode-sized batches here; concrete prefill
-                    # batches (> _FUSED_GATE_MAX_ROWS) keep expert_gate overlapped
+                    # batches (> FUSED_GATE_MAX_ROWS) keep expert_gate overlapped
                     # with routed execution and use shared_expert_gate_add below.
                     # Symbolic SymInt shapes stay on the custom-op path so
                     # torch.compile avoids a Dynamo specialization/graph break.
                     rows = hidden_states.shape[0] if hidden_states.ndim == 2 else 0
-                    within_decode_cap = (not isinstance(rows, int)) or (0 < rows <= _FUSED_GATE_MAX_ROWS)
+                    within_decode_cap = (not isinstance(rows, int)) or (0 < rows <= FUSED_GATE_MAX_ROWS)
                     if within_decode_cap:
                         if routed_output is not None:
                             routed_tensor, ready = routed_output

@@ -10,31 +10,8 @@ from vllm.utils.torch_utils import direct_register_custom_op
 # launching one program per token eliminates 2 kernel launches per MoE layer
 # (F.linear + sigmoid + mul -> 1 Triton kernel) without regressing large prefill
 # batches where Cube GEMM saturates better.
-_FUSED_GATE_MAX_ROWS = 128
-_FUSED_GATE_MAX_WIDTH = 8192
-
-
-@triton.jit(do_not_specialize=["stride_xm", "stride_sm", "stride_om"])
-def _fused_shared_gate_mul_kernel(
-    x_ptr,
-    w_ptr,
-    s_ptr,
-    out_ptr,
-    stride_xm,
-    stride_sm,
-    stride_om,
-    WIDTH: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-):
-    row = tl.program_id(0).to(tl.int64)
-    offs = tl.arange(0, BLOCK_N).to(tl.int64)
-    mask = offs < WIDTH
-    x = tl.load(x_ptr + row * stride_xm + offs, mask=mask, other=0.0).to(tl.float32)
-    w = tl.load(w_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-    s = tl.load(s_ptr + row * stride_sm + offs, mask=mask, other=0.0).to(tl.float32)
-    logit = tl.sum(x * w, axis=0).to(x_ptr.dtype.element_ty).to(tl.float32)
-    scale = tl.sigmoid(logit).to(x_ptr.dtype.element_ty).to(tl.float32)
-    tl.store(out_ptr + row * stride_om + offs, (s * scale).to(s_ptr.dtype.element_ty), mask=mask)
+FUSED_GATE_MAX_ROWS = 128
+FUSED_GATE_MAX_WIDTH = 8192
 
 
 @triton.jit(
@@ -47,7 +24,7 @@ def _fused_shared_gate_mul_kernel(
         "routed_row_offset",
     ]
 )
-def _fused_shared_gate_mul_add_kernel(
+def _fused_shared_gate_kernel(
     x_ptr,
     w_ptr,
     s_ptr,
@@ -61,6 +38,7 @@ def _fused_shared_gate_mul_add_kernel(
     routed_row_offset,
     WIDTH: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    HAS_ROUTED: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     offs = tl.arange(0, BLOCK_N).to(tl.int64)
@@ -70,14 +48,18 @@ def _fused_shared_gate_mul_add_kernel(
     s = tl.load(s_ptr + row * stride_sm + offs, mask=mask, other=0.0).to(tl.float32)
     logit = tl.sum(x * w, axis=0).to(x_ptr.dtype.element_ty).to(tl.float32)
     scale = tl.sigmoid(logit).to(x_ptr.dtype.element_ty).to(tl.float32)
-    gated = (s * scale).to(s_ptr.dtype.element_ty).to(tl.float32)
-    routed_row = row + routed_row_offset
-    r = tl.load(
-        r_ptr + routed_row * stride_rm + offs,
-        mask=mask & (routed_row < routed_rows),
-        other=0.0,
-    ).to(tl.float32)
-    tl.store(out_ptr + row * stride_om + offs, (gated + r).to(s_ptr.dtype.element_ty), mask=mask)
+    gated = (s * scale).to(s_ptr.dtype.element_ty)
+    if HAS_ROUTED:
+        routed_row = row + routed_row_offset
+        r = tl.load(
+            r_ptr + routed_row * stride_rm + offs,
+            mask=mask & (routed_row < routed_rows),
+            other=0.0,
+        ).to(tl.float32)
+        out = (gated.to(tl.float32) + r).to(s_ptr.dtype.element_ty)
+    else:
+        out = gated
+    tl.store(out_ptr + row * stride_om + offs, out, mask=mask)
 
 
 def _can_fuse_shared_gate_proj(
@@ -88,7 +70,7 @@ def _can_fuse_shared_gate_proj(
     if hidden_states.ndim != 2 or gate_weight.ndim != 2 or shared.ndim != 2:
         return False
     rows, width = hidden_states.shape
-    if rows <= 0 or rows > _FUSED_GATE_MAX_ROWS or width <= 0 or width > _FUSED_GATE_MAX_WIDTH:
+    if rows <= 0 or rows > FUSED_GATE_MAX_ROWS or width <= 0 or width > FUSED_GATE_MAX_WIDTH:
         return False
     if gate_weight.shape != (1, width) or shared.shape != (rows, width):
         return False
@@ -154,16 +136,21 @@ def fused_shared_expert_gate_mul(
         return F.sigmoid(F.linear(hidden_states, gate_weight)) * shared
     rows, width = hidden_states.shape
     output = torch.empty(shared.shape, dtype=shared.dtype, device=shared.device)
-    _fused_shared_gate_mul_kernel[(rows,)](
+    _fused_shared_gate_kernel[(rows,)](
         hidden_states,
         gate_weight,
+        shared,
         shared,
         output,
         hidden_states.stride(0),
         shared.stride(0),
+        shared.stride(0),
         output.stride(0),
+        0,
+        0,
         WIDTH=width,
         BLOCK_N=triton.next_power_of_2(width),
+        HAS_ROUTED=False,
         enable_fp_fusion=False,
     )
     return output
@@ -199,7 +186,7 @@ def fused_shared_expert_gate_mul_add(
     rows, width = hidden_states.shape
     offset = 0 if routed_row_offset is None else routed_row_offset
     output = torch.empty(shared.shape, dtype=shared.dtype, device=shared.device)
-    _fused_shared_gate_mul_add_kernel[(rows,)](
+    _fused_shared_gate_kernel[(rows,)](
         hidden_states,
         gate_weight,
         shared,
@@ -213,6 +200,7 @@ def fused_shared_expert_gate_mul_add(
         offset,
         WIDTH=width,
         BLOCK_N=triton.next_power_of_2(width),
+        HAS_ROUTED=True,
         enable_fp_fusion=False,
     )
     return output

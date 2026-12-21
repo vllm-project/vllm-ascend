@@ -25,13 +25,13 @@
 
 ## Constraints
 
-- Eligibility bounds: `_FUSED_GATE_MAX_ROWS = 128`, `_FUSED_GATE_MAX_WIDTH = 8192`. Inputs outside these bounds (including large prefill batches `M > 128` where Cube GEMM saturates better), strided inner dimensions, quantized gates, biased gates, or TP-sharded gates fall back cleanly to the PyTorch path with identical semantics.
+- Eligibility bounds: `FUSED_GATE_MAX_ROWS = 128`, `FUSED_GATE_MAX_WIDTH = 8192`. Inputs outside these bounds (including large prefill batches `M > 128` where Cube GEMM saturates better), strided inner dimensions, quantized gates, biased gates, or TP-sharded gates fall back cleanly to the PyTorch / `shared_expert_gate_add` path with identical semantics.
 - Out-of-place, inference-only; inputs are never mutated. Registered as `torch.ops.vllm.fused_shared_expert_gate_mul` and `torch.ops.vllm.fused_shared_expert_gate_mul_add` with matching FakeTensor meta implementations for `torch.compile` / ACLGraph capture.
 - When `routed_output` is pending, the caller (`AscendSharedExperts._apply_output_gate`) waits on the routed-ready event before invoking `fused_shared_expert_gate_mul_add`, preserving routed-vs-shared overlap.
 
 ### Compilation, specialization, and warmup
 
-- **Constexpr keys**: `WIDTH` (`H`) and `BLOCK_N` (`next_power_of_2(H)`). For a fixed model hidden width (e.g., `H=2048` on Qwen4-35B-A3B or `H=2560` on Qwen4Exp), `WIDTH` and `BLOCK_N` are invariant across all decode batch sizes `M in [1..128]`.
+- **Constexpr keys**: `WIDTH` (`H`), `BLOCK_N` (`next_power_of_2(H)`), and `HAS_ROUTED` (`False` for `mul`, `True` for `mul_add` inside the unified `_fused_shared_gate_kernel`). For a fixed model hidden width (e.g., `H=2048` on Qwen4-35B-A3B or `H=2560` on Qwen4Exp), `WIDTH` and `BLOCK_N` are invariant across all decode batch sizes `M in [1..128]`.
 - **Runtime `do_not_specialize`**: Row strides (`stride_xm`, `stride_sm`, `stride_rm`, `stride_om`), `routed_rows`, and `routed_row_offset` are marked in `do_not_specialize` so changing batch size, padded tensor views, or TP shard offsets never triggers Triton JIT recompilation.
 - **Grid-only variation**: `rows` (`M`) only affects the 1-D launch grid `(rows,)` and is not passed as a scalar argument, resulting in **1 compiled binary per `(dtype, H)`** across all decode shapes.
 - **Warmup**: No separate warmup registration is required; model warmup / ACLGraph capture compiles the single `(dtype, H)` specialization once during startup, with zero runtime recompilations during serving. Persistent workspace: N/A.

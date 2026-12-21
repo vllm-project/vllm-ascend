@@ -49,8 +49,7 @@ def test_can_fuse_shared_gate_proj_rejects_bad_layout_and_dtype():
 
 
 def test_fused_gate_mul_and_add_launch_triton_for_decode(monkeypatch):
-    mul_launches: list[Any] = []
-    add_launches: list[Any] = []
+    launches: list[Any] = []
 
     class _Recorder:
         def __init__(self, sink):
@@ -62,8 +61,7 @@ def test_fused_gate_mul_and_add_launch_triton_for_decode(monkeypatch):
 
             return _launch
 
-    monkeypatch.setattr(fused_shared_expert_gate, "_fused_shared_gate_mul_kernel", _Recorder(mul_launches))
-    monkeypatch.setattr(fused_shared_expert_gate, "_fused_shared_gate_mul_add_kernel", _Recorder(add_launches))
+    monkeypatch.setattr(fused_shared_expert_gate, "_fused_shared_gate_kernel", _Recorder(launches))
 
     hidden = torch.randn((16, 2048), dtype=torch.bfloat16)
     weight = torch.randn((1, 2048), dtype=torch.bfloat16)
@@ -72,25 +70,27 @@ def test_fused_gate_mul_and_add_launch_triton_for_decode(monkeypatch):
 
     out_mul = fused_shared_expert_gate.fused_shared_expert_gate_mul(hidden, weight, shared)
     assert out_mul.shape == shared.shape and out_mul.dtype == shared.dtype
-    assert len(mul_launches) == 1
-    assert mul_launches[0][0] == (16,)
-    assert mul_launches[0][2]["WIDTH"] == 2048
-    assert mul_launches[0][2]["BLOCK_N"] == 2048
-    assert mul_launches[0][2]["enable_fp_fusion"] is False
+    assert len(launches) == 1
+    assert launches[0][0] == (16,)
+    assert launches[0][2]["WIDTH"] == 2048
+    assert launches[0][2]["BLOCK_N"] == 2048
+    assert launches[0][2]["HAS_ROUTED"] is False
+    assert launches[0][2]["enable_fp_fusion"] is False
 
     out_add = fused_shared_expert_gate.fused_shared_expert_gate_mul_add(hidden, weight, shared, routed, 16)
     assert out_add.shape == shared.shape and out_add.dtype == shared.dtype
-    assert len(add_launches) == 1
-    assert add_launches[0][0] == (16,)
-    assert add_launches[0][1][9:11] == (32, 16)
-    assert add_launches[0][2]["enable_fp_fusion"] is False
+    assert len(launches) == 2
+    assert launches[1][0] == (16,)
+    assert launches[1][1][9:11] == (32, 16)
+    assert launches[1][2]["HAS_ROUTED"] is True
+    assert launches[1][2]["enable_fp_fusion"] is False
 
 
 def test_fused_gate_mul_prefill_fallback_matches_reference(monkeypatch):
     called: list[int] = []
     monkeypatch.setattr(
         fused_shared_expert_gate,
-        "_fused_shared_gate_mul_kernel",
+        "_fused_shared_gate_kernel",
         MagicMock(side_effect=lambda *a, **kw: called.append(1)),
     )
     hidden = torch.randn((160, 64), dtype=torch.float32)
@@ -106,7 +106,7 @@ def test_fused_gate_mul_add_prefill_fallback_matches_reference(monkeypatch):
     called: list[int] = []
     monkeypatch.setattr(
         fused_shared_expert_gate,
-        "_fused_shared_gate_mul_add_kernel",
+        "_fused_shared_gate_kernel",
         MagicMock(side_effect=lambda *a, **kw: called.append(1)),
     )
     hidden = torch.randn((160, 64), dtype=torch.float32)
@@ -201,7 +201,7 @@ def test_apply_output_gate_falls_back_when_gate_has_bias_or_tp():
 
 
 def test_apply_output_gate_keeps_prefill_on_shared_expert_gate_add(monkeypatch):
-    rows = fused_shared_expert_gate._FUSED_GATE_MAX_ROWS + 1
+    rows = fused_shared_expert_gate.FUSED_GATE_MAX_ROWS + 1
     hidden = torch.randn((rows, 64), dtype=torch.bfloat16)
     shared = torch.randn((rows, 64), dtype=torch.bfloat16)
     routed = torch.randn((rows, 64), dtype=torch.bfloat16)
