@@ -110,6 +110,16 @@ class RecomputeScheduler(Scheduler):
 
     prefill_capacity_bound: bool
 
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        spec = self.vllm_config.speculative_config
+        self._requires_fixed_decode_graph = (
+            spec is not None
+            and not spec.enable_adaptive_verification
+            and self.vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
+            and get_ascend_config().finegrained_tp_config.requires_graph(self.vllm_config)
+        )
+
     def _allocate_encoder_inputs(self, request: Request, input_ids: list[int], duplicate_input_ids: list[int]) -> None:
         allocate = getattr(super(), "_allocate_encoder_inputs", None)
         if allocate is not None:
@@ -264,12 +274,7 @@ class RecomputeScheduler(Scheduler):
         pad_decode = (
             self.num_spec_tokens > 0 and self.dynamic_sd_lookup is None and self.num_sampled_tokens_per_step > 0
         )
-        fixed_graph = (
-            pad_decode
-            and not (spec and spec.enable_adaptive_verification)
-            and self.vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
-            and get_ascend_config().finegrained_tp_config.requires_graph(self.vllm_config)
-        )
+        fixed_graph = pad_decode and self._requires_fixed_decode_graph
         input_budget = self.scheduler_config.max_num_batched_tokens
         if self._pause_state == PauseState.PAUSED_ALL:
             # Do not schedule any requests when paused.
