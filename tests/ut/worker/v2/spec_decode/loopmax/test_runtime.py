@@ -52,23 +52,27 @@ class TestLoopMaxRuntime(TestCase):
             HuginnConfig(architectures=["RavenForCausalLM"]).save_pretrained(directory)
             model = ModelConfig(model=directory, dtype="bfloat16", max_model_len=256, enforce_eager=True)
             parallel = ParallelConfig()
-            spec = SpeculativeConfig(
-                method="loopmax",
-                model="local-drafter",
-                target_model_config=model,
-                target_parallel_config=parallel,
-            )
             config = SimpleNamespace(
-                speculative_config=spec,
                 parallel_config=parallel,
                 scheduler_config=SimpleNamespace(max_num_seqs=1, async_scheduling=False),
                 model_config=model,
                 cache_config=SimpleNamespace(enable_prefix_caching=False, cache_dtype="auto"),
                 kv_transfer_config=None,
             )
-            speculator = init_speculator(config, torch.device("cpu"))
-        self.assertIsInstance(speculator, LoopMaxSpeculator)
-        self.assertEqual(spec.num_speculative_tokens, MAX_DRAFT_TOKENS)
+            for method, scale, greedy in (("greedy", None, True), ("probabilistic", 0.5, False)):
+                with self.subTest(method=method):
+                    config.speculative_config = SpeculativeConfig(
+                        method="loopmax",
+                        model="local-drafter",
+                        target_model_config=model,
+                        target_parallel_config=parallel,
+                        draft_sample_method=method,
+                        draft_temperature_scale=scale,
+                    )
+                    speculator = init_speculator(config, torch.device("cpu"))
+                    self.assertIsInstance(speculator, LoopMaxSpeculator)
+                    self.assertEqual(config.speculative_config.num_speculative_tokens, MAX_DRAFT_TOKENS)
+                    self.assertEqual(speculator.greedy_draft, greedy)
 
     def test_add_request_replaces_metadata_for_a_reused_slot(self):
         speculator = LoopMaxSpeculator.__new__(LoopMaxSpeculator)
@@ -86,7 +90,7 @@ class TestLoopMaxRuntime(TestCase):
         request.sampling_params = SamplingParams(temperature=0.5)
         speculator.add_request(0, request)
         speculator.on_requests_finished({"first"})
-        self.assertEqual(speculator.requests[0], LoopMaxRequest("second", None, None))
+        self.assertEqual(speculator.requests[0], LoopMaxRequest("second", (), 28, sampled=True))
         speculator.on_requests_finished({"second"})
         self.assertEqual(speculator.requests, {})
 
@@ -164,25 +168,88 @@ class TestLoopMaxRuntime(TestCase):
         torch.testing.assert_close(stopped[: first.numel()], first)
         self.assertTrue((stopped[first.numel() :] == -1).all())
 
+    def test_sampled_extension_caches_the_distribution_that_proposed_each_token(self):
+        speculator = LoopMaxSpeculator.__new__(LoopMaxSpeculator)
+        speculator.device = torch.device("cpu")
+        speculator.max_context = 128
+        speculator.offsets = torch.arange(BLOCK_SIZE)
+        speculator.window_offsets = torch.arange(MAX_DRAFT_TOKENS)
+        speculator.heads = speculator.head_dim = 1
+        speculator.model = SimpleNamespace(final_coda=130, shallow_coda=132)
+        first_logits = torch.tensor([[3.0, 1.0, 0.0]]).expand(BLOCK_SIZE - 1, -1)
+        anchor_logits = torch.tensor([[1.0, 3.0, 0.0]])
+        shallow_logits = torch.cat((first_logits, anchor_logits))
+        second_logits = torch.tensor([[0.0, 1.0, 3.0]]).expand(BLOCK_SIZE - 1, -1)
+
+        def run(ids, positions, attention, *, draft, staged, staged_rows=None, return_logits=False):
+            self.assertTrue(return_logits)
+            if not draft:
+                for i in (30, 31, 32, 33, 132, 133):
+                    staged[i] = torch.zeros(BLOCK_SIZE, 1), torch.zeros(BLOCK_SIZE, 1)
+                return shallow_logits
+            if staged_rows is None:
+                return first_logits
+            self.assertEqual(int(staged_rows), BLOCK_SIZE)
+            self.assertEqual(int(ids[0]), 1)
+            return second_logits
+
+        args = torch.tensor([42]), torch.tensor(24), torch.tensor([1, 2])
+
+        def draw(logits, *args, **kwargs):
+            if logits.shape[-1] == 2 and not extend:
+                return logits.argmax(-1).zero_()
+            return logits.argmax(-1)
+
+        for stops, size, extend in (([], MAX_DRAFT_TOKENS, True), ([1], BLOCK_SIZE, True), ([], BLOCK_SIZE - 1, False)):
+            with (
+                self.subTest(stops=stops),
+                patch.object(speculator, "_run_blocks", side_effect=run),
+                patch.object(speculator, "_draw", side_effect=draw),
+            ):
+                tokens, logits = speculator._sampled_window(
+                    *args, torch.tensor(stops, dtype=torch.long), torch.tensor([0.7]), torch.tensor([123])
+                )
+                expected_logits = torch.cat((first_logits, anchor_logits, second_logits))
+                torch.testing.assert_close(logits, expected_logits)
+                torch.testing.assert_close(tokens[:size], expected_logits.argmax(-1)[:size])
+                self.assertTrue((tokens[size:] == -1).all())
+
     def test_proposal_replay_replaces_previous_request_buffers(self):
         proposal = LoopMaxProposalGraph.__new__(LoopMaxProposalGraph)
         proposal.anchor = torch.zeros(1, dtype=torch.long)
         proposal.prefix_length = torch.zeros((), dtype=torch.long)
         proposal.pages = torch.zeros(4, dtype=torch.long)
         proposal.stops = torch.zeros(4, dtype=torch.long)
+        proposal.sampling_inputs = (torch.ones(1), torch.zeros(1, dtype=torch.long))
         proposal.output = torch.zeros(MAX_DRAFT_TOKENS, dtype=torch.long)
 
         def replay():
             proposal.output.fill_(int(proposal.anchor[0]))
 
         proposal.graph = SimpleNamespace(replay=replay)
-        result = proposal.replay(torch.tensor([7]), torch.tensor(384), torch.tensor([9, 8, 7]), torch.tensor([6, 5]))
+        result = proposal.replay(
+            torch.tensor([7]),
+            torch.tensor(384),
+            torch.tensor([9, 8, 7]),
+            torch.tensor([6, 5]),
+            torch.tensor([0.7]),
+            torch.tensor([123]),
+        )
         self.assertTrue((result == 7).all())
-        proposal.replay(torch.tensor([42]), torch.tensor(112), torch.tensor([4]), torch.tensor([3]))
+        proposal.replay(
+            torch.tensor([42]),
+            torch.tensor(112),
+            torch.tensor([4]),
+            torch.tensor([3]),
+            torch.tensor([1.2]),
+            torch.tensor([321]),
+        )
         torch.testing.assert_close(proposal.anchor, torch.tensor([42]))
         torch.testing.assert_close(proposal.prefix_length, torch.tensor(112))
         torch.testing.assert_close(proposal.pages, torch.tensor([4, 0, 0, 0]))
         torch.testing.assert_close(proposal.stops, torch.tensor([3, -1, -1, -1]))
+        torch.testing.assert_close(proposal.sampling_inputs[0], torch.tensor([1.2]))
+        torch.testing.assert_close(proposal.sampling_inputs[1], torch.tensor([321]))
 
     def test_proposal_chooses_smallest_page_graph_and_falls_back_for_large_stop_list(self):
         speculator = LoopMaxSpeculator.__new__(LoopMaxSpeculator)
@@ -204,29 +271,35 @@ class TestLoopMaxRuntime(TestCase):
         speculator.max_context = 256
         graph = object()
         speculator.proposal_graphs = {2: graph}
+        speculator.sampled_proposal_graphs = {2: graph}
         speculator.update_max_model_len(256)
         self.assertEqual(speculator.proposal_graphs, {2: graph})
         speculator.update_max_model_len(128)
         self.assertEqual(speculator.max_context, 128)
         self.assertEqual(speculator.proposal_graphs, {})
+        self.assertEqual(speculator.sampled_proposal_graphs, {})
 
     def test_verifier_runs_native_rows_through_the_first_draft_rejection(self):
         speculator = LoopMaxSpeculator.__new__(LoopMaxSpeculator)
-        speculator.requests = {0: LoopMaxRequest("request", (), None)}
         batch = SimpleNamespace(
             input_ids=torch.tensor([7, 0, 1, 0]),
             logits_indices=torch.arange(4),
             positions=torch.arange(2, 6),
             idx_mapping_np=[0],
         )
-        rows = (torch.tensor([[5.0, 0.0]]), torch.tensor([[4.0, 0.0]]))
-        with patch.object(speculator, "_single_token_logits", side_effect=rows) as decode:
-            logits = speculator.verify(batch, {})
-        self.assertEqual(decode.call_count, 2)
-        self.assertEqual([int(call.args[0]) for call in decode.call_args_list], [7, 0])
-        self.assertEqual([call.args[2] for call in decode.call_args_list], [2, 3])
-        torch.testing.assert_close(logits, torch.tensor([[5.0, 0.0], [4.0, 0.0], [0.0, 0.0], [0.0, 0.0]]))
-        torch.testing.assert_close(batch.input_ids, torch.tensor([7, 0, 1, 0]))
+        rows = torch.tensor([[5.0, 0.0], [4.0, 0.0], [0.0, 8.0], [0.0, 9.0]])
+        for sampled, count in ((False, 2), (True, 4)):
+            with self.subTest(sampled=sampled):
+                speculator.requests = {0: LoopMaxRequest("request", (), None, sampled=sampled)}
+                with patch.object(speculator, "_single_token_logits", side_effect=rows.split(1)) as decode:
+                    logits = speculator.verify(batch, {})
+                self.assertEqual(
+                    [int(call.args[0]) for call in decode.call_args_list], batch.input_ids[:count].tolist()
+                )
+                self.assertEqual([call.args[2] for call in decode.call_args_list], list(range(2, 2 + count)))
+                torch.testing.assert_close(logits[:count], rows[:count])
+                torch.testing.assert_close(logits[count:], torch.zeros_like(rows[count:]))
+                torch.testing.assert_close(batch.input_ids, torch.tensor([7, 0, 1, 0]))
 
     def test_verifier_scores_the_bonus_token_after_a_full_match(self):
         speculator = LoopMaxSpeculator.__new__(LoopMaxSpeculator)

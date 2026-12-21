@@ -29,6 +29,7 @@ def use_batch_invariant_verification() -> bool:
 
 class LoopMaxSpeculatorConfig(SpeculatorConfig):
     speculator_class = "vllm_ascend.worker.v2.spec_decode.loopmax.speculator.LoopMaxSpeculator"
+    supported_options = frozenset({"draft_temperature_scale"})
 
     @classmethod
     def configure(cls, spec: SpeculativeConfig) -> None:
@@ -39,8 +40,8 @@ class LoopMaxSpeculatorConfig(SpeculatorConfig):
             or spec.target_model_config.hf_config.huginn_max_steps not in (None, FULL_DEPTH)
         ):
             raise ValueError("LoopMax requires a fixed Huginn depth of 32")
-        if spec.draft_sample_method != "greedy" or spec.rejection_sample_method != "standard":
-            raise ValueError("LoopMax requires greedy drafting and standard verification")
+        if spec.rejection_sample_method != "standard":
+            raise ValueError("LoopMax requires standard rejection sampling")
         if spec.enable_adaptive_verification:
             raise ValueError("LoopMax performs its own shallow window extension")
         if not spec.model:

@@ -1381,7 +1381,7 @@ class NPUModelRunner(GPUModelRunner):
             and self.speculator.can_verify(input_batch)
         ):
             logits = self.speculator.verify(input_batch, loopmax_metadata)
-            sampler_output = self.rejection_sampler(logits, input_batch, None)
+            sampler_output = self.rejection_sampler(logits, input_batch, self.speculator.draft_logits)
             return sampler_output, sampler_output.num_sampled, sampler_output.num_rejected
         if not lmhead_tp_enable():
             return super().sample(hidden_states, input_batch, grammar_output)

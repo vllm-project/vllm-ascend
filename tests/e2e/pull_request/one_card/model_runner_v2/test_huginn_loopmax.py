@@ -21,7 +21,7 @@ GARDEN_PROMPT = (
 
 @pytest.mark.parametrize("graph_replay", [False, True], ids=["native-eager", "batch-invariant-aclgraph"])
 def test_huginn_loopmax_greedy_parity(graph_replay, monkeypatch, capfd):
-    """Compare plain and speculative Huginn with the same BF16 arithmetic."""
+    """Check greedy parity, sampling filters, seeded sampling, and graph replay."""
     if torch.npu.get_device_name(0) != "Ascend910B3":
         pytest.skip("Huginn LoopMax is validated on Ascend 910B3")
     monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
@@ -43,6 +43,8 @@ def test_huginn_loopmax_greedy_parity(graph_replay, monkeypatch, capfd):
         hf_overrides={"huginn_latent_seed": 0},
     )
     regular = SamplingParams(temperature=0, max_tokens=48, ignore_eos=True)
+    single_candidate = SamplingParams(temperature=0.7, top_k=1, max_tokens=8, ignore_eos=True, seed=123)
+    nucleus = SamplingParams(temperature=1.0, top_p=0.7, max_tokens=12, ignore_eos=True, seed=123)
 
     def outputs(runner, prompts, params):
         return [result.outputs[0] for result in runner.model.generate(prompts, params, use_tqdm=False)]
@@ -70,6 +72,7 @@ def test_huginn_loopmax_greedy_parity(graph_replay, monkeypatch, capfd):
             {"prompt_token_ids": tokenizer.encode(math_prompt, add_special_tokens=False)},
         ]
         reference = outputs(runner, prompts, regular)
+        reference_single_candidate = outputs(runner, prompts[:1], single_candidate)[0]
         stop = SamplingParams(
             temperature=0,
             max_tokens=24,
@@ -79,7 +82,12 @@ def test_huginn_loopmax_greedy_parity(graph_replay, monkeypatch, capfd):
         reference_stop = outputs(runner, prompts[:1], stop)[0]
         assert reference_stop.finish_reason == "stop"
 
-    spec = {"method": "loopmax", "model": DRAFTER, "revision": DRAFTER_REVISION}
+    spec = {
+        "method": "loopmax",
+        "model": DRAFTER,
+        "revision": DRAFTER_REVISION,
+        "draft_sample_method": "probabilistic",
+    }
     if graph_replay:
         options.update(
             enforce_eager=False,
@@ -102,9 +110,24 @@ def test_huginn_loopmax_greedy_parity(graph_replay, monkeypatch, capfd):
         counters = {metric.name: metric.value for metric in runner.model.get_metrics() if isinstance(metric, Counter)}
         assert 0 < counters["vllm:spec_decode_num_accepted_tokens"] < counters["vllm:spec_decode_num_draft_tokens"]
 
+        sampled = outputs(runner, prompts[:1], single_candidate)[0]
+        assert sampled.token_ids == reference_single_candidate.token_ids
+        assert sampled.finish_reason == reference_single_candidate.finish_reason
+        nucleus_outputs = [outputs(runner, prompts[2:], nucleus)[0] for _ in range(2)]
+        assert len(nucleus_outputs[0].token_ids) == nucleus.max_tokens
+        assert nucleus_outputs[0].token_ids == nucleus_outputs[1].token_ids
+
+        draft_count = next(
+            metric.value
+            for metric in runner.model.get_metrics()
+            if isinstance(metric, Counter) and metric.name == "vllm:spec_decode_num_draft_tokens"
+        )
+        assert draft_count > counters["vllm:spec_decode_num_draft_tokens"]
+
     if graph_replay:
         stdout, stderr = capfd.readouterr()
         worker_logs = stdout + stderr
         assert "LoopMax uses batched target verification" in worker_logs
         assert "Replaying Huginn LoopMax proposal ACLGraph" in worker_logs
+        assert "Replaying Huginn LoopMax sampled proposal ACLGraph" in worker_logs
         assert "Replaying Huginn LoopMax target ACLGraph with 32 rows" in worker_logs

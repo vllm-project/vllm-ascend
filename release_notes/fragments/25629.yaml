@@ -2,7 +2,7 @@ pr: 25629
 entries:
   - category: feature
     text: >-
-      Enable BF16 greedy LoopMax decoding for Huginn-0125 on one Ascend 910B3
+      Enable BF16 greedy and sampled LoopMax decoding for Huginn-0125 on one Ascend 910B3
       with ACLGraph replay for draft proposals and batch-invariant target
       verification. Set the speculative method to loopmax and provide a matching
       drafter checkpoint.

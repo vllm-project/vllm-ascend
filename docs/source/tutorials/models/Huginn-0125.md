@@ -12,7 +12,7 @@ This adapter targets BF16 autoregressive text generation on one Ascend 910B3.
 It requires tensor and pipeline parallel sizes of one. Quantization is
 unsupported. Keep prefix caching disabled with the default random
 initialization to prevent different requests from sharing a sampled state.
-LoopMax is available as an opt-in for greedy decoding.
+LoopMax is available as an opt-in for greedy decoding and sampling.
 
 ## Environment preparation
 
@@ -182,16 +182,22 @@ by the number of KV pages and a 32-row target graph for full verification
 windows. The drafter and shallow check use C220 kernels when the device
 and library checks pass.
 
-The drafter model can be a local checkpoint directory. Use
-`temperature=0` for greedy requests. For a parity comparison, run plain
-Huginn with the same arithmetic and `--hf-overrides '{"huginn_latent_seed":0}'`.
+The drafter model can be a local checkpoint directory. Use `temperature=0`
+for greedy requests or a positive temperature for sampling, such as
+`temperature=1` with `top_p=0.7`. The target sampler applies the request's
+sampling filters with either draft method. To sample the drafts as well,
+set `"draft_sample_method": "probabilistic"` in `--speculative-config`.
+LoopMax retains the distributions used to sample draft tokens for rejection
+sampling and extends a sampled proposal after the shallow check accepts its
+whole first block.
+For a greedy parity comparison, run plain Huginn with the same arithmetic
+and `--hf-overrides '{"huginn_latent_seed":0}'`.
 Different BF16 execution shapes can select different tokens when two
 logits are close, including under matched batch-invariant settings.
 
 Eager execution uses `--enforce-eager` in place of the graph options. With
 native BF16 arithmetic, LoopMax verifies each checked token with the
-single-token target path. This can be slower than standalone greedy
-generation.
+single-token target path. This can be slower than standalone generation.
 
 ## Functional verification
 
