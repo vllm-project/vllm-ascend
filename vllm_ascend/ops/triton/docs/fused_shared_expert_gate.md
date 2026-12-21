@@ -4,8 +4,8 @@
 
 - **Function**: Fuse the shared-expert scalar output-gate linear projection (`hidden_states @ gate_weight.T`), `sigmoid`, elementwise multiplication with `shared`, and optional addition of an already-reduced `routed` MoE output into a single decode-sized Triton kernel. Production caller: `AscendSharedExperts._apply_output_gate` in `vllm_ascend/ops/fused_moe/shared_experts.py` (model-neutral; applies to MoE models with an unquantized local `nn.Linear(H, 1, bias=False)` shared-expert output gate such as Qwen3-Next and Qwen4Exp).
 - **Formula**:
-  - `fused_shared_expert_gate_mul`: `output[m, h] = cast_dtype(shared[m, h] * cast_dtype(sigmoid(cast_dtype(sum_k(hidden_states[m, k] * gate_weight[0, k])))))`
-  - `fused_shared_expert_gate_mul_add`: `output[m, h] = cast_dtype(cast_dtype(shared[m, h] * scale[m]) + routed[m + o, h])`, where `routed` rows past `routed.shape[0]` in an explicit shard contribute `0`.
+    - `fused_shared_expert_gate_mul`: `output[m, h] = cast_dtype(shared[m, h] * cast_dtype(sigmoid(cast_dtype(sum_k(hidden_states[m, k] * gate_weight[0, k])))))`
+    - `fused_shared_expert_gate_mul_add`: `output[m, h] = cast_dtype(cast_dtype(shared[m, h] * scale[m]) + routed[m + o, h])`, where `routed` rows past `routed.shape[0]` in an explicit shard contribute `0`.
 - **Algorithm flow** (processed row by row, independently):
   1. The Python wrapper checks decode-size eligibility (`1 <= M <= 128`, `1 <= H <= 8192`, contiguous last dimension, matching floating-point dtype/device); ineligible or prefill-sized inputs fall back transparently to PyTorch `F.linear` + `F.sigmoid` (+ shard-safe addition).
   2. One 1-D Triton grid `(rows,)` launches one program per token row, loading `[BLOCK_N]` slices of `hidden_states`, `gate_weight`, and `shared` in FP32 with masking `offs < WIDTH`.
@@ -40,9 +40,9 @@
 
 - **Origin**: Developed in vLLM Ascend as a model-neutral shared-MoE decode primitive (building on the rounding conventions of `shared_expert_gate_add`).
 - **Differences**:
-  - Fuses the `1 x H` gate projection (`F.linear`), `sigmoid`, elementwise multiply, and optional routed addition into 1 Triton launch instead of 3–4 separate launches per MoE layer.
-  - Preserves FP32 accumulation with input-dtype intermediate rounding (`enable_fp_fusion=False`) and supports replicated-weight TP sharding (`routed_row_offset`).
-  - Automatically falls back to Cube `F.linear` for prefill batches (`M > 128`) where GEMM saturates better.
+    - Fuses the `1 x H` gate projection (`F.linear`), `sigmoid`, elementwise multiply, and optional routed addition into 1 Triton launch instead of 3–4 separate launches per MoE layer.
+    - Preserves FP32 accumulation with input-dtype intermediate rounding (`enable_fp_fusion=False`) and supports replicated-weight TP sharding (`routed_row_offset`).
+    - Automatically falls back to Cube `F.linear` for prefill batches (`M > 128`) where GEMM saturates better.
 
 ## Test Cases
 
