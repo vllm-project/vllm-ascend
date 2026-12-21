@@ -282,8 +282,8 @@ class AscendK3DSparkForCausalLM(UpstreamK3DSparkForCausalLM):
     def configure_target_aux_hidden_capture(self, target_model: nn.Module) -> None:
         """Validate the MLA draft inputs without changing the target capture mode."""
         target = target_model.get_language_model() if hasattr(target_model, "get_language_model") else target_model
-        backbone = getattr(target, "model", None)
-        if backbone is None or not hasattr(backbone, "dspark_aux_capture_materialized"):
+        backbone = getattr(target, "model", target)
+        if not hasattr(backbone, "dspark_aux_capture_materialized"):
             raise ValueError("K3 MLA DSpark requires a target supporting DSpark auxiliary capture.")
         config = self.config
         target_layers = getattr(config, "dspark_target_layer_ids", None) or getattr(config, "target_layer_ids", None)
