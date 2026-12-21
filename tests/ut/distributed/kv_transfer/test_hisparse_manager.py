@@ -3,6 +3,7 @@
 """Own the shared Host lifetime without replacing Core worker methods."""
 
 import mmap
+from threading import Event
 from types import SimpleNamespace as NS
 from unittest.mock import MagicMock, sentinel
 
@@ -275,7 +276,7 @@ def test_dp_mapping_registers_one_acl_range(monkeypatch, dp_transfer, tmp_path, 
     from vllm_ascend import cpu_binding
     from vllm_ascend.hisparse.backend import AscendHiSparseBackend
 
-    calls = []
+    calls: list[str | tuple[str, int]] = []
 
     def release():
         if failure == "rollback" and calls[-1] == "pinned":
@@ -325,8 +326,8 @@ def test_dp_mapping_registers_one_acl_range(monkeypatch, dp_transfer, tmp_path, 
     assert calls == ([] if failure == "registration" else [("register", 4 * page), "pinned", "release"])
 
 
-@pytest.mark.parametrize("fail_submit", [False, True])
-def test_dp_mapping_uses_worker_local_aiv_addresses(monkeypatch, dp_transfer, config, fail_submit):
+@pytest.mark.parametrize("mode", ["sync", "async", "fail"])
+def test_dp_mapping_uses_worker_local_aiv_addresses(monkeypatch, dp_transfer, config, mode):
     """Use real Core descriptors and completion queues even on versions without the mmap API."""
     from vllm.distributed.kv_transfer.kv_connector.v1.hisparse import worker as core_worker
     from vllm.v1.hisparse.types import HiSparsePageTransfer
@@ -335,10 +336,19 @@ def test_dp_mapping_uses_worker_local_aiv_addresses(monkeypatch, dp_transfer, co
     from vllm_ascend.hisparse.worker import AscendHiSparseConnectorWorker
     from vllm_ascend.ops.triton import batch_memcpy
 
-    recorded = []
+    recorded: list[object] = []
     completed = False
     empty = torch.empty
-    monkeypatch.setattr(torch, "empty", lambda *args, pin_memory=False, **kw: empty(*args, **kw))
+    pinned: list[torch.Size] = []
+
+    def cpu_empty(*args, pin_memory=False, **kw):
+        result = empty(*args, **kw)
+        if pin_memory and result.ndim == 2:
+            pinned.append(result.shape)
+        return result
+
+    monkeypatch.setattr(torch, "empty", cpu_empty)
+    monkeypatch.setattr(torch, "npu", MagicMock(), raising=False)
     monkeypatch.setattr(torch, "Stream", MagicMock)
     monkeypatch.setattr(torch, "Event", lambda: NS(record=recorded.append, query=lambda: completed))
     monkeypatch.setattr(torch.accelerator, "current_stream", lambda: sentinel.compute)
@@ -379,10 +389,14 @@ def test_dp_mapping_uses_worker_local_aiv_addresses(monkeypatch, dp_transfer, co
     assert local is not shared
     local._D2H_BATCH_LIMIT = 2
 
-    calls = []
+    calls: list[tuple[list[int], list[int], list[int]]] = []
+    restoring, resume = Event(), Event()
 
     def submit(src, dst, sizes, **kwargs):
-        if fail_submit and calls:
+        if mode == "async" and src[0] == mapped_base + page:
+            restoring.set()
+            assert resume.wait(10)
+        if mode == "fail" and calls:
             raise RuntimeError("submit failed")
         calls.append((src.tolist(), dst.tolist(), sizes.tolist()))
 
@@ -397,7 +411,7 @@ def test_dp_mapping_uses_worker_local_aiv_addresses(monkeypatch, dp_transfer, co
     with pytest.raises(ValueError, match="outside"):
         local.swap_blocks_batch(device_ptrs, host_ptrs + 1, sizes)
     assert not calls
-    if fail_submit:
+    if mode == "fail":
         with pytest.raises(RuntimeError, match="submit failed"):
             worker._enqueue_transfers(transfers)
         assert worker.take_transfer_updates() == ([], [])
@@ -408,22 +422,39 @@ def test_dp_mapping_uses_worker_local_aiv_addresses(monkeypatch, dp_transfer, co
         with pytest.raises(RuntimeError, match="previously failed"):
             worker._init_dma()
         assert worker.backend is local and len(calls) == 1
-        assert not shared._failed_dma_batches
+        assert local.has_failed_dma and not shared.has_failed_dma
         return
 
-    worker._enqueue_transfers(transfers)
-    worker._restore_pages([HiSparsePageTransfer(i + 3, i, (i,), True) for i in (1, 2, 3)])
+    restores = [HiSparsePageTransfer(i + 3, i, (i,), True) for i in (1, 2, 3)]
+    with pytest.raises(ValueError, match="outside"), local.host_to_device_dma():
+        local.swap_blocks_batch(device_ptrs, host_ptrs, sizes)
+    pinned.clear()
+    if mode == "async":
+        worker.async_restore = True
+        worker._restore_pages(restores)
+        try:
+            assert restoring.wait(10)
+            worker._enqueue_transfers(transfers)
+        finally:
+            resume.set()
+            worker._restore_executor.shutdown()
+        worker._restore_futures[0].result()
+    else:
+        worker._enqueue_transfers(transfers)
+        worker._restore_pages(restores)
+    assert pinned == [(3, 3), (3, 3)]
     translated = mapped_base + offsets
     assert calls == [
         (a.tolist(), b.tolist(), n.tolist())
         for src, dst in ((device_ptrs, translated), (translated, device_ptrs))
         for a, b, n in zip(src.split(2), dst.split(2), sizes.split(2), strict=True)
     ]
-    spill, restore = worker._pending_dma_descriptors
+    spill = worker._pending_dma_descriptors[0]
+    restore = (worker._restore_worker if mode == "async" else worker)._pending_dma_descriptors[-1]
     assert torch.equal(spill[1].dst, host_ptrs) and torch.equal(restore[1].src, host_ptrs)
     assert recorded == [worker.dma_stream, worker.dma_stream, sentinel.compute, sentinel.compute]
     ids = list(range(1, 7))
-    assert worker.take_transfer_updates() == (ids, [])
+    assert worker.take_transfer_updates() == (ids[3:] + ids[:3] if mode == "async" else ids, [])
     completed = True
     assert worker.take_transfer_updates() == ([], ids)
     pool.dp_mapping = None

@@ -33,7 +33,9 @@ def initialize_worker_dma(worker) -> None:
     mapping = getattr(worker.cache_handles[0].runtime.host_pool, "dp_mapping", None)
     previous = worker.backend.mapping if isinstance(worker.backend, _MappedTransferBackend) else None
     if previous is not mapping:
-        if worker.backend._failed_dma_batches:
+        if not isinstance(worker.backend, AscendHiSparseBackend):
+            raise TypeError("DP-shared HiSparse requires the Ascend backend")
+        if worker.backend.has_failed_dma:
             raise RuntimeError("HiSparse DMA submission previously failed. Restart this worker before rebinding.")
         worker.backend = _MappedTransferBackend(mapping) if mapping is not None else get_hisparse_backend()
     if worker.is_host_writer:
@@ -166,6 +168,10 @@ class AscendHiSparseBackend(HiSparseBackend):
         self._dma_restore: ContextVar[tuple[bool, MappedHostTensor | None]] = ContextVar(
             "hisparse_dma_restore", default=(False, None)
         )
+
+    @property
+    def has_failed_dma(self) -> bool:
+        return bool(self._failed_dma_batches)
 
     @contextmanager
     def host_to_device_dma(self, mapping: MappedHostTensor | None = None):
@@ -409,7 +415,7 @@ class _MappedTransferBackend(AscendHiSparseBackend):
     def swap_blocks_batch(self, src: torch.Tensor, dst: torch.Tensor, sizes: torch.Tensor) -> None:
         from vllm_ascend.ops.triton.batch_memcpy import batch_memcpy_kernel
 
-        if self._failed_dma_batches:
+        if self.has_failed_dma:
             raise RuntimeError("HiSparse mapped transfer previously failed. Restart this worker.")
         restoring, imported = self._dma_restore.get()
         if imported is not None:
@@ -427,9 +433,10 @@ class _MappedTransferBackend(AscendHiSparseBackend):
         if registration is None:
             raise RuntimeError("Missing HiSparse AIV host registration")
         base = registration.address_of(host)
-        # Descriptors belong to Core until its completion event. Translate only
-        # our private copy, and only the host side of the transfer.
-        table = torch.stack((src, dst, sizes))
+        # Spill and restore can overlap. Use a separate pinned table per
+        # submission so torch_npu tracks its lifetime on the copying stream.
+        table = torch.empty((3, sizes.numel()), dtype=torch.int64, device="cpu", pin_memory=True)
+        torch.stack((src, dst, sizes), out=table)
         offsets = table[0 if restoring else 1]
         offsets.sub_(host.data_ptr())
         if ((sizes <= 0) | (offsets < 0) | (offsets > host.nbytes - sizes)).any():
