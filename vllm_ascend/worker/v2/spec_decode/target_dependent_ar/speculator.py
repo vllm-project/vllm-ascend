@@ -322,7 +322,8 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
             sync_state = replace(sync_state, uniform_token_count=None)
         if attn_metadata is not None:
             attn_metadata = self._get_draft_prefill_metadata(attn_metadata)
-        num_speculative_tokens = self._resolve_prefill_cache_only_tokens(
+        num_speculative_tokens = AscendTargetDependentARSpeculator._resolve_prefill_cache_only_tokens(
+            self,
             num_speculative_tokens=num_speculative_tokens,
             dummy_run=dummy_run,
             is_profile=is_profile,
