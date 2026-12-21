@@ -169,6 +169,7 @@ class AscendPCPManager(PCPManager):
             moe_gathers_tokens=moe_gathers_tokens,
         )
         self._kernel_block_table_groups: dict[int, tuple[AttentionGroup, torch.Tensor | None]] = {}
+        self._segments_by_rank: list[list[RankSegment]] | None = None
 
         # vLLM #53515 made the PCP-local buffers persistent and uses them for
         # graph capture. Preserve that ownership while providing the extra CPU
