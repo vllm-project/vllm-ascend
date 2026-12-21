@@ -66,6 +66,97 @@ from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
 from vllm_ascend.utils import MINIMAX_M3_FP8_KV_CACHE_BLOCK_SIZE, is_minimax_m3_fp8_kv_cache
 
+# ---- FIA spec-verify re-batching -------------------------------------------
+# Re-batch a "1 request x M query" spec-verify step into "M requests x 1
+# query" so every row runs the single-query decode tiling, keeping spec
+# verification bit-consistent with the no-spec greedy baseline. This also
+# avoids the multi-query tile path of the compressed (sparse_mode=3) causal
+# mask, whose per-row mask mapping is not aligned row-by-row for TND
+# multi-query tiles.
+#
+# Length params stay PYTHON LISTS (the op converts lists internally; passing
+# device tensors triggers a host scalar read that is illegal under stream
+# capture). The block table is row-expanded on device.
+#
+# The graph path registers the vanilla FIA op with re-batched list params and
+# a zeros placeholder (T, W) block table; FIARebatchParamProvider re-derives
+# the params at every updatable-graph update (shape-stable in the capture
+# token count T).
+
+
+def _rebatch_q_ramp_list(num_tokens: int) -> list:
+    # fresh list per call: never hand out a shared reference.
+    return list(range(1, num_tokens + 1))
+
+
+def _rebatch_host_lists(metadata):
+    """Pure-python derivation from the (padded) per-step metadata lists.
+
+    Returns (q_ramp_list, kv_row_list, row_req_list): row j of request r
+    becomes its own 1-query request attending kv_r - (q_r - 1 - j) keys
+    (clamped >= 1 for dummy padding rows). No device work.
+    """
+    q_cum = metadata.actual_seq_lengths_q
+    kv_list = metadata.seq_lens_list
+    q_lens = []
+    prev = 0
+    for e in q_cum:
+        q_lens.append(int(e) - prev)
+        prev = int(e)
+    row_req = []
+    kv_row_list = []
+    for r, ql in enumerate(q_lens):
+        kvr = int(kv_list[r])
+        for j in range(ql):
+            row_req.append(r)
+            kv_row_list.append(max(kvr - ql + 1 + j, 1))
+    return _rebatch_q_ramp_list(int(q_cum[-1])), kv_row_list, row_req
+
+
+def _rebatch_bt_row(bt, row_req):
+    # Device-side block-table row expansion. Only used on the updatable-graph
+    # update path (never at capture), so the synchronous H2D is acceptable.
+    return bt.index_select(0, torch.tensor(row_req, dtype=torch.int64, device=bt.device))
+
+
+def _fia_rebatch_state_ok(attn_metadata) -> bool:
+    # v2 runner + chunked prefill: decode/verify batches may arrive as
+    # ChunkedPrefill (num_prefills == 0 with decode_threshold = K+1); the
+    # graph-capture dummy metadata can carry state None.
+    st = attn_metadata.attn_state
+    if st is None:
+        return True
+    if st in (AscendAttentionState.DecodeOnly, AscendAttentionState.SpecDecoding):
+        return True
+    return (
+        st == AscendAttentionState.ChunkedPrefill
+        and attn_metadata.num_prefills == 0
+        and attn_metadata.num_decodes > 0
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class FIARebatchParamProvider:
+    # Supplies the re-batched list params + derived block table at every
+    # updatable-graph update; shapes are stable per capture token count T.
+    layer_name: str | None
+
+    def resolve(self, attn_metadata) -> dict[str, Any]:
+        metadata = attn_metadata[self.layer_name]
+        q_ramp, kv_row_list, row_req = _rebatch_host_lists(metadata)
+        bt_row = _rebatch_bt_row(metadata.block_tables, row_req)
+        # The derived tensor is created on the calling (compute) stream but
+        # consumed by task.apply on the update stream: make it visible now.
+        torch.npu.current_stream().synchronize()
+        return {
+            "actual_seq_lengths": q_ramp,
+            "actual_seq_lengths_kv": kv_row_list,
+            "block_table": bt_row,
+        }
+
+
+# ---- END FIA spec-verify re-batching ----
+
 # default max value of sliding window size
 SWA_INT_MAX = 2147483647
 _FIA_WORKSPACE_KEY = "npu_fused_infer_attention_score.workspace"
@@ -627,6 +718,13 @@ class AscendAttentionBackendImpl(AttentionImpl):
 
         num_tokens = attn_metadata.actual_seq_lengths_q[-1]
         actual_seq_lengths_q = attn_metadata.actual_seq_lengths_q
+        _fia_rebatch = bool(
+            attn_metadata.causal
+            and self.sliding_window is None
+            and not self.enable_c8_quant
+            and block_table is not None
+            and _fia_rebatch_state_ok(attn_metadata)
+        )
         softmax_lse = torch.empty(1, dtype=query.dtype, device=query.device)
         input_layout = "TND"
         attn_mask = attn_metadata.attn_mask
@@ -684,6 +782,60 @@ class AscendAttentionBackendImpl(AttentionImpl):
             ),
             use_max_workspace,
         )
+        if _fia_rebatch:
+            # Register the vanilla FIA op with re-batched params. Length params
+            # are python lists (the op converts lists internally; device-tensor
+            # lengths trigger a host scalar read that is illegal under stream
+            # capture). The (T, W) block table is a zeros placeholder at capture
+            # (content discarded with the dummy run); the provider supplies a
+            # freshly derived tensor at every updatable-graph update.
+            _q_ramp, _kv_row, _ = _rebatch_host_lists(attn_metadata)
+            _bt_row = torch.zeros(
+                (num_tokens, block_table.shape[1]),
+                dtype=block_table.dtype,
+                device=block_table.device,
+            )
+            workspace = get_capture_resource(
+                _FIA_WORKSPACE_KEY,
+                lambda: torch_npu._npu_fused_infer_attention_score_get_max_workspace(
+                    query=query,
+                    key=key,
+                    value=value,
+                    atten_mask=None,
+                    block_table=_bt_row,
+                    input_layout="TND",
+                    block_size=block_size,
+                    actual_seq_lengths=_q_ramp,
+                    actual_seq_lengths_kv=_kv_row,
+                    num_key_value_heads=self.num_kv_heads,
+                    num_heads=self.num_heads,
+                    scale=self.scale,
+                    sparse_mode=0,
+                ),
+                True,
+            )
+            register_task(
+                torch_npu.npu_fused_infer_attention_score.out,
+                {
+                    "query": query,
+                    "key": key,
+                    "value": value,
+                    "atten_mask": None,
+                    "block_table": _bt_row,
+                    "input_layout": "TND",
+                    "block_size": block_size,
+                    "actual_seq_lengths": _q_ramp,
+                    "actual_seq_lengths_kv": _kv_row,
+                    "num_key_value_heads": self.num_kv_heads,
+                    "num_heads": self.num_heads,
+                    "scale": self.scale,
+                    "sparse_mode": 0,
+                    "workspace": workspace,
+                    "out": [output_view, softmax_lse],
+                },
+                FIARebatchParamProvider(self._layer_name),
+            )
+            return output, num_tokens
         register_task(
             torch_npu.npu_fused_infer_attention_score.out,
             {
