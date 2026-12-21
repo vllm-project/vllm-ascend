@@ -5,7 +5,6 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-
 from vllm.v1.worker.gpu.kv_connector import KVConnector
 
 from vllm_ascend.worker.v2.kv_connector import (
@@ -201,15 +200,9 @@ def test_finish_execution_cleans_failed_copy_and_finishes_metadata(failed):
 
 def test_forwarding_wrapper_covers_all_base_kv_connector_methods():
     """Ensure no public method on vLLM's KVConnector is silently swallowed."""
-    base_methods = {
-        name
-        for name, attr in KVConnector.__dict__.items()
-        if not name.startswith("_") and callable(attr)
-    }
+    base_methods = {name for name, attr in KVConnector.__dict__.items() if not name.startswith("_") and callable(attr)}
     forwarded_methods = {
-        name
-        for name, attr in _ForwardingKVConnector.__dict__.items()
-        if not name.startswith("_") and callable(attr)
+        name for name, attr in _ForwardingKVConnector.__dict__.items() if not name.startswith("_") and callable(attr)
     }
     missing = base_methods - forwarded_methods
     assert not missing, f"Unforwarded KVConnector methods: {sorted(missing)}"

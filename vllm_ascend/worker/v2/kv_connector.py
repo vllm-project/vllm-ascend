@@ -60,7 +60,7 @@ class _ForwardingKVConnector(KVConnector):
 
     @requires_step_completion.setter
     def requires_step_completion(self, value: bool) -> None:
-        setattr(self._connector, "requires_step_completion", value)
+        self._connector.requires_step_completion = value
 
     def handle_preemptions(self, scheduler_output: "SchedulerOutput") -> None:
         self._connector.handle_preemptions(scheduler_output)
