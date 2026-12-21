@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import logging
+import weakref
 from functools import wraps
 from typing import Any, cast
 
@@ -134,6 +135,7 @@ class GroupCoordinatorPatch(GroupCoordinator):
         self.use_cpu_custom_send_recv = False
         self.group_name = group_name
         self.group_ranks = group_ranks
+        self._barrier_groups: dict[int, weakref.ReferenceType[torch.distributed.ProcessGroup]] = {}
         self.dead_dp_ranks: set[int] = set()
 
         try:
@@ -247,6 +249,14 @@ class GroupCoordinatorPatch(GroupCoordinator):
         if hasattr(self, "cpu_group"):
             del self.cpu_group
 
+    def ensure_device_barrier(self, device_id: int) -> None:
+        """Warm up this device once per process group, including after HCCL restore."""
+        assert self.device_group is not None
+        previous = self._barrier_groups.get(device_id)
+        if previous is None or previous() is not self.device_group:
+            torch.distributed.barrier(group=self.device_group, device_ids=[device_id])
+            self._barrier_groups[device_id] = weakref.ref(self.device_group)
+
     def destroy_hccl(self) -> bool:
         """Release the HCCL process group."""
         destroyed = self._release_hccl_resources()
@@ -257,13 +267,14 @@ class GroupCoordinatorPatch(GroupCoordinator):
 
     def restore_hccl(self) -> bool:
         """Recreate the HCCL process group in place after sleep mode."""
-        if self.device_group is not None:
-            return False
-
-        self._init_device_groups(create_cpu_group=False)
-        assert self.device_group is not None
-        self._init_device_communicator()
-        return True
+        restored = self.device_group is None
+        if restored:
+            self._init_device_groups(create_cpu_group=False)
+            assert self.device_group is not None
+            self._init_device_communicator()
+        for device_id in sorted(self._barrier_groups):
+            self.ensure_device_barrier(device_id)
+        return restored
 
 
 vllm.distributed.parallel_state.GroupCoordinator = GroupCoordinatorPatch

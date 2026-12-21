@@ -10,9 +10,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace as NS
-from typing import Any
+from typing import Any, cast
 from unittest.mock import Mock, patch
-from weakref import WeakKeyDictionary
 
 import pytest
 import torch
@@ -43,7 +42,8 @@ def test_fa3_scheduler_registration_completes_before_runtime(fa3, monkeypatch, d
     monkeypatch.setitem(namespace, "torch", fake_torch)
     monkeypatch.setitem(namespace, "get_scheduler_metadata", scheduler)
     monkeypatch.setitem(namespace, "logger", NS(info=Mock()))
-    fa3.dist.barrier.side_effect = lambda **kw: events.append("barrier")
+    barrier = fa3.get_tp_group.return_value.ensure_device_barrier
+    barrier.side_effect = lambda device_id: events.append("barrier")
     fa3._initialize_fa3_scheduler(device, specs, 128)
     assert events == ["barrier", "synchronize", "scheduler", "synchronize"]
     args = scheduler.call_args.kwargs
@@ -60,26 +60,17 @@ def test_fa3_scheduler_registration_completes_before_runtime(fa3, monkeypatch, d
     fa3._initialize_fa3_scheduler(NS(type="npu", index=1), specs, 128)
     assert scheduler.call_count == 2 and sync.call_count == 4
     fa3._initialize_fa3_scheduler(device, specs, 256)
-    assert fa3.dist.barrier.call_count == 2
-    fa3.get_tp_group.return_value.device_group = Mock()
+    barrier.reset_mock()
     fa3._initialize_fa3_scheduler(device, specs, 128)
-    fa3.dist.barrier.assert_called_with(group=fa3.get_tp_group.return_value.device_group, device_ids=[0])
-    assert fa3.dist.barrier.call_count == 3 and scheduler.call_count == 3
+    barrier.assert_called_once_with(0)
+    assert scheduler.call_count == 3
 
 
-def test_fa3_tp_barrier_skips_single_rank_and_retries_failure(fa3):
-    device = NS(index=0)
+def test_fa3_tp_barrier_skips_single_rank(fa3):
     group = fa3.get_tp_group.return_value
     group.world_size = 1
-    fa3._ensure_fa3_tp_communicator(device)
-    fa3.dist.barrier.assert_not_called()
-
-    group.world_size = 2
-    fa3.dist.barrier.side_effect = [RuntimeError("barrier failed"), None]
-    with pytest.raises(RuntimeError, match="barrier failed"):
-        fa3._ensure_fa3_tp_communicator(device)
-    fa3._ensure_fa3_tp_communicator(device)
-    assert fa3.dist.barrier.call_count == 2
+    fa3._ensure_fa3_tp_communicator(NS(index=0))
+    group.ensure_device_barrier.assert_not_called()
 
 
 def test_fa3_initialization_failure_is_not_cached(fa3, monkeypatch):
@@ -317,10 +308,10 @@ def fa3(monkeypatch):
         "get_scheduler_metadata": Mock(),
         "get_current_vllm_config_or_none": lambda: None,
         "_FA3_WARMUP_KEYS": set(),
-        "_FA3_TP_DEVICES": WeakKeyDictionary(),
-        "dist": NS(is_available=lambda: True, is_initialized=lambda: True, barrier=Mock()),
+        "cast": cast,
+        "dist": NS(is_available=lambda: True, is_initialized=lambda: True),
         "model_parallel_is_initialized": lambda: True,
-        "get_tp_group": Mock(return_value=NS(world_size=2, device_group=Mock())),
+        "get_tp_group": Mock(return_value=NS(world_size=2, ensure_device_barrier=Mock())),
         "flash_attn_with_kvcache": Mock(),
         "envs_vllm": NS(VLLM_KV_CACHE_LAYOUT="NHD"),
         "DeviceOperator": NS(reshape_and_cache=Mock()),

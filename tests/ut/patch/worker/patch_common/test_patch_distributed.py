@@ -126,6 +126,7 @@ def _load_patch_distributed_module():
     class GroupMember:
         NON_GROUP_MEMBER = non_group_member
 
+    torch_distributed.barrier = MagicMock()
     torch_distributed.Backend = FakeBackend
     torch_distributed.get_rank = get_rank
     torch_distributed.new_group = new_group
@@ -622,6 +623,26 @@ def test_hccl_sleep_destroy_and_restore_shared_group(module_env):
     assert group.device == "npu:0"
 
     assert group.restore_hccl() is False
+    module_env.module.torch.distributed.barrier.assert_not_called()
+
+
+def test_device_barrier_retries_and_replays_once_on_restore(module_env):
+    group = _make_group(module_env, group_ranks=[[0, 1]], group_name="tp")
+    barrier = module_env.module.torch.distributed.barrier
+    barrier.side_effect = [RuntimeError("failed"), None, None]
+    with pytest.raises(RuntimeError, match="failed"):
+        group.ensure_device_barrier(0)
+    group.ensure_device_barrier(0)
+    group.ensure_device_barrier(0)
+    assert barrier.call_count == 2
+    barrier.assert_called_with(group=group.device_group, device_ids=[0])
+
+    group.destroy_hccl()
+    assert group.restore_hccl()
+    barrier.assert_called_with(group=group.device_group, device_ids=[0])
+    assert not group.restore_hccl()
+    group.ensure_device_barrier(0)
+    assert barrier.call_count == 3
 
 
 def test_non_hccl_destroy_path_destroys_device_group_directly(module_env):
