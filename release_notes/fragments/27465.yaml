@@ -1,0 +1,8 @@
+pr: 27465
+entries:
+  - category: bugfix
+    text: Fixed steadily growing NPU memory in Qwen4Exp prefill (for example Qwen4-35B-A3B), which could
+      slow prefill down after running for a while and end in an out-of-memory error. No action is needed
+      beyond upgrading.
+    model: qwen4-35b-a3b
+    hardware: [A2]
