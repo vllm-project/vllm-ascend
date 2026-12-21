@@ -233,7 +233,6 @@ estimated_times:
   tests/e2e/pull_request/two_card/ops/test_bgmv_expand.py: 30
   tests/e2e/pull_request/two_card/ops/test_bgmv_shrink.py: 30
   tests/e2e/pull_request/two_card/ops/test_causal_conv1d_update_packed_qkv_beta.py: 45
-  tests/e2e/pull_request/two_card/ops/test_causal_conv1d_v310.py: 45
   tests/e2e/pull_request/two_card/ops/test_chunk_gated_delta_rule_fwd_h_vllm.py: 30
   tests/e2e/pull_request/two_card/ops/test_compressor_metadata.py: 45
   tests/e2e/pull_request/two_card/ops/test_deepseek_v41_mega_mhc_a5.py: 45
@@ -263,7 +262,6 @@ estimated_times:
   tests/e2e/pull_request/two_card/ops/test_qsfa_native_heads.py: 45
   tests/e2e/pull_request/two_card/ops/test_quant_lightning_indexer_v2.py: 45
   tests/e2e/pull_request/two_card/ops/test_quant_sparse_lightning_indexer_metadata.py: 45
-  tests/e2e/pull_request/two_card/ops/test_recurrent_gated_delta_rule_v310.py: 45
   tests/e2e/pull_request/two_card/ops/test_rms_norm_cast.py: 45
   tests/e2e/pull_request/two_card/ops/test_scatter_nd_update_sk.py: 45
   tests/e2e/pull_request/two_card/ops/test_sfa_dcp_capacity.py: 45
