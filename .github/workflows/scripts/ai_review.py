@@ -1125,7 +1125,6 @@ def collect_context(repo: Path, output: Path, sources: Path, pull: dict, state: 
             "round": state["round_total"] + 1,
         },
         "repository": {
-            "path": str(repo),
             "sources_root": str(sources),
             "head_root": str(head_root),
             "head_worktree": str(head_ascend),
@@ -2369,6 +2368,7 @@ def run_reporter(manifest: dict, plan: dict, notes: list[dict], interactions: di
     handoff = {"plan": plan, "reviewer_notes": notes, "interactions": interactions}
     system_prefix = common + "\n\n" + (prompts / "reporter.md").read_text()
     system_suffix = (
+        f"Frozen PR source: `{manifest['repository']['head_worktree']}`\n"
         f"Trusted knowledge base: `{kb}`\n"
         f"Frozen manifest (contradiction verification only): `{output / 'data/manifest.json'}`\n"
         f"Self-check command (append output path): `{validator}`\n"
@@ -2384,7 +2384,8 @@ def run_reporter(manifest: dict, plan: dict, notes: list[dict], interactions: di
         "low",
         system_prefix=system_prefix,
         system_suffix=system_suffix,
-        cwd=stage,
+        cwd=head_root,
+        add_dirs=[stage],
         log_root=output,
     )
     return validate_output(result_path)

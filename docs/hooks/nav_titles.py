@@ -148,8 +148,8 @@ TITLES = {
     "tutorials/models/Hy4-preview.md": {"en": "Hy4-preview (Experimental)", "zh": "Hy4-preview (实验性支持)"},
     "tutorials/models/Hy4.md": {"en": "Hy4 (Experimental)", "zh": "Hy4 (实验性支持)"},
     "tutorials/models/HY4-Flash.md": {
-        "en": "Hy4-Flash(Experimental)",
-        "zh": "Hy4-Flash(Experimental)",
+        "en": "Hy4-Flash",
+        "zh": "Hy4-Flash",
     },
     "tutorials/models/InternVL3.5.md": {"en": "InternVL3.5(38B/241B-A28B)", "zh": "InternVL3.5(38B/241B-A28B)"},
     "tutorials/models/Kimi-K2-Thinking.md": {"en": "Kimi-K2-Thinking", "zh": "Kimi-K2-Thinking"},
