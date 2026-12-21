@@ -456,32 +456,29 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
         --kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":33630,"kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":1,"pp_size":2},"decode":{"dp_size":2,"tp_size":1,"pp_size":1}}}'
     ```
 
-    **Proxy:**
+    **MindIE Coordinator:**
 
-    Run the following command from the vLLM-Ascend repository root after both model APIs are ready:
+    In a separate terminal, run `python -m coord --help`. If `coord` is missing, follow the [standalone Coordinator guide (Chinese)](https://github.com/Ascend/MindIE-Motor/blob/master/docs/zh/user_guide/deployment/standalone.md) to install `mindie-motor-coord`. Start the MindIE Coordinator after both model APIs are ready:
 
     ```bash
     unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy
 
-    python examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py \
-        --host 127.0.0.1 \
-        --port 18510 \
-        --prefiller-hosts 127.0.0.1 \
-        --prefiller-ports 18511 \
-        --decoder-hosts 127.0.0.1 \
-        --decoder-ports 18513
+    python -m coord --host 127.0.0.1 --port 18510 \
+        --prefill 127.0.0.1:18511 \
+        --decode 127.0.0.1:18513 \
+        --dispatch-mode cpcd
     ```
 
     **Service Verification:**
 
-    Check that both APIs list `Qwen4-35B-A3B` before starting the proxy:
+    Check that both APIs list `Qwen4-35B-A3B` before starting the Coordinator:
 
     ```bash
     curl --fail "http://127.0.0.1:18511/v1/models"
     curl --fail "http://127.0.0.1:18513/v1/models"
     ```
 
-    Once the proxy is listening, verify the complete PD path:
+    Once the Coordinator is listening, verify the complete PD path:
 
     ```bash
     curl --fail "http://127.0.0.1:18510/v1/chat/completions" \
@@ -1040,7 +1037,7 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
     - Prefill enables layerwise pool access (`use_layerwise: true`, `lookup_rpc_port: "qwen4_35b_pool_p"`); Decode writes decode cache back to the pool (`use_layerwise: false`, `save_decode_cache: true`, `prefill_pp_size: 2`, `lookup_rpc_port: "qwen4_35b_pool_d"`), and **both Prefill and Decode enable `--enable-prefix-caching`**.
     - Leaves `enable_static_kernel` set to `false` on both roles.
 
-    After both APIs are ready, start the A2 proxy (`18510`) and run the verification `curl` commands from [Section 5.2](#52-basic-pd-separation-deployment). This pooling deployment reuses the Section 5.2 A2 API, DP RPC, master, and proxy ports (`18511`/`18513`, `19511`/`19513`, `29610`/`29630`, `18510`), so stop the Section 5.2 A2 deployment before starting it.
+    After both APIs are ready, start the A2 MindIE Coordinator (`18510`) and run the verification `curl` commands from [Section 5.2](#52-basic-pd-separation-deployment). This pooling deployment reuses the Section 5.2 A2 API, DP RPC, master, and Coordinator ports (`18511`/`18513`, `19511`/`19513`, `29610`/`29630`, `18510`), so stop the Section 5.2 A2 deployment before starting it.
 
 === "A3 series"
 
@@ -1492,7 +1489,7 @@ The examples below use the colocated service (`http://localhost:8000`, `qwen4-35
 
 | Deployment | API address | Model name |
 | --- | --- | --- |
-| A2 series basic PD / pooling PD proxy (Sections 5.2 & 5.3) | `http://127.0.0.1:18510` | `Qwen4-35B-A3B` |
+| A2 series basic PD / pooling MindIE Coordinator (Sections 5.2 & 5.3) | `http://127.0.0.1:18510` | `Qwen4-35B-A3B` |
 | A3 series W4A8C8 MindIE Coordinator (Section 5.2) | `http://127.0.0.1:18510` | `Qwen4-35B-A3B-C8` |
 | A3 series W4A8C8 pooling layerwise proxy (Section 5.3) | `http://127.0.0.1:18510` | `Qwen4-35B-A3B-C8` |
 | 950DT products W4A8C8 MindIE Coordinator (Section 5.2) | `http://<LOCAL_SERVICE_IP>:8110` | `Qwen4-35B-A3B-W4A8C8-PLE-MXFP8` |
