@@ -4,7 +4,6 @@
 Remove when https://github.com/vllm-project/vllm/issues/76149 lands.
 """
 
-import time
 from functools import wraps
 
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
@@ -48,9 +47,9 @@ class _GroupedBlockIds(set[int]):
         return bool(self.invalid_block_ids_by_group) or len(self) > 0
 
 
-def _suffix(managers, tables, invalid):
-    # Same token boundary as KVCacheManager.get_block_ids_from_first_of,
-    # for 99330f3 and for old tables no longer owned by the live request.
+def _step_suffix(managers, tables, invalid):
+    # get_block_ids_from_first_of() reads the live table. For a retired
+    # or preempted owner, apply the same token boundary to the step's IDs.
     first = None
     for manager, ids, bad in zip(managers, tables, invalid, strict=True):
         if not bad:
@@ -80,19 +79,6 @@ def _step_requests(meta):
                 yield request
 
 
-def _restart(self: Scheduler, running: set[str]) -> None:
-    if hasattr(self, "_restart_after_failed_sync_load"):
-        self._restart_after_failed_sync_load(running)
-        return
-    # 99330f3 has the equivalent FIFO preemption inline in _handle_invalid_blocks.
-    restart = [req for req in self.running if req.request_id in running]
-    self.running = [req for req in self.running if req.request_id not in running]
-    timestamp = time.monotonic()
-    for request in reversed(restart):
-        request.has_failed_kv_load = True
-        self._preempt_request(request, timestamp, drop_stale_output=True)
-
-
 @wraps(_original_handle_invalid_blocks)
 def _handle_invalid_blocks(self: Scheduler, invalid_block_ids: set[int]) -> set[str]:
     if not isinstance(invalid_block_ids, _GroupedBlockIds):
@@ -108,11 +94,10 @@ def _handle_invalid_blocks(self: Scheduler, invalid_block_ids: set[int]) -> set[
     consumed: set[str] = set()
 
     # Check every live owner, including requests not scheduled in this step.
-    lookup = getattr(cache, "get_block_ids_from_first_of", None)
     for rid, request in self.requests.items():
         if request.status not in (RequestStatus.RUNNING, RequestStatus.WAITING_FOR_REMOTE_KVS):
             continue
-        suffix = lookup(rid, invalid) if lookup else _suffix(managers, cache.get_block_ids(rid), invalid)
+        suffix = cache.get_block_ids_from_first_of(rid, invalid)
         if suffix is None:
             continue
         for dest, ids in zip(evict, suffix, strict=True):
@@ -129,7 +114,7 @@ def _handle_invalid_blocks(self: Scheduler, invalid_block_ids: set[int]) -> set[
         rid = meta.req_id
         if rid in running or rid not in step.num_scheduled_tokens:
             continue
-        suffix = _suffix(managers, meta.block_ids_by_group, invalid)
+        suffix = _step_suffix(managers, meta.block_ids_by_group, invalid)
         if suffix is None:
             continue
         for dest, ids in zip(evict, suffix, strict=True):
@@ -145,11 +130,7 @@ def _handle_invalid_blocks(self: Scheduler, invalid_block_ids: set[int]) -> set[
             if rid in running or rid in consumed:
                 evict[group].add(block)
 
-    if hasattr(cache, "evict_blocks_by_group"):
-        cache.evict_blocks_by_group(evict)
-    else:
-        for manager, ids in zip(managers, evict, strict=True):
-            manager.block_pool.evict_blocks(ids)
+    cache.evict_blocks_by_group(evict)
 
     affected = running | consumed.intersection(self.requests)
     failed_waiting = self._handle_failed_recving(waiting)
@@ -159,7 +140,7 @@ def _handle_invalid_blocks(self: Scheduler, invalid_block_ids: set[int]) -> set[
     for rid in affected - running:
         self.requests[rid].drop_stale_output = True
         self.requests[rid].has_failed_kv_load = True
-    _restart(self, running)
+    self._restart_after_failed_sync_load(running)
     return affected
 
 

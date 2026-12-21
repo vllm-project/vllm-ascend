@@ -30,7 +30,7 @@
 # Target: Scheduler.update_from_output and _handle_invalid_blocks (EngineCore).
 # Why: running layerwise reads may have no synchronous load record.
 # How: consume grouped worker reports directly, evict dependent suffixes
-#      and reuse the scheduler's failure policy on main and 99330f3.
+#      and reuse the grouped recovery helpers in vLLM main.
 # Related PR: https://github.com/vllm-project/vllm/issues/76149 (RFC)
 # Future plan: remove when vLLM accepts grouped load failures directly.
 #
