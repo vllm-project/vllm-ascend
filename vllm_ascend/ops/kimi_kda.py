@@ -415,14 +415,20 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
                 and get_ascend_device_type() == AscendDeviceType.A3
                 and self.qkv_layout.size in _PACKED_CONV_LOCAL_TP_SIZES
             )
+            # The send and receive layouts do not depend on the convolution backend.
+            self._local_tp_exchange_supported = (
+                self.use_recoverssm
+                and self.num_spec in (3, 7)
+                and self.local_num_heads == self.num_heads == 96
+                and self.head_dim == 128
+                and self.qkv_layout.size in (8, 16)
+                and self.model_config.dtype == torch.bfloat16
+            )
             # All peers must agree on the exchange count, including idle owners.
             # The same coordinator guarantees identical source and head order.
             self._gate_at_output = (
-                self.use_recoverssm
+                self._local_tp_exchange_supported
                 and self._local_tp_fused_norm_layout_supported
-                and self.num_spec in (3, 7)
-                and self.local_num_heads == self.num_heads == 96
-                and self.gate_layout.size in (8, 16)
                 and qkv_group is gate_group
                 and isinstance(o_proj, OProjRowParallelOp)
                 and gate_group is o_proj.comm_group
@@ -621,11 +627,19 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         packed_qkv_beta = None
         received_for_conv = None
         received = None
+        exchange_work = None
         if layout.group is not None:
             if qkv.dtype != beta.dtype:
                 raise RuntimeError("Kimi QKV/beta exchange requires equal raw projection dtypes.")
             packed_qkv_beta = _pack_qkv_beta(qkv, beta)
-            if getenv("HCCL_OP_EXPANSION_MODE") not in ("AIV", "AIV_ONLY"):
+            if self._local_tp_exchange_supported and not get_mrv2_in_profile_run():
+                # Both AIV and CCU use the same producer/consumer dependency.
+                # Keep the send and receive buffers on main until Work.wait().
+                received = torch.empty_like(packed_qkv_beta)
+                exchange_work = torch.distributed.all_to_all_single(
+                    received, packed_qkv_beta, group=layout.group.device_group, async_op=True
+                )
+            elif getenv("HCCL_OP_EXPANSION_MODE") not in ("AIV", "AIV_ONLY"):
                 # Launch the exchange after packing so it can overlap G on main.
                 qkv_beta_ready = main.record_event()
                 with npu_stream_switch(aux):
@@ -636,11 +650,13 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         if gate_layout.group is not None:
             gate = gate.contiguous()
         if packed_qkv_beta is not None:
-            if received is not None:
+            if exchange_work is not None:
+                exchange_work.wait()
+            elif received is not None:
                 main.wait_stream(aux)
                 received.record_stream(main)
             else:
-                # AIV and AIV_ONLY use the synchronous exchange on main.
+                # Retain the synchronous fallback for AIV.
                 received = layout.all_to_all(packed_qkv_beta)
             if self._packed_conv_eligible and hasattr(torch.ops._C_ascend, "causal_conv1d_update_packed_qkv_beta"):
                 received_for_conv = received.view(layout.size, capacity, 3 * layout.width + layout.heads)
