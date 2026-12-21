@@ -557,6 +557,23 @@ jobs:
           tar xf coverage.tar vllm-ascend/covstub
           test -d vllm-ascend/covstub
 
+      - name: Recommend tests with precision-test plug (basic canary)
+        # Reuses the already-downloaded test_case_map.json and covstub; v1.1.5
+        # fixes the ::add-mask:: bug so no separate isolation job is needed.
+        # Run immediately after the coverage package is ready so a later
+        # select_tests.py failure cannot skip this canary.
+        if: >-
+          ${{ needs.prepare.outputs.mode == 'basic' &&
+              !(needs.prepare.outputs.ci_pipeline_logic == 'true' && needs.prepare.outputs.src != 'true') }}
+        continue-on-error: true
+        uses: lb-actions/precision-test@v1.1.5
+        with:
+          operator-repo-root: ${{ github.workspace }}
+          repo: vllm_ascend
+          github-pr: vllm-project/vllm-ascend#25749
+          source-dir: ./vllm-ascend/covstub
+          map-file: test_case_map.json
+
       - name: Recommend tests for current PR
         id: recommend
         if: ${{ needs.prepare.outputs.mode != 'a5' && needs.prepare.outputs.mode != 'main2main' && !(needs.prepare.outputs.ci_pipeline_logic == 'true' && needs.prepare.outputs.src != 'true') }}
@@ -700,21 +717,6 @@ jobs:
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
               print("target_ids=" + json.dumps(target_ids, separators=(",", ":")), file=output)
           PY
-
-      - name: Recommend tests with precision-test plug (basic canary)
-        # Reuses the already-downloaded test_case_map.json and covstub; v1.1.5
-        # fixes the ::add-mask:: bug so no separate isolation job is needed.
-        if: >-
-          ${{ needs.prepare.outputs.mode == 'basic' &&
-              !(needs.prepare.outputs.ci_pipeline_logic == 'true' && needs.prepare.outputs.src != 'true') }}
-        continue-on-error: true
-        uses: lb-actions/precision-test@v1.1.5
-        with:
-          operator-repo-root: ${{ github.workspace }}
-          repo: vllm_ascend
-          github-pr: vllm-project/vllm-ascend#25749
-          source-dir: ./vllm-ascend/covstub
-          map-file: test_case_map.json
 
   unit-test:
     name: unit-test (vllm@${{ matrix.vllm }})
