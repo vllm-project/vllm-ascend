@@ -43,6 +43,7 @@ class TestBatchInvariant:
         b = torch.arange(6, dtype=input_.dtype).reshape(2, 3)
 
         def cpu_matmul(x, y, bias=None):
+            assert bias is None or (bias.dim() == 1 and bias.shape[0] == y.shape[1])
             result = x.float() @ y.float()
             return (result if bias is None else result + bias).to(x.dtype)
 
@@ -52,7 +53,7 @@ class TestBatchInvariant:
         torch.testing.assert_close(actual, torch.addmm(input_, a, b, alpha=alpha, beta=beta))
         bias = mock_matmul.call_args.kwargs.get("bias")
         if expect_fused:
-            torch.testing.assert_close(bias, input_ if beta == 1 else input_.float() * beta)
+            torch.testing.assert_close(bias, input_.float() * beta)
         else:
             assert bias is None
 
