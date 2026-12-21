@@ -470,6 +470,64 @@ def test_mixed_non_spec_splits_conv_per_slice(initial_state) -> None:
     )
 
 
+@pytest.mark.parametrize("extension", [True, False])
+def test_recoverssm_verify_preserves_packed_qkv_on_a3(monkeypatch, extension):
+    """Exercise the production split and backend selection with the DFlash5 layout."""
+    layer = _make_layer()
+    layer.use_gdn_recoverssm = True
+    layer.num_spec = 5
+    layer.head_k_dim = layer.head_v_dim = 128
+    layer.num_k_heads, layer.num_v_heads = 8, 32
+    layer.key_dim, layer.value_dim = 1024, 4096
+    layer.A_log = layer.dt_bias = torch.zeros(32)
+    layer.kv_cache = (layer.kv_cache[0], torch.empty(5, 32, 128, 128), torch.empty(5, 32, 6, 257))
+    meta = _make_mixed_metadata()
+    meta.num_decodes = meta.num_decode_tokens = meta.num_prefills = meta.num_prefill_tokens = 0
+    meta.num_actual_tokens = meta.num_spec_decode_tokens = 24
+    meta.num_spec_decodes = 4
+    pages = torch.arange(1, 5, dtype=torch.int32)
+    meta.spec_state_indices_tensor = pages[:, None]
+    meta.spec_decode_metadata = GDNSpecDecodeMetadata(
+        spec_causal_conv1d=GDNSpecCausalConv1dMetadata(
+            query_start_loc=torch.arange(0, 25, 6, dtype=torch.int32),
+            cache_indices=pages,
+            num_accepted_tokens=torch.ones_like(pages),
+        ),
+        actual_seq_lengths=None,
+    )
+    context = ForwardContext(
+        no_compile_layers={layer.prefix: layer}, attn_metadata={layer.prefix: meta}, slot_mapping={}
+    )
+    packed = torch.randn(24, 6144, dtype=torch.bfloat16)
+    gate = torch.zeros(24, 32, dtype=packed.dtype)
+    output = torch.empty(24, 32, 128, dtype=packed.dtype)
+
+    def native(q, k, v, a, b, logs, bias, state, indices, starts, out, replay):
+        assert all(x.stride(1) == 6144 for x in (q, k, v))
+        out.copy_(v)
+
+    def triton(logs, a, b, bias, q, k, v, **kwargs):
+        assert not extension
+        assert all(x.is_contiguous() for x in (q, k, v))
+        return v
+
+    ops = SimpleNamespace(gdn_recoverssm_verify6=native) if extension else SimpleNamespace()
+    monkeypatch.setattr(torch.ops, "_C_ascend", ops)
+    with (
+        override_forward_context(context),
+        patch(
+            "vllm_ascend.ops.gdn_recoverssm_ascendc.get_current_hardware_profile",
+            return_value=get_hardware_profile(AscendDeviceType.A3),
+        ),
+        patch("vllm_ascend.ops.tilelang.gdn_recoverssm_adapter._triton_verify", side_effect=triton),
+        patch("vllm_ascend.attention.gdn.get_pcp_group", return_value=SimpleNamespace(world_size=1)),
+        patch("vllm_ascend.attention.gdn.causal_conv1d_update", side_effect=lambda x, *args, **kwargs: x),
+        patch("vllm_ascend.attention.gdn.maybe_save_kv_layer_to_connector"),
+    ):
+        AscendGatedDeltaNetAttention._forward_core(layer, packed, gate, gate, output)
+    torch.testing.assert_close(output, packed[:, 2048:].reshape(24, 32, 128))
+
+
 @pytest.mark.parametrize("speculative,adaptive", [(False, False), (True, False), (True, True)])
 @pytest.mark.parametrize("recover", [False, True])
 def test_decode_forward_does_not_reconcat_qkv(speculative, adaptive, recover):

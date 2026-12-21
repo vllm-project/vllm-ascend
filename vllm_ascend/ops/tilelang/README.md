@@ -25,12 +25,19 @@ and documentation examples and links together.
 
 ## GDN RecoverSSM adapter
 
-The adapter exposes the same Verify and Commit entry points for Triton and
-TileLang. It registers warmup after KV cache initialization and loads the
+The adapter exposes common Verify and Commit entry points for Triton,
+TileLang and Ascend C. It registers warmup after KV cache initialization and loads the
 TileLang operator package only when the selected backend requires it.
 The adapter reuses the Qwen4 GDN target selector for warmup, Verify and
 Commit. Without TileLang, MTP1 through MTP3 skip TileLang warmup and use
-Triton for both Verify and Commit. Other models and draft counts retain Triton.
+Triton for both Verify and Commit.
+
+On A3, a six-position window with a dense FP32 checkpoint and replay cache
+can use [Ascend C](../gdn_recoverssm_ascendc.py). Verify preserves packed
+BF16 QKV rows for 8 key heads and 32 value heads of width 128 and checks
+the actual views before launch. Aligned Commit uses the shared device plan
+and can run independently of Verify. Each operation falls back to Triton
+when its layout, batch size or native registration is unsupported.
 
 With TileLang on supported hardware, MTP1 through MTP3 use Chunked Verify
 for eligible BF16 inputs. The adapter checks the actual Q/K and checkpoint

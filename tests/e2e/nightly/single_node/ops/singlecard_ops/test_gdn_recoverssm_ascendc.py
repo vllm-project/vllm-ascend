@@ -2,12 +2,15 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Check A3 Ascend C RecoverSSM dispatch, replay records and page ownership."""
 
+from functools import partial
 from itertools import accumulate
 
 import pytest
 import torch
 
 pytest.importorskip("torch_npu")
+
+from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first  # noqa: E402
 
 from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.gdn_recoverssm_test_utils import (  # noqa: E402
     check_accuracy,
@@ -17,10 +20,10 @@ from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.gdn_recoverssm_test
     npu_device,
     packed_layer,
     replay_commit,
-    verify,
 )
+from vllm_ascend.attention.recoverssm_gdn import GDNRecoverSSMCommitContext  # noqa: E402
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile  # noqa: E402
-from vllm_ascend.ops.triton.gdn import gdn_recoverssm_commit as commit_mod  # noqa: E402
+from vllm_ascend.ops.tilelang.gdn_recoverssm_adapter import gdn_recoverssm_verify  # noqa: E402
 
 npu = pytest.fixture(npu_device, name="npu")
 
@@ -47,11 +50,14 @@ def test_window_pages(npu, batch, hk, hv, window, graph_mode, state_dtype, recor
         pages[-2:] = [0, -1]
     if batch >= 16 and batch != 36:
         pages[2] = 0
-    native = (
-        get_current_hardware_profile().supports(HardwareCapability.GDN_RECOVERSSM_ASCENDC)
-        and (hk, hv, window, state_dtype) == (8, 32, 6, torch.float32)
-        and hasattr(torch.ops._C_ascend, "gdn_recoverssm_verify6")
-    )
+    eligible = get_current_hardware_profile().supports(HardwareCapability.GDN_RECOVERSSM_ASCENDC) and (
+        hk,
+        hv,
+        window,
+        state_dtype,
+    ) == (8, 32, 6, torch.float32)
+    native_verify = eligible and hasattr(torch.ops._C_ascend, "gdn_recoverssm_verify6")
+    native_commit = eligible and hasattr(torch.ops._C_ascend, "gdn_recoverssm_commit6")
     native_calls = []
 
     def trace_native(name):
@@ -73,6 +79,7 @@ def test_window_pages(npu, batch, hk, hv, window, graph_mode, state_dtype, recor
     sources = index([[p] + [0] * (window - 1) for p in pages])[:, 0]
     counts = [min(offsets[i + 1] - offsets[i], (i % window) + 1) for i in range(batch)]
     counts[0] = window
+    counts[4] = 2  # Cross the boundary after one token even for the four-position fallback.
     counts[5] = 0
     final = [j + 1 for j in range(batch)]
     boundary = [0] * batch
@@ -86,23 +93,42 @@ def test_window_pages(npu, batch, hk, hv, window, graph_mode, state_dtype, recor
     if batch >= 16:
         final[7] = batch + 3
         boundary[7], prefixes[7] = batch + 4, 1
-    plan = [index(x) for x in (counts, final, boundary, prefixes)]
+    # Drive the actual plan kernel. A crossing row has just its prefix
+    # left in the first block, and an exact boundary ends on that block.
+    block_size = 16
+    computed = index([block_size - n if page else 0 for page, n in zip(boundary, prefixes)])
+    blocks = index([[edge or dst, dst] for edge, dst in zip(boundary, final)])
+    accepted = index(counts)
     starts = index(offsets)
     layers, backings, expected_states = [], [], []
     for layer_id in range(2):
-        layer, raw = packed_layer(npu, batch + 5, hk, hv, 128, 128, window, state_dtype, layer_id == 0)
+        layer, raw = packed_layer(npu, batch + 5, hk, hv, 128, 128, window, state_dtype, is_conv_state_dim_first())
         _, state, replay = layer.kv_cache
         inputs = model_inputs(npu, offsets[-1], hk, hv, 128, 128)
         expected, histories, records = cpu_reference(inputs, state, offsets, pages)
         previous = state.clone()
         # Make the caller-provided output token stride different from the V stride.
         buf = torch.full((1, offsets[-1], hv + 1, 128), -7.0, dtype=torch.bfloat16, device=npu)
-        out = verify(inputs, layer, starts, sources, window, out=buf[:, :, :hv])
+        verify = partial(
+            gdn_recoverssm_verify,
+            *inputs,
+            checkpoint_state=state,
+            replay_cache=replay,
+            query_start_loc=starts,
+            state_indices=sources,
+            spec_query_len=window,
+            use_tilelang=False,
+        )
+
+        view = buf[:, :, :hv]
+        out = verify(out=view)
+        if native_verify:
+            assert out is view
         if batch == 36:
             torch.npu.synchronize()
             graph = torch.npu.NPUGraph()
             with torch.npu.graph(graph):
-                verify(inputs, layer, starts, sources, window, out=out)
+                verify(out=out)
             out.zero_()
             replay.fill_(float("nan"))
             graph.replay()
@@ -123,25 +149,28 @@ def test_window_pages(npu, batch, hk, hv, window, graph_mode, state_dtype, recor
                 target[boundary[row]] = states[prefixes[row]].float()
             target[final[row]] = states[counts[row]].float()
         expected_states.append(target)
-        layers.append((state, replay))
+        layers.append(layer)
         backings.append(raw)
         del expected, histories, records, previous, states
-    table = torch.tensor(
-        [[[x.data_ptr() for x in group], [x.stride(0) for x in group]] for group in zip(*layers)],
-        device=npu,
-        dtype=torch.int64,
-    )
+    context = GDNRecoverSSMCommitContext.create(layers, spec_query_len=window, max_num_reqs=batch)
 
     def launch():
-        commit_mod.gdn_recoverssm_commit(*layers[0], table, sources, *plan, spec_query_len=window, align_mode=True)
+        context.commit(
+            accepted,
+            sources,
+            starts,
+            block_table=blocks,
+            num_computed_tokens=computed,
+            mamba_block_size=block_size,
+            commit_conv=False,
+        )
 
     replay_commit(launch, backings, graph_mode)
-    if native:
-        assert native_calls.count("gdn_recoverssm_verify6") == (4 if batch == 36 else 2)
-        assert "gdn_recoverssm_commit6" in native_calls
-    else:
-        assert not native_calls
-    for layer_id, (state, _) in enumerate(layers):
+    verify_calls = 4 if batch == 36 else 2
+    assert native_calls.count("gdn_recoverssm_verify6") == (verify_calls if native_verify else 0)
+    assert ("gdn_recoverssm_commit6" in native_calls) == native_commit
+    for layer_id, layer in enumerate(layers):
+        state = layer.kv_cache[1]
         touched = {
             dst[i] for i in range(batch) for dst in (boundary, final) if counts[i] and pages[i] > 0 and dst[i] > 0
         }
