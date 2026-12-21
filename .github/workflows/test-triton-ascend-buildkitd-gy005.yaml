@@ -1,0 +1,63 @@
+# Test: build triton-ascend real images on the gy005 buildkitd to stress the
+# KEDA + dispatcher elastic scale-out with a heavy, realistic workload
+# (CANN + torch + torch-npu) instead of the tiny sleep-based Dockerfile.e2e.
+#
+# gy005 版：runs-on 用 gy-005 双标签（linux-{arch}-cpu-4 + gy-005），走 gy-005 buildkitd。
+# Trigger: add the `image-build` label to a PR, or run manually (workflow_dispatch).
+# This workflow is a TEST harness only — it never pushes images (push: false).
+name: Test Triton Ascend Buildkit (gy005)
+
+on:
+  workflow_dispatch:
+    inputs:
+      load:
+        description: '并发倍数（JSON 数组，每个元素=每组合多跑一份）。[0]=1x(16 并发)，[0,1]=2x(32)，[0,1,2,3]=4x(64)'
+        required: false
+        default: '[0]'
+        type: string
+  pull_request:
+    branches: [main]
+    types: [labeled]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: ${{ github.event_name != 'pull_request' || github.event.label.name == 'image-build' }}
+    name: Build ${{ matrix.cann_version }}-${{ matrix.chip_type }}-${{ matrix.os }}-py${{ matrix.python_version }}-${{ matrix.platforms }}-[load ${{ matrix.load }}]
+    # Run on the gy005 buildkit runners matching the target platform (双标签：arch + gy-005)。
+    runs-on: ${{ fromJSON(format('["{0}","gy-005"]', matrix.platforms == 'amd64' && 'linux-amd64-cpu-4' || 'linux-aarch64-cpu-4')) }}
+    container:
+      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/cann:9.0.0-310p-ubuntu22.04-py3.12
+    timeout-minutes: 360
+
+    strategy:
+      fail-fast: false
+      matrix:
+        cann_version: [9.0.0-beta.2, 9.2.0-beta.1]
+        chip_type: [910b, a3]
+        os: [ubuntu22.04]
+        python_version: ["3.10", "3.11"]
+        platforms: [amd64, arm64]
+        load: ${{ fromJSON(inputs.load || '[0]') }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Build Triton Ascend image (test only, no push)
+        uses: docker/build-push-action@v7
+        with:
+          context: docker-triton
+          file: docker-triton/Dockerfile
+          push: false
+          tags: |
+            quay.io/ascend/triton:test-${{ matrix.cann_version }}-${{ matrix.chip_type }}-${{ matrix.platforms }}
+          build-args: |
+            CANN_BASE_IMAGE=swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/cann:${{ matrix.cann_version }}-${{ matrix.chip_type }}-${{ matrix.os }}-py${{ matrix.python_version }}
+            CACHE_BUSTER=${{ github.run_id }}-${{ matrix.cann_version }}-${{ matrix.chip_type }}-${{ matrix.python_version }}-${{ matrix.platforms }}-${{ matrix.load }}
+            APTMIRROR=http://cache-service.nginx-pypi-cache.svc.cluster.local:8081
+            PIP_INDEX_URL=http://cache-service.nginx-pypi-cache.svc.cluster.local/pypi/simple
+            PIP_TRUSTED_HOST=cache-service.nginx-pypi-cache.svc.cluster.local
+            TORCH_INDEX_URL=http://cache-service.nginx-pypi-cache.svc.cluster.local/whl/cpu
