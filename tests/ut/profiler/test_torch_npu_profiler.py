@@ -333,3 +333,55 @@ class TestTorchNPUProfilerWrapper(TestBase):
         recovered.start.assert_called_once()
         self.assertIs(native.profile.call_args.kwargs["with_stack"], False)
         wrapper.stop()
+
+    @patch("vllm_ascend.profiler.torch_npu_profiler.get_ascend_config")
+    @patch("vllm_ascend.profiler.torch_npu_profiler.torch_npu.profiler._ExperimentalConfig", create=True)
+    @patch("vllm_ascend.profiler.torch_npu_profiler.torch_npu.profiler.profile", create=True)
+    @patch("vllm_ascend.profiler.torch_npu_profiler.torch_npu.profiler.tensorboard_trace_handler", create=True)
+    @patch("vllm_ascend.profiler.torch_npu_profiler.torch_npu.profiler.ExportType", create=True)
+    @patch("vllm_ascend.profiler.torch_npu_profiler.torch_npu.profiler.ProfilerLevel", create=True)
+    @patch("vllm_ascend.profiler.torch_npu_profiler.torch_npu.profiler.AiCMetrics", create=True)
+    @patch("vllm_ascend.profiler.torch_npu_profiler.torch_npu.profiler.ProfilerActivity", create=True)
+    def test_data_simplification_config_and_session_override(
+        self,
+        mock_profiler_activity,
+        mock_aic_metrics,
+        mock_profiler_level,
+        mock_export_type,
+        mock_trace_handler,
+        mock_profile,
+        mock_experimental_config,
+        mock_get_ascend_config,
+    ):
+        from types import SimpleNamespace
+
+        from vllm_ascend.profiler.torch_npu_profiler import TorchNPUProfilerWrapper
+
+        mock_get_ascend_config.return_value = SimpleNamespace(
+            msmonitor_use_daemon=False,
+            torch_npu_profiler_with_stack=False,
+            torch_npu_profiler_data_simplification=False,
+        )
+        mock_profile.return_value = MagicMock()
+        profiler_config = ProfilerConfig(profiler="torch", torch_profiler_dir="/path/to/traces")
+        wrapper = TorchNPUProfilerWrapper(profiler_config, "rank0")
+
+        # Startup default from additional_config (False).
+        wrapper.start()
+        self.assertIs(mock_experimental_config.call_args.kwargs["data_simplification"], False)
+        wrapper.stop()
+
+        # Per-session override to True.
+        wrapper.set_profiler_kwargs({"data_simplification": True})
+        wrapper.start()
+        self.assertIs(mock_experimental_config.call_args.kwargs["data_simplification"], True)
+        wrapper.stop()
+
+        # Next session restores startup default (False).
+        wrapper.start()
+        self.assertIs(mock_experimental_config.call_args.kwargs["data_simplification"], False)
+        wrapper.stop()
+
+        # Non-boolean override is rejected.
+        with self.assertRaises(ValueError):
+            wrapper.set_profiler_kwargs({"data_simplification": "false"})
