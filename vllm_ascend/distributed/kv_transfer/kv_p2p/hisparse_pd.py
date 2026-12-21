@@ -958,9 +958,6 @@ class _MemFabricPushWorker(_MemFabricTransport, MooncakePushConnectorWorker):
             for name in local_layers.intersection(pp.hisparse_host_layers):
                 spec = self.kv_cache_specs[self.layer_name_to_spec_index[name]]
                 if isinstance(spec, FullAttentionSpec):
-                    # Multi-head TP1 to TP1 transfers are tracked separately in #27103.
-                    if self.tp_size == remote.tp_size and spec.num_kv_heads != 1:
-                        raise ValueError("Equal-TP HiSparse Push with multiple KV heads per rank is not yet supported")
                     local = self.transfer_metadata
                     src, dst = self._layer_indices[name], pp.layer_name_to_index[name]
                     tokens = local.layer_block_sizes[src] // local.block_size_scales[src][0]
