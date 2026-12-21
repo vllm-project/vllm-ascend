@@ -39,8 +39,13 @@ class _UniformSpecs:
         self.kv_cache_specs = {"layer": spec}
 
 
+@dataclass
 class _NativeKVCacheGroup:
-    """Stand-in for the upstream type; these fixtures use Ascend group views."""
+    """Native group metadata retained when a PP stage has no local layers."""
+
+    kv_cache_specs: dict[str, object]
+    block_size: int
+    dcp_sharded: bool
 
 
 def _config_hash(config):
@@ -361,6 +366,75 @@ class TestMemcachePCPDCP(unittest.TestCase):
         self.assertEqual(config.cache_config.block_size, 1024)
         config.model_config.revision = "different-revision"
         self.assertNotEqual(namespace(config, SimpleNamespace(kv_cache_groups=groups), sizes), expected)
+
+    def test_attention_only_layout_ignores_stale_mamba_block_size(self):
+        scheduler, worker = self.config(), self.config()
+        scheduler.cache_config.mamba_block_size = None
+        worker.cache_config.mamba_block_size = 32
+        groups = self.groups(mamba=False)
+        attention = SimpleNamespace(kv_cache_specs={"attention": groups[0].kv_cache_spec})
+        sizes = self.production["infer_group_block_sizes"](16, groups, dcp_size=8)
+        namespace = self.production["_cp_layout_namespace"]
+        for global_groups in ((attention,), ()):
+            with self.subTest(global_groups=global_groups):
+                kv = SimpleNamespace(kv_cache_groups=groups, global_kv_cache_groups=global_groups)
+                self.assertEqual(namespace(scheduler, kv, sizes), namespace(worker, kv, sizes))
+        self.assertIsNone(scheduler.cache_config.mamba_block_size)
+        self.assertEqual(worker.cache_config.mamba_block_size, 32)
+
+    def test_projected_mamba_groups_ignore_process_local_block_size(self):
+        scheduler, worker = self.config(), self.config()
+        scheduler.cache_config.mamba_block_size = 143360
+        worker.cache_config.mamba_block_size = 32
+        namespace = self.production["_cp_layout_namespace"]
+        infer_sizes = self.production["infer_group_block_sizes"]
+
+        def make_namespace(config, state_sizes, *, projected=False):
+            groups = self.groups(mamba=False)
+            global_groups = []
+            for i, size in enumerate(state_sizes):
+                spec = _MambaSpec()
+                spec.block_size = size
+                global_groups.append(SimpleNamespace(kv_cache_specs={f"state.{i}": spec}))
+                local_spec = _UniformSpecs(spec) if projected else spec
+                groups.append(SimpleNamespace(layer_names=[f"state.{i}"], kv_cache_spec=local_spec))
+            sizes = infer_sizes(16, groups, dcp_size=8)
+            kv = SimpleNamespace(kv_cache_groups=groups, global_kv_cache_groups=tuple(global_groups))
+            return namespace(config, kv, sizes)
+
+        keys = []
+        for state_sizes in ((32,), (32, 32), (32, 64), (64, 32)):
+            key = make_namespace(scheduler, state_sizes)
+            keys.append(key)
+            with self.subTest(state_sizes=state_sizes):
+                self.assertEqual(key, make_namespace(worker, state_sizes, projected=True))
+        self.assertEqual(len(set(keys)), len(keys))
+        self.assertEqual(scheduler.cache_config.mamba_block_size, 143360)
+        self.assertEqual(worker.cache_config.mamba_block_size, 32)
+
+    def test_global_mamba_span_survives_empty_pp_projection_and_preserves_warm_keys(self):
+        scheduler, worker = self.config(), self.config()
+        scheduler.cache_config.mamba_block_size = 64
+        worker.cache_config.mamba_block_size = 32
+        groups = self.groups()
+        global_groups = (SimpleNamespace(kv_cache_specs={"state": _MambaSpec()}),)
+        sizes = self.production["infer_group_block_sizes"](16, groups, dcp_size=8)
+        namespace = self.production["_cp_layout_namespace"]
+        kv = SimpleNamespace(kv_cache_groups=groups, global_kv_cache_groups=global_groups)
+        empty = _NativeKVCacheGroup(kv_cache_specs={}, block_size=32, dcp_sharded=False)
+        stage = SimpleNamespace(kv_cache_groups=[groups[0], empty], global_kv_cache_groups=global_groups)
+        self.assertEqual(self.production["infer_group_block_sizes"](16, stage.kv_cache_groups, dcp_size=8), sizes)
+        # Captured on 42858fd61 with this fixture's writer span of 32 and group sizes [128, 32].
+        expected = "memcache-cp-v2:1f1da5ea77463b5c1a7a2210b7ad77b5fc3e770f6585d7780fd8296470bf4b1f"
+        self.assertEqual(namespace(worker, kv, sizes), expected)
+        self.assertEqual(namespace(scheduler, kv, sizes), expected)
+        self.assertEqual(namespace(worker, stage, sizes), expected)
+        stage.global_kv_cache_groups = ()
+        fallback = namespace(worker, stage, sizes)
+        self.assertNotEqual(fallback, expected)
+        self.assertEqual(fallback, namespace(scheduler, stage, sizes))
+        self.assertEqual(scheduler.cache_config.mamba_block_size, 64)
+        self.assertEqual(worker.cache_config.mamba_block_size, 32)
 
     def test_state_span_upgrade_also_invalidates_standalone_dcp_objects(self):
         builder = self.bind(tp=8, pcp=1, dcp=8)

@@ -541,6 +541,65 @@ def test_prepare_attn_classifies_one_token_prompt_tails(
     np.testing.assert_array_equal(input_batch.is_prefilling_np, [True, True, False])
 
 
+@patch("vllm_ascend.worker.v2.model_states.mamba_hybrid.build_attn_metadata")
+@pytest.mark.parametrize(
+    "rows,scheduled,drafts,expected",
+    [
+        ([0, 1, 1], [3, 16, 16], [2, 0], [2, -1]),  # Two chunks of one prefill.
+        ([1], [2], [2, 1], [2, 1]),  # Sharded decode owns only the second request.
+    ],
+)
+def test_pcp_draft_counts_only_apply_to_global_mamba(mock_build_attn_metadata, rows, scheduled, drafts, expected):
+    def batch(indices, lengths):
+        offsets = np.cumsum([0, *lengths], dtype=np.int32)
+        return SimpleNamespace(
+            num_reqs=len(indices),
+            num_reqs_after_padding=len(indices),
+            num_tokens=sum(lengths),
+            num_tokens_after_padding=sum(lengths),
+            idx_mapping=torch.tensor(indices),
+            num_scheduled_tokens=np.array(lengths),
+            num_draft_tokens_per_req=np.array(drafts),
+            is_prefilling_np=np.array([False, drafts[1] == 0])[indices],
+            prefill_runs_as_decode_np=None,
+            query_start_loc=torch.from_numpy(offsets),
+            query_start_loc_np=offsets,
+            mamba_prefill_checkpoints=None,
+            seq_lens=None,
+            seq_lens_np=None,
+            dcp_local_seq_lens=None,
+            positions=None,
+            attn_state=None,
+        )
+
+    global_batch = batch([0, 1], [3, 64 if drafts[1] == 0 else 2])
+    context = SimpleNamespace(global_batch=global_batch, global_block_tables=(), global_slot_mappings=None)
+    state = _MetadataState(
+        vllm_config=SimpleNamespace(
+            model_config=SimpleNamespace(hf_text_config=SimpleNamespace(index_kpool=4)),
+            num_scheduled_spec_tokens=2,
+            parallel_config=SimpleNamespace(),
+        ),
+        pcp_manager=SimpleNamespace(
+            is_target_attn_groups=MagicMock(return_value=True), build_attention_context=MagicMock(return_value=context)
+        ),
+        num_accepted_tokens_gpu=torch.tensor([1, 2]),
+        max_model_len=1024,
+        recoverssm=None,
+        _align_mode=False,
+        prefix_caching=False,
+    )
+    groups = [[SimpleNamespace(kv_cache_spec=object())], [_group(_mamba_spec())]]
+    AscendMambaHybridModelState.prepare_attn(
+        state, batch(rows, scheduled), CUDAGraphMode.NONE, (), torch.empty(0), groups, MagicMock()
+    )
+    local, global_ = [call.kwargs["model_specific_attn_metadata"] for call in mock_build_attn_metadata.call_args_list]
+    assert local.num_decode_draft_tokens_cpu is None
+    assert local.num_accepted_tokens is None
+    assert global_.num_decode_draft_tokens_cpu.tolist() == expected
+    assert global_.num_accepted_tokens.tolist() == [1, 2]
+
+
 @pytest.mark.parametrize("is_target", [False, True])
 def test_kimi_pcp_metadata_respects_target_and_draft_groups(is_target):
     context = SimpleNamespace(global_batch=object(), global_block_tables=object(), global_slot_mappings=object())

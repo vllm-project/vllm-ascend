@@ -1,17 +1,28 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""INT8 and BF16 AllGather Matmul for sequence-parallel column projections."""
+"""INT8, BF16 and MXFP8 AllGather Matmul for sequence-parallel column projections."""
 
 import torch
 import torch_npu
 from vllm.distributed.parallel_state import get_tp_group
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
-from vllm.model_executor.layers.quantization.utils.quant_utils import kInt8DynamicTokenSym
+from vllm.model_executor.layers.quantization.utils.quant_utils import kInt8DynamicTokenSym, kMxfp8Dynamic
 from vllm.utils.torch_utils import direct_register_custom_op
 
 from vllm_ascend.models.common.ops.fused_norm_quant import get_ascend_input_quant_key
 from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
+
+try:
+    from cann_ops_transformer import all_gather_quant_matmul
+    from cann_ops_transformer.ops.mc2.common import CommChannelBuilderManager
+except ImportError:
+    all_gather_quant_matmul = None
+
+_ACL_FLOAT8_E8M0 = 293
+_ACL_BF16 = 15
+_MX_GROUP_SIZE = 32
+_HCCL_RESERVED_BYTES = 2 * 1024 * 1024
 
 
 def agmm_with_residual(
@@ -64,6 +75,62 @@ def is_agmm_supported(layer) -> bool:
     )
 
 
+def is_agmm_v3_supported(layer) -> bool:
+    """The caller checks MX fusion capability and the packed W8A8 MXFP8 scheme."""
+    # The V3 kernel is optional and may be missing from the installed CANN package.
+    if all_gather_quant_matmul is None:
+        return False
+
+    # V3 supports only these TP group sizes.
+    if layer.tp_size not in (2, 4, 8, 16):
+        return False
+
+    # The fused projection does not apply a bias.
+    if layer.bias is not None:
+        return False
+
+    # Calling V3 directly would bypass the layer's custom projection.
+    if layer.custom_op is not None:
+        return False
+
+    # The fused norm must produce MXFP8 activations and their dynamic scales.
+    if get_ascend_input_quant_key(layer) != kMxfp8Dynamic:
+        return False
+
+    # V3 consumes one E8M0 scale per group of 32 values along K.
+    if layer.quant_method.quant_method.group_size != _MX_GROUP_SIZE:
+        return False
+
+    # The V3 kernel limits the input width of each TP partition.
+    k = layer.input_size_per_partition
+    if not 256 <= k < 65535:
+        return False
+
+    # Each packed scale pair covers two 32-element groups without padding.
+    if k % 64 != 0:  # noqa: SIM103 - Keep each V3 eligibility check explicit.
+        return False
+
+    return True
+
+
+def init_agmm_v3_context(k: int, min_rows: int) -> int | None:
+    """Set up V3 channels before profiling and return the supported local row limit."""
+    group = get_tp_group()
+    backend = group.device_group._get_backend(torch.device("npu"))
+    hcom = backend.get_hccl_comm_name(group.rank_in_group)
+    builder = CommChannelBuilderManager(hcom)
+    buffer_bytes = builder.get_hccl_buffer_size()
+    # K is 64-aligned. Each group of 32 FP8 values adds one E8M0 scale byte.
+    row_bytes = group.world_size * (k + k // _MX_GROUP_SIZE)
+    max_rows = (buffer_bytes - _HCCL_RESERVED_BYTES) // row_bytes
+    if max_rows < min_rows:
+        return None
+
+    # Match CANN's all_gather_quant_matmul tag so the first forward reuses the URMA/UBMEM channels.
+    builder.create_context(hcom + "all_gather_matmul")
+    return max_rows
+
+
 def all_gather_matmul(
     x: torch.Tensor, weight: torch.Tensor, x_scale: torch.Tensor, weight_scale: torch.Tensor
 ) -> torch.Tensor:
@@ -81,5 +148,24 @@ def all_gather_matmul(
         gather_output=True,
         output_dtype=torch.bfloat16,
         comm_mode="aiv",
+    )
+    return output
+
+
+def all_gather_matmul_v3(
+    x: torch.Tensor, weight: torch.Tensor, x_scale: torch.Tensor, weight_scale: torch.Tensor
+) -> torch.Tensor:
+    """Gather MXFP8 shards and project with the ND weight using AGMM V3."""
+    output, _, _ = all_gather_quant_matmul(
+        x,
+        weight,
+        get_tp_group().device_group,
+        x1_scale=x_scale,
+        x2_scale=weight_scale,
+        group_sizes=[1, 1, _MX_GROUP_SIZE],
+        x1_scale_dtype=_ACL_FLOAT8_E8M0,
+        x2_scale_dtype=_ACL_FLOAT8_E8M0,
+        y_dtype=_ACL_BF16,
+        comm_mode="aiv_urma",
     )
     return output

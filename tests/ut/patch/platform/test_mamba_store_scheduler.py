@@ -217,7 +217,7 @@ def test_public_checkpoint_key_requires_actual_split(monkeypatch, dcp, prompt_to
             )
             masks = worker._compute_reachable_store_masks(meta)
             for _, stop, key, _, block_id in database.process_token_key_strings_with_block_ids(
-                end, request.block_hashes, block_ids, kv_cache_group_id=1, skip_null_blocks=True, chunk_mask=masks[1]
+                end, request.block_hashes, block_ids, kv_cache_group_id=1, chunk_mask=masks[1]
             ):
                 if patched:
                     assert stop in ends, "A private mid-block state must not become a public checkpoint"
