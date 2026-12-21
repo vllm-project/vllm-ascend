@@ -966,10 +966,13 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
         --max-num-batched-tokens 8192 \
         --gpu-memory-utilization 0.9 \
         --enable-prefix-caching \
+        --prefix-match-unit 128 \
+        --async-scheduling \
+        --mamba-ssm-cache-dtype bfloat16 \
         --enforce-eager \
-        --speculative-config '{"method":"mtp","num_speculative_tokens":3}' \
+        --speculative-config '{"method":"mtp","num_speculative_tokens":3,"enforce_eager":true}' \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":false}' \
-        --additional-config '{"multistream_overlap_shared_expert":true,"enable_fused_mc2":0,"ascend_compilation_config":{"enable_static_kernel":false,"enable_super_kernel":false}}' \
+        --additional-config '{"enable_flashcomm1":true,"enable_cpu_binding":true,"enable_prefill_mc2":false,"enable_fused_mc2":0,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":true,"ascend_compilation_config":{"fuse_norm_quant":false,"enable_static_kernel":false,"enable_super_kernel":false}}' \
         --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_producer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":33610,"kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":1,"pp_size":2},"decode":{"dp_size":2,"tp_size":1,"pp_size":1}}},{"kv_connector":"AscendStoreConnector","kv_role":"kv_producer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"qwen4_35b_pool_p","use_layerwise":true}}]}}'
     ```
 
@@ -1026,10 +1029,13 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
         --max-num-batched-tokens 8192 \
         --gpu-memory-utilization 0.9 \
         --enable-prefix-caching \
+        --prefix-match-unit 128 \
+        --async-scheduling \
+        --mamba-ssm-cache-dtype bfloat16 \
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
-        --speculative-config '{"method":"mtp","num_speculative_tokens":3}' \
+        --speculative-config '{"method":"mtp","num_speculative_tokens":3,"enforce_eager":false}' \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
-        --additional-config '{"multistream_overlap_shared_expert":true,"enable_fused_mc2":0,"ascend_compilation_config":{"enable_static_kernel":false,"enable_super_kernel":false}}' \
+        --additional-config '{"enable_flashcomm1":true,"enable_cpu_binding":true,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":true,"scheduler_config":{"recompute_scheduler_enable":true},"ascend_compilation_config":{"fuse_norm_quant":false,"enable_npugraph_ex":true,"enable_static_kernel":false,"enable_super_kernel":false}}' \
         --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":33630,"kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":1,"pp_size":2},"decode":{"dp_size":2,"tp_size":1,"pp_size":1}}},{"kv_connector":"AscendStoreConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"qwen4_35b_pool_d","use_layerwise":false,"save_decode_cache":true,"prefill_pp_size":2}}]}}'
     ```
 
