@@ -143,3 +143,67 @@ def test_contiguous_c2_matches_paged_across_request_and_chunk_boundaries(monkeyp
     torch.testing.assert_close(lengths.cpu(), expected_lengths)
     monkeypatch.setattr(indexer, "_C2_GATHER_BYTES", 0)
     torch.testing.assert_close(actual, select())
+
+
+@pytest.mark.parametrize("ratio", [1, 2])
+def test_mixed_mqa_matches_separate_decode_and_prefill(ratio):
+    pytest.importorskip("deep_select")
+    pytest.importorskip("deep_gemm")
+    from vllm_ascend.models.deepseek_v41 import indexer
+
+    # Request 0 extends a cached prefix by one token. Request 1 crosses a page.
+    rng = torch.Generator().manual_seed(133)
+    positions = torch.cat([torch.tensor([20124]), torch.arange(503, 522)])
+    tokens = positions.numel()
+    rows = 128 // ratio
+    pages = 160
+    table = torch.randperm(2 * pages, dtype=torch.int32, generator=rng).reshape(2, pages)
+    raw = torch.randint(256, (2 * pages, rows * 68 + 32), generator=rng, dtype=torch.uint8)
+    raw[:, rows * 64 : rows * 68].random_(124, 130, generator=rng)
+    raw = raw.npu()
+    cache = raw[:, : rows * 64].view(-1, rows, 1, 64), raw[:, rows * 64 : rows * 68].view(-1, rows, 1, 4)
+    query = torch.randint(256, (tokens, 32, 64), generator=rng, dtype=torch.uint8)
+    scale = torch.randint(125, 130, (tokens, 32, 4), generator=rng, dtype=torch.uint8)
+    weights = torch.randn(tokens, 32, generator=rng)
+
+    def select(first, last):
+        offsets = [0, 1, tokens]
+        part = slice(offsets[first], offsets[last])
+        pos = positions[part].npu()
+        size = pos.numel()
+        used = [20125 // ratio, 522 // ratio][first:last]
+        metadata = SimpleNamespace(
+            block_table=table[first:last].npu(),
+            query_start_loc=torch.tensor(
+                [x - part.start for x in offsets[first : last + 1]], device="npu", dtype=torch.int32
+            ),
+            cache_seq_lens=torch.tensor(used, device="npu", dtype=torch.int32),
+            num_reqs=last - first,
+            max_cache_seq_len=max(used),
+            storage_block_size=rows,
+        )
+        slots = torch.zeros_like(pos) if last == 1 else None
+        inputs = query[part].npu(), scale[part].npu(), weights[part].npu(), pos, slots, metadata, 32768 // ratio
+        output = torch.empty((size, 512), dtype=torch.int32, device="npu")
+        lengths = torch.empty((size, 1), dtype=torch.int32, device="npu")
+        expected = ((positions[part] + 1) // ratio).clamp_max(512).int()
+        if ratio == 2:
+            result = indexer.select_c2_mqa(indexer.page_view(cache, rows), *inputs, output, lengths)
+            assert result is output
+            torch.testing.assert_close(lengths.cpu().flatten(), expected)
+            return [result.cpu().sort(1).values]
+        shared = SimpleNamespace(
+            topk_indices=output,
+            topk_lengths=lengths,
+            candidates=torch.empty((size, 1, 2048), dtype=torch.int32, device="npu"),
+        )
+        results = []
+        for layer in (20, 24, 28):
+            selected = indexer.select_c1_mqa(cache, "index_k", layer, layer == 20, 8, *inputs, shared)
+            assert selected is not None
+            torch.testing.assert_close(lengths.cpu().flatten(), expected)
+            results.append(selected.cpu().sort(1).values)
+        return [shared.candidates.cpu(), *results]
+
+    for mixed, decode, prefill in zip(select(0, 2), select(0, 1), select(1, 2), strict=True):
+        torch.testing.assert_close(mixed, torch.cat([decode, prefill]))

@@ -7,6 +7,14 @@ scorer for the DeepSeek V4.1 C1 and C2 indexer in Prefill and Decode. The indexe
 calls it in `prepare_mqa_sources` when preparing a shared graph plan, or in
 the paged scorer when scoring without a prepared plan. [Indexer call sites](../../../models/deepseek_v41/indexer.py)
 
+On Ascend 950, causal eager batches can contain both prefill and decode
+requests. For example, a cached one-token prompt tail counts as decode.
+When all requests and rows are live, the indexer uses the prefill path
+for the whole batch. Query boundaries identify the request for each row,
+and absolute positions determine visibility. A missing SWA write slot
+does not invalidate a live prefill query. Mixed batches with padding,
+inconsistent counts, or a decode graph plan retain the fallback path.
+
 ## Parameters
 
 | Input | Meaning |
