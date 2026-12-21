@@ -139,7 +139,7 @@ def _make_metadata(query_lens, seq_lens, block_size=BLOCK, num_padded_tokens=0):
         req_id_per_token=req_id_per_token,
         query_start_loc=query_start_loc,
         seq_lens=torch.tensor(seq_lens, dtype=torch.int32),
-        uses_pcp_sharded_layout=False,
+        pcp_partitioned=False,
         pcp_has_global_prefill=False,
     )
 
@@ -518,6 +518,16 @@ def test_long_decode_request_is_rejected():
     metadata = _make_metadata([14, 1], [256, 256])
     metadata.max_decode_query_len = 14
     assert ops.plan_for_batch(cache, leader, metadata) is not None
+
+
+def test_partitioned_prefill_rejects_fused_decode():
+    ops = _make_ops()
+    cache, leader = _make_handles()
+    cache.runtime.request_state_indices[0] = 0
+    metadata = _make_metadata([1], [256])
+    metadata.pcp_partitioned = True
+    with pytest.raises(RuntimeError, match="PCP layout"):
+        ops.plan_for_batch(cache, leader, metadata)
 
 
 def test_payload_is_allocated_once_and_keeps_the_activation_dtype():

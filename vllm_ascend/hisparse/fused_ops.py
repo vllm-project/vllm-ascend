@@ -633,7 +633,7 @@ class AscendHiSparseFusedOps:
             or runtime.request_state_indices is None
             # PCP shards the prefill query rows across ranks; the ordinary
             # decode/prefill split above does not describe that layout.
-            or getattr(attn_metadata, "uses_pcp_sharded_layout", False)
+            or getattr(attn_metadata, "pcp_partitioned", False)
             or getattr(attn_metadata, "pcp_has_global_prefill", False)
         ):
             raise RuntimeError(

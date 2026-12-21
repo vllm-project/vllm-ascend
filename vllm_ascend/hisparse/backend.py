@@ -117,6 +117,11 @@ def prepare_hisparse_workspaces(forward_context: dict[str, Any]) -> None:
             runtime._ascend_profiled_cache_ops = workspace, _allocate_attention_lengths(runtime)
         _reserve_fused_ops(group, runtime)
 
+    for device, groups in prefetch_groups.items():
+        stream = get_aux_stream(device, "hisparse_prefetch")
+        for group in groups:
+            group.copy_stream = stream
+
 
 def _reserve_fused_ops(group: Any, runtime: HiSparseRuntime) -> None:
     """Allocate the group's fused LIM / Copy-SFA buffers before memory profiling.
@@ -139,11 +144,6 @@ def _reserve_fused_ops(group: Any, runtime: HiSparseRuntime) -> None:
     if config is not None:
         fused.reserve_pool(-(-config.model_config.max_model_len // LIM_CACHE_BLOCK_SIZE))
     group._ascend_profiled_fused = fused
-
-    for device, groups in prefetch_groups.items():
-        stream = get_aux_stream(device, "hisparse_prefetch")
-        for group in groups:
-            group.copy_stream = stream
 
 
 def ensure_hisparse_prefetch_streams(forward_context: dict[str, Any]) -> None:

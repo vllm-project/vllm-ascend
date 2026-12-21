@@ -111,7 +111,7 @@ class AicpuPlanStream:
                 not item.num_decode_tokens
                 or item.num_prefills
                 or item.num_decode_tokens != item.num_actual_tokens
-                or item.uses_pcp_sharded_layout
+                or item.pcp_partitioned
                 or item.pcp_has_global_prefill
                 or item.num_decode_tokens > handle.runtime.max_swap_rows
                 or handle.runtime.cache_ops.fused is not ops
