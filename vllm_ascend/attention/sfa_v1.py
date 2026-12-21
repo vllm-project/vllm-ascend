@@ -284,8 +284,10 @@ def sparse_mla(
     cache = _view_cache_as_operator_pages(cache, metadata.block_size)
     dcp = getattr(metadata, "dcp_context", None) is not None
     hif8 = hif8_scales is not None
-    if hif8 and metadata.smla_metadata is None:
-        raise RuntimeError("HIF8 sparse MLA requires a QuantSparseFlashMla metadata buffer.")
+    if (hif8 or fp4) and metadata.smla_metadata is None:
+        raise RuntimeError(
+            "HIF8 and packed FP4 sparse MLA require a QuantSparseFlashMla metadata buffer."
+        )
     if metadata.smla_metadata is not None:
         # The A5 DMA merges adjacent columns. Preserve the selected set while
         # sorting token positions and moving invalid padding to the end.
