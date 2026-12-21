@@ -61,8 +61,10 @@ def fused_huginn_qkv_rope(
     query = qkv.new_empty(shape)
     key = qkv.new_empty(shape)
     value = qkv.new_empty(shape)
-    # Split a row into two head tiles and distribute the tiles across 32 programs.
-    head_tile, max_programs = 32, 32
+    # Use all 40 vector cores for large prefills. Keep the existing grid for
+    # the smaller proposal, verifier, and prefill shapes.
+    head_tile = 32
+    max_programs = 40 if num_rows >= 512 else 32
     grid = (min(max_programs, num_rows * triton.cdiv(num_heads, head_tile)),)
     _huginn_qkv_rope_kernel[grid](
         qkv,

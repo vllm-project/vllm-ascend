@@ -41,7 +41,7 @@ from .huginn_c220 import (
 from .huginn_config import HuginnConfig
 
 Attend = Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor]
-HUGINN_QKV_ROPE_MAX_ROWS = 1024
+HUGINN_QKV_ROPE_MAX_ROWS = 3072
 HUGINN_RMS_NORM_MAX_ROWS = 1024
 
 

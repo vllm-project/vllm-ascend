@@ -48,14 +48,15 @@ def _assert_bitwise_equal(actual, expected):
         torch.testing.assert_close(result.view(torch.int16), reference.view(torch.int16), rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("rows", [1, 16, 31, 32, 128, 512, 1024])
+@pytest.mark.parametrize("rows", [1, 16, 31, 32, 128, 511, 512, 1024, 3072])
 def test_huginn_qkv_rope_bitwise_parity(rows, device):
     args = _inputs(rows, device)
     _assert_bitwise_equal(fused_huginn_qkv_rope(*args), _reference(*args))
 
 
-def test_huginn_qkv_rope_graph_replay(device):
-    args = _inputs(32, device)
+@pytest.mark.parametrize("rows", [32, 3072])
+def test_huginn_qkv_rope_graph_replay(rows, device):
+    args = _inputs(rows, device)
     fused_huginn_qkv_rope(*args)
     torch.npu.synchronize()
     graph = torch.npu.NPUGraph()

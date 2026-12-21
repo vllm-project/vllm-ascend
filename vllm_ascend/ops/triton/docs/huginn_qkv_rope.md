@@ -18,7 +18,7 @@
 
 ## Constraints
 
-The model dispatches to the kernel for 1 through 1,024 rows. The kernel uses the current stream and leaves all inputs intact. Row count is a runtime scalar, and the head shape and tile size are fixed for the model. The runner's initial model executions and ACLGraph warm-up compile the launch before capture.
+The model dispatches to the kernel for 1 through 3,072 rows. Launches with at least 512 rows use up to 40 vector cores. The kernel uses the current stream and leaves all inputs intact. Row count is a runtime scalar, and the head shape and tile size are fixed for the model. The runner's initial model executions and ACLGraph warm-up compile the launch before capture.
 
 ## Origin and differences
 
