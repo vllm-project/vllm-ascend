@@ -546,7 +546,7 @@ def _make_decode_descs(sizes: list[int]):
         )
         for s in sorted(sizes, reverse=True)
     ]
-    table = []
+    table: list[Any] = []
     for desc in sorted(descs, key=lambda d: d.num_tokens):
         table.extend([desc] * (desc.num_reqs + 1 - len(table)))
     return {CUDAGraphMode.FULL: descs}, {(1, 0, 1): table}
