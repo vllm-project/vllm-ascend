@@ -137,7 +137,7 @@ class _FakeTritonLang:
         if isinstance(ptr, _PtrVec):
             np_dtype = _DTYPE_TO_NP[ptr.dtype]
             ctype = np.ctypeslib.as_ctypes_type(np_dtype)
-            out = np.zeros(len(ptr.addrs), dtype=np_dtype)
+            out: np.ndarray[Any, Any] = np.zeros(len(ptr.addrs), dtype=np_dtype)
             for idx, addr in enumerate(ptr.addrs):
                 if mask is None or bool(mask[idx]):
                     out[idx] = ctypes.cast(int(addr), ctypes.POINTER(ctype)).contents.value
@@ -155,12 +155,14 @@ class _FakeTritonLang:
             ctype = np.ctypeslib.as_ctypes_type(np_dtype)
             for idx, addr in enumerate(ptr.addrs):
                 if mask is None or bool(mask[idx]):
-                    ctypes.cast(int(addr), ctypes.POINTER(ctype)).contents.value = int(value[idx])
+                    cell: Any = ctypes.cast(int(addr), ctypes.POINTER(ctype)).contents
+                    cell.value = int(value[idx])
             return
         if isinstance(ptr, _Ptr):
             np_dtype = _DTYPE_TO_NP[ptr.dtype]
             ctype = np.ctypeslib.as_ctypes_type(np_dtype)
-            ctypes.cast(ptr.addr, ctypes.POINTER(ctype)).contents.value = int(value)
+            cell_scalar: Any = ctypes.cast(ptr.addr, ctypes.POINTER(ctype)).contents
+            cell_scalar.value = int(value)
             return
         raise TypeError(f"Unsupported store target: {type(ptr)}")
 
