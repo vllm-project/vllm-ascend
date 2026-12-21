@@ -488,15 +488,15 @@ def test_qwen4_speculative_config_patch_guards_dspark_scope(
 
 
 @pytest.mark.parametrize(
-    ("arch", "aux_hidden_state", "pp_size", "allowed", "expected_aux"),
+    ("arch", "aux_hidden_state", "pp_size", "allowed", "expected_aux", "check_dbo"),
     [
-        ("Qwen3DSparkModel", "block_input", 1, True, "hc_mix"),
-        ("Qwen3DSparkModel", "hc_mix", 1, True, "hc_mix"),
-        ("Qwen3DSparkModel", "hc_mean", 1, False, "hc_mean"),
-        ("Qwen3DSparkModel", "block_input", 2, False, "block_input"),
-        ("Qwen3DSparkModel", "hc_mix", 2, False, "hc_mix"),
-        ("OtherDraftModel", "block_input", 1, False, "block_input"),
-        ("OtherDraftModel", "hc_mix", 1, False, "hc_mix"),
+        ("Qwen3DSparkModel", "block_input", 1, True, "hc_mix", True),
+        ("Qwen3DSparkModel", "hc_mix", 1, True, "hc_mix", False),
+        ("Qwen3DSparkModel", "hc_mean", 1, False, "hc_mean", True),
+        ("Qwen3DSparkModel", "block_input", 2, False, "block_input", False),
+        ("Qwen3DSparkModel", "hc_mix", 2, False, "hc_mix", False),
+        ("OtherDraftModel", "block_input", 1, False, "block_input", False),
+        ("OtherDraftModel", "hc_mix", 1, False, "hc_mix", False),
     ],
 )
 def test_qwen4_speculative_config_patch_post72364_oot_guard_and_normalization(
@@ -506,6 +506,7 @@ def test_qwen4_speculative_config_patch_post72364_oot_guard_and_normalization(
     pp_size: int,
     allowed: bool,
     expected_aux: str,
+    check_dbo: bool,
 ) -> None:
     """When post-#72364 upstream allows dspark on OOT, normalize block_input and still reject unsupported configs."""
     _import_qwen4_model()
@@ -549,12 +550,12 @@ def test_qwen4_speculative_config_patch_post72364_oot_guard_and_normalization(
         Qwen4ExpForConditionalGenerationConfig.verify_and_update_config(config)
         assert config.speculative_config.draft_model_config.hf_config.aux_hidden_state == expected_aux
         assert fake_resolve(config.speculative_config) == "hc_mix"
-        with pytest.raises(NotImplementedError, match="dual-batch overlap"):
-            Qwen4ExpForConditionalGenerationConfig.verify_and_update_config(make_config(enable_dbo=True))
     else:
         with pytest.raises(NotImplementedError, match="Qwen4Exp DSpark speculative decoding on Ascend"):
             Qwen4ExpForConditionalGenerationConfig.verify_and_update_config(config)
         assert config.speculative_config.draft_model_config.hf_config.aux_hidden_state == expected_aux
-        # Unrelated upstream errors must still fire before the Ascend DSpark scope error.
+
+    if check_dbo:
+        # The upstream DBO error must propagate on both allowed and rejected paths.
         with pytest.raises(NotImplementedError, match="dual-batch overlap"):
             Qwen4ExpForConditionalGenerationConfig.verify_and_update_config(make_config(enable_dbo=True))
