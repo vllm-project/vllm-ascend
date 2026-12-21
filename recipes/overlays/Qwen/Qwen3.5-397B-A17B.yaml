@@ -468,6 +468,7 @@ variants:
             vllm_version: 0.34.0
             note: Add `--ulimit memlock=-1` before the image name on each host. Keep `--shm-size=64g` and verify the locked-memory limit inside the container with `ulimit -l`.
       ascend_910b:
+        remove_env: [VLLM_SSM_CONV_STATE_LAYOUT]
         vram_minimum_gb: 286
         extra_args:
         - --data-parallel-size-local
