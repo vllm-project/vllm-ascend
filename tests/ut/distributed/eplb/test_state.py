@@ -133,9 +133,7 @@ def test_drain_async_fails_when_worker_stops():
         AscendEplbState.drain_async(state)
 
 
-@pytest.mark.parametrize("device", [AscendDeviceType.A2, AscendDeviceType.A5])
-def test_common_table_refreshes_in_place_and_invalidates_only_changed_layout(monkeypatch, device):
-    monkeypatch.setattr(eplb_state, "get_current_hardware_profile", lambda: get_hardware_profile(device))
+def test_common_table_refreshes_in_place_and_invalidates_only_changed_layout(monkeypatch):
     monkeypatch.setattr(eplb_state, "get_ep_group", lambda: SimpleNamespace(rank_in_group=1, world_size=2))
     layer_state = AscendEplbLayerState()
     layer_state.set_layer_state(
@@ -160,9 +158,9 @@ def test_common_table_refreshes_in_place_and_invalidates_only_changed_layout(mon
     layer_state.logical_to_physical_map.copy_(torch.tensor([[1, 2], [0, 3]]))
     eplb_state.refresh_model_routing_tables(model_state)
     assert layer_state.expert_replica_routing_table is ranked
-    assert ranked[0].tolist() == [2, 0]
+    assert ranked[:2].tolist() == [[2, 0], [1, 3]]
     assert layer_state.allgather_expert_replica_routing_table is common
-    assert common[0].tolist() == [1, 3]
+    assert common[:2].tolist() == [[1, 3], [2, 0]]
     assert model_state.expert_load_pass.sum() == model_state.expert_load_window.sum() == 0
     assert model_state._load_mapping_generation == 1
 

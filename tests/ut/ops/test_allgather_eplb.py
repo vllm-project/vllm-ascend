@@ -50,14 +50,8 @@ def test_allgather_no_eligible_tokens(rows):
     torch.testing.assert_close(count_allgather_tokens(routes, mask, 0, 1), torch.tensor([0]))
 
 
-@pytest.mark.parametrize(
-    "device,tp_size",
-    [(AscendDeviceType.A2, 2), (AscendDeviceType.A5, 1), (AscendDeviceType.A5, 2), (AscendDeviceType.A5, 4)],
-)
-def test_allgather_routes_execute_and_count_each_token_once(monkeypatch, device, tp_size):
-    profile = get_hardware_profile(device)
-    monkeypatch.setattr("vllm_ascend.ops.fused_moe.eplb.get_current_hardware_profile", lambda: profile)
-    monkeypatch.setattr(state_module, "get_current_hardware_profile", lambda: profile)
+@pytest.mark.parametrize("tp_size", [1, 2, 4])
+def test_allgather_routes_execute_and_count_each_token_once(monkeypatch, tp_size):
     ep_group = SimpleNamespace(world_size=4)
     monkeypatch.setattr(state_module, "get_ep_group", lambda: ep_group)
     context = ForwardContext({}, {}, {}, additional_kwargs={"moe_comm_type": afc.MoECommType.ALLGATHER})
@@ -155,18 +149,8 @@ def test_dp_mask_uses_same_padded_rows_as_logits(monkeypatch):
     assert mask.tolist() == [True, True, False, False, True, False, False, False]
 
 
-@pytest.mark.parametrize(
-    "device,comm",
-    [
-        (AscendDeviceType.A5, afc.MoECommType.MC2),
-        (AscendDeviceType.A5, afc.MoECommType.ALLTOALL),
-        (AscendDeviceType.A2, afc.MoECommType.MC2),
-    ],
-)
-def test_other_paths_keep_rank_dependent_mapping(monkeypatch, device, comm):
-    monkeypatch.setattr(
-        "vllm_ascend.ops.fused_moe.eplb.get_current_hardware_profile", lambda: get_hardware_profile(device)
-    )
+@pytest.mark.parametrize("comm", [afc.MoECommType.MC2, afc.MoECommType.ALLTOALL, None])
+def test_other_paths_keep_rank_dependent_mapping(monkeypatch, comm):
     monkeypatch.setattr(torch.ops.vllm, "ascend_eplb_map_to_physical", map_to_physical)
     ranked = torch.full((1024, 2), 3, dtype=torch.int32)
     router = SimpleNamespace(
@@ -175,7 +159,8 @@ def test_other_paths_keep_rank_dependent_mapping(monkeypatch, device, comm):
             expert_replica_routing_table=ranked, allgather_expert_replica_routing_table=torch.zeros_like(ranked)
         ),
     )
-    with override_forward_context(ForwardContext({}, {}, {}, additional_kwargs={"moe_comm_type": comm})):
+    context = None if comm is None else ForwardContext({}, {}, {}, additional_kwargs={"moe_comm_type": comm})
+    with override_forward_context(context):
         assert _ascend_apply_eplb_mapping(router, torch.tensor([[0, 1]])).tolist() == [[3, 3]]
 
 
@@ -342,6 +327,7 @@ def test_source_mask_is_not_shared_across_forwards_or_ubatches(monkeypatch, sepa
         (AscendDeviceType.A5, afc.MoECommType.ALLGATHER, 2, [True] * 4, 0, 0),
         (AscendDeviceType.A5, afc.MoECommType.MC2, 1, [False, False, False, True], 4, -1),
         (AscendDeviceType.A5, afc.MoECommType.ALLTOALL, 1, [False, False, False, True], 4, -1),
+        (AscendDeviceType.A2, afc.MoECommType.ALLGATHER, 1, [False, False, False, True], 4, -1),
         (AscendDeviceType.A3, afc.MoECommType.ALLGATHER, 1, [False, False, False, True], 4, -1),
     ],
 )
