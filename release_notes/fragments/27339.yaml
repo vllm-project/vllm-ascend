@@ -1,0 +1,4 @@
+pr: 27339
+entries:
+  - category: bugfix
+    text: Fixed incorrect generation on repeated prompts when local prefix hits exceeded the prefix available for layerwise KV offload recovery.
