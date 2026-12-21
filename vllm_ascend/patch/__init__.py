@@ -476,6 +476,8 @@
 #       Ascend can reuse equivalent HCCL process groups across coordinators
 #       instead of creating a fresh device group for every coordinator, and it
 #       must release those reused groups on teardown.
+#       On A2, FA3 tiling before the first TP device collective can trigger
+#       ComputeFAMetadataV3 error 0x2a (#25395).
 #    How：
 #       Replace `GroupCoordinator` with an Ascend subclass backed by a
 #       process-local `HcclPgRegistry` (see `worker/_hccl_pg_registry.py`) that
@@ -484,11 +486,14 @@
 #       teardown. The subclass reimplements `__init__`, so it must keep the
 #       upstream CPU group timeout (`--cpu-distributed-timeout-seconds`): a long
 #       weight load synchronizes on that Gloo group.
+#       For HCCL TP groups with more than one rank, run a device barrier in
+#       _init_device_communicator() at startup and after group recreation on wake-up.
 #    Related PR (if no, explain why):
 #       No, HCCL process-group reuse is Ascend-specific.
 #    Future Plan:
-#       Remove this patch once upstream exposes process-group reuse and teardown
-#       hooks.
+#       Remove the registry integration once upstream provides reuse and teardown hooks.
+#       Remove the TP barrier separately once A2 cold start and sleep/wake pass
+#       without it on supported runtimes for the #25395 reproducer.
 #
 # ** 6. File: worker/patch_fused_moe.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
