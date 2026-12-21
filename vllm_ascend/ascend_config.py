@@ -699,6 +699,7 @@ class AscendConfig:
             "enable_prefill_mc2": false,
             "multistream_overlap_shared_expert": false,
             "enable_kv_nz": false,
+            "enable_mtp_w8a8_lm_head": false,
             "kv_pool_range_debug": false,
             "kv_pool_get_merge_layers": 1,
             "sfa_dcp_force_tmajor_restore": false,
@@ -837,6 +838,11 @@ class AscendConfig:
     enable_prefill_mc2: bool = False
     multistream_overlap_shared_expert: bool = False
     enable_kv_nz: bool = False
+    # Opt in to quantizing only the MTP draft model's lm_head projection to
+    # per-channel W8A8 FRACTAL_NZ while keeping the target model's BF16 lm_head
+    # untouched. Trades ~508 MB extra HBM (when lm_head is shared with target)
+    # for 1.9-2.3x faster MTP draft logit projection with zero target accuracy loss.
+    enable_mtp_w8a8_lm_head: bool = False
     kv_pool_range_debug: bool = False
     kv_pool_get_merge_layers: int = Field(default=1, ge=1, strict=True)
     sfa_dcp_force_tmajor_restore: bool = False

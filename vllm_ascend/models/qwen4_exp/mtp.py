@@ -20,13 +20,18 @@ from typing import Any
 
 import regex as re
 import torch
+import torch_npu
 from vllm.config import VllmConfig
 from vllm.distributed import get_pp_group
+from vllm.logger import logger
 from vllm.models.qwen4_exp.amd import mtp as upstream_mtp
 from vllm.sequence import IntermediateTensors
 from vllm.transformers_utils.config import iter_rope_parameters
+from vllm.utils.torch_utils import direct_register_custom_op
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_shard
+from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ
 
 # Import the target wrapper first so the upstream decoder resolves Ascend QSA
 # and HyperConnection components before the MTP module is initialized.
@@ -34,6 +39,68 @@ from .model import filter_skipped_qsa_scales
 from .recoverssm_config import QWEN4_MTP_ARCHITECTURES
 
 _MTP_LAYER_PREFIX = re.compile(r"^(?:model\.(?:language_model\.)?)?mtp\.layers\.(\d+)(?=\.)")
+_MTP_LM_HEAD_QUANT_CHUNK_ROWS = 32768
+
+
+def _qwen4_exp_mtp_w8a8_lm_head_impl(
+    hidden_states: torch.Tensor,
+    weight_i8_nz: torch.Tensor,
+    scale_f32: torch.Tensor,
+) -> torch.Tensor:
+    qx, xs = torch_npu.npu_dynamic_quant(hidden_states)
+    return torch_npu.npu_quant_matmul(
+        qx,
+        weight_i8_nz,
+        scale_f32,
+        pertoken_scale=xs,
+        output_dtype=torch.bfloat16,
+    )
+
+
+def _qwen4_exp_mtp_w8a8_lm_head_fake(
+    hidden_states: torch.Tensor,
+    weight_i8_nz: torch.Tensor,
+    scale_f32: torch.Tensor,
+) -> torch.Tensor:
+    return hidden_states.new_empty((*hidden_states.shape[:-1], scale_f32.shape[0]), dtype=torch.bfloat16)
+
+
+direct_register_custom_op(
+    op_name="qwen4_exp_mtp_w8a8_lm_head",
+    op_func=_qwen4_exp_mtp_w8a8_lm_head_impl,
+    fake_impl=_qwen4_exp_mtp_w8a8_lm_head_fake,
+    mutates_args=[],
+    dispatch_key="PrivateUse1",
+)
+
+
+def _quantize_mtp_lm_head_w8a8_nz(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Create a read-only per-channel W8A8 FRACTAL_NZ copy of ``weight`` [N, K]."""
+    num_rows, hidden_dim = weight.shape
+    scale_f32 = torch.empty(num_rows, dtype=torch.float32, device=weight.device)
+    quant_nk = torch.empty((num_rows, hidden_dim), dtype=torch.int8, device=weight.device)
+    for start in range(0, num_rows, _MTP_LM_HEAD_QUANT_CHUNK_ROWS):
+        end = min(start + _MTP_LM_HEAD_QUANT_CHUNK_ROWS, num_rows)
+        chunk_fp32 = weight[start:end].float()
+        row_scale = (chunk_fp32.abs().amax(dim=-1) / 127.0).clamp(min=1e-8)
+        scale_f32[start:end] = row_scale
+        quant_nk[start:end] = torch.round(chunk_fp32 / row_scale.unsqueeze(-1)).clamp(-128, 127).to(torch.int8)
+    weight_kn = quant_nk.t().contiguous()
+    del quant_nk
+    weight_nz = torch_npu.npu_format_cast(weight_kn, ACL_FORMAT_FRACTAL_NZ)
+    del weight_kn
+    fmt = int(torch_npu.get_npu_format(weight_nz))
+    if fmt in (0, 2):
+        logger.warning_once("Skipping MTP W8A8 lm_head: FRACTAL_NZ cast returned format %d.", fmt)
+        return None
+    return weight_nz, scale_f32
+
+
+def _is_mtp_w8a8_lm_head_enabled() -> bool:
+    try:
+        return bool(get_ascend_config().enable_mtp_w8a8_lm_head)
+    except Exception:
+        return False
 
 
 def _align_qwen4_exp_mtp_position_cache(vllm_config: VllmConfig) -> None:
@@ -268,6 +335,40 @@ class AscendQwen4ExpMTP(upstream_mtp.Qwen4ExpMTP):
                 )
         return super().load_weights(weights)
 
+    def _ensure_w8a8_lm_head(self) -> tuple[torch.Tensor, torch.Tensor] | None:
+        if not _is_mtp_w8a8_lm_head_enabled():
+            return None
+        lm_head = getattr(self, "lm_head", None)
+        logits_processor = getattr(self, "logits_processor", None)
+        if lm_head is None or logits_processor is None:
+            return None
+        if getattr(lm_head, "bias", None) is not None or getattr(lm_head, "tp_size", 1) != 1:
+            return None
+        if getattr(logits_processor, "scale", 1.0) != 1.0 or getattr(logits_processor, "soft_cap", None) is not None:
+            return None
+        weight = getattr(lm_head, "weight", None)
+        if (
+            not isinstance(weight, torch.Tensor)
+            or weight.ndim != 2
+            or weight.dtype != torch.bfloat16
+            or weight.device.type != "npu"
+        ):
+            return None
+        src_ptr = weight.data_ptr()
+        if getattr(self, "_mtp_w8a8_src_ptr", None) == src_ptr:
+            cached_w = getattr(self, "_mtp_w8a8_weight_nz", None)
+            cached_s = getattr(self, "_mtp_w8a8_scale_f32", None)
+            if isinstance(cached_w, torch.Tensor) and isinstance(cached_s, torch.Tensor):
+                return cached_w, cached_s
+        if torch.npu.is_current_stream_capturing():
+            return None
+        pair = _quantize_mtp_lm_head_w8a8_nz(weight)
+        if pair is None:
+            return None
+        self._mtp_w8a8_weight_nz, self._mtp_w8a8_scale_f32 = pair
+        self._mtp_w8a8_src_ptr = src_ptr
+        return pair
+
     def process_weights_after_loading(self) -> None:
         from .hc_fused import prepare_model_textgr_weights
 
@@ -275,6 +376,26 @@ class AscendQwen4ExpMTP(upstream_mtp.Qwen4ExpMTP):
         if parent_hook is not None:
             parent_hook()
         prepare_model_textgr_weights(self)
+        self._ensure_w8a8_lm_head()
+
+    def compute_logits(
+        self,
+        hidden_states: torch.Tensor,
+        *args: Any,
+        **kwargs: Any,
+    ) -> torch.Tensor | None:
+        pair = self._ensure_w8a8_lm_head()
+        if (
+            pair is not None
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.ndim == 2
+            and hidden_states.shape[0] > 0
+            and hidden_states.shape[1] == pair[0].shape[0]
+        ):
+            logits = torch.ops.vllm.qwen4_exp_mtp_w8a8_lm_head(hidden_states, pair[0], pair[1])
+            org_vocab_size = self.logits_processor.org_vocab_size
+            return logits[:, :org_vocab_size] if logits.shape[-1] != org_vocab_size else logits
+        return super().compute_logits(hidden_states, *args, **kwargs)
 
     def embed_input_ids(
         self,
