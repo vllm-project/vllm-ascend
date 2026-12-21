@@ -4,6 +4,8 @@ vLLM Ascend pins its dependencies in several places, because a package is instal
 
 For the versions of a release and the compatibility between them, see the [Versioning Policy](../../community/versioning_policy.md#software-dependency-management). This page is about the pins on the development branch.
 
+After you change a pin, the images that carry it have to be rebuilt. See [Building and publishing images](./image_build.md) for the build workflows and the tags they publish.
+
 ## Where each pin lives
 
 By default, update every file listed for a component in the same change.

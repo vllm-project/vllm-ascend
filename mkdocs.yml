@@ -371,6 +371,7 @@ nav:
         - developer_guide/contribution/doc_writing.md
         - developer_guide/contribution/editing_agent_instructions.md
         - developer_guide/contribution/dependency_version_management.md
+        - developer_guide/contribution/image_build.md
     - Design Documents:
         - developer_guide/Design_Documents/index.md
         - developer_guide/Design_Documents/triton_jit_warmup.md
