@@ -176,8 +176,8 @@ def test_compact_key_session_roundtrip(memory_store):
     backend._key_codec = KVPoolKeyCodec()
     logical_key = make_block_key("model", "ab" * 32, 0)
     wire_key = backend._key_codec.encode(logical_key)
-    source = np.arange(64, dtype=np.uint8)
-    target = np.zeros(64, dtype=np.uint8)
+    source: np.ndarray = np.arange(64, dtype=np.uint8)
+    target: np.ndarray = np.zeros(64, dtype=np.uint8)
     memory_store.regions.extend([(source.ctypes.data, source.nbytes), (target.ctypes.data, target.nbytes)])
 
     assert backend.batch_put_start([logical_key], [source.nbytes]) == [0]
