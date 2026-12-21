@@ -164,9 +164,11 @@ class TestFlaGdnPrefillAdaptor(TestCase):
         """initial_state reaches the kernel in (K, V) and comes back in (V, K)."""
         from vllm_ascend.device.device_op import BaseDeviceAdaptor
 
-        state = torch.arange(STATE_SLOTS * HV * HEAD_DIM * HEAD_DIM).reshape(
-            STATE_SLOTS, HV, HEAD_DIM, HEAD_DIM
-        ).to(torch.bfloat16)
+        state = (
+            torch.arange(STATE_SLOTS * HV * HEAD_DIM * HEAD_DIM)
+            .reshape(STATE_SLOTS, HV, HEAD_DIM, HEAD_DIM)
+            .to(torch.bfloat16)
+        )
         original_state = state.clone()
         calls = []
 
@@ -212,9 +214,7 @@ class TestFlaGdnPrefillAdaptor(TestCase):
         def fused_fwd(q_in, k_in, v_in, g_in, beta_in, **kwargs):
             self.assertEqual(kwargs["cu_seqlens"], (0, 256, 768))
             self.assertEqual(kwargs["initial_state"].shape[0], 2)
-            torch.testing.assert_close(
-                kwargs["initial_state"], original_state[[1, 3]].transpose(-2, -1)
-            )
+            torch.testing.assert_close(kwargs["initial_state"], original_state[[1, 3]].transpose(-2, -1))
             return torch.zeros_like(q_in), kernel_final
 
         output, final = BaseDeviceAdaptor.fla_gdn_prefill(q, k, v, gate, raw_beta, state, 0.125, meta, fused_fwd)
@@ -335,15 +335,15 @@ class TestFlaGdnPrefillAdaptor(TestCase):
         torch.testing.assert_close(final, expected_state)
         torch.testing.assert_close(state, original_state)
 
-
-
     def test_short_prefill_keeps_state_v_first_true(self):
         """Short prefills (<8 chunks or <=2 chunks/seq) avoid boundary transposes."""
         from vllm_ascend.device.device_op import BaseDeviceAdaptor
 
-        state = torch.arange(STATE_SLOTS * HV * HEAD_DIM * HEAD_DIM).reshape(
-            STATE_SLOTS, HV, HEAD_DIM, HEAD_DIM
-        ).to(torch.bfloat16)
+        state = (
+            torch.arange(STATE_SLOTS * HV * HEAD_DIM * HEAD_DIM)
+            .reshape(STATE_SLOTS, HV, HEAD_DIM, HEAD_DIM)
+            .to(torch.bfloat16)
+        )
         calls: list[dict[str, Any]] = []
 
         def fused_fwd(q_in, k_in, v_in, g_in, beta_in, **kwargs):
