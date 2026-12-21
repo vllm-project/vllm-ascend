@@ -1,0 +1,4 @@
+pr: 23712
+entries:
+  - category: documentation
+    text: Added a guide to deploying Gemma4 E2B and E4B on Atlas A3 and verifying text, image, and audio inference.
