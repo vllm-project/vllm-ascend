@@ -1090,6 +1090,13 @@ class AscendConfig:
             raise ValueError("Explicit moe_comm_method requires enable_fused_mc2=0.")
         if self.moe_comm_method == "allgather" and vc.lora_config is not None:
             raise ValueError("MoE LoRA requires moe_comm_method='auto' or 'alltoall'.")
+        if self.moe_comm_method == "alltoall":
+            ep_world_size = vc.parallel_config.world_size_across_dp // vc.parallel_config.pipeline_parallel_size
+            if not vc.parallel_config.enable_expert_parallel or ep_world_size <= 1:
+                raise ValueError(
+                    "Explicit moe_comm_method='alltoall' requires enable_expert_parallel=True "
+                    "and an EP world size > 1."
+                )
 
         # mega_moe_max_tokens range (0 = let the MegaMoe operator auto-compute)
         if self.mega_moe_max_tokens < 0:
