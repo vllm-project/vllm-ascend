@@ -30,6 +30,9 @@ variants:
         install:
           docker:
             vllm_version: "0.34.0"
+            note: >-
+              Before starting each A3 Decode container, check the shared memory required
+              by PreemptOffloadConnector. Increase --shm-size if 1g is insufficient.
         docker_serve_command: vllm serve
 
   ascend_mxfp:
@@ -710,8 +713,10 @@ presets:
 
 
   ascend_a3_w4a8_memcache:
-    label: A3 W4A8 8P+8D · 1M with MemCache
+    label: A3 W4A8 8P+8D · 1M with MemCache (start Prefill group 2 manually)
     description: >-
+      The generated Prefill commands cover only P0–P3. Repeat them on P4–P7 with P4
+      as master. Before starting the proxy, register both P0 and P4 on port 29088.
       Sixteen A3 engine hosts each run one 1 GiB provider and a zero-capacity
       engine client. A separate host runs the proxy and, for a new pool, MetaService.
     runbook: |
@@ -727,13 +732,17 @@ presets:
       providers and MetaService. On the proxy host, point the proxy command
       at the matching Ascend checkout if the image path is unavailable.
 
-      Repeat the P0–P3 container, provider and engine steps on P4–P7.
-      In those shells, set `HOST_P0` through `HOST_P3` to the P4–P7 IPs
-      in order. Use P4 as the second master. Start D0–D7 only once.
-      On the proxy host, set `HOST_P0` and `HOST_P4` to the actual master
-      IPs. Replace only the two Prefill flags in the generated command with
+      On P4–P7 only, set `HOST_P0` through `HOST_P3` to the P4–P7 IPs in order.
+      Repeat the P0–P3 container and configuration steps there. For a new pool,
+      start one provider per host, including P4–P7. Once all 16 providers are
+      ready, start both Prefill groups with P0 and P4 as their respective
+      masters. Start D0–D7 only once.
+
+      Before starting the proxy, set `HOST_P0` and `HOST_P4` on the proxy host
+      to the actual master IPs. Replace the generated Prefill arguments with
       `--prefiller-hosts "$HOST_P0" "$HOST_P4" --prefiller-ports 29088 29088`.
-      Keep all 128 Decode endpoints.
+      Keep all 128 Decode endpoints. Start the proxy once both Prefill APIs
+      and all Decode APIs are ready.
     hardware: ascend_910c
     strategy: pd_cluster
     variants: [ascend_w4a8]
@@ -777,11 +786,19 @@ presets:
         - start: [proxy]
       container: &kimi_container
         shm_size: 1g
-        note: >-
+        note: |-
           Use this NPU container on P0–P7 and D0–D7. Prepare the DSpark draft in the ModelScope cache.
+          Before starting each Decode container, check whether 1g of shared memory is sufficient
+          for PreemptOffloadConnector. Increase --shm-size if needed.
+          Follow §5.3.1 to install the MF packages and source runtime_env.sh in each pool client shell.
+          Repeat the P0–P3 container steps on P4–P7. For a new pool, create mmc-local.conf and
+          mmc-local-standalone.conf on each of these hosts and start one provider per host.
+          For an existing pool, verify both files and reuse the running providers.
           On meta, skip the worker container. Use a prepared proxy and MetaService environment
           with MEMCACHE_CONFIG_DIR and runtime_env.sh. No checkpoint is needed there.
-          Follow §5.3.1 to install the MF packages and source runtime_env.sh in each pool client shell.
+          Before starting the proxy on meta, set HOST_P0 and HOST_P4 to the two master IPs.
+          Replace only the Prefill arguments in the proxy command with the following flags.
+          --prefiller-hosts "$HOST_P0" "$HOST_P4" --prefiller-ports 29088 29088
         host_prep: |
           test -d "${MODEL_PATH}" || { echo "Missing checkpoint directory" >&2; exit 1; }
           mkdir -p "${MEMCACHE_CONFIG_DIR}"
@@ -849,7 +866,10 @@ presets:
           label: Standalone capacity provider
           memcache_config: provider
           memcache_storage: dram
-          ready_when: Wait for all 16 providers to report "Successfully initialized memcache." before launching P0.
+          ready_when: >-
+            For a new pool, also start one provider on each of P4–P7. Reuse running providers
+            for an existing pool. Wait for all 16 providers to report "Successfully initialized memcache."
+            before starting either Prefill group.
           command: |-
             source "${MEMCACHE_CONFIG_DIR}/runtime_env.sh"
             "$MEMC_PYTHON" -u - <<'PY'
@@ -1074,7 +1094,12 @@ guide_sections:
     [high-throughput 950DT preset](https://github.com/vllm-project/vllm-ascend/blob/bc2b242f9b2630e3cee7ff5ccf20185de5148785/docs/source/tutorials/models/Kimi-K3.1-Pro.md#L2299-L2649)
     uses eight Decode hosts. Budget 32 GiB of CPU offload memory per Decode
     host in addition to process and OS memory. Both platforms use
-    the tutorial's `--shm-size=1g`. The direct proxy relies on the RC1 default
+    the tutorial's `--shm-size=1g`. Before starting A3 Decode containers, check the
+    [Docker shared memory requirements](https://github.com/vllm-project/vllm-ascend/blob/58b2f721ab94220f3fd800d4720cf1ca0994113a/docs/source/user_guide/feature_guide/preempt_offload_connector.md#docker-shared-memory)
+    for `PreemptOffloadConnector`. Increase `--shm-size` if 1g is insufficient.
+    Too little shared memory can prevent the service from starting.
+
+    The direct proxy relies on the RC1 default
     of one worker. When running the proxy from a source checkout, append
     `--workers 1` to the direct proxy command to match the tutorial.
     The pooled proxy sets `--workers 1` explicitly.
