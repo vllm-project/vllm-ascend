@@ -1044,7 +1044,7 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
 
 === "A3 series"
 
-    On A3 series (`Eco-Tech/Qwen4-35B-A3B-w4a8c8`, served as `Qwen4-35B-A3B-C8`), the three-tier KV cache pool separates the standalone storage provider (`mmc-standalone.conf`, `HBM + DRAM + SSD`) from the engine-side pool clients (`mmc-local.conf`, `protocol = device_sdma`, `0GB` DRAM/HBM contribution). Make sure the container was launched with `-v "$MEMCACHE_CONFIG_DIR:$MEMCACHE_CONFIG_DIR" --device "$SSD_DEVICE_PATH:$SSD_DEVICE_PATH" -e MEMCACHE_CONFIG_DIR` as shown above. `MooncakeConnectorV2` handles standard non-layerwise P→D transfer, while Prefill's `AscendStoreConnector` enables layerwise pool access (`use_layerwise: true`) and Decode's `AscendStoreConnector` uses `use_layerwise: false`, routed by MindIE Coordinator (`python -m coord`) on port `18510`.
+    On A3 series (`Eco-Tech/Qwen4-35B-A3B-w4a8c8`, served as `Qwen4-35B-A3B-C8`), the three-tier KV cache pool separates the standalone storage provider (`mmc-standalone.conf`, `HBM + DRAM + SSD`) from the engine-side pool clients (`mmc-local.conf`, `protocol = device_sdma`, `0GB` DRAM/HBM contribution). Make sure the container was launched with `-v "$MEMCACHE_CONFIG_DIR:$MEMCACHE_CONFIG_DIR" --device "$SSD_DEVICE_PATH:$SSD_DEVICE_PATH" -e MEMCACHE_CONFIG_DIR` as shown above. Both `MooncakeConnectorV2` and Prefill's `AscendStoreConnector` enable layerwise transfer (`use_layerwise: true`), routed by `load_balance_proxy_layerwise_server_example.py` on port `18510`.
 
     **`mmc-meta.conf`:**
 
@@ -1172,7 +1172,7 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
         --enforce-eager \
         --additional-config '{"enable_flashcomm1":true,"enable_cpu_binding":true,"enable_prefill_mc2":false,"enable_fused_mc2":0,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":true,"ascend_compilation_config":{"fuse_norm_quant":false}}' \
         --speculative-config '{"method":"mtp","num_speculative_tokens":3,"enforce_eager":true}' \
-        --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_producer","kv_port":33470,"kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":33470,"kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":1,"pp_size":2},"decode":{"dp_size":2,"tp_size":1,"pp_size":1}}},{"kv_connector":"AscendStoreConnector","kv_role":"kv_producer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"qwen4_pool_p","use_layerwise":true}}]}}'
+        --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_producer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":33470,"kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":1,"pp_size":2},"decode":{"dp_size":2,"tp_size":1,"pp_size":1},"use_layerwise":true}},{"kv_connector":"AscendStoreConnector","kv_role":"kv_producer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"qwen4_pool_p","use_layerwise":true}}]}}'
     ```
 
     !!! note
@@ -1246,31 +1246,35 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
         --additional-config '{"enable_flashcomm1":true,"enable_cpu_binding":true,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":true,"scheduler_config":{"recompute_scheduler_enable":true},"ascend_compilation_config":{"fuse_norm_quant":false,"enable_npugraph_ex":true,"enable_static_kernel":true,"enable_super_kernel":false}}' \
         --speculative-config '{"method":"mtp","num_speculative_tokens":3,"enforce_eager":false}' \
-        --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_consumer","kv_port":33480,"kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":33480,"kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":1,"pp_size":2},"decode":{"dp_size":2,"tp_size":1,"pp_size":1}}},{"kv_connector":"AscendStoreConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"qwen4_pool_d","use_layerwise":false}}]}}'
+        --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":33480,"kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":1,"pp_size":2},"decode":{"dp_size":2,"tp_size":1,"pp_size":1},"use_layerwise":true}},{"kv_connector":"AscendStoreConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"qwen4_pool_d","use_layerwise":false}}]}}'
     ```
 
-    **MindIE Coordinator (port `18510`):**
+    **Layerwise Proxy (port `18510`):**
 
-    Note that port `18510` is shared as an alternative to the Section 5.2 A3 MindIE Coordinator; run only one deployment mode on `18510` at a time:
+    Run from the matching `vllm-ascend` repository root (note that port `18510` is shared as an alternative to the Section 5.2 A3 PD proxy; run only one deployment mode on `18510` at a time):
 
     ```bash
     unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy
 
-    python -m coord --host 127.0.0.1 --port 18510 \
-        --prefill 127.0.0.1:18347 \
-        --decode 127.0.0.1:18348 \
-        --dispatch-mode cpcd
+    python examples/disaggregated_prefill_v1/load_balance_proxy_layerwise_server_example.py \
+        --host 127.0.0.1 \
+        --port 18510 \
+        --prefiller-hosts 127.0.0.1 \
+        --prefiller-ports 18347 \
+        --decoder-hosts 127.0.0.1 \
+        --decoder-ports 18348
     ```
 
     **A3 service verification:**
 
-    Query `/health` and `/v1/models` on Prefill (`18347`) and Decode (`18348`) directly, then send `/v1/chat/completions` through MindIE Coordinator (`18510`):
+    `load_balance_proxy_layerwise_server_example.py` exposes `GET /healthcheck` and generation routes (`/v1/chat/completions`, `/v1/completions`), not `GET /v1/models`. Check `/health` and `/v1/models` on Prefill (`18347`) and Decode (`18348`) directly, check `/healthcheck` on `18510`, and then send `/v1/chat/completions` through `18510` (if an evaluation harness such as AISBench probes `/v1/models` before sending load, point its model-list check at `18347`/`18348` or forward `/v1/models` in a local proxy wrapper so preflight does not treat `404` as startup failure):
 
     ```bash
     for port in 18347 18348; do
         curl -fsS --noproxy '*' "http://127.0.0.1:${port}/health" || exit 1
         curl -fsS --noproxy '*' "http://127.0.0.1:${port}/v1/models" || exit 1
     done
+    curl -fsS --noproxy '*' "http://127.0.0.1:18510/healthcheck" || exit 1
     curl -fsS --noproxy '*' "http://127.0.0.1:18510/v1/chat/completions" \
         -H "Content-Type: application/json" \
         -d '{"model":"Qwen4-35B-A3B-C8","messages":[{"role":"user","content":"Reply with OK"}],"temperature":0,"max_tokens":32,"chat_template_kwargs":{"enable_thinking":false}}'
@@ -1464,7 +1468,7 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
 
 **Verify three-tier KV cache pool reuse (`HBM + DRAM + SSD`):**
 
-1. **Service & P-to-D generation:** Check `/health` and `/v1/models` on the Prefill and Decode ports directly, confirm registered capacity in `MetaService` metrics (`memcache_total_capacity_bytes` > 0 for DRAM and, when enabled, SSD), verify the pooling proxy / MindIE Coordinator (`18510` on A2/A3, `8110` on 950DT), and send `/v1/chat/completions` through it. If a benchmark client probes `/v1/models` before sending traffic, point its model-list check at the Prefill/Decode backend port while keeping inference requests on the proxy/Coordinator.
+1. **Service & P-to-D generation:** Check `/health` and `/v1/models` on the Prefill and Decode ports directly, confirm registered capacity in `MetaService` metrics (`memcache_total_capacity_bytes` > 0 for DRAM and, when enabled, SSD), verify the pooling proxy (`18510` on A2/A3, `8110` MindIE Coordinator on 950DT; `/healthcheck` on the A3 layerwise proxy), and send `/v1/chat/completions` through the proxy. If a benchmark client probes `/v1/models` before sending traffic, point its model-list check at the Prefill/Decode backend port while keeping inference requests on the proxy.
 2. **Two-tier external DRAM reuse (`HBM + DRAM`):** Warm multiple distinct long prefixes so they are written into Memcache. To isolate external pool hits from local HBM cache hits on a dedicated test service, either exceed local HBM retention or reset only local prefix cache after in-flight requests drain (for builds supporting `/reset_prefix_cache?reset_running_requests=false&reset_external=false`), then re-send those prefixes with distinct suffixes. Measure Prefill-side Prometheus counter deltas (`Δvllm:external_prefix_cache_hits_total / Δvllm:prompt_tokens_total`, tracked separately from local `vllm:prefix_cache_hits_total`; exclude Decode's external token counters, which include P→D KV transfer).
 3. **Three-tier SSD eviction and readback (`storage.enabled = true`):** When enabling third-tier UBS IO storage on a dedicated block/loop device (validate DRAM→SSD readback on your target runtime image, particularly on A2):
    - Prime one distinct long prefix `P0` into the pool, then send enough other distinct long prefixes (`P1..Pk`) on an isolated host so total KV volume exceeds both HBM and the Memcache DRAM high watermark (`evict_threshold_high`), evicting `P0` to the dedicated SSD / loop device.
@@ -1474,22 +1478,23 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
 
 - Keep `PYTHONHASHSEED=0` identical across Prefill and Decode workers. Use distinct `lookup_rpc_port` IPC identifiers on Prefill and Decode (`qwen4_35b_pool_p` / `qwen4_35b_pool_d` on A2; `qwen4_pool_p` / `qwen4_pool_d` on A3; `qwen4_a5_pool_p` / `qwen4_a5_pool_d` on 950DT), and add an instance suffix when running multiple instances on the same host.
 - **Enable `--enable-prefix-caching` on both Prefill and Decode (Mamba / hybrid compatibility on vLLM Ascend v0.35.0rc1+):** On `Qwen4-35B-A3B` pooling deployments, **both Prefill and Decode nodes must pass `--enable-prefix-caching`** (do not pass `--no-enable-prefix-caching` on Decode). `vllm_ascend` derives `mamba_cache_mode="align"` from `--enable-prefix-caching` (`vllm_ascend.utils.get_mamba_cache_mode`), and `AscendStore` requires `"align"` mode when validating Mamba/GDN hybrid cache groups (`pool_scheduler.py`). Check the resolved `CacheConfig` log at startup, and verify startup, initial pool write, repeat external hit, and P→D generation on your target image.
-- **Sub-connector layerwise configuration (A3 series & 950DT products with MindIE Coordinator):**
+- **Sub-connector layerwise configuration:**
 
-    | Sub-connector | Prefill (`kv_producer`) | Decode (`kv_consumer`) |
-    | --- | --- | --- |
-    | `MooncakeConnectorV2` (P→D transfer) | standard (no `use_layerwise`) | standard (no `use_layerwise`) |
-    | `AscendStoreConnector` (Memcache pool) | `backend: "memcache"`, `use_layerwise: true` | `backend: "memcache"`, `use_layerwise: false` (do not copy Prefill's `true`) |
+    | Platform / Proxy | Sub-connector | Prefill (`kv_producer`) | Decode (`kv_consumer`) |
+    | --- | --- | --- | --- |
+    | A3 series (Layerwise Proxy) | `MooncakeConnectorV2` (P→D transfer) | `use_layerwise: true` | `use_layerwise: true` |
+    | 950DT products (MindIE Coordinator) | `MooncakeConnectorV2` (P→D transfer) | standard (no `use_layerwise`) | standard (no `use_layerwise`) |
+    | A3 series & 950DT products | `AscendStoreConnector` (Memcache pool) | `backend: "memcache"`, `use_layerwise: true` | `backend: "memcache"`, `use_layerwise: false` (do not copy Prefill's `true`) |
 
 ## 6 Functional Verification {: #6-functional-verification }
 
-The examples below use the colocated service (`http://localhost:8000`, `qwen4-35B`). For PD separation in [Section 5.2](#52-basic-pd-separation-deployment) or KV cache pooling in [Section 5.3](#53-pd-separation-with-kv-cache-pool), replace the endpoint and `model` value with the matching row below. Section 5.2 and Section 5.3 reuse default proxy/Coordinator and backend ports (`18510` and `18511`/`18513` on A2, `18510` and `18347`/`18348` on A3, `8110` and `8111`/`8112` on 950DT) as mutually exclusive deployment modes — stop one mode before starting the other on the same host. Query `/health` and `/v1/models` on the Prefill and Decode ports directly first, and follow the two-tier external hit verification (plus the optional third-tier SSD check when enabled) in [Section 5.3](#53-pd-separation-with-kv-cache-pool).
+The examples below use the colocated service (`http://localhost:8000`, `qwen4-35B`). For PD separation in [Section 5.2](#52-basic-pd-separation-deployment) or KV cache pooling in [Section 5.3](#53-pd-separation-with-kv-cache-pool), replace the endpoint and `model` value with the matching row below. Section 5.2 and Section 5.3 reuse default proxy and backend ports (`18510` and `18511`/`18513` on A2, `18510` and `18347`/`18348` on A3, `8110` and `8111`/`8112` on 950DT) as mutually exclusive deployment modes — stop one mode before starting the other on the same host. On A3 Section 5.3 deployments, `load_balance_proxy_layerwise_server_example.py` exposes `/healthcheck` and generation routes rather than `/v1/models`; query `/health` and `/v1/models` on the Prefill and Decode ports directly first, and follow the two-tier external hit verification (plus the optional third-tier SSD check when enabled) in [Section 5.3](#53-pd-separation-with-kv-cache-pool).
 
 | Deployment | API address | Model name |
 | --- | --- | --- |
 | A2 series basic PD / pooling PD proxy (Sections 5.2 & 5.3) | `http://127.0.0.1:18510` | `Qwen4-35B-A3B` |
 | A3 series W4A8C8 MindIE Coordinator (Section 5.2) | `http://127.0.0.1:18510` | `Qwen4-35B-A3B-C8` |
-| A3 series W4A8C8 pooling MindIE Coordinator (Section 5.3) | `http://127.0.0.1:18510` | `Qwen4-35B-A3B-C8` |
+| A3 series W4A8C8 pooling layerwise proxy (Section 5.3) | `http://127.0.0.1:18510` | `Qwen4-35B-A3B-C8` |
 | 950DT products W4A8C8 MindIE Coordinator (Section 5.2) | `http://<LOCAL_SERVICE_IP>:8110` | `Qwen4-35B-A3B-W4A8C8-PLE-MXFP8` |
 | 950DT products W4A8C8 pooling MindIE Coordinator (Section 5.3) | `http://<LOCAL_SERVICE_IP>:8110` | `Qwen4-35B-A3B-W4A8C8-PLE-MXFP8` |
 
