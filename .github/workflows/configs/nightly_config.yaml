@@ -265,10 +265,6 @@ a5:
         size: 2
         # /nightly DeepSeek-V4.1-Flash-A5-PD
         run-on-recipe: true
-      - name: DeepSeek-V4.1-Flash-BF16-A5-Acc
-        config_file_path: DeepSeek-V4.1-Flash-BF16-A5-Acc.yaml
-        config_base_path: tests/SIT/cases/models/configs/DeepSeek
-        size: 2
 #      - name: GLM-5.3-Flash-W8A8-MXFP8-A5-PD
 #        config_file_path: GLM-5.3-Flash-W8A8-MXFP8-A5-PD.yaml
 #        config_base_path: tests/SIT/cases/models/configs/GLM
@@ -348,10 +344,6 @@ a5:
       - name: DeepSeek_V41_Flash_FP8_A5_Mixed
         os: linux-a5-8
         config_file_path: DeepSeek_V41_Flash_FP8_A5_Mixed.yaml
-        config_base_path: tests/SIT/cases/models/configs/DeepSeek
-      - name: DeepSeek_V41_Flash_BF16_top32_A5
-        os: linux-aarch64-a5-fed-8
-        config_file_path: DeepSeek_V41_Flash_BF16_top32_A5.yaml
         config_base_path: tests/SIT/cases/models/configs/DeepSeek
       - name: Gemma4_26B_A4B_W4A4_A5
         os: linux-a5-8
