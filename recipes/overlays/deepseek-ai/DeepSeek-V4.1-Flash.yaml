@@ -829,15 +829,16 @@ presets:
       - '7100'
       - '--data-parallel-rpc-port'
       - '12321'
-      - '--enable-prefix-caching'
       - '--attention-backend'
       - FLASHMLA_MEGA_ATTN_DSV41
       - '--linear-backend'
       - deep_gemm
       - '--sparse-indexer-topk-backend'
       - deep_select
-    remove_env: [VLLM_DEEP_GEMM_WARMUP, VLLM_ENGINE_READY_TIMEOUT_S, VLLM_USE_V2_MODEL_RUNNER]
+    remove_env: [VLLM_DEEP_GEMM_WARMUP, VLLM_ENGINE_READY_TIMEOUT_S]
     env:
+      VLLM_USE_V2_MODEL_RUNNER: '1'
+      VLLM_USE_FASTOKENS: '1'
       ASCEND_LOCAL_COMM_RES: '{"version":"1.3"}'
       CANNBOTDSL_CACHE_DIR: /var/cache/cannbotdsl
       OMP_NUM_THREADS: '1'
@@ -854,12 +855,17 @@ presets:
         tp: 1
         pp: 1
         args:
+          - '--prefill-context-parallel-size'
+          - '1'
+          - '--pipeline-parallel-size'
+          - '1'
           - '--host'
           - $PREFILL_NODE_1
           - '--max-num-batched-tokens'
           - '8192'
           - '--max-num-seqs'
           - '16'
+          - '--enable-prefix-caching'
           - '--swa-bounded-replay'
           - '--enforce-eager'
           - '--enable-eplb'
@@ -875,10 +881,11 @@ presets:
           '--kernel-config':
             moe_backend: deep_gemm_mega_moe
           '--eplb-config':
-            window_size: 64
-            step_interval: 128
+            window_size: 100
+            step_interval: 200
             policy: stair
             num_redundant_experts: 16
+            communicator: torch_gloo
           '--kv-transfer-config':
             MooncakeConnectorV2:
               kv_port: 26010
@@ -892,6 +899,10 @@ presets:
         tp: 1
         pp: 1
         args:
+          - '--prefill-context-parallel-size'
+          - '1'
+          - '--pipeline-parallel-size'
+          - '1'
           - '--host'
           - $DECODE_NODE_1
           - '--max-num-batched-tokens'
@@ -900,12 +911,14 @@ presets:
           - '86'
           - '--gpu-memory-utilization'
           - '0.92'
+          - '--no-enable-prefix-caching'
           - '--no-swa-bounded-replay'
         env:
           VLLM_HOST_IP: $DECODE_NODE_1
           HCCL_IF_IP: $DECODE_NODE_1
         json_args:
           '--compilation-config':
+            mode: 0
             cudagraph_mode: FULL_DECODE_ONLY
             max_decode_cudagraph_capture_requests: 86
           '--kernel-config':
@@ -922,8 +935,8 @@ presets:
               kv_connector_extra_config: null
     source:
       label: 950DT DeepInfer 1P1D
-      href: https://github.com/vllm-project/vllm-ascend/blob/4796238a10461d689eec7c36f1c096ea42bf2319/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L1014-L1477
-      revision: 4796238a10461d689eec7c36f1c096ea42bf2319
+      href: https://github.com/vllm-project/vllm-ascend/blob/6924340c788b75a8165bd6e0a913f03c976c73d4/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L1020-L1504
+      revision: 6924340c788b75a8165bd6e0a913f03c976c73d4
     runbook: >-
       Keep the default image entrypoint on both worker hosts to initialize
       the CANN environment. The recipe uses one multi-port supervisor per
@@ -1184,15 +1197,15 @@ presets:
     select: *dsv41_memcache_selection
     source:
       label: DeepSeek-V4.1-Flash §5.3.2 · 950DT DeepInfer Memcache
-      href: https://github.com/vllm-project/vllm-ascend/blob/4796238a10461d689eec7c36f1c096ea42bf2319/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L2715-L3099
-      revision: 4796238a10461d689eec7c36f1c096ea42bf2319
+      href: https://github.com/vllm-project/vllm-ascend/blob/6924340c788b75a8165bd6e0a913f03c976c73d4/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L2740-L3155
+      revision: 6924340c788b75a8165bd6e0a913f03c976c73d4
     router_port: 1999
     pd_launch:
-      setup_url: https://github.com/vllm-project/vllm-ascend/blob/4796238a10461d689eec7c36f1c096ea42bf2319/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L2737-L2817
+      setup_url: https://github.com/vllm-project/vllm-ascend/blob/6924340c788b75a8165bd6e0a913f03c976c73d4/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L2764-L2851
       hosts: [p, d]
       proxy: {host: p, args: [--workers, '4']}
       model_path: ${MODEL_PATH}
-      unset_env: [VLLM_DEEP_GEMM_WARMUP, VLLM_ENGINE_READY_TIMEOUT_S, VLLM_USE_V2_MODEL_RUNNER]
+      unset_env: [VLLM_DEEP_GEMM_WARMUP, VLLM_ENGINE_READY_TIMEOUT_S]
       memcache_storage: ssd
       container:
         <<: *dsv41_pool_ssd
@@ -1205,13 +1218,13 @@ presets:
       pool_config:
         - *dsv41_950dt_meta
         - <<: *dsv41_950dt_local
-          note: Each of eight workers reserves 25 GiB of DRAM and another 5 GiB for SSD I/O. For a new SSD pool, each startup reinitializes the cache and can erase device data.
+          note: Each of eight workers reserves 20 GiB of DRAM and another 5 GiB for SSD I/O. For a new SSD pool, each startup reinitializes the cache and can erase device data.
           text: |
             ock.mmc.meta_service_url = tcp://${HOST_P}:5000
             ock.mmc.local_service.config_store_url = tcp://${HOST_P}:6000
             ock.mmc.local_service.world_size = 256
             ock.mmc.local_service.protocol = device_urma
-            ock.mmc.local_service.dram.size = 25GB
+            ock.mmc.local_service.dram.size = 20GB
             ock.mmc.local_service.max.dram.size = 128GB
             ock.mmc.local_service.hbm.size = 0GB
             ock.mmc.local_service.max.hbm.size = 0GB
@@ -1230,7 +1243,6 @@ presets:
       - '12321'
       - --renderer-num-workers
       - '4'
-      - --enable-prefix-caching
       - --attention-backend
       - FLASHMLA_MEGA_ATTN_DSV41
       - --linear-backend
@@ -1238,6 +1250,8 @@ presets:
       - --sparse-indexer-topk-backend
       - deep_select
     env:
+      VLLM_USE_V2_MODEL_RUNNER: '1'
+      VLLM_USE_FASTOKENS: '1'
       OMP_NUM_THREADS: '1'
       HCCL_IF_IP: $HOST_IP
       VLLM_HOST_IP: $HOST_IP
@@ -1270,11 +1284,12 @@ presets:
           - '16'
           - --gpu-memory-utilization
           - '0.90'
+          - --enable-prefix-caching
           - --swa-bounded-replay
           - --enforce-eager
           - --enable-eplb
           - --eplb-config
-          - '{"window_size":64,"step_interval":128,"policy":"stair","num_redundant_experts":16}'
+          - '{"window_size":100,"step_interval":200,"policy":"stair","num_redundant_experts":16,"communicator":"torch_gloo"}'
           - --kernel-config
           - '{"moe_backend":"deep_gemm_mega_moe"}'
           - --additional-config
@@ -1312,9 +1327,10 @@ presets:
           - '86'
           - --gpu-memory-utilization
           - '0.92'
+          - --no-enable-prefix-caching
           - --no-swa-bounded-replay
           - --compilation-config
-          - '{"cudagraph_mode":"FULL_DECODE_ONLY","max_decode_cudagraph_capture_requests":86}'
+          - '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY","max_decode_cudagraph_capture_requests":86}'
           - --kernel-config
           - '{"moe_backend":"deep_gemm_mega_moe_opt","enable_jit_warmup":false}'
           - --additional-config
@@ -1324,14 +1340,14 @@ presets:
         env:
           MMC_LOCAL_CONFIG_PATH: ${MEMCACHE_CONFIG_DIR}/mmc-local.conf
     runbook: |
-      For a new pool on each host, follow the [DeepInfer Memcache setup](https://github.com/vllm-project/vllm-ascend/blob/4796238a10461d689eec7c36f1c096ea42bf2319/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L2737-L2817) to check the dedicated NVMe device for partitions, mounts and signatures.
+      For a new pool on each host, follow the [DeepInfer Memcache setup](https://github.com/vllm-project/vllm-ascend/blob/6924340c788b75a8165bd6e0a913f03c976c73d4/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L2764-L2851) to check the dedicated NVMe device for partitions, mounts and signatures.
       For a new SSD pool, use only empty, dedicated devices. The current Memcache release requires `force_new_disk = true`, which reinitializes the SSD cache at every startup and can erase data.
       For a new pool, select `pool_mode=new`, prepare the configuration files and start MetaService on Prefill.
       For an existing pool, keep `pool_mode=existing` and verify the running MetaService and approved local configuration on both hosts. Do not apply the new-pool SSD settings to an existing pool.
       Start both multi-port DP launches. Check ports 7100-7107 on both hosts before starting the proxy on port 1999.
 
       For an external hit test, restart all Prefill workers with `--no-enable-prefix-caching` and send two long requests with the same prefix and different suffixes.
-      Check [external hits across all Prefill ranks and MetaService DRAM get hits](https://github.com/vllm-project/vllm-ascend/blob/4796238a10461d689eec7c36f1c096ea42bf2319/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L3074-L3099). Restore local prefix caching after validation.
+      Check [external hits across all Prefill ranks and MetaService DRAM get hits](https://github.com/vllm-project/vllm-ascend/blob/6924340c788b75a8165bd6e0a913f03c976c73d4/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L3130-L3155). Restore local prefix caching after validation.
   ascend_950dt_memcache_pcp8:
     label: Memcache 1P1D(DP1/PCP8, experimental + DP8/TP1)
     hardware: ascend_950dt
