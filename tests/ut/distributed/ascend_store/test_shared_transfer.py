@@ -473,6 +473,51 @@ def test_producer_lookup_batches_blocks_and_requires_every_shard(max_blocks, bat
     assert [len(call.args[0]) for call in lookup.call_args_list] == batch_sizes
 
 
+def test_hy4_sliding_pool_requires_only_the_live_window_and_all_full_pages():
+    executor, _ = transfer(MemoryBackend(), 2, 0, False, False)
+    hashes = [b"a", b"b", b"c", b"d"]
+
+    def layout(name, retained_tokens):
+        return SimpleNamespace(
+            chunk_size=4,
+            hash_block_size=4,
+            store_tp=1,
+            state=False,
+            replicated=False,
+            retained_tokens=retained_tokens,
+            key=lambda shard, digest: name + digest,
+            objects=lambda start, block, digest: [(name, start, block)],
+        )
+
+    executor.layouts = {0: layout("full", 0), 1: layout("swa", 8)}
+    keys = {"full" + block_hash_to_str(h) for h in hashes}
+    keys.update("swa" + block_hash_to_str(h) for h in hashes[2:])
+    executor.worker.m_store.batch_is_readable = lambda requested: [key in keys for key in requested]
+    assert executor.lookup(16, hashes) == 16
+    keys.remove("swa" + block_hash_to_str(hashes[-1]))
+    assert executor.lookup(16, hashes) == 0
+    keys.add("swa" + block_hash_to_str(hashes[1]))
+    assert executor.lookup(16, hashes) == 12
+    keys.remove("full" + block_hash_to_str(hashes[0]))
+    assert executor.lookup(16, hashes) == 0
+    request = ReqMeta(
+        "reader",
+        save_start_token=0,
+        save_end_token=16,
+        block_ids_by_group=[[1, 2, 3, 4], [0, 0, 5, 6]],
+        block_hashes=hashes,
+        load_spec=SimpleNamespace(vllm_cached_tokens=0, kvpool_cached_tokens=15),
+    )
+    for writing in (False, True):
+        plans = executor._plans(request, writing=writing)
+        assert len(plans) == 6
+        assert plans[-2:] == (("swa", 8, 5), ("swa", 12, 6))
+        request.block_ids_by_group[1][2] = 0
+        with pytest.raises(ValueError, match="null"):
+            executor._plans(request, writing=writing)
+        request.block_ids_by_group[1][2] = 5
+
+
 def test_state_plans_skip_null_history_and_load_only_final_checkpoint():
     executor, _ = transfer(MemoryBackend(), 2, 0, False, False)
     layout = SimpleNamespace(
@@ -1010,6 +1055,17 @@ def test_supported_contract_and_fail_fast_on_unsupported_features():
             validate_shared_pool(config, cache_config)
     cache_config.kv_cache_groups[0].kv_cache_spec = spec
     config.speculative_config = SimpleNamespace(uses_target_hidden_states=True)
+    config.speculative_config.method = "dfly"
+    with pytest.raises(ValueError, match="ownership"):
+        validate_shared_pool(config, cache_config)
+    cache_config.kv_cache_groups[0].kv_cache_spec = MLAAttentionSpec(
+        block_size=64, num_kv_heads=1, head_size=1000, dtype=torch.uint8, cache_dtype_str="hy4_packed"
+    )
+    validate_shared_pool(config, cache_config)
+    config.speculative_config.method = "mtp"
+    with pytest.raises(ValueError, match="ownership"):
+        validate_shared_pool(config, cache_config)
+    cache_config.kv_cache_groups[0].kv_cache_spec = spec
     # Adding a default-false field is insufficient: grouping may have lost
     # every draft marker, leaving draft caches silently treated as target KV.
     with pytest.raises(ValueError, match="ownership"):

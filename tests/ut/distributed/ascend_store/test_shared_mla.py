@@ -9,11 +9,12 @@ import torch
 from vllm_ascend.core.kv_cache_compat import LegacyMLAAttentionSpec as MLAAttentionSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import KeyMetadata
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_io import MemcacheStoreLayoutIO
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_layout import SharedPoolLayout
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_layout import SharedPoolLayout, _mla_components
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_transfer import (
     shared_draft_names,
     target_group_specs,
 )
+from vllm_ascend.models.hy_v4_flash.config import PACKED_CACHE_FORMAT, PackedSlidingWindowSpec
 
 from .test_shared_io import MemoryBackend
 from .test_shared_layout import attention, copy_modes
@@ -70,6 +71,58 @@ def test_mixed_compressed_mla_rows_and_empty_rope(valid, layerwise):
         rows = valid // ratio
         torch.testing.assert_close(actual[:rows], expected[:rows], rtol=0, atol=0)
         assert torch.all(actual[rows:] == -7)
+
+
+@pytest.mark.parametrize("block_size,kernels", [(64, 1), (128, 1), (128, 2)])
+@pytest.mark.parametrize("sliding", [False, True])
+def test_hy4_packed_pages_restore_pool_keys_without_repacking(block_size, kernels, sliding):
+    backend = MemoryBackend()
+    args = dict(
+        block_size=block_size, num_kv_heads=1, head_size=1000, dtype=torch.uint8, cache_dtype_str=PACKED_CACHE_FORMAT
+    )
+    spec = (
+        PackedSlidingWindowSpec(**args, sliding_window=512, extra_retained_tokens=1)
+        if sliding
+        else MLAAttentionSpec(**args)
+    )
+    expected = torch.arange(block_size * 1000).to(torch.uint8).view(kernels, 1, block_size // kernels, 1000)
+    for source in (True, False):
+        value = torch.zeros((3 * kernels, 1, block_size // kernels, 1000), dtype=torch.uint8)
+        if source:
+            value[kernels : 2 * kernels] = expected
+        layout = SharedPoolLayout(
+            KeyMetadata("hy4", 0, 0, 0),
+            {"attn": spec},
+            local_tp=1,
+            store_tp=2,
+            rank=0,
+            chunk_size=block_size,
+            hash_block_size=64,
+            cache_prefix="epoch",
+        )
+        layout.register({"attn": (value,)}, 3)
+        assert layout.retained_tokens == (512 if sliding else 0)
+        assert layout.component_views["attn"][0][1].data_ptr() == value.data_ptr()
+        plans = layout.objects(0, 1 if source else 2, "prefix")
+        assert plans[0].size == block_size * 1000
+        copy_modes(MemcacheStoreLayoutIO(backend), plans, source, False)
+        if not source:
+            assert torch.equal(value[2 * kernels :], expected)
+            assert not value[: 2 * kernels].any()
+
+
+def test_hy4_rejects_truncated_or_overlapping_views():
+    spec = MLAAttentionSpec(
+        block_size=64, num_kv_heads=1, head_size=1000, dtype=torch.uint8, cache_dtype_str=PACKED_CACHE_FORMAT
+    )
+    value = torch.zeros((3, 1, 64, 1000), dtype=torch.uint8)
+    for invalid in (value[..., :656].contiguous(), value.float(), value.as_strided(value.shape, (1, 64000, 1000, 1))):
+        with pytest.raises(ValueError):
+            _mla_components(spec, (invalid,), 3)
+    with pytest.raises(ValueError, match="single complete"):
+        _mla_components(spec, (value, value), 3)
+    with pytest.raises(ValueError, match="non-overlapping"):
+        _mla_components(replace(spec, cache_dtype_str="fp8"), (value,), 3)
 
 
 def mla(tp, rank, source, *, group_id=0):

@@ -42,6 +42,7 @@ from vllm_ascend.ops.triton.hy_v4_flash.engram_hash import (
 from vllm_ascend.worker.v2.model_states.default import AscendModelState
 
 from .attention_backend import flash_metadata_batch
+from .config import is_decode_consumer, pd_role
 
 if TYPE_CHECKING:
     from vllm_ascend.worker.v2.input_batch import AscendInputBatch
@@ -74,18 +75,11 @@ def is_decode_batch(batch):
 
 
 def uses_prefill_ops(config):
-    transfer = config.kv_transfer_config
-    return transfer is None or transfer.kv_role == "kv_producer"
-
-
-def is_decode_consumer(config):
-    transfer = config.kv_transfer_config
-    return transfer is not None and transfer.kv_role == "kv_consumer"
+    return pd_role(config) in (None, "kv_producer")
 
 
 def uses_decode_fusions(config):
-    transfer = config.kv_transfer_config
-    return (transfer is None or transfer.kv_role == "kv_consumer") and is_950()
+    return pd_role(config) in (None, "kv_consumer") and is_950()
 
 
 _CANN_ENGRAM_MAX_TOKENS = 512
@@ -853,12 +847,7 @@ class FlashEngram(nn.Module):
             if storage.dp_shared_memory:
                 raise ValueError("Flash Engram DP shared memory requires checkpoint loading")
             dtype = torch.float8_e4m3fn if config.engram_fp8_embedding else torch.bfloat16
-        map_decode_bf16 = (
-            storage.cpu_offload
-            and HAS_TRITON
-            and is_950()
-            and (vllm_config.kv_transfer_config is None or is_decode_consumer(vllm_config))
-        )
+        map_decode_bf16 = storage.cpu_offload and HAS_TRITON and uses_decode_fusions(vllm_config)
         self.multi_head_embedding = FlashEmbedding(
             sizes,
             layout.head_dim,
@@ -1002,16 +991,14 @@ class FlashEngram(nn.Module):
         return result
 
     def forward(self, hidden, hashes, embedding_rows=None):
-        if (
-            is_decode_batch(get_flash_attention_metadata(self.metadata_layer_name))
-            and hidden.device.type == "npu"
-            and is_950()
-            and HAS_TRITON
-        ):
+        batch = get_flash_attention_metadata(self.metadata_layer_name)
+        if is_decode_batch(batch) and hidden.device.type == "npu" and is_950() and HAS_TRITON:
             return self._forward_decode(hidden, hashes, embedding_rows)
-        return self._forward_prefill(hidden, hashes, embedding_rows)
+        return self._forward_prefill(
+            hidden, hashes, embedding_rows, prefill_reference_tokens=getattr(batch, "prefill_reference_tokens", 0)
+        )
 
-    def _forward_prefill(self, hidden, hashes, embedding_rows=None):
+    def _forward_prefill(self, hidden, hashes, embedding_rows=None, *, prefill_reference_tokens=0):
         rows = self.multi_head_embedding(hashes) if embedding_rows is None else embedding_rows
         eps = torch.finfo(torch.float32).eps
         use_fused = (
@@ -1037,12 +1024,11 @@ class FlashEngram(nn.Module):
         local_hashes = hashes[:, local.head_start : local.head_end]
         # Mapped prefetch writes zeros for negative hashes while it gathers.
         x = rows if embedding_rows is not None else rows.masked_fill(local_hashes.unsqueeze(-1) < 0, 0)
+        # A cache hit can leave <512 rows. Keep the same RMS reduction
+        # and BF16 rounding boundaries as the original long prefill.
+        use_prefill_norm = use_fused and (x.shape[0] >= 512 or prefill_reference_tokens >= 512)
         use_lookup_kernel = (
-            use_fused
-            and x.shape[0] >= 512
-            and x.dtype == gamma.dtype == torch.float32
-            and x.is_contiguous()
-            and gamma.is_contiguous()
+            use_prefill_norm and x.dtype == gamma.dtype == torch.float32 and x.is_contiguous() and gamma.is_contiguous()
         )
         fuse_inverse = (
             use_lookup_kernel
@@ -1064,13 +1050,16 @@ class FlashEngram(nn.Module):
             x = (x * inverse * gamma).to(hidden.dtype)
         x = x.flatten(1)
         gate_scale = self.hidden_size**-0.5
-        # This TP4 message range keeps the BF16 collective's tested reduction order.
+        # Keep the TP4 packing window for both the suffix and its full
+        # prefill. A long prompt used separate BF16 reductions even when
+        # the remaining rows alone would qualify for a packed projection.
         packed_projection = (
             use_fused
             and self._packed_kv_weight is not None
             and x.dtype is torch.bfloat16
             and x.is_contiguous()
             and 64 <= x.shape[0] <= 1024
+            and prefill_reference_tokens <= 1024
         )
         if packed_projection:
             projected = nn.functional.linear(x, self._packed_kv_weight, self._packed_kv_bias)
@@ -1084,8 +1073,7 @@ class FlashEngram(nn.Module):
             query = hidden[:, channel]
             key_norm, query_norm = self.norm_key[channel], self.norm_query[channel]
             if (
-                use_fused
-                and hidden.shape[0] >= 512
+                use_prefill_norm
                 and key.dtype is torch.bfloat16
                 and key.is_contiguous()
                 and key_norm.eps is None
@@ -1107,7 +1095,7 @@ class FlashEngram(nn.Module):
             value = self._project(self.value_proj, x)
         simple_dots = use_fused and all(dot.dtype is torch.bfloat16 and dot.is_contiguous() for dot in dots)
         contiguous_value_norm = (
-            use_fused and value.dtype == torch.bfloat16 and value.is_contiguous() and 512 <= value.shape[0] <= 4096
+            use_prefill_norm and value.dtype == torch.bfloat16 and value.is_contiguous() and value.shape[0] <= 4096
         )
         large_prefill_epilogue = (
             use_fused and value.dtype == torch.bfloat16 and value.is_contiguous() and 4096 < value.shape[0] <= 16384

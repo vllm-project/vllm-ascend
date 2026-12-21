@@ -164,6 +164,29 @@ All three commands explicitly enable hybrid KV cache management with `--no-disab
 
     The single-node and PD Decode commands use `FULL_DECODE_ONLY` and let vLLM select the capture sizes and token limit.
 
+#### Experimental external prefix caching
+
+To test whole-block reuse on the single-node service, configure a dedicated Mooncake Store, set `MOONCAKE_CONFIG_PATH` to its local configuration file and append the following argument to the command above.
+
+```bash
+--kv-transfer-config '{
+    "kv_connector": "AscendStoreConnector",
+    "kv_role": "kv_both",
+    "kv_connector_extra_config": {
+        "backend": "mooncake",
+        "use_layerwise": false,
+        "discard_partial_chunks": true,
+        "load_async": false
+    }
+}'
+```
+
+Keep the hybrid KV cache manager enabled. Transfer the complete packed rows, including IndexPool keys and position coordinates. For shared MemCache, change the backend to `memcache`, set `MMC_LOCAL_CONFIG_PATH` and include `store_tp_size` and an explicit `cache_prefix` in the connector options. Use a fresh prefix for each weight or layout revision. Shared reads must be synchronous. All full-attention pages and the live sliding window must be present at the same prefix boundary.
+
+For a combined PD and Store deployment, use a `MultiConnector` with one pull-mode `MooncakeConnectorV2` and one `AscendStoreConnector`. Set the PD role on the Mooncake child. Layerwise transfer and publication of incomplete blocks are unsupported.
+
+This path is experimental. Validate the target weights and backend before deployment. Concurrent greedy requests can produce different token IDs for the same input. The Ascend changes alone do not guarantee exact replay. The paired vLLM scheduler used for the single-request tests also limits short suffix hits and suppresses draft padding on one-token prompt tails. Mooncake and combined PD deployments have not been validated in these tests. In an isolated service, compare greedy output token IDs before and after clearing only the local prefix cache. Verify external hits and completed Store reads. A local cache hit alone does not exercise the transfer path.
+
 ### 5.2 PD Disaggregation (1P1D)
 
 === "950DT products"

@@ -1053,7 +1053,26 @@ class NPUPlatform(Platform):
         draft_routing_config = get_mrv2_draft_routing_config()
         draft_moe_comm_types = None
         if draft_routing_config is None:
-            moe_comm_type = select_moe_comm_method(max_tokens_across_dp, vllm_config)
+            # HY4 FP8 can switch to quantized MC2 combine when APC shortens
+            # a prefill. Use the full prefill length for route selection only.
+            # A rank-local hint must never choose a collective across DP ranks.
+            route_tokens = max_tokens_across_dp
+            if (
+                dp_world_size == 1
+                and cudagraph_runtime_mode == CUDAGraphMode.NONE
+                and not in_profile_run
+                and isinstance(attn_metadata, dict)
+                and route_tokens is not None
+            ):
+                first = next(iter(attn_metadata.values()), None)
+                reference_tokens = getattr(first, "prefill_reference_tokens", 0)
+                if (
+                    isinstance(reference_tokens, int)
+                    and reference_tokens > route_tokens
+                    and not get_ascend_config().enable_prefill_mc2
+                ):
+                    route_tokens = reference_tokens
+            moe_comm_type = select_moe_comm_method(route_tokens, vllm_config)
         else:
             moe_comm_type, draft_moe_comm_types = select_draft_moe_comm_routes(
                 max_tokens_across_dp, draft_routing_config

@@ -29,8 +29,8 @@ from vllm_ascend.quantization.methods.w8a8.fp8_block import AscendFp8BlockFusedM
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicFusedMoEMethod
 
 from .attention import AscendHYV4FlashAttention
-from .attention_backend import FlashAttentionBackend
-from .config import group_hy4_packed_cache
+from .attention_backend import FlashAttentionBackend, get_flash_attention_metadata, pad_prefix_rows
+from .config import group_hy4_packed_cache, validate_kv_transfer
 from .engram import FlashEngram, FlashModelState, FlashNgramHashState
 
 
@@ -39,11 +39,7 @@ def validate_runtime(config):
     parallel = config.parallel_config
     if config.compilation_config.cudagraph_mode not in (CUDAGraphMode.NONE, CUDAGraphMode.FULL_DECODE_ONLY):
         raise ValueError("HY4 Flash supports eager or FULL_DECODE_ONLY ACLGraph execution")
-    transfer = config.kv_transfer_config
-    if transfer is not None and (
-        transfer.kv_connector != "MooncakeConnectorV2" or transfer.get_from_extra_config("use_layerwise", False)
-    ):
-        raise ValueError("HY4 Flash PD requires MooncakeConnectorV2 in pull mode")
+    validate_kv_transfer(config.kv_transfer_config)
     if config.speculative_config is not None and getattr(config.speculative_config, "method", None) != "dfly":
         raise ValueError("HY4 Flash speculative decoding requires DFly")
     if get_ascend_config().enable_fused_mc2:
@@ -109,6 +105,30 @@ def preserve_expert_clamp(mlp):
         method.quant_method = _ClampedW4A4MoE()
 
 
+class AscendFlashMoE(HYV4FlashMoE):
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        # Restore the FP32 routing projection's row count only. Dispatching
+        # padded tokens to experts would change the routing and communication.
+        if hidden_states.ndim != 2:
+            return super().forward(hidden_states)
+        gate_input = pad_prefix_rows(hidden_states, get_flash_attention_metadata())
+        if gate_input is hidden_states:
+            return super().forward(hidden_states)
+        logits, _ = self.gate(gate_input)
+        result = self.experts(hidden_states=hidden_states, router_logits=logits[-hidden_states.shape[0] :])
+        return self.combine_output_norm(result) if self.combine_output_norm is not None else result
+
+
+class AscendFlashHCLayer(HYV4HCLayer):
+    def pre(self, hidden_states):
+        expanded = pad_prefix_rows(hidden_states, get_flash_attention_metadata())
+        if expanded is hidden_states:
+            return super().pre(hidden_states)
+        reduced, gates, _ = super().pre(expanded)
+        count = hidden_states.shape[0]
+        return reduced[-count:], gates[-count:] if gates is not None else None, hidden_states
+
+
 class AscendFlashDecoderLayer(HYV4DecoderLayer):
     def __init__(
         self,
@@ -129,12 +149,12 @@ class AscendFlashDecoderLayer(HYV4DecoderLayer):
         self.input_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
         dense = config.mlp_layer_types[self.layer_idx] == "dense"
-        self.mlp = (HYV4FlashFeedForward if dense else HYV4FlashMoE)(config, quant_config, f"{prefix}.mlp")
+        self.mlp = (HYV4FlashFeedForward if dense else AscendFlashMoE)(config, quant_config, f"{prefix}.mlp")
         self.block_type = "feedforward" if dense else "moe"
         if not dense and config.swiglu_limit > 0:
             preserve_expert_clamp(self.mlp)
-        self.hc_attn_layer = HYV4HCLayer(config, self.layer_idx, prefix=f"{prefix}.hc_attn_layer")
-        self.hc_mlp_layer = HYV4HCLayer(config, self.layer_idx, prefix=f"{prefix}.hc_mlp_layer")
+        self.hc_attn_layer = AscendFlashHCLayer(config, self.layer_idx, prefix=f"{prefix}.hc_attn_layer")
+        self.hc_mlp_layer = AscendFlashHCLayer(config, self.layer_idx, prefix=f"{prefix}.hc_mlp_layer")
         self.ihc_attn_boundary = self.ihc_mlp_boundary = None
 
 
@@ -193,7 +213,8 @@ class AscendFlashModel(HYV4FlashModel):
                 hidden = layer.hc_attn_layer.prepare_input(hidden)
                 hidden = layer.engram_layer(hidden, hashes[slot], embedding_rows=None if rows is None else rows[slot])
             hidden, _ = layer(positions, hidden, None)
-        return self.norm(self.hc_head(hidden))
+        merged = self.hc_head(pad_prefix_rows(hidden, get_flash_attention_metadata()))
+        return self.norm(merged[-hidden.shape[0] :] if merged.shape[0] != hidden.shape[0] else merged)
 
     def embed_input_ids(self, input_ids):
         # Async verification can put -1 in discarded speculative query slots.

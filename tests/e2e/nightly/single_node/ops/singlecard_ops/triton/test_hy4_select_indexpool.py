@@ -11,6 +11,8 @@ from vllm_ascend.ops.triton.hy_v4_flash import attention_ops
 from vllm_ascend.ops.triton.hy_v4_flash import encode_indexpool_fp8 as pack_c8_queries_ops
 from vllm_ascend.ops.triton.hy_v4_flash import indexpool_cache as pool_cache_ops
 from vllm_ascend.ops.triton.hy_v4_flash import select_indexpool as select_indexpool_ops
+from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import native_indexpool_select
+from vllm_ascend.ops.triton.hy_v4_flash.indexpool_cache import copy_pool_keys
 
 pytestmark = pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Requires Ascend A5")
 
@@ -276,3 +278,60 @@ def test_graph_replay_seeds_only_imported_history_before_decode_tail():
             if row == incoming:
                 expected[:groups] = keys.cpu()[:groups]
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("pads", [0, 1, 2, 5, 6])
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+@torch.inference_mode()
+def test_hy4_contiguous_indexpool_padded_geometry(pads, dtype):
+    visible = torch.arange(4090, 4096, dtype=dtype)
+    visible[6 - pads :] = -1
+    expected = select_indexpool_ops._indexpool_selection_geometry(visible)
+    actual = select_indexpool_ops._indexpool_selection_geometry(visible.to("npu"))
+    for device, reference in zip(actual, expected, strict=True):
+        torch.testing.assert_close(device.cpu(), reference)
+
+
+@torch.inference_mode()
+def test_hy4_contiguous_indexpool_reuses_buffer_with_trailing_padding():
+    # A poisoned tail detects any dependence on keys outside seqused_k.
+    # Reuse the same workspace across long -> short -> long transitions.
+    rows, width, groups, block, ratio, budget = 6, 128, 768, 64, 4, 511
+    table = torch.arange(groups * ratio // block, dtype=torch.int32).flip(0).to("npu")
+    cache = torch.zeros((groups * ratio, 1000), dtype=torch.uint8, device="npu")
+    keys = (1.125 ** (torch.arange(groups).float() - 384)).bfloat16()[:, None].expand(-1, width).contiguous().to("npu")
+    copy_pool_keys(cache, table, keys, 0, block, ratio, write=True)
+    query = torch.full((rows, 16, width), 1 / width, dtype=torch.bfloat16, device="npu")
+    weights = torch.ones(rows, 16, device="npu")
+    scratch = torch.full_like(keys, 1e23)
+    for length, pads in ((2556, 2), (384, 0), (2048, 0), (2049, 0), (2305, 1)):
+        end = length // ratio
+        before = scratch.clone()
+        copy_pool_keys(
+            cache,
+            table,
+            scratch,
+            0,
+            block,
+            ratio,
+            write=False,
+            end_group=torch.tensor(end, device="npu"),
+            min_read_groups=budget + 1,
+        )
+        bound = max(end, budget + 1)
+        assert torch.equal(scratch[:end], keys[:end])
+        assert torch.equal(scratch[end:bound], torch.zeros_like(scratch[end:bound]))
+        assert torch.equal(scratch[bound:], before[bound:])
+        if length <= (budget + 1) * ratio:
+            continue
+        visible = torch.arange(length - rows, length)
+        visible[rows - pads :] = -1
+        actual = native_indexpool_select(query, weights, scratch, visible.to("npu"), fuse_postprocess=True).cpu()
+        for i, position in enumerate(visible.tolist()):
+            cutoff = position // ratio
+            if cutoff <= budget:
+                continue  # The decode dispatcher substitutes dense rows.
+            history = torch.arange((cutoff - budget) * ratio, cutoff * ratio)
+            tail = cutoff * ratio + torch.arange(ratio)
+            reference = torch.cat((history, tail.masked_fill(tail > position, -1)))
+            assert torch.equal(actual[i], reference)

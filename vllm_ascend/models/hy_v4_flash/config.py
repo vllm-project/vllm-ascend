@@ -29,16 +29,79 @@ def has_cann_prefill_operators(*names: str) -> bool:
     return all(hasattr(ops, name) for name in names)
 
 
+def validate_kv_transfer(transfer) -> None:
+    """Only whole packed pages can be transferred, including the IndexPool stripes."""
+    if transfer is None:
+        return
+    extra = getattr(transfer, "kv_connector_extra_config", None) or {}
+    if extra.get("use_layerwise"):
+        raise ValueError("HY4 Flash requires non-layerwise KV transfer")
+    if transfer.kv_connector == "MultiConnector":
+        children = extra.get("connectors")
+        if (
+            not isinstance(children, list)
+            or len(children) != 2
+            or not all(isinstance(child, dict) for child in children)
+            or {child.get("kv_connector") for child in children} != {"MooncakeConnectorV2", "AscendStoreConnector"}
+        ):
+            raise ValueError("HY4 Flash MultiConnector requires one MooncakeConnectorV2 and one AscendStoreConnector")
+        for child in children:
+            options = child.get("kv_connector_extra_config") or {}
+            if options.get("use_layerwise"):
+                raise ValueError("HY4 Flash requires non-layerwise KV transfer")
+            if child["kv_connector"] == "MooncakeConnectorV2":
+                if child.get("kv_role") not in ("kv_producer", "kv_consumer"):
+                    raise ValueError("HY4 Flash requires an explicit PD role on the MooncakeConnectorV2 child")
+            else:
+                extra = options
+    elif transfer.kv_connector == "MooncakeConnectorV2":
+        return
+    elif transfer.kv_connector != "AscendStoreConnector":
+        raise ValueError("HY4 Flash requires MooncakeConnectorV2 in pull mode or AscendStoreConnector")
+    if extra.get("discard_partial_chunks", True) is not True:
+        raise ValueError("HY4 Flash requires discard_partial_chunks=true to transfer complete packed pages")
+
+
+def pd_role(config) -> str | None:
+    """Store read/write permissions do not make a mixed engine a dedicated P or D worker."""
+    transfer = config.kv_transfer_config
+    if transfer is None or getattr(transfer, "kv_connector", None) == "AscendStoreConnector":
+        return None
+    if getattr(transfer, "kv_connector", None) == "MultiConnector":
+        return next(
+            child["kv_role"]
+            for child in transfer.kv_connector_extra_config["connectors"]
+            if child["kv_connector"] == "MooncakeConnectorV2"
+        )
+    return transfer.kv_role
+
+
+def uses_consistent_prefix_prefill(config) -> bool:
+    """Match long-prefill numerics for short APC suffixes on 950 TP4/TP8 FP8 paths."""
+    if getattr(getattr(config, "cache_config", None), "enable_prefix_caching", False) is not True:
+        return False
+    model = config.model_config
+    parallel = config.parallel_config
+    return (
+        model.hf_text_config.model_type == "hy_v4_flash"
+        and model.quantization == "fp8"
+        and parallel.tensor_parallel_size in (4, 8)
+        and parallel.data_parallel_size == 1
+        and parallel.enable_expert_parallel
+        and model.hf_text_config.num_experts_per_tok >= parallel.tensor_parallel_size
+        and pd_role(config) is None
+        and is_950()
+    )
+
+
 def uses_prefill_ops(vllm_config) -> bool:
     """Select the optimized operator family for dedicated Prefill instances."""
-    transfer = vllm_config.kv_transfer_config
-    return transfer is not None and transfer.kv_role == "kv_producer"
+    return pd_role(vllm_config) == "kv_producer"
 
 
 def is_decode_consumer(vllm_config) -> bool:
     """Whether this instance receives KV from a dedicated prefill service."""
-    transfer = vllm_config.kv_transfer_config
-    return transfer is not None and transfer.kv_role == "kv_consumer"
+    return pd_role(vllm_config) == "kv_consumer"
 
 
 def uses_decode_fusions(vllm_config) -> bool:

@@ -19,6 +19,7 @@ from vllm.v1.kv_cache_interface import MambaSpec, MLAAttentionSpec
 
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import KeyMetadata, PoolKey
+from vllm_ascend.models.hy_v4_flash.config import is_hy4_packed_cache
 from vllm_ascend.utils import vllm_version_is
 
 
@@ -232,6 +233,13 @@ def _mla_components(spec, caches, num_blocks):
         # It owns no bytes and must not become an address descriptor.
         if cache.ndim == 4 and cache.shape[3] == 0:
             continue
+        # HY4 registers [page, 1, token, content]. Move the singleton
+        # head axis without splitting the packed KV, positions or pool keys.
+        if is_hy4_packed_cache(spec) and cache.ndim == 4:
+            if components or cache.dtype != spec.dtype or cache.shape[3] != spec.head_size:
+                raise ValueError("HY4 requires a single complete packed MLA row")
+            if cache.shape[1] == 1:
+                cache = cache.transpose(1, 2)
         if (
             cache.ndim != 4
             or cache.shape[0] % num_blocks
@@ -294,6 +302,11 @@ class SharedPoolLayout:
         self.chunk_size = chunk_size
         self.metadata = metadata
         self.mla = all(isinstance(spec, MLAAttentionSpec) for spec in specs.values())
+        self.retained_tokens = 0
+        if self.mla and all(
+            is_hy4_packed_cache(spec) and hasattr(spec, "num_retained_tokens") for spec in specs.values()
+        ):
+            self.retained_tokens = max(spec.num_retained_tokens for spec in specs.values())
         # MLA is fully replicated. GQA replicates each complete head on
         # adjacent TP ranks when there are fewer independent heads than ranks.
         # Give StoreLayout logical ranks so each head has a single object.

@@ -1819,6 +1819,44 @@ class TestNPUPlatform(TestBase):
         mock_npu.is_initialized.assert_called_once_with()
         mock_npu.mem_get_info.assert_called_once_with(1)
 
+    def test_consistent_prefill_preserves_explicit_mc2_and_decode_graphs(self):
+        config = TestNPUPlatform.mock_vllm_config()
+        config.parallel_config.prefill_context_parallel_size = 1
+        meta = SimpleNamespace(prefill_reference_tokens=2047)
+        with (
+            patch("vllm_ascend.platform.is_moe_model", return_value=True),
+            patch("vllm.distributed.get_tensor_model_parallel_world_size", return_value=8),
+            patch("vllm.distributed.get_dp_group", return_value=SimpleNamespace(world_size=1)),
+            patch(
+                "vllm_ascend.ascend_forward_context.select_moe_comm_method",
+                side_effect=lambda n, cfg: MoECommType.ALLGATHER if n > 192 else MoECommType.MC2,
+            ),
+            patch("vllm_ascend.ascend_forward_context.use_cann_megamoe", return_value=False),
+            patch("vllm_ascend.ascend_forward_context._is_decode_only_node", return_value=False),
+            patch("vllm_ascend.ascend_forward_context.get_mc2_mask", return_value=None),
+            patch(
+                "vllm_ascend.platform.get_ascend_config", return_value=SimpleNamespace(enable_prefill_mc2=False)
+            ) as cfg,
+            patch("vllm_ascend.ops.fused_moe.moe_comm_method.get_moe_comm_method", side_effect=lambda route: route),
+        ):
+
+            def route(mode=None):
+                ctx = self.platform.set_additional_forward_context(
+                    {"attn": meta}, config, None, num_tokens=127, cudagraph_runtime_mode=mode
+                )
+                self.assertIs(ctx["moe_comm_type"], ctx["moe_comm_method"])
+                self.assertEqual(ctx["max_tokens_across_dp"], 127)
+                self.assertEqual(ctx["padded_num_tokens"], 128)
+                return ctx["moe_comm_type"]
+
+            self.assertIs(route(), MoECommType.ALLGATHER)
+            self.assertIs(route(CUDAGraphMode.FULL), MoECommType.MC2)
+            cfg.return_value.enable_prefill_mc2 = True
+            self.assertIs(route(), MoECommType.MC2)
+            cfg.return_value.enable_prefill_mc2 = False
+            meta.prefill_reference_tokens = 0
+            self.assertIs(route(), MoECommType.MC2)
+
     def test_set_additional_forward_context_v2_includes_required_moe_fields(self):
         from vllm_ascend.ops.fused_moe.moe_comm_method import FusedMC2CommImpl
         from vllm_ascend.ops.fused_moe.token_dispatcher import TokenDispatcherWithMC2

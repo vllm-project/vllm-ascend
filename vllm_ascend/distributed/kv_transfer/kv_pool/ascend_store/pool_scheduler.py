@@ -1118,8 +1118,19 @@ class KVPoolScheduler(BaseKVPoolScheduler):
             token_len = num_prompt_tokens
         else:
             token_len = self._max_pool_prefix_tokens(num_prompt_tokens)
-            if reuse_limit is None and len(self.cacheable_group_ids) != len(self.original_block_size):
-                # Private compressor state is rebuilt from a whole token page.
+            # HY4 whole-page hits must leave the final logit token before
+            # rounding, just like local APC. Otherwise a 2048-token prompt
+            # resumes at 2047 instead of the 1920-token page boundary.
+            hy4_whole_pages = (
+                self._discard_partial_chunks and getattr(self.hf_config, "model_type", None) == "hy_v4_flash"
+            )
+            layout_limit = getattr(request, "prefill_cache_hit_limit", None)
+            if hy4_whole_pages and isinstance(layout_limit, int):
+                token_len = min(token_len, layout_limit)
+            if hy4_whole_pages or (
+                reuse_limit is None and len(self.cacheable_group_ids) != len(self.original_block_size)
+            ):
+                # Private compressor state is also rebuilt from a whole token page.
                 token_len = self._floor_to_cache_transfer_granularity(min(token_len, max(num_prompt_tokens - 1, 0)))
             elif self._discard_partial_chunks or self.num_hash_lookahead_tokens:
                 token_len = self._floor_to_cache_transfer_granularity(token_len)

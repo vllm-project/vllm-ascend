@@ -831,6 +831,36 @@ class TestKVPoolScheduler(unittest.TestCase):
                     self.assertEqual(scheduler.load_specs[request.request_id].kvpool_store_skip_tokens, lookup_hit)
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
+    def test_hy4_whole_page_lookup_reserves_logit_before_rounding(self, mock_client_cls):
+        config = self._make_config(block_size=128)
+        config.model_config.hf_text_config.model_type = "hy_v4_flash"
+        scheduler = KVPoolScheduler(config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False)
+        lookup = mock_client_cls.return_value.lookup
+        lookup.side_effect = lambda length, *args, **kwargs: StoreLookupResult(length)
+        for n, hit in ((128, 0), (129, 128), (2047, 1920), (2048, 1920), (2049, 2048), (4096, 3968)):
+            with self.subTest(prompt=n):
+                request = self._make_lookup_request(prompt_tokens=n, num_tokens=n, num_hashes=n // 128)
+                self.assertEqual(scheduler.get_num_new_matched_tokens(request, 0), (hit, False))
+                if hit:
+                    self.assertEqual(lookup.call_args.args[0], hit)
+                    self.assertEqual(scheduler.load_specs["r1"].kvpool_store_skip_tokens, hit)
+                lookup.reset_mock()
+                self.assertEqual(scheduler.get_num_new_matched_tokens(request, hit), (0, False))
+                lookup.assert_not_called()
+                self.assertNotIn("r1", scheduler.load_specs)
+
+        for n, limit, hit in ((384, 0, 0), (513, 449, 384), (2049, 2047, 1920), (4097, 4096, 4096)):
+            with self.subTest(prompt=n, limit=limit):
+                request = self._make_lookup_request(prompt_tokens=n, num_tokens=n, num_hashes=n // 128)
+                request.prefill_cache_hit_limit = limit
+                lookup.reset_mock()
+                self.assertEqual(scheduler.get_num_new_matched_tokens(request, 0), (hit, False))
+                if hit:
+                    self.assertEqual(lookup.call_args.args[0], hit)
+                else:
+                    lookup.assert_not_called()
+
+    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
     def test_get_num_new_matched_tokens_all_hit(self, mock_client_cls):
         config = self._make_config(block_size=16)
         scheduler = KVPoolScheduler(config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False)

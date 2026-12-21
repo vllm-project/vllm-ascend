@@ -17,6 +17,12 @@ from vllm_ascend.ops.triton.hy_v4_flash.build_indexpool_candidates import mask_g
 from vllm_ascend.ops.triton.hy_v4_flash.encode_indexpool_fp8 import pack_c8_queries
 
 
+def _indexpool_right_edge(visible):
+    # CANN right-aligns Q in the captured window, including trailing padding.
+    offsets = torch.arange(visible.shape[-1] - 1, -1, -1, device=visible.device)
+    return (visible + offsets).masked_fill(visible < 0, 0).amax(dim=-1)
+
+
 def prepare_paged_indexpool_selection(
     visible,
     max_groups,
@@ -31,13 +37,10 @@ def prepare_paged_indexpool_selection(
     from cann_ops_transformer import ops
 
     batch, queries = visible.shape
-    # CANN aligns Q to the right edge of the captured query window. A trailing
-    # padded query still occupies a slot in that window.
     if fuse_postprocess:
         lengths, residual = paged_indexer_lengths(visible)
     else:
-        offsets = torch.arange(queries - 1, -1, -1, device=visible.device)
-        right_edge = (visible + offsets).masked_fill(visible < 0, 0).amax(dim=1)
+        right_edge = _indexpool_right_edge(visible)
         lengths = (right_edge // ratio).to(torch.int32).clamp_min(budget + 1)
         residual = (right_edge % ratio).to(torch.int32) if ratio != 1 else None
     metadata_op = ops.quant_lightning_indexer_metadata if quantized else ops.lightning_indexer_metadata
@@ -479,10 +482,11 @@ def _prepare_indexpool_geometry(
     quotient = position >> LOG2_RATIO
     tl.store(cutoff + index, quotient, index < ROWS)
     if tl.program_id(0) == 0:
-        last_position = tl.load(visible + (ROWS - 1) * STRIDE)
-        last_cutoff = (last_position >> LOG2_RATIO).to(tl.int32)
-        tl.store(used, tl.maximum(last_cutoff, MIN_USED))
-        tl.store(residual, (last_position & (RATIO - 1)).to(tl.int32))
+        # This kernel runs one block for the entire query window.
+        right_edge = tl.max(tl.where((index < ROWS) & (position >= 0), position + ROWS - 1 - index, 0), axis=0)
+        used_groups = (right_edge >> LOG2_RATIO).to(tl.int32)
+        tl.store(used, tl.maximum(used_groups, MIN_USED))
+        tl.store(residual, (right_edge & (RATIO - 1)).to(tl.int32))
         tl.store(offsets + lane, lane.to(tl.int64), lane < RATIO)
 
 
@@ -514,8 +518,9 @@ def _indexpool_selection_geometry(visible):
         )
         return used, residual, cutoff, offsets
     cutoff = visible // _SELECTION_RATIO
-    used = cutoff[-1:].to(torch.int32).clamp_min(_SELECTION_BUDGET + 1)
-    residual = (visible[-1:] % _SELECTION_RATIO).to(torch.int32)
+    right_edge = _indexpool_right_edge(visible).reshape(1)
+    used = (right_edge // _SELECTION_RATIO).to(torch.int32).clamp_min(_SELECTION_BUDGET + 1)
+    residual = (right_edge % _SELECTION_RATIO).to(torch.int32)
     offsets = torch.arange(_SELECTION_RATIO, device=visible.device)
     return used, residual, cutoff, offsets
 

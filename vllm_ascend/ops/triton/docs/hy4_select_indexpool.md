@@ -35,6 +35,23 @@ The table groups parameters shared by the interfaces above; a parameter belongs 
 
 Production fixed geometry is 16 heads, D=128, ratio=4 and budget=511. Native batch/query support is constrained by the wrapper and caller tiling; do not infer unrestricted B/Q support from the tensor dimensions. BF16 and quantized pages use distinct native paths and scale requirements. Partial groups are masked before top-k and expanded afterward. Unsupported native eligibility retains the existing caller path. Selection state must match the same geometry and device inputs used at replay.
 
+### Padded query windows
+
+The native selector aligns the query window to the right edge of the
+available keys. For a captured window of `Q` slots, each live slot `i`
+contributes `visible[i] + Q - 1 - i` to the right edge. Take the maximum
+over live slots in each request, or zero if every slot is padding.
+A negative position marks an inactive slot. The slot still counts towards
+the captured width.
+
+For example, the six slots `[4090, 4091, 4092, 4093, -1, -1]` give a
+right edge of 4095. Both the contiguous and paged selectors use
+`seqused_k = max(right_edge // 4, 512)` and
+`cmp_residual_k = right_edge % 4` for the fixed geometry. Each query's
+causal cutoff still uses its own `visible[i] // 4`. With this layout, the
+[bounded cache reader](hy4_indexpool_cache.md#decode-scratch-buffer)
+must initialize all key rows that the selector can access.
+
 ### JIT specialization and graph lifetime
 
 | Kernel/helper | Explicit compile-time arguments | Decorator controls |
@@ -48,19 +65,23 @@ Production fixed geometry is 16 heads, D=128, ratio=4 and budget=511. Native bat
 | `_expand_paged_indexer_groups` | `QUERIES`, `VISIBLE_ROW_STRIDE`, `VISIBLE_COLUMN_STRIDE`, `BUDGET`, `RATIO`, `LOG2_RATIO`, `SENTINEL`, `WIDTH`, `BLOCK` | `triton.jit` |
 | `_prepare_indexpool_geometry` | `ROWS`, `STRIDE`, `BLOCK`, `LOG2_RATIO`, `RATIO`, `MIN_USED` | `triton.jit` |
 
-Tensor pointer dtypes, optional-Tensor presence and effective compiler options also contribute to compilation. Runtime scalar alignment/value classes retain Triton's normal behavior unless explicitly suppressed by the decorators above. A grid change alone is not a new specialization; dimensions/strides passed as constexpr are. Source/compiler changes invalidate old cached artifacts. N/A for observed cold-compile counts: no new measurement was made for this documentation patch.
+Tensor pointer dtypes, optional-Tensor presence and effective compiler options also contribute to compilation. Runtime scalar alignment/value classes retain Triton's normal behavior unless explicitly suppressed by the decorators above. A grid change alone is not a new specialization; dimensions/strides passed as constexpr are. Source/compiler changes invalidate old cached artifacts. The active positions and padding mask are device data. Changing the captured query width or strides can require a new specialization.
 
 There is no new standalone warmup registration in this file. Use the same public wrapper during dummy/capture and runtime execution, preserving the selected branch, layout and persistent buffers. An eager allocation is not by itself evidence that arbitrary changed shapes or addresses are safe during replay.
 
 ## Origin and Differences
 
 - **Origin**: The existing HY4 adaptation split from #24524 and the retained target operator implementation described in [the integration overview](hy4_flash_cache.md). Upstream HY4 reference mathematics are reused where imported by the source; internal helpers and CANN composition remain Ascend-specific.
-- **Differences**: The interfaces and constraints above describe the existing implementation, not a replacement kernel. This patch changes documentation only. No arithmetic, dispatch guard, allocation, JIT key, launch option, dtype, mutation or output layout is changed.
+- **Differences**: Contiguous selection and the paged tensor fallback now use the same right-edge calculation as the paged Triton path, including when the final query slots are padded.
 - **Temporary override/removal**: N/A; these model-owned wrappers are not entries replacing an upstream Triton symbol. Follow the model integration retirement plan if a matching upstream implementation becomes reusable.
 
 ## Test Cases
 
-The existing [NPU test](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_select_indexpool.py) exercises the corresponding public wrapper/composition. Integer IDs, masks and raw copies require exact comparisons; floating arithmetic uses that test's independent reference and explicit tolerance. This documentation patch does not add or claim a new hardware run.
+The [NPU tests](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_select_indexpool.py)
+compare the contiguous geometry with the tensor reference for both INT32 and
+INT64 positions, with 0, 1, 2, 5 or 6 padded slots in a six-slot window.
+The buffer reuse test checks the resulting sparse token IDs against a
+reference with strictly ordered key scores.
 
 ```bash
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_select_indexpool.py
@@ -72,4 +93,4 @@ Host/model regression entry:
 TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -sv tests/ut/models/test_hy_v4_flash.py
 ```
 
-Model accuracy, throughput and ITL: N/A for this documentation change. Operator/CPU checks do not establish an end-to-end score or a performance improvement. Retained integration evidence and its scope are described in [the overview](hy4_flash_cache.md).
+These operator checks cover selection geometry and token IDs. Model accuracy, throughput and ITL require separate evaluation. Retained integration evidence and its scope are described in [the overview](hy4_flash_cache.md).

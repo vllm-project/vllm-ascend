@@ -39,6 +39,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_trans
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import (
     StoreLayerLoadTask,
     StoreLayerTask,
+    sliding_window_pages,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import KeyMetadata, block_hash_to_str
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_io import (
@@ -47,6 +48,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_io import (
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_layout import RequestStateLayout, SharedPoolLayout
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_mtp import draft_block_digest, transfers_mtp_cache
+from vllm_ascend.models.hy_v4_flash.config import is_hy4_packed_cache
 from vllm_ascend.utils import speculator_uses_target_hidden_states
 
 
@@ -161,7 +163,17 @@ def validate_shared_pool(config, cache_config, *, worker=True):
     modules = getattr(getattr(config, "compilation_config", None), "static_forward_context", {})
     draft_names = shared_draft_names(cache_config, modules)
     speculative = getattr(config, "speculative_config", None)
-    if speculative is not None and speculator_uses_target_hidden_states(speculative):
+    # HY4 DFly attends to the target's packed pages and owns no draft KV.
+    reuses_target = (
+        getattr(speculative, "method", None) == "dfly"
+        and not draft_names
+        and all(
+            is_hy4_packed_cache(spec)
+            for group in cache_config.kv_cache_groups
+            for spec in get_group_layer_layouts(group).values()
+        )
+    )
+    if speculative is not None and not reuses_target and speculator_uses_target_hidden_states(speculative):
         if (
             not draft_names
             or not any(target_group_specs(group, draft_names) for group in cache_config.kv_cache_groups)
@@ -576,6 +588,12 @@ class SharedPoolTransfer:
                 # historical checkpoints is unnecessary and their allocator
                 # slots may already be null in align mode.
                 first = max(first, last - 1)
+            retained = getattr(layout, "retained_tokens", 0)
+            window_start = 0
+            if retained:
+                window_start = sliding_window_pages(last * layout.chunk_size, retained, layout.chunk_size).start
+                if not writing:
+                    first = max(first, window_start)
             indices = range(first, last)
             for index in sorted(set(indices).union(checkpoints)) if checkpoints else indices:
                 end = (index + 1) * layout.chunk_size
@@ -588,8 +606,11 @@ class SharedPoolTransfer:
                     block = blocks[index]
                 if hash_index >= len(request.block_hashes):
                     raise ValueError("Shared object has no committed prefix hash")
-                if block == NULL_BLOCK_ID:
-                    if layout.state and writing:
+                if block <= NULL_BLOCK_ID:
+                    if writing and block == NULL_BLOCK_ID and index < window_start:
+                        # The sliding manager already freed this historical page.
+                        continue
+                    if layout.state and writing and block == NULL_BLOCK_ID:
                         # Align mode retains only materialized checkpoints.
                         # A null historical slot must never be published using
                         # the bytes of the current live state.
@@ -960,7 +981,12 @@ class SharedPoolTransfer:
             first_miss = hits.index(False) if False in hits else len(hits)
             return first_miss * layout.chunk_size // alignment * alignment
 
-        attention = [(layout, draft) for layout, draft in layouts if not layout.state]
+        windows = [(layout, draft) for layout, draft in layouts if getattr(layout, "retained_tokens", 0)]
+        attention = [
+            (layout, draft)
+            for layout, draft in layouts
+            if not layout.state and not getattr(layout, "retained_tokens", 0)
+        ]
         if self._lookup_executor is None or len(attention) < 2:
             for layout, draft in attention:
                 upper = attention_bound(layout, draft, upper)
@@ -974,8 +1000,27 @@ class SharedPoolTransfer:
         # Recurrent checkpoints are sparse and only the chosen boundary will
         # be loaded. Probe candidates newest first without scanning history.
         checkpoints = [(layout, draft) for layout, draft in layouts if layout.state]
+        # Sliding layers require the live suffix at the same boundary as
+        # full attention. Avoid probing the same pages on overlapping retries.
+        window_hits = {}
+
+        def window_ready(layout, draft, end):
+            pages = sliding_window_pages(end, layout.retained_tokens, layout.chunk_size)
+            keys = []
+            for index in range(pages.start, pages.stop):
+                page_keys = block_keys(layout, draft, (index + 1) * layout.chunk_size)
+                if not page_keys:
+                    return False
+                keys.extend(page_keys)
+            missing = [key for key in keys if key not in window_hits]
+            if missing:
+                window_hits.update(zip(missing, self.io.batch_is_exist(missing), strict=True))
+            return all(window_hits[key] for key in keys)
+
         for end in range(upper, 0, -alignment):
-            if all(readable(layout, draft, end) for layout, draft in checkpoints):
+            if all(readable(layout, draft, end) for layout, draft in checkpoints) and all(
+                window_ready(layout, draft, end) for layout, draft in windows
+            ):
                 return end
         return 0
 

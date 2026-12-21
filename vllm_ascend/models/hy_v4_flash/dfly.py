@@ -20,8 +20,9 @@ from vllm.models.hy_v4.nvidia.dfly import (
 )
 from vllm.transformers_utils.configs.hy_v4 import HYV4Config
 
-from vllm_ascend.device.device_config import get_ascend_device_type, is_950
+from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.models.hy_v4_flash.config import uses_decode_fusions
 from vllm_ascend.models.hy_v4_flash.dfly_attention import FP8, DFlyAttention, get_mxfp8_scale_alg
 from vllm_ascend.ops.triton.hy_v4_flash.gated_residual import gated_residual
 from vllm_ascend.ops.triton.linearnorm.fused_eh_norm import fused_eh_norm
@@ -149,8 +150,7 @@ class FlashDFlyDraft(nn.Module):
         self._lm_head: ref[nn.Module] | None = None
         self.logits_processor = AscendLogitsProcessor(config.vocab_size)
         self.logits_processor.use_all_gather = True
-        transfer = vllm_config.kv_transfer_config
-        if is_950() and (transfer is None or transfer.kv_role != "kv_producer"):
+        if uses_decode_fusions(vllm_config):
             self.logits_processor.projection_hook = project_fp32_lm_head
         self.ffn_width: int | None = None
 
