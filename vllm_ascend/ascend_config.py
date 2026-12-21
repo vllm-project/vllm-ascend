@@ -1414,11 +1414,24 @@ class AscendConfig:
             )
 
     def _validate_sparse_sfa_fp4_cache(self, vllm_config: VllmConfig) -> None:
-        if not self.enable_sparse_sfa_fp4:
+        cache_config = getattr(vllm_config, "cache_config", None)
+        if getattr(cache_config, "cache_dtype", None) != "fp4":
             return
-        from vllm_ascend.device.hardware_profile import WeightFormat, get_current_hardware_profile
+        if not self.enable_sparse_sfa_fp4:
+            raise ValueError(
+                "--kv-cache-dtype fp4 requires a sparse-attention MLA model with an SFA or kpool indexer."
+            )
+        from vllm_ascend.device.hardware_profile import (
+            DeviceAdaptorFamily,
+            WeightFormat,
+            get_current_hardware_profile,
+        )
 
-        if not get_current_hardware_profile().supports_weight_format(WeightFormat.FP4):
+        hardware_profile = get_current_hardware_profile()
+        if (
+            hardware_profile.device_adaptor_family != DeviceAdaptorFamily.FP8_OPTIMIZED
+            or not hardware_profile.supports_weight_format(WeightFormat.FP4)
+        ):
             raise NotImplementedError(
                 "--kv-cache-dtype fp4 requires the packed FP4 SFA operator, which is not supported by "
                 "the current hardware profile."

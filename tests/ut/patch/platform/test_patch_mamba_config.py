@@ -28,6 +28,7 @@ from vllm.model_executor.models.config import (
 from vllm.platforms.interface import Platform
 from vllm.utils.torch_utils import get_dtype_size
 
+from vllm_ascend.attention.indexer_kpool import AscendIndexerKPoolBackend
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend
 from vllm_ascend.attention.utils import get_sfa_fp4_packed_head_dim, get_sfa_qsfa_packed_head_dim
 from vllm_ascend.core import kv_cache_dtype_handlers  # noqa: F401
@@ -251,6 +252,13 @@ def test_backend_alignment_preserves_kpool_fp4_page_geometry(prefix_caching):
     # One packed FP4 row is 256 payload bytes plus 32 bf16 group scales.
     fp4_row_bytes = get_sfa_fp4_packed_head_dim(512)
     assert fp4_row_bytes == 320
+    if not vllm_version_is("0.35.0"):
+        from vllm.v1.kv_cache_interface import MLAAttentionSpec
+
+        forwarded = AscendIndexerKPoolBackend.customize_spec(
+            MLAAttentionSpec(block_size=1, num_kv_heads=1, head_size=512, dtype=torch.uint8, cache_dtype_str="fp4")
+        )
+        assert forwarded.state_content_bytes == fp4_row_bytes
     mamba_shapes = ((8, 24576), (64, 128, 128))
     mamba_dtypes = (torch.bfloat16, torch.float32)
     model_cls = SimpleNamespace(
@@ -260,7 +268,7 @@ def test_backend_alignment_preserves_kpool_fp4_page_geometry(prefix_caching):
     backend = SimpleNamespace(
         get_preferred_block_size=lambda _default: 128,
         get_supported_kernel_block_sizes=lambda: [128],
-        customize_spec=AscendSFABackend.customize_spec,
+        customize_spec=AscendIndexerKPoolBackend.customize_spec,
     )
     config.compilation_config = SimpleNamespace(static_forward_context={})
 
