@@ -103,7 +103,23 @@ __simt_callee__ inline int lookup(__ubuf__ int* keys, int key, int size, int mas
 }
 
 template<bool kBlock128>
-__simt_callee__ inline int attention_row(int id, int blk, int attn_blk_stride, int64_t attn_cap) {
+__simt_callee__ inline int64_t page_to_row64(int page, int blk, int off) {
+    if constexpr (kBlock128) {
+        return (int64_t(page) << 7) + off;
+    } else {
+        return int64_t(page) * blk + off;
+    }
+}
+
+template<bool kBlock128>
+__simt_callee__ inline int hot_physical_row(int blk, int blk_size, int off) {
+    if (blk < 0) return -1;
+    const int64_t row = page_to_row64<kBlock128>(blk, blk_size, off);
+    return row <= INT32_MAX ? int(row) : -1;
+}
+
+template<bool kBlock128>
+__simt_callee__ inline int attention_row(int id, int blk, int64_t attn_blk_stride, int64_t attn_limit) {
     // Widen before multiplying: a later int64 addition cannot fix overflow.
     int64_t mapped = -1;
     if (id >= 0) {
@@ -113,7 +129,25 @@ __simt_callee__ inline int attention_row(int id, int blk, int attn_blk_stride, i
             mapped = int64_t(id / blk) * attn_blk_stride + (id % blk);
         }
     }
-    return mapped >= 0 && mapped < attn_cap ? int(mapped) : -1;
+    return mapped >= 0 && mapped < attn_limit ? int(mapped) : -1;
+}
+
+__simt_callee__ inline void clear_failed_request(
+    __gm__ int32_t* output, __gm__ int32_t* attention, __gm__ int32_t* counts,
+    __gm__ int32_t* swap_counts, __gm__ int32_t* errors,
+    int first, int end, int topk, int64_t attn_stride, int64_t counts_stride,
+    int error_code, int tid) {
+    if (tid == 0 && errors) errors[first * 8] = error_code;
+    for (int row = first; row < end; ++row) {
+        if (tid == 0 && swap_counts) swap_counts[row] = 0;
+        if (tid == 0 && counts) counts[int64_t(row) * counts_stride] = 0;
+        __gm__ int32_t* out_row = output + int64_t(row) * topk;
+        __gm__ int32_t* attn_out = attention ? (attention + int64_t(row) * attn_stride) : nullptr;
+        for (int i = tid; i < topk; i += kThreads) {
+            out_row[i] = -1;
+            if (attn_out) attn_out[i] = -1;
+        }
+    }
 }
 
 __simt_callee__ inline void clear_overlap_bitmap(
@@ -147,14 +181,14 @@ __simt_callee__ inline void compact_attention(
     const int topk = kTopk ? kTopk : int(d[33]);
     const int tiles = kTopk ? ((kTopk + 31) / 32) : ((topk + 31) / 32);
     const int blk = kBlock128 ? 128 : int(d[48]);
-    const int attn_blk_stride = int(d[51]);
+    const int64_t attn_blk_stride = int64_t(d[51]);
     const int64_t attn_cap = int64_t(d[55]);
     auto physical = (__gm__ int32_t*)d[8];
     auto attention = (__gm__ int32_t*)d[9];
     auto plan = (__gm__ int32_t*)d[10];
     auto counts = (__gm__ int32_t*)d[11];
     const int64_t source_row = int64_t(row) * topk;
-    const int64_t target_row = int64_t(row) * d[50];
+    const int64_t target_row = int64_t(row) * int64_t(d[50]);
     const int64_t plan_row = int64_t(row) * (topk + kOverlapBitmapSuffix);
     __ubuf__ int* values = scratch;
     __ubuf__ int* refills = values + topk;
@@ -242,14 +276,13 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
     const int hash_mask = hash_size - 1;
     const int64_t attn_cap = int64_t(d[55]);
     const bool compact = attn_cap != 0;
-    const int attn_stride = int(d[50]);
-    const int attn_blk_stride = int(d[51]);
-    const int counts_stride = int(d[52]);
+    const int64_t attn_limit = compact ? attn_cap : (int64_t(INT32_MAX) + 1);
+    const int64_t attn_stride = int64_t(d[50]);
+    const int64_t attn_blk_stride = int64_t(d[51]);
+    const int64_t counts_stride = int64_t(d[52]);
     const int64_t host_rows = int64_t(d[35]);
-    const int logical_stride = int(d[36]);
+    const int64_t logical_stride = int64_t(d[36]);
     const int resolved_stride = kOverlap ? topk + kOverlapBitmapSuffix : topk;
-    // A wrapped page product could turn a bad plan into a valid KV reference.
-    using Row = std::conditional_t<kOverlap, int64_t, int>;
     const int valid_rows = num_valid_rows ? minimum(rows, maximum(0, num_valid_rows[0])) : rows;
 
     if (first >= valid_rows) {
@@ -276,9 +309,9 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
     const int res_cols = int(d[44]);
     const int64_t res_null = int64_t(d[47]);
     const __gm__ int32_t* src_row = (source && state_valid && request >= 0 && request < int(d[39]))
-        ? (source + int64_t(request) * int(d[41])) : nullptr;
+        ? (source + int64_t(request) * int64_t(d[41])) : nullptr;
     const __gm__ int32_t* res_row = (resident && state_valid && state < int(d[43]))
-        ? (resident + int64_t(state) * int(d[45])) : nullptr;
+        ? (resident + int64_t(state) * int64_t(d[45])) : nullptr;
 
     // Source/Resident tables are immutable for this invocation. A complete
     // device-table proof lets every AIV translate its own row independently;
@@ -317,35 +350,35 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
                 for (int i = tid; i < topk; i += kThreads) {
                     const int token = log_row[i];
                     int host = -1;
-                    Row device = -1;
+                    int64_t device = -1;
                     if (token >= 0) {
                         const int col = token >> 7;
                         const int off = token & 127;
                         const int host_page = col < src_cols ? src_row[col] : 0;
                         if (!kOverlap && host_page > 0) {
-                            const int64_t host64 = (int64_t(host_page) << 7) + off;
+                            const int64_t host64 = page_to_row64<true>(host_page, 128, off);
                             if (host64 >= 0 && host64 < host_rows) host = int(host64);
                         }
                         if (col < res_cols) {
                             const int page = res_row[col];
-                            if (page >= 0 && int64_t(page) != res_null) device = (Row(page) << 7) + off;
+                            if (page >= 0 && int64_t(page) != res_null) device = page_to_row64<true>(page, 128, off);
                         }
                     }
                     if constexpr (kOverlap) {
                         if (device > INT32_MAX) __trap();
                     }
+                    const int device32 = (device >= 0 && device <= INT32_MAX) ? int(device) : -1;
                     const int64_t index = int64_t(first) * topk + i;
-                    output[index] = int(device);
-                    const int mapped = compact ? attention_row<true>(int(device), 128, attn_blk_stride, attn_cap) :
-                        (device >= 0 ? (int(device) >> 7) * attn_blk_stride + (int(device) & 127) : -1);
+                    output[index] = device32;
+                    const int mapped = attention_row<true>(device32, 128, attn_blk_stride, attn_limit);
                     if constexpr (kOverlap) {
-                        if (device >= 0 && mapped < 0) __trap();
+                        if (device32 >= 0 && mapped < 0) __trap();
                     }
                     attn_out[i] = mapped;
                     attention_invalid |= mapped < 0;
                     if (resolved) resolved[int64_t(first) * resolved_stride + i] = kOverlap ? -1 : host;
                     store_miss(d, index, 0);
-                    valid_count += device >= 0 || host >= 0;
+                    valid_count += device32 >= 0 || host >= 0;
                 }
                 if (compact) {
                     if (attention_invalid) asc_atomic_or(scratch + kError, 1);
@@ -396,31 +429,31 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
         int valid_count = 0;
         for (int i = tid; i < topk; i += kThreads) {
             const int token = log_row[i];
-            Row host = token;
-            Row device = -1;
+            int64_t host = token;
+            int64_t device = -1;
             if (source) {
                 if constexpr (kBlock128) {
                     const int col = token >= 0 ? (token >> 7) : -1;
                     const int off = token & 127;
                     const bool valid_src = src_row && token >= 0 && col < src_cols;
                     const int page_s = valid_src ? src_row[col] : 0;
-                    const int64_t host64 = valid_src && page_s > 0 ? (int64_t(page_s) << 7) + off : -1;
-                    host = kOverlap ? host64 : ((host64 >= 0 && host64 < host_rows) ? int(host64) : -1);
+                    host = valid_src && page_s > 0 ? page_to_row64<true>(page_s, 128, off) : -1;
                     if (resident && res_row && token >= 0 && col < res_cols) {
                         const int page_r = res_row[col];
-                        if (page_r >= 0 && int64_t(page_r) != res_null) device = (Row(page_r) << 7) + off;
+                        if (page_r >= 0 && int64_t(page_r) != res_null) device = page_to_row64<true>(page_r, 128, off);
                     }
                 } else {
                     int col = token >= 0 ? token / src_blk : -1;
-                    bool valid = src_row && token >= 0 && col < src_cols;
-                    int page = valid ? src_row[col] : 0;
-                    const int64_t host64 = valid && page > 0 ? int64_t(page) * src_blk + token % src_blk : -1;
-                    host = kOverlap ? host64 : ((host64 >= 0 && host64 < host_rows) ? int(host64) : -1);
+                    const bool valid = src_row && token >= 0 && col < src_cols;
+                    const int page_s = valid ? src_row[col] : 0;
+                    host = valid && page_s > 0 ? page_to_row64<false>(page_s, src_blk, token % src_blk) : -1;
                     if (resident) {
                         col = token >= 0 ? token / res_blk : -1;
                         if (res_row && token >= 0 && col < res_cols) {
-                            page = res_row[col];
-                            if (page >= 0 && int64_t(page) != res_null) device = Row(page) * res_blk + token % res_blk;
+                            const int page_r = res_row[col];
+                            if (page_r >= 0 && int64_t(page_r) != res_null) {
+                                device = page_to_row64<false>(page_r, res_blk, token % res_blk);
+                            }
                         }
                     }
                 }
@@ -436,13 +469,13 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
                     __trap();
                 }
             }
-            if (!state_valid || host < 0 || int64_t(host) >= host_rows) host = -1;
-            if (!state_valid) device = -1;
-            out_row[i] = int(device);
-            if (resv_row) resv_row[i] = int(host);
+            const int host32 = (state_valid && host >= 0 && host < host_rows) ? int(host) : -1;
+            const int device32 = (state_valid && device >= 0 && device <= INT32_MAX) ? int(device) : -1;
+            out_row[i] = device32;
+            if (resv_row) resv_row[i] = host32;
             store_miss(d, int64_t(row) * topk + i, 0);
-            valid_count += device >= 0 || host >= 0;
-            if (device < 0 && host >= 0) ++cold_references;
+            valid_count += device32 >= 0 || host32 >= 0;
+            if (device32 < 0 && host32 >= 0) ++cold_references;
         }
         if (counts && !compact) {
             prefix(valid_count, sums, tid);
@@ -470,12 +503,7 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
                 __gm__ int32_t* attn_out = attention + int64_t(row) * attn_stride;
                 const __gm__ int32_t* phys_row = output + int64_t(row) * topk;
                 for (int i = tid; i < topk; i += kThreads) {
-                    const int value = phys_row[i];
-                    if constexpr (kBlock128) {
-                        attn_out[i] = value >= 0 ? (value >> 7) * attn_blk_stride + (value & 127) : -1;
-                    } else {
-                        attn_out[i] = value >= 0 ? (value / hot_blk) * attn_blk_stride + (value % hot_blk) : -1;
-                    }
+                    attn_out[i] = attention_row<kBlock128>(phys_row[i], hot_blk, attn_blk_stride, attn_limit);
                 }
             }
         }
@@ -523,31 +551,14 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
 
     if (sums[kError]) {
         if constexpr (kOverlap) __trap();
-        if (tid == 0 && errors) errors[first * 8] = -1;
-        if (compact) asc_syncthreads();
-        for (int row = first; row < end; ++row) {
-            if (tid == 0 && swap_counts) swap_counts[row] = 0;
-            if (compact) {
-                compact_attention<kBlock128, kTopk>(d, scratch, row);
-            } else if (attention) {
-                __gm__ int32_t* attn_out = attention + int64_t(row) * attn_stride;
-                const __gm__ int32_t* phys_row = output + int64_t(row) * topk;
-                for (int i = tid; i < topk; i += kThreads) {
-                    const int value = phys_row[i];
-                    if constexpr (kBlock128) {
-                        attn_out[i] = value >= 0 ? (value >> 7) * attn_blk_stride + (value & 127) : -1;
-                    } else {
-                        attn_out[i] = value >= 0 ? (value / hot_blk) * attn_blk_stride + (value % hot_blk) : -1;
-                    }
-                }
-            }
-        }
+        clear_failed_request(output, attention, counts, swap_counts, errors, first, end, topk,
+                             attn_stride, counts_stride, -1, tid);
         return;
     }
 
     const __gm__ int32_t* dgi_row = dgi + int64_t(state) * hot;
     __gm__ int16_t* lru_row = lru + int64_t(state) * hot;
-    const __gm__ int32_t* hot_table_row = table + int64_t(request) * int(d[49]);
+    const __gm__ int32_t* hot_table_row = table + int64_t(request) * int64_t(d[49]);
 
     // Publish all hits before choosing ANY eviction. Duplicate cached host IDs
     // protect every copy; the minimum slot is selected, matching sorted keys.
@@ -564,11 +575,14 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
     // Compute all warp hit masks first, then scan the tile counts once.
     // Preserve the exact stable LRU order while avoiding one block scan per
     // 512-slot tile.
+    bool invalid_lru = false;
     for (int base = 0; base < hot; base += kThreads) {
         const int p = base + tid;
         if constexpr (kHot > 0 && (kHot % kThreads) == 0) {
             const int slot = int(lru_row[p]);
-            const bool member = slot >= 0 && slot < hot && temp[slot] != 0;
+            const bool valid_slot = slot >= 0 && slot < hot;
+            invalid_lru |= !valid_slot;
+            const bool member = valid_slot && temp[slot] != 0;
             const uint32_t mask = asc_ballot(int(member));
             if ((tid & 31) == 0) {
                 masks[p >> 5] = mask;
@@ -576,15 +590,23 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
             }
         } else {
             const int slot = p < hot ? int(lru_row[p]) : -1;
-            const bool member = slot >= 0 && slot < hot && temp[slot] != 0;
-            const uint32_t mask = asc_ballot(int(p < hot && member));
+            const bool valid_slot = p >= hot || (slot >= 0 && slot < hot);
+            invalid_lru |= !valid_slot;
+            const bool member = p < hot && slot >= 0 && slot < hot && temp[slot] != 0;
+            const uint32_t mask = asc_ballot(int(member));
             if ((tid & 31) == 0 && p < hot) {
                 masks[p >> 5] = mask;
                 offsets[p >> 5] = __popc(mask);
             }
         }
     }
+    if (!kOverlap && asc_ballot(int(invalid_lru)) != 0 && (tid & 31) == 0) asc_atomic_or(sums + kError, 1);
     asc_syncthreads();
+    if (!kOverlap && sums[kError]) {
+        clear_failed_request(output, attention, counts, swap_counts, errors, first, end, topk,
+                             attn_stride, counts_stride, -1, tid);
+        return;
+    }
 
     const int tiles = kHot ? ((kHot + 31) / 32) : ((hot + 31) / 32);
     int hit_count;
@@ -642,17 +664,8 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
     asc_syncthreads();
 
     if (!kOverlap && (hit_count + total_misses > int(d[53]) || total_misses > hot - hit_count)) {
-        if (tid == 0 && errors) errors[first * 8] = hit_count + total_misses;
-        for (int row = first; row < end; ++row) {
-            if (tid == 0 && swap_counts) swap_counts[row] = 0;
-            if (tid == 0 && counts) counts[int64_t(row) * counts_stride] = 0;
-            __gm__ int32_t* out_row = output + int64_t(row) * topk;
-            __gm__ int32_t* attn_out = attention ? (attention + int64_t(row) * attn_stride) : nullptr;
-            for (int i = tid; i < topk; i += kThreads) {
-                out_row[i] = -1;
-                if (attn_out) attn_out[i] = -1;
-            }
-        }
+        clear_failed_request(output, attention, counts, swap_counts, errors, first, end, topk,
+                             attn_stride, counts_stride, hit_count + total_misses, tid);
         return;
     }
 
@@ -700,14 +713,8 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
                 const int host = resolved[plan_index];
                 const int h = lookup<kPow2Hash>(keys, host, hash_size, hash_mask);
                 const int slot = temp[hot - 1 - rank];
-                int physical;
-                if constexpr (kBlock128) {
-                    const int blk = hot_table_row[slot >> 7];
-                    physical = (blk << 7) + (slot & 127);
-                } else {
-                    const int blk = hot_table_row[slot / hot_blk];
-                    physical = blk * hot_blk + (slot % hot_blk);
-                }
+                const int blk = hot_table_row[kBlock128 ? (slot >> 7) : (slot / hot_blk)];
+                const int physical = hot_physical_row<kBlock128>(blk, hot_blk, kBlock128 ? (slot & 127) : (slot % hot_blk));
                 values[h] = kMiss | slot;
                 dgi[int64_t(state) * hot + slot] = host;
                 // The temporary negative ID marks the one reference which
@@ -736,14 +743,8 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
             const int tile_misses = sums[kTotal];
             if (miss) {
                 const int slot = temp[hot - 1 - rank];
-                int physical;
-                if constexpr (kBlock128) {
-                    const int blk = hot_table_row[slot >> 7];
-                    physical = (blk << 7) + (slot & 127);
-                } else {
-                    const int blk = hot_table_row[slot / hot_blk];
-                    physical = blk * hot_blk + (slot % hot_blk);
-                }
+                const int blk = hot_table_row[kBlock128 ? (slot >> 7) : (slot / hot_blk)];
+                const int physical = hot_physical_row<kBlock128>(blk, hot_blk, kBlock128 ? (slot & 127) : (slot % hot_blk));
                 values[h] = kMiss | slot;
                 dgi[int64_t(state) * hot + slot] = host;
                 if constexpr (kOverlap) resolved[plan_index] = -2 - host;
@@ -781,13 +782,8 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
                 const int h = lookup<kPow2Hash>(keys, host, hash_size, hash_mask);
                 const int entry = values[h];
                 const int slot = entry & kSlotMask;
-                if constexpr (kBlock128) {
-                    const int blk = hot_table_row[slot >> 7];
-                    physical = (blk << 7) + (slot & 127);
-                } else {
-                    const int blk = hot_table_row[slot / hot_blk];
-                    physical = blk * hot_blk + (slot % hot_blk);
-                }
+                const int blk = hot_table_row[kBlock128 ? (slot >> 7) : (slot / hot_blk)];
+                physical = hot_physical_row<kBlock128>(blk, hot_blk, kBlock128 ? (slot & 127) : (slot % hot_blk));
                 if constexpr (kOverlap) {
                     if (entry >= 0 && (entry & kMiss)) plan = writer ? host : -2 - host;
                 }
@@ -795,14 +791,7 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
             if constexpr (kOverlap) resv_row[i] = plan;
             out_row[i] = physical;
             if (attn_out) {
-                int mapped;
-                if (compact) {
-                    mapped = attention_row<kBlock128>(physical, hot_blk, attn_blk_stride, attn_cap);
-                } else if constexpr (kBlock128) {
-                    mapped = physical >= 0 ? (physical >> 7) * attn_blk_stride + (physical & 127) : -1;
-                } else {
-                    mapped = physical >= 0 ? (physical / hot_blk) * attn_blk_stride + (physical % hot_blk) : -1;
-                }
+                const int mapped = attention_row<kBlock128>(physical, hot_blk, attn_blk_stride, attn_limit);
                 attn_out[i] = mapped;
                 attention_invalid |= mapped < 0;
             }
