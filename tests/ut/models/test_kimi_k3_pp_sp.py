@@ -254,6 +254,7 @@ def runtime(monkeypatch):
         "cdiv": lambda a, b: (a + b - 1) // b,
         "_use_attn_res_prefill_cache": lambda: False,
         "envs": SimpleNamespace(VLLM_MOE_SKIP_PADDING=True),
+        "logger": logging.getLogger(__name__),
         "is_forward_context_available": lambda: True,
         "get_forward_context": lambda: context.forward,
         "get_pp_group": lambda: context.pp,
@@ -603,16 +604,19 @@ def build_aux_model(runtime, stage, spec_config):
 
 
 @pytest.mark.parametrize("stage", range(4))
+@pytest.mark.parametrize("enabled", [False, True])
 @pytest.mark.parametrize(
-    "draft_type,draft_arch,materialized",
+    "draft_type,draft_arch",
     [
-        ("qwen3", "DSparkDraftModel", True),
-        ("qwen3", "Qwen3DSparkModel", True),
-        ("kimi_k3", "K3DSparkModel", False),
-        (None, None, False),
+        ("qwen3", "DSparkDraftModel"),
+        ("qwen3", "Qwen3DSparkModel"),
+        ("speculators", "Qwen3DSparkModel"),
+        ("k3_dspark", "K3DSparkModel"),
+        (None, None),
     ],
 )
-def test_aux_contract_selected_before_draft_load(runtime, stage, draft_type, draft_arch, materialized):
+def test_aux_contract_selected_before_draft_load(runtime, stage, draft_type, draft_arch, enabled):
+    runtime[0]["envs"].VLLM_KIMI_K3_AUX_ATTN_RES_STREAM = enabled
     spec_config = (
         SimpleNamespace(
             method="dspark",
@@ -624,7 +628,7 @@ def test_aux_contract_selected_before_draft_load(runtime, stage, draft_type, dra
         else None
     )
     model = build_aux_model(runtime, stage, spec_config)
-    assert model.dspark_aux_capture_materialized is materialized
+    assert model.dspark_aux_capture_materialized is (enabled and spec_config is not None)
     assert model.use_sequence_parallel is True
 
 
@@ -643,6 +647,7 @@ def test_dflash_pp_aux_stream_and_embedding(runtime, monkeypatch, stage, stream,
 
     namespace, context = runtime
     monkeypatch.setattr(parallel_state, "get_pp_group", lambda: context.pp)
+    namespace["envs"].VLLM_KIMI_K3_AUX_ATTN_RES_STREAM = not materialized
     namespace["spec_decode_needs_target_embed"] = spec_decode_needs_target_embed
     draft_hf = SimpleNamespace()
     if stream is not None:

@@ -25,6 +25,7 @@ from vllm.distributed import (
 )
 from vllm.distributed.parallel_state import GroupCoordinator, model_parallel_is_initialized
 from vllm.forward_context import get_forward_context, is_forward_context_available
+from vllm.logger import logger
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEFactory,
     fused_moe_make_expert_params_mapping,
@@ -1200,9 +1201,6 @@ class AscendKimiLinearModel(UpstreamKimiLinearModel):
         "g_proj",
     ]
     packed_modules_mapping["wk_weights_proj"] = ["wk", "weights_proj"]
-    # Legacy Qwen3 GQA DSpark checkpoints consume the materialized input
-    # to each selected Kimi layer. MLA DSpark checkpoints consume the raw
-    # prefix-sum stream used by upstream vLLM, so keep that as the default.
     dspark_aux_capture_materialized = False
 
     def _maybe_add_hidden_state(
@@ -1230,13 +1228,14 @@ class AscendKimiLinearModel(UpstreamKimiLinearModel):
         config = vllm_config.model_config.hf_text_config
         self.config = config
         self.vocab_size = config.vocab_size
-        # Only the last PP stage loads the drafter. Select its aux contract
-        # on every stage before upstream reserves receive buffers/relay slots.
+        # Only the last PP stage loads the drafter. Each target stage must
+        # select the stream before reserving receive buffers and relay slots.
         spec_config = vllm_config.speculative_config
         if spec_config is not None and spec_config.method == "dspark":
-            draft_config = spec_config.draft_model_config.hf_config
-            self.dspark_aux_capture_materialized = draft_config.model_type == "qwen3" and any(
-                arch in ("DSparkDraftModel", "Qwen3DSparkModel") for arch in (draft_config.architectures or ())
+            self.dspark_aux_capture_materialized = envs.VLLM_KIMI_K3_AUX_ATTN_RES_STREAM
+            logger.info(
+                "Kimi DSpark auxiliary stream: %s",
+                "attn_res" if self.dspark_aux_capture_materialized else "prefix_only",
             )
         elif spec_config is not None and spec_config.method == "dflash":
             draft_hf_config = getattr(spec_config.draft_model_config, "hf_config", None)
@@ -1697,9 +1696,6 @@ class AscendKimiLinearForCausalLM(UpstreamKimiLinearForCausalLM, KimiMixtureOfEx
                 self.moe_mlp_layers.append(layer.mlp)
         self.extract_moe_parameters()
 
-    def set_dspark_aux_capture_materialized(self, enabled: bool) -> None:
-        self.model.dspark_aux_capture_materialized = enabled
-
     def get_model_state_cls(self):
         """Use the Ascend hybrid state instead of the inherited ROCm one.
 
@@ -1828,6 +1824,3 @@ class AscendKimiK3ForConditionalGeneration(UpstreamKimiK3ForConditionalGeneratio
 
     def get_language_model(self) -> AscendKimiLinearForCausalLM:
         return self.language_model
-
-    def set_dspark_aux_capture_materialized(self, enabled: bool) -> None:
-        self.language_model.set_dspark_aux_capture_materialized(enabled)

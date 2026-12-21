@@ -97,13 +97,13 @@ def test_dspark_without_pcp_reuses_target_sync(monkeypatch):
     assert spec.propose(batch, *[None for _ in range(10)], **{dp_sync_kwarg: target_sync}) == "draft"
 
 
-def make_target():
+def make_target(materialized=False):
     return SimpleNamespace(
         model=SimpleNamespace(
             config=SimpleNamespace(num_hidden_layers=4, hidden_size=4),
             aux_hidden_state_layers=(1, 3),
+            dspark_aux_capture_materialized=materialized,
         ),
-        set_dspark_aux_capture_materialized=MagicMock(),
     )
 
 
@@ -229,8 +229,9 @@ def test_sparse_mla_metadata_bypasses_fia_update(monkeypatch, backend, metadata_
 
 
 @pytest.mark.parametrize("wrapped", [False, True])
-def test_shared_loader_configures_mla_model(monkeypatch, wrapped):
-    spec, target = make_speculator(), make_target()
+@pytest.mark.parametrize("materialized", [False, True])
+def test_shared_loader_preserves_mla_capture(monkeypatch, wrapped, materialized):
+    spec, target = make_speculator(), make_target(materialized)
     config = spec.draft_model_config.hf_config
     draft = make_draft(config)
     draft.post_process = MagicMock()
@@ -242,7 +243,19 @@ def test_shared_loader_configures_mla_model(monkeypatch, wrapped):
     monkeypatch.setattr(DSparkSpeculator, "load_draft_model", load)
     outer = SimpleNamespace(get_language_model=lambda: target) if wrapped else target
     assert spec.load_draft_model(outer, set()) is draft
-    target.set_dspark_aux_capture_materialized.assert_called_once_with(False)
+    assert target.model.dspark_aux_capture_materialized is materialized
+
+
+@pytest.mark.parametrize("missing_backbone", [False, True])
+def test_mla_rejects_target_without_aux_capture(missing_backbone):
+    target = make_target()
+    if missing_backbone:
+        target.model = None
+    else:
+        del target.model.dspark_aux_capture_materialized
+    draft = make_draft(make_speculator().draft_model_config.hf_config)
+    with pytest.raises(ValueError, match="supporting DSpark auxiliary capture"):
+        draft.configure_target_aux_hidden_capture(target)
 
 
 @pytest.mark.parametrize(
@@ -256,7 +269,7 @@ def test_shared_loader_configures_mla_model(monkeypatch, wrapped):
         ("target_hidden_size", 8, "incompatible"),
     ],
 )
-def test_rejects_invalid_raw_contract(field, value, message):
+def test_rejects_invalid_aux_contract(field, value, message):
     spec = make_speculator()
     setattr(spec.draft_model_config.hf_config, field, value)
     draft = make_draft(spec.draft_model_config.hf_config)
