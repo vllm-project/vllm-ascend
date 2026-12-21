@@ -1035,7 +1035,7 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
         --speculative-config '{"method":"mtp","num_speculative_tokens":3,"enforce_eager":false}' \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
-        --additional-config '{"enable_flashcomm1":true,"enable_cpu_binding":true,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":true,"scheduler_config":{"recompute_scheduler_enable":true},"ascend_compilation_config":{"fuse_norm_quant":false,"enable_npugraph_ex":true,"enable_static_kernel":false,"enable_super_kernel":false}}' \
+        --additional-config '{"enable_flashcomm1":true,"enable_cpu_binding":true,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":true,"scheduler_config":{"recompute_scheduler_enable":true},"ascend_compilation_config":{"fuse_norm_quant":false,"enable_npugraph_ex":true,"enable_static_kernel":true,"enable_super_kernel":false}}' \
         --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":33630,"kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":1,"pp_size":2},"decode":{"dp_size":2,"tp_size":1,"pp_size":1}}},{"kv_connector":"AscendStoreConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"qwen4_35b_pool_d","use_layerwise":false,"save_decode_cache":true,"prefill_pp_size":2}}]}}'
     ```
 
@@ -1044,7 +1044,7 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
     - Uses RoCE (`HCCL_INTRA_ROCE_ENABLE=1`) and unsets `ASCEND_ENABLE_USE_FABRIC_MEM`, `ASCEND_GLOBAL_RESOURCE_CONFIG`, and `ASCEND_LOCAL_COMM_RES`.
     - Loads `memcache_hybrid` and `memfabric_hybrid` libraries via `LD_LIBRARY_PATH` and points `MMC_LOCAL_CONFIG_PATH` to `mmc-local.conf`.
     - Prefill enables layerwise pool access (`use_layerwise: true`, `lookup_rpc_port: "qwen4_35b_pool_p"`); Decode writes decode cache back to the pool (`use_layerwise: false`, `save_decode_cache: true`, `prefill_pp_size: 2`, `lookup_rpc_port: "qwen4_35b_pool_d"`), and **both Prefill and Decode enable `--enable-prefix-caching`**.
-    - Leaves `enable_static_kernel` set to `false` on both roles.
+    - Keeps `enable_static_kernel` set to `false` on Prefill and `true` on Decode (matching A3 pooling).
 
     After both APIs are ready, start the A2 MindIE Coordinator (`18510`) and run the verification `curl` commands from [Section 5.2](#52-basic-pd-separation-deployment). This pooling deployment reuses the Section 5.2 A2 API, DP RPC, master, and Coordinator ports (`18511`/`18513`, `19511`/`19513`, `29610`/`29630`, `18510`), so stop the Section 5.2 A2 deployment before starting it.
 
