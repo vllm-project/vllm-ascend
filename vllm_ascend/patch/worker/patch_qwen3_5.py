@@ -139,9 +139,12 @@ def _uses_multimodal_rope(attention: Qwen3NextAttention) -> bool:
 # views. The CANN call is wrapped in a registered custom op with a fake impl
 # so it stays eager at runtime and is NOT inlined into the AOT/CANN graph
 # (direct inlining fails aclnnRmsNorm validation, err 561002). GemmaRMSNorm
-# math == rms(x) * (1 + w), so the fast path passes w1 = 1.0 + weight
-# explicitly. Falls back to the original GemmaRMSNorm path when torch_npu /
-# npu_rms_norm is unavailable, and inside the op on any runtime failure.
+# math is rms(x) * (1 + w.float()) with the offset applied in fp32; the op
+# therefore takes the raw delta weight, computes w1 = 1.0 + w.float() in
+# fp32 and runs npu_rms_norm on an fp32 view (cast back to x.dtype), so
+# small bf16 deltas (e.g. 2**-8) are not rounded away in (1 + w). Falls
+# back to the original GemmaRMSNorm path when torch_npu / npu_rms_norm is
+# unavailable, and inside the op on any runtime failure.
 _rms_norm_logger = logging.getLogger(__name__)
 _fast_rms_norm = None
 try:
@@ -151,13 +154,19 @@ try:
     def _rms_norm_fast(x: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor:
         try:
             _D = x.shape[-1]
-            _y = torch_npu.npu_rms_norm(x.reshape(-1, _D).contiguous(), w, eps)[0]
-            return _y.view(x.shape)
+            _x2 = x.reshape(-1, _D).contiguous()
+            # GemmaRMSNorm applies the learned offset in fp32: w1 = 1.0 + w.float().
+            # Run the norm in fp32 as well so w1 is not rounded back to bf16
+            # (e.g. a bf16 delta of 2**-8 rounds 1 + delta to 1.0 and would
+            # silently drop the offset).
+            _w1 = 1.0 + w.float()
+            _y = torch_npu.npu_rms_norm(_x2.float(), _w1, eps)[0]
+            return _y.to(x.dtype).view(x.shape)
         except Exception:
             _rms_norm_logger.debug("rms_norm_fast falling back to torch reference", exc_info=True)
             _xf = x.float()
             _var = _xf.pow(2).mean(-1, keepdim=True)
-            return (_xf * torch.rsqrt(_var + eps) * w.float()).to(x.dtype)
+            return (_xf * torch.rsqrt(_var + eps) * (1.0 + w.float())).to(x.dtype)
 
     @torch.library.register_fake("_vllm_ascend::rms_norm_fast")
     def _rms_norm_fast_fake(x: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor:
@@ -213,12 +222,12 @@ class AscendQwen3NextAttention(Qwen3NextAttention):
                 _eps = self.config.rms_norm_eps
                 q = _fast_rms_norm(
                     q.view(-1, self.num_heads, self.head_dim),
-                    (1.0 + self.q_norm.weight).to(q.dtype),
+                    self.q_norm.weight,
                     _eps,
                 ).view(-1, self.num_heads * self.head_dim)
                 k = _fast_rms_norm(
                     k.view(-1, self.num_kv_heads, self.head_dim),
-                    (1.0 + self.k_norm.weight).to(k.dtype),
+                    self.k_norm.weight,
                     _eps,
                 ).view(-1, self.num_kv_heads * self.head_dim)
             else:
