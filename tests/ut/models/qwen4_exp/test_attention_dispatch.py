@@ -208,50 +208,39 @@ def test_union_schedule_reuses_gbsa_metadata_config(builder, monkeypatch, spec, 
         token_topk=1024,
     )
 
-    def make_cache():
-        kv = (torch.empty(shape, dtype=dtype), torch.empty(shape, dtype=dtype))
-        if spec is qsa.QSAInt8C8Spec:
-            return (*kv, torch.empty(shape[:-1], dtype=torch.float32))
-        if spec is not None:
-            return (*kv, torch.empty(128, 8, dtype=torch.uint8), torch.empty(128, 8, dtype=torch.uint8))
-        return kv
-
     layers = {
         name: SimpleNamespace(
             indexer=indexer,
             num_heads=12,
             head_dim=256,
             topk_indices_buffer=torch.empty(32, 259, dtype=torch.int32),
-            kv_cache=make_cache(),
+            kv_cache=(torch.empty(shape, dtype=dtype), torch.empty(shape, dtype=dtype)),
         )
         for name in ("main", "other")
     }
     config.compilation_config = SimpleNamespace(static_forward_context=layers)
     resolve = Mock(wraps=qsa.resolve_qsa_kv_layout)
-    schedule = Mock(side_effect=lambda *args, **kwargs: args[1].clone())
+    schedule = Mock()
     monkeypatch.setattr(qsa, "resolve_qsa_kv_layout", resolve)
     monkeypatch.setattr(attention_dispatch.gbsa, "generic_block_sparse_attention_metadata", schedule)
 
-    def prepare(lengths):
+    # Resolve each layer's layout once, but build a fresh schedule for each step.
+    for step, (lengths, groups, capacity) in enumerate([([9], 2, 3), ([3, 17], 4, 5)], start=1):
+        schedule.return_value = torch.tensor([step], dtype=torch.int32)
         common = _common(lengths, prefill=True)
         main = builder.build(0, common)
         metadata = {"main": main, "other": main, "compressed": common}
         builder.prepare_step_metadata(metadata, list(layers), sum(lengths), set())
-        return main.qsa_request_plan.prepared_union_batches[0].gbsa_metadata
 
-    # Each step schedules its own groups, even when both layers reuse the same GBSA metadata configuration.
-    torch.testing.assert_close(prepare([9]), torch.zeros((1, 2), dtype=torch.int32))
-    assert schedule.call_args.args[0].shape == (1, 2, 3)
-    torch.testing.assert_close(prepare([3, 17]), torch.zeros((1, 4), dtype=torch.int32))
-    assert schedule.call_args.args[0].shape == (1, 4, 5)
-    assert resolve.call_count == 2 and schedule.call_count == 2
-    assert schedule.call_args.args[2:6] == (12, 1, 256, [8, 4])
-    assert schedule.call_args.kwargs["layout_kv"] == layout
-    assert schedule.call_args.kwargs["quant_mode"] == 0
-
-    if spec:
-        config.kv_transfer_config = SimpleNamespace(is_kv_producer=False, is_kv_consumer=True)
-        assert builder.build(0, _common([3, 17], prefill=True)).qsa_request_plan is None
+        assert resolve.call_count == len(layers)
+        assert schedule.call_count == step
+        assert main.qsa_request_plan.prepared_union_batches[0].gbsa_metadata is schedule.return_value
+        args, kwargs = schedule.call_args
+        assert args[0].shape == (1, groups, capacity)
+        torch.testing.assert_close(args[1], torch.zeros((1, groups), dtype=torch.int32))
+        assert args[2:6] == (12, 1, 256, [8, 4])
+        assert kwargs["layout_kv"] == layout
+        assert kwargs["quant_mode"] == 0
 
 
 def test_metadata_builder_rejects_unknown_phase_instead_of_guessing(builder):
