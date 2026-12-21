@@ -5,6 +5,8 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from vllm.logger import logger
+from vllm.model_executor.models import register_model_config
+from vllm.model_executor.models.config import VerifyAndUpdateConfig
 
 from vllm_ascend.attention.context_parallel.generic_dcp import is_pooled_pcp_producer
 from vllm_ascend.device.device_config import is_950
@@ -318,3 +320,27 @@ def validate_model_constraints(vllm_config: VllmConfig, ascend_config: AscendCon
 def apply_model_overrides(vllm_config: VllmConfig) -> None:
     """Setup hook: apply model-specific config overrides after validation."""
     _configure_minimax_m3_a5_mixed_kv_cache(vllm_config)
+
+
+class AscendStep3p5ModelConfig(VerifyAndUpdateConfig):
+    """Declare FA v1 capability for Step3.5/Step3.7 targets and MTP drafts."""
+
+    @staticmethod
+    def verify_and_update_model_config(model_config) -> None:
+        hf_config = model_config.hf_config
+        hf_config.supports_step3p5_flash_attn = True
+        text_config = getattr(hf_config, "text_config", None)
+        if text_config is not None:
+            text_config.supports_step3p5_flash_attn = True
+
+
+ASCEND_MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
+    "Step3p5ForCausalLM": AscendStep3p5ModelConfig,
+    "Step3p7ForConditionalGeneration": AscendStep3p5ModelConfig,
+    "Step3p5MTP": AscendStep3p5ModelConfig,
+}
+
+
+def register_model_configs() -> None:
+    for architecture, config_cls in ASCEND_MODELS_CONFIG_MAP.items():
+        register_model_config(architecture, config_cls)

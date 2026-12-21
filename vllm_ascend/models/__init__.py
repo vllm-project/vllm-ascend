@@ -217,6 +217,11 @@ def register_model():
         "vllm_ascend.models.step5.mtp:AscendStep5MTP",
     )
 
+    # Register Ascend model-side config hooks through the public plugin API.
+    from vllm_ascend.models.config import register_model_configs
+
+    register_model_configs()
+
     # The minimal HY4 target owns checkpoint/Engram loading. When both split
     # components are installed, select the native backend by default. Keeping
     # this registration last makes the selection independent of merge order.
