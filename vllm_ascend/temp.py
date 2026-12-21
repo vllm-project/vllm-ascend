@@ -68,25 +68,6 @@ def _force_fx_aot_cache() -> None:
         )
 
 
-def _validate_eplb_config(vllm_config: VllmConfig) -> None:
-    """Validate the upstream EPLB switches that do not depend on ``additional_config``.
-
-    The settings under ``additional_config.eplb_config`` are validated and derived
-    in ``AscendConfig.derive_and_validate``. The upstream fixes that depend on the
-    EPLB mode run in ``_fix_upstream_eplb_config``, once the ``AscendConfig`` exists.
-    """
-    if not vllm_config.parallel_config.enable_eplb:
-        return
-    offload = vllm_config.offload_config
-    if offload.uva.cpu_offload_gb > 0 or offload.prefetch.offload_group_size > 0:
-        raise ValueError(
-            "EPLB is incompatible with weight offload/prefetch on Ascend. "
-            "Set cpu_offload_gb=0 and offload_group_size=0, or disable EPLB."
-        )
-    if vllm_config.parallel_config.enable_elastic_ep:
-        raise ValueError("EPLB is not supported with elastic EP on Ascend.")
-
-
 def _fix_upstream_eplb_config(vllm_config: VllmConfig, ascend_config: AscendConfig) -> None:
     """Fix the upstream ``eplb_config`` for the configured Ascend EPLB mode.
 

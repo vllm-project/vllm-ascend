@@ -44,6 +44,7 @@ from vllm_ascend.feature_validation import (
     _validate_direct_reload_config,
     _validate_draft_decode_context_parallel_config,
     _validate_draft_early_exit_config,
+    _validate_eplb_config,
     _validate_full_graph_ep_lora,
     _validate_parallel_config,
     _validate_sequence_parallelism,
@@ -54,6 +55,7 @@ from vllm_ascend.models.config import (
     _configure_minimax_m3_a5_mixed_kv_cache,
     _get_deepseek_v4_variant,
     _normalize_mistral_large4_kv_cache_dtype,
+    _restore_deepseek_v4_compress_ratios,
     _validate_deepseek_v4_tp_config,
     _validate_engram_config,
     _validate_indexer_pp_config,
@@ -71,7 +73,6 @@ from vllm_ascend.temp import (
     _select_attn_backend_cls,
     _setup_compile_backend,
     _update_compilation_modes,
-    _validate_eplb_config,
     _validate_initial_dcp_kv_interleave,
 )
 
@@ -648,33 +649,20 @@ class NPUPlatform(Platform):
         _validate_model_config(vllm_config.model_config)
         _validate_speculative_watermarking(vllm_config)
         _normalize_sleep_backend(vllm_config.model_config)
-
-        # vLLM #61392 folds `compress_ratios` into `layer_types`/`compress_rates`.
-        # Restore the legacy field before any runner/model/cache component reads
-        # it (e.g. NPUModelRunner.__init__ setting `use_compress`).
-        from vllm.transformers_utils.deepseek_v4_utils import get_compress_ratios
-
-        seen: set[int] = set()
-        for config in (
-            getattr(vllm_config.model_config, "hf_config", None),
-            getattr(vllm_config.model_config, "hf_text_config", None),
-        ):
-            if config is None or id(config) in seen:
-                continue
-            seen.add(id(config))
-            if getattr(config, "compress_ratios", None) is None:
-                ratios = get_compress_ratios(config)
-                if ratios:
-                    config.compress_ratios = list(ratios)
-
+        _restore_deepseek_v4_compress_ratios(vllm_config)
         _validate_indexer_pp_config(vllm_config)
+        _validate_deepseek_v4_tp_config(vllm_config)
 
         producer_dcp = _validate_target_dcp_config(vllm_config)
         _validate_draft_early_exit_config(vllm_config)
         _validate_adaptive_verification_config(vllm_config)
         _validate_draft_decode_context_parallel_config(vllm_config)
         _validate_parallel_config(vllm_config)
+        _validate_eplb_config(vllm_config)
+        if vllm_config.kv_transfer_config:
+            check_kv_extra_config(vllm_config)
         _validate_engram_config(vllm_config)
+        _configure_minimax_m3_a5_mixed_kv_cache(vllm_config)
 
         # 3.Auto detect quantization method and verify cache dtype
         _normalize_mistral_large4_kv_cache_dtype(vllm_config)
@@ -694,7 +682,6 @@ class NPUPlatform(Platform):
         ascend_config = init_ascend_config(vllm_config)
         validate_model_config(vllm_config, ascend_config)
         _fix_upstream_eplb_config(vllm_config, ascend_config)
-        _validate_deepseek_v4_tp_config(vllm_config)
         _validate_direct_reload_config(vllm_config, ascend_config)
         _check_ascend_config(vllm_config, ascend_config)
 
@@ -1013,7 +1000,6 @@ def _fix_incompatible_config(vllm_config: VllmConfig) -> None:
     ``additional_config`` is not modified here. It is validated and derived on the
     typed config by ``AscendConfig.derive_and_validate``, which runs after this step.
     """
-    _validate_eplb_config(vllm_config)
     model_config = vllm_config.model_config
     # ==================== 1. Model Config ====================
     if model_config:
@@ -1040,8 +1026,6 @@ def _fix_incompatible_config(vllm_config: VllmConfig) -> None:
                 "Parameter is not supported on Ascend NPU. parameter=calculate_kv_scales, action: resetting to False."
             )
             vllm_config.cache_config.calculate_kv_scales = False
-
-        _configure_minimax_m3_a5_mixed_kv_cache(vllm_config)
 
     # ==================== 3. MultiModal Config ====================
     multimodal_config = getattr(model_config, "multimodal_config", None) if model_config else None
@@ -1106,9 +1090,8 @@ def _fix_incompatible_config(vllm_config: VllmConfig) -> None:
             )
             vllm_config.kv_transfer_config.enable_permute_local_kv = False
 
-        # Validate KV transfer parallelism (tp/dp) and make engine_id unique so
-        # P/D nodes or restarts never collide; _engine_id_patched keeps it idempotent.
-        check_kv_extra_config(vllm_config)
+        # Make engine_id unique so P/D nodes or restarts never collide;
+        # _engine_id_patched keeps it idempotent.
         if not getattr(vllm_config.kv_transfer_config, "_engine_id_patched", False):
             vllm_config.kv_transfer_config.engine_id = f"{vllm_config.kv_transfer_config.engine_id}-{uuid4().hex}"
             vllm_config.kv_transfer_config._engine_id_patched = True
