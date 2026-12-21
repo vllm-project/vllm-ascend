@@ -965,14 +965,19 @@ class AscendConfig:
     def _configure_hisparse(self, vc: VllmConfig) -> None:
         if not self.enable_hisparse_fused:
             return
+        # has_connector() also looks inside MultiConnector, where a disaggregated
+        # Decode instance pairs HiSparseConnector with MooncakeConnectorV2.
         if (
             vc.attention_config.hisparse_config is None
             or vc.kv_transfer_config is None
-            or vc.kv_transfer_config.kv_connector != "HiSparseConnector"
+            or not vc.kv_transfer_config.has_connector("HiSparseConnector")
             or vc.parallel_config.prefill_context_parallel_size != 1
             or vc.parallel_config.pipeline_parallel_size != 1
         ):
-            raise ValueError("enable_hisparse_fused requires HiSparseConnector with HiSparse, PCP=1 and PP=1")
+            raise ValueError(
+                "enable_hisparse_fused requires HiSparseConnector (directly or nested in "
+                "MultiConnector) with HiSparse, PCP=1 and PP=1"
+            )
         qlih_dtype = get_current_hardware_profile().hisparse_qlih_dtype
         if qlih_dtype is None:
             raise ValueError("enable_hisparse_fused requires A3 or A5")

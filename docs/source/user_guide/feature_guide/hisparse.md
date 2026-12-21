@@ -107,9 +107,9 @@ decode path on A3 and Ascend 950. The default is `false` and uses HisparseResolv
 On eligible Ascend 950 C8 workloads, the default path overlaps refills
 with attention and prefetches KV rows for layers that reuse the index.
 Enabling Copy-SFA disables that separate overlap path for the group.
-Use Model Runner V2, HiSparseConnector, PCP=1, PP=1, block size 128, TopK 2048
-and a C8 cache. Rebuild the extension and custom operators together when
-updating a source installation.
+Use Model Runner V2, HiSparseConnector (directly or nested in MultiConnector),
+PCP=1, PP=1, block size 128, TopK 2048 and a C8 cache. Rebuild the extension
+and custom operators together when updating a source installation.
 
 For GLM-5.2, add these flags to the colocated example. On A3, set
 `--kv-cache-dtype int8` and `"indexer_kv_dtype":"int8"` in the attention
