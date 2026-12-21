@@ -70,13 +70,8 @@ class Mistral5NanoConfig(VerifyAndUpdateConfig):
         # vLLM runs the shared hybrid cache hook after this model-specific hook.
 
 
-def register_mistral5_nano():
-    from vllm import ModelRegistry
+def register_mistral5_config():
     from vllm.model_executor.models.config import register_model_config
 
     for task in ("CausalLM", "ConditionalGeneration"):
         register_model_config(f"Mistral5For{task}", Mistral5NanoConfig)
-    # The upstream Pixtral wrapper resolves its text decoder through ModelRegistry.
-    ModelRegistry.register_model(
-        "Mistral5ForCausalLM", "vllm_ascend.models.mistral5.model:AscendMistral5NanoForCausalLM"
-    )
