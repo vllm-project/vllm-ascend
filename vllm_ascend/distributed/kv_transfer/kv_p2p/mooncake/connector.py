@@ -71,6 +71,22 @@ def _uses_memfabric(transfer: KVTransferConfig) -> bool:
     return transfer.kv_connector == "MooncakeConnectorV2" and extra_config.get("transfer_backend") == "memfabric"
 
 
+def _uses_bf16_multihead_producer_layout(vllm_config: VllmConfig) -> bool:
+    """Select a block-compact producer preference, without guessing auto KV formats."""
+    transfer = getattr(vllm_config, "kv_transfer_config", None)
+    model = vllm_config.model_config
+    if transfer is None or transfer.kv_role != "kv_producer" or not _uses_memfabric(transfer) or model is None:
+        return False
+    parallel = vllm_config.parallel_config
+    return (
+        not model.use_mla
+        and model.dtype == torch.bfloat16
+        and vllm_config.cache_config.cache_dtype == "bfloat16"
+        and model.get_num_kv_heads(parallel) > 1
+        and parallel.prefill_context_parallel_size == parallel.decode_context_parallel_size == 1
+    )
+
+
 class MooncakeBaseConnector(MooncakeKVCacheMixin, KVConnectorBase_V1, SupportsHMA):
     """Common facade for the Mooncake scheduler and worker implementations."""
 
@@ -122,6 +138,11 @@ class MooncakeBaseConnector(MooncakeKVCacheMixin, KVConnectorBase_V1, SupportsHM
             # MLA has no separate head dimension, so HND versus NHD does not
             # affect its transfer layout.
             return None
+
+        if _uses_bf16_multihead_producer_layout(vllm_config):
+            # Core checks this preference against every worker backend's supported set.
+            # Registration below rejects an incompatible fallback or explicit override.
+            return "BLHNC"
 
         logger.info_once("MooncakeConnector is setting the KV cache layout to HND for direct D2D transfer.")
         return "HND"
@@ -213,6 +234,16 @@ class MooncakeBaseConnector(MooncakeKVCacheMixin, KVConnectorBase_V1, SupportsHM
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]) -> None:
         assert self.connector_worker is not None
+        if _uses_bf16_multihead_producer_layout(self._vllm_config):
+            layout = self._kv_cache_config.kv_cache_layout
+            if layout is None:
+                layout = self._vllm_config.cache_config.kv_cache_layout
+            if getattr(layout, "name", layout) not in ("BLHNC", "LBHNC"):
+                raise ValueError(
+                    "BF16 multi-head MemFabric producer requires resolved head-major KV layout (BLHNC or LBHNC); "
+                    f"got {layout!r}. Check backend layout support and any VLLM_KV_CACHE_LAYOUT override."
+                )
+        # The existing worker validates head axes, contiguous pages and block strides.
         self.connector_worker.register_kv_caches(kv_caches)
 
     def get_finished(self, finished_req_ids: set[str]) -> tuple[set[str], set[str]]:

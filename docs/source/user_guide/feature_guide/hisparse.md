@@ -102,15 +102,16 @@ On both endpoints, set `transfer_backend` to `"memfabric"` in the Mooncake conne
 on both endpoints to push each layer from Prefill as it becomes ready, and use the
 [D-first proxy](layerwise_and_sparse_kv_cache_offloading.md#4-start-the-pd-proxy).
 
-For BF16 full-attention caches with multiple KV heads per Prefill rank, select
-the block-compact head-major layout on Prefill before starting the server:
-
-```bash
-export VLLM_KV_CACHE_LAYOUT=BLHNC
-```
-
-This uses the existing backend layout contract and avoids the legacy `HND`
-alias selecting a layout outside the backend's supported set. Keep Decode's
+For non-MLA Prefill producers with `MooncakeConnectorV2`, `transfer_backend="memfabric"`,
+explicit `--kv-cache-dtype bfloat16`, BF16 model dtype, multiple KV heads per rank,
+and PCP=DCP=1, the connector automatically requests block-compact head-major
+`BLHNC` before cache allocation. A manual `VLLM_KV_CACHE_LAYOUT` export is not needed.
+Core checks backend support; registration accepts resolved `BLHNC` or `LBHNC` with
+valid head-major pages and rejects token-major or unknown fallbacks and explicit
+layout overrides before publishing transfer buffers. Single-head producers,
+MLA, other transports and other configured cache dtypes (including `auto`) retain
+their existing layout selection. Explicit BF16 avoids guessing checkpoint-dependent
+cache formats during early layout negotiation. Keep Decode's
 HiSparse layout selection unchanged. HiSparse Pull receives the separate K/V
 planes and reorders them into token-major Host rows; layerwise Push writes each
 head's K/V components into those same rows. Prefill and Decode must use matching

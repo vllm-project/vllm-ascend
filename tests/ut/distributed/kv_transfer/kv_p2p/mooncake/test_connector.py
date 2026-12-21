@@ -1,13 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import MagicMock, patch
 
 import pytest
+import torch
 from prometheus_client import Counter, Gauge, Histogram
-from vllm.config import KVTransferConfig
+from vllm.config import KVTransferConfig, ModelConfig, VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole, KVConnectorTransferResults
+from vllm.v1.attention.backends import utils as layout_utils
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.distributed.kv_transfer import register_connector
 from vllm_ascend.distributed.kv_transfer.ascend_multi_connector import AscendMultiConnector
@@ -26,6 +30,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.stats import MooncakeKV
 
 def make_facade() -> MooncakeBaseConnector:
     connector = MooncakeBaseConnector.__new__(MooncakeBaseConnector)
+    connector._vllm_config = cast(VllmConfig, SimpleNamespace(model_config=None, kv_transfer_config=None))
     connector.connector_scheduler = MagicMock()
     connector.connector_worker = MagicMock()
     connector._connector_metadata = MooncakeConnectorMetadata()
@@ -76,6 +81,113 @@ def test_required_layout_is_hnd_for_regular_attention_and_none_for_mla() -> None
 
     config.model_config = None
     assert MooncakeBaseConnector.get_required_kvcache_layout(config) is None  # type: ignore[arg-type]
+
+
+def make_producer_layout_config(**overrides):
+    options = dict(
+        role="kv_producer",
+        backend="memfabric",
+        connector="MooncakeConnectorV2",
+        dtype="bfloat16",
+        model_dtype=torch.bfloat16,
+        mla=False,
+        heads=2,
+        tp=1,
+        pcp=1,
+        dcp=1,
+    )
+    options.update(overrides)
+    model = SimpleNamespace(
+        use_mla=options["mla"],
+        dtype=options["model_dtype"],
+        model_arch_config=SimpleNamespace(total_num_kv_heads=options["heads"]),
+    )
+    model.get_num_kv_heads = lambda parallel: ModelConfig.get_num_kv_heads(model, parallel)
+    return SimpleNamespace(
+        model_config=model,
+        cache_config=SimpleNamespace(
+            cache_dtype=options["dtype"], kv_cache_layout=None, enable_extensible_kv_cache=False
+        ),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=options["tp"],
+            prefill_context_parallel_size=options["pcp"],
+            decode_context_parallel_size=options["dcp"],
+        ),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector=options["connector"],
+            kv_role=options["role"],
+            kv_connector_extra_config={"transfer_backend": options["backend"]},
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    "overrides,expected",
+    [
+        ({}, "BLHNC"),
+        ({"heads": 4, "tp": 2}, "BLHNC"),
+        ({"tp": 2}, "HND"),
+        ({"tp": 4}, "HND"),
+        ({"role": "kv_consumer"}, "HND"),
+        ({"role": "kv_both"}, "HND"),
+        ({"backend": "mooncake"}, "HND"),
+        ({"connector": "MooncakePullConnector"}, "HND"),
+        ({"dtype": "auto"}, "HND"),
+        ({"dtype": "float16"}, "HND"),
+        ({"dtype": "mxfp8"}, "HND"),
+        ({"model_dtype": torch.float16}, "HND"),
+        ({"mla": True}, None),
+        ({"pcp": 2}, "HND"),
+        ({"dcp": 2}, "HND"),
+    ],
+)
+def test_multihead_producer_layout_scope(overrides, expected):
+    config = make_producer_layout_config(**overrides)
+    assert MooncakeConnectorV2.get_required_kvcache_layout(config) == expected
+    for layerwise in [False, True]:
+        config.kv_transfer_config.kv_connector_extra_config["use_layerwise"] = layerwise
+        selected = MooncakeConnectorV2._get_connector_cls(config.kv_transfer_config)
+        assert selected.get_required_kvcache_layout(config) == expected
+
+
+@pytest.mark.parametrize(
+    "supported,override,expected",
+    [
+        (["BLNHC", "BLHNC"], None, "BLHNC"),
+        (["BLNHC"], None, "BLNHC"),
+        (["LBHNC"], None, "LBHNC"),
+        (["BLNHC", "BLHNC"], "BLNHC", "BLNHC"),
+    ],
+)
+def test_producer_layout_core_selection_and_registration(supported, override, expected):
+    config = make_producer_layout_config()
+    with (
+        patch.object(layout_utils.envs, "VLLM_KV_CACHE_LAYOUT", override),
+        patch.object(layout_utils, "get_kv_connector_cache_layout", MooncakeConnectorV2.get_required_kvcache_layout),
+    ):
+        resolved = layout_utils.resolve_kv_cache_layout(config, [supported])
+    assert resolved.name == expected
+    connector = make_facade()
+    connector._vllm_config = config
+    connector._kv_cache_config = SimpleNamespace(kv_cache_layout=resolved)
+    if expected in ("BLHNC", "LBHNC"):
+        connector.register_kv_caches({})
+        connector.connector_worker.register_kv_caches.assert_called_once_with({})
+    else:
+        with pytest.raises(ValueError, match="requires resolved head-major"):
+            connector.register_kv_caches({})
+        connector.connector_worker.register_kv_caches.assert_not_called()
+
+
+@pytest.mark.parametrize("layout", ["BLHNC", KVCacheLayout.BLHNC, "LBHNC", KVCacheLayout.LBHNC, None])
+def test_producer_registration_uses_resolved_layout(layout):
+    connector = make_facade()
+    config = make_producer_layout_config()
+    config.cache_config.kv_cache_layout = "BLHNC"
+    connector._vllm_config = config
+    connector._kv_cache_config = SimpleNamespace(kv_cache_layout=layout)
+    connector.register_kv_caches({})
+    connector.connector_worker.register_kv_caches.assert_called_once_with({})
 
 
 def test_facade_delegates_scheduler_methods() -> None:
