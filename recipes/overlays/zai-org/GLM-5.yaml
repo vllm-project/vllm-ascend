@@ -12,6 +12,14 @@ hardware_notes:
       label: v0.23.0 Ascend tutorial
       href: https://github.com/vllm-project/vllm-ascend/blob/v0.23.0/docs/source/tutorials/models/GLM5.md
 strategy_hardware:
+  multi_node_tp:
+    ascend_910c: unsupported
+  multi_node_tp_pp:
+    ascend_910c: unsupported
+  multi_node_tep:
+    ascend_910c: unsupported
+  multi_node_dep:
+    ascend_910c: unsupported
   multi_node_tp_dp:
     ascend_910c: supported
 variants:
@@ -184,6 +192,7 @@ presets:
         nodes: 2
         parallelism: dep
         tp: 16
+        dp: 2
         args:
         - --port
         - '6700'
@@ -242,6 +251,7 @@ presets:
         nodes: 2
         parallelism: dep
         tp: 4
+        dp: 8
         args:
         - --port
         - '6721'
