@@ -453,7 +453,8 @@ class RlConfig:
         ascend_config.weight_nz_mode = 0
         if ascend_config.enable_bf16_pretrans_linear:
             logger.warning(
-                "RL config requires enable_bf16_pretrans_linear=False; disabling AscendConfig.enable_bf16_pretrans_linear."
+                "RL config requires enable_bf16_pretrans_linear=False; "
+                "disabling AscendConfig.enable_bf16_pretrans_linear."
             )
         ascend_config.enable_bf16_pretrans_linear = False
 

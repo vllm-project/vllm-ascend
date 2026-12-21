@@ -140,9 +140,7 @@ def _should_pretrans_bf16_linear(layer: torch.nn.Module, weight: torch.Tensor) -
     if get_current_hardware_profile().weight_layout_policy is WeightLayoutPolicy.FORCE_NZ:
         return False
     prefix = getattr(layer, "prefix", "") or ""
-    if "conv1d" in prefix or "wo_a" in prefix or "shared_expert" in prefix:
-        return False
-    return True
+    return not ("conv1d" in prefix or "wo_a" in prefix or "shared_expert" in prefix)
 
 
 def _should_cast_pretrans_weight_nz(weight_t: torch.Tensor) -> bool:
