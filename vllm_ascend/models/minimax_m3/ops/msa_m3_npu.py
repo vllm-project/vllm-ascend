@@ -283,6 +283,7 @@ def _run_generic_block_sparse_attention(
     int8_p_scale: torch.Tensor | None = None,
     gbsa_metadata_cache: dict[tuple[Any, ...], torch.Tensor] | None = None,
     indices_are_sorted: bool = False,
+    is_prefill: bool = False,
 ) -> torch.Tensor:
     """Run MiniMax-M3 sparse attention through CANN Ops GBSA."""
     select_num_idx = select_num_idx.to(dtype=torch.int32).contiguous()
@@ -342,6 +343,9 @@ def _run_generic_block_sparse_attention(
     # Only model paths with layer-independent counts opt in: uniform decode
     # and FP8 or INT8 prefill with fused IndexScore. Each cache belongs to one
     # batch with fixed sequence lengths and query offsets.
+    # C8 IndexScore returns a causal count per query. Unequal prompt lengths
+    # change the offsets within the batch, but not between its layers.
+    ordered_c8_prefill = is_prefill and indices_are_sorted and key.dtype == torch.int8
     reuse_metadata = (
         gbsa_metadata_cache is not None
         and (
@@ -359,7 +363,7 @@ def _run_generic_block_sparse_attention(
         and (q.dtype == key.dtype or (key.dtype == torch.uint8 and q.dtype == torch.float8_e4m3fn))
         and block_size == _MSA_INDEX_BLOCK_SIZE
         and max_query_len > 0
-        and q.shape[0] == seq_lens.numel() * max_query_len
+        and (ordered_c8_prefill or q.shape[0] == seq_lens.numel() * max_query_len)
     )
     cache = gbsa_metadata_cache if reuse_metadata else None
     cache_key = (
@@ -864,6 +868,7 @@ def _minimax_m3_sparse_attn_gbsa(
         int8_v_scale=int8_v_scale,
         int8_p_scale=int8_p_scale,
         indices_are_sorted=ordered_counts is not None,
+        is_prefill=True,
         gbsa_metadata_cache=gbsa_metadata_cache,
     )
     output.copy_(out)
