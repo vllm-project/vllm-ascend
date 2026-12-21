@@ -714,7 +714,6 @@ presets:
     description: >-
       Sixteen A3 engine hosts each run one 1 GiB provider and a zero-capacity
       engine client. A separate host runs the proxy and, for a new pool, MetaService.
-      Repeat the Prefill steps for P4–P7 and register both APIs as described below.
     runbook: |
       Set `HOST_META` to the proxy host's address. For a new pool, start
       MetaService there first. All 16 P/D hosts need access to ports
