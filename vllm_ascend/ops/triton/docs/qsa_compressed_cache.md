@@ -9,7 +9,7 @@
   2. Skip invalid or out-of-range `compressed_slots` rows without touching cache memory.
   3. Accumulate 4 raw key taps from the current chunk or `compressor_state_cache` using three 32B-aligned vector segments (`32 + 32 + 64` BF16 elements) to avoid scalar loop lowering on Ascend AIV.
   4. Compute FP32 RMS scale, apply `norm_weight + 1`, load rotary cache rows directly by clamped position, rotate the two 32-channel halves, and store into the paged `compressed_cache` slot.
-- **Supported modes**: Atlas A3 and Atlas A5 (`head_dim = 128`, `compress_ratio = 4`, BF16). Unsupported layouts return `False` and fall back to the existing three-step path.
+- **Supported modes**: Atlas A2, Atlas A3 and Atlas A5 (`head_dim = 128`, `compress_ratio = 4`, BF16). Unsupported layouts return `False` and fall back to the existing three-step path.
 
 ## Parameters
 

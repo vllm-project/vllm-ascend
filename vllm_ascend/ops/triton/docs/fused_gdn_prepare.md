@@ -19,7 +19,8 @@ same projection preparation with different launchers.
   distributes contiguous task ranges evenly. Only feature block zero copies B/A.
 - **Supported modes**: NPU inference with eager execution and graph padding.
   The shared FLA path has ACLGraph replay coverage. Hardware validation was
-  performed on Ascend 910_9382 (A3). A2 and A5 are pending device validation.
+  performed on Ascend 910_9382 (A3). The projection and norm-scatter tests also
+  passed on Ascend 910B3 (A2). A5 is pending device validation.
 
 Production caller: `AscendGatedDeltaNetAttention.forward` in
 `vllm_ascend/attention/gdn.py`, for packed, non-interleaved projections.
