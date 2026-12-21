@@ -28,6 +28,7 @@ from vllm.config import get_current_vllm_config
 from vllm.distributed import divide
 from vllm.distributed.parallel_state import get_pcp_group, get_tp_group
 from vllm.forward_context import is_forward_context_available
+from vllm.logger import init_logger
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization.base_config import (
     QuantizationConfig,
@@ -41,7 +42,6 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
     pad_vocab_size,
 )
-from vllm.logger import init_logger
 from vllm.model_executor.utils import set_weight_attrs
 
 from vllm_ascend.distributed.parallel_state import (
@@ -256,6 +256,9 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
                 cfg = get_current_vllm_config()
                 spec_cfg = cfg.speculative_config
                 spec = getattr(spec_cfg, "num_speculative_tokens", 0) if spec_cfg is not None else 0
+                # seqs x (spec + 2) = the kernel-warmup prefill shape
+                # (vllm/v1/worker/gpu/warmup.py); capture workspace dummies
+                # run at the same-or-smaller shape.
                 self.embedding_tp_boot_ceiling = max(
                     cfg.scheduler_config.max_num_seqs * (spec + 2),
                     get_potential_max_tokens(),
@@ -432,8 +435,8 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
             # is a real bug, not a startup phase.
             if not self.embedding_tp_decode_only:
                 raise ValueError(
-                    f"embedding exchange span {exchange_tokens} must cover {num_tokens} tokens "
-                    f"and fit the static capacity {capacity}."
+                    f"embedding exchange forward of {num_tokens} tokens exceeds "
+                    f"the static exchange span {exchange_tokens}."
                 )
             if num_tokens > self.embedding_tp_boot_ceiling:
                 # Above the startup shapes on a decode-only declaration =
