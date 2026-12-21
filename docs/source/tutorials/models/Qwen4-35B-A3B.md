@@ -890,7 +890,7 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
     ock.mmc.local_service.storage.enabled = true
     # Dedicated block/loop disk (60 GiB per pooled NPU); re-initialized when force_new_disk = true.
     ubsio.disk.path = <LOOP_DEVICE>
-    ubsio.mem.size_in_gb = 10
+    ubsio.mem.size_in_gb = 50
     ubsio.standalone.device_count = <WORKERS>
     ubsio.standalone.force_new_disk = true
     # Synchronous disk I/O for compatibility with default Docker seccomp profiles.
@@ -1069,7 +1069,7 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
     ock.mmc.local_service.max.dram.size = 2048GB
     ock.mmc.local_service.storage.enabled = true
     ubsio.disk.path = <SSD_DEVICE_PATH>
-    ubsio.mem.size_in_gb = 10
+    ubsio.mem.size_in_gb = 50
     ubsio.standalone.device_count = 1
     ubsio.standalone.force_new_disk = true
     ```
@@ -1311,7 +1311,7 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
 
     ock.mmc.local_service.storage.enabled = true
     ubsio.disk.path = <SSD_DEVICE_PATH>
-    ubsio.mem.size_in_gb = 10
+    ubsio.mem.size_in_gb = 50
     ubsio.standalone.device_count = 2
     ```
 

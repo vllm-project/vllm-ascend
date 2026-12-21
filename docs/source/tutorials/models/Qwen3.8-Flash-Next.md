@@ -2600,7 +2600,7 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
     ock.mmc.local_service.max.dram.size = 2048GB
     ock.mmc.local_service.storage.enabled = true
     ubsio.disk.path = <SSD_DEVICE_PATH>
-    ubsio.mem.size_in_gb = 10
+    ubsio.mem.size_in_gb = 50
     ubsio.standalone.device_count = 1
     ubsio.standalone.force_new_disk = true
     ```
@@ -2826,7 +2826,7 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
     ock.mmc.local_service.max.dram.size = 2048GB
     ock.mmc.local_service.storage.enabled = true
     ubsio.disk.path = <SSD_DEVICE_PATH>
-    ubsio.mem.size_in_gb = 10
+    ubsio.mem.size_in_gb = 50
     ubsio.standalone.device_count = 8
     ubsio.standalone.force_new_disk = true
     ubsio.wcache.evict_water_level = 0
