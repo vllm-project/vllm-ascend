@@ -27,7 +27,7 @@ from dataclasses import replace
 from datetime import timedelta
 from threading import RLock
 from types import NoneType
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
 import torch
@@ -80,6 +80,7 @@ from vllm.v1.worker.startup_plan import (
 from vllm.v1.worker.worker_base import CompilationTimes
 from vllm.v1.worker.workspace import init_workspace_manager  # noqa: F401  (re-exported for _310p)
 
+import vllm_ascend.device_allocator.sleep_mode_backend  # noqa: F401  (registers camem)
 import vllm_ascend.envs as envs_ascend
 from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config, init_ascend_config
 from vllm_ascend.attention.mxfp_v_scale import refresh_mxfp_v_scales
@@ -102,7 +103,6 @@ from vllm_ascend.device.device_config import is_950
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.device_allocator.camem import CaMemAllocator
 from vllm_ascend.device_allocator.sleep_mem_optimized import SleepWakeupManager
-from vllm_ascend.device_allocator.sleep_mode_backend import CaMemBackend
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbState
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import KV_CACHE_BUFFER_ALIGNMENT
@@ -454,10 +454,8 @@ class NPUWorker(GPUWorker):
         if tags is None or "weights" in tags:
             self._check_nz_disabled()
 
-        # AscendPlatform restricts sleep mode to the camem backend.
-        backend = cast(CaMemBackend, self.sleep_mode_backend)
-        with restore_model_state_on_wake(self.model_runner, backend, tags):
-            super().wake_up(tags)
+        super().wake_up(tags)
+        restore_model_state_on_wake(self.model_runner, tags)
 
         # Discard leaves HCCL and ACL graphs intact. A weights-only wake
         # restores HCCL but leaves graph recapture pending until KV wakes.
@@ -466,7 +464,7 @@ class NPUWorker(GPUWorker):
             if tags is None or "kv_cache" in tags:
                 self._extra_cleanup_pending = False
 
-        # Null-block clearing and HCCL/ACL graph recovery can run after the upstream barrier.
+        # Finish scale restoration, null-block clearing and any graph recapture.
         self.synchronize_device()
 
     def discard(self, tags: tuple[str, ...]) -> None:

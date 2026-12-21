@@ -52,11 +52,7 @@ def worker(monkeypatch, calls):
 
     worker = object.__new__(NPUWorker)
     worker.vllm_config = SimpleNamespace(model_config=SimpleNamespace(enable_nccl_comm_suspend=False))
-    allocator = SimpleNamespace(wake_up=calls.backend.resume)
-    backend = worker_module.CaMemBackend(lambda: allocator)
-    monkeypatch.setattr(backend, "suspend", calls.backend.suspend)
-    monkeypatch.setattr(backend, "discard", calls.backend.discard)
-    worker._sleep_mode_backend = backend
+    worker._sleep_mode_backend = calls.backend
     worker._extra_cleanup_pending = False
     worker.sleep_wakeup_manager = calls.sleep_wakeup_manager
     model_runner = MagicMock(spec=NPUModelRunner)
@@ -64,6 +60,7 @@ def worker(monkeypatch, calls):
     model_runner.extensible_kv_cache = None
     model_runner.model = Mock(named_buffers=Mock(return_value=[]))
     scale = Mock(spec=MXFPVScale, is_bound=True)
+    scale.restore_weights.side_effect = calls.scale.restore_weights
     scale.restore_cache.side_effect = calls.scale.restore_cache
     model_runner.compilation_config = SimpleNamespace(
         static_forward_context={"attn": SimpleNamespace(mxfp_v_scale=scale)}
@@ -192,13 +189,14 @@ def test_wake_only_clears_after_kv_restore(worker, calls, tags, v2):
     worker.wake_up(tags)
 
     expected = [call.backend.resume(tags)]
-    if tags is None or "kv_cache" in tags:
-        if v2:
-            expected.append(call.scale.restore_cache())
+    wake_kv = tags is None or "kv_cache" in tags
+    if wake_kv:
         expected.append(call.connector.restore_kv_caches())
     expected.append(call.synchronize_device())
-    if v2 and (tags is None or "kv_cache" in tags):
-        expected.append(call.zero())
+    if v2 and (tags is None or "weights" in tags):
+        expected.append(call.scale.restore_weights())
+    if v2 and wake_kv:
+        expected.extend([call.scale.restore_cache(), call.zero()])
     assert calls.mock_calls == expected + [call.sleep_wakeup_manager.wakeup(tags), call.synchronize_device()]
 
 
@@ -224,9 +222,9 @@ def test_kv_hooks_surround_memory_remap(worker, calls, operation):
     worker.wake_up(["kv_cache"])
     assert names(calls) == [
         "backend.resume",
-        "scale.restore_cache",
         "connector.restore_kv_caches",
         "synchronize_device",
+        "scale.restore_cache",
         "synchronize_device",
     ]
 
@@ -340,10 +338,7 @@ def test_partial_kv_wake_while_weights_asleep_restores_c8_mxfp_v_scale_bytes(wor
     worker.sleep(level=1)
     assert not torch.equal(raw, initial)
 
-    registered = []
-    calls.connector.restore_kv_caches.side_effect = lambda: registered.append(raw.clone())
     worker.wake_up(["kv_cache"])
-    assert len(registered) == 1 and torch.equal(registered[0], initial)
     delegate.zero_block_ids.assert_called_once_with([0])
     assert torch.equal(raw, initial)
 
@@ -421,18 +416,20 @@ def test_weight_update_refreshes_c8_mxfp_v_scale_snapshot_for_next_kv_wake(monke
     assert torch.equal(raw, expected)
 
 
-def test_failed_scale_restore_blocks_registration_and_allows_retry(worker, calls):
+def test_failed_scale_restore_leaves_graph_recovery_pending_for_retry(worker, calls):
     worker._extra_cleanup_pending = True
     calls.scale.restore_cache.side_effect = [RuntimeError("refill failed"), None]
 
     with pytest.raises(RuntimeError, match="refill failed"):
         worker.wake_up(["kv_cache"])
 
-    calls.connector.restore_kv_caches.assert_not_called()
+    calls.connector.restore_kv_caches.assert_called_once_with()
     calls.sleep_wakeup_manager.wakeup.assert_not_called()
     assert worker._extra_cleanup_pending
+
     worker.wake_up(["kv_cache"])
-    calls.connector.restore_kv_caches.assert_called_once_with()
+    assert calls.scale.restore_cache.call_count == 2
+    calls.sleep_wakeup_manager.wakeup.assert_called_once_with(["kv_cache"])
     assert not worker._extra_cleanup_pending
 
 
@@ -442,9 +439,10 @@ def test_sleep_wake_delegates_loader_hooks(monkeypatch, worker, calls):
     worker.sleep(level=1)
     worker.wake_up(["weights"])
     calls.loader.on_sleep.assert_called_once_with(1)
-    assert calls.mock_calls[-3:] == [
+    assert calls.mock_calls[-4:] == [
         call.synchronize_device(),
         call.loader.on_wake_up(["weights"]),
+        call.scale.restore_weights(),
         call.synchronize_device(),
     ]
     calls.connector.restore_kv_caches.assert_not_called()

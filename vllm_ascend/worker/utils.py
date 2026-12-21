@@ -2,7 +2,7 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import replace
 from itertools import chain
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import torch
 from vllm.utils.torch_utils import get_dtype_size
@@ -19,9 +19,6 @@ from vllm.v1.worker.utils import (
 )
 
 from vllm_ascend.attention.mxfp_v_scale import restore_mxfp_v_scales
-
-if TYPE_CHECKING:
-    from vllm_ascend.device_allocator.sleep_mode_backend import CaMemBackend
 
 
 def copy_kv_cache_blocks_inplace(
@@ -387,27 +384,23 @@ def make_page_strided_cache_view(
     )
 
 
-@contextmanager
-def restore_model_state_on_wake(model_runner: Any, backend: "CaMemBackend", tags: list[str] | None) -> Iterator[None]:
-    """Restore scales before KV registration and clear the null block once per KV wake."""
+def restore_model_state_on_wake(model_runner: Any, tags: list[str] | None) -> None:
+    """Restore scales and clear the KV null block before graph recapture."""
     from vllm_ascend.worker.v2.model_runner import NPUModelRunner
     from vllm_ascend.worker.v2.utils import MXFPVScaleBlockZeroer
 
     wake_kv = tags is None or "kv_cache" in tags
     zeroer = model_runner.kv_block_zeroer if wake_kv and isinstance(model_runner, NPUModelRunner) else None
     clear_early = isinstance(zeroer, MXFPVScaleBlockZeroer) and tags is not None and "weights" not in tags
+    if clear_early:
+        # Weights may still be unmapped. Clear without the live refill, then
+        # restore all V-scale pages from the CPU snapshot.
+        zeroer.delegate.zero_block_ids([0])
 
-    def restore() -> None:
-        if clear_early:
-            # Weights can still be unmapped. Skip the zeroer's live refill and
-            # restore all V-scale pages from the CPU snapshot immediately below.
-            zeroer.delegate.zero_block_ids([0])
-        config = getattr(model_runner, "compilation_config", None)
-        if config is not None:
-            restore_mxfp_v_scales(config.static_forward_context.values(), tags)
+    config = getattr(model_runner, "compilation_config", None)
+    if config is not None:
+        restore_mxfp_v_scales(config.static_forward_context.values(), tags)
 
-    with backend.after_resume(restore):
-        yield
     if zeroer is not None and not clear_early:
         model_runner._zero_null_block()
 

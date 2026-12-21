@@ -18,8 +18,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable
 
 from vllm.device_allocator.sleep_mode_backend import CuMemBackend, SleepModeBackendFactory
 
@@ -32,25 +31,9 @@ class CaMemBackend(CuMemBackend):
     def __init__(self, allocator: Callable[[], CaMemAllocator] | None = None) -> None:
         super().__init__()
         self._allocator = allocator or CaMemAllocator.get_instance
-        self._after_resume: Callable[[], None] | None = None
 
     def _get_allocator(self) -> CaMemAllocator:
         return self._allocator()
-
-    @contextmanager
-    def after_resume(self, callback: Callable[[], None]) -> Iterator[None]:
-        """Run a worker-local callback after remapping, before upstream registers KV."""
-        previous = self._after_resume
-        self._after_resume = callback
-        try:
-            yield
-        finally:
-            self._after_resume = previous
-
-    def resume(self, tags: list[str] | None = None) -> None:
-        super().resume(tags)
-        if self._after_resume is not None:
-            self._after_resume()
 
 
 # Register at import time, mirroring the upstream built-in backend.
