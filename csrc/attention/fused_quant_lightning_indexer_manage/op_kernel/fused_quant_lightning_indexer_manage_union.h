@@ -3143,15 +3143,15 @@ private:
             }
             const uint32_t runLen = runEnd - idx;
             if (runLen >= 4U) {
-                uint32_t cLen = actual - cStart;
-                if (cLen > INS_CHUNK) {
-                    cLen = INS_CHUNK;
+                uint32_t chunkLen = actual - cStart;
+                if (chunkLen > INS_CHUNK) {
+                    chunkLen = INS_CHUNK;
                 }
                 DataCopyPad(
                     cacheChunkUb, cacheSlotsGm[cacheBase + cStart],
                     AscendC::DataCopyExtParams{
-                        1, static_cast<uint32_t>(cLen * sizeof(int32_t)), 0, 0,
-                        0},
+                        1, static_cast<uint32_t>(chunkLen * sizeof(int32_t)), 0,
+                        0, 0},
                     AscendC::DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
                 Sync<HardEvent::MTE2_S>(HardEvent::MTE2_S);
                 for (uint32_t k = idx; k < runEnd; ++k) {
@@ -3161,8 +3161,8 @@ private:
                 DataCopyPad(
                     cacheSlotsGm[cacheBase + cStart], cacheChunkUb,
                     AscendC::DataCopyExtParams{
-                        1, static_cast<uint32_t>(cLen * sizeof(int32_t)), 0, 0,
-                        0});
+                        1, static_cast<uint32_t>(chunkLen * sizeof(int32_t)), 0,
+                        0, 0});
                 Sync<HardEvent::MTE3_S>(HardEvent::MTE3_S);
                 Sync<HardEvent::MTE3_MTE2>(HardEvent::MTE3_MTE2);
             } else {
