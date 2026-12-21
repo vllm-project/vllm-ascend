@@ -272,9 +272,10 @@ def test_main_allocator_attention_layout(
         assert key_cache.untyped_storage().data_ptr() == value_cache.untyped_storage().data_ptr()
         assert value_cache.storage_offset() - key_cache.storage_offset() == block_elements
         assert key_cache.untyped_storage().data_ptr() != second_key.untyped_storage().data_ptr()
-        expected_bytes = num_blocks * spec.page_size_bytes + (2 * 1024 * 1024 if kv_transfer else 0)
+        expected_bytes = num_blocks * spec.page_size_bytes
         assert key_cache.untyped_storage().nbytes() == expected_bytes
         if kv_transfer:
+            assert key_cache.storage_offset() == 0
             assert key_cache.data_ptr() % (2 * 1024 * 1024) == 0
     else:
         assert key_cache.is_contiguous()
