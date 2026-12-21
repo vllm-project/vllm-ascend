@@ -934,9 +934,12 @@ presets:
               kv_connector_extra_config: null
     source:
       label: 950DT DeepInfer 1P1D
-      href: https://github.com/vllm-project/vllm-ascend/blob/6924340c788b75a8165bd6e0a913f03c976c73d4/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L1020-L1504
-      revision: 6924340c788b75a8165bd6e0a913f03c976c73d4
+      href: https://github.com/vllm-project/vllm-ascend/blob/4bc38eda2ca0382575742680d802e22bac128bde/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L1022-L1506
+      revision: 4bc38eda2ca0382575742680d802e22bac128bde
     runbook: >-
+      Both worker containers require `fastokens>=0.3.6` because Prefill and Decode set `VLLM_USE_FASTOKENS=1`.
+      Prefill uses `torch_gloo` with `window_size: 100` and `step_interval: 200` for frequent EPLB rebalancing during short benchmarks.
+      For production, start with the defaults of `window_size: 1000` and `step_interval: 3000`.
       Keep the default image entrypoint on both worker hosts to initialize
       the CANN environment. The recipe uses one multi-port supervisor per
       host instead of the tutorial's per-rank launcher. Both expose eight
@@ -1196,11 +1199,11 @@ presets:
     select: *dsv41_memcache_selection
     source:
       label: DeepSeek-V4.1-Flash §5.3.2 · 950DT DeepInfer Memcache
-      href: https://github.com/vllm-project/vllm-ascend/blob/6924340c788b75a8165bd6e0a913f03c976c73d4/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L2740-L3155
-      revision: 6924340c788b75a8165bd6e0a913f03c976c73d4
+      href: https://github.com/vllm-project/vllm-ascend/blob/4bc38eda2ca0382575742680d802e22bac128bde/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L2742-L3151
+      revision: 4bc38eda2ca0382575742680d802e22bac128bde
     router_port: 1999
     pd_launch:
-      setup_url: https://github.com/vllm-project/vllm-ascend/blob/6924340c788b75a8165bd6e0a913f03c976c73d4/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L2764-L2851
+      setup_url: https://github.com/vllm-project/vllm-ascend/blob/4bc38eda2ca0382575742680d802e22bac128bde/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L2766-L2849
       hosts: [p, d]
       proxy: {host: p, args: [--workers, '4']}
       model_path: ${MODEL_PATH}
@@ -1338,14 +1341,17 @@ presets:
         env:
           MMC_LOCAL_CONFIG_PATH: ${MEMCACHE_CONFIG_DIR}/mmc-local.conf
     runbook: |
-      For a new pool on each host, follow the [DeepInfer Memcache setup](https://github.com/vllm-project/vllm-ascend/blob/6924340c788b75a8165bd6e0a913f03c976c73d4/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L2764-L2851) to check the dedicated NVMe device for partitions, mounts and signatures.
+      Both worker containers require `fastokens>=0.3.6` because Prefill and Decode set `VLLM_USE_FASTOKENS=1`.
+      Prefill uses `torch_gloo` with `window_size: 100` and `step_interval: 200` for frequent EPLB rebalancing during short benchmarks.
+      For production, start with the defaults of `window_size: 1000` and `step_interval: 3000`.
+      For a new pool on each host, follow the [DeepInfer Memcache setup](https://github.com/vllm-project/vllm-ascend/blob/4bc38eda2ca0382575742680d802e22bac128bde/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L2766-L2849) to check the dedicated NVMe device for partitions, mounts and signatures.
       For a new SSD pool, use only empty, dedicated devices. The current Memcache release requires `force_new_disk = true`, which reinitializes the SSD cache at every startup and can erase data.
       For a new pool, select `pool_mode=new`, prepare the configuration files and start MetaService on Prefill.
-      For an existing pool, keep `pool_mode=existing` and verify the running MetaService and approved local configuration on both hosts. Do not apply the new-pool SSD settings to an existing pool.
+      For an existing pool, keep `pool_mode=existing` and verify the running MetaService and approved local configuration on both hosts. Skip disk setup, configuration generation and MetaService startup. The reuse check requires `ubsio.standalone.force_new_disk = false` for SSDs. If the check fails, stop and consult the pool operator.
       Start both multi-port DP launches. Check ports 7100-7107 on both hosts before starting the proxy on port 1999.
 
       For an external hit test, restart all Prefill workers with `--no-enable-prefix-caching` and send two long requests with the same prefix and different suffixes.
-      Check [external hits across all Prefill ranks and MetaService DRAM get hits](https://github.com/vllm-project/vllm-ascend/blob/6924340c788b75a8165bd6e0a913f03c976c73d4/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L3130-L3155). Restore local prefix caching after validation.
+      Check [external hits across all Prefill ranks and MetaService DRAM get hits](https://github.com/vllm-project/vllm-ascend/blob/4bc38eda2ca0382575742680d802e22bac128bde/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L3126-L3151). Restore local prefix caching after validation.
   ascend_950dt_memcache_pcp8:
     label: Memcache 1P1D(DP1/PCP8, experimental + DP8/TP1)
     hardware: ascend_950dt
