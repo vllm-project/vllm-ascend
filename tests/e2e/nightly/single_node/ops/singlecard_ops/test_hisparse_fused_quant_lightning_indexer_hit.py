@@ -940,3 +940,61 @@ def test_a3_qlih_fe_mtp3_graph_reorder(npu, routes, offload, pad):
                     op.counts[row].item(),
                 )
                 group.prior[row] = used[b], prepared
+
+
+@pytest.mark.parametrize("visible", [65539, 91522, 91523])
+def test_a5_qlih_split_mixed_slot_tags(npu, visible):
+    """Mix tagged steady rows with first fill, resident and shorter query groups on striped shards."""
+    if not npu[1]:
+        pytest.skip("requires A5 FP8 QLIH")
+    routes = [4, 4, 2, 1, 3, 4]
+    # With 32 AICs the final shard of request 5 fills the 136-page map at 91522.
+    # One more token forces all its shards back to plain source ids.
+    offload = visible // BLOCK * BLOCK
+    case = build_device_case(npu, 32, routes, [-1, -2, -1, -3, -1, -1], offload, cache_capacity=5 * TOPK)
+    case["actual_key"] = [visible] * len(routes)
+    case["metadata"][1].fill_(visible)
+    # The last source is resident and visible only to the final route of each request.
+    case["weights"][-1, 0] = 8
+    case["key"].view(-1, HEAD_DIM)[visible - 1] = case["query"][-1, 0] * 8
+    _, outputs, _ = assert_correctness(case)
+    assert visible - 1 in outputs[0][-1, 0].cpu()
+    assert 0 < int(outputs[2][-1]) < TOPK
+
+
+def test_a5_qlih_split_slot_tag_boundaries(npu):
+    """Carry the highest hot slot and the highest 17-bit source through a multi-pass merge."""
+    if not npu[1]:
+        pytest.skip("requires A5 FP8 QLIH")
+    length, capacity = PACKED_SOURCE_CAPACITY, 16384
+    case = build_device_case(npu, 32, [4], [-1], length, last_visible=length, cache_capacity=capacity)
+    case["weights"][3, 0] = 8
+    keys = case["key"].view(-1, HEAD_DIM)
+    keys[capacity - 1] = case["query"][3, 0] * 8
+    keys[length - 1] = case["query"][3, 0] * 8
+    _, outputs, _ = assert_correctness(case)
+    selected = outputs[0][3, 0].cpu()
+    assert capacity - 1 in selected and length - 1 in selected
+
+    # Neither -1 nor a raw slot equal to the packed miss tag is a valid forward entry.
+    # Inspect the rejected plan directly. FE reports invalid snapshots as device errors.
+    cache = case["cache_seed"].clone()
+    group = _selector(case, cache)
+    for invalid in (-1, 0x7FFE):
+        cache[case["req_entries"][0], length - 1] = invalid
+        outputs = make_outputs(case)
+        torch.ops._C_ascend.hisparse_fused_quant_lightning_indexer_hit(
+            **_selector_args(case, cache, outputs),
+            req_epochs=group.worker.epochs,
+            row_state=group.state,
+            evict_slots=group.candidates,
+            evict_counts=group.counts,
+            used_slot_bitmap=group.bitmap,
+            slot_src_pool=group.reverse,
+            score_keys=group.worker.score_buffer(cache.size(1))[:1],
+            snapshot=group.worker.snapshot[:1],
+        )
+        assert int(group.worker.snapshot[0, 0]) == -1
+        for tensor, value in zip(outputs[:3], (-1, -1, 0), strict=True):
+            assert (tensor.cpu() == value).all()
+        assert int(outputs[-1][0]) == 0

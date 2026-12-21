@@ -53,6 +53,9 @@ __aicore__ inline bool BuildScoreVectorLayout(
     // The two score groups borrow the front of the idle TopK buffer.
     // SelectRows waits for MTE3 before either TopK layout can reuse it.
     static_assert(2U * 2U * SCORE_STORE_ROW_ELEMENTS <= TOPK_MERGE_SCORE_ELEMENTS);
+    // Even the entire merge buffer ends below the prefetched map.
+    static_assert(UB_BYTES - (TOPK_SCRATCH_WORD_COUNT * sizeof(uint32_t) +
+                  TOPK_MERGE_SCORE_ELEMENTS * sizeof(uint16_t)) <= SLOT_MAP);
     layout.topk.merged = cursor;
     cursor = AlignScoreUbOffset(cursor + TOPK_MERGE_SCORE_ELEMENTS * sizeof(uint16_t));
     layout.topk.indices = cursor;
@@ -166,6 +169,7 @@ public:
         if (s2 == beginS2) {
             LoadWeights();
             LoadKeyScale(s2, scanLength);
+            if (topk_.sink.packed) topk_.PrefetchPool(beginS2, endS2);
         }
         if (s2 == beginS2 || s2 % CUBE_TILE_ROWS == 0U) {
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(scaleReady_);

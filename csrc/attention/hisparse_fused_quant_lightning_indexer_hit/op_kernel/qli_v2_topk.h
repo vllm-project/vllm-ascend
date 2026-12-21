@@ -32,6 +32,34 @@ struct QliV2TopKOffsets {
     uint64_t scratch;
 };
 
+__simd_vf__ inline void ResolveFirstSlots2048(
+    __ubuf__ uint32_t *output, __ubuf__ uint16_t *indices, uint32_t tokenStart,
+    __ubuf__ uint32_t *slots)
+{
+    using namespace AscendC::MicroAPI;
+    auto all = CreateMask<uint32_t, MaskPattern::ALL>();
+    RegTensor<uint32_t> start, miss, invalid;
+    Duplicate(start, tokenStart);
+    Duplicate(miss, SLOT_MISS);
+    Duplicate(invalid, SLOT_INVALID);
+    for (uint16_t loop = 0; loop < TOPK / VECTOR_U32_LANES; ++loop) {
+        RegTensor<uint16_t> selected;
+        LoadAlign<uint16_t, LoadDist::DIST_UNPACK_B16>(selected, indices + loop * VECTOR_U32_LANES);
+        auto &relative = reinterpret_cast<RegTensor<uint32_t> &>(selected);
+        RegTensor<uint32_t> tokens, slot, tag;
+        MaskReg found, missing;
+        Gather(slot, slots, relative, all);
+        Add(tokens, relative, start, all);
+        Compares<uint32_t, AscendC::CMPMODE::LT>(found, slot, PACKED_SLOTS, all);
+        Compares<uint32_t, AscendC::CMPMODE::EQ>(missing, slot, static_cast<uint32_t>(EMPTY), all);
+        Select(tag, miss, invalid, missing);
+        Select(tag, slot, tag, found);
+        ShiftLefts(tag, tag, static_cast<int16_t>(SLOT_SHIFT), all);
+        Add(tokens, tokens, tag, all);
+        StoreAlign<uint32_t>(output + loop * VECTOR_U32_LANES, tokens, all);
+    }
+}
+
 class QliV2TopK {
 public:
     __aicore__ inline void Init(
@@ -53,6 +81,16 @@ public:
 
     HitSink sink;
 
+    // Load the contiguous part of the forward map once per shard, in parallel
+    // with score generation. The first score DMA's MTE2_V waits for this copy.
+    __aicore__ inline void PrefetchPool(uint32_t begin, uint32_t end)
+    {
+        AscendC::GlobalTensor<int32_t> pool;
+        pool.SetGlobalBuffer(const_cast<__gm__ int *>(sink.pool));
+        auto map = arena_[SLOT_MAP].template ReinterpretCast<int32_t>();
+        AscendC::DataCopy(map, pool[begin * BLOCK_SIZE], (end - begin) * BLOCK_SIZE);
+    }
+
     __aicore__ inline void ProcessRow(
         const AscendC::GlobalTensor<uint16_t> &scores, uint64_t scoreRowOffset,
         uint32_t tokenStart, uint32_t length, uint32_t shardTokens,
@@ -69,8 +107,11 @@ public:
         }
         const bool singlePass = shardTokens > TOPK_CHUNK_ELEMENTS &&
             shardTokens <= SINGLE_PASS_TOKENS;
-        if (singlePass) {
-            ProcessSinglePass(scores, scoreRowOffset, tokenStart, length,
+        if (sink.packed) {
+            ProcessSinglePass<true>(scores, scoreRowOffset, tokenStart, length,
+                split, partialPayload, partialScores, partialOffset, outputOffset);
+        } else if (singlePass) {
+            ProcessSinglePass<false>(scores, scoreRowOffset, tokenStart, length,
                 split, partialPayload, partialScores, partialOffset, outputOffset);
         } else {
             ProcessDoubleBuffer(scores, scoreRowOffset, tokenStart, length, split);
@@ -129,19 +170,21 @@ private:
         }
     }
 
+    template<bool Packed>
     __aicore__ inline void ProcessSinglePass(
         const AscendC::GlobalTensor<uint16_t> &scores, uint64_t scoreRowOffset,
         uint32_t tokenStart, uint32_t length, bool split,
         AscendC::GlobalTensor<uint32_t> &partialPayload,
         AscendC::GlobalTensor<uint16_t> &partialScores, uint64_t partialOffset, uint64_t outputOffset)
     {
-        auto singleScores = arena_[SINGLE_PASS_SCORES_OFFSET].template ReinterpretCast<uint16_t>();
-        auto tmp = arena_[SINGLE_PASS_TMP_OFFSET].template ReinterpretCast<uint16_t>();
-        auto histogram = arena_[SINGLE_PASS_HIST_OFFSET].template ReinterpretCast<uint32_t>();
-        auto high = arena_[SINGLE_PASS_HIGH_OFFSET].template ReinterpretCast<uint32_t>();
-        auto low = arena_[SINGLE_PASS_LOW_OFFSET].template ReinterpretCast<uint32_t>();
-        auto rank = arena_[SINGLE_PASS_KTH_OFFSET].template ReinterpretCast<uint32_t>();
-        auto values = arena_[SINGLE_PASS_VALUES_OFFSET].template ReinterpretCast<uint16_t>();
+        using Layout = SinglePassLayout<Packed>;
+        auto singleScores = arena_[Layout::SCORES].template ReinterpretCast<uint16_t>();
+        auto tmp = arena_[Layout::TMP].template ReinterpretCast<uint16_t>();
+        auto histogram = arena_[Layout::HIST].template ReinterpretCast<uint32_t>();
+        auto high = arena_[Layout::HIGH].template ReinterpretCast<uint32_t>();
+        auto low = arena_[Layout::LOW].template ReinterpretCast<uint32_t>();
+        auto rank = arena_[Layout::KTH].template ReinterpretCast<uint32_t>();
+        auto values = arena_[Layout::VALUES].template ReinterpretCast<uint16_t>();
         const uint32_t aligned = Align256(length);
         LoadScoreBlock(singleScores, scores, scoreRowOffset + tokenStart,
             length, aligned, EVENT_ID4);
@@ -149,9 +192,14 @@ private:
         SelectTopK2048(tmp, values, singleScores, histogram, high, low, rank, aligned, split);
         AscendC::PipeBarrier<PIPE_V>();
         auto ids = singleScores.template ReinterpretCast<int32_t>();
-        ResolveFirstTokens2048(
-            (__ubuf__ uint32_t *)ids.GetPhyAddr(),
-            (__ubuf__ uint16_t *)tmp.GetPhyAddr(), tokenStart);
+        if constexpr (Packed) {
+            ResolveFirstSlots2048((__ubuf__ uint32_t *)ids.GetPhyAddr(),
+                (__ubuf__ uint16_t *)tmp.GetPhyAddr(), tokenStart,
+                (__ubuf__ uint32_t *)arena_[SLOT_MAP].GetPhyAddr());
+        } else {
+            ResolveFirstTokens2048((__ubuf__ uint32_t *)ids.GetPhyAddr(),
+                (__ubuf__ uint16_t *)tmp.GetPhyAddr(), tokenStart);
+        }
         AscendC::PipeBarrier<PIPE_V>();
         Publish(ids, values, split, partialPayload, partialScores,
             partialOffset, outputOffset);
