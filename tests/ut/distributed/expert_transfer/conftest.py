@@ -99,6 +99,8 @@ def expert_factory(load_hook_class, monkeypatch):
             helpers={
                 "_process_batched_weights",
                 "_prepare_batched_weight_layout",
+                "_get_mlp_weights",
+                "_gmm_weight",
                 "_is_situ",
                 "_w13_cast_spec",
             },

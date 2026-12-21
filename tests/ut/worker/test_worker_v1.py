@@ -1805,6 +1805,74 @@ class TestNPUWorkerWeightUpdate(TestBase):
         self.assertFalse(worker._incomplete_weight_updates)
 
     @patch("vllm_ascend.worker.worker.get_ascend_config")
+    def test_mxfp4_direct_reload_requires_all_local_shards(self, mock_get_ascend_config):
+        from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
+        from vllm_ascend.quantization.methods.w4a8 import w4a8_mxfp4
+
+        mock_get_ascend_config.return_value.weight_nz_mode = 0
+        engine = MagicMock()
+        worker = self._make_worker(engine)
+        layer = AscendRoutedExperts.__new__(AscendRoutedExperts)
+        torch.nn.Module.__init__(layer)
+        layer.layer_name = "model.experts"
+        layer.local_num_experts = 2
+        layer.quant_config = layer.shared_expert_online_loader = None
+        layer.quant_method = SimpleNamespace()
+        layer.expert_map_manager = SimpleNamespace(
+            num_fused_shared_experts=0, map_global_to_local=(-1, 0, -1, 1).__getitem__
+        )
+        layer.moe_config = SimpleNamespace(
+            num_experts=4,
+            is_act_and_mul=True,
+            tp_rank=0,
+            tp_shard_with_padding=False,
+            moe_parallel_config=SimpleNamespace(tp_size=1),
+        )
+        for proj, rows in (("w13", 128), ("w2", 64)):
+            for suffix, cols in (("weight", 32), ("weight_scale", 2)):
+                param = torch.nn.Parameter(torch.zeros(2, rows, cols, dtype=torch.uint8), requires_grad=False)
+                if suffix == "weight":
+                    param._mxfp4_nz = param.detach()
+                else:
+                    param.quant_method = "group"
+                layer.register_parameter(f"{proj}_{suffix}", param)
+        model = torch.nn.Module()
+        model.experts = layer
+        worker.model_runner.get_model.return_value = worker.model_runner.model = model
+        scheme = object.__new__(w4a8_mxfp4.AscendW4A8MXFPDynamicFusedMoEMethod)
+        scheme.use_expert_weight_list = False
+        engine.finish_weight_update.side_effect = lambda: scheme.process_weights_after_loading(layer)
+
+        worker.model_config.sleep_preserve_parameter_names = ["experts.w2_*"]
+        with self.assertRaisesRegex(ValueError, "cannot preserve experts.w2_weight"):
+            worker.start_weight_update()
+        engine.start_weight_update.assert_not_called()
+
+        worker.model_config.sleep_preserve_parameter_names = ["*.embed_tokens.weight"]
+        for duplicate in (("w2_weight", "w2"), ("w13_weight", "w3"), ("w13_weight_scale", "w1"), None):
+            worker.start_weight_update()
+            for expert_id in (1, 3):
+                for name, param in layer.named_parameters():
+                    for shard in ("w1", "w3") if name.startswith("w13") else ("w2",):
+                        payload = torch.ones(64, param.shape[-1], dtype=param.dtype)
+                        slot = 1 if (name, shard) == duplicate else expert_id
+                        layer.weight_loader(param, payload, name, shard, slot)
+            if duplicate:
+                name, shard = duplicate
+                with self.assertRaisesRegex(RuntimeError, f"{name} is missing {shard} for local expert 1"):
+                    worker.finish_weight_update()
+                self.assertTrue(worker.has_incomplete_weight_update())
+            else:
+                with self.assertRaisesRegex(RuntimeError, "already active"):
+                    worker.start_weight_update()
+                with (
+                    patch.object(w4a8_mxfp4, "use_cann_megamoe", return_value=False),
+                    patch.object(scheme, "_prepare_batched_weight_layout"),
+                ):
+                    worker.finish_weight_update()
+                self.assertFalse(worker.has_incomplete_weight_update())
+
+    @patch("vllm_ascend.worker.worker.get_ascend_config")
     def test_start_weight_update_rejects_reentry(self, mock_get_ascend_config):
         mock_get_ascend_config.return_value.weight_nz_mode = 0
         engine = MagicMock()

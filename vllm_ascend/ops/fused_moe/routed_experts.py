@@ -14,8 +14,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-from collections.abc import Iterable
-from functools import lru_cache
+from collections.abc import Iterable, Sequence
+from fnmatch import fnmatchcase
+from functools import lru_cache, wraps
 from typing import cast
 
 import torch
@@ -27,6 +28,7 @@ from vllm.logger import logger
 from vllm.model_executor.layers.fused_moe import FusedMoERouter, RoutedExperts
 from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
 from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import UnquantizedFusedMoEMethod
+from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
 from vllm.model_executor.utils import replace_parameter
 
 from vllm_ascend.ascend_config import get_ascend_config
@@ -415,7 +417,7 @@ class EplbExpertTensorList(list[torch.Tensor]):
         return NotImplemented
 
 
-class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
+class AscendRoutedExperts(RoutedExperts, WeightReloadValidator):  # type: ignore[no-redef]
     """Ascend-owned routed expert container.
 
     This keeps Ascend quant-method selection with the expert weight owner,
@@ -451,6 +453,56 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         elif runner_type == "draft" and get_mrv2_draft_routing_config() is None:
             draft_model_config = vllm_config.speculative_config.draft_model_config
             draft_model_config.draft_moe_quant_type = self.quant_type
+
+    def validate_weight_reload(self, prefix: str = "", preserved: Sequence[str] = ()) -> None:
+        if not hasattr(getattr(self, "w13_weight", None), "_mxfp4_nz"):
+            return
+        # The direct checkpoint view aliases NZ bytes. Every local shard must
+        # be overwritten before the entire parameter can be converted from ND.
+        missing = (1 << self.local_num_experts) - 1
+        pending = {
+            self.w13_weight: {"w1": missing, "w3": missing},
+            self.w13_weight_scale: {"w1": missing, "w3": missing},
+            self.w2_weight: {"w2": missing},
+            self.w2_weight_scale: {"w2": missing},
+        }
+        if preserved:
+            for name, param in self.named_parameters(prefix=prefix, recurse=False):
+                if param in pending and any(fnmatchcase(name, pattern) for pattern in preserved):
+                    raise ValueError(f"MXFP4 direct reload requires a full update and cannot preserve {name}")
+        self._mxfp4_reload_shards = pending
+
+    @wraps(RoutedExperts.weight_loader)
+    def weight_loader(
+        self,
+        param: torch.nn.Parameter,
+        loaded_weight: torch.Tensor,
+        weight_name: str,
+        shard_id: str,
+        expert_id: int,
+        return_success: bool = False,
+    ) -> bool | None:
+        loaded = super().weight_loader(param, loaded_weight, weight_name, shard_id, expert_id, return_success=True)
+        pending = self.__dict__.get("_mxfp4_reload_shards")
+        if loaded and pending is not None and param in pending:
+            # The upstream loader accepts an entire stack or one expert.
+            # A repeated expert in a later transfer chunk must count only once.
+            if loaded_weight.ndim == 3 and loaded_weight.shape[0] == param.shape[0]:
+                pending[param][shard_id] = 0
+            else:
+                slot = self._map_global_expert_id_to_local_expert_id(expert_id)
+                pending[param][shard_id] &= ~(1 << slot)
+        return loaded if return_success else None
+
+    def validate_mxfp4_reload(self) -> None:
+        pending = self.__dict__.pop("_mxfp4_reload_shards")
+        for name, param in self.named_parameters(recurse=False):
+            for shard, missing in pending.get(param, {}).items():
+                if missing:
+                    raise RuntimeError(
+                        f"MXFP4 direct reload: {self.layer_name}.{name} is missing {shard} for local expert "
+                        f"{missing.bit_length() - 1}. Start a new full update."
+                    )
 
     def get_expert_weights(self) -> Iterable[torch.Tensor | EplbExpertTensorList]:
         try:

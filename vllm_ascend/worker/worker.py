@@ -537,10 +537,17 @@ class NPUWorker(GPUWorker):
         # the engine starts the update.
         from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
 
+        from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
+
         model = self.get_draft_model() if is_draft else self.get_model()
-        if model is not None:
-            for module in model.modules():
-                if isinstance(module, WeightReloadValidator):
+        # The parent rejects a second start. Keep the first update's shard
+        # coverage intact until that check has run.
+        if model is not None and not self._weight_update_active:
+            for name, module in model.named_modules():
+                if isinstance(module, AscendRoutedExperts):
+                    prefix = f"draft.{name}".rstrip(".") if is_draft else name
+                    module.validate_weight_reload(prefix, self.model_config.sleep_preserve_parameter_names)
+                elif isinstance(module, WeightReloadValidator):
                     module.validate_weight_reload()
         super()._start_weight_update(is_draft=is_draft)
 
