@@ -1,5 +1,6 @@
 """Tests for Ascend-specific MultiConnector allocation fan-out."""
 
+import sys
 from contextlib import nullcontext
 from threading import Event, Thread
 from types import SimpleNamespace
@@ -69,6 +70,31 @@ def _hisparse_store_multi_config(*, with_hisparse=True, nnodes=1):
     )
 
 
+@pytest.mark.parametrize("layerwise", [False, True], ids=["pull", "push"])
+@pytest.mark.parametrize("role", [KVConnectorRole.SCHEDULER, KVConnectorRole.WORKER])
+def test_memfabric_hisparse_pd_async_restore(layerwise, role):
+    from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector import MooncakeConnectorV2
+    from vllm_ascend.hisparse.connector import HiSparseConnector
+
+    config = _hisparse_store_multi_config()
+    child = {
+        "kv_connector": "MooncakeConnectorV2",
+        "kv_role": "kv_consumer",
+        "kv_connector_extra_config": {"transfer_backend": "memfabric", "use_layerwise": layerwise},
+    }
+    config.kv_transfer_config.kv_connector_extra_config["connectors"][1] = child
+    cls = MooncakeConnectorV2._get_connector_cls(KVTransferConfig(**child), use_hisparse=True)
+    source = HiSparseConnector.__new__(HiSparseConnector)
+    source.connector_worker = SimpleNamespace(async_restore=False) if role == KVConnectorRole.WORKER else None
+    children = [source, cls.__new__(cls)]
+    with patch.object(MultiConnector, "__init__", lambda self, **_: setattr(self, "_connectors", children)):
+        AscendMultiConnector(config, role, None)
+    if role == KVConnectorRole.WORKER:
+        assert source.connector_worker is not None and source.connector_worker.async_restore
+    else:
+        assert source._restoring == set()
+
+
 @pytest.mark.parametrize("child", ["HiSparseConnector", "AscendStoreConnector", "MooncakeConnectorStoreV1"])
 def test_hisparse_rejects_duplicate_children_and_legacy_store_alias(child):
     config = _hisparse_store_multi_config()
@@ -105,6 +131,79 @@ def test_ordinary_store_connector_creation(store_name):
     (store,) = connector._connectors
     assert isinstance(store, ascend_store_connector.AscendStoreConnector)
     assert store.connector_scheduler is create_scheduler.return_value
+
+
+def _mock_mooncake_engine(monkeypatch, connector):
+    # Collection can reload the transfer module. Patch the instance used by this hook.
+    global_te = connector.unregister_kv_caches.__globals__["global_te"]
+    engine = MagicMock()
+    engine.register_memory.return_value = engine.unregister_memory.return_value = 0
+    monkeypatch.setattr(global_te, "transfer_engine", engine)
+    monkeypatch.setattr(global_te, "registered_buffers", [(0x1000, 64)])
+    monkeypatch.setattr(global_te, "_unregistered_ptrs", set())
+    return engine
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "MooncakeConnectorV1",
+        "MooncakeD2RHConnectorV1",
+        "MooncakeConnectorV2",
+        "MooncakePullConnector",
+        "MooncakePushConnector",
+    ],
+)
+def test_mooncake_remaps_only_shared_engine_buffers(monkeypatch, name):
+    from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+    from vllm.v1.kv_offload.factory import OffloadingSpecFactory
+
+    from vllm_ascend.distributed.kv_transfer import register_connector
+
+    with patch.object(KVConnectorFactory, "_registry", {}), patch.dict(OffloadingSpecFactory._registry):
+        register_connector()
+        cls = KVConnectorFactory.get_connector_class_by_name(name)
+
+    connector = object.__new__(cls)
+    engine = _mock_mooncake_engine(monkeypatch, connector)
+    connector.connector_worker = SimpleNamespace(engine=engine)
+    connector.unregister_kv_caches()
+    connector.restore_kv_caches()
+    assert engine.mock_calls == [call.unregister_memory(0x1000), call.register_memory(0x1000, 64)]
+
+    # A MemFabric worker must leave another connector's registrations alone.
+    engine.reset_mock()
+    connector.connector_worker.engine = object()
+    connector.unregister_kv_caches()
+    connector.restore_kv_caches()
+    assert engine.mock_calls == []
+
+
+@pytest.mark.parametrize("store_first", [True, False])
+def test_pd_and_store_share_one_registration_across_kv_remap(monkeypatch, store_first, mocker):
+    from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector import MooncakePullConnector
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import AscendStoreConnector
+
+    with patch.dict(sys.modules, {"mooncake.store": SimpleNamespace(ReplicateConfig=MagicMock())}):
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend import MooncakeBackend
+
+    pd = object.__new__(MooncakePullConnector)
+    engine = _mock_mooncake_engine(monkeypatch, pd)
+    pd.connector_worker = SimpleNamespace(engine=engine)
+    backend = object.__new__(MooncakeBackend)
+    backend._uses_global_te = True
+    store = object.__new__(AscendStoreConnector)
+    store.connector_worker = SimpleNamespace(m_store=backend)
+    multi = object.__new__(AscendMultiConnector)
+    multi._connectors = [store, pd] if store_first else [pd, store]
+
+    for hook in ("unregister_kv_caches", "restore_kv_caches"):
+        pd_hook = mocker.spy(pd, hook)
+        store_hook = mocker.spy(store, hook)
+        for count in (1, 2):
+            getattr(multi, hook)()
+            assert pd_hook.call_count == store_hook.call_count == count
+    assert engine.mock_calls == [call.unregister_memory(0x1000), call.register_memory(0x1000, 64)]
 
 
 @pytest.mark.parametrize("source_first", [True, False])
@@ -298,6 +397,7 @@ def test_dspark_producer_does_not_skip_aux_states_on_repeated_prefix(cached_pref
     connector = AscendMultiConnector.__new__(AscendMultiConnector)
     connector._requires_full_dspark_prompt = True
     connector._connectors = [SimpleNamespace(has_preempted_request=MagicMock(return_value=False))]
+    connector._range_load = False
     connector._requests_to_connector = {}
     request = SimpleNamespace(request_id="repeated-prefix", num_tokens=19043)
     with patch.object(MultiConnector, "get_num_new_matched_tokens", return_value=(cached_prefix, True)) as parent:
@@ -334,6 +434,7 @@ def test_dspark_complete_prefix_provider_enables_only_its_lookup():
     with patch.object(MultiConnector, "__init__", return_value=None):
         connector = AscendMultiConnector.__new__(AscendMultiConnector)
         connector._connectors = [target_only, joint_store]
+        connector._range_load = False
         connector._requests_to_connector = {}
         AscendMultiConnector.__init__(connector, config, object(), None)
 
@@ -357,6 +458,7 @@ def test_dspark_missing_joint_prefix_does_not_fall_back_to_target_only_hit(hit):
     connector._requires_full_dspark_prompt = False
     connector._dspark_prefix_provider_index = 1
     connector._connectors = [target_only, joint_store]
+    connector._range_load = False
     connector._requests_to_connector = {}
     request = SimpleNamespace(request_id="incomplete-prefix")
     with patch.object(MultiConnector, "get_num_new_matched_tokens") as parent:
@@ -374,10 +476,12 @@ def test_nested_dspark_prefix_provider_keeps_exact_metadata_route():
     )
     nested = AscendMultiConnector.__new__(AscendMultiConnector)
     nested._connectors = [SimpleNamespace(), store]
+    nested._range_load = False
     nested._requests_to_connector = {}
     nested._requires_full_dspark_prompt = True
     connector = AscendMultiConnector.__new__(AscendMultiConnector)
     connector._connectors = [nested, SimpleNamespace()]
+    connector._range_load = False
     connector._requests_to_connector = {}
     connector._requires_full_dspark_prompt = True
 
@@ -407,6 +511,7 @@ def test_legacy_prefix_lookup_and_preempted_connector_priority_are_unchanged():
     connector._requires_full_dspark_prompt = False
     child = SimpleNamespace(has_preempted_request=MagicMock(return_value=False))
     connector._connectors = [child]
+    connector._range_load = False
     connector._requests_to_connector = {}
     request = SimpleNamespace(request_id="legacy")
     with patch.object(MultiConnector, "get_num_new_matched_tokens", return_value=(17920, True)) as parent:
@@ -474,12 +579,72 @@ def _make_connector(*, requires_full_blocks: bool = False):
     )
 
 
+@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Range loading was introduced by vLLM #54240")
+def test_range_load_retains_exclusive_provider_and_async_completion():
+    chosen, sibling = _make_connector(), _make_connector()
+    chosen.get_num_new_matched_tokens = MagicMock(return_value=(32, True))
+    chosen.get_loaded_kv_cache_group_ids_for_prefix = MagicMock(return_value=(0,))
+    connector = AscendMultiConnector.__new__(AscendMultiConnector)
+    connector._range_load = True
+    connector._load_plans = {}
+    connector._async_load_connectors_to_send = {}
+    connector._connectors = [sibling, chosen]
+    connector._dspark_prefix_provider_index = 1
+    request = SimpleNamespace(request_id="range")
+    blocks = _FakeBlocks()
+    assert connector.get_num_new_matched_tokens(request, 16) == (32, True)
+    assert connector.get_loaded_kv_cache_group_ids_for_prefix(request, 48) == (0,)
+    connector.update_state_after_alloc(request, blocks, 32)
+    chosen.update_state_after_alloc.assert_called_once_with(request, blocks, 32)
+    sibling.update_state_after_alloc.assert_called_once_with(request, blocks, 0)
+    assert connector._async_load_connectors_to_send == {"range": (1,)}
+
+
+@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Range loading was introduced by vLLM #54240")
+def test_range_load_observer_sees_adopted_prefix_without_joining_async_loads():
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import KVLoadRange
+    from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import ConnectorLoad, RequestLoadPlan
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+
+    first, second = _make_connector(), _make_connector()
+    for provider in (first, second):
+        provider.update_state_after_alloc_for_range = MagicMock()
+        provider.get_loaded_kv_cache_group_ids = MagicMock(return_value=(0,))
+    observer = _make_connector(requires_full_blocks=True)
+    unrelated = _make_connector()
+    connector = AscendMultiConnector.__new__(AscendMultiConnector)
+    connector._range_load = True
+    connector._connectors = [first, second, observer, unrelated]
+    connector._async_load_connectors_to_send = {}
+    connector._kv_cache_config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(manager_cls=FullAttentionManager)])
+    connector._load_plans = {
+        "range": RequestLoadPlan(
+            assignments=(ConnectorLoad(0, KVLoadRange(16, 32), True), ConnectorLoad(1, KVLoadRange(32, 64), True)),
+            is_async=True,
+            fallback_index=1,
+            load_modes=(True, True, False, False),
+        )
+    }
+    request = SimpleNamespace(request_id="range")
+    blocks = _FakeBlocks()
+    # Only 32 of the 48 matched external tokens were adopted.
+    connector.update_state_after_alloc(request, blocks, 32)
+    first.update_state_after_alloc_for_range.assert_called_once_with(request, blocks, KVLoadRange(16, 32))
+    second.update_state_after_alloc_for_range.assert_called_once_with(request, blocks, KVLoadRange(32, 48))
+    first.update_state_after_alloc.assert_not_called()
+    second.update_state_after_alloc.assert_not_called()
+    observer.update_state_after_alloc.assert_called_once_with(request, blocks, 32)
+    unrelated.update_state_after_alloc.assert_called_once_with(request, blocks, 0)
+    assert connector._async_load_connectors_to_send == {"range": (0, 1)}
+
+
 def test_update_state_after_alloc_forwards_full_blocks_to_observer():
     chosen = _make_connector()
     full_blocks_observer = _make_connector(requires_full_blocks=True)
     unrelated = _make_connector()
     connector = AscendMultiConnector.__new__(AscendMultiConnector)
     connector._connectors = [chosen, full_blocks_observer, unrelated]
+    connector._range_load = False
     connector._requests_to_connector = {"req-0": 0}
     request = SimpleNamespace(request_id="req-0")
     blocks = _FakeBlocks()
@@ -502,6 +667,7 @@ def test_update_state_after_alloc_forwards_observer_without_chosen_connector():
     full_blocks_observer = _make_connector(requires_full_blocks=True)
     connector = AscendMultiConnector.__new__(AscendMultiConnector)
     connector._connectors = [full_blocks_observer]
+    connector._range_load = False
     connector._requests_to_connector = {}
     connector._requires_full_dspark_prompt = True
     request = SimpleNamespace(request_id="req-0")
@@ -539,6 +705,7 @@ def test_layerwise_store_does_not_receive_sibling_hit_length():
     chosen = _make_connector()
     connector = AscendMultiConnector.__new__(AscendMultiConnector)
     connector._connectors = [chosen, store]
+    connector._range_load = False
     connector._requests_to_connector = {request.request_id: 0}
 
     connector.update_state_after_alloc(request, blocks, num_external_tokens=32)
@@ -572,7 +739,8 @@ def test_update_state_after_alloc_tracks_offloading_blocks_when_sibling_chosen()
 
     offloading_scheduler = OffloadingConnectorScheduler.__new__(OffloadingConnectorScheduler)
     recorded_block_ids: set[int] = set()
-    if vllm_version_is("0.34.0"):
+    # vLLM #68860 renamed the write set on the verified vLLM main pin.
+    if vllm_version_is("0.35.0"):
         offloading_scheduler._current_batch_allocated_block_ids = recorded_block_ids
     else:
         offloading_scheduler._current_batch_write_candidate_block_ids = recorded_block_ids
@@ -581,20 +749,28 @@ def test_update_state_after_alloc_tracks_offloading_blocks_when_sibling_chosen()
     chosen = _make_connector()
     connector = AscendMultiConnector.__new__(AscendMultiConnector)
     connector._connectors = [chosen, sibling]
+    connector._range_load = False
     connector._requests_to_connector = {"req-0": 0}
     request = SimpleNamespace(request_id="req-0")
-    if not vllm_version_is("0.34.0"):
-        offloading_scheduler._req_status = {
-            request.request_id: SimpleNamespace(num_locally_computed_tokens=0, req_context=object())
-        }
-        offloading_scheduler._groups_sharing_offload_pool = frozenset({0, 1})
-        offloading_scheduler._group_configs_by_id = {
-            group_id: SimpleNamespace(
-                manager_cls=FullAttentionManager, sliding_window_size_in_chunks=None, tokens_per_block=16
-            )
-            for group_id in offloading_scheduler._groups_sharing_offload_pool
-        }
-        offloading_scheduler.manager = SimpleNamespace(lock=nullcontext(), commit_hits=MagicMock())
+    if vllm_version_is("0.35.0"):
+        status = SimpleNamespace(num_locally_computed_tokens=0, req_context=object())
+    else:
+        from vllm.v1.kv_offload.base import ReqContext
+
+        status = SimpleNamespace(
+            num_locally_computed_tokens=0,
+            load_sources={},
+            make_req_context=lambda: ReqContext(req_id=request.request_id),
+        )
+    offloading_scheduler._req_status = {request.request_id: status}
+    offloading_scheduler._groups_sharing_offload_pool = frozenset({0, 1})
+    offloading_scheduler._group_configs_by_id = {
+        group_id: SimpleNamespace(
+            manager_cls=FullAttentionManager, sliding_window_size_in_chunks=None, tokens_per_block=16
+        )
+        for group_id in offloading_scheduler._groups_sharing_offload_pool
+    }
+    offloading_scheduler.manager = SimpleNamespace(lock=nullcontext(), commit_hits=MagicMock())
     blocks = KVCacheBlocks(
         blocks=(
             [KVCacheBlock(block_id=0), KVCacheBlock(block_id=7), KVCacheBlock(block_id=8)],
