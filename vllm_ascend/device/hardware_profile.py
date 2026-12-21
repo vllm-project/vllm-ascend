@@ -177,9 +177,6 @@ class HardwareCapability(Enum):
     IRQ_CPU_RESERVATION = auto()
     # Create the local communication resource used by supported KV-transfer deployments.
     LOCAL_KV_COMM_RESOURCE = auto()
-    # Cast packed FP4 weights to FRACTAL_NZ via a bare uint8 view so tiling does
-    # not derive C0=32 from customize_dtype/input_dtype hints (rejected on A6).
-    BARE_UINT8_FP4_NZ_CAST = auto()
     # Disable PTA op_early_start during device initialization when a chip's
     # runtime rejects or regresses with it enabled.
     DISABLE_OP_EARLY_START = auto()
@@ -651,64 +648,26 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
             moe_comm_policy=MoECommPolicy.CAPACITY_AND_EXPERT_DENSITY,
             quantization_backend_family=QuantizationBackendFamily.STANDARD,
             native_weight_formats=_FP8_WEIGHT_FORMATS,
-            # Explicit whitelist matching the A5 profile pattern.
-            # Excluded from A5's set (11):
-            # - ADD_RMS_NORM_BIAS_OP (no aclnnAddRmsNormBias on A6)
-            # - DSV41_PACKED_CACHE, SCATTER_ND_CACHE_STORE, SCATTER_ND_FP8_CACHE_STORE
-            #   (generic cache writes; packed-cache ops are not registered on A6)
-            # - FLASH_ATTN_NPU_3 (no A6 model tiling entry)
-            # - FLA_GDN_PREFILL, FLA_GDN_PREFILL_CHUNK32, FLA_GDN_RECURRENT_FUSION
-            #   (chunk32 fails with EZ0026 on A6; chunk64 is enabled in the Qwen PR)
-            # - FOREACH_ADD_V2 (only in-place V1 exists on A6)
-            # - GRAPH_MM_REDUCE_SCATTER_FUSION (AIV comm mode rejected on A6)
-            # - NPU_TOP_K_TOP_P (no ascend960dt TopKTopP binary)
-            # (ATB_EXTENSIONS and ATB_WARMUP are absent from both A5 and A6.)
+            # Explicit minimal whitelist of capabilities verified on Ascend 960
+            # (DT) or required by its baseline runtime paths. Model-specific and
+            # unverified capabilities (graph fusion, LoRA, TileLang, MegaMoE,
+            # Engram, Kimi/MiniMax/Qwen4Exp, etc.) are intentionally omitted
+            # until validated in their respective follow-up PRs.
             capabilities=frozenset(
                 {
                     HardwareCapability.AUTO_ENABLE_CUSTOM_OPS,
-                    HardwareCapability.CANN_MEGAMOE,
-                    HardwareCapability.CANN_MEGAMOE_MXFP,
-                    HardwareCapability.DEEPGEMM_MEGA_MOE,
-                    HardwareCapability.CANN_MEGAMOE_SHARED_EXPERT_FUSION,
-                    HardwareCapability.DEVICE_LENGTH_FLASH_ATTN,
-                    HardwareCapability.CHUNKED_PREFILL_PHASE_SPLIT,
                     HardwareCapability.CLUSTER_CPU_TOPOLOGY,
+                    HardwareCapability.DISABLE_OP_EARLY_START,
                     HardwareCapability.DSA_C128_STATE_SMALL_BLOCK_SIZES,
                     HardwareCapability.DSV4_COMPRESSED_CACHE,
-                    HardwareCapability.ENGRAM_UNROTATED_GATE,
-                    HardwareCapability.ENGRAM_MXFP8,
-                    HardwareCapability.DEEPGEMM_MEGA_MHC,
-                    HardwareCapability.KIMI_DECODE_FUSED_OPS,
                     HardwareCapability.DYNAMIC_MX_QUANT_FUSION,
                     HardwareCapability.DYNAMIC_MX_QUANT_SCALE_ALG_ONE,
                     HardwareCapability.FP8_ATTENTION,
-                    HardwareCapability.CROSS_DP_HBM_ENGRAM,
-                    HardwareCapability.INDEXER_QUANT_CACHE,
                     HardwareCapability.FUSED_ROTARY_MUL_INTERLEAVE,
-                    HardwareCapability.GRAPH_MULS_ADD_FUSION,
-                    HardwareCapability.GRAPH_NORM_QUANT_FUSION,
-                    HardwareCapability.LOCAL_KV_COMM_RESOURCE,
-                    HardwareCapability.LORA_CUSTOM_OPS,
-                    HardwareCapability.MC2_HIERARCHY_COMM,
-                    HardwareCapability.MLA_FLASH,
-                    HardwareCapability.MLAPO_NATIVE_WEIGHTS,
-                    HardwareCapability.MINIMAX_M3_GBSA_METADATA_REUSE,
-                    HardwareCapability.MOE_DISPATCH_EXTRA_ARGS,
-                    HardwareCapability.MOE_DISPATCH_SHARED_EXPERT_ARGS,
-                    HardwareCapability.MM_REDUCE_SCATTER_AI_CPU_INFERENCE,
-                    HardwareCapability.MM_REDUCE_SCATTER_BF16,
-                    HardwareCapability.MOE_GATING_TOP_K_HASH_VISION,
-                    HardwareCapability.NPUGRAPH_EX,
-                    HardwareCapability.QWEN4EXP_HC_GATE_MIX_ROW_BLOCK,
+                    HardwareCapability.INDEXER_QUANT_CACHE,
                     HardwareCapability.RUNTIME_CUSTOM_OPS,
                     HardwareCapability.STANDARD_MAMBA_PATCH,
                     HardwareCapability.STANDARD_WORKER_PATCHES,
-                    HardwareCapability.SWIGLU_OAI_MX_QUANT,
-                    HardwareCapability.SUPPORT_TILELANG,
-                    HardwareCapability.TRITON_BATCH_MEMCPY,
-                    HardwareCapability.UNRESTRICTED_MLAPO,
-                    HardwareCapability.BARE_UINT8_FP4_NZ_CAST,
-                    HardwareCapability.DISABLE_OP_EARLY_START,
                 }
             ),
         ),

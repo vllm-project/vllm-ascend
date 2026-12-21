@@ -233,11 +233,8 @@ elif [[ "$SOC_VERSION" =~ ^ascend960 ]]; then
     log "matched SOC branch: ascend960"
 
     CUSTOM_OPS_ARRAY=(
-        "scatter_nd_update_sk"
-        "moe_gating_top_k_hash"
         "compressor_metadata"
         "swiglu_group_quant"
-        "attn_res_fwd"
     )
 
     SOC_ARG="${SOC_VERSION%%_*}"
