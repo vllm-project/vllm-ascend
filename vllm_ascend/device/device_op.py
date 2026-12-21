@@ -1045,12 +1045,23 @@ class BaseDeviceAdaptor:
         cu_seqlens = prebuilt_meta.cu_seqlens_host
         chunk_indices = prebuilt_meta.chunk_indices_chunk64_host
         keep_meta = prebuilt_meta.keep_meta
-        # Keep the kernel's intermediate chunk states in (K, V) layout
-        # (state_v_first=False) and transpose only the boundary states.  The
-        # adaptor contract stays V-first [N, Hv, Dv, Dk] for callers.  Advanced
-        # indexing of the transposed view returns a contiguous (K, V) tensor.
         if keep_meta is not None:
             cu_seqlens = prebuilt_meta.cu_seqlens_kern
+
+        # Use state_v_first=False only when chunk count amortizes the two
+        # boundary transposes (crossover verified on A3: >=8 chunks and >2 chunks/seq).
+        num_seqs = max(len(cu_seqlens) - 1, 0)
+        num_chunks = sum(
+            (int(cu_seqlens[i + 1]) - int(cu_seqlens[i]) + 63) // 64
+            for i in range(num_seqs)
+            if int(cu_seqlens[i + 1]) > int(cu_seqlens[i])
+        )
+        use_state_v_first = not (num_chunks >= 8 and num_chunks > 2 * num_seqs)
+
+        if use_state_v_first:
+            initial_state_kern = initial_state[keep_meta] if keep_meta is not None else initial_state
+        elif keep_meta is not None:
+            # Advanced indexing of the transposed view returns a contiguous (K, V) tensor.
             initial_state_kern = initial_state.transpose(-2, -1)[keep_meta]
         else:
             initial_state_kern = initial_state.transpose(-2, -1).contiguous()
@@ -1073,14 +1084,15 @@ class BaseDeviceAdaptor:
             use_beta_sigmoid_in_kernel=False,
             allow_neg_eigval=False,
             disable_recompute=False,
-            state_v_first=False,
+            state_v_first=use_state_v_first,
         )
-        final_state = final_state.transpose(-2, -1)
+        if not use_state_v_first:
+            final_state = final_state.transpose(-2, -1)
         if keep_meta is not None:
             full_final_state = initial_state.clone()
             full_final_state[keep_meta] = final_state
             final_state = full_final_state
-        else:
+        elif not use_state_v_first:
             final_state = final_state.contiguous()
         return output, final_state
 
