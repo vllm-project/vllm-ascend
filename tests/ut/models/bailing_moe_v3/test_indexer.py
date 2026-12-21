@@ -67,12 +67,29 @@ def test_dspark_capture_is_limited_to_ling_verification(monkeypatch):
         builder.build_for_cudagraph_capture(common)
     common.num_reqs = 1
     captured = builder.build_for_cudagraph_capture(common)
-    assert captured.dspark_graph and captured.indexer_max_seq_len == 40960
+    assert captured.dspark_graph and captured.indexer_max_seq_len == 1_048_576
     assert captured.prefill_gather_pages is None
-    builder.dspark_capture_max_seq_len = 92_160
-    captured = builder.build_for_cudagraph_capture(common)
-    assert captured.dspark_graph and captured.indexer_max_seq_len == 92_160
-    assert captured.prefill_gather_pages is None
+    spec.enforce_eager = False
+    # The draft manager builds its own 5*B plan. The target only needs 6*B.
+    assert not use_ling_dspark_graph(config)
+    config.compilation_config.cudagraph_capture_sizes = list(range(6, 97, 6))
+    for requests in range(1, 17):
+        common.num_reqs = requests
+        meta.block_table = torch.empty((requests, 1639))
+        for width in (1, 6):
+            meta.num_input_tokens = requests * width
+            meta.max_query_len = width
+            meta.query_start_loc_cpu = torch.arange(requests + 1) * width
+            captured = builder.build_for_cudagraph_capture(common)
+            assert captured.dspark_graph and captured.indexer_max_seq_len == 1_048_576
+            assert captured.prefill_gather_pages is None
+    meta.query_start_loc_cpu[2] -= 1
+    with pytest.raises(ValueError, match="verification block"):
+        builder.build_for_cudagraph_capture(common)
+    meta.query_start_loc_cpu[2] += 1
+    meta.block_table = meta.block_table[:, :-1]
+    with pytest.raises(ValueError, match="full KV table"):
+        builder.build_for_cudagraph_capture(common)
     config.model_config.architecture = "OtherModel"
     assert not use_ling_dspark_graph(config)
     config.model_config.architecture = "BailingMoeV3ForCausalLM"
@@ -333,6 +350,58 @@ def test_tiled_decode_keeps_the_same_topk_at_each_request_boundary(monkeypatch):
     monkeypatch.setattr(csa, "_MAX_DECODE_KEY_ELEMENTS", 2 * 5 * 160 * 128)
     actual = AscendLingCSAIndexer._score(indexer, query, weights, cache, metadata, attn)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("width", [1, 6])
+def test_dspark_graph_reuses_only_the_owning_requests_visible_pages(monkeypatch, width):
+    # Exercise a partial last page and a partial final request tile. The
+    # cache past each live prefix contains stale or out-of-range page IDs.
+    requests, page_size, dim, heads = 5, 4, 8, 2
+    capacity = 59
+    groups = math.ceil(capacity / RATIO)
+    table = torch.tensor(
+        [[1, 99, -1, 8], [2, 3, 4, 5], [6, 7, 8, -1], [9, 10, 11, 12], [-1, 99, -1, 99]], dtype=torch.int32
+    )
+    lengths = torch.tensor([12, 52, 39, capacity, 0], dtype=torch.int32)
+    ends = lengths.clamp_min(width).long()
+    positions = (ends[:, None] - width + torch.arange(width)).flatten()
+    metadata = SimpleNamespace(positions=positions, raw_seq_lens=lengths, block_table=table)
+    attn = SimpleNamespace(dspark_graph=True, max_query_len=width, indexer_max_seq_len=capacity)
+    indexer = SimpleNamespace(ratio=RATIO, topk_tokens=8)
+    rng = torch.Generator().manual_seed(63)
+    cache = torch.randint(-4, 5, (13, page_size, 1, dim), generator=rng).bfloat16()
+    q = torch.randint(-4, 5, (requests * width, heads, dim), generator=rng).bfloat16()
+    weights = torch.randint(-2, 3, (requests * width, heads), generator=rng).float()
+    monkeypatch.setattr(csa, "_MAX_DECODE_KEY_ELEMENTS", 2 * groups * max(dim, width * heads))
+    for _ in range(2):
+        selected = AscendLingCSAIndexer._score(indexer, q, weights, cache, metadata, attn)
+        for row in range(requests * width):
+            request = row // width
+            visible = min(int(positions[row]) + 1, int(lengths[request]))
+            size = visible // RATIO
+            pages = table[request, : math.ceil(size / page_size)].long()
+            bank = cache[pages].reshape(-1, dim)[:size]
+            scores = csa_block_scores(q[row : row + 1], bank, weights[row : row + 1])
+            expected = csa_select_tokens(scores, torch.tensor([visible]), RATIO, 8)
+            torch.testing.assert_close(selected[row], expected[0], rtol=0, atol=0)
+        # Same graph shape, different sequence lengths and physical banks.
+        table[[1, 3]] = table[[3, 1]]
+        lengths[:4] -= 3
+        positions[: 4 * width] -= 3
+
+
+@pytest.mark.parametrize("width", [1, 6])
+def test_dspark_gather_uses_one_page_table_per_request(width):
+    page_size = 4
+    cache = torch.arange(5 * page_size).view(5, page_size, 1, 1)
+    table = torch.tensor([[4, 1], [3, 2], [0, -1], [99, 99]], dtype=torch.int32)
+    indices = torch.tensor([0, 3, 4, 7, -1], dtype=torch.int32).expand(4 * width, 1, -1)
+    packed, local, ids, lengths = _gather_csa_decode((cache, cache), table, indices)
+    assert lengths.tolist() == [4] * (2 * width) + [0] * (2 * width)
+    assert (ids[2 * width :] == -1).all()
+    for row in range(2 * width):
+        expected = [16, 19, 4, 7] if row < width else [12, 15, 8, 11]
+        assert packed[0][local[row, 0]].flatten().tolist() == expected
 
 
 def test_csa_decode_gather_bounds_scratch_for_million_token_page_tables():

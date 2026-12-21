@@ -9,13 +9,20 @@ from torch import nn
 from vllm.config import VllmConfig
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
+from vllm.utils.math_utils import cdiv
 
 from vllm_ascend.attention.indexer_kpool import AscendIndexerKPoolMetadata, Glm5NextKPoolIndexerBackend
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.models.bailing_moe_v3 import use_ling_dspark_graph
 from vllm_ascend.models.bailing_moe_v3.csa_cache import store_csa
-from vllm_ascend.models.bailing_moe_v3.csa_prefill import csa_block_scores, ling_csa_prefill, round_prefill_e4m3
+from vllm_ascend.models.bailing_moe_v3.csa_prefill import (
+    _expand_groups,
+    _stable_keys,
+    csa_block_scores,
+    ling_csa_prefill,
+    round_prefill_e4m3,
+)
 from vllm_ascend.models.glm5next.kv_cache import (
     Glm5NextIndexerCache,
     Glm5NextTailCache,
@@ -82,6 +89,72 @@ def csa_select_tokens(logits: torch.Tensor, visible_lengths: torch.Tensor, ratio
     result[:, :budget] = members
     result.scatter_(1, complete.clamp(0, k)[:, None] * ratio + offsets, tail.int())
     return result.int()
+
+
+def _select_dspark_tokens(scores, visible, ratio, budget):
+    """Keep graph selection device-only, including ties at the last group."""
+    rows, groups = scores.shape
+    k = budget // ratio
+    if scores.device.type != "npu" or get_ascend_device_type() != AscendDeviceType.A3 or (ratio, k) != (4, 512):
+        return csa_select_tokens(scores, visible, ratio, budget)
+
+    # Reuse the FP32 tie repair and packer, without prefill's host-side
+    # candidate check. Every verification row has a different causal cutoff.
+    ids = torch.arange(groups, dtype=torch.int32, device=scores.device)
+    scores.masked_fill_(ids[None, :] >= (visible.int() // ratio)[:, None], -torch.inf)
+    top = scores.topk(k, sorted=False).values
+    rank = torch.empty_like(scores)
+    tile = 1024
+    _stable_keys[(rows, cdiv(groups, tile))](scores, top, rank, groups, k, tile)
+    selected = rank.topk(k, largest=False, sorted=False).indices.float()
+    ordered = selected.topk(k, largest=False, sorted=True).values
+    tokens = scores.new_empty((rows, budget + ratio - 1), dtype=torch.int32)
+    _expand_groups[(rows,)](ordered, visible - 1, tokens, k, ratio)
+    return tokens
+
+
+def _score_dspark(q, weights, cache, metadata, attn_metadata, ratio, budget):
+    """Uniform verification with one paged bank per request and no host length reads."""
+    table = metadata.block_table
+    requests = table.shape[0]
+    width = attn_metadata.max_query_len
+    rows, heads, dim = q.shape
+    if rows != requests * width:
+        raise ValueError("Ling DSpark indexer requires one equal-width query block per request")
+    groups = cdiv(attn_metadata.indexer_max_seq_len, ratio)
+    pages = cdiv(groups, cache.shape[1])
+    if not pages or pages > table.shape[1]:
+        raise ValueError("Ling DSpark indexer block table is too small for the captured sequence length")
+
+    visible = (metadata.positions[:rows] + 1).view(requests, width)
+    lengths = getattr(metadata, "raw_seq_lens", None)
+    if lengths is not None:
+        visible = torch.minimum(visible, lengths[:requests, None])
+    visible = visible.clamp_min(0)
+    if groups <= budget // ratio:
+        return csa_select_tokens(q.new_empty(rows, 0), visible.flatten(), ratio, budget)
+
+    # The captured table can contain stale physical IDs after the live
+    # suffix. Never dereference those IDs, including on the final partial
+    # 640-token page of a 1M graph. Page zero is the reserved null block.
+    table = table[:, :pages]
+    columns = torch.arange(pages, dtype=torch.int32, device=q.device)
+    active = columns[None, :] * cache.shape[1] < (visible[:, -1:] // ratio)
+    ids = torch.where(active & (table > 0) & (table < cache.shape[0]), table, 0).long()
+    # Bound each of the FP32 key bank and QK products independently. Keep
+    # all candidates of a single request together for exact global TopK.
+    step = max(1, _MAX_DECODE_KEY_ELEMENTS // (groups * max(dim, width * heads)))
+    scores = q.new_empty((rows, groups), dtype=torch.float32)
+    for start in range(0, requests, step):
+        stop = min(start + step, requests)
+        lo, hi = start * width, stop * width
+        keys = cache.index_select(0, ids[start:stop].flatten()).view(stop - start, -1, dim)
+        queries = q[lo:hi].reshape(stop - start, width * heads, dim)
+        dots = torch.bmm(queries.float(), keys[:, :groups].float().transpose(1, 2))
+        dots = dots.view(hi - lo, heads, groups)
+        scores[lo:hi] = dots.relu_().mul_(weights[lo:hi].unsqueeze(-1)).sum(1)
+        del keys, dots
+    return _select_dspark_tokens(scores, visible.flatten(), ratio, budget)
 
 
 def _rotate(x, cos, sin, interleave):
@@ -187,7 +260,7 @@ class AscendLingCSAIndexer(nn.Module):
             or (not config.model_config.enforce_eager and not use_ling_dspark_graph(config))
         ):
             raise NotImplementedError(
-                "Ling CSA requires Ling V3 MLA DSpark with --enforce-eager or the single-request K=5 decode graph"
+                "Ling CSA requires Ling V3 MLA DSpark with --enforce-eager or the K=5 decode graph"
             )
         if (
             self.head_dim != 128
@@ -239,6 +312,8 @@ class AscendLingCSAIndexer(nn.Module):
         return (visible // self.ratio * self.ratio).clamp_max(self.topk_tokens) + visible % self.ratio
 
     def _score(self, q, weights, cache, metadata, attn_metadata):
+        if getattr(attn_metadata, "dspark_graph", False):
+            return _score_dspark(q, weights, cache, metadata, attn_metadata, self.ratio, self.topk_tokens)
         visible = metadata.positions[: q.shape[0]] + 1
         table = metadata.block_table
         page_size = cache.shape[1]
@@ -265,10 +340,6 @@ class AscendLingCSAIndexer(nn.Module):
         if attn_metadata.indexer_max_seq_len:
             span = self.ratio * page_size
             required_pages = (attn_metadata.indexer_max_seq_len + span - 1) // span
-            # The compressed key table is independent of the MLA table. A
-            # truncated graph would silently omit candidates at high positions.
-            if required_pages > pages and getattr(attn_metadata, "dspark_graph", False):
-                raise ValueError("Ling DSpark indexer block table is too small for the captured sequence length")
             pages = min(pages, required_pages)
         if pages * page_size <= self.topk_tokens // self.ratio:
             return csa_select_tokens(q.new_empty(q.shape[0], 0), visible, self.ratio, self.topk_tokens)

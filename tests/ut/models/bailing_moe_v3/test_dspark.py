@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -118,3 +119,87 @@ def test_noncausal_block_shares_one_history_window_per_request(monkeypatch, leng
     torch.testing.assert_close(cache, original)
     torch.testing.assert_close(meta.decode.block_table, table)
     assert meta.decode.seq_lens_list == list(lengths)
+
+
+def test_graph_gather_tracks_device_lengths_across_rejection_and_window_boundary(monkeypatch):
+    monkeypatch.setattr(dspark, "load_mla_cache_rows_by_slots", _read_rows_on_cpu)
+    table = torch.arange(1, 39, dtype=torch.int32).view(19, 2).t().flip(1)
+    slots = torch.arange(39 * PAGE)
+    cache = torch.stack((slots // PAGE, slots % PAGE, -slots % PAGE), dim=-1).view(39, PAGE, 1, 3).bfloat16()
+    result = DecodeMLAPreprocessResult(k_nope=cache[..., :2], k_pe=cache[..., 2:])
+    meta = _metadata(table, [QUERIES, QUERIES])
+    device_lengths = torch.tensor([QUERIES, QUERIES], dtype=torch.int32)
+    # Simulate graph capture with only K dummy query tokens. The host
+    # lengths used here must never determine the captured gather offsets.
+    meta.decode = dspark._LingDraftDecodeMetadata(
+        **vars(meta.decode), graph_window_size=WINDOW, window_seq_lens=device_lengths
+    )
+    for lengths in ((QUERIES, 37), (WINDOW + 1, WINDOW), (2307, 17), (2303, 22)):
+        device_lengths.copy_(torch.tensor(lengths))
+        compact, actual = dspark._windowed_decode(_decode_inputs, WINDOW, result, PAGE, meta)
+        assert actual.decode.block_table.shape == (2, 17)
+        packed = torch.cat((compact.k_nope, compact.k_pe), dim=-1)
+        for row, n in enumerate(lengths):
+            history = cache[table[row].long()].reshape(-1, 3)[:n]
+            expected = history[-WINDOW:]
+            replay = packed[actual.decode.block_table[row].long()].reshape(-1, 3)
+            torch.testing.assert_close(replay[: len(expected)], expected)
+            assert torch.count_nonzero(replay[len(expected) :]) == 0
+    assert meta.decode.seq_lens_list == [QUERIES, QUERIES]
+
+
+def test_graph_rope_storage_refreshes_in_place(monkeypatch):
+    builder = dspark._LingDraftBuilder.__new__(dspark._LingDraftBuilder)
+    builder.rotary = SimpleNamespace(cos_sin_cache=torch.arange(64 * 64).view(64, 64).bfloat16())
+    builder.graph_window_size = WINDOW
+    builder.graph_cos = torch.empty((2 * QUERIES, 1, 1, 64), dtype=torch.bfloat16)
+    builder.graph_sin = torch.empty_like(builder.graph_cos)
+    builder.num_decodes = 2
+    builder.num_decode_tokens = 2 * QUERIES
+    common = _metadata(torch.zeros((2, 1), dtype=torch.int32), [QUERIES, QUERIES])
+    initial = dspark._LingDraftDecodeMetadata(**vars(common.decode))
+    monkeypatch.setattr(
+        dspark.AscendMLAMetadataBuilder, "build_decode_metadata", lambda self, prefix, common: replace(initial)
+    )
+    captured = builder.build_decode_metadata(0, common)
+    initial.input_positions = torch.tensor([4, 5, 6, 7, 8, 23, 24, 25, 26, 27])
+    updated = builder.build_decode_metadata(0, common)
+    assert captured.cos.data_ptr() == updated.cos.data_ptr()
+    assert captured.sin.data_ptr() == updated.sin.data_ptr()
+    assert captured.window_seq_lens.data_ptr() == common.seq_lens.data_ptr()
+    expected = dspark._draft_rope(builder.rotary, initial.input_positions)
+    torch.testing.assert_close(captured.cos, expected[0])
+    torch.testing.assert_close(captured.sin, expected[1])
+
+
+def test_draft_rope_covers_target_verification_capture(monkeypatch):
+    # V2 builds metadata for all groups before running the target. This is
+    # wider than the draft query even when both forwards use exact graphs.
+    monkeypatch.setattr(dspark.AscendMLAMetadataBuilder, "__init__", lambda *args: None)
+    rotary = SimpleNamespace(cos_sin_cache=torch.arange(512 * 64).view(512, 64).bfloat16())
+    layer = SimpleNamespace(impl=SimpleNamespace(rotary_emb=rotary))
+    spec = SimpleNamespace(
+        enforce_eager=False,
+        draft_model_config=SimpleNamespace(hf_config=SimpleNamespace(swa_window_size=2048)),
+        num_speculative_tokens=QUERIES,
+    )
+    cfg = SimpleNamespace(
+        compilation_config=SimpleNamespace(static_forward_context={"draft": layer}, cudagraph_mode=True),
+        speculative_config=spec,
+        scheduler_config=SimpleNamespace(max_num_seqs=16, max_num_batched_tokens=512),
+    )
+    builder = dspark._LingDraftBuilder(None, ["draft"], cfg, torch.device("cpu"))
+    common = _metadata(torch.ones(16, 1, dtype=torch.int32), [QUERIES] * 16)
+    initial = dspark._LingDraftDecodeMetadata(**vars(common.decode))
+    monkeypatch.setattr(
+        dspark.AscendMLAMetadataBuilder, "build_decode_metadata", lambda self, prefix, common: replace(initial)
+    )
+    builder.num_decodes = 16
+    for width in (QUERIES + 1, QUERIES, 1):
+        rows = 16 * width
+        builder.num_decode_tokens = rows
+        initial.input_positions = torch.arange(rows)
+        info = builder.build_decode_metadata(0, common)
+        assert info.cos.shape == (rows, 1, 1, 64)
+        assert info.cos.data_ptr() == builder.graph_cos.data_ptr()
+        torch.testing.assert_close(info.sin, dspark._draft_rope(rotary, initial.input_positions)[1])

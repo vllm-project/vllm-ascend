@@ -45,6 +45,32 @@ def test_convolution_pack_preserves_checkpoint_and_reload_storage(layer):
     assert (packed[:, 8:] == 7).all()
 
 
+@pytest.mark.parametrize("width", [1, 6])
+def test_dspark_recurrent_graph_retains_the_previous_accepted_column(layer, width):
+    # A verification may be followed by a single anchor at the length
+    # boundary. Only the anchor needs to rebase the previous accepted state.
+    requests = 4
+    state = torch.empty(25, 2, 2, 2)
+    table = torch.arange(1, 25, dtype=torch.int32).view(requests, 6)
+    accepted = torch.tensor([6, 1, 3, 2], dtype=torch.int32)
+    offsets = torch.arange(requests + 1, dtype=torch.int32) * width
+    q = torch.empty(1, requests * width, 2, 2)
+    plan = layer._ascend_kda_state_copy = Mock()
+    with patch.object(AscendKDARuntime, "_run_recurrent", return_value=q) as kernel:
+        output = layer._run_recurrent(q, q, q, q, q, state, offsets, table, num_accepted_tokens=accepted)
+    assert output is q
+    assert kernel.call_args.args[-1] is table
+    if width == 1:
+        assert plan.gather.call_args.args[1].tolist() == [6, PAD_SLOT_ID, 15, 20]
+        assert plan.scatter.call_args.args[2].tolist() == [1, PAD_SLOT_ID, 13, 19]
+        assert kernel.call_args.kwargs["num_accepted_tokens"].tolist() == [1] * requests
+    else:
+        plan.gather.assert_not_called()
+        plan.scatter.assert_not_called()
+        assert kernel.call_args.kwargs["num_accepted_tokens"] is accepted
+    assert accepted.tolist() == [6, 1, 3, 2]
+
+
 @pytest.mark.parametrize("separate", [False, True])
 def test_gate_and_beta_reach_ascend_runtime_through_custom_op(layer, separate):
     layer.process_weights_after_loading(torch.bfloat16)

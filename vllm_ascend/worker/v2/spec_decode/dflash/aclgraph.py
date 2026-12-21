@@ -1,10 +1,12 @@
 from collections.abc import Callable, Mapping
+from copy import copy
 from typing import Any
 
 import torch
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import get_forward_context, set_forward_context
+from vllm.logger import logger
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cudagraph_utils import (  # type: ignore[import-not-found]
@@ -17,6 +19,7 @@ from vllm.v1.worker.utils import AttentionGroup
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.compilation.acl_graph import (
+    get_draft_graph_params,
     set_draft_graph_params,
     update_full_graph_params,
 )
@@ -29,7 +32,19 @@ from vllm_ascend.worker.v2.aclgraph_utils import collect_sorted_captured_token_s
 from vllm_ascend.worker.v2.utils import communicator_switch
 
 
+def _ling_draft_graph_config(config: VllmConfig, query_len: int) -> VllmConfig:
+    """Give anchor-sampled drafts their own exact K-row graph per batch."""
+    draft = copy(config)
+    draft.compilation_config = copy(config.compilation_config)
+    sizes = [query_len * batch for batch in range(1, config.scheduler_config.max_num_seqs + 1)]
+    draft.compilation_config.cudagraph_capture_sizes = sizes
+    draft.compilation_config.max_cudagraph_capture_size = sizes[-1]
+    return draft
+
+
 class DFlashAclGraphManager(DFlashCudaGraphManager):
+    _ling_draft_graph = False
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -38,6 +53,19 @@ class DFlashAclGraphManager(DFlashCudaGraphManager):
         decode_query_len: int,
         speculator: Any = None,
     ):
+        spec = getattr(vllm_config, "speculative_config", None)
+        draft = getattr(spec, "draft_model_config", None)
+        self._ling_draft_graph = (
+            "LingV3ForCausalLMDSparkMLA" in (getattr(draft, "architectures", None) or ())
+            and not spec.enforce_eager
+            and not vllm_config.model_config.enforce_eager
+        )
+        if self._ling_draft_graph:
+            if cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY or decode_query_len != spec.num_speculative_tokens:
+                raise RuntimeError("Ling DSpark draft requires a FULL decode graph with K queries per request")
+            vllm_config = _ling_draft_graph_config(vllm_config, decode_query_len)
+            self.ling_draft_replays = 0
+            self._ling_seen_sizes: set[int] = set()
         super().__init__(
             vllm_config,
             device,
@@ -53,6 +81,8 @@ class DFlashAclGraphManager(DFlashCudaGraphManager):
         # speculative decoding), so derive them from the capture descriptors
         # instead of the raw config sizes.
         self.capture_sizes = collect_sorted_captured_token_sizes(self._capture_descs)
+        if self._ling_draft_graph and self.capture_sizes != vllm_config.compilation_config.cudagraph_capture_sizes:
+            raise RuntimeError(f"Incomplete Ling DSpark draft graph plan: {self.capture_sizes}")
         # DFlash's parallel drafting forward has its own dedicated draft graph
         # path, independent of Eagle's prefill/decode split, so it always uses
         # the default draft params bucket (is_draft_model_prefill stays False in
@@ -92,6 +122,11 @@ class DFlashAclGraphManager(DFlashCudaGraphManager):
                 progress_bar_desc=progress_bar_desc,
                 **prepare_kwargs,
             )
+        if self._ling_draft_graph and self._max_full_descs_to_capture is None:
+            captured = sorted(desc.num_tokens for desc in self.graphs if desc.cg_mode == CUDAGraphMode.FULL)
+            if captured != self.capture_sizes:
+                raise RuntimeError(f"Incomplete Ling DSpark draft graph capture: {captured}")
+            logger.info("LING_DRAFT_GRAPH_CAPTURE sizes=%s", captured)
 
     def run_fullgraph(self, desc: BatchExecutionDescriptor) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         """Override run_fullgraph to update full graph params in run_fullgraph."""
@@ -105,6 +140,40 @@ class DFlashAclGraphManager(DFlashCudaGraphManager):
             desc.num_reqs,
             self.speculator.input_batch.seq_lens_cpu_upper_bound,
         )
+        if self._ling_draft_graph:
+            if desc.num_reqs != self.speculator.input_batch.num_reqs:
+                raise RuntimeError("Ling DSpark draft graph requires an exact batch match")
+            # A missing FIA update would leave an external event waiting
+            # forever. Check the registration before submitting graph tasks.
+            params = get_draft_graph_params()
+            layers = len(self.speculator.attn_backends)
+            metadata = draft_attn_metadatas[0]
+            if (
+                len(metadata) != layers
+                or not all(getattr(m.decode, "graph_window_size", None) for m in metadata.values())
+                or params is None
+                or any(
+                    len(items[num_tokens]) != layers for items in (params.attn_params, params.handles, params.events)
+                )
+            ):
+                raise RuntimeError(f"Ling DSpark draft FIA registration mismatch for {num_tokens} tokens")
+            result = self._graph_replay(desc, attn_backend, num_tokens, draft_attn_metadatas)
+            if not self.speculator._ling_replay_required:
+                return result  # Warmups do not count as live requests.
+            self.ling_draft_replays += 1
+            if (
+                self.ling_draft_replays <= 3
+                or num_tokens not in self._ling_seen_sizes
+                or self.ling_draft_replays % 100 == 0
+            ):
+                self._ling_seen_sizes.add(num_tokens)
+                logger.info(
+                    "LING_DRAFT_GRAPH_REPLAY replay=%d requests=%d tokens=%d",
+                    self.ling_draft_replays,
+                    desc.num_reqs,
+                    num_tokens,
+                )
+            return result
         if use_updatable_graph(attn_backend):
             return self._updatable_graph_replay(desc, draft_attn_metadatas)
         else:

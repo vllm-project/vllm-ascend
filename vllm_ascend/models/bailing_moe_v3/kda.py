@@ -147,10 +147,14 @@ class AscendBailingMoeV3KimiDeltaAttention(AscendKDARuntime, BailingMoeV3KimiDel
             # bypass this branch without a host read of the accepted counts.
             lengths = cu_seqlens.diff()
             rebase = (lengths > 0) & (num_accepted_tokens > lengths)
-            column = (num_accepted_tokens - 1).clamp_min(0).long()
+            # A q=1 graph still sees all K+1 state columns. Keep the gather
+            # in bounds even on an unused row, where the accepted count is
+            # irrelevant but the graph executes the gather unconditionally.
+            column = (num_accepted_tokens - 1).clamp(0, state_indices.shape[1] - 1).long()
             src = state_indices.gather(1, column[:, None]).flatten()
             dst = state_indices[:, 0]
-            rebase &= (src > NULL_BLOCK_ID) & (dst > NULL_BLOCK_ID)
+            rebase &= (src > NULL_BLOCK_ID) & (src < recurrent_state.shape[0])
+            rebase &= (dst > NULL_BLOCK_ID) & (dst < recurrent_state.shape[0])
             plan = self._ascend_kda_state_copy
             packed = plan.gather(recurrent_state, src.masked_fill(~rebase, PAD_SLOT_ID), None)
             plan.scatter(recurrent_state, packed, dst.masked_fill(~rebase, PAD_SLOT_ID))

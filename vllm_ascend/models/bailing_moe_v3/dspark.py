@@ -4,7 +4,7 @@
 
 from collections.abc import Iterable
 from copy import copy
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from functools import partial
 
 import torch
@@ -21,7 +21,7 @@ from vllm.model_executor.models.bailing_moe_v3 import (
 from vllm.model_executor.models.qwen3_dspark import DSparkConfidenceHead, DSparkMarkovHead
 from vllm.model_executor.models.utils import maybe_prefix
 
-from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLAMetadataBuilder
+from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLADecodeMetadata, AscendMLAMetadataBuilder
 from vllm_ascend.attention.utils import mark_fused_preprocess_weights
 from vllm_ascend.device.paged_mla_cache_read import load_mla_cache_rows_by_slots
 from vllm_ascend.models.qwen3_dspark import AscendQwen3DSparkForCausalLM, align_draft_weights
@@ -34,16 +34,48 @@ def _draft_rope(rotary, positions):
     return cos.repeat(1, 2)[:, None, None, :], sin.repeat(1, 2)[:, None, None, :]
 
 
+@dataclass
+class _LingDraftDecodeMetadata(AscendMLADecodeMetadata):
+    # FULL captures the gather from the persistent draft input buffers.
+    window_seq_lens: torch.Tensor | None = None
+    graph_window_size: int | None = None
+
+
 class _LingDraftBuilder(AscendMLAMetadataBuilder):
+    decode_metadata_cls = _LingDraftDecodeMetadata
+
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         layers = vllm_config.compilation_config.static_forward_context
         self.rotary = layers[layer_names[0]].impl.rotary_emb
         self.use_mla_rope = False  # Skip the global table lookup in the base builder.
+        self.graph_window_size = None
+        spec = vllm_config.speculative_config
+        if spec is not None and not spec.enforce_eager and vllm_config.compilation_config.cudagraph_mode:
+            self.graph_window_size = _draft_window(spec.draft_model_config.hf_config, spec.num_speculative_tokens)
+            # V2 builds draft-layer metadata during target capture as well.
+            # A full B=16 verification needs 96 rows before the 80-row draft
+            # replay, and a real prefill chunk can use the whole token budget.
+            rows = vllm_config.scheduler_config.max_num_batched_tokens
+            cache = self.rotary.cos_sin_cache
+            self.graph_cos = cache.new_empty((rows, 1, 1, cache.shape[-1]))
+            self.graph_sin = torch.empty_like(self.graph_cos)
 
     def build_decode_metadata(self, common_prefix_len, common_attn_metadata):
         info = super().build_decode_metadata(common_prefix_len, common_attn_metadata)
-        info.cos, info.sin = _draft_rope(self.rotary, info.input_positions[: self.num_decode_tokens])
+        rows = self.num_decode_tokens
+        cos, sin = _draft_rope(self.rotary, info.input_positions[:rows])
+        if self.graph_window_size is None:
+            info.cos, info.sin = cos, sin
+        else:
+            # The metadata builder runs outside capture. Every replay must
+            # refresh the same two addresses with *draft* positions.
+            info.cos = self.graph_cos[:rows].copy_(cos)
+            info.sin = self.graph_sin[:rows].copy_(sin)
+            info.graph_window_size = self.graph_window_size
+            # make_dummy and prepare_dflash_inputs share input_buffers.seq_lens.
+            # Its values already account for rejected tokens.
+            info.window_seq_lens = common_attn_metadata.seq_lens[: self.num_decodes]
         return info
 
 
@@ -62,14 +94,24 @@ def _windowed_decode(decode, width, result, block_size, metadata):
     """
     info = metadata.decode
     lengths = info.seq_lens_list
-    if max(lengths, default=0) <= width:
+    graph_lengths = getattr(info, "window_seq_lens", None)
+    if graph_lengths is None and max(lengths, default=0) <= width:
         return decode(result, block_size, metadata)
     table = info.block_table
     pages = (width + block_size - 1) // block_size
     device = table.device
-    starts = torch.tensor([max(0, n - width) for n in lengths], device=device, dtype=torch.long)
+    if graph_lengths is not None:
+        # Capture a single shape for short, long and mixed contexts. Only
+        # FIA's lengths are host parameters, updated separately on replay.
+        if info.graph_window_size != width or len(lengths) != graph_lengths.shape[0]:
+            raise ValueError("Ling DSpark draft graph window or request count mismatch")
+        live = graph_lengths.long()
+        starts = (live - width).clamp_min(0)
+        nrows = live.clamp(0, width)
+    else:
+        starts = torch.tensor([max(0, n - width) for n in lengths], device=device, dtype=torch.long)
+        nrows = torch.tensor([min(n, width) for n in lengths], device=device, dtype=torch.long)
     kept = [min(n, width) for n in lengths]
-    nrows = torch.tensor(kept, device=device, dtype=torch.long)
     offsets = torch.arange(pages * block_size, device=device)
     valid = offsets < nrows[:, None]
     positions = torch.where(valid, starts[:, None] + offsets, 0)

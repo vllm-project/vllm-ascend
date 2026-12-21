@@ -13,7 +13,12 @@ from vllm_ascend.attention.sfa_v1 import AscendSFABackend, AscendSFAImpl, Ascend
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware import AscendDeviceType
-from vllm_ascend.models.bailing_moe_v3 import DSPARK_GRAPH_QUERY_LEN, DSPARK_GRAPH_SEQ_LENS, use_ling_dspark_graph
+from vllm_ascend.models.bailing_moe_v3 import (
+    DSPARK_GRAPH_QUERY_LEN,
+    DSPARK_GRAPH_SEQ_LENS,
+    use_ling_dspark_dual_graph,
+    use_ling_dspark_graph,
+)
 
 
 class BailingSFABackend(AscendSFABackend):
@@ -86,7 +91,7 @@ def _gather_strided_sfa_cache(
 def _gather_csa_decode(
     kv_cache: tuple[torch.Tensor, ...], block_table: torch.Tensor, indices: torch.Tensor
 ) -> tuple[tuple[torch.Tensor, torch.Tensor], torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Pack just the selected rows for single-token queries, retaining their order.
+    """Pack selected rows of equal-width requests as independent one-token queries.
 
     A strided 1M context would reserve over 1 GiB per request if a graph
     allocated the full PA capacity. A decode needs at most 2,051 tokens.
@@ -95,10 +100,18 @@ def _gather_csa_decode(
     key, rope = kv_cache[:2]
     page_size = key.shape[1]
     batch, _, width = indices.shape
+    requests = block_table.shape[0]
+    if not requests or batch % requests:
+        raise ValueError("Ling CSA decode requires equal numbers of queries per request.")
     pages = cdiv(width, page_size)
-    valid = indices[:, 0] >= 0
-    logical = indices[:, 0].long().clamp_min(0)
-    blocks = block_table.gather(1, logical // page_size).long().clamp(0, key.shape[0] - 1)
+    # Fold each request's query rows together instead of expanding its 1M
+    # page table. Restore the original query order before packing the KV.
+    valid = (indices[:, 0] >= 0) & (indices[:, 0] < block_table.shape[1] * page_size)
+    logical = indices[:, 0].masked_fill(~valid, 0).long()
+    columns = (logical // page_size).reshape(requests, -1)
+    blocks = block_table.gather(1, columns).reshape_as(logical)
+    valid &= (blocks > 0) & (blocks < key.shape[0])
+    blocks = blocks.masked_fill(~valid, 0).long()
     rows = logical % page_size
 
     def gather(cache: torch.Tensor) -> torch.Tensor:
@@ -119,7 +132,7 @@ def _gather_csa_decode(
 
 class BailingSFAMetadataBuilder(AscendSFAMetadataBuilder):
     # The graph manager sets this on the worker's own builders for both
-    # warmup and capture. The dummy batch itself only has six positions.
+    # warmup and capture. The dummy batch has no historical context.
     dspark_capture_max_seq_len = DSPARK_GRAPH_SEQ_LENS[0]
 
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
@@ -162,14 +175,18 @@ class BailingSFAMetadataBuilder(AscendSFAMetadataBuilder):
         meta = super().build_for_cudagraph_capture(common_attn_metadata, **kwargs)
         if not use_ling_dspark_graph(self.vllm_config):
             return meta
+        requests = common_attn_metadata.num_reqs
+        width = meta.max_query_len
+        dual = use_ling_dspark_dual_graph(self.vllm_config)
         if (
-            common_attn_metadata.num_reqs != 1
-            or meta.num_input_tokens != DSPARK_GRAPH_QUERY_LEN
-            or meta.max_query_len != DSPARK_GRAPH_QUERY_LEN
-            or meta.query_start_loc_cpu[:2].tolist() != [0, DSPARK_GRAPH_QUERY_LEN]
+            not 1 <= requests <= self.vllm_config.scheduler_config.max_num_seqs
+            or not (width == DSPARK_GRAPH_QUERY_LEN or (dual and width == 1))
+            or meta.num_input_tokens != requests * width
+            or meta.query_start_loc_cpu[: requests + 1].tolist() != list(range(0, meta.num_input_tokens + 1, width))
+            or meta.block_table.shape[0] != requests
             or meta.block_table.shape[1] * meta.block_size < self.vllm_config.model_config.max_model_len
         ):
-            raise ValueError("Ling DSpark capture requires one complete verification block and a full KV table")
+            raise ValueError("Ling DSpark capture requires uniform verification blocks and a full KV table per request")
         # The capture batch is shorter than real contexts. Replay is bounded at dispatch.
         meta.indexer_max_seq_len = self.dspark_capture_max_seq_len
         meta.prefill_gather_pages = None
@@ -278,9 +295,9 @@ class BailingSFAImpl(AscendSFAImpl):
             table = attn_metadata.block_table if block_table is None else block_table
             if attn_metadata.dspark_graph:
                 # The indexer already masked future keys separately for each verification row.
-                rows = DSPARK_GRAPH_QUERY_LEN
+                rows = topk_indices.shape[0]
                 kv_cache, block_table, topk_indices, actual_seq_lengths_key = _gather_csa_decode(
-                    kv_cache, table.expand(rows, -1), topk_indices
+                    kv_cache, table, topk_indices
                 )
                 actual_seq_lengths_query = torch.arange(1, rows + 1, device=table.device, dtype=torch.int32)
             elif attn_metadata.max_query_len == 1 and topk_indices.shape[0] == table.shape[0]:

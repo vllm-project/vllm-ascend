@@ -9,13 +9,12 @@ if TYPE_CHECKING:
 
 _TARGET_ARCHITECTURES = {"BailingMoeV3ForCausalLM", "BailingMoeV3VLForConditionalGeneration"}
 DSPARK_GRAPH_QUERY_LEN = 6  # One sampled token and five drafts.
-# Both capacities are multiples of the 128- and 640-token cache pages.
-# Keep the original short graph and leave room for generation after 80 Ki tokens.
-DSPARK_GRAPH_SEQ_LENS = (40_960, 92_160)
+# Logical context bound. The CSA indexer rounds up to its own cache page size.
+DSPARK_GRAPH_SEQ_LENS = (1_048_576,)
 
 
 def use_ling_dspark_graph(config: "VllmConfig") -> bool:
-    """Only the single-request, fixed-width Ling verification graph is supported."""
+    """Target verification graph support is independent of the draft execution mode."""
     target = getattr(config, "model_config", None)
     spec = getattr(config, "speculative_config", None)
     if getattr(target, "architecture", None) not in _TARGET_ARCHITECTURES or spec is None:
@@ -27,13 +26,27 @@ def use_ling_dspark_graph(config: "VllmConfig") -> bool:
         and spec.method == "dspark"
         and spec.draft_model_config is not None
         and "LingV3ForCausalLMDSparkMLA" in (spec.draft_model_config.architectures or ())
-        and spec.enforce_eager
         and spec.num_speculative_tokens + 1 == DSPARK_GRAPH_QUERY_LEN
         and config.scheduler_config.max_num_seqs == 16
         and target.max_model_len == 1_048_576
         and compilation.cudagraph_mode.name == "FULL_DECODE_ONLY"
-        and compilation.cudagraph_capture_sizes == [DSPARK_GRAPH_QUERY_LEN]
+        and bool(compilation.cudagraph_capture_sizes)
+        and (
+            spec.enforce_eager
+            or set(
+                range(
+                    DSPARK_GRAPH_QUERY_LEN,
+                    config.scheduler_config.max_num_seqs * DSPARK_GRAPH_QUERY_LEN + 1,
+                    DSPARK_GRAPH_QUERY_LEN,
+                )
+            ).issubset(compilation.cudagraph_capture_sizes)
+        )
     )
+
+
+def use_ling_dspark_dual_graph(config: "VllmConfig") -> bool:
+    """Require exact target and draft graphs when the Ling draft also uses graphs."""
+    return use_ling_dspark_graph(config) and not config.speculative_config.enforce_eager
 
 
 def use_zero_draft_kda(vllm_config: "VllmConfig") -> bool:
