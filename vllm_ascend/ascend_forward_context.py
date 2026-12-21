@@ -108,6 +108,11 @@ def draft_megamoe_requires_mxfp() -> bool:
 
 
 def use_cann_megamoe(vllm_config: VllmConfig) -> bool:
+    # The DeepGEMM backend replaces the CANN MegaMoe operator when it is selected.
+    from vllm_ascend.ops.fused_moe import deep_gemm_megamoe
+
+    if deep_gemm_megamoe.is_enabled():
+        return False
     if not is_mega_moe_supported():
         return False
     profile = get_current_hardware_profile()
