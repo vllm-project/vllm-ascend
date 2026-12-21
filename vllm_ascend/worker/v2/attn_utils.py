@@ -124,7 +124,7 @@ if TYPE_CHECKING:
     from vllm_ascend.ops.triton.packed_cache_slot_mapping import PackedSlotGroup
     from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
 
-from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager, SlidingWindowManager
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
 from vllm.v1.kv_cache_interface import KVCacheLayerConfig
 from vllm.v1.worker.utils import customize_layer_config, groups_with_metadata_builders
 
