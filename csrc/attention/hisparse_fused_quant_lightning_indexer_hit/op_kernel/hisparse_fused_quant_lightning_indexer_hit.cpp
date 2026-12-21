@@ -269,7 +269,7 @@ private:
         if (core - s.base >= s.parts) return;
         if (aiv) {
             Bind(r, s.parts);
-            vec.BeginGroup(r.b, r.begin, group, active,
+            vec.BeginGroup(r.b, r.begin, group, active, s.parts > 1 ? s.end - s.begin : 0U,
                 (uint64_t(r.b) * MAX_ROUTES + route) * t.sourceCapacity);
         }
         if (visible <= TOPK) {

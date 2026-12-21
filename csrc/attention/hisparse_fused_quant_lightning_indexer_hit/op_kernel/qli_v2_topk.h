@@ -60,6 +60,22 @@ __simd_vf__ inline void ResolveFirstSlots2048(
     }
 }
 
+// Score stores have drained before this point. Mask the causal tail
+// only in UB, preserving the GM score representation consumed by FE.
+__simd_vf__ inline void ClearScoreTail(__ubuf__ uint16_t *block, uint32_t valid)
+{
+    using namespace AscendC::MicroAPI;
+    auto all = CreateMask<uint16_t, MaskPattern::ALL>();
+    RegTensor<uint16_t> values, zero;
+    Duplicate(zero, static_cast<uint16_t>(0), all);
+    for (uint16_t i = 0; i < VECTOR_BYTES / VECTOR_U16_LANES; ++i) {
+        auto keep = UpdateMask<uint16_t>(valid);
+        LoadAlign<uint16_t>(values, block + i * VECTOR_U16_LANES);
+        Select(values, values, zero, keep);
+        StoreAlign<uint16_t>(block + i * VECTOR_U16_LANES, values, all);
+    }
+}
+
 class QliV2TopK {
 public:
     __aicore__ inline void Init(
@@ -89,6 +105,25 @@ public:
         pool.SetGlobalBuffer(const_cast<__gm__ int *>(sink.pool));
         auto map = arena_[SLOT_MAP].template ReinterpretCast<int32_t>();
         AscendC::DataCopy(map, pool[begin * BLOCK_SIZE], (end - begin) * BLOCK_SIZE);
+    }
+
+    __aicore__ inline void ProcessLocalRow(
+        const AscendC::LocalTensor<uint16_t> &scores, uint32_t tokenStart, uint32_t length,
+        AscendC::GlobalTensor<uint32_t> &partialPayload,
+        AscendC::GlobalTensor<uint16_t> &partialScores, uint64_t partialOffset)
+    {
+        const uint32_t aligned = Align256(length);
+        if (length != aligned) {
+            ClearScoreTail((__ubuf__ uint16_t *)scores[aligned - VECTOR_BYTES].GetPhyAddr(),
+                length % VECTOR_BYTES);
+            AscendC::PipeBarrier<PIPE_V>();
+        }
+        SelectTopK2048(tmpIndices_, selectedScores_, scores, histogram_, high_, low_, rank_, aligned);
+        AscendC::PipeBarrier<PIPE_V>();
+        ResolveFirstTokens2048((__ubuf__ uint32_t *)indices_.GetPhyAddr(),
+            (__ubuf__ uint16_t *)tmpIndices_.GetPhyAddr(), tokenStart);
+        AscendC::PipeBarrier<PIPE_V>();
+        Publish(indices_, selectedScores_, true, partialPayload, partialScores, partialOffset, 0U);
     }
 
     __aicore__ inline void ProcessRow(

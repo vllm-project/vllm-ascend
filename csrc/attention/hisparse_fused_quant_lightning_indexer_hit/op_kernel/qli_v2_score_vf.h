@@ -114,7 +114,7 @@ template <bool TwoRows>
 __simd_vf__ inline void WeightedScoreSequentialHeads(
     __ubuf__ uint16_t *output, __ubuf__ float *qk,
     uint32_t secondBankStride, __ubuf__ float *weights,
-    uint32_t heads, __ubuf__ float *keyScale)
+    uint32_t heads, __ubuf__ float *keyScale, uint32_t rowPitch)
 {
     auto all32 = AscendC::MicroAPI::CreateMask<float, AscendC::MicroAPI::MaskPattern::ALL>();
     auto all16 = AscendC::MicroAPI::CreateMask<uint16_t, AscendC::MicroAPI::MaskPattern::ALL>();
@@ -160,7 +160,7 @@ __simd_vf__ inline void WeightedScoreSequentialHeads(
     InitBf16SortConstants(constants, all16);
     StoreWeightedRow(output, left0, right0, leftScale, rightScale, constants, all32, all16);
     if constexpr (TwoRows) {
-        StoreWeightedRow(output + SCORE_STORE_ROW_ELEMENTS, left1, right1,
+        StoreWeightedRow(output + rowPitch, left1, right1,
             leftScale, rightScale, constants, all32, all16);
     }
 }
