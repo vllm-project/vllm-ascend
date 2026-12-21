@@ -22,6 +22,7 @@ from vllm_ascend.worker.v2.aclgraph_utils import (
     AscendGraphManagerMixin,
     model_capture_wrapper,
 )
+from vllm_ascend.worker.v2.spec_decode.dflash.packed_fia import PackedFIAReplay, supports_packed_replay
 from vllm_ascend.worker.v2.utils import communicator_switch
 
 
@@ -44,6 +45,8 @@ class DFlashAclGraphManager(AscendGraphManagerMixin, DFlashCudaGraphManager):
         # It is set by AscendDFlashSpeculator.init_cudagraph_manager after creation,
         # because upstream's init_cudagraph_manager creates the manager without it.
         self.speculator = speculator
+        self._packed_plans: dict[BatchExecutionDescriptor, PackedFIAReplay | None] = {}
+        self._prepared_plan: PackedFIAReplay | None = None
 
     def capture(
         self,
@@ -78,12 +81,49 @@ class DFlashAclGraphManager(AscendGraphManagerMixin, DFlashCudaGraphManager):
                 **prepare_kwargs,
             )
 
+    def prepare_packed(self, desc: BatchExecutionDescriptor, num_reqs: int) -> bool:
+        """Prepare live inputs before replay. Only verified plans skip the builder."""
+        self._prepared_plan = None
+        graph = self.graphs.get(desc)
+        if not supports_packed_replay(self.speculator, desc, graph, num_reqs):
+            return False
+        if desc in self._packed_plans:
+            plan = self._packed_plans[desc]
+            if plan is None:
+                return False
+            if plan.graph is graph:
+                plan.prepare(self.speculator)
+                self._prepared_plan = plan
+                return True
+            del self._packed_plans[desc]
+
+        groups = self.speculator.attn_groups
+        layers = {name for row in groups for group in row for name in group.layer_names}
+        if any(provider.layer_name not in layers for provider in graph.provider_sizes):
+            return False
+        plan = PackedFIAReplay(self.speculator, desc, graph)
+        plan.prepare(self.speculator)
+        self._prepared_plan = plan
+        return False
+
     def run_fullgraph(self, desc: BatchExecutionDescriptor) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         """Override run_fullgraph to update full graph params in run_fullgraph."""
         if all(backend is AscendFlashAttentionBackend for backend in self.speculator.attn_backends.values()):
             # Length preparation and FlashAttn tiling run inside the graph,
             # reading the draft's persistent device buffers on every replay.
             return super().run_fullgraph(desc)
+        plan, self._prepared_plan = self._prepared_plan, None
+        if plan is not None and plan.graph is self.graphs[desc]:
+            if self._packed_plans.get(desc) is plan:
+                # Enqueue replay before waiting for the single D2H copy. The
+                # captured update tasks wait for their parameter bindings.
+                self.update_stream.wait_stream(torch.npu.current_stream())
+                result = super().run_fullgraph(desc)
+                plan.finish()
+                plan.graph.update(self.update_stream, plan.graph.resolve_tasks(plan))
+                return result
+            reference = self.speculator.draft_graph_replay_metadata
+            self._packed_plans[desc] = plan if reference is not None and plan.matches(reference) else None
         if self.graphs[desc].tasks:
             metadata = self.speculator.draft_graph_replay_metadata
             assert metadata is not None, "FIA graph replay requires attention metadata from the draft builder."
