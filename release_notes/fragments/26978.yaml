@@ -1,8 +1,0 @@
-pr: 26978
-entries:
-  - category: performance
-    text: >-
-      Qwen DFlash2 speculative decoding now automatically uses faster two-tap
-      grouped convolution on Ascend A2 and A3. On one A3 NPU with 32 requests
-      and seven draft tokens per request, the median time for a Qwen3.8-27B-DFlash2
-      grouped convolution call fell from 608 to 13 microseconds.
