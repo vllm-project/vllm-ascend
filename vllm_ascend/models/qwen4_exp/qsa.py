@@ -2060,6 +2060,17 @@ class AscendPCPQSACompressedKeyCache(qsa_indexer.QSACompressedKeyCache):
         return AscendPCPQSAIndexerBackend
 
 
+def _supports_qsa_fused_prepare_formats(
+    kv_format: QSAKVCacheFormat,
+    indexer_format: QSAIndexerFormat,
+) -> bool:
+    """Return whether Ascend QSA fused projection/prepare supports these cache formats."""
+    return kv_format in (QSAKVCacheFormat.BF16, QSAKVCacheFormat.INT8_C8) and indexer_format in (
+        QSAIndexerFormat.BF16,
+        QSAIndexerFormat.INT8_DYNAMIC,
+    )
+
+
 class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
     """Qwen4Exp QSA owner for floating-point, MX and INT8 caches."""
 
@@ -2206,9 +2217,11 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
                 torch.full((1,), C8_PROBABILITY_QUANT_SCALE, dtype=torch.float32),
                 persistent=False,
             )
-            # Upstream's fused QSA prepare writes unquantized K/V cache rows directly
-            # and cannot emit dynamic INT8 K + FP32 K scales + static INT8 V.
-            # TODO(qwen4_exp): re-enable once the fused QSA prepare path supports INT8 C8 stores.
+            # Keep upstream super().forward on the unpacked path because
+            # upstream's fused prepare writes unquantized K/V rows directly.
+            # Ascend's _qsa_shared_dynamic_quant_with_output runs the fused
+            # QKV+Indexer prepare kernel directly while do_kv_cache_update
+            # handles INT8 C8 cache stores.
             self.use_fused_qsa_prepare = False
 
         if use_pcp:
@@ -2220,8 +2233,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
 
         if (
             not hisparse
-            and kv_format is QSAKVCacheFormat.BF16
-            and indexer_format is QSAIndexerFormat.BF16
+            and _supports_qsa_fused_prepare_formats(kv_format, indexer_format)
             and use_qsa_hotpath()
             and self.attn_output_gate
             and vllm_config.lora_config is None
@@ -2243,9 +2255,9 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         return AutoWeightsLoader(self).load_weights(weights, mapper=mapper)
 
     def forward(self, positions: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
-        if (
-            layer_kv_format(self) is not QSAKVCacheFormat.BF16
-            or getattr(self.indexer, "qsa_indexer_format", QSAIndexerFormat.BF16) is not QSAIndexerFormat.BF16
+        if not _supports_qsa_fused_prepare_formats(
+            layer_kv_format(self),
+            getattr(self.indexer, "qsa_indexer_format", QSAIndexerFormat.BF16),
         ):
             return super().forward(positions, hidden_states)
         projection_eligible = self.fuse_indexer_projection or can_reuse_qsa_dynamic_quant(
@@ -2775,8 +2787,12 @@ def _qsa_shared_dynamic_quant_with_output(
         return
     prepared = prepare_qsa_dynamic_quant(layer.qkv_proj, hidden_states)
     qkv, _ = layer.qkv_proj(prepared)
-    if (
+    use_fused_prepare = bool(
         layer.use_fused_qsa_prepare
+        or (layer_kv_format(layer) is QSAKVCacheFormat.INT8_C8 and getattr(layer, "use_fused_qk_norm_rope_gate", True))
+    )
+    if (
+        use_fused_prepare
         and can_fuse_qsa_separate_projection_prepare(layer.qkv_proj, layer.indexer.index_qk_proj)
         # Eager MTP uses the same BF16 projection contract. During capture,
         # retain its established rotary-workspace fallback until the complete
@@ -2797,7 +2813,7 @@ def _qsa_shared_dynamic_quant_with_output(
             index_projection=index_projection,
         )
         return
-    if layer.use_fused_qsa_prepare:
+    if use_fused_prepare:
         layer._run_qsa(hidden_states, positions, None, None, None, output, qkv=qkv, gate=gate, prepared_input=prepared)
     else:
         q, k, v, projected_gate = layer._project_qkv_gate(qkv, positions)
