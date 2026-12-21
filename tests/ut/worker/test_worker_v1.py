@@ -1083,6 +1083,7 @@ class TestNPUWorker(TestBase):
             #  init_free_memory, after_profile_free_memory, expected_result)
             # non_kv = 1000 + (2000-0) + 500 = 3500; 8000 - 3500 = 4500
             ("normal", 1000, 2000, 2000, 0.8, 8000, 6500, int(10000 * 0.8 - 3500)),
+            ("pp_slot", 1000, 2000, 2000, 0.8, 8000, 6500, 4500 - 128),
             # non_kv = 4000 + (1500-0) + 500 = 6000; 9000 - 6000 = 3000
             ("non_torch_allocations", 4000, 1500, 1500, 0.9, 8500, 4000, int(10000 * 0.9 - 6000)),
             # non_kv = 1000 + (9000-0) + 500 = 10500; upstream no longer clamps to 0
@@ -1095,7 +1096,7 @@ class TestNPUWorker(TestBase):
                 mock_profile_result = MagicMock()
                 mock_profile_result.non_torch_increase = non_torch
                 mock_profile_result.torch_peak_increase = tracked_peak
-                mock_profile_result.weights_memory = 500
+                mock_profile_result.weights_memory = 500 + (128 if name == "pp_slot" else 0)
                 mock_profile_result.before_profile = MagicMock()
                 mock_profile_result.before_profile.torch_peak = 0
                 mock_profile_result.after_profile = MagicMock()
@@ -1117,6 +1118,8 @@ class TestNPUWorker(TestBase):
                     worker.model_runner = MagicMock()
                     worker.model_runner.get_kv_cache_layer_configs.return_value = {}
                     worker.model_runner.model_memory_usage = 500
+                    if name == "pp_slot":
+                        worker._pp_boundary = SimpleNamespace(slot_memory_bytes=128)
                     worker.cache_config = MagicMock()
                     worker.cache_config.gpu_memory_utilization = gpu_util
                     worker.cache_config.kv_cache_memory_bytes = None
@@ -1127,6 +1130,9 @@ class TestNPUWorker(TestBase):
 
                     result = worker.determine_available_memory()
 
+                self.assertEqual(
+                    mock_memory_profiling.call_args.kwargs["weights_memory"], mock_profile_result.weights_memory
+                )
                 worker.model_runner.profile_run.assert_called_once()
                 self.assertEqual(worker.peak_activation_memory, raw_peak if vllm_version_is("0.35.0") else tracked_peak)
                 self.assertEqual(result, expected)
@@ -1959,15 +1965,24 @@ class TestNPUWorkerWeightUpdate(TestBase):
     @patch("vllm_ascend.worker.worker.ensure_ec_transfer_shutdown")
     @patch("vllm_ascend.worker.worker.ensure_kv_transfer_shutdown")
     def test_shutdown_releases_engine(self, mock_kv_shutdown, mock_ec_shutdown):
-        engine = MagicMock()
-        worker = self._make_worker(engine=engine)
-        worker.profiler = None
+        for failed_send in (False, True):
+            with self.subTest(failed_send=failed_send):
+                mock_kv_shutdown.reset_mock()
+                mock_ec_shutdown.reset_mock()
+                engine = MagicMock()
+                worker = self._make_worker(engine=engine)
+                worker.profiler = None
+                if failed_send:
+                    worker._pp_boundary = MagicMock()
+                    worker._pp_boundary.close.side_effect = RuntimeError("send failed")
+                    with self.assertRaisesRegex(RuntimeError, "send failed"):
+                        worker.shutdown()
+                else:
+                    worker.shutdown()
 
-        worker.shutdown()
-
-        mock_kv_shutdown.assert_called_once_with()
-        mock_ec_shutdown.assert_called_once_with()
-        engine.shutdown.assert_called_once()
+                mock_kv_shutdown.assert_called_once_with()
+                mock_ec_shutdown.assert_called_once_with()
+                engine.shutdown.assert_called_once()
 
     @patch("vllm_ascend.worker.worker.ensure_kv_transfer_shutdown")
     def test_shutdown_closes_eplb_before_releasing_resources(self, _mock_kv_shutdown):

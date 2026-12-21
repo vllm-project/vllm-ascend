@@ -552,17 +552,24 @@ class NPUWorker(GPUWorker):
         self._refresh_after_weight_update()
 
     def shutdown(self) -> None:
+        shutdown_error = None
         if (transport := getattr(self, "_pp_boundary", None)) is not None:
-            transport.close()
-            self._pp_boundary = None
+            try:
+                transport.close()
+                self._pp_boundary = None
+            except Exception as exc:
+                # A failed PP send must not prevent KV and model cleanup.
+                shutdown_error = exc
         model = getattr(getattr(self, "model_runner", None), "model", None)
         close_engram = getattr(model, "close_shared_engram", None)
-        engram_error = None
         if callable(close_engram):
             try:
                 close_engram()
             except Exception as exc:
-                engram_error = exc
+                if shutdown_error is None:
+                    shutdown_error = exc
+                else:
+                    logger.exception("Failed to close shared Engram during shutdown")
         state = getattr(getattr(self, "model_runner", None), "eplb_state", None)
         if isinstance(state, AscendEplbState):
             state.close()
@@ -587,8 +594,8 @@ class NPUWorker(GPUWorker):
                 sentinel.shutdown()
         if self._static_kernel_runtime_initialized:
             self._release_static_kernel_runtime()
-        if engram_error is not None:
-            raise engram_error
+        if shutdown_error is not None:
+            raise shutdown_error
 
     def _release_static_kernel_runtime(self) -> None:
         world_group = get_world_group()
@@ -753,12 +760,6 @@ class NPUWorker(GPUWorker):
         if get_ascend_config().scheduler_config.enable_pp_boundary_overlap is True and get_pp_group().world_size > 1:
             with set_current_vllm_config(self.vllm_config):
                 self._pp_boundary = PPBoundaryTransport(get_pp_group())
-            logger.info(
-                "PP persistent overlap batches=%d in_flight_tokens=%d max_num_seqs=%d",
-                self.vllm_config.max_concurrent_batches,
-                self.vllm_config.max_in_flight_tokens,
-                self.vllm_config.scheduler_config.max_num_seqs,
-            )
         compilation = get_ascend_config().ascend_compilation_config
         static_kernel_compilation = "disabled"
         if compilation.enable_static_kernel:
@@ -887,11 +888,15 @@ class NPUWorker(GPUWorker):
 
         # Execute a forward pass with dummy inputs to profile the memory usage
         # of the model.
+        transport = getattr(self, "_pp_boundary", None)
+        slot_memory = transport.slot_memory_bytes if transport is not None else 0
         release_peak_increase = None
         with (
             memory_profiling(
                 self.init_snapshot,
-                weights_memory=int(self.model_runner.model_memory_usage),
+                # The PP slot is already live when profiling snapshots the
+                # activation baseline, and was allocated after model loading.
+                weights_memory=int(self.model_runner.model_memory_usage) + slot_memory,
             ) as profile_result,
             set_current_vllm_config(self.vllm_config),
         ):
@@ -915,6 +920,7 @@ class NPUWorker(GPUWorker):
             self._hisparse_profiled_non_kv_memory = profile_result.non_kv_cache_memory
 
         # Save per-category memory for use in compile_or_warm_up_model() (step 5).
+        self._profiled_pp_slot_memory = slot_memory
         self.peak_activation_memory = profile_result.torch_peak_increase
         self.non_torch_memory = profile_result.non_torch_increase
 
@@ -1102,7 +1108,7 @@ class NPUWorker(GPUWorker):
             all_gather_group = get_tp_group()
         if transport is not None:
             if forward_pass:
-                transport.send(output.tensors, all_gather_group, len(scheduler_output.num_scheduled_tokens))
+                transport.send(output.tensors, all_gather_group)
         else:
             self._pp_send_work = get_pp_group().isend_tensor_dict(
                 output.tensors,
@@ -1357,8 +1363,10 @@ class NPUWorker(GPUWorker):
         # allocations (ACL context, HCCL buffers, driver layer, etc.).
         if self.cache_config.kv_cache_memory_bytes is None and hasattr(self, "peak_activation_memory"):
             redundancy_buffer = 150 * (1 << 20)  # 150 MiB safety margin
+            pp_slot_memory = getattr(self, "_profiled_pp_slot_memory", 0)
             non_kv_memory = (
                 self.model_runner.model_memory_usage
+                + pp_slot_memory
                 + self.peak_activation_memory
                 + self.non_torch_memory
                 + npugraph_memory_bytes
@@ -1378,7 +1386,8 @@ class NPUWorker(GPUWorker):
                 f"({self._get_gpu_memory_utilization()}, "
                 f"{format_gib(self.requested_memory)} GiB). "
                 f"Actual usage: {format_gib(self.model_runner.model_memory_usage)} GiB "
-                f"for weights, {format_gib(self.peak_activation_memory)} GiB for peak "
+                f"for weights, {format_gib(pp_slot_memory)} GiB for persistent PP sends, "
+                f"{format_gib(self.peak_activation_memory)} GiB for peak "
                 f"activation, {format_gib(self.non_torch_memory)} GiB for non-torch "
                 f"memory, {format_gib(npugraph_memory_bytes)} GiB for NPU graph memory. "
                 f"Replace gpu_memory_utilization with "

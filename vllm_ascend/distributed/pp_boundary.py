@@ -26,7 +26,8 @@ class PPBoundaryTransport:
         self._groups: list[Any] = []
         self._pending: list[Any] = []
         self._slot: dict[str, torch.Tensor] = {}
-        self._logged_multi = False
+        self._closing = False
+        self.slot_memory_bytes = 0
         self._send_stream = None if pp.is_last_rank else torch.npu.Stream()
         self._recv_stream = None if pp.is_first_rank else torch.npu.Stream()
         # Private views preserve global peer IDs and the original CPU group.
@@ -72,7 +73,9 @@ class PPBoundaryTransport:
     @torch.inference_mode()
     def reserve(self, model: Any, config: VllmConfig, device: torch.device) -> None:
         """Allocate the model's intermediate schema before profiling KV capacity."""
-        if self._send_stream is None:
+        if self._closing:
+            raise RuntimeError("PP boundary transport is closing")
+        if self._send_stream is None or self._slot:
             return
         from vllm_ascend.utils import get_pcp_profile_num_tokens
 
@@ -80,21 +83,29 @@ class PPBoundaryTransport:
         # PCP rounds per request, then pads to the busiest rank. Dividing the
         # global token budget by PCP size underallocates for ragged batches.
         capacity = get_pcp_profile_num_tokens(config, scheduler.max_num_batched_tokens, scheduler.max_num_seqs)
-        self._drain()
-        self._slot = model.make_empty_intermediate_tensors(
-            batch_size=capacity, dtype=config.model_config.dtype, device=device
-        ).tensors
-        for key, buf in self._slot.items():
-            if buf.ndim < 1 or not buf.is_contiguous():
+        make_tensors = getattr(model, "make_empty_intermediate_tensors", None)
+        if not callable(make_tensors):
+            raise ValueError("PP boundary overlap requires model.make_empty_intermediate_tensors")
+        before = torch.npu.memory_allocated(device)
+        slot = make_tensors(batch_size=capacity, dtype=config.model_config.dtype, device=device).tensors
+        if not slot:
+            raise ValueError("PP boundary overlap requires nonempty intermediate tensors")
+        for key, buf in slot.items():
+            if not isinstance(buf, torch.Tensor) or buf.ndim < 1 or not buf.is_contiguous():
                 raise ValueError(f"Invalid PP send buffer layout for {key}")
+        self.slot_memory_bytes = torch.npu.memory_allocated(device) - before
+        self._slot = slot
         logger.info(
-            "PP persistent send rank=%d capacity=%d slot_bytes=%d",
+            "PP persistent send rank=%d capacity=%d slot_bytes=%d allocated_bytes=%d",
             self._tx.rank,
             capacity,
             sum(t.numel() * t.element_size() for t in self._slot.values()),
+            self.slot_memory_bytes,
         )
 
     def recv(self, all_gather_group: GroupCoordinator | None):
+        if self._closing:
+            raise RuntimeError("PP boundary transport is closing")
         compute = torch.npu.current_stream()
         assert self._recv_stream is not None
         # Only post after a real scheduled forward. The model's existing
@@ -133,7 +144,9 @@ class PPBoundaryTransport:
         return result
 
     @torch.inference_mode()
-    def send(self, tensors: dict[str, Any], all_gather_group: GroupCoordinator | None, num_requests: int) -> None:
+    def send(self, tensors: dict[str, Any], all_gather_group: GroupCoordinator | None) -> None:
+        if self._closing:
+            raise RuntimeError("PP boundary transport is closing")
         assert self._send_stream is not None
         views = self._views(tensors)
         # No wait on entry or on an empty scheduler step. Join the prior
@@ -145,22 +158,35 @@ class PPBoundaryTransport:
         self._send_stream.wait_stream(torch.npu.current_stream())
         with torch.npu.stream(self._send_stream):
             self._pending = self._tx.isend_tensor_dict(views, all_gather_group=all_gather_group)
-        if num_requests > 1 and not self._logged_multi:
-            logger.info(
-                "PP persistent multi rank=%d requests=%d shapes=%s",
-                self._tx.rank,
-                num_requests,
-                {k: tuple(v.shape) for k, v in views.items() if isinstance(v, torch.Tensor)},
-            )
-            self._logged_multi = True
 
     def close(self) -> None:
-        if not self._groups:
+        self._closing = True
+        if not (self._groups or self._slot or self._pending):
             return
+        errors: list[Exception] = []
+        # Keep source storage and metadata alive until every wait and the
+        # producer-stream sync confirm completion, even on a teardown error.
+        for handle in self._pending:
+            try:
+                handle.wait()
+            except Exception as exc:
+                errors.append(exc)
         try:
-            self._drain()
             torch.npu.current_stream().synchronize()
-        finally:
-            while self._groups:
-                torch.distributed.destroy_process_group(self._groups.pop())
-            self._slot.clear()
+        except Exception as exc:
+            errors.append(exc)
+        for group in reversed(self._groups.copy()):
+            try:
+                torch.distributed.destroy_process_group(group)
+            except Exception as exc:
+                errors.append(exc)
+            else:
+                self._groups.remove(group)
+        if errors:
+            for error in errors[1:]:
+                logger.error("Additional PP transport shutdown error", exc_info=error)
+            raise errors[0]
+        self._pending.clear()
+        self._tx._pending_isends.clear()
+        self._slot.clear()
+        self.slot_memory_bytes = 0

@@ -87,6 +87,7 @@ def test_qwen3_5_35b_persistent_pp_with_chunked_prefill():
         enable_expert_parallel=True,
         enforce_eager=True,
         enable_prefix_caching=False,
+        async_scheduling=False,
         enable_chunked_prefill=True,
         max_model_len=4096,
         max_num_batched_tokens=256,
@@ -97,4 +98,7 @@ def test_qwen3_5_35b_persistent_pp_with_chunked_prefill():
     ) as vllm_model:
         outputs = vllm_model.generate_greedy(prompts, 4)
     assert len(outputs) == len(prompts)
-    assert all(output_ids and output_text.strip() for output_ids, output_text in outputs)
+    # VllmRunner prepends the input prompt to each completion.
+    for prompt, (_, text) in zip(prompts, outputs):
+        assert text.startswith(prompt)
+        assert text[len(prompt) :].strip(), f"No completion for prompt ending in {prompt[-32:]!r}"

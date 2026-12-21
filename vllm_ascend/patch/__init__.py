@@ -28,13 +28,6 @@
 
 # What's Patched and how it works:
 # --------------------------------
-# * platform/patch_pp_boundary.py:
-#   Target: vllm.config.VllmConfig.max_concurrent_batches.
-#   Why: A full PP queue stalls the producer before the transport can overlap batches.
-#   How: Allow one extra in-flight batch for synchronous PP when overlap is enabled.
-#   Related PR: No upstream option for configuring synchronous PP queue depth.
-#   Future plan: Remove when the engine exposes a configurable queue depth.
-# --------------------------------
 # * vllm_ascend/hisparse/host_pool.py (HiSparse backend initialization):
 #   Target: vllm.v1.hisparse.runtime.allocate_pinned_host_pool.
 #   Why: AIV mapping alone does not enable DMA to pageable Host storage.

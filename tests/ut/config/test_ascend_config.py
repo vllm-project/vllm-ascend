@@ -1392,6 +1392,16 @@ class TestSchedulerConfig(TestBase):
         with self.assertRaises(ValidationError):
             SchedulerConfig.from_additional_config({"scheduler_config": {"enable_pp_boundary_overlap": "false"}})
 
+    def test_pp_overlap_preserves_scheduler_limits(self):
+        config = VllmConfig()
+        config.parallel_config.pipeline_parallel_size = 4
+        config.additional_config = {"scheduler_config": {"enable_pp_boundary_overlap": True}}
+        for asynchronous, depth in ((False, 4), (True, 5)):
+            with self.subTest(asynchronous=asynchronous):
+                config.scheduler_config.async_scheduling = asynchronous
+                self.assertEqual(config.max_concurrent_batches, depth)
+                self.assertEqual(config.max_in_flight_tokens, depth * config.scheduler_config.max_num_batched_tokens)
+
     def test_defaults(self):
         config = SchedulerConfig.from_additional_config({})
 
