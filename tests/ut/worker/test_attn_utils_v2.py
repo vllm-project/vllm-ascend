@@ -4865,11 +4865,12 @@ def test_allocate_int8_cache_tensor_rebases_to_zero_offset_and_exact_storage_siz
     assert raw_tensor.storage_offset() == 0
     assert raw_tensor.data_ptr() % alignment == misalignment
 
-    monkeypatch.setattr(torch, "zeros", lambda size, dtype=None, device=None: raw_tensor)
+    monkeypatch.setattr(torch, "zeros", lambda size, dtype=None, device=None, _t=raw_tensor: _t)
     expected_offset = (-raw_tensor.data_ptr()) % alignment
     expected_ptr = raw_tensor.data_ptr() + expected_offset
 
     aligned = attn_utils._allocate_int8_cache_tensor(numel, alignment, torch.device("cpu"))
+    monkeypatch.undo()
 
     assert aligned.data_ptr() == expected_ptr
     assert aligned.data_ptr() % alignment == 0
