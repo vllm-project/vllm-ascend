@@ -46,6 +46,16 @@ Verify the following before starting the service:
   and port.
 - HCCL and, for a Ray deployment, the Ray resource view are healthy.
 
+For multi-node PP, we recommend a low-latency host network with a link speed
+**greater than 50 Gbit/s** on each node. Slower links can still work, but
+delays in exchanging tensor metadata over Gloo can stall the next pipeline
+stage even when the NPU interconnect is fast.
+
+On each node, set `GLOO_SOCKET_IFNAME` to the local high-speed interface
+before starting vLLM or Ray. Run `ip route get <peer-IP>` with the peer's
+high-speed IP address to check the route. Use `ethtool <physical-interface>`
+to verify the link speed. For a VLAN, check the parent interface.
+
 ### Single-Node Deployment
 
 The following example demonstrates the minimum PP syntax on two NPUs. Use this
