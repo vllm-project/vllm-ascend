@@ -1,38 +1,79 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Eligibility and launches for A3 six-position RecoverSSM."""
+"""A3 GDN RecoverSSM dispatch and workspace ownership."""
+
+from functools import lru_cache
 
 import torch
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 
-WINDOW = 6
-PACKED_STRIDE = (2 * 8 + 32) * 128
-_MAX_INDEX_STRIDE = (2**31 - 1) // 64
+WINDOWS = range(2, 9)
+_MAX_INT = 2**31 - 1
+_MAX_ROW_STRIDE = 65536
+_MAX_HEADS = _MAX_ROW_STRIDE // 128
+_CUBE_CORES = 24
+# Four projection slots per Cube. BF16 uses two additional conversion slots.
+_PROJECTION = 16 * 128 + 16 * 16 + 4 * 16 * 128
+_STATE_GROUP = 4 * 128 * 128
 
 
-def _supports_cache(state: torch.Tensor, replay: torch.Tensor) -> bool:
-    """The A3 kernels index dense heads within a possibly padded page."""
+@lru_cache(maxsize=8)
+def _stream_workspace(device: torch.device, stream: int, elements: int) -> torch.Tensor:
+    """Keep a bounded set of workspaces alive across eager layers on the same stream."""
+    return torch.empty(elements, device=device, dtype=torch.float32)
+
+
+def _workspace(state: torch.Tensor) -> torch.Tensor:
+    elements = _CUBE_CORES * (4 * _PROJECTION + (2 * _STATE_GROUP if state.dtype == torch.bfloat16 else 0))
+    # Let the graph pool own capture addresses. An eager cache eviction must
+    # never invalidate a graph, and replay can run on a different stream.
+    if state.device.type == "npu":
+        if torch.npu.is_current_stream_capturing():
+            return torch.empty(elements, device=state.device, dtype=torch.float32)
+        stream = torch.npu.current_stream(state.device).npu_stream
+    else:
+        stream = 0  # CPU dispatch tests mock the native launch.
+    return _stream_workspace(state.device, stream, elements)
+
+
+def _supports_cache(state: torch.Tensor, replay: torch.Tensor, window: int) -> bool:
+    if state.ndim != 4 or window not in WINDOWS:
+        return False
+    pages, heads, dv, dk = state.shape
+    pitch = window * 257
     return (
-        get_current_hardware_profile().supports(HardwareCapability.GDN_RECOVERSSM_ASCENDC)
-        and state.dtype == replay.dtype == torch.float32
-        and 0 < state.size(0) < 2**31
-        and state.shape[1:] == (32, 128, 128)
+        0 < pages <= _MAX_INT
+        and 0 < heads <= _MAX_HEADS
+        and dk == dv == 128
+        and state.dtype in (torch.float32, torch.bfloat16)
+        and replay.dtype == torch.float32
         and state.stride()[1:] == (16384, 128, 1)
-        and state.stride(0) >= 32 * 16384
-        and replay.shape == (state.size(0), 32, WINDOW, 257)
-        and replay.stride()[1:] == (1542, 257, 1)
-        and replay.stride(0) >= 32 * 1542
+        and state.stride(0) >= heads * 16384
+        and replay.shape == (pages, heads, window, 257)
+        and replay.stride()[1:] == (pitch, 257, 1)
+        and replay.stride(0) >= heads * pitch
+        and get_current_hardware_profile().supports(HardwareCapability.GDN_RECOVERSSM_ASCENDC)
     )
 
 
 def supports_packed_verify(window: int, rows: int, state: torch.Tensor, replay: torch.Tensor) -> bool:
     """Decide before splitting QKV whether Verify can consume the packed rows."""
     return (
-        window == WINDOW
-        and 4 <= rows <= 64
-        and _supports_cache(state, replay)
-        and hasattr(torch.ops._C_ascend, "gdn_recoverssm_verify6")
+        rows > 0
+        and _supports_cache(state, replay, window)
+        and rows * state.size(1) <= _MAX_INT - _CUBE_CORES
+        and hasattr(torch.ops._C_ascend, "gdn_recoverssm_verify")
+    )
+
+
+def _valid_view(x: torch.Tensor, tokens: int, heads: int) -> bool:
+    return (
+        x.shape == (1, tokens, heads, 128)
+        and x.dtype == torch.bfloat16
+        and x.stride()[2:] == (128, 1)
+        and heads * 128 <= x.stride(1) <= _MAX_ROW_STRIDE
+        and x.stride(1) % 16 == 0
     )
 
 
@@ -60,52 +101,49 @@ def try_verify(
     rows = state_indices.numel()
     if not supports_packed_verify(spec_query_len, rows, checkpoint_state, replay_cache):
         return None
-    tokens = q.size(1)
+    if q.ndim != 4:
+        return None
+    tokens, hk, hv = q.size(1), q.size(2), checkpoint_state.size(1)
     if not (
-        0 < tokens <= rows * WINDOW
-        and q.shape == k.shape == (1, tokens, 8, 128)
-        and v.shape == (1, tokens, 32, 128)
+        0 < tokens <= min(rows * spec_query_len, _MAX_INT // _MAX_ROW_STRIDE)
+        and hk > 0
+        and hv % hk == 0
+        and _valid_view(q, tokens, hk)
+        and _valid_view(k, tokens, hk)
+        and _valid_view(v, tokens, hv)
+        and q.stride(1) == k.stride(1)
         and use_qk_l2norm_in_kernel
         and softplus_beta == 1.0
         and softplus_threshold == 20.0
         and (scale is None or scale == 128**-0.5)
-        and q.dtype == k.dtype == v.dtype == torch.bfloat16
-        and all(x.stride()[1:] == (PACKED_STRIDE, 128, 1) for x in (q, k, v))
         and query_start_loc.dtype == state_indices.dtype == torch.int32
         and query_start_loc.shape == (rows + 1,)
         and query_start_loc.is_contiguous()
         and state_indices.ndim == 1
-        and state_indices.stride(0) <= _MAX_INDEX_STRIDE
+        and state_indices.stride(0) <= _MAX_INT // rows
         and all(
-            x.shape == (32,) and x.is_contiguous() and x.dtype in (torch.float32, torch.bfloat16)
+            x.shape == (hv,) and x.is_contiguous() and x.dtype in (torch.float32, torch.bfloat16)
             for x in (A_log, dt_bias)
         )
         and all(
             x.dtype == torch.bfloat16
-            and x.shape in ((tokens, 32), (1, tokens, 32))
+            and x.shape in ((tokens, hv), (1, tokens, hv))
             and x.stride(-1) == 1
-            and 32 <= x.stride(-2) <= 65536
-            and x.stride(-2) % 16 == 0
+            and hv <= x.stride(-2) <= _MAX_ROW_STRIDE
             for x in (a, b)
         )
     ):
         return None
     if out is None:
         out = torch.empty_like(v, memory_format=torch.contiguous_format)
-    elif not (
-        out.shape == v.shape
-        and out.dtype == v.dtype
-        and out.stride()[2:] == (128, 1)
-        and 4096 <= out.stride(1) <= 65536
-        and out.stride(1) % 16 == 0
-    ):
+    elif not _valid_view(out, tokens, hv):
         return None
-    torch.ops._C_ascend.gdn_recoverssm_verify6(
+    torch.ops._C_ascend.gdn_recoverssm_verify(
         q,
         k,
         v,
-        a.view(tokens, 32),
-        b.view(tokens, 32),
+        a.view(tokens, hv),
+        b.view(tokens, hv),
         A_log,
         dt_bias,
         checkpoint_state,
@@ -113,28 +151,30 @@ def try_verify(
         query_start_loc,
         out,
         replay_cache,
+        _workspace(checkpoint_state),
     )
     return out
 
 
-def try_commit(state, replay, table, state_indices, plan) -> bool:
-    """Apply the adapter's aligned plan, independently of the Verify backend."""
+def try_commit(state, replay, table, state_indices, plan, window) -> bool:
+    """Apply the adapter's plan, independently of the Verify backend."""
     batch = state_indices.numel()
     fields = (plan.commit_lens, plan.final_state_indices, plan.boundary_state_indices, plan.boundary_recovery_lens)
     if not (
-        2 <= batch <= 64
-        and _supports_cache(state, replay)
+        batch > 0
+        and _supports_cache(state, replay, window)
         and table.dtype == torch.int64
         and table.ndim == 3
         and table.shape[:2] == (2, 2)
         and 0 < table.size(2) <= 1024
         and table.is_contiguous()
+        and batch * table.size(2) * state.size(1) * 2 <= _MAX_INT - 40
         and state_indices.ndim == 1
         and state_indices.dtype == torch.int32
-        and state_indices.stride(0) <= _MAX_INDEX_STRIDE
+        and state_indices.stride(0) <= _MAX_INT // batch
         and all(t.ndim == 1 and t.numel() >= batch and t.dtype == torch.int32 and t.is_contiguous() for t in fields)
-        and hasattr(torch.ops._C_ascend, "gdn_recoverssm_commit6")
+        and hasattr(torch.ops._C_ascend, "gdn_recoverssm_commit")
     ):
         return False
-    torch.ops._C_ascend.gdn_recoverssm_commit6(state, replay, table, state_indices, *fields)
+    torch.ops._C_ascend.gdn_recoverssm_commit(state, replay, table, state_indices, *fields)
     return True

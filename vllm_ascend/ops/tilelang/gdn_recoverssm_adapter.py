@@ -47,9 +47,9 @@ def supports_packed_verify(
 ) -> bool:
     """Check the convolution output before the attention layer splits QKV."""
     return (
-        window == ascendc.WINDOW
+        window in ascendc.WINDOWS
         and mixed_qkv.dtype == torch.bfloat16
-        and mixed_qkv.shape[-1] == mixed_qkv.stride(0) == ascendc.PACKED_STRIDE
+        and mixed_qkv.shape[-1] <= mixed_qkv.stride(0) <= 65536
         and ascendc.supports_packed_verify(window, rows, state, replay)
     )
 
@@ -235,7 +235,7 @@ def gdn_recoverssm_verify(
     """Verify strided Q/K/V, reusing a compatible optional output buffer."""
     # Native Verify can also write a strided output. Check it before the
     # contiguous-output requirement of the other backends.
-    if spec_query_len == ascendc.WINDOW:
+    if spec_query_len in ascendc.WINDOWS:
         result = ascendc.try_verify(
             A_log,
             a,
@@ -382,16 +382,13 @@ def gdn_recoverssm_commit(
             null_block_id=NULL_BLOCK_ID,
         )
     # 3. Compose accepted records backwards, then merge the checkpoint.
-    if (
-        align_mode
-        and context.spec_query_len == ascendc.WINDOW
-        and ascendc.try_commit(
-            reference.checkpoint,
-            reference.replay,
-            context._state_commit_cache_address_stride_table,
-            state_indices,
-            plan,
-        )
+    if context.spec_query_len in ascendc.WINDOWS and ascendc.try_commit(
+        reference.checkpoint,
+        reference.replay,
+        context._state_commit_cache_address_stride_table,
+        state_indices,
+        plan,
+        context.spec_query_len,
     ):
         return
     _triton_commit(

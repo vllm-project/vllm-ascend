@@ -123,7 +123,7 @@ class HardwareCapability(Enum):
     FLA_GDN_PREFILL = auto()
     # FLA recurrentGDN V2 can fuse Q/K L2 norm, gate and beta sigmoid.
     FLA_GDN_RECURRENT_FUSION = auto()
-    # Mixed Cube/Vector six-position verify and grouped AIV commit.
+    # Mixed Cube/Vector GDN verification and grouped AIV commit on A3.
     GDN_RECOVERSSM_ASCENDC = auto()
     # Hardware eligibility for A5 chunk32.
     FLA_GDN_PREFILL_CHUNK32 = auto()
