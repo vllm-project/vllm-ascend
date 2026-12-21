@@ -178,7 +178,7 @@ def test_wake_without_a_sleep_skips_extra_cleanup(monkeypatch, worker, calls):
 
 @pytest.mark.parametrize("tags", [None, ["weights"], ["kv_cache"]])
 @pytest.mark.parametrize("v2", [False, True])
-def test_wake_only_clears_after_kv_restore(worker, calls, tags, v2):
+def test_wake_clears_null_block_before_scale_restore(worker, calls, tags, v2):
     worker._extra_cleanup_pending = True
     if v2:
         worker.model_runner.kv_block_zeroer = Mock()
@@ -193,10 +193,12 @@ def test_wake_only_clears_after_kv_restore(worker, calls, tags, v2):
     if wake_kv:
         expected.append(call.connector.restore_kv_caches())
     expected.append(call.synchronize_device())
+    if v2 and wake_kv:
+        expected.append(call.zero())
     if v2 and (tags is None or "weights" in tags):
         expected.append(call.scale.restore_weights())
     if v2 and wake_kv:
-        expected.extend([call.scale.restore_cache(), call.zero()])
+        expected.append(call.scale.restore_cache())
     assert calls.mock_calls == expected + [call.sleep_wakeup_manager.wakeup(tags), call.synchronize_device()]
 
 
@@ -291,8 +293,17 @@ def test_discard_and_wake_up_restores_c8_mxfp_v_scale_bytes(worker, calls):
     assert torch.equal(raw, initial)
 
 
+def _attach_mxfp_zeroer(runner, layer):
+    delegate = Mock()
+    delegate.zero_block_ids.side_effect = lambda ids: layer.kv_cache[3][0].zero_()
+    runner.kv_block_zeroer = MXFPVScaleBlockZeroer(delegate, MXFPScalePages([layer], runner.kv_cache_config.num_blocks))
+    return delegate
+
+
 def test_level2_sleep_and_full_wake_up_restores_c8_mxfp_v_scale_bytes(worker, calls):
     raw, layer, runner = _make_c8_mxfp_runner()
+    delegate = _attach_mxfp_zeroer(runner, layer)
+    layer.mxfp_v_scale.refill_pages = Mock()
     initial = raw.clone()
     initial_scale = layer.v_cache_scale.clone()
     initial_reciprocal = torch.exp2(127 - initial_scale.float()).bfloat16()
@@ -315,6 +326,8 @@ def test_level2_sleep_and_full_wake_up_restores_c8_mxfp_v_scale_bytes(worker, ca
     assert not torch.equal(raw, initial)
 
     worker.wake_up()
+    delegate.zero_block_ids.assert_called_once_with([0])
+    layer.mxfp_v_scale.refill_pages.assert_not_called()
     assert torch.equal(raw, initial)
     assert torch.equal(layer.v_cache_scale, initial_scale)
     assert torch.equal(reciprocal, initial_reciprocal)
@@ -323,9 +336,7 @@ def test_level2_sleep_and_full_wake_up_restores_c8_mxfp_v_scale_bytes(worker, ca
 def test_partial_kv_wake_while_weights_asleep_restores_c8_mxfp_v_scale_bytes(worker, calls):
     raw, layer, runner = _make_c8_mxfp_runner()
     initial = raw.clone()
-    delegate = Mock()
-    delegate.zero_block_ids.side_effect = lambda ids: layer.kv_cache[3][0].zero_()
-    runner.kv_block_zeroer = MXFPVScaleBlockZeroer(delegate, MXFPScalePages([layer], runner.kv_cache_config.num_blocks))
+    delegate = _attach_mxfp_zeroer(runner, layer)
 
     def suspend(_discardable):
         # Any access to the live scale must fail while only the KV pool is mapped.

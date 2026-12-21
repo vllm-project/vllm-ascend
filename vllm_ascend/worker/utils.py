@@ -385,24 +385,23 @@ def make_page_strided_cache_view(
 
 
 def restore_model_state_on_wake(model_runner: Any, tags: list[str] | None) -> None:
-    """Restore scales and clear the KV null block before graph recapture."""
+    """Clear the KV null block before restoring scales for graph recapture."""
     from vllm_ascend.worker.v2.model_runner import NPUModelRunner
     from vllm_ascend.worker.v2.utils import MXFPVScaleBlockZeroer
 
     wake_kv = tags is None or "kv_cache" in tags
-    zeroer = model_runner.kv_block_zeroer if wake_kv and isinstance(model_runner, NPUModelRunner) else None
-    clear_early = isinstance(zeroer, MXFPVScaleBlockZeroer) and tags is not None and "weights" not in tags
-    if clear_early:
-        # Weights may still be unmapped. Clear without the live refill, then
-        # restore all V-scale pages from the CPU snapshot.
-        zeroer.delegate.zero_block_ids([0])
+    if wake_kv and isinstance(model_runner, NPUModelRunner):
+        zeroer = model_runner.kv_block_zeroer
+        if isinstance(zeroer, MXFPVScaleBlockZeroer):
+            # The CPU snapshot refills all pages below. Skip the per-block
+            # refill because weights may still be unmapped on a KV-only wake.
+            zeroer.delegate.zero_block_ids([0])
+        else:
+            model_runner._zero_null_block()
 
     config = getattr(model_runner, "compilation_config", None)
     if config is not None:
         restore_mxfp_v_scales(config.static_forward_context.values(), tags)
-
-    if zeroer is not None and not clear_early:
-        model_runner._zero_null_block()
 
 
 @contextmanager
