@@ -1261,7 +1261,6 @@ that includes that change to get the optimization with the same serving flags.
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     export ASCEND_RT_VISIBLE_DEVICES=$1
     export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
-    export CANNBOTDSL_CACHE_DIR=/var/cache/cannbotdsl
 
     vllm serve "$MODEL_PATH" \
         --host "$LOCAL_IP" \
@@ -1359,7 +1358,6 @@ that includes that change to get the optimization with the same serving flags.
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     export ASCEND_RT_VISIBLE_DEVICES=$1
     export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
-    export CANNBOTDSL_CACHE_DIR=/var/cache/cannbotdsl
 
     vllm serve "$MODEL_PATH" \
         --host "$LOCAL_IP" \
@@ -2889,7 +2887,6 @@ Select the tab for the target hardware.
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     export ASCEND_RT_VISIBLE_DEVICES=$1
     export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
-    export CANNBOTDSL_CACHE_DIR=/var/cache/cannbotdsl
 
     # Parameters required by the Memcache KV Cache Pool.
     export MMC_LOCAL_CONFIG_PATH="$MEMCACHE_CONFIG_DIR/mmc-local.conf"
@@ -2998,7 +2995,6 @@ Select the tab for the target hardware.
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     export ASCEND_RT_VISIBLE_DEVICES=$1
     export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
-    export CANNBOTDSL_CACHE_DIR=/var/cache/cannbotdsl
 
     # Parameters required by the Memcache KV Cache Pool.
     export MMC_LOCAL_CONFIG_PATH="$MEMCACHE_CONFIG_DIR/mmc-local.conf"
