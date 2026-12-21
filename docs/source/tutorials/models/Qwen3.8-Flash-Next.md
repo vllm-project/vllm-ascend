@@ -377,7 +377,7 @@ Before starting:
 
 === "A3 series"
 
-    This W4A8 deployment uses TP8 × DP1, a maximum context length of 131072 tokens, and up to 8 active sequences.
+    This W4A8C8 deployment uses TP8 × DP1, a maximum context length of 131072 tokens, and up to 8 active sequences.
 
     ```bash
     export VLLM_USE_MODELSCOPE=True
@@ -386,7 +386,7 @@ Before starting:
     export VLLM_ENGINE_READY_TIMEOUT_S=4800
     export HCCL_OP_EXPANSION_MODE=AIV
 
-    vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8 \
+    vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8c8 \
         --host 0.0.0.0 \
         --port 8088 \
         --served-model-name qwen3.8-flash-next \
@@ -416,7 +416,7 @@ Before starting:
 
 === "950DT products"
 
-    This W4A8-MXFP deployment uses TP4 × DP1, a maximum context length of 141312 tokens, and up to 32 active sequences.
+    This W4A8C8-MXFP deployment uses TP4 × DP1, a maximum context length of 141312 tokens, and up to 32 active sequences.
 
     ```bash
     export VLLM_USE_MODELSCOPE=True
@@ -432,7 +432,7 @@ Before starting:
     export HCCL_BUFFSIZE=1024
     export HCCL_NPU_SOCKET_PORT_RANGE=auto
 
-    vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8-mxfp \
+    vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8c8-mxfp \
         --host 0.0.0.0 \
         --port 8087 \
         --served-model-name qwen3.8-flash-next-950-dt \
@@ -458,7 +458,7 @@ Before starting:
 
     **Key parameters:**
 
-    - TP4 × DP1 uses devices 0–3 and a W4A8-MXFP checkpoint. NPU graph extension and static kernels are enabled; super kernels are disabled.
+    - TP4 × DP1 uses devices 0–3 and a W4A8C8-MXFP checkpoint. NPU graph extension and static kernels are enabled; super kernels are disabled.
 
 **Service Verification:**
 
@@ -1172,9 +1172,9 @@ For A2 and A3, make sure Mooncake is importable in both serving containers befor
 
 === "A3 series"
 
-    This single-host W4A8 example uses TP4 × PP2 × DP1 (EP4) on devices 0–7 for Prefill and TP2 × DP4 (EP8) on devices 8–15 for Decode. The proxy routes to one Prefill API and four Decode APIs, one per DP rank.
+    This single-host W4A8C8 example uses TP4 × PP2 × DP1 (EP4) on devices 0–7 for Prefill and TP2 × DP4 (EP8) on devices 8–15 for Decode. The proxy routes to one Prefill API and four Decode APIs, one per DP rank.
 
-    Initialize the A3 container and runtime as described in [Section 4.1](#41-docker-image-installation). Use a W4A8 checkpoint with the vision encoder and image processor. Run the following environment setup in both the Prefill and Decode terminals. Set `local_ip` and `nic_name` to the serving host's address and interface.
+    Initialize the A3 container and runtime as described in [Section 4.1](#41-docker-image-installation). Use a W4A8C8 checkpoint with the vision encoder and image processor. Run the following environment setup in both the Prefill and Decode terminals. Set `local_ip` and `nic_name` to the serving host's address and interface.
 
     ```bash
     local_ip="<LOCAL_SERVICE_IP>"
@@ -1204,7 +1204,7 @@ For A2 and A3, make sure Mooncake is importable in both serving containers befor
     export HCCL_BUFFSIZE=4096
     export VLLM_PP_LAYER_PARTITION=24,24
 
-    vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8 \
+    vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8c8 \
         --host 0.0.0.0 \
         --port 25568 \
         --served-model-name qwen38-flash-next-a3-pd \
@@ -1324,9 +1324,9 @@ For A2 and A3, make sure Mooncake is importable in both serving containers befor
 
     This case uses the same eight-device 950DT products host as the basic PD example in [Section 5.2](#52-basic-pd-separation-deployment). For image-and-text 10k validation, prefill uses TP2 × PP2 × DP1 with a `25,23` layer partition, and decode uses TP2 × DP2 behind one API endpoint. Both roles use 8192 batch tokens and `HCCL_BUFFSIZE=512`. Both roles enable prefix caching; decode also enables static kernels.
 
-    The 10k target is the processed input length, including text and image tokens. Both roles retain `--max-model-len 143360`; keep the input plus requested output within this limit. Use the W4A8-MXFP checkpoint from [Section 3.1](#31-model-weight) with its vision encoder and image processor.
+    The 10k target is the processed input length, including text and image tokens. Both roles retain `--max-model-len 143360`; keep the input plus requested output within this limit. Use the W4A8C8-MXFP checkpoint from [Section 3.1](#31-model-weight) with its vision encoder and image processor.
 
-    Initialize the environment as described in [Section 4](#4-installation) and run Prefill and Decode in separate terminals. Both roles load `Eco-Tech/Qwen3.8-Flash-Next-w4a8-mxfp` from ModelScope.
+    Initialize the environment as described in [Section 4](#4-installation) and run Prefill and Decode in separate terminals. Both roles load `Eco-Tech/Qwen3.8-Flash-Next-w4a8c8-mxfp` from ModelScope.
 
     **Prefill:**
 
@@ -1340,7 +1340,7 @@ For A2 and A3, make sure Mooncake is importable in both serving containers befor
     export HCCL_BUFFSIZE=512
     export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
 
-    vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8-mxfp \
+    vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8c8-mxfp \
         --host 0.0.0.0 \
         --port 8247 \
         --served-model-name qwen38-megamoe-sp-pd \
@@ -1375,7 +1375,7 @@ For A2 and A3, make sure Mooncake is importable in both serving containers befor
     export HCCL_BUFFSIZE=512
     export ASCEND_RT_VISIBLE_DEVICES=4,5,6,7
 
-    vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8-mxfp \
+    vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8c8-mxfp \
         --host 0.0.0.0 \
         --port 8248 \
         --served-model-name qwen38-megamoe-sp-pd \
@@ -1630,7 +1630,7 @@ On 950DT products, stop the basic PD deployment before starting this case. Both 
     export HCCL_NPU_SOCKET_PORT_RANGE=61400-61499
     export HCCL_BUFFSIZE=8192
 
-    vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8 \
+    vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8c8 \
         --host 0.0.0.0 \
         --port 25568 \
         --served-model-name qwen38-flash-next-a3-pd \
@@ -1682,7 +1682,7 @@ On 950DT products, stop the basic PD deployment before starting this case. Both 
     export HCCL_NPU_SOCKET_PORT_RANGE=61500-61599
     export HCCL_BUFFSIZE=512
 
-    vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8 \
+    vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8c8 \
         --host 0.0.0.0 \
         --port 25569 \
         --served-model-name qwen38-flash-next-a3-pd \
@@ -1786,7 +1786,7 @@ On 950DT products, stop the basic PD deployment before starting this case. Both 
     export NO_PROXY="${no_proxy}"
     export LD_LIBRARY_PATH="$(python -c 'import mooncake; print(next(iter(mooncake.__path__)))'):${LD_LIBRARY_PATH:-}"
 
-    vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8-mxfp \
+    vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8c8-mxfp \
         --api-server-count 1 \
         --host 0.0.0.0 \
         --port 8088 \
@@ -1859,7 +1859,7 @@ On 950DT products, stop the basic PD deployment before starting this case. Both 
     export NO_PROXY="${no_proxy}"
     export LD_LIBRARY_PATH="$(python -c 'import mooncake; print(next(iter(mooncake.__path__)))'):${LD_LIBRARY_PATH:-}"
 
-    vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8-mxfp \
+    vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8c8-mxfp \
         --api-server-count 1 \
         --host 0.0.0.0 \
         --port 8092 \
@@ -2892,7 +2892,7 @@ vllm bench serve \
     --backend openai-chat \
     --base-url http://127.0.0.1:8088 \
     --endpoint /v1/chat/completions \
-    --model Eco-Tech/Qwen3.8-Flash-Next-w4a8 \
+    --model Eco-Tech/Qwen3.8-Flash-Next-w4a8c8 \
     --served-model-name qwen3.8-flash-next \
     --dataset-name random \
     --random-input-len 1024 \
