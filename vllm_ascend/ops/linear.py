@@ -270,6 +270,9 @@ class AscendQKVParallelLinear(QKVParallelLinear):
         if self.custom_op is not None:
             return self.custom_op.apply(input_)
 
+        if _is_prequantized_input(input_):
+            return apply_prequantized_column(self, input_)
+
         return super().forward(input_)
 
 
@@ -786,5 +789,12 @@ class AscendReplicatedLinear(ReplicatedLinear):
     ) -> torch.Tensor | tuple[torch.Tensor, Parameter | None]:
         if self.custom_op is not None:
             return self.custom_op.apply(input_)
+
+        if _is_prequantized_input(input_):
+            bias = None if self.skip_bias_add else self.bias
+            output = self.quant_method.apply(self, input_, bias=bias)
+            if self.return_bias:
+                return output, self.bias if self.skip_bias_add else None
+            return output
 
         return super().forward(input_)
