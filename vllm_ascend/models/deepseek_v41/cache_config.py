@@ -207,34 +207,6 @@ def make_index_cache_spec(*, block_size, head_size, compress_ratio):
     )
 
 
-def coalesce_a3_dspark_swa(groups: list[KVCacheGroup], configs) -> None:
-    """Share a draft block table by exchanging equivalent slots in upstream SWA groups."""
-    drafts = [
-        name for name, layer in configs.items() if layer.is_draft and isinstance(layer.spec, AscendSlidingWindowMLASpec)
-    ]
-    if len(drafts) < 2:
-        return
-    # KVCacheLayerConfig equality ignores draft ownership but includes the
-    # manager policy and storage spec. Keep every group's capacity unchanged.
-    template = configs[drafts[-1]]
-    if any(configs[name] != template for name in drafts):
-        return
-    dest = next(group for group in groups if drafts[-1] in group.kv_cache_specs)
-    incoming = [name for name in drafts if name not in dest.kv_cache_specs]
-    if not incoming:
-        return
-    targets = [name for name in dest.layer_names if not configs[name].is_draft and configs[name] == template]
-    if len(targets) < len(incoming):
-        return
-    swaps = {}
-    for target, draft in zip(targets[-len(incoming) :], incoming):
-        swaps[target] = draft
-        swaps[draft] = target
-    for group in groups:
-        if swaps.keys() & group.kv_cache_specs.keys():
-            group.kv_cache_specs = {swaps.get(name, name): spec for name, spec in group.kv_cache_specs.items()}
-
-
 def make_folded_index_cache_spec(*, block_size):
     """QSLI candidate-source view: eight K/scale rows per 544-byte row."""
     if block_size % INDEX_FOLD_ROWS:
