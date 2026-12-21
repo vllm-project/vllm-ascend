@@ -124,6 +124,38 @@ def bare_worker(coord, db, store, kv_role="kv_both"):
     return worker
 
 
+@pytest.mark.parametrize(("prompt_len", "local", "expected_hit"), [(29, 0, 28), (29, 16, 28), (17, 16, 16)])
+def test_partial_lookup_queries_only_nonlocal_hashes(prompt_len, local, expected_hit):
+    coord = coordinator.AscendStoreCoordinator(
+        groups(), 16, 4, group_block_sizes=[16, 16], group_cache_families=["default"] * 2, enable_partial_hash_hits=True
+    )
+    hashes = [BlockHash(bytes([i + 1]) * 8) for i in range(prompt_len // 4)]
+    db = metadata.ChunkedTokenDatabase(
+        [metadata.KeyMetadata("model", 0, 0, 0, g) for g in range(2)], [16, 16], None, hash_block_size=4
+    )
+    store = ByteStore()
+    # The first page can be absent from the store when it is already local.
+    for group in range(2):
+        for end in [16, 28] if not local else [28]:
+            if end <= prompt_len:
+                store.values[db._get_key_prefix(group) + metadata.block_hash_to_str(hashes[end // 4 - 1])] = b"kv"
+    worker = bare_worker(coord, db, store)
+    with patch.object(store, "exists", wraps=store.exists) as exists:
+        result = worker._lookup_with_coordinator(prompt_len, hashes, [0, 1], True, hbm_hit_tokens=local)
+
+    assert result is not None and result.hit_length == expected_hit
+    assert result.tail_key_boundaries == (((0, 28), (1, 28)) if expected_hit > local else ())
+    expected_keys = [
+        db._get_key_prefix(group) + metadata.block_hash_to_str(value)
+        for group in range(2)
+        for value in hashes[local // 4 :]
+    ]
+    if expected_keys:
+        exists.assert_called_once_with(expected_keys)
+    else:
+        exists.assert_not_called()
+
+
 @pytest.fixture
 def legacy_mtp_prefix_in_pool():
     coord = coordinator.AscendStoreCoordinator(
@@ -687,6 +719,24 @@ def test_paired_cp_probe_rechecks_all_shards(missing):
     probe, full = worker.m_store.exists.call_args_list
     assert probe.args[0] == full.args[0][:1]
     assert len(full.args[0]) == 32
+
+
+def test_paired_cp_probes_only_external_tail_and_rechecks_all_owners():
+    worker = _paired_worker(2, 2)
+    worker.num_kv_cache_groups, worker.hash_block_size = 2, 4
+    worker.kv_role = "kv_both"
+    worker.cache_coordinator = coordinator.AscendStoreCoordinator(
+        groups(), 16, 4, group_block_sizes=[16, 16], group_cache_families=["default"] * 2, enable_partial_hash_hits=True
+    )
+    hashes = [BlockHash(bytes([i + 1]) * 8) for i in range(5)]
+    worker.m_store = SimpleNamespace(exists=Mock(side_effect=lambda keys: [1] * len(keys)))
+    result = worker._lookup_with_coordinator(21, hashes, [0, 1], True, hbm_hit_tokens=16)
+
+    assert result is not None and result.hit_length == 20
+    assert result.tail_key_boundaries == ((0, 20), (1, 20))
+    probes0, probes1, owners = worker.m_store.exists.call_args_list
+    assert [len(call.args[0]) for call in (probes0, probes1, owners)] == [1, 1, 6]
+    assert all(key.endswith(hashes[-1].hex()) for call in (probes0, probes1, owners) for key in call.args[0])
 
 
 def test_paired_cp_batches_and_rejects_short_mmc_replies():
