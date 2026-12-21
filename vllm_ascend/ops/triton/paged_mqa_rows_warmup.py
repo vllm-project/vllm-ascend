@@ -5,6 +5,7 @@
 from dataclasses import dataclass
 
 import torch
+from vllm.logger import logger
 from vllm.model_executor.warmup.jit_warmup_triton_helper import TritonWarmupTensor
 from vllm.triton_utils import triton
 
@@ -82,16 +83,24 @@ def register_paged_mqa_rows_warmup(runner):
     from vllm_ascend.core.kv_cache_interface import get_kv_cache_compression_ratio
     from vllm_ascend.utils import get_config_value, use_deepselect_indexer
 
+    attn_groups = getattr(runner, "attn_groups", None)
+    if not attn_groups:
+        return
+
     config = runner.vllm_config
-    for gid, groups in enumerate(runner.attn_groups):
+    tables = getattr(getattr(runner, "block_tables", None), "input_block_tables", None)
+    for gid, groups in enumerate(attn_groups):
         for group in groups:
             if getattr(getattr(group, "backend", None), "metadata_role", None) != "Indexer":
                 continue
             builder = group.get_metadata_builder(0)
             if not getattr(builder, "_uses_a5_packed_cache", False) or not use_deepselect_indexer(config):
                 continue
+            if tables is None or gid >= len(tables) or tables[gid] is None:
+                logger.warning_once("Skipping paged MQA row warmup for group %d with no input block table.", gid)
+                continue
             spec = builder.kv_cache_spec
-            table = runner.block_tables.input_block_tables[gid]
+            table = tables[gid]
             _ROWS.register_warmup(
                 max_reqs=config.scheduler_config.max_num_seqs,
                 pages=table.shape[1],

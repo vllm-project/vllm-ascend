@@ -59,10 +59,11 @@ This covers the standard aligned V4.1 inputs. A different dtype, pointer
 alignment or page-table layout can require a different kernel. Triton
 stores its binary cache separately from DeepGEMM and CANNBotDSL.
 
-When general JIT warmup is disabled (including by `--enforce-eager`),
-A5 V4.1 DeepSelect workers automatically compile just these layouts in
-an isolated registry. No environment variable is needed. This exception
-does not enable graph capture or any other warmup kernels.
+When `enable_jit_warmup=False` (the usual setting with `--enforce-eager`),
+the worker skips registration and warmup. Triton compiles each variant
+on first use if it is missing from the disk cache. For a prefill-only
+worker with at most 16 requests and the layout above, this means at most
+three prefill variants and no unused decode variants.
 
 ## Contiguous C2 Prefill
 

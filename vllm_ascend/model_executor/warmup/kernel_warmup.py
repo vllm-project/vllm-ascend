@@ -204,23 +204,6 @@ def kernel_warmup(worker: NPUWorker) -> None:
     kernel_config = getattr(worker.vllm_config, "kernel_config", None)
     enable_jit_warmup = getattr(kernel_config, "enable_jit_warmup", True)
     if not enable_jit_warmup:
-        # Eager V4.1 workers still need the paged row layouts. Keep this
-        # separate from the disabled registry and never warm unrelated ops.
-        if HAS_TRITON and any(
-            getattr(getattr(group, "backend", None), "metadata_role", None) == "Indexer"
-            for groups in (getattr(worker.model_runner, "attn_groups", None) or ())
-            for group in groups
-        ):
-            from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
-
-            from vllm_ascend.ops.triton.paged_mqa_rows_warmup import register_paged_mqa_rows_warmup
-
-            rows_registry = JitWarmupRegistry(worker.vllm_config)
-            with rows_registry.activate():
-                register_paged_mqa_rows_warmup(worker.model_runner)
-            if len(rows_registry):
-                logger.info("Warming paged MQA rows with general JIT warmup disabled.")
-                rows_registry.warmup()
         return
 
     logger.info("JIT kernel warmup starting.")
@@ -231,12 +214,10 @@ def kernel_warmup(worker: NPUWorker) -> None:
     if HAS_TRITON:
         # Cache-dependent keys are unavailable during model construction.
         from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
+        from vllm_ascend.ops.triton.paged_mqa_rows_warmup import register_paged_mqa_rows_warmup
 
         with registry.activate():
-            if getattr(worker.model_runner, "attn_groups", None):
-                from vllm_ascend.ops.triton.paged_mqa_rows_warmup import register_paged_mqa_rows_warmup
-
-                register_paged_mqa_rows_warmup(worker.model_runner)
+            register_paged_mqa_rows_warmup(worker.model_runner)
 
             for layer in worker.vllm_config.compilation_config.static_forward_context.values():
                 indexer = getattr(getattr(layer, "impl", None), "indexer", None)

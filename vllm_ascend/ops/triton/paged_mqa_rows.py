@@ -72,7 +72,7 @@ def build_mqa_rows(positions, slots, metadata, topk, lengths, ratio, page_rows, 
     requests = metadata.num_reqs
     if not 0 < requests < starts.numel():
         raise ValueError("Paged MQA requires a nonempty batch with a terminal query offset")
-    # Only pad the masked reduction lanes. Keep small decode blocks.
+    # Skip power-of-two rounding for small prefill batches. Decode keeps its smaller blocks.
     req_block = _PREFILL_MIN_REQ_BLOCK
     if slots is not None or requests > req_block:
         req_block = triton.next_power_of_2(requests)
