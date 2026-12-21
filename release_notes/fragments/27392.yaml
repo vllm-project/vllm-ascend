@@ -1,0 +1,12 @@
+pr: 27392
+entries:
+  - category: performance
+    text: >-
+      Qwen3.5 and Qwen3.6 text models now gather MRoPE rotary rows inside the
+      fused split/norm/RoPE kernel instead of materializing a cos_sin tensor on
+      every full-attention layer, removing the per-layer rotary table gather and
+      the two 1 + weight scale adds from the decode path. On Atlas 800 A3 with
+      Qwen3.5-35B-A3B W8A8 at 1,024 input / 128 output tokens and concurrency
+      10, median output throughput improved by 1.96% with unchanged model math.
+    model: qwen3.5-35b-a3b
+    hardware: [A3]
