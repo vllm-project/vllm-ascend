@@ -66,10 +66,8 @@ variants:
       # below.
       - '--trust-remote-code'
     min_vllm_version: '0.23.0'
-    tp: 4
+    tp: 16
     extra_args:
-      - '--data-parallel-size'
-      - '4'
       - '--enable-expert-parallel'
       - '--seed'
       - '1024'
@@ -191,12 +189,15 @@ presets:
     strategy: single_node_tp
     variants: [ascend_w8a8]
     default: true
+    tp: 4
     description: >-
       DP4 x TP4 with 3-token MTP speculative decoding on one Atlas 800 A3
       node, per tutorial section 5.1.
     select:
       frontend: python
     args:
+      - '--data-parallel-size'
+      - '4'
       # Bind address and port from the tutorial section 5.1 command; every
       # other serving flag is the variant's own set.
       - '--host'
