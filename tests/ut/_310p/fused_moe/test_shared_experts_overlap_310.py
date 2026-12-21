@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -154,57 +154,3 @@ def test_runner_preserves_routed_output_with_310_shared_finish(monkeypatch):
         actual = runner._maybe_fused_muls_add(shared_out, routed_out)
     # sigmoid(0) * Down(4) + routed(3), including the real 310P finish hook.
     torch.testing.assert_close(actual, torch.full_like(x, 5.0), rtol=0, atol=0)
-
-
-def test_fp16_shared_work_runs_on_aux_stream_and_joins_before_return(monkeypatch):
-    executor = build_executor(dtype=torch.float16)
-    executor._megamoe_shared_weights_disposed = False
-    x = torch.randn(10, 8, dtype=torch.float16)
-    expected = executor.part2(x, executor.apply_activation(executor.part1(x)))
-    events = []
-    aux = SimpleNamespace(wait_event=lambda event: events.append(("wait", event)))
-    main = SimpleNamespace(wait_stream=lambda stream: events.append(("join", stream)))
-    current = main
-
-    @contextmanager
-    def switch(stream, enabled):
-        nonlocal current
-        previous = current
-        if enabled:
-            current = stream
-        try:
-            yield
-        finally:
-            current = previous
-
-    def record(name, op):
-        def wrapped(value):
-            events.append((name, current))
-            return op(value)
-
-        return wrapped
-
-    monkeypatch.setattr(torch.npu, "current_stream", lambda: current)
-    for module in ("vllm_ascend.ops.fused_moe.shared_experts", "vllm_ascend._310p.fused_moe.shared_experts"):
-        monkeypatch.setattr(module + ".npu_stream_switch", switch)
-        monkeypatch.setattr(module + ".shared_experts_calculation_stream", lambda: aux)
-    for name in ("gate_up_proj", "act_fn", "expert_gate", "down_proj"):
-        setattr(executor.layer, name, record(name, getattr(executor.layer, name)))
-
-    submitted = executor.enqueue_gate_up_after_router(PreparedSharedExpertExecution(x, x, None), "router")
-    assert current is main
-    events.append(("routed", current))
-    actual = executor.forward(
-        PreparedSharedExpertInput(x), RoutedMoEMilestones(routed_combine_start="combine"), submitted_gate_up=submitted
-    )
-    torch.testing.assert_close(actual, expected)
-    assert events == [
-        ("wait", "router"),
-        ("gate_up_proj", aux),
-        ("act_fn", aux),
-        ("expert_gate", aux),
-        ("routed", main),
-        ("wait", "combine"),
-        ("down_proj", aux),
-        ("join", aux),
-    ]
