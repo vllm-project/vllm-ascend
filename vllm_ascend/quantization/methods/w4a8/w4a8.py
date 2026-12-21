@@ -528,7 +528,7 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
         if not super().supports_fused_activation(activation):
             return False
         activation = MoEActivation(activation)
-        if activation == MoEActivation.SILU and (self.tp_size > 1 or not enable_fusion_gmmswigluquant()):
+        if activation == MoEActivation.SILU and (getattr(self, "tp_size", 1) > 1 or not enable_fusion_gmmswigluquant()):
             return False
         if activation == MoEActivation.SITU:
             return get_current_hardware_profile().supports(HardwareCapability.GMM1_SITU_QUANT_MSD)
