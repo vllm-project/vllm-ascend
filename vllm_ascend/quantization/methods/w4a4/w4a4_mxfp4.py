@@ -36,7 +36,7 @@ from vllm_ascend.ops.fused_moe.routed_experts import (
 )
 from vllm_ascend.quantization.nz import cast_mxfp4_swiglu_oai_weight, fp4_packed_nz
 from vllm_ascend.quantization.utils import can_use_gmm_swiglu_oai_mx_quant
-from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ, COMPRESSED_TENSORS_METHOD, dispose_tensor
+from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ, COMPRESSED_TENSORS_METHOD, dispose_tensor, maybe_trans_nz
 
 from ..base import (
     AscendLinearScheme,
@@ -47,6 +47,8 @@ from ..base import (
     require_mx_weight_format,
 )
 from ..registry import register_scheme
+
+_GMM2_NZ_PACKED_K_ALIGNMENT = 32  # Bytes per NZ tile along the packed FP4 reduction dimension.
 
 
 # Select checkpoint parameter names for packed compressed-tensors weights.
@@ -412,6 +414,13 @@ class AscendW4A4MXFP4DynamicFusedMoEMethod(AscendMoEScheme):
             else:
                 layer.w13_weight.data = layer.w13_weight.data.transpose(1, 2)
                 layer.w13_weight_scale.data = layer.w13_weight_scale.data.transpose(1, 2)
+            # GMM2 can use standard NZ independently of GMM1 fusion. Avoid padding narrow TP shards.
+            if (
+                not vllm_config.parallel_config.enable_eplb
+                and vllm_config.lora_config is None
+                and layer.w2_weight.shape[-1] % _GMM2_NZ_PACKED_K_ALIGNMENT == 0
+            ):
+                layer.w2_weight.data = maybe_trans_nz(layer.w2_weight.data)
             layer.w2_weight.data = layer.w2_weight.data.transpose(1, 2)
             layer.w2_weight_scale.data = layer.w2_weight_scale.data.transpose(1, 2)
 
