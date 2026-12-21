@@ -873,30 +873,38 @@ class AscendSharedExperts:
                     # Lazy import registers the model-neutral fused custom ops
                     # only for models with gated shared experts, avoiding
                     # Triton initialization otherwise.
-                    import vllm_ascend.ops.triton.fused_shared_expert_gate  # noqa: F401
+                    from vllm_ascend.ops.triton.fused_shared_expert_gate import _FUSED_GATE_MAX_ROWS
 
-                    if routed_output is not None:
-                        routed_tensor, ready = routed_output
-                        # Only the tail reads routed output. Keep activation and Down
-                        # overlapped with routed execution.
-                        torch.npu.current_stream().wait_event(ready)
-                        row_offset = (
-                            self.moe_config.tp_group.rank_in_group * shared_out.shape[0]
-                            if self.parallel_mode() is SharedExpertParallelMode.SHARED_EXPERT_DATA_PARALLEL_ONLY
-                            else None
-                        )
-                        return torch.ops.vllm.fused_shared_expert_gate_mul_add(
+                    # Only intercept decode-sized batches here; concrete prefill
+                    # batches (> _FUSED_GATE_MAX_ROWS) keep expert_gate overlapped
+                    # with routed execution and use shared_expert_gate_add below.
+                    # Symbolic SymInt shapes stay on the custom-op path so
+                    # torch.compile avoids a Dynamo specialization/graph break.
+                    rows = hidden_states.shape[0] if hidden_states.ndim == 2 else 0
+                    within_decode_cap = (not isinstance(rows, int)) or (0 < rows <= _FUSED_GATE_MAX_ROWS)
+                    if within_decode_cap:
+                        if routed_output is not None:
+                            routed_tensor, ready = routed_output
+                            # Only the tail reads routed output. Keep activation and Down
+                            # overlapped with routed execution.
+                            torch.npu.current_stream().wait_event(ready)
+                            row_offset = (
+                                self.moe_config.tp_group.rank_in_group * shared_out.shape[0]
+                                if self.parallel_mode() is SharedExpertParallelMode.SHARED_EXPERT_DATA_PARALLEL_ONLY
+                                else None
+                            )
+                            return torch.ops.vllm.fused_shared_expert_gate_mul_add(
+                                hidden_states,
+                                gate_weight,
+                                shared_out,
+                                routed_tensor,
+                                row_offset,
+                            )
+                        return torch.ops.vllm.fused_shared_expert_gate_mul(
                             hidden_states,
                             gate_weight,
                             shared_out,
-                            routed_tensor,
-                            row_offset,
                         )
-                    return torch.ops.vllm.fused_shared_expert_gate_mul(
-                        hidden_states,
-                        gate_weight,
-                        shared_out,
-                    )
             gate_out, _ = expert_gate(hidden_states)  # type: ignore
             if routed_output is not None:
                 # Lazy loading avoids initializing Triton for models without

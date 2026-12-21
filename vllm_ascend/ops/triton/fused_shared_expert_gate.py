@@ -108,6 +108,20 @@ def _fallback_gate_mul_add(
     routed: torch.Tensor,
     routed_row_offset: int | None,
 ) -> torch.Tensor:
+    if (
+        shared.device.type == "npu"
+        and hidden_states.ndim == 2
+        and shared.ndim == 2
+        and routed.ndim == 2
+        and gate_weight.ndim == 2
+        and (routed_row_offset is None or routed_row_offset >= 0)
+    ):
+        from vllm_ascend.ops.triton.qwen4_exp.moe_gate_add import shared_expert_gate_add
+
+        gate_out = F.linear(hidden_states, gate_weight)
+        if routed_row_offset is None:
+            return shared_expert_gate_add(shared, gate_out, routed)
+        return shared_expert_gate_add(shared, gate_out, routed, routed_row_offset)
     if routed_row_offset is None:
         if routed.shape != shared.shape:
             raise ValueError("Expected matching shared/routed matrices without a shard offset")

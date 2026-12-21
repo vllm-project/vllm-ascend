@@ -198,3 +198,47 @@ def test_apply_output_gate_falls_back_when_gate_has_bias_or_tp():
         got = expert._apply_output_gate(hidden, shared)
         gate_mock.assert_called_once_with(hidden)
         torch.testing.assert_close(got, expected)
+
+
+def test_apply_output_gate_keeps_prefill_on_shared_expert_gate_add(monkeypatch):
+    rows = fused_shared_expert_gate._FUSED_GATE_MAX_ROWS + 1
+    hidden = torch.randn((rows, 64), dtype=torch.bfloat16)
+    shared = torch.randn((rows, 64), dtype=torch.bfloat16)
+    routed = torch.randn((rows, 64), dtype=torch.bfloat16)
+    gate_out = torch.randn((rows, 1), dtype=torch.bfloat16)
+    expected = torch.randn_like(shared)
+
+    add_mock = MagicMock()
+    monkeypatch.setattr(torch.ops.vllm, "fused_shared_expert_gate_mul_add", add_mock)
+    prefill_gate_add = MagicMock(return_value=expected)
+    monkeypatch.setattr(
+        "vllm_ascend.ops.triton.qwen4_exp.moe_gate_add.shared_expert_gate_add",
+        prefill_gate_add,
+    )
+
+    gate_mock = MagicMock(return_value=(gate_out, None))
+    gate_mock.weight = torch.randn((1, 64), dtype=torch.bfloat16)
+    gate_mock.bias = None
+    gate_mock.tp_size = 1
+    gate_mock.quant_method = UnquantizedLinearMethod()
+
+    expert = shared_experts_module.AscendSharedExperts.__new__(shared_experts_module.AscendSharedExperts)
+    expert.layer = SimpleNamespace(expert_gate=gate_mock)
+    expert.moe_config = SimpleNamespace(
+        tp_group=SimpleNamespace(world_size=1, rank_in_group=0),
+        is_sequence_parallel=False,
+    )
+    expert.weights_replicated = False
+    expert.finegrained_tp_group = None
+
+    events: list[object] = []
+    ready = object()
+    stream = SimpleNamespace(wait_event=lambda ev: events.append(ev))
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(current_stream=lambda: stream), raising=False)
+
+    got = expert._apply_output_gate(hidden, shared, (routed, ready))
+    assert got is expected
+    assert events == [ready]
+    add_mock.assert_not_called()
+    gate_mock.assert_called_once_with(hidden)
+    prefill_gate_add.assert_called_once_with(shared, gate_out, routed)
