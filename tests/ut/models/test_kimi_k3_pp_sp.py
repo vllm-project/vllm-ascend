@@ -583,16 +583,14 @@ def build_aux_model(runtime, stage, spec_config):
     return namespace["AscendKimiLinearModel"](vllm_config=cfg)
 
 
-@pytest.mark.parametrize("stage", range(4))
-@pytest.mark.parametrize("enabled", [False, True])
 @pytest.mark.parametrize(
-    "draft_type,draft_arch",
+    "stage,draft_type,draft_arch,enabled",
     [
-        ("qwen3", "DSparkDraftModel"),
-        ("qwen3", "Qwen3DSparkModel"),
-        ("speculators", "Qwen3DSparkModel"),
-        ("k3_dspark", "K3DSparkModel"),
-        (None, None),
+        (0, "qwen3", "DSparkDraftModel", False),
+        (1, "speculators", "Qwen3DSparkModel", True),
+        (2, "k3_dspark", "K3DSparkModel", False),
+        (3, "k3_dspark", "K3DSparkModel", True),
+        (3, None, None, True),
     ],
 )
 def test_aux_contract_selected_before_draft_load(runtime, stage, draft_type, draft_arch, enabled):

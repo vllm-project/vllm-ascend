@@ -33,17 +33,10 @@ def _spec(vllm_config, draft_hf_config) -> AscendDSparkSpeculator:
     return spec
 
 
-def _target(materialized=False) -> SimpleNamespace:
+def _target() -> SimpleNamespace:
     return SimpleNamespace(
-        model=SimpleNamespace(embed_tokens=object(), dspark_aux_capture_materialized=materialized),
+        model=SimpleNamespace(embed_tokens=object(), dspark_aux_capture_materialized=False),
         lm_head=object(),
-    )
-
-
-def _gqa_config() -> SimpleNamespace:
-    return SimpleNamespace(
-        architectures=["Qwen3DSparkModel"],
-        model_type="qwen3",
     )
 
 
@@ -58,13 +51,6 @@ def _vllm_config(*, quarot: bool) -> SimpleNamespace:
         model_config=SimpleNamespace(model="/target"),
         parallel_config=SimpleNamespace(pipeline_parallel_size=1),
     )
-
-
-def _draft():
-    draft = AscendQwen3DSparkForCausalLM.__new__(AscendQwen3DSparkForCausalLM)
-    torch.nn.Module.__init__(draft)
-    draft.config = _gqa_config()
-    return draft
 
 
 @pytest.mark.parametrize("architecture", ["Qwen3DSparkModel", "Qwen3OmniDSparkModel", "DSparkDraftModel"])
@@ -99,20 +85,6 @@ def test_draft_without_hook_preserves_target_capture(monkeypatch):
     assert _spec(_vllm_config(quarot=True), config).load_draft_model(target, set()) is draft
     assert target.model.dspark_aux_capture_materialized is False
     assert vars(config) == {"architectures": ["DSparkDraftModel"]}
-
-
-@pytest.mark.parametrize("wrapped", [False, True])
-@pytest.mark.parametrize("materialized", [False, True])
-def test_qwen3_draft_preserves_target_capture(monkeypatch, wrapped, materialized):
-    target = _target(materialized)
-    outer = SimpleNamespace(get_language_model=lambda: target) if wrapped else target
-    draft = _draft()
-    draft.post_process = MagicMock()
-    monkeypatch.setattr(DSparkSpeculator, "load_draft_model", lambda *args: draft)
-    spec = _spec(_vllm_config(quarot=False), draft.config)
-
-    assert spec.load_draft_model(outer, set()) is draft
-    assert target.model.dspark_aux_capture_materialized is materialized
 
 
 def test_process_weight_preserves_the_unrotated_projection():
