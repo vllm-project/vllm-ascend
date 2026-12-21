@@ -120,6 +120,26 @@ e2e-upstream_singlecard:
     estimated_time: 360
   - name: tests/entrypoints/scale_out/render/test_render_multimodal.py
     estimated_time: 190
-e2e-upstream_online_1: []
+  - name: tests/model_executor/model_loader/runai_streamer_loader/test_weight_utils.py
+    estimated_time: 60
+  - name: tests/model_executor/model_loader/runai_streamer_loader/test_runai_utils.py
+    estimated_time: 60
+e2e-upstream_online_1:
+  - name: tests/model_executor/model_loader/runai_streamer_loader/test_runai_model_streamer_s3.py
+    estimated_time: 150
+  - name: tests/entrypoints/openai/completion/test_token_in_token_out.py
+    estimated_time: 250
+  - name: tests/tokenizers_/test_basic.py
+    estimated_time: 150
+  - name: tests/entrypoints/llm/offline_mode/test_offline_mode.py
+    estimated_time: 650
+  - name: tests/model_executor/test_model_load_with_params.py
+    estimated_time: 320
+  - name: tests/entrypoints/pooling/basic/test_tiling_engine.py
+    estimated_time: 140
+  - name: tests/models/multimodal/generation/test_deepseek_vl2.py
+    estimated_time: 290
+  - name: tests/models/multimodal/processing/test_unlimited_ocr.py
+    estimated_time: 140
 e2e-upstream_a2_2: []
 e2e-upstream_a2_4: []
