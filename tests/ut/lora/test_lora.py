@@ -397,6 +397,7 @@ def test_assert_warns_once_for_shared_experts() -> None:
 )
 def test_decode_metadata_refreshes_no_lora(index_mapping, expected_no_lora) -> None:
     wrapper = object.__new__(PunicaWrapperNPU)
+    wrapper.indices_len = [None] * 4
     mapping = SimpleNamespace(index_mapping=index_mapping)
     wrapper._single_lora_mask = None
     with patch.object(PunicaWrapperBase, "update_metadata"):
