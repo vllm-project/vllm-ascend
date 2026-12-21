@@ -24,7 +24,7 @@ from tests.e2e.pull_request.one_card.kv_pool.kv_pool_helpers import MODEL, run
     deploy="pd_mix",
     hardware="A2",
     quantization="W8A8",
-    graph_mode="full_and_piecewise",
+    graph_mode="full_decode_only",
 )
 @patch.dict("os.environ", {"VLLM_WORKER_MULTIPROC_METHOD": "spawn"})
 def test_qwen38_mooncake_bulk_tier2_a2() -> None:
