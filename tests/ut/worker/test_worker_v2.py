@@ -112,6 +112,11 @@ def test_compile_or_warm_up_model_freezes_static_kernel_after_capture(
     from vllm_ascend.worker.worker import NPUWorker
 
     events: list[str] = []
+
+    def _capture_model() -> int:
+        events.append("capture")
+        return 0
+
     worker = SimpleNamespace(
         vllm_config=SimpleNamespace(
             compilation_config=SimpleNamespace(
@@ -128,7 +133,7 @@ def test_compile_or_warm_up_model_freezes_static_kernel_after_capture(
         model_runner=SimpleNamespace(
             supports_v2_triton_warmup=lambda: False,
             _dummy_run=lambda size: events.append(f"dummy:{size}"),
-            capture_model=lambda: (events.append("capture"), 0)[1],
+            capture_model=_capture_model,
         ),
     )
     ascend_cfg = SimpleNamespace(
