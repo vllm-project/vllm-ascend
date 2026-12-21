@@ -509,6 +509,7 @@ class NPUWorker(GPUWorker):
         if not patterns:
             return
 
+        from vllm_ascend.quantization.method_adapters import AscendLinearMethod
         from vllm_ascend.quantization.methods import AscendW8A8MXFP8DynamicLinearMethod
 
         # Direct reload changes the views before loading and repacks every quantized
@@ -520,8 +521,12 @@ class NPUWorker(GPUWorker):
             full_name = f"draft.{name}" if is_draft else name
             if not any(fnmatchcase(full_name, pattern) for pattern in patterns):
                 continue
-            method = getattr(model.get_submodule(prefix), "quant_method", None)
-            if isinstance(getattr(method, "quant_method", method), AscendW8A8MXFP8DynamicLinearMethod):
+            layer = model.get_submodule(prefix)
+            method = getattr(layer, "quant_method", None)
+            scheme = method.quant_method if isinstance(method, AscendLinearMethod) else method
+            if not isinstance(scheme, AscendW8A8MXFP8DynamicLinearMethod):
+                continue
+            if not scheme.can_preserve_for_direct_reload(layer, param):
                 raise ValueError(
                     f"Direct reload cannot preserve MXFP8 parameter {full_name!r}. "
                     "Remove it from sleep_preserve_parameter_names and resend both weight and weight_scale."
