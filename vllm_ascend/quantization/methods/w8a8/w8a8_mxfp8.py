@@ -406,15 +406,12 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
             logger.error(err_msg)
             raise RuntimeError(err_msg)
 
-        orig_shapes = layer._mxfp8_original_shapes
-        orig_scale_shape = orig_shapes["weight_scale"]
-
+        scale = layer.weight_scale.data
         if getattr(layer, "_mxfp8_gmm_nz_layout", False):
             restored_weight = torch_npu.npu_format_cast(layer.weight.data, 2, customize_dtype=torch.float8_e4m3fn)
             target_weight = restored_weight.squeeze(0).transpose(0, 1).contiguous()
             layer.weight.data = target_weight
-            target_scale = layer.weight_scale.data.squeeze(0).transpose(0, 1).reshape(orig_scale_shape).contiguous()
-            layer.weight_scale.data = target_scale
+            scale = scale.squeeze(0)
             # Retain the transformed buffers captured by ACL graphs.
             # process_weights_after_loading copies reloaded data into them.
             layer._mxfp8_gmm_nz_layout = False
@@ -423,9 +420,9 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
             layer.weight.data = layer.weight.data.transpose(0, 1)
             layer.weight.data.copy_(target_weight)
 
-            target_scale = layer.weight_scale.data.transpose(0, 1).reshape(orig_scale_shape).contiguous()
-            layer.weight_scale.data = layer.weight_scale.data.transpose(0, 1).reshape(orig_scale_shape)
-            layer.weight_scale.data.copy_(target_scale)
+        # MXFP8 packs pairs of scales, padding the last pair for odd group counts.
+        groups = layer._mxfp8_original_shapes["weight_scale"][1]
+        layer.weight_scale.data = scale.transpose(0, 1).flatten(1)[:, :groups].contiguous()
 
         # Allow post-load processing after the next weight load
         layer._already_called_process_weights_after_loading = False
