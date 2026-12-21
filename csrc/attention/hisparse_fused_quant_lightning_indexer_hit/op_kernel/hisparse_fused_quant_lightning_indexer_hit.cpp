@@ -60,7 +60,7 @@ public:
                    t.bitmapWords <= HOT_LIMIT / WARP;
         Request req;
         bool prepared = false;
-        bool earlyScore = false;
+        uint32_t earlyReaders = 0;
         if (active) {
             auto blocks = GM<int32_t>(table);
             payload = GM<uint32_t>(ws);
@@ -139,8 +139,8 @@ public:
                     // Keep the existing uniform schedule. For uneven shards
                     // require enough idle readers for every request.
                     const bool readers = uniform ? s.span == 4 : t.usedCoreNum >= 4U * active;
-                    earlyScore = prefetch && readers && t.bitmapWords >= EARLY_WORDS;
-                    if (earlyScore && lane / active > MAX_ROUTES && lane / active <= MAX_ROUTES + EARLY_PARTS) {
+                    if (prefetch && readers) earlyReaders = EarlyReaders(t.usedCoreNum, active, t.bitmapWords);
+                    if (lane / active > MAX_ROUTES && lane / active <= MAX_ROUTES + earlyReaders) {
                         Request r;
                         const uint32_t b = lane % active;
                         if (Read(r, b) && CanPrefetch(r)) {
@@ -149,8 +149,8 @@ public:
                             auto output = (__gm__ uint16_t *)(x.copyDst + uint64_t(b) * PLAN + HOT_START);
                             asc_vf_call<EarlyScore>(dim3(LANES), rev,
                                 (__gm__ const uint16_t *)scores + uint64_t(b) * MAX_ROUTES * t.sourceCapacity,
-                                output, EARLY_WORDS * WARP, t.sourceCapacity, r.a, r.q,
-                                part, EARLY_PARTS);
+                                output, earlyReaders * EARLY_TILE_WORDS * WARP, t.sourceCapacity, r.a, r.q,
+                                part, earlyReaders);
                             VectorPipeBarrier();
                         }
                     }
@@ -173,7 +173,7 @@ public:
             if (Read(r, b) && CanPrefetch(r)) {
                 uint32_t part = lane / active - 1U;
                 uint32_t parts = (2U * t.usedCoreNum - 1U - b) / active;
-                if (earlyScore) part += EARLY_WORDS;
+                part += earlyReaders * EARLY_TILE_WORDS;
                 GatherKeys(r, (__gm__ const uint16_t *)scores, part, parts);
             }
         }

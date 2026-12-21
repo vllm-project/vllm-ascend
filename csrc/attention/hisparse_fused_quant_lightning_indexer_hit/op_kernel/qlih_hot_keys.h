@@ -10,11 +10,19 @@ static_assert(HOT_LIMIT >= MAX_ROUTES * TOPK);
 static_assert(MASK_START + MAX_ROUTES * ((BIT_WORDS + 8) & ~7) <= HOT_START);
 static_assert((PLAN - HOT_START) * sizeof(int) == HOT_LIMIT * sizeof(uint16_t));
 
-// For four AICs per request there are three free AIVs during merge.
-// Each processes two groups of slots. The regular pass starts at
-// EARLY_WORDS, with the original pitch for all four protection masks.
-constexpr int EARLY_PARTS = 2 * 4 - MAX_ROUTES - 1;
-constexpr int EARLY_WORDS = 2 * EARLY_PARTS * LANES / WARP;
+// During TopK merge, four AIVs merge rows and one prepares the plan.
+// Each remaining reader covers two slot tiles. A fifth AIC makes two
+// more readers available without taking any AIV away from the merge.
+constexpr uint32_t EARLY_TILE_WORDS = 2 * LANES / WARP;
+
+__aicore__ inline uint32_t EarlyReaders(uint32_t cores, uint32_t active, uint32_t words)
+{
+    constexpr uint32_t base = 2 * 4 - MAX_ROUTES - 1;
+    constexpr uint32_t wide = 2 * 5 - MAX_ROUTES - 1;
+    // Leave at least half of the slots for the hit-filtered pass.
+    if (cores >= 5 * active && cores < 6 * active && words >= 2 * wide * EARLY_TILE_WORDS) return wide;
+    return words >= base * EARLY_TILE_WORDS ? base : 0;
+}
 
 __simt_callee__ inline uint16_t SlotScore(
     __gm__ const uint16_t *scores, int stride, int src, int length, int q)

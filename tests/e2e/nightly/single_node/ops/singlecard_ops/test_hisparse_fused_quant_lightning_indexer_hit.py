@@ -608,6 +608,31 @@ def test_qlih_steady_replacement_then_all_hit(npu, routes, length, capacity):
     torch.testing.assert_close(cache, previous_cache)
 
 
+@pytest.mark.parametrize("length", [64000, 65536])
+def test_a5_qlih_mtp3_hot_keys_across_prefetch_boundary(npu, length):
+    """Check both passes of the A5 score gather across uneven and striped TopK shards."""
+    if not npu[1]:
+        pytest.skip("requires A5 FP8 QLIH")
+    batch, capacity = 6, 5 * TOPK
+    case = build_device_case(npu, 32, [4] * batch, [-1] * batch, length, cache_capacity=capacity)
+    # Limit the union to about two TopK rows so refills leave eligible slots in both halves.
+    for name in ("query", "weights"):
+        case[name] = case[name][::2].repeat_interleave(2, dim=0)
+    cache, outputs, group = assert_correctness(case)
+
+    # The old slot map is the identity. All old sources are visible to all four queries.
+    scores = group.worker.score_buffer(cache.size(1))[:batch, :, :capacity].cpu().int()
+    expected = scores.amin(dim=1)
+    # QLIH stores packed uint16 keys in the last 16K entries of the uint16 view of miss_dst.
+    packed = outputs[4].cpu().view(torch.uint16)[:, -16384:][:, :capacity].int()
+    slots = torch.arange(capacity)
+    bitmap = group.bitmap.cpu()[case["req_entries"]]
+    eligible = ((bitmap[:, slots // 32] >> (slots % 32)) & 1) == 0
+    assert eligible[:, : capacity // 2].any(dim=1).all()
+    assert eligible[:, capacity // 2 :].any(dim=1).all()
+    torch.testing.assert_close(packed[eligible], expected[eligible])
+
+
 @pytest.mark.parametrize("heads", [32, 64])
 def test_qlih_first_fill_to_steady(npu, heads):
     case = build_device_case(npu, heads, [4], [-2], 16256, cache_capacity=12288)
