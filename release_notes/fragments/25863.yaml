@@ -1,0 +1,8 @@
+pr: 25863
+entries:
+  - category: bugfix
+    text: >-
+      Replaced shared staging tensors with ring buffers for async host-to-device
+      sequence-index copies in GDN attention metadata preparation, preventing
+      concurrent step overwrites under async scheduling.
+    hardware: [A2, A3]
