@@ -68,27 +68,21 @@ def test_token_index_capacity_covers_max_num_batched_tokens(monkeypatch):
     fake_config = SimpleNamespace(
         scheduler_config=SimpleNamespace(max_num_batched_tokens=16384)
     )
-    monkeypatch.setattr(gdn, "get_current_vllm_config", lambda: fake_config)
+    monkeypatch.setattr(gdn, "get_current_vllm_config_or_none", lambda: fake_config)
 
     assert _token_index_capacity(3) == 16384
     assert _token_index_capacity(32768) == 32768
 
 
 def test_token_index_capacity_falls_back_with_floor_without_config(monkeypatch):
-    def _raise_no_config():
-        raise AssertionError("Current vLLM config is not set")
-
-    monkeypatch.setattr(gdn, "get_current_vllm_config", _raise_no_config)
+    monkeypatch.setattr(gdn, "get_current_vllm_config_or_none", lambda: None)
 
     assert _token_index_capacity(3) == 8192
     assert _token_index_capacity(9000) == 9000
 
 
 def test_stable_token_index_refreshes_content_at_a_stable_address(monkeypatch):
-    def _raise_no_config():
-        raise AssertionError("Current vLLM config is not set")
-
-    monkeypatch.setattr(gdn, "get_current_vllm_config", _raise_no_config)
+    monkeypatch.setattr(gdn, "get_current_vllm_config_or_none", lambda: None)
 
     owner = torch.nn.Module()
     first = _stable_token_index(owner, torch.tensor([3, 1, 2], dtype=torch.int64), "_buf")

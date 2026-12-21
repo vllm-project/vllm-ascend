@@ -29,7 +29,7 @@ from fla_npu.ops.ascendc import (
 )
 from torch import nn
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-from vllm.config import get_current_vllm_config
+from vllm.config import get_current_vllm_config_or_none
 from vllm.distributed import get_pcp_group
 from vllm.distributed.parallel_state import GroupCoordinator
 from vllm.forward_context import get_forward_context
@@ -416,15 +416,14 @@ _TOKEN_INDEX_CAPACITY_FLOOR = 8192
 
 def _token_index_capacity(n: int) -> int:
     """Return a capacity large enough that a captured graph never reallocates."""
+    # ``get_current_vllm_config()`` only works inside a
+    # ``set_current_vllm_config`` scope, which does not cover the forward pass
+    # or graph capture. The floor therefore keeps the buffer address stable on
+    # its own whenever the scheduler limit cannot be read.
     capacity = max(n, _TOKEN_INDEX_CAPACITY_FLOOR)
-    try:
-        vllm_config = get_current_vllm_config()
-    except AssertionError:
-        vllm_config = None
+    vllm_config = get_current_vllm_config_or_none()
     if vllm_config is not None:
-        max_num_batched_tokens = vllm_config.scheduler_config.max_num_batched_tokens
-        if max_num_batched_tokens:
-            capacity = max(capacity, int(max_num_batched_tokens))
+        capacity = max(capacity, int(vllm_config.scheduler_config.max_num_batched_tokens))
     return capacity
 
 
