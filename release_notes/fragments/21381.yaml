@@ -1,0 +1,5 @@
+pr: 21381
+entries:
+  - category: bugfix
+    text: 310P skips Triton worker setup and warmup, uses native PCP cache packing and attention output gating, and reports unsupported Triton-only model choices during initialization.
+    hardware: [310P]

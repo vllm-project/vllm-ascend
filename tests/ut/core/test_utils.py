@@ -34,6 +34,20 @@ from vllm_ascend.ops.fused_moe.moe_comm_method import MoECommType
 
 
 @pytest.mark.parametrize("device_type", list(AscendDeviceType))
+@pytest.mark.parametrize("has_triton", [False, True])
+def test_supports_triton_combines_hardware_and_software_capability(device_type, has_triton):
+    with (
+        mock.patch.object(utils, "get_current_hardware_profile", return_value=get_hardware_profile(device_type)),
+        mock.patch("vllm.triton_utils.HAS_TRITON", has_triton),
+    ):
+        utils.supports_triton.cache_clear()
+        try:
+            assert utils.supports_triton() is (has_triton and device_type is not AscendDeviceType._310P)
+        finally:
+            utils.supports_triton.cache_clear()
+
+
+@pytest.mark.parametrize("device_type", list(AscendDeviceType))
 def test_register_customop_selects_gdn_before_import(device_type):
     from vllm_ascend._310p.attention.gdn_310 import AscendGatedDeltaNetAttention310
 

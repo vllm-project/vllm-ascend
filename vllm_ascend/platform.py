@@ -46,6 +46,7 @@ from vllm_ascend.device.hardware_profile import (
     QuantizationBackendFamily,
     get_current_hardware_profile,
 )
+from vllm_ascend.device.triton_gate import install_model_registry_gate, validate_model_triton_compatibility
 
 # isort: off
 from vllm_ascend.utils import (
@@ -68,6 +69,7 @@ from vllm_ascend.utils import (
     model_uses_sfa_sparse,
     pad_num_tokens,
     refresh_block_size,
+    supports_triton,
     update_cudagraph_capture_sizes,
     enable_sp,
     uses_ascend_store_memcache,
@@ -307,11 +309,9 @@ class NPUPlatform(Platform):
         # Upstream platform hook (called from init_worker before any Triton
         # kernel launch). Installs the NPU kernel overrides through the
         # official dispatcher, replacing the retired
-        # patch/worker/patch_triton.py monkey patch. The HAS_TRITON guard
-        # mirrors the old import guard in patch/worker/__init__.py.
-        from vllm.triton_utils import HAS_TRITON
-
-        if not HAS_TRITON:
+        # patch/worker/patch_triton.py monkey patch. Check hardware eligibility
+        # before loading the table's Triton implementations.
+        if not supports_triton():
             return
 
         from vllm_ascend.triton_kernel_overrides import register_triton_kernels
@@ -584,6 +584,11 @@ class NPUPlatform(Platform):
 
     @classmethod
     def pre_register_and_update(cls, parser: FlexibleArgumentParser | None = None) -> None:
+        # ModelConfig inspects lazy targets before the config hook runs.
+        from vllm import ModelRegistry
+
+        install_model_registry_gate(ModelRegistry)
+
         # Adapt the global patch here.
         from vllm_ascend.utils import adapt_patch
 
@@ -876,6 +881,7 @@ class NPUPlatform(Platform):
             logger.warning("Model config is missing. Skipping Ascend-specific config updates.")
             return
 
+        validate_model_triton_compatibility(vllm_config.model_config)
         _validate_speculative_watermarking(vllm_config)
         _normalize_sleep_backend(vllm_config.model_config)
 

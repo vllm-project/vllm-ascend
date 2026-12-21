@@ -21,13 +21,17 @@ import torch
 from vllm.forward_context import get_forward_context, is_forward_context_available
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+from vllm_ascend.utils import supports_triton
 
-try:
-    import triton  # type: ignore[import-untyped]
-    import triton.language as tl  # type: ignore[import-untyped]
+if supports_triton():
+    try:
+        import triton  # type: ignore[import-untyped]
+        import triton.language as tl  # type: ignore[import-untyped]
 
-    _HAS_TRITON = True
-except ImportError:
+        _HAS_TRITON = True
+    except ImportError:
+        _HAS_TRITON = False
+else:
     _HAS_TRITON = False
 
 
