@@ -1065,7 +1065,7 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
     ock.mmc.log_level = info
     ock.mmc.local_service.world_size = 256
     ock.mmc.local_service.protocol = device_sdma
-    ock.mmc.local_service.dram.size = 50GB
+    ock.mmc.local_service.dram.size = 80GB
     ock.mmc.local_service.max.dram.size = 2048GB
     ock.mmc.local_service.storage.enabled = true
     ubsio.disk.path = <SSD_DEVICE_PATH>
@@ -1162,7 +1162,7 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
         --max-model-len 135168 \
         --max-num-seqs 64 \
         --max-num-batched-tokens 8192 \
-        --gpu-memory-utilization 0.95 \
+        --gpu-memory-utilization 0.8 \
         --enable-prefix-caching \
         --prefix-match-unit 128 \
         --async-scheduling \
@@ -1236,7 +1236,7 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
         --max-model-len 135168 \
         --max-num-seqs 64 \
         --max-num-batched-tokens 8192 \
-        --gpu-memory-utilization 0.95 \
+        --gpu-memory-utilization 0.8 \
         --enable-prefix-caching \
         --prefix-match-unit 128 \
         --async-scheduling \
@@ -1376,7 +1376,7 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
         --max-model-len 143360 \
         --max-num-seqs 128 \
         --max-num-batched-tokens 8192 \
-        --gpu-memory-utilization 0.85 \
+        --gpu-memory-utilization 0.9 \
         --engram-config '{"cpu_offload":true}' \
         --enforce-eager \
         --enable-prefix-caching \
@@ -1430,7 +1430,7 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
         --max-model-len 143360 \
         --max-num-seqs 128 \
         --max-num-batched-tokens 8192 \
-        --gpu-memory-utilization 0.85 \
+        --gpu-memory-utilization 0.9 \
         --engram-config '{"cpu_offload":true}' \
         --additional-config '{"ascend_compilation_config":{"enable_npugraph_ex":true,"enable_static_kernel":false,"enable_super_kernel":false}}' \
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
