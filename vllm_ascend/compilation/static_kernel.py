@@ -68,6 +68,16 @@ def initialize_static_kernel_runtime(vllm_config: VllmConfig, *, capture: bool =
     _set_static_kernel_blacklist(list(STATIC_KERNEL_BLACKLIST))
 
 
+def _npugraph_ex_compiler_config_supports(attr: str) -> bool:
+    try:
+        import npugraph_ex as nge
+
+        cfg_cls = getattr(nge, "CompilerConfig", None)
+        return cfg_cls is not None and hasattr(cfg_cls(), attr)
+    except Exception:
+        return False
+
+
 def prepare_static_kernels(forward_fn: Callable[[CUDAGraphMode], None], config: AscendCompilationConfig) -> None:
     from npugraph_ex._acl_concrete_graph.static_kernel import compile_static_kernel
 
@@ -79,7 +89,14 @@ def prepare_static_kernels(forward_fn: Callable[[CUDAGraphMode], None], config: 
     }
     compile_jobs = config.static_kernel_compile_jobs
     if compile_jobs is not None:
-        options["static_kernel_compile_jobs"] = compile_jobs
+        if _npugraph_ex_compiler_config_supports("static_kernel_compile_jobs"):
+            options["static_kernel_compile_jobs"] = compile_jobs
+        else:
+            logger.warning_once(
+                "Ignoring static_kernel_compile_jobs=%s because the installed npugraph_ex "
+                "CompilerConfig does not support it.",
+                compile_jobs,
+            )
     forward_started = False
 
     def collect() -> None:

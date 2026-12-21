@@ -270,10 +270,12 @@ def test_prepare_static_kernels_forwards_compile_jobs():
         captured_configs.append(dict(config or {}))
         collect_fn()
 
+    fake_nge = ModuleType("npugraph_ex")
+    fake_nge.CompilerConfig = lambda: SimpleNamespace(static_kernel_compile_jobs=None)  # type: ignore[attr-defined]
     fake_mod = ModuleType("npugraph_ex._acl_concrete_graph.static_kernel")
     fake_mod.compile_static_kernel = fake_compile_static_kernel  # type: ignore[attr-defined]
     fake_modules = {
-        "npugraph_ex": ModuleType("npugraph_ex"),
+        "npugraph_ex": fake_nge,
         "npugraph_ex._acl_concrete_graph": ModuleType("npugraph_ex._acl_concrete_graph"),
         "npugraph_ex._acl_concrete_graph.static_kernel": fake_mod,
     }
@@ -282,6 +284,7 @@ def test_prepare_static_kernels_forwards_compile_jobs():
         patch.dict(sys.modules, fake_modules),
         patch("vllm_ascend.compilation.static_kernel.torch.npu.synchronize"),
         patch("vllm_ascend.compilation.static_kernel.envs.VLLM_DISABLE_COMPILE_CACHE", True),
+        patch("vllm_ascend.compilation.static_kernel.logger.warning_once") as mock_warn,
     ):
         prepare_static_kernels(
             lambda _mode: None,
@@ -291,10 +294,20 @@ def test_prepare_static_kernels_forwards_compile_jobs():
             lambda _mode: None,
             SimpleNamespace(enable_super_kernel=False, static_kernel_compile_jobs=None),  # type: ignore[arg-type]
         )
+        mock_warn.assert_not_called()
+
+        # Older npugraph_ex wheels without static_kernel_compile_jobs must warn instead of passing the option.
+        fake_nge.CompilerConfig = lambda: SimpleNamespace()  # type: ignore[attr-defined]
+        prepare_static_kernels(
+            lambda _mode: None,
+            SimpleNamespace(enable_super_kernel=True, static_kernel_compile_jobs=8),  # type: ignore[arg-type]
+        )
+        mock_warn.assert_called_once()
 
     assert captured_configs[0]["static_kernel_compile_jobs"] == 8
     assert captured_configs[0]["disable_static_kernel_compile_cache"] is True
     assert "static_kernel_compile_jobs" not in captured_configs[1]
+    assert "static_kernel_compile_jobs" not in captured_configs[2]
 
 
 def test_ascend_compilation_config_static_kernel_compile_jobs_validation():
