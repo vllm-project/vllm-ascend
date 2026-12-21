@@ -72,6 +72,10 @@ class AscendGraphManagerMixin:
     breakable_cg_runner: BreakableACLGraphWrapper | None
 
     def _warmup_for_capture(self, forward_fn: Callable[[CUDAGraphMode], None]) -> None:
+        if self.vllm_config.attention_config.hisparse_config is not None:
+            from vllm_ascend.hisparse.backend import ensure_hisparse_prefetch_streams
+
+            ensure_hisparse_prefetch_streams(self.vllm_config.compilation_config.static_forward_context)
         config = get_ascend_config().ascend_compilation_config
         if not config.enable_static_kernel or config.enable_npugraph_ex:
             forward_fn(CUDAGraphMode.NONE)

@@ -170,7 +170,7 @@ Single-node deployment completes both Prefill and Decode within the same node. T
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
         --no-disable-hybrid-kv-cache-manager \
         --speculative-config '{"num_speculative_tokens":5,"method":"dspark"}' \
-        --additional-config '{"enable_cpu_binding":"True","multistream_overlap_shared_expert":true,"enable_shared_expert_dp":true}' \
+        --additional-config '{"enable_cpu_binding":true,"multistream_overlap_shared_expert":true,"enable_shared_expert_dp":true}' \
     ```
 
 === "A3 series"
@@ -2573,6 +2573,6 @@ A: For 950PR&950DT products, the W4A4C8 weights of `DeepSeek-V4-Flash-0731` are 
 
 For W4A4C8 accuracy scores, see [Accuracy Evaluation](#7-accuracy-evaluation).
 
-### Container Start Fails with a Glibc Version Error {: #docker-runtime-glibc-faq }
+### Container Start Fails with a glibc Version Error {: #docker-runtime-glibc-faq }
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}

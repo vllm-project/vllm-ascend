@@ -66,6 +66,10 @@ TITLES = {
     },
     "developer_guide/contribution/doc_writing.md": {"en": "Writing documentation", "zh": "编写文档"},
     "developer_guide/contribution/e2e_ci_test.md": {"en": "Run E2E tests on a PR", "zh": "在 PR 上运行 E2E 测试"},
+    "developer_guide/contribution/editing_agent_instructions.md": {
+        "en": "Editing agent instructions",
+        "zh": "编辑智能体指令",
+    },
     "developer_guide/contribution/multi_node_test.md": {"en": "Multi-node CI tests", "zh": "多节点 CI 测试"},
     "developer_guide/contribution/nightly_ci_test.md": {
         "en": "Nightly and weekly CI tests",
@@ -144,8 +148,8 @@ TITLES = {
     "tutorials/models/Hy4-preview.md": {"en": "Hy4-preview (Experimental)", "zh": "Hy4-preview (实验性支持)"},
     "tutorials/models/Hy4.md": {"en": "Hy4 (Experimental)", "zh": "Hy4 (实验性支持)"},
     "tutorials/models/HY4-Flash.md": {
-        "en": "Hy4-Flash(Experimental)",
-        "zh": "Hy4-Flash(Experimental)",
+        "en": "Hy4-Flash",
+        "zh": "Hy4-Flash",
     },
     "tutorials/models/InternVL3.5.md": {"en": "InternVL3.5(38B/241B-A28B)", "zh": "InternVL3.5(38B/241B-A28B)"},
     "tutorials/models/Kimi-K2-Thinking.md": {"en": "Kimi-K2-Thinking", "zh": "Kimi-K2-Thinking"},
@@ -184,8 +188,8 @@ TITLES = {
         "zh": "Qwen3.8-Flash-Next",
     },
     "tutorials/models/Qwen4-35B-A3B.md": {
-        "en": "Qwen4-35B-A3B (Experimental)",
-        "zh": "Qwen4-35B-A3B (实验性支持)",
+        "en": "Qwen4-35B-A3B",
+        "zh": "Qwen4-35B-A3B",
     },
     "tutorials/models/Qwen3-Omni-30B-A3B-Thinking.md": {
         "en": "Qwen3-Omni-30B-A3B-Thinking",
@@ -308,6 +312,8 @@ TITLES = {
 NAV_TITLES = {
     "Getting Started": {"en": "Getting Started", "zh": "快速开始"},
     "Model Tutorials": {"en": "Model Tutorials", "zh": "模型教程"},
+    "Hunyuan": {"en": "Hunyuan", "zh": "混元"},
+    "Other Models": {"en": "Other Models", "zh": "其他模型"},
     "Feature Tutorials": {"en": "Feature Tutorials", "zh": "功能教程"},
     "User Guide": {"en": "User Guide", "zh": "用户指南"},
     "Features and Models": {"en": "Features and Models", "zh": "特性与模型"},

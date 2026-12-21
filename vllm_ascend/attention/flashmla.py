@@ -559,8 +559,7 @@ class FlashMLAMetadataBuilder:
             if self.dcp_size > 1:
                 raise ValueError("FlashMLA BAND requires the full unsharded KV sequence")
         else:
-            # Match DCPImplMixin's query gather. PCP ranks replicate Q heads even
-            # when DSpark exposes a PCP=1 config for its global query batch.
+            # Match DCPImplMixin: PCP ranks replicate the same DSpark Q heads.
             pcp_size = impl.pcp_group.world_size if self.dcp_size > 1 else 1
             query_gather_size = max(1, self.dcp_size // pcp_size)
             history_adapter = replace(
