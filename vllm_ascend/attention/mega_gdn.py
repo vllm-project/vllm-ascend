@@ -3,7 +3,7 @@
 
 import torch
 import torch_npu
-from flashinfer.attention import mega_gdn_decode
+from flashinfer.qwen import mega_gdn_decode
 from vllm.forward_context import get_forward_context
 from vllm.logger import logger
 
@@ -12,19 +12,6 @@ from vllm_ascend.attention.utils import maybe_save_kv_layer_to_connector, wait_f
 
 def _nd(tensor):
     return tensor if torch_npu.get_npu_format(tensor) == 2 else torch_npu.npu_format_cast(tensor, 2)
-
-
-def _can_write_output(hidden_states, output) -> bool:
-    # FlashInfer requires a contiguous ND destination disjoint from the input.
-    return (
-        output is not None
-        and output.shape == hidden_states.shape
-        and output.dtype == hidden_states.dtype
-        and output.device == hidden_states.device
-        and output.is_contiguous()
-        and torch_npu.get_npu_format(output) == 2
-        and output.untyped_storage().data_ptr() != hidden_states.untyped_storage().data_ptr()
-    )
 
 
 def _projection(layer, inputs, outputs):
@@ -91,7 +78,7 @@ def forward_mega_gdn(layer, hidden_states, output=None):
     q, ba, o, conv_weight, a_log, dt_bias, norm = params
     cache = layer.kv_cache
 
-    def decode(x, *, target=None):
+    def decode(x):
         # The metadata builder refreshes these shared global page IDs before replay.
         slots = meta.mega_decode_page_ids
         if slots is None:
@@ -115,7 +102,6 @@ def forward_mega_gdn(layer, hidden_states, output=None):
             ba_scale=ba[1],
             o_scale=o[1],
             gated_eps=layer.layer_norm_epsilon,
-            out=target,
             backend="ascendc",
         )
         if capturing:
@@ -134,10 +120,9 @@ def forward_mega_gdn(layer, hidden_states, output=None):
         and meta.num_spec_decode_tokens == hidden_states.shape[0]
         and hidden_states.is_contiguous()
     ):
-        target = output if _can_write_output(hidden_states, output) else None
-        result = decode(hidden_states, target=target)
+        result = decode(hidden_states)
         maybe_save_kv_layer_to_connector(layer.prefix, [])
-        if output is not None and target is None:
+        if output is not None:
             output[: result.shape[0]].copy_(result)
         return result
 

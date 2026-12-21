@@ -21,7 +21,7 @@ class RecordOps(TorchDispatchMode):
 
 class TestMegaGDNDecode(unittest.TestCase):
     def test_non_speculative_and_mixed_batches_use_native_gdn(self):
-        with patch.dict(sys.modules, {"flashinfer": Mock(), "flashinfer.attention": Mock()}):
+        with patch.dict(sys.modules, {"flashinfer": Mock(), "flashinfer.qwen": Mock()}):
             gdn = import_module("vllm_ascend.attention.mega_gdn")
 
         x = torch.randn(4, 4)
@@ -56,14 +56,14 @@ class TestMegaGDNDecode(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "mega_gdn_decode"):
                     preload_mega_gdn_packages()
                 packages.load_op_packages.assert_not_called()
-                kernel = "ascendc/attention/mega_gdn_decode/catlass/op_package/Ascend910C"
+                kernel = "ascendc/qwen/mega_gdn_decode/catlass/op_package/Ascend910C"
                 (directory / "op-package.json").write_text(json.dumps({"recipe": {"kernel_id": kernel}}))
                 preload_mega_gdn_packages()
                 packages.load_op_packages.assert_called_once_with([directory], target_soc="Ascend910C")
 
     def test_decode_output_storage(self):
         # FlashInfer is optional on CPU. Exercise the real framework dispatch.
-        with patch.dict(sys.modules, {"flashinfer": Mock(), "flashinfer.attention": Mock()}):
+        with patch.dict(sys.modules, {"flashinfer": Mock(), "flashinfer.qwen": Mock()}):
             gdn = import_module("vllm_ascend.attention.mega_gdn")
 
         projection = (None, None)
@@ -87,8 +87,9 @@ class TestMegaGDNDecode(unittest.TestCase):
             spec_token_indx=torch.tensor([2, 0, 3, 1]),
         )
 
-        def decode(x, *args, out=None, **kwargs):
-            return torch.add(x, 1, out=out)
+        def decode(x, *args, **kwargs):
+            self.assertNotIn("out", kwargs)
+            return x + 1
 
         context = NS(attn_metadata={layer.prefix: meta})
         with (
@@ -111,18 +112,15 @@ class TestMegaGDNDecode(unittest.TestCase):
                         output = x.view_as(x)
                     elif case == "strided":
                         output = output.t()
-                    elif case == "no_output":
+                    elif case in ("capture", "no_output"):
                         output = None
 
-                    if case in ("direct", "capture"):
-                        with RecordOps() as trace:
-                            result = gdn.forward_mega_gdn(layer, x, output)
-                        self.assertIs(result, output)
-                        # Only the query offset view and the stand-in for the fused kernel.
-                        self.assertEqual(trace.ops, [torch.ops.aten.slice.Tensor, torch.ops.aten.add.out])
-                    else:
+                    with RecordOps() as trace:
                         result = gdn.forward_mega_gdn(layer, x, output)
-                        self.assertIsNone(op.call_args.kwargs.get("out"))
+                    if output is None:
+                        self.assertEqual(trace.ops, [torch.ops.aten.slice.Tensor, torch.ops.aten.add.Tensor])
+                    else:
+                        self.assertIn(torch.ops.aten.copy_.default, trace.ops)
                     torch.testing.assert_close(result, expected)
                     if output is not None:
                         torch.testing.assert_close(output, expected)

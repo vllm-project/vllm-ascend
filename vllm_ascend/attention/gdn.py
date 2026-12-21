@@ -28,6 +28,7 @@ from fla_npu.ops.ascendc import (
 )
 from torch import nn
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
+from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import get_pcp_group
 from vllm.distributed.parallel_state import GroupCoordinator
 from vllm.forward_context import get_forward_context
@@ -593,6 +594,10 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             and not hasattr(self, "in_proj_qkv")
             and getattr(self.out_proj, "pcp_group", None) is None
         ):
+            # A full decode graph captures both the producer and its consumer.
+            # Across piecewise breaks, retain the caller-owned stable destination.
+            if output is None and self.vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY:
+                return torch.ops.vllm.ascend_mega_gdn_decode(hidden_states, self.prefix)
             target = torch.empty_like(hidden_states) if output is None else output[: hidden_states.shape[0]]
             torch.ops.vllm.ascend_mega_gdn_with_output(hidden_states, target, self.prefix)
             return target

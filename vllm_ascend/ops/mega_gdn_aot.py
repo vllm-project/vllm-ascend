@@ -9,7 +9,7 @@ def preload_mega_gdn_packages():
     from flashinfer.jit.op_package import load_op_packages
 
     packages = sorted(p.parent for p in (data_root() / "op_packages").glob("*/op-package.json"))
-    required = "ascendc/attention/mega_gdn_decode/catlass/op_package/Ascend910C"
+    required = "ascendc/qwen/mega_gdn_decode/catlass/op_package/Ascend910C"
     keys = {json.loads((p / "op-package.json").read_text())["recipe"]["kernel_id"] for p in packages}
     if required not in keys:
         raise RuntimeError(f"FlashInfer A3 wheel is missing {required}")
