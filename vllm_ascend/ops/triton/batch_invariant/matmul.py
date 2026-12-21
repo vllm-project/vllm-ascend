@@ -642,6 +642,12 @@ def register_bmm_batch_invariant_warmup(vllm_config) -> None:
     _BMM_BATCH_INVARIANT_KERNEL.register_warmup(vllm_config)
 
 
+def _copy_bmm_result(out: torch.Tensor, result: torch.Tensor) -> torch.Tensor:
+    if out.shape != result.shape:
+        out.resize_(result.shape)
+    return out.copy_(result)
+
+
 def bmm_batch_invariant(a: torch.Tensor, b: torch.Tensor, *, out: torch.Tensor | None = None) -> torch.Tensor:
     """Batch-invariant 3D batched matrix multiplication ``a @ b`` on NPU."""
     if a.ndim != 3 or b.ndim != 3:
@@ -654,30 +660,40 @@ def bmm_batch_invariant(a: torch.Tensor, b: torch.Tensor, *, out: torch.Tensor |
     if a.dtype not in _BMM_DTYPES:
         raise NotImplementedError(f"Unsupported bmm dtype {a.dtype}")
     shape = (batch, m, b.shape[2])
-    if out is not None and (
-        not isinstance(out, torch.Tensor) or out.shape != shape or out.dtype != a.dtype or out.device != a.device
-    ):
-        raise ValueError(f"bmm out must have shape {shape}, dtype {a.dtype} and device {a.device}")
-    result = a.new_empty(shape) if out is None else out
+    if out is not None and (not isinstance(out, torch.Tensor) or out.dtype != a.dtype or out.device != a.device):
+        raise ValueError(f"bmm out must be a tensor with dtype {a.dtype} and device {a.device}")
+    # Isolate aliased output storage into a temporary buffer before resizing or
+    # launching so unread inputs are never overwritten; re-check after resizing
+    # in case an empty view sharing storage with an input overlaps once grown.
+    aliased = out is not None and (torch._C._overlaps(out, a) or torch._C._overlaps(out, b))
+    if out is not None and out.shape != shape and not aliased:
+        out.resize_(shape)
+        aliased = torch._C._overlaps(out, a) or torch._C._overlaps(out, b)
+    result = a.new_empty(shape) if out is None or aliased else out
     if result.numel() == 0:
-        return result
-    if out is not None and any(size > 1 and stride == 0 for size, stride in zip(shape, out.stride())):
+        if out is not None and aliased and out.shape != shape:
+            out.resize_(shape)
+        return out if out is not None else result
+    if (
+        out is not None
+        and out.shape == shape
+        and any(size > 1 and stride == 0 for size, stride in zip(shape, out.stride()))
+    ):
         raise ValueError("bmm out cannot have overlapping elements")
     if k == 0:
-        return result.zero_()
-    # Avoid overwriting unread input elements when the caller supplies an aliased output buffer.
-    if out is not None and (torch._C._overlaps(out, a) or torch._C._overlaps(out, b)):
-        result = a.new_empty(shape)
+        result.zero_()
+        return _copy_bmm_result(out, result) if out is not None and aliased else result
+    x, y, dst = a, b, result
 
     init_device_properties_triton()
     cores = get_aicore_num()
-    x, y, dst = a, b, result
     # For single-column outputs (N == 1), compute (b^T @ a^T)^T so the wide M dimension
     # maps onto BLOCK_N=128 tiles instead of underutilized 1-column N tiles.
     if shape[2] == 1 and b.stride(1) == a.stride(2) == result.stride(1) == 1:
         x, y, dst = b.transpose(1, 2), a.transpose(1, 2), result.transpose(1, 2)
+
     _BMM_BATCH_INVARIANT_KERNEL(x, y, dst, cores)
-    return result if out is None or result is out else out.copy_(result)
+    return _copy_bmm_result(out, result) if out is not None and aliased else result
 
 
 def bmm_out_batch_invariant(a: torch.Tensor, b: torch.Tensor, *, out: torch.Tensor) -> torch.Tensor:

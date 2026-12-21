@@ -212,32 +212,53 @@ class TestBatchInvariant:
     @patch.object(matmul, "_BMM_BATCH_INVARIANT_KERNEL")
     def test_bmm_batch_invariant(self, launch):
         bmm = matmul.bmm_batch_invariant
-        base = torch.randn(3, 2, 5)
-        a, b = base[..., :4], torch.randn(3, 4, 4)
+        bmm_out = matmul.bmm_out_batch_invariant
+        a, b = torch.randn(3, 2, 4), torch.randn(3, 4, 4)
         out = torch.empty(3, 4, 2).transpose(1, 2)
-        launch.side_effect = lambda x, y, dst, *_: dst.copy_(torch.bmm(x, y))
-        for target in (out, base[..., 1:], b[:, :2]):
-            expected = torch.bmm(a, b)
-            assert matmul.bmm_out_batch_invariant(a, b, out=target) is target
-            launch.assert_called_once()
-            assert (launch.call_args.args[2] is target) == (target is out)
-            assert torch.equal(target, expected)
-            launch.reset_mock()
 
         for x, y in ((a[0], b), (a[:1], b), (a, b[:, :2]), (a, b.half()), (a, b.to("meta"))):
             with pytest.raises(ValueError):
                 bmm(x, y)
-        for invalid in (object(), out[:1], out.half(), out.to("meta"), out[:1].expand_as(out)):
+        for invalid in (object(), out.half(), out.to("meta"), out[:1].expand_as(out)):
             with pytest.raises(ValueError):
                 bmm(a[..., :0], b[:, :0], out=invalid)
+        with pytest.raises(ValueError, match="bmm out cannot have overlapping elements"):
+            bmm(a, b, out=a[:1].expand_as(out))
         with pytest.raises(NotImplementedError):
             bmm(a.double(), b.double())
-        for x, y in ((a[:0], b[:0]), (a[:, :0], b), (a, b[..., :0])):
-            assert torch.equal(bmm(x, y), torch.bmm(x, y))
-        zero_out = torch.full((3, 2, 4), float("nan"))
-        assert bmm(a[..., :0], b[:, :0], out=zero_out) is zero_out
-        assert torch.equal(zero_out, torch.zeros_like(zero_out))
+        for x, y in ((a[:0], b[:0]), (a[:, :0], b), (a, b[..., :0]), (a[..., :0], b[:, :0])):
+            expected = torch.bmm(x, y)
+            assert torch.equal(bmm(x, y), expected)
+            for target in (torch.empty(0), torch.full((3, 2, 4), float("nan")), a.view(-1)[:6]):
+                assert bmm_out(x, y, out=target) is target
+                assert target.shape == expected.shape
+                assert torch.equal(target, expected)
         launch.assert_not_called()
+
+        base = torch.randn(3, 2, 5)
+        a = base[..., :4]
+        buf = torch.randn(30)
+        a_view, out_view = buf[6:30].view(3, 2, 4), buf[:0]
+
+        launch.side_effect = lambda x, y, dst, *_: dst.copy_(torch.bmm(x, y))
+        for x, target, direct in (
+            (a, out, True),
+            (a, torch.empty(0), True),
+            (a, torch.empty(1, 1, 1), True),
+            (a_view, out_view, False),
+            (a, base[..., 1:], False),
+            (a, b[:, :2], False),
+            (a, base.view(-1)[:6], False),
+            (a, b, False),
+        ):
+            expected = torch.bmm(x, b)
+            assert bmm_out(x, b, out=target) is target
+            launch.assert_called_once()
+            assert (launch.call_args.args[2] is target) == direct
+            assert target.shape == expected.shape
+            assert torch.equal(target, expected)
+            launch.reset_mock()
+
         assert not matmul._bmm_large_offset((2, 1, 1), ((1 << 31) - 255, 1, 1))
         assert matmul._bmm_large_offset((2, 1, 1), ((1 << 31) - 254, 1, 1))
 

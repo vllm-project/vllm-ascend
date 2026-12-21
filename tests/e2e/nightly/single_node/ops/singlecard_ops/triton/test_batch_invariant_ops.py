@@ -11,6 +11,7 @@ from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.ops.triton.batch_invariant.matmul import (
     addmm_batch_invariant,
     bmm_batch_invariant,
+    bmm_out_batch_invariant,
     linear_batch_invariant,
     linear_persistent,
     matmul_batch_invariant,
@@ -279,6 +280,9 @@ def test_bmm_strides_and_tails(dtype):
     b = (torch.randn(3, 129, 65) * 0.2).to(device=DEVICE, dtype=dtype).transpose(1, 2)
     ab_expected = torch.bmm(a.cpu().float(), b.cpu().float()).to(dtype)
     assert_kernel_close(bmm_batch_invariant(a, b), ab_expected)
+    empty_out = torch.empty(0, dtype=dtype, device=DEVICE)
+    assert bmm_out_batch_invariant(a, b, out=empty_out) is empty_out
+    assert_kernel_close(empty_out, ab_expected)
     for x, y in (
         (a[..., ::2], b[:, ::2, ::2]),
         (a[:1].expand_as(a), b[:1, :, :1].expand_as(b)),

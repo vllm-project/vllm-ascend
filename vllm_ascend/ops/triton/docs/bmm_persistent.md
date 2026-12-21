@@ -8,7 +8,7 @@
     - `out[b, m, n] = Σ_k a[b, m, k] · b[b, k, n]`
     - Inputs are loaded in their native data type, multiplied with `tl.dot(..., input_precision="ieee")` into an fp32 accumulator tile across fixed `BLOCK_K = 64` chunks, and cast to the input data type on store.
 - **Algorithm flow** (single-launch 1D persistent grid across all batches and output tiles):
-  1. Validate 3D shapes, matching batch and contracting dimensions, matching dtype and device, supported dtype, and optional `out` constraints (rejecting overlapping broadcasted `out` strides and isolating aliased `out` storage via a temporary buffer with final `copy_`). Empty outputs (`B == 0`, `M == 0`, or `N == 0`) return directly; `K == 0` zeroes the output and returns without launching a kernel.
+  1. Validate 3D shapes, matching batch and contracting dimensions, matching dtype and device, supported dtype, and optional `out` constraints (resizing `out` in place to `(B, M, N)` when its shape differs per ATen `bmm.out` semantics, rejecting overlapping broadcasted `out` strides when `out.shape == (B, M, N)`, and isolating aliased `out` storage via a temporary buffer with final `copy_`). Empty outputs (`B == 0`, `M == 0`, or `N == 0`) return directly; `K == 0` zeroes the output and returns without launching a kernel.
   2. Normalize unused strides on singleton matrix dimensions (`rows == 1` or `cols == 1`) to positive canonical values so 2D Ascend FIXP stores never receive zero strides.
   3. For single-column contiguous products (`N == 1` with unit `b.stride(1)`, `a.stride(2)`, and `result.stride(1)`), execute the equivalent transposed product `(b^T @ a^T)^T` so the wide `M` dimension maps onto `BLOCK_N = 128` tiles.
   4. Select a deterministic compile key (`block_m`, `block_n`, `transpose_b`, `strided`, `large_offset`):
@@ -26,12 +26,12 @@
 | --- | --- | --- | --- | --- |
 | `a` | Input | Left batched matrix `[B, M, K]`; supports contiguous, transposed, strided, and zero-stride broadcast views | fp16 / bf16 / fp32 | ND |
 | `b` | Input | Right batched matrix `[B, K, N]`; supports contiguous, transposed, strided, and zero-stride broadcast views | fp16 / bf16 / fp32 | ND |
-| `out` | Output | Optional destination tensor `[B, M, N]` matching `a`'s dtype and device; written in place when non-overlapping | fp16 / bf16 / fp32 | ND |
+| `out` | Output | Optional destination tensor matching `a`'s dtype and device; resized in place to `[B, M, N]` when its shape differs, and written directly when non-overlapping | fp16 / bf16 / fp32 | ND |
 
 ## Constraints
 
 - `a` and `b` must be 3D tensors on the same device with identical dtype in `{float16, bfloat16, float32}`, matching batch size `a.shape[0] == b.shape[0]`, and matching contracting dimension `a.shape[2] == b.shape[1]`.
-- When `out` is supplied, its shape must be `(B, M, N)`, its dtype and device must match `a`, and it must not have overlapping broadcasted strides (`size > 1 and stride == 0`).
+- When `out` is supplied, its dtype and device must match `a`; if its shape differs from `(B, M, N)`, it is resized in place to `(B, M, N)` (matching ATen `bmm.out`), and when its shape already matches it must not have overlapping broadcasted strides (`size > 1 and stride == 0`).
 - Empty dimensions (`B == 0`, `M == 0`, `N == 0`, or `K == 0`) are supported without launching a Triton kernel.
 - `BLOCK_K` is fixed at `64` across all tile sizes and layouts; accumulation is always fp32 with `input_precision="ieee"`.
 - Only for inference on NPU with batch-invariant mode enabled.
@@ -45,7 +45,7 @@
 
 ## Test Cases
 
-NPU single-card tests cover precision across fp16, bf16, and fp32 for transposed, strided, zero-stride broadcast, narrow (`N == 1`), transposed `out` (`stride_cm == 1`), stepped `out`, singleton zero-row-stride `out`, and fp32 exact-integer inputs, plus bitwise batch invariance (`torch.equal`) across tile-size transition boundaries (`M` from `1` to `257`) for both contiguous and transposed weights. CPU unit tests cover `aten::bmm` / `aten::bmm.out` registration, single-launch dispatch, input and `out` validation, aliased `out` handling, empty tensors, 64-bit offset detection, and `VLLM_BATCH_INVARIANT`-gated warmup registration.
+NPU single-card tests cover precision across fp16, bf16, and fp32 for transposed, strided, zero-stride broadcast, narrow (`N == 1`), empty resized `out`, transposed `out` (`stride_cm == 1`), stepped `out`, singleton zero-row-stride `out`, and fp32 exact-integer inputs, plus bitwise batch invariance (`torch.equal`) across tile-size transition boundaries (`M` from `1` to `257`) for both contiguous and transposed weights. CPU unit tests cover `aten::bmm` / `aten::bmm.out` registration, single-launch dispatch, input and `out` validation, in-place `out` resizing, aliased `out` handling, empty tensors, 64-bit offset detection, and `VLLM_BATCH_INVARIANT`-gated warmup registration.
 
 ```bash
 TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -sv tests/ut/core/test_batch_invariant.py tests/ut/model_executor/warmup/test_kernel_warmup.py
