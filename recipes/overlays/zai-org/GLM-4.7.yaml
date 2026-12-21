@@ -333,6 +333,7 @@ presets:
     # preset: selecting the hardware and the strategy renders this lane.
     # Picking Baseline drops it and renders the generic topology.
     default: true
+    router_port: 8000
     remove_args:
       # Guard: drop --data-parallel-hybrid-lb; the builder emits it on
       # multi-node DEP pools, and the tutorial lane does not use it.
@@ -409,6 +410,11 @@ presets:
         tp: 8
         dp: 2
         data_parallel_lb: external
+        json_args:
+          --kv-transfer-config:
+            MooncakeConnectorV2:
+              kv_connector: MooncakeConnectorV1
+              kv_port: '30000'
         instances:
           - {}
           - json_args:
@@ -474,6 +480,11 @@ presets:
         tp: 4
         dp: 8
         data_parallel_lb: external
+        json_args:
+          --kv-transfer-config:
+            MooncakeConnectorV2:
+              kv_connector: MooncakeConnectorV1
+              kv_port: '30200'
         args:
           # Bind address and serving flags from the tutorial's decode node
           # commands (section 5.3).
