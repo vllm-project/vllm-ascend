@@ -297,3 +297,24 @@ def _restore_deepseek_v4_compress_ratios(vllm_config: VllmConfig) -> None:
             ratios = get_compress_ratios(config)
             if ratios:
                 config.compress_ratios = list(ratios)
+
+
+def prepare_model_prerequisites(vllm_config: VllmConfig) -> None:
+    """Pre-init hook: prepare model-specific config prerequisites before ``init_ascend_config``."""
+    _validate_model_config(vllm_config.model_config)
+    _restore_deepseek_v4_compress_ratios(vllm_config)
+    _init_deepseek_v41_engram_config(vllm_config)
+    _normalize_mistral_large4_kv_cache_dtype(vllm_config)
+
+
+def validate_model_constraints(vllm_config: VllmConfig, ascend_config: AscendConfig) -> None:
+    """Validation hook: run read-only model-specific checks without mutating ``vllm_config``."""
+    validate_model_config(vllm_config, ascend_config)
+    _validate_indexer_pp_config(vllm_config)
+    _validate_deepseek_v4_tp_config(vllm_config)
+    _validate_engram_config(vllm_config)
+
+
+def apply_model_overrides(vllm_config: VllmConfig) -> None:
+    """Setup hook: apply model-specific config overrides after validation."""
+    _configure_minimax_m3_a5_mixed_kv_cache(vllm_config)

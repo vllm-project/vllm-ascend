@@ -56,16 +56,10 @@ from vllm_ascend.feature_validation import (
     _validate_target_dcp_config,
 )
 from vllm_ascend.models.config import (
-    _configure_minimax_m3_a5_mixed_kv_cache,
     _get_deepseek_v4_variant,
-    _init_deepseek_v41_engram_config,
-    _normalize_mistral_large4_kv_cache_dtype,
-    _restore_deepseek_v4_compress_ratios,
-    _validate_deepseek_v4_tp_config,
-    _validate_engram_config,
-    _validate_indexer_pp_config,
-    _validate_model_config,
-    validate_model_config,
+    apply_model_overrides,
+    prepare_model_prerequisites,
+    validate_model_constraints,
 )
 from vllm_ascend.temp import (
     _check_ascend_config,
@@ -651,10 +645,7 @@ class NPUPlatform(Platform):
             raise ValueError("kv_cache_host_pinned is not supported on Ascend.")
 
         # 2. Complete config prerequisites and initialize AscendConfig
-        _validate_model_config(vllm_config.model_config)
-        _restore_deepseek_v4_compress_ratios(vllm_config)
-        _init_deepseek_v41_engram_config(vllm_config)
-        _normalize_mistral_large4_kv_cache_dtype(vllm_config)
+        prepare_model_prerequisites(vllm_config)
         maybe_auto_detect_quantization(vllm_config)
         _fix_incompatible_config(vllm_config)
         # ascend_config is only used for verification, this object must NOT be modified here
@@ -682,14 +673,11 @@ class NPUPlatform(Platform):
         if vllm_config.cache_config.cache_dtype == "fp8" or vllm_config.attention_config.indexer_kv_dtype == "fp8":
             assert get_current_hardware_profile().supports(HardwareCapability.FP8_ATTENTION)
 
-        validate_model_config(vllm_config, ascend_config)
-        _validate_indexer_pp_config(vllm_config)
-        _validate_deepseek_v4_tp_config(vllm_config)
-        _validate_engram_config(vllm_config)
+        validate_model_constraints(vllm_config, ascend_config)
 
         # 4. Apply platform, model, and component configurations
         _normalize_sleep_backend(vllm_config.model_config)
-        _configure_minimax_m3_a5_mixed_kv_cache(vllm_config)
+        apply_model_overrides(vllm_config)
         _fix_upstream_eplb_config(vllm_config, ascend_config)
         _check_ascend_config(vllm_config, ascend_config)
         _update_compilation_modes(vllm_config, ascend_config)
