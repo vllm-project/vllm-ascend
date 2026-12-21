@@ -73,6 +73,8 @@ def test_mtp_spec_decoding_dp(
         enforce_eager=enforce_eager,
         async_scheduling=True,
         enable_expert_parallel=True,
+        # Leave headroom for warmup and graph capture with EPLB on A3.
+        gpu_memory_utilization=0.8 if num_redundant_experts else None,
         enable_eplb=num_redundant_experts > 0,
         eplb_config={"num_redundant_experts": num_redundant_experts},
         distributed_executor_backend="mp",
