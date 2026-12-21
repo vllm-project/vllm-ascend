@@ -351,6 +351,15 @@ class TestMemcachePCPDCP(unittest.TestCase):
         self.assertNotEqual(original.namespace, different_partition.namespace)
         self.assertTrue(original.namespace.startswith("memcache-cp-v2:"))
 
+    def test_single_group_without_projected_specs_requires_both_shards(self):
+        config = self.config(pcp=2, dcp=2, pp=1)
+        keys = self.production["MemcacheBackend"].bind_layerwise_keys(
+            vllm_config=config, kv_cache_config=None, model_name="model", use_hybrid=False, grouped_block_size=[32]
+        )
+        expected = [keys.make_full_key(0, "hash", 0, 0, rank, rank) for rank in range(2)]
+        self.assertNotEqual(*expected)
+        self.assertEqual(keys.make_hit_check_keys(0, "hash", 1), expected)
+
     def test_projected_groups_and_normalized_cache_config_share_identity(self):
         config = self.config()
         groups = self.groups()
