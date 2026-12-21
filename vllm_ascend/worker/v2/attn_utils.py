@@ -1189,7 +1189,7 @@ def _allocate_kv_cache(
                     (backend is None or not backend.is_sparse())
                     and not use_dcp
                     and not requires_contiguous_pa_kv_cache(layer, vllm_config, layer_spec)
-                    # Tree verification uses FIA BSND with a custom mask.
+                    # Tree verification uses FA3 with a custom mask.
                     # That ABI requires contiguous K/V on Ascend 910B;
                     # interleaving K and V within each page violates it.
                     and not tree_spec_enabled(vllm_config)
