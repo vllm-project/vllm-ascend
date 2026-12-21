@@ -102,7 +102,7 @@ def _replay_layout(pcp_size, dcp_size, prefix_caching, dp_size, pp_size, sequenc
 def test_decoder_replay_with_parallel_layouts(pcp_size, prefix_caching, dp_size, pp_size, sequence_parallel):
     model, config = _replay_layout(pcp_size, 1, prefix_caching, dp_size, pp_size, sequence_parallel)
     replay = replay_mod.make_decoder_replay(model, config)
-    if sequence_parallel and pp_size > 1:
+    if pp_size > 1 and (sequence_parallel or pcp_size > 1):
         assert replay is None
         assert model.decoder_replay_start == model.end_layer
         return
@@ -215,6 +215,7 @@ def test_decoder_replay_dcp_producer(overrides, reason, monkeypatch):
     if reason is None:
         assert replay is not None
         assert model.decoder_replay_start == 1
+        assert replay.pcp_tail_cache_names is None
     else:
         assert replay is None
         assert model.decoder_replay_start == model.end_layer

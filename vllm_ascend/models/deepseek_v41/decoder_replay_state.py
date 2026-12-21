@@ -1,12 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from bisect import bisect_right
-from collections.abc import Hashable, Iterator
+from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
-from operator import itemgetter
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import numpy.typing as npt
@@ -17,34 +15,27 @@ from vllm.config import CUDAGraphMode, VllmConfig, set_current_vllm_config
 from vllm.distributed import get_dp_group, get_pcp_group, get_tp_group
 from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
 from vllm.forward_context import get_forward_context, set_forward_context
-from vllm.utils.math_utils import cdiv, round_up
+from vllm.utils.math_utils import round_up
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.utils import CpuGpuBuffer
 from vllm.v1.worker.dp_utils import should_skip_dp_coordination
-from vllm.v1.worker.gpu.pcp_manager import PCPManager, RankSegment
+from vllm.v1.worker.gpu.pcp_manager import PCPManager
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.ascend_forward_context import get_mc2_mask, get_mrv2_in_profile_run
-from vllm_ascend.attention.context_parallel.dsa_cp import AscendDSAPCPMetadataBuilder
-from vllm_ascend.attention.context_parallel.dsa_v41_cp import AscendDSAV41PCPMetadata
-from vllm_ascend.attention.dsa_v41 import (
-    AscendDSAV41Metadata,
-    AscendDSAV41MetadataBuilder,
-    AscendDSAV41SWAMetadataBuilder,
-)
+from vllm_ascend.attention.context_parallel.dsa_v41_cp import AscendDSAV41PCPTailMetadataBuilder
+from vllm_ascend.attention.dsa_v41 import AscendDSAV41Metadata, AscendDSAV41MetadataBuilder
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata, apply_prefill_as_decode_mask
-from vllm_ascend.core.kv_cache_interface import (
-    get_kv_cache_compression_ratio,
-    is_circular_kv_cache_spec,
-)
+from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
 from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa
-from vllm_ascend.ops.triton.decoder_replay import build_replay_swa_slots, gather_replay_batch
+from vllm_ascend.ops.triton.decoder_replay import gather_replay_batch
 from vllm_ascend.utils import shared_expert_dp_enabled, should_skip_allreduce_across_dp_group
 from vllm_ascend.worker.device_metadata import DeviceMetadataTask
 from vllm_ascend.worker.v2.attn_utils import build_attn_state
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 
-from .decoder_replay_layers import AscendDecoderReplayLayers, ReplayExchangePlan
+from .decoder_replay_layers import AscendDecoderReplayLayers
+from .decoder_replay_plan import PCPReplayLayout, build_replay_exchange_plans
 
 if TYPE_CHECKING:
     from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
@@ -126,188 +117,6 @@ class DecoderReplayInputs:
     global_replay_start: torch.Tensor | None = None
 
 
-@dataclass
-class PCPReplayLayout:
-    kept: np.ndarray
-    offsets: np.ndarray  # request boundaries in the compact global batch
-    tail_starts: np.ndarray  # corresponding starts in the original global batch
-    segments: list[list[RankSegment]]  # target segments, in compact global coordinates
-    width: int  # padded execution width per PCP rank
-    original_segments: list[list[RankSegment]]
-    prefill: np.ndarray
-    keeps_source_owners: bool = False
-
-    @classmethod
-    def build(
-        cls, manager: PCPManager, query_offsets: np.ndarray, kept: np.ndarray, prefill: np.ndarray, tp_size: int
-    ) -> "PCPReplayLayout":
-        offsets = np.insert(np.cumsum(kept, dtype=np.int32), 0, 0)
-        segments = [manager._get_rank_segments(p, kept, prefill, offsets) for p in range(manager.pcp_world_size)]
-        width = max(sum(s.num_tokens for s in local) for local in segments)
-        lengths = np.diff(query_offsets)
-        original = [
-            manager._get_rank_segments(p, lengths, prefill, query_offsets) for p in range(manager.pcp_world_size)
-        ]
-        return cls(kept, offsets, query_offsets[1:] - kept, segments, round_up(width, tp_size), original, prefill)
-
-    def retain_source_owners(self, source_width: int) -> None:
-        """Keep each suffix on its original PCP rank when repartitioning would widen a lane."""
-        segments = []
-        for source in self.original_segments:
-            local = []
-            width = 0
-            for segment in source:
-                req = segment.global_batch_req_idx
-                tail = int(self.tail_starts[req])
-                start = max(segment.global_batch_slice.start, tail)
-                length = segment.global_batch_slice.stop - start
-                if length > 0:
-                    dst = int(self.offsets[req]) + start - tail
-                    local.append(RankSegment(req, slice(dst, dst + length), slice(width, width + length)))
-                    width += length
-            segments.append(local)
-        self.segments = segments
-        self.width = source_width
-        self.keeps_source_owners = True
-
-    def global_rows(self) -> np.ndarray:
-        return np.concatenate(
-            [np.arange(start, start + n, dtype=np.int64) for start, n in zip(self.tail_starts, self.kept)]
-        )
-
-    def gathered_layout(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Compact global row for each PCP lane, its canonical writer, and the inverse gather."""
-        gather: npt.NDArray[np.int64] = np.zeros(len(self.segments) * self.width, dtype=np.int64)
-        writers = np.zeros_like(gather, dtype=np.bool_)
-        restore: npt.NDArray[np.int64] = np.empty(int(self.offsets[-1]), dtype=np.int64)
-        for rank, segments in reversed(list(enumerate(self.segments))):
-            for segment in segments:
-                local = segment.rank_local_batch_slice
-                start = rank * self.width + local.start
-                end = rank * self.width + local.stop
-                gather[start:end] = np.arange(segment.global_batch_slice.start, segment.global_batch_slice.stop)
-                # Iterating backwards leaves rank zero as canonical for replicated decode.
-                restore[segment.global_batch_slice] = np.arange(start, end)
-        writers[restore] = True
-        return gather, writers, restore
-
-
-def build_replay_exchange_plans(
-    query_offsets: np.ndarray,
-    compact_offsets: np.ndarray,
-    original_tokens: int,
-    replay_tokens: int,
-    shards: int,
-    rank: int,
-    rows: torch.Tensor,
-    tp_group: dist.ProcessGroup | None,
-    layout: PCPReplayLayout | None = None,
-    pcp_group: dist.ProcessGroup | None = None,
-) -> tuple[ReplayExchangePlan, ...]:
-    """Intersect source and target token intervals. Route each span via (target PCP, source TP)."""
-    source_width, target_width = cdiv(original_tokens, shards), replay_tokens // shards
-    pcp_size = len(layout.segments) if layout else 1
-    pcp_rank, lane = divmod(rank, shards)
-    two_hops = pcp_size > 1 and shards > 1
-
-    def shard_spans(offsets, segments, shift, width):
-        if segments is None:
-            intervals = (slice(start, end) for start, end in zip(offsets, offsets[1:]))
-            segments = [[RankSegment(i, span, span) for i, span in enumerate(intervals) if span.start < span.stop]]
-        for pcp, local_segments in enumerate(segments):
-            for seg in local_segments:
-                req = seg.global_batch_req_idx
-                if layout and not layout.prefill[req] and pcp != pcp_rank:
-                    continue  # Replicated decode keeps its copy on the same PCP.
-                local = seg.rank_local_batch_slice
-                start = seg.global_batch_slice.start + int(shift[req])
-                for shard in range(local.start // width, cdiv(local.stop, width)):
-                    origin = start - local.start + shard * width
-                    yield req, pcp, shard, max(start, origin), min(start + seg.num_tokens, origin + width), origin
-
-    # Express both layouts in the original batch's token coordinates.
-    dropped = query_offsets[1:] - compact_offsets[1:]
-    targets: list[list[tuple[int, int, int, int, int]]] = [[] for _ in compact_offsets[1:]]
-    for req, pcp, shard, lo, hi, origin in shard_spans(
-        compact_offsets, layout.segments if layout else None, dropped, target_width
-    ):
-        targets[req].append((lo, hi, pcp, shard, origin))
-    for spans in targets:
-        spans.sort()  # Target intervals for one request are disjoint in token order.
-
-    send: list[list[range]] = [[] for _ in range(pcp_size if layout else shards)]
-    recv: list[list[range]] = [[] for _ in range(shards if shards > 1 else pcp_size)]
-    mid_send: list[list[range]] = [[] for _ in range(shards)]
-    mid_recv_counts = [0] * pcp_size
-    mid_width = 0
-    # PCP-major source order matches the first all-to-all's receive order. Each
-    # intermediate can assign its offsets even for rows it neither owns nor keeps.
-    for req, src_p, src_s, start, end, src_origin in shard_spans(
-        query_offsets, layout.original_segments if layout else None, np.zeros_like(dropped), source_width
-    ):
-        spans = targets[req]
-        first_target = bisect_right(spans, start, key=itemgetter(1))
-        for i in range(first_target, len(spans)):
-            dst_start, dst_end, dst_p, dst_s, dst_origin = spans[i]
-            if dst_start >= end:
-                break
-            lo, hi = max(start, dst_start), min(end, dst_end)
-            if (src_p, src_s) == (pcp_rank, lane):
-                send[dst_p if layout else dst_s].append(range(lo - src_origin, hi - src_origin))
-            if two_hops and (dst_p, src_s) == (pcp_rank, lane):
-                length = hi - lo
-                mid_send[dst_s].append(range(mid_width, mid_width + length))
-                mid_recv_counts[src_p] += length
-                mid_width += length
-            if (dst_p, dst_s) == (pcp_rank, lane):
-                recv[src_s if shards > 1 else src_p].append(range(lo - dst_origin, hi - dst_origin))
-
-    send_counts = [sum(map(len, spans)) for spans in send]
-    recv_counts = [sum(map(len, spans)) for spans in recv]
-    if layout is None:
-        # Pure SP preserves token order. Reuse the gather kernel's device rows
-        # (including adaptive verification) without expanding token indices on CPU.
-        kept = np.diff(compact_offsets)
-        first = int(np.clip(rank * source_width - (query_offsets[1:] - kept), 0, kept).sum())
-        send_rows = rows[first : first + sum(send_counts)]
-        if rank and send_rows.numel():
-            send_rows = send_rows - rank * source_width
-        recv_rows: torch.Tensor | slice = slice(0, sum(recv_counts))
-        group = tp_group if shards > 1 and compact_offsets[-1] else None
-    else:
-        # Upload all local indices together. PCP receives into a contiguous
-        # intermediate when a TP hop follows.
-        parts: list[npt.NDArray[np.int64]] = [
-            np.arange(r.start, r.stop, dtype=np.int64)
-            for peers in (send, mid_send, recv)
-            for spans in peers
-            for r in spans
-        ]
-        indices = async_tensor_h2d(np.concatenate(parts) if parts else np.empty(0, dtype=np.int64), device=rows.device)
-        send_rows, mid_rows, recv_rows = indices.split((sum(send_counts), mid_width, sum(recv_counts)))
-        group = None if layout.keeps_source_owners else pcp_group
-        if two_hops:
-            mid_send_counts = [sum(map(len, spans)) for spans in mid_send]
-            pcp_plan = ReplayExchangePlan(
-                send_rows,
-                slice(0, mid_width),
-                send_counts,
-                mid_recv_counts,
-                source_width,
-                mid_width,
-                group,
-                pcp_size,
-            )
-            tp_plan = ReplayExchangePlan(
-                mid_rows, recv_rows, mid_send_counts, recv_counts, mid_width, target_width, tp_group, pcp_size
-            )
-            return pcp_plan, tp_plan
-
-    return (
-        ReplayExchangePlan(send_rows, recv_rows, send_counts, recv_counts, source_width, target_width, group, pcp_size),
-    )
-
-
 @dataclass(frozen=True)
 class _DecoderReplayPlan:
     # Retained query token counts for each request on this rank.
@@ -321,15 +130,6 @@ class _DecoderReplayPlan:
     skip_all_local: bool = False
     # Per-request SWA floor derived from upstream's stateless prompt-tail boundary.
     decoder_replay_floor: np.ndarray | None = None
-
-
-@dataclass(frozen=True)
-class _PCPTailCaches:
-    group_ids: set[int]
-    query_owners: dict[tuple[str, int], AscendDSAV41MetadataBuilder]
-    swa_indices: list[int]
-    swa_specs: torch.Tensor
-    rope_names: tuple[str, ...]
 
 
 class DecoderReplayState:
@@ -350,7 +150,7 @@ class DecoderReplayState:
         self.replay_start = torch.zeros(local_reqs, dtype=torch.int32, device=device)
         self._decoder_replay_floor = CpuGpuBuffer(local_reqs, dtype=torch.int32, device=device, pin_memory=False)
         self.slots: torch.Tensor | None = None
-        self.pcp_tail: _PCPTailCaches | None = None
+        self.pcp_tail: AscendDSAV41PCPTailMetadataBuilder | None = None
         self.builders: list[tuple[int, list[str], AscendDSAV41MetadataBuilder]] = []
         self.first_swa_builder: tuple[int, list[str], AscendDSAV41MetadataBuilder] | None = None
         self.metadata: dict[str, AscendDSAV41Metadata] = {}
@@ -396,11 +196,7 @@ class DecoderReplayState:
         return _DecoderReplayPlan(local_lens, layout.width, True, layout)
 
     def _initialize(self, inputs: DecoderReplayInputs) -> None:
-        self.slots = torch.empty(
-            (inputs.slot_mappings.shape[0], self.rows.numel()), dtype=torch.int64, device=self.rows.device
-        )
-        swa_builder_indices = []
-        swa_specs = []
+        self.slots = inputs.slot_mappings.new_empty((inputs.slot_mappings.shape[0], self.rows.numel()))
         tail_names = self.layers.pcp_tail_cache_names
         with set_current_vllm_config(self.config):
             for group_id, groups in enumerate(inputs.attn_groups):
@@ -418,13 +214,6 @@ class DecoderReplayState:
                     builder = builder_cls(group.kv_cache_spec, names, self.config, self.rows.device)
                     builder.prepare_source_rope()
                     self.builders.append((group_id, names, builder))
-                    if (
-                        tail_names is not None
-                        and isinstance(builder, AscendDSAV41SWAMetadataBuilder)
-                        and builder._supports_device_ops
-                    ):
-                        swa_builder_indices.append(len(self.builders) - 1)
-                        swa_specs.append((group_id, builder.kv_cache_spec.num_states))
                     if self.layers.first_swa_prefix in names:
                         assert self.first_swa_builder is None
                         first_swa_builder = builder_cls(group.kv_cache_spec, names, self.config, self.rows.device)
@@ -434,20 +223,8 @@ class DecoderReplayState:
             assert self.first_swa_builder is not None, (
                 f"No decoder replay metadata builder owns {self.layers.first_swa_prefix}"
             )
-        if swa_specs:
-            specs = torch.tensor(swa_specs, dtype=torch.int32, device=self.rows.device)
-            query_owners: dict[tuple[str, int], AscendDSAV41MetadataBuilder] = {}
-            for _, _, builder in self.builders:
-                key = builder._cache_kind, get_kv_cache_compression_ratio(builder.kv_cache_spec)
-                query_owners.setdefault(key, builder)
-            self.pcp_tail = _PCPTailCaches(
-                group_ids={group_id for group_id, _, _ in self.builders},
-                query_owners=query_owners,
-                swa_indices=swa_builder_indices,
-                swa_specs=specs,
-                rope_names=tuple(name for idx in swa_builder_indices for name in self.builders[idx][1]),
-            )
-            build_replay_swa_slots(self.slots[:, :1], specs, warmup=True)
+        if tail_names is not None:
+            self.pcp_tail = AscendDSAV41PCPTailMetadataBuilder.from_builders(self.builders, self.slots)
         self._gather(inputs, warmup=True)
 
     def _gather(
@@ -756,15 +533,14 @@ class DecoderReplayState:
         valid = self.num_actual_tokens
         local_idx = gather_idx[local_slice][:valid]
         self.original_padding = batch.is_padding
-        computed = batch.seq_lens_np[:n] - layout.kept
-        lengths, reqs, seq_lens_np, lookback, offsets = self._pcp_local_queries(
-            batch, computed, layout, pcp_rank, local_lengths
+        lengths, reqs, seq_lens_np, query_deltas, offsets = self._pcp_local_queries(
+            batch, layout, pcp_rank, local_lengths
         )
         nr = len(lengths)
         req_idx = async_tensor_h2d(reqs, device=device)
         query = self.offsets[: nr + 1]
         async_tensor_h2d(offsets, out=query)
-        lookback_gpu = async_tensor_h2d(lookback, device=device)
+        lookback_gpu, tail_offsets_gpu = async_tensor_h2d(query_deltas, device=device).unbind(0)
         groups = tuple(
             i for i in range(len(context.global_block_tables)) if self.pcp_tail is None or i in self.pcp_tail.group_ids
         )
@@ -775,7 +551,8 @@ class DecoderReplayState:
         if valid:
             torch.index_select(global_rows, 0, local_idx, out=rows)
             torch.index_select(batch.positions, 0, rows, out=self.positions[:valid])
-            seq_lens = (self.positions.index_select(0, query[1:].long() - 1) + 1).int()
+            # Host lengths may still include rejected drafts under async scheduling.
+            seq_lens = batch.seq_lens.index_select(0, req_idx).sub_(tail_offsets_gpu)
         else:
             seq_lens = query.new_zeros(nr)
         history_floor = seq_lens - query.diff() - lookback_gpu
@@ -798,7 +575,7 @@ class DecoderReplayState:
             prefill_runs_as_decode_np=None,
             query_start_loc_np=layout.offsets,
             query_start_loc=async_tensor_h2d(layout.offsets, device=device),
-            num_computed_tokens_np=computed,
+            num_computed_tokens_np=batch.seq_lens_np[:n] - layout.kept,
             input_ids=batch.input_ids.index_select(0, global_rows),
             positions=batch.positions.index_select(0, global_rows),
             max_query_len=int(layout.kept.max()),
@@ -842,7 +619,6 @@ class DecoderReplayState:
     def _pcp_local_queries(
         self,
         batch: AscendInputBatch,
-        computed: np.ndarray,
         layout: PCPReplayLayout,
         pcp_rank: int,
         lengths: np.ndarray,
@@ -856,16 +632,19 @@ class DecoderReplayState:
         nr = len(lengths)
         reqs: npt.NDArray[np.int64] = np.zeros(nr, dtype=np.int64)
         seq_lens_np: npt.NDArray[np.int32] = np.zeros(nr, dtype=np.int32)
-        lookback: npt.NDArray[np.int32] = np.zeros(nr, dtype=np.int32)
+        # Pack both per-segment offsets into one host-to-device copy.
+        query_deltas: npt.NDArray[np.int32] = np.zeros((2, nr), dtype=np.int32)
+        lookback, tail_offsets = query_deltas
         for i, segment in enumerate(segments):
             r = segment.global_batch_req_idx
             reqs[i] = r
             start = segment.global_batch_slice.start - layout.offsets[r]
-            seq_lens_np[i] = computed[r] + start + lengths[i]
+            tail_offsets[i] = layout.offsets[r + 1] - segment.global_batch_slice.stop
+            seq_lens_np[i] = batch.seq_lens_np[r] - tail_offsets[i]
             trimmed = layout.tail_starts[r] > batch.query_start_loc_np[r]
             lookback[i] = start if trimmed else self.layers.window - 1
         offsets = np.insert(np.cumsum(lengths, dtype=np.int32), 0, 0)
-        return lengths, reqs, seq_lens_np, lookback, offsets
+        return lengths, reqs, seq_lens_np, query_deltas, offsets
 
     def _prepare_floor_replay(self, inputs: DecoderReplayInputs, plan: _DecoderReplayPlan) -> None:
         batch = inputs.batch
@@ -983,8 +762,13 @@ class DecoderReplayState:
             )
 
         if self.replay_pcp_context is not None and self.pcp_tail is not None:
-            swa_idx = self.pcp_tail.swa_indices[0]
-            return self._build_pcp_tail_metadata(inputs, common_for(self.builders[swa_idx][0]), tasks)
+            return self.pcp_tail.build(
+                common_for(self.pcp_tail.swa_group_id),
+                inputs.block_tables,
+                smla_plan_ratios=self.layers.smla_compress_ratios,
+                indexer_ratios=self.layers.indexer_compress_ratios,
+                tasks=tasks,
+            )
         rope = get_cos_and_sin_dsa(positions, use_cache=False)
         for group_id, layer_names, builder in self.builders:
             common = common_for(group_id)
@@ -1033,117 +817,6 @@ class DecoderReplayState:
                     assert first_swa_prefix is not None
                     metadata[first_swa_prefix] = first_value
         return metadata
-
-    def _build_pcp_tail_metadata(
-        self, inputs: DecoderReplayInputs, common: AscendCommonAttentionMetadata, tasks: list[DeviceMetadataTask] | None
-    ) -> dict[str, AscendDSAV41Metadata]:
-        """One local query layout and one canonical SWA write layout after the final KV writer."""
-        context = self.replay_pcp_context
-        assert context is not None and self.pcp_tail is not None
-        indices, specs = self.pcp_tail.swa_indices, self.pcp_tail.swa_specs
-        swa_group, _, swa = self.builders[indices[0]]
-        global_common = AscendDSAPCPMetadataBuilder._build_global_common_attn_metadata(context, swa_group, common)
-
-        def batch_view(view: AscendCommonAttentionMetadata, batch: AscendInputBatch) -> AscendDSAV41Metadata:
-            n = view.num_reqs
-            valid = view.num_actual_tokens
-            flags = batch.is_prefilling_np[:n]
-            prefills = int(flags.sum()) if valid else 0
-            prefill_tokens = int(batch.num_scheduled_tokens[:n].sum(where=flags))
-            return AscendDSAV41Metadata(
-                block_table=view.block_table_tensor,
-                slot_mapping=swa._slot_mapping_2d[:0],
-                compress_ratio=1,
-                storage_block_size=swa.kv_cache_spec.num_states,
-                logical_block_size=swa.kv_cache_spec.block_size,
-                is_compressor_state=False,
-                cache_kind="swa",
-                query_start_loc=view.query_start_loc,
-                query_start_loc_cpu=view.query_start_loc_cpu,
-                seq_lens=view.seq_lens,
-                seq_lens_cpu=view.seq_lens_cpu,
-                cache_seq_lens=view.seq_lens,
-                positions=view.positions,
-                num_actual_tokens=valid,
-                num_input_tokens=view.num_input_tokens,
-                num_reqs=n,
-                num_actual_reqs=n if valid else 0,
-                num_decodes=n - prefills if valid else 0,
-                num_decode_tokens=valid - prefill_tokens,
-                num_prefills=prefills,
-                num_prefill_tokens=prefill_tokens,
-                max_query_len=view.max_query_len,
-                max_seq_len=view.max_seq_len,
-                max_cache_seq_len=int(batch.seq_lens_np[:n].max(initial=0)),
-                is_prefilling=view.is_prefilling,
-                attn_state=view.attn_state,
-            )
-
-        local = batch_view(common, inputs.batch)
-        canonical = batch_view(global_common, context.global_batch)
-
-        coords, flat, planes = self._build_pcp_query_planes(
-            common, local, context.global_slot_mappings, swa, specs, tasks
-        )
-        writes = {idx: (coords[i], flat[i]) for i, idx in enumerate(indices)}
-
-        metadata = {}
-        for idx, (group_id, names, builder) in enumerate(self.builders):
-            spec = builder.kv_cache_spec
-            kind, ratio = builder._cache_kind, get_kv_cache_compression_ratio(spec)
-            physical = dict(logical_block_size=spec.block_size, storage_block_size=spec.num_states)
-            global_plane = None
-            if kind == "swa":
-                slots, flat_slots = writes[idx]
-                global_plane = replace(
-                    canonical,
-                    block_table=context.global_block_tables[group_id],
-                    slot_mapping=slots,
-                    flat_slot_mapping=flat_slots,
-                    **physical,
-                )
-            query = replace(planes[kind, ratio], block_table=inputs.block_tables[group_id], **physical)
-            value = AscendDSAV41PCPMetadata.from_local_metadata(
-                query, global_plane, common.num_input_tokens, context.hidden_restore_idx, None
-            )
-            metadata.update(dict.fromkeys(names, value))
-        return metadata
-
-    def _build_pcp_query_planes(self, common, local, global_slots, swa, specs, tasks):
-        assert self.pcp_tail is not None
-        # PCP replay sets these ratios when it registers the tail caches.
-        smla_ratios = cast(tuple[int, ...], self.layers.smla_compress_ratios)
-        coords, flat = build_replay_swa_slots(global_slots, specs)
-        shared: dict[Hashable, Any] = {}
-        for owner in self.pcp_tail.query_owners.values():
-            owner.common_v41_batch_metadata = shared
-            owner.common_v41_smla_metadata = shared
-        if local.num_actual_tokens:
-            local.cos, local.sin = get_cos_and_sin_dsa(
-                common.positions, use_cache=False, layer_names=self.pcp_tail.rope_names
-            )
-            max_ori = swa._prepare_query_inputs(common, local)
-        # Only a KV source writes long/index slots. Replay starts after that source.
-        planes = {}
-        for key, owner in self.pcp_tail.query_owners.items():
-            kind, ratio = key
-            plane = replace(local, cache_kind=kind, compress_ratio=ratio)
-            if kind != "swa":
-                # The replay floor controls the original SWA plane. Long/index
-                # planners retain the original compressed-cache coordinates.
-                plane.ori_topk_length = plane.ori_sparse_indices = None
-                owner._prepare_cache_lengths(common, plane)
-            if local.num_actual_tokens:
-                if kind == "swa" and (owner._uses_a5_packed_cache or 0 in smla_ratios):
-                    owner._build_smla_metadata(common, plane, max_ori, smla_plan_ratios=smla_ratios)
-                elif kind == "long_kv" and not owner._uses_a5_packed_cache:
-                    owner._build_smla_metadata(common, plane, max_ori)
-                elif kind == "index_k" and ratio in self.layers.indexer_compress_ratios:
-                    owner._build_qli_metadata(common, plane)
-            if tasks is not None:
-                tasks.extend(owner.take_device_metadata_tasks())
-            planes[key] = plane
-        return coords, flat, planes
 
     @contextmanager
     def forward_context(self) -> Iterator[None]:

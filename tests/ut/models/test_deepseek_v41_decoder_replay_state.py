@@ -14,6 +14,7 @@ from vllm.v1.worker.gpu.pcp_manager import PCPManager
 
 from vllm_ascend.models.deepseek_v41 import decoder_replay_state as replay_mod
 from vllm_ascend.models.deepseek_v41.decoder_replay_layers import AscendDecoderReplayLayers, _exchange_replay_rows
+from vllm_ascend.models.deepseek_v41.decoder_replay_plan import build_replay_exchange_plans
 from vllm_ascend.models.deepseek_v41.engram.model_state import EngramModelState
 from vllm_ascend.worker.v2.model_states.default import AscendModelState
 
@@ -337,11 +338,12 @@ def test_pcp_prefix_hit_prepare_keeps_window_and_history_floor(state, monkeypatc
     assert layout.global_rows().tolist() == [query_len - 2, query_len - 1]
     assert plan.num_tokens == 1
     assert state.num_actual_tokens == (1 if rank < 2 else 0)
-    lengths, _, seq_lens, lookback, _ = state._pcp_local_queries(
-        batch, batch.seq_lens_np - layout.kept, layout, rank, plan.kept_lens
-    )
+    lengths, _, seq_lens, (lookback, tail_offsets), _ = state._pcp_local_queries(batch, layout, rank, plan.kept_lens)
     if state.num_actual_tokens:
+        assert tail_offsets.tolist() == [1 - rank]
         assert (seq_lens - lengths - lookback).tolist() == [14]
+    else:
+        assert seq_lens.tolist() == [0]
 
 
 @pytest.mark.parametrize("prompt_logprob_reqs", [0, 1, 15])
@@ -494,7 +496,7 @@ def test_pcp_mixed_tail_stays_within_original_sp_width(state, cached, shards):
         assert writers.sum() == len(rows)
         assert rows[gather.reshape(4, 34)[rank, : len(wanted)]].tolist() == wanted
         for lane in range(shards):
-            plans = replay_mod.build_replay_exchange_plans(
+            plans = build_replay_exchange_plans(
                 offsets,
                 layout.offsets,
                 34,

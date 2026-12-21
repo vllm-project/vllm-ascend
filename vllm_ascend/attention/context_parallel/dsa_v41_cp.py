@@ -3,7 +3,7 @@
 """V4.1 PCP attention with replicated or DCP-sharded caches."""
 
 import dataclasses
-from collections.abc import Callable
+from collections.abc import Callable, Hashable
 from contextlib import contextmanager
 from dataclasses import dataclass, fields
 from typing import Any, ClassVar
@@ -34,7 +34,8 @@ from vllm_ascend.core.kv_cache_interface import get_kv_cache_compression_ratio
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS
 from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa, get_full_cos_and_sin_dsa_for_layer
-from vllm_ascend.worker.device_metadata import DeviceMetadataStage, wait_for_device_metadata
+from vllm_ascend.ops.triton.packed_cache_slot_mapping import build_grouped_slot_coordinates
+from vllm_ascend.worker.device_metadata import DeviceMetadataStage, DeviceMetadataTask, wait_for_device_metadata
 
 
 def get_v41_cp_classes():
@@ -661,6 +662,138 @@ class AscendDSAV41PCPFoldedIndexMetadataBuilder(
     AscendDSAV41FoldedIndexMetadataBuilder,
 ):
     _global_metadata_builder_cls = AscendDSAV41FoldedIndexMetadataBuilder
+
+
+@dataclass(frozen=True)
+class AscendDSAV41PCPTailMetadataBuilder:
+    """Build local queries once per cache kind and ratio, and global SWA writes once per step."""
+
+    builders: list[tuple[int, list[str], AscendDSAV41MetadataBuilder]]
+    group_ids: set[int]
+    query_owners: dict[tuple[str, int], AscendDSAV41MetadataBuilder]
+    swa_group_id: int
+    swa: AscendDSAV41PCPSWAMetadataBuilder
+    swa_rows: dict[int, int]  # SWA builder index -> unique (group_id, num_states) row
+    swa_coordinate_buffers: tuple[torch.Tensor, torch.Tensor] | None
+    rope_names: tuple[str, ...]
+
+    @classmethod
+    def from_builders(
+        cls, builders: list[tuple[int, list[str], AscendDSAV41MetadataBuilder]], slots: torch.Tensor
+    ) -> "AscendDSAV41PCPTailMetadataBuilder | None":
+        """Choose the owners and allocate compact SWA slot buffers before warmup."""
+        swa = None
+        swa_rows: dict[int, int] = {}
+        swa_specs: dict[tuple[int, int], int] = {}
+        for idx, (group_id, _, builder) in enumerate(builders):
+            if isinstance(builder, AscendDSAV41PCPSWAMetadataBuilder) and builder._supports_device_ops:
+                if swa is None:
+                    swa_group_id, swa = group_id, builder
+                spec = (group_id, builder.kv_cache_spec.num_states)
+                swa_rows[idx] = swa_specs.setdefault(spec, len(swa_specs))
+        if swa is None:
+            return None
+
+        coordinate_buffers = None
+        if not swa._uses_a5_packed_cache:
+            specs = torch.tensor(list(swa_specs), dtype=torch.int32, device=slots.device)
+            coords = specs.new_empty((len(swa_specs) * slots.shape[1], 2))
+            coordinate_buffers = (specs, coords)
+        query_owners: dict[tuple[str, int], AscendDSAV41MetadataBuilder] = {}
+        for _, _, builder in builders:
+            key = builder._cache_kind, get_kv_cache_compression_ratio(builder.kv_cache_spec)
+            query_owners.setdefault(key, builder)
+        tail = cls(
+            builders=builders,
+            group_ids={group_id for group_id, _, _ in builders},
+            query_owners=query_owners,
+            swa_group_id=swa_group_id,
+            swa=swa,
+            swa_rows=swa_rows,
+            swa_coordinate_buffers=coordinate_buffers,
+            rope_names=tuple(name for idx in swa_rows for name in builders[idx][2].layer_names),
+        )
+        tail.build_swa_coordinates(slots[:, :1], warmup=True)
+        return tail
+
+    def build_swa_coordinates(self, slots: torch.Tensor, *, warmup: bool = False) -> torch.Tensor | None:
+        if self.swa_coordinate_buffers is None:
+            return None  # Packed cache writes use the original flat slots.
+        specs, buffer = self.swa_coordinate_buffers
+        groups, tokens = specs.shape[0], slots.shape[1]
+        coords = buffer[: groups * tokens].view(groups, tokens, 2)
+        build_grouped_slot_coordinates(slots, specs, coords, warmup=warmup)
+        return coords
+
+    def build(
+        self,
+        common: AscendCommonAttentionMetadata,
+        block_tables: tuple[torch.Tensor, ...],
+        *,
+        smla_plan_ratios: tuple[int, ...] | None,
+        indexer_ratios: set[int],
+        tasks: list[DeviceMetadataTask] | None,
+    ) -> dict[str, AscendDSAV41Metadata]:
+        """Bind the compact local and global metadata to each physical cache group."""
+        context = common.pcp_context
+        assert context is not None
+        global_common = AscendDSAPCPMetadataBuilder._build_global_common_attn_metadata(
+            context, self.swa_group_id, common
+        )
+        canonical = self.swa._global_builder.build(
+            0, global_common, build_query=False, update_cache=False, reuse_seq_lens=True
+        )
+        global_slots = context.global_slot_mappings
+        coords = self.build_swa_coordinates(global_slots)
+
+        # The local batch is already partitioned. Only SWA uses the replay floor.
+        has_queries = common.num_actual_tokens > 0
+        if has_queries:
+            rope = get_cos_and_sin_dsa(common.positions, use_cache=False, layer_names=self.rope_names)
+            compressed = common.replace(replay_start=None)
+        else:
+            # The zero-length placeholder has no request to classify on this rank.
+            common = compressed = common.replace(is_prefilling=None, replay_start=None)
+            rope = None
+        shared: dict[Hashable, Any] = {}
+        planes = {}
+        for key, owner in self.query_owners.items():
+            kind, ratio = key
+            planes[key] = AscendDSAV41MetadataBuilder.build(
+                owner,
+                0,
+                common if kind == "swa" else compressed,
+                num_actual_reqs=common.num_reqs if has_queries else 0,
+                common_v41_batch_metadata=shared,
+                build_query=has_queries and (kind != "index_k" or ratio in indexer_ratios),
+                update_cache=False,
+                reuse_seq_lens=True,
+                rope_views=rope,
+                smla_plan_ratios=smla_plan_ratios,
+            )
+            if tasks is not None:
+                tasks.extend(owner.take_device_metadata_tasks())
+
+        metadata = {}
+        for idx, (group_id, names, builder) in enumerate(self.builders):
+            spec = builder.kv_cache_spec
+            kind, ratio = builder._cache_kind, get_kv_cache_compression_ratio(spec)
+            physical = dict(logical_block_size=spec.block_size, storage_block_size=spec.num_states)
+            global_plane = None
+            if kind == "swa":
+                global_plane = dataclasses.replace(
+                    canonical,
+                    block_table=context.global_block_tables[group_id],
+                    slot_mapping=coords[self.swa_rows[idx]] if coords is not None else canonical.slot_mapping,
+                    flat_slot_mapping=global_slots[group_id] if coords is None else None,
+                    **physical,
+                )
+            query = dataclasses.replace(planes[kind, ratio], block_table=block_tables[group_id], **physical)
+            value = AscendDSAV41PCPMetadata.from_local_metadata(
+                query, global_plane, common.num_input_tokens, context.hidden_restore_idx, None
+            )
+            metadata.update(dict.fromkeys(names, value))
+        return metadata
 
 
 class AscendDSAV41PCPImpl(_ReplicatedCacheImpl):

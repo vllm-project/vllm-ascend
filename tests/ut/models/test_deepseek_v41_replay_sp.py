@@ -18,7 +18,7 @@ from vllm.v1 import utils as vllm_v1_utils
 from vllm_ascend.models.common.ops import sequence_parallel as sp_mod
 from vllm_ascend.models.deepseek_v41 import decoder_replay_layers as layers_mod
 from vllm_ascend.models.deepseek_v41 import decoder_replay_state as replay_mod
-from vllm_ascend.models.deepseek_v41.decoder_replay_state import build_replay_exchange_plans
+from vllm_ascend.models.deepseek_v41.decoder_replay_plan import ReplayExchangePlan, build_replay_exchange_plans
 from vllm_ascend.models.deepseek_v41.model import DeepseekV41DecoderLayer
 
 
@@ -50,9 +50,7 @@ def test_packed_states_preserve_bits_and_contiguous_layout(monkeypatch, dtype, n
 
     monkeypatch.setattr(dist, "all_to_all_single", loopback)
     indices = torch.arange(num_tokens)
-    plan = layers_mod.ReplayExchangePlan(
-        indices, indices, [num_tokens, 0], [num_tokens, 0], num_tokens, num_tokens, Mock(), 2
-    )
+    plan = ReplayExchangePlan(indices, indices, [num_tokens, 0], [num_tokens, 0], num_tokens, num_tokens, Mock(), 2)
     actual_hidden, actual_mix = layers_mod._exchange_replay_rows(plan, [hidden, mix])
     for actual, expected in ((actual_hidden, hidden), (actual_mix, mix)):
         assert actual.dtype == expected.dtype and actual.shape == expected.shape
@@ -405,8 +403,17 @@ def _sp_dp_replay_worker(rank, init_method):
                         rank_rows = rows[tp_rank * len(expected_ids) : (tp_rank + 1) * len(expected_ids)]
                         expected_ids[: len(rank_rows)] = full_ids[rank_rows]
 
-                    def run_layers(hidden, mix, positions, ids, expected=expected_ids, cut_index=outer.moe_layer_index):
+                    def run_layers(
+                        hidden,
+                        mix,
+                        positions,
+                        ids,
+                        image_token_mask,
+                        expected=expected_ids,
+                        cut_index=outer.moe_layer_index,
+                    ):
                         assert torch.equal(ids, expected)
+                        assert torch.equal(image_token_mask, expected.remainder(2).bool())
                         # Both replicas enter the same MoE layer, even if only one trimmed.
                         cursor = torch.tensor(replay_mod.get_forward_context().moe_layer_index)
                         dist.all_reduce(cursor, group=dp.cpu_group)
@@ -455,7 +462,7 @@ def _sp_dp_replay_worker(rank, init_method):
                         torch.arange(num_tokens),
                         full_ids.chunk(2)[tp_rank],
                         num_late_aux=0,
-                        image_token_mask=None,
+                        image_token_mask=full_ids.chunk(2)[tp_rank].remainder(2).bool(),
                     )
                     if compact:
                         cut.self_attn.write_kv.assert_called_once()

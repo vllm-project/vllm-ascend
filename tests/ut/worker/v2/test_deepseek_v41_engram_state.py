@@ -270,6 +270,7 @@ def test_decoder_replay_upload_skips_initialized_full_graph_steps(monkeypatch):
     state._replay_groups = (128, torch.empty(0, dtype=torch.int32))
     state._replay_start_np = np.zeros(4, dtype=np.int32)
     state._replay_start = Buffer(8)
+    state._global_replay_start = Buffer(8)
     state.decoder_replay_state = StubDecoderReplayState()
 
     batch = SimpleNamespace(

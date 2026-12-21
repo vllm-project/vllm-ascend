@@ -3,7 +3,6 @@
 
 from collections.abc import Callable
 from contextlib import AbstractContextManager
-from dataclasses import dataclass
 from math import prod
 from typing import TYPE_CHECKING, cast
 
@@ -15,22 +14,10 @@ from vllm.logger import logger
 
 from vllm_ascend.attention.context_parallel.generic_dcp import is_pooled_pcp_producer
 
+from .decoder_replay_plan import ReplayExchangePlan
+
 if TYPE_CHECKING:
     from .model import DeepseekV41Model
-
-
-@dataclass(frozen=True)
-class ReplayExchangePlan:
-    """Indices in wire order, grouped by peer. Swapping the two sides restores the original layout."""
-
-    send_rows: torch.Tensor
-    recv_rows: torch.Tensor | slice
-    send_counts: list[int]
-    recv_counts: list[int]
-    source_width: int
-    target_width: int
-    group: dist.ProcessGroup | None
-    pcp_size: int
 
 
 def _exchange_replay_rows(
@@ -159,25 +146,26 @@ class AscendDecoderReplayLayers:
         with self.context_factory():
             rows = self.rows
             plans = self.exchange_plans
-            if plans and plans[0].pcp_size > 1:
-                return self._run_pcp_replay(
-                    plans,
-                    cast(torch.Tensor, states[0]),
-                    cast(torch.Tensor, states[1]),
-                    positions.shape[0],
-                    self.sp_replay_positions,
-                    self.sp_replay_input_ids if states[3] is not None else None,
-                )
+            if plans:
+                # Positions and IDs are ready in target order. The optional
+                # image mask still follows the source hidden and mix rows.
+                sharded = cast(list[torch.Tensor], [*states[:2], *states[4:]])
+                if plans[0].pcp_size > 1:
+                    return self._run_pcp_replay(
+                        plans,
+                        sharded,
+                        positions.shape[0],
+                        self.sp_replay_positions,
+                        self.sp_replay_input_ids if states[3] is not None else None,
+                    )
             for buffer in self.row_buffers:
                 buffer[: rows.numel()].copy_(buffer.index_select(0, rows))
                 if self.num_padded_rows is not None:
                     buffer[rows.numel() : self.num_padded_rows].zero_()
             replay_states: list[torch.Tensor | None]
             if plans:
-                hidden, mix = _exchange_replay_rows(
-                    plans[0], [cast(torch.Tensor, states[0]), cast(torch.Tensor, states[1])]
-                )
-                replay_states = [hidden, mix, self.sp_replay_positions, self.sp_replay_input_ids]
+                hidden, mix, *mask = _exchange_replay_rows(plans[0], sharded)
+                replay_states = [hidden, mix, self.sp_replay_positions, self.sp_replay_input_ids, *mask]
             else:
                 replay_states = []
                 for state in states:
@@ -209,15 +197,14 @@ class AscendDecoderReplayLayers:
     def _run_pcp_replay(
         self,
         plans: tuple[ReplayExchangePlan, ...],
-        hidden: torch.Tensor,
-        mix: torch.Tensor,
+        sharded: list[torch.Tensor],
         original_tokens: int,
         positions: torch.Tensor | None,
         input_ids: torch.Tensor | None,
     ) -> tuple[torch.Tensor, ...]:
         if not self.sequence_parallel:
-            hidden, mix = _exchange_replay_rows(plans[0], [hidden, mix], buffers=tuple(self.row_buffers))
-            outputs = self.run_layers(hidden, mix, positions, input_ids)
+            hidden, mix, *mask = _exchange_replay_rows(plans[0], sharded, buffers=tuple(self.row_buffers))
+            outputs = self.run_layers(hidden, mix, positions, input_ids, *mask)
             return tuple(
                 _exchange_replay_rows(plans[0], list(outputs), reverse=True, buffers=tuple(self.output_row_buffers))
             )
@@ -228,13 +215,14 @@ class AscendDecoderReplayLayers:
         source_width = plans[0].source_width
         target_width = plans[-1].target_width
         src = tp.rank_in_group * source_width
-        shards = [buf[src : src + source_width] for buf in self.row_buffers]
+        shards = [*sharded, *(buf[src : src + source_width] for buf in self.row_buffers)]
         for plan in plans:
-            hidden, mix, *shards = _exchange_replay_rows(plan, [hidden, mix, *shards])
+            shards = _exchange_replay_rows(plan, shards)
         compact_tokens = tp.world_size * target_width
-        for buf, shard in zip(self.row_buffers, shards):
+        for buf, shard in zip(self.row_buffers, shards[len(sharded) :]):
             dist.all_gather_into_tensor(buf[:compact_tokens], shard, group=tp.device_group)
-        hidden, mix, *aux = self.run_layers(hidden, mix, positions, input_ids)
+        hidden, mix, *mask = shards[: len(sharded)]
+        hidden, mix, *aux = self.run_layers(hidden, mix, positions, input_ids, *mask)
         dst = tp.rank_in_group * target_width
         restored = [hidden, mix, *(t[dst : dst + target_width] for t in aux)]
         for plan in reversed(plans):
@@ -282,8 +270,10 @@ def make_decoder_replay(model: "DeepseekV41Model", config: VllmConfig) -> Ascend
         reason = "DCP replay requires a pure P-to-D producer with layerwise KV pooling"
     elif dcp > 1 and not config.model_config.enforce_eager:
         reason = "DCP replay requires enforce_eager"
-    elif model.use_sequence_parallel and parallel.pipeline_parallel_size > 1:
-        reason = "SP replay requires a single pipeline stage"
+    elif parallel.pipeline_parallel_size > 1 and (
+        model.use_sequence_parallel or parallel.prefill_context_parallel_size > 1
+    ):
+        reason = "decoder replay with SP or PCP requires a single pipeline stage"
     elif config.compilation_config.cudagraph_mode not in (CUDAGraphMode.NONE, CUDAGraphMode.FULL_DECODE_ONLY):
         reason = "replay prefill requires eager execution; use NONE or FULL_DECODE_ONLY"
     elif any(layer > cut for layer in model.config.engram_layer_ids):
@@ -330,7 +320,9 @@ def make_decoder_replay(model: "DeepseekV41Model", config: VllmConfig) -> Ascend
             first_swa_prefix=first_swa_prefix,
         )
         replay.sequence_parallel = model.use_sequence_parallel
-        if parallel.pipeline_parallel_size == 1 and parallel.prefill_context_parallel_size > 1:
+        # PCP+DCP needs the full PCP builder to map sharded KV and index
+        # pages from global requests to local query fragments.
+        if parallel.prefill_context_parallel_size > 1 and dcp == 1:
             # The PCP tail starts after the last KV writer. It still reads the
             # source layer's long KV and index K through their original names.
             cache_names: set[str] = set()

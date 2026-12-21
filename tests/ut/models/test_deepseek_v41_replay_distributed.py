@@ -28,7 +28,7 @@ from vllm.v1.worker.gpu.pcp_manager import PCPManager
 from vllm_ascend.models.deepseek_v41 import decoder_replay_layers as layers_mod
 from vllm_ascend.models.deepseek_v41 import decoder_replay_state as replay_mod
 from vllm_ascend.models.deepseek_v41.decoder_replay_layers import AscendDecoderReplayLayers
-from vllm_ascend.models.deepseek_v41.decoder_replay_state import PCPReplayLayout
+from vllm_ascend.models.deepseek_v41.decoder_replay_plan import PCPReplayLayout, build_replay_exchange_plans
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
 
 PCP_SIZE = 2
@@ -164,7 +164,9 @@ def _exercise_batch(state, pcp, dp, tp, window, scenario):
     state.layers.row_buffers = [original_buffer.clone().view(-1, 1)]
     state.layers.output_row_buffers = [] if state.layers.sequence_parallel else state.layers.row_buffers
 
-    def run_layers(h, m, pos, ids):
+    def run_layers(h, m, pos, ids, image_token_mask=None):
+        if scenario == "both-trim":
+            assert torch.equal(image_token_mask, ids.remainder(2).bool())
         if compact:
             if not state.config.parallel_config.enable_expert_parallel:
                 assert mc2_mask.tolist() == [i < len(target_positions) for i in range(mc2_mask.numel())]
@@ -227,14 +229,21 @@ def _exercise_batch(state, pcp, dp, tp, window, scenario):
         patch.setattr(replay_mod, "get_forward_context", lambda: outer)
         patch.setattr(replay_mod, "set_forward_context", install_context)
         # The non-SP adapter works on full PCP-local rows and pads with zeros.
-        result, result_mix, *aux = state.layers(hidden, mix, batch.positions, ids)
+        result, result_mix, *aux = state.layers.forward(
+            hidden,
+            mix,
+            batch.positions,
+            ids,
+            num_late_aux=int(compact),
+            image_token_mask=ids.remainder(2).bool() if scenario == "both-trim" else None,
+        )
     assert mc2_mask.all()
     groups = ([pcp.device_group, tp.device_group] if shards > 1 else [pcp.device_group]) if compact else []
     assert [call.kwargs["group"] for call in exchange.call_args_list] == groups + groups[::-1]
     if aux:
         full_selected = torch.isin(torch.arange(source_width), rows)
         assert torch.equal(aux[0].flatten(), original_buffer * full_selected)
-    seen_hidden, seen_mix, seen_pos, seen_ids = state.layers.run_layers.call_args.args
+    seen_hidden, seen_mix, seen_pos, seen_ids = state.layers.run_layers.call_args.args[:4]
     if compact:
         expected_ids = torch.zeros(width, dtype=ids.dtype)
         count = state.num_actual_tokens
@@ -305,7 +314,7 @@ def test_replay_hops_match_original_tokens(pcp_size, tp_size, shard_decode):
     original_width = max(map(len, before))
     pcp_group, tp_group = Mock(), Mock()
     plans = [
-        replay_mod.build_replay_exchange_plans(
+        build_replay_exchange_plans(
             offsets,
             layout.offsets,
             original_width,
@@ -381,8 +390,12 @@ def test_direct_prepare_rebuilds_segment_metadata(monkeypatch, pcp_rank, defer, 
         global_batch.prefill_runs_as_decode_np = np.array([True, False, False])
     global_batch.idx_mapping_np[:] = [2, 0, 1]
     global_batch.seq_lens_np = prefixes + lengths
-    global_batch.seq_lens = torch.from_numpy(global_batch.seq_lens_np)
-    global_batch.positions = torch.cat([torch.arange(p, p + n) for p, n in zip(prefixes, lengths)])
+    global_batch.seq_lens = torch.from_numpy(global_batch.seq_lens_np.copy())
+    if not short_prefill:
+        # The host can still count a draft that the device has rejected.
+        global_batch.seq_lens_np[0] += 1
+    # Position IDs need not encode the number of tokens in the cache.
+    global_batch.positions = torch.arange(71) * 2
     global_batch.input_ids = torch.arange(71) + 700
     manager = PCPManager(2, pcp_rank, torch.device("cpu"), shard_decode_requests=False)
     source = manager._get_rank_segments(pcp_rank, lengths, compute_prefill, offsets)
@@ -461,8 +474,9 @@ def test_direct_prepare_rebuilds_segment_metadata(monkeypatch, pcp_rank, defer, 
     assert common.query_start_loc.tolist() == expected_offsets
     assert common.query_start_loc_cpu.tolist() == expected_offsets
     assert common.block_table_tensor[:, 0].tolist() == [int(tables[0][r, 0]) for r in reqs]
-    assert common.seq_lens.tolist() == [int(global_batch.positions[ids[e - 1]]) + 1 for e in expected_offsets[1:]]
-    assert common.seq_lens_cpu.tolist() == common.seq_lens.tolist()
+    expected_lens = [[92, 191, 194, 30], [92, 192, 193, 32, 33]][pcp_rank]
+    assert common.seq_lens.tolist() == expected_lens
+    assert common.seq_lens_cpu.tolist() == [int(global_batch.seq_lens_np[0]), *expected_lens[1:]]
     assert common.replay_start.tolist() == [[87, 190, 190, 30], [87, 190, 190, 30, 30]][pcp_rank]
     assert common.positions[: len(ids)].tolist() == global_batch.positions[ids].tolist()
     assert layers.sp_replay_input_ids is not None
@@ -507,7 +521,7 @@ def test_replicated_decode_and_prefill_tail_wire_order(pcp, shards, expected):
         layout = PCPReplayLayout.build(manager, offsets, kept, np.array([False, True]), shards)
     original_width, compact_width = (8, 4) if layout else (14, 6)
     for rank, peer_order in enumerate(expected):
-        (plan,) = replay_mod.build_replay_exchange_plans(
+        (plan,) = build_replay_exchange_plans(
             offsets, np.array([0, 2, 6]), original_width, compact_width, shards, rank, rows, None, layout
         )
         recv_rows = torch.arange(plan.target_width)[plan.recv_rows]
@@ -526,9 +540,7 @@ def test_replicated_decode_and_prefill_two_hop_wire_order():
         ([1, 0], [3], [2, 0], [0, 2], [0, 1]),
     ]
     for rank, (sent, rows, received, local, final_rows) in enumerate(expected):
-        pcp, tp = replay_mod.build_replay_exchange_plans(
-            offsets, layout.offsets, 8, 4, 2, rank, torch.empty(0), None, layout
-        )
+        pcp, tp = build_replay_exchange_plans(offsets, layout.offsets, 8, 4, 2, rank, torch.empty(0), None, layout)
         assert (pcp.send_counts, pcp.send_rows.tolist(), pcp.recv_counts) == (sent, rows, received)
         assert pcp.recv_rows == slice(0, 2)
         assert tp.source_width == pcp.target_width == 2
@@ -542,7 +554,7 @@ def test_4096_to_128_two_hop_plan():
     offsets, kept, prefill = np.array([0, 4096]), np.array([128]), np.array([True])
     layout = PCPReplayLayout.build(manager, offsets, kept, prefill, 8)
     for rank in range(16):
-        pcp, tp = replay_mod.build_replay_exchange_plans(
+        pcp, tp = build_replay_exchange_plans(
             offsets, layout.offsets, 2048, layout.width, 8, rank, torch.empty(0), None, layout
         )
         mid_width = 64 if rank % 8 == 7 else 0

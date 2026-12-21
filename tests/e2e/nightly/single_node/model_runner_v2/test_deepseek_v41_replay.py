@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+"""Check pure SP and two-hop PCP/TP replay in one four-NPU HCCL run."""
+
 from contextlib import nullcontext
 from dataclasses import fields
 from datetime import timedelta
@@ -18,8 +20,66 @@ from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 
 from vllm_ascend.models.deepseek_v41 import decoder_replay_layers as layers_mod
 from vllm_ascend.models.deepseek_v41 import decoder_replay_state as replay_mod
+from vllm_ascend.models.deepseek_v41.decoder_replay_plan import build_replay_exchange_plans
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext, AscendPCPManager
+
+
+def _check_sp(rank, tp_group, device):
+    # Split the pure-SP cases between the two independent TP2 groups.
+    pcp, tp = divmod(rank, 2)
+    cases = (
+        ([4096], [128], 64),
+        ([4096, 1], [128, 1], 65),
+        ([33, 35, 2], [30, 2, 2], 17),
+        ([16], [1], 1),
+        ([4, 4], [0, 0], 2),  # Both TP ranks have zero rows.
+    )
+    for lengths, kept, compact_width in cases[pcp::2]:
+        offsets = np.insert(np.cumsum(lengths), 0, 0)
+        original_width = (sum(lengths) + 1) // 2
+        rows = torch.tensor(
+            [row for end, count in zip(offsets[1:], kept) for row in range(end - count, end)], dtype=torch.long
+        )
+        device_rows = torch.nn.functional.pad(rows, (0, compact_width * 2 - len(rows))).to(device)
+        (plan,) = build_replay_exchange_plans(
+            offsets,
+            np.insert(np.cumsum(kept), 0, 0),
+            sum(lengths),
+            compact_width * 2,
+            2,
+            tp,
+            device_rows,
+            tp_group,
+        )
+        compact_rows = rows[tp * compact_width : (tp + 1) * compact_width]
+        local_rows = rows[(rows >= tp * original_width) & (rows < (tp + 1) * original_width)]
+        local_rows -= tp * original_width
+        # BF16 hidden values stay exactly representable; FP32 pre-mix
+        # fractions must survive the shared int8 payload bit-for-bit.
+        for dtype in (torch.bfloat16, torch.float16, torch.float32):
+            tokens = torch.arange(original_width * 2)
+            full_hidden = (tokens % 31).to(dtype).reshape(-1, 1, 1).expand(-1, 4, 128).clone()
+            full_mix = (tokens.float() / 7).reshape(-1, 1).expand(-1, 4).clone()
+            full_mix.view(torch.int32)[:, 0] = -2147483648  # negative zero
+            full_mix.view(torch.int32)[:, 1] = 0x7FC01234  # NaN payload
+            shard = slice(tp * original_width, (tp + 1) * original_width)
+            hidden, mix = full_hidden[shard].to(device), full_mix[shard].to(device)
+            compact_hidden, compact_mix = layers_mod._exchange_replay_rows(plan, [hidden, mix])
+            restored_hidden, restored_mix = layers_mod._exchange_replay_rows(
+                plan, [compact_hidden, compact_mix], reverse=True
+            )
+            for compact, restored, full, source in (
+                (compact_hidden, restored_hidden, full_hidden, hidden),
+                (compact_mix, restored_mix, full_mix, mix),
+            ):
+                assert compact.is_contiguous() and restored.is_contiguous()
+                expected = full.new_zeros((compact_width, *full.shape[1:]))
+                expected[: len(compact_rows)] = full[compact_rows]
+                assert torch.equal(compact.cpu().view(torch.int8), expected.view(torch.int8))
+                expected_original = source.cpu().new_zeros(source.shape)
+                expected_original[local_rows] = source.cpu()[local_rows]
+                assert torch.equal(restored.cpu().view(torch.int8), expected_original.view(torch.int8))
 
 
 def _prefill_batch(buffers, lengths, cached, prefill_lengths, req_ids):
@@ -209,12 +269,14 @@ def _worker(rank, init_method):
     try:
         tp_groups = [dist.new_group([0, 1]), dist.new_group([2, 3])]
         pcp_groups = [dist.new_group([0, 2]), dist.new_group([1, 3])]
+        pcp_group, tp_group = pcp_groups[rank % 2], tp_groups[rank // 2]
+        _check_sp(rank, tp_group, device)
         for kept, num_reqs in ((1, 1), (5, 1), (3, 2)):
-            _check_tail(rank, pcp_groups[rank % 2], tp_groups[rank // 2], device, kept, num_reqs)
-        _check_cached_prefixes_across_steps(rank, pcp_groups[rank % 2], tp_groups[rank // 2], device)
+            _check_tail(rank, pcp_group, tp_group, device, kept, num_reqs)
+        _check_cached_prefixes_across_steps(rank, pcp_group, tp_group, device)
     finally:
         dist.destroy_process_group()
 
 
-def test_two_hop_pcp_tp_replay_hccl(tmp_path):
+def test_sp_and_two_hop_pcp_tp_replay_hccl(tmp_path):
     mp.spawn(_worker, args=(f"file://{tmp_path / 'rendezvous'}",), nprocs=4, join=True)
