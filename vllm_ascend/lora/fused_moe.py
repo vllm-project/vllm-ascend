@@ -44,6 +44,7 @@ from vllm.model_executor.layers.fused_moe.experts.lora_context import MoELoRACon
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+from vllm_ascend.lora.lora_ops import _slice_sp_lora_rows
 from vllm_ascend.utils import vllm_version_is
 
 _MOE_LORA_INDEX_FIELDS = (
@@ -71,16 +72,34 @@ def prepare_lora_indices(
     pad_size: int,
     tp_size: int,
     tp_rank: int,
+    already_sharded: bool = False,
 ) -> None:
     """Truncate, pad, and TP-split the per-token LoRA index tensor,
     storing the result in ``lora_context.split_lora_indices``.
 
+    When ``already_sharded=True`` (sequence-parallel MoE where inputs are
+    already TP-sharded to ``num_tokens`` local rows), slice global rows
+    ``[tp_rank * num_tokens, (tp_rank + 1) * num_tokens)`` and pad any
+    trailing rows beyond the batch's valid tokens with ``-1``.
+
     Caller must ensure ``lora_context`` is not ``None``.
     """
-    token_indices = lora_context.punica_wrapper.token_lora_indices
-    token_indices = token_indices[:num_tokens]
-    if pad_size > 0:
-        token_indices = torch.nn.functional.pad(token_indices, (0, pad_size), value=-1)
+    pw = lora_context.punica_wrapper
+    if already_sharded:
+        start = tp_rank * num_tokens if tp_size > 1 else 0
+        full_indices = getattr(pw, "_token_lora_indices", None)
+        indices_len = getattr(pw, "indices_len", None)
+        valid_tokens = int(indices_len[0]) if indices_len and indices_len[0] is not None else None
+        if isinstance(full_indices, torch.Tensor) and valid_tokens is not None and start + num_tokens <= valid_tokens:
+            lora_context.split_lora_indices = torch.narrow(full_indices, 0, start, num_tokens)
+        else:
+            lora_context.split_lora_indices = _slice_sp_lora_rows(pw.token_lora_indices, start, num_tokens)
+        return
+
+    target_tokens = num_tokens + max(pad_size, 0)
+    token_indices = pw.token_lora_indices[:num_tokens]
+    if token_indices.size(0) < target_tokens:
+        token_indices = torch.nn.functional.pad(token_indices, (0, target_tokens - token_indices.size(0)), value=-1)
     if tp_size > 1:
         lora_context.split_lora_indices = torch.tensor_split(token_indices, tp_size, dim=0)[tp_rank]
     else:
@@ -156,6 +175,30 @@ def all2all_lora_indices(
     from vllm_ascend.ops.fused_moe.moe_utils import async_all_to_all
 
     lora_dtype = permuted.dtype
+    slot_to_id = getattr(getattr(lora_context, "punica_wrapper", None), "_slot_to_lora_id", None)
+    if isinstance(slot_to_id, torch.Tensor) and slot_to_id.numel() > 0:
+        slot_to_id_dev = slot_to_id if slot_to_id.device == permuted.device else slot_to_id.to(permuted.device)
+        safe_slots = permuted.clamp(min=0, max=slot_to_id_dev.size(0) - 1).to(torch.long)
+        # Exchange globally stable lora_int_id rather than process-local slot indices
+        # so differing per-worker hash/set activation orders still resolve to the
+        # sender's exact adapter on the receiving EP worker (static-shape, graph-safe).
+        send_tensor = torch.where(
+            permuted >= 0,
+            slot_to_id_dev[safe_slots],
+            torch.full_like(safe_slots, -1),
+        )
+        _, exchanged_ids, handle = async_all_to_all(send_tensor, output_splits, input_splits, ep_group)
+        handle.wait()
+        exchanged_ids = exchanged_ids.to(torch.long)
+        matches = (exchanged_ids.unsqueeze(-1) == slot_to_id_dev.unsqueeze(0)) & (exchanged_ids.unsqueeze(-1) > 0)
+        local_slots = torch.where(
+            matches.any(dim=-1),
+            matches.to(torch.int64).argmax(dim=-1),
+            torch.full_like(exchanged_ids, -1),
+        )
+        lora_context.exchanged_lora_indices = local_slots.to(lora_dtype)
+        return
+
     _, exchanged, handle = async_all_to_all(permuted, output_splits, input_splits, ep_group)
     handle.wait()
     lora_context.exchanged_lora_indices = exchanged.to(lora_dtype)
@@ -172,6 +215,72 @@ def sync_lora_context(quant_method, lora_context):
         _EXTRA_CTX.moe_comm_method.set_lora_context(lora_context)
     if hasattr(quant_method, "set_lora_context"):
         quant_method.set_lora_context(lora_context)
+
+
+def _get_moe_dp_size(base_layer: nn.Module) -> int:
+    vllm_config = get_current_vllm_config_or_none()
+    return max(
+        int(getattr(getattr(vllm_config, "parallel_config", None), "data_parallel_size", 1) or 1),
+        int(getattr(getattr(base_layer, "moe_config", None), "dp_size", 1) or 1),
+    )
+
+
+def _is_fully_sharded_lora_enabled() -> bool:
+    vllm_config = get_current_vllm_config_or_none()
+    return bool(getattr(getattr(vllm_config, "lora_config", None), "fully_sharded_loras", False))
+
+
+def _has_nonzero_lora_weights(tensors: torch.Tensor | list[torch.Tensor | None] | None) -> bool:
+    if tensors is None:
+        return False
+    if isinstance(tensors, torch.Tensor):
+        return bool(tensors.any())
+    return any(isinstance(t, torch.Tensor) and bool(t.any()) for t in tensors)
+
+
+def routed_moe_lora_unsupported_reason(moe_layer: nn.Module, lora_config=None) -> str | None:
+    base = moe_layer.base_layer if isinstance(moe_layer, BaseLayerWithLoRA) else moe_layer
+    moe_cfg = getattr(base, "moe_config", None)
+    mpc = getattr(moe_cfg, "moe_parallel_config", None)
+    dp_size = max(
+        int(getattr(moe_layer, "_dp_size", 1) or 1),
+        _get_moe_dp_size(base),
+        int(getattr(mpc, "dp_size", 1) or 1),
+    )
+    if dp_size > 1:
+        return (
+            "Ascend routed-expert MoE LoRA is incompatible with data_parallel_size > 1 "
+            "(each DP worker manages LoRA adapter slots and weight residency independently). "
+            "Use attention/dense-only adapters under DP > 1 or set --data-parallel-size 1."
+        )
+    fully_sharded = (
+        bool(getattr(lora_config, "fully_sharded_loras", False))
+        if lora_config is not None
+        else (bool(getattr(moe_layer, "_fully_sharded", False)) or _is_fully_sharded_lora_enabled())
+    )
+    p_cfg = getattr(get_current_vllm_config_or_none(), "parallel_config", None)
+    use_ep = (
+        bool(getattr(mpc, "use_ep", False))
+        if mpc is not None
+        else bool(getattr(moe_layer, "use_ep", False) or getattr(p_cfg, "enable_expert_parallel", False))
+    )
+    if fully_sharded and use_ep:
+        return (
+            "Ascend routed-expert MoE LoRA is incompatible with --fully-sharded-loras when enable_expert_parallel=True."
+        )
+    if mpc is not None:
+        moe_tp_size = int(getattr(mpc, "tp_size", 1) or 1)
+    elif hasattr(moe_layer, "tp_size"):
+        moe_tp_size = int(getattr(moe_layer, "tp_size", 1) or 1)
+    else:
+        moe_tp_size = int(getattr(p_cfg, "tensor_parallel_size", 1) or 1)
+    if fully_sharded and moe_tp_size > 1:
+        return (
+            "Ascend routed-expert MoE LoRA is incompatible with --fully-sharded-loras when TP > 1 "
+            "(TP-sharded routed A/B ranks and shard offsets are not implemented). "
+            "Disable --fully-sharded-loras or use attention/dense-only adapters."
+        )
+    return None
 
 
 def _assert_ascend_moe_lora_supported(base_layer: nn.Module) -> None:
@@ -385,6 +494,7 @@ class AscendFusedMoEWithLoRA(FusedMoEWithLoRA):
         self.base_layer = base_layer
         _assert_ascend_moe_lora_supported(base_layer)
         self.moe_config = base_layer.moe_config
+        self._dp_size = _get_moe_dp_size(base_layer)
         self._validate_expert_placement()
         # Match upstream FusedMoEWithLoRA: EP collapses the MoE TP dimension
         # to one and shards experts across the original TP group.  Using the
@@ -393,6 +503,7 @@ class AscendFusedMoEWithLoRA(FusedMoEWithLoRA):
         moe_parallel_config = self.moe_config.moe_parallel_config
         self.tp_size = moe_parallel_config.tp_size
         self.tp_rank = moe_parallel_config.tp_rank
+        self._fully_sharded = _is_fully_sharded_lora_enabled()
         self.device = _get_lora_device(base_layer)
         if vllm_version_is("0.35.0"):
             self._enable_aux_cuda_stream = envs.VLLM_LORA_ENABLE_DUAL_STREAM
@@ -445,6 +556,37 @@ class AscendFusedMoEWithLoRA(FusedMoEWithLoRA):
     # ------------------------------------------------------------------
     # Mapping
     # ------------------------------------------------------------------
+    def __setattr__(self, name: str, value) -> None:
+        super().__setattr__(name, value)
+        # vLLM LoRAModelManager rewires aliases (e.g. mlp.experts.gate) onto
+        # the outer MoERunner LoRA wrapper without unwrapping base_layer.
+        # Forward gate aliases into the inner runner so router execution sees LoRA.
+        if name in ("gate", "shared_expert_gate") and isinstance(value, BaseLayerWithLoRA):
+            base_layer = self._modules.get("base_layer")
+            if base_layer is not None and name in base_layer._modules:
+                setattr(base_layer, name, value)
+
+    def _routed_lora_unsupported_reason(self) -> str | None:
+        return routed_moe_lora_unsupported_reason(self)
+
+    def set_lora(
+        self,
+        index: int,
+        lora_a: torch.Tensor | list[torch.Tensor],
+        lora_b: torch.Tensor | list[torch.Tensor],
+    ):
+        # Upstream FusedMoEWithLoRA.create_lora_weights rejects EP + fully_sharded_loras
+        # during initialization; keep set_lora as defense-in-depth alongside load-time rejection.
+        reason = self._routed_lora_unsupported_reason()
+        if reason is not None:
+            # Allow zero-initialized dummy warmup weights so default target_modules=None
+            # attention-only LoRA deployments keep working, while explicitly rejecting
+            # real routed-expert LoRA adapter weights.
+            if _has_nonzero_lora_weights(lora_a) or _has_nonzero_lora_weights(lora_b):
+                raise ValueError(reason)
+            return
+        super().set_lora(index, lora_a, lora_b)
+
     def set_mapping(self, punica_wrapper):
         # Upstream FusedMoEWithLoRA.set_mapping (vllm v0.22.0+) chains into
         # ``self._moe_kernel.fused_experts.set_lora_context(...)``, but
@@ -457,6 +599,11 @@ class AscendFusedMoEWithLoRA(FusedMoEWithLoRA):
         # publish it through the Ascend MoE runner. The runner stores it on
         # routed_experts; batch-local LoRA indices are refreshed before each forward.
         BaseLayerWithLoRA.set_mapping(self, punica_wrapper)
+        if self._routed_lora_unsupported_reason() is not None:
+            # Routed-expert LoRA is disabled for this topology (attention-only LoRA remains
+            # supported), so leave the MoE runner on its native non-LoRA path.
+            self.base_layer.set_lora_context(None)
+            return
         self.base_layer.set_lora_context(self._build_lora_context())
 
 

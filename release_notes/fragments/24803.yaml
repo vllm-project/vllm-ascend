@@ -1,0 +1,11 @@
+pr: 24803
+entries:
+  - category: feature
+    text: >-
+      Users can now serve Qwen4Exp text and multimodal models with LoRA
+      adapters (`--enable-lora`, disabled by default) on Ascend, including
+      HyperConnection and sequence-parallel projection adapters while keeping
+      MTP speculative layers unwrapped (`--fully-sharded-loras` is not
+      supported on 3-slice HyperConnection down projections or TP>1 routed MoE
+      LoRA; routed MoE LoRA requires `--data-parallel-size 1`).
+    model: qwen4-exp

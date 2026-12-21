@@ -1,6 +1,7 @@
 from typing import TYPE_CHECKING, cast
 
 import torch
+import vllm.config
 import vllm.lora.utils
 from torch import nn
 from transformers import PretrainedConfig
@@ -10,12 +11,14 @@ from vllm.lora.layers import (
     ColumnParallelLinearWithLoRA,
     MergedColumnParallelLinearWithLoRA,
     MergedQKVParallelLinearWithLoRA,
+    ReplicatedLinearWithLoRA,
     RowParallelLinearWithLoRA,
 )
 from vllm.lora.layers.base_linear import BaseLinearLayerWithLoRA
 from vllm.lora.layers.column_parallel_linear import MergedColumnParallelLinearVariableSliceWithLoRA
 from vllm.lora.layers.utils import _not_fully_sharded_can_replace
 from vllm.model_executor.custom_op import maybe_get_oot_by_class
+from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     MergedColumnParallelLinear,
@@ -26,6 +29,8 @@ from vllm.platforms import current_platform
 from vllm_ascend.lora.fused_moe import (
     AscendFusedMoE3DWithLoRA,
     AscendFusedMoEWithLoRA,
+    _has_nonzero_lora_weights,
+    routed_moe_lora_unsupported_reason,
 )
 
 if TYPE_CHECKING:
@@ -33,36 +38,185 @@ if TYPE_CHECKING:
     from vllm.lora.model_manager import LoRAModelManager
 
 
+_ROUTED_GUARD_REASON_TAG = "__ascend_routed_moe_reason__:"
+_ROUTED_GUARD_NAME_TAG = "__ascend_routed_moe_name__:"
+_ROUTED_GUARD_PREFIX_TAG = "__ascend_routed_moe_pfx__:"
+
+
+def _collect_routed_moe_lora_guard(
+    model: nn.Module, manager: "LoRAModelManager", expand_names
+) -> tuple[str | None, set[str], set[str]]:
+    from vllm.model_executor.layers.fused_moe.layer import MoERunner
+
+    routed_names: set[str] = set()
+    routed_prefixes: set[str] = set()
+    routed_reason: str | None = None
+    packed_map = getattr(manager, "packed_modules_mapping", None) or getattr(model, "packed_modules_mapping", {})
+    wrapped_bases = {id(layer.base_layer) for layer in manager.modules.values() if hasattr(layer, "base_layer")}
+    candidates: list[tuple[str, nn.Module]] = [
+        (mod_name, layer) for mod_name, layer in manager.modules.items() if isinstance(layer, AscendFusedMoEWithLoRA)
+    ]
+    candidates.extend(
+        (name, mod)
+        for name, mod in model.named_modules()
+        if isinstance(mod, MoERunner) and not name.endswith(".base_layer") and id(mod) not in wrapped_bases
+    )
+    for mod_name, layer in candidates:
+        reason = routed_moe_lora_unsupported_reason(layer, getattr(manager, "lora_config", None))
+        if reason is None:
+            continue
+        routed_reason = reason
+        base_names = expand_names(mod_name)
+        routed_names.update(base_names, expand_names(f"{mod_name}.base_layer"))
+        routed_prefixes.update(f"{n}." for n in base_names)
+        for child in manager.packed_modules.get(mod_name, ()):
+            routed_names.update(expand_names(child))
+        mod_parent, _, mod_leaf = mod_name.rpartition(".")
+        for child in packed_map.get(mod_leaf, ()):
+            if not child.startswith(f"{mod_leaf}."):
+                routed_names.update(expand_names(f"{mod_parent}.{child}" if mod_parent else child))
+    return routed_reason, routed_names, routed_prefixes
+
+
+def _install_routed_moe_lora_guard(
+    manager: "LoRAModelManager",
+    routed_reason: str | None,
+    routed_names: set[str],
+    routed_prefixes: set[str],
+) -> None:
+    if routed_reason is None:
+        return
+    # Keep remote EP expert keys visible so every rank rejects the same payload during _load_adapter.
+    manager.moe_ep_load_spec = None
+    prefix_tuple = tuple(sorted(routed_prefixes))
+    in_add_adapter = 0
+
+    def _check_routed(lora, *, allow_zero: bool) -> None:
+        for key, weights in getattr(lora, "loras", {}).items():
+            is_routed = (
+                key in routed_names or key.startswith(prefix_tuple) or ".experts." in key or key.endswith(".experts")
+            )
+            if (
+                is_routed
+                and "_shared_experts" not in key
+                and ".shared_expert" not in key
+                and not key.endswith((".gate", ".shared_expert_gate"))
+                and (
+                    not allow_zero
+                    or _has_nonzero_lora_weights(getattr(weights, "lora_a", None))
+                    or _has_nonzero_lora_weights(getattr(weights, "lora_b", None))
+                )
+            ):
+                raise ValueError(routed_reason)
+
+    orig_validate = getattr(manager, "_validate_moe_lora_format", None)
+    if orig_validate is not None:
+
+        def _checked_validate_moe(lora) -> None:
+            # Real checkpoint loads invoke _validate_moe_lora_format outside _add_adapter
+            # (rejecting even all-zero expert tensors before any in-place removal or LRU eviction),
+            # whereas add_dummy_lora() invokes _add_adapter directly with zero warmup tensors.
+            _check_routed(lora, allow_zero=in_add_adapter > 0)
+            orig_validate(lora)
+
+        manager._validate_moe_lora_format = _checked_validate_moe  # type: ignore[method-assign]
+    orig_add = manager._add_adapter
+
+    def _checked_routed_add(lora):
+        nonlocal in_add_adapter
+        _check_routed(lora, allow_zero=True)
+        in_add_adapter += 1
+        try:
+            return orig_add(lora)
+        finally:
+            in_add_adapter -= 1
+
+    manager._add_adapter = _checked_routed_add  # type: ignore[method-assign]
+
+
 def finalize_mla_lora(model: nn.Module, *, pp_group: "GroupCoordinator | None") -> None:
-    """Bind MLA/SFA projections and register KV-B exclusions before the first adapter load."""
+    """Bind MLA/SFA projections and register unwrapped/KV-B exclusions before the first adapter load."""
+    from vllm.model_executor.layers.fused_moe.layer import MoERunner
+
     from vllm_ascend.attention.projection_binding import rebind_mla_projections
     from vllm_ascend.ops.mla import AscendMultiHeadLatentAttention
 
     manager = cast("LoRAModelManager", model.lora_manager)
     # Adapter switches update the existing wrappers' weight slots in place.
     wrappers = {id(layer.base_layer): layer for layer in manager.modules.values() if hasattr(layer, "base_layer")}
-    # Include absorbed KV-B layers excluded by the deployment target filter.
-    # Wrapped projections carry the marker on their original base layer.
-    absorbed_kv_b: set[str] = set()
+    skip_prefixes = tuple(getattr(model, "lora_skip_prefixes", None) or ())
+    disabled_embeddings = getattr(manager, "disabled_embedding_modules", ())
+    # Include absorbed KV-B layers and matched projections (plus their packed
+    # children, e.g. 3-slice Qwen4Exp HC under --fully-sharded-loras) that
+    # remain unwrapped under implicit targeting.
+    unsupported: set[str] = set()
+
+    def _expand_names(full_name: str) -> set[str]:
+        names = {full_name}
+        # Match the pooling fallback in LoRAModelManager._get_lora_layer_weights.
+        if manager.is_pooling_model:
+            names.add(full_name.removeprefix("model."))
+        names.update(manager._get_text_lora_names(full_name))
+        return names
+
     for name, module in model.named_modules():
         if isinstance(module, AscendMultiHeadLatentAttention):
             rebind_mla_projections(module.mla_attn.impl, wrappers)
-        if getattr(module, "_ascend_mla_absorbed_kv_b", False) is not True:
+        if getattr(module, "_ascend_mla_absorbed_kv_b", False) is True:
+            unsupported.update(_expand_names(name.removesuffix(".base_layer")))
             continue
-        canonical_name = name.removesuffix(".base_layer")
-        absorbed_kv_b.add(canonical_name)
-        # Match the pooling fallback in LoRAModelManager._get_lora_layer_weights.
-        if manager.is_pooling_model:
-            absorbed_kv_b.add(canonical_name.removeprefix("model."))
-        absorbed_kv_b.update(manager._get_text_lora_names(canonical_name))
+        if (
+            manager.lora_config.target_modules is None
+            and not name.endswith(".base_layer")
+            and not isinstance(module, (BaseLayerWithLoRA, MoERunner))
+            and id(module) not in wrappers
+            and name not in manager.modules
+            and name.rsplit(".", 1)[-1] not in disabled_embeddings
+            and not (skip_prefixes and any(name.startswith(p) or f".{p}" in name for p in skip_prefixes))
+            and not (manager._is_non_gated_moe and name.endswith("mixer.gate"))
+            and vllm.lora.utils.is_supported_lora_module(name, module, manager.supported_lora_modules)
+            and manager._get_punica_wrapper(name) is not None
+        ):
+            unsupported.update(_expand_names(name))
+            parent_prefix, _, leaf = name.rpartition(".")
+            replacements = getattr(module, "lora_packed_modules", None) or manager.packed_modules_mapping.get(leaf, ())
+            for child in replacements:
+                unsupported.update(_expand_names(f"{parent_prefix}.{child}" if parent_prefix else child))
 
+    routed_reason, routed_names, routed_prefixes = _collect_routed_moe_lora_guard(model, manager, _expand_names)
     if pp_group is not None:
-        # Even stages without local KV-B layers must reject the same payload
-        # before any stage replaces an existing adapter in place.
+        # Even stages without local unsupported layers or routed-expert wrappers
+        # must reject the same payload before replacing an existing adapter in place.
+        wire_set = set(unsupported)
+        if routed_reason is not None:
+            wire_set.add(f"{_ROUTED_GUARD_REASON_TAG}{routed_reason}")
+            wire_set.update(f"{_ROUTED_GUARD_NAME_TAG}{n}" for n in routed_names)
+            wire_set.update(f"{_ROUTED_GUARD_PREFIX_TAG}{p}" for p in routed_prefixes)
         per_stage: list[set[str]] = [set() for _ in range(pp_group.world_size)]
-        torch.distributed.all_gather_object(per_stage, absorbed_kv_b, group=pp_group.cpu_group)
-        absorbed_kv_b.update(*per_stage)
-    manager.unsupported_lora_modules.update(absorbed_kv_b)
+        torch.distributed.all_gather_object(per_stage, wire_set, group=pp_group.cpu_group)
+        for stage_entries in per_stage:
+            for entry in stage_entries:
+                if entry.startswith(_ROUTED_GUARD_REASON_TAG):
+                    if routed_reason is None:
+                        routed_reason = entry.removeprefix(_ROUTED_GUARD_REASON_TAG)
+                elif entry.startswith(_ROUTED_GUARD_NAME_TAG):
+                    routed_names.add(entry.removeprefix(_ROUTED_GUARD_NAME_TAG))
+                elif entry.startswith(_ROUTED_GUARD_PREFIX_TAG):
+                    routed_prefixes.add(entry.removeprefix(_ROUTED_GUARD_PREFIX_TAG))
+                else:
+                    unsupported.add(entry)
+    manager.unsupported_lora_modules.update(unsupported)
+
+    orig_add_adapter = manager._add_adapter
+
+    def _checked_add_adapter(lora):
+        bad = sorted(k for k in getattr(lora, "loras", ()) if k in manager.unsupported_lora_modules)
+        if bad:
+            raise ValueError(f"Unsupported LoRA target modules for current configuration: {bad}")
+        return orig_add_adapter(lora)
+
+    manager._add_adapter = _checked_add_adapter  # type: ignore[method-assign]
+    _install_routed_moe_lora_guard(manager, routed_reason, routed_names, routed_prefixes)
 
 
 class AscendLoRAValidation(BaseLayerWithLoRA):
@@ -349,6 +503,28 @@ class AscendUnshardedMergedSubclassWithLoRA(MergedColumnParallelLinearWithLoRA):
         )
 
 
+class AscendGateLinearWithLoRA(ReplicatedLinearWithLoRA):
+    """Wrap AscendGateLinear (a GateLinear subclass) via ReplicatedLinearWithLoRA."""
+
+    @classmethod
+    def can_replace_layer(
+        cls,
+        source_layer: nn.Module,
+        lora_config: LoRAConfig,
+        packed_modules_list: list,
+        model_config: PretrainedConfig | None = None,
+    ) -> bool:
+        if not isinstance(source_layer, GateLinear):
+            return False
+        vllm_config = vllm.config.get_current_vllm_config_or_none()
+        if vllm_config is not None:
+            parallel = vllm_config.parallel_config
+            if parallel.tensor_parallel_size > 1 and parallel.use_sequence_parallel_moe:
+                # SP MoE routers receive TP-local token shards and require TP-shard-aware Punica mapping.
+                return bool(getattr(source_layer, "_ascend_sp_lora_mapped", False))
+        return True
+
+
 def refresh_all_lora_classes():
     register_lora_wrappers(
         AscendVariableSliceWithLoRA,
@@ -357,6 +533,7 @@ def refresh_all_lora_classes():
         AscendColumnParallelLinearWithLoRA,
         AscendMergedColumnParallelLinearWithLoRA,
         AscendMergedQKVParallelLinearWithLoRA,
+        AscendGateLinearWithLoRA,
         AscendFusedMoEWithLoRA,
         AscendFusedMoE3DWithLoRA,
     )

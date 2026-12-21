@@ -14,7 +14,7 @@
 # This file is a part of the vllm-ascend project.
 
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 import torch
@@ -29,8 +29,8 @@ def _patch_c_ascend(**ops):
 
 def test_bgmv_shrink_forwards_scale_in_kernel_order() -> None:
     shrink = Mock(return_value="shrink")
-    inputs = torch.ones(2, 4)
-    weights = torch.ones(3, 8, 4)
+    inputs = torch.ones(2, 4, dtype=torch.bfloat16)
+    weights = torch.ones(3, 8, 4, dtype=torch.bfloat16)
     output = torch.zeros(2, 8)
     indices = torch.tensor([0, -1])
     with _patch_c_ascend(bgmv_shrink=shrink):
@@ -41,8 +41,8 @@ def test_bgmv_shrink_forwards_scale_in_kernel_order() -> None:
 def test_bgmv_expand_uses_full_output_width_and_drops_add_inputs() -> None:
     expand = Mock(return_value=None)
     inputs = torch.ones(2, 8)
-    weights = torch.ones(3, 16, 8)
-    output = torch.zeros(2, 16)
+    weights = torch.ones(3, 16, 8, dtype=torch.bfloat16)
+    output = torch.zeros(2, 16, dtype=torch.bfloat16)
     indices = torch.tensor([1, 0])
     with _patch_c_ascend(bgmv_expand=expand):
         assert lora_ops.bgmv_expand(inputs, weights, output, indices, add_inputs=False) is output
@@ -52,8 +52,8 @@ def test_bgmv_expand_uses_full_output_width_and_drops_add_inputs() -> None:
 def test_bgmv_expand_slice_forwards_offset_and_size() -> None:
     expand = Mock(return_value=None)
     inputs = torch.ones(2, 8)
-    weights = torch.ones(3, 4, 8)
-    output = torch.zeros(2, 12)
+    weights = torch.ones(3, 4, 8, dtype=torch.bfloat16)
+    output = torch.zeros(2, 12, dtype=torch.bfloat16)
     indices = torch.tensor([0, 1])
     with _patch_c_ascend(bgmv_expand=expand):
         assert (
@@ -66,11 +66,11 @@ def test_bgmv_expand_slice_forwards_offset_and_size() -> None:
 def test_sgmv_wrappers_drop_unused_batch_metadata() -> None:
     shrink = Mock(return_value="sgmv_shrink")
     expand = Mock(return_value=None)
-    inputs = torch.ones(4, 8)
-    a_weights = torch.ones(2, 16, 8)
-    b_weights = torch.ones(2, 32, 16)
+    inputs = torch.ones(4, 8, dtype=torch.bfloat16)
+    a_weights = torch.ones(2, 16, 8, dtype=torch.bfloat16)
+    b_weights = torch.ones(2, 32, 16, dtype=torch.bfloat16)
     output = torch.zeros(4, 16)
-    expand_out = torch.zeros(4, 32)
+    expand_out = torch.zeros(4, 32, dtype=torch.bfloat16)
     seq_len = torch.tensor([2, 2])
     indices = torch.tensor([0, 1])
     unused = torch.tensor([0, 2])
@@ -78,7 +78,7 @@ def test_sgmv_wrappers_drop_unused_batch_metadata() -> None:
         assert lora_ops.sgmv_shrink(inputs, a_weights, output, unused, seq_len, indices, 2, 2, 4, 0.25) == "sgmv_shrink"
         assert (
             lora_ops.sgmv_expand(
-                inputs,
+                output,
                 b_weights,
                 expand_out,
                 unused,
@@ -93,7 +93,7 @@ def test_sgmv_wrappers_drop_unused_batch_metadata() -> None:
         )
         assert (
             lora_ops.sgmv_expand_slice(
-                inputs,
+                output,
                 b_weights,
                 expand_out,
                 unused,
@@ -109,8 +109,8 @@ def test_sgmv_wrappers_drop_unused_batch_metadata() -> None:
             is expand_out
         )
     shrink.assert_called_once_with(inputs, a_weights, indices, seq_len, output, 0.25)
-    assert expand.call_args_list[0].args == (inputs, b_weights, indices, seq_len, expand_out, 0, 32)
-    assert expand.call_args_list[1].args == (inputs, b_weights, indices, seq_len, expand_out, 8, 16)
+    assert expand.call_args_list[0].args == (output, b_weights, indices, seq_len, expand_out, 0, 32)
+    assert expand.call_args_list[1].args == (output, b_weights, indices, seq_len, expand_out, 8, 16)
 
 
 def test_lora_is_capturing_v1_forward_context() -> None:
@@ -191,3 +191,78 @@ def test_lora_linear_skips_when_wrapper_no_lora(single_lora_slot: bool) -> None:
         torch.testing.assert_close(y, expected, rtol=0, atol=0)
     finally:
         lora_ops._LORA_WRAPPERS.pop(wrapper_id, None)
+
+
+@pytest.mark.parametrize(
+    ("fn_name", "in_dtype", "w_dtype", "out_dtype", "extra_args", "err_match"),
+    [
+        ("bgmv_shrink", torch.bfloat16, torch.float16, torch.float32, (1.0,), "matching inputs and lora_a_weights"),
+        ("bgmv_expand_slice", torch.float32, torch.float16, torch.bfloat16, (0, 16), "matching output_tensor"),
+        ("sgmv_shrink", torch.bfloat16, torch.float16, torch.float32, (1.0,), "matching inputs and lora_a_weights"),
+        ("sgmv_expand_slice", torch.float32, torch.float16, torch.bfloat16, (0, 16), "matching output_tensor"),
+        ("bgmv_shrink", torch.bfloat16, torch.bfloat16, torch.float16, (1.0,), "float32 output_tensor"),
+        ("bgmv_expand", torch.float16, torch.bfloat16, torch.bfloat16, (), "float32 inputs"),
+        ("sgmv_shrink", torch.bfloat16, torch.bfloat16, torch.float16, (1.0,), "float32 output_tensor"),
+        ("sgmv_expand", torch.float16, torch.bfloat16, torch.bfloat16, (), "float32 inputs"),
+        ("bgmv_shrink", torch.float32, torch.float32, torch.float32, (1.0,), "float16 or bfloat16 inputs"),
+        ("bgmv_expand", torch.float32, torch.float32, torch.float32, (), "float16 or bfloat16 output_tensor"),
+    ],
+)
+def test_direct_bgmv_sgmv_wrappers_reject_mismatched_dtypes(
+    fn_name: str,
+    in_dtype: torch.dtype,
+    w_dtype: torch.dtype,
+    out_dtype: torch.dtype,
+    extra_args: tuple,
+    err_match: str,
+) -> None:
+    is_shrink = "shrink" in fn_name
+    inputs = torch.ones((2, 16 if is_shrink else 8), dtype=in_dtype)
+    weights = torch.ones((2, 8, 16) if is_shrink else (2, 16, 8), dtype=w_dtype)
+    output = torch.zeros((2, 8 if is_shrink else 16), dtype=out_dtype)
+    indices = torch.tensor([0, -1])
+    fn = getattr(lora_ops, fn_name)
+    args = (
+        (inputs, weights, output, torch.tensor([0, 1]), torch.tensor([1, 1]), indices, 2, 1, 2, *extra_args)
+        if fn_name.startswith("sgmv")
+        else (inputs, weights, output, indices, *extra_args)
+    )
+    with pytest.raises(ValueError, match=err_match):
+        fn(*args)
+
+
+@pytest.mark.parametrize(
+    ("y_cols", "b_rows", "packed_b_cols", "slices"),
+    [
+        (32, 16, None, [16]),
+        (32, 16, 16, [16]),
+        (16, 8, None, [16]),
+        (1, 1, None, [1]),
+        (1, 1, 1, [1]),
+        (20, 16, 20, [16, 4]),
+    ],
+)
+def test_try_lora_linear_triton_rejects_padded_and_narrow_slice_layouts(
+    y_cols: int, b_rows: int, packed_b_cols: int | None, slices: list[int]
+) -> None:
+    wrapper = SimpleNamespace(_single_lora_mask=torch.ones((2, 1), dtype=torch.bfloat16), _lora_triton_workspaces={})
+    x = torch.ones((2, 32), dtype=torch.bfloat16)
+    y = torch.zeros((2, y_cols), dtype=torch.bfloat16)
+    a = [torch.ones((1, 1, 16, 32), dtype=torch.bfloat16) for _ in slices]
+    b = [torch.ones((1, 1, s if len(slices) > 1 else b_rows, 16), dtype=torch.bfloat16) for s in slices]
+    total_rank = 16 * len(slices)
+    packed_a = torch.ones((1, 1, total_rank, 32), dtype=torch.bfloat16) if len(slices) > 1 else None
+    packed_b = (
+        torch.ones((1, 1, total_rank, packed_b_cols), dtype=torch.bfloat16) if packed_b_cols is not None else None
+    )
+    with (
+        patch.object(lora_ops, "_HAS_TRITON", True),
+        patch.object(lora_ops, "_lora_is_capturing", return_value=True),
+        patch.object(lora_ops, "_lora_shrink_splitk_kernel", MagicMock(), create=True) as shrink_k,
+        patch.object(lora_ops, "_lora_expand_kernel", MagicMock(), create=True) as expand_k,
+        patch.object(lora_ops, "_lora_expand_sliced_kernel", MagicMock(), create=True) as sliced_k,
+    ):
+        assert lora_ops._try_lora_linear_triton(wrapper, y, x, a, b, 1.0, slices, packed_a, packed_b) is False
+    shrink_k.__getitem__.assert_not_called()
+    expand_k.__getitem__.assert_not_called()
+    sliced_k.__getitem__.assert_not_called()

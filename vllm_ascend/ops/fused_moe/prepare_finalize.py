@@ -180,6 +180,15 @@ class PrepareAndFinalizeWithAll2All(PrepareAndFinalize):
 
                 hidden_states = split_hidden_states[self.tp_rank]
                 router_logits = split_router_logits[self.tp_rank]
+        elif self.lora_context is not None:
+            prepare_lora_indices(
+                self.lora_context,
+                num_tokens=hidden_states.shape[0],
+                pad_size=0,
+                tp_size=self.tp_size,
+                tp_rank=self.tp_rank,
+                already_sharded=True,
+            )
 
         return MoEPrepareOutput(
             hidden_states=hidden_states,
@@ -523,20 +532,21 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
         self, hidden_states: torch.Tensor, router_logits: torch.Tensor, quant_type=QuantType.NONE
     ) -> MoEPrepareOutput:
         pertoken_scale = None
-        if quant_type == QuantType.W8A8:
-            hidden_states, pertoken_scale = torch_npu.npu_dynamic_quant(hidden_states)
-        elif quant_type in (QuantType.W8A8MXFP, QuantType.W4A8MXFP):
-            hidden_states, pertoken_scale = torch_npu.npu_dynamic_mx_quant(
-                hidden_states,
-                dst_type=torch.float8_e4m3fn,
-                scale_alg=self.dynamic_mx_quant_scale_alg,
-            )
-        elif quant_type == QuantType.W4A4MXFP:
-            hidden_states, pertoken_scale = torch_npu.npu_dynamic_mx_quant(
-                hidden_states,
-                dst_type=torch_npu.float4_e2m1fn_x2,
-                round_mode="round",
-            )
+        if self.lora_context is None:
+            if quant_type == QuantType.W8A8:
+                hidden_states, pertoken_scale = torch_npu.npu_dynamic_quant(hidden_states)
+            elif quant_type in (QuantType.W8A8MXFP, QuantType.W4A8MXFP):
+                hidden_states, pertoken_scale = torch_npu.npu_dynamic_mx_quant(
+                    hidden_states,
+                    dst_type=torch.float8_e4m3fn,
+                    scale_alg=self.dynamic_mx_quant_scale_alg,
+                )
+            elif quant_type == QuantType.W4A4MXFP:
+                hidden_states, pertoken_scale = torch_npu.npu_dynamic_mx_quant(
+                    hidden_states,
+                    dst_type=torch_npu.float4_e2m1fn_x2,
+                    round_mode="round",
+                )
 
         hidden_states = torch.ops.vllm.maybe_all_gather_and_maybe_unpad(hidden_states)
         router_logits = torch.ops.vllm.maybe_all_gather_and_maybe_unpad(router_logits)
