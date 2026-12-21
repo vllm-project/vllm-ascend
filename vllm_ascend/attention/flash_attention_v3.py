@@ -4,17 +4,15 @@
 """Dense Ascend attention using flash-attention-npu's device-side FA3 tiling."""
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, ClassVar, cast
+from typing import ClassVar
 
 import torch
-import torch.distributed as dist
 import vllm.envs as envs_vllm
 from flash_attn_npu_3 import (  # type: ignore[import-not-found,import-untyped]
     flash_attn_with_kvcache,
     get_scheduler_metadata,
 )
 from vllm.config import CUDAGraphMode, VllmConfig, get_current_vllm_config_or_none
-from vllm.distributed import get_tp_group, model_parallel_is_initialized
 from vllm.logger import logger
 from vllm.v1.attention.backend import (
     AttentionBackend,
@@ -40,9 +38,6 @@ from vllm_ascend.attention.utils import (
 )
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
-
-if TYPE_CHECKING:
-    from vllm_ascend.patch.worker.patch_distributed import GroupCoordinatorPatch
 
 
 def _get_window_size(sliding_window: int | None, causal: bool) -> tuple[int, int]:
@@ -142,25 +137,12 @@ class AscendFlashAttentionMetadata(AttentionMetadata):
 _FA3_WARMUP_KEYS: set[tuple] = set()
 
 
-def _ensure_fa3_tp_communicator(device: torch.device) -> None:
-    if not (dist.is_available() and dist.is_initialized() and model_parallel_is_initialized()):
-        return
-    tp_group = get_tp_group()
-    if tp_group.world_size <= 1:
-        return
-
-    device_id = device.index if device.index is not None else torch.npu.current_device()
-    cast("GroupCoordinatorPatch", tp_group).ensure_device_barrier(device_id)
-
-
 def _initialize_fa3_scheduler(device: torch.device, scheduler_specs: set[tuple], block_size: int) -> None:
     """Initialize generic FA3 registration on the caller-validated NPU device.
 
     Registration belongs to the FA3 backend, irrespective of the model or
     speculative method. The constructor owns config and device eligibility.
     """
-    # Initialize HCCL before FA3 tiling to avoid AICPU error 0x2a on A2 (#25395).
-    _ensure_fa3_tp_communicator(device)
     key = (device.index, frozenset(scheduler_specs), block_size)
     if key in _FA3_WARMUP_KEYS:
         return

@@ -10,7 +10,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace as NS
-from typing import Any, cast
+from typing import Any
 from unittest.mock import Mock, patch
 
 import pytest
@@ -42,10 +42,8 @@ def test_fa3_scheduler_registration_completes_before_runtime(fa3, monkeypatch, d
     monkeypatch.setitem(namespace, "torch", fake_torch)
     monkeypatch.setitem(namespace, "get_scheduler_metadata", scheduler)
     monkeypatch.setitem(namespace, "logger", NS(info=Mock()))
-    barrier = fa3.get_tp_group.return_value.ensure_device_barrier
-    barrier.side_effect = lambda device_id: events.append("barrier")
     fa3._initialize_fa3_scheduler(device, specs, 128)
-    assert events == ["barrier", "synchronize", "scheduler", "synchronize"]
+    assert events == ["synchronize", "scheduler", "synchronize"]
     args = scheduler.call_args.kwargs
     assert args["batch_size"] == 1 and args["page_size"] == 128
     assert args["num_heads_q"] == 32 and args["num_heads_kv"] == 4
@@ -59,18 +57,6 @@ def test_fa3_scheduler_registration_completes_before_runtime(fa3, monkeypatch, d
     # A different device must complete its own registration.
     fa3._initialize_fa3_scheduler(NS(type="npu", index=1), specs, 128)
     assert scheduler.call_count == 2 and sync.call_count == 4
-    fa3._initialize_fa3_scheduler(device, specs, 256)
-    barrier.reset_mock()
-    fa3._initialize_fa3_scheduler(device, specs, 128)
-    barrier.assert_called_once_with(0)
-    assert scheduler.call_count == 3
-
-
-def test_fa3_tp_barrier_skips_single_rank(fa3):
-    group = fa3.get_tp_group.return_value
-    group.world_size = 1
-    fa3._ensure_fa3_tp_communicator(NS(index=0))
-    group.ensure_device_barrier.assert_not_called()
 
 
 def test_fa3_initialization_failure_is_not_cached(fa3, monkeypatch):
@@ -308,10 +294,6 @@ def fa3(monkeypatch):
         "get_scheduler_metadata": Mock(),
         "get_current_vllm_config_or_none": lambda: None,
         "_FA3_WARMUP_KEYS": set(),
-        "cast": cast,
-        "dist": NS(is_available=lambda: True, is_initialized=lambda: True),
-        "model_parallel_is_initialized": lambda: True,
-        "get_tp_group": Mock(return_value=NS(world_size=2, ensure_device_barrier=Mock())),
         "flash_attn_with_kvcache": Mock(),
         "envs_vllm": NS(VLLM_KV_CACHE_LAYOUT="NHD"),
         "DeviceOperator": NS(reshape_and_cache=Mock()),
@@ -329,7 +311,6 @@ def fa3(monkeypatch):
     names = {
         "_get_window_size",
         "_uses_hnd_kv_cache",
-        "_ensure_fa3_tp_communicator",
         "_initialize_fa3_scheduler",
         "AscendFlashAttentionBackend",
         "AscendFlashAttentionMetadata",

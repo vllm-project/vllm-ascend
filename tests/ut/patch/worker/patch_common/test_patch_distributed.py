@@ -324,6 +324,9 @@ def test_same_hccl_group_reuses_device_pg_once(module_env):
     assert len(hccl_calls) == 1
     assert len(gloo_calls) == 2
     assert first.device_group is second.device_group
+    module_env.module.torch.distributed.barrier.assert_called_once_with(
+        group=first.device_group, device_ids=[first.device]
+    )
 
 
 def test_same_hccl_group_reuses_with_realistic_options_object(module_env):
@@ -602,6 +605,8 @@ def test_hccl_sleep_destroy_and_restore_shared_group(module_env):
     )
     original_device_group = group.device_group
     original_communicator = group.device_communicator
+    barrier = module_env.module.torch.distributed.barrier
+    barrier.assert_called_once_with(group=original_device_group, device_ids=[group.device])
 
     assert len(_calls_with_backend(module_env, "hccl")) == 1
 
@@ -623,26 +628,14 @@ def test_hccl_sleep_destroy_and_restore_shared_group(module_env):
     assert group.device == "npu:0"
 
     assert group.restore_hccl() is False
-    module_env.module.torch.distributed.barrier.assert_not_called()
-
-
-def test_device_barrier_retries_and_replays_once_on_restore(module_env):
-    group = _make_group(module_env, group_ranks=[[0, 1]], group_name="tp")
-    barrier = module_env.module.torch.distributed.barrier
-    barrier.side_effect = [RuntimeError("failed"), None, None]
-    with pytest.raises(RuntimeError, match="failed"):
-        group.ensure_device_barrier(0)
-    group.ensure_device_barrier(0)
-    group.ensure_device_barrier(0)
     assert barrier.call_count == 2
-    barrier.assert_called_with(group=group.device_group, device_ids=[0])
+    barrier.assert_called_with(group=group.device_group, device_ids=[group.device])
 
-    group.destroy_hccl()
-    assert group.restore_hccl()
-    barrier.assert_called_with(group=group.device_group, device_ids=[0])
-    assert not group.restore_hccl()
-    group.ensure_device_barrier(0)
-    assert barrier.call_count == 3
+
+@pytest.mark.parametrize("name, ranks, backend", [("tp", [0], "hccl"), ("dp", [0, 1], "hccl"), ("tp", [0, 1], "nccl")])
+def test_skip_device_barrier_outside_hccl_tp(module_env, name, ranks, backend):
+    _make_group(module_env, group_ranks=[ranks], group_name=name, backend=backend)
+    module_env.module.torch.distributed.barrier.assert_not_called()
 
 
 def test_non_hccl_destroy_path_destroys_device_group_directly(module_env):
