@@ -704,6 +704,7 @@ class AscendConfig:
             "sfa_dcp_force_tmajor_restore": false,
             "enable_force_eplb": false,
             "force_eplb_peak_to_mean": 1.0,
+            "dsv41_pcp_prefill_max_inflight_layers": 0,
             "enable_pcp_o_proj_weight_sharding": true,
             "enable_pcp_embedding_lmhead_weight_sharding": true,
             "mix_placement": false,
@@ -842,6 +843,9 @@ class AscendConfig:
     sfa_dcp_force_tmajor_restore: bool = False
     enable_force_eplb: bool = False
     force_eplb_peak_to_mean: float = Field(default=1.0, strict=True, ge=1.0, allow_inf_nan=False)
+    # Cap host submission of eager DeepSeek-V4.1 PCP prefill attention layers.
+    # Zero disables the window (default).
+    dsv41_pcp_prefill_max_inflight_layers: int = Field(default=0, ge=0, strict=True)
     enable_pcp_o_proj_weight_sharding: bool = True
     enable_pcp_embedding_lmhead_weight_sharding: bool = True
     mix_placement: bool = False

@@ -80,6 +80,7 @@ from vllm_ascend.ascend_config import (
     is_deepgemm_mega_moe_requested,
 )
 from vllm_ascend.ascend_forward_context import MoECommType, select_moe_comm_method
+from vllm_ascend.attention.context_parallel.prefill_layer_window import PrefillLayerWindow
 from vllm_ascend.attention.dsa_v1 import AscendDSAImpl, OProjBufferPool
 from vllm_ascend.attention.dsa_v41 import (
     DeepseekV41CacheLayer,
@@ -670,14 +671,26 @@ class DeepseekV41Topology:
 
 
 class DeepseekV41SharedAttentionState:
-    """Per-forward handoff between index sources and their consumer layers."""
+    """Shared indexer buffers and prefill submission state for the target model."""
 
-    def __init__(self, topk_indices, candidates, candidate_lengths=None, topk_lengths=None):
+    def __init__(
+        self,
+        topk_indices,
+        candidates,
+        candidate_lengths=None,
+        topk_lengths=None,
+        *,
+        prefill_max_inflight_layers: int = 0,
+    ):
         self.flashmla_c1_plan = None
         self.topk_indices = topk_indices
         self.candidates = candidates
         self.candidate_lengths = candidate_lengths
         self.topk_lengths = topk_lengths
+        # All attention layers share the window, including the bounded replay tail.
+        self.prefill_layer_window = (
+            PrefillLayerWindow(prefill_max_inflight_layers) if prefill_max_inflight_layers else None
+        )
         self.flashmla_prefill_epoch = object()
         self.flashmla_prefill_last_group: tuple | None = None
         self.flashmla_prefill_plans: dict[tuple, PrefillPlan] = {}
@@ -1547,6 +1560,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
             candidate_buffer,
             candidate_lengths,
             topk_lengths,
+            prefill_max_inflight_layers=get_ascend_config().dsv41_pcp_prefill_max_inflight_layers,
         )
         for layer in self.layers:
             if isinstance(layer, DeepseekV41DecoderLayer):
