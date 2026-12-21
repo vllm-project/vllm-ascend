@@ -349,7 +349,7 @@ def _resolve_configured_watermark(layer: Any) -> int:
         return max(1, min(16, int(layer_wm)))
     try:
         cfg = get_ascend_config()
-        val = getattr(cfg, "kda_ag_verify_oproj_commit_watermark", _DEFAULT_COMMIT_WATERMARK)
+        val = getattr(cfg, "megakdn_commit_watermark", _DEFAULT_COMMIT_WATERMARK)
         return max(1, min(16, int(val)))
     except Exception:
         return _DEFAULT_COMMIT_WATERMARK
@@ -361,15 +361,15 @@ def initialize_prepared(model: torch.nn.Module) -> Any | None:
     Must be invoked after weight loading / quant postprocessing (and N26 init, if enabled) and
     before any ACLGraph capture.
     """
-    layers = [m for m in model.modules() if getattr(m, "_use_kda_ag_verify_oproj", False)]
+    layers = [m for m in model.modules() if getattr(m, "_use_megakdn", False)]
     if not layers:
         return None
 
     try:
-        from flashinfer.glm import glm_kda_ag_verify_oproj as mega_op
+        from flashinfer.glm import megakdn as mega_op
     except Exception as exc:
         logger.warning_once(
-            "enable_kda_ag_verify_oproj requested but flashinfer.glm.glm_kda_ag_verify_oproj "
+            "enable_megakdn requested but flashinfer.glm.megakdn "
             "is unavailable (%s); falling back to standard KDA path.",
             exc,
         )
@@ -406,10 +406,10 @@ def initialize_prepared(model: torch.nn.Module) -> Any | None:
     eff_wm = 1
     for m in layers:
         if getattr(m, "projection_tp", None) is None or m.projection_tp.group is not group:
-            raise RuntimeError("MegaKDA requires a common QKV TP8 group across all eligible layers")
-        binding = KdaAgVerifyOprojBinding.prepare(m, comm_ctx=ctx, warmup=False)
+            raise RuntimeError("MegaKDN requires a common QKV TP8 group across all eligible layers")
+        binding = MegaKdnBinding.prepare(m, comm_ctx=ctx, warmup=False)
         if binding is not None:
-            m._kda_ag_verify_oproj = binding
+            m._megakdn = binding
             eff_wm = binding.effective_commit_watermark
             bound += 1
 
@@ -418,7 +418,7 @@ def initialize_prepared(model: torch.nn.Module) -> Any | None:
     if callable(getattr(group, "barrier", None)):
         group.barrier()
     logger.info(
-        "MEGAKDA_READY rank=%d layers=%d/%d FP32-replay CEIL P0-prefetch watermark=%d",
+        "MEGAKDN_READY rank=%d layers=%d/%d FP32-replay CEIL P0-prefetch watermark=%d",
         rank,
         bound,
         len(layers),
@@ -428,7 +428,7 @@ def initialize_prepared(model: torch.nn.Module) -> Any | None:
 
 
 def shutdown_prepared(comm_ctx: Any | None) -> None:
-    """Release shared MegaKDA SHMEM workspace cleanly before tearing down N26/process groups."""
+    """Release shared MegaKDN SHMEM workspace cleanly before tearing down N26/process groups."""
     if comm_ctx is None:
         return
     if hasattr(torch, "npu") and torch.npu.is_available():
@@ -448,8 +448,8 @@ def shutdown_prepared(comm_ctx: Any | None) -> None:
         pass
 
 
-class KdaAgVerifyOprojBinding:
-    """Per-layer binding for ``flashinfer.glm.glm_kda_ag_verify_oproj`` on Ascend 950."""
+class MegaKdnBinding:
+    """Per-layer binding for ``flashinfer.glm.megakdn`` on Ascend 950."""
 
     def __init__(
         self,
@@ -500,16 +500,16 @@ class KdaAgVerifyOprojBinding:
         comm_ctx: Any | None = None,
         warmup: bool = True,
         commit_watermark: int | None = None,
-    ) -> KdaAgVerifyOprojBinding | None:
-        """Bind flashinfer.glm.glm_kda_ag_verify_oproj and pack 4880-aligned MXFP8 weights once after loading."""
+    ) -> MegaKdnBinding | None:
+        """Bind flashinfer.glm.megakdn and pack 4880-aligned MXFP8 weights once after loading."""
         projection_tp = getattr(layer, "projection_tp", None)
         if projection_tp is None or projection_tp.group is None or projection_tp.size != _EXPECTED_WORLD_SIZE:
             return None
         try:
-            from flashinfer.glm import glm_kda_ag_verify_oproj as mega_op
+            from flashinfer.glm import megakdn as mega_op
         except Exception as exc:
             logger.warning_once(
-                "enable_kda_ag_verify_oproj requested but flashinfer.glm.glm_kda_ag_verify_oproj "
+                "enable_megakdn requested but flashinfer.glm.megakdn "
                 "is unavailable (%s); falling back to standard KDA path.",
                 exc,
             )
@@ -521,7 +521,7 @@ class KdaAgVerifyOprojBinding:
         comm_ctx_cls = getattr(mega_op, "comm_context_cls", None)
         if in_pack_fn is None or o_pack_fn is None or comm_ctx_cls is None:
             logger.warning_once(
-                "flashinfer.glm.glm_kda_ag_verify_oproj missing weight packers or comm_context_cls; "
+                "flashinfer.glm.megakdn missing weight packers or comm_context_cls; "
                 "falling back to standard KDA path."
             )
             return None
@@ -544,7 +544,7 @@ class KdaAgVerifyOprojBinding:
         w_gb = _extract_bf16_linear_weight(layer.g_b_proj, _EXPECTED_HEADS * _EXPECTED_HEAD_DIM, _EXPECTED_HEAD_DIM)
         if in_packed is None or o_packed is None or w_fb is None or w_gb is None:
             logger.warning_once(
-                "enable_kda_ag_verify_oproj requires MXFP8 in_proj/o_proj [4876,7168]/[7168,12288] "
+                "enable_megakdn requires MXFP8 in_proj/o_proj [4876,7168]/[7168,12288] "
                 "and BF16 f_b_proj/g_b_proj [12288,128]; falling back to standard KDA path."
             )
             return None
@@ -555,7 +555,7 @@ class KdaAgVerifyOprojBinding:
             for attr in ("correction", "decay_cache", "normalized_key_cache")
         ):
             logger.warning_once(
-                "enable_kda_ag_verify_oproj requires FP32 correction/decay_cache/normalized_key_cache; "
+                "enable_megakdn requires FP32 correction/decay_cache/normalized_key_cache; "
                 "falling back to standard KDA path."
             )
             return None
@@ -563,7 +563,7 @@ class KdaAgVerifyOprojBinding:
         record_window = int(records.correction.shape[2])
         if not (1 <= record_window <= _MAX_RECORD_WINDOW):
             logger.warning_once(
-                "enable_kda_ag_verify_oproj requires record window in [1, %d], got %d; "
+                "enable_megakdn requires record window in [1, %d], got %d; "
                 "falling back to standard KDA path.",
                 _MAX_RECORD_WINDOW,
                 record_window,
@@ -589,7 +589,7 @@ class KdaAgVerifyOprojBinding:
                     runner_fn().warmup(comm_ctx, channel_first=bool(getattr(layer, "_conv_state_dim_first", False)))
         except Exception as exc:
             logger.warning_once(
-                "Failed to initialize SHMEM KdaMegaCommContext for glm_kda_ag_verify_oproj (%s); "
+                "Failed to initialize SHMEM MegaKdnCommContext for megakdn (%s); "
                 "falling back to standard KDA path.",
                 exc,
             )
@@ -824,7 +824,7 @@ class KdaAgVerifyOprojBinding:
             wm_tensor = self.commit_watermark
 
         logger.info_once(
-            "MEGAKDA_CAPTURE rows=%d batch=%d watermark=%d",
+            "MEGAKDN_CAPTURE rows=%d batch=%d watermark=%d",
             padded_hidden.shape[0],
             num_spec_decodes,
             self.effective_commit_watermark,

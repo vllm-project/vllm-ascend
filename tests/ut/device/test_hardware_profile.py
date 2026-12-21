@@ -130,7 +130,7 @@ _EXPECTED_CAPABILITIES = {
             HardwareCapability.ENGRAM_UNROTATED_GATE,
             HardwareCapability.ENGRAM_MXFP8,
             HardwareCapability.DEEPGEMM_MEGA_MHC,
-            HardwareCapability.KDA_AG_VERIFY_OPROJ,
+            HardwareCapability.MEGAKDN,
             HardwareCapability.DYNAMIC_MX_QUANT_FUSION,
             HardwareCapability.DYNAMIC_MX_QUANT_SCALE_ALG_ONE,
             HardwareCapability.FLA_GDN_PREFILL,

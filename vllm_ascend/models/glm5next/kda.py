@@ -562,9 +562,9 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         self._conv_state_dim_first = is_conv_state_dim_first()
         # Only piecewise capture needs a stable output address across the eager break.
         self._needs_output_buffer = compilation_config.cudagraph_mode.has_piecewise_cudagraphs()
-        self._kda_ag_verify_oproj = None
-        self._use_kda_ag_verify_oproj = bool(
-            get_ascend_config().enable_kda_ag_verify_oproj
+        self._megakdn = None
+        self._use_megakdn = bool(
+            get_ascend_config().enable_megakdn
             and self.use_recoverssm
             and self.recoverssm_records is not None
             and self.recoverssm_records.decay_cache.dtype == torch.float32
@@ -579,7 +579,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             and self.conv_size == 4
             and 1 <= self.num_spec <= 7
             and vllm_config.lora_config is None
-            and get_current_hardware_profile().supports(HardwareCapability.KDA_AG_VERIFY_OPROJ)
+            and get_current_hardware_profile().supports(HardwareCapability.MEGAKDN)
         )
 
     @torch.inference_mode()
@@ -602,12 +602,12 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             self._merged_conv_weight = merged
         else:
             self._merged_conv_weight.copy_(merged)
-        if self._kda_ag_verify_oproj is not None:
+        if self._megakdn is not None:
             # Refresh packed weights in place on weight refits while keeping the shared SHMEM context.
-            from vllm_ascend.models.glm5next.kda_ag_verify_oproj import KdaAgVerifyOprojBinding
+            from vllm_ascend.models.glm5next.megakdn import MegaKdnBinding
 
-            self._kda_ag_verify_oproj = KdaAgVerifyOprojBinding.prepare(
-                self, comm_ctx=self._kda_ag_verify_oproj.comm_ctx, warmup=False
+            self._megakdn = MegaKdnBinding.prepare(
+                self, comm_ctx=self._megakdn.comm_ctx, warmup=False
             )
 
     def _dt_bias_weight_loader(self, param, loaded_weight):
@@ -710,15 +710,15 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             hidden_states = self.pcp_group.all_gather(hidden_states, dim=0)[pcp_context.hidden_restore_idx]
         if (
             not gather_pcp_tokens
-            and self._kda_ag_verify_oproj is not None
-            and self._kda_ag_verify_oproj.can_run(self, hidden_states, attn_metadata)
+            and self._megakdn is not None
+            and self._megakdn.can_run(self, hidden_states, attn_metadata)
         ):
             wait_for_kv_layer_from_connector(self.prefix)
-            result = self._kda_ag_verify_oproj.run(self, hidden_states, attn_metadata, output_buffer)
+            result = self._megakdn.run(self, hidden_states, attn_metadata, output_buffer)
             maybe_save_kv_layer_to_connector(self.prefix, [])
             return result
-        if self._kda_ag_verify_oproj is not None:
-            self._kda_ag_verify_oproj.maybe_flush_before_fallback(self, attn_metadata)
+        if self._megakdn is not None:
+            self._megakdn.maybe_flush_before_fallback(self, attn_metadata)
         if self.projection_tp is not None:
             projections = self.projection_tp.project(self, hidden_states)
             if projections is None:

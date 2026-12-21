@@ -10,9 +10,9 @@ from types import SimpleNamespace
 
 import torch
 
-from vllm_ascend.models.glm5next import kda_ag_verify_oproj as mega_mod
-from vllm_ascend.models.glm5next.kda_ag_verify_oproj import (
-    KdaAgVerifyOprojBinding,
+from vllm_ascend.models.glm5next import megakdn as mega_mod
+from vllm_ascend.models.glm5next.megakdn import (
+    MegaKdnBinding,
     WatermarkPendingTracker,
     _extract_bf16_linear_weight,
     _extract_mxfp8_weight_and_scale,
@@ -64,8 +64,8 @@ def _make_fake_layer(
     if group is None:
         group = SimpleNamespace(rank_in_group=3, barrier=lambda: None, broadcast_object=lambda obj, src=0: obj)
     return SimpleNamespace(
-        _use_kda_ag_verify_oproj=True,
-        _kda_ag_verify_oproj=None,
+        _use_megakdn=True,
+        _megakdn=None,
         _kda_commit_watermark=commit_watermark,
         num_spec=num_spec,
         projection_tp=SimpleNamespace(size=8, group=group),
@@ -192,7 +192,7 @@ def test_lifecycle_admission_watermark_and_run(monkeypatch):
 
     fake_flashinfer = types.ModuleType("flashinfer")
     fake_glm = types.ModuleType("flashinfer.glm")
-    fake_glm.glm_kda_ag_verify_oproj = fake_mega_op
+    fake_glm.megakdn = fake_mega_op
     fake_flashinfer.glm = fake_glm
     monkeypatch.setitem(sys.modules, "flashinfer", fake_flashinfer)
     monkeypatch.setitem(sys.modules, "flashinfer.glm", fake_glm)
@@ -207,8 +207,8 @@ def test_lifecycle_admission_watermark_and_run(monkeypatch):
 
     ctx = initialize_prepared(fake_model)
     assert ctx is not None
-    assert layer1._kda_ag_verify_oproj is not None and layer2._kda_ag_verify_oproj is not None
-    b1, b2 = layer1._kda_ag_verify_oproj, layer2._kda_ag_verify_oproj
+    assert layer1._megakdn is not None and layer2._megakdn is not None
+    b1, b2 = layer1._megakdn, layer2._megakdn
     assert b1.comm_ctx is ctx and b2.comm_ctx is ctx
     assert b1.effective_commit_watermark == 12
     assert b2.effective_commit_watermark == 1
@@ -221,8 +221,8 @@ def test_lifecycle_admission_watermark_and_run(monkeypatch):
     assert b1.s_o.data_ptr() == layer1.o_proj.weight_scale.data_ptr()
 
     # Reject BF16 decay_cache/normalized_key_cache and oversized record_window > 24 at prepare time.
-    assert KdaAgVerifyOprojBinding.prepare(_make_fake_layer(verify_dtype=torch.bfloat16), comm_ctx=ctx, warmup=False) is None
-    assert KdaAgVerifyOprojBinding.prepare(_make_fake_layer(record_window=25), comm_ctx=ctx, warmup=False) is None
+    assert MegaKdnBinding.prepare(_make_fake_layer(verify_dtype=torch.bfloat16), comm_ctx=ctx, warmup=False) is None
+    assert MegaKdnBinding.prepare(_make_fake_layer(record_window=25), comm_ctx=ctx, warmup=False) is None
 
     hidden = torch.randn((12, 7168), dtype=torch.bfloat16)
     meta_eager = _make_metadata(deferred=False)
@@ -351,7 +351,7 @@ def test_prepare_and_run_detach_requires_grad_parameters(monkeypatch):
 
     fake_flashinfer = types.ModuleType("flashinfer")
     fake_glm = types.ModuleType("flashinfer.glm")
-    fake_glm.glm_kda_ag_verify_oproj = fake_mega_op
+    fake_glm.megakdn = fake_mega_op
     fake_flashinfer.glm = fake_glm
     monkeypatch.setitem(sys.modules, "flashinfer", fake_flashinfer)
     monkeypatch.setitem(sys.modules, "flashinfer.glm", fake_glm)
@@ -367,7 +367,7 @@ def test_prepare_and_run_detach_requires_grad_parameters(monkeypatch):
     # Views on leaf requires_grad=True parameters retain requires_grad even under inference_mode;
     # prepare() and run() must detach them so CATLASS DLPack export never raises BufferError.
     with torch.inference_mode():
-        binding = KdaAgVerifyOprojBinding.prepare(layer, comm_ctx=object(), warmup=False)
+        binding = MegaKdnBinding.prepare(layer, comm_ctx=object(), warmup=False)
         assert binding is not None
         for tensor in (
             binding.a_log,

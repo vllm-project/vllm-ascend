@@ -167,7 +167,7 @@ class HardwareCapability(Enum):
     # GLM RecoverSSM can use the Triton chunked verification path.
     KDA_CHUNKED_VERIFY = auto()
     # GLM A5 8-rank fused DynamicMxQuant + AG + in_proj + A2A + Verify + o_proj.
-    KDA_AG_VERIFY_OPROJ = auto()
+    MEGAKDN = auto()
     # Native sparse indexer ABI with INT8 Q/K, FP16 scales and FP32 scores.
     NATIVE_INT8_SPARSE = auto()
     # Reserve host CPUs for interrupt handling when constructing worker CPU pools.
@@ -580,7 +580,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.ENGRAM_UNROTATED_GATE,
                     HardwareCapability.ENGRAM_MXFP8,
                     HardwareCapability.DEEPGEMM_MEGA_MHC,
-                    HardwareCapability.KDA_AG_VERIFY_OPROJ,
+                    HardwareCapability.MEGAKDN,
                     HardwareCapability.KIMI_DECODE_FUSED_OPS,
                     HardwareCapability.DYNAMIC_MX_QUANT_FUSION,
                     HardwareCapability.DYNAMIC_MX_QUANT_SCALE_ALG_ONE,
