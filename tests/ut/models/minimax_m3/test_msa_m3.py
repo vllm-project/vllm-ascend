@@ -747,7 +747,6 @@ def test_a3_int8_prefill_keeps_native_dispatch(monkeypatch, mock_union_ops):
     assert native.call_args.args[1] is cache and native.call_args.args[2] is indices
 
     monkeypatch.setattr(msa_m3_module, "_USE_ASCENDC_INDEX_SCORE_PREFILL", True)
-    monkeypatch.setattr(msa_m3_module, "_can_use_index_score_topk_fusion", lambda topk, *, use_v2=False: use_v2)
     valid_counts = (indices >= 0).sum(-1, dtype=torch.int32)
     with patch.object(msa_m3_module, "_minimax_m3_sparse_attn_gbsa") as gbsa:
         impl.forward(layer, query, cache, (None, (indices, valid_counts), None), output)
@@ -782,7 +781,6 @@ def test_fp8_fallback_without_union_reuses_only_fused_topk(monkeypatch, mock_gbs
         msa_m3_module, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5)
     )
     monkeypatch.setattr(msa_m3_module, "_USE_ASCENDC_INDEX_SCORE_PREFILL", True)
-    monkeypatch.setattr(msa_m3_module, "_can_use_index_score_topk_fusion", lambda topk, **_: topk == 16)
     impl = AscendMiniMaxM3SparseImpl(
         16, 128, 0.5, 1, "fp8", topk_blocks=16, sparse_block_size=128, main_kv_cache_format="fp8_fallback"
     )

@@ -1669,7 +1669,6 @@ class AscendMiniMaxM3SparseImpl(AttentionImplBase[AscendMiniMaxM3SparseMetadata]
             elif (
                 (self.main_kv_cache_format == "fp8_fallback" or self.kv_cache_dtype == "int8")
                 and _USE_ASCENDC_INDEX_SCORE_PREFILL
-                and _can_use_index_score_topk_fusion(self.topk_blocks, use_v2=self.kv_cache_dtype == "int8")
                 and prefill_counts is not None
                 and prefill_topk.shape == (1, num_tokens - num_decode_tokens, self.topk_blocks)
                 and prefill_topk.dtype == torch.int32
