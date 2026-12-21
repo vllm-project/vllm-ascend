@@ -364,6 +364,8 @@ class HardwareProfile:
     requires_2d_nz_linear_input: bool = False
     # The MemCache KV pool must own its capacity in a separate LocalService.
     memcache_requires_standalone: bool = False
+    # Default for the D2RH reader only. Explicit allocator settings take precedence.
+    d2rh_expandable_segments: bool = True
     # A5 uses mixed softmax for compatibility with CANN GBSA packages that
     # reject BF16 precision 0. A3 retains FP32 online softmax.
     minimax_m3_gbsa_bf16_softmax_precision: int = 0
@@ -456,6 +458,8 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
     {
         AscendDeviceType.A2: HardwareProfile(
             _device_type=AscendDeviceType.A2,
+            # An HCCS host-read timeout can leave expandable mappings busy at teardown.
+            d2rh_expandable_segments=False,
             flash_attn_npu_3_models=frozenset({FlashAttentionNpu3Model.MINIMAX, FlashAttentionNpu3Model.QWEN}),
             attention_backend_family=AttentionBackendFamily.STANDARD,
             cpu_binding_mode=CPUBindingMode.TOPO_AFFINITY,

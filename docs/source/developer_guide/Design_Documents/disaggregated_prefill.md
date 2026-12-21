@@ -199,6 +199,19 @@ To enable this mode, set `"kv_connector": "MooncakeD2RHConnectorV1"` in
 settings consistent with the deployment and reserve enough host memory on D
 for staging.
 
+D2RH host cache reuse requires the full identity of the tokens written by
+P. A token-only tail cannot identify a new image or prompt embedding.
+D transfers these pages without reuse. The same rule applies when
+`d2rh_host_cache_hash_source=decode`. To check short-image requests,
+compare sequential and concurrent outputs against local decode using
+different images with the same prompt length below one block. Check
+the `D2RH_HOST_CACHE` log for zero hits on each distinct image.
+
+Run P and D in separate processes. On Atlas A2, the D2RH decode consumer
+defaults to `expandable_segments:False` to avoid an allocator unmap failure
+after an HCCS host-read timeout. Explicit `PYTORCH_NPU_ALLOC_CONF` settings
+for expandable segments take precedence. The prefill default is unchanged.
+
 For startup scripts and a proxy example, see
 [D2RH Deployment on Atlas 850E SuperPoD (Air-Cooled) (UBoE)](../../tutorials/features/pd_disaggregation_mooncake_multi_node.md#d2rh-deployment-on-atlas-850e-superpod-air-cooled-uboe).
 

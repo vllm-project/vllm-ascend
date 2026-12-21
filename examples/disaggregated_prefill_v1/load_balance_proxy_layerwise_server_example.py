@@ -242,6 +242,28 @@ class IncompleteNonStreamResponseError(RuntimeError):
     """Raised when a non-streaming decode backend ends its response without a
     complete JSON document (empty, sentinel-only or truncated body)."""
 
+    code = "decode_backend_incomplete"
+
+
+class InvalidDecodeUsageError(RuntimeError):
+    code = "decode_backend_invalid_usage"
+
+
+def _decode_completion_tokens(usage: object) -> int | None:
+    """Validate decoder counters before forwarding usage or computing a retry budget."""
+    if usage is None:
+        return None
+    if not isinstance(usage, dict):
+        raise InvalidDecodeUsageError("Decode backend returned invalid usage")
+    for name in ("prompt_tokens", "total_tokens", "completion_tokens"):
+        count = usage.get(name, 0)
+        if name == "completion_tokens" and count is None:
+            continue
+        # JSON booleans are Python integers but cannot represent token counts.
+        if type(count) is not int or count < 0:
+            raise InvalidDecodeUsageError(f"Decode backend returned invalid usage.{name}")
+    return usage.get("completion_tokens")
+
 
 # Add uvloop for faster event loop if available
 try:
@@ -784,14 +806,13 @@ async def _handle_completions(api: str, request: Request):
         # Record request info for recompute
         stream_flag = bool(req_data.get("stream", False))
         chat_flag = "messages" in req_data
-        # A streaming frame may carry several tokens (--stream-interval > 1),
-        # while the non-streaming count comes from usage.completion_tokens, so
-        # the unit is spelled out in the log field name.
-        completion_count = "completion_frames" if stream_flag else "completion_tokens"
         messages = req_data.get("messages")
         origin_prompt = messages[0].get("content") if messages else req_data.get("prompt")
-        # vLLM CompletionRequest uses 16 for both omitted and null max_tokens.
-        origin_max_tokens = req_data.get("max_tokens")
+        # Match vLLM's chat limit precedence on the initial request and every replay.
+        limit_field = (
+            "max_completion_tokens" if chat_flag and req_data.get("max_completion_tokens") is not None else "max_tokens"
+        )
+        origin_max_tokens = req_data.get(limit_field)
         if origin_max_tokens is None:
             origin_max_tokens = 16
 
@@ -804,6 +825,7 @@ async def _handle_completions(api: str, request: Request):
             retry_count = 0
             retry = True
             completion_tokens = 0
+            completion_count = "completion_tokens"
             # Non-streaming replies are assembled into one document instead of
             # one JSON object per frame, so the accumulated document and whether
             # a frame with choices ever arrived are tracked per decoder attempt.
@@ -818,6 +840,7 @@ async def _handle_completions(api: str, request: Request):
                     received_document = False
                     final_document = None
                     attempt_text_offset = next_logprob_offset
+                    attempt_start_tokens = completion_tokens
                     gen = stream_service_response_with_retry(
                         decoder.client,
                         api,
@@ -840,7 +863,7 @@ async def _handle_completions(api: str, request: Request):
                             elif retry_count and "id" in chunk_json and chunk_json["id"] != public_response_id:
                                 chunk_json["id"] = public_response_id
                                 changed = True
-                            usage = chunk_json.get("usage") or {}
+                            reported_tokens = _decode_completion_tokens(chunk_json.get("usage"))
                             choices = chunk_json.get("choices", [])
                             if not choices:
                                 if not stream_flag:
@@ -878,11 +901,15 @@ async def _handle_completions(api: str, request: Request):
                                         changed = True
 
                             stop_reason = choice.get("stop_reason")
-                            completion_tokens = (
-                                (completion_tokens + 1)
-                                if stream_flag
-                                else (completion_tokens + usage.get("completion_tokens", 0))
-                            )
+                            if not stream_flag:
+                                completion_tokens += reported_tokens or 0
+                            elif reported_tokens is not None:
+                                # Continuous usage is cumulative within each decoder attempt.
+                                completion_tokens = attempt_start_tokens + reported_tokens
+                            elif content or (not delta.get("role") and stop_reason != "recomputed"):
+                                # Without usage, exclude the opening role and empty recompute marker.
+                                completion_count = "estimated_completion_tokens"
+                                completion_tokens += 1
                             if stop_reason == "recomputed":
                                 if not chat_flag and not isinstance(origin_prompt, str):
                                     raise RecomputeUnsupportedError(
@@ -908,9 +935,16 @@ async def _handle_completions(api: str, request: Request):
                                     raise RecomputeUnsupportedError(
                                         "Cannot replay a recomputed multi-choice or batched completion"
                                     )
+                                if retry_count >= max(1, global_args.max_retries):
+                                    raise RecomputeUnsupportedError("Decoder recomputation limit reached")
+                                if not stream_flag and reported_tokens is None:
+                                    raise RecomputeUnsupportedError("Cannot recompute without usage.completion_tokens")
+                                remaining = origin_max_tokens - completion_tokens
+                                if remaining <= 0:
+                                    raise RecomputeUnsupportedError("No generation budget left for recomputation")
                                 retry = True
                                 retry_count += 1
-                                previous_max_tokens = req_data.get("max_tokens", origin_max_tokens)
+                                previous_max_tokens = req_data.get(limit_field, origin_max_tokens)
                                 if chat_flag:
                                     messages[0]["content"] = (
                                         origin_prompt
@@ -920,18 +954,19 @@ async def _handle_completions(api: str, request: Request):
                                     )
                                 else:
                                     req_data["prompt"] = origin_prompt + generated_token
-                                req_data["max_tokens"] = origin_max_tokens - completion_tokens + retry_count
+                                req_data[limit_field] = remaining
                                 logger.info(
                                     "[PD-RECOMPUTE] request goes back to P: request_id=%s, prefiller=%s, "
-                                    "retry_count=%d, generated_chars=%d, %s=%d, max_tokens=%s->%s",
+                                    "retry_count=%d, generated_chars=%d, %s=%d, %s=%s->%s",
                                     request_id,
                                     proxy_state.req_to_prefiller.get(attempt_id, "-"),
                                     retry_count,
                                     len(generated_token),
                                     completion_count,
                                     completion_tokens,
+                                    limit_field,
                                     previous_max_tokens,
-                                    req_data["max_tokens"],
+                                    remaining,
                                 )
                                 # Isolate callbacks and completed P dispatch tasks by attempt.
                                 # A late callback from a retired attempt must never start the next one.
@@ -1002,7 +1037,7 @@ async def _handle_completions(api: str, request: Request):
                     # the error here would answer with a truncated JSON body, or
                     # an empty 200 when the response never started, so surface it.
                     raise
-                error_code = e.code if isinstance(e, RecomputeUnsupportedError) else "500"
+                error_code = e.code if isinstance(e, (RecomputeUnsupportedError, InvalidDecodeUsageError)) else "500"
                 yield encode_response({"error": {"message": str(e), "type": "server_error", "code": error_code}}, True)
                 yield b"data: [DONE]\n\n"
             finally:
@@ -1043,14 +1078,14 @@ async def _handle_completions(api: str, request: Request):
                     }
                 },
             )
-        if isinstance(e, IncompleteNonStreamResponseError):
+        if isinstance(e, (IncompleteNonStreamResponseError, InvalidDecodeUsageError)):
             return JSONResponse(
                 status_code=502,
                 content={
                     "error": {
                         "message": str(e),
                         "type": "upstream_error",
-                        "code": "decode_backend_incomplete",
+                        "code": e.code,
                     }
                 },
             )

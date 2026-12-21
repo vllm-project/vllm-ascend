@@ -1642,6 +1642,10 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
 
 
 class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
+    @staticmethod
+    def _get_connector_classes() -> tuple[type["MooncakeConnectorScheduler"], type["MooncakeConnectorWorker"]]:
+        return MooncakeConnectorScheduler, MooncakeConnectorWorker
+
     @property
     def supports_divergent_local_hybrid_hits(self) -> bool:
         return True
@@ -1654,14 +1658,15 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
         self.engine_id = vllm_config.kv_transfer_config.engine_id
         self._connector_metadata = MooncakeConnectorMetadata()
 
+        scheduler_cls, worker_cls = self._get_connector_classes()
         if role == KVConnectorRole.SCHEDULER:
-            self.connector_scheduler: MooncakeConnectorScheduler | None = MooncakeConnectorScheduler(
+            self.connector_scheduler: MooncakeConnectorScheduler | None = scheduler_cls(
                 vllm_config, str(self.engine_id), kv_cache_config
             )
             self.connector_worker: MooncakeConnectorWorker | None = None
         elif role == KVConnectorRole.WORKER:
             self.connector_scheduler = None
-            self.connector_worker = MooncakeConnectorWorker(vllm_config, str(self.engine_id), kv_cache_config)
+            self.connector_worker = worker_cls(vllm_config, str(self.engine_id), kv_cache_config)
 
     def get_loaded_kv_cache_group_ids(self, request: "Request") -> tuple[int, ...]:
         # vLLM main's scheduler uses this for skip_zeroing_group_ids.

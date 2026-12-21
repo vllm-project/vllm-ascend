@@ -15,7 +15,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p import mooncake_d2rh_connector a
 @pytest.mark.parametrize("role", [v1.KVConnectorRole.SCHEDULER, v1.KVConnectorRole.WORKER])
 def test_facade_inherits_dispatch_and_selects_correct_implementation(module, role):
     config = SimpleNamespace(kv_transfer_config=SimpleNamespace(engine_id="engine"))
-    cache = object()
+    cache = SimpleNamespace(transfer_group_ids=(0, 2))
     with (
         patch.object(module, "MooncakeConnectorScheduler") as scheduler,
         patch.object(module, "MooncakeConnectorWorker") as worker,
@@ -26,13 +26,13 @@ def test_facade_inherits_dispatch_and_selects_correct_implementation(module, rol
             worker.assert_not_called()
             connector.get_num_new_matched_tokens("request", 128)
             scheduler.return_value.get_num_new_matched_tokens.assert_called_once_with("request", 128)
+            assert connector.get_loaded_kv_cache_group_ids("request") == (0, 2)
         else:
             worker.assert_called_once_with(config, "engine", cache)
             scheduler.assert_not_called()
             connector.register_kv_caches("caches")
             worker.return_value.register_kv_caches.assert_called_once_with("caches")
     assert issubclass(d2rh.MooncakeConnector, v1.MooncakeConnector)
-    assert d2rh.MooncakeConnector.__init__ is not v1.MooncakeConnector.__init__
     assert d2rh.MooncakeConnectorWorker.register_kv_caches is not v1.MooncakeConnectorWorker.register_kv_caches
 
 
