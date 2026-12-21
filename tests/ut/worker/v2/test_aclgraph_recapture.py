@@ -157,28 +157,48 @@ def _build_harness(
     ws_mgr = _FakeWorkspaceManager(locked=True)
 
     gc_state = {"frozen": frozen_gc, "unfreeze_calls": 0, "freeze_calls": 0}
+
+    def _gc_unfreeze() -> None:
+        gc_state.update(frozen=False, unfreeze_calls=gc_state["unfreeze_calls"] + 1)
+        events.append("gc_unfreeze")
+
+    def _gc_freeze() -> None:
+        gc_state.update(frozen=True, freeze_calls=gc_state["freeze_calls"] + 1)
+        events.append("gc_freeze")
+
+    def _gc_collect() -> int:
+        events.append("gc_collect")
+        return gc.collect() if real_gc else 0
+
+    def _clear_wrappers() -> int:
+        events.append("clear_wrappers")
+        return 2
+
+    def _rebind_wrappers(_p) -> int:
+        events.append("rebind_wrappers")
+        return 2
+
     fake_gc = SimpleNamespace(
         get_freeze_count=lambda: 1 if gc_state["frozen"] else 0,
-        unfreeze=lambda: (
-            gc_state.update(frozen=False, unfreeze_calls=gc_state["unfreeze_calls"] + 1),
-            events.append("gc_unfreeze"),
-        ),
-        freeze=lambda: (
-            gc_state.update(frozen=True, freeze_calls=gc_state["freeze_calls"] + 1),
-            events.append("gc_freeze"),
-        ),
-        collect=lambda: (events.append("gc_collect"), gc.collect() if real_gc else 0)[1],
+        unfreeze=_gc_unfreeze,
+        freeze=_gc_freeze,
+        collect=_gc_collect,
     )
     wrapper_cls = SimpleNamespace(
-        clear_all_graphs=MagicMock(side_effect=lambda: (events.append("clear_wrappers"), 2)[1]),
-        rebind_global_graph_pool=MagicMock(side_effect=lambda p: (events.append("rebind_wrappers"), 2)[1]),
+        clear_all_graphs=MagicMock(side_effect=_clear_wrappers),
+        rebind_global_graph_pool=MagicMock(side_effect=_rebind_wrappers),
     )
     breakable_cls = SimpleNamespace(_all_instances=[SimpleNamespace(graph_pool=old_pool)])
     pool_iter = iter(isolated_pools)
+
+    def _isolated_pool():
+        events.append("isolated_pool")
+        return next(pool_iter)
+
     plat = SimpleNamespace(
         reset_global_graph_pool=MagicMock(side_effect=lambda: events.append("reset_pool")),
         get_global_graph_pool=MagicMock(return_value=fresh_pool),
-        graph_pool_handle=MagicMock(side_effect=lambda: (events.append("isolated_pool"), next(pool_iter))[1]),
+        graph_pool_handle=MagicMock(side_effect=_isolated_pool),
     )
     stream_state = {"capturing": False}
     fake_torch = SimpleNamespace(
@@ -815,13 +835,15 @@ def test_recapture_guards_sleep_state_inflight_capturing_stale_handles_and_failu
 
         # Stale target handle detection.
         stale_target = dict(h.mgr.graphs)
-        h.runner.capture_model = lambda: (
-            h.mgr.graphs.update(stale_target),
-            setattr(h.mgr, "_graphs_captured", True),
-            spec.prefill_cudagraph_manager.populate_fresh_graphs(),
-            spec.decode_cudagraph_manager.populate_fresh_graphs(),
-            0,
-        )[-1]
+
+        def _capture_stale_target() -> int:
+            h.mgr.graphs.update(stale_target)
+            h.mgr._graphs_captured = True
+            spec.prefill_cudagraph_manager.populate_fresh_graphs()
+            spec.decode_cudagraph_manager.populate_fresh_graphs()
+            return 0
+
+        h.runner.capture_model = _capture_stale_target
         with pytest.raises(RuntimeError, match="stale graph handle"):
             h.worker.recapture_acl_graphs()
 
@@ -830,19 +852,27 @@ def test_recapture_guards_sleep_state_inflight_capturing_stale_handles_and_failu
         spec.prefill_cudagraph_manager.populate_fresh_graphs()
         spec.decode_cudagraph_manager.populate_fresh_graphs()
         stale_spec = dict(spec.prefill_cudagraph_manager.graphs)
-        h.runner.capture_model = lambda: (
-            h.mgr.populate_fresh_graphs(),
-            spec.prefill_cudagraph_manager.graphs.update(stale_spec),
-            setattr(spec.prefill_cudagraph_manager, "_graphs_captured", True),
-            spec.decode_cudagraph_manager.populate_fresh_graphs(),
-            0,
-        )[-1]
+
+        def _capture_stale_spec() -> int:
+            h.mgr.populate_fresh_graphs()
+            spec.prefill_cudagraph_manager.graphs.update(stale_spec)
+            spec.prefill_cudagraph_manager._graphs_captured = True
+            spec.decode_cudagraph_manager.populate_fresh_graphs()
+            return 0
+
+        h.runner.capture_model = _capture_stale_spec
         with pytest.raises(RuntimeError, match="stale graph handle"):
             h.worker.recapture_acl_graphs()
 
         # Missing descriptor detection must also reset _graphs_captured via cleanup.
         h.mgr.populate_fresh_graphs()
-        h.runner.capture_model = lambda: (h.mgr.graphs.clear(), setattr(h.mgr, "_graphs_captured", True), 0)[-1]
+
+        def _capture_missing_desc() -> int:
+            h.mgr.graphs.clear()
+            h.mgr._graphs_captured = True
+            return 0
+
+        h.runner.capture_model = _capture_missing_desc
         with pytest.raises(RuntimeError, match="missing descriptors"):
             h.worker.recapture_acl_graphs()
         assert h.mgr.graphs == {}
