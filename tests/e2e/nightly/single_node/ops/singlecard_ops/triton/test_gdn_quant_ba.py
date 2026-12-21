@@ -4,7 +4,14 @@ import torch
 import torch_npu
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
-from vllm_ascend.ops.triton.fla.gdn_quant_ba import gdn_quant_ba
+from vllm_ascend.ops.triton.fla.gdn_quant_ba import gdn_quant_ba, try_gdn_quant_ba
+
+
+@pytest.mark.parametrize("tokens", [0, 1, 33, 4095, 4097, 8064, 8191, 8193])
+def test_unvalidated_rows_keep_native_projections(tokens):
+    # Dispatch must return before touching weights or launching a kernel.
+    x = torch.empty((tokens, 4096), device="meta", dtype=torch.bfloat16)
+    assert try_gdn_quant_ba(None, x) is None
 
 
 @pytest.mark.parametrize("tokens", [0, 2, 17, 33, 4096, 8064, 8192])

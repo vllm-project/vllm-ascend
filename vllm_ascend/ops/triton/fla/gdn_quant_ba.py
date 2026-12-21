@@ -55,6 +55,12 @@ def gdn_quant_ba(x: torch.Tensor, weight: torch.Tensor) -> tuple[torch.Tensor, t
 
 def try_gdn_quant_ba(layer, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor] | None:
     """Only handle local, plain W8A8 dynamic QKVZ and unquantized BF16 BA."""
+    # Native BA and the tiled dot can round differently on tail shapes
+    # (observed at 4095 and 8191 rows). Restrict dispatch to the two
+    # prefill sizes checked against every local BA layer on A3.
+    if x.ndim != 2 or x.shape[0] not in (4096, 8192):
+        return None
+
     from vllm_ascend.ops.linear import AscendMergedColumnParallelLinear, AscendUnquantizedLinearMethod
     from vllm_ascend.quantization.method_adapters import AscendLinearMethod
     from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicLinearMethod
@@ -63,8 +69,7 @@ def try_gdn_quant_ba(layer, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor
 
     main, side = layer.in_proj_qkvz, layer.in_proj_ba
     if (
-        x.ndim != 2
-        or x.shape[1] != 4096
+        x.shape[1] != 4096
         or x.dtype != torch.bfloat16
         or not x.is_contiguous()
         or type(main) is not AscendMergedColumnParallelLinear
