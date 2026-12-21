@@ -1172,9 +1172,9 @@ For A2 and A3, make sure Mooncake is importable in both serving containers befor
 
 === "A3 series"
 
-    This single-host W4A8C8 example uses TP4 × PP2 × DP1 (EP4) on devices 0–7 for Prefill and TP2 × DP4 (EP8) on devices 8–15 for Decode. The proxy routes to one Prefill API and four Decode APIs, one per DP rank.
+    This single-host W4A8 example uses TP4 × PP2 × DP1 (EP4) on devices 0–7 for Prefill and TP2 × DP4 (EP8) on devices 8–15 for Decode. The proxy routes to one Prefill API and four Decode APIs, one per DP rank.
 
-    Initialize the A3 container and runtime as described in [Section 4.1](#41-docker-image-installation). Use a W4A8C8 checkpoint with the vision encoder and image processor. Run the following environment setup in both the Prefill and Decode terminals. Set `local_ip` and `nic_name` to the serving host's address and interface.
+    Initialize the A3 container and runtime as described in [Section 4.1](#41-docker-image-installation). Use a W4A8 checkpoint with the vision encoder and image processor. Run the following environment setup in both the Prefill and Decode terminals. Set `local_ip` and `nic_name` to the serving host's address and interface.
 
     ```bash
     local_ip="<LOCAL_SERVICE_IP>"
@@ -1204,7 +1204,7 @@ For A2 and A3, make sure Mooncake is importable in both serving containers befor
     export HCCL_BUFFSIZE=4096
     export VLLM_PP_LAYER_PARTITION=24,24
 
-    vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8c8 \
+    vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8 \
         --host 0.0.0.0 \
         --port 25568 \
         --served-model-name qwen38-flash-next-a3-pd \
@@ -1252,7 +1252,7 @@ For A2 and A3, make sure Mooncake is importable in both serving containers befor
         kv_port=$((32700 + rank * 20))
 
         ASCEND_RT_VISIBLE_DEVICES="${first_device},$((first_device + 1))" \
-        vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8c8 \
+        vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8 \
             --host 0.0.0.0 \
             --port "${api_port}" \
             --served-model-name qwen38-flash-next-a3-pd \
@@ -1324,9 +1324,9 @@ For A2 and A3, make sure Mooncake is importable in both serving containers befor
 
     This case uses the same eight-device 950DT products host as the basic PD example in [Section 5.2](#52-basic-pd-separation-deployment). For image-and-text 10k validation, prefill uses TP2 × PP2 × DP1 with a `25,23` layer partition, and decode uses TP2 × DP2 behind one API endpoint. Both roles use 8192 batch tokens and `HCCL_BUFFSIZE=512`. Both roles enable prefix caching; decode also enables static kernels.
 
-    The 10k target is the processed input length, including text and image tokens. Both roles retain `--max-model-len 143360`; keep the input plus requested output within this limit. Use the W4A8C8-MXFP checkpoint from [Section 3.1](#31-model-weight) with its vision encoder and image processor.
+    The 10k target is the processed input length, including text and image tokens. Both roles retain `--max-model-len 143360`; keep the input plus requested output within this limit. Use the W4A8-MXFP checkpoint from [Section 3.1](#31-model-weight) with its vision encoder and image processor.
 
-    Initialize the environment as described in [Section 4](#4-installation) and run Prefill and Decode in separate terminals. Both roles load `Eco-Tech/Qwen3.8-Flash-Next-w4a8c8-mxfp` from ModelScope.
+    Initialize the environment as described in [Section 4](#4-installation) and run Prefill and Decode in separate terminals. Both roles load `Eco-Tech/Qwen3.8-Flash-Next-w4a8-mxfp` from ModelScope.
 
     **Prefill:**
 
@@ -1340,7 +1340,7 @@ For A2 and A3, make sure Mooncake is importable in both serving containers befor
     export HCCL_BUFFSIZE=512
     export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
 
-    vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8c8-mxfp \
+    vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8-mxfp \
         --host 0.0.0.0 \
         --port 8247 \
         --served-model-name qwen38-megamoe-sp-pd \
@@ -1375,7 +1375,7 @@ For A2 and A3, make sure Mooncake is importable in both serving containers befor
     export HCCL_BUFFSIZE=512
     export ASCEND_RT_VISIBLE_DEVICES=4,5,6,7
 
-    vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8c8-mxfp \
+    vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8-mxfp \
         --host 0.0.0.0 \
         --port 8248 \
         --served-model-name qwen38-megamoe-sp-pd \
@@ -1630,7 +1630,7 @@ On 950DT products, stop the basic PD deployment before starting this case. Both 
     export HCCL_NPU_SOCKET_PORT_RANGE=61400-61499
     export HCCL_BUFFSIZE=8192
 
-    vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8c8 \
+    vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8 \
         --host 0.0.0.0 \
         --port 25568 \
         --served-model-name qwen38-flash-next-a3-pd \
@@ -1682,7 +1682,7 @@ On 950DT products, stop the basic PD deployment before starting this case. Both 
     export HCCL_NPU_SOCKET_PORT_RANGE=61500-61599
     export HCCL_BUFFSIZE=512
 
-    vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8c8 \
+    vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8 \
         --host 0.0.0.0 \
         --port 25569 \
         --served-model-name qwen38-flash-next-a3-pd \
@@ -1786,7 +1786,7 @@ On 950DT products, stop the basic PD deployment before starting this case. Both 
     export NO_PROXY="${no_proxy}"
     export LD_LIBRARY_PATH="$(python -c 'import mooncake; print(next(iter(mooncake.__path__)))'):${LD_LIBRARY_PATH:-}"
 
-    vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8c8-mxfp \
+    vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8-mxfp \
         --api-server-count 1 \
         --host 0.0.0.0 \
         --port 8088 \
@@ -1859,7 +1859,7 @@ On 950DT products, stop the basic PD deployment before starting this case. Both 
     export NO_PROXY="${no_proxy}"
     export LD_LIBRARY_PATH="$(python -c 'import mooncake; print(next(iter(mooncake.__path__)))'):${LD_LIBRARY_PATH:-}"
 
-    vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8c8-mxfp \
+    vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8-mxfp \
         --api-server-count 1 \
         --host 0.0.0.0 \
         --port 8092 \
