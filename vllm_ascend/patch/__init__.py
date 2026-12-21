@@ -494,6 +494,21 @@
 #    Future Plan:
 #       Remove when all vLLM versions supported by this branch include #71191.
 #
+# ** 17b. File: platform/patch_token_budget.py**
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   1. `vllm.renderers.online_renderer.OnlineRenderer.{render_chat,render_completion,render_responses}`
+#    Why:
+#       vLLM clamps the output limit to the remaining context. Ascend 0.34
+#       deployments require an error when the full request cannot fit.
+#    How:
+#       Check the rendered length before sampling, including expanded media
+#       placeholders and prompt IDs reused on the decode side.
+#    Related PR:
+#       https://github.com/vllm-project/vllm/pull/57035
+#    Future Plan:
+#       Drop this release-only patch when moving off 0.34.0. If strict
+#       validation is still needed, propose an opt-in policy upstream.
+#
 # ** 18. File: platform/patch_speculative_config.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.config.speculative.SpeculativeConfig.hf_config_override`

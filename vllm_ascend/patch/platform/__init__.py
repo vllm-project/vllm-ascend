@@ -24,6 +24,7 @@ import vllm_ascend.patch.platform.patch_mamba_block_aligned_split  # noqa
 import vllm_ascend.patch.platform.patch_parallel_config  # noqa
 import vllm_ascend.patch.platform.patch_pp_mtp  # noqa
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.utils import vllm_version_is
 
 if get_current_hardware_profile().supports(HardwareCapability.STANDARD_MAMBA_PATCH):
     import vllm_ascend.patch.platform.patch_mamba_config  # noqa
@@ -53,6 +54,9 @@ import vllm_ascend.patch.platform.patch_example_connector  # noqa
 
 # See the Responses min_tokens entry in vllm_ascend/patch/__init__.py for the PD handoff details.
 import vllm_ascend.patch.platform.patch_responses_min_tokens  # noqa
+
+if vllm_version_is("0.34.0"):
+    import vllm_ascend.patch.platform.patch_token_budget  # noqa
 
 # ** File: platform/patch_example_connector.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
