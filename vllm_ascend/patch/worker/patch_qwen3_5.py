@@ -132,35 +132,81 @@ def _uses_multimodal_rope(attention: Qwen3NextAttention) -> bool:
     return "qwen3_5" in attention.config.model_type and hasattr(attention.rotary_emb, "mrope_section")
 
 
+def _can_inline_mrope_gather(attention: Qwen3NextAttention, qkv: torch.Tensor, positions: torch.Tensor) -> bool:
+    """Whether the fused QKV kernel can gather rotary rows itself.
+
+    The direct-gather path needs a packed contiguous projection, integer
+    positions on the projection device, and a BF16 rotary table matching the
+    projection dtype.
+    """
+    cache = getattr(attention.rotary_emb, "cos_sin_cache", None)
+    if cache is None or qkv.dtype != torch.bfloat16 or cache.dtype != qkv.dtype:
+        return False
+    if cache.device != qkv.device or positions.device != qkv.device:
+        return False
+    if positions.dtype not in (torch.int32, torch.int64):
+        return False
+    if positions.ndim not in (1, 2) or (positions.ndim == 2 and positions.shape[0] != 3):
+        return False
+    if positions.shape[-1] != qkv.shape[0] or not qkv.is_contiguous():
+        return False
+    q_size = attention.num_heads * attention.head_dim
+    gate_size = q_size if attention.attn_output_gate else 0
+    kv_size = attention.num_kv_heads * attention.head_dim
+    return qkv.shape[1] == q_size + gate_size + 2 * kv_size
+
+
 class AscendQwen3NextAttention(Qwen3NextAttention):
     def forward(
         self, positions: torch.Tensor, hidden_states: torch.Tensor | QuantizedActivation, output: torch.Tensor = None
     ):
         qkv, _ = self.qkv_proj(hidden_states)
         if _uses_multimodal_rope(self):
-            # MRV2 MTP uses 1D text positions; the fused kernel reads three planes.
-            if positions.ndim == 1:
-                positions = positions.unsqueeze(0).expand(3, -1)
-            cos_sin = self.rotary_emb.cos_sin_cache[positions]
-            if cos_sin.device != qkv.device:
-                cos_sin = cos_sin.to(qkv.device)
-            if cos_sin.dtype != qkv.dtype:
-                cos_sin = cos_sin.to(qkv.dtype)
+            if _can_inline_mrope_gather(self, qkv, positions):
+                # Gather rotary rows inside the fused split/norm/MRoPE kernel
+                # instead of materializing a [3, T, rope_dim] cos_sin tensor
+                # every layer. Raw zero-centered Q/K norm weights are offset
+                # in-kernel, which also removes the per-layer 1 + weight adds.
+                q, k, v, gate = torch.ops.vllm.triton_split_qkv_rmsnorm_mrope(
+                    qkv=qkv,
+                    q_weight=self.q_norm.weight,
+                    k_weight=self.k_norm.weight,
+                    cos_sin=self.rotary_emb.cos_sin_cache,
+                    num_q_heads=self.num_heads,
+                    num_kv_heads=self.num_kv_heads,
+                    head_size=self.head_dim,
+                    eps=self.config.rms_norm_eps,
+                    mrope_section=self.rotary_emb.mrope_section,
+                    is_interleaved=self.rotary_emb.mrope_interleaved,
+                    rope_dim=self.rotary_emb.rotary_dim,
+                    has_gate=self.attn_output_gate,
+                    positions=positions,
+                    weight_offset=1.0,
+                )
+            else:
+                # MRV2 MTP uses 1D text positions; the fused kernel reads three planes.
+                if positions.ndim == 1:
+                    positions = positions.unsqueeze(0).expand(3, -1)
+                cos_sin = self.rotary_emb.cos_sin_cache[positions]
+                if cos_sin.device != qkv.device:
+                    cos_sin = cos_sin.to(qkv.device)
+                if cos_sin.dtype != qkv.dtype:
+                    cos_sin = cos_sin.to(qkv.dtype)
 
-            q, k, v, gate = torch.ops.vllm.triton_split_qkv_rmsnorm_mrope(
-                qkv=qkv,
-                q_weight=1.0 + self.q_norm.weight,
-                k_weight=1.0 + self.k_norm.weight,
-                cos_sin=cos_sin,
-                num_q_heads=self.num_heads,
-                num_kv_heads=self.num_kv_heads,
-                head_size=self.head_dim,
-                eps=self.config.rms_norm_eps,
-                mrope_section=self.rotary_emb.mrope_section,
-                is_interleaved=self.rotary_emb.mrope_interleaved,
-                rope_dim=self.rotary_emb.rotary_dim,
-                has_gate=self.attn_output_gate,
-            )
+                q, k, v, gate = torch.ops.vllm.triton_split_qkv_rmsnorm_mrope(
+                    qkv=qkv,
+                    q_weight=1.0 + self.q_norm.weight,
+                    k_weight=1.0 + self.k_norm.weight,
+                    cos_sin=cos_sin,
+                    num_q_heads=self.num_heads,
+                    num_kv_heads=self.num_kv_heads,
+                    head_size=self.head_dim,
+                    eps=self.config.rms_norm_eps,
+                    mrope_section=self.rotary_emb.mrope_section,
+                    is_interleaved=self.rotary_emb.mrope_interleaved,
+                    rope_dim=self.rotary_emb.rotary_dim,
+                    has_gate=self.attn_output_gate,
+                )
         else:
             if self.attn_output_gate:
                 q_gate, k, v = qkv.split([self.q_size * 2, self.kv_size, self.kv_size], dim=-1)

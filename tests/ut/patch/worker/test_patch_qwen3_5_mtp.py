@@ -76,6 +76,51 @@ def test_qwen3_5_multimodal_attention_uses_mrope():
     assert patch_qwen3_5._uses_multimodal_rope(attention)
 
 
+def _attention_with_rope_cache(cache: torch.Tensor) -> SimpleNamespace:
+    return SimpleNamespace(
+        rotary_emb=SimpleNamespace(cos_sin_cache=cache, mrope_section=[11, 11, 10]),
+        num_heads=8,
+        num_kv_heads=1,
+        head_dim=256,
+        attn_output_gate=True,
+    )
+
+
+@pytest.mark.parametrize("positions_ndim", [1, 2])
+def test_can_inline_mrope_gather_accepts_bf16_table_and_integer_positions(positions_ndim: int):
+    tokens = 16
+    qkv = torch.empty(tokens, 4608, dtype=torch.bfloat16)
+    cache = torch.empty(262144, 64, dtype=torch.bfloat16)
+    positions = torch.arange(tokens, dtype=torch.int64)
+    if positions_ndim == 2:
+        positions = positions.expand(3, -1)
+    assert patch_qwen3_5._can_inline_mrope_gather(_attention_with_rope_cache(cache), qkv, positions)
+
+
+def test_can_inline_mrope_gather_rejects_unsupported_inputs():
+    tokens = 16
+    positions = torch.arange(tokens, dtype=torch.int64).expand(3, -1)
+    qkv = torch.empty(tokens, 4608, dtype=torch.bfloat16)
+    bf16_cache = torch.empty(64, 64, dtype=torch.bfloat16)
+
+    fp32_cache = torch.empty(64, 64, dtype=torch.float32)
+    assert not patch_qwen3_5._can_inline_mrope_gather(_attention_with_rope_cache(fp32_cache), qkv, positions)
+
+    non_contiguous_qkv = torch.empty(tokens, 4608 * 2, dtype=torch.bfloat16)[:, ::2]
+    assert not patch_qwen3_5._can_inline_mrope_gather(
+        _attention_with_rope_cache(bf16_cache), non_contiguous_qkv, positions
+    )
+
+    two_plane_positions = torch.arange(tokens, dtype=torch.int64).expand(2, -1)
+    assert not patch_qwen3_5._can_inline_mrope_gather(_attention_with_rope_cache(bf16_cache), qkv, two_plane_positions)
+
+    float_positions = positions.to(torch.float32)
+    assert not patch_qwen3_5._can_inline_mrope_gather(_attention_with_rope_cache(bf16_cache), qkv, float_positions)
+
+    mismatched_tokens = positions[:, : tokens // 2]
+    assert not patch_qwen3_5._can_inline_mrope_gather(_attention_with_rope_cache(bf16_cache), qkv, mismatched_tokens)
+
+
 @pytest.mark.skipif(
     patch_qwen3_5.Qwen3_5MultiTokenPredictor is None,
     reason="Qwen3.5 MTP model is not available in this vLLM version.",
