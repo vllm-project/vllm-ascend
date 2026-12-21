@@ -1,0 +1,8 @@
+pr: 27469
+entries:
+  - category: feature
+    text: >-
+      HY4 Flash can now reuse complete KV cache pages through AscendStoreConnector
+      on Ascend 950DT. Keep the hybrid KV cache manager enabled and use synchronous,
+      non-layerwise transfers with discard_partial_chunks set to true. This feature
+      is experimental and concurrent requests can produce different greedy outputs.
