@@ -285,6 +285,57 @@ if(EXISTS "${ASCEND_HOME_PATH}/include/hixl/hixl.h")
   endif()
 endif()
 
+find_package(Threads REQUIRED)
+
+# Standalone decode in-graph HostTask (ctypes ABI, links libascendcl only).
+# Backs the opt-in ``hisparse_cpu_gather.decode`` FULL decode graph path. When
+# the installed CANN lacks the ACL host-task APIs the library is skipped and
+# Python keeps the Triton kernel. No torch/torch_npu headers are used.
+set(HAVE_ACL_DECODE_HOSTTASK OFF)
+if(EXISTS "${ASCEND_HOME_PATH}/include/acl/acl_rt.h")
+  check_cxx_source_compiles("
+    #include <acl/acl.h>
+    int main() {
+      aclrtStream stream = nullptr;
+      aclmdlRI model_ri = nullptr;
+      aclmdlRICaptureStatus status = ACL_MODEL_RI_CAPTURE_STATUS_NONE;
+      aclrtEvent event = nullptr;
+      aclmdlRITask task = nullptr;
+      aclrtMemcpyKind kind = ACL_MEMCPY_HOST_TO_DEVICE;
+      (void)aclmdlRICaptureGetInfo(stream, &status, &model_ri);
+      (void)aclmdlRIDestroyRegisterCallback(model_ri, nullptr, nullptr);
+      (void)aclrtLaunchHostFunc(stream, nullptr, nullptr);
+      (void)aclrtCreateStream(&stream);
+      (void)aclrtDestroyStream(stream);
+      (void)aclrtCreateEvent(&event);
+      (void)aclrtRecordEvent(event, stream);
+      (void)aclrtSynchronizeEventWithTimeout(event, 1);
+      (void)aclmdlRIGetTasks(model_ri, nullptr, nullptr);
+      (void)aclmdlRITaskGetType(task, nullptr);
+      (void)aclrtMallocHost(nullptr, 0);
+      (void)aclrtFreeHost(nullptr);
+      (void)aclrtMemcpyAsync(nullptr, 0, nullptr, 0, kind, stream);
+      (void)aclrtSynchronizeStreamWithTimeout(stream, 1);
+      (void)aclrtGetDevice(nullptr);
+      (void)aclrtSetDevice(0);
+      return 0;
+    }
+  " HAVE_ACL_DECODE_HOSTTASK)
+  if(HAVE_ACL_DECODE_HOSTTASK)
+    add_library(gather_row_decode_host_task SHARED csrc/attention/gather_row/decode_host_task.cpp)
+    target_include_directories(gather_row_decode_host_task PRIVATE
+      ${ASCEND_HOME_PATH}/include
+      ${CMAKE_CURRENT_SOURCE_DIR}/csrc/attention/gather_row)
+    target_link_directories(gather_row_decode_host_task PRIVATE ${ASCEND_HOME_PATH}/lib64)
+    target_link_libraries(gather_row_decode_host_task PRIVATE ascendcl Threads::Threads)
+    target_compile_options(gather_row_decode_host_task PRIVATE -Wall -Wextra)
+    add_dependencies(vllm_ascend_C gather_row_decode_host_task)
+    install(TARGETS gather_row_decode_host_task DESTINATION ${VLLM_ASCEND_INSTALL_PATH})
+  else()
+    message(STATUS "aclrtLaunchHostFunc/ACL capture APIs not found; decode HostTask library skipped")
+  endif()
+endif()
+
 if(SOC_VERSION MATCHES "ascend950")
   install(TARGETS vllm_ascend_C DESTINATION ${VLLM_ASCEND_INSTALL_PATH})
 else()

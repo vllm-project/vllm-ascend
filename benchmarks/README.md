@@ -250,3 +250,129 @@ hashes, loaded module paths, and Git revisions when available. Use these fields
 to verify which implementations were compared. Compare results within the same
 environment and workload, including sparse cases that may have constant-factor
 tradeoffs; local metadata speedups do not establish end-to-end serving gains.
+
+## Decode in-graph HostTask steady-state histograms
+
+`benchmarks/benchmark_decode_host_task.py` times the decode in-graph HostTask
+callback itself (not serving throughput): it captures one FULL-like graph per
+plan shape on a joined generic `torch.Stream` and replays it N times, then reads
+the C++ log2 histograms through `decode_host_task.stats()` and prints per-phase
+mean, bucket upper bounds, segment counts and bytes. It needs an NPU and
+`libgather_row_decode_host_task.so` (it calls `HiSparseNPUOps` directly, which
+mirrors the decode path):
+
+```shell
+# recommended A2 run (mapped 1M-row host, 512-plan rotation, device 4):
+python benchmarks/benchmark_decode_host_task.py --device 4 --label opt
+# env-remap form: logical 0 is physical 4; never combine with --device 4:
+ASCEND_RT_VISIBLE_DEVICES=4 python benchmarks/benchmark_decode_host_task.py --device 0 --label opt
+# pageable host for continuity with the old 512-row numbers:
+python benchmarks/benchmark_decode_host_task.py --device 4 --host pageable --host-rows 512 \
+  --plan-ring 1 --kinds batch1,batch1_64,batch4,empty
+```
+
+Defaults are the realistic comparison point: `--kinds steady,dense,batch4,empty`,
+`--host mapped`, `--host-rows 1048576`, `--plan-ring 512`, `--warmup 50`,
+`--replays 2000`. All kinds use the A2 HMA geometry (`row_bytes` 656, `hot_block`
+128, `hot_stride` 335,872, `attention_block_stride` 512, `top_k` 2048):
+
+| Kind | Rows | Pairs | Segments | D2H/cb | H2D/cb | Meaning |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `steady` | 1 | 35 | 14 | 16,388 B | 22,960 B | 7x2 + 7x3 slots in 14 distinct 128-slot blocks, random sources over the host pool; matches steady 2200-token C5 hybrid callbacks (34-36 pairs, 13-16 segments/cb, ~23 KB H2D/cb) |
+| `dense` (alias `fresh`) | 1 | 130 | 2 | 16,388 B | 85,280 B | slots 0..129 in blocks 0/1 (128 + 2 split at the padded block gap), random sources; matches the fresh 31-step profile shape |
+| `batch4` | 4 | 128 | <=128 | 65,552 B | 83,968 B | 4x32 pairs in random unique slots (scatter/segment regression guard) |
+| `batch1` / `batch1_64` / `scatter1` | 1 | 24 / 64 / 128 | <=pairs | 16,388 B | pairs x 656 B | the previous scattered single-row kinds, kept for continuity |
+| `empty` | 1 | 0 | 0 | 16,388 B | 0 B | zero-counts plan (signal-only callback path) |
+
+Why the benchmark was changed:
+
+- The previous `batch1`/`batch1_64`/`batch4` plans were random single-slot
+  scatter (24/64/128 segments) on a 512-row pageable host with no warmup, and
+  the benchmark hardcoded device 0. Real model callbacks are rows=1 and sit on
+  two very different shapes: steady callbacks cluster into ~13-16 short
+  segments per callback while the fresh 31-step profile had 130 pairs in 2
+  segments. A synthetic 128-segment scatter is dominated by `submit` and cannot
+  predict a steady callback.
+- `--plan-ring 512` builds 512 distinct plans with random source rows over the
+  whole host pool and cycles one per replay. Without rotation, replaying one
+  fixed plan 2000 times makes the source rows L1/L2-warm and understates `pack`.
+  The next plan is copied into the device plan tensors with `Tensor.copy_()`
+  immediately before each `graph.replay()`. `copy_` is called without
+  `non_blocking=True` and the source is pageable CPU memory, so it is a
+  host-blocking copy (not an explicit `torch.npu.synchronize()`) issued on the
+  current stream; `graph.replay()` is also enqueued on the current stream, so
+  the copy is ordered before the replay's captured D2H mirror tasks and each
+  replay reads its own plan (confirmed by the per-plan `batch4` segment sums
+  matching the expected sum over the rotated ring). The copy and its host wait
+  are outside the callback timer. `--plan-ring 1` is kept as the static
+  hot-plan control (no per-replay copy). Wall time includes the rotation copies
+  and per-50-replay synchronizes; do not read `pack` or `total` from wall time.
+  The C1 base/opt arms both used the same ring-512 rotation protocol.
+- `--host mapped` uses `allocate_mapped_host` (pinned + AIV mapped, as in the
+  model). `--host pageable` keeps the old allocation style.
+- Device safety: `--device` is a logical index. With `ASCEND_RT_VISIBLE_DEVICES`
+  unset the default is physical 4; when the env is set, logical 0 is the first
+  visible physical id. Physical 0/1 is refused unless `--allow-device-0-1` is
+  passed (dedicated CI only), and passing `--device 4` while the env remaps a
+  single id is rejected as out of range, so the two forms cannot be combined.
+  The resolved logical/physical ids and the loaded library SHA-256 are printed
+  and stored in the JSON.
+
+Output and assertions:
+
+- `mean_us` comes from the C++ sum counters divided by callbacks (`total`,
+  `pre`, legacy alias `d2h`, `pack`, `submit`, `sync`, `other = total - pre -
+  pack - submit - sync`). `pre`/`d2h` is the callback's fixed prologue measured
+  before `BuildCompactPairs` (callback entry, context bind/guard, arena lock);
+  it is **not** the transfer time of the pre-recorded D2H plan-mirror tasks
+  (those bytes are counted separately in `d2h_bytes` and execute in the captured
+  graph before the callback). `p50`/`p99` are log2 histogram bucket **upper
+  bounds** (true value in
+  `(2**(bucket-1), 2**bucket]`) and are keyed `bucket_upper_bound_us`;
+  `segments_bucket_upper_bound` bounds `1 + segments` because
+  `hist_segments` records `1 + segment_count`. `global_max_us` is the
+  cumulative running max (`total_max_ns`, not a delta) and is **inherited
+  across shapes** in one process: `steady` sets it from its own callbacks, while
+  `dense`, `batch4` and `empty` report the running max including earlier shapes
+  (e.g. a `dense` global max can be a `steady` sample). The per-case window max
+  is only available as `window_max_upper_bound_us` (highest non-empty delta
+  bucket bound; it can move up by one log2 bucket when a single higher sample
+  appears without the p99 bucket bound changing).
+- Every case asserts shape and counters and aborts on mismatch: `callbacks ==
+  replays`, `empty_callbacks` (== replays for `empty`), pairs, segments,
+  D2H/H2D bytes, `handshake_signals == callbacks`, `batch_fallbacks == 0`,
+  `sync_sum_ns == 0`, `guard_skips == 0`, `guard_query_errors == 0`, `errors ==
+  0`, `enqueue_armed >= 1`, no budget/geometry/device-mismatch rejections, and
+  the `steady` (35 pairs / 14 segments) and `dense` (130 pairs / 2 segments)
+  per-callback shapes. A run where the library is unavailable or `prepare`
+  refuses is a failed run, never "no effect".
+
+Reading the results: the flat benchmark is a screening tool and says nothing
+about end-to-end serving. **Benchmark numbers are not model numbers:** with the
+mapped 1M-row/ring-512 host on A2, this session's `steady` callback mean was
+36-39 us (`submit` ~28-31 us, `pack` ~3.3-3.6 us; C1 screening arms on a more
+loaded host ranged up to ~43 us), whereas prior 2200-token model runs logged a
+steady callback mean of 53-60 us (`submit` 39-46 us, `pack` 8.5-10 us; prior
+campaign evidence, not re-measured here). The model callback includes the 6 GiB
+host pool/NUMA placement and concurrent serving load; the benchmark's
+mapped/rotating rows can also remain partly cache-resident (512-plan working
+set ~12 MB for `steady`, ~44 MB for `dense`), so its `pack` likely understates
+the model's cold-row `pack`. Do not substitute benchmark means for model
+callback or e2e numbers. A previous `batch1` callback (24 scattered rows / 24
+segments) cost ~150-170 us in the C3b sync build and ~83 us in the C5
+handshake+batch build (`sync_us`=0; H2D completion is waited on the copy stream
+via the per-payload device value flag, and `aclrtMemcpyBatchAsync` replaces the
+per-segment submits when available). Model-level results are different from
+this microbenchmark: at 1M/DEV_BUF=32768 every hybrid arm is slower than Triton
+and no arm was <= A (A n=7 33.743±0.023 s; C3b sync +1.14% n=2; C5
+handshake+watchdog+batch +1.07% n=2, p99 +14.2%; C4b +0.89% n=1; 9-sample
+hybrid family mean 34.089±0.044 s = +1.03%, p99 ~+10-14%; batch only lowers
+callback 64->53 us without changing decode time). All-layer staging: C5all n=3
+mean 35.7466±0.0331 s = **+5.94%** (B1 35.7341 s = +5.90%); earlier
+all-handshake +6.19% (35.807 s, n=1) and all-sync +6.2% (35.83 s, n=1).
+Triton with the derived default `device_buffer_size` (None ->
+2*top_k = 4096 at top_k=2048) is the fastest end-to-end configuration: 18.643 s
+vs 33.75 s at 32768 (-44.8%) and 18.3665 s at 2048 (only 1.5% faster, 5.3x
+misses / 2.34 GB H2D); single A/B runs, A/A noise 0.11%. Hybrid at 8192: C5
+21.098 s (+7.41% vs A@8192 19.643 s), C3 (earlier sync hybrid build, cand_c3,
+tree 9c36917e) hybrid 21.663 s (+10.3%).
