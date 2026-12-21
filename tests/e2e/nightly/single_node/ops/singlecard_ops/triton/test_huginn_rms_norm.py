@@ -46,7 +46,7 @@ def _assert_bitwise_equal(result, reference):
     torch.testing.assert_close(result.view(torch.int16), reference.view(torch.int16), rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("rows", [1, 16, 31, 32, 128, 512, 1024])
+@pytest.mark.parametrize("rows", [1, 16, 31, 32, 128, 512, 1024, 3072])
 @pytest.mark.parametrize("add_residual", [False, True])
 def test_huginn_rms_norm_bitwise_parity(rows, add_residual, device):
     x, weight, residual = _inputs(rows, device)
@@ -66,8 +66,9 @@ def test_huginn_rms_norm_wide_range(eps, device):
     _assert_bitwise_equal(result, _reference(x, weight, residual, eps))
 
 
-def test_huginn_rms_norm_graph_replay(device):
-    x, weight, residual = _inputs(32, device)
+@pytest.mark.parametrize("rows", [32, 3072])
+def test_huginn_rms_norm_graph_replay(rows, device):
+    x, weight, residual = _inputs(rows, device)
     fused_huginn_rms_norm(x, weight, residual, EPS)
     torch.npu.synchronize()
     graph = torch.npu.NPUGraph()

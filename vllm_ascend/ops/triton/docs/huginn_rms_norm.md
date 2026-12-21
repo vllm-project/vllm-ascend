@@ -19,7 +19,7 @@
 
 ## Constraints
 
-The model selects the fused path for 1 through 1,024 rows. Input tensors share a device. The operation uses the current stream and leaves its inputs intact. Row count is a runtime argument. Presence of a residual selects one of two compilation variants, which the runner encounters during its initial model warm-up.
+The model selects the fused path for 1 through 3,072 rows. Input tensors share a device. The operation uses the current stream and leaves its inputs intact. Row count is a runtime argument. Presence of a residual selects one of two compilation variants, which the runner encounters during its initial model warm-up.
 
 ## Origin and differences
 
