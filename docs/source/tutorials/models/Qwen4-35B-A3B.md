@@ -379,7 +379,6 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
         --enable-auto-tool-choice \
         --tool-call-parser qwen4 \
         --reasoning-parser qwen4 \
-        --limit-mm-per-prompt '{"image":{"count":35,"width":448,"height":448},"video":0}' \
         --data-parallel-size 1 \
         --tensor-parallel-size 1 \
         --pipeline-parallel-size 2 \
@@ -440,7 +439,6 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
         --enable-auto-tool-choice \
         --tool-call-parser qwen4 \
         --reasoning-parser qwen4 \
-        --limit-mm-per-prompt '{"image":{"count":35,"width":448,"height":448},"video":0}' \
         --data-parallel-size 2 \
         --tensor-parallel-size 1 \
         --pipeline-parallel-size 1 \
@@ -497,7 +495,7 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
 
     - Prefill runs TP1 × PP2 × DP1 on devices `0,1` (`--max-num-seqs 64`), and Decode runs TP1 × PP1 × DP2 on devices `2,3` (`--max-num-seqs 32`), both with `--enable-expert-parallel`, `--max-model-len 1048576`, and `--max-num-batched-tokens 8192`.
     - Prefill uses `--enforce-eager`; Decode uses `FULL_DECODE_ONLY`.
-    - Both roles enable Model Runner V2, `VLLM_KV_CACHE_LAYOUT=BLHNC` (for per-head Mooncake transfer at TP1), `PYTORCH_NPU_ALLOC_CONF=pinned_mem_register:True`, `--async-scheduling`, `--mamba-ssm-cache-dtype bfloat16`, Engram CPU offload (`dp_shared_memory=false` for Prefill and `true` for Decode), three-token MTP, `enable_flashcomm1`, `enable_cpu_binding`, `enable_shared_expert_dp`, `multistream_overlap_shared_expert`, and `fuse_norm_quant=false` (Decode also enables `recompute_scheduler_enable`, `enable_npugraph_ex`, and `enable_static_kernel=true` with `enable_super_kernel=false`), with separate HCCL socket ranges (`63000-63099` / `63100-63199`) and buffer sizes (`512` / `768`). Both roles set `--limit-mm-per-prompt '{"image":{"count":35,"width":448,"height":448},"video":0}'`.
+    - Both roles enable Model Runner V2, `VLLM_KV_CACHE_LAYOUT=BLHNC` (for per-head Mooncake transfer at TP1), `PYTORCH_NPU_ALLOC_CONF=pinned_mem_register:True`, `--async-scheduling`, `--mamba-ssm-cache-dtype bfloat16`, Engram CPU offload (`dp_shared_memory=false` for Prefill and `true` for Decode), three-token MTP, `enable_flashcomm1`, `enable_cpu_binding`, `enable_shared_expert_dp`, `multistream_overlap_shared_expert`, and `fuse_norm_quant=false` (Decode also enables `recompute_scheduler_enable`, `enable_npugraph_ex`, and `enable_static_kernel=true` with `enable_super_kernel=false`), with separate HCCL socket ranges (`63000-63099` / `63100-63199`) and buffer sizes (`512` / `768`).
     - Mooncake connects Prefill (`kv_producer`, port `33610`) and Decode (`kv_consumer`, port `33630`) via `MooncakeConnectorV2`.
 
 === "A3 series"
@@ -955,7 +953,6 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
         --enable-auto-tool-choice \
         --tool-call-parser qwen4 \
         --reasoning-parser qwen4 \
-        --limit-mm-per-prompt '{"image":{"count":35,"width":448,"height":448},"video":0}' \
         --data-parallel-size 1 \
         --tensor-parallel-size 1 \
         --pipeline-parallel-size 2 \
@@ -1016,7 +1013,6 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
         --enable-auto-tool-choice \
         --tool-call-parser qwen4 \
         --reasoning-parser qwen4 \
-        --limit-mm-per-prompt '{"image":{"count":35,"width":448,"height":448},"video":0}' \
         --data-parallel-size 2 \
         --tensor-parallel-size 1 \
         --pipeline-parallel-size 1 \
