@@ -77,6 +77,10 @@ def register_model():
     )
     ModelRegistry.register_model("Glm5DSparkForCausalLM", "vllm_ascend.models.glm5_dspark:Glm5DSparkForCausalLM")
     ModelRegistry.register_model(
+        "LingV3ForCausalLMDSparkMLA",
+        "vllm_ascend.models.bailing_moe_v3.dspark:LingV3ForCausalLMDSparkMLA",
+    )
+    ModelRegistry.register_model(
         "Qwen3OmniDSparkModel",
         "vllm_ascend.models.qwen3_dspark:AscendQwen3DSparkForCausalLM",
     )

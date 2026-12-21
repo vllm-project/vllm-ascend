@@ -64,6 +64,24 @@ def _sample(
     )
 
 
+@pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A3, reason="A3 rounding regression")
+def test_sparse_upper_tail_stays_on_positive_mass():
+    """The last vocabulary block is masked even when the draw is almost one."""
+    support = torch.arange(19) * 8192 + 37
+    logits = torch.full((1, 157184), -torch.inf)
+    logits[0, support] = torch.randn(19, generator=torch.Generator().manual_seed(223)) * 2.5
+    # The sampler's seed and position give a draw of 1 - 2**-24 on A3.
+    sampled = _sample(
+        logits.to(DEVICE),
+        torch.zeros(1, dtype=torch.int32, device=DEVICE),
+        torch.ones(1, device=DEVICE),
+        torch.tensor([1031], dtype=torch.int64, device=DEVICE),
+        torch.tensor([516691], dtype=torch.int64, device=DEVICE),
+        apply_temperature=False,
+    )
+    assert sampled.item() in support.tolist()
+
+
 @pytest.mark.skipif(
     get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
     reason="Requires Ascend A2/A3/A5",

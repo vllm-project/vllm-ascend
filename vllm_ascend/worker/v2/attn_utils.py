@@ -444,6 +444,7 @@ def build_attn_metadata(
     seq_lens_cpu_upper_bound: torch.Tensor | None = None,
     num_computed_tokens_cpu: torch.Tensor | None = None,
     positions: torch.Tensor | None = None,
+    rotary_positions: torch.Tensor | None = None,
     attn_state: Any | None = None,
     graph_pad_size: int = -1,
     num_actual_tokens: int | None = None,
@@ -613,15 +614,25 @@ def build_attn_metadata(
                     common_attn_metadata,
                     query_start_loc_cpu=common_attn_metadata.query_start_loc_cpu[: num_actual_reqs + 1],
                 )
-            metadata_variants = [(attn_group.layer_names, common_attn_metadata)]
+            group_common = common_attn_metadata
+            if (
+                rotary_positions is not None
+                and is_sfa_builder
+                and getattr(attn_metadata_builder, "bailing_rotary_emb", None) is not None
+            ):
+                # Only the attention layer consumes T/H/W coordinates. Pooling
+                # and cache addressing must keep the absolute token positions.
+                group_common = copy(common_attn_metadata)
+                group_common.positions = rotary_positions
+            metadata_variants = [(attn_group.layer_names, group_common)]
             if is_sfa_builder and draft_layer_names:
                 target_names = [name for name in attn_group.layer_names if name not in draft_layer_names]
                 draft_names = [name for name in attn_group.layer_names if name in draft_layer_names]
                 if draft_names:
-                    draft_common = copy(common_attn_metadata)
+                    draft_common = copy(group_common)
                     draft_common.copy_sfa_draft_index = 0
                     draft_common.copy_sfa_restore_tails = False
-                    metadata_variants = ([(target_names, common_attn_metadata)] if target_names else []) + [
+                    metadata_variants = ([(target_names, group_common)] if target_names else []) + [
                         (draft_names, draft_common)
                     ]
             attn_metadata_extra_kwargs = (

@@ -17,7 +17,9 @@ import builtins
 import json
 import math
 import os
-from types import SimpleNamespace
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from types import ModuleType, SimpleNamespace
 from unittest import mock
 
 import pytest
@@ -63,6 +65,103 @@ def test_register_customop_selects_gdn_before_import(device_type):
         assert register.call_count == len(utils.REGISTERED_ASCEND_OPS)
         utils.register_ascend_customop()
         assert register.call_count == len(utils.REGISTERED_ASCEND_OPS)
+
+
+@pytest.mark.parametrize(
+    ("model_config", "is_draft", "expected"),
+    [
+        (SimpleNamespace(architecture="BailingMoeV3ForCausalLM"), False, True),
+        (SimpleNamespace(architecture="BailingMoeV3VLForConditionalGeneration"), False, True),
+        (SimpleNamespace(architecture="BailingMoeV3MTPModel"), True, True),
+        (SimpleNamespace(hf_config=SimpleNamespace(architectures=["BailingMoeV3ForCausalLM"])), False, True),
+        (
+            SimpleNamespace(
+                hf_config=SimpleNamespace(text_config=SimpleNamespace(architectures=["BailingMoeV3ForCausalLM"]))
+            ),
+            False,
+            True,
+        ),
+        (SimpleNamespace(architecture="BailingMoeForCausalLM"), False, False),
+        (SimpleNamespace(architecture="BailingMoeV2_5ForCausalLM"), False, False),
+        (
+            SimpleNamespace(
+                architecture="OtherForCausalLM",
+                hf_config=SimpleNamespace(architectures=["BailingMoeV3ForCausalLM", "OtherForCausalLM"]),
+            ),
+            False,
+            False,
+        ),
+    ],
+)
+def test_deferred_bailing_registration_selects_target_or_draft_architecture(
+    monkeypatch, model_config, is_draft, expected
+):
+    operator = type("AscendBailingMoeV3KimiDeltaAttention", (), {})
+    module = ModuleType("vllm_ascend.models.bailing_moe_v3.kda")
+    module.AscendBailingMoeV3KimiDeltaAttention = operator
+    config = SimpleNamespace(
+        model_config=None if is_draft else model_config,
+        speculative_config=SimpleNamespace(draft_model_config=model_config) if is_draft else None,
+    )
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    with (
+        mock.patch.object(utils, "REGISTERED_ASCEND_OPS", {}),
+        mock.patch.object(
+            utils, "get_current_hardware_profile", return_value=get_hardware_profile(AscendDeviceType.A3)
+        ),
+    ):
+        utils.register_ascend_fla_customop(config)
+        assert (utils.REGISTERED_ASCEND_OPS.get("BailingMoeV3KimiDeltaAttention") is operator) is expected
+
+
+@pytest.mark.parametrize(
+    ("architecture", "device_type", "required"),
+    [
+        ("BailingMoeForCausalLM", AscendDeviceType.A3, False),
+        ("OtherForCausalLM", AscendDeviceType.A3, False),
+        ("BailingMoeV3ForCausalLM", AscendDeviceType._310P, False),
+        ("BailingMoeV3ForCausalLM", AscendDeviceType.A3, True),
+    ],
+)
+def test_deferred_bailing_registration_with_older_vllm(architecture, device_type, required):
+    original_import = builtins.__import__
+
+    def missing_bailing(name, *args, **kwargs):
+        if name == "vllm_ascend.models.bailing_moe_v3.kda":
+            raise ModuleNotFoundError("Bailing V3 is unavailable", name="vllm.model_executor.models.bailing_moe_v3")
+        return original_import(name, *args, **kwargs)
+
+    config = SimpleNamespace(model_config=SimpleNamespace(architecture=architecture))
+    with (
+        mock.patch("builtins.__import__", side_effect=missing_bailing),
+        mock.patch.object(utils, "REGISTERED_ASCEND_OPS", {}),
+        mock.patch.object(utils, "get_current_hardware_profile", return_value=get_hardware_profile(device_type)),
+    ):
+        if required:
+            with pytest.raises(RuntimeError, match="Ling V3 on Ascend requires a vLLM build"):
+                utils.register_ascend_fla_customop(config)
+        else:
+            utils.register_ascend_fla_customop(config)
+        assert "BailingMoeV3KimiDeltaAttention" not in utils.REGISTERED_ASCEND_OPS
+
+
+def test_deferred_bailing_registration_preserves_class_identity_across_workers():
+    from vllm.model_executor.custom_op import op_registry_oot
+
+    config = SimpleNamespace(model_config=SimpleNamespace(architecture="BailingMoeV3ForCausalLM"))
+    with (
+        mock.patch.object(utils, "REGISTERED_ASCEND_OPS", {}),
+        mock.patch.object(
+            utils, "get_current_hardware_profile", return_value=get_hardware_profile(AscendDeviceType.A3)
+        ),
+    ):
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            rms_classes = list(pool.map(lambda _: utils.register_ascend_fla_customop(config), range(8)))
+        from vllm_ascend.models.bailing_moe_v3.kda import AscendBailingMoeV3KimiDeltaAttention
+
+        assert all(cls is rms_classes[0] for cls in rms_classes)
+        assert op_registry_oot["BailingMoeV3KimiDeltaAttention"] is AscendBailingMoeV3KimiDeltaAttention
+        assert utils.REGISTERED_ASCEND_OPS["BailingMoeV3KimiDeltaAttention"] is AscendBailingMoeV3KimiDeltaAttention
 
 
 def test_cp_decode_stream_is_cached_and_separate_from_chunked_prefill():
@@ -727,6 +826,35 @@ def test_check_gdn_layer_supports_nested_layer_types():
     vllm_config = SimpleNamespace(model_config=SimpleNamespace(hf_config=hf_config))
 
     assert utils.check_gdn_layer(vllm_config) is True
+
+
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("capabilities", [{}, {"layer_types": None, "is_linear_attn": None}])
+def test_check_gdn_layer_supports_bailing_v3_without_capability_fields(nested, capabilities):
+    text_config = SimpleNamespace(architectures=["BailingMoeV3ForCausalLM"], **capabilities)
+    hf_config = SimpleNamespace(text_config=text_config) if nested else text_config
+    vllm_config = SimpleNamespace(model_config=SimpleNamespace(hf_config=hf_config))
+
+    assert utils.check_gdn_layer(vllm_config) is True
+
+
+@pytest.mark.parametrize("architectures", [None, []])
+def test_check_gdn_layer_returns_false_without_architecture_or_capabilities(architectures):
+    hf_config = SimpleNamespace(architectures=architectures)
+    vllm_config = SimpleNamespace(model_config=SimpleNamespace(hf_config=hf_config))
+
+    assert utils.check_gdn_layer(vllm_config) is False
+
+
+@pytest.mark.parametrize(
+    "architecture",
+    ["BailingMoeForCausalLM", "BailingMoeV2ForCausalLM", "BailingMoeV2_5ForCausalLM", "BailingMoeV3MTPModel"],
+)
+def test_check_gdn_layer_does_not_match_other_bailing_architectures(architecture: str):
+    hf_config = SimpleNamespace(architectures=[architecture])
+    vllm_config = SimpleNamespace(model_config=SimpleNamespace(hf_config=hf_config))
+
+    assert utils.check_gdn_layer(vllm_config) is False
 
 
 def test_check_gdn_layer_supports_qwen3_next_config():

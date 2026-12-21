@@ -7,9 +7,10 @@ import torch_npu  # noqa: F401 -- registers torch.npu used by the module under t
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
 from vllm_ascend.ascend_forward_context import MoECommType
-from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights
-from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
+from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_fused_experts_input
+from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput, build_mlp_compute_input
 from vllm_ascend.ops.fused_moe.dataclass.moe_quant import MoEQuantParams
+from vllm_ascend.ops.fused_moe.dataclass.token_dispatcher import MoETokenDispatchOutput
 from vllm_ascend.ops.fused_moe.moe_mlp import _unified_apply_activation, apply_moe_mlp
 from vllm_ascend.ops.fused_moe.routed_experts import AscendUnquantizedFusedMoEMethod
 from vllm_ascend.quantization.methods.w4a8.w4a8 import AscendW4A8DynamicFusedMoEMethod
@@ -39,6 +40,67 @@ def _mlp_compute_input(**kwargs):
 
 
 class TestW4A8RuntimeFlags(unittest.TestCase):
+    def test_experts_sharing_communication_keep_their_own_limits(self):
+        x = torch.ones(1, 8)
+        dispatch = MoETokenDispatchOutput(
+            hidden_states=x, group_list=torch.tensor([1]), group_list_type=1, combine_metadata=SimpleNamespace()
+        )
+        silu, step = MoEActivation.SILU, MoEActivation.SWIGLUSTEP
+        for shared_act, shared_limit, activation, limit, expected in (
+            (step, 7.0, silu, None, 0.0),  # Ling unclipped
+            (step, 7.0, step, 10.0, 10.0),  # Ling clipped
+            (silu, None, step, 10.0, 10.0),
+            (step, None, step, None, 0.0),  # Step3p5 uses the default limit
+            (silu, 7.0, silu, None, 7.0),  # DeepSeek V4.1
+            (silu, None, silu, 10.0, 0.0),  # Qwen3.8-Flash-Next
+            (MoEActivation.SITU, None, MoEActivation.SITU, 10.0, 0.0),
+        ):
+            common = SimpleNamespace(
+                activation=shared_act,
+                activation_situ_beta=4.0,
+                activation_situ_linear_beta=25.0,
+                swiglu_alpha=1.5,
+                swiglu_beta=0.25,
+                swiglu_limit=shared_limit,
+            )
+            fused = build_fused_experts_input(
+                hidden_states=x,
+                topk_weights=torch.ones(1, 1),
+                topk_ids=torch.zeros(1, 1, dtype=torch.int32),
+                activation=activation,
+                layer=SimpleNamespace(moe_config=SimpleNamespace(swiglu_limit=limit)),
+                quant_type=QuantType.W4A8,
+                dynamic_eplb=False,
+            )
+            mlp = build_mlp_compute_input(
+                fused_experts_input=fused, token_dispatch_output=dispatch, moe_config=common, use_fusion_ops=False
+            )
+            self.assertEqual(mlp.swiglu_limit, expected)
+            self.assertEqual((mlp.activation_situ_beta, mlp.activation_situ_linear_beta), (4.0, 25.0))
+            self.assertEqual((mlp.swiglu_alpha, mlp.swiglu_beta), (1.5, 0.25))
+
+    def test_swiglustep_gmm1_uses_per_channel_scaling(self):
+        method = AscendW4A8DynamicFusedMoEMethod.__new__(AscendW4A8DynamicFusedMoEMethod)
+        method.use_expert_weight_list = False
+        layer = SimpleNamespace(
+            w13_weight=torch.empty(2, 8, 4, dtype=torch.int32),
+            w13_weight_scale=torch.ones(2, 32, dtype=torch.int64),
+            w2_weight=torch.empty(2, 16, 1, dtype=torch.int32),
+            w2_weight_scale=torch.ones(2, 1, 8, dtype=torch.int64),
+        )
+        for activation, limit, expected_shape in (
+            (MoEActivation.SWIGLUSTEP, 10.0, (2, 1, 32)),
+            (MoEActivation.SWIGLUSTEP, 0.0, (2, 32)),
+            (MoEActivation.GELU, 10.0, (2, 32)),
+        ):
+            mlp = _mlp_compute_input(layer=layer, activation=activation, swiglu_limit=limit)
+            with (
+                patch("torch_npu.npu_dynamic_quant", return_value=("qx", torch.ones(4)), create=True),
+                patch("torch_npu.npu_grouped_matmul", return_value=["bf16_out"], create=True) as gmm,
+            ):
+                self.assertEqual(method.apply_gmm1(mlp), "bf16_out")
+            self.assertEqual(gmm.call_args.kwargs["scale"][0].shape, expected_shape)
+
     def test_w4a8_per_channel_gmm_swiglu_flag(self):
         self.assertTrue(
             MoEQuantParams(quant_type=QuantType.W4A8, is_per_channel_weight=True).use_w4a8_per_channel_gmm_swiglu
@@ -592,15 +654,15 @@ class TestUnifiedApplyActivation(unittest.TestCase):
         up = linear_beta * torch.tanh(up / linear_beta)
         self.assertTrue(torch.allclose(out, gate * up))
 
-    def test_swiglustep_uses_hardcoded_limit(self):
+    def test_swiglustep_honors_layer_limit_and_preserves_default(self):
         with patch(f"{MOE_MLP}.AscendSwigluStepAndMul.swiglustep_forward", return_value="out") as mock_act:
-            out = _unified_apply_activation(
-                _mlp_compute_input(activation=MoEActivation.SWIGLUSTEP, swiglu_limit=5.0),
-                "x",
-                self._quant_method(),
-            )
-        self.assertEqual(out, "out")
-        mock_act.assert_called_once_with("x", limit=7.0)
+            for limit, expected in ((10.0, 10.0), (0.0, 7.0), (None, 7.0)):
+                _unified_apply_activation(
+                    _mlp_compute_input(activation=MoEActivation.SWIGLUSTEP, swiglu_limit=limit),
+                    "x",
+                    self._quant_method(),
+                )
+                mock_act.assert_called_with("x", limit=expected)
 
     def test_swigluoai_uninterleave_uses_clipped_swiglu(self):
         with patch(f"{MOE_MLP}.DeviceOperator.clipped_swiglu", return_value="out") as mock_act:

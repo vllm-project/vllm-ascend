@@ -227,6 +227,8 @@ def _make_builder(
     block_size: int = 16,
     num_speculative_blocks: int = 0,
     cudagraph_mode: CUDAGraphMode = CUDAGraphMode.NONE,
+    architecture: str | None = None,
+    use_v2: bool = False,
 ):
     vllm_config = _make_vllm_config(
         num_heads=num_heads,
@@ -234,6 +236,8 @@ def _make_builder(
         mamba_cache_mode=mamba_cache_mode,
         cudagraph_mode=cudagraph_mode,
     )
+    vllm_config.model_config.architecture = architecture
+    vllm_config.use_v2_model_runner = use_v2
     spec = MambaSpec(
         block_size=block_size,
         shapes=((1,), (1,)),
@@ -1115,6 +1119,125 @@ def test_one_token_prefill_selection_respects_recurrent_state(
     assert common_attn_metadata.is_prefilling.tolist() == [True]
     assert attn_metadata.num_decodes == expected_decodes
     assert attn_metadata.num_prefills == expected_prefills
+
+
+@pytest.mark.parametrize("builder_cls", [AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder])
+@pytest.mark.parametrize("graph_mode", [CUDAGraphMode.NONE, CUDAGraphMode.FULL_DECODE_ONLY])
+@pytest.mark.parametrize(
+    "use_v2,drafts,spec_rows",
+    [
+        (True, [0], [0]),
+        (True, [0, 0], [0, 1]),
+        (True, [-1, 0], [1]),
+        (True, [5, 0, -1], [0, 1]),
+        (True, [-1], []),
+        (False, [0, 0], []),
+        (False, [-1, 0], []),
+        (False, [5, 0, -1], [0, 1]),
+    ],
+)
+def test_zero_draft_decode_keeps_accepted_offset(monkeypatch, builder_cls, graph_mode, use_v2, drafts, spec_rows):
+    _patch_missing_runtime_cdiv(monkeypatch)
+    # MRV2 marks a one-token verification with 0 so the previous step's
+    # accepted-token offset still selects the correct recurrent state.
+    device = torch.device("cpu")
+    num_spec = 5
+    block_size = 16
+    query_lens = [max(0, n) + 1 for n in drafts]
+    batch = BatchSpec(seq_lens=[block_size * (num_spec + 1)] * len(drafts), query_lens=query_lens)
+    common = create_common_attn_metadata(batch, block_size, device)
+    common.is_prefilling.zero_()
+    builder = _make_builder(
+        device=device,
+        num_heads=32,
+        num_speculative_tokens=num_spec,
+        builder_cls=builder_cls,
+        cudagraph_mode=graph_mode,
+        architecture="BailingMoeV3VLForConditionalGeneration",
+        use_v2=use_v2,
+    )
+    accepted = torch.tensor([4, 2, 3][: len(drafts)], dtype=torch.int32)
+    metadata = builder.build(
+        0,
+        common,
+        num_accepted_tokens=accepted.clone(),
+        num_decode_draft_tokens_cpu=torch.tensor(drafts, dtype=torch.int32),
+        num_actual_reqs=batch.batch_size,
+    )
+
+    assert metadata.num_spec_decodes == len(spec_rows)
+    if not spec_rows:
+        assert metadata.num_decodes == batch.batch_size
+        assert metadata.spec_sequence_masks is None
+        assert metadata.num_accepted_tokens is None
+        assert metadata.spec_decode_metadata is None
+        return
+    assert metadata.spec_sequence_masks.tolist() == [i in spec_rows for i in range(batch.batch_size)]
+    assert metadata.spec_query_start_loc.diff().tolist() == [query_lens[i] for i in spec_rows]
+    assert torch.equal(metadata.num_accepted_tokens, accepted[spec_rows])
+    conv = metadata.spec_decode_metadata.spec_causal_conv1d
+    assert torch.equal(conv.num_accepted_tokens, accepted[spec_rows])
+
+
+@pytest.mark.parametrize("seq_len,accepted,expected_slot", [(104, 3, 43), (640, 6, 46), (641, 1, 42)])
+def test_zero_draft_kda_graph_refreshes_aligned_state(seq_len, accepted, expected_slot):
+    device = torch.device("cpu")
+    builder = _make_builder(
+        device=device,
+        num_heads=32,
+        num_speculative_tokens=5,
+        num_speculative_blocks=5,
+        mamba_cache_mode="align",
+        block_size=640,
+        builder_cls=AscendGDNHostMetadataBuilder,
+        cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+        architecture="BailingMoeV3VLForConditionalGeneration",
+        use_v2=True,
+    )
+    capture = create_common_attn_metadata(BatchSpec([1, 1], [1, 1]), 640, device)
+    capture.block_table_tensor = torch.arange(14, dtype=torch.int32).view(2, 7) + 1
+    captured = builder.build_for_cudagraph_capture(capture)
+    assert captured.num_spec_decodes == 2
+    conv = captured.spec_decode_metadata.spec_causal_conv1d
+
+    replay = create_common_attn_metadata(BatchSpec([seq_len, 0], [1, 1]), 640, device)
+    replay.block_table_tensor = torch.arange(14, dtype=torch.int32).view(2, 7) + 41
+    actual = builder.build(
+        0,
+        replay,
+        num_accepted_tokens=torch.tensor([accepted, 5], dtype=torch.int32),
+        num_decode_draft_tokens_cpu=torch.tensor([0, -1], dtype=torch.int32),
+        num_actual_reqs=1,
+    )
+    assert actual.num_actual_tokens == actual.num_spec_decodes == 1
+    assert conv.query_start_loc.tolist() == [0, 1, 1]
+    assert conv.num_accepted_tokens.tolist() == [accepted, 1]
+    slots = captured.spec_state_indices_tensor
+    assert slots.data_ptr() == actual.spec_state_indices_tensor.data_ptr()
+    assert slots[0, conv.num_accepted_tokens[0] - 1].item() == expected_slot
+    assert (slots[1] == NULL_BLOCK_ID).all()
+    assert replay.query_start_loc_cpu.tolist() == [0, 1, 2]
+
+
+@pytest.mark.parametrize(
+    "architecture",
+    ["Qwen3NextForCausalLM", "Qwen4ExpForConditionalGeneration", "Glm5NextForCausalLM", "DeepseekV41ForCausalLM"],
+)
+def test_other_v2_models_keep_plain_zero_draft_capture(architecture):
+    device = torch.device("cpu")
+    builder = _make_builder(
+        device=device,
+        num_heads=32,
+        num_speculative_tokens=5,
+        builder_cls=AscendGDNHostMetadataBuilder,
+        cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+        architecture=architecture,
+        use_v2=True,
+    )
+    common = create_common_attn_metadata(BatchSpec([1], [1]), 16, device)
+    metadata = builder.build_for_cudagraph_capture(common)
+    assert metadata.num_spec_decodes == 0
+    assert metadata.num_decodes == 1
 
 
 @pytest.mark.parametrize(

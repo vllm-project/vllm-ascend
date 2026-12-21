@@ -522,7 +522,13 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
         w1, w1_scale, _, w2_scale = self._get_mlp_weights(layer)
         bias1, _ = self._get_mlp_scale_bias(layer)
         group_list, group_list_type = self._maybe_convert_group_list(mlp_compute_input)
-        scale = [w1_scale[0].to(w2_scale[0].dtype)]
+        if mlp_compute_input.activation == MoEActivation.SWIGLUSTEP and mlp_compute_input.swiglu_limit:
+            # Ling's explicitly clipped layers need a singleton group axis:
+            # [E, 1, N] for packed experts or [1, N] for each expert.
+            scale = [item.to(w2_scale[0].dtype) for item in w1_scale]
+            scale = [item.unsqueeze(-2) if item.ndim == weight.ndim - 1 else item for item, weight in zip(scale, w1)]
+        else:
+            scale = [w1_scale[0].to(w2_scale[0].dtype)]
         hidden_states = torch_npu.npu_grouped_matmul(
             x=[hidden_states],
             weight=w1 if isinstance(w1, list) else [w1],

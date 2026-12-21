@@ -128,6 +128,34 @@ def register_cache_specs():
     register_all_kvcache_specs(None)
 
 
+def test_ling_dspark_dense_mla_uses_private_slots_in_full_group():
+    config = make_config()
+    specs = make_specs(pool=4)
+    dense_names = [f"model.layers.{index}.attn" for index in range(72, 75)]
+    for name in dense_names:
+        specs[name] = replace(
+            specs["model.layers.3.attn"], model_version="ling_dspark", non_causal_multi_token_decode=True
+        )
+    groups = get_glm5_next_kv_cache_groups(config, specs)
+    layout = _get_glm5_next_cache_layout(groups)
+    assert layout is not None
+    assert groups[0].layer_names[-3:] == dense_names
+    assert layout.main_slot_count == 4
+    assert layout.small_slot_count == 1
+    plan = get_glm5_next_kv_cache_config(config, groups, 10 * get_glm5_next_pool_bytes_per_block(groups))
+    assert plan.num_blocks == 10
+    assert [get_kv_cache_tensor_layers(t) for t in plan.kv_cache_tensors[1:4]] == [[name] for name in dense_names]
+
+
+def test_unrelated_dense_mla_still_rejected_in_pooled_group():
+    specs = make_specs(pool=4)
+    specs["model.layers.72.attn"] = replace(
+        specs["model.layers.3.attn"], model_version=None, non_causal_multi_token_decode=True
+    )
+    with pytest.raises(ValueError, match="unsupported cache role"):
+        get_glm5_next_kv_cache_groups(make_config(), specs)
+
+
 @pytest.mark.parametrize("pool", [4, 16])
 def test_groups_share_block_ids_and_pack_two_page_classes(pool):
     config = make_config()

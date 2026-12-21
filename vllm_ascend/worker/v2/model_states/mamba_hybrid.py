@@ -40,6 +40,7 @@ from vllm.v1.worker.mamba_utils import (
 )
 from vllm.v1.worker.utils import AttentionGroup
 
+from vllm_ascend.models.bailing_moe_v3 import use_zero_draft_kda
 from vllm_ascend.utils import model_uses_kpool_indexer
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
@@ -94,6 +95,30 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
         self._layerwise_mamba_copy: _LayerwiseMambaCopyState | None = None
         self._layer_state_ranges: dict[str, tuple[int, int]] | None = None
         self._pending_bulk_copy: tuple[MambaSpecDecodeGPUContext, int, torch.Tensor] | None = None
+        # Only Ling V3 VL consumes M-RoPE in the SFA metadata builder. Other
+        # models may still update their coordinates during multimodal pruning.
+        self._bailing_mrope = (
+            self.rope_state
+            if getattr(self.model_config, "architecture", None) == "BailingMoeV3VLForConditionalGeneration"
+            and self.model_config.use_mla
+            else None
+        )
+
+    def prepare_attn_rotary_positions(self, input_batch, req_states) -> None:
+        if self._bailing_mrope is None:
+            return
+        self._bailing_mrope.prepare_positions(
+            input_batch.idx_mapping,
+            input_batch.query_start_loc,
+            req_states.prefill_len.gpu,
+            req_states.num_computed_tokens.gpu,
+        )
+        self._bailing_mrope.positions[:, input_batch.num_tokens : input_batch.num_tokens_after_padding].zero_()
+
+    def prepare_inputs(self, input_batch, req_states) -> dict[str, Any]:
+        if self._bailing_mrope is None:
+            return super().prepare_inputs(input_batch, req_states)
+        return {"positions": self._bailing_mrope.get_positions(input_batch.num_tokens_after_padding)}
 
     def _get_layer_state_ranges(self, kv_cache_config: KVCacheConfig) -> dict[str, tuple[int, int]]:
         """Map every mamba layer name to its (start, end) range in the
@@ -464,6 +489,14 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
                         # pure-spec GDN path so its persistent state metadata is
                         # refreshed before graph replay.
                         num_decode_draft_tokens_np[input_batch.num_reqs :] = padded_query_lens - 1
+            if use_zero_draft_kda(self.vllm_config):
+                # A single verification token still reads the last accepted
+                # state. Never reclassify prompt tokens or graph padding.
+                live = input_batch.num_reqs
+                zero_draft = ~is_prefilling_np & (input_batch.num_scheduled_tokens[:live] == 1)
+                if num_draft_tokens_per_req is not None:
+                    zero_draft &= num_draft_tokens_per_req[:live] == 0
+                np.copyto(num_decode_draft_tokens_np[:live], 0, where=zero_draft)
             num_decode_draft_tokens_cpu = torch.from_numpy(num_decode_draft_tokens_np)
 
         model_specific_metadata = MambaHybridAttnMetadata(
@@ -471,6 +504,7 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
             num_accepted_tokens=num_accepted_tokens,
             num_decode_draft_tokens_cpu=num_decode_draft_tokens_cpu,
         )
+        rotary_state = getattr(self, "_bailing_mrope", None)
         return build_attn_metadata(
             attn_groups=attn_groups,
             num_reqs=num_reqs,
@@ -490,6 +524,7 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
             parallel_config=self.vllm_config.parallel_config,
             seq_lens_np=input_batch.seq_lens_np,
             positions=input_batch.positions,
+            rotary_positions=rotary_state.get_positions(num_input_tokens) if rotary_state is not None else None,
             attn_state=input_batch.attn_state,
             model_specific_attn_metadata=model_specific_metadata,
             pcp_context=pcp_context,

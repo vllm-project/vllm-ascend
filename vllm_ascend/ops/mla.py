@@ -200,7 +200,17 @@ class AscendMultiHeadLatentAttention(MultiHeadLatentAttentionWrapper):
         hf_config = get_current_vllm_config().model_config.hf_text_config
         self.tp_size = get_tensor_model_parallel_world_size()
         self.layers = hf_config.num_hidden_layers
-        if mla_modules.indexer is not None:
+        use_ling_csa = getattr(mla_modules.indexer, "is_ling_csa", False) is True
+        # Ling applies its head-wise gate and dense projection after the wrapper.
+        self.output_size = num_heads * v_head_dim if use_ling_csa else hidden_size
+        attn_backend = None
+        if use_ling_csa:
+            from vllm_ascend.models.bailing_moe_v3.attention import BailingSFABackend
+            from vllm_ascend.models.bailing_moe_v3.indexer import AscendLingCSAIndexer
+
+            attn_backend = BailingSFABackend
+            ascend_indexer = AscendLingCSAIndexer(mla_modules.indexer, prefix, get_current_vllm_config())
+        elif mla_modules.indexer is not None:
             ascend_indexer = IndexerWrapper(mla_modules.indexer, self.qk_rope_head_dim)
         else:
             ascend_indexer = None
@@ -221,6 +231,7 @@ class AscendMultiHeadLatentAttention(MultiHeadLatentAttentionWrapper):
             quant_config=quant_config,
             prefix=f"{prefix}.attn",
             use_sparse=mla_modules.is_sparse,
+            attn_backend=attn_backend,
             indexer=ascend_indexer,
             skip_topk=skip_topk,
             topk_indices_buffer=getattr(mla_modules, "topk_indices_buffer", None),
@@ -238,6 +249,10 @@ class AscendMultiHeadLatentAttention(MultiHeadLatentAttentionWrapper):
             use_mla_rope=mla_modules.rotary_emb is not None,
             layer_name=f"{prefix}.attn",
         )
+        if use_ling_csa:
+            # Reuse the pooled indexer's three-cache allocation contract.
+            self.mla_attn.model_version = "glm5_next"
+            self.mla_attn.indexes_kv_by_block_stride = True
 
         # Fused preprocess (mlapo/prolog_v3) owns transpose+NZ for these
         # layers, so quant methods must skip their own NZ conversion.
@@ -271,7 +286,7 @@ class AscendMultiHeadLatentAttention(MultiHeadLatentAttentionWrapper):
         kv_cache: torch.Tensor | None = None,
         attn_metadata: AttentionMetadata | None = None,
     ) -> torch.Tensor:
-        hidden_dim = self.hidden_size
+        hidden_dim = self.output_size
         num_output_tokens = (hidden_states.shape[0] + self.output_token_shard_size - 1) // self.output_token_shard_size
         output = torch.empty((num_output_tokens, hidden_dim), dtype=hidden_states.dtype, device=hidden_states.device)
 

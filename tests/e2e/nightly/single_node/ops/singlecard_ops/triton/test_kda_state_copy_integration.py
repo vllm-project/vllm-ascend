@@ -22,6 +22,110 @@ from vllm_ascend.ops.triton import kda_state_copy_kernel as lowlevel
 KDA_LAUNCHER_SKIP = pytest.mark.skip(reason="Triton Ascend KDA state-copy launcher arguments are incompatible")
 
 
+@pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A3, reason="Ling bounded-gate regression on A3")
+@torch.inference_mode()
+def test_bailing_kda_prefill_gate_is_causal():
+    """Changing the gate at the midpoint of the second chunk must preserve all earlier outputs."""
+    from vllm_ascend.models.bailing_moe_v3.kda import AscendBailingMoeV3KimiDeltaAttention
+
+    length, heads, dim = 97, 8, 128
+    shape = (1, length, heads, dim)
+    generator = torch.Generator().manual_seed(1532)
+
+    def sample(size):
+        return torch.randn(size, generator=generator, dtype=torch.float32, device="cpu")
+
+    q, k, v, gate = [sample(shape).bfloat16().to("npu") for _ in range(4)]
+    beta = sample(shape[:-1]).sigmoid().to("npu")
+    a_log = torch.zeros(1, 1, heads, 1, dtype=torch.float32, device="npu")
+    dt_bias = torch.full((heads * dim,), -3.0, dtype=torch.float32, device="npu")
+    original_v = v.cpu()
+
+    def evaluate(raw_gate):
+        output, state = AscendBailingMoeV3KimiDeltaAttention._run_chunk_kda(
+            q,
+            k,
+            v,
+            raw_gate,
+            beta,
+            torch.zeros(1, heads, dim, dim, dtype=torch.float32, device="npu"),
+            cu_seqlens=(0, length),
+            chunk_indices=(0, 0, 0, 1),
+            a_log=a_log,
+            dt_bias=dt_bias,
+            lower_bound=-5.0,
+        )
+        output = output.cpu()
+        assert torch.isfinite(output).all()
+        assert torch.isfinite(state.cpu()).all()
+        torch.testing.assert_close(v.cpu(), original_v, rtol=0, atol=0)
+        return output
+
+    before = evaluate(gate)
+    position = 80
+    edited = gate.clone()
+    edited[:, position] = gate[:, 5]
+    after = evaluate(edited)
+    torch.testing.assert_close(before[:, :position], after[:, :position], rtol=0, atol=0)
+    assert not torch.equal(before[:, position:], after[:, position:])
+
+
+@pytest.mark.parametrize(
+    "lengths,accepted",
+    [([1], [3]), ([2], [6]), ([1, 6], [4, 3]), ([6, 1], [6, 5]), ([1, 0], [6, 1]), ([6], [6])],
+)
+@torch.inference_mode()
+def test_bailing_kda_short_verification(lengths, accepted):
+    """Compare to independent requests starting from their committed state."""
+    from vllm_ascend.models.bailing_moe_v3.kda import AscendBailingMoeV3KimiDeltaAttention
+    from vllm_ascend.ops.kda import run_recurrent_kda
+
+    cls = AscendBailingMoeV3KimiDeltaAttention
+    layer = cls.__new__(cls)
+    torch.nn.Module.__init__(layer)
+    heads, dim = 8, 128
+    layer.gate_lower_bound = -5.0
+    layer.A_log = torch.zeros(heads, device="npu")
+    layer.dt_bias = torch.zeros(heads * dim, device="npu")
+    slots = [[11, 4, 7, 2, 9, 6], [1, 12, 3, 10, 5, 8]][: len(lengths)]
+    if not lengths[-1]:
+        slots[-1] = [0] * 6
+    state = torch.randn(13, heads, dim, dim, device="npu") * 0.05
+    layer.kv_cache = (None, state)
+    initialize_kda_state_copy({"layer": layer}, len(lengths))
+    spec = torch.tensor(slots, dtype=torch.int32, device="npu")
+    counts = torch.tensor(accepted, dtype=torch.int32, device="npu")
+    starts = torch.tensor([0, *lengths], dtype=torch.int32, device="npu").cumsum(0, dtype=torch.int32)
+    shape = (1, sum(lengths), heads, dim)
+    inputs = [torch.randn(shape, dtype=torch.bfloat16, device="npu") for _ in range(4)]
+    inputs.append(torch.rand(shape[:-1], dtype=torch.float32, device="npu"))
+    expected = state.clone()
+    outputs = []
+    offset = 0
+    for i, length in enumerate(lengths):
+        if length == 0:
+            continue
+        expected[slots[i][0]].copy_(state[slots[i][accepted[i] - 1]])
+        outputs.append(
+            run_recurrent_kda(
+                *(x[:, offset : offset + length].contiguous() for x in inputs),
+                expected,
+                torch.tensor([0, length], dtype=torch.int32, device="npu"),
+                spec[i : i + 1],
+                layer.A_log,
+                layer.dt_bias,
+                lower_bound=layer.gate_lower_bound,
+                num_accepted_tokens=torch.ones_like(counts[:1]),
+            )
+        )
+        offset += length
+
+    actual = layer._run_recurrent(*inputs, state, starts, spec, num_accepted_tokens=counts)
+    torch.testing.assert_close(actual, torch.cat(outputs, dim=1), rtol=0, atol=0)
+    torch.testing.assert_close(state, expected, rtol=0, atol=0)
+    assert counts.tolist() == accepted
+
+
 def _forbid_compilation(monkeypatch):
     """Fail loudly on both kernel JIT and compiler API entry during serving."""
 

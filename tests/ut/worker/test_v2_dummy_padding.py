@@ -67,6 +67,26 @@ def _make_graph_manager(buffers, mode, uniform, capture_size):
     return manager
 
 
+@pytest.mark.parametrize(
+    "limits,replay", [([], False), ([0], False), ([40954], True), ([40955], False), ([4, 5], False)]
+)
+def test_ling_dspark_graph_dispatch(buffers, limits, replay, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    manager = _make_graph_manager(buffers, CUDAGraphMode.FULL_DECODE_ONLY, 6, 6)
+    # Other models do not need Ling's request state or its replay limits.
+    assert manager.dispatch(1, 6, 6, 0).cg_mode == CUDAGraphMode.FULL
+    manager._ling_dspark_graph = True
+    manager.model_runner = SimpleNamespace(
+        req_states=SimpleNamespace(req_id_to_index={str(i): i for i in range(len(limits))}, max_seq_len=limits)
+    )
+    expected = CUDAGraphMode.FULL if replay else CUDAGraphMode.NONE
+    assert manager.dispatch(1, 6, 6, 0).cg_mode == expected
+    assert manager.dispatch(1, 1, 1, 0).cg_mode == CUDAGraphMode.NONE
+    (tmp_path / "force_eager.flag").touch()
+    assert manager.dispatch(1, 6, 6, 0).cg_mode == CUDAGraphMode.NONE
+    assert manager._graphs_captured
+
+
 @pytest.mark.parametrize("num_reqs,valid_tokens,padded_tokens", [(1, 2, 16), (3, 6, 8), (3, 7, 16), (2, 4, 4)])
 def test_piecewise_dummy_keeps_queries_and_pads_only_inputs(buffers, num_reqs, valid_tokens, padded_tokens):
     buffers.input_ids.fill_(99)

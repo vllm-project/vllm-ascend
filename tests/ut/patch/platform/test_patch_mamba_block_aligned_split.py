@@ -85,6 +85,42 @@ def test_pd_consumer_preserves_complete_speculative_window():
     assert result == 8
 
 
+@pytest.mark.parametrize("sparse", [False, True])
+@pytest.mark.parametrize("consumer", [None, False, True])
+@pytest.mark.parametrize(
+    ("architecture", "use_v2", "prefix_tokens", "expected_tokens"),
+    [
+        ("BailingMoeV3ForCausalLM", True, 0, 1),
+        ("BailingMoeV3VLForConditionalGeneration", True, 0, 1),
+        # Keep the control window inside a single 128-token block.
+        ("BailingMoeV3ForCausalLM", True, 373, 6),
+        ("Qwen3NextForCausalLM", True, 0, 6),
+        ("Qwen4ExpForConditionalGeneration", True, 0, 6),
+        ("DeepseekV41ForCausalLM", True, 0, 6),
+        ("BailingMoeV3ForCausalLM", False, 0, 6),
+    ],
+)
+def test_single_prompt_token_with_speculative_padding(
+    sparse, consumer, architecture, use_v2, prefix_tokens, expected_tokens
+):
+    scheduler = _scheduler(is_kv_consumer=consumer, uses_sparse_index_kpool=sparse)
+    scheduler.vllm_config.model_config.architecture = architecture
+    scheduler.vllm_config.use_v2_model_runner = use_v2
+    scheduler.num_spec_tokens = 5
+    request = _request(num_computed_tokens=0, num_prompt_tokens=prefix_tokens + 1, num_tokens=prefix_tokens + 1)
+
+    # When joining an active decode batch, even a fresh prompt can arrive padded.
+    result = _mamba_block_aligned_split(
+        scheduler,
+        request,
+        num_new_tokens=1 + scheduler.num_spec_tokens,
+        num_new_local_computed_tokens=0 if consumer else prefix_tokens,
+        num_external_computed_tokens=prefix_tokens if consumer else 0,
+    )
+
+    assert result == expected_tokens
+
+
 def test_producer_retains_upstream_mamba_boundary_split():
     result = _mamba_block_aligned_split(
         _scheduler(is_kv_consumer=False),

@@ -16,6 +16,7 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 #
+import os
 from collections.abc import Callable
 from contextlib import contextmanager
 from typing import Any
@@ -46,6 +47,7 @@ from vllm_ascend.compilation.updatable_graph import (
     ContextSource,
     UpdatableGraph,
 )
+from vllm_ascend.models.bailing_moe_v3 import DSPARK_GRAPH_MAX_SEQ_LEN, DSPARK_GRAPH_QUERY_LEN, use_ling_dspark_graph
 from vllm_ascend.utils import use_updatable_graph
 from vllm_ascend.worker.v2.utils import communicator_switch
 
@@ -83,6 +85,9 @@ def _get_graph_update_backend(
 class ModelAclGraphManager(ModelCudaGraphManager):
     """ACL Model Cuda Graph Manager for Ascend NPUs."""
 
+    _ling_dspark_graph = False
+    _ling_replays = 0
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -107,6 +112,7 @@ class ModelAclGraphManager(ModelCudaGraphManager):
         )
         self.breakable_cg_runner: BreakableACLGraphWrapper | None = None
         self.model_runner = model_runner
+        self._ling_dspark_graph = use_ling_dspark_graph(vllm_config)
         self.update_stream = self.model_runner.update_stream
         self.capture_sizes = collect_sorted_captured_token_sizes(self._capture_descs)
         if super().needs_capture():
@@ -115,6 +121,38 @@ class ModelAclGraphManager(ModelCudaGraphManager):
     def init_breakable_cg_runner(self, model: nn.Module) -> None:
         if self.breakable_cg_runner is None:
             self.breakable_cg_runner = BreakableACLGraphWrapper(model, self.vllm_config)
+
+    def dispatch(
+        self,
+        num_reqs: int,
+        num_tokens: int,
+        uniform_token_count: int | None,
+        num_active_loras: int,
+        max_query_len: int | None = None,
+        num_ubatches: int = 1,
+    ) -> BatchExecutionDescriptor:
+        desc = super().dispatch(
+            num_reqs, num_tokens, uniform_token_count, num_active_loras, max_query_len, num_ubatches
+        )
+        if not self._ling_dspark_graph or desc.cg_mode == CUDAGraphMode.NONE:
+            return desc
+
+        # RequestState includes the output budget. Reserve another full verification block.
+        state = self.model_runner.req_states
+        ids = state.req_id_to_index.values()
+        if num_reqs == 1 and num_tokens == DSPARK_GRAPH_QUERY_LEN and len(ids) == 1:
+            limit = state.max_seq_len[next(iter(ids))]
+            fits = 0 < limit <= DSPARK_GRAPH_MAX_SEQ_LEN - DSPARK_GRAPH_QUERY_LEN
+            if fits and not os.path.isfile("force_eager.flag"):
+                return desc
+        logger.info_once("LING_GRAPH_FALLBACK running Ling DSpark outside the captured request bounds")
+        return BatchExecutionDescriptor(
+            cg_mode=CUDAGraphMode.NONE,
+            num_tokens=num_tokens,
+            num_reqs=num_reqs,
+            num_active_loras=desc.num_active_loras,
+            num_ubatches=num_ubatches,
+        )
 
     def run_fullgraph(self, desc: BatchExecutionDescriptor) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         """Override run_fullgraph to update full graph params in run_fullgraph."""
@@ -150,6 +188,10 @@ class ModelAclGraphManager(ModelCudaGraphManager):
         finally:
             if metadata is not None:
                 metadata.finish_replay()
+            if self._ling_dspark_graph:
+                self._ling_replays += 1
+                if self._ling_replays in (1, 10, 32, 100, 200, 300, 400, 500):
+                    logger.info("LING_GRAPH_PROBE replay=%d tokens=%d", self._ling_replays, num_tokens)
 
     def _graph_relay(self, attn_backend, desc, num_tokens, attn_metadata):
         self.update_stream.wait_stream(torch.npu.current_stream())

@@ -8,6 +8,7 @@ import torch
 from vllm.triton_utils import tl, triton
 
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
+from vllm_ascend.ops.triton.v2.sample.categorical_sample import _select_positive_mass
 
 _RESAMPLE_BLOCK_SIZE = 1024
 
@@ -255,13 +256,7 @@ def _categorical_finalize_kernel(
     total_mass = tl.sum(block_mass, axis=0)
     has_total_mass = total_mass > 0.0
     global_threshold = uniform * total_mass
-    block_prefix = tl.cumsum(block_mass, axis=0)
-    candidate_blocks = tl.where(
-        (block_prefix > global_threshold) & valid_block_mask & has_total_mass,
-        block_ids,
-        PADDED_NUM_BLOCKS,
-    )
-    selected_block = tl.minimum(tl.min(candidate_blocks, axis=0), num_blocks - 1)
+    selected_block = _select_positive_mass(block_mass, block_ids, global_threshold, PADDED_NUM_BLOCKS)
     block_prefix_before = tl.sum(tl.where(valid_block_mask & (block_ids < selected_block), block_mass, 0.0), axis=0)
     remaining_threshold = global_threshold - block_prefix_before
 
@@ -324,15 +319,7 @@ def _categorical_finalize_kernel(
     token_mass = tl.where(active_token_mask, token_mass, 0.0)
     selected_block_mass = tl.sum(token_mass, axis=0)
     has_selected_block_mass = selected_block_mass > 0.0
-    token_prefix = tl.cumsum(token_mass, axis=0)
-    candidate_offsets = tl.where(
-        (token_prefix > remaining_threshold) & valid_token_mask & has_selected_block_mass,
-        block_offsets,
-        BLOCK_SIZE,
-    )
-    selected_offset = tl.min(candidate_offsets, axis=0)
-    fallback_offset = tl.max(tl.where(valid_token_mask & (token_mass > 0.0), block_offsets, 0), axis=0)
-    selected_offset = tl.where(selected_offset < BLOCK_SIZE, selected_offset, fallback_offset)
+    selected_offset = _select_positive_mass(token_mass, block_offsets, remaining_threshold, BLOCK_SIZE)
 
     categorical_token = selected_block * BLOCK_SIZE + selected_offset
     zero_mass_fallback = tl.where(has_total_mass, selected_block * BLOCK_SIZE, 0)

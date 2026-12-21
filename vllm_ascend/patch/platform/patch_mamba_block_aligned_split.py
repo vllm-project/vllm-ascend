@@ -39,6 +39,7 @@ import inspect
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.request import Request
 
+from vllm_ascend.models.bailing_moe_v3 import use_zero_draft_kda
 from vllm_ascend.patch.platform.patch_kv_cache_coordinator import (
     _skips_eagle_block_drop,
 )
@@ -106,6 +107,16 @@ def _mamba_block_aligned_split(
     # no reusable Mamba state is ever materialized, so neither HBM nor the KV
     # pool can cache the prefix.
     has_computed_prefix = request.num_computed_tokens + num_new_local_computed_tokens + num_external_computed_tokens > 0
+    if (
+        not has_computed_prefix
+        and num_new_tokens > 1
+        and request.num_tokens == 1
+        and use_zero_draft_kda(self.vllm_config)
+    ):
+        # A fresh single-token prompt can join a running decode batch. Drop
+        # its placeholder drafts so KDA initializes both states on prefill
+        # instead of reading a previous request's recycled cache block.
+        return 1
     if kv_transfer_config is not None and kv_transfer_config.is_kv_consumer and has_computed_prefix:
         return num_new_tokens
 

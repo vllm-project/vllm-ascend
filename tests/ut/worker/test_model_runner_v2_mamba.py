@@ -480,12 +480,86 @@ def test_prepare_attn_keeps_actual_counts_separate_from_padding(
 
 
 @patch("vllm_ascend.worker.v2.model_states.mamba_hybrid.build_attn_metadata")
+@pytest.mark.parametrize(
+    ("graph_mode", "padding"),
+    [(CUDAGraphMode.NONE, []), (CUDAGraphMode.FULL, [1]), (CUDAGraphMode.FULL, [4])],
+)
+@pytest.mark.parametrize(
+    ("drafts", "scheduled", "prefilling", "expected"),
+    [
+        pytest.param(None, [1, 1], [False, False], [0, 0], id="no-draft-array"),
+        pytest.param([0, 0], [1, 1], [False, False], [0, 0], id="zero-drafts"),
+        pytest.param([0, 3], [1, 4], [False, False], [0, 3], id="mixed-drafts"),
+        pytest.param([0, 3], [1, 4], [False, True], [0, 3], id="prefill-with-placeholder-drafts"),
+        pytest.param([0, 0], [1, 0], [False, False], [0, -1], id="inactive-row"),
+        pytest.param([0, 0], [1, 1], [False, True], [0, -1], id="one-token-prefill"),
+        pytest.param(None, [1, 3], [False, True], [0, -1], id="chunked-prefill"),
+    ],
+)
+def test_prepare_attn_keeps_zero_draft_decode_offsets(
+    mock_build_attn_metadata, graph_mode, padding, drafts, scheduled, prefilling, expected
+):
+    """Row 0 accepted two drafts last step and must retain its recurrent state offset."""
+    state = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            model_config=SimpleNamespace(architecture="BailingMoeV3VLForConditionalGeneration"),
+            use_v2_model_runner=True,
+            num_speculative_tokens=3,
+            parallel_config=SimpleNamespace(),
+        ),
+        num_accepted_tokens_gpu=torch.tensor([1, 3], dtype=torch.int32),
+        max_model_len=1024,
+        recoverssm=None,
+    )
+    # A single FIA padding request may happen to be K+1 tokens wide. The
+    # real queries are not uniformly K+1, so this is not a pure-spec graph.
+    starts = np.cumsum([0, *scheduled, *padding], dtype=np.int32)
+    input_batch = SimpleNamespace(
+        num_reqs=2,
+        num_reqs_after_padding=2 + len(padding),
+        num_tokens=sum(scheduled),
+        num_tokens_after_padding=int(starts[-1]),
+        is_prefilling_np=np.array(prefilling),
+        prefill_runs_as_decode_np=None,
+        idx_mapping=torch.tensor([1, 0] + [99] * len(padding)),
+        num_draft_tokens_per_req=None if drafts is None else np.array(drafts, dtype=np.int32),
+        num_scheduled_tokens=np.array(scheduled, dtype=np.int32),
+        query_start_loc=torch.from_numpy(starts),
+        query_start_loc_np=starts,
+        seq_lens=None,
+        dcp_local_seq_lens=None,
+        seq_lens_np=np.array([128, scheduled[1]] + [0] * len(padding), dtype=np.int32),
+        positions=None,
+        attn_state=None,
+    )
+    AscendMambaHybridModelState.prepare_attn(
+        state,
+        input_batch=input_batch,
+        cudagraph_mode=graph_mode,
+        block_tables=(),
+        slot_mappings=torch.empty(0, dtype=torch.int64),
+        attn_groups=[],
+        kv_cache_config=MagicMock(),
+    )
+    metadata = mock_build_attn_metadata.call_args.kwargs["model_specific_attn_metadata"]
+    assert metadata.num_decode_draft_tokens_cpu.tolist() == expected + [-1] * len(padding)
+    assert metadata.num_accepted_tokens.tolist() == [3, 1] + [1] * len(padding)
+    assert metadata.is_prefilling.tolist() == prefilling + [False] * len(padding)
+
+
+@patch("vllm_ascend.worker.v2.model_states.mamba_hybrid.build_attn_metadata")
 @pytest.mark.parametrize("graph_mode", [CUDAGraphMode.FULL, CUDAGraphMode.NONE])
 @pytest.mark.parametrize("num_draft_tokens", [0, 3])
-def test_prepare_attn_classifies_one_token_prompt_tails(mock_build_attn_metadata, graph_mode, num_draft_tokens):
+@pytest.mark.parametrize("ling", [False, True])
+def test_prepare_attn_classifies_one_token_prompt_tails(mock_build_attn_metadata, graph_mode, num_draft_tokens, ling):
     """vLLM #58400 requires prompt-tail drafts to use rollback-capable decode metadata."""
     state = SimpleNamespace(
-        vllm_config=SimpleNamespace(num_speculative_tokens=3, parallel_config=SimpleNamespace()),
+        vllm_config=SimpleNamespace(
+            model_config=SimpleNamespace(architecture="BailingMoeV3ForCausalLM" if ling else "Qwen3NextForCausalLM"),
+            use_v2_model_runner=True,
+            num_speculative_tokens=3,
+            parallel_config=SimpleNamespace(),
+        ),
         num_accepted_tokens_gpu=torch.tensor([1, 2, 3], dtype=torch.int32),
         max_model_len=1024,
         recoverssm=None,
@@ -521,8 +595,8 @@ def test_prepare_attn_classifies_one_token_prompt_tails(mock_build_attn_metadata
     )
     metadata = mock_build_attn_metadata.call_args.kwargs["model_specific_attn_metadata"]
     assert metadata.is_prefilling.tolist() == [False, True, False]
-    expected_drafts = num_draft_tokens if num_draft_tokens else -1
-    assert metadata.num_decode_draft_tokens_cpu.tolist() == [expected_drafts, -1, expected_drafts]
+    expected = num_draft_tokens if ling or num_draft_tokens else -1
+    assert metadata.num_decode_draft_tokens_cpu.tolist() == [expected, -1, expected]
     np.testing.assert_array_equal(input_batch.is_prefilling_np, [True, True, False])
 
 

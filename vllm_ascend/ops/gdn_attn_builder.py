@@ -32,6 +32,7 @@ from vllm.v1.attention.backends.utils import (
 )
 from vllm.v1.kv_cache_interface import AttentionSpec
 
+from vllm_ascend.models.bailing_moe_v3 import use_zero_draft_kda
 from vllm_ascend.ops.triton.fla.utils import (
     prepare_chunk_indices,
     prepare_chunk_offsets,
@@ -62,6 +63,8 @@ def _stable_argsort_for_npu(tensor: torch.Tensor) -> torch.Tensor:
 def _remove_spec_graph_padding_queries(
     common_attn_metadata: CommonAttentionMetadata,
     num_decode_draft_tokens_cpu: torch.Tensor | None,
+    *,
+    keep_zero_drafts: bool = False,
 ) -> CommonAttentionMetadata:
     """Remove inactive FIA graph rows from the GDN-local query view.
 
@@ -74,7 +77,8 @@ def _remove_spec_graph_padding_queries(
         return common_attn_metadata
     num_reqs = common_attn_metadata.num_reqs
     draft_tokens = num_decode_draft_tokens_cpu[:num_reqs]
-    if draft_tokens.numel() != num_reqs or not torch.any(draft_tokens > 0).item():
+    min_drafts = 0 if keep_zero_drafts else 1
+    if draft_tokens.numel() != num_reqs or not torch.any(draft_tokens >= min_drafts).item():
         return common_attn_metadata
     inactive = (seq_lens[:num_reqs] == 0) & (draft_tokens < 0)
     if not torch.any(inactive).item():
@@ -373,6 +377,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         device: torch.device,
     ):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        self._keep_zero_drafts = use_zero_draft_kda(vllm_config)
         sequence_index_capacity = max(
             self.vllm_config.scheduler_config.max_num_seqs,
             self.decode_cudagraph_max_bs,
@@ -725,6 +730,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             common_attn_metadata = _remove_spec_graph_padding_queries(
                 common_attn_metadata,
                 num_decode_draft_tokens_cpu,
+                keep_zero_drafts=self._keep_zero_drafts,
             )
         m = common_attn_metadata
         # Common metadata follows the padded graph shape. Build request-phase
@@ -754,8 +760,9 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         else:
             num_reqs = num_decode_draft_tokens_cpu.numel()
             spec_sequence_masks_cpu = self.spec_sequence_masks_cpu[:num_reqs]
-            runtime_draft_tokens = num_decode_draft_tokens_cpu[num_decode_draft_tokens_cpu >= 0]
-            if runtime_draft_tokens.sum().item() > 0:
+            # KDA reads column accepted-1, including a whole batch of
+            # single-token verifications. Capture and replay must agree.
+            if self._keep_zero_drafts or torch.any(num_decode_draft_tokens_cpu > 0).item():
                 torch.ge(
                     num_decode_draft_tokens_cpu,
                     0,
