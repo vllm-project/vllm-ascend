@@ -259,82 +259,36 @@ guide_sections:
 
     | Layout | Weights | Preset |
     | --- | --- | --- |
-    | A3, 2 nodes, TP8 / DP4 / local DP2 | BF16 | [A3 BF16 dual-node](?hardware=ascend_910c&variant=ascend_bf16&strategy=multi_node_tp_dp&nodes=2&preset=ascend_bf16_dual_node) |
-    | A3, 2 nodes, TP4 / DP8 / local DP4 | W8A8 | [A3 W8A8 dual-node](?hardware=ascend_910c&variant=ascend_w8a8&strategy=multi_node_tp_dp&nodes=2&preset=ascend_w8a8_dual_node) |
-    | A3, 1P1D across 3 nodes, P TP4 / PP4 and D TP4 / DP8 | W8A8 | [A3 W8A8 PD](?hardware=ascend_910c&variant=ascend_w8a8&strategy=pd_cluster&preset=ascend_w8a8_pd) |
-    | 950DT, 1P1D across 2 nodes, TP4 / DP2 per role | MXFP8 | [950DT MXFP8 PD (2 nodes)](?hardware=ascend_950dt_8x&variant=ascend_mxfp8&strategy=pd_cluster&preset=ascend_mxfp8_pd&point=two_nodes) |
-    | 950DT, 1P1D across 3 nodes, P TP4 / DP2 and D TP4 / DP4 | MXFP8 | [950DT MXFP8 PD (3 nodes)](?hardware=ascend_950dt_8x&variant=ascend_mxfp8&strategy=pd_cluster&preset=ascend_mxfp8_pd&point=three_nodes) |
-    | A3, 1P1D across 3 nodes, KV cache pool | W8A8 | [A3 W8A8 pooled PD](?hardware=ascend_910c&variant=ascend_w8a8&strategy=pd_cluster&preset=ascend_w8a8_pd_pool) |
-    | 950DT, 1P1D across 2 nodes, KV cache pool | MXFP8 | [950DT MXFP8 pooled PD](?hardware=ascend_950dt_8x&variant=ascend_mxfp8&strategy=pd_cluster&preset=ascend_mxfp8_pd_pool) |
-    | A3, 1P1D across 3 nodes, P TP8 / PP2 and D TP8 / DP4 | W8A8 | [A3 W8A8 1M PD](?hardware=ascend_910c&variant=ascend_w8a8&strategy=pd_cluster&preset=ascend_w8a8_1m_pd) |
+    | A3, 2 nodes, TP8 / DP4 / local DP2 | BF16 | [A3 BF16 dual-node](?hardware=ascend_910c&variant=ascend_bf16&strategy=multi_node_tp_dp&nodes=2&preset=ascend_bf16_dual_node) · [Runbook](#preset-ascend_bf16_dual_node) |
+    | A3, 2 nodes, TP4 / DP8 / local DP4 | W8A8 | [A3 W8A8 dual-node](?hardware=ascend_910c&variant=ascend_w8a8&strategy=multi_node_tp_dp&nodes=2&preset=ascend_w8a8_dual_node) · [Runbook](#preset-ascend_w8a8_dual_node) |
+    | A3, 1P1D across 3 nodes, P TP4 / PP4 and D TP4 / DP8 | W8A8 | [A3 W8A8 PD](?hardware=ascend_910c&variant=ascend_w8a8&strategy=pd_cluster&preset=ascend_w8a8_pd) · [Runbook](#preset-ascend_w8a8_pd) |
+    | 950DT, 1P1D across 2 nodes, TP4 / DP2 per role | MXFP8 | [950DT MXFP8 PD (2 nodes)](?hardware=ascend_950dt_8x&variant=ascend_mxfp8&strategy=pd_cluster&preset=ascend_mxfp8_pd&point=two_nodes) · [Runbook](#preset-ascend_mxfp8_pd) |
+    | 950DT, 1P1D across 3 nodes, P TP4 / DP2 and D TP4 / DP4 | MXFP8 | [950DT MXFP8 PD (3 nodes)](?hardware=ascend_950dt_8x&variant=ascend_mxfp8&strategy=pd_cluster&preset=ascend_mxfp8_pd&point=three_nodes) · [Runbook](#preset-ascend_mxfp8_pd) |
+    | A3, 1P1D across 3 nodes, KV cache pool | W8A8 | [A3 W8A8 pooled PD](?hardware=ascend_910c&variant=ascend_w8a8&strategy=pd_cluster&preset=ascend_w8a8_pd_pool) · [Runbook](#preset-ascend_w8a8_pd_pool) |
+    | 950DT, 1P1D across 2 nodes, KV cache pool | MXFP8 | [950DT MXFP8 pooled PD](?hardware=ascend_950dt_8x&variant=ascend_mxfp8&strategy=pd_cluster&preset=ascend_mxfp8_pd_pool) · [Runbook](#preset-ascend_mxfp8_pd_pool) |
+    | A3, 1P1D across 3 nodes, P TP8 / PP2 and D TP8 / DP4 | W8A8 | [A3 W8A8 1M PD](?hardware=ascend_910c&variant=ascend_w8a8&strategy=pd_cluster&preset=ascend_w8a8_1m_pd) · [Runbook](#preset-ascend_w8a8_1m_pd) |
 
-    In the A3 W8A8 dual-node layout, TP4 uses four NPUs per DP rank, so
-    each 16-NPU node runs four local ranks and the two nodes run eight in total.
-    Prefill and Decode are sized separately in the PD layouts. For example,
-    A3 W8A8 Prefill uses TP4 / PP4 to split the model across all 16 NPUs on
-    one node, while Decode uses TP4 with four local DP ranks on each of two nodes.
-    When changing the device count, check that weights and KV cache fit with
-    the chosen TP and PP, then recalculate local and global DP, start ranks,
-    and proxy endpoints for the new layout.
+    See each **Runbook** for the launch order, rank assignments and health
+    checks. When adapting a layout, verify that the weights and KV cache fit
+    on each rank. For these layouts, TP × PP gives the NPUs per replica.
+    Divide the devices on each host by that number to get its local DP size.
+    Recalculate the global DP size, start ranks and proxy endpoints together.
 
-    For [dual-node serving](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/MiniMax-M3.html#52-multi-node-deployment),
-    set `HEAD_IP` to the first node's communication IP, `LOCAL_IP` to the
-    current host's IP and `IFACE_NAME` to its communication NIC. The second
-    node runs with `--headless` and starts at DP rank 2 for BF16 or 4 for W8A8.
-    Start both nodes before waiting for the head API on port 11223.
-
-    Each PD layout runs one Prefill service and one Decode service (1P1D).
-    In three-node layouts the Decode service spans two hosts. Set each host's
-    IP and communication interface. Direct PD uses native multi-port DP for
-    multiple local engines. Pooled PD launches each DP rank separately.
-    Wait for all engines to become healthy before starting the proxy on
-    port 8009 (128K) or 18919 (A3 1M).
-
-    The 950DT SuperPod (UB) PD preset defaults to one Prefill and one Decode
-    node. Select the three-node point to add a second Decode node for 24 NPUs
-    in total. Each Decode node runs two TP4 ranks in the same DP4 group.
-    Start Decode ranks 0–1 on `$DECODE_NODE_1` first. Once the DP coordinator
-    starts, launch ranks 2–3 on `$DECODE_NODE_2`. The generated commands
-    and proxy use ports 31060 and 31061 on each distinct Decode host.
-    To match the tutorial's port plan, set `--port 31062` on `$DECODE_NODE_2`
-    and replace the proxy's port list with `--decoder-ports 31060 31061 31062 31063`.
-    Keep the first node on 31060 and the second node's DP start rank at 2.
-
-    Set up the CANN/Mooncake library paths and host devices as described in
-    [the 950DT tutorial](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/MiniMax-M3.html#531-prefill-decode-disaggregation).
-    On SuperPod (UB), run `export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'`
-    in the same shell before starting each worker. For RoCE, mount
-    `/etc/hixlep/` and set `ascend_local_comm_res_path` in the Mooncake
-    connector instead, as described in the tutorial.
-
-    The A3 1M preset uses text-only serving and a fixed Decode KV cache budget
-    of 47620449894 bytes per NPU, from
-    [section 5.4.2](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/MiniMax-M3.html#542-prefill-decode-disaggregation).
-    Check the reported KV token capacity on your hardware before serving a 1M
-    request.
+    Each PD layout has one Prefill and one Decode group (1P1D). On three
+    nodes the Decode group spans two hosts. Set `IFACE_NAME` on each host.
+    Direct PD uses one command per host and native multi-port external DP
+    for multiple local engines. The 950DT direct presets target SuperPod (UB).
 
     #### PD with a KV cache pool
 
-    Choose **Ascend Store · Mooncake** under **KV Offload** for the
-    [section 5.3.2 layouts](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/MiniMax-M3.html#532-prefill-decode-disaggregation-with-kv-cache-pool).
-    `MooncakeConnectorV1` transfers live KV between roles and
-    `AscendStoreConnector` stores reusable KV in the pool.
+    Select **Ascend Store · Mooncake** under **KV Offload**. Each DP rank
+    runs separately. `MooncakeConnectorV1` transfers live KV between roles
+    and `AscendStoreConnector` stores reusable KV in the pool.
 
-    1. Bind `HOST_P` and `HOST_D0` to the Prefill and first Decode hosts.
-       On A3, also set `HOST_D1` for the second Decode host. Set `IFACE_NAME`
-       on each host. Check the [SSD mount and memory requirements](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/MiniMax-M3.html#5321-prerequisites)
-       before running the Container step. Adjust the host SSD path if needed.
-    2. Use Pool Config inside each container. The default file is
-       `/etc/mooncake/mooncake.json`. Choose a fresh writable path with
-       `MOONCAKE_CONFIG_PATH` if you need to preserve an existing file.
-       A3 allocates 15 GB per worker and 950DT allocates 64 GB. Only 950DT
-       Decode sets `preferred_segment` to true.
-    3. Start Mooncake Master on the Prefill host (port 50088). Follow the
-       numbered steps for Decode, Prefill and the proxy. On A3, wait for the
-       DP coordinator on the first Decode host before starting ranks 4–7.
-
-    The A3 pool preset enables `VLLM_SERVER_DEV_MODE` as in the tutorial.
-    Restrict access to trusted hosts and disable development mode in production.
+    Check the [SSD mount and memory requirements](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/MiniMax-M3.html#5321-prerequisites)
+    before running the Container step on each host. Pool Config writes
+    `/etc/mooncake/mooncake.json` inside each container. Set `MOONCAKE_CONFIG_PATH`
+    to a fresh writable path if you need to keep an existing file.
 
     [Tutorial revision used for these settings](https://github.com/vllm-project/vllm-ascend/blob/c8cdad46e55d43c865b5555a272df336ef8cb8b6/docs/source/tutorials/models/MiniMax-M3.md)
 hardware_overrides:
@@ -384,6 +338,9 @@ presets:
       href: https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/MiniMax-M3.html#51-single-node-online-deployment
     hardware: ascend_910c
     strategy: single_node_tp
+    dp: 4
+    tp: 4
+    pp: 1
     variants: [ascend_w8a8]
     default: true
     env:
@@ -396,6 +353,9 @@ presets:
     source: *ascend_single_source
     hardware: ascend_950dt_8x
     strategy: single_node_tp
+    dp: 2
+    tp: 4
+    pp: 1
     variants: [ascend_mxfp8]
     default: true
     env: *ascend_aiv
@@ -409,13 +369,16 @@ presets:
       href: https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/MiniMax-M3.html#541-single-node-deployment
     hardware: ascend_910c
     strategy: single_node_tp
+    dp: 1
+    tp: 4
+    pp: 4
     variants: [ascend_w8a8]
     select: &ascend_single_1m_select
       features: {reasoning: true, tool_calling: false}
     remove_args: &ascend_w8a8_1m_remove
       [--api-server-count, --limit-mm-per-prompt, --enable-prefix-caching]
     args: [
-      --port, '8000', --pipeline-parallel-size, '4', --data-parallel-size, '1',
+      --port, '8000',
       --max-model-len, '1049600', --max-num-seqs, '1',
       --max-num-batched-tokens, '8192', --long-prefill-token-threshold, '8192',
       --gpu-memory-utilization, '0.95', --language-model-only,
@@ -437,11 +400,13 @@ presets:
     source: *ascend_1m_source
     hardware: ascend_950dt_8x
     strategy: single_node_tp
+    dp: 1
+    pp: 1
     variants: [ascend_mxfp8]
     select: *ascend_single_1m_select
     remove_args: [--enable-expert-parallel, --async-scheduling, --enable-prefix-caching]
     args: [
-      --port, '31050', --data-parallel-size, '1',
+      --port, '31050',
       --kv-cache-dtype-skip-layers, '0', '1', '2',
       --max-model-len, '1048576', --max-num-seqs, '1',
       --no-enable-prefix-caching, --no-async-scheduling,
@@ -462,20 +427,39 @@ presets:
         label: TP8 / PP1
         default: true
         tp: 8
-        args: [--pipeline-parallel-size, '1', --max-num-batched-tokens, '2048']
+        args: [--max-num-batched-tokens, '2048']
         env: *ascend_aiv
         json_args:
           --limit-mm-per-prompt: {image: 0, video: 0}
       pp2:
         label: TP4 / PP2
         tp: 4
-        args: [--pipeline-parallel-size, '2', --max-num-batched-tokens, '8192']
+        pp: 2
+        args: [--max-num-batched-tokens, '8192']
         remove_args: [--limit-mm-per-prompt]
   ascend_bf16_dual_node:
     label: A3 BF16 dual-node
     source: &ascend_dual_node_source
       label: MiniMax-M3 tutorial 5.2
       href: https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/MiniMax-M3.html#52-multi-node-deployment
+    runbook: &ascend_dual_runbook |
+      1. Set `HEAD_IP` to the first node's communication IP on both hosts.
+         Set `LOCAL_IP` and `IFACE_NAME` separately on each host.
+      2. Start the head and the headless worker before checking readiness.
+         Each node has 16 NPUs, so TP8 fits two ranks per host and TP4 fits four.
+
+      | Weights | TP | Head ranks | Worker ranks |
+      | --- | --- | --- | --- |
+      | BF16 | 8 | 0–1 | 2–3 |
+      | W8A8 | 4 | 0–3 | 4–7 |
+
+      Only the head serves HTTP. Check its health and confirm that the model list
+      includes `minimax-m3`.
+
+      ```bash
+      curl --noproxy '*' -fsS "http://${HEAD_IP}:11223/health" &&
+        curl --noproxy '*' -fsS "http://${HEAD_IP}:11223/v1/models"
+      ```
     hardware: ascend_910c
     strategy: multi_node_tp_dp
     data_parallel_lb: internal
@@ -507,6 +491,7 @@ presets:
   ascend_w8a8_dual_node:
     label: A3 W8A8 dual-node
     source: *ascend_dual_node_source
+    runbook: *ascend_dual_runbook
     hardware: ascend_910c
     strategy: multi_node_tp_dp
     data_parallel_lb: internal
@@ -538,6 +523,34 @@ presets:
     source: &ascend_pd_source
       label: MiniMax-M3 tutorial 5.3.1
       href: https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/MiniMax-M3.html#531-prefill-decode-disaggregation
+    runbook: |
+      Prefill uses all 16 NPUs for one TP4 × PP4 pipeline. Each Decode host runs
+      four TP4 ranks. Start both Decode hosts in the same DP8 group. Keep the
+      DP coordinator on `DECODE_NODE_1` and bind HCCL to each host's own IP.
+
+      | Host | DP ranks | HTTP ports |
+      | --- | --- | --- |
+      | `PREFILL_NODE_1` | 0 | 31050 |
+      | `DECODE_NODE_1` | 0–3 | 31260–31263 |
+      | `DECODE_NODE_2` | 4–7 | 31260–31263 |
+
+      Check all nine APIs from the router host before starting the proxy on port 8009.
+
+      ```bash
+      (
+        set -eu
+        curl --noproxy '*' -fsS "http://${PREFILL_NODE_1}:31050/health"
+        for host in "$DECODE_NODE_1" "$DECODE_NODE_2"; do
+          for port in 31260 31261 31262 31263; do
+            curl --noproxy '*' -fsS "http://${host}:${port}/health"
+          done
+        done
+      )
+      ```
+
+      If using [MindIE Motor](https://docs.vllm.ai/projects/ascend/en/latest/user_guide/deployment_guide/using_mindie_motor.html),
+      register the same Prefill endpoint and all eight Decode endpoints with the
+      coordinator. Skip the example proxy and send requests to Motor.
     hardware: ascend_910c
     strategy: pd_cluster
     router_port: 8009
@@ -564,17 +577,18 @@ presets:
     roles:
       prefill:
         nodes: 1
-        parallelism: tp
+        parallelism: tep
+        dp: 1
+        tp: 4
         pp: 4
+        # Drop the single-node variant's DP4. This host runs one pipeline.
+        remove_args: &ascend_a3_prefill_remove [--data-parallel-size, --compilation-config]
         args:
           - --port
           - '31050'
           - --enforce-eager
           - --max-num-batched-tokens
           - '8192'
-          - --data-parallel-size
-          - '1'
-        remove_args: [--compilation-config]
         env: &ascend_a3_prefill_env
           HCCL_IF_IP: $PREFILL_NODE_1
           HCCL_BUFFSIZE: '1024'
@@ -588,7 +602,10 @@ presets:
       decode:
         nodes: 2
         parallelism: dep
+        dp: 8
         tp: 4
+        pp: 1
+        data_parallel_lb: external
         args:
           - --port
           - '31260'
@@ -610,6 +627,28 @@ presets:
   ascend_mxfp8_pd:
     label: 950DT MXFP8 PD
     source: *ascend_pd_source
+    runbook: |
+      The direct commands target a SuperPod with UB. They set
+      `ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'` on both roles. Prepare the
+      CANN and Mooncake library paths on every host. For RoCE, follow
+      [section 5.3.1](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/MiniMax-M3.html#531-prefill-decode-disaggregation)
+      to mount `/etc/hixlep/` and set `ascend_local_comm_res_path` in the
+      connector in place of the UB setting.
+
+      | Point | Prefill | First Decode host | Second Decode host |
+      | --- | --- | --- | --- |
+      | Two nodes | DP2, 31050–31051 | DP2 ranks 0–1, 31060–31061 | — |
+      | Three nodes | DP2, 31050–31051 | DP4 ranks 0–1, 31060–31061 | DP4 ranks 2–3, 31060–31061 |
+
+      1. Start Decode on `DECODE_NODE_1`. For three nodes, wait for
+         `Started DP Coordinator process` and start `DECODE_NODE_2` at rank 2.
+         Both hosts belong to one Decode group.
+      2. Start Prefill. Check `/health` on all four or six APIs from the router host
+         before starting the proxy on port 8009.
+
+      The generated commands reuse ports on different IPs. To follow the tutorial's
+      three-node port plan, change the second Decode host to `--port 31062` and the
+      proxy to `--decoder-ports 31060 31061 31062 31063` together.
     hardware: ascend_950dt_8x
     strategy: pd_cluster
     router_port: 8009
@@ -629,13 +668,16 @@ presets:
       - --async-scheduling
       - --limit-mm-per-prompt
     env:
-      ASCEND_LOCAL_COMM_RES: $ASCEND_LOCAL_COMM_RES
+      ASCEND_LOCAL_COMM_RES: &ascend_ub_comm '{"version":"1.3"}'
       HCCL_OP_EXPANSION_MODE: AIV
     roles:
       prefill:
         nodes: 1
         parallelism: dep
+        dp: 2
         tp: 4
+        pp: 1
+        data_parallel_lb: external
         args:
           - --port
           - '31050'
@@ -660,7 +702,10 @@ presets:
       decode:
         nodes: 1
         parallelism: dep
+        dp: 2
         tp: 4
+        pp: 1
+        data_parallel_lb: external
         args:
           - --port
           - '31060'
@@ -691,6 +736,7 @@ presets:
         roles:
           decode:
             nodes: 2
+            dp: 4
   # One process per DP rank, as in section 5.3.2. The renderer combines
   # each live connector with AscendStoreConnector using the process lookup_id.
   ascend_w8a8_pd_pool:
@@ -699,6 +745,17 @@ presets:
     source: &ascend_pool_source
       label: MiniMax-M3 tutorial 5.3.2
       href: https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/MiniMax-M3.html#532-prefill-decode-disaggregation-with-kv-cache-pool
+    runbook: |
+      1. Set `HOST_P`, `HOST_D0` and `HOST_D1`. Check the SSD mount on each host.
+         Run **Pool Config** in each container with a 15 GB segment per worker.
+      2. Start Mooncake Master on `HOST_P:50088`. Start ranks 0–3 on `HOST_D0`.
+         After rank 0 logs `Started DP Coordinator process`, start ranks 4–7 on
+         `HOST_D1`. Each host serves ports 31260–31263.
+      3. Once all eight Decode APIs are healthy, start the TP4 × PP4 Prefill
+         process on `HOST_P:31050`. Check `/health` before starting the proxy on 8009.
+
+      This preset enables `VLLM_SERVER_DEV_MODE` for the tutorial. Restrict access
+      to trusted hosts and disable development mode in production.
     hardware: ascend_910c
     strategy: pd_cluster
     router_port: 8009
@@ -760,16 +817,16 @@ presets:
         - {start: [proxy]}
     roles:
       prefill:
-        parallelism: tp
+        parallelism: tep
         dp: 1
         tp: 4
         pp: 4
         args: [
-          --data-parallel-size, '1', --data-parallel-address, $HOST_P,
+          --data-parallel-address, $HOST_P,
           --data-parallel-rpc-port, '6884', --enforce-eager, --max-num-batched-tokens, '8192',
         ]
         env: *ascend_a3_prefill_env
-        remove_args: [--compilation-config]
+        remove_args: *ascend_a3_prefill_remove
         json_args:
           --kv-transfer-config:
             kv_connector: MooncakeConnectorV1
@@ -816,6 +873,15 @@ presets:
     label: 950DT MXFP8 Mooncake PD (1P1D, 2 nodes)
     description: TP4/DP2 on each node with separate Prefill and Decode Mooncake settings and SSD offload.
     source: *ascend_pool_source
+    runbook: |
+      1. Set `HOST_P` and `HOST_D0`. Verify the SSD and `/etc/hixlep` mounts
+         on both hosts. Run **Pool Config** in each container with a 64 GB segment
+         per worker. Only the Decode file sets `preferred_segment` to true.
+      2. Start Mooncake Master on `HOST_P:50088`. Launch the two TP4 Decode
+         processes on `HOST_D0` and check ports 31060 and 31061.
+      3. Launch the two TP4 Prefill processes on `HOST_P` and check ports 31050
+         and 31051. Wait for all four `/health` checks to pass before starting
+         the proxy on port 8009.
     hardware: ascend_950dt_8x
     strategy: pd_cluster
     router_port: 8009
@@ -826,7 +892,7 @@ presets:
     env:
       <<: [*ascend_aiv, *ascend_pool_env]
       ASCEND_LOCAL_COMM_RES_PATH: /etc/hixlep/
-      ASCEND_LOCAL_COMM_RES: '{"version":"1.3"}'
+      ASCEND_LOCAL_COMM_RES: *ascend_ub_comm
       LD_LIBRARY_PATH: /usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:/usr/local/Ascend/ascend-toolkit/latest/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
     pd_launch:
       setup_url: *ascend_pool_setup
@@ -912,6 +978,33 @@ presets:
     source:
       label: MiniMax-M3 tutorial 5.4.2
       href: https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/MiniMax-M3.html#542-prefill-decode-disaggregation
+    runbook: |
+      Launch both Decode hosts concurrently. Each runs two TP8 ranks in one
+      DP4 group. Start the single TP8 × PP2 Prefill pipeline on `PREFILL_NODE_1`.
+
+      | Host | DP ranks | HTTP ports | Batched tokens | Long-prefill threshold |
+      | --- | --- | --- | --- | --- |
+      | `PREFILL_NODE_1` | 0 | 31050 | 8192 | 8192 |
+      | `DECODE_NODE_1` | 0–1 | 31260–31261 | 8 | 8 |
+      | `DECODE_NODE_2` | 2–3 | 31260–31261 | 8 | 8 |
+
+      Check all five APIs before starting the proxy on port 18919.
+
+      ```bash
+      (
+        set -eu
+        curl --noproxy '*' -fsS "http://${PREFILL_NODE_1}:31050/health"
+        for host in "$DECODE_NODE_1" "$DECODE_NODE_2"; do
+          for port in 31260 31261; do
+            curl --noproxy '*' -fsS "http://${host}:${port}/health"
+          done
+        done
+      )
+      ```
+
+      Decode reserves `47620449894` KV cache bytes per NPU. Verify the reported
+      KV token capacity on every engine before sending a 1M request. This preset
+      serves one text-only sequence at a time without DSpark.
     hardware: ascend_910c
     strategy: pd_cluster
     router_port: 18919
@@ -954,9 +1047,12 @@ presets:
     roles:
       prefill:
         nodes: 1
-        parallelism: tp
+        parallelism: tep
+        dp: 1
+        tp: 8
         pp: 2
-        args: [--port, '31050', --data-parallel-size, '1']
+        remove_args: [--data-parallel-size]
+        args: [--port, '31050']
         env:
           HCCL_IF_IP: $PREFILL_NODE_1
           VLLM_PP_LAYER_PARTITION: '30,30'
@@ -971,8 +1067,10 @@ presets:
       decode:
         nodes: 2
         parallelism: dep
+        dp: 4
         tp: 8
         pp: 1
+        data_parallel_lb: external
         args:
           - --port
           - '31260'
