@@ -117,12 +117,15 @@ def l2norm_fwd_dual(xq: torch.Tensor, xk: torch.Tensor, eps: float = 1e-6):
 
     Returns:
         Tuple[torch.Tensor, torch.Tensor]: (yq, yk), each with xq/xk's shape.
+
+    Non-contiguous inputs are made contiguous before the kernel launch (the
+    kernels read rows as contiguous); this is a no-op for contiguous inputs.
     """
     sq, sk = xq.shape, xk.shape
     if sq != sk:
         raise ValueError(f"l2norm_fwd_dual: xq {tuple(sq)} and xk {tuple(sk)} must have the same shape")
-    xq2 = xq.reshape(-1, sq[-1])
-    xk2 = xk.reshape(-1, sk[-1])
+    xq2 = xq.reshape(-1, sq[-1]).contiguous()
+    xk2 = xk.reshape(-1, sk[-1]).contiguous()
     yq = torch.empty_like(xq2)
     yk = torch.empty_like(xk2)
     M, N = xq2.shape

@@ -48,6 +48,20 @@ def test_dual_matches_stock_per_tensor(M, D, dtype):
     assert torch.equal(yk, ref_k), "dual must be bit-exact with l2norm_fwd on k"
 
 
+@pytest.mark.parametrize("M", [510, 512])
+def test_dual_non_contiguous_inputs(M):
+    # Row stride 2N (a strided slice): reshape() alone keeps a strided view,
+    # so the wrapper must make the flattened operands contiguous before the
+    # kernel reads them as contiguous rows.
+    base_q, base_k = _make(2 * M, 64, torch.float32)
+    xq, xk = base_q[::2], base_k[::2]
+    assert xq.shape == (M, 64) and not xq.is_contiguous()
+    assert xk.shape == (M, 64) and not xk.is_contiguous()
+    yq, yk = l2norm_fwd_dual(xq, xk)
+    assert torch.equal(yq, l2norm_fwd(xq.contiguous()))
+    assert torch.equal(yk, l2norm_fwd(xk.contiguous()))
+
+
 def test_dual_torch_reference():
     xq, xk = _make(3000, 64, torch.float32)
     yq, yk = l2norm_fwd_dual(xq, xk, eps=1e-6)
