@@ -32,7 +32,11 @@ from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_ma
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import get_mc2_tokens_capacity, get_standard_mc2_capacity
 from vllm_ascend.device.device_op import DeviceOperator
-from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.device.hardware_profile import (
+    DeviceAdaptorFamily,
+    HardwareCapability,
+    get_current_hardware_profile,
+)
 from vllm_ascend.distributed.parallel_state import get_mc2_group
 from vllm_ascend.lora.fused_moe import (
     all2all_lora_indices,
@@ -50,6 +54,12 @@ from vllm_ascend.ops.fused_moe.dataclass.token_dispatcher import (
     TMoECombineMetadata,
 )
 from vllm_ascend.ops.fused_moe.moe_utils import async_all_to_all, gather_from_sequence_parallel_region
+from vllm_ascend.ops.triton.moe_small_m_routing import (
+    can_use_small_m_moe_init_routing,
+    can_use_small_m_moe_token_unpermute,
+    small_m_moe_init_routing,
+    small_m_moe_token_unpermute,
+)
 from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg, get_dynamic_mx_quant_scale_alg
 from vllm_ascend.utils import requires_lmhead_dp_sync, should_skip_allreduce_across_dp_group
@@ -447,19 +457,39 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
             first_expert_idx = 0
             last_expert_idx = self.num_experts_local
             global_num_experts = self.num_experts_local
-        sorted_hidden_states, expanded_row_idx, expert_tokens, dynamic_scale = DeviceOperator.npu_moe_init_routing(
+        used_small_m_routing = can_use_small_m_moe_init_routing(
             hidden_states,
             topk_ids,
-            scale=dynamic_scale,
-            active_num=num_tokens * self.top_k,
-            expert_num=global_num_experts,
-            expert_tokens_num_type=1,
-            expert_tokens_num_flag=True,
-            active_expert_range=[first_expert_idx, last_expert_idx],
+            expert_map=expert_map,
+            global_redundant_expert_num=global_redundant_expert_num,
+            num_experts=self.num_experts,
+            num_local_experts=self.num_experts_local,
             quant_mode=quant_mode,
+            dynamic_scale=dynamic_scale,
+            has_lora_active=has_lora(self.lora_context),
             act_quant_type=act_quant_type,
         )
-        expert_tokens = expert_tokens.to(torch.int64)
+        if used_small_m_routing:
+            sorted_hidden_states, expanded_row_idx, expert_tokens, dynamic_scale = small_m_moe_init_routing(
+                hidden_states,
+                topk_ids,
+                num_experts=global_num_experts,
+                quant_mode=quant_mode,
+            )
+        else:
+            sorted_hidden_states, expanded_row_idx, expert_tokens, dynamic_scale = DeviceOperator.npu_moe_init_routing(
+                hidden_states,
+                topk_ids,
+                scale=dynamic_scale,
+                active_num=num_tokens * self.top_k,
+                expert_num=global_num_experts,
+                expert_tokens_num_type=1,
+                expert_tokens_num_flag=True,
+                active_expert_range=[first_expert_idx, last_expert_idx],
+                quant_mode=quant_mode,
+                act_quant_type=act_quant_type,
+            )
+            expert_tokens = expert_tokens.to(torch.int64)
         group_list_type = 1  # `count` mode
 
         return MoETokenDispatchOutput(
@@ -471,15 +501,80 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
                 topk_weights=topk_weights,
                 expanded_row_idx=expanded_row_idx,
                 restore_shape=restore_shape,
+                used_small_m_routing=used_small_m_routing,
             ),
         )
 
-    def token_combine(self, hidden_states, combine_metadata, bias=None):
-        final_hidden_states = DeviceOperator.npu_moe_token_unpermute(
-            permuted_tokens=hidden_states,
-            sorted_indices=combine_metadata.expanded_row_idx,
-            probs=combine_metadata.topk_weights.to(hidden_states.dtype),
+    @staticmethod
+    def _combine_with_invalid_route_guard(
+        permuted_tokens: torch.Tensor,
+        sorted_indices: torch.Tensor,
+        probs: torch.Tensor,
+    ) -> torch.Tensor:
+        """Preserve small-M invalid-route (-1) zero semantics across BaseDeviceAdaptor's torch.abs()."""
+        if sorted_indices.numel() == 0:
+            return DeviceOperator.npu_moe_token_unpermute(
+                permuted_tokens=permuted_tokens,
+                sorted_indices=sorted_indices,
+                probs=probs,
+            )
+        num_rows = permuted_tokens.shape[0]
+        flat_valid = (sorted_indices >= 0) & (sorted_indices < num_rows)
+        # Preserve sorted_indices.dtype (INT32) explicitly: default sum()/cumsum()
+        # upcast integer/bool tensors to INT64, which aclnnMoeTokenUnpermute rejects on A2.
+        valid_count = flat_valid.sum(dtype=sorted_indices.dtype)
+        # Assign invalid slots to distinct unused tail rows [valid_count, ..., num_rows - 1]
+        # with zero probabilities so sorted_indices remains a unique permutation satisfying
+        # aclnnMoeTokenUnpermute's contract while BaseDeviceAdaptor.torch.abs() stays in-bounds.
+        invalid_rank = (~flat_valid).cumsum(dim=0, dtype=sorted_indices.dtype) - 1
+        tail_idx = torch.minimum(valid_count + invalid_rank, sorted_indices.new_full((), num_rows - 1))
+        safe_indices = torch.where(flat_valid, sorted_indices, tail_idx)
+        # Zero unused tail rows [valid_count:] so uninitialized tail memory cannot leak
+        # 0 * NaN/Inf under MoeFinalizeRoutingV2, without touching any valid expert row.
+        row_ids = torch.arange(num_rows, device=permuted_tokens.device, dtype=sorted_indices.dtype)
+        safe_permuted = torch.where(
+            (row_ids < valid_count).unsqueeze(-1),
+            permuted_tokens,
+            permuted_tokens.new_zeros(()),
         )
+        safe_probs = torch.where(flat_valid.reshape_as(probs), probs, probs.new_zeros(()))
+        return DeviceOperator.npu_moe_token_unpermute(
+            permuted_tokens=safe_permuted,
+            sorted_indices=safe_indices,
+            probs=safe_probs,
+        )
+
+    def token_combine(self, hidden_states, combine_metadata, bias=None):
+        probs = combine_metadata.topk_weights.to(hidden_states.dtype)
+        if can_use_small_m_moe_token_unpermute(
+            hidden_states,
+            combine_metadata.expanded_row_idx,
+            probs,
+            num_experts=self.num_experts,
+            num_local_experts=self.num_experts_local,
+            has_lora_active=has_lora(self.lora_context),
+            bias=bias,
+        ):
+            final_hidden_states = small_m_moe_token_unpermute(
+                hidden_states,
+                combine_metadata.expanded_row_idx,
+                probs,
+            )
+        elif (
+            combine_metadata.used_small_m_routing
+            and get_current_hardware_profile().device_adaptor_family != DeviceAdaptorFamily.FP8_OPTIMIZED
+        ):
+            final_hidden_states = self._combine_with_invalid_route_guard(
+                hidden_states,
+                combine_metadata.expanded_row_idx,
+                probs,
+            )
+        else:
+            final_hidden_states = DeviceOperator.npu_moe_token_unpermute(
+                permuted_tokens=hidden_states,
+                sorted_indices=combine_metadata.expanded_row_idx,
+                probs=probs,
+            )
         if len(combine_metadata.restore_shape) == 3:
             final_hidden_states = final_hidden_states.view(combine_metadata.restore_shape)
 
