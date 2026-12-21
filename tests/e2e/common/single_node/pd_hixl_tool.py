@@ -3,11 +3,70 @@
 
 import json
 import os
+import platform
 import shutil
 import subprocess
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import regex as re
+
+# Pin the official 9.3.0 branch. Older CLIs lack --comm_resource_config.
+_HIXL_REVISION = "cb1fa44a67dbb15526bcb5a3ed2a267e2b65d15a"
+
+
+@contextmanager
+def _hixl_tool(env: dict[str, str]) -> Iterator[str]:
+    """Use the runner's CLI or build a matching CLI/library pair for this invocation."""
+    tool = shutil.which("hixl_tool", path=env.get("PATH"))
+    if tool:
+        yield tool
+        return
+
+    home = Path(env.get("ASCEND_HOME_PATH") or "/usr/local/Ascend/ascend-toolkit/latest")
+    info = home / f"{platform.machine()}-linux/ascend_toolkit_install.info"
+    if not info.is_file():
+        raise FileNotFoundError(f"hixl_tool missing and no CANN Toolkit version file at {info}")
+    version = re.search(r"^version=(\S+)", info.read_text(), re.MULTILINE)
+    if not version or not re.fullmatch(r"9\.3\.0(?:\.P\d+)?", version[1]):
+        raise RuntimeError(f"Expected CANN 9.3.0 or a 9.3.0 patch in {info} to build hixl_tool. Provide a matching CLI")
+
+    print(f"No hixl_tool on PATH. Building HIXL {_HIXL_REVISION} for CANN {version[1]}", flush=True)
+    with TemporaryDirectory(prefix="deepseek-hixl-") as tmp:
+        source = Path(tmp)
+        build_env = {**env, "ASCEND_HOME_PATH": str(home), "GIT_TERMINAL_PROMPT": "0"}
+        for args in (
+            ["init", "--quiet"],
+            ["fetch", "--depth=1", "--no-tags", "https://gitcode.com/cann/hixl.git", _HIXL_REVISION],
+            ["checkout", "--quiet", "--detach", _HIXL_REVISION],
+        ):
+            subprocess.run(["git", *args], cwd=source, env=build_env, check=True, timeout=180)
+
+        # The nightly runs with CANN loaded. Also support a bare Toolkit installation.
+        build = ["bash", "build.sh", "--examples"]
+        setup = home / "set_env.sh"
+        if not setup.is_file() and home.name == "latest":
+            setup = home.parent / "set_env.sh"
+        if setup.is_file():
+            build = ["bash", "-c", 'source "$1" && exec bash build.sh --examples', "bash", str(setup)]
+        subprocess.run(build, cwd=source, env=build_env, check=True, timeout=1800)
+
+        binary = source / "build/scripts/tools/hixl_tool/hixl_tool"
+        library = source / "build/src/hixl/libcann_hixl.so"
+        if not binary.is_file() or not os.access(binary, os.X_OK) or not library.is_file():
+            raise FileNotFoundError(f"Expected an executable {binary} and its matching {library}")
+        # Only the CLI needs this library. Keep the serving processes on their original CANN stack.
+        paths = [str(library.parent), str(home / "lib64"), env.get("LD_LIBRARY_PATH", "")]
+        env["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, paths))
+        result = subprocess.run(
+            [str(binary), "local_comm_res", "--help"], env=env, stdout=subprocess.PIPE, text=True, timeout=30
+        )
+        # HIXL 9.3.0 prints usage and returns 1 for --help.
+        if result.returncode not in (0, 1) or "--comm_resource_config" not in result.stdout:
+            raise RuntimeError(f"hixl_tool local_comm_res --help failed ({result.returncode}): {result.stdout}")
+        yield str(binary)
 
 
 def _install_tables(directory: Path, device_count: int) -> None:
@@ -99,28 +158,23 @@ def prepare_pd_commands(
         extra["ascend_local_comm_res_path"] = str(directory)
         cmd[index] = json.dumps(config, separators=(",", ":"))
 
-    tool = shutil.which("hixl_tool", path=env.get("PATH"))
-    if not tool:
-        raise FileNotFoundError(
-            "An executable hixl_tool is required on PATH. Build it with 'bash build.sh --examples' "
-            "from the matching HIXL release and load its libcann_hixl.so."
+    with _hixl_tool(env) as tool:
+        directory.mkdir(parents=True, exist_ok=False)
+        print(f"Running {tool} local_comm_res for NPUs {devices} in {directory}", flush=True)
+        subprocess.run(
+            [
+                tool,
+                "local_comm_res",
+                "--protocol_desc",
+                "ub_ctp:device",
+                "--comm_resource_config",
+                '{"link_priority":"PEER2PEER"}',
+                "--output",
+                str(directory),
+            ],
+            env=env,
+            check=True,
+            timeout=180 * device_count,
         )
-    directory.mkdir(parents=True, exist_ok=False)
-    print(f"Running {tool} local_comm_res for NPUs {devices} in {directory}", flush=True)
-    subprocess.run(
-        [
-            tool,
-            "local_comm_res",
-            "--protocol_desc",
-            "ub_ctp:device",
-            "--comm_resource_config",
-            '{"link_priority":"PEER2PEER"}',
-            "--output",
-            str(directory),
-        ],
-        env=env,
-        check=True,
-        timeout=180 * device_count,
-    )
     _install_tables(directory, device_count)
     return prepared
