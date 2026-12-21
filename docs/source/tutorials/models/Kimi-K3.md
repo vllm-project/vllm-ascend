@@ -41,20 +41,6 @@ Refer to [feature guide](../../user_guide/feature_guide/index.md) to get the fea
 
 The target checkpoint directory must contain the model configuration, tokenizer, image processor, and model weight files required by the published Kimi K3 package. For DSpark speculative decoding in mixed, PD separation, or pooled PD deployments, select the draft-model checkpoint for your platform from the table above.
 
-**DSpark auxiliary hidden states**
-
-Choose the stream used to train the draft checkpoint. Both GQA and MLA drafts use the same vLLM switch. Set it on every worker before launch, including all pipeline stages and both Prefill and Decode instances.
-
-| Draft checkpoint | `VLLM_KIMI_K3_AUX_ATTN_RES_STREAM` | Auxiliary input |
-| --- | --- | --- |
-| `Eco-Tech/Kimi-K3-DSpark-MLA-NPU` and `Inferact/Kimi-K3-DSpark-Block5` in this guide | `0` or unset | Running residual sum of the current block (the existing MLA default) |
-| [Inferact/Kimi-K3-DSpark](https://huggingface.co/Inferact/Kimi-K3-DSpark) and [RedHatAI/Kimi-K3-speculator.dspark](https://huggingface.co/RedHatAI/Kimi-K3-speculator.dspark) | `0` or unset | Running residual sum, matching the vLLM default used by the published recipes |
-| [RadixArk/Kimi-K3-DSpark](https://huggingface.co/RadixArk/Kimi-K3-DSpark) | `1` | AttnRes mixture before normalization, preserving the previous Ascend GQA behavior |
-
-For example, run `export VLLM_KIMI_K3_AUX_ATTN_RES_STREAM=1` before starting each worker with the RadixArk draft. Leaving it unset now selects the running sum for GQA as well as MLA.
-
-Some drafts have additional requirements. [LightSeek's MLA draft](https://huggingface.co/lightseekorg/kimi-k3-dspark) requires the AttnRes stream (`1`) and per-layer `fc_norm`. The switch only selects the stream. Check runtime support for `fc_norm` before using that checkpoint.
-
 **Path description**: Download the target model weights to a directory of your choice and record its absolute path. The deployment commands below use `<YOUR_MODEL_PATH>` for this directory and `<YOUR_DRAFT_MODEL_PATH>` for the DSpark draft checkpoint directory. Replace both placeholders with the actual paths before running the commands. Use the same paths on every node, preferably in a shared directory such as `/root/.cache/`, and ensure that the directories are mounted inside each container.
 
 ### 3.2 Verify Multi-node Communication (Optional)
