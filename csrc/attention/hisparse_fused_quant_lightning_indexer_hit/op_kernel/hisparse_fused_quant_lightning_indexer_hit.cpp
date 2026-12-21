@@ -491,7 +491,7 @@ extern "C" __global__ __aicore__ void hisparse_fused_quant_lightning_indexer_hit
     // Match Arch22WorkspaceBytes in the host tiling code.
     auto hitMaps = user + MtpC8Workspace::HitMapOffset(GetBlockNum(), data.indexHeads);
     auto routeCounts = user + MtpC8Workspace::RouteCountOffset(GetBlockNum(), data.indexHeads, data.batchSize);
-    auto lengths = routeCounts + uint64_t(data.totalQueryRows) * MtpC8Workspace::ROUTE_COUNT_STRIDE * sizeof(int32_t);
+    auto lengths = routeCounts + MtpC8Workspace::RouteCountBytes(data.totalQueryRows);
     const uint64_t stride = MtpC8Workspace::MetadataStride(data.batchSize) * sizeof(int32_t);
     auto capacity = lengths + stride;
     auto flags = capacity + stride;

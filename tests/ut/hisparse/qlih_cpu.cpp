@@ -8,6 +8,7 @@
 
 #define __aicore__
 #define __gm__
+#include "hisparse_fused_quant_lightning_indexer_hit/op_kernel/arch22/qlih_workspace.h"
 #include "hisparse_fused_quant_lightning_indexer_hit/op_kernel/qlih_schedule.h"
 #define __ubuf__
 #include "hisparse_fused_quant_lightning_indexer_hit/op_kernel/qlih_arch22_plan.h"
@@ -45,6 +46,14 @@ static void TestArch22Merge() {
 
 int main() {
   TestArch22Merge();
+  // DMA updates to the final count must never share a line with scalar length reads.
+  for (uint64_t rows : {1, 2, 3, 4, 5, 24}) {
+    using namespace MtpC8Workspace;
+    const auto counts = RouteCountOffset(24, 32, 1);
+    const auto last = counts + rows * ROUTE_COUNT_STRIDE * sizeof(int32_t) - 1;
+    const auto lengths = counts + RouteCountBytes(rows);
+    assert(last / 128 < lengths / 128);
+  }
   namespace fe = hisparse::fe;
   QlihTilingData t{};
   t.poolSize = 4;

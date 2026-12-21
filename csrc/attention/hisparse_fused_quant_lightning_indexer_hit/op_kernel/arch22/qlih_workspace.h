@@ -69,6 +69,15 @@ __aicore__ inline uint64_t RouteCountOffset(uint64_t blockNum, uint64_t headNum,
     return HitMapOffset(blockNum, headNum) + batch * HIT_MAP_WORDS * sizeof(int32_t);
 }
 
+// Scalar loads of offload lengths can cache the last route count before
+// MTE3 publishes it. Keep the two regions on separate cache lines.
+__aicore__ inline uint64_t RouteCountBytes(uint64_t rows)
+{
+    constexpr uint64_t lineBytes = 128U;
+    const uint64_t bytes = rows * ROUTE_COUNT_STRIDE * sizeof(int32_t);
+    return (bytes + lineBytes - 1U) & ~(lineBytes - 1U);
+}
+
 __aicore__ inline uint64_t MetadataStride(uint64_t batch)
 {
     return (batch + 7U) & ~7ULL;

@@ -142,7 +142,7 @@ uint64_t Arch22WorkspaceBytes(const QlihTilingData &data)
     const uint64_t rows = data.totalQueryRows;
     const uint64_t batch = data.batchSize;
     const uint64_t counts = MtpC8Workspace::RouteCountOffset(data.usedCoreNum, data.indexHeads, batch);
-    return counts + rows * MtpC8Workspace::ROUTE_COUNT_STRIDE * sizeof(int32_t) +
+    return counts + MtpC8Workspace::RouteCountBytes(rows) +
         MtpC8Workspace::METADATA_FIELDS * MtpC8Workspace::MetadataStride(batch) * sizeof(int32_t) +
         batch * MtpC8Workspace::OffloadBitmapStride(data.sourceCapacity, data.kvBlockSize) * sizeof(uint32_t);
 }
