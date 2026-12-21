@@ -1,0 +1,4 @@
+pr: 27468
+entries:
+  - category: performance
+    text: GLM-5.3-Flash on Ascend A2 now uses fused mHC operations to reduce decode overhead for small BF16 batches. No configuration changes are required.
