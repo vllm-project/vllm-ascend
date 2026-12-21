@@ -869,31 +869,6 @@ def apply_ascend_breakable_cudagraph_allowlist() -> None:
     _vllm_config.default_breakable_cudagraph_architectures.cache_clear()
 
 
-def _split_visible_devices(value: str) -> list[str]:
-    return [item.strip() for item in value.split(",") if item.strip()]
-
-
-def _is_ray_backend(value: Any) -> bool:
-    if value is None:
-        return False
-    return value == "ray" or getattr(value, "value", None) == "ray"
-
-
-def _is_ray_deployment(engine_args) -> bool:
-    """Whether this launch will resolve to the Ray executor.
-
-    ``--distributed-executor-backend`` is the explicit switch, but vLLM also
-    selects Ray when ``--data-parallel-backend ray`` is set without an explicit
-    executor: ``ParallelConfig.__post_init__`` applies that default *after*
-    ``parse_args``. This parse-time hook must therefore inspect both fields,
-    otherwise it rewrites ``ASCEND_RT_VISIBLE_DEVICES`` for a launch that ends up
-    on Ray even though vLLM ignores ``device_ids`` there.
-    """
-    if _is_ray_backend(getattr(engine_args, "distributed_executor_backend", None)):
-        return True
-    return getattr(engine_args, "data_parallel_backend", None) == "ray"
-
-
 def _narrow_visible_devices_to_device_ids(engine_args) -> None:
     """Restrict ``ASCEND_RT_VISIBLE_DEVICES`` to the chips named by ``device_ids``.
 
@@ -917,7 +892,12 @@ def _narrow_visible_devices_to_device_ids(engine_args) -> None:
     # Ray selects devices through placement groups; --device-ids is ignored and
     # vLLM already warns about it. ``--data-parallel-backend ray`` selects Ray
     # implicitly (ParallelConfig.__post_init__), so check that path too.
-    if _is_ray_deployment(engine_args):
+    executor_backend = getattr(engine_args, "distributed_executor_backend", None)
+    if (
+        executor_backend == "ray"
+        or getattr(executor_backend, "value", None) == "ray"
+        or getattr(engine_args, "data_parallel_backend", None) == "ray"
+    ):
         return
 
     # UUIDs need the CANN-side translation, which already resolves them to the
@@ -926,7 +906,7 @@ def _narrow_visible_devices_to_device_ids(engine_args) -> None:
         return
 
     current_env = os.environ.get(_DEVICE_VISIBILITY_ENV_VAR, "")
-    visible = _split_visible_devices(current_env)
+    visible = [item.strip() for item in current_env.split(",") if item.strip()]
     if not visible:
         # Nothing restricts us today: the ids are already physical chip ids.
         physical = [str(device_id) for device_id in device_ids]
