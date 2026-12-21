@@ -2804,6 +2804,29 @@ class TestKVPPConfig(TestBase):
 
 
 class TestEngramSharedMemoryDefaults(TestBase):
+    @patch(
+        "vllm_ascend.ascend_config.get_current_hardware_profile", return_value=get_hardware_profile(AscendDeviceType.A2)
+    )
+    def test_private_engram_loading_strategies(self, _profile):
+        import vllm_ascend.patch.platform.patch_engram_config  # noqa: F401
+
+        for encoding, strategy in (("pair79", None), ("pair79", "lazy"), ("plain", "eager")):
+            with self.subTest(encoding=encoding, strategy=strategy):
+                config = VllmConfig(device_config=DeviceConfig(device="cpu"))
+                assert isinstance(config.model_config, SimpleNamespace)
+                config.model_config.architecture = "DeepseekV41ForCausalLM"
+                config.model_config.hf_text_config.engram_layer_ids = [1]
+                config.model_config.enable_sleep_mode = False
+                config.load_config.safetensors_load_strategy = strategy
+                config.additional_config = {"engram_config": {"host_encoding": encoding, "cpu_offload": True}}
+                config._resolve_and_verify_engram_config()
+                ascend = AscendConfig(sparse_kv_offload_config=SparseKVOffloadConfig(), **config.additional_config)
+                ascend.derive_and_validate(config)
+                self.assertEqual(ascend.engram_host_encoding, encoding)
+                assert config.engram_config is not None
+                self.assertIs(config.engram_config.dp_shared_memory, False)
+                self.assertEqual(config.load_config.safetensors_load_strategy, strategy)
+
     def test_deepseek_cpu_tables_require_sharing_with_dp_or_pcp(self):
         from vllm.config import EngramConfig
 

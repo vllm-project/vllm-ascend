@@ -2,8 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Compare the A2 private pair79 table with the original INT8 and E8M0 tensors."""
 
+import json
+from types import SimpleNamespace
+
 import pytest
 import torch
+from safetensors.torch import save_file
 
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
@@ -16,12 +20,121 @@ from vllm_ascend.utils import enable_custom_op
 pytestmark = pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A2, reason="Atlas A2 private UVA lookup")
 
 
+def _reference(codes, scales):
+    # Decode from the original INT8 and E8M0 tensors without using the pair79 dictionary.
+    values = codes.float().view(-1, 8, 32) * torch.exp2(scales.float() - 127).unsqueeze(-1)
+    return values.reshape(-1, 256).bfloat16()
+
+
+@pytest.fixture
+def pair79_config(tmp_path, monkeypatch):
+    from vllm.config import CompilationMode, LoadConfig, set_current_vllm_config
+
+    from vllm_ascend.ascend_config import AscendConfig, SparseKVOffloadConfig, normalize_engram_config
+    from vllm_ascend.models.deepseek_v41 import model
+    from vllm_ascend.models.deepseek_v41.engram import embedding
+
+    hf = SimpleNamespace(
+        num_hidden_layers=3,
+        num_attention_heads=1,
+        vocab_size=32,
+        hc_mult=1,
+        n_routed_experts=0,
+        index_topk=1,
+        compress_ratios=[0] * 3,
+        kv_source_layer_ids=[],
+        index_source_layer_ids=[],
+        candidate_source_layer_id=0,
+        candidate_topk_blocks=1,
+        candidate_block_size=1,
+        engram_layer_ids=[1],
+        engram_num_embeddings=[9],
+        engram_head_dim=256,
+        engram_vocab_size=3,
+        engram_max_ngram_size=2,
+        engram_n_heads=2,
+        engram_compressed_vocab_size=32,
+        engram_pad_token_id=0,
+    )
+    vc = SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=hf, model=str(tmp_path), head_dtype=None),
+        additional_config={
+            "engram_config": {"cpu_offload": True, "dp_shared_memory": False, "host_encoding": "pair79"}
+        },
+        engram_config=None,
+        quant_config=None,
+        speculative_config=None,
+        cache_config=None,
+        load_config=LoadConfig(safetensors_load_strategy="lazy"),
+        parallel_config=SimpleNamespace(use_sequence_parallel_moe=False, use_ubatching=False, tensor_parallel_size=1),
+        compilation_config=SimpleNamespace(max_cudagraph_capture_size=0, mode=CompilationMode.NONE),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=6),
+        attention_config=SimpleNamespace(backend=None),
+    )
+    normalize_engram_config(vc)
+    config = AscendConfig(sparse_kv_offload_config=SparseKVOffloadConfig(), **vc.additional_config)
+    monkeypatch.setattr(model, "get_ascend_config", lambda: config)
+
+    # Isolate one decoder block from attention, MoE and tokenizer initialization.
+    block = torch.nn.Module()
+    block.engram = torch.nn.Module()
+    block.mlp = torch.nn.Identity()
+    block.self_attn = SimpleNamespace(dsa_attn=SimpleNamespace(swa_cache_layer=None))
+    layers = torch.nn.ModuleList([model.PPMissingLayer(), block, model.PPMissingLayer()])
+    monkeypatch.setattr(model, "make_layers", lambda *args, **kwargs: (1, 2, layers))
+    monkeypatch.setattr(model, "create_engram_hash_state", lambda *args, **kwargs: None)
+    monkeypatch.setattr(model, "select_moe_comm_method", lambda *args: model.MoECommType.MC2)
+    monkeypatch.setattr(model, "get_pp_group", lambda: SimpleNamespace(is_first_rank=False, is_last_rank=False))
+    monkeypatch.setattr(model, "make_pp_cache_transport", lambda *args: None)
+    for module in (model, embedding):
+        monkeypatch.setattr(module, "get_tensor_model_parallel_rank", lambda: 0)
+        monkeypatch.setattr(module, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(embedding, "get_tp_group", lambda: SimpleNamespace(cpu_group=None))
+    monkeypatch.setattr(embedding, "in_the_same_node_as", lambda group: [True])
+    with set_current_vllm_config(vc):
+        yield vc
+
+
+def test_pair79_checkpoint_to_lookup(tmp_path, pair79_config):
+    """Load the two shards through the V4.1 model and read the registered table on A2."""
+    from vllm.model_executor.model_loader.weight_utils import safetensors_weights_iterator
+
+    from vllm_ascend.models.deepseek_v41 import model
+
+    # Two prime-sized heads (3 + 5), with unused padding in the checkpoint.
+    weight, scale = "layers.1.engram.embed.weight", "layers.1.engram.embed.scale"
+    codes = (torch.arange(9 * 256).view(9, 256) % 31 - 15).to(torch.int8)
+    bits = (torch.arange(9 * 8).view(9, 8) % 24 + 113).byte()
+    files = {scale: "part-1.safetensors", weight: "part-2.safetensors"}
+    save_file({scale: bits.view(torch.float8_e8m0fnu)}, tmp_path / files[scale])
+    save_file({weight: codes}, tmp_path / files[weight])
+    (tmp_path / "quant_model_weights.safetensors.index.json").write_text(json.dumps({"weight_map": files}))
+
+    llm = model.AscendDeepseekV41LLMForCausalLM(vllm_config=pair79_config)
+    table = llm.model.layers[1].engram.embed_tokens
+    try:
+        weights = safetensors_weights_iterator(
+            [str(tmp_path / name) for name in files.values()],
+            use_tqdm_on_load=False,
+            safetensors_load_strategy=pair79_config.load_config.safetensors_load_strategy,
+        )
+        assert llm.load_weights(weights) == {"model.layers.1.engram.embed_tokens.weight"}
+        assert table.weight.shape == (8, ROW_BYTES)
+        ids = torch.tensor([[0, 3], [1, 4], [2, 5], [0, 6], [1, 7], [-1, 8]])
+        expected = _reference(codes, bits)[ids]
+        expected[-1].zero_()
+        actual = table(ids.to("npu")).cpu()
+        assert actual.dtype == torch.bfloat16
+        torch.testing.assert_close(actual.view(torch.int16), expected.view(torch.int16))
+    finally:
+        table.close_host_offload()
+
+
 @pytest.fixture(scope="module")
 def pair79_table():
     assert enable_custom_op()
     device = torch.device("npu", torch.npu.current_device())
-    # Rotate all 6,241 pairs through every position. Derive the reference
-    # from the source tensors, independently of the packer and dictionary.
+    # Rotate all 6,241 pairs through every position.
     alphabet = torch.tensor(
         [x for x in range(-120, 121) if x % (1 << max(0, abs(x).bit_length() - 4)) == 0], dtype=torch.int8
     )
@@ -29,7 +142,7 @@ def pair79_table():
     pairs = (torch.arange(rows)[:, None] + torch.arange(128)) % rows
     codes = torch.stack((alphabet[pairs // 79], alphabet[pairs % 79]), dim=-1).flatten(1)
     scales = (torch.arange(rows * 8).reshape(rows, 8) % 24 + 113).byte()
-    ref = (codes.float().view(-1, 8, 32) * torch.exp2(scales.float() - 127).unsqueeze(-1)).reshape(-1, 256).bfloat16()
+    ref = _reference(codes, scales)
     host = HostUvaBuffer((rows, ROW_BYTES), torch.uint8, device, "_codes_uva", torch.nn.Module())
     try:
         torch.ops._C_ascend.engram_pair79_pack(codes, scales, host.tensor)
