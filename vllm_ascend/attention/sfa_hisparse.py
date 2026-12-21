@@ -241,7 +241,7 @@ class AscendHiSparseMetadataBuilder(AscendSFAMetadataBuilder):
                     "[hisparse] negative prefill seq_lens num_decodes=%s num_prefills=%s seq_lens_cpu=%s",
                     metadata.num_decodes,
                     metadata.num_prefills,
-                    seq_lens_cpu.tolist()[:80],
+                    tuple(seq_lens_cpu[:80].tolist()),
                 )
                 valid_lens = valid_lens.clamp_min(0)
             capacity = int(((valid_lens + metadata.block_size - 1) // metadata.block_size).sum())

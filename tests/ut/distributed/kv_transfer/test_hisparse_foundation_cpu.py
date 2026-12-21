@@ -1057,7 +1057,7 @@ def prefill_mask_builder(monkeypatch, request):
     builder.device = torch.device("cpu")
     builder._row_capacity = 16
     builder._request_row_buffers = {}
-    builder._fused_decode_rows = getattr(request, "param", True)
+    builder._fused_decode_rows = getattr(request, "param", False)
     monkeypatch.setattr(AscendSFAMetadataBuilder, "_build", lambda self, common, *args: common.metadata)
     monkeypatch.setattr(sfa_hisparse, "compute_token_to_req_indices", lambda query, buffer, actual, rows: buffer[:rows])
     monkeypatch.setattr(sfa_hisparse, "build_hisparse_prefill_staging_plan", lambda *args: NS())
@@ -1324,6 +1324,8 @@ def test_c8_overlap_refreshes_shared_route_on_every_leader_forward(prefill_mask_
     cache.prefetch_decode_group = True
     handle = sfa_hisparse.AscendHiSparseCacheHandle(cache)
     impl.ascend_hisparse_cache_handle = handle
+    impl._fused_checked = True
+    impl._fused_enabled = False
     impl.hisparse_cache = cache
     impl.index_group = NS(prepare_for_batch=lambda *args: None)
     monkeypatch.setattr(sfa_hisparse, "prepare_pcp_query_states", lambda *args: None)
@@ -1400,7 +1402,9 @@ def test_longest_decode_row_is_read_only_for_the_fused_planner(prefill_mask_buil
     # From the scheduler's CPU query boundaries: [15, 1] must not pass as an
     # average of 8 rows. Unfused, the builder leaves the field at its default.
     expected = 15 if fused else 0
-    assert prefill_mask_builder([0, 15, 16], 16, num_decodes=2).max_decode_query_len == expected
+    decode = prefill_mask_builder([0, 15, 16], 16, num_decodes=2)
+    assert decode.max_decode_query_len == expected
+    assert decode.c8_overlap is not fused
     assert prefill_mask_builder([0, 4], 4, num_decodes=0).max_decode_query_len == 0
 
 
