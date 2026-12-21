@@ -870,9 +870,10 @@ class AscendSharedExperts:
                 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 
                 if isinstance(getattr(expert_gate, "quant_method", None), UnquantizedLinearMethod):
-                    # Lazy import registers the fused custom ops only for models with
-                    # gated shared experts, avoiding Triton initialization otherwise.
-                    import vllm_ascend.ops.triton.qwen4_exp.moe_gate_add  # noqa: F401
+                    # Lazy import registers the model-neutral fused custom ops
+                    # only for models with gated shared experts, avoiding
+                    # Triton initialization otherwise.
+                    import vllm_ascend.ops.triton.fused_shared_expert_gate  # noqa: F401
 
                     if routed_output is not None:
                         routed_tensor, ready = routed_output
@@ -884,14 +885,14 @@ class AscendSharedExperts:
                             if self.parallel_mode() is SharedExpertParallelMode.SHARED_EXPERT_DATA_PARALLEL_ONLY
                             else None
                         )
-                        return torch.ops.vllm.qwen4_exp_fused_shared_gate_mul_add(
+                        return torch.ops.vllm.fused_shared_expert_gate_mul_add(
                             hidden_states,
                             gate_weight,
                             shared_out,
                             routed_tensor,
                             row_offset,
                         )
-                    return torch.ops.vllm.qwen4_exp_fused_shared_gate_mul(
+                    return torch.ops.vllm.fused_shared_expert_gate_mul(
                         hidden_states,
                         gate_weight,
                         shared_out,
