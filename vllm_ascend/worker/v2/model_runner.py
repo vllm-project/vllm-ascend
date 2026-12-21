@@ -141,19 +141,13 @@ from vllm_ascend.worker.v2.attn_utils import (
     get_kv_cache_layer_configs,
     initialize_kernel_block_table_buffers,
 )
-
-if not vllm_version_is("0.35.0"):
-    from vllm.distributed.pp_transport import NcclBroadcast
-
-
 from vllm_ascend.worker.v2.eplb import AscendEPLBController
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers, mamba_prefill_checkpoint_fields
 from vllm_ascend.worker.v2.kv_connector import MambaCopyKVConnector, needs_mamba_state_copy_after_load
 from vllm_ascend.worker.v2.kvpp import KVPPRuntime
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 from vllm_ascend.worker.v2.pp_transport import resolve_spec_pp_support
-from vllm_ascend.worker.v2.spec_decode import init_speculator
-from vllm_ascend.worker.v2.states import AscendRequestState
+from vllm_ascend.worker.v2.spec_decode import can_reuse_speculator, init_speculator
 from vllm_ascend.worker.v2.utils import (
     AscendV2KVBlockZeroer,
     MXFPVScaleBlockZeroer,
@@ -220,18 +214,11 @@ class NPUModelRunner(GPUModelRunner):
             # which torch_npu rejects during capture.
             if self.model_config.enforce_eager and offload_config.offload_backend == "prefetch":
                 set_offloader(create_offloader(offload_config))
-        if self.use_pp:
+        # Main creates pp_broadcast through GroupCoordinator, which already
+        # applies Ascend HCCL options and owns the group's lifetime.
+        if self.use_pp and vllm_version_is("0.35.0"):
             assert self.pp_handler is not None
-            broadcasts: list[NcclBroadcast] = []
-            if vllm_version_is("0.35.0"):
-                old_broadcast_group = self.pp_handler.broadcast_group  # type: ignore[attr-defined]
-            else:
-                sampled_broadcast = self.pp_handler.broadcasts["sampled"]
-                assert isinstance(sampled_broadcast, NcclBroadcast)
-                old_broadcast_group = sampled_broadcast.group
-                for channel in self.pp_handler.broadcasts.values():
-                    assert isinstance(channel, NcclBroadcast) and channel.group is old_broadcast_group
-                    broadcasts.append(channel)
+            old_broadcast_group = self.pp_handler.broadcast_group  # type: ignore[attr-defined]
             if torch.distributed.get_backend(old_broadcast_group) == "hccl":
                 broadcast_group, _ = torch.distributed.new_subgroups_by_enumeration(
                     get_pp_group().group_ranks,
@@ -241,11 +228,7 @@ class NPUModelRunner(GPUModelRunner):
                     group_desc="pp_broadcast",
                 )
                 assert broadcast_group is not None
-                if vllm_version_is("0.35.0"):
-                    self.pp_handler.broadcast_group = broadcast_group  # type: ignore[attr-defined]
-                else:
-                    for channel in broadcasts:
-                        channel.group = broadcast_group
+                self.pp_handler.broadcast_group = broadcast_group  # type: ignore[attr-defined]
                 torch.distributed.destroy_process_group(old_broadcast_group)
         # These FIA models need post-rejection host counts on every PP stage.
         # TODO: Remove this extra PP sync when FIA and its metadata builders
@@ -287,36 +270,17 @@ class NPUModelRunner(GPUModelRunner):
         if self.compilation_config.cudagraph_mode.has_full_cudagraphs():
             self.update_stream = torch.npu.Stream()
 
-        # because we will override these attribute, delete these attribute to
-        # make sure it's collected by python gc immediately.
-        del self.req_states
         del self.input_buffers
-        del self.speculator
 
         self.pd_dspark_aux_layer_ids: tuple[int, ...] = ()
         self._dspark_prefill_progress: dict[str, tuple[str, int]] = {}
 
-        # AscendRequestState has extra `num_computed_tokens_cpu` attribute.
-        # so reinitialize req_states here.
-        self.req_states: AscendRequestState = AscendRequestState(
-            max_num_reqs=self.max_num_reqs,
-            max_model_len=self.max_model_len,
-            max_num_batched_tokens=self.max_num_tokens,
-            num_speculative_steps=self.num_speculative_steps,
-            vocab_size=self.vocab_size,
-            device=self.device,
-            use_dense_all_token_ids=(
-                self.speculative_config is not None
-                and self.speculative_config.method in ("ngram", "ngram_gpu", "suffix")
-            ),
-        )
-        # The upstream speculator was constructed with the discarded upstream
-        # request state. This construction does not use that speculator: it
-        # binds n-gram/suffix to the new state and selects Ascend implementations for
-        # model-based methods through the Ascend factory.
-        self.speculator: Any = None
-        if self.speculative_config is not None and self.is_last_pp_rank:
-            self.speculator = init_speculator(self.vllm_config, self.device, self.req_states)
+        self.speculator: Any
+        if self.speculator is not None:
+            # vLLM already constructed the speculator with this request state.
+            if not can_reuse_speculator(self.vllm_config):
+                del self.speculator
+                self.speculator = init_speculator(self.vllm_config, self.device, self.req_states)
             # Share the update stream between the target and draft graph managers.
             self.speculator.update_stream = self.update_stream
         # AscendInputBuffers has extra `seq_lens_cpu` attribute.
@@ -333,7 +297,7 @@ class NPUModelRunner(GPUModelRunner):
             self.input_buffers.query_start_loc = self.input_buffers.query_start_loc[: self.max_num_reqs + 1]
 
         # Pinned D2H staging for corrected device state after spec rejection.
-        # The authoritative host state is the shared NumPy/torch RequestState view.
+        # RequestState.num_computed_tokens_np holds the host counts used by PCP.
         self.num_computed_tokens_event = torch.npu.Event()
         self.num_computed_tokens_stream = torch.npu.Stream()
         self.num_computed_tokens_cpu = torch.empty(
@@ -1445,6 +1409,8 @@ class NPUModelRunner(GPUModelRunner):
                 input_batch,
                 # Draft logits are needed for probabilistic rejection sampling.
                 self.speculator.draft_logits,
+                # Ascend rejects draft early exit during config validation.
+                **({} if vllm_version_is("0.35.0") else {"num_drafts": None}),
             )
 
         return sampler_output, sampler_output.num_sampled, sampler_output.num_rejected
@@ -1729,13 +1695,10 @@ class NPUModelRunner(GPUModelRunner):
     ):
         req_ids = batch_req_state.req_ids
         req_id_to_index = self.req_states.req_id_to_index
-        # The mirrors are CPU tensors; ``.numpy()`` is zero-copy, so bulk writes
-        # stay visible to the torch views (and to the PCP NumPy state) while
-        # avoiding ~8 us per element for scalar tensor indexing.
-        num_computed_tokens_cpu = self.req_states.num_computed_tokens_cpu.numpy()
+        # PCP already consumes this NumPy counter, so update it in place.
+        num_computed_tokens_cpu = self.req_states.num_computed_tokens_np
 
         # Wait for and consume the snapshot only when its producer runs.
-        # req_states.num_computed_tokens_cpu also backs the NumPy view used by PCP.
         if (self.speculator is not None or self.sync_spec_pp_cpu_counts) and not self._can_skip_spec_cpu_length_sync():
             # Blocks CPU submission until D2H completes; may stall the async pipeline.
             self._sync_num_computed_tokens()

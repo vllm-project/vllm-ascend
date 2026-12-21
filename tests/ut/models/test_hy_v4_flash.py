@@ -1300,7 +1300,7 @@ def test_async_dfly_rejections_do_not_expose_future_kv(monkeypatch, decode_optim
     runner = SimpleNamespace(
         speculator=object(),
         sync_spec_pp_cpu_counts=False,
-        req_states=SimpleNamespace(req_id_to_index={"r": 0}, num_computed_tokens_cpu=torch.tensor([100])),
+        req_states=SimpleNamespace(req_id_to_index={"r": 0}, num_computed_tokens_np=np.array([100], dtype=np.int32)),
         num_computed_tokens_cpu=torch.tensor([100]),
         input_buffers=SimpleNamespace(seq_lens_np=lengths.numpy()),
         _can_skip_spec_cpu_length_sync=state.can_skip_spec_cpu_length_sync,
@@ -1311,7 +1311,7 @@ def test_async_dfly_rejections_do_not_expose_future_kv(monkeypatch, decode_optim
     for computed in (100, 101):
         runner.num_computed_tokens_cpu.fill_(computed)
         NPUModelRunner._update_seq_lens_cpu(runner, scheduler, batch)
-        runner.req_states.num_computed_tokens_cpu.add_(6)
+        runner.req_states.num_computed_tokens_np += 6
 
     common = SimpleNamespace(
         num_reqs=1,

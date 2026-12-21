@@ -36,6 +36,7 @@ def base_env(**overrides):
     env = {
         "PRE_COMMIT_RESULT": "success",
         "CPU_UT_RESULT": "skipped",
+        "CODEQL_RESULT": "success",
         "SELECT_TESTS_RESULT": "success",
         "RUN_SELECTED_TESTS_RESULT": "success",
         "RUN_SELECTED_TESTS_A5_RESULT": "skipped",
@@ -253,6 +254,60 @@ class TestE2EAndUt:
         )
         assert run_gate(monkeypatch, tmp_path, unrequested)[0] == 0
         assert "ready-a5 is not set" in capsys.readouterr().out
+
+
+class TestCodeql:
+    """The CodeQL security scan is advisory only and never blocks the gate."""
+
+    def test_codeql_failure_does_not_fail_the_gate(self, monkeypatch, tmp_path, capsys):
+        env = base_env(
+            CODEQL_RESULT="failure",
+            CPU_UT_RESULT="success",
+            HAS_UT="true",
+            RUN_SELECTED_TESTS_RESULT="success",
+        )
+        code, text = run_gate(monkeypatch, tmp_path, env)
+        assert code == 0
+        assert reasons_in(text) == []
+        assert "CodeQL security scan ended as 'failure'" in capsys.readouterr().out
+
+    def test_codeql_cancelled_does_not_fail_the_gate(self, monkeypatch, tmp_path, capsys):
+        env = base_env(CODEQL_RESULT="cancelled")
+        code, text = run_gate(monkeypatch, tmp_path, env)
+        assert code == 0
+        assert reasons_in(text) == []
+        assert "CodeQL security scan ended as 'cancelled'" in capsys.readouterr().out
+
+    def test_codeql_failure_does_not_hide_ut_or_e2e_failures(self, monkeypatch, tmp_path):
+        env = base_env(
+            CODEQL_RESULT="failure",
+            CPU_UT_RESULT="failure",
+            HAS_UT="true",
+            RUN_SELECTED_TESTS_RESULT="failure",
+        )
+        code, text = run_gate(monkeypatch, tmp_path, env)
+        assert code == 1
+        reasons = reasons_in(text)
+        assert len(reasons) == 2
+        assert "cpu-ut failed." in reasons[0]
+        assert "'ready-precise' selected tests ended as 'failure'" in reasons[1]
+
+    def test_unset_codeql_result_leaves_ut_and_e2e_checks_untouched(self, monkeypatch, tmp_path):
+        """Workflows predating the codeql job pass no CODEQL_RESULT (the gate
+        script comes from the base-branch checkout); their cpu-ut and E2E
+        failures must still be reported."""
+        env = base_env(
+            CPU_UT_RESULT="failure",
+            HAS_UT="true",
+            RUN_SELECTED_TESTS_RESULT="failure",
+        )
+        del env["CODEQL_RESULT"]
+        code, text = run_gate(monkeypatch, tmp_path, env)
+        assert code == 1
+        reasons = reasons_in(text)
+        assert len(reasons) == 2
+        assert "cpu-ut failed." in reasons[0]
+        assert "'ready-precise' selected tests ended as 'failure'" in reasons[1]
 
 
 class TestCodeowners:

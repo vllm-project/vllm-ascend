@@ -192,6 +192,7 @@ class TestMiniMaxM3Modeling(unittest.TestCase):
             patch(f"{module}.VocabParallelEmbedding", return_value=nn.Embedding(4, 2)),
             patch(f"{module}.GemmaRMSNorm", return_value=nn.Identity()),
             patch.object(MiniMaxM3Model, "get_expert_mapping", return_value=[]),
+            patch.object(MiniMaxM3Model, "_init_m3_qkv_fusion", return_value=None),
         ):
             model = MiniMaxM3Model(vllm_config=config)
             weight = torch.arange(8, dtype=torch.float32).reshape(4, 2)
@@ -275,6 +276,7 @@ class TestMiniMaxM3Modeling(unittest.TestCase):
                 patch(f"{module}.make_layers", return_value=(0, 6, nn.ModuleList([_TargetLayer() for _ in range(6)]))),
                 patch(f"{module}.GemmaRMSNorm", return_value=_PairNorm()),
                 patch(f"{module}.make_pp_empty_intermediate_tensors"),
+                patch.object(MiniMaxM3Model, "_init_m3_qkv_fusion", return_value=None),
             ):
                 model = MiniMaxM3Model(vllm_config=config)
                 model.set_aux_hidden_state_layers((1, 2, 3, 4, 5, 6))
@@ -680,23 +682,129 @@ class TestAGMMIntegration(unittest.TestCase):
         )
         with (
             patch("vllm_ascend.utils.get_ascend_config") as ascend,
-            patch.object(m3, "get_offloader", return_value=m3.NoopOffloader()) as offloader,
-            patch.object(torch.ops.npu, "npu_add_rms_norm_dynamic_quant", create=True),
+            patch.object(m3, "get_offloader", return_value=m3.NoopOffloader()),
+            patch.object(m3, "get_current_hardware_profile") as profile,
             patch.object(m3, "is_agmm_supported") as supported_proj,
         ):
+            profile.return_value.supports.return_value = False
             ascend.return_value.rl_config.enabled = False
             for obj, attr, value in (
                 (config.parallel_config, "use_sequence_parallel_moe", False),
                 (ascend.return_value.rl_config, "enabled", True),
                 (config, "weight_transfer_config", object()),
                 (config, "lora_config", object()),
-                (offloader, "return_value", object()),
-                (torch.ops.npu, "npu_add_rms_norm_dynamic_quant", None),
+                (m3, "get_offloader", lambda: object()),
             ):
                 with self.subTest(attr=attr), patch.object(obj, attr, value):
-                    MiniMaxM3Model._init_m3_agmm(model, config)
+                    MiniMaxM3Model._init_m3_qkv_fusion(model, config)
                     supported_proj.assert_not_called()
                     self.assertFalse(hasattr(attn, "agmm_modules"))
+
+            profile.return_value.supports.return_value = True
+            config.model_config = SimpleNamespace(dtype=torch.bfloat16)
+            with patch.object(m3, "is_fused_add_norm_quant_enabled", return_value=False) as enabled:
+                MiniMaxM3Model._init_m3_qkv_fusion(model, config)
+            profile.return_value.supports.assert_called_with(m3.HardwareCapability.DYNAMIC_MX_QUANT_FUSION)
+            enabled.assert_called_once_with(m3.kMxfp8Dynamic)
+            attn.qkv_proj.register_buffer.assert_not_called()
+
+    def test_mxfp8_stage_bindings(self):
+        config = SimpleNamespace(
+            lora_config=None,
+            model_config=SimpleNamespace(dtype=torch.bfloat16),
+            scheduler_config=SimpleNamespace(),
+        )
+
+        def layer():
+            proj = nn.Module()
+            proj.input_size_per_partition = 6144
+            attn = SimpleNamespace(qkv_proj=proj)
+            return SimpleNamespace(self_attn=attn, input_layernorm=nn.Identity(), _fuse_qkv_norm_quant=False)
+
+        for tp, use_sp, budget, capacity, bind in (
+            (1, False, 2048, 5213, False),
+            (4, False, 2048, 5213, False),
+            (4, True, 2044, 5213, False),
+            (4, True, 2045, 5213, True),
+            (4, True, 2045, None, False),
+        ):
+            config.parallel_config = SimpleNamespace(use_sequence_parallel_moe=use_sp, tensor_parallel_size=tp)
+            first, second = layer(), layer()
+            model = SimpleNamespace(start_layer=2, end_layer=4, layers=[None, None, first, second])
+            config.scheduler_config.max_num_batched_tokens = budget
+            with (
+                self.subTest(tp=tp, use_sp=use_sp, budget=budget, capacity=capacity),
+                patch.object(m3, "get_current_hardware_profile") as profile,
+                patch.object(m3, "get_offloader", return_value=m3.NoopOffloader()),
+                patch.object(m3, "is_rl_weight_update_enabled", return_value=False),
+                patch.object(m3, "is_fused_add_norm_quant_enabled", return_value=True),
+                patch.object(m3, "AscendMiniMaxM3QKVParallelLinearWithIndexer", nn.Module),
+                patch.object(m3, "_is_w8a8_mxfp8_linear", return_value=True),
+                patch.object(m3, "is_agmm_v3_supported", return_value=True),
+                patch.object(m3, "init_agmm_v3_context", return_value=capacity) as limit,
+            ):
+                profile.return_value.supports.return_value = True
+                MiniMaxM3Model._init_m3_qkv_fusion(model, config)
+                self.assertTrue(first._fuse_qkv_norm_quant)
+                self.assertEqual(second._fuse_qkv_norm_quant, not use_sp)
+                self.assertFalse(hasattr(first.self_attn, "agmm_modules"))
+                self.assertFalse(first.self_attn.qkv_proj._buffers)
+                self.assertEqual(limit.call_count, int(use_sp and budget >= 2045))
+                attn = second.self_attn
+                self.assertEqual(hasattr(attn, "agmm_modules"), bind)
+                expected = {"agmm_v3_weight", "agmm_v3_scale"} if bind else set()
+                self.assertEqual(set(attn.qkv_proj._buffers), expected)
+                if bind:
+                    self.assertEqual(attn.agmm_v3_max_rows, capacity)
+
+    def test_mxfp8_full_token_qkv(self):
+        x = torch.ones(4, 64, dtype=torch.bfloat16)
+        norm, proj = Mock(weight=x[0], variance_epsilon=1e-6), Mock(return_value=(x, None))
+        layer = SimpleNamespace(input_layernorm=norm, self_attn=SimpleNamespace(qkv_proj=proj))
+        with patch.object(m3, "maybe_fused_rms_norm_quant", return_value=x) as fused:
+            _, residual = MiniMaxM3DecoderLayer._fused_norm_qkv(layer, x, None)
+        self.assertIs(residual, x)
+        torch.testing.assert_close(fused.call_args.args[1], 1.0 + norm.weight)
+        proj.assert_called_once_with(x)
+
+        updated = x + 1
+        with patch.object(m3, "maybe_fused_add_norm_quant", return_value=(x, updated)) as produce:
+            _, residual = MiniMaxM3DecoderLayer._fused_norm_qkv(layer, x, x)
+        produce.assert_called_once_with(x, x, norm, proj)
+        self.assertIs(residual, updated)
+
+    def test_agmm_v3_local_rows(self):
+        for rows in (511, 512, 4096, 5213, 5214):
+            x = torch.ones(rows, 8, dtype=torch.bfloat16)
+            norm = Mock(weight=x[0], return_value=(x, x))
+            proj = Mock(agmm_v3_weight=object(), agmm_v3_scale=object())
+            attn = SimpleNamespace(agmm_modules=(norm, proj), agmm_v3_max_rows=5213)
+            qa = QuantizedActivation(
+                data=x, scale=torch.ones(rows, 1, 2), orig_dtype=x.dtype, orig_shape=x.shape, quant_key=m3.kMxfp8Dynamic
+            )
+            out = torch.empty(4 * rows, 4)
+            proj.return_value = (out[:-1], None)
+            with (
+                self.subTest(rows=rows),
+                patch.object(m3, "maybe_fused_add_norm_quant", return_value=(qa, x)) as produce,
+                patch.object(m3, "sp_all_gather", return_value=x.repeat(4, 1)) as gather,
+                patch.object(agmm, "get_tp_group"),
+                patch.object(agmm, "all_gather_quant_matmul", return_value=(out, None, None)) as v3,
+            ):
+                y, residual = MiniMaxM3SparseAttention.agmm_with_residual(attn, x, x, torch.arange(4 * rows - 1))
+                self.assertEqual(y.shape, out[:-1].shape)
+                self.assertIs(residual, x)
+                if rows in (511, 5214):
+                    produce.assert_not_called()
+                    v3.assert_not_called()
+                    gather.assert_called_once_with(x)
+                    proj.assert_called_once()
+                else:
+                    v3.assert_called_once()
+                    self.assertIs(v3.call_args.args[1], proj.agmm_v3_weight)
+                    self.assertIs(v3.call_args.kwargs["x2_scale"], proj.agmm_v3_scale)
+                    gather.assert_not_called()
+                    proj.assert_not_called()
 
     def test_m3_agmm_projects_once(self):
         x = torch.ones(512, 8, dtype=torch.bfloat16)
@@ -704,7 +812,7 @@ class TestAGMMIntegration(unittest.TestCase):
         activation = QuantizedActivation(
             data=data, scale=scale, orig_dtype=x.dtype, orig_shape=x.shape, quant_key=m3.kInt8DynamicTokenSym
         )
-        norm, proj = Mock(weight=x[0]), Mock()
+        norm, proj = Mock(weight=x[0]), Mock(spec=["weight", "weight_scale_fp32"])
         qkv = torch.zeros(1024, 4)
         positions = torch.arange(1023)
         with (
@@ -724,6 +832,29 @@ class TestAGMMIntegration(unittest.TestCase):
             norm.assert_not_called()
             gather.assert_not_called()
             proj.assert_not_called()
+
+    def test_bf16_agmm_only_fuses_pure_prefill(self):
+        x = torch.ones(1024, 8, dtype=torch.bfloat16)
+        full = x.repeat(4, 1)
+        norm = Mock(weight=x[0], return_value=(x, x))
+        proj = Mock(tp_size=4, weight=x[:8], requires_unquantized_input=True, return_value=(full, None))
+        attn = SimpleNamespace(layer_name="attn", agmm_modules=(norm, proj))
+        with (
+            patch.object(m3, "is_forward_context_available", return_value=True),
+            patch.object(m3, "get_forward_context") as context,
+            patch.object(m3, "get_tp_group"),
+            patch.object(m3.torch_npu, "get_npu_format", return_value=m3.ACL_FORMAT_FRACTAL_ND, create=True),
+            patch.object(m3.torch_npu, "npu_all_gather_base_mm", return_value=(full, None), create=True) as fused,
+            patch.object(m3, "sp_all_gather", return_value=full) as gather,
+        ):
+            for prefills, decodes in ((0, 1), (1, 1), (1, 0)):
+                batch = SimpleNamespace(num_prefills=prefills, num_decodes=decodes)
+                context.return_value.attn_metadata = {"attn": batch}
+                MiniMaxM3SparseAttention.agmm_with_residual(attn, x, x, torch.arange(4096))
+                self.assertEqual(fused.called, decodes == 0)
+                self.assertEqual(gather.called, decodes > 0)
+                fused.reset_mock()
+                gather.reset_mock()
 
     def test_m3_agmm_fallback_normalizes_and_gathers_once(self):
         for reason in ("threshold", "input", "residual", "norm", "producer"):
@@ -851,9 +982,10 @@ class TestAGMMIntegration(unittest.TestCase):
             patch.object(m3, "make_pp_empty_intermediate_tensors"),
             patch.object(m3, "is_rl_weight_update_enabled", return_value=False) as rl_enabled,
             patch.object(m3, "get_offloader", return_value=m3.NoopOffloader()) as offloader,
-            patch.object(torch.ops.npu, "npu_add_rms_norm_dynamic_quant", create=True),
+            patch.object(m3, "get_current_hardware_profile") as profile,
             patch.object(m3, "is_agmm_supported", side_effect=[False, True]) as supported_proj,
         ):
+            profile.return_value.supports.return_value = False
             MiniMaxM3Model(vllm_config=config)
             rl_enabled.assert_called_once_with(config)
             offloader.assert_called_once_with()
