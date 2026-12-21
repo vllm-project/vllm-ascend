@@ -56,6 +56,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence im
     reset_attention_load_gate,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import BufferDescriptor, MemoryLocation
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import get_lookup_groups
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.draft_host_mirror import (
     HiSparseDraftHostMirrorSaveHook,
 )
@@ -1377,6 +1378,12 @@ class TestLayerwiseAttentionSave(unittest.TestCase):
             cache_hit_alignment_tokens=16,
         )
         if not vllm_version_is("0.35.0"):
+            complete = copy(cache)
+            complete.kv_cache_groups = groups
+            self.assertEqual(get_lookup_groups(complete), groups)
+            with self.assertRaisesRegex(ValueError, r"global_kv_cache_groups.*\[0\]"):
+                get_lookup_groups(cache)
+
             cache.global_kv_cache_groups = tuple(groups)
 
         worker = make_worker(

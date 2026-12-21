@@ -142,8 +142,17 @@ def _get_layer_compress_ratio(
 
 def get_lookup_groups(config: KVCacheConfig) -> Sequence[KVCacheGroup]:
     """Use whole-model groups for lookup. Registration still uses the worker's local layers."""
-    if not vllm_version_is("0.35.0") and isinstance(config, KVCacheConfig) and config.global_kv_cache_groups:
-        return config.global_kv_cache_groups
+    if not vllm_version_is("0.35.0") and isinstance(config, KVCacheConfig):
+        if config.global_kv_cache_groups:
+            return config.global_kv_cache_groups
+
+        empty_group_ids = [
+            group_id
+            for group_id, group in enumerate(config.kv_cache_groups)
+            if isinstance(group, KVCacheGroup) and not group.kv_cache_specs
+        ]
+        if empty_group_ids:
+            raise ValueError(f"Missing global_kv_cache_groups for empty PP cache groups {empty_group_ids}")
     return config.kv_cache_groups
 
 
