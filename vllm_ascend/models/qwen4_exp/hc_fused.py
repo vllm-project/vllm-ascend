@@ -15,9 +15,7 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import logger
 from vllm.model_executor.utils import refill_derived
-from vllm.models.qwen4_exp.amd import hyperconnection as upstream_hc
 from vllm.models.qwen4_exp.amd.hyperconnection import GatedResidual
-from vllm_ascend.ops.triton.qwen4_exp.hc import hc_gate_mix_quant
 
 from vllm_ascend.compilation.updatable_graph import _ACTIVE_GRAPH
 from vllm_ascend.device.device_config import get_ascend_device_type
@@ -31,7 +29,9 @@ from vllm_ascend.ops.triton.qwen4_exp.hc import (
     _hc_silu,
     combine_final,
     grouped_gemma_rmsnorm,
+    hc_combine_norm,
     hc_gate_mix,
+    hc_gate_mix_quant,
     hc_silu,
 )
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ
@@ -273,13 +273,13 @@ class AscendTextGatedResidual(GatedResidual):
 
     def _mix_quant_from_xn(self, hidden_states: torch.Tensor, xn: torch.Tensor):
         if self.use_combine:
-            split_sizes = [self.lora_rank, self.hc_count, self.pad_size]
+            split_sizes = [self.config.hc_lowrank, self.hc_count, self.pad_size]
             down_and_injection = self.input_mix_weight_down_block_inject(xn)
             lora, injection, _ = down_and_injection.split(split_sizes, dim=-1)
         else:
             lora = self.input_mix_weight_down(xn)
             injection = None
-        lora = upstream_hc.hc_silu(lora, self.hc_count)
+        lora = hc_silu(lora, self.hc_count)
         gate = self.input_mix_weight_up(lora)
         block_input = hc_gate_mix_quant(xn, gate, self.hc_count)
         return hidden_states, block_input, injection
@@ -287,7 +287,7 @@ class AscendTextGatedResidual(GatedResidual):
     def mix(self, hidden_states: torch.Tensor):
         if not getattr(self, "_textgr_enabled", True):
             if getattr(self, "_quantize_block_input", False):
-                xn = upstream_hc.grouped_gemma_rmsnorm(
+                xn = grouped_gemma_rmsnorm(
                     hidden_states,
                     self.hc_norm.weight,
                     self.config.rms_norm_eps,
@@ -327,7 +327,7 @@ class AscendTextGatedResidual(GatedResidual):
     def combine_and_mix(self, hidden_states, prev_block_output, prev_injection):
         if not getattr(self, "_textgr_enabled", True):
             if getattr(self, "_quantize_block_input", False):
-                hidden_states, xn = upstream_hc.hc_combine_norm(
+                hidden_states, xn = hc_combine_norm(
                     hidden_states,
                     prev_block_output,
                     prev_injection,

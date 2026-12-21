@@ -41,6 +41,7 @@ from vllm_ascend.models.qwen3_5_vl import (
     _AscendProcessorMixin,
     _AscendVLPreprocessMixin,
 )
+from vllm_ascend.ops.linear import AscendColumnParallelLinear, AscendMergedColumnParallelLinear
 from vllm_ascend.ops.triton.qwen4_exp.hc import (
     grouped_gemma_rmsnorm,
     hc_combine,
@@ -167,7 +168,11 @@ def _can_quantize_gdn_block_input(layer: torch.nn.Module) -> bool:
 
     for attr in attrs:
         proj = getattr(linear_attn, attr, None)
-        if proj is None or getattr(proj, "custom_op", None) is not None or getattr(proj, "bias", None) is not None:
+        if (
+            type(proj) not in (AscendMergedColumnParallelLinear, AscendColumnParallelLinear)
+            or getattr(proj, "custom_op", None) is not None
+            or getattr(proj, "bias", None) is not None
+        ):
             return False
         adapter = getattr(proj, "quant_method", None)
         if type(adapter) is not AscendLinearMethod:
@@ -176,6 +181,14 @@ def _can_quantize_gdn_block_input(layer: torch.nn.Module) -> bool:
         if type(scheme) is not AscendW8A8DynamicLinearMethod or scheme.act_quant_type != torch.int8:
             return False
     return True
+
+
+def _enable_gdn_block_input_quant(root: torch.nn.Module) -> None:
+    for module in root.modules():
+        if isinstance(module, AscendQwen4ExpModel) and getattr(module, "_allow_gdn_block_input_quant", False):
+            for layer in module.layers[module.start_layer : module.end_layer]:
+                if hasattr(layer, "linear_attn") and _can_quantize_gdn_block_input(layer):
+                    layer.attn_hyper_connection._quantize_block_input = True
 
 
 class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
@@ -209,12 +222,13 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
         # The host metadata builder can prepare the first block-table column
         # once per step.  Opt every Qwen4Exp GDN layer into that shared vector
         # instead of slicing/copying it again in every CausalConv1d call.
+        self._allow_gdn_block_input_quant = not use_pcp and not upstream_model.is_hc_sequence_parallel_enabled(
+            vllm_config
+        )
         for layer in model_layers:
             if hasattr(layer, "linear_attn"):
                 layer.linear_attn.use_contiguous_conv_indices = True
                 layer.linear_attn.use_packed_gdn = True
-                if not use_pcp and _can_quantize_gdn_block_input(layer):
-                    layer.attn_hyper_connection._quantize_block_input = True
         if use_pcp:
             from vllm_ascend.attention.gdn import shard_gdn_heads_over_pcp
 
@@ -238,6 +252,7 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
         if parent_hook is not None:
             parent_hook()
         prepare_model_textgr_weights(self)
+        _enable_gdn_block_input_quant(self)
 
     def _apply(self, fn: "Callable[[Tensor], Tensor]", recurse: bool = True) -> Self:
         if not recurse or not self._share_qsa_topk_buffers:
@@ -438,6 +453,7 @@ class AscendQwen4ExpForCausalLM(ExternalPLEWeightsMixin, upstream_model.Qwen4Exp
         if parent_hook is not None:
             parent_hook()
         prepare_model_textgr_weights(self)
+        _enable_gdn_block_input_quant(self)
 
     @classmethod
     def get_gdn_mamba_state_shape_from_config(cls, vllm_config: VllmConfig):
@@ -503,6 +519,7 @@ class AscendQwen4ExpForConditionalGeneration(
         if parent_hook is not None:
             parent_hook()
         prepare_model_textgr_weights(self)
+        _enable_gdn_block_input_quant(self)
 
     @classmethod
     def get_mamba_state_shape_from_config(cls, vllm_config: VllmConfig):

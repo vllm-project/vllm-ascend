@@ -284,9 +284,10 @@ def _hc_gate_mix_quant_kernel(
     rounded_acc = accumulator.to(x_ptr.dtype.element_ty).to(tl.float32)
     masked_acc = tl.where(mask, rounded_acc, 0.0)
     amax = tl.max(tl.abs(masked_acc), axis=0)
-    scale = tl.where(amax > 0.0, amax / 127.0, 1.0)
-    q_float = masked_acc / scale
-    q_rounded = tl.where(q_float >= 0.0, tl.floor(q_float + 0.5), tl.ceil(q_float - 0.5))
+    scale = amax / 127.0
+    safe_scale = tl.where(amax > 0.0, scale, 1.0)
+    q_float = tl.div_rn(masked_acc, safe_scale)
+    q_rounded = tl.extra.cann.libdevice.nearbyint(q_float)
     q_int8 = tl.minimum(tl.maximum(q_rounded, -127.0), 127.0).to(tl.int8)
     tl.store(quant_ptr + row * stride_quant_row + inner_offsets, q_int8, mask=mask)
     tl.store(scale_ptr + row, scale)
@@ -1178,6 +1179,9 @@ def _hc_combine_final_norm_segmented(
     )
 
 
+_HC_GATE_MIX_QUANT_MAX_GROUP_DIM = 2048
+
+
 def _hc_gate_mix_quant(
     x: torch.Tensor,
     gate: torch.Tensor,
@@ -1185,11 +1189,17 @@ def _hc_gate_mix_quant(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if x.ndim != 2 or gate.shape != x.shape:
         raise ValueError("HC gate_mix_quant inputs must be 2D tensors with matching shapes")
+    if x.stride(1) != 1 or gate.stride(1) != 1:
+        raise ValueError("HC gate_mix_quant inputs must have unit inner stride")
     rows = int(x.shape[0])
     dim = int(x.shape[1])
     if hc_count <= 0 or dim % hc_count != 0:
         raise ValueError(f"HC dim {dim} must be divisible by hc_count={hc_count}")
     group_dim = dim // hc_count
+    if group_dim > _HC_GATE_MIX_QUANT_MAX_GROUP_DIM:
+        raise ValueError(
+            f"HC gate_mix_quant group_dim={group_dim} exceeds single-block UB limit {_HC_GATE_MIX_QUANT_MAX_GROUP_DIM}"
+        )
     quant = x.new_empty((rows, group_dim), dtype=torch.int8)
     scale = x.new_empty((rows,), dtype=torch.float32)
     if rows:
@@ -1386,8 +1396,9 @@ def hc_gate_mix_quant(
     if x.device.type != "npu":
         mixed = _fallback_hc_gate_mix(x, gate, hc_count)
         amax = mixed.abs().float().amax(dim=-1)
-        scale = torch.where(amax > 0, amax / 127.0, torch.ones_like(amax))
-        q = (mixed.float() / scale.unsqueeze(-1)).round().clamp(-127, 127).to(torch.int8)
+        scale = amax / 127.0
+        safe_scale = torch.where(amax > 0, scale, torch.ones_like(amax))
+        q = (mixed.float() / safe_scale.unsqueeze(-1)).round().clamp(-127, 127).to(torch.int8)
         return PreparedLinearInput(q, scale, x.dtype)
     q, scale = torch.ops.vllm.qwen4_exp_ascend_hc_gate_mix_quant(x, gate, hc_count)
     return PreparedLinearInput(q, scale, x.dtype)
