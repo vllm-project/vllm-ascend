@@ -6,36 +6,43 @@ import torch
 from vllm.models.qwen4_exp.common.qsa_indexer import _build_qsa_metadata_torch
 from vllm.triton_utils import HAS_TRITON
 
+from vllm_ascend.models.qwen4_exp import capabilities, qsa
+from vllm_ascend.models.qwen4_exp.model_state import AscendQwen4ExpModelState
 from vllm_ascend.ops.triton.qwen4_exp import qsa_metadata
 
 pytestmark = pytest.mark.skipif(not HAS_TRITON, reason="Requires Ascend Triton")
 
 
-@pytest.mark.parametrize("ratio,circular", [(1, 0), (4, 0), (1, 128)])
-def test_qsa_step_metadata(monkeypatch, ratio, circular):
-    from vllm_ascend.models.qwen4_exp import qsa
-
+@pytest.mark.parametrize(
+    "ratio,circular,padded_width",
+    [(1, 0, 0), (4, 0, 0), (1, 128, 0), (1, 2, 0), (4, 0, 5), (4, 0, 8)],
+)
+def test_qsa_step_metadata(monkeypatch, ratio, circular, padded_width):
     monkeypatch.setattr(qsa, "use_fused_step_metadata", lambda: True)
-    starts = torch.tensor([0, 2, 2, 6], dtype=torch.int32)
-    expected = _build_step("cpu", _build_qsa_metadata_torch, starts, ratio, circular)
-    actual = _build_step("npu", qsa.qsa_indexer.build_qsa_metadata, starts, ratio, circular)
+    starts = torch.tensor([0, padded_width] if padded_width else [0, 2, 2, 6], dtype=torch.int32)
+    expected = _build_step("cpu", _build_qsa_metadata_torch, starts, ratio, circular, padded_width)
+    actual = _build_step("npu", qsa.qsa_indexer.build_qsa_metadata, starts, ratio, circular, padded_width)
     for tensor, reference in zip(actual, expected):
         torch.testing.assert_close(tensor.cpu(), reference, rtol=0, atol=0)
 
 
-def _build_step(device, builder, starts, ratio, circular):
-    # Includes a zero-query request, a masked slot and graph padding.
-    owners = torch.repeat_interleave(torch.arange(3, dtype=torch.int32), starts.diff().long())
-    owners = torch.nn.functional.pad(owners, (0, 2))
+def _build_step(device, builder, starts, ratio, circular, padded_width=0):
+    # FULL graph padding appends a dummy request to the device offsets only.
+    device_starts = torch.cat((starts, starts[-1:] + padded_width)) if padded_width else starts
+    seq_lens = [16, 0] if padded_width else [128, 9, 512]
+    owners = torch.repeat_interleave(torch.arange(starts.numel() - 1, dtype=torch.int32), starts.diff().long())
+    owners = torch.nn.functional.pad(owners, (0, padded_width or 2))
     rows = owners.numel()
+    slots = torch.arange(1, rows + 1, dtype=torch.int64)
+    slots[int(starts[-1]) - 1 :] = -1
 
     common = SimpleNamespace(
         num_actual_tokens=rows,
         query_start_loc_cpu=starts,
-        query_start_loc=starts.to(device),
-        seq_lens=torch.tensor([128, 9, 512], dtype=torch.int32, device=device),
-        slot_mapping=torch.tensor([1, 2, 3, 4, 5, -1, -1, -1], device=device),
-        block_table_tensor=torch.tensor([[1, 2], [0, 0], [3, 4]], dtype=torch.int32, device=device),
+        query_start_loc=device_starts.to(device),
+        seq_lens=torch.tensor(seq_lens, dtype=torch.int32, device=device),
+        slot_mapping=slots.to(device),
+        block_table_tensor=torch.tensor([[1, 2], [0, 0], [3, 4]][: len(seq_lens)], dtype=torch.int32, device=device),
         _token_to_req_indices_cache=None,
         token_to_req_indices=lambda _: owners,
     )
@@ -69,6 +76,26 @@ def test_qsa_work_lists_on_independent_streams():
         stream.synchronize()
     for work, reference in outputs:
         torch.testing.assert_close(work.cpu(), reference, rtol=0, atol=0)
+
+
+def test_ple_pcp_segments_share_request_history(monkeypatch):
+    monkeypatch.setattr(capabilities, "use_fused_step_metadata", lambda: True)
+    state = object.__new__(AscendQwen4ExpModelState)
+    state.ngram_context = torch.full((4, 2), -1, dtype=torch.int32, device="npu")
+    state.ngram_eos_token_id = 99
+    # Local segments of request 1 start at positions 0 and 6.
+    batch = SimpleNamespace(
+        pcp=object(),
+        num_reqs=2,
+        num_reqs_after_padding=3,
+        idx_mapping=torch.tensor([1, 1], dtype=torch.int32, device="npu"),
+        seq_lens=torch.tensor([2, 8], dtype=torch.int32, device="npu"),
+        query_start_loc=torch.tensor([0, 2, 4], dtype=torch.int32, device="npu"),
+    )
+    tokens = torch.arange(16, dtype=torch.int32, device="npu").view(2, 8)
+    context = state._prepare_ngram_context(batch, SimpleNamespace(all_token_ids=SimpleNamespace(gpu=tokens)))
+    assert context.cpu().tolist() == [[99, 99], [12, 13], [99, 99]]
+    assert state.ngram_context[3].cpu().tolist() == [-1, -1]
 
 
 def test_ple_and_gbsa_padded_metadata():

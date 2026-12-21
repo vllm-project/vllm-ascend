@@ -3,8 +3,6 @@
 
 from __future__ import annotations
 
-import math
-
 import torch
 from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.utils.math_utils import cdiv
@@ -144,9 +142,10 @@ def _build_qsa_k_start_loc_kernel(
     q_end = tl.load(query_start_loc_ptr + requests + 1, mask=valid, other=0).to(tl.int32)
     seq_len = tl.load(seq_lens_ptr + requests, mask=valid, other=0).to(tl.int32)
     q_len = q_end - q_start
-    chunk_start = tl.maximum(seq_len - q_len, 0)
-    safe_seq = tl.maximum(seq_len, 0)
-    num_groups = (safe_seq // compress_ratio) - (chunk_start // compress_ratio)
+    # FULL graph padding can have q_len > seq_len. Rewrite floor(s/r) - floor((s-q)/r)
+    # so Triton's truncating division only sees a nonnegative numerator.
+    tail = seq_len % compress_ratio
+    num_groups = (q_len + compress_ratio - 1 - tail) // compress_ratio
     work_counts = tl.where(valid & (q_len > 0), tl.maximum(num_groups, 1), 0)
     work_ends = tl.cumsum(work_counts, axis=0)
     tl.store(k_start_loc_ptr, 0)
@@ -218,10 +217,10 @@ def build_qsa_metadata_ascend(
     slot_mapping = slot_mapping_buffer[:num_tokens]
     num_reqs = common_attn_metadata.query_start_loc.shape[0] - 1
     assert num_reqs > 0
+    num_search_steps = max(1, (num_reqs - 1).bit_length())
 
     if num_tokens > 0:
         block_table = common_attn_metadata.block_table_tensor
-        num_search_steps = max(1, int(math.ceil(math.log2(max(num_reqs, 2)))))
         token_block_size = 4 if num_tokens <= 128 else (16 if num_tokens <= 1024 else 128)
         _build_qsa_token_metadata_kernel[(cdiv(num_tokens, token_block_size),)](
             common_attn_metadata.query_start_loc,
@@ -234,10 +233,10 @@ def build_qsa_metadata_ascend(
             slot_mapping,
             block_table.stride(0),
             block_table.stride(1),
-            num_reqs,
-            num_mapped_tokens,
-            num_tokens,
-            num_search_steps,
+            num_reqs=num_reqs,
+            num_mapped_tokens=num_mapped_tokens,
+            num_tokens=num_tokens,
+            num_search_steps=num_search_steps,
             storage_block_size=storage_block_size,
             compress_ratio=compress_ratio,
             circular_buffer_size=circular_buffer_size,
@@ -254,7 +253,7 @@ def build_qsa_metadata_ascend(
 
     if k_work_metadata_buffer is not None and k_work_metadata_buffer.shape[0] > 0:
         cap = max(request_capacity or num_reqs, num_reqs)
-        request_scan_size = max(16, 1 << int(math.ceil(math.log2(max(cap, 2)))))
+        request_scan_size = max(16, triton.next_power_of_2(cap))
         # The two kernels share these offsets only within this stream and invocation.
         k_start_loc = torch.empty(num_reqs + 1, dtype=torch.int32, device=device)
         _build_qsa_k_start_loc_kernel[(1,)](
@@ -267,14 +266,13 @@ def build_qsa_metadata_ascend(
             num_warps=1,
         )
         max_num_work = k_work_metadata_buffer.shape[0]
-        work_search_steps = max(1, int(math.ceil(math.log2(max(num_reqs, 2)))))
         work_block_size = 8 if max_num_work <= 256 else (32 if max_num_work <= 2048 else 256)
         _build_qsa_k_work_metadata_kernel[(cdiv(max_num_work, work_block_size),)](
             k_start_loc,
             k_work_metadata_buffer,
             num_reqs,
             max_num_work,
-            work_search_steps,
+            num_search_steps,
             WORK_BLOCK_SIZE=work_block_size,
             num_warps=1,
         )
@@ -282,7 +280,7 @@ def build_qsa_metadata_ascend(
     return token_to_req, logical_positions, visible_blocks, slot_mapping
 
 
-@triton.jit(do_not_specialize=["num_reqs", "num_rows"])
+@triton.jit(do_not_specialize=["num_reqs"])
 def _prepare_ple_ngram_context_kernel(
     idx_mapping_ptr,
     num_computed_ptr,
@@ -292,7 +290,6 @@ def _prepare_ple_ngram_context_kernel(
     context_ptr,
     all_tokens_stride_0,
     num_reqs,
-    num_rows,
     eos_token_id,
     USE_SEGMENT_STARTS: tl.constexpr,
     CONTEXT_LEN: tl.constexpr,
@@ -352,7 +349,6 @@ def prepare_ple_ngram_context_ascend(
             context,
             all_token_ids.stride(0),
             num_reqs,
-            num_rows,
             eos_token_id,
             USE_SEGMENT_STARTS=use_segment_starts,
             CONTEXT_LEN=context_len,

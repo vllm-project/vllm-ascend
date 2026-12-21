@@ -92,7 +92,7 @@ For example, pass `--additional-config '{"qwen4_exp":{"fused_step_metadata":fals
 | --- | --- | --- |
 | `fast_mtp_hidden_buffer` | bool | Record the live rows of the target hidden buffer through a custom op. |
 | `mtp_local_argmax` | bool | Automatically select shard-local greedy draft sampling for standard tensor-parallel vocabulary shards. |
-| `lm_head_nz` | bool | Convert eligible untied, unquantized LM-head weights to FRACTAL_NZ. |
+| `lm_head_nz` | bool | Convert eligible untied BF16/FP16 LM-head weights to FRACTAL_NZ when the hardware layout policy permits it. On devices with configurable layouts, this requires `weight_nz_mode=2`. |
 | `fused_step_metadata` | bool | Use Ascend kernels for QSA, GBSA and PLE metadata. |
 | `fused_mtp_entry` | bool | Combine the MTP entry projections before their tensor-parallel all-gather and fuse eligible vocabulary lookups for the target and draft models. |
 

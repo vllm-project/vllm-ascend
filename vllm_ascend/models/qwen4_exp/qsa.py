@@ -78,6 +78,7 @@ except ModuleNotFoundError as exc:
 
 from vllm_ascend.ops.triton.linearnorm import split_qkv_rmsnorm_mrope as _qsa_split_prepare  # noqa: F401
 from vllm_ascend.ops.triton.qwen4_exp import gate as _qsa_gate  # noqa: F401
+from vllm_ascend.ops.triton.qwen4_exp import qsa_metadata
 
 try:
     _qsa_compressed_cache = importlib.import_module("vllm_ascend.ops.triton.qwen4_exp.qsa_compressed_cache")
@@ -1948,9 +1949,7 @@ def _build_qsa_indexer_metadata(common_attn_metadata: CommonAttentionMetadata, *
         and HAS_TRITON
         and use_fused_step_metadata()
     ):
-        from vllm_ascend.ops.triton.qwen4_exp.qsa_metadata import build_qsa_metadata_ascend
-
-        return build_qsa_metadata_ascend(common, *buffers, **kwargs)
+        return qsa_metadata.build_qsa_metadata_ascend(common, *buffers, **kwargs)
     return qsa_indexer._build_qsa_metadata_torch(common, *buffers, **kwargs)
 
 

@@ -62,10 +62,10 @@ def test_hc_combine_blocked_input(rows, blocked):
     try:
         torch.npu.config.allow_internal_format = True
         inputs = [torch.randn(rows, width, device="npu", dtype=torch.bfloat16) for width in (8192, 2048, 4)]
-        expected = combine_final(*inputs, 4)
+        expected = combine_final(inputs[0], inputs[1], inputs[2], hc_count=4)
         inputs[blocked] = torch_npu.npu_format_cast(inputs[blocked], ACL_FORMAT_FRACTAL_NZ)
         assert torch_npu.get_npu_format(inputs[blocked]) == ACL_FORMAT_FRACTAL_NZ
-        result = combine_final(*inputs, 4)
+        result = combine_final(inputs[0], inputs[1], inputs[2], hc_count=4)
         assert torch.equal(expected.view(torch.int16), result.view(torch.int16))
     finally:
         torch.npu.config.allow_internal_format = original

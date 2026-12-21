@@ -52,7 +52,7 @@ def _vector_intrinsics() -> str:
     return "module {\n" + "".join(ops) + "}\n"
 
 
-class _A3Source(tla._TLAJITFunction.ASTSource):
+class _A3Source(tl.extra.tla._TLAJITFunction.ASTSource):
     """Include the kernel's private A3 instructions in the JIT cache key."""
 
     intrinsics = staticmethod(_vector_intrinsics)
