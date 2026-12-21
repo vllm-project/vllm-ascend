@@ -24,7 +24,7 @@ def _make_impl(impl_cls=AscendAttentionBackendImpl):
     impl.head_size = 4
     impl.scale = 0.5
     impl.attn_type = AttentionType.DECODER
-    impl.use_bnsd_kv_cache = False
+    impl.vllm_config = SimpleNamespace(cache_config=SimpleNamespace(kv_cache_layout="LBNHC"))
     impl.key_cache = None
     impl.value_cache = None
     impl.sliding_window = None
@@ -95,7 +95,7 @@ def test_non_pa_params_preserve_current_kv_inputs(contiguous, cross_attention):
 )
 def test_pa_params_preserve_cache_storage_and_stride(use_bnsd, state):
     impl = _make_impl()
-    impl.use_bnsd_kv_cache = use_bnsd
+    impl.vllm_config.cache_config.kv_cache_layout = "LBHNC" if use_bnsd else "LBNHC"
     shape = (2, 2, 1, 3, 4) if use_bnsd else (2, 2, 3, 1, 4)
     backing = torch.arange(48, dtype=torch.float32).view(shape)
     impl.key_cache, impl.value_cache = backing[:, 0], backing[:, 1]
@@ -235,11 +235,13 @@ def test_graph_workspace_and_task_preserve_fia_layout_contract(v2, use_pa):
 
 @pytest.fixture(params=["BLHNC", "LBNHC"])
 def c8_paged_cache(request, monkeypatch):
+    config = SimpleNamespace(cache_config=SimpleNamespace(kv_cache_layout=request.param, block_size=256))
+    monkeypatch.setattr(attn_module, "get_current_vllm_config", lambda: config)
     monkeypatch.setattr(attn_module.envs_vllm, "VLLM_KV_CACHE_LAYOUT", request.param)
     shape = attn_module.AscendAttentionBackend.get_kv_cache_shape(4, 128, 8, 128, "int8")
     impl = _make_impl(AscendC8AttentionBackendImpl)
+    impl.vllm_config = config
     impl.enable_c8_quant = True
-    impl.use_bnsd_kv_cache = request.param == "BLHNC"
     impl.num_heads = impl.num_kv_heads = 8
     impl.head_size = 128
     # NZ storage is identical for both outer shapes. Mark each physical page
@@ -255,7 +257,7 @@ def c8_paged_cache(request, monkeypatch):
 def test_c8_paged_write_uses_cache_geometry(c8_paged_cache):
     impl, _ = c8_paged_cache
     impl.kv_sharing_target_layer_name = None
-    impl.vllm_config = SimpleNamespace(cache_config=SimpleNamespace(block_size=256))
+    impl.vllm_config.cache_config.block_size = 256
     metadata = _make_metadata()
     metadata.slot_mapping = torch.arange(3)
     query = torch.zeros(3, 8, 128)

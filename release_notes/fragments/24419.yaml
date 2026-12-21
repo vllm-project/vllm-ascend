@@ -2,5 +2,6 @@ pr: 24419
 entries:
   - category: bugfix
     text: >-
-      Fixed worker fault recovery after asynchronous sampling fails with both
-      Runtime Guard and fault tolerance enabled.
+      Quarantine an Ascend worker after an asynchronous sampling failure when
+      Runtime Guard and fault tolerance are enabled, so the worker can recover
+      through a retry.

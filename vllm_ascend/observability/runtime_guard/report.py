@@ -28,6 +28,7 @@ from typing import Any
 from vllm_ascend.logger import init_logger_ascend
 from vllm_ascend.observability.runtime_config._defaults import _DEFAULTS
 from vllm_ascend.observability.runtime_guard.io import decode_token_ids, is_int_list, is_list_of_int_lists
+from vllm_ascend.observability.runtime_guard.paths import kv_dump_req_dir, report_file_path
 
 logger = init_logger_ascend(__name__)
 
@@ -64,13 +65,13 @@ def _kv_dump_req_ids_for_report(
             for row in rows:
                 if not isinstance(row, dict):
                     continue
-                rid = str(row.get("req_id") or "").strip()
-                if rid and rid != MANUAL_TRIGGER_REQ_ID and rid not in out:
+                rid = str(row.get("req_id") or "")
+                if rid.strip() and rid != MANUAL_TRIGGER_REQ_ID and rid not in out:
                     out.append(rid)
     if out:
         return out
-    rid = str(req_id or "").strip()
-    if rid:
+    rid = str(req_id or "")
+    if rid.strip():
         return [rid]
     return ["unknown"]
 
@@ -472,11 +473,11 @@ class ReportWriter:
                 self._pair_state[pair] = [wave_i if wave_i is not None else 0, 1]
                 wrote_count = 1
         try:
-            type_dir = self.report_dir / str(incident_type or "unknown")
-            type_dir.mkdir(parents=True, exist_ok=True)
             stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
-            req_tag = f"_{req_id}" if req_id else ""
-            report_path = type_dir / f"report_{stamp}{req_tag}_pid{os.getpid()}.json"
+            report_path = report_file_path(
+                self.report_dir, incident_type=incident_type, stamp=stamp, req_id=req_id, pid=os.getpid()
+            )
+            report_path.parent.mkdir(parents=True, exist_ok=True)
             safe_detail = _order_detail_tail(
                 sanitize_report_detail(
                     detail,
@@ -500,7 +501,7 @@ class ReportWriter:
             # Req root only (no wave_*). Arm wave ≠ drain wave when dump is
             # deferred (manual / next-flush); tools must pick wave_* with .pt.
             # ``dump_arm_wave`` remains the arm-time hint.
-            dump_dirs = [str(dump_root / itype / rid) for rid in dump_req_ids]
+            dump_dirs = [str(kv_dump_req_dir(dump_root, incident_type=itype, req_id=rid)) for rid in dump_req_ids]
             record: dict[str, Any] = {
                 "ts": datetime.now().isoformat(timespec="milliseconds"),
                 "incident_type": incident_type,

@@ -30,6 +30,16 @@ def test_step_lengths_optional_kernel_preserves_persistent_buffers(monkeypatch, 
         monkeypatch.setattr(ops, "prepare_qsa_lengths", prepare, raising=False)
     else:
         monkeypatch.delattr(ops, "prepare_qsa_lengths", raising=False)
+
+    # Dispatch checks device.type, while torch.empty/full use the string for allocation.
+    class _NpuDevice(str):
+        type = "npu"
+
+    class _NpuLengths(torch.Tensor):
+        @property
+        def device(self):
+            return _NpuDevice("cpu")
+
     layer = SimpleNamespace(
         indexer=SimpleNamespace(
             compressed_key_cache=SimpleNamespace(prefix="compressed"),
@@ -45,7 +55,7 @@ def test_step_lengths_optional_kernel_preserves_persistent_buffers(monkeypatch, 
         )
     )
     compressed = SimpleNamespace(
-        seq_lens=torch.tensor([0, 5, 11], dtype=torch.int32),
+        seq_lens=torch.tensor([0, 5, 11], dtype=torch.int32).as_subclass(_NpuLengths),
         query_start_loc=torch.tensor([0, 1, 3, 8], dtype=torch.int32),
     )
     metadata = {"main": SimpleNamespace(), "compressed": compressed}
@@ -377,7 +387,8 @@ def test_idle_pcp_rank_writes_gathered_global_kv(monkeypatch):
 
 
 @pytest.mark.parametrize("position_dims", [1, 2])
-def test_standalone_compression_retains_existing_fused_store(monkeypatch, position_dims):
+@pytest.mark.parametrize("cache_dtype", [torch.bfloat16, torch.int8])
+def test_standalone_compression_retains_existing_fused_store(monkeypatch, position_dims, cache_dtype):
     from unittest.mock import Mock
 
     layer = qsa.AscendQSAIndexer.__new__(qsa.AscendQSAIndexer)
@@ -385,7 +396,8 @@ def test_standalone_compression_retains_existing_fused_store(monkeypatch, positi
     layer.compress_ratio, layer.index_head_dim = 4, 128
     raw = torch.zeros(1, 8, 1, 128, dtype=torch.bfloat16)
     rope = torch.zeros(1, 8, 1, 3, dtype=torch.int64)
-    compressed = torch.zeros(1, 128, 1, 128, dtype=torch.bfloat16)
+    width = layer.index_head_dim + (qsa.INT8_C8_SCALE_BYTES if cache_dtype == torch.int8 else 0)
+    compressed = torch.zeros(1, 128, 1, width, dtype=cache_dtype)
     layer.raw_key_cache = SimpleNamespace(key_cache=raw, rope_position_cache=rope)
     layer.compressed_key_cache = SimpleNamespace(kv_cache=compressed)
     layer.k_layernorm = SimpleNamespace(weight=torch.ones(128, dtype=torch.bfloat16), variance_epsilon=1e-6)
