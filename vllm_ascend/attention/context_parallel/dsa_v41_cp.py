@@ -703,11 +703,17 @@ class AscendDSAV41PCPImpl(_ReplicatedCacheImpl):
             source = forward_context.no_compile_layers[self.long_kv_source_prefix].kv_cache
             layout.gather(source, get_dcp_group())
 
-    def _prepare_inputs_and_caches(self, attn, hidden_states, metadata, metadata_by_prefix):
-        swa = metadata.swa
-        if not isinstance(swa, AscendDSAV41PCPMetadata):
-            return super()._prepare_inputs_and_caches(attn, hidden_states, metadata, metadata_by_prefix)
+    def _prepare_inputs_and_caches(self, attn, hidden_states, metadata, metadata_by_prefix, *, cache_source=None):
+        if not isinstance(metadata.swa, AscendDSAV41PCPMetadata):
+            return super()._prepare_inputs_and_caches(
+                attn, hidden_states, metadata, metadata_by_prefix, cache_source=cache_source
+            )
         projector = attn.dsa_attn.dsa_attn.impl
+        kv_inputs = None
+        if cache_source is not None:
+            metadata_by_prefix = cache_source.metadata_by_prefix
+            kv_inputs = (cache_source.hidden_states, self._get_layer_metadata(metadata_by_prefix))
+        local_swa = metadata.swa if kv_inputs is None else kv_inputs[1].swa
         global_metadata = self._global_layer_metadata(metadata_by_prefix)
         start_swa_cache_write = None
         if (
@@ -717,7 +723,7 @@ class AscendDSAV41PCPImpl(_ReplicatedCacheImpl):
         ):
 
             def start_write(kv: torch.Tensor) -> Callable[[], None]:
-                restore_rows = self._start_swa_rows_gather(kv, swa)
+                restore_rows = self._start_swa_rows_gather(kv, local_swa)
 
                 def finish():
                     AscendDSAV41Impl._write_swa_cache(attn, global_metadata.swa, restore_rows())
@@ -726,7 +732,12 @@ class AscendDSAV41PCPImpl(_ReplicatedCacheImpl):
 
             start_swa_cache_write = start_write
         prepared = self._preprocess(
-            attn, hidden_states, metadata, global_metadata, start_swa_cache_write=start_swa_cache_write
+            attn,
+            hidden_states,
+            metadata,
+            global_metadata,
+            kv_inputs=kv_inputs,
+            start_swa_cache_write=start_swa_cache_write,
         )
         projector._parallel_o_proj.all_gather_weights()
         return prepared
@@ -843,7 +854,7 @@ class AscendDSAV41PCPImpl(_ReplicatedCacheImpl):
         latent = self._gather_cache_rows(latent, local_metadata.swa)
         self._write_compressed_caches(attn, latent, source_cos, source_sin, global_metadata)
 
-    def forward(self, attn, positions, hidden_states, output=None):
+    def forward(self, attn, positions, hidden_states, output=None, *, cache_source=None):
         # Every layer has SWA metadata carrying the batch's PCP and prefill state.
         metadata = (
             get_forward_context().attn_metadata[self.swa_prefix]
@@ -861,4 +872,4 @@ class AscendDSAV41PCPImpl(_ReplicatedCacheImpl):
         # V4 owns the quantized O modules and their batch-scoped collective mode.
         # V4.1 already projects padded output even on empty query ranks.
         with projector._parallel_o_proj.batch(needs_global_metadata=needs_global_metadata, has_prefill=has_prefill):
-            return super().forward(attn, positions, hidden_states, output)
+            return super().forward(attn, positions, hidden_states, output, cache_source=cache_source)

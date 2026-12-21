@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from contextlib import contextmanager, nullcontext
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
@@ -10,7 +11,7 @@ from vllm.config import CUDAGraphMode
 
 from vllm_ascend.models.deepseek_v41 import decoder_replay_layers as replay_mod
 from vllm_ascend.models.deepseek_v41 import model as model_mod
-from vllm_ascend.models.deepseek_v41.model import DeepseekV41Model
+from vllm_ascend.models.deepseek_v41.model import DeepseekV41Model, MHCMixes
 
 
 @pytest.mark.parametrize(("pcp_size", "prefix_caching"), [(1, True), (2, True), (2, False)])
@@ -112,7 +113,66 @@ def test_cut_layer_trim_writes_full_batch_before_replay():
     assert events == [("write_kv", [0, 1, 2, 3]), "replay_context", ("replay", [2, 3])]
 
 
-def test_factory_trims_cut_source_outputs_that_replay_regenerates():
+@pytest.mark.parametrize("owner", [True, False])
+def test_pcp_cut_replay_passes_full_cache_source_and_compact_queries(monkeypatch, owner):
+    hidden = torch.arange(6, dtype=torch.float32).reshape(6, 1)
+    full_metadata = {"swa": object()}
+    cut_inputs = (hidden + 10, MHCMixes(hidden + 20, hidden + 30, hidden + 40))
+    events = []
+    handoff = object()
+
+    def prepare_attention(states, pre_mix):
+        assert states is hidden and pre_mix is hidden
+        events.append("prepare")
+        return cut_inputs
+
+    @contextmanager
+    def replay_context():
+        events.append("context")
+        yield
+
+    def run_cut(positions, states, mix, scaling, *, input_ids, next_layer, mhc_state, cache_source):
+        events.append("cut")
+        assert next_layer is run_follower
+        assert cache_source.hidden_states is cut_inputs[0]
+        assert cache_source.metadata_by_prefix is full_metadata
+        expected = hidden[-2:] if owner else torch.zeros_like(hidden[-2:])
+        torch.testing.assert_close(states, expected)
+        x, mixes = mhc_state.attention_inputs
+        assert isinstance(mixes, MHCMixes)
+        for compact, original in zip((x, *mixes), (cut_inputs[0], *cut_inputs[1]), strict=True):
+            torch.testing.assert_close(compact, original[-2:] if owner else torch.zeros_like(expected))
+        mhc_state.attention_inputs = handoff
+        return states, mix
+
+    def run_follower(positions, states, mix, scaling, *, input_ids, next_layer, mhc_state, cache_source):
+        events.append("follower")
+        assert next_layer is None
+        assert cache_source is None
+        assert mhc_state.attention_inputs is handoff
+        return states, mix
+
+    run_cut.layer_idx = 0
+    run_follower.layer_idx = 1
+    model = SimpleNamespace(
+        layers=[run_cut, run_follower], decoder_replay_start=0, end_layer=2, aux_hidden_state_layers=()
+    )
+    run_layers = partial(DeepseekV41Model._run_replay_layers, model)
+    monkeypatch.setattr(replay_mod, "get_forward_context", lambda: SimpleNamespace(attn_metadata=full_metadata))
+    replay = replay_mod.AscendDecoderReplayLayers(2, run_layers, [], prepare_cut_attention_inputs=prepare_attention)
+    replay.rows = torch.tensor([4, 5], dtype=torch.int64) if owner else torch.empty(0, dtype=torch.int64)
+    replay.num_actual_rows = replay.rows.numel()
+    replay.num_padded_rows = 2
+    replay.context_factory = replay_context
+
+    replay(hidden, hidden, torch.arange(6), torch.arange(6))
+    assert events == ["prepare", "context", "cut", "follower"]
+
+
+@pytest.mark.parametrize(
+    ("pcp_size", "ratio", "connector"), [(1, 2, False), (2, 1, False), (2, 2, False), (2, 1, True)]
+)
+def test_factory_trims_cut_source_outputs_that_replay_regenerates(pcp_size, ratio, connector):
     cut_writer = lambda *states: None
     first_swa_prefix = "model.layers.1.self_attn.swa_cache"
     buffers = [torch.empty(8, 2) for _ in range(4)]
@@ -121,7 +181,7 @@ def test_factory_trims_cut_source_outputs_that_replay_regenerates():
             kv_source_layer_ids=[1],
             index_source_layer_ids=[1],
             candidate_source_layer_id=1,
-            compress_ratios=[0, 2, 1, 1],
+            compress_ratios=[0, ratio, 1, 1],
             engram_layer_ids=[],
             sliding_window=2,
         ),
@@ -131,6 +191,7 @@ def test_factory_trims_cut_source_outputs_that_replay_regenerates():
             SimpleNamespace(),
             SimpleNamespace(
                 write_kv=cut_writer,
+                _prepare_attention_input=lambda *_: None,
                 self_attn=SimpleNamespace(v41_impl=SimpleNamespace(swa_prefix=first_swa_prefix)),
             ),
             SimpleNamespace(),
@@ -146,11 +207,12 @@ def test_factory_trims_cut_source_outputs_that_replay_regenerates():
         cache_config=SimpleNamespace(swa_bounded_replay=True),
         parallel_config=SimpleNamespace(
             pipeline_parallel_size=1,
-            prefill_context_parallel_size=1,
+            prefill_context_parallel_size=pcp_size,
             data_parallel_size=1,
             decode_context_parallel_size=1,
             use_ubatching=False,
         ),
+        kv_transfer_config=object() if connector else None,
         speculative_config=None,
         lora_config=None,
         compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE),
@@ -159,12 +221,20 @@ def test_factory_trims_cut_source_outputs_that_replay_regenerates():
     replay = replay_mod.make_decoder_replay(model, config)
 
     assert replay is not None
+    if pcp_size > 1 and (ratio != 1 or connector):
+        assert model.decoder_replay_start == 2
+        assert replay.prepare_cut_attention_inputs is None
+        return
     assert model.decoder_replay_start == 1
-    assert replay.write_batch_kv is cut_writer
     assert replay.first_swa_prefix == first_swa_prefix
-    assert replay.first_swa_plan_ratios == (2,)
-    assert replay.smla_plan_ratios == (1,)
     assert replay.row_buffers == []
+    if pcp_size > 1:
+        assert replay.write_batch_kv is None
+        assert replay.prepare_cut_attention_inputs is model.layers[1]._prepare_attention_input
+    else:
+        assert replay.write_batch_kv is cut_writer
+        assert replay.first_swa_plan_ratios == (2,)
+        assert replay.smla_plan_ratios == (1,)
 
 
 def test_replay_scatter_preserves_row_zero_with_padding(monkeypatch):

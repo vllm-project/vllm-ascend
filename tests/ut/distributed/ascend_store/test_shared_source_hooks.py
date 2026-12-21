@@ -109,7 +109,8 @@ class TestStandardConnectorHooks(unittest.TestCase):
     def test_cut_cache_only_then_normal_forward_saves_once(self):
         events = []
 
-        def prepare_inputs_and_caches(*args):
+        def prepare_inputs_and_caches(*args, cache_source=None):
+            assert cache_source is None
             events.append("final-write")
             return None, None
 
