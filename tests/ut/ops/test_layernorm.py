@@ -13,7 +13,7 @@ from vllm_ascend.ops.layernorm import (
     AscendRMSNormGated,
     LayerNormFn,
 )
-from vllm_ascend.utils import enable_custom_op
+from vllm_ascend.utils import enable_custom_op, vllm_version_is
 
 enable_custom_op()
 
@@ -71,7 +71,11 @@ def test_ascend_rms_norm_registers_existing_weightless_tensor_as_buffer(monkeypa
 
 def test_ascend_rms_norm_keeps_learned_weight_as_parameter(default_vllm_config):
     default_vllm_config.quant_config = None
-    layer = AscendRMSNorm(hidden_size=8, has_weight=True)
+    if vllm_version_is("0.35.0"):
+        layer = AscendRMSNorm(hidden_size=8, has_weight=True)
+    else:
+        layer = AscendRMSNorm(hidden_size=8, has_weight=True, enforce_enable=True)
+        assert layer._enforce_enable is True
 
     assert isinstance(layer.weight, torch.nn.Parameter)
     assert dict(layer.named_parameters())["weight"] is layer.weight
