@@ -185,6 +185,7 @@ After completing any of the three installation methods, install the kernel packa
 
     pip install \
         --extra-index-url https://repo.huaweicloud.com/ascend/repos/pypi \
+        --extra-index-url https://repo.huaweicloud.com/ascend/repos/pypi/nightly \
         "triton-ascend=={{ release_triton_ascend_version }}"
 
     pip install --no-deps \
