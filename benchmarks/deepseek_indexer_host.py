@@ -88,11 +88,11 @@ class PageAudit:
         return len(self.test_pages)
 
 
-def run_engine(role, directory, model):
+def run_engine(role, directory, model, store_connector):
     from vllm import LLM, SamplingParams
 
     store = {
-        "kv_connector": "AscendStoreConnector",
+        "kv_connector": store_connector,
         "kv_role": "kv_both",
         "kv_connector_extra_config": {
             "backend": "memcache",
@@ -103,6 +103,10 @@ def run_engine(role, directory, model):
             "use_layerwise": False,
         },
     }
+    if store_connector == "AscendUnifiedMemoryPoolConnector":
+        store["kv_connector_extra_config"].update(
+            mode="ascend", cache_prefix="ds-cold-probe", store_tp_size=1, enable_lookup=True, load_async=False
+        )
     hisparse = {
         "kv_connector": "HiSparseConnector",
         "kv_role": "kv_both",
@@ -221,7 +225,18 @@ def experiment(args):
             }
             with (directory / f"{role}.log").open("w") as log:
                 return subprocess.Popen(
-                    [sys.executable, __file__, "--role", role, "--directory", str(directory), "--model", args.model],
+                    [
+                        sys.executable,
+                        __file__,
+                        "--role",
+                        role,
+                        "--directory",
+                        str(directory),
+                        "--model",
+                        args.model,
+                        "--store-connector",
+                        args.store_connector,
+                    ],
                     env=env,
                     stdout=log,
                     stderr=subprocess.STDOUT,
@@ -256,13 +271,18 @@ def experiment(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", default="/inputs/deepseek-v32-mini")
+    parser.add_argument(
+        "--store-connector",
+        choices=["AscendStoreConnector", "AscendUnifiedMemoryPoolConnector"],
+        default="AscendStoreConnector",
+    )
     parser.add_argument("--writer-device", type=int, default=0)
     parser.add_argument("--reader-device", type=int, default=1)
     parser.add_argument("--role", choices=["writer", "reader", "control"])
     parser.add_argument("--directory", type=Path)
     args = parser.parse_args()
     if args.role:
-        run_engine(args.role, args.directory, args.model)
+        run_engine(args.role, args.directory, args.model, args.store_connector)
     elif args.writer_device == args.reader_device:
         parser.error("select two different A2 devices")
     else:

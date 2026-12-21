@@ -9,6 +9,33 @@
 - 当前验证与 review 修复内容已随本分支推送。
 - vLLM 侧的三个通用 UMBP 文件保持用户指定基线内容，统一内存池适配器和检索索引位于 vLLM-Ascend 的 HiSparse 目录。
 
+## DeepSeek 解码补满 block 后的 indexer K 冷恢复
+
+2026-12-21 在同机两张 Atlas A2 上运行两层随机 BF16 权重的 `DeepseekV32ForCausalLM`。每层执行 DeepSeek indexer 和 sparse MLA，`index_topk=128`，block 大小为 128 个 token。写端和读端通过 `HiSparseConnector + AscendStoreConnector` 使用同一个 1 GB 的 `host_tcp` MemCache，启用 `save_decode_cache`、`discard_partial_chunks` 和 `eager_host_mirror`。对照组在读端卡上新建独立进程，仅启用 HiSparse，重算相同请求。
+
+| 核验项 | A2 实测 |
+| --- | --- |
+| decode 写回的完整 block 可作 prefix | 写端以 383 个输入 token 开始，第一个生成 token 补满第 3 个 block。写端重置本地 prefix cache、保留外部池，并把两层共 6 个非零 indexer HBM 页清零后逐页确认。另一张卡上的新 worker 对 386 个输入 token 命中 384 个，包含 decode 补满的 block。全量重算组命中 0 个。 |
+| 冷恢复的 indexer K 可用于 top-k | 在实际 NPU indexer 的 block table 上定位 3 页 × 2 层，共 196,608 字节。写端清零前、冷读端、重算对照的逐页 SHA-256 全部相同。在上下文长度 387 时，读端和对照的两层实际 top-k 输出摘要分别一致。 |
+| 主 KV 按行 H2D 和续写 | 读端实际执行 HiSparse gather 后，逐字节对比 host 源行和 HBM 目标行，累计通过 256 次行拷贝检查。读端和对照生成的 6 个 token ID 完全相同。行数按拷贝次数统计。 |
+
+读端共池日志包含 `Total tokens 386, kvpool hit tokens: 384, need to load: 384`。三个角色的逐页校验值、top-k 摘要、续写 token 和行检查次数见[原始记录](deepseek_indexer_host_a2.json)。
+
+在配置好 CANN、MemCache、两个可见 NPU 及该随机模型配置的容器中，从 vllm-ascend 根目录运行以下命令。容器内 0、1 分别映射到宿主 NPU 1、2。
+
+```bash
+PYTHONPATH="$PWD:${PYTHONPATH}" VLLM_VERSION=0.35.0 VLLM_WORKER_MULTIPROC_METHOD=spawn \
+  python benchmarks/deepseek_indexer_host.py --model /inputs/deepseek-v32-mini --writer-device 0 --reader-device 1
+```
+
+```text
+PASS cold_prefix=384 cleared_pages=6 indexer_bytes=196608 topk_layers=2 continuation_tokens=6 verified_main_rows=256
+```
+
+写端在实验期间保持 host 服务在线。实验覆盖写端设备副本被显式清除后的跨 worker 恢复，以及从读端 HiSparse 本地 host 池按行取主 KV。自然 HBM 压力下的淘汰、官方规模权重和生产 gather 直接使用统一池行地址仍待验证。
+
+相同 DeepSeek 配置下，另行测试了分支专用的 `AscendUnifiedMemoryPoolConnector`。设置 `store_tp_size=1`、`load_async=False` 并使用新建的 MemCache 后，写端在 `validate_shared_pool` 初始化阶段报错 `ValueError: Shared pool does not yet support host-resident cache groups`。HiSparse 主 KV Source 属于 host-resident group。专用 connector 需要支持该组的 host 页注册、传输及生命周期后，才可用同一实验验收。复现时在上述命令末尾追加 `--store-connector AscendUnifiedMemoryPoolConnector`。
+
 ## PR 27289 review 处理
 
 PR 链接为 [vllm-ascend#27289](https://github.com/vllm-project/vllm-ascend/pull/27289)。逐条检查后，当前分支处理如下。
