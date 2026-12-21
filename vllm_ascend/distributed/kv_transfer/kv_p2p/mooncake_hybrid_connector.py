@@ -48,6 +48,7 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
 )
 from vllm.v1.request import RequestStatus
+from zmq.constants import Flag
 
 from vllm_ascend.ascend_config import get_ascend_config, init_ascend_config
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
@@ -453,7 +454,7 @@ class KVCacheSendingThread(threading.Thread):
                     sock.send_multipart((identity, b"", encoder.encode(self.metadata)))
                 elif msg[0] == ABANDON_PREFILL_MSG:
                     self.task_tracker.abandon_prefill(msg[1])
-                    sock.send_multipart((identity, b"", b"ACK"), flags=zmq.DONTWAIT)  # type: ignore[attr-defined]
+                    sock.send_multipart((identity, b"", b"ACK"), flags=Flag.DONTWAIT)
                 elif msg[0] == DONE_RECVING_MSG:
                     logger.debug("Got DONE_RECVING_MSG for request %s", msg[1])
                     with self.recovery_lock:

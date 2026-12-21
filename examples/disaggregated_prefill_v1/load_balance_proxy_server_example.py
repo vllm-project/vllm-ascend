@@ -146,6 +146,7 @@ import zmq.asyncio
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from uvicorn.supervisors import Multiprocess
+from zmq.constants import SocketOption, SocketType
 
 SSE_FRAME_SEPARATOR = re.compile(rb"\r?\n\r?\n")
 
@@ -1094,12 +1095,12 @@ async def _abandon_hybrid_prefill(params: dict[str, Any]) -> None:
 
     async def notify(rank: str | int, peer: dict[str, Any]) -> None:
         host = _format_host(peer["host"])
-        with zmq.asyncio.Context.instance().socket(zmq.REQ) as sock:
-            sock.setsockopt(zmq.LINGER, 0)
-            sock.setsockopt(zmq.SNDTIMEO, 1000)
-            sock.setsockopt(zmq.RCVTIMEO, 1000)
+        with zmq.asyncio.Context.instance().socket(SocketType.REQ) as sock:
+            sock.setsockopt(SocketOption.LINGER, 0)
+            sock.setsockopt(SocketOption.SNDTIMEO, 1000)
+            sock.setsockopt(SocketOption.RCVTIMEO, 1000)
             if host.startswith("["):
-                sock.setsockopt(zmq.IPV6, 1)
+                sock.setsockopt(SocketOption.IPV6, 1)
             sock.connect(f"tcp://{host}:{port + int(rank)}")
             await sock.send(payload)
             await sock.recv()
