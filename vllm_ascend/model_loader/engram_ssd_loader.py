@@ -3,17 +3,16 @@
 """Load model parameters while keeping Engram table tensors on SSD."""
 
 import json
-import re
 from collections import defaultdict
 from copy import copy
 from pathlib import Path
 
+import regex as re
 from safetensors import safe_open
 from tqdm import tqdm
 from vllm.model_executor.model_loader import register_model_loader
 from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
 from vllm.model_executor.model_loader.weight_utils import _natural_sort_key, enable_tqdm
-
 
 _TABLE = re.compile(r"(?:^|\.)layers\.(\d+)\.engram\.embed\.(weight|scale)$")
 _loaded_tables = {}
@@ -42,7 +41,11 @@ class EngramSSDModelLoader(DefaultModelLoader):
 
     def _get_weights_iterator(self, source):
         folder, files, safetensors, index = self._prepare_weights(
-            source.model_or_path, source.subfolder, source.revision, source.fall_back_to_pt, source.allow_patterns_overrides
+            source.model_or_path,
+            source.subfolder,
+            source.revision,
+            source.fall_back_to_pt,
+            source.allow_patterns_overrides,
         )
         if not safetensors:
             raise ValueError(f"Engram SSD requires a safetensors checkpoint: {folder}")
@@ -50,12 +53,15 @@ class EngramSSDModelLoader(DefaultModelLoader):
         _loaded_tables.pop(source.model_or_path, None)
         pure = _indexed_table_shards(folder, index)
         files = sorted(files, key=_natural_sort_key)
-        for file in tqdm(files, desc="Loading non-table weights", disable=not enable_tqdm(self.load_config.use_tqdm_on_load)):
+        for file in tqdm(
+            files, desc="Loading non-table weights", disable=not enable_tqdm(self.load_config.use_tqdm_on_load)
+        ):
             if Path(file) in pure:
                 skipped.update(pure[Path(file)])
                 continue
             with safe_open(file, framework="pt") as shard:
-                for name in shard.keys():
+                # safe_open exposes keys() but is not itself iterable.
+                for name in list(shard.keys()):  # noqa: SIM118
                     if name.endswith((".engram.embed.weight", ".engram.embed.scale")):
                         if not _TABLE.search(name):
                             raise ValueError(f"Cannot locate the Engram layer for checkpoint table {name}")

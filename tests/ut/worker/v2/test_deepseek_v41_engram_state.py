@@ -314,6 +314,8 @@ def test_decoder_replay_upload_skips_initialized_full_graph_steps(monkeypatch):
     assert captured["model_specific_attn_metadata"] is not None
     expected = torch.tensor([12, 0, 0, 0, 0, 0, 0, 0], dtype=torch.int32)
     torch.testing.assert_close(state.decoder_replay_state.calls[-1][0], expected)
+
+
 @pytest.mark.parametrize("mode", [CUDAGraphMode.NONE, CUDAGraphMode.FULL])
 def test_ssd_starts_once_with_real_global_inputs_and_local_rows(state, mode, monkeypatch):
     state.model.engram_ssd_early_inputs = True
@@ -348,16 +350,23 @@ def test_ssd_starts_once_with_real_global_inputs_and_local_rows(state, mode, mon
     inputs = state.prepare_engram_inputs(local, reqs)
     assert inputs["engram_lookups"] is state.model.buffers_for_graph["engram_lookups"]
     state.model(**inputs)
-    state.prepare_engram()
+    # Early start has already consumed the pending lookup exactly once.
+    assert not state.has_pending_engram
     state.model.prepare_engram_inputs.assert_called_once()
 
 
 def test_prefill_lookahead_key_validates_shape_and_phase(state):
     state._cg_mode = CUDAGraphMode.NONE
     request = SimpleNamespace(
-        num_reqs=1, num_draft_tokens=0, is_prefilling_np=[True], idx_mapping_np=[2],
-        num_computed_tokens_np=[0], num_computed_prefill_tokens_np=[0],
-        num_scheduled_tokens=[3], req_ids=["p"], prefill_runs_as_decode_np=[False],
+        num_reqs=1,
+        num_draft_tokens=0,
+        is_prefilling_np=[True],
+        idx_mapping_np=[2],
+        num_computed_tokens_np=[0],
+        num_computed_prefill_tokens_np=[0],
+        num_scheduled_tokens=[3],
+        req_ids=["p"],
+        prefill_runs_as_decode_np=[False],
     )
     reqs = SimpleNamespace(
         all_token_ids=SimpleNamespace(gpu=torch.arange(32).reshape(4, 8)),

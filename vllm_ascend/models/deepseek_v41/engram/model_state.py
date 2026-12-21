@@ -306,7 +306,7 @@ class EngramModelState(AscendModelState):
         window = self.lookback_token_ids
         if window is None:
             return model_inputs
-        dummy = input_batch.is_dummy or self.kvpp_is_dummy_run or ring_state_update_skipped()
+        dummy = input_batch.is_dummy or self.kvpp_is_dummy_run
         batch = input_batch
         token_indices = None
         if self.pcp_context is not None and not dummy:
@@ -368,7 +368,9 @@ class EngramModelState(AscendModelState):
             # num_tokens can remain the scheduler's upper bound.
             self._engram_inputs["valid_token_count"] = batch.query_start_loc[batch.num_reqs : batch.num_reqs + 1]
         if getattr(self.model, "engram_prefill_lookahead", False) is True:
-            key, lookahead = self._plan_prefill_lookahead(batch, req_states, dummy, input_batch.num_tokens_after_padding)
+            key, lookahead = self._plan_prefill_lookahead(
+                batch, req_states, dummy, input_batch.num_tokens_after_padding
+            )
             self._engram_inputs.update(prefill_key=key, prefill_next=lookahead)
         if ssd_early:
             model_inputs.update(self.prepare_engram())
@@ -379,8 +381,13 @@ class EngramModelState(AscendModelState):
     def _plan_prefill_lookahead(self, batch, req_states, dummy, padded_tokens):
         # All PCP peers plan from the same global batch. Any mixed batch or
         # changed scheduler boundary will fall back to its demand lookup.
-        if (dummy or self._cg_mode != CUDAGraphMode.NONE or batch.num_reqs != 1
-                or not batch.is_prefilling_np[0] or batch.num_draft_tokens):
+        if (
+            dummy
+            or self._cg_mode != CUDAGraphMode.NONE
+            or batch.num_reqs != 1
+            or not batch.is_prefilling_np[0]
+            or batch.num_draft_tokens
+        ):
             return None, None
         as_decode = getattr(batch, "prefill_runs_as_decode_np", None)
         if as_decode is not None and as_decode[0]:
@@ -390,8 +397,7 @@ class EngramModelState(AscendModelState):
         size = int(batch.num_scheduled_tokens[0])
         end = start + size
         prompt_end = int(req_states.prompt_len.np[req_index])
-        if (size <= 0 or start != int(batch.num_computed_prefill_tokens_np[0])
-                or end > prompt_end):
+        if size <= 0 or start != int(batch.num_computed_prefill_tokens_np[0]) or end > prompt_end:
             return None, None
         request = (batch.req_ids[0], int(self._prefill_request_versions[req_index]))
         key = (*request, start, end, padded_tokens)
@@ -404,8 +410,10 @@ class EngramModelState(AscendModelState):
         else:
             segments, padded_tokens = self.pcp_manager.prefill_lookahead_layout(next_size)
         return key, PrefillLookahead(
-            (*request, end, next_end, padded_tokens), req_states.all_token_ids.gpu[req_index],
-            segments, padded_tokens,
+            (*request, end, next_end, padded_tokens),
+            req_states.all_token_ids.gpu[req_index],
+            segments,
+            padded_tokens,
         )
 
     def prepare_engram_dummy_inputs(self, num_reqs: int, num_tokens: int) -> dict[str, Any]:

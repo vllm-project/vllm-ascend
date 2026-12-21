@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """SSD embedding cache used by both chunked prefill and decode."""
+
 from __future__ import annotations
 
 import logging
 import os
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass
 
 import torch
@@ -60,9 +61,24 @@ class _Prefetch:
 class UnifiedEngramSSDRuntime:
     """One shared directory and physical reader per node-local TP position."""
 
-    def __init__(self, cfg, manifest, *, device, num_layers, total_hash_cols,
-                 col_start, col_count, max_tokens, tp_size=1, prefill_max_tokens=None,
-                 local_rank=0, local_world_size=1, group=None, epoch_fn=None):
+    def __init__(
+        self,
+        cfg,
+        manifest,
+        *,
+        device,
+        num_layers,
+        total_hash_cols,
+        col_start,
+        col_count,
+        max_tokens,
+        tp_size=1,
+        prefill_max_tokens=None,
+        local_rank=0,
+        local_world_size=1,
+        group=None,
+        epoch_fn=None,
+    ):
         specs = manifest.specs
         if num_layers != 2 or len(specs) != 2 or col_count <= 0 or max_tokens <= 0:
             raise ValueError("Engram SSD requires two layers and positive token/head capacity")
@@ -79,7 +95,9 @@ class UnifiedEngramSSDRuntime:
         self.sizes = tuple(s.logical_rows for s in specs)
         self.layerwise_overlap = self.layerwise_active = tp_size == 1
         self.prefill_lookahead = self.layerwise_active and bool(cfg.prefill_lookahead)
-        next_tokens = (max_tokens if prefill_max_tokens is None else prefill_max_tokens) if self.prefill_lookahead else 0
+        next_tokens = (
+            (max_tokens if prefill_max_tokens is None else prefill_max_tokens) if self.prefill_lookahead else 0
+        )
         if not 0 <= next_tokens <= max_tokens or (self.prefill_lookahead and not next_tokens):
             raise ValueError("invalid Engram prefill bank capacity")
         self._epoch_fn = epoch_fn
@@ -90,20 +108,28 @@ class UnifiedEngramSSDRuntime:
             raise ValueError("Engram SSD requires a node-local DP x PCP group per TP position")
         if participants == 1:
             group = None  # No discovery collectives are needed for a single participant.
-        layout = cfg.shared_layout(manifest.row_bytes, participants=participants,
-                                   rank_query_rows=max_tokens * col_count,
-                                   prefetch_query_rows=next_tokens * col_count)
+        layout = cfg.shared_layout(
+            manifest.row_bytes,
+            participants=participants,
+            rank_query_rows=max_tokens * col_count,
+            prefetch_query_rows=next_tokens * col_count,
+        )
         self.window = layout.window_rows
         # Include the runner's persistent full-width outputs. TP>1 also needs a
         # local shard buffer before the caller's ordered all-gather.
         output_rows = max_tokens * total_hash_cols + next_tokens * col_count
         if tp_size > 1:
             output_rows += max_tokens * col_count
-        self.workspace_bytes = (output_rows * 2 * 256 * 2 + (max_tokens + next_tokens) *
-                                (2 * col_count * 4 + 1) + (1 + bool(next_tokens)) * 2 * self.window * 4)
+        self.workspace_bytes = (
+            output_rows * 2 * 256 * 2
+            + (max_tokens + next_tokens) * (2 * col_count * 4 + 1)
+            + (1 + bool(next_tokens)) * 2 * self.window * 4
+        )
         if self.workspace_bytes > MAX_WORKSPACE_BYTES:
-            raise ValueError(f"Engram SSD buffers need {self.workspace_bytes} bytes/rank; "
-                             "reduce max-num-batched-tokens or graph capture size")
+            raise ValueError(
+                f"Engram SSD buffers need {self.workspace_bytes} bytes/rank; "
+                "reduce max-num-batched-tokens or graph capture size"
+            )
         self._closed = False
         self._poisoned = False
         self._generation = 0
@@ -126,9 +152,14 @@ class UnifiedEngramSSDRuntime:
             if owner:
                 try:
                     self.engine = SSDFillEngine(
-                        cfg.table_paths, layer_rows=list(self.sizes), layer_bases=list(self.bases),
-                        threads_per_disk=cfg.threads_per_disk, qd=cfg.queue_depth,
-                        io_nr=cfg.io_setup_events, row_bytes=manifest.row_bytes)
+                        cfg.table_paths,
+                        layer_rows=list(self.sizes),
+                        layer_bases=list(self.bases),
+                        threads_per_disk=cfg.threads_per_disk,
+                        qd=cfg.queue_depth,
+                        io_nr=cfg.io_setup_events,
+                        row_bytes=manifest.row_bytes,
+                    )
                     cpus = cfg.io_cpus_for_rank(local_rank % tp_size, tp_size)
                     if cpus:
                         self.engine.bind_workers(cpus)
@@ -142,8 +173,9 @@ class UnifiedEngramSSDRuntime:
                 dist.broadcast_object_list(status, src=dist.get_global_rank(group.cpu_group, 0), group=group.cpu_group)
                 if status[0] is not None:
                     raise RuntimeError(f"Cannot start shared Engram SSD reader: {status[0]}")
-            self._producer = ThreadPoolExecutor(1, thread_name_prefix="engram-ssd",
-                                                initializer=torch.npu.set_device, initargs=(device,))
+            self._producer = ThreadPoolExecutor(
+                1, thread_name_prefix="engram-ssd", initializer=torch.npu.set_device, initargs=(device,)
+            )
             rollback.callback(self._producer.shutdown)
             self._producer.submit(torch.npu.current_device).result()
             self._planner = ThreadPoolExecutor(1, thread_name_prefix="engram-l14")
@@ -152,17 +184,37 @@ class UnifiedEngramSSDRuntime:
             logger.info(
                 "Engram SSD TP group=%s participants=%s regular_slots=%s resident_bytes=%s "
                 "resident_budget_pct=%.2f peak_bytes=%s budget_bytes=%s scratch_bytes=%s plane_padding_bytes=%s "
-                "directory_bytes=%s directory_page_table_upper_bound_bytes=%s pinned_bytes=%s planner_bytes=%s merged_bytes=%s io_bytes=%s",
-                local_rank % tp_size, layout.participants, layout.regular_slots, layout.resident_bytes,
-                100 * layout.resident_bytes / cfg.total_host_budget_bytes, layout.peak_bytes,
-                cfg.total_host_budget_bytes, layout.scratch_bytes, layout.plane_padding_bytes, layout.directory_bytes,
-                layout.directory_page_table_bytes, layout.pinned_bytes, layout.planner_bytes, layout.merged_bytes,
-                layout.io_bytes)
-        logger.info("Engram SSD shared_wait_all rank=%s/%s slots=%s window_rows=%s output/staging_bytes=%s "
-                    "io_workers_per_disk=%s io_cpus=%s lookahead=%s force_full_read=%s",
-                    local_rank, local_world_size,
-                    self.capacity, self.window, self.workspace_bytes,
-                    cfg.threads_per_disk, cpus, self.prefill_lookahead, cfg.force_full_read)
+                "directory_bytes=%s directory_page_table_upper_bound_bytes=%s "
+                "pinned_bytes=%s planner_bytes=%s merged_bytes=%s io_bytes=%s",
+                local_rank % tp_size,
+                layout.participants,
+                layout.regular_slots,
+                layout.resident_bytes,
+                100 * layout.resident_bytes / cfg.total_host_budget_bytes,
+                layout.peak_bytes,
+                cfg.total_host_budget_bytes,
+                layout.scratch_bytes,
+                layout.plane_padding_bytes,
+                layout.directory_bytes,
+                layout.directory_page_table_bytes,
+                layout.pinned_bytes,
+                layout.planner_bytes,
+                layout.merged_bytes,
+                layout.io_bytes,
+            )
+        logger.info(
+            "Engram SSD shared_wait_all rank=%s/%s slots=%s window_rows=%s output/staging_bytes=%s "
+            "io_workers_per_disk=%s io_cpus=%s lookahead=%s force_full_read=%s",
+            local_rank,
+            local_world_size,
+            self.capacity,
+            self.window,
+            self.workspace_bytes,
+            cfg.threads_per_disk,
+            cpus,
+            self.prefill_lookahead,
+            cfg.force_full_read,
+        )
 
     def bind_outputs(self, buffers, mask):
         if self.layerwise_active:
@@ -172,8 +224,10 @@ class UnifiedEngramSSDRuntime:
 
     def _outputs(self, bank):
         if bank.outputs is None:
-            bank.outputs = {l: torch.empty((bank.tokens, self.col_count, 256),
-                                           dtype=torch.bfloat16, device=self.device) for l in self.layer_ids}
+            bank.outputs = {
+                layer_id: torch.empty((bank.tokens, self.col_count, 256), dtype=torch.bfloat16, device=self.device)
+                for layer_id in self.layer_ids
+            }
             bank.mask = torch.empty(bank.tokens, dtype=torch.bool, device=self.device)
         return bank.outputs
 
@@ -182,29 +236,44 @@ class UnifiedEngramSSDRuntime:
             raise RuntimeError("Engram SSD runtime unavailable")
         n = hashes.size(0)
         bank = self._banks[bank_id]
-        if (hashes.shape[1:] != (2, self.total_hash_cols) or hashes.dtype != torch.int32 or
-                n > bank.tokens or (mask is not None and (mask.numel() != n or not mask.is_contiguous()))):
+        if (
+            hashes.shape[1:] != (2, self.total_hash_cols)
+            or hashes.dtype != torch.int32
+            or n > bank.tokens
+            or (mask is not None and (mask.numel() != n or not mask.is_contiguous()))
+        ):
             raise ValueError("invalid Engram hash, mask or local batch size")
         count = n * self.col_count
         # Pack while the runner still owns the input and on its producing stream.
         pack_rows(hashes, mask, bank.rows, self.col_start, self.col_count, self.bases, self.sizes)
-        bank.host_rows[:2 * count].copy_(bank.rows[:2 * count], non_blocking=True)
+        bank.host_rows[: 2 * count].copy_(bank.rows[: 2 * count], non_blocking=True)
         inputs_ready = torch.npu.Event()
         inputs_ready.record()
         ready = (Future(), Future())
-        producer = self._producer.submit(self._produce, bank_id, count, outputs, inputs_ready, ready, external,
-                                         speculative, self._wants_prefetch and not speculative)
+        producer = self._producer.submit(
+            self._produce,
+            bank_id,
+            count,
+            outputs,
+            inputs_ready,
+            ready,
+            external,
+            speculative,
+            self._wants_prefetch and not speculative,
+        )
         return _Lookup(bank_id, ready, inputs_ready, producer)
 
     def _queue_empty(self, bank_id, *, speculative=False):
         # No hash, D2H, or output buffers for an idle/cached local lookup.
         ready = (Future(), Future())
-        producer = self._producer.submit(self._produce, bank_id, 0, None, None, ready, None,
-                                         speculative, self._wants_prefetch and not speculative)
+        producer = self._producer.submit(
+            self._produce, bank_id, 0, None, None, ready, None, speculative, self._wants_prefetch and not speculative
+        )
         return _Lookup(bank_id, ready, None, producer)
 
-    def prepare(self, hashes, token_mask, *, step_id=-1, output_buffers=None,
-                graph_ready_events=None, skip_layerwise=False):
+    def prepare(
+        self, hashes, token_mask, *, step_id=-1, output_buffers=None, graph_ready_events=None, skip_layerwise=False
+    ):
         if self._active is not None:
             raise RuntimeError("previous Engram lookup has not been retired")
         if self._epoch_fn is not None and not self._epoch_fn():
@@ -214,7 +283,7 @@ class UnifiedEngramSSDRuntime:
             torch.npu.current_stream().wait_event(bank.reader_done)
         n = hashes.size(0)
         buffers = self._outputs(bank) if output_buffers is None else output_buffers
-        outputs = {l: buffers[l][:n].view(n, self.col_count, 256) for l in self.layer_ids}
+        outputs = {layer_id: buffers[layer_id][:n].view(n, self.col_count, 256) for layer_id in self.layer_ids}
         self._active = self._queue(0, hashes, token_mask, outputs, graph_ready_events)
         if not self.layerwise_active or skip_layerwise:
             self._active.producer.result()
@@ -222,10 +291,17 @@ class UnifiedEngramSSDRuntime:
 
     def _reserve(self, bank_id, layer, keys, w, generation, speculative):
         offset = w * self.window
-        part = keys[offset:offset + self.window]
-        return self.directory.reserve(bank_id, layer, generation, part,
-                                      self._banks[bank_id].slot_arrays[layer, :len(part)],
-                                      window=w, channel=int(speculative), force_full_reads=self.cfg.force_full_read)
+        part = keys[offset : offset + self.window]
+        return self.directory.reserve(
+            bank_id,
+            layer,
+            generation,
+            part,
+            self._banks[bank_id].slot_arrays[layer, : len(part)],
+            window=w,
+            channel=int(speculative),
+            force_full_reads=self.cfg.force_full_read,
+        )
 
     def _produce(self, bank_id, count, outputs, inputs_ready, ready, external, speculative, wants_prefetch):
         """Reserve local slots and submit each UVA gather as its misses complete."""
@@ -242,7 +318,7 @@ class UnifiedEngramSSDRuntime:
         try:
             if inputs_ready is not None:
                 inputs_ready.synchronize()
-            rows = bank.host_rows[:2 * count].numpy().reshape(2, count)
+            rows = bank.host_rows[: 2 * count].numpy().reshape(2, count)
             with torch.inference_mode(), torch.npu.stream(self._stream):
                 for li, layer in enumerate(self.layer_ids):
                     out = outputs[layer].view(-1, 256) if count else None
@@ -256,10 +332,12 @@ class UnifiedEngramSSDRuntime:
                             lease = self._reserve(bank_id, li, rows[li], w, generation, speculative)
                         live[li] = lease
                         if li == 0 and w == 0 and count >= PARALLEL_PLAN_ROWS:
-                            planned = self._planner.submit(self._reserve, bank_id, 1, rows[1], 0, generation,
-                                                           speculative)
+                            planned = self._planner.submit(
+                                self._reserve, bank_id, 1, rows[1], 0, generation, speculative
+                            )
                         max_count, has_next = self.directory.publish(
-                            lease, total_count=count, wants_prefetch=wants_prefetch)
+                            lease, total_count=count, wants_prefetch=wants_prefetch
+                        )
                         if li == 0 and w == 0:
                             # A short/idle rank joins every remaining window with an empty slice.
                             windows = max(1, (max_count + self.window - 1) // self.window)
@@ -269,8 +347,14 @@ class UnifiedEngramSSDRuntime:
                         if length:
                             slots = bank.slots[li, :length]
                             slots.copy_(bank.host_slots[li, :length], non_blocking=True)
-                            gather_dequantize_host_uva(self.planes.codes, self.planes.scales, slots,
-                                output=out[offset:offset + length], vocab_start=0, vocab_end=self.capacity)
+                            gather_dequantize_host_uva(
+                                self.planes.codes,
+                                self.planes.scales,
+                                slots,
+                                output=out[offset : offset + length],
+                                vocab_start=0,
+                                vocab_end=self.capacity,
+                            )
                         if length or w == 0:
                             event = torch.npu.Event()
                             event.record(self._stream)
@@ -298,11 +382,11 @@ class UnifiedEngramSSDRuntime:
             # layer with a defined output, then propagate the original failure at retirement.
             try:
                 with torch.inference_mode(), torch.npu.stream(self._stream):
-                    for li, l in enumerate(self.layer_ids):
+                    for li, layer_id in enumerate(self.layer_ids):
                         if not ready[li].done():
                             if external is not None:
-                                outputs[l].zero_()
-                                external[l].record(self._stream)
+                                outputs[layer_id].zero_()
+                                external[layer_id].record(self._stream)
                             ready[li].set_exception(error)
                 self._stream.synchronize()
             except BaseException:
@@ -316,10 +400,8 @@ class UnifiedEngramSSDRuntime:
                     if not future.done():
                         future.set_exception(error)
             if planned is not None and not planned.cancel():
-                try:
+                with suppress(Exception):
                     live[1] = planned.result()
-                except Exception:
-                    pass
             for li, lease in live.items():
                 if li in published:
                     self.directory.retire(lease)
@@ -361,9 +443,16 @@ class UnifiedEngramSSDRuntime:
         for tensor in out.values():
             tensor[n:padded_tokens].zero_()
         staged_inputs = dict(
-            engram_lookups={l: out[l][:padded_tokens].flatten(1) for l in self.layer_ids},
-            engram_mask=m)
-        lookup = self._queue(bank_id, hashes, mask, {l: out[l][:n] for l in self.layer_ids}, speculative=True)
+            engram_lookups={layer_id: out[layer_id][:padded_tokens].flatten(1) for layer_id in self.layer_ids},
+            engram_mask=m,
+        )
+        lookup = self._queue(
+            bank_id,
+            hashes,
+            mask,
+            {layer_id: out[layer_id][:n] for layer_id in self.layer_ids},
+            speculative=True,
+        )
         staged_inputs["engram_mask_ready_event"] = lookup.inputs_ready
         self._pending = _Prefetch(key, lookup, staged_inputs)
 
@@ -399,8 +488,7 @@ class UnifiedEngramSSDRuntime:
         # Join the demand round even when this rank can use its staged output.
         # A peer can miss its prediction and need a read in the same wave.
         joined = self._queue_empty(pending.lookup.bank)
-        self._active = _Lookup(pending.lookup.bank, pending.lookup.ready, pending.lookup.inputs_ready,
-                               joined.producer)
+        self._active = _Lookup(pending.lookup.bank, pending.lookup.ready, pending.lookup.inputs_ready, joined.producer)
         stream = torch.npu.current_stream()
         for tensor in pending.inputs["engram_lookups"].values():
             tensor.record_stream(stream)

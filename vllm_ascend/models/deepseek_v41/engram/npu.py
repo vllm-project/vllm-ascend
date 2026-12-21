@@ -353,7 +353,9 @@ class SharedUvaBuffer:
     mapping with CANN. The leader unlinks it after all ranks have attached.
     """
 
-    def __init__(self, shape, dtype, device, group, buffer_name=None, module=None, *, checkpoint_layer_id: int | None = None):
+    def __init__(
+        self, shape, dtype, device, group, buffer_name=None, module=None, *, checkpoint_layer_id: int | None = None
+    ):
         self.lib = _host_library()
         self.group = group
         rows = int(shape[0])

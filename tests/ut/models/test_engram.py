@@ -605,7 +605,9 @@ def test_failed_shared_scales_allocation_releases_codes(host_engram_table_on_cpu
     table._shared_group = SimpleNamespace(cpu_group=None, rank_in_group=0, world_size=2)
     monkeypatch.setattr(torch.distributed, "get_global_rank", lambda group, rank: (1, 3)[rank])
     monkeypatch.setattr(torch.distributed, "broadcast_object_list", lambda *a, **kw: None)
-    monkeypatch.setattr(torch.distributed, "all_gather_object", lambda errors, error, **kw: errors.__setitem__(0, error))
+    monkeypatch.setattr(
+        torch.distributed, "all_gather_object", lambda errors, error, **kw: errors.__setitem__(0, error)
+    )
     lib = _fake_host_library(0)
     monkeypatch.setattr(npu, "_host_library", lambda: lib)
     monkeypatch.setattr(npu, "DeviceOperator", SimpleNamespace(host_register_flags=lambda: 0))

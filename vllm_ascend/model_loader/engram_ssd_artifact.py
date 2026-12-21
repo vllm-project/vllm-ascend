@@ -180,16 +180,23 @@ def _write_table(path, sources, bases, file_bytes):
 
 def _table_identity(table):
     st = table.stat()
-    return dict(file_bytes=st.st_size, table_inode=st.st_ino, table_mtime_ns=st.st_mtime_ns,
-                table_ctime_ns=st.st_ctime_ns, table_sample_hash=_sample_hash(table))
+    return dict(
+        file_bytes=st.st_size,
+        table_inode=st.st_ino,
+        table_mtime_ns=st.st_mtime_ns,
+        table_ctime_ns=st.st_ctime_ns,
+        table_sample_hash=_sample_hash(table),
+    )
 
 
 def _reusable(saved, table, expected):
     try:
         actual = _table_identity(table)
-        return actual["file_bytes"] == expected["file_bytes"] and all(
-            saved.get(k) == v for k, v in (expected | actual).items()
-        ) and saved["complete"] is True
+        return (
+            actual["file_bytes"] == expected["file_bytes"]
+            and all(saved.get(k) == v for k, v in (expected | actual).items())
+            and saved["complete"] is True
+        )
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return False
 

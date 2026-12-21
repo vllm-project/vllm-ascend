@@ -29,7 +29,6 @@ def test_row_counts_use_local_scheduler_and_local_hash_columns():
     assert calibration.probe_rows(launch(80, 32, 5, tp=2), 24) == dict(prefill=960, decode=936)
 
 
-
 def bench(choices):
     time.sleep(0.01)
     return [

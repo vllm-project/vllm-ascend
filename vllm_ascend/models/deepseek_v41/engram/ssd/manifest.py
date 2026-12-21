@@ -2,8 +2,8 @@
 # Copyright (c) 2025 Huawei Technologies Co., Ltd.
 """Validate packed Engram table identity, logical ranges and on-disk encodings."""
 
-from dataclasses import dataclass
 import json
+from dataclasses import dataclass
 from pathlib import Path
 
 ROW_BYTES = 288
@@ -73,7 +73,11 @@ class SSDManifest:
                 canon = {"F8_E4M3FN": "F8_E4M3", "F8_E4M3": "F8_E4M3", "I8": "I8"}
                 if dtype not in canon or canon[dtype] != canon.get(exp.get("codes_dtype", "I8")):
                     raise SSDManifestError(f"layer {layer} codes dtype mismatch: {dtype}")
-                if weight["shape"] != [rows, 256] or int(exp.get("codes_dim", 256)) != 256 or scale["shape"] != [rows, 8]:
+                if (
+                    weight["shape"] != [rows, 256]
+                    or int(exp.get("codes_dim", 256)) != 256
+                    or scale["shape"] != [rows, 8]
+                ):
                     raise SSDManifestError(f"layer {layer} invalid codes/scale shape")
                 if scale_dtype not in ("F8_E8M0", "F32"):
                     raise SSDManifestError(f"layer {layer} invalid scale dtype: {scale_dtype}")

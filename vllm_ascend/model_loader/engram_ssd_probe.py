@@ -48,16 +48,26 @@ def measure_shared_candidates(table, sizes, bases, row_bytes, groups, rows, capa
 
     def run_group(group, settings, trial, start_gate):
         threads = settings["threads_per_disk"]
-        cpus = settings["io_cpu_list"][group * threads:(group + 1) * threads]
+        cpus = settings["io_cpu_list"][group * threads : (group + 1) * threads]
         try:
-            with engine_class([table], layer_rows=sizes, layer_bases=bases, threads_per_disk=threads,
-                                      qd=settings["queue_depth"], io_nr=settings["io_setup_events"], row_bytes=row_bytes) as engine:
+            with engine_class(
+                [table],
+                layer_rows=sizes,
+                layer_bases=bases,
+                threads_per_disk=threads,
+                qd=settings["queue_depth"],
+                io_nr=settings["io_setup_events"],
+                row_bytes=row_bytes,
+            ) as engine:
                 if cpus:
                     engine.bind_workers(cpus)
                 result = {}
-                with mmap.mmap(-1, plane_slots * 256) as codes_map, mmap.mmap(-1, plane_slots * (row_bytes-256)) as scales_map:
+                with (
+                    mmap.mmap(-1, plane_slots * 256) as codes_map,
+                    mmap.mmap(-1, plane_slots * (row_bytes - 256)) as scales_map,
+                ):
                     codes = np.ndarray((plane_slots, 256), np.uint8, buffer=codes_map)
-                    scales = np.ndarray((plane_slots, row_bytes-256), np.uint8, buffer=scales_map)
+                    scales = np.ndarray((plane_slots, row_bytes - 256), np.uint8, buffer=scales_map)
                     for shape, count in rows.items():
                         if not count:
                             result[shape] = 0.0
@@ -69,8 +79,16 @@ def measure_shared_candidates(table, sizes, bases, row_bytes, groups, rows, capa
                         start_gate.wait()
                         receipt = engine.fill(ids, slots, codes, scales, layer=0)
                         st = engine.stats()
-                        if receipt["rows"] != count or st["ge_events"] != count or st["fails"] or st["stale_events"] or st["poisoned"]:
-                            raise RuntimeError(f"Incomplete shared {shape} SSD calibration fill: {st}, expected {count}")
+                        if (
+                            receipt["rows"] != count
+                            or st["ge_events"] != count
+                            or st["fails"]
+                            or st["stale_events"]
+                            or st["poisoned"]
+                        ):
+                            raise RuntimeError(
+                                f"Incomplete shared {shape} SSD calibration fill: {st}, expected {count}"
+                            )
                         result[shape] = receipt["wall_ms"]
                 return result
         except threading.BrokenBarrierError:
@@ -91,9 +109,19 @@ def measure_shared_candidates(table, sizes, bases, row_bytes, groups, rows, capa
             # Warm the same SSD addresses once for every competing setting.
             for index, measured in [(order[0], False), *((i, True) for i in order)]:
                 gate = threading.Barrier(groups)
-                result = list(pool.map(lambda g: run_group(g, choices[index], trial, gate), range(groups)))
+                result = list(
+                    pool.map(
+                        lambda g, index=index, trial=trial, gate=gate: run_group(g, choices[index], trial, gate),
+                        range(groups),
+                    )
+                )
                 if measured:
                     for shape in rows:
                         outputs[index][shape].append(max(r[shape] for r in result))
-    return [{shape: dict(rows_per_layer=count, fill_ms=median(times[shape]), samples_ms=times[shape])
-             for shape, count in rows.items()} for times in outputs]
+    return [
+        {
+            shape: dict(rows_per_layer=count, fill_ms=median(times[shape]), samples_ms=times[shape])
+            for shape, count in rows.items()
+        }
+        for times in outputs
+    ]

@@ -42,7 +42,9 @@ def shared_buffer_factory(monkeypatch):
     monkeypatch.setattr(torch.distributed, "get_global_rank", lambda group, rank: (1, 3)[rank])
     monkeypatch.setattr(torch.distributed, "broadcast_object_list", lambda *a, **kw: None)
     monkeypatch.setattr(torch.distributed, "barrier", lambda **kw: None)
-    monkeypatch.setattr(torch.distributed, "all_gather_object", lambda errors, error, **kw: errors.__setitem__(0, error))
+    monkeypatch.setattr(
+        torch.distributed, "all_gather_object", lambda errors, error, **kw: errors.__setitem__(0, error)
+    )
     group = SimpleNamespace(cpu_group=None, rank_in_group=0, world_size=2)
 
     def construct(buffer_name="shared", checkpoint_layer_id=None):

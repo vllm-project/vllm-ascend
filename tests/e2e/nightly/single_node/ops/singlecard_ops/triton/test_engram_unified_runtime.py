@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exercise the single-participant shared runtime on an NPU with an O_DIRECT fixture."""
+
 import errno
 import os
 import threading
@@ -31,17 +32,29 @@ def test_layer_publication_lookahead_and_window_reuse(tmp_path, force_full_read)
             pytest.skip("Run with TMPDIR on an O_DIRECT-capable filesystem")
         raise
     os.close(direct_fd)
-    cfg = EngramSSDConfig(enabled=True, manifest="fixture", artifact_version="test", table_paths=[str(packed)],
-                          cache_payload_bytes=1024 * 288, total_host_budget_bytes=32 << 20,
-                          prefill_lookahead=True, force_full_read=force_full_read,
-                          threads_per_disk=2, queue_depth=16, io_setup_events=32)
-    specs = [SimpleNamespace(layer_id=l, packed_global_base=b, logical_rows=size, codes_dtype="I8")
-             for l, b in [(1, 0), (14, base)]]
+    cfg = EngramSSDConfig(
+        enabled=True,
+        manifest="fixture",
+        artifact_version="test",
+        table_paths=[str(packed)],
+        cache_payload_bytes=1024 * 288,
+        total_host_budget_bytes=32 << 20,
+        prefill_lookahead=True,
+        force_full_read=force_full_read,
+        threads_per_disk=2,
+        queue_depth=16,
+        io_setup_events=32,
+    )
+    specs = [
+        SimpleNamespace(layer_id=layer_id, packed_global_base=b, logical_rows=size, codes_dtype="I8")
+        for layer_id, b in [(1, 0), (14, base)]
+    ]
     manifest = SimpleNamespace(specs=specs, row_bytes=288, intervals=lambda: [(0, size), (base, base + size)])
     device = torch.device("npu", torch.npu.current_device())
-    rt = UnifiedEngramSSDRuntime(cfg, manifest, device=device, num_layers=2, total_hash_cols=width,
-                                 col_start=0, col_count=width, max_tokens=128)
-    buffers = {l: torch.zeros((128, width * 256), dtype=torch.bfloat16, device=device) for l in (1, 14)}
+    rt = UnifiedEngramSSDRuntime(
+        cfg, manifest, device=device, num_layers=2, total_hash_cols=width, col_start=0, col_count=width, max_tokens=128
+    )
+    buffers = {layer_id: torch.zeros((128, width * 256), dtype=torch.bfloat16, device=device) for layer_id in (1, 14)}
     mask = torch.zeros(128, dtype=torch.bool, device=device)
     rt.bind_outputs(buffers, mask)
 
@@ -52,13 +65,13 @@ def test_layer_publication_lookahead_and_window_reuse(tmp_path, force_full_read)
         keep = np.arange(n) % 4 != 2
         return torch.from_numpy(h).to(device), torch.from_numpy(keep).to(device), h, keep
 
-    def check(l, output, host_hashes, valid):
-        index = (1, 14).index(l)
+    def check(layer_id, output, host_hashes, valid):
+        index = (1, 14).index(layer_id)
         ids = host_hashes[:, index]
         ok = (ids >= 0) & (ids < size) & valid[:, None]
         expected = np.zeros((*ids.shape, 256), np.float32)
         expected[ok] = codes[ids[ok] + (base if index else 0)]
-        actual = output[:len(ids)].view(*ids.shape, 256).cpu().float().numpy()
+        actual = output[: len(ids)].view(*ids.shape, 256).cpu().float().numpy()
         np.testing.assert_array_equal(actual, expected)
 
     publish = rt.directory.publish
@@ -82,8 +95,8 @@ def test_layer_publication_lookahead_and_window_reuse(tmp_path, force_full_read)
             before = rt.directory.reader_counts()
             rt.prepare(h, m, output_buffers=buffers)
             rt.finish_execution()
-            for l in (1, 14):
-                check(l, buffers[l], gold, keep)
+            for layer_id in (1, 14):
+                check(layer_id, buffers[layer_id], gold, keep)
             rows = 576 if force_full_read else int(cold)
             after = rt.directory.reader_counts()
             assert [end[1] - start[1] for start, end in zip(before, after)] == [rows, rows]
@@ -104,24 +117,26 @@ def test_layer_publication_lookahead_and_window_reuse(tmp_path, force_full_read)
             stream = torch.npu.current_stream()
             marker = torch.npu.Event()
             marker.record(stream)
-            def stage():
+
+            def stage(stream=stream, marker=marker, key=key, h=h, m=m):
                 with torch.npu.stream(stream):
                     stream.wait_event(marker)
                     rt.queue_prefill(key, h, m, 27, stream)
+
             rt.defer_prefill(stage)
             rt.finish_execution()
             p = rt.take_prefill(key, wants_prefetch=key[-1] == 48)
-            for l in (1, 14):
-                rt.consume_layer(l)
-                check(l, p["engram_lookups"][l], gold, keep)
-                assert torch.count_nonzero(p["engram_lookups"][l][24:]).item() == 0
+            for layer_id in (1, 14):
+                rt.consume_layer(layer_id)
+                check(layer_id, p["engram_lookups"][layer_id], gold, keep)
+                assert torch.count_nonzero(p["engram_lookups"][layer_id][24:]).item() == 0
         rt.finish_execution()
         # Larger local batches exercise bounded windows and the parallel L14 planner.
         h, m, gold, keep = inputs(96)
         rt.prepare(h, m, output_buffers=buffers)
-        for l in (1, 14):
-            rt.consume_layer(l)
-            check(l, buffers[l], gold, keep)
+        for layer_id in (1, 14):
+            rt.consume_layer(layer_id)
+            check(layer_id, buffers[layer_id], gold, keep)
         rt.finish_execution()
         # Reader failures wake every publisher and permanently fail the shared session.
         os.truncate(packed, 0)

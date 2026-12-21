@@ -6,7 +6,6 @@ from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
-
 DEFAULT_SHARED_HOST_BYTES = 20_000_000_000
 SHARDS = 2 * 32
 MAX_WINDOW_ROWS = 24_624

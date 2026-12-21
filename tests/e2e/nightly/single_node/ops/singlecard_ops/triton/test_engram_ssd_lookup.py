@@ -10,7 +10,7 @@ import torch
 import vllm_ascend.ops  # noqa: F401 - register ops before importing the model-side UVA wrapper.
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.deepseek_v41.engram.npu import HostUvaBuffer, gather_dequantize_host_uva
-from vllm_ascend.models.deepseek_v41.engram.ssd.engine import SSDFillEngine, SSDReadError, SSDInputError
+from vllm_ascend.models.deepseek_v41.engram.ssd.engine import SSDFillEngine, SSDInputError, SSDReadError
 from vllm_ascend.models.deepseek_v41.engram.ssd.planes import SSDPlanes
 
 
@@ -33,7 +33,7 @@ def test_ssd_fill_uva_output(tmp_path, dtype):
         scale_values[torch.from_numpy(scales) == 255] = float("nan")
     else:
         scales = np.tile(np.array([0.25, 0.5, 1, 2, 4, 8, 0.125, 1], np.float32), (17, 1))
-        scales *= (1 + np.arange(17, dtype=np.float32)[:, None] / 16)
+        scales *= 1 + np.arange(17, dtype=np.float32)[:, None] / 16
         scale_values = torch.from_numpy(scales)
     packed = np.zeros((4096, row_bytes), np.uint8)
     packed[:17, :256] = codes
@@ -44,8 +44,9 @@ def test_ssd_fill_uva_output(tmp_path, dtype):
         planes = SSDPlanes(32, "npu", codes_dtype=dtype)
         cleanup.callback(planes.close)
         codes_np, scales_np = planes.numpy_views()
-        engine = SSDFillEngine([str(table)], layer_rows=[17], layer_bases=[0],
-                              threads_per_disk=2, qd=8, row_bytes=row_bytes)
+        engine = SSDFillEngine(
+            [str(table)], layer_rows=[17], layer_bases=[0], threads_per_disk=2, qd=8, row_bytes=row_bytes
+        )
         cleanup.callback(engine.close)
         # FP8 row 15 and INT8 row 14 cross a 4 KiB boundary.
         ids = np.array([16, 0, 15, 14, 16], np.uint64)
@@ -58,11 +59,18 @@ def test_ssd_fill_uva_output(tmp_path, dtype):
         # Use the unchanged DDR UVA API: typed planes determine the encoding.
         lookup = torch.tensor([[99, 4, 7, 99], [99, 1, 9, 99], [99, 2, -1, 99]], device="npu")
         out = torch.full((9, 256), 42, device="npu", dtype=torch.bfloat16)
-        actual = gather_dequantize_host_uva(
-            planes.codes, planes.scales, lookup, head_start=1, local_heads=2,
-            pad_heads=3, output=out).cpu().reshape(3, 3, 256)
-        expected = (torch.from_numpy(codes).view(dtype).float().reshape(17, 8, 32)
-                    * scale_values.unsqueeze(-1)).reshape(17, 256).bfloat16()
+        actual = (
+            gather_dequantize_host_uva(
+                planes.codes, planes.scales, lookup, head_start=1, local_heads=2, pad_heads=3, output=out
+            )
+            .cpu()
+            .reshape(3, 3, 256)
+        )
+        expected = (
+            (torch.from_numpy(codes).view(dtype).float().reshape(17, 8, 32) * scale_values.unsqueeze(-1))
+            .reshape(17, 256)
+            .bfloat16()
+        )
         selected = expected[torch.tensor([16, 0, 15, 14, 16])].reshape(5, 256)
         torch.testing.assert_close(actual[:, :2].reshape(6, 256)[:5], selected, rtol=0, atol=0, equal_nan=True)
         assert torch.count_nonzero(actual[2, 1]) == 0
@@ -107,7 +115,7 @@ def test_pack_rows_exact(tokens, start, cols, use_mask):
     sentinel = -777
     output = torch.full((2 * tokens * cols + 4,), sentinel, dtype=torch.int32, device="npu")
     pack_rows(hashes, keep.to("npu") if use_mask else None, output, start, cols, (0, 100), (7, 9))
-    selected = source[:, :, ::2][:, :, start:start + cols].transpose(0, 1)
+    selected = source[:, :, ::2][:, :, start : start + cols].transpose(0, 1)
     valid = (selected >= 0) & (selected < torch.tensor([7, 9])[:, None, None])
     if use_mask:
         valid &= keep[None, :, None]

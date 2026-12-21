@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Shared flat row directory and node-local wait-all SSD reader."""
+
 from __future__ import annotations
 
 import ctypes
@@ -92,11 +93,14 @@ class SharedDirectory:
         )
         self.capacity = operator.index(layout.capacity)
         self._bounds = tuple((operator.index(lo), operator.index(hi)) for lo, hi in intervals)
-        if (self.peers != (1 if group is None else group.world_size) or not 0 <= self.rank < self.peers
-                or any(not 0 < x <= _MAX_INT for x in self._shape)
-                or len(self._bounds) != _LAYERS
-                or any(not 0 <= lo < hi <= _MAX_INT + 1 for lo, hi in self._bounds)
-                or self.capacity != self.regular_slots + _LAYERS * self.banks * self.peers * self.max_rows):
+        if (
+            self.peers != (1 if group is None else group.world_size)
+            or not 0 <= self.rank < self.peers
+            or any(not 0 < x <= _MAX_INT for x in self._shape)
+            or len(self._bounds) != _LAYERS
+            or any(not 0 <= lo < hi <= _MAX_INT + 1 for lo, hi in self._bounds)
+            or self.capacity != self.regular_slots + _LAYERS * self.banks * self.peers * self.max_rows
+        ):
             raise ValueError("invalid Engram shared directory shape or manifest")
         self._lib = _native()
         self.mapping_bytes = self._lib.sd_bytes(*self._shape)
@@ -110,11 +114,13 @@ class SharedDirectory:
             raise ValueError("ranks computed different Engram shared metadata sizes")
         # Install this rank's page-table entries before the first random probe.
         # The owner has already reserved all shared tmpfs pages with posix_fallocate.
-        self._mapping = mmap.mmap(fd, self.mapping_bytes, flags=mmap.MAP_SHARED | mmap.MAP_POPULATE,
-                                  prot=mmap.PROT_READ | mmap.PROT_WRITE)
+        self._mapping = mmap.mmap(
+            fd, self.mapping_bytes, flags=mmap.MAP_SHARED | mmap.MAP_POPULATE, prot=mmap.PROT_READ | mmap.PROT_WRITE
+        )
         addr = ctypes.addressof(ctypes.c_char.from_buffer(self._mapping))
-        rc = self._lib.sd_attach(addr, self.mapping_bytes, *self._shape, self.rank, initialize,
-                                 ctypes.byref(self._handle))
+        rc = self._lib.sd_attach(
+            addr, self.mapping_bytes, *self._shape, self.rank, initialize, ctypes.byref(self._handle)
+        )
         if rc:
             raise OSError(rc, "Engram directory attach failed")
 
@@ -154,6 +160,7 @@ class SharedDirectory:
         # ctypes releases the GIL for the entire serve loop. Keep every raw
         # pointer's backing alive until the native thread has actually drained.
         self._reader_backing = engine, codes, scales
+
         def serve():
             self._lib.sd_serve(self._handle, *target, self._reader_detail)
 
@@ -174,26 +181,51 @@ class SharedDirectory:
         """Deduplicate, pin and reserve rows; output slots follow original order."""
         bank, layer, generation, window = map(operator.index, (bank, layer, generation, window))
         channel = bank if channel is None else operator.index(channel)
-        if not (0 <= bank < self.banks and 0 <= channel < self.banks and 0 <= layer < _LAYERS
-                and 0 < generation < (1 << 64) and 0 <= window <= _MAX_INT):
+        if not (
+            0 <= bank < self.banks
+            and 0 <= channel < self.banks
+            and 0 <= layer < _LAYERS
+            and 0 < generation < (1 << 64)
+            and 0 <= window <= _MAX_INT
+        ):
             raise ValueError("invalid Engram tag, channel, or bank")
         for a in (rows, slots):
-            if not (isinstance(a, np.ndarray) and a.dtype == np.int32 and a.ndim == 1
-                    and a.flags.aligned and a.flags.c_contiguous):
+            if not (
+                isinstance(a, np.ndarray)
+                and a.dtype == np.int32
+                and a.ndim == 1
+                and a.flags.aligned
+                and a.flags.c_contiguous
+            ):
                 raise ValueError("shared Engram rows/slots must be aligned contiguous 1-D int32")
-        if (len(rows) != len(slots) or len(rows) > self.max_rows or not slots.flags.writeable
-                or np.shares_memory(rows, slots)):
+        if (
+            len(rows) != len(slots)
+            or len(rows) > self.max_rows
+            or not slots.flags.writeable
+            or np.shares_memory(rows, slots)
+        ):
             raise ValueError("invalid Engram row count or slot output")
         state = self._work[bank][layer]
         with state.lock:
             if self._closed or state.lease is not None:
                 raise RuntimeError("closed shared directory or active Engram lease")
-            rc = self._lib.sd_reserve(self._handle, bank, layer, rows.ctypes.data, len(rows), slots.ctypes.data,
-                                      bool(force_full_reads), *self._bounds[layer], state.stats)
+            rc = self._lib.sd_reserve(
+                self._handle,
+                bank,
+                layer,
+                rows.ctypes.data,
+                len(rows),
+                slots.ctypes.data,
+                bool(force_full_reads),
+                *self._bounds[layer],
+                state.stats,
+            )
             if rc:
                 raise RuntimeError(f"shared Engram reserve rank={self.rank} layer={layer}: {os.strerror(rc)}")
             try:
-                state.lease = SharedLease(bank, layer, generation, window, channel, slots, dict(zip(_STATS, state.stats)))
+                state.lease = SharedLease(
+                    bank, layer, generation, window, channel, slots, dict(zip(_STATS, state.stats))
+                )
             except BaseException:
                 self.fail()
                 raise
@@ -214,14 +246,24 @@ class SharedDirectory:
             if state.lease is not lease or state.published:
                 raise RuntimeError("expired or already published Engram lease")
             state.plan[:] = (total_count, bool(wants_prefetch))
-            rc = self._lib.sd_publish(self._handle, lease.bank, lease.layer, lease.channel, lease.step,
-                                      lease.window, state.plan, self._timeout_ms)
+            rc = self._lib.sd_publish(
+                self._handle,
+                lease.bank,
+                lease.layer,
+                lease.channel,
+                lease.step,
+                lease.window,
+                state.plan,
+                self._timeout_ms,
+            )
             if rc:
                 detail = self._reader_detail.value if rc == errno.EIO else b""
                 cause = OSError(rc, detail.decode(errors="replace")) if detail else None
-                raise RuntimeError(f"shared Engram publish rank={self.rank} channel={lease.channel} "
-                                   f"layer={lease.layer} generation={lease.step} window={lease.window}: "
-                                   f"{os.strerror(rc)}") from cause
+                raise RuntimeError(
+                    f"shared Engram publish rank={self.rank} channel={lease.channel} "
+                    f"layer={lease.layer} generation={lease.step} window={lease.window}: "
+                    f"{os.strerror(rc)}"
+                ) from cause
             state.published = True
             return state.plan[0], bool(state.plan[1])
 

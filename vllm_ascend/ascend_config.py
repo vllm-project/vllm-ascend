@@ -172,8 +172,13 @@ class EngramSSDSettings:
     def shared_layout(self, row_bytes: int, *, participants: int, rank_query_rows: int, prefetch_query_rows: int):
         from vllm_ascend.model_loader.engram_ssd_budget import shared_cache_layout
 
-        return shared_cache_layout(self, row_bytes, participants=participants, rank_query_rows=rank_query_rows,
-                                   prefetch_query_rows=prefetch_query_rows)
+        return shared_cache_layout(
+            self,
+            row_bytes,
+            participants=participants,
+            rank_query_rows=rank_query_rows,
+            prefetch_query_rows=prefetch_query_rows,
+        )
 
 
 @config
@@ -1042,7 +1047,6 @@ class AscendConfig:
     def _validate_engram_ssd_cross_config(self, vc, engram_config) -> list[str]:
         """Collect unsupported SSD deployment settings before starting workers."""
         from vllm_ascend.model_loader.engram_ssd_budget import shared_bank_rows
-
         from vllm_ascend.model_loader.engram_ssd_prepare import validate_deployment
 
         pc = vc.parallel_config
@@ -1130,8 +1134,7 @@ class AscendConfig:
         if self.engram_ssd.enabled:
             problems = self._validate_engram_ssd_cross_config(vc, engram_config)
             if problems:
-                raise ValueError(
-                    "engram_ssd configuration rejected: " + "; ".join(problems))
+                raise ValueError("engram_ssd configuration rejected: " + "; ".join(problems))
         if self.enable_force_eplb:
             logger.warning(
                 "enable_force_eplb replaces the real MoE router output with synthetic routing "

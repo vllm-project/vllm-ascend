@@ -29,9 +29,16 @@ from torch import nn
 class AscendSSDEngramEmbedding(nn.Module):
     """Weightless per-layer view onto the shared SSD runtime."""
 
-    def __init__(self, num_embeddings: int, dim: int, head_sizes: tuple[int, ...],
-                 layer_hash_index: int, tp_size: int, head_start: int,
-                 part_n_hash_cols: int):
+    def __init__(
+        self,
+        num_embeddings: int,
+        dim: int,
+        head_sizes: tuple[int, ...],
+        layer_hash_index: int,
+        tp_size: int,
+        head_start: int,
+        part_n_hash_cols: int,
+    ):
         super().__init__()
         self.num_embeddings = num_embeddings
         self.dim = dim
@@ -44,15 +51,18 @@ class AscendSSDEngramEmbedding(nn.Module):
         self.head_start = head_start
         self.part_n_hash_cols = part_n_hash_cols
         self.vocab_start_idx = sum(self.head_sizes[:head_start])
-        self.vocab_end_idx = sum(self.head_sizes[:head_start + part_n_hash_cols])
+        self.vocab_end_idx = sum(self.head_sizes[: head_start + part_n_hash_cols])
         # 消费接口: prepare 代码通过 lookup 形状推导输出宽度
         self.is_ssd = True
 
     def extra_repr(self) -> str:
-        return (f"ssd rows={self.num_embeddings}, dim={self.dim}, "
-                f"cols={self.head_start}..{self.head_start + self.part_n_hash_cols}")
+        return (
+            f"ssd rows={self.num_embeddings}, dim={self.dim}, "
+            f"cols={self.head_start}..{self.head_start + self.part_n_hash_cols}"
+        )
 
     def forward(self, indices: torch.Tensor) -> torch.Tensor:
         raise RuntimeError(
             "AscendSSDEngramEmbedding produces rows via the shared SSD runtime; "
-            "the eager forward path must route through the model's prepare_engram")
+            "the eager forward path must route through the model's prepare_engram"
+        )

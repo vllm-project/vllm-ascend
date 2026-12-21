@@ -12,21 +12,35 @@ import vllm_ascend.ops  # noqa: F401  # Register ops before Engram imports devic
 from vllm_ascend.models.deepseek_v41.engram.ssd import unified_runtime as runtime_mod
 
 
-@pytest.mark.parametrize(("peers", "rank", "tp_size", "group_supplied", "drain_fails"), [
-    (1, 0, 1, False, False), (1, 0, 2, True, False), (4, 0, 2, True, False), (4, 3, 2, True, False),
-    pytest.param(1, 0, 1, False, True, id="undrained-reader-at-startup"),
-])
+@pytest.mark.parametrize(
+    ("peers", "rank", "tp_size", "group_supplied", "drain_fails"),
+    [
+        (1, 0, 1, False, False),
+        (1, 0, 2, True, False),
+        (4, 0, 2, True, False),
+        (4, 3, 2, True, False),
+        pytest.param(1, 0, 1, False, True, id="undrained-reader-at-startup"),
+    ],
+)
 def test_one_directory_and_reader_per_tp_position(monkeypatch, peers, rank, tp_size, group_supplied, drain_fails):
     group = SimpleNamespace(world_size=peers, rank_in_group=rank, cpu_group=object()) if group_supplied else None
     startup_group = group if peers > 1 else None
     tp_rank = tp_size - 1
     cfg = SimpleNamespace(
         shared_layout=Mock(return_value=Mock(window_rows=2, participants=peers, resident_bytes=1024)),
-        io_cpus_for_rank=Mock(return_value=[]), table_paths=["rows.bin"], threads_per_disk=2,
-        queue_depth=2, io_setup_events=4, total_host_budget_bytes=8 << 20,
-        prefill_lookahead=False, force_full_read=False)
-    layers = [SimpleNamespace(layer_id=l, packed_global_base=b, logical_rows=8, codes_dtype="I8")
-              for l, b in ((1, 0), (14, 8))]
+        io_cpus_for_rank=Mock(return_value=[]),
+        table_paths=["rows.bin"],
+        threads_per_disk=2,
+        queue_depth=2,
+        io_setup_events=4,
+        total_host_budget_bytes=8 << 20,
+        prefill_lookahead=False,
+        force_full_read=False,
+    )
+    layers = [
+        SimpleNamespace(layer_id=layer_id, packed_global_base=b, logical_rows=8, codes_dtype="I8")
+        for layer_id, b in ((1, 0), (14, 8))
+    ]
     bounds = [(0, 8), (8, 16)]
     manifest = SimpleNamespace(specs=layers, row_bytes=288, intervals=lambda: bounds)
     directory, planes, engine = Mock(rank=rank, capacity=12), Mock(), Mock()
@@ -43,9 +57,18 @@ def test_one_directory_and_reader_per_tp_position(monkeypatch, peers, rank, tp_s
     monkeypatch.setattr(runtime_mod.dist, "get_global_rank", Mock(return_value=0))
     monkeypatch.setattr(runtime_mod.dist, "broadcast_object_list", broadcast)
 
-    kwargs = dict(device="cpu", num_layers=2, total_hash_cols=tp_size, col_count=1,
-        col_start=tp_rank, max_tokens=2, tp_size=tp_size, local_rank=rank * tp_size + tp_rank,
-        local_world_size=peers * tp_size, group=group)
+    kwargs = dict(
+        device="cpu",
+        num_layers=2,
+        total_hash_cols=tp_size,
+        col_count=1,
+        col_start=tp_rank,
+        max_tokens=2,
+        tp_size=tp_size,
+        local_rank=rank * tp_size + tp_rank,
+        local_world_size=peers * tp_size,
+        group=group,
+    )
     if drain_fails:
         monkeypatch.setattr(torch.npu, "current_device", Mock(side_effect=RuntimeError("producer setup failed")))
         directory.close.side_effect = RuntimeError("reader has not drained")
@@ -82,9 +105,14 @@ def test_short_rank_joins_every_remote_window(monkeypatch, local_count):
     rt.planes = SimpleNamespace(codes=None, scales=None)
     rt._stream = Mock()
     host_slots = torch.empty((2, 2), dtype=torch.int32)
-    rt._banks = [SimpleNamespace(host_rows=torch.arange(2 * local_count, dtype=torch.int32),
-                                 slots=torch.empty_like(host_slots), host_slots=host_slots,
-                                 slot_arrays=host_slots.numpy())]
+    rt._banks = [
+        SimpleNamespace(
+            host_rows=torch.arange(2 * local_count, dtype=torch.int32),
+            slots=torch.empty_like(host_slots),
+            host_slots=host_slots,
+            slot_arrays=host_slots.numpy(),
+        )
+    ]
     monkeypatch.setattr(torch.npu, "Event", Mock)
     monkeypatch.setattr(torch.npu, "stream", lambda _: nullcontext())
     gather = Mock()
@@ -111,7 +139,7 @@ def test_short_rank_joins_every_remote_window(monkeypatch, local_count):
     rt.directory.publish.side_effect = publish
     outputs = {layer: torch.empty((local_count, 256)) for layer in rt.layer_ids}
     assert rt._produce(0, local_count, outputs, None, ready, None, False, False)
-    assert posts == [(l, w, max(0, min(2, local_count - 2 * w))) for l in (0, 1) for w in range(3)]
+    assert posts == [(layer_id, w, max(0, min(2, local_count - 2 * w))) for layer_id in (0, 1) for w in range(3)]
     assert gather.call_count == 2 * ((local_count + 1) // 2)
     assert rt.directory.retire.call_count == 6
     assert all(future.done() for future in ready)
@@ -133,8 +161,11 @@ def test_prefetch_hit_joins_demand_and_optional_empty_round(monkeypatch):
     rt = object.__new__(runtime_mod.UnifiedEngramSSDRuntime)
     rt._active = rt._staging = rt._empty_spec = None
     rt._banks = [SimpleNamespace(reader_done=None), SimpleNamespace(reader_done=None)]
-    pending = SimpleNamespace(key=("request", 9), lookup=Mock(bank=1),
-                              inputs={"engram_lookups": {1: Mock(), 14: Mock()}, "engram_mask": Mock()})
+    pending = SimpleNamespace(
+        key=("request", 9),
+        lookup=Mock(bank=1),
+        inputs={"engram_lookups": {1: Mock(), 14: Mock()}, "engram_mask": Mock()},
+    )
     rt._pending = pending
     demand, empty_spec = Mock(), Mock()
     demand.producer.result.return_value = True  # Another rank predicted the next chunk.

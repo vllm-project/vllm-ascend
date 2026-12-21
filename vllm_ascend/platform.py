@@ -2682,8 +2682,10 @@ def _validate_engram_config(vllm_config: VllmConfig) -> None:
         raise ValueError("Ascend Engram requires DCP=1 outside supported producer configurations.")
     load_format = vllm_config.load_config.load_format
     if load_format not in ("auto", "safetensors", "rfork", "dummy", "ascend_engram_ssd"):
-        raise ValueError("Ascend Engram requires indexed safetensors (auto/safetensors/rfork), "
-                         "the SSD offload loader (ascend_engram_ssd), or dummy weights.")
+        raise ValueError(
+            "Ascend Engram requires indexed safetensors (auto/safetensors/rfork), "
+            "the SSD offload loader (ascend_engram_ssd), or dummy weights."
+        )
 
 
 def _validate_parallel_config(vllm_config: VllmConfig) -> None:

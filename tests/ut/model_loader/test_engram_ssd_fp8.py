@@ -4,8 +4,8 @@ import importlib.util
 import json
 import struct
 import sys
-from types import SimpleNamespace
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -119,6 +119,7 @@ def test_legacy_expanded_fp8_manifest_rejected(tmp_path):
     with pytest.raises(SSDManifestError, match="format"):
         SSDManifest.load(path, layout, result["table_paths"])
 
+
 @pytest.mark.parametrize("bad", ["missing", "negative_base", "duplicate"])
 def test_manifest_layer_coverage_and_offsets(tmp_path, bad):
     make_checkpoint(tmp_path / "model", "I8")
@@ -136,6 +137,7 @@ def test_manifest_layer_coverage_and_offsets(tmp_path, bad):
     path.write_text(json.dumps(raw))
     with pytest.raises(SSDManifestError):
         SSDManifest.load(path, {"version": raw["version"], "layers": layers}, result["table_paths"])
+
 
 def test_explicit_unpadded_slice_rejected_before_reader_start(tmp_path):
     make_checkpoint(tmp_path / "model", "I8")
@@ -188,8 +190,8 @@ def test_incomplete_manifest_recovers_with_one_table_budget(tmp_path, monkeypatc
     result = prepare_artifact(model, target, {1: len(codes)})
     table = Path(result["table_paths"][0])
     rows = np.fromfile(table, np.uint8).reshape(-1, 264)
-    np.testing.assert_array_equal(rows[:len(codes)], np.concatenate((codes, scales), axis=1))
-    assert not rows[len(codes):].any()
+    np.testing.assert_array_equal(rows[: len(codes)], np.concatenate((codes, scales), axis=1))
+    assert not rows[len(codes) :].any()
     monkeypatch.setattr(artifact, "_write_table", lambda *args: pytest.fail("committed table was rebuilt"))
     assert prepare_artifact(model, target, {1: len(codes)}) == result
 

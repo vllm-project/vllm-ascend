@@ -116,8 +116,11 @@ def init_ascend_model_parallel(
     shared_ssd = getattr(ssd_config, "enabled", False) is True
     if engram_config is not None and (
         global_pcp_size > 1
-        or ((engram_config.dp_shared_memory or shared_ssd) and global_dp_size > 1
-            and vllm_parallel_state.get_engram_dp_group() is None)
+        or (
+            (engram_config.dp_shared_memory or shared_ssd)
+            and global_dp_size > 1
+            and vllm_parallel_state.get_engram_dp_group() is None
+        )
     ):
         # PCP > 1 requires the deferred group to be unset; PCP == 1 checks
         # this in the condition above. Upstream owns its getter and teardown.

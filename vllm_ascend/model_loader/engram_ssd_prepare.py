@@ -16,8 +16,10 @@ def validate_deployment(vc, engram):
         raise ValueError("Engram SSD requires PP=1 without microbatching or sleep mode")
     if getattr(parallel, "enable_eplb", False) or getattr(parallel, "enable_elastic_ep", False):
         raise ValueError("Engram SSD does not support EPLB or elastic EP")
-    if (getattr(parallel, "nnodes", 1) != 1 or
-            getattr(parallel, "data_parallel_size_local", parallel.data_parallel_size) != parallel.data_parallel_size):
+    if (
+        getattr(parallel, "nnodes", 1) != 1
+        or getattr(parallel, "data_parallel_size_local", parallel.data_parallel_size) != parallel.data_parallel_size
+    ):
         raise ValueError("Engram SSD requires all DP and PCP workers on the same node")
     if not engram or not engram.cpu_offload or engram.embedding_across_dp or engram.use_thp or engram.disk_offload:
         raise ValueError("Engram SSD requires CPU offload without embedding_across_dp, use_thp or disk_offload")
@@ -45,10 +47,14 @@ def prepare_ssd_config(vllm_config) -> None:
         raise ValueError("engram_ssd.path must be a nonempty SSD directory")
     if options.get("enabled", True) is not True:
         raise ValueError("engram_ssd.path enables SSD offload; remove path to disable it")
-    if options.keys() & {"manifest", "artifact_version", "table_paths", "total_host_budget_bytes", "cache_payload_bytes"}:
-        raise ValueError(
-            "Use engram_ssd.path with host_memory_bytes, or the explicit artifact/per-TP fields, not both"
-        )
+    if options.keys() & {
+        "manifest",
+        "artifact_version",
+        "table_paths",
+        "total_host_budget_bytes",
+        "cache_payload_bytes",
+    }:
+        raise ValueError("Use engram_ssd.path with host_memory_bytes, or the explicit artifact/per-TP fields, not both")
     model = vllm_config.model_config
     parallel = vllm_config.parallel_config
     if model.architecture != "DeepseekV41ForCausalLM":
@@ -80,12 +86,14 @@ def prepare_ssd_config(vllm_config) -> None:
         meminfo = Path("/proc/meminfo").read_text()
     except OSError:
         meminfo = ""
-    available = next((int(line.split()[1]) * 1024 for line in meminfo.splitlines()
-                      if line.startswith("MemAvailable:")), None)
+    available = next(
+        (int(line.split()[1]) * 1024 for line in meminfo.splitlines() if line.startswith("MemAvailable:")), None
+    )
 
     def layout_for(row_bytes, io=None):
-        layout = shared_cache_layout(cfg, row_bytes, participants=peers, rank_query_rows=query,
-                                     prefetch_query_rows=prefetch, io=io)
+        layout = shared_cache_layout(
+            cfg, row_bytes, participants=peers, rank_query_rows=query, prefetch_query_rows=prefetch, io=io
+        )
         if available is not None and groups * layout.peak_bytes > available:
             raise ValueError("Insufficient host DDR for the shared Engram SSD layout")
         return layout
@@ -98,8 +106,16 @@ def prepare_ssd_config(vllm_config) -> None:
     logger.info(
         "Engram SSD shared_wait_all: node budget=%d, estimated=%d bytes; TP groups=%d, per-group layout=%s; "
         "resident rows cover up to %.2f%% of tables; threads/disk=%d QD=%d AIO events=%d force_full_read=%s table=%s",
-        budget, groups * layout.peak_bytes, groups, layout, 100 * covered_rows / sum(rows), settings["threads_per_disk"],
-        settings["queue_depth"], settings["io_setup_events"], cfg.force_full_read, artifact["table_paths"][0],
+        budget,
+        groups * layout.peak_bytes,
+        groups,
+        layout,
+        100 * covered_rows / sum(rows),
+        settings["threads_per_disk"],
+        settings["queue_depth"],
+        settings["io_setup_events"],
+        cfg.force_full_read,
+        artifact["table_paths"][0],
     )
     options.pop("cache_mode", None)
     # Publish config only after successful preparation, leaving failures retryable.

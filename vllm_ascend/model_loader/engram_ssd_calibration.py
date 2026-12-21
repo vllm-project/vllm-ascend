@@ -70,8 +70,14 @@ def choose_shared(results, expected_rows=None):
     eligible = (r for r in results if r["measurements"]["prefill"]["fill_ms"] <= limit)
     if results[0]["measurements"]["decode"].get("rows_per_layer") == 0:
         return min(eligible, key=lambda r: r["measurements"]["prefill"]["fill_ms"])["settings"]
-    return min(eligible, key=lambda r: (r["measurements"]["decode"]["fill_ms"],
-                                        r["settings"]["threads_per_disk"], r["settings"]["queue_depth"]))["settings"]
+    return min(
+        eligible,
+        key=lambda r: (
+            r["measurements"]["decode"]["fill_ms"],
+            r["settings"]["threads_per_disk"],
+            r["settings"]["queue_depth"],
+        ),
+    )["settings"]
 
 
 def select_persistent(root, identity, choices, measure_all):
@@ -108,7 +114,7 @@ def resolve_io(config, root, artifact, manual, hash_columns, layout_for):
 
     manifest = json.loads(Path(artifact["manifest"]).read_text())
     row_bytes = _packed_row_bytes(manifest["sources"])
-    if _MANUAL <= manual.keys():
+    if manual.keys() >= _MANUAL:
         return manual | reader_io(manual), layout_for(row_bytes)
     groups = config.parallel_config.tensor_parallel_size
     table = artifact["table_paths"][0]
@@ -132,7 +138,7 @@ def resolve_io(config, root, artifact, manual, hash_columns, layout_for):
             layout = layout_for(row_bytes, io)
         except ValueError:
             continue
-        for cpus in ([explicit] if explicit is not None else shared_cpu_choices(topo, count)):
+        for cpus in [explicit] if explicit is not None else shared_cpu_choices(topo, count):
             choices.append(dict(io, io_cpu_list=cpus))
             layouts.append(layout)
     if not choices:
@@ -143,12 +149,23 @@ def resolve_io(config, root, artifact, manual, hash_columns, layout_for):
     # Compare identical reads within a single shared fill, even when a small DDR budget splits a chunk.
     limit = peers * min(layout.window_rows for layout in layouts)
     rows = {shape: min(count, limit) for shape, count in demand.items()}
-    identity = dict(revision=2, requested_rows_per_layer=demand,
-                    probe_sha256=hashlib.sha256(Path(__file__).with_name("engram_ssd_probe.py").read_bytes()).hexdigest(),
-                    topology=topo, artifact_version=artifact["artifact_version"],
-                    table_inode=manifest["table_inode"], table_ctime_ns=manifest["table_ctime_ns"],
-                    sizes=sizes, bases=bases, row_bytes=row_bytes, regular_slots=capacity, groups=groups, peers=peers,
-                    rows_per_layer=rows, prefill_limit_ratio=1.25)
+    identity = dict(
+        revision=2,
+        requested_rows_per_layer=demand,
+        probe_sha256=hashlib.sha256(Path(__file__).with_name("engram_ssd_probe.py").read_bytes()).hexdigest(),
+        topology=topo,
+        artifact_version=artifact["artifact_version"],
+        table_inode=manifest["table_inode"],
+        table_ctime_ns=manifest["table_ctime_ns"],
+        sizes=sizes,
+        bases=bases,
+        row_bytes=row_bytes,
+        regular_slots=capacity,
+        groups=groups,
+        peers=peers,
+        rows_per_layer=rows,
+        prefill_limit_ratio=1.25,
+    )
 
     def measure_all(settings):
         return measure_shared_candidates(table, sizes, bases, row_bytes, groups, rows, capacity, settings)

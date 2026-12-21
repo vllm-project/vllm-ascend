@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU checks for physical O_DIRECT row reads in the packaged library."""
+
 import gc
 import importlib.util
 import os
@@ -34,17 +35,20 @@ class TestPhysicalReader(unittest.TestCase):
                         paths.append(path)
                     codes = np.zeros((8, 256), np.uint8)
                     scales = np.zeros((8, width - 256), np.uint8)
-                    with engine.SSDFillEngine(paths, layer_rows=[32, 32], layer_bases=[0, 64],
-                                              threads_per_disk=3, qd=2, row_bytes=width) as reader:
+                    with engine.SSDFillEngine(
+                        paths, layer_rows=[32, 32], layer_bases=[0, 64], threads_per_disk=3, qd=2, row_bytes=width
+                    ) as reader:
                         for path in paths:
-                            fds = [int(p.name) for p in Path("/proc/self/fd").iterdir()
-                                   if p.resolve() == path]
+                            fds = [int(p.name) for p in Path("/proc/self/fd").iterdir() if p.resolve() == path]
                             self.assertEqual(len(fds), 3)
                             for offset, fd in enumerate(fds, 1):
                                 os.lseek(fd, offset, os.SEEK_SET)
                             self.assertEqual([os.lseek(fd, 0, os.SEEK_CUR) for fd in fds], [1, 2, 3])
-                        for layer, row_ids in [(1, [79, 64, 78, 95, 79]), (0, [15, 0, 14, 31, 15]),
-                                               (None, [0, 95, 78, 14, 79])]:
+                        for layer, row_ids in [
+                            (1, [79, 64, 78, 95, 79]),
+                            (0, [15, 0, 14, 31, 15]),
+                            (None, [0, 95, 78, 14, 79]),
+                        ]:
                             ids = np.array(row_ids, np.uint64)
                             slots = np.array([4, 7, 0, 3, 1], np.int32)
                             reader.fill(ids, slots, codes, scales, layer=layer)
@@ -52,11 +56,17 @@ class TestPhysicalReader(unittest.TestCase):
                             np.testing.assert_array_equal(scales[slots], packed[ids, 256:])
                             self.assertEqual(reader.stats()["ge_events"], len(ids))
                             self.assertEqual(reader.stats()["rows"], len(ids))
-                        for layer, ids, slots in [(1, [0], [0]), (0, [64], [0]), (0, [32], [0]),
-                                                  (1, [95, 64], [0, -1]), (1, [95], [8])]:
+                        for layer, ids, slots in [
+                            (1, [0], [0]),
+                            (0, [64], [0]),
+                            (0, [32], [0]),
+                            (1, [95, 64], [0, -1]),
+                            (1, [95], [8]),
+                        ]:
                             with self.assertRaises(engine.SSDReadError):
-                                reader.fill(np.array(ids, np.uint64), np.array(slots, np.int32),
-                                            codes, scales, layer=layer)
+                                reader.fill(
+                                    np.array(ids, np.uint64), np.array(slots, np.int32), codes, scales, layer=layer
+                                )
 
                     self.assertFalse(any(fd.resolve() in paths for fd in Path("/proc/self/fd").iterdir()))
 
@@ -115,8 +125,9 @@ class TestPhysicalReader(unittest.TestCase):
                 path.write_bytes(raw + bytes(-len(raw) % 4096))
             codes = np.zeros((4, 256), np.uint8)
             scales = np.zeros((4, 32), np.uint8)
-            with engine.SSDFillEngine(paths, layer_bases=[16, 64], layer_rows=[16, 32],
-                                      threads_per_disk=1, qd=2) as reader:
+            with engine.SSDFillEngine(
+                paths, layer_bases=[16, 64], layer_rows=[16, 32], threads_per_disk=1, qd=2
+            ) as reader:
                 ids = np.array([16, 64, 31, 95], np.uint64)
                 reader.fill(ids, np.arange(4, dtype=np.int32), codes, scales)
                 np.testing.assert_array_equal(codes[:, 0], [16, 64, 31, 95])
@@ -128,11 +139,13 @@ class TestPhysicalReader(unittest.TestCase):
             path.write_bytes(bytes([51]) * 4096)
             codes = np.full((4, 256), 17, np.uint8)
             scales = np.full((4, 32), 17, np.uint8)
-            with engine.SSDFillEngine([str(path)], layer_rows=[64], layer_bases=[0],
-                                      threads_per_disk=2, qd=4) as reader:
+            with engine.SSDFillEngine(
+                [str(path)], layer_rows=[64], layer_bases=[0], threads_per_disk=2, qd=4
+            ) as reader:
                 with self.assertRaises(engine.SSDReadError):
-                    reader.fill(np.array([14, 0, 30, 63], np.uint64), np.arange(4, dtype=np.int32),
-                                codes, scales, layer=0)
+                    reader.fill(
+                        np.array([14, 0, 30, 63], np.uint64), np.arange(4, dtype=np.int32), codes, scales, layer=0
+                    )
                 self.assertGreater(reader.stats()["fails"], 0)
                 self.assertTrue((codes[[0, 2, 3]] == 17).all())
                 path.write_bytes(bytes([72]) * 20480)

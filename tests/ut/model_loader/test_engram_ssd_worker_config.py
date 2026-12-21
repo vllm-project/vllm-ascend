@@ -56,7 +56,9 @@ def launch_config(dp=1, pcp=8, tp=1):
 @pytest.mark.parametrize(("dp", "pcp", "tp"), [(1, 1, 1), (1, 8, 1), (8, 1, 1), (2, 2, 2)])
 def test_preparation_keeps_group_budget_and_does_not_repeat_packing(tmp_path, dp, pcp, tp):
     vc = launch_config(dp, pcp, tp)
-    vc.additional_config["engram_ssd"].update(path=str(tmp_path), io_cpu_list=[], threads_per_disk=2, queue_depth=1024, force_full_read=True)
+    vc.additional_config["engram_ssd"].update(
+        path=str(tmp_path), io_cpu_list=[], threads_per_disk=2, queue_depth=1024, force_full_read=True
+    )
     manifest = tmp_path / "manifest.json"
     manifest.write_text(json.dumps({"sources": [{"weight": {"dtype": "I8"}}] * 2}))
     artifact = dict(manifest=str(manifest), artifact_version="example", table_paths=["/ssd/table.bin"])

@@ -33,13 +33,17 @@ def test_separate_and_mixed_shards_skip_before_read(tmp_path, monkeypatch):
         def __init__(self, path, **kw):
             assert Path(path).stem != "pure"
             self.shard = original(path, **kw)
+
         def __enter__(self):
             self.shard.__enter__()
             return self
+
         def __exit__(self, *exc):
             return self.shard.__exit__(*exc)
+
         def keys(self):
             return self.shard.keys()
+
         def get_tensor(self, key):
             assert key not in pure + mixed
             return self.shard.get_tensor(key)
@@ -49,7 +53,9 @@ def test_separate_and_mixed_shards_skip_before_read(tmp_path, monkeypatch):
     assert set(dict(obj._get_weights_iterator(source))) == {"test.model.norm", "test.model.layers.14.engram.gate"}
     loader.assert_external_tables_complete(str(tmp_path), [1, 14])
     # A second load of the same model after an incomplete checkpoint must not reuse its first ledger.
-    monkeypatch.setattr(obj, "_prepare_weights", lambda *a: (str(tmp_path), [str(tmp_path / "ordinary.safetensors")], True, index))
+    monkeypatch.setattr(
+        obj, "_prepare_weights", lambda *a: (str(tmp_path), [str(tmp_path / "ordinary.safetensors")], True, index)
+    )
     list(obj._get_weights_iterator(source))
     with pytest.raises(RuntimeError):
         loader.assert_external_tables_complete(str(tmp_path), [1, 14])

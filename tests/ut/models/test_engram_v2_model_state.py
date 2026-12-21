@@ -952,8 +952,14 @@ def test_ssd_layer_events_use_masked_pcp_rows_and_persistent_outputs(runtime, mo
     ids = torch.tensor([3, 999, 5, 6, -1])
     rows = torch.tensor([3, 4, 1])
     result = model.prepare_engram_inputs(
-        ids, torch.arange(5), 6, torch.zeros(2, 2, dtype=torch.int32),
-        torch.tensor([0, 2, 4]), token_indices=rows, cg_mode=mode, valid_token_count=torch.tensor([4]),
+        ids,
+        torch.arange(5),
+        6,
+        torch.zeros(2, 2, dtype=torch.int32),
+        torch.tensor([0, 2, 4]),
+        token_indices=rows,
+        cg_mode=mode,
+        valid_token_count=torch.tensor([4]),
     )
     args = ssd.prepare.call_args
     assert args.args[0].tolist() == all_hashes.index_select(0, rows).tolist()
@@ -1001,8 +1007,15 @@ def test_idle_ssd_publishes_empty_rows_and_layer_events(runtime, layerwise, skip
     events = {layer: torch.npu.Event() for layer in layers}
     mask_event = torch.npu.Event()
     outputs, keep = model.prepare_engram(
-        torch.tensor([1]), torch.tensor([0]), force_dummy=True, output_buffers=targets, ready_events=events,
-        output_tokens=3, mask_output_buffer=mask, mask_ready_event=mask_event, skip_layerwise=skip,
+        torch.tensor([1]),
+        torch.tensor([0]),
+        force_dummy=True,
+        output_buffers=targets,
+        ready_events=events,
+        output_tokens=3,
+        mask_output_buffer=mask,
+        mask_ready_event=mask_event,
+        skip_layerwise=skip,
     )
     ssd.prepare_idle.assert_called_once_with()
     ssd.prepare.assert_not_called()
@@ -1029,8 +1042,9 @@ def test_failed_ssd_prefill_drains_and_falls_back(monkeypatch):
 
     model = make_model()
     model.engram_hash = Mock(lookback_depth=3, return_value=torch.zeros((2, 2, 4), dtype=torch.int32))
-    chunk = SimpleNamespace(key=(1, 2, 0, 2, 0), token_history=torch.tensor([5, 6]),
-                            segments=[slice(0, 2)], padded_tokens=2)
+    chunk = SimpleNamespace(
+        key=(1, 2, 0, 2, 0), token_history=torch.tensor([5, 6]), segments=[slice(0, 2)], padded_tokens=2
+    )
     calls = Mock()
     model._engram_prepare_stream = calls.stream
     model.engram_ssd_runtime = calls.runtime

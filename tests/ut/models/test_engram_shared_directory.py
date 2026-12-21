@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU contracts for the process-shared Engram directory and physical reader."""
+
 import multiprocessing as mp
 import os
 import threading
@@ -20,8 +21,13 @@ from vllm_ascend.models.deepseek_v41.engram.ssd.shared_directory import SharedDi
 
 def _layout(peers=2):
     window, regular, banks = 96, 64, 2
-    return SimpleNamespace(window_rows=window, banks=banks, participants=peers, regular_slots=regular,
-                           capacity=regular + 2 * banks * peers * window)
+    return SimpleNamespace(
+        window_rows=window,
+        banks=banks,
+        participants=peers,
+        regular_slots=regular,
+        capacity=regular + 2 * banks * peers * window,
+    )
 
 
 @pytest.mark.parametrize("row_bytes", [264, 288])
@@ -38,8 +44,10 @@ def test_native_reader_completes_each_layer_without_python_fill(tmp_path, row_by
         packed[base:].tofile(paths[1])
     codes = np.zeros((layout.capacity, 256), np.uint8)
     scales = np.zeros((layout.capacity, row_bytes - 256), np.uint8)
-    with SSDFillEngine(paths, layer_rows=[size, size], layer_bases=[0, base], row_bytes=row_bytes,
-                       threads_per_disk=2, qd=2, io_nr=4) as engine:
+    with SSDFillEngine(
+        paths, layer_rows=[size, size], layer_bases=[0, base], row_bytes=row_bytes, threads_per_disk=2, qd=2, io_nr=4
+    ) as engine:
+
         def unexpected_fill(*args):
             raise AssertionError("per-window Python fill invoked")
 
@@ -83,8 +91,7 @@ def table(tmp_path):
 
 
 def _open_engine(table):
-    return SSDFillEngine([table], layer_rows=[1000, 1000], layer_bases=[0, 1000],
-                         threads_per_disk=2, qd=4, io_nr=8)
+    return SSDFillEngine([table], layer_rows=[1000, 1000], layer_bases=[0, 1000], threads_per_disk=2, qd=4, io_nr=8)
 
 
 @pytest.mark.parametrize("short_read", [False, True])
@@ -153,8 +160,9 @@ def _worker(rank, directory, scenario, results, start_second, second_fill):
 
         def reserve(bank, layer, step, values, full=False, window=0):
             rows = np.asarray(values, dtype=np.int32)
-            return shared.reserve(bank, layer, step, rows, np.empty_like(rows),
-                                  channel=bank, window=window, force_full_reads=full)
+            return shared.reserve(
+                bank, layer, step, rows, np.empty_like(rows), channel=bank, window=window, force_full_reads=full
+            )
 
         first = reserve(0, 0, 1, [11, 11, 12, -1], window=int(scenario == "mismatch" and rank == 1))
         if scenario != "success":
@@ -205,7 +213,9 @@ def _worker(rank, directory, scenario, results, start_second, second_fill):
         results.put(traceback.format_exc())
 
 
-@pytest.mark.parametrize("scenario", ["success", "io_failure", "mismatch", "owner_exit", "missing_peer", "attach_mismatch"])
+@pytest.mark.parametrize(
+    "scenario", ["success", "io_failure", "mismatch", "owner_exit", "missing_peer", "attach_mismatch"]
+)
 def test_independent_workers_share_wait_all_directory(tmp_path, table, scenario):
     np.memmap(tmp_path / "codes", mode="w+", dtype=np.uint8, shape=(_layout().capacity, 256)).flush()
     ctx = mp.get_context("spawn")
@@ -233,8 +243,9 @@ def test_missing_reader_timeout_and_stale_generation(table):
         shared = SharedDirectory(layout, [(0, 1000), (1000, 2000)], timeout_s=0.25)
         if start_reader:
             engine = _open_engine(table)
-            shared.start_reader(engine, np.empty((layout.capacity, 256), np.uint8),
-                                np.empty((layout.capacity, 32), np.uint8))
+            shared.start_reader(
+                engine, np.empty((layout.capacity, 256), np.uint8), np.empty((layout.capacity, 32), np.uint8)
+            )
         lease = shared.reserve(0, 0, 1, rows, np.empty_like(rows))
         if start_reader:
             shared.publish(lease)
@@ -260,8 +271,9 @@ def test_close_keeps_backing_until_reader_exits(table, monkeypatch):
 
     monkeypatch.setattr(shared._lib, "sd_serve", delayed_serve)
     with _open_engine(table) as engine:
-        shared.start_reader(engine, np.empty((layout.capacity, 256), np.uint8),
-                            np.empty((layout.capacity, 32), np.uint8))
+        shared.start_reader(
+            engine, np.empty((layout.capacity, 256), np.uint8), np.empty((layout.capacity, 32), np.uint8)
+        )
         rows = np.array([15], np.int32)
         lease = shared.reserve(0, 0, 1, rows, np.empty_like(rows))
         try:

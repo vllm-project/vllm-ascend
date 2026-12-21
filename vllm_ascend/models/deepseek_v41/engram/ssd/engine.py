@@ -77,8 +77,18 @@ def _bind(lib: ctypes.CDLL) -> ctypes.CDLL:
     ids = np.ctypeslib.ndpointer(np.uint64, flags="C_CONTIGUOUS")
     slots = np.ctypeslib.ndpointer(np.int32, flags="C_CONTIGUOUS")
     lib.ssdf_open_files.restype = pointer
-    lib.ssdf_open_files.argtypes = [ctypes.POINTER(ctypes.c_char_p), integer, ids, integer,
-                                    integer, integer, integer, slots, integer, error]
+    lib.ssdf_open_files.argtypes = [
+        ctypes.POINTER(ctypes.c_char_p),
+        integer,
+        ids,
+        integer,
+        integer,
+        integer,
+        integer,
+        slots,
+        integer,
+        error,
+    ]
     fill_args = [ids, slots, count, pointer, pointer, count, ctypes.POINTER(ctypes.c_double), error]
     lib.ssdf_fill.argtypes = [pointer, *fill_args]
     lib.ssdf_fill_layer.argtypes = [pointer, integer, *fill_args]
@@ -106,17 +116,19 @@ def load_native() -> ctypes.CDLL:
         # engine.py lives at vllm_ascend/models/deepseek_v41/engram/ssd/.
         package_root = _HERE.parents[3]
         candidates = [
-            package_root / _LIB_NAME,        # wheel/develop install convention
-            _NATIVE_DIR / _LIB_NAME,         # source-tree fallback
+            package_root / _LIB_NAME,  # wheel/develop install convention
+            _NATIVE_DIR / _LIB_NAME,  # source-tree fallback
         ]
         for path in candidates:
             if path.exists():
                 _LIB = _bind(ctypes.CDLL(str(path)))
                 return _LIB
         raise SSDEngineError(
-            6, f"{_LIB_NAME} not found (looked in {package_root} and {_NATIVE_DIR}); "
-               f"build vllm_ascend with COMPILE_CUSTOM_KERNELS=1 so the "
-               f"engram_ssd_c target is packaged")
+            6,
+            f"{_LIB_NAME} not found (looked in {package_root} and {_NATIVE_DIR}); "
+            f"build vllm_ascend with COMPILE_CUSTOM_KERNELS=1 so the "
+            f"engram_ssd_c target is packaged",
+        )
 
 
 class SSDFillEngine:
@@ -137,11 +149,19 @@ class SSDFillEngine:
             pinning.
     """
 
-    def __init__(self, table_paths: list[str], *, layer_rows: list[int],
-                 layer_bases: list[int], threads_per_disk: int = 16,
-                 qd: int = 1024, io_nr: int | None = None,
-                 cpu_base: int = -1, cpu_base_second: int | None = None,
-                 row_bytes: int = 288):
+    def __init__(
+        self,
+        table_paths: list[str],
+        *,
+        layer_rows: list[int],
+        layer_bases: list[int],
+        threads_per_disk: int = 16,
+        qd: int = 1024,
+        io_nr: int | None = None,
+        cpu_base: int = -1,
+        cpu_base_second: int | None = None,
+        row_bytes: int = 288,
+    ):
         self._lock = threading.RLock()
         if len(layer_rows) != len(layer_bases) or not layer_rows:
             raise SSDInputError(1, f"layer_rows/bases mismatch: {layer_rows} vs {layer_bases}")
@@ -166,8 +186,18 @@ class SSDFillEngine:
         self._owner_pid = os.getpid()
         self._lib = load_native()
         err = _CError()
-        self._h = self._lib.ssdf_open_files(paths, len(paths), np.asarray(bounds, np.uint64), len(layer_rows),
-                                            threads_per_disk, qd, io_nr, cpu, row_bytes, ctypes.byref(err))
+        self._h = self._lib.ssdf_open_files(
+            paths,
+            len(paths),
+            np.asarray(bounds, np.uint64),
+            len(layer_rows),
+            threads_per_disk,
+            qd,
+            io_nr,
+            cpu,
+            row_bytes,
+            ctypes.byref(err),
+        )
         if not self._h:
             raise SSDEngineError(err.code, err.detail.decode(errors="replace"))
 
@@ -179,8 +209,9 @@ class SSDFillEngine:
         if rc:
             raise OSError(rc, f"Cannot bind Engram SSD workers to CPUs {cpus}")
 
-    def fill(self, ids: np.ndarray, slots: np.ndarray,
-             codes: np.ndarray, scales: np.ndarray, *, layer: int | None = None) -> dict[str, Any]:
+    def fill(
+        self, ids: np.ndarray, slots: np.ndarray, codes: np.ndarray, scales: np.ndarray, *, layer: int | None = None
+    ) -> dict[str, Any]:
         """Read miss rows and scatter into payload planes.
 
         ``ids`` are packed global row ids (uint64); ``slots`` the target DDR
@@ -222,12 +253,24 @@ class SSDFillEngine:
             return self._h, codes.ctypes.data, scales.ctypes.data, codes.shape[0]
 
     def _validate_planes(self, codes, scales):
-        if (codes.ndim != 2 or codes.dtype != np.uint8 or codes.shape[1] != 256
-                or not codes.flags["C_CONTIGUOUS"] or not codes.flags["WRITEABLE"]):
+        if (
+            codes.ndim != 2
+            or codes.dtype != np.uint8
+            or codes.shape[1] != 256
+            or not codes.flags["C_CONTIGUOUS"]
+            or not codes.flags["WRITEABLE"]
+        ):
             raise SSDInputError(1, f"codes must be writable uint8[cap,256], got {codes.shape} {codes.dtype}")
-        if (scales.ndim != 2 or scales.dtype != np.uint8 or scales.shape[1] != self.scale_bytes
-                or not scales.flags["C_CONTIGUOUS"] or not scales.flags["WRITEABLE"]):
-            raise SSDInputError(1, f"scales must be writable uint8[cap,{self.scale_bytes}], got {scales.shape} {scales.dtype}")
+        if (
+            scales.ndim != 2
+            or scales.dtype != np.uint8
+            or scales.shape[1] != self.scale_bytes
+            or not scales.flags["C_CONTIGUOUS"]
+            or not scales.flags["WRITEABLE"]
+        ):
+            raise SSDInputError(
+                1, f"scales must be writable uint8[cap,{self.scale_bytes}], got {scales.shape} {scales.dtype}"
+            )
         if codes.shape[0] != scales.shape[0]:
             raise SSDInputError(1, f"plane capacity mismatch: {codes.shape[0]} vs {scales.shape[0]}")
 
@@ -239,8 +282,18 @@ class SSDFillEngine:
             ms = np.zeros(2, np.float64)
             self._lib.ssdf_stats(self._h, out, 10)
             self._lib.ssdf_stats_ms(self._h, ms, 2)
-        names = ("rows", "ge_calls", "ge_events", "fails", "stale_events",
-                 "partial_submits", "eagain", "eintr", "poisoned", "rsv")
+        names = (
+            "rows",
+            "ge_calls",
+            "ge_events",
+            "fails",
+            "stale_events",
+            "partial_submits",
+            "eagain",
+            "eintr",
+            "poisoned",
+            "rsv",
+        )
         d: dict[str, Any] = dict(zip(names, (int(v) for v in out)))
         d["extract_ms"] = float(ms[0])
         d["submit_ms"] = float(ms[1])

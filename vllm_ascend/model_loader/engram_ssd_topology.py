@@ -2,9 +2,10 @@
 """Discover Linux block-device locality and select SSD worker CPUs."""
 
 import os
-import re
 import socket
 from pathlib import Path
+
+import regex as re
 
 _SYS = Path("/sys")
 _PROC = Path("/proc")

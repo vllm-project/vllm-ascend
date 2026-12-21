@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-from dataclasses import asdict, replace
 import json
+from dataclasses import asdict, replace
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -126,9 +126,11 @@ def test_low_available_memory_rejects_layout_before_packing(tmp_path):
 
 def test_shared_rejects_unusable_budget_before_packing(tmp_path):
     vc, artifact = launch(tmp_path, 1, 1024)
-    with patch("vllm_ascend.model_loader.engram_ssd_prepare.prepare_artifact", return_value=artifact) as packing:
-        with pytest.raises(ValueError, match="shared Engram SSD"):
-            prepare_ssd_config(vc)
+    with (
+        patch("vllm_ascend.model_loader.engram_ssd_prepare.prepare_artifact", return_value=artifact) as packing,
+        pytest.raises(ValueError, match="shared Engram SSD"),
+    ):
+        prepare_ssd_config(vc)
     packing.assert_not_called()
 
 
@@ -151,8 +153,14 @@ def test_unsupported_cache_mode_is_rejected_before_packing(tmp_path, mode):
 def test_shared_directory_page_tables_scale_with_participants_and_native_pages(page):
     from vllm_ascend.model_loader.engram_ssd_budget import shared_cache_layout
 
-    cfg = SimpleNamespace(total_host_budget_bytes=2_000_000_000, cache_payload_bytes=1_000_000_000,
-                          table_paths=["table"], queue_depth=16, io_setup_events=32, threads_per_disk=1)
+    cfg = SimpleNamespace(
+        total_host_budget_bytes=2_000_000_000,
+        cache_payload_bytes=1_000_000_000,
+        table_paths=["table"],
+        queue_depth=16,
+        io_setup_events=32,
+        threads_per_disk=1,
+    )
     with patch("vllm_ascend.model_loader.engram_ssd_budget._host_geometry", return_value=(page, 128)):
         layout = shared_cache_layout(cfg, 288, participants=8, rank_query_rows=576, prefetch_query_rows=0)
 
@@ -164,6 +172,16 @@ def test_shared_directory_page_tables_scale_with_participants_and_native_pages(p
     assert layout.directory_page_table_bytes == layout.participants * one_rank
     assert one_rank % page == 0
     assert min_leaf_tables * page <= one_rank <= (2 * min_leaf_tables + 9) * page
-    assert layout.peak_bytes == sum((layout.resident_bytes, layout.scratch_bytes, layout.plane_padding_bytes,
-                                     layout.directory_bytes, layout.directory_page_table_bytes, layout.pinned_bytes,
-                                     layout.planner_bytes, layout.merged_bytes, layout.io_bytes))
+    assert layout.peak_bytes == sum(
+        (
+            layout.resident_bytes,
+            layout.scratch_bytes,
+            layout.plane_padding_bytes,
+            layout.directory_bytes,
+            layout.directory_page_table_bytes,
+            layout.pinned_bytes,
+            layout.planner_bytes,
+            layout.merged_bytes,
+            layout.io_bytes,
+        )
+    )

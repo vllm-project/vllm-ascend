@@ -12,9 +12,7 @@ from time import monotonic
 
 import torch
 import torch.distributed as dist
-from vllm.logger import init_logger
-
-logger = init_logger(__name__)
+from vllm.logger import logger
 
 
 class ProtocolEpoch:
@@ -70,11 +68,10 @@ def activate_workers(model_executor, *, dp_group, worker_count: int, timeout_s: 
         wait(dist.barrier(group=dp_group, async_op=True))
     local_error = None
     try:
-        acknowledgements = model_executor.collective_rpc(
-            "activate_engram_ssd_protocol", timeout=remaining(), args=(1,)
-        )
-        if (len(acknowledgements) != worker_count
-                or any(type(epoch) is not int or epoch != 1 for epoch in acknowledgements)):
+        acknowledgements = model_executor.collective_rpc("activate_engram_ssd_protocol", timeout=remaining(), args=(1,))
+        if len(acknowledgements) != worker_count or any(
+            type(epoch) is not int or epoch != 1 for epoch in acknowledgements
+        ):
             raise RuntimeError(f"Invalid Engram SSD activation acknowledgements: {acknowledgements!r}")
     except Exception as exc:
         local_error = exc

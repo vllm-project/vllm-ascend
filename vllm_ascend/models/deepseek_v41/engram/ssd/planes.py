@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Aligned, registered code and scale planes for the node's SSD cache."""
+
 from __future__ import annotations
 
 import ctypes
@@ -22,6 +23,7 @@ from multiprocessing import shared_memory
 import torch
 
 from vllm_ascend.models.deepseek_v41.engram.npu import SharedUvaBuffer
+
 from .engine import load_native
 
 ALIGN_64K = 64 * 1024

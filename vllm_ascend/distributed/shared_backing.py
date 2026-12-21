@@ -34,6 +34,7 @@ def shared_backing(group, create):
         if any(errors):
             failures = "; ".join(
                 f"rank {dist.get_global_rank(pg, i) if group is not None else i}: {err}"
-                for i, err in enumerate(errors) if err is not None
+                for i, err in enumerate(errors)
+                if err is not None
             )
             raise RuntimeError(f"Engram shared-memory initialization failed: {failures}")
