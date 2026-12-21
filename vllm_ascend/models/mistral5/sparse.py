@@ -12,6 +12,12 @@ from vllm.model_executor.layers.linear import MergedColumnParallelLinear, Replic
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 
+_KV_WIDTH = 512
+_INDEX_WIDTH = 128
+_PAGE_WIDTH = _KV_WIDTH + _INDEX_WIDTH
+_KV_SUBBLOCKS = _KV_WIDTH // _INDEX_WIDTH
+_PAGE_SUBBLOCKS = _KV_SUBBLOCKS + 1
+
 
 def validate_sparse_runtime() -> None:
     """Reject unsupported sparse execution before allocating model weights."""
@@ -37,15 +43,17 @@ class NanoSparseBackend(AscendAttentionBackend):
 
     @classmethod
     def get_runtime_shapes_and_dtypes(cls, spec, num_blocks, layout=None, kernel_block_size=None):
-        block = kernel_block_size or spec.block_size
+        block = spec.block_size if kernel_block_size is None else kernel_block_size
         if (
-            spec.block_size % block
-            or block % 4
-            or (spec.num_kv_heads, spec.head_size, spec.head_size_v) != (1, 512, 128)
+            block <= 0
+            or spec.block_size % block
+            or block % _KV_SUBBLOCKS
+            or spec.dtype != torch.bfloat16
+            or (spec.num_kv_heads, spec.head_size, spec.head_size_v) != (1, _KV_WIDTH, _INDEX_WIDTH)
         ):
             raise ValueError("Invalid Nano sparse MQA cache geometry")
         blocks = num_blocks * (spec.block_size // block)
-        return ((blocks, block, 640),), (spec.dtype,)
+        return ((blocks, block, _PAGE_WIDTH),), (spec.dtype,)
 
 
 class NanoSparseAttention(Attention):
@@ -55,25 +63,45 @@ class NanoSparseAttention(Attention):
 
     def bind_kv_cache(self, kv_cache):
         if len(kv_cache) == 1:
+            (page,) = kv_cache
+            if (
+                page.ndim != 3
+                or page.shape[-1] != _PAGE_WIDTH
+                or page.shape[1] <= 0
+                or page.shape[1] % _KV_SUBBLOCKS
+                or page.dtype != torch.bfloat16
+                or not page.is_contiguous()
+            ):
+                raise ValueError("Nano sparse MQA requires contiguous BF16 [pages, block, 640] cache storage")
             return super().bind_kv_cache(kv_cache)
+        if len(kv_cache) != 2:
+            raise ValueError("Nano sparse MQA requires either one packed page or adjacent KV and index views")
         kv, index = kv_cache
+        if kv.ndim != 4 or index.ndim != 4:
+            raise ValueError("Nano requires adjacent four-dimensional KV and index views")
         pages, block = kv.shape[0], kv.shape[1] * kv.shape[2]
         # The legacy hybrid runner returns strided views into [KV | index].
         # Refuse split storage or gaps instead of copying a live cache.
         if (
-            kv.shape[-1] != 512
-            or index.shape[-1] != 128
+            block <= 0
+            or block % _KV_SUBBLOCKS
+            or kv.shape[-1] != _KV_WIDTH
+            or index.shape[-1] != _INDEX_WIDTH
             or kv.shape[:-1] != index.shape[:-1]
-            or kv.dtype != index.dtype
-            or kv.stride(0) != block * 640
+            or kv.dtype != torch.bfloat16
+            or index.dtype != kv.dtype
+            or kv.device != index.device
+            or kv.stride(0) != block * _PAGE_WIDTH
             or index.stride(0) != kv.stride(0)
-            or index.data_ptr() != kv.data_ptr() + block * 512 * kv.element_size()
+            or kv.stride()[1:] != (kv.shape[2] * _KV_WIDTH, _KV_WIDTH, 1)
+            or index.stride()[1:] != (index.shape[2] * _INDEX_WIDTH, _INDEX_WIDTH, 1)
+            or index.data_ptr() != kv.data_ptr() + block * _KV_WIDTH * kv.element_size()
             or index.untyped_storage().data_ptr() != kv.untyped_storage().data_ptr()
         ):
             raise ValueError(
                 f"Nano requires adjacent packed pages, got {kv.shape} {kv.stride()} and {index.shape} {index.stride()}"
             )
-        page = kv.as_strided((pages, block, 640), (block * 640, 640, 1))
+        page = kv.as_strided((pages, block, _PAGE_WIDTH), (block * _PAGE_WIDTH, _PAGE_WIDTH, 1))
         super().bind_kv_cache((page,))
 
 
@@ -107,14 +135,14 @@ class NanoIndexer(nn.Module):
 def page_maps(table, slots, block):
     # Each page stores four quarters of packed KV followed by one index
     # block. Both operators address the same storage with different widths.
-    base = table * 5
-    offsets = torch.arange(4, device=table.device, dtype=table.dtype)
+    base = table * _PAGE_SUBBLOCKS
+    offsets = torch.arange(_KV_SUBBLOCKS, device=table.device, dtype=table.dtype)
     kv_table = (base.unsqueeze(-1) + offsets).flatten(1)
-    index_table = base + 4
+    index_table = base + _KV_SUBBLOCKS
     page = slots.clamp_min(0) // block
     row = slots % block
-    kv_slots = (page * (block // 4 * 5) + row).masked_fill(slots < 0, -1)
-    index_slots = ((page * 5 + 4) * block + row).masked_fill(slots < 0, -1)
+    kv_slots = (page * (block // _KV_SUBBLOCKS * _PAGE_SUBBLOCKS) + row).masked_fill(slots < 0, -1)
+    index_slots = ((page * _PAGE_SUBBLOCKS + _KV_SUBBLOCKS) * block + row).masked_fill(slots < 0, -1)
     return kv_table, index_table, kv_slots, index_slots
 
 
@@ -165,7 +193,7 @@ def sparse_mqa(layer, indexer, x, q, k, v):
             return torch.zeros_like(q)
         block = 128
         pages = (n + block - 1) // block
-        cache = q.new_zeros(pages, block, 640)
+        cache = q.new_zeros(pages, block, _PAGE_WIDTH)
         table = torch.arange(pages, device=q.device, dtype=torch.int32)[None]
         slots = torch.arange(n, device=q.device, dtype=torch.int32)
         cu_q = lens = torch.full((1,), n, device=q.device, dtype=torch.int32)
@@ -185,11 +213,11 @@ def sparse_mqa(layer, indexer, x, q, k, v):
             cu_q = meta.query_start_loc_gpu[1 : count + 1]
             lens = meta.seq_lens_gpu[:count]
         table = meta.block_tables[: len(lens)]
-    packed = cache.view(-1, block // 4, 1, 512)
-    index = cache.view(-1, block, 1, 128)
+    packed = cache.view(-1, block // _KV_SUBBLOCKS, 1, _KV_WIDTH)
+    index = cache.view(-1, block, 1, _INDEX_WIDTH)
     kv_table, index_table, kv_slots, index_slots = page_maps(table, slots, block)
-    DeviceOperator.scatter_cache(packed.view(-1, 512), kv_slots.view(-1, 1), torch.cat((k[:n], v[:n]), -1))
-    DeviceOperator.scatter_cache(index.view(-1, 128), index_slots.view(-1, 1), ik[:n])
+    DeviceOperator.scatter_cache(packed.view(-1, _KV_WIDTH), kv_slots.view(-1, 1), torch.cat((k[:n], v[:n]), -1))
+    DeviceOperator.scatter_cache(index.view(-1, _INDEX_WIDTH), index_slots.view(-1, 1), ik[:n])
     out = native_attention(
         q[:n].view(n, -1, k.size(-1)), iq[:n], w[:n], packed, index, kv_table, index_table, cu_q, lens, indexer.topk
     )
