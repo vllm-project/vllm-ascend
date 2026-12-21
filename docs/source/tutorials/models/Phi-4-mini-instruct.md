@@ -102,7 +102,7 @@ curl http://localhost:8000/v1/chat/completions \
   }'
 ```
 
-An automated online-vs-offline parity suite, `tests/e2e/pull_request/one_card/test_phi4_mini_serve.py`, spins up its own server on port 8123 (so it does not conflict with the port-8000 examples above) and asserts that zh/en greedy responses served online match the offline path (at least half of the first 32 tokens equal, output length within ±4). Run it with:
+An automated online-vs-offline parity suite, `tests/e2e/pull_request/one_card/test_phi4_mini_serve.py`, spins up its own server on port 8123 (so it does not conflict with the port-8000 examples above) and asserts that zh/en greedy responses served online match the offline path (at least half of the first 16 tokens equal, output length within ±4). Run it with:
 
 ```shell
 PHI4_MODEL_PATH=/path/to/Phi-4-mini-instruct pytest -sv tests/e2e/pull_request/one_card/test_phi4_mini_serve.py
