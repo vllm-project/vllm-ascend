@@ -22,7 +22,7 @@ name: CI Gate Status
 # the GitHub Checks API so its source app remains `GitHub Actions` and
 # branch protection rules stay locked to `GitHub Actions` (never weakened to
 # `Any source`). It runs ci_gate_status.py, which aggregates the live
-# per-suite commit statuses (ci-basic / ci-e2e / ci-e2e-a5 / ci-e2e-main2main),
+# per-suite commit statuses (ci-basic / ci-e2e / ci-e2e-main2main),
 # the packaged suite failure reasons, the CODEOWNERS verdicts, the revert
 # waiver and the nightly-failure label, then updates `ci-gate` and keeps
 # the gate report comment updated in place.
@@ -30,7 +30,7 @@ name: CI Gate Status
 # Triggers:
 # - completed `pull_request` (basic mode) runs of the PR CI workflow (fork PRs
 #   have no secrets on `pull_request`, so this bot publishes `ci-basic` from
-#   the run's artifact and evaluates `ci-gate`); dispatched e2e / a5 / main2main
+#   the run's artifact and evaluates `ci-gate`); dispatched e2e / main2main
 #   runs dispatch `ci-gate-evaluate` explicitly from `publish-suite-status`, so
 #   their `workflow_run` completions are skipped at the job level here;
 # - completed runs of the CI Gate Review Signal relay (review approvals changed);
@@ -44,7 +44,7 @@ name: CI Gate Status
 on:
   workflow_run:
     workflows:
-      - "PR CI" # pr_test.yaml on main: basic/e2e/a5/main2main, one file
+      - "PR CI" # pr_test.yaml on main: basic/e2e/main2main, one file
       - "CI Gate Review Signal" # pr_refresh_ci_gate.yaml, the review relay
     types:
       - completed
@@ -67,7 +67,7 @@ concurrency:
 
 jobs:
   evaluate:
-    # Dispatched PR CI runs (e2e / a5 / main2main) trigger ci-gate evaluation
+    # Dispatched PR CI runs (e2e / main2main) trigger ci-gate evaluation
     # via `ci-gate-evaluate` dispatch from `publish-suite-status`; skip their
     # `workflow_run` completions at the job level so zero duplicate runners are
     # allocated.
