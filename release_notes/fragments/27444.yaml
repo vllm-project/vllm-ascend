@@ -1,0 +1,9 @@
+pr: 27444
+entries:
+  - category: documentation
+    text: >-
+      Added a contributor guide that explains how the vLLM Ascend container
+      images are built: the runtime image and the nightly test image, the tag
+      each of them publishes, the registries they are pushed to, the build
+      workflows and their inputs, and the FAQ entries for the usual image and
+      nightly test failures.
