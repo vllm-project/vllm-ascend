@@ -5,6 +5,8 @@
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import cache
+from time import monotonic
 from typing import cast
 
 import torch
@@ -44,6 +46,40 @@ _QW_FLASH_SHAPE = (5120, 1280, 32, 128, 64)
 _logger = logging.getLogger(__name__)
 _audited = set()
 _observed = set()
+
+
+@cache
+def _warm_indexer_qw_templates(shape: tuple[int, ...], max_rows: int, device_index: int) -> int:
+    """Precompile reachable dynamic-T buckets for fused_prologue_qw at startup.
+
+    Populates the worker-local provider cache across all reachable buckets up to
+    ``max_rows`` (including small tail buckets on prefill/PCP workers and decode
+    buckets on consumer workers) so first serving requests do not stall on
+    Ascend C compilation.
+    """
+    try:
+        from ops import indexer_prologue_qw as qw  # type: ignore[import-not-found]
+    except ImportError:
+        return 0
+    if not getattr(qw, "T_DYN", False):
+        return 0
+    started = monotonic()
+    geometry = qw.Geometry(*shape, qw.resolve_cube_cores(), staged_bf16=True)
+    templates = 0
+    # Use the operator's full bucket contracts. Truncating a bucket at the
+    # scheduler limit changes its contract digest and misses the serving cache.
+    for _, first_row, _ in qw._buckets_cached(geometry):
+        if first_row <= max_rows:
+            qw._run_for(qw._plan_for(first_row, geometry), geometry)
+            templates += 1
+    _logger.info(
+        "Indexer QW startup warmup on NPU %d prepared %d templates through %d rows in %.3f s",
+        device_index,
+        templates,
+        max_rows,
+        monotonic() - started,
+    )
+    return templates
 
 
 class DeepseekV41Indexer(nn.Module):
@@ -108,6 +144,10 @@ class DeepseekV41Indexer(nn.Module):
             from ops.indexer_prologue_qw_vllm import indexer_prologue_qw  # type: ignore[import-not-found]
 
             self.fused_prologue_qw = indexer_prologue_qw
+            max_rows = int(getattr(getattr(vllm_config, "scheduler_config", None), "max_num_batched_tokens", 0) or 0)
+            if max_rows > 0:
+                device_index = torch.npu.current_device() if hasattr(torch, "npu") and torch.npu.is_available() else 0
+                _warm_indexer_qw_templates(shape, max_rows, device_index)
         if owns_k:
             self.wk = nn.Linear(
                 config.head_dim,
