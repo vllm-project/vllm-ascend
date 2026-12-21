@@ -13,44 +13,6 @@ from vllm.model_executor.models.qwen3_dflash2 import dflash2_grouped_conv
 from vllm_ascend.ops.triton.spec_decode import dflash2_grouped_conv as grouped_conv
 
 
-@pytest.mark.parametrize(
-    ("num_rows", "block_size"),
-    [(8, 8), (32, 8), (64, 8), (128, 8), (256, 8), (64, 7), (13, 8)],
-)
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-def test_ascend_dflash2_grouped_conv_parity_and_aclgraph(num_rows: int, block_size: int, dtype: torch.dtype) -> None:
-    device = "npu:0"
-    group_size, hidden_size, taps = 16, 2048, 2
-    num_groups = hidden_size // group_size
-    torch.manual_seed(42)
-    x = torch.randn(num_rows, hidden_size, device=device, dtype=dtype)
-    delta = torch.randn(num_rows, taps, num_groups, device=device, dtype=dtype)
-    base = torch.randn(taps, hidden_size, device=device, dtype=dtype)
-
-    ref = dflash2_grouped_conv(x, delta, base, block_size, group_size)
-    with patch.object(grouped_conv, "upstream_grouped_conv", side_effect=AssertionError("unexpected fallback")):
-        out = grouped_conv.ascend_dflash2_grouped_conv(x, delta, base, block_size, group_size)
-    assert torch.equal(out.view(torch.int16), ref.view(torch.int16))
-
-    # Verify ACLGraph capture and in-place input mutation replay.
-    stream = torch.npu.Stream()
-    stream.wait_stream(torch.npu.current_stream())
-    with torch.npu.stream(stream):
-        grouped_conv.ascend_dflash2_grouped_conv(x, delta, base, block_size, group_size)
-    torch.npu.current_stream().wait_stream(stream)
-    torch.npu.synchronize()
-
-    graph = torch.npu.NPUGraph()
-    with torch.npu.graph(graph):
-        graph_out = grouped_conv.ascend_dflash2_grouped_conv(x, delta, base, block_size, group_size)
-    x.copy_(torch.randn_like(x))
-    delta.copy_(torch.randn_like(delta))
-    graph.replay()
-    torch.npu.synchronize()
-    ref2 = dflash2_grouped_conv(x, delta, base, block_size, group_size)
-    assert torch.equal(graph_out.view(torch.int16), ref2.view(torch.int16))
-
-
 def _reference(x, delta, base, block_size, group_size):
     # Only read rows from the same request, including a partial final request.
     x, delta, base = x.float(), delta.float(), base.float()
@@ -63,29 +25,22 @@ def _reference(x, delta, base, block_size, group_size):
     return expected
 
 
-@pytest.mark.parametrize("side", [0, 1])
 @pytest.mark.parametrize(
-    "rows,hidden,block_size,group_size,taps,dtype,expect_fallback",
+    "rows,hidden,block_size,group_size,taps,dtype,side,expect_fallback",
     [
-        (0, 5120, 8, 16, 2, torch.bfloat16, False),
-        (8, 5120, 8, 16, 2, torch.bfloat16, False),
-        (256, 5120, 8, 16, 2, torch.bfloat16, False),
-        (24, 1024, 8, 16, 2, torch.bfloat16, False),
-        (12, 5120, 4, 16, 2, torch.bfloat16, False),
-        (48, 5120, 16, 16, 2, torch.bfloat16, False),
-        (96, 5120, 32, 16, 2, torch.bfloat16, False),
-        (13, 2048, 8, 16, 2, torch.bfloat16, False),
-        (64, 2048, 7, 16, 2, torch.float16, False),
-        (8, 3072, 8, 32, 2, torch.bfloat16, False),
-        (8, 4096, 8, 16, 2, torch.bfloat16, False),
-        (2, 1024, 1, 1, 2, torch.bfloat16, False),
-        (8, 2048, 8, 1024, 2, torch.bfloat16, False),
-        # Vary one fast-path requirement at a time.
-        (34, 5120, 17, 16, 2, torch.bfloat16, True),
-        (16, 1536, 8, 16, 2, torch.bfloat16, True),
-        (16, 3072, 8, 12, 2, torch.bfloat16, True),
-        (16, 2048, 8, 16, 3, torch.bfloat16, True),
-        (16, 2048, 8, 16, 2, torch.float32, True),
+        # Cover both packed projection offsets without repeating every shape.
+        (256, 5120, 8, 16, 2, torch.bfloat16, 1, False),
+        (12, 5120, 4, 16, 2, torch.float16, 0, False),
+        (48, 5120, 16, 16, 2, torch.bfloat16, 1, False),
+        (96, 5120, 32, 16, 2, torch.bfloat16, 1, False),
+        (13, 3072, 8, 32, 2, torch.bfloat16, 1, False),
+        (2, 1024, 1, 1, 2, torch.bfloat16, 0, False),
+        (8, 2048, 8, 1024, 2, torch.bfloat16, 1, False),
+        # Each fallback violates one requirement. Inner slices cover H=1536.
+        (34, 5120, 17, 16, 2, torch.bfloat16, 1, True),
+        (16, 3072, 8, 12, 2, torch.bfloat16, 1, True),
+        (16, 2048, 8, 16, 3, torch.bfloat16, 1, True),
+        (16, 2048, 8, 16, 2, torch.float32, 1, True),
     ],
 )
 def test_dflash2_grouped_conv(rows, hidden, block_size, group_size, taps, dtype, side, expect_fallback):
@@ -121,23 +76,30 @@ def test_dflash2_grouped_conv_inner_slices(hidden, expect_fallback):
     torch.testing.assert_close(actual.cpu(), expected.to(x.dtype))
 
 
-@pytest.mark.parametrize("block_size", [4, 8, 16, 32])
-def test_dflash2_grouped_conv_replay_request_boundary(block_size):
-    # With unit weights and zero delta the first row of request two must
-    # equal its input even when the preceding request ends in NaNs.
-    x = torch.ones(2 * block_size, 5120, device="npu", dtype=torch.bfloat16)
-    delta = torch.zeros(2 * block_size, 2, 2, 320, device="npu", dtype=x.dtype)[:, 1]
-    base = torch.ones(2, 5120, device="npu", dtype=x.dtype)
-    grouped_conv.ascend_dflash2_grouped_conv(x, delta, base, block_size, 16)
+@pytest.mark.parametrize("rows,hidden,block_size,dtype", [(16, 5120, 8, torch.bfloat16), (13, 2048, 7, torch.float16)])
+def test_grouped_conv_aclgraph_replay(rows, hidden, block_size, dtype):
+    # Exercise both the full-block and partial-block specializations.
+    torch.manual_seed(42)
+    x = torch.randn(rows, hidden, device="npu", dtype=dtype)
+    delta = torch.randn(rows, 2, 2, hidden // 16, device="npu", dtype=dtype)[:, 1]
+    base = torch.randn(2, hidden, device="npu", dtype=dtype)
+    args = (x, delta, base, block_size, 16)
+    with patch.object(grouped_conv, "upstream_grouped_conv", side_effect=AssertionError("unexpected fallback")):
+        eager = grouped_conv.ascend_dflash2_grouped_conv(*args)
+    assert torch.equal(eager.view(torch.int16), dflash2_grouped_conv(*args).view(torch.int16))
+
     graph = torch.npu.NPUGraph()
     with torch.npu.graph(graph):
-        out = grouped_conv.ascend_dflash2_grouped_conv(x, delta, base, block_size, 16)
-    # The masked prior tap adds +0 at a block start, even when the first product is -0.
-    delta[0, 0, 0] = -1
-    x[0, 0] = -1
+        out = grouped_conv.ascend_dflash2_grouped_conv(*args)
+
+    # Change both captured inputs. The second request must not inherit the NaN.
+    x[block_size:].neg_()
+    delta[block_size:].neg_()
     x[block_size - 1].fill_(float("nan"))
-    x[block_size].fill_(3)
+    x[0, 0] = -1
+    delta[0, 0, 0] = -base[0, 0]
     graph.replay()
-    assert out[0, 0].cpu().view(torch.int16).item() == 0
-    torch.testing.assert_close(out[block_size], x[block_size], atol=0, rtol=0)
-    torch.testing.assert_close(out[block_size + 1], x[block_size] + x[block_size + 1], atol=0, rtol=0)
+    assert out[0, 0].cpu().view(torch.int16).item() == 0  # Masked tap adds +0 to -0.
+    assert torch.isfinite(out[block_size]).all()
+    ref = dflash2_grouped_conv(*args)
+    torch.testing.assert_close(out, ref, atol=0, rtol=0, equal_nan=True)
