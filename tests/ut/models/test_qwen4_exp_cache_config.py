@@ -1290,6 +1290,40 @@ def test_large_page_gate_accepts_config_without_kv_transfer_field() -> None:
     assert cache.get_attn_backend() is qsa.AscendQSACompressedKeyBackend
 
 
+@pytest.mark.parametrize(
+    ("cache_cls", "initial_backend", "aligned_backend"),
+    [
+        ("AscendQSACompressedKeyCache", "AscendQSAIndexerBackend", "AscendQSACompressedKeyBackend"),
+        ("AscendPCPQSACompressedKeyCache", "AscendPCPQSAIndexerBackend", "AscendPCPQSACompressedKeyBackend"),
+    ],
+)
+def test_compressed_key_cache_follows_aligned_runtime_block_size(
+    cache_cls: str, initial_backend: str, aligned_backend: str
+) -> None:
+    """Draft MTP compressed-key caches must adopt hybrid-aligned runtime block_size."""
+    from vllm_ascend.models.qwen4_exp import qsa
+
+    draft_config = SimpleNamespace(
+        cache_config=SimpleNamespace(cache_dtype="mxfp4", block_size=1280),
+        compilation_config=SimpleNamespace(static_forward_context={}),
+    )
+    aligned_runtime_config = SimpleNamespace(
+        cache_config=SimpleNamespace(cache_dtype="mxfp4", block_size=2560),
+    )
+    cache = getattr(qsa, cache_cls)(
+        head_size=72,
+        dtype=torch.uint8,
+        prefix=f"mtp.layers.40.self_attn.indexer.compressed_key_cache.{cache_cls}",
+        cache_config=draft_config.cache_config,
+        compress_ratio=4,
+        vllm_config=draft_config,
+    )
+    assert cache.get_attn_backend() is getattr(qsa, initial_backend)
+    layer_cfg = cache.get_kv_cache_config(aligned_runtime_config)
+    assert layer_cfg.spec.block_size == 2560
+    assert cache.get_attn_backend() is getattr(qsa, aligned_backend)
+
+
 def _allocate_qsa_composite_cache(monkeypatch, groups, runtime_config, compressed_cache_cls):
     from vllm.v1.worker.utils import AttentionGroup
 

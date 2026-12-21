@@ -2086,13 +2086,26 @@ class AscendQSARawKeyCache(_QSAIndexerCacheBinding, QSARawKeyCache):
     pass
 
 
+def _align_compressed_key_kv_cache_config(layer: Any, config: Any, vllm_config: VllmConfig) -> Any:
+    """Keep draft MTP compressed-key block_size aligned with hybrid block-size updates."""
+    block_size = getattr(getattr(vllm_config, "cache_config", None), "block_size", None)
+    if block_size and config.spec.block_size != block_size:
+        layer._aligned_block_size = block_size
+        return replace(config, spec=replace(config.spec, block_size=block_size))
+    return config
+
+
 class AscendQSACompressedKeyCache(_QSAIndexerCacheBinding, qsa_indexer.QSACompressedKeyCache):
     def __init__(self, *, vllm_config: VllmConfig, **kwargs) -> None:
         self.large_indexer_pages = _large_indexer_pages_allowed(vllm_config)
+        self._aligned_block_size: int | None = None
         super().__init__(vllm_config=vllm_config, **kwargs)
 
+    def get_kv_cache_config(self, vllm_config: VllmConfig):
+        return _align_compressed_key_kv_cache_config(self, super().get_kv_cache_config(vllm_config), vllm_config)
+
     def get_attn_backend(self) -> type[AttentionBackend]:
-        block_size = self.cache_config.block_size
+        block_size = self._aligned_block_size or self.cache_config.block_size
         if block_size and block_size % QSA_INDEXER_KERNEL_BLOCK_SIZE == 0 and self.large_indexer_pages:
             return AscendQSACompressedKeyBackend
         return super().get_attn_backend()
@@ -2244,10 +2257,14 @@ class AscendPCPQSACompressedKeyCache(_QSAIndexerCacheBinding, qsa_indexer.QSACom
 
     def __init__(self, *, vllm_config: VllmConfig, **kwargs) -> None:
         self.large_indexer_pages = _large_indexer_pages_allowed(vllm_config)
+        self._aligned_block_size: int | None = None
         super().__init__(vllm_config=vllm_config, **kwargs)
 
+    def get_kv_cache_config(self, vllm_config: VllmConfig):
+        return _align_compressed_key_kv_cache_config(self, super().get_kv_cache_config(vllm_config), vllm_config)
+
     def get_attn_backend(self) -> type[AscendPCPQSAIndexerBackend]:
-        block_size = self.cache_config.block_size
+        block_size = self._aligned_block_size or self.cache_config.block_size
         if block_size and block_size % QSA_INDEXER_KERNEL_BLOCK_SIZE == 0 and self.large_indexer_pages:
             return AscendPCPQSACompressedKeyBackend
         return AscendPCPQSAIndexerBackend
