@@ -135,7 +135,7 @@ for a complete launch command, verification steps, and memory tuning.
 | `num_device_experts` | int or null | `null` | Required when enabled. Resident expert slots per layer; must satisfy `top_k <= num_device_experts < num_experts`. |
 | `protected_positions` | int or null | `null` | Leading protected verification positions, including the anchor. Range: `1` through `num_speculative_tokens + 1`. Set together with `suffix_experts` to enable expert-pool routing. |
 | `suffix_experts` | int or null | `null` | Candidates contributed by each restricted verification row, from `0` through the supported router's TopK. Each row still selects TopK experts from the shared pool. |
-| `resident_substitution` | bool | `false` | Serve a low-confidence routed expert that is not on the device with a similarly scored resident one, skipping its transfer. Scores are compared within a fixed 4% band. Requires `enabled`. Off keeps offload exact. |
+| `resident_substitution` | bool | `false` | **Lossy**: serves a routed expert that is not on the device with a similarly scored resident one and skips its transfer, so generated text and accuracy can differ from exact offload. A route qualifies only within a fixed 4% band above the row's first unselected score, and its stand-in only within the same band below it; routing weights are unchanged and the band cannot be configured. Requires `enabled`. Off keeps offload exact. |
 
 To keep native routing, set only `enabled` and `num_device_experts`.
 The following example reserves 84 slots per layer.
@@ -152,18 +152,12 @@ without DSpark raises an error.
 The pool supports compatible `sqrtsoftplus` routers with the model-specific
 TopK, checkpoint-native DSpark, eager drafting, and fixed verification.
 
-Resident-expert substitution is also a **lossy optimization**: a routed expert that is
-not on the device may be replaced by a resident one, so generated text and accuracy can
-differ from exact offload. Take the row's first unselected score as its boundary. A routed
-expert is replaced only when it exceeds that boundary by less than 4%, and only by a
-resident expert the row did not select whose own score sits at or just below the boundary,
-no further below it than 4%; routing weights are never changed. The band is fixed at 4%
-and cannot be configured. A layer whose router does not rank every expert on one shared
-score — hash routing, a vision bias, an unsupported scoring function, group-selected
-routing, or checkpoint-level `expert_substitution` — keeps exact offload and logs that it
-has. Rows whose experts the DSpark pool restricted keep exact offload for the same reason.
-This is unrelated to vLLM's `expert_substitution`, which replaces checkpoint experts with
-constant outputs.
+Resident-expert substitution keeps exact offload, and logs that it has, on any layer whose
+router does not rank every expert on one shared score — hash routing, a vision bias, an
+unsupported scoring function, group-selected routing, or checkpoint-level
+`expert_substitution` — and on rows whose experts the DSpark pool restricted. It is
+unrelated to vLLM's `expert_substitution`, which replaces checkpoint experts with constant
+outputs.
 
 ```bash
 --additional-config '{"expert_offload_config":{"enabled":true,"num_device_experts":84,"protected_positions":2,"suffix_experts":2}}'
