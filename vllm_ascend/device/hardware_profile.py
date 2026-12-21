@@ -237,6 +237,8 @@ class HardwareCapability(Enum):
     GLM_DSA_PACKED_INT8_QSFA = auto()
     # Fused INT8 Copy-SFA accepts physical pitches aligned to 16 rows.
     HISPARSE_STRIDED_INT8 = auto()
+    # Fused FP8 Copy-SFA reads the physical pitch of 128-token page views.
+    HISPARSE_STRIDED_FP8 = auto()
 
 
 class WeightFormat(Enum):
@@ -597,6 +599,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.FLA_GDN_PREFILL_CHUNK32,
                     HardwareCapability.FP8_ATTENTION,
                     HardwareCapability.HISPARSE_C8_OVERLAP,
+                    HardwareCapability.HISPARSE_STRIDED_FP8,
                     HardwareCapability.CROSS_DP_HBM_ENGRAM,
                     HardwareCapability.INDEXER_QUANT_CACHE,
                     HardwareCapability.FUSED_ROTARY_MUL_INTERLEAVE,
