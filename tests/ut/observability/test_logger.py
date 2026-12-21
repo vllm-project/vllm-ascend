@@ -241,3 +241,119 @@ def test_rotating_handler_keeps_current_file_on_open_failure(tmp_path):
         assert next_file.read_text(encoding="utf-8").splitlines() == ["after rotation recovers"]
     finally:
         handler.close()
+
+
+def test_configure_file_logging_degrades_gracefully_on_unwritable_dir(tmp_path, monkeypatch, capsys):
+    import warnings
+
+    from vllm_ascend import logger as logger_module
+
+    ascend_logger = logging.getLogger("vllm_ascend")
+    vllm_logger = logging.getLogger("vllm")
+    monkeypatch.setattr(ascend_logger, "handlers", [])
+    monkeypatch.setattr(ascend_logger, "propagate", True)
+    monkeypatch.setattr(vllm_logger, "handlers", [logging.StreamHandler()])
+    monkeypatch.setattr(logger_module, "_file_logging_configured", False)
+    monkeypatch.setattr(logger_module, "_file_handler", None)
+    monkeypatch.setenv("VLLM_LOGGING_LEVEL", "INFO")
+
+    blocked_dir = tmp_path / "ro_ascend" / "log"
+    monkeypatch.setattr(
+        logger_module.os,
+        "makedirs",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(PermissionError("read-only home")),
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        logger_module.configure_ascend_file_logging(str(blocked_dir))
+
+    assert logger_module._file_handler is None
+    assert logger_module._file_logging_configured is False
+    assert any("Failed to configure Ascend file logging" in str(w.message) for w in caught)
+
+    logger_module.configure_ascend_logging()
+    ascend_logger.info("console survives unwritable file dir")
+    captured = capsys.readouterr()
+    assert "console survives unwritable file dir" in (captured.out + captured.err)
+
+
+def test_configure_file_logging_expands_tilde_path(tmp_path, monkeypatch):
+    from vllm_ascend import logger as logger_module
+
+    ascend_logger = logging.getLogger("vllm_ascend")
+    vllm_logger = logging.getLogger("vllm")
+    monkeypatch.setattr(ascend_logger, "handlers", [])
+    monkeypatch.setattr(vllm_logger, "handlers", [logging.StreamHandler()])
+    monkeypatch.setattr(logger_module, "_file_logging_configured", False)
+    monkeypatch.setattr(logger_module, "_file_handler", None)
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    try:
+        logger_module.configure_ascend_file_logging("~/custom_logs")
+        expected_dir = tmp_path / "custom_logs"
+        assert expected_dir.is_dir()
+        assert len(list(expected_dir.glob("vllm_ascend_*.log"))) == 1
+    finally:
+        if logger_module._file_handler is not None:
+            logger_module._file_handler.close()
+
+
+def test_configure_file_logging_idempotent_on_same_custom_path(tmp_path, monkeypatch):
+    from vllm_ascend import logger as logger_module
+
+    ascend_logger = logging.getLogger("vllm_ascend")
+    vllm_logger = logging.getLogger("vllm")
+    monkeypatch.setattr(ascend_logger, "handlers", [])
+    monkeypatch.setattr(vllm_logger, "handlers", [logging.StreamHandler()])
+    monkeypatch.setattr(logger_module, "_file_logging_configured", False)
+    monkeypatch.setattr(logger_module, "_file_handler", None)
+
+    custom_dir = tmp_path / "logs"
+    try:
+        logger_module.configure_ascend_file_logging(str(custom_dir))
+        first_handler = logger_module._file_handler
+        assert first_handler is not None
+
+        logger_module.configure_ascend_file_logging(str(custom_dir))
+        assert logger_module._file_handler is first_handler
+        assert len(list(custom_dir.glob("vllm_ascend_*.log"))) == 1
+    finally:
+        if logger_module._file_handler is not None:
+            logger_module._file_handler.close()
+
+
+def test_configure_file_logging_keeps_existing_handler_when_reconfigure_fails(tmp_path, monkeypatch):
+    from vllm_ascend import logger as logger_module
+
+    ascend_logger = logging.getLogger("vllm_ascend")
+    vllm_logger = logging.getLogger("vllm")
+    monkeypatch.setattr(ascend_logger, "handlers", [])
+    monkeypatch.setattr(vllm_logger, "handlers", [logging.StreamHandler()])
+    monkeypatch.setattr(logger_module, "_file_logging_configured", False)
+    monkeypatch.setattr(logger_module, "_file_handler", None)
+
+    dir_a = tmp_path / "logs_a"
+    dir_b = tmp_path / "logs_b"
+    real_makedirs = logger_module.os.makedirs
+
+    def _fail_on_b(path, *args, **kwargs):
+        if str(path) == str(dir_b):
+            raise PermissionError("denied")
+        return real_makedirs(path, *args, **kwargs)
+
+    try:
+        logger_module.configure_ascend_file_logging(str(dir_a))
+        handler_a = logger_module._file_handler
+        assert handler_a is not None
+
+        monkeypatch.setattr(logger_module.os, "makedirs", _fail_on_b)
+        logger_module.configure_ascend_file_logging(str(dir_b))
+
+        assert logger_module._file_handler is handler_a
+        assert logger_module._file_logging_configured is True
+        ascend_logger.info("still writes to logs_a")
+        log_file = next(dir_a.glob("vllm_ascend_*.log"))
+        assert "still writes to logs_a" in log_file.read_text(encoding="utf-8")
+    finally:
+        if logger_module._file_handler is not None:
+            logger_module._file_handler.close()
