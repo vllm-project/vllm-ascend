@@ -312,6 +312,8 @@ TITLES = {
 NAV_TITLES = {
     "Getting Started": {"en": "Getting Started", "zh": "快速开始"},
     "Model Tutorials": {"en": "Model Tutorials", "zh": "模型教程"},
+    "Hunyuan": {"en": "Hunyuan", "zh": "混元"},
+    "Other Models": {"en": "Other Models", "zh": "其他模型"},
     "Feature Tutorials": {"en": "Feature Tutorials", "zh": "功能教程"},
     "User Guide": {"en": "User Guide", "zh": "用户指南"},
     "Features and Models": {"en": "Features and Models", "zh": "特性与模型"},
