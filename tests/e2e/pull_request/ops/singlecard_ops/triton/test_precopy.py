@@ -166,7 +166,6 @@ def test_precopy_matches_reference(conv_dim_first, has_idx_mapping, request_slot
     reason="Requires Ascend A2/A3/A5",
 )
 @pytest.mark.parametrize("temporal_tiles", [1, 4])
-@pytest.mark.skipif(not torch.npu.is_available(), reason="NPU required")
 def test_precopy_positional_state_ignores_token_bias(temporal_tiles):
     """Positional states (conv_width < 0) copy from src_col regardless of token_bias."""
     device = torch.device("npu:0")
