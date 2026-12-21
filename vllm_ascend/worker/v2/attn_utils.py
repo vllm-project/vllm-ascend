@@ -227,14 +227,36 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
             spec = config.spec
         # Full and sliding-window managers can both expose a plain AttentionSpec.
         full_attention = type(spec) is AttentionSpec and config.manager_cls is FullAttentionManager
-        if full_attention and is_qfa_int8_kv_quant(vllm_config):
+        # HiSparse C8 already defines an opaque packed row, including scales.
+        opaque_hisparse = (
+            getattr(attn_module, "hisparse_cache", None) is not None
+            and getattr(spec, "state_content_bytes", None) is not None
+        )
+        if full_attention and not opaque_hisparse and is_qfa_int8_kv_quant(vllm_config):
             spec = qfa_int8_cache_spec(spec)
         spec = bridge_attention_layout(replace(configs[layer_name], spec=spec))
+        if (
+            hisparse_enabled
+            and attn_module.is_draft_layer
+            and getattr(attn_module.get_attn_backend(), "uses_qsa_page_major_kv_view", False)
+            and spec.dtype == torch.bfloat16
+        ):
+            from vllm_ascend.models.qwen4_exp.gbsa import GBSA_PAGE_SIZE
+
+            # GBSA writes the dense draft through manager slots. With interleaved
+            # HiSparse blocks those slots must address a single kernel page.
+            draft_spec = replace(spec, block_size=GBSA_PAGE_SIZE, page_size_padded=None)
+            token_bytes = draft_spec.num_kv_heads * draft_spec.head_size * get_dtype_size(draft_spec.dtype)
+            kv_cache_spec[layer_name] = replace(
+                draft_spec, block_stride_alignment=math.lcm(draft_spec.get_block_stride_alignment(), token_bytes)
+            )
+            continue
         kv_cache_spec[layer_name] = spec
         is_hisparse_mla = type(spec) is MLAAttentionSpec and hisparse_enabled
         if (
             isinstance(spec, AttentionSpec)
             and not is_hisparse_mla
+            and not opaque_hisparse
             and getattr(attn_module, "align_kv_cache_with_mamba", True)
         ):
             attention_layer_names.append(layer_name)

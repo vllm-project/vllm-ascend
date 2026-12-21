@@ -29,7 +29,7 @@ import torch
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
 from vllm_ascend.device.hardware_profile import HardwareCapability, WeightFormat, get_current_hardware_profile
 from vllm_ascend.ops.gbsa import GBSAQuantMode
-from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import GBSA_PAGE_SIZE, MXFP4_VALUES_PER_BYTE
+from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import GBSA_PAGE_SIZE, MX_GROUP_SIZE, MXFP4_VALUES_PER_BYTE
 
 from .qsa_quantization import modelslim_layer_recipe
 
@@ -67,6 +67,23 @@ class QSAKVCacheFormat(str, Enum):
         if self is QSAKVCacheFormat.INT8_C8:
             return "qsa_c8_gbsa_metadata", GBSAQuantMode.INT8_QK_DYNAMIC_V_STATIC
         raise ValueError(f"Unsupported QSA KV format {self}")
+
+
+def qsa_c8_key_scale_bytes(kv_format: QSAKVCacheFormat, head_dim: int) -> int:
+    """Return the byte width of one head's dynamic K scale in a HiSparse row."""
+    if kv_format is QSAKVCacheFormat.INT8_C8 and head_dim > 0 and head_dim % INT8_C8_SCALE_BYTES == 0:
+        return INT8_C8_SCALE_BYTES
+    if kv_format is QSAKVCacheFormat.MXFP8_C8 and head_dim > 0 and head_dim % MX_GROUP_SIZE == 0:
+        return head_dim // MX_GROUP_SIZE
+    raise ValueError("QSA C8 HiSparse requires aligned INT8 or MXFP8 head geometry")
+
+
+def qsa_c8_row_width(kv_format: QSAKVCacheFormat, num_kv_heads: int, head_dim: int) -> int:
+    """Return the byte width of a padded opaque QSA C8 HiSparse token row."""
+    if num_kv_heads <= 0:
+        raise ValueError("QSA C8 HiSparse requires at least one KV head")
+    head_width = 2 * head_dim + qsa_c8_key_scale_bytes(kv_format, head_dim)
+    return num_kv_heads * ((head_width + 31) // 32 * 32)
 
 
 class QSAIndexerFormat(str, Enum):
@@ -383,6 +400,8 @@ __all__ = [
     "QSAStaticInt8VParameters",
     "is_qsa_kv_cache_layer_skipped",
     "layer_kv_format",
+    "qsa_c8_key_scale_bytes",
+    "qsa_c8_row_width",
     "qsa_int8_c8_indexer_cache_views",
     "quantize_qsa_rows",
     "quantize_qsa_values",

@@ -1,0 +1,10 @@
+pr: 25586
+entries:
+  - category: feature
+    text: >-
+      Users can now serve Qwen3.8-Flash-Next with INT8 C8 on Ascend A3 or MXFP8
+      C8 on Ascend A5 and enable HiSparse on disaggregated Decode. Enable
+      `hisparse_config` on the Mooncake MemFabric Pull consumer with Model
+      Runner V2.
+    model: Qwen3.8-Flash-Next
+    hardware: [A3, A5]

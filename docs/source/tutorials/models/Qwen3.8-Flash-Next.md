@@ -3053,6 +3053,72 @@ Use the startup `CacheConfig` log and Memcache / MemFabric / UBS IO metrics (`me
 | `MooncakeConnectorV2` (P→D transfer) | `use_layerwise: true` | `use_layerwise: true` |
 | `AscendStoreConnector` (Memcache pool) | `backend: "memcache"`, `use_layerwise: true` | `backend: "memcache"`, `use_layerwise: false` (do not copy Prefill's `true`) |
 
+### 5.6 C8 HiSparse on disaggregated Decode
+
+Use Model Runner V2 with the vLLM revision in `.github/vllm-main-verified.commit`.
+Load the same calibrated checkpoint on both roles. Use equal TP sizes with one
+local QSA KV head per rank, set PP, PCP and DCP to 1, and leave `--block-size`
+unset so the roles can negotiate 128-token kernel pages.
+
+| Platform | Checkpoint | KV cache options |
+| --- | --- | --- |
+| A3 | ModelSlim QSA INT8 C8 | `--kv-cache-dtype auto` |
+| A5 | QSA MXFP8 C8 | `--kv-cache-dtype mxfp8` |
+
+Use Mooncake MemFabric Pull with `memfabric_transfer_protocol=device_urma` on
+both roles. On A5 networks using UB over Ethernet, export
+`MF_DEVICE_URMA_ENABLE_UBOE=1` on both roles. See the
+[HiSparse guide](../../user_guide/feature_guide/hisparse.md) for host memory setup.
+
+Keep Prefill on native C8. Configure `MooncakeConnectorV2` with
+`kv_role=kv_producer`, `transfer_backend=memfabric` and `use_layerwise=false`.
+
+On Decode, put `HiSparseConnector` first. Keep the ports and topology settings
+from your PD deployment in the Mooncake connector.
+
+```json
+{
+  "kv_connector": "MultiConnector",
+  "kv_role": "kv_consumer",
+  "kv_connector_extra_config": {
+    "connectors": [
+      {
+        "kv_connector": "HiSparseConnector",
+        "kv_role": "kv_consumer",
+        "kv_connector_extra_config": {"host_pool_gib": 32, "transfer_backend": "memfabric"}
+      },
+      {
+        "kv_connector": "MooncakeConnectorV2",
+        "kv_role": "kv_consumer",
+        "kv_connector_extra_config": {
+          "transfer_backend": "memfabric",
+          "memfabric_transfer_protocol": "device_urma",
+          "use_layerwise": false
+        }
+      }
+    ]
+  }
+}
+```
+
+Set `--attention-config '{"hisparse_config":{}}'` on Decode for automatic buffer
+sizing. With MTP2, size a manual buffer for three queries per step. For a top-k
+of 2,048 and three tail slots, the minimum is 6,153 rows. Rounding up to whole
+128-token pages gives 6,272 rows.
+
+For the A5 checkpoint with a BF16 draft at layer 48, apply
+`--kv-cache-dtype-skip-layers 48` and
+`--speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":2}'`
+on both roles. To run Decode with graph replay, use the following options.
+
+```bash
+--attention-config '{"hisparse_config":{"device_buffer_size":6272}}' \
+--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+```
+
+Check the Decode metrics for imported prefix tokens. Requests that access
+evicted rows should also increase the Host-to-device refill counter.
+
 ## 6 Functional Verification
 
 Verify generation through `/v1/chat/completions`, using the API address and model name for your deployment:
