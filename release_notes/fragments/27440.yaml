@@ -1,0 +1,8 @@
+pr: 27440
+entries:
+  - category: performance
+    text: >-
+      MiniMax M3 prefill with an INT8 KV cache on Ascend A2/A3 skips repeated
+      page sorting and counting when CANN provides fused TopK results.
+      Batches with equal query lengths also reuse the attention schedule across
+      layers. No launch changes are required.
