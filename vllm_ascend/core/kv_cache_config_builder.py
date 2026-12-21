@@ -110,8 +110,8 @@ from vllm_ascend.models.step5.cache_config import (
     is_step5_groups,
     is_step5_kv_cache_spec,
 )
-from vllm_ascend.platform import adjust_dcp_kv_cache_interleave_size
 from vllm_ascend.quantization.methods.kv_cache.turboquant import cache as tq_cache
+from vllm_ascend.temp import adjust_dcp_kv_cache_interleave_size
 from vllm_ascend.utils import vllm_version_is
 
 
