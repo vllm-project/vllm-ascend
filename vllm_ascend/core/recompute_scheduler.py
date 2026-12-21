@@ -331,7 +331,7 @@ class RecomputeScheduler(Scheduler):
             external_load_encoder_input: list[int] = []
             duplicate_encoder_inputs: list[int] = []
             encoder_evictions: list[tuple[str, int]] = []
-            new_encoder_compute_budget = encoder_compute_budget
+            encoder_compute_cost = 0
             new_cache_hits: list[int] | None = None
             if request.has_encoder_inputs:
                 if vllm_version_is("0.35.0"):
@@ -366,6 +366,7 @@ class RecomputeScheduler(Scheduler):
                         publication_inputs=publication_inputs,
                         new_cache_hits=new_cache_hits,
                     )
+                    encoder_compute_cost = encoder_compute_budget - new_encoder_compute_budget
 
             if vllm_version_is("0.35.0"):
                 num_new_tokens = self._reserve_prefill_lookahead(request, request.num_computed_tokens, num_new_tokens)
@@ -452,6 +453,10 @@ class RecomputeScheduler(Scheduler):
                             input_budget += restored + draft_slots
                             req_to_new_blocks.pop(preempted_req_id)
                             scheduled_spec_decode_tokens.pop(preempted_req_id, None)
+                            if not vllm_version_is("0.35.0"):
+                                self.kv_cache_manager.evict_uncomputed_blocks(
+                                    preempted_req_id, preempted_req.num_computed_tokens
+                                )
                             preempted_encoder_inputs = scheduled_encoder_inputs.pop(preempted_req_id, None)
                             if preempted_encoder_inputs:
                                 # Restore encoder compute budget if the preempted
@@ -530,7 +535,11 @@ class RecomputeScheduler(Scheduler):
                 scheduled_encoder_inputs[request_id] = encoder_inputs_to_schedule
                 if iteration_details is not None:
                     num_scheduled_encoder_inputs += len(encoder_inputs_to_schedule)
-                encoder_compute_budget = new_encoder_compute_budget
+                if vllm_version_is("0.35.0"):
+                    encoder_compute_budget = new_encoder_compute_budget
+                else:
+                    # Keep refunds from requests preempted during KV allocation.
+                    encoder_compute_budget -= encoder_compute_cost
             if encoder_inputs_to_schedule or external_load_encoder_input:
                 if vllm_version_is("0.35.0"):
                     self._allocate_encoder_inputs(
@@ -1088,7 +1097,9 @@ class RecomputeScheduler(Scheduler):
         new_reqs_data = [
             NewRequestData.from_request(
                 req,
-                req_to_new_blocks[req.request_id].get_block_ids(),
+                req_to_new_blocks[req.request_id].get_block_ids()
+                if vllm_version_is("0.35.0")
+                else req_to_new_blocks[req.request_id].get_block_ids(packed=True),
                 req._all_token_ids,
                 **new_request_kwargs,
             )

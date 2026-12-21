@@ -37,9 +37,11 @@ from vllm_ascend.platform import (
     _validate_adaptive_verification_config,
     _validate_deepseek_v4_tp_config,
     _validate_draft_decode_context_parallel_config,
+    _validate_draft_early_exit_config,
     _validate_eplb_config,
     _validate_initial_dcp_kv_interleave,
     _validate_parallel_config,
+    _validate_speculative_watermarking,
     _validate_target_dcp_config,
     adjust_dcp_kv_cache_interleave_size,
     validate_dcp_kv_interleave,
@@ -396,6 +398,34 @@ def test_ascend_sequence_parallel_moe_supports_dp1(dp_size, tp_size, enable_ep, 
     )
 
     assert config.use_sequence_parallel_moe is expected
+
+
+@pytest.mark.parametrize("method", ["dflash", "dspark", "eagle", "eagle3", "mtp"])
+def test_platform_rejects_probabilistic_speculative_watermarking(method):
+    config = TestNPUPlatform.mock_vllm_config()
+    config.speculative_config = SimpleNamespace(
+        method=method, draft_sample_method="probabilistic", prefill_context_kv_only=False
+    )
+    config.watermark_config = SimpleNamespace(allow_target_only_watermarking=True)
+    with pytest.raises(ValueError, match="Watermarking with probabilistic speculative decoding.*--watermark-config"):
+        NPUPlatform.check_and_update_config(config)
+
+
+@pytest.mark.parametrize(
+    "draft_method,watermark,kv_only",
+    [(None, True, False), ("greedy", True, False), ("probabilistic", False, False), ("probabilistic", True, True)],
+)
+def test_speculative_watermarking_preserves_other_configs(draft_method, watermark, kv_only):
+    spec = SimpleNamespace(draft_sample_method=draft_method, prefill_context_kv_only=kv_only) if draft_method else None
+    config = SimpleNamespace(speculative_config=spec, watermark_config=object() if watermark else None)
+    _validate_speculative_watermarking(config)
+
+
+@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Draft early exit was introduced in vLLM #63030")
+def test_validate_draft_early_exit_rejects_enabled():
+    config = SimpleNamespace(speculative_config=SimpleNamespace(draft_early_exit=True))
+    with pytest.raises(ValueError, match="draft_early_exit"):
+        _validate_draft_early_exit_config(config)
 
 
 @pytest.mark.parametrize("pcp_size,dcp_size", [(2, 1), (1, 2)])
@@ -994,6 +1024,7 @@ class TestNPUPlatform(TestBase):
         mock_vllm_config.scheduler_config.async_scheduling = False
         mock_vllm_config.scheduler_config.scheduler_cls = None
         mock_vllm_config.speculative_config = None
+        mock_vllm_config.watermark_config = None
         mock_vllm_config.engram_config = None
         mock_vllm_config.kv_transfer_config = None
         mock_vllm_config.additional_config = {}

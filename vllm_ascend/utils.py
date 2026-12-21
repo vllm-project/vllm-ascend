@@ -30,7 +30,6 @@ from importlib.util import find_spec
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-import numpy as np
 import regex as re
 import torch
 import torch_npu  # noqa: F401
@@ -671,6 +670,7 @@ def bootstrap_custom_op_env(*, include_vendor_lib: bool = False) -> None:
             _prepend_env_path("LD_LIBRARY_PATH", vendor_lib_path)
 
 
+@lru_cache(maxsize=1)
 def bootstrap_flashinfer_op_env() -> None:
     """Import flashinfer before CANN snapshots ``ASCEND_CUSTOM_OPP_PATH``.
 
@@ -678,9 +678,9 @@ def bootstrap_flashinfer_op_env() -> None:
     reads the variable once at the first NPU call -- the attention path's
     lazy import is too late. No-op when the wheel is absent.
     """
-    if find_spec("flashinfer") is None:
-        return
     try:
+        if find_spec("flashinfer") is None:
+            return
         import flashinfer  # noqa: F401
     except Exception:
         logger.warning(
@@ -868,6 +868,47 @@ def current_stream() -> torch.npu.Stream:
         # we return the default stream.
         _CURRENT_STREAM = torch.npu.current_stream()
     return _CURRENT_STREAM
+
+
+def _busy_stream_ids(device: torch.device) -> set[int]:
+    from vllm.utils.torch_utils import current_stream as vllm_current_stream
+
+    # Different Python wrappers can refer to the same stream in the NPU pool.
+    busy = {
+        torch.npu.default_stream(device).stream_id,
+        torch.accelerator.current_stream(device.index).stream_id,
+    }
+    vllm_stream = vllm_current_stream()
+    if vllm_stream.device == device:
+        busy.add(vllm_stream.stream_id)
+    return busy
+
+
+def _allocate_aux_stream(device: torch.device, name: str, busy: set[int]) -> torch.Stream:
+    for _ in range(len(busy) + 1):
+        stream = torch.Stream(device=device)
+        if stream.stream_id not in busy:
+            return stream
+    raise RuntimeError(f"Could not allocate a separate {name} stream on {device}")
+
+
+def get_aux_stream(device: torch.device, name: str, *, avoid_current: bool = False) -> torch.Stream:
+    """Share a named stream within a workspace, avoiding default/current pool aliases."""
+    from vllm.v1.worker.workspace import current_workspace_manager
+
+    def allocate() -> list[torch.Stream]:
+        return [_allocate_aux_stream(device, name, _busy_stream_ids(device))]
+
+    slot = current_workspace_manager().get_persistent_resource(("ascend_aux_stream", device, name), allocate)
+    stream = slot[0]
+    if avoid_current:
+        busy = _busy_stream_ids(device)
+        if stream.stream_id in busy:
+            replacement = _allocate_aux_stream(device, name, busy)
+            replacement.wait_stream(stream)
+            slot[0] = replacement
+            stream = replacement
+    return stream
 
 
 def global_stream() -> torch.npu.Stream:
@@ -2112,77 +2153,6 @@ def is_mtp_layer(hf_config: Any, layer_name: str | None) -> bool:
     if layer_id is None:
         return False
     return layer_id >= num_hidden_layers
-
-
-def get_compressed_pos_and_indices(
-    num_computed_tokens: np.ndarray,
-    num_scheduled_tokens: np.ndarray,
-    arrange_np: np.ndarray,
-    use_compress: bool,
-    kv_cache_groups,
-) -> tuple[list[np.ndarray], list[np.ndarray], list[np.ndarray]]:
-    """
-    Batch generate compressed position ids for multi-requests on DSv4.
-    Calculate compressed position ids independently for each single request.
-
-    Args:
-        num_computed_tokens: Historical processed token counts of multiple requests, shape=[num_reqs,]
-        num_scheduled_tokens: New scheduled token counts of multiple requests in current step, shape=[num_reqs,]
-
-    Returns:
-        tuple(np.ndarray, np.ndarray):
-            1. Flattened compressed position id array for all requests
-            2. Length of compressed position ids for each individual request
-    """
-    if not use_compress:
-        return None, None, None  # type: ignore[return-value]
-    # Assert input validity
-    assert num_computed_tokens.shape == num_scheduled_tokens.shape, (
-        "num_computed_tokens and num_scheduled_tokens must have the same shape"
-    )
-    assert np.all(num_computed_tokens >= 0) and np.all(num_scheduled_tokens >= 0), (
-        "Token count cannot be negative value"
-    )
-
-    positions_compressed_list = []
-    req_indices_compressed_list = []
-    num_scheduled_tokens_compressed_list = []
-
-    from vllm_ascend.core.kv_cache_compat import (
-        UniformTypeKVCacheSpecs,
-    )
-
-    for kv_cache_group_id, kv_cache_group_spec in enumerate(kv_cache_groups):
-        # Calculate compressed length of historical & total tokens
-        if isinstance(kv_cache_group_spec.kv_cache_spec, UniformTypeKVCacheSpecs):
-            kv_cache_spec = next(iter(kv_cache_group_spec.kv_cache_spec.kv_cache_specs.values()))
-        else:
-            kv_cache_spec = kv_cache_group_spec.kv_cache_spec
-        compress_ratio = getattr(kv_cache_spec, "compress_ratio", 1)
-
-        # Note(qcs): some models use compress_ratio=0 as non-compression tag.
-        if compress_ratio > 1:
-            compressed_historical_len: np.ndarray = num_computed_tokens // compress_ratio
-            compressed_total_len = (num_computed_tokens + num_scheduled_tokens) // compress_ratio
-        else:
-            compressed_historical_len = num_computed_tokens
-            compressed_total_len = num_computed_tokens + num_scheduled_tokens
-
-        # The number of new compressed position ids for each request
-        num_new_compressed_pos = compressed_total_len - compressed_historical_len
-
-        # Core vectorized calculation (no for-loop)
-        pos_starts = compressed_historical_len
-        prefix_offsets = np.concatenate([[0], np.cumsum(num_new_compressed_pos[:-1])])
-        compressed_pos_ids = np.arange(np.sum(num_new_compressed_pos)) + np.repeat(
-            pos_starts - prefix_offsets, num_new_compressed_pos
-        )
-
-        req_indices_compressed: np.ndarray = np.repeat(arrange_np, num_new_compressed_pos)
-        req_indices_compressed_list.append(req_indices_compressed)
-        positions_compressed_list.append(compressed_pos_ids)
-        num_scheduled_tokens_compressed_list.append(num_new_compressed_pos)
-    return positions_compressed_list, req_indices_compressed_list, num_scheduled_tokens_compressed_list
 
 
 def kv_cache_spec_uses_sparse_sfa_c8(kv_cache_spec) -> bool:

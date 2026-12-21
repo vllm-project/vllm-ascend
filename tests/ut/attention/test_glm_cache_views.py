@@ -37,6 +37,7 @@ from vllm_ascend.core.kv_cache_interface import (
     AscendSFAIndexerCacheSpec,
     register_ascend_kv_cache_specs,
 )
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2 import attn_utils
 
 
@@ -614,7 +615,21 @@ def test_specialized_or_incompatible_layouts_route_to_legacy_allocator(monkeypat
     monkeypatch.setattr(attn_utils, "_reshape_kv_cache_v2", lambda **kw: kw["kv_cache_raw_tensors"])
 
     sizes = [get_group_layout(group).block_size for group in config.kv_cache_groups]
-    assert attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), layout, sizes) is legacy.return_value
+    caches = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), layout, sizes)
+    if vllm_version_is("0.35.0"):
+        assert caches is legacy.return_value
+    else:
+        from vllm.v1.kv_cache_interface import KVCacheViews
+
+        assert isinstance(caches, KVCacheViews)
+        assert caches == legacy.return_value
+        assert caches.kernel_block_sizes == tuple(sizes)
+        with pytest.raises(NotImplementedError, match="unified Ascend KV cache"):
+            _ = caches.memory
+        caches["layer"] = torch.empty(1)
+        caches.clear()
+        assert not caches
+        caches.clear()
     legacy.assert_called_once()
 
 
@@ -795,11 +810,19 @@ def test_mooncake_asymmetric_kvpp_prefill_to_unified_decode(monkeypatch, li_c4, 
 
 
 def test_sfa_indexer_dsa_backends_accept_explicit_hnd_layout(monkeypatch):
+    import sys
+
     import vllm.envs as vllm_envs
     import vllm.v1.attention.backends.utils as attn_backend_utils
     from vllm.v1.attention.backends.utils import (
         get_supported_kv_cache_layouts,
         resolve_kv_cache_layout,
+    )
+
+    monkeypatch.setitem(
+        sys.modules,
+        "flash_attn_npu_3",
+        SimpleNamespace(flash_attn_with_kvcache=None, get_scheduler_metadata=None),
     )
 
     from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheBackend

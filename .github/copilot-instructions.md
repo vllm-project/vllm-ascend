@@ -1,1 +1,1 @@
-IMPORTANT: Read and follow [AGENTS.md](/AGENTS.md) in the repository root before beginning any work. It holds this project's contribution rules: what to do before opening a PR, how to register a new test, how to decide on a release note, and the code conventions CI enforces.
+IMPORTANT: Before beginning any work, read and follow the [root AGENTS.md](/AGENTS.md) and the module instructions that apply to your task and the files it affects.
