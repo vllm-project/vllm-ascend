@@ -668,7 +668,7 @@ def _hc_dense_input(tensor: torch.Tensor) -> torch.Tensor:
 @lru_cache(maxsize=1)
 def _hc_tla_supported() -> bool:
     # This TLA specialization uses the A3 UB vector ABI of the pinned compiler.
-    if get_ascend_device_type() != AscendDeviceType.A3 or not hasattr(tl.extra, "tla"):
+    if get_ascend_device_type() != AscendDeviceType.A3 or not hasattr(getattr(tl, "extra", None), "tla"):
         return False
     from importlib.metadata import PackageNotFoundError, version
 
@@ -677,7 +677,7 @@ def _hc_tla_supported() -> bool:
             return False
     except PackageNotFoundError:
         return False
-    return triton.runtime.driver.active.get_current_target().arch == "Ascend910_9382"
+    return getattr(triton.runtime.driver.active.get_current_target(), "arch", None) == "Ascend910_9382"
 
 
 @lru_cache(maxsize=1)
@@ -697,29 +697,29 @@ def try_hc_combine_mix(
     down: torch.Tensor,
     up: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
-    """Dispatch the fixed A3 prefill shape. A miss leaves the normal model path in charge."""
+    """Try the A3 prefill pipeline for full chunks and large mixed batches."""
+    if residual.ndim != 2:
+        return None
+    rows, width = residual.shape
+    device = residual.device
     if (
-        residual.device.type != "npu"
-        or residual.shape != (4096, 8192)
-        or block_output.shape != (4096, 2048)
+        device.type != "npu"
+        or not 3072 <= rows <= 4096
+        or width != 8192
+        or block_output.shape != (rows, 2048)
         or injection is None
-        or injection.shape != (4096, 4)
+        or injection.shape != (rows, 4)
         or gamma is None
         or gamma.shape != (8192,)
         or gamma.dtype != torch.float32
         or down.shape != (272, 8192)
         or up.shape != (8192, 256)
+        or not (residual.dtype == block_output.dtype == injection.dtype == down.dtype == up.dtype == torch.bfloat16)
         or not _hc_tla_supported()
     ):
         return None
     for t in (residual, block_output, injection, down, up, gamma):
-        if (
-            (t is not gamma and t.dtype != torch.bfloat16)
-            or t.device != residual.device
-            or not t.is_contiguous()
-            or t.storage_offset() != 0
-            or is_internal_npu_format(t)
-        ):
+        if t.device != device or not t.is_contiguous() or t.storage_offset() or is_internal_npu_format(t):
             return None
     from vllm_ascend.ops.triton.qwen4_exp.hc_mix_tla import launch_hc_mix
 

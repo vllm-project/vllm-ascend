@@ -12,39 +12,44 @@ from vllm.triton_utils import tl, triton
 tla = tl.extra.tla
 
 
-# A3 uses UB vector instructions. The TLA SIMD API emits register operations
-# for a different architecture. Bind only the three missing UB primitives
-# as private functions in this kernel's TLA module, inlined before lowering.
-def _vector_intrinsics() -> str:
-    def ub(n, dtype, *, view=False):
-        layout = "strided<[1], offset: ?>, " if view else ""
-        return f"memref<{n}x{dtype}, {layout}#hivm.address_space<ub>>"
+def _ub(n, dtype="f32", view=False):
+    layout = "strided<[1], offset: ?>, " if view else ""
+    return f"memref<{n}x{dtype}, {layout}#hivm.address_space<ub>>"
 
-    def cast(name, src, dst):
-        return f"""
-        tt.func private @{name}(%x: {src}, %y: {dst}) {{
-            hivm.hir.vcast ins(%x : {src}) outs(%y : {dst})
-            tt.return
-        }}
-        """
 
-    block = ub(2048, "f32")
-    stream = ub(2048, "f32", view=True)
-    code = cast("weights_f32", ub(4, "bf16", view=True), ub(4, "f32", view=True))
-    code += cast("block_f32", ub(2048, "bf16"), block)
-    code += cast("row_f32", ub(8192, "bf16"), ub(8192, "f32"))
-    code += cast("row_bf16", ub(8192, "f32"), ub(8192, "bf16"))
-    code += f"""
-    tt.func private @scale_block(%x: {block}, %s: f32, %y: {block}) {{
-        hivm.hir.vmul ins(%x, %s : {block}, f32) outs(%y : {block})
-        tt.return
-    }}
-    tt.func private @add_stream(%x: {stream}, %y: {block}) {{
-        hivm.hir.vadd ins(%x, %y : {stream}, {block}) outs(%x : {stream})
+def _op(name, instruction, dst, *inputs, factor=None):
+    """Declare a private A3 UB operation. Its exact signature participates in the JIT key."""
+    types = list(inputs)
+    args = [f"%x{i}" for i in range(len(types))]
+    params = ", ".join(f"{v}: {t}" for v, t in zip(args, types))
+    extra = ""
+    if factor is not None:
+        extra = f"%f = arith.constant {factor:.10e} : f32"
+        args.append("%f")
+        types.append("f32")
+    return f"""
+    tt.func private @{name}({params}, %y: {dst}) {{
+        {extra}
+        hivm.hir.{instruction} ins({", ".join(args)} : {", ".join(types)}) outs(%y : {dst})
         tt.return
     }}
     """
-    return "module {\n" + code + "}\n"
+
+
+# The A3 backend needs UB instructions in place of register SIMD. Both HC
+# kernels bind private functions that are inlined before lowering.
+def _vector_intrinsics() -> str:
+    block = _ub(2048)
+    stream = _ub(2048, view=True)
+    ops = [
+        _op("weights_f32", "vcast", _ub(4, view=True), _ub(4, "bf16", view=True)),
+        _op("block_f32", "vcast", block, _ub(2048, "bf16")),
+        _op("row_f32", "vcast", _ub(8192), _ub(8192, "bf16")),
+        _op("row_bf16", "vcast", _ub(8192, "bf16"), _ub(8192)),
+        _op("scale_block", "vmul", block, block, "f32"),
+        _op("add_stream", "vadd", stream, stream, block),
+    ]
+    return "module {\n" + "".join(ops) + "}\n"
 
 
 class _A3Source(tla._TLAJITFunction.ASTSource):
@@ -98,7 +103,7 @@ def _hc_combine_tla_kernel(residual_ptr, block_ptr, injection_ptr, output_ptr):
             alpha = tla.load_scalar(tla.subview(scales, (c,), (1,)))
             stream = tla.subview(acc, (c * 2048,), (2048,))
             _vector("scale_block", (block_fp32, alpha, product))
-            _vector("add_stream", (stream, product))
+            _vector("add_stream", (stream, product, stream))
         # Round before the following HC layer reads the updated residual.
         _vector("row_bf16", (acc, output))
         tla.store_ub_to_gm(output, tla.view(output_ptr, (8192,), offsets=(row * 8192,)))

@@ -288,25 +288,54 @@ def test_final_combine_tla_dispatch(monkeypatch, rows, variant, expected):
         assert grid == (rows,) and args[1] is dense and args[-1] is out
 
 
+@pytest.mark.parametrize("extra", [None, SimpleNamespace()])
+def test_hc_tla_missing_backend(monkeypatch, extra):
+    monkeypatch.setattr(hc, "get_ascend_device_type", lambda: hc.AscendDeviceType.A3)
+    monkeypatch.setattr(hc, "tl", SimpleNamespace() if extra is None else SimpleNamespace(extra=extra))
+    assert not hc._hc_tla_supported.__wrapped__()
+
+
 @pytest.mark.parametrize(
     "case",
-    ["dense", "partial", "short", "no_weight", "unpacked", "gamma", "offset", "strided", "internal", "device", "abi"],
+    [
+        "dense",
+        "partial",
+        "short",
+        "decode",
+        "mixed",
+        "long",
+        "no_weight",
+        "unpacked",
+        "gamma",
+        "fp16",
+        "offset",
+        "strided",
+        "internal",
+        "device",
+        "abi",
+    ],
 )
-def test_hc_mix_4096_dispatch(monkeypatch, case):
+def test_hc_mix_prefill_dispatch(monkeypatch, case):
     # Check the raw pointer contract without importing a device compiler on CPU.
     device = SimpleNamespace(type="npu", index=0)
 
     def tensor(*shape, dtype=torch.bfloat16):
         return SimpleNamespace(
-            shape=shape, dtype=dtype, device=device, is_contiguous=lambda: True, storage_offset=lambda: 0
+            shape=shape,
+            ndim=len(shape),
+            dtype=dtype,
+            device=device,
+            is_contiguous=lambda: True,
+            storage_offset=lambda: 0,
         )
 
-    x = tensor(4095 if case == "short" else 4096, 8192)
-    block = tensor(4095 if case == "partial" else 4096, 2048)
-    weights = None if case == "no_weight" else tensor(4096, 4)
+    rows = {"short": 3071, "decode": 32, "mixed": 3076, "long": 4097}.get(case, 4096)
+    x = tensor(rows, 8192)
+    block = tensor(rows - int(case == "partial"), 2048)
+    weights = None if case == "no_weight" else tensor(rows, 4)
     gamma = tensor(8192, dtype=torch.bfloat16 if case == "gamma" else torch.float32)
     down = tensor(260 if case == "unpacked" else 272, 8192)
-    up = tensor(8192, 256)
+    up = tensor(8192, 256, dtype=torch.float16 if case == "fp16" else torch.bfloat16)
     if case == "offset":
         down.storage_offset = lambda: 16
     if case == "strided":
@@ -319,7 +348,7 @@ def test_hc_mix_4096_dispatch(monkeypatch, case):
     monkeypatch.setitem(sys.modules, name, SimpleNamespace(launch_hc_mix=lambda *args: args))
     inputs = (x, block, weights, gamma, down, up)
     out = hc.try_hc_combine_mix(*inputs)
-    assert out == (inputs if case == "dense" else None)
+    assert out == (inputs if case in ("dense", "mixed") else None)
 
 
 def test_empty_final_combine_skips_launch(monkeypatch):

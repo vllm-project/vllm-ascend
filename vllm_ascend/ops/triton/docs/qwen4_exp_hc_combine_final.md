@@ -15,7 +15,7 @@
 
 ### A3 prefill
 
-For eligible 4096-row inputs, the model's `combine_and_mix` first tries
+For eligible inputs with 3072 to 4096 rows, the model's `combine_and_mix` first tries
 the [single-launch HC pipeline](qwen4_exp_hc_mix.md). Calling
 `combine_final` directly still computes only the residual. It converts
 internally blocked activations to ND before selecting any raw-pointer

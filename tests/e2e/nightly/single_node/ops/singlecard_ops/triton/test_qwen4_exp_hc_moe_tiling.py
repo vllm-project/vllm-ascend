@@ -71,15 +71,16 @@ def test_hc_combine_blocked_input(rows, blocked):
         torch.npu.config.allow_internal_format = original
 
 
+@pytest.mark.parametrize("rows", [3072, 3073, 3076, 3105, 4095, 4096])
 @torch.inference_mode()
-def test_hc_mix_4096_matches_rowpair_and_textgr():
+def test_hc_mix_prefill_matches_rowpair_and_textgr(rows):
     if _get_hc_combine_tla_kernel() is None:
         pytest.skip("Requires the A3 TLA mixed backend")
     pytest.importorskip("cann_ops_transformer.ops.mhc.text_gated_residual.text_gated_residual")
     opts = dict(device="npu", dtype=torch.bfloat16)
-    x = torch.randn(4096, 8192, **opts)
-    block = torch.randn(4096, 2048, **opts)
-    weights = torch.rand(4096, 4, **opts) * 2
+    x = torch.randn(rows, 8192, **opts)
+    block = torch.randn(rows, 2048, **opts)
+    weights = torch.rand(rows, 4, **opts) * 2
     gamma = torch.randn(8192, device="npu") * 0.1
     down = torch.randn(272, 8192, **opts) * 0.01
     up = torch.randn(8192, 256, **opts) * 0.04
@@ -90,7 +91,7 @@ def test_hc_mix_4096_matches_rowpair_and_textgr():
 
     def check(result):
         assert result is not None
-        combined = _hc_combine_final_rowpair(x, block, weights, 4, 4096, 2048)
+        combined = _hc_combine_final_rowpair(x, block, weights, 4, rows, 2048)
         ref = torch.ops.cann_ops_transformer.text_gated_residual(
             combined.unsqueeze(0),
             down[:256],
@@ -108,8 +109,9 @@ def test_hc_mix_4096_matches_rowpair_and_textgr():
     graph = torch.npu.NPUGraph()
     with torch.npu.graph(graph):
         result = try_hc_combine_mix(*inputs)
-    # Poison the unused twelve padding channels and change the last tile.
+    # Exercise gate-slot reuse and the final partial tile across replays.
     down[260:].fill_(float("nan"))
-    block[-64:].neg_()
-    graph.replay()
-    check(result)
+    for tile in sorted({0, min(48, (rows - 1) // 64), (rows - 1) // 64}):
+        block[tile * 64 : (tile + 1) * 64].neg_()
+        graph.replay()
+        check(result)

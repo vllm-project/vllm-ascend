@@ -305,24 +305,6 @@ class AscendTextGatedResidual(GatedResidual):
     def combine_and_mix(self, hidden_states, prev_block_output, prev_injection):
         if not getattr(self, "_textgr_enabled", True):
             return super().combine_and_mix(hidden_states, prev_block_output, prev_injection)
-        if (
-            not torch.compiler.is_compiling()
-            and hidden_states.shape[0] == 4096
-            and self.use_combine
-            and self.hc_count == 4
-            and self.config.hc_lowrank == 256
-            and self.config.rms_norm_eps == 1e-6
-        ):
-            outputs = try_hc_combine_mix(
-                hidden_states,
-                prev_block_output,
-                prev_injection,
-                self._textgr_gamma,
-                self.input_mix_weight_down_block_inject.weight,
-                self.input_mix_weight_up.weight,
-            )
-            if outputs is not None:
-                return outputs
         # Fused norm consumes a full row of block output for every residual row.
         # Graph padding can leave fewer live block rows; combine_final handles
         # that case with masked loads, followed by the existing mix path.
@@ -340,6 +322,24 @@ class AscendTextGatedResidual(GatedResidual):
             else:
                 combined, normalized = _hc_combine_final_norm(*combine_args)
             return self.mix_textgr_decomposed(combined, use_nz=True, normalized=normalized, fuse_down_activation=True)
+        if (
+            not torch.compiler.is_compiling()
+            and 3072 <= hidden_states.shape[0] <= 4096
+            and self.use_combine
+            and self.hc_count == 4
+            and self.config.hc_lowrank == 256
+            and self.config.rms_norm_eps == 1e-6
+        ):
+            outputs = try_hc_combine_mix(
+                hidden_states,
+                prev_block_output,
+                prev_injection,
+                self._textgr_gamma,
+                self.input_mix_weight_down_block_inject.weight,
+                self.input_mix_weight_up.weight,
+            )
+            if outputs is not None:
+                return outputs
         hidden_states = self.combine(hidden_states, prev_block_output, prev_injection)
         return self.mix(hidden_states)
 
