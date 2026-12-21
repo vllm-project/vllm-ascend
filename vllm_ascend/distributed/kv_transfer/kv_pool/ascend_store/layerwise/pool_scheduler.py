@@ -6,6 +6,7 @@ from uuid import uuid4
 
 from vllm.config import VllmConfig
 from vllm.logger import logger
+from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -125,6 +126,14 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
             and len(cacheable_block_sizes) != len(self.original_block_size)
         ):
             raise ValueError("AscendStore private KV state requires Mooncake block-key or non-layerwise transfer")
+
+    def bind_kv_cache_manager(self, kv_cache_manager: KVCacheManager) -> None:
+        super().bind_kv_cache_manager(kv_cache_manager)
+        if self.layerwise_offload:
+            # A local hash hit cannot prove that every layer still owns its KV.
+            # Keep block hashing and external lookup enabled. Both regular and
+            # hybrid local lookups consult this scheduler's manager before probing.
+            kv_cache_manager.prefix_cache_lookup_enabled = lambda request: False  # type: ignore[method-assign]
 
     def _scheduler_read_keys(self, metadata: AscendConnectorMetadata) -> list[str]:
         public_keys: set[str] = set()
