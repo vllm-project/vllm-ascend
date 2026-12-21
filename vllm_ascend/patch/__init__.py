@@ -494,6 +494,7 @@
 #       Remove the registry integration once upstream provides reuse and teardown hooks.
 #       Remove the TP barrier separately once A2 cold start and sleep/wake pass
 #       without it on supported runtimes for the #25395 reproducer.
+#       Sunset issue: https://github.com/vllm-project/vllm-ascend/issues/27495
 #
 # ** 6. File: worker/patch_fused_moe.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
