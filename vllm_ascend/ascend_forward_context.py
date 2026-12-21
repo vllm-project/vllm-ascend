@@ -16,6 +16,7 @@ from vllm_ascend.device.hardware_profile import (
     MoECommPolicy,
     get_current_hardware_profile,
 )
+from vllm_ascend.device.topology import mc2_group_spans_unverified_hccs_layout
 from vllm_ascend.quantization.quant_type import A5_SUPPORT_MEGA_MOE_QUANT_TYPES, QuantType
 from vllm_ascend.utils import (
     get_pcp_profile_num_tokens,
@@ -383,6 +384,17 @@ def _select_capacity_and_expert_density_moe_comm_method(
         and ep_world_size >= 16
         and (num_tokens is None or num_tokens <= mc2_tokens_capacity)
     ):
+        if mc2_group_spans_unverified_hccs_layout():
+            # Plain MC2 deadlocks on single-host multi-HCCS-ring layouts
+            # (#20051): fall back to ALLGATHER. Force MC2 back with
+            # additional_config.moe_comm_method == "mc2" if you know better.
+            logger.warning_once(
+                "EP group spans multiple HCCS rings on a single host; plain "
+                "MC2 is not verified on this topology (#20051), falling back "
+                "to ALLGATHER for it. To override: "
+                "additional_config.moe_comm_method = 'mc2'."
+            )
+            return MoECommType.ALLGATHER
         return MoECommType.MC2
     return MoECommType.ALLGATHER
 
@@ -455,6 +467,12 @@ _MOE_COMM_SELECTORS = {
     MoECommPolicy.CAPACITY_AND_WORLD_SIZE: _select_capacity_and_world_size_moe_comm_method,
 }
 
+# Whether the one-shot INFO summary of the MoE comm decision has been emitted.
+# The per-forward decision itself stays at DEBUG level (it fires every step);
+# this flag promotes only the first decision to INFO so users can see *why* a
+# method was picked without enabling debug logging (#20051).
+_moe_comm_decision_logged: bool = False
+
 
 def select_moe_comm_method(
     num_tokens: int,
@@ -494,6 +512,13 @@ def select_moe_comm_method(
         moe_comm_type = MoECommType.ALLTOALL
     elif moe_comm_policy is MoECommPolicy.ALLGATHER:
         moe_comm_type = MoECommType.ALLGATHER
+    elif (moe_comm_method_override := get_ascend_config().moe_comm_method) == "allgather":
+        # User-forced escape hatch: never select MC2/FUSED_MC2 from the
+        # capacity policies (e.g. unverified single-host multi-HCCS-ring EP
+        # layouts, #20051).
+        moe_comm_type = MoECommType.ALLGATHER
+    elif moe_comm_method_override == "mc2":
+        moe_comm_type = MoECommType.MC2
     else:
         moe_comm_type = _MOE_COMM_SELECTORS[moe_comm_policy](
             num_tokens,
@@ -512,6 +537,28 @@ def select_moe_comm_method(
         is_draft_model,
         draft_moe_quant_type,
     )
+    global _moe_comm_decision_logged
+    if not _moe_comm_decision_logged:
+        _moe_comm_decision_logged = True
+        ac = get_ascend_config()
+        num_experts = vllm_config.model_config.get_num_experts()
+        ep_world_size = (
+            vllm_config.parallel_config.world_size_across_dp
+            // vllm_config.parallel_config.pipeline_parallel_size
+        )
+        logger.info(
+            "MoE comm method decision: policy=%s, method=%s, override=%s, "
+            "num_experts=%d, ep_world_size=%d, num_experts_per_device=%d, "
+            "mc2_capacity=%s, num_tokens=%d",
+            moe_comm_policy,
+            moe_comm_type,
+            ac.moe_comm_method,
+            num_experts,
+            ep_world_size,
+            num_experts // max(ep_world_size, 1),
+            mc2_tokens_capacity,
+            num_tokens,
+        )
     return moe_comm_type
 
 
