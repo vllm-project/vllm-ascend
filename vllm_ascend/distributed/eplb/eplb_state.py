@@ -21,6 +21,7 @@ from vllm.config.utils import hash_config_cached
 from vllm.distributed import get_ep_group, get_eplb_group
 from vllm.distributed import parallel_state as _parallel_state
 from vllm.distributed.eplb import eplb_state as _eplb_state
+from vllm.distributed.eplb import rebalance_execute as _rebalance_execute
 from vllm.distributed.eplb.policy import AbstractEplbPolicy
 from vllm.distributed.parallel_state import (
     get_pp_group,
@@ -32,11 +33,18 @@ from vllm.forward_context import get_forward_context
 from vllm.logger import logger
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.network_utils import get_ip
+from vllm.utils.torch_utils import PIN_MEMORY
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
 from vllm_ascend import ascend_config
 from vllm_ascend.device.hardware_profile import MoECommPolicy, get_current_hardware_profile
-from vllm_ascend.distributed.eplb.eplb_communicator import AscendHixlEplbCommunicator, _HixlSession
+from vllm_ascend.distributed.eplb.eplb_communicator import (
+    AscendHcclEplbCommunicator,
+    AscendHixlEplbCommunicator,
+    _HixlSession,
+    receive_buffer_for_layer,
+)
+from vllm_ascend.distributed.eplb.explicit_transfer import stage_explicit_layer_transfer
 from vllm_ascend.distributed.eplb.placement import PlacementExporter
 from vllm_ascend.distributed.eplb.policy import PreparedLoadStats
 from vllm_ascend.distributed.eplb.policy.factory import create_eplb_policy
@@ -48,6 +56,7 @@ from vllm_ascend.distributed.eplb.tensor_ops import (
 from vllm_ascend.utils import vllm_version_is
 
 ASYNC_EPLB_CYCLE_COMMITTED_LOG = "Ascend async EPLB cycle committed"
+SYNC_EPLB_CYCLE_COMMITTED_LOG = "Ascend sync EPLB cycle committed"
 _EPLB_CLOSE_TIMEOUT_SECONDS = 300
 _EPLB_EVENT_POLL_SECONDS = 0.1
 EXPERT_MAPPING_EP_SIZE: ContextVar[int] = ContextVar("vllm_ascend_expert_mapping_ep_size", default=1)
@@ -258,6 +267,65 @@ def refresh_model_routing_tables(
             model_state.expert_load_window.zero_()
             if hasattr(model_state, "_load_mapping_generation"):
                 model_state._load_mapping_generation += 1
+
+
+def _pin_host_map(src: torch.Tensor) -> torch.Tensor:
+    if PIN_MEMORY and src.is_cpu and not src.is_pinned():
+        return src.pin_memory()
+    return src
+
+
+def prepare_commit_maps(
+    model_state: Any,
+    physical_map: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Derive padded logical maps and replica counts and pin host copies."""
+    logical_map, replica_count = _eplb_state.compute_logical_maps(
+        physical_map,
+        model_state.logical_to_physical_map.shape[1],
+    )
+    padding = model_state.logical_to_physical_map.shape[-1] - logical_map.shape[-1]
+    if padding < 0:
+        raise ValueError("EPLB produced more replicas than the configured capacity")
+    if padding:
+        logical_map = torch.nn.functional.pad(logical_map, (0, padding), value=-1)
+    return _pin_host_map(physical_map), _pin_host_map(logical_map), _pin_host_map(replica_count)
+
+
+def commit_ascend_maps_for_layer(
+    model_state: Any,
+    physical_to_logical_map: torch.Tensor,
+    logical_to_physical_map: torch.Tensor,
+    logical_replica_count: torch.Tensor,
+    layer_idx: int,
+) -> None:
+    """Validate destination shapes upfront and copy one layer's maps onto device."""
+    physical_dst = model_state.physical_to_logical_map[layer_idx]
+    logical_dst = model_state.logical_to_physical_map[layer_idx]
+    replica_dst = model_state.logical_replica_count[layer_idx]
+    if physical_to_logical_map.shape != physical_dst.shape:
+        raise ValueError("EPLB cannot change the number of physical experts")
+    if logical_to_physical_map.shape != logical_dst.shape:
+        raise ValueError("Prepared logical map does not match the configured capacity")
+    if logical_replica_count.shape != replica_dst.shape:
+        raise ValueError("Prepared replica counts do not match the number of logical experts")
+    physical_dst.copy_(physical_to_logical_map, non_blocking=True)
+    logical_dst.copy_(logical_to_physical_map, non_blocking=True)
+    replica_dst.copy_(logical_replica_count, non_blocking=True)
+
+
+def record_placement_commit(model_state: Any, layer_idx: int, layer_map: torch.Tensor | None, target: Any) -> None:
+    """Record a committed layer placement for export and STAIR hysteresis."""
+    export_map = getattr(model_state, "_placement_export_map", None)
+    if export_map is not None and layer_map is not None:
+        export_map[layer_idx].copy_(layer_map)
+        on_committed = getattr(model_state, "_on_placement_layer_committed", None)
+        if on_committed is not None:
+            on_committed()
+    if hasattr(target, "predicted_mean_ratios"):
+        predicted_ratio = target.predicted_mean_ratios[layer_idx]
+        if np.isfinite(predicted_ratio):
+            model_state._last_committed_mean_ratios[layer_idx] = predicted_ratio
 
 
 def _raise_if_async_worker_stopped(state: Any) -> None:
@@ -901,7 +969,22 @@ class AscendEplbState(_eplb_state.EplbState):
         if should_gate and not self._has_global_fresh_recorded_load():
             return None
 
-        if use_custom_async_stats:
+        use_ascend_sync = (
+            not self.is_async
+            and not is_profile
+            and rank_mapping is None
+            and (
+                self.uses_custom_load_stats
+                or any(
+                    isinstance(getattr(model_state, "communicator", None), AscendHcclEplbCommunicator)
+                    for model_state in self.model_states.values()
+                )
+            )
+        )
+        if use_ascend_sync:
+            self._rearrange_sync()
+            result = None
+        elif use_custom_async_stats:
             self._last_included_load_steps = None
             global_load_stats = self.collect_global_load_stats()
             if global_load_stats is not None:
@@ -916,12 +999,222 @@ class AscendEplbState(_eplb_state.EplbState):
                 is_profile=is_profile,
                 rank_mapping=rank_mapping,
             )
-        if not is_profile and not self.is_async:
-            for model_state in self.model_states.values():
-                refresh_model_routing_tables(model_state)
+            if not is_profile and not self.is_async:
+                for model_state in self.model_states.values():
+                    refresh_model_routing_tables(model_state)
         if not is_profile:
             self._has_fresh_recorded_load = False
         return result
+
+    def _collect_default_sync_load(self) -> None:
+        loads = [
+            self._map_physical_stats_to_logical(
+                model_state, PreparedLoadStats(model_state.expert_load_window)
+            ).values.sum(dim=0)
+            for model_state in self.model_states.values()
+        ]
+        if len({load.shape[1] for load in loads}) > 1:
+            reduced_loads = [self._allreduce_list([load])[0] for load in loads]
+        else:
+            reduced_loads = self._allreduce_list(loads)
+        for model_state, reduced in zip(self.model_states.values(), reduced_loads):
+            model_state.last_expert_load = reduced
+
+    def _plan_sync_mapping(
+        self,
+        model_state: Any,
+        old_mapping: torch.Tensor,
+        load_stats: PreparedLoadStats | None,
+        num_nodes: int,
+        num_gpus: int,
+        rank_node_ids: np.ndarray,
+    ) -> torch.Tensor:
+        model = model_state.model
+        rebalance: Callable[..., torch.Tensor] = self.policy.rebalance_experts
+        if load_stats is not None:
+            with gpu_sync_allowed():
+                cpu_stats = PreparedLoadStats(load_stats.values.cpu(), load_stats.sample_counts)
+            return rebalance(
+                cpu_stats,
+                model.num_physical_experts,
+                model.num_expert_groups,
+                num_nodes,
+                num_gpus,
+                old_mapping,
+                last_committed_mean_ratios=model_state._last_committed_mean_ratios,
+                rank_node_ids=rank_node_ids,
+            )
+        with gpu_sync_allowed():
+            reduced_load = model_state.last_expert_load.cpu()
+        params = inspect.signature(rebalance).parameters
+        if "stats" in params and "num_replicas" not in params:
+            stats = _eplb_state.EplbStats(
+                global_expert_load_window=reduced_load,
+                num_replicas=model.num_physical_experts,
+                num_groups=model.num_expert_groups,
+                num_nodes=num_nodes,
+                num_gpus=num_gpus,
+            )
+            return rebalance(stats, old_mapping)
+        return rebalance(
+            reduced_load, model.num_physical_experts, model.num_expert_groups, num_nodes, num_gpus, old_mapping
+        )
+
+    @staticmethod
+    def _transfer_sync_layer(
+        model_state: Any,
+        layer_idx: int,
+        old_mapping: torch.Tensor,
+        cycle_target: Any,
+        eplb_group: torch.distributed.ProcessGroup,
+        ep_rank: int,
+    ) -> None:
+        layer_buffer: Any = receive_buffer_for_layer(model_state, layer_idx)
+        weights = model_state.model.expert_weights[layer_idx]
+        old_layer = old_mapping[layer_idx]
+        new_layer = cycle_target[layer_idx]
+        if hasattr(cycle_target, "source_rank_ids") and hasattr(cycle_target, "source_slot_ids"):
+            metadata = stage_explicit_layer_transfer(
+                old_layer_indices=old_layer,
+                new_layer_indices=new_layer,
+                source_rank_ids=cycle_target.source_rank_ids[layer_idx],
+                source_slot_ids=cycle_target.source_slot_ids[layer_idx],
+                expert_weights=weights,
+                expert_weight_buffers=layer_buffer,
+                ep_group=eplb_group,
+                communicator=model_state.communicator,
+                stream=None,
+                layer_idx=layer_idx,
+            )
+        else:
+            metadata = _rebalance_execute.move_to_buffer(
+                num_local_experts=len(weights[0]),
+                old_indices=old_layer.numpy(),
+                new_indices=new_layer.numpy(),
+                expert_weights=weights,
+                expert_weights_buffers=layer_buffer,
+                stream=None,
+                ep_rank=ep_rank,
+                communicator=model_state.communicator,
+                layer_idx=layer_idx,
+            )
+        _eplb_state.move_from_buffer(
+            expert_weights=weights,
+            expert_weights_buffers=layer_buffer,
+            transfer_metadata=metadata,
+            new_indices=new_layer.numpy(),
+            ep_rank=ep_rank,
+        )
+
+    @staticmethod
+    def _log_sync_commit(
+        model_name: str,
+        changed_layers: int,
+        elapsed_ms: float,
+        cycle_target: Any,
+        rank_node_ids: np.ndarray,
+    ) -> None:
+        summary = getattr(cycle_target, "predicted_imbalance_summary", None)
+        if summary is None or not hasattr(cycle_target, "source_rank_ids"):
+            logger.info(
+                "%s: model=%s changed_layers=%d elapsed_ms=%.3f",
+                SYNC_EPLB_CYCLE_COMMITTED_LOG,
+                model_name,
+                changed_layers,
+                elapsed_ms,
+            )
+            return
+        source_ranks = np.asarray(cycle_target.source_rank_ids)
+        destination_ranks = np.arange(source_ranks.shape[-2]).reshape(1, -1, 1)
+        rank_transfers = np.count_nonzero(source_ranks != destination_ranks)
+        cross_node_transfers = np.count_nonzero(rank_node_ids[source_ranks] != rank_node_ids[destination_ranks])
+        mean_before, p95_before, mean_after, p95_after = summary
+        logger.info(
+            "%s: model=%s changed_layers=%d elapsed_ms=%.3f mean=%.4f->%.4f p95=%.4f->%.4f "
+            "rank_transfers=%d cross_node_transfers=%d",
+            SYNC_EPLB_CYCLE_COMMITTED_LOG,
+            model_name,
+            changed_layers,
+            elapsed_ms,
+            mean_before,
+            mean_after,
+            p95_before,
+            p95_after,
+            rank_transfers,
+            cross_node_transfers,
+        )
+
+    def _rearrange_sync(self) -> None:
+        """Run synchronous step-boundary EPLB rearrangement for changed layers."""
+        global_load_stats = None
+        if self.uses_custom_load_stats:
+            self._last_included_load_steps = None
+            global_load_stats = self.collect_global_load_stats()
+            if global_load_stats is None:
+                return
+            if getattr(self, "_exporter", None) is not None:
+                self._maybe_evaluate_and_export_placement(included_steps=self._last_included_load_steps)
+        else:
+            if getattr(self, "_exporter", None) is not None:
+                self._maybe_evaluate_and_export_placement(included_steps=self._resolve_included_load_steps())
+            self._collect_default_sync_load()
+
+        rank_node_ids = self.get_rank_node_ids()
+        num_nodes = len(np.unique(rank_node_ids))
+        eplb_group = get_eplb_group().device_group
+        ep_rank = eplb_group.rank()
+        num_gpus = eplb_group.size()
+        policy_num_nodes = num_nodes
+        if global_load_stats is None and num_gpus % num_nodes:
+            logger.warning_once(
+                "EPLB cannot divide %d ranks evenly across %d nodes. Using a single node for placement.",
+                num_gpus,
+                num_nodes,
+            )
+            policy_num_nodes = 1
+        for model_key, model_state in self.model_states.items():
+            started_at = time.perf_counter()
+            with gpu_sync_allowed():
+                old_mapping = model_state.physical_to_logical_map.cpu()
+            new_mapping = self._plan_sync_mapping(
+                model_state,
+                old_mapping,
+                global_load_stats[model_key] if global_load_stats is not None else None,
+                policy_num_nodes,
+                num_gpus,
+                rank_node_ids,
+            )
+            if new_mapping.device.type != "cpu":
+                raise RuntimeError("EPLB policy returned a non-CPU expert mapping")
+            if new_mapping.shape != old_mapping.shape:
+                raise ValueError("EPLB planner changed the mapping shape")
+            changed_layers = torch.nonzero((old_mapping != new_mapping).any(dim=1)).flatten().tolist()
+            if not changed_layers:
+                continue
+            cycle_target = new_mapping
+            new_mapping, new_logical_map, new_replica_count = prepare_commit_maps(model_state, new_mapping)
+            set_stream = getattr(model_state.communicator, "set_stream", None)
+            if callable(set_stream):
+                set_stream(None)
+            for layer_idx in changed_layers:
+                self._transfer_sync_layer(model_state, layer_idx, old_mapping, cycle_target, eplb_group, ep_rank)
+                commit_ascend_maps_for_layer(
+                    model_state,
+                    new_mapping[layer_idx],
+                    new_logical_map[layer_idx],
+                    new_replica_count[layer_idx],
+                    layer_idx,
+                )
+                refresh_model_routing_tables(model_state, layer_idx)
+                record_placement_commit(model_state, layer_idx, cycle_target[layer_idx], cycle_target)
+            if ep_rank == 0:
+                self._log_sync_commit(
+                    getattr(model_state, "model_name", model_key),
+                    len(changed_layers),
+                    (time.perf_counter() - started_at) * 1000,
+                    cycle_target,
+                    rank_node_ids,
+                )
 
     def drain_async(self) -> None:
         """Acknowledge changed-layer and no-op results through one lifecycle."""

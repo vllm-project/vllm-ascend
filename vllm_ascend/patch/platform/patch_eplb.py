@@ -27,21 +27,28 @@ from vllm.model_executor.model_loader import default_loader as _default_loader
 from vllm.model_executor.model_loader import ep_weight_filter as _ep_weight_filter
 from vllm.model_executor.model_loader import utils as _loader_utils
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
-from vllm.utils.torch_utils import PIN_MEMORY
 
 from vllm_ascend.distributed.eplb.eplb_communicator import (
     AscendGlooEplbCommunicator,
+    AscendHcclEplbCommunicator,
     AscendHixlEplbCommunicator,
+    receive_buffer_for_layer,
 )
 from vllm_ascend.distributed.eplb.eplb_state import (
     ASYNC_EPLB_CYCLE_COMMITTED_LOG,
     EXPERT_MAPPING_EP_SIZE,
     AscendEplbState,
+    commit_ascend_maps_for_layer,
+    prepare_commit_maps,
+    record_placement_commit,
     refresh_model_routing_tables,
 )
 from vllm_ascend.distributed.eplb.explicit_transfer import stage_explicit_layer_transfer
 from vllm_ascend.distributed.eplb.placement import ACTIVE_STATIC_CONTROLLER
 from vllm_ascend.distributed.eplb.policy import PreparedLoadStats
+
+_prepare_commit_maps = prepare_commit_maps
+_commit_ascend_maps_for_layer = commit_ascend_maps_for_layer
 
 _PATCH_MARKER = "_vllm_ascend_eplb_patch"
 # Old async APIs pass one target layer at a time. Preserve the augmented full
@@ -315,12 +322,12 @@ def _patch_eplb_communicator_config() -> None:
     communicator_field = getattr(config_cls, "__dataclass_fields__", {}).get("communicator")
     if communicator_field is None:
         raise RuntimeError("Unsupported vLLM EPLB contract: communicator field is missing.")
-    communicator_type = Literal["torch_nccl", "torch_gloo", "nixl", "pynccl", "hixl"] | None
+    communicator_type = Literal["torch_nccl", "torch_gloo", "nixl", "pynccl", "hixl", "hccl"] | None
     if communicator_field.type == communicator_type and communicator_field.default is None:
         return
 
     if communicator_field.type != communicator_type:
-        _parallel_config.EPLBCommunicatorBackend = Literal["torch_nccl", "torch_gloo", "nixl", "pynccl", "hixl"]
+        _parallel_config.EPLBCommunicatorBackend = Literal["torch_nccl", "torch_gloo", "nixl", "pynccl", "hixl", "hccl"]
         config_cls.__annotations__["communicator"] = communicator_type
         communicator_field.type = communicator_type
     communicator_field.default = None
@@ -352,6 +359,13 @@ def _wrap_communicator_factory(original_factory):
                 cpu_group=bound.arguments["group_coordinator"].cpu_group,
                 all_expert_weights=bound.arguments["expert_weights"],
                 expert_buffer=bound.arguments["expert_buffer"],
+            )
+        if backend == "hccl":
+            return AscendHcclEplbCommunicator(
+                device_group=bound.arguments["group_coordinator"].device_group,
+                cpu_group=bound.arguments["group_coordinator"].cpu_group,
+                expert_buffer=bound.arguments["expert_buffer"],
+                all_expert_weights=bound.arguments["expert_weights"],
             )
         return original_factory(*bound.args, **bound.kwargs)
 
@@ -626,7 +640,7 @@ def _wrap_async_worker(original_worker):
                 # Pinning may replace the tensor, and the foreground clears the
                 # communicator's target before acknowledging the last result.
                 cycle_target = new_mapping
-                new_mapping, new_logical_map, new_replica_count = _prepare_commit_maps(
+                new_mapping, new_logical_map, new_replica_count = prepare_commit_maps(
                     model_state,
                     new_mapping,
                 )
@@ -750,19 +764,7 @@ def _receive_buffer_for_layer(model_state, layer_idx: int) -> Sequence[Any]:
     communicators of other backends have no such method and keep the single
     buffer that every layer shares.
     """
-    communicator = model_state.communicator
-    expert_buffer_for_layer = getattr(communicator, "expert_buffer_for_layer", None)
-    if expert_buffer_for_layer is None:
-        if isinstance(communicator, (AscendGlooEplbCommunicator, AscendHixlEplbCommunicator)):
-            raise RuntimeError(
-                f"{type(communicator).__name__} must implement expert_buffer_for_layer(): "
-                "the layers of a mixed-quantization model cannot share one receive buffer"
-            )
-        # Upstream communicators only rearrange models whose layers share the
-        # layout of the first one, so the shared buffer is the right one there.
-        logger.debug("EPLB communicator %s shares one expert buffer across layers", type(communicator).__name__)
-        return model_state.expert_buffer
-    return expert_buffer_for_layer(layer_idx)
+    return receive_buffer_for_layer(model_state, layer_idx)
 
 
 def _move_changed_layer_to_workspace(model_state, ep_rank: int) -> None:
@@ -779,7 +781,7 @@ def _move_changed_layer_to_workspace(model_state, ep_rank: int) -> None:
             new_indices=result.new_physical_to_logical_map.numpy(),
             ep_rank=ep_rank,
         )
-        _commit_ascend_maps_for_layer(
+        commit_ascend_maps_for_layer(
             model_state,
             result.new_physical_to_logical_map,
             result.new_logical_to_physical_map,
@@ -790,58 +792,6 @@ def _move_changed_layer_to_workspace(model_state, ep_rank: int) -> None:
         model_state.rebalanced = False
     model_state.pending_result = None
     result.consumed_event.record()
-
-
-def _pin_host_map(src: torch.Tensor) -> torch.Tensor:
-    if PIN_MEMORY and src.is_cpu and not src.is_pinned():
-        return src.pin_memory()
-    return src
-
-
-def _prepare_commit_maps(
-    model_state,
-    physical_map: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    logical_map, replica_count = _eplb_state.compute_logical_maps(
-        physical_map,
-        model_state.logical_to_physical_map.shape[1],
-    )
-    padding = model_state.logical_to_physical_map.shape[-1] - logical_map.shape[-1]
-    if padding < 0:
-        raise ValueError("Async EPLB produced more replicas than the configured capacity")
-    if padding:
-        logical_map = torch.nn.functional.pad(logical_map, (0, padding), value=-1)
-    return (
-        _pin_host_map(physical_map),
-        _pin_host_map(logical_map),
-        _pin_host_map(replica_count),
-    )
-
-
-def _copy_host_map(src: torch.Tensor, dst: torch.Tensor) -> None:
-    dst.copy_(src, non_blocking=True)
-
-
-def _commit_ascend_maps_for_layer(
-    model_state,
-    physical_to_logical_map: torch.Tensor,
-    logical_to_physical_map: torch.Tensor,
-    logical_replica_count: torch.Tensor,
-    layer_idx: int,
-) -> None:
-    physical_dst = model_state.physical_to_logical_map[layer_idx]
-    if physical_to_logical_map.shape != physical_dst.shape:
-        raise ValueError("Async EPLB cannot change the number of physical experts")
-    _copy_host_map(physical_to_logical_map, physical_dst)
-
-    logical_dst = model_state.logical_to_physical_map[layer_idx]
-    if logical_to_physical_map.shape != logical_dst.shape:
-        raise ValueError("Prepared logical map does not match the configured capacity")
-    _copy_host_map(logical_to_physical_map, logical_dst)
-    _copy_host_map(
-        logical_replica_count,
-        model_state.logical_replica_count[layer_idx],
-    )
 
 
 def _patch_changed_layer_transfer() -> None:
@@ -889,17 +839,8 @@ def _wrap_move_to_workspace(original_move, model_state_parameter: str = "model_s
                 result = original_move(*bound.args, **bound.kwargs)
             if layer_idx is not None:
                 refresh_model_routing_tables(model_state, layer_idx)
-                export_map = getattr(model_state, "_placement_export_map", None)
                 committed_layer_map = getattr(pending_result, "new_physical_to_logical_map", None)
-                if export_map is not None and committed_layer_map is not None:
-                    export_map[layer_idx].copy_(committed_layer_map)
-                    on_committed = getattr(model_state, "_on_placement_layer_committed", None)
-                    if on_committed is not None:
-                        on_committed()
-                if full_target is not None and hasattr(full_target, "predicted_mean_ratios"):
-                    predicted_ratio = full_target.predicted_mean_ratios[layer_idx]
-                    if np.isfinite(predicted_ratio):
-                        model_state._last_committed_mean_ratios[layer_idx] = predicted_ratio
+                record_placement_commit(model_state, layer_idx, committed_layer_map, full_target)
             if is_last_result:
                 _clear_transfer_target(model_state.communicator)
                 hixl_timings = getattr(model_state.communicator, "_eplb_hixl_phase_timings", [])

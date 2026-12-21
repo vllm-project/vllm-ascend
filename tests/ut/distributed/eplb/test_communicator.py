@@ -1,8 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
+import ctypes
+import sys
+from types import SimpleNamespace
 from unittest.mock import MagicMock, call
 
+import numpy as np
 import pytest
 import torch
 import torch_npu
@@ -12,7 +16,7 @@ from vllm.distributed.eplb.eplb_communicator import (
 )
 
 from vllm_ascend.distributed.eplb import eplb_communicator
-from vllm_ascend.distributed.eplb.eplb_communicator import AscendGlooEplbCommunicator
+from vllm_ascend.distributed.eplb.eplb_communicator import AscendGlooEplbCommunicator, AscendHcclEplbCommunicator
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts, EplbExpertTensorList
 from vllm_ascend.quantization.method_adapters import AscendFusedMoEMethod
 from vllm_ascend.quantization.methods.base import AscendMoEScheme
@@ -287,7 +291,8 @@ def test_the_cast_travels_from_the_quant_method_to_the_receive_buffers():
         assert communicator._destination_cast_kwargs(destination) == spec.cast_kwargs()
 
 
-def test_a_layer_of_another_expert_layout_gets_its_own_receive_buffers():
+@pytest.mark.parametrize("communicator_cls", [AscendGlooEplbCommunicator, AscendHcclEplbCommunicator])
+def test_a_layer_of_another_expert_layout_gets_its_own_receive_buffers(communicator_cls):
     """Only the layers sharing the first layer's expert layout can reuse its buffer.
 
     A model mixing quantization formats exports views of other shapes, and a layer cast with other parameters also
@@ -303,8 +308,8 @@ def test_a_layer_of_another_expert_layout_gets_its_own_receive_buffers():
         EplbExpertTensorList([torch.ones(4, 1) for _ in range(2)]),
     ]
 
-    communicator = AscendGlooEplbCommunicator(
-        cpu_group=MagicMock(),
+    communicator = communicator_cls(
+        MagicMock(),
         expert_buffer=shared,
         all_expert_weights=[same_layout_layer, packed_layer],
     )
@@ -314,7 +319,8 @@ def test_a_layer_of_another_expert_layout_gets_its_own_receive_buffers():
     assert packed is not shared
     assert [tuple(tensor.shape) for tensor in packed[0]] == [(2, 2), (2, 2)]
     assert packed[0].nz_cast_spec is packed_spec
-    assert communicator._destination_cast_kwargs(packed[0][1]) == packed_spec.cast_kwargs()
+    if isinstance(communicator, AscendGlooEplbCommunicator):
+        assert communicator._destination_cast_kwargs(packed[0][1]) == packed_spec.cast_kwargs()
 
 
 @pytest.mark.parametrize("fmt", [0, 30, ACL_FORMAT_FRACTAL_NZ])
@@ -423,3 +429,279 @@ def test_layers_whose_views_only_differ_in_npu_storage_format_get_their_own_buff
 
     assert communicator.expert_buffer_for_layer(0) is nz
     assert communicator.expert_buffer_for_layer(1) is own
+
+
+def _hccl_group(rank=0, size=1):
+    return SimpleNamespace(rank=lambda: rank, size=lambda: size)
+
+
+@pytest.mark.parametrize(("batch_bytes", "rounds"), [(64, 1), (5, 8)])
+def test_hccl_exchanges_sorted_experts_in_byte_rounds(monkeypatch, batch_bytes, rounds):
+    groups = [_hccl_group(rank, 4) for rank in range(4)]
+    comms = [AscendHcclEplbCommunicator(group, max_batch_bytes=batch_bytes) for group in groups]
+    strided = torch.arange(6, dtype=torch.int32).view(2, 3).t()
+    offset = torch.arange(5, dtype=torch.int16)[1:]
+    small = torch.tensor([17, 31], dtype=torch.uint8)
+    extra = torch.tensor([55, 63], dtype=torch.uint8)
+    dest = torch.full((3, 4), -1, dtype=torch.int32)
+    offset_dest = torch.full((5,), -1, dtype=torch.int16)
+    other = torch.empty_like(small)
+    tail = torch.empty_like(extra)
+    first_peer = torch.empty(1, dtype=torch.int32)
+    second_peer = torch.empty_like(small)
+    comms[0].add_send([offset], 2, 7)
+    comms[0].add_send([torch.tensor([42], dtype=torch.int32)], 1, 5)
+    comms[0].add_send([strided, small], 2, 3)
+    comms[0].add_send([extra], 2, 3)
+    comms[1].add_send([small], 2, 9)
+    comms[1].add_recv([first_peer], 0, 5)
+    comms[2].add_recv([second_peer], 1, 9)
+    comms[2].add_recv([dest[:, ::2], other], 0, 3)
+    comms[2].add_recv([offset_dest[1:]], 0, 7)
+    comms[2].add_recv([tail], 0, 3)
+    messages = {}
+    calls = [0] * len(groups)
+
+    def reduce_max(value, *, op, group):
+        assert op == torch.distributed.ReduceOp.MAX
+        assert value.item() == [40, 4, 38, 0][group.rank()]
+        value.fill_(40)
+
+    def exchange(output, input, *, output_split_sizes, input_split_sizes, group):
+        rank = group.rank()
+        index = calls[rank]
+        calls[rank] += 1
+        assert input.dtype == output.dtype == torch.uint8
+        assert input.numel() and output.numel()
+        assert input.numel() <= batch_bytes + len(groups) + 1
+        assert output.numel() <= batch_bytes + len(groups) + 1
+        if rank in (0, 2, 3):
+            assert input_split_sizes[rank] == output_split_sizes[rank] == 1
+        for peer, part in enumerate(input.split(input_split_sizes)):
+            if part.numel():
+                messages[rank, peer, index] = part.clone()
+        for peer, part in enumerate(output.split(output_split_sizes)):
+            if part.numel():
+                payload = messages.pop((peer, rank, index))
+                assert part.shape == payload.shape
+                part.copy_(payload)
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", reduce_max)
+    monkeypatch.setattr(torch.distributed, "all_to_all_single", exchange)
+    for comm in comms:
+        comm.execute()
+
+    assert calls == [rounds] * len(groups)
+    assert not messages
+    assert torch.equal(dest[:, ::2], strided) and (dest[:, 1::2] == -1).all()
+    assert torch.equal(offset_dest[1:], offset) and offset_dest[0] == -1
+    assert torch.equal(other, small) and torch.equal(tail, extra)
+    assert first_peer.item() == 42 and torch.equal(second_peer, small)
+
+
+def test_hccl_skips_an_empty_global_exchange(monkeypatch):
+    cpu_group = _hccl_group()
+    comm = AscendHcclEplbCommunicator(_hccl_group(), cpu_group=cpu_group)
+    reduce_max = MagicMock()
+    exchange = MagicMock()
+    monkeypatch.setattr(torch.distributed, "all_reduce", reduce_max)
+    monkeypatch.setattr(torch.distributed, "all_to_all_single", exchange)
+    comm.add_send([torch.empty(0)], 0, 0)
+    comm.execute()
+    assert comm.needs_profile_buffer_reservation is False
+    assert reduce_max.call_args.kwargs["group"] is cpu_group
+    assert reduce_max.call_args.args[0].item() == 0
+    exchange.assert_not_called()
+    comm.set_transfer_context(np.arange(1), 1)
+
+
+@pytest.mark.parametrize(("operation", "bad_rank"), [("add_send", -1), ("add_recv", 1)])
+def test_hccl_rejects_invalid_peers_and_clears_pending_transfers_after_failure(monkeypatch, operation, bad_rank):
+    comm = AscendHcclEplbCommunicator(_hccl_group())
+    enqueue = getattr(comm, operation)
+    with pytest.raises(ValueError, match="rank"):
+        enqueue([torch.ones(1)], bad_rank, 0)
+    comm.set_transfer_context(np.arange(1), 0)
+    enqueue([torch.ones(1)], 0, 0)
+    with pytest.raises(RuntimeError, match="pending transfers"):
+        comm.set_transfer_context(np.arange(1), 1)
+    monkeypatch.setattr(torch.distributed, "all_reduce", MagicMock(side_effect=RuntimeError("reduce failed")))
+    with pytest.raises(RuntimeError, match="reduce failed"):
+        comm.execute()
+    comm.set_transfer_context(np.arange(1), 1)
+
+
+def _patch_npu_acl(monkeypatch, *, npu_format=ACL_FORMAT_FRACTAL_NZ, memcpy_side_effect=None, sync_return=0):
+    acl = MagicMock()
+    if memcpy_side_effect is None:
+        acl.rt.memcpy_async.return_value = 0
+    else:
+        acl.rt.memcpy_async.side_effect = memcpy_side_effect
+    acl.rt.synchronize_stream.return_value = sync_return
+    monkeypatch.setitem(sys.modules, "acl", acl)
+    monkeypatch.setattr(torch_npu, "get_npu_format", lambda _: npu_format)
+    monkeypatch.setattr(torch.Tensor, "device", SimpleNamespace(type="npu"))
+    empty = torch.empty
+    monkeypatch.setattr(torch, "empty", lambda size, device=None, dtype=None: empty(size, device="cpu", dtype=dtype))
+    monkeypatch.setattr(torch.distributed, "all_reduce", MagicMock())
+    exchange = MagicMock()
+    monkeypatch.setattr(torch.distributed, "all_to_all_single", exchange)
+    current_stream = MagicMock(return_value=MagicMock(npu_stream=123))
+    monkeypatch.setattr(torch.npu, "current_stream", current_stream)
+    return acl, exchange, current_stream
+
+
+@pytest.mark.parametrize(
+    ("stacked", "stream_mode", "max_batch_bytes"), [(False, "none", 64), (True, "generic", 12), (True, "npu", 64)]
+)
+def test_hccl_copies_padded_nz_storage_with_physical_slot_offsets(monkeypatch, stacked, stream_mode, max_batch_bytes):
+    slots = 3 if stacked else 1
+    source = torch.arange(16 * slots, dtype=torch.uint8)
+    destination = torch.empty_like(source)
+
+    def weight_view(storage):
+        logical = storage[: 6 * slots].view(slots, 2, 3)
+        return logical if stacked else EplbExpertTensorList([logical[0]])
+
+    weights, buffer = weight_view(source), weight_view(destination)
+    src_slots, dst_slots = ([1], [2]) if stacked else ([0], [0])
+    if max_batch_bytes == 12:
+        src_slots.append(0)
+        dst_slots.append(0)
+    acl, exchange, current_stream = _patch_npu_acl(monkeypatch)
+    comm = AscendHcclEplbCommunicator(
+        _hccl_group(), _hccl_group(), [buffer], [[weights]], max_batch_bytes=max_batch_bytes
+    )
+    if stream_mode == "npu":
+        explicit = MagicMock(npu_stream=456)
+        comm.set_stream(explicit)
+    elif stream_mode == "generic":
+        comm.set_stream(MagicMock(spec=torch.Stream))
+    comm.add_send([weights[slot] for slot in src_slots], 0, 7)
+    comm.add_recv([buffer[slot] for slot in dst_slots], 0, 7)
+    comm.execute()
+
+    expected_ptr = 456 if stream_mode == "npu" else 123
+    expected_stream = explicit if stream_mode == "npu" else current_stream.return_value
+    if stream_mode == "npu":
+        current_stream.assert_not_called()
+
+    if max_batch_bytes == 64:
+        assert exchange.call_count == 1
+        recv_buf, send_buf = exchange.call_args.args
+        assert recv_buf.numel() == send_buf.numel() == 16
+        assert acl.rt.memcpy_async.call_args_list == [
+            call(send_buf.data_ptr(), 16, source.data_ptr() + src_slots[0] * 16, 16, 3, expected_ptr),
+            call(destination.data_ptr() + dst_slots[0] * 16, 16, recv_buf.data_ptr(), 16, 3, expected_ptr),
+        ]
+        sync_count = 2
+    else:
+        assert exchange.call_count == 3
+        (recv0, send0), (recv1, send1), (recv2, send2) = [transfer.args for transfer in exchange.call_args_list]
+        src, dst = source.data_ptr(), destination.data_ptr()
+        # The 10/11/11-byte rounds cross the slot boundary six bytes into the middle buffer.
+        assert acl.rt.memcpy_async.call_args_list == [
+            call(send0.data_ptr(), 10, src + 16, 10, 3, expected_ptr),
+            call(dst + 32, 10, recv0.data_ptr(), 10, 3, expected_ptr),
+            call(send1.data_ptr(), 6, src + 26, 6, 3, expected_ptr),
+            call(send1.data_ptr() + 6, 5, src, 5, 3, expected_ptr),
+            call(dst + 42, 6, recv1.data_ptr(), 6, 3, expected_ptr),
+            call(dst, 5, recv1.data_ptr() + 6, 5, 3, expected_ptr),
+            call(send2.data_ptr(), 11, src + 5, 11, 3, expected_ptr),
+            call(dst + 5, 11, recv2.data_ptr(), 11, 3, expected_ptr),
+        ]
+        sync_count = 6
+
+    assert expected_stream.synchronize.call_count == sync_count
+    assert acl.rt.synchronize_stream.call_args_list == [call(expected_ptr)] * sync_count
+
+
+@pytest.mark.parametrize(
+    ("copy_result", "message"),
+    [
+        (RuntimeError("copy failed"), "copy failed"),
+        (1, "memcpy_async failed with status 1"),
+        (0, "synchronize_stream failed with status 2"),
+    ],
+)
+def test_hccl_reports_first_error_when_stream_sync_fails(monkeypatch, copy_result, message):
+    acl, _, _ = _patch_npu_acl(
+        monkeypatch, npu_format=ACL_FORMAT_FRACTAL_ND, memcpy_side_effect=[copy_result], sync_return=2
+    )
+    comm = AscendHcclEplbCommunicator(_hccl_group(), _hccl_group())
+    comm.add_send([torch.ones(1, dtype=torch.uint8)], 0, 0)
+
+    with pytest.raises(RuntimeError, match=message):
+        comm.execute()
+
+    acl.rt.synchronize_stream.assert_called_once_with(123)
+
+
+def test_hccl_copies_npu_nd_contiguous_and_strided_tensors(monkeypatch):
+    def memcpy(dst, _capacity, src, length, _kind, _stream):
+        ctypes.memmove(dst, src, length)
+        return 0
+
+    _, exchange, _ = _patch_npu_acl(monkeypatch, npu_format=ACL_FORMAT_FRACTAL_ND, memcpy_side_effect=memcpy)
+    exchange.side_effect = lambda output, input, **kwargs: output.copy_(input)
+    contig_src = torch.tensor([17, 31], dtype=torch.int32)
+    contig_dst = torch.zeros_like(contig_src)
+    strided_src = torch.arange(6, dtype=torch.int32).view(2, 3).t()
+    strided_dst = torch.full((3, 4), -1, dtype=torch.int32)[:, ::2]
+    comm = AscendHcclEplbCommunicator(_hccl_group(), _hccl_group())
+    comm.add_send([contig_src, strided_src], 0, 0)
+    comm.add_recv([contig_dst, strided_dst], 0, 0)
+    comm.execute()
+
+    assert torch.equal(contig_dst, contig_src)
+    assert torch.equal(strided_dst, strided_src)
+
+
+@pytest.mark.parametrize(
+    ("case", "match"),
+    [
+        ("bad_batch", "max_batch_bytes"),
+        ("stacked_nonzero_offset", "offset zero"),
+        ("stacked_indivisible_storage", "divide evenly"),
+        ("standalone_nonzero_offset", "offset zero"),
+        ("misaligned_slot", "not aligned"),
+        ("slot_out_of_range", "out of range"),
+        ("mixed_device", "same device"),
+    ],
+)
+def test_hccl_rejects_invalid_batch_or_internal_layout(monkeypatch, case, match):
+    if case == "bad_batch":
+        with pytest.raises(ValueError, match=match):
+            AscendHcclEplbCommunicator(_hccl_group(), max_batch_bytes=0)
+        return
+
+    _patch_npu_acl(monkeypatch)
+    if case == "mixed_device":
+        cpu, npu = torch.device("cpu"), SimpleNamespace(type="npu")
+        recv = torch.ones(1)
+        monkeypatch.setattr(torch.Tensor, "device", property(lambda tensor: npu if tensor is recv else cpu))
+        comm = AscendHcclEplbCommunicator(_hccl_group())
+        comm.add_send([torch.ones(1)], 0, 0)
+        comm.add_recv([recv], 0, 0)
+        with pytest.raises(ValueError, match=match):
+            comm.execute()
+        return
+
+    # Two logical six-byte slots share padded storage, leaving room for an invalid third slice.
+    storage = torch.arange(33 if case == "stacked_indivisible_storage" else 32, dtype=torch.uint8)
+    start = 1 if case == "stacked_nonzero_offset" else 0
+    weights = storage[start : start + 12].view(2, 2, 3)
+    buffer = torch.empty(32, dtype=torch.uint8)[:12].view(2, 2, 3)
+    if case.startswith("stacked_"):
+        with pytest.raises(ValueError, match=match):
+            AscendHcclEplbCommunicator(_hccl_group(), _hccl_group(), [buffer], [[weights]])
+        return
+
+    if case == "standalone_nonzero_offset":
+        comm = AscendHcclEplbCommunicator(_hccl_group())
+    else:
+        comm = AscendHcclEplbCommunicator(_hccl_group(), _hccl_group(), [buffer], [[weights]])
+    offset = 12 if case == "slot_out_of_range" else 1
+    comm.add_send([storage[offset : offset + 6].view(2, 3)], 0, 0)
+    with pytest.raises(ValueError, match=match):
+        comm.execute()

@@ -1304,6 +1304,26 @@ class TestNPUPlatform(TestBase):
         self.assertTrue(vllm_config.parallel_config.eplb_config.use_async)
         warning.assert_called_once()
 
+    def test_fix_upstream_eplb_config_requires_sync_for_hccl(self):
+        vllm_config = self.mock_vllm_config()
+        vllm_config.parallel_config.enable_eplb = True
+        config = vllm_config.parallel_config.eplb_config
+        config.communicator = "hccl"
+        config.rebalance = True
+        for use_async in (False, True):
+            with self.subTest(use_async=use_async), patch("vllm_ascend.platform.logger.warning") as warning:
+                config.use_async = use_async
+                _fix_upstream_eplb_config(vllm_config, MagicMock(eplb_config=EplbConfig()))
+                self.assertFalse(config.use_async)
+                self.assertEqual(warning.call_count, int(use_async))
+
+    def test_fix_upstream_eplb_config_rejects_unknown_communicator(self):
+        vllm_config = self.mock_vllm_config()
+        vllm_config.parallel_config.enable_eplb = True
+        vllm_config.parallel_config.eplb_config = MagicMock(communicator="torch_nccl", rebalance=True)
+        with self.assertRaisesRegex(ValueError, "Unsupported Ascend EPLB communicator"):
+            _fix_upstream_eplb_config(vllm_config, MagicMock(eplb_config=EplbConfig()))
+
     def test_fix_upstream_eplb_config_requires_rebalance_for_dynamic(self):
         vllm_config = self.mock_vllm_config()
         vllm_config.parallel_config.enable_eplb = True

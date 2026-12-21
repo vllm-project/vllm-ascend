@@ -274,8 +274,10 @@ class NPUPlatform(Platform):
             raise ValueError(f"Unknown Ascend EPLB policy: {config.policy!r}")
         if config.communicator is None:
             select_provisional_eplb_communicator(config)
-        elif config.communicator not in ("hixl", "torch_gloo"):
-            raise ValueError(f"Ascend EPLB requires the torch_gloo or hixl communicator, got {config.communicator!r}.")
+        elif config.communicator not in ("hixl", "torch_gloo", "hccl"):
+            raise ValueError(
+                f"Ascend EPLB requires the torch_gloo, hixl, or hccl communicator, got {config.communicator!r}."
+            )
 
     @classmethod
     def get_kv_cache_config_builder_cls(cls, vllm_config: VllmConfig) -> str:
@@ -1456,15 +1458,18 @@ def _fix_upstream_eplb_config(vllm_config: VllmConfig, ascend_config: AscendConf
             "For fixed placement, set additional_config.eplb_config.mode='static' "
             "and provide additional_config.eplb_config.expert_placement_path."
         )
-    if upstream_eplb_config.communicator not in (None, "torch_gloo", "hixl"):
+    if upstream_eplb_config.communicator not in (None, "torch_gloo", "hixl", "hccl"):
         raise ValueError(
-            "Async EPLB on Ascend requires the torch_gloo or hixl communicator "
-            f"but got {upstream_eplb_config.communicator!r}. "
-            "Set eplb_config.communicator to 'torch_gloo' or 'hixl'."
+            f"Unsupported Ascend EPLB communicator {upstream_eplb_config.communicator!r}. "
+            "Set eplb_config.communicator to 'torch_gloo', 'hixl', or 'hccl'."
         )
-    if not upstream_eplb_config.use_async:
+    if upstream_eplb_config.communicator == "hccl":
+        if upstream_eplb_config.use_async:
+            logger.warning("HCCL EPLB requires synchronous transfers. Setting eplb_config.use_async=False.")
+            upstream_eplb_config.use_async = False
+    elif not upstream_eplb_config.use_async:
         logger.warning(
-            "Synchronous EPLB is not supported on Ascend; "
+            "Synchronous EPLB on Ascend requires the hccl communicator. "
             "parameter=eplb_config.use_async, value=False, "
             "action: forcing asynchronous EPLB."
         )
