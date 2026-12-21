@@ -30,6 +30,7 @@ from vllm.forward_context import ForwardContext, get_forward_context
 from vllm.lora.layers import BaseLayerWithLoRA
 from vllm.model_executor.layers.mla import MultiHeadLatentAttentionWrapper
 from vllm.model_executor.layers.quantization import QuantizationConfig
+from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.attention.backend import AttentionMetadata
 
 from vllm_ascend.models.layer.attention.layer import DSAAttention
@@ -166,7 +167,10 @@ class AscendDeepseekSparseAttention(MultiHeadLatentAttentionWrapper):
 
         output = torch.empty(output_shape, dtype=hidden_states.dtype, device=hidden_states.device)
 
-        dsa_forward(hidden_states, output, self.prefix)
+        # All DSA forward paths (attention + o_proj, including OTP HCCL
+        # collectives) run inside the dsa_forward custom op, which is required
+        # for ACL graph capture (registered with dispatch_key="PrivateUse1").
+        torch.ops.vllm.dsa_forward(hidden_states, output, self.prefix)
 
         output = output.view(-1, output_shape[-1])
         return output
@@ -208,6 +212,23 @@ def dsa_forward(
 
     self.dsa_attn.impl.forward(self.dsa_attn.layer_name, hidden_states, kv_cache, attn_metadata, output)
     return
+
+
+def dsa_forward_fake(
+    hidden_states: torch.Tensor,
+    output: torch.Tensor,
+    layer_name: str,
+) -> None:
+    return
+
+
+direct_register_custom_op(
+    op_name="dsa_forward",
+    op_func=dsa_forward,
+    mutates_args=["output"],
+    fake_impl=dsa_forward_fake,
+    dispatch_key="PrivateUse1",
+)
 
 
 def _build_kv_cache(self, forward_context):
