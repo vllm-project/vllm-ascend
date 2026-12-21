@@ -193,77 +193,22 @@ def _parameter_seed(name: str, payload_seed: int) -> int:
     return int.from_bytes(digest[:8], "little") % (2**63 - 1)
 
 
-def _sampled_tensor(
-    name: str,
-    shape: tuple[int, ...],
-    dtype: torch.dtype,
-    device: torch.device,
-    *,
-    payload_seed: int,
-    num_experts: int,
-    sample_on_cpu: bool,
-    norm_suffixes: tuple[str, ...],
-    integer_topk_names: tuple[str, ...] | None,
-) -> torch.Tensor:
-    """Deterministically sample one payload tensor from its name.
-
-    ``sample_on_cpu`` is not cosmetic.  The CPU and NPU generators do not produce
-    the same stream for one seed - verified on this host: ``identical=False``
-    with a max absolute difference equal to the whole sampling range - so a
-    source whose payload is compared against a startup load produced in another
-    process has to pin *where* it samples.  Sources that only ever materialise on
-    the device sample there instead, which avoids a host round trip.
-
-    ``integer_topk_names=None`` means "every integer tensor is a (tokens, top_k)
-    router table"; otherwise only tensors with one of those name suffixes are,
-    and the rest get a plain bit table.
-    """
-    sample_device = torch.device("cpu") if sample_on_cpu else device
-    generator = torch.Generator(device=sample_device).manual_seed(_parameter_seed(name, payload_seed))
-
-    if not dtype.is_floating_point:
-        assert num_experts > 0, f"{name}: integer table needs n_routed_experts"
-        if integer_topk_names is None:
-            assert len(shape) == 2, f"{name}: expected a (tokens, top_k) integer table, got {shape}"
-            topk = True
-        else:
-            topk = len(shape) == 2 and name.endswith(integer_topk_names)
-        if topk:
-            # Token -> expert tables (DeepSeek-V4's hash router).  Values must stay
-            # inside [0, n_routed_experts) *and* be unique within a row: the MC2
-            # dispatch/combine kernels assume a token never routes to the same
-            # expert twice, which is also why the served model initialises this
-            # table duplicate-free (#16485).  Sampling top-k over per-expert
-            # scores guarantees both invariants while still differing from the
-            # model's own table.
-            scores = torch.rand(shape[0], max(num_experts, shape[1]), device=sample_device, generator=generator)
-            return scores.topk(shape[1], dim=1).indices.to(dtype).to(device)
-        return torch.randint(0, 2, shape, dtype=dtype, device=sample_device, generator=generator).to(device)
-
-    # Sample in fp32 on the CPU (one code path for every float storage dtype)
-    # or directly in the storage dtype on the device.
-    tensor = torch.empty(shape, dtype=torch.float32 if sample_on_cpu else dtype, device=sample_device)
-    if name.endswith(norm_suffixes):
-        tensor = tensor.uniform_(0.9, 1.1, generator=generator)
-    else:
-        tensor = tensor.uniform_(-0.02, 0.02, generator=generator)
-    return tensor.to(device=device, dtype=dtype)
-
-
 class _SyntheticWeightSource(WeightSource):
     """Cache the layout, but generate fresh tensors for each checkpoint or update."""
 
     _case: WeightUpdateModelCase
     _metadata: list[ParamMeta]
-    _device: torch.device
+    _materialization_device: torch.device
+    # Only set when live updates consume tensors on a different device.
     _transfer_device: torch.device | None = None
     seed = FIXED_WEIGHT_SEED
     _num_experts = 0
+    _buffer_values: dict[str, torch.Tensor] | None = None
+
     _sample_on_cpu = False
     _norm_suffixes: tuple[str, ...] = ("norm.weight",)
     _integer_topk_names: tuple[str, ...] | None = None
     _fixed_values: tuple[tuple[str, float], ...] = ()
-    _buffer_values: dict[str, torch.Tensor] | None = None
 
     @property
     def case_id(self) -> str:
@@ -279,21 +224,52 @@ class _SyntheticWeightSource(WeightSource):
             buffer = self._buffer_values[name]
             if tuple(buffer.shape) != shape or buffer.dtype != dtype:
                 raise ValueError(f"Buffer metadata mismatch: {name}")
-            return buffer.to(device=self._device, dtype=dtype, copy=True)
+            return buffer.to(device=self._materialization_device, dtype=dtype, copy=True)
         for suffix, value in self._fixed_values:
             if name.endswith(suffix):
-                return torch.full(shape, value, dtype=dtype, device=self._device)
-        return _sampled_tensor(
-            name,
-            shape,
-            dtype,
-            self._device,
-            payload_seed=self.seed,
-            num_experts=self._num_experts,
-            sample_on_cpu=self._sample_on_cpu,
-            norm_suffixes=self._norm_suffixes,
-            integer_topk_names=self._integer_topk_names,
-        )
+                return torch.full(shape, value, dtype=dtype, device=self._materialization_device)
+        return self._sample_tensor(meta)
+
+    def _sample_tensor(self, meta: ParamMeta) -> torch.Tensor:
+        """Keep the sampling device stable across cold loading and live updates.
+
+        CPU and NPU generators produce different sequences for the same seed.
+        With no integer suffix filter, every integer tensor is a router table.
+        """
+        name, shape, dtype = meta.name, meta.shape, meta.dtype
+        device = self._materialization_device
+        sample_device = torch.device("cpu") if self._sample_on_cpu else device
+        generator = torch.Generator(device=sample_device).manual_seed(_parameter_seed(name, self.seed))
+
+        if not dtype.is_floating_point:
+            assert self._num_experts > 0, f"{name}: integer table needs n_routed_experts"
+            if self._integer_topk_names is None:
+                assert len(shape) == 2, f"{name}: expected a (tokens, top_k) integer table, got {shape}"
+                topk = True
+            else:
+                topk = len(shape) == 2 and name.endswith(self._integer_topk_names)
+            if topk:
+                # Token -> expert tables (DeepSeek-V4's hash router).  Values must stay
+                # inside [0, n_routed_experts) *and* be unique within a row: the MC2
+                # dispatch/combine kernels assume a token never routes to the same
+                # expert twice, which is also why the served model initialises this
+                # table duplicate-free (#16485).  Sampling top-k over per-expert
+                # scores guarantees both invariants while still differing from the
+                # model's own table.
+                scores = torch.rand(
+                    shape[0], max(self._num_experts, shape[1]), device=sample_device, generator=generator
+                )
+                return scores.topk(shape[1], dim=1).indices.to(dtype).to(device)
+            return torch.randint(0, 2, shape, dtype=dtype, device=sample_device, generator=generator).to(device)
+
+        # Sample in fp32 on the CPU (one code path for every float storage dtype)
+        # or directly in the storage dtype on the device.
+        tensor = torch.empty(shape, dtype=torch.float32 if self._sample_on_cpu else dtype, device=sample_device)
+        if name.endswith(self._norm_suffixes):
+            tensor = tensor.uniform_(0.9, 1.1, generator=generator)
+        else:
+            tensor = tensor.uniform_(-0.02, 0.02, generator=generator)
+        return tensor.to(device=device, dtype=dtype)
 
     def _iter_tensors(self) -> Iterator[tuple[str, torch.Tensor]]:
         for meta in self.metadata:
@@ -390,7 +366,7 @@ class FixedRandomWeightSource(_SyntheticWeightSource):
         names = [name for name, _, _ in parameters]
         assert len(set(names)) == len(names), f"{case.id}: generated checkpoint parameter names are not unique"
         self._metadata = [ParamMeta(name, dtype, shape) for name, shape, dtype in parameters]
-        self._device = device
+        self._materialization_device = device
         self.seed = seed
         # Keep the two checkpoint namespaces separate. A draft session sends
         # draft_source, never a target payload with a synthetic "draft." prefix.
@@ -460,7 +436,7 @@ class FixedRandomWeightSource(_SyntheticWeightSource):
             )
             # Release transient trainer tensors before the reference server measures
             # free memory on the same chips. Parameters are regenerated for IPC.
-            _release_device_cache(self._device, synchronize=True)
+            _release_device_cache(self._materialization_device, synchronize=True)
         if self.draft_source is not None:
             draft_directory = target / "draft"
             self.draft_source.write_checkpoint(draft_directory)
@@ -869,7 +845,7 @@ class DeepseekV41WeightSource(_SyntheticWeightSource):
     def __init__(self, case: Any, device: torch.device) -> None:
         text = _dsv41_text_config(case)
         self._case = case
-        self._device = device
+        self._materialization_device = device
         self._num_layers = int(text.get("num_hidden_layers", 40))
         self._num_experts = int(text.get("n_routed_experts", 384))
         self._num_nextn = int(text.get("num_nextn_predict_layers", 0))
@@ -1009,7 +985,7 @@ class DeepseekV41WeightSource(_SyntheticWeightSource):
         # total is enough to starve the server that starts next on the same chip
         # ("Free memory on device ... is less than desired GPU memory
         # utilization"), so hand the memory back explicitly.
-        _release_device_cache(self._device)
+        _release_device_cache(self._materialization_device)
 
 
 def _update_checkpoint_config(config: dict, overrides: dict) -> None:
@@ -1044,7 +1020,7 @@ class Step5WeightSource(_SyntheticWeightSource):
 
         self._case = case
         # Keep checkpoint generation and dtype conversion on CPU. Only live IPC needs device tensors.
-        self._device = torch.device("cpu")
+        self._materialization_device = torch.device("cpu")
         self._transfer_device = device
         # ModelScope 1.37 restricts mixed patterns to inference/ and skips root tokenizer files.
         self.asset_dir = Path(snapshot_download(case.model, allow_file_pattern=list(CHECKPOINT_ASSET_PATTERNS)))
