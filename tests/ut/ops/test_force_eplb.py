@@ -209,17 +209,22 @@ def test_force_eplb_topk_cache_evicts_oldest_beyond_cap():
     # instead of growing for the life of the process.
     moe_comm_method = _make_moe_comm_method()
     extras = SimpleNamespace(moe_comm_method=moe_comm_method)
-    cap = force_eplb._FORCE_EPLB_TOPK_CACHE_MAX_ENTRIES
     with patch.object(force_eplb, "_EXTRA_CTX", extras):
-        with patch.object(force_eplb, "_is_stream_capturing", return_value=False):
-            first = force_eplb.get_force_eplb_topk(torch.empty((1, 2), dtype=torch.int32), num_logical_experts=8)
-            for num_tokens in range(2, cap + 2):
-                force_eplb.get_force_eplb_topk(torch.empty((num_tokens, 2), dtype=torch.int32), num_logical_experts=8)
+        with patch.object(force_eplb, "_FORCE_EPLB_TOPK_CACHE_MAX_ENTRIES", 2):
+            with patch.object(force_eplb, "_is_stream_capturing", return_value=False):
+                tables = [
+                    force_eplb.get_force_eplb_topk(
+                        torch.empty((num_tokens, 2), dtype=torch.int32), num_logical_experts=8
+                    )
+                    for num_tokens in (1, 2, 3)
+                ]
 
     cache = moe_comm_method._force_eplb_topk_cache
-    assert len(cache) == cap
-    # The oldest table was evicted FIFO-style; asking for it again rebuilds.
-    assert all(table is not first for table in cache.values())
+    assert len(cache) == 2
+    # The third insert crosses the cap and evicts the oldest table FIFO-style.
+    assert all(table is not tables[0] for table in cache.values())
+    assert any(table is tables[1] for table in cache.values())
+    assert any(table is tables[2] for table in cache.values())
 
 
 def test_force_eplb_topk_cache_never_evicts_captured_table():
@@ -228,19 +233,29 @@ def test_force_eplb_topk_cache_never_evicts_captured_table():
     # later eager shapes push the cache past its cap.
     moe_comm_method = _make_moe_comm_method()
     extras = SimpleNamespace(moe_comm_method=moe_comm_method)
-    cap = force_eplb._FORCE_EPLB_TOPK_CACHE_MAX_ENTRIES
     with patch.object(force_eplb, "_EXTRA_CTX", extras):
-        with patch.object(force_eplb, "_is_stream_capturing", return_value=False):
-            captured = force_eplb.get_force_eplb_topk(torch.empty((1, 2), dtype=torch.int32), num_logical_experts=8)
-        with patch.object(force_eplb, "_is_stream_capturing", return_value=True):
-            assert (
-                force_eplb.get_force_eplb_topk(torch.empty((1, 2), dtype=torch.int32), num_logical_experts=8)
-                is captured
-            )
-        with patch.object(force_eplb, "_is_stream_capturing", return_value=False):
-            for num_tokens in range(2, cap + 3):
-                force_eplb.get_force_eplb_topk(torch.empty((num_tokens, 2), dtype=torch.int32), num_logical_experts=8)
+        with patch.object(force_eplb, "_FORCE_EPLB_TOPK_CACHE_MAX_ENTRIES", 2):
+            with patch.object(force_eplb, "_is_stream_capturing", return_value=False):
+                captured = force_eplb.get_force_eplb_topk(
+                    torch.empty((1, 2), dtype=torch.int32), num_logical_experts=8
+                )
+            # Capture hit on the eager-built table pins it before any overflow.
+            with patch.object(force_eplb, "_is_stream_capturing", return_value=True):
+                assert (
+                    force_eplb.get_force_eplb_topk(torch.empty((1, 2), dtype=torch.int32), num_logical_experts=8)
+                    is captured
+                )
+            with patch.object(force_eplb, "_is_stream_capturing", return_value=False):
+                unpinned = force_eplb.get_force_eplb_topk(
+                    torch.empty((2, 2), dtype=torch.int32), num_logical_experts=8
+                )
+                newest = force_eplb.get_force_eplb_topk(
+                    torch.empty((3, 2), dtype=torch.int32), num_logical_experts=8
+                )
 
     cache = moe_comm_method._force_eplb_topk_cache
-    assert len(cache) == cap
+    assert len(cache) == 2
+    # The pinned table survives; the oldest unpinned one is evicted instead.
     assert any(table is captured for table in cache.values())
+    assert all(table is not unpinned for table in cache.values())
+    assert any(table is newest for table in cache.values())
