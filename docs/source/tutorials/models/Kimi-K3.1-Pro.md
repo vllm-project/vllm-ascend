@@ -43,6 +43,17 @@ For each role, `draft_tensor_parallel_size` must match the target model's `--ten
 
 **Draft model paths:** `<YOUR_DRAFT_MODEL_PATH>` denotes the absolute local directory of the DSpark draft checkpoint listed above, which is shared by A3 and 950DT Products. Set `DRAFT_MODEL_PATH` to that directory in the 950DT Products templates, or replace the placeholder in the A3 speculative configuration. Use the same target and draft paths on every node and mount the weight directories inside every container. Weight directory names are independent of the API service name; keep `kimi-k3.1-pro` for both the served model name and the request `model` field.
 
+**DSpark auxiliary hidden states**
+
+Set `VLLM_KIMI_K3_AUX_ATTN_RES_STREAM` consistently on all Prefill and Decode workers, including every pipeline stage, before starting the service. The default is now `0` for both GQA and MLA. This changes the previous Ascend GQA default.
+
+| Draft checkpoint | Setting | Auxiliary input |
+| --- | --- | --- |
+| [Inferact/Kimi-K3.1-Pro-DSpark-preview](https://huggingface.co/Inferact/Kimi-K3.1-Pro-DSpark-preview) (MLA) | `0` or unset | Running residual sum of the current block, preserving the preview draft's previous behavior |
+| [Inferact/Kimi-K3.1-Pro-DSpark](https://huggingface.co/Inferact/Kimi-K3.1-Pro-DSpark) and [RedHatAI/Kimi-K3.1-Pro-DSpark](https://huggingface.co/RedHatAI/Kimi-K3.1-Pro-DSpark#serving-with-vllm) (sliding-window GQA) | `0` or unset | Running residual sum, matching the Red Hat serving recipe |
+
+For these checkpoints, use `export VLLM_KIMI_K3_AUX_ATTN_RES_STREAM=0` to override an inherited setting of `1`. For other DSpark drafts trained on the AttnRes mixture before normalization, set the switch to `1`. Check the startup log for `Kimi DSpark auxiliary stream: prefix_only` or `Kimi DSpark auxiliary stream: attn_res`.
+
 **Host RAM and storage planning for 950DT Products**
 
 The following recommendations are capacity-planning allowances. Size each host for its role, checkpoint revision, and concurrency, then confirm peak memory use during model loading and serving.
