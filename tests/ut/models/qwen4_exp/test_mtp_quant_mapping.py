@@ -257,8 +257,8 @@ def test_draft_config_reattaches_shared_cache_config_under_replayssm(monkeypatch
         )
         seen_validation_flags: list[tuple[bool, bool]] = []
 
-        def fake_upstream(cfg, _start, _num_mtp_layers=None):
-            seen_validation_flags.append((cfg.cache_config.use_replayssm, cfg.cache_config.use_kda_recoverssm))
+        def fake_upstream(cfg, _start, _num_mtp_layers=None, _seen=seen_validation_flags):
+            _seen.append((cfg.cache_config.use_replayssm, cfg.cache_config.use_kda_recoverssm))
             return SimpleNamespace(cache_config=cfg.cache_config, quant_config=None)
 
         monkeypatch.setattr(mtp, "_upstream_make_draft_vllm_config", fake_upstream)
