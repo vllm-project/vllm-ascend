@@ -986,8 +986,15 @@ class AscendConfig:
             ec = vc.engram_config
             if shared_config is not None or ec is None or not ec.cpu_offload or ec.dp_shared_memory:
                 raise ValueError("pair79 requires private Engram cpu_offload without a pool or dp_shared_memory")
+            if ec.peer_group_size:
+                raise ValueError("pair79 requires a private host table. Set peer_group_size to 0.")
             if vc.model_config.enable_sleep_mode or vc.load_config.load_format not in ("auto", "safetensors"):
                 raise ValueError("pair79 requires indexed safetensors and does not support sleep mode")
+            if vc.load_config.safetensors_load_strategy == "eager":
+                raise ValueError(
+                    "pair79 cannot use eager safetensors loading because it reads the entire shard before packing. "
+                    "Use --safetensors-load-strategy lazy or leave it unset."
+                )
             if vc.weight_transfer_config is not None:
                 raise ValueError("pair79 does not support online weight transfer")
         offload_config = shared_config if isinstance(shared_config, EngramOffloadConfig) else None

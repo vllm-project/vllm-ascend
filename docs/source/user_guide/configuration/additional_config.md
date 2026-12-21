@@ -141,8 +141,10 @@ Use this option to reduce host memory use. HBM and KV cache budgets are unchange
 Use indexed safetensors with 256 INT8 values and eight E8M0 scales per row.
 The permitted magnitudes are 0–15, 16–30 in steps of 2, 32–60 in steps of 4 and 64–120 in steps of 8.
 Raw scale exponents must lie in [113, 136]. Invalid values stop loading. Restart with `plain` to use
-the original layout. Use DP=1 and PCP=1. Shared tables, pools, sleep mode and online weight
-updates are unsupported.
+the original layout. Use DP=1 and PCP=1. Leave `peer_group_size` at 0. Shared tables, pools,
+sleep mode and online weight updates are unsupported.
+Leave `--safetensors-load-strategy` unset or use `lazy` for memory-mapped loading. The `eager`
+strategy is rejected because each worker would read the entire shard into RAM before packing.
 
 Choose at most one pool, with `cpu_offload=true`:
 

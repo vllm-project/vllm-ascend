@@ -351,6 +351,8 @@ def test_pair79_unified_config_is_opt_in():
         ("shared", "dp_shared_memory"),
         ("hbm", "cpu_offload"),
         ("pool", "without a pool"),
+        ("peer", "peer_group_size"),
+        ("eager", "eager"),
         ("sleep", "sleep mode"),
         ("dummy", "indexed safetensors"),
         ("transfer", "weight transfer"),
@@ -358,6 +360,7 @@ def test_pair79_unified_config_is_opt_in():
 )
 def test_pair79_rejects_incompatible_storage_before_loading(monkeypatch, case, reason):
     from vllm.config.engram import EngramConfig
+    from vllm.config.load import LoadConfig
     from vllm.config.weight_transfer import WeightTransferConfig
 
     device = AscendDeviceType.A3 if case == "chip" else AscendDeviceType.A2
@@ -369,9 +372,17 @@ def test_pair79_rejects_incompatible_storage_before_loading(monkeypatch, case, r
             enable_sleep_mode=case == "sleep",
         ),
         speculative_config=None,
-        engram_config=EngramConfig(cpu_offload=case != "hbm", dp_shared_memory=case == "shared"),
+        engram_config=EngramConfig(
+            cpu_offload=case != "hbm",
+            dp_shared_memory=case == "shared",
+            peer_group_size=2 if case == "peer" else 0,
+            peer_group_store="peer.store" if case == "peer" else None,
+        ),
         weight_transfer_config=WeightTransferConfig(backend="ipc") if case == "transfer" else None,
-        load_config=SimpleNamespace(load_format="dummy" if case == "dummy" else "auto"),
+        load_config=LoadConfig(
+            load_format="dummy" if case == "dummy" else "auto",
+            safetensors_load_strategy="eager" if case == "eager" else None,
+        ),
     )
     config = AscendConfig(
         engram_host_encoding="pair79",
