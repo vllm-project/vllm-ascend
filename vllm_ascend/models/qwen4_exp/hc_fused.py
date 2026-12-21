@@ -192,10 +192,14 @@ def _qwen4_exp_textgr_nz_combine_mix_dispatch(
     rows = hidden_states.shape[0]
     if 0 < rows <= _HC_DECOMPOSED_MAX_ROWS and hidden_states.stride(-1) == 1 and _in_aclgraph_capture_or_warmup():
         if prev_block_output.shape[0] == rows:
-            combine_norm = (
-                _hc_combine_final_norm_segmented if rows >= _HC_SEGMENTED_NORM_MIN_ROWS else _hc_combine_final_norm
-            )
-            combined, norm = combine_norm(hidden_states, prev_block_output, prev_injection, gamma, eps, hc_count)
+            if rows >= _HC_SEGMENTED_NORM_MIN_ROWS:
+                combined, norm = _hc_combine_final_norm_segmented(
+                    hidden_states, prev_block_output, prev_injection, gamma, eps, hc_count
+                )
+            else:
+                combined, norm = _hc_combine_final_norm(
+                    hidden_states, prev_block_output, prev_injection, gamma, eps, hc_count
+                )
         else:
             combined = combine_final(hidden_states, prev_block_output, prev_injection, hc_count)
             norm = _grouped_gemma_rmsnorm(combined, gamma, eps, hc_count)
