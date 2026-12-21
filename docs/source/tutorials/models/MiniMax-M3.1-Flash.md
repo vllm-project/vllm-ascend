@@ -379,7 +379,7 @@ There are two A2 nodes, DP4 × TP4 / EP16 in total. The following values match t
             "enable_flashcomm1": true,
             "multistream_overlap_shared_expert": true,
             "enable_shared_expert_dp": true,
-            "weight_nz_mode": 2
+            "weight_nz_mode": 1
         }' \
         --safetensors-load-strategy prefetch \
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
@@ -454,7 +454,7 @@ There are two A2 nodes, DP4 × TP4 / EP16 in total. The following values match t
             "enable_flashcomm1": true,
             "multistream_overlap_shared_expert": true,
             "enable_shared_expert_dp": true,
-            "weight_nz_mode": 2
+            "weight_nz_mode": 1
         }' \
         --safetensors-load-strategy prefetch \
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
