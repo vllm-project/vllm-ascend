@@ -16,7 +16,7 @@
 
 from collections.abc import Callable, Iterable
 from itertools import islice
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 from typing_extensions import Self
@@ -172,6 +172,7 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
         with share_target_topk_buffers(self._share_qsa_topk_buffers):
             super().__init__(vllm_config=vllm_config, prefix=prefix)
         self._head_parallel_group = head_parallel_group
+        self._defer_mtp_hidden_copy = False
         model_layers = self.layers[self.start_layer : self.end_layer]
         # The host metadata builder can prepare the first block-table column
         # once per step.  Opt every Qwen4Exp GDN layer into that shared vector
@@ -231,6 +232,31 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
 
         return super()._apply(convert, recurse=recurse)
 
+    def _finalize_deferred_mtp_hidden(self, output: Any) -> Any:
+        buf = getattr(self, "_mtp_hidden_buffer", None)
+        if buf is None or not isinstance(output, tuple):
+            return output
+        if len(output) == 2 and isinstance(output[1], torch.Tensor):
+            sample_hidden, multi_hidden = output
+            buf[: multi_hidden.shape[0]].copy_(multi_hidden)
+            return sample_hidden
+        if len(output) == 3 and isinstance(output[2], torch.Tensor):
+            sample_hidden, aux_hidden, multi_hidden = output
+            buf[: multi_hidden.shape[0]].copy_(multi_hidden)
+            return sample_hidden, aux_hidden
+        return output
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        if getattr(self, "_mtp_hidden_buffer", None) is None:
+            return super().__call__(*args, **kwargs)
+        prev = getattr(self, "_defer_mtp_hidden_copy", False)
+        self._defer_mtp_hidden_copy = True
+        try:
+            output = super().__call__(*args, **kwargs)
+        finally:
+            self._defer_mtp_hidden_copy = prev
+        return self._finalize_deferred_mtp_hidden(output)
+
     def forward(
         self,
         input_ids: torch.Tensor | None,
@@ -238,8 +264,14 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
         **kwargs: object,
-    ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
-        """Reuse the upstream forward except for DFlash2 auxiliary capture."""
+    ) -> (
+        torch.Tensor
+        | IntermediateTensors
+        | tuple[torch.Tensor, list[torch.Tensor]]
+        | tuple[torch.Tensor, torch.Tensor]
+        | tuple[torch.Tensor, list[torch.Tensor], torch.Tensor]
+    ):
+        """Reuse the upstream forward except for DFlash2 aux and deferred MTP copy."""
         pp_group = get_pp_group()
         if not pp_group.is_first_rank and self.use_hc_sequence_parallel and intermediate_tensors is not None:
             hidden_states = intermediate_tensors["hidden_states"]
@@ -248,9 +280,15 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
                     {**intermediate_tensors.tensors, "hidden_states": sp_shard(hidden_states)}
                 )
 
-        if self.aux_hidden_state_layers:
-            # Upstream does not expose completed decoder-layer HC states. Only
-            # DFlash2 uses the local loop that captures and returns them.
+        if self.aux_hidden_state_layers or (
+            getattr(self, "_defer_mtp_hidden_copy", False) and self._mtp_hidden_buffer is not None
+        ):
+            # Upstream mutates _mtp_hidden_buffer[:num_tokens] inside the
+            # @support_torch_compile region (triggering AOTAutograd
+            # aten::slice_scatter + full-buffer epilogue copy) and does not
+            # expose completed decoder-layer HC states for DFlash2. Route both
+            # through the local loop so __call__ performs the small slice copy
+            # outside torch.compile.
             output = self._forward_with_dflash2_aux(
                 input_ids,
                 positions,
@@ -282,7 +320,13 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
         query_start_loc: torch.Tensor | None = None,
         ngram_context: torch.Tensor | None = None,
         deepstack_input_embeds: IntermediateTensors | None = None,
-    ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
+    ) -> (
+        torch.Tensor
+        | IntermediateTensors
+        | tuple[torch.Tensor, list[torch.Tensor]]
+        | tuple[torch.Tensor, torch.Tensor]
+        | tuple[torch.Tensor, list[torch.Tensor], torch.Tensor]
+    ):
         if get_pp_group().is_first_rank:
             if inputs_embeds is not None:
                 hidden_states = inputs_embeds
@@ -379,6 +423,10 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
                 sample_hidden_states = upstream_model.sp_all_gather(sample_hidden_states)[:full_num_tokens]
             sample_hidden_states = sample_hidden_states.contiguous()
         if self._mtp_hidden_buffer is not None:
+            if getattr(self, "_defer_mtp_hidden_copy", False):
+                if aux_hidden_states:
+                    return sample_hidden_states, aux_hidden_states, multi_hidden
+                return sample_hidden_states, multi_hidden
             num_tokens = multi_hidden.shape[0]
             self._mtp_hidden_buffer[:num_tokens].copy_(multi_hidden)
         if aux_hidden_states:
