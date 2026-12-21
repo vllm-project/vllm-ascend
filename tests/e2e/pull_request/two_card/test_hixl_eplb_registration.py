@@ -17,7 +17,7 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-import torch_npu  # noqa: F401
+import torch_npu
 from torch.multiprocessing.spawn import ProcessExitedException
 from vllm.distributed.eplb.eplb_utils import CpuGpuEvent
 from vllm.utils.network_utils import get_open_port
@@ -25,7 +25,8 @@ from vllm.v1.executor.multiproc_executor import WorkerProc
 
 from vllm_ascend.distributed.eplb import eplb_communicator
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbState
-from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts, AscendUnquantizedFusedMoEMethod
+from vllm_ascend.utils import ACL_FORMAT_FRACTAL_ND, ACL_FORMAT_FRACTAL_NZ, vllm_version_is
 
 _MIB = 1024 * 1024
 
@@ -75,6 +76,51 @@ def _migrate(communicator, buffers, rank: int) -> None:
     communicator.set_transfer_context(np.arange(4), layer_idx=0)
     communicator.add_recv([tensor[0] for tensor in buffers], src_rank=1 - rank, expert_id=3 - 2 * rank)
     communicator.execute()
+
+
+def _stacked_nz_worker(rank: int, port: int) -> None:
+    torch.npu.set_device(rank)
+    torch_npu.npu.config.allow_internal_format = True
+    dist.init_process_group(
+        "gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=2, timeout=timedelta(seconds=300)
+    )
+    slots, src, dst = 9, 7, 8
+    # Vary both the expert and the position within each matrix. All values are exact in BF16.
+    reference = (torch.arange(2 * slots * 32 * 64).reshape(2, slots, 32, 64) % 251).bfloat16()
+    layer = AscendRoutedExperts.__new__(AscendRoutedExperts)
+    torch.nn.Module.__init__(layer)
+    layer.local_num_experts = slots
+    layer.quant_method = AscendUnquantizedFusedMoEMethod.__new__(AscendUnquantizedFusedMoEMethod)
+    layer.w13_weight = torch_npu.npu_format_cast(reference[rank].npu(), ACL_FORMAT_FRACTAL_NZ)
+    assert torch_npu.get_npu_format(layer.w13_weight) == ACL_FORMAT_FRACTAL_NZ
+    weights = list(layer.get_expert_weights())
+    buffers = [torch.empty_like(w) for w in weights]
+    assert buffers[0][dst].shape == reference[rank, dst].shape
+    communicator = eplb_communicator.AscendHixlEplbCommunicator(dist.group.WORLD, [weights], buffers)
+    session = eplb_communicator._HixlSession(dist.group.WORLD)
+    torch.npu.synchronize()
+    session.initialize({"model": communicator})
+    try:
+        peer = 1 - rank
+        communicator.set_stream(None)
+        communicator.set_transfer_context(np.arange(2 * slots), layer_idx=0)
+        communicator.add_recv([buffers[0][dst]], src_rank=peer, expert_id=peer * slots + src)
+        communicator.execute()
+        weights[0][dst].copy_(buffers[0][dst])
+        actual = torch_npu.npu_format_cast(layer.w13_weight, ACL_FORMAT_FRACTAL_ND).cpu()
+        expected = reference[rank].clone()
+        expected[dst].copy_(reference[peer, src])
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    finally:
+        session.close()
+        dist.destroy_process_group()
+
+
+def test_hixl_stacked_bf16_nz_expert_writeback(monkeypatch):
+    if torch.npu.device_count() < 2:
+        pytest.skip("requires two NPU devices")
+    monkeypatch.setenv("PYTORCH_NPU_ALLOC_CONF", "expandable_segments:True")
+    mp.spawn(_stacked_nz_worker, args=(get_open_port(),), nprocs=2, join=True)
 
 
 def _async_buffer_reuse_worker(rank: int, port: int, use_consumed_event: bool) -> None:

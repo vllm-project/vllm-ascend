@@ -67,6 +67,8 @@ from vllm_ascend.utils import (
     transpose_expert_weight_last_two_dims,
 )
 
+_BF16_NZ_TILE_SIZE = 16
+
 
 @lru_cache(maxsize=1)
 def _latent_moe_routing_stream() -> torch.npu.Stream:
@@ -459,6 +461,22 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
                 )
             if not is_weak_contiguous(weight):
                 raise ValueError("Every Ascend EPLB weight view must be weakly contiguous.")
+            # NZ tiles the last two dimensions. EPLB allocates and groups receive
+            # buffers from these views, so keep each expert's matrix shape intact.
+            # HIXL uses the logical byte count per slot, which excludes padding.
+            if (
+                isinstance(self.quant_method, AscendUnquantizedFusedMoEMethod)
+                and weight.ndim == 3
+                and weight.dtype == torch.bfloat16
+                and weight.device.type == "npu"
+                and weight.is_contiguous()
+                and weight.storage_offset() == 0
+                and weight.shape[-2] % _BF16_NZ_TILE_SIZE == 0
+                and weight.shape[-1] % _BF16_NZ_TILE_SIZE == 0
+                and torch_npu.get_npu_format(weight) == ACL_FORMAT_FRACTAL_NZ
+            ):
+                flattened_weights.append(weight)
+                continue
             try:
                 flattened_weights.append(weight.view(self.local_num_experts, -1))
             except RuntimeError as exc:
