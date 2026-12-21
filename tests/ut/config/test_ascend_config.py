@@ -3143,3 +3143,6 @@ class TestEplbConfig(TestBase):
 
         self.assertEqual(ascend_config.eplb_config, EplbConfig(load_collection_phase="prefill"))
         self.assertEqual(test_vllm_config.additional_config, additional_config)
+
+
+# Temporary change to trigger precision-test recommendation.
