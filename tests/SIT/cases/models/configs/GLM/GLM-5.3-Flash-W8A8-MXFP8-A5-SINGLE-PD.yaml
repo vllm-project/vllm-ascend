@@ -118,7 +118,7 @@ test_cases:
         - bfloat16
         - --use-replayssm
         - --compilation-config
-        - '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[4,8,16]}'
+        - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
         - --speculative-config
         - '{"method":"deepseek_mtp","num_speculative_tokens":5,"enforce_eager":false}'
         - --additional-config
