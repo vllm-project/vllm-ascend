@@ -49,6 +49,8 @@ def _bool_env(name: str, default: bool) -> bool:
 
 
 env_variables: dict[str, Callable[[], Any]] = {
+    # Experimental A3 eager GDN mixed kernel. Disabled pending performance tuning.
+    "VLLM_ASCEND_EXPERIMENTAL_GDN_QUANT_BA": lambda: _bool_env("VLLM_ASCEND_EXPERIMENTAL_GDN_QUANT_BA", False),
     # max compile thread number for package building. Usually, it is set to
     # the number of CPU cores. If not set, the default value is None, which
     # means all number of CPU cores will be used.

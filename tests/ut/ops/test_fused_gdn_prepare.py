@@ -175,6 +175,7 @@ def gdn_dispatch():
     node = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "forward")
     node.decorator_list = []
     scope = {
+        "_FUSE_QUANT_BA": False,
         "torch": torch,
         "nn": torch.nn,
         "rearrange": rearrange,
