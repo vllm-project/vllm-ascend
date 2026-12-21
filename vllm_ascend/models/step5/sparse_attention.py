@@ -399,6 +399,10 @@ class AscendStep5DSAMetadataBuilder(AttentionMetadataBuilder[AscendStep5DSAMetad
         buffer.copy_(metadata)
         return buffer
 
+    def reset_graph_buffers(self) -> None:
+        """Release graph-pinned GBSA metadata buffers after ACLGraph teardown."""
+        self.gbsa_meta_buffers.clear()
+
     def build(
         self,
         common_prefix_len: int,

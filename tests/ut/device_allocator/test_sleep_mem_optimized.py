@@ -352,3 +352,71 @@ def test_staged_wakeup_keeps_anchor_until_kv_cache_recapture():
 
     manager.wakeup(tags=["kv_cache"])
     manager.hccl.release_lifecycle_anchor.assert_called_once_with()
+
+
+def test_acl_graph_sleep_resets_graph_metadata_buffers_on_runner_and_speculator():
+    class FakeFA3Builder:
+        def __init__(self) -> None:
+            self.scheduler_buffers = {("k", 8): {"spec": object()}}
+            self.reset_calls = 0
+
+        def reset_graph_buffers(self) -> None:
+            self.reset_calls += 1
+            self.scheduler_buffers.clear()
+
+    target_builder = FakeFA3Builder()
+    draft_builder = FakeFA3Builder()
+    plain_builder = SimpleNamespace()
+    model_runner = SimpleNamespace(
+        cudagraph_manager=MagicMock(),
+        attn_groups=[
+            [
+                SimpleNamespace(metadata_builders=[target_builder, plain_builder]),
+                SimpleNamespace(metadata_builders=[target_builder]),
+            ]
+        ],
+        speculator=SimpleNamespace(
+            attn_groups=[[SimpleNamespace(metadata_builders=[draft_builder])]],
+        ),
+    )
+
+    AclGraphSleepWakeupManager.reset_graph_manager(model_runner)
+
+    model_runner.cudagraph_manager.release_graphs.assert_called_once_with()
+    assert target_builder.scheduler_buffers == {}
+    assert target_builder.reset_calls == 1
+    assert draft_builder.scheduler_buffers == {}
+    assert draft_builder.reset_calls == 1
+
+
+def test_fa3_and_step5_builders_clear_cached_graph_buffers():
+    import ast
+    from pathlib import Path
+    from typing import Any
+
+    root = Path(__file__).resolve().parents[3]
+
+    def load_reset_method(rel_path: str, class_name: str):
+        tree = ast.parse((root / rel_path).read_text(encoding="utf-8"))
+        cls_node = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == class_name)
+        fn_node = next(n for n in cls_node.body if isinstance(n, ast.FunctionDef) and n.name == "reset_graph_buffers")
+        mod = ast.Module(body=[fn_node], type_ignores=[])
+        ns: dict[str, Any] = {}
+        exec(compile(ast.fix_missing_locations(mod), rel_path, "exec"), ns)
+        return ns["reset_graph_buffers"]
+
+    fa3_reset = load_reset_method(
+        "vllm_ascend/attention/flash_attention_v3.py",
+        "AscendFlashAttentionMetadataBuilder",
+    )
+    fa3_builder = SimpleNamespace(scheduler_buffers={("ptr", 16, 1, True): {"spec": object()}})
+    fa3_reset(fa3_builder)
+    assert fa3_builder.scheduler_buffers == {}
+
+    step5_reset = load_reset_method(
+        "vllm_ascend/models/step5/sparse_attention.py",
+        "AscendStep5DSAMetadataBuilder",
+    )
+    step5_builder = SimpleNamespace(gbsa_meta_buffers={("decode", (16,), 16, 1): object()})
+    step5_reset(step5_builder)
+    assert step5_builder.gbsa_meta_buffers == {}
