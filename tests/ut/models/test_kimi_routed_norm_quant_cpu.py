@@ -28,7 +28,7 @@ def load_nodes(path, names, scope):
 
 
 class NormBase(nn.Module):
-    def __init__(self, hidden_size, eps, var_hidden_size, has_weight, dtype):
+    def __init__(self, hidden_size, eps, var_hidden_size, has_weight, dtype, enforce_enable=False):
         super().__init__()
         self.weight = nn.Parameter(torch.ones(hidden_size, dtype=dtype or torch.bfloat16), requires_grad=False)
         self.variance_epsilon = eps
@@ -63,6 +63,7 @@ def runtime(monkeypatch):
         torch=torch,
         nn=nn,
         RMSNorm=NormBase,
+        vllm_version_is=lambda _: False,
         KimiRoutedOutputTransform=TransformBase,
         AscendW8A8MXFP8DynamicLinearMethod=scheme_cls,
         _NORM_BIAS_IN_QUANT_DESCRIPTION={},
