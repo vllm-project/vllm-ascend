@@ -641,6 +641,7 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
         decoder_replay = getattr(self, "decoder_replay", None)
         return build_attn_metadata(
             attn_groups=build_groups,
+            target_forward=True,
             num_reqs=num_reqs,
             num_actual_reqs=input_batch.num_reqs,
             num_tokens=num_tokens,
@@ -657,7 +658,6 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
             dcp_local_seq_lens=input_batch.dcp_local_seq_lens,
             parallel_config=self.vllm_config.parallel_config,
             seq_lens_np=input_batch.seq_lens_np,
-            target_forward=True,
             positions=input_batch.positions,
             attn_state=input_batch.attn_state,
             model_specific_attn_metadata=self.with_idle_dp_attn_metadata(model_specific_metadata),
