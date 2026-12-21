@@ -51,15 +51,18 @@ class TestCumsumGroupList(unittest.TestCase):
                 self.assertIn("This feature is under development.", str(excinfo.exception))
 
     def test_triton_cumsum_1d_cpu_fallback_and_fake(self):
-        from vllm_ascend.ops.triton.moe_cumsum import _triton_cumsum_1d_fake, triton_cumsum_1d
+        from vllm_ascend.ops.triton import moe_cumsum
 
         x = torch.tensor([1, 3, 0, 5], dtype=torch.int64)
-        with patch("torch.ops.vllm.ascend_triton_cumsum_1d", create=True) as mock_op:
-            res = triton_cumsum_1d(x)
+        with (
+            patch.object(moe_cumsum, "HAS_TRITON", True),
+            patch("torch.ops.vllm.ascend_triton_cumsum_1d", create=True) as mock_op,
+        ):
+            res = moe_cumsum.triton_cumsum_1d(x)
             mock_op.assert_not_called()
         self.assertTrue(torch.equal(res, x.cumsum(dim=0)))
 
-        fake_out = _triton_cumsum_1d_fake(x)
+        fake_out = moe_cumsum._triton_cumsum_1d_fake(x)
         self.assertEqual(fake_out.shape, x.shape)
         self.assertEqual(fake_out.dtype, x.dtype)
 
@@ -84,7 +87,10 @@ class TestCumsumGroupList(unittest.TestCase):
                 mock_op.assert_called_once_with(mock_tensor)
 
         x32 = torch.tensor([1, 3, 0, 5], dtype=torch.int32)
-        with patch("torch.ops.vllm.ascend_triton_cumsum_1d", create=True) as mock_op:
+        with (
+            patch.object(moe_cumsum, "HAS_TRITON", True),
+            patch("torch.ops.vllm.ascend_triton_cumsum_1d", create=True) as mock_op,
+        ):
             res32 = moe_cumsum.triton_cumsum_1d(x32)
             mock_op.assert_not_called()
         self.assertEqual(res32.dtype, torch.int64)
@@ -95,14 +101,15 @@ class TestCumsumGroupList(unittest.TestCase):
             ("numel", 1025, True),
             ("ndim", 2, True),
             ("contiguous", False, True),
+            ("device", SimpleNamespace(type="cpu"), True),
             ("dtype", torch.float32, True),
             ("dtype", torch.int32, True),
             ("has_triton", False, False),
         ]:
             bad = MagicMock(spec=torch.Tensor)
             bad.ndim = 2 if attr == "ndim" else 1
-            bad.is_contiguous.return_value = False if attr == "contiguous" else True
-            bad.device = fake_npu
+            bad.is_contiguous.return_value = attr != "contiguous"
+            bad.device = val if attr == "device" else fake_npu
             bad.numel.return_value = val if attr == "numel" else 256
             bad.dtype = val if attr == "dtype" else torch.int64
             bad.cumsum.return_value = "fallback"

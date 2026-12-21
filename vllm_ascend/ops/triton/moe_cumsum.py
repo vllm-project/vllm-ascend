@@ -24,8 +24,10 @@ if HAS_TRITON:
         tl.store(out_ptr + offs, y, mask=mask)
 
     def _triton_cumsum_1d_impl(x: torch.Tensor) -> torch.Tensor:
-        out = torch.empty_like(x)
         n = x.numel()
+        if n == 0 or n > _MAX_TRITON_CUMSUM_1D_ELEMS:
+            return x.cumsum(dim=0)
+        out = torch.empty_like(x)
         _cumsum_1d_kernel[(1,)](x, out, n, BLOCK=_MAX_TRITON_CUMSUM_1D_ELEMS)
         return out
 

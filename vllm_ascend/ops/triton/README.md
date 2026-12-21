@@ -163,6 +163,7 @@ calls shared normalization, activation and attention-gate operators directly.
 | [mamba/prepare_commit_plan.py](mamba/prepare_commit_plan.py) | [RecoverSSM commit planning](docs/prepare_commit_plan.md) |
 | [mamba/state_index.py](mamba/state_index.py) | Model state/attention |
 | [mamba/state_ops.py](mamba/state_ops.py) | Model state/attention |
+| [moe_cumsum.py](moe_cumsum.py) | MoE 1-D `int64` prefix sum on Vector Core; [operator documentation](docs/triton_cumsum_1d.md) |
 | [msa/minimax_fp8_wire.py](msa/minimax_fp8_wire.py) | MiniMax-M3 native FP8 prefill with bounded D80 transfer pages. [Contract](docs/minimax_fp8_wire.md) |
 | [msa/msa_m3_compact_a8c4_cache.py](msa/msa_m3_compact_a8c4_cache.py) | Single-format FP4 main K/V pages; [contract](docs/msa_m3_compact_a8c4_cache.md) |
 | [msa/minimax_qknorm_rope_cache.py](msa/minimax_qknorm_rope_cache.py) | Model sparse attention |
