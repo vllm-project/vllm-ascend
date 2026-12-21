@@ -15,6 +15,7 @@ from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import MooncakeBaseConnectorWorker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector import MooncakeConnectorV2
+from vllm_ascend.distributed.kv_transfer.utils.kv_layout import prefer_transfer_layout
 from vllm_ascend.models.qwen4_exp import cache_config, gbsa, gbsa_union
 from vllm_ascend.models.qwen4_exp.qsa import AscendQSABackend
 from vllm_ascend.ops.triton.qwen4_exp import qsa as triton_qsa
@@ -43,24 +44,18 @@ def _make_qsa_pages(layout: str, heads: int) -> tuple[torch.Tensor, torch.Tensor
     )
 
 
-@pytest.mark.parametrize(("tp_size", "expected_layout"), [(1, "BLHNC"), (2, "BLNHC")])
-def test_qsa_mooncake_layout_and_transfer_shape_without_env_override(monkeypatch, tp_size, expected_layout) -> None:
+@pytest.mark.parametrize("tp_size", [1, 2])
+def test_qsa_mooncake_layout_and_transfer_shape_without_env_override(monkeypatch, tp_size) -> None:
     monkeypatch.setattr(cache_config.envs_vllm, "VLLM_KV_CACHE_LAYOUT", None)
     monkeypatch.setattr(KVConnectorFactory, "get_connector_class", lambda _: MooncakeConnectorV2)
     config: Any = SimpleNamespace(
-        model_config=SimpleNamespace(
-            use_mla=False,
-            architecture="Qwen4ExpForConditionalGeneration",
-            hf_text_config=SimpleNamespace(model_type="qwen4_exp_text"),
-            get_num_kv_heads=lambda parallel: 2 // parallel.tensor_parallel_size,
-        ),
-        parallel_config=SimpleNamespace(tensor_parallel_size=tp_size),
+        model_config=SimpleNamespace(use_mla=False),
         cache_config=CacheConfig(),
         kv_transfer_config=SimpleNamespace(kv_connector="MooncakeConnectorV2"),
     )
     supported = [layout.name for layout in AscendQSABackend.supported_kv_cache_layouts()]
-    layout = resolve_kv_cache_layout(config, [supported])
-    assert layout.name == expected_layout
+    layout = resolve_kv_cache_layout(config, [prefer_transfer_layout(config, supported)])
+    assert layout.name == "BLHNC"
 
     heads = 2 // tp_size
     spec = FullAttentionSpec(block_size=256, num_kv_heads=heads, head_size=256, head_size_v=256, dtype=torch.bfloat16)

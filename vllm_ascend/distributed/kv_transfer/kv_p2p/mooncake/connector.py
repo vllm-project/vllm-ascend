@@ -57,7 +57,6 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.stats import (
     MooncakePromMetrics,
 )
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import MooncakeKVCacheMixin
-from vllm_ascend.models.qwen4_exp.recoverssm_config import is_qwen4_exp_gdn_model
 
 if TYPE_CHECKING:
     from vllm.forward_context import ForwardContext
@@ -124,16 +123,8 @@ class MooncakeBaseConnector(MooncakeKVCacheMixin, KVConnectorBase_V1, SupportsHM
             # affect its transfer layout.
             return None
 
-        # Core maps HND to LBHNC, which QSA cannot use. Its BLNHC fallback
-        # interleaves heads within each token, preventing per-head transfers.
-        layout = "HND"
-        if (
-            is_qwen4_exp_gdn_model(vllm_config)
-            and vllm_config.model_config.get_num_kv_heads(vllm_config.parallel_config) > 1
-        ):
-            layout = "BLHNC"
-        logger.info_once("MooncakeConnector is setting the KV cache layout to %s for direct D2D transfer.", layout)
-        return layout
+        logger.info_once("MooncakeConnector is setting the KV cache layout to HND for direct D2D transfer.")
+        return "HND"
 
     def get_loaded_kv_cache_group_ids(self, request: "Request") -> tuple[int, ...]:
         # A virtual receive writes no KV. Reporting a restored group would
