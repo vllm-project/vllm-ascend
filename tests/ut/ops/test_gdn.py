@@ -233,7 +233,9 @@ def test_fused_in_proj_qkvz_ba_respects_safety_guards():
         lambda m: setattr(m.in_proj_qkvz, "base_layer", nn.Module()),
         lambda m: setattr(m.in_proj_qkvz, "quant_method", _RecordingQuantMethod()),
         lambda m: setattr(m.in_proj_ba, "weight_scale", torch.ones(6)),
-        lambda m: setattr(m.in_proj_ba, "weight", nn.Parameter(torch.empty(6, 16, dtype=torch.bfloat16, device="meta"))),
+        lambda m: setattr(
+            m.in_proj_ba, "weight", nn.Parameter(torch.empty(6, 16, dtype=torch.bfloat16, device="meta"))
+        ),
     ):
         layer = _make_packed_gdn_proj_layer()
         mutator(layer)
