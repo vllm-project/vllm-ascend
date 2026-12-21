@@ -1,0 +1,13 @@
+pr: 24186
+entries:
+  - category: performance
+    hardware: [A3, A5]
+    model: Kimi-K3.1-Pro
+    text: >-
+      Model Runner V2 reduces CPU overhead for Kimi K3.1 Pro by preparing
+      shared KDA attention metadata once per step across compatible KV
+      cache groups. With HiSparse enabled, E224 output throughput rose
+      24.18% and mean time per output token (TPOT) fell 20.35% on Ascend A3
+      (TP16, synchronous scheduling, eight concurrent requests with 32K
+      input and 8K output tokens each). With HiSparse disabled, throughput
+      rose 0.60% and mean TPOT fell 0.66%.
