@@ -114,7 +114,8 @@ def _resolve_memfabric_transfer_protocol(vllm_config: VllmConfig) -> str | None:
 
 def _resolve_pd_read_timeout_s(vllm_config: VllmConfig) -> float:
     """Read the optional P-side KV read completion timeout in seconds."""
-    extra = vllm_config.kv_transfer_config.kv_connector_extra_config or {}
+    kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
+    extra = getattr(kv_transfer_config, "kv_connector_extra_config", None) or {}
     raw = extra.get("pd_read_timeout_s")
     if raw is None:
         return PD_READ_TIMEOUT_SECONDS
@@ -1253,6 +1254,8 @@ class SFAPDRD2HProducerWorker:
                 break
             logger.info("Waiting for D to read %s; keep waiting", description)
 
+        if not completed and event.wait(timeout=0):
+            completed = True
         error = error_getter()
         if error is not None:
             raise RuntimeError(f"D failed to read {description}: {error}")

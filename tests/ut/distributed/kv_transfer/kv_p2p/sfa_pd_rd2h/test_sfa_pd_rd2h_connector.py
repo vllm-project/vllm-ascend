@@ -1413,8 +1413,13 @@ def test_metaserver_retries_are_bounded_with_exponential_backoff_and_fail_load()
     scheduler._pending_aborted_recv_req_ids = set()
 
     scheduled_delays: list[float] = []
+
+    def _make_timer(delay: float, fn: object, kwargs: object = None) -> MagicMock:
+        scheduled_delays.append(delay)
+        return MagicMock()
+
     with patch("vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.scheduler.threading.Timer") as timer_cls:
-        timer_cls.side_effect = lambda delay, fn, kwargs=None: scheduled_delays.append(delay) or MagicMock()
+        timer_cls.side_effect = _make_timer
         for retry_round in range(METASERVER_MAX_TOTAL_RETRIES):
             failed_future: Future[None] = Future()
             scheduler._metaserver_futures["req-0-12345678"] = failed_future

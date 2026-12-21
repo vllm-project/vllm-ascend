@@ -814,7 +814,6 @@ class SFAPDRD2HScheduler:
                             message.get("request_id"),
                             url,
                         )
-                        response.raise_for_status()
                         raise httpx.HTTPStatusError(
                             f"Metaserver returned HTTP {response.status_code}",
                             request=getattr(response, "request", None),
