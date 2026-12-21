@@ -422,6 +422,8 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
                 peer.kv_caches_base_addr[remote_index],
                 remote_metadata,
                 entries,
+                remote_tp_rank=remote_tp_rank,
+                remote_tp_size=remote_tp_size,
                 local_chunks=src_list,
                 remote_chunks=dst_list,
                 length_chunks=length_list,
@@ -438,6 +440,8 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
         remote_metadata: "MooncakePPTransferMetadata",
         entries,
         *,
+        remote_tp_rank,
+        remote_tp_size,
         local_chunks,
         remote_chunks,
         length_chunks,
@@ -583,12 +587,73 @@ class _QSAHiSparsePullThread(_HiSparsePullThread):
 
     @override
     def _build_remote_transfer_layout(self, remote_metadata: MooncakeTransferMetadataGroups):
-        if remote_metadata.pcp_size != 1 or remote_metadata.dcp_size != 1 or remote_metadata.tp_size != self.tp_size:
-            raise ValueError("QSA HiSparse Pull requires matching P/D TP and P PCP=1, DCP=1")
+        if remote_metadata.pcp_size != 1 or remote_metadata.dcp_size != 1:
+            raise ValueError("QSA HiSparse Pull requires P PCP=1 and DCP=1")
+        if remote_metadata.tp_size != self.tp_size and not {remote_metadata.tp_size, self.tp_size} <= {1, 2, 4}:
+            raise ValueError("QSA HiSparse Pull requires matching P/D TP or TP sizes from 1, 2 and 4")
         layout = super()._build_remote_transfer_layout(remote_metadata)
         _, layer_pairs_by_pp_rank = layout
         self._check_host_page_sizes(remote_metadata, layer_pairs_by_pp_rank)
         return layout
+
+    @override
+    def _append_host_layer_reads(
+        self,
+        spec,
+        local_index,
+        remote_index,
+        remote_bases,
+        remote_metadata,
+        entries,
+        *,
+        remote_tp_rank,
+        remote_tp_size,
+        **kwargs,
+    ):
+        if self.tp_size == remote_tp_size or min(self.tp_size, remote_tp_size) > 1:
+            return super()._append_host_layer_reads(
+                spec,
+                local_index,
+                remote_index,
+                remote_bases,
+                remote_metadata,
+                entries,
+                remote_tp_rank=remote_tp_rank,
+                remote_tp_size=remote_tp_size,
+                **kwargs,
+            )
+
+        # TP1 owns both KV heads. A TP2 or TP4 worker owns one of them.
+        local_heads = 2 if self.tp_size == 1 else 1
+        remote_heads = 2 if remote_tp_size == 1 else 1
+        if spec.num_kv_heads != local_heads:
+            raise ValueError("QSA HiSparse Pull with unequal TP and TP1 requires two KV heads")
+        self._check_qsa_page(spec, local_index, remote_index, remote_bases, remote_metadata, remote_heads)
+        local_head = self._get_head_interval(remote_tp_rank, remote_tp_size, 2)[0]
+        remote_head = self._get_head_interval(self.tp_rank, self.tp_size, 2)[0]
+        width = spec.head_size * spec.dtype.itemsize
+        local = _BlockRegion(self.kv_caches_base_addr[local_index][0], self.block_strides[local_index][0])
+        # Independent producer READs may finish in either order. Write only this
+        # head's K/V lanes, without reordering a page shared with another READ.
+        tokens = np.arange(spec.block_size, dtype=np.uint64)
+        local_offsets = (tokens * local_heads + local_head) * (2 * width)
+        remote_offsets = (remote_head * spec.block_size + tokens) * width
+        sources = {}
+        for _, local_ids, remote_ids in entries:
+            for dst, src in zip(local_ids, remote_ids, strict=True):
+                if sources.setdefault(dst, src) != src:
+                    raise ValueError(f"HiSparse Host block {dst} has conflicting sources")
+        if not sources:
+            return
+        dst_pages = local.block_addrs(as_uint64_transfer_array(list(sources)))
+        src_ids = as_uint64_transfer_array(list(sources.values()))
+        for plane, (base, stride) in enumerate(
+            zip(remote_bases, remote_metadata.block_strides[remote_index], strict=True)
+        ):
+            src_pages = _BlockRegion(base, stride).block_addrs(src_ids)
+            kwargs["local_chunks"].append((dst_pages[:, None] + local_offsets + plane * width).ravel())
+            kwargs["remote_chunks"].append((src_pages[:, None] + remote_offsets).ravel())
+            kwargs["length_chunks"].append(np.full(len(sources) * spec.block_size, width, dtype=np.uint64))
 
     @override
     def _host_pull_components(
@@ -600,13 +665,18 @@ class _QSAHiSparsePullThread(_HiSparsePullThread):
         remote_metadata: MooncakePPTransferMetadata,
     ) -> tuple[int, list[_MLAComponent]]:
         """Read separate head-major K and V pages into one token-major Host page."""
+        self._check_qsa_page(spec, local_index, remote_index, bases, remote_metadata, spec.num_kv_heads)
+        return super()._host_pull_components(spec, local_index, remote_index, bases, remote_metadata)
+
+    def _check_qsa_page(self, spec, local_index, remote_index, bases, remote_metadata, remote_heads):
         page_bytes = self.block_lens[local_index][0]
         host_stride = self.block_strides[local_index][0]
         name = self.layer_names[local_index]
-        shape = (spec.num_kv_heads, spec.block_size, spec.head_size)
+        shape = (remote_heads, spec.block_size, spec.head_size)
         head_bytes = spec.head_size * spec.dtype.itemsize
         row_bytes = spec.num_kv_heads * head_bytes
-        component_bytes = spec.block_size * row_bytes
+        component_bytes = spec.block_size * remote_heads * head_bytes
+        host_bytes = 2 * spec.block_size * row_bytes
         shapes = remote_metadata.block_shapes[remote_index]
         sizes = remote_metadata.block_lens[remote_index]
         strides = remote_metadata.block_strides[remote_index]
@@ -614,11 +684,11 @@ class _QSAHiSparsePullThread(_HiSparsePullThread):
             len(bases) != 2
             or list(shapes) != [shape, shape]
             or list(sizes) != [component_bytes] * 2
-            or page_bytes != 2 * component_bytes
+            or page_bytes != host_bytes
         ):
             raise ValueError(
                 f"QSA page mismatch for {name!r}: expected K and V each "
-                f"shape={shape}, bytes={component_bytes}, Host bytes={2 * component_bytes}. "
+                f"shape={shape}, bytes={component_bytes}, Host bytes={host_bytes}. "
                 f"Got {len(bases)} components, shapes={shapes}, bytes={sizes}, Host bytes={page_bytes}"
             )
         if host_stride < page_bytes or any(stride < component_bytes for stride in strides):
@@ -626,7 +696,6 @@ class _QSAHiSparsePullThread(_HiSparsePullThread):
                 f"QSA page stride too small for {name!r}: Host stride={host_stride}, bytes={page_bytes}, "
                 f"K/V strides={strides}, bytes per component={component_bytes}"
             )
-        return super()._host_pull_components(spec, local_index, remote_index, bases, remote_metadata)
 
 
 def _mla_components(
@@ -769,14 +838,16 @@ class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
         if any(not page[0].transpose(0, 1).is_contiguous() for page in source_parts):
             raise ValueError("QSA HiSparse P/D requires contiguous token-major Host pages")
 
-        # Bound views carry the Indexer kernel page mapping and recurrent state planes.
         for group in device_groups:
             for name in group.layer_names:
                 kv_cache = getattr(context.get(name), "kv_cache", None)
                 parts = as_kv_cache_tensors(kv_cache) if kv_cache is not None else ()
                 if not parts or any(part.numel() == 0 for part in parts):
                     raise RuntimeError(f"QSA HiSparse P/D requires bound KV views for layer {name!r}")
-                caches[name] = parts
+                # Bound Indexer views can span other layers' pages. Keep the
+                # manager blocks and advertise their kernel page count at handshake.
+                if group.role != "hisparse_indexer":
+                    caches[name] = parts
 
     def _set_host_handshake_layout(self) -> None:
         metadata = self.xfer_handshake_metadata

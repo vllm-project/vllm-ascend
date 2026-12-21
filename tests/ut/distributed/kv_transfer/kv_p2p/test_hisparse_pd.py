@@ -490,7 +490,59 @@ def test_pull_rejects_unsupported_decode_topology(decode_pcp, decode_dcp, prefil
         thread._build_remote_transfer_layout(remote)
 
 
-@pytest.mark.parametrize("tp,pcp,dcp", [(1, 1, 1), (2, 2, 1), (2, 1, 2)])
+@pytest.mark.parametrize(
+    "prefill_tp,decode_tp,expected",
+    [(4, 2, [[0, 1], [2, 3]]), (2, 4, [[0], [0], [1], [1]])],
+)
+def test_qsa_pull_selects_replicas_for_each_kv_head(prefill_tp, decode_tp, expected):
+    remote = make_metadata_groups(tp_size=prefill_tp)
+    for rank, replicas in enumerate(expected):
+        thread = make_thread(thread_cls=_QSAHiSparsePullThread, tp_size=decode_tp, tp_rank=rank)
+        thread.kv_cache_config.kv_cache_groups[0].host_resident = True
+        groups, _ = thread._build_remote_transfer_layout(remote)
+        assert groups[0][(0, 0)] == [replicas]
+
+
+@pytest.mark.parametrize("prefill_tp,decode_tp", [(1, 2), (1, 4), (2, 1), (4, 1)])
+def test_qsa_pull_splits_and_merges_kv_heads(prefill_tp, decode_tp):
+    thread, remote = pull_layout(_QSAHiSparsePullThread)
+    thread.tp_size = decode_tp
+    local_heads, remote_heads = max(1, 2 // decode_tp), max(1, 2 // prefill_tp)
+    thread.kv_cache_specs = [NS(block_size=3, num_kv_heads=local_heads, head_size=2, dtype=torch.bfloat16)]
+    thread.block_lens = [[24 * local_heads]]
+    thread.block_strides = [[24 * local_heads + 8]]
+    remote.block_shapes = [[(remote_heads, 3, 2)] * 2]
+    remote.block_lens = [[12 * remote_heads] * 2]
+    remote.block_strides = [[12 * remote_heads + 4] * 2]
+    pages = np.arange(2 * 2 * 3 * 2, dtype=np.uint32).reshape(2, 2, 3, 2)
+    for rank in range(decode_tp):
+        thread.tp_rank = rank
+        dst = np.full((2, 6 * local_heads + 2), 99, dtype=np.uint32)
+        thread.kv_caches_base_addr = [[dst.ctypes.data]]
+        head = rank * 2 // decode_tp
+        for src_rank in [0] if prefill_tp == 1 else [prefill_tp - 1, 0]:
+            first = src_rank * 2 // prefill_tp
+            planes = [
+                np.pad(x.reshape(2, -1), ((0, 0), (0, 1)))
+                for x in pages[:, first : first + remote_heads].transpose(3, 0, 1, 2)
+            ]
+            remote.metadata_by_pcp_rank[0].metadata_by_tp_rank[src_rank] = NS(
+                kv_caches_base_addr=[[x.ctypes.data for x in planes]]
+            )
+            local, peer, sizes = [], [], []
+            callback = thread._append_spec_transfer_addresses(
+                0, 0, src_rank, 1, prefill_tp, 1, {(0, 0): [("r", [1, 0], [0, 1])]}, remote, local, peer, sizes
+            )
+            for target, source, size in zip(*_flatten_chunks(local, peer, sizes), strict=True):
+                ctypes.memmove(int(target), int(source), int(size))
+            if callback:
+                callback()
+        expected = pages[::-1, head : head + local_heads].swapaxes(1, 2).reshape(2, -1)
+        np.testing.assert_array_equal(dst[:, :-2], expected)
+        assert (dst[:, -2:] == 99).all()
+
+
+@pytest.mark.parametrize("tp,pcp,dcp", [(3, 1, 1), (8, 1, 1), (2, 2, 1), (2, 1, 2)])
 def test_qsa_pull_checks_producer_topology_at_handshake(tp, pcp, dcp):
     thread = make_thread(thread_cls=_QSAHiSparsePullThread, tp_size=2)
     remote = replace(make_metadata_groups(tp_size=tp, pcp_size=pcp), dcp_size=dcp)
@@ -556,13 +608,14 @@ def test_qsa_pd_requires_all_state_owners(qsa_pd_cache, state, missing):
 
 
 @pytest.mark.parametrize("has_indexer_layer", [True, False])
-def test_qsa_pd_keeps_host_source_and_binds_indexer_pages(qsa_pd_cache, has_indexer_layer):
-    # The allocator exposes heads first and packs several indexer pages together.
+def test_qsa_pd_keeps_host_source_and_indexer_manager_blocks(qsa_pd_cache, has_indexer_layer):
     source = torch.empty(4, 128, 2, 16).transpose(1, 2)
-    indexer = torch.empty(8, 32, 1, 8)
+    # Four pages per block, separated by another layer's four pages.
+    indexer = torch.empty(12, 32, 1, 8)
+    manager = indexer.view(3, 1, 128, 8)[::2]
     context = {"indexer": NS(kv_cache=indexer)} if has_indexer_layer else {}
     worker = make_consumer_worker(qsa_pd_cache, context, qsa=True)
-    caches = {"source": source, "indexer": indexer.reshape(2, 128, 1, 8)}
+    caches = {"source": source, "indexer": manager}
     if not has_indexer_layer:
         with pytest.raises(RuntimeError, match="requires bound KV views for layer 'indexer'"):
             worker._prepare_destination_caches(caches, {0, 1})
@@ -570,7 +623,7 @@ def test_qsa_pd_keeps_host_source_and_binds_indexer_pages(qsa_pd_cache, has_inde
 
     worker._prepare_destination_caches(caches, {0, 1})
     assert caches["source"] is source
-    assert caches["indexer"][0] is indexer
+    assert caches["indexer"] is manager
 
 
 @pytest.mark.parametrize("name,spec", [("ring", make_circular_spec()), ("gdn", make_mamba_spec())])
