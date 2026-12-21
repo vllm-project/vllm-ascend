@@ -383,12 +383,16 @@ def test_internal_qwen4_mtp_config_has_private_non_recovery_cache(monkeypatch):
         speculative_config=NS(draft_model_config=draft_model, target_model_config=target_model),
         quant_config=None,
     )
-    monkeypatch.setattr(
-        qwen4_mtp,
-        "_upstream_make_draft_vllm_config",
-        lambda cfg, start, *rest: NS(cache_config=cfg.cache_config, quant_config=None),
-    )
+    seen_cache_configs: list[CacheConfig] = []
+
+    def _fake_upstream_make_draft(cfg, start, *rest):
+        seen_cache_configs.append(cfg.cache_config)
+        return NS(cache_config=cfg.cache_config, quant_config=None)
+
+    monkeypatch.setattr(qwen4_mtp, "_upstream_make_draft_vllm_config", _fake_upstream_make_draft)
     draft_cfg = qwen4_mtp._make_draft_vllm_config(target_cfg, 36)
-    assert draft_cfg.cache_config is not cache
-    assert not draft_cfg.cache_config.use_replayssm and not draft_cfg.cache_config.use_kda_recoverssm
+    assert len(seen_cache_configs) == 1
+    assert seen_cache_configs[0] is not cache
+    assert not seen_cache_configs[0].use_replayssm and not seen_cache_configs[0].use_kda_recoverssm
+    assert draft_cfg.cache_config is cache
     assert target_cfg.cache_config is cache and cache.use_replayssm and cache.use_kda_recoverssm
