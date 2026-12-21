@@ -108,6 +108,7 @@ from vllm_ascend.utils import (
     is_hidden_state_cache_spec,
     is_qfa_int8_kv_quant,
     kv_cache_spec_uses_packed_sfa_main_cache,
+    vllm_version_is,
 )
 from vllm_ascend.worker.kvpp_cache import allocate_kvpp_cache
 from vllm_ascend.worker.utils import (
@@ -353,6 +354,7 @@ def build_attn_metadata(
     num_actual_tokens: int | None = None,
     num_input_tokens: int | None = None,
     is_prefilling: torch.Tensor | None = None,
+    pcp_partitioned: bool = False,
     pcp_context: "AscendPCPAttentionContext | None" = None,
     model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
     for_cudagraph_capture: bool = False,
@@ -527,6 +529,8 @@ def build_attn_metadata(
             pcp_cache_group_idx=i if pcp_context is not None else None,
             **common_attn_metadata_extra_kwargs,
         )
+        if not vllm_version_is("0.35.0"):
+            common_attn_metadata.pcp_partitioned = pcp_partitioned
         if common_metadata_callback is not None:
             common_metadata_callback(i, common_attn_metadata)
 
@@ -1622,6 +1626,27 @@ def can_use_unified_kv_cache(
     )
 
 
+if not vllm_version_is("0.35.0"):
+    from vllm.v1.kv_cache_interface import KVCacheMemory, KVCacheViews
+    from vllm.v1.worker.utils import layer_kernel_block_size
+
+    class _SplitKVCacheViews(KVCacheViews):
+        """Separate Ascend K/V allocations have no single byte base per block pool."""
+
+        def __init__(self, views: dict[str, Any], kernel_block_sizes: tuple[int, ...]):
+            dict.__init__(self, views)
+            self.kernel_block_sizes = kernel_block_sizes
+
+        def clear(self) -> None:
+            # Layer views own all split buffers. Upstream clear() also
+            # detaches a single-pool allocation that this layout lacks.
+            dict.clear(self)
+
+        @property
+        def memory(self) -> KVCacheMemory:
+            raise NotImplementedError("KV connectors requiring pool-relative spans need a unified Ascend KV cache.")
+
+
 def unified_allocate_kv_cache(
     kv_cache_config: KVCacheConfig,
     device: torch.device,
@@ -1636,8 +1661,15 @@ def unified_allocate_kv_cache(
     Backends interpret each layer's page through their runtime view interface;
     allocation and component construction do not use the legacy reshape path.
     """
+    if not vllm_version_is("0.35.0"):
+        group_sizes = tuple(
+            layer_kernel_block_size(i, kernel_block_sizes) or group.block_size
+            for i, group in enumerate(kv_cache_config.kv_cache_groups)
+        )
     if not kv_cache_config.kv_cache_tensors:
-        return {}
+        if vllm_version_is("0.35.0"):
+            return {}
+        return KVCacheViews({}, KVCacheMemory((), (), (), {}), group_sizes)
     sizes = {descriptor.size for descriptor in kv_cache_config.kv_cache_tensors}
     if len(sizes) != 1:
         raise ValueError("Unified KV cache descriptors must share one backing allocation.")
@@ -1648,7 +1680,7 @@ def unified_allocate_kv_cache(
     # Preserve the existing 2 MiB base-address alignment for KV transfer.
     logger.info("Allocating unified KV cache: %d bytes", backing_size)
     buf = _allocate_int8_cache_tensor(backing_size, KV_CACHE_BUFFER_ALIGNMENT, device)
-    return create_kv_cache_runtime_views(
+    caches = create_kv_cache_runtime_views(
         kv_cache_config,
         buf,
         attn_groups,
@@ -1656,6 +1688,25 @@ def unified_allocate_kv_cache(
         shared_layers,
         layout,
     )
+    if vllm_version_is("0.35.0"):
+        return caches
+    # Ascend uses zero layer stride for singleton and rotating slots.
+    # Core requires a positive stride. Give each alias a singleton descriptor
+    # at the same offset without mutating the planner's sharing information.
+    placement = kv_cache_config
+    if any(t.layer_stride == 0 for t in kv_cache_config.kv_cache_tensors):
+        tensors = []
+        for tensor in kv_cache_config.kv_cache_tensors:
+            if tensor.layer_stride:
+                tensors.append(tensor)
+                continue
+            # Unified allocation only admits layer-outermost layouts.
+            stride = tensor.block_stride * kv_cache_config.num_blocks_of(tensor)
+            for name in tensor.layers:
+                tensors.append(replace(tensor, layers=[name], layer_stride=stride))
+        placement = replace(kv_cache_config, kv_cache_tensors=tensors)
+    memory = KVCacheMemory((buf,), ((buf,),), placement.segments(layout), placement.layer_spans(layout))
+    return KVCacheViews(caches, memory, group_sizes)
 
 
 _UNIFIED_KV_CACHE_MODEL_TYPES = (
@@ -1732,7 +1783,7 @@ def allocate_kv_cache_main(
         device=device,
     )
 
-    return _reshape_kv_cache_v2(
+    caches = _reshape_kv_cache_v2(
         attn_groups=attn_groups,
         kv_cache_raw_tensors=raw_tensors,
         cache_dtype=vllm_config.cache_config.cache_dtype,
@@ -1740,6 +1791,17 @@ def allocate_kv_cache_main(
         shared_kv_cache_layers=shared_layers,
         kv_cache_config=kv_cache_config,
     )
+    if vllm_version_is("0.35.0"):
+        return caches
+    group_sizes = tuple(
+        layer_kernel_block_size(i, kernel_block_sizes) or group.block_size
+        for i, group in enumerate(kv_cache_config.kv_cache_groups)
+    )
+    if not kv_cache_config.kv_cache_tensors:
+        return KVCacheViews(caches, KVCacheMemory((), (), (), {}), group_sizes)
+    # Ascend connectors register the layer tensors directly. Never expose
+    # offsets from a single-buffer plan as addresses into disjoint buffers.
+    return _SplitKVCacheViews(caches, group_sizes)
 
 
 def _reshape_mamba_kv_cache(

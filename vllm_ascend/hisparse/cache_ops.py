@@ -34,6 +34,8 @@ _BATCH_INVALIDATE_MAX_WRITES = 1024
 _BATCH_INVALIDATE_TILE = 2048
 _RESOLVER_ALIGNMENT = 512
 _ALIGNED_RESOLVER_OUTPUTS = ("hot_indices", "attention_indices")
+# Reserve an aligned record for the compact attention bitmap in each plan row.
+HOST_PLAN_BITMAP_WORDS = 8
 
 
 def _load_resolver():
@@ -49,7 +51,14 @@ class ResolverWorkspace:
     """Fixed scratch shared by one index group on its ordered copy stream."""
 
     def __init__(
-        self, max_rows: int, hot_size: int, max_union_rows: int, device: torch.device, *, max_topk: int | None = None
+        self,
+        max_rows: int,
+        hot_size: int,
+        max_union_rows: int,
+        device: torch.device,
+        *,
+        max_topk: int | None = None,
+        overlap: bool = False,
     ) -> None:
         if not 0 < max_union_rows <= hot_size <= 32768 or max_rows <= 0:
             raise ValueError("HiSparse requires 0 < union <= hot_size <= 32768 and positive max_rows")
@@ -86,7 +95,8 @@ class ResolverWorkspace:
                 )
             }
         # One resolved Host row per selected token, not per Hot-cache slot.
-        self.first_refs = torch.empty(max_rows * self.plan_topk, dtype=torch.int32, device=device)
+        width = self.plan_topk + (HOST_PLAN_BITMAP_WORDS if overlap else 0)
+        self.first_refs = torch.empty(max_rows * width, dtype=torch.int32, device=device)
         self.errors = torch.zeros((max_rows, 8), dtype=torch.int32, device=device)
 
 
@@ -158,6 +168,7 @@ class HiSparseNPUOps:
         self.attention_capacity = attention_capacity
         self.attention_block_stride = attention_block_stride
         self.attention_lengths = attention_lengths
+        self.overlap_host_cache: torch.Tensor | None = None
 
     def hisparse_resolve_residency(
         self,
@@ -188,6 +199,7 @@ class HiSparseNPUOps:
         miss_mask=None,
         resolved_global_indices=None,
         resident_null_block=0,
+        overlap_plan=None,
     ) -> None:
         """Resolve logical selections and prepare resident/hot-cache refill plans.
 
@@ -272,6 +284,10 @@ class HiSparseNPUOps:
             _check_tensor(swap_counts, "swap_counts", device, (torch.int32,), shape=(rows,))
         if stats is not None:
             _check_tensor(stats, "stats", device, (torch.int64,), shape=(2,))
+        if overlap_plan is not None:
+            _check_tensor(overlap_plan, "overlap_plan", device, (torch.int32,), ndim=2)
+            if topk > 2048 or topk % 8 or overlap_plan.shape != (rows, topk + HOST_PLAN_BITMAP_WORDS):
+                raise ValueError("HiSparse overlap requires aligned TopK <= 2048 and a TopK + 8 bitmap plan")
         if (
             len({tensor is not None for tensor in (swap_counts, swap_host_physical_rows, swap_device_physical_rows)})
             != 1
@@ -286,8 +302,10 @@ class HiSparseNPUOps:
         Callers must destroy graphs before releasing or rebinding those owners.
         """
         rows, topk = arguments["global_indices"].shape
+        plan = arguments["overlap_plan"]
         original = arguments
-        if workspace.aligned_buffers:
+        use_aligned = bool(workspace.aligned_buffers) and plan is None
+        if use_aligned:
             arguments = arguments.copy()
             logical = workspace.aligned_buffers["global_indices"][:rows]
             logical.fill_(-1)
@@ -297,8 +315,11 @@ class HiSparseNPUOps:
                 if original[name] is not None:
                     arguments[name] = workspace.aligned_buffers[name][:rows]
         native_topk = arguments["global_indices"].shape[1]
-        resolved = workspace.first_refs[: rows * native_topk].view(rows, native_topk)
-        workspace.native.hisparse_resolve_residency(
+        resolved = workspace.first_refs[: rows * native_topk].view(rows, native_topk) if plan is None else plan
+        resolve = workspace.native.hisparse_resolve_residency
+        if plan is not None:
+            resolve = resolve.c8
+        resolve(
             arguments["global_indices"],
             arguments["hot_block_table"],
             arguments["request_ids"],
@@ -327,7 +348,7 @@ class HiSparseNPUOps:
             arguments["max_union_rows"],
             self.attention_capacity,
         )
-        if workspace.aligned_buffers:
+        if use_aligned:
             for name in _ALIGNED_RESOLVER_OUTPUTS:
                 if original[name] is not None:
                     original[name].copy_(arguments[name][:, :topk])
