@@ -9,6 +9,8 @@ import pytest
 import torch
 from einops import rearrange
 
+from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
+
 ROOT = Path(__file__).resolve().parents[3]
 SOURCE = ROOT / "vllm_ascend/ops/triton/fla/fused_gdn_prepare.py"
 # Load Python dispatch without importing NPU-only registrations. Hardware tests
@@ -196,6 +198,7 @@ def test_actual_gdn_forward_dispatch(monkeypatch, launch, tokens, replicated):
     scope = {
         "torch": torch,
         "rearrange": rearrange,
+        "PreparedLinearInput": PreparedLinearInput,
         "supports_gdn_prepare": supports,
         "fla_fused_gdn_prepare": fused,
         "get_forward_context": lambda: SimpleNamespace(attn_metadata={}),
