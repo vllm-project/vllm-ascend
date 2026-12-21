@@ -648,6 +648,9 @@ def test_packed_c8_main_page_aligns_to_operator_token_stride_over_larger_kda_pag
     plan = get_glm5_next_kv_cache_config(config, groups, num_blocks=2)
     backing = torch.zeros(plan.kv_cache_tensors[0].size, dtype=torch.int8)
     main_spec = groups[0].kv_cache_spec.kv_cache_specs["model.layers.3.attn"]
+    assert main_spec.indexes_kv_by_block_stride
+    assert not main_spec.contiguous_cache_components
+    assert specs["model.layers.3.attn"].contiguous_cache_components
     (c8_view,) = create_kv_cache_runtime_views(
         plan,
         backing,

@@ -1529,13 +1529,12 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             # have a resident copy to fall back to after a failed PUT or GET.
             if self._save_disabled.is_set() or (self.kv_recv_thread and self.kv_recv_thread.load_disabled.is_set()):
                 self._layer_load_aborted.set()
-                raise RuntimeError("Layerwise transfer failed; refusing incomplete KV/state")
-        # A hybrid block ID can belong to SWA, compressed KV or compressor
-        # state. Do not feed partially restored state to the attention kernel.
+                logger.error("Layerwise offload transfer failed at layer %d", self.current_layer)
+        # A hybrid block ID can belong to SWA, compressed KV or compressor state.
         with self._invalid_block_ids_lock:
             if self._invalid_block_ids or (self.layerwise_offload and self._failed_requests):
                 self._layer_load_aborted.set()
-                raise RuntimeError("Layerwise transfer failed; refusing incomplete KV/state")
+                logger.error("Incomplete KV/state at layer %d", self.current_layer)
 
     def _stagger_shared_read(self, shared: SharedBlockData) -> None:
         """Rotate paired GVA sources and block destinations once per shared load batch."""

@@ -8,7 +8,8 @@ import pytest
 import torch
 import torch_npu  # noqa: F401
 from vllm.config.compilation import CUDAGraphMode
-from vllm.v1.kv_cache_interface import MambaSpec
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, MambaSpec
 from vllm.v1.worker.mamba_utils import MambaSpecDecodeGPUContext
 from vllm.v1.worker.utils import AttentionGroup
 
@@ -147,7 +148,8 @@ def test_gdn_shared_metadata_aclgraph_reads_updated_group_states(backend, mode):
         with_idle_dp_attn_metadata=lambda metadata: metadata,
     )
     slot_mappings = torch.empty((len(groups), graph_reqs * width), dtype=torch.int64, device="npu")
-    kv_config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec)] * len(groups))
+    kv_groups = [KVCacheGroup.from_layers({f"layer{i}": MambaManager.layer_config(spec)}) for i in range(len(groups))]
+    kv_config = KVCacheConfig(1, [], kv_groups)
 
     def prepare(count, step):
         query = np.minimum(np.arange(graph_reqs + 1, dtype=np.int32), count) * width

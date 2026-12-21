@@ -709,6 +709,7 @@ class TestNPUWorkerV2WeightUpdate(TestBase):
         target = torch.nn.Linear(2, 2)
         draft = torch.nn.Linear(2, 2)
         worker.weight_transfer_engine = MagicMock(supports_draft_weight_update=True)
+        worker._staging_future = None
         worker._weight_update_active = False
         worker._weight_update_is_draft = False
         worker._incomplete_weight_updates = set()
