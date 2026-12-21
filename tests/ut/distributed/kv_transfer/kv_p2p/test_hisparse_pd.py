@@ -53,35 +53,6 @@ QSA_CONFIG = NS(
 )
 
 
-@pytest.mark.parametrize(
-    "ack,error,transfer_error,has_layers,logged",
-    [
-        (True, None, None, True, True),
-        (False, None, None, True, False),
-        (True, "request failed", None, True, False),
-        (True, None, "write failed", True, False),
-        (True, None, None, False, False),
-    ],
-)
-def test_push_completion_evidence_requires_success(ack, error, transfer_error, has_layers, logged):
-    worker = _MemFabricPushWorker.__new__(_MemFabricPushWorker)
-    worker._reqs_send_state = {
-        "r": NS(destinations={(0, 0, 0): NS(required_layers={"source"} if has_layers else set())})
-    }
-    future = MagicMock()
-    future.result.return_value = transfer_error
-    completions = [
-        (dict(request_id="r", producer_rank=(0, 0, 0), consumer_rank=(0, 0, 0), num_external_tokens=16), error)
-    ]
-    with (
-        patch.object(MooncakePushConnectorWorker, "_send_done_after_transfers", return_value=ack) as native,
-        patch("vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd.logger") as logger,
-    ):
-        assert worker._send_done_after_transfers(completions, (future,)) is ack
-    native.assert_called_once_with(completions, (future,))
-    assert logger.info.called is logged
-
-
 @pytest.mark.parametrize("stage_layers", [("layer0",), ("layer1",)])
 def test_layerwise_push_prefill_pipeline_to_tp8(monkeypatch, stage_layers):
     worker = _MemFabricPushWorker.__new__(_MemFabricPushWorker)

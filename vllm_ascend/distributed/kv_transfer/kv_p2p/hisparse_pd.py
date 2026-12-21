@@ -15,7 +15,6 @@ import numpy.typing as npt
 import torch
 from typing_extensions import override
 from vllm.config import ModelConfig, VllmConfig
-from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.hisparse.binding import _largest_exact_kernel_block_size
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheSpec, MambaSpec, MLAAttentionSpec
@@ -953,30 +952,6 @@ class _HiSparsePDWorker(_HiSparseDestinationCaches, _MemFabricPullWorker):
 
 class _MemFabricPushWorker(_MemFabricTransport, MooncakePushConnectorWorker):
     """Send restored and newly computed P pages while AscendStore holds the layer slot."""
-
-    def _send_done_after_transfers(self, completions, transfers):
-        acknowledged = super()._send_done_after_transfers(completions, transfers)
-        if acknowledged:
-            try:
-                successful = all(future.result() is None for future in transfers)
-            except Exception:
-                successful = False
-            if successful:
-                for params, error in completions:
-                    tokens = params.get("num_external_tokens", 0)
-                    state = self._reqs_send_state.get(params["request_id"])
-                    destination = None if state is None else state.destinations.get(tuple(params["consumer_rank"]))
-                    layers = None if destination is None else destination.required_layers
-                    if error is None and tokens > 0 and layers:
-                        logger.info(
-                            "MemFabric Push completed request=%s producer_rank=%s consumer_rank=%s tokens=%d layers=%d",
-                            params["request_id"],
-                            params["producer_rank"],
-                            params["consumer_rank"],
-                            tokens,
-                            len(layers),
-                        )
-        return acknowledged
 
     def _compute_transfer_partition(self, layer_name, remote, rank):
         pp = remote.metadata_by_pp_rank[rank[0]]
