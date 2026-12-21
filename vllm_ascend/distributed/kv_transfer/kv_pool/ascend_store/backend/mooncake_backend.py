@@ -419,8 +419,8 @@ class MooncakeBackend(Backend):
         if self.config.protocol != "ascend":
             raise NotImplementedError(f"MooncakeBackend does not support protocol {self.config.protocol!r}.")
         self.store: Any | None = None
-        # Only device regions registered directly with this store. GlobalTE
-        # releases and restores its own registrations in the worker hooks.
+        # Track who registered the KV regions, including standalone shared-TE stores.
+        self._uses_global_te = False
         self._device_regions: dict[int, int] = {}
         self._released_regions: set[int] = set()
         self.local_seg: str | None = None
@@ -448,6 +448,7 @@ class MooncakeBackend(Backend):
                 self.store = None
                 self.local_seg = None
                 self._store_initialized = False
+                self._uses_global_te = False
                 self._device_regions.clear()
                 self._released_regions.clear()
 
@@ -662,8 +663,13 @@ class MooncakeBackend(Backend):
             local_hostname = get_ip()
             global_te.get_transfer_engine(local_hostname, device_name=None)
             global_te.register_buffer(ptrs, sizes)
+            self._uses_global_te = True
 
     def unregister_kv_caches(self) -> None:
+        if self._uses_global_te:
+            # A P/D sibling can share these regions. GlobalTE deduplicates per pointer.
+            global_te.unregister_buffer()
+            return
         for ptr in self._device_regions:
             if ptr in self._released_regions:
                 continue
@@ -674,6 +680,9 @@ class MooncakeBackend(Backend):
             self._released_regions.add(ptr)
 
     def restore_kv_caches(self) -> None:
+        if self._uses_global_te:
+            global_te.reregister_buffer()
+            return
         for ptr, size in self._device_regions.items():
             if ptr not in self._released_regions:
                 continue
