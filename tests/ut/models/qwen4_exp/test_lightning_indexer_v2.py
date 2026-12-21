@@ -333,8 +333,8 @@ def _prefill_plan(sizes, history, phases=None):
 @pytest.mark.parametrize(
     "sizes,history,phases",
     [
-        ([3583], [0], [True]),
-        ([2047], [8192], [True]),
+        ([4095], [0], [True]),
+        ([2303], [8192], [True]),
         ([511, 1], [117376, 0], [True, True]),
         ([4096, 5], [0, -1], [True, True]),
         ([8191, 1], [16384, 32], [True, False]),
@@ -351,13 +351,43 @@ def test_tp_indexer_rejects_short_or_decode_batches(sizes, history, phases):
 
 
 @pytest.mark.parametrize(
+    "history,minimum",
+    [(0, 4096), (4096, 2560), (8192, 2304), (16384, 1536), (32768, 1024), (65536, 768), (98304, 512)],
+)
+def test_tp_prefill_gate_uses_each_requests_own_history(history, minimum):
+    from vllm_ascend.models.qwen4_exp.indexer_tp import prepare_tp_indexer
+
+    group = SimpleNamespace(world_size=4, rank_in_group=0)
+
+    def eligible(rows, prefix):
+        # The first request has a long history but only one live Q row.
+        plan, table = _prefill_plan([1, rows], [117376, prefix])
+        return prepare_tp_indexer(plan, table, 1 + rows, group, 4, 128, 512, 4) is not None
+
+    assert not eligible(minimum - 1, history)
+    assert eligible(minimum, history)
+    if history:
+        assert not eligible(minimum, history - 1)
+
+
+@pytest.mark.parametrize("tp,heads,rows", [(1, 4, 4096), (4, 8, 4096), (4, 4, 4095)])
+def test_tp_indexer_rejects_unsupported_geometry(tp, heads, rows):
+    from vllm_ascend.models.qwen4_exp.indexer_tp import prepare_tp_indexer
+
+    plan, table = _prefill_plan([4096], [16384])
+    group = SimpleNamespace(world_size=tp, rank_in_group=0)
+    assert prepare_tp_indexer(plan, table, rows, group, heads, 128, 512, 4) is None
+
+
+@pytest.mark.parametrize(
     "sizes,history,world_size",
     [
-        ([3584], [0], 4),
+        ([4096], [0], 4),
         ([4097], [3], 8),
-        ([3584, 1], [0, 0], 2),
+        ([4096, 1], [0, 0], 2),
         ([1, 3, 512], [0, 4097, 117376], 8),
         ([256, 7168], [130816, 117376], 4),
+        ([4096] + [1] * 63, [0] * 64, 8),
         ([2560, 31, 1281, 975, 4101], [4096, 117964, 16384, 0, 2], 4),
         ([768, 0, 2049, 513], [65536, 0, 8193, 98304], 4),
     ],
@@ -375,6 +405,7 @@ def test_tp_indexer_restores_causal_rows_and_gathers_the_whole_batch(selector, m
     visible = torch.cat([torch.arange(n) + start + 1 for n, start in zip(sizes, history)])
 
     def select(q, k, w, topk, **kw):
+        assert kw.get("metadata") is None
         # Encode the causal mask and the request's physical page in the result.
         lengths = kw["seqused_k"] * 4 + kw["cmp_residual_k"]
         widths = kw["cu_seqlens_q"].diff()
@@ -393,11 +424,13 @@ def test_tp_indexer_restores_causal_rows_and_gathers_the_whole_batch(selector, m
         group = SimpleNamespace(world_size=world_size, rank_in_group=rank)
         tp = indexer_tp.prepare_tp_indexer(plan, table, rows, group, 4, 128, 512, 4)
         assert tp is not None
-        part = tp.shard.select(query, table, weights, 512)
+        assert tp.rows.dtype == tp.restore.dtype == torch.int32
+        assert tp.rows.untyped_storage().data_ptr() == tp.restore.untyped_storage().data_ptr()
+        part = tp.select_local(query, table, weights, 512)
         assert cap - 1 <= part.shape[0] <= cap
         gathered_inputs.append(torch.nn.functional.pad(part, (0, 0, 0, 0, 0, cap - len(part)), value=-1))
         plans.append(tp)
-    assert bindings.lightning_indexer_v2_metadata.call_count == world_size
+    bindings.lightning_indexer_v2_metadata.assert_not_called()
     bindings.lightning_indexer_v2.reset_mock()
 
     inputs = _inputs()
@@ -420,4 +453,4 @@ def test_tp_indexer_restores_causal_rows_and_gathers_the_whole_batch(selector, m
         assert gather.call_args.kwargs["async_op"] is False
         torch.testing.assert_close(result, torch.stack((ids, visible, expected_req), dim=1))
     assert bindings.lightning_indexer_v2.call_count == world_size
-    assert bindings.lightning_indexer_v2_metadata.call_count == world_size
+    bindings.lightning_indexer_v2_metadata.assert_not_called()

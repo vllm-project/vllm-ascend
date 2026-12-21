@@ -114,7 +114,7 @@ def _check_sharded_qsa(rank: int, port: int) -> None:
         reference = qsa_select_paged_tokens_lightning_v2(query, keys, metadata, 2048, 4)
         tp = prepare_tp_indexer(plan, table, rows, group, 4, 128, 512, 4)
         assert tp is not None and tp.gather_rows == (rows + 1) // 2
-        assert tp.shard.rows.numel() == (rows + 1 - rank) // 2
+        assert tp.rows.numel() == (rows + 1 - rank) // 2
         metadata.qsa_tp_indexer = tp
         actual = qsa_select_paged_tokens_lightning_v2(query, keys, metadata, 2048, 4)
         torch.testing.assert_close(actual.cpu(), reference.cpu(), atol=0, rtol=0)

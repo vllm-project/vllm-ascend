@@ -484,18 +484,23 @@ class Qwen4ExpPreparedInputAdapter:
             _tensor_storage_signature(lengths),
             _tensor_storage_signature(query_start_loc),
         )
-        # Only eager, replicated BF16 indexers can split prefill queries.
+        # Scope the routing decision to this step's eager BF16 request plan.
         # DCP views bypass this method. HiSparse has no Union request plan.
+        if mode or full_graph or getattr(metadata, "pcp_context", None) is not None:
+            request_plan = None
+        step_key = signature if request_plan is None else (id(request_plan), *signature)
+        # Unsharded layers can reuse the schedule without inspecting the page table.
+        prepared = prepared_this_step.get(step_key)
+        if prepared is not None:
+            setattr(metadata, field, prepared)
+            return
         if (
-            not mode
-            and not full_graph
-            and request_plan is not None
-            and getattr(metadata, "pcp_context", None) is None
+            request_plan is not None
             and not envs.VLLM_BATCH_INVARIANT
             and get_current_hardware_profile().supports(HardwareCapability.QSA_TP_PREFILL_INDEXER)
             and model_parallel_is_initialized()
         ):
-            tp_key = ("tp", id(request_plan), _tensor_storage_signature(metadata.block_table), *signature)
+            tp_key = ("tp", _tensor_storage_signature(metadata.block_table), *step_key)
             if tp_key not in prepared_this_step:
                 prepared_this_step[tp_key] = prepare_tp_indexer(
                     request_plan,
@@ -510,10 +515,6 @@ class Qwen4ExpPreparedInputAdapter:
             metadata.qsa_tp_indexer = prepared_this_step[tp_key]
             if metadata.qsa_tp_indexer is not None:
                 return
-        prepared = prepared_this_step.get(signature)
-        if prepared is not None:
-            setattr(metadata, field, prepared)
-            return
         compressed_lengths = getattr(metadata, "qsa_compressed_lengths", None)
         residual_lengths = getattr(metadata, "qsa_residual_lengths", None)
         cu_seqlens_q = getattr(metadata, "qsa_cu_seqlens_q", None)
@@ -553,7 +554,7 @@ class Qwen4ExpPreparedInputAdapter:
             generated,
         )
         setattr(metadata, field, prepared)
-        prepared_this_step[signature] = prepared
+        prepared_this_step[step_key] = prepared
 
     def _prepare_gbsa(
         self,
