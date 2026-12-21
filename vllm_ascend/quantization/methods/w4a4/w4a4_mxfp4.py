@@ -48,8 +48,6 @@ from ..base import (
 )
 from ..registry import register_scheme
 
-_GMM2_NZ_PACKED_K_ALIGNMENT = 32  # Bytes per NZ tile along the packed FP4 reduction dimension.
-
 
 # Select checkpoint parameter names for packed compressed-tensors weights.
 def _use_compressed_tensors_mxfp4_weight_names() -> bool:
@@ -414,11 +412,12 @@ class AscendW4A4MXFP4DynamicFusedMoEMethod(AscendMoEScheme):
             else:
                 layer.w13_weight.data = layer.w13_weight.data.transpose(1, 2)
                 layer.w13_weight_scale.data = layer.w13_weight_scale.data.transpose(1, 2)
-            # GMM2 can use standard NZ independently of GMM1 fusion. Avoid padding narrow TP shards.
+            # GMM2 can use standard NZ independently of GMM1 fusion.
             if (
                 not vllm_config.parallel_config.enable_eplb
                 and vllm_config.lora_config is None
-                and layer.w2_weight.shape[-1] % _GMM2_NZ_PACKED_K_ALIGNMENT == 0
+                # Avoid NZ padding when the packed FP4 K dimension is not 32-byte aligned.
+                and layer.w2_weight.shape[-1] % 32 == 0
             ):
                 layer.w2_weight.data = maybe_trans_nz(layer.w2_weight.data)
             layer.w2_weight.data = layer.w2_weight.data.transpose(1, 2)
