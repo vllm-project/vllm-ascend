@@ -52,11 +52,19 @@ def worker(monkeypatch, calls):
 
     worker = object.__new__(NPUWorker)
     worker.vllm_config = SimpleNamespace(model_config=SimpleNamespace(enable_nccl_comm_suspend=False))
-    worker._sleep_mode_backend = calls.backend
+    allocator = SimpleNamespace(wake_up=calls.backend.resume)
+    backend = worker_module.CaMemBackend(lambda: allocator)
+    monkeypatch.setattr(backend, "suspend", calls.backend.suspend)
+    monkeypatch.setattr(backend, "discard", calls.backend.discard)
+    worker._sleep_mode_backend = backend
     worker._extra_cleanup_pending = False
-    worker.sleep_wakeup_manager = calls.sleep_wakeup_manager
+    manager = worker_module.SleepWakeupManager(worker.vllm_config, worker, lambda: worker.model_runner)
+    monkeypatch.setattr(manager, "sleep", calls.sleep_wakeup_manager.sleep)
+    monkeypatch.setattr(manager, "wakeup", calls.sleep_wakeup_manager.wakeup)
+    worker.sleep_wakeup_manager = manager
     model_runner = MagicMock(spec=NPUModelRunner)
     model_runner.kv_block_zeroer = None
+    model_runner.extensible_kv_cache = None
     model_runner.model = Mock(named_buffers=Mock(return_value=[]))
     scale = Mock(spec=MXFPVScale, is_bound=True)
     scale.restore_cache.side_effect = calls.scale.restore_cache
@@ -176,7 +184,9 @@ def test_wake_without_a_sleep_skips_extra_cleanup(monkeypatch, worker, calls):
 @pytest.mark.parametrize("v2", [False, True])
 def test_wake_only_clears_after_kv_restore(worker, calls, tags, v2):
     worker._extra_cleanup_pending = True
-    if not v2:
+    if v2:
+        worker.model_runner.kv_block_zeroer = Mock()
+    else:
         worker.model_runner = Mock(compilation_config=None)
     worker.model_runner._zero_null_block.side_effect = calls.zero
 
@@ -187,8 +197,9 @@ def test_wake_only_clears_after_kv_restore(worker, calls, tags, v2):
         if v2:
             expected.append(call.scale.restore_cache())
         expected.append(call.connector.restore_kv_caches())
-        if v2:
-            expected.append(call.zero())
+    expected.append(call.synchronize_device())
+    if v2 and (tags is None or "kv_cache" in tags):
+        expected.append(call.zero())
     assert calls.mock_calls == expected + [call.sleep_wakeup_manager.wakeup(tags), call.synchronize_device()]
 
 
@@ -335,7 +346,10 @@ def test_partial_kv_wake_while_weights_asleep_restores_c8_mxfp_v_scale_bytes(wor
     worker.sleep(level=1)
     assert not torch.equal(raw, initial)
 
+    registered = []
+    calls.connector.restore_kv_caches.side_effect = lambda: registered.append(raw.clone())
     worker.wake_up(["kv_cache"])
+    assert len(registered) == 1 and torch.equal(registered[0], initial)
     delegate.zero_block_ids.assert_called_once_with([0])
     assert torch.equal(raw, initial)
 
@@ -420,3 +434,28 @@ def test_wake_up_skips_c8_mxfp_restore_for_non_npu_model_runner(worker, calls):
 
     calls.backend.resume.assert_called_once_with(None)
     calls.synchronize_device.assert_called_once_with()
+    calls.scale.restore_cache.assert_not_called()
+
+
+def test_failed_scale_restore_blocks_registration_and_allows_retry(worker, calls):
+    worker._extra_cleanup_pending = True
+    calls.scale.restore_cache.side_effect = [RuntimeError("refill failed"), None]
+
+    with pytest.raises(RuntimeError, match="refill failed"):
+        worker.wake_up(["kv_cache"])
+
+    calls.connector.restore_kv_caches.assert_not_called()
+    calls.sleep_wakeup_manager.wakeup.assert_not_called()
+    assert worker._extra_cleanup_pending
+    worker.wake_up(["kv_cache"])
+    calls.connector.restore_kv_caches.assert_called_once_with()
+    assert not worker._extra_cleanup_pending
+
+
+def test_sleep_wake_delegates_loader_hooks(monkeypatch, worker, calls):
+    monkeypatch.setattr(gpu_worker, "_bound_model_loader", lambda _: calls.loader)
+    worker.sleep(level=1)
+    worker.wake_up(["weights"])
+    calls.loader.on_sleep.assert_called_once_with(1)
+    calls.loader.on_wake_up.assert_called_once_with(["weights"])
+    calls.connector.restore_kv_caches.assert_not_called()

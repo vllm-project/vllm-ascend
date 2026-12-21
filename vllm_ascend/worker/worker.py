@@ -27,7 +27,7 @@ from dataclasses import replace
 from datetime import timedelta
 from threading import RLock
 from types import NoneType
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import patch
 
 import torch
@@ -80,10 +80,9 @@ from vllm.v1.worker.startup_plan import (
 from vllm.v1.worker.worker_base import CompilationTimes
 from vllm.v1.worker.workspace import init_workspace_manager  # noqa: F401  (re-exported for _310p)
 
-import vllm_ascend.device_allocator.sleep_mode_backend  # noqa: F401  (registers camem)
 import vllm_ascend.envs as envs_ascend
 from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config, init_ascend_config
-from vllm_ascend.attention.mxfp_v_scale import refresh_mxfp_v_scales, restore_mxfp_v_scales
+from vllm_ascend.attention.mxfp_v_scale import refresh_mxfp_v_scales
 from vllm_ascend.batch_invariant import init_batch_invariance
 from vllm_ascend.compilation.static_kernel import initialize_static_kernel_runtime, release_static_kernels
 from vllm_ascend.core import kv_cache_dtype_handlers  # noqa: F401
@@ -103,6 +102,7 @@ from vllm_ascend.device.device_config import is_950
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.device_allocator.camem import CaMemAllocator
 from vllm_ascend.device_allocator.sleep_mem_optimized import SleepWakeupManager
+from vllm_ascend.device_allocator.sleep_mode_backend import CaMemBackend
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbState
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import KV_CACHE_BUFFER_ALIGNMENT
@@ -450,40 +450,23 @@ class NPUWorker(GPUWorker):
             yield from config.static_forward_context.values()
 
     def wake_up(self, tags: list[str] | None = None) -> None:
-        from vllm_ascend.worker.v2.model_runner import NPUModelRunner
-        from vllm_ascend.worker.v2.utils import MXFPVScaleBlockZeroer
-
-        # Weights stay resident across a KV-only release/wake, so FRACTAL_NZ
-        # weights are unaffected and only weight-bearing wakes reject NZ.
-        wake_weights = tags is None or "weights" in tags
-        if wake_weights:
+        if tags is None or "weights" in tags:
             self._check_nz_disabled()
-        self.sleep_mode_backend.resume(tags)
-        wake_kv = tags is None or "kv_cache" in tags
-        clear_null_block = wake_kv and isinstance(self.model_runner, NPUModelRunner)
-        if clear_null_block and not wake_weights:
-            zeroer = self.model_runner.kv_block_zeroer
-            if isinstance(zeroer, MXFPVScaleBlockZeroer):
-                # A KV-only wake can leave weights unmapped. Clear block 0 before
-                # restoring all scales from the CPU snapshot, without a live refill.
-                zeroer.delegate.zero_block_ids([0])
-                clear_null_block = False
-        restore_mxfp_v_scales(self._forward_context_layers(), tags)
-        if wake_kv:
-            if has_kv_transfer_group():
-                get_kv_transfer_group().restore_kv_caches()
-            if clear_null_block:
-                self.model_runner._zero_null_block()
 
-        # Restore only what a sleep tore down: a discard releases the KV pool
-        # but leaves HCCL groups and ACL graphs valid.
+        # AscendPlatform restricts sleep mode to the camem backend.
+        backend = cast(CaMemBackend, self.sleep_mode_backend)
+        with self.sleep_wakeup_manager.resume_memory(backend, tags) as needs_sync:
+            super().wake_up(tags)
+
+        # Discard leaves HCCL and ACL graphs intact. A weights-only wake
+        # restores HCCL but leaves graph recapture pending until KV wakes.
         if self._extra_cleanup_pending:
             self.sleep_wakeup_manager.wakeup(tags)
-            # A weights-only wake restores HCCL but leaves graph recapture to
-            # the KV-cache wake, so the restore is complete only then.
-            if wake_kv:
+            needs_sync = True
+            if tags is None or "kv_cache" in tags:
                 self._extra_cleanup_pending = False
-        self.synchronize_device()
+        if needs_sync:
+            self.synchronize_device()
 
     def discard(self, tags: tuple[str, ...]) -> None:
         if "weights" in tags:

@@ -8,6 +8,8 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
+from vllm_ascend.device_allocator.sleep_mem_optimized import SleepWakeupManager
+from vllm_ascend.device_allocator.sleep_mode_backend import CaMemBackend
 from vllm_ascend.worker.worker import NPUWorker
 
 
@@ -44,23 +46,13 @@ def test_kv_wake_does_not_run_model_runner_recovery() -> None:
     with patch.object(NPUWorker, "__init__", lambda *_args, **_kwargs: None):
         worker = NPUWorker()
     worker.model_runner = runner
+    worker.vllm_config = SimpleNamespace(model_config=SimpleNamespace(enable_nccl_comm_suspend=False))
     worker._extra_cleanup_pending = False
-    worker.sleep_wakeup_manager = MagicMock()
-    worker._sleep_mode_backend = MagicMock()
+    worker.sleep_wakeup_manager = SleepWakeupManager(worker.vllm_config, worker, lambda: runner)
+    worker._sleep_mode_backend = CaMemBackend(MagicMock())
 
-    with (
-        # wake_up ends with a device barrier; this UT runs on a CPU runner, so the
-        # barrier must be mocked or torch.npu.synchronize() would try to init NPU.
-        patch("vllm_ascend.worker.worker.NPUWorker.synchronize_device") as mock_synchronize,
-        patch("vllm_ascend.worker.worker.CaMemAllocator") as mock_allocator_class,
-        patch("vllm_ascend.worker.worker.get_ascend_config") as mock_get_config,
-    ):
-        mock_get_config.return_value = SimpleNamespace(
-            weight_nz_mode=0,
-            rl_config=SimpleNamespace(enabled=False, sleep_mode_extra_cleanup=False),
-        )
-        mock_allocator_class.get_instance.return_value = MagicMock()
-        NPUWorker.wake_up(worker, tags=["kv_cache"])
+    with patch.object(worker, "synchronize_device") as mock_synchronize:
+        worker.wake_up(tags=["kv_cache"])
 
     assert runner.recovery_calls == 0
     assert model.get_buffer("_k_scale").item() == 0.5
@@ -76,7 +68,6 @@ def _make_sleep_worker(model: torch.nn.Module) -> NPUWorker:
         sleep_mode_backend="camem",
         enable_nccl_comm_suspend=False,
     )
-    from vllm_ascend.device_allocator.sleep_mode_backend import CaMemBackend
 
     worker.vllm_config = SimpleNamespace(model_config=worker.model_config)
     worker.model_runner = SimpleNamespace(

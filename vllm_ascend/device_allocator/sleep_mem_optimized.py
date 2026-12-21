@@ -18,7 +18,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from typing import Any
 
 import torch
@@ -28,7 +29,9 @@ from vllm.logger import logger
 from vllm.utils.mem_constants import GiB_bytes
 from vllm.v1.worker.gpu.cudagraph_utils import CudaGraphManager
 
+from vllm_ascend.attention.mxfp_v_scale import restore_mxfp_v_scales
 from vllm_ascend.compilation import acl_graph
+from vllm_ascend.device_allocator.sleep_mode_backend import CaMemBackend
 from vllm_ascend.utils import SLEEP_LIFECYCLE_ANCHOR_GROUP_NAME
 
 
@@ -57,6 +60,32 @@ class SleepWakeupManager:
             "Sleep mode released HCCL and attention workspace memory: %.3f GiB.",
             free_mem / GiB_bytes,
         )
+
+    @contextmanager
+    def resume_memory(self, backend: CaMemBackend, tags: list[str] | None) -> Iterator[bool]:
+        """Yield whether clearing the null block will enqueue work after upstream's barrier."""
+        from vllm_ascend.worker.v2.model_runner import NPUModelRunner
+        from vllm_ascend.worker.v2.utils import MXFPVScaleBlockZeroer
+
+        runner = self._model_runner_getter()
+        wake_kv = tags is None or "kv_cache" in tags
+        zeroer = runner.kv_block_zeroer if wake_kv and isinstance(runner, NPUModelRunner) else None
+        clear_early = isinstance(zeroer, MXFPVScaleBlockZeroer) and tags is not None and "weights" not in tags
+        clear_after = zeroer is not None and not clear_early
+
+        def restore() -> None:
+            if clear_early:
+                # Weights can still be unmapped. Skip the zeroer's live refill and
+                # restore all V-scale pages from the CPU snapshot immediately below.
+                zeroer.delegate.zero_block_ids([0])
+            config = getattr(runner, "compilation_config", None)
+            if config is not None:
+                restore_mxfp_v_scales(config.static_forward_context.values(), tags)
+
+        with backend.after_resume(restore):
+            yield clear_after
+        if clear_after:
+            runner._zero_null_block()
 
     def wakeup(self, tags: list[str] | None = None) -> None:
         self.hccl.wakeup()

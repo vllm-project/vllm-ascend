@@ -90,8 +90,11 @@ def _attach_sleep_backend(worker) -> None:
         worker.vllm_config = SimpleNamespace(model_config=worker.model_config)
     else:
         worker.vllm_config.model_config = worker.model_config
-    if not hasattr(worker, "sleep_wakeup_manager"):
-        worker.sleep_wakeup_manager = MagicMock()
+    worker.sleep_wakeup_manager = worker_module.SleepWakeupManager(
+        worker.vllm_config, worker, lambda: worker.model_runner
+    )
+    worker.sleep_wakeup_manager.sleep = MagicMock()
+    worker.sleep_wakeup_manager.wakeup = MagicMock()
     worker._extra_cleanup_pending = False
     worker._sleep_mode_backend = None
 
@@ -437,7 +440,6 @@ class TestNPUWorker(TestBase):
             worker = NPUWorker()
         worker.model_runner = MagicMock()
         worker.model_runner.model.named_buffers.return_value = []
-        worker.sleep_wakeup_manager = MagicMock()
         _attach_sleep_backend(worker)
 
         with patch.object(worker, "synchronize_device") as before_cleanup:
@@ -524,7 +526,6 @@ class TestNPUWorker(TestBase):
             worker = NPUWorker()
             worker.model_runner = mock_model_runner
             worker.vllm_config = mock_vllm_config
-            worker.sleep_wakeup_manager = MagicMock()
             _attach_sleep_backend(worker)
             # As left by a sleep that ran the RL extra cleanup.
             worker._extra_cleanup_pending = True
@@ -535,11 +536,11 @@ class TestNPUWorker(TestBase):
             worker.sleep_wakeup_manager.wakeup.assert_called_once_with(["test_tag"])
             mock_model_runner.post_kv_cache_wake_up.assert_not_called()
 
-            mock_synchronize_device.assert_called_once_with()
+            self.assertEqual(mock_synchronize_device.call_count, 2)
 
             worker.wake_up(tags=["kv_cache"])
             mock_model_runner.post_kv_cache_wake_up.assert_not_called()
-            self.assertEqual(mock_synchronize_device.call_count, 2)
+            self.assertEqual(mock_synchronize_device.call_count, 4)
 
     @patch("vllm_ascend.worker.worker.NPUWorker.synchronize_device")
     @patch("vllm_ascend.device_allocator.sleep_mode_backend.CaMemAllocator")

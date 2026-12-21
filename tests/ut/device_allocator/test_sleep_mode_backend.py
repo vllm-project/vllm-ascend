@@ -72,3 +72,13 @@ def test_factory_creates_camem_backend():
     backend = SleepModeBackendFactory.create_backend(model_config)
 
     assert isinstance(backend, CaMemBackend)
+
+
+def test_resume_callback_is_scoped_even_on_failure(allocator):
+    backend = CaMemBackend(lambda: allocator)
+    callback = MagicMock(side_effect=RuntimeError("refill failed"))
+    with pytest.raises(RuntimeError, match="refill failed"), backend.after_resume(callback):
+        backend.resume(["kv_cache"])
+    allocator.wake_up.assert_called_once_with(["kv_cache"])
+    backend.resume(["weights"])
+    callback.assert_called_once_with()
