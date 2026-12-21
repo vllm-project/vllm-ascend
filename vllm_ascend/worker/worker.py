@@ -415,43 +415,19 @@ class NPUWorker(GPUWorker):
         return apply_process_metrics_level(level)
 
     def sleep(self, level: int = 1) -> None:
-        if not vllm_version_is("0.35.0"):
-            aux_connector = getattr(self.model_runner, "aux_output_connector", None)
-            if aux_connector is not None:
-                aux_connector.flush()
-        # Resolve the backend before cleanup or KV unregistration so a bad
-        # backend configuration leaves the worker state intact.
-        backend = self.sleep_mode_backend
-        self.synchronize_device()
-        free_bytes_before_sleep = torch.npu.mem_get_info()[0]
-        # Level 2 keeps everything the weight update does not rewrite; the
-        # allocator backs up mixed/non-parameter weights-pool allocations.
-        discardable = self._discardable_parameters(self.model_runner.model) if level == 2 else set()
-
+        # Resolve the backend before cleanup or KV unregistration can change worker state.
+        _ = self.sleep_mode_backend
         rl_config = get_ascend_config().rl_config
-        cleanup_enabled = rl_config.enabled and rl_config.sleep_mode_extra_cleanup
-        if cleanup_enabled:
-            # Set first so the worker-side pending state survives a partial
-            # teardown failure and is ready for wake_up() recovery once the
-            # caller invokes it.
+        if rl_config.enabled and rl_config.sleep_mode_extra_cleanup:
+            # The parent validates retention patterns too, but only after this teardown.
+            if level == 2:
+                self._discardable_parameters(self.model_runner.model)
+            self.synchronize_device()
+            # A partial teardown also needs recovery on the next wake.
             self._extra_cleanup_pending = True
             self.sleep_wakeup_manager.sleep()
-        self.synchronize_device()
 
-        if has_kv_transfer_group():
-            get_kv_transfer_group().unregister_kv_caches()
-        backend.suspend(discardable)
-        free_bytes_after_sleep, total = torch.npu.mem_get_info()
-        freed_bytes = free_bytes_after_sleep - free_bytes_before_sleep
-        used_bytes = total - free_bytes_after_sleep
-        assert freed_bytes >= 0, "Memory usage increased after sleeping."
-
-        logger.info(
-            "Sleep mode (level=%s) freed %.2f GiB memory, %.2f GiB memory is still in use.",
-            level,
-            freed_bytes / GiB_bytes,
-            used_bytes / GiB_bytes,
-        )
+        super().sleep(level)
 
     def disconnect_kv_transfer_peers(self) -> None:
         self._drain_store_send_queues()

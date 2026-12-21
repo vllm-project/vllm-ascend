@@ -74,9 +74,11 @@ def _make_sleep_worker(model: torch.nn.Module) -> NPUWorker:
     worker.model_config = SimpleNamespace(
         sleep_preserve_parameter_names=[],
         sleep_mode_backend="camem",
+        enable_nccl_comm_suspend=False,
     )
     from vllm_ascend.device_allocator.sleep_mode_backend import CaMemBackend
 
+    worker.vllm_config = SimpleNamespace(model_config=worker.model_config)
     worker.model_runner = SimpleNamespace(
         model=model,
         get_draft_model=lambda: None,
@@ -87,8 +89,8 @@ def _make_sleep_worker(model: torch.nn.Module) -> NPUWorker:
     return worker
 
 
-@patch("vllm_ascend.worker.worker.NPUWorker.synchronize_device")
-@patch("vllm_ascend.worker.worker.torch.npu.mem_get_info", side_effect=[(100, 200), (150, 200)])
+@patch("torch.accelerator.synchronize")
+@patch("torch.accelerator.get_memory_info", side_effect=[(100, 200), (150, 200)])
 @patch("vllm_ascend.worker.worker.CaMemAllocator")
 @patch("vllm_ascend.worker.worker.get_ascend_config")
 def test_level1_sleep_does_not_cpu_backup_hadamard(
@@ -111,8 +113,8 @@ def test_level1_sleep_does_not_cpu_backup_hadamard(
     assert mock_synchronize_device.call_count == 2
 
 
-@patch("vllm_ascend.worker.worker.NPUWorker.synchronize_device")
-@patch("vllm_ascend.worker.worker.torch.npu.mem_get_info", side_effect=[(100, 200), (150, 200)])
+@patch("torch.accelerator.synchronize")
+@patch("torch.accelerator.get_memory_info", side_effect=[(100, 200), (150, 200)])
 @patch("vllm_ascend.worker.worker.CaMemAllocator")
 @patch("vllm_ascend.worker.worker.get_ascend_config")
 def test_level2_sleep_does_not_python_backup_named_buffers(

@@ -44,12 +44,14 @@ def worker(monkeypatch, calls):
     for module in (gpu_worker, worker_module):
         monkeypatch.setattr(module, "has_kv_transfer_group", lambda: True)
         monkeypatch.setattr(module, "get_kv_transfer_group", lambda: calls.connector)
-    monkeypatch.setattr(worker_module.torch.npu, "mem_get_info", lambda: (0, 1), raising=False)
+    monkeypatch.setattr(torch.accelerator, "synchronize", calls.sync)
+    monkeypatch.setattr(torch.accelerator, "get_memory_info", lambda: (0, 1))
     monkeypatch.setattr(worker_module, "global_te", calls.global_te)
     monkeypatch.setattr(NPUWorker, "synchronize_device", lambda self: calls.synchronize_device())
     set_extra_cleanup(monkeypatch, enabled=False)
 
     worker = object.__new__(NPUWorker)
+    worker.vllm_config = SimpleNamespace(model_config=SimpleNamespace(enable_nccl_comm_suspend=False))
     worker._sleep_mode_backend = calls.backend
     worker._extra_cleanup_pending = False
     worker.sleep_wakeup_manager = calls.sleep_wakeup_manager
@@ -197,9 +199,10 @@ def test_kv_hooks_surround_memory_remap(worker, calls, operation):
     else:
         worker.discard(("kv_cache",))
 
-    sync = ["synchronize_device"] * (2 if operation == "sleep" else 1)
-    release = "backend.suspend" if operation == "sleep" else "backend.discard"
-    assert names(calls) == [*sync, "connector.unregister_kv_caches", release]
+    if operation == "sleep":
+        assert names(calls) == ["sync", "connector.unregister_kv_caches", "backend.suspend", "sync"]
+    else:
+        assert names(calls) == ["synchronize_device", "connector.unregister_kv_caches", "backend.discard"]
     calls.reset_mock()
 
     worker.wake_up(["weights"])

@@ -16,6 +16,7 @@ def worker(monkeypatch):
     worker.model_config = SimpleNamespace(
         sleep_preserve_parameter_names=["weight"],
         sleep_mode_backend="camem",
+        enable_nccl_comm_suspend=False,
     )
     worker.vllm_config = SimpleNamespace(model_config=worker.model_config)
     worker.model_runner = SimpleNamespace(
@@ -28,10 +29,10 @@ def worker(monkeypatch):
     worker._sleep_mode_backend = MagicMock(spec=CaMemBackend)
     worker.sleep_wakeup_manager = MagicMock()
     monkeypatch.setattr(worker, "synchronize_device", MagicMock())
-    monkeypatch.setattr(worker_module, "has_kv_transfer_group", lambda: False)
+    monkeypatch.setattr(torch.accelerator, "synchronize", MagicMock())
     monkeypatch.setattr(
-        worker_module.torch.npu,
-        "mem_get_info",
+        torch.accelerator,
+        "get_memory_info",
         MagicMock(side_effect=[(100, 200), (150, 200)]),
         raising=False,
     )
@@ -46,13 +47,19 @@ def worker(monkeypatch):
     return worker
 
 
-def test_unmatched_pattern_fails_before_sleep(worker):
+def test_unmatched_pattern_fails_before_sleep(worker, monkeypatch):
+    monkeypatch.setattr(
+        "vllm_ascend.worker.worker.get_ascend_config",
+        lambda: SimpleNamespace(rl_config=SimpleNamespace(enabled=True, sleep_mode_extra_cleanup=True)),
+    )
     worker.model_config.sleep_preserve_parameter_names = ["missing.*"]
 
     with pytest.raises(ValueError, match="No parameter matches sleep retention: missing"):
         worker.sleep(level=2)
 
     worker.sleep_mode_backend.suspend.assert_not_called()
+    worker.sleep_wakeup_manager.sleep.assert_not_called()
+    assert not worker._extra_cleanup_pending
 
 
 def test_level_one_passes_empty_discardable(worker):

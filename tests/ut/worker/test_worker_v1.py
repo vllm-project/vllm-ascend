@@ -83,6 +83,7 @@ def _attach_sleep_backend(worker) -> None:
     """Wire the Ascend backend into a worker created via __new__."""
     worker.model_config = SimpleNamespace(
         sleep_mode_backend="camem",
+        enable_nccl_comm_suspend=False,
         sleep_preserve_parameter_names=[],
     )
     if not hasattr(worker, "vllm_config"):
@@ -420,8 +421,8 @@ class TestNPUWorker(TestBase):
                 # Profiler is lazily initialized - not created during __init__ (RFC #6954)
                 mock_profiler_wrapper.assert_not_called()
 
-    @patch("vllm_ascend.worker.worker.NPUWorker.synchronize_device")
-    @patch("vllm_ascend.worker.worker.torch.npu.mem_get_info", side_effect=[(100, 200), (150, 200)])
+    @patch("torch.accelerator.synchronize")
+    @patch("torch.accelerator.get_memory_info", side_effect=[(100, 200), (150, 200)])
     @patch("vllm_ascend.device_allocator.sleep_mode_backend.CaMemAllocator")
     @patch("vllm_ascend.worker.worker.get_ascend_config")
     def test_sleep_uses_rl_extra_cleanup(
@@ -439,7 +440,9 @@ class TestNPUWorker(TestBase):
         worker.sleep_wakeup_manager = MagicMock()
         _attach_sleep_backend(worker)
 
-        worker.sleep()
+        with patch.object(worker, "synchronize_device") as before_cleanup:
+            worker.sleep()
+        before_cleanup.assert_called_once_with()
 
         worker.sleep_wakeup_manager.sleep.assert_called_once_with()
         self.assertTrue(worker._extra_cleanup_pending)
@@ -447,8 +450,7 @@ class TestNPUWorker(TestBase):
             ("weights", "runtime", "cudagraph"), set()
         )
         self.assertEqual(mock_mem_get_info.call_count, 2)
-        # sleep() brackets the transition: one barrier before the baseline memory
-        # snapshot, one after the optional RL extra cleanup and before the unmap.
+        # Upstream synchronizes before measuring memory and after unmapping.
         self.assertEqual(mock_synchronize_device.call_count, 2)
 
     @patch("vllm_ascend.worker.worker.global_te")
