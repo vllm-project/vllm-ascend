@@ -113,6 +113,7 @@ class BalanceScheduler(Scheduler):
                 self,
                 threshold=short_request_first_config.threshold,
                 long_max_wait_ms=short_request_first_config.long_max_wait_ms,
+                short_queue_policy=short_request_first_config.short_queue_policy,
             )
         self._balance_enabled = _balance_scheduling_enabled(vllm_config)
         # Injected by BalanceDPEngineCoreProc._has_global_unfinished_reqs

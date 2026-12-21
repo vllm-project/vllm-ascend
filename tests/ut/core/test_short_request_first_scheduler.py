@@ -15,6 +15,7 @@
 # limitations under the License.
 """Unit tests for the ShortRequestFirst waiting queue."""
 
+from collections import deque
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -93,6 +94,45 @@ def test_short_runs_before_long_without_aging():
     q.add_request(long_req("l"))
     q.add_request(short_req("s"))
     assert q._select_schedulable_queue() is q._short_queue
+
+
+def test_sjf_snapshots_size_and_breaks_ties_by_arrival_then_insertion():
+    q = ShortRequestFirstRequestQueue(SchedulingPolicy.FCFS, THRESHOLD, 0.0, short_queue_policy="sjf")
+    later = make_request("a", 8, num_tokens=8, arrival_time=2.0)
+    first = make_request("z", 8, num_tokens=8, arrival_time=1.0)
+    second = make_request("b", 8, num_tokens=8, arrival_time=1.0)
+    tiny = make_request("tiny", 2, num_tokens=2, arrival_time=3.0)
+    for req in (later, first, second, tiny):
+        q.add_request(req)
+
+    tiny.num_tokens = 12
+    assert list(q) == [tiny, first, second, later]
+    assert q.peek_request() is q.pop_request() is tiny
+    q.prepend_request(tiny)
+    assert q.peek_request() is first
+    skipped = deque()
+    skipped.appendleft(q.pop_request())
+    skipped.appendleft(q.pop_request())
+    q.prepend_requests(skipped)
+    assert list(q) == [first, second, later, tiny]
+    q.remove_request(first)
+    q.remove_requests([second, tiny])
+    assert q.pop_request() is later
+    assert not q
+
+
+def test_sjf_respects_recovery_and_long_wait_promotion():
+    clock = FakeClock()
+    with patch("vllm_ascend.core.short_request_first_scheduler.time", clock):
+        q = ShortRequestFirstRequestQueue(
+            SchedulingPolicy.FCFS, THRESHOLD, 100.0, lambda r: r.request_id == "resume", short_queue_policy="sjf"
+        )
+        q.add_request(long_req("aged"))
+        q.add_request(make_request("larger", 64, num_tokens=64, arrival_time=1.0))
+        q.add_request(make_request("smaller", 4, num_tokens=4, arrival_time=2.0))
+        q.add_request(long_req("resume"))
+        clock.advance(0.2)
+        assert [q.pop_request().request_id for _ in range(4)] == ["resume", "aged", "smaller", "larger"]
 
 
 def test_aged_long_promotes_over_short_after_wait():

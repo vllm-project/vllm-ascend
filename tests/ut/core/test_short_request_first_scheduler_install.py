@@ -48,6 +48,8 @@ def make_request(
     return SimpleNamespace(
         request_id=request_id,
         num_prompt_tokens=prompt_len,
+        num_tokens=prompt_len + num_output_tokens,
+        arrival_time=1.0,
         num_computed_tokens=computed,
         status=status,
         num_output_tokens=num_output_tokens,
@@ -108,8 +110,8 @@ def test_rejects_installation_after_request_admission():
         )
 
 
-@pytest.mark.parametrize("enabled", [False, True])
-def test_async_scheduler_only_installs_queue_when_enabled(enabled):
+@pytest.mark.parametrize("enabled,policy", [(False, "sjf"), (True, "fcfs"), (True, "sjf")])
+def test_async_scheduler_only_installs_queue_when_enabled(enabled, policy):
     vllm_config = SimpleNamespace()
     ascend_config = SimpleNamespace(
         scheduler_config=SimpleNamespace(
@@ -117,6 +119,7 @@ def test_async_scheduler_only_installs_queue_when_enabled(enabled):
                 enabled=enabled,
                 threshold=256,
                 long_max_wait_ms=0.0,
+                short_queue_policy=policy,
             )
         )
     )
@@ -133,6 +136,9 @@ def test_async_scheduler_only_installs_queue_when_enabled(enabled):
         scheduler = ShortRequestFirstAsyncScheduler(vllm_config=vllm_config)
 
     assert isinstance(scheduler.waiting, ShortRequestFirstRequestQueue) is enabled
+    scheduler.waiting.add_request(make_request("first", 32))
+    scheduler.waiting.add_request(make_request("tiny", 4))
+    assert scheduler.waiting.pop_request().request_id == ("tiny" if enabled and policy == "sjf" else "first")
 
 
 @pytest.mark.parametrize(

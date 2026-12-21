@@ -34,6 +34,8 @@ Add `short_request_first_config` to `scheduler_config`. It is supported by FCFS 
   Turns ShortRequestFirst on or off.
 - `threshold` (int, default `256`)
   Requests with `num_prompt_tokens <= threshold` are treated as short requests.
+- `short_queue_policy` (string, default `"fcfs"`)
+  Set this to `"sjf"` to admit the shortest job first within the short queue. Keep the engine's `--scheduling-policy` set to `fcfs`.
 - `long_max_wait_ms` (float, default `0`)
   Maximum time a long request may wait behind short requests before it can be promoted ahead of them.
   `0` disables long-request promotion and keeps strict short-request priority.
@@ -88,6 +90,10 @@ That means:
 - immediate requests always win
 - short requests run before ordinary long requests
 - if the oldest long request waits past `long_max_wait_ms`, it can jump ahead of waiting short requests
+
+With `"short_queue_policy": "sjf"` and a threshold of 256, three waiting prompts of 128, 16 and 64 tokens are admitted in the order 16, 64, 128. A 128-token prompt that is already running keeps its place. The queue captures the token count on each insertion and breaks ties by arrival time. Requests with equal counts and arrival times keep their queue order when the scheduler skips them.
+
+A steady stream of smaller prompts can delay larger prompts in the short queue indefinitely. The `long_max_wait_ms` setting only promotes requests in the long queue.
 
 ## Degradation warning
 
