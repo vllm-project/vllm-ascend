@@ -17,7 +17,7 @@ from vllm_ascend.device.hardware_profile import (
     HardwareCapability,
     get_current_hardware_profile,
 )
-from vllm_ascend.platform import _validate_kv_load_failure_policy, _validate_mooncake_connector_v1_role
+from vllm_ascend.feature_validation import _validate_kv_load_failure_policy, _validate_mooncake_connector_v1_role
 from vllm_ascend.utils import (
     is_decoder_append_prefill_scheduler,
     model_uses_sfa_sparse,
