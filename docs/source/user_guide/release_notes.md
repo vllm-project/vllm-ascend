@@ -54,7 +54,7 @@ The table below describes the model and hardware scope of this release. Features
 - **Upstream vLLM**: v0.35.0.
 - **CANN**: 9.3.0_20261203200000 (pre-installed in the v0.35.0rc1 release images and CANN base images `swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:9.3.0_20261203200000-*`).
 - **PyTorch / TorchNPU**: 2.13.0 / 2.13.0.post1+dev20261216, with TorchVision 0.28.0 and TorchAudio 2.11.0. Reinstall the pinned runtime before rebuilding the Ascend extension. [#23961](https://github.com/vllm-project/vllm-ascend/pull/23961)
-- **Triton Ascend**: 3.6.0.post2.
+- **Triton Ascend**: 3.6.0+dev20261215 (install `triton-ascend==3.6.0+dev20261215` from the Ascend nightly PyPI index `https://repo.huaweicloud.com/ascend/repos/pypi/nightly`). [#26397](https://github.com/vllm-project/vllm-ascend/pull/26397)
 - **mooncake-transfer-engine-npu**: 0.3.14.post1.
 - **flash-linear-attention-npu**: 26.11.0.dev20261210 (install `flash-linear-attention-npu-{a2,a3,a5}==26.11.0.dev20261210` from the Ascend nightly PyPI index `https://repo.huaweicloud.com/ascend/repos/pypi/nightly`). [#25682](https://github.com/vllm-project/vllm-ascend/pull/25682)
 - **flash-attn-npu**: 0.6.0.post2. [#25325](https://github.com/vllm-project/vllm-ascend/pull/25325)
