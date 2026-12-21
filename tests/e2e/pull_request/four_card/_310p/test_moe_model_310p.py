@@ -28,7 +28,6 @@ def test_qwen3_5_moe_tp4_fp16(monkeypatch):
         tensor_parallel_size=4,
         enforce_eager=True,
         dtype="float16",
-        additional_config={"multistream_overlap_shared_expert": True},
         max_model_len=16384,
         max_num_batched_tokens=2048,
         max_num_seqs=256,
