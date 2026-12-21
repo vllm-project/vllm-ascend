@@ -18,7 +18,7 @@ def _rms_norm(x, w, eps, HIDDEN_SIZE: tl.constexpr):
 _MAX_GRID_0 = 65535
 
 
-@triton.jit(do_not_specialize=["num_tokens"])
+@triton.jit(do_not_specialize=["embeds_stride", "prev_stride", "out_stride", "num_tokens"])
 def _fused_eh_norm_kernel(
     pos_ptr,
     embeds_ptr,

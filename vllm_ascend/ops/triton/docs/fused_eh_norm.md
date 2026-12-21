@@ -63,7 +63,8 @@ The test imports the operator from its new location and compares NPU results wit
 - Checks include output shape/dtype/device, zero embedding output at position zero, zero input rows, and preservation of input activations.
 - Tolerances follow the existing normalization tests: `(rtol, atol)` is `(2e-3, 2e-2)` for fp16, `(2e-2, 5e-2)` for bf16, and `(1e-4, 1e-4)` for fp32.
 - The single HY4 BF16 B32 case additionally exercises no position masking, different epsilons and non-unit column strides through `test_hy4_dfly_dual_rms_concat.py`.
-- The JIT key includes input/weight dtypes, hidden width, input column strides, position-mask presence and compiler fusion mode. Epsilons are runtime scalars; token count only changes the grid.
+- Additional boundary tests cover empty batches (`N == 0`, returning `[0, 2H]` without launching a kernel) and long-context grid-striding (`N = 65540 > 65535`).
+- The JIT key includes input/weight dtypes, hidden width (`H`, `BLOCK`), input column strides (`EMBEDS_COL_STRIDE`, `PREV_COL_STRIDE`), position-mask presence (`HAS_POSITIONS`) and compiler fusion mode (`enable_fp_fusion`). Row strides (`embeds_stride`, `prev_stride`, `out_stride`) and `num_tokens` are marked `do_not_specialize`, and epsilons are runtime floats, so varying batch sizes and strided views trigger zero runtime recompilation.
 - These are NPU tests. Syntax/lint validation on a CPU host does not establish kernel correctness; run the following command in a configured Ascend environment.
 
 ```bash
