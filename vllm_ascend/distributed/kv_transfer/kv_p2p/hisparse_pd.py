@@ -37,6 +37,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_worker import (
     LayerTransferBatch,
     LayerTransferRequest,
     MooncakePushConnectorWorker,
+    TransferPartition,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.transport import _MemFabricTransport
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
@@ -75,13 +76,11 @@ class _MLAComponentLayout(Enum):
 
 
 def _mla_component_layout(components: Sequence[_MLAComponent]) -> _MLAComponentLayout:
-    match len(components):
-        case 1:
-            return _MLAComponentLayout.TOKEN_FUSED
-        case 2:
-            return _MLAComponentLayout.COMPONENT_MAJOR
-        case _:
-            raise ValueError("HiSparse MLA requires one or two components")
+    if not components:
+        raise ValueError("HiSparse requires at least one component")
+    if len(components) == 1:
+        return _MLAComponentLayout.TOKEN_FUSED
+    return _MLAComponentLayout.COMPONENT_MAJOR
 
 
 @dataclass(slots=True)
@@ -509,8 +508,10 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
                     # Multiple producers share a D page. Write each head in place
                     # so no READ reorders bytes owned by a different producer.
                     tokens = np.arange(spec.block_size, dtype=np.uint64)
-                    dst = _BlockRegion(local_base, local_stride).block_addrs(np.fromiter(source_by_block, np.uint64))
-                    src_ids = np.fromiter(source_by_block.values(), np.uint64)
+                    count = len(source_by_block)
+                    dst_ids = np.fromiter(source_by_block, np.uint64, count=count)
+                    src_ids = np.fromiter(source_by_block.values(), np.uint64, count=count)
+                    dst = _BlockRegion(local_base, local_stride).block_addrs(dst_ids)
                     rows = dst[:, None] + tokens * row_bytes
                     for component in components:
                         width = component.bytes_per_token
@@ -614,11 +615,34 @@ class _QSAHiSparsePullThread(_HiSparsePullThread):
     def _build_remote_transfer_layout(self, remote_metadata: MooncakeTransferMetadataGroups):
         if remote_metadata.pcp_size != 1 or remote_metadata.dcp_size != 1:
             raise ValueError("QSA HiSparse Pull requires P PCP=1 and DCP=1")
-        if remote_metadata.tp_size != self.tp_size and not {remote_metadata.tp_size, self.tp_size} <= {1, 2, 4}:
-            raise ValueError("QSA HiSparse Pull requires matching P/D TP or TP sizes from 1, 2 and 4")
+        small, large = sorted((self.tp_size, remote_metadata.tp_size))
+        if small <= 0 or large % small:
+            raise ValueError("QSA HiSparse Pull requires an integer P/D TP ratio")
         layout = super()._build_remote_transfer_layout(remote_metadata)
         _, layer_pairs_by_pp_rank = layout
         self._check_host_page_sizes(remote_metadata, layer_pairs_by_pp_rank)
+        for rank, pairs in layer_pairs_by_pp_rank.items():
+            pp = remote_metadata.metadata_by_pp_rank[rank]
+            for local, remote in pairs:
+                if not self.kv_cache_config.kv_cache_groups[self.group_indices[local]].host_resident:
+                    continue
+                spec = cast(FullAttentionSpec, self.kv_cache_specs[self.spec_indices[local]])
+                total = self.num_key_value_heads or self._infer_total_num_kv_heads(
+                    spec.num_kv_heads, pp.block_shapes[remote][0][0], 1, 1, remote_metadata.tp_size, 1, 1, None
+                )
+                for tp in (self.tp_size, remote_metadata.tp_size):
+                    if max(tp, total) % min(tp, total):
+                        raise ValueError("QSA HiSparse Pull requires whole KV heads or replicas per TP rank")
+                _validate_qsa_layout(
+                    spec,
+                    spec.block_size,
+                    pp,
+                    remote,
+                    self,
+                    local,
+                    max(1, total // remote_metadata.tp_size),
+                    max(1, total // self.tp_size),
+                )
         return layout
 
     @override
@@ -634,52 +658,78 @@ class _QSAHiSparsePullThread(_HiSparsePullThread):
     ) -> tuple[int, list[_MLAComponent]]:
         """Read separate head-major K and V pages into one token-major Host page."""
         local_heads = spec.num_kv_heads
-        remote_heads = local_heads
-        src_head = dst_head = 0
-        if remote_tp_size != self.tp_size:
-            # Qwen3.8 has two KV heads. Only the TP1 side needs a head offset.
-            remote_heads = 2 if remote_tp_size == 1 else 1
-            if local_heads != (2 if self.tp_size == 1 else 1):
-                raise ValueError("QSA HiSparse Pull with unequal TP requires two KV heads")
-            if remote_tp_size == 1:
-                src_head, _ = self._get_head_interval(self.tp_rank, self.tp_size, 2)
-            elif self.tp_size == 1:
-                dst_head, _ = self._get_head_interval(remote_tp_rank, remote_tp_size, 2)
-        page_bytes = self.block_lens[local_index][0]
-        host_stride = self.block_strides[local_index][0]
-        name = self.layer_names[local_index]
-        shape = (remote_heads, spec.block_size, spec.head_size)
-        head_bytes = spec.head_size * spec.dtype.itemsize
-        row_bytes = local_heads * head_bytes
-        component_bytes = spec.block_size * remote_heads * head_bytes
-        host_bytes = 2 * spec.block_size * row_bytes
-        shapes = remote_metadata.block_shapes[remote_index]
-        sizes = remote_metadata.block_lens[remote_index]
-        strides = remote_metadata.block_strides[remote_index]
-        if (
-            len(self.kv_caches_base_addr[local_index]) != 1
-            or len(bases) != 2
-            or list(shapes) != [shape, shape]
-            or list(sizes) != [component_bytes] * 2
-            or page_bytes != host_bytes
-        ):
-            raise ValueError(
-                f"QSA page mismatch for {name!r}: expected K and V each "
-                f"shape={shape}, bytes={component_bytes}, Host bytes={host_bytes}. "
-                f"Got {len(bases)} components, shapes={shapes}, bytes={sizes}, Host bytes={page_bytes}"
-            )
-        if host_stride < page_bytes or any(stride < component_bytes for stride in strides):
-            raise ValueError(
-                f"QSA page stride too small for {name!r}: Host stride={host_stride}, bytes={page_bytes}, "
-                f"K/V strides={strides}, bytes per component={component_bytes}"
-            )
-        src_offset = src_head * spec.block_size * head_bytes
-        dst_offset = dst_head * 2 * head_bytes
-        width = min(remote_heads, local_heads) * head_bytes
-        return 2 * row_bytes, [
-            _MLAComponent(_BlockRegion(base + src_offset, stride), width, dst_offset + i * width)
-            for i, (base, stride) in enumerate(zip(bases, strides, strict=True))
-        ]
+        remote_heads = remote_metadata.block_shapes[remote_index][0][0]
+        if local_heads == remote_heads:
+            partition = (0, 0, local_heads)
+        else:
+            # The side with multiple heads per rank has no replicas.
+            total = local_heads * self.tp_size if local_heads > 1 else remote_heads * remote_tp_size
+            dst, dst_end = self._get_head_interval(self.tp_rank, self.tp_size, total)
+            src, src_end = self._get_head_interval(remote_tp_rank, remote_tp_size, total)
+            start = max(src, dst)
+            partition = (start - src, start - dst, min(src_end, dst_end) - start)
+        return _qsa_components(
+            spec, spec.block_size, bases, remote_metadata.block_strides[remote_index], local_heads, partition, pull=True
+        )
+
+
+def _validate_qsa_layout(
+    spec: AttentionSpec,
+    tokens: int,
+    source: MooncakeTransferMetadata | MooncakePPTransferMetadata,
+    src: int,
+    host: MooncakeTransferMetadata | MooncakePPTransferMetadata | MooncakePullRecvingThread,
+    dst: int,
+    src_heads: int,
+    dst_heads: int,
+) -> None:
+    """Validate the two P planes and the D Host page once at handshake."""
+    widths = (spec.head_size, spec.head_size_v)
+    shapes = [(src_heads, tokens, width) for width in widths]
+    sizes = [src_heads * tokens * width * spec.dtype.itemsize for width in widths]
+    if list(source.block_shapes[src]) != shapes or list(source.block_lens[src]) != sizes:
+        raise ValueError("QSA HiSparse requires separate K and V planes matching the attention spec")
+    if any(stride < size for stride, size in zip(source.block_strides[src], sizes, strict=True)):
+        raise ValueError("QSA K/V plane stride too small")
+    shape = (dst_heads, tokens, sum(widths))
+    if list(host.block_shapes[dst]) != [shape]:
+        raise ValueError(f"QSA HiSparse expected Host shape {shape}, got {host.block_shapes[dst]}")
+    page_bytes = dst_heads * tokens * sum(widths) * spec.dtype.itemsize
+    if list(host.block_lens[dst]) != [page_bytes] or host.block_strides[dst][0] < page_bytes:
+        raise ValueError("QSA HiSparse Host page size or stride does not match its KV layout")
+    for layout, index, count in ((source, src, 2), (host, dst, 1)):
+        if isinstance(layout, MooncakePPTransferMetadata):
+            for peer in layout.metadata_by_pcp_rank[0].metadata_by_tp_rank.values():
+                if index in peer.layer_indices and len(peer.kv_caches_base_addr[index]) != count:
+                    raise ValueError("Unexpected number of QSA peer cache addresses")
+        elif len(layout.kv_caches_base_addr[index]) != count:
+            raise ValueError("Unexpected number of local QSA cache addresses")
+
+
+def _qsa_components(
+    spec: AttentionSpec,
+    tokens: int,
+    bases: Sequence[int],
+    strides: Sequence[int],
+    dst_heads: int,
+    partition: TransferPartition,
+    *,
+    pull: bool = False,
+) -> tuple[int, list[_MLAComponent]]:
+    """Map head-major K/V planes into a token-major Host row."""
+    src_head, dst_head, heads = partition
+    # Only a full-page READ can reorder whole K/V planes after transfer.
+    span = heads if pull and heads == dst_heads else 1
+    widths = (spec.head_size * spec.dtype.itemsize, spec.head_size_v * spec.dtype.itemsize)
+    head_bytes = sum(widths)
+    components = []
+    for h in range(0, heads, span):
+        offset = (dst_head + h) * head_bytes
+        for base, stride, width in zip(bases, strides, widths, strict=True):
+            region = _BlockRegion(base + (src_head + h) * tokens * width, stride)
+            components.append(_MLAComponent(region, span * width, offset))
+            offset += span * width
+    return dst_heads * head_bytes, components
 
 
 def _mla_components(
@@ -815,7 +865,8 @@ class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
                 if stride > 1:
                     caches[name] = [cache[::stride] for cache in as_kv_cache_tensors(caches[name])]
 
-    def _bind_qsa_destination_caches(self, caches, source_parts, device_groups, context) -> None:
+    @staticmethod
+    def _bind_qsa_destination_caches(caches, source_parts, device_groups, context) -> None:
         # Host keeps the allocator view [block, head, token, K | V], but
         # P/D transfer and the resolver require contiguous token-major bytes per page.
         if any(not page[0].transpose(0, 1).is_contiguous() for page in source_parts):
@@ -903,30 +954,15 @@ class _MemFabricPushWorker(_MemFabricTransport, MooncakePushConnectorWorker):
             for name in local_layers.intersection(pp.hisparse_host_layers):
                 spec = self.kv_cache_specs[self.layer_name_to_spec_index[name]]
                 if isinstance(spec, FullAttentionSpec):
-                    self._validate_qsa_push_layout(spec, self._layer_indices[name], pp, pp.layer_name_to_index[name])
+                    if self.tp_size == remote.tp_size and spec.num_kv_heads != 1:
+                        raise ValueError("Equal-TP HiSparse Push requires a single KV head per partition")
+                    local = self.transfer_metadata
+                    src, dst = self._layer_indices[name], pp.layer_name_to_index[name]
+                    tokens = local.layer_block_sizes[src] // local.block_size_scales[src][0]
+                    _validate_qsa_layout(
+                        spec, tokens, local, src, pp, dst, spec.num_kv_heads, pp.block_shapes[dst][0][0]
+                    )
         return remote
-
-    def _validate_qsa_push_layout(
-        self, spec: FullAttentionSpec, local_index: int, pp: MooncakePPTransferMetadata, remote_index: int
-    ) -> None:
-        """Check the P planes and D Host row once per remote metadata snapshot."""
-        local = self.transfer_metadata
-        tokens = local.layer_block_sizes[local_index] // local.block_size_scales[local_index][0]
-        # QSA state_content_size_bytes describes one plane across all local heads.
-        head_size = spec.head_size + spec.head_size_v
-        sizes = [spec.num_kv_heads * tokens * n * spec.dtype.itemsize for n in (spec.head_size, spec.head_size_v)]
-        if (
-            len(local.kv_caches_base_addr[local_index]) != 2
-            or list(local.block_lens[local_index]) != sizes
-            or any(stride < size for stride, size in zip(local.block_strides[local_index], sizes, strict=True))
-        ):
-            raise ValueError("HiSparse Push requires separate K and V planes matching the attention spec")
-        shape = pp.block_shapes[remote_index][0]
-        if tuple(shape[1:]) != (tokens, head_size):
-            raise ValueError(f"HiSparse Push expected Host shape (heads, {tokens}, {head_size}), got {shape}")
-        page_bytes = shape[0] * tokens * head_size * spec.dtype.itemsize
-        if list(pp.block_lens[remote_index]) != [page_bytes] or pp.block_strides[remote_index][0] < page_bytes:
-            raise ValueError("HiSparse Push Host page size or stride does not match its KV layout")
 
     def _build_attention_transfer_arrays(
         self,
@@ -964,15 +1000,18 @@ class _MemFabricPushWorker(_MemFabricTransport, MooncakePushConnectorWorker):
             )
         else:
             local_bases = local.kv_caches_base_addr[local_index]
-            if len(remote_bases) != 1:
-                raise ValueError("HiSparse Push requires one Host Source")
             if isinstance(spec, FullAttentionSpec):
-                row_bytes, components = self._qsa_push_components(
-                    batch, spec, local_index, pp, remote_index, kernel_block_size
+                row_bytes, components = _qsa_components(
+                    spec,
+                    kernel_block_size,
+                    local_bases,
+                    local.block_strides[local_index],
+                    pp.block_shapes[remote_index][0][0],
+                    batch.partition,
                 )
             else:
-                if len(local_bases) not in (1, 2):
-                    raise ValueError("HiSparse Push requires one or two P components")
+                if len(remote_bases) != 1 or len(local_bases) not in (1, 2):
+                    raise ValueError("HiSparse Push requires one Host Source and one or two P components")
                 row_bytes, components = _mla_components(
                     kernel_block_size,
                     local_bases,
@@ -994,33 +1033,6 @@ class _MemFabricPushWorker(_MemFabricTransport, MooncakePushConnectorWorker):
             np.asarray(addresses.dst_addrs, dtype=np.uint64),
             np.asarray(addresses.lengths, dtype=np.uint64),
         )
-
-    def _qsa_push_components(
-        self,
-        batch: LayerTransferBatch,
-        spec: FullAttentionSpec,
-        local_index: int,
-        pp: MooncakePPTransferMetadata,
-        remote_index: int,
-        kernel_block_size: int,
-    ) -> tuple[int, list[_MLAComponent]]:
-        """Map Mooncake's head partition from separate K/V planes to token-major Host rows."""
-        src_head, dst_head, heads = batch.partition
-        if heads != 1:
-            raise ValueError("HiSparse Push requires a single KV head per partition")
-        local = self.transfer_metadata
-        widths = (spec.head_size * spec.dtype.itemsize, spec.head_size_v * spec.dtype.itemsize)
-        head_bytes = sum(widths)
-        row_bytes = pp.block_shapes[remote_index][0][0] * head_bytes
-        bases = local.kv_caches_base_addr[local_index]
-        strides = local.block_strides[local_index]
-        components = []
-        offset = dst_head * head_bytes
-        for base, stride, width in zip(bases, strides, widths, strict=True):
-            region = _BlockRegion(base + src_head * kernel_block_size * width, stride)
-            components.append(_MLAComponent(region, width, offset))
-            offset += width
-        return row_bytes, components
 
     @staticmethod
     def _host_write_addresses(

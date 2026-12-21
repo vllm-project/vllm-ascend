@@ -326,7 +326,7 @@ def test_pull_reads_split_mla_components_into_one_host_page():
 @pytest.mark.parametrize("api_mode", ["arrays", "list"])
 @pytest.mark.parametrize(
     "tokens,first_head_bytes,second_head_bytes,qsa_heads",
-    [(2, 2, 1, None), (128, 512, 144, None), (128, 512, 512, 2)],
+    [(2, 2, 1, None), (128, 512, 144, None), (128, 512, 512, 2), (3, 4, 2, 2)],
 )
 @pytest.mark.parametrize("duplicate_page", [False, True])
 def test_pull_reorders_split_page_before_bucket_completes(
@@ -354,7 +354,8 @@ def test_pull_reorders_split_page_before_bucket_completes(
     if qsa_heads:
         spec = thread.kv_cache_specs[0]
         spec.num_kv_heads, spec.head_size, spec.dtype = qsa_heads, first_head_bytes // 2, torch.bfloat16
-        remote.block_shapes = [[(qsa_heads, tokens, spec.head_size)] * 2]
+        spec.head_size_v = second_head_bytes // 2
+        remote.block_shapes = [[(qsa_heads, tokens, n) for n in (spec.head_size, spec.head_size_v)]]
         thread.tp_size = 2 // qsa_heads
     remote.layer_dcp_sizes = [1]
     thread.block_size_scales = remote.block_size_scales = [[1]]
@@ -413,17 +414,30 @@ def test_pull_rejects_conflicting_host_page_sources():
         (16, 15, [8, 8], "stride"),
         (16, 16, [7, 8], "stride"),
         (16, 16, [8, 7], "stride"),
-        (6, 16, [8, 8], r"attention.*Host bytes=16.*Host bytes=6"),
+        (6, 16, [8, 8], "Host page size"),
     ],
 )
 def test_qsa_pull_rejects_invalid_page_layout(host_bytes, host_stride, peer_strides, error):
-    thread, remote = pull_layout(_QSAHiSparsePullThread)
-    spec = NS(block_size=2, num_kv_heads=1, head_size=2, dtype=torch.bfloat16)
-    thread.block_lens, thread.block_strides = [[host_bytes]], [[host_stride]]
-    remote.block_shapes = [[(1, 2, 2)] * 2]
-    remote.block_lens, remote.block_strides = [[8, 8]], [peer_strides]
+    thread = make_thread(
+        thread_cls=_QSAHiSparsePullThread,
+        tp_size=2,
+        num_key_value_heads=2,
+        kv_cache_specs=[replace(make_full_spec(2), head_size=2, head_size_v=2)],
+        block_shapes=[[(1, 2, 4)]],
+        block_lens=[[host_bytes]],
+        block_strides=[[host_stride]],
+    )
+    thread.kv_cache_config.kv_cache_groups[0].host_resident = True
+    pp = make_pp_metadata(
+        layer_block_sizes=[2],
+        block_shapes=[[(1, 2, 2)] * 2],
+        block_lens=[[8, 8]],
+        block_strides=[peer_strides],
+        block_size_scales=[[1, 1]],
+        tp_base_addrs={r: [[1000, 2000]] for r in range(2)},
+    )
     with pytest.raises(ValueError, match=error):
-        thread._host_pull_components(spec, 0, 0, [1000, 2000], remote, 0, 2)
+        thread._build_remote_transfer_layout(make_metadata_groups(tp_size=2, pp_metadata=pp))
 
 
 def test_pull_reads_one_descriptor_per_packed_mla_page():
@@ -498,50 +512,68 @@ def test_pull_rejects_unsupported_decode_topology(decode_pcp, decode_dcp, prefil
         thread._build_remote_transfer_layout(remote)
 
 
-@pytest.mark.parametrize(
-    "prefill_tp,decode_tp,expected",
-    [(4, 2, [[0, 1], [2, 3]]), (2, 4, [[0], [0], [1], [1]])],
-)
-def test_qsa_pull_selects_replicas_for_each_kv_head(prefill_tp, decode_tp, expected):
-    remote = make_metadata_groups(tp_size=prefill_tp)
-    for rank, replicas in enumerate(expected):
-        thread = make_thread(thread_cls=_QSAHiSparsePullThread, tp_size=decode_tp, tp_rank=rank)
-        thread.kv_cache_config.kv_cache_groups[0].host_resident = True
-        groups, _ = thread._build_remote_transfer_layout(remote)
-        assert groups[0][(0, 0)] == [replicas]
+QSA_TP_CASES = [
+    (4, 2, 2),
+    (2, 4, 2),
+    (1, 2, 2),
+    (1, 4, 2),
+    (2, 1, 2),
+    (4, 1, 2),
+    (2, 2, 2),
+    (4, 4, 2),
+    (8, 4, 2),
+    (4, 8, 2),
+    (1, 2, 4),
+    (2, 1, 4),
+]
 
 
-@pytest.mark.parametrize("prefill_tp,decode_tp", [(1, 2), (1, 4), (2, 1), (4, 1)])
-def test_qsa_pull_splits_and_merges_kv_heads(prefill_tp, decode_tp):
-    thread, remote = pull_layout(_QSAHiSparsePullThread)
-    thread.tp_size = decode_tp
-    local_heads, remote_heads = max(1, 2 // decode_tp), max(1, 2 // prefill_tp)
-    thread.kv_cache_specs = [NS(block_size=3, num_kv_heads=local_heads, head_size=2, dtype=torch.bfloat16)]
+@pytest.mark.parametrize("prefill_tp,decode_tp,total_heads", QSA_TP_CASES)
+def test_qsa_pull_splits_and_merges_kv_heads(prefill_tp, decode_tp, total_heads):
+    local_heads, remote_heads = max(1, total_heads // decode_tp), max(1, total_heads // prefill_tp)
     # [K/V, page, head, token]. Leave one extra head as padding after each page.
-    planes = np.arange(2 * 2 * 3 * 3, dtype=np.uint32).reshape(2, 2, 3, 3)
+    planes = np.arange(2 * 2 * (total_heads + 1) * 3, dtype=np.uint32).reshape(2, 2, total_heads + 1, 3)
     head_bytes = planes.strides[2]
-    thread.block_lens = [[2 * head_bytes * local_heads]]
-    thread.block_strides = [[thread.block_lens[0][0] + 8]]
-    remote.block_shapes = [[(remote_heads, 3, 2)] * 2]
-    remote.block_lens = [[head_bytes * remote_heads] * 2]
-    remote.block_strides = [[planes.strides[1]] * 2]
+    page_bytes = 2 * head_bytes * local_heads
+    thread = make_thread(
+        thread_cls=_QSAHiSparsePullThread,
+        tp_size=decode_tp,
+        num_key_value_heads=total_heads,
+        kv_cache_specs=[replace(make_full_spec(3, local_heads), head_size=2, head_size_v=2)],
+        block_shapes=[[(local_heads, 3, 4)]],
+        block_lens=[[page_bytes]],
+        block_strides=[[page_bytes + 8]],
+    )
+    thread.kv_cache_config.kv_cache_groups[0].host_resident = True
+    remote = make_pp_metadata(
+        layer_block_sizes=[3],
+        block_shapes=[[(remote_heads, 3, 2)] * 2],
+        block_lens=[[head_bytes * remote_heads] * 2],
+        block_strides=[[planes.strides[1]] * 2],
+        block_size_scales=[[1, 1]],
+        tp_base_addrs={
+            r: [[plane[0, r * total_heads // prefill_tp].ctypes.data for plane in planes]] for r in range(prefill_tp)
+        },
+    )
     for rank in range(decode_tp):
         thread.tp_rank = rank
         dst = np.full((2, 6 * local_heads + 2), 99, dtype=np.uint32)
         thread.kv_caches_base_addr = [[dst.ctypes.data]]
-        head = rank * 2 // decode_tp
-        for src_rank in [0] if prefill_tp == 1 else [prefill_tp - 1, 0]:
-            first = src_rank * 2 // prefill_tp
-            remote.metadata_by_pcp_rank[0].metadata_by_tp_rank[src_rank] = NS(
-                kv_caches_base_addr=[[plane[0, first].ctypes.data for plane in planes]]
-            )
+        head = rank * total_heads // decode_tp
+        groups, _ = thread._build_remote_transfer_layout(make_metadata_groups(tp_size=prefill_tp, pp_metadata=remote))
+        for replicas in reversed(groups[0][(0, 0)]):
+            # Mooncake may choose a subset of the replicas when both sides replicate.
+            assert len({r * total_heads // prefill_tp for r in replicas}) == 1
+            if (prefill_tp, decode_tp) == (4, 2):
+                assert replicas == [2 * rank, 2 * rank + 1]
+            src_rank = replicas[-1]
             local, peer, sizes = [], [], []
             callback = thread._append_spec_transfer_addresses(
                 0, 0, src_rank, 1, prefill_tp, 1, {(0, 0): [("r", [1, 0], [0, 1])]}, remote, local, peer, sizes
             )
             targets, sources, lengths = _flatten_chunks(local, peer, sizes)
-            if prefill_tp == 1:
-                assert lengths == [head_bytes] * 4  # Two pages, one READ per K/V plane.
+            if local_heads <= remote_heads:
+                assert lengths == [head_bytes * local_heads] * 4  # Two pages, one READ per K/V plane.
             else:
                 assert callback is None  # Another producer owns the other head in this page.
             for target, source, size in zip(targets, sources, lengths, strict=True):
@@ -553,7 +585,7 @@ def test_qsa_pull_splits_and_merges_kv_heads(prefill_tp, decode_tp):
         assert (dst[:, -2:] == 99).all()
 
 
-@pytest.mark.parametrize("tp,pcp,dcp", [(3, 1, 1), (8, 1, 1), (2, 2, 1), (2, 1, 2)])
+@pytest.mark.parametrize("tp,pcp,dcp", [(3, 1, 1), (2, 2, 1), (2, 1, 2)])
 def test_qsa_pull_checks_producer_topology_at_handshake(tp, pcp, dcp):
     thread = make_thread(thread_cls=_QSAHiSparsePullThread, tp_size=2)
     remote = replace(make_metadata_groups(tp_size=tp, pcp_size=pcp), dcp_size=dcp)
@@ -877,7 +909,9 @@ def _push_addresses(
     worker.transfer_metadata = NS(
         kv_caches_base_addr=[[ctypes.addressof(buf) for buf in src]],
         block_lens=[sizes_p],
-        block_shapes=[[(spec.block_size, size // spec.block_size) for size in sizes_p]],
+        block_shapes=[[(spec.num_kv_heads, spec.block_size, n) for n in (spec.head_size, spec.head_size_v)]]
+        if host_shape
+        else [[(spec.block_size, size // spec.block_size) for size in sizes_p]],
         block_strides=[strides_p],
         layer_block_sizes=[spec.block_size],
         block_size_scales=[[1]],
@@ -926,19 +960,19 @@ def test_qsa_push_interleaves_partial_kv_rows_in_host_page(values, expected):
     assert dst.value == expected
 
 
-@pytest.mark.parametrize("p_tp,d_tp", [(4, 2), (2, 4), (1, 2), (1, 4), (2, 1), (4, 1), (2, 2), (4, 4)])
-def test_qsa_push_writes_each_destination_head_once(p_tp, d_tp):
+@pytest.mark.parametrize("p_tp,d_tp,total_heads", QSA_TP_CASES)
+def test_qsa_push_writes_each_destination_head_once(p_tp, d_tp, total_heads):
     from vllm_ascend.models.qwen4_exp.qsa import AscendQSABackend
 
-    p_heads, d_heads = max(1, 2 // p_tp), max(1, 2 // d_tp)
+    p_heads, d_heads = max(1, total_heads // p_tp), max(1, total_heads // d_tp)
     spec = AscendQSABackend.customize_spec(replace(make_full_spec(4, p_heads), head_size=1, head_size_v=1))
     worker = _MemFabricPushWorker.__new__(_MemFabricPushWorker)
     worker.tp_size, worker.pcp_size, worker.dcp_size, worker.pcp_rank = p_tp, 1, 1, 0
     worker._layer_indices = worker.layer_name_to_spec_index = {"main": 0}
     worker.kv_cache_specs = [spec]
     worker.vllm_config = NS(model_config=None)
-    # [K/V, page, head, token] with room for padding after both heads.
-    planes = np.arange(2 * 2 * 3 * 4, dtype=np.uint16).reshape(2, 2, 3, 4)
+    # [K/V, page, head, token] with room for padding after the heads.
+    planes = np.arange(2 * 2 * (total_heads + 1) * 4, dtype=np.uint16).reshape(2, 2, total_heads + 1, 4)
     host = np.empty((2, 4 * d_heads * 2 + 4), dtype=np.uint16)
     worker.transfer_metadata = make_transfer_metadata(
         layer_block_sizes=[4],
@@ -967,7 +1001,7 @@ def test_qsa_push_writes_each_destination_head_once(p_tp, d_tp):
         written = set()
         for src_rank in reversed(range(p_tp)):
             worker.tp_rank = src_rank
-            first = src_rank * 2 // p_tp
+            first = src_rank * total_heads // p_tp
             worker.transfer_metadata.kv_caches_base_addr[0] = [plane[0, first].ctypes.data for plane in planes]
             part = worker._compute_transfer_partition("main", remote, (0, 0, rank))
             if part is None:
@@ -979,7 +1013,7 @@ def test_qsa_push_writes_each_destination_head_once(p_tp, d_tp):
                 written.add(dst)
                 ctypes.memmove(int(dst), int(src), int(size))
         expected = np.full_like(host, 99)
-        heads = slice(rank * 2 // d_tp, rank * 2 // d_tp + d_heads)
+        heads = slice(rank * total_heads // d_tp, rank * total_heads // d_tp + d_heads)
         expected[0, 6 * d_heads : 8 * d_heads] = planes[:, 1, heads, 3].T.ravel()
         expected[1, : 2 * d_heads] = planes[:, 0, heads, 0].T.ravel()
         np.testing.assert_array_equal(host, expected)
