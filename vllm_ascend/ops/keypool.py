@@ -44,6 +44,7 @@ class KeyPoolOp(ABC):
         self.compress_ape = compress_ape
         self.k_norm = k_norm
 
+    @abstractmethod
     def bind_ops(
         self,
         *,
@@ -55,6 +56,7 @@ class KeyPoolOp(ABC):
     ) -> None:
         """Bind loaded native/Triton operator callables."""
 
+    @abstractmethod
     def process_weights_after_loading(self) -> None:
         """Prepare or refill derived weights without moving graph-captured storage."""
 
