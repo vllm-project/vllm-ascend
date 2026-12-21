@@ -118,6 +118,21 @@ def test_gate_fallback_gqa_head_counts():
     assert torch.equal(out, _stock(k, beta, gcum))
 
 
+def test_gate_fallback_non_contiguous_beta_g_cumsum():
+    # Same shape the gate expects, but non-contiguous (row stride 2H). The
+    # par kernel reads beta / g_cumsum with stride H along T, so the gate
+    # must fall back to the stock path (which permutes + makes them
+    # contiguous). Output must stay bit-exact with the stock kernel.
+    T = 1024
+    k, beta, gcum = _make(T)
+    beta_nc = beta.transpose(1, 2).contiguous().transpose(1, 2)
+    gcum_nc = gcum.transpose(1, 2).contiguous().transpose(1, 2)
+    assert beta_nc.shape == (1, T, H) and not beta_nc.is_contiguous()
+    assert gcum_nc.shape == (1, T, H) and not gcum_nc.is_contiguous()
+    out = chunk_scaled_dot_kkt_fwd(k, beta_nc, gcum_nc, output_dtype=torch.float32)
+    assert torch.equal(out, _stock(k, beta_nc, gcum_nc))
+
+
 def test_torch_reference_sanity():
     # Loose sanity vs a direct torch implementation of the per-chunk formula.
     T, H_, K_ = 1024, 32, 32

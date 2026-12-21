@@ -89,7 +89,7 @@ def chunk_scaled_dot_kkt_fwd_kernel(
         tl.store(p_A, b_A.to(p_A.dtype.element_ty), boundary_check=(0, 1))
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["T"])
 def chunk_scaled_dot_kkt_fwd_kernel_par(
     k,
     beta,  # [B, T, H] (B == 1), T-major, head stride H
@@ -114,7 +114,8 @@ def chunk_scaled_dot_kkt_fwd_kernel_par(
 
     The wrapper only dispatches here when: B == 1, T % BT == 0, T <= 2048,
     single sequence, Hg == H (k is indexed per v-head), H % G == 0,
-    K <= 128. Otherwise it falls back to the stock kernel unchanged.
+    K <= 128, and k / beta / g_cumsum are T-major contiguous. Otherwise it
+    falls back to the stock kernel unchanged.
     Bit-exact with the stock kernel (verified: diff == 0 at T = 1024 and
     T = 8192).
     """
@@ -193,8 +194,10 @@ def chunk_scaled_dot_kkt_fwd(
         and K <= 128
         and k.is_contiguous()
         and beta.shape == (B, T, H)
+        and beta.is_contiguous()
         and g_cumsum is not None
         and g_cumsum.shape == (B, T, H)
+        and g_cumsum.is_contiguous()
         and (cu_seqlens is None or cu_seqlens.numel() == 2)
     ):
         chunk_scaled_dot_kkt_fwd_kernel_par[(T // BT, H // _G)](
