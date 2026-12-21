@@ -459,6 +459,15 @@ def test_sfa_indexer_metadata_builder_builds_pcp_dcp_slots(
             id="local-slot-rows",
             marks=pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Main-lane PCP slice branch"),
         ),
+        pytest.param(
+            0,
+            4,
+            True,
+            False,
+            True,
+            id="empty-local-slot-rows",
+            marks=pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Main-lane PCP slice branch"),
+        ),
     ],
 )
 def test_c4_pcp_gather_preserves_packed_bytes(
@@ -501,12 +510,14 @@ def test_c4_pcp_gather_preserves_packed_bytes(
     monkeypatch.setattr(indexer_module, "all_gather_async", async_gather)
     gathered = indexer._gather_cache_inputs(key, scale, metadata)  # type: ignore[arg-type]
     replicated = (0 if shard_decode else decode_tokens) if sharded_layout else actual_tokens
-    assert callable(gathered) == (sharded_layout and replicated == 0)
+    assert callable(gathered) == (sharded_layout and replicated == 0 and not local_slot_rows)
     actual_key, actual_scale, actual_slots = gathered() if callable(gathered) else gathered
     if local_slot_rows:
         expected_key = key[:replicated]
         expected_scale = scale_bytes[:replicated]
         expected_slots = slots[:replicated]
+        if replicated == 0:
+            assert actual_key.numel() == actual_scale.numel() == actual_slots.numel() == 0
         sync_gather.assert_not_called()
         async_gather.assert_not_called()
         gather_helper.assert_not_called()

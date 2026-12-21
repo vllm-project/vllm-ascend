@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import cast
 
 import torch
+import vllm.v1.worker.ubatching as ubatching
 from torch.overrides import TorchFunctionMode
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import get_pcp_group
@@ -828,8 +829,15 @@ class AscendHiSparseImpl(AscendSFAImpl):
                 )
                 overlap_inputs = plan, host
             else:
-                if overlap is not None and not cache.runtime._swap_staged:
-                    raise RuntimeError("HiSparse overlap leader did not prefetch the follower swap")
+                if overlap is not None:
+                    if vllm_version_is("0.35.0"):
+                        swap_staged = cache.runtime._swap_staged
+                    else:
+                        ubatch = ubatching.dbo_current_ubatch_context()
+                        key = None if ubatch is None else ubatch.id
+                        swap_staged = cache.runtime._swap_staged[key]
+                    if not swap_staged:
+                        raise RuntimeError("HiSparse overlap leader did not prefetch the follower swap")
                 host_block_table = get_host_block_table(cache)
                 assert host_block_table is not None
                 physical = get_residency_resolver(cache)(

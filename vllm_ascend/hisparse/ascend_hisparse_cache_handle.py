@@ -82,7 +82,10 @@ class AscendHiSparseCacheHandle:
                 and get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.NONE
             )
         else:
-            active = cache.prefetch_decode_group or not group.followers
+            prefetch_decode_group = (
+                cache.prefetch_decode_group if vllm_version_is("0.35.0") else cache.forward.prefetch_decode_group
+            )
+            active = prefetch_decode_group or not group.followers
         group.use_c8_overlap = active
         return active
 
@@ -112,7 +115,11 @@ class AscendHiSparseCacheHandle:
         assert host is not None
         rows, topk = logical_topk.shape
         group = runtime.index_group
-        shared_rows = runtime._step_rows(rows)
+        shared_rows = (
+            runtime._step_rows(rows)
+            if vllm_version_is("0.35.0")
+            else runtime._step_rows(rows, cache.forward.token_offset)
+        )
         shared = group.shared_topk
         physical = shared.physical_topk_indices[shared_rows]
         plan_width = topk + HOST_PLAN_BITMAP_WORDS
@@ -158,7 +165,10 @@ class AscendHiSparseCacheHandle:
         with group.copy_stream:
             for follower in group.followers:
                 follower._swap_rows(shared_rows)
-                if follower._layer_ready_event is None:
-                    follower._layer_ready_event = torch.Event()
-                follower._layer_ready_event.record(group.copy_stream)
-                follower._swap_staged = True
+                if vllm_version_is("0.35.0"):
+                    if follower._layer_ready_event is None:
+                        follower._layer_ready_event = torch.Event()
+                    follower._layer_ready_event.record(group.copy_stream)
+                    follower._swap_staged = True
+                else:
+                    follower._mark_staged(group.copy_stream)

@@ -6,6 +6,7 @@ import math
 import mmap
 import sys
 import threading
+from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from types import SimpleNamespace as NS
@@ -1186,6 +1187,10 @@ def test_c8_overlap_waits_for_each_follower_on_consecutive_steps(monkeypatch):
 
     def layer(index):
         runtime = hisparse_runtime.HiSparseRuntime.__new__(hisparse_runtime.HiSparseRuntime)
+        if not vllm_version_is("0.35.0"):
+            runtime._swap_step = defaultdict(int)
+            runtime._swap_staged = defaultdict(bool)
+            runtime._layer_ready_events = defaultdict(torch.Event)
         runtime._reset_binding_state()
         runtime.index_group = group
         runtime.is_group_leader = index == 0
@@ -1235,13 +1240,22 @@ def test_c8_overlap_waits_for_each_follower_on_consecutive_steps(monkeypatch):
         assert plan.shape == (1, k + 8) and plan[0, 0] == step
         assert stream.wait_stream.call_count == step + 1
         first, second = group.followers
-        assert first._layer_ready_event is not second._layer_ready_event
+        if vllm_version_is("0.35.0"):
+            assert first._layer_ready_event is not second._layer_ready_event
+        else:
+            assert first._layer_ready_events[None] is not second._layer_ready_events[None]
         for index, follower in enumerate(group.followers, 1):
             follower.wait_for_staged_swap()
-            assert follower._layer_ready_event.record.call_count == step + 1
-            compute.wait_event.assert_called_with(follower._layer_ready_event)
+            if vllm_version_is("0.35.0"):
+                assert follower._layer_ready_event.record.call_count == step + 1
+                compute.wait_event.assert_called_with(follower._layer_ready_event)
+                assert not follower._swap_staged
+            else:
+                event = follower._layer_ready_events[None]
+                assert event.record.call_count == step + 1
+                compute.wait_event.assert_called_with(event)
+                assert not follower._swap_staged[None]
             assert follower.hot.cache[0, 0, 0] == index * 10 + step
-            assert not follower._swap_staged
 
 
 def test_c8_overlap_does_not_retry_after_dispatch(monkeypatch):
@@ -1280,7 +1294,10 @@ def test_c8_overlap_refreshes_shared_route_on_every_leader_forward(prefill_mask_
     leader = NS(is_group_leader=True, index_group=group, cache_ops=NS(overlap_host_cache=object()))
     group.leader = leader
     cache = hisparse_runtime.HiSparseCacheHandle(leader)
-    cache.prefetch_decode_group = True
+    if vllm_version_is("0.35.0"):
+        cache.prefetch_decode_group = True
+    else:
+        cache._forwards[None] = replace(cache.forward, prefetch_decode_group=True)
     handle = sfa_hisparse.AscendHiSparseCacheHandle(cache)
     impl.ascend_hisparse_cache_handle = handle
     impl.hisparse_cache = cache

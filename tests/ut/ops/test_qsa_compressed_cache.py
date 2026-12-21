@@ -12,8 +12,9 @@ _ROOT = Path(__file__).parents[3]
 _SEGMENT_SOURCE = (_ROOT / "vllm_ascend/ops/triton/qwen4_exp/qsa_compressed_cache.py").read_text()
 
 
+@pytest.mark.parametrize("zero_valid", [False, True])
 @pytest.mark.parametrize("packed", [False, True])
-def test_segmented_source_rows_and_short_vectors(packed):
+def test_segmented_source_rows_and_short_vectors(packed, zero_valid):
     """Exercise the real dispatch checks without launching a device kernel."""
     from types import SimpleNamespace
     from typing import Any, cast
@@ -38,7 +39,7 @@ def test_segmented_source_rows_and_short_vectors(packed):
     namespace: dict[str, Any] = {
         "torch": torch,
         "HAS_TRITON": True,
-        "vllm_version_is": lambda _version: False,
+        "vllm_version_is": lambda _version: zero_valid,
         "_compress_qsa_groups_norm_mrope_store_segments_kernel": kernel,
     }
     exec(compile(tree, "<segmented-wrapper>", "exec"), namespace)
@@ -85,6 +86,7 @@ def test_segmented_source_rows_and_short_vectors(packed):
     assert launch(**kwargs)
     kernel.__getitem__.assert_called_once_with((rows,))
     call = kernel.__getitem__.return_value.call_args
+    assert call.kwargs["STATE_BLOCK_ZERO_VALID"] is zero_valid
     offset = call.kwargs["RAW_POSITION_OFFSET"]
     if packed:
         key_view, position_view = call.args[:2]
