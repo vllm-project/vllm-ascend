@@ -220,3 +220,11 @@ Parameter Details
 - Unit: nanoseconds (ns)
 - Typical recommended range: 50000–100000
 - Higher values encourage threads to stay on the same CPU core
+
+### 5. Block Size
+
+`--block-size` sets the number of tokens in each KV cache block. On the generic Ascend path, the default block size is `128` tokens. If you pass another value such as `32` or `64` while prefix caching or chunked prefill is enabled, vLLM Ascend resolves it to `128` and logs a notice, so both settings effectively use the same block size. Model-specific paths can use other sizes; for example, DeepSeek V4 accepts `32`, `64`, and `128` and falls back to `32` for other values.
+
+Before comparing configurations, confirm the effective value from the `block_size` label of `vllm:cache_config_info` in the `/metrics` endpoint.
+
+Smaller block sizes allocate KV cache at a finer granularity, which can reduce unused cache capacity for short requests and allow finer-grained prefix cache reuse, but they create more blocks and increase block-table and scheduling metadata overhead. Larger block sizes reduce that metadata overhead and can be preferable for long sequences, but allocate KV cache more coarsely, which can waste capacity when many requests are short. Choose the block size according to the request-length distribution and available KV cache capacity.

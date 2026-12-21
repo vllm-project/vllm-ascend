@@ -140,12 +140,23 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
         # Only per-channel W4A8 is supported, this parameter will be removed soon.
         self.is_per_channel_weight = True
         self.quant_method = vllm_config.quant_config.get_name()
-        self.tp_size = (
-            1 if vllm_config.parallel_config.enable_expert_parallel else get_tensor_model_parallel_world_size()
-        )
+        parallel_config = vllm_config.parallel_config
+        if parallel_config.enable_expert_parallel:
+            self.tp_size = 1
+        else:
+            self.tp_size = (
+                get_tensor_model_parallel_world_size()
+                * parallel_config.data_parallel_size
+                * parallel_config.prefill_context_parallel_size
+            )
         self.use_expert_weight_list = vllm_config.parallel_config.enable_eplb is True
-        if self.quant_method == ASCEND_QUANTIZATION_METHOD and self.tp_size > _MODELSLIM_SCALE_BIAS_PARTITIONS:
-            raise ValueError(f"The current weight does not support moe part tp>{_MODELSLIM_SCALE_BIAS_PARTITIONS}.")
+        if self.quant_method == ASCEND_QUANTIZATION_METHOD:
+            if self.tp_size > _MODELSLIM_SCALE_BIAS_PARTITIONS:
+                raise ValueError(f"The current weight does not support moe part tp>{_MODELSLIM_SCALE_BIAS_PARTITIONS}.")
+            if _MODELSLIM_SCALE_BIAS_PARTITIONS % self.tp_size != 0:
+                raise ValueError(
+                    f"ModelSlim W4A8 MoE TP size ({self.tp_size}) must divide {_MODELSLIM_SCALE_BIAS_PARTITIONS}."
+                )
 
         try:
             device_group = get_mc2_group().device_group
@@ -517,7 +528,7 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
         if not super().supports_fused_activation(activation):
             return False
         activation = MoEActivation(activation)
-        if activation == MoEActivation.SILU and not enable_fusion_gmmswigluquant():
+        if activation == MoEActivation.SILU and (getattr(self, "tp_size", 1) > 1 or not enable_fusion_gmmswigluquant()):
             return False
         if activation == MoEActivation.SITU:
             return get_current_hardware_profile().supports(HardwareCapability.GMM1_SITU_QUANT_MSD)
