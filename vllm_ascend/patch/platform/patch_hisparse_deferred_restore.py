@@ -167,9 +167,15 @@ def complete_host_import(
 
 
 def _promote_imported_pages(
-    self: HiSparseCoordinator, request_id: str, num_pages: int, *, defer: bool = False
+    self: HiSparseCoordinator, request_id: str, num_pages: int, *, defer: bool = False, apply_cap: bool = True
 ) -> list[int]:
-    """Core's rule; a deferred promotion keeps its GPU pages unbound."""
+    """Core's rule; a deferred promotion keeps its GPU pages unbound.
+
+    ``apply_cap`` applies the import hot-set cap (``VLLM_ASCEND_HISPARSE_IMPORT_HOT_PAGES``).
+    The import path caps the bulk it promotes; the residency-heal pass restores an
+    already-imported context and must bypass that import-time cap, else a zero cap
+    would silently disable healing.
+    """
     assert self.host_manager is not None
     num_managers = len(self.resident_managers)
     spare = self.gpu_pool.get_num_free_blocks() - self.transition_watermark
@@ -185,7 +191,8 @@ def _promote_imported_pages(
     pages = [page_idx for page_idx, blocks in zip(candidates, zip(*columns)) if all(block.is_null for block in blocks)][
         : max(spare, 0) // num_managers
     ]
-    pages = _cap_import_hot_pages(self, pages)
+    if apply_cap:
+        pages = _cap_import_hot_pages(self, pages)
     if not pages:
         return []
     blocks = self.gpu_pool.get_new_blocks(len(pages) * num_managers)

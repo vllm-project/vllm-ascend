@@ -290,6 +290,50 @@ class TestUpstreamHealOne:
         assert coordinator.transition_watermark == 5
 
 
+def _capped_promote_factory(envs_module):
+    """A promotion stub that mirrors the deferred-restore patch's import cap.
+
+    With ``apply_cap=True`` (the import path) it truncates to the hot-set cap;
+    with ``apply_cap=False`` (the healing path) it keeps the full selection.
+    """
+
+    def _capped_promote(self, request_id, num_pages, *, defer=False, apply_cap=True):
+        pages = _core_promote(self, request_id, num_pages)
+        cap = envs_module.VLLM_ASCEND_HISPARSE_IMPORT_HOT_PAGES
+        if apply_cap and cap >= 0:
+            pages = pages[:cap]
+        self.promote_calls[-1]["pages"] = list(pages)
+        self.promote_calls[-1]["apply_cap"] = apply_cap
+        return pages
+
+    return _capped_promote
+
+
+class TestHealBypassesImportCap:
+    """A zero import hot-set cap must not silently disable the healing pass."""
+
+    def test_zero_cap_does_not_disable_heal(self, upstream_heal, monkeypatch):
+        monkeypatch.setenv(UPSTREAM_ENV_HEAL, "1")
+        monkeypatch.delenv(UPSTREAM_ENV_HEAL_MAX_PAGES, raising=False)
+        envs_module = upstream_heal.envs
+        monkeypatch.setattr(envs_module, "VLLM_ASCEND_HISPARSE_IMPORT_HOT_PAGES", 0, raising=False)
+        coordinator = _make_coordinator({"r0": {"pages": 8}}, free=64, watermark=0)
+        coordinator._promote_imported_pages = types.MethodType(_capped_promote_factory(envs_module), coordinator)
+        upstream_heal._heal_one(coordinator)
+        assert coordinator.promote_calls[0]["apply_cap"] is False
+        assert coordinator.promote_calls[0]["pages"]  # bulk restored despite cap=0
+        assert coordinator.plan_calls[0]["restore"] is True
+
+    def test_import_path_still_caps_to_zero(self, upstream_heal, monkeypatch):
+        monkeypatch.setenv(UPSTREAM_ENV_HEAL, "1")
+        envs_module = upstream_heal.envs
+        monkeypatch.setattr(envs_module, "VLLM_ASCEND_HISPARSE_IMPORT_HOT_PAGES", 0, raising=False)
+        coordinator = _make_coordinator({"r0": {"pages": 8}}, free=64, watermark=0)
+        promote = types.MethodType(_capped_promote_factory(envs_module), coordinator)
+        # The import path (apply_cap default True) promotes nothing under cap=0.
+        assert promote("r0", 7) == []
+
+
 class TestUpstreamAdvanceWrapper:
     """The integrated patch wraps advance_scheduled at import time (_install)."""
 

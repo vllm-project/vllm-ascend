@@ -41,7 +41,7 @@ entries:
     model: glm-5.3-flash
     hardware: [A3]
   - category: config
-    text: HiSparse Decode can restore truncated residency between decode steps. With VLLM_ASCEND_HISPARSE_RESIDENCY_HEAL=1, when the free pages above the transition watermark cover a host-readable request's remaining bulk pages, one such request per step is restored in full, capped by VLLM_ASCEND_HISPARSE_RESIDENCY_HEAL_MAX_PAGES (default 4096). The option is experimental and off by default, and it only acts while the pin watermark keeps pages resident.
+    text: HiSparse Decode can restore truncated residency between decode steps. With VLLM_ASCEND_HISPARSE_RESIDENCY_HEAL=1, when the free pages above the transition watermark cover a host-readable request's remaining bulk pages, one such request per step is restored in full, capped by VLLM_ASCEND_HISPARSE_RESIDENCY_HEAL_MAX_PAGES (default 4096). The option is experimental and off by default, and it only acts while the pin watermark keeps pages resident. Healing is independent of VLLM_ASCEND_HISPARSE_IMPORT_HOT_PAGES, so it also restores residency when the import hot-set cap is 0.
     model: glm-5.3-flash
     hardware: [A3]
   - category: performance

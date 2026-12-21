@@ -108,7 +108,14 @@ def _heal_one(coordinator: HiSparseCoordinator) -> None:
     saved_watermark = coordinator.transition_watermark
     coordinator.transition_watermark = max(saved_watermark, free - budget * num_managers)
     try:
-        pages = coordinator._promote_imported_pages(best_rid, tail_page)
+        promote = coordinator._promote_imported_pages
+        # Bypass the import hot-set cap: healing restores an already-imported
+        # context, so a zero import cap must not silently disable it. Core's
+        # promotion (when the deferred-restore patch is absent) has no apply_cap.
+        if "apply_cap" in inspect.signature(promote).parameters:
+            pages = promote(best_rid, tail_page, apply_cap=False)
+        else:
+            pages = promote(best_rid, tail_page)
         if pages:
             coordinator._plan_page_transfers(best_rid, pages, budget=len(pages), restore=True)
     finally:
