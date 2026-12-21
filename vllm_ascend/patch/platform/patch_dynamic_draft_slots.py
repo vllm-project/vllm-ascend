@@ -15,6 +15,8 @@ from typing import Any, NamedTuple
 from vllm.config import SpeculativeConfig
 from vllm.v1.core.sched.scheduler import Scheduler
 
+from vllm_ascend.dynamic_spec import install_scheduler_policy
+
 
 class _DraftPlan(NamedTuple):
     scheduler: Any
@@ -84,3 +86,4 @@ def _patch_scheduler(scheduler_cls: type, speculative_cls: type) -> None:
 
 
 _patch_scheduler(Scheduler, SpeculativeConfig)
+install_scheduler_policy()

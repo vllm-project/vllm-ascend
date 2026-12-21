@@ -159,11 +159,13 @@ def make_shared_window_worker(page_tokens, *, window, transfer_granularity=None)
         grouped_block_size=[page_tokens],
         group_uses_align_state=[False],
         cache_transfer_granularity=page_tokens if transfer_granularity is None else transfer_granularity,
+        group_num_layers={0: 1},
         kv_cache_config=NS(kv_cache_groups=[NS(kv_cache_spec=NS(num_retained_tokens=window - 1))]),
         vllm_config=NS(speculative_config=NS(method="mtp")),
         _reused_layers_by_group={0: {0}},
         _block_key_snapshots={},
         _is_layerwise_save_owner=lambda group: True,
+        _layerwise_save_mask=lambda *_: None,
         _make_layerwise_full_key=lambda group, key: key,
     )
 

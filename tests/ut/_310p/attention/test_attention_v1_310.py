@@ -137,19 +137,24 @@ class TestAscendAttentionBackendImpl310(TestBase):
     @patch("torch_npu._npu_reshape_and_cache")
     @patch("torch_npu._npu_paged_attention_splitfuse")
     @patch("vllm_ascend.ascend_forward_context.get_forward_context")
-    def test_forward_chunked_prefill_310(
+    def test_forward_prefill_paths_310(
         self,
         mock_get_forward_context,
         mock_npu_paged_attention_splitfuse,
         mock_npu_reshape_and_cache,
         mock_format_cast,
     ):
-        """Test forward pass in ChunkedPrefill state"""
+        """ChunkedPrefill and PrefillCacheHit share the splitfuse prefill path."""
+        for attn_state in (AscendAttentionState.ChunkedPrefill, AscendAttentionState.PrefillCacheHit):
+            with self.subTest(attn_state=attn_state.name):
+                self._run_forward_prefill_path(mock_get_forward_context, mock_npu_paged_attention_splitfuse, attn_state)
+
+    def _run_forward_prefill_path(self, mock_get_forward_context, mock_npu_paged_attention_splitfuse, attn_state):
         query = torch.randn(5, 8, 64)
         key, value = None, None
         output = torch.empty_like(query)
         metadata = self.attn_metadata
-        metadata.attn_state = AscendAttentionState.ChunkedPrefill
+        metadata.attn_state = attn_state
         metadata.attn_mask = torch.randn(1, 128, 16, 16)
         metadata.query_lens = torch.tensor([5])
         metadata.seq_lens = torch.tensor([1, 4])
@@ -164,42 +169,7 @@ class TestAscendAttentionBackendImpl310(TestBase):
 
         self.impl.support_compressed_mask = False
         mock_get_forward_context.return_value = MagicMock(capturing=False, additional_kwargs={"capturing": False})
-        mock_npu_paged_attention_splitfuse.return_value = torch.ones(5, 8, 64)
-        output = self.impl.forward_impl(query, key, value, None, metadata, output)
-
-        mock_npu_paged_attention_splitfuse.assert_called_once()
-
-    @patch("torch_npu.npu_format_cast", return_value=torch.randn((1, 128, 16, 16), dtype=torch.float16))
-    @patch("torch_npu._npu_reshape_and_cache")
-    @patch("torch_npu._npu_paged_attention_splitfuse")
-    @patch("vllm_ascend.ascend_forward_context.get_forward_context")
-    def test_forward_prefill_cache_hit_310(
-        self,
-        mock_get_forward_context,
-        mock_npu_paged_attention_splitfuse,
-        mock_npu_reshape_and_cache,
-        mock_format_cast,
-    ):
-        """Test forward pass in PrefillCacheHit state"""
-        query = torch.randn(5, 8, 64)
-        key, value = None, None
-        output = torch.empty_like(query)
-        metadata = self.attn_metadata
-        metadata.attn_state = AscendAttentionState.PrefillCacheHit
-        metadata.attn_mask = torch.randn(1, 128, 16, 16)
-        metadata.query_lens = torch.tensor([5])
-        metadata.seq_lens = torch.tensor([1, 4])
-        metadata.query_start_loc = torch.tensor([0, 1, 5])
-        metadata.actual_seq_lengths_q = [5]
-        metadata.block_tables = torch.zeros(1, 5, dtype=torch.long)
-        metadata.num_actual_tokens = 10
-        metadata.num_decode_tokens = 0
-        metadata.num_decodes = 0
-        metadata.num_prefills = 10
-        metadata.slot_mapping = torch.zeros(10, dtype=torch.long)
-
-        self.impl.support_compressed_mask = False
-        mock_get_forward_context.return_value = MagicMock(capturing=False, additional_kwargs={"capturing": False})
+        mock_npu_paged_attention_splitfuse.reset_mock()
         mock_npu_paged_attention_splitfuse.return_value = torch.ones(5, 8, 64)
         output = self.impl.forward_impl(query, key, value, None, metadata, output)
 

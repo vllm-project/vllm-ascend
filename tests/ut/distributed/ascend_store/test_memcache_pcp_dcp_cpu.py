@@ -15,6 +15,7 @@ import json
 import logging
 import unittest
 from copy import copy
+from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -38,6 +39,15 @@ class _UniformSpecs:
         self.kv_cache_specs = {"layer": spec}
 
 
+@dataclass
+class _NativeKVCacheGroup:
+    """Native group metadata retained when a PP stage has no local layers."""
+
+    kv_cache_specs: dict[str, object]
+    block_size: int
+    dcp_sharded: bool
+
+
 def _config_hash(config):
     # Stand in for vLLM's config hash, excluding the test's bound method.
     values = {key: value for key, value in vars(config).items() if not callable(value)}
@@ -51,16 +61,16 @@ def _load_production():
         "logger": logging.getLogger(__name__),
         "MambaSpec": _MambaSpec,
         "UniformTypeKVCacheSpecs": _UniformSpecs,
-        "get_group_layout": lambda group: group.kv_cache_spec,
+        "KVCacheGroup": _NativeKVCacheGroup,
+        "kvi": SimpleNamespace(KVCacheGroup=_NativeKVCacheGroup),
         "hashlib": hashlib,
         "json": json,
         "copy": copy,
+        "dataclass": dataclass,
+        "field": field,
         "hash_config": _config_hash,
         "get_pp_indices": lambda total, rank, size: (rank * total // size, (rank + 1) * total // size),
-        "vllm_version_is": lambda version: version == "0.34.0",
     }
-    key_source = (_STORE / "backend/layerwise_keys.py").read_text(encoding="utf-8")
-    exec(compile(key_source, "layerwise_keys.py", "exec"), namespace)
 
     def load(path, names, class_name=None):
         tree = ast.parse((_STORE / path).read_text(encoding="utf-8"))
@@ -92,6 +102,7 @@ def _load_production():
         and any(isinstance(target, ast.Name) and target.id == "_PCP_DCP_KEY_NAMESPACE" for target in node.targets)
     ]
     exec(compile(ast.Module(body=constants, type_ignores=[]), "memcache_constants", "exec"), namespace)
+    load("backend/layerwise_keys.py", {"LayerwiseKeyBuilder", "layerwise_cp_layout_digest"})
     load("backend/memcache_backend.py", {"_cp_layout_namespace"})
     load("backend/memcache_backend.py", {"bind_layerwise_keys"}, "MemcacheBackend")
     load("pool_worker.py", {"_global_group_alloc_size"}, "BaseKVPoolWorker")
@@ -110,11 +121,6 @@ def _load_production():
         "layerwise/pool_scheduler.py",
         {"_make_layerwise_hit_check_keys", "_query_layerwise_block_hits"},
         "LayerwiseKVPoolScheduler",
-    )
-    load(
-        str(_ROOT / "vllm_ascend/patch/platform/patch_kv_cache_coordinator.py"),
-        {"_get_effective_block_size"},
-        "AscendHybridKVCacheCoordinator",
     )
     load("hisparse/layout.py", {"build_pool_key_namespace"})
     tree = ast.parse((_STORE / "hisparse/layout.py").read_text(encoding="utf-8"))
@@ -292,7 +298,7 @@ class TestMemcachePCPDCP(unittest.TestCase):
             self.assertEqual(builder.make_hit_check_keys(0, "hash", 1), [f"model@pp{s}@hash@0" for s in range(4)])
             self.assertEqual(builder.make_partial_key("model", "r", 0, 1, 20, 0), "model@partial@r@0@1@20@pp0@0")
 
-    def test_state_spans_match_core_for_plain_and_uniform_groups(self):
+    def test_dcp_scales_only_sharded_groups_for_plain_and_uniform_layouts(self):
         groups = self.groups()
         groups.append(SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=16, dcp_sharded=False)))
         groups.append(SimpleNamespace(kv_cache_spec=_UniformSpecs(_MambaSpec())))
@@ -300,17 +306,6 @@ class TestMemcachePCPDCP(unittest.TestCase):
         for dcp in (1, 2, 4, 8):
             with self.subTest(dcp=dcp):
                 self.assertEqual(infer(16, groups, dcp_size=dcp), [16 * dcp, 32, 16, 32])
-                core = SimpleNamespace(dcp_world_size=dcp)
-                expected = [
-                    self.production["_get_effective_block_size"](
-                        core,
-                        next(iter(group.kv_cache_spec.kv_cache_specs.values()))
-                        if isinstance(group.kv_cache_spec, _UniformSpecs)
-                        else group.kv_cache_spec,
-                    )
-                    for group in groups
-                ]
-                self.assertEqual(infer(16, groups, dcp_size=dcp), expected)
         self.assertEqual(infer(16, None, dcp_size=8), [128])
         self.assertEqual(infer(16, groups), [16, 32, 16, 32])
 
@@ -356,6 +351,15 @@ class TestMemcachePCPDCP(unittest.TestCase):
         self.assertNotEqual(original.namespace, different_partition.namespace)
         self.assertTrue(original.namespace.startswith("memcache-cp-v2:"))
 
+    def test_single_group_without_projected_specs_requires_both_shards(self):
+        config = self.config(pcp=2, dcp=2, pp=1)
+        keys = self.production["MemcacheBackend"].bind_layerwise_keys(
+            vllm_config=config, kv_cache_config=None, model_name="model", use_hybrid=False, grouped_block_size=[32]
+        )
+        expected = [keys.make_full_key(0, "hash", 0, 0, rank, rank) for rank in range(2)]
+        self.assertNotEqual(*expected)
+        self.assertEqual(keys.make_hit_check_keys(0, "hash", 1), expected)
+
     def test_projected_groups_and_normalized_cache_config_share_identity(self):
         config = self.config()
         groups = self.groups()
@@ -371,6 +375,75 @@ class TestMemcachePCPDCP(unittest.TestCase):
         self.assertEqual(config.cache_config.block_size, 1024)
         config.model_config.revision = "different-revision"
         self.assertNotEqual(namespace(config, SimpleNamespace(kv_cache_groups=groups), sizes), expected)
+
+    def test_attention_only_layout_ignores_stale_mamba_block_size(self):
+        scheduler, worker = self.config(), self.config()
+        scheduler.cache_config.mamba_block_size = None
+        worker.cache_config.mamba_block_size = 32
+        groups = self.groups(mamba=False)
+        attention = SimpleNamespace(kv_cache_specs={"attention": groups[0].kv_cache_spec})
+        sizes = self.production["infer_group_block_sizes"](16, groups, dcp_size=8)
+        namespace = self.production["_cp_layout_namespace"]
+        for global_groups in ((attention,), ()):
+            with self.subTest(global_groups=global_groups):
+                kv = SimpleNamespace(kv_cache_groups=groups, global_kv_cache_groups=global_groups)
+                self.assertEqual(namespace(scheduler, kv, sizes), namespace(worker, kv, sizes))
+        self.assertIsNone(scheduler.cache_config.mamba_block_size)
+        self.assertEqual(worker.cache_config.mamba_block_size, 32)
+
+    def test_projected_mamba_groups_ignore_process_local_block_size(self):
+        scheduler, worker = self.config(), self.config()
+        scheduler.cache_config.mamba_block_size = 143360
+        worker.cache_config.mamba_block_size = 32
+        namespace = self.production["_cp_layout_namespace"]
+        infer_sizes = self.production["infer_group_block_sizes"]
+
+        def make_namespace(config, state_sizes, *, projected=False):
+            groups = self.groups(mamba=False)
+            global_groups = []
+            for i, size in enumerate(state_sizes):
+                spec = _MambaSpec()
+                spec.block_size = size
+                global_groups.append(SimpleNamespace(kv_cache_specs={f"state.{i}": spec}))
+                local_spec = _UniformSpecs(spec) if projected else spec
+                groups.append(SimpleNamespace(layer_names=[f"state.{i}"], kv_cache_spec=local_spec))
+            sizes = infer_sizes(16, groups, dcp_size=8)
+            kv = SimpleNamespace(kv_cache_groups=groups, global_kv_cache_groups=tuple(global_groups))
+            return namespace(config, kv, sizes)
+
+        keys = []
+        for state_sizes in ((32,), (32, 32), (32, 64), (64, 32)):
+            key = make_namespace(scheduler, state_sizes)
+            keys.append(key)
+            with self.subTest(state_sizes=state_sizes):
+                self.assertEqual(key, make_namespace(worker, state_sizes, projected=True))
+        self.assertEqual(len(set(keys)), len(keys))
+        self.assertEqual(scheduler.cache_config.mamba_block_size, 143360)
+        self.assertEqual(worker.cache_config.mamba_block_size, 32)
+
+    def test_global_mamba_span_survives_empty_pp_projection_and_preserves_warm_keys(self):
+        scheduler, worker = self.config(), self.config()
+        scheduler.cache_config.mamba_block_size = 64
+        worker.cache_config.mamba_block_size = 32
+        groups = self.groups()
+        global_groups = (SimpleNamespace(kv_cache_specs={"state": _MambaSpec()}),)
+        sizes = self.production["infer_group_block_sizes"](16, groups, dcp_size=8)
+        namespace = self.production["_cp_layout_namespace"]
+        kv = SimpleNamespace(kv_cache_groups=groups, global_kv_cache_groups=global_groups)
+        empty = _NativeKVCacheGroup(kv_cache_specs={}, block_size=32, dcp_sharded=False)
+        stage = SimpleNamespace(kv_cache_groups=[groups[0], empty], global_kv_cache_groups=global_groups)
+        self.assertEqual(self.production["infer_group_block_sizes"](16, stage.kv_cache_groups, dcp_size=8), sizes)
+        # Captured on 42858fd61 with this fixture's writer span of 32 and group sizes [128, 32].
+        expected = "memcache-cp-v2:1f1da5ea77463b5c1a7a2210b7ad77b5fc3e770f6585d7780fd8296470bf4b1f"
+        self.assertEqual(namespace(worker, kv, sizes), expected)
+        self.assertEqual(namespace(scheduler, kv, sizes), expected)
+        self.assertEqual(namespace(worker, stage, sizes), expected)
+        stage.global_kv_cache_groups = ()
+        fallback = namespace(worker, stage, sizes)
+        self.assertNotEqual(fallback, expected)
+        self.assertEqual(fallback, namespace(scheduler, stage, sizes))
+        self.assertEqual(scheduler.cache_config.mamba_block_size, 64)
+        self.assertEqual(worker.cache_config.mamba_block_size, 32)
 
     def test_state_span_upgrade_also_invalidates_standalone_dcp_objects(self):
         builder = self.bind(tp=8, pcp=1, dcp=8)
