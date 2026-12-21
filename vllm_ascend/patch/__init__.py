@@ -1612,3 +1612,23 @@
 # upstreamed to vLLM and this patch removed.
 # Worker retry returns a structured result, consumed before the completion vote.
 # Recovery-result API demo (maintainer fork): https://github.com/fangyuchu/vllm/pull/323
+
+# ** 37. File: worker/patch_offload_reload.py**
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   Target:
+#     vllm.model_executor.model_loader.reload.meta.get_layer_params_buffers,
+#     meta.get_layer_tensors, layerwise.get_layer_params_buffers,
+#     layerwise.get_layer_tensors and layerwise.get_layer_size.
+#   Why:
+#     vLLM v0.34.0 predates #68048: its layerwise reload helpers do not honour
+#     the `_skip_layerwise_reload` marker, so a host-offloaded Engram table would
+#     be parked on the meta device and re-materialised on the device.
+#   How:
+#     Return no tensors / zero size for layers that set `_skip_layerwise_reload`;
+#     every other layer delegates to the original vLLM helper unchanged.
+#   Related PR:
+#     https://github.com/vllm-project/vllm/pull/68048 (upstream behaviour)
+#     https://github.com/vllm-project/vllm-ascend/pull/22162 (main Engram fix)
+#   Future plan:
+#     Remove this patch when the vLLM pin for releases/v0.34.0 includes #68048.
+
