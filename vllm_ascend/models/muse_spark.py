@@ -97,6 +97,7 @@ def adopt_ascend_modules(model: nn.Module) -> None:
 
 
 _POST_EXPERT_NORM_MARKER = "_muse_spark_post_expert_norm"
+_ROUTED_OUTPUT_DTYPE_MARKER = "_muse_spark_routed_output_dtype"
 
 
 def has_post_expert_norm(obj: Any) -> bool:
@@ -119,6 +120,18 @@ def adopt_post_expert_norm(method: Any) -> Any:
                 "Muse Spark could not find the MoE method that runs the MLP stage, so its "
                 f"per-route output norm has nowhere to go; got {type(method).__name__}."
             )
+    if not getattr(method, _ROUTED_OUTPUT_DTYPE_MARKER, False):
+        original_apply = method.apply
+
+        def apply(layer, x, *args, **kwargs):
+            result = original_apply(layer, x, *args, **kwargs)
+            # Combine normalized routes in FP32, then restore the activation
+            # dtype before the common finalization collectives.
+            result.routed_out = result.routed_out.to(x.dtype)
+            return result
+
+        method.apply = apply
+        setattr(method, _ROUTED_OUTPUT_DTYPE_MARKER, True)
     if has_post_expert_norm(target):
         return target
 
@@ -160,13 +173,6 @@ class AscendMuseSparkRoutedExperts(MuseSparkConsolidatedRoutedExperts, AscendRou
     def mlp_stage_method(self) -> Any:
         """Resolve the live method without registering a duplicate submodule."""
         return adopt_post_expert_norm(self.quant_method)
-
-    def _prepare_routed_output_for_finalize(
-        self, routed_output: torch.Tensor, activation_dtype: torch.dtype
-    ) -> torch.Tensor:
-        # ALLGATHER and ALLTOALL combine the per-route norm in FP32. Restore
-        # the activation dtype before any finalization collectives.
-        return routed_output.to(activation_dtype)
 
     def attach_post_expert_norm(self, norm_fn: Callable[..., torch.Tensor]) -> None:
         """Hand the per-route norm to the MLP stage; it raises without one."""

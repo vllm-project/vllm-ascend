@@ -162,6 +162,9 @@ class _StubMlpStage(nn.Module):
     def apply_gmm2(self, mlp_compute_input, hidden_states, act_out_scale):
         return self.rows
 
+    def apply(self, layer, x, **kwargs):
+        return SimpleNamespace(routed_out=self.rows, before_dispatch_evt=object())
+
 
 class _StubAdapter(nn.Module):
     """``AscendFusedMoEMethod``'s shape: an adapter holding the live scheme."""
@@ -169,6 +172,9 @@ class _StubAdapter(nn.Module):
     def __init__(self, scheme: nn.Module) -> None:
         super().__init__()
         self.quant_method = scheme
+
+    def apply(self, layer, x, **kwargs):
+        return self.quant_method.apply(layer, x, **kwargs)
 
 
 def _bare_moe_method(rows: torch.Tensor | None = None) -> nn.Module:
@@ -179,14 +185,23 @@ def _bare_moe_method(rows: torch.Tensor | None = None) -> nn.Module:
     return method
 
 
-def test_muse_restores_activation_dtype_before_moe_finalize():
-    layer = object.__new__(muse_spark.AscendMuseSparkRoutedExperts)
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_muse_restores_activation_dtype_before_moe_finalize(wrapped):
     combined = torch.tensor([[0.12345, -0.6789]], dtype=torch.float32)
-
-    unchanged = muse_spark.AscendRoutedExperts._prepare_routed_output_for_finalize(layer, combined, torch.bfloat16)
-    assert unchanged is combined
-    output = layer._prepare_routed_output_for_finalize(combined, torch.bfloat16)
-    torch.testing.assert_close(output, combined.to(torch.bfloat16))
+    scheme = _StubMlpStage()
+    scheme.rows = combined
+    method = _StubAdapter(scheme) if wrapped else scheme
+    original_result = method.apply(None, combined)
+    with patch.object(method, "apply", return_value=original_result) as original_apply:
+        muse_spark.adopt_post_expert_norm(method)
+        wrapped_apply = method.apply
+        muse_spark.adopt_post_expert_norm(method)
+        assert method.apply is wrapped_apply
+        x = combined.to(torch.bfloat16)
+        result = method.apply(layer=None, x=x)
+    original_apply.assert_called_once_with(None, x)
+    assert result is original_result
+    torch.testing.assert_close(result.routed_out, x)
 
 
 def test_tp_partial_rows_are_summed_before_the_norm():
