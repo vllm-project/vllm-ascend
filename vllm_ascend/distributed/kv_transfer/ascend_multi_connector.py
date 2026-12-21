@@ -469,54 +469,39 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
         else:
             self._requests_to_connector[request.request_id] = index
 
-    def _preempted_provider(self, request_id: str) -> int | None:
-        # Only the recompute connector can restore its unhashed partial block.
-        for index, child in enumerate(self._connectors):
-            check = getattr(child, "has_preempted_request", None)
-            if check and check(request_id):
-                return index
-        return None
-
-    def get_num_new_matched_tokens(self, request: "Request", num_computed_tokens: int) -> tuple[int | None, bool]:
+    def get_num_new_matched_tokens(
+        self,
+        request: "Request",
+        num_computed_tokens: int,
+    ) -> tuple[int | None, bool]:
+        # A target-only child cannot initialize the skipped draft context.
         if getattr(self, "_requires_full_dspark_prompt", False):
             return 0, False
-        provider = getattr(self, "_dspark_prefix_provider_index", None)
-        index = provider if provider is not None else self._preempted_provider(request.request_id)
-        if index is not None:
-            tokens, load_async = self._connectors[index].get_num_new_matched_tokens(request, num_computed_tokens)
+        provider_index = getattr(self, "_dspark_prefix_provider_index", None)
+        if provider_index is not None:
+            tokens, load_async = self._connectors[provider_index].get_num_new_matched_tokens(
+                request, num_computed_tokens
+            )
             if tokens is not None and tokens > 0:
-                self._record_exclusive_hit(request, index, num_computed_tokens, tokens, load_async)
-            if provider is not None or tokens:
-                return tokens, load_async
+                self._record_exclusive_hit(request, provider_index, num_computed_tokens, tokens, load_async)
+            return tokens, load_async
+
+        # Recompute offload may contain an unhashed partial block that other
+        # prefix-cache connectors cannot restore. Give its request state
+        # priority regardless of connector ordering.
+        for i, connector in enumerate(self._connectors):
+            has_preempted_request = getattr(connector, "has_preempted_request", None)
+            if has_preempted_request is None or not has_preempted_request(request.request_id):
+                continue
+            tokens, load_async = connector.get_num_new_matched_tokens(request, num_computed_tokens)
             if tokens is None:
                 return None, False
+            if tokens > 0:
+                self._record_exclusive_hit(request, i, num_computed_tokens, tokens, load_async)
+                return tokens, load_async
+            break
 
-        result = super().get_num_new_matched_tokens(request, num_computed_tokens)
-        if result[0] is not None and result[0] > 0:
-            if getattr(self, "_range_load", False):
-                selected = self._load_plans[request.request_id].connector_indices
-            else:
-                selected = (self._requests_to_connector.get(request.request_id, -1),)
-            for index, connector in enumerate(self._connectors):
-                discard = getattr(type(connector), "discard_initial_prefix_load", None)
-                if index not in selected and discard is not None:
-                    discard(connector, request)
-        return result
-
-    def get_local_cache_hit_limit(self, request: "Request", max_cache_hit_length: int | None = None) -> int | None:
-        """Honor existing PD/recompute routing before probing an offload pool."""
-        if getattr(self, "_requires_full_dspark_prompt", False):
-            return None
-        provider = getattr(self, "_dspark_prefix_provider_index", None)
-        children = self._connectors if provider is None else [self._connectors[provider]]
-        if provider is None and self._preempted_provider(request.request_id) is not None:
-            return None
-        limits = []
-        for child in children:
-            prepare = getattr(type(child), "get_local_cache_hit_limit", None)
-            if prepare and (limit := prepare(child, request, max_cache_hit_length)) is not None:
-                limits.append(limit)
-        return min(limits, default=None)
+        return super().get_num_new_matched_tokens(request, num_computed_tokens)
 
     def update_state_before_preempt(
         self,

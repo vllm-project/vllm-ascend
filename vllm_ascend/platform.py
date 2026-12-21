@@ -1930,26 +1930,6 @@ def _setup_worker_and_scheduler(
             )
 
     _downgrade_swa_bounded_replay(vllm_config, ascend_config)
-    _setup_layerwise_offload_scheduler(vllm_config, ascend_config)
-
-
-def _setup_layerwise_offload_scheduler(vllm_config: VllmConfig, ascend_config) -> None:
-    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
-        get_layerwise_offload_config,
-    )
-
-    if get_layerwise_offload_config(getattr(vllm_config, "kv_transfer_config", None)) is None:
-        return
-    cfg = vllm_config.scheduler_config
-    defaults: dict[str | None, bool] = {
-        "vllm.v1.core.sched.scheduler.Scheduler": False,
-        "vllm.v1.core.sched.async_scheduler.AsyncScheduler": True,
-    }
-    if not ascend_config.scheduler_config.enable_balance_scheduling:
-        defaults[None] = cfg.async_scheduling
-    if cfg.scheduler_cls in defaults:
-        name = "LayerwiseOffloadAsyncScheduler" if defaults[cfg.scheduler_cls] else "LayerwiseOffloadScheduler"
-        cfg.scheduler_cls = f"vllm_ascend.core.layerwise_offload_scheduler.{name}"
 
 
 def _swa_bounded_replay_unsupported_mode(ascend_config) -> str | None:

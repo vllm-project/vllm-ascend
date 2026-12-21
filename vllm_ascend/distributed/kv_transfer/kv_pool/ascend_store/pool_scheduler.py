@@ -296,8 +296,6 @@ class BaseKVPoolScheduler(ABC):
         self,
         request: "Request",
         num_computed_tokens: int,
-        *,
-        lookup_limit: int | None = None,
     ) -> tuple[int, bool]:
         """
         Check for external KV cache hit.
@@ -322,9 +320,7 @@ class BaseKVPoolScheduler(ABC):
         # extends it.
 
         reuse_limit = self._lookup_reuse_limit(request)
-        if reuse_limit is not None:
-            lookup_limit = reuse_limit if lookup_limit is None else min(lookup_limit, reuse_limit)
-        lookup_result = self._lookup_external_hit_tokens(request, num_computed_tokens, lookup_limit)
+        lookup_result = self._lookup_external_hit_tokens(request, num_computed_tokens, reuse_limit)
         if lookup_result is None or not lookup_result.hit_length:
             return 0, False
         num_external_hit_tokens = lookup_result.hit_length
