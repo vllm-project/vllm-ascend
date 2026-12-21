@@ -11,7 +11,7 @@ import torch
 from vllm_ascend.attention import dsa_v1
 from vllm_ascend.attention.context_parallel import dsa_cp
 from vllm_ascend.attention.dsa_v1 import build_dspark_swa_indices
-from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
+from vllm_ascend.attention.utils import AscendCommonAttentionMetadata, split_decodes_and_prefills
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage
 
 
@@ -558,6 +558,77 @@ class TestDSAMetadataBuilders(TestCase):
                 self.assertIsNotNone(req.start_pos)
                 self.assertIs(req.vision_swa_indices, indices)
                 self.assertIsNone(empty_req.vision_swa_indices)
+
+    def test_short_extend_in_decode_partition_is_batch_invariant(self):
+        builder = make_builder(dsa_v1.AscendDSASWAMetadataBuilder, ratio=0)
+        builder.decode_threshold = 1
+        builder.model_config.hf_config.sliding_window = 4
+        builder.model_config.hf_config.vision_n_layers = 1
+        builder.model_config.hf_config.vision_max_n_token = 8
+        builder.set_num_actual_tokens = dsa_v1.AscendDSAMetadataBuilder.set_num_actual_tokens.__get__(builder)
+
+        with patch.object(dsa_v1, "split_decodes_and_prefills", side_effect=split_decodes_and_prefills):
+            # Solo 1-token in-image short-extend is classified as decode and skips vision indices.
+            solo_q = torch.tensor([0, 1], dtype=torch.int32)
+            solo_seq = torch.tensor([9], dtype=torch.int32)
+            solo = builder.build(
+                0,
+                self.common.replace(
+                    causal=True,
+                    max_query_len=1,
+                    max_seq_len=9,
+                    num_reqs=1,
+                    num_actual_tokens=1,
+                    num_input_tokens=1,
+                    query_start_loc=solo_q,
+                    query_start_loc_cpu=solo_q,
+                    seq_lens=solo_seq,
+                    _seq_lens_cpu=solo_seq,
+                    block_table_tensor=torch.tensor([[10, 11, 12]], dtype=torch.int32),
+                    slot_mapping=torch.tensor([48], dtype=torch.int32),
+                    positions=torch.tensor([8]),
+                    mm_req_doc_ranges={0: [(1, 8)]},
+                ),
+                common_ratio_to_sas_metadata={},
+            )
+            self.assertEqual((solo.num_decodes, solo.num_prefills), (1, 0))
+            self.assertIsNone(solo.req_metadata.vision_swa_indices)
+
+            # Mixing the same 1-token request with a text prefill keeps it in the decode
+            # partition and must not flip it to full-image bidirectional indices.
+            mix_q = torch.tensor([0, 1, 3], dtype=torch.int32)
+            mix_seq = torch.tensor([9, 2], dtype=torch.int32)
+            mix_common = self.common.replace(
+                causal=True,
+                max_query_len=2,
+                max_seq_len=9,
+                num_reqs=2,
+                num_actual_tokens=3,
+                num_input_tokens=3,
+                query_start_loc=mix_q,
+                query_start_loc_cpu=mix_q,
+                seq_lens=mix_seq,
+                _seq_lens_cpu=mix_seq,
+                block_table_tensor=torch.tensor([[10, 11, 12], [20, 0, 0]], dtype=torch.int32),
+                slot_mapping=torch.tensor([48, 80, 81], dtype=torch.int32),
+                positions=torch.tensor([8, 0, 1]),
+                mm_req_doc_ranges={0: [(1, 8)]},
+            )
+            mixed_text = builder.build(0, mix_common, common_ratio_to_sas_metadata={})
+            self.assertEqual((mixed_text.num_decodes, mixed_text.num_prefills), (1, 1))
+            self.assertIsNone(mixed_text.req_metadata.vision_swa_indices)
+
+            # Mixing with an image prefill expands only the prefill request (req 1),
+            # keeping req 0 on its causal 4-token window [45..48].
+            mixed_vision = builder.build(
+                0,
+                mix_common.replace(mm_req_doc_ranges={0: [(1, 8)], 1: [(0, 1)]}),
+                common_ratio_to_sas_metadata={},
+            )
+            indices = mixed_vision.req_metadata.vision_swa_indices
+            self.assertIsNotNone(indices)
+            self.assertEqual(indices[0, 0, :5].tolist(), [45, 46, 47, 48, -1])
+            self.assertEqual(indices[1, 0, :3].tolist(), [80, 81, -1])
 
     def test_pcp_role_outputs_and_sharing_across_real_builders(self):
         for role, ratio in (("State", 4), ("SWA", 0), ("Attention", 4), ("Attention", 128), ("Indexer", 4)):

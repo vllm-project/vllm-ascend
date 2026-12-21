@@ -1847,18 +1847,27 @@ class AscendDSAAttentionMetadataBuilder(AscendDSAMetadataBuilder):
             > 0
             else 0
         )
-        if has_prefill and max_image_tokens > 0 and mm_ranges and any(mm_ranges.values()):
+        if has_prefill and max_image_tokens > 0 and mm_ranges:
             actual_reqs = num_reqs if num_actual_reqs is None else num_actual_reqs
-            vision_swa_indices, _ = build_vision_bidirectional_swa_indices(
-                block_table=self.block_table[:actual_reqs],
-                window_size=self.model_config.hf_config.sliding_window,
-                max_image_tokens=max_image_tokens,
-                block_size=self.storage_block_size,
-                query_start_loc=query_start_loc[: actual_reqs + 1],
-                seq_lens=seq_lens[:actual_reqs],
-                mm_prefix_ranges=mm_ranges,
-                num_tokens=self.num_actual_tokens,
-            )
+            # Match upstream sparse_swa: only expand bidirectional image spans
+            # for requests in the prefill partition so decode/short-extend rows
+            # stay batch-invariant whether scheduled solo or with a prefill.
+            prefill_mm_ranges = {
+                req_idx: ranges
+                for req_idx, ranges in mm_ranges.items()
+                if self.num_decodes <= req_idx < actual_reqs and ranges
+            }
+            if prefill_mm_ranges:
+                vision_swa_indices, _ = build_vision_bidirectional_swa_indices(
+                    block_table=self.block_table[:actual_reqs],
+                    window_size=self.model_config.hf_config.sliding_window,
+                    max_image_tokens=max_image_tokens,
+                    block_size=self.storage_block_size,
+                    query_start_loc=query_start_loc[: actual_reqs + 1],
+                    seq_lens=seq_lens[:actual_reqs],
+                    mm_prefix_ranges=prefill_mm_ranges,
+                    num_tokens=self.num_actual_tokens,
+                )
         if not has_prefill:
             cu_seqlens_ori_kv = DeviceOperator.get_dsa_decode_cu_seqlens_ori_kv(
                 self.common_ratio_to_sas_metadata,
