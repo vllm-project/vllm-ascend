@@ -65,13 +65,17 @@ def use_gqa_draft(runner):
     runner.model_state.device_metadata = object()
 
 
-@pytest.mark.parametrize("draft,recover", [("mla", False), ("mla", True), ("gqa", True)])
+@pytest.mark.parametrize("draft,recover", [("mla", False), ("mla", True), ("gqa", True), ("gqa_unsharded", True)])
 @pytest.mark.parametrize("dcp", [1, 8])
 @pytest.mark.parametrize("supported", [True, False])
 def test_copy_and_wait_after_rejection(runner, monkeypatch, draft, recover, dcp, supported):
     runner.parallel_config.decode_context_parallel_size = dcp
-    if draft == "gqa":
+    if draft in ("gqa", "gqa_unsharded"):
         use_gqa_draft(runner)
+        if draft == "gqa_unsharded":
+            runner.model_state.device_metadata = None
+            sfa = AscendSFAMetadataBuilder if dcp == 1 else AscendSFADCPMetadataBuilder
+            runner.attn_groups[0][0].metadata_builders.append(object.__new__(sfa))
         if not supported:
             runner.speculator.attn_backends["fallback"] = object
     else:
@@ -81,9 +85,10 @@ def test_copy_and_wait_after_rejection(runner, monkeypatch, draft, recover, dcp,
         sfa = AscendSFAMetadataBuilder if dcp == 1 else AscendSFADCPMetadataBuilder
         runner.attn_groups[0][0].metadata_builders.append(object.__new__(sfa))
         runner.speculator.use_a3_mla_sink = supported
+    skip_sync = supported and (draft != "gqa_unsharded" or dcp == 1)
     NPUModelRunner.initialize_spec_cpu_length_sync(runner)
-    assert runner._can_skip_spec_cpu_length_sync() is supported
-    assert runner.num_computed_tokens_stream.synchronize.call_count == int(supported)
+    assert runner._can_skip_spec_cpu_length_sync() is skip_sync
+    assert runner.num_computed_tokens_stream.synchronize.call_count == int(skip_sync)
     runner.num_computed_tokens_event = Mock()
     runner.req_states = SimpleNamespace(
         num_computed_tokens=SimpleNamespace(gpu=torch.tensor([98, 195])),
@@ -99,10 +104,10 @@ def test_copy_and_wait_after_rejection(runner, monkeypatch, draft, recover, dcp,
     monkeypatch.setattr(torch, "npu", SimpleNamespace(stream=lambda _: nullcontext()), raising=False)
     NPUModelRunner._copy_num_computed_tokens_to_cpu(runner)
     NPUModelRunner._update_seq_lens_cpu(runner, scheduler, ["b", "a"])
-    assert runner.num_computed_tokens_event.record.call_count == int(not supported)
-    assert runner.num_computed_tokens_event.synchronize.call_count == int(not supported)
-    assert runner.num_computed_tokens_cpu.tolist() == ([-1, -1] if supported else [98, 195])
-    assert runner.input_buffers.seq_lens_cpu.tolist() == ([204, 104] if supported else [199, 102])
+    assert runner.num_computed_tokens_event.record.call_count == int(not skip_sync)
+    assert runner.num_computed_tokens_event.synchronize.call_count == int(not skip_sync)
+    assert runner.num_computed_tokens_cpu.tolist() == ([-1, -1] if skip_sync else [98, 195])
+    assert runner.input_buffers.seq_lens_cpu.tolist() == ([204, 104] if skip_sync else [199, 102])
     assert runner.req_states.num_computed_tokens.gpu.tolist() == [98, 195]
 
 
@@ -110,11 +115,16 @@ def test_copy_and_wait_after_rejection(runner, monkeypatch, draft, recover, dcp,
     "draft,change",
     [(draft, change) for draft in ("mla", "gqa") for change in ("offload", "adaptive", "pcp", "pp")]
     + [("gqa", change) for change in ("metadata", "uninitialized", "mixed", "fia", "draft_dcp", "draft", "target")]
+    + [("gqa_unsharded", change) for change in ("unknown_target", "draft_only")]
     + [("mla", change) for change in ("unknown_target", "draft_only", "custom_recover", "a5")],
 )
 def test_reinitialize_length_policy(runner, draft, change):
-    if draft == "gqa":
+    if draft in ("gqa", "gqa_unsharded"):
         use_gqa_draft(runner)
+        if draft == "gqa_unsharded":
+            runner.parallel_config.decode_context_parallel_size = 1
+            runner.model_state.device_metadata = None
+            runner.attn_groups[0][0].metadata_builders.append(object.__new__(AscendSFAMetadataBuilder))
     NPUModelRunner.initialize_spec_cpu_length_sync(runner)
     assert runner._can_skip_spec_cpu_length_sync()
     if change == "metadata":

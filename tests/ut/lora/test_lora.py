@@ -8,12 +8,14 @@ from vllm.lora.layers.fused_moe import FusedMoEWithLoRA
 from vllm.lora.punica_wrapper.punica_base import PunicaWrapperBase
 
 from vllm_ascend.lora.fused_moe import (
+    AscendFusedMoE3DWithLoRA,
     AscendFusedMoEWithLoRA,
     _assert_ascend_moe_lora_supported,
     _recover_moe_lora_routing_all2all,
     _recover_moe_lora_routing_allgather,
     all2all_lora_indices,
     has_lora,
+    has_routed_expert_lora,
     moe_lora_apply_w2,
     moe_lora_apply_w13,
     postprocess_lora_indices,
@@ -196,6 +198,32 @@ def test_has_lora_follows_batch_metadata() -> None:
     assert not has_lora(None)
     assert not has_lora(SimpleNamespace(punica_wrapper=SimpleNamespace(no_lora=True)))
     assert has_lora(SimpleNamespace(punica_wrapper=SimpleNamespace(no_lora=False)))
+
+
+@pytest.mark.parametrize("wrapper_cls", [AscendFusedMoEWithLoRA, AscendFusedMoE3DWithLoRA])
+def test_routed_expert_lora_detects_wrapper_before_set_mapping(wrapper_cls) -> None:
+    with (
+        patch("vllm_ascend.lora.fused_moe._assert_ascend_moe_lora_supported"),
+        patch("vllm_ascend.lora.fused_moe._get_lora_device", return_value=torch.device("cpu")),
+    ):
+        wrapper = wrapper_cls(_make_base_layer())
+    model = torch.nn.ModuleList([torch.nn.Identity(), wrapper])
+    assert has_routed_expert_lora(model)
+
+
+def test_routed_expert_lora_detects_context_independently_of_local_batch() -> None:
+    model = torch.nn.Module()
+    model.q_proj = torch.nn.Linear(2, 2)
+    model.routed_experts = torch.nn.Module()
+    assert not has_routed_expert_lora(model)
+
+    context = SimpleNamespace(punica_wrapper=SimpleNamespace(no_lora=True))
+    model.routed_experts._ascend_moe_lora_context = context
+    assert not has_lora(context)
+    assert has_routed_expert_lora(model)
+
+    model.routed_experts._ascend_moe_lora_context = None
+    assert not has_routed_expert_lora(model)
 
 
 def test_reset_lora_indices_drops_only_present_fields() -> None:
