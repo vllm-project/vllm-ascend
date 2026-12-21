@@ -75,7 +75,6 @@ from vllm_ascend.models.deepseek_v4.cache_config import (
     is_deepseek_v4_groups as _is_deepseek_v4_groups,
 )
 from vllm_ascend.models.deepseek_v41.cache_config import (
-    align_a3_c1_pages,
     coalesce_a3_dspark_swa,
     get_deepseek_v41_kv_cache_config,
     get_deepseek_v41_pool_bytes_per_block,
@@ -333,8 +332,6 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
                 return _attach_transfer_and_speculation_metadata(vllm_config, config)
             if hisparse_enabled or (is_deepseek_v41_cache(kv_cache_groups) and uses_a3_block_outermost(vllm_config)):
                 config = super().get_kv_cache_config_from_groups(vllm_config, kv_cache_groups, num_blocks)
-                if not hisparse_enabled:
-                    align_a3_c1_pages(config)
                 return _attach_transfer_and_speculation_metadata(vllm_config, config)
             legacy_groups = [legacy_group_view(group) for group in kv_cache_groups]
             config = None

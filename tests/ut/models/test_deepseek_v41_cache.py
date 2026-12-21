@@ -2010,13 +2010,10 @@ def test_a3_blhnc_upstream_placement(runtime, monkeypatch, with_dspark):
         assert groups == baseline
     planned = builder.get_kv_cache_config_from_groups(runtime, groups, 3)
     original = upstream.get_kv_cache_config_from_groups(runtime, groups, 3)
-    offsets = {long_kv: 221696, c1: 352768}
-    assert planned.kv_cache_tensors == [
-        replace(t, offset=offsets.get(t.layers[0], t.offset)) for t in original.kv_cache_tensors
-    ]
+    assert planned.kv_cache_tensors == original.kv_cache_tensors
     assert next(t for t in planned.kv_cache_tensors if c2[0] in t.layers).layer_stride == 8320
     stride = _pool_bytes_per_block(runtime, groups)
-    assert stride == 369664
+    assert stride == 369280
     assert all(d.size == 3 * stride and d.block_stride == stride for d in planned.kv_cache_tensors)
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
     monkeypatch.setattr(attn_utils, "_allocate_kv_cache", Mock(side_effect=AssertionError("legacy allocation")))
@@ -2030,15 +2027,17 @@ def test_a3_blhnc_upstream_placement(runtime, monkeypatch, with_dspark):
     # Later C2 writes must preserve all earlier scales on the same block.
     for i, name in enumerate(c2):
         key, scale = caches[name]
+        assert key.storage_offset() == 196608 + i * 8320
+        assert scale.data_ptr() - key.data_ptr() == 64 * 128
         key[1].fill_(i + 1)
         scale[1].fill_(i + 4)
     (long_cache,) = caches[long_kv]
-    assert long_cache.storage_offset() * long_cache.element_size() == 221696
+    assert long_cache.storage_offset() * long_cache.element_size() == 221568
     long_cache[1].fill_(7)
     key, scale = caches[c1]
-    assert key.storage_offset() == 352768
+    assert key.storage_offset() == 352640
     assert scale.data_ptr() - key.data_ptr() == 128 * 128
-    assert scale.storage_offset() * scale.element_size() + scale[0].nbytes <= stride
+    assert scale.storage_offset() * scale.element_size() + scale[0].nbytes == stride
     key[1].fill_(3)
     scale[1].fill_(5)
     assert (key[1] == 3).all() and (scale[1] == 5).all()
