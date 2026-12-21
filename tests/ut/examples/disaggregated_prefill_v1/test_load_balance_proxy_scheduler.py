@@ -159,9 +159,7 @@ def test_balanced_affinity_validates_init_args():
     with pytest.raises(ValueError, match="affinity_max_entries"):
         proxy.SharedProxyScheduler([("127.0.0.1", 19701)], [("127.0.0.1", 19702)], affinity_max_entries=0)
     with pytest.raises(ValueError, match="decode_affinity_max_slack"):
-        proxy.SharedProxyScheduler(
-            [("127.0.0.1", 19701)], [("127.0.0.1", 19702)], decode_affinity_max_slack=-1
-        )
+        proxy.SharedProxyScheduler([("127.0.0.1", 19701)], [("127.0.0.1", 19702)], decode_affinity_max_slack=-1)
 
 
 def test_decode_affinity_bounded_load_overflow_keeps_prefill_strict():

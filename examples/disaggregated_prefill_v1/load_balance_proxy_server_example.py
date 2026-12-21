@@ -420,9 +420,7 @@ class SharedProxyScheduler:
         decode_affinity_max_slack: int | None = None,
     ):
         if affinity_strategy not in ("rendezvous", "balanced"):
-            raise ValueError(
-                f"Invalid affinity_strategy={affinity_strategy!r}; expected 'rendezvous' or 'balanced'"
-            )
+            raise ValueError(f"Invalid affinity_strategy={affinity_strategy!r}; expected 'rendezvous' or 'balanced'")
         if affinity_max_entries < 1:
             raise ValueError("affinity_max_entries must be >= 1")
         if decode_affinity_max_slack is not None and decode_affinity_max_slack < 0:
@@ -1232,9 +1230,7 @@ async def assign_instances(
     pick_prefill = "begin_request" if is_initial_request else "reserve_prefill_kv"
     enable_prefill_affinity = bool(getattr(args, "enable_prefill_affinity", False))
     enable_decode_affinity = bool(getattr(args, "enable_decode_affinity", False))
-    affinity_key = (
-        conversation_affinity_key(req_data) if (enable_prefill_affinity or enable_decode_affinity) else None
-    )
+    affinity_key = conversation_affinity_key(req_data) if (enable_prefill_affinity or enable_decode_affinity) else None
     if enable_prefill_affinity and affinity_key is not None:
         prefiller = await runtime.schedule(pick_prefill, prefiller_score, affinity_key)
     else:
