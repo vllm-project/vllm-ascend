@@ -373,6 +373,7 @@ def build_attn_metadata(
     slot_mapping_rows: tuple[torch.Tensor, ...] | None = None,
     common_metadata_callback=None,
     pre_step_metadata_callback: Callable[[dict[str, Any]], None] | None = None,
+    uniform_recover_decode: bool = False,
 ) -> dict[str, Any]:
     """Build attention metadata for Ascend NPUs."""
     # Keep cache-group indices aligned with block_tables and slot_mappings.
@@ -627,6 +628,8 @@ def build_attn_metadata(
                 else:
                     if isinstance(attn_metadata_builder, GDNAttentionMetadataBuilder):
                         attn_metadata_extra_kwargs["num_actual_reqs"] = num_actual_reqs
+                        if uniform_recover_decode and getattr(attn_metadata_builder, "share_recover_decode", False):
+                            attn_metadata_extra_kwargs["uniform_recover_decode"] = True
                     metadata = attn_group.build_metadata(
                         common_prefix_len=0,
                         common_attn_metadata=variant_common,

@@ -110,6 +110,7 @@ class AscendGDNRecoverSSMMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         self._checkpoint_indices = torch.empty_like(self._ones)
         self._context: GDNRecoverSSMCommitContext | None = None
         self._capturing = False
+        self._uniform_layout = None
 
         spec = vllm_config.speculative_config
         self.share_recover_decode = (
@@ -131,6 +132,7 @@ class AscendGDNRecoverSSMMetadataBuilder(AscendGDNAttentionMetadataBuilder):
 
     def reuse_recover_decode(self, leader, block_table, writes):
         """Share request layout but bind the follower's checkpoint, convolution and commit state."""
+        self._uniform_layout = None
         commit = leader.recoverssm_commit
         assert commit is not None and commit.request_indices is None
         rows = leader.spec_state_indices_tensor.size(0)
@@ -160,7 +162,35 @@ class AscendGDNRecoverSSMMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         num_decode_draft_tokens_cpu: torch.Tensor | None = None,
         fast_build: bool = False,
         num_actual_reqs: int | None = None,
+        uniform_recover_decode: bool = False,
     ) -> AscendGDNRecoverSSMMetadata:
+        previous = self._uniform_layout if uniform_recover_decode else None
+        self._uniform_layout = None
+        rows_live = common_attn_metadata.num_reqs
+        uniform = (
+            uniform_recover_decode
+            and self.share_recover_decode
+            and not self._capturing
+            and num_accepted_tokens is not None
+            and common_attn_metadata.num_actual_tokens == rows_live * (self.num_spec + 1)
+            and self.mamba_aligned_state_indices is not None
+            and self._can_pad_spec_decode(rows_live, common_attn_metadata.num_actual_tokens)
+        )
+        if uniform and previous is not None and previous.num_spec_decodes == rows_live:
+            # Consecutive full-width batches have identical query offsets, masks and
+            # token indices. Only the state pages, accepted counts and lengths vary.
+            state_rows = self.mamba_aligned_state_indices[:rows_live]
+            self._checkpoint_indices[:rows_live].copy_(state_rows[:, 0])
+            self.num_accepted_tokens[:rows_live].copy_(num_accepted_tokens)
+            result = copy(previous)
+            result.gdn_seq_lens = common_attn_metadata.seq_lens
+            result.recoverssm_commit = replace(
+                previous.recoverssm_commit,
+                block_table=common_attn_metadata.block_table_tensor,
+                num_computed_tokens=common_attn_metadata.seq_lens - (self.num_spec + 1),
+            )
+            self._uniform_layout = result
+            return result
         m, num_decode_draft_tokens_cpu = self._normalize_graph_padding(
             common_attn_metadata,
             num_actual_reqs,
@@ -231,6 +261,16 @@ class AscendGDNRecoverSSMMetadataBuilder(AscendGDNAttentionMetadataBuilder):
             recoverssm_context=(self._get_context() if commit is not None else None),
         )
         self._attach_ascend_metadata(result_meta, meta, base, common_attn_metadata)
+        if (
+            uniform and result_meta.num_spec_decodes == rows_live
+            and result_meta.recoverssm_commit is not None
+            and result_meta.recoverssm_commit.request_indices is None
+            and result_meta.recoverssm_commit.block_table is not None
+            and result_meta.spec_state_indices_tensor.data_ptr() == self._checkpoint_indices.data_ptr()
+            and result_meta.spec_query_start_loc.data_ptr() == self.spec_query_start_loc.data_ptr()
+            and result_meta.spec_token_indx.data_ptr() == self.spec_token_indx.data_ptr()
+        ):
+            self._uniform_layout = result_meta
         return result_meta
 
     @staticmethod

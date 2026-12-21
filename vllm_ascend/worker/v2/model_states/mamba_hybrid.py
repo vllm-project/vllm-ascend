@@ -562,10 +562,12 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
             and num_scheduled_spec_tokens > 0
             and (pcp_context is None or input_batch is pcp_context.global_batch)
         ):
-            num_accepted_tokens = self.num_accepted_tokens_gpu.new_ones(num_reqs)
-            num_accepted_tokens[: input_batch.num_reqs] = self.num_accepted_tokens_gpu[
-                input_batch.idx_mapping[: input_batch.num_reqs]
-            ]
+            live_accepted = self.num_accepted_tokens_gpu[input_batch.idx_mapping[: input_batch.num_reqs]]
+            if num_reqs == input_batch.num_reqs:
+                num_accepted_tokens = live_accepted
+            else:
+                num_accepted_tokens = self.num_accepted_tokens_gpu.new_ones(num_reqs)
+                num_accepted_tokens[: input_batch.num_reqs] = live_accepted
 
             num_decode_draft_tokens_np: npt.NDArray[np.int32] = np.full(num_reqs, -1, dtype=np.int32)
             num_draft_tokens_per_req = input_batch.num_draft_tokens_per_req
@@ -615,6 +617,7 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
         max_query_len = getattr(input_batch, "max_query_len", None)
         if max_query_len is None:
             max_query_len = input_batch.num_scheduled_tokens.max().item()
+        share_recover = False
         build_groups, followers = attn_groups, []
         if pcp_context is None and len(attn_groups) > 1:
             # Share only uniform full-graph verification batches. Mixed, short and
@@ -664,6 +667,14 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
         decoder_replay = getattr(self, "decoder_replay", None)
         return build_attn_metadata(
             attn_groups=build_groups,
+            uniform_recover_decode=(
+                share_recover
+                and not for_capture
+                and num_reqs == input_batch.num_reqs
+                and not input_batch.is_prefilling_np[:num_reqs].any()
+                and not xlite_enabled
+                and getattr(self, "device_metadata", None) is None
+            ),
             num_reqs=num_reqs,
             num_actual_reqs=input_batch.num_reqs,
             num_tokens=num_tokens,
