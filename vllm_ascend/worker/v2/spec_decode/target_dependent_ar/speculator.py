@@ -159,8 +159,15 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
                 else 1
             ),
         )
+        # The draft runs locally on the last PP stage. Keep the target
+        # scheduler untouched while validating the PP1 copy.
+        extra = dict(self.vllm_config.additional_config or {})
+        scheduler = extra.get("scheduler_config")
+        if isinstance(scheduler, dict) and scheduler.get("enable_pp_sequence_parallel"):
+            extra["scheduler_config"] = {**scheduler, "enable_pp_sequence_parallel": False}
         draft_config = replace(
             self.vllm_config,
+            additional_config=extra,
             parallel_config=parallel_config,
             cache_config=replace(self.vllm_config.cache_config),
         )

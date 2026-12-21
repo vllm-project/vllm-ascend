@@ -116,9 +116,9 @@ def try_rotary_table(x, qw, kw, positions, cache, hq, hk, eps, sections):
     n = x.shape[0]
     if not (
         n >= 1024
-        and hq in (4, 8)
+        and hq in (4, 8, 16)
         and hk in (1, 2)
-        and hq // hk in (4, 8)
+        and ((hq == 16 and hk == 1) or (hq != 16 and hq // hk in (4, 8)))
         and qw.shape == kw.shape == (256,)
         and qw.is_contiguous()
         and kw.is_contiguous()

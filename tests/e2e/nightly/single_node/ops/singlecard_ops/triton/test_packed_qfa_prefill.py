@@ -19,7 +19,9 @@ from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 
 
 @pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Packed QFA on Ascend 950")
-@pytest.mark.parametrize("hq,hk,n", [(4, 1, 20480), (4, 1, 13312), (4, 1, 1025), (8, 1, 2049), (8, 2, 4096)])
+@pytest.mark.parametrize(
+    "hq,hk,n", [(4, 1, 20480), (4, 1, 13312), (4, 1, 1025), (8, 1, 2049), (8, 2, 4096), (16, 1, 1025), (16, 1, 20480)]
+)
 @pytest.mark.parametrize("fragmented", [False, True])
 def test_packed_prefill(hq, hk, n, fragmented):
     init_device_properties_triton()
@@ -50,3 +52,30 @@ def test_packed_prefill(hq, hk, n, fragmented):
     assert result is not None
     for expected, actual in zip((q8, qs, g, ref), (*result, raw)):
         assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+
+
+@pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="GDN on Ascend 950")
+@pytest.mark.parametrize("n", [127, 128, 1025])
+def test_packed_gdn_tp2_output(n):
+    from types import SimpleNamespace
+
+    from vllm_ascend.ops.layernorm import LayerNormFn
+    from vllm_ascend.ops.triton.fla.qwen_gdn_z import packed_norm
+
+    init_device_properties_triton()
+    heads = 32
+    x = torch.randn(n, heads, 128, device="npu", dtype=torch.bfloat16)
+    z = torch.randn(n, heads * 320, device=x.device, dtype=x.dtype)[:, heads * 192 :].view_as(x)
+    weight = torch.randn(128, device=x.device, dtype=x.dtype)
+    norm = SimpleNamespace(
+        weight=weight, bias=None, eps=1e-6, norm_before_gate=True, group_size=None, activation="silu"
+    )
+    out = torch.empty_like(x)
+    result = packed_norm(x, z, norm, out)
+    if n < 128:
+        assert result is None
+        return
+    assert result is out
+    expected = LayerNormFn.apply(x, weight, None, z, norm.eps, None, True, True, "silu")
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+    assert packed_norm(x, z.contiguous(), norm, out) is None

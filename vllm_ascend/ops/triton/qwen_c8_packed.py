@@ -139,9 +139,9 @@ def prepare_packed_prefill(x, qw, kw, table, inv, slots, cache, hq, hk, eps, ste
     kc, ks, vc, _ = cache
     n, pages = x.shape[0], kc.shape[0]
     if not (
-        hq in (4, 8)
+        hq in (4, 8, 16)
         and hk in (1, 2)
-        and hq // hk in (4, 8)
+        and ((hq == 16 and hk == 1) or (hq != 16 and hq // hk in (4, 8)))
         and n >= 1024
         and 0 < pages <= 4194303
         and slots.shape == (n,)

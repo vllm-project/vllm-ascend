@@ -74,6 +74,48 @@ def _qfa_prepare_kernel(
             tl.store(scale_cache + base + row * 2 + group % 2, k_scales)
 
 
+@triton.jit(do_not_specialize=["n", "pages"])
+def _kv16(K, V, Inv, Slots, Runs, KC, KS, VC, n, pages, PITCH: tl.constexpr, T: tl.constexpr):
+    D: tl.constexpr = 256
+    HK: tl.constexpr = 1
+    for j in range(tl.program_id(0), tl.cdiv(n, T), tl.num_programs(0)):
+        h = j % HK
+        u = j * T + tl.arange(0, T)
+        d = tl.arange(0, D)
+        offsets_kv = u[:, None] * D + d[None, :]
+        k = tl.load(K + offsets_kv, u[:, None] < n, other=0)
+        v = tl.load(V + offsets_kv, u[:, None] < n, other=0)
+        inv = tl.load(Inv + d).to(tl.float32)
+        k8, ks = _mx_groups(k.to(tl.float32).reshape(T * 8, 32))
+        val = v.to(tl.float32) * inv[None, :]
+        v8 = tl.minimum(tl.maximum(val, -448.0), 448.0).to(tl.float8e4nv).to(tl.uint8, bitcast=True)
+        first = tl.load(Runs + j // HK)
+        if first >= 0 and first % 16 == 0:
+            page_start = (first // 512).to(tl.int64) * PITCH
+            group_idx = tl.arange(0, 8)
+            offsets = group_idx[:, None] * 16384 + tl.arange(0, T * 32)[None, :]
+            head_start = page_start + h * 131072 + (first % 512) * 32
+            kt = tl.permute(k8.reshape(T, 8, 32), (1, 0, 2)).reshape(8, T * 32)
+            vt = tl.permute(v8.reshape(T, 8, 32), (1, 0, 2)).reshape(8, T * 32)
+            tl.store(KC + head_start + offsets, kt)
+            tl.store(VC + head_start + offsets, vt)
+            kt_scale = tl.permute(ks.reshape(T // 16, 16, 4, 2), (0, 2, 1, 3))
+            scale_start = page_start + h * 4096 + (first % 512 // 16) * 128
+            tl.store(KS + scale_start + tl.arange(0, T * 8), kt_scale.reshape(T * 8))
+        else:
+            slot = tl.load(Slots + u, mask=u < n, other=-1).to(tl.int32)
+            page = tl.maximum(slot, 0) // 512
+            pos = tl.maximum(slot, 0) % 512
+            valid = (slot >= 0) & (page < pages)
+            base = page.to(tl.int64) * PITCH
+            dst = (base + pos * 32)[:, None] + ((h * 8 + d // 32) * (512 * 32) + d % 32)[None, :]
+            tl.store(KC + dst, k8.reshape(T, D), valid[:, None])
+            tl.store(VC + dst, v8, valid[:, None])
+            group = tl.arange(0, 8)
+            sd = (base + (h * 32 + pos // 16) * 128 + (pos % 16) * 2)[:, None] + (group // 2 * 32 + group % 2)[None, :]
+            tl.store(KS + sd, ks.reshape(T, 8), valid[:, None])
+
+
 def prepare_qfa(q, k, v, reciprocal, slots, cache, decode, step_cache=None):
     """Return Q and packed scale bytes, or None for the native fallback."""
     kc, ks, vc, _ = cache
@@ -85,7 +127,7 @@ def prepare_qfa(q, k, v, reciprocal, slots, cache, decode, step_cache=None):
     pages = kc.shape[0]
     if (
         dim != 256
-        or q_per_kv not in (4, 8)
+        or (q_per_kv not in (4, 8) and (heads, kv_heads) != (16, 1))
         or pages > 4194303  # slot indices fit signed int32 for the supported cache
         or tokens <= 0
         or k.shape != (tokens, kv_heads, dim)
@@ -109,10 +151,10 @@ def prepare_qfa(q, k, v, reciprocal, slots, cache, decode, step_cache=None):
         or ks.stride()[1:] != (4096, 128, 32, 2, 1)
     ):
         return None
-    if tokens > 128:
+    if tokens > 128 or (q_per_kv == 16 and tokens > 16):
         from vllm_ascend.ops.triton.qwen_c8_large import build_qfa_slot_runs, prepare_kv_block
 
-        tile = 128
+        tile = 16 if q_per_kv == 16 else 128
         key = ("qwen_c8_slot_runs", tokens, pages, tile)
         runs = step_cache.get(key) if step_cache is not None else None
         if runs is None:
@@ -123,7 +165,25 @@ def prepare_qfa(q, k, v, reciprocal, slots, cache, decode, step_cache=None):
         scales = scales.view(torch.uint8)
         if decode:
             scales = scales.view(tokens, kv_heads, q_per_kv, 4, 2).transpose(0, 1).contiguous()
-        prepare_kv_block(k, v, reciprocal, slots, cache, tile=tile, runs=runs)
+        if q_per_kv == 16:
+            from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num
+
+            _kv16[(get_vectorcore_num(),)](
+                k,
+                v,
+                reciprocal,
+                slots,
+                runs,
+                kc.view(torch.uint8),
+                ks,
+                vc.view(torch.uint8),
+                tokens,
+                pages,
+                kc.stride(0),
+                tile,
+            )
+        else:
+            prepare_kv_block(k, v, reciprocal, slots, cache, tile=tile, runs=runs)
         return out, scales
     out = torch.empty_like(q, dtype=torch.float8_e4m3fn)
     shape = (kv_heads, tokens, q_per_kv, 4, 2) if decode else (tokens, heads, 4, 2)
