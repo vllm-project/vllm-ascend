@@ -1437,6 +1437,8 @@ Use a matching SDK and Worker build that supports Worker-provided Ascend transfe
 
 #### Step 2: Start Coordinator
 
+Set `--ascend_device_ids` and `--ascend_transfer_type` on each Datasystem Worker, including single-node deployments. If you omit both options, the Worker does not support the `mget_h2d_from_multi_buffers` and `mset_d2h_from_multi_buffers` operations that Yuanrong KV Pool uses for reads and writes. The examples below use `ROCE` and NPU `0`; adjust them for your deployment.
+
 For a multi-node deployment, install Yuanrong Datasystem on each node and point all Workers at the same Coordinator.
 
 ```bash
@@ -1445,12 +1447,30 @@ dscli start -c \
   --coordinator_address "192.168.1.10:31511"
 ```
 
+Expected output (the process ID varies):
+
+```text
+[  OK  ] Start coordinator service @ 192.168.1.10:31511 success, PID: <pid>
+```
+
+For a single-node deployment, start the Coordinator and Worker together instead and skip Step 3. Before running this example, reserve at least 2,048 2 MiB huge pages for the Worker's 4 GiB of shared memory:
+
 ```bash
-# Single-node alternative: start Coordinator and Worker together and skip step 3.
 dscli start -a \
   --coordinator_address "127.0.0.1:31511" \
   --worker_address "127.0.0.1:31501" \
-  --shared_memory_size_mb 4096
+  --shared_memory_size_mb 4096 \
+  --enable_huge_tlb true \
+  --enable_fallocate false \
+  --ascend_device_ids "0" \
+  --ascend_transfer_type ROCE
+```
+
+Expected output:
+
+```text
+[  OK  ] Start coordinator service @ 127.0.0.1:31511 success, PID: <coordinator_pid>
+[  OK  ] Start worker service @ 127.0.0.1:31501 success, PID: <worker_pid>
 ```
 
 - Do not use `127.0.0.1` or `0.0.0.0` as a Worker address in a multi-node deployment. Other Workers must be able to connect to the advertised IP.
@@ -1460,6 +1480,8 @@ dscli start -a \
 For production control-plane high availability, deploy multiple Coordinators with static Raft peers, a unique `coordinator_address` and `coordinator_raft_data_dir` for each Coordinator, and the same `coordinator_raft_initial_peers` list. See the [Yuanrong Datasystem dscli documentation](https://atomgit.com/openeuler/yuanrong-datasystem/blob/master/docs/source_zh_cn/deployment/dscli.md#coordinator-%E5%A4%9A%E8%8A%82%E7%82%B9%E9%83%A8%E7%BD%B2).
 
 #### Step 3: Start Datasystem Worker
+
+This example enables HugeTLB for 40 GiB of shared memory. Before starting each Worker, reserve at least 20,480 2 MiB huge pages on its host.
 
 ```bash
 COORDINATOR_ADDRESS="<coordinator_ip>:31511"
@@ -1476,6 +1498,8 @@ dscli start -w \
   --arena_per_tenant 1 \
   --enable_huge_tlb true \
   --enable_fallocate false \
+  --ascend_device_ids "0" \
+  --ascend_transfer_type ROCE \
   --oc_thread_num 64 \
   --sc_regular_socket_num 0 \
   --sc_stream_socket_num 0
@@ -1500,14 +1524,14 @@ dscli stop --coordinator_address "${COORDINATOR_ADDRESS}"
 | `log_dir` | str | No default | No | Absolute path | Worker log directory, use absolute path. Create the directory and grant the worker process write permission before startup. |
 | `shared_memory_size_mb` | int | No default | Yes | Positive integer (MB) | Shared memory size (MB). Example: 40960 (40GB). |
 | `arena_per_tenant` | int | No default | No | Positive integer | Shared memory arena count per tenant. Conservative starting point: 1. |
-| `enable_huge_tlb` | bool | No default | No | true / false | Use HugeTLB pages for shared memory. Reserve enough 2 MiB huge pages before starting the worker. |
-| `enable_fallocate` | bool | No default | No | true / false | Execute fallocate for shared memory file. Recommended false with HugeTLB. |
+| `enable_huge_tlb` | bool | false | No | true / false | Use HugeTLB pages for shared memory. Reserve enough 2 MiB huge pages before starting the Worker. |
+| `enable_fallocate` | bool | false | No | true / false | Preallocate the shared memory file with `fallocate`. |
 | `oc_thread_num` | int | No default | No | Positive integer | Object Cache business thread pool size. |
 | `sc_regular_socket_num` | int | 0 | No | >= 0 | Stream Cache regular socket count. Keep at 0 when KV Pool does not use Stream Cache. |
 | `sc_stream_socket_num` | int | 0 | No | >= 0 | Stream Cache stream socket count. Keep at 0 when KV Pool does not use Stream Cache. |
-| `ascend_device_ids` | str | empty | For remote transfers | Comma-separated NPU IDs | Leave empty for ordinary copies. |
-| `ascend_transfer_type` | str | ROCE | No | ROCE / HccsBufferPool / HccsFabricMem | Case-sensitive. The Worker supplies the effective transfer type to the SDK. |
-| `ascend_hccs_buffer_pool` | str | 0:0 | For HccsBufferPool | `<count>:<size>` | Two positive integers, e.g. `4:8`. |
+| `ascend_device_ids` | str | empty | For KV Pool | Comma-separated NPU IDs | Specify the logical NPU IDs used for KV cache transfers. |
+| `ascend_transfer_type` | str | ROCE | For KV Pool | ROCE / HccsBufferPool / HccsFabricMem | Set the transfer type on the Worker. Values are case-sensitive. |
+| `ascend_hccs_buffer_pool` | str | `0:0` | For HccsBufferPool | Empty, `0:0` or `<count>:<size>` | Empty and `0:0` mean no pool. `HccsBufferPool` requires two positive integers, e.g. `4:8`. Other modes ignore this option. |
 | `hixl_fabric_mem_enable_aicpu_unfold` | bool | true | No | true / false | Worker-provided AICPU setting for FabricMem. |
 
 </details>
@@ -1558,7 +1582,7 @@ Configure transfers on the Datasystem Worker. The vLLM worker submits KV buffer 
 
 ##### Remote H2D Requirements and Verification
 
-For remote transfers, set `--ascend_device_ids` and `--ascend_transfer_type` on the Datasystem Worker. For example, start a BufferPool Worker with a reachable address:
+For remote transfers, set `--ascend_device_ids` and `--ascend_transfer_type` on the Datasystem Worker. Use the following `HccsBufferPool` command instead of the Worker command in Step 3. Before starting the Worker, make sure the host has at least 20,480 available 2 MiB huge pages for this 40 GiB HugeTLB configuration.
 
 ```bash
 dscli start -w \
@@ -1567,6 +1591,8 @@ dscli start -w \
   --log_dir "/var/log/yuanrong/worker" \
   --shared_memory_size_mb 40960 \
   --arena_per_tenant 1 \
+  --enable_huge_tlb true \
+  --enable_fallocate false \
   --ascend_device_ids "0,1,2,3,4,5,6,7" \
   --ascend_transfer_type HccsBufferPool \
   --ascend_hccs_buffer_pool "4:8"
@@ -1578,8 +1604,8 @@ The SDK receives the transfer type, buffer pool specification and FabricMem AICP
 - Verify the NPU environment and, for RoCE, the network links:
 
 ```bash
-# Check the current 2 MiB HugeTLB page size, total count, and free count.
-grep -E "HugePages_Total|HugePages_Free|Hugepagesize" /proc/meminfo
+# Check that Hugepagesize is 2048 kB and HugePages_Free - HugePages_Rsvd >= 20480.
+grep -E "HugePages_Total|HugePages_Free|HugePages_Rsvd|Hugepagesize" /proc/meminfo
 
 # Optional: check 2 MiB HugeTLB pages on each NUMA node.
 for node in /sys/devices/system/node/node*/hugepages/hugepages-2048kB; do
@@ -1602,8 +1628,6 @@ for i in {0..7}; do hccn_tool -i $i -link -g; done
 hccn_tool -i <local_npu_id> -ip -g
 hccn_tool -i <local_npu_id> -ping -g address <remote_npu_ip>
 ```
-
-For ordinary copies, start the Worker without `--ascend_device_ids`.
 
 #### Step 5: Run AscendStoreConnector (Yuanrong Backend)
 
@@ -1649,10 +1673,10 @@ Refer to the verification operations in Steps 1-5 of Configuration Examples.
 #### Yuanrong Worker Parameter Tuning
 
 - Adjust `oc_thread_num` according to available CPU cores and measured request throughput.
-- With `shared_memory_size_mb=40960`, reserve at least 20480 2 MiB huge pages:
+- With `--enable_huge_tlb true` and `--shared_memory_size_mb 40960`, verify that `Hugepagesize` is `2048 kB` and `HugePages_Free - HugePages_Rsvd` is at least 20,480 before startup:
   
   ```bash
-  grep -E "HugePages_Total|HugePages_Free|Hugepagesize" /proc/meminfo
+  grep -E "HugePages_Total|HugePages_Free|HugePages_Rsvd|Hugepagesize" /proc/meminfo
   ```
 
 - Worker `-w` consumes subsequent command-line arguments. All `dscli start` options (e.g., `--timeout`) must be placed before `-w`.

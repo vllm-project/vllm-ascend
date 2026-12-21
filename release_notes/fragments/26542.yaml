@@ -2,11 +2,11 @@ pr: 26542
 entries:
   - category: breaking
     text: >-
-      Yuanrong KV pool users must upgrade the SDK and Worker together and
-      configure Ascend transfers on the Worker with `--ascend_device_ids`
-      and `--ascend_transfer_type` instead of client-side transport switches.
-      In `yuanrong.json`, keep `worker_addr`, rename `request_timeout_ms` to
-      `req_timeout_ms` and remove the old transfer, pre-registration, layerwise
-      and read-wait options; unsupported keys now cause startup to fail.
-      For HCCS, set `data_placement_policy` to `PREFERRED_META_OWNER` to route
-      reads and writes by metadata owner.
+      Upgrade the Yuanrong SDK and Worker together and set `--ascend_device_ids`
+      and `--ascend_transfer_type` on each Worker to enable KV cache reads and writes.
+      In `yuanrong.json`, keep `worker_addr`,
+      rename `request_timeout_ms` to `req_timeout_ms` and remove `enable_remote_h2d`,
+      `remote_h2d_transport_backend`, `enable_fabric_mem`, `enable_dev_mem_pregister`,
+      `use_layerwise` and `get_sub_timeout_ms` to avoid startup failures.
+      For HCCS, set `data_placement_policy` to
+      `PREFERRED_META_OWNER` to route reads to the metadata owner and prefer it for writes.
