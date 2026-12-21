@@ -22,6 +22,7 @@ from vllm.v1.metrics.reader import Counter, Vector
 
 from tests.e2e.conftest import VllmRunner, wait_until_npu_memory_free
 from tests.e2e.pull_request.one_card.model_runner_v2.utils import calculate_acceptance_per_pos
+from vllm_ascend.observability.anchor_replay import iter_anchor_replay
 
 DSPARK_MAIN_MODEL = ["Qwen/Qwen3-8B"]
 DSPARK_MODELS = ["deepseek-ai/dspark_qwen3_8b_block7"]
@@ -78,9 +79,22 @@ def test_dspark_spec_decoding(
             **({"enable_adaptive_verification": True} if enable_adaptive_verification else {}),
         },
         compilation_config=compilation_config,
+        per_request_spec_decode_metrics="replay",
     ) as runner:
-        runner.model.generate(prompts, sampling_params)
+        results = runner.model.generate(prompts, sampling_params)
         metrics = runner.model.get_metrics()
+
+    for result in results:
+        output = result.outputs[0]
+        trace = output.spec_decode_metrics
+        assert trace is not None
+        trajectory = [*result.prompt_token_ids, *output.token_ids]
+        branches = list(iter_anchor_replay(trace.to_dict()))
+        assert branches
+        for branch in branches:
+            assert len(branch.proposal_ids) == num_speculative_tokens
+            scoring_ids = branch.scoring_input_ids(trajectory)
+            assert scoring_ids[branch.anchor + 1 :] == list(branch.proposal_ids)
 
     if enable_adaptive_verification:
         return
