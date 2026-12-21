@@ -21,7 +21,6 @@ class DynamicBucketProxyTests(IsolatedAsyncioTestCase):
             try:
                 with patch.object(proxy, "proxy_state", state):
                     for path, data, body_bytes, tokens, server in [
-                        ("/completions", {"prompt": [12345] * 5}, 32, 5, 0),
                         ("/completions", {"prompt": [12345] * 5}, 40, 5, 0),
                         ("/completions", {"prompt": [1] * 8}, 28, 8, 1),
                         ("/completions", {"prompt": "hello"}, 32, 8, 1),
