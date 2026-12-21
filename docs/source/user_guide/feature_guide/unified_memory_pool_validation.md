@@ -22,8 +22,8 @@ The validation covers two retrieval granularities and their lifecycle behavior.
 
 The implementation is based on these branch revisions.
 
-- vLLM `review/hisparse-dp-host-pool` at `ae1e9c5741`
-- vLLM-Ascend `feature/unified-memory-pool` at `e6d390e11`
+- vLLM `review/hisparse-dp-host-pool` at `23a2535f9a`
+- vLLM-Ascend `feature/unified-memory-pool` at `2560aeb2c`
 
 The final integration keeps the generic vLLM UMBP files at their baseline
 contents. The Ascend connector, runtime adapter, tuple-cache worker, and
