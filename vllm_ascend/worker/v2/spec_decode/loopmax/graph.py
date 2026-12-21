@@ -11,7 +11,7 @@ import torch
 class LoopMaxProposalGraph:
     def __init__(
         self,
-        propose: Callable[..., torch.Tensor | tuple[torch.Tensor, torch.Tensor]],
+        propose: Callable,
         page_count: int,
         stop_count: int,
         device: torch.device,
@@ -46,3 +46,30 @@ class LoopMaxProposalGraph:
         self.graph.replay()
         # The caller consumes this view on the same stream before another replay.
         return self.output
+
+
+class LoopMaxGreedyProposalGraph(LoopMaxProposalGraph):
+    """Separate the refill so a short proposal can skip the second graph."""
+
+    def __init__(self, prepare, refill, page_count, stop_count, device, pool, refill_pool):
+        super().__init__(prepare, page_count, stop_count, device, pool)
+        _, _, refill_inputs = self.output
+        self.refill_graph = torch.npu.NPUGraph()
+        # Populate the captured inputs before warming up the second graph.
+        self.graph.replay()
+        refill(self.prefix_length, self.pages, *refill_inputs)
+        torch.npu.synchronize(device)
+        with torch.npu.graph(self.refill_graph, pool=refill_pool):
+            self.refilled = refill(self.prefix_length, self.pages, *refill_inputs)
+
+    def replay(self, anchor, prefix_length, pages, stops, *, expect_refill=False):
+        first, extend, _ = super().replay(anchor, prefix_length, pages, stops)
+        if expect_refill:
+            self.refill_graph.replay()
+            return torch.where(extend, self.refilled, first), True
+        # Read one decision after the shallow replay. The two graphs use
+        # separate pools so a skipped refill leaves the first graph reusable.
+        if bool(extend):
+            self.refill_graph.replay()
+            return self.refilled, True
+        return first, False

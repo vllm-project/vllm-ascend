@@ -10,7 +10,7 @@ from vllm.logger import logger
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 
 from .aclgraph_utils import ModelAclGraphManager
-from .spec_decode.loopmax.config import is_loopmax, use_batch_invariant_verification
+from .spec_decode.loopmax.config import BLOCK_SIZE, MAX_DRAFT_TOKENS, is_loopmax, use_batch_invariant_verification
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -23,7 +23,9 @@ class HuginnGraphManager(ModelAclGraphManager):
         super().__init__(*args, **kwargs)
         config = self.vllm_config.model_config.hf_config
         self.default_steps = self.batch_steps = config.mean_recurrence
-        self.loopmax = is_loopmax(getattr(self.vllm_config, "speculative_config", None))
+        spec = getattr(self.vllm_config, "speculative_config", None)
+        self.loopmax = is_loopmax(spec)
+        self.greedy_loopmax = self.loopmax and spec.draft_sample_method == "greedy"
         self.serial_loopmax = self.loopmax and not use_batch_invariant_verification()
         self.variants = {}
         shapes = self._capture_descs.get(CUDAGraphMode.FULL)
@@ -79,6 +81,28 @@ class HuginnGraphManager(ModelAclGraphManager):
             num_reqs, num_tokens, uniform_token_count, num_active_loras, max_query_len, num_ubatches
         )
         if desc.cg_mode == CUDAGraphMode.NONE:
+            if (
+                self.greedy_loopmax
+                and not self.serial_loopmax
+                and num_reqs == 1
+                and 1 < num_tokens <= BLOCK_SIZE
+                and max_query_len is not None
+                and max_query_len <= BLOCK_SIZE
+            ):
+                # The base dispatch table keys uniform graphs by query
+                # width. Keep the original target graph's BF16 arithmetic
+                # even when the scheduler omits invalid draft slots.
+                for candidate in self.variants.values():
+                    if (
+                        candidate.num_tokens == MAX_DRAFT_TOKENS + 1
+                        and candidate.num_reqs == num_reqs
+                        and candidate.num_active_loras == num_active_loras
+                        and candidate.num_ubatches == num_ubatches
+                        and candidate.steps == self.batch_steps
+                        and candidate in self.graphs
+                    ):
+                        logger.info_once("Padding short Huginn LoopMax proposals to the 32-row target ACLGraph")
+                        return candidate
             return desc
         if not self.variants and self.batch_steps == self.default_steps:
             return desc

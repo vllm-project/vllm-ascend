@@ -5,7 +5,7 @@ import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 from vllm import SamplingParams
@@ -17,7 +17,7 @@ from vllm_ascend.models.huginn_config import HuginnConfig
 from vllm_ascend.worker.v2.spec_decode import init_speculator
 from vllm_ascend.worker.v2.spec_decode.loopmax import config as loopmax_config
 from vllm_ascend.worker.v2.spec_decode.loopmax.config import BLOCK_SIZE, MAX_DRAFT_TOKENS, MIN_MATCH
-from vllm_ascend.worker.v2.spec_decode.loopmax.graph import LoopMaxProposalGraph
+from vllm_ascend.worker.v2.spec_decode.loopmax.graph import LoopMaxGreedyProposalGraph, LoopMaxProposalGraph
 from vllm_ascend.worker.v2.spec_decode.loopmax.speculator import (
     MAX_GRAPH_STOP_TOKENS,
     LoopMaxRequest,
@@ -265,6 +265,32 @@ class TestLoopMaxRuntime(TestCase):
         with patch.object(speculator, "_draft_window", return_value="eager"):
             many_stops = torch.arange(MAX_GRAPH_STOP_TOKENS + 1)
             self.assertEqual(speculator._propose_window(anchor, prefix, torch.tensor([4]), many_stops), "eager")
+
+    def test_greedy_graph_returns_the_window_selected_by_shallow_verification(self):
+        graph = LoopMaxGreedyProposalGraph.__new__(LoopMaxGreedyProposalGraph)
+        graph.refill_graph = Mock()
+        first = torch.arange(MAX_DRAFT_TOKENS)
+        graph.refilled = first + MAX_DRAFT_TOKENS
+        decision = torch.tensor(False)
+        with patch.object(LoopMaxProposalGraph, "replay", return_value=(first, decision, ())):
+            tokens, refilled = graph.replay(None, None, None, None)
+            self.assertIs(tokens, first)
+            self.assertFalse(refilled)
+            graph.refill_graph.replay.assert_not_called()
+            decision.fill_(True)
+            tokens, refilled = graph.replay(None, None, None, None)
+            self.assertIs(tokens, graph.refilled)
+            self.assertTrue(refilled)
+            graph.refill_graph.replay.assert_called_once()
+            decision.fill_(False)
+            tokens, refilled = graph.replay(None, None, None, None)
+            self.assertIs(tokens, first)
+            self.assertFalse(refilled)
+            graph.refill_graph.replay.assert_called_once()
+            tokens, refilled = graph.replay(None, None, None, None, expect_refill=True)
+            torch.testing.assert_close(tokens, first)
+            self.assertTrue(refilled)
+            self.assertEqual(graph.refill_graph.replay.call_count, 2)
 
     def test_a_changed_context_limit_discards_proposal_graphs(self):
         speculator = LoopMaxSpeculator.__new__(LoopMaxSpeculator)

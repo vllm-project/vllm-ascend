@@ -1828,6 +1828,14 @@ def test_sample_tokens_leaves_draft_broadcast_to_upstream():
     runner.pp_handler.broadcast_drafts.assert_not_called()
 
 
+def test_take_draft_token_ids_shortens_only_the_refill_free_request():
+    runner = _make_runner()
+    runner.speculator = SimpleNamespace(short_draft_req_id="short")
+    draft_ids = SimpleNamespace(req_ids=["short", "other"], draft_token_ids=[[-1] * 31, [-1] * 31])
+    with patch.object(GPUModelRunner, "take_draft_token_ids", return_value=draft_ids):
+        assert runner.take_draft_token_ids().draft_token_ids == [[-1] * 15, [-1] * 31]
+
+
 @pytest.mark.parametrize("a5", [False, True])
 @pytest.mark.parametrize("architecture", ["DeepseekV41ForCausalLM", "OtherModel"])
 def test_initialize_kv_cache_installs_aclgraph_factory_and_pcp(a5, architecture):

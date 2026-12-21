@@ -151,6 +151,7 @@ from vllm_ascend.worker.v2.model_states import get_runner_model_state_cls
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 from vllm_ascend.worker.v2.pp_transport import resolve_spec_pp_support
 from vllm_ascend.worker.v2.spec_decode import can_reuse_speculator, init_speculator
+from vllm_ascend.worker.v2.spec_decode.loopmax.config import BLOCK_SIZE
 from vllm_ascend.worker.v2.utils import (
     AscendV2KVBlockZeroer,
     MXFPVScaleBlockZeroer,
@@ -451,6 +452,18 @@ class NPUModelRunner(GPUModelRunner):
         if isinstance(mirror := getattr(self, "kv_connector", None), HostMirrorConnector):
             mirror.join_pending()
         return output
+
+    def take_draft_token_ids(self):
+        drafts = super().take_draft_token_ids()
+        short_req_id = getattr(self.speculator, "short_draft_req_id", None)
+        if drafts is not None and short_req_id is not None:
+            # The synchronous scheduler receives placeholder widths for
+            # unstructured decoding. Omit the unused refill slots while
+            # retaining the fixed-width device buffer used by the runner.
+            for req_id, tokens in zip(drafts.req_ids, drafts.draft_token_ids, strict=True):
+                if req_id == short_req_id:
+                    del tokens[BLOCK_SIZE - 1 :]
+        return drafts
 
     def pool(self):
         output = super().pool()
