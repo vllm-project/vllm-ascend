@@ -1,0 +1,7 @@
+pr: 27554
+entries:
+  - category: bugfix
+    text: >-
+      Fixed a startup failure in pipeline-parallel deployments using layerwise
+      KV offload with MemCache or Mooncake Store when a pipeline stage has no
+      layers in a hybrid cache group.
