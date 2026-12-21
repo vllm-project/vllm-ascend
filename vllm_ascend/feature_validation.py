@@ -12,7 +12,15 @@ from vllm_ascend.attention.context_parallel.generic_dcp import (
     get_producer_dcp_validator,
     validate_producer_dcp_config,
 )
-from vllm_ascend.utils import enable_sfa_dcp, enable_sp, is_moe_model, model_supports_dcp, vllm_version_is
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.utils import (
+    check_kv_extra_config,
+    enable_sfa_dcp,
+    enable_sp,
+    is_moe_model,
+    model_supports_dcp,
+    vllm_version_is,
+)
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -262,3 +270,29 @@ def _validate_finegrained_tp_config(vllm_config: VllmConfig, ascend_config: Asce
             "(via MultiConnector): a preempted request must not return to the prefill node, "
             "whose recomputed KV loses precision."
         )
+
+
+def validate_features(vllm_config: VllmConfig, ascend_config: AscendConfig) -> ProducerDCPValidator | None:
+    """Validation hook: run read-only feature checks without mutating ``vllm_config``."""
+    producer_dcp = _validate_target_dcp_config(vllm_config)
+    _validate_speculative_watermarking(vllm_config)
+    _validate_draft_early_exit_config(vllm_config)
+    _validate_adaptive_verification_config(vllm_config)
+    _validate_draft_decode_context_parallel_config(vllm_config)
+    _validate_parallel_config(vllm_config)
+    _validate_eplb_config(vllm_config)
+    if vllm_config.kv_transfer_config:
+        check_kv_extra_config(vllm_config)
+    _validate_direct_reload_config(vllm_config, ascend_config)
+    _validate_kv_load_failure_policy(vllm_config)
+    _validate_mooncake_connector_v1_role(vllm_config)
+    _validate_sparse_kv_offload_config(vllm_config, ascend_config)
+    _validate_finegrained_tp_config(vllm_config, ascend_config)
+
+    from vllm_ascend.quantization.methods.kv_cache.turboquant.config import validate_turboquant
+
+    validate_turboquant(vllm_config)
+    if vllm_config.cache_config.cache_dtype == "fp8" or vllm_config.attention_config.indexer_kv_dtype == "fp8":
+        assert get_current_hardware_profile().supports(HardwareCapability.FP8_ATTENTION)
+
+    return producer_dcp
