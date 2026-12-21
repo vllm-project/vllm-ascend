@@ -12,6 +12,8 @@ Enable ShortRequestFirst when:
 
 Keep it disabled if the workload is mostly uniform, or if FCFS ordering is more important than short-request latency.
 
+Start with the default first-come, first-served (FCFS) order and tune `threshold` if your traffic has two distinct prompt-length groups. Consider shortest-job-first (SJF) when many short requests wait together, their lengths vary widely, and you can tolerate longer waits for larger prompts in the short queue.
+
 ## Configuration
 
 Add `short_request_first_config` to `scheduler_config`. It is supported by FCFS synchronous and asynchronous scheduling in ordinary deployments, on PD-disaggregated prefill (P) nodes, and in PD-mixed deployments. It does not require `recompute_scheduler_enable`:
@@ -91,7 +93,18 @@ That means:
 - short requests run before ordinary long requests
 - if the oldest long request waits past `long_max_wait_ms`, it can jump ahead of waiting short requests
 
-With `"short_queue_policy": "sjf"` and a threshold of 256, three waiting prompts of 128, 16 and 64 tokens are admitted in the order 16, 64, 128. A 128-token prompt that is already running keeps its place. The queue captures the token count on each insertion and breaks ties by arrival time. Requests with equal counts and arrival times keep their queue order when the scheduler skips them.
+### How the short queue policy interacts with the threshold
+
+`threshold` decides which queue a prompt enters. `short_queue_policy` orders requests within the short queue. Suppose three prompts arrive in the order 128, 64, 16 tokens. All three are waiting and eligible for admission, and `long_max_wait_ms` is 0.
+
+| `threshold` | `short_queue_policy` | Admission order (tokens) |
+| --- | --- | --- |
+| 256 | `fcfs` | 128, 64, 16 |
+| 64 | `fcfs` | 64, 16, 128 |
+| 16 | `fcfs` | 16, 128, 64 |
+| 256 | `sjf` | 16, 64, 128 |
+
+With FCFS, any single threshold leaves at least two of these prompts in the same queue in arrival order. SJF uses the token count at enqueue time and breaks ties by arrival time. It preserves the order of exact ties when skipped requests return to the queue. Running requests keep their place.
 
 A steady stream of smaller prompts can delay larger prompts in the short queue indefinitely. The `long_max_wait_ms` setting only promotes requests in the long queue.
 
@@ -114,9 +127,19 @@ The `additional_config.scheduler_config.enable_balance_scheduling` setting keeps
 
 ## Minimal examples
 
-Disable it explicitly:
+Set `MODEL` to your model name or path. To enable SJF within ShortRequestFirst, keep the engine policy at `fcfs` and pass the short queue policy through `--additional-config`.
 
 ```bash
-vllm serve <model> \
+vllm serve "$MODEL" \
+  --scheduling-policy fcfs \
+  --additional-config '{"scheduler_config":{"short_request_first_config":{"enabled":true,"threshold":256,"short_queue_policy":"sjf"}}}'
+```
+
+To keep ShortRequestFirst enabled and restore FCFS within the short queue, omit `short_queue_policy` or set it to `"fcfs"`.
+
+To disable ShortRequestFirst entirely, run the following command.
+
+```bash
+vllm serve "$MODEL" \
   --additional-config '{"scheduler_config": {"short_request_first_config": {"enabled": false}}}'
 ```
