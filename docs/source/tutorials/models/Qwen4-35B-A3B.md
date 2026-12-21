@@ -257,14 +257,14 @@ Before starting:
         --enable-prefix-caching \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":false}' \
         --speculative-config '{"method":"mtp","num_speculative_tokens":3}' \
-        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","decode_cudagraph_capture_request_sizes":[1,2,4,8,16,32,64]}' \
+        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
         --additional-config '{"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":true,"enable_fused_mc2":0,"ascend_compilation_config":{"enable_static_kernel":false,"enable_super_kernel":false}}'
     ```
 
     **Key parameters:**
 
     - TP2 × PP1 × DP1 uses two dies (`0,1`) with `--block-size 1024`, Model Runner V2, chunked prefill, prefix caching, Engram CPU offload (`dp_shared_memory=false`), shared expert DP, and shared expert multistream overlap (`enable_fused_mc2=0`).
-    - Uses `FULL_DECODE_ONLY` with `decode_cudagraph_capture_request_sizes=[1,2,4,8,16,32,64]` and three-token MTP; static kernels and super kernels are disabled.
+    - Uses `FULL_DECODE_ONLY` with three-token MTP; static kernels and super kernels are disabled.
 
 === "950DT products"
 
@@ -629,7 +629,7 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
         --enable-expert-parallel \
         --mamba-ssm-cache-dtype bfloat16 \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
-        --compilation-config '{"decode_cudagraph_capture_request_sizes":[1,2,4,8,9,12,16,24,32,48,64],"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
         --additional-config '{"enable_flashcomm1":true,"enable_cpu_binding":true,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":true,"scheduler_config":{"recompute_scheduler_enable":true},"ascend_compilation_config":{"fuse_norm_quant":false,"enable_npugraph_ex":true,"enable_static_kernel":true,"enable_super_kernel":false}}' \
         --speculative-config '{"method":"mtp","num_speculative_tokens":3,"enforce_eager":false}' \
         --kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":33480,"kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":1,"pp_size":2},"decode":{"dp_size":2,"tp_size":1,"pp_size":1}}}'
@@ -1243,7 +1243,7 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
         --enable-expert-parallel \
         --mamba-ssm-cache-dtype bfloat16 \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
-        --compilation-config '{"decode_cudagraph_capture_request_sizes":[1,2,4,8,9,12,16,24,32,48,64],"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
         --additional-config '{"enable_flashcomm1":true,"enable_cpu_binding":true,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":true,"scheduler_config":{"recompute_scheduler_enable":true},"ascend_compilation_config":{"fuse_norm_quant":false,"enable_npugraph_ex":true,"enable_static_kernel":true,"enable_super_kernel":false}}' \
         --speculative-config '{"method":"mtp","num_speculative_tokens":3,"enforce_eager":false}' \
         --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":33480,"kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":1,"pp_size":2},"decode":{"dp_size":2,"tp_size":1,"pp_size":1},"use_layerwise":true}},{"kv_connector":"AscendStoreConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"qwen4_pool_d","use_layerwise":false}}]}}'
