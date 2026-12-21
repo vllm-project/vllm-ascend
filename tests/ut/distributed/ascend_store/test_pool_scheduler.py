@@ -1597,6 +1597,15 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
         self.assertEqual(meta.requests[0].token_ids, list(range(32, 48)))
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
+    def test_reused_buffers_disable_local_hits_for_store_child(self, mock_client_cls):
+        # A MultiConnector child can have a different role from its producer parent.
+        config = self._make_config(kv_role="kv_both", extra_config={"backend": "memcache", "use_layerwise": True})
+        config.cache_config.enable_prefix_caching = True
+        scheduler = self._make_offload_scheduler(config)
+        self.assertFalse(config.cache_config.enable_prefix_caching)
+        self.assertTrue(scheduler.enable_lookup)
+
+    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
     def test_running_chunk_reloads_prefix_with_layer_reuse(self, mock_client_cls):
         for backend in ("memcache", "mooncake"):
             with self.subTest(backend=backend):

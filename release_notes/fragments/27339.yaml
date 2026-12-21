@@ -1,4 +1,4 @@
 pr: 27339
 entries:
   - category: bugfix
-    text: Prefill producers that reuse KV buffers across layers now disable local prefix caching to prevent incorrect output on repeated prompts. External KV pool hits remain available.
+    text: Local prefix caching is now disabled when layers reuse KV buffers to prevent incorrect output on repeated prompts. External KV pool hits remain available.

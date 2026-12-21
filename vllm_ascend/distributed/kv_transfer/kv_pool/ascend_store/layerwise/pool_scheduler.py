@@ -74,9 +74,9 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         self.layerwise_offload = self.use_layerwise and get_layerwise_reuse_backing_bytes(kv_cache_config) is not None
         # Shared buffers can overwrite earlier layers. Before Core creates its KVCacheManager,
         # disable local prefix hits so the pool alone determines the recoverable prefix.
-        if self.layerwise_offload and self.kv_role == "kv_producer" and vllm_config.cache_config.enable_prefix_caching:
+        if self.layerwise_offload and vllm_config.cache_config.enable_prefix_caching:
             vllm_config.cache_config.enable_prefix_caching = False
-            logger.info("Disabled local prefix caching for layerwise KV buffer reuse on the prefill producer.")
+            logger.info("Disabled local prefix caching for layerwise KV buffer reuse.")
         self.block_key_hybrid = self.use_block_key_layerwise and self.use_hybrid
         self.layerwise_keys = (
             self.layerwise_backend.bind_layerwise_keys(
