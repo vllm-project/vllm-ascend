@@ -2,9 +2,8 @@ pr: 27370
 entries:
   - category: feature
     text: >-
-      Qwen3.8-Flash-Next HiSparse Pull over Mooncake MemFabric now supports
-      unequal Prefill and Decode TP sizes chosen from 1, 2 and 4.
-      Omit `prefill` and `decode` from `kv_connector_extra_config` to let
-      MooncakeConnectorV2 discover the topology.
-      For TP1 Prefill, set `VLLM_KV_CACHE_LAYOUT=BLHNC` on Prefill. For TP1
-      Decode, set `--block-size 512` on both sides.
+      Qwen3.8-Flash-Next HiSparse Decode now supports different Prefill and
+      Decode TP sizes of 1, 2, or 4 with Mooncake MemFabric layerwise Push.
+      Set `use_layerwise` to `true` on both sides and use the Decode-first proxy.
+      For TP1 Prefill, set `VLLM_KV_CACHE_LAYOUT=BLHNC` on Prefill.
+      For TP1 Decode, set `--block-size 512` on both sides.
