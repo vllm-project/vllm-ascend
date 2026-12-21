@@ -292,11 +292,13 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
     def _lookup_external_hit_tokens(
         self, request: Request, num_computed_tokens: int, reuse_limit: int | None = None
     ) -> StoreLookupResult | None:
+        # Core discards the external delta on a bounded lookup or a failed
+        # load retry. Do not leave a load plan for pages it will not allocate.
+        if self.layerwise_offload and getattr(request, "skip_reading_external_kv", False):
+            return None
         num_prompt_tokens = len(request.prompt_token_ids)
         prompt_token_len = self._max_pool_prefix_tokens(num_prompt_tokens, reuse_limit)
         if self.use_block_key_layerwise:
-            if self.layerwise_offload and getattr(request, "skip_reading_external_kv", False):
-                return None
             # Layerwise KDA needs a checkpoint before the final prompt token.
             if self.layerwise_offload or (
                 not self.use_eagle and len(self.cacheable_group_ids) != len(self.original_block_size)

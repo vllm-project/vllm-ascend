@@ -2947,6 +2947,7 @@ class TestKVPoolSchedulerLayerwiseReachableLookup(unittest.TestCase):
     def _request(num_blocks: int):
         request = MagicMock()
         request.request_id = "r1"
+        request.skip_reading_external_kv = False
         request.block_hashes = [bytes([idx]) * 32 for idx in range(num_blocks)]
         return request
 
@@ -3582,6 +3583,26 @@ def _make_hybrid_lookup_scheduler(mode, family, lookahead):
     return create_kv_pool_scheduler(
         config, use_layerwise=mode != "bulk", kv_cache_config=make_resolved_cache_config(config, cache)
     )
+
+
+@pytest.mark.parametrize("failed,limit", [(True, None), (False, 16)])
+def test_memcache_offload_skips_load_plan_when_core_rejects_external_kv(failed, limit):
+    scheduler = _make_hybrid_lookup_scheduler("memcache_offload", "mamba", lookahead=0)
+    request = Request(
+        request_id="retry",
+        prompt_token_ids=list(range(65)),
+        sampling_params=SamplingParams(max_tokens=1),
+        pooling_params=None,
+    )
+    with patch.object(scheduler, "_get_layerwise_hit_tokens", return_value=48) as probe:
+        assert scheduler.get_num_new_matched_tokens(request, 0) == (48, False)
+        assert scheduler.load_specs["retry"].can_load
+        request.has_failed_kv_load = failed
+        request.prefix_cache_hit_limit = limit
+        assert request.skip_reading_external_kv
+        assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
+        assert "retry" not in scheduler.load_specs
+        probe.assert_called_once()
 
 
 @pytest.mark.parametrize("discard_partial_chunks,expected_limit", [(True, 64), (False, 65)])
