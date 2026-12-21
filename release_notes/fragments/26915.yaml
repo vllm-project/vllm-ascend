@@ -2,5 +2,7 @@ pr: 26915
 entries:
   - category: bugfix
     text: >-
-      Qwen3.8-Flash-Next no longer keeps a duplicate input embedding shard on
-      each prefill context parallel (PCP) rank when PCP weight sharding is enabled.
+      With PCP weight sharding enabled, models that omit the input embedding
+      name can now shard that table across PCP ranks instead of keeping duplicate
+      weights. If an unnamed auxiliary table has the same shape, set
+      `infer_pcp_token_embedding` to false in the additional configuration.

@@ -25,7 +25,7 @@ import torch
 import torch.distributed as dist
 from torch import nn
 from torch.nn.parameter import Parameter
-from vllm.config import get_current_vllm_config, get_current_vllm_config_or_none
+from vllm.config import ModelConfig, get_current_vllm_config, get_current_vllm_config_or_none
 from vllm.distributed import divide
 from vllm.distributed.parallel_state import get_pcp_group, get_tp_group
 from vllm.forward_context import is_forward_context_available
@@ -45,6 +45,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 )
 from vllm.model_executor.utils import set_weight_attrs
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.distributed.parallel_state import (
     GroupCoordinator,
     get_embed_tp_group,
@@ -101,13 +102,14 @@ class VocabParallelPlan:
     output_gather_group: GroupCoordinator | None = None
 
 
-def _matches_input_embedding(shape: tuple[int, int]) -> bool:
-    """Conservatively recognize an unnamed input table before allocating PCP shards."""
-    config = get_current_vllm_config_or_none()
-    if config is None or config.parallel_config.prefill_context_parallel_size <= 1:
-        return False
+def _matches_input_embedding(model: ModelConfig | None, shape: tuple[int, int]) -> bool:
+    """Fallback only for unnamed tables in upstream models predating explicit prefixes.
 
-    model = config.model_config
+    Prefer an explicit embed_tokens prefix. Supported upstream versions still
+    construct some token tables without one, before the parent assigns a name.
+    Shape is not a unique identifier. Disable inference for ambiguous models
+    and remove this fallback when supported upstream constructors supply names.
+    """
     if model is None or shape != (model.get_vocab_size(), model.get_inputs_embeds_size()):
         return False
 
@@ -131,19 +133,17 @@ def _resolve_vocab_parallel_plan(
 
     is_token_embedding = "embed_tokens" in prefix
     is_lm_head = "head" in prefix
-    use_pcp_sharding = (
-        (is_token_embedding or is_lm_head)
-        and enable_pcp_embedding_lmhead_weight_sharding()
-        and get_current_vllm_config().parallel_config.prefill_context_parallel_size > 1
-    )
+    config = get_current_vllm_config_or_none()
+    pcp_enabled = False
+    candidate = is_token_embedding or is_lm_head or unnamed_embedding_shape is not None
+    if candidate and config is not None and enable_pcp_embedding_lmhead_weight_sharding():
+        pcp_enabled = config.parallel_config.prefill_context_parallel_size > 1
+        if pcp_enabled and not prefix and unnamed_embedding_shape is not None:
+            is_token_embedding = get_ascend_config().infer_pcp_token_embedding and _matches_input_embedding(
+                config.model_config, unnamed_embedding_shape
+            )
 
-    if not prefix and unnamed_embedding_shape is not None and _matches_input_embedding(unnamed_embedding_shape):
-        # This fallback only affects PCP. Keep the original prefix for
-        # quantization and never infer fine-grained TP from dimensions.
-        use_pcp_sharding = enable_pcp_embedding_lmhead_weight_sharding()
-        is_token_embedding = use_pcp_sharding
-
-    if use_pcp_sharding:
+    if pcp_enabled and (is_token_embedding or is_lm_head):
         pcp_group = get_pcp_group()
         if is_token_embedding and embedding_tp_enable():
             raise ValueError(
