@@ -237,7 +237,7 @@ class TestAscendConfig(TestBase):
         vc = SimpleNamespace(
             attention_config=SimpleNamespace(hisparse_config={}, indexer_kv_dtype="fp8"),
             cache_config=SimpleNamespace(cache_dtype="int8"),
-            kv_transfer_config=SimpleNamespace(kv_connector="HiSparseConnector"),
+            kv_transfer_config=KVTransferConfig(kv_connector="HiSparseConnector", kv_role="kv_both"),
             parallel_config=SimpleNamespace(prefill_context_parallel_size=1, pipeline_parallel_size=1),
             speculative_config=SimpleNamespace(num_speculative_tokens=3),
         )
@@ -274,6 +274,55 @@ class TestAscendConfig(TestBase):
         vc.kv_transfer_config = None
         with self.assertRaisesRegex(ValueError, "HiSparseConnector"):
             config._configure_hisparse(vc)
+
+    def test_hisparse_fusion_connector_layouts(self):
+        """Fused HiSparse takes HiSparseConnector directly or nested in MultiConnector."""
+        hisparse = {
+            "kv_connector": "HiSparseConnector",
+            "kv_role": "kv_both",
+            "kv_connector_extra_config": {"host_pool_gib": 32},
+        }
+        mooncake = {"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_consumer"}
+        cases = [
+            (
+                "disaggregated_decode",
+                dict(
+                    kv_connector="MultiConnector",
+                    kv_role="kv_consumer",
+                    kv_connector_extra_config={"connectors": [hisparse, mooncake]},
+                ),
+                False,
+            ),
+            (
+                "multi_connector_without_hisparse",
+                dict(
+                    kv_connector="MultiConnector",
+                    kv_role="kv_consumer",
+                    kv_connector_extra_config={"connectors": [mooncake]},
+                ),
+                True,
+            ),
+            ("disaggregated_prefill", dict(kv_connector="MooncakeConnectorV2", kv_role="kv_producer"), True),
+        ]
+        config = AscendConfig(sparse_kv_offload_config=None, enable_hisparse_fused=True)
+        with patch(
+            "vllm_ascend.ascend_config.get_current_hardware_profile",
+            return_value=get_hardware_profile(AscendDeviceType.A3),
+        ):
+            for name, connector_kwargs, expect_reject in cases:
+                with self.subTest(layout=name):
+                    vc = SimpleNamespace(
+                        attention_config=SimpleNamespace(hisparse_config={}, indexer_kv_dtype="int8"),
+                        cache_config=SimpleNamespace(cache_dtype="int8"),
+                        kv_transfer_config=KVTransferConfig(**connector_kwargs),
+                        parallel_config=SimpleNamespace(prefill_context_parallel_size=1, pipeline_parallel_size=1),
+                        speculative_config=None,
+                    )
+                    if expect_reject:
+                        with self.assertRaisesRegex(ValueError, "HiSparseConnector"):
+                            config._configure_hisparse(vc)
+                    else:
+                        config._configure_hisparse(vc)
 
     @staticmethod
     def _clean_up_ascend_config(func):
