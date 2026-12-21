@@ -1,0 +1,10 @@
+pr: 27404
+entries:
+  - category: performance
+    text: >-
+      Fused decode-sized shared-expert output gate projection, sigmoid,
+      multiplication, and optional routed addition into a single Ascend Triton
+      kernel for MoE models with unquantized local shared-expert gates
+      (such as Qwen3-Next and Qwen4Exp), eliminating redundant kernel launches
+      per MoE layer during decode.
+    hardware: [A2, A3]

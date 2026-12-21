@@ -129,7 +129,7 @@ calls shared normalization, activation and attention-gate operators directly.
 | [fla/wy_fast.py](fla/wy_fast.py) | Linear attention |
 | [fold_indexer_cache.py](fold_indexer_cache.py) | Model/attention primitive or shared utility |
 | [fused_gdn_gating.py](fused_gdn_gating.py) | Model/attention primitive or shared utility |
-| [fused_shared_expert_gate.py](fused_shared_expert_gate.py) | Shared MoE decode gate projection, sigmoid, multiply, and optional routed addition |
+| [fused_shared_expert_gate.py](fused_shared_expert_gate.py) | Shared MoE decode gate projection, sigmoid, multiply, and optional routed addition; [operator documentation](docs/fused_shared_expert_gate.md) |
 | [gdn/gdn_recoverssm_commit.py](gdn/gdn_recoverssm_commit.py) | GDN RecoverSSM commit. [Operator documentation](docs/gdn_recoverssm_commit.md) |
 | [gdn/gdn_recoverssm_verify.py](gdn/gdn_recoverssm_verify.py) | GDN RecoverSSM verify. [Operator documentation](docs/gdn_recoverssm_verify.md) |
 | [glm5_next_cann_keypool.py](glm5_next_cann_keypool.py) | Model/attention primitive or shared utility |
