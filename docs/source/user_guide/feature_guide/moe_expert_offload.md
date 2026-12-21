@@ -51,6 +51,10 @@ and temporary allocations during loading.
 ### Usage Example
 
 Set `MODEL` to the checkpoint directory and select one visible NPU.
+The DeepSeek-V4-Flash-0731 checkpoint includes the DSpark draft weights.
+When you omit `model` from `--speculative-config`, DSpark uses the same
+checkpoint as the target model.
+
 The example serves up to two concurrent requests with 84 resident expert slots per
 layer. If you [adjust the slot count](#tuning-suggestions) or change concurrency,
 check the [graph capture sizes](#graph-capture-sizes) as well.
