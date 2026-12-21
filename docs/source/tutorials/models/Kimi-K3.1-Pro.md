@@ -80,6 +80,8 @@ Select an image for the deployment platform and host operating system, and start
 
     Kimi K3.1 Pro is validated on Atlas 800I A3 (64 GB × 16).
 
+    For A3 Decode in Sections 5.1–5.3, check the [Docker shared memory requirements](../../user_guide/feature_guide/preempt_offload_connector.md#docker-shared-memory) for `PreemptOffloadConnector` before starting the container. Increase `--shm-size` if the `1g` shown below is insufficient for your deployment. Too little shared memory can prevent the service from starting.
+
     Select the complete command for the host operating system and run it on every node. If the model directory is outside `/root/.cache/`, update the mount path accordingly.
 
     === "Ubuntu"
@@ -170,7 +172,7 @@ On Atlas 800I A3, P0–P3 and P4–P7 form two independent Prefill instances tha
 
     On A3, each Prefill instance uses **DP1 / PP4 / PCP16 / TP1 / DCP16**, with layer partition `24,24,24,21`, and the Decode instance uses **DP128 / DCP1 / TP1**. P0 and P4 expose the Prefill APIs. Each Decode node runs 16 ranks, one per logical NPU, with local TP16 for the seven components in `finegrained_tp_config`.
 
-    Both roles use Model Runner V2, ReplaySSM, and MooncakeConnectorV2 through MultiConnector, with a maximum model length of `204800`. Prefill uses eager execution and a GPU memory utilization setting of `0.90`, and enables PCP16, DCP16, MegaMoE, FlashComm1 and shared-expert DP. Decode uses `FULL_DECODE_ONLY` and a GPU memory utilization setting of `0.92`, with dynamic EPLB, shared-expert multistream overlap, scheduler recomputation, and MLAPO enabled.
+    Both roles use Model Runner V2, ReplaySSM, and MooncakeConnectorV2 through MultiConnector, with a maximum model length of `204800`. Prefill uses eager execution, a GPU memory utilization setting of `0.90`, PCP16, DCP16, and MegaMoE. The A3 Prefill templates set `enable_flashcomm1` and `enable_shared_expert_dp` to `true`, but FlashComm1 and shared-expert DP remain inactive at TP1 because both require TP > 1. Decode uses `FULL_DECODE_ONLY` and a GPU memory utilization setting of `0.92`, with dynamic EPLB, shared-expert multistream overlap, scheduler recomputation, and MLAPO enabled.
 
     Leave `HCCL_OP_EXPANSION_MODE` unset on Prefill and set it to `AIV` on Decode. Use `HCCL_BUFFSIZE=2048` on Prefill and `HCCL_BUFFSIZE=500` on Decode. The main attention cache and indexer K cache use INT8, with a block size of `768` on both roles. The Prefill topology in the connector configuration on both roles is TP1 / PCP16 / PP4 / DCP16. Decode also uses `PreemptOffloadConnector`. Restrict `--allowed-local-media-path /` to a trusted media directory or omit it before exposing the API.
 
@@ -854,7 +856,7 @@ The Decode launcher is located at [`vllm-ascend/examples/external_online_dp/laun
     | `--kv-cache-dtype` | `int8` | `int8` |
     | `--attention_config.indexer_kv_dtype` (indexer K cache) | `int8` | `int8` |
     | `enable_fused_mc2` | `2` | Not explicitly set |
-    | `enable_shared_expert_dp` | `true` | `false` |
+    | `enable_shared_expert_dp` | `true` (inactive at TP1) | `false` |
     | `multistream_overlap_shared_expert` | `false` | `true` |
     | `enable_mlapo` | Not explicitly set | `true` |
     | `scheduler_config.recompute_scheduler_enable` | Not explicitly set | `true` |
@@ -893,7 +895,7 @@ The Decode launcher is located at [`vllm-ascend/examples/external_online_dp/laun
 
     Deploy `launch_online_dp.py` on the D nodes and save the matching Decode template as `run_dp_template.sh` in the same directory. Run the following command from that directory on each Decode node to start its local data-parallel rank.
 
-    The Decode templates use the first seven positional arguments passed by the repository launcher. DCP is explicitly set in the Decode template: `16` for A3 and `8` for 950DT Products. Use a launcher that matches the template; leave the launcher's optional PCP and PP settings at their defaults for Decode.
+    The Decode templates use the first seven positional arguments passed by the repository launcher. DCP is explicitly set in the Decode template: `1` for A3 and `8` for 950DT Products. Use a launcher that matches the template; leave the launcher's optional PCP and PP settings at their defaults for Decode.
 
     ```bash
     python launch_online_dp.py \
@@ -2350,7 +2352,7 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
     | Graph mode | Eager | `FULL_DECODE_ONLY` |
     | DSpark tokens / draft TP | `3 / 1` | `3 / 1` |
     | Draft cache / eager | `bfloat16 / true` | `bfloat16 / false` |
-    | Shared-expert DP | `true` | `false` |
+    | Shared-expert DP | `true` (inactive at TP1) | `false` |
     | Shared-expert overlap / MLAPO | `false` / not explicitly set | `true / true` |
     | Allocator expandable segments | `True` | `True` |
     | Pool backend / layerwise | `memcache / false` | `memcache / false` |
