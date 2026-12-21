@@ -42,7 +42,6 @@ from vllm.v1.attention.backend import AttentionBackend, AttentionMetadata  # typ
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 
-from vllm_ascend import envs as ascend_envs
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNFusedAttentionBackend, AscendGDNPCPBackend
 from vllm_ascend.attention.gdn_recoverssm_metadata import AscendGDNRecoverSSMAttentionBackend
 from vllm_ascend.attention.utils import (
@@ -69,7 +68,6 @@ from vllm_ascend.utils import npu_stream_switch
 
 _PACKED_CONV_WEIGHT_NAME = "ascend_conv1d_weight"
 _GDN_BA_STREAM: torch.npu.Stream | None = None
-_FUSE_QUANT_BA = ascend_envs.VLLM_ASCEND_EXPERIMENTAL_GDN_QUANT_BA
 
 
 def _gdn_ba_stream() -> torch.npu.Stream:
@@ -109,13 +107,6 @@ def _project_gdn_inputs(
         qkvz, _ = layer.in_proj_qkvz(hidden_states)
         ba, _ = layer.in_proj_ba(hidden_states)
         return qkvz, ba
-
-    if not packed and _FUSE_QUANT_BA:
-        from vllm_ascend.ops.triton.fla.gdn_quant_ba import try_gdn_quant_ba
-
-        fused = try_gdn_quant_ba(layer, hidden_states)
-        if fused is not None:
-            return fused
 
     main_stream = torch.npu.current_stream()
     ba_stream = _gdn_ba_stream()
