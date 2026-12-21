@@ -25,8 +25,6 @@ can change those choices and affect accuracy.
   Support for additional quantization schemes is planned. All offloaded layers
   must share the same expert layout. Supported load formats are `auto`,
   `safetensors`, and `pt`.
-- Use eager execution or decode-only graphs with compilation mode `NONE`
-  and graph mode `FULL_DECODE_ONLY`. Piecewise and mixed graphs are unsupported.
 - If you reuse an existing launch command, check for [incompatible options](#incompatible-options).
 - Speculative decoding is optional. Expert offload supports checkpoint-native
   DeepSeek V4 DSpark and GLM-5.3-Flash MTP with eager drafting and fixed
@@ -34,30 +32,22 @@ can change those choices and affect accuracy.
 
 ## Feature Usage
 
-This example serves **DeepSeek-V4-Flash** on one Ascend 950 NPU. It uses
-DSpark to draft five tokens per step and an ACL graph to verify them on the
-target model. Expert offload preserves native routing. The optional lossy
-DSpark expert pool is disabled.
+This example serves **DeepSeek-V4-Flash** on one Ascend 950 NPU with
+DSpark, native expert routing, and up to two concurrent requests.
 
 ### Environment Preparation
 
-Use the [DeepSeek-V4-Flash installation instructions](../../tutorials/models/DeepSeek-V4-Flash.md#4-installation)
-to prepare a matching vLLM and vLLM Ascend environment for this release
-({{ vllm_ascend_version }}). Download the
-[DeepSeek-V4-Flash-0731 checkpoint](../../tutorials/models/DeepSeek-V4-Flash.md#31-model-weight)
-to a local directory. Allow enough host RAM for all routed expert weights
-and temporary allocations during loading.
+Follow the [DeepSeek-V4-Flash installation instructions](../../tutorials/models/DeepSeek-V4-Flash.md#4-installation)
+for vLLM Ascend {{ vllm_ascend_version }} and download the
+[DeepSeek-V4-Flash-0731 checkpoint](../../tutorials/models/DeepSeek-V4-Flash.md#31-model-weight).
+Allow enough host RAM for all routed expert weights and temporary allocations
+during loading.
 
 ### Usage Example
 
-Set `MODEL` to the checkpoint directory and select one visible NPU.
-The DeepSeek-V4-Flash-0731 checkpoint includes the DSpark draft weights.
-When you omit `model` from `--speculative-config`, DSpark uses the same
-checkpoint as the target model.
-
-The example serves up to two concurrent requests with 84 resident expert slots per
-layer. If you [adjust the slot count](#tuning-suggestions) or change concurrency,
-check the [graph capture sizes](#graph-capture-sizes) as well.
+Set `MODEL` to the local checkpoint directory and select one NPU.
+DeepSeek-V4-Flash-0731 includes the DSpark draft weights, so DSpark uses
+the target checkpoint when you omit `model` from `--speculative-config`.
 
 ```bash
 export MODEL=/path/to/DeepSeek-V4-Flash-0731
@@ -79,34 +69,9 @@ vllm serve "$MODEL" \
     --additional-config '{"expert_offload_config":{"enabled":true,"num_device_experts":84}}'
 ```
 
+- `--compilation-config '{"mode":"NONE","cudagraph_mode":"FULL_DECODE_ONLY"}'` disables compilation and enables full graph replay for decode. Expert offload skips graph capture if `padded_tokens × top_k` exceeds `num_device_experts` in any layer. With DSpark 5, two requests verify `2 × (5 + 1) = 12` tokens. At `top_k=6`, the graph requires `12 × 6 = 72` slots per layer, within the configured 84.
 - `--max-model-len 131072` sets a 128K context limit per request. For example, a 120K prompt leaves up to 8K tokens for output. To run two full-length requests, check the startup log for a `Maximum concurrency` estimate of at least `2.0x` at 131,072 tokens per request. If KV cache capacity is insufficient, lower the context limit or reduce the number of resident experts.
 - `--enable-prefix-caching` lets requests reuse cached KV blocks for identical prompt prefixes, reducing prefill work on a cache hit.
-
-### Graph Capture Sizes and Expert Capacity {: #graph-capture-sizes }
-
-Expert offload requires `"mode":"NONE"` to disable model compilation.
-`"cudagraph_mode":"FULL_DECODE_ONLY"` still enables graph replay for target
-model decoding. Keep `"enforce_eager":true` inside `--speculative-config` so
-only the draft model runs eagerly.
-
-vLLM selects graph sizes automatically. With five draft tokens and one
-anchor per request, a full verification step uses six tokens per request.
-Each offloaded layer must satisfy `padded_tokens × top_k <= num_device_experts`.
-
-DeepSeek-V4-Flash selects six routed experts per token. The runtime checks
-the worst case before capture, counting padding and assuming that every
-token selects a different set of experts with no overlap. It removes
-oversized graphs from both capture and dispatch.
-
-| Requests in a full verification step | Graph size (tokens) | Slots needed per layer | With 84 slots |
-| --- | --- | --- | --- |
-| 1 | 6 | 6 × 6 = 36 | Eligible |
-| 2 | 12 | 12 × 6 = 72 | Eligible |
-| 3 | 18 | 18 × 6 = 108 | Filtered out |
-
-With 84 slots, the 6-token and 12-token graphs fit. Increasing
-`--max-num-seqs` to 3 alone cannot enable the 18-token graph. Each layer
-would need at least 108 slots.
 
 ### Verifying the Feature
 
@@ -212,7 +177,7 @@ deployment, check the following settings before starting the server.
 ### Why does the target model run eagerly?
 
 Remove the top-level `--enforce-eager` flag if present. If verification
-steps still run eagerly, check the [slot requirement](#graph-capture-sizes)
+steps still run eagerly, check the [slot requirement](#usage-example)
 for the batch. Reduce concurrency or increase `num_device_experts` if
 memory permits.
 
