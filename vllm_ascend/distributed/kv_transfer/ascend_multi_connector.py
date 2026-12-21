@@ -423,37 +423,27 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
                 num_external_tokens if needs_full_blocks else 0,
             )
 
-    def get_num_new_matched_tokens(
-        self,
-        request: "Request",
-        num_computed_tokens: int,
-    ) -> tuple[int | None, bool]:
-        # A target-only child cannot initialize the skipped draft context.
+    def _preempted_provider(self, request_id: str) -> int | None:
+        # Only the recompute connector can restore its unhashed partial block.
+        for index, child in enumerate(self._connectors):
+            check = getattr(child, "has_preempted_request", None)
+            if check and check(request_id):
+                return index
+        return None
+
+    def get_num_new_matched_tokens(self, request: "Request", num_computed_tokens: int) -> tuple[int | None, bool]:
         if getattr(self, "_requires_full_dspark_prompt", False):
             return 0, False
-        provider_index = getattr(self, "_dspark_prefix_provider_index", None)
-        if provider_index is not None:
-            tokens, load_async = self._connectors[provider_index].get_num_new_matched_tokens(
-                request, num_computed_tokens
-            )
+        provider = getattr(self, "_dspark_prefix_provider_index", None)
+        index = provider if provider is not None else self._preempted_provider(request.request_id)
+        if index is not None:
+            tokens, load_async = self._connectors[index].get_num_new_matched_tokens(request, num_computed_tokens)
             if tokens is not None and tokens > 0:
-                self._requests_to_connector[request.request_id] = provider_index
-            return tokens, load_async
-
-        # Recompute offload may contain an unhashed partial block that other
-        # prefix-cache connectors cannot restore. Give its request state
-        # priority regardless of connector ordering.
-        for i, connector in enumerate(self._connectors):
-            has_preempted_request = getattr(connector, "has_preempted_request", None)
-            if has_preempted_request is None or not has_preempted_request(request.request_id):
-                continue
-            tokens, load_async = connector.get_num_new_matched_tokens(request, num_computed_tokens)
+                self._requests_to_connector[request.request_id] = index
+            if provider is not None or tokens:
+                return tokens, load_async
             if tokens is None:
                 return None, False
-            if tokens > 0:
-                self._requests_to_connector[request.request_id] = i
-                return tokens, load_async
-            break
 
         result = super().get_num_new_matched_tokens(request, num_computed_tokens)
         if result[0] is not None and result[0] > 0:
@@ -470,9 +460,7 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
             return None
         provider = getattr(self, "_dspark_prefix_provider_index", None)
         children = self._connectors if provider is None else [self._connectors[provider]]
-        if provider is None and any(
-            check(request.request_id) for child in children if (check := getattr(child, "has_preempted_request", None))
-        ):
+        if provider is None and self._preempted_provider(request.request_id) is not None:
             return None
         limits = []
         for child in children:

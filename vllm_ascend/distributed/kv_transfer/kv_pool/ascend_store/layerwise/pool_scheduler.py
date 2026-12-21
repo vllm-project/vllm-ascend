@@ -72,9 +72,7 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         if self.layerwise_offload and not getattr(
             vllm_config.scheduler_config.get_scheduler_cls(), "supports_layerwise_offload_prefix", False
         ):
-            raise ValueError(
-                "Layerwise shared-buffer offload requires a scheduler that coordinates local prefix recovery. "
-            )
+            raise ValueError("Offload requires a scheduler that coordinates local prefix recovery")
         self.block_key_hybrid = self.use_block_key_layerwise and self.use_hybrid
         self._single_group_mooncake_producer = (
             backend_name == "mooncake"
