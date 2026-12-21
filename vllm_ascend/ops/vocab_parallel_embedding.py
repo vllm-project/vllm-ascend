@@ -104,34 +104,21 @@ class VocabParallelPlan:
 
 
 def _embedding_tp_decode_only() -> bool:
-    """Resolve whether this engine never runs serving prefill.
+    """True when this engine never runs serving prefill.
 
-    PD deployments already declare the role in kv-transfer-config, so the
-    default derives from it: a pure consumer (kv_consumer without
-    kv_producer) is a decode instance and may run the decode-ceiling span.
-    Producers, dual-role and aggregate engines keep the prefill-budget
-    capacity - prefill batches scale with max_num_batched_tokens and would
-    trip the overflow guard (ValueError). The
-    VLLM_ASCEND_EMBEDDING_TP_DECODE_ONLY env overrides explicitly in both
-    directions ("1"/"true"/"yes" forces decode-only, "0"/"false"/"no"
-    forces the prefill-budget span) for deployments whose role config does
-    not match their workload. Must resolve identically on every rank of
-    the exchange group (deployment-wide role/env) and stay static across
-    steps -> graph-safe.
+    Defaults to the PD role (pure kv_consumer); the
+    VLLM_ASCEND_EMBEDDING_TP_DECODE_ONLY env overrides in both
+    directions. Must resolve identically on every rank of the exchange
+    group and stay static across steps (graph-safe).
     """
     override = os.getenv("VLLM_ASCEND_EMBEDDING_TP_DECODE_ONLY", "").strip().lower()
     if override in ("1", "true", "yes"):
         return True
     if override in ("0", "false", "no"):
         return False
-    # Same predicate as the codebase's existing kv_role checks (the
-    # is_decode_consumer helper, platform.py, recompute_scheduler): a pure
-    # consumer only - "kv_both" engines also run prefill and must keep the
-    # prefill-budget span.
+    # Pure consumer only: "kv_both" engines also run prefill.
     kv_cfg = get_current_vllm_config().kv_transfer_config
     return kv_cfg is not None and kv_cfg.kv_role == "kv_consumer"
-
-
 
 
 def _resolve_vocab_parallel_plan(
@@ -270,20 +257,10 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
             )
             self.embedding_tp_capacity = self.embedding_tp_max_capacity
             if _embedding_tp_decode_only():
-                # Decode-only engine: the span is the smallest shape the
-                # whole exchange group can predict without communicating -
-                # the decode ceiling (potential_max_tokens). Every serving
-                # step runs it, eager or baked at graph capture, and idle
-                # DP shards join it via capacity-sized dummy calls
-                # (model_states default.py). Startup forwards above it -
-                # the kernel-warmup prefill (num_seqs x (query_len + 1),
-                # vllm warmup.py) and capture workspace dummies - are eager
-                # and group-uniform (one RPC stream per step), so the
-                # exchange stretches to them for that call only, bounded by
-                # the boot ceiling below: a misdeclared engine that actually
-                # runs serving prefill fails loud at its first real chunk
-                # instead of stretching per-shard sizes that would
-                # desynchronize the collective.
+                # Static span = decode ceiling: the one shape every rank -
+                # including idle DP shards joining via capacity-sized dummy
+                # calls - can predict without communicating. Graph replay
+                # bakes it; boot-only oversize stretches (see the guard).
                 cfg = get_current_vllm_config()
                 spec_cfg = cfg.speculative_config
                 spec = getattr(spec_cfg, "num_speculative_tokens", 0) if spec_cfg is not None else 0
@@ -460,23 +437,18 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
                 if num_tokens_padded is not None:
                     exchange_tokens = num_tokens_padded
         if num_tokens > exchange_tokens:
-            # Decode-only engines: boot-phase forwards above the static
-            # span run eager and identical on every rank of the exchange
-            # group, so stretch to the local token count for that call.
-            # Engines that may run prefill keep the fail-fast contract -
-            # their batches scale with max_num_batched_tokens and an
-            # overflow would mean a real bug, not a startup phase.
+            # Boot-only oversize is group-uniform, so a decode-only engine
+            # stretches for that call; a prefill-capable engine's oversize
+            # is a real bug, not a startup phase.
             if not _embedding_tp_decode_only():
                 raise ValueError(
                     f"embedding exchange span {exchange_tokens} must cover {num_tokens} tokens "
                     f"and fit the static capacity {capacity}."
                 )
             if num_tokens > self.embedding_tp_boot_ceiling:
-                # Oversize beyond the startup shapes on a decode-only
-                # declaration means the engine is actually running serving
-                # prefill (misdeclared) or a draft-model context pass:
-                # per-shard batches would stretch to different sizes and
-                # desynchronize the collective. Refuse loudly instead.
+                # Above the startup shapes on a decode-only declaration =
+                # misdeclared prefill: per-shard stretches would desync the
+                # collective. Refuse loudly.
                 raise ValueError(
                     f"embedding exchange span {exchange_tokens} got a forward of {num_tokens} "
                     f"tokens above the decode-only startup ceiling "
