@@ -377,6 +377,16 @@ be booleans, and each field is range checked at startup.
 | `replica_search_beam_size` | `64` | 1–128 | Maximum unique replica-count candidates kept after each search stage. |
 | `placement_search_backtrack_limit` | `32` | 0–64 | Maximum feasible-branch reversals while constrained LPT places one candidate. `0` disables them. |
 
+On a single node, a positive `rank_transfer_limit` lets STAIR exchange
+experts between ranks and reassign spare replicas within the transfer
+budget. When the limit is smaller than the number of expert slots per
+rank, STAIR uses only these incremental changes. The global search
+settings (`load_risk_quantile`, `replica_search_*`, and
+`placement_search_backtrack_limit`) do not affect this path. With a
+larger limit that covers all slots, STAIR also tries up to eight global
+placement candidates. Multi-node groups and the default limit of `-1`
+continue to use global placement.
+
 Example:
 
 ```bash
