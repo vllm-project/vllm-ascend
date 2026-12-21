@@ -59,7 +59,6 @@ def test_fa3_scheduler_registration_completes_before_runtime(fa3, monkeypatch, d
     # A different device must complete its own registration.
     fa3._initialize_fa3_scheduler(NS(type="npu", index=1), specs, 128)
     assert scheduler.call_count == 2 and sync.call_count == 4
-    # Different tilings share one barrier, but a new group needs its own even on a cache hit.
     fa3._initialize_fa3_scheduler(device, specs, 256)
     assert fa3.dist.barrier.call_count == 2
     fa3.get_tp_group.return_value.device_group = Mock()

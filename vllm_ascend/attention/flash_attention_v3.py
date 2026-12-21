@@ -142,9 +142,6 @@ _FA3_TP_DEVICES: WeakKeyDictionary[dist.ProcessGroup, set[int]] = WeakKeyDiction
 
 
 def _ensure_fa3_tp_communicator(device: torch.device) -> None:
-    # HCCL initializes its communicator lazily. On A2, issuing the first FA3
-    # AICPU tiling before a device collective can cause ComputeFAMetadataV3
-    # to fail with 0x2a during capture or inference (#25395).
     if not (dist.is_available() and dist.is_initialized() and model_parallel_is_initialized()):
         return
     tp_group = get_tp_group()
@@ -165,8 +162,7 @@ def _initialize_fa3_scheduler(device: torch.device, scheduler_specs: set[tuple],
     Registration belongs to the FA3 backend, irrespective of the model or
     speculative method. The constructor owns config and device eligibility.
     """
-    # A new TP group can reuse a cached tiling. Conversely, target and draft
-    # tilings can differ while sharing a single communicator.
+    # Initialize HCCL before FA3 tiling to avoid AICPU error 0x2a on A2 (#25395).
     _ensure_fa3_tp_communicator(device)
     key = (device.index, frozenset(scheduler_specs), block_size)
     if key in _FA3_WARMUP_KEYS:
