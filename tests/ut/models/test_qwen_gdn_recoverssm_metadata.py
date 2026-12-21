@@ -127,6 +127,7 @@ def test_build_forces_active_decodes_onto_recoverssm_path(monkeypatch):
 
     follower = AscendGDNRecoverSSMMetadataBuilder.__new__(AscendGDNRecoverSSMMetadataBuilder)
     follower._checkpoint_indices = torch.zeros(3, dtype=torch.int32)
+    follower.spec_query_start_loc = torch.full((4,), -1, dtype=torch.int32)
     follower.mamba_aligned_state_indices = torch.tensor([[31], [41]], dtype=torch.int32)
     context = object()
     monkeypatch.setattr(follower, "_get_context", Mock(return_value=context))
@@ -134,6 +135,18 @@ def test_build_forces_active_decodes_onto_recoverssm_path(monkeypatch):
     writes = []
     reused = follower.reuse_recover_decode(result, table, writes)
     GDNGraphStateUpdater().apply(writes)
+    offsets = follower.spec_query_start_loc[:3]
+    assert offsets.tolist() == [0, 1, 2]
+    for actual in (
+        reused.spec_query_start_loc,
+        reused.recoverssm_commit.query_start_loc,
+        reused.spec_decode_metadata.spec_causal_conv1d.query_start_loc,
+    ):
+        assert actual.data_ptr() == offsets.data_ptr()
+    # An independently built step can change the leader's offsets while the
+    # follower graph continues to read its captured input.
+    result.spec_query_start_loc.fill_(0)
+    assert offsets.tolist() == [0, 1, 2]
     assert reused.recoverssm_context is context
     assert reused.recoverssm_commit.block_table is table
     assert reused.recoverssm_commit.state_indices.tolist() == [[31], [41]]

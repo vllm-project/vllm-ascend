@@ -141,16 +141,27 @@ class AscendGDNRecoverSSMMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         assert source is not None and source.size(1) == 1
         writes.append((source, dest, leader.num_spec_decodes, rows, self._SPEC_GRAPH_PAD_SLOT_ID, None))
         states = dest[:rows]
+        # A graph may capture this group on a shared build and replay it after
+        # an independent build, or vice versa. Both paths must publish query
+        # offsets at the same group-owned address.
+        offsets = self.spec_query_start_loc[: leader.spec_query_start_loc.numel()]
+        offsets.copy_(leader.spec_query_start_loc)
         result = copy(leader)
+        result.spec_query_start_loc = offsets
         result.spec_state_indices_tensor = states
         result.recoverssm_context = self._get_context()
-        result.recoverssm_commit = replace(commit, state_indices=states, block_table=block_table)
+        result.recoverssm_commit = replace(
+            commit, state_indices=states, query_start_loc=offsets, block_table=block_table
+        )
         spec = getattr(leader, "spec_decode_metadata", None)
         if spec is not None:
             conv = spec.spec_causal_conv1d
             conv_rows = conv.query_start_loc.size(0) - 1
             result.spec_decode_metadata = replace(
-                spec, spec_causal_conv1d=replace(conv, cache_indices=states[:conv_rows, 0])
+                spec,
+                spec_causal_conv1d=replace(
+                    conv, query_start_loc=offsets[: conv_rows + 1], cache_indices=states[:conv_rows, 0]
+                ),
             )
         return result
 
