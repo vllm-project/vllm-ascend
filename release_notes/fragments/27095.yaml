@@ -1,0 +1,2 @@
+type: performance
+summary: "Skip redundant FIA graph-task updates in EncoderAclGraph when replay signatures are unchanged."
