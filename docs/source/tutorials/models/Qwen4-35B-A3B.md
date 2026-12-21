@@ -425,7 +425,7 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
     export VLLM_USE_V2_MODEL_RUNNER=1
     export VLLM_KV_CACHE_LAYOUT=BLHNC
     export PYTORCH_NPU_ALLOC_CONF=pinned_mem_register:True
-    export VLLM_ENGINE_READY_TIMEOUT_S=2400
+    export VLLM_ENGINE_READY_TIMEOUT_S=4800
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
     export LD_LIBRARY_PATH="$(python -c 'import mooncake; print(next(iter(mooncake.__path__)))'):${LD_LIBRARY_PATH:-}"
 
@@ -1002,7 +1002,7 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
     export VLLM_USE_V2_MODEL_RUNNER=1
     export VLLM_KV_CACHE_LAYOUT=BLHNC
     export PYTORCH_NPU_ALLOC_CONF=pinned_mem_register:True
-    export VLLM_ENGINE_READY_TIMEOUT_S=2400
+    export VLLM_ENGINE_READY_TIMEOUT_S=4800
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
     export LD_LIBRARY_PATH="$(python -c 'import memcache_hybrid, memfabric_hybrid, mooncake, pathlib; print(":".join([str(pathlib.Path(next(iter(memcache_hybrid.__path__))) / "lib"), str(pathlib.Path(next(iter(memfabric_hybrid.__path__))) / "lib"), str(next(iter(mooncake.__path__)))]))'):${LD_LIBRARY_PATH:-}"
 
