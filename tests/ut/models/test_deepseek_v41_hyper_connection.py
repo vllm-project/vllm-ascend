@@ -30,7 +30,6 @@ def _layer(layer_cls=DeepseekV41DecoderLayer) -> DeepseekV41DecoderLayer:
     layer.hc_eps = 1e-6
     layer.use_deepgemm_mega_mhc = False
     layer.use_hc_post_pre_norm = False
-    layer.use_rms_norm_cast = True
     layer.engram = None
     layer.use_sequence_parallel = False
     return layer
@@ -95,7 +94,6 @@ def _cross_layer_fixture(layer_type, idx):
     layer.layer_idx = idx
     layer.use_deepgemm_mega_mhc = True
     layer.use_hc_post_pre_norm = False
-    layer.use_rms_norm_cast = False
     layer.engram = None
     layer.hc_mult = 4
     layer.hidden_size = 1024
@@ -374,8 +372,7 @@ def test_v41_forward_threads_pre_mix_through_fused_hc_pre():
     layer.hc_post = MagicMock(side_effect=lambda _x, residual, _post, _comb: residual)
 
     input_ids = torch.tensor([11, 22])
-    with patch.object(deepseek_v41_module.DeviceOperator, "rms_norm_cast", return_value=None):
-        output, next_pre = layer.forward(torch.arange(2), hidden_states, incoming_pre, input_ids=input_ids)
+    output, next_pre = layer.forward(torch.arange(2), hidden_states, incoming_pre, input_ids=input_ids)
 
     assert output is hidden_states
     assert next_pre is ffn_pre
@@ -386,7 +383,7 @@ def test_v41_forward_threads_pre_mix_through_fused_hc_pre():
     assert layer.mlp.call_args.args[0] is normalized
     assert layer.mlp.call_args.kwargs["input_ids"] is input_ids
     assert layer.mlp.call_args.kwargs["already_sequence_parallel"] is False
-    torch.testing.assert_close(layer.mlp.call_args.kwargs["hidden_states_fp32"], normalized.float())
+    assert layer.mlp.call_args.kwargs["hidden_states_fp32"] is None
 
 
 @pytest.mark.parametrize("o_proj_owns_rs", [False, True], ids=["decoder_rs", "o_proj_mmrs"])
@@ -418,8 +415,7 @@ def test_v41_forward_gathers_attention_and_keeps_moe_sharded(monkeypatch, o_proj
     monkeypatch.setattr(deepseek_v41_module, "sp_all_gather", all_gather)
     monkeypatch.setattr(deepseek_v41_module, "sp_reduce_scatter", reduce_scatter)
 
-    with patch.object(deepseek_v41_module.DeviceOperator, "rms_norm_cast", return_value=None):
-        layer.forward(torch.arange(4), hidden_states, pre, input_ids=torch.tensor([1, 2]))
+    layer.forward(torch.arange(4), hidden_states, pre, input_ids=torch.tensor([1, 2]))
 
     all_gather.assert_called_once_with(collapsed)
     torch.testing.assert_close(layer.self_attn.call_args.args[1], gathered)
@@ -430,37 +426,6 @@ def test_v41_forward_gathers_attention_and_keeps_moe_sharded(monkeypatch, o_proj
         torch.testing.assert_close(reduce_scatter.call_args.args[0], gathered)
     assert layer.hc_post.call_args_list[0].args[0] is attn_shard
     assert layer.mlp.call_args.kwargs["already_sequence_parallel"] is True
-
-
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-def test_v41_rms_norm_cast_preserves_rounded_routing_input(dtype):
-    layer = _layer()
-    x = torch.randn(2, 8, dtype=dtype)
-    normalized = torch.randn_like(x)
-    normalized_fp32 = normalized.float()
-    norm = MagicMock(return_value=normalized, bias_loaded=False)
-    norm.weight = torch.ones(8, dtype=dtype)
-    norm.variance_epsilon = 1e-6
-    layer.post_attention_layernorm = norm
-
-    with (
-        patch("vllm_ascend.utils.enable_custom_op", return_value=True),
-        patch("vllm_ascend.device.device_op.get_current_hardware_profile") as profile,
-        patch.object(
-            torch.ops._C_ascend,
-            "npu_rms_norm_cast",
-            create=True,
-            return_value=(normalized, normalized_fp32),
-        ) as op,
-    ):
-        profile.return_value.supports.return_value = True
-        actual, actual_fp32 = layer.rms_norm_cast(x)
-
-    assert actual is normalized
-    torch.testing.assert_close(actual_fp32, normalized.float(), rtol=0, atol=0)
-    op.assert_called_once_with(x, norm.weight, norm.variance_epsilon)
-    assert actual_fp32 is normalized_fp32
-    norm.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -490,8 +455,6 @@ def test_v41_hc_post_pre_norm_requires_supported_checkpoint(monkeypatch, hc_mult
     monkeypatch.setattr(deepseek_v41_module, "enable_custom_op", lambda: True)
     profile = SimpleNamespace(supports=lambda _: True)
     monkeypatch.setattr(deepseek_v41_module, "get_current_hardware_profile", lambda: profile)
-    ascend_config = SimpleNamespace(ascend_compilation_config=SimpleNamespace(fuse_mhc=True))
-    monkeypatch.setattr(deepseek_v41_module, "get_ascend_config", lambda: ascend_config)
     monkeypatch.setattr(torch.ops._C_ascend, "npu_hc_post_pre_norm", MagicMock(), raising=False)
 
     layer = DeepseekV41DecoderLayer(runtime, "model.layers.0", config=config)
@@ -501,7 +464,8 @@ def test_v41_hc_post_pre_norm_requires_supported_checkpoint(monkeypatch, hc_mult
 
 @pytest.mark.parametrize("use_sequence_parallel", [False, True])
 @pytest.mark.parametrize("draft_layer", [False, True])
-def test_v41_forward_uses_fused_attention_to_ffn_boundary(monkeypatch, use_sequence_parallel, draft_layer):
+@pytest.mark.parametrize("needs_fp32", [False, True])
+def test_v41_forward_uses_fused_attention_to_ffn_boundary(monkeypatch, use_sequence_parallel, draft_layer, needs_fp32):
     from vllm_ascend.models.deepseek_v41.dspark import DeepseekV41DSparkDecoderLayer
 
     layer = _layer(DeepseekV41DSparkDecoderLayer if draft_layer else DeepseekV41DecoderLayer)
@@ -516,7 +480,7 @@ def test_v41_forward_uses_fused_attention_to_ffn_boundary(monkeypatch, use_seque
     attn_comb, ffn_comb = torch.empty(2, 4, 4), torch.empty(2, 4, 4)
     new_residual = torch.empty_like(residual)
     y = torch.empty_like(hidden)
-    y_fp32 = torch.empty_like(y, dtype=torch.float32)
+    y_fp32 = torch.empty_like(y, dtype=torch.float32) if needs_fp32 else None
     moe_output = torch.empty_like(y)
     layer.hc_attn_fn = torch.empty(24, 4 * hidden_size)
     layer.hc_attn_scale = torch.empty(3)
@@ -530,9 +494,8 @@ def test_v41_forward_uses_fused_attention_to_ffn_boundary(monkeypatch, use_seque
         weight=torch.empty(hidden_size, dtype=torch.bfloat16), variance_epsilon=1e-20, bias_loaded=False
     )
     layer.self_attn = MagicMock(return_value=attention_output)
-    layer.mlp = MagicMock(return_value=moe_output)
+    layer.mlp = MagicMock(return_value=moe_output, needs_fp32_router_input=needs_fp32)
     layer.hc_post = MagicMock(return_value=new_residual)
-    layer.rms_norm_cast = MagicMock()
     monkeypatch.setattr(deepseek_v41_module, "sp_all_gather", lambda x: x)
     reduce_scatter = MagicMock(return_value=sharded_output)
     monkeypatch.setattr(deepseek_v41_module, "sp_reduce_scatter", reduce_scatter)
@@ -566,19 +529,29 @@ def test_v41_forward_uses_fused_attention_to_ffn_boundary(monkeypatch, use_seque
         hc_eps=1e-6,
         hc_norm_eps=1e-6,
         ffn_norm_eps=1e-20,
-        return_fp32=True,
+        return_fp32=needs_fp32,
     )
-    layer.rms_norm_cast.assert_not_called()
     layer.mlp.assert_called_once_with(
         y, input_ids=None, hidden_states_fp32=y_fp32, already_sequence_parallel=use_sequence_parallel
     )
     layer.hc_post.assert_called_once_with(moe_output, new_residual, ffn_post, ffn_comb)
 
 
-@pytest.mark.parametrize("fuse_mhc", [False, True])
-def test_v41_ffn_preserves_loaded_norm_bias_for_experts_and_router(fuse_mhc):
+@pytest.mark.parametrize("fused_path", [False, True])
+@pytest.mark.parametrize(
+    ("internal", "weight_dtype", "precast", "needs_fp32"),
+    [
+        (False, torch.bfloat16, False, False),
+        (False, torch.float32, False, True),
+        (True, torch.bfloat16, True, True),
+        (True, torch.float32, False, False),
+    ],
+)
+def test_v41_ffn_preserves_loaded_norm_bias_for_experts_and_router(
+    fused_path, internal, weight_dtype, precast, needs_fp32
+):
     layer = _layer()
-    layer.use_hc_post_pre_norm = fuse_mhc
+    layer.use_hc_post_pre_norm = fused_path
     hidden_size = 5120
     x = torch.ones(2, hidden_size, dtype=torch.bfloat16)
     residual = torch.ones(2, 4, hidden_size, dtype=torch.bfloat16)
@@ -604,8 +577,12 @@ def test_v41_ffn_preserves_loaded_norm_bias_for_experts_and_router(fuse_mhc):
     torch.nn.Module.__init__(moe)
     moe.is_sequence_parallel = False
     moe.tp_size = 1
-    moe.gate = MagicMock(weight=torch.ones(1, hidden_size), side_effect=lambda activation: activation)
-    moe.experts = MagicMock(is_internal_router=False, return_value=x)
+    moe.gate = MagicMock(spec=torch.nn.Linear, side_effect=lambda activation: activation)
+    moe.gate.weight = torch.ones(1, hidden_size, dtype=weight_dtype)
+    if precast:
+        moe.gate.weight_fp32 = moe.gate.weight.float()
+    moe.experts = MagicMock(is_internal_router=internal, return_value=x)
+    assert moe.needs_fp32_router_input is needs_fp32
     layer.mlp = moe
 
     with (
@@ -622,10 +599,16 @@ def test_v41_ffn_preserves_loaded_norm_bias_for_experts_and_router(fuse_mhc):
     expected = (x.float() + bias).to(torch.bfloat16)
     moe.experts.assert_called_once()
     torch.testing.assert_close(moe.experts.call_args.kwargs["hidden_states"], expected, rtol=0, atol=0)
-    moe.gate.assert_called_once()
-    torch.testing.assert_close(moe.gate.call_args.args[0], expected.float(), rtol=0, atol=0)
+    if internal:
+        moe.gate.assert_not_called()
+        router_input = moe.experts.call_args.kwargs["router_logits"]
+    else:
+        moe.gate.assert_called_once()
+        router_input = moe.gate.call_args.args[0]
+    expected_input = expected.float() if fused_path and needs_fp32 else expected
+    torch.testing.assert_close(router_input, expected_input, rtol=0, atol=0)
     cast.assert_not_called()
-    if fuse_mhc:
+    if fused_path:
         fused.assert_called_once()
         assert fused.call_args.kwargs["return_fp32"] is False
         norm.assert_not_called()
@@ -634,41 +617,13 @@ def test_v41_ffn_preserves_loaded_norm_bias_for_experts_and_router(fuse_mhc):
         norm.assert_called_once_with(x)
 
 
-@pytest.mark.parametrize("num_tokens", [0, 36, 37])
-@pytest.mark.parametrize(
-    ("route", "limited"),
-    [
-        ("plain", False),
-        ("draft", True),
-        ("eager_verify", True),
-        ("eager_prefill", False),
-        ("eager_decode", False),
-        ("full_graph", True),
-        ("piecewise_graph", True),
-    ],
-)
-def test_v41_dspark_cross_layer_token_limit(monkeypatch, num_tokens, route, limited):
+@pytest.mark.parametrize("num_tokens", [0, 36, 37, 90, 128, 129, 256])
+@pytest.mark.parametrize("draft_layer", [False, True])
+def test_v41_cross_layer_fusion_independent_of_token_count(num_tokens, draft_layer):
     from vllm_ascend.models.deepseek_v41.dspark import DeepseekV41DSparkDecoderLayer
 
-    layer = _layer(DeepseekV41DSparkDecoderLayer if route == "draft" else DeepseekV41DecoderLayer)
+    layer = _layer(DeepseekV41DSparkDecoderLayer if draft_layer else DeepseekV41DecoderLayer)
     layer.use_hc_post_pre_norm = True
-    layer._uses_dspark = route != "plain"
-    layer.self_attn = SimpleNamespace(v41_impl=SimpleNamespace(swa_prefix="swa"))
-    num_decodes, num_decode_tokens = {
-        "eager_verify": (6, 36),
-        "eager_decode": (36, 36),
-    }.get(route, (0, 0))
-    graph_mode = {
-        "full_graph": CUDAGraphMode.FULL,
-        "piecewise_graph": CUDAGraphMode.PIECEWISE,
-    }.get(route, CUDAGraphMode.NONE)
-    context = SimpleNamespace(
-        cudagraph_runtime_mode=graph_mode,
-        attn_metadata={"swa": SimpleNamespace(num_decodes=num_decodes, num_decode_tokens=num_decode_tokens)},
-    )
-    monkeypatch.setattr(deepseek_v41_module, "is_forward_context_available", lambda: True)
-    monkeypatch.setattr(deepseek_v41_module, "get_forward_context", lambda: context)
-
     x = torch.zeros(num_tokens, 5120, dtype=torch.bfloat16)
     residual = x.unsqueeze(1).repeat(1, 4, 1)
     post = pre_mix = torch.zeros(num_tokens, 4)
@@ -691,7 +646,7 @@ def test_v41_dspark_cross_layer_token_limit(monkeypatch, num_tokens, route, limi
         prepared = layer._try_fuse_attention_input(x, residual, MHCMixes(pre=pre_mix, post=post, comb=comb), state)
 
     assert state.attention_qkv is None
-    if num_tokens == 0 or (limited and num_tokens > 36):
+    if num_tokens == 0:
         assert prepared is None
         fused.assert_not_called()
     else:

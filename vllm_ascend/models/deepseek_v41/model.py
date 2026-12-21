@@ -418,6 +418,13 @@ class DeepseekV41MoE(nn.Module):
             image_token_mask,
         )
 
+    @property
+    def needs_fp32_router_input(self) -> bool:
+        # The internal runner only consumes a pre-cast activation with a pre-cast gate.
+        if self.experts.is_internal_router:
+            return hasattr(self.gate, "weight_fp32")
+        return self.gate.weight.dtype == torch.float32
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -428,8 +435,7 @@ class DeepseekV41MoE(nn.Module):
     ) -> torch.Tensor:
         num_tokens, hidden_dim = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_dim)
-        # GateLinear uses the BF16 activation for BF16 weights.
-        if hidden_states_fp32 is not None and self.gate.weight.dtype == torch.float32:
+        if hidden_states_fp32 is not None and self.needs_fp32_router_input:
             hidden_states_fp32 = hidden_states_fp32.view(-1, hidden_dim)
         else:
             hidden_states_fp32 = None
@@ -1180,7 +1186,6 @@ class DeepseekV41DecoderLayer(nn.Module):
 
     _HC_POST_PRE_NORM_HC_MULT = 4
     _HC_POST_PRE_NORM_HIDDEN_SIZE = 5120
-    _DSPARK_CROSS_LAYER_MAX_ROWS = 36
     attention_cls = DeepseekV41Attention
     _supports_draft_hc_post_pre_norm = False
 
@@ -1243,20 +1248,15 @@ class DeepseekV41DecoderLayer(nn.Module):
         self.hc_mult = hc_mult = config.hc_mult
         self.hc_sinkhorn_iters = config.hc_sinkhorn_iters
         self.hc_eps = config.hc_eps
-        hardware_profile = get_current_hardware_profile()
-        self.use_rms_norm_cast = hardware_profile.supports(HardwareCapability.RMS_NORM_CAST)
         self.use_hc_post_pre_norm = (
             (not is_draft_layer or self._supports_draft_hc_post_pre_norm)
             and config.hc_mult == self._HC_POST_PRE_NORM_HC_MULT
             and config.hidden_size == self._HC_POST_PRE_NORM_HIDDEN_SIZE
             and config.hc_sinkhorn_iters >= 1
-            and get_ascend_config().ascend_compilation_config.fuse_mhc
-            and hardware_profile.supports(HardwareCapability.HC_POST_PRE_NORM)
+            and get_current_hardware_profile().supports(HardwareCapability.HC_POST_PRE_NORM)
             and enable_custom_op()
             and hasattr(torch.ops._C_ascend, "npu_hc_post_pre_norm")
         )
-        speculative_config = vllm_config.speculative_config
-        self._uses_dspark = speculative_config is not None and speculative_config.use_dspark()
         mix_hc = (2 + hc_mult) * hc_mult
         hc_dim = hc_mult * config.hidden_size
         self.hc_attn_fn = nn.Parameter(torch.empty(mix_hc, hc_dim, dtype=torch.float32))
@@ -1320,39 +1320,12 @@ class DeepseekV41DecoderLayer(nn.Module):
             comb.unsqueeze(0),
         ).squeeze(0)
 
-    def rms_norm_cast(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Normalize once and provide the exact FP32 routing input."""
-        norm = self.post_attention_layernorm
-        if not getattr(norm, "bias_loaded", False):
-            outputs = DeviceOperator.rms_norm_cast(hidden_states, norm.weight, norm.variance_epsilon)
-            if outputs is not None:
-                return outputs
-        normalized = norm(hidden_states)
-        return normalized, normalized.float()
-
     def _supports_hc_post_pre_norm(self, x, residual, norm):
         return (
             self.use_hc_post_pre_norm
             and x.shape[0] > 0
             and x.dtype == residual.dtype == norm.weight.dtype == torch.bfloat16
         )
-
-    def _dspark_cross_layer_exceeds_row_limit(self, x):
-        if x.shape[0] <= self._DSPARK_CROSS_LAYER_MAX_ROWS:
-            return False
-        if self._supports_draft_hc_post_pre_norm:
-            return True
-        if not self._uses_dspark or not is_forward_context_available():
-            return False
-
-        context = get_forward_context()
-        # A captured graph can serve different requests at the same padded shape.
-        if context.cudagraph_runtime_mode != CUDAGraphMode.NONE:
-            return True
-        if isinstance(context.attn_metadata, dict):
-            swa = context.attn_metadata.get(self.self_attn.v41_impl.swa_prefix)
-            return swa is not None and swa.num_decode_tokens > swa.num_decodes
-        return False
 
     def _supports_deepgemm_mega_mhc(self, x, residual, norm):
         return self.use_deepgemm_mega_mhc and x.dtype == residual.dtype == norm.weight.dtype == torch.bfloat16
@@ -1402,6 +1375,7 @@ class DeepseekV41DecoderLayer(nn.Module):
                     return residual, x, MHCMixes(pre=pre, post=post, comb=comb)
             residual, x, post, comb, pre = mega_mhc(*args)
         elif self._supports_hc_post_pre_norm(x, residual, norm):
+            needs_fp32 = self.mlp.needs_fp32_router_input
             bias_loaded = getattr(norm, "bias_loaded", False)
             x, x_fp32, residual, post, comb, pre = torch.ops._C_ascend.npu_hc_post_pre_norm(
                 x,
@@ -1417,21 +1391,19 @@ class DeepseekV41DecoderLayer(nn.Module):
                 hc_eps=self.hc_eps,
                 hc_norm_eps=self.norm_eps,
                 ffn_norm_eps=norm.variance_epsilon,
-                return_fp32=not bias_loaded,
+                return_fp32=needs_fp32 and not bias_loaded,
             )
             if bias_loaded:
                 # Match AscendRMSNorm's BF16 bias addition before widening for routing.
                 x.add_(norm.bias)
-                x_fp32 = x.float()
+                if needs_fp32:
+                    x_fp32 = x.float()
         else:
             residual = self.hc_post(x, residual, attn_mixes.post, attn_mixes.comb)
             x, post, comb, pre = self.hc_pre(
                 residual, self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base, attn_mixes.pre
             )
-            if self.use_rms_norm_cast:
-                x, x_fp32 = self.rms_norm_cast(x)
-            else:
-                x = norm(x)
+            x = norm(x)
         x = self.mlp(
             x,
             input_ids=input_ids,
@@ -1464,7 +1436,7 @@ class DeepseekV41DecoderLayer(nn.Module):
                 mhc_state.attention_qkv = (activation, scale)
             else:
                 residual, x, post, comb, pre = mega_mhc(*args)
-        elif self._supports_hc_post_pre_norm(x, residual, norm) and not self._dspark_cross_layer_exceeds_row_limit(x):
+        elif self._supports_hc_post_pre_norm(x, residual, norm):
             x, _, residual, post, comb, pre = torch.ops._C_ascend.npu_hc_post_pre_norm(
                 x,
                 residual,
