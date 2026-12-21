@@ -1,4 +1,4 @@
-# Full checkpoint: no layer overrides or dummy weights.
+# Serving follows GLM5.2.md, ordinary A3 PD (full GLM-5.3 W8A8C8 checkpoint).
 test_name: "GLM-5.3-W8A8C8-A3-ALL-COMBINED"
 model: "Eco-Tech/GLM-5.3-w8a8c8"
 num_nodes: 4
@@ -85,6 +85,7 @@ env_common: &env_common
 env_prefill: &env_prefill
   <<: *env_common
   HCCL_BUFFSIZE: "512"
+  VLLM_ENGINE_READY_TIMEOUT_S: "3600"
   VLLM_PP_LAYER_PARTITION: "41,37"
   VLLM_USE_FASTOKENS: "1"
   # Required for the benchmark cache reset API.
@@ -146,11 +147,11 @@ templates:
       - --compilation-config
       - '{"cudagraph_mode": "FULL_DECODE_ONLY"}'
       - --additional-config
-      - '{"scheduler_config": {"recompute_scheduler_enable": true}, "enable_fused_mc2": 2, "enable_shared_expert_dp": true}'
+      - '{"scheduler_config": {"recompute_scheduler_enable": true}, "enable_fused_mc2": 3, "enable_shared_expert_dp": true}'
       - --speculative-config
-      - '{"num_speculative_tokens": 5, "method": "mtp", "enforce_eager": true}'
+      - '{"num_speculative_tokens": 5, "method": "mtp", "enforce_eager": false}'
       - --kv-transfer-config
-      - '{"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_consumer", "kv_port": "30200", "kv_connector_extra_config": {"use_ascend_direct": true}}'
+      - '{"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_consumer", "kv_port": "30200"}'
 
   - node_index: 1
     envs:
@@ -203,11 +204,11 @@ templates:
       - --compilation-config
       - '{"cudagraph_mode": "FULL_DECODE_ONLY"}'
       - --additional-config
-      - '{"scheduler_config": {"recompute_scheduler_enable": true}, "enable_fused_mc2": 2, "enable_shared_expert_dp": true}'
+      - '{"scheduler_config": {"recompute_scheduler_enable": true}, "enable_fused_mc2": 3, "enable_shared_expert_dp": true}'
       - --speculative-config
-      - '{"num_speculative_tokens": 5, "method": "mtp", "enforce_eager": true}'
+      - '{"num_speculative_tokens": 5, "method": "mtp", "enforce_eager": false}'
       - --kv-transfer-config
-      - '{"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_consumer", "kv_port": "30200", "kv_connector_extra_config": {"use_ascend_direct": true}}'
+      - '{"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_consumer", "kv_port": "30200"}'
 
   - node_index: 2
     envs:
@@ -257,7 +258,6 @@ templates:
       - glm47
       - --reasoning-parser
       - glm47
-      - --enforce-eager
       - --kv-cache-dtype
       - int8
       - --attention_config.indexer_kv_dtype
@@ -265,15 +265,20 @@ templates:
       - --max-num-batched-tokens
       - '16384'
       - --gpu-memory-utilization
-      - '0.92'
+      - '0.88'
       - --api-server-count
       - '1'
+      - --compilation-config
+      - '{"cudagraph_mode": "FULL_AND_PIECEWISE"}'
+      - --enable-eplb
+      - --eplb-config
+      - '{"num_redundant_experts": 32, "window_size": 200, "step_interval": 200, "use_async": true, "policy": "stair"}'
       - --additional-config
-      - '{"enable_fused_mc2": 2, "enable_flashcomm1": true, "enable_shared_expert_dp": true}'
+      - '{"enable_fused_mc2": 3, "eplb_config": {"load_collection_phase": "prefill"}}'
       - --speculative-config
       - '{"num_speculative_tokens": 1, "method": "mtp", "enforce_eager": true}'
       - --kv-transfer-config
-      - '{"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_producer", "kv_port": "30000", "kv_connector_extra_config": {"use_ascend_direct": true}}'
+      - '{"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_producer", "kv_port": "30000"}'
 
   - node_index: 3
     envs:
@@ -323,7 +328,6 @@ templates:
       - glm47
       - --reasoning-parser
       - glm47
-      - --enforce-eager
       - --kv-cache-dtype
       - int8
       - --attention_config.indexer_kv_dtype
@@ -331,13 +335,18 @@ templates:
       - --max-num-batched-tokens
       - '16384'
       - --gpu-memory-utilization
-      - '0.92'
+      - '0.88'
+      - --compilation-config
+      - '{"cudagraph_mode": "FULL_AND_PIECEWISE"}'
+      - --enable-eplb
+      - --eplb-config
+      - '{"num_redundant_experts": 32, "window_size": 200, "step_interval": 200, "use_async": true, "policy": "stair"}'
       - --additional-config
-      - '{"enable_fused_mc2": 2, "enable_flashcomm1": true, "enable_shared_expert_dp": true}'
+      - '{"enable_fused_mc2": 3, "eplb_config": {"load_collection_phase": "prefill"}}'
       - --speculative-config
       - '{"num_speculative_tokens": 1, "method": "mtp", "enforce_eager": true}'
       - --kv-transfer-config
-      - '{"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_producer", "kv_port": "30000", "kv_connector_extra_config": {"use_ascend_direct": true}}'
+      - '{"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_producer", "kv_port": "30000"}'
       # Headless PP workers must not receive --api-server-count.
       - --headless
 

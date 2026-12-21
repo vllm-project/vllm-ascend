@@ -1,4 +1,4 @@
-# Serving: GLM5.3-Flash.md ordinary A3 PD, PR #23368 at 5fa7ec2b9f83.
+# Serving follows GLM5.3-Flash.md, ordinary A3 PD (full W8A8 checkpoint).
 # Two A3 hosts (16 logical devices each): P DP1/TP1/PCP16, D DP16/TP1.
 # Each throughput baseline is the lower full-run measurement for that phase
 # from Nightly runs 45960404038 and 46093654568. The pass threshold is 95%.
@@ -120,7 +120,7 @@ templates:
   - --speculative-config
   - '{"num_speculative_tokens": 5, "method": "deepseek_mtp", "enforce_eager": false}'
   - --additional-config
-  - '{"enable_shared_expert_dp": true,"enable_fused_mc2":2}'
+  - '{"enable_fused_mc2":2}'
   - --kv-transfer-config
   - '{"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_producer", "engine_id": "0", "kv_port": "36680"}'
 - node_index: 1
@@ -183,11 +183,10 @@ templates:
       "scheduler_config": {
         "recompute_scheduler_enable": true
       },
-      "enable_shared_expert_dp": true,
-      "enable_flashcomm1": false,
       "enable_fused_mc2": 2,
       "finegrained_tp_config": {
         "qkv_iproj_tensor_parallel_size": 8,
+        "lmhead_tensor_parallel_size": 4,
         "oproj_tensor_parallel_size": 1
       },
       "ascend_compilation_config": {
