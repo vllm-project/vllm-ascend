@@ -5,9 +5,10 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, call, patch
 
 import pytest
+from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.core.sched.request_queue import SchedulingPolicy
 from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.engine import EngineCoreOutput, EngineCoreOutputs
+from vllm.v1.engine import EngineCoreOutput, EngineCoreOutputs, FinishReason
 from vllm.v1.request import RequestStatus
 
 from tests.ut.core.test_dyntra_lb_scheduler import create_dyntra_lb_scheduler, make_dyntra_test_config
@@ -399,6 +400,109 @@ def test_first_request_preserves_ascend_speculative_padding_without_cached_token
 
     assert output.num_scheduled_tokens[request.request_id] == 3
     assert output.scheduled_spec_decode_tokens[request.request_id] == [-1, -1]
+
+
+def _graph_tail_scheduler(tp_config, *, max_model_len=14, scheduler_cls=RecomputeScheduler):
+    config = make_dyntra_test_config()
+    config.kv_transfer_config = None
+    scheduler = create_dyntra_lb_scheduler(config, scheduler_cls=scheduler_cls)
+    scheduler.max_model_len = max_model_len
+    scheduler.vllm_config.compilation_config.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
+    scheduler.num_spec_tokens = scheduler.num_lookahead_tokens = 3
+    scheduler.dynamic_sd_lookup = None
+    tp_config.oproj_tensor_parallel_size = 2
+    return scheduler
+
+
+def test_graph_tail_only_fails_short_request_and_keeps_next_request(_finegrained_tp_config):
+    scheduler = _graph_tail_scheduler(_finegrained_tp_config)
+    short = create_request(request_id=1, num_tokens=10)
+    fits = create_request(request_id=2, num_tokens=9)
+    short.client_index = 2
+    for request in (short, fits):
+        scheduler.add_request(request)
+    scheduler.update_from_output(scheduler.schedule(), create_model_runner_output([short, fits]))
+    for request in (short, fits):
+        request.spec_token_ids = [1, 2, 3]
+
+    step = scheduler.schedule()
+    assert step.num_scheduled_tokens == {fits.request_id: 4}
+    assert step.finished_req_ids == {short.request_id}
+    assert short.status == RequestStatus.FINISHED_ERROR
+    assert short.request_id not in scheduler.requests
+    assert scheduler.running == [fits]
+    outputs = scheduler.update_from_output(step, create_model_runner_output([fits]))
+    assert outputs[0].outputs[0].request_id == fits.request_id
+    (error,) = outputs[2].outputs
+    assert error.request_id == short.request_id
+    assert error.finish_reason == FinishReason.ERROR
+    assert error.new_token_ids == []
+    assert error.error.code == "finegrained_tp_decode_length"
+    assert "num_computed_tokens=10" in error.error.message
+
+
+def test_graph_tail_first_step_returns_error_even_with_empty_batch(_finegrained_tp_config):
+    scheduler = _graph_tail_scheduler(_finegrained_tp_config, max_model_len=4)
+    request = create_request(request_id=1, num_tokens=1)
+    scheduler.add_request(request)
+    step = scheduler.schedule()
+    assert not step.num_scheduled_tokens
+    assert not scheduler.waiting
+    assert step.finished_req_ids == {request.request_id}
+    outputs = scheduler.update_from_output(step, create_model_runner_output([]))
+    assert outputs[0].outputs[0].finish_reason == FinishReason.ERROR
+    assert not scheduler.schedule().graph_errors
+
+
+def test_graph_tail_waits_for_pending_verification(_finegrained_tp_config):
+    scheduler = _graph_tail_scheduler(_finegrained_tp_config)
+    request = create_request(request_id=1, num_tokens=10)
+    scheduler.add_request(request)
+    first = scheduler.schedule()
+    assert request.num_in_flight_tokens
+    pending = scheduler.schedule()
+    assert not pending.graph_errors and not pending.num_scheduled_tokens
+    assert request in scheduler.running
+    scheduler.update_from_output(first, create_model_runner_output([request]))
+    scheduler.update_from_output(pending, create_model_runner_output([]))
+    assert scheduler.schedule().finished_req_ids == {request.request_id}
+
+
+def test_graph_tail_async_draft_rejection_restores_room(_finegrained_tp_config):
+    scheduler = _graph_tail_scheduler(_finegrained_tp_config, scheduler_cls=AsyncRecomputeScheduler)
+    request = create_request(request_id=1, num_tokens=6)
+    scheduler.add_request(request)
+    scheduler.update_from_output(scheduler.schedule(), create_model_runner_output([request]))
+    verification = scheduler.schedule()
+    assert verification.num_scheduled_tokens == {request.request_id: 4}
+    assert request.num_computed_tokens == 10
+    pending = scheduler.schedule()
+    assert not pending.graph_errors and not pending.num_scheduled_tokens
+    # Only the sampled token is returned, so all three drafts are rejected.
+    scheduler.update_from_output(verification, create_model_runner_output([request]))
+    scheduler.update_from_output(pending, create_model_runner_output([]))
+    assert request.num_computed_tokens == 7
+    assert scheduler.schedule().num_scheduled_tokens == {request.request_id: 4}
+
+
+@pytest.mark.parametrize("case", ["no_tp", "mixed_graph", "dynamic", "adaptive"])
+def test_graph_tail_preserves_other_modes(_finegrained_tp_config, case):
+    scheduler = _graph_tail_scheduler(_finegrained_tp_config, max_model_len=4)
+    if case == "no_tp":
+        _finegrained_tp_config.oproj_tensor_parallel_size = 1
+    elif case == "mixed_graph":
+        scheduler.vllm_config.compilation_config.cudagraph_mode = CUDAGraphMode.FULL_AND_PIECEWISE
+    elif case == "dynamic":
+        scheduler.dynamic_sd_lookup = [0, 2]
+    else:
+        scheduler.vllm_config.speculative_config = SimpleNamespace(
+            enable_adaptive_verification=True, max_num_new_slots_for_drafting=3
+        )
+    request = create_request(request_id=1, num_tokens=1)
+    scheduler.add_request(request)
+    step = scheduler.schedule()
+    assert not step.graph_errors
+    assert step.num_scheduled_tokens == {request.request_id: 1}
 
 
 def _make_mm_recompute_scheduler():

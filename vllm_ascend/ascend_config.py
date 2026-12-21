@@ -1810,6 +1810,7 @@ class SchedulerConfig:
     enable_balance_scheduling: bool = False
     recompute_scheduler_enable: bool = False
     pp_microbatch_min_tokens: int = Field(default=4096, ge=0)
+    pd_max_prompt_tokens: int | None = Field(default=None, gt=0)
     short_request_first_config: ShortRequestFirstConfig = dataclasses.field(default_factory=ShortRequestFirstConfig)
     batch_job_sched_config: BatchJobSchedConfig = dataclasses.field(default_factory=BatchJobSchedConfig)
     dyntra_lb_config: DyntraLBConfig = dataclasses.field(default_factory=DyntraLBConfig)

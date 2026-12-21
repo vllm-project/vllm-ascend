@@ -23,8 +23,10 @@ from dataclasses import dataclass, fields
 from typing import Any
 
 from vllm.config import SchedulerConfig, VllmConfig
+from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorMetadata
 from vllm.logger import logger
+from vllm.outputs import RequestError
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.interface import PauseState
@@ -94,6 +96,7 @@ class RecomputeReqInfo:
 @dataclass
 class RecomputeSchedulerOutput(SchedulerOutput):
     recomputed_reqs: list[RecomputeReqInfo] | None = None
+    graph_errors: list[tuple[int, EngineCoreOutput]] | None = None
 
 
 class RecomputeScheduler(Scheduler):
@@ -205,6 +208,35 @@ class RecomputeScheduler(Scheduler):
             request.client_index,
         )
 
+    def _requires_fixed_decode_graph(self) -> bool:
+        spec = self.vllm_config.speculative_config
+        return (
+            self.num_spec_tokens > 0
+            and self.num_sampled_tokens_per_step == 1
+            and self.dynamic_sd_lookup is None
+            and not (spec and spec.enable_adaptive_verification)
+            and self.vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
+            and get_ascend_config().finegrained_tp_config.requires_graph(self.vllm_config)
+        )
+
+    def _finish_graph_tail(self, request: Request, num_computed_tokens: int) -> tuple[int, EngineCoreOutput]:
+        message = (
+            f"Fine-grained TP requires a fixed decode graph with {1 + self.num_spec_tokens} tokens per request. "
+            f"Only {self.max_model_len - num_computed_tokens - self.num_sampled_tokens_per_step} input slots "
+            f"remain after reserving the sampled token (max_model_len={self.max_model_len}, "
+            f"num_computed_tokens={num_computed_tokens})."
+        )
+        logger.error("Ending request %s: %s", request.request_id, message)
+        self.finish_requests(request.request_id, RequestStatus.FINISHED_ERROR)
+        return request.client_index, EngineCoreOutput(
+            request_id=request.request_id,
+            new_token_ids=[],
+            finish_reason=FinishReason.ERROR,
+            error=RequestError(code="finegrained_tp_decode_length", message=message),
+            events=request.take_events(),
+            trace_headers=request.trace_headers,
+        )
+
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         self.current_step += 1
         # NOTE(woosuk) on the scheduling algorithm:
@@ -230,6 +262,7 @@ class RecomputeScheduler(Scheduler):
         ):
             iteration_details = IterationDetails()
         self._recomputed_reqs: list[RecomputeReqInfo] = []
+        graph_errors: list[tuple[int, EngineCoreOutput]] = []
 
         self._apply_load_balance_modifications()
 
@@ -320,10 +353,21 @@ class RecomputeScheduler(Scheduler):
 
             # Make sure the input position does not exceed the max model len.
             # This is necessary when using spec decoding.
-            num_new_tokens = min(
-                num_new_tokens,
-                self.max_model_len - request.num_computed_tokens - self.num_sampled_tokens_per_step,
-            )
+            remaining = self.max_model_len - request.num_computed_tokens - self.num_sampled_tokens_per_step
+            if (
+                remaining < 1 + self.num_spec_tokens
+                and not request.is_prefill_chunk
+                and self._requires_fixed_decode_graph()
+            ):
+                # An in-flight verification can reject drafts and restore enough room,
+                # or finish the request normally. Recheck after its output arrives.
+                if request.num_in_flight_tokens:
+                    req_index += 1
+                else:
+                    graph_errors.append(self._finish_graph_tail(request, request.num_computed_tokens))
+                    # finish_requests removed the current item from self.running.
+                continue
+            num_new_tokens = min(num_new_tokens, remaining)
 
             # Apply Mamba alignment before encoder caps.
             if self.need_mamba_block_aligned_split:
@@ -662,6 +706,10 @@ class RecomputeScheduler(Scheduler):
                                 break
                             num_new_tokens = padded_num_tokens
                             pad_spec_decode = True
+                        elif self._requires_fixed_decode_graph():
+                            # A new or resumed PD decode also needs a full first step.
+                            graph_errors.append(self._finish_graph_tail(request, num_computed_tokens))
+                            continue
 
                     threshold = self.scheduler_config.long_prefill_token_threshold
                     if 0 < threshold < num_new_tokens:
@@ -982,6 +1030,7 @@ class RecomputeScheduler(Scheduler):
             new_block_ids_to_zero=self._get_new_block_ids_to_zero(),
             num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
             recomputed_reqs=self._recomputed_reqs or None,
+            graph_errors=graph_errors or None,
             has_sync_kv_loads=has_sync_kv_loads,
             kv_connector_block_state=kv_connector_block_state,
         )
@@ -1022,6 +1071,8 @@ class RecomputeScheduler(Scheduler):
             scheduler_output,
             model_runner_output,
         )
+        for client_index, error_output in getattr(scheduler_output, "graph_errors", None) or ():
+            outputs.setdefault(client_index, EngineCoreOutputs()).outputs.append(error_output)
         recomputed_by_client: dict[int, list[EngineCoreOutput]] = {}
         for req_info in getattr(scheduler_output, "recomputed_reqs", None) or []:
             logger.warning(
