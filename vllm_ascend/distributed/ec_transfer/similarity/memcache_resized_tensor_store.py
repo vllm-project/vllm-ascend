@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import math
 from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from threading import Lock
@@ -23,6 +24,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_b
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import BufferDescriptor, MemoryLocation
 
 from .similarity_cache_config import (
+    DEFAULT_DATA_RANGE,
     DEFAULT_RESIZED_IMAGE_RECV_BUFFER_SIZE,
     MAX_RESIZED_IMAGE_RECV_BUFFER_SIZE,
     MAX_RESIZED_IMAGE_TRANSFER_SIZE,
@@ -69,6 +71,8 @@ class MemcacheResizedTensorStore(CacheStore):
         merge_size: int,
         model_id: str,
         recv_buffer_size: int = DEFAULT_RESIZED_IMAGE_RECV_BUFFER_SIZE,
+        *,
+        ssim_data_range: float = DEFAULT_DATA_RANGE,
     ) -> None:
         if isinstance(recv_buffer_size, bool) or not isinstance(recv_buffer_size, int):
             raise ValueError("recv_buffer_size must be an integer")
@@ -79,9 +83,15 @@ class MemcacheResizedTensorStore(CacheStore):
                 f"{MAX_RESIZED_IMAGE_RECV_BUFFER_SIZE} bytes, got "
                 f"{recv_buffer_size}"
             )
+        if isinstance(ssim_data_range, bool) or not isinstance(ssim_data_range, (int, float)):
+            raise ValueError("ssim_data_range must be a number")
+        ssim_data_range = float(ssim_data_range)
+        if not math.isfinite(ssim_data_range) or ssim_data_range <= 0:
+            raise ValueError("ssim_data_range must be finite and greater than 0")
         self._backend = backend
         self._model_identifier = quote(model_id, safe=".-_")
         self._recv_buffer_size = recv_buffer_size
+        self._ssim_data_range = ssim_data_range
         self._recv_buffer: torch.Tensor | None = None
         self._recv_buffer_registered = False
         self._merge_size = merge_size
@@ -465,7 +475,11 @@ class MemcacheResizedTensorStore(CacheStore):
         )
         if candidate_gray is None:
             return None
-        score = ssim_score(current_gray_plane, candidate_gray)
+        score = ssim_score(
+            current_gray_plane,
+            candidate_gray,
+            data_range=self._ssim_data_range,
+        )
         if score is None:
             return None
         return score, candidate_mm_hash
