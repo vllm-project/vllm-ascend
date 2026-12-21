@@ -358,6 +358,8 @@ Multi-node MP deployment uses vLLM data parallelism across nodes and tensor para
 
 Assume you have 2 Atlas 800I A2 nodes and want to deploy `Qwen3.5-397B-A17B-w8a8-mtp` across them. Replace `nic_name`, `local_ip`, and `node0_ip` with the actual network interface and IP addresses in your environment.
 
+If the engine readiness check times out while both A2 nodes are still loading weights, check `VLLM_ENGINE_READY_TIMEOUT_S` in the launch environment. Current vLLM waits for the initial engine messages without a deadline unless you set this variable. If you need a longer timeout, set it before starting vLLM on both nodes, for example `export VLLM_ENGINE_READY_TIMEOUT_S=3600` for one hour.
+
 Run the following script on node 0.
 
 ```shell
