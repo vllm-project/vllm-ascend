@@ -14,11 +14,6 @@ namespace fe = hisparse::fe;
 // storage sizes again here before indexing a request or persistent row.
 bool LoadBatch(CpuKernelContext &ctx, fe::Batch &batch)
 {
-    const auto stage = ctx.GetAttr("stage");
-    if (!stage || stage->GetInt() < fe::kFull || stage->GetInt() > fe::kCommitAndSample) {
-        return false;
-    }
-
     Tensor *inputs[11];
     for (uint32_t i = 0; i < 11; ++i) {
         inputs[i] = ctx.Input(i);
@@ -58,7 +53,7 @@ bool LoadBatch(CpuKernelContext &ctx, fe::Batch &batch)
 
     auto ints = [&](int i) { return static_cast<int32_t *>(inputs[i]->GetData()); };
     batch = {static_cast<int>(rows), static_cast<int>(poolRows), static_cast<int>(pitch),
-             static_cast<int>(depth), static_cast<int>(stage->GetInt()), ints(0),
+             static_cast<int>(depth), ints(0),
              static_cast<const uint16_t *>(inputs[1]->GetData()), ints(2), ints(3), ints(4),
              ints(5), ints(6), ints(7), ints(8), ints(9), ints(10)};
     return true;

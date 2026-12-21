@@ -9,7 +9,7 @@
  */
 
 /*!
- * \file hisparse_fused_quant_lightning_indexer_manage_service_cube.h
+ * \file qlih_service_cube.h
  * \brief C8 cube service: int8 QK Mmad followed by the on-chip fp16 head
  * reduction Mmad (quant_lightning_indexer arch22 two-mma structure, ported
  * from the in-repo fused_li_manage_c8 template). Per-head scores stay on
@@ -20,16 +20,16 @@
  * whole tile, ProcessWs loops the s1 rows of the tile, and one multi-row
  * nz2nd fixpipe writes all of them (repeat = 128/gSize per tile).
  */
-#ifndef HISPARSE_FUSED_QUANT_LIGHTNING_INDEXER_MANAGE_SERVICE_CUBE_H
-#define HISPARSE_FUSED_QUANT_LIGHTNING_INDEXER_MANAGE_SERVICE_CUBE_H
+#ifndef VLLM_QLIH_ARCH22_SERVICE_CUBE_H
+#define VLLM_QLIH_ARCH22_SERVICE_CUBE_H
 
 #include "kernel_operator.h"
 #include "kernel_operator_list_tensor_intf.h"
 #include "kernel_tiling/kernel_tiling.h"
 #include "lib/matmul_intf.h"
 #include "lib/matrix/matmul/tiling.h"
-#include "hisparse_fused_quant_lightning_indexer_manage_common.h"
-#include "hisparse_fused_quant_lightning_indexer_manage_workspace.h"
+#include "qlih_common.h"
+#include "qlih_workspace.h"
 
 namespace LIMtpC8Kernel {
 using namespace LIMtpC8Common;
@@ -691,4 +691,4 @@ __aicore__ inline void LIMatmulMtpC8<LIT>::FreeEventID()
 }
 
 } // namespace LIMtpC8Kernel
-#endif // HISPARSE_FUSED_QUANT_LIGHTNING_INDEXER_MANAGE_SERVICE_CUBE_H
+#endif // VLLM_QLIH_ARCH22_SERVICE_CUBE_H

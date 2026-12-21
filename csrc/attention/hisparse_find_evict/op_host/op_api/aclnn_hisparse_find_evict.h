@@ -15,7 +15,7 @@ aclnnStatus aclnnHisparseFindEvictGetWorkspaceSize(
     const aclTensor *snapshot, const aclTensor *scoreKeys, const aclTensor *usedSlotBitmap,
     const aclTensor *missSrcIds, const aclTensor *missDstSlots, const aclTensor *missCounts,
     const aclTensor *cacheSlotsPool, const aclTensor *slotSrcPool, const aclTensor *rowState,
-    const aclTensor *evictSlots, const aclTensor *evictCounts, int64_t stage,
+    const aclTensor *evictSlots, const aclTensor *evictCounts,
     uint64_t *workspaceSize, aclOpExecutor **executor);
 
 __attribute__((visibility("default")))

@@ -15,20 +15,11 @@ struct HitSink {
     int kvBlock;
     int nullBlock;
     int first;
-    int stage;
 
     __aicore__ inline void Publish(const AscendC::LocalTensor<uint8_t> &arena,
                                    const AscendC::LocalTensor<int32_t> &ids, uint32_t row)
     {
         auto out = src + row * TOPK;
-        if (stage == 1) {
-            AscendC::GlobalTensor<int32_t> target;
-            target.SetGlobalBuffer(out);
-            SyncLocalPipe<AscendC::HardEvent::V_MTE3>(AscendC::HardEvent::V_MTE3);
-            AscendC::DataCopy(target, ids, TOPK);
-            SyncLocalPipe<AscendC::HardEvent::MTE3_V>(AscendC::HardEvent::MTE3_V);
-            return;
-        }
         // During publish, only the selected ids and the next QK tile are live.
         // This region fits between the streaming ids and the LD merge output.
         constexpr uint32_t begin = 136 * 1024;

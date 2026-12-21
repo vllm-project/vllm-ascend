@@ -6,11 +6,6 @@ endif()
 add_op_to_compiled_list()
 if ("ascend910_93" IN_LIST ASCEND_COMPUTE_UNIT)
     set(qlih_arch_flag -DVLLM_HISPARSE_QLIH_ARCH22=1)
-    # Stage the shared INT8 TopK headers for both source and binary packages.
-    set(hisparse_fused_quant_lightning_indexer_hit_depends
-        attention/hisparse_fused_quant_lightning_indexer_manage CACHE INTERNAL "QLIH arch22 dependencies")
-    set(hisparse_fused_quant_lightning_indexer_hit_apt_depends
-        ${hisparse_fused_quant_lightning_indexer_hit_depends} CACHE INTERNAL "QLIH arch22 kernel dependencies")
 endif()
 if (BUILD_OPEN_PROJECT)
     target_sources(op_host_aclnn PRIVATE hisparse_fused_quant_lightning_indexer_hit_def.cpp)
@@ -19,7 +14,7 @@ if (BUILD_OPEN_PROJECT)
     endif()
 endif()
 
-# Both mixed AI Core kernels use explicit synchronization, as does QLIM.
+# Both mixed AI Core kernels use explicit synchronization.
 add_ops_compile_options(
         OP_NAME HisparseFusedQuantLightningIndexerHit
         OPTIONS ${qlih_arch_flag} --cce-auto-sync=off

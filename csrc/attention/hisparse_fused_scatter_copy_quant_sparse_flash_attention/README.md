@@ -21,7 +21,7 @@
 
 | 参数名 | 输入/输出 | 数据类型 | 形状或含义 |
 |:---|:---:|:---:|:---|
-| `query` | 输入 | BF16 / FP16 | `[T, H, 576]`，包含 512 维压缩 Query 和 64 维 RoPE Query。 |
+| `query` | 输入 | BF16 / FP16 | 打包输入为 `[T, H, 576]`，分离输入为 `[T, H, 512]`。 |
 | `hbm_kv_bytes` | 原地读写 | INT8 字节视图 | `[HBM_BLOCKS, P, 1, 656]`，Resident 与 Hot 共用的 HBM 页池。 |
 | `dram_kv_bytes` | 输入 | INT8 字节视图 | `[DRAM_BLOCKS, P, 1, 656]`，设备可访问的映射 DRAM。 |
 | `resident_block_null_value` | 输入 | Python int | Resident 表使用的空页标记，须在 INT32 范围内。 |
@@ -39,10 +39,11 @@
 | `copy_counts` | 输入 | INT32 | `[B]`，每个请求搬运计划中的有效项数。 |
 | `scale_value` | 输入 | Python float | 注意力缩放系数，须可表示为有限的 FP32 值。 |
 | `attention_out` | 输出 | BF16 / FP16 | `[T, H, 512]`，数据类型与 Query 一致，由调用方预分配。 |
+| `query_rope` | 可选输入 | BF16 / FP16 | 分离输入时传入 `[T, H, 64]`，设备和类型与 `query` 一致。打包输入时省略或传 `None`。 |
 
-### A5 分离 Query 入口
+### Query 布局
 
-`torch.ops._C_ascend.hisparse_fused_scatter_copy_quant_sparse_flash_attention.split_query` 使用 BF16 的 `query[T, 64, 512]`，并在原参数末尾追加 `query_rope[T, 64, 64]`。两者的末维须连续，头维允许包含填充。内核直接把两段数据读入 L1，保留原有搬运计划和输出布局。此入口要求 `T <= 2048`、`B <= 128`、Resident 与 Hot 表宽不超过 8192、HBM 总行数不超过 INT32 上限，且缩放系数为正。其他布局仍使用打包入口。
+A3 和 A5 共用 `torch.ops._C_ascend.hisparse_fused_scatter_copy_quant_sparse_flash_attention`。分离输入时，将 `query_rope` 作为末尾参数传入。满足下述 A5 优化流水条件且两段 Query 的末维连续、头维步长不小于各自特征宽度且以字节计不超过 INT32 上限时，内核直接读取两段数据。其余分离输入由适配器拼接一次。已有的连续打包输入可直接使用。
 
 ## 约束说明
 
@@ -59,7 +60,7 @@ A5 优化流水要求同时满足 `query.dtype == BF16`、`H = 64`、`scale_valu
 
 **静态形状与布局**
 
-- `0 < B <= INT32_MAX / 16`、`0 < T <= 16 * B`，`H` 可取 1、2、4、8、16、32、64、128。`query` 为 `[T, H, 576]`，调用方预分配 `[T, H, 512]` 的 `attention_out`，且类型与 Query 相同。`scale_value` 转为 FP32 后须为有限值。
+- `0 < B <= INT32_MAX / 16`、`0 < T <= 16 * B`，`H` 可取 1、2、4、8、16、32、64、128。调用方预分配 `[T, H, 512]` 的 `attention_out`，且类型与 Query 相同。`scale_value` 转为 FP32 后须为有限值。
 - HBM 和 DRAM 均为 `[blocks, P, 1, 656]`，块数为正且须能用 `uint32` 表示。两侧共用页大小 `P`，取 1～4096 的二次幂。每 Token 依次存放 512 字节量化 latent、128 字节 BF16 RoPE 和 16 字节 FP32 反量化系数。
 - KV 最内维步长为 1，相邻 Token 步长为 656 字节，页间步长至少为 `P * 656` 字节。三张块表形状分别为 `[B, Ws]`、`[B, Wr]`、`[B, Wh]`，表宽均为正且不超过 `INT32_MAX`。各表列步长为 1，行步长至少等于自身表宽。
 - 请求级长度、填充标志和搬运计数为 `[B]`，逐 Query 缺失计数为 `[T]`。两张 TopK 表为 `[T, 1, 2048]`，两张搬运计划表为 `[B, 1, 32768]`。块表和其余元数据均为 INT32。除 KV、块表和分离 Query 允许上述步长外，其余张量须连续，所有张量须使用 Query 所在的 NPU 设备。

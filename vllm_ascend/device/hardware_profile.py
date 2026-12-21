@@ -360,7 +360,7 @@ class HardwareProfile:
     # Operator availability alone does not determine which model route to use.
     flash_attn_npu_3_models: frozenset[FlashAttentionNpu3Model] = frozenset()
 
-    # Indexer ABI for split HiSparse selection and eviction. None keeps QLIM.
+    # Indexer ABI for split HiSparse selection and eviction. None disables fused HiSparse.
     hisparse_qlih_dtype: Literal["int8", "fp8"] | None = None
 
     # A5 streams rank contributions across eight output rows per tile.

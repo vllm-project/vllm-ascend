@@ -9,11 +9,11 @@
  */
 
 /*!
- * \file hisparse_fused_quant_lightning_indexer_manage_common.h
+ * \file qlih_common.h
  * \brief
  */
-#ifndef HISPARSE_FUSED_QUANT_LIGHTNING_INDEXER_MANAGE_COMMON_H
-#define HISPARSE_FUSED_QUANT_LIGHTNING_INDEXER_MANAGE_COMMON_H
+#ifndef VLLM_QLIH_ARCH22_COMMON_H
+#define VLLM_QLIH_ARCH22_COMMON_H
 
 namespace LIMtpC8Common {
 
@@ -170,4 +170,4 @@ __aicore__ inline T CeilDiv(T num, T rnd)
 }
 } // namespace LIMtpC8Common
 
-#endif // HISPARSE_FUSED_QUANT_LIGHTNING_INDEXER_MANAGE_COMMON_H
+#endif // VLLM_QLIH_ARCH22_COMMON_H

@@ -16,10 +16,10 @@ static aclnnStatus HisparseFindEvict(
     const aclTensor *snapshot, const aclTensor *scoreKeys, const aclTensor *usedSlotBitmap,
     const aclTensor *missSrcIds, const aclTensor *missDstSlots, const aclTensor *missCounts,
     const aclTensor *cacheSlotsPool, const aclTensor *slotSrcPool, const aclTensor *rowState,
-    const aclTensor *evictSlots, const aclTensor *evictCounts, int64_t stage, aclOpExecutor *executor)
+    const aclTensor *evictSlots, const aclTensor *evictCounts, aclOpExecutor *executor)
 {
     L0_DFX(HisparseFindEvict, snapshot, scoreKeys, usedSlotBitmap, missSrcIds, missDstSlots,
-           missCounts, cacheSlotsPool, slotSrcPool, rowState, evictSlots, evictCounts, stage);
+           missCounts, cacheSlotsPool, slotSrcPool, rowState, evictSlots, evictCounts);
 
     // AI CPU serializes the original shape. Torch supplies flat allocation
     // sizes for storage, including for views of a larger backing tensor.
@@ -31,10 +31,10 @@ static aclnnStatus HisparseFindEvict(
     // The same buffers must reach the kernel in both lists. In particular, never
     // materialize a contiguous copy of the Pool or allocate temporary outputs.
     return ADD_TO_LAUNCHER_LIST_AICPU(
-        HisparseFindEvict, OP_ATTR_NAMES({"stage"}),
+        HisparseFindEvict, OP_ATTR_NAMES(),
         OP_INPUT(snapshot, scoreKeys, usedSlotBitmap, missSrcIds, missDstSlots, missCounts,
                  cacheSlotsPool, slotSrcPool, rowState, evictSlots, evictCounts),
-        OP_OUTPUT(cacheSlotsPool, slotSrcPool, rowState, evictSlots, evictCounts), OP_ATTR(stage));
+        OP_OUTPUT(cacheSlotsPool, slotSrcPool, rowState, evictSlots, evictCounts), OP_ATTR());
 }
 }  // namespace l0op
 
@@ -42,19 +42,16 @@ extern "C" aclnnStatus aclnnHisparseFindEvictGetWorkspaceSize(
     const aclTensor *snapshot, const aclTensor *scoreKeys, const aclTensor *usedSlotBitmap,
     const aclTensor *missSrcIds, const aclTensor *missDstSlots, const aclTensor *missCounts,
     const aclTensor *cacheSlotsPool, const aclTensor *slotSrcPool, const aclTensor *rowState,
-    const aclTensor *evictSlots, const aclTensor *evictCounts, int64_t stage,
+    const aclTensor *evictSlots, const aclTensor *evictCounts,
     uint64_t *workspaceSize, aclOpExecutor **executor)
 {
     if (!workspaceSize || !executor || !snapshot || !scoreKeys || !usedSlotBitmap || !missSrcIds ||
         !missDstSlots || !missCounts || !cacheSlotsPool || !slotSrcPool || !rowState || !evictSlots || !evictCounts) {
         return ACLNN_ERR_INNER_NULLPTR;
     }
-    if (stage < 0 || stage > 2) {
-        return ACLNN_ERR_PARAM_INVALID;
-    }
     L2_DFX_PHASE_1(aclnnHisparseFindEvict,
                    DFX_IN(snapshot, scoreKeys, usedSlotBitmap, missSrcIds, missDstSlots, missCounts,
-                          cacheSlotsPool, slotSrcPool, rowState, evictSlots, evictCounts, stage),
+                          cacheSlotsPool, slotSrcPool, rowState, evictSlots, evictCounts),
                    DFX_OUT(cacheSlotsPool, slotSrcPool, rowState, evictSlots, evictCounts));
     auto uniqueExecutor = CREATE_EXECUTOR();
     if (!uniqueExecutor.get()) {
@@ -62,7 +59,7 @@ extern "C" aclnnStatus aclnnHisparseFindEvictGetWorkspaceSize(
     }
     auto ret = l0op::HisparseFindEvict(snapshot, scoreKeys, usedSlotBitmap, missSrcIds, missDstSlots, missCounts,
                                      cacheSlotsPool, slotSrcPool, rowState, evictSlots, evictCounts,
-                                     stage, uniqueExecutor.get());
+                                     uniqueExecutor.get());
     if (ret != ACLNN_SUCCESS) {
         return ret;
     }

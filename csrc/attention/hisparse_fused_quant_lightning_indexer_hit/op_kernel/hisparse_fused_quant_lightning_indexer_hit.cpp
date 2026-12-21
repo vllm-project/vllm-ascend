@@ -56,7 +56,7 @@ public:
         arena = buffer.Get<uint8_t>();
         bool validBatch = ValidEnds(t, x.ends, valid);
         uint32_t active = validBatch ? valid : 0;
-        prefetch = t.hasReverse && !t.stage && active && active <= t.usedCoreNum &&
+        prefetch = t.hasReverse && active && active <= t.usedCoreNum &&
                    t.bitmapWords <= HOT_LIMIT / WARP;
         Request req;
         bool prepared = false;
@@ -126,7 +126,7 @@ public:
                     s.Assign(core, t.usedCoreNum, jobs);
                     Process(s, true);
                 }
-                if (!t.stage && groups == 1 && t.usedCoreNum >= 3U * active) {
+                if (groups == 1 && t.usedCoreNum >= 3U * active) {
                     const bool uniform = t.usedCoreNum % active == 0;
                     if (balanced) {
                         // Striped merges already use row-major lanes. Rotate
@@ -179,15 +179,15 @@ public:
         }
         // Capture can pad tokens independently of the request dimension.
         uint32_t end = active ? x.ends[active - 1] : 0;
-        if (!lane && end < t.totalQueryRows && !t.stage) ClearRange(end, t.totalQueryRows);
+        if (!lane && end < t.totalQueryRows) ClearRange(end, t.totalQueryRows);
         for (uint32_t b = lane; b < t.batchSize; b += 2 * t.usedCoreNum) {
             bool ok = b < active && (prepared || (Read(req, b) && req.OwnsRow(x.rows, active)));
-            if (!ok || t.stage) {
+            if (!ok) {
                 // Unbound requests share only the reserved scratch row.
                 bool unbound = b < active && t.poolEpochs && uint32_t(x.rows[b]) == t.poolSize - 1 &&
                     x.epochs[t.poolSize - 1] == -1;
                 int mode = !validBatch || (!ok && b < active && !unbound) ? -1 : 0;
-                if (!t.stage && b < active) ClearRange(b ? x.ends[b - 1] : 0, x.ends[b]);
+                if (b < active) ClearRange(b ? x.ends[b - 1] : 0, x.ends[b]);
                 asc_vf_call<Skip>(dim3(LANES), x.snap + b * 8, x.copyCounts + b, mode);
             } else {
                 if (!prepared) Configure(req, false);
@@ -227,7 +227,6 @@ private:
         sink.pages = (r.a + t.kvBlockSize - 1) / t.kvBlockSize;
         sink.nullBlock = t.nullBlock;
         sink.first = r.first;
-        sink.stage = t.stage;
     }
 
     __aicore__ inline void Process(Shard &s, bool merge, uint32_t row = 0)
@@ -454,8 +453,7 @@ extern "C" __global__ __aicore__ void hisparse_fused_quant_lightning_indexer_hit
         query, indexKeyDequantScale, indexKeyCache, indexBlockTable, scoreKeys, GetUserWorkspace(workspace));
 }
 #elif (__CCE_AICORE__ == 220) || defined(VLLM_HISPARSE_QLIH_ARCH22)
-#define HISPARSE_QLIH_ARCH22_KERNEL
-#include "qlih_arch22.h"
+#include "arch22/qlih_metadata.h"
 #include "qlih_arch22_kernel.h"
 
 extern "C" __global__ __aicore__ void hisparse_fused_quant_lightning_indexer_hit(
@@ -477,11 +475,6 @@ extern "C" __global__ __aicore__ void hisparse_fused_quant_lightning_indexer_hit
     (void)usedSlotBitmapOut;
     (void)slotSrcPool;
     auto user = GetUserWorkspace(workspace);
-    const HisparseFusedQuantLightningIndexerManageTilingData cfg{
-        data.batchSize, data.totalQueryRows, data.sourceCapacity, data.usedCoreNum,
-        HisparseLIMQuantConfig::CACHE_BLOCK_SIZE, data.maxBlockNumPerBatch, data.poolSize, data.indexHeads,
-        data.sourceCapacity, data.batchSize % data.usedCoreNum ? 1U : 2U, data.kvBlockSize,
-        data.nullBlock, data.residentBlocks, data.hotBlocks, data.keyStride, data.scaleStride};
     int active = *reinterpret_cast<__gm__ int32_t *>(numValidRows);
     const auto ends = qlih22::Ints(actualSeqLengthsQuery);
     bool valid = active >= 0 && uint32_t(active) <= data.batchSize;
@@ -489,17 +482,17 @@ extern "C" __global__ __aicore__ void hisparse_fused_quant_lightning_indexer_hit
     int last = 0;
     for (int b = 0; valid && b < active; ++b) {
         const int end = ends.GetValue(b);
-        valid = end >= last && end - last <= qlih22::kRoutes && uint32_t(end) <= cfg.tSize;
+        valid = end >= last && end - last <= qlih22::kRoutes && uint32_t(end) <= data.totalQueryRows;
         if (valid && end - last == qlih22::kRoutes) hasFour = true;
         last = end;
     }
     if (!valid) active = 0;
 
-    auto pairs0 = user + MtpC8Workspace::Pair0Offset(GetBlockNum(), cfg.n1Size);
-    // Match Arch22WorkspaceBytes. QLIM-only scratch pointers are unused.
-    auto routeCounts = user + MtpC8Workspace::Pair1Offset(GetBlockNum(), cfg.n1Size, cfg.bSize);
-    auto lengths = routeCounts + uint64_t(cfg.tSize) * MtpC8Workspace::ROUTE_COUNT_STRIDE * sizeof(int32_t);
-    const uint64_t stride = MtpC8Workspace::MetadataStride(cfg.bSize) * sizeof(int32_t);
+    // Match Arch22WorkspaceBytes in the host tiling code.
+    auto hitMaps = user + MtpC8Workspace::HitMapOffset(GetBlockNum(), data.indexHeads);
+    auto routeCounts = user + MtpC8Workspace::RouteCountOffset(GetBlockNum(), data.indexHeads, data.batchSize);
+    auto lengths = routeCounts + uint64_t(data.totalQueryRows) * MtpC8Workspace::ROUTE_COUNT_STRIDE * sizeof(int32_t);
+    const uint64_t stride = MtpC8Workspace::MetadataStride(data.batchSize) * sizeof(int32_t);
     auto capacity = lengths + stride;
     auto flags = capacity + stride;
     auto starts = flags + stride;
@@ -507,8 +500,8 @@ extern "C" __global__ __aicore__ void hisparse_fused_quant_lightning_indexer_hit
     if (active) {
         if ASCEND_IS_AIV {
             PrepareMetadata(residentBlockTable, hotBlockTable, actualSeqLengthsQuery, actualSeqLengthsKey,
-                            isFirstFill, reqPoolEntries, cacheSlotsPool, lengths, capacity, flags, starts, pages,
-                            &cfg, active, pipe, false);
+                            isFirstFill, reqPoolEntries, lengths, capacity, flags, starts, pages,
+                            &data, active, pipe);
             SyncAll();
             CrossCoreSetFlag<LIMtpC8Common::ConstInfo::FIA_SYNC_MODE2, PIPE_MTE3>(METADATA_READY);
         } else {
@@ -518,7 +511,7 @@ extern "C" __global__ __aicore__ void hisparse_fused_quant_lightning_indexer_hit
         op.Init(query, indexKeyCache, indexWeights, queryDequantScale, indexKeyDequantScale,
                 reqPoolEntries, cacheSlotsPool, actualSeqLengthsQuery, actualSeqLengthsKey,
                 lengths, starts, pages, flags, indexBlockTable, capacity, topkSrcIds, topkDstSlots,
-                nullptr, nullptr, scoreKeys, nullptr, routeCounts, user, &cfg, active, last, &pipe);
+                scoreKeys, routeCounts, user, &data, active, last, &pipe);
         op.Process();
     }
     if ASCEND_IS_AIV {
@@ -532,7 +525,7 @@ extern "C" __global__ __aicore__ void hisparse_fused_quant_lightning_indexer_hit
             Ints(cacheSlotsPool), Ints(reqEpochs), Ints(rowState), Ints(evictSlots), Ints(evictCounts),
             Ints(usedSlotBitmap), Ints(snapshot), Ints(topkSrcIds), Ints(topkDstSlots), Ints(topkMissCounts),
             Ints(missSrcIds), Ints(missDstSlots), Ints(missCounts), Ints(lengths), Ints(capacity),
-            Ints(flags), Ints(routeCounts), bitmap, Ints(pairs0)};
+            Ints(flags), Ints(routeCounts), bitmap, Ints(hitMaps)};
         planner.t = data;
         planner.Run(pipe, active, valid, hasFour);
     }

@@ -6,6 +6,7 @@
 #include <climits>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <torch/extension.h>
 #include <torch/library.h>
 #include "torch_npu/csrc/core/npu/NPUGuard.h"
@@ -26,8 +27,9 @@ inline constexpr int kArchitecture = 220;
     const at::Tensor& ends, const at::Tensor& lens, const at::Tensor& fill, \
     const at::Tensor& src, const at::Tensor& dst, const at::Tensor& qm, \
     const at::Tensor& cs, const at::Tensor& cd, const at::Tensor& cc, double scale, const at::Tensor& out
-#define VALUES q, hbm, dram, nullValue, source, resident, hot, ends, lens, fill, src, dst, qm, cs, cd, cc, scale, out
+#define VALUES(query) query, hbm, dram, nullValue, source, resident, hot, ends, lens, fill, src, dst, qm, cs, cd, cc, scale, out
 
+#ifdef VLLM_HISPARSE_COPY_SFA_PIPELINE
 inline bool FastLayout(const at::Tensor& q, const at::Tensor& hbm, const at::Tensor& ends,
                 const at::Tensor& resident, const at::Tensor& hot, double scale) {
     return static_cast<float>(scale) > 0 && q.scalar_type() == at::kBFloat16 && q.size(1) == 64 &&
@@ -35,7 +37,13 @@ inline bool FastLayout(const at::Tensor& q, const at::Tensor& hbm, const at::Ten
         hbm.size(0) * hbm.size(1) <= INT32_MAX;
 }
 
-inline void Check(ARGS, const at::Tensor* rope = nullptr) {
+inline bool DirectPitch(const at::Tensor& tensor) {
+    // The A5 kernel takes the head pitch in elements and indexes bytes in int32.
+    return tensor.stride(2) == 1 && tensor.stride(1) >= tensor.size(2) && tensor.stride(1) <= INT32_MAX / 2;
+}
+#endif
+
+inline void Check(ARGS, const at::Tensor* rope) {
     TORCH_CHECK(q.dim() == 3 && q.size(0) > 0 && q.size(2) == (rope ? 512 : 576) && q.size(1) > 0 &&
         q.size(1) <= 128 && (q.size(1) & (q.size(1) - 1)) == 0,
         "query requires [T,H,576] packed or [T,H,512] with separate RoPE, H in {1,2,4,8,16,32,64,128}");
@@ -74,24 +82,15 @@ inline void Check(ARGS, const at::Tensor* rope = nullptr) {
     for (auto v : {&ends, &lens, &fill, &src, &dst, &qm, &cs, &cd, &cc, &out})
         TORCH_CHECK(v->is_contiguous(), "output/lengths/flags/plans must be contiguous");
     if (rope) {
-        TORCH_CHECK(FastLayout(q, hbm, ends, resident, hot, scale), "split queries require the A5 BF16 H64 pipeline");
         TORCH_CHECK(rope->device() == q.device() && rope->scalar_type() == q.scalar_type() &&
-            rope->sizes() == at::IntArrayRef({t, 64, 64}), "query_rope requires BF16 [T,64,64] on the query device");
-        for (auto v : {&q, rope})
-            TORCH_CHECK(v->stride(2) == 1 && v->stride(1) >= v->size(2) && v->stride(1) <= INT32_MAX / 2,
-                "split queries require dense features and a head pitch in bytes that fits int32");
+            rope->sizes() == at::IntArrayRef({t, q.size(1), 64}),
+            "query_rope requires [T,H,64] with the query dtype and device");
     } else {
         TORCH_CHECK(q.is_contiguous(), "packed query must be contiguous");
     }
 }
 
 inline void Reference(ARGS) {
-    Check(VALUES);
-    const c10_npu::OptionalNPUGuard guard(q.device());
-    const char* soc = aclrtGetSocName();
-    TORCH_CHECK(copy_sfa_hisparse::Architecture(soc) == kArchitecture,
-        "HiSparse build/device mismatch: built arch=", kArchitecture,
-        ", device=", soc ? soc : "unknown", ". Rebuild for ascend910b, ascend910_93 or ascend950.");
     int64_t hbmStride = hbm.stride(0), dramStride = dram.stride(0);
     int64_t sourceStride = source.stride(0), residentStride = resident.stride(0), hotStride = hot.stride(0);
     EXEC_NPU_CMD(aclnnHisparseFusedScatterCopyQuantSparseFlashAttention,
@@ -128,14 +127,6 @@ inline CopySfaPipelineTensor Describe(const at::Tensor& tensor) {
     return result;
 }
 inline void LaunchA5(ARGS, const at::Tensor* rope) {
-    Check(VALUES, rope);
-    // Shape/dtype-only dispatch is capture-safe. First-fill/miss/padding decisions
-    // remain DEVICE-side and can change on every replay with the same graph.
-    if (!rope && !FastLayout(q, hbm, ends, resident, hot, scale)) { Reference(VALUES); return; }
-    const c10_npu::OptionalNPUGuard guard(q.device());
-    const char* soc = aclrtGetSocName();
-    TORCH_CHECK(copy_sfa_hisparse::Architecture(soc) == kArchitecture,
-        "A5 HiSparse pipeline requires an Ascend950 build/device; got ", soc ? soc : "unknown");
     auto stream = c10_npu::getCurrentNPUStream().stream(false);
     if (c10_npu::check_enqueue_need_use(stream)) hisparse::UseStreamResource(stream);
     auto workspace = PipelineWorkspace(CopySfaHisparseWorkspaceBytes(ends.numel(), q.size(0)), stream);
@@ -157,19 +148,43 @@ inline void LaunchA5(ARGS, const at::Tensor* rope) {
     };
     at_npu::native::OpCommand::RunOpApiV2("HisparseFusedScatterCopyQuantSparseFlashAttention", call);
 }
-inline void SplitNpu(ARGS, const at::Tensor& rope) { LaunchA5(VALUES, &rope); }
-inline void SplitMeta(ARGS, const at::Tensor& rope) { Check(VALUES, &rope); }
 #endif
-inline void Npu(ARGS) {
-#ifndef VLLM_HISPARSE_COPY_SFA_PIPELINE
-    // Same caller-owned ABI/metadata contract; A3 decodes INT8 C8 in arch22.
-    // No dav-3510 raw binary is linked into the A3 extension.
-    Reference(VALUES);
+
+inline void Npu(ARGS, const std::optional<at::Tensor>& query_rope) {
+    const auto* rope = query_rope ? &*query_rope : nullptr;
+    Check(VALUES(q), rope);
+    const c10_npu::OptionalNPUGuard guard(q.device());
+    const char* soc = aclrtGetSocName();
+    TORCH_CHECK(copy_sfa_hisparse::Architecture(soc) == kArchitecture,
+        "HiSparse build/device mismatch: built arch=", kArchitecture,
+        ", device=", soc ? soc : "unknown", ". Rebuild for ascend910b, ascend910_93 or ascend950.");
+
+#ifdef VLLM_HISPARSE_COPY_SFA_PIPELINE
+    // Only static layout information selects the kernel during graph capture.
+    const bool fast = FastLayout(q, hbm, ends, resident, hot, scale);
+    const bool direct = fast && rope && DirectPitch(q) && DirectPitch(*rope);
 #else
-    LaunchA5(VALUES, nullptr);
+    constexpr bool direct = false;
 #endif
+    // Pack exactly once for ACLNN or a split view the A5 pipeline cannot read.
+    // Packed inputs and directly readable A5 views need no temporary allocation.
+    at::Tensor packed;
+    if (rope && !direct) {
+        packed = at::cat({q, *rope}, -1);
+    }
+    const auto& query = packed.defined() ? packed : q;
+#ifdef VLLM_HISPARSE_COPY_SFA_PIPELINE
+    if (fast) {
+        LaunchA5(VALUES(query), direct ? rope : nullptr);
+        return;
+    }
+#endif
+    Reference(VALUES(query));
 }
-inline void Meta(ARGS) { Check(VALUES); }
+
+inline void Meta(ARGS, const std::optional<at::Tensor>& query_rope) {
+    Check(VALUES(q), query_rope ? &*query_rope : nullptr);
+}
 #undef ARGS
 #undef VALUES
 }  // namespace vllm_ascend::hisparse_copy_sfa

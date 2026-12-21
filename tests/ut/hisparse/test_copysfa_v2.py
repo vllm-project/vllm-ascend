@@ -26,6 +26,7 @@ from vllm_ascend.hisparse.fused_ops import (
 
 _COPY_SFA_KEYS = {
     "query",
+    "query_rope",
     "hbm_kv_bytes",
     "dram_kv_bytes",
     "source_block_table",
@@ -49,7 +50,8 @@ _COPY_SFA_KEYS = {
 _NUM_TOKENS = 2
 _NUM_REQUESTS = 2
 _QUERY_WIDTHS = {
-    "query": (_NUM_TOKENS, 1, 576),
+    "query": (_NUM_TOKENS, 1, 512),
+    "query_rope": (_NUM_TOKENS, 1, 64),
     "attention_out": (_NUM_TOKENS, 1, 512),
     "topk_src_ids": (_NUM_TOKENS, 1, LIM_TOPK),
     "topk_dst_slots": (_NUM_TOKENS, 1, LIM_TOPK),
@@ -137,7 +139,7 @@ def _make_inputs(address: int = 0):
         cache_ops=SimpleNamespace(host_mapping=_Registration(address)),
     )
     cache = SimpleNamespace(runtime=runtime)
-    # The query is [T, 1, 512] latent plus [T, 1, 64] RoPE: 576 once concatenated.
+    # Pass the latent and RoPE query views separately on both devices.
     return plan, cache, torch.zeros(_NUM_TOKENS, 1, 512), torch.zeros(_NUM_TOKENS, 1, 64)
 
 
@@ -202,7 +204,9 @@ def test_load_native_names_the_missing_operator(monkeypatch):
     ops, _, _ = _make_ops()
     ops._native = None
     namespace = SimpleNamespace(
-        hisparse_fused_quant_lightning_indexer_manage=lambda **kwargs: None,
+        hisparse_prepare_plan=lambda *args: None,
+        hisparse_fused_quant_lightning_indexer_hit=lambda **kwargs: None,
+        hisparse_find_evict=lambda *args: None,
         hisparse_c8_host_view=lambda host, address, device: torch.zeros(1),
     )
     monkeypatch.setattr(fused_ops, "_native_namespace", lambda: namespace)

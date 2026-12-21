@@ -18,9 +18,8 @@ Layering (design doc §5):
   prefill suffix keeps the ordinary Lightning-Indexer TopK (inside ``lim_select``)
   and the existing prefill attention path in ``AscendHiSparseImpl._execute_prefill``.
 
-With ``enable_hisparse_fused``, Copy-SFA consumes the output of either QLIM
-or the split QLIH + FE path. The C8 kernels are compiled into the vllm-ascend
-wheel together with their vendored custom-op tree. Both paths read the Core-owned
+With ``enable_hisparse_fused``, QLIH produces the copy plan and schedules FE
+on a separate stream for the next decode step. Both devices use the Core-owned
 ``resident / hot_block_table`` and derive from them what the old interface took
 as arguments: the hot budget is the number of leading non-null
 ``hot_block_table`` entries times ``kv_block_size``, an offloaded block is a null
@@ -60,7 +59,6 @@ from vllm.logger import logger
 
 from vllm_ascend.ascend_config import is_hisparse_fused_enabled
 from vllm_ascend.attention.indexer import INDEXER_K_CACHE_SLOT, INDEXER_SCALE_CACHE_SLOT
-from vllm_ascend.device.device_config import is_950
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 from vllm_ascend.utils import bootstrap_custom_op_env, vllm_version_is
@@ -78,7 +76,7 @@ LIM_TOPK = 2048
 # Upper bound on the query rows a single decode request may own: MTP gives a
 # request several rows per step. plan_for_batch rejects a batch that exceeds it
 # instead of deriving a per-request row count the kernels do not take.
-LIM_MAX_QUERY_ROWS = 14
+LIM_MAX_QUERY_ROWS = 4
 LIM_CACHE_BLOCK_SIZE = 128
 # Capacity of the per-request union miss list: LIM writes [B, 32768] and
 # Copy-SFA reads the same buffer as [B, 1, 32768].
@@ -94,9 +92,13 @@ _SOURCE_TABLE, _RESIDENT_TABLE, _HOT_TABLE = range(3)
 # package path (the vendored OPP tree built together with the extension).
 _NATIVE_PACKAGE = "vllm_ascend.vllm_ascend_C"
 _NATIVE_NAMESPACE = "_C_ascend"
-_NATIVE_LIM = "hisparse_fused_quant_lightning_indexer_manage"
-_NATIVE_COPY_SFA = "hisparse_fused_scatter_copy_quant_sparse_flash_attention"
-_NATIVE_HOST_VIEW = "hisparse_c8_host_view"
+_REQUIRED_NATIVE_OPS = (
+    "hisparse_prepare_plan",
+    "hisparse_fused_quant_lightning_indexer_hit",
+    "hisparse_find_evict",
+    "hisparse_fused_scatter_copy_quant_sparse_flash_attention",
+    "hisparse_c8_host_view",
+)
 
 # Dequant scale dtype the LIM kernel takes for each index-key dtype: the INT8
 # C8 indexer (A3) stores FP16 scales, the FP8 E4M3FN one (A5) stores FP32.
@@ -123,8 +125,7 @@ def host_block_table(cache: HiSparseCacheHandle) -> torch.Tensor | None:
 
 
 def _missing_native_ops(namespace: Any) -> list[str]:
-    required = (_NATIVE_LIM, _NATIVE_COPY_SFA, _NATIVE_HOST_VIEW)
-    return [name for name in required if not hasattr(namespace, name)]
+    return [name for name in _REQUIRED_NATIVE_OPS if not hasattr(namespace, name)]
 
 
 def _stream_capturing() -> bool:
@@ -319,7 +320,6 @@ class AscendHiSparseFusedOps:
         self._plan_context: Any = None
         self._group_plan: FusedPlan | None = None
         self.mtp: _MTPReuse | None = None
-        self.require_qlih_fe = False
         self.qlih_fe: QlihFeGroup | None = None
 
     # --------------------------------------------------------------- tables
@@ -417,7 +417,7 @@ class AscendHiSparseFusedOps:
                     scope="local",
                 )
             shape = (self.max_num_reqs + 1, width)
-            if self.qlih_fe is not None and torch.npu.is_current_stream_capturing():
+            if self.qlih_fe is not None and _stream_capturing():
                 # A captured fill would erase committed maps on every replay.
                 # QLIH ignores the old mapping on first fill and FE initializes
                 # the entire row before the next selection can read it.
@@ -622,7 +622,7 @@ class AscendHiSparseFusedOps:
             or num_decodes > self.max_num_reqs
             or num_prefill < 0
             or num_decode > self.max_rows
-            or longest > (4 if self.qlih_fe is not None else LIM_MAX_QUERY_ROWS)
+            or longest > LIM_MAX_QUERY_ROWS
             or num_reqs != num_decodes + num_prefills
             or attn_metadata.block_size != LIM_CACHE_BLOCK_SIZE
             or attn_metadata.req_id_per_token is None
@@ -952,7 +952,9 @@ class AscendHiSparseFusedOps:
         # The kernel takes BF16 weights and, per index-key dtype, one scale
         # dtype: FP16 scales for the INT8 C8 indexer (A3), FP32 for the FP8
         # E4M3FN one (A5). The query shares the key dtype.
-        if self.qlih_fe is not None and index_cache.dtype != self.qlih_fe.worker.index_dtype:
+        if self.qlih_fe is None:
+            raise RuntimeError("HiSparse QLIH requires a bound eviction stream after cache initialization")
+        if index_cache.dtype != self.qlih_fe.worker.index_dtype:
             raise ValueError(
                 f"HiSparse QLIH requires {self.qlih_fe.worker.index_dtype} indexer keys and queries, "
                 f"got {index_cache.dtype} keys"
@@ -989,7 +991,11 @@ class AscendHiSparseFusedOps:
         # A5 LIM takes a uint32 row stride, so the BF16 slice after the
         # projected key can be read in place. A3 requires packed weights.
         index_weights = weights[:tokens]
-        if not (is_950() and index_weights.stride(1) == 1 and n_head <= index_weights.stride(0) <= 0xFFFFFFFF):
+        if not (
+            index_cache.dtype == torch.float8_e4m3fn
+            and index_weights.stride(1) == 1
+            and n_head <= index_weights.stride(0) <= 0xFFFFFFFF
+        ):
             index_weights = index_weights.contiguous()
         lim_args = dict(
             index_weights=index_weights,
@@ -1050,15 +1056,10 @@ class AscendHiSparseFusedOps:
         logger.info_once("[hisparse] fused decode forward executed (LIM live)")
         if plan.pipeline is not None:
             plan.pipeline.wait_for_lim(plan)
-        if self.qlih_fe is not None:
-            plan.eviction = self.qlih_fe.worker
-            if plan.pipeline is not None:
-                plan.pipeline.eviction = plan.eviction
-            self.qlih_fe.select(native, lim_args)
-        elif self.require_qlih_fe:
-            raise RuntimeError("HiSparse QLIH requires a bound eviction stream after cache initialization")
-        else:
-            native.hisparse_fused_quant_lightning_indexer_manage(**lim_args)
+        plan.eviction = self.qlih_fe.worker
+        if plan.pipeline is not None:
+            plan.pipeline.eviction = plan.eviction
+        self.qlih_fe.select(native, lim_args)
         return self.topk_src[rows]
 
     # -------------------------------------------------------------- Copy-SFA
@@ -1157,22 +1158,11 @@ class AscendHiSparseFusedOps:
         # misses into the hot slots.
         out = payload[rows][:tokens]
         nope, rope = query[:tokens], query_rope[:tokens]
-        # Match the native A5 pipeline contract without reading device
-        # scalars. The packed operator also handles A3 and reference layouts.
-        split_query = (
-            is_950()
-            and nope.dtype == rope.dtype == torch.bfloat16
-            and nope.shape == (tokens, 64, 512)
-            and rope.shape == (tokens, 64, 64)
-            and all(x.stride(2) == 1 and x.size(2) <= x.stride(1) <= 0x3FFFFFFF for x in (nope, rope))
-            and scale > 0
-            and tokens <= 2048
-            and plan.num_decodes <= 128
-            and max(plan.resident_table.shape[1], plan.hot_table.shape[1]) <= 8192
-            and hbm_bytes.size(0) * hbm_bytes.size(1) <= 0x7FFFFFFF
-        )
-        copy_sfa_args = dict(
-            query=nope if split_query else torch.cat((nope, rope), dim=-1),
+        # The adapter consumes separate inputs directly where supported and
+        # packs them once for layouts requiring a contiguous query.
+        native.hisparse_fused_scatter_copy_quant_sparse_flash_attention(
+            query=nope,
+            query_rope=rope,
             hbm_kv_bytes=hbm_bytes,
             dram_kv_bytes=self._host_view(cache),
             source_block_table=plan.source_table,
@@ -1193,11 +1183,6 @@ class AscendHiSparseFusedOps:
             # keeps 0 as its null page.
             resident_block_null_value=self.resident_null_block,
         )
-        op = native.hisparse_fused_scatter_copy_quant_sparse_flash_attention
-        if split_query:
-            op.split_query(**copy_sfa_args, query_rope=rope)
-        else:
-            op(**copy_sfa_args)
         if plan.pipeline is not None:
             plan.pipeline.after_copy(plan, cache)
         if mtp is not None:
@@ -1216,7 +1201,7 @@ class AscendHiSparseFusedOps:
                 )
             self._native = namespace
             logger.info_once(
-                "[hisparse] fused LIM / Copy-SFA native kernels loaded from torch.ops.%s",
+                "[hisparse] PreparePlan / QLIH / FE / Copy-SFA native kernels loaded from torch.ops.%s",
                 _NATIVE_NAMESPACE,
             )
         return self._native

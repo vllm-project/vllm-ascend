@@ -137,7 +137,6 @@ class TestPlanPipeline(unittest.TestCase):
             self.leaders.append(ops)
             ops._native = _KernelStub()
             ops._native.hisparse_prepare_plan = lambda *args: self.log.append(("prepare", args[2].tolist()))
-            ops._native.hisparse_fused_quant_lightning_indexer_manage = lambda **kw: self.log.append("lim")
             ops._native.hisparse_fused_scatter_copy_quant_sparse_flash_attention = lambda **kw: self.log.append("copy")
             for i, cache in enumerate(group):
                 _use_c8_caches(cache)
@@ -190,6 +189,10 @@ class TestPlanPipeline(unittest.TestCase):
             self.assertEqual(plan.is_first_fill.tolist(), [1])
 
     def test_tail_submits_next_group_before_its_prolog(self):
+        for ops in self.leaders:
+            ops.qlih_fe = SimpleNamespace(
+                worker=Mock(index_dtype=torch.int8), select=lambda native, args: self.log.append("qlih")
+            )
         next_cache = list(self.layers.values())[-1].impl.hisparse_cache
         next_cache.dummy_batch = True
         next_cache.runtime._swap_step = 2
@@ -216,9 +219,9 @@ class TestPlanPipeline(unittest.TestCase):
         self.pipe.finish(failed=False)
         self.assertEqual(
             self.log,
-            ["enter", "fork", ("prepare", [256]), "prolog", "join", "lim", "copy"]
+            ["enter", "fork", ("prepare", [256]), "prolog", "join", "qlih", "copy"]
             + ["enter", "prolog", "copy"] * 3
-            + ["fork", ("prepare", [260]), "enter", "prolog", "join", "lim", "copy"],
+            + ["fork", ("prepare", [260]), "enter", "prolog", "join", "qlih", "copy"],
         )
 
     def test_split_selector_joins_on_score_reuse_and_graph_exit(self):
@@ -310,7 +313,6 @@ class TestPlanPipeline(unittest.TestCase):
         first = next(iter(self.layers))
         cache = self.layers[first].impl.hisparse_cache
         ops = self.leaders[0]
-        ops.require_qlih_fe = True
         native = ops._native
 
         def select(**args):
@@ -344,7 +346,6 @@ class TestPlanPipeline(unittest.TestCase):
                 self.assertEqual(native.hisparse_find_evict.call_args.args[5].tolist(), [1])
                 worker.join()
         self.assertEqual(native.hisparse_find_evict.call_count, 4)
-        self.assertNotIn("lim", self.log)
 
     def test_split_selector_rejects_missing_ops_and_drains_failed_commit(self):
         with self.assertRaisesRegex(RuntimeError, "Missing hisparse_fused_quant_lightning_indexer_hit"):

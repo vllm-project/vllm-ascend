@@ -9,22 +9,22 @@
  */
 
 /*!
- * \file hisparse_fused_quant_lightning_indexer_manage_kernel.h
+ * \file qlih_score.h
  * \brief
  */
 
-#ifndef HISPARSE_FUSED_QUANT_LIGHTNING_INDEXER_MANAGE_KERNEL_H
-#define HISPARSE_FUSED_QUANT_LIGHTNING_INDEXER_MANAGE_KERNEL_H
+#ifndef VLLM_QLIH_ARCH22_KERNEL_H
+#define VLLM_QLIH_ARCH22_KERNEL_H
 
 #include "kernel_operator.h"
 #include "kernel_operator_list_tensor_intf.h"
 #include "kernel_tiling/kernel_tiling.h"
 #include "lib/matmul_intf.h"
 #include "lib/matrix/matmul/tiling.h"
-#include "hisparse_fused_quant_lightning_indexer_manage_common.h"
-#include "hisparse_fused_quant_lightning_indexer_manage_workspace.h"
-#include "hisparse_fused_quant_lightning_indexer_manage_service_vector.h"
-#include "hisparse_fused_quant_lightning_indexer_manage_service_cube.h"
+#include "qlih_common.h"
+#include "qlih_workspace.h"
+#include "qlih_service_vector.h"
+#include "qlih_service_cube.h"
 
 namespace LIMtpC8Kernel {
 using namespace LIMtpC8Common;
@@ -64,10 +64,9 @@ public:
                                 __gm__ uint8_t *requestState,
                                 __gm__ uint8_t *blockTable,
                                 __gm__ uint8_t *cacheTokens, __gm__ uint8_t *sparseIndices, __gm__ uint8_t *sparseValues,
-                                __gm__ uint8_t *unionPair0, __gm__ uint8_t *unionPair1,
-                                __gm__ uint8_t *scoreScratch, __gm__ uint8_t *thresholdScratch,
+                                __gm__ uint8_t *scoreScratch,
                                 __gm__ uint8_t *routeMissCounts,
-                                __gm__ uint8_t *workspace, const HisparseFusedQuantLightningIndexerManageTilingData *__restrict tiling, uint32_t batchSize, uint32_t queryCount, TPipe *tPipe);
+                                __gm__ uint8_t *workspace, const QlihTilingData *__restrict tiling, uint32_t batchSize, uint32_t queryCount, TPipe *tPipe);
     __aicore__ inline void Process();
 
     // =================================类型定义区=================================
@@ -144,7 +143,7 @@ protected:
     LIMtpC8Common::SplitCoreInfo splitCoreInfo{};
 
     // ================================Init functions==================================
-    __aicore__ inline void InitTilingData(const HisparseFusedQuantLightningIndexerManageTilingData *__restrict tilingData);
+    __aicore__ inline void InitTilingData(const QlihTilingData *__restrict tilingData);
     __aicore__ inline void InitBuffers();
     __aicore__ inline void InitActualSeqLen(__gm__ uint8_t *actualSeqLengthsQ,
                                             __gm__ uint8_t *actualSeqLengthsKey,
@@ -173,16 +172,16 @@ protected:
 };
 
 template <typename LIT>
-__aicore__ inline void LIMtpC8Preload<LIT>::InitTilingData(const HisparseFusedQuantLightningIndexerManageTilingData *__restrict tilingData)
+__aicore__ inline void LIMtpC8Preload<LIT>::InitTilingData(const QlihTilingData *__restrict tilingData)
 {
     usedCoreNum = tilingData->usedCoreNum;
-    totalQueries = tilingData->tSize;
-    constInfo.batchSize = tilingData->bSize;
-    constInfo.qHeadNum = constInfo.gSize = tilingData->n1Size;
-    constInfo.kSeqSize = tilingData->s2Size;
-    constInfo.qSeqSize = HisparseLIMQuantConfig::MAX_ROUTES;
+    totalQueries = tilingData->totalQueryRows;
+    constInfo.batchSize = tilingData->batchSize;
+    constInfo.qHeadNum = constInfo.gSize = tilingData->indexHeads;
+    constInfo.kSeqSize = tilingData->sourceCapacity;
+    constInfo.qSeqSize = QlihArch22Config::MAX_ROUTES;
     constInfo.attenMaskFlag = false;
-    constInfo.kCacheBlockSize = tilingData->blockSize;
+    constInfo.kCacheBlockSize = QlihArch22Config::CACHE_BLOCK_SIZE;
     constInfo.keyBlockStride = tilingData->keyStride;
     constInfo.maxBlockNumPerBatch = tilingData->maxBlockNumPerBatch;
     constInfo.sparseCount = 2048U;
@@ -263,12 +262,12 @@ __aicore__ inline void LIMtpC8Preload<LIT>::GetS1S2ActualSeqLen(uint32_t bIdx, u
     const int32_t state = requestStateGm.GetValue(bIdx);
     if (queryEnd <= queryStart || queryEnd > totalQueries ||
         (bIdx + 1U == constInfo.batchSize && queryEnd != totalQueries) ||
-        queryEnd - queryStart > HisparseLIMQuantConfig::MAX_ROUTES ||
-        (state != HisparseLIMQuantConfig::REQUEST_STATE_NON_OFFLOAD &&
-         state != HisparseLIMQuantConfig::REQUEST_STATE_FIRST_DECODE &&
-         state != HisparseLIMQuantConfig::REQUEST_STATE_STEADY &&
-         state != HisparseLIMQuantConfig::REQUEST_STATE_MIXED_STEADY &&
-         state != HisparseLIMQuantConfig::REQUEST_STATE_MIXED_FIRST_FILL) ||
+        queryEnd - queryStart > QlihArch22Config::MAX_ROUTES ||
+        (state != QlihArch22Config::REQUEST_STATE_NON_OFFLOAD &&
+         state != QlihArch22Config::REQUEST_STATE_FIRST_DECODE &&
+         state != QlihArch22Config::REQUEST_STATE_STEADY &&
+         state != QlihArch22Config::REQUEST_STATE_MIXED_STEADY &&
+         state != QlihArch22Config::REQUEST_STATE_MIXED_FIRST_FILL) ||
         actS2Size > constInfo.kSeqSize || actS2Size < actS1Size) {
         actS1Size = 0U;
         actS2Size = 0U;
@@ -425,10 +424,9 @@ __aicore__ inline void LIMtpC8Preload<LIT>::Init(__gm__ uint8_t *query, __gm__ u
                                             __gm__ uint8_t *requestState,
                                             __gm__ uint8_t *blockTable,
                                             __gm__ uint8_t *cacheTokens, __gm__ uint8_t *sparseIndices, __gm__ uint8_t *sparseValues,
-                                            __gm__ uint8_t *unionPair0, __gm__ uint8_t *unionPair1,
-                                            __gm__ uint8_t *scoreScratch, __gm__ uint8_t *thresholdScratch,
+                                            __gm__ uint8_t *scoreScratch,
                                             __gm__ uint8_t *routeMissCounts,
-                                            __gm__ uint8_t *workspace, const HisparseFusedQuantLightningIndexerManageTilingData *__restrict tiling,
+                                            __gm__ uint8_t *workspace, const QlihTilingData *__restrict tiling,
                                             uint32_t batchSize, uint32_t queryCount, TPipe *tPipe)
 {
     if ASCEND_IS_AIV {
@@ -493,7 +491,7 @@ __aicore__ inline void LIMtpC8Preload<LIT>::Init(__gm__ uint8_t *query, __gm__ u
                                            actualSeqLengthsGmQ, offloadSeqLengthsGm, requestStateGm,
                                            static_cast<uint32_t>(constInfo.batchSize),
                                            offloadBitmap, cacheTokens, offloadStarts,
-                                           unionPair0, unionPair1, scoreScratch, thresholdScratch, routeMissCounts);
+                                           scoreScratch, routeMissCounts);
         vectorService.InitC8GlobalTensor(queryScaleGm, keyScaleGm, blockTableGm, weightWsGm, weightsGm);
     } else {
         matmulService.InitParams(constInfo);
@@ -781,4 +779,4 @@ __aicore__ inline void LIMtpC8Preload<LIT>::ProcessDecode()
     }
 }
 } // namespace LIMtpC8Kernel
-#endif // HISPARSE_FUSED_QUANT_LIGHTNING_INDEXER_MANAGE_KERNEL_H
+#endif // VLLM_QLIH_ARCH22_KERNEL_H

@@ -27,7 +27,6 @@ constexpr int kCursorStep = 4099;
 constexpr int32_t kNotCached = INT32_MIN;
 constexpr int32_t kEmpty = -1;
 enum Mode { kClear = 1, kFill = 2, kAppend = 3, kRebuild = 4, kSteady = 5 };
-enum Stage { kFull = 0, kCommitOnly = 1, kCommitAndSample = 2 };
 
 // All strides are in elements. Plans and scores follow batch order, while the
 // persistent arrays, including the current protection bits, follow Pool order.
@@ -36,7 +35,6 @@ struct Batch {
     int poolRows;
     int pitch;
     int depth;
-    int stage;
     const int32_t *snapshot;
     const uint16_t *scores;
     const int32_t *used;
@@ -59,9 +57,9 @@ struct Snapshot {
 
     bool Reset() const { return mode == kClear || mode == kFill || mode == kRebuild; }
     bool HasAllScores() const { return (mask & ~kHotKeyFlag) == (1 << q) - 1; }
-    bool UseHotKeys(int stage) const
+    bool UseHotKeys() const
     {
-        return stage == kFull && mode == kSteady && capacity <= kHotKeyLimit &&
+        return mode == kSteady && capacity <= kHotKeyLimit &&
                (mask & kHotKeyFlag) && HasAllScores();
     }
 };
@@ -321,19 +319,12 @@ inline void Gather(const Window &w, const Row &r, const uint16_t *scores, int pi
 
 // Both score sources use the same sample rank and stable low/tie ordering.
 template<class Scan>
-inline int FilterWindow(Window &w, std::array<uint16_t, kSamples> &order, int stage,
+inline int FilterWindow(Window &w, std::array<uint16_t, kSamples> &order,
                         int32_t *out, Scan scan)
 {
     const int rank = (kCandidates * kSamples - 1) / w.width;
     std::nth_element(order.begin(), order.begin() + rank, order.end());
     const uint16_t threshold = order[rank];
-    if (stage == kCommitAndSample) {
-        // The diagnostic stage must actually read and rank its sample.
-        volatile uint16_t sampledThreshold = threshold;
-        (void)sampledThreshold;
-        return 0;
-    }
-
     // Compact strict lows into the already consumed window prefix (low <= i).
     // The extra tie entry absorbs discarded writes after the tie list is full.
     uint16_t ties[kCandidates + 1];
@@ -362,7 +353,7 @@ inline int Filter(Window &w, const Row &r, const uint16_t *scores, const Batch &
         return false;
     });
     auto order = sample;
-    return FilterWindow(w, order, batch.stage, out, [&](auto consume) {
+    return FilterWindow(w, order, out, [&](auto consume) {
         Gather<Q, false>(w, r, scores, batch.pitch, length, sample, consume);
     });
 }
@@ -373,7 +364,7 @@ inline int FilterHot(Window &w, const uint16_t *hot, int32_t *out)
     for (int j = 0; j < kSamples; ++j) {
         order[j] = hot[w.slots[j * w.width / kSamples]];
     }
-    return FilterWindow(w, order, kFull, out, [&](auto consume) {
+    return FilterWindow(w, order, out, [&](auto consume) {
         for (int i = 0; i < w.width; ++i) {
             if (consume(i, hot[w.slots[i]])) {
                 break;
@@ -386,13 +377,10 @@ inline int Select(const Snapshot &s, const Row &r, Window &window, const Batch &
                   size_t b, int32_t *out)
 {
     if (window.width <= kCandidates) {
-        if (batch.stage != kFull) {
-            return 0;
-        }
         std::copy_n(window.slots, window.width, out);
         return window.width;
     }
-    if (s.UseHotKeys(batch.stage)) {
+    if (s.UseHotKeys()) {
         // QLIH supplies causal minima for unprotected slots only. Replacements
         // are protected, so the selected slots still refer to the same sources.
         return FilterHot(window, reinterpret_cast<const uint16_t *>(r.dst + kHotKeyOffset), out);
@@ -585,12 +573,12 @@ inline void ProcessRow(const Batch &batch, size_t b)
     Window window;
     HotGroups grouped(window);
     const uint16_t *hot = nullptr;
-    if (s.UseHotKeys(batch.stage) && s.capacity % 32 == 0) {
+    if (s.UseHotKeys() && s.capacity % 32 == 0) {
         const auto *keys = reinterpret_cast<const uint16_t *>(r.dst + kHotKeyOffset);
         if (grouped.Collect(start, s.capacity, r, s.length, keys) &&
             grouped.Collect(0, start, r, s.length, keys)) hot = keys;
     }
-    if (!hot && batch.stage != kCommitOnly && (s.mode == kSteady || s.mode == kRebuild) && s.HasAllScores()) {
+    if (!hot && (s.mode == kSteady || s.mode == kRebuild) && s.HasAllScores()) {
         // Validate the eligible window before modifying either map. On rebuild,
         // src[slot] is the complete new reverse table. On steady steps every
         // changed destination is protected, so eligible sources never change.

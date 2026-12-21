@@ -157,7 +157,7 @@ def test_copy_sfa_refill_partitions_on_graph_replay():
     batch, q, k, block = 7, 4, 2048, 128
     ops = AscendHiSparseFusedOps(device=device, max_num_reqs=batch, max_rows=batch * q)
     native = ops._load_native()
-    copy_sfa = native.hisparse_fused_scatter_copy_quant_sparse_flash_attention.split_query
+    copy_sfa = native.hisparse_fused_scatter_copy_quant_sparse_flash_attention
     rng = torch.Generator().manual_seed(25943)
 
     def ints(values):

@@ -68,7 +68,7 @@ public:
         const uint32_t stride = 2U * GetBlockNum();
         // This guard is uniform across all AIVs, including those with no
         // active request or no four-route row assigned to their lane.
-        if (active && hasFour && !t.stage) {
+        if (active && hasFour) {
             PublishHits(lane, stride, active);
             SyncAll();
         }
@@ -78,7 +78,7 @@ public:
             const int end = b < active ? io.ends.GetValue(b) : 0;
             const int row = b < active ? io.entries.GetValue(b) : -1;
             const bool sink = t.poolEpochs && row == int(t.poolSize) - 1 && io.epochs.GetValue(row) == -1;
-            const bool skip = sink || b >= active || t.stage;
+            const bool skip = sink || b >= active;
             int mode = Skip;
             copied = 0;
             for (int j = 0; j < 8; ++j) ub.SetValue(kMeta + j, 0);
@@ -108,7 +108,7 @@ private:
     // publishes its own packed bitmap and one error word in this workspace.
     // Align the DMA pitch even when the caller's bitmap width is not aligned.
     static constexpr uint32_t kMaxPitch = (kWords + 8U) & ~7U;
-    static_assert(kRoutes * kMaxPitch <= MtpC8Workspace::PAIR_CAPACITY);
+    static_assert(kRoutes * kMaxPitch <= MtpC8Workspace::HIT_MAP_WORDS);
     static_assert(kRoutes * kMaxPitch <= kUnion);
     // Reuse the planner arena while no owner is reading its rank lists.
     // Slot -1 maps to the guard word immediately before the first flag.

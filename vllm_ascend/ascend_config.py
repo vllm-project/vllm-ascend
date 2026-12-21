@@ -912,7 +912,6 @@ class AscendConfig:
     sparse_kv_offload_config: Any = dataclasses.field(kw_only=True)
     kvpp_config: KVPPConfig = dataclasses.field(default_factory=KVPPConfig, kw_only=True)
     enable_hisparse_fused: bool = False
-    use_hisparse_qlih_fe: bool = dataclasses.field(default=False, init=False)
     expert_offload_config: ExpertOffloadConfig = dataclasses.field(default_factory=ExpertOffloadConfig)
 
     # ---- derived fields: sentinel default, after-validator overwrites ----
@@ -975,13 +974,15 @@ class AscendConfig:
         ):
             raise ValueError("enable_hisparse_fused requires HiSparseConnector with HiSparse, PCP=1 and PP=1")
         qlih_dtype = get_current_hardware_profile().hisparse_qlih_dtype
-        indexer_dtype = vc.attention_config.indexer_kv_dtype
-        if qlih_dtype == "int8" and (vc.cache_config.cache_dtype != "int8" or indexer_dtype != "int8"):
-            raise ValueError("A3 fused HiSparse requires both --kv-cache-dtype int8 and indexer_kv_dtype=int8")
-        self.use_hisparse_qlih_fe = qlih_dtype is not None and indexer_dtype == qlih_dtype
-        if self.use_hisparse_qlih_fe and vc.speculative_config is not None:
-            if (vc.speculative_config.num_speculative_tokens or 0) > 3:
-                raise ValueError("HiSparse QLIH supports at most three speculative tokens")
+        if qlih_dtype is None:
+            raise ValueError("enable_hisparse_fused requires A3 or A5")
+        if vc.cache_config.cache_dtype != qlih_dtype or vc.attention_config.indexer_kv_dtype != qlih_dtype:
+            raise ValueError(
+                f"Fused HiSparse on this device requires --kv-cache-dtype {qlih_dtype} "
+                f"and indexer_kv_dtype={qlih_dtype}"
+            )
+        if vc.speculative_config is not None and (vc.speculative_config.num_speculative_tokens or 0) > 3:
+            raise ValueError("HiSparse QLIH supports at most three speculative tokens")
 
     # ---- derivations + cross-config downgrades/mutex ----
     # Business validation: invoked explicitly by init_ascend_config (NOT a

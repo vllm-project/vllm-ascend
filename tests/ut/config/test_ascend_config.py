@@ -241,37 +241,35 @@ class TestAscendConfig(TestBase):
             parallel_config=SimpleNamespace(prefill_context_parallel_size=1, pipeline_parallel_size=1),
             speculative_config=SimpleNamespace(num_speculative_tokens=3),
         )
-        for enabled, device, dtype, expect_qlih in (
-            (False, AscendDeviceType.A3, "fp8", False),
-            (False, AscendDeviceType.A5, "fp8", False),
-            (True, AscendDeviceType.A2, "int8", False),
-            (True, AscendDeviceType.A3, "int8", True),
-            (True, AscendDeviceType.A5, "int8", False),
-            (True, AscendDeviceType.A5, "fp8", True),
-        ):
-            with self.subTest(enabled=enabled, device=device, dtype=dtype):
-                vc.attention_config.indexer_kv_dtype = vc.cache_config.cache_dtype = dtype
-                config = AscendConfig(sparse_kv_offload_config=None, enable_hisparse_fused=enabled)
-                with patch(
-                    "vllm_ascend.ascend_config.get_current_hardware_profile", return_value=get_hardware_profile(device)
-                ):
-                    config._configure_hisparse(vc)
-                self.assertEqual(config.use_hisparse_qlih_fe, expect_qlih)
-
         config = AscendConfig(sparse_kv_offload_config=None, enable_hisparse_fused=True)
-        with patch(
-            "vllm_ascend.ascend_config.get_current_hardware_profile",
-            return_value=get_hardware_profile(AscendDeviceType.A3),
-        ):
-            for kv, indexer in (("fp8", "int8"), ("int8", "fp8"), ("fp8", "fp8")):
-                vc.cache_config.cache_dtype = kv
-                vc.attention_config.indexer_kv_dtype = indexer
-                with self.subTest(kv=kv, indexer=indexer), self.assertRaisesRegex(ValueError, "indexer_kv_dtype=int8"):
+        for device, dtype in ((AscendDeviceType.A2, None), (AscendDeviceType.A3, "int8"), (AscendDeviceType.A5, "fp8")):
+            with (
+                self.subTest(device=device),
+                patch(
+                    "vllm_ascend.ascend_config.get_current_hardware_profile", return_value=get_hardware_profile(device)
+                ),
+            ):
+                # Resolve stays available even when the fused configuration is unsupported.
+                vc.speculative_config.num_speculative_tokens = 4
+                AscendConfig(sparse_kv_offload_config=None)._configure_hisparse(vc)
+                if dtype is None:
+                    with self.assertRaisesRegex(ValueError, "A3 or A5"):
+                        config._configure_hisparse(vc)
+                    continue
+                vc.cache_config.cache_dtype = vc.attention_config.indexer_kv_dtype = dtype
+                with self.assertRaisesRegex(ValueError, "three speculative tokens"):
                     config._configure_hisparse(vc)
-            vc.attention_config.indexer_kv_dtype = vc.cache_config.cache_dtype = "int8"
-            vc.speculative_config.num_speculative_tokens = 4
-            with self.assertRaisesRegex(ValueError, "three speculative tokens"):
+                vc.speculative_config.num_speculative_tokens = 3
                 config._configure_hisparse(vc)
+                other = "fp8" if dtype == "int8" else "int8"
+                for kv, indexer in ((other, dtype), (dtype, other), (other, other)):
+                    vc.cache_config.cache_dtype = kv
+                    vc.attention_config.indexer_kv_dtype = indexer
+                    with (
+                        self.subTest(kv=kv, indexer=indexer),
+                        self.assertRaisesRegex(ValueError, f"indexer_kv_dtype={dtype}"),
+                    ):
+                        config._configure_hisparse(vc)
 
         vc.kv_transfer_config = None
         with self.assertRaisesRegex(ValueError, "HiSparseConnector"):

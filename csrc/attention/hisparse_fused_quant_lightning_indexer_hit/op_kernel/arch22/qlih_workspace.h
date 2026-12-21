@@ -1,5 +1,5 @@
-#ifndef HISPARSE_FUSED_QUANT_LIGHTNING_INDEXER_MANAGE_WORKSPACE_H
-#define HISPARSE_FUSED_QUANT_LIGHTNING_INDEXER_MANAGE_WORKSPACE_H
+#ifndef VLLM_QLIH_ARCH22_WORKSPACE_H
+#define VLLM_QLIH_ARCH22_WORKSPACE_H
 
 #include <cstdint>
 
@@ -24,8 +24,7 @@ constexpr uint64_t LD_HEAD_TAIL = 2U;
 constexpr uint64_t VALUE_AND_INDEX = 2U;
 constexpr uint64_t TOPK = 2048U;
 constexpr uint64_t LD_PARAM_NUM = 16U;
-constexpr uint64_t PAIR_CAPACITY = 8192U;
-constexpr uint64_t THRESHOLD_STRIDE = 8U;
+constexpr uint64_t HIT_MAP_WORDS = 8192U;
 constexpr uint64_t ROUTE_COUNT_STRIDE = 8U;
 constexpr uint64_t METADATA_FIELDS = 4U;
 constexpr uint32_t OFFLOAD_BITMAP_ALIGN_WORDS = 8U;
@@ -60,41 +59,14 @@ __aicore__ inline uint64_t LiWorkspaceBytes(uint64_t blockNum, uint64_t headNum)
     return bytes;
 }
 
-__aicore__ inline uint64_t Pair0Offset(uint64_t blockNum, uint64_t headNum)
+__aicore__ inline uint64_t HitMapOffset(uint64_t blockNum, uint64_t headNum)
 {
     return LiWorkspaceBytes(blockNum, headNum);
 }
 
-__aicore__ inline uint64_t Pair1Offset(uint64_t blockNum, uint64_t headNum, uint64_t batch)
+__aicore__ inline uint64_t RouteCountOffset(uint64_t blockNum, uint64_t headNum, uint64_t batch)
 {
-    return Pair0Offset(blockNum, headNum) + batch * PAIR_CAPACITY * sizeof(float);
-}
-
-__aicore__ inline uint64_t ScoreStride(uint64_t sourceCapacity)
-{
-    return ((sourceCapacity + S2_BASE_SIZE - 1U) / S2_BASE_SIZE) * S2_BASE_SIZE;
-}
-
-__aicore__ inline uint64_t ScoreOffset(uint64_t blockNum, uint64_t headNum, uint64_t batch)
-{
-    return Pair1Offset(blockNum, headNum, batch) + batch * PAIR_CAPACITY * sizeof(float);
-}
-
-__aicore__ inline uint64_t ThresholdOffset(uint64_t blockNum, uint64_t headNum,
-                                            uint64_t batch, uint64_t totalQueries,
-                                            uint64_t sourceCapacity)
-{
-    return ScoreOffset(blockNum, headNum, batch) +
-           totalQueries * ScoreStride(sourceCapacity) * sizeof(float);
-}
-
-__aicore__ inline uint64_t RouteCountOffset(uint64_t blockNum, uint64_t headNum,
-                                             uint64_t batch, uint64_t totalQueries,
-                                             uint64_t sourceCapacity)
-{
-    return ThresholdOffset(blockNum, headNum, batch, totalQueries,
-                           sourceCapacity) +
-           totalQueries * THRESHOLD_STRIDE * sizeof(float);
+    return HitMapOffset(blockNum, headNum) + batch * HIT_MAP_WORDS * sizeof(int32_t);
 }
 
 __aicore__ inline uint64_t MetadataStride(uint64_t batch)

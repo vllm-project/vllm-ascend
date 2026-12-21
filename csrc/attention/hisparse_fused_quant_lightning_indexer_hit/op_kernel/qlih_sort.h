@@ -1,4 +1,4 @@
-// Isolated copy of the A5 QLIM sort primitive for the QLIH miss prefix.
+// A5 sort primitive for the QLIH miss prefix.
 #ifndef VLLM_HISPARSE_QLIH_SORT_H
 #define VLLM_HISPARSE_QLIH_SORT_H
 

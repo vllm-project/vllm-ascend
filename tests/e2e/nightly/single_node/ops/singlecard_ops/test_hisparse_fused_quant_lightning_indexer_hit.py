@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Quantized HiSparse LIM checks adapted from the standalone A3/A5 regression suites."""
+"""Check QLIH and asynchronous FE against native TopK and a CPU cache model on A3 and A5."""
 
 from __future__ import annotations
 
-import argparse
 import json
 import struct
+from itertools import accumulate
 from types import SimpleNamespace
 
 import pytest
@@ -17,9 +17,7 @@ HEAD_DIM = 128
 MISS_CAPACITY = 32768
 INVALID_SLOT = -(1 << 31)
 PACKED_SOURCE_CAPACITY = 1 << 17
-MAX_SOURCE_CAPACITY = 1 << 21
-MAX_ROUTES = 14
-MAX_CACHE_TOKENS = 32640
+MAX_ROUTES = 4
 
 
 @pytest.fixture(scope="module")
@@ -35,75 +33,10 @@ def npu():
 
     device = torch.device("npu", torch.npu.current_device())
     device_type = get_ascend_device_type()
-    if device_type not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5):
-        pytest.skip(f"HiSparse LIM is unavailable on {device_type.name}")
+    if device_type not in (AscendDeviceType.A3, AscendDeviceType.A5):
+        pytest.skip(f"HiSparse QLIH is unavailable on {device_type.name}")
     assert enable_custom_op(), "vLLM Ascend custom operators failed to load"
     return device, device_type is AscendDeviceType.A5, torch_npu
-
-
-def cumulative(values: list[int]) -> list[int]:
-    result: list[int] = []
-    total = 0
-    for value in values:
-        total += value
-        result.append(total)
-    return result
-
-
-def validate_dynamic_inputs(
-    *,
-    query_ends: list[int],
-    actual_key: list[int],
-    offload_key: list[int],
-    cache_tokens: list[int],
-    request_state: list[int],
-    req_pool_entries: list[int],
-    total_queries: int,
-    source_capacity: int,
-    pool_size: int,
-) -> None:
-    """Validate the K=128 prefix fixtures before creating block tables."""
-
-    if source_capacity <= 0 or source_capacity % BLOCK or source_capacity > MAX_SOURCE_CAPACITY:
-        raise ValueError("source capacity must be 128-aligned and <=2^21")
-    if pool_size <= 0:
-        raise ValueError("pool_size must be positive")
-    batch = len(query_ends)
-    fields = (actual_key, offload_key, cache_tokens, request_state, req_pool_entries)
-    if not batch or any(len(field) != batch for field in fields):
-        raise ValueError("all request metadata must be non-empty and have length B")
-    previous = 0
-    for request in range(batch):
-        end = query_ends[request]
-        q = end - previous
-        if not 1 <= q <= MAX_ROUTES:
-            raise ValueError("Q must be in [1,14]")
-        if not q <= actual_key[request] <= source_capacity:
-            raise ValueError("actual_seq_lengths_key is out of range")
-        if not 0 <= req_pool_entries[request] < pool_size:
-            raise ValueError("req_pool_entries is out of range")
-        state = request_state[request]
-        if state not in (-3, -2, -1):
-            raise ValueError("request_state must be -3, -2 or -1")
-        if state != -3:
-            length = offload_key[request]
-            capacity = cache_tokens[request]
-            if not 0 < capacity <= length <= actual_key[request]:
-                raise ValueError("requires 0 < C <= L <= actual_seq_lengths_key")
-            if length < TOPK or length % BLOCK or capacity % BLOCK:
-                raise ValueError("L/C alignment or minimum is invalid")
-            if length <= q * TOPK:
-                if capacity != length:
-                    raise ValueError("C must equal L for a small offload prefix")
-            elif not q * TOPK <= capacity <= MAX_CACHE_TOKENS:
-                raise ValueError("C is outside the multi-route cache budget")
-            if capacity > MAX_CACHE_TOKENS:
-                raise ValueError("C exceeds the prefix cache ceiling 32640")
-        previous = end
-    if previous != total_queries:
-        raise ValueError("last actual_seq_lengths_query value must equal T")
-    if len(set(req_pool_entries)) != batch:
-        raise ValueError("active requests must use distinct pool rows")
 
 
 def quantize_int8(tensor: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -134,59 +67,29 @@ def _quantized_inputs(case):
     return query, query_scale, key, key_scale, case["weights"]
 
 
-def build_case(
-    args: argparse.Namespace,
-    *,
-    q_values: list[int],
-    states: list[int],
-    actual_key: list[int] | None = None,
-    offload_key: list[int] | None = None,
-    cache_tokens: list[int] | None = None,
-) -> dict[str, object]:
-    if len(q_values) != len(states):
-        raise ValueError("q_values and states must have equal length")
-    if args.source_capacity % BLOCK or args.source_capacity > MAX_SOURCE_CAPACITY:
-        raise ValueError("source capacity must be 128-aligned and <=2^21")
-    batch = len(q_values)
-    total_queries = sum(q_values)
-    query_ends = cumulative(q_values)
-    # The final route sees this length; adding one block makes the aligned
-    # offload prefix causally visible even for Q=14.
-    if actual_key is None:
-        actual_key = [args.offload_len + BLOCK for _ in q_values]
-    if offload_key is None:
-        offload_key = [args.offload_len for _ in q_values]
-    if cache_tokens is None:
-        cache_tokens = [
-            length if length <= q * TOPK else args.cache_tokens for q, length in zip(q_values, offload_key, strict=True)
-        ]
-    # Active requests must own distinct pool rows.  Keep them deliberately
-    # non-contiguous without wrapping: modulo (B + 3) aliases rows once B=7
-    # (for example requests 0/5 and 1/6), creating invalid concurrent writes.
+def build_device_case(npu, heads, routes, states, length=8192, *, last_visible=None, cache_capacity=None):
+    """Seed noncontiguous pool entries for resident (-3), first-fill (-2), or steady (-1) rows."""
+    device, fp8, torch_npu = npu
+    batch = len(routes)
+    query_ends = list(accumulate(routes))
+    total_queries = query_ends[-1]
+    actual_key = [length + BLOCK] * batch if last_visible is None else [last_visible]
+    blocks = max(1, (max(actual_key) + BLOCK - 1) // BLOCK)
+    cache_tokens = (
+        [min(length, max(4096, q * TOPK)) for q in routes] if cache_capacity is None else [cache_capacity] * batch
+    )
+    # Leave unused pool rows between active requests and the last row for the graph sink.
     pool_size = batch * 2 + 1
     req_entries = [request * 2 + 1 for request in range(batch)]
-    validate_dynamic_inputs(
-        query_ends=query_ends,
-        actual_key=actual_key,
-        offload_key=offload_key,
-        cache_tokens=cache_tokens,
-        request_state=states,
-        req_pool_entries=req_entries,
-        total_queries=total_queries,
-        source_capacity=args.source_capacity,
-        pool_size=pool_size,
-    )
-    torch.manual_seed(args.seed)
-    device = torch.device(args.device)
-    blocks = args.source_capacity // BLOCK
-    query = torch.randn(total_queries, args.heads, HEAD_DIM, dtype=torch.bfloat16, device=device)
-    weights = torch.randn(total_queries, args.heads, dtype=torch.bfloat16, device=device)
+    torch.manual_seed(7)
+    query = torch.randn(total_queries, heads, HEAD_DIM, dtype=torch.bfloat16, device=device)
+    weights = torch.randn(total_queries, heads, dtype=torch.bfloat16, device=device)
     key = torch.randn(blocks, BLOCK, 1, HEAD_DIM, dtype=torch.bfloat16, device=device)
     block_table = torch.arange(blocks, dtype=torch.int32, device=device).repeat(batch, 1)
     # native_topk takes one block-table row per query.
-    query_to_request = [request for request, q in enumerate(q_values) for _ in range(q)]
+    query_to_request = [request for request, q in enumerate(routes) for _ in range(q)]
     route_table = block_table[torch.tensor(query_to_request, dtype=torch.int64, device=device)].contiguous()
-    cache_cpu = torch.full((pool_size, args.source_capacity), INVALID_SLOT, dtype=torch.int32)
+    cache_cpu = torch.full((pool_size, blocks * BLOCK), INVALID_SLOT, dtype=torch.int32)
     for request, state in enumerate(states):
         if state != -1:
             continue
@@ -194,11 +97,13 @@ def build_case(
         count = cache_tokens[request]
         cache_cpu[row, :count] = torch.arange(count, dtype=torch.int32)
     return {
-        "q_values": q_values,
+        "fp8": fp8,
+        "torch_npu": torch_npu,
+        "q_values": routes,
         "states": states,
         "query_ends": query_ends,
         "actual_key": actual_key,
-        "offload_key": offload_key,
+        "offload_key": [length] * batch,
         "cache_tokens": cache_tokens,
         "req_entries": req_entries,
         "query": query,
@@ -234,55 +139,63 @@ def make_outputs(case: dict[str, object]) -> tuple[torch.Tensor, ...]:
     )
 
 
-def _custom_inputs(case, cache):
+def _selector(case, cache):
+    from vllm_ascend.hisparse.qlih_fe import EvictionStream, QlihFeGroup
+
+    dtype = torch.float8_e4m3fn if case["fp8"] else torch.int8
+    worker = EvictionStream(cache.device, cache.size(0) - 1, case["metadata"][2], dtype)
+    worker.epochs[:-1].fill_(1)
+    selector = QlihFeGroup(worker, max(BLOCK, max(case["cache_tokens"])))
+    # Seed the same identity mapping as cache_seed for synthetic steady rows.
+    for row, state, capacity in zip(case["req_entries"], case["states"], case["cache_tokens"], strict=True):
+        if state == -1:
+            selector.reverse[row, :capacity] = torch.arange(capacity, dtype=torch.int32, device=cache.device)
+            selector.state[row] = selector.state.new_tensor([1, 1, capacity, 0])
+    return selector
+
+
+def _selector_args(case, cache, outputs):
     query_ends, actual_key, req_entries = case["metadata"]
-    blocks = cache.size(1) // BLOCK
     states = case["states"]
-    resident, hot = case.get("resident_override"), case.get("hot_override")
-    if resident is None or hot is None:
-        prefix = torch.full((len(states), blocks), 1, dtype=torch.int32)
-        hot_width = max(1, max(case["cache_tokens"]) // BLOCK)
-        budget = torch.zeros((len(states), hot_width), dtype=torch.int32)
-        for request, (state, length, count) in enumerate(
-            zip(states, case["offload_key"], case["cache_tokens"], strict=True)
-        ):
-            if state != -3:
-                prefix[request, : length // BLOCK] = 0
-                budget[request, : count // BLOCK] = torch.arange(2, 2 + count // BLOCK, dtype=torch.int32)
-        resident = prefix.to(cache.device) if resident is None else resident
-        hot = budget.to(cache.device) if hot is None else hot
-    fill = case.get("fill_override")
-    if fill is None:
-        fill = torch.tensor([int(state != -1) for state in states], dtype=torch.int32, device=cache.device)
-    valid = case.get("valid_override")
-    if valid is None:
-        valid = torch.tensor([len(states)], dtype=torch.int32, device=cache.device)
+    resident = torch.ones((len(states), cache.size(1) // BLOCK), dtype=torch.int32)
+    hot = torch.zeros((len(states), max(1, max(case["cache_tokens"]) // BLOCK)), dtype=torch.int32)
+    for request, (state, length, count) in enumerate(
+        zip(states, case["offload_key"], case["cache_tokens"], strict=True)
+    ):
+        if state != -3:
+            resident[request, : length // BLOCK] = 0
+            hot[request, : count // BLOCK] = torch.arange(2, 2 + count // BLOCK, dtype=torch.int32)
     query, query_scale, key, key_scale, weights = _quantized_inputs(case)
-    return (
-        case.get("weights_override", weights),
-        case.get("query_scale_override", query_scale),
-        case.get("query_override", query),
-        case.get("key_scale_override", key_scale),
-        case.get("key_override", key),
-        case["block_table"],
-        case.get("kv_block_size", BLOCK),
-        case.get("null_value", 0),
-        resident,
-        hot,
-        query_ends,
-        actual_key,
-        valid,
-        fill,
-        req_entries,
-        cache,
+    src, dst, route_counts, copy_src, copy_dst, counts = outputs
+    return dict(
+        index_weights=case.get("weights_override", weights),
+        query_dequant_scale=query_scale,
+        query=query,
+        index_key_dequant_scale=case.get("key_scale_override", key_scale),
+        index_key_cache=case.get("key_override", key),
+        index_block_table=case["block_table"],
+        kv_block_size=case.get("kv_block_size", BLOCK),
+        resident_hot_block_null_value=0,
+        resident_block_table=resident.to(cache.device),
+        hot_block_table=hot.to(cache.device),
+        actual_seq_lengths_query=query_ends,
+        actual_seq_lengths_key=actual_key,
+        num_valid_rows=req_entries.new_tensor([len(states)]),
+        is_first_fill=req_entries.new_tensor([int(state != -1) for state in states]),
+        req_pool_entries=req_entries,
+        cache_slots_pool=cache,
+        topk_src_ids=src,
+        topk_dst_slots=dst,
+        topk_miss_counts=route_counts,
+        miss_src_ids=copy_src,
+        miss_dst_slots=copy_dst,
+        miss_counts=counts,
     )
 
 
-def call_custom(case, cache, outputs) -> None:
-    torch.ops._C_ascend.hisparse_fused_quant_lightning_indexer_manage.default(
-        *_custom_inputs(case, cache),
-        *outputs,
-    )
+def _step(selector, args):
+    selector.select(torch.ops._C_ascend, args)
+    selector.worker.join()
 
 
 def visible_lengths(case: dict[str, object]) -> list[int]:
@@ -293,7 +206,7 @@ def visible_lengths(case: dict[str, object]) -> list[int]:
     return result
 
 
-def _expected_steady_row(old_row, *, length, capacity, selected, incoming, slots, offloaded=None):
+def _expected_steady_row(old_row, *, length, capacity, selected, incoming, slots):
     """Validate offloaded victims and reconstruct the complete Pool row."""
     residents = torch.nonzero(old_row >= 0, as_tuple=False).flatten()
     assert residents.numel() == capacity
@@ -301,10 +214,7 @@ def _expected_steady_row(old_row, *, length, capacity, selected, incoming, slots
     assert torch.equal(torch.sort(resident_slots).values, torch.arange(capacity, dtype=torch.int64))
     assert torch.all(old_row[old_row < 0] == INVALID_SLOT)
     assert torch.all(incoming >= 0)
-    if offloaded is None:
-        assert torch.all(residents < length) and torch.all(incoming < length)
-    else:
-        assert torch.all(offloaded[residents]) and torch.all(offloaded[incoming.long()])
+    assert torch.all(residents < length) and torch.all(incoming < length)
     assert torch.all(old_row[incoming.to(torch.int64)] == INVALID_SLOT)
     assert slots.numel() == incoming.numel()
     assert torch.all((slots >= 0) & (slots < capacity))
@@ -318,7 +228,7 @@ def _expected_steady_row(old_row, *, length, capacity, selected, incoming, slots
     slot_to_source[resident_slots] = residents
     victims = slot_to_source[slots.to(torch.int64)]
     selected = selected[selected >= 0]
-    protected_sources = selected[selected < length if offloaded is None else offloaded[selected.long()]]
+    protected_sources = selected[selected < length]
     protected = torch.isin(victims, protected_sources)
     if bool(protected.any()):
         first = int(torch.nonzero(protected, as_tuple=False)[0, 0])
@@ -334,7 +244,7 @@ def _expected_steady_row(old_row, *, length, capacity, selected, incoming, slots
     return expected
 
 
-def _assert_topk_members(case, reference, actual, request, route, *, allow_source_tag=True):
+def _assert_topk_members(case, reference, actual, request, route):
     """Permit only cutoff changes explained by C8 rounding or the long-source tag."""
     expected = reference[route, : actual.numel()]
     expected_ids, actual_ids = set(expected.tolist()), set(actual.tolist())
@@ -343,12 +253,7 @@ def _assert_topk_members(case, reference, actual, request, route, *, allow_sourc
     added, removed = actual_ids - expected_ids, expected_ids - actual_ids
     if len(expected_ids) == len(actual_ids) and added and removed:
         scores, margin = _c8_source_scores(case, request, route, sorted(added | removed))
-        if (
-            allow_source_tag
-            and not case["fp8"]
-            and case["states"][request] != -3
-            and case["actual_key"][request] > PACKED_SOURCE_CAPACITY
-        ):
+        if not case["fp8"] and case["states"][request] != -3 and case["actual_key"][request] > PACKED_SOURCE_CAPACITY:
             scores = {
                 source: struct.unpack(
                     "<f",
@@ -418,28 +323,29 @@ def assert_correctness(
     *,
     reference=None,
     cache=None,
-    outputs=None,
-) -> tuple[torch.Tensor, tuple[torch.Tensor, ...]]:
+    selector=None,
+):
     """Check official full-causal TopK and reconstruct the exact Pool image."""
     cache = case["cache_seed"].clone() if cache is None else cache
-    outputs = make_outputs(case) if outputs is None else outputs
+    outputs = make_outputs(case)
+    if selector is None:
+        selector = _selector(case, cache)
     before = cache.cpu().clone()
     if reference is None:
         reference = native_topk(case)
     reference = reference.cpu().reshape(-1, TOPK)
-    call_custom(case, cache, outputs)
+    _step(selector, _selector_args(case, cache, outputs))
+    assert (selector.state.cpu()[case["req_entries"], 1] == 1).all()
     src, dst, route_miss, miss_src, miss_dst, miss_count = [x.cpu() for x in outputs]
     observed = cache.cpu()
     expected = before.clone()
     visible_lengths_by_route = visible_lengths(case)
     ends = case["query_ends"]
-    offloaded_masks = case.get("offloaded_masks")
     for request, (start, end) in enumerate(zip([0] + ends[:-1], ends, strict=True)):
         state = case["states"][request]
         row = case["req_entries"][request]
         length = case["offload_key"][request]
         capacity = case["cache_tokens"][request]
-        offloaded_mask = offloaded_masks[request] if offloaded_masks is not None else None
         route_sources = []
         route_misses = []
         for route in range(start, end):
@@ -450,17 +356,11 @@ def assert_correctness(
             assert chosen.unique().numel() == valid, (request, route)
             _assert_topk_members(case, reference, chosen, request, route)
             assert bool((src[route, 0, valid:] == -1).all() and (dst[route, 0, valid:] == -1).all())
-            if state == -3:
-                offloaded = torch.zeros_like(chosen, dtype=torch.bool)
-            elif offloaded_mask is None:
-                offloaded = chosen < length
-            else:
-                offloaded = offloaded_mask[chosen.long()]
+            offloaded = torch.zeros_like(chosen, dtype=torch.bool) if state == -3 else chosen < length
             missing = offloaded if state == -2 else offloaded & (before[row, chosen.long()] < 0)
             misses = chosen[missing].sort().values
-            if state != -3:
-                hits = chosen[~missing].sort().values
-                torch.testing.assert_close(chosen, torch.cat((misses, hits)), msg=f"request={request} route={route}")
+            # Only the miss prefix is sorted. The hit suffix retains retrieval order.
+            torch.testing.assert_close(chosen[: len(misses)], misses, msg=f"request={request} route={route}")
             assert int(route_miss[route]) == misses.numel(), (request, route)
             route_sources.append(chosen)
             route_misses.append(misses)
@@ -472,11 +372,7 @@ def assert_correctness(
             expected[row].fill_(INVALID_SLOT)
         elif state == -2:
             assert count == capacity, (request, count, capacity)
-            sources = (
-                torch.arange(length, dtype=torch.int32)
-                if offloaded_mask is None
-                else offloaded_mask.nonzero().flatten().int()
-            )
+            sources = torch.arange(length, dtype=torch.int32)
             refill = torch.cat((union, sources[~torch.isin(sources, union)]))[:capacity]
             slots = torch.arange(capacity, dtype=torch.int32)
             torch.testing.assert_close(miss_src[request, :count], refill)
@@ -493,18 +389,17 @@ def assert_correctness(
                 selected=torch.cat(route_sources),
                 incoming=union,
                 slots=miss_dst[request, :count],
-                offloaded=offloaded_mask,
             )
         for route, chosen in zip(range(start, end), route_sources, strict=True):
             slots = expected[row, chosen.long()].clone()
             if state == -3:
                 slots.fill_(-1)
             else:
-                resident = chosen >= length if offloaded_mask is None else ~offloaded_mask[chosen.long()]
+                resident = chosen >= length
                 slots[resident] = -1
             torch.testing.assert_close(dst[route, 0, : chosen.numel()], slots, msg=f"request={request} route={route}")
     torch.testing.assert_close(observed, expected, msg="Pool image, including unused rows")
-    return cache, outputs
+    return cache, outputs, selector
 
 
 def _tagged_score_bits(score_bits: int, tag: int) -> int:
@@ -685,68 +580,43 @@ def _c8_source_scores(case, request, route, ids):
     return _int8_source_scores(case, request, route, ids)
 
 
-def build_device_case(npu, heads, routes, states, length=8192, *, last_visible=None, cache_capacity=None):
-    device, fp8, torch_npu = npu
-    actual = [length + BLOCK] * len(routes) if last_visible is None else [last_visible]
-    capacity = max(BLOCK, (max(actual) + BLOCK - 1) // BLOCK * BLOCK)
-    args = argparse.Namespace(device=device, heads=heads, seed=7, source_capacity=capacity)
-    budgets = (
-        [min(length, max(4096, route * TOPK)) for route in routes]
-        if cache_capacity is None
-        else [cache_capacity] * len(routes)
-    )
-    case = build_case(
-        args,
-        q_values=list(routes),
-        states=list(states),
-        actual_key=actual,
-        offload_key=[length] * len(routes),
-        cache_tokens=budgets,
-    )
-    case["fp8"] = fp8
-    case["torch_npu"] = torch_npu
-    return case
-
-
-# Omit six 64-head all-hit duplicates to reserve cases for replacement and lifecycle.
 ROUTE_STATE_CASES = [
     pytest.param(routes, heads, state, id=f"q{routes}-h{heads}-{label}")
     for routes in range(1, MAX_ROUTES + 1)
     for heads in (32, 64)
     for state, label in ((-3, "resident"), (-2, "first-fill"), (-1, "steady"))
-    if not (heads == 64 and state == -1 and routes in (5, 6, 8, 9, 10, 12))
 ]
 
 
 @pytest.mark.parametrize(("routes", "heads", "state"), ROUTE_STATE_CASES)
-def test_lim_route_state_matrix(npu, routes, heads, state):
+def test_qlih_route_state_matrix(npu, routes, heads, state):
     assert_correctness(build_device_case(npu, heads, [routes], [state]))
 
 
 @pytest.mark.parametrize(
     ("routes", "length", "capacity"),
-    [(1, 8320, 8192), (4, 16256, 12288), (7, 16256, 14336), (14, 32768, 32384)],
+    [(1, 8320, 8192), (4, 16256, 12288)],
 )
-def test_lim_steady_replacement_then_all_hit(npu, routes, length, capacity):
+def test_qlih_steady_replacement_then_all_hit(npu, routes, length, capacity):
     case = build_device_case(npu, 64, [routes], [-1], length, cache_capacity=capacity)
     reference = native_topk(case)
-    cache, outputs = assert_correctness(case, reference=reference)
+    cache, outputs, selector = assert_correctness(case, reference=reference)
     assert int(outputs[-1][0]) > 0
     previous_cache = cache.clone()
-    cache, outputs = assert_correctness(case, reference=reference, cache=cache)
+    cache, outputs, _ = assert_correctness(case, reference=reference, cache=cache, selector=selector)
     assert int(outputs[-1][0]) == 0
     torch.testing.assert_close(cache, previous_cache)
 
 
 @pytest.mark.parametrize("heads", [32, 64])
-def test_lim_first_fill_to_steady(npu, heads):
+def test_qlih_first_fill_to_steady(npu, heads):
     case = build_device_case(npu, heads, [4], [-2], 16256, cache_capacity=12288)
     reference = native_topk(case)
-    cache, outputs = assert_correctness(case, reference=reference)
+    cache, outputs, selector = assert_correctness(case, reference=reference)
     assert int(outputs[-1][0]) == 12288
     previous_cache = cache.clone()
     case["states"] = [-1]
-    cache, outputs = assert_correctness(case, reference=reference, cache=cache)
+    cache, outputs, _ = assert_correctness(case, reference=reference, cache=cache, selector=selector)
     assert int(outputs[-1][0]) == 0
     torch.testing.assert_close(cache, previous_cache)
 
@@ -758,18 +628,18 @@ def test_lim_first_fill_to_steady(npu, heads):
         ((1, 1, 1), (-3, -2, -1)),
         ((1, 2, 3), (-1, -2, -3)),
         ((1, 4, 2), (-2, -1, -1)),
-        ((4, 8, 14), (-1, -3, -2)),
+        ((4, 4, 4), (-1, -3, -2)),
     ],
 )
-def test_lim_mixed_requests(npu, heads, routes, states):
+def test_qlih_mixed_requests(npu, heads, routes, states):
     assert_correctness(build_device_case(npu, heads, routes, states))
 
 
 @pytest.mark.parametrize(
     ("routes", "length", "last_visible", "state"),
-    [(1, 0, 1, -3), (10, 0, 10, -3), (2, 1920, 2048, -3), (4, 131200, 131328, -1)],
+    [(1, 0, 1, -3), (4, 0, 4, -3), (2, 1920, 2048, -3), (4, 131200, 131328, -1)],
 )
-def test_lim_causal_and_long_boundaries(npu, routes, length, last_visible, state):
+def test_qlih_causal_and_long_boundaries(npu, routes, length, last_visible, state):
     assert_correctness(build_device_case(npu, 32, [routes], [state], length, last_visible=last_visible))
 
 
@@ -787,7 +657,7 @@ def pad_index_storage(tensor, padding, guard):
 
 
 @pytest.mark.parametrize("heads", [32, 64])
-def test_lim_graph_replay_ignores_inactive_rows(npu, heads):
+def test_qlih_graph_replay_ignores_inactive_rows(npu, heads):
     case = build_device_case(npu, heads, [1, 4], [-3, -2], 4096)
     if heads == 64:
         _, _, key, key_scale, weights = _quantized_inputs(case)
@@ -797,10 +667,11 @@ def test_lim_graph_replay_ignores_inactive_rows(npu, heads):
             case["weights_override"] = pad_index_storage(weights, 8, 4)
     cache = case["cache_seed"].clone()
     outputs = make_outputs(case)
-    expected_cache, expected = assert_correctness(case)
-    valid = torch.zeros(1, dtype=torch.int32, device=cache.device)
-    case["valid_override"] = valid
-    inputs = _custom_inputs(case, cache)
+    expected_cache, expected, _ = assert_correctness(case)
+    selector = _selector(case, cache)
+    args = _selector_args(case, cache, outputs)
+    valid = args["num_valid_rows"]
+    valid.zero_()
 
     def reset():
         cache.copy_(case["cache_seed"])
@@ -808,11 +679,11 @@ def test_lim_graph_replay_ignores_inactive_rows(npu, heads):
             output.fill_(-313)
 
     reset()
-    torch.ops._C_ascend.hisparse_fused_quant_lightning_indexer_manage(*inputs, *outputs)
+    _step(selector, args)
     torch.npu.synchronize()
     graph = torch.npu.NPUGraph()
     with torch.npu.graph(graph):
-        torch.ops._C_ascend.hisparse_fused_quant_lightning_indexer_manage(*inputs, *outputs)
+        _step(selector, args)
 
     for active in (0, 2, 0):
         reset()
@@ -821,19 +692,26 @@ def test_lim_graph_replay_ignores_inactive_rows(npu, heads):
         torch.npu.synchronize()
         if active:
             torch.testing.assert_close(cache, expected_cache)
-            for actual, wanted in zip(outputs, expected, strict=True):
-                torch.testing.assert_close(actual, wanted)
+            for index in (0, 1, 2, 5):
+                torch.testing.assert_close(outputs[index], expected[index])
+            # Only the committed plan prefix is defined, the tail may hold score scratch.
+            for b, count in enumerate(expected[-1].tolist()):
+                for index in (3, 4):
+                    torch.testing.assert_close(outputs[index][b, :count], expected[index][b, :count])
         else:
             torch.testing.assert_close(cache, case["cache_seed"])
-            assert all(bool((output == -313).all()) for output in outputs)
+            for tensor, value in zip(outputs[:3], (-1, -1, 0), strict=True):
+                assert (tensor.cpu() == value).all()
+            assert outputs[-1].cpu().count_nonzero() == 0
 
 
 @pytest.mark.parametrize("block_size", [3, 8192])
-def test_lim_invalid_kv_block_size(npu, block_size):
+def test_qlih_invalid_kv_block_size(npu, block_size):
     case = build_device_case(npu, 32, [1], [-3], 2048)
     case["kv_block_size"] = block_size
     with pytest.raises(RuntimeError, match="kv_block_size"):
-        call_custom(case, case["cache_seed"].clone(), make_outputs(case))
+        cache = case["cache_seed"].clone()
+        _step(_selector(case, cache), _selector_args(case, cache, make_outputs(case)))
 
 
 def _check_fe_selection(scores, previous_cursor, used_slots, reverse, bitmap, candidates, count):
@@ -941,20 +819,16 @@ def test_a3_qlih_fe_mtp3_graph_reorder(npu, routes, offload, pad):
     snapshot = worker.snapshot[:batch]
     # Distinct queries and budgets make either scratch buffer's premature reuse observable.
     second = dict(case, query=-case["query"], cache_tokens=[capacity + BLOCK] * batch)
-    # _custom_inputs and make_outputs use QLIM's positional ABI. select supplies all split-only arguments.
     native = torch.ops._C_ascend
-    schema = native.hisparse_fused_quant_lightning_indexer_manage.default._schema
-    names = [arg.name for arg in schema.arguments]
     groups = []
     for data in (case, second):
         forward = seed.clone()
-        inputs = _custom_inputs(data, forward)
         outputs = make_outputs(data)
         groups.append(
             SimpleNamespace(
                 data=data,
                 selector=QlihFeGroup(worker, data["cache_tokens"][0]),
-                args=dict(zip(names, (*inputs, *outputs), strict=True)),
+                args=_selector_args(data, forward, outputs),
                 outputs=outputs,
                 reference=native_topk_int8(data).cpu(),
                 keys=torch.empty_like(scores),
@@ -963,9 +837,6 @@ def test_a3_qlih_fe_mtp3_graph_reorder(npu, routes, offload, pad):
                 prior={},
             )
         )
-
-    with pytest.raises(RuntimeError, match="stage=0"):
-        groups[0].selector.select(native, dict(groups[0].args, stage=1))
 
     def step():
         for group in groups:

@@ -9,11 +9,11 @@
  */
 
 /*!
- * \file hisparse_fused_quant_lightning_indexer_manage_vector.h
+ * \file qlih_vector.h
  * \brief
  */
-#ifndef HISPARSE_FUSED_QUANT_LIGHTNING_INDEXER_MANAGE_VECTOR_H
-#define HISPARSE_FUSED_QUANT_LIGHTNING_INDEXER_MANAGE_VECTOR_H
+#ifndef VLLM_QLIH_ARCH22_VECTOR_H
+#define VLLM_QLIH_ARCH22_VECTOR_H
 
 #include "kernel_operator.h"
 
@@ -487,4 +487,4 @@ __aicore__ inline void SetWaitFlag(HardEvent evt)
 }
 
 } // namespace LIMtpC8ServiceVec
-#endif // HISPARSE_FUSED_QUANT_LIGHTNING_INDEXER_MANAGE_VECTOR_H
+#endif // VLLM_QLIH_ARCH22_VECTOR_H

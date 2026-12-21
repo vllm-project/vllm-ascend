@@ -34,7 +34,6 @@
 #include "moe/rms_norm_cast/rms_norm_cast_torch_adpt.h"
 #include "attention/fast_concat_qkv_beta/fast_concat_qkv_beta_torch_adpt.h"
 #ifndef ASCEND_PLATFORM_310P
-#include "attention/hisparse_fused_quant_lightning_indexer_manage/hisparse_fused_quant_lightning_indexer_manage_torch_adpt.h"
 #include "attention/hisparse_fused_scatter_copy_quant_sparse_flash_attention/hisparse_fused_scatter_copy_quant_sparse_flash_attention_torch_adpt.h"
 #endif
 #include "attention/fused_transpose_gated_rmsnorm/fused_transpose_gated_rmsnorm_torch_adpt.h"
@@ -3225,35 +3224,14 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     ops.impl("grouped_matmul_swiglu_quant_v2", torch::kPrivateUse1, &vllm_ascend::grouped_matmul_swiglu_quant_v2);
 
     ops.def(
-        "hisparse_fused_quant_lightning_indexer_manage(Tensor index_weights, Tensor query_dequant_scale, "
-        "Tensor query, Tensor index_key_dequant_scale, Tensor index_key_cache, Tensor index_block_table, "
-        "int kv_block_size, int resident_hot_block_null_value, Tensor resident_block_table, Tensor hot_block_table, "
-        "Tensor actual_seq_lengths_query, Tensor actual_seq_lengths_key, Tensor num_valid_rows, Tensor is_first_fill, "
-        "Tensor req_pool_entries, Tensor(a!) cache_slots_pool, Tensor(b!) topk_src_ids, Tensor(c!) topk_dst_slots, "
-        "Tensor(d!) topk_miss_counts, Tensor(e!) miss_src_ids, Tensor(f!) miss_dst_slots, Tensor(g!) miss_counts) -> ()");
-    ops.impl("hisparse_fused_quant_lightning_indexer_manage", torch::kPrivateUse1,
-             &vllm_ascend::npu_hisparse_fused_quant_lightning_indexer_manage);
-
-    ops.def(
         "hisparse_fused_scatter_copy_quant_sparse_flash_attention(Tensor query, Tensor(a!) hbm_kv_bytes, Tensor dram_kv_bytes, "
         "int resident_block_null_value, Tensor source_block_table, Tensor resident_block_table, Tensor hot_block_table, "
         "Tensor actual_seq_lengths_query, Tensor actual_seq_lengths_key, Tensor is_first_fill, "
         "Tensor topk_src_ids, Tensor topk_dst_slots, Tensor topk_miss_counts, "
         "Tensor copy_src_ids, Tensor copy_dst_slots, Tensor copy_counts, float scale_value, "
-        "Tensor(b!) attention_out) -> ()");
+        "Tensor(b!) attention_out, Tensor? query_rope=None) -> ()");
     ops.impl("hisparse_fused_scatter_copy_quant_sparse_flash_attention", torch::kPrivateUse1,
              &vllm_ascend::hisparse_copy_sfa::Npu);
-#ifdef VLLM_HISPARSE_COPY_SFA_PIPELINE
-    ops.def(
-        "hisparse_fused_scatter_copy_quant_sparse_flash_attention.split_query(Tensor query, Tensor(a!) hbm_kv_bytes, Tensor dram_kv_bytes, "
-        "int resident_block_null_value, Tensor source_block_table, Tensor resident_block_table, Tensor hot_block_table, "
-        "Tensor actual_seq_lengths_query, Tensor actual_seq_lengths_key, Tensor is_first_fill, "
-        "Tensor topk_src_ids, Tensor topk_dst_slots, Tensor topk_miss_counts, "
-        "Tensor copy_src_ids, Tensor copy_dst_slots, Tensor copy_counts, float scale_value, "
-        "Tensor(b!) attention_out, Tensor query_rope) -> ()");
-    ops.impl("hisparse_fused_scatter_copy_quant_sparse_flash_attention.split_query", torch::kPrivateUse1,
-             &vllm_ascend::hisparse_copy_sfa::SplitNpu);
-#endif
 
     // fused_quant_lightning_indexer_manage (nanovllm fused_li_manage_mtp port, quantized C8 variant)
     ops.def(

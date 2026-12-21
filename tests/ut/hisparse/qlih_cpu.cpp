@@ -68,8 +68,8 @@ int main() {
   int copies = 128;
   std::vector<int> src(fe::kPlan), dst(fe::kPlan);
   for (int i = 0; i < copies; ++i) src[i] = dst[i] = i;
-  fe::Batch batch{1,          4,          512,     256,     fe::kFull, snapshot, nullptr,    used,
-                  src.data(), dst.data(), &copies, forward, reverse,   state,    candidates, counts};
+  fe::Batch batch{1,          4,       512,     256,     snapshot, nullptr,    used,  src.data(),
+                  dst.data(), &copies, forward, reverse, state,    candidates, counts};
   fe::ProcessRow(batch, 0);
   assert(state[8] == 9 && state[9] == 1 && state[10] == 128);
   assert(forward[2 * 512 + 127] == 127 && reverse[2 * 256 + 127] == 127);

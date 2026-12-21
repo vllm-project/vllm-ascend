@@ -19,7 +19,7 @@ the host pool as a device-address view and LIM's miss plan as the copy lists.
 
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -435,8 +435,11 @@ class _KernelStub:
         self.host_views: list[tuple[torch.Tensor, int, torch.device]] = []
         self.host_tensor = torch.empty(0, dtype=torch.int8)
 
-    def hisparse_fused_quant_lightning_indexer_manage(self, **kwargs):
-        self.lim = kwargs
+    def selector(self, index_dtype):
+        return SimpleNamespace(worker=SimpleNamespace(index_dtype=index_dtype), select=self._select)
+
+    def _select(self, native, args):
+        self.lim = args
 
     def hisparse_c8_host_view(self, host, address, device):
         self.host_views.append((host, address, device))
@@ -477,11 +480,13 @@ def _make_c8_indexer(heads=32, key_dtype=torch.int8, scale_dtype=None, scale_pag
     )
 
 
+@patch("vllm_ascend.hisparse.fused_ops._stream_capturing", lambda: False)
 def _call_lim(ops, cache, leader, weights=None, **indexer_args):
     """Run LIM once for one request that owns two query rows."""
     heads = indexer_args.pop("heads", 32)
     key_dtype = indexer_args.get("key_dtype", torch.int8)
     query_dtype = indexer_args.pop("query_dtype", key_dtype)
+    ops.qlih_fe = ops._native.selector(key_dtype)
     plan = ops.plan_for_batch(cache, leader, _make_metadata([2], [256]))
     indexer = _make_c8_indexer(heads=heads, **indexer_args)
     ops._lim_decode(
@@ -509,14 +514,14 @@ def test_long_decode_request_is_rejected():
     ops = _make_ops()
     cache, leader = _make_handles()
     cache.runtime.request_state_indices[:2] = torch.tensor([0, 1], dtype=torch.int32)
-    # [15, 1] passes an average-length check, but the first request exceeds
-    # LIM's 14 query rows; the plan must be rejected.
-    metadata = _make_metadata([15, 1], [256, 256])
-    metadata.max_decode_query_len = 15
-    with pytest.raises(RuntimeError, match="longest=15"):
+    # [5, 1] passes an average-length check, but the first request exceeds
+    # QLIH's 4 query rows; the plan must be rejected.
+    metadata = _make_metadata([5, 1], [256, 256])
+    metadata.max_decode_query_len = 5
+    with pytest.raises(RuntimeError, match="longest=5"):
         ops.plan_for_batch(cache, leader, metadata)
-    metadata = _make_metadata([14, 1], [256, 256])
-    metadata.max_decode_query_len = 14
+    metadata = _make_metadata([4, 1], [256, 256])
+    metadata.max_decode_query_len = 4
     assert ops.plan_for_batch(cache, leader, metadata) is not None
 
 
@@ -626,6 +631,7 @@ def test_lim_rejects_inputs_the_kernel_cannot_take():
     cache, leader = _make_handles()
     cache.runtime.request_state_indices[0] = 0
     ops._native = _KernelStub()
+    ops.qlih_fe = ops._native.selector(torch.int8)
     plan = ops.plan_for_batch(cache, leader, _make_metadata([1], [256]))
     # Wider than every KV-side table: the pool must follow this width.
     metadata = SimpleNamespace(block_table=torch.zeros(ops.max_num_reqs, 20, dtype=torch.int32))
@@ -677,7 +683,8 @@ def test_copy_sfa_call_passes_the_kernel_contract():
     # Packed 656-byte C8 rows on both tiers.
     assert call["hbm_kv_bytes"].shape == (4, BLOCK, 1, 656)
     assert call["dram_kv_bytes"] is stub.host_tensor
-    assert call["query"].shape == (1, 8, 576)
+    assert call["query"].shape == (1, 8, 512)
+    assert call["query_rope"].shape == (1, 8, 64)
     assert call["attention_out"] is out
     assert out.shape == (1, 8, 512)
     # The kernel consumes LIM's real plan, with a non-zero count.
@@ -777,7 +784,9 @@ def test_kernel_package_is_imported_once(monkeypatch):
 
     def registers(name):
         for op_name in (
-            "hisparse_fused_quant_lightning_indexer_manage",
+            "hisparse_prepare_plan",
+            "hisparse_fused_quant_lightning_indexer_hit",
+            "hisparse_find_evict",
             "hisparse_fused_scatter_copy_quant_sparse_flash_attention",
             "hisparse_c8_host_view",
         ):
@@ -909,44 +918,33 @@ def test_mtp3_reuse_masks_stale_rows_when_draft_bucket_is_larger():
         assert compact[1, 0] == 19
 
 
-@pytest.mark.parametrize("a5,step", [(True, 1), (True, 2), (False, 1)])
-def test_lim_preserves_row_strided_weight_view_only_on_a5(a5, step):
+@pytest.mark.parametrize("dtype,step", [(torch.float8_e4m3fn, 1), (torch.float8_e4m3fn, 2), (torch.int8, 1)])
+def test_lim_preserves_row_strided_weight_view_only_on_a5(dtype, step):
     ops = _make_ops()
     cache, leader = _make_handles()
     stub = ops._native = _KernelStub()
     weights = torch.arange(384).reshape(2, 192).bfloat16()[:, 128 : 128 + 32 * step : step]
-    with patch("vllm_ascend.hisparse.fused_ops.is_950", return_value=a5):
-        _call_lim(ops, cache, leader, weights=weights)
+    _call_lim(ops, cache, leader, weights=weights, key_dtype=dtype)
     actual = stub.lim["index_weights"]
     torch.testing.assert_close(actual, weights)
-    if a5 and step == 1:
+    if dtype == torch.float8_e4m3fn and step == 1:
         assert actual.data_ptr() == weights.data_ptr() and actual.stride() == weights.stride()
     else:
         assert actual.is_contiguous()
 
 
-@pytest.mark.parametrize("a5,feature_step", [(True, 1), (True, 2), (False, 1)])
-def test_copy_sfa_split_query_preserves_head_and_token_strides(a5, feature_step):
+@pytest.mark.parametrize("heads,feature_step", [(64, 1), (64, 2), (32, 1)])
+def test_copy_sfa_forwards_separate_views_with_original_strides(heads, feature_step):
     ops = _make_ops()
     cache, leader = _make_handles()
     _use_c8_caches(cache)
     cache.runtime.request_state_indices[0] = 0
-    ops.configure_payload(num_heads=64, kv_lora_rank=512, qk_rope_head_dim=64)
+    ops.configure_payload(num_heads=heads, kv_lora_rank=512, qk_rope_head_dim=64)
     plan = ops.plan_for_batch(cache, leader, _make_metadata([2], [256]))
     native = ops._native = _KernelStub()
-    record = native.hisparse_fused_scatter_copy_quant_sparse_flash_attention
-    op = Mock(side_effect=record)
-    op.split_query.side_effect = record
-    native.hisparse_fused_scatter_copy_quant_sparse_flash_attention = op
-    q = torch.randn(2, 64, 544, dtype=torch.bfloat16)[:, :, 16:528]
-    rope = torch.randn(64, 2, 128, dtype=q.dtype).transpose(0, 1)[:, :, : 64 * feature_step : feature_step]
-    with patch("vllm_ascend.hisparse.fused_ops.is_950", return_value=a5):
-        ops.copy_sfa(plan, cache, q, rope, 0.125)
-    call = native.copy_sfa
-    if a5 and feature_step == 1:
-        for key, tensor in (("query", q), ("query_rope", rope)):
-            assert call[key].data_ptr() == tensor.data_ptr()
-            assert call[key].stride() == tensor.stride()
-    else:
-        assert "query_rope" not in call
-        torch.testing.assert_close(call["query"], torch.cat((q, rope), dim=-1))
+    q = torch.randn(2, heads, 544, dtype=torch.bfloat16)[:, :, 16:528]
+    rope = torch.randn(heads, 2, 128, dtype=q.dtype).transpose(0, 1)[:, :, : 64 * feature_step : feature_step]
+    ops.copy_sfa(plan, cache, q, rope, 0.125)
+    for key, tensor in (("query", q), ("query_rope", rope)):
+        assert native.copy_sfa[key].data_ptr() == tensor.data_ptr()
+        assert native.copy_sfa[key].stride() == tensor.stride()

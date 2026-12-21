@@ -24,7 +24,6 @@ struct QlihTilingData {
     uint32_t residentBlocks;
     uint32_t hotBlocks;
     uint32_t bitmapWords;
-    uint32_t stage;
     uint32_t hasReverse;
     uint32_t poolEpochs;
 };

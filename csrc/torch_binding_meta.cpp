@@ -8,7 +8,6 @@
 #include "utils.h"
 #include "attention/fast_concat_qkv_beta/fast_concat_qkv_beta_torch_adpt.h"
 #ifndef ASCEND_PLATFORM_310P
-#include "attention/hisparse_fused_quant_lightning_indexer_manage/hisparse_fused_quant_lightning_indexer_manage_torch_adpt.h"
 #include "attention/hisparse_fused_scatter_copy_quant_sparse_flash_attention/hisparse_fused_scatter_copy_quant_sparse_flash_attention_torch_adpt.h"
 #endif
 #include "attention/fused_transpose_gated_rmsnorm/fused_transpose_gated_rmsnorm_torch_adpt.h"
@@ -1722,14 +1721,8 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("gmm1_situ_quant_weight_nz", &vllm_ascend::meta::gmm1_situ_quant_meta);
     ops.impl("gmm1_situ_quant_weight_nz.list",
              &vllm_ascend::meta::gmm1_situ_quant_list_meta);
-    ops.impl("hisparse_fused_quant_lightning_indexer_manage",
-             &vllm_ascend::hisparse_fused_quant_lightning_indexer_manage_meta);
     ops.impl("hisparse_fused_scatter_copy_quant_sparse_flash_attention",
              &vllm_ascend::hisparse_copy_sfa::Meta);
-#ifdef VLLM_HISPARSE_COPY_SFA_PIPELINE
-    ops.impl("hisparse_fused_scatter_copy_quant_sparse_flash_attention.split_query",
-             &vllm_ascend::hisparse_copy_sfa::SplitMeta);
-#endif
 
     // fused_quant_lightning_indexer_manage meta implementation
     ops.impl("npu_fused_quant_lightning_indexer_manage", &vllm_ascend::meta::npu_fused_quant_lightning_indexer_manage_meta);

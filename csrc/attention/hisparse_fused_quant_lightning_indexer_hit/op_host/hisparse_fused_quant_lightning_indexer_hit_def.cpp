@@ -48,7 +48,6 @@ public:
         this->Attr("key_stride").AttrType(REQUIRED).Int();
         this->Attr("scale_stride").AttrType(REQUIRED).Int();
         this->Attr("weight_stride").AttrType(REQUIRED).Int();
-        this->Attr("stage").AttrType(REQUIRED).Int();
         this->Output("used_slot_bitmap_out").ParamType(REQUIRED).DataType(ints).Format(denseFormat);
         this->Output("score_keys").ParamType(REQUIRED).DataType({ge::DT_UINT16}).Format(denseFormat);
         this->Output("snapshot").ParamType(REQUIRED).DataType(ints).Format(denseFormat);
