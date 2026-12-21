@@ -308,13 +308,20 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
                 shared_w2_scale=shared.w2_scale if shared else None,
             )
         return MoEWeights(
-            w1=layer.w13_weight._mxfp4_gmm,
-            w2=layer.w2_weight._mxfp4_gmm,
+            w1=self._gmm_weight(layer.w13_weight),
+            w2=self._gmm_weight(layer.w2_weight),
             w1_scale=layer.w13_weight_scale,
             w2_scale=layer.w2_weight_scale,
             w1_scale_bias=None,
             w2_scale_bias=None,
         )
+
+    @staticmethod
+    def _gmm_weight(weight: torch.Tensor) -> torch.Tensor:
+        # Only direct reload has a stable NZ allocation behind an ND parameter.
+        # Offloading may rebind the parameter or supply a detached slot tensor.
+        view = getattr(weight, "_mxfp4_gmm", None)
+        return view if view is not None else weight.transpose(1, 2)
 
     @staticmethod
     def _is_situ(layer: torch.nn.Module) -> bool:
@@ -327,12 +334,10 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
 
     @staticmethod
     def _prepare_batched_weight_layout(weight: torch.nn.Parameter, *, use_fp4_dtype: bool = False) -> None:
-        """Prepare the NZ weight and cache its transposed GMM view."""
+        """Keep contiguous NZ storage and, for direct reload, its checkpoint alias."""
         checkpoint = weight.data
-        if use_fp4_dtype:
-            nz_weight = fp4_semantic_nz().cast(checkpoint.view(torch.float4_e2m1fn_x2))
-        else:
-            nz_weight = fp4_packed_nz().cast(checkpoint)
+        spec = fp4_semantic_nz() if use_fp4_dtype else fp4_packed_nz()
+        nz_weight = spec.cast(checkpoint.view(torch.float4_e2m1fn_x2) if use_fp4_dtype else checkpoint)
 
         reload_target = getattr(weight, "_mxfp4_nz", None)
         if reload_target is not None:
@@ -346,10 +351,10 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
                 nz_storage[: checkpoint.nbytes], 0, checkpoint.shape, checkpoint.stride()
             )
             weight._mxfp4_nz = nz_weight
+            weight._mxfp4_gmm = nz_weight.transpose(1, 2)
         else:
             weight.data = nz_weight
-
-        weight._mxfp4_gmm = nz_weight.transpose(1, 2)
+            weight._mxfp4_nz_spec = spec
 
     @staticmethod
     def _restore_batched_weight_layout(weight: torch.nn.Parameter) -> None:
@@ -360,7 +365,9 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
 
         if hasattr(weight, "_mxfp4_nz"):
             del weight._mxfp4_nz
-        del weight._mxfp4_gmm
+            del weight._mxfp4_gmm
+        else:
+            del weight._mxfp4_nz_spec
 
     @classmethod
     def get_eplb_weight_views(cls, layer: torch.nn.Module) -> list:
@@ -391,6 +398,8 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
         """
         if getattr(layer, "_already_called_process_weights_after_loading", False):
             return
+        if hasattr(layer, "_mxfp4_reload_shards"):
+            layer.validate_mxfp4_reload()
         moe_config = getattr(layer, "moe_config", None)
         if getattr(moe_config, "deepgemm_mega_moe", False) is True:
             from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import DeepGemmExperts
@@ -496,9 +505,9 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
                 [scale.transpose(0, 1) for scale in layer.w2_weight_scale_list],
             )
         return (
-            [layer.w13_weight._mxfp4_gmm],
+            [self._gmm_weight(layer.w13_weight)],
             [layer.w13_weight_scale],
-            [layer.w2_weight._mxfp4_gmm],
+            [self._gmm_weight(layer.w2_weight)],
             [layer.w2_weight_scale],
         )
 
@@ -517,7 +526,7 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
                 w1 = layer.w13_weight_list
                 w1_scale = layer.w13_weight_scale_list
             else:
-                w1 = layer.w13_weight._mxfp4_gmm
+                w1 = self._gmm_weight(layer.w13_weight)
                 w1_scale = layer.w13_weight_scale
             hidden_states, out_scale, _ = DeviceOperator.npu_grouped_matmul_situ_quant(
                 x=hidden_states,

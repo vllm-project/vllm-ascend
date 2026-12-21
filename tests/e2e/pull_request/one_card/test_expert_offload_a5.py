@@ -21,7 +21,7 @@ from vllm_ascend.distributed.expert_transfer.expert_offload_manager import (
     LayerOffloadBinding,
     MXFPExpertAdapter,
 )
-from vllm_ascend.distributed.expert_transfer.expert_offload_utils import ExpertMapBuffer, get_manager
+from vllm_ascend.distributed.expert_transfer.expert_offload_utils import ExpertMapBuffer, ExpertWeightView, get_manager
 from vllm_ascend.distributed.expert_transfer.lrc_policy import LRCExpertCachePolicy
 from vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4 import (
     AscendW4A8MXFPDSDynamicFusedMoEMethod,
@@ -128,6 +128,7 @@ def test_acl_graph_replay_updates_nz_slots(expert_bundle, monkeypatch):
     x = torch.randn(1, HIDDEN_SIZE, generator=torch.Generator().manual_seed(7)).to(device, dtype=torch.bfloat16)
     full = adapter.load_experts(store, range(NUM_EXPERTS), device)
     store.convert_to_native_layout(adapter, device)
+    w13, s13, w2, s2 = adapter.quant_scheme._get_mlp_weights(ExpertWeightView(None, resident))
 
     def forbidden_conversion(*args):
         raise AssertionError("graph replay must not format-cast")
@@ -158,24 +159,29 @@ def test_acl_graph_replay_updates_nz_slots(expert_bundle, monkeypatch):
 
     try:
         # Initialize kernel/workspace paths before capture.
-        _gemm(x, resident["w13_weight"], resident["w13_weight_scale"], [1, 1])
+        _gemm(x, w13[0], s13[0], [1, 1])
         torch.npu.synchronize()
         graph = torch.npu.NPUGraph()
         with torch.npu.graph(graph, stream=capture_stream):
             physical = binding.prepare_graph(ids, torch.ones_like(ids, dtype=torch.float32))
             counts = (torch.arange(2, device=device) >= physical.reshape(-1)[0]).to(torch.int64)
-            gate, up = forward(resident["w13_weight"], resident["w13_weight_scale"], x, counts).chunk(2, -1)
+            gate, up = forward(w13[0], s13[0], x, counts).chunk(2, -1)
             hidden = torch.nn.functional.silu(gate) * up
-            output = forward(resident["w2_weight"], resident["w2_weight_scale"], hidden, counts)
+            output = forward(w2[0], s2[0], hidden, counts)
         for expert_id in (5, 3, 1, 4, 5):
             manager.prepare_cache_observation(1, has_prefill=False)
             ids.fill_(expert_id)
             graph.replay()  # Replay on the default stream, not capture_stream.
             torch.npu.current_stream().synchronize()
             expected_counts = [int(i >= expert_id) for i in range(NUM_EXPERTS)]
-            gate, up = _gemm(x, full["w13_weight"], full["w13_weight_scale"], expected_counts).chunk(2, -1)
+            gate, up = _gemm(x, full["w13_weight"].transpose(1, 2), full["w13_weight_scale"], expected_counts).chunk(
+                2, -1
+            )
             expected = _gemm(
-                torch.nn.functional.silu(gate) * up, full["w2_weight"], full["w2_weight_scale"], expected_counts
+                torch.nn.functional.silu(gate) * up,
+                full["w2_weight"].transpose(1, 2),
+                full["w2_weight_scale"],
+                expected_counts,
             )
             torch.testing.assert_close(output, expected, rtol=0, atol=0)
             assert {name: tensor.data_ptr() for name, tensor in resident.items()} == pointers
