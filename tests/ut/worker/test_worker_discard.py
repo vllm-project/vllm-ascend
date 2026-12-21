@@ -99,6 +99,7 @@ def test_discard_without_connector_skips_registration(monkeypatch, worker, calls
         "backend.resume",
         "scale.restore_cache",
         "synchronize_device",
+        "synchronize_device",
     ]
 
 
@@ -228,6 +229,7 @@ def test_kv_hooks_surround_memory_remap(worker, calls, operation):
         "scale.restore_cache",
         "connector.restore_kv_caches",
         "synchronize_device",
+        "synchronize_device",
     ]
 
 
@@ -244,6 +246,7 @@ def test_kv_only_release_and_wake_work_with_nz_enabled(monkeypatch, worker, call
         "backend.resume",
         "scale.restore_cache",
         "connector.restore_kv_caches",
+        "synchronize_device",
         "synchronize_device",
     ]
     calls.backend.discard.assert_called_once_with(("kv_cache",))
@@ -433,7 +436,7 @@ def test_wake_up_skips_c8_mxfp_restore_for_non_npu_model_runner(worker, calls):
     worker.wake_up()
 
     calls.backend.resume.assert_called_once_with(None)
-    calls.synchronize_device.assert_called_once_with()
+    assert calls.synchronize_device.call_count == 2
     calls.scale.restore_cache.assert_not_called()
 
 
@@ -453,9 +456,14 @@ def test_failed_scale_restore_blocks_registration_and_allows_retry(worker, calls
 
 
 def test_sleep_wake_delegates_loader_hooks(monkeypatch, worker, calls):
+    calls.loader = Mock()
     monkeypatch.setattr(gpu_worker, "_bound_model_loader", lambda _: calls.loader)
     worker.sleep(level=1)
     worker.wake_up(["weights"])
     calls.loader.on_sleep.assert_called_once_with(1)
-    calls.loader.on_wake_up.assert_called_once_with(["weights"])
+    assert calls.mock_calls[-3:] == [
+        call.synchronize_device(),
+        call.loader.on_wake_up(["weights"]),
+        call.synchronize_device(),
+    ]
     calls.connector.restore_kv_caches.assert_not_called()

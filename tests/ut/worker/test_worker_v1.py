@@ -566,7 +566,7 @@ class TestNPUWorker(TestBase):
         worker.wake_up(tags=["kv_cache"])
 
         mock_allocator.wake_up.assert_called_once_with(["kv_cache"])
-        mock_synchronize_device.assert_called_once_with()
+        self.assertEqual(mock_synchronize_device.call_count, 2)
 
     @staticmethod
     def _make_unquantized_moe_model():
@@ -628,7 +628,7 @@ class TestNPUWorker(TestBase):
             self.assertIs(routed_experts.w13_weight.weight_loader, w13_loader)
             self.assertIs(routed_experts.w2_weight.weight_loader, w2_loader)
         mock_allocator_class.get_instance.return_value.wake_up.assert_called_once_with(["weights"])
-        mock_synchronize_device.assert_called_once_with()
+        self.assertEqual(mock_synchronize_device.call_count, 2)
 
     @patch("vllm_ascend.worker.worker.current_platform")
     @patch("vllm_ascend.worker.worker.MemorySnapshot")

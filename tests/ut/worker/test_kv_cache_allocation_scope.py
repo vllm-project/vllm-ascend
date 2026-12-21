@@ -57,7 +57,7 @@ def test_kv_wake_does_not_run_model_runner_recovery() -> None:
     assert runner.recovery_calls == 0
     assert model.get_buffer("_k_scale").item() == 0.5
     assert model.get_buffer("_v_scale").item() == 0.25
-    mock_synchronize.assert_called_once_with()
+    assert mock_synchronize.call_count == 2
 
 
 def _make_sleep_worker(model: torch.nn.Module) -> NPUWorker:

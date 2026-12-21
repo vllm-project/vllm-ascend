@@ -455,18 +455,18 @@ class NPUWorker(GPUWorker):
 
         # AscendPlatform restricts sleep mode to the camem backend.
         backend = cast(CaMemBackend, self.sleep_mode_backend)
-        with self.sleep_wakeup_manager.resume_memory(backend, tags) as needs_sync:
+        with self.sleep_wakeup_manager.resume_memory(backend, tags):
             super().wake_up(tags)
 
         # Discard leaves HCCL and ACL graphs intact. A weights-only wake
         # restores HCCL but leaves graph recapture pending until KV wakes.
         if self._extra_cleanup_pending:
             self.sleep_wakeup_manager.wakeup(tags)
-            needs_sync = True
             if tags is None or "kv_cache" in tags:
                 self._extra_cleanup_pending = False
-        if needs_sync:
-            self.synchronize_device()
+
+        # Null-block clearing and HCCL/ACL graph recovery can run after the upstream barrier.
+        self.synchronize_device()
 
     def discard(self, tags: tuple[str, ...]) -> None:
         if "weights" in tags:

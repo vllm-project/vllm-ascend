@@ -62,8 +62,8 @@ class SleepWakeupManager:
         )
 
     @contextmanager
-    def resume_memory(self, backend: CaMemBackend, tags: list[str] | None) -> Iterator[bool]:
-        """Yield whether clearing the null block will enqueue work after upstream's barrier."""
+    def resume_memory(self, backend: CaMemBackend, tags: list[str] | None) -> Iterator[None]:
+        """Restore scales before KV registration and clear the null block once per KV wake."""
         from vllm_ascend.worker.v2.model_runner import NPUModelRunner
         from vllm_ascend.worker.v2.utils import MXFPVScaleBlockZeroer
 
@@ -71,7 +71,6 @@ class SleepWakeupManager:
         wake_kv = tags is None or "kv_cache" in tags
         zeroer = runner.kv_block_zeroer if wake_kv and isinstance(runner, NPUModelRunner) else None
         clear_early = isinstance(zeroer, MXFPVScaleBlockZeroer) and tags is not None and "weights" not in tags
-        clear_after = zeroer is not None and not clear_early
 
         def restore() -> None:
             if clear_early:
@@ -83,8 +82,8 @@ class SleepWakeupManager:
                 restore_mxfp_v_scales(config.static_forward_context.values(), tags)
 
         with backend.after_resume(restore):
-            yield clear_after
-        if clear_after:
+            yield
+        if zeroer is not None and not clear_early:
             runner._zero_null_block()
 
     def wakeup(self, tags: list[str] | None = None) -> None:
