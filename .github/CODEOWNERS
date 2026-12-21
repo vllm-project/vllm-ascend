@@ -28,20 +28,25 @@
 /DCO @wangxiyuan
 
 # Agent
-/.agents/ @zhangxinyuehfad @czydyy
+/.agents/ @zhangxinyuehfad @czydyy @MrZ20
 /.claude/ @MrZ20
 /AGENTS.md @MrZ20
 /CLAUDE.md @MrZ20
 /GEMINI.md @MrZ20
 /.github/copilot-instructions.md @MrZ20
+/vllm_ascend/AGENTS.md @wxsIcey
+/vllm_ascend/ops/AGENTS.md @ZT-AIA @ShyRa1n
+/vllm_ascend/patch/AGENTS.md @wxsIcey
+/vllm_ascend/worker/AGENTS.md @wangxiyuan
 
 # AI review
-/.github/agent-review/ @wangxiyuan
-/.github/workflows/ai_review.yml @wangxiyuan
-/.github/workflows/_schedule_ai_review_image_build.yaml @wangxiyuan
-/.github/workflows/dockerfiles/Dockerfile.ai-review @wangxiyuan
-/.github/workflows/scripts/ai_review.py @wangxiyuan
-/.github/workflows/scripts/tests/test_ai_review.py @wangxiyuan
+/.github/agent-review/ @wangxiyuan @MrZ20
+/.github/workflows/ai_review.yml @wangxiyuan @MrZ20
+/.github/workflows/_schedule_ai_review_image_build.yaml @wangxiyuan @MrZ20
+/.github/workflows/dockerfiles/Dockerfile.ai-review @wangxiyuan @MrZ20
+/.github/workflows/scripts/ai_review.py @wangxiyuan @MrZ20
+/.github/workflows/scripts/tests/test_ai_review.py @wangxiyuan @MrZ20
+/.github/agent-review/L0/general.md @wangxiyuan @MrZ20
 /.github/agent-review/L1/ @wangxiyuan
 /.github/agent-review/L2/ci/ @zhangxinyuehfad
 /.github/agent-review/L2/doc-quality/ @liqian79
@@ -53,6 +58,7 @@
 /.github/agent-review/L2/replay-ssm/ @drslark @ShyRa1n @Biuapha @lijiahang226
 /.github/agent-review/L2/triton/ @ShyRa1n
 /.github/agent-review/L2/tilelang/ @Biuapha @lijiahang226 @Bybbbb11 @ShyRa1n
+/.github/agent-review/L2/agent-instructions/ @MrZ20
 
 # Dockerfiles
 /Dockerfile* @zhangxinyuehfad @czydyy @winson-00178005 @LQDLove
@@ -227,7 +233,6 @@
 /vllm_ascend/patch @wxsIcey @menogrey
 /vllm_ascend/patch/platform @QwertyJack
 /vllm_ascend/patch/platform/patch_replayssm_config.py @drslark @chenxi-hh @ShyRa1n @Biuapha
-/vllm_ascend/patch/worker/patch_kda_recoverssm.py @drslark @chenxi-hh @ShyRa1n @Biuapha
 /vllm_ascend/patch/platform/patch_eplb.py @freyfwt
 /vllm_ascend/patch/platform/patch_fused_moe.py @freyfwt
 /vllm_ascend/patch/worker/patch_fused_moe.py @freyfwt
