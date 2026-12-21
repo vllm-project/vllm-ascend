@@ -10,6 +10,7 @@ from vllm import envs as vllm_envs
 from vllm.config import ModelConfig, ParallelConfig, VllmConfig
 from vllm.config.cache import _layout_from_name
 from vllm.config.utils import hash_config
+from vllm.utils.math_utils import round_up
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.attention.backends.utils import record_kv_cache_layout
 
@@ -44,6 +45,7 @@ STATE_RING_ROWS = 32
 MLA_HEAD_DIM = 512
 INDEX_HEAD_DIM = 128
 INDEX_FOLD_ROWS = 8
+A3_C1_ALIGNMENT = 512
 FLASHMLA_SWA_BYTES = 528
 FLASHMLA_LONG_BYTES = 288
 
@@ -53,6 +55,32 @@ SUPPORTED_KV_CACHE_LAYOUTS: tuple[KVCacheLayout, ...] = (
     KVCacheLayout.LBNHC,
     KVCacheLayout.LBHNC,
 )
+
+
+def supports_a3_block_outermost() -> bool:
+    # SWA specs are constructed before the engine negotiates a layout. Require
+    # the same explicit selection on workers and the planner.
+    return vllm_envs.VLLM_KV_CACHE_LAYOUT == "BLHNC" and get_current_hardware_profile().supports(
+        HardwareCapability.DSV41_BLOCK_OUTERMOST
+    )
+
+
+def uses_a3_block_outermost(config: VllmConfig) -> bool:
+    """Opt into upstream placement only for the native A3 single-node experiment."""
+    if not supports_a3_block_outermost():
+        return False
+    parallel = config.parallel_config
+    if (
+        config.cache_config.block_size != 128
+        or config.cache_config.kv_cache_layout not in (None, "BLHNC")
+        or config.attention_config.hisparse_config is not None
+        or config.kv_transfer_config is not None
+        or parallel.pipeline_parallel_size != 1
+        or parallel.prefill_context_parallel_size != 1
+        or parallel.decode_context_parallel_size != 1
+    ):
+        raise ValueError("A3 V4.1 BLHNC requires main128, PP=PCP=DCP=1, no HiSparse and no KV transfer.")
+    return True
 
 
 def uses_a5_packed_cache() -> bool:
@@ -165,6 +193,7 @@ def make_index_cache_spec(*, block_size, head_size, compress_ratio):
         dtype = torch.int8
         scale_dim = 1
         scale_dtype = torch.float16
+    a3_blhnc = supports_a3_block_outermost()
     return AscendMLAAttentionSpec(
         block_size=block_size,
         num_kv_heads=1,
@@ -174,7 +203,58 @@ def make_index_cache_spec(*, block_size, head_size, compress_ratio):
         model_version="deepseek_v41",
         scale_dim=scale_dim,
         scale_dtype=scale_dtype,
+        # The upstream planner uses state width for the stride between layers
+        # with the same spec. Include the scale plane so the next K cannot alias it.
+        state_content_bytes=head_size * dtype.itemsize + scale_dim * scale_dtype.itemsize if a3_blhnc else None,
+        block_stride_alignment=A3_C1_ALIGNMENT if compress_ratio == 1 and a3_blhnc else None,
     )
+
+
+def coalesce_a3_dspark_swa(groups: list[KVCacheGroup], configs) -> None:
+    """Share a draft block table by exchanging equivalent slots in upstream SWA groups."""
+    drafts = [
+        name for name, layer in configs.items() if layer.is_draft and isinstance(layer.spec, AscendSlidingWindowMLASpec)
+    ]
+    if len(drafts) < 2:
+        return
+    # KVCacheLayerConfig equality ignores draft ownership but includes the
+    # manager policy and storage spec. Keep every group's capacity unchanged.
+    template = configs[drafts[-1]]
+    if any(configs[name] != template for name in drafts):
+        return
+    dest = next(group for group in groups if drafts[-1] in group.kv_cache_specs)
+    incoming = [name for name in drafts if name not in dest.kv_cache_specs]
+    if not incoming:
+        return
+    targets = [name for name in dest.layer_names if not configs[name].is_draft and configs[name] == template]
+    if len(targets) < len(incoming):
+        return
+    swaps = {}
+    for target, draft in zip(targets[-len(incoming) :], incoming):
+        swaps[target] = draft
+        swaps[draft] = target
+    for group in groups:
+        if swaps.keys() & group.kv_cache_specs.keys():
+            group.kv_cache_specs = {swaps.get(name, name): spec for name, spec in group.kv_cache_specs.items()}
+
+
+def align_a3_c1_pages(config: KVCacheConfig) -> None:
+    """Use the block's trailing padding to align both C1 long KV and indexer pages."""
+    # Within each group the planner emits descriptors in packing order.
+    # Move the indexer first so the long KV page can use the gap it leaves.
+    group_ids = {name: i for i, group in enumerate(config.kv_cache_groups) for name in group.layer_names}
+    next_offset: dict[int, int] = {}
+    for tensor in reversed(config.kv_cache_tensors):
+        name = tensor.layers[0]
+        group_id = group_ids[name]
+        spec = config.kv_cache_groups[group_id].kv_cache_specs[name]
+        if isinstance(spec, AscendMLAAttentionSpec) and spec.tokens_per_state == 1:
+            offset = round_up(tensor.offset, A3_C1_ALIGNMENT)
+            end = offset + (len(tensor.layers) - 1) * tensor.layer_stride + spec.page_size_bytes
+            if end > next_offset.get(group_id, tensor.block_stride) or tensor.block_stride % A3_C1_ALIGNMENT:
+                raise ValueError("A3 BLHNC has insufficient padding for 512-byte C1 page alignment.")
+            tensor.offset = offset
+        next_offset[group_id] = tensor.offset
 
 
 def make_folded_index_cache_spec(*, block_size):

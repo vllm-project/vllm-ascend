@@ -94,7 +94,10 @@ def test_c2_strided_projections_across_chunks():
     width, chunk_size = 512, 3
     expected_ring = torch.randn(2, STATE_RING_ROWS, 2 * width, generator=generator)
     contiguous_ring = expected_ring.npu()
-    strided_ring = contiguous_ring.clone()
+    # Interleaved layers leave unrelated bytes between successive state pages.
+    backing = torch.full((2, STATE_RING_ROWS + 5, 2 * width), -7.0, dtype=torch.float32, device="npu")
+    strided_ring = backing[:, :STATE_RING_ROWS]
+    strided_ring.copy_(contiguous_ring)
     contiguous_out = torch.empty((chunk_size, width), dtype=torch.bfloat16, device="npu")
     strided_out = torch.empty_like(contiguous_out)
 
@@ -126,6 +129,7 @@ def test_c2_strided_projections_across_chunks():
             )
             torch.testing.assert_close(out.cpu(), expected_out, rtol=2**-6, atol=2**-6)
             torch.testing.assert_close(ring.cpu(), expected_ring, rtol=0, atol=0)
+        assert (backing[:, STATE_RING_ROWS:].cpu() == -7).all()
         torch.testing.assert_close(strided_out.cpu(), contiguous_out.cpu(), rtol=0, atol=0)
 
 
