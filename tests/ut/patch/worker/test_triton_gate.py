@@ -116,10 +116,8 @@ def test_worker_patch_selection_and_order(standard_patches, triton_supported):
     exec(compile(source.read_text(), str(source), "exec"), namespace)
 
     prefix = "vllm_ascend.patch.worker."
-    assert (prefix + "patch_triton" in imported) is triton_supported
+    assert prefix + "patch_triton" not in imported  # Removed upstream.
     assert (prefix + "patch_ascend_ops" in imported) is triton_supported
-    if triton_supported:
-        assert imported.index(prefix + "patch_ascend_ops") < imported.index(prefix + "patch_triton")
     assert (prefix + "patch_qwen3_5" in imported) is standard_patches
     assert (prefix + "patch_idex_310" in imported) is not standard_patches
     assert (prefix + "patch_spec_decode_310" in imported) is not standard_patches
@@ -135,6 +133,8 @@ def test_worker_patch_selection_and_order(standard_patches, triton_supported):
         ("DeepseekV41ForCausalLM", list),
         ("MiniMaxM3SparseForCausalLM", list),
         ("DSparkMiniMaxDraftModel", list),
+        ("HYV4FlashForCausalLM", list),
+        ("HYV4FlashVLForConditionalGeneration", list),
     ],
 )
 def test_model_level_gate_rejects_triton_only_architecture(architecture, argument_type):
@@ -165,6 +165,17 @@ def test_model_level_gate_allows_native_or_supported_architecture(architecture, 
     namespace["validate_model_triton_compatibility"](config)
 
 
+def test_split_hy4_target_is_rejected_before_import():
+    namespace = load_gate(False)
+    registry = namespace["test_registry"]
+    registry.models["HYV4FlashForCausalLM"] = SimpleNamespace(
+        module_name="vllm_ascend.models.hy_v4_flash.native_model",
+        class_name="AscendHYV4FlashForCausalLM",
+    )
+    with pytest.raises(ValueError, match="requires Triton-Ascend.*HYV4FlashForCausalLM"):
+        namespace["validate_architectures_triton_compatibility"]("HYV4FlashForCausalLM")
+
+
 @pytest.mark.parametrize("triton_supported", [False, True])
 def test_gate_reads_requirement_for_new_registration(triton_supported):
     """A new marked model needs no change to a second architecture list."""
@@ -188,23 +199,34 @@ def test_gate_reads_requirement_for_new_registration(triton_supported):
     validate("Qwen4ExpForCausalLM")
 
 
-def test_registration_passes_lazy_targets_in_declaration_order():
+@pytest.mark.parametrize("split_hy4_installed", [False, True])
+def test_registration_passes_lazy_targets_in_declaration_order(split_hy4_installed):
     models = load_model_registrations()
     declarations = models["MODEL_REGISTRATIONS"]
     calls = []
     registry = SimpleNamespace(register_model=lambda name, target: calls.append((name, target)))
     gate_calls = []
+    dfly_configs = {"hy_v4_flash": "upstream.config"}
 
     def capture_import(name, *args, **kwargs):
-        assert name == "vllm_ascend.device.triton_gate"
-        return SimpleNamespace(install_model_registry_gate=lambda target: gate_calls.append(target))
+        if name == "vllm_ascend.device.triton_gate":
+            return SimpleNamespace(install_model_registry_gate=lambda target: gate_calls.append(target))
+        assert name == "vllm.v1.worker.gpu.spec_decode"
+        return SimpleNamespace(speculator_config=SimpleNamespace(_CONFIG_BY_TARGET_MODEL_TYPE={"dfly": dfly_configs}))
 
     models["ModelRegistry"] = registry
+    models["find_spec"] = lambda _: object() if split_hy4_installed else None
     models["__builtins__"]["__import__"] = capture_import
     models["register_model"]()
 
     assert gate_calls == [registry]
-    assert calls == [(name, entry.model_path) for name, entry in declarations.items()]
+    expected = [(name, entry.model_path) for name, entry in declarations.items()]
+    if split_hy4_installed:
+        expected += [
+            (name, entry.alternate_model_path) for name, entry in declarations.items() if entry.alternate_model_path
+        ]
+    assert calls == expected
+    assert dfly_configs["hy_v4_flash"] == "vllm_ascend.models.hy_v4_flash.dfly_config.AscendFlashDFlyConfig"
     assert all(isinstance(target, str) for _, target in calls)
     with pytest.raises(TypeError):
         declarations["NewModel"] = next(iter(declarations.values()))

@@ -86,9 +86,10 @@ class TestAscendStoreConnector(unittest.TestCase):
         connector.connector_worker = MagicMock()
         connector.connector_worker.get_block_ids_with_load_errors.return_value = {3, 7}
 
-        result = connector.get_block_ids_with_load_errors()
-
-        self.assertEqual(result, {3, 7})
+        for layerwise, groups in ((False, 2), (True, 1)):
+            connector.use_layerwise = layerwise
+            connector.connector_worker.num_kv_cache_groups = groups
+            self.assertEqual(connector.get_block_ids_with_load_errors(), {3, 7})
 
 
 if __name__ == "__main__":

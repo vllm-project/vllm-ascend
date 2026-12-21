@@ -14,10 +14,9 @@ import pytest
 import torch
 
 
-@pytest.mark.parametrize("release", [False, True])
 @pytest.mark.parametrize("block_stride", [384, 1536])
 @pytest.mark.parametrize("num_reqs", [None, 5])
-def test_dflash_adapter_defers_import_and_preserves_manager_slots(release, block_stride, num_reqs):
+def test_dflash_adapter_defers_import_and_preserves_manager_slots(block_stride, num_reqs):
     root = Path(__file__).resolve().parents[3]
     kernel_source = root / "vllm_ascend/ops/triton/spec_decode/prepare_dflash_inputs.py"
     kernel_def = next(
@@ -52,7 +51,6 @@ def test_dflash_adapter_defers_import_and_preserves_manager_slots(release, block
     upstream = SimpleNamespace()
     namespace.update(
         Any=Any,
-        vllm_version_is=lambda version: release and version == "0.34.0",
         dflash_speculator=upstream,
         __builtins__={**vars(builtins), "__import__": guarded_import},
     )
@@ -61,7 +59,7 @@ def test_dflash_adapter_defers_import_and_preserves_manager_slots(release, block
     assert imports == []
     inputs = [object() for _ in range(28)]
     inputs[17], inputs[-1] = 384, True
-    native = inputs if release else [*inputs[:18], block_stride, *inputs[18:]]
+    native = [*inputs[:18], block_stride, *inputs[18:]]
     upstream.prepare_dflash_inputs(*native, num_reqs_override=num_reqs)
-    kernel.assert_called_once_with(*inputs, num_reqs_override=num_reqs, block_stride=None if release else block_stride)
+    kernel.assert_called_once_with(*inputs, num_reqs_override=num_reqs, block_stride=block_stride)
     assert imports == ["vllm_ascend.ops.triton.spec_decode.prepare_dflash_inputs"]

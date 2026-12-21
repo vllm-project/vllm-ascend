@@ -104,6 +104,9 @@ def test_cache_binding_does_not_load_step5_on_unsupported_workers(triton_support
     class Step5Summary(CacheLayer):
         pass
 
+    class HY4Attention(CacheLayer):
+        pass
+
     worker_utils = SimpleNamespace(defaultdict=defaultdict, extract_layer_index=lambda *args: 0)
 
     def capture_import(name, globals=None, locals=None, fromlist=(), level=0):
@@ -123,6 +126,10 @@ def test_cache_binding_does_not_load_step5_on_unsupported_workers(triton_support
             assert triton_supported, "Cache binding imported Step5's Triton dependency on an unsupported worker"
             imported.append(name)
             return SimpleNamespace(AscendStep5CSATailRing=Step5Ring, AscendStep5SparseSummaryCacheLayer=Step5Summary)
+        if name == "vllm_ascend.models.hy_v4_flash.attention":
+            assert triton_supported, "Cache binding imported HY4's Triton dependency on an unsupported worker"
+            imported.append(name)
+            return SimpleNamespace(AscendHYV4FlashAttention=HY4Attention)
         return builtins.__import__(name, globals, locals, fromlist, level)
 
     source = REPO_ROOT / "vllm_ascend/patch/worker/patch_bind_kv_cache.py"
@@ -136,7 +143,9 @@ def test_cache_binding_does_not_load_step5_on_unsupported_workers(triton_support
         "model.layers.1.attn": CacheLayer(),
     }
     if triton_supported:
-        layers.update({"model.layers.2.ring": Step5Ring(), "model.layers.3.summary": Step5Summary()})
+        layers.update(
+            {"model.layers.2.ring": Step5Ring(), "model.layers.3.summary": Step5Summary(), "hy4": HY4Attention()}
+        )
     caches = {name: object() for name in layers}
     namespace["bind_kv_cache_to_layers"](caches, layers)
 

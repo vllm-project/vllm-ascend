@@ -128,6 +128,8 @@ class TestPrefillDCPToDecodeHiSparse:
         static_forward_context: dict[str, SimpleNamespace] | None = None,
     ) -> _MemFabricPullWorker:
         worker = object.__new__(worker_cls)
+        if isinstance(worker, _HiSparsePDWorker):
+            worker._qsa = False
         worker.kv_cache_config = config
         worker.engine_id = "engine-p" if producer else "engine-d"
         worker.kv_transfer_config = KVTransferConfig(

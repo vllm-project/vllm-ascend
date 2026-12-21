@@ -1,7 +1,27 @@
+from importlib import import_module
+from importlib.util import find_spec
 from types import MappingProxyType
 from typing import NamedTuple
 
 from vllm import ModelRegistry
+
+_KV_TRANSFER_ADAPTERS = {
+    "MiniMaxM3SparseForCausalLM": ".minimax_m3.fp8_wire_cache",
+    "MiniMaxM3SparseForConditionalGeneration": ".minimax_m3.fp8_wire_cache",
+}
+
+
+def configure_kv_transfer(config) -> None:
+    """Select the model-specific KV producer adapter before worker startup."""
+    if getattr(getattr(config, "kv_transfer_config", None), "kv_role", None) != "kv_producer":
+        return
+    model = getattr(config, "model_config", None)
+    architectures = getattr(getattr(model, "hf_config", None), "architectures", None)
+    if isinstance(architectures, (list, tuple)):
+        for name in architectures:
+            if module := _KV_TRANSFER_ADAPTERS.get(name):
+                import_module(module, __name__).configure(config)
+                return
 
 
 class LazyModelRegistration(NamedTuple):
@@ -9,12 +29,23 @@ class LazyModelRegistration(NamedTuple):
 
     model_path: str
     requires_triton: bool = False
+    alternate_model_path: str | None = None
 
 
 # Keep requirements next to the lazy targets: registration and pre-import
 # validation read the same immutable metadata without importing model modules.
 MODEL_REGISTRATIONS = MappingProxyType(
     {
+        "HYV4FlashForCausalLM": LazyModelRegistration(
+            "vllm_ascend.models.hy_v4_flash.model:AscendHYV4FlashForCausalLM",
+            requires_triton=True,
+            alternate_model_path="vllm_ascend.models.hy_v4_flash.native_model:AscendHYV4FlashForCausalLM",
+        ),
+        "HYV4FlashVLForConditionalGeneration": LazyModelRegistration(
+            "vllm_ascend.models.hy_v4_flash.model:AscendHYV4FlashVLForConditionalGeneration",
+            requires_triton=True,
+            alternate_model_path="vllm_ascend.models.hy_v4_flash.vl_model:HYV4FlashVLForConditionalGeneration",
+        ),
         "Lfm2VlForConditionalGeneration": LazyModelRegistration(
             "vllm_ascend.models.lfm2_vl:AscendLfm2VLForConditionalGeneration",
         ),
@@ -177,3 +208,15 @@ def register_model():
     install_model_registry_gate(ModelRegistry)
     for architecture, registration in MODEL_REGISTRATIONS.items():
         ModelRegistry.register_model(architecture, registration.model_path)
+
+    # Preserve upstream's target-specific DFly configuration without loading models.
+    from vllm.v1.worker.gpu.spec_decode import speculator_config
+
+    target_configs = getattr(speculator_config, "_CONFIG_BY_TARGET_MODEL_TYPE", {}).get("dfly", {})
+    if "hy_v4_flash" in target_configs:
+        target_configs["hy_v4_flash"] = "vllm_ascend.models.hy_v4_flash.dfly_config.AscendFlashDFlyConfig"
+    # The split HY4 backend takes precedence when installed, just as on main.
+    if find_spec("vllm_ascend.models.hy_v4_flash.engram") is not None:
+        for architecture, registration in MODEL_REGISTRATIONS.items():
+            if registration.alternate_model_path is not None:
+                ModelRegistry.register_model(architecture, registration.alternate_model_path)
