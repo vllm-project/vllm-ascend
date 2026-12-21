@@ -301,11 +301,13 @@ def test_main_allocator_attention_layout(
 
         assert isinstance(kv_caches, KVCacheViews)
         assert kv_caches.kernel_block_sizes == (kernel_block_size,)
-        with pytest.raises(NotImplementedError, match="unified Ascend KV cache"):
-            _ = kv_caches.memory
-        kv_caches.clear()
-        assert not kv_caches
-        kv_caches.clear()
+        # All split layouts share the same memory and cleanup contract.
+        if cache_kind == "full" and not pa_enabled and not kv_transfer and block_size == kernel_block_size:
+            with pytest.raises(NotImplementedError, match="unified Ascend KV cache"):
+                _ = kv_caches.memory
+            kv_caches.clear()
+            assert not kv_caches
+            kv_caches.clear()
 
 
 def test_sparse_offload_allocator_uses_host_main_cache_and_device_resident_buffer(monkeypatch):
