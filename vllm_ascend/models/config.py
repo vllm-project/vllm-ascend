@@ -9,6 +9,7 @@ from vllm.logger import logger
 from vllm_ascend.attention.context_parallel.generic_dcp import is_pooled_pcp_producer
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.utils import dsv4_skips_indexer_topk, get_dsv4_compress_ratio
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig, VllmConfig
@@ -199,6 +200,55 @@ def _validate_deepseek_v4_tp_config(vllm_config: VllmConfig) -> None:
     max_tp_size = 16 if variant == "V4 Pro" else 8
     if tp_size > max_tp_size:
         raise ValueError(f"DeepSeek {variant} supports at most TP{max_tp_size}. Got tp_size={tp_size}.")
+
+
+def _validate_indexer_pp_config(vllm_config: VllmConfig) -> None:
+    pp_size = vllm_config.parallel_config.pipeline_parallel_size
+    if pp_size <= 1:
+        return
+
+    config = getattr(vllm_config.model_config, "hf_text_config", None)
+    if config is None:
+        return
+
+    indexer_types = getattr(config, "indexer_types", None)
+    use_index_cache = getattr(config, "use_index_cache", False)
+    if indexer_types is None and not use_index_cache:
+        return
+
+    num_hidden_layers = getattr(config, "num_hidden_layers", None)
+    if not isinstance(num_hidden_layers, int):
+        return
+
+    from vllm.distributed.utils import get_pp_indices
+
+    for pp_rank in range(pp_size):
+        start_layer, end_layer = get_pp_indices(
+            num_hidden_layers,
+            pp_rank,
+            pp_size,
+        )
+        if start_layer >= end_layer:
+            continue
+
+        if use_index_cache and getattr(config, "compress_ratios", None) is not None:
+            # V4 counts only c4 Indexers, not transformer layers. Dense
+            # and c128 layers do not populate the shared Top-K buffer.
+            has_topk = False
+            for layer_id in range(start_layer, end_layer):
+                if get_dsv4_compress_ratio(config, layer_id) != 4:
+                    continue
+                if dsv4_skips_indexer_topk(config, layer_id, start_layer):
+                    if not has_topk:
+                        raise ValueError(
+                            "Index cache dependency crosses a pipeline-parallel stage boundary: "
+                            f"PP rank {pp_rank}/{pp_size} owns layers [{start_layer}, {end_layer}), "
+                            f"but layer {layer_id} skips Top-K computation without a preceding "
+                            "Top-K recomputation in the same PP stage. "
+                            "Cross-PP Top-K index propagation is not supported."
+                        )
+                else:
+                    has_topk = True
 
 
 def validate_model_config(vllm_config: VllmConfig, ascend_config: AscendConfig) -> None:

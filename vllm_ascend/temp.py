@@ -13,6 +13,7 @@ from vllm.logger import logger
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.context_parallel.generic_dcp import get_producer_dcp_validator
 from vllm_ascend.device.hardware_profile import (
+    AttentionBackendFamily,
     FlashAttentionNpu3Model,
     HardwareCapability,
     get_current_hardware_profile,
@@ -1095,3 +1096,54 @@ def _get_dyntra_lb_scheduler_cls(*, async_scheduling: bool) -> str:
     if async_scheduling:
         return "vllm_ascend.core.dyntra_lb_scheduler.AsyncDyntraLBScheduler"
     return "vllm_ascend.core.dyntra_lb_scheduler.DyntraLBScheduler"
+
+
+def _select_attn_backend_cls(attn_selector_config) -> str:
+    use_compress = getattr(attn_selector_config, "use_compress", False)
+    use_mla = attn_selector_config.use_mla
+    use_sparse = attn_selector_config.use_sparse
+    key = (use_mla, use_sparse)
+    backend_key = (*key, use_compress)
+
+    if not attn_selector_config.use_pcp and _validate_fa3_backend(key, attn_selector_config):
+        return "vllm_ascend.attention.fa3_v1.AscendFABackend"
+
+    if _validate_flash_attn_backend(backend_key, attn_selector_config):
+        # vLLM resolves this import path to the backend class.
+        return "vllm_ascend.attention.fa_v1.AscendFlashAttentionBackend"
+
+    if _validate_flash_attn_npu_3(backend_key, attn_selector_config):
+        return "vllm_ascend.attention.flash_attention_v3.AscendFlashAttentionBackend"
+
+    backend_map = {
+        (True, False, False): "vllm_ascend.attention.mla_v1.AscendMLABackend",
+        (False, False, False): "vllm_ascend.attention.attention_v1.AscendAttentionBackend",
+        (True, True, False): "vllm_ascend.attention.sfa_v1.AscendSFABackend",
+        (True, False, True): "vllm_ascend.attention.dsa_v1.AscendDSABackend",
+    }
+    compatibility_backend_map = {
+        (
+            False,
+            False,
+        ): "vllm_ascend._310p.attention.attention_v1.AscendAttentionBackend310",
+        # TODO If MLA/SFA is supported in the future, consider implementing the logic described in these comments.
+        # (True, False): "...AscendMLABackend310",
+        # (True, True):  "...AscendSFABackend310",
+    }
+
+    if get_current_hardware_profile().attention_backend_family is AttentionBackendFamily.COMPATIBILITY:
+        return compatibility_backend_map.get(key, compatibility_backend_map[(False, False)])
+
+    if attn_selector_config.use_pcp:
+        pcp_backend_map = {
+            (True, False, False): "vllm_ascend.attention.mla_v1.AscendMLABackend",
+            (False, False, False): "vllm_ascend.attention.attention_v1.AscendAttentionBackend",
+            (True, True, False): "vllm_ascend.attention.sfa_v1.AscendSFABackend",
+            (True, False, True): "vllm_ascend.attention.dsa_v1.AscendDSABackend",
+        }
+        pcp_backend = pcp_backend_map.get(backend_key)
+        if pcp_backend is None:
+            raise NotImplementedError(f"Ascend MRV2 PCP does not support attention backend {backend_key}.")
+        return pcp_backend
+
+    return backend_map[backend_key]

@@ -34,7 +34,6 @@ os.environ["VLLM_DISABLE_SHARED_EXPERTS_STREAM"] = "1"
 
 from vllm_ascend.ascend_config import get_ascend_config, init_ascend_config
 from vllm_ascend.device.hardware_profile import (
-    AttentionBackendFamily,
     DeviceAdaptorFamily,
     HardwareCapability,
     QuantizationBackendFamily,
@@ -57,6 +56,7 @@ from vllm_ascend.models.config import (
     _normalize_mistral_large4_kv_cache_dtype,
     _validate_deepseek_v4_tp_config,
     _validate_engram_config,
+    _validate_indexer_pp_config,
     _validate_model_config,
     validate_model_config,
 )
@@ -68,12 +68,10 @@ from vllm_ascend.temp import (
     _get_decoder_append_prefill_scheduler_cls,
     _get_dyntra_lb_scheduler_cls,
     _get_reduced_cg_cap,
+    _select_attn_backend_cls,
     _setup_compile_backend,
     _update_compilation_modes,
     _validate_eplb_config,
-    _validate_fa3_backend,
-    _validate_flash_attn_backend,
-    _validate_flash_attn_npu_3,
     _validate_initial_dcp_kv_interleave,
 )
 
@@ -83,8 +81,6 @@ from vllm_ascend.utils import (
     COMPILATION_PASS_KEY,
     COMPRESSED_TENSORS_METHOD,
     FP8_METHOD,
-    dsv4_skips_indexer_topk,
-    get_dsv4_compress_ratio,
     bootstrap_custom_op_env,
     bootstrap_flashinfer_op_env,
     check_kv_extra_config,
@@ -122,129 +118,6 @@ _ASCEND_BREAKABLE_CUDAGRAPH_ARCHITECTURES: frozenset[str] = frozenset(
     }
 )
 _DEVICE_VISIBILITY_ENV_VAR = "ASCEND_RT_VISIBLE_DEVICES"
-
-
-def apply_ascend_breakable_cudagraph_allowlist() -> None:
-    """Apply Ascend's breakable-graph allowlist in the current process."""
-    from vllm.config import vllm as _vllm_config
-
-    _vllm_config.DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES = _ASCEND_BREAKABLE_CUDAGRAPH_ARCHITECTURES
-    _vllm_config.default_breakable_cudagraph_architectures.cache_clear()
-
-
-def _split_visible_devices(value: str) -> list[str]:
-    return [item.strip() for item in value.split(",") if item.strip()]
-
-
-def _is_ray_backend(value: Any) -> bool:
-    if value is None:
-        return False
-    return value == "ray" or getattr(value, "value", None) == "ray"
-
-
-def _is_ray_deployment(engine_args) -> bool:
-    """Whether this launch will resolve to the Ray executor.
-
-    ``--distributed-executor-backend`` is the explicit switch, but vLLM also
-    selects Ray when ``--data-parallel-backend ray`` is set without an explicit
-    executor: ``ParallelConfig.__post_init__`` applies that default *after*
-    ``parse_args``. This parse-time hook must therefore inspect both fields,
-    otherwise it rewrites ``ASCEND_RT_VISIBLE_DEVICES`` for a launch that ends up
-    on Ray even though vLLM ignores ``device_ids`` there.
-    """
-    if _is_ray_backend(getattr(engine_args, "distributed_executor_backend", None)):
-        return True
-    return getattr(engine_args, "data_parallel_backend", None) == "ray"
-
-
-def _narrow_visible_devices_to_device_ids(engine_args) -> None:
-    """Restrict ``ASCEND_RT_VISIBLE_DEVICES`` to the chips named by ``device_ids``.
-
-    ``--device-ids`` only renumbers the device a worker eventually binds; it never
-    restricts what the process can see. vLLM resolves the model architecture while
-    it builds the engine config, and that import path reaches
-    ``vllm.third_party.flash_linear_attention.ops.utils.get_all_max_shared_mem()``,
-    which queries every device in ``device_count()``. torch_npu creates an ACL
-    context per query, so ``ASCEND_RT_VISIBLE_DEVICES=4,5 --device-ids 1``
-    initializes chip 4 as well and npu-smi reports a process on both cards.
-
-    Narrowing the environment before that import keeps every other chip untouched.
-    The ids are renumbered to ``0..N-1`` so the worker-side two-stage mapping
-    (local_rank -> assigned id -> visible ordinal) resolves the same physical
-    chips, and child processes inherit the narrowed set.
-    """
-    device_ids = getattr(engine_args, "device_ids", None)
-    if not device_ids:
-        return
-
-    # Ray selects devices through placement groups; --device-ids is ignored and
-    # vLLM already warns about it. ``--data-parallel-backend ray`` selects Ray
-    # implicitly (ParallelConfig.__post_init__), so check that path too.
-    if _is_ray_deployment(engine_args):
-        return
-
-    # UUIDs need the CANN-side translation, which already resolves them to the
-    # physical chip; rewriting the environment would break that mapping.
-    if any(not isinstance(device_id, int) for device_id in device_ids):
-        return
-
-    current_env = os.environ.get(_DEVICE_VISIBILITY_ENV_VAR, "")
-    visible = _split_visible_devices(current_env)
-    if not visible:
-        # Nothing restricts us today: the ids are already physical chip ids.
-        physical = [str(device_id) for device_id in device_ids]
-    else:
-        # Integer ids are zero-based indices into the visible list. Leave an
-        # out-of-range value alone so vLLM reports it with its own message.
-        if any(device_id < 0 or device_id >= len(visible) for device_id in device_ids):
-            return
-        physical = [visible[device_id] for device_id in device_ids]
-
-    if len(set(physical)) != len(physical):
-        # vLLM rejects duplicate ids later; keep the error path untouched.
-        return
-
-    new_env = ",".join(physical)
-    if new_env == current_env:
-        return
-
-    os.environ[_DEVICE_VISIBILITY_ENV_VAR] = new_env
-    engine_args.device_ids = list(range(len(physical)))
-    logger.info(
-        "Narrowed %s from %s to %s for device ids %s; no other NPU will be initialized.",
-        _DEVICE_VISIBILITY_ENV_VAR,
-        current_env or "<unset>",
-        new_env,
-        engine_args.device_ids,
-    )
-
-
-def _install_device_id_narrowing(parser) -> None:
-    """Narrow the visible NPU set as soon as the CLI arguments are parsed.
-
-    ``pre_register_and_update`` runs while vLLM assembles the argument parser,
-    which is before ``parse_args`` and long before ``EngineArgs`` resolves the
-    model architecture. Wrapping the parser keeps the hook inside the public
-    platform API: no vLLM object is replaced, and the wrapper only affects the
-    parser instance handed to the platform.
-    """
-
-    if getattr(parser, "_ascend_device_id_narrowing_installed", False):
-        return
-    parser._ascend_device_id_narrowing_installed = True
-
-    for name in ("parse_args", "parse_known_args"):
-        original = getattr(parser, name, None)
-        if original is None:
-            continue
-
-        def wrapper(*args, _original=original, **kwargs):
-            result = _original(*args, **kwargs)
-            namespace = result[0] if isinstance(result, tuple) else result
-            _narrow_visible_devices_to_device_ids(namespace)
-            return result
-
-        setattr(parser, name, wrapper)
 
 
 class NPUPlatform(Platform):
@@ -478,7 +351,7 @@ class NPUPlatform(Platform):
 
     @classmethod
     def get_attn_backend_cls(cls, selected_backend, attn_selector_config, num_heads: int | None = None):
-        backend = cls._select_attn_backend_cls(attn_selector_config)
+        backend = _select_attn_backend_cls(attn_selector_config)
         # Upstream rejects a dtype the selected backend cannot store from
         # get_valid_backends, which get_attn_backend_cls calls
         # (vllm/platforms/rocm.py:594). Ascend selects its backend with a lookup
@@ -524,57 +397,6 @@ class NPUPlatform(Platform):
                 f"{backend_cls.__name__}. Reasons: kv_cache_dtype not supported.{hint}"
             )
         return backend
-
-    @classmethod
-    def _select_attn_backend_cls(cls, attn_selector_config) -> str:
-        use_compress = getattr(attn_selector_config, "use_compress", False)
-        use_mla = attn_selector_config.use_mla
-        use_sparse = attn_selector_config.use_sparse
-        key = (use_mla, use_sparse)
-        backend_key = (*key, use_compress)
-
-        if not attn_selector_config.use_pcp and _validate_fa3_backend(key, attn_selector_config):
-            return "vllm_ascend.attention.fa3_v1.AscendFABackend"
-
-        if _validate_flash_attn_backend(backend_key, attn_selector_config):
-            # vLLM resolves this import path to the backend class.
-            return "vllm_ascend.attention.fa_v1.AscendFlashAttentionBackend"
-
-        if _validate_flash_attn_npu_3(backend_key, attn_selector_config):
-            return "vllm_ascend.attention.flash_attention_v3.AscendFlashAttentionBackend"
-
-        backend_map = {
-            (True, False, False): "vllm_ascend.attention.mla_v1.AscendMLABackend",
-            (False, False, False): "vllm_ascend.attention.attention_v1.AscendAttentionBackend",
-            (True, True, False): "vllm_ascend.attention.sfa_v1.AscendSFABackend",
-            (True, False, True): "vllm_ascend.attention.dsa_v1.AscendDSABackend",
-        }
-        compatibility_backend_map = {
-            (
-                False,
-                False,
-            ): "vllm_ascend._310p.attention.attention_v1.AscendAttentionBackend310",
-            # TODO If MLA/SFA is supported in the future, consider implementing the logic described in these comments.
-            # (True, False): "...AscendMLABackend310",
-            # (True, True):  "...AscendSFABackend310",
-        }
-
-        if get_current_hardware_profile().attention_backend_family is AttentionBackendFamily.COMPATIBILITY:
-            return compatibility_backend_map.get(key, compatibility_backend_map[(False, False)])
-
-        if attn_selector_config.use_pcp:
-            pcp_backend_map = {
-                (True, False, False): "vllm_ascend.attention.mla_v1.AscendMLABackend",
-                (False, False, False): "vllm_ascend.attention.attention_v1.AscendAttentionBackend",
-                (True, True, False): "vllm_ascend.attention.sfa_v1.AscendSFABackend",
-                (True, False, True): "vllm_ascend.attention.dsa_v1.AscendDSABackend",
-            }
-            pcp_backend = pcp_backend_map.get(backend_key)
-            if pcp_backend is None:
-                raise NotImplementedError(f"Ascend MRV2 PCP does not support attention backend {backend_key}.")
-            return pcp_backend
-
-        return backend_map[backend_key]
 
     @classmethod
     def import_kernels(cls) -> None:
@@ -762,24 +584,6 @@ class NPUPlatform(Platform):
 
         return AscendMLAPrefillBackend
 
-    @staticmethod
-    def _validate_explicit_mxfp_block_size(vllm_config: VllmConfig) -> None:
-        """MXFP8 layers can bind backends outside the attention selector. Validate
-        explicit sizes here before upstream skips selection or aligns hybrid pages.
-        """
-        from vllm.config.vllm import get_layers_from_vllm_config, set_current_vllm_config
-        from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
-
-        block_size = vllm_config.cache_config.block_size
-        with set_current_vllm_config(vllm_config):
-            layers = get_layers_from_vllm_config(vllm_config, AttentionLayerBase)
-            for backend in dict.fromkeys(layer.get_attn_backend() for layer in layers.values()):
-                if not backend.is_ssm() and not backend.supports_block_size(block_size):
-                    raise ValueError(
-                        f"{backend.__name__} does not support --block-size {block_size}. "
-                        f"Supported kernel block sizes: {backend.get_supported_kernel_block_sizes()}."
-                    )
-
     @classmethod
     def update_block_size_for_backend(cls, vllm_config: VllmConfig) -> None:
         cache_config = vllm_config.cache_config
@@ -813,58 +617,9 @@ class NPUPlatform(Platform):
             return
 
         if getattr(cache_config, "user_specified_block_size", False) and is_c8_mxfp_kv_quant(vllm_config):
-            cls._validate_explicit_mxfp_block_size(vllm_config)
+            _validate_explicit_mxfp_block_size(vllm_config)
 
         super().update_block_size_for_backend(vllm_config)
-
-    @classmethod
-    def _validate_indexer_pp_config(cls, vllm_config: VllmConfig) -> None:
-        pp_size = vllm_config.parallel_config.pipeline_parallel_size
-        if pp_size <= 1:
-            return
-
-        config = getattr(vllm_config.model_config, "hf_text_config", None)
-        if config is None:
-            return
-
-        indexer_types = getattr(config, "indexer_types", None)
-        use_index_cache = getattr(config, "use_index_cache", False)
-        if indexer_types is None and not use_index_cache:
-            return
-
-        num_hidden_layers = getattr(config, "num_hidden_layers", None)
-        if not isinstance(num_hidden_layers, int):
-            return
-
-        from vllm.distributed.utils import get_pp_indices
-
-        for pp_rank in range(pp_size):
-            start_layer, end_layer = get_pp_indices(
-                num_hidden_layers,
-                pp_rank,
-                pp_size,
-            )
-            if start_layer >= end_layer:
-                continue
-
-            if use_index_cache and getattr(config, "compress_ratios", None) is not None:
-                # V4 counts only c4 Indexers, not transformer layers. Dense
-                # and c128 layers do not populate the shared Top-K buffer.
-                has_topk = False
-                for layer_id in range(start_layer, end_layer):
-                    if get_dsv4_compress_ratio(config, layer_id) != 4:
-                        continue
-                    if dsv4_skips_indexer_topk(config, layer_id, start_layer):
-                        if not has_topk:
-                            raise ValueError(
-                                "Index cache dependency crosses a pipeline-parallel stage boundary: "
-                                f"PP rank {pp_rank}/{pp_size} owns layers [{start_layer}, {end_layer}), "
-                                f"but layer {layer_id} skips Top-K computation without a preceding "
-                                "Top-K recomputation in the same PP stage. "
-                                "Cross-PP Top-K index propagation is not supported."
-                            )
-                    else:
-                        has_topk = True
 
     @classmethod
     def check_and_update_config(cls, vllm_config: VllmConfig) -> None:
@@ -912,7 +667,7 @@ class NPUPlatform(Platform):
                 if ratios:
                     config.compress_ratios = list(ratios)
 
-        cls._validate_indexer_pp_config(vllm_config)
+        _validate_indexer_pp_config(vllm_config)
 
         producer_dcp = _validate_target_dcp_config(vllm_config)
         _validate_draft_early_exit_config(vllm_config)
@@ -1111,6 +866,129 @@ class NPUPlatform(Platform):
         if draft_moe_comm_types:
             extras["draft_moe_comm_types"] = draft_moe_comm_types
         return extras
+
+
+def apply_ascend_breakable_cudagraph_allowlist() -> None:
+    """Apply Ascend's breakable-graph allowlist in the current process."""
+    from vllm.config import vllm as _vllm_config
+
+    _vllm_config.DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES = _ASCEND_BREAKABLE_CUDAGRAPH_ARCHITECTURES
+    _vllm_config.default_breakable_cudagraph_architectures.cache_clear()
+
+
+def _split_visible_devices(value: str) -> list[str]:
+    return [item.strip() for item in value.split(",") if item.strip()]
+
+
+def _is_ray_backend(value: Any) -> bool:
+    if value is None:
+        return False
+    return value == "ray" or getattr(value, "value", None) == "ray"
+
+
+def _is_ray_deployment(engine_args) -> bool:
+    """Whether this launch will resolve to the Ray executor.
+
+    ``--distributed-executor-backend`` is the explicit switch, but vLLM also
+    selects Ray when ``--data-parallel-backend ray`` is set without an explicit
+    executor: ``ParallelConfig.__post_init__`` applies that default *after*
+    ``parse_args``. This parse-time hook must therefore inspect both fields,
+    otherwise it rewrites ``ASCEND_RT_VISIBLE_DEVICES`` for a launch that ends up
+    on Ray even though vLLM ignores ``device_ids`` there.
+    """
+    if _is_ray_backend(getattr(engine_args, "distributed_executor_backend", None)):
+        return True
+    return getattr(engine_args, "data_parallel_backend", None) == "ray"
+
+
+def _narrow_visible_devices_to_device_ids(engine_args) -> None:
+    """Restrict ``ASCEND_RT_VISIBLE_DEVICES`` to the chips named by ``device_ids``.
+
+    ``--device-ids`` only renumbers the device a worker eventually binds; it never
+    restricts what the process can see. vLLM resolves the model architecture while
+    it builds the engine config, and that import path reaches
+    ``vllm.third_party.flash_linear_attention.ops.utils.get_all_max_shared_mem()``,
+    which queries every device in ``device_count()``. torch_npu creates an ACL
+    context per query, so ``ASCEND_RT_VISIBLE_DEVICES=4,5 --device-ids 1``
+    initializes chip 4 as well and npu-smi reports a process on both cards.
+
+    Narrowing the environment before that import keeps every other chip untouched.
+    The ids are renumbered to ``0..N-1`` so the worker-side two-stage mapping
+    (local_rank -> assigned id -> visible ordinal) resolves the same physical
+    chips, and child processes inherit the narrowed set.
+    """
+    device_ids = getattr(engine_args, "device_ids", None)
+    if not device_ids:
+        return
+
+    # Ray selects devices through placement groups; --device-ids is ignored and
+    # vLLM already warns about it. ``--data-parallel-backend ray`` selects Ray
+    # implicitly (ParallelConfig.__post_init__), so check that path too.
+    if _is_ray_deployment(engine_args):
+        return
+
+    # UUIDs need the CANN-side translation, which already resolves them to the
+    # physical chip; rewriting the environment would break that mapping.
+    if any(not isinstance(device_id, int) for device_id in device_ids):
+        return
+
+    current_env = os.environ.get(_DEVICE_VISIBILITY_ENV_VAR, "")
+    visible = _split_visible_devices(current_env)
+    if not visible:
+        # Nothing restricts us today: the ids are already physical chip ids.
+        physical = [str(device_id) for device_id in device_ids]
+    else:
+        # Integer ids are zero-based indices into the visible list. Leave an
+        # out-of-range value alone so vLLM reports it with its own message.
+        if any(device_id < 0 or device_id >= len(visible) for device_id in device_ids):
+            return
+        physical = [visible[device_id] for device_id in device_ids]
+
+    if len(set(physical)) != len(physical):
+        # vLLM rejects duplicate ids later; keep the error path untouched.
+        return
+
+    new_env = ",".join(physical)
+    if new_env == current_env:
+        return
+
+    os.environ[_DEVICE_VISIBILITY_ENV_VAR] = new_env
+    engine_args.device_ids = list(range(len(physical)))
+    logger.info(
+        "Narrowed %s from %s to %s for device ids %s; no other NPU will be initialized.",
+        _DEVICE_VISIBILITY_ENV_VAR,
+        current_env or "<unset>",
+        new_env,
+        engine_args.device_ids,
+    )
+
+
+def _install_device_id_narrowing(parser) -> None:
+    """Narrow the visible NPU set as soon as the CLI arguments are parsed.
+
+    ``pre_register_and_update`` runs while vLLM assembles the argument parser,
+    which is before ``parse_args`` and long before ``EngineArgs`` resolves the
+    model architecture. Wrapping the parser keeps the hook inside the public
+    platform API: no vLLM object is replaced, and the wrapper only affects the
+    parser instance handed to the platform.
+    """
+
+    if getattr(parser, "_ascend_device_id_narrowing_installed", False):
+        return
+    parser._ascend_device_id_narrowing_installed = True
+
+    for name in ("parse_args", "parse_known_args"):
+        original = getattr(parser, name, None)
+        if original is None:
+            continue
+
+        def wrapper(*args, _original=original, **kwargs):
+            result = _original(*args, **kwargs)
+            namespace = result[0] if isinstance(result, tuple) else result
+            _narrow_visible_devices_to_device_ids(namespace)
+            return result
+
+        setattr(parser, name, wrapper)
 
 
 def _normalize_sleep_backend(model_config) -> None:
@@ -1459,3 +1337,21 @@ def _config_deprecated_logging():
             warnings_logger.addHandler(handler)
 
     warnings_logger.propagate = False
+
+
+def _validate_explicit_mxfp_block_size(vllm_config: VllmConfig) -> None:
+    """MXFP8 layers can bind backends outside the attention selector. Validate
+    explicit sizes here before upstream skips selection or aligns hybrid pages.
+    """
+    from vllm.config.vllm import get_layers_from_vllm_config, set_current_vllm_config
+    from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+
+    block_size = vllm_config.cache_config.block_size
+    with set_current_vllm_config(vllm_config):
+        layers = get_layers_from_vllm_config(vllm_config, AttentionLayerBase)
+        for backend in dict.fromkeys(layer.get_attn_backend() for layer in layers.values()):
+            if not backend.is_ssm() and not backend.supports_block_size(block_size):
+                raise ValueError(
+                    f"{backend.__name__} does not support --block-size {block_size}. "
+                    f"Supported kernel block sizes: {backend.get_supported_kernel_block_sizes()}."
+                )
