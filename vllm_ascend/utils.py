@@ -2298,7 +2298,18 @@ def get_rotation_path(vllm_config: VllmConfig) -> Path | None:
     if quant_config is None:
         return None
     target_model_path = vllm_config.model_config.model
-    quant_description = getattr(quant_config, "quant_description", None) or {}
+    quant_description = getattr(quant_config, "quant_description", None)
+    if not quant_description:
+        description_path = Path(target_model_path) / "quant_model_description.json"
+        if description_path.is_file():
+            quant_description = json.loads(description_path.read_text(encoding="utf-8"))
+            if not isinstance(quant_description, dict):
+                raise ValueError(
+                    f"Invalid model weights for {target_model_path}. "
+                    "quant_model_description.json must contain an object."
+                )
+            quant_config.quant_description = quant_description
+    quant_description = quant_description or {}
     try:
         rotation_relative_path = quant_description["optional"]["quarot"]["rotation_map"]["global_rotation"]
     except (KeyError, TypeError):

@@ -988,3 +988,32 @@ def test_moe_draft_vote_skips_dp_sync_for_lockstep_consumer_mc2(
 
     assert utils.should_skip_allreduce_across_dp_group(config, includes_draft_vote=True) is expected
     assert utils.can_force_lockstep_draft_without_dp_sync(config) is expected
+
+
+def test_get_rotation_path_loads_checkpoint_metadata(tmp_path):
+    metadata = {
+        "is_rot_used": True,
+        "optional": {"quarot": {"rotation_map": {"global_rotation": "optional/quarot.safetensors"}}},
+    }
+    (tmp_path / "quant_model_description.json").write_text(json.dumps(metadata), encoding="utf-8")
+    config = SimpleNamespace(
+        quant_config=SimpleNamespace(quant_description={}),
+        model_config=SimpleNamespace(model=str(tmp_path)),
+    )
+    with mock.patch.object(utils, "_has_global_rotation_tensor", return_value=True) as has_tensor:
+        path = utils.get_rotation_path(config)
+    assert path == tmp_path / "optional" / "quarot.safetensors"
+    assert config.quant_config.quant_description == metadata
+    has_tensor.assert_not_called()
+
+
+def test_get_rotation_path_still_rejects_missing_metadata(tmp_path):
+    config = SimpleNamespace(
+        quant_config=SimpleNamespace(quant_description={}),
+        model_config=SimpleNamespace(model=str(tmp_path)),
+    )
+    with (
+        mock.patch.object(utils, "_has_global_rotation_tensor", return_value=True),
+        pytest.raises(ValueError, match="missing optional.quarot.rotation_map.global_rotation"),
+    ):
+        utils.get_rotation_path(config)
