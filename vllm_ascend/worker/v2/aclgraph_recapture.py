@@ -189,7 +189,11 @@ def _speculator_expects_capture(
         owner_steps = getattr(speculator, "num_speculative_steps", None)
         if owner_steps is not None and owner_steps <= 1:
             return False
-        width = owner_steps if vllm_version_is("0.34.0") else vllm_config.num_spec_tokens_for_verification
+        width = (
+            owner_steps
+            if vllm_version_is("0.34.0")
+            else getattr(vllm_config, "num_spec_tokens_for_verification", owner_steps)
+        )
         if width is not None and width <= 1:
             return False
     return True
@@ -260,6 +264,16 @@ def validate_recapture_scope(
                     "are currently supported."
                 )
             descs = validate_full_decode_manager(manager, label=f"Speculator ACLGraph manager '{name}'")
+            if (
+                isinstance(manager, AutoRegressiveAclGraphManager)
+                and not getattr(manager, "is_draft_model_prefill", False)
+                and any(hasattr(desc, "num_speculative_tokens") for desc in descs)
+            ):
+                raise NotImplementedError(
+                    f"Speculator ACLGraph manager '{name}' already contains dynamic-K specialized "
+                    "descriptors (num_speculative_tokens), which cannot be safely recaptured in place "
+                    "without rebuilding unspecialized base descriptors."
+                )
             active_speculators.append(
                 _SpeculatorManagerPlan(name=name, owner=owner, manager=manager, descriptors=descs)
             )

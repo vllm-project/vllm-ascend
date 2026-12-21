@@ -1023,3 +1023,42 @@ def test_recapture_composite_dmtp_speculator_full_and_speculator_only():
         assert full["recaptured_graphs"] == 6
         assert spec.native.prefill_cudagraph_manager.pool is h.fresh_pool
         assert spec.tail.cudagraph_manager.pool is h.fresh_pool
+
+
+def test_speculator_expects_capture_falls_back_to_owner_steps_when_field_missing():
+    """On vLLM 0.35.0, VllmConfig omits num_spec_tokens_for_verification."""
+    mgr = _TestAscendSpecManager(mode=CUDAGraphMode.FULL_DECODE_ONLY, descs=[_make_desc(4)])
+    vllm_cfg_035 = SimpleNamespace()
+    with patch.object(recapture_mod, "vllm_version_is", return_value=False):
+        spec_3 = SimpleNamespace(num_speculative_steps=3)
+        assert recapture_mod._speculator_expects_capture(spec_3, "decode_cudagraph_manager", mgr, vllm_cfg_035) is True
+        spec_1 = SimpleNamespace(num_speculative_steps=1)
+        assert recapture_mod._speculator_expects_capture(spec_1, "decode_cudagraph_manager", mgr, vllm_cfg_035) is False
+
+
+def test_recapture_rejects_dynamic_k_specialized_ar_decode_before_releasing_graphs():
+    """Dynamic-K fused AR decode descriptors must be rejected before dropping live graphs."""
+    h = _build_harness(num_spec_tokens_for_verification=3)
+    specialized_desc = SimpleNamespace(cg_mode=CUDAGraphMode.FULL, num_tokens=4, num_reqs=4, num_speculative_tokens=3)
+    decode_mgr = _TestAscendSpecManager(
+        mode=CUDAGraphMode.FULL_DECODE_ONLY,
+        descs=[specialized_desc],
+        pool=h.old_pool,
+    )
+    decode_mgr.is_draft_model_prefill = False
+
+    class _DynamicKARSpec(BaseSpeculator):
+        def __init__(self) -> None:
+            self.decode_cudagraph_manager = decode_mgr
+            self.num_speculative_steps = 3
+
+    h.runner.speculator = _DynamicKARSpec()
+    old_target = dict(h.mgr.graphs)
+    old_spec = dict(decode_mgr.graphs)
+
+    with h.patches(), pytest.raises(NotImplementedError, match="dynamic-K specialized"):
+        h.worker.recapture_acl_graphs(include_target=True, include_speculator=True)
+
+    # All live target and speculator graphs remain untouched.
+    assert h.mgr.graphs == old_target
+    assert decode_mgr.graphs == old_spec
