@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vllm-ascend project
 
 from types import SimpleNamespace
-from unittest import IsolatedAsyncioTestCase, skipUnless
+from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, Mock
 
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
@@ -15,10 +15,8 @@ from vllm.renderers.online_renderer import OnlineRenderer
 from tests.ut.core.test_dyntra_lb_scheduler import create_dyntra_lb_scheduler
 from tests.ut.kv_offload.utils import create_request, create_vllm_config
 from vllm_ascend.core.recompute_scheduler import AsyncRecomputeScheduler
-from vllm_ascend.utils import vllm_version_is
 
 
-@skipUnless(vllm_version_is("0.34.0"), "Release-only token budget check")
 class TestTokenBudget(IsolatedAsyncioTestCase):
     messages = [{"role": "user", "content": "hello"}]
 
