@@ -191,12 +191,13 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
             "call per step for decode and prefill alike. KV written via "
             "the triton scatter kernels over the packet views."
         )
-        # Capture-safe constant: created lazily on first use (the eager
-        # warmup run always precedes graph capture) and then reused at a
-        # stable address -- replaying a graph must never repeat a
-        # host->device copy (aclrtMemcpy is rejected in GLOBAL capture).
-        self._p_scale = None
-        self._ones_v_scale = None
+        # Build the constants eagerly so their host-to-device copies happen
+        # during module setup instead of inside a graph capture window
+        # (aclrtMemcpy is rejected in GLOBAL capture). The helpers below keep
+        # the lazy device-change fallback.
+        device = torch.npu.current_device()
+        self._p_scale = torch.tensor([QFA_INT8_SCALE_LEVEL], dtype=torch.float32, device=device)
+        self._ones_v_scale = torch.ones(self.num_kv_heads, dtype=torch.float32, device=device)
 
     def _validate_supported_config(self) -> None:
         """Reject unsupported combinations up front (review findings).
