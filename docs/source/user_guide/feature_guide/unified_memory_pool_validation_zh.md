@@ -34,7 +34,17 @@ PASS cold_prefix=384 cleared_pages=6 indexer_bytes=196608 topk_layers=2 continua
 
 写端在实验期间保持 host 服务在线。实验覆盖写端设备副本被显式清除后的跨 worker 恢复，以及从读端 HiSparse 本地 host 池按行取主 KV。自然 HBM 压力下的淘汰、官方规模权重和生产 gather 直接使用统一池行地址仍待验证。
 
-相同 DeepSeek 配置下，另行测试了分支专用的 `AscendUnifiedMemoryPoolConnector`。设置 `store_tp_size=1`、`load_async=False` 并使用新建的 MemCache 后，写端在 `validate_shared_pool` 初始化阶段报错 `ValueError: Shared pool does not yet support host-resident cache groups`。HiSparse 主 KV Source 属于 host-resident group。专用 connector 需要支持该组的 host 页注册、传输及生命周期后，才可用同一实验验收。复现时在上述命令末尾追加 `--store-connector AscendUnifiedMemoryPoolConnector`。
+### 专用 connector 对 host 与 HBM 两类页的支持
+
+修复前，`AscendUnifiedMemoryPoolConnector` 在 `validate_shared_pool` 以 `Shared pool does not yet support host-resident cache groups` 终止。设备布局使用 `num_blocks` 计算页地址，按 device 注册缓冲区并提交设备方向的拷贝。本次 A2 实验中 host Source 有 364 页，设备池有 35,200 页，两个页号使用各自的 block table。只删除检查，会让 host 地址进入设备注册或拷贝路径，也会放宽 host 页的有效上界。
+
+修复位于 vllm-ascend。UMBP scheduler 继续生成各 cache group 的 block 计划并处理跨请求 prefix lookup。HiSparse worker handle 复用 PD bulk worker 的页视图注册与 MemCache 批量传输，按 group 自身的容量校验物理页号。主 KV 在本地 host Source 与共池间复制，indexer 在 HBM 与共池间复制，Hot 和 Resident 留在本地。写端在提交完整 block 前等待 NPU 写入完成，读端按请求报告整批的恢复结果。物理对象 key 保留 UMBP 的模型命名空间、rank、group 和前缀哈希。两端均使用专用 connector。
+
+复现时在本节命令末尾加 `--store-connector AscendUnifiedMemoryPoolConnector`。添加 `--cold-reads 1000` 可让读端连续发起 1000 个独立请求。首个请求在另一张卡上冷启动，随后每次请求前重置本地 prefix cache，逐页清空上一请求的 6 张 indexer HBM 页，并保留外部池。每轮核验实际外部命中数、页内容、两层 top-k、续写 token 和 gather 后的主 KV 行。用相同前缀反复冷恢复，覆盖同一份 decode 写回内容被持续读取的情况。
+
+A2 验收通过。写端 383 个 prompt token 加第一个 decode token 补满第 3 个 block。读端 1000/1000 个请求均从共池命中 384/386 个 token，重算对照命中 0 个。每轮 6 个 indexer 页共 192 KiB 的摘要、两层 top-k 和 6 个输出 token 均与对照一致。累计 256,000 次主 KV 行 H2D 拷贝通过逐字节比对。其余 999 次清页和读回共用时 160.625 秒，含探针与比对开销。完整实验退出码为 0。容量越界、部分读取失败、统一池检索及 lookup client 两组针对性回归共 14 项通过。三方摘要和长效计数见[专用 connector 实测记录](deepseek_indexer_umbp_a2.json)。
+
+本版支持整块传输，Store TP 与引擎 TP 相同，PCP 和 DCP 均为 1。实验拓扑是同机、每个引擎 TP1。写端需要 eager host mirror。目前每次有 block 写回时会同步 NPU，性能开销尚未单独测量。该实验使用 UMBP 自身的对象 key。旧 AscendStore 对象跨 connector 格式读取、独立 P/D 服务、自然 HBM 淘汰以及生产 gather 直接使用共池行地址仍是独立验证项。
 
 ## PR 27289 review 处理
 

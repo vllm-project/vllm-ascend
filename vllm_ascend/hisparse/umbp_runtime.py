@@ -10,10 +10,13 @@ transport implementation.
 
 from __future__ import annotations
 
+from collections import defaultdict
 from collections.abc import Sequence
+from copy import copy
 from dataclasses import dataclass, replace
 from typing import Any
 
+import torch
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.umbp.data import (
     BlockLoadBatch,
@@ -32,6 +35,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.umbp.runtime.base import (
 from vllm.logger import logger
 from vllm.v1.kv_cache_interface import KVCacheConfig
 
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import MemoryLocation
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout import has_hisparse_cache_layout
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key import (
     LookupKeyClient,
     LookupKeyServer,
@@ -76,10 +81,14 @@ def _parse_umbp_key(key: str) -> tuple[int, str]:
 
 
 class _AscendSchedulerHandle(UMBPSchedulerHandle):
-    def __init__(self, vllm_config):
+    def __init__(self, vllm_config, *, mixed_pages=False):
+        self.mixed_pages = mixed_pages
+        self.prefix = vllm_config.kv_transfer_config.kv_connector_extra_config.get("cache_prefix", "")
         self.client = LookupKeyClient(vllm_config)
 
     def lookup(self, keys: Sequence[str]) -> Sequence[bool | None]:
+        if self.mixed_pages:
+            return self.client.lookup_umbp_keys([_mixed_page_key(self.prefix, key) for key in keys], registered=True)
         entries = [_parse_umbp_key(key) for key in keys]
         return self.client.lookup_umbp_keys(entries)
 
@@ -257,6 +266,94 @@ class _AscendWorkerHandle(UMBPWorkerHandle):
         self.pool.shutdown()
 
 
+def _mixed_page_key(prefix: str, key: str) -> str:
+    return f"hisparse-page-v1:{len(prefix)}:{prefix}:{key}"
+
+
+class _HiSparsePageHandle(_AscendWorkerHandle):
+    """Execute UMBP plans with the PD bulk worker's registered Host Source and NPU Indexer views."""
+
+    def __init__(self, config: HiSparseUMBRuntimeConfig):
+        self.vllm_config = copy(config.vllm_config)
+        transfer = copy(self.vllm_config.kv_transfer_config)
+        self.vllm_config.kv_transfer_config = transfer
+        options = dict(config.options)
+        parallel = self.vllm_config.parallel_config
+        store_tp = options.pop("store_tp_size", parallel.tensor_parallel_size)
+        if store_tp != parallel.tensor_parallel_size:
+            raise ValueError("HiSparse whole-page UMBP requires Store TP equal to local TP")
+        if parallel.prefill_context_parallel_size != 1 or parallel.decode_context_parallel_size != 1:
+            raise ValueError("HiSparse whole-page UMBP requires PCP=DCP=1")
+        if options.setdefault("backend", "memcache").lower() != "memcache":
+            raise ValueError("HiSparse whole-page UMBP requires MemCache")
+        if (
+            options.get("lazy_offload")
+            or options.get("enable_partial_hash_hits")
+            or not options.get("discard_partial_chunks", True)
+        ):
+            raise ValueError("HiSparse UMBP requires eager stores of complete blocks from live requests")
+        mirror = self.vllm_config.attention_config.hisparse_config
+        if transfer.kv_role != "kv_consumer" and (mirror is None or not mirror.eager_host_mirror):
+            raise ValueError("HiSparse UMBP writes require eager_host_mirror for committed Host Source rows")
+        if self.vllm_config.speculative_config is not None:
+            raise ValueError("HiSparse UMBP does not yet fence deferred speculative Host mirror writes")
+        self.prefix = options.get("cache_prefix", "")
+        transfer.kv_connector_extra_config = options
+        self.pool = KVPoolWorker(self.vllm_config, False, config.kv_cache_config)
+        self.lookup_server = None
+        self._registered = False
+
+    def register_buffers(self, kv_caches: dict[str, Any]) -> None:
+        if self._registered:
+            return
+        self.pool.register_kv_caches(kv_caches)
+        if self.pool.tp_rank == 0:
+            self.lookup_server = LookupKeyServer(self.pool, self.vllm_config)
+        self._registered = True
+
+    def _run(self, plans, *, writing: bool) -> TransferJobState:
+        job = TransferJobState(plans)
+        job.start()
+        try:
+            layout = self.pool._transfer_layout
+            assert layout is not None
+            db = self.pool.token_database
+            groups = self.pool.kv_cache_config.prefix_cacheable_group_ids
+            batches = defaultdict(list)
+            for plan in plans:
+                gid = plan.group_id
+                if gid not in groups:
+                    raise ValueError(f"HiSparse UMBP group {gid} has no transferable prefix pages")
+                host = gid in layout.host_memory_group_ids
+                capacity = layout.host_num_blocks if host else self.pool.num_blocks
+                if not 0 < plan.block_id < capacity:
+                    raise ValueError(f"Invalid HiSparse block {plan.block_id} for group {gid}")
+                size = db.get_block_size(gid)
+                addresses, sizes, _ = db.prepare_value(0, size, [], gid, block_id=plan.block_id)
+                if not sizes or any(length <= 0 for length in sizes):
+                    raise ValueError(f"Empty HiSparse page for group {gid}")
+                location = MemoryLocation.HOST if host else MemoryLocation.DEVICE
+                batches[location].append((_mixed_page_key(self.prefix, plan.key), addresses, sizes))
+            if batches and writing:
+                # The indexer and host mirror may be produced on different NPU streams.
+                torch.npu.synchronize()
+            for location, batch in batches.items():
+                keys, addresses, sizes = map(list, zip(*batch))
+                if writing:
+                    result = self.pool.m_store.put(keys, addresses, sizes, memory_location=location)
+                    ok = isinstance(result, list) and len(result) == len(keys) and all(result)
+                else:
+                    result = self.pool.m_store.get(keys, addresses, sizes, memory_location=location)
+                    ok = result is not None and len(result) == len(keys) and all(code == 0 for code in result)
+                if not ok:
+                    raise RuntimeError(f"MemCache failed to transfer {location} pages: {result}")
+            job.complete([p.key for p in plans])
+        except Exception as exc:
+            job.fail([p.key for p in plans], str(exc))
+            logger.exception("HiSparse UMBP whole-page transfer failed")
+        return job
+
+
 class AscendUMBRuntime(IUMBPRuntime):
     """UMBP runtime backed by the vLLM-Ascend PD shared pool."""
 
@@ -277,7 +374,9 @@ class AscendUMBRuntime(IUMBPRuntime):
         layout: KVLayoutDescriptor,
     ) -> UMBPSchedulerHandle:
         del namespace, topology, layout
-        return _AscendSchedulerHandle(_config_from_runtime(self.config))
+        return _AscendSchedulerHandle(
+            _config_from_runtime(self.config), mixed_pages=has_hisparse_cache_layout(self.config.kv_cache_config)
+        )
 
     def create_worker_handle(
         self,
@@ -286,4 +385,6 @@ class AscendUMBRuntime(IUMBPRuntime):
         layout: KVLayoutDescriptor,
     ) -> UMBPWorkerHandle:
         del topology, layout
+        if has_hisparse_cache_layout(self.config.kv_cache_config):
+            return _HiSparsePageHandle(self.config)
         return _AscendWorkerHandle(self.config, namespace)

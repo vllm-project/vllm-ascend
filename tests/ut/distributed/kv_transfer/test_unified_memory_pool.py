@@ -1,6 +1,10 @@
+from unittest.mock import Mock
+
 import pytest
 import torch
+from vllm.distributed.kv_transfer.kv_connector.v1.umbp.data import BlockTransferPlan, TransferJobStatus
 
+from vllm_ascend.hisparse.umbp_runtime import _HiSparsePageHandle
 from vllm_ascend.hisparse.unified_memory_pool import (
     RetrievalGranularity,
     UnifiedMemoryPool,
@@ -59,3 +63,24 @@ def test_recycled_block_invalidates_old_key_and_can_be_reactivated():
     pool.activate_blocks([1])
     assert pool.bind_block("new-prefix", 1) == 1
     assert pool.lookup_tensor_rows("indexer", [1], [0])[0].block_id == 1
+
+
+@pytest.mark.parametrize("host_block,device_result", [(3, [0]), (2, [-1]), (2, [])])
+def test_failed_mixed_page_load_does_not_complete(host_block, device_result):
+    handle = object.__new__(_HiSparsePageHandle)
+    handle.prefix = "epoch"
+    handle.pool = Mock()
+    handle.pool._transfer_layout.host_num_blocks = 3
+    handle.pool.num_blocks = 8
+    handle.pool._transfer_layout.host_memory_group_ids = {0}
+    handle.pool.kv_cache_config.prefix_cacheable_group_ids = (0, 1)
+    handle.pool.token_database.prepare_value.return_value = ([1024], [128], 0)
+    handle.pool.m_store.get.side_effect = [[0], device_result]
+    plans = [BlockTransferPlan("host", host_block, group_id=0), BlockTransferPlan("indexer", 5, group_id=1)]
+    result = handle.load_blocks(plans)
+    assert result.status == TransferJobStatus.FAILED
+    assert result.failed_keys == {"host", "indexer"}
+    if host_block == 3:
+        handle.pool.m_store.get.assert_not_called()
+    else:
+        assert handle.pool.m_store.get.call_count == 2

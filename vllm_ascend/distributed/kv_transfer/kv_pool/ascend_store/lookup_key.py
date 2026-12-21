@@ -30,6 +30,7 @@ SHARED_MTP_LOOKUP_MSG = b"shared_mtp_lookup"
 
 
 DESCRIBE_SHARED_GROUPS_MSG = b"ascend_shared_groups_v1"
+UMBP_REGISTERED_KEYS_MSG = b"ascend_umbp_registered_keys_v1"
 UMBP_KEYS_LOOKUP_MSG = b"ascend_umbp_keys_v1"
 
 
@@ -169,7 +170,7 @@ class LookupKeyClient:
             # lookup failures do not leak ZeroMQ IO threads.
             self.ctx.term()
 
-    def lookup_umbp_keys(self, entries: list[tuple[int, str]]) -> list[bool]:
+    def lookup_umbp_keys(self, entries: list[tuple[int, str]] | list[str], *, registered: bool = False) -> list[bool]:
         """Check exact shared-pool objects for UMBP logical keys.
 
         UMBP lookups can contain non-contiguous candidates during lazy
@@ -180,7 +181,8 @@ class LookupKeyClient:
         if self._closed:
             return [False] * len(entries)
         try:
-            self.socket.send_multipart([UMBP_KEYS_LOOKUP_MSG, *self.encoder.encode(entries)])
+            message = UMBP_REGISTERED_KEYS_MSG if registered else UMBP_KEYS_LOOKUP_MSG
+            self.socket.send_multipart([message, *self.encoder.encode(entries)])
             response = self.socket.recv_multipart()
             values = self.raw_decoder.decode(response)
             if len(values) != len(entries) or any(type(value) is not bool for value in values):
@@ -270,6 +272,9 @@ class LookupKeyServer:
                                 else shared.describe_groups()
                             )
                             response = [json.dumps(groups).encode()]
+                        elif msg_type == UMBP_REGISTERED_KEYS_MSG:
+                            keys = self.decoder.decode(all_frames[1:])
+                            response = self.encoder.encode(self.pool_worker.m_store.batch_is_readable(keys))
                         elif msg_type == UMBP_KEYS_LOOKUP_MSG:
                             entries = self.decoder.decode(all_frames[1:])
                             shared = self.pool_worker.shared_pool

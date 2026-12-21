@@ -75,7 +75,7 @@ class PageAudit:
         HiSparseNPUOps._gather = audit_gather
 
     def page_results(self):
-        return {"layers": self.observations, "verified_main_rows": self.checked_rows}
+        return {"layers": list(self.observations), "verified_main_rows": self.checked_rows}
 
     def clear_observed_pages(self):
         import torch
@@ -85,10 +85,14 @@ class PageAudit:
             assert torch.count_nonzero(page).item() > 0
             page.zero_()
             assert torch.count_nonzero(page).item() == 0
-        return len(self.test_pages)
+        count = len(self.test_pages)
+        self.test_pages.clear()
+        self.observations.clear()
+        self.checked_rows = 0
+        return count
 
 
-def run_engine(role, directory, model, store_connector):
+def run_engine(role, directory, model, store_connector, cold_reads):
     from vllm import LLM, SamplingParams
 
     store = {
@@ -146,9 +150,9 @@ def run_engine(role, directory, model, store_connector):
             ids += writer["tokens"][:1] + [860, 861]
             inspect_length = len(ids) + 1
         llm.collective_rpc("observe_pages", args=(inspect_length,))
-        output = llm.generate(
-            [{"prompt_token_ids": ids}], SamplingParams(temperature=0, max_tokens=6, ignore_eos=True), use_tqdm=False
-        )[0]
+        prompts = [{"prompt_token_ids": ids}]
+        sampling = SamplingParams(temperature=0, max_tokens=6, ignore_eos=True)
+        output = llm.generate(prompts, sampling, use_tqdm=False)[0]
         result = {
             "role": role,
             "prompt_len": len(ids),
@@ -159,6 +163,23 @@ def run_engine(role, directory, model, store_connector):
         if role == "writer":
             assert llm.reset_prefix_cache(reset_connector=False), "local prefix cache reset failed"
             result["zeroed_indexer_pages"] = llm.collective_rpc("clear_observed_pages")[0]
+        if role == "reader":
+            total_rows = result["verified_main_rows"]
+            assert result["cached"] == PREFIX and total_rows > 0
+            started = time.monotonic()
+            for _ in range(1, cold_reads):
+                assert llm.reset_prefix_cache(reset_connector=False)
+                assert llm.collective_rpc("clear_observed_pages") == [LAYERS * (PREFIX // BLOCK)]
+                output = llm.generate(prompts, sampling, use_tqdm=False)[0]
+                audit = llm.collective_rpc("page_results")[0]
+                assert output.num_cached_tokens == PREFIX and list(output.outputs[0].token_ids) == result["tokens"]
+                assert audit["layers"] == result["layers"] and audit["verified_main_rows"] > 0
+                total_rows += audit["verified_main_rows"]
+            result.update(
+                cold_reads=cold_reads,
+                total_verified_main_rows=total_rows,
+                repeat_elapsed_seconds=round(time.monotonic() - started, 3),
+            )
         path = directory / f"{role}.json"
         tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps(result))
@@ -236,6 +257,8 @@ def experiment(args):
                         args.model,
                         "--store-connector",
                         args.store_connector,
+                        "--cold-reads",
+                        str(args.cold_reads),
                     ],
                     env=env,
                     stdout=log,
@@ -252,7 +275,7 @@ def experiment(args):
             for role in ("reader", "control"):
                 proc = start(role, args.reader_device)
                 try:
-                    if proc.wait(timeout=300):
+                    if proc.wait(timeout=300 + (args.cold_reads * 2 if role == "reader" else 0)):
                         raise RuntimeError(f"{role} failed. See {directory}/{role}.log")
                 finally:
                     if proc.poll() is None:
@@ -276,13 +299,16 @@ if __name__ == "__main__":
         choices=["AscendStoreConnector", "AscendUnifiedMemoryPoolConnector"],
         default="AscendStoreConnector",
     )
+    parser.add_argument("--cold-reads", type=int, default=1, help="Reader requests, resetting local pages between runs")
     parser.add_argument("--writer-device", type=int, default=0)
     parser.add_argument("--reader-device", type=int, default=1)
     parser.add_argument("--role", choices=["writer", "reader", "control"])
     parser.add_argument("--directory", type=Path)
     args = parser.parse_args()
+    if args.cold_reads < 1:
+        parser.error("--cold-reads must be positive")
     if args.role:
-        run_engine(args.role, args.directory, args.model, args.store_connector)
+        run_engine(args.role, args.directory, args.model, args.store_connector, args.cold_reads)
     elif args.writer_device == args.reader_device:
         parser.error("select two different A2 devices")
     else:
