@@ -246,9 +246,13 @@ def test_shared_loader_preserves_mla_capture(monkeypatch, wrapped, materialized)
     assert target.model.dspark_aux_capture_materialized is materialized
 
 
-def test_mla_rejects_target_without_aux_capture():
+@pytest.mark.parametrize("missing_backbone", [False, True])
+def test_mla_rejects_target_without_aux_capture(missing_backbone):
     target = make_target()
-    del target.model.dspark_aux_capture_materialized
+    if missing_backbone:
+        target.model = None
+    else:
+        del target.model.dspark_aux_capture_materialized
     draft = make_draft(make_speculator().draft_model_config.hf_config)
     with pytest.raises(ValueError, match="supporting DSpark auxiliary capture"):
         draft.configure_target_aux_hidden_capture(target)
