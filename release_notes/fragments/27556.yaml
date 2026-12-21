@@ -1,8 +1,0 @@
-pr: 27556
-entries:
-  - category: bugfix
-    text: >-
-      Decode nodes running hybrid models with Mamba layers can now contribute
-      AscendStore capacity with `--no-enable-prefix-caching` without failing
-      startup checks. Set `kv_role` to `kv_consumer`, leave `enable_lookup` and
-      `save_decode_cache` disabled, and omit `store_tp_size`.
