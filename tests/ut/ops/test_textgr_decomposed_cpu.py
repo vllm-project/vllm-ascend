@@ -248,7 +248,9 @@ def test_compiled_textgr_nz_dispatch_routes_dynamically(rows, capturing, partial
         "_HC_DECOMPOSED_MAX_ROWS",
         "_HC_SEGMENTED_NORM_MIN_ROWS",
     }
-    assigns = [n for n in parsed if isinstance(n, ast.Assign) and any(getattr(t, "id", None) in want for t in n.targets)]
+    assigns = [
+        n for n in parsed if isinstance(n, ast.Assign) and any(getattr(t, "id", None) in want for t in n.targets)
+    ]
     fns = [
         n
         for n in parsed
@@ -278,7 +280,7 @@ def test_compiled_textgr_nz_dispatch_routes_dynamically(rows, capturing, partial
         inj = torch.zeros((norm.shape[0], hc_count), dtype=norm.dtype) if use_combine else None
         return norm[:, : norm.shape[1] // hc_count], inj
 
-    def fake_stock_mix(x, g, d, u, e, l, c, uc):
+    def fake_stock_mix(x, g, d, u, e, layer_idx, c, uc):
         calls.append("stock")
         return x[:, : x.shape[1] // c], torch.zeros((x.shape[0] if uc else 0, c), dtype=x.dtype)
 
