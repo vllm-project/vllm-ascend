@@ -26,7 +26,7 @@ from vllm_ascend.attention.context_parallel.mla_cp import AscendMlaDCPImpl
 from vllm_ascend.attention.flashmla import FlashMLAMetadataBuilder
 from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLAImpl
 from vllm_ascend.ops.triton.spec_decode.prepare_dflash_inputs import prepare_dflash_inputs_triton
-from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.utils import get_mamba_cache_mode, vllm_version_is
 from vllm_ascend.worker.v2.aclgraph_utils import _get_graph_update_backend
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata_factory, build_attn_metadata_wrapper
 from vllm_ascend.worker.v2.spec_decode.draft_metadata import prepare_draft_fia_lengths, update_draft_attn_metadata
@@ -236,6 +236,23 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         super().__init__(vllm_config, device)
+        self.target_commit_stream = None
+        parallel = vllm_config.parallel_config
+        if (
+            not self.context_kv_only
+            and self.speculative_config.method == "dflash"
+            and getattr(vllm_config.cache_config, "use_replayssm", False)
+            and get_mamba_cache_mode(vllm_config.cache_config) == "align"
+            and vllm_config.model_config.hf_config.model_type == "qwen3_5_moe"
+            and vllm_config.kv_transfer_config is None
+            and parallel.pipeline_parallel_size == parallel.data_parallel_size == 1
+            and parallel.tensor_parallel_size == self.speculative_config.draft_tensor_parallel_size
+            and parallel.prefill_context_parallel_size == parallel.decode_context_parallel_size == 1
+            and not self.speculative_config.enable_adaptive_verification
+        ):
+            # The draft consumes sampled IDs and target activations. Only the
+            # following target step needs the updated GDN state.
+            self.target_commit_stream = torch.npu.Stream()
         if not self.context_kv_only:
             self._lmhead_tp_validate_draft_sampling()
 

@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """GDN backend for the shared RecoverSSM metadata lifecycle."""
 
-from dataclasses import dataclass, field, fields
+from copy import copy
+from dataclasses import dataclass, field, fields, replace
 
 import torch
 from vllm.config import VllmConfig
@@ -109,6 +110,47 @@ class AscendGDNRecoverSSMMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         self._checkpoint_indices = torch.empty_like(self._ones)
         self._context: GDNRecoverSSMCommitContext | None = None
         self._capturing = False
+
+        spec = vllm_config.speculative_config
+        self.share_recover_decode = (
+            spec is not None
+            and spec.method == "dflash"
+            and not spec.enable_adaptive_verification
+            and self.use_full_cuda_graph
+            and self.use_spec_decode
+            and not self._ascend_gdn_checkpoints
+            and vllm_config.parallel_config.prefill_context_parallel_size == 1
+            and get_mamba_cache_mode(vllm_config.cache_config) == "align"
+            and self._num_mamba_speculative_blocks == 0
+        )
+        if self.share_recover_decode:
+            from vllm_ascend.ops.triton.mamba.graph_state import GDNGraphStateUpdater
+
+            self.mamba_aligned_state_indices: torch.Tensor | None = None
+            self.graph_state_updater = GDNGraphStateUpdater()
+
+    def reuse_recover_decode(self, leader, block_table, writes):
+        """Share request layout but bind the follower's checkpoint, convolution and commit state."""
+        commit = leader.recoverssm_commit
+        assert commit is not None and commit.request_indices is None
+        rows = leader.spec_state_indices_tensor.size(0)
+        dest = self._checkpoint_indices.view(-1, 1)
+        source = self.mamba_aligned_state_indices
+        assert source is not None and source.size(1) == 1
+        writes.append((source, dest, leader.num_spec_decodes, rows, self._SPEC_GRAPH_PAD_SLOT_ID, None))
+        states = dest[:rows]
+        result = copy(leader)
+        result.spec_state_indices_tensor = states
+        result.recoverssm_context = self._get_context()
+        result.recoverssm_commit = replace(commit, state_indices=states, block_table=block_table)
+        spec = getattr(leader, "spec_decode_metadata", None)
+        if spec is not None:
+            conv = spec.spec_causal_conv1d
+            conv_rows = conv.query_start_loc.size(0) - 1
+            result.spec_decode_metadata = replace(
+                spec, spec_causal_conv1d=replace(conv, cache_indices=states[:conv_rows, 0])
+            )
+        return result
 
     def build(
         self,
