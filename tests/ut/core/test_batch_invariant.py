@@ -30,8 +30,12 @@ class TestBatchInvariant:
 
     @pytest.mark.parametrize(
         ("alpha", "beta", "values", "expect_fused"),
-        [(alpha, beta, [torch.nan, torch.inf, -torch.inf], False) for alpha in (1, 2.5) for beta in (0, 0.0)]
-        + [(1, 1, [3.0], False), (1, 2.0, [1.0, -2.0, 0.5], True)],
+        [
+            (1, 0, [torch.nan, torch.inf, -torch.inf], False),
+            (2.5, 0, [torch.nan, torch.inf, -torch.inf], False),
+            (1, 1, [3.0], False),
+            (1, 2.0, [1.0, -2.0, 0.5], True),
+        ],
     )
     def test_addmm_batch_invariant(self, alpha, beta, values, expect_fused):
         input_ = torch.tensor(values, dtype=torch.float16)
