@@ -74,10 +74,8 @@ variants:
       # does not belong in an Ascend command.
       - '--trust-remote-code'
     min_vllm_version: '0.23.0'
-    tp: 8
+    tp: {ascend_910c: 16, ascend_910b: 8}
     extra_args:
-      - '--data-parallel-size'
-      - '2'
       - '--enable-expert-parallel'
       - '--seed'
       - '1024'
@@ -265,12 +263,15 @@ presets:
     strategy: single_node_tp
     variants: [ascend_w8a8]
     default: true
+    tp: 8
     description: >-
       DP2 x TP8 with 3-token deepseek_mtp speculative decoding on one Atlas
       800 A3 node, per tutorial section 5.1.
     select:
       frontend: python
     args:
+      - '--data-parallel-size'
+      - '2'
       # Bind address and port from the tutorial section 5.1 command; every
       # other serving flag is the variant's own set.
       - '--host'
@@ -447,6 +448,7 @@ presets:
     # Applied by default on ascend_910c x pd_cluster once the QuaRot variant
     # is selected. Picking Baseline drops it.
     default: true
+    router_port: 8000
     remove_args:
       # Guard: drop --data-parallel-hybrid-lb; the builder emits it on
       # multi-node DEP pools, and the tutorial lane does not use it.
