@@ -227,6 +227,7 @@ Single-node deployment completes both Prefill and Decode within the same node. T
     export HCCL_BUFFSIZE=1024
     export TASK_QUEUE_ENABLE=1
     export HCCL_OP_EXPANSION_MODE=AIV
+    export HCCL_IF_IP=127.0.0.1
 
     # Model from Section 3.1; replace the path with the directory recorded
     # during download
@@ -252,6 +253,10 @@ Single-node deployment completes both Prefill and Decode within the same node. T
         --speculative-config '{"method": "dspark", "num_speculative_tokens": 7, "enforce_eager": true}'  \
         --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}'
     ```
+
+    `HCCL_IF_IP=127.0.0.1` keeps HCCL on the loopback interface for this
+    single-node deployment. Without it, startup without a multi-node HCCL
+    fabric can fail with `hcclGetRootInfo` error code 19.
 
 Key Parameter Descriptions:
 
