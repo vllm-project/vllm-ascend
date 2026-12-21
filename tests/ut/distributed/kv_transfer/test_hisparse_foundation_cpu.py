@@ -1324,6 +1324,7 @@ def test_c8_overlap_refreshes_shared_route_on_every_leader_forward(prefill_mask_
     cache.prefetch_decode_group = True
     handle = sfa_hisparse.AscendHiSparseCacheHandle(cache)
     impl.ascend_hisparse_cache_handle = handle
+    impl._fused_plan = None
     impl._fused_checked = True
     impl._fused_enabled = False
     impl.hisparse_cache = cache
