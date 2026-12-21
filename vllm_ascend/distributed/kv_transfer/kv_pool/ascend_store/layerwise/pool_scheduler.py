@@ -71,7 +71,16 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
             KVPPConfig.from_vllm_config(vllm_config).size if getattr(vllm_config, "additional_config", None) else 1
         )
         self.load_async = False
+        self._prepared_prefix_loads: dict[str, LoadSpec | None] = {}
         self.layerwise_offload = self.use_layerwise and get_layerwise_reuse_backing_bytes(kv_cache_config) is not None
+        if self.layerwise_offload and not getattr(
+            vllm_config.scheduler_config.get_scheduler_cls(), "supports_layerwise_offload_prefix", False
+        ):
+            raise ValueError(
+                "Layerwise shared-buffer offload requires a scheduler that coordinates local prefix recovery. "
+                "Use the default scheduler, or integrate "
+                "LayerwiseOffloadSchedulerMixin into the custom class."
+            )
         self.block_key_hybrid = self.use_block_key_layerwise and self.use_hybrid
         self.layerwise_keys = (
             self.layerwise_backend.bind_layerwise_keys(
@@ -243,6 +252,46 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
     def _process_hit_without_alloc(self, hit_tokens: int) -> bool:
         return hit_tokens > 0
 
+    def get_local_cache_hit_limit(self, request: Request, max_cache_hit_length: int | None = None) -> int | None:
+        """Bound initial APC adoption by this attempt's recoverable pool hit."""
+        self._prepared_prefix_loads.pop(request.request_id, None)
+        if not self.layerwise_offload or request.num_computed_tokens != 0:
+            return None
+        self.load_specs.pop(request.request_id, None)
+        self._prepared_prefix_loads[request.request_id] = None
+        # A local-only request cannot use displaced layer KV. Recompute it
+        # without changing Request's external-read/scoring contract.
+        if not self.enable_lookup or request.skip_reading_external_kv:
+            return 0
+        token_len = request.get_max_cache_hit_length(max_cache_hit_length)
+        reuse_limit = self._lookup_reuse_limit(request)
+        if reuse_limit is not None:
+            token_len = min(token_len, reuse_limit)
+        result = self._lookup_external_hit_tokens(request, 0, token_len)
+        hit_tokens, _ = self._process_lookup_result(request, 0, result, reuse_limit)
+        self._prepared_prefix_loads[request.request_id] = self.load_specs.pop(request.request_id, None)
+        return hit_tokens
+
+    def get_num_new_matched_tokens(self, request: Request, num_computed_tokens: int) -> tuple[int, bool]:
+        if request.request_id not in getattr(self, "_prepared_prefix_loads", {}):
+            return super().get_num_new_matched_tokens(request, num_computed_tokens)
+        load_spec = self._prepared_prefix_loads.pop(request.request_id)
+        self.load_specs.pop(request.request_id, None)
+        if load_spec is None:
+            return 0, False
+        if num_computed_tokens > load_spec.kvpool_cached_tokens:
+            raise RuntimeError("Local prefix exceeds the prepared layerwise offload recovery boundary")
+        load_spec.vllm_cached_tokens = num_computed_tokens
+        self.load_specs[request.request_id] = load_spec
+        # Zero external extension still needs reads for displaced layers.
+        return load_spec.kvpool_cached_tokens - num_computed_tokens, self.load_async
+
+    def discard_initial_prefix_load(self, request: Request) -> None:
+        """A sibling connector was selected to supply this initial prefix."""
+        if self.layerwise_offload:
+            self._prepared_prefix_loads.pop(request.request_id, None)
+            self.load_specs.pop(request.request_id, None)
+
     def _build_req_meta(
         self,
         request_tracker: RequestTracker,
@@ -276,6 +325,8 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput, *, writeback_starts: dict[str, int] | None = None
     ) -> AscendConnectorMetadata:
+        for req_id in scheduler_output.finished_req_ids | (scheduler_output.preempted_req_ids or set()):
+            getattr(self, "_prepared_prefix_loads", {}).pop(req_id, None)
         metadata = super().build_connector_meta(scheduler_output, writeback_starts=writeback_starts)
         if self.use_block_key_layerwise and self.layerwise_offload and metadata.requests:
             # All ranks need the same keys, including ranks that share a writer.

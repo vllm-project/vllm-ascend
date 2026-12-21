@@ -4227,6 +4227,31 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
         self.assertIsNone(load_range.partial_block_index)
         self.assertEqual(worker.layer_save_tasks[1], [])
 
+    def test_initial_offload_reads_only_pages_covering_the_adopted_endpoint(self):
+        for endpoint, pool_hit, expected_blocks in ((0, 64, 0), (15, 16, 1), (16, 64, 1), (31, 64, 2)):
+            with self.subTest(endpoint=endpoint, pool_hit=pool_hit):
+                worker = self._make_gva_worker()
+                worker._reused_layers_by_group = {0: {1}}
+                worker._compute_reachable_load_masks = MagicMock(return_value=None)
+                info = SimpleNamespace(size=lambda: 64, gva_list=lambda: [201])
+                worker.m_store.batch_get_key_info.side_effect = lambda keys, info=info, **kwargs: [info] * len(keys)
+                worker.m_store.batch_add_lease.side_effect = lambda keys, ttl: [0] * len(keys)
+                request = self._make_multi_block_gva_request(["h0", "h1", "h2", "h3"])
+                request.load_spec = LoadSpec(0, endpoint, True, kvpool_store_skip_tokens=pool_hit)
+
+                worker._data_plane._prepare_load_gvas([request])
+                worker._process_load_for_layer_batch([request], 1)
+
+                worker._compute_reachable_load_masks.assert_called_once_with(request, endpoint)
+                if expected_blocks:
+                    self.assertEqual(len(request.transfer.load_keys), expected_blocks)
+                    load_range = worker.layer_load_tasks[1][0].block_ranges[0]
+                    self.assertEqual((load_range.start_block, load_range.end_block), (0, expected_blocks))
+                    self.assertIsNone(load_range.partial_block_index)
+                else:
+                    worker.m_store.batch_get_key_info.assert_not_called()
+                    self.assertEqual(worker.layer_load_tasks[1], [])
+
     def test_partial_prefill_is_saved_and_loaded_for_reused_layer(self):
         worker = make_worker(self, extra_config={"backend": "memcache"}, use_layerwise=True)
         worker.layerwise_offload = True
