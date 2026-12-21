@@ -503,6 +503,7 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
         def _slice_reqs(x):
             return x[:num_actual_reqs] if x is not None else None
 
+        extra_kwargs: dict[str, Any] = {} if vllm_version_is("0.35.0") else {"pcp_partitioned": self._pcp_partitioned}
         return AscendCommonAttentionMetadata(
             query_start_loc=self.query_start_loc[: num_actual_reqs + 1],
             query_start_loc_cpu=self.query_start_loc_cpu[: num_actual_reqs + 1],
@@ -513,7 +514,7 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
             num_actual_tokens=num_actual_tokens,
             max_query_len=self.max_query_len,
             pcp_context=self.pcp_context,
-            **({} if vllm_version_is("0.35.0") else {"pcp_partitioned": self._pcp_partitioned}),
+            **extra_kwargs,
             pcp_cache_group_idx=self.pcp_cache_group_idx,
             draft_index=self.draft_index,
             decode_token_per_req=self.decode_token_per_req,

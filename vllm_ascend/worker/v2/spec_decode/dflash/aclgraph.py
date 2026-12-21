@@ -83,7 +83,8 @@ class DFlashAclGraphManager(AscendGraphManagerMixin, DFlashCudaGraphManager):
         speculator = self.speculator
         attn_backends = getattr(speculator, "attn_backends", None)
         if getattr(speculator, "supports_decode_metadata_update", False) or (
-            bool(attn_backends)
+            isinstance(attn_backends, dict)
+            and bool(attn_backends)
             and all(
                 isinstance(backend, type) and issubclass(backend, AscendFlashAttentionBackend)
                 for backend in attn_backends.values()
