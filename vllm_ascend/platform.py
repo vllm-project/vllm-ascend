@@ -34,6 +34,7 @@ os.environ["VLLM_DISABLE_SHARED_EXPERTS_STREAM"] = "1"
 
 from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config, init_ascend_config
 from vllm_ascend.attention.context_parallel.generic_dcp import (
+    ProducerDCPValidator,
     get_producer_dcp_validator,
     is_pooled_pcp_producer,
     validate_producer_dcp_config,
@@ -57,6 +58,7 @@ from vllm_ascend.utils import (
     dsv4_skips_indexer_topk,
     get_dsv4_compress_ratio,
     bootstrap_custom_op_env,
+    bootstrap_flashinfer_op_env,
     check_kv_extra_config,
     enable_sfa_dcp,
     is_c8_mxfp_kv_quant,
@@ -92,7 +94,7 @@ else:
 _CUSTOM_OP_REGISTERED = False
 # TODO: Temporary Ascend allowlist overriding the upstream breakable-graph
 # Remove once all models finish breakable-graph migration.
-_ASCEND_BREAKABLE_CUDAGRAPH_ARCHITECTURES: frozenset[str] = frozenset()
+_ASCEND_BREAKABLE_CUDAGRAPH_ARCHITECTURES: frozenset[str] = frozenset({"Glm5NextForConditionalGeneration"})
 _MINIMAX_M3_ARCHITECTURES = frozenset(
     {
         "MiniMaxM3SparseForCausalLM",
@@ -326,6 +328,7 @@ class NPUPlatform(Platform):
         """
         # Keep runtime initialization lazy and independent of compute-op flags.
         bootstrap_custom_op_env()
+        bootstrap_flashinfer_op_env()
         import_module("vllm_ascend.vllm_ascend_C")
         return torch.ops._C_ascend.get_physical_device_id(device_id)
 
@@ -577,6 +580,7 @@ class NPUPlatform(Platform):
         if _CUSTOM_OP_REGISTERED:
             return
         bootstrap_custom_op_env()
+        bootstrap_flashinfer_op_env()
         _CUSTOM_OP_REGISTERED = True
 
     @classmethod
@@ -896,7 +900,8 @@ class NPUPlatform(Platform):
 
         cls._validate_indexer_pp_config(vllm_config)
 
-        _validate_target_dcp_config(vllm_config)
+        producer_dcp = _validate_target_dcp_config(vllm_config)
+        _validate_draft_early_exit_config(vllm_config)
         _validate_adaptive_verification_config(vllm_config)
         _validate_draft_decode_context_parallel_config(vllm_config)
         _validate_parallel_config(vllm_config)
@@ -948,6 +953,10 @@ class NPUPlatform(Platform):
 
             configure_kv_transfer(vllm_config)
 
+        # Capture the pool identity after quantization detection and before worker startup.
+        if prepare_identity := getattr(producer_dcp, "prepare_pool_model_identity", None):
+            prepare_identity(vllm_config)
+
     @classmethod
     def set_additional_forward_context(
         cls,
@@ -988,7 +997,7 @@ class NPUPlatform(Platform):
             get_mrv2_in_profile_run,
             select_draft_moe_comm_routes,
             select_moe_comm_method,
-            use_cann_megamoe,
+            should_run_megamoe_for_batch,
         )
         from vllm_ascend.ops.fused_moe.moe_comm_method import get_moe_comm_method
         from vllm_ascend.quantization.utils import get_dynamic_mx_quant_scale_alg
@@ -1065,7 +1074,7 @@ class NPUPlatform(Platform):
         extras = {
             "moe_comm_type": moe_comm_type,
             "moe_comm_method": moe_comm_method,
-            "use_mega_moe": use_cann_megamoe(vllm_config),
+            "use_mega_moe": should_run_megamoe_for_batch(max_tokens_across_dp, vllm_config),
             "is_decode_only_node": _is_decode_only_node(vllm_config),
             "capturing": capturing,
             "mmrs_fusion": mmrs_fusion,
@@ -1858,7 +1867,6 @@ def _setup_compile_backend(
                 "vllm::dsa_v41_forward",
                 "vllm::minimax_m3_sparse_forward",
                 "vllm::minimax_m3_fused_sparse_forward",
-                "vllm::glm5next_kda_forward_with_output",
                 "vllm::qwen_gdn_attention_core_norm_with_output",
                 "vllm::qwen_gdn_packed_attention_core_norm_scatter_with_output",
                 "vllm::qwen_gdn_packed_attention_core_norm_with_output",
@@ -2708,18 +2716,20 @@ def _validate_parallel_config(vllm_config: VllmConfig) -> None:
             )
 
 
-def _validate_target_dcp_config(vllm_config: VllmConfig) -> None:
-    """Validate DCP support for the target model."""
+def _validate_target_dcp_config(vllm_config: VllmConfig) -> ProducerDCPValidator | None:
+    """Return the model adapter only for a validated producer DCP deployment."""
     if vllm_config.parallel_config.decode_context_parallel_size <= 1:
-        return
+        return None
 
     model_config = vllm_config.model_config
     if (validator := get_producer_dcp_validator(model_config)) is not None:
         validate_producer_dcp_config(vllm_config, validator)
-    elif not model_supports_dcp(model_config):
+        return validator
+    if not model_supports_dcp(model_config):
         raise ValueError(
             "Decode Context Parallelism (DCP) is not supported for GQA/MQA models with this attention backend."
         )
+    return None
 
 
 def _get_deepseek_v4_variant(model_config: ModelConfig) -> str | None:
@@ -2760,6 +2770,15 @@ def _validate_speculative_watermarking(vllm_config: VllmConfig) -> None:
             "Watermarking with probabilistic speculative decoding is not supported on NPU. "
             "Remove --watermark-config or disable speculative decoding."
         )
+
+
+def _validate_draft_early_exit_config(vllm_config: VllmConfig) -> None:
+    spec = vllm_config.speculative_config
+    if spec is None or vllm_version_is("0.35.0"):
+        return
+
+    if spec.draft_early_exit:
+        raise ValueError("draft_early_exit requires CUDA graph WHILE nodes and is not supported on Ascend.")
 
 
 def _validate_adaptive_verification_config(vllm_config: VllmConfig) -> None:

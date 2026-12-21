@@ -71,6 +71,16 @@ def test_ascend_fused_moe_lora_initializes_skipped_upstream_fields() -> None:
     assert wrapper._shared_experts is shared_experts
     assert wrapper.n_slices == 256 * 3
 
+    wrapper.fully_sharded = False
+    wrapper.max_loras = 1
+    wrapper.w13_lora_a_stacked = wrapper.w13_lora_b_stacked = ()
+    wrapper.w2_lora_a_stacked = wrapper.w2_lora_b_stacked = ()
+    wrapper.adapter_enabled = torch.zeros(2, dtype=torch.int)
+    wrapper.punica_wrapper = Mock(spec=PunicaWrapperBase)
+    context = wrapper._build_lora_context()
+    assert context.aux_stream is None
+    assert context.events is None
+
 
 def test_ascend_fused_moe_lora_omits_shared_experts_attr_when_absent() -> None:
     with (
@@ -387,6 +397,7 @@ def test_assert_warns_once_for_shared_experts() -> None:
 )
 def test_decode_metadata_refreshes_no_lora(index_mapping, expected_no_lora) -> None:
     wrapper = object.__new__(PunicaWrapperNPU)
+    wrapper.indices_len = [None] * 4
     mapping = SimpleNamespace(index_mapping=index_mapping)
     wrapper._single_lora_mask = None
     with patch.object(PunicaWrapperBase, "update_metadata"):
