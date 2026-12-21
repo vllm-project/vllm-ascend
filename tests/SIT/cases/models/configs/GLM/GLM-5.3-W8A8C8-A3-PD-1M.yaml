@@ -19,7 +19,6 @@ config:
     dp_size_local: 1
     dp_rank_start: 0
     tp_size: 2
-    cp_size: 8
     pp_size: 2
     nnodes: 2
     node_rank: 0
@@ -35,7 +34,6 @@ config:
     dp_size_local: 1
     dp_rank_start: 0
     tp_size: 2
-    cp_size: 8
     pp_size: 2
     nnodes: 2
     node_rank: 1
@@ -81,7 +79,6 @@ env_common: &env_common
   TORCH_EXTENSIONS_DIR: "/tmp/torch_extensions"
 #  python_root: "/usr/local/python3.12.13"
 #  LD_LIBRARY_PATH: "$python_root/lib/python3.12/site-packages/memfabric_hybrid/lib:$LD_LIBRARY_PATH"
-
   VLLM_USE_MODELSCOPE: "true"
 
 env_prefill: &env_prefill
@@ -144,7 +141,7 @@ templates:
       - "--gpu-memory-utilization"
       - "0.85"
       - "--prefill-context-parallel-size"
-      - "${CP_SIZE}"
+      - "8"
       - "--cp-kv-cache-interleave-size"
       - "128"
       - "--max-num-seqs"
@@ -214,15 +211,13 @@ templates:
       - "--gpu-memory-utilization"
       - "0.85"
       - "--prefill-context-parallel-size"
-      - "${CP_SIZE}"
+      - "8"
       - "--cp-kv-cache-interleave-size"
       - "128"
       - "--max-num-seqs"
       - "64"
       - "--max-num-batched-tokens"
       - "16384"
-      - "--api-server-count"
-      - "8"
       - "--enforce-eager"
       - "--decode-context-parallel-size"
       - "16"
@@ -231,7 +226,7 @@ templates:
       - "--speculative-config"
       - '{"num_speculative_tokens": 1, "method": "mtp", "enforce_eager": true}'
       - "--kv-transfer-config"
-      - '{"kv_connector": "MultiConnector", "kv_role": "kv_producer", "engine_id": "0", "kv_port": "30000", "kv_connector_extra_config": {"connectors": [{"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_producer", "kv_port": "30000", "kv_connector_extra_config": {"use_ascend_direct": true, "use_layerwise": true}}]}}'
+      - '{"kv_connector": "MultiConnector", "kv_role": "kv_producer", "engine_id": "1", "kv_port": "30000", "kv_connector_extra_config": {"connectors": [{"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_producer", "kv_port": "30000", "kv_connector_extra_config": {"use_ascend_direct": true, "use_layerwise": true}}]}}'
 
   - node_index: 2
     envs:
@@ -292,7 +287,7 @@ templates:
       - "--speculative-config"
       - '{"num_speculative_tokens": 5, "method": "mtp", "enforce_eager": false}'
       - "--kv-transfer-config"
-      - '{"kv_connector": "MultiConnector", "kv_role": "kv_consumer", "engine_id": "1", "kv_port": "30200", "kv_connector_extra_config": {"connectors": [{"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_consumer", "kv_port": "30200", "kv_connector_extra_config": {"use_ascend_direct": true, "use_layerwise": true}}]}}'
+      - '{"kv_connector": "MultiConnector", "kv_role": "kv_consumer", "engine_id": "2", "kv_port": "30200", "kv_connector_extra_config": {"connectors": [{"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_consumer", "kv_port": "30200", "kv_connector_extra_config": {"use_ascend_direct": true, "use_layerwise": true}}]}}'
 
   - node_index: 3
     envs:
@@ -354,7 +349,7 @@ templates:
       - "--speculative-config"
       - '{"num_speculative_tokens": 5, "method": "mtp", "enforce_eager": false}'
       - "--kv-transfer-config"
-      - '{"kv_connector": "MultiConnector", "kv_role": "kv_consumer", "engine_id": "1", "kv_port": "30200", "kv_connector_extra_config": {"connectors": [{"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_consumer", "kv_port": "30200", "kv_connector_extra_config": {"use_ascend_direct": true, "use_layerwise": true}}]}}'
+      - '{"kv_connector": "MultiConnector", "kv_role": "kv_consumer", "engine_id": "3", "kv_port": "30200", "kv_connector_extra_config": {"connectors": [{"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_consumer", "kv_port": "30200", "kv_connector_extra_config": {"use_ascend_direct": true, "use_layerwise": true}}]}}'
 
 benchmarks:
   perf_function:
