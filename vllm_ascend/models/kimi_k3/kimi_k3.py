@@ -1228,8 +1228,8 @@ class AscendKimiLinearModel(UpstreamKimiLinearModel):
         config = vllm_config.model_config.hf_text_config
         self.config = config
         self.vocab_size = config.vocab_size
-        # Only the last PP stage loads the drafter. Select its aux contract
-        # on every stage before upstream reserves receive buffers/relay slots.
+        # Only the last PP stage loads the drafter. Each target stage must
+        # select the stream before reserving receive buffers and relay slots.
         spec_config = vllm_config.speculative_config
         if spec_config is not None and spec_config.method == "dspark":
             self.dspark_aux_capture_materialized = envs.VLLM_KIMI_K3_AUX_ATTN_RES_STREAM
@@ -1696,9 +1696,6 @@ class AscendKimiLinearForCausalLM(UpstreamKimiLinearForCausalLM, KimiMixtureOfEx
                 self.moe_mlp_layers.append(layer.mlp)
         self.extract_moe_parameters()
 
-    def set_dspark_aux_capture_materialized(self, enabled: bool) -> None:
-        self.model.dspark_aux_capture_materialized = enabled
-
     def get_model_state_cls(self):
         """Use the Ascend hybrid state instead of the inherited ROCm one.
 
@@ -1827,6 +1824,3 @@ class AscendKimiK3ForConditionalGeneration(UpstreamKimiK3ForConditionalGeneratio
 
     def get_language_model(self) -> AscendKimiLinearForCausalLM:
         return self.language_model
-
-    def set_dspark_aux_capture_materialized(self, enabled: bool) -> None:
-        self.language_model.set_dspark_aux_capture_materialized(enabled)
