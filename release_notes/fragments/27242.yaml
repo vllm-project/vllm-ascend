@@ -1,0 +1,8 @@
+pr: 27242
+entries:
+  - category: bugfix
+    text: >-
+      Fixed Ascend Triton Mamba align precopy and postprocess kernels applying
+      speculative token bias to positional recurrent states (conv_width < 0),
+      preventing state corruption during speculative decoding.
+    hardware: [A2, A3]
