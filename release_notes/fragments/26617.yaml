@@ -21,3 +21,12 @@ entries:
       are required.
     model: glm-5.3-flash
     hardware: [A3]
+  - category: performance
+    text: >-
+      In a decode-stage test on A3 with 4 cards (8 dies) serving
+      Qwen3.5-w4a8, the new STAIR search defaults (16/8) reduced TPOT mean, P90
+      and P99 by about 1% relative to the previous defaults (64/32) at
+      concurrency 44 with 16k/1k input/output lengths across three repeated
+      runs. No configuration changes are required.
+    model: qwen3.5-w4a8
+    hardware: [A3]
