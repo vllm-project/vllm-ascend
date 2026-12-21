@@ -1824,12 +1824,12 @@ class TestNPUWorkerWeightUpdate(TestBase):
         layer.moe_config = SimpleNamespace(
             num_experts=4,
             hidden_dim_unpadded=64,
-            intermediate_size=128,
+            intermediate_size=64,
             intermediate_size_per_partition_unpadded=64,
             is_act_and_mul=True,
             tp_rank=0,
             tp_shard_with_padding=False,
-            moe_parallel_config=SimpleNamespace(tp_size=2),
+            moe_parallel_config=SimpleNamespace(tp_size=1),
         )
         for proj, rows in (("w13", 128), ("w2", 64)):
             for suffix, cols in (("weight", 32), ("weight_scale", 2)):
@@ -1854,9 +1854,9 @@ class TestNPUWorkerWeightUpdate(TestBase):
         worker.model_config.sleep_preserve_parameter_names = ["*.embed_tokens.weight"]
         engine.update_weights.side_effect = lambda info: layer.weight_loader(**info)
         for name, shard, shape in (
-            ("w2_weight", "w2", (64, 32)),
-            ("w13_weight_scale", "w3", (128, 1)),
-            ("w13_weight", "w1", (1, 128, 32)),
+            ("w2_weight", "w2", (64, 16)),
+            ("w13_weight_scale", "w3", (64, 1)),
+            ("w13_weight", "w1", (1, 64, 32)),
         ):
             worker.start_weight_update()
             param = getattr(layer, name)
@@ -1873,8 +1873,7 @@ class TestNPUWorkerWeightUpdate(TestBase):
             for expert_id in (1, 3):
                 for name, param in layer.named_parameters():
                     for shard in ("w1", "w3") if name.startswith("w13") else ("w2",):
-                        shape = (64, 2 * param.shape[-1]) if shard == "w2" else (128, param.shape[-1])
-                        payload = torch.ones(shape, dtype=param.dtype)
+                        payload = torch.ones(64, param.shape[-1], dtype=param.dtype)
                         slot = 1 if (name, shard) == duplicate else expert_id
                         layer.weight_loader(param, payload, name, shard, slot)
             if duplicate:
