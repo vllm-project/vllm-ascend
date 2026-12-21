@@ -15,7 +15,8 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 #
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager, nullcontext
 from typing import Any, cast
 
 import numpy as np
@@ -23,6 +24,7 @@ import torch
 from vllm.config import VllmConfig, get_layers_from_vllm_config, set_current_vllm_config
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import get_dcp_group
+from vllm.logger import logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
@@ -57,6 +59,7 @@ from vllm_ascend.worker.v2.spec_decode.pcp_utils import (
 
 class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
     _speculator_name = "DSpark"
+    _context_only_prefill = False
     # DSpark samples via compute_draft_logits and never calls sample_draft, so
     # the mixin sample_draft alignment is not used; instead load_draft_model
     # wraps the draft model's compute_draft_logits to pad the LM-head input to
@@ -332,6 +335,10 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
         dcp_local_seq_lens: torch.Tensor | None = None,
     ) -> dict[str, Any] | None:
         """Build Ascend draft metadata through the upstream attention hook."""
+        if self._context_only_prefill and batch_desc.cg_mode == CUDAGraphMode.NONE:
+            # Eager DFlash has already stored every context KV row. Only the
+            # query attention needs the blocking FIA length copy below.
+            return None
         if self.attn_architecture not in ("GQA", "MLA"):
             # Non-MLA/GQA (e.g. SFA) delegates straight to upstream without
             # Ascend CPU-side DCP preparation.
@@ -416,6 +423,68 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
         )
         return hidden_states
 
+    def _can_skip_draft_query(self, batch: InputBatch) -> bool:
+        """Only an unfinished, single-request Ling prefill can discard all proposals."""
+        transfer = getattr(self.vllm_config, "kv_transfer_config", None)
+        if (
+            transfer is None
+            or transfer.kv_role != "kv_producer"
+            or not transfer.has_connector("MooncakeConnectorV2")
+            or self.attn_architecture != "MLA"
+            or "LingV3ForCausalLMDSparkMLA" not in (self.draft_model_config.architectures or ())
+            or not self.vllm_config.model_config.enforce_eager
+            or not self.speculative_config.enforce_eager
+            or self.max_num_reqs != 1
+            or self.dp_size != 1
+            or self.vllm_config.parallel_config.pipeline_parallel_size != 1
+            or self.replicated_pcp
+            or self.use_dcp
+            or self.enable_adaptive_verification
+            or self.eplb_state is not None
+            or self.draft_logits is not None
+            or self.draft_watermarker is not None
+            or lmhead_tp_enable()
+        ):
+            return False
+        # These CPU snapshots precede postprocess_sampled. Equality means
+        # the *last* chunk and must still run the full draft step.
+        return (
+            batch.num_reqs == 1
+            and batch.num_draft_tokens == 0
+            and batch.has_prefill
+            and not batch.has_structured_output_reqs
+            and 0 < batch.num_tokens == int(batch.num_scheduled_tokens[0])
+            and int(batch.num_computed_prefill_tokens_np[0]) == int(batch.num_computed_tokens_np[0])
+            and int(batch.num_computed_prefill_tokens_np[0]) + batch.num_tokens < int(batch.prefill_len_np[0])
+        )
+
+    @contextmanager
+    def _store_context_only(self) -> Iterator[None]:
+        self._context_only_prefill = True
+        try:
+            yield
+        finally:
+            self._context_only_prefill = False
+
+    def _generate_draft(
+        self,
+        num_reqs: int,
+        num_tokens_padded: int,
+        attn_metadata: dict[str, Any] | None,
+        slot_mappings: dict[str, torch.Tensor] | None,
+        num_tokens_across_dp: torch.Tensor | None,
+        cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
+    ) -> None:
+        if self._context_only_prefill and cudagraph_runtime_mode == CUDAGraphMode.NONE:
+            # The scheduler ignores drafts on intermediate chunks. Keep the
+            # runner's fixed-width output contract without exposing stale IDs.
+            self.draft_tokens[:num_reqs].fill_(-1)
+            logger.info_once("LING_DSPARK_CONTEXT_ONLY skipped intermediate prefill draft query and sampling")
+            return
+        super()._generate_draft(
+            num_reqs, num_tokens_padded, attn_metadata, slot_mappings, num_tokens_across_dp, cudagraph_runtime_mode
+        )
+
     def propose(
         self,
         input_batch: InputBatch,
@@ -459,7 +528,18 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
             seq_lens_cpu, is_prefilling = self._prepare_draft_dcp_metadata_inputs(
                 input_batch.num_reqs, self.max_num_reqs, self.num_query_per_req
             )
+        # Leave DFlash in charge of input preparation, padding, per-layer
+        # slot mappings and context writes. Only suppress its eager query.
+        context_only = (
+            not dummy_run
+            and not skip_attn_for_dummy_run
+            and not is_profile
+            and dp_sync_state is None
+            and mm_inputs is None
+            and self._can_skip_draft_query(input_batch)
+        )
         with (
+            self._store_context_only() if context_only else nullcontext(),
             build_attn_metadata_wrapper(),
             build_attn_metadata_factory(
                 self.input_buffers.positions,

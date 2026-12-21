@@ -10,8 +10,10 @@ from vllm.v1.attention.backend import CommonAttentionMetadata
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend, AscendSFAImpl, AscendSFAMetadata, AscendSFAMetadataBuilder
+from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.device_op import DeviceOperator
-from vllm_ascend.models.bailing_moe_v3 import DSPARK_GRAPH_MAX_SEQ_LEN, DSPARK_GRAPH_QUERY_LEN, use_ling_dspark_graph
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.models.bailing_moe_v3 import DSPARK_GRAPH_QUERY_LEN, DSPARK_GRAPH_SEQ_LENS, use_ling_dspark_graph
 
 
 class BailingSFABackend(AscendSFABackend):
@@ -38,6 +40,7 @@ class BailingSFAMetadata(AscendSFAMetadata):
     indexer_max_seq_len: int = 0
     prefill_gather_pages: int | None = None
     dspark_graph: bool = False
+    grouped_prefill: bool = False
 
 
 def _get_indexer_max_seq_len(common: CommonAttentionMetadata, graph_capture: bool) -> int:
@@ -115,6 +118,10 @@ def _gather_csa_decode(
 
 
 class BailingSFAMetadataBuilder(AscendSFAMetadataBuilder):
+    # The graph manager sets this on the worker's own builders for both
+    # warmup and capture. The dummy batch itself only has six positions.
+    dspark_capture_max_seq_len = DSPARK_GRAPH_SEQ_LENS[0]
+
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device, metadata_cls=BailingSFAMetadata)
         layers = vllm_config.compilation_config.static_forward_context
@@ -164,7 +171,7 @@ class BailingSFAMetadataBuilder(AscendSFAMetadataBuilder):
         ):
             raise ValueError("Ling DSpark capture requires one complete verification block and a full KV table")
         # The capture batch is shorter than real contexts. Replay is bounded at dispatch.
-        meta.indexer_max_seq_len = DSPARK_GRAPH_MAX_SEQ_LEN
+        meta.indexer_max_seq_len = self.dspark_capture_max_seq_len
         meta.prefill_gather_pages = None
         meta.dspark_graph = True
         return meta
@@ -213,6 +220,7 @@ class BailingSFAImpl(AscendSFAImpl):
 
     def exec_kv(self, kv_no_split, cos, sin, kv_cache, slots, attn_metadata):
         key, rope = kv_cache[:2]
+        attn_metadata.grouped_prefill = False
         if (
             self.enable_sparse_sfa_c8
             or self.enable_sparse_sfa_turboquant
@@ -222,6 +230,21 @@ class BailingSFAImpl(AscendSFAImpl):
         # The native KV op materializes strided arguments. Normalize only
         # the incoming rows, then scatter them back to the actual slots.
         count = kv_no_split.shape[0]
+        # A single causal suffix on A3 can keep the selected groups intact.
+        # IndexCache consumers, mixed batches and decode all require token IDs.
+        attn_metadata.grouped_prefill = (
+            count >= 128
+            and count == attn_metadata.num_actual_tokens == attn_metadata.max_query_len
+            and attn_metadata.block_table.shape[0] == 1
+            and not self.use_index_cache
+            and get_ascend_device_type() == AscendDeviceType.A3
+            and getattr(self.indexer, "ratio", None) == 4
+            and self.indexer.topk_tokens == 2048
+            and self.num_heads == 8
+            and key.shape[1:] == (128, 1, 512)
+            and rope.shape[1:] == (128, 1, 64)
+            and key.dtype == rope.dtype == kv_no_split.dtype == torch.bfloat16
+        )
         blocks = cdiv(count, key.shape[1])
         dense_key = key.new_empty((blocks, *key.shape[1:]))
         dense_rope = rope.new_empty((blocks, *rope.shape[1:]))
@@ -268,6 +291,21 @@ class BailingSFAImpl(AscendSFAImpl):
                 kv_cache, block_table = _gather_strided_sfa_cache(
                     kv_cache, table, actual_seq_lengths_key, attn_metadata.prefill_gather_pages
                 )
+                # Short prefixes and non-LI fallbacks still return 2051 token
+                # slots. Only the grouped packer emits 512 groups plus a tail.
+                if attn_metadata.grouped_prefill and topk_indices.shape[-1] == 513:
+                    return DeviceOperator.execute_sparse_flash_attention_process(
+                        self,
+                        ql_nope,
+                        q_pe,
+                        kv_cache,
+                        topk_indices,
+                        attn_metadata,
+                        actual_seq_lengths_query,
+                        actual_seq_lengths_key,
+                        block_table=block_table,
+                        sparse_block_size=4,
+                    )
         return super()._execute_sparse_flash_attention_process(
             ql_nope,
             q_pe,

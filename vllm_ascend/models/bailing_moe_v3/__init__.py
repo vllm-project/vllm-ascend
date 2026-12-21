@@ -9,7 +9,9 @@ if TYPE_CHECKING:
 
 _TARGET_ARCHITECTURES = {"BailingMoeV3ForCausalLM", "BailingMoeV3VLForConditionalGeneration"}
 DSPARK_GRAPH_QUERY_LEN = 6  # One sampled token and five drafts.
-DSPARK_GRAPH_MAX_SEQ_LEN = 40_960
+# Both capacities are multiples of the 128- and 640-token cache pages.
+# Keep the original short graph and leave room for generation after 80 Ki tokens.
+DSPARK_GRAPH_SEQ_LENS = (40_960, 92_160)
 
 
 def use_ling_dspark_graph(config: "VllmConfig") -> bool:

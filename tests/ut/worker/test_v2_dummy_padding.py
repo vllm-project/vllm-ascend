@@ -68,23 +68,73 @@ def _make_graph_manager(buffers, mode, uniform, capture_size):
 
 
 @pytest.mark.parametrize(
-    "limits,replay", [([], False), ([0], False), ([40954], True), ([40955], False), ([4, 5], False)]
+    "computed,capacity",
+    [
+        ([], None),
+        ([0], None),
+        ([-1], None),
+        ([4, 5], None),
+        ([40_000], 40_960),
+        ([40_954], 40_960),
+        ([40_955], 92_160),
+        ([81_920 + 1024], 92_160),
+        ([92_154], 92_160),
+        ([92_155], None),
+    ],
 )
-def test_ling_dspark_graph_dispatch(buffers, limits, replay, tmp_path, monkeypatch):
+def test_ling_dspark_graph_dispatch(buffers, computed, capacity, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     manager = _make_graph_manager(buffers, CUDAGraphMode.FULL_DECODE_ONLY, 6, 6)
     # Other models do not need Ling's request state or its replay limits.
     assert manager.dispatch(1, 6, 6, 0).cg_mode == CUDAGraphMode.FULL
     manager._ling_dspark_graph = True
+    manager._init_ling_graphs()
+    manager.graphs = dict.fromkeys(manager._capture_descs[CUDAGraphMode.FULL])
+    assert len(manager.graphs) == 2
+    assert manager.captured_token_counts() == [6]
     manager.model_runner = SimpleNamespace(
-        req_states=SimpleNamespace(req_id_to_index={str(i): i for i in range(len(limits))}, max_seq_len=limits)
+        req_states=SimpleNamespace(
+            req_id_to_index={str(i): i for i in range(len(computed))},
+            num_computed_tokens_np=np.array(computed, dtype=np.int32),
+            max_seq_len=[1_048_576] * len(computed),
+        )
     )
-    expected = CUDAGraphMode.FULL if replay else CUDAGraphMode.NONE
-    assert manager.dispatch(1, 6, 6, 0).cg_mode == expected
+    desc = manager.dispatch(1, 6, 6, 0)
+    if capacity is None:
+        assert desc.cg_mode == CUDAGraphMode.NONE
+    else:
+        assert desc.cg_mode == CUDAGraphMode.FULL and desc in manager.graphs
+        assert desc.indexer_max_seq_len == capacity
     assert manager.dispatch(1, 1, 1, 0).cg_mode == CUDAGraphMode.NONE
     (tmp_path / "force_eager.flag").touch()
     assert manager.dispatch(1, 6, 6, 0).cg_mode == CUDAGraphMode.NONE
     assert manager._graphs_captured
+
+
+def test_ling_capture_scopes_width_and_restores_plan(buffers):
+    manager = _make_graph_manager(buffers, CUDAGraphMode.FULL_DECODE_ONLY, 6, 6)
+    manager._init_ling_graphs()
+    manager._max_full_descs_to_capture = None
+    plan = manager._capture_descs
+    builder = SimpleNamespace(dspark_capture_max_seq_len=40_960)
+    groups = [[SimpleNamespace(metadata_builders=[builder, object()])]]
+    seen = []
+
+    def capture():
+        (desc,) = manager._capture_descs[CUDAGraphMode.FULL]
+        assert builder.dspark_capture_max_seq_len == desc.indexer_max_seq_len
+        seen.append(desc.indexer_max_seq_len)
+
+    manager._capture_ling_graphs(capture, groups)
+    assert seen == [92_160, 40_960]
+    assert manager._capture_descs is plan
+    manager._max_full_descs_to_capture = 1
+    manager._capture_ling_graphs(capture, groups)
+    assert seen == [92_160, 40_960, 92_160]
+    with pytest.raises(RuntimeError, match="capture failed"):
+        manager._capture_ling_graphs(Mock(side_effect=RuntimeError("capture failed")), groups)
+    assert manager._capture_descs is plan
+    assert builder.dspark_capture_max_seq_len == 40_960
 
 
 @pytest.mark.parametrize("num_reqs,valid_tokens,padded_tokens", [(1, 2, 16), (3, 6, 8), (3, 7, 16), (2, 4, 4)])

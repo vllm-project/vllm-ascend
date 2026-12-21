@@ -532,6 +532,7 @@ class BaseDeviceAdaptor:
         block_table: torch.Tensor | None = None,
         sparse_mode: int = 3,
         return_lse: bool = False,
+        sparse_block_size: int = 1,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if block_table is None:
             block_table = attn_metadata.block_table
@@ -547,6 +548,8 @@ class BaseDeviceAdaptor:
             torch.float8_e5m2,
         )
         if use_kv_quant_sparse_attention:
+            if sparse_block_size != 1:
+                raise ValueError("Quantized sparse attention requires token indices")
             result = cls._execute_kv_quant_sparse_flash_attention_vllm(
                 sfa_impl,
                 ql_nope,
@@ -569,7 +572,7 @@ class BaseDeviceAdaptor:
                 value=kv,
                 sparse_indices=topk_indices,
                 scale_value=sfa_impl.scale,
-                sparse_block_size=1,
+                sparse_block_size=sparse_block_size,
                 block_table=block_table,
                 actual_seq_lengths_query=actual_seq_lengths_query,
                 actual_seq_lengths_kv=actual_seq_lengths_key,

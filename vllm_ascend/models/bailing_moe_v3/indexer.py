@@ -11,8 +11,11 @@ from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 
 from vllm_ascend.attention.indexer_kpool import AscendIndexerKPoolMetadata, Glm5NextKPoolIndexerBackend
+from vllm_ascend.device.device_config import get_ascend_device_type
+from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.models.bailing_moe_v3 import use_ling_dspark_graph
 from vllm_ascend.models.bailing_moe_v3.csa_cache import store_csa
+from vllm_ascend.models.bailing_moe_v3.csa_prefill import csa_block_scores, ling_csa_prefill, round_prefill_e4m3
 from vllm_ascend.models.glm5next.kv_cache import (
     Glm5NextIndexerCache,
     Glm5NextTailCache,
@@ -36,12 +39,6 @@ def pool_csa_keys(keys: torch.Tensor, gates: torch.Tensor | None, position_bias:
     if position_bias is not None:
         logits = logits + position_bias.float()
     return (logits.softmax(dim=-2) * keys).sum(dim=-2).to(keys.dtype)
-
-
-def csa_block_scores(query: torch.Tensor, keys: torch.Tensor, head_gate: torch.Tensor) -> torch.Tensor:
-    """Score pooled keys with the learned, pre-scaled per-query head gates."""
-    dots = torch.einsum("thd,bd->thb", query.float(), keys.float())
-    return (dots.relu() * head_gate.float().unsqueeze(-1)).sum(1)
 
 
 def csa_select_tokens(logits: torch.Tensor, visible_lengths: torch.Tensor, ratio: int, budget: int) -> torch.Tensor:
@@ -100,7 +97,7 @@ def _rotate(x, cos, sin, interleave):
     return torch.cat((real * cos - imag * sin, imag * cos + real * sin, x[..., 2 * half :]), -1).to(x.dtype)
 
 
-def _quantize(x, hadamard):
+def _quantize(x, hadamard, *, fused_prefill=False):
     """Round to E4M3 with a UE8M0 scale per 128 values on devices without FP8.
 
     An E4M3 normal has three fraction bits. Subnormals have constant
@@ -108,7 +105,10 @@ def _quantize(x, hadamard):
     powers of two, so the dequantized result is representable in BF16.
     """
     dim = x.shape[-1]
-    rotated = (torch.mm(x.reshape(-1, dim).float(), hadamard) * dim**-0.5).bfloat16().float()
+    rotated = (torch.mm(x.reshape(-1, dim).float(), hadamard) * dim**-0.5).bfloat16()
+    if fused_prefill and dim == 128 and rotated.is_contiguous():
+        return round_prefill_e4m3(rotated).view_as(x)
+    rotated = rotated.float()
     mag = rotated.abs()
     # Construct exact powers of two. Approximate log2/exp2 can turn a
     # tie-to-even into an upward round on A3. 448 = 1.75 * 2**8, so the
@@ -264,9 +264,47 @@ class AscendLingCSAIndexer(nn.Module):
         pages = table.shape[1]
         if attn_metadata.indexer_max_seq_len:
             span = self.ratio * page_size
-            pages = min(pages, (attn_metadata.indexer_max_seq_len + span - 1) // span)
+            required_pages = (attn_metadata.indexer_max_seq_len + span - 1) // span
+            # The compressed key table is independent of the MLA table. A
+            # truncated graph would silently omit candidates at high positions.
+            if required_pages > pages and getattr(attn_metadata, "dspark_graph", False):
+                raise ValueError("Ling DSpark indexer block table is too small for the captured sequence length")
+            pages = min(pages, required_pages)
         if pages * page_size <= self.topk_tokens // self.ratio:
             return csa_select_tokens(q.new_empty(q.shape[0], 0), visible, self.ratio, self.topk_tokens)
+        # A single eager prefill has one contiguous causal suffix. Keep the
+        # graph, short verification queries and mixed batches on the original path.
+        if (
+            q.device.type == "npu"
+            and get_ascend_device_type() == AscendDeviceType.A3
+            and starts == [0, q.shape[0]]
+            and table.shape[0] == 1
+            and metadata.num_actual_tokens == q.shape[0]
+            and metadata.query_start_loc is not None
+            and metadata.pool_tail is not None
+            and metadata.raw_seq_lens is not None
+            and q.shape[0] >= 128
+            and q.shape[1:] == (32, 128)
+            and q.dtype == cache.dtype == torch.bfloat16
+            and cache.ndim == 4
+            and page_size in (32, 160)
+            and cache.shape[2:] == (1, 128)
+            and self.topk_tokens == 2048
+            and self.ratio == 4
+            and not attn_metadata.dspark_graph
+            and hasattr(torch.ops._C_ascend, "npu_lightning_indexer_v2_metadata")
+            and hasattr(torch.ops._C_ascend, "npu_lightning_indexer_v2")
+        ):
+            selected, _ = ling_csa_prefill(
+                q,
+                weights,
+                cache,
+                metadata,
+                pages,
+                _MAX_PREFILL_DOT_ELEMENTS,
+                grouped=getattr(attn_metadata, "grouped_prefill", False),
+            )
+            return selected
         output = torch.full((q.shape[0], self.topk_output_width), -1, dtype=torch.int32, device=q.device)
         tile = max(1, min(128, _MAX_PREFILL_DOT_ELEMENTS // (self.indexer.n_heads * page_size * pages)))
         for req, (begin, end) in enumerate(zip(starts, starts[1:])):
@@ -314,7 +352,9 @@ class AscendLingCSAIndexer(nn.Module):
         rotated = _rotate(normalized, anchor_cos[:, 0], anchor_sin[:, 0], layer.interleave)
         slots = m.slot_mapping[:n]
         slots = slots.masked_fill((slots < cache.shape[1]) | (slots >= cache.shape[0] * cache.shape[1]), -1)
-        store_csa(_quantize(rotated, self.hadamard), raw, slots, tail_rows, cache, tail)
+        fused_prefill = getattr(attn_metadata, "grouped_prefill", False)
+        quantized = _quantize(rotated, self.hadamard, fused_prefill=fused_prefill)
+        store_csa(quantized, raw, slots, tail_rows, cache, tail)
         if not compute_topk:
             return None
         # In eager prefill all complete groups can fit the budget. Still
@@ -323,7 +363,7 @@ class AscendLingCSAIndexer(nn.Module):
             selected = csa_select_tokens(k.new_empty(n, 0), m.positions[:n] + 1, self.ratio, self.topk_tokens)
         else:
             query = layer.wq_b(q_c[:n])[0].view(n, layer.n_heads, self.head_dim)
-            q = _quantize(_rotate(query, cos, sin, layer.interleave), self.hadamard)
+            q = _quantize(_rotate(query, cos, sin, layer.interleave), self.hadamard, fused_prefill=fused_prefill)
             weights = layer.weights_proj(hidden_states)[0].float() * layer.n_heads**-0.5 * self.head_dim**-0.5
             selected = self._score(q, weights, cache, m, attn_metadata)
         padding = torch.arange(n, device=k.device) >= m.cum_query_lens[-1:]

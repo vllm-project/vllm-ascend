@@ -69,6 +69,10 @@ def test_dspark_capture_is_limited_to_ling_verification(monkeypatch):
     captured = builder.build_for_cudagraph_capture(common)
     assert captured.dspark_graph and captured.indexer_max_seq_len == 40960
     assert captured.prefill_gather_pages is None
+    builder.dspark_capture_max_seq_len = 92_160
+    captured = builder.build_for_cudagraph_capture(common)
+    assert captured.dspark_graph and captured.indexer_max_seq_len == 92_160
+    assert captured.prefill_gather_pages is None
     config.model_config.architecture = "OtherModel"
     assert not use_ling_dspark_graph(config)
     config.model_config.architecture = "BailingMoeV3ForCausalLM"
@@ -269,6 +273,48 @@ def test_bounded_scores_match_full_block_table_in_mixed_prefill(monkeypatch):
     actual = AscendLingCSAIndexer._score(indexer, query, weights, cache, metadata, attn)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     assert actual[0, 2044:2048].tolist() == [3200, 3201, 3202, 3203]
+
+
+@pytest.mark.parametrize("page_size", [32, 160])
+def test_dspark_long_graph_selects_only_completed_groups_across_pages(page_size):
+    # Both page sizes start a fresh page here, beyond 80K tokens and 16K groups.
+    boundary = 82_560
+    bound = 92_160
+    pages = bound // (RATIO * page_size)
+    table = torch.arange(pages, 0, -1, dtype=torch.int32).unsqueeze(0)
+    positions = torch.arange(boundary, boundary + 6)
+    metadata = SimpleNamespace(positions=positions, block_table=table)
+    attn = SimpleNamespace(
+        dspark_graph=True,
+        max_query_len=6,
+        indexer_max_seq_len=bound,
+        query_start_loc_cpu=torch.tensor([0, 6], dtype=torch.int32),
+    )
+    # A single active head suffices to exercise the full page and TopK widths.
+    indexer = SimpleNamespace(
+        ratio=RATIO, head_dim=HEAD_DIM, topk_tokens=2048, topk_output_width=2051, indexer=SimpleNamespace(n_heads=1)
+    )
+    q = torch.zeros(6, 1, HEAD_DIM, dtype=torch.bfloat16)
+    q[:, 0, 0] = 1
+    weights = torch.ones(6, 1)
+    cache = torch.zeros(pages + 1, page_size, 1, HEAD_DIM, dtype=torch.bfloat16)
+    page = boundary // (RATIO * page_size)
+    cache[table[0, page - 1], -1, 0, 0] = 2
+    # Stale rows and unused pages would beat both winners without causal masking.
+    cache[table[0, page:].long(), :, 0, 0] = 100
+    cache[table[0, page], 0, 0, 0] = 4
+    selected = AscendLingCSAIndexer._score(indexer, q, weights, cache, metadata, attn)
+    assert selected.shape == (6, 2051)
+    for row, visible in zip(selected, (positions + 1).tolist()):
+        # The second winner displaces an early tied group only on its fourth token.
+        prefix = 2044 if visible < boundary + RATIO else 2040
+        expected = list(range(prefix)) + list(range(boundary - RATIO, visible))
+        assert row.tolist() == expected + [-1] * (2051 - len(expected))
+
+    # The shorter table covers this step, but cannot support every replay in the bucket.
+    metadata.block_table = table[:, :-1]
+    with pytest.raises(ValueError, match="indexer block table"):
+        AscendLingCSAIndexer._score(indexer, q, weights, cache, metadata, attn)
 
 
 def test_tiled_decode_keeps_the_same_topk_at_each_request_boundary(monkeypatch):

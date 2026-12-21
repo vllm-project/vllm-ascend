@@ -124,6 +124,7 @@ private:
     uint32_t tmpBlockIdx = 0U;
     uint32_t aiCoreIdx = 0U;
     uint32_t usedCoreNum = 0U;
+    bool stripeCausalRows = false;
 
     __gm__ uint8_t *keyPtr = nullptr;
     __gm__ uint8_t *valuePtr = nullptr;
@@ -538,6 +539,23 @@ template <typename SFAT> __aicore__ inline void SparseFlashAttentionMla<SFAT>::I
         }
         totalBaseNum += actBatchS1*actBatchS2 ;
     }
+    // A single causal sequence has much cheaper rows near its beginning.
+    // Stripe four consecutive queries per core so the causal tail
+    // and the short first tiles are distributed without splitting any row.
+    if constexpr (TEMPLATE_MODE == V_TEMPLATE && LAYOUT_T == SFA_LAYOUT::TND && PAGE_ATTENTION) {
+        if (constInfo.batchSize == 1 && constInfo.kvHeadNum == 1 && constInfo.gSize == 8 &&
+            constInfo.mBaseSize == 8 && constInfo.sparseMode == 3 && constInfo.s2BaseSize == 512 &&
+            constInfo.sparseBlockSize == 4 && constInfo.sparseBlockCount == 513 &&
+            usedCoreNum == coreNum && totalBaseNum >= coreNum * 4 && totalBaseNum % (coreNum * 4) == 0) {
+            const uint32_t rows = totalBaseNum / coreNum;
+            constInfo.bN2Start = constInfo.bN2End = 0;
+            constInfo.gS1Start = currCoreIdx * rows;
+            constInfo.gS1End = constInfo.gS1Start + rows - 1;
+            constInfo.s2End = constInfo.coreStartKVSplitPos = 0;
+            stripeCausalRows = true;
+            return;
+        }
+    }
     uint32_t avgBaseNum = 1;
     if (totalBaseNum > coreNum) {
         avgBaseNum = (totalBaseNum + coreNum - 1) / coreNum;
@@ -813,12 +831,17 @@ template <typename SFAT> __aicore__ inline void SparseFlashAttentionMla<SFAT>::P
         int gS1SplitNum = (tempLoopInfo.actS1Size * constInfo.gSize + constInfo.mBaseSize - 1) / constInfo.mBaseSize;
         gS1LoopEnd = (bN2LoopIdx == constInfo.bN2End) ? constInfo.gS1End : gS1SplitNum - 1;
         for (uint32_t gS1LoopIdx = constInfo.gS1Start; gS1LoopIdx <= gS1LoopEnd; gS1LoopIdx++) {
-            tempLoopInfo.gS1Idx = gS1LoopIdx * constInfo.mBaseSize;
-            GetSparseActualSeqLen(tempLoopInfo.bIdx, gS1LoopIdx, tempLoopInfo.n2Idx); // TopK值sparse完后的ActualSeqLengthKV
+            uint32_t row = gS1LoopIdx;
+            if (stripeCausalRows && tempLoopInfo.nextTokensPerBatch == 0) {
+                const uint32_t local = gS1LoopIdx - constInfo.gS1Start;
+                row = ((local / 4) * usedCoreNum + aiCoreIdx) * 4 + (local % 4);
+            }
+            tempLoopInfo.gS1Idx = row * constInfo.mBaseSize;
+            GetSparseActualSeqLen(tempLoopInfo.bIdx, row, tempLoopInfo.n2Idx); // TopK值sparse完后的ActualSeqLengthKV
             UpdateInnerLoopCond();
 
             if (tempLoopInfo.curActSeqLenIsZero) {
-                DealActSeqLenIsZero(tempLoopInfo.bIdx, gS1LoopIdx, tempLoopInfo.n2Idx);
+                DealActSeqLenIsZero(tempLoopInfo.bIdx, row, tempLoopInfo.n2Idx);
             }
             int s2SplitNum =
                 (tempLoopInfo.curActualSeqLen + constInfo.s2BaseSize - 1) / constInfo.s2BaseSize; // S2切分份数

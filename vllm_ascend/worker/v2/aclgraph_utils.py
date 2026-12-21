@@ -19,6 +19,8 @@
 import os
 from collections.abc import Callable
 from contextlib import contextmanager
+from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
 import torch
@@ -47,7 +49,7 @@ from vllm_ascend.compilation.updatable_graph import (
     ContextSource,
     UpdatableGraph,
 )
-from vllm_ascend.models.bailing_moe_v3 import DSPARK_GRAPH_MAX_SEQ_LEN, DSPARK_GRAPH_QUERY_LEN, use_ling_dspark_graph
+from vllm_ascend.models.bailing_moe_v3 import DSPARK_GRAPH_QUERY_LEN, DSPARK_GRAPH_SEQ_LENS, use_ling_dspark_graph
 from vllm_ascend.utils import use_updatable_graph
 from vllm_ascend.worker.v2.utils import communicator_switch
 
@@ -82,6 +84,13 @@ def _get_graph_update_backend(
     raise RuntimeError("No executable attention backend is available for full-graph parameter updates.")
 
 
+@dataclass(frozen=True, kw_only=True)
+class _LingGraphDescriptor(BatchExecutionDescriptor):
+    """Same six query rows, distinct graph keys for the fixed CSA score widths."""
+
+    indexer_max_seq_len: int
+
+
 class ModelAclGraphManager(ModelCudaGraphManager):
     """ACL Model Cuda Graph Manager for Ascend NPUs."""
 
@@ -113,6 +122,8 @@ class ModelAclGraphManager(ModelCudaGraphManager):
         self.breakable_cg_runner: BreakableACLGraphWrapper | None = None
         self.model_runner = model_runner
         self._ling_dspark_graph = use_ling_dspark_graph(vllm_config)
+        if self._ling_dspark_graph:
+            self._init_ling_graphs()
         self.update_stream = self.model_runner.update_stream
         self.capture_sizes = collect_sorted_captured_token_sizes(self._capture_descs)
         if super().needs_capture():
@@ -121,6 +132,52 @@ class ModelAclGraphManager(ModelCudaGraphManager):
     def init_breakable_cg_runner(self, model: nn.Module) -> None:
         if self.breakable_cg_runner is None:
             self.breakable_cg_runner = BreakableACLGraphWrapper(model, self.vllm_config)
+
+    def _init_ling_graphs(self) -> None:
+        # Leave upstream's shape/LoRA candidate matching intact. Only the
+        # capture plan and the final replay key depend on context length.
+        full = self._capture_descs.get(CUDAGraphMode.FULL, [])
+        self._ling_variants = {
+            desc: tuple(_LingGraphDescriptor(**vars(desc), indexer_max_seq_len=n) for n in DSPARK_GRAPH_SEQ_LENS)
+            for desc in full
+        }
+        if full:
+            self._capture_descs[CUDAGraphMode.FULL] = [
+                variants[i]
+                for i in reversed(range(len(DSPARK_GRAPH_SEQ_LENS)))
+                for variants in self._ling_variants.values()
+            ]
+
+    def _capture_ling_graphs(self, capture: Callable[[], None], attn_groups: list[list[AttentionGroup]]) -> None:
+        # Upstream prepares fresh metadata twice (warmup and capture) without
+        # passing the graph key to the builders. Scope each width to both calls.
+        builders = [
+            builder
+            for groups in attn_groups
+            for group in groups
+            for builder in group.metadata_builders
+            if hasattr(builder, "dspark_capture_max_seq_len")
+        ]
+        if not builders:
+            raise RuntimeError("Ling DSpark graph capture requires a Bailing SFA metadata builder")
+        saved = [builder.dspark_capture_max_seq_len for builder in builders]
+        plan = self._capture_descs
+        # Keep memory profiling's global sample limit and capture the largest
+        # graph first so that the shorter one can reuse the same pool.
+        full = plan[CUDAGraphMode.FULL][: self._max_full_descs_to_capture]
+        try:
+            for capacity in reversed(DSPARK_GRAPH_SEQ_LENS):
+                bucket = [desc for desc in full if desc.indexer_max_seq_len == capacity]
+                if not bucket:
+                    continue
+                self._capture_descs = {CUDAGraphMode.FULL: bucket}
+                for builder in builders:
+                    builder.dspark_capture_max_seq_len = capacity
+                capture()
+        finally:
+            self._capture_descs = plan
+            for builder, previous in zip(builders, saved):
+                builder.dspark_capture_max_seq_len = previous
 
     def dispatch(
         self,
@@ -137,14 +194,17 @@ class ModelAclGraphManager(ModelCudaGraphManager):
         if not self._ling_dspark_graph or desc.cg_mode == CUDAGraphMode.NONE:
             return desc
 
-        # RequestState includes the output budget. Reserve another full verification block.
+        # update_requests has already refreshed this CPU upper bound, including
+        # the cached prefix. A rejection can only reduce the actual length.
+        # Reserve this verification block, not the user's entire output budget.
         state = self.model_runner.req_states
         ids = state.req_id_to_index.values()
         if num_reqs == 1 and num_tokens == DSPARK_GRAPH_QUERY_LEN and len(ids) == 1:
-            limit = state.max_seq_len[next(iter(ids))]
-            fits = 0 < limit <= DSPARK_GRAPH_MAX_SEQ_LEN - DSPARK_GRAPH_QUERY_LEN
-            if fits and not os.path.isfile("force_eager.flag"):
-                return desc
+            computed = int(state.num_computed_tokens_np[next(iter(ids))])
+            if computed > 0 and not os.path.isfile("force_eager.flag"):
+                for variant in self._ling_variants[desc]:
+                    if computed + num_tokens <= variant.indexer_max_seq_len and variant in self.graphs:
+                        return variant
         logger.info_once("LING_GRAPH_FALLBACK running Ling DSpark outside the captured request bounds")
         return BatchExecutionDescriptor(
             cg_mode=CUDAGraphMode.NONE,
@@ -188,8 +248,9 @@ class ModelAclGraphManager(ModelCudaGraphManager):
         finally:
             if metadata is not None:
                 metadata.finish_replay()
-            if self._ling_dspark_graph:
+            if isinstance(desc, _LingGraphDescriptor):
                 self._ling_replays += 1
+                logger.info_once("LING_GRAPH_ACTIVE indexer_max_seq_len=%d", desc.indexer_max_seq_len)
                 if self._ling_replays in (1, 10, 32, 100, 200, 300, 400, 500):
                     logger.info("LING_GRAPH_PROBE replay=%d tokens=%d", self._ling_replays, num_tokens)
 
@@ -261,7 +322,8 @@ class ModelAclGraphManager(ModelCudaGraphManager):
         model = ModelWithContext(model, device_metadata=metadata)
         try:
             with communicator_switch():
-                return super().capture(
+                capture = partial(
+                    super().capture,
                     model,
                     model_state,
                     input_buffers,
@@ -275,6 +337,10 @@ class ModelAclGraphManager(ModelCudaGraphManager):
                     lora_capture_hook=lora_capture_hook,
                     progress_bar_desc=progress_bar_desc,
                 )
+                if self._ling_dspark_graph and self._ling_variants:
+                    self._capture_ling_graphs(capture, attn_groups)
+                else:
+                    capture()
         finally:
             # Input preparation can fail before ModelWithContext.forward runs.
             if metadata is not None:
