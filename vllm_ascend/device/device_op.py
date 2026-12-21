@@ -1051,17 +1051,14 @@ class BaseDeviceAdaptor:
         # Use state_v_first=False only when chunk count amortizes the two
         # boundary transposes (crossover verified on A3: >=8 chunks and >2 chunks/seq).
         num_seqs = max(len(cu_seqlens) - 1, 0)
-        num_chunks = sum(
-            (int(cu_seqlens[i + 1]) - int(cu_seqlens[i]) + 63) // 64
-            for i in range(num_seqs)
-            if int(cu_seqlens[i + 1]) > int(cu_seqlens[i])
-        )
+        num_chunks = len(chunk_indices) // 2
         use_state_v_first = not (num_chunks >= 8 and num_chunks > 2 * num_seqs)
 
         if use_state_v_first:
             initial_state_kern = initial_state[keep_meta] if keep_meta is not None else initial_state
         elif keep_meta is not None:
-            # Advanced indexing of the transposed view returns a contiguous (K, V) tensor.
+            # Advanced indexing on the transposed view preserves the transposed
+            # inner strides (is_contiguous() == False); aclnn handles it directly.
             initial_state_kern = initial_state.transpose(-2, -1)[keep_meta]
         else:
             initial_state_kern = initial_state.transpose(-2, -1).contiguous()
