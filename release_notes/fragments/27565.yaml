@@ -1,0 +1,7 @@
+pr: 27565
+entries:
+  - category: bugfix
+    text: >-
+      Fixed an issue with `--enable-eplb` where stacked BF16 NZ expert weights
+      could lose their matrix shape during migration, allowing layers with
+      different expert layouts to share an incompatible receive buffer.
