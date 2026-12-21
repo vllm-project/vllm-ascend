@@ -314,11 +314,9 @@ def _qwen3_5_decoder_layer_init_with_dense_sp(
     prefix: str = "",
 ) -> None:
     _QWEN3_5_LAYER_ORIGINAL_INIT(self, vllm_config, layer_type, prefix=prefix)
-    # Enable during construction, before the MoE early return. The packed op
-    # consumes a flat [Q,K,V,Z] projection and a separate [B,A] projection.
+    # Select packed GDN by projection layout before the sequence-parallel early return.
     if (
         layer_type == "linear_attention"
-        and vllm_config.model_config.hf_text_config.model_type == "qwen3_5_moe_text"
         and not self.linear_attn.gqa_interleaved_layout
         and getattr(self.linear_attn.out_proj, "pcp_group", None) is None
         and not (getattr(self.linear_attn, "disable_tp_for_ba_proj", False) and self.linear_attn.tp_size > 1)
