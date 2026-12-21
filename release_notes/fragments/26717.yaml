@@ -4,5 +4,7 @@ entries:
     text: >-
       With Model Runner V2, Ascend now forwards multimodal prefix-LM attention
       ranges to compatible attention backends on every pipeline-parallel stage
-      (including single-stage execution) and forces `--disable-chunked-mm-input`
-      so images are not split across chunked prefill steps.
+      (including single-stage execution), forces `--disable-chunked-mm-input`
+      so images are not split across chunked prefill steps, and retains
+      full-image SWA KV cache blocks for DeepSeek-V4 Vision deployments so
+      prefix-cache hits inside long images keep all image KV blocks available.
