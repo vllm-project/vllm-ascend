@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import cast
 
 import torch
+import torch_npu
 from vllm.config import VllmConfig
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.mamba.abstract import MambaBase
@@ -25,9 +26,11 @@ from vllm_ascend.attention.sfa_hisparse import (
     build_hisparse_prefill_staging_plan,
     finish_hisparse_kv_update,
 )
+from vllm_ascend.hisparse.backend import packed_cache_row_capacity
+from vllm_ascend.ops.triton.qwen4_exp.qsa_hisparse import expand_qsa_decode_indices
 from vllm_ascend.utils import vllm_version_is
 
-from .gbsa import GBSA_COMPRESS_RATIO, GBSA_PAGE_SIZE, GBSA_RESIDUAL_TOKENS, qsa_gbsa_attention
+from .gbsa import GBSA_COMPRESS_RATIO, GBSA_RESIDUAL_TOKENS, qsa_gbsa_attention
 from .lightning_indexer import QSAIndexerMetadataProtocol
 from .qsa import AscendQSABackend, AscendQwen4ExpQSAAttention, _store_qsa_cache_rows
 
@@ -90,6 +93,7 @@ class AscendQSAHiSparseMetadataBuilder(Qwen4ExpQSAMetadataBuilder):
                     common.seq_lens[num_decodes:],
                     block_size,
                     hisparse_staging_block_capacity(lengths[num_decodes:], block_size),
+                    first_request=num_decodes,
                 )
             )
         return AscendQSAHiSparseMetadata(
@@ -148,15 +152,17 @@ def init_qsa_hisparse(layer: AscendQwen4ExpQSAAttention, config: VllmConfig) -> 
     layer.index_group, _ = SparseMLAIndexGroupBuilder(scratch, rows).register_layer(
         True, config, row_width=layer.num_kv_heads * 2 * layer.head_dim, kv_cache_dtype=layer.kv_cache_dtype
     )
+    layer.indexer.hisparse_enabled = True
     layer.hisparse_cache = layer.index_group.cache(0)
+    layer.hisparse_cache.runtime._ascend_compact_attention_rows = True
     layer.attn_backend = AscendQSAHiSparseBackend
 
 
 def _expand_decode_indices(compact: torch.Tensor) -> torch.Tensor:
-    groups = compact[:, :-GBSA_RESIDUAL_TOKENS]
+    groups = compact[:, :-GBSA_RESIDUAL_TOKENS].unsqueeze(-1)
     offsets = torch.arange(GBSA_COMPRESS_RATIO, device=compact.device, dtype=compact.dtype)
-    tokens = groups.unsqueeze(-1) * GBSA_COMPRESS_RATIO + offsets
-    tokens.masked_fill_(groups.unsqueeze(-1) < 0, -1)
+    tokens = groups * GBSA_COMPRESS_RATIO + offsets
+    tokens.masked_fill_(groups < 0, -1)
     return torch.cat((tokens.flatten(1), compact[:, -GBSA_RESIDUAL_TOKENS:]), dim=1)
 
 
@@ -167,37 +173,30 @@ def _attend_resolved_rows(
     num_kv_heads: int,
     output: torch.Tensor,
 ) -> None:
-    """Pack the resolver's BF16 token rows into pages for GBSA."""
+    """Attend to in-bounds rows compacted by the resolver, followed by -1 padding."""
     num_queries, _, dim = query.shape
-    width = physical.shape[1]
-    pages = (width + GBSA_PAGE_SIZE - 1) // GBSA_PAGE_SIZE
-    # Physical IDs include inter-block gaps in the hot cache's row space.
-    blocks, block_size, _ = packed.shape
-    row_stride = packed.stride(1)
-    num_rows = (blocks - 1) * (packed.stride(0) // row_stride) + block_size
-    physical = physical.masked_fill(physical >= num_rows, -1)
-    valid = physical >= 0
-    lengths = valid.sum(dim=1, dtype=torch.int32)
-    # The BF16 resolver preserves holes. Move invalid lanes last while keeping
-    # group order and leaving the causal tail after all complete groups.
-    lanes = torch.arange(width, device=physical.device, dtype=torch.float32)
-    order = torch.where(valid, lanes, lanes + width).argsort(dim=1)
-    indices = torch.nn.functional.pad(physical.gather(1, order), (0, pages * GBSA_PAGE_SIZE - width), value=-1)
-    rows = packed.as_strided((num_rows, num_kv_heads, 2 * dim), (row_stride, 2 * dim, 1))
-    selected = rows.index_select(0, indices.clamp_min(0).long().flatten())
-    selected.masked_fill_(indices.reshape(-1, 1, 1) < 0, 0)
-    key, value = selected.reshape(num_queries * pages, GBSA_PAGE_SIZE, num_kv_heads, 2 * dim).split(dim, dim=-1)
+    num_rows = packed_cache_row_capacity(packed)
+    rows = packed.as_strided((num_rows, num_kv_heads, 2 * dim), (packed.stride(1), 2 * dim, 1))
+    invalid = physical < 0
+    fallback = physical[:, :1]
 
-    group_ids = torch.arange(width // GBSA_COMPRESS_RATIO, device=query.device, dtype=torch.int32)
-    tail_start = lengths[:, None] // GBSA_COMPRESS_RATIO * GBSA_COMPRESS_RATIO
-    tail = tail_start + torch.arange(GBSA_RESIDUAL_TOKENS, device=query.device, dtype=torch.int32)
-    compact = torch.cat((group_ids.expand(num_queries, -1), tail.masked_fill(tail >= lengths[:, None], -1)), dim=1)
-    table = torch.arange(num_queries * pages, device=query.device, dtype=torch.int32).reshape(num_queries, pages)
-    requests = torch.arange(num_queries, device=query.device, dtype=torch.int32)
-    qsa_gbsa_attention(
-        query, key.contiguous(), value.contiguous(), compact, table, requests, lengths - 1, lengths, output
+    # Keep masked lanes away from unmapped storage, which may contain NaNs.
+    source_indices = torch.where(invalid, fallback.clamp_min(0), physical)
+    selected = rows.index_select(0, source_indices.long().flatten())
+    key, value = selected.view(num_queries, -1, num_kv_heads, 2 * dim).transpose(1, 2).split(dim, dim=-1)
+
+    empty = fallback < 0
+    result, _ = torch_npu.npu_fused_infer_attention_score(
+        query.unsqueeze(2).contiguous(),
+        key.contiguous(),
+        value.contiguous(),
+        num_heads=query.shape[1],
+        num_key_value_heads=key.shape[1],
+        input_layout="BNSD",
+        scale=query.shape[-1] ** -0.5,
+        atten_mask=invalid[:, None, None, :],
     )
-    output.masked_fill_(lengths[:, None, None] == 0, 0)
+    output.copy_(result.squeeze(2)).masked_fill_(empty[:, :, None], 0)
 
 
 def run_qsa_hisparse(
@@ -226,9 +225,12 @@ def run_qsa_hisparse(
     if num_decode_tokens:
         decode = slice(num_decode_tokens)
         logical = group.logical_topk_indices[decode]
-        logical.copy_(_expand_decode_indices(compact[decode]))
+        if compact.device.type == "npu":
+            expand_qsa_decode_indices(compact[decode], logical, GBSA_COMPRESS_RATIO)
+        else:
+            logical.copy_(_expand_decode_indices(compact[decode]))
         group.set_logical_topk_ready(0)
-        if vllm_version_is("0.34.0"):
+        if vllm_version_is("0.35.0"):
             resolve_residency = cache.swap_in
             host_block_table = cache.source_block_table
         else:
@@ -241,7 +243,8 @@ def run_qsa_hisparse(
             block_size=metadata.block_size,
             num_valid_rows=metadata.query_start_loc[-1:],
         )
-        _attend_resolved_rows(query[decode], group.physical_kv_cache(0), physical, layer.num_kv_heads, output[decode])
+        packed = group.physical_kv_cache(0)
+        _attend_resolved_rows(query[decode], packed, physical, layer.num_kv_heads, output[decode])
     if num_decode_tokens == num_tokens:
         return
 

@@ -10,7 +10,7 @@ waiting for the scheduled nightly run. For how CI works in general, see
 
 By default, nightly CI tests run on a fixed schedule using pre-built nightly images.
 Contributors can self-service trigger these tests directly against their PR changes
-by posting a `/nightly` command in the PR comments. No label is required.
+by posting a `/ci nightly` command in the PR comments. No label is required.
 
 !!! note
 
@@ -37,7 +37,7 @@ carry a `name` plus the fields consumed by the downstream reusable workflows
 
 The corresponding `Nightly-*` workflows dynamically read this file at run time —
 there is no hardcoded test matrix in the workflow YAMLs. The
-`/nightly <name>` slash command resolves names by walking the same file from the
+`/ci nightly <name>` slash command resolves names by walking the same file from the
 PR branch, so newly added entries can be exercised on a PR before they land on
 main.
 
@@ -45,9 +45,9 @@ main.
 
 | | Scheduled / Manual Dispatch | PR-triggered |
 |---|----------------------------|---|
-| Trigger | External scheduler or manual `workflow_dispatch` | `/nightly` comment |
+| Trigger | External scheduler or manual `workflow_dispatch` | `/ci nightly` comment |
 | Code tested | Pre-built nightly image | Your PR's HEAD commit (source installed fresh) |
-| Test scope | Scheduled: all; manual: defaults to all and can filter | Configurable via `/nightly <names>` |
+| Test scope | Scheduled: all; manual: defaults to all and can filter | Configurable via `/ci nightly <names>` |
 | vLLM + vllm-ascend | From image | Checked out and installed from source |
 | Test matrix | From main branch's matrix YAML | From PR branch's matrix YAML |
 
@@ -60,7 +60,7 @@ When a PR run is detected (`is_pr_test: true`), the workflow additionally:
 
 ## Merge Blocking
 
-A PR-triggered `/nightly` run is a pre-merge validation. Once one has been
+A PR-triggered `/ci nightly` run is a pre-merge validation. Once one has been
 requested on a PR, the `nightly-failure` label blocks merging until the newest
 non-presmoke run of every triggered workflow succeeds:
 
@@ -74,20 +74,22 @@ The bot aggregates the newest run of each workflow (`Nightly-A2`, `Nightly-A3`,
 `Nightly-A3-560T`, `Nightly-A5`, `Nightly-310P`) for the PR, so a later passing
 run of one platform cannot erase a failure on another. The `ci-gate` check reads
 the label live and fails with a message telling the author to fix the failure
-and retry with the failed test names (see the notes below; a bare `/nightly`
+and retry with the failed test names (see the notes below; a bare `/ci nightly`
 dispatches nothing). Whenever the verdict is block or clear, the bot
-re-runs only the `ci-gate` job - never the NPU jobs and never the whole run - so
-unrelated code or test failures stay red and their results are not reset.
+dispatches `ci-gate-evaluate` so `ci-gate` is re-derived in place (on frozen
+release branches it re-runs only the legacy `ci-gate` job) - never the NPU
+jobs and never the whole run - so unrelated code or test failures stay red and
+their results are not reset.
 
 Notes:
 
-- `/nightly ... --presmoke` runs are excluded: they neither set nor clear the
+- `/ci nightly ... --presmoke` runs are excluded: they neither set nor clear the
   label. They also use a separate concurrency group, so starting a presmoke run
   does not cancel a normal run (and vice versa).
 - Scheduled nightly runs carry no PR and are not tracked. A manual
   `workflow_dispatch` is tracked only when it is given a PR number as
-  `request_id`, exactly like the `/nightly` command does.
-- `/weekly` runs are not part of this gate.
+  `request_id`, exactly like the `/ci nightly` command does.
+- `/ci weekly` runs are not part of this gate.
 - A run cancelled by the scheduled drain (a scheduled run force-cancelling
   in-flight PR runs before its tests start; see
   [Scheduled runs and the PR-run drain](#scheduled-runs-and-the-pr-run-drain))
@@ -95,26 +97,27 @@ Notes:
   exemption is tied to the force-cancel step of a scheduled run - a step that
   Daily runs and manual dispatches skip, and that can run long after the
   scheduled run started - so a manual cancellation, even one overlapping a
-  scheduled or Daily run, still blocks. A `/nightly` run cancelled by a newer
-  `/nightly` run of the same workflow is superseded and ignored.
+  scheduled or Daily run, still blocks. A `/ci nightly` run cancelled by a newer
+  `/ci nightly` run of the same workflow is superseded and ignored.
 - Completions for a closed or merged PR are ignored: there is no merge gate
   left to protect, so the label is left as it is.
 - The label check in `ci-gate` is unconditional: it also runs on a verified
   `skip_ci` revert PR, where repository CI is otherwise skipped - a failed
-  `/nightly` on the PR still blocks the merge until a later run passes.
+  `/ci nightly` on the PR still blocks the merge until a later run passes.
 - The failure comment on the PR can lag behind an in-place `ci-gate` re-run
   (the comment bot refreshes on workflow-run completions). The required
   `ci-gate` check is the authoritative verdict.
-- To retry, comment `/nightly <the failed test names>` or `/nightly all`
-  (`/nightly all --a3-560t` for A3-560T); a bare `/nightly` dispatches nothing.
+- To retry, comment `/ci nightly <the failed test names>` or `/ci nightly all`
+  (`/ci nightly all --a3-560t` for A3-560T); a bare `/ci nightly` dispatches nothing.
   A later passing run clears the label automatically. If you pushed a new
-  commit, also comment `/run` (or ask a maintainer to add a CI label): pushing
+  commit, also comment `/ci run` (or ask a maintainer to add a CI label): pushing
   alone starts no E2E run, so the new head has no `ci-gate` check until one is
   requested.
 - Removing the label by hand does not by itself re-evaluate an existing
-  `ci-gate` check (the workflow does not trigger on `unlabeled`). Re-run the
-  failed `ci-gate` job from the Actions page, or comment `/rerun`. The next
-  non-presmoke nightly completion re-applies the label if the failure persists.
+  `ci-gate` check run (no workflow triggers on `unlabeled`). Comment `/ci run`
+  (or submit a review / trigger another gate evaluation) to refresh `ci-gate`.
+  The next non-presmoke nightly completion re-applies the label if the failure
+  persists.
 
 ## Trigger tests from your PR
 
@@ -124,18 +127,18 @@ Post one of the following comments in the PR to specify which tests to run:
 
 | Comment | Effect |
 |---------|--------|
-| `/nightly all` | Run the regular nightly matrices on A2, A3, 310P, and A5. A3-560T is separate. |
-| `/nightly all --a3-560t` | Run all A3-560T nightly tests |
-| `/nightly test1 test2 ...` | Run only the **named** tests |
-| `/nightly <tests> --a3-560t` | Run only the named A3-560T tests |
-| `/nightly <tests> --aop_enabled` | Run named tests with AOP bisect / classify enabled |
-| `/presmoke <chips>` | Build only the nightly images for `a2`, `a3`, `310p`, `a5`, or `all`; no tests are run |
-| `/presmoke <chips> --os ubuntu\|openeuler` | Build only the selected OS variant instead of both (`all`, the default) |
-| `/presmoke <chips> --module <name>` | Append a module suffix to the published image tag, e.g. `nightly-ci-main-a2-cann`. `<name>` uses lowercase letters, digits, and hyphens only and must start with a letter or digit; omit the option to keep the standard tag. Names `openeuler` and `openeuler-*` are reserved for the openEuler variant |
-| `/nightly <tests> --presmoke` | Run the tests on the images previously published by `/presmoke` instead of the standard nightly images |
-| `/nightly <tests> --presmoke --module <name>` | Run the tests on the module-suffixed images published by `/presmoke --module` |
+| `/ci nightly all` | Run the regular nightly matrices on A2, A3, 310P, and A5. A3-560T is separate. |
+| `/ci nightly all --a3-560t` | Run all A3-560T nightly tests |
+| `/ci nightly test1 test2 ...` | Run only the **named** tests |
+| `/ci nightly <tests> --a3-560t` | Run only the named A3-560T tests |
+| `/ci nightly <tests> --aop_enabled` | Run named tests with AOP bisect / classify enabled |
+| `/ci presmoke <chips>` | Build only the nightly images for `a2`, `a3`, `310p`, `a5`, or `all`; no tests are run |
+| `/ci presmoke <chips> --os ubuntu\|openeuler` | Build only the selected OS variant instead of both (`all`, the default) |
+| `/ci presmoke <chips> --module <name>` | Append a module suffix to the published image tag, e.g. `nightly-ci-main-a2-cann`. `<name>` uses lowercase letters, digits, and hyphens only and must start with a letter or digit; omit the option to keep the standard tag. Names `openeuler` and `openeuler-*` are reserved for the openEuler variant |
+| `/ci nightly <tests> --presmoke` | Run the tests on the images previously published by `/ci presmoke` instead of the standard nightly images |
+| `/ci nightly <tests> --presmoke --module <name>` | Run the tests on the module-suffixed images published by `/ci presmoke --module` |
 
-`/nightly` without arguments does not dispatch tests. Use `/nightly all` or
+`/ci nightly` without arguments does not dispatch tests. Use `/ci nightly all` or
 provide at least one test name.
 
 Commonly used flags beyond the table above:
@@ -153,7 +156,7 @@ The complete flag list, including the AOP bisect tuning flags, is documented in
 !!! note
 
     Only repository **Contributors** (Triage role) and **Maintainers** (Write role) can
-    trigger the `/nightly` command. If you do not have this permission, ask a maintainer
+    trigger the `/ci nightly` command. If you do not have this permission, ask a maintainer
     to post the comment for you. You can find the list of maintainers and contributors in
     the project's [Governance](../../community/governance.md) page or by checking the
     [CODEOWNERS](https://github.com/vllm-project/vllm-ascend/blob/main/.github/CODEOWNERS)
@@ -168,15 +171,15 @@ and use the `name` field from the appropriate platform section. For an unmerged
 PR, inspect the file on that PR branch because the command resolver reads the PR
 branch rather than `main`.
 
-- `/nightly <name>` resolves names under `a2`, `a3`, `310p`, and `a5`.
-- `/nightly <name> --a3-560t` resolves names under `a3-560t`.
+- `/ci nightly <name>` resolves names under `a2`, `a3`, `310p`, and `a5`.
+- `/ci nightly <name> --a3-560t` resolves names under `a3-560t`.
 - Test names are case-sensitive and must match the configured `name` exactly.
 
 For A2 accuracy tests, use the group name to run all models in that group. To run
-one model, use `/nightly <group-name>/<model-name>` as the sole test selector;
+one model, use `/ci nightly <group-name>/<model-name>` as the sole test selector;
 do not combine this form with other test names. `<model-name>` must exactly match
 an entry in that group's `model_list`. Entries under `a2.accuracy.pr_only` run
-only when explicitly selected; `/nightly all` and scheduled runs skip them.
+only when explicitly selected; `/ci nightly all` and scheduled runs skip them.
 
 ### 3. Wait for results
 
@@ -190,58 +193,58 @@ runs are dispatched, the bot replies to your comment with the workflow run links
 Run the regular nightly matrices on A2, A3, 310P, and A5:
 
 ```text
-/nightly all
+/ci nightly all
 ```
 
 Run all A3-560T nightly tests:
 
 ```text
-/nightly all --a3-560t
+/ci nightly all --a3-560t
 ```
 
 Run one A2 test:
 
 ```text
-/nightly qwen3-vl-32b-instruct-w8a8
+/ci nightly qwen3-vl-32b-instruct-w8a8
 ```
 
 Run two specific tests at once (one each on A2 and A3):
 
 ```text
-/nightly qwen3-vl-32b-instruct-w8a8 GLM-5.3-W8A8C8-A3-ALL-COMBINED
+/ci nightly qwen3-vl-32b-instruct-w8a8 GLM-5.3-W8A8C8-A3-ALL-COMBINED
 ```
 
 Run three context-parallel tests on A3-560T:
 
 ```text
-/nightly glm-5.2-W4A8C8-DSpark-PCP DeepSeek-V4.1-Flash-W8A8-DSpark-PCP glm-5.2-w4a8c8-sfa-dcp --a3-560t
+/ci nightly glm-5.2-W4A8C8-DSpark-PCP DeepSeek-V4.1-Flash-W8A8-DSpark-PCP glm-5.2-w4a8c8-sfa-dcp --a3-560t
 ```
 
 Run a single accuracy group (with all of its models):
 
 ```text
-/nightly accuracy-group-1
+/ci nightly accuracy-group-1
 ```
 
 Run a single accuracy model (only that model from a group):
 
 ```text
-/nightly accuracy-group-1/Qwen3-8B
+/ci nightly accuracy-group-1/Qwen3-8B
 ```
 
-After pushing a new commit, post the `/nightly` command again (with test names
+After pushing a new commit, post the `/ci nightly` command again (with test names
 or `all`) to test the new PR HEAD. An existing run keeps the PR commit captured
 when its command was handled. Note that such a run does not create the
 `ci-gate` check for the new head - see [Merge Blocking](#merge-blocking) for the
-`/run` step that does.
+`/ci run` step that does.
 
 ### AOP hooks (bisect)
 
-Add `--aop_enabled` after the test selector(s) in a `/nightly` command to enable
+Add `--aop_enabled` after the test selector(s) in a `/ci nightly` command to enable
 the AOP pipeline:
 
 ```text
-/nightly all --aop_enabled
+/ci nightly all --aop_enabled
 ```
 
 When enabled, the workflow will:
@@ -282,7 +285,7 @@ To add a new test case (no need to touch the workflow YAMLs):
 
 1. Append an entry under the appropriate section in
    `.github/workflows/configs/nightly_config.yaml`. Each entry needs at least:
-   - `name`: unique identifier used in `/nightly <name>` filters
+   - `name`: unique identifier used in `/ci nightly <name>` filters
    - `os` for single-node / multi-card entries; multi-node runners are inferred
    - one of `tests:` (pytest directory) or `config_file_path:` (YAML-driven model config)
    - `size` (multi-node / double-node only)
@@ -311,7 +314,7 @@ To add `my-new-test` to the A3-560T multi-card section:
 3. Trigger from the PR:
 
    ```text
-   /nightly my-new-test --a3-560t
+   /ci nightly my-new-test --a3-560t
    ```
 
 The workflow will:
@@ -328,19 +331,21 @@ The workflow will:
 
 **The workflow didn't start after I posted the comment.**
 
-- Check that the comment starts exactly with `/nightly` with no leading spaces or
+- Check that the comment starts exactly with `/ci nightly` with no leading spaces or
   extra characters before the slash.
 - Confirm you have at least Triage permission on the repository. Unauthorized
   comments receive a bot error and do not dispatch tests.
-- After pushing a new commit, post the `/nightly` command again (with test
+- After pushing a new commit, post the `/ci nightly` command again (with test
   names or `all`) so the new run captures the latest PR HEAD.
 
-**My `/nightly` comment was blocked during the maintenance window.**
+**My `/ci nightly` comment was blocked during the maintenance window.**
 
 - If the repository variable `NIGHTLY_COMMAND_BLOCK_WINDOW` is set and the current
-  Beijing time is inside the configured range, `/nightly` and `/weekly` are
-  intentionally blocked to protect the third-party scheduling tests. The bot replies
-  with the active window; retry after it ends. See
+  Beijing time is inside the configured range, `/ci nightly`, `/ci weekly` and
+  `/ci presmoke` are intentionally blocked to protect the third-party scheduling
+  tests. The bot replies with the active window; retry after it ends. Users with
+  write access or above can still run `/ci nightly` and `/ci presmoke` inside the
+  window; `/ci weekly` stays blocked for everyone. See
   [For maintainers: scheduling and operations](#for-maintainers-scheduling-and-operations).
 
 **Only some tests ran, not the ones I expected.**
@@ -366,7 +371,7 @@ The workflow will:
   `.github/workflows/configs/nightly_config.yaml`. The `name` field is required
   and must be unique within the platform's section.
 - The matrix is loaded from your PR branch, so make sure the file is committed
-  to the same branch the `/nightly` comment was posted on.
+  to the same branch the `/ci nightly` comment was posted on.
 
 ## For maintainers: scheduling and operations
 
@@ -386,8 +391,10 @@ switch followed by an `HH:MM-HH:MM` range in Beijing time (UTC+8):
 Switch aliases are `true/1/yes/on` and `false/0/no/off` (case-insensitive); a space
 or comma may separate the switch from the range. Cross-midnight ranges are
 supported. While the gate is enabled and the current Beijing time falls inside the
-range, `/nightly` and `/weekly` comments do not dispatch tests; the bot replies with
-the active window instead.
+range, `/ci nightly`, `/ci weekly` and `/ci presmoke` comments do not dispatch tests;
+the bot replies with the active window instead. Users with write access or above
+bypass the gate for `/ci nightly` and `/ci presmoke` (incident handling); `/ci weekly`
+is blocked for everyone.
 
 ### Scheduled runs and the PR-run drain
 

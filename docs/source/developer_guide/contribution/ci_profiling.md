@@ -1,21 +1,21 @@
 # Profile from a PR comment
 
-This page describes the `--profile` option of the `/nightly` PR comment command.
-The full `/nightly` flag reference lives in
+This page describes the `--profile` option of the `/ci nightly` PR comment command.
+The full `/ci nightly` flag reference lives in
 [Slash Commands](../../community/slash-commands.md); for the command syntax and
 trigger permissions see [Nightly and weekly CI tests](./nightly_ci_test.md).
 
 ## Overview
 
-Add `--profile` to `/nightly <tests>` to capture Ascend PyTorch Profiler data
+Add `--profile` to `/ci nightly <tests>` to capture Ascend PyTorch Profiler data
 during selected YAML-driven AISBench performance benchmarks. Raw traces are
 uploaded to OBS; offline CPU jobs can parse them and publish per-rank results.
 A GitHub Artifact contains manifests, confirmed download links, and a download
 script.
 
-Profiling is supported only by the `/nightly` command, for YAML-driven AISBench
+Profiling is supported only by the `/ci nightly` command, for YAML-driven AISBench
 performance benchmarks. It does not capture arbitrary pytest tests or accuracy
-benchmarks, and `/weekly --profile` is not supported.
+benchmarks, and `/ci weekly --profile` is not supported.
 
 ## Important Notes
 
@@ -49,7 +49,7 @@ steady-state report, when available, to choose a capture window. If no suitable
 reference exists, trigger a run without profiling:
 
 ```text
-/nightly DeepSeek-V4-Flash-W8A8-A3 --a3-560t
+/ci nightly DeepSeek-V4-Flash-W8A8-A3 --a3-560t
 ```
 
 Choose `--profile-start-after` and `--profile-duration` from the report. The
@@ -58,7 +58,7 @@ eight-second capture. Adjust both values to fit the desired window; the start
 can be earlier or later than the 60-second default:
 
 ```text
-/nightly DeepSeek-V4-Flash-W8A8-A3 --a3-560t --profile --profile-benchmark-names perf --profile-start-after 60 --profile-duration 8
+/ci nightly DeepSeek-V4-Flash-W8A8-A3 --a3-560t --profile --profile-benchmark-names perf --profile-start-after 60 --profile-duration 8
 ```
 
 The test name and `perf` key in this example come from the nightly matrix and its
@@ -133,7 +133,7 @@ uses seconds.
 For a capture after 100 successful formal requests:
 
 ```text
-/nightly DeepSeek-V4-Flash-W8A8-A3 --a3-560t --profile --profile-benchmark-names perf --profile-start-after-requests 100 --profile-duration 8
+/ci nightly DeepSeek-V4-Flash-W8A8-A3 --a3-560t --profile --profile-benchmark-names perf --profile-start-after-requests 100 --profile-duration 8
 ```
 
 Workers periodically publish AISBench's existing success counters outside the
@@ -148,7 +148,7 @@ during a useful capture window; use the time trigger in that case.
 For a raw-only capture with a different offset and duration:
 
 ```text
-/nightly DeepSeek-V4-Flash-W8A8-A3 --a3-560t --profile --profile-benchmark-names perf --profile-start-after 80 --profile-duration 5 --profile-output raw
+/ci nightly DeepSeek-V4-Flash-W8A8-A3 --a3-560t --profile --profile-benchmark-names perf --profile-start-after 80 --profile-duration 5 --profile-output raw
 ```
 
 ## Choose a Capture Window

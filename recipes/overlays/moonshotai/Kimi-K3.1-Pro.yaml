@@ -1,6 +1,6 @@
-# Source: https://github.com/vllm-project/vllm-ascend/blob/a201a3291b3fb925d58f099c480f2f969a763f9a/docs/source/tutorials/models/Kimi-K3.1-Pro.md
+# Source: https://github.com/vllm-project/vllm-ascend/blob/bc2b242f9b2630e3cee7ff5ccf20185de5148785/docs/source/tutorials/models/Kimi-K3.1-Pro.md
 meta:
-  date_updated: 2026-12-14
+  date_updated: 2026-12-18
   hardware:
     ascend_910c: supported
     ascend_950dt: supported
@@ -83,12 +83,12 @@ features:
         args:
           - '--use-replayssm'
           - '--speculative-config'
-          - '{"method":"dspark","model":"Inferact/Kimi-K3.1-Pro-DSpark-preview","num_speculative_tokens":3,"draft_sample_method":"greedy","kv_cache_dtype":"bfloat16"}'
+          - '{"method":"dspark","model":"Inferact/Kimi-K3.1-Pro-DSpark","num_speculative_tokens":3,"draft_sample_method":"greedy","kv_cache_dtype":"bfloat16"}'
       ascend_950dt:
         args:
           - '--use-replayssm'
           - '--speculative-config'
-          - '{"method":"dspark","model":"Inferact/Kimi-K3.1-Pro-DSpark-preview","num_speculative_tokens":3,"draft_sample_method":"greedy","enforce_eager":false,"kv_cache_dtype":"auto"}'
+          - '{"method":"dspark","model":"Inferact/Kimi-K3.1-Pro-DSpark","num_speculative_tokens":3,"draft_sample_method":"greedy","enforce_eager":false,"kv_cache_dtype":"auto"}'
 
 hardware_notes:
   ascend_950dt:
@@ -111,11 +111,11 @@ presets:
       - ascend_mxfp
     description: >-
       Twelve hosts with eight NPUs per host: four PP4/PCP8 Prefill hosts and eight DP64/TP1/EP64
-      Decode hosts. Decode uses seven local TP8 groups, 33 GiB KV per rank, and a 1048576-token context
-      limit. Each Decode rank allows eight sequences.
+      Decode hosts. Seven Decode components use local TP8. Each Decode rank supports up to nine
+      sequences with a 1048576-token context limit and a 4 GiB CPU offload budget.
     source:
       label: 950DT high-throughput PD deployment (four Prefill and eight Decode hosts)
-      href: https://github.com/vllm-project/vllm-ascend/blob/a201a3291b3fb925d58f099c480f2f969a763f9a/docs/source/tutorials/models/Kimi-K3.1-Pro.md#L2179-L2520
+      href: https://github.com/vllm-project/vllm-ascend/blob/bc2b242f9b2630e3cee7ff5ccf20185de5148785/docs/source/tutorials/models/Kimi-K3.1-Pro.md#L2299-L2649
       key: kimi-k31-pro-a5-pp4-pcp8-dp64-ep64-local-tp8
     select:
       frontend: python
@@ -167,6 +167,7 @@ presets:
       ASCEND_LOCAL_COMM_RES: $ASCEND_LOCAL_COMM_RES
       VLLM_RPC_TIMEOUT: '3600000'
       VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '30000'
+      VLLM_ENGINE_READY_TIMEOUT_S: '7200'
       HCCL_EXEC_TIMEOUT: '2040'
       HCCL_CONNECT_TIMEOUT: '1200'
       OMP_PROC_BIND: 'false'
@@ -192,11 +193,9 @@ presets:
           - '--decode-context-parallel-size'
           - '8'
           - '--max-num-batched-tokens'
-          - '24576'
+          - '12288'
           - '--gpu-memory-utilization'
           - '0.90'
-          - '--num-gpu-blocks-override'
-          - '246'
           - '--enforce-eager'
           - '--additional-config'
           - >-
@@ -205,6 +204,7 @@ presets:
           HCCL_IF_IP: $PREFILL_NODE_1
           VLLM_HOST_IP: $PREFILL_NODE_1
           HCCL_BUFFSIZE: '2000'
+          VLLM_KV_CACHE_LAYOUT: BLHNC
           VLLM_PP_LAYER_PARTITION: 24,24,24,21
         json_args:
           '--kv-transfer-config':
@@ -234,26 +234,21 @@ presets:
           - '18572'
           - '--decode-context-parallel-size'
           - '1'
-          - '--enable-ep-weight-filter'
           - '--safetensors-load-strategy'
           - lazy
           - '--max-num-seqs'
-          - '8'
+          - '9'
           - '--max-model-len'
           - '1048576'
           - '--max-num-batched-tokens'
           - '128'
-          - '--kv-cache-memory-bytes'
-          - '35433480192'
           - '--gpu-memory-utilization'
           - '0.93'
-          - '--skip-mm-profiling'
-          - '--no-mm-device-do-normalize'
           - '--compilation-config'
-          - '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_num_of_warmups":1,"max_cudagraph_capture_size":32}'
+          - '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_num_of_warmups":1,"max_cudagraph_capture_size":40}'
           - '--kv-transfer-config'
           - >-
-            {"kv_connector":"MultiConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":30300},{"kv_connector":"PreemptOffloadConnector","kv_role":"kv_consumer"}]}}
+            {"kv_connector":"MultiConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":30300},{"kv_connector":"PreemptOffloadConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"cpu_bytes_to_use_per_rank":4294967296}}]}}
           - '--additional-config'
           - >-
             {"finegrained_tp_config":{"qkv_iproj_tensor_parallel_size":8,"gproj_tensor_parallel_size":8,"oproj_tensor_parallel_size":8,"mlp_tensor_parallel_size":8,"embedding_tensor_parallel_size":8,"lmhead_tensor_parallel_size":8,"shared_expert_tensor_parallel_size":8},"enable_mlapo":true,"enable_shared_expert_dp":false,"multistream_overlap_shared_expert":true,"scheduler_config":{"recompute_scheduler_enable":true}}
@@ -263,8 +258,8 @@ presets:
         env:
           HCCL_IF_IP: $DECODE_NODE_1
           VLLM_HOST_IP: $DECODE_NODE_1
-          HCCL_BUFFSIZE: '800'
-          VLLM_ENGINE_READY_TIMEOUT_S: '7200'
+          HCCL_BUFFSIZE: '512'
+          VLLM_KV_CACHE_LAYOUT: HND
         json_args:
           '--kv-transfer-config':
             MooncakeConnectorV2:
@@ -273,14 +268,14 @@ presets:
             draft_tensor_parallel_size: 1
     runbook: |
       Use four Prefill hosts and eight Decode hosts, each with eight NPUs
-      (12 hosts and 96 NPUs total). Prefill reuses the PP4/PCP8 preset's
-      TP1 / DP1 / PP4 / PCP8 / DCP8 configuration and layer partition 24,24,24,21.
+      (12 hosts and 96 NPUs total). Prefill uses TP1 / DP1 / PP4 / PCP8 / DCP8,
+      layer partition 24,24,24,21, BLHNC layout and up to 12288 batched tokens.
 
       Set PREFILL_NODE_1 through PREFILL_NODE_4 and DECODE_NODE_1 through
       DECODE_NODE_8 to the data-network IPs, and IFACE_NAME to the network
       interface. Start P0 first; P1-P3 are headless and share P0:29501.
       P0 serves port 8000. Use the ModelScope target and
-      Inferact/Kimi-K3.1-Pro-DSpark-preview draft on every host.
+      the [DSpark sliding-window draft](https://www.modelscope.cn/models/Inferact/Kimi-K3.1-Pro-DSpark) on every host.
 
       Decode uses DP64 / TP1 / EP64 / DCP1 / PCP1 / PP1. Each host runs eight
       local DP ranks with external multi-port load balancing. Start D0 first,
@@ -296,24 +291,22 @@ presets:
       The seven fine-grained TP sizes (qkv_iproj, gproj, oproj, mlp,
       embedding, lmhead, shared_expert) are all 8. These split work over
       the local DP group; the global tensor-parallel size remains 1.
-      Each rank uses 33 GiB of HBM KV, FULL_DECODE_ONLY with one warmup,
-      MLAPO, shared-expert overlap, and the recompute scheduler.
+      Decode uses the HND layout, `--gpu-memory-utilization 0.93`,
+      FULL_DECODE_ONLY with one warmup, MLAPO, shared-expert overlap,
+      and the recompute scheduler.
       The DSpark draft uses TP1 and three speculative tokens.
 
       MooncakeConnectorV2 transfers the actual Prefill KV. Decode composes
       it with PreemptOffloadConnector so fine-grained TP requests can retain
-      KV on preemption. By default, it allocates one CPU KV block per device
-      KV block. At 33 GiB per rank and eight ranks per Decode host, budget
-      about 264 GiB of pinned host RAM per host, plus memory for the processes.
-      Check the actual offload allocation in the Decode startup logs.
-      The tutorial's `--shm-size=1g` limits container shared memory.
-      Budget CPU KV memory separately.
-      The runtime must include fine-grained TP, EP weight filtering, and
-      multi-port external-DP support.
+      KV on preemption. The CPU offload budget is 4 GiB per rank or 32 GiB
+      per eight-rank Decode host. Allow additional RAM for the processes.
+      Check the offload allocation in the Decode startup logs. The container's
+      `--shm-size=1g` limit applies separately to shared memory.
+      The runtime must support fine-grained TP and multi-port external DP.
 
       Set `ASCEND_LOCAL_COMM_RES` to `{"version":"1.3"}` before launching
       each worker. Decode uses a 1536-token interleave, a maximum graph
-      capture size of 32, eight sequences and 128 batched tokens per rank.
+      capture size of 40, nine sequences and 128 batched tokens per rank.
       The 1M limit counts both input and output tokens.
 
   ascend_a3_w4a8_4p4d:
@@ -330,7 +323,7 @@ presets:
       attention and indexer caches. Choose 204800 tokens or 1M.
     source:
       label: Kimi K3.1 Pro A3 basic and 1M PD
-      href: https://github.com/vllm-project/vllm-ascend/blob/a201a3291b3fb925d58f099c480f2f969a763f9a/docs/source/tutorials/models/Kimi-K3.1-Pro.md#L164-L2177
+      href: https://github.com/vllm-project/vllm-ascend/blob/bc2b242f9b2630e3cee7ff5ccf20185de5148785/docs/source/tutorials/models/Kimi-K3.1-Pro.md#L163-L1439
       key: kimi-k31-pro-a3-pp4-pcp16-1m
     select:
       frontend: python
@@ -472,6 +465,14 @@ presets:
       long_context:
         label: 1M
         default: true
+        env:
+          VLLM_KV_CACHE_LAYOUT: BLHNC
+        roles:
+          prefill:
+            remove_args: ['--num-gpu-blocks-override']
+          decode:
+            remove_args: ['--enable-prefix-caching']
+            args: ['--gpu-memory-utilization', '0.90', '--no-enable-prefix-caching']
       basic:
         label: Basic (204800 tokens)
         args: ['--max-model-len', '204800']
@@ -485,10 +486,12 @@ presets:
       interface. For openEuler, use `quay.io/ascend/vllm-ascend:v0.34.0rc1-a3-openeuler`.
 
       Use the [A3 target checkpoint](https://www.modelscope.cn/models/Eco-Tech/Kimi-K3.1-Pro-w4a8)
-      and [DSpark preview checkpoint](https://modelscope.cn/models/Inferact/Kimi-K3.1-Pro-DSpark-preview)
+      and the [DSpark sliding-window draft](https://www.modelscope.cn/models/Inferact/Kimi-K3.1-Pro-DSpark)
       on every worker. The variant uses ModelScope for both checkpoints.
       Mount any local checkpoint directories at the same container path on
       every host.
+
+      The 1M point disables Decode prefix caching.
 
       Start P0 before the other Prefill ranks. The four hosts form one PP4
       instance and share P0's master address and port 29501. P0 serves the
@@ -514,7 +517,7 @@ presets:
       DCP8 / PP1. Both roles enable ReplaySSM. Choose 140000 tokens or 1M.
     source:
       label: Kimi K3.1 Pro 950DT basic and 1M PD
-      href: https://github.com/vllm-project/vllm-ascend/blob/a201a3291b3fb925d58f099c480f2f969a763f9a/docs/source/tutorials/models/Kimi-K3.1-Pro.md#L164-L2177
+      href: https://github.com/vllm-project/vllm-ascend/blob/bc2b242f9b2630e3cee7ff5ccf20185de5148785/docs/source/tutorials/models/Kimi-K3.1-Pro.md#L163-L1439
       key: kimi-k31-pro-950dt-pp4-pcp8-1m
     select:
       frontend: python
@@ -557,10 +560,10 @@ presets:
       - '1536'
       - '--profiler-config'
       - '{"profiler":"torch","torch_profiler_dir":"./vllm_profile","torch_profiler_with_stack":false}'
+    # Drop the base PD layout. Only Prefill sets SD in the direct 4P4D templates.
+    remove_env: [VLLM_SSM_CONV_STATE_LAYOUT]
     env: &kimi_a5_env
       ASCEND_RT_VISIBLE_DEVICES: '0,1,2,3,4,5,6,7'
-      # Use the runtime default instead of the base PD recipe's NIXL layout.
-      VLLM_SSM_CONV_STATE_LAYOUT: SD
       GLOO_SOCKET_IFNAME: $IFACE_NAME
       TP_SOCKET_IFNAME: $IFACE_NAME
       HCCL_SOCKET_IFNAME: $IFACE_NAME
@@ -603,6 +606,7 @@ presets:
         env: &kimi_a5_p_env
           HCCL_IF_IP: $PREFILL_NODE_1
           VLLM_HOST_IP: $PREFILL_NODE_1
+          VLLM_SSM_CONV_STATE_LAYOUT: SD
           HCCL_BUFFSIZE: '2000'
           VLLM_PP_LAYER_PARTITION: '24,24,24,21'
         json_args:
@@ -657,7 +661,7 @@ presets:
       Set `IFACE_NAME` to the host's data interface.
 
       Use the [950DT target checkpoint](https://www.modelscope.cn/models/Eco-Tech/Kimi-K3.1-Pro-w4a8-mxfp)
-      and the [DSpark preview draft](https://huggingface.co/Inferact/Kimi-K3.1-Pro-DSpark-preview) on all hosts.
+      and the [DSpark sliding-window draft](https://www.modelscope.cn/models/Inferact/Kimi-K3.1-Pro-DSpark) on all hosts.
       For a local target directory,
       mount it at the same container path on every host and use that path in each
       worker command.
@@ -665,7 +669,7 @@ presets:
       The selected variant uses ModelScope for the target checkpoint and
       mounts the ModelScope cache on every worker. Hub selection applies
       to the whole vLLM process, including external drafts and tokenizers.
-      The speculative configuration resolves `Inferact/Kimi-K3.1-Pro-DSpark-preview`
+      The speculative configuration resolves `Inferact/Kimi-K3.1-Pro-DSpark`
       through ModelScope as well.
 
       The four Prefill hosts form one PP4 instance with PCP8, TP1, DCP8,
@@ -711,7 +715,7 @@ presets:
     source: &kimi_pool_source
       label: Kimi K3.1 Pro §5.3 pooled PD
       href: &kimi_pool_url https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Kimi-K3.1-Pro.html#53-pooled-pd
-      revision: a201a3291b3fb925d58f099c480f2f969a763f9a
+      revision: bc2b242f9b2630e3cee7ff5ccf20185de5148785
     select: &kimi_pool_selection
       frontend: python
       pd_router: ascend
@@ -917,9 +921,9 @@ presets:
             decode: { pp_size: 1, pcp_size: 1, dcp_size: 8, dp_size: 4, tp_size: 8 }
     env:
       <<: *kimi_a5_env
+      VLLM_SSM_CONV_STATE_LAYOUT: SD
       ASCEND_LOCAL_COMM_RES: '{"version":"1.3"}'
       LD_LIBRARY_PATH: '/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}'
-      PYTHONHASHSEED: '0'
     pd_launch:
       setup_url: *kimi_pool_url
       memcache_storage: dram
@@ -966,6 +970,7 @@ presets:
         env:
           <<: *kimi_a5_p_env
           HCCL_BUFFSIZE: '800'
+          PYTHONHASHSEED: '0'
           MMC_LOCAL_CONFIG_PATH: *kimi_client_path
         processes:
           - &kimi_a5_p_process
@@ -1009,10 +1014,10 @@ guide_sections:
     ### Kimi K3.1 Pro on Ascend
 
     Use the [platform-specific RC1 image](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Kimi-K3.1-Pro.html#41-docker-image-installation)
-    on every host. The [Ascend tutorial](https://github.com/vllm-project/vllm-ascend/blob/a201a3291b3fb925d58f099c480f2f969a763f9a/docs/source/tutorials/models/Kimi-K3.1-Pro.md#L33-L54)
-    pairs [A3 W4A8](https://www.modelscope.cn/models/Eco-Tech/Kimi-K3.1-Pro-w4a8)
-    or [950DT W4A8 MXFP](https://www.modelscope.cn/models/Eco-Tech/Kimi-K3.1-Pro-w4a8-mxfp)
-    with the same [DSpark draft](https://huggingface.co/Inferact/Kimi-K3.1-Pro-DSpark-preview).
+    on every host. The [Ascend tutorial](https://github.com/vllm-project/vllm-ascend/blob/bc2b242f9b2630e3cee7ff5ccf20185de5148785/docs/source/tutorials/models/Kimi-K3.1-Pro.md#L29-L62)
+    covers [A3 W4A8](https://www.modelscope.cn/models/Eco-Tech/Kimi-K3.1-Pro-w4a8)
+    and [950DT W4A8 MXFP](https://www.modelscope.cn/models/Eco-Tech/Kimi-K3.1-Pro-w4a8-mxfp).
+    Use the [DSpark sliding-window draft](https://www.modelscope.cn/models/Inferact/Kimi-K3.1-Pro-DSpark) on both platforms.
     The direct commands resolve both checkpoints through ModelScope. To use
     local copies, mount them at identical paths on every node and update both
     the serve path and the draft `model` in `--speculative-config`.
@@ -1024,11 +1029,13 @@ guide_sections:
     The four-host Prefill and four-host Decode presets default to 1M tokens.
     The Basic point uses 204800 tokens on A3 and 140000 on 950DT. On A3,
     set `LOCAL_IP` to the current host's data-network address. The separate
-    [high-throughput 950DT preset](https://github.com/vllm-project/vllm-ascend/blob/a201a3291b3fb925d58f099c480f2f969a763f9a/docs/source/tutorials/models/Kimi-K3.1-Pro.md#L2179-L2520)
-    uses eight Decode hosts. Its CPU offload can require about 264 GiB per
-    Decode host, in addition to model and OS memory. Both platforms use
-    the tutorial's `--shm-size=1g`. The direct proxy uses the RC1 default
-    of one worker. The pooled proxy sets `--workers 1` explicitly.
+    [high-throughput 950DT preset](https://github.com/vllm-project/vllm-ascend/blob/bc2b242f9b2630e3cee7ff5ccf20185de5148785/docs/source/tutorials/models/Kimi-K3.1-Pro.md#L2299-L2649)
+    uses eight Decode hosts. Budget 32 GiB of CPU offload memory per Decode
+    host in addition to process and OS memory. Both platforms use
+    the tutorial's `--shm-size=1g`. The direct proxy relies on the RC1 default
+    of one worker. When running the proxy from a source checkout, append
+    `--workers 1` to the direct proxy command to match the tutorial.
+    The pooled proxy sets `--workers 1` explicitly.
 
     #### 4P4D MemCache presets
 

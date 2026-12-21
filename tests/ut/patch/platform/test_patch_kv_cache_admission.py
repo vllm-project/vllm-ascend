@@ -26,7 +26,6 @@ from vllm_ascend.core.kv_cache_compat import (
     register_all_kvcache_specs,
 )
 from vllm_ascend.patch.platform import patch_kv_cache_admission  # noqa: F401
-from vllm_ascend.utils import vllm_version_is
 
 
 def _manager_layout(kind):
@@ -45,9 +44,7 @@ def _manager(kind="sliding", cap=8197, enable_caching=True, block_pool=None):
         null = KVCacheBlock(block_id=0)
         null.is_null = True
         block_pool = SimpleNamespace(null_block=null)
-    ownership = (
-        {"kv_cache_spec": spec} if vllm_version_is("0.34.0") else {"kv_cache_group": KVCacheGroupSpec(["layer"], spec)}
-    )
+    ownership = {"kv_cache_group": KVCacheGroupSpec(["layer"], spec)}
     return cls(
         block_pool=block_pool,
         **ownership,

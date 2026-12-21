@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Unified KV-cache format descriptors and scale contracts for Qwen3.8 QSA C8.
+"""Unified KV-cache format descriptors and scale contracts for Qwen3.8 QSA.
 
 Architecture Overview:
 - Layer 1 (Common QSA Framework): ``qsa.py``, ``cache_config.py``,
@@ -9,6 +9,7 @@ Architecture Overview:
 - Layer 2 (KV Cache Format Backends): :class:`QSAKVCacheFormat` decouples data
   representation from hardware platform:
   * ``BF16`` (fallback / skipped draft layers)
+  * ``MXFP4_C4`` (Ascend 950: packed E2M1 Q/K/V with E8M0 scales)
   * ``MXFP8_C8`` (Ascend A5: dynamic MXFP8 Q/K + calibrated per-channel E8M0 V,
     with separate ``qsa_k_scale`` / ``qsa_v_scale`` slab regions)
   * ``INT8_C8`` (Ascend A2 / A3: dynamic INT8 Q/K with FP32 scales
@@ -21,13 +22,16 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Final
+from typing import Any, ClassVar, Final
 
 import torch
 
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
 from vllm_ascend.device.hardware_profile import HardwareCapability, WeightFormat, get_current_hardware_profile
-from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import GBSA_PAGE_SIZE
+from vllm_ascend.ops.gbsa import GBSAQuantMode
+from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import GBSA_PAGE_SIZE, MXFP4_VALUES_PER_BYTE
+
+from .qsa_quantization import modelslim_layer_recipe
 
 INT8_C8_SCALE_BYTES: Final = 4
 INT8_C8_QUANT_MAX: Final = 127
@@ -35,6 +39,8 @@ INT8_C8_SCALE_MIN: Final = torch.finfo(torch.float32).eps
 INT8_C8_QSA_QUANT_TYPE: Final = "QK_INT8_DYNAMIC_V_INT8_PER_CHANNEL"
 INT8_C8_INDEXER_QUANT_TYPE: Final = "QK_INT8_DYNAMIC"
 FP8_INDEXER_QUANT_TYPE: Final = "QK_FP8_DYNAMIC"
+MXFP4_QSA_QUANT_TYPE: Final = "QK_MXFP4_DYNAMIC_V_MXFP4_PER_CHANNEL"
+MXFP4_INDEXER_QUANT_TYPE: Final = "QK_MXFP4_DYNAMIC"
 
 
 class QSAKVCacheFormat(str, Enum):
@@ -42,7 +48,25 @@ class QSAKVCacheFormat(str, Enum):
 
     BF16 = "bf16"
     MXFP8_C8 = "mxfp8_c8"
+    MXFP4_C4 = "mxfp4_c4"
     INT8_C8 = "int8_c8"
+
+    @property
+    def is_mx(self) -> bool:
+        return self in (QSAKVCacheFormat.MXFP4_C4, QSAKVCacheFormat.MXFP8_C8)
+
+    @property
+    def gbsa_metadata(self) -> tuple[str, GBSAQuantMode]:
+        """Metadata field and CANN mode shared by graph preparation and execution."""
+        if self is QSAKVCacheFormat.MXFP4_C4:
+            return "qsa_mxfp4_gbsa_metadata", GBSAQuantMode.FP4_E2M1_DYNAMIC_CX
+        if self is QSAKVCacheFormat.MXFP8_C8:
+            return "qsa_mxfp8_gbsa_metadata", GBSAQuantMode.MXFP8
+        if self is QSAKVCacheFormat.BF16:
+            return "qsa_gbsa_metadata", GBSAQuantMode.NO_QUANT
+        if self is QSAKVCacheFormat.INT8_C8:
+            return "qsa_c8_gbsa_metadata", GBSAQuantMode.INT8_QK_DYNAMIC_V_STATIC
+        raise ValueError(f"Unsupported QSA KV format {self}")
 
 
 class QSAIndexerFormat(str, Enum):
@@ -50,15 +74,42 @@ class QSAIndexerFormat(str, Enum):
 
     BF16 = "bf16"
     FP8_E4M3 = "fp8_e4m3"
+    MXFP4 = "mxfp4"
     INT8_DYNAMIC = "int8_dynamic"
+
+    @property
+    def quant_mode(self) -> int:
+        """CANN QuantLightningIndexerV2 mode, or zero for BF16 LightningIndexerV2."""
+        if self is QSAIndexerFormat.MXFP4:
+            return 5
+        if self is QSAIndexerFormat.FP8_E4M3:
+            return 1
+        if self is QSAIndexerFormat.BF16:
+            return 0
+        if self is QSAIndexerFormat.INT8_DYNAMIC:
+            return 2
+        raise ValueError(f"Unsupported QSA indexer format {self}")
 
 
 @dataclass(frozen=True)
-class QSAMXFP8Spec(FullAttentionSpec):
-    """QSA FP8 E4M3 payload with separately budgeted contiguous E8M0 scales (A5)."""
+class QSAMXSpec(FullAttentionSpec):
+    """QSA payload with logical head dimensions and separate E8M0 scale pages."""
 
     # The layerwise allocator exposes one window and cannot address the separate scale banks.
     supports_layerwise_reuse = False
+    values_per_byte: ClassVar[int] = 1
+
+
+@dataclass(frozen=True)
+class QSAMXFP8Spec(QSAMXSpec):
+    """One E4M3 value per payload byte."""
+
+
+@dataclass(frozen=True)
+class QSAMXFP4Spec(QSAMXSpec):
+    """Two packed E2M1 values per payload byte."""
+
+    values_per_byte: ClassVar[int] = MXFP4_VALUES_PER_BYTE
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -89,7 +140,10 @@ def layer_kv_format(layer: Any, fallback_dtype: str = "auto") -> QSAKVCacheForma
     fmt = getattr(layer, "qsa_kv_format", None)
     if isinstance(fmt, QSAKVCacheFormat):
         return fmt
-    if getattr(layer, "kv_cache_dtype", fallback_dtype) == "mxfp8":
+    dtype = getattr(layer, "kv_cache_dtype", fallback_dtype)
+    if dtype == "mxfp4":
+        return QSAKVCacheFormat.MXFP4_C4
+    if dtype == "mxfp8":
         return QSAKVCacheFormat.MXFP8_C8
     return QSAKVCacheFormat.BF16
 
@@ -119,7 +173,15 @@ def resolve_qsa_kv_cache_format(
     """Resolve the format backend for one QSA main attention layer."""
     if is_qsa_kv_cache_layer_skipped(cache_config, prefix):
         return QSAKVCacheFormat.BF16
-    if effective_cache_dtype == "mxfp8":
+    if effective_cache_dtype in ("mxfp4", "mxfp8"):
+        description = getattr(quant_config, "quant_description", None) or {}
+        recipe = modelslim_layer_recipe(description, prefix, "quant_type")
+        if effective_cache_dtype == "mxfp4":
+            if recipe != MXFP4_QSA_QUANT_TYPE:
+                raise ValueError(f"{prefix}: --kv-cache-dtype mxfp4 requires a QSA MXFP4 per-channel V recipe")
+            return QSAKVCacheFormat.MXFP4_C4
+        if recipe == MXFP4_QSA_QUANT_TYPE:
+            raise ValueError(f"{prefix}: use --kv-cache-dtype mxfp4 for this C4 checkpoint")
         return QSAKVCacheFormat.MXFP8_C8
     if uses_qsa_int8_c8_quantization(quant_config, prefix, indexer=False):
         return QSAKVCacheFormat.INT8_C8
@@ -136,10 +198,17 @@ def resolve_qsa_indexer_format(
     """Resolve the compressed-key format for one QSA LightningIndexerV2."""
     if is_qsa_kv_cache_layer_skipped(cache_config, prefix):
         return QSAIndexerFormat.BF16
-    description = getattr(quant_config, "quant_description", {}) or {}
-    if main_format is QSAKVCacheFormat.MXFP8_C8:
-        recipe_key = f"{prefix}.indexer.quant_type"
-        if description.get(recipe_key, description.get(f"model.{recipe_key}")) == FP8_INDEXER_QUANT_TYPE:
+    if main_format.is_mx:
+        description = getattr(quant_config, "quant_description", None) or {}
+        recipe = modelslim_layer_recipe(description, prefix.removesuffix(".indexer"), "indexer.quant_type")
+        if main_format is QSAKVCacheFormat.MXFP4_C4:
+            if recipe != MXFP4_INDEXER_QUANT_TYPE:
+                raise ValueError(
+                    f"{prefix}: --kv-cache-dtype mxfp4 requires indexer recipe "
+                    f"{MXFP4_INDEXER_QUANT_TYPE}, got {recipe!r}"
+                )
+            return QSAIndexerFormat.MXFP4
+        if recipe == FP8_INDEXER_QUANT_TYPE:
             return QSAIndexerFormat.FP8_E4M3
         return QSAIndexerFormat.BF16
     indexer_prefix = prefix if prefix.endswith(".indexer") else f"{prefix}.indexer"
@@ -156,8 +225,13 @@ def uses_qsa_int8_c8_quantization(quant_config: Any, prefix: str, *, indexer: bo
         return False
     mode = description[key]
     expected = INT8_C8_INDEXER_QUANT_TYPE if indexer else INT8_C8_QSA_QUANT_TYPE
-    # A skipped MXFP8 layer still carries its checkpoint recipe but runs in BF16.
-    if mode == (FP8_INDEXER_QUANT_TYPE if indexer else "QK_MXFP8_DYNAMIC_V_MXFP8_PER_CHANNEL"):
+    # A skipped MX layer still carries its checkpoint recipe but runs in BF16.
+    mx_recipes = (
+        (FP8_INDEXER_QUANT_TYPE, MXFP4_INDEXER_QUANT_TYPE)
+        if indexer
+        else ("QK_MXFP8_DYNAMIC_V_MXFP8_PER_CHANNEL", MXFP4_QSA_QUANT_TYPE)
+    )
+    if mode in mx_recipes:
         return False
     if mode != expected:
         raise ValueError(f"Unsupported QSA FA3 mode {mode!r} for {prefix}; expected {expected}")
@@ -183,6 +257,9 @@ def validate_qsa_format_hardware_support(
     if kv_format is QSAKVCacheFormat.BF16 and indexer_format is QSAIndexerFormat.BF16:
         return
     profile = get_current_hardware_profile()
+    if kv_format is QSAKVCacheFormat.MXFP4_C4 or indexer_format is QSAIndexerFormat.MXFP4:
+        if not profile.supports_weight_format(WeightFormat.MXFP4):
+            raise ValueError("QSA MXFP4 requires Ascend 950 hardware support.")
     if kv_format is QSAKVCacheFormat.MXFP8_C8:
         # Note: CPU unit tests run under mocked profiles; enforce strict MXFP8
         # capability checks when executing on a real NPU device.
@@ -191,9 +268,9 @@ def validate_qsa_format_hardware_support(
     elif kv_format is QSAKVCacheFormat.INT8_C8:
         if torch.npu.is_available() and not profile.supports(HardwareCapability.MINIMAX_M3_INT8_SPARSE_ATTENTION):
             raise ValueError("QSA INT8 C8 KV cache requires Ascend A2/A3 INT8 sparse attention hardware support.")
-    if indexer_format is QSAIndexerFormat.FP8_E4M3:
+    if indexer_format in (QSAIndexerFormat.FP8_E4M3, QSAIndexerFormat.MXFP4):
         if torch.npu.is_available() and not profile.supports(HardwareCapability.INDEXER_QUANT_CACHE):
-            raise ValueError("QSA FP8 E4M3 LightningIndexerV2 requires INDEXER_QUANT_CACHE capability.")
+            raise ValueError("Quantized QSA LightningIndexerV2 requires INDEXER_QUANT_CACHE capability.")
     elif indexer_format is QSAIndexerFormat.INT8_DYNAMIC:
         if torch.npu.is_available() and not (
             profile.supports(HardwareCapability.NATIVE_INT8_SPARSE)
@@ -300,7 +377,9 @@ __all__ = [
     "QSAIndexerFormat",
     "QSAInt8C8Spec",
     "QSAKVCacheFormat",
+    "QSAMXFP4Spec",
     "QSAMXFP8Spec",
+    "QSAMXSpec",
     "QSAStaticInt8VParameters",
     "is_qsa_kv_cache_layer_skipped",
     "layer_kv_format",

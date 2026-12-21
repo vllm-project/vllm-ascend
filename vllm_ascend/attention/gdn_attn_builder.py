@@ -411,8 +411,6 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
     def _get_mamba_block_table(
         self, block_table: torch.Tensor, seq_lens: torch.Tensor, cache_mode: str
     ) -> torch.Tensor:
-        if vllm_version_is("0.34.0"):
-            return mamba_get_block_table_tensor(block_table, seq_lens, self.kv_cache_spec, cache_mode)
         return mamba_get_block_table_tensor(
             block_table, seq_lens, self.kv_cache_spec, cache_mode == "align", self.num_speculative_blocks
         )
@@ -425,7 +423,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         spec_config = vllm_config.speculative_config
         if spec_config is None or not spec_config.enable_adaptive_verification:
             return None
-        if vllm_version_is("0.34.0"):
+        if vllm_version_is("0.35.0"):
             return 1 + spec_config.num_speculative_tokens
         return 1 + vllm_config.num_spec_tokens_for_verification
 
@@ -438,12 +436,11 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
     ):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         context = getattr(vllm_config.compilation_config, "static_forward_context", {}) or {}
-        self._ascend_gdn_checkpoints = (
-            bool(layer_names)
-            and all(getattr(context.get(name), "_ascend_internal_checkpoint_enabled", False) for name in layer_names)
-            and bool(getattr(kv_cache_spec, "num_prefill_checkpoint_blocks", 0))
-        )
-        if getattr(kv_cache_spec, "num_prefill_checkpoint_blocks", 0) and not self._ascend_gdn_checkpoints:
+        self._ascend_gdn_checkpoints = self.checkpoint_alignment is not None
+        if self._ascend_gdn_checkpoints and (
+            not layer_names
+            or not all(getattr(context.get(name), "_ascend_internal_checkpoint_enabled", False) for name in layer_names)
+        ):
             raise ValueError("Internal GDN checkpoint specs require Ascend-owned checkpoint-capable layers")
         self.supports_update_block_table = (
             type(self) in (AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder)
@@ -574,7 +571,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                 # base token plus N speculative tokens. DSpark's
                 # sample_from_anchor only makes the draft-model forward use N
                 # queries; it must not change target batch reordering.
-                if not vllm_version_is("0.34.0"):
+                if not vllm_version_is("0.35.0"):
                     num_spec = self.vllm_config.num_spec_tokens_for_verification
                 self.reorder_batch_threshold = 1 + num_spec
 
@@ -959,8 +956,6 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
 
     @property
     def _num_mamba_speculative_blocks(self) -> int:
-        if vllm_version_is("0.34.0"):
-            return self.kv_cache_spec.num_speculative_blocks
         return self.num_speculative_blocks
 
     def build(  # type: ignore[override]

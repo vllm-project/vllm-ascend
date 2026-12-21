@@ -26,7 +26,7 @@ This guide covers two deployment scenarios on 950DT products:
 - **Prefill-Decode (PD) separation deployment**: six nodes (2 Prefill + 4
   Decode), with an optional KV cache pool for prefix reuse.
 
-Step-5-Preview is supported in **vLLM Ascend v0.34.0rc1 and later**.
+Step-5-Preview is supported starting from **vLLM Ascend v0.34.0**. This document is written based on **vLLM Ascend v0.34.0**. To use the latest features, it is recommended to use the latest release candidate or official version.
 
 ## 2 Supported Features {: #2-supported-features }
 
@@ -83,7 +83,7 @@ For multi-node deployment, verify the communication environment by following [Ve
 #### Download Docker Image {: #download-docker-image }
 
 ```bash
-docker pull quay.io/ascend/vllm-ascend:nightly-releases-v0.34.0rc1-a5
+docker pull quay.io/ascend/vllm-ascend:nightly-releases-v0.34.0-a5
 ```
 
 #### Create Docker Container {: #create-docker-container }
@@ -92,7 +92,7 @@ Use the following command to create the container.
 
 ```bash
 # Set the vLLM Ascend image name.
-export IMAGE=quay.io/ascend/vllm-ascend:nightly-releases-v0.34.0rc1-a5
+export IMAGE=quay.io/ascend/vllm-ascend:nightly-releases-v0.34.0-a5
 export CONTAINER_NAME=step5
 
 # Host directory that holds the KV cache pool configuration files from
@@ -302,7 +302,7 @@ Key multi-node co-located deployment parameters:
 | `--speculative-config` | Native MTP decoding with three speculative tokens. |
 | `--enable-auto-tool-choice`, `--tool-call-parser step5` | Enables tool calling and parses Step-5's native tool-call format into standard `tool_calls`; without them `tools` requests are ignored. |
 | `--reasoning-parser step5` | Splits the output at Step-5's thinking markers, returning the chain of thought in `reasoning` instead of mixing it into `content`. |
-| `VLLM_USE_FASTOKENS=1` | Replaces the default Hugging Face tokenizer backend with the [fastokens](https://github.com/crusoecloud/fastokens) Rust implementation, which is faster on long prompts. Install `fastokens` (version 0.2.0 or later) in the same Python environment and check `python -c "import fastokens"`; with the variable set and the package missing, the engine stops at startup. Only the API server process on Node 0 builds a tokenizer, so the variable has no effect on the headless worker. |
+| `VLLM_USE_FASTOKENS=1` | Replaces the default Hugging Face tokenizer backend with the [fastokens](https://github.com/crusoecloud/fastokens) Rust implementation, which is faster on long prompts. Install `fastokens` (version 0.3.6 or later) in the same Python environment and check `python -c "import fastokens"`; with the variable set and the package missing, the engine stops at startup. Only the API server process on Node 0 builds a tokenizer, so the variable has no effect on the headless worker. |
 
 Because the weights are large, the load time is related to the disk read speed, and the first load usually takes about 10 minutes. After both nodes have joined and node 0 reports `Application startup complete`, the service is ready; see [Section 6](#6-functional-verification) for verification.
 
@@ -550,6 +550,20 @@ python /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balanc
     --decoder-ports 7778
 ```
 
+Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+
+```bash
+P_IP="<P0_IP>"
+D_IP="<D0_IP>"
+PROXY_PORT="<PROXY_PORT>"
+
+python3 -m coord \
+    --host 0.0.0.0 \
+    --port "${PROXY_PORT}" \
+    --prefill "${P_IP}:7778" \
+    --decode "${D_IP}:7778"
+```
+
 Register only P0 as the Prefill backend and only D0 as the Decode backend; P1 and D1–D3 are headless and expose no HTTP API. Send client requests to the Proxy; it forwards Prefill work to P0 and generation work to the Decode group. The Proxy must forward `kv_transfer_params` unchanged, because the Decode role validates the KV lease duration from that field.
 
 #### 5.2.4 Key PD Settings {: #524-key-pd-settings }
@@ -580,7 +594,7 @@ Both roles declare `kv_connector_extra_config` with the **global** Prefill and D
 
 Prefill prioritizes TTFT, so it uses a larger batch-token budget and no graph capture; Decode prioritizes TPOT, so it captures the decode graph and uses a smaller batch-token budget. Keep `HCCL_BUFFSIZE` and `HCCL_OP_EXPANSION_MODE` identical on every node of the group; a different expansion mode changes the communication path and fails the process group setup.
 
-`VLLM_USE_FASTOKENS=1` switches the tokenizer to the `fastokens` Rust backend. It requires `pip install fastokens` (version 0.2.0 or later) in the Python environment of every node where it is exported, and `python -c "import fastokens"` must succeed in that environment; when the variable is set without the package, the engine stops at startup. The setting is process-scoped: it applies to the process that builds the tokenizer, which is the API server on P0 and D0, and it has no effect on the headless nodes. Decode also tokenizes the prompt — the Proxy forwards the original chat request, and the KV transfer carries block ids only, not token ids — so keep the setting identical on both roles.
+`VLLM_USE_FASTOKENS=1` switches the tokenizer to the `fastokens` Rust backend. It requires `pip install fastokens` (version 0.3.6 or later) in the Python environment of every node where it is exported, and `python -c "import fastokens"` must succeed in that environment; when the variable is set without the package, the engine stops at startup. The setting is process-scoped: it applies to the process that builds the tokenizer, which is the API server on P0 and D0, and it has no effect on the headless nodes. Decode also tokenizes the prompt — the Proxy forwards the original chat request, and the KV transfer carries block ids only, not token ids — so keep the setting identical on both roles.
 
 Tool calling and reasoning output are parsed inside the API server that returns the response (D0 here; P0 for symmetry). Add `--enable-auto-tool-choice --tool-call-parser step5 --reasoning-parser step5` to those two commands as in [Section 5.1](#51-multi-node-co-located-deployment) when clients send `tools` or expect a separate `reasoning`.
 
@@ -623,7 +637,7 @@ export LD_LIBRARY_PATH=${PYLIB}/memfabric_hybrid/lib:${PYLIB}/memcache_hybrid/li
 
 Expected result: the import command exits with status `0`.
 
-#### 5.3.2 Configure the Metadata Service {: #532-configure-the-metadata-service }
+#### 5.3.2 Configure the MetaService {: #532-configure-the-metaservice }
 
 The pool uses two kinds of configuration files, read by different processes:
 
@@ -933,7 +947,7 @@ interchangeable between Prefill and Decode.
 | `--kv-transfer-config` | PD KV transfer. [Section 5.2](#52-multi-node-pd-separation-deployment-2p4d) uses `MooncakeConnectorV2`; [Section 5.3](#53-pd-separation-with-kv-cache-pool) wraps it with `AscendStoreConnector` in `MultiConnector`. |
 | `VLLM_PP_LAYER_PARTITION` | Number of model layers per pipeline stage on Prefill (`24,25,25,18`). Set it on every Prefill node and leave it unset on Decode. |
 | `HCCL_BUFFSIZE`, `HCCL_OP_EXPANSION_MODE` | CANN/HCCL communication buffer size in MB and the collective expansion mode. Both change the communication path and device-memory footprint; keep the same values on every node of a group. |
-| `VLLM_USE_FASTOKENS` | `1` selects the [fastokens](https://github.com/crusoecloud/fastokens) Rust backend for Hugging Face fast tokenizers, which is substantially faster on long prompts. Requires `pip install fastokens` (version 0.2.0 or later) in the same Python environment as vLLM; with the variable set and the package missing, the engine stops at startup. Only the process that builds a tokenizer is affected — the API server on P0 and D0, not the headless workers. Decode tokenizes the prompt as well, because the Proxy forwards the raw chat request and the KV transfer carries block ids only. |
+| `VLLM_USE_FASTOKENS` | `1` selects the [fastokens](https://github.com/crusoecloud/fastokens) Rust backend for Hugging Face fast tokenizers, which is substantially faster on long prompts. Requires `pip install fastokens` (version 0.3.6 or later) in the same Python environment as vLLM; with the variable set and the package missing, the engine stops at startup. Only the process that builds a tokenizer is affected — the API server on P0 and D0, not the headless workers. Decode tokenizes the prompt as well, because the Proxy forwards the raw chat request and the KV transfer carries block ids only. |
 
 ## 6 Functional Verification {: #6-functional-verification }
 
@@ -1070,6 +1084,6 @@ A: Shared prefixes must be block-aligned (the reference runs use multiples of 40
 - **Q: The Proxy hangs or stops forwarding.**
 A: A single-worker Proxy is blocked by one unfinished streaming handler. Restart the Proxy after any engine restart, and use non-streaming requests for load tests. A `JSONDecodeError` in the Proxy log means a backend returned an empty body or an HTML error page.
 
-### Container Start Fails with a Glibc Version Error {: #docker-runtime-glibc-faq }
+### Container Start Fails with a glibc Version Error {: #docker-runtime-glibc-faq }
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}

@@ -13,22 +13,26 @@ from vllm.config import VllmConfig
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.v1.core import kv_cache_planning
 from vllm.v1.hisparse.layout import HISPARSE_HOT_SUFFIX, get_hisparse_kv_cache_groups
-from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec, MLAAttentionSpec, SparseCacheRole
+from vllm.v1.kv_cache_interface import (
+    HiSparsePageSpec,
+    KVCacheGroup,
+    KVCacheLayerConfig,
+    KVCacheSpec,
+    MambaSpec,
+    MLAAttentionSpec,
+    SparseCacheRole,
+)
 
 from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.utils import vllm_version_is
 
-if vllm_version_is("0.34.0"):
+if vllm_version_is("0.35.0"):
     from vllm.v1.hisparse.layout import HISPARSE_RESIDENT_SUFFIX as HISPARSE_DEVICE_SUFFIX
-    from vllm.v1.kv_cache_interface import HiSparseHotSpec, HiSparseResidentSpec, KVCacheGroupSpec
-
-    HISPARSE_PAGE_TYPES: tuple[type[KVCacheSpec], ...] = (HiSparseResidentSpec, HiSparseHotSpec)
 else:
     from vllm.v1.hisparse.layout import HISPARSE_DEVICE_SUFFIX
-    from vllm.v1.kv_cache_interface import HiSparsePageSpec, KVCacheGroup, KVCacheLayerConfig
 
-    HISPARSE_PAGE_TYPES = (HiSparsePageSpec,)
+HISPARSE_PAGE_TYPES = (HiSparsePageSpec,)
 
 _HISPARSE_PAGE_SUFFIXES = (HISPARSE_DEVICE_SUFFIX, HISPARSE_HOT_SUFFIX)
 
@@ -45,21 +49,17 @@ class HiSparseLayout:
         vllm_config: VllmConfig,
         specs: dict[str, KVCacheSpec],
         attn_layers: Mapping[str, Any],
-        configs: dict[str, Any] | None,
+        configs: dict[str, Any],
         c8_sources: dict[str, KVCacheSpec],
     ) -> tuple[dict[str, KVCacheSpec], dict[str, Any]]:
         from vllm.v1.hisparse.binding import resolve_hisparse_specs
 
-        resolved_configs = configs or {}
-        if vllm_version_is("0.34.0"):
-            resolved_specs = resolve_hisparse_specs(vllm_config, specs, attn_layers)
-        else:
-            resolved_configs = resolve_hisparse_specs(
-                vllm_config,
-                {name: replace(resolved_configs[name], spec=spec) for name, spec in specs.items()},
-                attn_layers,
-            )
-            resolved_specs = {name: config.spec for name, config in resolved_configs.items()}
+        resolved_configs = resolve_hisparse_specs(
+            vllm_config,
+            {name: replace(configs[name], spec=spec) for name, spec in specs.items()},
+            attn_layers,
+        )
+        resolved_specs = {name: config.spec for name, config in resolved_configs.items()}
         return resolved_specs, resolved_configs
 
     def finalize_specs(self, vllm_config: VllmConfig, aligned_specs: dict[str, KVCacheSpec]) -> dict[str, KVCacheSpec]:
@@ -105,7 +105,7 @@ class HybridSFAHiSparseLayout(HiSparseLayout):
             )
 
         sparse_layer_entries = {}
-        # A recurrent bucket has one page size and one layer config. On main the
+        # A recurrent bucket has one page size and one layer config. The
         # config also includes the manager policy required to share a block table.
         recurrent_buckets = defaultdict(list)
         for name, spec in specs.items():
@@ -124,7 +124,7 @@ class HybridSFAHiSparseLayout(HiSparseLayout):
         vllm_config: VllmConfig,
         specs: dict[str, KVCacheSpec],
         attn_layers: Mapping[str, Any],
-        configs: dict[str, Any] | None,
+        configs: dict[str, Any],
         c8_sources: dict[str, KVCacheSpec],
     ) -> tuple[dict[str, KVCacheSpec], dict[str, Any]]:
         if c8_sources:
@@ -267,24 +267,19 @@ def _repack_hisparse_page_groups(page_runs: list[list[_PageUnit]], page_entries,
     for suffix in _HISPARSE_PAGE_SUFFIXES:
         for partition in partitions:
             group_entries = {name + suffix: page_entries[name + suffix] for name in partition}
-            if vllm_version_is("0.34.0"):
-                page_spec = next(iter(group_entries.values()))
-                groups.append(KVCacheGroupSpec(list(group_entries), page_spec, enable_kv_transfer=False))
-            else:
-                groups.append(KVCacheGroup.from_layers(group_entries, enable_kv_transfer=False))
+            groups.append(KVCacheGroup.from_layers(group_entries, enable_kv_transfer=False))
     return groups
 
 
 def get_hybrid_sfa_hisparse_groups(vllm_config: VllmConfig, layers):
     """Keep native Indexer pages and group the layers that share the device pool.
 
-    The layers mapping contains KVCacheSpec values on v0.34 and
-    KVCacheLayerConfig values on main.
+    The layers mapping contains KVCacheLayerConfig values.
     """
     attention_config = getattr(vllm_config, "attention_config", None)
     if getattr(attention_config, "hisparse_config", None) is None:
         return None
-    layer_specs = layers if vllm_version_is("0.34.0") else {name: layer.spec for name, layer in layers.items()}
+    layer_specs = {name: layer.spec for name, layer in layers.items()}
     partition = get_hisparse_layout(layer_specs.values()).partition_layers(vllm_config, layers, layer_specs)
     if partition is None:
         return None
@@ -303,8 +298,6 @@ def get_hybrid_sfa_hisparse_groups(vllm_config: VllmConfig, layers):
             num_groups = cdiv(len(names), max_layers_per_group)
             # Balance layer counts across groups to keep the largest group small.
             grouped_names.extend(names[index::num_groups] for index in range(num_groups))
-        if vllm_version_is("0.34.0"):
-            return kv_cache_planning.create_kv_cache_group_specs(layer_specs, grouped_names)
         return [KVCacheGroup.from_layers({name: layers[name] for name in names}) for names in grouped_names]
 
     if vllm_config.cache_config.kv_cache_layout is None:
@@ -321,14 +314,11 @@ def get_hybrid_sfa_hisparse_groups(vllm_config: VllmConfig, layers):
     # Host Source and Indexer before the Resident and Hot page groups.
     source_group, indexer_group, *page_groups = sparse_groups
     page_specs = {name: spec for group in page_groups for name, spec in get_group_layer_layouts(group).items()}
-    if vllm_version_is("0.34.0"):
-        page_entries = page_specs
-    else:
-        page_entries = {
-            name: KVCacheLayerConfig(group.manager_config, page_specs[name])
-            for group in page_groups
-            for name in group.layer_names
-        }
+    page_entries = {
+        name: KVCacheLayerConfig(group.manager_config, page_specs[name])
+        for group in page_groups
+        for name in group.layer_names
+    }
     page_runs = _get_hisparse_page_runs(source_group, page_entries)
     indexer_specs = get_group_layer_layouts(indexer_group).values()
     recurrent_specs = [layer_specs[name] for names in recurrent_buckets.values() for name in names]

@@ -228,6 +228,11 @@ class Glm5DSparkForCausalLM(AscendQwen3DSparkForCausalLM):
     def combine_hidden_states(self, hidden_states: torch.Tensor) -> torch.Tensor:
         return self.model.combine_hidden_states(hidden_states)
 
+    def context_kv_modules(self) -> list[nn.Module]:
+        # Glm5DSparkModel replaces DFlashQwen3Model with an MLA backbone that
+        # does not implement context_kv_modules(); retain all draft weights.
+        return [self]
+
     def get_draft_attn_causal(self) -> list[bool]:
         # GLM MLA DFlash training exposes the whole current draft block to each
         # query. sliding_window_non_causal only controls sliding-window layers;
