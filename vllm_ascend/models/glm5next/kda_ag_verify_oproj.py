@@ -269,11 +269,12 @@ def _extract_mxfp8_weight_and_scale(
         return None
     if weight.element_size() != 1 or scale.element_size() != 1:
         return None
-    w = _to_nd(weight)
+    w = _to_nd(weight.detach())
     if tuple(w.shape) == (expected_k, expected_n):
         w = w.t()
     if tuple(w.shape) != (expected_n, expected_k):
         return None
+    scale = scale.detach()
     packed_scale: torch.Tensor | None = None
     if tuple(scale.shape) == (expected_k // 64, expected_n, 2):
         # Layer already owns the exact hardware RowMajorMxScaleB layout; share it when N is unpadded.
@@ -293,7 +294,7 @@ def _extract_bf16_linear_weight(linear: Any, expected_n: int, expected_k: int) -
     weight = getattr(linear, "weight", None)
     if not isinstance(weight, torch.Tensor) or weight.dtype != torch.bfloat16:
         return None
-    w = _to_nd(weight)
+    w = _to_nd(weight.detach())
     if tuple(w.shape) == (expected_k, expected_n):
         w = w.t()
     if tuple(w.shape) != (expected_n, expected_k):
@@ -594,9 +595,10 @@ class KdaAgVerifyOprojBinding:
             )
             return None
 
-        a_log = layer.A_log.reshape(-1).to(torch.float32).contiguous()
-        dt_bias = layer.dt_bias.reshape(-1).to(torch.float32).contiguous()
-        norm_weight = layer.o_norm.weight.to(torch.float32).contiguous()
+        # Detach leaf nn.Parameters before DLPack export (views keep requires_grad even under inference_mode).
+        a_log = layer.A_log.detach().reshape(-1).to(torch.float32).contiguous()
+        dt_bias = layer.dt_bias.detach().reshape(-1).to(torch.float32).contiguous()
+        norm_weight = layer.o_norm.weight.detach().to(torch.float32).contiguous()
         return cls(
             op=mega_op,
             comm_ctx=comm_ctx,
@@ -863,7 +865,7 @@ class KdaAgVerifyOprojBinding:
             self.w_gb,
             self.w_o_nz,
             self.s_o,
-            layer._merged_conv_weight,
+            layer._merged_conv_weight.detach(),
             conv_state,
             self.a_log,
             self.dt_bias,

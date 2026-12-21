@@ -316,3 +316,82 @@ def test_watermark_pending_tracker_and_fallback_flush():
     assert flushed == 2
     assert tracker.pending.tolist() == [0, 0, 0, 0]
     assert torch.allclose(layer.kv_cache[1][1], ref_state_p1, atol=1e-6)
+
+
+def test_prepare_and_run_detach_requires_grad_parameters(monkeypatch):
+    calls = []
+
+    def fake_prepare_in_proj(w, s):
+        w_pad = torch.zeros((4880, 7168), dtype=w.dtype)
+        w_pad[:4620] = w[:4620]
+        w_pad[4624:4880] = w[4620:4876]
+        s_pad = torch.zeros((112, 4880, 2), dtype=s.dtype)
+        s_kn = s.reshape(4876, 112, 2).permute(1, 0, 2).contiguous()
+        s_pad[:, :4620, :] = s_kn[:, :4620, :]
+        s_pad[:, 4624:4880, :] = s_kn[:, 4620:4876, :]
+        return w_pad, s_pad
+
+    def fake_prepare_o_proj(w, s):
+        return w, s.reshape(7168, 192, 2).permute(1, 0, 2).contiguous()
+
+    def fake_mega_op(*args, comm_ctx, lower_bound, norm_eps, out=None, commit_watermark=None):
+        calls.append(args)
+        hidden = args[0]
+        res = torch.zeros_like(hidden)
+        if out is not None:
+            out.copy_(res)
+            return out
+        return res
+
+    fake_mega_op.supports_commit_watermark = True
+    fake_mega_op.comm_context_cls = object
+    fake_mega_op.pack_mxfp8_weight_nz = fake_prepare_o_proj
+    fake_mega_op.prepare_in_proj_weights = fake_prepare_in_proj
+    fake_mega_op.prepare_o_proj_weights = fake_prepare_o_proj
+
+    fake_flashinfer = types.ModuleType("flashinfer")
+    fake_glm = types.ModuleType("flashinfer.glm")
+    fake_glm.glm_kda_ag_verify_oproj = fake_mega_op
+    fake_flashinfer.glm = fake_glm
+    monkeypatch.setitem(sys.modules, "flashinfer", fake_flashinfer)
+    monkeypatch.setitem(sys.modules, "flashinfer.glm", fake_glm)
+
+    layer = _make_fake_layer(record_window=20)
+    layer.A_log = torch.nn.Parameter(torch.randn((1, 1, 96, 1), dtype=torch.float32), requires_grad=True)
+    layer.dt_bias = torch.nn.Parameter(torch.randn((96, 128), dtype=torch.float32), requires_grad=True)
+    layer.o_norm.weight = torch.nn.Parameter(torch.ones((128,), dtype=torch.float32), requires_grad=True)
+    layer.f_b_proj.weight = torch.nn.Parameter(torch.randn((12288, 128), dtype=torch.bfloat16), requires_grad=True)
+    layer.g_b_proj.weight = torch.nn.Parameter(torch.randn((128, 12288), dtype=torch.bfloat16), requires_grad=True)
+    layer._merged_conv_weight = torch.nn.Parameter(torch.randn((4, 36864), dtype=torch.bfloat16), requires_grad=True)
+
+    # Views on leaf requires_grad=True parameters retain requires_grad even under inference_mode;
+    # prepare() and run() must detach them so CATLASS DLPack export never raises BufferError.
+    with torch.inference_mode():
+        binding = KdaAgVerifyOprojBinding.prepare(layer, comm_ctx=object(), warmup=False)
+        assert binding is not None
+        for tensor in (
+            binding.a_log,
+            binding.dt_bias,
+            binding.norm_weight,
+            binding.w_fb,
+            binding.w_gb,
+            binding.w_in_nz,
+            binding.s_in,
+            binding.w_o_nz,
+            binding.s_o,
+        ):
+            assert not tensor.requires_grad
+            tensor.__dlpack__()
+
+        assert binding.a_log.data_ptr() == layer.A_log.data_ptr()
+        assert binding.dt_bias.data_ptr() == layer.dt_bias.data_ptr()
+        assert binding.norm_weight.data_ptr() == layer.o_norm.weight.data_ptr()
+        assert binding.w_fb.data_ptr() == layer.f_b_proj.weight.data_ptr()
+
+        monkeypatch.setattr(mega_mod._EXTRA_CTX, "max_tokens_across_dp", 12)
+        hidden = torch.randn((12, 7168), dtype=torch.bfloat16)
+        binding.run(layer, hidden, _make_kda_verify_metadata(), None)
+        conv_w_arg = calls[-1][7]
+        assert not conv_w_arg.requires_grad
+        assert conv_w_arg.data_ptr() == layer._merged_conv_weight.data_ptr()
+        conv_w_arg.__dlpack__()
