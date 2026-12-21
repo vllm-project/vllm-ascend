@@ -605,7 +605,6 @@ presets:
             cpu_offload: true
             dp_shared_memory: true
           --compilation-config:
-            cudagraph_capture_sizes: [4, 8, 12, 16, 32, 40, 44, 48, 64, 96, 128]
             cudagraph_mode: FULL_DECODE_ONLY
           --additional-config:
             enable_flashcomm1: true
