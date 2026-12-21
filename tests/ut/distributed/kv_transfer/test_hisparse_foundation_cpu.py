@@ -1236,18 +1236,18 @@ def test_c8_overlap_waits_for_each_follower_on_consecutive_steps(monkeypatch):
         assert resolver.c8.call_args.args[4] is table
         assert plan.shape == (1, k + 8) and plan[0, 0] == step
         assert stream.wait_stream.call_count == step + 1
-        first, second = group.followers
-        if vllm_version_is("0.35.0"):
-            events = (first._layer_ready_event, second._layer_ready_event)
-        else:
-            events = (first._layer_ready_events[None], second._layer_ready_events[None])
-        assert events[0] is not events[1]
+        events = [
+            follower._layer_ready_event if vllm_version_is("0.35.0") else follower._layer_ready_events[None]
+            for follower in group.followers
+        ]
+        assert len(events) == 2 and events[0] is not events[1]
         for index, (follower, event) in enumerate(zip(group.followers, events, strict=True), 1):
             follower.wait_for_staged_swap()
             assert event.record.call_count == step + 1
             compute.wait_event.assert_called_with(event)
             assert follower.hot.cache[0, 0, 0] == index * 10 + step
-            assert not (follower._swap_staged if vllm_version_is("0.35.0") else follower._swap_staged[None])
+            with pytest.raises(RuntimeError, match="not prefetched"):
+                follower.wait_for_staged_swap()
 
 
 def test_c8_overlap_does_not_retry_after_dispatch(monkeypatch):
