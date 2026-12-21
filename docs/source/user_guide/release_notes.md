@@ -97,7 +97,11 @@ For complete installation commands and package index URLs, see the [Installation
 
 ### Known Issues
 
-To be finalized with the release manager before the release is published.
+- Decode-side KV cache pooling is incompatible with disabled prefix caching for Qwen4-35B-A3B and Qwen3.8-Flash-Next. [#27316](https://github.com/vllm-project/vllm-ascend/issues/27316)
+- KV cache pooling is not yet supported for HY4-Flash. [#27317](https://github.com/vllm-project/vllm-ascend/issues/27317)
+- Qwen3.6-27B W8A8C8 fails to start on A5 because ops-transformer is incompatible with tiling sinking. [#27318](https://github.com/vllm-project/vllm-ascend/issues/27318)
+- Step3.7 Flash W8A8 hangs on a single A5 node; the cause is suspected to be an ops-transformer/HCCL tiling version mismatch. [#27319](https://github.com/vllm-project/vllm-ascend/issues/27319)
+- GLM-5.3 W4A4C8 with MTP hangs on a single A5 node due to a known CANN issue. [#27321](https://github.com/vllm-project/vllm-ascend/issues/27321)
 
 ## v0.30.0.post2 - 2026.12.08
 
