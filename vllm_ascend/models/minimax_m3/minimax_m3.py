@@ -106,6 +106,7 @@ from vllm.v1.kv_cache_interface import (
 )
 
 from vllm_ascend.ascend_config import is_draft_config_context
+from vllm_ascend.ascend_forward_context import use_cann_megamoe
 from vllm_ascend.attention.utils import (
     maybe_save_kv_layer_to_connector,
     wait_for_kv_layer_from_connector,
@@ -164,12 +165,14 @@ from vllm_ascend.ops.triton.msa.msa_m3_compact_a8c4_cache import (
     cached_compact_a8c4_cache_views,
     compact_cache_scatter,
 )
+from vllm_ascend.quantization.methods.w4a4.w4a4_mxfp4 import AscendW4A4MXFP4DynamicFusedMoEMethod
 from vllm_ascend.quantization.utils import get_dynamic_mx_quant_scale_alg
 from vllm_ascend.utils import (
     ACL_FORMAT_FRACTAL_ND,
     AscendDeviceType,
     get_ascend_device_type,
     is_rl_weight_update_enabled,
+    maybe_trans_nz,
 )
 from vllm_ascend.worker.v2.pp_transport import (
     make_empty_intermediate_tensors as make_pp_empty_intermediate_tensors,
@@ -1099,6 +1102,15 @@ class MiniMaxM3MLP(nn.Module):
         return x
 
 
+class _MiniMaxM3MXFP4MoEMethod(AscendW4A4MXFP4DynamicFusedMoEMethod):
+    def process_weights_after_loading(self, layer):
+        # MegaMoE casts each expert separately with its own packed FP4 layout.
+        if not use_cann_megamoe(get_current_vllm_config()):
+            # GMM2 needs standard NZ on [E, N, K/2] before the base method transposes W2.
+            layer.w2_weight.data = maybe_trans_nz(layer.w2_weight.data)
+        super().process_weights_after_loading(layer)
+
+
 class MiniMaxM3MoE(nn.Module):
     def __init__(
         self,
@@ -1183,6 +1195,10 @@ class MiniMaxM3MoE(nn.Module):
             enable_eplb=self.enable_eplb,
             num_redundant_experts=self.n_redundant_experts,
         )
+
+        method = self.experts.routed_experts.quant_method
+        if isinstance(getattr(method, "quant_method", None), AscendW4A4MXFP4DynamicFusedMoEMethod):
+            method.quant_method = _MiniMaxM3MXFP4MoEMethod()
 
         # Ascend dispatch uses this metadata to size the global physical
         # expert space. The upstream V2 EPLB factory only updates moe_config.

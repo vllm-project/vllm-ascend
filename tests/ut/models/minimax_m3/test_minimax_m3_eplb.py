@@ -34,6 +34,7 @@ class _FakeExperts(nn.Module):
     def __init__(self, *, is_internal_router: bool = False) -> None:
         super().__init__()
         self.is_internal_router = is_internal_router
+        self.routed_experts = SimpleNamespace(quant_method=Mock())
         self.moe_config = SimpleNamespace(global_redundant_expert_num=0)
         self.global_redundant_expert_num = 0
         self.update_expert_map = Mock()

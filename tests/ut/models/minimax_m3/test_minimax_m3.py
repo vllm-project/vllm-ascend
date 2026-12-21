@@ -31,6 +31,7 @@ from vllm_ascend.models.minimax_m3.minimax_m3 import (
     MiniMaxM3SwiGLUOAI,
 )
 from vllm_ascend.ops import agmm
+from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ
 
 
 def test_c8_key_scales_follow_physical_page_stride():
@@ -545,6 +546,7 @@ class TestMiniMaxM3Modeling(unittest.TestCase):
         gate.out_dtype = torch.float32
         experts = nn.Identity()
         experts.moe_config = Mock()
+        experts.routed_experts = SimpleNamespace(quant_method=Mock())
         parallel_config = Mock()
         parallel_config.enable_eplb = False
         parallel_config.eplb_config.num_redundant_experts = 0
@@ -586,6 +588,42 @@ class TestMiniMaxM3Modeling(unittest.TestCase):
         self.assertEqual(kwargs["activation"], "swigluoai_uninterleave")
         self.assertEqual(kwargs["swiglu_alpha"], config.swiglu_alpha)
         self.assertEqual(kwargs["swiglu_beta"], config.swiglu_beta)
+
+    def test_mxfp4_w2_nz_before_transpose(self) -> None:
+        base = m3.AscendW4A4MXFP4DynamicFusedMoEMethod.__module__
+        packed = torch.arange(2 * 64 * 32, dtype=torch.uint8).reshape(2, 64, 32)
+        config = SimpleNamespace(quant_config=SimpleNamespace(quant_description={"group_size": 32}))
+        for mode, mega in ((0, False), (1, False), (2, False), (1, True)):
+            layer = nn.Module()
+            layer.w2_weight = nn.Parameter(packed.clone(), requires_grad=False)
+            layer.w13_weight = torch.empty(2, 128, 32, dtype=torch.uint8)
+            layer.w13_weight_scale = torch.empty(2, 128, 2, dtype=torch.uint8)
+            layer.w2_weight_scale = torch.empty(2, 64, 2, dtype=torch.uint8)
+            with (
+                self.subTest(mode=mode, mega=mega),
+                patch.object(m3, "get_current_vllm_config", return_value=config),
+                patch.object(m3, "use_cann_megamoe", return_value=mega),
+                patch(f"{base}.require_mx_weight_format"),
+                patch(f"{base}.get_current_vllm_config", return_value=config),
+                patch(f"{base}.use_cann_megamoe", return_value=mega),
+                patch("vllm_ascend.utils.get_current_hardware_profile"),
+                patch("vllm_ascend.utils.get_ascend_config", return_value=SimpleNamespace(weight_nz_mode=mode)),
+                patch("vllm_ascend.utils.torch_npu.npu_format_cast", side_effect=lambda w, fmt, **kw: w + 1) as cast,
+            ):
+                m3._MiniMaxM3MXFP4MoEMethod().process_weights_after_loading(layer)
+                if mega:
+                    torch.testing.assert_close(torch.stack(layer.cann_mega_moe_w2_weight_list), packed + 1)
+                    self.assertTrue(all(call.args[0].ndim == 2 for call in cast.call_args_list))
+                    continue
+                if mode:
+                    cast.assert_called_once()
+                    weight, fmt = cast.call_args.args
+                    self.assertEqual(weight.shape, packed.shape)
+                    self.assertEqual(fmt, ACL_FORMAT_FRACTAL_NZ)
+                else:
+                    cast.assert_not_called()
+                torch.testing.assert_close(layer.w2_weight, (packed + int(mode != 0)).transpose(1, 2))
+                self.assertEqual(layer.w2_weight_scale.shape, (2, 1, 64, 2))
 
     def test_attention_makes_value_states_contiguous(self) -> None:
         attention = _make_attention()
