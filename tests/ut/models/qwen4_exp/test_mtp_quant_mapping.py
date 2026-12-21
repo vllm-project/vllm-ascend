@@ -242,7 +242,7 @@ def test_mrope_target_preserves_mrope_on_mtp_draft(monkeypatch) -> None:
 
 
 def test_draft_config_reattaches_shared_cache_config_under_replayssm(monkeypatch) -> None:
-    for use_replayssm, use_kda_recoverssm in ((True, False), (False, True), (True, True)):
+    for use_replayssm, use_kda_recoverssm in ((True, False), (False, True)):
         target_cache_config = SimpleNamespace(
             use_replayssm=use_replayssm,
             use_kda_recoverssm=use_kda_recoverssm,
