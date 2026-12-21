@@ -47,7 +47,7 @@ def _fused_eh_norm_kernel(
     mask = off < H
 
     for tok_idx in range(pid, num_tokens, stride):
-        tok = tok_idx.to(tl.int64)
+        tok = tok_idx.to(tl.int64)  # type: ignore[attr-defined]
         e = tl.load(embeds_ptr + tok * embeds_stride + off * EMBEDS_COL_STRIDE, mask=mask, other=0.0)
         if HAS_POSITIONS:
             pos = tl.load(pos_ptr + tok)
