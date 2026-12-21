@@ -313,6 +313,7 @@ def build_seed_key(
     pp_rank: int | None = None,
     ep_rank: int | None = None,
     sharded_dp_rank: int | None = None,
+    vocab_shards: tuple[tuple[str, int, int], ...] = (),
 ) -> str:
     if not model_url or not model_deploy_strategy_name:
         raise RuntimeError(
@@ -345,5 +346,8 @@ def build_seed_key(
         "sharded_dp_rank": sharded_dp_rank,
         "is_draft_model": bool(is_draft_model),
     }
+    # Omit the field entirely to preserve existing keys for ordinary TP.
+    if vocab_shards:
+        descriptor["vocab_shards"] = vocab_shards
     canonical_descriptor = json.dumps(descriptor, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return hashlib.sha256(canonical_descriptor.encode("utf-8")).hexdigest()

@@ -164,17 +164,18 @@ def test_preempt_offload_failure_sends_request_back_to_p(failure):
 
 
 @pytest.mark.parametrize(
-    "size_field",
+    "size_field,groups",
     [
-        "oproj_tensor_parallel_size",
-        "mlp_tensor_parallel_size",
-        "shared_expert_tensor_parallel_size",
-        "qkv_iproj_tensor_parallel_size",
-        "gproj_tensor_parallel_size",
+        ("oproj_tensor_parallel_size", {}),
+        pytest.param("oproj_tensor_parallel_size", {"o_proj": 2}, id="upstream-o-proj"),
+        ("mlp_tensor_parallel_size", {}),
+        ("shared_expert_tensor_parallel_size", {}),
+        ("qkv_iproj_tensor_parallel_size", {}),
+        ("gproj_tensor_parallel_size", {}),
     ],
 )
 @pytest.mark.parametrize("raises", [False, True])
-def test_preempt_offload_failure_aborts_with_graph_required(_finegrained_tp_config, size_field, raises):
+def test_preempt_offload_failure_aborts_with_projection_tp(_finegrained_tp_config, size_field, groups, raises):
     setattr(_finegrained_tp_config, size_field, 2)
     connector = MagicMock()
     # The hook returns False when capacity is insufficient.
@@ -182,6 +183,7 @@ def test_preempt_offload_failure_aborts_with_graph_required(_finegrained_tp_conf
     if raises:
         connector.update_state_before_preempt.side_effect = RuntimeError("offload failed")
     scheduler = _make_preempt_scheduler(connector=connector)
+    scheduler.vllm_config.parallel_config = SimpleNamespace(tensor_parallel_group_sizes=groups)
     scheduler.vllm_config.model_config.hf_text_config = SimpleNamespace(
         model_type="kimi_k31", linear_attn_config={"num_heads": 4}
     )
@@ -202,14 +204,14 @@ def test_preempt_offload_failure_aborts_with_graph_required(_finegrained_tp_conf
         )
 
     assert not locally_preempted
-    error.assert_called_once()
-    upstream_preempt.assert_not_called()
     scheduler.finish_requests.assert_called_once_with(
         "req-1",
         RequestStatus.FINISHED_ABORTED,
     )
     # Not recorded for recomputation: the request must not be sent back to P.
     assert scheduler._recomputed_reqs == []
+    upstream_preempt.assert_not_called()
+    error.assert_called_once()
 
 
 def test_reset_preemption_skips_offload():

@@ -900,6 +900,7 @@ def test_packed_kda_requires_conv_state_for_active_tokens(monkeypatch):
         ("shared", True),
         ("distinct", False),
         ("distinct", True),
+        ("independent", False),
         ("qkv_only", False),
         ("qkv_only", True),
         ("gate_only", False),
@@ -982,7 +983,7 @@ def test_local_tp_projection_stream_order(monkeypatch, groups, mode, comm_mode, 
     group = SimpleNamespace(world_size=2, device_group=object(), all_gather=gather)
     q_group = None if groups == "gate_only" else group
     g_group = None if groups == "qkv_only" else group
-    if groups == "distinct":
+    if groups in ("distinct", "independent"):
         g_group = SimpleNamespace(world_size=2, device_group=object(), all_gather=gather)
     layout = common_projection.KDAInputProjectionTPLayout
     q_layout, g_layout = layout(q_group, 2, 2), layout(g_group, 2, 2)
@@ -1065,6 +1066,7 @@ def test_local_tp_projection_stream_order(monkeypatch, groups, mode, comm_mode, 
     layer = SimpleNamespace(
         qkv_layout=q_layout,
         gate_layout=g_layout,
+        gate_projection=None,
         num_heads=2,
         local_num_heads=2,
         head_dim=2,
@@ -1093,17 +1095,28 @@ def test_local_tp_projection_stream_order(monkeypatch, groups, mode, comm_mode, 
     )
     layer._forward_core = AscendKimiK3DeltaAttention._forward_core.__get__(layer)
     hidden = torch.ones((0 if mode == "idle" else 2, 4))
+    independent = groups == "independent"
+    if independent:
+
+        def project_gate(x):
+            assert x is hidden
+            mark("G")
+            return torch.ones_like(x)
+
+        layer.gate_projection = project_gate
+        layer.g_proj = MagicMock(side_effect=AssertionError("duplicate gate GEMM"))
     layer._forward_local_tp = AscendKimiK3DeltaAttention._forward_local_tp.__get__(layer)
     with override_mrv2_in_profile_run(in_profile_run):
         output = AscendKimiK3DeltaAttention.forward(layer, hidden, torch.arange(len(hidden)))
     sync_qkv_gather = q_group is not None and in_profile_run
-    sync_gate_gather = g_group is not None and g_group is not q_group
+    native_gate = g_group is not None and not independent
+    sync_gate_gather = native_gate and g_group is not q_group
     assert trace.count(("AG", "main")) == int(sync_qkv_gather) + int(sync_gate_gather)
     assert trace.count(("AG_submit", "main")) == int(q_group is not None and not in_profile_run)
     assert trace.count(("AG_wait", "main")) == int(q_group is not None and not in_profile_run)
     qkv_exchange_stream = "aux" if comm_mode == "CCU_SCHED" else "main"
     assert trace.count(("QKV_A2A", qkv_exchange_stream)) == int(q_group is not None)
-    assert trace.count(("G_A2A", "aux")) == int(g_group is not None)
+    assert trace.count(("G_A2A", "aux")) == int(native_gate)
     quant_index = trace.index(("quant", "main"))
     assert trace[quant_index - 4 : quant_index + 3] == [
         ("gathered_ready", "main"),
@@ -1133,7 +1146,7 @@ def test_local_tp_projection_stream_order(monkeypatch, groups, mode, comm_mode, 
                 < trace.index(("AG_wait", "main"))
                 < trace.index(("gathered_ready", "main"))
             )
-    if g_group is not None:
+    if native_gate:
         gate_exchange_index = trace.index(("G_A2A", "aux"))
         assert gate_index < gate_exchange_index
         if q_group is not None:
@@ -1150,12 +1163,16 @@ def test_local_tp_projection_stream_order(monkeypatch, groups, mode, comm_mode, 
             assert qkv_exchange_index < trace.index(("conv", "main"))
             if comm_mode == "CCU_SCHED":
                 assert trace.index(("join", "main")) < trace.index(("conv", "main"))
-        if g_group is not None:
+        if native_gate:
             assert trace.index(("conv", "main")) < gate_exchange_index < trace.index((first_kernel, "main"))
             assert trace[-3] == ("join", "main")
-        if mode == "mixed":
-            assert trace.index(("recurrent", "main")) < trace.index(("restore_G", "main"))
-        assert trace[-2:] == [("restore_G", "main"), ("norm", "main")]
+        if independent:
+            assert ("restore_G", "main") not in trace
+            assert trace[-1] == ("norm", "main")
+        else:
+            if mode == "mixed":
+                assert trace.index(("recurrent", "main")) < trace.index(("restore_G", "main"))
+            assert trace[-2:] == [("restore_G", "main"), ("norm", "main")]
         torch.testing.assert_close(output, torch.ones_like(hidden))
 
 
@@ -1164,7 +1181,8 @@ def test_local_tp_empty_capacity_skips_both_streams(monkeypatch, dp_tokens):
     monkeypatch.setattr(common_projection, "_EXTRA_CTX", SimpleNamespace(max_tokens_across_dp=dp_tokens))
     stream = MagicMock()
     monkeypatch.setattr(projection_module, "_kda_bfg_stream", stream)
-    layer = SimpleNamespace(qkv_layout=common_projection.KDAInputProjectionTPLayout(None, 2, 2))
+    layout = common_projection.KDAInputProjectionTPLayout(None, 2, 2)
+    layer = SimpleNamespace(qkv_layout=layout, gate_layout=layout, gate_projection=None, o_proj=None)
     hidden = torch.empty(0, 3)
     assert AscendKimiK3DeltaAttention._forward_local_tp(layer, hidden).shape == hidden.shape
     stream.assert_not_called()

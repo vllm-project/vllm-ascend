@@ -1064,14 +1064,18 @@
 #    Why:
 #       With sharded PCP decode, the dispatch token count is rank-local, but
 #       the runner still passes the global request count, so no uniform decode
-#       graph matches.
+#       graph matches. Compiled NPU projections also need aligned token
+#       counts on eager fallbacks without capturing host metadata.
 #    How:
 #       When `parallel_config.pcp_shard_decode_requests` holds, derive the request
-#       count from the local tokens and the uniform query length.
+#       count from local tokens while retaining the global vocabulary counts.
+#       On compiled projection fallbacks use the maximum synchronized token
+#       count of each block of peers. This adds no collective.
 #    Related PR (if no, explain why):
-#       No upstream PR yet; vLLM #52162 still passes the global request count.
+#       https://github.com/vllm-project/vllm/pull/69586
 #    Future Plan:
-#       Remove once upstream dispatches sharded PCP decode with local counts.
+#       Remove when upstream dispatch supports sharded PCP decode and NPU
+#       projections encapsulate dynamic padding in their compiled operators.
 #
 # ** 34. File: worker/patch_worker_profiler.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

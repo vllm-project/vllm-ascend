@@ -284,6 +284,7 @@ class TestAscendConfig(TestBase):
                 clear_ascend_config()
                 config = VllmConfig()
                 config.model_config.is_moe = True
+                config.parallel_config.data_parallel_size = 8
                 config.additional_config = {
                     "finegrained_tp_config": {
                         "oproj_tensor_parallel_size": otp_size,
@@ -291,13 +292,14 @@ class TestAscendConfig(TestBase):
                     },
                     "scheduler_config": {"recompute_scheduler_enable": False},
                 }
-                if otp_size > 1 or mlp_size > 1:
+                if (otp_size > 1 or mlp_size > 1) and not hasattr(_VllmConfig, "validate_fine_grained_tp"):
                     with self.assertRaisesRegex((AssertionError, ValueError), "recompute_scheduler_enable=true"):
                         init_ascend_config(config)
                 else:
                     result = init_ascend_config(config)
                     self.assertFalse(result.scheduler_config.recompute_scheduler_enable)
                     self.assertEqual(result.finegrained_tp_config.oproj_tensor_parallel_size, otp_size)
+                    self.assertEqual(result.finegrained_tp_config.mlp_tensor_parallel_size, mlp_size)
 
     def test_sparse_li_c8_layer_filter_uses_indexer_quant_type(self):
         config = self._make_sparse_li_c8_config(

@@ -12,7 +12,7 @@ import torch_npu
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.config.cache import CacheDType
 from vllm.distributed import get_tensor_model_parallel_world_size
-from vllm.forward_context import get_forward_context
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.triton_utils import HAS_TRITON
 from vllm.v1.attention.backend import (
     AttentionBackend,
@@ -55,7 +55,7 @@ from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
     attention_transfer_window,
 )
-from vllm_ascend.distributed.parallel_state import get_otp_group
+from vllm_ascend.distributed.parallel_state import get_otp_group, projection_tp
 from vllm_ascend.lora.custom_layer import AscendDeepseekV4GroupedWoAWithLoRA
 from vllm_ascend.models.deepseek_v4.cache_reuse import get_swa_save_layer_name
 from vllm_ascend.models.deepseek_v4.compressor import AscendCompressorMetadata
@@ -2283,8 +2283,8 @@ class AscendDSAImpl(AttentionImplBase[Any]):
             raise ValueError(
                 f"n_local_groups={self.n_local_groups} must be divisible by oproj_tensor_parallel_size={oproj_tp_size}"
             )
-        # Decode is graph-bound when OTP is enabled. Profiling may use a larger
-        # scheduler budget, but it only needs to exercise this decode capacity.
+        # Reserve the largest decode graph. Each graph uses a contiguous
+        # prefix of this storage, sized to its own bucket.
         exchange_num_tokens = get_potential_max_tokens()
         group_hidden_dim = self.n_local_heads * self.head_dim // self.n_local_groups
         buf_shape = (
@@ -2334,11 +2334,13 @@ class AscendDSAImpl(AttentionImplBase[Any]):
             groups_per_rank = self.n_local_groups // oproj_tp_size
 
             o_proj_input = o_proj_input.view(num_tokens, oproj_tp_size, groups_per_rank, group_hidden_dim)
-            # Pad to a static exchange size so the all_to_all / reduce_scatter
-            # shapes stay identical across ACL graph buckets. potential_max_tokens
-            # already covers the largest decode batch; a larger scheduler budget
-            # would only pad every decode step, so the guard below rejects it.
-            exchange_num_tokens = get_potential_max_tokens()
+            # HCCL needs stable addresses within a captured graph, but the
+            # collective does not need to send the largest bucket every time.
+            reserved = get_potential_max_tokens()
+            exchange_num_tokens = reserved
+            if projection_tp is not None and is_forward_context_available():
+                counts = None if torch.compiler.is_compiling() else projection_tp.projection_token_counts(oproj_group)
+                exchange_num_tokens = counts[1] if counts is not None else max(1, num_tokens)
             if exchange_num_tokens < num_tokens:
                 scheduler_config = self.vllm_config.scheduler_config
                 raise ValueError(
@@ -2352,18 +2354,28 @@ class AscendDSAImpl(AttentionImplBase[Any]):
             # Model construction reserves these buffers before KV profiling.
             # Keep the lazy fallback for standalone attention implementations.
             if not hasattr(self, "_oproj_send_buf"):
-                buf_shape = (oproj_tp_size, exchange_num_tokens, groups_per_rank, group_hidden_dim)
+                buf_shape = (oproj_tp_size, reserved, groups_per_rank, group_hidden_dim)
                 pool = getattr(self, "_oproj_buffer_pool", None)
                 if pool is None:
                     pool = self._oproj_buffer_pool = OProjBufferPool()
                 self._oproj_send_buf, self._oproj_recv_buf = pool.get_exchange(
                     buf_shape, o_proj_input.dtype, o_proj_input.device
                 )
-            send = self._oproj_send_buf
-            recv = self._oproj_recv_buf
+            shape = (oproj_tp_size, exchange_num_tokens, groups_per_rank, group_hidden_dim)
+            if exchange_num_tokens > reserved:
+                # Oversized eager prefill, outside the graph buffer pool.
+                send = o_proj_input.new_empty(shape)
+                recv = torch.empty_like(send)
+            else:
+                # Narrow the flat allocation before reshaping. Narrowing the
+                # token axis directly leaves gaps between peer slices.
+                elements = oproj_tp_size * exchange_num_tokens * groups_per_rank * group_hidden_dim
+                send = self._oproj_send_buf.view(-1)[:elements].view(shape)
+                recv = self._oproj_recv_buf.view(-1)[:elements].view(shape)
             # In-place fill into the address-stable buffer: zero the padding
             # tail, then copy the real tokens.
-            send.zero_()
+            if num_tokens < exchange_num_tokens:
+                send[:, num_tokens:].zero_()
             send[:, :num_tokens].copy_(o_proj_input.transpose(1, 0))
             dist.all_to_all_single(recv.view(-1), send.view(-1), group=oproj_group.device_group)
             o_proj_input = recv.view(oproj_tp_size * exchange_num_tokens, groups_per_rank, group_hidden_dim)
@@ -2378,10 +2390,15 @@ class AscendDSAImpl(AttentionImplBase[Any]):
             # and the embedding TP path use raw dist + static buffers.
             if not hasattr(self, "_oproj_rs_out_buf"):
                 self._oproj_rs_out_buf = self._oproj_buffer_pool.get_reduce_scatter(
-                    (exchange_num_tokens, o_proj_output.shape[-1]), o_proj_output.dtype, o_proj_output.device
+                    (reserved, o_proj_output.shape[-1]), o_proj_output.dtype, o_proj_output.device
                 )
-            dist.reduce_scatter_tensor(self._oproj_rs_out_buf, o_proj_output, group=oproj_group.device_group)
-            output[...] = self._oproj_rs_out_buf[:num_tokens]
+            rs_out = (
+                o_proj_output.new_empty((exchange_num_tokens, o_proj_output.shape[-1]))
+                if exchange_num_tokens > reserved
+                else self._oproj_rs_out_buf[:exchange_num_tokens]
+            )
+            dist.reduce_scatter_tensor(rs_out, o_proj_output, group=oproj_group.device_group)
+            output[...] = rs_out[:num_tokens]
         else:
             o_proj_input = self._wo_a_bmm(o_proj_input)
             o_proj_input = o_proj_input.reshape(num_tokens, -1)
@@ -2420,14 +2437,15 @@ class AscendDSAImpl(AttentionImplBase[Any]):
             self.turboquant._initialize(hidden_states.device)
         o_proj_input_shape = self._get_o_proj_input_shape(attn_metadata)
         if attn_metadata is None:
-            # Profiling uses the full scheduler batch for other operators, but
-            # OTP only runs on decode graphs. Exercise its largest decode shape
-            # so the collective and projection scratch are accounted for.
+            # Profile the eager exchange too. Old versions only support the
+            # decode graph and must stay within its reserved capacity.
             if oproj_tp_enable():
                 capacity = (
                     self._oproj_send_buf.shape[1] if hasattr(self, "_oproj_send_buf") else get_potential_max_tokens()
                 )
-                profile_tokens = min(o_proj_input_shape[0], capacity)
+                profile_tokens = o_proj_input_shape[0]
+                if projection_tp is None or not is_forward_context_available():
+                    profile_tokens = min(profile_tokens, capacity)
                 output.zero_()
                 o_proj_input = hidden_states.new_zeros((profile_tokens, *o_proj_input_shape[1:]))
                 self._forward_o_proj(o_proj_input, output[:profile_tokens])

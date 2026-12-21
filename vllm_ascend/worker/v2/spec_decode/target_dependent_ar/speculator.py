@@ -328,7 +328,7 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
             build_attn_metadata_wrapper(),
             torch_gather_wrapper(),
             self._lmhead_pad_size_context(
-                sync_state,
+                dp_sync_state if getattr(dp_sync_state, "vocab_num_reqs", None) is not None else sync_state,
                 capture_num_reqs=input_batch.num_reqs if self.dp_size == 1 else None,
             ),
         ):

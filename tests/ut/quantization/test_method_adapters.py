@@ -2,7 +2,7 @@ from unittest.mock import MagicMock, patch
 
 import torch
 from vllm.model_executor.layers.fused_moe import FusedMoeWeightScaleSupported
-from vllm.model_executor.layers.linear import ColumnParallelLinear
+from vllm.model_executor.layers.linear import ColumnParallelLinear, RowParallelLinear
 from vllm.model_executor.parameter import BlockQuantScaleParameter
 
 from tests.ut.base import TestBase
@@ -201,6 +201,12 @@ class TestAscendLinearMethod(TestBase):
             self.method.create_weights(layer, 256, [192], 256, 1536, torch.bfloat16)
         self.mock_scheme.validate_weight_shapes.assert_called_once_with(layer, 256, 1536, 256, [192])
         self.mock_scheme.get_weight.assert_not_called()
+
+    def test_apply_uses_the_weight_shard_rank(self):
+        layer = MagicMock(spec=RowParallelLinear, prefix="model.layers.1.mlp.shared_experts.down_proj", tp_rank=2)
+        x = torch.randn(2, 32)
+        self.method.apply(layer, x)
+        self.mock_scheme.apply.assert_called_once_with(layer, x, None, 2)
 
     def test_apply_delegates_to_scheme(self):
         layer = MagicMock(spec=ColumnParallelLinear)

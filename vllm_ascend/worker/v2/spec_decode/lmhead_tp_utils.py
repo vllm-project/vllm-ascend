@@ -2,15 +2,36 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from typing import TYPE_CHECKING
 
 import torch
+from vllm.config import ParallelConfig
 
 from vllm_ascend.utils import lmhead_tp_enable, lmhead_tp_max_num_logits, lmhead_tp_pad_rows
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+
+
+def draft_vocab_graph_context():
+    """Keep graph warmup and capture on the same post-forward collectives."""
+    if not hasattr(ParallelConfig, "has_cross_dp_tp"):
+        return nullcontext()
+    from vllm.model_executor.layers.vocab_parallel_exchange import vocab_graph_context
+
+    return vocab_graph_context(True)
+
+
+def replicated_draft_sync(sync, pcp_manager):
+    """A uniform DFlash query can reuse the pre-PCP request count.
+
+    Older target batches describe only one PCP shard. In that case dispatch
+    the replicated draft independently, as before.
+    """
+    if pcp_manager is None or getattr(sync, "vocab_num_reqs", None) is not None:
+        return sync
+    return None
 
 
 class LmheadTPDraftSamplingMixin:
@@ -44,6 +65,28 @@ class LmheadTPDraftSamplingMixin:
         # TODO: Integrate this padding logic into the main execution flow.
         # The context manager currently minimizes changes to that flow.
         previous = getattr(self, "_lmhead_pad_size", None)
+        parallel = getattr(getattr(self, "vllm_config", None), "parallel_config", None)
+        if getattr(parallel, "has_cross_dp_tp", False) is True:
+            from vllm.model_executor.layers import logits_processor, vocab_parallel_embedding
+
+            # The outer proposal owns the eager bound. DFly runs a whole
+            # query bucket, and graph capture has no outer proposal.
+            rows = pad_size or previous or getattr(dp_sync, "vocab_num_reqs", None) or capture_num_reqs
+            if rows is None:
+                yield
+                return
+            self._lmhead_pad_size = rows
+            embedding = nullcontext()
+            if pad_size is not None:
+                embedding = vocab_parallel_embedding.embedding_step_capacity_context(
+                    pad_size * getattr(self, "num_query_per_req", 1)
+                )
+            try:
+                with logits_processor.lmhead_step_capacity_context(rows), embedding:
+                    yield
+            finally:
+                self._lmhead_pad_size = previous
+            return
         if pad_size is not None:
             self._lmhead_pad_size = pad_size
         elif previous is None and lmhead_tp_enable() and self.method == "mtp":

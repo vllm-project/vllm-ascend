@@ -36,7 +36,7 @@ from vllm.model_executor.layers.fused_moe import FusedMoEConfig, FusedMoEMethodB
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
-from vllm_ascend.distributed.parallel_state import get_shared_expert_tp_group
+from vllm_ascend.distributed.parallel_state import get_shared_expert_tp_group, projection_tp
 from vllm_ascend.lora.fused_moe import has_lora
 from vllm_ascend.ops.activation import AscendSiluAndMul
 from vllm_ascend.ops.fused_moe import moe_utils
@@ -49,6 +49,7 @@ from vllm_ascend.ops.fused_moe.moe_utils import _pad_tokens_with_cat
 from vllm_ascend.ops.linear_op import (
     SharedExpertColumnParallelOp,
     SharedExpertRowParallelOp,
+    is_private_draft_mesh,
 )
 from vllm_ascend.ops.triton.pad_rows import pad_rows
 from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
@@ -168,6 +169,7 @@ class AscendSharedExperts:
     """
 
     _megamoe_shared_weights_disposed: bool = False
+    dp_projection = None
     _a8_int_fused_activation_supported: bool | None = None
 
     def __init__(
@@ -201,7 +203,7 @@ class AscendSharedExperts:
         self.multistream_overlap = ascend_config.multistream_overlap_shared_expert
         self.weights_replicated = ascend_config.enable_shared_expert_dp
         self.finegrained_tp_group = None
-        if shared_expert_tp_enable():
+        if shared_expert_tp_enable() and not is_private_draft_mesh():
             if not isinstance(
                 getattr(layer.gate_up_proj, "custom_op", None), SharedExpertColumnParallelOp
             ) or not isinstance(getattr(layer.down_proj, "custom_op", None), SharedExpertRowParallelOp):
@@ -211,6 +213,17 @@ class AscendSharedExperts:
                     "Shared-expert fine-grained TP requires local gate/up output and partitioned down input."
                 )
             self.finegrained_tp_group = get_shared_expert_tp_group()
+            if (
+                projection_tp is not None
+                and not self.multistream_overlap
+                and getattr(layer, "expert_gate", None) is None
+            ):
+                # The serial, ungated shared expert has the same contract as
+                # a dense MLP. A8/MXFP fusion is selected after weight loading.
+                prefix = layer.gate_up_proj.prefix.rpartition(".")[0]
+                self.dp_projection = projection_tp.register_mlp_projection(
+                    layer, prefix, group=self.finegrained_tp_group
+                )
 
         # Shared-expert fusion into the MegaMoe operator: disabled until the
         # setup below proves the configuration is supported, then armed once
@@ -935,6 +948,8 @@ class AscendSharedExperts:
         finegrained_tp_group = getattr(self, "finegrained_tp_group", None)
         if finegrained_tp_group is not None:
             # These are different DP requests, not SP slices of num_tokens.
+            if projection_tp is not None:
+                return projection_tp.gather_projection_input(hidden_states, finegrained_tp_group)
             return finegrained_tp_group.all_gather(hidden_states, dim=0)
         gathered = tensor_model_parallel_all_gather(hidden_states, dim=0)
         return gathered[: _EXTRA_CTX.num_tokens]
@@ -950,6 +965,8 @@ class AscendSharedExperts:
         """
         finegrained_tp_group = getattr(self, "finegrained_tp_group", None)
         if finegrained_tp_group is not None:
+            if projection_tp is not None:
+                return projection_tp.scatter_projection_output(shared_out, finegrained_tp_group)
             return finegrained_tp_group.reduce_scatter(shared_out, dim=0)
         tp_size = self.moe_config.tp_group.world_size
         original_num_tokens = shared_out.shape[0]
@@ -1524,6 +1541,14 @@ class AscendSharedExperts:
                 "re-run process_weights_after_loading() before calling standalone forward."
             )
         mode = self.parallel_mode()
+        if (
+            self.dp_projection is not None
+            and submitted_gate_up is None
+            and not prepared_input.is_gathered
+            and routed_output is None
+            and self._select_mlp_path() is SharedExpertMLPPath.LINEAR_WRAPPER
+        ):
+            return self.dp_projection(prepared_input.hidden_states)
         if submitted_gate_up is None:
             with npu_stream_switch(shared_experts_calculation_stream(), enabled=self.multistream_overlap):
                 hidden_states, local_dp_metadata = self._prepare_execution_input(

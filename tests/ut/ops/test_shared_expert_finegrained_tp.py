@@ -122,11 +122,14 @@ def test_worker_requires_shared_expert_tp_on_a_loaded_layer(monkeypatch, has_sha
 @pytest.mark.parametrize("gather_output,input_is_parallel", [(False, True), (True, True), (False, False)])
 def test_shared_runner_checks_linear_layout(monkeypatch, gather_output, input_is_parallel):
     group = SimpleNamespace(world_size=2, rank_in_group=0)
-    gate_up = SimpleNamespace(input_size=4, gather_output=gather_output)
-    down = SimpleNamespace(input_is_parallel=input_is_parallel)
+    gate_up = SimpleNamespace(input_size=4, gather_output=gather_output, prefix="mlp.shared_experts.gate_up_proj")
+    down = SimpleNamespace(input_is_parallel=input_is_parallel, output_size=4)
     gate_up.custom_op = linear_op.SharedExpertColumnParallelOp(gate_up)
     down.custom_op = linear_op.SharedExpertRowParallelOp(down)
-    layer = SimpleNamespace(gate_up_proj=gate_up, down_proj=down, act_fn=torch.nn.SiLU())
+    layer = torch.nn.Module()
+    layer.gate_up_proj = gate_up
+    layer.down_proj = down
+    layer.act_fn = torch.nn.SiLU()
     config = SimpleNamespace(
         finegrained_tp_config=FinegrainedTPConfig(shared_expert_tensor_parallel_size=2),
         multistream_overlap_shared_expert=False,
@@ -149,6 +152,7 @@ def test_shared_runner_checks_linear_layout(monkeypatch, gather_output, input_is
     else:
         executor = AscendSharedExperts(layer, moe, QuantType.NONE, SimpleNamespace())
         assert executor.finegrained_tp_group is group
+        assert (executor.dp_projection is not None) == (linear_op.projection_tp is not None)
         assert not executor.megamoe_shared_weights_ready
 
 

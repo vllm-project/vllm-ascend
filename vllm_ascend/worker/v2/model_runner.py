@@ -1440,8 +1440,10 @@ class NPUModelRunner(GPUModelRunner):
         **kwargs,
     ):
         """Balanced dummy routing for adaptive-verification profiling; EPLB
-        steps via ``step_eplb_after`` (#17233). The lmhead TP join lives in the
-        ``execute_model`` tail — joining after ``super()._dummy_run`` deadlocks."""
+        steps via ``step_eplb_after`` (#17233). Idle ranks must join target
+        sampling before the draft, including when the draft shares weights."""
+        if is_idle_dp and getattr(self.vllm_config.parallel_config, "has_cross_dp_tp", False) is True:
+            kwargs["join_dp_sampling"] = True
         # An idle DP lockstep forward must keep recording: its experts
         # execute the tokens the other ranks dispatched, and gate-clearing
         # the forward would drop exactly that load from the rearrangement.

@@ -38,7 +38,7 @@ from vllm_ascend.attention.utils import (
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
-from vllm_ascend.distributed.parallel_state import get_gproj_tp_group, get_qkv_iproj_tp_group
+from vllm_ascend.distributed.parallel_state import get_gproj_tp_group, get_qkv_iproj_tp_group, projection_tp
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.models.glm5next.kda_input_projection_tp import KDAInputProjectionTPLayout
 from vllm_ascend.ops.head_parallel import (
@@ -316,10 +316,12 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         self.uses_mixed_projection = uses_mixed_projection
         self._ascend_kda_state_copy = None
         self.qkv_layout: KDAInputProjectionTPLayout | None = None
+        self.gate_projection = None
         self._packed_conv_eligible = False
         fine_tp = getattr(vllm_config, "additional_config", {}).get("finegrained_tp_config", {})
-        qkv_size = int(fine_tp.get("qkv_iproj_tensor_parallel_size", 1))
-        gate_size = int(fine_tp.get("gproj_tensor_parallel_size", 1))
+        sizes = getattr(getattr(vllm_config, "parallel_config", None), "tensor_parallel_group_sizes", {})
+        qkv_size = int(sizes.get("qkv_iproj", fine_tp.get("qkv_iproj_tensor_parallel_size", 1)))
+        gate_size = int(sizes.get("g_proj", fine_tp.get("gproj_tensor_parallel_size", 1)))
         if qkv_size > 1 or gate_size > 1:
             if not uses_mixed_projection:
                 raise ValueError("Kimi projection TP requires the mixed QKV/BF16 gate checkpoint format.")
@@ -386,6 +388,11 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
                 and o_proj.input_is_parallel
                 and o_proj.input_size_per_partition == self.gate_layout.width
             )
+            if projection_tp is not None and gate_group is not None and gate_group is not qkv_group:
+                # A shared group can reuse the QKV gather. The fused norm
+                # consumes raw rank-major gate shards. Independent gates can
+                # otherwise use their own smaller dynamic capacity.
+                self.gate_projection = projection_tp.register_gate_projection(self.g_proj, gate_group)
             # The packed weight is made contiguous in the model dtype at load time.
             self._packed_conv_eligible = (
                 self.use_recoverssm
@@ -538,8 +545,27 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
     def _forward_local_tp(self, hidden: torch.Tensor) -> torch.Tensor:
         layout = self.qkv_layout
         assert layout is not None
-        owner, capacity = layout.prepare_input(hidden)
+        gate_layout = self.gate_layout
+        o_proj = getattr(self.o_proj, "custom_op", None)
+        fused_norm = None
+        if (
+            isinstance(o_proj, OProjRowParallelOp)
+            and self._local_tp_fused_norm_layout_supported
+            and o_proj.tp_size == gate_layout.size
+            and hidden.dtype == torch.bfloat16
+            and self.o_norm.weight.dtype in (torch.float32, torch.bfloat16)
+            and get_current_hardware_profile().supports(HardwareCapability.KIMI_DECODE_FUSED_OPS)
+        ):
+            fused_norm = getattr(torch.ops._C_ascend, "fused_transpose_gated_rmsnorm", None)
+        gate_projection = self.gate_projection if fused_norm is None else None
+        if gate_projection is not None and layout.group is None:
+            owner, capacity = hidden, hidden.shape[0]
+        else:
+            owner, capacity = layout.prepare_input(hidden, gate_layout.group if gate_projection is None else None)
         if capacity == 0:
+            if gate_projection is not None:
+                gate_projection(hidden)
+                return self.o_proj(hidden.new_empty((0, self.projection_size)))[0]
             return torch.empty_like(hidden)
 
         main = torch.npu.current_stream()
@@ -568,28 +594,17 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         beta.record_stream(main)
         qkv = self._matmul_fused_qkv(quantized)
 
-        gate_layout = self.gate_layout
-        fused_norm = None
-        if get_current_hardware_profile().supports(HardwareCapability.KIMI_DECODE_FUSED_OPS):
-            fused_norm = getattr(torch.ops._C_ascend, "fused_transpose_gated_rmsnorm", None)
-        o_proj = getattr(self.o_proj, "custom_op", None)
-        use_fused_norm = (
-            fused_norm is not None
-            and self._local_tp_fused_norm_layout_supported
-            and isinstance(o_proj, OProjRowParallelOp)
-            and o_proj.tp_size == gate_layout.size
-            and hidden.dtype == torch.bfloat16
-            and self.o_norm.weight.dtype in (torch.float32, torch.bfloat16)
-        )
         core_shape = (1, capacity, self.local_num_heads, self.head_dim)
-        if use_fused_norm:
+        if fused_norm is not None:
             # The fused kernel writes zero padding into the packed send buffer.
             core_out = hidden.new_empty(core_shape)
         else:
             core_out = hidden.new_zeros(core_shape)
 
         gate_hidden = owner
-        if gate_layout.group is layout.group:
+        if gate_projection is not None:
+            gate_hidden = hidden
+        elif gate_layout.group is layout.group:
             gate_hidden = q_hidden
         elif gate_layout.group is not None:
             gate_hidden = gate_layout.group.all_gather(owner, dim=0)
@@ -608,8 +623,9 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
                     aux.wait_event(qkv_beta_ready)
                     packed_qkv_beta.record_stream(aux)
                     received = layout.all_to_all(packed_qkv_beta)
-        gate = self.g_proj(gate_hidden)[0]
-        if gate_layout.group is not None:
+        gate = gate_projection(gate_hidden) if gate_projection is not None else self.g_proj(gate_hidden)[0]
+        exchange_gate = gate_projection is None and gate_layout.group is not None
+        if exchange_gate:
             gate = gate.contiguous()
         if packed_qkv_beta is not None:
             if received is not None:
@@ -626,7 +642,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             beta = beta.unsqueeze(0)
         forget = forget.view(1, capacity, self.num_heads, self.head_dim)
 
-        received_gate = gate if gate_layout.group is None else None
+        received_gate = None if exchange_gate else gate
 
         def launch_gate_exchange():
             nonlocal received_gate
@@ -641,18 +657,18 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             forget,
             beta,
             core_out,
-            launch_gate=launch_gate_exchange if gate_layout.group is not None else None,
+            launch_gate=launch_gate_exchange if exchange_gate else None,
             packed_qkv_beta=received_for_conv,
         )
-        if gate_layout.group is not None:
+        if exchange_gate:
             if received_gate is None:
                 # An idle owner still owes its peers their gate shards.
                 launch_gate_exchange()
             main.wait_stream(aux)
             assert received_gate is not None
             received_gate.record_stream(main)
-        if use_fused_norm:
-            assert fused_norm is not None and isinstance(o_proj, OProjRowParallelOp) and received_gate is not None
+        if fused_norm is not None:
+            assert isinstance(o_proj, OProjRowParallelOp) and received_gate is not None
             rank_major_gate = received_gate.view(gate_layout.size, capacity, gate_layout.heads, gate_layout.head_dim)
             # Kimi KDA constructs its output norm with sigmoid gating.
             send_buf = fused_norm(
@@ -668,7 +684,11 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             return projected[: hidden.shape[0]]
         if norm_input is not None:
             assert received_gate is not None
-            owner_gate = gate_layout.restore_gate(received_gate, capacity)
+            owner_gate = (
+                received_gate.view(hidden.shape[0], self.num_heads, self.head_dim)
+                if gate_projection is not None
+                else gate_layout.restore_gate(received_gate, capacity)
+            )
             self.o_norm.forward_oot(norm_input, owner_gate[: norm_input.shape[1]], out=core_out)
             maybe_save_kv_layer_to_connector("", [])
         projected = self.o_proj(core_out.reshape(capacity, -1))[0]

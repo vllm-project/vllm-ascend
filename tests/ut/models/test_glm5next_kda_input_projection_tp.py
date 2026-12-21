@@ -107,6 +107,8 @@ def test_projection_tp_matches_dense_weights_with_ragged_and_idle_owners(monkeyp
 
     monkeypatch.setattr(ascend_forward_context, "get_forward_context", lambda: thread.context)
     monkeypatch.setattr(model_kda, "get_forward_context", lambda: thread.context)
+    # Exercise the pre-projection-groups KDA helper and its matching O path.
+    monkeypatch.setattr(linear_op, "projection_tp", None)
     monkeypatch.setattr(linear_op, "oproj_tp_enable", lambda: output_size > 1)
     monkeypatch.setattr(linear_op, "get_otp_group", lambda: thread.output_group)
     monkeypatch.setattr(linear_op, "get_tp_group", lambda: SimpleNamespace(world_size=1, rank_in_group=0))

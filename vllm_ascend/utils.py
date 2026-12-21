@@ -1663,6 +1663,11 @@ def should_skip_allreduce_across_dp_group(
     computed once in init, and select_moe_comm_method is just config lookups, so
     this is cheap and avoids id-reuse / stale-cache / init-ordering hazards.
     """
+    # The same reduction supplies the dynamic per-step capacities and the
+    # draft vote for all cross-DP layers, even for dense drafts or MC2.
+    if getattr(getattr(vllm_config, "parallel_config", None), "has_cross_dp_tp", False) is True:
+        return False
+
     # MRV2 target dispatch carries upstream's skip_drafts vote in the DP
     # metadata reduction. Idle and busy EP peers must agree before MoE drafting.
     if (

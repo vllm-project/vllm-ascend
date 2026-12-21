@@ -25,7 +25,7 @@ import torch
 import torch.distributed as dist
 from torch import nn
 from torch.nn.parameter import Parameter
-from vllm.config import get_current_vllm_config
+from vllm.config import get_current_vllm_config, get_current_vllm_config_or_none
 from vllm.distributed import divide
 from vllm.distributed.parallel_state import get_pcp_group, get_tp_group
 from vllm.forward_context import is_forward_context_available
@@ -83,6 +83,24 @@ class VocabParallelMode(Enum):
     STANDARD = auto()
     FINE_GRAINED = auto()
     PCP_X_TP = auto()
+
+
+def _uses_upstream_vocab() -> bool:
+    """Use one implementation for both layers, including tied weights."""
+    config = get_current_vllm_config_or_none()
+    sizes = getattr(getattr(config, "parallel_config", None), "tensor_parallel_group_sizes", None)
+    return isinstance(sizes, dict) and ("embed_tokens" in sizes or "lm_head" in sizes)
+
+
+def _upstream_mode(layer: VocabParallelEmbedding) -> VocabParallelMode:
+    """Classify the resolved layout for the draft models' compatibility checks."""
+    if layer.disable_tp:
+        return VocabParallelMode.REPLICATED
+    if layer.parallel_group is None:
+        return VocabParallelMode.STANDARD
+    if getattr(layer, "embed_dp_size", 1) > 1 or getattr(getattr(layer, "dp_group", None), "world_size", 1) > 1:
+        return VocabParallelMode.FINE_GRAINED
+    return VocabParallelMode.PCP_X_TP
 
 
 @dataclass(frozen=True)
@@ -210,8 +228,28 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
         prefix: str = "",
         *,
         disable_tp: bool = False,
+        reduce_results: bool = True,
         quant_method: QuantizeMethodBase | None = None,
+        parallel_group: GroupCoordinator | None = None,
     ):
+        if not isinstance(self, ParallelLMHead) and (
+            parallel_group is not None or not reduce_results or _uses_upstream_vocab()
+        ):
+            super().__init__(
+                num_embeddings,
+                embedding_dim,
+                params_dtype,
+                org_num_embeddings,
+                padding_size,
+                quant_config,
+                prefix,
+                disable_tp=disable_tp,
+                reduce_results=reduce_results,
+                quant_method=quant_method,
+                parallel_group=parallel_group,
+            )
+            self.parallel_mode = _upstream_mode(self)
+            return
         nn.Module.__init__(self)
         self.disable_tp = disable_tp
         self.embedding_tp_capacity: int | None = None
@@ -339,6 +377,8 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
         return input_, ~vocab_mask
 
     def forward(self, input_):
+        if hasattr(self, "parallel_group"):
+            return super().forward(input_)
         if self.token_exchange_group is not None:
             return self._forward_with_token_exchange(input_)
         return self._forward_standard(input_)
@@ -479,6 +519,21 @@ class AscendParallelLMHead(ParallelLMHead):
         disable_tp: bool = False,
         quant_method: QuantizeMethodBase | None = None,
     ):
+        if _uses_upstream_vocab():
+            super().__init__(
+                num_embeddings,
+                embedding_dim,
+                bias,
+                params_dtype,
+                org_num_embeddings,
+                padding_size,
+                quant_config,
+                prefix,
+                disable_tp=disable_tp,
+                quant_method=quant_method,
+            )
+            self.parallel_mode = _upstream_mode(self)
+            return
         AscendVocabParallelEmbedding.__init__(
             self,
             num_embeddings,
@@ -507,6 +562,8 @@ class AscendParallelLMHead(ParallelLMHead):
 
 def requires_draft_vocab_dp_sync(embedding: VocabParallelEmbedding, lm_head: ParallelLMHead) -> bool:
     """Report whether the shared vocabulary modules need aligned draft rows."""
+    if getattr(embedding, "embed_dp_size", 1) > 1:
+        return True
     exchange_group = getattr(embedding, "token_exchange_group", None)
     return (getattr(lm_head, "parallel_mode", None) is VocabParallelMode.FINE_GRAINED and lm_head.tp_size > 1) or (
         exchange_group is not None and exchange_group.world_size > 1
@@ -515,6 +572,10 @@ def requires_draft_vocab_dp_sync(embedding: VocabParallelEmbedding, lm_head: Par
 
 def supports_draft_vocab_dp_graph(embedding: VocabParallelEmbedding, lm_head: ParallelLMHead) -> bool:
     """Check vocab communication for a TP-local draft graph across DP replicas."""
+    if getattr(embedding, "embed_dp_size", 1) > 1:
+        return embedding.tp_size == embedding.embed_dp_size and (
+            lm_head.tp_size == 1 or getattr(getattr(lm_head, "dp_group", None), "world_size", 1) == lm_head.tp_size
+        )
     if lm_head.tp_size > 1 and getattr(lm_head, "parallel_mode", None) is not VocabParallelMode.FINE_GRAINED:
         return False
     if embedding.tp_size > 1 and getattr(embedding, "token_exchange_group", None) is None:
@@ -667,6 +728,8 @@ class AscendLogitsProcessor(LogitsProcessor):
         embedding_bias: torch.Tensor | None = None,
         skip_gather: bool = False,
     ) -> torch.Tensor | None:
+        if getattr(lm_head, "use_vocab_group", False) is True or not hasattr(lm_head, "parallel_mode"):
+            return super()._get_logits(hidden_states, lm_head, embedding_bias, skip_gather)
         # vLLM #50465 added skip_gather; when set, upstream returns the
         # untruncated apply_head result for spec-decode/top-k callers.
         if skip_gather:

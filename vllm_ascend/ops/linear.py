@@ -46,7 +46,14 @@ from vllm.model_executor.utils import replace_parameter, set_weight_attrs
 from vllm.utils.torch_utils import direct_register_custom_op
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, WeightLayoutPolicy, get_current_hardware_profile
+from vllm_ascend.distributed.parallel_state import projection_tp
 from vllm_ascend.ops.linear_op import (
+    GProjColumnParallelOp,
+    MLPColumnParallelOp,
+    MLPRowParallelOp,
+    OProjRowParallelOp,
+    SharedExpertColumnParallelOp,
+    SharedExpertRowParallelOp,
     apply_prequantized_column,
     apply_prequantized_row,
     get_parallel_op,
@@ -187,6 +194,21 @@ class AscendLinearBase(LinearBase):
         self.params_dtype = params_dtype
         self.quant_config = quant_config
         self.prefix = prefix
+        # NPU layers bypass the upstream initializer. Expose the projection
+        # group to the quantizer before it allocates rank-local parameters.
+        if projection_tp is not None and isinstance(
+            getattr(self, "custom_op", None),
+            (
+                GProjColumnParallelOp,
+                OProjRowParallelOp,
+                MLPColumnParallelOp,
+                MLPRowParallelOp,
+                SharedExpertColumnParallelOp,
+                SharedExpertRowParallelOp,
+            ),
+        ):
+            self.parallel_group = self.custom_op.comm_group
+            self.requires_unquantized_input = True
         if quant_config is None:
             self.quant_method: QuantizeMethodBase | None = AscendUnquantizedLinearMethod()
         else:
@@ -418,6 +440,8 @@ class AscendRowParallelLinear(RowParallelLinear):
             self.register_parameter("bias", None)
 
         if self.custom_op is not None:
+            if getattr(self, "parallel_group", None) is not None:
+                self.update_param_tp_status()
             self.custom_op.update_attrs()
 
     def forward(
@@ -570,6 +594,8 @@ class AscendColumnParallelLinear(ColumnParallelLinear):
             self.register_parameter("bias", None)
 
         if self.custom_op is not None:
+            if getattr(self, "parallel_group", None) is not None:
+                self.update_param_tp_status()
             self.custom_op.update_attrs()
         self.prefix = prefix
         if "wo_a" in prefix:

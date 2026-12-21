@@ -10,6 +10,7 @@ from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor, CreateF
 
 from vllm_ascend.ops.vocab_parallel_embedding import supports_draft_vocab_dp_graph
 from vllm_ascend.worker.v2.aclgraph_utils import AscendGraphManagerMixin
+from vllm_ascend.worker.v2.spec_decode.lmhead_tp_utils import draft_vocab_graph_context
 from vllm_ascend.worker.v2.utils import communicator_switch
 
 if TYPE_CHECKING:
@@ -50,7 +51,7 @@ class DFlyAclGraphManager(AscendGraphManagerMixin, CudaGraphManager):
         progress_bar_desc: str = "Capturing HYV4 DFly ACLGraphs",
         stream: torch.cuda.Stream | None = None,
     ) -> None:
-        with communicator_switch():
+        with communicator_switch(), draft_vocab_graph_context():
             if stream is None and self.speculator.requires_dp_vocab_sync():
                 stream = torch.npu.Stream(device=self.device)
             super().capture(create_forward_fn, progress_bar_desc=progress_bar_desc, stream=stream)

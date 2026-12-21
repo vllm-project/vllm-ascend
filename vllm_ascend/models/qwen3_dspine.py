@@ -31,10 +31,13 @@ class AscendDSpineQwen3ForCausalLM(DSpineQwen3ForCausalLM):
         # quantized weights cannot be interpreted as vocabulary rows.
         if not isinstance(self.lm_head.quant_method, (UnquantizedEmbeddingMethod, UnquantizedLinearMethod)):
             raise ValueError("DSpine requires an unquantized target LM head for exact transition scoring.")
-        # Upstream gathers candidate IDs and reduces transition scores over
-        # standard TP. Other Ascend vocabulary groups require separate support.
+        # The upstream scorer exchanges candidate IDs on the target head's
+        # group. Legacy Ascend-only shards have no such group on the head.
         unsupported_modes = (VocabParallelMode.FINE_GRAINED, VocabParallelMode.PCP_X_TP)
-        if getattr(self.lm_head, "parallel_mode", None) in unsupported_modes:
+        if (
+            getattr(self.lm_head, "parallel_mode", None) in unsupported_modes
+            and getattr(self.lm_head, "use_vocab_group", False) is not True
+        ):
             raise NotImplementedError(
                 "DSpine requires standard tensor-parallel LM head sharding on Ascend; "
                 "disable fine-grained LM head TP and PCP vocabulary weight sharding."

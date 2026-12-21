@@ -276,7 +276,14 @@ class TestAscendRowParallelLinear(BaseLinearTest):
                 )
                 self.assertEqual(linear.custom_op.comm_group, expected_group)
 
-                if prefix == "o_proj":
+                if prefix == "o_proj" and parallel_state.projection_tp is not None:
+                    expected_group.all_to_all_single.side_effect = lambda send: send.clone()
+                    expected_group.reduce_scatter.side_effect = lambda partial, dim: partial.chunk(2, dim)[0]
+                    out, _ = linear(torch.randn(16, 16))
+                    self.assertEqual(out.shape, (16, 8))
+                    expected_group.all_to_all_single.assert_called_once()
+                    self.assertEqual(expected_group.all_to_all_single.call_args.args[0].shape, (32, 8))
+                elif prefix == "o_proj":
                     with patch("vllm_ascend.ops.linear_op.dist.all_to_all_single") as all_to_all:
                         all_to_all.side_effect = lambda recv, send, *, group: recv.copy_(send)
                         linear(torch.randn(16, 16))

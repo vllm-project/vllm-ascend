@@ -42,6 +42,7 @@ import torch
 import torch.distributed as dist
 import torch_npu
 from torch.nn.parameter import Parameter
+from vllm.config import get_current_vllm_config_or_none
 from vllm.distributed import (
     split_tensor_along_last_dim,
     tensor_model_parallel_all_gather,
@@ -53,10 +54,13 @@ from vllm.logger import logger
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.models.common.ops.sequence_parallel import sp_reduce_scatter
 
+from vllm_ascend.ascend_config import is_draft_config_context
 from vllm_ascend.distributed.parallel_state import (
+    get_gproj_tp_group,
     get_mlp_tp_group,
     get_otp_group,
     get_shared_expert_tp_group,
+    projection_tp,
 )
 from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 from vllm_ascend.utils import (
@@ -336,8 +340,9 @@ class SharedExpertRowParallelOp(CustomRowParallelOp):
 
 
 class MLPColumnParallelOp(CustomColumnParallelOp):
-    def __init__(self, layer):
-        super().__init__(layer)
+    # Some models expose only the two linear calls. When the entire MLP is
+    # bound, vLLM gathers once before gate/up and scatters once after down.
+    bound_to_mlp = False
 
     @property
     def comm_group(self):
@@ -348,9 +353,13 @@ class MLPColumnParallelOp(CustomColumnParallelOp):
         input_: torch.Tensor,
     ) -> torch.Tensor | tuple[torch.Tensor, Parameter | None]:
         bias = self.bias if not self.skip_bias_add else None
-        # Matrix multiply.
         assert self.quant_method is not None
-        input_parallel = self.comm_group.all_gather(input_, 0)
+        if self.bound_to_mlp:
+            input_parallel = input_
+        elif projection_tp is not None:
+            input_parallel = projection_tp.gather_projection_input(input_, self.comm_group)
+        else:
+            input_parallel = self.comm_group.all_gather(input_, 0)
         output = self.quant_method.apply(self.layer, input_parallel, bias)
 
         output_bias = self.bias if self.skip_bias_add else None
@@ -358,8 +367,7 @@ class MLPColumnParallelOp(CustomColumnParallelOp):
 
 
 class MLPRowParallelOp(CustomRowParallelOp):
-    def __init__(self, layer):
-        super().__init__(layer)
+    bound_to_mlp = False
 
     @property
     def comm_group(self):
@@ -371,10 +379,28 @@ class MLPRowParallelOp(CustomRowParallelOp):
         assert self.quant_method is not None
         bias_ = None if (self.tp_rank > 0 or self.skip_bias_add) else self.layer.bias
         output_parallel = self.quant_method.apply(self.layer, input_parallel, bias=bias_)
-        output = self.comm_group.reduce_scatter(output_parallel, 0)
+        if self.bound_to_mlp:
+            output = output_parallel
+        elif projection_tp is not None:
+            output = projection_tp.scatter_projection_output(output_parallel, self.comm_group)
+        else:
+            output = self.comm_group.reduce_scatter(output_parallel, 0)
 
         output_bias = self.bias if self.skip_bias_add else None
         return output, output_bias
+
+
+def bind_dense_mlp_projection(mlp, prefix: str):
+    """Pass only local linears to the upstream MLP projection."""
+    up = getattr(mlp.gate_up_proj, "custom_op", None)
+    down = getattr(mlp.down_proj, "custom_op", None)
+    if projection_tp is None or not isinstance(up, MLPColumnParallelOp):
+        return None
+    if not isinstance(down, MLPRowParallelOp) or down.comm_group is not up.comm_group:
+        raise ValueError("Dense MLP TP requires matching gate/up and down projection groups.")
+    projection = projection_tp.register_mlp_projection(mlp, prefix, group=up.comm_group)
+    up.bound_to_mlp = down.bound_to_mlp = True
+    return projection
 
 
 class DSV4OProjColumnParallelOp(CustomColumnParallelOp):
@@ -410,9 +436,28 @@ class DSV4OProjRowParallelOp(CustomRowParallelOp):
         return output_parallel, output_bias
 
 
+class GProjColumnParallelOp(CustomColumnParallelOp):
+    """Bind GLM's low-rank gate output to the upstream DP projection."""
+
+    @property
+    def comm_group(self):
+        return get_gproj_tp_group()
+
+    def update_attrs(self):
+        super().update_attrs()
+        if self.gather_output or self.skip_bias_add:
+            raise ValueError("DP gate projection returns its full local result.")
+        self.layer.dp_projection = projection_tp.register_gate_projection(self.layer, self.comm_group)
+
+    def apply_impl(self, input_):
+        return self.layer.dp_projection(input_), None
+
+
 class OProjRowParallelOp(CustomRowParallelOp):
-    def __init__(self, layer):
-        super().__init__(layer)
+    def update_attrs(self):
+        super().update_attrs()
+        if projection_tp is not None:
+            self.layer.dp_projection = projection_tp.register_output_projection(self.layer, self.comm_group)
 
     @property
     def comm_group(self):
@@ -422,6 +467,13 @@ class OProjRowParallelOp(CustomRowParallelOp):
         self,
         input_: torch.Tensor,
     ) -> torch.Tensor | tuple[torch.Tensor, Parameter | None]:
+        if projection_tp is not None:
+            # A fused KDA/SFA stage may supply padding from a wider group.
+            counts = projection_tp.projection_token_counts(self.comm_group)
+            if counts is not None and input_.shape[0] > counts[1]:
+                input_ = input_[: counts[1]]
+            return self.layer.dp_projection(input_), self.bias if self.skip_bias_add else None
+
         input_parallel = self.get_input_parallel(input_)
 
         # Prepare tensors for all-to-all communication
@@ -431,7 +483,8 @@ class OProjRowParallelOp(CustomRowParallelOp):
         # Reshape tensor for efficient cross-device transfer:
         # [batch, dim] -> [tp_size, batch, chunk] -> flattened
         send_buf = input_parallel.reshape(-1, self.tp_size, chunk_size).transpose(0, 1).contiguous().view(-1)
-        return self.apply_from_send_buf(send_buf, local_batch_size)
+        output, bias = self.apply_from_send_buf(send_buf, local_batch_size)
+        return output[: input_.shape[0]], bias
 
     def apply_from_send_buf(
         self,
@@ -466,17 +519,26 @@ class OProjRowParallelOp(CustomRowParallelOp):
         output_bias = self.bias if self.skip_bias_add else None
         return output, output_bias
 
-    def update_attrs(self):
-        super().update_attrs()
-        self.input_is_parallel = self.layer.input_is_parallel
-        self.input_size_per_partition = self.layer.input_size_per_partition
-
 
 def _is_shared_expert_layer(prefix: str) -> bool:
     return "shared_experts" in prefix or "shared_expert" in prefix or "share_expert" in prefix
 
 
-def _get_column_parallel_op(prefix, layer) -> MLPColumnParallelOp | DSV4OProjColumnParallelOp | None:
+def is_private_draft_mesh() -> bool:
+    """DFlash resets the target's TP groups when loading its private layers."""
+    if projection_tp is None or not is_draft_config_context():
+        return False
+    vc = get_current_vllm_config_or_none()
+    return getattr(getattr(vc, "parallel_config", None), "tensor_parallel_group_sizes", None) == {}
+
+
+def _get_column_parallel_op(prefix, layer) -> CustomColumnParallelOp | None:
+    if projection_tp is not None and prefix.endswith(".self_attn.g_b_proj"):
+        vc = get_current_vllm_config_or_none()
+        sizes = getattr(getattr(vc, "parallel_config", None), "tensor_parallel_group_sizes", None)
+        parts = prefix.split(".")
+        if isinstance(sizes, dict) and sizes.get("g_proj", 1) > 1 and "layers" in parts and "mtp" not in parts:
+            return GProjColumnParallelOp(layer)
     if "wo_a" in prefix and oproj_tp_enable():
         return DSV4OProjColumnParallelOp(layer)
     if "gate_up_proj" in prefix and mlp_tp_enable() and not is_moe_layer(prefix):
@@ -489,7 +551,9 @@ def _get_row_parallel_op(prefix, layer) -> MLPRowParallelOp | OProjRowParallelOp
         return DSV4OProjRowParallelOp(layer)
     if "down_proj" in prefix and mlp_tp_enable() and not is_moe_layer(prefix):
         return MLPRowParallelOp(layer)
-    if "o_proj" in prefix and oproj_tp_enable():
+    if (
+        "o_proj" in prefix or (projection_tp is not None and prefix.endswith(".linear_attn.out_proj"))
+    ) and oproj_tp_enable():
         return OProjRowParallelOp(layer)
     return None
 
@@ -498,6 +562,18 @@ def get_parallel_op(disable_tp, prefix, layer, direct):
     if direct == "column" and getattr(layer, "qrep_active", False) is True:
         dcp_group_op = DCPGroupColumnParallelOp(layer)
         return dcp_group_op, dcp_group_op.tp_rank, dcp_group_op.tp_size
+    # Encoder invocations can be local to just one DP rank. Never join a
+    # decoder collective because an encoder happens to use the same leaf name.
+    if projection_tp is not None and (
+        is_private_draft_mesh()
+        or any(
+            part in {"visual", "vision_tower", "vision_model", "vision_encoder", "audio_tower"}
+            for part in prefix.split(".")
+        )
+    ):
+        if disable_tp:
+            return None, 0, 1
+        return None, get_tp_group().rank_in_group, get_tp_group().world_size
     if _is_shared_expert_layer(prefix):
         if shared_expert_tp_enable():
             # Shared weights use their own size, outside dense-MLP selection.
@@ -513,14 +589,7 @@ def get_parallel_op(disable_tp, prefix, layer, direct):
         return None, get_tp_group().rank_in_group, get_tp_group().world_size
     elif disable_tp:
         return None, 0, 1
-    custom_op: (
-        MLPColumnParallelOp
-        | DSV4OProjColumnParallelOp
-        | MLPRowParallelOp
-        | OProjRowParallelOp
-        | DSV4OProjRowParallelOp
-        | None
-    ) = None
+    custom_op: CustomColumnParallelOp | CustomRowParallelOp | None = None
     if direct == "row":
         custom_op = _get_row_parallel_op(prefix, layer)
 

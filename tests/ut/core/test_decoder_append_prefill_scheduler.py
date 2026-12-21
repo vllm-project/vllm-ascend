@@ -26,6 +26,7 @@ from vllm.v1.request import Request as NativeRequest
 from vllm.v1.request import RequestStatus
 
 from vllm_ascend import platform
+from vllm_ascend.ascend_config import FinegrainedTPConfig
 from vllm_ascend.core import decoder_append_prefill_scheduler as append_sched_mod
 from vllm_ascend.core import recompute_scheduler as recompute_sched_mod
 from vllm_ascend.core.kv_cache_interface import FullAttentionSpec
@@ -95,7 +96,7 @@ def scheduler_dependencies(monkeypatch):
     monkeypatch.setattr(
         recompute_sched_mod,
         "get_ascend_config",
-        lambda: SimpleNamespace(finegrained_tp_config=SimpleNamespace(requires_graph=lambda config: False)),
+        lambda: SimpleNamespace(finegrained_tp_config=FinegrainedTPConfig()),
     )
 
     for name in ("skip_reading_external_kv", "get_max_cache_hit_length"):
@@ -533,7 +534,7 @@ def make_platform_config(*, async_enabled=False, role="kv_consumer", recompute=F
     )
     return config, SimpleNamespace(
         scheduler_config=policies,
-        finegrained_tp_config=SimpleNamespace(requires_graph=lambda config: False),
+        finegrained_tp_config=FinegrainedTPConfig(),
     )
 
 

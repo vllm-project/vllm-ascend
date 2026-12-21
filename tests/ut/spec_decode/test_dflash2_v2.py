@@ -555,11 +555,12 @@ def test_lilicorr_draft_loading_with_lora_embedding(monkeypatch, context_only):
 
 @pytest.mark.parametrize("embedding_mode", [None, *VocabParallelMode])
 @pytest.mark.parametrize("head_mode", [None, *VocabParallelMode])
-def test_lilicorr_validates_selected_vocabulary_layouts(monkeypatch, embedding_mode, head_mode):
+@pytest.mark.parametrize("use_vocab_group", [False, True])
+def test_lilicorr_validates_selected_vocabulary_layouts(monkeypatch, embedding_mode, head_mode, use_vocab_group):
     speculator = AscendLiLiCorrSpeculator.__new__(AscendLiLiCorrSpeculator)
     speculator.context_kv_only = False
-    embedding = SimpleNamespace(parallel_mode=embedding_mode)
-    model = SimpleNamespace(lm_head=SimpleNamespace(parallel_mode=head_mode))
+    embedding = SimpleNamespace(parallel_mode=embedding_mode, use_vocab_group=use_vocab_group)
+    model = SimpleNamespace(lm_head=SimpleNamespace(parallel_mode=head_mode, use_vocab_group=use_vocab_group))
     target, layers = object(), {"target.0"}
 
     def load(self, target_model, target_attn_layer_names):
@@ -569,7 +570,7 @@ def test_lilicorr_validates_selected_vocabulary_layouts(monkeypatch, embedding_m
 
     monkeypatch.setattr(LiLiCorrSpeculator, "load_draft_model", load)
     unsupported = (VocabParallelMode.FINE_GRAINED, VocabParallelMode.PCP_X_TP)
-    if embedding_mode in unsupported or head_mode in unsupported:
+    if not use_vocab_group and (embedding_mode in unsupported or head_mode in unsupported):
         component = "target embedding" if embedding_mode in unsupported else "candidate LM head"
         with pytest.raises(NotImplementedError, match=component):
             speculator.load_draft_model(target, layers)
