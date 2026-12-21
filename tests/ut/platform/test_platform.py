@@ -613,8 +613,9 @@ def test_v41_producer_dcp_pool_identity_survives_worker_load(monkeypatch):
     # Quantization is auto-detected after DCP validation.
     model.quantization = "ascend"
     identity = hash_config(model)
-    cache_config.prepare_pool_model_identity(model)
     scheduler_digest = layerwise_cp_layout_digest(config, None, [256])
+    cache_config.prepare_pool_model_identity(model)
+    assert layerwise_cp_layout_digest(config, None, [256]) == scheduler_digest
     worker = ForkingPickler.loads(ForkingPickler.dumps(model))
     worker.hf_config.worker_metadata = True
     assert hash_config(worker) != identity
@@ -1109,6 +1110,40 @@ class TestNPUPlatform(TestBase):
         self.addCleanup(self._enable_sp_patch.stop)
         self.platform = NPUPlatform()
         self.platform.supported_quantization[:] = ["ascend", "compressed-tensors"]
+
+    def test_v41_producer_dcp_snapshots_after_quantization_detection(self):
+        from vllm_ascend.models.deepseek_v41 import cache_config
+
+        config = self.mock_vllm_config()
+        config.model_config.architecture = "DeepseekV41ForCausalLM"
+        config.model_config.quantization = None
+        config.model_config.hf_text_config.engram_layer_ids = []
+        config.parallel_config.prefill_context_parallel_size = 2
+        config.parallel_config.decode_context_parallel_size = 2
+        config.parallel_config.cp_kv_cache_interleave_size = 128
+        config.parallel_config.dcp_kv_cache_interleave_size = 1
+        config.cache_config = CacheConfig(block_size=128)
+        config.cache_config.kv_cache_layout = "LBNHC"
+        config.kv_transfer_config = _layerwise_pd_transfer_config()
+        snapshots: list[str | None] = []
+
+        def detect_quantization(cfg):
+            cfg.model_config.quantization = ASCEND_QUANTIZATION_METHOD
+
+        def record_snapshot(model):
+            snapshots.append(model.quantization)
+
+        with (
+            patch.object(cache_config, "uses_a5_packed_cache", return_value=True),
+            patch.object(cache_config, "prepare_pool_model_identity", side_effect=record_snapshot),
+            patch.object(platform, "enable_sp", return_value=False),
+            patch("vllm_ascend.quantization.utils.maybe_auto_detect_quantization", side_effect=detect_quantization),
+            patch.object(platform, "init_ascend_config", return_value=self.mock_vllm_ascend_config()),
+            patch.object(platform, "_fix_incompatible_config"),
+        ):
+            self.platform.check_and_update_config(config)
+
+        self.assertEqual(snapshots, [ASCEND_QUANTIZATION_METHOD])
 
     def test_kimi_k3_gqa_dspark_uses_replicated_draft_dcp_config(self):
         target_parallel = SimpleNamespace(
