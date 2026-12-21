@@ -1,0 +1,7 @@
+pr: 27433
+entries:
+  - category: bugfix
+    text: >-
+      Qwen3.8-Flash-Next prefill workers using MooncakeConnectorV2 with TP1
+      no longer need to set `VLLM_KV_CACHE_LAYOUT=BLHNC` to avoid a KV
+      registration failure when a rank has multiple KV heads.
