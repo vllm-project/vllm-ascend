@@ -496,13 +496,15 @@
 #
 # ** 17b. File: platform/patch_token_budget.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `vllm.renderers.online_renderer.OnlineRenderer.{render_chat,render_completion,render_responses}`
+#   1. `vllm.renderers.online_renderer.OnlineRenderer.{__init__,render_chat,render_completion,render_responses}`
 #    Why:
 #       vLLM clamps the output limit to the remaining context. Ascend 0.34
 #       deployments require an error when the full request cannot fit.
 #    How:
-#       Check the rendered length before sampling, including expanded media
-#       placeholders and prompt IDs reused on the decode side.
+#       Read the draft count and generation default at renderer startup.
+#       Check the final prompt, including expanded media and reused decode
+#       IDs, before dispatch. Leave room for the last verification step
+#       even when the client omits the output limit.
 #    Related PR:
 #       https://github.com/vllm-project/vllm/pull/57035
 #    Future Plan:

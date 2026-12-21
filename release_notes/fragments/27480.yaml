@@ -3,6 +3,8 @@ entries:
   - category: bugfix
     text: >-
       On vLLM 0.34.0, Chat Completions, Completions and Responses now return
-      HTTP 400 if the rendered prompt and requested output exceed the model's
-      context limit. Previously, the server silently reduced the output limit.
-      Shorten the prompt or lower the requested output limit to fit the context.
+      HTTP 400 before generation if the rendered prompt, requested output and
+      speculative draft tokens exceed the context limit. Shorten the prompt
+      or lower the requested output limit to leave room for
+      `num_speculative_tokens`. With speculative decoding enabled, an omitted
+      output limit also leaves room for the drafts.
