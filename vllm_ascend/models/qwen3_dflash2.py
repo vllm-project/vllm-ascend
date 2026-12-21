@@ -1,7 +1,7 @@
 from dataclasses import replace
+from typing import Any
 
 import torch
-import torch.nn.functional as F
 from torch import nn
 from vllm.compilation.backends import set_model_tag
 from vllm.compilation.decorators import support_torch_compile
@@ -9,21 +9,27 @@ from vllm.config import CacheConfig, VllmConfig
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
-from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     UnquantizedEmbeddingMethod,
 )
-from vllm.model_executor.models.qwen2 import Qwen2MLP
+from vllm.model_executor.models.qwen3 import Qwen3MLP
 from vllm.model_executor.models.qwen3_dflash import (
     DFlashQwen3DecoderLayer,
     DFlashQwen3ForCausalLM,
     DFlashQwen3Model,
     _resolve_layer_attention,
 )
-from vllm.model_executor.models.qwen3_dflash2 import DFlashGroupedConv as UpstreamDFlashGroupedConv
+from vllm.model_executor.models.qwen3_dflash2 import (
+    DFlashGroupedConv as UpstreamDFlashGroupedConv,
+)
+from vllm.model_executor.models.qwen3_dflash2 import (
+    dflash2_grouped_conv,
+)
 from vllm.model_executor.models.utils import maybe_prefix
+from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.dflash2.config import DFlash2SpeculatorConfig
+from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
 
 from vllm_ascend.models.kimi_k3.kimi_k3 import AscendKimiMLAAttention, store_mla_draft_context_kv
 from vllm_ascend.models.quarot_utils import align_draft_weights
@@ -39,44 +45,41 @@ from vllm_ascend.utils import get_rotation_path
 _MAX_EXACT_FP32_TOKEN_ID = 1 << 24
 
 
-def _grouped_conv(
-    hidden_states: torch.Tensor,
-    delta: torch.Tensor,
-    base: torch.Tensor,
-    block_size: int,
-    num_groups: int,
-    group_size: int,
-    taps: int,
-) -> torch.Tensor:
-    blocks = hidden_states.unflatten(-1, (num_groups, group_size))
-    coefficients = base.view(1, taps, num_groups, group_size) + delta.unsqueeze(-1)
-    output = coefficients[:, 0] * blocks
-    position = torch.arange(hidden_states.shape[0], device=hidden_states.device)
-    if block_size & (block_size - 1) == 0:
-        position = position & (block_size - 1)
-    else:
-        position = position % block_size
-    # Taps outside the current query block cannot contribute. Skipping them
-    # also keeps single-request short drafts from padding beyond the input.
-    for tap in range(1, min(taps, block_size)):
-        shifted = F.pad(blocks[:-tap], (0, 0, 0, 0, tap, 0))
-        # Multiplying a cross-request NaN or Inf by zero would retain a NaN.
-        shifted = torch.where((position >= tap).view(-1, 1, 1), shifted, 0)
-        output += coefficients[:, tap] * shifted
-    return output.flatten(-2)
-
-
 class DFlashGroupedConv(UpstreamDFlashGroupedConv):
     def _convolve(self, hidden_states: torch.Tensor, delta: torch.Tensor, side: int) -> torch.Tensor:
-        return _grouped_conv(
-            hidden_states,
-            delta,
-            self.base_kernel[side],
-            self.block_size,
-            self.num_groups,
-            self.group_size,
-            self.taps,
+        return dflash2_grouped_conv(hidden_states, delta, self.base_kernel[side], self.block_size, self.group_size)
+
+
+def _resolve_dflash_query_width(speculative_config: Any) -> int:
+    """Resolve per-request query width to match the active speculator layout."""
+    speculator_config = speculative_config.speculator_config
+    if not isinstance(speculator_config, DFlashSpeculatorConfig):
+        raise TypeError(
+            "DFlash2Qwen3DecoderLayer requires a DFlashSpeculatorConfig (or subclass such as "
+            f"DFlash2SpeculatorConfig / DSparkSpeculatorConfig), got {type(speculator_config).__name__}."
         )
+    num_spec = speculative_config.num_speculative_tokens
+    if isinstance(num_spec, bool) or not isinstance(num_spec, int) or num_spec <= 0:
+        raise ValueError(f"num_speculative_tokens must be a positive integer, got {num_spec!r}.")
+
+    num_query_tokens = getattr(speculator_config, "num_query_tokens", None)
+    if num_query_tokens is not None:
+        if isinstance(num_query_tokens, bool) or not isinstance(num_query_tokens, int) or num_query_tokens <= 0:
+            raise ValueError(f"num_query_tokens must be a positive integer, got {num_query_tokens!r}.")
+        return num_query_tokens
+
+    # Older vLLM baselines do not expose DFlashSpeculatorConfig.num_query_tokens.
+    # Preserve the actual producer width: only DSpark packs K rows when
+    # sample_from_anchor is enabled, whereas DFlash/DFlash2 pack 1 + K rows per
+    # request (and ignore a top-level sample_from_anchor flag).
+    draft_model_config = speculative_config.draft_model_config
+    if (
+        isinstance(speculator_config, DSparkSpeculatorConfig)
+        and draft_model_config is not None
+        and getattr(draft_model_config.hf_config, "sample_from_anchor", True)
+    ):
+        return num_spec
+    return num_spec + 1
 
 
 class DFlash2Qwen3DecoderLayer(DFlashQwen3DecoderLayer):
@@ -110,7 +113,7 @@ class DFlash2Qwen3DecoderLayer(DFlashQwen3DecoderLayer):
             hidden_size=config.hidden_size,
             taps=int(draft_config["conv_kernel_size"]),
             group_size=int(draft_config["conv_group_size"]),
-            block_size=1 + speculative_config.num_speculative_tokens,
+            block_size=_resolve_dflash_query_width(speculative_config),
             params_dtype=vllm_config.model_config.dtype,
             quant_config=quant_config,
         )
@@ -348,7 +351,7 @@ class DFlash2Qwen3MLADecoderLayer(DFlash2Qwen3DecoderLayer):
                 disable_mlapo=True,
             )
         self.self_attn.causal = causal
-        self.mlp = Qwen2MLP(
+        self.mlp = Qwen3MLP(
             hidden_size=config.hidden_size,
             intermediate_size=config.intermediate_size,
             hidden_act=config.hidden_act,
@@ -428,9 +431,6 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
         self.output_multiplier = float(draft_config.get("output_multiplier", 1.0))
         softcap = float(draft_config.get("final_logit_softcapping") or 0.0)
         self.final_logit_softcapping = softcap if softcap > 0 else None
-        self.candidate_logits_processor = LogitsProcessor(
-            self.config.vocab_size, scale=self.output_multiplier, soft_cap=self.final_logit_softcapping
-        )
         self.lmhead_tp_candidate_capacity = (
             vllm_config.scheduler_config.max_num_seqs * vllm_config.speculative_config.num_speculative_tokens
         )
@@ -455,8 +455,6 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
             raise ValueError("DFlash2 requires an unquantized target LM head for candidate TopK.")
 
         selector = self.model.candidate_selector
-        if getattr(self.lm_head, "vocab_exchange_group", None) is not None:
-            return self.candidate_logits_processor.get_top_k_tokens(self.lm_head, hidden_states, selector.top_k)
         num_rows = hidden_states.shape[0]
         hidden_states = _maybe_gather_lm_head_hidden_states(
             hidden_states, self.lm_head, self.lmhead_tp_candidate_capacity

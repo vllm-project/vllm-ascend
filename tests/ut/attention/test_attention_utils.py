@@ -18,7 +18,6 @@ from unittest.mock import MagicMock
 
 import pytest
 import torch
-from vllm.v1.kv_cache_interface import CrossAttentionSpec
 
 from vllm_ascend.attention import utils as attention_utils
 from vllm_ascend.attention.utils import (
@@ -29,6 +28,7 @@ from vllm_ascend.attention.utils import (
     get_or_register_attention_buffer,
     get_quant_flashmla_ops,
 )
+from vllm_ascend.core.kv_cache_compat import CrossAttentionSpec
 
 NUM_REQS = 2
 # Distinct values so the selected source (CPU mirror vs NPU tensor) is identifiable.
@@ -276,3 +276,15 @@ def test_is_dcp_enabled_tracks_active_target_and_draft_config(monkeypatch):
     for config, expected in [(target, True), (draft, False), (target, True)]:
         monkeypatch.setattr(attention_utils, "get_current_vllm_config", lambda config=config: config)
         assert attention_utils.is_dcp_enabled() is expected
+        assert attention_utils.is_dcp_enabled(draft) is False
+
+
+@pytest.mark.parametrize("tag", ["dflash_head", "dspark_head"])
+def test_pcp_draft_override_is_scoped_to_model_tag(monkeypatch, tag):
+    from vllm.compilation.backends import set_model_tag
+
+    config = SimpleNamespace(parallel_config=SimpleNamespace(prefill_context_parallel_size=2))
+    monkeypatch.setattr(attention_utils, "get_current_vllm_config", lambda: config)
+    with set_model_tag(tag):
+        assert not attention_utils.is_pcp_enabled(config)
+    assert attention_utils.is_pcp_enabled()

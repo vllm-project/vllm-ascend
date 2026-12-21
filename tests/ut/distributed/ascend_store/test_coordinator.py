@@ -17,14 +17,17 @@
 
 import inspect
 import unittest
-from dataclasses import dataclass, replace
 from unittest.mock import patch
 from weakref import ref
 
 # isort: off
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
 import torch
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheGroupSpec, MambaSpec, SlidingWindowSpec
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.core.kv_cache_compat import LegacyMambaSpec
+from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, SlidingWindowSpec
+from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import get_block_hashes
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator import (
     AscendStoreCoordinator,
@@ -57,16 +60,7 @@ def _sliding_spec(block_size: int, sliding_window: int) -> SlidingWindowSpec:
     )
 
 
-@dataclass(frozen=True)
-class _FakeCompressedSpec:
-    block_size: int
-    compress_ratio: int
-
-    def copy_with_new_block_size(self, block_size):
-        return replace(self, block_size=block_size)
-
-
-class _FakeCompressedManager:
+class _FakeCompressedManager(FullAttentionManager):
     @classmethod
     def find_longest_cache_hit(
         cls,
@@ -74,13 +68,14 @@ class _FakeCompressedManager:
         max_length,
         kv_cache_group_ids,
         block_pool,
-        kv_cache_spec,
+        kv_cache_spec=None,
         drop_eagle_block=False,
         alignment_tokens=16,
+        block_size=None,
         **kwargs,
     ):
         computed: tuple[list[object], ...] = tuple([] for _ in kv_cache_group_ids)
-        logical_block_size = kv_cache_spec.block_size
+        logical_block_size = kv_cache_spec.block_size if block_size is None else block_size
         if logical_block_size != block_pool.hash_block_size:
             scale_factor = logical_block_size // block_pool.hash_block_size
             block_hashes = [
@@ -136,7 +131,8 @@ class TestAscendStoreCoordinator(unittest.TestCase):
         groups = [
             KVCacheGroupSpec(["attention"], _full_spec(32)),
             KVCacheGroupSpec(
-                ["state"], MambaSpec(block_size=32, shapes=((1, 1),), dtypes=(torch.float32,), mamba_cache_mode="align")
+                ["state"],
+                LegacyMambaSpec(block_size=32, shapes=((1, 1),), dtypes=(torch.float32,), mamba_cache_mode="align"),
             ),
         ]
         hashes = _hashes(4)
@@ -161,7 +157,8 @@ class TestAscendStoreCoordinator(unittest.TestCase):
         groups = [
             KVCacheGroupSpec(["attention"], _full_spec(32)),
             KVCacheGroupSpec(
-                ["state"], MambaSpec(block_size=32, shapes=((1, 1),), dtypes=(torch.float32,), mamba_cache_mode="align")
+                ["state"],
+                LegacyMambaSpec(block_size=32, shapes=((1, 1),), dtypes=(torch.float32,), mamba_cache_mode="align"),
             ),
         ]
         coord = AscendStoreCoordinator(
@@ -179,6 +176,24 @@ class TestAscendStoreCoordinator(unittest.TestCase):
         # The positional recurrent table is never a valid source for a CoW
         # boundary save: it is handled separately via Core's exact block ID.
         self.assertEqual(coord.store_mask(48)[1], [False])
+
+    def test_mla_prefix_is_checked_first_and_trimmed_to_the_state_hit(self):
+        state = LegacyMambaSpec(block_size=32, shapes=((1, 1),), dtypes=(torch.float32,), mamba_cache_mode="align")
+        mla = AscendMLAAttentionSpec(block_size=32, num_kv_heads=1, head_size=16, dtype=torch.float32)
+        coord = AscendStoreCoordinator(
+            [KVCacheGroupSpec(["state"], state), KVCacheGroupSpec(["mla"], mla)],
+            scheduler_block_size=32,
+            hash_block_size=32,
+            group_block_sizes=[32, 32],
+            group_cache_families=["default", "default"],
+        )
+        hashes = _hashes(2)
+        # Both MLA pages are available, but only the first recurrent checkpoint is stored.
+        pool = ExternalCachedBlockPool(32, {(0, hashes[0]), (1, hashes[0]), (1, hashes[1])})
+        masks, hit = coord.find_longest_cache_hit(hashes, 64, pool)
+        self.assertEqual(coord.attention_groups[0][1], [1])
+        self.assertEqual(hit, 32)
+        self.assertEqual(masks[1], [True])
 
     def test_compressed_group_hits_on_effective_granularity(self):
         block_hashes = _hashes(128)
@@ -202,21 +217,23 @@ class TestAscendStoreCoordinator(unittest.TestCase):
     def test_compressed_spec_does_not_apply_ratio_twice(self):
         block_hashes = _hashes(128)
         grouped_hash = get_block_hashes(block_hashes, group_block_size=128 * 128, hash_block_size=128)[0]
+        spec = AscendMLAAttentionSpec(
+            block_size=128 * 128,
+            num_kv_heads=1,
+            head_size=1,
+            dtype=torch.float32,
+            tokens_per_state=128,
+        )
+        from vllm.v1.kv_cache_interface import KVCacheGroup
+
+        group = KVCacheGroup.from_layers({"layer.0": _FakeCompressedManager.layer_config(spec)})
 
         with patch(
             "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator._get_manager_class",
             return_value=_FakeCompressedManager,
         ):
             coord = AscendStoreCoordinator(
-                [
-                    KVCacheGroupSpec(
-                        ["layer.0"],
-                        _FakeCompressedSpec(
-                            block_size=128 * 128,
-                            compress_ratio=128,
-                        ),
-                    )
-                ],
+                [group],
                 scheduler_block_size=128 * 128,
                 hash_block_size=128,
                 group_block_sizes=[128 * 128],
@@ -229,7 +246,7 @@ class TestAscendStoreCoordinator(unittest.TestCase):
                 ExternalCachedBlockPool(128, {(0, bytes(grouped_hash))}),
             )
 
-        self.assertEqual(coord.group_effective_specs[0].compress_ratio, 128)
+        self.assertEqual(coord.group_effective_specs[0].tokens_per_state, 128)
         self.assertEqual(hit_length, 128 * 128)
 
     def test_missing_required_group_returns_zero(self):
@@ -350,7 +367,7 @@ class TestAscendStoreCoordinator(unittest.TestCase):
 
         if "reachable_boundaries" not in inspect.signature(MambaManager.reachable_block_mask).parameters:
             self.skipTest("requires the reachable_boundaries vLLM API")
-        spec = MambaSpec(block_size=256, shapes=((1,),), dtypes=(torch.float32,), mamba_cache_mode="align")
+        spec = LegacyMambaSpec(block_size=256, shapes=((1,),), dtypes=(torch.float32,), mamba_cache_mode="align")
         for interval in [0, 512, None]:
             with self.subTest(retention_interval=interval):
                 coord = AscendStoreCoordinator(
@@ -362,6 +379,10 @@ class TestAscendStoreCoordinator(unittest.TestCase):
                     retention_interval=interval,
                 )
                 coord.enable_partial_hash_hits = True
+                if interval == 512 and not vllm_version_is("0.35.0"):
+                    with self.assertRaisesRegex(ValueError, "must be 0 or None"):
+                        coord.store_mask(1024, num_prompt_tokens=769)
+                    continue
                 self.assertEqual(coord.store_mask(1024, num_prompt_tokens=769)[1], [False] * 4)
                 hashes = _hashes(4)
 
@@ -404,7 +425,7 @@ class TestAscendStoreCoordinator(unittest.TestCase):
         calls = []
 
         def fake_reachable_block_mask(*args, **kwargs):
-            calls.append(kwargs["use_eagle"])
+            calls.append((kwargs.get("use_eagle"), tuple(kwargs["reachable_boundaries"])))
             return [True, False, True, False]
 
         shared_spec = _sliding_spec(block_size=128, sliding_window=256)
@@ -425,7 +446,8 @@ class TestAscendStoreCoordinator(unittest.TestCase):
         ):
             masks = coord.store_mask(512)
 
-        self.assertEqual(calls, [True, True])
+        expected_drop = None
+        self.assertEqual(calls, [(expected_drop, (512,)), (expected_drop, (512,))])
         self.assertEqual(masks, ([True, False, True, False], [True, False, True, False]))
 
     def test_reachable_mask_cache_preserves_inputs_and_caller_isolation(self):
@@ -509,17 +531,14 @@ class TestFindReachableHitTokens(unittest.TestCase):
         self.assertEqual(calls, [(0, _hashes(2), [False, True])])
 
     def test_hit_length_derived_from_callback_hits(self):
-        with patch(
-            "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator._get_manager_class",
-            return_value=_FakePrefixManager,
-        ):
-            coord = AscendStoreCoordinator(
-                [KVCacheGroupSpec(["layer.0"], _full_spec(128))],
-                scheduler_block_size=256,
-                hash_block_size=128,
-                group_block_sizes=[128],
-                group_cache_families=["c4"],
-            )
+        coord = AscendStoreCoordinator(
+            [KVCacheGroupSpec(["layer.0"], _full_spec(128))],
+            scheduler_block_size=256,
+            hash_block_size=128,
+            group_block_sizes=[128],
+            group_cache_families=["c4"],
+            enable_partial_hash_hits=True,
+        )
         block_hashes = _hashes(4)
         received: list[list] = []
 

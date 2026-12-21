@@ -14,6 +14,7 @@ from vllm_ascend.hisparse.cache_ops import (
     scatter_packed_kv,
 )
 from vllm_ascend.hisparse.host_pool import MappedHostTensor, allocate_mapped_host
+from vllm_ascend.utils import vllm_version_is
 
 
 @pytest.fixture(autouse=True)
@@ -601,19 +602,26 @@ def test_random_request_unions(capture):
 
 
 @pytest.mark.parametrize("graph_producer,shared_group", [(False, True), (True, False)])
-def test_direct_target_mirror_survives_legal_draft_writes(graph_producer, shared_group, record_property, monkeypatch):
+@pytest.mark.parametrize("padding", [0, 5])
+def test_direct_target_mirror_survives_legal_draft_writes(
+    graph_producer, shared_group, padding, record_property, monkeypatch
+):
     from types import SimpleNamespace
 
     from vllm.distributed import parallel_state
     from vllm.v1.core.block_pool import BlockPool
     from vllm.v1.hisparse import runtime
     from vllm.v1.hisparse.runtime import HiSparseCacheHandle, PagedCacheView
-    from vllm.v1.hisparse.types import SparseKVRowMirror
     from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector
 
     from vllm_ascend.hisparse.connector import HiSparseConnector
     from vllm_ascend.hisparse.host_mirror import HostMirrorConnector, overlap_target_host_mirror
     from vllm_ascend.hisparse.worker import AscendHiSparseConnectorWorker
+
+    if vllm_version_is("0.35.0"):
+        from vllm.v1.hisparse.types import SparseKVRowMirror as HiSparseRowMirror
+    else:
+        from vllm.v1.hisparse.types import HiSparseRowMirror
 
     width, block, gpu_blocks, host_blocks = 656, 128, 5, 3
     page = block * width
@@ -629,7 +637,7 @@ def test_direct_target_mirror_survives_legal_draft_writes(graph_producer, shared
     assert (set(target_ids).isdisjoint(draft_ids)) is not shared_group
     spans = ((126, 2), (2, 1))
     mirrors = tuple(
-        SparseKVRowMirror(
+        HiSparseRowMirror(
             (target_ids[i] * block + offset,)
             if shared_group
             else (target_ids[i] * block + offset, draft_ids[i] * block + offset),
@@ -686,7 +694,7 @@ def test_direct_target_mirror_survives_legal_draft_writes(graph_producer, shared
                 host_pool=host_pool,
                 device=source.device,
                 max_num_reqs=max_num_reqs,
-                resident_source_index=group,
+                **({"resident_source_index": group} if vllm_version_is("0.35.0") else {"device_group_index": group}),
                 request_state_indices=states,
                 hot_backing=source,
                 hot=view,
@@ -738,7 +746,7 @@ def test_direct_target_mirror_survives_legal_draft_writes(graph_producer, shared
         assert isinstance(proxy, HostMirrorConnector)
         scheduler_output = SimpleNamespace(has_sync_kv_loads=True)
         input_batch = SimpleNamespace(
-            has_prefill=False, num_tokens=written.numel(), num_tokens_after_padding=written.numel()
+            has_prefill=False, num_tokens=written.numel(), num_tokens_after_padding=written.numel() + padding
         )
         values = torch.full((written.numel(), width), 237, dtype=torch.uint8, device=source.device)
         valid = torch.tensor([written.numel()], dtype=torch.int32, device=source.device)

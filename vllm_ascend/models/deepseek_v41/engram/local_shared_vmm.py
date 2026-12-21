@@ -13,6 +13,7 @@ from vllm.logger import logger
 
 GIB = 1 << 30
 CHUNK_ROWS = 1 << 22
+DUMMY_SCALE_CHUNK_ROWS = 1 << 16
 
 
 class EngramReleaseError(RuntimeError):
@@ -190,7 +191,7 @@ class LocalSharedVmmBuffer:
     consumers before closing the creator.
     """
 
-    def __init__(self, shape, dtype, device, group, *, scales_shape=None, scale_dtype=None):
+    def __init__(self, shape, dtype, device, group, *, scales_shape=None, scale_dtype=None, dummy: bool = False):
         self.group = group
         self.mapping = None
         self.tensor = None
@@ -260,6 +261,19 @@ class LocalSharedVmmBuffer:
                 self.tensor, self.ptrs = _codes_view(self.mapping, shape, dtype, device)
                 if scales_shape is not None:
                     self.scales = LocalSharedVmmScaleView(self, scales_shape, scale_dtype, scale_offset, device)
+                if self.owner and dummy:
+                    ctypes.memset(self.mapping.allocation.host_ptr, 0, scale_offset)
+                    if self.scales is not None:
+                        scale_rows, scale_width = self.scales.shape
+                        chunk = torch.full(
+                            (min(scale_rows, DUMMY_SCALE_CHUNK_ROWS), scale_width),
+                            1.0,
+                            dtype=self.scales.dtype,
+                            device="cpu",
+                        )
+                        for start in range(0, scale_rows, DUMMY_SCALE_CHUNK_ROWS):
+                            stop = min(start + DUMMY_SCALE_CHUNK_ROWS, scale_rows)
+                            self.scales.publish(start, chunk[: stop - start])
             except Exception as exc:  # noqa: BLE001 - propagate to all ranks
                 error = f"{type(exc).__name__}: {exc}"
         errors = [None] * group.world_size

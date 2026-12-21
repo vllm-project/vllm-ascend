@@ -2,6 +2,8 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
 import torch
+from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+from vllm.model_executor.layers.quantization.utils.quant_utils import kInt8DynamicTokenSym
 
 from tests.ut.base import TestBase
 from tests.ut.quantization.conftest_quantization import (
@@ -64,6 +66,26 @@ class TestAscendW8A8DynamicLinearMethod(TestBase):
         self.assertEqual(layer.weight_scale.data.shape, (256,))
         self.assertEqual(layer.weight_offset.data.shape, (256,))
         self.assertEqual(layer.weight.data.shape, (256, 128))
+
+    @patch("torch_npu.npu_quant_matmul")
+    @patch("torch_npu.npu_dynamic_quant")
+    def test_apply_consumes_quantized_activation(self, mock_dyn_quant, mock_matmul):
+        layer = SimpleNamespace(
+            weight=torch.zeros(128, 256, dtype=torch.int8),
+            weight_scale=torch.zeros(256, dtype=torch.float32),
+        )
+        qa = QuantizedActivation(
+            data=torch.zeros(32, 128, dtype=torch.int8),
+            scale=torch.zeros(32, 1, dtype=torch.float32),
+            orig_dtype=torch.bfloat16,
+            orig_shape=torch.Size((32, 128)),
+            quant_key=kInt8DynamicTokenSym,
+        )
+        mock_matmul.return_value = torch.zeros(32, 256, dtype=torch.bfloat16)
+        self.method.apply(layer, qa)
+
+        mock_dyn_quant.assert_not_called()
+        self.assertEqual(mock_matmul.call_args.kwargs["pertoken_scale"].numel(), 32)
 
 
 class TestAscendW8A8FusedMoEEplbWeights(TestBase):

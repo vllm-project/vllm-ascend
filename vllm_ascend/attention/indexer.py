@@ -15,18 +15,18 @@ from vllm.distributed import get_dcp_group, get_pcp_group
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.models.deepseek_v2 import DeepseekV32IndexerCache
 from vllm.triton_utils import HAS_TRITON
-from vllm.utils.math_utils import round_up
 from vllm.utils.platform_utils import is_pin_memory_available
-from vllm.utils.torch_utils import get_dtype_size, kv_cache_dtype_str_to_dtype
+from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionCGSupport,
     AttentionMetadataBuilder,
-    CommonAttentionMetadata,
     max_decode_query_len,
 )
 from vllm.v1.attention.ops.pcp import _gather_prefill_cache_inputs  # type: ignore[import-not-found]
-from vllm.v1.kv_cache_interface import AttentionSpec
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayerConfig, KVCacheSpec
+from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.utils import CpuGpuBuffer
 from vllm.v1.worker.utils import select_common_block_size
 
@@ -48,9 +48,11 @@ from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
 )
 from vllm_ascend.attention.context_parallel.sharded_indexer import use_local_topk_output
 from vllm_ascend.attention.utils import (
+    AscendCommonAttentionMetadata,
+    KVCacheRuntimeShapes,
+    RuntimeComponentShape,
     has_requests_to_run_as_prefill,
     split_decodes_and_prefills,
-    uses_pcp_sharded_layout,
 )
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.device.device_op import DeviceOperator
@@ -224,7 +226,7 @@ class AscendSFAIndexerMetadata:
     # independently computed decode-token count.
     num_decode_tokens: int = 0
     # Resolved by the builder; execution must not infer layout from tensor sizes.
-    uses_pcp_sharded_layout: bool = False
+    pcp_partitioned: bool = False
     # Optional selection supplied by the owning attention implementation.
     # Projection, rope and cache writes continue to use this backend.
     # The selector receives ``(q_li, weights, indexer, metadata, q_li_scale)``;
@@ -268,6 +270,10 @@ class AscendSFAIndexerCache(DeepseekV32IndexerCache):
         # mypy --follow-imports skip cannot see the upstream dataclass fields.
         return replace(self.cache_spec, block_size=vllm_config.cache_config.block_size)  # type: ignore[call-arg]
 
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig | None:
+        spec = self.get_kv_cache_spec(vllm_config)
+        return None if spec is None else FullAttentionManager.layer_config(spec)
+
     def get_attn_backend(self):
         return self.backend_cls
 
@@ -303,6 +309,34 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
 
     accept_output_buffer: bool = True
 
+    @classmethod
+    def uses_contiguous_cache_components(cls, spec: KVCacheSpec | None = None) -> bool:
+        # Keep K and scale as contiguous component planes within each layer slice so
+        # A3/A5 indexer ops and all symmetric/asymmetric PD connectors share one layout.
+        del spec
+        return True
+
+    # Keep AttentionBackend.supported_kv_cache_layouts() as None because
+    # AscendHiSparseIndexerBackend inherits from this class for HiSparse (BLHNC)
+    # and SFA indexers coexist with heterogeneous DCP and KpoolTail (BLHNC).
+    @staticmethod
+    def get_runtime_shapes_and_dtypes(
+        spec: AscendSFAIndexerCacheSpec,
+        num_blocks: int,
+        layout: KVCacheLayout = KVCacheLayout.LBNHC,
+        kernel_block_size: int | None = None,
+    ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
+        """Describe typed SFA indexer components in physical [B, N, H, ...] order."""
+        del layout
+        tokens = kernel_block_size or spec.block_size
+        blocks = num_blocks * spec.sfa_dcp_replicated_indexer_size * (spec.block_size // tokens)
+        prefix = (blocks, tokens, spec.num_kv_heads)
+        key_shape: RuntimeComponentShape = (*prefix, spec.head_size)
+        if not spec.scale_dim:
+            return (key_shape,), (spec.dtype,)
+        scale_shape = (*prefix, spec.scale_dim // 2, 2) if spec.cache_sparse_li_c4 else (*prefix, spec.scale_dim)
+        return (key_shape, scale_shape), (spec.dtype, spec.scale_dtype)
+
     # Bare annotations only: the buffers themselves are registered per instance
     # in ``__init__`` and stay ``None`` until ``process_weights_after_loading``
     # fills them. A class-level ``= None`` default would shadow the registered
@@ -335,41 +369,6 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
     @staticmethod
     def get_name() -> str:
         return "ASCEND_SFA_INDEXER"
-
-    @staticmethod
-    def prepare_layerwise_cache_view(
-        raw_cache: torch.Tensor,
-        spec: AscendSFAIndexerCacheSpec,
-        layer: AscendSFAIndexerCache,
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        """Expose the native K and scale layout from a shared offload slot.
-
-        Without offload, allocation already provides separate K and scale
-        views. Before the first KV write, slice the shared slot into the same
-        two views, with all N K blocks followed by all N scale blocks.
-
-            | K B0 ... K B(N-1) | optional padding | scale B0 ... scale B(N-1) |
-            ^                   ^                  ^
-            0                   k_bytes            scale_offset
-
-        Padding aligns the start of the scale view to its dtype. Both views
-        share the slot's storage. Indexers without scales use one K view.
-        """
-        if not spec.scale_dim:
-            return raw_cache
-        num_blocks, remainder = divmod(raw_cache.numel(), spec.page_size_bytes)
-        assert remainder == 0
-        num_rows = num_blocks * spec.block_size * spec.num_kv_heads * spec.sfa_dcp_replicated_indexer_size
-        k_bytes = num_rows * spec.head_size * get_dtype_size(spec.dtype)
-        scale_elem_size = get_dtype_size(spec.scale_dtype)
-        scale_offset = round_up(k_bytes, scale_elem_size)
-        required_bytes = scale_offset + num_rows * spec.scale_dim * scale_elem_size
-        if required_bytes > raw_cache.numel():
-            raise ValueError(
-                f"Indexer KV cache for {layer.prefix} requires {required_bytes} bytes "
-                f"for aligned K/scale views, got {raw_cache.numel()} bytes."
-            )
-        return raw_cache[:k_bytes], raw_cache[scale_offset:required_bytes]
 
     @staticmethod
     def get_builder_cls():
@@ -412,11 +411,12 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         self.qk_rope_head_dim = getattr(getattr(vllm_indexer, "config", None), "index_rope_dim", qk_rope_head_dim)
         vllm_indexer.topk_indices_buffer = None  # delete topk_indices_buffer
 
+        vllm_config = get_current_vllm_config()
         self.enable_sparse_li_c8 = get_ascend_config().is_sparse_li_c8_layer(self.k_cache.prefix)
         if self.enable_sparse_li_c8:
             self.c8_k_cache_dtype = kv_cache_dtype_str_to_dtype(
-                get_current_vllm_config().attention_config.indexer_kv_dtype,
-                get_current_vllm_config().model_config,
+                vllm_config.attention_config.indexer_kv_dtype,
+                vllm_config.model_config,
             )
             if self.c8_k_cache_dtype == torch.float8_e4m3fn:
                 self.c8_k_scale_cache_dtype = torch.float32
@@ -428,34 +428,35 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             self.c4_k_cache_dtype, self.c4_k_scale_cache_dtype = torch.uint8, torch.float8_e8m0fnu
             self.c4_k_op_dtype = torch_npu.float4_e2m1fn_x2
 
-        vllm_config = get_current_vllm_config()
-        spec = self._build_cache_spec(self.k_cache.get_kv_cache_spec(vllm_config), vllm_config)
+        config = self.k_cache.get_kv_cache_config(vllm_config)
+        assert config is not None
+        source = config.spec
+        spec = self._build_cache_spec(source, vllm_config)
         # TODO: Make upstream DeepseekV32IndexerCache a PluggableLayer so the
         # Ascend cache layer can be selected directly and create its backend,
         # instead of the backend replacing an already-created cache layer.
         self.k_cache = AscendSFAIndexerCache(self.k_cache, spec, backend_cls=type(self))
         vllm_indexer.k_cache = self.k_cache
 
-        model_type = get_current_vllm_config().model_config.hf_config.model_type
+        model_type = vllm_config.model_config.hf_config.model_type
         self.is_rope_neox_style = model_type not in ["glm_moe_dsa"]
         self.use_torch_npu_lightning_indexer = model_type in ["glm_moe_dsa", "kimi_k31"]
 
-        # Cache-write gathers for parallel layouts: PCP all-gathers every
-        # non-replicated token across the CP group. Base layout is a no-op.
-        parallel_config = get_current_vllm_config().parallel_config
-        self.use_pcp = parallel_config.prefill_context_parallel_size > 1
-        self._is_pcp_decode_sharded = parallel_config.pcp_shard_decode_requests
+        # Match the builder's physical PCP setting even for replicated drafts.
+        # Step metadata decides whether to gather or trim to the live cache rows.
+        self.pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
+        self._is_pcp_decode_sharded = vllm_config.parallel_config.pcp_shard_decode_requests
         self._use_fused_cache_store = (
             type(self) is AscendSFAIndexerBackend
-            and not self.use_pcp  # Keep PCP cache gathering and slot remapping on the existing path.
+            and self.pcp_size == 1  # Keep PCP cache gathering and slot remapping on the existing path.
             and self.enable_sparse_li_c8
             and self.c8_k_cache_dtype == torch.int8  # INT8 config uses FP16 scales; C8 may also be FP8.
             and self.head_dim & (self.head_dim - 1) == 0  # Full-row tl.arange requires a power-of-two width.
         )
-        self._pcp_active = self.use_pcp
         self._sharded_dcp = enable_sfa_dcp_sharded_indexer()
         self._local_topk = False
-        self._dcp_interleave = parallel_config.cp_kv_cache_interleave_size
+        # Keep the config reference so the indexer sees the interleave resolved by EngineCore.
+        self._parallel_config = vllm_config.parallel_config
         if self._sharded_dcp:
             from vllm_ascend.attention.context_parallel.sharded_indexer import MAX_EXACT_FLOAT32_INTEGER
 
@@ -465,9 +466,9 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 False,
                 turboquant=get_ascend_config().enable_sparse_sfa_turboquant,
             )
-            if get_current_vllm_config().model_config.max_model_len > MAX_EXACT_FLOAT32_INTEGER:
+            if vllm_config.model_config.max_model_len > MAX_EXACT_FLOAT32_INTEGER:
                 raise ValueError("Sharded QLI's AiCore ID comparator supports at most 2**24 tokens.")
-            text_config = get_current_vllm_config().model_config.hf_text_config
+            text_config = vllm_config.model_config.hf_text_config
             expected_heads = getattr(text_config, "index_n_heads", getattr(text_config, "index_num_heads", self.n_head))
             if self.n_head != expected_heads:
                 raise ValueError("Sharded QLI requires complete replicated indexer heads on every DCP rank.")
@@ -480,7 +481,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         # its device storage is discarded and remapped empty.
         self.register_buffer("q_hadamard", None, persistent=False)
         self.register_buffer("k_hadamard", None, persistent=False)
-        hf_config = get_current_vllm_config().model_config.hf_config
+        hf_config = vllm_config.model_config.hf_config
         self._is_kimi_k31 = hf_config.model_type == "kimi_k31" or getattr(type(hf_config), "is_kimi_k31", False)
         self._q_stream: torch.npu.Stream | None = None
         self._fused_k_cache: Callable[..., None] | None = None
@@ -585,7 +586,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         if (
             not HAS_TRITON
             or self._fused_k_cache is not indexer_quant_cache_int8
-            or self._pcp_active
+            or self.pcp_size > 1
             or len(self.k_cache.kv_cache) != 2
         ):
             return
@@ -594,7 +595,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
     def _can_fuse_k_cache(self, hidden_states: torch.Tensor) -> bool:
         if (
             getattr(self, "_fused_k_cache", None) is None
-            or self._pcp_active
+            or self.pcp_size > 1
             or hidden_states.dtype != torch.bfloat16
             or hidden_states.shape[0] == 0
             or len(self.k_cache.kv_cache) != 2
@@ -673,6 +674,52 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         require the builder's matching ``cache_scatter_indices``.
         """
         indexer_k_cache = self.k_cache.kv_cache[INDEXER_K_CACHE_SLOT]
+        # TODO: Remove this workaround once A5 scatter_nd_update fixes its SIMD
+        # stride-buffer dtype mismatch for INT32 indices with INT64 offsets.
+        if self.enable_sparse_li_c8:
+            indexer_scale_cache = self.k_cache.kv_cache[INDEXER_SCALE_CACHE_SLOT]
+            rows = slot_mapping.numel()
+            # Keep native quantization and the existing PCP gather order. The
+            # CANN's generic scatter can misaddress views of a large shared
+            # bank, including byte views. Address each cache pointer/stride
+            # directly without its full-backing contiguous/view copy.
+            if (
+                HAS_TRITON
+                and k_li.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
+                and indexer_k_cache.dtype == k_li.dtype
+                and k_li_scale is not None
+                and k_li_scale.dtype == indexer_scale_cache.dtype == torch.float32
+                and indexer_k_cache.ndim == indexer_scale_cache.ndim == 4
+                and indexer_k_cache.shape[2] == 1
+                and indexer_scale_cache.shape[:3] == indexer_k_cache.shape[:3]
+                and indexer_scale_cache.shape[-1] == 1
+                and indexer_k_cache.shape[-1] > 0
+                and indexer_k_cache.shape[-1] & (indexer_k_cache.shape[-1] - 1) == 0
+                and indexer_k_cache.stride(-1) == 1
+                and indexer_k_cache.stride(1) == indexer_k_cache.shape[-1]
+                and indexer_scale_cache.stride(1) == 1
+                and indexer_k_cache.stride(0) >= indexer_k_cache.shape[1] * indexer_k_cache.shape[-1]
+                and indexer_scale_cache.stride(0) >= indexer_scale_cache.shape[1]
+                and not indexer_k_cache.is_contiguous()
+                and k_li.is_contiguous()
+                and k_li_scale.is_contiguous()
+                and slot_mapping.is_contiguous()
+                and k_li.shape[-1] == indexer_k_cache.shape[-1]
+                and k_li.numel() == rows * indexer_k_cache.shape[-1]
+                and k_li_scale.numel() == rows
+            ):
+                if rows:
+                    store_indexer_key_scale(
+                        k_li.view(torch.uint8),
+                        k_li_scale,
+                        slot_mapping,
+                        indexer_k_cache.view(torch.uint8),
+                        indexer_scale_cache,
+                        block_size=indexer_k_cache.shape[1],
+                        key_block_stride=indexer_k_cache.stride(0),
+                        scale_block_stride=indexer_scale_cache.stride(0),
+                    )
+                return
         # float4_e2m1fn_x2 / float8_e8m0fnu are not supported by the scatter
         # kernel; view as uint8 (same 1-byte layout) for the cache write.
         if k_li.dtype == torch_npu.float4_e2m1fn_x2:
@@ -774,36 +821,87 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         k_li: torch.Tensor,
         k_li_scale: torch.Tensor | None,
         indexer_metadata: AscendSFAIndexerMetadata,
-    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
+    ) -> (
+        tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]
+        | Callable[[], tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]]
+    ):
         """Parallel-layout transforms applied to the k path output between
         ``forward_k`` and the cache write. Identity in the base layout; PCP
         all-gathers the prefill region across the CP group (reordering the
-        slot mapping to the gathered layout)."""
+        slot mapping to the gathered layout). An async PCP gather returns a
+        ``finish()`` closure so the caller can overlap compute before waiting."""
         slot_mapping = indexer_metadata.slot_mapping
-        if self.use_pcp:
-            tensors = (k_li,) if k_li_scale is None else (k_li, k_li_scale)
-            tensor_dtypes = tuple(tensor.dtype for tensor in tensors)
-            if self.enable_sparse_li_c4:
-                # HCCL and the replicated-prefix concatenation do not support
-                # packed FP4 / E8M0. Gather their one-byte storage unchanged.
-                tensors = tuple(tensor.view(torch.uint8) for tensor in tensors)
-            num_replicated_tokens = get_pcp_num_replicated_tokens(
-                indexer_metadata.num_decode_tokens, self._is_pcp_decode_sharded
+        if not indexer_metadata.pcp_partitioned:
+            if self.pcp_size == 1:
+                return k_li, k_li_scale, slot_mapping
+            # Replicated drafts on PCP workers only write the live prefix.
+            num_tokens = indexer_metadata.num_actual_tokens
+            return (
+                k_li[:num_tokens],
+                k_li_scale[:num_tokens] if k_li_scale is not None else None,
+                slot_mapping[:num_tokens],
             )
-            if not indexer_metadata.uses_pcp_sharded_layout:
-                # An unexpanded slot mapping (e.g. a replicated draft decode)
-                # means every rank holds the same tokens: write them locally.
-                num_replicated_tokens = indexer_metadata.num_actual_tokens
-            gathered_tensors, slot_mapping = _gather_prefill_cache_inputs(tensors, slot_mapping, num_replicated_tokens)
-            if self.enable_sparse_li_c4:
-                gathered_tensors = tuple(tensor.view(dtype) for tensor, dtype in zip(gathered_tensors, tensor_dtypes))
-            k_li = gathered_tensors[0]
-            assert slot_mapping.numel() == k_li.shape[0], (
-                "PCP indexer cache write requires one slot per gathered token: "
-                f"tokens={k_li.shape[0]}, slots={slot_mapping.numel()}."
-            )
-            if k_li_scale is not None:
-                k_li_scale = gathered_tensors[1]
+
+        tensors = (k_li,) if k_li_scale is None else (k_li, k_li_scale)
+        tensor_dtypes = tuple(tensor.dtype for tensor in tensors)
+        if self.enable_sparse_li_c4:
+            # HCCL and the replicated-prefix concatenation do not support
+            # packed FP4 / E8M0. Gather their one-byte storage unchanged.
+            tensors = tuple(tensor.view(torch.uint8) for tensor in tensors)
+        num_replicated_tokens = get_pcp_num_replicated_tokens(
+            indexer_metadata.num_decode_tokens, self._is_pcp_decode_sharded
+        )
+        local_rows = tensors[0].shape[0]
+        # Without a replicated decode prefix (pure prefill or sharded PCP batches),
+        # gather all local rows asynchronously and let forward() overlap Q compute.
+        if num_replicated_tokens == 0 and local_rows > 0 and slot_mapping.shape[0] > local_rows:
+            group = get_pcp_group()
+            if group.world_size > 1:
+                assert all(tensor.shape[0] == local_rows for tensor in tensors)
+                # Gather FP8 as uint8 so HCCL preserves raw bit patterns.
+                wire_tensors = tensors if self.enable_sparse_li_c4 else tuple(as_byte_view(t) for t in tensors)
+                sends = tuple(tensor.contiguous() for tensor in wire_tensors)
+                pending = []
+                try:
+                    # All PCP ranks submit the same collectives regardless of local Q work.
+                    for send in sends:
+                        pending.append(all_gather_async(send, group))
+                except BaseException:
+                    for _, work in pending:
+                        if work is not None:
+                            work.wait()
+                    raise
+
+                def finish() -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
+                    # Keep sends alive until the waits have been submitted.
+                    _ = sends
+                    for _, work in pending:
+                        if work is not None:
+                            work.wait()
+                    gathered_tensors = tuple(
+                        gathered.view(dtype) for (gathered, _), dtype in zip(pending, tensor_dtypes)
+                    )
+                    gathered_slots = slot_mapping[: group.world_size * local_rows]
+                    gathered_k = gathered_tensors[0]
+                    assert gathered_slots.numel() == gathered_k.shape[0], (
+                        "PCP indexer cache write requires one slot per gathered token: "
+                        f"tokens={gathered_k.shape[0]}, slots={gathered_slots.numel()}."
+                    )
+                    gathered_scale = gathered_tensors[1] if k_li_scale is not None else None
+                    return gathered_k, gathered_scale, gathered_slots
+
+                return finish
+
+        gathered_tensors, slot_mapping = _gather_prefill_cache_inputs(tensors, slot_mapping, num_replicated_tokens)
+        if self.enable_sparse_li_c4:
+            gathered_tensors = tuple(tensor.view(dtype) for tensor, dtype in zip(gathered_tensors, tensor_dtypes))
+        k_li = gathered_tensors[0]
+        assert slot_mapping.numel() == k_li.shape[0], (
+            "PCP indexer cache write requires one slot per gathered token: "
+            f"tokens={k_li.shape[0]}, slots={slot_mapping.numel()}."
+        )
+        if k_li_scale is not None:
+            k_li_scale = gathered_tensors[1]
         return k_li, k_li_scale, slot_mapping
 
     def _get_local_qli_inputs(
@@ -854,7 +952,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                     global_seq_lens=indexer_metadata.seq_lens,
                     cp_world=group.world_size,
                     cp_rank=group.rank_in_group,
-                    cp_interleave=self._dcp_interleave,
+                    cp_interleave=self._parallel_config.cp_kv_cache_interleave_size,
                 )
             metadata = DeviceOperator.build_indexer_local_metadata(
                 cu_seqlens_q,
@@ -1038,7 +1136,30 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             k_li, k_li_scale, indexer_weights = self.forward_k(k_hidden_states, cos, sin, defer_scale_cast=True)
         else:
             k_li, k_li_scale, indexer_weights = self.forward_k(k_hidden_states, cos, sin)
-        k_li, k_li_scale, slot_mapping = self._gather_cache_inputs(k_li, k_li_scale, indexer_metadata)
+        weights = indexer_weights
+        need_weights = hidden_states is not k_hidden_states
+        cache_inputs = self._gather_cache_inputs(k_li, k_li_scale, indexer_metadata)
+        if callable(cache_inputs):
+            try:
+                # Overlap Q/weight projections with the PCP gather unless Q was already
+                # computed (_forward_qk) or reserved for the larger DCP history gather.
+                if (
+                    q_result is None
+                    and compute_topk
+                    and indexer_metadata.num_actual_tokens > 0
+                    and indexer_metadata.kv_gather_block_ids is None
+                ):
+                    if need_weights:
+                        assert self.wk_weights_proj is not None
+                        kw, _ = self.wk_weights_proj(hidden_states)
+                        weights = kw[:, self.head_dim :]
+                        need_weights = False
+                    assert self.wq_b is not None
+                    q_result = self._forward_q(hidden_states, q_c, cos, sin)
+            finally:
+                k_li, k_li_scale, slot_mapping = cache_inputs()
+        else:
+            k_li, k_li_scale, slot_mapping = cache_inputs
         if fuse_cache:
             int8_cache = self.c8_k_cache_dtype == torch.int8
             slots = slot_mapping.view(-1)
@@ -1082,12 +1203,9 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             assert indexer_metadata.actual_seq_lengths_query is not None
             assert indexer_metadata.actual_seq_lengths_key is not None
 
-            if hidden_states is k_hidden_states:
-                # The k path already ran wk_weights_proj on these hidden states
-                # (SFA hands both stages the same tensor); reuse its weights tail
-                # instead of duplicating the GEMM.
-                weights = indexer_weights
-            else:
+            if need_weights:
+                # The k path ran wk_weights_proj on a different tensor
+                # (e.g. PROLOG_V3); compute weights for hidden_states now.
                 kw, _ = self.wk_weights_proj(hidden_states)
                 weights = kw[:, self.head_dim :]
 
@@ -1155,7 +1273,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                     global_seq_lens=indexer_metadata.seq_lens,
                     cp_world=get_dcp_group().world_size,
                     cp_rank=get_dcp_group().rank_in_group,
-                    cp_interleave=self._dcp_interleave,
+                    cp_interleave=self._parallel_config.cp_kv_cache_interleave_size,
                     initialize_outputs=pack_visible_lengths is None,
                     qli_metadata=qli_metadata,
                     topk=self.topk_tokens,
@@ -1180,7 +1298,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 scores,
                 get_dcp_group(),
                 self.topk_tokens,
-                self._dcp_interleave,
+                self._parallel_config.cp_kv_cache_interleave_size,
                 return_local=self._local_topk,
                 visible_lengths=pack_visible_lengths,
             )
@@ -1266,7 +1384,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         if speculative_config is not None:
             self.decode_threshold += speculative_config.num_speculative_tokens
 
-        self.use_pcp = vllm_config.parallel_config.prefill_context_parallel_size > 1
+        self.pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
         self._is_pcp_decode_sharded = vllm_config.parallel_config.pcp_shard_decode_requests
         self._group_metadata_buffers: dict[
             object,
@@ -1284,11 +1402,10 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         self._max_num_reqs = get_cp_max_num_reqs(vllm_config)
         max_num_input_tokens = scheduler_config.max_num_batched_tokens
         self._rope_capacity = max_num_input_tokens
-        pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
-        self._dcp_slot_capacity = max_num_input_tokens * pcp_size
+        self._dcp_slot_capacity = max_num_input_tokens * self.pcp_size
         tp_size = vllm_config.parallel_config.tensor_parallel_size
         self._slot_capacity = max(
-            max_num_input_tokens * pcp_size,
+            max_num_input_tokens * self.pcp_size,
             _round_up(max_num_input_tokens, tp_size),
         )
 
@@ -1303,7 +1420,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             QLIMetadataBuffers(qli_config, self._max_num_reqs) if qli_config is not None else None
         )
         self.use_dcp = enable_sfa_dcp_replicated_indexer(vllm_config) and not self.use_sharded_dcp
-        if not (self.use_dcp or (self.use_sharded_dcp and self.use_pcp)):
+        if not (self.use_dcp or (self.use_sharded_dcp and self.pcp_size > 1)):
             return
 
         self.dcp_size = vllm_config.parallel_config.decode_context_parallel_size
@@ -1330,16 +1447,8 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             dtype=torch.int32,
             device=device,
         )
-        if self.use_sharded_dcp:
-            group = get_dcp_group()
-            collective_ranks = sorted(group.ranks)
-            self.dcp_collective_rank_order = torch.tensor(
-                [collective_ranks.index(rank) for rank in group.ranks], dtype=torch.int32, device=device
-            )
-        if self.use_pcp:
-            self._pcp_indexer_slot_capacity = (
-                max_num_input_tokens * vllm_config.parallel_config.prefill_context_parallel_size
-            )
+        if self.pcp_size > 1:
+            self._pcp_indexer_slot_capacity = max_num_input_tokens * self.pcp_size
 
     @classmethod
     def get_cudagraph_support(
@@ -1423,7 +1532,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
 
     def _build_slot_mapping_replicated_view(
         self,
-        common_attn_metadata: CommonAttentionMetadata,
+        common_attn_metadata: AscendCommonAttentionMetadata,
         block_table_replicated_view: torch.Tensor,
         buffer_key: object,
     ) -> torch.Tensor:
@@ -1446,11 +1555,13 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
 
     def _build_pcp_ordered_slot_mapping(
         self,
-        common_attn_metadata: CommonAttentionMetadata,
-        pcp_context: Any,
-        pcp_cache_group_idx: int,
+        common_attn_metadata: AscendCommonAttentionMetadata,
         buffer_key: object,
     ) -> torch.Tensor:
+        pcp_context = common_attn_metadata.pcp_context
+        pcp_cache_group_idx = common_attn_metadata.pcp_cache_group_idx
+        if pcp_cache_group_idx is None:
+            raise RuntimeError("PCP+DCP indexer metadata requires the PCP cache-group index.")
         global_common_attn_metadata = get_sfa_pcp_global_metadata(
             common_attn_metadata,
             pcp_context,
@@ -1484,21 +1595,14 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
 
     def _build_dcp_cache_metadata(
         self,
-        common_attn_metadata: CommonAttentionMetadata,
-        pcp_context: Any | None,
-        pcp_cache_group_idx: int | None,
+        common_attn_metadata: AscendCommonAttentionMetadata,
         buffer_key: object,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         pcp_slot_mapping = None
-        if self.use_pcp and pcp_context is not None and has_requests_to_run_as_prefill(pcp_context.global_batch):
-            if pcp_cache_group_idx is None:
-                raise RuntimeError("PCP+DCP indexer metadata requires the PCP cache-group index.")
-            pcp_slot_mapping = self._build_pcp_ordered_slot_mapping(
-                common_attn_metadata,
-                pcp_context,
-                pcp_cache_group_idx,
-                buffer_key,
-            )
+        if common_attn_metadata.pcp_partitioned:
+            assert common_attn_metadata.pcp_context is not None
+            if has_requests_to_run_as_prefill(common_attn_metadata.pcp_context.global_batch):
+                pcp_slot_mapping = self._build_pcp_ordered_slot_mapping(common_attn_metadata, buffer_key)
 
         num_reqs = common_attn_metadata.num_reqs
         dcp_block_table = get_sfa_dcp_local_block_table(
@@ -1610,7 +1714,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
     def build(
         self,
         common_prefix_len: int,
-        common_attn_metadata: CommonAttentionMetadata,
+        common_attn_metadata: AscendCommonAttentionMetadata,
         fast_build: bool = False,
         **kwargs,
     ) -> AscendSFAIndexerMetadata:
@@ -1622,14 +1726,12 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             # Speculative decoding prepares multiple step metadata objects
             # up front, so each step still needs independent RoPE storage.
             copy_rope=self.speculative_config is not None,
-            pcp_context=common_attn_metadata.pcp_context,
-            pcp_cache_group_idx=common_attn_metadata.pcp_cache_group_idx,
             **kwargs,
         )
 
     def build_for_drafting(
         self,
-        common_attn_metadata: CommonAttentionMetadata,
+        common_attn_metadata: AscendCommonAttentionMetadata,
         draft_index: int,
         fast_build: bool = False,
         **kwargs,
@@ -1644,7 +1746,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
 
     def build_for_graph_capture(
         self,
-        common_attn_metadata: CommonAttentionMetadata,
+        common_attn_metadata: AscendCommonAttentionMetadata,
         attn_state: Any = None,
         **kwargs,
     ) -> AscendSFAIndexerMetadata:
@@ -1659,7 +1761,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         )
 
     @staticmethod
-    def _metadata_buffer_key(common_attn_metadata: CommonAttentionMetadata) -> tuple[str, int]:
+    def _metadata_buffer_key(common_attn_metadata: AscendCommonAttentionMetadata) -> tuple[str, int]:
         # The proposer uses one persistent slot-mapping tensor per logical
         # draft step. Key every mutable derived buffer by that address so
         # graph capture and runtime rebuild update the exact same storage.
@@ -1691,24 +1793,23 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         num_input_tokens: int,
         num_actual_tokens: int,
         num_decode_tokens: int,
-        is_pcp_sharded: bool,
+        pcp_partitioned: bool,
         buffer_key: object,
     ) -> torch.Tensor:
         slots = slot_mapping
-        if self.use_pcp:
+        if self.pcp_size > 1 and not pcp_partitioned:
+            slots = slots[:num_actual_tokens]
+        elif pcp_partitioned:
             # Match _gather_cache_inputs / _gather_prefill_cache_inputs without
             # gathering data: replicated decodes occur once, followed by each
             # rank's prefill rows. PCP-only sharded decode gathers all rows.
             replicated = get_pcp_num_replicated_tokens(num_decode_tokens, self._is_pcp_decode_sharded)
-            if not is_pcp_sharded:
-                replicated = num_actual_tokens
             if slots.shape[0] <= num_input_tokens or replicated == num_input_tokens:
                 slots = slots[:replicated]
             else:
-                pcp_size = self.vllm_config.parallel_config.prefill_context_parallel_size
-                slots = slots[: pcp_size * num_input_tokens]
+                slots = slots[: self.pcp_size * num_input_tokens]
                 if replicated:
-                    rank_slots = slots.view(pcp_size, num_input_tokens)
+                    rank_slots = slots.view(self.pcp_size, num_input_tokens)
                     slots = torch.cat((rank_slots[0, :replicated], rank_slots[:, replicated:].flatten()))
         slots = slots.view(-1)
         if slots.numel() > self._slot_capacity:
@@ -1731,7 +1832,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
 
     def _build(
         self,
-        common_attn_metadata: CommonAttentionMetadata,
+        common_attn_metadata: AscendCommonAttentionMetadata,
         buffer_key: object,
         use_cached_rope: bool,
         copy_rope: bool,
@@ -1739,16 +1840,12 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
     ) -> AscendSFAIndexerMetadata:
         num_reqs = common_attn_metadata.num_reqs
         num_input_tokens = common_attn_metadata.num_input_tokens
-        is_pcp_sharded = uses_pcp_sharded_layout(common_attn_metadata, self.use_pcp)
-        pcp_context = kwargs.get("pcp_context")
+        pcp_partitioned = common_attn_metadata.pcp_partitioned
+        # Build, drafting and graph capture must use the same cache-group
+        # view that selected the layout, including ranks with no local tokens.
         if self.use_dcp:
-            block_table, slot_mapping = self._build_dcp_cache_metadata(
-                common_attn_metadata,
-                pcp_context,
-                kwargs.get("pcp_cache_group_idx"),
-                buffer_key,
-            )
-        elif is_pcp_sharded:
+            block_table, slot_mapping = self._build_dcp_cache_metadata(common_attn_metadata, buffer_key)
+        elif pcp_partitioned:
             # PCP writes cover the gathered prefill region too, which
             # requires the full slot mapping.
             slot_mapping = common_attn_metadata.slot_mapping
@@ -1771,8 +1868,9 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         local_visible = None
         qli_dcp_args = None
         kv_gather_block_ids = None
+        pcp_context = common_attn_metadata.pcp_context if pcp_partitioned else None
         if self.use_sharded_dcp and pcp_context is not None and bool(pcp_context.global_batch.is_prefilling_np.any()):
-            group_idx = kwargs.get("pcp_cache_group_idx")
+            group_idx = common_attn_metadata.pcp_cache_group_idx
             if group_idx is None:
                 raise RuntimeError("PCP+DCP indexer metadata requires the PCP cache-group index.")
             global_table = get_sfa_dcp_local_block_table(
@@ -1785,7 +1883,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             kv_gather_block_ids, block_table = build_sfa_dcp_compact_kv_metadata(
                 block_table,
                 self.replicated_col_idx_buf,
-                self.dcp_collective_rank_order,
+                self.dcp_size,
                 self.kernel_block_size,
                 self.vllm_config.parallel_config.cp_kv_cache_interleave_size,
                 global_dcp_block_table=global_table,
@@ -1845,7 +1943,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             )
 
         num_decode_tokens = 0
-        if is_pcp_sharded or self.use_dcp:
+        if pcp_partitioned or self.use_dcp:
             # PCP's gather and native DCP's fused store need the decode boundary.
             _, _, num_decode_tokens, _ = split_decodes_and_prefills(
                 common_attn_metadata,
@@ -1870,13 +1968,13 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
                 num_input_tokens,
                 common_attn_metadata.num_actual_tokens,
                 num_decode_tokens,
-                is_pcp_sharded,
+                pcp_partitioned,
                 buffer_key,
             ),
             actual_seq_lengths_query=actual_seq_lengths_query,
             actual_seq_lengths_key=actual_seq_lengths_key,
             num_decode_tokens=num_decode_tokens,
-            uses_pcp_sharded_layout=is_pcp_sharded,
+            pcp_partitioned=pcp_partitioned,
             local_visible_lengths=local_visible,
             qli_dcp_args=qli_dcp_args,
             query_start_loc=query_start_loc,
@@ -1904,10 +2002,9 @@ class AscendHiSparseIndexerMetadataBuilder(AscendSFAIndexerMetadataBuilder):
         context = vllm_config.compilation_config.static_forward_context
         self._cache_layers = [context[name] for name in layer_names]
         self._physical_metadata_buffers: dict[object, tuple[torch.Tensor, torch.Tensor]] = {}
-        scheduler = vllm_config.scheduler_config
         max_capture = vllm_config.compilation_config.max_cudagraph_capture_size or 0
         self._table_capacity = (
-            max(scheduler.max_num_seqs, max_capture) + 1,
+            max(get_cp_max_num_reqs(vllm_config), max_capture + 1),
             _round_up(vllm_config.model_config.max_model_len, self.kernel_block_size) // self.kernel_block_size,
         )
 

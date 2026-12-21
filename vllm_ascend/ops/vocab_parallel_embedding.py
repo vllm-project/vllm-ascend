@@ -16,6 +16,7 @@
 #
 
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum, auto
 from math import lcm
@@ -24,10 +25,11 @@ import torch
 import torch.distributed as dist
 from torch import nn
 from torch.nn.parameter import Parameter
-from vllm.config import get_current_vllm_config, get_current_vllm_config_or_none
+from vllm.config import get_current_vllm_config
 from vllm.distributed import divide
 from vllm.distributed.parallel_state import get_pcp_group, get_tp_group
 from vllm.forward_context import is_forward_context_available
+from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization.base_config import (
     QuantizationConfig,
@@ -208,24 +210,8 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
         prefix: str = "",
         *,
         disable_tp: bool = False,
-        is_token_embedding: bool = False,
+        quant_method: QuantizeMethodBase | None = None,
     ):
-        config = get_current_vllm_config_or_none()
-        parallel = config.parallel_config if config is not None else None
-        if not isinstance(self, ParallelLMHead) and getattr(parallel, "embedding_tensor_parallel_size", 1) > 1:
-            super().__init__(
-                num_embeddings,
-                embedding_dim,
-                params_dtype,
-                org_num_embeddings,
-                padding_size,
-                quant_config,
-                prefix,
-                disable_tp=disable_tp,
-                is_token_embedding=is_token_embedding,
-            )
-            self.parallel_mode = VocabParallelMode.REPLICATED if disable_tp else VocabParallelMode.STANDARD
-            return
         nn.Module.__init__(self)
         self.disable_tp = disable_tp
         self.embedding_tp_capacity: int | None = None
@@ -270,8 +256,7 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
             self.tp_size,
         )
         self.embedding_dim = embedding_dim
-        quant_method = None
-        if quant_config is not None:
+        if quant_method is None and quant_config is not None:
             quant_method = quant_config.get_quant_method(self, prefix=prefix)
         if quant_method is None:
             quant_method = UnquantizedEmbeddingMethod()
@@ -303,6 +288,11 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
             self.shard_indices.added_vocab_end_index - self.shard_indices.added_vocab_start_index
         )
 
+        self.input_size = self.input_size_per_partition = self.embedding_dim
+        self.output_size = self.num_embeddings_padded
+        self.output_size_per_partition = self.num_embeddings_per_partition
+        self.output_partition_sizes = [self.num_embeddings_per_partition]
+        self.prefix = prefix
         self.quant_method.create_weights(
             self,
             self.embedding_dim,
@@ -349,8 +339,6 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
         return input_, ~vocab_mask
 
     def forward(self, input_):
-        if hasattr(self, "vocab_exchange_group"):
-            return super().forward(input_)
         if self.token_exchange_group is not None:
             return self._forward_with_token_exchange(input_)
         return self._forward_standard(input_)
@@ -426,7 +414,12 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
             self.shard_indices.added_vocab_end_index,
         )
         output_parallel = self.quant_method.embedding(self, masked_input.long())
-        output_parallel.masked_fill_(input_mask.unsqueeze(-1), 0)
+        torch.where(
+            input_mask.unsqueeze(-1),
+            output_parallel.new_zeros(()),
+            output_parallel,
+            out=output_parallel,
+        )
         reduce_scatter_output = exchange_group.reduce_scatter(output_parallel, dim=0)
 
         # Preserve the caller's row count. In MM preparation this removes
@@ -484,23 +477,8 @@ class AscendParallelLMHead(ParallelLMHead):
         prefix: str = "",
         *,
         disable_tp: bool = False,
+        quant_method: QuantizeMethodBase | None = None,
     ):
-        config = get_current_vllm_config_or_none()
-        parallel = config.parallel_config if config is not None else None
-        if getattr(parallel, "lmhead_tensor_parallel_size", 1) > 1:
-            super().__init__(
-                num_embeddings,
-                embedding_dim,
-                bias,
-                params_dtype,
-                org_num_embeddings,
-                padding_size,
-                quant_config,
-                prefix,
-                disable_tp=disable_tp,
-            )
-            self.parallel_mode = VocabParallelMode.REPLICATED if disable_tp else VocabParallelMode.STANDARD
-            return
         AscendVocabParallelEmbedding.__init__(
             self,
             num_embeddings,
@@ -511,6 +489,7 @@ class AscendParallelLMHead(ParallelLMHead):
             quant_config,
             prefix,
             disable_tp=disable_tp,
+            quant_method=quant_method,
         )
         self.quant_config = quant_config
         if bias:
@@ -524,6 +503,24 @@ class AscendParallelLMHead(ParallelLMHead):
             )
         else:
             self.register_parameter("bias", None)
+
+
+def requires_draft_vocab_dp_sync(embedding: VocabParallelEmbedding, lm_head: ParallelLMHead) -> bool:
+    """Report whether the shared vocabulary modules need aligned draft rows."""
+    exchange_group = getattr(embedding, "token_exchange_group", None)
+    return (getattr(lm_head, "parallel_mode", None) is VocabParallelMode.FINE_GRAINED and lm_head.tp_size > 1) or (
+        exchange_group is not None and exchange_group.world_size > 1
+    )
+
+
+def supports_draft_vocab_dp_graph(embedding: VocabParallelEmbedding, lm_head: ParallelLMHead) -> bool:
+    """Check vocab communication for a TP-local draft graph across DP replicas."""
+    if lm_head.tp_size > 1 and getattr(lm_head, "parallel_mode", None) is not VocabParallelMode.FINE_GRAINED:
+        return False
+    if embedding.tp_size > 1 and getattr(embedding, "token_exchange_group", None) is None:
+        return False
+    reduce_group = getattr(embedding, "output_reduce_group", None)
+    return reduce_group is None or reduce_group.world_size <= 1
 
 
 def lmhead_all_to_all(
@@ -610,11 +607,39 @@ def gather_lm_head_outputs(
     return output
 
 
+def project_fp32_lm_head(
+    lm_head: ParallelLMHead,
+    hidden_states: torch.Tensor,
+    head_dtype: torch.dtype | None,
+) -> torch.Tensor | None:
+    """Project a BF16 vocabulary shard into FP32 without casting the weight."""
+    weight = lm_head.weight
+    if (
+        head_dtype != torch.float32
+        or hidden_states.device.type != "npu"
+        or hidden_states.dtype != torch.bfloat16
+        or hidden_states.ndim < 2
+        or hidden_states.numel() == 0
+        or not isinstance(lm_head.quant_method, (UnquantizedEmbeddingMethod, UnquantizedLinearMethod))
+        or weight.dtype != torch.bfloat16
+        or weight.device != hidden_states.device
+        or not weight.is_contiguous()
+    ):
+        return None
+
+    flat = hidden_states.reshape(-1, hidden_states.shape[-1])
+    logits = torch.mm(flat, weight.t(), out_dtype=torch.float32)
+    return logits.reshape(*hidden_states.shape[:-1], -1)
+
+
 class AscendLogitsProcessor(LogitsProcessor):
     """
     Register LogitsProcessor as a custom op for Ascend.
     Added the feature of lmheadTP in pure dp scenario
     """
+
+    # A draft may share the head weights while owning its projection policy.
+    projection_hook: Callable[[ParallelLMHead, torch.Tensor, torch.dtype | None], torch.Tensor | None] | None = None
 
     def _apply_head(
         self,
@@ -622,6 +647,17 @@ class AscendLogitsProcessor(LogitsProcessor):
         hidden_states: torch.Tensor,
         embedding_bias: torch.Tensor | None,
     ) -> torch.Tensor:
+        # A draft processor may project a local shard. Existing head-owned
+        # kernels expect the full vocabulary and only run with TP=1.
+        projection_hook = self.projection_hook
+        if projection_hook is None:
+            projection_hook = getattr(lm_head, "projection_hook", None)
+            if projection_hook is not None and lm_head.tp_size != 1:
+                projection_hook = None
+        if projection_hook is not None and embedding_bias is None:
+            logits = projection_hook(lm_head, hidden_states, self.head_dtype)
+            if logits is not None:
+                return logits
         return super()._apply_head(lm_head, hidden_states, embedding_bias)
 
     def _get_logits(
@@ -631,8 +667,6 @@ class AscendLogitsProcessor(LogitsProcessor):
         embedding_bias: torch.Tensor | None = None,
         skip_gather: bool = False,
     ) -> torch.Tensor | None:
-        if getattr(lm_head, "vocab_exchange_group", None) is not None:
-            return super()._get_logits(hidden_states, lm_head, embedding_bias, skip_gather)
         # vLLM #50465 added skip_gather; when set, upstream returns the
         # untruncated apply_head result for spec-decode/top-k callers.
         if skip_gather:

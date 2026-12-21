@@ -35,6 +35,7 @@ def _make_runner(max_num_reqs=8, decode_query_len=2, vocab=6):
     a bare MagicMock.
     """
     runner = object.__new__(NPUModelRunner)
+    runner.kv_block_zeroer = None
     runner.input_buffers = SimpleNamespace(dummy_num_tokens=None)
     runner.compilation_config = SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE)
     runner.vllm_config = MagicMock()
@@ -54,6 +55,7 @@ def _make_runner(max_num_reqs=8, decode_query_len=2, vocab=6):
     # states inherit these hooks, so mirror them on the bare CPU double.
     runner.model_state = SimpleNamespace(
         kvpp_is_dummy_run=False,
+        select_sample_hidden_states=lambda hidden, batch: hidden[batch.logits_indices],
         compute_sample_logits=lambda hidden: runner.model.compute_logits(hidden),
         dummy_sampler_run=lambda *args, **kwargs: False,
     )
@@ -64,6 +66,7 @@ def _make_runner(max_num_reqs=8, decode_query_len=2, vocab=6):
     runner.sampler = create_autospec(Sampler, instance=True)
     runner.rejection_sampler = create_autospec(RejectionSampler, instance=True)
     runner.speculator = MagicMock()
+    runner.masked_token_ids = None
     # vLLM #50465 added batch-sharded sampling to GPUModelRunner.sample().
     # The production initializer always defines this field; mirror that
     # contract in this bare CPU-only fixture.
@@ -112,6 +115,7 @@ def test_lmhead_tp_pads_to_capacity_then_trims(at_capacity):
     capacity = runner._lmhead_tp_max_num_logits()
     num_logits = indices.shape[0]
     hidden_dim = 4
+    runner.masked_token_ids = torch.tensor([2], dtype=torch.int64)
     hidden_states = torch.randn(10, hidden_dim)
     input_batch = _make_input_batch(indices)
 
@@ -438,10 +442,12 @@ def test_active_finegrained_tp_check_precedes_input_preparation():
 @pytest.mark.parametrize("hybrid", [False, True])
 @pytest.mark.parametrize("runtime_idle", [False, True])
 @pytest.mark.parametrize("requires_graph", [False, True])
+@pytest.mark.parametrize("embedding_tp_size", [1, 2])
 @pytest.mark.parametrize("mode", [CUDAGraphMode.NONE, CUDAGraphMode.FULL])
-def test_idle_graph_contract_at_real_model_state_entry(monkeypatch, hybrid, runtime_idle, requires_graph, mode):
+def test_idle_graph_contract_at_real_model_state_entry(
+    monkeypatch, hybrid, runtime_idle, requires_graph, embedding_tp_size, mode
+):
     from vllm_ascend.ascend_config import FinegrainedTPConfig
-    from vllm_ascend.worker.v2.attn_utils import skip_ring_state_update
     from vllm_ascend.worker.v2.model_states import default, mamba_hybrid
 
     state_cls = mamba_hybrid.AscendMambaHybridModelState if hybrid else default.AscendModelState
@@ -449,6 +455,7 @@ def test_idle_graph_contract_at_real_model_state_entry(monkeypatch, hybrid, runt
     state.vllm_config = SimpleNamespace(model_config=None)
     config = SimpleNamespace(
         finegrained_tp_config=FinegrainedTPConfig(
+            embedding_tensor_parallel_size=embedding_tp_size,
             shared_expert_tensor_parallel_size=2 if requires_graph else 1,
         )
     )
@@ -459,5 +466,6 @@ def test_idle_graph_contract_at_real_model_state_entry(monkeypatch, hybrid, runt
     expected = (
         pytest.raises(RuntimeError, match="captured graph") if rejects else pytest.raises(AssertionError, match="DBO")
     )
-    with skip_ring_state_update(runtime_idle), expected:
+    state.is_runtime_idle_dp_run = runtime_idle
+    with expected:
         state.prepare_attn(None, mode, (), None, [], None, ubatch_idx=1)

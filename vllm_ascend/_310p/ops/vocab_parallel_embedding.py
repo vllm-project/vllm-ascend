@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import torch
 import torch.nn.functional as F
-from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
+from vllm.model_executor.layers.quantization.base_config import QuantizationConfig, QuantizeMethodBase
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     DEFAULT_VOCAB_PADDING_SIZE,
     UnquantizedEmbeddingMethod,
@@ -50,20 +50,9 @@ class AscendVocabParallelEmbedding310(AscendVocabParallelEmbedding):
         padding_size: int = DEFAULT_VOCAB_PADDING_SIZE,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
-        *,
-        disable_tp: bool = False,
-        is_token_embedding: bool = False,
     ):
         super().__init__(
-            num_embeddings,
-            embedding_dim,
-            params_dtype,
-            org_num_embeddings,
-            padding_size,
-            quant_config,
-            prefix,
-            disable_tp=disable_tp,
-            is_token_embedding=is_token_embedding,
+            num_embeddings, embedding_dim, params_dtype, org_num_embeddings, padding_size, quant_config, prefix
         )
         if quant_config is None:
             self.quant_method = AscendUnquantizedEmbeddingMethod310()
@@ -86,6 +75,7 @@ class AscendParallelLMHead310(AscendParallelLMHead):
         prefix: str = "",
         *,
         disable_tp: bool = False,
+        quant_method: QuantizeMethodBase | None = None,
     ):
         super().__init__(
             num_embeddings,
@@ -97,7 +87,8 @@ class AscendParallelLMHead310(AscendParallelLMHead):
             quant_config,
             prefix,
             disable_tp=disable_tp,  # type: ignore[call-arg]
+            quant_method=quant_method,
         )
 
-        if quant_config is None:
+        if quant_config is None and quant_method is None:
             self.quant_method = AscendUnquantizedEmbeddingMethod310()

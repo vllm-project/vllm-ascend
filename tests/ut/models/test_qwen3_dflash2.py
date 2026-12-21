@@ -4,6 +4,7 @@
 """Check the Ascend DFlash2 MLA draft's attention settings and context KV path."""
 
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -20,20 +21,35 @@ from vllm_ascend.models.kimi_k3 import kimi_k3
 from vllm_ascend.ops import mla
 
 
-def test_grouped_conv_keeps_nonfinite_taps_inside_each_request():
-    hidden_states = torch.tensor([[1.0, 1.0], [torch.nan, torch.inf], [2.0, 3.0], [5.0, 7.0]])
-    output = dflash2._grouped_conv(
-        hidden_states, torch.zeros(4, 2, 1), torch.ones(2, 2), block_size=2, num_groups=1, group_size=2, taps=2
+def test_dflash_context_kv_keeps_per_layer_k_norm():
+    from vllm_ascend.patch.worker import patch_qwen3_dflash  # noqa: F401
+
+    norms = [nn.LayerNorm(4), nn.LayerNorm(4)]
+    model = SimpleNamespace(
+        hidden_norm=nn.LayerNorm(4),
+        layers=[SimpleNamespace(self_attn=SimpleNamespace(k_norm=norm)) for norm in norms],
+        use_aux_hidden_state=False,
+        _attn_layers=[],
+        _fused_kv_weight=torch.ones(8, 4),
     )
-    torch.testing.assert_close(output[2:], torch.tensor([[2.0, 3.0], [7.0, 10.0]]))
+    states = torch.randn(3, 4)
+    cls = upstream_dflash.DFlashQwen3Model
+    torch.testing.assert_close(cls._normalize_context_states(model, states), model.hidden_norm(states))
+    assert set(cls.context_kv_modules(model)) == {model.hidden_norm, *norms}
 
 
 @pytest.fixture
 def build_mla_layer(monkeypatch):
+    speculative_config: Any = SimpleNamespace(
+        num_speculative_tokens=7,
+        draft_model_config=None,
+        prefill_context_kv_only=False,
+    )
+    speculative_config.speculator_config = dflash2.DFlash2SpeculatorConfig(speculative_config)
     vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(dtype=torch.bfloat16, hf_text_config=SimpleNamespace(num_hidden_layers=2)),
         compilation_config=SimpleNamespace(static_forward_context={}),
-        speculative_config=SimpleNamespace(num_speculative_tokens=7),
+        speculative_config=speculative_config,
     )
     monkeypatch.setattr(upstream_dflash, "get_current_vllm_config", lambda: vllm_config)
     monkeypatch.setattr(mla, "get_current_vllm_config", lambda: vllm_config)
@@ -52,7 +68,7 @@ def build_mla_layer(monkeypatch):
         )
 
     monkeypatch.setattr(mla, "AscendMLAAttention", attention_layer)
-    for module in ("Qwen2MLP", "RMSNorm", "DFlashGroupedConv"):
+    for module in ("Qwen3MLP", "RMSNorm", "DFlashGroupedConv"):
         monkeypatch.setattr(dflash2, module, nn.Identity)
 
     def build(layer_idx=0, dflash_config=None, **fields):

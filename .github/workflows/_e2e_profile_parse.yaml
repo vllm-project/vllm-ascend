@@ -9,9 +9,6 @@ on:
       prefix:
         required: true
         type: string
-      ref:
-        required: true
-        type: string
       should_run:
         required: true
         type: boolean
@@ -29,6 +26,9 @@ env:
   PIP_INDEX_URL: https://repo.huaweicloud.com/repository/pypi/simple/
   PROFILE_KEY_PREFIX: ${{ inputs.prefix }}
 
+permissions:
+  contents: read
+
 jobs:
   prepare:
     name: Plan
@@ -36,15 +36,18 @@ jobs:
     runs-on: linux-aarch64-cpu-2
     timeout-minutes: 30
     container:
-      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend:nightly-cpu-py3.12
+      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
       has_work: ${{ steps.plan.outputs.has_work }}
     steps:
       - name: Checkout profiling tools
+        # The profiling tools always come from the commit this run was
+        # triggered on; no caller-controlled ref is accepted, so PR code
+        # can never run here.
         uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.ref }}
+          ref: ${{ github.sha }}
           path: profile-source
 
       - name: Identify profiling artifacts
@@ -83,7 +86,7 @@ jobs:
       - name: Checkout profiling tools
         uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.ref }}
+          ref: ${{ github.sha }}
           path: profile-source
 
       - name: Identify profiling artifacts
@@ -128,12 +131,12 @@ jobs:
     runs-on: linux-aarch64-cpu-4
     timeout-minutes: 30
     container:
-      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend:nightly-cpu-py3.12
+      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     steps:
       - name: Checkout profiling tools
         uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.ref }}
+          ref: ${{ github.sha }}
           path: profile-source
 
       - name: Identify profiling artifacts

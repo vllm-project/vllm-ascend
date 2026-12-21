@@ -2,17 +2,7 @@
 
 ## Feature Introduction
 
-Embedding and LM head TP are configured exclusively through upstream vLLM's
-`--embedding-tensor-parallel-size` and `--lmhead-tensor-parallel-size`.
-Offline, pass `embedding_tensor_parallel_size` and
-`lmhead_tensor_parallel_size` directly to `LLM(...)`.
-The old keys under `additional_config.finegrained_tp_config` are rejected,
-even when set to `0` or `1`; remove them and use the upstream options.
-This requires a vLLM build with vocabulary TP support. Ascend does not copy
-or synchronize these settings. Other fine-grained TP components remain under
-`finegrained_tp_config`.
-
-Fine-Grained Tensor Parallelism (Fine-grained TP) extends standard tensor parallelism with **independent tensor-parallel sizes for different model components** — embedding, LM head, attention output projection (o_proj), MLP blocks, and QKV input projection (QKV IProj) — configured via upstream vocabulary TP options and Ascend’s `finegrained_tp_config` parameter. Instead of a single global `tensor_parallel_size`, each component is sharded along the data-parallel (DP) axis with its own size, reducing per-device weight memory. The feature supports MoE models only.
+Fine-Grained Tensor Parallelism (Fine-grained TP) extends standard tensor parallelism with **independent tensor-parallel sizes for different model components** — embedding, LM head, attention output projection (o_proj), MLP blocks, and QKV input projection (QKV IProj) — configured via the `finegrained_tp_config` parameter. Instead of a single global `tensor_parallel_size`, each component is sharded along the data-parallel (DP) axis with its own size, reducing per-device weight memory. The feature supports MoE models only.
 
 In the measured DeepSeek-R1-W8A8 deployment below, the four knobs together saved **9.72 GB per card** with a net TPOT improvement (see [Experimental Results](#experimental-results)). In decode-heavy workloads, where GEMMs are memory-bound, the smaller per-device weights also reduce the weight-read volume per step for the sharded GEMM modules (LM head, o_proj, and MLP).
 
@@ -40,7 +30,7 @@ Fine-grained TP is designed for the **decode instance** of PD separation, where 
 | ------------- | ----- | ----- | ------- | ------ |
 | **embedding** | ✅     | ✅     | ✅       | ✅      |
 | **o_proj**    | ❌     | ✅     | ❌       | ✅      |
-| **mlp**       | ❌     | ✅     | ❌       | ✅      |
+| **MLP**       | ❌     | ✅     | ❌       | ✅      |
 | **LM head**   | ✅     | ✅     | ✅       | ✅      |
 | **QKV IProj** | ✅     | ✅     | ❌       | ✅      |
 | **G Proj**    | ❌     | ✅     | ❌       | ✅      |
@@ -60,6 +50,7 @@ Fine-grained TP is designed for the **decode instance** of PD separation, where 
 | Deployment Scenario | Embedding and LM head TP support standalone MoE serving or PD decode nodes. o_proj, MLP and QKV IProj TP require a PD decode node. |
 | Standard TP | o_proj, MLP and QKV IProj TP require `tensor_parallel_size == 1`. Embedding and LM head TP can be combined with standard TP. See [Standard Tensor Parallelism Requirement](#standard-tensor-parallelism-requirement). |
 | Feature Mutual Exclusion | Pipeline parallelism (`pipeline_parallel_size > 1`) cannot be combined with fine-grained TP. o_proj, MLP and QKV IProj TP require `prefill_context_parallel_size == 1`. PCP embedding and LM head weight sharding (`enable_pcp_embedding_lmhead_weight_sharding`, on by default when PCP > 1) cannot be combined with embedding or LM head TP. |
+| Weight NZ layout | On 950DT products, for multimodal models with vision input, `mlp_tensor_parallel_size > 1` cannot be combined with `weight_nz_mode=2`. Found on GLM-5.3-Flash; see [Preconditions for o_proj / MLP TP](#preconditions-for-o_proj-mlp-tp). |
 | Hardware | No config-enforced hardware restriction; the performance data in this guide was measured on Atlas A2 (see [Experimental Results](#experimental-results)) |
 
 #### Models
@@ -76,14 +67,16 @@ Within a qualifying MoE model, `mlp_tensor_parallel_size` shards the dense MLP l
 
 `oproj_tensor_parallel_size > 1` and `mlp_tensor_parallel_size > 1` are validated at startup and require all of the following (invalid configurations fail at config load with an explicit error):
 
-- a MoE model with `tensor_parallel_size == 1` (and a `data_parallel_size` that the TP size evenly divides);
-- a P/D-disaggregated deployment, on the decode (D) node only (`kv_role = kv_consumer`);
-- the recompute scheduler: `scheduler_config.recompute_scheduler_enable = true` in `--additional-config` (it keeps decode-node steps decode-shaped);
-- `PreemptOffloadConnector` in the KV connector chain — combine the P/D transfer connector (e.g. `MooncakeConnectorV1`) and `PreemptOffloadConnector` via `MultiConnector` (a preempted request must not return to the prefill node: the recomputed KV loses precision); see the [Preempt Offload Guide](preempt_offload_connector.md);
-- a graph mode: do not start the instance with `--enforce-eager`;
+- a MoE model with `tensor_parallel_size == 1` (and a `data_parallel_size` that the TP size evenly divides).
+- a P/D-disaggregated deployment, on the decode (D) node only (`kv_role = kv_consumer`).
+- the recompute scheduler: `scheduler_config.recompute_scheduler_enable = true` in `--additional-config` (it keeps decode-node steps decode-shaped).
+- `PreemptOffloadConnector` in the KV connector chain — combine the P/D transfer connector (e.g. `MooncakeConnectorV1`) and `PreemptOffloadConnector` via `MultiConnector` (a preempted request must not return to the prefill node: the recomputed KV loses precision); see the [Preempt Offload Guide](preempt_offload_connector.md).
+- a graph mode: do not start the instance with `--enforce-eager`.
 - `prefill_context_parallel_size == 1`.
 
 If the largest cudagraph capture size does not cover the largest decode-shaped step (`min(max_num_batched_tokens, max_num_seqs * (1 + num_speculative_tokens))`), both `oproj_tensor_parallel_size` and `mlp_tensor_parallel_size` are **disabled automatically at startup with a warning**, and the deployment still starts without them; raise `max_cudagraph_capture_size` to re-enable. At runtime, a step dispatched outside the captured graphs fails loudly with an explicit error instead of silently hanging the cross-DP collectives.
+
+**On 950DT products, for multimodal models with vision input, MLP TP cannot be combined with `weight_nz_mode=2`.** When the model takes image input, do not set `mlp_tensor_parallel_size > 1` together with `weight_nz_mode=2` in `--additional-config`. This has been found on GLM-5.3-Flash: with `weight_nz_mode=2`, the Gate/Up and Down projections in the vision encoder are wrapped as 2D NZ operators, and the all-gather of MLP TP changes their row count, so the `view` after the projection can no longer restore the original shape. The two features are mutually exclusive here: keep `mlp_tensor_parallel_size=1` or use `weight_nz_mode=1`.
 
 #### Preconditions for QKV IProj TP
 
@@ -111,7 +104,7 @@ LM head TP works with EAGLE, DFlash, DFlash2, and DSpark draft models. DFlash2 a
 
 A few combinations are not aligned with the group-row padding yet and fail fast at construction with an explicit error stating the reason:
 
-- LiLiCorr draft models;
+- LiLiCorr draft models.
 - `use_local_argmax_reduction`.
 
 Prompt logprobs is also not supported with LM head TP: a request asking for prompt logprobs fails with an explicit error at sampling time.
@@ -147,8 +140,12 @@ vllm serve vllm-ascend/DeepSeek-R1-W8A8 \
     --data-parallel-size 4 \
     --tensor-parallel-size 4 \
     --enable-expert-parallel \
-    --embedding-tensor-parallel-size 4 \
-    --lmhead-tensor-parallel-size 4
+    --additional-config '{
+        "finegrained_tp_config": {
+            "lmhead_tensor_parallel_size": 4,
+            "embedding_tensor_parallel_size": 4
+        }
+    }'
 ```
 
 embedding / LM head TP are the two knobs that can be combined with standard `tensor_parallel_size` (o_proj / MLP / QKV IProj TP cannot — see [Standard Tensor Parallelism Requirement](#standard-tensor-parallelism-requirement)). Both now compose their vocabulary sharding with the standard TP grid — each rank holds `vocab / (finegrained_size × tp_size)` (`vocab / 16` in this example) instead of replicating `vocab / 4`, cutting per-card weight memory and per-step weight reads by the TP factor. The dense weights split across TP ranks as usual, giving a standalone instance more KV headroom per card. For decode-throughput production deployments, the recommended topology is still the P/D-disaggregated decode node shown in Scenario 2.
@@ -159,8 +156,6 @@ embedding / LM head TP are the two knobs that can be combined with standard `ten
 vllm serve vllm-ascend/DeepSeek-R1-W8A8 \
     --quantization ascend \
     --data-parallel-size 16 \
-    --embedding-tensor-parallel-size 8 \
-    --lmhead-tensor-parallel-size 8 \
     --tensor-parallel-size 1 \
     --enable-expert-parallel \
     --additional-config '{
@@ -169,7 +164,9 @@ vllm serve vllm-ascend/DeepSeek-R1-W8A8 \
         },
         "finegrained_tp_config": {
             "oproj_tensor_parallel_size": 8,
-            "mlp_tensor_parallel_size": 8
+            "mlp_tensor_parallel_size": 8,
+            "lmhead_tensor_parallel_size": 8,
+            "embedding_tensor_parallel_size": 8
         }
     }' \
     --kv-transfer-config '{
@@ -198,9 +195,8 @@ vllm serve vllm-ascend/DeepSeek-R1-W8A8 \
     }'
 ```
 
-```{note}
-Scenario 2 must run in graph mode (do not pass `--enforce-eager`), and its prefill node keeps a plain producer configuration (e.g. `MooncakeConnectorV1` with `kv_role = kv_producer`). See the [Preempt Offload Guide](preempt_offload_connector.md) for the `PreemptOffloadConnector` parameters and the P/D disaggregation tutorials for the end-to-end deployment.
-```
+!!!note
+    Scenario 2 must run in graph mode (do not pass `--enforce-eager`), and its prefill node keeps a plain producer configuration (e.g. `MooncakeConnectorV1` with `kv_role = kv_producer`). See the [Preempt Offload Guide](preempt_offload_connector.md) for the `PreemptOffloadConnector` parameters and the P/D disaggregation tutorials for the end-to-end deployment.
 
 #### Scenario 3 — QKV IProj TP on a GLM-5.3-Flash decode node
 
@@ -225,18 +221,16 @@ After the instance starts, check which knobs passed startup validation:
    grep "finegrained_tp_config enabled" <serve-log>
    ```
 
-   For Scenario 1, inspect the upstream engine configuration in the startup log:
+   Expected output (Scenario 1):
 
-   ```bash
-   grep -E 'embedding_tensor_parallel_size|lmhead_tensor_parallel_size' <serve-log>
+   ```output
+   finegrained_tp_config enabled: lmhead_tensor_parallel_size=4, embedding_tensor_parallel_size=4
    ```
-
-   Check that both upstream factors are `4`. They are logged separately from the Ascend fine-grained summary.
 
    Expected output (Scenario 2):
 
    ```output
-   finegrained_tp_config enabled: oproj_tensor_parallel_size=8, mlp_tensor_parallel_size=8
+   finegrained_tp_config enabled: oproj_tensor_parallel_size=8, mlp_tensor_parallel_size=8, lmhead_tensor_parallel_size=8, embedding_tensor_parallel_size=8
    ```
 
    Scenario 3 logs this entry.
@@ -267,12 +261,14 @@ After the instance starts, check which knobs passed startup validation:
 
 ## Configuration Parameters
 
-The Ascend-specific knobs listed below live under `finegrained_tp_config` inside `--additional-config`. Embedding and LM head TP use the upstream `--embedding-tensor-parallel-size` and `--lmhead-tensor-parallel-size` options. All factors default to `1`, which disables the corresponding split.
+All knobs live under `finegrained_tp_config` inside `--additional-config`. The default `1` disables a knob.
 
 | Parameter | Type | Default | Required | Value Range | Description |
 |-----------|------|---------|----------|-------------|-------------|
 | `oproj_tensor_parallel_size` | int | 1 | No | a divisor of `data_parallel_size` | TP size of the attention output projection (`o_proj`, or the two-stage `wo_a`/`wo_b` in DSA-style models). Values > 1 require the [o_proj / MLP preconditions](#preconditions-for-o_proj-mlp-tp). |
 | `mlp_tensor_parallel_size` | int | 1 | No | a divisor of `data_parallel_size` | TP size of the MLP (feed-forward) blocks. Values > 1 require the [o_proj / MLP preconditions](#preconditions-for-o_proj-mlp-tp). |
+| `lmhead_tensor_parallel_size` | int | 1 | No | a divisor of `data_parallel_size` | TP size of the LM head. |
+| `embedding_tensor_parallel_size` | int | 1 | No | a divisor of `data_parallel_size` | TP size of the token embedding table. |
 | `shared_expert_tensor_parallel_size` | int | 1 | No | a divisor of `data_parallel_size` | Independent shared-expert TP; see [shared-expert requirements](#shared-expert-fine-grained-tp). |
 | `qkv_iproj_tensor_parallel_size` | int | 1 | No | a divisor of `data_parallel_size` and the KDA head count | TP size of the QKV input projection. Values > 1 require the [QKV IProj preconditions](#preconditions-for-qkv-iproj-tp). |
 | `gproj_tensor_parallel_size` | int | 1 | No | a divisor of `data_parallel_size` and the applicable head counts | TP size of Kimi full-rank output-gate projections; see [projection preconditions](#preconditions-for-qkv-iproj-tp). |
@@ -335,7 +331,7 @@ Requirements:
   decode step, including speculative-token slots. Idle ranks still participate
   with the graph's padded token capacity. Eager runtime dispatch is rejected.
 - Recompute scheduler and `PreemptOffloadConnector` in the connector chain,
-  configured as in the [preempt offload guide](preempt_offload_connector.md).
+  configured as in the [Preempt Offload Guide](preempt_offload_connector.md).
 - `enable_shared_expert_dp=false`; replicated shared weights and this sharding
   mode are mutually exclusive. LoRA is not supported by this mode.
 
