@@ -68,15 +68,17 @@ def test_batch_invariant_bmm_warmup(enabled):
     registry.warmup = MagicMock()
     with patch.object(kw.envs, "VLLM_BATCH_INVARIANT", enabled):
         kw.kernel_warmup(worker)
-    assert len(registry) == int(enabled)
+    kernel = _BMM_BATCH_INVARIANT_KERNEL
+    assert (kernel in registry._registrations) == enabled
     assert registry.warmup.call_count == int(enabled)
     if enabled:
-        kernel = _BMM_BATCH_INVARIANT_KERNEL
         [(args, kwargs)] = registry._registrations[kernel]
         keys = kernel.get_warmup_keys(*args, **kwargs)
-        assert keys
+        assert len(keys) == len(set(keys)) == 12
         for key in keys:
-            inspect.signature(kernel.__call__).bind(**kernel.warmup_inputs(key))
+            inputs = kernel.warmup_inputs(key)
+            assert inputs["key"] == key
+            inspect.signature(kernel.__call__).bind(**inputs)
 
 
 @patch.object(kw, "HAS_TRITON", True)

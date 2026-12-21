@@ -216,7 +216,7 @@ class TestBatchInvariant:
         a, b = base[..., :4], torch.randn(3, 4, 4)
         out = torch.empty(3, 4, 2).transpose(1, 2)
         launch.side_effect = lambda x, y, dst, *_: dst.copy_(torch.bmm(x, y))
-        for target in (out, base[..., 1:]):
+        for target in (out, base[..., 1:], b[:, :2]):
             expected = torch.bmm(a, b)
             assert matmul.bmm_out_batch_invariant(a, b, out=target) is target
             launch.assert_called_once()
@@ -227,18 +227,19 @@ class TestBatchInvariant:
         for x, y in ((a[0], b), (a[:1], b), (a, b[:, :2]), (a, b.half()), (a, b.to("meta"))):
             with pytest.raises(ValueError):
                 bmm(x, y)
-        for invalid in (out[:1], out.half(), out.to("meta"), out[:1].expand_as(out)):
-            for x, y in ((a, b), (a[..., :0], b[:, :0])):
-                with pytest.raises(ValueError):
-                    bmm(x, y, out=invalid)
+        for invalid in (object(), out[:1], out.half(), out.to("meta"), out[:1].expand_as(out)):
+            with pytest.raises(ValueError):
+                bmm(a[..., :0], b[:, :0], out=invalid)
         with pytest.raises(NotImplementedError):
             bmm(a.double(), b.double())
-        for x, y in ((a[:0], b[:0]), (a[:, :0], b), (a, b[..., :0]), (a[..., :0], b[:, :0])):
+        for x, y in ((a[:0], b[:0]), (a[:, :0], b), (a, b[..., :0])):
             assert torch.equal(bmm(x, y), torch.bmm(x, y))
+        zero_out = torch.full((3, 2, 4), float("nan"))
+        assert bmm(a[..., :0], b[:, :0], out=zero_out) is zero_out
+        assert torch.equal(zero_out, torch.zeros_like(zero_out))
         launch.assert_not_called()
-        wide = torch.empty_strided((3, 1, 1), (1 << 30, 1, 1), device="meta")
-        assert matmul._bmm_large_offset(wide.shape, wide.stride())
-        assert not matmul._bmm_large_offset(wide[:2].shape, wide.stride())
+        assert not matmul._bmm_large_offset((2, 1, 1), ((1 << 31) - 255, 1, 1))
+        assert matmul._bmm_large_offset((2, 1, 1), ((1 << 31) - 254, 1, 1))
 
     @patch("vllm_ascend.batch_invariant.HAS_TRITON", False)
     @patch("vllm_ascend.batch_invariant.HAS_ASCENDC_BATCH_INVARIANT", False)

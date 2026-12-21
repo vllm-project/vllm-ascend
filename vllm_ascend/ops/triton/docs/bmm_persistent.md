@@ -45,7 +45,7 @@
 
 ## Test Cases
 
-NPU single-card tests cover precision across fp16, bf16, and fp32 for transposed, strided, zero-stride broadcast, narrow (`N == 1`), singleton zero-row-stride `out`, empty-dimension, and fp32 exact-integer inputs, plus bitwise batch invariance (`torch.equal`) across tile-size transition boundaries (`M` from `1` to `257`) for both contiguous and transposed weights. CPU unit tests cover `aten::bmm` / `aten::bmm.out` registration, single-launch dispatch, input and `out` validation, aliased `out` handling, empty tensors, 64-bit offset detection, and `VLLM_BATCH_INVARIANT`-gated warmup registration.
+NPU single-card tests cover precision across fp16, bf16, and fp32 for transposed, strided, zero-stride broadcast, narrow (`N == 1`), transposed `out` (`stride_cm == 1`), stepped `out`, singleton zero-row-stride `out`, and fp32 exact-integer inputs, plus bitwise batch invariance (`torch.equal`) across tile-size transition boundaries (`M` from `1` to `257`) for both contiguous and transposed weights. CPU unit tests cover `aten::bmm` / `aten::bmm.out` registration, single-launch dispatch, input and `out` validation, aliased `out` handling, empty tensors, 64-bit offset detection, and `VLLM_BATCH_INVARIANT`-gated warmup registration.
 
 ```bash
 TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -sv tests/ut/core/test_batch_invariant.py tests/ut/model_executor/warmup/test_kernel_warmup.py

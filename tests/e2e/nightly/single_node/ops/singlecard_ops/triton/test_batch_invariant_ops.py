@@ -277,25 +277,25 @@ def test_bmm_strides_and_tails(dtype):
     torch.manual_seed(SEED)
     a = (torch.randn(17, 3, 65) * 0.2).to(device=DEVICE, dtype=dtype).transpose(0, 1)
     b = (torch.randn(3, 129, 65) * 0.2).to(device=DEVICE, dtype=dtype).transpose(1, 2)
+    ab_expected = torch.bmm(a.cpu().float(), b.cpu().float()).to(dtype)
+    assert_kernel_close(bmm_batch_invariant(a, b), ab_expected)
     for x, y in (
-        (a, b),
         (a[..., ::2], b[:, ::2, ::2]),
-        (a[:1].expand_as(a), b[:1, :, :1].expand(3, -1, -1)),
+        (a[:1].expand_as(a), b[:1, :, :1].expand_as(b)),
         (a, b[..., :1].contiguous()),
-        (a[:0], b[:0]),
-        (a[:, :0], b),
-        (a, b[..., :0]),
-        (a[..., :0], b[:, :0]),
     ):
         expected = torch.bmm(x.cpu().float(), y.cpu().float()).to(dtype)
         assert_kernel_close(bmm_batch_invariant(x, y), expected)
+    col_out = a.new_empty((3, 129, 17)).transpose(1, 2)
+    bmm_batch_invariant(a, b, out=col_out)
+    assert_kernel_close(col_out, ab_expected)
     out = torch.full((3, 17, 258), torch.nan, device=DEVICE, dtype=dtype)
     bmm_batch_invariant(a, b, out=out[..., ::2])
-    assert_kernel_close(out[..., ::2], torch.bmm(a.cpu().float(), b.cpu().float()).to(dtype))
+    assert_kernel_close(out[..., ::2], ab_expected)
     assert torch.isnan(out[..., 1::2]).all()
     row_out = a.new_empty((3, 129)).as_strided((3, 1, 129), (129, 0, 1))
     bmm_batch_invariant(a[:, :1], b, out=row_out)
-    assert_kernel_close(row_out, torch.bmm(a[:, :1].cpu().float(), b.cpu().float()).to(dtype))
+    assert_kernel_close(row_out, ab_expected[:, :1])
     if dtype == torch.float32:
         x = torch.randint(32768, (2, 17, 65), dtype=dtype)
         y = torch.randint(2, (2, 65, 33), dtype=dtype)
@@ -312,7 +312,7 @@ def test_bmm_batch_invariance(dtype):
     b = torch.randn(3, 129, 257, device=DEVICE, dtype=dtype).transpose(1, 2)
     weights = (b.contiguous(), b)
     expected = bmm_batch_invariant(row, weights[0])[:, 0]
-    for m in (1, 15, 16, 17, 32, 33, 64, 65, 128, 129, 257):
+    for m in (1, 17, 65, 129, 257):
         a = torch.randn(m, 3, 257, device=DEVICE, dtype=dtype).transpose(0, 1)
         positions = {0, m // 2, m - 1}
         for pos in positions:

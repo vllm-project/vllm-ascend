@@ -374,11 +374,31 @@ _BMM_STRIDED_TILE = (16, 32)
 
 
 @triton.jit
-def _bmm_load(ptrs, mask, row_stride, col_stride, ROWS: tl.constexpr, COLS: tl.constexpr, STRIDED: tl.constexpr):
-    # Flatten 2D loads when an inner matrix stride is zero (broadcast views) to avoid
-    # Ascend 2D DMA zero-stride faults.
+def _bmm_load(
+    batch_ptr,
+    ptrs,
+    mask,
+    row_start,
+    col_start,
+    rows_limit,
+    cols_limit,
+    row_stride,
+    col_stride,
+    ROWS: tl.constexpr,
+    COLS: tl.constexpr,
+    STRIDED: tl.constexpr,
+    INDEX_TYPE: tl.constexpr,
+):
+    # Build 1D pointers directly with out-of-bounds offsets clamped to zero when an inner
+    # stride is zero (broadcast views) to avoid Ascend 2D DMA zero-stride faults, pointer
+    # reshape compiler assertions, and out-of-bounds scalar GM reads.
     if STRIDED and ((row_stride == 0) | (col_stride == 0)):
-        flat = tl.load(tl.reshape(ptrs, (ROWS * COLS,)), tl.reshape(mask, (ROWS * COLS,)), other=0.0)
+        idx = tl.arange(0, ROWS * COLS).to(INDEX_TYPE)
+        rows = row_start + idx // COLS
+        cols = col_start + idx % COLS
+        flat_mask = (rows < rows_limit) & (cols < cols_limit)
+        flat_offs = tl.where(flat_mask, rows * row_stride + cols * col_stride, 0)
+        flat = tl.load(batch_ptr + flat_offs, flat_mask, other=0.0)
         values = tl.reshape(flat, (ROWS, COLS))
     else:
         values = tl.load(ptrs, mask, other=0.0)
@@ -444,31 +464,47 @@ def _bmm_persistent_kernel(
         pid_b = (tile_id // num_n // num_m).to(index_type)
         pid_m = (tile_id // num_n % num_m).to(index_type)
         pid_n = (tile_id % num_n).to(index_type)
-        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
-        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        m_start = pid_m * BLOCK_M
+        n_start = pid_n * BLOCK_N
+        offs_m = m_start + tl.arange(0, BLOCK_M)
+        offs_n = n_start + tl.arange(0, BLOCK_N)
         offs_k = tl.arange(0, BLOCK_K).to(index_type)
-        a_base = a_ptr + pid_b * stride_ab + offs_m[:, None] * stride_am
-        b_base = b_ptr + pid_b * stride_bb + offs_n[None, :] * stride_bn
+        a_batch = a_ptr + pid_b * stride_ab
+        b_batch = b_ptr + pid_b * stride_bb
+        a_base = a_batch + offs_m[:, None] * stride_am
+        b_base = b_batch + offs_n[None, :] * stride_bn
         acc = tl.zeros((BLOCK_M, BLOCK_N), tl.float32)
         for k in range(0, K, BLOCK_K):
             kk = offs_k + k
             a = _bmm_load(
+                a_batch,
                 a_base + kk[None, :] * stride_ak,
                 (offs_m[:, None] < M) & (kk[None, :] < K),
+                m_start,
+                k,
+                M,
+                K,
                 stride_am,
                 stride_ak,
                 BLOCK_M,
                 BLOCK_K,
                 STRIDED,
+                index_type,
             )
             b = _bmm_load(
+                b_batch,
                 b_base + kk[:, None] * stride_bk,
                 (kk[:, None] < K) & (offs_n[None, :] < N),
+                k,
+                n_start,
+                K,
+                N,
                 stride_bk,
                 stride_bn,
                 BLOCK_K,
                 BLOCK_N,
                 STRIDED,
+                index_type,
             )
             acc = tl.dot(a, b, acc, input_precision="ieee")
         c_base = c_ptr + pid_b * stride_cb
