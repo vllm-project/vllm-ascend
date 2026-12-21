@@ -60,6 +60,7 @@ and resolves per-device kernels without storing them in the context.
 | [mla_preprocess/fused_rmsnorm_kv_cache.py](mla_preprocess/fused_rmsnorm_kv_cache.py) | [NoPEDecodeNorm](mla_preprocess/nope_decode_preprocess.py) | [Fused MLA NoPE decode preprocessing](docs/mla_nope_decode_preprocess.md) |
 | [mla_preprocess/nope_decode_eligibility.py](mla_preprocess/nope_decode_eligibility.py) | GLM SFA layer and cache layout selection | [Fused MLA NoPE decode preprocessing](docs/mla_nope_decode_preprocess.md) |
 | [candidate_compact_lengths.py](candidate_compact_lengths.py) | DeepSeek V4.1 C1 indexer | [Visible token counts](docs/candidate_compact_lengths.md) |
+| [qkv_rotate_quant_cache.py](qkv_rotate_quant_cache.py) | Ascend 950 MXFP4 attention with static V scales | [Rotation, quantization and cache writes with static V scales](docs/qkv_rotate_quant_cache.md) |
 | [restore_candidate_indices.py](restore_candidate_indices.py) | DeepSeek V4.1 C1 indexer | [Logical token indices](docs/restore_candidate_indices.md) |
 | [gdn_recoverssm/_jit.py](gdn_recoverssm/_jit.py) | `vllm_ascend.ops.tilelang.gdn_recoverssm` (shared `AscendTileLangJitKernel` adapter) | [docs/gdn_recoverssm.md](docs/gdn_recoverssm.md) |
 | [gdn_recoverssm/verify.py](gdn_recoverssm/verify.py) | `vllm_ascend.ops.tilelang.gdn_recoverssm_adapter` (A5 GDN RecoverSSM verify) | [docs/gdn_recoverssm.md](docs/gdn_recoverssm.md) |
