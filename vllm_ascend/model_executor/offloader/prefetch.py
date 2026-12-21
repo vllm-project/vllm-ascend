@@ -257,6 +257,7 @@ class _ModuleOffloader(VllmModuleOffloader):
                 if layout != saved_layout:
                     raise ValueError(f"Conflicting MXFP4 layouts for prefetch slot {name}")
             offloader._param.data = nz
+            offloader._param._mxfp4_prefetched = True
 
     def _wrap_process_weights_for_format_detection(self) -> None:
         """maybe_trans_nz was called only in quantization scenario"""
