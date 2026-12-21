@@ -37,7 +37,8 @@ with a KV cache pool.
 
 DeepSeek-V4.1-Flash is supported in **vLLM Ascend v0.30.0rc1 and later**.
 Starting with **v0.35.0**, this guide includes 950DT DeepInfer configurations
-for 1P1D deployment with and without a KV cache pool.
+for both 1P1D PD disaggregated deployment and 1P1D deployment with a KV
+cache pool.
 The examples below follow the vLLM Ascend `releases/v0.35.0rc` branch.
 
 For source builds, use the upstream vLLM revision recorded in
