@@ -153,22 +153,22 @@ def test_apply_output_gate_dispatches_fused_custom_ops(monkeypatch):
 
 
 def test_apply_output_gate_falls_back_when_gate_has_bias_or_tp():
-    assert not shared_experts_module._can_use_fused_expert_gate(
-        SimpleNamespace(
-            weight=torch.empty((1, 64)),
-            bias=torch.empty((1,)),
-            tp_size=1,
-            quant_method=UnquantizedLinearMethod(),
-        )
-    )
-    assert not shared_experts_module._can_use_fused_expert_gate(
-        SimpleNamespace(
-            weight=torch.empty((1, 64)),
-            bias=None,
-            tp_size=2,
-            quant_method=UnquantizedLinearMethod(),
-        )
-    )
-    assert not shared_experts_module._can_use_fused_expert_gate(
-        SimpleNamespace(weight=torch.empty((1, 64)), bias=None, tp_size=1, quant_method=object())
-    )
+    hidden = torch.randn((4, 64), dtype=torch.float32)
+    shared = torch.randn((4, 64), dtype=torch.float32)
+    gate_out = torch.randn((4, 1), dtype=torch.float32)
+    expected = F.sigmoid(gate_out) * shared
+
+    for extra in (
+        {"bias": torch.empty((1,)), "tp_size": 1, "quant_method": UnquantizedLinearMethod()},
+        {"bias": None, "tp_size": 2, "quant_method": UnquantizedLinearMethod()},
+        {"bias": None, "tp_size": 1, "quant_method": object()},
+    ):
+        gate_mock = MagicMock(return_value=(gate_out, None))
+        gate_mock.weight = torch.empty((1, 64), dtype=torch.float32)
+        for k, v in extra.items():
+            setattr(gate_mock, k, v)
+        expert = shared_experts_module.AscendSharedExperts.__new__(shared_experts_module.AscendSharedExperts)
+        expert.layer = SimpleNamespace(expert_gate=gate_mock)
+        got = expert._apply_output_gate(hidden, shared)
+        gate_mock.assert_called_once_with(hidden)
+        torch.testing.assert_close(got, expected)
