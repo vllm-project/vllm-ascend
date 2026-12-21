@@ -1429,7 +1429,7 @@ class StairEplbPolicy(AbstractEplbPolicy):
         delta = owners[:, cold, None] * x[retire] / (count - 1)
         delta[src] = -x[retire]
         adjusted = loads + delta
-        gain = -np.sum((loads + adjusted) * delta) - 0.5 * norm_x[retire] * count / (count - 1)
+        gain = -float(np.sum((loads + adjusted) * delta)) - 0.5 * norm_x[retire] * count / (count - 1)
 
         def split(ids: np.ndarray, trace: np.ndarray, norm: np.ndarray, receiver: int) -> np.ndarray:
             # Adding a copy reduces the load on ALL old holders by trace/(n+1).
@@ -1491,7 +1491,7 @@ class StairEplbPolicy(AbstractEplbPolicy):
                 if distances[left, right] <= 1e-14:
                     break
                 distances[[left, right], :] = distances[:, [left, right]] = -np.inf
-                yield left, right
+                yield int(left), int(right)
 
         def put(dst, slot, src, src_slot) -> None:
             # Also accepts vectors of disjoint swaps. Never forward an incoming copy.
@@ -1512,7 +1512,7 @@ class StairEplbPolicy(AbstractEplbPolicy):
             gains, _, _, _ = cls._swap_gains(unit[a], unit[b], loads[left] - loads[right])
             gains[~(valid_a[:, :, None] & valid_b[:, None, :])] = -np.inf
             best = gains.reshape(len(batch), -1).argmax(axis=1)
-            i, j = np.unravel_index(best, gains.shape[1:])
+            i, j = divmod(best, gains.shape[2])
             keep = 2 * gains[np.arange(len(batch)), i, j] > 1e-14
             left, right, i, j = left[keep], right[keep], i[keep], j[keep]
             put(left, i, right, j)
@@ -1715,7 +1715,7 @@ class StairEplbPolicy(AbstractEplbPolicy):
             config.cross_node_transfer_limit,
             config.placement_search_backtrack_limit,
         )
-        bounded = config.rank_transfer_limit > 0 and np.all(node_ids == node_ids[0])
+        bounded = config.rank_transfer_limit > 0 and bool(np.all(node_ids == node_ids[0]))
         accepted: list[tuple[PlacementImbalance, np.ndarray, PlacementPlan | None]] = []
         for aligned_ids, placement in cls._placement_candidates(
             load_samples, sample_counts, current_placement, node_ids, config, bounded=bounded
