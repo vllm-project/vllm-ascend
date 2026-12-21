@@ -33,11 +33,10 @@ def _spec(vllm_config, draft_hf_config) -> AscendDSparkSpeculator:
     return spec
 
 
-def _target() -> SimpleNamespace:
+def _target(materialized=False) -> SimpleNamespace:
     return SimpleNamespace(
-        model=SimpleNamespace(embed_tokens=object()),
+        model=SimpleNamespace(embed_tokens=object(), dspark_aux_capture_materialized=materialized),
         lm_head=object(),
-        set_dspark_aux_capture_materialized=MagicMock(),
     )
 
 
@@ -45,7 +44,6 @@ def _gqa_config() -> SimpleNamespace:
     return SimpleNamespace(
         architectures=["Qwen3DSparkModel"],
         model_type="qwen3",
-        dspark_aux_hidden_state_format="materialized",
     )
 
 
@@ -84,9 +82,8 @@ def test_registered_draft_class_declares_capabilities(architecture, monkeypatch)
         _get_transformers_backend_cls=lambda: "TransformersForCausalLM",
     )
     draft_cls = get_model_cls(config)
-    if architecture == "DSparkDraftModel":
-        assert not hasattr(draft_cls, "configure_target_aux_hidden_capture")
-    else:
+    assert not hasattr(draft_cls, "configure_target_aux_hidden_capture")
+    if architecture != "DSparkDraftModel":
         assert draft_cls is AscendQwen3DSparkForCausalLM
 
 
@@ -100,57 +97,22 @@ def test_draft_without_hook_preserves_target_capture(monkeypatch):
 
     monkeypatch.setattr(DSparkSpeculator, "load_draft_model", load)
     assert _spec(_vllm_config(quarot=True), config).load_draft_model(target, set()) is draft
-    target.set_dspark_aux_capture_materialized.assert_not_called()
+    assert target.model.dspark_aux_capture_materialized is False
     assert vars(config) == {"architectures": ["DSparkDraftModel"]}
 
 
-def test_qwen3_class_selects_materialized_target_capture():
-    target = _target()
-    _draft().configure_target_aux_hidden_capture(target)
-    target.set_dspark_aux_capture_materialized.assert_called_once_with(True)
-
-
-def test_undeclared_format_uses_materialized_capture():
-    target = _target()
-    draft = _draft()
-    del draft.config.dspark_aux_hidden_state_format
-    draft.configure_target_aux_hidden_capture(target)
-    target.set_dspark_aux_capture_materialized.assert_called_once_with(True)
-
-
-def test_wrapped_target_capture():
-    target = _target()
-    _draft().configure_target_aux_hidden_capture(SimpleNamespace(get_language_model=lambda: target))
-    target.set_dspark_aux_capture_materialized.assert_called_once_with(True)
-
-
 @pytest.mark.parametrize("wrapped", [False, True])
-def test_missing_target_setter_preserves_native_behavior(wrapped):
-    target = SimpleNamespace()
-    model = SimpleNamespace(get_language_model=lambda: target) if wrapped else target
-    _draft().configure_target_aux_hidden_capture(model)
-    assert vars(target) == {}
-
-
-def test_configures_capture_after_loading_draft(monkeypatch):
-    events = []
-    target = _target()
-    target.set_dspark_aux_capture_materialized = lambda enabled: events.append(("capture", enabled))
+@pytest.mark.parametrize("materialized", [False, True])
+def test_qwen3_draft_preserves_target_capture(monkeypatch, wrapped, materialized):
+    target = _target(materialized)
+    outer = SimpleNamespace(get_language_model=lambda: target) if wrapped else target
     draft = _draft()
     draft.post_process = MagicMock()
-    monkeypatch.setattr(
-        "vllm_ascend.worker.v2.spec_decode.dspark.speculator.set_current_vllm_config", lambda _: nullcontext()
-    )
+    monkeypatch.setattr(DSparkSpeculator, "load_draft_model", lambda *args: draft)
+    spec = _spec(_vllm_config(quarot=False), draft.config)
 
-    def _load(self, target_model, target_attn_layer_names):
-        events.append(("load", None))
-        return draft
-
-    monkeypatch.setattr(DSparkSpeculator, "load_draft_model", _load)
-    spec = _spec(_vllm_config(quarot=False), _gqa_config())
-
-    assert spec.load_draft_model(target, set()) is draft
-    assert events == [("load", None), ("capture", True)]
+    assert spec.load_draft_model(outer, set()) is draft
+    assert target.model.dspark_aux_capture_materialized is materialized
 
 
 def test_process_weight_preserves_the_unrotated_projection():
