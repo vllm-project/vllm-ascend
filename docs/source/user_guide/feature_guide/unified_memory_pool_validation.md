@@ -23,7 +23,7 @@ The validation covers two retrieval granularities and their lifecycle behavior.
 The implementation is based on these branch revisions.
 
 - vLLM `review/hisparse-dp-host-pool` at `23a2535f9a`
-- vLLM-Ascend `feature/unified-memory-pool` at `2560aeb2c`
+- vLLM-Ascend `feature/unified-memory-pool`, with the current commit recorded in the handoff document
 
 The final integration keeps the generic vLLM UMBP files at their baseline
 contents. The Ascend connector, runtime adapter, tuple-cache worker, and
@@ -111,6 +111,25 @@ rerun with the new import path and completed with the same result. The registry
 loader also resolved the configured connector to
 `vllm_ascend.hisparse.umbp_connector.HiSparseUnifiedMemoryPoolConnector`, and
 the unified memory pool unit test completed with `4 passed, 3 warnings`.
+
+### Long-duration DeepSeek sparse-attention soak
+
+The repository now contains `tools/deepseek_hisparse_unified_pool_soak.py`. It
+uses a two-layer random `DeepseekV32Config` model with
+`DeepseekV32ForCausalLM`, sparse MLA, `HiSparseConnector`, prefix caching, and
+the Ascend HiSparse indexer and SFA backends. Each iteration submits two
+requests with the same 256-token prefix. Eight repeatable prefix patterns are
+cycled across 1000 iterations.
+
+The final A2 run completed 2000 DeepSeek sparse-attention requests.
+
+```text
+DEEPSEEK_HISPARSE_SOAK_PROGRESS iteration=1000 requests=2000 elapsed=72.72s
+DEEPSEEK_HISPARSE_SOAK_RESULT PASS iterations=1000 requests=2000 prompt_tokens=[257] first_batch_latency=3.24s last_batch_latency=0.07s elapsed=72.72s
+```
+
+The model uses random weights and validates the sparse model execution path,
+cross-request prefix reuse, and repeated HiSparse Host pool lifecycle.
 
 ### Long-duration shared lifecycle soak
 
