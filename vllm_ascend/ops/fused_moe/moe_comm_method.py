@@ -767,7 +767,6 @@ class FusedMC2CommImpl(MC2CommImpl):
                     x_active_mask=fused_experts_input.routing.mc2_mask,
                     out=out,
                     expert_token_nums=self.expert_token_nums,
-                    prepacked_w4a8=getattr(fused_experts_input.layer, "prepack_w4a8", False) is True,
                 )
                 expert_tokens = self.expert_token_nums
         else:

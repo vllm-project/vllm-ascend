@@ -336,30 +336,35 @@ class TestDispatchFFNCombine:
             world_size=self.world_size,
         )
 
-        def run(first, second, **options):
+        def run(first, second):
             out = torch.zeros_like(x)
             counts = torch.zeros((1, e), dtype=torch.int32, device=x.device)
             torch.ops._C_ascend.dispatch_ffn_combine(
-                weight1=first, weight2=second, out=out, expert_token_nums=counts, **kwargs, **options
+                weight1=first, weight2=second, out=out, expert_token_nums=counts, **kwargs
             )
             return out.cpu(), counts.cpu()
 
         ref, counts = run(w1, w2)
         assert torch.isfinite(ref).all() and ref.count_nonzero() > 0
         assert (counts == m).all()
-        actual, packed_counts = run(packed1, packed2, prepacked_w4a8=True)
+        actual, packed_counts = run(packed1, packed2)
         assert torch.equal(packed_counts, counts)
         assert torch.equal(actual.view(torch.int16), ref.view(torch.int16))
 
-        with pytest.raises(RuntimeError, match="matching panel layout"):
-            run(packed1, w2, prepacked_w4a8=True)
-        with pytest.raises(RuntimeError, match="prepacked_w4a8=True"):
-            run(packed1, packed2)
+        # Either projection can be the one with the wrong layout.
+        for first, second in ((packed1, w2), (w1, packed2)):
+            with pytest.raises(RuntimeError, match="matching W4A8 weight lists"):
+                run(first, second)
+        if per_expert:
+            with pytest.raises(RuntimeError, match="matching W4A8 weight lists"):
+                run(packed1, packed2[:-1])
+            with pytest.raises(RuntimeError, match="matching W4A8 weight lists"):
+                run([*packed1[:-1], w1[-1]], packed2)
 
         # Same logical shape, wrong physical layout. Reject before enqueueing MC2.
         wrong = torch_npu.npu_format_cast(torch.zeros(packed1[0].shape, dtype=torch.int32).npu(), 29)
         with pytest.raises(RuntimeError, match="INT8 NZ storage"):
-            run([wrong, *packed1[1:]], packed2, prepacked_w4a8=True)
+            run([wrong, *packed1[1:]], packed2)
 
     def generate_random_tensor(self, size, dtype):
         if dtype in [torch.float16, torch.bfloat16, torch.float32]:

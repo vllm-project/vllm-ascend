@@ -29,7 +29,6 @@ namespace {
     const char *K_INNER_DEBUG = "DispatchFFNCombineW4A8 Tiling Debug";
     constexpr uint32_t ATTR_GROUP_INDEX = 0;
     constexpr uint32_t ATTR_MAX_OUTPUT_SIZE_INDEX = 1;
-    constexpr uint32_t ATTR_IS_TRANS_B = 2;
     constexpr uint32_t ATTR_WEIGHT_NZ = 3;
     constexpr uint32_t ATTR_SWIGLU_LIMIT = 4;
     constexpr uint32_t ATTR_WORLD_SIZE_INDEX = 5;
@@ -55,19 +54,15 @@ static ge::graphStatus DispatchFFNCombineW4A8CheckAttrAndSetTiling(gert::TilingC
 
     auto groupPtr = attrs->GetAttrPointer<char>(static_cast<int>(ATTR_GROUP_INDEX));
     auto maxOutputSizePtr = attrs->GetAttrPointer<int>(ATTR_MAX_OUTPUT_SIZE_INDEX);
-    auto is_trans_b = attrs->GetAttrPointer<bool>(ATTR_IS_TRANS_B);
     auto weight_nz = attrs->GetAttrPointer<bool>(ATTR_WEIGHT_NZ);
     auto swiglu_limit = attrs->GetAttrPointer<float>(ATTR_SWIGLU_LIMIT);
     OP_TILING_CHECK(groupPtr == nullptr || strlen(groupPtr) == 0,
     OP_LOGE(K_INNER_DEBUG, "group is invalid."), return GRAPH_FAILED);
 
-    OP_TILING_CHECK(is_trans_b == nullptr,
-        OP_LOGE(K_INNER_DEBUG, "is_trans_b is invalid."), return GRAPH_FAILED);
     OP_TILING_CHECK(weight_nz == nullptr,
         OP_LOGE(K_INNER_DEBUG, "weight_nz is invalid."), return GRAPH_FAILED);
 
     info.maxOutputSize = *maxOutputSizePtr;
-    info.isTransposeB = *is_trans_b;
     info.isWeightNz = *weight_nz;
     info.swigluLimit = swiglu_limit != nullptr ? *swiglu_limit : 0.0f;
 
@@ -87,46 +82,57 @@ static ge::graphStatus DispatchFFNCombineW4A8CheckAttrAndSetTiling(gert::TilingC
 static ge::graphStatus DispatchFFNCombineW4A8CheckShapeAndSetTiling(gert::TilingContext *context, DispatchFFNCombineW4A8Info &info)
 {
     const gert::StorageShape *aStorageShape = context->GetInputShape(X_INDEX);
+    OP_TILING_CHECK(aStorageShape == nullptr || aStorageShape->GetOriginShape().GetDimNum() != 2,
+                    OP_LOGE(K_INNER_DEBUG, "Expected a two-dimensional input"), return ge::GRAPH_FAILED);
     auto expertIdxTensor = context->GetDynamicInputTensor(EXPERTID_INDEX, 0);
     uint32_t M = aStorageShape->GetStorageShape().GetDim(0);
     uint32_t K = aStorageShape->GetStorageShape().GetDim(1);
 
     auto wTensor = context->GetDynamicInputTensor(WEIGHT_INDEX, 0);
-    auto wDataType = wTensor->GetDataType();
-    uint32_t wTensorDims = wTensor->GetOriginShape().GetDimNum();
-    uint32_t listLen = 0;
-    while (true) {
-        auto wTensorT = context->GetDynamicInputTensor(WEIGHT_INDEX, ++listLen);
-        if (wTensorT == nullptr) {break;}
-    }
-
-    OP_TILING_CHECK(wTensorDims < 2, OP_LOGE(context->GetNodeName(), "Invalid weight rank"),
+    auto w2 = context->GetDynamicInputTensor(WEIGHT2_INDEX, 0);
+    OP_TILING_CHECK(wTensor == nullptr || w2 == nullptr, OP_LOGE(K_INNER_DEBUG, "Both weights are required"),
                     return ge::GRAPH_FAILED);
-    const auto &shape1 = wTensor->GetStorageShape();
-    uint32_t N = shape1.GetDim(wTensorDims - 1);
+    const uint32_t listLen = context->GetIrInputInstanceInfo(WEIGHT_INDEX)->GetInstanceNum();
+
+    // Use logical INT32 shapes. The physical NZ dimensions describe byte blocks.
+    const auto &w13Shape = wTensor->GetOriginShape();
+    const auto &w2Shape = w2->GetOriginShape();
+    const auto rank = w13Shape.GetDimNum();
+    const bool stacked = listLen == 1;
+    const auto baseRank = stacked ? 3U : 2U;
+    OP_TILING_CHECK((rank != baseRank && rank != baseRank + 1) || w2Shape.GetDimNum() != rank ||
+                    wTensor->GetDataType() != w2->GetDataType() ||
+                    context->GetIrInputInstanceInfo(WEIGHT2_INDEX)->GetInstanceNum() != listLen ||
+                    (stacked && (w13Shape.GetDim(0) <= 0 || w13Shape.GetDim(0) != w2Shape.GetDim(0))),
+                    OP_LOGE(K_INNER_DEBUG, "Invalid W4A8 weight pair"), return ge::GRAPH_FAILED);
+
+    // Legacy per-expert tensors may have a leading 1. W13 has at least two panels.
+    info.isTransposeB = rank == baseRank + 1 && (stacked || w13Shape.GetDim(0) != 1);
+    uint32_t N;
     if (info.isTransposeB) {
-        // A panel packs eight K values per INT32. Per-expert lists omit the leading expert dimension.
-        auto w2 = context->GetDynamicInputTensor(WEIGHT2_INDEX, 0);
-        OP_TILING_CHECK(!info.isWeightNz || wDataType != ge::DT_INT32 || wTensorDims != (listLen == 1 ? 4U : 3U) ||
-                        w2 == nullptr || w2->GetDataType() != ge::DT_INT32 || w2->GetOriginShape().GetDimNum() != wTensorDims,
-                        OP_LOGE(context->GetNodeName(), "Expected paired W4A8 panels"), return ge::GRAPH_FAILED);
-        const auto &shape2 = w2->GetStorageShape();
-        N = shape1.GetDim(wTensorDims - 3) * W4A8_PANEL_N;
-        OP_TILING_CHECK(N == 0 || N % (2 * W4A8_PANEL_N) != 0 || shape1.GetDim(wTensorDims - 1) * 8 != K ||
-                        shape1.GetDim(wTensorDims - 2) != W4A8_PANEL_N || shape2.GetDim(wTensorDims - 2) != W4A8_PANEL_N ||
-                        shape2.GetDim(wTensorDims - 3) * W4A8_PANEL_N != K || shape2.GetDim(wTensorDims - 1) * 16 != N,
-                        OP_LOGE(context->GetNodeName(), "Invalid W4A8 panel shape"), return ge::GRAPH_FAILED);
-    } else if (wDataType == ge::DT_INT32) {
-        N *= 8;
+        const auto panels = w13Shape.GetDim(rank - 3);
+        OP_TILING_CHECK(!info.isWeightNz || wTensor->GetDataType() != ge::DT_INT32 ||
+                        panels <= 0 || panels > UINT32_MAX / W4A8_PANEL_N || panels % 2 != 0 ||
+                        K == 0 || K % W4A8_PANEL_N != 0 ||
+                        w13Shape.GetDim(rank - 2) != W4A8_PANEL_N || w13Shape.GetDim(rank - 1) != K / 8 ||
+                        w2Shape.GetDim(rank - 3) != K / W4A8_PANEL_N || w2Shape.GetDim(rank - 2) != W4A8_PANEL_N ||
+                        w2Shape.GetDim(rank - 1) != panels * (W4A8_PANEL_N / 16),
+                        OP_LOGE(K_INNER_DEBUG, "Invalid W4A8 panel shape"), return ge::GRAPH_FAILED);
+        N = panels * W4A8_PANEL_N;
+    } else if (wTensor->GetDataType() == ge::DT_INT32) {
+        const auto packedN = w13Shape.GetDim(rank - 1);
+        OP_TILING_CHECK((!stacked && rank == 3 && w2Shape.GetDim(0) != 1) ||
+                        packedN <= 0 || packedN > UINT32_MAX / 8 || K == 0 || K % 8 != 0 ||
+                        w13Shape.GetDim(rank - 2) != K || w2Shape.GetDim(rank - 1) != K / 8 ||
+                        w2Shape.GetDim(rank - 2) != packedN * 4,
+                        OP_LOGE(K_INNER_DEBUG, "Invalid W4A8 weight shape"), return ge::GRAPH_FAILED);
+        N = packedN * 8;
+    } else {
+        N = wTensor->GetStorageShape().GetDim(rank - 1);
     }
 
     uint32_t topK = expertIdxTensor->GetStorageShape().GetDim(1);
-    uint32_t expertPerRank;
-    if (listLen == 1) {
-        expertPerRank = wTensor->GetStorageShape().GetDim(0);
-    } else {
-        expertPerRank = listLen;
-    }
+    uint32_t expertPerRank = stacked ? w13Shape.GetDim(0) : listLen;
 
     info.M = M;
     info.N = N;
