@@ -446,7 +446,7 @@ function build_example()
     fi
 
     files=($(find ../ -path "*/${EXAMPLE_NAME}/examples/${pattern}*.cpp"))
-    if [[ "$ASCEND_SOC_UNITS" == "ascend950" ]]; then
+    if [[ "$ASCEND_SOC_UNITS" =~ ^ascend(950|960) ]]; then
         files+=($(find ../ -path "*/${EXAMPLE_NAME}/examples/arch35/${pattern}*.cpp"))
     fi
     if [[ "${EXAMPLE_MODE}" == "eager" ]]; then
