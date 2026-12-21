@@ -45,7 +45,7 @@ A pull request that changes source code cannot merge until a `/ci run` with `rea
 - `vllm_ascend/`, `setup.py`, `csrc/`, `cmake/`, `CMakeLists.txt`
 - `requirements.txt`, `requirements-dev.txt`, `pyproject.toml`, `packages.txt`
 - `tests/e2e/pull_request/`
-- `tools/` and `.github/workflows/scripts/test_selector.py`
+- `tools/`
 
 A pull request whose only source change is under `tests/ut/` does not need a label: it cannot change NPU behavior, so the gate passes once the lightweight tier has passed (the changed test files are selected automatically). This also means it can merge from the `basic` mode alone, without any `/ci run`.
 
@@ -57,7 +57,7 @@ Adding any other label — for example the `documentation` and `module:*` labels
 
 With `ready-precise` or no label, CI selects tests in two steps:
 
-1. `test_selector.py` builds a mapping from test cases to the source lines they cover, from the coverage data of earlier runs. It then recommends the tests that cover the changed lines. If a changed line has no mapping, it falls back to the enclosing function and then to the file.
+1. The `lb-actions/precision-test` plugin recommends the tests that cover the changed lines, using the coverage mapping built from earlier runs. If a changed line has no mapping, it falls back to the enclosing function and then to the file.
 2. `select_tests.py` routes each recommended test to a runner by its path and splits the tests of each runner into balanced groups, using the estimated run time of each test.
 
 The selected unit tests run in `unit-test`. The selected E2E tests run only when a label asks for them.
