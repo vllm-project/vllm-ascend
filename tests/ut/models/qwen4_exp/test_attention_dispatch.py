@@ -194,7 +194,7 @@ def test_metadata_builder_uses_phase_flags_for_prefill(builder):
         (qsa.QSAMXFP4Spec, torch.uint8, (1, 1, 128, 128), "PA_BNBD"),
     ],
 )
-def test_union_schedule_reuses_gbsa_metadata_config_only_while_bound(builder, monkeypatch, spec, dtype, shape, layout):
+def test_union_schedule_reuses_gbsa_metadata_config(builder, monkeypatch, spec, dtype, shape, layout):
     builder.kv_cache_spec = Mock(spec=spec) if spec else None
     config = builder.vllm_config
     config.kv_transfer_config = SimpleNamespace(is_kv_producer=True, is_kv_consumer=False)
@@ -247,15 +247,6 @@ def test_union_schedule_reuses_gbsa_metadata_config_only_while_bound(builder, mo
     assert schedule.call_args.kwargs["layout_kv"] == layout
     assert schedule.call_args.kwargs["quant_mode"] == 0
 
-    # A direct cache replacement on a non-leading layer must invalidate the saved layout.
-    original = layers["other"].kv_cache
-    layers["other"].kv_cache = (original[0].transpose(1, 2), original[1].transpose(1, 2), *original[2:])
-    assert prepare([9]) is None
-    layers["other"].kv_cache = ()
-    assert prepare([9]) is None
-    layers["other"].kv_cache = original
-    assert prepare([9]) is not None
-    assert schedule.call_count == 3
     if spec:
         config.kv_transfer_config = SimpleNamespace(is_kv_producer=False, is_kv_consumer=True)
         assert builder.build(0, _common([3, 17], prefill=True)).qsa_request_plan is None

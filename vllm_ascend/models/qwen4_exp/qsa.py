@@ -16,7 +16,6 @@
 
 import importlib
 import math
-import weakref
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -1465,24 +1464,12 @@ def qsa_metadata_build_scope(*, full_graph: bool, use_triton_indexer: bool = Fal
 class _UnionConfig:
     """Static metadata inputs for one bound group. Never cache step-specific counts or schedules."""
 
-    bindings: tuple[tuple[str, int, weakref.ReferenceType[torch.Tensor]], ...]
     candidate_slots: int
     gbsa_metadata_config: tuple[int, int, int, str]
-
-    def matches(self, context) -> bool:
-        # Each builder owns a fixed layer group. MRV2 may replace its KV caches.
-        for name, cache_id, key in self.bindings:
-            cache = getattr(context.get(name), "kv_cache", None)
-            if id(cache) != cache_id:
-                return False
-            if not isinstance(cache, tuple) or not cache or cache[0] is not key():
-                return False
-        return True
 
 
 def _resolve_union_config(context, layer_names: list[str], candidate_slots: int) -> _UnionConfig | None:
     gbsa_metadata_config = None
-    bindings = []
     for index, name in enumerate(layer_names):
         member = context.get(name)
         cache = getattr(member, "kv_cache", None)
@@ -1497,10 +1484,9 @@ def _resolve_union_config(context, layer_names: list[str], candidate_slots: int)
         if gbsa_metadata_config is not None and gbsa_metadata_config != layer_gbsa_metadata_config:
             return None
         gbsa_metadata_config = layer_gbsa_metadata_config
-        bindings.append((name, id(cache), weakref.ref(cache[0])))
     if gbsa_metadata_config is None:
         return None
-    return _UnionConfig(tuple(bindings), candidate_slots, gbsa_metadata_config)
+    return _UnionConfig(candidate_slots, gbsa_metadata_config)
 
 
 class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
@@ -1652,7 +1638,7 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
 
         # build() only plans quantized Union batches for a dedicated KV producer.
         config = getattr(self, "_union_config", None) if request_plan.union_batches else None
-        if config is not None and config.matches(context):
+        if config is not None:
             candidate_slots = config.candidate_slots
         else:
             candidate_slots = _compact_qsa_width(layer) - 3
