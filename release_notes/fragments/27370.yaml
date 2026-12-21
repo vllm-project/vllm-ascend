@@ -2,8 +2,9 @@ pr: 27370
 entries:
   - category: feature
     text: >-
-      Qwen3.8-Flash-Next HiSparse now supports Mooncake MemFabric layerwise
-      Push between TP1 and TP2, TP1 and TP4, or TP2 and TP4 in either direction.
-      Set `use_layerwise` to `true` on both sides and use the Decode-first proxy.
-      For TP1 Prefill, set `VLLM_KV_CACHE_LAYOUT=BLHNC` on Prefill.
-      For TP1 Decode, set `--block-size 512` on both sides.
+      Qwen3.8-Flash-Next HiSparse supports Mooncake MemFabric Pull and
+      layerwise Push between TP1 and TP2, TP1 and TP4, or TP2 and TP4 in
+      either direction. Pull is the default. For Push, set `use_layerwise`
+      to `true` on both sides and use the Decode-first proxy.
+      Set `VLLM_KV_CACHE_LAYOUT=BLHNC` only on TP1 Prefill. For TP1 Decode,
+      leave the layout at its default and set `--block-size 512` on both sides.

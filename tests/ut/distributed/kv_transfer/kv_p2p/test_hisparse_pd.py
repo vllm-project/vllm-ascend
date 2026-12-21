@@ -57,7 +57,8 @@ QSA_CONFIG = NS(
 def test_layerwise_push_prefill_pipeline_to_tp8(monkeypatch, stage_layers):
     worker = _MemFabricPushWorker.__new__(_MemFabricPushWorker)
     worker.tp_size, worker.pcp_size, worker.pp_size, worker.dcp_size = 1, 8, 2, 1
-    worker._layer_indices = dict.fromkeys(stage_layers, 0)
+    worker._layer_indices = worker.layer_name_to_spec_index = dict.fromkeys(stage_layers, 0)
+    worker.kv_cache_specs = [MLAAttentionSpec(block_size=4, num_kv_heads=1, head_size=8, dtype=torch.float16)]
     pp = NS(hisparse_host_layers=("layer0", "layer1"), layer_names=("layer0", "layer1"))
     remote = NS(tp_size=8, pcp_size=1, pp_size=1, dcp_size=1, metadata_by_pp_rank={0: pp})
     monkeypatch.setattr(MooncakePushConnectorWorker, "_get_remote_metadata", lambda self, params: remote)
@@ -75,11 +76,12 @@ def make_consumer_worker(config, context, *, qsa=False, rank=0, tp_size=1, push=
         parallel_config=NS(cp_kv_cache_interleave_size=16),
         compilation_config=NS(static_forward_context=context),
     )
+    if qsa:
+        vllm_config.model_config = QSA_CONFIG.model_config
+        vllm_config.attention_config = QSA_CONFIG.attention_config
     if push:
         worker = _HiSparsePushWorker.__new__(_HiSparsePushWorker)
         worker._transfer_partition_cache = {}
-        vllm_config.model_config = QSA_CONFIG.model_config
-        vllm_config.attention_config = QSA_CONFIG.attention_config
     else:
         with patch.object(MooncakePullConnectorWorker, "__init__", return_value=None):
             worker = _HiSparsePDWorker(vllm_config, "consumer", config, is_qsa=qsa)
@@ -421,7 +423,7 @@ def test_qsa_pull_rejects_invalid_page_layout(host_bytes, host_stride, peer_stri
     remote.block_shapes = [[(1, 2, 2)] * 2]
     remote.block_lens, remote.block_strides = [[8, 8]], [peer_strides]
     with pytest.raises(ValueError, match=error):
-        thread._host_pull_components(spec, 0, 0, [1000, 2000], remote)
+        thread._host_pull_components(spec, 0, 0, [1000, 2000], remote, 0, 2)
 
 
 def test_pull_reads_one_descriptor_per_packed_mla_page():
@@ -496,7 +498,62 @@ def test_pull_rejects_unsupported_decode_topology(decode_pcp, decode_dcp, prefil
         thread._build_remote_transfer_layout(remote)
 
 
-@pytest.mark.parametrize("tp,pcp,dcp", [(1, 1, 1), (2, 2, 1), (2, 1, 2)])
+@pytest.mark.parametrize(
+    "prefill_tp,decode_tp,expected",
+    [(4, 2, [[0, 1], [2, 3]]), (2, 4, [[0], [0], [1], [1]])],
+)
+def test_qsa_pull_selects_replicas_for_each_kv_head(prefill_tp, decode_tp, expected):
+    remote = make_metadata_groups(tp_size=prefill_tp)
+    for rank, replicas in enumerate(expected):
+        thread = make_thread(thread_cls=_QSAHiSparsePullThread, tp_size=decode_tp, tp_rank=rank)
+        thread.kv_cache_config.kv_cache_groups[0].host_resident = True
+        groups, _ = thread._build_remote_transfer_layout(remote)
+        assert groups[0][(0, 0)] == [replicas]
+
+
+@pytest.mark.parametrize("prefill_tp,decode_tp", [(1, 2), (1, 4), (2, 1), (4, 1)])
+def test_qsa_pull_splits_and_merges_kv_heads(prefill_tp, decode_tp):
+    thread, remote = pull_layout(_QSAHiSparsePullThread)
+    thread.tp_size = decode_tp
+    local_heads, remote_heads = max(1, 2 // decode_tp), max(1, 2 // prefill_tp)
+    thread.kv_cache_specs = [NS(block_size=3, num_kv_heads=local_heads, head_size=2, dtype=torch.bfloat16)]
+    # [K/V, page, head, token]. Leave one extra head as padding after each page.
+    planes = np.arange(2 * 2 * 3 * 3, dtype=np.uint32).reshape(2, 2, 3, 3)
+    head_bytes = planes.strides[2]
+    thread.block_lens = [[2 * head_bytes * local_heads]]
+    thread.block_strides = [[thread.block_lens[0][0] + 8]]
+    remote.block_shapes = [[(remote_heads, 3, 2)] * 2]
+    remote.block_lens = [[head_bytes * remote_heads] * 2]
+    remote.block_strides = [[planes.strides[1]] * 2]
+    for rank in range(decode_tp):
+        thread.tp_rank = rank
+        dst = np.full((2, 6 * local_heads + 2), 99, dtype=np.uint32)
+        thread.kv_caches_base_addr = [[dst.ctypes.data]]
+        head = rank * 2 // decode_tp
+        for src_rank in [0] if prefill_tp == 1 else [prefill_tp - 1, 0]:
+            first = src_rank * 2 // prefill_tp
+            remote.metadata_by_pcp_rank[0].metadata_by_tp_rank[src_rank] = NS(
+                kv_caches_base_addr=[[plane[0, first].ctypes.data for plane in planes]]
+            )
+            local, peer, sizes = [], [], []
+            callback = thread._append_spec_transfer_addresses(
+                0, 0, src_rank, 1, prefill_tp, 1, {(0, 0): [("r", [1, 0], [0, 1])]}, remote, local, peer, sizes
+            )
+            targets, sources, lengths = _flatten_chunks(local, peer, sizes)
+            if prefill_tp == 1:
+                assert lengths == [head_bytes] * 4  # Two pages, one READ per K/V plane.
+            else:
+                assert callback is None  # Another producer owns the other head in this page.
+            for target, source, size in zip(targets, sources, lengths, strict=True):
+                ctypes.memmove(int(target), int(source), int(size))
+            if callback:
+                callback()
+        expected = planes[:, ::-1, head : head + local_heads].transpose(1, 3, 2, 0).reshape(2, -1)
+        np.testing.assert_array_equal(dst[:, :-2], expected)
+        assert (dst[:, -2:] == 99).all()
+
+
+@pytest.mark.parametrize("tp,pcp,dcp", [(3, 1, 1), (8, 1, 1), (2, 2, 1), (2, 1, 2)])
 def test_qsa_pull_checks_producer_topology_at_handshake(tp, pcp, dcp):
     thread = make_thread(thread_cls=_QSAHiSparsePullThread, tp_size=2)
     remote = replace(make_metadata_groups(tp_size=tp, pcp_size=pcp), dcp_size=dcp)
@@ -562,13 +619,14 @@ def test_qsa_pd_requires_all_state_owners(qsa_pd_cache, state, missing):
 
 
 @pytest.mark.parametrize("has_indexer_layer", [True, False])
-def test_qsa_pd_keeps_host_source_and_binds_indexer_pages(qsa_pd_cache, has_indexer_layer):
-    # The allocator exposes heads first and packs several indexer pages together.
+def test_qsa_pd_keeps_host_source_and_indexer_manager_blocks(qsa_pd_cache, has_indexer_layer):
     source = torch.empty(4, 128, 2, 16).transpose(1, 2)
-    indexer = torch.empty(8, 32, 1, 8)
+    # Four pages per block, separated by another layer's four pages.
+    indexer = torch.empty(12, 32, 1, 8)
+    manager = indexer.view(3, 1, 128, 8)[::2]
     context = {"indexer": NS(kv_cache=indexer)} if has_indexer_layer else {}
     worker = make_consumer_worker(qsa_pd_cache, context, qsa=True)
-    caches = {"source": source, "indexer": indexer.reshape(2, 128, 1, 8)}
+    caches = {"source": source, "indexer": manager}
     if not has_indexer_layer:
         with pytest.raises(RuntimeError, match="requires bound KV views for layer 'indexer'"):
             worker._prepare_destination_caches(caches, {0, 1})
@@ -576,10 +634,11 @@ def test_qsa_pd_keeps_host_source_and_binds_indexer_pages(qsa_pd_cache, has_inde
 
     worker._prepare_destination_caches(caches, {0, 1})
     assert caches["source"] is source
-    assert caches["indexer"][0] is indexer
+    assert caches["indexer"] is manager
 
 
-def test_qsa_push_registers_indexer_manager_stride(qsa_pd_cache):
+@pytest.mark.parametrize("push", [False, True])
+def test_qsa_pd_registers_indexer_manager_stride(qsa_pd_cache, push):
     from vllm.v1.worker.utils import AttentionGroup, bind_kv_cache_to_layers, map_kv_caches_to_kernel_blocks
 
     from vllm_ascend.hisparse.binding import prepare_hisparse_cache_views
@@ -610,7 +669,7 @@ def test_qsa_push_registers_indexer_manager_stride(qsa_pd_cache):
         ],
     )
     context = {"ring": NS(kv_cache=ring), "gdn": NS(kv_cache=planes)}
-    worker = make_consumer_worker(config, context, push=True)
+    worker = make_consumer_worker(config, context, qsa=True, push=push)
     layer = AscendQSACompressedKeyCache(
         vllm_config=worker.vllm_config,
         cache_config=NS(block_size=512),
@@ -627,8 +686,13 @@ def test_qsa_push_registers_indexer_manager_stride(qsa_pd_cache):
     assert layer.kv_cache.stride(0) * layer.kv_cache.element_size() == stride // 4
 
     worker._register_transfer_buffers = MagicMock()
-    with patch("vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_worker.MooncakeDecodeListenerThread"):
-        worker.register_kv_caches(caches)
+    if push:
+        with patch("vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_worker.MooncakeDecodeListenerThread"):
+            worker.register_kv_caches(caches)
+    else:
+        with patch.object(worker, "_build_recving_thread") as build:
+            build.side_effect = lambda cls, ready: MagicMock(start=ready.set)
+            worker.register_kv_caches(caches)
     index = worker.transfer_metadata.layer_names.index("indexer")
     assert worker.transfer_metadata.block_strides[index] == [stride]
     assert worker.transfer_metadata.block_lens[index] == [manager[0].nbytes]
@@ -835,6 +899,10 @@ def _push_addresses(
         event=None,
         partition=(0, 0, 1),
     )
+    if host_shape:
+        with patch.object(MooncakePushConnectorWorker, "_get_remote_metadata", return_value=batch.remote_metadata):
+            worker.pp_size = 1
+            worker._get_remote_metadata({})
     peer = pp.metadata_by_pcp_rank[0].metadata_by_tp_rank[0]
     src_addrs, dst_addrs, lengths = worker._build_attention_transfer_arrays(batch, 0, 0, pp, peer, spec)
     assert all(a.dtype == np.uint64 and a.flags.c_contiguous for a in (src_addrs, dst_addrs, lengths))
@@ -860,8 +928,10 @@ def test_qsa_push_interleaves_partial_kv_rows_in_host_page(values, expected):
 
 @pytest.mark.parametrize("p_tp,d_tp", [(4, 2), (2, 4), (1, 2), (1, 4), (2, 1), (4, 1), (2, 2), (4, 4)])
 def test_qsa_push_writes_each_destination_head_once(p_tp, d_tp):
+    from vllm_ascend.models.qwen4_exp.qsa import AscendQSABackend
+
     p_heads, d_heads = max(1, 2 // p_tp), max(1, 2 // d_tp)
-    spec = replace(make_full_spec(4, p_heads), head_size=1, head_size_v=1)
+    spec = AscendQSABackend.customize_spec(replace(make_full_spec(4, p_heads), head_size=1, head_size_v=1))
     worker = _MemFabricPushWorker.__new__(_MemFabricPushWorker)
     worker.tp_size, worker.pcp_size, worker.dcp_size, worker.pcp_rank = p_tp, 1, 1, 0
     worker._layer_indices = worker.layer_name_to_spec_index = {"main": 0}
@@ -888,6 +958,9 @@ def test_qsa_push_writes_each_destination_head_once(p_tp, d_tp):
     )
     pp = replace(pp, hisparse_host_layers=("main",))
     remote = make_metadata_groups(tp_size=d_tp, pp_metadata=pp)
+    worker.pp_size = 1
+    with patch.object(MooncakePushConnectorWorker, "_get_remote_metadata", return_value=remote):
+        worker._get_remote_metadata({})
     req = _push_request([1, 0], [0, 1], 3, 5)
     for rank, peer in pp.metadata_by_pcp_rank[0].metadata_by_tp_rank.items():
         host.fill(99)
@@ -918,9 +991,10 @@ def test_qsa_push_writes_each_destination_head_once(p_tp, d_tp):
         ([8, 6], (1, 4, 2), "separate K and V"),
         ([8, 8], (1, 2, 4), "Host shape"),
         ([8, 8], (1, 2, 2, 2), "Host shape"),
+        ([8, 8], (2, 4, 2), "Host page size"),
     ],
 )
-def test_qsa_push_rejects_incompatible_kv_layout(sizes, shape, error):
+def test_qsa_push_rejects_incompatible_kv_layout_at_handshake(sizes, shape, error):
     spec = replace(make_full_spec(4), head_size=1, head_size_v=1)
     src = [ctypes.create_string_buffer(size) for size in sizes]
     dst = [ctypes.create_string_buffer(16)]
