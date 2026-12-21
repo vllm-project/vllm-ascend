@@ -12,10 +12,14 @@ from __future__ import annotations
 from copy import copy
 from typing import TYPE_CHECKING, NamedTuple
 
+from vllm.logger import logger
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
 from vllm_ascend.core.kv_cache_compat import UniformTypeKVCacheSpecs, get_group_layout
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import require_aligned_batch_results
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import (
+    BatchResultShapeError,
+    require_aligned_batch_results,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import (
     get_partial_block_index,
     sliding_window_pages,
@@ -211,8 +215,12 @@ def _open_puts(worker, slots):
         # Like the layerwise path, leave an existing PUT to its owner.
         # The competing writer may still be in flight during an existence probe.
         rejected = [key for key, code in zip(missing, codes, strict=True) if code not in (0, _OBJECT_ALREADY_EXISTS)]
-        if rejected and worker._filter_pool_existing_keys(rejected):
-            raise RuntimeError("Mooncake offload could not open a required PUT session")
+        if rejected and (failed := worker._filter_pool_existing_keys(rejected)):
+            logger.error("Mooncake offload could not open a required PUT session, failed=%d", len(failed))
+    except BatchResultShapeError as exc:
+        worker._queue_layerwise_revoke_keys(list(started))
+        logger.error("Invalid offload PUT results: %s", exc)
+        return
     except Exception:
         worker._queue_layerwise_revoke_keys(list(started))
         raise
