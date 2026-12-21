@@ -1431,12 +1431,10 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             if request.load_spec is None or not request.load_spec.can_load:
                 continue
             cached_tokens = request.load_spec.kvpool_cached_tokens
-            if not self.layerwise_offload and not getattr(self, "use_eagle", False):
+            use_eagle = getattr(self, "use_eagle", False)
+            if not self.layerwise_offload and not use_eagle:
                 cached_tokens = request.load_spec.pool_hit_tokens
-            if (
-                getattr(self, "use_eagle", False)
-                and request.load_spec.kvpool_cached_tokens == request.target_token_len - 1
-            ):
+            if use_eagle and request.load_spec.kvpool_cached_tokens == request.target_token_len - 1:
                 # Full-hit path: the trailing block is recomputed and will be
                 # re-stored by the normal save path, so never skip it here.
                 logger.debug(
@@ -1450,16 +1448,8 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             )
             load_start_block = request.load_spec.vllm_cached_tokens // block_size if not reuses_buffer else 0
             cached_full_blocks = cached_tokens // block_size
-            if (
-                self.layerwise_offload
-                and not request.load_spec.layerwise_previous_step
-                and not getattr(self, "use_eagle", False)
-            ):
-                # Restore the verified full page containing the adopted endpoint,
-                # without extending the recovery window to the raw pool hit.
-                cached_full_blocks = min(
-                    (cached_tokens + block_size - 1) // block_size, request.load_spec.pool_hit_tokens // block_size
-                )
+            if self.layerwise_offload and not use_eagle and not request.load_spec.layerwise_previous_step:
+                cached_full_blocks = request.load_spec.offload_blocks(block_size)
             full_blocks = min(cached_full_blocks, len(group_block_hashes))
             partial_block_index = None
             if self.layerwise_offload and request.load_spec.layerwise_previous_step:

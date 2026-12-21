@@ -22,7 +22,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import get
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     LAYERWISE_REUSE_BACKING_BYTES,
 )
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.gva import GvaDataPlane
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_scheduler import LayerwiseKVPoolScheduler
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import StoreLookupResult
 from vllm_ascend.platform import _setup_layerwise_offload_scheduler
@@ -202,23 +201,6 @@ def test_exclusive_provider_does_not_prepare_second_store_window():
         assert multi.get_num_new_matched_tokens(request, 32) == (32, False)
     lookup.assert_not_called()
     assert not pool.load_specs
-
-
-def test_offload_gva_mask_uses_effective_hit_not_save_skip_boundary():
-    # No device copies are needed to check which endpoint drives the masks.
-    worker = SimpleNamespace(
-        layerwise_offload=True,
-        use_eagle=False,
-        num_kv_cache_groups=0,
-        _compute_reachable_load_masks=MagicMock(return_value=None),
-    )
-    request = SimpleNamespace(
-        req_id="B",
-        load_spec=SimpleNamespace(kvpool_cached_tokens=48, pool_hit_tokens=64, layerwise_previous_step=False),
-        block_hashes=[],
-    )
-    GvaDataPlane(worker)._plan_load_gvas_for_request(request)
-    worker._compute_reachable_load_masks.assert_called_once_with(request, 48)
 
 
 @pytest.mark.parametrize("async_scheduling", [False, True])

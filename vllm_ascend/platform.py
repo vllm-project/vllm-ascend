@@ -1868,27 +1868,20 @@ def _setup_layerwise_offload_scheduler(vllm_config: VllmConfig, ascend_config) -
 
     if get_layerwise_offload_config(getattr(vllm_config, "kv_transfer_config", None)) is None:
         return
-    scheduler_config = vllm_config.scheduler_config
-    scheduler_cls = scheduler_config.scheduler_cls
-    # Never replace an explicitly selected strategy or the balance patch.
-    # Unsupported strategies are rejected only if the cache plan reuses layers.
-    if scheduler_cls is None and ascend_config.scheduler_config.enable_balance_scheduling:
-        return
-    defaults = {
-        "vllm.v1.core.sched.scheduler.Scheduler": "LayerwiseOffloadScheduler",
-        "vllm.v1.core.sched.async_scheduler.AsyncScheduler": "LayerwiseOffloadAsyncScheduler",
-    }
-    if scheduler_cls is None:
-        scheduler_cls = (
-            "vllm.v1.core.sched.async_scheduler.AsyncScheduler"
-            if scheduler_config.async_scheduling
-            else "vllm.v1.core.sched.scheduler.Scheduler"
-        )
-    if isinstance(scheduler_cls, str) and scheduler_cls in defaults:
-        scheduler_config.scheduler_cls = f"vllm_ascend.core.layerwise_offload_scheduler.{defaults[scheduler_cls]}"
-        return
-    # Keep user-selected strategies. Validate their recovery hook only when
-    # the resolved cache plan actually reuses layers, not merely from a flag.
+    cfg = vllm_config.scheduler_config
+    if cfg.scheduler_cls is None:
+        if ascend_config.scheduler_config.enable_balance_scheduling:
+            return
+        async_mode = cfg.async_scheduling
+    elif cfg.scheduler_cls in (
+        "vllm.v1.core.sched.scheduler.Scheduler",
+        "vllm.v1.core.sched.async_scheduler.AsyncScheduler",
+    ):
+        async_mode = cfg.scheduler_cls.endswith(".AsyncScheduler")
+    else:
+        return  # Preserve specialized strategies until the cache plan is known.
+    name = "LayerwiseOffloadAsyncScheduler" if async_mode else "LayerwiseOffloadScheduler"
+    cfg.scheduler_cls = f"vllm_ascend.core.layerwise_offload_scheduler.{name}"
 
 
 def _swa_bounded_replay_unsupported_mode(ascend_config) -> str | None:

@@ -521,12 +521,10 @@ class GvaDataPlane(LayerwiseDataPlane):
         worker = self._worker
         assert request.load_spec is not None
         cached_tokens = request.load_spec.kvpool_cached_tokens
-        if not worker.layerwise_offload and not getattr(worker, "use_eagle", False):
+        use_eagle = getattr(worker, "use_eagle", False)
+        if not worker.layerwise_offload and not use_eagle:
             cached_tokens = request.load_spec.pool_hit_tokens
-        if (
-            getattr(worker, "use_eagle", False)
-            and request.load_spec.kvpool_cached_tokens == request.target_token_len - 1
-        ):
+        if use_eagle and request.load_spec.kvpool_cached_tokens == request.target_token_len - 1:
             # Full-hit path: the trailing block is recomputed and will be
             # re-stored by the normal save path, so never skip it here.
             logger.debug(
@@ -551,17 +549,8 @@ class GvaDataPlane(LayerwiseDataPlane):
                 0 if worker.layerwise_offload else request.load_spec.vllm_cached_tokens // effective_block_size
             )
             cached_full_blocks = cached_tokens // effective_block_size
-            if (
-                worker.layerwise_offload
-                and not request.load_spec.layerwise_previous_step
-                and not getattr(worker, "use_eagle", False)
-            ):
-                # Restore the verified full page containing the adopted endpoint,
-                # without extending the recovery window to the raw pool hit.
-                cached_full_blocks = min(
-                    (cached_tokens + effective_block_size - 1) // effective_block_size,
-                    request.load_spec.pool_hit_tokens // effective_block_size,
-                )
+            if worker.layerwise_offload and not use_eagle and not request.load_spec.layerwise_previous_step:
+                cached_full_blocks = request.load_spec.offload_blocks(effective_block_size)
             full_blocks = min(cached_full_blocks, len(group_block_hashes))
             get_saved_key = None
             partial_block_index = None

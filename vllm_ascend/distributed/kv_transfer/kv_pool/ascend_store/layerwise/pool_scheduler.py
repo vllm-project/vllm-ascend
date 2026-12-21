@@ -74,8 +74,6 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         ):
             raise ValueError(
                 "Layerwise shared-buffer offload requires a scheduler that coordinates local prefix recovery. "
-                "Use the default scheduler, or integrate "
-                "LayerwiseOffloadSchedulerMixin into the custom class."
             )
         self.block_key_hybrid = self.use_block_key_layerwise and self.use_hybrid
         self._single_group_mooncake_producer = (
@@ -269,26 +267,23 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
 
     def get_local_cache_hit_limit(self, request: Request, max_cache_hit_length: int | None = None) -> int | None:
         """Bound initial APC adoption by this attempt's recoverable pool hit."""
-        self._prepared_prefix_loads.pop(request.request_id, None)
-        if not self.layerwise_offload or request.num_computed_tokens != 0:
+        if not self.layerwise_offload or request.num_computed_tokens:
             return None
-        self.load_specs.pop(request.request_id, None)
-        self._prepared_prefix_loads[request.request_id] = None
-        # A local-only request cannot use displaced layer KV. Recompute it
-        # without changing Request's external-read/scoring contract.
+        rid = request.request_id
+        self.load_specs.pop(rid, None)
+        self._prepared_prefix_loads[rid] = None
         if not self.enable_lookup or request.skip_reading_external_kv:
             return 0
-        token_len = request.get_max_cache_hit_length(max_cache_hit_length)
-        result = self._lookup_external_hit_tokens(request, 0, token_len)
-        hit_tokens, _ = self._process_lookup_result(request, 0, result)
-        self._prepared_prefix_loads[request.request_id] = self.load_specs.pop(request.request_id, None)
-        return hit_tokens
+        limit = request.get_max_cache_hit_length(max_cache_hit_length)
+        result = self._lookup_external_hit_tokens(request, 0, limit)
+        hit, _ = self._process_lookup_result(request, 0, result)
+        self._prepared_prefix_loads[rid] = self.load_specs.pop(rid, None)
+        return hit
 
     def get_num_new_matched_tokens(self, request: Request, num_computed_tokens: int) -> tuple[int, bool]:
         if request.request_id not in getattr(self, "_prepared_prefix_loads", {}):
             return super().get_num_new_matched_tokens(request, num_computed_tokens)
         load_spec = self._prepared_prefix_loads.pop(request.request_id)
-        self.load_specs.pop(request.request_id, None)
         if load_spec is None:
             return 0, False
         if num_computed_tokens > load_spec.kvpool_cached_tokens:

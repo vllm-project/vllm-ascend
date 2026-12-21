@@ -469,21 +469,17 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
         if getattr(self, "_requires_full_dspark_prompt", False):
             return None
         provider = getattr(self, "_dspark_prefix_provider_index", None)
-        if provider is not None:
-            children = [self._connectors[provider]]
-        else:
-            for connector in self._connectors:
-                has_preempted = getattr(connector, "has_preempted_request", None)
-                if has_preempted is not None and has_preempted(request.request_id):
-                    return None
-            children = self._connectors
+        children = self._connectors if provider is None else [self._connectors[provider]]
+        if provider is None and any(
+            check(request.request_id) for child in children if (check := getattr(child, "has_preempted_request", None))
+        ):
+            return None
         limits = []
-        for connector in children:
-            prepare = getattr(type(connector), "get_local_cache_hit_limit", None)
-            limit = prepare(connector, request, max_cache_hit_length) if prepare is not None else None
-            if limit is not None:
+        for child in children:
+            prepare = getattr(type(child), "get_local_cache_hit_limit", None)
+            if prepare and (limit := prepare(child, request, max_cache_hit_length)) is not None:
                 limits.append(limit)
-        return min(limits) if limits else None
+        return min(limits, default=None)
 
     def update_state_before_preempt(
         self,
