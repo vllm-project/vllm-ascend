@@ -1,17 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-import runpy
-from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 import torch
 from vllm.models.kimi_k3.nvidia.kda_metadata import KDARecoverSSMCommitMetadata, KimiK3KDAMetadataBuilder
 
+from tests.ut.ops.test_gdn_attn_builder import BatchSpec, _make_builder, create_common_attn_metadata
+from tests.ut.ops.test_kimi_kda_recoverssm import make_layer
 from vllm_ascend.core.kv_cache_compat import LegacyMambaSpec
-from vllm_ascend.models.glm5next.recoverssm_metadata import AscendKDARecoverSSMMetadataBuilder
-from vllm_ascend.ops.triton.kda.recoverssm import KDARecoverSSMCommitContext
+from vllm_ascend.models.glm5next.recoverssm_metadata import (
+    AscendKDARecoverSSMMetadataBuilder,
+    Glm5NextRecoverSSMMetadataBuilder,
+)
+from vllm_ascend.ops.triton.kda import recoverssm
 
 
 @pytest.mark.parametrize("graph_mode", [False, True])
@@ -70,54 +73,37 @@ def test_align_indices_follow_sequence_position_and_refresh_each_step(monkeypatc
         torch.testing.assert_close(table, original, atol=0, rtol=0)
 
 
-def test_upstream_context_creation_uses_ascend_patch_and_caches(monkeypatch):
-    from vllm.models.kimi_k3.nvidia.ops import recoverssm
+def test_glm_commit_context_is_cached_per_builder(monkeypatch):
+    monkeypatch.setattr(recoverssm, "init_device_properties_triton", lambda: None)
+    monkeypatch.setattr(recoverssm, "is_conv_state_dim_first", lambda: True)
+    device = torch.device("cpu")
+    forward_context = MagicMock(spec=dict)
+    forward_context.__getitem__.return_value = make_layer(rows=16, verify_dtype=torch.float32)
 
-    monkeypatch.setattr(recoverssm, "KDARecoverSSMCommitContext", None)
-    patch = runpy.run_path(str(Path(__file__).parents[3] / "vllm_ascend/patch/worker/patch_kda_recoverssm.py"))
-    builder = AscendKDARecoverSSMMetadataBuilder.__new__(AscendKDARecoverSSMMetadataBuilder)
-    builder.recoverssm_context = None
-    builder.layer_names = ["layer0", "layer1"]
-    layers = [SimpleNamespace(recoverssm_backend="triton") for _ in builder.layer_names]
-    builder.vllm_config = SimpleNamespace(
-        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type="glm5_next")),
-        cache_config=SimpleNamespace(use_replayssm=True),
-        compilation_config=SimpleNamespace(static_forward_context=dict(zip(builder.layer_names, layers))),
-        scheduler_config=SimpleNamespace(max_num_seqs=12),
-        num_speculative_tokens=5,
-    )
-    patch["patch_kda_recoverssm"](builder.vllm_config)
-    assert recoverssm.KDARecoverSSMCommitContext is KDARecoverSSMCommitContext
-    context = object()
-    create = Mock(return_value=context)
-    monkeypatch.setattr(KDARecoverSSMCommitContext, "create", create)
-    assert builder._get_recoverssm_context() is context
-    assert builder._get_recoverssm_context() is context
-    create.assert_called_once()
-    args, kwargs = create.call_args
-    assert args == (layers,)
-    assert kwargs["spec_query_len"] == 6
-    assert kwargs["max_num_reqs"] == 12
-    # Both supported versions use the Triton commit backend.
-    assert kwargs.get("backend", "triton") == "triton"
+    def make_builder(spec, names, config, device):
+        config.cache_config.use_kda_recoverssm = True
+        config.compilation_config.static_forward_context = forward_context
+        return Glm5NextRecoverSSMMetadataBuilder(spec, names, config, device)
 
+    common = create_common_attn_metadata(BatchSpec(seq_lens=[8], query_lens=[4]), 16, device)
+    common.is_prefilling.zero_()
+    accepted = torch.tensor([1], dtype=torch.int32)
+    drafts = torch.tensor([3], dtype=torch.int32)
 
-@pytest.mark.parametrize("model_type", ["glm5_next", "glm5_next_text", "kimi_k3", None])
-@pytest.mark.parametrize("enabled", [False, True])
-def test_context_patch_is_limited_to_enabled_glm(monkeypatch, model_type, enabled):
-    from vllm.models.kimi_k3.nvidia.ops import recoverssm
+    builder = _make_builder(device=device, num_heads=2, num_speculative_tokens=3, builder_cls=make_builder)
+    original = builder.build(0, common, accepted, drafts).recoverssm_context
+    assert isinstance(original, recoverssm.KDARecoverSSMCommitContext)
+    forward_context.reset_mock()
+    assert builder.build(0, common, accepted, drafts).recoverssm_context is original
+    forward_context.__getitem__.assert_not_called()
 
-    original = object()
-    monkeypatch.setattr(recoverssm, "KDARecoverSSMCommitContext", original)
-    patch = runpy.run_path(str(Path(__file__).parents[3] / "vllm_ascend/patch/worker/patch_kda_recoverssm.py"))
-    assert recoverssm.KDARecoverSSMCommitContext is original
-    config = SimpleNamespace(
-        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type=model_type)) if model_type else None,
-        cache_config=SimpleNamespace(use_replayssm=enabled),
-    )
-    patch["patch_kda_recoverssm"](config)
-    expected = KDARecoverSSMCommitContext if enabled and model_type in ("glm5_next", "glm5_next_text") else original
-    assert recoverssm.KDARecoverSSMCommitContext is expected
+    builder = _make_builder(device=device, num_heads=2, num_speculative_tokens=3, builder_cls=make_builder)
+    layer = make_layer(rows=16, verify_dtype=torch.float32)
+    forward_context.__getitem__.return_value = layer
+    fresh = builder.build(0, common, accepted, drafts).recoverssm_context
+    assert fresh is not original
+    assert fresh.state_base_addrs.tolist() == [layer.kv_cache[1].data_ptr()]
+    assert fresh.correction_caches[0] is layer.recoverssm_records.correction
 
 
 def test_graph_padding_is_excluded_from_sampler_commit_rows(monkeypatch):

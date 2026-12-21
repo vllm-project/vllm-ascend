@@ -73,8 +73,16 @@ These model, attention, quantization, distributed, and utility modules retain
 their existing paths. Their use depends on model, hardware, and feature
 configuration rather than the runner input or sampling interface.
 
+HY4 DFly's C8 layout preparation and CANN dispatch live in
+[`models/hy_v4_flash/dfly_attention.py`](../../models/hy_v4_flash/dfly_attention.py).
+The HY4 subdirectory below contains only Triton implementations; the model
+calls shared normalization, activation and attention-gate operators directly.
+
 | Module | Functional area |
 | --- | --- |
+| [hy_v4_flash/compact_draft_c8_rows.py](hy_v4_flash/compact_draft_c8_rows.py) | HY4 DFly; [operator contract](docs/hy4_compact_draft_c8_rows.md) |
+| [hy_v4_flash/build_dfly_reuse_indices.py](hy_v4_flash/build_dfly_reuse_indices.py) | HY4 DFly; [operator contract](docs/hy4_build_dfly_reuse_indices.md) |
+| [hy_v4_flash/gated_residual.py](hy_v4_flash/gated_residual.py) | HY4 DFly; [operator contract](docs/hy4_gated_residual.md) |
 | [activation/swiglu_quant.py](activation/swiglu_quant.py) | Activation/quantization |
 | [activation/swiglustep.py](activation/swiglustep.py) | Activation/quantization |
 | [ascend_jit_warmup.py](ascend_jit_warmup.py) | Shared JIT warmup infrastructure |
@@ -120,9 +128,7 @@ configuration rather than the runner input or sampling interface.
 | [gdn/gdn_recoverssm_commit.py](gdn/gdn_recoverssm_commit.py) | GDN RecoverSSM commit. [Operator documentation](docs/gdn_recoverssm_commit.md) |
 | [gdn/gdn_recoverssm_verify.py](gdn/gdn_recoverssm_verify.py) | GDN RecoverSSM verify. [Operator documentation](docs/gdn_recoverssm_verify.md) |
 | [glm5_next_cann_keypool.py](glm5_next_cann_keypool.py) | Model/attention primitive or shared utility |
-| [glm5_next_kpool_tail_compress.py](glm5_next_kpool_tail_compress.py) | Model/attention primitive or shared utility |
 | [pad_rows.py](pad_rows.py) | [Row padding and cropping](docs/pad_rows.md) |
-| [glm5_next_lightning_indexer.py](glm5_next_lightning_indexer.py) | Model/attention primitive or shared utility |
 | [kda/chunk_delta_h.py](kda/chunk_delta_h.py) | KDA computation |
 | [kda/chunked_verify.py](kda/chunked_verify.py) | GLM KDA RecoverSSM chunked verification. [Operator documentation](docs/kda_chunked_verify.md) |
 | [kda/conv_state.py](kda/conv_state.py) | KDA computation |
@@ -145,12 +151,16 @@ configuration rather than the runner input or sampling interface.
 | [linearnorm/split_qkv_rmsnorm_rope_simt.py](linearnorm/split_qkv_rmsnorm_rope_simt.py) | Normalization/rotary fusion |
 | [linearnorm/split_qkv_rmsnorm_rope_vnorm.py](linearnorm/split_qkv_rmsnorm_rope_vnorm.py) | Normalization/rotary fusion |
 | [linearnorm/split_qkv_tp_rmsnorm_rope.py](linearnorm/split_qkv_tp_rmsnorm_rope.py) | Normalization/rotary fusion |
+| [lora_expand.py](lora_expand.py) | [LoRA BGMV and SGMV Expand](docs/lora_expand.md) |
+| [lora_shrink.py](lora_shrink.py) | [LoRA BGMV and SGMV Shrink](docs/lora_shrink.md) |
 | [mamba/causal_conv1d.py](mamba/causal_conv1d.py) | Model state/attention |
 | [mamba/compact_conv_state.py](mamba/compact_conv_state.py) | [RecoverSSM convolution compaction](docs/compact_conv_state.md) |
 | [mamba/lightning_attn.py](mamba/lightning_attn.py) | Model state/attention |
 | [mamba/prepare_commit_plan.py](mamba/prepare_commit_plan.py) | [RecoverSSM commit planning](docs/prepare_commit_plan.md) |
 | [mamba/state_index.py](mamba/state_index.py) | Model state/attention |
 | [mamba/state_ops.py](mamba/state_ops.py) | Model state/attention |
+| [msa/minimax_fp8_wire.py](msa/minimax_fp8_wire.py) | MiniMax-M3 native FP8 prefill with bounded D80 transfer pages. [Contract](docs/minimax_fp8_wire.md) |
+| [msa/msa_m3_compact_a8c4_cache.py](msa/msa_m3_compact_a8c4_cache.py) | Single-format FP4 main K/V pages; [contract](docs/msa_m3_compact_a8c4_cache.md) |
 | [msa/minimax_qknorm_rope_cache.py](msa/minimax_qknorm_rope_cache.py) | Model sparse attention |
 | [msa/msa_m3_mxfp4_cache.py](msa/msa_m3_mxfp4_cache.py) | MiniMax-M3 packed index-key and E8M0 cache insertion; [contract](docs/msa_m3_mxfp4_cache.md) |
 | [msa/msa_m3_index_postprocess.py](msa/msa_m3_index_postprocess.py) | Model sparse attention |
@@ -175,6 +185,7 @@ configuration rather than the runner input or sampling interface.
 | [qwen4_exp/prepare_qli_metadata_inputs.py](qwen4_exp/prepare_qli_metadata_inputs.py) | [A2/A3 INT8 QLI-v2 per-token TND metadata input preparation](docs/qwen4_exp_c8.md) |
 | [qwen4_exp/prepare_qli_query.py](qwen4_exp/prepare_qli_query.py) | [A2/A3 INT8 QLI-v2 query quantization and head padding](docs/qwen4_exp_c8.md) |
 | [qwen4_exp/qsa.py](qwen4_exp/qsa.py) | [Compressed-key preparation](docs/qsa_compress_groups_with_ratio.md) and [FP8 indexer and MXFP8 cache writes](docs/qsa.md) |
+| [qwen4_exp/qsa_hisparse.py](qwen4_exp/qsa_hisparse.py) | [QSA HiSparse index expansion](docs/qsa_hisparse.md) |
 | [qwen4_exp/quantize_qsa_query.py](qwen4_exp/quantize_qsa_query.py) | [A2/A3 INT8 GBSA query quantization](docs/qwen4_exp_c8.md) |
 | [qwen4_exp/store_qsa_c8_kv_rows.py](qwen4_exp/store_qsa_c8_kv_rows.py) | [A2/A3 INT8 GBSA strided KV cache writes](docs/qwen4_exp_c8.md) |
 | [qwen4_exp/store_qsa_c8_rows.py](qwen4_exp/store_qsa_c8_rows.py) | [A2/A3 INT8 QLI-v2 strided compressed-key cache writes](docs/qwen4_exp_c8.md) |
@@ -215,6 +226,7 @@ formats; they do not introduce dispatch or numerical alternatives.
 | [hy_v4_flash/engram_lookup.py](hy_v4_flash/engram_lookup.py) | Isolated mapped lookup and grouped-RMSNorm adapters; [operator contract](docs/hy4_engram_lookup.md). |
 | [hy_v4_flash/gate_dynamic_mx_quant.py](hy_v4_flash/gate_dynamic_mx_quant.py) | HY4 gate dynamic mx quant; [operator contract](docs/hy4_gate_dynamic_mx_quant.md). |
 | [hy_v4_flash/gather_paged_field.py](hy_v4_flash/gather_paged_field.py) | Paged byte/word fields, raw C8 rows and contiguous ranges through one copy kernel; [operator contract](docs/hy4_gather_paged_field.md). |
+| [hy_v4_flash/ihc.py](hy_v4_flash/ihc.py) | HY4 iHC decode gates and channel reduction; [operator contract](docs/fused_ihc_pre_tail.md). |
 | [hy_v4_flash/indexpool_cache.py](hy_v4_flash/indexpool_cache.py) | IndexPool shared addressing, history/group preparation, transferable keys and local scoring pages; [operator contract](docs/hy4_indexpool_cache.md). |
 | [hy_v4_flash/indexpool_rope.py](hy_v4_flash/indexpool_rope.py) | IndexPool phase/rotation, native input packing and output copy/cast; [operator contract](docs/hy4_indexpool_rope.md). |
 | [hy_v4_flash/indexpool_scores.py](hy_v4_flash/indexpool_scores.py) | HY4 indexpool scores; [operator contract](docs/hy4_indexpool_scores.md). |

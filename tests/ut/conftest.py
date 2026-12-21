@@ -19,7 +19,7 @@
 
 NPU vs CPU routing is determined by directory convention, not decorators.
 See ``.github/workflows/scripts/select_tests.py`` and
-``.github/workflows/scripts/test_config.yaml`` for the routing rules.
+``.github/workflows/configs/test_config.yaml`` for the routing rules.
 
 All UTs run on CPU: mock ``torch_npu``/``torch.npu`` are installed when no
 NPU is available. 310P-specific tests live in ``tests/ut/_310p/`` but also
@@ -172,6 +172,8 @@ if not _npu_available:
     # Use the mock class so NPUGraph subclasses retain their Python methods.
     torch.npu.NPUGraph = MagicMock
     torch.npu.is_available = MagicMock(return_value=False)
+    # FakeTensor must not use the CPU allocation fallback as an NPU index.
+    torch.npu.is_initialized = MagicMock(return_value=False)
     torch.npu.Stream = _NpuStreamStub
     torch.npu.Event = MagicMock
     torch.npu.current_stream = MagicMock(return_value=_default_npu_stream)

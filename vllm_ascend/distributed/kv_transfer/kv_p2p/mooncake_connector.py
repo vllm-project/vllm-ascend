@@ -67,6 +67,7 @@ from vllm_ascend.core.kv_cache_interface import (
 )
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import (
     MOONCAKE_RECEIVE_MAX_WORKERS,
+    MooncakeKVCacheMixin,
     global_te,
     invalidate_cached_metadata,
 )
@@ -85,7 +86,6 @@ from vllm_ascend.utils import (
     get_kv_cache_tensor_layers,
     get_mamba_cache_mode,
     model_uses_sfa_sparse,
-    vllm_version_is,
 )
 
 # isort: off
@@ -1642,7 +1642,7 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
         )
 
 
-class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
+class MooncakeConnector(MooncakeKVCacheMixin, KVConnectorBase_V1, SupportsHMA):
     @property
     def supports_divergent_local_hybrid_hits(self) -> bool:
         return True
@@ -2741,7 +2741,7 @@ class MooncakeConnectorWorker:
                 self.block_size_scale[layer_idx].append(block_size_scale)
                 self.kv_caches_base_addr[layer_idx].append(single_kv_cache.data_ptr())
 
-        if has_mamba_group or (self.use_hybrid and not vllm_version_is("0.34.0")):
+        if has_mamba_group or self.use_hybrid:
             # Native group descriptors can put a layer view at an offset from
             # the aligned backing buffer, including hybrid groups without Mamba.
             ptrs, lengths = self._get_registered_kv_tensor_buffers(kv_caches)

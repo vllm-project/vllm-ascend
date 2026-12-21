@@ -40,9 +40,7 @@ def make_builder(monkeypatch, *impls, graph_mode=CUDAGraphMode.NONE, pcp_size=1)
             scheduler_config=SimpleNamespace(max_num_seqs=4),
             parallel_config=SimpleNamespace(prefill_context_parallel_size=pcp_size),
         )
-        builder = AscendFlashAttentionMetadataBuilder(kv_spec, list(layers), config, torch.device("cpu"))
-        builder.use_pcp = False
-        return builder
+        return AscendFlashAttentionMetadataBuilder(kv_spec, list(layers), config, torch.device("cpu"))
 
 
 @pytest.mark.parametrize("head_size,padding", [(128, None), (256, None), (192, None), (192, 64), (192, 1048576)])
@@ -487,6 +485,7 @@ def test_metadata_builder_does_not_materialize_exact_device_lengths(monkeypatch,
         get_splitfuse_attn_mask=Mock(return_value=torch.ones(2, 2)),
     )
     common = SimpleNamespace(
+        pcp_partitioned=False,
         num_reqs=2,
         num_actual_tokens=12,
         query_start_loc_cpu=torch.tensor([0, 999, 1998], dtype=torch.int32) if cpu_mirrors else None,
@@ -516,13 +515,16 @@ def test_metadata_builder_does_not_materialize_exact_device_lengths(monkeypatch,
     assert ops.flash_attn_metadata.call_count == 1
     assert result.block_tables.shape == (2, 2)
     assert result.slot_mapping.shape == (12,)
-    builder.use_pcp, builder.pcp_size = True, 2
-    common.pcp_context = object()
-    builder._split_decodes_and_prefills = Mock(return_value=(1, 1, 6, 6))
+    assert not result.pcp_partitioned
+    builder.pcp_size = 2
+    builder.decode_threshold = 6
+    common.pcp_partitioned = True
+    common.query_start_loc_cpu = common.query_start_loc[:3]
+    common.is_prefilling = torch.tensor([False, True])
     pcp = builder.build_for_cudagraph_capture(common) if for_capture else builder.build(0, common)
     assert pcp.slot_mapping is common.slot_mapping
     assert pcp.pcp_local_num_input_tokens == 12
-    assert pcp.uses_pcp_sharded_layout and pcp.num_decode_tokens == 6
+    assert pcp.pcp_partitioned and pcp.num_decode_tokens == 6
     assert pcp.seq_lens_gpu.data_ptr() == common.seq_lens.data_ptr()
     torch.testing.assert_close(result.seq_lens_gpu, common.seq_lens[:2])
     torch.testing.assert_close(result.query_start_loc_gpu, common.query_start_loc[:3])
@@ -624,11 +626,11 @@ def test_draft_swa_padding_follows_upstream_lane(monkeypatch, backend, is_draft,
         ),
         speculative_config=None,
     )
-    getter_name = "get_kv_cache_spec" if vllm_version_is("0.34.0") else "get_kv_cache_config"
+    getter_name = "get_kv_cache_config"
     getter = getattr(layer, getter_name)
     allocation = getter(config)
-    original = allocation if vllm_version_is("0.34.0") else allocation.spec
-    upstream_drops_padding = not vllm_version_is("0.34.0") and is_draft and window is not None
+    original = allocation.spec
+    upstream_drops_padding = not vllm_version_is("0.35.0") and is_draft and window is not None
     if upstream_drops_padding:
         assert original.page_size_padded is None
     incompatible = window is not None and padding_kind == "undersized"
@@ -639,13 +641,9 @@ def test_draft_swa_padding_follows_upstream_lane(monkeypatch, backend, is_draft,
     monkeypatch.setattr(layer, getter_name, get_spec)
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_args: {"draft.attn": layer})
 
-    if vllm_version_is("0.34.0"):
-        spec = attn_utils.get_kv_cache_spec(config)["draft.attn"]
-        assert spec.is_draft is is_draft
-    else:
-        layer_cache = attn_utils.get_kv_cache_layer_configs(config)["draft.attn"]
-        spec = layer_cache.spec
-        assert layer_cache.is_draft is is_draft
+    layer_cache = attn_utils.get_kv_cache_layer_configs(config)["draft.attn"]
+    spec = layer_cache.spec
+    assert layer_cache.is_draft is is_draft
 
     recover = incompatible and is_draft and not upstream_drops_padding
     if incompatible and not is_draft:

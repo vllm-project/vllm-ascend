@@ -343,6 +343,7 @@ class AscendFusedMoEWithLoRA(FusedMoEWithLoRA):
         self.base_layer = base_layer
         _assert_ascend_moe_lora_supported(base_layer)
         self.moe_config = base_layer.moe_config
+        self._validate_expert_placement()
         # Match upstream FusedMoEWithLoRA: EP collapses the MoE TP dimension
         # to one and shards experts across the original TP group.  Using the
         # global TP rank/size here would incorrectly TP-slice every local
@@ -351,7 +352,8 @@ class AscendFusedMoEWithLoRA(FusedMoEWithLoRA):
         self.tp_size = moe_parallel_config.tp_size
         self.tp_rank = moe_parallel_config.tp_rank
         self.device = _get_lora_device(base_layer)
-        self._enable_aux_cuda_stream = envs.VLLM_LORA_ENABLE_DUAL_STREAM
+        if vllm_version_is("0.35.0"):
+            self._enable_aux_cuda_stream = envs.VLLM_LORA_ENABLE_DUAL_STREAM
         # _build_lora_context is inherited from vLLM, whose GPU constructor
         # normally initializes these fields. Ascend deliberately skips it.
         self._lora_stream = None
@@ -368,11 +370,28 @@ class AscendFusedMoEWithLoRA(FusedMoEWithLoRA):
         if shared_experts is not None:
             self._shared_experts = shared_experts
 
+    def _validate_expert_placement(self) -> None:
+        # Match upstream FusedMoEWithLoRA._ep_check for expert placement while
+        # skipping its GPU-only all2all_backend assertion: Ascend uses its own
+        # MoECommType.ALLTOALL path and defaults all2all_backend to
+        # "flashinfer_all2allv" when FlashComm1 is disabled.
+        if self.use_ep:
+            placement = self.base_layer.expert_placement_strategy
+            # Current MoE LoRA weight loading assumes each EP rank owns a
+            # contiguous range of global experts, which only holds under linear
+            # placement.
+            if placement != "linear":
+                raise ValueError(
+                    "Fused MoE LoRA with EP requires linear expert placement: "
+                    "adapter loading assumes a contiguous range of experts "
+                    f"on each rank, got '{placement}'. "
+                    "Set expert_placement_strategy='linear' "
+                    "(--expert-placement-strategy linear) to use MoE LoRA "
+                    "with expert parallelism."
+                )
+
     def _build_lora_context(self):
         lora_context = super()._build_lora_context()
-        if vllm_version_is("0.34.0"):
-            lora_context.use_ep = self.use_ep
-            return lora_context
         # Keep the LoRA weight tensors and Punica wrapper shared with the upstream
         # context. dataclasses.asdict() would deep-copy them.
         upstream_fields = {field.name: getattr(lora_context, field.name) for field in fields(MoELoRAContext)}

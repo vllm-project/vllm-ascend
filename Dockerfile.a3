@@ -15,7 +15,7 @@
 # This file is a part of the vllm-ascend project.
 #
 
-FROM swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:9.3.0_20261214181000-a3-ubuntu22.04-py3.12
+FROM swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:9.3.0_20261217171500-a3-ubuntu22.04-py3.12
 
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -50,7 +50,7 @@ RUN python3 -m pip install 'modelscope<1.38' 'ray>=2.47.1,<=2.48.0' 'protobuf>3.
 
 # Install vLLM
 ARG VLLM_REPO=https://github.com/vllm-project/vllm.git
-ARG VLLM_TAG=v0.34.0
+ARG VLLM_TAG=v0.35.0
 ARG VLLM_COMMIT=""
 ARG PYTORCH_INDEX_URL="https://download.pytorch.org/whl/cpu/"
 RUN if [ -n "$VLLM_COMMIT" ]; then \
@@ -98,7 +98,7 @@ RUN export PIP_EXTRA_INDEX_URL="${ASCEND_INDEX_URL}" && \
 
 # ===== Install FLA and flash_attn_npu =====
 ARG FLA_VERSION="26.11.0.dev20261210"
-ARG FLASHINFER_ASCEND_VERSION="0.1.0.dev0"
+ARG FLASHINFER_ASCEND_VERSION="0.1.0b4"
 ARG FLASH_ATTN_NPU_VERSION="0.6.0.post2"
 ARG MOONCAKE_VERSION="0.3.14.post1"
 RUN source /usr/local/Ascend/ascend-toolkit/set_env.sh && \

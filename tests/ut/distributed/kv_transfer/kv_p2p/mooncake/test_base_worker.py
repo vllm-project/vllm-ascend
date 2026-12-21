@@ -10,6 +10,7 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 import vllm.v1.kv_cache_interface as kvi
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import KVCacheConfig, MLAAttentionSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
@@ -22,7 +23,6 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import (
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.stats import MooncakeKVConnectorStats
 from vllm_ascend.models.minimax_m3.msa_m3 import AscendMiniMaxM3IndexerBackend, AscendMiniMaxM3SparseBackend
 from vllm_ascend.models.qwen4_exp.c8_formats import QSAMXFP8Spec
-from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2 import attn_utils
 
 from .helpers import make_full_spec, make_kv_cache_tensor, make_sfa_indexer_spec, make_sliding_spec
@@ -282,9 +282,7 @@ def test_register_c8_caches_preserves_packed_page_strides(monkeypatch, group_typ
     )
     specs = {"layer.0": spec, "layer.1": spec, "layer.0.indexer": indexer_spec}
     if group_type == "native":
-        if vllm_version_is("0.34.0"):
-            pytest.skip("Native KVCacheGroup is only available on vLLM main")
-        group = kvi.KVCacheGroup(specs, attn_utils.FullAttentionManager.config(), spec.block_size)
+        group = kvi.KVCacheGroup(specs, FullAttentionManager.config(), spec.block_size)
     else:
         group = KVCacheGroupSpec(list(specs), UniformTypeKVCacheSpecs(spec.block_size, specs))
     block_stride = sum(s.page_size_bytes for s in specs.values())

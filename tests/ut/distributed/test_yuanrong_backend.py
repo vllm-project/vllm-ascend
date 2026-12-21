@@ -115,6 +115,8 @@ def test_exists_exception_returns_zeros():
     backend = _make_backend()
     backend.store.batch_is_exist.side_effect = Exception("fail")
     assert backend.exists(["k1", "k2"]) == [0, 0]
+    with pytest.raises(Exception, match="fail"):
+        backend.exists_for_save(["k1", "k2"])
 
 
 def test_yuanrong_config_loads_from_file(tmp_path):

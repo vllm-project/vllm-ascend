@@ -67,10 +67,11 @@ _MOE_WEIGHT_LOADER_NAME_MAP = {
 _MXFP_C8_KV_CACHE_TYPE = "K_DYNAMIC_V_STATIC_MXFP8_PER_CHANNEL"
 _MXFP_C8_LAYER_QUANT_TYPE_SUFFIX = ".self_attn.quant_type"
 _MXFP_C8_LAYER_QUANT_TYPES = ("QK_MXFP8_DYNAMIC_V_MXFP8_PER_CHANNEL",)
-# FAKQuant parameters that MXFP8 has no home for: K and Q are quantized
+_MXFP_C4_LAYER_QUANT_TYPE = "QK_MXFP4_DYNAMIC_V_MXFP4_PER_CHANNEL"
+# FAKQuant parameters that static-V MXFP has no home for: K and Q are quantized
 # dynamically at runtime, so their checkpoint scales have no parameter to land
 # on. Without these AutoWeightsLoader rejects the checkpoint outright.
-_MXFP_C8_UNUSED_FA_SUFFIXES = (
+_MXFP_UNUSED_FA_SUFFIXES = (
     ".fa_q.scale",
     ".fa_k.scale",
     ".fa_q.offset",
@@ -640,19 +641,30 @@ class AscendModelSlimConfig(QuantizationConfig):
         """Upstream use staticmethod, but we need to use instance attribute"""
         suffix_map: dict[str, str | None] = {}
         regex_map: dict[re.Pattern[str], str | None] = {}
+        config = get_current_vllm_config_or_none()
+        # MXFP4 alone does not imply a calibrated V scale. Only claim fa_v.scale
+        # when the checkpoint declares the per-channel static-V recipe.
+        static_mxfp_v = self.enable_mxfp_c8_quant or (
+            config is not None
+            and config.cache_config.cache_dtype == "mxfp4"
+            and any(
+                key.endswith(".quant_type") and value == _MXFP_C4_LAYER_QUANT_TYPE
+                for key, value in self.quant_description.items()
+            )
+        )
         if self._has_mxfp_c8_recipe and not self.enable_mxfp_c8_quant:
             logger.warning_once(
                 "[quantization] The checkpoint carries an MXFP8 KV recipe, but "
                 "--kv-cache-dtype is not 'mxfp8'; the recipe is not enabled. "
                 "Pass --kv-cache-dtype mxfp8 to serve with C8-MXFP."
             )
-        if self.enable_mxfp_c8_quant and self.enable_fa_quant:
-            # A checkpoint can carry fa_quant_type alongside an MXFP8 KV
+        if static_mxfp_v and self.enable_fa_quant:
+            # A checkpoint can carry fa_quant_type alongside an MXFP KV
             # recipe; FAKQuant would win every shared dispatch and rename
             # fa_v.scale into an MLA submodule this dense model does not
             # have, silently dropping the scale. Stand FAKQuant down.
             logger.warning_once(
-                "[quantization] fa_quant_type=%s is declared alongside an MXFP8 KV cache; ignoring FAKQuant.",
+                "[quantization] fa_quant_type=%s is declared alongside an MXFP KV cache; ignoring FAKQuant.",
                 self.quant_description.get("fa_quant_type", ""),
             )
             self.enable_fa_quant = False
@@ -676,14 +688,14 @@ class AscendModelSlimConfig(QuantizationConfig):
                     ".v_proj.kv_cache_offset": ".attn.v_cache_offset",
                 }
             )
-        if self.enable_mxfp_c8_quant:
-            # MXFP C8 quantizes K dynamically, but V uses the static E8M0
+        if static_mxfp_v:
+            # MXFP4 and MXFP8 quantize K dynamically. V uses the static E8M0
             # per-channel scale stored in the ModelSlim checkpoint
             # (fa_v.scale, reusing FAKQuant's key for a different recipe).
             suffix_map[".fa_v.scale"] = ".attn.v_cache_scale"
-            # The remaining FAKQuant legacy tensors have no MXFP8 consumer.
+            # The remaining FAKQuant legacy tensors have no MXFP consumer.
             suffix_map[".fa_v.offset"] = None
-            suffix_map.update(dict.fromkeys(_MXFP_C8_UNUSED_FA_SUFFIXES, None))
+            suffix_map.update(dict.fromkeys(_MXFP_UNUSED_FA_SUFFIXES, None))
         if self.enable_qfa_int8_quant:
             # QFA INT8 keeps K dynamic (per-token descale inside the packet
             # cache) but V uses the static per-head FP32 scale (fa_v.scale,
@@ -1136,7 +1148,7 @@ class AscendModelSlimConfig(QuantizationConfig):
             # quantized dynamically at runtime, so their checkpoint scales
             # have no parameter to land on. Without these AutoWeightsLoader
             # rejects the checkpoint outright.
-            return (*base, *_MXFP_C8_UNUSED_FA_SUFFIXES)
+            return (*base, *_MXFP_UNUSED_FA_SUFFIXES)
         return base
 
     def get_kv_quant_dtype(self, layer_name, cache_dtype, model_config):
