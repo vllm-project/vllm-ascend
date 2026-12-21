@@ -26,14 +26,14 @@ See [supported features](../../user_guide/support_matrix/supported_features.md) 
 | --- | --- | --- |
 | `Qwen4-35B-A3B-w4a8-mtp` (quantized version) | A2 series / A3 series | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen4-35B-A3B-w4a8-mtp) |
 | `Qwen4-35B-A3B-w4a8-mxfp-mtp` (quantized version) | 950DT products | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen4-35B-A3B-w4a8-mxfp-mtp) |
-| `Qwen4-35B-A3B-w4a8c8` (quantized version) | A3 series | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen4-35B-A3B-w4a8c8) |
+| `Qwen4-35B-A3B-w4a8c8` (quantized version) | A2 series / A3 series | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen4-35B-A3B-w4a8c8) |
 | `Qwen4-35B-A3B-w4a8c8-mxfp` (quantized version) | 950DT products | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen4-35B-A3B-w4a8c8-mxfp) |
 
 The deployment examples below use `Eco-Tech/Qwen4-35B-A3B-w4a8c8` on A3 series, `Eco-Tech/Qwen4-35B-A3B-w4a8c8-mxfp` on 950DT products, and `Eco-Tech/Qwen4-35B-A3B-w4a8-mtp` on A2 series with `VLLM_USE_MODELSCOPE=True`. If the checkpoint is pre-downloaded or accessed in an offline environment, replace the ModelScope ID in `vllm serve` with its local directory path. Both PD roles must load the same checkpoint.
 
 !!! note "Image and checkpoint pairing (0-day vs v0.35.0rc1)"
 
-    - **vLLM Ascend v0.35.0rc1 (`{{ vllm_ascend_version }}` / latest release or nightly images):** Use the W4A8C8 checkpoints (`Eco-Tech/Qwen4-35B-A3B-w4a8c8` on A3 series, `Eco-Tech/Qwen4-35B-A3B-w4a8c8-mxfp` on 950DT products) or the updated W4A8 checkpoints (`Eco-Tech/Qwen4-35B-A3B-w4a8-mtp` on A2/A3 series, `Eco-Tech/Qwen4-35B-A3B-w4a8-mxfp-mtp` on 950DT products) listed in the table above.
+    - **vLLM Ascend v0.35.0rc1 (`{{ vllm_ascend_version }}` / latest release or nightly images):** Use the W4A8C8 checkpoints (`Eco-Tech/Qwen4-35B-A3B-w4a8c8` on A2/A3 series, `Eco-Tech/Qwen4-35B-A3B-w4a8c8-mxfp` on 950DT products) or the updated W4A8 checkpoints (`Eco-Tech/Qwen4-35B-A3B-w4a8-mtp` on A2/A3 series, `Eco-Tech/Qwen4-35B-A3B-w4a8-mxfp-mtp` on 950DT products) listed in the table above.
     - **Initial 0-day images (`quay.io/ascend/vllm-ascend:qwen4-35b-a3b`, `qwen4-35b-a3b-a3`, `qwen4-35b-a3b-a5`):** Pair only with the earlier 0-day W4A8 checkpoints — [`Eco-Tech/Qwen4-35B-A3B-w4a8`](https://www.modelscope.cn/models/Eco-Tech/Qwen4-35B-A3B-w4a8) (A2 / A3 series) and [`Eco-Tech/Qwen4-35B-A3B-w4a8-mxfp`](https://www.modelscope.cn/models/Eco-Tech/Qwen4-35B-A3B-w4a8-mxfp) (950DT products). Do not mix the initial 0-day images with the updated `*-mtp` or `w4a8c8*` checkpoints.
 
 ## 4 Installation {: #4-installation }
@@ -1496,7 +1496,7 @@ The examples below use the colocated service (`http://localhost:8000`, `qwen4-35
 | A3 series W4A8C8 PD proxy (Section 5.2) | `http://127.0.0.1:18510` | `Qwen4-35B-A3B-C8` |
 | A3 series W4A8C8 pooling layerwise proxy (Section 5.3) | `http://127.0.0.1:18510` | `Qwen4-35B-A3B-C8` |
 | 950DT products W4A8C8 MindIE Coordinator (Section 5.2) | `http://<LOCAL_SERVICE_IP>:8110` | `Qwen4-35B-A3B-W4A8C8-PLE-MXFP8` |
-| 950DT products W4A8C8 pooling layerwise proxy (Section 5.3) | `http://<LOCAL_SERVICE_IP>:8110` | `Qwen4-35B-A3B-W4A8C8-PLE-MXFP8` |
+| 950DT products W4A8C8 pooling MindIE Coordinator (Section 5.3) | `http://<LOCAL_SERVICE_IP>:8110` | `Qwen4-35B-A3B-W4A8C8-PLE-MXFP8` |
 
 **Chat Completions API:**
 
