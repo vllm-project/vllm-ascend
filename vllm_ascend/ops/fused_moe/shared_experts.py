@@ -797,15 +797,17 @@ class AscendSharedExperts:
 
     def _push_lora_sharded_state(
         self,
-        mode: SharedExpertParallelMode,
         local_num_tokens: int,
     ) -> list[tuple[object, int, bool]]:
-        if mode not in (
+        moe_config = getattr(self, "moe_config", None)
+        if moe_config is None:
+            return []
+        if self.parallel_mode() not in (
             SharedExpertParallelMode.SHARED_EXPERT_DATA_PARALLEL_ONLY,
             SharedExpertParallelMode.SEQUENCE_PARALLEL_SEDP,
         ):
             return []
-        tp_group = self.moe_config.tp_group
+        tp_group = moe_config.tp_group
         if tp_group.world_size <= 1:
             return []
         from vllm_ascend.lora.lora_ops import push_lora_sharded_state
@@ -1207,11 +1209,7 @@ class AscendSharedExperts:
         with npu_stream_switch(shared_experts_calculation_stream(), enabled=self.multistream_overlap):
             self._wait_for_milestone(router_output_ready, "router_output_ready")
             push_lora = getattr(self, "_push_lora_sharded_state", None)
-            saved_lora = (
-                push_lora(self.parallel_mode(), prepared_execution.hidden_states.shape[0])
-                if push_lora is not None
-                else []
-            )
+            saved_lora = push_lora(prepared_execution.hidden_states.shape[0]) if push_lora is not None else []
             try:
                 if path is SharedExpertMLPPath.A8_INT_FUSED:
                     # W8A8/W4A8: INT8 activations with INT8 or INT4 weights.
@@ -1455,9 +1453,7 @@ class AscendSharedExperts:
         milestones: RoutedMoEMilestones,
     ) -> torch.Tensor:
         push_lora = getattr(self, "_push_lora_sharded_state", None)
-        saved_lora = (
-            push_lora(self.parallel_mode(), submitted_gate_up.hidden_states.shape[0]) if push_lora is not None else []
-        )
+        saved_lora = push_lora(submitted_gate_up.hidden_states.shape[0]) if push_lora is not None else []
         try:
             if submitted_gate_up.path is SharedExpertMLPPath.A8_INT_FUSED:
                 return self._run_a8_int_mlp(submitted_gate_up, milestones)

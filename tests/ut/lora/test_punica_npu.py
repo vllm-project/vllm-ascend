@@ -29,6 +29,13 @@ from vllm_ascend.lora import lora_ops
 from vllm_ascend.lora.punica_npu import PunicaWrapperNPU
 
 
+@pytest.fixture(autouse=True)
+def _reset_npu_capture_state(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Isolate Punica tests from earlier xdist tests that leave torch.npu capture mocked True."""
+    if hasattr(torch, "npu"):
+        monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: False, raising=False)
+
+
 def _fake_c_ascend_lora_ops(**overrides):
     ops = {
         "bgmv_shrink": Mock(),
