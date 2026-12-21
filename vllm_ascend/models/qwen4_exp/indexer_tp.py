@@ -74,7 +74,7 @@ def _partition(
     )
     data = host.numpy()
     restore, query_rows = data[:rows], data[rows:fields_start]
-    indices = np.arange(gather_rows * tp, dtype=np.int32)
+    indices: np.ndarray = np.arange(gather_rows * tp, dtype=np.int32)
     cursors = [0] * tp
     offsets = [0]
     compressed: list[int] = []
