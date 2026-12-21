@@ -107,6 +107,15 @@ Completions that arrive before D's worker allocation metadata are buffered.
 Push uses 64 transfer threads per P worker by default. Set
 `kv_connector_extra_config.transfer_max_workers` to override this limit; setting
 it to `32` restores the previous limit. Pull retains its default of 32 threads.
+
+For rotating linear-attention buffers, set `push_staging_size_mb` in the P-side
+MooncakeConnectorV2 child's `kv_connector_extra_config` to reserve a registered
+NPU buffer per worker (MiB, default `0`, disabled). For example, `128` reserves
+128 MiB. Budget this memory separately from the KV cache. Final linear-attention
+states can release their shared slot after the device copy. Completion still
+waits for the remote WRITE. When space runs out, Push transfers directly and
+keeps the source slot until the WRITE returns.
+
 Requests targeting the same D worker and sharing the same pending WRITE
 dependencies send one batched DONE and receive one ACK. No timer waits to fill
 a batch, and each request retains its own success or failure status. Deploy
