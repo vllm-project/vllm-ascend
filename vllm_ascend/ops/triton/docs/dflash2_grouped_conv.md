@@ -4,10 +4,10 @@
 
 - **Function**: Performs DFlash2 two-tap grouped causal convolution over per-request draft query blocks (`[B * block_size, hidden_size]`).
 - **Implementation**:
-  - `vllm_ascend/ops/triton/spec_decode/dflash2_grouped_conv.py` defines `_ascend_dflash2_grouped_conv_taps2_kernel` and registers custom op `torch.ops.vllm.ascend_dflash2_grouped_conv`.
-  - `vllm_ascend/models/qwen3_dflash2.py` (`DFlashGroupedConv._convolve`) dispatches to `ascend_dflash2_grouped_conv` with automatic fallback to upstream `dflash2_grouped_conv` when shapes fall outside the fast-path constraints (`taps == 2`, power-of-2 `num_groups` and `group_size`, `hidden_size <= 4096`, `block_size <= 16`, contiguous last dim, NPU device).
+    - `vllm_ascend/ops/triton/spec_decode/dflash2_grouped_conv.py` defines `_ascend_dflash2_grouped_conv_taps2_kernel` and registers custom op `torch.ops.vllm.ascend_dflash2_grouped_conv`.
+    - `vllm_ascend/models/qwen3_dflash2.py` (`DFlashGroupedConv._convolve`) dispatches to `ascend_dflash2_grouped_conv` with automatic fallback to upstream `dflash2_grouped_conv` when shapes fall outside the fast-path constraints (`taps == 2`, power-of-2 `num_groups` and `group_size`, `hidden_size <= 4096`, `block_size <= 16`, contiguous last dim, NPU device).
 - **Formula**:
-  - For each request block `blk` and intra-block position `pos in [0, block_size)` (`row = blk * block_size + pos`), group `g`, channel `c = g * group_size + s`:
+    - For each request block `blk` and intra-block position `pos in [0, block_size)` (`row = blk * block_size + pos`), group `g`, channel `c = g * group_size + s`:
     `out[row, c] = (base[0, c] + delta[row, 0, g]) * x[row, c] + I(pos >= 1) * (base[1, c] + delta[row, 1, g]) * x[row - 1, c]`,
     accumulated in FP32 and cast back to `x.dtype`.
 - **Algorithm flow**:

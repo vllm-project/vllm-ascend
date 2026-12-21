@@ -33,10 +33,7 @@ def test_can_use_ascend_kernel_guards() -> None:
     fb = _FakeNpuTensor((2, 2048))
     assert mod._can_use_ascend_kernel(fx, fd, fb, block_size=8, group_size=16) is True
     # Partial tail blocks (num_rows % block_size != 0) are supported via HAS_TAIL=True.
-    assert (
-        mod._can_use_ascend_kernel(_FakeNpuTensor((63, 2048)), _FakeNpuTensor((63, 2, 128)), fb, 8, 16)
-        is True
-    )
+    assert mod._can_use_ascend_kernel(_FakeNpuTensor((63, 2048)), _FakeNpuTensor((63, 2, 128)), fb, 8, 16) is True
     assert mod._can_use_ascend_kernel(fx, fd, fb, block_size=7, group_size=16) is True
     # Mismatched ndim/shapes, taps != 2, block_size > 16, non-pow2 groups, oversized channels, or non-contiguous.
     assert mod._can_use_ascend_kernel(fx, _FakeNpuTensor((64, 128)), fb, block_size=8, group_size=16) is False

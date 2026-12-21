@@ -71,9 +71,7 @@ def _ascend_dflash2_grouped_conv_taps2_kernel(
                 d0 = tl.load(delta_ptr + row * delta_stride_row + g).to(tl.float32)[:, None]
                 acc = (b0 + d0) * x_cur
                 if pos >= 1:
-                    d1 = tl.load(
-                        delta_ptr + row * delta_stride_row + delta_stride_tap + g
-                    ).to(tl.float32)[:, None]
+                    d1 = tl.load(delta_ptr + row * delta_stride_row + delta_stride_tap + g).to(tl.float32)[:, None]
                     acc += (b1 + d1) * prev_x
                 tl.store(
                     out_ptr + row * out_stride_row + ch,
@@ -85,9 +83,7 @@ def _ascend_dflash2_grouped_conv_taps2_kernel(
             d0 = tl.load(delta_ptr + row * delta_stride_row + g).to(tl.float32)[:, None]
             acc = (b0 + d0) * x_cur
             if pos >= 1:
-                d1 = tl.load(
-                    delta_ptr + row * delta_stride_row + delta_stride_tap + g
-                ).to(tl.float32)[:, None]
+                d1 = tl.load(delta_ptr + row * delta_stride_row + delta_stride_tap + g).to(tl.float32)[:, None]
                 acc += (b1 + d1) * prev_x
             tl.store(
                 out_ptr + row * out_stride_row + ch,

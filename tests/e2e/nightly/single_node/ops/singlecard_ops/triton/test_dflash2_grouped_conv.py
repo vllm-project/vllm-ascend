@@ -14,9 +14,7 @@ from vllm_ascend.ops.triton.spec_decode.dflash2_grouped_conv import ascend_dflas
     [(8, 8), (32, 8), (64, 8), (128, 8), (256, 8), (64, 7), (13, 8)],
 )
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-def test_ascend_dflash2_grouped_conv_parity_and_aclgraph(
-    num_rows: int, block_size: int, dtype: torch.dtype
-) -> None:
+def test_ascend_dflash2_grouped_conv_parity_and_aclgraph(num_rows: int, block_size: int, dtype: torch.dtype) -> None:
     device = "npu:0"
     group_size, hidden_size, taps = 16, 2048, 2
     num_groups = hidden_size // group_size
