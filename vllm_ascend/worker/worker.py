@@ -25,6 +25,7 @@ from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import replace
 from datetime import timedelta
+from fnmatch import fnmatchcase
 from threading import RLock
 from types import NoneType
 from typing import TYPE_CHECKING, Any
@@ -499,6 +500,33 @@ class NPUWorker(GPUWorker):
                 "(enabled: true) which disables NZ automatically."
             )
 
+    def _check_preserved_mxfp8_weights(self, model: torch.nn.Module, is_draft: bool) -> None:
+        from vllm.model_executor.model_loader.reload.direct import reloads_directly
+
+        if not reloads_directly(model):
+            return
+        patterns = self.model_config.sleep_preserve_parameter_names
+        if not patterns:
+            return
+
+        from vllm_ascend.quantization.methods import AscendW8A8MXFP8DynamicLinearMethod
+
+        # Direct reload changes the views before loading and repacks every quantized
+        # layer at finish. An omitted tensor would be repacked from its runtime bytes.
+        for name, _ in model.named_parameters(remove_duplicate=False):
+            prefix, _, param = name.rpartition(".")
+            if param not in ("weight", "weight_scale"):
+                continue
+            full_name = f"draft.{name}" if is_draft else name
+            if not any(fnmatchcase(full_name, pattern) for pattern in patterns):
+                continue
+            method = getattr(model.get_submodule(prefix), "quant_method", None)
+            if isinstance(getattr(method, "quant_method", method), AscendW8A8MXFP8DynamicLinearMethod):
+                raise ValueError(
+                    f"Direct reload cannot preserve MXFP8 parameter {full_name!r}. "
+                    "Remove it from sleep_preserve_parameter_names and resend both weight and weight_scale."
+                )
+
     def _start_weight_update(self, is_draft: bool = False) -> None:
         self._check_nz_disabled()
         # TODO: remove this local preflight when the pinned vLLM includes
@@ -510,6 +538,7 @@ class NPUWorker(GPUWorker):
 
         model = self.get_draft_model() if is_draft else self.get_model()
         if model is not None:
+            self._check_preserved_mxfp8_weights(model, is_draft)
             for module in model.modules():
                 if isinstance(module, WeightReloadValidator):
                     module.validate_weight_reload()

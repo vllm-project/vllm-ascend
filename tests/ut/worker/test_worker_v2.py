@@ -734,6 +734,41 @@ class TestNPUWorkerV2WeightUpdate(TestBase):
         )
         return worker, draft
 
+    def test_preserved_mxfp8_preflight(self):
+        from vllm_ascend.quantization.methods import AscendW8A8MXFP8DynamicLinearMethod
+
+        for pattern, direct, is_draft, rejected in (
+            ("proj.weight", True, False, True),
+            ("*.weight_scale", True, False, True),
+            ("draft.proj.weight*", True, True, True),
+            ("draft.*", True, False, False),
+            ("weight", True, False, False),  # Unquantized parameter on the same model.
+            ("proj.bias", True, False, False),
+            ("proj.*", False, False, False),
+        ):
+            with self.subTest(pattern=pattern, direct=direct, is_draft=is_draft):
+                worker, draft = self._make_worker()
+                worker.model_config = SimpleNamespace(sleep_preserve_parameter_names=[pattern])
+                model = draft if is_draft else worker.get_model()
+                model.proj = torch.nn.Linear(2, 2)
+                model.proj.weight_scale = torch.nn.Parameter(torch.ones(2, 1))
+                scheme = MagicMock(spec=AscendW8A8MXFP8DynamicLinearMethod)
+                model.proj.quant_method = SimpleNamespace(quant_method=scheme)
+                if direct:
+                    # vLLM records the chosen mode at cold start, including for auto.
+                    model._ckpt_param_names = frozenset(dict(model.named_parameters()))
+
+                start = worker.start_draft_weight_update if is_draft else worker.start_weight_update
+                if rejected:
+                    with self.assertRaisesRegex(ValueError, "cannot preserve MXFP8 parameter"):
+                        start()
+                    worker.weight_transfer_engine.start_weight_update.assert_not_called()
+                    self.assertFalse(worker._weight_update_active)
+                    self.assertFalse(worker._incomplete_weight_updates)
+                else:
+                    start()
+                    worker.weight_transfer_engine.start_weight_update.assert_called_once_with()
+
     def test_draft_update_then_target_update(self):
         worker, draft = self._make_worker()
         engine = worker.weight_transfer_engine
