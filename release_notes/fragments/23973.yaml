@@ -1,0 +1,5 @@
+pr: 23973
+entries:
+  - category: feature
+    hardware: [A5]
+    text: Automatically fuse HiSparse Host KV refill with packed C8 attention and prefetch shared layers for eligible decode and verification batches on Ascend 950. Unsupported groups use standard Gather and attention.

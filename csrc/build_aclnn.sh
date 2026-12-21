@@ -39,6 +39,7 @@ resolve_op_dir() {
         "${ROOT_DIR}/csrc/moe/${op_name}" \
         "${ROOT_DIR}/csrc/gmm/${op_name}" \
         "${ROOT_DIR}/csrc/attention/${op_name}" \
+        "${ROOT_DIR}/csrc/attention/fused_sparse_attention_overlap/arch35/${op_name}" \
         "${ROOT_DIR}/csrc/mc2/${op_name}" \
         "${ROOT_DIR}/csrc/ffn/${op_name}" \
         "${ROOT_DIR}/csrc/posembedding/${op_name}"; do
@@ -211,6 +212,8 @@ elif [[ "$SOC_VERSION" =~ ^ascend950 ]]; then
         "quant_lightning_indexer_v2_metadata"
         "kv_quant_sparse_attn_sharedkv"
         "kv_quant_sparse_flash_attention_vllm"
+        "fused_sparse_attention_overlap_c8"
+        "hy4_kv_quant_sparse_flash_attention"
         "kv_quant_sparse_attn_sharedkv_metadata"
         "hc_post"
         "hc_pre"
