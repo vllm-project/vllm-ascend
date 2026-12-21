@@ -1,0 +1,9 @@
+pr: 27393
+entries:
+  - category: performance
+    text: >-
+      Moved Qwen4Exp MTP hidden-state buffer slicing outside the torch.compile
+      decode graph, eliminating redundant per-step TensorMove copies during
+      speculative decoding without affecting output accuracy.
+    model: qwen4-exp
+    hardware: [A2, A3]
