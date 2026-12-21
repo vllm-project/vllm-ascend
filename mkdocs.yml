@@ -276,6 +276,7 @@ nav:
             - tutorials/models/Step-5-Preview.md
             - tutorials/models/Gemma4.md
             - tutorials/models/PaddleOCR-VL.md
+            - tutorials/models/MuseGlimmer-Multimodal.md
             - tutorials/models/Minitron-8B-Base.md
             - tutorials/models/LLaVA-OneVision-Qwen2-0.5B-OV.md
             - tutorials/models/gpt-oss-120b.md
