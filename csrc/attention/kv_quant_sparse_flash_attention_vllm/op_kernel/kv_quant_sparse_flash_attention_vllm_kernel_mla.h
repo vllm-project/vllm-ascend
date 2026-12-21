@@ -195,6 +195,7 @@ private:
     __aicore__ inline void InitBuffers();
     __aicore__ inline void InitActualSeqLen(__gm__ uint8_t* actualSeqLengthsQ, __gm__ uint8_t* actualSeqLengths);
     __aicore__ inline void InitOutputSingleCore();
+    __aicore__ inline void ZeroTndOutputTail();
 #if KVQSFA_VERSION >= 2
     __aicore__ inline void InitEmptySoftmaxOutput(uint64_t offset);
 #endif
@@ -1028,6 +1029,45 @@ __aicore__ inline void KvQuantSparseFlashAttentionVllmMla<QSFAT>::ComputeMm2(con
     }
 }
 
+// Rows of a TND query beyond its valid length are not computed. The output is
+// initialised before the compute, but the merge copy-out can still write such a
+// row with what is left in its UB buffer, so the tail is zeroed again after the
+// compute. No-op when every query row is valid.
+template <typename QSFAT>
+__aicore__ inline void KvQuantSparseFlashAttentionVllmMla<QSFAT>::ZeroTndOutputTail()
+{
+    if constexpr (LAYOUT_T == QSFA_LAYOUT::TND) {
+        bool need = false;
+        uint64_t start = 0;
+        uint64_t size = 0;
+        if (kvSfaKernelConstInfo.batchSize != 0 && kvSfaKernelConstInfo.actualLenDimsQ != 0) {
+            // TND lengths are cumulative: the last entry is the number of valid rows
+            uint32_t rows = actualSeqLengthsQGm.GetValue(kvSfaKernelConstInfo.batchSize - 1);
+            if (rows < kvSfaKernelConstInfo.qSeqSize) {
+                uint64_t rowSize = static_cast<uint64_t>(kvSfaKernelConstInfo.kvHeadNum) *
+                                   kvSfaKernelConstInfo.gSize * kvSfaKernelConstInfo.headDim;
+                start = static_cast<uint64_t>(rows) * rowSize;
+                size = (kvSfaKernelConstInfo.qSeqSize - rows) * rowSize;
+                need = true;
+            }
+        }
+        if (need) {
+            PipeBarrier<PIPE_ALL>();
+            SyncAll();
+            // 2 means c:v = 1:2
+            uint32_t coreNum = GetBlockNum();
+            uint64_t perCore = (size + 2 * coreNum - 1) / (2 * coreNum);
+            uint64_t offset = static_cast<uint64_t>(tmpBlockIdx) * perCore;
+            if (offset < size) {
+                uint64_t count = size - offset < perCore ? size - offset : perCore;
+                matmul::InitOutput<OUT_T>(attentionOutGm[start + offset], count, 0);
+            }
+            PipeBarrier<PIPE_ALL>();
+            SyncAll();
+        }
+    }
+}
+
 template <typename QSFAT>
 __aicore__ inline void KvQuantSparseFlashAttentionVllmMla<QSFAT>::Process()
 {
@@ -1046,6 +1086,7 @@ __aicore__ inline void KvQuantSparseFlashAttentionVllmMla<QSFAT>::Process()
             kvSfaKernelVectorService.FreeEventID();
         }
     }
+    ZeroTndOutputTail();
 }
 
 template <typename QSFAT>
