@@ -12,6 +12,7 @@ from typing import Any
 
 from vllm.config.utils import hash_config
 from vllm.distributed.utils import get_pp_indices
+from vllm.v1.kv_cache_interface import MambaSpec
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import infer_group_block_sizes
 
@@ -24,6 +25,17 @@ def layerwise_cp_layout_digest(vllm_config: Any, kv_cache_config: Any, block_siz
     # Core can rewrite CacheConfig.block_size after workers are spawned.
     # Use the resolved group specs, never worker-local layer membership.
     cache.block_size = min(infer_group_block_sizes(cache.block_size, getattr(kv_cache_config, "kv_cache_groups", None)))
+    # A projected PP group may have no local state layers. Use only the
+    # global layout to preserve existing single-span keys on every stage.
+    # Without a unique global span, the ordered block_sizes identify spans.
+    global_groups = getattr(kv_cache_config, "global_kv_cache_groups", ()) or ()
+    mamba_sizes = {
+        spec.block_size
+        for group in global_groups
+        for spec in group.kv_cache_specs.values()
+        if isinstance(spec, MambaSpec)
+    }
+    cache.mamba_block_size = next(iter(mamba_sizes)) if len(mamba_sizes) == 1 else None
     partitions = [
         get_pp_indices(model.get_total_num_hidden_layers(), stage, parallel.pipeline_parallel_size)
         for stage in range(parallel.pipeline_parallel_size)

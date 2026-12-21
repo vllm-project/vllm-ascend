@@ -36,6 +36,7 @@ from vllm_ascend.attention.attention_v1 import (
     AscendMetadata,
 )
 from vllm_ascend.attention.utils import (
+    KVCacheRuntimeShapes,
     is_pcp_enabled,
     notify_kv_cache_written,
 )
@@ -47,7 +48,7 @@ from vllm_ascend.ops.triton.qfa_kv_scatter import _is_pow2
 from vllm_ascend.worker.utils import make_page_strided_cache_view
 
 if TYPE_CHECKING:
-    from vllm.v1.kv_cache_interface import FullAttentionSpec
+    from vllm.v1.kv_cache_interface import AttentionSpec
 
 QFA_INT8_GQA_QUANT_MODE = 12
 QFA_INT8_SCALE_LEVEL = 127.0
@@ -80,7 +81,7 @@ def qfa_int8_page_size_bytes(num_kv_heads: int, block_size: int, head_dim: int) 
     return k_elems + v_elems + 4 * kd_elems
 
 
-def qfa_int8_cache_spec(spec: "FullAttentionSpec") -> "FullAttentionSpec":
+def qfa_int8_cache_spec(spec: "AttentionSpec") -> "AttentionSpec":
     """Budget the K descale into the page so the planner sizes the pool.
 
     Mirrors mxfp_cache_spec: keep the real D and the scheduler block size,
@@ -105,6 +106,14 @@ def qfa_int8_cache_spec(spec: "FullAttentionSpec") -> "FullAttentionSpec":
     packet_bytes = qfa_int8_page_size_bytes(spec.num_kv_heads, spec.block_size, spec.head_size)
     content_bytes = packet_bytes // (spec.block_size * spec.num_kv_heads)
     return replace(spec, dtype=torch.int8, state_content_bytes=content_bytes)
+
+
+def qfa_int8_packet_shapes(
+    num_kernel_blocks: int, num_kv_heads: int, head_dim: int, block_size: int
+) -> KVCacheRuntimeShapes:
+    nz_shape = (num_kernel_blocks, num_kv_heads, head_dim // QFA_INT8_NZ_DIM_FRAG, block_size, QFA_INT8_NZ_DIM_FRAG)
+    descale_shape = (num_kernel_blocks, num_kv_heads, block_size, 1)
+    return nz_shape, descale_shape, nz_shape
 
 
 def qfa_int8_paged_cache_views(
@@ -144,18 +153,11 @@ def qfa_int8_paged_cache_views(
     if base_offset % 4:
         raise ValueError("QFA INT8 raw cache base offset must be 4-byte aligned for the FP32 descale view.")
 
-    nz_shape = (
-        num_kernel_blocks,
-        num_kv_heads,
-        head_dim // QFA_INT8_NZ_DIM_FRAG,
-        block_size,
-        QFA_INT8_NZ_DIM_FRAG,
-    )
-    kd_shape = (num_kernel_blocks, num_kv_heads, block_size, 1)
+    k_shape, kd_shape, v_shape = qfa_int8_packet_shapes(num_kernel_blocks, num_kv_heads, head_dim, block_size)
     return (
-        make_page_strided_cache_view(raw_tensor, nz_shape, torch.int8, pitch, 0),
+        make_page_strided_cache_view(raw_tensor, k_shape, torch.int8, pitch, 0),
         make_page_strided_cache_view(raw_tensor, kd_shape, torch.float32, pitch, k_elems),
-        make_page_strided_cache_view(raw_tensor, nz_shape, torch.int8, pitch, k_elems + 4 * kd_elems),
+        make_page_strided_cache_view(raw_tensor, v_shape, torch.int8, pitch, k_elems + 4 * kd_elems),
     )
 
 

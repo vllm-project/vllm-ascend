@@ -31,6 +31,7 @@ from vllm.distributed import get_dp_group
 from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
 from vllm.forward_context import get_forward_context, set_forward_context
 from vllm.utils.platform_utils import is_pin_memory_available
+from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
 )
@@ -42,9 +43,6 @@ from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.utils import apply_prefill_as_decode_mask
-from vllm_ascend.core.kv_cache_compat import (
-    CircularBufferSpec,
-)
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h import get_prebound_copy_sfa_slots
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.copy_sfa_topk_slots import CopySfaRequestStates
@@ -231,12 +229,13 @@ class AscendModelState(DefaultModelState):
         self._decoder_replay_source_slot_mappings = torch.empty_like(self._decoder_replay_slot_mappings)
         self._decoder_replay_builders.clear()
         for group_id, groups in enumerate(attn_groups):
+            if issubclass(kv_cache_config.kv_cache_groups[group_id].manager_cls, CircularBufferManager):
+                continue
             for group in groups:
-                if not isinstance(group.kv_cache_spec, CircularBufferSpec):
-                    builder_cls = group.backend.get_builder_cls()
-                    if issubclass(builder_cls, AscendDSAV41MetadataBuilder):
-                        builder = builder_cls(group.kv_cache_spec, group.layer_names, self.vllm_config, self.device)
-                        self._decoder_replay_builders.append((group_id, group.layer_names, builder))
+                builder_cls = group.backend.get_builder_cls()
+                if issubclass(builder_cls, AscendDSAV41MetadataBuilder):
+                    builder = builder_cls(group.kv_cache_spec, group.layer_names, self.vllm_config, self.device)
+                    self._decoder_replay_builders.append((group_id, group.layer_names, builder))
         from vllm_ascend.ops.triton.decoder_replay import gather_replay_batch
 
         gather_replay_batch(

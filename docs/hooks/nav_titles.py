@@ -66,6 +66,10 @@ TITLES = {
     },
     "developer_guide/contribution/doc_writing.md": {"en": "Writing documentation", "zh": "编写文档"},
     "developer_guide/contribution/e2e_ci_test.md": {"en": "Run E2E tests on a PR", "zh": "在 PR 上运行 E2E 测试"},
+    "developer_guide/contribution/editing_agent_instructions.md": {
+        "en": "Editing agent instructions",
+        "zh": "编辑智能体指令",
+    },
     "developer_guide/contribution/multi_node_test.md": {"en": "Multi-node CI tests", "zh": "多节点 CI 测试"},
     "developer_guide/contribution/nightly_ci_test.md": {
         "en": "Nightly and weekly CI tests",
@@ -184,8 +188,8 @@ TITLES = {
         "zh": "Qwen3.8-Flash-Next",
     },
     "tutorials/models/Qwen4-35B-A3B.md": {
-        "en": "Qwen4-35B-A3B (Experimental)",
-        "zh": "Qwen4-35B-A3B (实验性支持)",
+        "en": "Qwen4-35B-A3B",
+        "zh": "Qwen4-35B-A3B",
     },
     "tutorials/models/Qwen3-Omni-30B-A3B-Thinking.md": {
         "en": "Qwen3-Omni-30B-A3B-Thinking",

@@ -71,6 +71,7 @@ def _make_runner(max_num_reqs=8, decode_query_len=2, vocab=6):
     # The production initializer always defines this field; mirror that
     # contract in this bare CPU-only fixture.
     runner.batch_sharder = None
+    runner.draft_early_exit = None
     runner.structured_outputs_worker = create_autospec(StructuredOutputsWorker, instance=True)
     return runner
 
