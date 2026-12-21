@@ -42,6 +42,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
     pad_vocab_size,
 )
+from vllm.logger import init_logger
 from vllm.model_executor.utils import set_weight_attrs
 
 from vllm_ascend.distributed.parallel_state import (
@@ -56,6 +57,8 @@ from vllm_ascend.utils import (
     lmhead_tp_enable,
     lmhead_tp_pad_rows,
 )
+
+logger = init_logger(__name__)
 
 
 class VocabParallelMode(Enum):
@@ -101,17 +104,28 @@ class VocabParallelPlan:
 
 
 def _embedding_tp_decode_only() -> bool:
-    """Declare this engine never runs prefill (PD decode instance).
+    """Resolve whether this engine never runs serving prefill.
 
-    When set, the exchange span falls back to the config-derived decode
-    ceiling (get_potential_max_tokens) instead of the prefill-budget
-    capacity - no manual tuning. Engines that may run prefill (mixed or
-    aggregate deployments) must NOT set this: prefill batches scale with
-    max_num_batched_tokens and would trip the overflow guard (ValueError).
-    Must be identical on every rank of the exchange group (deployment sets
-    the same env engine-wide), static across steps -> graph-safe.
+    PD deployments already declare the role in kv-transfer-config, so the
+    default derives from it: a pure consumer (kv_consumer without
+    kv_producer) is a decode instance and may run the decode-ceiling span.
+    Producers, dual-role and aggregate engines keep the prefill-budget
+    capacity - prefill batches scale with max_num_batched_tokens and would
+    trip the overflow guard (ValueError). The
+    VLLM_ASCEND_EMBEDDING_TP_DECODE_ONLY env overrides explicitly in both
+    directions ("1"/"true"/"yes" forces decode-only, "0"/"false"/"no"
+    forces the prefill-budget span) for deployments whose role config does
+    not match their workload. Must resolve identically on every rank of
+    the exchange group (deployment-wide role/env) and stay static across
+    steps -> graph-safe.
     """
-    return os.getenv("VLLM_ASCEND_EMBEDDING_TP_DECODE_ONLY", "").strip().lower() in ("1", "true", "yes")
+    override = os.getenv("VLLM_ASCEND_EMBEDDING_TP_DECODE_ONLY", "").strip().lower()
+    if override in ("1", "true", "yes"):
+        return True
+    if override in ("0", "false", "no"):
+        return False
+    kv_cfg = get_current_vllm_config().kv_transfer_config
+    return kv_cfg is not None and bool(kv_cfg.is_kv_consumer) and not bool(kv_cfg.is_kv_producer)
 
 
 
@@ -274,6 +288,14 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
                     get_potential_max_tokens(),
                 )
                 self.embedding_tp_capacity = get_potential_max_tokens()
+                logger.info(
+                    "Embedding TP exchange span set to the decode ceiling %d "
+                    "(boot ceiling %d) via %s.",
+                    self.embedding_tp_capacity,
+                    self.embedding_tp_boot_ceiling,
+                    "env override"
+                    if os.getenv("VLLM_ASCEND_EMBEDDING_TP_DECODE_ONLY") else "kv_role",
+                )
 
         self.num_embeddings = num_embeddings
         # Pad to a multiple of the shard count (P*T when composed).
