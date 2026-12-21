@@ -1,0 +1,7 @@
+pr: 27541
+entries:
+  - category: bugfix
+    text: >-
+      Requests that retry a failed KV load or limit prefix reuse no longer
+      attempt to restore unavailable state pages when using MemCache with
+      layerwise KV offload.
