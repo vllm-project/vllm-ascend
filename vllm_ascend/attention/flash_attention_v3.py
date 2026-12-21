@@ -51,12 +51,14 @@ def _uses_hnd_kv_cache(config: VllmConfig | None = None) -> bool:
     # The engine resolves the connector preference and sends it to workers
     # after model construction, before cache allocation. Do not freeze the
     # layout in the attention implementation's constructor.
+    from vllm_ascend.core.kv_cache_layout_compat import is_head_major
+
     if config is None:
         config = get_current_vllm_config_or_none()
     if config is not None and getattr(config.cache_config, "kv_cache_layout", None) is not None:
-        return config.cache_config.get_resolved_kv_cache_layout().name in ("LBHNC", "HND", "BLHNC")
+        return is_head_major(config.cache_config.get_resolved_kv_cache_layout())
     # Legacy runners and standalone callers may not have a resolved config.
-    return envs_vllm.VLLM_KV_CACHE_LAYOUT in ("LBHNC", "HND", "BLHNC")
+    return is_head_major(envs_vllm.VLLM_KV_CACHE_LAYOUT)
 
 
 class AscendFlashAttentionBackend(AttentionBackend):

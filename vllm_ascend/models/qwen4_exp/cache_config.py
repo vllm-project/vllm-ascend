@@ -693,14 +693,15 @@ def use_hnd_kv_cache_layout(
     kv_cache_layout: Any = None,
     config: VllmConfig | None = None,
 ) -> bool:
-    hnd_layouts = ("LBHNC", "HND", "BLHNC")
+    from vllm_ascend.core.kv_cache_layout_compat import is_head_major
+
     if kv_cache_layout is not None:
-        return getattr(kv_cache_layout, "name", kv_cache_layout) in hnd_layouts
+        return is_head_major(kv_cache_layout)
     if config is None:
         config = get_current_vllm_config_or_none()
     if config is not None and getattr(config.cache_config, "kv_cache_layout", None) is not None:
-        return config.cache_config.get_resolved_kv_cache_layout().name in hnd_layouts
-    return envs_vllm.VLLM_KV_CACHE_LAYOUT in hnd_layouts
+        return is_head_major(config.cache_config.get_resolved_kv_cache_layout())
+    return is_head_major(envs_vllm.VLLM_KV_CACHE_LAYOUT)
 
 
 def make_qsa_kernel_page_cache(
