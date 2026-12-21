@@ -386,10 +386,13 @@ local exchanges.
 When `rank_transfer_limit` is smaller than the number of expert slots per
 rank, STAIR uses only these incremental changes. The global search
 settings (`load_risk_quantile`, `replica_search_*`, and
-`placement_search_backtrack_limit`) do not affect this path. With a
-larger limit that covers all slots, STAIR also tries up to eight global
-placement candidates. The default `rank_transfer_limit` of `-1` keeps
-the global placement search.
+`placement_search_backtrack_limit`) do not affect this path.
+
+When a positive rank limit covers all slots, STAIR also tries at least
+one global placement. It stops once the predicted balance of an accepted
+incremental or global plan exceeds `absolute_balance_threshold`. Otherwise
+it can try up to `replica_search_beam_size` candidates. The default
+`rank_transfer_limit` of `-1` keeps the full global search without early stopping.
 
 Example:
 

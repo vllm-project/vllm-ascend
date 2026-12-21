@@ -26,7 +26,6 @@ from vllm_ascend.distributed.eplb.policy import PreparedLoadStats
 from vllm_ascend.distributed.eplb.policy._stair_process import receive_planner_response, send_planner_request
 
 _MEAN_RATIO_TIE_TOLERANCE = 1e-9
-_MAX_FULL_WIDTH_LPT_CANDIDATES = 8
 _PLANNER_THREAD_ENV = {
     "OMP_NUM_THREADS": "1",
     "OPENBLAS_NUM_THREADS": "1",
@@ -1651,11 +1650,11 @@ class StairEplbPolicy(AbstractEplbPolicy):
         node_ids: np.ndarray,
         config: StairConfig,
         *,
-        bounded: bool,
+        stop_lpt: Callable[[], bool],
     ) -> Iterator[tuple[np.ndarray, PlacementPlan | None]]:
         """Yield aligned targets and their sources. Batched LPT defers source selection."""
         num_ranks, slots_per_rank = current_placement.shape
-        if bounded:
+        if config.rank_transfer_limit > 0:
             values = np.asarray(load_samples, dtype=np.float64)
             for plan in cls._bounded_candidates(values, np.asarray(sample_counts), current_placement, node_ids, config):
                 yield plan.rank_expert_ids, plan
@@ -1695,10 +1694,10 @@ class StairEplbPolicy(AbstractEplbPolicy):
             if batched_result is not None:
                 batched_placements, dead_end = batched_result
 
-        if bounded:
-            # Even at full width a sender can be oversubscribed. Count failed attempts too.
-            replica_candidates = replica_candidates[:_MAX_FULL_WIDTH_LPT_CANDIDATES]
         for idx, replicas in enumerate(replica_candidates):
+            # Always try the first global candidate, even if an exchange already met the target.
+            if idx and stop_lpt():
+                break
             if batched_result is not None and not dead_end[idx]:
                 placement = None
                 aligned_ids = cls._align_target_slots(current_placement, batched_placements[idx])
@@ -1740,9 +1739,10 @@ class StairEplbPolicy(AbstractEplbPolicy):
         target expert IDs, source rank IDs, then source slot IDs. Return ``None``
         when no candidate is accepted or the winner keeps the current placement.
         A positive rank limit requires a strict mean improvement.
-        Incremental exchanges use all time bins, and the top global replica
-        candidates are also evaluated if the budget covers all slots. An unlimited
-        rank budget uses LPT. Batched LPT requires both limits to be unlimited.
+        If a positive budget covers all slots, try at least one global placement
+        after incremental exchanges. Stop once an accepted plan exceeds the
+        absolute balance threshold. Unlimited ranks keep the full LPT search.
+        Batched LPT requires both limits to be unlimited.
         """
         current_placement = np.asarray(current_rank_expert_ids)
         if current_imbalance is None:
@@ -1758,10 +1758,12 @@ class StairEplbPolicy(AbstractEplbPolicy):
             config.placement_search_backtrack_limit,
         )
         bounded = config.rank_transfer_limit > 0
+        target_met = False
         accepted: list[tuple[PlacementImbalance, np.ndarray, PlacementPlan | None]] = []
-        for aligned_ids, placement in cls._placement_candidates(
-            load_samples, sample_counts, current_placement, node_ids, config, bounded=bounded
-        ):
+        candidates = cls._placement_candidates(
+            load_samples, sample_counts, current_placement, node_ids, config, stop_lpt=lambda: target_met
+        )
+        for aligned_ids, placement in candidates:
             predicted_imbalance = cls.placement_imbalance(load_samples, sample_counts, aligned_ids)
             if bounded:
                 # Require an actual gain. Ignore roundoff on mathematically tied p95 values.
@@ -1775,6 +1777,8 @@ class StairEplbPolicy(AbstractEplbPolicy):
             ):
                 continue
             accepted.append((predicted_imbalance, aligned_ids, placement))
+            if bounded and 1.0 / predicted_imbalance.mean_ratio > config.absolute_balance_threshold:
+                target_met = True
 
         if not accepted:
             return None

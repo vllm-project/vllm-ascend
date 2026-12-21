@@ -114,13 +114,28 @@ class TestStairBoundedPlanning(unittest.TestCase):
         np.testing.assert_array_equal(plan.rank_expert_ids[0], expected)
         self.assertEqual(plan.imbalance_ratios[0, 2], 1.0)
 
-    def test_full_width_continues_after_infeasible_global_candidate(self):
-        # The first replica vector needs more sends than rank 0 can supply.
-        # Pair exchanges alone stop at 1.1335. A later LPT proposal reaches 1.0904.
+    def test_full_width_stops_only_after_an_accepted_plan_meets_the_target(self):
         current = np.array([[0, 1, 2], [3, 4, 5], [6, 7, 8], [6, 7, 8]])
         loads = np.array([[78, 12, 5, 30, 46, 45, 40, 27, 16], [45, 15, 27, 33, 29, 47, 44, 16, 36]])
-        plan, _ = self._plan(current, loads, limit=3)
-        self.assertLess(plan.imbalance_ratios[0, 2], 1.1)
+        spiky = np.array([[14, 20, 32, 29, 21, 29, 30, 42, 38], [23, 40, 6, 6, 30, 5, 34, 17, 44]])
+        for samples, counts, threshold, attempts, expected in (
+            # The first LPT attempt exceeds rank 0's send budget. Exchanges alone meet only the first target.
+            (loads, [1, 1], 0.88, 1, 1.13347),
+            (loads, [1, 1], 0.90, 3, 1.09708),
+            (loads, [1, 1], 0.94, 12, 1.09039),  # Exhaust the beam.
+            (spiky, [9, 1], 0.85, 4, 1.09268),  # Earlier candidates improve the mean but regress p95.
+        ):
+            config = StairConfig(
+                rank_transfer_limit=3, absolute_balance_threshold=threshold, replica_search_beam_size=12
+            )
+            with (
+                self.subTest(threshold=threshold),
+                patch.object(StairEplbPolicy, "lpt_placement", wraps=StairEplbPolicy.lpt_placement) as lpt,
+            ):
+                plan = StairEplbPolicy.plan_layer(samples, np.array(counts), current, np.zeros(4, dtype=int), config)
+                assert plan is not None
+                self.assertAlmostEqual(plan.predicted_imbalance.mean_ratio, expected, places=5)
+                self.assertEqual(lpt.call_count, attempts)
 
     def test_recompute_other_holders_after_retiring_a_copy(self):
         # The first pair changes the share at rank 3. Ranks 1 and 3
@@ -189,15 +204,25 @@ class TestStairBoundedPlanning(unittest.TestCase):
         current = np.array([[0, 1, 2], [3, 4, 0]])
         samples = np.array([[0.0, 1.0, 0.0, 3.0, 16.0]])
         # A finite cross-node limit alone still requires checking migration sources.
-        for rank_limit, cross_limit in ((-1, 0), (-1, 1), (3, -1), (3, 1)):
-            config = StairConfig(rank_transfer_limit=rank_limit, cross_node_transfer_limit=cross_limit)
+        for rank_limit, cross_limit, threshold, attempts in (
+            (-1, 0, 0.9, 4),
+            (-1, 1, 0.9, 4),
+            (3, -1, 0.9, 1),
+            (3, 1, 0.9, 1),
+            (3, 1, 1 / 1.1, 4),  # Equality still triggers rebalancing, so keep searching.
+        ):
+            config = StairConfig(
+                rank_transfer_limit=rank_limit,
+                cross_node_transfer_limit=cross_limit,
+                absolute_balance_threshold=threshold,
+            )
             with (
-                self.subTest(rank_limit=rank_limit, cross_limit=cross_limit),
+                self.subTest(rank_limit=rank_limit, cross_limit=cross_limit, threshold=threshold),
                 patch.object(StairEplbPolicy, "_batched_lpt_placements_unlimited") as batch,
                 patch.object(StairEplbPolicy, "lpt_placement", wraps=StairEplbPolicy.lpt_placement) as scalar,
             ):
                 StairEplbPolicy.plan_layer(samples, np.array([1]), current, np.array([0, 1]), config)
-                self.assertGreater(scalar.call_count, 1)
+                self.assertEqual(scalar.call_count, attempts)
                 batch.assert_not_called()
 
     def test_weighted_p95_roundoff_does_not_block_mean_improvement(self):
