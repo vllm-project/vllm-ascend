@@ -116,6 +116,4 @@ def test_device_builder_does_not_read_back_to_the_host():
         and node.func.attr in {"tolist", "item", "cpu"}
     ]
 
-    assert not host_readback_calls, (
-        f"device builder calls host read-back methods: {host_readback_calls}"
-    )
+    assert not host_readback_calls, f"device builder calls host read-back methods: {host_readback_calls}"
