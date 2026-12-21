@@ -2,9 +2,9 @@ pr: 23403
 entries:
   - category: performance
     text: >-
-      For DeepSeek V4.1 Flash on Ascend A2/A3, set
-      `ascend_compilation_config.fuse_mhc` to `true` in `--additional-config`
-      to reduce operator launches at eligible Attention-to-FFN and
-      FFN-to-next-layer Attention boundaries, including DSpark. For inputs
-      above 128 token rows, the fused operator computes mixing coefficients
-      and batched Sinkhorn normalization in parallel. This option defaults to `false`.
+      DeepSeek V4.1 Flash on Ascend A2/A3 automatically fuses mHC Post,
+      mHC Pre and RMSNorm at eligible Attention-to-FFN and FFN-to-Attention
+      boundaries, including DSpark draft and target layers. The fused path
+      produces an FP32 activation only when the MoE router uses it.
+      Above 128 local token rows, it computes mixing coefficients and
+      batched Sinkhorn normalization in parallel.
