@@ -25,6 +25,7 @@ from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.utils import replace_parameter
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, draft_megamoe_requires_mxfp, use_cann_megamoe
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_mc2_group
@@ -143,7 +144,12 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
         self.tp_size = (
             1 if vllm_config.parallel_config.enable_expert_parallel else get_tensor_model_parallel_world_size()
         )
-        self.use_expert_weight_list = vllm_config.parallel_config.enable_eplb is True
+        ascend_config = get_ascend_config()
+        eplb_mode = getattr(getattr(ascend_config, "eplb_config", None), "mode", None)
+        # Static EPLB loads a fixed placement once at startup and never swaps
+        # individual experts at runtime, so contiguous 3D W4A8 weight tensors
+        # stay valid and avoid per-expert list overhead.
+        self.use_expert_weight_list = vllm_config.parallel_config.enable_eplb is True and eplb_mode != "static"
         if self.quant_method == ASCEND_QUANTIZATION_METHOD and self.tp_size > _MODELSLIM_SCALE_BIAS_PARTITIONS:
             raise ValueError(f"The current weight does not support moe part tp>{_MODELSLIM_SCALE_BIAS_PARTITIONS}.")
 
