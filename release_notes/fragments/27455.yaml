@@ -1,0 +1,8 @@
+pr: 27455
+entries:
+  - category: performance
+    text: >-
+      DeepSeek V4.1 on Ascend 950 can now use DeepSelect for unpadded mixed
+      prefill and decode batches in eager mode. This reduces the risk of
+      first-use compilation stalls when a cached prompt tail is scheduled
+      alongside a prefill chunk. No configuration change is required.
