@@ -36,6 +36,10 @@ else:
     from vllm.v1.core.single_type_kv_cache_manager import HiSparseDeviceManager
 
 
+def _forward_state(handle):
+    return handle if vllm_version_is("0.35.0") else handle.forward
+
+
 def metadata(num_tokens=3, decode=True):
     return NS(
         num_actual_tokens=num_tokens,
@@ -101,7 +105,7 @@ def test_unquantized_pcp_writes_all_gathered_rows_without_query_truncation(
     meta.hisparse_num_write_tokens = rows
     meta.hisparse_num_valid_write_rows = None
     cache._prepare_for_batch(meta)
-    assert (cache.num_actual_tokens if vllm_version_is("0.35.0") else cache.forward.num_actual_tokens) == 3
+    assert _forward_state(cache).num_actual_tokens == 3
     # NoPE has two projected rows and one padded row in each rank stride.
     local_rows = 3 if rope_dim else 2
     local_kv = torch.arange(local_rows * width, dtype=dtype).reshape(local_rows, width)
@@ -223,19 +227,15 @@ def test_host_mirror_mapping_shared_across_groups_and_scheduling_steps(monkeypat
         host_block_table = draft.source_block_table if vllm_version_is("0.35.0") else draft.host_block_table
         assert host_block_table is manager._local_block_tables[0]
         assert draft.runtime.hot_block_table is manager._local_block_tables[2]
+        request_ids = _forward_state(cache).req_id_per_token
         for member in worker.cache_handles:
             assert member.mirror_slot_mapping.data_ptr() == cache.mirror_slot_mapping.data_ptr()
-            state = member if vllm_version_is("0.35.0") else member.forward
-            assert state.req_id_per_token is (
-                cache.req_id_per_token if vllm_version_is("0.35.0") else cache.forward.req_id_per_token
-            )
+            state = _forward_state(member)
+            assert state.req_id_per_token is request_ids
             assert state.req_id_per_token.tolist() == expected
             assert state.num_actual_tokens == 6 and state.host_mirror_required
         HiSparseConnectorWorker._clear_forward_mirror_state(worker)
-        assert all(
-            (member.req_id_per_token if vllm_version_is("0.35.0") else member.forward.req_id_per_token) is None
-            for member in worker.cache_handles
-        )
+        assert all(_forward_state(member).req_id_per_token is None for member in worker.cache_handles)
 
 
 def test_capture_and_real_forward_keep_query_and_scatter_input_addresses():
@@ -266,9 +266,7 @@ def test_capture_and_real_forward_keep_query_and_scatter_input_addresses():
     assert captured_states.tolist() == [7, 9]
     assert meta.hisparse_num_valid_write_rows is None
     connector.prepare_host_mirror()
-    assert (
-        cache.req_id_per_token if vllm_version_is("0.35.0") else cache.forward.req_id_per_token
-    ) is meta.req_id_per_token
+    assert _forward_state(cache).req_id_per_token is meta.req_id_per_token
     assert cache.slot_mapping[:8].tolist() == [100, 101, 102, -1, -1, -1, -1, -1]
     assert connector._pending_load_kwargs["num_tokens"] == 8
     assert captured_slots.data_ptr() == cache.slot_mapping.data_ptr()
@@ -446,7 +444,7 @@ def test_empty_query_rank_still_prepares_host_mirror(monkeypatch):
 
     connector, cache, meta, _, _, _ = make_connector()
     # Other PCP ranks still produce gathered KV.
-    assert (cache.num_actual_tokens if vllm_version_is("0.35.0") else cache.forward.num_actual_tokens) == 0
+    assert _forward_state(cache).num_actual_tokens == 0
     meta.hisparse_num_write_tokens = 6
     write_request_ids = torch.tensor([0, -1, -1, 1, -1, -1], dtype=torch.int32)
     meta.pcp_has_global_prefill = False
@@ -458,7 +456,7 @@ def test_empty_query_rank_still_prepares_host_mirror(monkeypatch):
     wrapper = HostMirrorConnector(connector, connector.kv_connector.connector_worker, None, None)
     wrapper.finish_forward()
     finish.assert_called_once()
-    state = cache if vllm_version_is("0.35.0") else cache.forward
+    state = _forward_state(cache)
     assert state.num_actual_tokens == 6
     assert state.req_id_per_token is write_request_ids
     assert state.host_mirror_required
