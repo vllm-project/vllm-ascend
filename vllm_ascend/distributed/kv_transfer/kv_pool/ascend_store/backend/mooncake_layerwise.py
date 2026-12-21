@@ -16,7 +16,10 @@ from vllm.v1.kv_cache_interface import KVCacheGroup, MambaSpec
 from vllm_ascend.ascend_config import KVPPConfig
 from vllm_ascend.core.kv_cache_compat import SlidingWindowSpec, UniformTypeKVCacheSpecs, get_group_layout
 from vllm_ascend.core.kv_cache_interface import is_prefix_cacheable
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_keys import layerwise_cp_layout_digest
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_keys import (
+    global_mamba_block_size,
+    layerwise_cp_layout_digest,
+)
 from vllm_ascend.utils import vllm_version_is
 
 
@@ -87,6 +90,16 @@ def layerwise_topology_namespace(vllm_config: Any, kv_cache_config: Any = None) 
         and getattr(cache, "mamba_cache_mode", None) == "align"
     ):
         cache.mamba_block_size = cache.block_size
+    elif getattr(cache, "enable_prefix_caching", False) and getattr(vllm_config, "kv_transfer_config", None):
+        from ..layerwise.cache_planner import get_layerwise_offload_config
+
+        # Qwen4 can retain the initial Mamba span on EngineCore while the
+        # workers resolve a larger one. Even a stage without state layers
+        # must build the same keys as the scheduler.
+        if get_layerwise_offload_config(vllm_config.kv_transfer_config) is not None:
+            span = global_mamba_block_size(kv_cache_config)
+            if span is not None:
+                cache.mamba_block_size = span
     speculative = vllm_config.speculative_config
     # Normalized config copies must not use the object-identity hash cache.
     model_hash = hash_config(model)

@@ -17,14 +17,8 @@ from vllm.v1.kv_cache_interface import MambaSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import infer_group_block_sizes
 
 
-def layerwise_cp_layout_digest(vllm_config: Any, kv_cache_config: Any, block_sizes: list[int]) -> str:
-    """Fingerprint the layout shared by the scheduler and every projected PP stage."""
-    parallel = vllm_config.parallel_config
-    model = vllm_config.model_config
-    cache = copy(vllm_config.cache_config)
-    # Core can rewrite CacheConfig.block_size after workers are spawned.
-    # Use the resolved group specs, never worker-local layer membership.
-    cache.block_size = min(infer_group_block_sizes(cache.block_size, getattr(kv_cache_config, "kv_cache_groups", None)))
+def global_mamba_block_size(kv_cache_config: Any) -> int | None:
+    """Return the unique resolved state span, if any, across all PP stages."""
     # A projected PP group may have no local state layers. Use only the
     # global layout to preserve existing single-span keys on every stage.
     # Without a unique global span, the ordered block_sizes identify spans.
@@ -35,7 +29,18 @@ def layerwise_cp_layout_digest(vllm_config: Any, kv_cache_config: Any, block_siz
         for spec in group.kv_cache_specs.values()
         if isinstance(spec, MambaSpec)
     }
-    cache.mamba_block_size = next(iter(mamba_sizes)) if len(mamba_sizes) == 1 else None
+    return next(iter(mamba_sizes)) if len(mamba_sizes) == 1 else None
+
+
+def layerwise_cp_layout_digest(vllm_config: Any, kv_cache_config: Any, block_sizes: list[int]) -> str:
+    """Fingerprint the layout shared by the scheduler and every projected PP stage."""
+    parallel = vllm_config.parallel_config
+    model = vllm_config.model_config
+    cache = copy(vllm_config.cache_config)
+    # Core can rewrite CacheConfig.block_size after workers are spawned.
+    # Use the resolved group specs, never worker-local layer membership.
+    cache.block_size = min(infer_group_block_sizes(cache.block_size, getattr(kv_cache_config, "kv_cache_groups", None)))
+    cache.mamba_block_size = global_mamba_block_size(kv_cache_config)
     partitions = [
         get_pp_indices(model.get_total_num_hidden_layers(), stage, parallel.pipeline_parallel_size)
         for stage in range(parallel.pipeline_parallel_size)

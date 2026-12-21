@@ -17,6 +17,8 @@ import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
 from tests.ut.distributed.ascend_store.cache_config_helpers import make_resolved_cache_config
 
 # isort: split
+from vllm.v1.kv_cache_interface import MambaSpec
+
 from tests.ut.distributed.ascend_store.test_mooncake_hybrid import MemoryRangeStore, cpu_cache
 from tests.ut.distributed.ascend_store.test_pool_worker import make_worker
 from vllm_ascend.core.kv_cache_compat import (
@@ -352,6 +354,34 @@ class TestMooncakePipeline(unittest.TestCase):
             self.assertEqual(mamba_namespace, protocol.layerwise_topology_namespace(config, worker.kv_cache_config))
         config.cache_config.cache_dtype = "bfloat16"
         self.assertNotEqual(original, protocol.layerwise_topology_namespace(config, worker.kv_cache_config))
+
+    def test_pp_offload_keys_use_global_state_span(self):
+        worker, _ = self.make_stage(1, MemoryRangeStore(), empty_tail=True)
+        config = worker.vllm_config
+        config.kv_transfer_config = SimpleNamespace(
+            kv_connector="AscendStoreConnector",
+            kv_role="kv_producer",
+            kv_connector_extra_config={"use_layerwise": True, "layerwise_num_shared_buffers": 4},
+        )
+
+        class CacheConfig(SimpleNamespace):
+            def compile_factors(self):
+                return {"mamba_block_size": self.mamba_block_size}
+
+        cache = config.cache_config = CacheConfig(block_size=1152, cache_dtype="auto", enable_prefix_caching=True)
+        layout = worker.kv_cache_config
+        state = MambaSpec(block_size=1152, shapes=((4,),), dtypes=("uint8",))
+        layout.global_kv_cache_groups = (SimpleNamespace(kv_cache_specs={"model.layers.0.state": state}),)
+
+        def namespace(span):
+            cache.mamba_block_size = span
+            result = protocol.layerwise_topology_namespace(config, layout)
+            self.assertEqual(cache.mamba_block_size, span)
+            return result
+
+        self.assertEqual(namespace(64), namespace(1152))
+        del config.kv_transfer_config.kv_connector_extra_config["layerwise_num_shared_buffers"]
+        self.assertNotEqual(namespace(64), namespace(1152))
 
     def test_nonzero_stage_uses_local_group_indices(self):
         worker, _ = self.make_stage(1, MemoryRangeStore())
