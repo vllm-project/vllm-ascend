@@ -460,7 +460,12 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 scale=dk**-0.5,
                 g=g,
             )
-            torch.npu.synchronize()
+            # The probe may run inside an active stream capture; a device
+            # synchronize there is rejected with 107027. The capture's own
+            # teardown synchronizes, and the exception path below marks the
+            # fused kernel unavailable.
+            if not torch.npu.is_current_stream_capturing():
+                torch.npu.synchronize()
             cls._fused_chunk_available = True
         except Exception:
             cls._fused_chunk_available = False
