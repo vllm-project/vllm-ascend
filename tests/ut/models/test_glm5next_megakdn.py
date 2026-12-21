@@ -117,6 +117,7 @@ def _make_kda_verify_metadata(*, commit_watermark=None):
 def test_weight_extractors_and_record_window_helper():
     assert compute_watermark_record_window(5, 1) == 6
     assert compute_watermark_record_window(5, 12) == 20
+    assert compute_watermark_record_window(5, 15) == 20
     assert compute_watermark_record_window(7, 12) == 20
     assert compute_watermark_record_window(7, 16) == 24
 
@@ -198,7 +199,7 @@ def test_lifecycle_admission_watermark_and_run(monkeypatch):
     monkeypatch.setitem(sys.modules, "flashinfer.glm", fake_glm)
 
     shared_group = SimpleNamespace(rank_in_group=3, barrier=lambda: None, broadcast_object=lambda obj, src=0: obj)
-    # layer1 has W_buf=20 -> supports default watermark=12; layer2 has W_buf=6 -> auto-clamped to watermark=1!
+    # layer1 has W_buf=20 -> supports default watermark=15; layer2 has W_buf=6 -> auto-clamped to watermark=1!
     layer1 = _make_fake_layer(
         dim_first=False, transposed_weights=True, packed_scales=True, record_window=20, group=shared_group
     )
@@ -210,7 +211,7 @@ def test_lifecycle_admission_watermark_and_run(monkeypatch):
     assert layer1._megakdn is not None and layer2._megakdn is not None
     b1, b2 = layer1._megakdn, layer2._megakdn
     assert b1.comm_ctx is ctx and b2.comm_ctx is ctx
-    assert b1.effective_commit_watermark == 12
+    assert b1.effective_commit_watermark == 15
     assert b2.effective_commit_watermark == 1
     assert len(ctx_creations) == 1
     assert set(warmups) == {(ctx, False), (ctx, True)}
@@ -246,7 +247,7 @@ def test_lifecycle_admission_watermark_and_run(monkeypatch):
     assert b1.can_run(_make_fake_layer(checkpoint_dtype=torch.bfloat16), hidden, meta_eager) is False
     assert b1.can_run(_make_fake_layer(verify_dtype=torch.bfloat16), hidden, meta_eager) is False
 
-    # Test DP capacity padding + output_buffer copy + default watermark=12 tensor passed to op.
+    # Test DP capacity padding + output_buffer copy + default watermark=15 tensor passed to op.
     monkeypatch.setattr(mega_mod._EXTRA_CTX, "max_tokens_across_dp", 16)
     out_buf = torch.zeros_like(hidden)
     ret = b1.run(layer1, hidden, meta_eager, out_buf)
@@ -254,7 +255,7 @@ def test_lifecycle_admission_watermark_and_run(monkeypatch):
     assert torch.equal(out_buf, torch.full_like(hidden, 2.0))
     call_args, _, _, _, _, call_wm = calls[-1]
     assert tuple(call_args[0].shape) == (16, 7168)
-    assert torch.equal(call_wm, torch.tensor([12], dtype=torch.int32))
+    assert torch.equal(call_wm, torch.tensor([15], dtype=torch.int32))
 
     # Test explicit metadata commit_watermark override + DS conv_history transpose.
     monkeypatch.setattr(mega_mod._EXTRA_CTX, "max_tokens_across_dp", 12)

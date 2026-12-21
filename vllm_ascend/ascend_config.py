@@ -706,7 +706,7 @@ class AscendConfig:
             "enable_pcp_o_proj_weight_sharding": true,
             "enable_pcp_embedding_lmhead_weight_sharding": true,
             "enable_megakdn": false,
-            "megakdn_commit_watermark": 12,
+            "megakdn_commit_watermark": 15,
             "mix_placement": false,
             "pa_shape_list": [],
             "mega_moe_max_tokens": 0,
@@ -850,9 +850,10 @@ class AscendConfig:
     enable_megakdn: bool = False
     # Per-request cumulative pending token watermark before folding RecoverSSM
     # records into FP32 checkpoint inside megakdn (1 = eager
-    # every-step pre-fold; 12 = steady-state ~3/16 flush + ~13/16 distributive
-    # lazy verify). Automatically clamped to fit allocated record window W_buf.
-    megakdn_commit_watermark: int = Field(default=12, strict=True, ge=1, le=16)
+    # every-step pre-fold; 15 = safe ceiling for W_step=6, W_buf=20 with
+    # steady-state ~2-3/16 flush + ~13-14/16 distributive lazy verify).
+    # Automatically clamped to fit allocated record window W_buf.
+    megakdn_commit_watermark: int = Field(default=15, strict=True, ge=1, le=16)
     mix_placement: bool = False
     # When non-zero, force the MC2 combine stage's comm quant_mode to this
     # value (e.g. 4 = MXFP float8_e4m3 communication quantization) regardless of the
