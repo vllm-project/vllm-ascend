@@ -1,4 +1,4 @@
-# Hy4-Flash(Experimental)
+# Hy4-Flash
 
 ## 1 Introduction
 

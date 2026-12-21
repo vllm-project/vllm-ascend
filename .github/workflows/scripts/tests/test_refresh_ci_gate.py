@@ -16,7 +16,7 @@ import regex as re
 import yaml
 
 # Any label outside pr_test.yaml's run-enabling allowlist
-# (ci-run, ready-precise, main2main, ready-a5, skip_ci) yields an
+# (ci-run, ready-precise, main2main, skip_ci) yields an
 # "E2E (ignored label): <name>" run. The name itself is irrelevant to the
 # prefix filter under test, so use a neutral one here.
 IGNORED_LABEL_RUN_TITLE = "E2E (ignored label): some-unrelated-label"

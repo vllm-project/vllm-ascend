@@ -19,9 +19,9 @@
 Runs on a bare CPU runner (stdlib only, no container startup) in two subcommands:
 
 - ``resolve``: maps the triggering event (``pull_request`` or
-  ``repository_dispatch``) to a mode (``basic`` / ``e2e`` / ``a5`` /
+  ``repository_dispatch``) to a mode (``basic`` / ``e2e`` /
   ``main2main``), enforces authorization, eligibility, and the commit-status
-  duplicate guard, writes ``pending`` suite statuses, and fans out ``a5`` /
+  duplicate guard, writes ``pending`` suite statuses, and fans out
   ``main2main`` immediately when ``ci-basic`` is already green.
 - ``context``: validates the PR title prefix, evaluates PR path filters via
   the GitHub Pull Request Files API (works identically on ``pull_request`` and
@@ -59,7 +59,7 @@ VALID_TITLE_TAGS = (
 )
 
 ALLOWED_ROLES = frozenset({"triage", "write", "maintain", "admin"})
-SUITE_CONTEXTS = ("ci-basic", "ci-e2e", "ci-e2e-a5", "ci-e2e-main2main")
+SUITE_CONTEXTS = ("ci-basic", "ci-e2e", "ci-e2e-main2main")
 
 # Path filter definitions matching dorny/paths-filter `some-with-excludes`
 # semantics: a file matches a filter iff it matches at least one positive
@@ -352,7 +352,6 @@ def classify_e2e_guard(
     active_contexts: set[str],
     *,
     has_ready_precise: bool,
-    has_ready_a5: bool,
     has_main2main: bool,
 ) -> str:
     """Decide the /ci run duplicate guard state: busy | already_failed | idle | already_passed."""
@@ -364,8 +363,6 @@ def classify_e2e_guard(
         required_contexts.append("ci-e2e-main2main")
     elif has_ready_precise:
         required_contexts.append("ci-e2e")
-    if has_ready_a5:
-        required_contexts.append("ci-e2e-a5")
 
     required_failed = False
     required_missing = False
@@ -557,7 +554,6 @@ def cmd_resolve(output_path: str) -> int:
     if event_name == "pull_request":
         labels = set(json.loads(env.get("PR_LABELS_JSON") or "[]"))
         has_rp = "ready-precise" in labels
-        has_a5 = "ready-a5" in labels
         has_mm = "main2main" in labels
         emit_outputs(
             {
@@ -571,9 +567,8 @@ def cmd_resolve(output_path: str) -> int:
                 "pr_title": env.get("PR_TITLE_EV", ""),
                 "comment_id": "",
                 "has_ready_precise": str(has_rp).lower(),
-                "has_ready_a5": str(has_a5).lower(),
                 "has_main2main": str(has_mm).lower(),
-                "has_no_run_label": str(not (has_rp or has_a5 or has_mm)).lower(),
+                "has_no_run_label": str(not (has_rp or has_mm)).lower(),
                 "basic_missing": "true",
                 "precise_skip": "false",
             },
@@ -583,7 +578,6 @@ def cmd_resolve(output_path: str) -> int:
 
     mode_map = {
         "pr-ci-run": "e2e",
-        "pr-ci-a5": "a5",
         "pr-ci-main2main": "main2main",
     }
     mode = mode_map.get(event_action, "main2main")
@@ -639,9 +633,8 @@ def cmd_resolve(output_path: str) -> int:
         )
 
     has_rp = "ready-precise" in labels
-    has_a5 = "ready-a5" in labels
     has_mm = "main2main" in labels
-    has_no_label = not (has_rp or has_a5 or has_mm)
+    has_no_label = not (has_rp or has_mm)
 
     base_out.update(
         {
@@ -652,7 +645,6 @@ def cmd_resolve(output_path: str) -> int:
             "base_sha": base_sha,
             "pr_title": pr_title,
             "has_ready_precise": str(has_rp).lower(),
-            "has_ready_a5": str(has_a5).lower(),
             "has_main2main": str(has_mm).lower(),
             "has_no_run_label": str(has_no_label).lower(),
         }
@@ -667,7 +659,6 @@ def cmd_resolve(output_path: str) -> int:
     suites = latest_suite_statuses(sdata.get("statuses") or [])
     basic_state = suites.get("ci-basic", ("", ""))[0]
     e2e_state = suites.get("ci-e2e", ("", ""))[0]
-    a5_state = suites.get("ci-e2e-a5", ("", ""))[0]
     mm_state = suites.get("ci-e2e-main2main", ("", ""))[0]
     basic_missing = basic_state != "success"
     base_out["basic_missing"] = str(basic_missing).lower()
@@ -679,7 +670,7 @@ def cmd_resolve(output_path: str) -> int:
             base_out["proceed"] = "false"
             emit_outputs(base_out, output_path)
             return 0
-        own_ctx = "ci-e2e-a5" if mode == "a5" else "ci-e2e-main2main"
+        own_ctx = "ci-e2e-main2main"
         own_state, own_url = suites.get(own_ctx, ("", ""))
         if own_state == "success":
             print(f"::notice::{own_ctx} already passed on {head_sha}; nothing to do.")
@@ -711,7 +702,6 @@ def cmd_resolve(output_path: str) -> int:
         suites,
         active_contexts,
         has_ready_precise=has_rp,
-        has_ready_a5=has_a5,
         has_main2main=has_mm,
     )
     base_out["guard"] = guard
@@ -729,11 +719,11 @@ def cmd_resolve(output_path: str) -> int:
         write_pending_status(repo, head_sha, "ci-e2e", target_url, gh_app_token)
 
     # Reset ci-gate to in_progress immediately before dispatching/running new suites
-    # (e.g. adding ready-a5 or main2main after ci-e2e already passed) so the PR
+    # (e.g. adding main2main after ci-e2e already passed) so the PR
     # cannot be merged while the newly requested suite is in flight.
     write_gate_pending(repo, head_sha, target_url, gh_app_token)
 
-    # When ci-basic is already green, fan out a5 / main2main right away (no extra job).
+    # When ci-basic is already green, fan out main2main right away (no extra job).
     if not basic_missing:
         if has_mm and mm_state != "success":
             dispatch_suite(
@@ -747,21 +737,9 @@ def cmd_resolve(output_path: str) -> int:
                 comment_id=int(comment_id) if str(comment_id).isdigit() else 0,
                 token=token,
             )
-        if has_a5 and a5_state != "success":
-            dispatch_suite(
-                repo,
-                "pr-ci-a5",
-                pr_number=pr_number,
-                head_sha=head_sha,
-                base_ref=base_ref,
-                base_sha=base_sha,
-                actor=actor,
-                comment_id=int(comment_id) if str(comment_id).isdigit() else 0,
-                token=token,
-            )
 
     # If ci-basic is green AND precise is skipped (or not requested) AND we only
-    # fanned out a5/main2main, this e2e run has no remaining work of its own.
+    # fanned out main2main, this e2e run has no remaining work of its own.
     e2e_has_work = basic_missing or (has_rp and not has_mm and not precise_skip)
     base_out["proceed"] = "true" if e2e_has_work else "false"
     base_out["accepted"] = "true"

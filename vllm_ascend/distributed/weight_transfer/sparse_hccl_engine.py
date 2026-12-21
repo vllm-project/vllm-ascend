@@ -4,7 +4,7 @@
 
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -34,6 +34,7 @@ from vllm_ascend.distributed.weight_transfer.hccl_engine import (
     HCCLWeightTransferEngine,
     HCCLWeightTransferInitInfo,
 )
+from vllm_ascend.utils import vllm_version_is
 
 __all__ = [
     "SparseWeightPatch",
@@ -163,7 +164,14 @@ class SparseHCCLTrainerWeightTransferEngine(SparseNCCLTrainerWeightTransferEngin
         client: VLLMWeightSyncClient,
         source: WeightSource | None = None,
     ) -> "SparseHCCLTrainerWeightTransferEngine":
+        if not vllm_version_is("0.35.0") and init_info.use_load_plan:
+            if not init_info.metadata:
+                raise ValueError("Sparse HCCL use_load_plan requires metadata")
+            raise NotImplementedError("Sparse HCCL does not support use_load_plan")
+
         engine = cls(client=client, source=source, is_sender=init_info.is_sender)
+        if not vllm_version_is("0.35.0"):
+            engine._apply_pause_config(init_info)
         if not engine.is_sender:
             return engine
         worker_init_info = HCCLWeightTransferInitInfo(
@@ -176,7 +184,10 @@ class SparseHCCLTrainerWeightTransferEngine(SparseNCCLTrainerWeightTransferEngin
         with ExitStack() as cleanup:
             cleanup.callback(engine.shutdown)
             # Trainer and workers must enter HCCL initialization concurrently.
-            with ThreadPoolExecutor(max_workers=1) as exe:
+            with (
+                nullcontext() if vllm_version_is("0.35.0") else engine._pause_for_init(),
+                ThreadPoolExecutor(max_workers=1) as exe,
+            ):
                 future = exe.submit(
                     engine.client.init_weight_transfer_engine,
                     asdict(worker_init_info),

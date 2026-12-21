@@ -10,6 +10,8 @@ from vllm.compilation.backends import set_model_tag
 from vllm.config import CacheConfig, CUDAGraphMode, ParallelConfig, SchedulerConfig, SpeculativeConfig, VllmConfig
 from vllm.distributed.parallel_state import GroupCoordinator
 from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
 from vllm.v1.worker.utils import AttentionGroup
 
 from tests.ut.base import TestBase
@@ -214,6 +216,7 @@ def test_mxfp8_mla_fused_preprocess_owns_nz_conversion(
         ),
         patch("vllm_ascend.attention.mla_v1.enabling_mlapo", return_value=enable_mlapo),
         patch("vllm_ascend.attention.mla_v1.enable_fa_quant", return_value=fa_quant_layer),
+        patch.object(AscendMLAImpl, "_can_use_quant_flashmla", return_value=fa_quant_layer),
         patch("vllm_ascend.utils._should_trans_nz", return_value=True),
         patch("torch_npu.npu_format_cast", side_effect=lambda weight, fmt, **kwargs: weight.clone()) as cast,
     ):
@@ -255,6 +258,8 @@ def test_mxfp8_mla_fused_preprocess_owns_nz_conversion(
         with (
             patch.object(impl, "_load_fa_quant_scales"),
             patch.object(impl, "_prepare_prolog_v3_weights_after_loading"),
+            patch.object(impl, "_prepare_flashmla_writer_buffers"),
+            patch.object(impl, "_prepare_quant_flashmla_prolog_workspace"),
         ):
             impl.process_weights_after_loading(torch.bfloat16)
         assert [layer.weight.data_ptr() for layer in projections] == source_ptrs
@@ -1294,7 +1299,8 @@ class TestAscendMLAMetadataBuilderBuild(TestBase):
             kv_cache_group_id=0,
             metadata_builders=[builder],
         )
-        cache_config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(kv_cache_spec=self.kv_cache_spec)])
+        kv_group = KVCacheGroup({"layer_0": self.kv_cache_spec}, FullAttentionManager.config(), 16)
+        cache_config = KVCacheConfig(1, [], [kv_group])
         with (
             patch(
                 "vllm_ascend.worker.v2.model_states.default.get_ascend_config",
@@ -1615,6 +1621,31 @@ class TestAscendMLAImpl(TestBase):
                 impl = self._rebuild_impl()
                 self.assertFalse(impl.is_draft_model)
                 self.assertTrue(impl.enable_mlapo)
+
+    def test_quantized_mla_requires_quant_flashmla(self):
+        config = self.impl.vllm_config
+        config.speculative_config.method = "dspark"
+        config.speculative_config.draft_model_config.hf_config.model_type = "k3_dspark"
+        config.cache_config.cache_dtype = "fp8"
+        config.model_config.dtype = torch.bfloat16
+        with (
+            patch("vllm_ascend.attention.mla_v1.get_current_vllm_config", return_value=config),
+            patch("vllm_ascend.attention.mla_v1.enable_fa_quant", return_value=True) as fa_quant,
+            patch.object(AscendMLAImpl, "_can_use_quant_flashmla", return_value=False) as supported,
+        ):
+            for tag in ("backbone", "dspark_head"):
+                with (
+                    self.subTest(tag=tag),
+                    patch.object(backends, "model_tag", tag),
+                    self.assertRaisesRegex(ValueError, "require QuantFlashMLA"),
+                ):
+                    self._rebuild_impl()
+            supported.return_value = True
+            with set_model_tag("dspark_head"):
+                self.assertTrue(self._rebuild_impl().use_flashmla)
+            supported.return_value = False
+            fa_quant.return_value = False
+            self.assertFalse(self._rebuild_impl().use_quant_flashmla)
 
     def _rebuild_impl(self):
         """Rebuild the impl from ``setUp`` so tests can tweak projection kwargs."""
