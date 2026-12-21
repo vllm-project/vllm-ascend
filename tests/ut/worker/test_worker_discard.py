@@ -58,10 +58,7 @@ def worker(monkeypatch, calls):
     monkeypatch.setattr(backend, "discard", calls.backend.discard)
     worker._sleep_mode_backend = backend
     worker._extra_cleanup_pending = False
-    manager = worker_module.SleepWakeupManager(worker.vllm_config, worker, lambda: worker.model_runner)
-    monkeypatch.setattr(manager, "sleep", calls.sleep_wakeup_manager.sleep)
-    monkeypatch.setattr(manager, "wakeup", calls.sleep_wakeup_manager.wakeup)
-    worker.sleep_wakeup_manager = manager
+    worker.sleep_wakeup_manager = calls.sleep_wakeup_manager
     model_runner = MagicMock(spec=NPUModelRunner)
     model_runner.kv_block_zeroer = None
     model_runner.extensible_kv_cache = None

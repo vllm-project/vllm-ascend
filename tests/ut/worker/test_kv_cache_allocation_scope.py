@@ -8,7 +8,6 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
-from vllm_ascend.device_allocator.sleep_mem_optimized import SleepWakeupManager
 from vllm_ascend.device_allocator.sleep_mode_backend import CaMemBackend
 from vllm_ascend.worker.worker import NPUWorker
 
@@ -48,7 +47,6 @@ def test_kv_wake_does_not_run_model_runner_recovery() -> None:
     worker.model_runner = runner
     worker.vllm_config = SimpleNamespace(model_config=SimpleNamespace(enable_nccl_comm_suspend=False))
     worker._extra_cleanup_pending = False
-    worker.sleep_wakeup_manager = SleepWakeupManager(worker.vllm_config, worker, lambda: runner)
     worker._sleep_mode_backend = CaMemBackend(MagicMock())
 
     with patch.object(worker, "synchronize_device") as mock_synchronize:

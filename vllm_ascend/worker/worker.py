@@ -140,6 +140,7 @@ from vllm_ascend.utils import (
     vllm_version_is,
 )
 from vllm_ascend.worker.sentinel.npu_worker_sentinel import WorkerSentinel, fault_barrier_wrapper
+from vllm_ascend.worker.utils import restore_model_state_on_wake
 
 if vllm_version_is("0.35.0"):
     from vllm.v1.worker.gpu_worker import AsyncIntermediateTensors  # type: ignore[attr-defined]
@@ -455,7 +456,7 @@ class NPUWorker(GPUWorker):
 
         # AscendPlatform restricts sleep mode to the camem backend.
         backend = cast(CaMemBackend, self.sleep_mode_backend)
-        with self.sleep_wakeup_manager.resume_memory(backend, tags):
+        with restore_model_state_on_wake(self.model_runner, backend, tags):
             super().wake_up(tags)
 
         # Discard leaves HCCL and ACL graphs intact. A weights-only wake

@@ -90,11 +90,7 @@ def _attach_sleep_backend(worker) -> None:
         worker.vllm_config = SimpleNamespace(model_config=worker.model_config)
     else:
         worker.vllm_config.model_config = worker.model_config
-    worker.sleep_wakeup_manager = worker_module.SleepWakeupManager(
-        worker.vllm_config, worker, lambda: worker.model_runner
-    )
-    worker.sleep_wakeup_manager.sleep = MagicMock()
-    worker.sleep_wakeup_manager.wakeup = MagicMock()
+    worker.sleep_wakeup_manager = MagicMock()
     worker._extra_cleanup_pending = False
     worker._sleep_mode_backend = None
 
