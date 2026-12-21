@@ -1769,9 +1769,10 @@ class StairEplbPolicy(AbstractEplbPolicy):
         if rank_transfer_limit != -1 and (np.any(outgoing > rank_transfer_limit) or np.any(incoming > rank_transfer_limit)):
             raise ValueError("STAIR plan exceeds a per-rank transfer limit")
 
-        num_nodes = int(np.unique(node_ids).size)
-        moved_src_node = node_ids[moved_src]
-        moved_dst_node = node_ids[moved_dst]
+        unique_nodes, compact_node_ids = np.unique(node_ids, return_inverse=True)
+        num_nodes = unique_nodes.size
+        moved_src_node = compact_node_ids[moved_src]
+        moved_dst_node = compact_node_ids[moved_dst]
         cross_mask = moved_src_node != moved_dst_node
         if np.any(cross_mask):
             cross_out = np.bincount(
