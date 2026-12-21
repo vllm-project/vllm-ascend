@@ -234,7 +234,6 @@ elif [[ "$SOC_VERSION" =~ ^ascend960 ]]; then
 
     CUSTOM_OPS_ARRAY=(
         "compressor_metadata"
-        "swiglu_group_quant"
     )
 
     SOC_ARG="${SOC_VERSION%%_*}"
