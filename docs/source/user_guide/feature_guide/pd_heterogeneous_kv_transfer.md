@@ -1,6 +1,6 @@
 # Model-Aware PD Heterogeneous KV Transfer
 
-MooncakePDHeterogeneousConnector can transfer a Prefill (P) KV cache to a Decode (D)
+MooncakeConnectorV2 can transfer a Prefill (P) KV cache to a Decode (D)
 worker that uses a different physical KV representation. Each worker advertises
 its model-aware `layout_kind` during the metadata handshake. The consumer
 selects either the existing homogeneous direct-DMA path or a registered
@@ -23,7 +23,7 @@ P producer configuration:
 
 ```json
 {
-  "kv_connector": "MooncakePDHeterogeneousConnector",
+  "kv_connector": "MooncakeConnectorV2",
   "kv_role": "kv_producer",
   "kv_connector_extra_config": {
     "enable_heterogeneous_kv_transfer": true,
@@ -37,7 +37,7 @@ D consumer configuration:
 
 ```json
 {
-  "kv_connector": "MooncakePDHeterogeneousConnector",
+  "kv_connector": "MooncakeConnectorV2",
   "kv_role": "kv_consumer",
   "kv_connector_extra_config": {
     "enable_heterogeneous_kv_transfer": true,
@@ -98,6 +98,8 @@ route again and requires the producer's response to agree. Heterogeneous
 conversion also requires versioned per-group metadata from both sides. A
 disagreement, missing metadata, disabled switch, or unsupported pair stops the
 request before any KV DMA is submitted.
+
+The former `MooncakePDHeterogeneousConnector` name remains a compatibility alias for `MooncakeConnectorV2`. New deployments should use the V2 name.
 
 This connector requires both services to negotiate their layout metadata before
 the transfer. Use the existing `MooncakeHybridConnector` for deployments that

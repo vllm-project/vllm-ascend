@@ -29,7 +29,6 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
     MLAAttentionSpec,
 )
-
 from vllm_ascend.ascend_config import get_ascend_config, init_ascend_config
 from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
@@ -40,19 +39,6 @@ from vllm_ascend.core.kv_cache_compat import (
 )
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec, is_circular_kv_cache_spec
 from vllm_ascend.core.kv_cache_placement import map_kvpp_layers_to_owners
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
-    MooncakeConnectorMetadata,
-    MooncakePPTransferMetadata,
-    MooncakeTransferMetadata,
-)
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.stats import (
-    MooncakeKVConnectorStats,
-)
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
-    as_kv_cache_tensors,
-    collect_configured_register_regions,
-    get_spec_dcp_size,
-)
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import (
     global_te,
 )
@@ -66,10 +52,26 @@ from vllm_ascend.distributed.utils import (
     get_decode_context_model_parallel_rank,
     get_decode_context_model_parallel_world_size,
 )
+
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
+    MooncakeConnectorMetadata,
+    MooncakePPTransferMetadata,
+    MooncakeTransferMetadata,
+)
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.stats import (
+    MooncakeKVConnectorStats,
+)
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
+    as_kv_cache_tensors,
+    collect_configured_register_regions,
+    get_spec_dcp_size,
+)
 from vllm_ascend.utils import get_kv_cache_tensor_layers, vllm_version_is
 
 if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig
+
+    from ..mooncake_pd_heterogeneous.mooncake_heterogeneous_adapter import HeterogeneousTransferPolicy
 
 
 def _is_component_major_mla_binding(spec: KVCacheSpec, caches: tuple[torch.Tensor, ...]) -> bool:
@@ -320,6 +322,8 @@ class MooncakeTransferAddressMixin:
 
 class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
     """Worker implementation shared by Mooncake transfer modes."""
+
+    transfer_policy: "HeterogeneousTransferPolicy | None" = None
 
     @staticmethod
     def _get_transfer_max_workers(vllm_config: VllmConfig, default: int = 32) -> int:
@@ -714,6 +718,18 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
                 )
 
         register_regions = collect_configured_register_regions(self.kv_cache_config, kv_caches)
+        transfer_layout = None
+        if self.transfer_policy is not None:
+            transfer_layout = self.transfer_policy.register(
+                self.vllm_config,
+                self.kv_cache_config,
+                kv_caches,
+                layer_names,
+                group_indices,
+                kv_caches_base_addr,
+                register_regions,
+                self.engine,
+            )
         validate_register_region_count(register_regions)
         self._register_transfer_buffers(register_regions.ptrs, register_regions.lengths)
 
@@ -736,6 +752,7 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
             dcp_sharded=layer_dcp_sharded,
             local_ip=self.side_channel_host,
             handshake_port=self.handshake_port,
+            transfer_layout=transfer_layout,
         )
         self.transfer_metadata = transfer_metadata
         self.xfer_handshake_metadata = transfer_metadata

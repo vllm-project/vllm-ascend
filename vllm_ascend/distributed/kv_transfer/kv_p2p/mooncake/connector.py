@@ -272,7 +272,12 @@ class MooncakePullConnector(MooncakeBaseConnector):
         assert transfer is not None
         if _uses_memfabric(transfer):
             return _MemFabricPullWorker(vllm_config, str(self.engine_id), kv_cache_config)
-        return MooncakePullConnectorWorker(vllm_config, str(self.engine_id), kv_cache_config)
+        worker = MooncakePullConnectorWorker(vllm_config, str(self.engine_id), kv_cache_config)
+        if (transfer.kv_connector_extra_config or {}).get("enable_heterogeneous_kv_transfer", False):
+            from ..mooncake_pd_heterogeneous.mooncake_heterogeneous_adapter import HeterogeneousTransferPolicy
+
+            worker.transfer_policy = HeterogeneousTransferPolicy()
+        return worker
 
 
 class MooncakePushConnector(MooncakeBaseConnector):
@@ -358,6 +363,15 @@ class MooncakeConnectorV2(MooncakeBaseConnector):
     @staticmethod
     def _get_connector_cls(transfer: KVTransferConfig, *, use_hisparse: bool = False) -> type[MooncakeBaseConnector]:
         extra_config = transfer.kv_connector_extra_config or {}
+        enabled = extra_config.get("enable_heterogeneous_kv_transfer", False)
+        if not isinstance(enabled, bool):
+            raise ValueError("enable_heterogeneous_kv_transfer must be a JSON boolean")
+        if enabled and (
+            extra_config.get("use_layerwise", False)
+            or extra_config.get("transfer_backend") == "memfabric"
+            or use_hisparse
+        ):
+            raise ValueError("Heterogeneous KV transfer requires the Mooncake V2 pull backend without offload")
         if extra_config.get("use_layerwise", False):
             return MooncakePushConnector
         if use_hisparse:

@@ -5,8 +5,9 @@ from typing import TYPE_CHECKING
 
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
-
 from vllm_ascend.ascend_config import SparseKVOffloadConfig
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_sfa.config import validate_mooncake_sfa_config
+
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector import (
     MooncakeBaseConnector,
     MooncakeConnectorV2,
@@ -14,7 +15,6 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector import (
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_scheduler import MooncakePullConnectorScheduler
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import MooncakePullConnectorWorker
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_sfa.config import validate_mooncake_sfa_config
 
 if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -33,8 +33,14 @@ class MooncakeSFACompatibleConnector(MooncakePullConnector):
         assert transfer is not None
         if not cls._uses_sparse_offload(vllm_config):
             if transfer.kv_connector == "MooncakePullConnector":
+                if (transfer.kv_connector_extra_config or {}).get(
+                    "enable_heterogeneous_kv_transfer", False
+                ) is not False:
+                    raise ValueError("Heterogeneous KV transfer requires MooncakeConnectorV2")
                 return MooncakePullConnector(vllm_config, role, kv_cache_config)
             return MooncakeConnectorV2(vllm_config, role, kv_cache_config)
+        if (transfer.kv_connector_extra_config or {}).get("enable_heterogeneous_kv_transfer", False) is not False:
+            raise ValueError("Heterogeneous KV transfer does not support SFA offload")
         if transfer.kv_connector_extra_config.get("use_layerwise", False):
             raise ValueError("Mooncake SFA KV offload requires pull mode (use_layerwise=false)")
         return super().__new__(cls)

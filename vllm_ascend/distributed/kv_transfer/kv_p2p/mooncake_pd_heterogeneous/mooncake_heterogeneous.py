@@ -21,7 +21,7 @@ from vllm.logger import logger
 if TYPE_CHECKING:
     from typing import Protocol
 
-    from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_pd_heterogeneous_connector import KVCacheTensorLayout
+    from .transfer_layout import KVCacheTensorLayout
 
     class _TransferReader(Protocol):
         def batch_transfer_sync_read(

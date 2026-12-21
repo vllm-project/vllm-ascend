@@ -7,7 +7,9 @@ ROOT = Path(__file__).resolve().parents[5]
 KV_P2P = ROOT / "vllm_ascend" / "distributed" / "kv_transfer" / "kv_p2p"
 PD_HETEROGENEOUS = KV_P2P / "mooncake_pd_heterogeneous"
 CONVERTER = PD_HETEROGENEOUS / "mooncake_heterogeneous.py"
-PD_CONNECTOR = KV_P2P / "mooncake_pd_heterogeneous_connector.py"
+V2_CONNECTOR = KV_P2P / "mooncake" / "connector.py"
+PULL_WORKER = KV_P2P / "mooncake" / "pull_worker.py"
+BASE_WORKER = KV_P2P / "mooncake" / "base_worker.py"
 HYBRID_CONNECTOR = KV_P2P / "mooncake_hybrid_connector.py"
 
 
@@ -42,7 +44,9 @@ def test_heterogeneous_conversion_preserves_remote_physical_page_ids() -> None:
 def test_temporary_pd_diagnostics_are_removed() -> None:
     sources = (
         CONVERTER,
-        PD_CONNECTOR,
+        V2_CONNECTOR,
+        PULL_WORKER,
+        BASE_WORKER,
         HYBRID_CONNECTOR,
         ROOT / "vllm_ascend" / "worker" / "v2" / "model_runner.py",
     )
@@ -58,33 +62,18 @@ def test_heterogeneous_diagnostics_and_file_gated_clamp_are_removed() -> None:
     assert "/tmp/kv_clamp_en" not in source
     assert "canonical.clamp_" not in source
 
-    connector = PD_CONNECTOR.read_text(encoding="utf-8")
-    assert "Registered heterogeneous KV staging buffer" not in connector
+    policy = (PD_HETEROGENEOUS / "mooncake_heterogeneous_adapter.py").read_text(encoding="utf-8")
+    assert "Registered heterogeneous KV staging buffer" not in policy
 
 
-def test_generic_transfer_logs_are_preserved() -> None:
-    connector = PD_CONNECTOR.read_text(encoding="utf-8")
-    # These messages predate the heterogeneous conversion feature. Removing
-    # temporary feature probes must not remove normal connector observability.
-    for marker in (
-        "Size of encoded MooncakeAgentMetadata:",
-        "Got DONE_RECVING_MSG for request",
-        "Socket not ready, retrying to send ACK for request",
-        "Adding request %s to the queue.",
-        "Starting to transfer KV cache for request",
-        "Finished transferring KV cache for request",
-        "transfer kv cache first_layer_index:",
-        "Sending done recving signal for request",
-        "Received response for request",
-        "Returned socket to pool for",
-        "MooncakePDHeterogeneousConnector get_num_new_matched_tokens:",
-        "MooncakePDHeterogeneousConnector update_state_after_alloc:",
-        "MooncakePDHeterogeneousConnector request_finished,",
-        "Delaying free of %d blocks for request",
-        "Number of completed KV cache send requests:",
-        "start_load_kv for request",
-    ):
-        assert marker in connector, marker
+def test_v2_owns_worker_registration_and_pull_execution() -> None:
+    connector = V2_CONNECTOR.read_text(encoding="utf-8")
+    worker = BASE_WORKER.read_text(encoding="utf-8")
+    pull = PULL_WORKER.read_text(encoding="utf-8")
+    assert "class MooncakeConnectorV2" in connector
+    assert "self.transfer_policy.register(" in worker
+    assert "transfer_plan.execute(" in pull
+    assert not (KV_P2P / "mooncake_pd_heterogeneous_connector.py").exists()
 
 
 def test_shared_layout_contract_has_no_model_specific_inference() -> None:

@@ -28,8 +28,8 @@ CLASS_NAME_ALIASES = {
 
 DIRECT_CONNECTORS = {
     "MooncakePDHeterogeneousConnector": (
-        "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_pd_heterogeneous_connector",
-        "MooncakePDHeterogeneousConnector",
+        "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_sfa.connector",
+        "MooncakeSFACompatibleConnector",
     ),
 }
 
@@ -215,10 +215,11 @@ def test_alias_override_pops_existing_entry_and_warns(
     keys, so the pop is what makes the re-registration succeed, and the
     override is only a one-time warning.
     """
-    from vllm_ascend.distributed.kv_transfer import _register_with_class_name_alias
     from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.offloading_connector import (
         AscendOffloadingConnector,
     )
+
+    from vllm_ascend.distributed.kv_transfer import _register_with_class_name_alias
 
     # Spy on the logger object the function actually resolves. Two traps here:
     # a logging handler never sees the warning because CI runs the CPU UT with
@@ -257,10 +258,11 @@ def test_offloading_connector_config_name_resolves_to_ascend_class(
     leave the config name resolving to the Ascend class, and the alias must
     not disturb that ordering.
     """
-    from vllm_ascend.distributed.kv_transfer import register_connector
     from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.offloading_connector import (
         AscendOffloadingConnector,
     )
+
+    from vllm_ascend.distributed.kv_transfer import register_connector
 
     monkeypatch.setattr(KVConnectorFactory, "_registry", {})
     register_connector()

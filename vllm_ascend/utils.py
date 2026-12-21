@@ -1891,7 +1891,6 @@ def uses_mooncake_connector(kv_transfer_config: Any) -> bool:
         "MooncakeConnector",
         "MooncakeConnectorV1",
         "MooncakeConnectorV2",
-        "MooncakePDHeterogeneousConnector",
     }
     return bool(_collect_kv_connector_names(kv_transfer_config) & mooncake_connector_names)
 

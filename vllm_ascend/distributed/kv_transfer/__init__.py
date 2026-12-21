@@ -125,8 +125,8 @@ def register_connector():
 
     KVConnectorFactory.register_connector(
         "MooncakePDHeterogeneousConnector",
-        "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_pd_heterogeneous_connector",
-        "MooncakePDHeterogeneousConnector",
+        "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_sfa.connector",
+        "MooncakeSFACompatibleConnector",
     )
 
     KVConnectorFactory.register_connector(
