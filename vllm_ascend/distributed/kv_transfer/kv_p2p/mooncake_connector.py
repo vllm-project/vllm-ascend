@@ -791,10 +791,14 @@ class KVCacheRecvingThread(threading.Thread):
                     self.task_tracker.update_done_task_count(request_id)
                 else:
                     self.task_tracker.update_done_task_count(request_id, report_completion=False)
-                with self.proc_not_transfer_request_lock:
-                    self.proc_not_transfer_request.pop(remote_request_id, None)
             self.request_queue.task_done()
             self._send_done_signal_to_free_remote_port(remote_request_id, remote_host, remote_port_send_num)
+            if all_tasks_done:
+                # Pop only after _send_done_signal_to_free_remote_port: it
+                # (re-)inserts proc_not_transfer_request[remote_request_id],
+                # so popping first would leak that entry for good.
+                with self.proc_not_transfer_request_lock:
+                    self.proc_not_transfer_request.pop(remote_request_id, None)
             # Always send the done signal to the remote host to ensure proper
             # resource cleanup. Failing to do so may cause a memory leak on the
             # remote host.

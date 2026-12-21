@@ -5328,6 +5328,50 @@ def test_receive_completion_contract_is_preserved(awaiting_kvs, transfer_failed)
     receiver._send_done_recv_signal.assert_called_once()
 
 
+@pytest.mark.parametrize("pulls", [1, 3])
+def test_proc_not_transfer_entry_is_cleared_after_last_pull(pulls):
+    # Regression: the entry was popped before
+    # _send_done_signal_to_free_remote_port re-inserted it, leaking one
+    # permanent entry per request. Finish pulls out of order so cleanup
+    # must key off the drained task count, not the raw all_task_done flag.
+    receiver = KVCacheRecvingThread.__new__(KVCacheRecvingThread)
+    receiver._is_failed_recv_request = MagicMock(return_value=False)
+    receiver._transfer_kv_cache_all_groups = MagicMock()
+    receiver.request_task_counts_lock = threading.Lock()
+    receiver.request_task_counts = defaultdict(int)
+    receiver.finished_request_markers = set()
+    receiver.pending_reformat_lock = threading.Lock()
+    receiver.pending_reformat = {}
+    receiver.proc_not_transfer_request_lock = threading.Lock()
+    receiver.proc_not_transfer_request = {}
+    receiver.side_channel_port = receiver.local_handshake_port = 6000
+    receiver._reformat_pending_kv_caches = MagicMock()
+    receiver.task_tracker = MagicMock()
+    receiver.request_queue = MagicMock()
+    sent = []
+    receiver._send_done_recv_signal = lambda *args: sent.append(args)
+    ports = {7000: {"num": 0, "host": "idle-peer"}, 7001: {"num": 2, "host": "busy-peer"}}
+    metas = [
+        {
+            "request_id": "r",
+            "remote_request_id": "remote-r",
+            "remote_host": "host",
+            "remote_handshake_port": 1,
+            "remote_port_send_num": ports,
+            "local_block_ids": [],
+            "all_task_done": index == pulls - 1,
+        }
+        for index in range(pulls)
+    ]
+    for meta in metas:
+        receiver._mark_request_task_submitted(meta)
+    for meta in reversed(metas):
+        receiver._handle_request(meta)
+    assert receiver.proc_not_transfer_request == {}
+    # The idle remote port is freed exactly once, however pulls finish.
+    assert [args for args in sent if args[2] == 7000] == [("remote-r", "idle-peer", 7000, ports)]
+
+
 @pytest.mark.parametrize("pulls", [1, 2, 4])
 def test_head_reformat_preserves_token_head_order_at_scatter_boundary(monkeypatch, pulls):
     """Validate PD's CPU reshape arithmetic, not the external NPU scatter op."""
