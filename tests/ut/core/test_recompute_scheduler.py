@@ -5,9 +5,10 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, call, patch
 
 import pytest
+from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.core.sched.request_queue import SchedulingPolicy
 from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.engine import EngineCoreOutput, EngineCoreOutputs
+from vllm.v1.engine import EngineCoreOutput, EngineCoreOutputs, FinishReason
 from vllm.v1.request import RequestStatus
 
 from tests.ut.core.test_dyntra_lb_scheduler import create_dyntra_lb_scheduler, make_dyntra_test_config
@@ -399,6 +400,92 @@ def test_first_request_preserves_ascend_speculative_padding_without_cached_token
 
     assert output.num_scheduled_tokens[request.request_id] == 3
     assert output.scheduled_spec_decode_tokens[request.request_id] == [-1, -1]
+
+
+def _make_fixed_decode_scheduler(tp_config, scheduler_cls=RecomputeScheduler):
+    config = make_dyntra_test_config()
+    config.kv_transfer_config = None
+    tp_config.oproj_tensor_parallel_size = 2
+    config.compilation_config.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
+    config.speculative_config = SimpleNamespace(
+        method="dspark",
+        num_speculative_tokens=3,
+        max_num_new_slots_for_drafting=3,
+        enable_adaptive_verification=False,
+        num_speculative_tokens_per_batch_size=None,
+        uses_target_hidden_states=False,
+        use_eagle_block_drop=lambda: False,
+        needs_eagle_block_drop=lambda: False,
+        speculator_config=SimpleNamespace(num_lookahead_tokens=3, num_prefill_lookahead_tokens=0),
+    )
+    scheduler = create_dyntra_lb_scheduler(config, scheduler_cls=scheduler_cls)
+    # Four decode inputs and one sampling slot fit up to position 9.
+    scheduler.max_model_len = 14
+    return scheduler
+
+
+@pytest.mark.parametrize("resumed", [False, True])
+def test_graph_tail_preserves_generated_output_and_schedules_peer(_finegrained_tp_config, resumed):
+    scheduler = _make_fixed_decode_scheduler(_finegrained_tp_config)
+    tail = create_request(request_id=1, num_tokens=10)
+    tail.client_index = 2
+    peer = create_request(request_id=2, num_tokens=9)
+    for request in (tail, peer):
+        scheduler.add_request(request)
+    scheduler.update_from_output(scheduler.schedule(), create_model_runner_output([tail, peer]))
+    peer.spec_token_ids = [1, 2, 3]
+    if resumed:
+        scheduler.running.remove(tail)
+        tail.status = RequestStatus.PREEMPTED
+        scheduler.waiting.add_request(tail)
+    else:
+        tail.spec_token_ids = [1, 2, 3]
+
+    step = scheduler.schedule()
+    assert step.num_scheduled_tokens == {peer.request_id: 4}
+    assert step.finished_req_ids == {tail.request_id}
+    assert tail.request_id not in scheduler.requests
+    assert tail.status == RequestStatus.FINISHED_LENGTH_CAPPED
+    outputs = scheduler.update_from_output(step, create_model_runner_output([peer]))
+    assert outputs[0].outputs[0].request_id == peer.request_id
+    (final,) = outputs[tail.client_index].outputs
+    assert final.request_id == tail.request_id
+    assert final.finish_reason == FinishReason.LENGTH
+    assert final.error is None
+    assert final.new_token_ids == []
+    assert list(tail.output_token_ids) == [0]
+
+
+def test_graph_tail_rejects_first_decode_without_output(_finegrained_tp_config):
+    scheduler = _make_fixed_decode_scheduler(_finegrained_tp_config)
+    request = create_request(request_id=1, num_tokens=11)
+    scheduler.add_request(request)
+    # Remote KV covers all but the last prompt token.
+    request.num_computed_tokens = 10
+    step = scheduler.schedule()
+    assert not step.num_scheduled_tokens
+    assert request.status == RequestStatus.FINISHED_ERROR
+    assert request.request_id not in scheduler.requests
+    (final,) = scheduler.update_from_output(step, create_model_runner_output([]))[0].outputs
+    assert final.finish_reason == FinishReason.ERROR
+    assert final.error.code == "finegrained_tp_decode_length"
+
+
+def test_graph_tail_waits_for_async_draft_rejection(_finegrained_tp_config):
+    scheduler = _make_fixed_decode_scheduler(_finegrained_tp_config, AsyncRecomputeScheduler)
+    request = create_request(request_id=1, num_tokens=6)
+    scheduler.add_request(request)
+    scheduler.update_from_output(scheduler.schedule(), create_model_runner_output([request]))
+    verification = scheduler.schedule()
+    assert request.num_computed_tokens == 10
+    pending = scheduler.schedule()
+    assert not pending.num_scheduled_tokens
+    assert not pending.finished_req_ids
+    # Rejecting all three drafts restores room for another full step.
+    scheduler.update_from_output(verification, create_model_runner_output([request]))
+    scheduler.update_from_output(pending, create_model_runner_output([]))
+    assert request.num_computed_tokens == 7
+    assert scheduler.schedule().num_scheduled_tokens == {request.request_id: 4}
 
 
 def _make_mm_recompute_scheduler():

@@ -1,0 +1,8 @@
+pr: 27391
+entries:
+  - category: bugfix
+    text: >-
+      With fine-grained TP and fixed-width speculative decoding, a request near
+      the context limit no longer stops the decode instance. If a full step
+      cannot fit, the request returns its generated output with finish reason
+      `length`, or a request-level error if it has generated no tokens.

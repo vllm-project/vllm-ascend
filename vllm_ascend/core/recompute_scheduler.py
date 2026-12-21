@@ -96,7 +96,7 @@ class RecomputeReqInfo:
 @dataclass
 class RecomputeSchedulerOutput(SchedulerOutput):
     recomputed_reqs: list[RecomputeReqInfo] | None = None
-    graph_errors: list[tuple[int, EngineCoreOutput]] | None = None
+    graph_tail_outputs: list[tuple[int, EngineCoreOutput]] | None = None
 
 
 class RecomputeScheduler(Scheduler):
@@ -219,17 +219,25 @@ class RecomputeScheduler(Scheduler):
         )
 
     def _finish_graph_tail(self, request: Request, num_computed_tokens: int) -> tuple[int, EngineCoreOutput]:
-        message = (
-            f"Fine-grained TP needs {1 + self.num_spec_tokens} decode tokens and one sampling slot "
-            f"(num_computed_tokens={num_computed_tokens}, max_model_len={self.max_model_len})."
-        )
-        logger.error("Ending request %s: %s", request.request_id, message)
-        self.finish_requests(request.request_id, RequestStatus.FINISHED_ERROR)
+        # A resumed request can already have output. Sending a RequestError
+        # would discard that output for non-streaming clients.
+        error = None
+        if request.num_output_tokens > 0:
+            status = RequestStatus.FINISHED_LENGTH_CAPPED
+        else:
+            status = RequestStatus.FINISHED_ERROR
+            message = (
+                f"Fine-grained TP needs {1 + self.num_spec_tokens} decode tokens and one sampling slot "
+                f"(num_computed_tokens={num_computed_tokens}, max_model_len={self.max_model_len})."
+            )
+            logger.error("Ending request %s: %s", request.request_id, message)
+            error = RequestError(code="finegrained_tp_decode_length", message=message)
+        self.finish_requests(request.request_id, status)
         return request.client_index, EngineCoreOutput(
             request_id=request.request_id,
             new_token_ids=[],
-            finish_reason=FinishReason.ERROR,
-            error=RequestError(code="finegrained_tp_decode_length", message=message),
+            finish_reason=request.get_finished_reason(),
+            error=error,
             events=request.take_events(),
             trace_headers=request.trace_headers,
         )
@@ -259,7 +267,7 @@ class RecomputeScheduler(Scheduler):
         ):
             iteration_details = IterationDetails()
         self._recomputed_reqs: list[RecomputeReqInfo] = []
-        graph_errors: list[tuple[int, EngineCoreOutput]] = []
+        graph_tail_outputs: list[tuple[int, EngineCoreOutput]] = []
 
         self._apply_load_balance_modifications()
 
@@ -360,7 +368,7 @@ class RecomputeScheduler(Scheduler):
                     # Draft rejection can restore enough room for a full step.
                     req_index += 1
                 else:
-                    graph_errors.append(self._finish_graph_tail(request, request.num_computed_tokens))
+                    graph_tail_outputs.append(self._finish_graph_tail(request, request.num_computed_tokens))
                 continue
             num_new_tokens = min(num_new_tokens, max_input_len - request.num_computed_tokens)
 
@@ -692,7 +700,7 @@ class RecomputeScheduler(Scheduler):
                             num_new_tokens = padded_num_tokens
                             pad_spec_decode = True
                         elif fixed_graph:
-                            graph_errors.append(self._finish_graph_tail(request, num_computed_tokens))
+                            graph_tail_outputs.append(self._finish_graph_tail(request, num_computed_tokens))
                             continue
 
                     threshold = self.scheduler_config.long_prefill_token_threshold
@@ -1014,7 +1022,7 @@ class RecomputeScheduler(Scheduler):
             new_block_ids_to_zero=self._get_new_block_ids_to_zero(),
             num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
             recomputed_reqs=self._recomputed_reqs or None,
-            graph_errors=graph_errors or None,
+            graph_tail_outputs=graph_tail_outputs or None,
             has_sync_kv_loads=has_sync_kv_loads,
             kv_connector_block_state=kv_connector_block_state,
         )
@@ -1055,8 +1063,8 @@ class RecomputeScheduler(Scheduler):
             scheduler_output,
             model_runner_output,
         )
-        for client_index, error_output in getattr(scheduler_output, "graph_errors", None) or ():
-            outputs.setdefault(client_index, EngineCoreOutputs()).outputs.append(error_output)
+        for client_index, tail_output in getattr(scheduler_output, "graph_tail_outputs", None) or ():
+            outputs.setdefault(client_index, EngineCoreOutputs()).outputs.append(tail_output)
         recomputed_by_client: dict[int, list[EngineCoreOutput]] = {}
         for req_info in getattr(scheduler_output, "recomputed_reqs", None) or []:
             logger.warning(
