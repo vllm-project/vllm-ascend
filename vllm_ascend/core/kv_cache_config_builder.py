@@ -75,7 +75,6 @@ from vllm_ascend.models.deepseek_v4.cache_config import (
     is_deepseek_v4_groups as _is_deepseek_v4_groups,
 )
 from vllm_ascend.models.deepseek_v41.cache_config import (
-    coalesce_a3_dspark_swa,
     get_deepseek_v41_kv_cache_config,
     get_deepseek_v41_pool_bytes_per_block,
     group_layer_configs,
@@ -271,11 +270,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         specs = {name: config.spec for name, config in configs.items()}
         if is_deepseek_v41_cache(specs):
             if uses_a3_block_outermost(vllm_config):
-                groups = super().get_kv_cache_groups(vllm_config, configs)
-                speculative = vllm_config.speculative_config
-                if speculative is not None and speculative.method == "dspark":
-                    coalesce_a3_dspark_swa(groups, configs)
-                return groups
+                return super().get_kv_cache_groups(vllm_config, configs)
             return group_layer_configs(configs)
 
         def default_groups(config, layouts):

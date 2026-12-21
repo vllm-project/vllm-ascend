@@ -1633,6 +1633,54 @@ def test_dspark_v41_indices_keep_capture_addresses(runtime):
     assert first.ori_topk_length.tolist() == [131, 131, 131, 5]
 
 
+def test_dspark_swa_shares_logical_window_across_groups(runtime, monkeypatch):
+    runtime.speculative_config = SimpleNamespace(method="dspark", num_speculative_tokens=3)
+    monkeypatch.setattr(dsa_v41, "supports_a3_block_outermost", lambda: True)
+    monkeypatch.setattr(dsa_v41.DeviceOperator, "get_dsv41_packed_cache_ops", lambda: None)
+    spec = AscendSlidingWindowMLASpec(
+        block_size=32,
+        num_kv_heads=1,
+        head_size=8,
+        dtype=torch.bfloat16,
+        sliding_window=128,
+        cache_dtype_str="bfloat16",
+        model_version="deepseek_v41",
+    )
+    builders = [AscendDSAV41MetadataBuilder(spec, [], runtime, torch.device("cpu")) for _ in range(3)]
+    for builder in builders:
+        builder._supports_device_ops = True
+    indices = Mock(wraps=dsa_v41.build_dspark_swa_indices)
+    smla = Mock(return_value=torch.zeros(dsa_v41.V41_METADATA_BUFFER_SIZE, dtype=torch.int32))
+    monkeypatch.setattr(dsa_v41, "build_dspark_swa_indices", indices)
+    monkeypatch.setattr(torch.ops._C_ascend, "npu_sparse_flash_mla_metadata", smla, raising=False)
+    common = _cp_common().replace(causal=False)
+    for step in range(2):
+        shared = {}
+        results = []
+        for i, builder in enumerate(builders):
+            group = common.replace(
+                block_table_tensor=common.block_table_tensor + i,
+                slot_mapping=common.slot_mapping + 32 * i,
+            )
+            results.append(builder.build(0, group, common_v41_metadata={}, common_v41_batch_metadata=shared))
+        assert indices.call_count == smla.call_count == step + 1
+        for i, req in enumerate(results):
+            assert req.ori_sparse_indices is results[0].ori_sparse_indices
+            assert req.ori_topk_length is results[0].ori_topk_length
+            assert req.smla_metadata is results[0].smla_metadata
+            assert torch.equal(req.block_table, common.block_table_tensor + i)
+            assert torch.equal(req.flat_slot_mapping, common.slot_mapping + 32 * i)
+        if step == 0:
+            captured = results[0].ori_sparse_indices
+            previous = captured.clone()
+            common = common.replace(
+                seq_lens=common.seq_lens + 256, seq_lens_cpu=common.seq_lens_cpu + 256, max_seq_len=261
+            )
+        else:
+            assert results[0].ori_sparse_indices.data_ptr() == captured.data_ptr()
+            assert not torch.equal(previous, captured)
+
+
 # --- SWA bounded replay: the read side's floor (vLLM #56227) ------------------
 #
 # A replayed request recomputes the hit's last window, so the sliding-window
@@ -2000,12 +2048,10 @@ def test_a3_blhnc_upstream_placement(runtime, monkeypatch, with_dspark):
     groups = builder.get_kv_cache_groups(runtime, inputs, resolve_dcp_interleave=False)
     upstream = kv_cache_planning.DefaultKVCacheConfigBuilder()
     baseline = upstream.get_kv_cache_groups(runtime, inputs)
+    assert [g.layer_names for g in groups] == [g.layer_names for g in baseline]
     if with_dspark:
-        assert len(groups) == len(baseline) == 7
-        assert sum(bool(set(drafts).intersection(g.layer_names)) for g in baseline) == 3
-        assert sum(set(drafts).issubset(g.layer_names) for g in groups) == 1
-        assert [g.page_size_bytes for g in groups] == [g.page_size_bytes for g in baseline]
-        assert sorted(name for g in groups for name in g.layer_names) == sorted(inputs)
+        assert len(groups) == 7
+        assert sum(bool(set(drafts).intersection(g.layer_names)) for g in groups) == 3
     else:
         assert groups == baseline
     planned = builder.get_kv_cache_config_from_groups(runtime, groups, 3)
@@ -2048,10 +2094,8 @@ def test_a3_blhnc_upstream_placement(runtime, monkeypatch, with_dspark):
         assert (key[1] == i + 1).all() and (scale[1] == i + 4).all()
         assert not key[2].any() and not scale[2].any()
 
-    if with_dspark:
-        group = next(g for g in groups if drafts[0] in g.layer_names)
-        for i, name in enumerate(group.layer_names):
-            caches[name][0][1].fill_(i + 1)
-        for i, name in enumerate(group.layer_names):
-            assert (caches[name][0][1] == i + 1).all()
-            assert not caches[name][0][2].any()
+    # The three groups use distinct live block IDs in the shared pool.
+    for i, name in enumerate(drafts):
+        caches[name][0][i].fill_(i + 1)
+    for i, name in enumerate(drafts):
+        assert (caches[name][0][i] == i + 1).all()

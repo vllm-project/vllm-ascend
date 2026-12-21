@@ -1119,6 +1119,9 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         self._window_size = window_size
         spec = getattr(vllm_config, "speculative_config", None)
         self._dspark_num_query_per_req = get_dspark_num_query_per_req(spec) if spec is not None else None
+        self._share_draft_window = (
+            self._cache_kind == "swa" and getattr(spec, "method", None) == "dspark" and supports_a3_block_outermost()
+        )
         if self._cache_kind == "swa":
             # Replay padding and query masking must use the same fixed window.
             spec_window = int(kv_cache_spec.sliding_window)
@@ -1372,13 +1375,24 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         self._request_counts_metadata = counts
         separate_smla = (
             kwargs.get("v41_smla_override", False)
-            or getattr(common, "causal", True) is not True
             or (getattr(common, "replay_start", None) is not None and not self._uses_a5_packed_cache)
             or kwargs.get("replay_start") is not None
             or kwargs.get("ori_sparse_indices") is not None
             or kwargs.get("num_query_heads") is not None
         )
-        self.common_v41_smla_metadata = self.common_v41_metadata if separate_smla else self.common_v41_batch_metadata
+        causal = getattr(common, "causal", True)
+        if separate_smla:
+            self.common_v41_smla_metadata = self.common_v41_metadata
+        elif causal is False and self._share_draft_window:
+            # Draft indices are sequence-relative. Share only the logical window
+            # and its MLA plan within this build, never a group's physical slots.
+            key = ("dspark_swa", self._window_size, self._dspark_num_query_per_req, num_reqs, common.num_actual_tokens)
+            self.common_v41_smla_metadata = self.common_v41_batch_metadata.setdefault(key, {})
+            kwargs["draft_window_cache"] = self.common_v41_smla_metadata
+        else:
+            self.common_v41_smla_metadata = (
+                self.common_v41_batch_metadata if causal is True else self.common_v41_metadata
+            )
         # Cache references are rebound for every build. Physical addressing is
         # group-local; compatible request coordinates span cache groups.
         if "batch" not in self.common_v41_batch_metadata:
@@ -1530,6 +1544,31 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                 self.common_v41_batch_metadata["rope"] = rope
             req.cos, req.sin = rope
 
+    def _build_draft_window(self, common, req: AscendDSAV41Metadata) -> tuple[torch.Tensor, torch.Tensor]:
+        indices, lengths = build_dspark_swa_indices(
+            common.block_table_tensor[: req.num_reqs],
+            self.vllm_config.speculative_config.num_speculative_tokens,
+            self._window_size,
+            req.storage_block_size,
+            common.query_start_loc[: req.num_reqs + 1],
+            req.seq_lens,
+            req.num_actual_tokens,
+            use_logical_indices=True,
+            num_query_per_req=self._dspark_num_query_per_req,
+        )
+        # Full draft graphs retain these addresses from capture. Rebuild
+        # the values in persistent buffers rather than returning temporary
+        # tensors whose capture-time contents never advance with decoding.
+        if self._dspark_swa_indices is None:
+            self._dspark_swa_indices = indices.new_empty((self._max_tokens, *indices.shape[1:]))
+            self._dspark_swa_lengths = lengths.new_empty((self._max_tokens, *lengths.shape[1:]))
+        indices_view = self._dspark_swa_indices[: req.num_actual_tokens]
+        assert self._dspark_swa_lengths is not None
+        lengths_view = self._dspark_swa_lengths[: req.num_actual_tokens]
+        indices_view.copy_(indices)
+        lengths_view.copy_(lengths)
+        return indices_view, lengths_view
+
     def _prepare_query_inputs(self, common, req: AscendDSAV41Metadata, **kwargs) -> int:
         window_size = self._window_size
         req.ori_sparse_indices = kwargs.get("ori_sparse_indices")
@@ -1556,33 +1595,13 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                 ).view(req.num_reqs, blocks_per_req)
         noncausal = not bool(getattr(common, "causal", True))
         if noncausal and req.ori_sparse_indices is None:
-            req.ori_sparse_indices, req.ori_topk_length = build_dspark_swa_indices(
-                common.block_table_tensor[: req.num_reqs],
-                self.vllm_config.speculative_config.num_speculative_tokens,
-                window_size,
-                req.storage_block_size,
-                common.query_start_loc[: req.num_reqs + 1],
-                req.seq_lens,
-                req.num_actual_tokens,
-                use_logical_indices=True,
-                num_query_per_req=self._dspark_num_query_per_req,
-            )
-            # Full draft graphs retain these addresses from capture. Rebuild
-            # the values in persistent buffers rather than returning temporary
-            # tensors whose capture-time contents never advance with decoding.
-            if self._dspark_swa_indices is None:
-                self._dspark_swa_indices = req.ori_sparse_indices.new_empty(
-                    (self._max_tokens, *req.ori_sparse_indices.shape[1:])
-                )
-                self._dspark_swa_lengths = req.ori_topk_length.new_empty(
-                    (self._max_tokens, *req.ori_topk_length.shape[1:])
-                )
-            indices_view = self._dspark_swa_indices[: req.num_actual_tokens]
-            assert self._dspark_swa_lengths is not None
-            lengths_view = self._dspark_swa_lengths[: req.num_actual_tokens]
-            indices_view.copy_(req.ori_sparse_indices)
-            lengths_view.copy_(req.ori_topk_length)
-            req.ori_sparse_indices, req.ori_topk_length = indices_view, lengths_view
+            cache = kwargs.get("draft_window_cache")
+            window = cache.get("draft_window") if cache is not None else None
+            if window is None:
+                window = self._build_draft_window(common, req)
+                if cache is not None:
+                    cache["draft_window"] = window
+            req.ori_sparse_indices, req.ori_topk_length = window
         replay_start = getattr(common, "replay_start", None)
         replay_visible_lens = None
         if replay_start is not None and req.cache_kind == "swa":
