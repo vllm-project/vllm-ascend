@@ -1499,7 +1499,7 @@ def test_routed_experts_forward_impl_keeps_publishing_when_a_peer_can_send_adapt
         _select_experts=MagicMock(return_value=(torch.ones(2, 2), torch.zeros(2, 2, dtype=torch.int64))),
     )
     routed_experts.moe_config = SimpleNamespace(num_experts=3, ep_rank=0, ep_size=2, is_sequence_parallel=False)
-    routed_experts.ascend_expert_map = None
+    routed_experts._expert_map = None
     routed_experts.log2phy = None
     routed_experts.n_shared_experts = 0
     routed_experts.global_redundant_expert_num = 0
@@ -1589,7 +1589,7 @@ def test_routed_experts_forward_impl_publishes_lora_context_only_for_active_batc
         _select_experts=MagicMock(return_value=(torch.ones(2, 2), torch.zeros(2, 2, dtype=torch.int64))),
     )
     routed_experts.moe_config = SimpleNamespace(num_experts=3, ep_rank=0, ep_size=1, is_sequence_parallel=False)
-    routed_experts.ascend_expert_map = None
+    routed_experts._expert_map = None
     routed_experts.log2phy = None
     routed_experts.n_shared_experts = 0
     routed_experts.global_redundant_expert_num = 0
