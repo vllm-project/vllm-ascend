@@ -22,7 +22,7 @@ from vllm.v1.attention.backend import (
     MLAAttentionImpl,
     max_decode_query_len,
 )
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec, MLAAttentionSpec, SparseCacheRole
+from vllm.v1.kv_cache_interface import AttentionSpec, MLAAttentionSpec, SparseCacheRole
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.ascend_config import get_ascend_config
@@ -470,12 +470,9 @@ def _get_config_bool(configs: tuple[Any, ...], attr: str) -> bool:
 class AscendSFABackend(AttentionBackend):
     accept_output_buffer: bool = True
 
-    @classmethod
-    def uses_contiguous_cache_components(cls, spec: KVCacheSpec | None = None) -> bool:
-        # Standard Ascend SFA preprocess and attention kernels require each main
-        # cache component (NoPE / RoPE, or packed rows) to stay contiguous
-        # across blocks, except block-strided single-component NoPE pages.
-        return not getattr(spec, "indexes_kv_by_block_stride", False)
+    @staticmethod
+    def uses_contiguous_cache_components(spec: AscendMLAAttentionSpec) -> bool:
+        return spec.contiguous_cache_components
 
     # Keep AttentionBackend.supported_kv_cache_layouts() as None so SFA does not
     # strip block-outermost layouts required by HiSparse (BLHNC), heterogeneous

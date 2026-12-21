@@ -21,6 +21,7 @@ from vllm.distributed import (
 from vllm.distributed.kv_events import BlockStored
 from vllm.logger import logger
 from vllm.model_executor.model_loader.utils import get_model_cls
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.kv_cache_utils import BlockHash, maybe_convert_block_hash
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
@@ -992,7 +993,7 @@ class BaseKVPoolWorker(ABC):
             with self._invalid_block_ids_lock:
                 self._failed_requests.add(request.req_id)
         else:
-            self._record_invalid_blocks_ids([block_id for block_id in request.block_ids if block_id > 0])
+            self._record_invalid_blocks_ids([block_id for block_id in request.block_ids if block_id != NULL_BLOCK_ID])
         self._save_disabled.set()
 
     def get_failed_requests(self) -> set[str]:
@@ -1706,7 +1707,6 @@ class KVPoolWorker(BaseKVPoolWorker):
                     "no_load_spec" if load_spec is None else f"can_load={load_spec.can_load}",
                 )
                 continue
-            request.skip_null_blocks_by_group = self.group_uses_align_state
             requested_group_ids = request.kv_cache_group_ids or [0]
             token_len = request.token_len_chunk
             if (load_spec.kvpool_cached_tokens % self.cache_transfer_granularity != 0) and (
@@ -1760,7 +1760,6 @@ class KVPoolWorker(BaseKVPoolWorker):
                 block_ids = request.block_ids_by_group[group_id]
                 group_block_size = self.grouped_block_size[group_id]
                 mask_num = load_spec.vllm_cached_tokens // group_block_size * group_block_size
-                skip_null = group_id < len(self.group_uses_align_state) and self.group_uses_align_state[group_id]
 
                 def chunk_filter(start: int, group_id=group_id, load_masks=load_masks) -> bool:
                     return self.token_database.mask_allows_chunk(load_masks, group_id, start)
@@ -1777,7 +1776,6 @@ class KVPoolWorker(BaseKVPoolWorker):
                     block_ids,
                     mask_num,
                     kv_cache_group_id=group_id,
-                    skip_null_blocks=skip_null,
                     chunk_filter=chunk_filter,
                     tail_key_boundary=tail_boundaries.get(group_id),
                 ):
@@ -1869,7 +1867,6 @@ class KVPoolWorker(BaseKVPoolWorker):
             current_event = torch.npu.Event()
             current_event.record()
             for request in requests:
-                request.skip_null_blocks_by_group = self.group_uses_align_state
                 request.current_event = current_event
             self._previous_save_batch = send_thread.add_save_batch(requests)
             if send_thread.host_memory_group_ids:
