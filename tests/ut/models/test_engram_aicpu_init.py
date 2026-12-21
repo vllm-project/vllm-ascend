@@ -130,4 +130,6 @@ def test_real_allocator_orders_startup_before_client_creation(monkeypatch, faile
         assert calls == ["aicpu"]
     else:
         namespace["_allocate_weights"](embedding)
-        assert calls == ["aicpu", "sharded-client" if sharded else "client", "table.weight", "table.scale"]
+        # Owners always publish one packed BM object; both single and sharded
+        # endpoints use ShardedPoolClient to map that layout.
+        assert calls == ["aicpu", "sharded-client", "table.weight", "table.scale"]

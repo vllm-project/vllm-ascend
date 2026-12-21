@@ -5,6 +5,7 @@ import ast
 import hashlib
 import importlib
 import importlib.util
+import json
 import socket
 import sys
 import threading
@@ -15,6 +16,7 @@ from typing import Any
 
 import pytest
 import torch
+from safetensors.torch import save_file
 
 from vllm_ascend.ascend_config import SharedEngramConfig
 
@@ -319,6 +321,86 @@ def test_owner_cli_uses_shared_backend_and_endpoint(pool_module, monkeypatch):
     monkeypatch.setattr(sys, "argv", ["shared_engram", "--backend", "a3", "--model", "model"])
     with pytest.raises(SystemExit):
         cli.main()
+
+
+def test_single_owner_load_tables_publishes_one_packed_object(pool_module, tmp_path, monkeypatch):
+    monkeypatch.setitem(sys.modules, "vllm_ascend.models.deepseek_v41.engram.shared_pool", pool_module)
+    monkeypatch.setitem(sys.modules, "torch_npu", types.ModuleType("torch_npu"))
+    package = types.ModuleType("vllm_ascend")
+    package.__path__ = []
+    ops = types.ModuleType("vllm_ascend.ops")
+    monkeypatch.setattr(package, "ops", ops, raising=False)
+    monkeypatch.setitem(sys.modules, "vllm_ascend", package)
+    monkeypatch.setitem(sys.modules, "vllm_ascend.ops", ops)
+    path = Path(__file__).resolve().parents[3] / "vllm_ascend/shared_engram.py"
+    monkeypatch.setattr(package, "ops", ops, raising=False)
+    spec = importlib.util.spec_from_file_location("_shared_engram_load_ut", path)
+    assert spec is not None and spec.loader is not None
+    cli = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cli)
+
+    width = 256
+    layer_rows = {1: 8, 14: 6}
+    settings = {
+        "text_config": {
+            "engram_head_dim": width,
+            "engram_layer_ids": list(layer_rows),
+            "engram_num_embeddings": list(layer_rows.values()),
+        }
+    }
+    (tmp_path / "config.json").write_text(json.dumps(settings))
+    weight_map, expected = {}, {}
+    for layer, rows in layer_rows.items():
+        weight_key = f"layers.{layer}.engram.embed.weight"
+        scale_key = f"layers.{layer}.engram.embed.scale"
+        codes = (torch.arange(rows * width, dtype=torch.int64).reshape(rows, width) % 127).to(torch.int8)
+        scales = (torch.arange(rows * 8, dtype=torch.int64).reshape(rows, 8).float() + layer) / 4
+        filename = f"weights-{layer}.safetensors"
+        save_file({weight_key: codes, scale_key: scales}, str(tmp_path / filename))
+        weight_map[weight_key] = filename
+        weight_map[scale_key] = filename
+        expected[weight_key] = codes.numpy().tobytes()
+        expected[scale_key] = scales.numpy().tobytes()
+    (tmp_path / "quant_model_weights.safetensors.index.json").write_text(json.dumps({"weight_map": weight_map}))
+
+    class Packed:
+        def __init__(self, owner, specs):
+            metadata, _, _ = pool_module.packed_layout(specs, owner.shard_index, owner.shard_count)
+            owner.manifest = {"tensors": metadata}
+            self.parts = {}
+
+        def publish(self, start, source):
+            self.parts[start] = source.numpy().tobytes()
+
+    class Owner:
+        shard_index = 0
+        shard_count = 1
+
+        def __init__(self):
+            self.joins = 0
+            self.add_calls = 0
+            self.manifest = {}
+            self.packed = None
+
+        def add(self, *args, **kwargs):
+            self.add_calls += 1
+            self.joins += 1
+            raise AssertionError("single-owner Engram must publish one packed object")
+
+        def add_packed(self, specs):
+            self.joins += 1
+            self.packed = Packed(self, specs)
+            return self.packed
+
+    owner = Owner()
+    cli.load_tables(owner, str(tmp_path), threading.Event())
+    assert owner.add_calls == 0
+    assert owner.joins == 1
+    assert set(owner.manifest["tensors"]) == set(expected)
+    assert owner.packed is not None
+    for key, data in expected.items():
+        offset = owner.manifest["tensors"][key]["byte_offset"]
+        assert owner.packed.parts[offset] == data
 
 
 def test_drain_waits_for_consumer_and_rejects_new_attach(pool_module, owner):
@@ -1089,10 +1171,26 @@ def test_packed_tensor_chunks_never_cross_gib_slabs(pool_module, monkeypatch):
         owner.close(timeout=2)
 
 
-def test_sharded_pool_rejects_fewer_than_two_endpoints(pool_module):
-    for endpoints in ([], ["owner:1"]):
-        with pytest.raises(ValueError, match="at least two owners"):
-            pool_module.ShardedPoolClient(endpoints, "model", device="cpu")
+def test_sharded_pool_rejects_empty_endpoints(pool_module):
+    with pytest.raises(ValueError, match="at least one owner"):
+        pool_module.ShardedPoolClient([], "model", device="cpu")
+
+
+def test_sharded_pool_normalizes_single_endpoint_string(pool_module, monkeypatch):
+    seen = []
+
+    class Client:
+        def __init__(self, endpoint, identity, *, device, timeout_seconds):
+            seen.append(endpoint)
+            self.manifest = {"generation": "g", "memfabric": {}, "shard": {"index": 0, "count": 2}}
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(pool_module, "SharedPoolClient", Client)
+    with pytest.raises(ValueError, match="shard layout mismatch"):
+        pool_module.ShardedPoolClient("owner:1", "model", device="cpu")
+    assert seen == ["owner:1"]
 
 
 def test_partial_lease_close_releases_remaining_owners(pool_module, monkeypatch):
