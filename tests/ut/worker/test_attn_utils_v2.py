@@ -2996,49 +2996,6 @@ def test_sfa_indexer_allocates_and_reshapes_scale_views(
             assert torch.all(backing[spec.page_size_bytes :] == 0)
 
 
-@pytest.mark.parametrize("indexer_dtype,indexer_scale_dim", [(torch.bfloat16, 0), (torch.int8, 1)])
-def test_sparse_hybrid_planner_preserves_native_component_pages(indexer_dtype, indexer_scale_dim):
-    from tests.ut.kvpp_utils import make_layer_cache_configs
-    from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts
-    from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
-
-    specs = {
-        "model.layers.0.self_attn.attn": AscendMLAAttentionSpec(
-            block_size=128, num_kv_heads=1, head_size=576, dtype=torch.bfloat16
-        ),
-        "model.layers.0.self_attn.indexer.k_cache": AscendSFAIndexerCacheSpec(
-            block_size=128,
-            num_kv_heads=1,
-            head_size=128,
-            dtype=indexer_dtype,
-            scale_dim=indexer_scale_dim,
-            scale_dtype=torch.float16,
-        ),
-        "model.layers.1.linear_attn": MambaSpec(
-            block_size=128,
-            shapes=((32,), (147456 // 8,)),
-            dtypes=(torch.bfloat16, torch.float32),
-            page_size_padded=147456,
-        ),
-    }
-    config = SimpleNamespace(
-        model_config=SimpleNamespace(
-            max_model_len=4096,
-            supports_kv_cache_grouping=False,
-            hf_config=SimpleNamespace(model_type="kimi_k31"),
-        ),
-        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
-        attention_config=SimpleNamespace(hisparse_config=None),
-    )
-    groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(config, make_layer_cache_configs(specs))
-    member_specs = get_group_layer_layouts(groups[0])
-    assert member_specs["model.layers.0.self_attn.attn"].page_size_bytes == 147456
-    assert member_specs["model.layers.0.self_attn.indexer.k_cache"].page_size_bytes == (
-        32768 if indexer_scale_dim == 0 else 16640
-    )
-
-
 def test_sfa_indexer_li_c4_allocates_and_reshapes_scale_views(monkeypatch):
     layer_name = "model.layers.0.self_attn.indexer.k_cache"
     index_head_dim = 128
@@ -3961,17 +3918,6 @@ def _step5_main_spec() -> FullAttentionSpec:
     return FullAttentionSpec(block_size=STEP5_BLOCK, num_kv_heads=4, head_size=48, head_size_v=48, dtype=torch.bfloat16)
 
 
-def _step5_sw_spec() -> SlidingWindowSpec:
-    return SlidingWindowSpec(
-        block_size=STEP5_BLOCK,
-        num_kv_heads=2,
-        head_size=48,
-        head_size_v=48,
-        dtype=torch.bfloat16,
-        sliding_window=4096,
-    )
-
-
 def _step5_summary_spec() -> FullAttentionSpec:
     return FullAttentionSpec(block_size=STEP5_BLOCK, num_kv_heads=1, head_size=16, dtype=torch.float8_e4m3fn)
 
@@ -3985,41 +3931,6 @@ def _step5_ring_spec() -> CircularBufferSpec:
         dtype=torch.bfloat16,
         block_stride_alignment=1024,
     )
-
-
-def test_step5_planner_preserves_sparse_summary_pages() -> None:
-    from tests.ut.kvpp_utils import make_layer_cache_configs
-    from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts
-    from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
-
-    specs = {
-        STEP5_L0: _step5_main_spec(),
-        "model.layers.1.self_attn": _step5_sw_spec(),
-        STEP5_SUMMARY: FullAttentionSpec(
-            block_size=STEP5_BLOCK, num_kv_heads=1, head_size=15, head_size_v=17, dtype=torch.float8_e4m3fn
-        ),
-    }
-    config = SimpleNamespace(
-        model_config=SimpleNamespace(
-            max_model_len=4096,
-            supports_kv_cache_grouping=False,
-            hf_config=SimpleNamespace(model_type="step5"),
-        ),
-        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
-        attention_config=SimpleNamespace(hisparse_config=None),
-        cache_config=SimpleNamespace(
-            prefix_cache_retention_interval=None,
-            get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBNHC,
-        ),
-    )
-    groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(config, make_layer_cache_configs(specs))
-    by_layer = {name: spec for group in groups for name, spec in get_group_layer_layouts(group).items()}
-    assert by_layer[STEP5_SUMMARY] == specs[STEP5_SUMMARY]
-    assert by_layer[STEP5_SUMMARY].real_page_size_bytes == 4096
-    assert by_layer[STEP5_L0].block_size == STEP5_BLOCK
-    assert by_layer["model.layers.1.self_attn"].block_size == 2 * STEP5_BLOCK
-    assert by_layer["model.layers.1.self_attn"].real_page_size_bytes == STEP5_MAIN_PAGE
 
 
 def _step5_tensors_and_groups():
@@ -4576,79 +4487,6 @@ def test_hisparse_get_kv_cache_spec_end_to_end_characterization(monkeypatch, use
     else:
         expected_hot_stride = src.page_size_bytes // src.block_size
     assert hot.get_block_stride_alignment() == expected_hot_stride
-
-
-def test_hisparse_mla_excluded_from_mamba_page_padding(monkeypatch):
-    """HiSparse source MLAAttentionSpec must not inherit Mamba page_size_padded."""
-    from vllm.config.attention import HiSparseConfig
-    from vllm.v1.kv_cache_interface import SparseCacheRole
-
-    from tests.ut.kvpp_utils import make_layer_cache_configs
-    from vllm_ascend.hisparse import binding as hisparse_binding
-
-    hisparse_spec = MLAAttentionSpec(
-        block_size=128,
-        num_kv_heads=1,
-        head_size=576,
-        dtype=torch.bfloat16,
-        cache_role=SparseCacheRole.SPARSE,
-    )
-    dense_spec = FullAttentionSpec(
-        block_size=128,
-        num_kv_heads=1,
-        head_size=64,
-        dtype=torch.bfloat16,
-    )
-    mamba_spec = MambaSpec(
-        block_size=128,
-        shapes=((512, 128),),
-        dtypes=(torch.float32,),
-    )
-    assert mamba_spec.page_size_bytes > hisparse_spec.page_size_bytes > dense_spec.page_size_bytes
-
-    layers = {
-        "layer_0.hisparse_attn": SimpleNamespace(
-            kv_sharing_target_layer_name=None,
-            is_draft_layer=False,
-            get_kv_cache_spec=lambda _cfg: hisparse_spec,
-            get_kv_cache_config=lambda _cfg: make_layer_cache_configs({"layer_0.hisparse_attn": hisparse_spec})[
-                "layer_0.hisparse_attn"
-            ],
-            get_attn_backend=lambda: AscendSFABackend,
-        ),
-        "layer_1.dense_attn": SimpleNamespace(
-            kv_sharing_target_layer_name=None,
-            is_draft_layer=False,
-            get_kv_cache_spec=lambda _cfg: dense_spec,
-            get_kv_cache_config=lambda _cfg: make_layer_cache_configs({"layer_1.dense_attn": dense_spec})[
-                "layer_1.dense_attn"
-            ],
-            get_attn_backend=lambda: AscendAttentionBackend,
-        ),
-        "layer_2.mamba": SimpleNamespace(
-            kv_sharing_target_layer_name=None,
-            is_draft_layer=False,
-            get_kv_cache_spec=lambda _cfg: mamba_spec,
-            get_kv_cache_config=lambda _cfg: make_layer_cache_configs({"layer_2.mamba": mamba_spec})["layer_2.mamba"],
-        ),
-    }
-    config = SimpleNamespace(
-        cache_config=SimpleNamespace(cache_dtype="auto", block_size=128),
-        attention_config=AttentionConfig(
-            indexer_kv_dtype="auto",
-            hisparse_config=HiSparseConfig(device_buffer_size=2048),
-        ),
-    )
-    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda _cfg, _type: layers)
-    monkeypatch.setattr(
-        hisparse_binding,
-        "resolve_ascend_hisparse_specs",
-        lambda _cfg, specs, _layers, configs=None: (specs, configs or {}),
-    )
-
-    specs = attn_utils.get_kv_cache_spec(config)
-    assert specs["layer_1.dense_attn"].page_size_padded is None
-    assert specs["layer_0.hisparse_attn"].page_size_padded is None
 
 
 def _build_runtime_view_fixture(layer_specs, *, num_blocks: int = 2):

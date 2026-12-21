@@ -396,7 +396,7 @@ def test_sliding_window_draft_caches_use_independent_physical_tensors():
     [(None, 0), ("deepseek_mtp", 3), ("dflash", 7)],
     ids=["no-speculation", "mtp", "dflash2"],
 )
-def test_worker_defers_glm5_next_page_alignment_to_planner(monkeypatch, method, num_speculative_tokens):
+def test_worker_and_planner_preserve_glm5_next_native_pages(monkeypatch, method, num_speculative_tokens):
     from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
     from vllm_ascend.worker.v2 import attn_utils
 
@@ -418,7 +418,7 @@ def test_worker_defers_glm5_next_page_alignment_to_planner(monkeypatch, method, 
         }
     elif method == "dflash":
         config.parallel_config.prefill_context_parallel_size = 8
-        # This draft page exceeds the target MLA page, exposing generic pre-alignment.
+        # This draft page exceeds the target MLA page, verifying the collector does not pre-align pages.
         draft_specs["draft.layers.4.attn"] = SlidingWindowSpec(
             block_size=128,
             num_kv_heads=16,
