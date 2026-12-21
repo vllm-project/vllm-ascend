@@ -1,0 +1,7 @@
+pr: 27443
+entries:
+  - category: performance
+    text: >-
+      Decode context parallelism on Ascend NPUs now uses less CPU work to prepare
+      attention for each batch. SFA and FlashMLA skip redundant host calculations,
+      and compatible MLA FIA groups share the same sequence lengths automatically.
