@@ -5,10 +5,18 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+import vllm.envs as envs
 from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import get_eagle3_aux_layers_from_config
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+
+
+def use_kimi_gqa_attn_res_stream() -> bool:
+    """Keep the Ascend GQA default unless the upstream switch is explicitly set."""
+    if envs.is_set("VLLM_KIMI_K3_AUX_ATTN_RES_STREAM"):
+        return envs.VLLM_KIMI_K3_AUX_ATTN_RES_STREAM
+    return True
 
 
 def get_dspark_aux_layer_ids(vllm_config: VllmConfig) -> tuple[int, ...]:

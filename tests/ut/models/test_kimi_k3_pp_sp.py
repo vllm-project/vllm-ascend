@@ -265,6 +265,7 @@ def runtime(monkeypatch):
         "vllm_version_is": lambda _target: True,
         "spec_decode_needs_target_embed": lambda _: False,
     }
+    load_definitions("vllm_ascend/worker/dspark_utils.py", {"use_kimi_gqa_attn_res_stream"}, namespace)
     # Transport and sharding use the repository implementations, including
     # multi-dimensional residuals and zero-length token tensors.
     transport = ast.parse((ROOT / "vllm_ascend/worker/v2/pp_transport.py").read_text())
@@ -604,15 +605,21 @@ def build_aux_model(runtime, stage, spec_config):
 
 @pytest.mark.parametrize("stage", range(4))
 @pytest.mark.parametrize(
-    "draft_type,draft_arch,materialized",
+    "draft_type,draft_arch,override,materialized",
     [
-        ("qwen3", "DSparkDraftModel", True),
-        ("qwen3", "Qwen3DSparkModel", True),
-        ("kimi_k3", "K3DSparkModel", False),
-        (None, None, False),
+        ("qwen3", "DSparkDraftModel", None, True),
+        ("qwen3", "Qwen3DSparkModel", False, False),
+        ("speculators", "Qwen3DSparkModel", None, True),
+        ("speculators", "Qwen3DSparkModel", False, False),
+        ("speculators", "Qwen3DSparkModel", True, True),
+        ("kimi_k3", "K3DSparkModel", True, False),
+        (None, None, True, False),
     ],
 )
-def test_aux_contract_selected_before_draft_load(runtime, stage, draft_type, draft_arch, materialized):
+def test_aux_contract_selected_before_draft_load(runtime, stage, draft_type, draft_arch, override, materialized):
+    envs = runtime[0]["envs"]
+    envs.is_set = lambda name: name == "VLLM_KIMI_K3_AUX_ATTN_RES_STREAM" and override is not None
+    envs.VLLM_KIMI_K3_AUX_ATTN_RES_STREAM = bool(override)
     spec_config = (
         SimpleNamespace(
             method="dspark",

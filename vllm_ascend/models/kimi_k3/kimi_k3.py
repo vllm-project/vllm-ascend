@@ -114,6 +114,7 @@ from vllm_ascend.quantization.methods.base import PreparedLinearInput
 from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicLinearMethod
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
 from vllm_ascend.utils import get_rotation_path, is_950, npu_stream_switch, vllm_version_is
+from vllm_ascend.worker.dspark_utils import use_kimi_gqa_attn_res_stream
 from vllm_ascend.worker.v2.pp_transport import (
     make_empty_intermediate_tensors as make_pp_empty_intermediate_tensors,
 )
@@ -1235,9 +1236,13 @@ class AscendKimiLinearModel(UpstreamKimiLinearModel):
         spec_config = vllm_config.speculative_config
         if spec_config is not None and spec_config.method == "dspark":
             draft_config = spec_config.draft_model_config.hf_config
-            self.dspark_aux_capture_materialized = draft_config.model_type == "qwen3" and any(
-                arch in ("DSparkDraftModel", "Qwen3DSparkModel") for arch in (draft_config.architectures or ())
+            # Speculators checkpoints expose the normalized architecture under
+            # model_type="speculators". Legacy drafts may still use DSparkDraftModel.
+            architectures = draft_config.architectures or ()
+            is_gqa = "Qwen3DSparkModel" in architectures or (
+                draft_config.model_type == "qwen3" and "DSparkDraftModel" in architectures
             )
+            self.dspark_aux_capture_materialized = is_gqa and use_kimi_gqa_attn_res_stream()
         elif spec_config is not None and spec_config.method == "dflash":
             draft_hf_config = getattr(spec_config.draft_model_config, "hf_config", None)
             dflash_config = getattr(draft_hf_config, "dflash_config", None)
