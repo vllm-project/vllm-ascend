@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import torch
-from torch.fx.experimental.proxy_tensor import get_proxy_mode
+
+from vllm_ascend.worker.v2.sample.moon_dispatch import SMALL_MAX_K, is_moon_tracing, supports_moon_inputs
 
 _DMA_ALIGNMENT_BYTES = 32
 _STATUS_WORDS = _DMA_ALIGNMENT_BYTES // 4
-_MAX_COUNT = 31
 
 
 def moon_or_stock(logits, k, p, stock, *, batch_invariant: bool, mask_value=float("-inf"), has_topp_only_rows=True):
@@ -20,25 +20,12 @@ def moon_or_stock(logits, k, p, stock, *, batch_invariant: bool, mask_value=floa
 
     if (
         batch_invariant
-        or k is None
         or mask_value != float("-inf")
         or torch.compiler.is_compiling()
-        or torch.jit.is_tracing()
-        or get_proxy_mode() is not None
+        or is_moon_tracing(logits, k, p)
         or logits.device.type != "npu"
-        or logits.requires_grad
         or logits.ndim != 2
-        or logits.shape[1] != 248320
-        or not 1 <= logits.shape[0] <= 128
-        or logits.dtype != torch.float32
-        or k.dtype != torch.int32
-        or k.shape != (logits.shape[0],)
-        or (p is not None and (p.dtype != torch.float32 or p.shape != k.shape))
-        or any(
-            t.device != logits.device or not t.is_contiguous() or t.data_ptr() % _DMA_ALIGNMENT_BYTES
-            for t in (logits, k, p)
-            if t is not None
-        )
+        or not supports_moon_inputs(logits, k, p, logits.device, logits.shape[0])
     ):
         return fallback()
     op = getattr(torch.ops._C_ascend, "_try_moon", None)
@@ -48,6 +35,6 @@ def moon_or_stock(logits, k, p, stock, *, batch_invariant: bool, mask_value=floa
             return fallback()
         output, state = op(logits, k, p)
         flags = state[: _STATUS_WORDS * logits.shape[0]].view(-1, _STATUS_WORDS).cpu().tolist()
-        if all(1 <= row[0] <= _MAX_COUNT and row == [row[0]] * _STATUS_WORDS for row in flags):
+        if all(1 <= row[0] <= SMALL_MAX_K and row == [row[0]] * _STATUS_WORDS for row in flags):
             return output
         return fallback()

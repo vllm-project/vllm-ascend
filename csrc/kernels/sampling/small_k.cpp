@@ -100,37 +100,6 @@ __aicore__ inline void scanStream(GM_ADDR input, GM_ADDR scratch, uint32_t rows)
     }
 }
 
-// Match the short combined path of ops-nn 57a2c53e, including explicit p=1.
-__aicore__ inline uint32_t shortCount(LocalTensor<float> ranked, LocalTensor<float> ascendingScores,
-                                      LocalTensor<float> weights, int k, float p) {
-    auto sum = ascendingScores[2 * vectorWords];
-    float shift = -ranked.GetValue(0);
-    for (int i = 0; i < k; ++i) ascendingScores.SetValue(i, ranked.GetValue(2 * (k - 1 - i)));
-    SetFlag<HardEvent::S_V>(0);
-    WaitFlag<HardEvent::S_V>(0);
-    Adds(weights, ascendingScores, shift, k);
-    PipeBarrier<PIPE_V>();
-    Exp(weights, weights, k);
-    PipeBarrier<PIPE_V>();
-    ReduceSum(sum, weights, sum, k);
-    SetFlag<HardEvent::V_S>(0);
-    WaitFlag<HardEvent::V_S>(0);
-    float total = sum.GetValue(0);
-    if (!(total > 0.f)) return 0;
-    float inv = 1.f / total;
-    SetFlag<HardEvent::S_V>(0);
-    WaitFlag<HardEvent::S_V>(0);
-    Muls(weights, weights, inv, k);
-    SetFlag<HardEvent::V_S>(0);
-    WaitFlag<HardEvent::V_S>(0);
-    float prefix = 0.f;
-    for (int i = 0; i < k - 1; ++i) {
-        prefix += weights.GetValue(i);
-        if (prefix > 1.f - p) return k - i;
-    }
-    return 1;
-}
-
 __aicore__ inline uint32_t selectCount(LocalTensor<float> t, LocalTensor<float> limits,
                                       LocalTensor<float> ascendingScores, LocalTensor<float> weights,
                                       int k, float p, bool hasP) {
@@ -142,7 +111,7 @@ __aicore__ inline uint32_t selectCount(LocalTensor<float> t, LocalTensor<float> 
     const bool hasLowerWitness = k < pairs;
     if (!hasLowerWitness) return 0;
     if (!hasP) return k;
-    uint32_t count = shortCount(t, ascendingScores, weights, k, p);
+    uint32_t count = shortCount<2 * vectorWords>(t, ascendingScores, weights, k, p);
     if (count && count < k && t.GetValue(2 * count - 2) == t.GetValue(2 * count))
         stableSplit<pairs>(t, count, k);
     return count;
@@ -156,8 +125,10 @@ __aicore__ inline void finishLane(GM_ADDR scratch, GM_ADDR output, GM_ADDR statu
     TPipe pipe;
     TQue<QuePosition::VECIN, 1> in;
     TBuf<QuePosition::VECCALC> tmp;
+    constexpr uint32_t tmpBytes = finishBufferWords * sizeof(float);
+    static_assert(scratchBytes + tmpBytes <= ubBytes);
     pipe.InitBuffer(in, 1, scratchBytes);
-    pipe.InitBuffer(tmp, finishBufferWords * sizeof(float));
+    pipe.InitBuffer(tmp, tmpBytes);
     auto mergeInput = tmp.Get<float>();
     auto mergedGroups = mergeInput[pairWords];
     auto ranked = mergeInput[rankedOffset];

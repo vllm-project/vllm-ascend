@@ -8,14 +8,55 @@ from typing import Any
 
 import numpy as np
 import torch
+from torch.fx.experimental.proxy_tensor import get_proxy_mode
 
-_SMALL_MAX_K = 31
+SMALL_MAX_K = 31
 _WIDE_MAX_K = 128
 _MAX_BATCH_SIZE = 128
 _VOCAB_SIZE = 248320
 _DMA_ALIGNMENT_BYTES = 32
 
 _active: ContextVar[tuple[torch.device, int, int] | None] = ContextVar("moon_route", default=None)
+
+
+def supports_moon_config(config) -> bool:
+    # With the multiprocessing launcher, world_size counts ranks within one DP replica.
+    return (
+        config.parallel_config.world_size_across_dp == 1
+        and config.speculative_config is None
+        and not config.model_config.enforce_eager
+        and config.model_config.get_vocab_size() == _VOCAB_SIZE
+    )
+
+
+def is_moon_tracing(logits, k, p) -> bool:
+    # make_fx installs a proxy mode; symbolic_trace passes Proxy objects instead.
+    return (
+        torch.jit.is_tracing()
+        or get_proxy_mode() is not None
+        or isinstance(logits, torch.fx.Proxy)
+        or isinstance(k, torch.fx.Proxy)
+        or isinstance(p, torch.fx.Proxy)
+    )
+
+
+def supports_moon_inputs(logits, k, p, device, rows: int) -> bool:
+    if (
+        k is None
+        or not 1 <= rows <= _MAX_BATCH_SIZE
+        or logits.shape != (rows, _VOCAB_SIZE)
+        or k.shape != (rows,)
+        or logits.dtype != torch.float32
+        or k.dtype != torch.int32
+        or (p is not None and (p.shape != (rows,) or p.dtype != torch.float32))
+        or logits.requires_grad
+    ):
+        return False
+    return all(
+        t.device == device and t.is_contiguous() and t.data_ptr() % _DMA_ALIGNMENT_BYTES == 0
+        for t in (logits, k, p)
+        if t is not None
+    )
 
 
 def select_k_limit(states, mapping) -> int | None:
@@ -35,7 +76,7 @@ def select_k_limit(states, mapping) -> int | None:
     k, p = ks[mapping], ps[mapping]
     if not np.all((k >= 1) & (k <= _WIDE_MAX_K) & (p > 0) & (p <= 1)):
         return None
-    return _SMALL_MAX_K if k.max() <= _SMALL_MAX_K else _WIDE_MAX_K
+    return SMALL_MAX_K if k.max() <= SMALL_MAX_K else _WIDE_MAX_K
 
 
 class MoonRoute:
@@ -62,26 +103,13 @@ class MoonRoute:
 
 
 def try_moon_filter(logits, k, p):
-    if k is None or torch.compiler.is_compiling() or torch.jit.is_tracing():
+    if k is None or torch.compiler.is_compiling():
         return None
     route = _active.get()
-    if route is None:
+    if route is None or is_moon_tracing(logits, k, p):
         return None
     device, b, limit = route
-    if (
-        logits.shape != (b, _VOCAB_SIZE)
-        or k.shape != (b,)
-        or logits.dtype != torch.float32
-        or k.dtype != torch.int32
-        or (p is not None and (p.shape != (b,) or p.dtype != torch.float32))
-        or logits.requires_grad
-        or torch.npu.is_current_stream_capturing()
-        or not all(
-            t.device == device and t.is_contiguous() and t.data_ptr() % _DMA_ALIGNMENT_BYTES == 0
-            for t in (logits, k, p)
-            if t is not None
-        )
-    ):
+    if not supports_moon_inputs(logits, k, p, device, b) or torch.npu.is_current_stream_capturing():
         return None
     if limit == _WIDE_MAX_K:
         op = getattr(torch.ops._C_ascend, "_moon_wide", None)
