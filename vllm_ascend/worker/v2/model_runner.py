@@ -503,13 +503,8 @@ class NPUModelRunner(GPUModelRunner):
         kv_cache_config: KVCacheConfig,
         kv_cache_allocation_context: AbstractContextManager | None,
     ) -> None:
-        # Upstream initialize_kv_cache builds the attention metadata builders
-        # via init_attn_backend; the DSA builder registers its fused Q-RMS
-        # JIT kernel during construction, so hold a registry window open
-        # around the super() call (v1 parity; the v1 runner wraps its
-        # initialize_metadata_builders instead). Runners built without the
-        # upstream __init__ (tests, partial mocks) have no registry; the
-        # window is optional for them.
+        # Keep the registry active while upstream constructs attention metadata
+        # builders so they can register JIT kernels. Partial mocks can omit it.
         registry = getattr(self, "jit_warmup_registry", None)
         window = registry.activate() if registry is not None else nullcontext()
         with window:
