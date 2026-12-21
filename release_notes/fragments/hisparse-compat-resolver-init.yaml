@@ -1,0 +1,3 @@
+features:
+  - |
+    Compose HiSparse, AscendStore and MemFabric Decode transfers; align private resolver plans, batch invalidations, and synchronize EP Host initialization before warmup.

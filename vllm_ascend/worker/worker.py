@@ -1158,6 +1158,10 @@ class NPUWorker(GPUWorker):
             )
 
     def compile_or_warm_up_model(self) -> CompilationTimes:
+        if getattr(getattr(self.vllm_config, "attention_config", None), "hisparse_config", None) is not None:
+            from vllm_ascend.hisparse.backend import synchronize_hisparse_initialization
+
+            synchronize_hisparse_initialization(self.vllm_config)
         # Note: need to adapt for graph mode.
         warmup_sizes = (self.vllm_config.compilation_config.compile_sizes or []).copy()
         if not self.model_config.enforce_eager:

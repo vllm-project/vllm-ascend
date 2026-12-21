@@ -226,6 +226,26 @@ for the metrics to check after startup.
 The Mooncake storage backend for AscendStore is deferred pending a fix for
 [PUT timeout data corruption](https://github.com/kvcache-ai/Mooncake/issues/4491).
 
+For a separate Decode instance, retain the HiSparse and AscendStore children
+with `kv_role=kv_both`, and add exactly one `MooncakeConnectorV2` child with
+`kv_role=kv_consumer` and `transfer_backend=memfabric`. Set the parent
+`MultiConnector` role to `kv_consumer`, including when Decode saves its cache.
+Keep `load_async=true`, `use_layerwise=false`, `discard_partial_chunks=true`
+and `save_decode_cache=true` on the AscendStore child. Use `host_tcp` for the
+MemCache Host-page transport; the separate PD connector retains its configured
+MemFabric transport. Each service instance must fit on one node, with PCP=1
+and DCP=1 for this combination. Ordinary Prefill does not enable HiSparse.
+The PD connector imports remote KV, while AscendStore provides prefix reuse;
+they do not share a producer/consumer cache namespace across different layouts.
+
+Whole-block reuse needs a recoverable state checkpoint at a boundary aligned
+to every transferable cache group. HiSparse packs several logical Indexer pages
+into one physical block, so `--block-size` alone does not determine that boundary.
+Inspect the resolved group spans and their common alignment, including MTP
+lookahead. A prompt without a jointly aligned checkpoint can miss external
+reuse even when its ordinary attention pages are present; PD transfer and local
+prefix caching remain available for those requests.
+
 #### Qualifying direct Mooncake Store transfers over MemFabric
 
 The `mooncake_memfabric` backend registers the CPU address of HiSparse's

@@ -61,7 +61,7 @@ def test_hisparse_invalidate_written_slots_hot_capacity_graph(hot_capacity):
 
 @pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
 @pytest.mark.parametrize("hot_capacity", [1, 7, 2049, 10240])
-@pytest.mark.parametrize("write_repeats", [1, 8])
+@pytest.mark.parametrize("write_repeats", [1, 8, 128, 129])
 def test_hisparse_invalidate_written_slots_batched_dynamic_graph(dtype, hot_capacity, write_repeats):
     """Duplicate writes and changing states must not race or pollute neighbors."""
     torch.manual_seed(71)
@@ -132,7 +132,7 @@ def test_hisparse_invalidate_written_slots_empty_inputs(empty, empty_view):
         invalidate(groups.view(-1, 1), states, requests, written, state_count, region)
 
 
-@pytest.mark.parametrize("count", [64, 65])
+@pytest.mark.parametrize("count", [64, 65, 1024, 1025])
 def test_hisparse_invalidate_written_slots_write_count(count):
     """The shared Triton kernel has no native write-count ceiling."""
     table = torch.arange(count, dtype=torch.int32, device="npu")[None]
