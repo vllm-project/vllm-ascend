@@ -132,6 +132,10 @@ class LoadSpec:
     # Append protocol extensions to preserve legacy positional construction.
     tail_key_boundaries: tuple[TailKeyBoundary, ...] = ()
 
+    def offload_blocks(self, block_size: int) -> int:
+        """Read the page covering the adopted prefix, capped by verified pool coverage."""
+        return min((self.kvpool_cached_tokens + block_size - 1) // block_size, self.pool_hit_tokens // block_size)
+
     @property
     def pool_hit_tokens(self) -> int:
         """Physical extent of a legacy full-page hit or the verified load endpoint."""
