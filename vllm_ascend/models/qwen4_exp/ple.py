@@ -27,6 +27,7 @@ import torch_npu
 from vllm.distributed import get_pcp_group
 from vllm.logger import logger
 from vllm.models.qwen4_exp.amd.ple_layer import Qwen4ExpPLELayer
+from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.attention.backends.short_conv_attn import (
     PleShortConvAttentionBackend,
     PleShortConvAttentionMetadataBuilder,
@@ -222,6 +223,26 @@ def _short_conv_dilated_prefill_batched(
     return output
 
 
+def _ple_runtime(x: torch.Tensor, residual: torch.Tensor, outer: torch.Tensor | None, prefix: str) -> None:
+    from vllm.forward_context import get_forward_context
+
+    layer = get_forward_context().no_compile_layers[prefix]
+    layer._short_conv(x, residual, outer)
+
+
+def _ple_fake(x: torch.Tensor, residual: torch.Tensor, outer: torch.Tensor | None, prefix: str) -> None:
+    return None
+
+
+direct_register_custom_op(
+    op_name="ascend_ple_runtime",
+    op_func=_ple_runtime,
+    fake_impl=_ple_fake,
+    mutates_args=["residual"],
+    dispatch_key="PrivateUse1",
+)
+
+
 def _wrap_ple_short_conv(original: Callable[..., Any]) -> Callable[..., Any]:
     """Replace the upstream PLE short convolution with the Ascend SD path.
 
@@ -244,6 +265,8 @@ def _wrap_ple_short_conv(original: Callable[..., Any]) -> Callable[..., Any]:
         residual: torch.Tensor,
         outer_residual: torch.Tensor | None,
     ) -> None:
+        if torch.compiler.is_compiling():
+            return torch.ops.vllm.ascend_ple_runtime(inputs, residual, outer_residual, self.prefix)
         # PLE runs before attention in the same decoder layer.
         wait_for_kv_layer_from_connector(self.prefix)
         previous = _get_allow_internal_format()
