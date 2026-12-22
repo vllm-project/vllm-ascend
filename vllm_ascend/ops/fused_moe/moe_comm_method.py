@@ -177,6 +177,7 @@ class MoECommMethod(ABC):
 
         token_dispatch_input = build_token_dispatch_input(
             fused_experts_input=fused_experts_input,
+            quantize_input=getattr(quant_method, "quantize_expert_input", None),
         )
         token_dispatch_output = self.token_dispatcher.token_dispatch(token_dispatch_input=token_dispatch_input)
 

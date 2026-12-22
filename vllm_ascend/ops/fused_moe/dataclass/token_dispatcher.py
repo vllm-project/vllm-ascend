@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Generic, TypeVar
 
@@ -72,6 +73,7 @@ class MoETokenDispatchInput:
     topk_ids: torch.Tensor
     routing: MoeRouterInput
     quant: MoEQuantParams
+    quantize_input: Callable[[torch.Tensor], tuple[torch.Tensor, torch.Tensor]] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,6 +89,7 @@ class MoETokenDispatchOutput(Generic[TMoECombineMetadata]):
 def build_token_dispatch_input(
     *,
     fused_experts_input: MoEFusedExpertsInput,
+    quantize_input: Callable[[torch.Tensor], tuple[torch.Tensor, torch.Tensor]] | None = None,
 ) -> MoETokenDispatchInput:
     return MoETokenDispatchInput(
         hidden_states=fused_experts_input.hidden_states,
@@ -94,4 +97,5 @@ def build_token_dispatch_input(
         topk_ids=fused_experts_input.topk_ids,
         routing=fused_experts_input.routing,
         quant=fused_experts_input.quant,
+        quantize_input=quantize_input,
     )

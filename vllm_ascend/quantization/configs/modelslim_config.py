@@ -85,22 +85,34 @@ _QFA_INT8_LAYER_QUANT_TYPE = "QK_INT8_DYNAMIC_V_INT8"
 _QFA_INT8_LAYER_QUANT_TYPE_SUFFIX = ".self_attn.quant_type"
 _QSA_INT8_C8_LAYER_QUANT_TYPE = "QK_INT8_DYNAMIC_V_INT8_PER_CHANNEL"
 
-# Only this (hidden size, expert intermediate size) pair was validated for local dispatch.
-_QWEN4_35B_MOE_DIMS = (2048, 512)
-_QWEN4_MOE_MODEL_TYPES = ("qwen4_exp", "qwen4_moe", "qwen4_exp_mtp", "qwen4_moe_mtp")
+# Validated (hidden size, expert intermediate size) pairs, also used by MTP.
+_QWEN_C4_MOE_DIMS = {
+    (2048, 512),  # Qwen4-35B
+    (2560, 640),  # Qwen3.8-Flash-Next
+}
+_QWEN_C4_MODEL_TYPES = (
+    "qwen4_exp",
+    "qwen4_exp_text",
+    "qwen4_exp_mtp",
+    "qwen4_moe",
+    "qwen4_moe_text",
+    "qwen4_moe_mtp",
+)
 
 
-def _use_qwen4_c4_moe(config: VllmConfig, model_type: str, quant_type: str) -> bool:
-    if quant_type != "W4A4_MXFP4" or model_type not in _QWEN4_MOE_MODEL_TYPES:
+def _use_qwen_c4_moe(config: VllmConfig, model_type: str, quant_type: str) -> bool:
+    if quant_type != "W4A4_MXFP4" or model_type not in _QWEN_C4_MODEL_TYPES:
         return False
     text = getattr(config.model_config, "hf_text_config", None)
     dims = (getattr(text, "hidden_size", None), getattr(text, "moe_intermediate_size", None))
-    # EP can quantize before dispatch, outside the local expert's control.
+    parallel = config.parallel_config
+    # Pure TP shards the Down input. EP keeps each expert's full width.
     return (
-        dims == _QWEN4_35B_MOE_DIMS
+        dims in _QWEN_C4_MOE_DIMS
         and getattr(config.cache_config, "cache_dtype", None) == "mxfp4"
-        and config.parallel_config.tensor_parallel_size == 1
-        and not config.parallel_config.enable_expert_parallel
+        and getattr(config.model_config, "dtype", None) == torch.bfloat16
+        and getattr(text, "hidden_act", "silu") == "silu"
+        and (parallel.tensor_parallel_size, parallel.enable_expert_parallel) in ((1, False), (2, True))
     )
 
 
@@ -1052,11 +1064,11 @@ class AscendModelSlimConfig(QuantizationConfig):
             # Install the ModelSlim-specific loader now so every subsequently
             # registered MoE parameter receives the mapped loader.
             layer.weight_loader = _make_modelslim_moe_weight_loader(layer.weight_loader)
-            if _use_qwen4_c4_moe(vllm_config, model_type, quant_type):
+            if _use_qwen_c4_moe(vllm_config, model_type, quant_type):
                 from vllm_ascend.models.qwen4_exp.modelslim_moe import Qwen4ModelSlimMXFP4MoE
 
                 scheme = Qwen4ModelSlimMXFP4MoE()
-                logger.info_once("Qwen4 C4 routed experts use ModelSlim MXFP4 minmax and ties-away at both inputs.")
+                logger.info_once("Qwen C4 routed experts use ModelSlim MXFP4 for both projections.")
             else:
                 scheme = create_scheme_for_layer(quant_type, prefix, "moe")
             logger.debug("Select AscendFusedMoEMethod for %s (layer=%s)", prefix, "FusedMoE")

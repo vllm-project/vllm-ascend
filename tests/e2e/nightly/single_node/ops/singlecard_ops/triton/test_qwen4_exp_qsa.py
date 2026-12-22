@@ -32,6 +32,7 @@ from vllm_ascend.models.qwen4_exp.lightning_indexer import (
     store_quantized_indexer_rows,
 )
 from vllm_ascend.ops.triton.qwen4_exp.gbsa_input_preparation import prepare_qsa_gbsa_inputs
+from vllm_ascend.ops.triton.qwen4_exp.moe_mxfp4 import pack_activation
 from vllm_ascend.ops.triton.qwen4_exp.mxfp4 import (
     _pack_dynamic_qk,
     quantize_qsa_mxfp4,
@@ -779,10 +780,8 @@ E8M0_BIAS = 127
 
 
 @requires_a5
-@pytest.mark.parametrize("width", [2048, 512], ids=["gate_up", "down"])
+@pytest.mark.parametrize("width", [2048, 512, 2560, 640])
 def test_mxfp4_routed_expert_activation_packing(width):
-    from vllm_ascend.models.qwen4_exp.modelslim_moe import pack_activation
-
     # A peak of 1.875 selects scale 0.5. The midpoint -1.25 rounds to -1.5 (E2M1 code D).
     row = torch.tensor([1.875, -1.25], dtype=torch.bfloat16).repeat(width // 2)
     packed, scales = pack_activation(torch.stack((row, row * 2)).npu())
@@ -790,6 +789,30 @@ def test_mxfp4_routed_expert_activation_packing(width):
     exponents = torch.tensor([E8M0_BIAS - 1, E8M0_BIAS], dtype=torch.uint8)
     assert torch.equal(packed.cpu(), expected)
     assert torch.equal(scales.cpu(), exponents[:, None, None].expand(2, width // MX_CHANNELS_PER_SCALE_PAIR, 2))
+
+
+@requires_a5
+def test_mxfp4_moe_bf16_scale_boundaries():
+    # Use every finite nonnegative BF16 bit pattern as a group peak. In
+    # particular, adding epsilon in FP32 changes two of the resulting scales.
+    peaks = torch.arange(0x7F80, dtype=torch.int16).view(torch.bfloat16)
+    rows = peaks[:, None].expand(-1, MX_CHANNELS_PER_SCALE).reshape(-1, 640)
+    _, scales = pack_activation(rows.npu())
+    exponent = torch.log2(peaks / 0.875 + 9.6e-7).float().floor().clamp(max=127) - 2
+    assert torch.equal(scales.cpu().flatten(), (exponent + E8M0_BIAS).byte())
+
+
+@requires_a5
+@pytest.mark.parametrize("width", [512, 640])
+@pytest.mark.parametrize("mode,groups", [(0, [1, 1, 5]), (1, [1, 0, 4])])
+def test_mxfp4_moe_ep_swiglu(width, mode, groups):
+    x = torch.randn(8, 2 * width, dtype=torch.bfloat16, generator=torch.Generator().manual_seed(17))
+    gate, up = x[:5].chunk(2, dim=-1)
+    expected = pack_activation((torch.nn.functional.silu(gate) * up).npu())
+    actual = pack_activation(x.npu(), torch.tensor(groups, dtype=torch.int64, device="npu"), mode)
+    for out, ref in zip(actual, expected):
+        assert out.shape[0] == x.shape[0]
+        assert torch.equal(out[:5].cpu(), ref.cpu())
 
 
 @requires_a5
