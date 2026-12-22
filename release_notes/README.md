@@ -39,7 +39,9 @@ new capability, use `feature`.
 ### Do not write a fragment for
 
 - Internal refactors, logging, typing, readability cleanups
-- Tests, CI, build scripts, development and debugging tools
+- Tests, CI, build scripts, development and debugging tools — including qualification and
+  benchmark-runner scripts under `benchmarks/` (if users should know about them, document
+  them in the docs, not in a fragment)
 - Documentation typos and small edits (complete guides for new scenarios are the exception)
 - Plumbing that prepares a follow-up feature but is still invisible to users
 
@@ -105,11 +107,11 @@ changes during review, update the fragment in the same PR.
 pr: 18123
 entries:
   - category: feature
-    text: Added DeepSeek V4.1 support on Model Runner V2.
+    text: Added DeepSeek V4-Flash support on Model Runner V2.
   - category: performance
-    text: Enabled torch.compile for DeepSeek V4.1.
+    text: Enabled torch.compile for DeepSeek V4-Flash.
     highlight: true
-    model: deepseek-v4.1
+    model: DeepSeek-V4-Flash
     hardware: [A2, A3]
 ```
 
@@ -126,7 +128,13 @@ Field rules:
 - `highlight` (optional): `true` marks the entry as a candidate for the Highlights section.
   Use it sparingly — only for entries with the widest user impact (new model or hardware
   support, headline features); when in doubt, leave it unset
-- `model` and `hardware` (optional): metadata used when building the hardware support matrix
+- `model` and `hardware` (optional): metadata used when building the hardware support matrix.
+  Use canonical values so entries aggregate cleanly: `hardware` is one or more of `A2`, `A3`,
+  `A5`, `310P` — sub-variants such as 950PR/950DT belong in the `text`, not here. `model` is
+  the model name as it appears in the support matrix and tutorial pages (e.g.
+  `DeepSeek-V4-Flash`, `Qwen3.8-Flash-Next`); for a model not yet listed there, use the
+  hyphenated display name it will carry (e.g. `Mistral-Large-4`). The `text` may use the
+  friendly name.
 
 The `text` is raw material for the release notes, not the final copy: the release manager may
 merge, split, or polish entries while assembling the release. But raw material still has a
@@ -147,7 +155,13 @@ If only someone who read the diff can understand the entry, rewrite it from the 
 ### Voice
 
 - English, one to three short sentences, from the user's point of view ("Added ...",
-  "Users can now ...", "Fixed ..."), not "We ..." or a commit log line.
+  "Users can now ...", "Fixed ..."), not "We ..." or a commit log line. Three sentences is a
+  hard ceiling, not a style suggestion: an entry that needs more is an entry-splitting
+  problem — split it into entries or cut the scope.
+- No commit hashes and no PR references in the text: the release tooling appends the PR
+  link, and history lives in git.
+- A change to a default (a port, a pool size, numeric outputs) is never a clause inside a
+  performance or feature entry — give it its own `config` or `breaking` entry.
 - Name user-facing switches exactly: environment variables, `additional_config` keys, CLI
   flags, metric names. These are the user's interface; exact names make entries greppable
   and save a docs hunt. State defaults and escape hatches when behavior changes.
@@ -170,10 +184,13 @@ If only someone who read the diff can understand the entry, rewrite it from the 
   the conditions the number depends on (e.g. "decode throughput +15% on A3 at TP4, 2K/4K
   input/output"); without one, describe precisely what is eliminated or reduced per step
   (e.g. "removes the per-step H2D sync that blocked AsyncScheduler"). Never invent
-  numbers: run the benchmark or stay qualitative.
+  numbers: run the benchmark or stay qualitative. An effect within the benchmark's
+  run-to-run variance is not a release-note claim — drop the entry rather than publish a
+  number that does not establish a speedup.
 - `bugfix`: the symptom the user saw (hang, OOM, wrong output, stuck metric), the
   conditions that trigger it, and the affected models or features. Explain the root cause
-  only if it helps the user recognize the bug. See `fragments/20207.yaml`.
+  only if it helps the user recognize the bug — apply the deletion test: if removing the
+  mechanism sentences loses the reader nothing, remove them. See `fragments/20207.yaml`.
 - `dependency`: what moved from which version to which, and what the user must do (e.g.
   use the new release image).
 - `documentation`: what the docs now cover, so users can find the guide.
@@ -205,6 +222,30 @@ Feature entry with a vague scope:
 >
 > Better: `Enabled FlashMLA for GLM DSpark MLA drafts on A3, avoiding a sequence-length copy to the CPU on every drafting step.` (Name the hardware explicitly, or put it in the `hardware` field — "supported hardware" is not actionable.)
 
+Entry that blows through the length ceiling with internal recovery mechanics:
+
+> Weak: a 19-line `feature` entry narrating which components rebuild an MC2 communicator, recapture which graph plans in which modes, and which recovery paths require an engine restart.
+>
+> Better: one `feature` entry stating what the user can now do and under which switch, and separate short entries for each user action or limitation that survives — each within three sentences.
+
+Performance entry that refutes itself:
+
+> Weak: `Measured 1.10% higher input throughput and 0.75% lower TTFT ... these small changes are below the observed 2.5%-3.4% run-to-run CV and do not establish a statistically significant speedup.`
+>
+> Better: no performance entry. An effect inside run-to-run variance is not a claim; if the change accumulates into one, a broader entry can say so at release time.
+
+Default change buried at the end of a performance entry:
+
+> Weak: a `performance` entry whose last sentences reveal that the example proxy now defaults to `--port 9000` (previously 8000) and that clients must switch or set `--port` explicitly.
+>
+> Better: keep the performance sentence, and add a separate `config` entry: `The layerwise example proxy now defaults to --port 9000 (previously 8000). Update clients, and allow D nodes to reach callback ports --port + 1 through --port + --workers on the proxy host.`
+
+Bugfix entry that walks through the mechanism instead of the symptom:
+
+> Weak: `Fixed KV Pool prefix lookup structurally missing every block ... The lookup expansion used a full head x dcp cross product and demanded phantom keys that no rank ever writes ... (e.g. TP2/PCP2/DCP4 queries the 4 written diagonal pairs instead of 16 combinations).`
+>
+> Better: `Fixed prefix cache hits structurally missing for head-sharded Mamba/KDA models (e.g. Kimi K3) under stacked PCP+DCP layouts, which forced long prompts to recompute. No configuration change is required.`
+
 ### Reviewer checklist
 
 Reviewers confirm fragments together with the code, checking the same bar:
@@ -215,6 +256,15 @@ Reviewers confirm fragments together with the code, checking the same bar:
 - Category correct? A behavior switch that is now on by default is `breaking`, not
   `feature`; a tuning knob shipped with its default changed is `config` (state the old
   default) or `breaking`.
+- Length: one to three short sentences per entry — longer entries are split or cut, not
+  approved?
+- A default change (a port, a pool size, numeric outputs) in its own `config`/`breaking`
+  entry rather than buried in a performance or feature entry?
+- Bugfix entries: the mechanism sentences pass the deletion test?
+- Performance entries: the effect is outside run-to-run variance (no entry when the
+  benchmark cannot establish one)?
+- No commit hashes or PR numbers in the text, and `model`/`hardware` metadata uses the
+  canonical values?
 
 ## Review and release
 
@@ -231,12 +281,16 @@ python .agents/skills/vllm-ascend-release/scripts/collect_release_notes.py \
   --version v0.31.0 \
   --raw-commits output/v0.31.0/0-current-raw-commits.md \
   --output output/v0.31.0/1-fragments-draft.md \
-  --archive
+  --archive \
+  --release-ref <release branch or tag>
 ```
 
 `--fragments` defaults to `release_notes/fragments`, `--archive-dir` to `archive/` next to the
 fragments directory (so `release_notes/archive` by default), and `--repo` to
-`vllm-project/vllm-ascend`.
+`vllm-project/vllm-ascend`. `--release-ref` verifies before archiving that every fragment PR
+ships in the release — its merge commit is contained in the ref, or a patch-equivalent
+backport commit on the release branch carries the change — and refuses with the offending PR
+list otherwise; `--allow-uncontained` overrides that refusal deliberately.
 
 Fragments are archived, never deleted: they are the raw material behind the final notes, so
 the history of what each PR promised at the time keeps its value. Archiving is also the safe
