@@ -2,6 +2,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from vllm.model_executor.offloader import base, prefetch
 from vllm.model_executor.offloader.base import NoopOffloader
 from vllm.model_executor.offloader.prefetch import StaticBufferPool, _CpuParamOffloader
 
@@ -76,6 +77,9 @@ def test_mxfp4_prefetch_reuses_padded_nz_slot(monkeypatch):
 
     infos = [info for module in modules for info in module.get_param_infos()]
     pool = StaticBufferPool(infos, slot_capacity=1, device=torch.device("cpu"))
+    active = object.__new__(prefetch.PrefetchOffloader)
+    active.module_offloaders = modules
+    monkeypatch.setattr(base, "_instance", active)
     for module in modules:
         module.assign_buffer_slot(pool, 0)
         with pytest.raises(NotImplementedError, match="Cannot reload prefetched MXFP4"):
@@ -91,8 +95,19 @@ def test_mxfp4_prefetch_reuses_padded_nz_slot(monkeypatch):
             assert torch.equal(weight, torch.full(shape, value, dtype=torch.uint8))
 
 
+@pytest.mark.parametrize("backend", ["auto", "prefetch"])
 @pytest.mark.parametrize("name", ["w13_weight_scale", "w2_weight_scale"])
-def test_mxfp4_scale_only_prefetch_rejects_reload(monkeypatch, name):
+def test_mxfp4_scale_only_prefetch_rejects_reload(monkeypatch, backend, name):
+    monkeypatch.setattr(torch.cuda, "Stream", lambda: None)
+    config = SimpleNamespace(
+        offload_backend=backend,
+        uva=None,
+        prefetch=SimpleNamespace(
+            offload_group_size=1, offload_num_in_group=1, offload_prefetch_step=1, offload_params={name}
+        ),
+    )
+    active = base.create_offloader(config) if backend == "auto" else create_offloader(config)
+    monkeypatch.setattr(base, "_instance", active)
     monkeypatch.setattr("vllm.model_executor.offloader.prefetch.should_pin_memory", lambda: False)
     layer = AscendRoutedExperts.__new__(AscendRoutedExperts)
     torch.nn.Module.__init__(layer)
@@ -102,7 +117,8 @@ def test_mxfp4_scale_only_prefetch_rejects_reload(monkeypatch, name):
     layer.register_parameter(
         name, torch.nn.Parameter(torch.full((2, 64, 2), 17, dtype=torch.uint8), requires_grad=False)
     )
-    module = object.__new__(_ModuleOffloader)
+    module = object.__new__(prefetch._ModuleOffloader if backend == "auto" else _ModuleOffloader)
+    active.module_offloaders = [module]
     module.module = torch.nn.Module()
     module.module.experts = layer
     key = f"experts.{name}"

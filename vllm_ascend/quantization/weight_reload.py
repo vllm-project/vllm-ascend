@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
-"""Preservation checks for quantized weight reloads."""
+"""Preflight checks and retry handling for quantized weight reloads."""
 
 from fnmatch import fnmatchcase
 
 import torch
 from vllm.config import ModelConfig
+from vllm.model_executor.model_loader.reload import layerwise
 
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
 
@@ -19,6 +20,22 @@ def _preserved_parameters(
         for name, param in model.named_parameters(prefix="draft" if is_draft else "", remove_duplicate=False)
         if any(fnmatchcase(name, pattern) for pattern in patterns)
     }
+
+
+def reset_incomplete_layerwise_reload(model: torch.nn.Module) -> None:
+    """Drop other layers' buffered fragments when retrying a failed MXFP4 update."""
+    experts = {m for m in model.modules() if isinstance(m, AscendRoutedExperts) and m.mxfp4_reload_parameters()}
+    if not experts:
+        return
+    for layer in model.modules():
+        if layer in experts:
+            # The layer validator also restores the MXFP4 post-load guard.
+            continue
+        info = layerwise.LAYERWISE_INFO.get(layer)
+        if info is not None and info.kernel_tensors is not None and info.loaded_weights:
+            layerwise._place_kernel_tensors(layer, info)
+            info.reset()
+            layerwise.LOADING_LAYERS.discard(layer)
 
 
 def validate_quantized_weight_reload(model: torch.nn.Module, model_config: ModelConfig, *, is_draft: bool) -> None:

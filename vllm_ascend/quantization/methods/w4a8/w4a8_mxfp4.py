@@ -400,7 +400,7 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
         """
         if getattr(layer, "_already_called_process_weights_after_loading", False):
             return
-        if hasattr(layer, "_mxfp4_reload_shards"):
+        if hasattr(layer, "_mxfp4_reload"):
             layer.validate_mxfp4_reload()
         moe_config = getattr(layer, "moe_config", None)
         if getattr(moe_config, "deepgemm_mega_moe", False) is True:

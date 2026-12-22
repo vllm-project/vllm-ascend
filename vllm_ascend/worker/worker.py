@@ -125,7 +125,7 @@ from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 from vllm_ascend.patch.worker.patch_async_output import AscendAsyncOutput
 from vllm_ascend.platform import NPUPlatform, _force_fx_aot_cache
 from vllm_ascend.profiler.torch_npu_profiler import TorchNPUProfilerWrapper
-from vllm_ascend.quantization.weight_reload import validate_quantized_weight_reload
+from vllm_ascend.quantization.weight_reload import reset_incomplete_layerwise_reload, validate_quantized_weight_reload
 from vllm_ascend.utils import (
     check_ascend_device_type,
     enable_custom_op,
@@ -539,6 +539,8 @@ class NPUWorker(GPUWorker):
         # the engine starts the update.
         model = self.get_draft_model() if is_draft else self.get_model()
         if model is not None and not self._weight_update_active:
+            if is_draft in self._incomplete_weight_updates:
+                reset_incomplete_layerwise_reload(model)
             validate_quantized_weight_reload(model, self.model_config, is_draft=is_draft)
             for module in model.modules():
                 if isinstance(module, WeightReloadValidator):

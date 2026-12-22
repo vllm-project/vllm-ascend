@@ -15,6 +15,7 @@
 # limitations under the License.
 #
 from collections.abc import Iterable
+from dataclasses import dataclass, field
 from functools import lru_cache, wraps
 from typing import cast
 
@@ -43,6 +44,7 @@ from vllm_ascend.ascend_forward_context import (
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.expert_transfer.expert_offload_utils import expert_offload_weights
 from vllm_ascend.lora.fused_moe import sync_lora_context
+from vllm_ascend.model_executor.offloader.prefetch import find_prefetched_parameter
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_fused_experts_input
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
 from vllm_ascend.ops.fused_moe.dataclass.shared_experts import RoutedMoEMilestones
@@ -69,6 +71,14 @@ from vllm_ascend.utils import (
 )
 
 _MXFP4_RELOAD_PARAMETERS = ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale")
+
+
+@dataclass
+class _MXFP4Reload:
+    # Expected shape and missing local experts for each projection.
+    shards: dict[str, tuple[tuple[int, int], dict[str, int]]]
+    buffered: set[tuple[str, str, int]] = field(default_factory=set)
+    closed: bool = False
 
 
 @lru_cache(maxsize=1)
@@ -460,9 +470,7 @@ class AscendRoutedExperts(RoutedExperts, WeightReloadValidator):  # type: ignore
         """Return the batched expert weights and scales that must be reloaded together."""
         weight = self._parameters.get("w13_weight")
         # A failed layerwise update can leave temporary parameters without NZ metadata.
-        if not (
-            hasattr(weight, "_mxfp4_nz") or hasattr(weight, "_mxfp4_nz_spec") or hasattr(self, "_mxfp4_reload_shards")
-        ):
+        if not (hasattr(weight, "_mxfp4_nz") or hasattr(weight, "_mxfp4_nz_spec") or hasattr(self, "_mxfp4_reload")):
             return {}
 
         return {
@@ -472,15 +480,15 @@ class AscendRoutedExperts(RoutedExperts, WeightReloadValidator):  # type: ignore
         }
 
     def validate_weight_reload(self) -> None:
-        if hasattr(self, "_mxfp4_reload_shards"):
+        if hasattr(self, "_mxfp4_reload"):
             self._discard_mxfp4_reload()
         params = self.mxfp4_reload_parameters()
         if not params:
             return
 
-        for name, param in params.items():
-            if getattr(param, "_mxfp4_prefetched", False):
-                raise NotImplementedError(f"Cannot reload prefetched MXFP4 expert weights: {self.layer_name}.{name}")
+        name = find_prefetched_parameter(params)
+        if name is not None:
+            raise NotImplementedError(f"Cannot reload prefetched MXFP4 expert weights: {self.layer_name}.{name}")
         self._init_mxfp4_reload_shards()
 
     def _init_mxfp4_reload_shards(self) -> None:
@@ -494,16 +502,18 @@ class AscendRoutedExperts(RoutedExperts, WeightReloadValidator):  # type: ignore
         missing = (1 << self.local_num_experts) - 1
         # Layerwise reload replaces the parameters twice, first with meta
         # tensors and then with materialized checkpoint tensors.
-        self._mxfp4_reload_shards = {
-            "w13_weight": ((intermediate, hidden // 2), {"w1": missing, "w3": missing}),
-            "w13_weight_scale": ((intermediate, hidden // group_size), {"w1": missing, "w3": missing}),
-            "w2_weight": ((hidden, intermediate // 2), {"w2": missing}),
-            "w2_weight_scale": ((hidden, intermediate // group_size), {"w2": missing}),
-        }
+        self._mxfp4_reload = _MXFP4Reload(
+            {
+                "w13_weight": ((intermediate, hidden // 2), {"w1": missing, "w3": missing}),
+                "w13_weight_scale": ((intermediate, hidden // group_size), {"w1": missing, "w3": missing}),
+                "w2_weight": ((hidden, intermediate // 2), {"w2": missing}),
+                "w2_weight_scale": ((hidden, intermediate // group_size), {"w2": missing}),
+            }
+        )
 
     def _discard_mxfp4_reload(self) -> None:
         """Drop a failed layer's buffered writes before a full retry."""
-        del self._mxfp4_reload_shards
+        del self._mxfp4_reload
         info = layerwise.LAYERWISE_INFO.get(self)
         if info is not None and info.kernel_tensors is not None:
             layerwise._place_kernel_tensors(self, info)
@@ -521,26 +531,42 @@ class AscendRoutedExperts(RoutedExperts, WeightReloadValidator):  # type: ignore
         expert_id: int,
         return_success: bool = False,
     ) -> bool | None:
-        pending = self.__dict__.get("_mxfp4_reload_shards")
-        tracked = pending.get(weight_name.rsplit(".", 1)[-1]) if pending is not None else None
-        if tracked is not None:
-            # RoutedExperts.load_weights unbinds fused checkpoints first. A 3D
-            # input here would make the parent overwrite all local experts.
-            shape, _ = tracked
-            if loaded_weight.shape != shape:
-                raise ValueError(
-                    f"MXFP4 reload: {weight_name} {shard_id} for expert {expert_id} expected "
-                    f"{shape}, got {tuple(loaded_weight.shape)}"
-                )
+        state = self.__dict__.get("_mxfp4_reload")
+        name = weight_name.rsplit(".", 1)[-1]
+        if state is None or name not in state.shards:
+            return super().weight_loader(param, loaded_weight, weight_name, shard_id, expert_id, return_success)
+
+        slot = self._map_global_expert_id_to_local_expert_id(expert_id)
+        if slot < 0:
+            return False if return_success else None
+        if state.closed:
+            raise ValueError(f"MXFP4 reload: {weight_name} arrived after processing {self.layer_name}")
+
+        # Fused checkpoints are unbound upstream. A 3D tensor here would
+        # overwrite every local expert through the parent's full-load path.
+        shape, missing = state.shards[name]
+        if loaded_weight.shape != shape:
+            raise ValueError(
+                f"MXFP4 reload: {weight_name} {shard_id} for expert {expert_id} expected "
+                f"{shape}, got {tuple(loaded_weight.shape)}"
+            )
+
+        # vLLM counts meta copies to trigger online processing. A duplicate
+        # must not make one EP rank process an incomplete layer mid-transfer.
+        key = (name, shard_id, slot)
+        if param.is_meta and key in state.buffered:
+            return True if return_success else None
         loaded = super().weight_loader(param, loaded_weight, weight_name, shard_id, expert_id, return_success=True)
-        if loaded and tracked is not None and not param.is_meta:
-            _, shards = tracked
-            slot = self._map_global_expert_id_to_local_expert_id(expert_id)
-            shards[shard_id] &= ~(1 << slot)
+        if loaded:
+            if param.is_meta:
+                state.buffered.add(key)
+            else:
+                missing[shard_id] &= ~(1 << slot)
         return loaded if return_success else None
 
     def validate_mxfp4_reload(self) -> None:
-        for name, (_, shards) in self._mxfp4_reload_shards.items():
+        state = self._mxfp4_reload
+        for name, (_, shards) in state.shards.items():
             for shard, missing in shards.items():
                 if missing:
                     self._discard_mxfp4_reload()
@@ -548,17 +574,17 @@ class AscendRoutedExperts(RoutedExperts, WeightReloadValidator):  # type: ignore
                         f"MXFP4 reload: {self.layer_name}.{name} is missing {shard} for local expert "
                         f"{missing.bit_length() - 1}. Start a new full update."
                     )
-        del self._mxfp4_reload_shards
+        # Keep the retry state through NZ conversion and layerwise copy-back.
+        state.closed = True
+        state.buffered.clear()
 
     def process_weights_after_loading(self) -> None:
         # finalize_model_weights visits even completely skipped layers.
-        if not hasattr(self, "_mxfp4_reload_shards"):
+        if not hasattr(self, "_mxfp4_reload"):
             return
-        if is_weights_pre_processed():
-            # Kernel-format reload writes complete tensors without a shard loader.
-            del self._mxfp4_reload_shards
-            return
-        self.validate_mxfp4_reload()
+        if not is_weights_pre_processed() and not self._mxfp4_reload.closed:
+            self.validate_mxfp4_reload()
+        del self._mxfp4_reload
 
     def get_expert_weights(self) -> Iterable[torch.Tensor | EplbExpertTensorList]:
         try:

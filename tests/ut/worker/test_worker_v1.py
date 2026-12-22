@@ -1922,9 +1922,9 @@ class TestNPUWorkerWeightUpdate(TestBase):
                     second = {k: v for k, v in weights.items() if k.startswith("3.") and k != missing}
                     if duplicate:
                         second["1" + missing[1:]] = weights[missing]
-                    # A duplicate can trigger online processing before finish.
+                    # A duplicate must not make one EP rank fail mid-transfer.
+                    worker.update_weights(second)
                     with self.assertRaisesRegex(RuntimeError, "missing .* for local expert 1"):
-                        worker.update_weights(second)
                         worker.finish_weight_update()
                     self.assertTrue(worker.has_incomplete_weight_update())
                     self.assertFalse(worker._weight_update_active)
@@ -1951,6 +1951,95 @@ class TestNPUWorkerWeightUpdate(TestBase):
                 torch.testing.assert_close(layer.w2_weight, fused[[1, 3]])
                 for param in (layer.w13_weight, layer.w13_weight_scale, layer.w2_weight_scale):
                     self.assertTrue(torch.all(param == 93))
+
+    def _start_mxfp4_layerwise_test(self):
+        from vllm import envs
+
+        from vllm_ascend.quantization.methods.w4a8 import w4a8_mxfp4
+
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(patch("vllm_ascend.worker.worker.get_ascend_config")).return_value.weight_nz_mode = 0
+        stack.enter_context(patch.object(envs, "VLLM_RELOAD_MODE", "layerwise"))
+        stack.enter_context(patch.object(w4a8_mxfp4, "use_cann_megamoe", return_value=False))
+        stack.enter_context(patch.object(w4a8_mxfp4.NzCastSpec, "cast", lambda spec, weight: weight.clone()))
+        return self._make_mxfp4_worker("layerwise")
+
+    def test_mxfp4_layerwise_rejects_late_local_writes(self):
+        worker, layer, weights = self._start_mxfp4_layerwise_test()
+        for shape in ((64, 32), (2, 64, 32)):
+            worker.start_weight_update()
+            worker.update_weights(weights)
+            with self.assertRaisesRegex(ValueError, "arrived after processing"):
+                worker.update_weights({"3.down_proj.weight": torch.full(shape, 54, dtype=torch.uint8)})
+            self.assertTrue(torch.all(layer.w2_weight == 93))
+            self.assertTrue(worker.has_incomplete_weight_update())
+
+        worker.start_weight_update()
+        worker.update_weights(weights)
+        worker.update_weights({"2.down_proj.weight": torch.full((64, 32), 54, dtype=torch.uint8)})
+        worker.finish_weight_update()
+        self.assertFalse(worker.has_incomplete_weight_update())
+        self.assertTrue(torch.all(layer.w2_weight == 93))
+
+    def test_mxfp4_layerwise_retry_after_failed_cast(self):
+        from vllm_ascend.quantization.nz import NzCastSpec
+
+        worker, layer, weights = self._start_mxfp4_layerwise_test()
+        original = dict(layer.named_parameters())
+        for omit in (True, False):
+            worker.start_weight_update()
+            with (
+                patch.object(NzCastSpec, "cast", side_effect=RuntimeError("W13 cast failed")),
+                self.assertRaisesRegex(RuntimeError, "W13 cast failed"),
+            ):
+                worker.update_weights(weights)
+            worker.start_weight_update()
+            if omit:
+                with self.assertRaisesRegex(RuntimeError, "missing .* for local expert"):
+                    worker.finish_weight_update()
+                self.assertTrue(worker.has_incomplete_weight_update())
+            else:
+                worker.update_weights(weights)
+                worker.finish_weight_update()
+                self.assertFalse(worker.has_incomplete_weight_update())
+            for name, param in original.items():
+                self.assertIs(getattr(layer, name), param)
+                self.assertTrue(torch.all(param == (17 if omit else 93)))
+
+    def test_mxfp4_layerwise_retry_drops_partial_linear(self):
+        from vllm.config import set_current_vllm_config
+        from vllm.model_executor.model_loader.reload import record_metadata_for_reloading
+        from vllm.model_executor.model_loader.weight_utils import default_weight_loader
+
+        from vllm_ascend.quantization.method_adapters import AscendLinearMethod
+        from vllm_ascend.quantization.methods.w4a8 import w4a8_mxfp4
+
+        worker, _, weights = self._start_mxfp4_layerwise_test()
+        linear = worker.model_runner.model.proj = torch.nn.Module()
+        for name, width in (("weight", 32), ("weight_scale", 2)):
+            param = torch.nn.Parameter(torch.full((64, width), 17, dtype=torch.uint8), requires_grad=False)
+            param.weight_loader = default_weight_loader
+            linear.register_parameter(name, param)
+        scheme = object.__new__(w4a8_mxfp4.AscendW4A8MXFPDynamicLinearMethod)
+        scheme.group_size = 32
+        linear.quant_method = AscendLinearMethod(scheme)
+        record_metadata_for_reloading(linear)
+        with set_current_vllm_config(worker.vllm_config), patch.object(w4a8_mxfp4, "maybe_trans_nz", lambda w, **_: w):
+            linear.quant_method.process_weights_after_loading(linear)
+            worker.start_weight_update()
+            linear.weight.weight_loader(linear.weight, torch.full((64, 32), 55, dtype=torch.uint8))
+            with self.assertRaisesRegex(ValueError, "expected"):
+                worker.update_weights({"3.down_proj.weight": torch.zeros((64, 16), dtype=torch.uint8)})
+
+            worker.start_weight_update()
+            linear.weight.weight_loader(linear.weight, torch.full((64, 32), 93, dtype=torch.uint8))
+            self.assertTrue(linear.weight_scale.is_meta)
+            linear.weight_scale.weight_loader(linear.weight_scale, torch.full((64, 2), 93, dtype=torch.uint8))
+            worker.update_weights(weights)
+            worker.finish_weight_update()
+            self.assertTrue(torch.all(linear.weight == 93))
+            self.assertTrue(torch.all(linear.weight_scale == 93))
 
     @patch("vllm_ascend.worker.worker.get_ascend_config")
     def test_start_weight_update_rejects_reentry(self, mock_get_ascend_config):
