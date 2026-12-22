@@ -107,6 +107,17 @@ def startup_heartbeat(tag: str, interval: float = 15.0):
     """Log container memory while DPVllmRunner blocks waiting for workers."""
     stop = threading.Event()
     started = time.monotonic()
+    try:
+        import resource
+
+        core_limit = str(resource.getrlimit(resource.RLIMIT_CORE))
+    except Exception as exc:  # pragma: no cover - diagnostic only
+        core_limit = f"<{exc}>"
+    core_pattern = _read_text(Path("/proc/sys/kernel/core_pattern"), 256).strip()
+    print(
+        f"[diag:{tag}] cwd={os.getcwd()} core_pattern={core_pattern} core_limit={core_limit}",
+        flush=True,
+    )
 
     def _beat() -> None:
         beat = 0
@@ -136,6 +147,10 @@ def startup_heartbeat(tag: str, interval: float = 15.0):
                 for path in ("/tmp", "/__w", "/root/.cache", "/var"):
                     output = _run_command(["du", "-x", "-k", "-d1", path], timeout=10, max_lines=15)
                     print(f"[diag:{tag}] disk usage {path}:\n{output}", flush=True)
+                core_files = sorted(
+                    str(path) for base in (Path.cwd(), Path("/tmp")) for path in base.glob("core*") if path.is_file()
+                )
+                print(f"[diag:{tag}] core files={core_files or 'none'}", flush=True)
 
     thread = threading.Thread(target=_beat, name="startup-heartbeat", daemon=True)
     thread.start()
