@@ -1530,7 +1530,8 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             prefill_indices = conv_cache_indices = non_spec_indices
 
         clear_spec = self.use_full_cuda_graph and self.use_spec_decode and m.num_spec_decodes == 0
-        spec_state_reset_queued = False
+        spec_state_to_clear = self.spec_state_indices_tensor if clear_spec else None
+        spec_conv_to_clear = self._spec_conv_indices if clear_spec else None
         if (
             self.use_full_cuda_graph
             and m.num_prefills == 0
@@ -1582,21 +1583,20 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                         m.num_decode_tokens,
                         graph_rows,
                         NULL_BLOCK_ID,
-                        self.spec_state_indices_tensor if clear_spec else None,
+                        spec_state_to_clear,
                     )
                 )
-                spec_state_reset_queued = clear_spec
+                spec_state_to_clear = None
+                if spec_conv_to_clear is not None and conv_index_updates is not None:
+                    self._queue_spec_conv_indices(graph_state_updates, conv_index_updates, graph_rows)
+                    spec_conv_to_clear = None
                 non_spec_indices = self.non_spec_state_indices_tensor[:graph_rows]
             conv_cache_indices = non_spec_indices
-        if clear_spec:
-            # Prefill may have fewer live rows than the captured graph.
-            if not spec_state_reset_queued:
-                self.spec_state_indices_tensor[: m.gdn_graph_rows].fill_(PAD_SLOT_ID)
-            if self._spec_conv_indices is not None:
-                if spec_state_reset_queued and graph_state_updates is not None and conv_index_updates is not None:
-                    self._queue_spec_conv_indices(graph_state_updates, conv_index_updates, m.gdn_graph_rows)
-                else:
-                    self._spec_conv_indices[: m.gdn_graph_rows].fill_(PAD_SLOT_ID)
+        # Clear any buffers not handled by the batched updates.
+        if spec_state_to_clear is not None:
+            spec_state_to_clear[: m.gdn_graph_rows].fill_(PAD_SLOT_ID)
+        if spec_conv_to_clear is not None:
+            spec_conv_to_clear[: m.gdn_graph_rows].fill_(PAD_SLOT_ID)
         # A shallow copy preserves declared fields and dynamically attached
         # Ascend metadata (e.g. pcp_context, gdn_num_reqs) without the vars()
         # walk that dataclasses.replace() needs. Rebind only the group-local
@@ -1929,25 +1929,23 @@ class AscendGDNHostMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         return metadata
 
     def _requires_post_update_finalize(self, metadata: GDNAttentionMetadata) -> bool:
-        if self._conv_output_buffer is not None:
-            return True
+        has_output_buffer = self._conv_output_buffer is not None
         if self._spec_conv_indices is None:
-            return False
-        if metadata.num_prefills:
+            return has_output_buffer
+        if has_output_buffer or metadata.num_prefills:
             return True
-        if metadata.num_spec_decodes:
-            spec = metadata.spec_decode_metadata
-            if spec is None:
-                return True
+
+        spec = metadata.spec_decode_metadata
+        if spec is not None:
             indices = spec.spec_causal_conv1d.cache_indices
             # The queued view is already contiguous. Equivalent views can use the layout check below.
             if indices is self._spec_conv_indices_view:
                 return False
-        else:
-            decode = metadata.non_spec_decode_metadata
-            if decode is None:
-                return False
+        elif (decode := metadata.non_spec_decode_metadata) is not None:
             indices = decode.causal_conv1d.cache_indices
+        else:
+            return False
+
         return indices.ndim != 1 or not indices.is_contiguous()
 
     def update_block_table(
