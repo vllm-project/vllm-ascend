@@ -552,6 +552,13 @@ class NPUWorker(GPUWorker):
 
     def shutdown(self) -> None:
         model = getattr(getattr(self, "model_runner", None), "model", None)
+        # Retain the owner across failed cleanup even if the runner drops its model.
+        fused_moe_runtime = getattr(self, "_fused_moe_shutdown_runtime", None)
+        if fused_moe_runtime is None:
+            fused_moe_runtime = getattr(model, "_fused_moe_runtime", None)
+        if fused_moe_runtime is not None:
+            self._fused_moe_shutdown_runtime = fused_moe_runtime
+            fused_moe_runtime.begin_close()
         close_engram = getattr(model, "close_shared_engram", None)
         engram_error = None
         if callable(close_engram):
@@ -577,6 +584,9 @@ class NPUWorker(GPUWorker):
             shutdown_fn = getattr(model_runner, "shutdown", None)
             if callable(shutdown_fn):
                 shutdown_fn()
+        if fused_moe_runtime is not None:
+            fused_moe_runtime.close()
+            self._fused_moe_shutdown_runtime = None
         if not vllm_version_is("0.35.0"):
             # Release graphs before draining communicator cleanup, as in GPUWorker.
             if (sentinel := getattr(self, "worker_sentinel", None)) is not None:
@@ -1129,6 +1139,14 @@ class NPUWorker(GPUWorker):
             else:
                 with context:
                     self.model_runner.load_model()
+            from vllm_ascend.ops.fused_moe.moe_gmm_finalize_allreduce_adapter import (
+                initialize_gmm_finalize_allreduce,
+            )
+
+            allocated_before = torch.npu.memory_allocated(self.device)
+            initialize_gmm_finalize_allreduce(self.model_runner.get_model())
+            # Reserve persistent plans before sizing the KV cache.
+            self.model_runner.model_memory_usage += torch.npu.memory_allocated(self.device) - allocated_before
 
         if shared_expert_tp_enable():
             from vllm_ascend.ops.fused_moe.fused_moe import AscendMoERunner
