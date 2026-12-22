@@ -135,24 +135,59 @@ def test_upstream_recurrent_preserves_previous_checkpoint_for_shorter_verificati
     assert args["compute_gate"] and args["sigmoid_beta"] and args["lower_bound"] == -4.0
 
 
+# Sequence lengths that straddle the 32-token chunk boundary, so the chunk32
+# and the chunk64 partition are genuinely different:
+#   chunk64 -> (0, 0), (1, 0)
+#   chunk32 -> (0, 0), (0, 1), (1, 0)
+# A shorter input (e.g. 3 tokens) produces one chunk under both chunk sizes,
+# so it cannot tell the two descriptors apart.
+_CHUNK_TEST_CU_SEQLENS = (0, 40, 48)
+_CHUNK_TEST_CU_SEQLENS_COMPACT = (0, 40)
+_CHUNK_TEST_TOKENS = 48
+
+
+def _canonical_chunk_indices(cu_seqlens, chunk_size):
+    """Mirror the canonical chunk descriptor the FLA-NPU wrapper expects.
+
+    The upstream chunk32 path rebuilds this sequence-major (seq, local chunk)
+    list on every call and rejects a caller-supplied descriptor that differs
+    from it, so the vllm-ascend side has to hand over exactly this form.
+    """
+    indices = []
+    for seq in range(len(cu_seqlens) - 1):
+        length = cu_seqlens[seq + 1] - cu_seqlens[seq]
+        for local in range((length + chunk_size - 1) // chunk_size):
+            indices.extend((seq, local))
+    return tuple(indices)
+
+
 @pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("compact", [False, True])
 @pytest.mark.parametrize("chunk32", [False, True])
 def test_chunk_dispatch_and_preserves_vk_cache(monkeypatch, state_dtype, compact, chunk32):
-    q = torch.ones(1, 3, 1, 128, dtype=torch.bfloat16)
-    raw_beta = torch.zeros(1, 3, 1, dtype=torch.bfloat16)
+    q = torch.ones(1, _CHUNK_TEST_TOKENS, 1, 128, dtype=torch.bfloat16)
+    raw_beta = torch.zeros(1, _CHUNK_TEST_TOKENS, 1, dtype=torch.bfloat16)
     state = torch.arange(4 * 128 * 128, dtype=torch.float32).reshape(4, 1, 128, 128).to(state_dtype)
     saved = state.clone()
     indices = torch.tensor([3, 1], dtype=torch.int32)
     has_initial = torch.tensor([True, False])
     keep = torch.tensor([0]) if compact else None
+    cu_seqlens = _CHUNK_TEST_CU_SEQLENS_COMPACT if compact else _CHUNK_TEST_CU_SEQLENS
+    chunk64_indices = _canonical_chunk_indices(cu_seqlens, 64)
+    chunk32_indices = _canonical_chunk_indices(cu_seqlens, 32)
+    # Two identical tuple literals are interned by CPython, so an identity
+    # assertion over them would hold even when the wrong descriptor is
+    # selected. Guard the guard: the two descriptors must differ in value and
+    # in object identity.
+    assert chunk64_indices != chunk32_indices
     metadata = SimpleNamespace(
         keep_meta=keep,
-        cu_seqlens_host=(0, 3) if compact else (0, 1, 3),
+        cu_seqlens_host=cu_seqlens,
         cu_seqlens_kern=None,
-        chunk_indices_chunk64_host=(0, 0) if compact else (0, 0, 1, 0),
-        chunk_indices_chunk32_host=(0, 0) if compact else (0, 0, 1, 0),
+        chunk_indices_chunk64_host=chunk64_indices,
+        chunk_indices_chunk32_host=chunk32_indices,
     )
+    assert metadata.chunk_indices_chunk64_host is not metadata.chunk_indices_chunk32_host
     profile = MagicMock()
     profile.supports.return_value = chunk32
     monkeypatch.setattr(kda, "get_current_hardware_profile", MagicMock(return_value=profile))
@@ -163,6 +198,11 @@ def test_chunk_dispatch_and_preserves_vk_cache(monkeypatch, state_dtype, compact
         assert kwargs["cu_seqlens"] is metadata.cu_seqlens_host
         expected_indices = metadata.chunk_indices_chunk32_host if chunk32 else metadata.chunk_indices_chunk64_host
         assert kwargs["chunk_indices"] is expected_indices
+        assert kwargs["chunk_indices"] == expected_indices
+        # The upstream chunk32 wrapper regenerates the canonical descriptor and
+        # rejects anything else, so the descriptor handed over has to be the
+        # canonical one for the chunk size in use.
+        assert kwargs["chunk_indices"] == _canonical_chunk_indices(metadata.cu_seqlens_host, chunk_size)
         assert kwargs["initial_state"].dtype == torch.float32
         assert kwargs["use_qk_l2norm_in_kernel"] is True
         assert kwargs["use_beta_sigmoid_in_kernel"] is chunk32
