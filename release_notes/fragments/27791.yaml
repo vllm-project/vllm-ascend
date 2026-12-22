@@ -1,0 +1,7 @@
+pr: 27791
+entries:
+  - category: feature
+    text: >-
+      Hybrid models with GDN prefix caching and a sliding-window DFlash draft
+      can now reuse prompt prefixes on 64-token boundaries with
+      `--prefix-match-unit 64` at decode context parallel size 1.
