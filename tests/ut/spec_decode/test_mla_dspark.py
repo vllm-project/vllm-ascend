@@ -43,6 +43,7 @@ def make_query_metadata(query_lengths):
 
 def make_speculator():
     spec = AscendDSparkSpeculator.__new__(AscendDSparkSpeculator)
+    spec.model_state = SimpleNamespace(force_draft=False)
     spec.context_kv_only = False
     spec.dtype = torch.bfloat16
     spec.pcp_manager = None

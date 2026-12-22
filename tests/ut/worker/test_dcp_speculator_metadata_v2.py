@@ -76,7 +76,7 @@ def _speculator(monkeypatch, kind, architecture, width, padded, step, use_dcp=Tr
         spec._sparse_kv_offload_metadata = SimpleNamespace(build_kwargs=lambda *args: None)
         spec.model_state = object()
     else:
-        spec.model_state = SimpleNamespace(prepare_draft_inputs=lambda shared, groups: False)
+        spec.model_state = SimpleNamespace(force_draft=False, prepare_draft_inputs=lambda shared, groups: False)
     spec.attn_architecture = architecture
     spec.attn_backends = {"draft.layer": AscendMLABackend if architecture == "MLA" else AscendAttentionBackend}
     if kind in ("dspark", "dflash"):
@@ -562,6 +562,7 @@ def test_dspark_profile_without_attention_skips_cpu_lengths(monkeypatch):
     spec, _, _ = _speculator(monkeypatch, "dspark", "MLA", 3, 2, 3)
     spec.max_num_tokens = 12
     del spec.target_input_buffers
+    del spec.model_state
     sentinel = object()
     monkeypatch.setattr(pcp_utils, "get_pcp_group", lambda: SimpleNamespace(world_size=1))
     monkeypatch.setattr(DSparkSpeculator, "propose", lambda *args, **kwargs: sentinel)

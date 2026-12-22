@@ -44,6 +44,10 @@ def register_model():
         "vllm_ascend.models.hy_v4_flash.model:AscendHYV4FlashVLForConditionalGeneration",
     )
     ModelRegistry.register_model(
+        "Inkling2LoopForConditionalGeneration",
+        "vllm_ascend.models.inkling2.loop:AscendInkling2LoopForConditionalGeneration",
+    )
+    ModelRegistry.register_model(
         "Lfm2VlForConditionalGeneration",
         "vllm_ascend.models.lfm2_vl:AscendLfm2VLForConditionalGeneration",
     )
@@ -139,6 +143,8 @@ def register_model():
         "Qwen3OmniDSparkModel",
         "vllm_ascend.models.qwen3_dspark:AscendQwen3DSparkForCausalLM",
     )
+    for architecture in ("Qwen3XPressModel", "DFlashQwen3XPressModel"):
+        ModelRegistry.register_model(architecture, "vllm_ascend.models.qwen3_xpress:AscendQwen3XPressForCausalLM")
     ModelRegistry.register_model(
         "DFlash2DraftModel",
         "vllm_ascend.models.qwen3_dflash2:DFlash2Qwen3ForCausalLM",
