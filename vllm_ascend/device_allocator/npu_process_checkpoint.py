@@ -387,7 +387,6 @@ class NPUProcessCheckpoint:
             self._sizes = self._rpc(_index_weights)
             if self._snapshot is not None:
                 self._rpc(_checkpoint_weights, self._snapshot.name, True)
-                self._discard_backup()
             if self._failure_callback is not None:
                 self.pool.register_failure_callback(self._failure_callback)
         except BaseException:
@@ -503,11 +502,26 @@ class NPUProcessCheckpoint:
             )
             self._rpc(metadata)
             self._rpc("set_kv_cache_layout", *self._layout)
-        if not tags or "kv_cache" in tags:
-            self._rpc("determine_available_memory")
-            self._rpc("initialize_from_config", self._kv_configs)
-            self._rpc("compile_or_warm_up_model")
-            self._pending_kv = False
+        if tags and "kv_cache" not in tags:
+            self._discard_backup()
+            return
+
+        if self._snapshot is None:
+            self._initialize_kv()
+        else:
+            # _start_pool synchronized all ranks after restoring weights.
+            # Reclaiming a large tmpfs snapshot can take several seconds.
+            # Join even on KV failure before the executor can close the pool.
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                cleanup = pool.submit(self._discard_backup)
+                self._initialize_kv()
+                cleanup.result()
+        self._pending_kv = False
+
+    def _initialize_kv(self) -> None:
+        self._rpc("determine_available_memory")
+        self._rpc("initialize_from_config", self._kv_configs)
+        self._rpc("compile_or_warm_up_model")
 
     def close(self) -> None:
         if self._closed:

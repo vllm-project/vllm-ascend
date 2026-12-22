@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 from threading import Barrier, Event
 from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import MagicMock, patch
+from unittest.mock import DEFAULT, MagicMock, patch
 
 import torch
 
@@ -485,6 +485,63 @@ class TestCheckpointExecutor(TestCase):
         executor.shutdown()
         self.assertFalse(folder.exists())
         old.shutdown.assert_called_once()
+
+    def test_l1_reclaims_snapshot_during_kv_initialization(self):
+        executor, _, new = self.make_executor()
+        executor.sleep(1)
+        snapshot = executor._checkpoint._snapshot
+        folder = Path(snapshot.name)
+        cleanup = snapshot.cleanup
+        restored = Event()
+        overlap = Barrier(2, timeout=5)
+
+        def reclaim():
+            self.assertTrue(restored.is_set())
+            overlap.wait()
+            cleanup()
+
+        def rpc(method, **kwargs):
+            if method is storage._checkpoint_weights:
+                self.assertTrue(folder.exists())
+                restored.set()
+            elif method == "determine_available_memory":
+                overlap.wait()
+            return [64, 32]
+
+        new.collective_rpc.side_effect = rpc
+        with patch.object(snapshot, "cleanup", side_effect=reclaim):
+            executor.wake_up()
+        self.assertFalse(folder.exists())
+        self.assertIsNone(executor._checkpoint._snapshot)
+        self.assertFalse(executor.is_sleeping)
+
+    def test_l1_cleanup_failure_aborts_wake_and_retries_on_close(self):
+        executor, _, new = self.make_executor()
+        executor.sleep(1)
+        snapshot = executor._checkpoint._snapshot
+        error = OSError("snapshot cleanup failed")
+        with (
+            patch.object(snapshot, "cleanup", wraps=snapshot.cleanup, side_effect=[error, DEFAULT]),
+            self.assertRaisesRegex(OSError, "snapshot cleanup failed"),
+        ):
+            executor.wake_up()
+        self.assertTrue(executor.is_failed)
+        new.shutdown.assert_called_once()
+        self.assertFalse(Path(snapshot.name).exists())
+
+    def test_staged_l1_wake_releases_backup_before_kv(self):
+        executor, _, new = self.make_executor()
+        executor.sleep(1)
+        folder = Path(executor._checkpoint._snapshot.name)
+        executor.wake_up(["weights"])
+        self.assertFalse(folder.exists())
+        self.assertEqual(executor.sleeping_tags, {"kv_cache"})
+        new.collective_rpc.reset_mock()
+        executor.wake_up(["kv_cache"])
+        self.assertEqual(
+            [c.args[0] for c in new.collective_rpc.call_args_list],
+            ["determine_available_memory", "initialize_from_config", "compile_or_warm_up_model"],
+        )
 
     def test_staged_wake_does_not_schedule_before_kv_capture(self):
         executor, old, new = self.make_executor()
