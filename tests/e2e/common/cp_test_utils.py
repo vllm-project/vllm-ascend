@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from threading import Condition
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import regex as re
 import requests
@@ -14,7 +14,7 @@ from vllm import SamplingParams
 from vllm.inputs import TokensPrompt
 from vllm.v1.metrics.loggers import AggregateStatLoggerBase
 
-from tests.e2e.pull_request.kv_pool_watch import assert_hit_tokens, assert_no_hit, build_pool_prompts, snapshot_metrics
+from tests.e2e.pull_request.kv_pool_watch import assert_hit_tokens, assert_no_hit, snapshot_metrics
 
 if TYPE_CHECKING:
     from tests.e2e.conftest import VllmRunner
@@ -53,10 +53,28 @@ def run_cp_accuracy(
     return batch
 
 
+class CPWorker:
+    """Read the groups and KV layout selected by the live worker."""
+
+    model_runner: Any
+
+    def cp_topology(self) -> dict[str, list[int] | int]:
+        from vllm.distributed import get_dcp_group, get_pcp_group, get_tp_group
+
+        return {
+            "tp": get_tp_group().ranks,
+            "pcp": get_pcp_group().ranks,
+            "dcp": get_dcp_group().ranks,
+            "interleave": self.model_runner.vllm_config.parallel_config.cp_kv_cache_interleave_size,
+        }
+
+
 class _WorkloadStats(AggregateStatLoggerBase):
     """Observe only the functional batch, after the golden run warmed up the engine."""
 
-    def __init__(self, max_short: int, long_tokens: int) -> None:
+    def __init__(self, max_short: int, long_tokens: int, decode_query_len: int = 1) -> None:
+        assert decode_query_len > 0
+        self.decode_query_len = decode_query_len
         self.max_short = max_short
         self.long_tokens = long_tokens
         self.mixed = False
@@ -79,7 +97,10 @@ class _WorkloadStats(AggregateStatLoggerBase):
         if graph is not None:
             self.piecewise |= graph.runtime_mode == "PIECEWISE"
             self.padded_decode |= (
-                graph.runtime_mode == "FULL" and graph.num_unpadded_tokens == 3 and graph.num_paddings > 0
+                graph.runtime_mode == "FULL"
+                and getattr(graph, "is_decode", True)  # vLLM 0.35 does not report this flag.
+                and graph.num_unpadded_tokens == 3 * self.decode_query_len
+                and graph.num_paddings > 0
             )
 
 
@@ -88,9 +109,25 @@ class _CPWorkload:
         self.model = runner.model
         self.sampling = SamplingParams(temperature=0, max_tokens=8, ignore_eos=True)
         self.virtual_block_size = virtual_block_size
-        self.long, self.unrelated = build_pool_prompts(2085)
-        # The first 64 tokens give a near-tie at decode step 5 even without CP.
-        self.short, self.medium = self.long[:23], self.unrelated[1:65]
+        self.long = self._prompt(
+            "Each spring, melting snow feeds the river that runs through the valley. "
+            "The water spreads across the floodplain, leaving a thin layer of rich soil. "
+            "As the river recedes, farmers plant their fields and migrating birds return to the wetlands.",
+            2085,
+        )
+        self.unrelated = self._prompt(
+            "On clear nights, the astronomers open the dome and point the telescope at a nearby star. "
+            "They record its brightness every few minutes. A small, regular dip in the light curve "
+            "can reveal a planet passing in front of the star.",
+            len(self.long),
+        )
+        assert self.long[:virtual_block_size] != self.unrelated[:virtual_block_size]
+        self.short, self.medium = self.long[:23], self.unrelated[:64]
+
+    def _prompt(self, passage: str, length: int) -> list[int]:
+        ids = self.model.get_tokenizer().encode(passage + "\n\n", add_special_tokens=False)
+        assert ids, "Tokenizer returned an empty passage"
+        return (ids * (length // len(ids) + 1))[:length]
 
     def _generate(self, *prompts: list[int], cached: int = 0, salt: str = "workload") -> list[list[int]]:
         inputs = [TokensPrompt(prompt_token_ids=ids, cache_salt=salt) for ids in prompts]
@@ -104,8 +141,8 @@ class _CPWorkload:
             tokens.append(generated)
         return tokens
 
-    def check_mixed_scheduling(self, *, piecewise: bool) -> list[list[int]]:
-        stats = _WorkloadStats(max_short=len(self.medium), long_tokens=len(self.long))
+    def check_mixed_scheduling(self, *, piecewise: bool, decode_query_len: int) -> list[list[int]]:
+        stats = _WorkloadStats(len(self.medium), len(self.long), decode_query_len)
         loggers = self.model.llm_engine.logger_manager.stat_loggers
         loggers.append(stats)
         try:
@@ -122,8 +159,10 @@ class _CPWorkload:
         """Compare mixed and block-boundary batches with cold single requests."""
         block = self.virtual_block_size
         # Keep the first blocks distinct so each boundary request starts cold.
-        sizes = (block - 1, block, block + 1)
-        edges = [[100 + i, *self.long[1:size]] for i, size in enumerate(sizes)]
+        edges = [
+            self._prompt(f"{day} is market day in the village. Families bring fresh produce to the square.", size)
+            for day, size in zip(("Monday", "Friday", "Sunday"), (block - 1, block, block + 1), strict=True)
+        ]
         boundary = self._generate(*edges)
         short_out, medium_out, long_out = mixed
         prompts = [self.short, self.medium, *edges]
@@ -139,12 +178,18 @@ class _CPWorkload:
         model = self.model
         block = self.virtual_block_size
         aligned = len(self.long) // block * block
+        assert 0 < aligned <= len(self.long) - 2, f"Need a cached prefix and two tail tokens for {block=}"
         changed = self.long[:aligned] + self.unrelated[aligned:]
         changed_reference = self._generate(changed, salt="single")
+        # Each reference shares the same complete prefix and needs its own cold cache.
+        tails = [self.long[: aligned + n] for n in (1, 2)]
+        cold_tails = [self._generate(p, salt=f"cold-{len(p)}") for p in tails]
 
         before = snapshot_metrics(model)
         assert self._generate(self.long, cached=aligned) == long_reference
         assert self._generate(changed, cached=aligned) == changed_reference
+        for prompt, cold in zip(tails, cold_tails, strict=True):
+            assert self._generate(prompt, cached=aligned) == cold, f"APC mismatch at {len(prompt)} tokens"
         assert_no_hit(before, snapshot_metrics(model), tag="local APC")
 
         if use_pool:
@@ -161,10 +206,15 @@ class _CPWorkload:
         assert_no_hit(before, snapshot_metrics(model), tag="unrelated prefix")
 
 
-def run_cp_workload(runner: VllmRunner, *, virtual_block_size: int, use_pool: bool, piecewise: bool) -> None:
-    """Exercise mixed scheduling, virtual block boundaries and cache reuse on one engine."""
+def run_cp_workload(
+    runner: VllmRunner, *, virtual_block_size: int, use_pool: bool, piecewise: bool, decode_query_len: int = 1
+) -> None:
+    """Exercise mixed scheduling, block boundaries and cache reuse on one engine.
+
+    For speculative decoding, pass the per-request verification width including the bonus token.
+    """
     workload = _CPWorkload(runner, virtual_block_size)
-    mixed = workload.check_mixed_scheduling(piecewise=piecewise)
+    mixed = workload.check_mixed_scheduling(piecewise=piecewise, decode_query_len=decode_query_len)
     long_reference = workload.check_batch_consistency(mixed)
     workload.check_cache_reuse(long_reference, use_pool=use_pool)
 
@@ -195,11 +245,15 @@ class MooncakeReads:
         self.dcp_size = dcp_size
         self.interleave = interleave
         self._ranks: dict[str, set[int]] = {}
+        self._unparsed: str | None = None
         self._ready = Condition()
 
     def record(self, line: str) -> None:
         match = self._read.search(line)
         if not match:
+            if "KV cache transfer" in line:
+                with self._ready:
+                    self._unparsed = line.strip()[:300]
             return
         request_id, ranges, size, rank = match.groups()
         if int(ranges) > 0 and int(size) > 0:
@@ -231,7 +285,8 @@ class MooncakeReads:
         with self._ready:
             received = self._ranks.setdefault(request_id, set())
             assert expected and self._ready.wait_for(lambda: expected <= received, timeout), (
-                f"Missing Mooncake READ for {request_id}: {expected=}, {received=}"
+                f"Missing Mooncake READ for {request_id}: {expected=}, {received=}. "
+                f"Check INFO logging and the READ log format. Last unparsed transfer: {self._unparsed!r}"
             )
 
 

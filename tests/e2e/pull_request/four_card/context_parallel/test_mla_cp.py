@@ -26,7 +26,7 @@ import pytest
 from vllm.utils.network_utils import get_open_ports_list
 from vllm.v1.metrics.reader import Counter
 
-from tests.e2e.common.cp_test_utils import MooncakeReads, run_cp_accuracy, run_cp_pd, run_cp_workload
+from tests.e2e.common.cp_test_utils import CPWorker, MooncakeReads, run_cp_accuracy, run_cp_pd, run_cp_workload
 from tests.e2e.common.kv_pool.config import MemcacheKVPoolConfig
 from tests.e2e.common.multi_node.utils import get_available_port
 from tests.e2e.common.single_node.kv_pool_runtime import SingleNodeMemcacheManager
@@ -123,10 +123,8 @@ def test_mtp_mla_spec_decode_with_pcp() -> None:
         assert _counter_value(runner, drafts) > before, "No MTP drafts proposed during generation"
 
 
-class MLADCPWorker:
+class MLADCPWorker(CPWorker):
     """Inspect the MLA implementation selected on each worker."""
-
-    model_runner: Any
 
     def _mla_layers(self) -> list[Any]:
         config = self.model_runner.vllm_config
@@ -142,11 +140,12 @@ class MLADCPWorker:
     def check_dcp_q_replication(self) -> None:
         assert all(impl.dcp_q_replicate_enabled is True for impl in self._mla_layers())
 
-    def mla_dcp_ranks(self) -> list[int]:
-        layers = self._mla_layers()
-        ranks = layers[0].dcp_group.ranks
-        assert all(impl.dcp_group.ranks == ranks and not impl.dcp_q_replicate_enabled for impl in layers)
-        return ranks
+    def mla_cp_topology(self) -> dict[str, list[int] | int]:
+        groups = self.cp_topology()
+        for impl in self._mla_layers():
+            assert impl.dcp_group.ranks == groups["dcp"]
+            assert not impl.dcp_q_replicate_enabled
+        return groups
 
 
 @pytest.mark.e2e_model("deepseek-ai/DeepSeek-V2-Lite")
@@ -248,6 +247,7 @@ def _mla_pool(stack: ExitStack) -> dict:
 @wait_until_npu_memory_free(target_free_percentage=0.8)
 def test_mla_pcp_dcp(monkeypatch: pytest.MonkeyPatch, dcp: int, graph_mode: str, use_pool: bool) -> None:
     """M3 keeps TP-local heads, M4 gathers distinct heads across TP."""
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
     monkeypatch.delenv("VLLM_DCP_Q_REPLICATE", raising=False)
     piecewise = graph_mode == "FULL_AND_PIECEWISE"
     with ExitStack() as stack:
@@ -280,8 +280,12 @@ def test_mla_pcp_dcp(monkeypatch: pytest.MonkeyPatch, dcp: int, graph_mode: str,
                 },
             )
         )
-        groups = runner.model.collective_rpc("mla_dcp_ranks")
-        assert groups == ([[0, 2], [1, 3]] * 2 if dcp == 2 else [[0, 1, 2, 3]] * 4)
+        states = runner.model.collective_rpc("mla_cp_topology")
+        pcp_groups = [[0, 2], [1, 3]] * 2
+        assert [s["tp"] for s in states] == [[0, 1], [0, 1], [2, 3], [2, 3]]
+        assert [s["pcp"] for s in states] == pcp_groups
+        assert [s["dcp"] for s in states] == (pcp_groups if dcp == 2 else [[0, 1, 2, 3]] * 4)
+        assert all(s["interleave"] == MLA_BLOCK_SIZE for s in states)
         _check_mla_accuracy(runner)
         run_cp_workload(runner, virtual_block_size=MLA_BLOCK_SIZE * dcp, use_pool=use_pool, piecewise=piecewise)
 
