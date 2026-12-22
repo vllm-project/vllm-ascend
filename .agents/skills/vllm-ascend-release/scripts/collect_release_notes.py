@@ -12,12 +12,13 @@ Usage:
         --version v0.31.0 \
         --raw-commits output/v0.31.0/0-current-raw-commits.md \
         --output output/v0.31.0/1-fragments-draft.md \
-        [--archive]
+        [--archive] [--release-ref <tag-or-branch>]
 """
 
 import argparse
 import re
 import shutil
+import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -82,6 +83,57 @@ def resolve_default_fragments() -> str:
         return str(default)
     candidate = repo_root / default
     return str(candidate if candidate.is_dir() else default)
+
+
+def resolve_repo_root() -> Path:
+    """Resolve the repository root from this script's location, falling back to the cwd."""
+    try:
+        candidate = Path(__file__).resolve().parents[4]
+    except IndexError:
+        return Path.cwd()
+    return candidate if (candidate / ".git").exists() else Path.cwd()
+
+
+def find_merge_commit(repo_root: Path, pr: int) -> str | None:
+    """Find the PR's squash merge commit SHA in the local git history.
+
+    Matches subjects ending in (#<pr>) so that a "(from #<pr>)" reference inside a
+    cherry-pick subject does not count as the PR's own merge commit.
+    """
+    result = subprocess.run(
+        ["git", "-C", str(repo_root), "log", "--all", "--format=%H %s", f"--grep=(#{pr})$"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    for line in result.stdout.splitlines():
+        sha, _, subject = line.partition(" ")
+        if subject.rstrip().endswith(f"(#{pr})"):
+            return sha
+    return None
+
+
+def verify_release_containment(repo_root: Path, prs: set[int], release_ref: str) -> tuple[set[int], list[str]]:
+    """Check that every fragment PR's merge commit is contained in the release ref.
+
+    Returns the PRs not contained in the release (their fragments must not be archived
+    under this version, or the next release loses the entry) and lookup errors.
+    """
+    uncontained: set[int] = set()
+    errors: list[str] = []
+    for pr in sorted(prs):
+        sha = find_merge_commit(repo_root, pr)
+        if sha is None:
+            errors.append(f"#{pr}: merge commit not found in the local git history (fetch the default branch first)")
+            continue
+        contained = subprocess.run(
+            ["git", "-C", str(repo_root), "merge-base", "--is-ancestor", sha, release_ref],
+            capture_output=True,
+            check=False,
+        )
+        if contained.returncode != 0:
+            uncontained.add(pr)
+    return uncontained, errors
 
 
 def parse_fragment(path: Path, errors: list[str]) -> list[Entry]:
@@ -350,6 +402,7 @@ def render_draft(
 
 
 def main():
+    """Parse arguments, aggregate fragments into a draft, run audits, and optionally archive."""
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--version", required=True, help="Release version, e.g. v0.31.0")
     parser.add_argument(
@@ -377,10 +430,23 @@ def main():
         "--archive-dir",
         help="Root directory for archived fragments (default: <fragments parent>/archive)",
     )
+    parser.add_argument(
+        "--release-ref",
+        help="Git ref (tag, branch, or commit) this release ships from; verify every fragment "
+        "PR's merge commit is contained in it before archiving",
+    )
+    parser.add_argument(
+        "--allow-uncontained",
+        action="store_true",
+        help="Proceed with --archive even when fragment PRs are not contained in --release-ref",
+    )
     args = parser.parse_args()
 
     if args.archive_dir and not args.archive:
         parser.error("--archive-dir requires --archive")
+
+    if args.allow_uncontained and not args.release_ref:
+        parser.error("--allow-uncontained requires --release-ref")
 
     if "/" in args.version or "\\" in args.version or args.version.startswith("."):
         parser.error("--version must be a plain version string like v0.31.0 (it is used as a directory name)")
@@ -412,6 +478,27 @@ def main():
         print("  Warning: no fragments found. Did the contributors forget, or is the path wrong?")
 
     merged = merge_entries(entries)
+
+    uncontained: set[int] = set()
+    if args.release_ref:
+        fragment_prs = {entry.pr for entry in entries}
+        uncontained, lookup_errors = verify_release_containment(resolve_repo_root(), fragment_prs, args.release_ref)
+        for error in lookup_errors:
+            print(f"Warning: {error}", file=sys.stderr)
+        if uncontained:
+            listing = ", ".join(f"#{pr}" for pr in sorted(uncontained))
+            print(
+                f"Error: {len(uncontained)} fragment PR(s) are not contained in {args.release_ref}: {listing}.",
+                file=sys.stderr,
+            )
+            print(
+                "Their changes do not ship in this release; archiving their fragments under this version"
+                " would lose the entries from the next release's notes. Move these fragments back to"
+                " release_notes/fragments/, or re-run with --allow-uncontained to archive anyway.",
+                file=sys.stderr,
+            )
+            if not args.allow_uncontained:
+                return 1
 
     audit_result = None
     if raw_commits is not None:

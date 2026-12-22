@@ -517,12 +517,18 @@ git checkout -b release/${VERSION}
 # ...
 
 # Archive the consumed fragments (moves them to release_notes/archive/${VERSION}/,
-# fragments are never deleted: they are the raw material of the release notes)
+# fragments are never deleted: they are the raw material of the release notes).
+# ${RELEASE_REF} is the branch or commit the release ships from (e.g. releases/v0.35.0rc):
+# the containment check verifies every fragment PR's merge commit is part of the release,
+# so a fragment for a change that merged to main after the branch cut is not archived
+# under this version (it would be lost from the next release's notes). Use
+# --allow-uncontained only as a conscious, documented exception.
 uv run python scripts/collect_release_notes.py \
   --version ${VERSION} \
   --raw-commits output/${VERSION}/0-current-raw-commits.md \
   --output output/${VERSION}/1-fragments-draft.md \
-  --archive
+  --archive \
+  --release-ref ${RELEASE_REF}
 
 # Create PR
 gh pr create --repo vllm-project/vllm-ascend \
@@ -780,6 +786,8 @@ draft, and audits raw commits for missing fragments.
 - `--output`: Output file for the aggregated draft (required)
 - `--archive`: Move the fragment files to `<archive-dir>/<version>/` after a successful run (used when preparing the release PR)
 - `--archive-dir`: Root directory for archived fragments (default: `archive/` next to the fragments directory, i.e. release_notes/archive)
+- `--release-ref`: Git ref (tag, branch, or commit) the release ships from; verifies every fragment PR's merge commit is contained in it and refuses to run when one is not (guards against archiving a fragment for a change that missed the release branch)
+- `--allow-uncontained`: Override the containment refusal; use only as a conscious exception
 
 **Output:** Draft markdown grouped by release notes sections, with:
 - Highlights candidates (`highlight: true` entries)
