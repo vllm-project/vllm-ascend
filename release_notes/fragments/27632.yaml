@@ -1,0 +1,13 @@
+pr: 27632
+entries:
+  - category: bugfix
+    text: >-
+      Fixed pipeline-parallel layerwise KV offload startup failures and
+      cross-stage buffer reuse detection with MemCache and Mooncake Store when
+      a pipeline stage has no layers in a hybrid cache group or only later
+      stages share buffers.
+  - category: bugfix
+    text: >-
+      Repeated prompts can reuse cached prefixes with Mooncake Store when
+      pipeline parallelism and layerwise KV offload are enabled and the
+      resolved Mamba block size differs from the initial setting.
