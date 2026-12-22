@@ -1,4 +1,0 @@
-features:
-  - |
-    Support matching-TP multi-KV-head HiSparse PD Pull and Push at the cache transfer boundary.
-    BF16 multi-head MemFabric producers with explicit --kv-cache-dtype bfloat16 and PCP=DCP=1 now select BLHNC automatically without a VLLM_KV_CACHE_LAYOUT export; incompatible resolved layouts fail before registration.
