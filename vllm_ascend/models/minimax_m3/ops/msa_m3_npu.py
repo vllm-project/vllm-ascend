@@ -340,7 +340,7 @@ def _run_generic_block_sparse_attention(
     from cann_ops_transformer.ops import generic_block_sparse_attention
 
     # Only model paths with layer-independent counts opt in: uniform decode
-    # and native FP8 prefill with fused IndexScore. Each cache belongs to one
+    # and FP8 or INT8 prefill with fused IndexScore. Each cache belongs to one
     # batch with fixed sequence lengths and query offsets.
     reuse_metadata = (
         gbsa_metadata_cache is not None
