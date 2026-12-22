@@ -221,6 +221,12 @@ class AclGraphSleepWakeupManager:
             return
         model_runner = self._model_runner_getter()
         try:
+            if not self._cleanup_done:
+                # A previous sleep() failed partway through graph teardown;
+                # finish the cleanup before capturing again.
+                self.reset_graph()
+                self.reset_graph_manager(model_runner)
+                self._cleanup_done = True
             with set_current_vllm_config(self.vllm_config):
                 model_runner.capture_model()
         except Exception:

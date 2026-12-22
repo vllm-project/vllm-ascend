@@ -650,3 +650,23 @@ def test_kv_only_wakeup_still_restores_hccl():
     manager.acl_graph.wakeup.assert_called_once_with(["kv_cache"])
     manager.hccl.release_lifecycle_anchor.assert_not_called()
     assert manager._asleep is True
+
+
+def test_acl_graph_wakeup_finishes_partial_cleanup_before_capture():
+    model_runner = MagicMock()
+    manager = AclGraphSleepWakeupManager(MagicMock(), lambda: model_runner)
+    manager._needs_recapture = True
+    manager._cleanup_done = False
+    manager.reset_graph = MagicMock()
+    manager.reset_graph_manager = MagicMock()
+
+    with patch(
+        "vllm_ascend.device_allocator.sleep_mem_optimized.set_current_vllm_config",
+        return_value=nullcontext(),
+    ):
+        manager.wakeup(tags=None)
+
+    manager.reset_graph.assert_called_once_with()
+    manager.reset_graph_manager.assert_called_once_with(model_runner)
+    model_runner.capture_model.assert_called_once_with()
+    assert manager._needs_recapture is False
