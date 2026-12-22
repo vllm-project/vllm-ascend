@@ -67,6 +67,8 @@ def fused_gdn_gating_patch(
     beta: float = 1.0,
     threshold: float = 20.0,
     output_raw_beta: bool = False,
+    *,
+    workspace: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     batch, num_heads = a.shape
     seq_len = 1
@@ -81,8 +83,21 @@ def fused_gdn_gating_patch(
     ROW_ITER = triton.cdiv(row_per_core, BLK_BATCHES)
 
     output_shape = (1, batch, num_heads)
-    g = torch.empty(output_shape, dtype=torch.float32, device=a.device)
-    beta_output = torch.empty(output_shape, dtype=b.dtype, device=b.device)
+    # The kernel overwrites both outputs, including the raw-beta variant.
+    if (
+        workspace is not None
+        and workspace[0].shape == workspace[1].shape == output_shape
+        and workspace[0].dtype == torch.float32
+        and workspace[1].dtype == b.dtype
+        and workspace[0].device == a.device
+        and workspace[1].device == b.device
+        and workspace[0].is_contiguous()
+        and workspace[1].is_contiguous()
+    ):
+        g, beta_output = workspace
+    else:
+        g = torch.empty(output_shape, dtype=torch.float32, device=a.device)
+        beta_output = torch.empty(output_shape, dtype=b.dtype, device=b.device)
 
     grid = (progs, seq_len)
     fused_gdn_gating_kernel[grid](

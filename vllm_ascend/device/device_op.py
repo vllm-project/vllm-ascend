@@ -55,6 +55,16 @@ else:
     triton_q_rms = None  # type: ignore
 
 
+def _fla_qkv_layout(q, k, v, head_first):
+    """Use BNSD views where possible, packing sliced BSND inputs otherwise."""
+    if head_first:
+        return q, k, v, "BNSD"
+    views = tuple(x.transpose(1, 2) for x in (q, k, v))
+    if all(x.is_contiguous() for x in views):
+        return *views, "BNSD"
+    return q.contiguous(), k.contiguous(), v.contiguous(), "BSND"
+
+
 class BaseDeviceAdaptor:
     native_dcp_indexer = False
 
@@ -1025,17 +1035,13 @@ class BaseDeviceAdaptor:
         scale: float,
         prebuilt_meta,
         fused_fwd,
+        *,
+        head_first: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run the A2/A3 Phase6 FLA NPU GDN prefill kernel."""
         # l2norm is done inside the kernel (use_qk_l2norm_in_kernel=True),
         # so the external l2norm_fwd calls are removed.
-        head_first_qkv = tuple(x.transpose(1, 2) for x in (q, k, v))
-        if all(x.is_contiguous() for x in head_first_qkv):
-            q, k, v = head_first_qkv
-            layout = "BNSD"
-        else:
-            q, k, v = (x.contiguous() for x in (q, k, v))
-            layout = "BSND"
+        q, k, v, layout = _fla_qkv_layout(q, k, v, head_first)
         g = g.to(torch.float32).contiguous()
         # fused_gdn_gating already emits sigmoid(beta), so beta is forwarded
         # as-is and the kernel must not apply the sigmoid a second time.
@@ -1083,6 +1089,8 @@ class BaseDeviceAdaptor:
         b: torch.Tensor,
         dt_bias: torch.Tensor,
         output_raw_beta: bool = False,
+        *,
+        workspace: tuple[torch.Tensor, torch.Tensor] | None = None,
     ):
         return fused_gdn_gating_patch(
             A_log,
@@ -1090,6 +1098,7 @@ class BaseDeviceAdaptor:
             b,
             dt_bias,
             output_raw_beta=output_raw_beta,
+            workspace=workspace,
         )
 
     @staticmethod
@@ -2094,6 +2103,8 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         scale: float,
         prebuilt_meta,
         fused_fwd,
+        *,
+        head_first: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run the A5 arch35 FLA NPU GDN prefill kernel."""
         use_chunk32 = get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_PREFILL_CHUNK32)
@@ -2101,13 +2112,7 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         # its contiguous BNSD storage instead of copying all three tensors.
         # A token slice in a mixed batch may break contiguity; retain BSND
         # packing for that case. Gates and output remain sequence-major.
-        head_first_qkv = tuple(x.transpose(1, 2) for x in (q, k, v))
-        if all(x.is_contiguous() for x in head_first_qkv):
-            q, k, v = head_first_qkv
-            layout = "BNSD"
-        else:
-            q, k, v = (x.contiguous() for x in (q, k, v))
-            layout = "BSND"
+        q, k, v, layout = _fla_qkv_layout(q, k, v, head_first)
         g = g.to(torch.float32).contiguous()
         beta = beta.to(v.dtype).contiguous()
         initial_state = initial_state.contiguous()
@@ -2162,6 +2167,8 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         b: torch.Tensor,
         dt_bias: torch.Tensor,
         output_raw_beta: bool = False,
+        *,
+        workspace: tuple[torch.Tensor, torch.Tensor] | None = None,
     ):
         return fused_gdn_gating_patch(
             A_log,
@@ -2169,6 +2176,7 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
             b,
             dt_bias,
             output_raw_beta=output_raw_beta,
+            workspace=workspace,
         )
 
     @staticmethod

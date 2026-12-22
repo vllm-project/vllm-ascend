@@ -2,6 +2,7 @@
 
 import sys
 from contextlib import ExitStack
+from dataclasses import replace
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -14,7 +15,9 @@ from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm_ascend.attention.gdn import (
     AscendGatedDeltaNetAttention,
     _get_fla_gdn_prefill_op,
+    _mixed_batch_views,
     _pack_conv_weights,
+    _split_head_first_conv_output,
     initialize_packed_conv_weight,
 )
 from vllm_ascend.attention.gdn_attn_builder import (
@@ -24,6 +27,7 @@ from vllm_ascend.attention.gdn_attn_builder import (
     GDNSpecCausalConv1dMetadata,
     GDNSpecDecodeMetadata,
 )
+from vllm_ascend.device.device_op import _fla_qkv_layout
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.ops.triton.mamba import causal_conv1d
@@ -115,6 +119,7 @@ def test_chunk32_raw_beta_routing(batch_kind, backend):
         gate_b,
         dt_bias,
         output_raw_beta=False,
+        workspace=None,
     ):
         assert dt_bias is layer.dt_bias
         gate_g = -A_log.exp() * torch.nn.functional.softplus(gate_a.float() + dt_bias)
@@ -161,7 +166,7 @@ def test_chunk32_raw_beta_routing(batch_kind, backend):
             "causal_conv1d_fn": {"side_effect": lambda x, *args, **kw: x.clone()},
             "causal_conv1d_update": {"side_effect": lambda x, *args, **kw: x.clone()},
             "l2norm_fwd": {"side_effect": lambda x: x},
-            "gather_ssm_states": {"side_effect": lambda state, indices, *args: state[indices].clone()},
+            "gather_ssm_states": {"side_effect": lambda state, indices, *args, **kwargs: state[indices].clone()},
             "scatter_ssm_states_": {},
             "clear_ssm_states": {},
             "wait_for_kv_layer_from_connector": {},
@@ -991,3 +996,92 @@ def test_recurrent_gate_bias_refresh_preserves_loaded_values_and_storage():
     assert layer._recurrent_dt_bias_fp32.data_ptr() == ptr
     torch.testing.assert_close(layer._recurrent_dt_bias_fp32, layer.dt_bias.float(), rtol=0, atol=0)
     assert "_recurrent_dt_bias_fp32" not in layer.state_dict()
+
+
+def test_mixed_views_reused_only_within_one_cache_group():
+    metadata = _make_mixed_metadata()
+    prefill = metadata.non_spec_prefill_metadata
+    conv = prefill.causal_conv1d
+    conv.cache_indices = torch.tensor([[3, 4], [7, 8]])
+    first = _mixed_batch_views(metadata)
+    assert first is _mixed_batch_views(metadata)
+    assert first.prefill_starts is metadata.prefill_query_start_loc
+    assert first.prefill_indices.tolist() == [7]
+    assert first.decode_starts.tolist() == [0, 1]
+    assert first.recurrent_indices.tolist() == [0]
+    first.initial_state = torch.ones(1, 2)
+
+    # Same shape, different block table. Convolution keeps an empty row.
+    metadata.non_spec_prefill_metadata = replace(
+        prefill,
+        causal_conv1d=replace(
+            conv,
+            cache_indices=torch.tensor([1, 5, 6]),
+            query_start_loc=torch.tensor([0, 1, 1, 3]),
+            initial_state_mode=None,
+        ),
+    )
+    metadata.non_spec_state_indices_tensor = torch.tensor([9, 5])
+    second = _mixed_batch_views(metadata)
+    assert second.recurrent_indices.tolist() == [9]
+    assert second.prefill_indices.tolist() == [5, 6]
+    assert second.prefill_starts.tolist() == [0, 0, 2]
+    assert second.prefill_init is None
+    assert second.initial_state is None
+
+
+@pytest.mark.parametrize("tokens", [1, 7])
+def test_mixed_head_first_matches_sequence_major_views(tokens):
+    # Nonzero storage offset and unequal key/value head counts.
+    conv = torch.arange(9 * tokens * 16).reshape(9, tokens, 16)[1:]
+    direct = _split_head_first_conv_output(conv, 2, 4, head_first=True)
+    original = _split_head_first_conv_output(conv, 2, 4)
+    q, k, v, layout = _fla_qkv_layout(*direct, head_first=True)
+    assert layout == "BNSD"
+    for actual, reference in zip((q, k, v), original):
+        assert actual.is_contiguous()
+        assert actual.data_ptr() == reference.data_ptr()
+        torch.testing.assert_close(actual.transpose(1, 2), reference)
+
+
+def test_mixed_state_workspace_overwrites_missing_rows_and_rejects_stale_shape():
+    from vllm_ascend.ops.triton.mamba import state_index
+
+    state = torch.arange(12).reshape(3, 4).float()
+    rows = torch.tensor([2, 0])
+    has = torch.tensor([True, False])
+
+    def gather(src, idx, valid, dst, *args, **kwargs):
+        dst.copy_(src[idx] * valid[:, None])
+
+    with patch.object(state_index, "_gather_ssm_states_kernel", {(1, 2): gather}):
+        work = state_index.gather_ssm_states(state, rows, has)
+        result = state_index.gather_ssm_states(state + 1, rows, ~has, workspace=work)
+        assert result is work
+        torch.testing.assert_close(result, torch.stack((torch.zeros(4), state[0] + 1)))
+        resized = state_index.gather_ssm_states(state[:, :2], rows, has, workspace=work)
+        assert resized is not work
+        torch.testing.assert_close(resized, torch.stack((state[2, :2], torch.zeros(2))))
+
+
+def test_mixed_gate_workspace_refreshes_both_outputs():
+    import vllm_ascend.ops.triton.fused_gdn_gating as gating
+
+    def launch(gate, beta, log, a, b, *args, **kwargs):
+        gate.copy_(a)
+        beta.copy_(b)
+
+    a = torch.randn(3, 8, dtype=torch.bfloat16)
+    b = torch.randn_like(a)
+    log = torch.ones(8)
+    with (
+        patch.object(gating, "get_vectorcore_num", return_value=1),
+        patch.object(gating, "fused_gdn_gating_kernel", {(1, 1): launch}),
+    ):
+        work = gating.fused_gdn_gating_patch(log, a, b, log, output_raw_beta=True)
+        gate, beta = gating.fused_gdn_gating_patch(log, -a, -b, log, output_raw_beta=True, workspace=work)
+        assert gate is work[0] and beta is work[1]
+        torch.testing.assert_close(gate, -a.float().unsqueeze(0))
+        torch.testing.assert_close(beta, -b.unsqueeze(0))
+        _, changed = gating.fused_gdn_gating_patch(log, a, b.float(), log, workspace=work)
+        assert changed.dtype == torch.float32

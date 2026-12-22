@@ -1,0 +1,8 @@
+pr: 26987
+entries:
+  - category: performance
+    text: >-
+      Gated DeltaNet models such as Qwen3.6 now reuse request indices and
+      avoid redundant QKV layout conversions when prefill and decode share
+      a batch on Ascend. On A5, native chunk32 prefill also reuses temporary
+      storage across layers to reduce allocations.
