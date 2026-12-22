@@ -89,6 +89,66 @@ def _qsa_sigmoid_mul_fake(output: torch.Tensor, gate: torch.Tensor, num_actual_t
     return None
 
 
+@triton.jit(do_not_specialize=["num_actual_tokens", "total_rows"])
+def _qsa_masked_sigmoid_mul_out_kernel(
+    src_ptr,
+    gate_ptr,
+    visible_ptr,
+    output_ptr,
+    src_row_stride,
+    gate_row_stride,
+    visible_stride,
+    output_row_stride,
+    width,
+    total_rows,
+    num_actual_tokens,
+    BLOCK_SIZE: tl.constexpr,
+):
+    row = tl.program_id(0)
+    cols = tl.arange(0, BLOCK_SIZE)
+    cmask = cols < width
+    live = row < num_actual_tokens
+    vis = tl.load(visible_ptr + row * visible_stride, mask=live, other=False).to(tl.int1)
+    active = live & vis
+    vals = tl.load(src_ptr + row.to(tl.int64) * src_row_stride + cols, mask=cmask & active, other=0.0).to(tl.float32)
+    gates = tl.load(gate_ptr + row.to(tl.int64) * gate_row_stride + cols, mask=cmask & active, other=0.0).to(tl.float32)
+    res = tl.where(active, vals * tl.sigmoid(gates), 0.0)
+    tl.store(output_ptr + row.to(tl.int64) * output_row_stride + cols, res, mask=cmask & (row < total_rows))
+
+
+def qsa_masked_sigmoid_mul_out(
+    src: torch.Tensor,
+    gate: torch.Tensor,
+    visible_mask: torch.Tensor,
+    output: torch.Tensor,
+    num_actual_tokens: int,
+) -> None:
+    """Fuse zero-fill, visibility masking, and output sigmoid gating in one launch."""
+    total_rows = output.shape[0]
+    width = output[0].numel() if total_rows > 0 else 0
+    if total_rows == 0 or width == 0 or width > _MAX_TILE_ELEMENTS:
+        return
+    flat_src = src.view(src.shape[0], width)
+    flat_gate = gate.view(gate.shape[0], width)
+    flat_out = output.view(total_rows, width)
+    flat_vis = visible_mask.view(-1)
+    _qsa_masked_sigmoid_mul_out_kernel[(total_rows,)](
+        flat_src,
+        flat_gate,
+        flat_vis,
+        flat_out,
+        flat_src.stride(0),
+        flat_gate.stride(0),
+        flat_vis.stride(0),
+        flat_out.stride(0),
+        width,
+        total_rows,
+        num_actual_tokens,
+        BLOCK_SIZE=triton.next_power_of_2(width),
+        num_warps=8,
+    )
+
+
 direct_register_custom_op(
     op_name="qwen4_exp_ascend_qsa_sigmoid_mul_",
     op_func=qsa_sigmoid_mul_,
@@ -97,4 +157,4 @@ direct_register_custom_op(
     dispatch_key="PrivateUse1",
 )
 
-__all__ = ["qsa_sigmoid_mul_"]
+__all__ = ["qsa_masked_sigmoid_mul_out", "qsa_sigmoid_mul_"]

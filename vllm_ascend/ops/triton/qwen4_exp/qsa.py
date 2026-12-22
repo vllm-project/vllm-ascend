@@ -480,15 +480,20 @@ def _pack_qsa_group_indices_and_store_c8_kv_kernel(
     stride_output_row,
     stride_output_column,
     stride_key_row,
+    stride_key_head,
     stride_key_dim,
     stride_value_row,
+    stride_value_head,
     stride_value_dim,
     stride_kc_page,
     stride_kc_token,
+    stride_kc_head,
     stride_vc_page,
     stride_vc_token,
+    stride_vc_head,
     stride_ks_page,
     stride_ks_token,
+    stride_ks_head,
     rows,
     num_store_rows,
     num_requests,
@@ -497,6 +502,7 @@ def _pack_qsa_group_indices_and_store_c8_kv_kernel(
     BLOCK_TOPK: tl.constexpr,
     COMPRESS_RATIO: tl.constexpr,
     TAIL_BLOCK: tl.constexpr,
+    HEADS: tl.constexpr,
     KV_WIDTH: tl.constexpr,
     KV_BLOCK: tl.constexpr,
     QUANT_MAX: tl.constexpr,
@@ -547,20 +553,33 @@ def _pack_qsa_group_indices_and_store_c8_kv_kernel(
         token = slot % PAGE_SIZE
         dim = tl.arange(0, KV_BLOCK)
         dmask = dim < KV_WIDTH
-        k_val = tl.load(
-            key_ptr + row.to(tl.int64) * stride_key_row + dim * stride_key_dim, mask=dmask, other=0.0
-        ).to(tl.float32)
-        k_sc = tl.maximum(tl.div_rn(tl.max(tl.abs(k_val), 0), QUANT_MAX), SCALE_MIN)
-        k_q = tl.minimum(tl.maximum(round_c8_symmetric(k_val, k_sc), -QUANT_MAX), QUANT_MAX).to(tl.int8)
-        tl.store(key_cache_ptr + page * stride_kc_page + token * stride_kc_token + dim, k_q, mask=dmask)
-        tl.store(key_scales_ptr + page * stride_ks_page + token * stride_ks_token, k_sc)
-        v_val = tl.load(
-            value_ptr + row.to(tl.int64) * stride_value_row + dim * stride_value_dim, mask=dmask, other=0.0
-        ).to(tl.float32)
-        vs_row = tl.load(v_scale_ptr + dim, mask=dmask, other=1.0)
-        v_q = tl.extra.cann.libdevice.nearbyint(tl.div_rn(v_val, vs_row))
-        v_q = tl.minimum(tl.maximum(v_q, -128.0), QUANT_MAX).to(tl.int8)
-        tl.store(value_cache_ptr + page * stride_vc_page + token * stride_vc_token + dim, v_q, mask=dmask)
+        for head in tl.static_range(HEADS):
+            k_val = tl.load(
+                key_ptr + row.to(tl.int64) * stride_key_row + head * stride_key_head + dim * stride_key_dim,
+                mask=dmask,
+                other=0.0,
+            ).to(tl.float32)
+            k_sc = tl.maximum(tl.div_rn(tl.max(tl.abs(k_val), 0), QUANT_MAX), SCALE_MIN)
+            k_q = tl.minimum(tl.maximum(round_c8_symmetric(k_val, k_sc), -QUANT_MAX), QUANT_MAX).to(tl.int8)
+            tl.store(
+                key_cache_ptr + page * stride_kc_page + token * stride_kc_token + head * stride_kc_head + dim,
+                k_q,
+                mask=dmask,
+            )
+            tl.store(key_scales_ptr + page * stride_ks_page + token * stride_ks_token + head * stride_ks_head, k_sc)
+            v_val = tl.load(
+                value_ptr + row.to(tl.int64) * stride_value_row + head * stride_value_head + dim * stride_value_dim,
+                mask=dmask,
+                other=0.0,
+            ).to(tl.float32)
+            vs_row = tl.load(v_scale_ptr + head * KV_WIDTH + dim, mask=dmask, other=1.0)
+            v_q = tl.extra.cann.libdevice.nearbyint(tl.div_rn(v_val, vs_row))
+            v_q = tl.minimum(tl.maximum(v_q, -128.0), QUANT_MAX).to(tl.int8)
+            tl.store(
+                value_cache_ptr + page * stride_vc_page + token * stride_vc_token + head * stride_vc_head + dim,
+                v_q,
+                mask=dmask,
+            )
 
 
 def pack_qsa_group_indices_npu(
@@ -618,20 +637,29 @@ def pack_qsa_group_indices_npu(
     if fused_kv:
         assert key is not None and value is not None
         assert key_cache is not None and value_cache is not None and slot_mapping is not None
-        if key.ndim == 3:
-            if key.shape[1] != 1 or value.shape[1] != 1:
-                raise ValueError("QSA fused K/V rows require one local KV head")
-            key = key[:, 0]
-            value = value[:, 0]
-        if key.ndim != 2 or value.shape != key.shape:
-            raise ValueError("QSA fused K/V rows must have matching two-dimensional shapes")
-        if key_cache.ndim != 4 or value_cache.shape != key_cache.shape or key_cache.shape[2] != 1:
-            raise ValueError("QSA fused K/V caches must have matching singleton-head layouts")
         if key_scale_cache is not None and v_scale is not None:
+            kc_view = key_cache
+            vc_view = value_cache
+            heads, kv_layout = resolve_qsa_kv_layout(kc_view)
+            if kv_layout == "PA_BNBD":
+                kc_view = kc_view.transpose(1, 2)
+                vc_view = vc_view.transpose(1, 2)
+            dim = kc_view.shape[-1]
+            if key.ndim == 2:
+                if key.shape[1] != heads * dim or value.shape != key.shape:
+                    raise ValueError("QSA fused INT8 C8 K/V rows do not match cache head*dim width")
+                key_3d = key.view(key.shape[0], heads, dim)
+                val_3d = value.view(value.shape[0], heads, dim)
+            elif key.ndim == 3 and key.shape[1:] == (heads, dim) and value.shape == key.shape:
+                key_3d, val_3d = key, value
+            else:
+                raise ValueError("QSA fused INT8 C8 K/V rows have incompatible 3D shape")
             if (
-                key_cache.dtype != torch.int8
-                or value_cache.dtype != torch.int8
-                or key.shape[1] != key_cache.shape[3]
+                kc_view.dtype != torch.int8
+                or vc_view.dtype != torch.int8
+                or vc_view.shape != kc_view.shape
+                or kc_view.stride(-1) != 1
+                or vc_view.stride(-1) != 1
                 or source_row_map is not None
                 or block_topk <= 0
                 or (block_topk & (block_topk - 1)) != 0
@@ -641,14 +669,14 @@ def pack_qsa_group_indices_npu(
             slots = slot_mapping.reshape(-1)
             if slots.stride(0) != 1:
                 raise ValueError("QSA cache stores require contiguous flattened slot mappings")
-            ks_view = (
+            ks_raw = (
                 key_scale_cache.squeeze(-1)
                 if key_scale_cache.ndim == 4 and key_scale_cache.shape[-1] == 1
                 else key_scale_cache
             )
-            if ks_view.ndim == 3 and ks_view.shape[1] == 1:
-                ks_view = ks_view.transpose(1, 2)
-            num_updates = min(slots.shape[0], key.shape[0], value.shape[0])
+            ks_view = ks_raw.transpose(1, 2)
+            vs_flat = v_scale.reshape(-1)
+            num_updates = min(slots.shape[0], key_3d.shape[0], val_3d.shape[0])
             launch_rows = max(block_indices.shape[0], num_updates)
             _pack_qsa_group_indices_and_store_c8_kv_kernel[(launch_rows,)](
                 block_indices,
@@ -656,43 +684,48 @@ def pack_qsa_group_indices_npu(
                 sequence_lengths,
                 token_to_req,
                 out,
-                key,
-                value,
-                key_cache,
-                value_cache,
+                key_3d,
+                val_3d,
+                kc_view,
+                vc_view,
                 ks_view,
-                v_scale,
+                vs_flat,
                 slots,
                 block_indices.stride(0),
                 block_indices.stride(1),
                 sequence_lengths.stride(0),
                 out.stride(0),
                 out.stride(1),
-                key.stride(0),
-                key.stride(1),
-                value.stride(0),
-                value.stride(1),
-                key_cache.stride(0),
-                key_cache.stride(1),
-                value_cache.stride(0),
-                value_cache.stride(1),
-                ks_view.stride(0),
-                ks_view.stride(1),
+                *key_3d.stride(),
+                *val_3d.stride(),
+                *kc_view.stride()[:3],
+                *vc_view.stride()[:3],
+                *ks_view.stride(),
                 block_indices.shape[0],
                 num_updates,
                 sequence_lengths.shape[0],
-                key_cache.shape[0] * key_cache.shape[1],
-                PAGE_SIZE=key_cache.shape[1],
+                kc_view.shape[0] * kc_view.shape[1],
+                PAGE_SIZE=kc_view.shape[1],
                 BLOCK_TOPK=block_topk,
                 COMPRESS_RATIO=compress_ratio,
                 TAIL_BLOCK=triton.next_power_of_2(compress_ratio - 1),
-                KV_WIDTH=key.shape[1],
-                KV_BLOCK=triton.next_power_of_2(key.shape[1]),
+                HEADS=heads,
+                KV_WIDTH=dim,
+                KV_BLOCK=triton.next_power_of_2(dim),
                 QUANT_MAX=float(INT8_C8_QUANT_MAX),
                 SCALE_MIN=INT8_C8_SCALE_MIN,
                 num_warps=4,
             )
             return out
+        if key.ndim == 3:
+            if key.shape[1] != 1 or value.shape[1] != 1:
+                raise ValueError("QSA fused K/V rows require one local KV head")
+            key = key[:, 0]
+            value = value[:, 0]
+        if key.ndim != 2 or value.shape != key.shape:
+            raise ValueError("QSA fused K/V rows must have matching two-dimensional shapes")
+        if key_cache.ndim != 4 or value_cache.shape != key_cache.shape or key_cache.shape[2] != 1:
+            raise ValueError("QSA fused K/V caches must have matching singleton-head layouts")
         if key.shape[1] != key_cache.shape[3] or key.dtype != key_cache.dtype or value.dtype != value_cache.dtype:
             raise ValueError("QSA fused K/V rows do not match their cache layout")
         slots = slot_mapping.reshape(-1)

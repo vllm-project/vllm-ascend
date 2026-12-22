@@ -1239,6 +1239,7 @@ class AscendQSAImpl(AttentionImplBase[Any]):
         current_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
         dcp_topk: DCPTopK | None = None,
         defer_c8_kv_store: bool = False,
+        gate_out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if logical_positions is None or seq_lens is None:
             raise NotImplementedError(
@@ -1256,6 +1257,7 @@ class AscendQSAImpl(AttentionImplBase[Any]):
             current_kv,
             dcp_topk,
             defer_c8_kv_store=defer_c8_kv_store,
+            gate_out=gate_out,
         )
 
     def _dispatch_qsa(
@@ -1272,15 +1274,23 @@ class AscendQSAImpl(AttentionImplBase[Any]):
         dcp_topk: DCPTopK | None = None,
         *,
         defer_c8_kv_store: bool = False,
+        gate_out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Run Union for planned prefill batches and format-specific GBSA otherwise."""
         num_tokens = attn_metadata.num_actual_tokens
         request_plan = getattr(attn_metadata, "qsa_request_plan", None)
+        batches = getattr(attn_metadata, "qsa_dcp_batches", None)
+        kv_format = layer_kv_format(layer, getattr(self, "kv_cache_dtype", "auto"))
+        fused_c8_gate = (
+            gate_out is not None
+            and kv_format is QSAKVCacheFormat.INT8_C8
+            and request_plan is None
+            and batches is None
+        )
         if request_plan is not None and getattr(request_plan, "covered_rows", -1) != num_tokens:
             output.zero_()
-        elif output.shape[0] > num_tokens:
+        elif output.shape[0] > num_tokens and not fused_c8_gate:
             output[num_tokens:].zero_()
-        batches = getattr(attn_metadata, "qsa_dcp_batches", None)
         if num_tokens == 0 and batches is None:
             output.zero_()
             return output
@@ -1323,7 +1333,6 @@ class AscendQSAImpl(AttentionImplBase[Any]):
                             max_query_len=attn_metadata.max_query_len,
                         )
             return output
-        kv_format = layer_kv_format(layer, getattr(self, "kv_cache_dtype", "auto"))
 
         if request_plan is not None:
             table = attn_metadata.block_table
@@ -1376,6 +1385,13 @@ class AscendQSAImpl(AttentionImplBase[Any]):
             )
             if c8_store_stream is not None:
                 torch.npu.current_stream().wait_stream(c8_store_stream)
+            if gate_out is not None:
+                rows = output.shape[0]
+                torch.ops.vllm.qwen4_exp_ascend_qsa_sigmoid_mul_(
+                    output.view(rows, -1),
+                    gate_out.view(rows, -1),
+                    num_tokens,
+                )
             return result
 
         if kv_format is QSAKVCacheFormat.INT8_C8:
@@ -1397,6 +1413,8 @@ class AscendQSAImpl(AttentionImplBase[Any]):
                 prefill_kv_length=getattr(attn_metadata, "c8_prefill_kv_length", None),
                 layer=layer,
                 attn_metadata=attn_metadata,
+                gate_out=gate_out,
+                full_output=output if gate_out is not None else None,
             )
         query = query[:num_tokens]
         metadata: dict[str, Any] = {}
@@ -2335,7 +2353,15 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         else:
             _qsa_shared_dynamic_quant_with_output(hidden_states, positions, output, gate, layer_name)
         flat_output = output.view(rows, -1)
-        if use_qsa_hotpath():
+        fuse_c8_gate = (
+            use_qsa_hotpath()
+            and layer_kv_format(self) is QSAKVCacheFormat.INT8_C8
+            and self.hisparse_cache is None
+            and getattr(self, "o_rot", None) is None
+        )
+        if fuse_c8_gate:
+            gated = flat_output
+        elif use_qsa_hotpath():
             torch.ops.vllm.qwen4_exp_ascend_qsa_sigmoid_mul_(
                 flat_output,
                 gate.view(rows, -1),
@@ -2446,12 +2472,14 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         )
 
     def _fused_prepare_rope_eligible(self, positions: torch.Tensor) -> bool:
-        """Match the interleaved MRoPE layout used by fused QSA preparation."""
+        """Match the interleaved MRoPE or 1-D NPU draft RoPE layout used by fused QSA preparation."""
         section = getattr(self.rotary_emb, "mrope_section", None)
+        if getattr(self.rotary_emb, "rotary_dim", None) != 64 or not getattr(self.rotary_emb, "is_neox_style", False):
+            return False
+        if positions.ndim == 1 and section is None and positions.device.type == "npu":
+            return True
         return bool(
-            getattr(self.rotary_emb, "rotary_dim", None) == 64
-            and getattr(self.rotary_emb, "is_neox_style", False)
-            and getattr(self.rotary_emb, "mrope_interleaved", False)
+            getattr(self.rotary_emb, "mrope_interleaved", False)
             and section is not None
             and list(section) == [11, 11, 10]
             and positions.ndim in (1, 2)
@@ -2525,6 +2553,8 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Prepare main QKV and Indexer QK, preserving packed PCP outputs."""
         cache = self.rotary_emb._match_cos_sin_cache_dtype(projection)  # noqa: SLF001
+        raw_section = getattr(self.rotary_emb, "mrope_section", None)
+        mrope_section = list(raw_section) if raw_section is not None else [11, 11, 10]
         return torch.ops.vllm.triton_split_qkv_indexer_qk_rmsnorm_mrope_with_gate_out(
             projection=projection,
             q_weight=self.q_norm.weight,
@@ -2540,7 +2570,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             index_head_size=self.indexer.index_head_dim,
             eps=self.q_norm.variance_epsilon,
             index_eps=self.indexer.q_layernorm.variance_epsilon,
-            mrope_section=list(self.rotary_emb.mrope_section),
+            mrope_section=mrope_section,
             rope_dim=self.rotary_emb.rotary_dim,
             index_projection=index_projection,
             planar_kv=layer_kv_format(self) is QSAKVCacheFormat.INT8_C8,
@@ -2599,6 +2629,22 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             return False
         row_width = key.shape[-1] if key.ndim == 2 else key.shape[1] * key.shape[2]
         return key_cache.ndim == 4 and key_cache.shape[2] == 1 and key_cache.shape[3] == row_width
+
+    @staticmethod
+    def _can_fuse_c8_main_kv_store(
+        key: torch.Tensor,
+        value: torch.Tensor,
+        key_cache: torch.Tensor,
+        num_tokens: int,
+        skip_topk: bool,
+    ) -> bool:
+        if not use_qsa_hotpath() or skip_topk or num_tokens == 0 or key_cache.ndim != 4 or key_cache.stride(-1) != 1:
+            return False
+        if key.ndim == 3 and any(t.stride(2) != 1 for t in (key, value)):
+            return False
+        heads, _ = resolve_qsa_kv_layout(key_cache)
+        dim = key_cache.shape[-1]
+        return (key.shape[1:] == (heads, dim) if key.ndim == 3 else key.shape[-1] == heads * dim) and value.shape == key.shape
 
     def _run_qsa(
         self,
@@ -2723,20 +2769,38 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         )
         can_fuse_main_store = (
             main_key_cache is not None
-            and (kv_format is QSAKVCacheFormat.BF16 or fuse_c8_decode_store)
-            and self._can_fuse_main_kv_store(
-                write_key,
-                write_value,
-                main_key_cache,
-                num_tokens,
-                self.indexer.skip_topk,
+            and (
+                (
+                    kv_format is QSAKVCacheFormat.BF16
+                    and self._can_fuse_main_kv_store(
+                        write_key,
+                        write_value,
+                        main_key_cache,
+                        num_tokens,
+                        self.indexer.skip_topk,
+                    )
+                )
+                or (
+                    fuse_c8_decode_store
+                    and self._can_fuse_c8_main_kv_store(
+                        write_key,
+                        write_value,
+                        self.kv_cache[0],
+                        num_tokens,
+                        self.indexer.skip_topk,
+                    )
+                )
             )
         )
-        if can_fuse_main_store and write_key.ndim == 3:
+        if can_fuse_main_store and not fuse_c8_decode_store and write_key.ndim == 3:
             write_key = write_key.flatten(1)
             write_value = write_value.flatten(1)
-        fused_key_cache = canonicalize_singleton_dim_strides(main_key_cache) if can_fuse_main_store else None
-        fused_value_cache = canonicalize_singleton_dim_strides(main_value_cache) if can_fuse_main_store else None
+        if can_fuse_main_store and fuse_c8_decode_store:
+            fused_key_cache = self.kv_cache[0]
+            fused_value_cache = self.kv_cache[1]
+        else:
+            fused_key_cache = canonicalize_singleton_dim_strides(main_key_cache) if can_fuse_main_store else None
+            fused_value_cache = canonicalize_singleton_dim_strides(main_value_cache) if can_fuse_main_store else None
         fused_key_scale_cache = self.kv_cache[2] if (can_fuse_main_store and fuse_c8_decode_store) else None
         fused_v_scale = self.fa_v.scale if (can_fuse_main_store and fuse_c8_decode_store) else None
 
@@ -2813,6 +2877,23 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         # `impl` is the class patched onto the upstream module, so its method
         # name and signature follow the tree's upstream ABI.
         impl: Any = self.impl
+        fuse_c8_gate = (
+            gate is not None
+            and use_qsa_hotpath()
+            and kv_format is QSAKVCacheFormat.INT8_C8
+            and not hisparse
+            and getattr(self, "o_rot", None) is None
+        )
+        impl_kwargs: dict[str, Any] = dict(
+            token_to_req=side_metadata.token_to_req,
+            logical_positions=side_metadata.logical_positions,
+            seq_lens=side_metadata.seq_lens,
+            current_kv=(write_key, write_value),
+            dcp_topk=dcp_topk,
+            defer_c8_kv_store=defer_c8_kv_store,
+        )
+        if fuse_c8_gate:
+            impl_kwargs["gate_out"] = gate
         with attention_transfer_window():
             impl.forward(
                 self,
@@ -2820,12 +2901,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
                 self.kv_cache,
                 main_metadata,
                 output,
-                token_to_req=side_metadata.token_to_req,
-                logical_positions=side_metadata.logical_positions,
-                seq_lens=side_metadata.seq_lens,
-                current_kv=(write_key, write_value),
-                dcp_topk=dcp_topk,
-                defer_c8_kv_store=defer_c8_kv_store,
+                **impl_kwargs,
             )
         restore_oscar_output_(self, output)
         maybe_save_kv_layer_to_connector(self.layer_name, list(self.kv_cache))
@@ -2847,7 +2923,6 @@ def _qsa_shared_dynamic_quant_with_output(
             can_share_qsa_quant_input(hidden_states)
             and fused_projection.dtype == torch.bfloat16
             and fused_projection.is_contiguous()
-            and not getattr(layer, "is_mtp_qsa", False)
             and layer._fused_prepare_rope_eligible(positions)
         ):
             layer._run_qsa(
