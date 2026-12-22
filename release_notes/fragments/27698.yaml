@@ -1,0 +1,8 @@
+pr: 27698
+entries:
+  - category: dependency
+    text: >-
+      The A2, A3, A5 and 310P Dockerfiles now use CANN 9.3.0 build
+      20261221202200 on Ubuntu 22.04 and openEuler 24.03, replacing build
+      20261217171500. Rebuild your container to pick up the updated libraries.
+      No application configuration changes are required.
