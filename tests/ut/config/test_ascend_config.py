@@ -695,6 +695,49 @@ class TestAscendConfig(TestBase):
     @_clean_up_ascend_config
     @patch("vllm_ascend.ascend_config.logger")
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_init_ascend_config_kda_flashinfer_backend_silent_and_parsed(
+        self, mock_fix_incompatible_config, mock_logger
+    ):
+        # 'flashinfer' selects the flashinfer-ascend AscendC operator on the KDA
+        # side: it must pass without a warning and land in the typed KdaConfig,
+        # while the same value on the GDN side stays unsupported and warns.
+        test_vllm_config = VllmConfig()
+        test_vllm_config.additional_config = {
+            "kda_prefill_backend": "flashinfer",
+        }
+        ascend_config = init_ascend_config(test_vllm_config)
+        self.assertIsNotNone(ascend_config)
+        self.assertEqual(ascend_config.kda_config.prefill_backend, "flashinfer")
+
+        prefill_warnings = [
+            call for call in mock_logger.warning_once.call_args_list if "does not support" in str(call.args[0])
+        ]
+        self.assertEqual(prefill_warnings, [])
+
+    @_clean_up_ascend_config
+    @patch("vllm_ascend.ascend_config.logger")
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_init_ascend_config_gdn_flashinfer_backend_still_warns(self, mock_fix_incompatible_config, mock_logger):
+        # GDN has no flashinfer-ascend kernel: the injected value must keep the
+        # strip-with-warning behavior (and must not leak into any typed config).
+        test_vllm_config = VllmConfig()
+        test_vllm_config.additional_config = {
+            "gdn_prefill_backend": "flashinfer",
+        }
+        ascend_config = init_ascend_config(test_vllm_config)
+        self.assertIsNotNone(ascend_config)
+        self.assertEqual(ascend_config.kda_config.prefill_backend, "auto")
+
+        prefill_warnings = [
+            call for call in mock_logger.warning_once.call_args_list if "does not support" in str(call.args[0])
+        ]
+        warned_text = " ".join(str(call.args) for call in prefill_warnings)
+        self.assertIn("gdn_prefill_backend", warned_text)
+        self.assertIn("flashinfer", warned_text)
+
+    @_clean_up_ascend_config
+    @patch("vllm_ascend.ascend_config.logger")
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
     def test_init_ascend_config_without_prefill_backend_keys(self, mock_fix_incompatible_config, mock_logger):
         # Without the injected keys, initialization succeeds and emits no
         # "does not support" warning.
