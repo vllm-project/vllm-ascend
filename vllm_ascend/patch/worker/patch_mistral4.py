@@ -134,6 +134,7 @@ def _fp8_dequant_weight_iter(
     )
 
 
+_ORIGINAL_MISTRAL4_INIT = Mistral4Model.__init__
 _ORIGINAL_LOAD_WEIGHTS = Mistral4Model.load_weights
 _ORIGINAL_EAGLE_INIT = EagleMistralLarge3ForCausalLM.__init__
 _ORIGINAL_EAGLE_LOAD_WEIGHTS = EagleMistralLarge3ForCausalLM.load_weights
@@ -206,21 +207,16 @@ else:
     MLAAttention.get_kv_cache_config = _patched_mla_get_kv_cache_config
 
 
-def _patched_eagle_init(
-    self: EagleMistralLarge3ForCausalLM,
-    *,
-    vllm_config,
-    prefix: str = "",
-) -> None:
-    _ORIGINAL_EAGLE_INIT(self, vllm_config=vllm_config, prefix=prefix)
-    if current_platform.device_name != "npu":
-        return
-
+def _pad_mistral4_mla_layers(root: torch.nn.Module, label: str) -> None:
     padded_layers = 0
-    for module in self.model.modules():
+    for module in root.modules():
         if not isinstance(module, MLAAttention):
             continue
-        if module.kv_lora_rank == MISTRAL_EAGLE_KV_LORA_RANK and module.qk_rope_head_dim == MISTRAL_EAGLE_ROPE_HEAD_DIM:
+        if (
+            module.kv_lora_rank == MISTRAL_EAGLE_KV_LORA_RANK
+            and module.qk_rope_head_dim == MISTRAL_EAGLE_ROPE_HEAD_DIM
+            and getattr(module, "impl", None) is not None
+        ):
             module.impl.kv_cache_lora_rank = MISTRAL_EAGLE_PADDED_KV_LORA_RANK
             module.impl.prefill_qk_head_dim = max(
                 module.qk_nope_head_dim,
@@ -230,11 +226,39 @@ def _patched_eagle_init(
 
     if padded_layers:
         logger.info(
-            "Using a %d-dimension physical MLA KV cache for %d Mistral EAGLE draft layer(s); semantic rank remains %d.",
+            "Using a %d-dimension physical MLA KV cache for %d %s layer(s); semantic rank remains %d.",
             MISTRAL_EAGLE_PADDED_KV_LORA_RANK,
             padded_layers,
+            label,
             MISTRAL_EAGLE_KV_LORA_RANK,
         )
+
+
+def _patched_mistral4_init(
+    self: Mistral4Model,
+    *,
+    vllm_config,
+    prefix: str = "",
+) -> None:
+    _ORIGINAL_MISTRAL4_INIT(self, vllm_config=vllm_config, prefix=prefix)
+    if current_platform.device_name != "npu":
+        return
+    _pad_mistral4_mla_layers(self, "Mistral 4 target")
+
+
+Mistral4Model.__init__ = _patched_mistral4_init
+
+
+def _patched_eagle_init(
+    self: EagleMistralLarge3ForCausalLM,
+    *,
+    vllm_config,
+    prefix: str = "",
+) -> None:
+    _ORIGINAL_EAGLE_INIT(self, vllm_config=vllm_config, prefix=prefix)
+    if current_platform.device_name != "npu":
+        return
+    _pad_mistral4_mla_layers(self.model, "Mistral EAGLE draft")
 
 
 EagleMistralLarge3ForCausalLM.__init__ = _patched_eagle_init

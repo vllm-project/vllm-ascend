@@ -347,3 +347,38 @@ def test_quantized_mistral4_bypasses_fp8_dequant_iter(monkeypatch) -> None:
     }
     assert received[0][1].dtype == torch.int8
     assert received[1][0].endswith(".weight_scale")
+
+
+def test_mistral4_target_mla_layers_pad_to_512_and_skip_missing_impl(monkeypatch) -> None:
+    mla_cls = patch_mistral4.MLAAttention
+    attn = mla_cls.__new__(mla_cls)
+    torch.nn.Module.__init__(attn)
+    attn.kv_lora_rank = 256
+    attn.qk_rope_head_dim = 64
+    attn.qk_nope_head_dim = 64
+    attn.v_head_dim = 128
+    attn.impl = SimpleNamespace()
+
+    attn_no_impl = mla_cls.__new__(mla_cls)
+    torch.nn.Module.__init__(attn_no_impl)
+    attn_no_impl.kv_lora_rank = 256
+    attn_no_impl.qk_rope_head_dim = 64
+    attn_no_impl.qk_nope_head_dim = 64
+    attn_no_impl.v_head_dim = 128
+    attn_no_impl.impl = None
+
+    class DummyTarget(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.layer0 = attn
+            self.layer1 = attn_no_impl
+
+    monkeypatch.setattr(patch_mistral4, "current_platform", SimpleNamespace(device_name="npu"))
+    monkeypatch.setattr(patch_mistral4, "_ORIGINAL_MISTRAL4_INIT", lambda _self, **_kwargs: None)
+
+    target = DummyTarget()
+    patch_mistral4._patched_mistral4_init(target, vllm_config=SimpleNamespace())
+
+    assert attn.impl.kv_cache_lora_rank == 512
+    assert attn.impl.prefill_qk_head_dim == 128
+    assert attn_no_impl.impl is None
