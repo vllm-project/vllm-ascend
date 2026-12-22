@@ -314,8 +314,7 @@ def test_glm53flash_pcp2_dp2(eager, prefix_caching, hixl_log_envs, resolve_flash
         rpc(d_url, "flash_pd_probe")
 
         def collect_records():
-            # The RPC waits for every DP engine but only returns the first
-            # engine's response. Read both snapshots once all writers finish.
+            # Read both snapshots after the RPC has waited for all DP writers.
             rpc(d_url, "flash_pd_records")
             return read_state_records(hixl_log_envs[1]["ASCEND_PROCESS_LOG_PATH"])
 

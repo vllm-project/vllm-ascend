@@ -7,10 +7,14 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
+from vllm_ascend.utils import vllm_version_is
+
 
 def all_dp_results(result):
-    # The API broadcasts collective_rpc to DP engines but returns only the
-    # first engine's result. Gather on Gloo so assertions see every DP rank.
+    # Main flattens results from every DP engine. Release only returns the first.
+    if not vllm_version_is("0.35.0"):
+        return [result]
+
     from vllm.distributed import get_dp_group
 
     group = get_dp_group()

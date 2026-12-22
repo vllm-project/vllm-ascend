@@ -1190,7 +1190,9 @@ def test_c8_overlap_waits_for_each_follower_on_consecutive_steps(monkeypatch):
 
     monkeypatch.setattr(hisparse_runtime, "get_hisparse_backend", Mock())
     monkeypatch.setattr(hisparse_runtime, "HiSparseIndexGroup", lambda *args: group)
-    config = NS(device_buffer_size=k, max_union_rows=k, top_k=k, eager_host_mirror=False)
+    config = hisparse_runtime.ResolvedHiSparseConfig(
+        device_buffer_size=k, max_union_rows=k, top_k=k, eager_host_mirror=False
+    )
 
     def layer(index):
         runtime = hisparse_runtime.HiSparseRuntime(
@@ -1201,6 +1203,10 @@ def test_c8_overlap_waits_for_each_follower_on_consecutive_steps(monkeypatch):
         )
         runtime._host_cache = torch.full((k, C8_ROW_BYTES), index * 10, dtype=torch.int8)
         runtime._host_cache[1] += 1
+        if not vllm_version_is("0.35.0"):
+            # The CPU fixture binds C8 storage directly. One residency unit is one row.
+            runtime.residency_hot = runtime.hot
+            runtime.residency_host_cache = runtime.host_cache
         runtime.hot_block_table = page
         runtime.cache_ops = hisparse_ops.HiSparseNPUOps(NS(), workspace, attention_capacity=k)
         runtime.cache_ops.overlap_host_cache = runtime.host_cache.unsqueeze(1)

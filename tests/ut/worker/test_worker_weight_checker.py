@@ -16,8 +16,8 @@ import pytest
 import torch
 import torch.nn as nn
 from vllm.config import ParallelConfig
-from vllm.v1.worker import gpu_worker
 
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.worker import NPUWorker
 
 
@@ -32,9 +32,14 @@ class _TinyModel(nn.Module):
 
 @pytest.fixture
 def mock_parallel_groups(monkeypatch):
+    if vllm_version_is("0.35.0"):
+        from vllm.v1.worker import gpu_worker as checker
+    else:
+        from vllm.v1.worker import weight_checker as checker
+
     group = SimpleNamespace(rank_in_group=0)
     for name in ("get_pp_group", "get_pcp_group", "get_tp_group"):
-        monkeypatch.setattr(gpu_worker, name, lambda: group)
+        monkeypatch.setattr(checker, name, lambda: group)
 
 
 def _make_worker(dp_rank: int) -> NPUWorker:
@@ -46,8 +51,10 @@ def _make_worker(dp_rank: int) -> NPUWorker:
 
 
 def test_dense_dp_replicas_get_distinct_key_prefixes(mock_parallel_groups):
-    prefixes = [_make_worker(dp_rank)._weight_checksum_prefix() for dp_rank in (0, 1)]
-    assert prefixes == ["dp0:pp0:pcp0:tp0:", "dp1:pp0:pcp0:tp0:"]
+    for dp_rank in (0, 1):
+        worker = _make_worker(dp_rank)
+        worker.model_runner = cast(Any, SimpleNamespace(get_model=lambda: _TinyModel()))
+        assert set(worker.compute_weight_checksums()) == {f"dp{dp_rank}:pp0:pcp0:tp0:linear.weight"}
 
 
 def test_compute_weight_checksums_prefixes_keys(mock_parallel_groups):

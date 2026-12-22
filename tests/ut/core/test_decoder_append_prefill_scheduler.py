@@ -137,6 +137,7 @@ def make_scheduler(cls):
             long_prefill_token_threshold_adaptive=False,
             enable_chunked_prefill=True,
             enable_prefill_hold=False,
+            enable_prefill_progress=False,
             policy="fcfs",
             watermark=0.0,
             scheduler_reserve_full_isl=False,
@@ -219,6 +220,7 @@ def make_scheduler(cls):
         manager.coordinator.get_num_blocks_to_allocate.return_value = 0
     else:
         manager.get_request_remaining_blocks.return_value = 0
+        manager.num_recyclable_hit_blocks.return_value = 0
     manager.get_num_common_prefix_blocks.return_value = [0]
     manager.take_boundary_state_offloads.return_value = {}
     manager.take_kv_cache_block_copies.return_value = ([], [])
@@ -251,6 +253,7 @@ def enqueue(scheduler, request_id="miss", *, marked=True, hits=0, output_tokens=
         _all_token_ids=[0] * 32,
         prefill_token_ids=[0] * 32,
         prefill_stats=None,
+        prefill_remaining_token_num=None,
         aux_objects=None,
         has_encoder_inputs=False,
         num_output_tokens=output_tokens,

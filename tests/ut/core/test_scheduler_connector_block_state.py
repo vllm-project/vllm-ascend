@@ -27,9 +27,9 @@ from vllm_ascend.patch.platform.patch_balance_schedule import BalanceScheduler
 from vllm_ascend.utils import vllm_version_is
 
 
-@pytest.mark.parametrize("scheduler_cls", [DyntraLBScheduler, RecomputeScheduler, BalanceScheduler])
-@pytest.mark.parametrize("chunk_budget", [16, 64])
-def test_async_kv_load_transfers_parked_reservation(monkeypatch, scheduler_cls, chunk_budget):
+@pytest.fixture(params=[DyntraLBScheduler, RecomputeScheduler, BalanceScheduler])
+def async_load_scheduler(request):
+    scheduler_cls = request.param
     block_size = 16
     config = make_dyntra_test_config(block_size=block_size)
     config.kv_transfer_config = None
@@ -40,6 +40,57 @@ def test_async_kv_load_transfers_parked_reservation(monkeypatch, scheduler_cls, 
     connector = MagicMock(spec=KVConnectorBase_V1)
     connector.get_num_new_matched_tokens.return_value = (block_size, True)
     scheduler.connector = connector
+    return scheduler
+
+
+@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Failed load requeue requires vLLM #59901")
+def test_failed_async_load_yields_to_kv_holder(async_load_scheduler):
+    scheduler = async_load_scheduler
+    failed, loaded = [create_request(i, num_tokens=64, block_size=16) for i in (1, 2)]
+    for req in (failed, loaded):
+        scheduler.add_request(req)
+    scheduler.schedule()
+    for req in (failed, loaded):
+        assert req.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+        scheduler.finished_recving_kv_req_ids.add(req.request_id)
+    failed.num_computed_tokens = 0
+    scheduler.failed_recving_kv_req_ids.add(failed.request_id)
+    scheduler.connector.get_num_new_matched_tokens.return_value = (0, False)
+    scheduler.max_num_scheduled_tokens = 16
+    if isinstance(scheduler, DyntraLBScheduler):
+        assert scheduler.prepare_dyntra_lb_step() == [loaded, failed]
+    assert scheduler.schedule().num_scheduled_tokens == {loaded.request_id: 16}
+    assert failed in scheduler.waiting
+
+
+@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Unified KV admission requires vLLM #75724")
+@pytest.mark.parametrize("decode_tokens, shared_blocks", [(3, 0), (0, 1)])
+def test_async_load_reserves_decode_and_shared_blocks(monkeypatch, async_load_scheduler, decode_tokens, shared_blocks):
+    scheduler = async_load_scheduler
+    scheduler.scheduler_reserve_full_isl = False
+    scheduler._decode_step_tokens = decode_tokens
+    manager = scheduler.kv_cache_manager
+    # Four free blocks fit the prompt alone, but not the first decode step
+    # or the reservation lost by sharing a recyclable prefix block.
+    monkeypatch.setattr(manager.block_pool, "get_num_free_blocks", lambda: 4)
+    monkeypatch.setattr(manager, "num_recyclable_hit_blocks", lambda blocks: shared_blocks)
+    request = create_request(1, num_tokens=64, block_size=16)
+    scheduler.add_request(request)
+    scheduler.schedule()
+    assert request in scheduler.waiting
+    assert request not in scheduler._parked_reservations
+    scheduler.connector.update_state_after_alloc.assert_not_called()
+
+    monkeypatch.setattr(manager.block_pool, "get_num_free_blocks", lambda: 5)
+    scheduler.schedule()
+    assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    scheduler.connector.update_state_after_alloc.assert_called_once()
+
+
+@pytest.mark.parametrize("chunk_budget", [16, 64])
+def test_async_kv_load_transfers_parked_reservation(monkeypatch, async_load_scheduler, chunk_budget):
+    scheduler = async_load_scheduler
+    block_size = 16
     request = create_request(1, num_tokens=4 * block_size, block_size=block_size)
     scheduler.add_request(request)
 
