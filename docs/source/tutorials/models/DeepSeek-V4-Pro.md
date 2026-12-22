@@ -138,6 +138,8 @@ If you want to deploy a multi-node environment, you need to set up the environme
 
 The quantized model `DeepSeek-V4-Pro-w4a8-mtp` requires at least 2 Atlas 800I A3 (128GB × 8) nodes or 4 Atlas 800I A2 (64GB × 8) nodes. The Ascend 950DT mixed-deployment example uses 2 nodes (96GB × 8) with the original Hugging Face weights. Run the following scripts on each node respectively.
 
+All three examples use internal DP load balancing. Send requests to Node0, which distributes them across all DP ranks. Keep `--headless` on all remote nodes. On Node0, omit `--data-parallel-start-rank` even for rank 0. Setting it explicitly can switch to hybrid or external load balancing, which is incompatible with `--headless` on the remote nodes.
+
 === "950DT products with DSpark"
 
     Use the original `DeepSeek-V4-Pro-0813` checkpoint on both nodes. Set `node0_ip` to the service IP of Node0 on both nodes. Each node hosts one DP rank whose 8 NPUs run prefill context parallel (PCP8), so the engine uses `DP2/TP1` with `--prefill-context-parallel-size 8`.
@@ -616,6 +618,7 @@ Key Parameter Descriptions:
 Common Issues Tip: If you encounter issues, please refer to the [Public FAQs](../../faqs.md) for troubleshooting.
 
 Service Verification:
+Replace `<node0_ip>` with the IP address of the primary node (Node0) that runs the API server, matching `node0_ip` in the launch scripts above.
 
 ```shell
 curl http://<node0_ip>:8000/v1/chat/completions \

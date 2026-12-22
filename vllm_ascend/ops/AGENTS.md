@@ -17,13 +17,17 @@ For warmup integration or changes, read [Triton JIT warmup on Ascend](../../docs
 
 ## TileLang Operators
 
-When adding, modifying, or reviewing TileLang operators, follow the [TileLang operator contribution guidelines](../../docs/source/developer_guide/contribution/contributing_tilelang_operators.md) for deliverables, functionality, accuracy, performance, and code quality.
+Follow the [TileLang contribution guide](../../docs/source/developer_guide/contribution/contributing_tilelang_operators.md) when adding, changing or reviewing an operator, its callers or its tests.
 
-Contributors and reviewers must check:
+Before editing, trace a representative input from the production caller through the public wrapper to the output or state update. Identify which component owns fallback and where the first caller-visible write occurs. Keep TileLang eligibility and specialization rules in the operator. Callers coordinate shared input preparation, communication and state management.
 
-- The documented interface (`vllm_ascend/ops/tilelang/docs/tilelang_description_specification.md`), package layout (`vllm_ascend/ops/tilelang/README.md`), `torch.compile` schema and FakeTensor registration, and compatibility across applicable devices.
-- Operator and model accuracy and performance evidence, with single-card accuracy tests under `tests/e2e/nightly/single_node/ops/tilelang/test_<operator>.py` and CPU unit tests under `tests/ut/model_executor/warmup/` when applicable.
-- 950PR&950DT Products kernel design: Cube/Vector (`T.SimtVF`/`T.SimdVF`) split, L0C-to-UB (`T.dual_copy`) vs workspace staging, persistent workspace allocation, and JIT specialization and recompilation risks.
-- Lazy compiler imports (`HAS_TILELANG` for package detection), `AscendTileLangJitKernel` registration in the active `JitWarmupRegistry` window, and reuse of the same wrapper for runtime calls.
+Apply the checks relevant to the change.
 
-For warmup integration or changes, read [TileLang JIT warmup on Ascend](../../docs/source/developer_guide/Design_Documents/tilelang_jit_warmup.md) for the startup flow, registration locations, and validation steps.
+- Standalone operators can live at the package root. Group related implementations by function or algorithm family. A single production caller does not justify a model-specific directory.
+- Use only the [TileLang Ascend DSL](../../docs/source/developer_guide/contribution/contributing_tilelang_operators.md#tilelang-dsl-requirements) for new device logic. Do not extend handwritten device helpers or patch compiler output.
+- Check the [operator inventory](tilelang/README.md), [documented interface](tilelang/docs/tilelang_description_specification.md) and supported devices against the production path. Match the `torch.compile` schema, FakeTensor behavior and declared mutations to the actual outputs, aliases and writes.
+- For 950PR&950DT Products, check the Cube/Vector split, L0C-to-UB transfer via `T.dual_copy` or workspace staging, and buffer lifetimes. Trace indexing changes through the last valid write of a boundary tile. Check accumulation and casts against an independent reference.
+- Follow the [JIT warmup guide](../../docs/source/developer_guide/Design_Documents/tilelang_jit_warmup.md). Use `HAS_TILELANG` for package detection and defer compiler imports. Register the selected `AscendTileLangJitKernel` in the active `JitWarmupRegistry` window. For each warmed key, verify that runtime calls reuse the same wrapper and executable without recompiling. Never compile during graph capture.
+- In [dispatch tests](../../docs/source/developer_guide/contribution/contributing_tilelang_operators.md#testing), use call counts or a trace to verify which implementation ran under default settings. A correct output alone can hide fallback. Check that a declined call leaves inputs and state intact and triggers fallback exactly once. For recurrent updates, verify that the next call consumes the written state without a reset.
+
+Before submitting, apply the [TileLang review checklist](../../.github/agent-review/L2/tilelang/checklist.md) to the final diff. Show the author which input exercises the change and which assertion would catch a regression. Report the tested revision, commands, results and remaining gaps. Distinguish forced runs from default dispatch and CPU checks from NPU execution. Report accuracy and performance separately for the operator and the model. Never attest to human review or approval on someone else's behalf.

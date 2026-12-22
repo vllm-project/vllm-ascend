@@ -13,7 +13,8 @@ from vllm.config import AttentionConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.attention.backend import MultipleOf
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor, MambaSpec
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, KVCacheTensor, MambaSpec
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 
 from tests.ut.kvpp_utils import make_layer_cache_configs
@@ -885,13 +886,14 @@ def test_glm_kpool_pcp_advances_mamba_align_state_once_per_global_request(mock_k
     assert mock_kernel.__getitem__.return_value.call_args.kwargs["MAMBA_BLOCK_SIZE"] == spec.block_size
 
 
-@patch(
-    "vllm_ascend.worker.v2.attn_utils.get_current_vllm_config",
-    return_value=SimpleNamespace(
-        kv_transfer_config=None, additional_config={}, model_config=SimpleNamespace(hf_config=SimpleNamespace())
-    ),
-)
-def test_mamba_cache_reshape_uses_page_strided_state_tensors(_mock_config):
+@pytest.mark.parametrize("kv_transfer", [False, True])
+@patch("vllm_ascend.worker.v2.attn_utils.get_current_vllm_config")
+def test_mamba_cache_reshape_uses_page_strided_state_tensors(mock_config, kv_transfer):
+    mock_config.return_value = SimpleNamespace(
+        kv_transfer_config=object() if kv_transfer else None,
+        additional_config={},
+        model_config=SimpleNamespace(hf_config=SimpleNamespace()),
+    )
     spec = _mamba_spec()
     kv_cache_config = _kv_cache_config(spec)
 
@@ -902,7 +904,12 @@ def test_mamba_cache_reshape_uses_page_strided_state_tensors(_mock_config):
     )
     raw_cache = raw_caches["linear_attn"]
     assert isinstance(raw_cache, torch.Tensor)
+    assert raw_cache.dtype == torch.int8
     assert raw_cache.numel() == 3 * spec.page_size_bytes
+    if kv_transfer:
+        assert raw_cache.data_ptr() % attn_utils.KV_CACHE_BUFFER_ALIGNMENT == 0
+    else:
+        assert raw_cache.untyped_storage().nbytes() == raw_cache.nbytes
 
     caches = _reshape_kv_cache_v2(
         attn_groups=[_group(spec)],
@@ -1836,7 +1843,7 @@ def test_gdn_followers_are_materialized_before_qsa_step_hook(for_capture, update
         tuple(torch.full((1, 1), i, dtype=torch.int32) for i in range(4)),
         torch.zeros(4, 1, dtype=torch.int64),
         groups,
-        SimpleNamespace(kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec) for _ in groups]),
+        KVCacheConfig(1, [], [KVCacheGroup.from_layers({"layer": MambaManager.layer_config(spec)}) for _ in groups]),
         for_capture=for_capture,
         use_pcp_padding=False,
     )
