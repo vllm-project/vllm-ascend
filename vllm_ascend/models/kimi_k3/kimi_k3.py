@@ -97,6 +97,9 @@ from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_gproj_tp_group
+from vllm_ascend.distributed.pp_transport.pp_util import (
+    make_empty_intermediate_tensors as make_pp_empty_intermediate_tensors,
+)
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.models.glm5next.kda_input_projection_tp import KDAInputProjectionTPLayout
 from vllm_ascend.models.kimi_k3.shared_expert import _configure_shared_expert_mxfp8
@@ -114,9 +117,6 @@ from vllm_ascend.quantization.methods.base import PreparedLinearInput
 from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicLinearMethod
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
 from vllm_ascend.utils import get_rotation_path, is_950, npu_stream_switch
-from vllm_ascend.worker.v2.pp_transport import (
-    make_empty_intermediate_tensors as make_pp_empty_intermediate_tensors,
-)
 
 
 class AscendKimiK3RoutedLinear(ReplicatedLinear):

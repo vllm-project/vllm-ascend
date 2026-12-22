@@ -18,6 +18,7 @@ from vllm.sequence import IntermediateTensors
 
 from tests.deepseek_v41_utils import allocate_cache_views, make_cache_config
 from vllm_ascend.attention.dsa_v41 import scatter_cache_sk
+from vllm_ascend.distributed.pp_transport import pp_util as pp_transport
 from vllm_ascend.models.deepseek_v41 import decoder_replay_layers as replay_mod
 from vllm_ascend.models.deepseek_v41 import model as v41_model
 from vllm_ascend.models.deepseek_v41.cache_config import (
@@ -27,7 +28,6 @@ from vllm_ascend.models.deepseek_v41.cache_config import (
     make_cache_groups,
 )
 from vllm_ascend.models.deepseek_v41.model import CANDIDATE_LENGTHS, CANDIDATES, TOPK, TOPK_LENGTHS, build_layer_plan
-from vllm_ascend.worker.v2 import pp_transport
 
 
 def _config():

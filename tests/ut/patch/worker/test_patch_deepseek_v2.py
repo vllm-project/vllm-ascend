@@ -9,21 +9,21 @@ from vllm.model_executor.models.deepseek_v2 import DeepseekV2ForCausalLM, Deepse
 from vllm.sequence import IntermediateTensors
 from vllm.v1.worker.gpu.pp_utils import PPHandler
 
+import vllm_ascend.distributed.pp_transport.pp_util as pp_transport
 import vllm_ascend.patch.worker.patch_deepseek_v2 as patch_deepseek_v2
-import vllm_ascend.worker.v2.pp_transport as pp_transport
-from vllm_ascend.patch.worker.patch_deepseek_v2 import (
-    _patched_deepseek_v2_model_init,
-    _patched_forward,
-    _should_skip_indexer_init,
-)
-from vllm_ascend.utils import vllm_version_is
-from vllm_ascend.worker.v2.pp_transport import (
+from vllm_ascend.distributed.pp_transport.pp_util import (
     PPTransportDataType,
     add_pp_transport_tensors,
     configure_pp_topk_transport,
     get_pp_transport_tensors,
     make_empty_intermediate_tensors,
 )
+from vllm_ascend.patch.worker.patch_deepseek_v2 import (
+    _patched_deepseek_v2_model_init,
+    _patched_forward,
+    _should_skip_indexer_init,
+)
+from vllm_ascend.utils import vllm_version_is
 
 
 def _config(**overrides) -> SimpleNamespace:
