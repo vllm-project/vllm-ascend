@@ -386,7 +386,7 @@ jobs:
          (needs.prepare.outputs.mode == 'e2e' && needs.prepare.outputs.basic_missing == 'true'))
       }}
     runs-on: linux-amd64-cpu-2-hk
-    timeout-minutes: 15
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -397,12 +397,17 @@ jobs:
           ref: ${{ needs.prepare.outputs.head_sha }}
           persist-credentials: false
 
+      - name: Mark workspace safe for git
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
       - name: Initialize CodeQL
         uses: github/codeql-action/init@v4
         with:
           languages: ${{ matrix.language }}
           build-mode: ${{ matrix.build-mode }}
           tools: linked
+          ram: 3072
+          threads: 2
 
       - name: Perform CodeQL analysis
         uses: github/codeql-action/analyze@v4
@@ -410,6 +415,9 @@ jobs:
           category: "/language:${{ matrix.language }}"
           output: sarif-results
           upload: never
+          upload-database: false
+          ram: 3072
+          threads: 2
 
       - name: Checkout gate script from the base commit
         uses: actions/checkout@v7

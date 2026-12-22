@@ -334,7 +334,7 @@ a5:
         # /nightly qwen3.6-27B-w8a8c8-A5
         run-on-recipe: true
       - name: Qwen4-35B-A3B-W4A8C8-A5-PD
-        os: linux-aarch64-a5-8
+        os: linux-aarch64-a5-fed-8
         config_file_path: Qwen4-35B-A3B-W4A8C8-A5-PD.yaml
         config_base_path: tests/SIT/cases/models/configs/Qwen
         # Single-node 1P1D PD Recipe on one A5 host. Trigger with:
@@ -345,7 +345,7 @@ a5:
         config_file_path: qwen3.6-35B-W4A8-A5.yaml
         config_base_path: tests/SIT/cases/models/configs/Qwen
       - name: Qwen3.8-Flash-Next-w4a8-mxfp-A5
-        os: linux-aarch64-a5-8
+        os: linux-aarch64-a5-fed-8
         config_file_path: Qwen3.8-Flash-Next-w4a8-mxfp-A5.yaml
         config_base_path: tests/SIT/cases/models/configs/Qwen
       - name: mr-v2-mtp-logprobs-a5
@@ -401,6 +401,6 @@ a5:
         config_file_path: Step3_7_Flash_W8A8_A5.yaml
         config_base_path: tests/SIT/cases/models/configs/Step
       - name: Step-5-Preview-w8a8-mxfp8-E176
-        os: linux-aarch64-a5-8
+        os: linux-aarch64-a5-fed-8
         config_file_path: Step-5-Preview-w8a8-mxfp8-E176.yaml
         config_base_path: tests/SIT/cases/models/configs/Step
