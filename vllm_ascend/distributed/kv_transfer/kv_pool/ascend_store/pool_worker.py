@@ -677,9 +677,7 @@ class BaseKVPoolWorker(ABC):
         if n_local <= 0:
             return sum(gbl)
         shard_bytes = sum(gbl)
-        # Each shared GVA holds consecutive DCP shards. The exact sum
-        # includes every entry even when layer sizes differ, so averaging
-        # and rounding the stride up to a huge page are unnecessary.
+        # A shared GVA object packs one shard per DCP rank.
         if self.put_step > 1 and self.dcp_size > 1:
             return shard_bytes * self.dcp_size
         return shard_bytes
