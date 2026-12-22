@@ -20,7 +20,7 @@ from vllm.v1.kv_offload.fs.common import FSLoadStoreSpec
 from vllm.v1.kv_offload.fs.factory import FSWorkerFactory
 from vllm.v1.kv_offload.pointer_utils import resolve_device_pointers
 
-from vllm_ascend.distributed.kv_transfer import register_connector
+from vllm_ascend.distributed.kv_transfer import register_nds_backend
 
 
 def check(root: str, device: torch.device, chunks: int, threads: int) -> None:
@@ -88,6 +88,6 @@ if __name__ == "__main__":
     if args.chunks < 1:
         parser.error("chunks must be positive")
     torch.npu.set_device(args.device)
-    register_connector()
+    register_nds_backend()
     with tempfile.TemporaryDirectory(dir=args.root) as scratch:
         check(scratch, torch.device("npu", args.device), args.chunks, args.threads)

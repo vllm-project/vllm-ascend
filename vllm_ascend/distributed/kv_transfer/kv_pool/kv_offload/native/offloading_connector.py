@@ -10,6 +10,7 @@ from dataclasses import replace
 
 import torch
 from vllm.config import VllmConfig
+from vllm.config.kv_transfer import KVTransferConfig
 from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.canonical_mapping import (
     derive_canonical_mappings,
@@ -342,6 +343,20 @@ class AscendOffloadingConnector(OffloadingConnector):
     """vLLM OffloadingConnector with an Ascend layout adapter."""
 
     connector_worker: OffloadingConnectorWorker | None
+
+    @classmethod
+    def supports_sleep_mode(cls, kv_transfer_config: KVTransferConfig) -> bool:
+        # Sleep can remap the physical pages behind a registered HBM address.
+        extra = kv_transfer_config.kv_connector_extra_config
+        if extra.get("spec_name") == "FSOffloadingSpec":
+            from vllm.v1.kv_offload.fs.factory import FSWorkerFactory
+
+            from .nds_worker import NDSOffloadingWorker
+
+            # Resolve aliases and fs_backend_module_path just as FSOffloadingSpec does.
+            if issubclass(FSWorkerFactory.get_worker_cls(extra), NDSOffloadingWorker):
+                return False
+        return super().supports_sleep_mode(kv_transfer_config)
 
     @classmethod
     def get_required_kvcache_layout(cls, vllm_config: VllmConfig) -> str | None:

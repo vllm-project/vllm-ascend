@@ -202,11 +202,16 @@ host buffers for KV payloads. The default CPU offload configuration is unchanged
   Its availability depends on the kernel and driver distribution. CANN alone
   does not establish support for this path. The worker needs access to
   `/dev/p2p_device` and a writable mount supporting direct I/O and atomic rename.
+- Disable sleep mode. Sleep can remap the HBM pages registered with NDS.
 - Use one NDS owner per process. The worker requires 4096-byte alignment
   for row addresses, strides and unpadded transfer sizes. It reports an
   initialization error if registration or the startup byte check fails.
   It does not retry through host staging.
 - Use a dedicated trusted directory shared by the relevant local ranks.
+  Each rank checks its `.nds-layout.json` file at startup. Existing rank directories
+  with a missing, invalid or incompatible layout require a fresh `root_dir`.
+  The check covers the file format version and ordered KV references and byte
+  lengths. It cannot detect semantic changes that preserve those fields.
   Use a fresh directory when changing model weights, KV format, physical
   layout or storage backend. Index eviction leaves files on disk. Monitor
   free space and clean old directories while the participating engines are stopped.

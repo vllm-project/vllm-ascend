@@ -54,10 +54,8 @@ def _register_with_class_name_alias(name: str, module_path: str, class_name: str
         KVConnectorFactory.register_connector(class_name, module_path, class_name)
 
 
-def register_connector():
-    # Override vLLM KV offloading specs with Ascend NPU handlers. The
-    # scheduler-side managers stay upstream; only worker-side transfers use
-    # torch.npu streams and the Ascend batched memcpy op.
+def register_nds_backend() -> None:
+    """Register just the lazy FS backend, including for standalone diagnostics."""
     from vllm.v1.kv_offload.factory import OffloadingSpecFactory
 
     # Older vLLM releases have no direct filesystem backend registry.
@@ -71,6 +69,14 @@ def register_connector():
                 "NDSOffloadingWorker",
             )
 
+
+def register_connector():
+    # Override vLLM KV offloading specs with Ascend NPU handlers. The
+    # scheduler-side managers stay upstream; only worker-side transfers use
+    # torch.npu streams and the Ascend batched memcpy op.
+    from vllm.v1.kv_offload.factory import OffloadingSpecFactory
+
+    register_nds_backend()
     for name, class_name in (
         ("CPUOffloadingSpec", "NPUOffloadingSpec"),
         ("TieringOffloadingSpec", "NPUTieringOffloadingSpec"),
