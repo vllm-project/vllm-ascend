@@ -165,10 +165,11 @@ class AscendDflashProposer(AscendEagleProposer):
         num_query_tokens = min(num_tokens, self.max_query_tokens)
 
         (
+            _,
             num_input_tokens,
             num_tokens_across_dp,
             _,
-        ) = self.runner._sync_metadata_across_dp(num_query_tokens, is_draft_model=True)
+        ) = self.runner._sync_metadata_across_dp(num_query_tokens, is_draft_model=True, return_should_ubatch=True)
 
         if not self.use_cuda_graph:
             aclgraph_runtime_mode = CUDAGraphMode.NONE

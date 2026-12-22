@@ -47,10 +47,12 @@ import torch.nn.functional as F
 from torch.nn.parameter import Parameter
 from vllm.distributed import (
     split_tensor_along_last_dim,
+    tensor_model_parallel_all_gather,
     tensor_model_parallel_all_reduce,
     tensor_model_parallel_reduce_scatter,
 )
 from vllm.distributed.parallel_state import get_tp_group
+from vllm.forward_context import get_forward_context
 from vllm.logger import logger
 from vllm.model_executor.models.utils import extract_layer_index
 
@@ -176,7 +178,13 @@ class MLPColumnParallelOp(CustomColumnParallelOp):
         bias = self.bias if not self.skip_bias_add else None
         # Matrix multiply.
         assert self.quant_method is not None
-        input_parallel = self.comm_group.all_gather(input_, 0)
+        forward_context = get_forward_context()
+        if forward_context.dbo_enabled:
+            forward_context.dbo_template.dbo_linear_column_hook(is_record=True)
+            input_parallel = self.comm_group.all_gather(input_, 0)
+            forward_context.dbo_template.dbo_linear_column_hook(is_record=False)
+        else:
+            input_parallel = self.comm_group.all_gather(input_, 0)
         output = self.quant_method.apply(self.layer, input_parallel, bias)
 
         output_bias = self.bias if self.skip_bias_add else None
@@ -298,7 +306,20 @@ class SequenceColumnParallelOp(CustomColumnParallelOp):
         # Matrix multiply.
         assert self.quant_method is not None
         need_all_gather = not (extract_layer_index(self.layer.prefix) == 0 and is_vl_model() and "attn" in self.prefix)
-        input_ = torch.ops.vllm.maybe_all_gather_and_maybe_unpad(input_, label=need_all_gather)
+
+        # dbo overlap for qwen3 moe with flashcomm1
+        forward_context = get_forward_context()
+        if forward_context.dbo_enabled:
+            forward_context.dbo_template.dbo_linear_column_hook(is_record=True)
+            if get_forward_context().flash_comm_v1_enabled and need_all_gather:
+                input_ = tensor_model_parallel_all_gather(input_, 0)
+
+            forward_context.dbo_template.dbo_linear_column_hook(is_record=False)
+
+            input_ = torch.ops.vllm.maybe_all_gather_and_maybe_unpad(input_, do_comm=False, label=need_all_gather)
+        else:
+            input_ = torch.ops.vllm.maybe_all_gather_and_maybe_unpad(input_, label=need_all_gather)
+
         output_parallel = self.quant_method.apply(self.layer, input_, bias)
 
         if self.gather_output:
@@ -329,6 +350,11 @@ class SequenceRowParallelOp(CustomRowParallelOp):
         if self.tp_size == 1 or not self.reduce_results:
             output = self.quant_method.apply(self.layer, input_parallel, bias=bias_)
         else:
+            # for dbo + fc2 , we combine the alltoall with the next
+            # reduce scatter to achieve better overlap performance
+            forward_context = get_forward_context()
+            if forward_context.dbo_enabled:
+                forward_context.dbo_template.dbo_linear_row_hook(is_record=True)
             output = torch.ops.vllm.matmul_and_reduce(input_parallel, self.unique_prefix)
 
         output_bias = self.bias if self.skip_bias_add else None
@@ -363,6 +389,9 @@ class SequenceRowParallelOp(CustomRowParallelOp):
 
         from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 
+        forward_context = get_forward_context()
+        if forward_context.dbo_enabled:
+            forward_context.dbo_template.dbo_linear_row_hook(is_record=False)
         from vllm_ascend.quantization.method_adapters import AscendLinearMethod
         from vllm_ascend.quantization.methods import AscendW8A8LinearMethod
 
@@ -410,8 +439,14 @@ class SequenceRowParallelOp(CustomRowParallelOp):
             output = torch.add(output, torch.mul(quant_bias, deq_scale).to(self.layer.params_dtype))
         else:
             output_parallel = self.layer.quant_method.apply(self.layer, x, bias=bias_)
-            output = tensor_model_parallel_reduce_scatter(output_parallel, 0)
-
+            # A2 DBO for FC1, overlap the o_proj + moe prepare
+            forward_context = get_forward_context()
+            if forward_context.dbo_enabled:
+                forward_context.dbo_template.dbo_linear_row_hook(is_record=True)
+                output = tensor_model_parallel_reduce_scatter(output_parallel, 0)
+                forward_context.dbo_template.dbo_linear_row_hook(is_record=False)
+            else:
+                output = tensor_model_parallel_reduce_scatter(output_parallel, 0)
         return output
 
     def update_attrs(self):
