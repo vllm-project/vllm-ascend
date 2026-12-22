@@ -52,9 +52,38 @@ delays in exchanging tensor metadata over Gloo can stall the next pipeline
 stage even when the NPU interconnect is fast.
 
 On each node, set `GLOO_SOCKET_IFNAME` to the local high-speed interface
-before starting vLLM or Ray. Run `ip route get <peer-IP>` with the peer's
-high-speed IP address to check the route. Use `ethtool <physical-interface>`
-to verify the link speed. For a VLAN, check the parent interface.
+before starting vLLM or Ray.
+
+??? tip "Check the network interface and link speed"
+
+    For container deployments, the following steps assume host networking.
+
+    1. In the vLLM runtime environment, find the network interface
+        (`Iface`) for the peer node's IPv4 subnet.
+
+        ```bash
+        route -n
+        ```
+
+    2. For a physical interface, skip to step 3. For a VLAN, run the
+        following command on the host with sufficient privileges.
+        The third column lists the VLAN's parent interface.
+
+        ```bash
+        cat /proc/net/vlan/config
+        ```
+
+    3. On the host, replace `<physical_interface>` with the physical
+        interface name (the parent for a VLAN) and check its link speed and state.
+
+        ```bash
+        cat /sys/class/net/<physical_interface>/{speed,operstate}
+        ```
+
+        An active 200 Gbit/s link shows `200000` (Mbit/s) and `up`.
+
+    Set `GLOO_SOCKET_IFNAME` to the interface identified in step 1,
+    even if it is a VLAN.
 
 ### Single-Node Deployment
 
