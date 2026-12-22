@@ -1,4 +1,0 @@
-pr: 27646
-entries:
-  - category: performance
-    text: Reduced peak activation memory for DeepSeek V4 with Breakable ACLGraph, leaving more memory available for the KV cache.
