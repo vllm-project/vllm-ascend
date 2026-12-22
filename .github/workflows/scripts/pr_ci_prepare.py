@@ -36,6 +36,7 @@ import base64
 import fnmatch
 import json
 import os
+import re
 import sys
 import urllib.error
 import urllib.request
@@ -277,20 +278,12 @@ def evaluate_path_filters(changed_files: list[str]) -> dict[str, bool]:
 
 
 def is_valid_release_tag(value: str) -> bool:
-    """Match ^v[0-9]+\\.[0-9]+\\.[0-9]+([.-].*)?$ without third-party regex."""
-    if not value.startswith("v"):
-        return False
-    rest = value[1:]
-    sep_idx = len(rest)
-    for ch in ("-",):
-        idx = rest.find(ch)
-        if idx != -1:
-            sep_idx = min(sep_idx, idx)
-    parts = rest[:sep_idx].split(".")
-    if len(parts) < 3:
-        return False
-    return all(part.isdigit() for part in parts[:3])
+    r"""Match ^v[0-9]+\.[0-9]+\.[0-9]+(rc[0-9]+)?([.-].*)?$ without third-party regex.
 
+    Mirrors ``resolve_vllm_refs.TAG_PATTERN``: PEP 440 pre-releases have no
+    separator between the patch number and the rc suffix (e.g. v0.36.0rc0).
+    """
+    return re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(?:rc[0-9]+)?(?:[.-].*)?", value) is not None
 
 def is_valid_commit_sha(value: str) -> bool:
     """Match ^[0-9a-f]{7,40}$ without third-party regex."""
