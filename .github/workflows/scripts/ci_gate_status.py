@@ -740,7 +740,14 @@ def write_status(
         if patched_any:
             return
 
-    if existing:
+    # Only PATCH an already-completed check run in place when its conclusion is
+    # unchanged (e.g. refreshing the summary on repeated reviews). When the
+    # conclusion flips (failure -> success after `/ci rerun` or approval, or
+    # success -> failure), mutating an already-completed check run in place
+    # leaves `completed_at` frozen and can leave GitHub's branch-protection
+    # merge box stuck on the prior conclusion; POST a fresh completed check run
+    # instead so GitHub re-evaluates the required `ci-gate` check.
+    if existing and existing[0].get("conclusion") == conclusion:
         try:
             gh_request(
                 f"{API_ROOT}/repos/{repo}/check-runs/{existing[0]['id']}",

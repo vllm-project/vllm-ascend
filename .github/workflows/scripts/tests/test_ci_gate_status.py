@@ -911,6 +911,7 @@ class TestWriteStatusCheckRun:
                             "app": {"slug": "github-actions"},
                             "external_id": cgs.GATE_CHECK_EXTERNAL_ID,
                             "status": "completed",
+                            "conclusion": "success",
                         }
                     ]
                 }
@@ -921,6 +922,64 @@ class TestWriteStatusCheckRun:
         monkeypatch.setattr(cgs, "gh_request", fake_gh)
         cgs.write_status("o/r", "abc", self._verdict("success"), "https://example/run/3", "chk-tok")
         assert methods == ["GET", "PATCH", "POST"]
+
+    def test_posts_fresh_check_run_when_completed_conclusion_changes(self, monkeypatch):
+        calls: list[tuple[str, str, dict | None]] = []
+
+        def fake_gh(url, token, body=None, method="GET"):
+            calls.append((method, url, body))
+            if "/check-runs?" in url:
+                return {
+                    "check_runs": [
+                        {
+                            "id": 605,
+                            "name": "ci-gate",
+                            "app": {"slug": "github-actions"},
+                            "external_id": cgs.GATE_CHECK_EXTERNAL_ID,
+                            "status": "completed",
+                            "conclusion": "failure",
+                        }
+                    ]
+                }
+            return {"id": 606}
+
+        monkeypatch.setattr(cgs, "gh_request", fake_gh)
+        cgs.write_status("o/r", "abc", self._verdict("success"), "https://example/run/8", "chk-tok")
+        assert [m for m, _, _ in calls] == ["GET", "POST"]
+        assert calls[-1][1].endswith("/repos/o/r/check-runs")
+        body = calls[-1][2]
+        assert body is not None
+        assert body["status"] == "completed"
+        assert body["conclusion"] == "success"
+
+    def test_patches_completed_check_run_when_conclusion_unchanged(self, monkeypatch):
+        calls: list[tuple[str, str, dict | None]] = []
+
+        def fake_gh(url, token, body=None, method="GET"):
+            calls.append((method, url, body))
+            if "/check-runs?" in url:
+                return {
+                    "check_runs": [
+                        {
+                            "id": 607,
+                            "name": "ci-gate",
+                            "app": {"slug": "github-actions"},
+                            "external_id": cgs.GATE_CHECK_EXTERNAL_ID,
+                            "status": "completed",
+                            "conclusion": "success",
+                        }
+                    ]
+                }
+            return {"id": 607}
+
+        monkeypatch.setattr(cgs, "gh_request", fake_gh)
+        cgs.write_status("o/r", "abc", self._verdict("success"), "https://example/run/9", "chk-tok", summary="updated")
+        assert [m for m, _, _ in calls] == ["GET", "PATCH"]
+        assert calls[-1][1].endswith("/repos/o/r/check-runs/607")
+        body = calls[-1][2]
+        assert body is not None
+        assert body["conclusion"] == "success"
+        assert body["output"]["summary"] == "updated"
 
     def test_skip_revoke_detects_existing_check_run_ownership(self, monkeypatch):
         monkeypatch.setattr(
