@@ -4,6 +4,10 @@ Cross-domain rules every PR is checked against. Owned by all maintainers
 (multi-approval to change). Distilled from `AGENTS.md`; keep entries stable
 IDs (`L1#slug`) so agent findings can cite them.
 
+See `L1/principles.md` for the three-step review logic chain (purpose →
+implementation → architecture) and `L1/reviewer-rules.md` for the `L1#rb-*`
+reviewer-experience rules.
+
 ## Configuration
 
 - `L1#no-new-env-vars` [Default: MUST-FIX]: Adding an environment variable is not allowed. New

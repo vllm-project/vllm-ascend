@@ -14,6 +14,10 @@ those inputs instead of re-reading planning metadata.
 
 - Read ONLY the rule files listed under **Assigned rules** (plus
   `context/architecture.md` when locating unfamiliar components).
+- When `L1/principles.md` is assigned, apply its three-step logic chain
+  (purpose → implementation → architecture) to the PR before grading findings.
+  When `L1/reviewer-rules.md` is assigned, cite the specific `L1#rb-*` rule ID
+  in `rule` and `grading_basis`.
 - **Respect `Owned by other groups (DO NOT audit)`:** Other groups are
   explicitly responsible for those rules and dimensions. Do NOT treat them as
   general/unspecified defects and do NOT spend tool calls re-auditing them.
