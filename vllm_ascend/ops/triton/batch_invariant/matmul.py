@@ -372,6 +372,8 @@ def linear_persistent(x, y, bias=None):
     if bias is not None:
         assert bias.dim() == 1, "bias must be a 1D tensor"
         assert bias.shape[0] == N, f"Bias dimension mismatch: y.shape[0]={N}, bias.shape[0]={bias.shape[0]}"
+        assert bias.device == x.device, f"Device mismatch: x is on {x.device}, bias is on {bias.device}"
+        assert bias.dtype == x.dtype, f"Dtype mismatch: x is {x.dtype}, bias is {bias.dtype}"
 
     # Allocate output tensor (same data type as x)
     output = torch.zeros((M, N), dtype=x.dtype, device=x.device)
@@ -581,6 +583,9 @@ def linear_batch_invariant(input_, weight, bias=None):
     if use_fused_bias:
         output = linear_persistent(input_2d, weight, bias)
     else:
+        output = linear_persistent(input_2d, weight)
+    output = output.reshape(input_shape[:-1] + (weight.shape[0],))
+    if not use_fused_bias:
         # Preserve the previous wrapper behavior for direct calls outside the aten::linear contract.
-        output = linear_persistent(input_2d, weight) + bias
-    return output.reshape(input_shape[:-1] + (weight.shape[0],))
+        output = output + bias
+    return output

@@ -186,6 +186,40 @@ def test_linear_batch_invariant_mixed_dtype_bias_compatibility():
 
 
 @pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+def test_linear_batch_invariant_broadcast_bias_compatibility():
+    """The fallback must restore leading dimensions before broadcasting bias."""
+    torch.manual_seed(SEED)
+    input_ = (torch.randn((2, 3, 65), dtype=torch.float32) * 0.2).to(dtype=torch.float16, device=DEVICE)
+    weight = (torch.randn((131, 65), dtype=torch.float32) * 0.2).to(dtype=torch.float16, device=DEVICE)
+    bias = (torch.randn((2, 1, 131), dtype=torch.float32) * 0.1).to(dtype=torch.float16, device=DEVICE)
+
+    actual = linear_batch_invariant(input_, weight, bias)
+    expected = (torch.matmul(input_.cpu().float(), weight.cpu().float().T) + bias.cpu().float()).to(torch.float16)
+
+    assert actual.shape == (2, 3, 131)
+    assert_kernel_close(actual, expected)
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+def test_linear_persistent_bias_input_validation():
+    """Direct fused calls must reject device and dtype mismatches before launch."""
+    x = torch.randn((7, 65), dtype=torch.float16, device=DEVICE)
+    weight = torch.randn((131, 65), dtype=torch.float16, device=DEVICE)
+    bias = torch.randn((131,), dtype=torch.float16, device=DEVICE)
+
+    with pytest.raises(AssertionError, match="Device mismatch"):
+        linear_persistent(x, weight, bias.cpu())
+    with pytest.raises(AssertionError, match="Dtype mismatch"):
+        linear_persistent(x, weight, bias.float())
+
+
+@pytest.mark.skipif(
     get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
 )
 @pytest.mark.parametrize(
