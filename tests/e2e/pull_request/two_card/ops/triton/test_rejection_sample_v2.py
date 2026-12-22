@@ -4,6 +4,7 @@
 
 import gc
 from itertools import product
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -166,10 +167,13 @@ def test_synthetic_rejection_sample(
     torch.npu.empty_cache()
 
 
-@pytest.mark.skipif(
+_requires_ascend = pytest.mark.skipif(
     get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
     reason="Requires Ascend A2/A3/A5",
 )
+
+
+@_requires_ascend
 @pytest.mark.parametrize("has_draft_logits", [True, False])
 @pytest.mark.parametrize("use_block_verification", [False, True])
 @torch.inference_mode()
@@ -238,6 +242,131 @@ def test_draft_vocab_narrower_than_target_vocab(has_draft_logits: bool, use_bloc
 
     gc.collect()
     torch.npu.empty_cache()
+
+
+def _check_narrow_draft_matches_padding(draft_vocab_size, expected_counts: int | torch.Tensor, **inputs):
+    padded, padded_counts = rejection_sample(**inputs)
+    inputs["draft_logits_cache"] = inputs["draft_logits_cache"][..., :draft_vocab_size].contiguous()
+    sampled, counts = rejection_sample(**inputs)
+    if isinstance(expected_counts, int):
+        expected_counts = torch.full_like(padded_counts, expected_counts)
+    assert torch.equal(counts, padded_counts)
+    assert torch.equal(counts, expected_counts)
+    valid = torch.arange(sampled.shape[1], device=sampled.device)[None, :] < counts[:, None]
+    assert torch.equal(sampled[valid], padded[valid])
+    return sampled
+
+
+@_requires_ascend
+@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="The release truncates the target vocabulary to the draft width")
+@pytest.mark.parametrize("use_entropy_verify", [False, True])
+@torch.inference_mode()
+def test_narrow_draft_sampled_beyond_draft_vocab_does_not_read_oob(use_entropy_verify):
+    """Target-only draft token IDs must be masked instead of reading adjacent step logits."""
+    vocab_size, draft_vocab_size = 64, 32
+    num_trials, num_steps = 2, 2
+    target = torch.full((vocab_size,), -torch.inf, device="npu")
+    draft = target.clone()
+    target[draft_vocab_size] = 0.0
+    draft[0] = 0.0
+    inputs = _build_rejection_sample_inputs(target, draft, num_steps, temperature=1.0, num_trials=num_trials)
+    inputs["target_logits"].view(num_trials, num_steps + 1, vocab_size)[:, 1] = draft
+    draft_ids = torch.tensor([draft_vocab_size, 0], device="npu")
+    inputs["draft_sampled"].view(num_trials, num_steps + 1)[:, 1:] = draft_ids
+    # Offset draft_vocab_size from step 0 aliases step 1 token 0 in contiguous narrow layout:
+    # 100.0 forces false rejection in standard verify; 0.0 forces false acceptance in entropy verify.
+    inputs["draft_logits_cache"][:, 1, 0] = 0.0 if use_entropy_verify else 100.0
+
+    expected = [draft_vocab_size] if use_entropy_verify else [draft_vocab_size, 0, draft_vocab_size]
+    sampled = _check_narrow_draft_matches_padding(
+        draft_vocab_size,
+        expected_counts=len(expected),
+        num_speculative_steps=num_steps,
+        use_entropy_verify=use_entropy_verify,
+        **inputs,
+    )
+    assert sampled[:, : len(expected)].cpu().tolist() == [expected] * num_trials
+
+
+@_requires_ascend
+@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="The release truncates the target vocabulary to the draft width")
+@pytest.mark.parametrize(
+    "verification,temperature,cache_kind",
+    [
+        ("standard", 0.0, "tensor"),
+        ("block", 0.0, "tensor"),
+        ("standard", 1.0, "cache"),
+        ("standard", 1.0, "none"),
+        ("block_entropy", 1.0, "none"),
+    ],
+)
+@torch.inference_mode()
+def test_narrow_draft_preserves_target_only_recovery_and_bonus(verification, temperature, cache_kind):
+    """Recovery and bonus sampling must keep target-only tokens across verification modes."""
+    draft = torch.tensor([10.0, -torch.inf, -torch.inf], device="npu")
+    vocab_size = draft.numel()
+    inputs = _build_rejection_sample_inputs(draft.flip(0), draft, 1, temperature, num_trials=2)
+    inputs["target_logits"].view(2, 2, vocab_size)[1, 0] = draft
+    if cache_kind == "none":
+        inputs["draft_logits_cache"] = None
+    else:
+        values = inputs["draft_logits_cache"][..., :-1].contiguous()
+        inputs["draft_logits_cache"] = (
+            SimpleNamespace(values=values, row_mapping=None) if cache_kind == "cache" else values
+        )
+
+    sampled, counts = rejection_sample(
+        **inputs,
+        num_speculative_steps=1,
+        use_block_verification="block" in verification,
+        use_entropy_verify="entropy" in verification,
+    )
+    assert counts.cpu().tolist() == [1, 2]
+    assert sampled[0, 0] == vocab_size - 1
+    assert sampled[1].cpu().tolist() == [0, vocab_size - 1]
+
+
+@_requires_ascend
+@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="The release truncates the target vocabulary to the draft width")
+@pytest.mark.parametrize("verification", ["standard", "block", "entropy", "block_entropy"])
+@pytest.mark.parametrize("draft_vocab_size", [8191, 8193])
+@torch.inference_mode()
+def test_narrow_draft_logits_match_padding_across_vocab_blocks(verification, draft_vocab_size):
+    """Narrow draft rows must match -inf-padded target-width rows across 8192-element blocks."""
+    num_reqs, num_steps, vocab_size = 4, 3, 8201
+    rows_per_req = num_steps + 1
+    draft_ids = torch.tensor([0, draft_vocab_size - 1, 1], device="npu")
+    steps = torch.arange(num_steps, device="npu")
+    draft_logits = torch.full((num_steps, vocab_size), -torch.inf, device="npu")
+    draft_logits[steps, draft_ids] = 0.0
+    bonus_logits = torch.full((1, vocab_size), -torch.inf, device="npu")
+    bonus_logits[0, -1] = 0.0
+    target_logits = torch.cat((draft_logits, bonus_logits)).repeat(num_reqs, 1, 1)
+    target_logits[steps, steps] = bonus_logits
+    draft_sampled = torch.zeros((num_reqs, rows_per_req), dtype=torch.int64, device="npu")
+    draft_sampled[:, 1:] = draft_ids
+    idx_mapping = torch.arange(num_reqs, dtype=torch.int32, device="npu")
+
+    sampled = _check_narrow_draft_matches_padding(
+        draft_vocab_size,
+        expected_counts=torch.arange(1, num_steps + 2, dtype=torch.int32, device="npu"),
+        target_logits=target_logits.view(-1, vocab_size),
+        draft_logits_cache=draft_logits.repeat(num_reqs, 1, 1),
+        draft_sampled=draft_sampled.reshape(-1),
+        cu_num_logits=torch.arange(num_reqs + 1, dtype=torch.int32, device="npu") * rows_per_req,
+        pos=torch.arange(num_reqs * rows_per_req, dtype=torch.int32, device="npu"),
+        idx_mapping=idx_mapping,
+        expanded_idx_mapping=idx_mapping.repeat_interleave(rows_per_req),
+        expanded_local_pos=torch.arange(rows_per_req, dtype=torch.int32, device="npu").repeat(num_reqs),
+        temperature=torch.ones(num_reqs, device="npu"),
+        seed=torch.arange(num_reqs, dtype=torch.int64, device="npu"),
+        num_speculative_steps=num_steps,
+        use_block_verification="block" in verification,
+        use_entropy_verify="entropy" in verification,
+    )
+    for step in range(num_steps + 1):
+        assert sampled[step, step] == vocab_size - 1
+        assert torch.equal(sampled[step, :step], draft_ids[:step])
 
 
 @pytest.mark.skipif(
@@ -514,12 +643,16 @@ def test_block_verification_keeps_greedy_results(has_draft_logits):
 
 @pytest.mark.skipif(vllm_version_is("0.35.0"), reason="The release lacks independent draft temperature")
 @pytest.mark.parametrize("use_block_verification", [False, True])
+@pytest.mark.parametrize("draft_vocab_size", [1024, 512])
 @torch.inference_mode()
-def test_independent_draft_temperature(use_block_verification):
+def test_independent_draft_temperature(use_block_verification, draft_vocab_size):
     torch.manual_seed(23)
     target = torch.randn(1024, device="npu")
-    draft = torch.randn_like(target)
-    inputs = _build_rejection_sample_inputs(target, draft, num_speculative_steps=3, temperature=1.0, num_trials=256)
+    draft = torch.randn(draft_vocab_size, device="npu")
+    inputs = _build_rejection_sample_inputs(
+        target[:draft_vocab_size], draft, num_speculative_steps=3, temperature=1.0, num_trials=256
+    )
+    inputs["target_logits"] = target.unsqueeze(0).expand(inputs["target_logits"].shape[0], -1).contiguous()
     options = dict(num_speculative_steps=3, use_block_verification=use_block_verification, use_entropy_verify=False)
     expected, expected_counts = rejection_sample(**inputs, **options)
     # Doubling both logits and draft temperature preserves the proposal distribution.

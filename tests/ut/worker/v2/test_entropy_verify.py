@@ -172,21 +172,33 @@ def test_unsharded_draft_logits_cache_values_flow_to_kernels(inputs, launches):
     assert call.args[15 if vllm_version_is("0.35.0") else 16] is None
 
 
-def test_narrower_draft_vocab_launches_match_upstream_lane(inputs, launches):
-    inputs["draft_logits_cache"] = torch.zeros(1, 1, 2)
+@pytest.mark.parametrize("cache,draft_vocab_size", [("tensor", 2), ("unsharded", 2), ("tensor", 3), (None, 3)])
+def test_narrower_draft_vocab_launches_match_upstream_lane(inputs, launches, cache, draft_vocab_size):
+    if cache is not None:
+        draft = torch.zeros(1, 1, draft_vocab_size + 1)[..., :draft_vocab_size]
+        inputs["draft_logits_cache"] = (
+            SimpleNamespace(values=draft, row_mapping=None) if cache == "unsharded" else draft
+        )
     utils.rejection_sample(**inputs, use_block_verification=True, use_entropy_verify=False)
 
+    rejection = launches["_probabilistic_rejection_kernel"].call_args
+    rejection_draft_width_index = 17
+    assert rejection.args[rejection_draft_width_index] == draft_vocab_size
+    assert rejection.kwargs["HAS_DRAFT_LOGITS"] is (cache is not None)
     for name, draft_width_index in (
         ("_compute_block_stats_kernel", 15),
         ("_compute_cumulative_log_p_kernel", 11),
         ("_compute_local_residual_mass_kernel", 12),
     ):
+        if cache is None and name == "_compute_local_residual_mass_kernel":
+            launches[name].assert_not_called()
+            continue
         launches[name].assert_called_once()
         args = launches[name].call_args.args
         if vllm_version_is("0.35.0"):
             assert args[draft_width_index] is None
         else:
-            assert args[draft_width_index] == 2
+            assert args[draft_width_index] == draft_vocab_size
             assert args[draft_width_index + 1] is None
     stats_args = launches["_compute_block_stats_kernel"].call_args.args
-    assert stats_args[-2] == (2 if vllm_version_is("0.35.0") else 3)
+    assert stats_args[-2] == (draft_vocab_size if vllm_version_is("0.35.0") else 3)
