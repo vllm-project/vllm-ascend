@@ -5423,15 +5423,13 @@ class TestKVPoolWorkerReachableMasks(unittest.TestCase):
 
     def test_alloc_gvas_for_save_respects_store_mask(self):
         worker = self._make_worker(pcp_size=2, pcp_rank=1, dcp_size=2, dcp_rank=1, tp_size=2, tp_rank=1)
-        worker.total_layers = worker.num_layers
         worker.m_store.batch_alloc.return_value = [101, 103]
         request = self._make_request(store_masks=([False, True, False, True],))
 
         worker._data_plane._alloc_gvas_for_save([request])
 
-        keys, sizes = worker.m_store.batch_alloc.call_args.args[:2]
-        self.assertEqual(keys, ["llama-7b@h1@0@layout:packed-dcp-2", "llama-7b@h3@0@layout:packed-dcp-2"])
-        self.assertEqual(sizes, [128, 128])
+        keys = worker.m_store.batch_alloc.call_args.args[0]
+        self.assertEqual(keys, ["llama-7b@h1@0", "llama-7b@h3@0"])
         self.assertEqual(request.transfer.save_keys, keys)
         self.assertEqual(request.transfer.block_gvas_by_group_np[0].tolist(), [0, 101, 0, 103])
 

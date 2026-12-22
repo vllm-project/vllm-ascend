@@ -3,6 +3,6 @@ entries:
   - category: performance
     text: >-
       Layerwise MemCache uses less pool memory when multiple decode context
-      parallel (DCP) ranks share a KV object. Shards now occupy their exact
-      payload size. Upgrade readers and writers together, as the affected
-      prefixes use new keys and must warm up again.
+      parallel (DCP) ranks share a KV object. Stop all readers and writers,
+      rebuild the affected KV pool, then restart them on the new version.
+      The keys stay the same, but the shard offsets can change.

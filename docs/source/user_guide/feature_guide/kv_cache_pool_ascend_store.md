@@ -64,7 +64,9 @@ This bulk fast path uses physical-page-major object contents instead of the prev
 
 ### Upgrading Layerwise MemCache with DCP
 
-When multiple decode context parallel (DCP) ranks share a KV head and a MemCache object, `AscendStoreConnector` now packs their shards consecutively. This saves up to 2 MiB per shard. The connector uses new keys for these objects, so the first requests after an upgrade rebuild the affected prefixes. Upgrade all readers and writers together to keep sharing cached prefixes.
+When multiple decode context parallel (DCP) ranks share a MemCache object, `AscendStoreConnector` now packs their shards consecutively without rounding each shard up to 2 MiB. The keys stay the same, but the offsets of later shards can change.
+
+Stop all readers and writers that share the affected KV pool. Rebuild the pool before restarting them on the new version. Restarting vLLM alone can leave old objects accessible under the same keys and cause incorrect cache reads.
 
 ### Prefix Cache Retention
 

@@ -170,11 +170,8 @@ class TestMemcachePCPDCP(unittest.TestCase):
             specs.append(SimpleNamespace(layer_names=["state"], kv_cache_spec=_MambaSpec()))
         return specs
 
-    def bind(self, *, pcp=8, dcp=8, tp=1, pp=4, mamba=True, kv_heads=8, use_mla=False, **kwargs):
+    def bind(self, *, pcp=8, dcp=8, tp=1, pp=4, mamba=True, **kwargs):
         config = self.config(pcp=pcp, dcp=dcp, tp=tp, pp=pp, **kwargs)
-        config.model_config.get_total_num_kv_heads = lambda: kv_heads
-        if use_mla:
-            config.model_config.use_mla = True
         specs = self.groups(mamba=mamba)
         return self.production["MemcacheBackend"].bind_layerwise_keys(
             vllm_config=config,
@@ -294,26 +291,12 @@ class TestMemcachePCPDCP(unittest.TestCase):
                     new.make_partial_key("model", "request", group, 1, 20, 0, 0, rank, rank),
                 )
 
-    def test_independent_objects_keep_legacy_keys(self):
+    def test_legacy_tp_and_standalone_dcp_wire_formats_are_unchanged(self):
         for dcp in (1, 8):
             builder = self.bind(tp=8, pcp=1, dcp=dcp, mamba=False)
             self.assertEqual(builder.make_full_key(0, "hash", 0, 0), "model@pp0@hash@0")
             self.assertEqual(builder.make_hit_check_keys(0, "hash", 1), [f"model@pp{s}@hash@0" for s in range(4)])
             self.assertEqual(builder.make_partial_key("model", "r", 0, 1, 20, 0), "model@partial@r@0@1@20@pp0@0")
-
-    def test_shared_dcp_keys_isolate_packed_objects(self):
-        for mamba, kv_heads, use_mla in ((False, 2, False), (True, 8, True)):
-            with self.subTest(mamba=mamba, kv_heads=kv_heads, use_mla=use_mla):
-                legacy = self.bind(tp=8, pcp=1, dcp=8, mamba=mamba)
-                packed = self.bind(tp=8, pcp=1, dcp=8, mamba=mamba, kv_heads=kv_heads, use_mla=use_mla)
-                key = packed.make_full_key(0, "hash", 0, 0, dcp_rank=7)
-                self.assertNotEqual(key, legacy.make_full_key(0, "hash", 0, 0))
-                self.assertEqual(key, packed.make_full_key(0, "hash", 0, 0, dcp_rank=0))
-                self.assertIn(key, packed.make_hit_check_keys(0, "hash", 1))
-                self.assertNotEqual(
-                    packed.make_partial_key("model", "r", 0, 1, 20, 0),
-                    legacy.make_partial_key("model", "r", 0, 1, 20, 0),
-                )
 
     def test_dcp_scales_only_sharded_groups_for_plain_and_uniform_layouts(self):
         groups = self.groups()
