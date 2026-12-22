@@ -15,7 +15,6 @@
 # limitations under the License.
 #
 
-import logging
 from functools import lru_cache, partial, wraps
 from inspect import signature
 
@@ -33,6 +32,7 @@ from vllm.config import get_current_vllm_config_or_none
 from vllm.distributed import get_pcp_group
 from vllm.distributed.parallel_state import GroupCoordinator
 from vllm.forward_context import get_forward_context
+from vllm.logger import logger
 from vllm.model_executor.layers.mamba.gdn.base import GatedDeltaNetAttention
 from vllm.model_executor.layers.mamba.mamba_utils import MambaStateShapeCalculator
 from vllm.model_executor.utils import replace_parameter
@@ -67,8 +67,6 @@ from vllm_ascend.ops.triton.mamba.state_index import gather_ssm_states, scatter_
 from vllm_ascend.ops.triton.qwen4_exp.fused_gdn_prepare import fused_gdn_prepare
 from vllm_ascend.ops.triton.qwen4_exp.gdn_layer_norm_scatter import gdn_layer_norm_scatter_npu
 from vllm_ascend.utils import npu_stream_switch
-
-logger = logging.getLogger(__name__)
 
 _PACKED_CONV_WEIGHT_NAME = "ascend_conv1d_weight"
 _GDN_BA_STREAM: torch.npu.Stream | None = None
@@ -465,7 +463,6 @@ def _stable_token_index(
             )
         buf = torch.empty(capacity, dtype=index.dtype, device=index.device)
         setattr(owner, attr, buf)
-    assert buf.numel() >= n
     buf[:n].copy_(index)
     return buf[:n]
 
