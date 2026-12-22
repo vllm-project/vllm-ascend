@@ -109,9 +109,14 @@ def test_forward_compilation_does_not_trigger_buffer_mutation_guard(monkeypatch,
     monkeypatch.setattr(torch.accelerator, "is_available", lambda: False)
     group = SimpleNamespace(is_first_rank=True, is_last_rank=last_rank)
     monkeypatch.setattr(patch_deepseek_v2, "get_pp_group", lambda: group)
+
+    def layer(positions, hidden, residual, scaling):
+        return hidden + 1, hidden
+
+    layer.use_sequence_parallel_moe = False
     model = SimpleNamespace(
         config=SimpleNamespace(llama_4_scaling=None),
-        layers=[lambda positions, hidden, residual, scaling: (hidden + 1, hidden)],
+        layers=[layer],
         start_layer=0,
         end_layer=1,
         use_sequence_parallel_moe=False,
@@ -160,6 +165,8 @@ def test_aux_relay_matches_unpartitioned_forward(monkeypatch, with_topk, boundar
     def layer(positions, hidden, residual, scaling):
         residual = torch.zeros_like(hidden) if residual is None else residual
         return hidden + 1, residual + 1
+
+    layer.use_sequence_parallel_moe = False
 
     def run(split):
         incoming = None
@@ -344,12 +351,23 @@ def test_model_init_adds_pp_topk_receive_buffer(monkeypatch):
     assert receive_buffers[0].data_ptr() == topk_indices_buffer.data_ptr()
 
 
-def test_pp_forward_propagates_aliased_topk_indices(monkeypatch):
+@pytest.mark.parametrize("layer_sp, num_tokens", [(False, 2), (True, 4), (True, 3), (True, 1)])
+def test_pp_forward_propagates_aliased_topk_indices(monkeypatch, layer_sp, num_tokens):
     pp_group = SimpleNamespace(is_first_rank=False, is_last_rank=False)
     monkeypatch.setattr(patch_deepseek_v2, "get_pp_group", lambda: pp_group)
+    hidden = torch.arange(16, dtype=torch.float32).reshape(4, 4)
+    residual = hidden + 100
+    # Simulate TP rank 1, which holds only padding for a single token.
+    shard_size = (num_tokens + 1) // 2
+    rows = slice(shard_size, 2 * shard_size) if layer_sp else slice(num_tokens)
+    layer = Mock(use_sequence_parallel_moe=layer_sp, return_value=(hidden[rows], residual[rows]))
+    rank0 = torch.cat([hidden[:shard_size], residual[:shard_size]], dim=-1)
+    gather = Mock(side_effect=lambda states, dim: torch.cat([rank0, states], dim=dim))
+    monkeypatch.setattr(patch_deepseek_v2, "tensor_model_parallel_all_gather", gather)
     topk_indices_buffer = torch.zeros((4, 2), dtype=torch.int32)
-    received_topk_indices = topk_indices_buffer[:2]
-    received_topk_indices.copy_(torch.tensor([[1, 2], [3, 4]], dtype=torch.int32))
+    received_topk_indices = topk_indices_buffer[:num_tokens]
+    expected_topk = torch.arange(1, 2 * num_tokens + 1, dtype=torch.int32).reshape(num_tokens, 2)
+    received_topk_indices.copy_(expected_topk)
     model = SimpleNamespace(
         collect_remote_aux_hidden_states=lambda intermediate: [],
         pack_local_aux_hidden_states=lambda states: {},
@@ -357,7 +375,8 @@ def test_pp_forward_propagates_aliased_topk_indices(monkeypatch):
         send_pp_topk_indices=True,
         topk_indices_buffer=topk_indices_buffer,
         config=SimpleNamespace(llama_4_scaling=None),
-        layers=[lambda positions, hidden_states, residual, scaling: (hidden_states, residual)],
+        layers=[layer],
+        hidden_size=4,
         start_layer=0,
         end_layer=1,
         use_sequence_parallel_moe=False,
@@ -366,8 +385,8 @@ def test_pp_forward_propagates_aliased_topk_indices(monkeypatch):
     intermediate_tensors = add_pp_transport_tensors(
         IntermediateTensors(
             {
-                "hidden_states": torch.ones((2, 4)),
-                "residual": torch.zeros((2, 4)),
+                "hidden_states": torch.ones((num_tokens, 4)),
+                "residual": torch.zeros((num_tokens, 4)),
             }
         ),
         PPTransportDataType.TOPK_INDICES,
@@ -377,21 +396,24 @@ def test_pp_forward_propagates_aliased_topk_indices(monkeypatch):
     output = _patched_forward(
         model,
         input_ids=None,
-        positions=torch.arange(2),
+        positions=torch.arange(num_tokens),
         intermediate_tensors=intermediate_tensors,
     )
 
     assert isinstance(output, IntermediateTensors)
-    torch.testing.assert_close(
-        model.topk_indices_buffer[:2],
-        received_topk_indices,
-    )
+    torch.testing.assert_close(output["hidden_states"], hidden[:num_tokens])
+    torch.testing.assert_close(output["residual"], residual[:num_tokens])
+    assert output["hidden_states"].is_contiguous()
+    assert output["residual"].is_contiguous()
+    assert gather.call_count == int(layer_sp)
+    torch.testing.assert_close(model.topk_indices_buffer[:num_tokens], expected_topk)
     transported = get_pp_transport_tensors(
         output,
         PPTransportDataType.TOPK_INDICES,
     )
     assert len(transported) == 1
-    torch.testing.assert_close(transported[0], received_topk_indices)
+    torch.testing.assert_close(transported[0], expected_topk)
+    assert transported[0].data_ptr() == received_topk_indices.data_ptr()
 
 
 def _empty_tensor_factory(batch_size, dtype, device):
