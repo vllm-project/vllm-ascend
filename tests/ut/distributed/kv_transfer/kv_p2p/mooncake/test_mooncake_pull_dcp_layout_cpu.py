@@ -244,6 +244,14 @@ def test_routing_and_block_mapping_follow_layout(
         assert result == [(0, [10, 11], [20, 21])]
 
 
+def test_circular_policy_overrides_sharded_attention_layout(worker):
+    spec = AttentionSpec(dcp_sharded=True)
+    remote = SimpleNamespace(layer_dcp_sizes=[1], block_shapes=[[(1, 16, 4)]])
+    worker.block_shapes = [[(1, 16, 4)]]
+    worker.kv_cache_config.kv_cache_groups[0].manager_cls = CircularBufferManager
+    assert worker._get_layer_remote_tp_rank_groups(0, 0, spec, remote, 1, 4, 1) == [[0, 1, 2, 3]]
+
+
 @pytest.mark.parametrize("sharded,expected", [(False, [0, 1, 2, 3]), (True, [0, 1])])
 def test_scheduler_prompt_blocks_follow_layout(sharded, expected):
     cls = load_class("base_scheduler.py", "MooncakeBaseConnectorScheduler", {"_get_transfer_block_ids"})

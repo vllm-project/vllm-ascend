@@ -703,13 +703,13 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
                         block_size_scales.append(tensor_num_blocks // self.num_blocks)
 
                 layer_names.append(layer_name)
-                layer_block_size = spec.block_size
+                layer_block_size = group.block_size
                 if isinstance(spec, AscendSFAIndexerCacheSpec):
-                    # Keep the scheduler span in the spec; publish rank-local tokens.
+                    # Convert the logical group span to the tokens stored on this rank.
                     layer_block_size //= spec.indexer_cp_size
                     layer_block_size *= spec.sfa_dcp_replicated_indexer_size
                 layer_block_sizes.append(layer_block_size)
-                layer_dcp_sizes.append(1 if is_circular else get_spec_dcp_size(spec, self.dcp_size))
+                layer_dcp_sizes.append(get_spec_dcp_size(spec, self.dcp_size, is_circular=is_circular))
                 layer_dcp_sharded.append(not is_circular and spec.dcp_sharded)
                 group_indices.append(group_index)
                 kv_caches_base_addr.append(base_addrs)

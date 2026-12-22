@@ -57,6 +57,13 @@ def test_transfer_width_keeps_circular_and_replicated_indexer_unsharded(spec):
     assert get_spec_dcp_size(spec, 4) == 1
 
 
+def test_pull_transfer_width_uses_group_policy_before_legacy_layout_tags():
+    spec = replace(make_circular_spec(), dcp_sharded=True)
+    assert get_spec_dcp_size(spec, 4, is_circular=False) == 4
+    assert get_spec_dcp_size(spec, 4) == 1  # Existing spec-only callers.
+    assert get_spec_dcp_size(make_full_spec(), 4, is_circular=True) == 1
+
+
 def test_as_kv_cache_tensors_normalizes_supported_inputs() -> None:
     first = torch.empty(1)
     second = torch.empty(1)

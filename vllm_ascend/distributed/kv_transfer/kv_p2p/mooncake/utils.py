@@ -107,13 +107,16 @@ def truncate_request_for_prefill(request, *, hash_block_size: int | None = None,
     params["_p_side_truncated"] = True
 
 
-def get_spec_dcp_size(spec: "KVCacheSpec", ordinary_dcp_size: int) -> int:
+def get_spec_dcp_size(spec: "KVCacheSpec", ordinary_dcp_size: int, *, is_circular: bool | None = None) -> int:
     """Resolve per-layer sequence sharding without changing the scheduler spec.
 
     Ordinary DCP and Indexer CP are mutually exclusive today; the latter's
     TP width applies only to the sharded Index K layers, not the connector.
     """
-    if is_circular_kv_cache_spec(spec):
+    # The Push worker still passes only the layout. Pull supplies the group policy.
+    if is_circular is None:
+        is_circular = is_circular_kv_cache_spec(spec)
+    if is_circular:
         return 1
     if isinstance(spec, AscendSFAIndexerCacheSpec):
         # Replicated indexer pages already contain all sequence pieces.

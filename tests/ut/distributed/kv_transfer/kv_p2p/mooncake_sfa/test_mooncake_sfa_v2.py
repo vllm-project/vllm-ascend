@@ -117,6 +117,8 @@ def cpu_streams(monkeypatch):
 @pytest.mark.parametrize("rank", [0, 1])
 def test_projection_uses_manager_views_excludes_scratch_and_uses_an_isolated_borrowed_registry(rank):
     manager, caches = make_manager(rank=rank)
+    # The host adapter only needs the group's logical block size and layer names.
+    manager.kv_cache_config.kv_cache_groups[1] = SimpleNamespace(layer_names=[MAIN], block_size=128)
     if rank:
         # MRV2's non-owner tuple has placeholders; the manager restores its views.
         caches[MAIN] = (*caches[MAIN][:2], torch.empty(0), torch.empty(0), *caches[MAIN][4:])

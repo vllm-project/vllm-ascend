@@ -510,11 +510,11 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                 remote_tp_size,
             )
 
-        local_dcp_size, remote_dcp_size = self._get_attention_dcp_sizes(spec, remote_layer_index, remote_metadata)
-        fixed_total_num_kv_heads = None
         is_circular = self._is_circular_layer(local_layer_index)
-        if is_circular:
-            local_dcp_size = 1
+        local_dcp_size, remote_dcp_size = self._get_attention_dcp_sizes(
+            spec, remote_layer_index, remote_metadata, is_circular=is_circular
+        )
+        fixed_total_num_kv_heads = None
         if is_circular or isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec)):
             local_num_kv_heads = remote_num_kv_heads = 1
             fixed_total_num_kv_heads = 1
@@ -547,9 +547,12 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         spec: KVCacheSpec,
         remote_layer_index: int,
         remote_metadata: MooncakePPTransferMetadata,
+        *,
+        is_circular: bool = False,
     ) -> tuple[int, int]:
-        """Resolve each endpoint's sequence layout from its cache spec."""
-        return get_spec_dcp_size(spec, self.dcp_size), remote_metadata.layer_dcp_sizes[remote_layer_index]
+        """Resolve local sharding and respect the producer's per-layer transfer width."""
+        local_size = get_spec_dcp_size(spec, self.dcp_size, is_circular=is_circular)
+        return local_size, remote_metadata.layer_dcp_sizes[remote_layer_index]
 
     def _get_mamba_remote_tp_rank_groups(
         self,
@@ -785,7 +788,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                 layer_pair = (local_layer_index, remote_layer_index)
                 remote_tp_rank_groups = tp_rank_groups_by_layer[layer_pair]
                 local_dcp_size, layer_remote_dcp_size = self._get_attention_dcp_sizes(
-                    spec, remote_layer_index, remote_metadata
+                    spec, remote_layer_index, remote_metadata, is_circular=self._is_circular_layer(local_layer_index)
                 )
                 cache_key = (
                     spec_index,
@@ -892,19 +895,20 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         include_last_prompt_token: bool = False,
     ) -> list[tuple[int, list[int], list[int]]]:
         """Pair remote TP ranks with local and remote kernel block IDs."""
+        group = self.kv_cache_config.kv_cache_groups[group_index]
+        is_circular = issubclass(group.manager_cls, CircularBufferManager)
         if local_dcp_size is None:
-            local_dcp_size = get_spec_dcp_size(spec, self.dcp_size)
+            local_dcp_size = get_spec_dcp_size(spec, self.dcp_size, is_circular=is_circular)
         local_dcp_rank = get_spec_dcp_rank(spec, self.dcp_rank, self.tp_rank) if local_dcp_size > 1 else 0
         is_replicated_sfa_indexer = isinstance(spec, AscendSFAIndexerCacheSpec) and (
             spec.sfa_dcp_replicated_indexer_size > 1 or remote_indexer_replication_size > 1
         )
-        group = self.kv_cache_config.kv_cache_groups[group_index]
         params = group.manager_config.params
         full_attention = issubclass(group.manager_cls, FullAttentionManager)
         is_dcp_transfer = (
             (local_dcp_size > 1 or remote_dcp_size > 1) and full_attention and not is_replicated_sfa_indexer
         )
-        if issubclass(group.manager_cls, CircularBufferManager):
+        if is_circular:
             if len(local_group_block_ids) != 1 or len(remote_group_block_ids) != 1:
                 raise ValueError(
                     "Mooncake circular cache requires exactly one block per request: "

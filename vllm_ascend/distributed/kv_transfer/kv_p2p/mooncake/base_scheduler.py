@@ -438,9 +438,8 @@ class MooncakeBaseConnectorScheduler:
         self.kv_cache_groups = kv_cache_config.kv_cache_groups
         self.group_block_size = [group.block_size for group in self.kv_cache_groups]
         if self.ascend_config.kvpp_config.size > 1 and any(
-            get_spec_dcp_size(spec, self.dcp_size) > 1
+            get_spec_dcp_size(spec, self.dcp_size, is_circular=issubclass(group.manager_cls, CircularBufferManager)) > 1
             for group in self.kv_cache_groups
-            if not issubclass(group.manager_cls, CircularBufferManager)
             for spec in group.distinct_specs
         ):
             raise ValueError("Mooncake KVPP cannot be combined with per-layer sequence sharding")

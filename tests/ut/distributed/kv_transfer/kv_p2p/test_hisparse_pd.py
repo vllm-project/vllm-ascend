@@ -9,7 +9,8 @@ import numpy as np
 import numpy.typing as npt
 import pytest
 import torch
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor, MLAAttentionSpec
+from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager, FullAttentionManager, MambaManager
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, KVCacheTensor, MLAAttentionSpec
 
 from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd import (
@@ -36,6 +37,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_worker import (
 )
 
 from .mooncake.helpers import (
+    make_attention_spec,
     make_circular_spec,
     make_full_spec,
     make_mamba_spec,
@@ -533,8 +535,8 @@ def qsa_pd_cache():
     groups = [
         KVCacheGroupSpec(["source"], make_full_spec(), host_resident=True, role="hisparse_source"),
         KVCacheGroupSpec(["indexer"], make_sfa_indexer_spec(), role="hisparse_indexer"),
-        KVCacheGroupSpec(["ring"], make_circular_spec()),
-        KVCacheGroupSpec(["gdn"], make_mamba_spec()),
+        KVCacheGroup.from_layers({"ring": CircularBufferManager.layer_config(make_attention_spec())}),
+        KVCacheGroup.from_layers({"gdn": MambaManager.layer_config(make_mamba_spec())}),
     ]
     return NS(kv_cache_groups=groups, host_group_ids=(0,), hisparse_host_num_blocks=4, hisparse_shared_host_pool=False)
 
@@ -549,9 +551,17 @@ def test_qsa_pd_requires_all_state_owners(qsa_pd_cache, state, missing):
         groups.append(KVCacheGroupSpec(["unrelated"], make_full_spec()))
         error = "raw-key ring and GDN state"
     else:
-        groups.append(replace(owner, layer_names=["other"], enable_kv_transfer=False))
+        groups.append(replace(owner, kv_cache_specs={"other": owner.kv_cache_specs[state]}, enable_kv_transfer=False))
         error = "state transfer for layer 'other'"
     with pytest.raises(ValueError, match=error):
+        validate_hisparse_pd_config(NS(is_kv_consumer=True), qsa_pd_cache, qsa=True)
+
+
+def test_qsa_pd_requires_ring_policy_even_with_the_same_attention_layout(qsa_pd_cache):
+    ring = qsa_pd_cache.kv_cache_groups[2]
+    validate_hisparse_pd_config(NS(is_kv_consumer=True), qsa_pd_cache, qsa=True)
+    qsa_pd_cache.kv_cache_groups[2] = replace(ring, manager_config=FullAttentionManager.config())
+    with pytest.raises(ValueError, match="raw-key ring and GDN state"):
         validate_hisparse_pd_config(NS(is_kv_consumer=True), qsa_pd_cache, qsa=True)
 
 
