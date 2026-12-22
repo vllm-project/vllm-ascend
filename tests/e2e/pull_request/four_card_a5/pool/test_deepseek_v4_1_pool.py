@@ -118,7 +118,7 @@ def _leg(use_pool: bool, case_name: str):
             disable_log_stats=False,
             # Bound pool-side hangs: workers start sequentially, and a hung
             # generate should surface as ENV_BLOCKED instead of the job timeout.
-            dp_start_timeout=3600,
+            dp_start_timeout=1800,
             dp_request_timeout=600,
             speculative_config={
                 "method": "dspark",
@@ -156,11 +156,10 @@ def _leg(use_pool: bool, case_name: str):
     {
         "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
         "PYTHONHASHSEED": "0",
-        # The 950DT pod exposes the UB CTP (URMA) interconnect: HIXL rejects
-        # ub_rtp:device (conflicts with InterconType=2) and the UBoE auto path
-        # cannot generate endpoints (E19999 GenDefaultUboeEndpointConfig). UB
-        # CTP pure-URMA mode is selected with the bare ub_ctp descriptor.
-        "ASCEND_GLOBAL_RESOURCE_CONFIG": '{"comm_resource_config.protocol_desc":["ub_ctp"]}',
+        # The single-node A5 pod has no out-of-frame CLOS plane. Pinning HIXL
+        # to the in-board full mesh keeps adxl initialization in seconds;
+        # ub_ctp waits on the missing CLOS topology for tens of minutes.
+        "ASCEND_GLOBAL_RESOURCE_CONFIG": '{"comm_resource_config.link_priority":"PEER2PEER"}',
         "ASCEND_LOCAL_COMM_RES": '{"version":"1.3"}',
         # DP8 settings mirrored from PR #22258's known-good A5 config.
         "HCCL_OP_EXPANSION_MODE": "CCU_SCHED",
