@@ -3,11 +3,12 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
-from vllm.config.compilation import CUDAGraphMode
+from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.v1.kv_cache_interface import AttentionSpec
 
 import vllm_ascend.attention.attention_v1 as attn_module
 from tests.ut.base import TestBase
+from vllm_ascend.attention.alibi import _to_bnsd
 from vllm_ascend.attention.attention_v1 import (
     AscendAttentionBackend,
     AscendAttentionBackendImpl,
@@ -28,6 +29,21 @@ from vllm_ascend.device.utils import FIA_TND_LARGE_HEAD_FALLBACK_HEAD_SIZE
 from vllm_ascend.utils import AscendDeviceType, vllm_version_is
 
 LARGE_HEAD_PREFILL_PATH = "vllm_ascend.device.utils.npu_large_head_prefill_attention"
+
+
+@pytest.mark.parametrize("lengths", [[3, 3], [4, 2]])
+def test_alibi_sqrt_packs_strided_queries(lengths):
+    # Q, K and V are interleaved by token in the output of qkv_proj.
+    tokens, heads, kv_heads, dim = sum(lengths), 4, 2, 8
+    fused = torch.arange(tokens * (heads + 2 * kv_heads) * dim).view(tokens, -1, dim)
+    q, _, _ = fused.split([heads, kv_heads, kv_heads], dim=1)
+    assert not q.is_contiguous()
+    bnsd = _to_bnsd(q, lengths)
+    assert bnsd.is_contiguous()
+    expected = q.new_zeros((len(lengths), heads, max(lengths), dim))
+    for i, request in enumerate(q.split(lengths)):
+        expected[i, :, : lengths[i]] = request.transpose(0, 1)
+    torch.testing.assert_close(bnsd, expected)
 
 
 class TestAttentionGraphHelpers(TestBase):
@@ -115,6 +131,20 @@ class TestAttentionGraphHelpers(TestBase):
 class TestAscendAttentionBackend(TestBase):
     def test_get_name(self):
         self.assertEqual(AscendAttentionBackend.get_name(), "CUSTOM")
+
+    @patch.object(attn_module, "get_current_vllm_config_or_none")
+    def test_alibi_sqrt_capability(self, current_config):
+        class OtherBackend(AscendAttentionBackend):
+            pass
+
+        parallel = current_config.return_value.parallel_config
+        parallel.prefill_context_parallel_size = parallel.decode_context_parallel_size = 1
+        self.assertTrue(AscendAttentionBackend.supports_alibi_sqrt())
+        self.assertFalse(OtherBackend.supports_alibi_sqrt())
+        for pcp, dcp in [(2, 1), (1, 2)]:
+            parallel.prefill_context_parallel_size = pcp
+            parallel.decode_context_parallel_size = dcp
+            self.assertFalse(AscendAttentionBackend.supports_alibi_sqrt())
 
     def test_get_impl_cls(self):
         self.assertEqual(AscendAttentionBackend.get_impl_cls(), AscendAttentionBackendImpl)
@@ -422,6 +452,7 @@ def test_pcp_cache_write_uses_gathered_inputs_and_restores_metadata(cache_write_
 
 def test_pcp_replicated_draft_decode_writes_cache_locally() -> None:
     impl = AscendAttentionBackendImpl.__new__(AscendAttentionBackendImpl)
+    impl.use_alibi_sqrt = False
     impl.is_pcp_decode_sharded = True
     impl.key_cache = object()
     # A draft decode built without a PCP context has no PCP-local layout.
@@ -911,6 +942,116 @@ class TestAscendAttentionBackendImpl(TestBase):
                 task_kwargs = mock_register_task.call_args[0][1]
                 self.assertIs(task_kwargs["atten_mask"], metadata.attn_mask)
                 self.assertEqual(task_kwargs["sparse_mode"], sparse_mode)
+
+    def test_alibi_sqrt_init_requires_one_slope_per_local_query_head(self):
+        # Step1 at TP=8 has six local Q heads sharing one KV head, out of 48 Q heads globally.
+        self.mock_vllm_config.compilation_config = SimpleNamespace(
+            mode=CompilationMode.NONE, cudagraph_mode=CUDAGraphMode.NONE
+        )
+        for slopes in (None, [0.5], [0.5] * 48):
+            with self.subTest(slopes=slopes), self.assertRaisesRegex(ValueError, "one slope per local query head"):
+                AscendAttentionBackendImpl(
+                    num_heads=6,
+                    head_size=64,
+                    scale=64**-0.5,
+                    num_kv_heads=1,
+                    alibi_slopes=slopes,
+                    use_alibi_sqrt=True,
+                    sliding_window=None,
+                    kv_cache_dtype="bfloat16",
+                    logits_soft_cap=None,
+                    attn_type=attn_module.AttentionType.DECODER,
+                    kv_sharing_target_layer_name=None,
+                )
+
+    def test_alibi_sqrt_rejects_non_causal_before_cache_write(self):
+        self.impl.use_alibi_sqrt = True
+        query = torch.zeros(1, self.impl.num_heads, self.impl.head_size, dtype=torch.bfloat16)
+        key = query.new_ones(1, self.impl.num_kv_heads, self.impl.head_size)
+        value = torch.ones_like(key)
+        cache = key.new_zeros(2, 1, 128, self.impl.num_kv_heads, self.impl.head_size)
+        for causal, diffusion_causal in ((False, None), (True, torch.tensor([False]))):
+            metadata = AscendMetadata(
+                num_actual_tokens=1,
+                slot_mapping=torch.tensor([3], dtype=torch.int32),
+                causal=causal,
+                diffusion_causal=diffusion_causal,
+            )
+            with (
+                self.subTest(causal=causal, diffusion_causal=diffusion_causal),
+                patch.object(self.impl, "reshape_and_cache") as write,
+            ):
+                with self.assertRaisesRegex(NotImplementedError, "requires causal attention"):
+                    self.impl.forward(self.layer, query, key, value, cache, metadata, torch.empty_like(query))
+                write.assert_not_called()
+
+    def test_alibi_slopes_without_sqrt_preserve_dispatch(self):
+        # Models such as BLOOM supply slopes without requesting square-root ALiBi.
+        self.impl.alibi_slopes = torch.full((self.impl.num_heads,), 0.5)
+        self.assertFalse(self.impl.use_alibi_sqrt)
+        query = torch.zeros(1, self.impl.num_heads, self.impl.head_size, dtype=self.impl.kv_cache_dtype)
+        key = query.new_zeros(1, self.impl.num_kv_heads, self.impl.head_size)
+        value = torch.zeros_like(key)
+        output = torch.empty_like(query)
+        block_size = 128
+        cache = key.new_zeros(2, 1, block_size, self.impl.num_kv_heads, self.impl.head_size)
+
+        for state, allow_pa, expect_pa in (
+            (AscendAttentionState.PrefillNoCache, True, False),
+            (AscendAttentionState.DecodeOnly, False, False),
+            (AscendAttentionState.DecodeOnly, True, True),
+        ):
+            with (
+                self.subTest(state=state, allow_pa=allow_pa),
+                patch.object(attn_module, "using_paged_attention", return_value=allow_pa),
+                patch.object(attn_module, "forward_alibi_sqrt") as sqrt,
+                patch.object(self.impl, "forward_paged_attention", return_value=output) as pa,
+                patch.object(self.impl, "forward_fused_infer_attention", return_value=output) as fia,
+            ):
+                metadata = AscendMetadata(num_actual_tokens=query.size(0), attn_state=state)
+                result = self.impl.forward_impl(query, key, value, cache, metadata, output)
+
+                sqrt.assert_not_called()
+                selected, other = (pa, fia) if expect_pa else (fia, pa)
+                selected.assert_called_once()
+                other.assert_not_called()
+                self.assertIs(result, output)
+
+    @patch.object(attn_module, "using_paged_attention", return_value=True)
+    @patch.object(attn_module, "forward_alibi_sqrt")
+    def test_alibi_sqrt_dispatch_precedes_pa(self, alibi, use_pa):
+        self.impl.use_alibi_sqrt = True
+        self.impl.alibi_slopes = torch.ones(self.impl.num_heads)
+        query = torch.zeros(1, self.impl.num_heads, self.impl.head_size, dtype=torch.bfloat16)
+        output = torch.empty_like(query)
+        alibi.return_value = output
+        cache = query.new_zeros(2, 1, 128, self.impl.num_kv_heads, self.impl.head_size)
+        table = torch.zeros(1, 1, dtype=torch.int32)
+        metadata = AscendMetadata(
+            num_actual_tokens=query.size(0),
+            attn_state=AscendAttentionState.DecodeOnly,
+            block_tables=table,
+            seq_lens_list=[3],
+        )
+
+        result = self.impl.forward_impl(query, None, None, cache, metadata, output)
+
+        use_pa.assert_not_called()
+        alibi.assert_called_once()
+        self.assertIs(result, output)
+        self.assertIs(alibi.call_args.kwargs["block_table"], table)
+        self.assertEqual(alibi.call_args.kwargs["block_size"], 128)
+        self.assertIs(alibi.call_args.kwargs["slopes"], self.impl.alibi_slopes)
+
+    @patch.object(attn_module, "forward_alibi_sqrt")
+    def test_alibi_sqrt_empty_rank(self, alibi):
+        self.impl.use_alibi_sqrt = True
+        query = torch.ones(1, self.impl.num_heads, self.impl.head_size, dtype=torch.bfloat16)
+        output = torch.ones_like(query)
+        result = self.impl.forward_impl(query, None, None, None, AscendMetadata(num_actual_tokens=0), output)
+        alibi.assert_not_called()
+        self.assertIs(result, output)
+        torch.testing.assert_close(result, torch.zeros_like(result))
 
     @patch("vllm_ascend.attention.attention_v1.using_paged_attention", return_value=True)
     def test_decode_uses_paged_attention(self, mock_using_pa):
