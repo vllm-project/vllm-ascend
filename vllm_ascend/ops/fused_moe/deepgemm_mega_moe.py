@@ -151,6 +151,11 @@ class DeepGemmExperts:
                 ) from exc
             moe_runtime = deep_gemm_pod
         self.kernel = moe_runtime.fp8_fp4_mega_moe
+        self._capture_tier = None
+        if get_ascend_config().megamoe_autocore.get("mode", "off") != "off":
+            from vllm_ascend.worker.v2.megamoe_autocore.graphs import CAPTURE
+
+            self._capture_tier = CAPTURE
         self.mega_gate = deep_gemm.bf16_mega_gate
         self.num_shared_experts = packed_weights.num_shared_experts
         if not self.use_activation_4bit:
@@ -188,6 +193,19 @@ class DeepGemmExperts:
             w13, w2, shared, shared_l1, shared_l2 = self._pack_weights(layer, buffer.transform_weights)
         if new_buffer:
             self._compile_kernel(w13, w2, moe_runtime, group, buffer, shared_l1, shared_l2)
+            if self._capture_tier is not None and (self.num_experts, self.topk) == (416, 6):
+                # Dry-run each target specialization before any collective launch.
+                for n in get_ascend_config().megamoe_autocore.get("candidates", (20, 24, 28)):
+                    self._compile_kernel(
+                        w13,
+                        w2,
+                        moe_runtime,
+                        group,
+                        buffer,
+                        shared_l1,
+                        shared_l2,
+                        mode=dict(low_latency=True, num_ai_cores=n),
+                    )
             buffers[key] = buffer
             logger.info(
                 "DeepGEMM MegaMoE: experts=%d topk=%d shared=%d H=%d I=%d capacity=%d bytes=%d shared_base=%s",
@@ -236,7 +254,7 @@ class DeepGemmExperts:
         )
         return w13, w2, shared, shared_l1, shared_l2
 
-    def _compile_kernel(self, w13, w2, deep_gemm, group, buffer, shared_l1, shared_l2):
+    def _compile_kernel(self, w13, w2, deep_gemm, group, buffer, shared_l1, shared_l2, mode=None):
         # Cold JIT completion can differ across ranks by more than the device
         # barrier watchdog. Compile each layout before publishing it, then join
         # on the CPU group before any rank launches the distributed kernel.
@@ -253,7 +271,7 @@ class DeepGemmExperts:
                 shared_l2_weights=shared_l2,
                 cumulative_local_expert_recv_stats=self.expert_tokens,
                 activation_clamp=self.activation_clamp,
-                **self._mode_kwargs,
+                **(mode or self._mode_kwargs),
                 **({"y_fp4": buffer.x_A4[:0]} if self.use_activation_4bit else {}),
             )
         finally:
@@ -453,6 +471,7 @@ class DeepGemmExperts:
         if self.expert_tokens is not None:
             # The native counter accumulates. Clear it on the launch stream for each forward.
             self.expert_tokens.copy_(self.zero_expert_tokens, non_blocking=True)
+        tier = self._capture_tier.get() if self._capture_tier is not None else None
         self.kernel(
             out,
             (layer.w13_weight, layer.w13_weight_scale),
@@ -462,7 +481,7 @@ class DeepGemmExperts:
             shared_l2_weights=self.shared_l2_weights,
             cumulative_local_expert_recv_stats=self.expert_tokens,
             activation_clamp=self.activation_clamp,
-            **self._mode_kwargs,
+            **(tier.kwargs(self, x) if tier is not None else self._mode_kwargs),
             **fp4_args,
         )
         # Shared experts execute inside this kernel, so no side-stream

@@ -1,0 +1,68 @@
+--- a/vllm/v1/worker/gpu/dp_utils.py
++++ b/vllm/v1/worker/gpu/dp_utils.py
+@@ -17,6 +17,9 @@
+     CudaGraphManager,
+ )
+ from vllm.v1.worker.ubatch_utils import check_ubatch_thresholds, get_num_ubatches
++
++
++BATCH_POLICY_VERSION = 1
+
+
+ @dataclass(frozen=True, slots=True)
+@@ -66,7 +69,11 @@
+     Returns (synced_batch_desc, sync). `sync` is None when no rank has work.
+     """
+     assert dp_size > 1, "DP size must be greater than 1"
+-    tensor = torch.zeros(7, dp_size, dtype=torch.int32, device="cpu")
++    policy = getattr(cudagraph_manager, "batch_policy", None)
++    fields = () if policy is None else policy.encode(
++        desired_batch_desc, num_tokens, num_reqs, uniform_token_count, allow_skip_drafts
++    )
++    tensor = torch.zeros(7 + len(fields), dp_size, dtype=torch.int32, device="cpu")
+     tensor[0][dp_rank] = num_tokens
+     tensor[1][dp_rank] = desired_batch_desc.cg_mode.value
+     tensor[2][dp_rank] = uniform_token_count or 0  # (0 means None)
+@@ -74,10 +81,14 @@
+     tensor[4][dp_rank] = int(allow_ubatching)
+     tensor[5][dp_rank] = num_reqs
+     tensor[6][dp_rank] = int(allow_skip_drafts)
+-    if should_skip_dp_coordination():
++    if policy is not None:
++        tensor[7:, dp_rank] = torch.tensor(fields, dtype=torch.int32, device="cpu")
++    if policy is None and should_skip_dp_coordination():
+         tensor[:] = tensor[:, dp_rank, None].clone()
+     else:
+         get_dp_group().cpu_all_reduce_(tensor)
++    if policy is not None:
++        policy.resolve(tensor[7:].T.tolist())
+
+     # Full width, dead slots included: returned in DPSyncState, whose
+     # consumers index it by original dp_rank.
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -206,6 +206,9 @@
+ logger = init_logger(__name__)
+
+
++BATCH_POLICY_VERSION = 1
++
++
+ class GPUModelRunner(LoRAModelRunnerMixin):
+     def __init__(self, vllm_config: VllmConfig, device: torch.device):
+         self.vllm_config = vllm_config
+@@ -2373,6 +2376,14 @@
+         num_drafted_tokens_per_req, num_verified_tokens_per_req = (
+             self._get_num_drafted_and_verified(input_batch)
+         )
++        policy = getattr(self.cudagraph_manager, "batch_policy", None)
++        if policy is not None:
++            policy.quality_before_proposal(
++                num_drafted_tokens_per_req,
++                num_verified_tokens_per_req,
++                num_rejected,
++                input_batch.seq_lens,
++            )
+         # Start async output copy here so that it can overlap with speculator proposal.
+         async_output = AsyncOutput(
+             model_runner_output=model_runner_output,
