@@ -6,14 +6,12 @@ from typing import TYPE_CHECKING
 
 import vllm.envs as envs_vllm
 
-from vllm_ascend.ascend_config import KVPPConfig
 from vllm_ascend.attention.context_parallel.generic_dcp import (
     get_producer_dcp_validator,
     validate_producer_dcp_config,
 )
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.utils import (
-    check_kv_extra_config,
     enable_sfa_dcp,
     enable_sp,
     is_moe_model,
@@ -80,12 +78,8 @@ def _validate_mooncake_connector_v1_role(vllm_config: VllmConfig) -> None:
 
 
 def _validate_sequence_parallelism(vllm_config: VllmConfig) -> None:
-    if enable_sp(vllm_config):
-        if vllm_config.parallel_config.tensor_parallel_size <= 1:
-            raise AssertionError("Sequence parallelism is only supported when tp_size > 1.")
-
-        if is_moe_model(vllm_config) and not vllm_config.parallel_config.enable_expert_parallel:
-            raise AssertionError("Sequence parallelism requires enable_expert_parallel=True for MoE models.")
+    if enable_sp(vllm_config) and is_moe_model(vllm_config) and not vllm_config.parallel_config.enable_expert_parallel:
+        raise AssertionError("Sequence parallelism requires enable_expert_parallel=True for MoE models.")
 
 
 def _validate_full_graph_ep_lora(vllm_config: VllmConfig, ascend_config: AscendConfig) -> None:
@@ -124,10 +118,6 @@ def _validate_full_graph_ep_lora(vllm_config: VllmConfig, ascend_config: AscendC
 def _validate_parallel_config(vllm_config: VllmConfig) -> None:
     parallel_config = vllm_config.parallel_config
 
-    kvpp_config = KVPPConfig.from_vllm_config(vllm_config)
-    if kvpp_config.size > 1:
-        kvpp_config.validate(vllm_config)
-
     # A separate draft model shares the target model's CacheConfig and must use
     # its resolved cache layout. Model-free proposers may alias the target as
     # draft_model_config, so exclude that case.
@@ -139,17 +129,18 @@ def _validate_parallel_config(vllm_config: VllmConfig) -> None:
     ):
         return
 
-    if enable_sfa_dcp(vllm_config):
-        pcp_size = parallel_config.prefill_context_parallel_size
-        full_dcp_size = parallel_config.tensor_parallel_size * pcp_size
-        supported_dcp_sizes = {pcp_size, full_dcp_size}
-        if parallel_config.decode_context_parallel_size not in supported_dcp_sizes:
-            raise AssertionError(
-                "DCP for SFA is only supported when "
-                f"dcp_size({parallel_config.decode_context_parallel_size}) "
-                f"is pcp_size({pcp_size}) or tp_size({parallel_config.tensor_parallel_size}) "
-                f"* pcp_size({pcp_size}) ({full_dcp_size})."
-            )
+    # vLLM validates DCP groups when PCP is enabled. Without PCP it allows
+    # any divisor of TP, but SFA needs the full TP group for DCP.
+    if (
+        parallel_config.prefill_context_parallel_size == 1
+        and enable_sfa_dcp(vllm_config)
+        and parallel_config.decode_context_parallel_size != parallel_config.tensor_parallel_size
+    ):
+        raise AssertionError(
+            "DCP for SFA without PCP requires "
+            f"dcp_size({parallel_config.decode_context_parallel_size}) "
+            f"to equal tp_size({parallel_config.tensor_parallel_size})."
+        )
 
 
 def _validate_target_dcp_config(vllm_config: VllmConfig) -> None:
@@ -245,15 +236,6 @@ def _validate_eplb_config(vllm_config: VllmConfig) -> None:
         raise ValueError("EPLB is not supported with elastic EP on Ascend.")
 
 
-def _validate_sparse_kv_offload_config(vllm_config: VllmConfig, ascend_config: AscendConfig) -> None:
-    attention_config = getattr(vllm_config, "attention_config", None)
-    if (
-        getattr(attention_config, "hisparse_config", None) is not None
-        and ascend_config.sparse_kv_offload_config.enabled
-    ):
-        raise ValueError("Sparse KV offload cannot be combined with HiSparse")
-
-
 def _validate_finegrained_tp_config(vllm_config: VllmConfig, ascend_config: AscendConfig) -> None:
     # Checked here, not in AscendConfig: MultiConnector children re-validate the config
     # with per-child copies that cannot see sibling connectors.
@@ -285,12 +267,9 @@ def validate_features(vllm_config: VllmConfig, ascend_config: AscendConfig) -> N
     _validate_draft_decode_context_parallel_config(vllm_config)
     _validate_parallel_config(vllm_config)
     _validate_eplb_config(vllm_config)
-    if vllm_config.kv_transfer_config:
-        check_kv_extra_config(vllm_config)
     _validate_direct_reload_config(vllm_config, ascend_config)
     _validate_kv_load_failure_policy(vllm_config)
     _validate_mooncake_connector_v1_role(vllm_config)
-    _validate_sparse_kv_offload_config(vllm_config, ascend_config)
     _validate_finegrained_tp_config(vllm_config, ascend_config)
 
     from vllm_ascend.quantization.methods.kv_cache.turboquant.config import validate_turboquant

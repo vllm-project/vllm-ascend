@@ -11,7 +11,6 @@ import pytest
 import torch
 import vllm.envs as envs_vllm
 from vllm.config import CacheConfig, CompilationConfig, KVTransferConfig, VllmConfig, set_current_vllm_config
-from vllm.config.attention import AttentionConfig, HiSparseConfig
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.platforms.interface import Platform
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
@@ -948,10 +947,7 @@ def test_sfa_dcp_validation_only_bypasses_separate_draft(model_role):
         model_config=draft if model_role == "draft" else target,
         speculative_config=spec,
     )
-    with (
-        patch("vllm_ascend.feature_validation.KVPPConfig.from_vllm_config", return_value=SimpleNamespace(size=1)),
-        patch("vllm_ascend.feature_validation.enable_sfa_dcp", return_value=True) as enable_sfa,
-    ):
+    with patch("vllm_ascend.feature_validation.enable_sfa_dcp", return_value=True) as enable_sfa:
         if model_role == "draft":
             _validate_parallel_config(config)
             enable_sfa.assert_not_called()
@@ -974,7 +970,6 @@ def test_sfa_dcp_c8_hardware_validation(device_type, enable_sfa_c8):
         },
     )
     with (
-        patch("vllm_ascend.feature_validation.KVPPConfig.from_vllm_config", return_value=SimpleNamespace(size=1)),
         patch("vllm_ascend.feature_validation.enable_sfa_dcp", return_value=True),
         patch("vllm_ascend.platform.get_current_hardware_profile", return_value=get_hardware_profile(device_type)),
     ):
@@ -1701,23 +1696,6 @@ class TestNPUPlatform(TestBase):
 
                 self.assertEqual(pass_config.sp_min_token_num, 512)
 
-    def test_check_ascend_config_rejects_combining_hisparse_and_sparse_offload(self):
-        from vllm_ascend.feature_validation import _validate_sparse_kv_offload_config
-
-        vllm_config = self.mock_vllm_config()
-        ascend_config = self.mock_vllm_ascend_config()
-        vllm_config.attention_config = AttentionConfig(hisparse_config=HiSparseConfig())
-        ascend_config.sparse_kv_offload_config.enabled = True
-
-        with pytest.raises(ValueError, match="cannot be combined with HiSparse"):
-            _validate_sparse_kv_offload_config(vllm_config, ascend_config)
-
-        ascend_config.sparse_kv_offload_config.enabled = False
-        _validate_sparse_kv_offload_config(vllm_config, ascend_config)
-        vllm_config.attention_config = AttentionConfig()
-        ascend_config.sparse_kv_offload_config.enabled = True
-        _validate_sparse_kv_offload_config(vllm_config, ascend_config)
-
     def test_check_ascend_config_finegrained_tp_requires_offload_connector(self):
         from vllm_ascend.feature_validation import _validate_finegrained_tp_config
 
@@ -2273,7 +2251,6 @@ class TestNPUPlatform(TestBase):
         with (
             pytest.raises(ValueError, match=r"recompute_scheduler_enable.*PD-disaggregated.*PD-mixed"),
             patch.object(platform, "_fix_incompatible_config"),
-            patch("vllm_ascend.feature_validation.check_kv_extra_config"),
         ):
             self.platform.check_and_update_config(vllm_config)
 
@@ -2309,7 +2286,6 @@ class TestNPUPlatform(TestBase):
 
         with (
             patch.object(platform, "_fix_incompatible_config"),
-            patch("vllm_ascend.feature_validation.check_kv_extra_config"),
             patch.object(platform.logger, "warning") as mock_warning,
         ):
             self.platform.check_and_update_config(vllm_config)
@@ -2354,10 +2330,7 @@ class TestNPUPlatform(TestBase):
         importlib.reload(platform)
         self.platform = platform.NPUPlatform()
 
-        with (
-            patch.object(platform, "_fix_incompatible_config"),
-            patch("vllm_ascend.feature_validation.check_kv_extra_config"),
-        ):
+        with patch.object(platform, "_fix_incompatible_config"):
             self.platform.check_and_update_config(vllm_config)
 
         mock_init_recompute.assert_called_once_with(vllm_config)
@@ -2413,10 +2386,7 @@ class TestNPUPlatform(TestBase):
                 importlib.reload(platform)
                 self.platform = platform.NPUPlatform()
 
-                with (
-                    patch.object(platform, "_fix_incompatible_config"),
-                    patch("vllm_ascend.feature_validation.check_kv_extra_config"),
-                ):
+                with patch.object(platform, "_fix_incompatible_config"):
                     self.platform.check_and_update_config(vllm_config)
 
                 mock_init_recompute.assert_called_once_with(vllm_config)
@@ -2470,7 +2440,6 @@ class TestNPUPlatform(TestBase):
                 with (
                     pytest.raises(ValueError, match=message),
                     patch.object(platform, "_fix_incompatible_config"),
-                    patch("vllm_ascend.feature_validation.check_kv_extra_config"),
                 ):
                     self.platform.check_and_update_config(vllm_config)
 
@@ -2498,10 +2467,7 @@ class TestNPUPlatform(TestBase):
                     None if kv_role is None else MagicMock(kv_role=kv_role, engine_id="engine0")
                 )
 
-                with (
-                    patch.object(platform, "_fix_incompatible_config"),
-                    patch("vllm_ascend.feature_validation.check_kv_extra_config"),
-                ):
+                with patch.object(platform, "_fix_incompatible_config"):
                     self.platform.check_and_update_config(vllm_config)
 
                 self.assertIsNone(vllm_config.scheduler_config.scheduler_cls)
@@ -2531,10 +2497,7 @@ class TestNPUPlatform(TestBase):
                     None if kv_role is None else MagicMock(kv_role=kv_role, engine_id="engine0")
                 )
 
-                with (
-                    patch.object(platform, "_fix_incompatible_config"),
-                    patch("vllm_ascend.feature_validation.check_kv_extra_config"),
-                ):
+                with patch.object(platform, "_fix_incompatible_config"):
                     self.platform.check_and_update_config(vllm_config)
 
                 self.assertEqual(
@@ -2565,7 +2528,6 @@ class TestNPUPlatform(TestBase):
         self.platform = platform.NPUPlatform()
         with (
             patch.object(platform, "_fix_incompatible_config"),
-            patch("vllm_ascend.feature_validation.check_kv_extra_config"),
             patch.object(platform.logger, "warning") as mock_warning,
         ):
             self.platform.check_and_update_config(vllm_config)
@@ -2614,7 +2576,6 @@ class TestNPUPlatform(TestBase):
 
         with (
             patch.object(platform, "_fix_incompatible_config"),
-            patch("vllm_ascend.feature_validation.check_kv_extra_config"),
             patch("vllm_ascend.logger.configure_ascend_file_logging"),
         ):
             self.platform.check_and_update_config(vllm_config)
@@ -2677,7 +2638,6 @@ class TestNPUPlatform(TestBase):
                         match=r"DyntraLB is only supported on PD-disaggregated D nodes",
                     ),
                     patch.object(platform, "_fix_incompatible_config"),
-                    patch("vllm_ascend.feature_validation.check_kv_extra_config"),
                 ):
                     self.platform.check_and_update_config(vllm_config)
 
@@ -2709,7 +2669,6 @@ class TestNPUPlatform(TestBase):
                 match=r"DyntraLB only supports decoder instances.*single node",
             ),
             patch.object(platform, "_fix_incompatible_config"),
-            patch("vllm_ascend.feature_validation.check_kv_extra_config"),
         ):
             self.platform.check_and_update_config(vllm_config)
 
@@ -2740,7 +2699,6 @@ class TestNPUPlatform(TestBase):
         with (
             pytest.raises(ValueError, match=r"enable_balance_scheduling.*PD-mixed.*PD-disaggregated"),
             patch.object(platform, "_fix_incompatible_config"),
-            patch("vllm_ascend.feature_validation.check_kv_extra_config"),
         ):
             self.platform.check_and_update_config(vllm_config)
 
@@ -2774,7 +2732,6 @@ class TestNPUPlatform(TestBase):
         with (
             pytest.raises(ValueError, match=r"enable_balance_scheduling.*PD-mixed.*PD-disaggregated"),
             patch.object(platform, "_fix_incompatible_config"),
-            patch("vllm_ascend.feature_validation.check_kv_extra_config"),
         ):
             self.platform.check_and_update_config(vllm_config)
 
