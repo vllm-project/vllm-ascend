@@ -391,6 +391,7 @@ class AscendEplbState(_eplb_state.EplbState):
         self._stepping_sync_rearrange: bool = False
         self._deferred_sync_step: int | None = None
         self._close_error: Exception | None = None
+        self._sync_commit_error: Exception | None = None
         self._hixl_session: _HixlSession | None = None
         self._exporter: PlacementExporter | None = None
         self._placement_model_roles: dict[str, str] = {}
@@ -684,6 +685,13 @@ class AscendEplbState(_eplb_state.EplbState):
                 "EPLB cleanup failed; worker must terminate before releasing registered memory"
             ) from self._close_error
 
+    def _raise_if_sync_commit_failed(self) -> None:
+        error = getattr(self, "_sync_commit_error", None)
+        if error is not None:
+            raise RuntimeError(
+                "Synchronous EPLB layer commit failed after modifying live weights; worker must restart"
+            ) from error
+
     def start_async_loop(self, *args, **kwargs) -> None:
         if not self._suspended:
             communicators = {
@@ -796,6 +804,7 @@ class AscendEplbState(_eplb_state.EplbState):
     ) -> None:
         """Advance the custom time axis alongside the upstream load window."""
         self.raise_if_close_failed()
+        self._raise_if_sync_commit_failed()
         if self._hixl_session is not None:
             _raise_if_async_worker_stopped(self)
         is_sampling = getattr(self, "_is_load_sampling_step", False) and not is_profile
@@ -1026,6 +1035,7 @@ class AscendEplbState(_eplb_state.EplbState):
         is_profile: bool = False,
         rank_mapping: dict[int, int] | None = None,
     ) -> torch.Tensor | None:
+        self._raise_if_sync_commit_failed()
         if rank_mapping is not None:
             self._clear_pending_sync_cycles()
         if getattr(self, "_suspended", False) or getattr(self, "static_mode", False):
@@ -1144,14 +1154,14 @@ class AscendEplbState(_eplb_state.EplbState):
         )
 
     @staticmethod
-    def _transfer_sync_layer(
+    def _stage_sync_layer(
         model_state: Any,
         layer_idx: int,
         old_mapping: torch.Tensor,
         cycle_target: Any,
         eplb_group: torch.distributed.ProcessGroup,
         ep_rank: int,
-    ) -> None:
+    ) -> tuple[Any, Any, Any]:
         layer_buffer: Any = receive_buffer_for_layer(model_state, layer_idx)
         weights = model_state.model.expert_weights[layer_idx]
         old_layer = old_mapping[layer_idx]
@@ -1181,6 +1191,17 @@ class AscendEplbState(_eplb_state.EplbState):
                 communicator=model_state.communicator,
                 layer_idx=layer_idx,
             )
+        return weights, layer_buffer, metadata
+
+    @staticmethod
+    def _commit_sync_layer_weights(
+        model_state: Any,
+        weights: Any,
+        layer_buffer: Any,
+        metadata: Any,
+        new_layer: torch.Tensor,
+        ep_rank: int,
+    ) -> None:
         commit = getattr(model_state.communicator, "commit_from_buffer", None)
         if not callable(commit):
             commit = _eplb_state.move_from_buffer
@@ -1301,9 +1322,10 @@ class AscendEplbState(_eplb_state.EplbState):
     def _advance_pending_sync_step(self, layer_budget: int | None = None) -> None:
         """Commit up to ``layer_budget`` queued sync layers (``0`` drains all).
 
-        Layers commit atomically one by one; if a transfer or map commit fails,
-        already-committed layers remain active and remaining queued cycles are
-        discarded.
+        Layers commit one by one; any failure discards remaining queued cycles.
+        Staging failures leave live weights intact, whereas failures while
+        writing live weights or updating routing tables latch an unrecoverable
+        error so subsequent steps cannot run against inconsistent state.
         """
         cycles = self._get_pending_sync_cycles()
         if not cycles:
@@ -1316,6 +1338,7 @@ class AscendEplbState(_eplb_state.EplbState):
             layers_left = layer_budget
         eplb_group = get_eplb_group().device_group
         ep_rank = eplb_group.rank()
+        mutating_live_state = False
         try:
             while cycles and layers_left:
                 cycle = cycles[0]
@@ -1326,8 +1349,12 @@ class AscendEplbState(_eplb_state.EplbState):
                     set_stream = getattr(model_state.communicator, "set_stream", None)
                     if callable(set_stream):
                         set_stream(None)
-                    self._transfer_sync_layer(
+                    weights, layer_buffer, metadata = self._stage_sync_layer(
                         model_state, layer_idx, cycle.old_mapping, cycle.cycle_target, eplb_group, ep_rank
+                    )
+                    mutating_live_state = True
+                    self._commit_sync_layer_weights(
+                        model_state, weights, layer_buffer, metadata, cycle.cycle_target[layer_idx], ep_rank
                     )
                     commit_ascend_maps_for_layer(
                         model_state,
@@ -1337,6 +1364,7 @@ class AscendEplbState(_eplb_state.EplbState):
                         layer_idx,
                     )
                     refresh_model_routing_tables(model_state, layer_idx)
+                    mutating_live_state = False
                     record_placement_commit(model_state, layer_idx, cycle.cycle_target[layer_idx], cycle.cycle_target)
                     layers_left -= 1
                 step_ms = (time.perf_counter() - started_at) * 1000
@@ -1347,8 +1375,10 @@ class AscendEplbState(_eplb_state.EplbState):
                     cycles.popleft()
                     if ep_rank == 0:
                         self._log_sync_commit(cycle)
-        except Exception:
+        except Exception as error:
             self._clear_pending_sync_cycles()
+            if mutating_live_state:
+                self._sync_commit_error = error
             raise
 
     def drain_async(self) -> None:

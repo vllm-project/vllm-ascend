@@ -95,7 +95,7 @@ def test_eplb_communicator_config_validates_ascend_backends():
 
     for name in ("torch_nccl", "torch_xccl", "symm_mem"):
         config = EPLBConfig(communicator=name)
-        with pytest.raises(ValueError, match="communicator"):
+        with pytest.raises(ValueError, match="torch_gloo, hixl, or hccl"):
             NPUPlatform.check_and_update_eplb_config(SimpleNamespace(eplb_config=config))
     return
 
