@@ -50,12 +50,28 @@ _MOE_LORA_INDEX_FIELDS = (
     "split_lora_indices",
     "permuted_lora_indices",
     "exchanged_lora_indices",
+    "gathered_lora_indices",
 )
 
 
 def has_lora(lora_context) -> bool:
     """Return whether the current batch contains at least one LoRA token."""
     return lora_context is not None and not lora_context.punica_wrapper.no_lora
+
+
+def has_active_or_distributed_lora(lora_context) -> bool:
+    """Return whether quantized MoE dispatch and MLP must stay on the LoRA path.
+
+    When Data Parallelism (DP) or Prefill Context Parallelism (PCP) is enabled,
+    all ranks must use the same unquantized dispatch and LoRA MLP path even if
+    the local batch has no active adapter, so peers do not diverge on scale
+    collectives or skip remote adapter deltas.
+    """
+    if lora_context is None:
+        return False
+    if getattr(lora_context, "is_distributed", False) is True:
+        return True
+    return has_lora(lora_context)
 
 
 def reset_lora_indices(lora_context) -> None:
@@ -251,16 +267,31 @@ def _recover_moe_lora_routing_allgather(lora_context, expanded_row_idx, topk_ids
         return _recover_ep_allgather_rows(lora_context, expanded_row_idx, topk_ids)
 
     top_k = lora_context.top_k
-    expanded = torch.abs(expanded_row_idx).to(torch.float32)
+    expanded = torch.abs(expanded_row_idx.reshape(-1)).to(torch.float32)
     inv_perm = torch.argsort(expanded)
     expert_per_row = topk_ids.reshape(-1)[inv_perm].to(torch.long)
-
-    # token_lora_indices is a 1D LongTensor sized to max_num_batched_tokens
-    # (host-known constant). Clamping defensively to the last index is a no-op
-    # in normal operation but keeps the gather graph-safe.
     orig_token = inv_perm // top_k
-    token_lora_indices = lora_context.punica_wrapper.token_lora_indices
-    orig_token = orig_token.clamp_(max=token_lora_indices.numel() - 1)
+    num_tokens = topk_ids.shape[0]
+    # Consume gathered per-token slots under DP or PCP. Locally, right-pad
+    # trailing graph-padding rows with -1 so they remain inactive.
+    gathered = getattr(lora_context, "gathered_lora_indices", None)
+    if gathered is not None:
+        token_lora_indices = gathered.reshape(-1).to(torch.long)
+        if token_lora_indices.numel() != num_tokens:
+            raise AssertionError(
+                f"AllGather MoE LoRA expected {num_tokens} tokens, "
+                f"but gathered {token_lora_indices.numel()} LoRA indices."
+            )
+    else:
+        if getattr(lora_context, "is_distributed", False) is True:
+            raise AssertionError(
+                "AllGather MoE LoRA requires gathered_lora_indices in lora_context when DP or PCP is enabled."
+            )
+        token_lora_indices = lora_context.punica_wrapper.token_lora_indices[:num_tokens]
+        if token_lora_indices.numel() < num_tokens:
+            token_lora_indices = torch.nn.functional.pad(
+                token_lora_indices, (0, num_tokens - token_lora_indices.numel()), value=-1
+            )
     lora_per_row = token_lora_indices[orig_token]
     return expert_per_row, lora_per_row
 
@@ -358,9 +389,11 @@ def moe_lora_apply_w2(lora_context, *, down_out, silu_out, lora_routing):
 @dataclass(slots=True)
 class AscendMoELoRAContext(MoELoRAContext):
     use_ep: bool = False
+    is_distributed: bool = False
     split_lora_indices: torch.Tensor | None = None
     permuted_lora_indices: torch.Tensor | None = None
     exchanged_lora_indices: torch.Tensor | None = None
+    gathered_lora_indices: torch.Tensor | None = None
     ep_rank: int = 0
     dp_size: int = 1
 
@@ -438,8 +471,14 @@ class AscendFusedMoEWithLoRA(FusedMoEWithLoRA):
         # context. dataclasses.asdict() would deep-copy them.
         upstream_fields = {field.name: getattr(lora_context, field.name) for field in fields(MoELoRAContext)}
         parallel = self.moe_config.moe_parallel_config
+        dp_size = getattr(parallel, "dp_size", 1)
+        is_distributed = dp_size > 1 or getattr(parallel, "pcp_size", 1) > 1
         return AscendMoELoRAContext(
-            **upstream_fields, use_ep=parallel.use_ep, ep_rank=parallel.ep_rank, dp_size=parallel.dp_size
+            **upstream_fields,
+            use_ep=parallel.use_ep,
+            is_distributed=is_distributed,
+            ep_rank=parallel.ep_rank,
+            dp_size=dp_size,
         )
 
     # ------------------------------------------------------------------

@@ -421,6 +421,37 @@ class TestPrepareAndFinalize(unittest.TestCase):
                 self.assertEqual(mock_pcp_group.all_gather.call_count, 3 if pcp_size > 1 else 0)
                 self.assertEqual(mock_pcp_group.reduce_scatter.call_count, 1 if pcp_size > 1 else 0)
 
+    @patch.object(pf, "get_pcp_group")
+    @patch.object(pf, "_EXTRA_CTX")
+    def test_allgather_prepare_lora_indices(self, context, get_pcp_group):
+        self.moe_config.is_sequence_parallel = False
+        self.moe_config.dp_group.all_gather.side_effect = lambda x, dim: torch.cat([x, torch.full_like(x, 2)], dim)
+        get_pcp_group.return_value.all_gather.side_effect = lambda x, dim: torch.cat([x, torch.full_like(x, 3)], dim)
+        context.max_tokens_across_dp = 3
+        cases: tuple[tuple[str, int, int, int, int, list[int], list[int] | None], ...] = (
+            ("none", 1, 1, 0, 2, [0], None),
+            ("dp_idle", 2, 1, 0, 0, [], [-1, -1, -1, 2, 2, 2]),
+            ("pcp_truncate", 1, 2, 3, 2, [0, 1, 9], [0, 1, -1, 3, 3, 3]),
+            ("dp_pcp", 2, 2, 7, 2, [0], [0, -1, -1, 2, 2, 2, -1] + [3] * 7),
+        )
+        for name, dp_size, pcp_size, max_pcp, local_tokens, local_slots, expected in cases:
+            with self.subTest(name=name):
+                self.moe_config.dp_size = dp_size
+                self.moe_config.pcp_size = pcp_size
+                context.max_tokens_across_pcp = max_pcp
+                layer = PrepareAndFinalizeWithAllGather(self.moe_config)
+                lora = SimpleNamespace(
+                    punica_wrapper=SimpleNamespace(token_lora_indices=torch.tensor(local_slots, dtype=torch.long)),
+                    gathered_lora_indices=torch.tensor([9]),
+                )
+                layer.set_lora_context(lora)
+                prepared = layer.prepare(torch.randn(local_tokens, 4), torch.randn(local_tokens, 2))
+                if expected is None:
+                    self.assertIsNone(lora.gathered_lora_indices)
+                else:
+                    self.assertEqual(lora.gathered_lora_indices.tolist(), expected)
+                    self.assertEqual(prepared.hidden_states.shape[0], len(expected))
+
 
 @pytest.mark.parametrize("local_rows,stride", [(4, 4), (2, 4), (0, 4)])
 def test_flat_ep_uses_single_ep_collective(monkeypatch, local_rows, stride):

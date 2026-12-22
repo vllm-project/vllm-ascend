@@ -721,16 +721,16 @@ def test_allgather_mxfp4_routing_without_scale(tokens, local_experts, scale_alg,
 
 
 @pytest.mark.parametrize(
-    ("no_lora", "expected_quant_mode", "expect_dynamic_scale"),
-    [(False, -1, False), (True, 1, True)],
+    ("is_distributed", "no_lora", "expected_quant_mode"),
+    [(False, False, -1), (False, True, 1), (True, True, -1), (True, False, -1)],
 )
 def test_allgather_w8a8_lora_controls_dispatch_quantization(
+    is_distributed,
     no_lora,
     expected_quant_mode,
-    expect_dynamic_scale,
 ):
-    dispatcher = TokenDispatcherWithAllGather(top_k=1, num_experts=2)
-    dispatcher.set_lora_context(MagicMock(punica_wrapper=MagicMock(no_lora=no_lora)))
+    dispatcher = TokenDispatcherWithAllGather(top_k=1, num_local_experts=2)
+    dispatcher.set_lora_context(MagicMock(is_distributed=is_distributed, punica_wrapper=MagicMock(no_lora=no_lora)))
     hidden_states = torch.randn(2, 4, dtype=torch.bfloat16)
     returned_scale = torch.randn(2)
     token_dispatch_input = build_token_dispatch_input_fixture(
@@ -753,11 +753,11 @@ def test_allgather_w8a8_lora_controls_dispatch_quantization(
         output = dispatcher.token_dispatch(token_dispatch_input)
 
     assert mock_init_routing.call_args.kwargs["quant_mode"] == expected_quant_mode
-    assert (output.dynamic_scale is not None) == expect_dynamic_scale
+    assert output.dynamic_scale is (returned_scale if expected_quant_mode == 1 else None)
 
 
 def test_allgather_bf16_lora_skips_quant_backend_validation():
-    dispatcher = TokenDispatcherWithAllGather(top_k=1, num_experts=2)
+    dispatcher = TokenDispatcherWithAllGather(top_k=1, num_local_experts=2)
     dispatcher.set_lora_context(MagicMock(punica_wrapper=MagicMock(no_lora=False)))
     hidden_states = torch.randn(2, 4, dtype=torch.bfloat16)
     token_dispatch_input = build_token_dispatch_input_fixture(
@@ -882,36 +882,52 @@ class TestTokenDispatcherWithAll2AllV(TestBase):
 
     def test_w8a8_lora_dispatch_preserves_float_activations(self):
         hidden_states = torch.randn(8, 16, dtype=torch.bfloat16)
-        topk_weights = torch.rand(8, 4)
-        topk_ids = torch.randint(0, 4, (8, 2)).long()
-        expert_map = torch.tensor([0, 1, 2, 3])
-
-        self.dispatcher.expert_ids_per_ep_rank = torch.tensor([0, 1], dtype=torch.int32)
-        self.dispatcher.local_expert_indices = [0, 1]
-        self.dispatcher.set_lora_context(
-            SimpleNamespace(
-                punica_wrapper=SimpleNamespace(no_lora=False),
-                split_lora_indices=None,
-            )
+        self.mock_npu_moe_token_permute.side_effect = lambda *args, **kwargs: (
+            hidden_states.repeat(2, 1),
+            torch.arange(16),
+        )
+        self.mock_npu_dynamic_quant.side_effect = lambda x, **kwargs: (
+            x.to(torch.int8),
+            torch.randn(x.shape[0]),
         )
         token_dispatch_input = build_token_dispatch_input_fixture(
             hidden_states=hidden_states,
-            topk_weights=topk_weights,
-            topk_ids=topk_ids,
-            expert_map=expert_map,
+            topk_weights=torch.rand(8, 2),
+            topk_ids=torch.randint(0, 4, (8, 2)).long(),
             quant_type=QuantType.W8A8,
         )
 
-        # This test covers dispatch-side activation quantization, not the
-        # separately tested LoRA index exchange collective.
-        with (
-            self._mock_split_copy_state(self.dispatcher),
-            patch("vllm_ascend.ops.fused_moe.token_dispatcher.all2all_lora_indices"),
-        ):
-            result = self.dispatcher.token_dispatch(token_dispatch_input=token_dispatch_input)
-
-        self.mock_npu_dynamic_quant.assert_not_called()
-        self.assertIsNone(result.dynamic_scale)
+        # This test covers dispatch-side activation quantization and collective
+        # consistency, not the separately tested LoRA index exchange collective.
+        with self._mock_split_copy_state(self.dispatcher):
+            for is_distributed, no_lora, expect_quant in [
+                (False, False, False),
+                (False, True, True),
+                (True, True, False),
+                (True, False, False),
+            ]:
+                with self.subTest(is_distributed=is_distributed, no_lora=no_lora):
+                    self.mock_npu_dynamic_quant.reset_mock()
+                    self.mock_async_all_to_all.reset_mock()
+                    self.dispatcher.set_lora_context(
+                        SimpleNamespace(
+                            is_distributed=is_distributed,
+                            punica_wrapper=SimpleNamespace(no_lora=no_lora),
+                        )
+                    )
+                    result = self.dispatcher.token_dispatch(token_dispatch_input=token_dispatch_input)
+                    if expect_quant:
+                        self.mock_npu_dynamic_quant.assert_called_once()
+                        self.assertEqual(
+                            [c.args[0].dtype for c in self.mock_async_all_to_all.call_args_list],
+                            [torch.float32, torch.int8],
+                        )
+                        self.assertIsNotNone(result.dynamic_scale)
+                    else:
+                        self.mock_npu_dynamic_quant.assert_not_called()
+                        self.mock_async_all_to_all.assert_called_once()
+                        self.assertEqual(self.mock_async_all_to_all.call_args.args[0].dtype, torch.bfloat16)
+                        self.assertIsNone(result.dynamic_scale)
 
     def _mock_split_copy_state(self, dispatcher):
         input_splits_cpu = torch.empty(2, dtype=torch.int64)

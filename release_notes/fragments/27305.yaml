@@ -1,0 +1,8 @@
+pr: 27305
+entries:
+  - category: bugfix
+    text: >-
+      Users serving MoE models with `--enable-lora` and
+      `--data-parallel-size > 1` no longer hit silent adapter misrouting or
+      HCCL collective mismatches and dropped adapter outputs on W8A8 quantized
+      models when DP ranks serve mixed adapter, base-only, or idle batches.
