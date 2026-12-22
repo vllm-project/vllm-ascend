@@ -17,7 +17,6 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from torch import nn
-from vllm import envs as vllm_envs
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import CUDAGraphMode, VllmConfig, get_current_vllm_config_or_none
 from vllm.forward_context import get_forward_context
@@ -55,11 +54,9 @@ from vllm_ascend.core.kv_cache_interface import (
 )
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.models.deepseek_v41.cache_config import (
-    STATE_RING_ROWS,
     SUPPORTED_KV_CACHE_LAYOUTS,
-    supports_v41_block_outermost,
+    requests_v41_blhnc,
     uses_a5_packed_cache,
-    uses_v41_block_outermost,
 )
 from vllm_ascend.ops.rope_dsv4 import (
     get_cos_and_sin_dsa,
@@ -1031,7 +1028,10 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         # Every proposed row is written to the C2 ring before rejection. Keep
         # the first accepted row available when the next step rolls back to it.
         # Wider blocks could overwrite that row even if only the anchor survives.
-        return min(max_decode_query_len(vllm_config), STATE_RING_ROWS)
+        max_query_len = max_decode_query_len(vllm_config)
+        if isinstance(kv_cache_spec, CircularBufferSpec):
+            return min(max_query_len, kv_cache_spec.block_size)
+        return max_query_len
 
     def __init__(
         self,
@@ -1083,11 +1083,7 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         self._window_size = window_size
         spec = getattr(vllm_config, "speculative_config", None)
         self._dspark_num_query_per_req = get_dspark_num_query_per_req(spec) if spec is not None else None
-        self._share_draft_window = (
-            self._cache_kind == "swa"
-            and getattr(spec, "method", None) == "dspark"
-            and uses_v41_block_outermost(vllm_config)
-        )
+        self._share_draft_window = self._cache_kind == "swa" and getattr(spec, "method", None) == "dspark"
         if self._cache_kind == "swa":
             # Replay padding and query masking must use the same fixed window.
             spec_window = int(kv_cache_spec.sliding_window)
@@ -1349,7 +1345,7 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         causal = getattr(common, "causal", True)
         if separate_smla:
             self.common_v41_smla_metadata = self.common_v41_metadata
-        elif causal is False and self._share_draft_window:
+        elif causal is False and self._share_draft_window and getattr(common, "replay_start", None) is None:
             # Draft indices are sequence-relative. Share only the logical window
             # and its MLA plan within this build, never a group's physical slots.
             key = ("dspark_swa", self._window_size, self._dspark_num_query_per_req, num_reqs, common.num_actual_tokens)
@@ -2194,7 +2190,7 @@ class DeepseekV41CacheBackend(AttentionBackend):
 
     @classmethod
     def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
-        if supports_v41_block_outermost():
+        if uses_a5_packed_cache() or requests_v41_blhnc():
             return (*SUPPORTED_KV_CACHE_LAYOUTS, KVCacheLayout.BLHNC)
         return SUPPORTED_KV_CACHE_LAYOUTS
 
@@ -2234,8 +2230,8 @@ class DeepseekV41SWABackend(_DeepseekV41RoleBackend):
     def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
         # Native SWA uses layer-major pages unless BLHNC was requested before
         # spec construction. In particular, producer DCP requires layer-major.
-        if vllm_envs.VLLM_KV_CACHE_LAYOUT == "BLHNC":
-            return super().supported_kv_cache_layouts()
+        if requests_v41_blhnc():
+            return (KVCacheLayout.BLHNC,)
         return SUPPORTED_KV_CACHE_LAYOUTS
 
 

@@ -16,13 +16,12 @@ from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.attention.dsa_v41 import AscendDSAV41StateMetadataBuilder, DeepseekV41StateBackend
 from vllm_ascend.core.kv_cache_compat import CircularBufferSpec
-from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS
 from vllm_ascend.ops.triton.compressor.compressor_triton import _cube_core_num, compressor_from_projected
 from vllm_ascend.worker.v2.model_states import default
 
 
-@pytest.mark.parametrize("max_query_len", [6, STATE_RING_ROWS])
-def test_v41_runner_full_graph_replays_variable_budgets(monkeypatch, max_query_len):
+@pytest.mark.parametrize("max_query_len,ring_rows", [(6, 8), (32, 32), (32, 64)])
+def test_v41_runner_full_graph_replays_variable_budgets(monkeypatch, max_query_len, ring_rows):
     # No checkpoint or draft allocator is needed: the inputs are the per-request
     # boundaries produced by adaptive verification, with deliberately stale CPU
     # lengths. Exercise the real runner -> common metadata -> V4.1 state builder.
@@ -40,7 +39,7 @@ def test_v41_runner_full_graph_replays_variable_budgets(monkeypatch, max_query_l
         ),
         parallel_config=SimpleNamespace(prefill_context_parallel_size=1, tensor_parallel_size=1),
     )
-    spec = CircularBufferSpec(block_size=STATE_RING_ROWS, num_kv_heads=1, head_size=2 * width, dtype=torch.float32)
+    spec = CircularBufferSpec(block_size=ring_rows, num_kv_heads=1, head_size=2 * width, dtype=torch.float32)
     name = "model.layers.2.self_attn.compressor.state_cache"
     builder = AscendDSAV41StateMetadataBuilder(spec, [name], config, device)
     # Static source RoPE is a model-loading fixture; no model forward is mocked.
@@ -94,7 +93,7 @@ def test_v41_runner_full_graph_replays_variable_budgets(monkeypatch, max_query_l
     blocks = [torch.tensor([[2], [5], [0], [0]], dtype=torch.int32, device=device)]
     slots = torch.full((1, tokens), -1, dtype=torch.int64, device=device)
     generator = torch.Generator().manual_seed(19)
-    initial = torch.randn(8, STATE_RING_ROWS, 2 * width, generator=generator) * 0.1
+    initial = torch.randn(8, ring_rows, 2 * width, generator=generator) * 0.1
     state = initial.to(device)
     kv = torch.zeros(tokens, width, dtype=torch.float32, device=device)
     scores = torch.zeros_like(kv)
@@ -169,9 +168,9 @@ def test_v41_runner_full_graph_replays_variable_budgets(monkeypatch, max_query_l
             for local in range(count):
                 row, pos = starts[req] + local, history + local
                 positions[row] = pos
-                reference_state[page, pos % STATE_RING_ROWS] = torch.cat((kv_cpu[row], scores_cpu[row]))
+                reference_state[page, pos % ring_rows] = torch.cat((kv_cpu[row], scores_cpu[row]))
                 if pos % 2:
-                    pair = reference_state[page, [(pos - 1) % STATE_RING_ROWS, pos % STATE_RING_ROWS]]
+                    pair = reference_state[page, [(pos - 1) % ring_rows, pos % ring_rows]]
                     expected[row] = (pair[:, :width] * pair[:, width:].softmax(0)).sum(0).bfloat16()
         with torch.npu.stream(stream):
             stream.wait_stream(torch.npu.default_stream())

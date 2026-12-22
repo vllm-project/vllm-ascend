@@ -184,7 +184,7 @@ class FlashMLASWABackend(DeepseekV41SWABackend):
     @classmethod
     def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
         # Core packs the mixed-size SWA, long KV and indexer pages within each block.
-        return (KVCacheLayout.BLHNC, KVCacheLayout.BLNHC)
+        return (KVCacheLayout.BLHNC,)
 
     @staticmethod
     def get_builder_cls():
