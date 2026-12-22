@@ -1696,7 +1696,7 @@ def _get_dp_master_port() -> int:
         port = lower + ((start - lower + offset) % span)
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
             try:
-                sock.bind(("", port))
+                sock.bind(("127.0.0.1", port))
             except OSError:
                 continue
             return port
