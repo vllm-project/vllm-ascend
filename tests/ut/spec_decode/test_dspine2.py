@@ -13,9 +13,9 @@ from vllm_ascend.models.qwen4_exp.c8_formats import (
     QSAStaticInt8VParameters,
     quantize_qsa_rows,
     quantize_qsa_values,
+    read_qsa_rows,
 )
 from vllm_ascend.worker.v2.spec_decode import _UPSTREAM_TO_ASCEND_SPECULATOR
-from vllm_ascend.worker.v2.spec_decode.dspine.qwen4_cache import read_qsa_rows
 
 
 def test_dspine2_is_registered_to_ascend_speculator():
@@ -34,8 +34,16 @@ def test_dspine2_uses_upstream_worker_and_ascend_reader():
     name = f"{upstream.__name__}.DSpine2Speculator"
     cls = resolve_obj_by_qualname(_UPSTREAM_TO_ASCEND_SPECULATOR[name])
     assert issubclass(cls, upstream.DSpine2Speculator)
-    assert cls._read_qsa_rows is read_qsa_rows
     assert cls.propose is upstream.DSpine2Speculator.propose
+    assert cls._update_gdn_history is upstream.DSpine2Speculator._update_gdn_history
+    worker = object.__new__(cls)
+    md = SimpleNamespace(
+        spec_sequence_masks=torch.tensor([True, False, True]),
+        spec_state_indices_tensor=torch.tensor([[2, 3], [5, 6]]),
+        non_spec_state_indices_tensor=torch.tensor([7]),
+    )
+    slots = worker._gdn_state_slots(md, torch.tensor([2, 4, 1]))
+    assert slots.tolist() == [3, 7, 5]
 
 
 @pytest.mark.skipif(not hasattr(upstream, "DSpine2Speculator"), reason="Requires vLLM DSpine2 support")
@@ -47,7 +55,7 @@ def test_upstream_qsa_mapping_reads_ascend_main_cache():
     attn = SimpleNamespace(layer_name="qsa", kv_cache=(key, -key), qsa_kv_format=QSAKVCacheFormat.BF16)
     worker._qsa_layers = {23: attn}
     config = SimpleNamespace(group_id_by_layer={"qsa.indexer": 0, "qsa": 1})
-    tables = SimpleNamespace(input_block_tables=[None, torch.tensor([[2, 1], [0, -1]])], block_sizes=[4, 128])
+    tables = SimpleNamespace(input_block_tables=[None, torch.tensor([[2, 1], [0, 3]])], block_sizes=[4, 128])
     worker.set_attn(None, config, tables, None, None, [])
     read = worker._make_qsa_kv_reader(2)
     k, v = read(23, torch.tensor([[127, 128, 129], [0, 128, 256]]), torch.tensor([2, 3]))
@@ -58,10 +66,14 @@ def test_upstream_qsa_mapping_reads_ascend_main_cache():
     assert not v[0, 2].any() and not v[1].any()
 
 
+def _row(token=0):
+    return torch.tensor([[1]]), torch.tensor([[token]]), torch.zeros(1, 1, 1, 1, dtype=torch.bool)
+
+
 def test_reject_mx():
     attn = SimpleNamespace(qsa_kv_format=QSAKVCacheFormat.MXFP4_C4)
     with pytest.raises(NotImplementedError, match="BF16 and INT8 C8"):
-        read_qsa_rows(attn, torch.zeros(1), torch.ones(1))
+        read_qsa_rows(attn, *_row())
 
 
 @pytest.mark.parametrize("hnd", [True, False])
@@ -77,12 +89,17 @@ def test_ascend_int8_c8_reader_dequantizes_k_and_v(hnd):
         key_cache, value_cache = key_cache.transpose(1, 2), value_cache.transpose(1, 2)
     attn = SimpleNamespace(
         qsa_kv_format=QSAKVCacheFormat.INT8_C8,
-        kv_cache=(key_cache, value_cache, key_scales),
+        kv_cache=(key_cache, value_cache, key_scales if hnd else key_scales.squeeze(-1)),
         num_kv_heads=1,
         head_dim=256,
         fa_v=SimpleNamespace(scale=v_scale),
     )
-    k, v = read_qsa_rows(attn, torch.tensor([[128, 129, 256, 128]]), torch.tensor([[True, True, True, False]]))
+    k, v = read_qsa_rows(
+        attn,
+        torch.tensor([[1, 1, 2, 1]]),
+        torch.tensor([[0, 1, 0, 0]]),
+        torch.tensor([False, False, False, True])[:, None, None],
+    )
     torch.testing.assert_close(k[0, 0, 0], torch.full((256,), 1.0, dtype=torch.bfloat16))
     torch.testing.assert_close(v[0, 0, 0], torch.full((256,), 0.75, dtype=torch.bfloat16))
     assert torch.equal(k[0, 3, 0], torch.zeros_like(k[0, 3, 0]))
@@ -94,7 +111,12 @@ def test_bf16_page_boundaries_and_padding(hnd):
     value = -key
     cache = (key.transpose(1, 2), value.transpose(1, 2)) if hnd else (key, value)
     attn = SimpleNamespace(qsa_kv_format=QSAKVCacheFormat.BF16, kv_cache=cache)
-    k, v = read_qsa_rows(attn, torch.tensor([[255, 256, 384, 129]]), torch.tensor([[True, True, True, False]]))
+    k, v = read_qsa_rows(
+        attn,
+        torch.tensor([[1, 2, 2, 1]]),
+        torch.tensor([[127, 0, 0, 1]]),
+        torch.tensor([False, False, True, True])[:, None, None],
+    )
     torch.testing.assert_close(k[0, :2], torch.stack((key[1, 127], key[2, 0])))
     torch.testing.assert_close(v, -k)
     assert not k[0, 2:].any()
@@ -108,7 +130,7 @@ def test_missing_or_unprocessed_v_scale(scale):
         qsa_kv_format=QSAKVCacheFormat.INT8_C8, kv_cache=(cache, cache), fa_v=SimpleNamespace(scale=scale)
     )
     with pytest.raises(ValueError, match="fa_v.scale"):
-        read_qsa_rows(attn, torch.tensor([[128]]), torch.tensor([[True]]))
+        read_qsa_rows(attn, *_row())
 
 
 @pytest.mark.parametrize("tp_size", [1, 2])
@@ -129,6 +151,18 @@ def test_c8_modelslim_channel_scales(tp_size):
         k_scale = torch.zeros(2, 2 // tp_size, 128, 1)
         k_scale[1, :, 7, 0] = ks[0]
         attn = SimpleNamespace(kv_cache=(key, value, k_scale), fa_v=fa_v, qsa_kv_format=QSAKVCacheFormat.INT8_C8)
-        actual_k, actual_v = read_qsa_rows(attn, torch.tensor([[135]]), torch.tensor([[True]]))
+        actual_k, actual_v = read_qsa_rows(attn, *_row(7))
         torch.testing.assert_close(actual_k[0], (k.float() * ks[..., None]).bfloat16(), rtol=0, atol=0)
         torch.testing.assert_close(actual_v[0], (v.float() * local).bfloat16(), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("scales", [torch.ones(2, 128, 2), torch.ones(2, 2, 128).half(), torch.ones(1, 2, 128)])
+def test_c8_rejects_invalid_key_scale_pages(scales):
+    key = torch.zeros(2, 128, 2, 256, dtype=torch.int8)
+    attn = SimpleNamespace(
+        kv_cache=(key, key, scales),
+        qsa_kv_format=QSAKVCacheFormat.INT8_C8,
+        fa_v=SimpleNamespace(scale=torch.ones(2, 256)),
+    )
+    with pytest.raises(ValueError, match="INT8 K scales"):
+        read_qsa_rows(attn, *_row())

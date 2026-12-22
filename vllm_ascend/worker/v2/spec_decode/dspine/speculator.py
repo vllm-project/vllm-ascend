@@ -12,7 +12,10 @@ class AscendDSpineSpeculator(upstream.DSpineSpeculator, AscendDFlash2Speculator)
 
 # Older vLLM builds still support the original DSpine worker.
 if hasattr(upstream, "DSpine2Speculator"):
-    from .qwen4_cache import read_qsa_rows
+    from vllm_ascend.models.qwen4_exp.c8_formats import read_qsa_rows
+    from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import GBSA_PAGE_SIZE
 
     class AscendDSpine2Speculator(upstream.DSpine2Speculator):
-        _read_qsa_rows = staticmethod(read_qsa_rows)
+        def _read_qsa_rows(self, attn, physical, valid):
+            indices = upstream.qsa_page_indices(physical, valid, attn.kv_cache[0].shape[0], GBSA_PAGE_SIZE)
+            return read_qsa_rows(attn, *indices)
