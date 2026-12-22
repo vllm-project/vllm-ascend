@@ -220,7 +220,8 @@ def shared_offload_sdk(monkeypatch):
     group.broadcast_object = broadcast
     sdk = NS(
         OffloadConfig=NS,
-        Scene=NS(SHARED="shared"),
+        Scene=NS(SHARED="shared", LOCAL="local"),
+        OFFLOAD_FLAG_GIANT_PAGE=1,
         initialize=initialize,
         empty=allocate,
         get_dva=get_dva,
@@ -230,6 +231,15 @@ def shared_offload_sdk(monkeypatch):
     monkeypatch.setattr(torch, "npu", NS(current_device=lambda: group.rank_in_group), raising=False)
     monkeypatch.setattr(host_pool, "_shared_owners", [])
     return sdk, group, configs, allocations, dva_queries
+
+
+def test_local_host_pool_uses_giant_pages(shared_offload_sdk):
+    sdk, _, configs, _, _ = shared_offload_sdk
+    host_pool.MemFabricSharedHostRegion([4096], shared_mode=False)
+    (config,) = configs
+    assert config.scene == sdk.Scene.LOCAL
+    assert config.flags == sdk.OFFLOAD_FLAG_GIANT_PAGE
+    assert not hasattr(config, "store_url")
 
 
 def test_single_rank_memfabric_offload_uses_shared_scene(shared_offload_sdk):

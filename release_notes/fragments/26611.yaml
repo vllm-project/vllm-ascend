@@ -1,0 +1,8 @@
+pr: 26611
+entries:
+  - category: config
+    text: >-
+      MemFabric P/D users can set "tp_shared_pool" to false in the HiSparseConnector
+      extra configuration to allocate a local Host pool per tensor-parallel rank.
+      Reserve static huge pages for all local pools on each Decode host before startup.
+      The default SHARED allocation is unchanged.
