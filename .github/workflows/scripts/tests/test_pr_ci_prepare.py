@@ -290,7 +290,7 @@ class TestPrCiPrepare(unittest.TestCase):
             rc, out = self._run_cmd(prep.cmd_resolve, base_env)
         self.assertEqual((rc, out["proceed"], out["guard"]), (0, "false", "busy"))
 
-        # Idle e2e run writes pending ci-basic AND resets ci-gate check run to in_progress
+        # Idle e2e run writes pending ci-basic AND resets ci-gate check run to queued
         posted_contexts: list[str] = []
         responses = iter(
             [
@@ -313,7 +313,7 @@ class TestPrCiPrepare(unittest.TestCase):
         with mock.patch.object(prep, "gh_request", side_effect=fake_req):
             rc, out = self._run_cmd(prep.cmd_resolve, {**base_env, "CHECK_TOKEN": "gh-tok"})
         self.assertEqual((rc, out["proceed"], out["accepted"]), (0, "true", "true"))
-        self.assertEqual(posted_contexts, ["ci-basic:pending:gh-tok", "ci-gate:in_progress:gh-tok"])
+        self.assertEqual(posted_contexts, ["ci-basic:pending:gh-tok", "ci-gate:queued:gh-tok"])
 
     def test_cmd_resolve_accepts_legacy_write_permission_fallback(self) -> None:
         base_env = {
@@ -363,14 +363,14 @@ class TestPrCiPrepare(unittest.TestCase):
                 [],
             ),
             # ci-basic green, ci-e2e-main2main never posted (idle): the suite
-            # posts its own pending status and resets ci-gate to in_progress.
+            # posts its own pending status and resets ci-gate to queued.
             (
                 "pr-ci-main2main",
                 ["main2main"],
                 [{"context": "ci-basic", "state": "success"}],
                 [(201, {}), (200, {"check_runs": []}), (201, {})],
                 "true",
-                ["ci-e2e-main2main:pending", "ci-gate:in_progress"],
+                ["ci-e2e-main2main:pending", "ci-gate:queued"],
             ),
         ]
         for action, labels, statuses, extra_responses, expected_proceed, expected_posts in cases:
@@ -416,7 +416,7 @@ class TestPrCiPrepare(unittest.TestCase):
             "external_id": prep.GATE_CHECK_EXTERNAL_ID,
             "status": "in_progress",
         }
-        # Happy path: PATCHes existing in_progress check run
+        # Happy path: PATCHes the existing non-terminal (legacy in_progress) check run
         methods: list[str] = []
         responses = iter([(200, {"check_runs": [existing_run]}), (200, {})])
 
