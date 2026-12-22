@@ -393,7 +393,8 @@ def test_mixed_peer_strategies_rejected_before_transfer():
     store = _MemoryStore()
     groups = [StatelessProcessGroup(rank=r, world_size=2, store=store) for r in range(2)]
     mesh = M2NMesh((1, 1), 1)
-    session = _TransferSession(Mock(), [], plan_agreed=False)
+    group = Mock()
+    session = _TransferSession(group, [], plan_agreed=False)
 
     def check(rank):
         with pytest.raises(M2NAgreementRejected, match="digest disagrees"):
@@ -404,7 +405,7 @@ def test_mixed_peer_strategies_rejected_before_transfer():
 
     _run_concurrent(lambda: check(0), lambda: check(1))
     assert not session.plan_agreed
-    session.group.batch_send_recv.assert_not_called()
+    group.batch_send_recv.assert_not_called()
 
 
 @requires_m2n_routes
@@ -820,7 +821,7 @@ def test_transfer_session_drains_keepalive_before_empty_sync_and_on_error(monkey
 
     queues[0, 1].put(torch.ones((2, 2)))
     failing = _FakeStream()
-    failing.synchronize = Mock(side_effect=RuntimeError("sync failed"))
+    monkeypatch.setattr(failing, "synchronize", Mock(side_effect=RuntimeError("sync failed")))
     before = len(_TransferSession._unsynchronized_tensors)
     try:
         with pytest.raises(RuntimeError, match="sync failed"):
