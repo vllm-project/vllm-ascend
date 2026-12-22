@@ -78,15 +78,15 @@ def _migrate(communicator, buffers, rank: int) -> None:
     communicator.execute()
 
 
-def _stacked_nz_worker(rank: int, port: int) -> None:
+def _stacked_nz_worker(rank: int, port: int, dtype: torch.dtype) -> None:
     torch.npu.set_device(rank)
     torch_npu.npu.config.allow_internal_format = True
     dist.init_process_group(
         "gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=2, timeout=timedelta(seconds=300)
     )
     slots, src, dst = 9, 7, 8
-    # Vary both the expert and the position within each matrix. All values are exact in BF16.
-    reference = (torch.arange(2 * slots * 32 * 64).reshape(2, slots, 32, 64) % 251).bfloat16()
+    # Vary both the expert and the position within each matrix using values exact in both dtypes.
+    reference = (torch.arange(2 * slots * 32 * 64).reshape(2, slots, 32, 64) % 251).to(dtype)
     layer = AscendRoutedExperts.__new__(AscendRoutedExperts)
     torch.nn.Module.__init__(layer)
     layer.local_num_experts = slots
@@ -116,11 +116,12 @@ def _stacked_nz_worker(rank: int, port: int) -> None:
         dist.destroy_process_group()
 
 
-def test_hixl_stacked_bf16_nz_expert_writeback(monkeypatch):
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_hixl_stacked_nz_expert_writeback(monkeypatch, dtype):
     if torch.npu.device_count() < 2:
         pytest.skip("requires two NPU devices")
     monkeypatch.setenv("PYTORCH_NPU_ALLOC_CONF", "expandable_segments:True")
-    mp.spawn(_stacked_nz_worker, args=(get_open_port(),), nprocs=2, join=True)
+    mp.spawn(_stacked_nz_worker, args=(get_open_port(), dtype), nprocs=2, join=True)
 
 
 def _async_buffer_reuse_worker(rank: int, port: int, use_consumed_event: bool) -> None:
