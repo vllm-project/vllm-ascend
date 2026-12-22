@@ -8,7 +8,6 @@ from dataclasses import dataclass
 import torch
 import torch_npu
 
-
 _PAGE_SIZE = 128
 
 
