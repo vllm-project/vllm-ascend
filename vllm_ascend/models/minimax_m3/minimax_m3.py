@@ -1414,6 +1414,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
                 attention_layer_name=f"{prefix}.self_attn.attn",
                 min_tokens=_MMRS_MIN_TOKENS,
                 max_tokens=max_tokens,
+                enable_int8_overlap=True,
             )
 
         if self.is_layer_sparse:
