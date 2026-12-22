@@ -615,23 +615,39 @@ def _producer_process(status):
 
 
 @pytest.mark.parametrize(
-    "failure,producer_status,release_at,released,worker_overhead",
+    "failure,producer_status,release_at,released,worker_overhead,other,private_weights,expected_kv",
     [
         # A live daemon keeps its memory, so the overhead is measured directly.
-        ("mismatch", "running", None, 0, 1),
+        ("mismatch", "running", None, 0, 1, 20, 4, 33),
+        # Only 31 remain after profiling. Reserve 2 for the next forward.
+        ("mismatch", "running", None, 0, 1, 34, 4, 29),
         # A confirmed exit frees the fallen-back charge while loading or profiling.
-        ("unavailable", "exited", "load", 8, 1),
-        ("unavailable", "zombie", "profile", 8, 1),
+        ("unavailable", "exited", "load", 8, 1, 20, 4, 33),
+        ("unavailable", "zombie", "profile", 8, 1, 20, 4, 33),
         # Producer runtime memory beyond the charge cannot hide the init overhead.
-        ("unavailable", "exited", "load", 10, 1),
+        ("unavailable", "exited", "load", 10, 1, 20, 4, 33),
+        # With smaller private weights the daemon runtime can offset the entire worker allocation.
+        ("unavailable", "exited", "load", 10, 1, 20, 1, 36),
+        ("unavailable", "zombie", "profile", 11, 1, 20, 1, 36),
+        # A live producer cannot explain an unrelated release beyond the charge.
+        ("mismatch", "running", "profile", 10, 1, 20, 1, None),
         # Another consumer keeps part of the storage alive: stay conservative.
-        ("unavailable", "exited", "load", 5, 4),
+        ("unavailable", "exited", "load", 5, 4, 20, 4, 30),
         # An unobservable producer falls back to the init overhead.
-        ("unavailable", "denied", "profile", 8, 1),
+        ("unavailable", "denied", "profile", 8, 1, 20, 4, 33),
     ],
 )
 def test_zero_copy_fallback_keeps_worker_overhead(
-    monkeypatch, loader_setup, failure, producer_status, release_at, released, worker_overhead
+    monkeypatch,
+    loader_setup,
+    failure,
+    producer_status,
+    release_at,
+    released,
+    worker_overhead,
+    other,
+    private_weights,
+    expected_kv,
 ):
     from contextlib import contextmanager, nullcontext
 
@@ -641,9 +657,9 @@ def test_zero_copy_fallback_keeps_worker_overhead(
     from vllm_ascend.worker import worker
 
     upstream = loader_setup
-    # Budget 40 = 80 * 0.5; the daemon holds an 8-byte charge plus 2 of runtime.
-    charge, private_weights, peak_activation, init_overhead = 8, 4, 2, 1
-    hbm = _SimulatedHBM(total=80, other=20, producer=10)
+    # Budget 40 = 80 * 0.5; the daemon holds an 8-byte charge plus at least 2 of runtime.
+    charge, peak_activation, init_overhead = 8, 2, 1
+    hbm = _SimulatedHBM(total=80, other=other, producer=max(10, released))
     socket_path = "/tmp/ascend-preload-test.sock"
     charges = utils.ExternalWeightCharges()
     with charges.track():
@@ -659,7 +675,10 @@ def test_zero_copy_fallback_keeps_worker_overhead(
 
     def release_producer(stage):
         if release_at == stage:
-            hbm.producer -= released
+            if producer_status == "running":
+                hbm.other -= released
+            else:
+                hbm.producer -= released
 
     def load_model():
         assert loader.load_model(vllm_config, vllm_config.model_config) is model
@@ -676,6 +695,7 @@ def test_zero_copy_fallback_keeps_worker_overhead(
         result.after_profile = hbm.snapshot()
         result.non_torch_increase = result.after_profile.non_torch_memory - baseline.non_torch_memory
         result.torch_peak_increase = peak_activation
+        result.transient_peak_headroom = peak_activation
 
     monkeypatch.setattr(upstream.IpcWeightCacheLoader, "_fallback_load", disk_load)
     monkeypatch.setattr(worker, "MemorySnapshot", hbm.snapshot)
@@ -726,6 +746,10 @@ def test_zero_copy_fallback_keeps_worker_overhead(
     instance._record_preload_init_overhead(instance.device)
 
     instance.load_model()
+    if expected_kv is None:
+        with pytest.raises(AssertionError, match="Error in memory profiling"):
+            instance.determine_available_memory()
+        return
     kv_bytes = instance.determine_available_memory()
 
     assert instance._preload_disk_fallback
@@ -734,7 +758,7 @@ def test_zero_copy_fallback_keeps_worker_overhead(
     # extensible-KV path that recomputes it from init_snapshot.
     assert instance.requested_memory == instance._resolve_requested_memory() == 40
     assert instance.non_torch_memory == worker_overhead
-    assert kv_bytes == 40 - private_weights - peak_activation - worker_overhead
+    assert kv_bytes == expected_kv
     probe.assert_not_called()
     assert charges.fallback_bytes == charge
     assert charges.current_bytes == 0

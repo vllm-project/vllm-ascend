@@ -910,17 +910,22 @@ class NPUWorker(GPUWorker):
         preload_disk_fallback = getattr(self, "_preload_disk_fallback", False)
         # Upstream treats a fallen-back charge as free again when it updates
         # the budget; the sanity check below allows for that release as well.
-        preload_fallback_bytes = 0
+        preload_release_allowance = 0
         if preload_disk_fallback:
             charges = getattr(self, "_external_weight_charges", None)
             if charges is not None:
-                preload_fallback_bytes = charges.fallback_bytes
+                preload_release_allowance = charges.fallback_bytes
 
             # Non-torch memory is measured device-wide, so a producer that
             # exited during loading or profiling hides this worker's overhead.
             # Add the released charge back, and never count less than the
             # overhead already measured at device initialization.
             preload_released = self._preload_producer_released()
+            if preload_released:
+                # A confirmed exit can also free daemon runtime buffers. Allow
+                # the observed non-torch drop only in the sanity check below.
+                preload_release_allowance = max(preload_release_allowance, -profile_result.non_torch_increase)
+
             profile_result.non_torch_increase = max(
                 profile_result.non_torch_increase + preload_released,
                 getattr(self, "_preload_init_overhead", 0),
@@ -939,7 +944,7 @@ class NPUWorker(GPUWorker):
         self.non_torch_memory = profile_result.non_torch_increase
 
         free_gpu_memory = profile_result.after_profile.free_memory
-        init_free_memory = self.init_snapshot.free_memory + preload_fallback_bytes
+        init_free_memory = self.init_snapshot.free_memory + preload_release_allowance
         assert init_free_memory > free_gpu_memory, (
             "Error in memory profiling. "
             f"Initial free memory {GiB(init_free_memory)} GiB, "
@@ -951,7 +956,10 @@ class NPUWorker(GPUWorker):
         )
         self.available_kv_cache_memory_bytes = self.requested_memory - profile_result.non_kv_cache_memory
         if preload_disk_fallback:
-            self.available_kv_cache_memory_bytes = min(self.available_kv_cache_memory_bytes, free_gpu_memory)
+            # A live daemon may still hold the weights. Profile activations
+            # have been freed, so leave room for them on the next forward.
+            physical_limit = free_gpu_memory - profile_result.transient_peak_headroom
+            self.available_kv_cache_memory_bytes = min(self.available_kv_cache_memory_bytes, physical_limit)
         self.available_kv_cache_memory_bytes = self._scale_kv_cache_memory_for_multi_group(
             self.available_kv_cache_memory_bytes,
         )
