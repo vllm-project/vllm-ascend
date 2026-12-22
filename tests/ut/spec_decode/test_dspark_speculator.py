@@ -14,10 +14,9 @@ from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
 
 import vllm_ascend.worker.v2.spec_decode.dspark.speculator as dspark_module
 from vllm_ascend.models import register_model
-from vllm_ascend.models.qwen3_dspark import (
-    AscendQwen3DSparkForCausalLM,
-    process_weight,
-)
+from vllm_ascend.models.quarot_utils import process_weight
+from vllm_ascend.models.qwen3_dspark import AscendQwen3DSparkForCausalLM
+from vllm_ascend.worker.v2.spec_decode import lmhead_tp_utils
 from vllm_ascend.worker.v2.spec_decode.dspark.speculator import (
     AscendDSparkSpeculator,
 )
@@ -28,6 +27,7 @@ _HIDDEN = 8
 def _spec(vllm_config, draft_hf_config) -> AscendDSparkSpeculator:
     spec = AscendDSparkSpeculator.__new__(AscendDSparkSpeculator)
     spec.vllm_config = vllm_config
+    spec.context_kv_only = False
     spec.draft_model_config = SimpleNamespace(hf_config=draft_hf_config)
     vllm_config.speculative_config = SimpleNamespace(draft_model_config=spec.draft_model_config)
     return spec
@@ -165,31 +165,41 @@ def test_process_weight_preserves_the_unrotated_projection():
     torch.testing.assert_close(actual, expected, atol=2e-6, rtol=3e-6)
 
 
-@pytest.mark.parametrize("num_rows", [0, 3, 8, 9])
-def test_dspark_lmhead_aligns_collective_rows_and_trims_logits(monkeypatch, num_rows):
+@pytest.mark.parametrize(
+    "num_rows,mode",
+    [(rows, "tp") for rows in (0, 3, 8, 9)] + [(9, "disabled"), (3, "adaptive"), (3, "context-only")],
+)
+def test_dspark_lmhead_aligns_collective_rows_and_trims_logits(monkeypatch, num_rows, mode):
     spec = AscendDSparkSpeculator.__new__(AscendDSparkSpeculator)
+    spec.context_kv_only = mode == "context-only"
     spec.max_num_reqs, spec.num_speculative_steps = 4, 2
-    inputs_seen = []
+    spec.use_local_argmax_reduction = False
+    spec.enable_adaptive_verification = mode == "adaptive"
     weight = torch.arange(6, dtype=torch.float32).reshape(2, 3)
-
-    def compute_logits(hidden):
-        inputs_seen.append(hidden.clone())
-        return hidden @ weight
-
+    compute_logits = MagicMock(side_effect=lambda hidden: hidden @ weight)
     model = SimpleNamespace(compute_draft_logits=compute_logits)
-    monkeypatch.setattr(dspark_module, "lmhead_tp_enable", lambda: True)
+    for module in (dspark_module, lmhead_tp_utils):
+        monkeypatch.setattr(module, "lmhead_tp_enable", lambda: mode != "disabled")
+    if mode == "adaptive":
+        spec._lmhead_tp_validate_draft_sampling()
     spec._lmhead_tp_wrap_draft_logits(model)
-    hidden = torch.arange(num_rows * 2, dtype=torch.float32).reshape(num_rows, 2)
 
-    if num_rows > 8:
+    if mode in ("disabled", "context-only"):
+        assert model.compute_draft_logits is compute_logits
+    if spec.context_kv_only:
+        return
+    hidden = torch.arange(num_rows * 2, dtype=torch.float32).reshape(num_rows, 2)
+    if mode != "disabled" and num_rows > 8:
         with pytest.raises(ValueError, match="exceed the group-agreed capacity"):
             model.compute_draft_logits(hidden)
-        assert inputs_seen == []
-    else:
-        torch.testing.assert_close(model.compute_draft_logits(hidden), hidden @ weight)
-        assert inputs_seen[0].shape == (8, 2)
-        torch.testing.assert_close(inputs_seen[0][:num_rows], hidden)
-        assert torch.count_nonzero(inputs_seen[0][num_rows:]) == 0
+        compute_logits.assert_not_called()
+        return
+    torch.testing.assert_close(model.compute_draft_logits(hidden), hidden @ weight)
+    compute_logits.assert_called_once()
+    padded = compute_logits.call_args.args[0]
+    assert padded.shape == (num_rows if mode == "disabled" else 8, 2)
+    torch.testing.assert_close(padded[:num_rows], hidden)
+    assert torch.count_nonzero(padded[num_rows:]) == 0
 
 
 def _context_speculator(monkeypatch, group_ids=(0, 1), layer_map=(1, 0)):
@@ -197,9 +207,7 @@ def _context_speculator(monkeypatch, group_ids=(0, 1), layer_map=(1, 0)):
     spec.model = SimpleNamespace(get_draft_kv_cache_layer_names=lambda: ("draft.0", "draft.1"))
     spec.draft_kv_cache_group_ids = group_ids
     spec._layer_group_idx = layer_map
-    spec.kv_cache_config = SimpleNamespace(
-        kv_cache_groups=[SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=size)) for size in (64, 128)]
-    )
+    spec.kv_cache_config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(block_size=size) for size in (64, 128)])
     spec.attn_architecture, spec.use_dcp = "MLA", False
     spec.device = torch.device("cpu")
     spec.speculative_config = object()
@@ -289,10 +297,8 @@ def test_non_dcp_draft_does_not_copy_lengths_to_host(architecture, use_flashmla)
     spec.use_flashmla = use_flashmla
     spec.input_buffers = MagicMock()
     spec.input_buffers.seq_lens.__getitem__.side_effect = AssertionError("unexpected host length access")
-    lengths, prefilling = spec._prepare_draft_dcp_metadata_inputs(2, 3, 7)
+    lengths = spec._prepare_draft_dcp_metadata_inputs(2, 3)
     assert lengths is None
-    assert prefilling.shape == (3,)
-    assert not prefilling.any()
 
 
 def test_non_dcp_fia_mla_copies_exact_lengths_and_zeros_padding():
@@ -301,20 +307,23 @@ def test_non_dcp_fia_mla_copies_exact_lengths_and_zeros_padding():
     spec.use_flashmla = False
     spec.attn_architecture = "MLA"
     spec.input_buffers = SimpleNamespace(seq_lens=torch.tensor([11, 23, 99], dtype=torch.int32))
-    lengths, prefilling = spec._prepare_draft_dcp_metadata_inputs(2, 3, 7)
+    lengths = spec._prepare_draft_dcp_metadata_inputs(2, 3)
     torch.testing.assert_close(lengths, torch.tensor([11, 23, 0], dtype=torch.int32))
-    assert not prefilling.any()
 
 
 @pytest.mark.parametrize("use_flashmla", [False, True])
-def test_mla_draft_device_lengths_do_not_bypass_dcp_manager(monkeypatch, use_flashmla):
+def test_mla_dcp_draft_uses_exact_device_lengths(monkeypatch, use_flashmla):
     spec = AscendDSparkSpeculator.__new__(AscendDSparkSpeculator)
     spec.use_dcp = True
     spec.use_flashmla = use_flashmla
     spec.attn_architecture = "MLA"
     spec.target_input_buffers = SimpleNamespace(seq_lens_cpu=object())
+    spec.input_buffers = SimpleNamespace(seq_lens=torch.tensor([11, 23, 99], dtype=torch.int32))
     monkeypatch.setattr(AscendDSparkSpeculator, "max_model_len", 1024, raising=False)
     spec.dcp_manager = MagicMock()
-    result = spec._prepare_draft_dcp_metadata_inputs(2, 3, 7)
-    assert result is spec.dcp_manager.prepare_draft_dcp_metadata_inputs.return_value
-    spec.dcp_manager.prepare_draft_dcp_metadata_inputs.assert_called_once()
+    lengths = spec._prepare_draft_dcp_metadata_inputs(2, 3)
+    if use_flashmla:
+        assert lengths is None
+    else:
+        torch.testing.assert_close(lengths, torch.tensor([11, 23, 0], dtype=torch.int32))
+    spec.dcp_manager.prepare_draft_dcp_metadata_inputs.assert_not_called()

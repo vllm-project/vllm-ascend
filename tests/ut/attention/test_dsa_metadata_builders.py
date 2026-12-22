@@ -10,12 +10,8 @@ import torch
 
 from vllm_ascend.attention import dsa_v1
 from vllm_ascend.attention.context_parallel import dsa_cp
+from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage
-
-
-class CommonMetadata(SimpleNamespace):
-    def replace(self, **kwargs):
-        return CommonMetadata(**(vars(self) | kwargs))
 
 
 def make_builder(cls, ratio=0):
@@ -23,6 +19,7 @@ def make_builder(cls, ratio=0):
     builder = cls.__new__(cls)
     builder.compressor_ratio = ratio
     builder.speculative_config = SimpleNamespace(method="dspark", num_speculative_tokens=2)
+    builder._dspark_num_query_per_req = 2
     builder.model_config = SimpleNamespace(
         hf_config=SimpleNamespace(
             sliding_window=4,
@@ -37,7 +34,6 @@ def make_builder(cls, ratio=0):
         model_config=builder.model_config,
         compilation_config=SimpleNamespace(cudagraph_mode=SimpleNamespace(has_full_cudagraphs=lambda: False)),
     )
-    builder.use_pcp = True
     builder._device_metadata_enabled = False
     builder.compressor_metadata_buffers = None
     builder._sas_variant_buffers = {}
@@ -52,8 +48,9 @@ def make_builder(cls, ratio=0):
     builder.start_pos_prefill = torch.full((4,), -1, dtype=torch.int32)
     builder.qli_seqused_k = torch.full((4,), -1, dtype=torch.int32)
     builder.qli_cmp_residual_k = torch.full((4,), -1, dtype=torch.int32)
-    builder.sas_metadata_buffer = torch.zeros(dsa_v1.DSA_METADATA_BUFFER_SIZE, dtype=torch.int32)
-    builder.qli_metadata_buffer = torch.zeros_like(builder.sas_metadata_buffer)
+    builder.sas_metadata_buffer_size = dsa_v1.SAS_METADATA_BUFFER_SIZE
+    builder.sas_metadata_buffer = torch.zeros(builder.sas_metadata_buffer_size, dtype=torch.int32)
+    builder.qli_metadata_buffer = torch.zeros(dsa_v1.QLI_METADATA_BUFFER_SIZE, dtype=torch.int32)
     builder.seqused_q = torch.zeros(4, dtype=torch.int32)
     builder.cu_seqlens_ori_kv = torch.zeros(4, dtype=torch.int32)
     builder.cu_seqlens_cmp_kv = torch.zeros(4, dtype=torch.int32)
@@ -81,7 +78,9 @@ class TestDSAMetadataBuilders(TestCase):
             )
         )
         self.builder = make_builder(dsa_v1.AscendDSASWAMetadataBuilder)
-        self.common = CommonMetadata(
+        self.common = AscendCommonAttentionMetadata(
+            max_query_len=2,
+            max_seq_len=6,
             num_reqs=1,
             num_actual_tokens=2,
             num_input_tokens=2,
@@ -97,7 +96,7 @@ class TestDSAMetadataBuilders(TestCase):
         )
         self.sas_op = Mock(
             side_effect=lambda **kw: torch.full(
-                (dsa_v1.DSA_METADATA_BUFFER_SIZE,),
+                (dsa_v1.SAS_METADATA_BUFFER_SIZE,),
                 2 if kw["ori_mask_mode"] == 0 else 1,
                 dtype=torch.int32,
             )
@@ -107,7 +106,7 @@ class TestDSAMetadataBuilders(TestCase):
                 torch.ops._C_ascend,
                 "npu_quant_lightning_indexer_v2_metadata",
                 create=True,
-                return_value=torch.ones(dsa_v1.DSA_METADATA_BUFFER_SIZE, dtype=torch.int32),
+                return_value=torch.ones(dsa_v1.QLI_METADATA_BUFFER_SIZE, dtype=torch.int32),
             )
         )
         plan = SimpleNamespace(

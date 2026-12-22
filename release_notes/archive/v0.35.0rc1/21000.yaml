@@ -1,0 +1,25 @@
+pr: 21000
+entries:
+  - category: feature
+    text: >-
+      Added experimental LayerwisePoolConnector and opt-in Ascend Store shared
+      objects for prefix pooling and pool-backed PD. Existing deployments opt in by selecting the connector or explicitly
+      enabling the shared layout on AscendStoreConnector with store_tp_size.
+      Producer tail-allocation and handoff soft-pin failures raise worker errors;
+      failed handoffs are not isolated to individual requests.
+
+  - category: bugfix
+    text: >-
+      Pair MemCache write/read lease APIs correctly. Pool-backed P-to-D
+      handoffs use consumer SDK keyed reads without producer handoff read
+      leases or release notifications. Soft-pin calls are temporarily mocked
+      as no-ops, so the native soft-pin API is not required and handoffs have
+      no eviction protection. Keep the pool below capacity and upgrade P/D together.
+      Shared object keys retain KV cache group IDs; P/D must use matching
+      group indices and layouts.
+
+  - category: bugfix
+    text: >-
+      Shared-pool MTP prefix hits use the current full block and the drafter's
+      prefill lookahead. Upgrading an MTP deployment requires upgrading both
+      P and D to the MTP soft-pin v2 handoff protocol.

@@ -4,11 +4,15 @@ from dataclasses import dataclass
 
 import torch
 from vllm.config import ParallelConfig
-from vllm.distributed.parallel_state import get_world_group
 from vllm.logger import logger
 from vllm.utils.network_utils import split_host_port
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import Backend
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import (
+    BufferDescriptor,
+    MemoryLocation,
+    buffer_arrays,
+)
 
 
 @dataclass
@@ -102,18 +106,22 @@ class YuanrongBackend(Backend):
         )
         self._registered_buffers: tuple[list[int], list[int]] | None = None
         self._buffers_registered = False
+        self.device_id = torch.npu.current_device() if enable_data_plane else None
 
     def set_device(self):
-        local_rank = get_world_group().local_rank
-        device = torch.device(f"npu:{local_rank}")
-        torch.npu.set_device(device)
+        if self.device_id is None:
+            raise RuntimeError("Metadata-only Yuanrong clients do not bind an NPU device.")
+        torch.npu.set_device(self.device_id)
 
     @classmethod
     def create_scheduler_client(cls, parallel_config: ParallelConfig):
+        # Scheduler clients are metadata-only and never bind an NPU device.
         return cls(parallel_config, enable_data_plane=False)
 
-    def register_buffer(self, ptrs: list[int], lengths: list[int]):
-        self._registered_buffers = (list(ptrs), list(lengths))
+    def register_buffer(self, buffers: list[BufferDescriptor]) -> None:
+        if any(buffer.memory_location is MemoryLocation.HOST for buffer in buffers):
+            raise ValueError("Yuanrong does not support Host pool buffers")
+        self._registered_buffers = buffer_arrays(buffers)
         self._register_buffers_if_needed()
 
     def _register_buffers_if_needed(self):
@@ -139,7 +147,20 @@ class YuanrongBackend(Backend):
             )
             return [0] * len(keys)
 
-    def get(self, keys: list[str], addrs: list[list[int]], sizes: list[list[int]]) -> list[int] | None:
+    def exists_for_save(self, keys: list[str]) -> list[int]:
+        assert self.store is not None
+        return self.store.batch_is_exist(keys)
+
+    def get(
+        self,
+        keys: list[str],
+        addrs: list[list[int]],
+        sizes: list[list[int]],
+        *,
+        memory_location: MemoryLocation | None = None,
+    ) -> list[int] | None:
+        if memory_location is MemoryLocation.HOST:
+            raise ValueError("Yuanrong does not support Host pool transfers")
         assert self.store is not None
         failed_keys_for_log = keys
         try:
@@ -164,7 +185,19 @@ class YuanrongBackend(Backend):
             logger.debug("Failed to get key details. keys=%s", failed_keys_for_log)
             return None
 
-    def put(self, keys: list[str], addrs: list[list[int]], sizes: list[list[int]]) -> bool:
+    def put(
+        self,
+        keys: list[str],
+        addrs: list[list[int]],
+        sizes: list[list[int]],
+        session_ids: list[str] | None = None,
+        *,
+        memory_location: MemoryLocation | None = None,
+    ) -> bool:
+        # session_ids (per-key session affinity) is a MemCache-only placement
+        # hint; yuanrong placement is not request-affine.
+        if memory_location is MemoryLocation.HOST:
+            raise ValueError("Yuanrong does not support Host pool transfers")
         assert self.store is not None
         failed_keys_for_log = keys
         try:
