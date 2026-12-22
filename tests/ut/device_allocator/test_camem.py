@@ -104,31 +104,6 @@ class TestCaMem(PytestBase):
         instance2 = CaMemAllocator.get_instance()
         assert instance1 is instance2
 
-    def test_is_tag_resident_without_allocator(self, monkeypatch):
-        monkeypatch.setattr(CaMemAllocator, "instance", None)
-
-        assert CaMemAllocator.is_tag_resident("kv_cache")
-        assert CaMemAllocator.instance is None
-
-    def test_discard_only_marks_requested_tags_nonresident(self, monkeypatch):
-        allocator = CaMemAllocator.get_instance()
-        allocations = {
-            1000: AllocationData((0, 10, 1000, 0), "kv_cache"),
-            2000: AllocationData((0, 20, 2000, 0), "weights"),
-        }
-        monkeypatch.setattr(allocator, "pointer_to_data", allocations)
-        monkeypatch.setattr(torch.accelerator, "synchronize", Mock())
-        monkeypatch.setattr(torch.accelerator, "empty_cache", Mock())
-        monkeypatch.setattr(camem_module, "unmap_and_release", Mock())
-        monkeypatch.setattr(camem_module, "create_and_map", Mock())
-
-        allocator.discard(("kv_cache",))
-        assert not allocator.is_tag_resident("kv_cache")
-        assert allocator.is_tag_resident("weights")
-
-        allocator.wake_up(["kv_cache"])
-        assert allocator.is_tag_resident("kv_cache")
-
     def test_release_pools_clears_all_tags(self, monkeypatch):
         allocator = CaMemAllocator.get_instance()
         pools = {
@@ -193,8 +168,6 @@ class TestCaMem(PytestBase):
 
         allocator.sleep(offload_tags="tag1")
 
-        assert not allocator.is_tag_resident("tag1")
-        assert not allocator.is_tag_resident("tag2")
         # only offload tag1, other tag2 call unmap_and_release
         assert data1.cpu_backup_tensor is not None
         assert data1.cpu_backup_tensor.nbytes == handle1[1]
@@ -301,10 +274,8 @@ class TestCaMem(PytestBase):
         data = AllocationData(handle, "tag1", cpu_backup_tensor=tensor, is_asleep=True)
         allocator.pointer_to_data = {1000: data}
 
-        assert not allocator.is_tag_resident("tag1")
         allocator.wake_up(tags=["tag1"])
 
-        assert allocator.is_tag_resident("tag1")
         mock_create_and_map.assert_called_once_with(handle)
         assert data.cpu_backup_tensor is tensor
         assert mock_memcpy.called

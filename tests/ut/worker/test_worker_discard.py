@@ -94,6 +94,7 @@ def test_discard_without_connector_skips_registration(monkeypatch, worker, calls
 def test_discarding_other_tags_leaves_kv_registered(worker, calls):
     worker.discard(("weights",))
 
+    assert not worker._kv_cache_suspended
     assert names(calls) == ["backend.discard"]
 
 
@@ -196,6 +197,7 @@ def test_kv_hooks_surround_memory_remap(worker, calls, operation):
     else:
         worker.discard(("kv_cache",))
 
+    assert worker._kv_cache_suspended
     if operation == "sleep":
         assert names(calls) == ["sync", "connector.unregister_kv_caches", "backend.suspend", "sync"]
     else:
@@ -203,11 +205,13 @@ def test_kv_hooks_surround_memory_remap(worker, calls, operation):
     calls.reset_mock()
 
     worker.wake_up(["weights"])
+    assert worker._kv_cache_suspended
     calls.scale.restore_cache.assert_not_called()
     calls.connector.restore_kv_caches.assert_not_called()
     calls.reset_mock()
 
     worker.wake_up(["kv_cache"])
+    assert not worker._kv_cache_suspended
     assert names(calls) == [
         "backend.resume",
         "connector.restore_kv_caches",
@@ -312,6 +316,7 @@ def test_level2_sleep_and_full_wake_up_restores_c8_mxfp_v_scale_bytes(worker, ca
     assert not torch.equal(raw, initial)
 
     worker.wake_up()
+    assert not worker._kv_cache_suspended
     delegate.zero_block_ids.assert_called_once_with([0])
     layer.mxfp_v_scale.refill_pages.assert_not_called()
     assert torch.equal(raw, initial)
@@ -392,8 +397,6 @@ def test_weight_update_refreshes_c8_mxfp_v_scale_snapshot_for_next_kv_wake(monke
 
     worker.sleep(level=2)
     worker.wake_up(["weights"])
-    allocation = SimpleNamespace(tag="kv_cache", is_asleep=True)
-    monkeypatch.setattr(worker_module.CaMemAllocator, "instance", SimpleNamespace(pointer_to_data={1: allocation}))
 
     def update_live_scale(*_args, **_kwargs):
         layer.v_cache_scale.data.copy_(updated_scale)
@@ -409,8 +412,9 @@ def test_weight_update_refreshes_c8_mxfp_v_scale_snapshot_for_next_kv_wake(monke
     assert torch.equal(raw, expected)
 
 
-def test_failed_scale_restore_leaves_graph_recovery_pending_for_retry(worker, calls):
-    worker._extra_cleanup_pending = True
+def test_failed_scale_restore_leaves_graph_recovery_pending_for_retry(monkeypatch, worker, calls):
+    set_extra_cleanup(monkeypatch, enabled=True)
+    worker.sleep()
     calls.scale.restore_cache.side_effect = [RuntimeError("refill failed"), None]
 
     with pytest.raises(RuntimeError, match="refill failed"):
@@ -419,11 +423,13 @@ def test_failed_scale_restore_leaves_graph_recovery_pending_for_retry(worker, ca
     calls.connector.restore_kv_caches.assert_called_once_with()
     calls.sleep_wakeup_manager.wakeup.assert_not_called()
     assert worker._extra_cleanup_pending
+    assert worker._kv_cache_suspended
 
     worker.wake_up(["kv_cache"])
     assert calls.scale.restore_cache.call_count == 2
     calls.sleep_wakeup_manager.wakeup.assert_called_once_with(["kv_cache"])
     assert not worker._extra_cleanup_pending
+    assert not worker._kv_cache_suspended
 
 
 def test_sleep_wake_delegates_loader_hooks(monkeypatch, worker, calls):

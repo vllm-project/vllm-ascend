@@ -238,6 +238,9 @@ def _warmup_token_budget(free_bytes: int, headroom: int, max_num_tokens: int) ->
 
 
 class NPUWorker(GPUWorker):
+    # A weights-only wake can leave bound KV views pointing at unmapped memory.
+    _kv_cache_suspended = False
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -428,6 +431,7 @@ class NPUWorker(GPUWorker):
             self.sleep_wakeup_manager.sleep()
 
         super().sleep(level)
+        self._kv_cache_suspended = True
 
     def disconnect_kv_transfer_peers(self) -> None:
         self._drain_store_send_queues()
@@ -471,11 +475,14 @@ class NPUWorker(GPUWorker):
 
         super().wake_up(tags)
         self._restore_model_state_on_wake(tags)
+        wake_kv = tags is None or "kv_cache" in tags
+        if wake_kv:
+            self._kv_cache_suspended = False
 
         # Keep graph recapture pending until KV wakes.
         if self._extra_cleanup_pending:
             self.sleep_wakeup_manager.wakeup(tags)
-            if tags is None or "kv_cache" in tags:
+            if wake_kv:
                 self._extra_cleanup_pending = False
 
         # Ascend-specific work runs after the upstream device barrier.
@@ -489,6 +496,8 @@ class NPUWorker(GPUWorker):
         if "kv_cache" in tags:
             self.synchronize_device()
         super().discard(tags)
+        if "kv_cache" in tags:
+            self._kv_cache_suspended = True
 
     def _check_nz_disabled(self) -> None:
         if get_ascend_config().weight_nz_mode:
@@ -1696,7 +1705,7 @@ class NPUWorker(GPUWorker):
 
     def _refresh_after_weight_update(self) -> None:
         self._refresh_recurrent_gate_biases()
-        refresh_mxfp_v_scales(self._forward_context_layers(), kv_resident=CaMemAllocator.is_tag_resident("kv_cache"))
+        refresh_mxfp_v_scales(self._forward_context_layers(), kv_resident=not self._kv_cache_suspended)
 
     def reload_weights(self, *args, **kwargs) -> None:
         self.model_runner.reload_weights(*args, **kwargs)
