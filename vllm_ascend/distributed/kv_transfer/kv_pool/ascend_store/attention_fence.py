@@ -101,3 +101,25 @@ def attention_transfer_window():
             load_gate.on_attention_enter = None
             on_attention_enter()
     yield
+
+
+def clear_attention_load_gate() -> None:
+    """Clear any residual global load gate when a step does not use prefetch gating."""
+    global _attention_load_gate
+    with _lock:
+        _attention_load_gate = None
+
+
+def uses_attention_prefetch_gate(
+    *,
+    use_layerwise: bool,
+    shared_pool_enabled: bool,
+    has_shared_kv: bool,
+) -> bool:
+    """Return whether a layerwise AscendStore session gates future-layer loads.
+
+    Shared-pool transfers run through ``SharedPoolTransfer`` instead of
+    ``LayerwiseKVPoolWorker``, and shared-KV-source models prefetch by
+    source-layer segments without per-layer attention gates.
+    """
+    return bool(use_layerwise and not shared_pool_enabled and not has_shared_kv)

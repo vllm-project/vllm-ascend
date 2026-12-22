@@ -33,6 +33,9 @@ from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
 
 from vllm_ascend.device.hardware_profile import get_current_hardware_profile
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
+    uses_attention_prefetch_gate,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
     get_backend_class,
 )
@@ -208,7 +211,6 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         else:
             self.use_layerwise = extra_config.get("use_layerwise", False)
         self.save_decode_cache = extra_config.get("save_decode_cache", False)
-        self.supports_attention_prefetch_gate = self.use_layerwise and not self.shared_pool_enabled
         self.backend_name = extra_config.get("backend", "mooncake").lower()
         if has_hisparse_cache_layout(kv_cache_config):
             incompatibilities = []
@@ -238,9 +240,15 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         self.backend_class = get_backend_class(self.backend_name) if self.use_layerwise else None
         self.layerwise_data_plane = self.backend_class.layerwise_data_plane if self.backend_class is not None else None
         self.use_block_key_layerwise = self.use_layerwise and self.layerwise_data_plane == "block_key"
-        self.supports_composite_kv_loads = (
-            self.use_layerwise and not self.shared_pool_enabled and has_shared_kv_sources(vllm_config)
+        has_shared_kv = (
+            has_shared_kv_sources(vllm_config) if self.use_layerwise and not self.shared_pool_enabled else False
         )
+        self.supports_attention_prefetch_gate = uses_attention_prefetch_gate(
+            use_layerwise=self.use_layerwise,
+            shared_pool_enabled=self.shared_pool_enabled,
+            has_shared_kv=has_shared_kv,
+        )
+        self.supports_composite_kv_loads = self.use_layerwise and not self.shared_pool_enabled and has_shared_kv
         self.supports_composite_kv_saves = self.supports_composite_kv_loads
         self.can_put = self.kv_role in ("kv_producer", "kv_both") or self.save_decode_cache
 
