@@ -816,6 +816,14 @@ def enabling_mlapo(vllm_config: VllmConfig) -> bool:
     return bool(config_val and is_decode_instance)
 
 
+def sanitize_paged_query_and_kv_lengths(
+    query_start_loc: torch.Tensor, seq_lens: torch.Tensor, num_tokens: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Normalize padded TND offsets on device. Dummy rows use an empty query and one KV token."""
+    boundaries = query_start_loc.clamp(min=0, max=num_tokens).cummax(dim=0).values
+    return boundaries, seq_lens.clamp(min=1)
+
+
 def _select_seq_lens(
     common_attn_metadata: AscendCommonAttentionMetadata,
     kv_cache_spec: AttentionSpec | None,

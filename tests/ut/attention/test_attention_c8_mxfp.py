@@ -10,6 +10,7 @@ from vllm_ascend.attention.attention_c8_mxfp import (
     mxfp_packet_size_bytes,
     mxfp_paged_cache_views,
 )
+from vllm_ascend.attention.attention_int8_gqa import AscendQFA3Int8Impl
 from vllm_ascend.utils import uses_ascend_store_memcache, uses_mooncake_connector
 
 
@@ -63,7 +64,7 @@ class TestC8TransferConnector(TestBase):
 
     def test_scatter_and_qfa_use_the_same_packet_sections(self):
         impl = object.__new__(AscendC8MXFPAttentionBackendImpl)
-        impl.num_heads, impl.head_size, impl.scale = 1, 256, 0.0625
+        impl.num_heads, impl.num_kv_heads, impl.head_size, impl.scale = 1, 1, 256, 0.0625
         raw = torch.empty(mxfp_packet_size_bytes(1, 512, 256, 256), dtype=torch.int8)
         cache = mxfp_paged_cache_views(raw, 1, 1, 256, 256, 512)
         k, ks, v, vs = cache
@@ -79,20 +80,18 @@ class TestC8TransferConnector(TestBase):
             patch.dict("sys.modules", {"cann_ops_transformer.ops": ops}),
         ):
             impl.reshape_and_cache(token, token, scale, cache, metadata)
-            impl._run_qfa(
-                token,
-                scale,
-                cache,
+            plan = impl._get_qfa_metadata(
                 metadata,
                 cu_seqlens_q=torch.tensor([0, 1]),
                 seqused_kv=torch.tensor([1]),
-                qfa_metadata=None,
                 max_seqlen_q=1,
                 mask_mode=0,
                 layout_q_descale="TND",
                 num_tokens=1,
-                output=output,
             )
+            impl._run_qfa(token, scale, cache, metadata, plan=plan, num_tokens=1, output=output)
+        for name, value in ops.quant_flash_attn_metadata.call_args.kwargs.items():
+            self.assertIs(ops.quant_flash_attn.call_args.kwargs[name], value)
         self.assertIs(scatter_kv.call_args.args[2], k)
         self.assertIs(scatter_kv.call_args.args[3], v)
         self.assertIs(scatter_scale.call_args.args[1], ks)
@@ -181,6 +180,7 @@ class TestC8MXFPQfaQueryPlan(TestBase):
     def setUp(self):
         self.impl = object.__new__(AscendC8MXFPAttentionBackendImpl)
         self.impl.sliding_window = None
+        self.impl.head_size = self.D_GROUPS * 64
         self.impl.num_heads = self.NUM_HEADS
         self.impl.num_kv_heads = self.NUM_KV_HEADS
 
@@ -203,33 +203,23 @@ class TestC8MXFPQfaQueryPlan(TestBase):
         )
         seen = {"source_scale": scale}
 
-        def fake_metadata(_self, _metadata, *, cu_seqlens_q, seqused_kv, max_seqlen_q, mask_mode, layout_q_descale):
-            seen["metadata_max_seqlen_q"] = max_seqlen_q
-            seen["metadata_mask_mode"] = mask_mode
-            seen["metadata_layout"] = layout_q_descale
+        def fake_metadata(*args, **kwargs):
+            seen["metadata_max_seqlen_q"] = kwargs["max_seqlen_q"]
+            seen["metadata_mask_mode"] = kwargs["mask_mode"]
+            seen["metadata_layout"] = kwargs["layout_q_descale"]
             return MagicMock()
 
-        def fake_run(
-            _self,
-            _query,
-            query_scale,
-            _kv_cache,
-            _attn_metadata,
-            *,
-            max_seqlen_q,
-            mask_mode,
-            layout_q_descale,
-            output,
-            **kwargs,
-        ):
-            seen["max_seqlen_q"] = max_seqlen_q
-            seen["mask_mode"] = mask_mode
-            seen["layout"] = layout_q_descale
+        def fake_run(_self, _query, query_scale, _kv_cache, _attn_metadata, *, plan, output, **kwargs):
+            seen["max_seqlen_q"] = plan.options["max_seqlen_q"]
+            seen["mask_mode"] = plan.options["mask_mode"]
+            seen["layout"] = plan.options["layout_q_descale"]
             seen["scale"] = query_scale
             return output
 
         with (
-            patch.object(AscendC8MXFPAttentionBackendImpl, "_get_qfa_metadata", fake_metadata),
+            patch.dict(
+                "sys.modules", {"cann_ops_transformer.ops": SimpleNamespace(quant_flash_attn_metadata=fake_metadata)}
+            ),
             patch.object(AscendC8MXFPAttentionBackendImpl, "_run_qfa", fake_run),
         ):
             self.impl._forward_mxfp8_attention(
@@ -367,6 +357,14 @@ class TestC8MXFPPerStepDerivations(TestBase):
         self.assertIs(first[0], second[0])
         self.assertIs(first[1], second[1])
 
+    def test_token_bounds_and_page_sizes_have_distinct_cache_entries(self):
+        step = self.attn_metadata
+        self.assertEqual(self.impl._qfa_step_lengths(step, 8)[0].tolist(), [0, 4, 8])
+        self.assertEqual(self.impl._qfa_step_lengths(step, 5)[0].tolist(), [0, 4, 5])
+        slots = torch.tensor([5], dtype=torch.int64)
+        self.assertEqual(self.impl._qfa_k_scale_slot_index(step, slots, 4)[0].tolist(), [1])
+        self.assertEqual(self.impl._qfa_k_scale_slot_index(step, slots, 8)[0].tolist(), [0])
+
     def test_lengths_are_sanitized(self):
         # -1 padding clamps to 0, and cummax keeps the boundaries monotonic
         # so cu_seqlens_q[-1] still equals the token total.
@@ -433,6 +431,7 @@ class TestC8MXFPQfaMetadataPlan(TestBase):
             return MagicMock()
 
         defaults = {
+            "num_tokens": 2,
             "cu_seqlens_q": torch.tensor([0, 1, 2], dtype=torch.int32),
             "seqused_kv": torch.tensor([10, 20], dtype=torch.int32),
             "max_seqlen_q": 1,
@@ -473,3 +472,33 @@ class TestC8MXFPQfaMetadataPlan(TestBase):
         # was built for has to be the one the main call then uses.
         _, invocations = self._plans([{"mask_mode": 3}])
         self.assertEqual(invocations[0][1]["mask_mode"], 3)
+
+    def test_qfa_plan_isolation_across_schemes_and_heads(self):
+        step = SimpleNamespace()
+        int8 = object.__new__(AscendQFA3Int8Impl)
+        int8.num_heads, int8.num_kv_heads, int8.head_size = 8, 2, 128
+        int8.vllm_config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=4096))
+        inputs = dict(
+            cu_seqlens_q=torch.tensor([0, 1, 2]),
+            seqused_kv=torch.tensor([4, 8, 0]),
+            max_seqlen_q=1,
+            mask_mode=0,
+            layout_q_descale="TND",
+            num_tokens=2,
+        )
+        cann, flashinfer = MagicMock(), MagicMock()
+        with patch.dict("sys.modules", {"cann_ops_transformer.ops": cann, "flashinfer": flashinfer}):
+            mx = self.impl._get_qfa_metadata(step, **inputs)
+            inputs["layout_q_descale"] = "NT"
+            first = int8._get_qfa_metadata(step, **inputs)
+            self.assertIs(first, int8._get_qfa_metadata(step, **inputs))
+            int8.num_heads = 16
+            self.assertIsNot(first, int8._get_qfa_metadata(step, **inputs))
+            int8.num_heads = 8
+            self.assertIsNot(first, int8._get_qfa_metadata(SimpleNamespace(), **inputs))
+        self.assertEqual(mx.options["max_seqlen_kv"], -1)
+        self.assertEqual(first.options["max_seqlen_kv"], 4096)
+        self.assertEqual(first.options["seqused_kv"].dtype, torch.int32)
+        self.assertEqual(first.options["seqused_kv"].tolist(), [4, 8])
+        self.assertEqual(flashinfer.quant_flash_attn_metadata.call_count, 3)
+        cann.quant_flash_attn_metadata.assert_called_once()

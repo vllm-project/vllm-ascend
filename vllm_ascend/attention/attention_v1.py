@@ -15,7 +15,7 @@
 # This file is a part of the vllm-ascend project.
 #
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Any
 
@@ -109,7 +109,7 @@ class AscendAttentionBackend(AttentionBackend):
             and spec.kv_quant_mode == KVQuantMode.CUSTOM
             and spec.state_content_bytes == 2 * spec.head_size + 4  # INT8 K/V plus FP32 K descale
         ):
-            from vllm_ascend.attention.attention_int8_gqa import qfa_int8_packet_shapes
+            from vllm_ascend.attention.gqa.kv_cache import qfa_int8_packet_shapes
 
             if spec.head_size_v != spec.head_size:
                 raise ValueError("QFA INT8 requires equal K and V head sizes.")
@@ -279,17 +279,8 @@ class AscendMetadata:
     # prefill reshape_and_cache event
     reshape_cache_event: torch.npu.Event = None
 
-    # Per-step scratch for C8-MXFP (QFA) layers. The builder creates one
-    # AscendMetadata per step shared by all attention layers, so the QFA
-    # metadata operator output is computed once per step instead of once
-    # per layer. Key: layout_q_descale -> QFA metadata tensor, because that
-    # layout is what selects the prefill or decode kernel the plan is computed
-    # for. Only used on the eager path -- graph capture bypasses the cache so
-    # the metadata op executes inside the captured region.
-    qfa_metadata_cache: dict = field(default_factory=dict)
-    # Per-step scratch for the QFA INT8 backend, the same
-    # step-cache pattern as qfa_metadata_cache.
-    qfa_int8_step_cache: dict = field(default_factory=dict)
+    # Allocated lazily for QFA layers. Never share device tensors across steps.
+    qfa_metadata_cache: dict | None = None
     pcp_local_num_input_tokens: int | None = None
     # Resolved by the builder; execution must not infer layout from tensor sizes.
     pcp_partitioned: bool = False

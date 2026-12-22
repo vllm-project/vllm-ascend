@@ -20,7 +20,7 @@ from vllm_ascend.attention.attention_v1 import (
     AscendMetadata,
 )
 from vllm_ascend.attention.context_parallel.common_cp import get_cp_max_num_reqs
-from vllm_ascend.attention.utils import KVCacheRuntimeShapes
+from vllm_ascend.attention.utils import KVCacheRuntimeShapes, sanitize_paged_query_and_kv_lengths
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
 
 
@@ -94,10 +94,11 @@ class AscendFlashAttentionMetadataBuilder(AscendAttentionMetadataBuilder):
         from cann_ops_transformer.ops import flash_attn_metadata
 
         num_reqs = metadata.block_tables.shape[0]
-        boundaries = metadata.query_start_loc_gpu[: num_reqs + 1].int()
-        # Dummy requests may have repeated or negative query boundaries.
-        boundaries = boundaries.clamp(min=0, max=metadata.num_actual_tokens).cummax(dim=0).values
-        lengths = metadata.seq_lens_gpu[:num_reqs].int().clamp(min=1)
+        boundaries, lengths = sanitize_paged_query_and_kv_lengths(
+            metadata.query_start_loc_gpu[: num_reqs + 1].int(),
+            metadata.seq_lens_gpu[:num_reqs].int(),
+            metadata.num_actual_tokens,
+        )
         if self.plan_buffer is not None:
             # Replay also reads these two tensor arguments at their capture addresses.
             boundaries = _flash_attn_seq_len_view(self.cu_seqlens_q, num_reqs + 1).copy_(boundaries)
