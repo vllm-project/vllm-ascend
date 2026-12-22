@@ -361,8 +361,8 @@ Before starting the service:
 
     ```bash
     #!/bin/sh
-    # MODEL_PATH can be a ModelScope model id (e.g., Eco-Tech/Qwen3.8-27B-w8a8) or a local directory path
-    export MODEL_PATH=Eco-Tech/Qwen3.8-27B-w8a8
+    # MODEL_PATH can be a ModelScope model id (e.g., Eco-Tech/Qwen3.8-27B-w8a8c8) or a local directory path
+    export MODEL_PATH=Eco-Tech/Qwen3.8-27B-w8a8c8
     export VLLM_USE_MODELSCOPE=True
     export TASK_QUEUE_ENABLE=1
     export HCCL_BUFFSIZE=512
@@ -377,6 +377,7 @@ Before starting the service:
         --port 8000 \
         --data-parallel-size 1 \
         --tensor-parallel-size 2 \
+        --kv-cache-dtype int8 \
         --quantization ascend \
         --served-model-name qwen3.8 \
         --max-num-seqs 32 \
