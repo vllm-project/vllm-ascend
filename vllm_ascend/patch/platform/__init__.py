@@ -110,6 +110,8 @@ import vllm_ascend.patch.platform.patch_example_connector  # noqa
 # patch once both supported vLLM versions cover first-time and shared-block
 # admission accounting.
 
+import vllm_ascend.patch.platform.patch_single_type_kv_cache_manager  # noqa: F401,E402
+
 import vllm_ascend.patch.platform.patch_kv_cache_coordinator  # noqa: F401,E402
 
 import vllm_ascend.patch.platform.patch_mamba_manager  # noqa: F401,E402

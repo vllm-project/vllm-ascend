@@ -6,79 +6,11 @@ import sys
 from math import lcm
 
 import vllm.v1.core.kv_cache_coordinator as upstream
-from vllm.utils.math_utils import cdiv, round_down
-from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_coordinator import get_kv_cache_coordinator as _native_factory
-from vllm.v1.core.kv_cache_utils import BlockHash, BlockHashList, KVCacheBlock
-from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager, FullAttentionManager
-from vllm.v1.kv_cache_interface import ManagerConfig, get_reusable_prefix_length
+from vllm.v1.core.kv_cache_utils import BlockHash, KVCacheBlock
+from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager
 
-
-def _cache_window_blocks(self, request, num_tokens, retention_interval=None, *, replay_boundaries):
-    pool = self.block_pool
-    unit = pool.hash_block_size
-    partial = self.cache_hit_alignment_tokens == unit and unit < self.block_size
-    if partial and retention_interval is not None:
-        # Retain whole blocks for both the fine hit and scheduler-aligned fallback.
-        tail = min(
-            get_reusable_prefix_length(request.num_prompt_tokens, pool.num_hash_lookahead_tokens, unit),
-            len(request.block_hashes) * unit,
-        )
-        replay_boundaries = (*replay_boundaries, tail)
-        replay_boundaries += tuple(round_down(b, self.scheduler_block_size) for b in replay_boundaries)
-    _native_cache_blocks(self, request, num_tokens, retention_interval, replay_boundaries=replay_boundaries)
-    if partial:
-        FullAttentionManager._cache_partial_tail_block(self, request, num_tokens)
-
-
-def _has_materialized_tail(self, new_computed_blocks, num_local_computed_tokens):
-    # A skipped tail has no source for copy-on-write.
-    return (
-        _native_partial_hit(self, new_computed_blocks, num_local_computed_tokens)
-        and not new_computed_blocks[-1].is_null
-    )
-
-
-def _find_window_hit(
-    cls,
-    block_hashes: BlockHashList,
-    max_length: int,
-    kv_cache_group_ids: list[int],
-    block_pool: BlockPool,
-    block_size: int,
-    manager_config: ManagerConfig,
-    alignment_tokens: int,
-    dcp_world_size: int = 1,
-    num_request_tokens: int | None = None,
-) -> tuple[tuple[list[KVCacheBlock], ...], int]:
-    lookup = (kv_cache_group_ids, block_pool, block_size, manager_config, alignment_tokens)
-    if alignment_tokens >= block_size:
-        return _native_window_hit(block_hashes, max_length, *lookup, dcp_world_size, num_request_tokens)
-
-    # The request end fixes the draft window even if another group
-    # shortens the candidate. A longer cached tail can cover that candidate.
-    assert dcp_world_size == 1 and alignment_tokens == block_pool.hash_block_size
-    length = max_length if num_request_tokens is None else num_request_tokens
-    limit = min(round_down(max_length, alignment_tokens), len(block_hashes) * alignment_tokens)
-    end = cdiv(limit, block_size)
-    first = min(end, max(0, length - cls.sliding_window_reach(manager_config)) // block_size)
-    stride = block_size // alignment_tokens
-    blocks, hit = FullAttentionManager.find_longest_cache_hit(
-        block_hashes[first * stride : end * stride], (end - first) * block_size, *lookup
-    )
-    tables = tuple([block_pool.null_block] * first + group for group in blocks)
-    return tables, min(limit, first * block_size + hit)
-
-
-_patch_window_hits = not DFlashSlidingWindowManager.supports_fine_grained_hash_lookup
-if _patch_window_hits:
-    _native_cache_blocks = DFlashSlidingWindowManager.cache_blocks
-    _native_partial_hit = DFlashSlidingWindowManager._has_partial_local_hit
-    _native_window_hit = DFlashSlidingWindowManager.find_longest_cache_hit
-    DFlashSlidingWindowManager.cache_blocks = _cache_window_blocks
-    DFlashSlidingWindowManager._has_partial_local_hit = _has_materialized_tail
-    DFlashSlidingWindowManager.find_longest_cache_hit = classmethod(_find_window_hit)
-    DFlashSlidingWindowManager.supports_fine_grained_hash_lookup = True
+from vllm_ascend.patch.platform.patch_single_type_kv_cache_manager import DFLASH_WINDOW_HITS_PATCHED
 
 
 class AscendHybridKVCacheCoordinator(upstream.HybridKVCacheCoordinator):
@@ -100,20 +32,20 @@ class AscendHybridKVCacheCoordinator(upstream.HybridKVCacheCoordinator):
     def find_longest_cache_hit_per_group(
         self, block_hashes: list[BlockHash], max_cache_hit_length: int, num_request_tokens: int | None = None
     ) -> tuple[tuple[list[KVCacheBlock], ...], tuple[int, ...]]:
-        blocks, hits = super().find_longest_cache_hit_per_group(block_hashes, max_cache_hit_length, num_request_tokens)
-        if not _patch_window_hits or not self.enable_partial_hash_hits:
+        args = block_hashes, max_cache_hit_length, num_request_tokens
+        blocks, hits = super().find_longest_cache_hit_per_group(*args)
+        if not DFLASH_WINDOW_HITS_PATCHED or not self.enable_partial_hash_hits:
             return blocks, hits
-        # A connector may skip blocks shared by a local hit. A shorter
-        # DFlash hit would then leave the end of its shared block stale.
-        # Reconcile locally instead of assuming the connector fills it.
+        # Connectors start loading at the full-attention hit. A shorter
+        # shared draft page would leave a gap before that offset.
         full = self.full_attention_group_id
         if full is not None and any(
             hit < hits[full]
             and isinstance(manager, DFlashSlidingWindowManager)
             and manager.block_size > self.hash_block_size
-            for hit, manager in zip(hits, self.single_type_managers)
+            for hit, manager in zip(hits, self.single_type_managers, strict=True)
         ):
-            blocks, common, _ = self.find_longest_cache_hit(block_hashes, max_cache_hit_length, num_request_tokens)
+            blocks, common, _ = self.find_longest_cache_hit(*args)
             hits = tuple(common if group.prefix_cacheable else 0 for group in self.kv_cache_config.kv_cache_groups)
         return blocks, hits
 
