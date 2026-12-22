@@ -21,6 +21,7 @@ from vllm.platforms import current_platform
 from vllm.v1.executor.multiproc_executor import MultiprocExecutor
 
 from vllm_ascend.device import get_current_hardware_profile
+from vllm_ascend.device_allocator.checkpoint_preload import PreloadedPool
 from vllm_ascend.model_loader.weight_state import collect_transferable_tensors
 
 _DCMI_ERR_CODE_NOT_SUPPORT = -8255
@@ -285,6 +286,7 @@ class NPUProcessCheckpoint:
     def __init__(self, vllm_config):
         self._config = vllm_config
         self._snapshot: tempfile.TemporaryDirectory | None = None
+        self._preloaded: PreloadedPool | None = None
         self._pool: MultiprocExecutor | None = None
         self._monitor: _HBMMonitor | None
         self._closed = False
@@ -363,7 +365,7 @@ class NPUProcessCheckpoint:
         logger.info("DP worker generation %d rendezvous on port %d", self._generation, pc._coord_store_port)
         return config
 
-    def _start_pool(self) -> None:
+    def _pool_config(self):
         config = self._worker_config()
         if self._snapshot is not None:
             # Build the destination layout without rereading the checkpoint.
@@ -373,7 +375,14 @@ class NPUProcessCheckpoint:
             config.load_config.load_format = "dummy"
             config.load_config.model_loader_extra_config = {}
 
-        self._pool = MultiprocExecutor(config)
+        return config
+
+    def _start_pool(self) -> None:
+        if self._preloaded is not None:
+            self._pool = self._preloaded.wake()
+            self._preloaded = None
+        else:
+            self._pool = MultiprocExecutor(self._pool_config())
         try:
             self._sizes = self._rpc(_index_weights)
             if self._snapshot is not None:
@@ -438,6 +447,8 @@ class NPUProcessCheckpoint:
         """Save live weights if requested and release the entire worker world."""
         if self._pool is None or self._pending_kv:
             raise RuntimeError("No active NPU workers to checkpoint")
+        # Keep the outgoing DP rendezvous alive through its last collective.
+        old_store = self._worker_store
         if level == 1:
             try:
                 self._reserve()
@@ -447,11 +458,27 @@ class NPUProcessCheckpoint:
                     raise CheckpointRejected(str(exc)) from exc
                 raise
             assert self._snapshot is not None
+            pc = self._config.parallel_config
+            preload = (
+                envs.VLLM_WORKER_MULTIPROC_METHOD == "spawn"
+                and pc.worker_cls == "vllm_ascend.worker.worker.NPUWorker"
+                and not pc.numa_bind
+                and not self._config.model_config.trust_remote_code
+                and get_current_hardware_profile().supports_checkpoint_preload
+            )
+            # Eight simultaneous imports can compete with both DP replicas
+            # for host bandwidth during the weight copy.
+            if preload and pc.data_parallel_size == 1:
+                self._preloaded = PreloadedPool(self._pool_config(), self._snapshot.name)
             self._rpc(_checkpoint_weights, self._snapshot.name, False)
+            if preload and pc.data_parallel_size > 1:
+                self._preloaded = PreloadedPool(self._pool_config(), self._snapshot.name)
         self._rpc(_release_resources)
         self._stop_pool()
         self._pending_kv = True
-        self._worker_store = None
+        if self._preloaded is None:
+            self._worker_store = None
+        del old_store
         if self._monitor is not None:
             try:
                 self._monitor.wait_for_release()
@@ -487,6 +514,9 @@ class NPUProcessCheckpoint:
             return
         self._closed = True
         try:
+            if self._preloaded is not None:
+                self._preloaded.cancel()
+                self._preloaded = None
             self._stop_pool()
         finally:
             self._worker_store = self._dp_store = None

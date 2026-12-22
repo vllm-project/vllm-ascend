@@ -90,8 +90,9 @@ inference.
 
 Use the experimental `NPUCheckpointExecutor` when a colocated trainer needs
 the HBM held by worker contexts. The API server and EngineCore stay up.
-Level 1 and Level 2 stop all NPU workers. A full wake starts new workers, rebuilds
-communication groups, warms up the model and recaptures enabled graphs.
+Level 1 and Level 2 stop all workers that hold NPU contexts. A full wake
+initializes fresh NPU contexts, rebuilds communication groups, warms up
+the model and recaptures enabled graphs.
 Allow for this extra latency. This mode requires no driver checkpoint API.
 Omit the executor option to keep the default sleep behavior.
 
@@ -118,8 +119,19 @@ curl -f -X POST 'http://127.0.0.1:8000/wake_up'
   `vllm-sleep-*` directory before copying. On wake, workers construct the
   model with the dummy loader and verify the storage layout before restoring
   weights. Replacing tensor objects or changing their layout is unsupported.
-  Backups are removed after restoration or orderly shutdown. An abrupt engine
-  exit can leave files behind.
+  Backups are removed after restoration or orderly shutdown. If the server
+  may stop while asleep, allow time for cleanup with `--shutdown-timeout 60`
+  or a longer timeout. A zero timeout can kill EngineCore immediately and
+  leave the full snapshot in `/dev/shm`.
+- On A3, Level 1 starts CPU imports and ModelSlim weight name mapping
+  during the snapshot copy for TP. With DP, preparation starts after the
+  copy to avoid competing with weight transfers for host bandwidth.
+  This requires the default Ascend worker, `spawn`, no NUMA binding and
+  `trust_remote_code=False`.
+  Budget extra host RAM for one waiting process per rank. These processes
+  wait for wake before initializing the NPU. An immediate wake also waits
+  for any remaining CPU preparation. For packed ModelSlim W4A8 experts,
+  workers allocate the final NZ layout directly and restore it from the snapshot.
 - Level 2 skips the backup. The default Level 2 path expects the caller to
   refresh discarded parameters. With this executor, waking `weights` **loads
   the original checkpoint automatically**. Keep the checkpoint accessible.

@@ -14,6 +14,7 @@ from unittest.mock import MagicMock, patch
 import torch
 
 from vllm_ascend.device_allocator import checkpoint_executor as checkpoint
+from vllm_ascend.device_allocator import checkpoint_preload as preload
 from vllm_ascend.device_allocator import npu_process_checkpoint as storage
 
 
@@ -201,6 +202,8 @@ class TestCheckpointExecutor(TestCase):
         config = MagicMock()
         config.parallel_config = SimpleNamespace(
             nnodes=1,
+            worker_cls="custom.Worker",
+            numa_bind=False,
             pipeline_parallel_size=1,
             prefill_context_parallel_size=1,
             decode_context_parallel_size=1,
@@ -223,6 +226,7 @@ class TestCheckpointExecutor(TestCase):
         vars(config.parallel_config).update(parallel)
         config.model_config = SimpleNamespace(
             is_multimodal_model=False,
+            trust_remote_code=False,
             is_moe=True,
             runner_type="generate",
             sleep_mode_backend="camem",
@@ -380,6 +384,99 @@ class TestCheckpointExecutor(TestCase):
         child.join.assert_called_once()
         failed.assert_called_once()
         self.assertIsNone(executor._checkpoint._snapshot)
+
+    @patch.object(storage.envs, "VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+    @patch.object(storage, "get_current_hardware_profile")
+    def test_preload_waits_for_wake_or_shutdown(self, profile):
+        profile.return_value.supports_checkpoint_preload = True
+        worker = "vllm_ascend.worker.worker.NPUWorker"
+        for cancel in (False, True):
+            with self.subTest(cancel=cancel):
+                executor, _, new = self.make_executor(worker_cls=worker)
+                importing = Event()
+                initialized = Event()
+
+                def start(config, importing=importing, initialized=initialized, new=new):
+                    importing.set()
+                    preload.wait_for_wake(config.load_config.model_loader_extra_config.pop("wake_gate"))
+                    initialized.set()
+                    return new
+
+                with patch.object(preload, "MultiprocExecutor", side_effect=start) as factory:
+                    executor.sleep(1)
+                    self.assertTrue(importing.wait(5))
+                    self.assertFalse(initialized.is_set())
+                    self.assertEqual(executor.parallel_config.worker_cls, worker)
+                    config = factory.call_args.args[0]
+                    self.assertEqual(config.parallel_config.worker_cls, preload.CHECKPOINT_WORKER_CLS)
+                    self.assertEqual(config.load_config.load_format, "dummy")
+                    folder = Path(executor._checkpoint._snapshot.name)
+                    if not cancel:
+                        executor.wake_up(["weights"])
+                        self.assertTrue(initialized.is_set())
+                        self.assertIs(executor._checkpoint.pool, new)
+                        self.assertEqual(executor.sleeping_tags, {"kv_cache"})
+                        executor.wake_up(["kv_cache"])
+                        factory.assert_called_once()
+                    executor.shutdown()
+                    self.assertEqual(initialized.is_set(), not cancel)
+                    self.assertFalse(folder.exists())
+
+    @patch.object(storage.envs, "VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+    @patch.object(storage, "get_current_hardware_profile")
+    @patch.object(preload, "MultiprocExecutor", side_effect=RuntimeError("import failure"))
+    def test_preload_failure_discards_backup(self, factory, profile):
+        profile.return_value.supports_checkpoint_preload = True
+        executor, _, _ = self.make_executor(worker_cls="vllm_ascend.worker.worker.NPUWorker")
+        executor.sleep(1)
+        folder = Path(executor._checkpoint._snapshot.name)
+        with self.assertRaisesRegex(RuntimeError, "import failure"):
+            executor.wake_up()
+        self.assertTrue(executor.is_failed)
+        self.assertFalse(folder.exists())
+        factory.assert_called_once()
+
+    @patch.object(storage.envs, "VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+    @patch.object(storage, "get_current_hardware_profile")
+    def test_preload_order_respects_dp_copy_bandwidth(self, profile):
+        profile.return_value.supports_checkpoint_preload = True
+        for replicas in (1, 2):
+            with self.subTest(replicas=replicas):
+                executor, old, _ = self.make_executor(
+                    worker_cls="vllm_ascend.worker.worker.NPUWorker",
+                    data_parallel_size=replicas,
+                    data_parallel_size_local=replicas,
+                    enable_expert_parallel=replicas > 1,
+                )
+                events = MagicMock()
+                events.attach_mock(old.collective_rpc, "rpc")
+                with patch.object(storage, "PreloadedPool") as pool:
+                    events.attach_mock(pool, "spawn")
+                    executor.sleep(1)
+                    order = [call[0] for call in events.mock_calls]
+                    self.assertEqual(order, ["spawn", "rpc", "rpc"] if replicas == 1 else ["rpc", "spawn", "rpc"])
+                    executor.shutdown()
+                    pool.return_value.cancel.assert_called_once()
+
+    @patch.object(storage, "PreloadedPool")
+    @patch.object(storage, "get_current_hardware_profile")
+    def test_ineligible_preload_keeps_synchronous_restart(self, profile, preload_pool):
+        for method, supported, numa, trust in (
+            ("spawn", False, False, False),
+            ("fork", True, False, False),
+            ("spawn", True, True, False),
+            ("spawn", True, False, True),
+        ):
+            with self.subTest(method=method, supported=supported, numa=numa, trust=trust):
+                profile.return_value.supports_checkpoint_preload = supported
+                executor, _, new = self.make_executor(worker_cls="vllm_ascend.worker.worker.NPUWorker", numa_bind=numa)
+                executor.model_config.trust_remote_code = trust
+                with patch.object(storage.envs, "VLLM_WORKER_MULTIPROC_METHOD", method):
+                    executor.sleep(1)
+                    preload_pool.assert_not_called()
+                    executor.wake_up()
+                self.assertIs(executor._checkpoint.pool, new)
+                executor.shutdown()
 
     def test_shutdown_during_sleep_deletes_backup(self):
         executor, old, _ = self.make_executor()

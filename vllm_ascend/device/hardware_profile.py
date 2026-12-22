@@ -374,6 +374,8 @@ class HardwareProfile:
     qwen4exp_hc_gate_mix_row_block_min_rows: int = 2048
     # Trigger normal-page reclamation after unmapping checkpoint storage.
     requires_checkpoint_page_reclaim: bool = False
+    # Worker imports and ModelSlim metadata preparation leave HBM untouched.
+    supports_checkpoint_preload: bool = False
 
     def supports(self, capability: HardwareCapability) -> bool:
         """Return whether the exact documented ``capability`` contract is available."""
@@ -490,6 +492,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
         AscendDeviceType.A3: HardwareProfile(
             _device_type=AscendDeviceType.A3,
             requires_checkpoint_page_reclaim=True,
+            supports_checkpoint_preload=True,
             flash_attn_npu_3_models=frozenset(
                 {FlashAttentionNpu3Model.MINIMAX, FlashAttentionNpu3Model.QWEN, FlashAttentionNpu3Model.QWEN3}
             ),

@@ -8,6 +8,8 @@ entries:
       `--enable-sleep-mode`, and both `rl_config.enabled` and
       `rl_config.sleep_mode_extra_cleanup` set to true.
       Level 1 saves live weights for all ranks in `/dev/shm`.
+      On A3, Level 1 can shorten wake-up by preparing replacement workers
+      on the CPU during sleep. Allow extra host RAM for these processes.
       Level 2 reloads the original checkpoint on wake and loses live edits.
       For staged wake, restore `weights` before `kv_cache`.
       Waking takes longer because the engine recreates workers and captures graphs again.

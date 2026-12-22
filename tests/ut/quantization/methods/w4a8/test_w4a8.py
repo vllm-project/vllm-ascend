@@ -60,6 +60,29 @@ class TestAscendW4A8DynamicFusedMoEMethod(TestBase):
         self.assertEqual(param_dict["w2_weight"].dtype, torch.int8)
         self.assertEqual(param_dict["w2_weight"].shape, (self.experts, self.output_size // 2, self.input_size))
 
+    @patch("vllm_ascend.quantization.methods.w4a8.w4a8.get_current_vllm_config", new=lambda: None)
+    @patch("vllm_ascend.quantization.methods.w4a8.w4a8.use_cann_megamoe", new=lambda _: False)
+    @patch("torch_npu.npu_format_cast", side_effect=identity)
+    @patch("torch.Tensor.npu", new=lambda self: self, create=True)
+    @patch("torch_npu.empty_with_format", create=True)
+    def test_checkpoint_layout_matches_postprocessing(self, allocate, cast):
+        method = self.quant_method
+        ordinary = self.build_layer()
+        method.process_weights_after_loading(ordinary)
+        method._restore_packed = True
+        allocate.side_effect = lambda size, dtype, **kwargs: torch.empty(size, dtype=dtype)
+        restored = self.build_layer()
+        for key, tensor in method.get_weight(self.experts, self.input_size, self.output_size, torch.bfloat16).items():
+            getattr(restored, key).data = tensor
+        method.process_weights_after_loading(restored)
+        self.assertEqual(cast.call_count, 2)
+        self.assertEqual(allocate.call_count, 2)
+        self.assertTrue(all(call.kwargs["acl_format"] == 29 for call in allocate.call_args_list))
+        for key, tensor in ordinary.named_parameters():
+            other = getattr(restored, key)
+            self.assertEqual((other.shape, other.stride(), other.dtype), (tensor.shape, tensor.stride(), tensor.dtype))
+        self.assertFalse(method._restore_packed)
+
     def test_get_weight_compressed_tensors(self):
         self.quant_method.quant_method = COMPRESSED_TENSORS_METHOD
         result = self.quant_method.get_weight(self.experts, self.input_size, self.output_size, torch.bfloat16)

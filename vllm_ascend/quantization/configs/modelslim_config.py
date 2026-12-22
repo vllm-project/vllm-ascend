@@ -620,7 +620,8 @@ class AscendModelSlimConfig(QuantizationConfig):
             hf_to_vllm_mapper: The WeightsMapper instance provided by vLLM
                 that contains model-specific prefix mappings (HF to vLLM).
         """
-        if self._mapper_applied and self.hf_to_vllm_mapper is hf_to_vllm_mapper:
+        # get_rename_mapper() returns a fresh dataclass on each call.
+        if self._mapper_applied and self.hf_to_vllm_mapper == hf_to_vllm_mapper:
             return
 
         self.hf_to_vllm_mapper = hf_to_vllm_mapper
