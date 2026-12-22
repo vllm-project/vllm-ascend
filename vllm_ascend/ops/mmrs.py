@@ -219,11 +219,7 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
         self, x: torch.Tensor, *, token_indices: torch.Tensor | slice | None = None
     ) -> torch.Tensor | None:
         """Fuse a PCP projection when eligible, letting the caller own fallback."""
-        if self._pcp_group is None or self._static_reason is not None:
-            return None
-        if x.device.type != "npu" or torch.is_grad_enabled() or self.layer.weight.device != x.device:
-            return None
-        if not self._can_fuse(x) or torch_npu.get_npu_format(x) != ACL_FORMAT_FRACTAL_ND:
+        if self._pcp_group is None or not self._can_fuse(x):
             return None
         if isinstance(token_indices, torch.Tensor):
             if token_indices.ndim != 1 or token_indices.dtype not in (torch.int32, torch.int64):
@@ -233,7 +229,7 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
             num_rows = len(range(*token_indices.indices(x.shape[0])))
         else:
             num_rows = x.shape[0]
-        if not self.min_tokens <= num_rows < self.max_tokens or num_rows == 0 or num_rows % self._scatter_size:
+        if not max(1, self.min_tokens) <= num_rows < self.max_tokens or num_rows % self._scatter_size:
             return None
         return self._run_fused(x if token_indices is None else x[token_indices])
 
@@ -250,6 +246,8 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
         if metadata is None or getattr(metadata, "num_prefills", 0) <= 0 or getattr(metadata, "num_decodes", None) != 0:
             return False
         if self._pcp_group is not None:
+            if x.device.type != "npu" or torch.is_grad_enabled() or self.layer.weight.device != x.device:
+                return False
             if getattr(metadata, "num_spec_decodes", 0) != 0:
                 return False
             batch = getattr(getattr(metadata, "pcp_context", None), "global_batch", None)
@@ -263,7 +261,9 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
         # off; TP ranks see the same count after the SP all-gather.
         if self._pcp_group is None and not self.min_tokens <= x.shape[0] < self.max_tokens:
             return False
-        return self._weight_supported(x)
+        return self._weight_supported(x) and (
+            self._pcp_group is None or torch_npu.get_npu_format(x) == ACL_FORMAT_FRACTAL_ND
+        )
 
     def _weight_supported(self, x: torch.Tensor) -> bool:
         """Check the weight layout for the fused kernel, per forward.
