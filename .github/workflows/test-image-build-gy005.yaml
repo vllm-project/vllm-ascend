@@ -1,5 +1,5 @@
 # Test: build vllm-ascend images on the gy005 buildkitd (no push) to observe memory
-# under MAX_JOBS=32 and the A5 FLASH_ATTN_BUILD_JOBS=16 change.
+# under MAX_JOBS=32 and the A5 FLASH_ATTN_BUILD_JOBS=12 change.
 #
 # Pinned to gy005 ONLY: the runner is selected by two labels
 # (linux-{arch}-cpu-4 + gy-005), which the cn12-001 cpu-4 runners do NOT carry, so
