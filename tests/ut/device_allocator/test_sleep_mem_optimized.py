@@ -15,6 +15,7 @@
 # This file is a part of the vllm-ascend project.
 #
 
+from collections.abc import Mapping
 from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -362,7 +363,7 @@ def test_acl_graph_sleep_resets_graph_metadata_buffers_on_runner_and_speculator(
         pass
 
     class FakeFA3Builder:
-        def __init__(self, inner_dict: dict[str, object]) -> None:
+        def __init__(self, inner_dict: Mapping[str, object]) -> None:
             self.scheduler_buffers = {("k", 8): inner_dict}
             self.reset_calls = 0
 
