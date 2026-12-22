@@ -254,9 +254,7 @@ Single-node deployment completes both Prefill and Decode within the same node. T
         --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}'
     ```
 
-    `HCCL_IF_IP=127.0.0.1` keeps HCCL on the loopback interface for this
-    single-node deployment. Without it, startup without a multi-node HCCL
-    fabric can fail with `hcclGetRootInfo` error code 19.
+    `HCCL_IF_IP=127.0.0.1` keeps HCCL on the loopback interface for this single-node deployment. Without it, startup without a multi-node HCCL fabric can fail with `hcclGetRootInfo` error code 19.
 
 Key Parameter Descriptions:
 
