@@ -467,7 +467,6 @@ def test_npu_offloading_worker_slab_pack_opt_in_and_shutdown(
     )
 
     # Default OFF: allocates one pinned tensor per canonical KV tensor.
-    monkeypatch.delenv("VLLM_ASCEND_PINNED_SLAB_PACK", raising=False)
     alloc_calls.clear()
     worker_off = NPUOffloadingWorker(kv_caches=kv_caches, blocks_per_chunk=2, num_cpu_blocks=4)
     assert len(alloc_calls) == 4
@@ -475,10 +474,14 @@ def test_npu_offloading_worker_slab_pack_opt_in_and_shutdown(
     assert worker_off._pinned_slabs == []
 
     # Opt-in ON: packs all 4 tensors into fewer pinned slabs and clears on shutdown.
-    monkeypatch.setenv("VLLM_ASCEND_PINNED_SLAB_PACK", "1")
     alloc_calls.clear()
     created_handlers.clear()
-    worker_on = NPUOffloadingWorker(kv_caches=kv_caches, blocks_per_chunk=2, num_cpu_blocks=4)
+    worker_on = NPUOffloadingWorker(
+        kv_caches=kv_caches,
+        blocks_per_chunk=2,
+        num_cpu_blocks=4,
+        pack_pinned_slabs=True,
+    )
     assert 1 <= len(worker_on._pinned_slabs) < 4
     assert len(alloc_calls) == len(worker_on._pinned_slabs)
     assert [tuple(t.shape) for t in created_handlers[0].cpu_tensors] == [
@@ -490,3 +493,16 @@ def test_npu_offloading_worker_slab_pack_opt_in_and_shutdown(
     worker_on.shutdown()
     assert worker_on._pinned_slabs == []
     assert all(h.closed for h in created_handlers)
+
+
+@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Main validates offloading options before spec construction")
+def test_npu_offloading_spec_validates_pack_pinned_slabs_option() -> None:
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import validate_extra_config
+
+    options = {
+        "spec_name": "NPUOffloadingSpec",
+        "spec_module_path": "vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.npu",
+        "cpu_bytes_to_use": 1024 * 1024,
+        "pack_pinned_slabs": True,
+    }
+    validate_extra_config(_make_config(options))

@@ -90,9 +90,6 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
-    # Pack multiple native CPU KV-offload pinned tensors into power-of-2 slabs
-    # to avoid torch_npu CachingHostAllocator per-tensor power-of-2 rounding waste.
-    "VLLM_ASCEND_PINNED_SLAB_PACK": lambda: _bool_env("VLLM_ASCEND_PINNED_SLAB_PACK", False),
 }
 
 # end-env-vars-definition

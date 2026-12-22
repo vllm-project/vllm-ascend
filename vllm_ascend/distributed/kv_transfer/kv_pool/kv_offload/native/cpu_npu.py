@@ -27,7 +27,6 @@ from vllm.v1.kv_offload.base import (
 )
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 
-import vllm_ascend.envs as ascend_envs
 from vllm_ascend.cpu_binding import register_pinned_host_memory
 from vllm_ascend.utils import vllm_version_is
 
@@ -469,6 +468,7 @@ class NPUOffloadingWorker(OffloadingWorker):
         mmap_region: SharedOffloadRegion | None = None,
         pin_shared_mmap: bool = False,
         worker_slot_only: bool = False,
+        pack_pinned_slabs: bool = False,
     ) -> None:
         self._mmap_region = mmap_region
         self._mmap_pinned = False
@@ -482,10 +482,7 @@ class NPUOffloadingWorker(OffloadingWorker):
         cpu_tensors: list[torch.Tensor] = []
         try:
             use_slab_pack = (
-                mmap_region is None
-                and pin_memory
-                and len(kv_caches.tensors) > 1
-                and bool(ascend_envs.VLLM_ASCEND_PINNED_SLAB_PACK)
+                mmap_region is None and pin_memory and len(kv_caches.tensors) > 1 and bool(pack_pinned_slabs)
             )
             create_worker_view = _get_worker_view_factory(mmap_region) if mmap_region is not None else None
             slab_shapes: list[tuple[int, int]] = []
