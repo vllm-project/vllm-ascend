@@ -166,7 +166,7 @@ def _use_color() -> bool:
     """Determine if colored output should be used."""
     if envs.NO_COLOR or envs.VLLM_LOGGING_COLOR == "0":
         return False
-    if envs.VLLM_LOGGING_COLOR == "1":
+    if envs.VLLM_LOGGING_COLOR == "1" or getattr(envs, "FORCE_COLOR", False):
         return True
     if envs.VLLM_LOGGING_STREAM == "ext://sys.stdout":
         return hasattr(sys.stdout, "isatty") and sys.stdout.isatty()
@@ -277,13 +277,40 @@ _file_logging_configured = False
 _file_handler: logging.Handler | None = None
 
 
+class AscendConsoleHandler(logging.StreamHandler):
+    """Marks the console handler ``configure_ascend_logging`` installs.
+
+    Lets the setup recognise its own handler (and skip a second install)
+    without mistaking a handler another component attached to ``vllm_ascend``
+    for "already configured".
+    """
+
+
+def _handler_dir(handler: logging.Handler) -> str | None:
+    base = getattr(handler, "baseFilename", None)
+    if not base:
+        return None
+    return os.path.dirname(os.path.abspath(base))
+
+
 def _setup_file_logging(log_dir: str | None = None) -> None:
     global _file_logging_configured, _file_handler
     if _file_logging_configured:
         return
     target_dir = log_dir or _LOG_DIR
-    os.makedirs(target_dir, exist_ok=True)
-    file_handler = RotatingAscendFileHandler(target_dir)
+    try:
+        os.makedirs(target_dir, exist_ok=True)
+        file_handler = RotatingAscendFileHandler(target_dir)
+    except OSError as exc:
+        # An unusable log directory must not take the engine down: keep
+        # console logging and say why there is no file.
+        logging.getLogger("vllm_ascend.logger").warning(
+            "[ascend_log] file logging disabled, cannot use %s: %s: %s",
+            target_dir,
+            type(exc).__name__,
+            exc,
+        )
+        return
     vllm_logger = logging.getLogger("vllm")
     ascend_logger = logging.getLogger("vllm_ascend")
     log_level = logging.INFO
@@ -298,18 +325,23 @@ def _setup_file_logging(log_dir: str | None = None) -> None:
 
 
 def configure_ascend_file_logging(log_dir: str | None) -> None:
-    """Configure file logging in the supplied directory, or the default for None."""
+    """Configure file logging in the supplied directory, or the default for None.
+
+    Keeps the existing file handler when it already writes to ``log_dir``:
+    platform setup and the worker both call this, and a custom
+    ``ascend_log_path`` used to split one process's log across two files.
+    """
     global _file_logging_configured, _file_handler
-    if log_dir and log_dir != _LOG_DIR:
+    target_dir = log_dir or _LOG_DIR
+    if _file_handler is not None and _handler_dir(_file_handler) != os.path.abspath(target_dir):
         vllm_logger = logging.getLogger("vllm")
         ascend_logger = logging.getLogger("vllm_ascend")
-        if _file_handler is not None:
-            vllm_logger.removeHandler(_file_handler)
-            ascend_logger.removeHandler(_file_handler)
-            _file_handler.close()
-            _file_handler = None
+        vllm_logger.removeHandler(_file_handler)
+        ascend_logger.removeHandler(_file_handler)
+        _file_handler.close()
+        _file_handler = None
         _file_logging_configured = False
-    _setup_file_logging(log_dir)
+    _setup_file_logging(target_dir)
 
 
 def configure_ascend_logging() -> None:
@@ -320,7 +352,7 @@ def configure_ascend_logging() -> None:
     This approach is safe for upstream tests and multiprocessing.
     """
     ascend_logger = logging.getLogger("vllm_ascend")
-    if any(handler is not _file_handler for handler in ascend_logger.handlers):
+    if any(isinstance(handler, AscendConsoleHandler) for handler in ascend_logger.handlers):
         return
 
     # Parse stream parameter
@@ -331,7 +363,7 @@ def configure_ascend_logging() -> None:
     else:
         stream = sys.stderr
 
-    handler = logging.StreamHandler(stream)
+    handler = AscendConsoleHandler(stream)
     handler.setLevel(envs.VLLM_LOGGING_LEVEL)
 
     if _use_color():

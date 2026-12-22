@@ -287,3 +287,94 @@ def test_apply_ascend_log_level_honours_explicit_vllm_override(monkeypatch):
     assert vllm_child.level == logging.DEBUG
     # Lowered too, otherwise the handler would drop the DEBUG records.
     assert vllm_handler.level == logging.DEBUG
+
+
+def _reset_file_logging(monkeypatch):
+    import vllm_ascend.logger as logger_module
+
+    monkeypatch.setattr(logger_module, "_file_logging_configured", False)
+    monkeypatch.setattr(logger_module, "_file_handler", None)
+    return logger_module
+
+
+def _close_file_handler(logger_module) -> None:
+    handler = logger_module._file_handler
+    if handler is not None:
+        logging.getLogger("vllm").removeHandler(handler)
+        logging.getLogger("vllm_ascend").removeHandler(handler)
+        handler.close()
+    logger_module._file_handler = None
+    logger_module._file_logging_configured = False
+
+
+def test_file_logging_keeps_handler_when_called_again_for_same_dir(tmp_path, monkeypatch):
+    logger_module = _reset_file_logging(monkeypatch)
+    try:
+        logger_module.configure_ascend_file_logging(str(tmp_path))
+        first = logger_module._file_handler
+        assert first is not None
+
+        # Platform setup and the worker both call this with the same path.
+        logger_module.configure_ascend_file_logging(str(tmp_path))
+
+        assert logger_module._file_handler is first
+        assert len(list(tmp_path.glob("*.log"))) == 1
+    finally:
+        _close_file_handler(logger_module)
+
+
+def test_file_logging_moves_handler_when_dir_changes(tmp_path, monkeypatch):
+    logger_module = _reset_file_logging(monkeypatch)
+    try:
+        logger_module.configure_ascend_file_logging(str(tmp_path / "a"))
+        first = logger_module._file_handler
+
+        logger_module.configure_ascend_file_logging(str(tmp_path / "b"))
+
+        assert logger_module._file_handler is not first
+        assert list((tmp_path / "b").glob("*.log"))
+        assert first not in logging.getLogger("vllm").handlers
+    finally:
+        _close_file_handler(logger_module)
+
+
+def test_file_logging_survives_unusable_log_dir(tmp_path, monkeypatch):
+    logger_module = _reset_file_logging(monkeypatch)
+    blocker = tmp_path / "not_a_dir"
+    blocker.write_text("")
+
+    logger_module.configure_ascend_file_logging(str(blocker / "log"))
+
+    assert logger_module._file_handler is None
+    assert logger_module._file_logging_configured is False
+    try:
+        # A later call with a usable directory still configures the file.
+        logger_module.configure_ascend_file_logging(str(tmp_path / "ok"))
+        assert logger_module._file_handler is not None
+    finally:
+        _close_file_handler(logger_module)
+
+
+def test_console_setup_installs_own_handler_next_to_foreign_one(monkeypatch):
+    import vllm_ascend.logger as logger_module
+
+    ascend_logger = logging.getLogger("vllm_ascend")
+    foreign = logging.StreamHandler()
+    monkeypatch.setattr(ascend_logger, "handlers", [foreign])
+    monkeypatch.setattr(ascend_logger, "propagate", ascend_logger.propagate)
+    monkeypatch.setattr(ascend_logger, "level", ascend_logger.level)
+    monkeypatch.setenv("VLLM_LOGGING_LEVEL", "INFO")
+
+    logger_module.configure_ascend_logging()
+    ours = [h for h in ascend_logger.handlers if isinstance(h, logger_module.AscendConsoleHandler)]
+    try:
+        # A handler from another component is not "already configured".
+        assert len(ours) == 1
+        assert foreign in ascend_logger.handlers
+
+        logger_module.configure_ascend_logging()
+        assert [h for h in ascend_logger.handlers if isinstance(h, logger_module.AscendConsoleHandler)] == ours
+    finally:
+        for handler in ours:
+            ascend_logger.removeHandler(handler)
+            handler.close()
