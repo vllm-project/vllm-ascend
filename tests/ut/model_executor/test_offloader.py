@@ -77,7 +77,6 @@ def test_mxfp4_prefetch_reuses_padded_nz_slot(monkeypatch):
     infos = [info for module in modules for info in module.get_param_infos()]
     pool = StaticBufferPool(infos, slot_capacity=1, device=torch.device("cpu"))
     for module in modules:
-        module.module.validate_weight_reload()
         module.assign_buffer_slot(pool, 0)
         with pytest.raises(NotImplementedError, match="Cannot reload prefetched MXFP4"):
             module.module.validate_weight_reload()
@@ -90,3 +89,29 @@ def test_mxfp4_prefetch_reuses_padded_nz_slot(monkeypatch):
             weight = module._param_offloaders["w13_weight"]._param
             assert weight.data_ptr() == offloader._gpu_buffer.data_ptr()
             assert torch.equal(weight, torch.full(shape, value, dtype=torch.uint8))
+
+
+@pytest.mark.parametrize("name", ["w13_weight_scale", "w2_weight_scale"])
+def test_mxfp4_scale_only_prefetch_rejects_reload(monkeypatch, name):
+    monkeypatch.setattr("vllm.model_executor.offloader.prefetch.should_pin_memory", lambda: False)
+    layer = AscendRoutedExperts.__new__(AscendRoutedExperts)
+    torch.nn.Module.__init__(layer)
+    layer.layer_name = "model.experts"
+    layer.w13_weight = torch.nn.Parameter(torch.ones(2, 64, 32), requires_grad=False)
+    layer.w13_weight._mxfp4_nz_spec = NzCastSpec()
+    layer.register_parameter(
+        name, torch.nn.Parameter(torch.full((2, 64, 2), 17, dtype=torch.uint8), requires_grad=False)
+    )
+    module = object.__new__(_ModuleOffloader)
+    module.module = torch.nn.Module()
+    module.module.experts = layer
+    key = f"experts.{name}"
+    offloader = _CpuParamOffloader(module.module, key)
+    module._param_offloaders = {key: offloader}
+    module._mxfp4_layouts = {}
+    module.sync_cpu_storage()
+    pool = StaticBufferPool(module.get_param_infos(), slot_capacity=1, device=torch.device("cpu"))
+    module.assign_buffer_slot(pool, 0)
+    with pytest.raises(NotImplementedError, match=f"Cannot reload prefetched MXFP4.*{name}"):
+        layer.validate_weight_reload()
+    assert torch.all(offloader._cpu_storage == 17)

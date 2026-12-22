@@ -237,6 +237,14 @@ class _ModuleOffloader(VllmModuleOffloader):
 
     def assign_buffer_slot(self, pool: StaticBufferPool, slot_idx: int) -> None:
         super().assign_buffer_slot(pool, slot_idx)
+        # A scale can be prefetched independently and has no NZ layout of its own.
+        for name, offloader in self._param_offloaders.items():
+            prefix, _, field = name.rpartition(".")
+            if field in ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale"):
+                layer = self.module.get_submodule(prefix)
+                if hasattr(getattr(layer, "w13_weight", None), "_mxfp4_nz_spec"):
+                    offloader._param._mxfp4_prefetched = True
+
         for name, layout in self._mxfp4_layouts.items():
             offloader = self._param_offloaders[name]
             slot = offloader._gpu_buffer
@@ -257,7 +265,6 @@ class _ModuleOffloader(VllmModuleOffloader):
                 if layout != saved_layout:
                     raise ValueError(f"Conflicting MXFP4 layouts for prefetch slot {name}")
             offloader._param.data = nz
-            offloader._param._mxfp4_prefetched = True
 
     def _wrap_process_weights_for_format_detection(self) -> None:
         """maybe_trans_nz was called only in quantization scenario"""
