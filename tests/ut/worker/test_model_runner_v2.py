@@ -13,6 +13,7 @@ from vllm import envs
 from vllm.config import CompilationMode, CUDAGraphMode, ParallelConfig
 from vllm.config.attention import AttentionConfig
 from vllm.config.offload import OffloadConfig, PrefetchOffloadConfig
+from vllm.forward_context import ForwardContext, override_forward_context
 from vllm.model_executor.layers.attention import MLAAttention
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.offloader.base import NoopOffloader, get_offloader, set_offloader
@@ -20,6 +21,7 @@ from vllm.model_executor.offloader.base import create_offloader as create_vllm_o
 from vllm.sequence import IntermediateTensors
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu import model_runner as vllm_model_runner
+from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.model_runner import BatchReqState, ExecuteModelState, GPUModelRunner
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
@@ -29,7 +31,7 @@ from vllm.v1.worker.gpu.spec_decode.ngram.config import NgramSpeculatorConfig
 
 from tests.ut.worker.mxfp_utils import make_mxfp_layer
 from vllm_ascend.ascend_config import FinegrainedTPConfig
-from vllm_ascend.ascend_forward_context import MoECommType
+from vllm_ascend.ascend_forward_context import MoECommType, mrv2_draft_routing_context
 from vllm_ascend.attention.attention_c8_mxfp import (
     mxfp_paged_cache_views,
     mxfp_v_scale_cache_shape,
@@ -45,10 +47,13 @@ from vllm_ascend.attention.mxfp_v_scale import (
     restore_mxfp_v_scales,
 )
 from vllm_ascend.model_executor.offloader import AscendPrefetchOffloader
+from vllm_ascend.ops.o_proj_allreduce import OProjContext
 from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
 from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.worker.v2 import aclgraph_utils
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
-from vllm_ascend.worker.v2.model_runner import NPUModelRunner
+from vllm_ascend.worker.v2.model_runner import NPUModelRunner, graph_manager_wrapper
+from vllm_ascend.worker.v2.o_proj import OProjFusion
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 from vllm_ascend.worker.v2.spec_decode import pcp_utils as draft_pcp_utils
 from vllm_ascend.worker.v2.spec_decode.dflash import speculator as ascend_dflash
@@ -537,6 +542,7 @@ def test_capture_skips_memory_profile_and_cleans_each_recapture():
     runner = NPUModelRunner.__new__(NPUModelRunner)
     events = Mock()
     runner.kv_block_zeroer = events
+    runner.o_proj_fusion = events
 
     def capture(self, *, profile_only):
         events.capture(profile_only)
@@ -550,7 +556,16 @@ def test_capture_skips_memory_profile_and_cleans_each_recapture():
         assert runner.capture_model(profile_only=True) == 42
         assert runner.capture_model() == 42
         assert runner.capture_model() == 42
-    assert events.mock_calls == [call.capture(True)] + [call.capture(False), call.zero_block_ids([0])] * 2
+    assert (
+        events.mock_calls
+        == [call.prepare_graph_capture(), call.capture(True)]
+        + [
+            call.prepare_graph_capture(),
+            call.capture(False),
+            call.zero_block_ids([0]),
+        ]
+        * 2
+    )
 
 
 def test_capture_model_uses_ascend_context_and_encoder_update_stream():
@@ -814,6 +829,148 @@ def stub_dp_skip_gate(monkeypatch):
     )
 
 
+def test_o_proj_refreshes_once_per_target_weight_replacement():
+    runner = _make_runner()
+    runner.o_proj_fusion = Mock()
+    runner.on_target_weights_replaced()
+    runner.o_proj_fusion.refresh.assert_called_once_with()
+
+
+@pytest.mark.parametrize("runtime", [CUDAGraphMode.NONE, CUDAGraphMode.FULL, CUDAGraphMode.PIECEWISE])
+@pytest.mark.parametrize(
+    ("case", "size"),
+    [
+        ("decode", 1),
+        ("decode", 3),
+        ("decode", 8),
+        ("oversized", 9),
+        ("prompt_tail", 1),
+        ("mixed", 3),
+        ("multi_token", 2),
+        ("padded", 3),
+        ("spec", 1),
+        ("draft", 1),
+        ("dummy", 1),
+        ("profile", 1),
+    ],
+)
+def test_o_proj_decode_is_scoped_to_unpadded_target_step(case, size, runtime, stub_dp_skip_gate):
+    runner = _make_runner()
+    runner.o_proj_fusion = object.__new__(OProjFusion)
+    context = runner.o_proj_fusion.context = OProjContext()
+    context.workspace = object()
+    runner.compilation_config.mode = (
+        CompilationMode.NONE if runtime == CUDAGraphMode.NONE else CompilationMode.VLLM_COMPILE
+    )
+    runner.compilation_config.cudagraph_mode = runtime
+    runner.speculative_config = object() if case == "spec" else None
+    scheduled = [size] if case == "multi_token" else [1] * size
+    reqs = len(scheduled)
+    computed = [8] * reqs
+    if case in ("prompt_tail", "mixed"):
+        computed[-1] = 7
+    state = _make_batch_state(computed, scheduled, [8] * reqs)
+    output = SimpleNamespace(total_num_scheduled_tokens=size, num_scheduled_tokens=dict(zip(state.req_ids, scheduled)))
+    desc = SimpleNamespace(cg_mode=runtime)
+    batch = SimpleNamespace(
+        num_reqs=reqs,
+        num_tokens=size,
+        num_tokens_after_padding=size + (case == "padded"),
+        num_draft_tokens=0,
+        has_prefill=state.has_prefill,
+    )
+
+    def forward(scheduler_output, **kwargs):
+        runner.gather_batch_req_state(scheduler_output, kwargs["dummy_run"])
+        runner.prepare_inputs(scheduler_output, state, desc, 0)
+        if case == "draft":
+            with mrv2_draft_routing_context(runner.vllm_config):
+                return context.is_decode()
+        return context.is_decode()
+
+    with (
+        patch.object(GPUModelRunner, "gather_batch_req_state", return_value=(state, max(scheduled))),
+        patch.object(runner, "_prepare_inputs_impl", return_value=batch),
+        patch.object(GPUModelRunner, "execute_model", side_effect=forward),
+    ):
+        eligible = runner.execute_model(output, dummy_run=case == "dummy", is_profile=case == "profile")
+    assert eligible is (case == "decode" and runtime != CUDAGraphMode.PIECEWISE)
+    assert context.decode.get() is None
+
+
+def _make_o_proj_manager(mode):
+    runner = _make_runner()
+    fusion = runner.o_proj_fusion = object.__new__(OProjFusion)
+    fusion.context = OProjContext()
+    fusion.context.workspace = object()
+    with (
+        graph_manager_wrapper(runner),
+        patch.object(aclgraph_utils.ModelAclGraphManager, "__init__", return_value=None),
+    ):
+        manager = vllm_model_runner.ModelCudaGraphManager(
+            runner.vllm_config, torch.device("cpu"), mode, decode_query_lens={1: 4}
+        )
+    manager.model_runner, manager.cudagraph_mode = runner, mode
+    return manager
+
+
+def test_o_proj_uses_one_capture_pass_and_only_fuses_small_full_graphs(monkeypatch):
+    manager = _make_o_proj_manager(CUDAGraphMode.FULL_AND_PIECEWISE)
+    context = manager.model_runner.o_proj_fusion.context
+
+    class Probe(torch.nn.Module):
+        def forward(self):
+            return context.capture_enabled()
+
+    ctx = ForwardContext({}, {}, {})
+    monkeypatch.setattr(aclgraph_utils, "communicator_switch", nullcontext)
+
+    def capture(wrapped, *args, **kwargs):
+        for ctx.cudagraph_runtime_mode, size, fused in (
+            (CUDAGraphMode.NONE, 1, False),
+            (CUDAGraphMode.PIECEWISE, 1, False),
+            (CUDAGraphMode.FULL, 8, True),
+            (CUDAGraphMode.FULL, 9, False),
+        ):
+            ctx.additional_kwargs["num_tokens"] = size
+            assert wrapped() is fused
+
+    with (
+        override_forward_context(ctx),
+        patch.object(torch.npu, "is_current_stream_capturing", return_value=True),
+        patch.object(aclgraph_utils.ModelCudaGraphManager, "capture", side_effect=capture) as record,
+    ):
+        manager.capture(Probe(), SimpleNamespace(), None, None, None, [], None)
+    assert record.call_count == 1
+
+
+@pytest.mark.parametrize("mode", [CUDAGraphMode.FULL, CUDAGraphMode.FULL_DECODE_ONLY, CUDAGraphMode.FULL_AND_PIECEWISE])
+def test_o_proj_replay_requires_exact_decode_and_live_workspace(mode):
+    manager = _make_o_proj_manager(mode)
+    runner = manager.model_runner
+    fusion = runner.o_proj_fusion
+    full = BatchExecutionDescriptor(CUDAGraphMode.FULL, num_tokens=4, num_reqs=4)
+    mixed = BatchExecutionDescriptor(CUDAGraphMode.PIECEWISE, num_tokens=4, num_reqs=None)
+
+    def select(num_reqs, num_tokens, uniform, num_active_loras):
+        return mixed if uniform is None and mode == CUDAGraphMode.FULL_AND_PIECEWISE else full
+
+    fallback = CUDAGraphMode.PIECEWISE if mode == CUDAGraphMode.FULL_AND_PIECEWISE else CUDAGraphMode.NONE
+    with (
+        patch.object(aclgraph_utils.ModelCudaGraphManager, "dispatch", side_effect=select),
+        fusion.step(4, False, False),
+    ):
+        tail = _make_batch_state([8, 8, 8, 7], [1] * 4, [8] * 4)
+        fusion.prepare_dispatch(runner, tail, 1)
+        assert manager.dispatch(4, 4, 1, 0).cg_mode == fallback
+        state = _make_batch_state([8] * 4, [1] * 4, [8] * 4)
+        fusion.prepare_dispatch(runner, state, 1)
+        assert manager.dispatch(4, 4, 1, 0) is full
+        assert manager.dispatch(3, 3, 1, 0).cg_mode == fallback
+        fusion.context.workspace = None
+        assert manager.dispatch(4, 4, 1, 0).cg_mode == fallback
+
+
 def test_execute_model_opens_dump_window_for_real_step(stub_dp_skip_gate):
     debugger = Mock(spec=["start", "step"])
     runner = _make_dump_runner(debugger)
@@ -943,21 +1100,33 @@ def test_sample_tokens_closes_dump_cycle_on_last_rank():
     debugger.step.assert_called_once_with()
 
 
-@pytest.mark.parametrize("load_dummy_weights,with_kda", [(False, True), (True, False)])
-def test_load_model_starts_dump_before_capture_in_graph_mode(load_dummy_weights, with_kda):
+@pytest.mark.parametrize(
+    "load_dummy_weights,with_kda,bind_result",
+    [(False, True, None), (True, False, None), (False, False, True), (False, False, False), (False, True, True)],
+)
+def test_load_model_starts_dump_before_capture_in_graph_mode(load_dummy_weights, with_kda, bind_result):
     debugger = Mock(spec=["start", "step"])
     runner = _make_dump_runner(debugger)
     layers = {"kda": SimpleNamespace(_requires_kda_state_copy=True)} if with_kda else {}
     runner.compilation_config = SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL, static_forward_context=layers)
     runner.device = torch.device("cpu")
     runner.model_memory_usage = 1000
+    fusion = Mock()
+    fusion.bind.return_value = bind_result
+    if bind_result is not None:
+        runner.o_proj_fusion = fusion
+        runner.get_model = Mock(return_value=runner.model)
+
+    def allocated(device):
+        # Only completed preparations retain storage. A failed bind rolls back its allocations.
+        return 100 + (48 if prepare_verify.called else 0) + (64 if fusion.bind.called and bind_result else 0)
 
     aux_layers = (2, 4)
     with (
         patch.object(GPUModelRunner, "load_model") as parent_load_model,
         patch("vllm_ascend.worker.v2.model_runner.HAS_TILELANG", True),
         patch("vllm_ascend.ops.tilelang.kimi.kda_recoverssm.prepare_kda_verify") as prepare_verify,
-        patch.object(torch.npu, "memory_allocated", side_effect=[100, 148]) as memory_allocated,
+        patch.object(torch.npu, "memory_allocated", side_effect=allocated) as memory_allocated,
         patch("vllm_ascend.worker.v2.model_runner.get_pd_dspark_aux_layer_ids", return_value=aux_layers),
         patch("vllm_ascend.model_executor.warmup.nz_warmup.start_nz_warm_thread") as start_nz,
         patch("vllm_ascend.model_executor.warmup.nz_warmup.join_nz_warm_thread") as join_nz,
@@ -977,8 +1146,9 @@ def test_load_model_starts_dump_before_capture_in_graph_mode(load_dummy_weights,
     start_nz.assert_called_once_with("thread")
     join_nz.assert_called_once_with()
     assert prepare_verify.call_args_list == ([((list(layers.values()),), {})] if with_kda else [])
-    assert memory_allocated.call_count == 2 * int(with_kda)
-    assert runner.model_memory_usage == 1000 + 48 * int(with_kda)
+    assert memory_allocated.call_count == 2 * int(with_kda or bind_result is not None)
+    assert runner.model_memory_usage == 1000 + (48 if with_kda else 0) + (64 if bind_result else 0)
+    assert runner.o_proj_fusion is (fusion if bind_result else None)
     assert [entry[0] for entry in order.mock_calls] == [
         "start_nz",
         "parent_load",
