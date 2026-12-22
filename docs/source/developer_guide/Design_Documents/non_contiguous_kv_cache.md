@@ -159,6 +159,15 @@ Hybrid Attention uses the common hybrid allocation contract when
 `use_hybrid_blocks` is enabled. Pure GQA Attention can use the block-major
 non-contiguous view without requiring a Mamba layer in the same model.
 
+For local generation with a single cache group, the V2 allocator can split
+a private, unpadded full-attention allocation into two contiguous planes
+(`[K₀ … Kₙ][V₀ … Vₙ]`). This avoids materializing strided K and V inputs
+on each fused infer attention (FIA) call. Each plane uses the original block
+IDs. The two views share one allocation and use the same total byte budget.
+This path requires equal-width, unquantized FP16 or BF16 K and V. Padded
+pages, hybrid pools, KV transfer, shared layers, context parallelism and
+speculative decoding retain their existing layouts.
+
 ## 5. Mamba State Access
 
 Mamba convolution and SSM states can have a physical stride larger than their

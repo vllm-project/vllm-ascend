@@ -42,6 +42,7 @@ from vllm.model_executor.layers.attention.attention import Attention
 from vllm.model_executor.layers.attention.mla_attention import MLAAttention
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.utils.torch_utils import get_dtype_size
+from vllm.v1.attention.backend import AttentionType
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadataBuilder
 from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
 from vllm.v1.kv_cache_interface import (
@@ -62,7 +63,7 @@ from vllm.v1.worker.utils import AttentionGroup, select_common_block_size
 from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config
 from vllm_ascend.attention.attention_c8_mxfp import mxfp_cache_views_for_spec
 from vllm_ascend.attention.attention_int8_gqa import qfa_int8_cache_spec, qfa_int8_paged_cache_views
-from vllm_ascend.attention.attention_v1 import AscendAttentionState
+from vllm_ascend.attention.attention_v1 import AscendAttentionBackendImpl, AscendAttentionState
 from vllm_ascend.attention.dsa_attn_kv_plan import get_dsa_attn_kv_plan
 from vllm_ascend.attention.dsa_v1 import AscendDSAMetadataBuilder
 from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder
@@ -993,6 +994,30 @@ def allocate_shared_attention_kv_cache(
     }
 
 
+def _prefer_contiguous_fia_cache(
+    vllm_config: VllmConfig, layer: AttentionLayerBase | None, spec: FullAttentionSpec
+) -> bool:
+    """Avoid FIA materializing both strided cache planes on every decode step."""
+    impl = getattr(layer, "impl", None)
+    return (
+        type(impl) is AscendAttentionBackendImpl
+        and impl.sliding_window is None
+        and getattr(vllm_config.model_config, "runner_type", None) == "generate"
+        and impl.attn_type == AttentionType.DECODER
+        and impl.sinks is None
+        and vllm_config.kv_transfer_config is None
+        and vllm_config.speculative_config is None
+        and vllm_config.parallel_config.prefill_context_parallel_size == 1
+        and spec.dtype in (torch.float16, torch.bfloat16)
+        and spec.kv_quant_mode == KVQuantMode.NONE
+        and spec.head_size == spec.head_size_v
+        and spec.page_size_padded is None
+        and spec.tokens_per_state == 1
+        and spec.num_head_slots is None
+        and spec.state_content_bytes is None
+    )
+
+
 def _allocate_kv_cache(
     kv_cache_config: KVCacheConfig,
     shared_layers: dict[str, str],
@@ -1002,8 +1027,8 @@ def _allocate_kv_cache(
     Initialize the KV cache buffer with the correct size. The buffer needs to be
     reshaped to the desired shape before being used by the models.
 
-    FullAttention caches use a combined allocation for block-strided K/V
-    views. Specialized caches keep their existing allocation layouts.
+    FullAttention caches use a combined allocation with either page-local
+    or contiguous K/V views. Specialized caches keep their existing layouts.
     KV transfer aligns each raw allocation to 2 MiB.
 
     Args:
@@ -1262,7 +1287,16 @@ def _allocate_kv_cache(
                     and not use_dcp
                     and not requires_contiguous_pa_kv_cache(layer, vllm_config, layer_spec)
                 ):
-                    kv_cache_raw_tensors[layer_name] = _allocate_int8_cache_tensor(layer_size, alignment, device)
+                    raw = _allocate_int8_cache_tensor(layer_size, alignment, device)
+                    # This allocation is private to the layer. Do not split shared or padded pages.
+                    if (
+                        len(kv_cache_config.kv_cache_groups) == 1
+                        and not shared_layers
+                        and _prefer_contiguous_fia_cache(vllm_config, layer, layer_spec)
+                    ):
+                        kv_cache_raw_tensors[layer_name] = raw.chunk(2)
+                    else:
+                        kv_cache_raw_tensors[layer_name] = raw
                     continue
                 if layer_spec.page_size_bytes != layer_spec.real_page_size_bytes:
                     raise ValueError(

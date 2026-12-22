@@ -12,7 +12,7 @@ from vllm.config.attention import AttentionConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.attention import MLAAttention
 from vllm.utils.torch_utils import get_dtype_size
-from vllm.v1.attention.backend import MultipleOf
+from vllm.v1.attention.backend import AttentionType, MultipleOf
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager, SlidingWindowManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -214,6 +214,8 @@ def test_main_allocator_attention_layout(
     }.get(cache_kind, AscendAttentionBackendImpl)
     impl = impl_cls.__new__(impl_cls)
     impl.sliding_window = extra_args.get("sliding_window")
+    impl.attn_type = AttentionType.DECODER
+    impl.sinks = None
     layer = SimpleNamespace(
         get_attn_backend=lambda: SparseAttentionBackend if cache_kind == "full_sparse" else AscendAttentionBackend,
         kv_sharing_target_layer_name=None,
@@ -230,8 +232,8 @@ def test_main_allocator_attention_layout(
         additional_config={},
         cache_config=SimpleNamespace(cache_dtype="auto", kv_cache_layout=None),
         kv_transfer_config=object() if kv_transfer else None,
-        model_config=SimpleNamespace(hf_config=SimpleNamespace()),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(), runner_type="generate"),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1, prefill_context_parallel_size=1),
         quant_config=None,
     )
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: vllm_config)
@@ -265,7 +267,14 @@ def test_main_allocator_attention_layout(
     assert second_key.shape == expected_shape
     assert second_value.shape == expected_shape
     block_elements = kernel_block_size * spec.num_kv_heads * spec.head_size
-    if cache_kind == "c8" or (cache_kind in ("full", "mixed") and not pa_enabled):
+    if cache_kind in ("full", "mixed") and not pa_enabled and not kv_transfer:
+        # One allocation for the layer, with two dense planes spanning every kernel block.
+        assert key_cache.is_contiguous() and value_cache.is_contiguous()
+        assert key_cache.untyped_storage().data_ptr() == value_cache.untyped_storage().data_ptr()
+        assert key_cache.untyped_storage().nbytes() == num_blocks * spec.page_size_bytes
+        assert value_cache.storage_offset() - key_cache.storage_offset() == key_cache.numel()
+        assert key_cache.untyped_storage().data_ptr() != second_key.untyped_storage().data_ptr()
+    elif cache_kind == "c8" or (cache_kind in ("full", "mixed") and not pa_enabled):
         assert not key_cache.is_contiguous()
         assert not value_cache.is_contiguous()
         assert key_cache.stride(0) == value_cache.stride(0) == 2 * block_elements
