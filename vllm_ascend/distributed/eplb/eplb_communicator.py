@@ -75,15 +75,16 @@ def _derive_hixl_init_options(device: torch.device) -> dict[str, str]:
     Starts from ``_HIXL_INIT_OPTIONS`` (which disables the relay buffer pool).
     On Ascend 950, also prefers ``PEER2PEER`` (fullmesh direct links) via
     ``GlobalResourceConfig``: CANN 9.3.0 flipped the HIXL default D2D link
-    preference to ``PEER2NET`` (CLOS, through the switch plane), and
-    single-node Ascend 950 systems may leave that switch plane unprovisioned.
-    In that case the auto-generated CLOS edge still matches at the config
-    level, but its link never comes up, so every cross-device ``connect``
-    hangs in CONNECTING and times out with error 103901 while same-device HCCS
-    links keep working. Preferring ``PEER2PEER`` restores the pre-9.3.0
-    behaviour and stays safe on 950 multi-node superpods because the endpoint
-    matcher falls back to CLOS edges when no direct edge exists. See
-    vllm-ascend PR #22496 for the same finding on Atlas 850.
+    preference to ``PEER2NET`` (switch-fabric routing through the switch
+    plane), and single-node Ascend 950 systems may leave that switch plane
+    unprovisioned. In that case the auto-generated switch-plane edge still
+    matches at the config level, but its link never comes up, so every
+    cross-device ``connect`` hangs in CONNECTING and times out with error
+    103901 while same-device HCCS links keep working. Preferring ``PEER2PEER``
+    restores the pre-9.3.0 behaviour and stays safe on 950 multi-node
+    superpods because the endpoint matcher falls back to switch-plane edges
+    when no direct edge exists. See vllm-ascend PR #22496 for the same finding
+    on Atlas 850.
     """
     options = dict(_HIXL_INIT_OPTIONS)
     try:
