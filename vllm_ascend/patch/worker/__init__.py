@@ -24,6 +24,7 @@ from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_
 # through vllm_ascend/triton_kernel_overrides.py.
 if HAS_TRITON:
     import vllm_ascend.patch.worker.patch_ascend_ops  # noqa
+    import vllm_ascend.patch.worker.patch_triton_block_batching  # noqa: F401
 
 # Apply before model construction on every device, including 310P.
 

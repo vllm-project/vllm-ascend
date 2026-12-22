@@ -1,0 +1,10 @@
+pr: 27589
+entries:
+  - category: performance
+    model: Qwen4-35B-A3B
+    hardware: [A2]
+    text: >-
+      On Ascend A2, vLLM workers now skip automatic Triton block batching
+      by default, matching A3. This avoids a source of prefill latency in
+      Qwen4-35B-A3B W4A8 with 16,384-token prompts. Explicit numeric
+      block batching factors still take effect.
