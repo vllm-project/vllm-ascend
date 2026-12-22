@@ -34,10 +34,9 @@ requires_preload = pytest.mark.skipif(not preload_supported(), reason=f"Ascend p
 class TestPreloadPR:
     """Basic IPC, model loading, failure handling and public serve API."""
 
-    def test_default_load_format_starts(self, npu_environment, preload_model, tmp_path):
+    def test_default_load_format_starts(self, preload_baseline, preload_model, tmp_path):
         # Plain serving must start whether or not the installed vLLM supports preload.
-        baseline = run_engine(tmp_path, preload_model, "disk-default")
-        check_serve_api(tmp_path, preload_model, baseline)
+        check_serve_api(tmp_path, preload_model, preload_baseline())
 
     @pytest.mark.skipif(preload_supported(), reason="Checks the rejection on vLLM without vllm.preload")
     def test_ipc_cache_rejected_on_unsupported_vllm(self, npu_environment, preload_model, tmp_path):

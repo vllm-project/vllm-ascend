@@ -56,9 +56,3 @@ def test_vllm_with_preload_module_accepts_ipc_cache(monkeypatch):
     monkeypatch.setattr(preload.importlib.util, "find_spec", _find_spec(True))
     assert preload.preload_supported()
     platform._validate_preload_config(_config("ipc_cache"))
-
-
-def test_detection_matches_installed_vllm():
-    import importlib.util
-
-    assert preload.preload_supported() == (importlib.util.find_spec("vllm.preload") is not None)

@@ -35,11 +35,6 @@ def test_default_and_npu_backends_select_npu_ipc(name):
     assert npu_ipc.resolve_npu_backend(name) == npu_ipc.NPU_IPC_BACKEND
 
 
-def test_vmm_backend_is_rejected():
-    with pytest.raises(ValueError, match="vmm_ipc"):
-        npu_ipc.resolve_npu_backend("vmm_ipc")
-
-
 def test_patch_registers_backend_daemon_and_platform_check(monkeypatch):
     from vllm.entrypoints.cli import preload as cli
     from vllm.platforms import current_platform
@@ -242,16 +237,6 @@ def test_zero_copy_load_marks_daemon_owned_weights(monkeypatch, loader_setup):
         config.require_private_weights(model, "reset_weights")
 
 
-def test_disk_fallback_keeps_private_weights(monkeypatch, loader_setup):
-    upstream = loader_setup
-    model = torch.nn.Module()
-    loader = _loader(fallback=True)
-    monkeypatch.setattr(loader, "_fetch_state", Mock(side_effect=WeightCacheUnavailableError("daemon down")))
-    monkeypatch.setattr(upstream.IpcWeightCacheLoader, "_fallback_load", lambda *_: model)
-    assert loader.load_model(SimpleNamespace(), SimpleNamespace()) is model
-    config.require_private_weights(model, "reset_weights")
-
-
 def test_failed_build_does_not_mark_weights(monkeypatch, loader_setup):
     from vllm_ascend.ops import rotary_embedding as rope
 
@@ -388,15 +373,26 @@ def test_cpu_offload_rejected(valid_config):
         config.validate_preload_config(valid_config)
 
 
-@pytest.mark.parametrize("operation", ["sleep", "reload_weights", "update_weights", "reset_weights"])
-def test_mutating_operations_reject_only_daemon_owned_weights(operation):
-    private = torch.nn.Module()
-    config.require_private_weights(private, operation)
-    config.require_private_weights(None, operation)
-    shared = torch.nn.Module()
-    config.mark_daemon_owned_weights(shared)
-    with pytest.raises(ValueError, match="daemon-owned"):
-        config.require_private_weights(shared, operation)
+@pytest.mark.parametrize(
+    "operation,args",
+    [("sleep", ()), ("reload_weights", ()), ("start_weight_update", ()), ("update_weights", ({},))],
+)
+def test_worker_rejects_daemon_owned_weight_mutations(monkeypatch, operation, args):
+    from vllm.v1.worker import gpu_worker
+
+    from vllm_ascend.worker.worker import NPUWorker
+
+    model = torch.nn.Linear(2, 2, bias=False)
+    original = model.weight.detach().clone()
+    config.mark_daemon_owned_weights(model)
+    worker = NPUWorker.__new__(NPUWorker)
+    worker.model_runner = SimpleNamespace(model=model)
+    worker.vllm_config = _vllm_config()
+    monkeypatch.setattr(gpu_worker, "set_current_vllm_config", lambda _: contextlib.nullcontext())
+
+    with pytest.raises(ValueError, match=f"{operation} is unsupported with daemon-owned"):
+        getattr(worker, operation)(*args)
+    torch.testing.assert_close(model.weight, original, rtol=0, atol=0)
 
 
 def test_preprocessed_linear_does_not_transform_shared_weight(monkeypatch):

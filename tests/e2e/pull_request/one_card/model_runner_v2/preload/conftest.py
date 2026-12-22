@@ -39,7 +39,7 @@ def preload_model(request):
 
 
 @pytest.fixture(scope="module")
-def preload_baseline(preload_environment, preload_model, tmp_path_factory):
+def preload_baseline(npu_environment, preload_model, tmp_path_factory):
     output_dir = tmp_path_factory.mktemp("preload-baselines")
     baselines: dict[tuple[str, bool, str], dict[str, Any]] = {}
 
