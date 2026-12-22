@@ -168,7 +168,7 @@ For an external cache, identify the variants the model can select and verify tha
 
 ## Example: CopyKernel
 
-A contiguous vector copy uses the same indexing for every length. With 128 threads per block, 257 elements need three blocks and only the first thread of the last block writes a value. `T.dynamic` lets the grid and tail check use the actual length at launch. The element type changes the generated code, so FP16 and BF16 require two specializations of one JIT object.
+`CopyKernel` in `tests/e2e/pull_request/ops/tilelang/test_tilelang_integration.py` illustrates the minimal Ascend wrapper contract. A contiguous vector copy uses the same indexing for every length. With 128 threads per block, 257 elements need three blocks and only the first thread of the last block writes a value. `T.dynamic` lets the grid and tail check use the actual length at launch. The element type changes the generated code, so FP16 and BF16 require two specializations of one JIT object.
 
 This example assumes a worker has selected the device and verified TileLang support. Construct the wrapper once during worker-side initialization and share it across compatible callers. The wrapper defers the TileLang import until the first call to `kernel()` and reuses the resulting JIT object.
 
@@ -310,7 +310,7 @@ check_copy()
 
 The two 129-element calls isolate the layout check. The contiguous vector reuses the warmed executable. The strided view takes `Tensor.copy_` exactly once. The compile counter includes calls that load a persistent artifact. No runtime call should increase it.
 
-The [Ascend integration test](https://github.com/vllm-project/vllm-ascend/blob/main/tests/e2e/pull_request/one_card/test_tilelang_integration.py) deliberately uses fixed lengths to exercise a capture miss. Here, changing length within the supported range does not create a new specialization. For a capture-miss test, omit a supported dtype from warmup and verify that the launcher rejects it during capture before writing the destination.
+The [Ascend integration test](https://github.com/vllm-project/vllm-ascend/blob/main/tests/e2e/pull_request/ops/tilelang/test_tilelang_integration.py) deliberately uses fixed lengths to exercise a capture miss. Here, changing length within the supported range does not create a new specialization. For a capture-miss test, omit a supported dtype from warmup and verify that the launcher rejects it during capture before writing the destination.
 
 ## Validation
 
@@ -323,7 +323,7 @@ TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -q tests/ut/model_executor/warmup/test_as
 - On 950PR&950DT Products, run the infrastructure integration smoke test covering compilation, cache reuse, persistent workspace, non-default streams, ACL Graph replay, and `torch.compile` FakeTensor integration:
 
 ```bash
-pytest -q tests/e2e/pull_request/one_card/test_tilelang_integration.py
+pytest -q tests/e2e/pull_request/ops/tilelang/test_tilelang_integration.py
 ```
 
 - For production operators, follow the [TileLang testing guidance](../contribution/contributing_tilelang_operators.md#testing). In particular, verify that repeated registrations across equivalent layers yield the expected key set, count compile calls separately from real launches, and exercise cold keys, changed metadata, and replay with varying inputs. For a split graph, verify both the surrounding graph replays and the eager call between them; for compiler integration or dependency changes, verify cache reuse in a fresh process.

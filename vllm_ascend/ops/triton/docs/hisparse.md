@@ -230,7 +230,7 @@ Graph inputs, direct/sorted written-slot invalidation, packed KV write/read,
 Resident BF16-576 and C8-656 rows, recycled-block bucket boundaries, and
 successive flag windows with different membership at the same offsets.
 Native resolver/DMA and direct-mirror integration cases remain separately in
-`tests/e2e/pull_request/one_card/test_hisparse_integration.py`; they are not Triton-only
+`tests/e2e/pull_request/hisparse/test_hisparse_integration.py`; they are not Triton-only
 operator tests.
 
 ```bash

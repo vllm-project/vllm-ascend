@@ -1,11 +1,9 @@
 # How to use this script: in vllm-ascend directory
 # python .github/workflows/scripts/coverage.py
 import argparse
-import contextlib
 import sys
 from pathlib import Path
 
-import regex as re
 import yaml
 
 _parser = argparse.ArgumentParser()
@@ -30,6 +28,8 @@ with open(TEST_CONFIG) as f:
     meta = yaml.safe_load(f) or {}
 with open(ESTIMATED_TIMES) as f:
     _et_meta = yaml.safe_load(f) or {}
+with open(".github/workflows/configs/e2e_runners.yaml") as f:
+    _rn_meta = yaml.safe_load(f) or {}
 
 
 def pytest_node_file_path(path: str) -> str:
@@ -55,70 +55,46 @@ broken = sorted(p for p in _configured_paths if not Path(pytest_node_file_path(p
 # 2. estimated_times coverage
 # ============================================================
 _et = dict(_et_meta.get("estimated_times", {}) or {})
-_rm = dict(meta.get("runner_mapping", {}) or {})
 _part = dict(meta.get("partition", {}) or {})
+_runners = {
+    str(p).replace("\\", "/"): str(part)
+    for part, paths in (_rn_meta.get("e2e_runners", {}) or {}).items()
+    for p in paths
+}
 
-# Build NPU UT regex patterns from runner_mapping
-npu_ut_patterns = []
-for pattern_str in _rm:
-    with contextlib.suppress(re.error):
-        npu_ut_patterns.append(re.compile(pattern_str))
+# Expand all E2E / UT test files in the repo (file-level). All UTs run on CPU.
+e2e_files = {f.as_posix() for f in Path("tests/e2e/pull_request").rglob("test_*.py")}
+cpu_ut_files = {f.as_posix() for f in Path("tests/ut").rglob("test_*.py")}
 
-# Expand all E2E / NPU UT test files in the repo (file-level)
-e2e_files = {str(f) for f in Path("tests/e2e/pull_request").rglob("test_*.py")}
-ut_files = {str(f) for f in Path("tests/ut").rglob("test_*.py")}
-npu_ut_files = set()
-cpu_ut_files = set()
-for p in ut_files:
-    if any(pat.search(p) for pat in npu_ut_patterns):
-        npu_ut_files.add(p)
-    else:
-        cpu_ut_files.add(p)
+# Operator files (the a3-2-ops partition) share one scheduling group on a
+# single runner, so per-file time estimates are optional. Membership comes
+# from the manifest, not the path: the ops/ tree also holds multi-card tests
+# routed to other partitions.
+_OPS_PARTITION = "a3-2-ops"
+ops_files = {p for p in e2e_files if _runners.get(p) == _OPS_PARTITION}
 
-# Operator files share one scheduling group on a single runner, so
-# per-file time estimates are optional.
-_OPS_ET_PREFIX = "tests/e2e/pull_request/two_card/ops/"
-ops_files = {p for p in e2e_files if p.replace("\\", "/").startswith(_OPS_ET_PREFIX)}
-
-# Need estimated_times: E2E + NPU UT (file-level), except the packed operator set.
-need_et_files = (e2e_files | npu_ut_files) - ops_files
+# Need estimated_times: E2E (file-level), except the packed operator set.
+need_et_files = e2e_files - ops_files
 existing_et_keys = set(_et.keys())
 missing_et = sorted(need_et_files - existing_et_keys)
 # CPU UT should NOT have estimated_times
 cpu_ut_leaked = sorted(cpu_ut_files & existing_et_keys)
 
 # ============================================================
-# 3. Correctness of runner_mapping
+# 3. e2e_runners manifest validation
 # ============================================================
-all_expanded_files = e2e_files | ut_files
-rm_errors: list[str] = []
-for pattern_str, runner_config in sorted(_rm.items()):
-    try:
-        pat = re.compile(pattern_str)
-    except re.error as e:
-        rm_errors.append(f"Pattern {pattern_str!r}: invalid regex — {e}")
-        continue
-    if "default" not in runner_config:
-        rm_errors.append(f"Pattern {pattern_str!r}: missing 'default' key")
-        continue
-    matched = [p for p in all_expanded_files if pat.search(p)]
-    if not matched:
-        rm_errors.append(f"Pattern {pattern_str!r}: matches 0 tests (unused)")
-
-rm_broken = len(rm_errors) > 0
+manifest_errors: list[str] = []
+for p in sorted(e2e_files - _runners.keys()):
+    manifest_errors.append(f"Test file {p!r}: missing e2e_runners.yaml entry")
+for p in sorted(_runners.keys() - e2e_files):
+    manifest_errors.append(f"Manifest entry {p!r}: file does not exist (stale)")
 
 # ============================================================
 # 4. partition validity
 # ============================================================
 part_errors: list[str] = []
 # Collect actual runner keys used in routing
-actual_runner_keys: set[str] = set()
-for p in all_expanded_files:
-    for pat_str, rc in _rm.items():
-        if re.compile(pat_str).search(p):
-            for rk in rc.values():
-                actual_runner_keys.add(rk)
-            break
+actual_runner_keys: set[str] = set(_runners.values())
 
 for key in sorted(actual_runner_keys - _part.keys()):
     part_errors.append(f"Referenced partition {key!r}: missing configuration")
@@ -186,28 +162,26 @@ else:
     print("    ✓ None — all referenced paths exist")
 
 print("\n[2] estimated_times coverage (file-level):")
-e2e_need = e2e_files - ops_files
-print(f"    E2E: {len([p for p in e2e_need if p in existing_et_keys])}/{len(e2e_need)} covered")
-print(f"    NPU UT: {len([p for p in npu_ut_files if p in existing_et_keys])}/{len(npu_ut_files)} covered")
+print(f"    E2E: {len([p for p in need_et_files if p in existing_et_keys])}/{len(need_et_files)} covered")
 print(f"    Operator tests (one runner): {len(ops_files)} exempt from the estimate requirement")
 print(f"    CPU UT (should be 0): {len(cpu_ut_leaked)} leaked")
 if missing_et:
     for p in missing_et:
         print(f"    ✗ MISSING: {p}")
 else:
-    print("    ✓ All required E2E and NPU UT estimates are present")
+    print("    ✓ All required E2E estimates are present")
 if cpu_ut_leaked:
     for p in cpu_ut_leaked:
         print(f"    ✗ LEAKED (CPU UT should not have et): {p}")
 else:
     print("    ✓ No CPU UT entries in estimated_times")
 
-print("\n[3] runner_mapping validation:")
-if rm_errors:
-    for err in rm_errors:
+print("\n[3] e2e_runners manifest validation:")
+if manifest_errors:
+    for err in manifest_errors:
         print(f"    ✗ {err}")
 else:
-    print("    ✓ All patterns valid and match at least one test")
+    print("    ✓ Every e2e test file has a manifest entry; no stale entries")
 
 print("\n[4] partition and pinned route validation:")
 if part_errors:
@@ -255,7 +229,10 @@ errors = [
         f"{p}: CPU UT must not have an estimated time. Fix: remove the entry from {ESTIMATED_TIMES}."
         for p in cpu_ut_leaked
     ),
-    *(f"runner_mapping in {TEST_CONFIG}: {err}. Fix: update the pattern in {TEST_CONFIG}." for err in rm_errors),
+    *(
+        f"e2e_runners.yaml: {err}. Fix: add or remove the manifest entry in .github/workflows/configs/e2e_runners.yaml."
+        for err in manifest_errors
+    ),
     *(f"partition in {TEST_CONFIG}: {err}. Fix: update the partition key in {TEST_CONFIG}." for err in part_errors),
     *(
         f"{w}: unknown e2e_coverage marker value. Fix: use a value from tests/e2e/coverage_taxonomy.py."

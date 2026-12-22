@@ -33,12 +33,13 @@ Post a comment on the PR specifying which test paths to run:
 
 | Comment format | Effect |
 |---|---|
-| `/ci e2e tests/e2e/pull_request/one_card/test_foo.py` | Run one test file on one_card |
-| `/ci e2e tests/e2e/pull_request/two_card/test_bar.py` | Run one test file on two_card |
-| `/ci e2e path1 path2 path3` | Run multiple files, routed by path pattern |
-| `/ci e2e tests/e2e/pull_request/one_card/test_foo.py::test_case` | Run a specific test case |
+| `/ci e2e tests/e2e/pull_request/attention/test_mla_precision.py` | Run one test file |
+| `/ci e2e tests/e2e/pull_request/distributed/test_data_parallel_tp2.py` | Run one test file |
+| `/ci e2e path1 path2 path3` | Run multiple files, each routed by the runner manifest |
+| `/ci e2e tests/e2e/pull_request/attention/test_mla_precision.py::test_case` | Run a specific test case |
 
-The comment itself triggers the workflow — no label is required.
+The comment triggers the workflow on the labeled PR; without a
+`ready-precise` or `main2main` label the bot rejects it.
 
 ### 2. Wait for results
 
@@ -56,30 +57,85 @@ The PR author, or any user with triage permission or above (`triage`, `write`,
 repository, can post the `/ci e2e` command. Anyone else gets a bot error reply
 and must ask someone authorized to post it.
 
-## Test path layout
+## Runner routing
 
-The `tests/e2e/pull_request/` directory is organized by hardware category:
+The workflow routes each test file to the correct hardware runner via the
+manifest
+`.github/workflows/configs/e2e_runners.yaml`.
+Each partition block lists the test files routed to it, and the partition
+selects an exact runner label from `runner_label.json`:
+
+| Partition | Hardware | Runner |
+|---|---|---|
+| `a3-2` | A3 NPU x2 (560T) | `linux-aarch64-a3-800i-2` |
+| `a3-4` | A3 NPU x4 (560T) | `linux-aarch64-a3-800i-4` |
+| `a3-2-ops` | A3 NPU x2 (generic pool, operator tests) | `linux-aarch64-a3-2` |
+| `a2-1` | A2 NPU x1 (B1/B3 mixed pool) | `linux-aarch64-a2b1b3-1-hk-001` |
+| `a5-4` | A5 NPU x4 | `linux-aarch64-a5-fed-4` |
+| `310p-1` | Ascend 310P x1 | `linux-aarch64-310p-1` |
+| `310p-2` | Ascend 310P x2 | `linux-aarch64-310p-2` |
+| `310p-4` | Ascend 310P x4 | `linux-aarch64-310p-4` |
+
+When paths from multiple partitions are listed in a single comment, each partition's
+tests run on its respective hardware in parallel.
+
+## Test Path Reference
+
+The `tests/e2e/pull_request/` directory mirrors the `vllm_ascend/` source
+layout, so a test lives next to the module it covers:
 
 ```text
 tests/e2e/pull_request/
-├── one_card/          # Single card tests
-├── two_card/          # Two card tests
-├── four_card/         # Four card tests
-└── eight_card/        # No routing rule. Do not add tests here.
+├── attention/         # tests for vllm_ascend/attention/
+├── distributed/       # tests for vllm_ascend/distributed/
+├── ops/               # tests for vllm_ascend/ops/
+├── worker/            # tests for vllm_ascend/worker/
+├── ...
 ```
 
-310P tests use a subdirectory whose name contains `_310p` under the corresponding card directory:
+310P-specific tests keep the `_310p/` directory and the `_310p` filename
+suffix; their runner is declared in the manifest like every other test:
 
 ```text
-tests/e2e/pull_request/one_card/_310p/   # 310P single card
-tests/e2e/pull_request/two_card/_310p/   # 310P two card
-tests/e2e/pull_request/four_card/_310p/  # 310P four card
+tests/e2e/pull_request/_310p/            # 310P tests (x1 / x2 / x4 per manifest)
 ```
 
-Which runner a given path runs on is decided by the `runner_mapping` patterns in
-`.github/workflows/configs/test_config.yaml` combined with the partition-to-label
-mapping. The canonical routing table lives in
+Which runner a given path runs on is declared in the runner manifest
+`.github/workflows/configs/e2e_runners.yaml`. The canonical routing table lives in
 [Which runner a test runs on](./ci.md#which-runner-a-test-runs-on).
+
+## Comparison with PR-Selected Tests
+
+| Aspect | PR-selected tests (`ready-precise`) | Per-test comment trigger |
+|---|---|---|
+| Trigger | `ready-precise` label + `/ci run` comment | `/ci e2e` comment (requires the `ready-precise` / `main2main` label) |
+| Scope | Tests recommended by the precision-testing pipeline (coverage + AST based) | Only specified test paths |
+| Who can trigger | A maintainer adds the label; the PR author or a triage+ user comments `/ci run` | PR author or triage+ collaborator |
+| Use case | Pre-merge validation | Iterative debugging of specific tests |
+
+## Examples
+
+Run a single-card test:
+
+```text
+/ci e2e tests/e2e/pull_request/attention/test_mla_precision.py
+```
+
+Run a two-card test:
+
+```text
+/ci e2e tests/e2e/pull_request/distributed/test_data_parallel_tp2.py
+```
+
+Run tests across multiple hardware categories in one comment:
+
+```text
+/ci e2e tests/e2e/pull_request/attention/test_mla_precision.py tests/e2e/pull_request/distributed/test_data_parallel_tp2.py
+```
+
+Re-trigger after fixing an issue: pushing a new commit does not start CI by itself.
+Post `/ci e2e` again to re-run these paths, or `/ci run` to run the full PR gate on the
+latest commit.
 
 ## Troubleshooting
 
@@ -92,11 +148,10 @@ mapping. The canonical routing table lives in
 
 **Tests ran on the wrong hardware.**
 
-- Check that the path includes the expected directory segment (`one_card`, `two_card`,
-  `four_card`, or `_310p`). A path that matches no routing rule, for example one under
-  `eight_card/`, is skipped with a warning in the job log. If nothing is left, the run
-  fails with `No valid test paths matched`. See the routing table in
-  [Which runner a test runs on](./ci.md#which-runner-a-test-runs-on).
+- Check that the path points to an existing test file under `tests/e2e/pull_request/`.
+  Every test file must have an entry in `.github/workflows/configs/e2e_runners.yaml`;
+  files without a manifest entry are rejected. If no path remains after filtering,
+  the run fails with `No valid test paths matched`.
 
 **The `parse-comment` job skipped with a permission error.**
 
