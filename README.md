@@ -27,15 +27,16 @@ vLLM Ascend Plugin
 ---
 *Latest News* 🔥
 
+- [2026/12] We released the new official version [v0.34.0](https://github.com/vllm-project/vllm-ascend/releases/tag/v0.34.0)! Please follow the [official guide](https://docs.vllm.ai/projects/ascend/en/v0.34.0/) to start using vLLM Ascend Plugin on Ascend.
 - [2026/12] We released the new post release [v0.30.0.post2](https://github.com/vllm-project/vllm-ascend/releases/tag/v0.30.0.post2)! Please follow the [official guide](https://docs.vllm.ai/projects/ascend/en/v0.30.0/) to start using vLLM Ascend Plugin on Ascend.
 - [2026/10] We released the new official version [v0.30.0](https://github.com/vllm-project/vllm-ascend/releases/tag/v0.30.0)! Please follow the [official guide](https://docs.vllm.ai/projects/ascend/en/v0.30.0/) to start using vLLM Ascend Plugin on Ascend.
 - [2026/08] We released the new official version [v0.23.0](https://github.com/vllm-project/vllm-ascend/releases/tag/v0.23.0)! Please follow the [official guide](https://docs.vllm.ai/projects/ascend/en/v0.23.0/) to start using vLLM Ascend Plugin on Ascend.
 - [2026/05] We released the new official version [v0.18.0](https://github.com/vllm-project/vllm-ascend/releases/tag/v0.18.0)! Please follow the [official guide](https://docs.vllm.ai/projects/ascend/en/v0.18.0/) to start using vLLM Ascend Plugin on Ascend.
-- [2026/02] We released the new official version [v0.13.0](https://github.com/vllm-project/vllm-ascend/releases/tag/v0.13.0)! Please follow the [official guide](https://docs.vllm.ai/projects/ascend/en/v0.13.0/) to start using vLLM Ascend Plugin on Ascend.
 
 <details>
 <summary>More</summary>
 
+- [2026/02] We released the new official version [v0.13.0](https://github.com/vllm-project/vllm-ascend/releases/tag/v0.13.0)! Please follow the [official guide](https://docs.vllm.ai/projects/ascend/en/v0.13.0/) to start using vLLM Ascend Plugin on Ascend.
 - [2025/12] We released the new official version [v0.11.0](https://github.com/vllm-project/vllm-ascend/releases/tag/v0.11.0)! Please follow the [official guide](https://docs.vllm.ai/projects/ascend/en/v0.11.0/) to start using vLLM Ascend Plugin on Ascend.
 - [2025/09] We released the new official version [v0.9.1](https://github.com/vllm-project/vllm-ascend/releases/tag/v0.9.1)! Please follow the [official guide](https://docs.vllm.ai/projects/ascend/en/v0.9.1/tutorials/large_scale_ep.html) to start deploying large-scale Expert Parallelism (EP) on Ascend.
 - [2025/08] We hosted the [vLLM Beijing Meetup](https://mp.weixin.qq.com/s/7n8OYNrCC_I9SJaybHA_-Q) with vLLM and Tencent! Please find the [meetup slides](https://drive.google.com/drive/folders/1Pid6NSFLU43DZRi0EaTcPgXsAzDvbBqF).
@@ -76,7 +77,10 @@ The [**vLLM Ascend Blog**](https://vllm-ascend.github.io/blog/) features enginee
 - OS: Linux
 - Software:
     - Python == 3.12
-    - CANN == 9.2.1 (For Ascend HDK version, please refer to the [Release Notes](https://www.hiascend.com/document/detail/zh/CANNCommunityEdition/latest/softwareinst/releasenote/9.2.1/release-notes.md))
+    - CANN == 9.3.0_20261217171500
+        - A2: `swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:9.3.0_20261217171500-910b-ubuntu22.04-py3.12`
+        - A3: `swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:9.3.0_20261217171500-a3-ubuntu22.04-py3.12`
+        - 950PR & 950DT: `swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:9.3.0_20261217171500-950-ubuntu22.04-py3.12`
     - PyTorch == 2.13.0+cpu, TorchNPU == 2.13.0.post1+dev20261216
     - vLLM (the same version as vllm-ascend)
 
@@ -90,7 +94,8 @@ Please use the following recommended versions to get started quickly:
 
 | Version    | Release type | Doc                                  |
 |------------|--------------|--------------------------------------|
-| v0.30.0.post2 | Latest stable version | See [QuickStart](https://docs.vllm.ai/projects/ascend/en/v0.30.0/quick_start.html) and [Installation](https://docs.vllm.ai/projects/ascend/en/v0.30.0/installation.html) for more details |
+| v0.34.0 | Latest stable version | See [QuickStart](https://docs.vllm.ai/projects/ascend/en/v0.34.0/quick_start.html) and [Installation](https://docs.vllm.ai/projects/ascend/en/v0.34.0/installation.html) for more details |
+| v0.30.0.post2 | Stable version | See [QuickStart](https://docs.vllm.ai/projects/ascend/en/v0.30.0/quick_start.html) and [Installation](https://docs.vllm.ai/projects/ascend/en/v0.30.0/installation.html) for more details |
 | v0.30.0 | Stable version | See [QuickStart](https://docs.vllm.ai/projects/ascend/en/v0.30.0/quick_start.html) and [Installation](https://docs.vllm.ai/projects/ascend/en/v0.30.0/installation.html) for more details |
 | v0.23.0 | Stable version | See [QuickStart](https://docs.vllm.ai/projects/ascend/en/v0.23.0/quick_start.html) and [Installation](https://docs.vllm.ai/projects/ascend/en/v0.23.0/installation.html) for more details |
 
@@ -110,6 +115,7 @@ Below are the maintained branches:
 | releases/v0.18.0 | Maintained   | CI commitment for vLLM v0.18.0 version |
 | releases/v0.23.0 | Maintained   | CI commitment for vLLM v0.23.0 version |
 | releases/v0.30.0 | Maintained   | CI commitment for vLLM v0.30.0 version |
+| releases/v0.34.0 | Maintained   | CI commitment for vLLM v0.34.0 version |
 | rfc/<feature-name> | Maintained   | [Feature branches](https://docs.vllm.ai/projects/ascend/en/latest/community/versioning_policy.html#feature-branches) for collaboration |
 
 Please refer to [Versioning policy](https://docs.vllm.ai/projects/ascend/en/latest/community/versioning_policy.html) for more details.
