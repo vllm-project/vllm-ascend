@@ -7,7 +7,6 @@ import numpy as np
 import pytest
 import torch
 from vllm.config import ParallelConfig
-from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
 
 from vllm_ascend.attention import mla_v1
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
@@ -15,7 +14,6 @@ from vllm_ascend.attention.context_parallel import common_cp
 from vllm_ascend.attention.context_parallel.mla_cp import (
     AscendMlaDCPImpl,
     AscendMlaDCPMetadataBuilder,
-    DCPChunkedContextMetadata,
 )
 from vllm_ascend.attention.mla_v1 import AscendMLAImpl, AscendMLAMetadataBuilder
 from vllm_ascend.utils import vllm_version_is
@@ -179,28 +177,16 @@ def test_chunk_reorg_maps_local_fragments_in_dcp_rank_order(interleave, local_hi
     impl.kv_lora_rank = 1
     impl.qk_rope_head_dim = 1
     impl.pcp_group = SimpleNamespace(world_size=2)
-    global_histories = torch.tensor([4, 12], dtype=torch.int32)
-    local = torch.tensor(local_histories, dtype=torch.int32)
-    local_lengths = get_dcp_local_seq_lens(local, dcp_size=4, cp_kv_cache_interleave_size=interleave)
-    pad = ((global_histories + 4 * interleave - 1) // (4 * interleave) * interleave).tolist()
-    offsets = [0, pad[0], sum(pad)]
-    table = [1] * len(local_histories)
-    meta = DCPChunkedContextMetadata(
-        cu_seq_lens=torch.tensor([0]),
-        starts=torch.tensor([[0, 0]]),
-        seq_tot=[sum(pad)],
-        max_seq_lens=[max(local_histories, default=0)],
-        workspace=torch.empty(0),
-        chunk_seq_lens=local.view(1, -1),
-        chunk_seq_lens_npu=local.view(1, -1),
-        chunk_actual_seq_lengths_kv_list=[local.cumsum(0).tolist()],
-        padded_local_chunk_seq_lens=[pad],
-        local_context_lens_allranks=local_lengths.tolist(),
-        cu_seq_lens_lst=[[0] + local.cumsum(0).tolist()],
-        local_chunk_starts=[[0, 0]],
-        pcp_global_req_indices=table,
-        padded_local_cu_seq_lens_lst=[offsets],
+    meta = _build_chunks(
+        local_histories,
+        128,
+        dcp_size=4,
+        interleave=interleave,
+        block_size=4,
+        global_lens=[4, 12],
+        mapping=(1,) * len(local_histories),
     )
+    pad = meta.padded_chunk_seq_lens_npu[0].tolist()
     senders = []
     for rank in range(4):
         rows = []
@@ -224,6 +210,15 @@ def test_chunk_reorg_maps_local_fragments_in_dcp_rank_order(interleave, local_hi
     ]
     assert latent.flatten().tolist() == expected
     assert rope.flatten().tolist() == [x + 1000 for x in expected]
+
+    # A layer without RoPE shares the same row mapping and has no positional columns.
+    impl.qk_rope_head_dim = 0
+    impl._dcp_all_gather = lambda packed, dim: recv[..., :1].contiguous()
+    latent, rope = impl._reorg_kvcache(
+        torch.empty(sum(pad), 1, 1), torch.empty(sum(pad), 1, 0), chunked_context=meta, chunk_idx=0, toks=sum(pad)
+    )
+    assert latent.flatten().tolist() == expected
+    assert rope.shape == (len(expected), 1, 0)
 
 
 def _build_chunks(
@@ -339,18 +334,18 @@ class TestMLAChunkLayout(TestCase):
                     chunk_plan_lens_cpu=torch.tensor([20] if pcp else [8, 12]),
                     chunk_workspace_size=48,
                 )
-                self.assertEqual(meta.padded_local_chunk_seq_lens, [[5]] if pcp else [[2, 3]])
+                self.assertEqual(meta.padded_chunk_seq_lens_npu.tolist(), [[5]] if pcp else [[2, 3]])
                 self.assertEqual(meta.chunk_seq_lens.tolist(), [[3, 9]])
 
     def test_global_plan_maps_repeated_fragments_to_the_same_block_table(self):
         meta = _build_chunks([3, 9, 20], 56, dcp_size=4, block_size=4, global_lens=[12, 24], mapping=(0, 0, 1))
-        self.assertEqual(meta.pcp_global_req_indices, [0, 0, 1])
         self.assertEqual(meta.pcp_global_block_table.tolist(), [[7, 8], [9, 10]])
-        self.assertEqual(meta.padded_local_chunk_seq_lens, [[3, 4], [0, 2]])
+        self.assertEqual(meta.padded_chunk_seq_lens_npu.tolist(), [[3, 4], [0, 2]])
         self.assertEqual(meta.chunk_actual_seq_lengths_kv_list, [[3, 12, 28], [0, 0, 4]])
         self.assertEqual(meta.chunk_seq_lens.tolist(), [[3, 9, 16], [0, 0, 4]])
         self.assertEqual(meta.seq_tot, [7, 2])
-        self.assertEqual(meta.padded_local_cu_seq_lens_lst, [[0, 3, 7], [0, 0, 2]])
+        self.assertEqual(meta.reorg_indices[0][:12].tolist(), [0, 7, 14, 0, 1, 2, 7, 8, 14, 15, 21, 22])
+        self.assertEqual(meta.reorg_indices[1].tolist(), [0, 2, 4, 6])
 
     def test_empty_rank_uses_the_same_global_chunks_as_query_owners(self):
         # A mixed batch can leave a rank with only replicated decode rows.
@@ -359,8 +354,8 @@ class TestMLAChunkLayout(TestCase):
             with self.subTest(histories=histories):
                 meta = _build_chunks(histories, 16, dcp_size=2, block_size=4, global_lens=[20], mapping=mapping)
                 self.assertEqual(meta.seq_tot, [4, 4, 2])
-                self.assertEqual(meta.local_chunk_starts, [[0], [4], [8]])
-                self.assertEqual(meta.cu_seq_lens_lst[-1][-1], max(0, sum(histories) - 16))
+                self.assertEqual(meta.starts.tolist(), [[0], [4], [8]])
+                self.assertEqual(meta.reorg_indices[-1].numel(), max(0, sum(histories) - 16))
 
     def test_empty_history_and_minimum_aligned_workspace(self):
         self.assertIsNone(_build_chunks([0, 0], 128, dcp_size=2))
@@ -451,12 +446,12 @@ def test_packed_chunks_reorg_covers_each_history_once(dcp_size, interleave, use_
     impl = AscendMlaDCPImpl.__new__(AscendMlaDCPImpl)
     impl.kv_lora_rank = impl.qk_rope_head_dim = 1
     seen: list[list[float]] = [[] for _ in histories]
-    for chunk, counts in enumerate(meta.padded_local_chunk_seq_lens):
+    for chunk, counts in enumerate(meta.padded_chunk_seq_lens_npu.tolist()):
         senders = []
         for rank in range(dcp_size):
             rows = []
             for request, count in enumerate(counts):
-                positions = torch.arange(count) + meta.local_chunk_starts[chunk][request]
+                positions = torch.arange(count) + meta.starts[chunk, request]
                 values = positions // interleave * (dcp_size * interleave) + rank * interleave + positions % interleave
                 latent = (request * 10000 + values).float().view(count, 1, 1)
                 rows.append(torch.cat((latent, latent + 100000), dim=-1))
