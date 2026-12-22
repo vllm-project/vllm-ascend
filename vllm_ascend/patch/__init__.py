@@ -175,9 +175,9 @@
 #       also supports host table sharing across PCP replicas (DP x PCP groups),
 #       which upstream validation rejects.
 #    How:
-#       Override verify_parallel_config to accept DP > 1 or PCP > 1 and keep
-#       the elastic-EP restrictions. Skip this patch when vLLM does not provide
-#       EngramConfig.
+#       For shared tables with DP=1 and PCP>1, pass the PCP replica count as DP
+#       on a shallow copy to the upstream verifier. All other configurations
+#       use the original parallel config.
 #   2. `vllm.config.vllm.VllmConfig._resolve_and_verify_engram_config`
 #    Why:
 #       Ascend's unified additional_config.engram_config must be resolved before
