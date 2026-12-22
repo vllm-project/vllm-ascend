@@ -10,9 +10,12 @@ import torch
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.model_executor.custom_op import op_registry_oot
 from vllm.model_executor.layers.fused_moe.config import RoutedScaleMode
+from vllm.model_executor.layers.fused_moe.expert_substitution import SubstitutedRoutedExperts
 from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
+from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import UnquantizedFusedMoEMethod
 
+from vllm_ascend.ascend_config import clear_ascend_config, init_ascend_config
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbLayerState
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
 from vllm_ascend.patch.platform import patch_fused_moe
@@ -47,6 +50,29 @@ class _AscendRoutedExperts310Stub(AscendRoutedExperts):
 class _ClosedAscendSubclass(AscendRoutedExperts):
     def __init__(self, *args):
         super().__init__(*args)
+
+
+class _PosOnlyAscendSubclass(AscendRoutedExperts):
+    def __init__(self, n_shared_experts, /):
+        super().__init__(n_shared_experts=n_shared_experts)
+
+
+class _ExplicitNonAscendRoutedExperts(RoutedExperts):
+    def __init__(self, *args, n_shared_experts: int = 0, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.n_shared_experts = n_shared_experts
+
+
+class _OwnOotRoutedExperts(RoutedExperts):
+    pass
+
+
+class _OwnOotAscendImpl(AscendRoutedExperts):
+    pass
+
+
+class _OwnOotNonAscendImpl(RoutedExperts):
+    pass
 
 
 def test_factory_adapts_only_the_returned_router():
@@ -152,6 +178,7 @@ def test_factory_composes_custom_routed_experts_with_ascend_contract():
     original_factory = MagicMock(return_value=runner)
 
     with (
+        patch.dict(op_registry_oot, {"RoutedExperts": AscendRoutedExperts}, clear=True),
         patch.object(patch_fused_moe, "_original_FusedMoE", original_factory),
     ):
         result = patch_fused_moe._ascend_FusedMoE(
@@ -161,6 +188,8 @@ def test_factory_composes_custom_routed_experts_with_ascend_contract():
             n_shared_experts=2,
             routed_experts_cls=_CustomRoutedExperts,
         )
+        adapted_cls_cached = patch_fused_moe._adapt_routed_experts_cls(_CustomRoutedExperts)
+        ascend_cls_passthrough = patch_fused_moe._adapt_routed_experts_cls(AscendRoutedExperts)
 
     assert result is runner
     kwargs = original_factory.call_args.kwargs
@@ -174,8 +203,8 @@ def test_factory_composes_custom_routed_experts_with_ascend_contract():
     assert adapted_cls.__init__ is AscendRoutedExperts.__init__
     assert adapted_cls.weight_loader is _CustomRoutedExperts.weight_loader
     assert kwargs["routed_experts_args"]["n_shared_experts"] == 2
-    assert patch_fused_moe._adapt_routed_experts_cls(_CustomRoutedExperts) is adapted_cls
-    assert patch_fused_moe._adapt_routed_experts_cls(AscendRoutedExperts) is AscendRoutedExperts
+    assert adapted_cls_cached is adapted_cls
+    assert ascend_cls_passthrough is AscendRoutedExperts
 
 
 @pytest.mark.parametrize("scale_output", [False, True])
@@ -266,8 +295,10 @@ def test_ling_routed_experts_use_swiglustep_only_for_a_configured_limit():
         ({}, RoutedExperts, False, None),
         ({}, _CustomRoutedExperts, False, None),
         ({}, _CustomInitRoutedExperts, False, None),
+        ({}, _ExplicitNonAscendRoutedExperts, False, None),
         ({}, AscendRoutedExperts, True, None),
         ({}, _ClosedAscendSubclass, False, None),
+        ({}, _PosOnlyAscendSubclass, False, None),
         ({"RoutedExperts": AscendRoutedExperts}, None, True, None),
         ({"RoutedExperts": AscendRoutedExperts}, RoutedExperts, True, None),
         ({"RoutedExperts": AscendRoutedExperts}, _CustomRoutedExperts, True, AscendRoutedExperts),
@@ -275,6 +306,18 @@ def test_ling_routed_experts_use_swiglustep_only_for_a_configured_limit():
         ({"RoutedExperts": _AscendRoutedExperts310Stub}, None, True, None),
         ({"RoutedExperts": _AscendRoutedExperts310Stub}, AscendRoutedExperts, True, None),
         ({"RoutedExperts": _AscendRoutedExperts310Stub}, _CustomRoutedExperts, True, _AscendRoutedExperts310Stub),
+        (
+            {"RoutedExperts": AscendRoutedExperts, "_OwnOotRoutedExperts": _OwnOotAscendImpl},
+            _OwnOotRoutedExperts,
+            True,
+            None,
+        ),
+        (
+            {"RoutedExperts": AscendRoutedExperts, "_OwnOotRoutedExperts": _OwnOotNonAscendImpl},
+            _OwnOotRoutedExperts,
+            False,
+            None,
+        ),
     ],
 )
 def test_factory_forwards_n_shared_experts_only_when_supported(
@@ -312,6 +355,35 @@ def test_factory_forwards_n_shared_experts_only_when_supported(
         assert kwargs["routed_experts_cls"] is routed_experts_cls
 
 
+def test_factory_preserves_routed_experts_args_when_top_level_n_shared_experts_is_none():
+    router = _Router()
+    original_factory = MagicMock(return_value=SimpleNamespace(router=router))
+
+    with (
+        patch.dict(op_registry_oot, {"RoutedExperts": AscendRoutedExperts}, clear=True),
+        patch.object(patch_fused_moe, "_original_FusedMoE", original_factory),
+    ):
+        patch_fused_moe._ascend_FusedMoE(
+            num_experts=8,
+            top_k=2,
+            router=router,
+            routed_experts_args={"n_shared_experts": 2},
+        )
+        preserved = original_factory.call_args.kwargs["routed_experts_args"]["n_shared_experts"]
+
+        patch_fused_moe._ascend_FusedMoE(
+            num_experts=8,
+            top_k=2,
+            router=router,
+            n_shared_experts=0,
+            routed_experts_args={"n_shared_experts": 2},
+        )
+        overridden_zero = original_factory.call_args.kwargs["routed_experts_args"]["n_shared_experts"]
+
+    assert preserved == 2
+    assert overridden_zero == 0
+
+
 def test_factory_constructs_upstream_moe_runner_when_oot_unregistered():
     vllm_config = VllmConfig()
     shared_experts = torch.nn.Linear(16, 16, bias=False)
@@ -338,3 +410,61 @@ def test_factory_constructs_upstream_moe_runner_when_oot_unregistered():
     assert type(runner) is MoERunner
     assert type(runner.routed_experts) is RoutedExperts
     assert runner.routed_scale_mode is RoutedScaleMode.OUTPUT
+
+
+@pytest.mark.parametrize("n_shared_experts", [None, 2])
+def test_factory_real_dispatch_with_ascend_oot_and_expert_substitution(n_shared_experts):
+    base_vllm_config = VllmConfig()
+    # Provide both v0.35.0 (`approximate_experts`) and main (`moe_sparsity_config`)
+    # metadata so real `make_expert_substitution` triggers on both vLLM lanes.
+    sub_hf_config = SimpleNamespace(
+        approximate_experts={"0": [1]},
+        quantization_config={
+            "moe_sparsity_config": {"method": "novice", "num_experts": [3]},
+        },
+    )
+    sub_vllm_config = VllmConfig()
+    sub_vllm_config.model_config = SimpleNamespace(
+        dtype=torch.float16,
+        hf_config=sub_hf_config,
+        hf_text_config=sub_hf_config,
+    )
+
+    init_ascend_config(base_vllm_config)
+    try:
+        with patch.dict(op_registry_oot, {"RoutedExperts": AscendRoutedExperts}, clear=True):
+            with set_current_vllm_config(base_vllm_config):
+                default_runner = patch_fused_moe._ascend_FusedMoE(
+                    num_experts=4,
+                    top_k=2,
+                    hidden_size=16,
+                    intermediate_size=32,
+                    params_dtype=torch.float16,
+                    tp_size=1,
+                    dp_size=1,
+                    pcp_size=1,
+                    n_shared_experts=2,
+                )
+
+            with (
+                set_current_vllm_config(sub_vllm_config),
+                patch.object(UnquantizedFusedMoEMethod, "is_monolithic", False),
+            ):
+                substituted_runner = patch_fused_moe._ascend_FusedMoE(
+                    num_experts=4,
+                    top_k=2,
+                    hidden_size=16,
+                    intermediate_size=32,
+                    params_dtype=torch.float16,
+                    tp_size=1,
+                    dp_size=1,
+                    pcp_size=1,
+                    prefix="model.layers.0.mlp.experts",
+                    n_shared_experts=n_shared_experts,
+                )
+    finally:
+        clear_ascend_config()
+
+    assert type(default_runner.routed_experts) is AscendRoutedExperts
+    assert default_runner.routed_experts.n_shared_experts == 2
+    assert type(substituted_runner.routed_experts) is SubstitutedRoutedExperts
