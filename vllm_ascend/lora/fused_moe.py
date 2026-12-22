@@ -232,9 +232,7 @@ def _recover_ep_allgather_rows(lora_context, expanded_row_idx, topk_ids):
     ):
         raise ValueError("AllGather EP LoRA with DP > 1 requires cross-DP adapter coordination and gathered slots.")
     if slots is None:
-        slots = lora_context.punica_wrapper.token_lora_indices[:num_tokens]
-        if slots.numel() < num_tokens:
-            slots = torch.nn.functional.pad(slots, (0, num_tokens - slots.numel()), value=-1)
+        slots = local_token_slots(lora_context, num_tokens)
     elif slots.numel() != num_tokens:
         raise ValueError("AllGather EP LoRA requires one adapter slot per gathered token.")
 
@@ -362,6 +360,7 @@ def moe_lora_apply_w2(lora_context, *, down_out, silu_out, lora_routing):
     # EP rank may receive 0 dispatched tokens; skip LoRA to avoid NPU
     # kernel crashes with empty tensors.
     if expert_per_row.numel() == 0:
+        reset_lora_indices(lora_context)
         return
     lora_context.punica_wrapper.add_lora_fused_moe(
         y=down_out,

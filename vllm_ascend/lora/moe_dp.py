@@ -36,7 +36,7 @@ def lora_ids_to_slots(adapter_ids: torch.Tensor, slot_ids: torch.Tensor | None) 
     if slot_ids is None:
         return adapter_ids
     # A fixed max_loras dimension keeps this usable during graph replay.
-    matches = (adapter_ids.unsqueeze(-1) == slot_ids) & (adapter_ids.unsqueeze(-1) >= 0)
+    matches = (adapter_ids.unsqueeze(-1) == slot_ids) & (adapter_ids.unsqueeze(-1) > 0)
     return torch.where(matches.any(dim=-1), matches.to(torch.long).argmax(dim=-1), -1)
 
 
@@ -113,6 +113,7 @@ class MoELoRACoordinator:
         self.cpu_group = cpu_group
         self._active_union: dict[int, LoRARequest] | None = None
         self.slot_ids = torch.full((self.model_manager.lora_slots,), -1, dtype=torch.long, device=worker_manager.device)
+        self._last_slot_ids: tuple[int | None, ...] | None = None
         for wrapper in wrappers:
             wrapper.moe_lora_slot_ids = self.slot_ids
 
@@ -122,11 +123,23 @@ class MoELoRACoordinator:
         return values
 
     def _required_adapters(self, requests: Iterable[LoRARequest]) -> dict[int, LoRARequest]:
-        gathered = self._gather(_request_metadata(requests))
-        if any(metadata is None for metadata in gathered):
+        local = _request_metadata(requests)
+        error = None
+        if local == {}:
+            # A base-only step has no activation barrier. Report refresh errors
+            # in the request collective so peers cannot enter MoE alone.
+            try:
+                self._refresh_slot_ids()
+            except Exception as exc:
+                error = f"{type(exc).__name__}: {exc}"
+        gathered = self._gather((local, error))
+        errors = [failure for _, failure in gathered if failure is not None]
+        if errors:
+            raise RuntimeError(f"Cross-DP MoE LoRA slot refresh failed on peer ranks: {errors}")
+        if any(metadata is None for metadata, _ in gathered):
             raise NotImplementedError(_TENSOR_REQUEST_ERROR)
         by_id: dict[int, LoRARequest] = {}
-        for metadata in gathered:
+        for metadata, _ in gathered:
             for identity, reload_requested in metadata.items():
                 name, adapter_id, path, is_3d = identity
                 previous = by_id.get(adapter_id)
@@ -151,6 +164,10 @@ class MoELoRACoordinator:
     def synchronize(self, requests: Iterable[LoRARequest]) -> None:
         self._active_union = None
         by_id = self._required_adapters(requests)
+        if not by_id:
+            # All ranks agreed no adapters are needed. Keep mapping guards active.
+            self._active_union = by_id
+            return
         error = None
         try:
             self.worker_manager.set_active_adapters(set(by_id.values()), None)
@@ -191,8 +208,16 @@ class MoELoRACoordinator:
             self._refresh_slot_ids()
 
     def _refresh_slot_ids(self) -> None:
-        ids = [adapter_id if adapter_id is not None else -1 for adapter_id in self.model_manager.lora_index_to_id]
+        # The manager mutates its list in place. Snapshot CPU metadata without
+        # reading the device buffer, whose address must stay fixed for replay.
+        slots = tuple(self.model_manager.lora_index_to_id)
+        if len(slots) != self.slot_ids.numel():
+            raise RuntimeError(f"Expected LoRA slot table length {self.slot_ids.numel()}, got {len(slots)}.")
+        if slots == self._last_slot_ids:
+            return
+        ids = [adapter_id if adapter_id is not None else -1 for adapter_id in slots]
         self.slot_ids.copy_(torch.tensor(ids, dtype=torch.long, device="cpu"))
+        self._last_slot_ids = slots
 
 
 class CoordinatedLoRAManager:

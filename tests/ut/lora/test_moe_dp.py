@@ -56,6 +56,8 @@ def test_slot_translation_preserves_padding_and_worker_local_layout():
     adapter_ids = lora_slots_to_ids(torch.tensor([0, -1, 1, 0]), sender_slots)
     torch.testing.assert_close(adapter_ids, torch.tensor([11, -1, 22, 11]))
     torch.testing.assert_close(lora_ids_to_slots(adapter_ids, receiver_slots), torch.tensor([2, -1, 0, 2]))
+    # A zero global ID always means base, even if the slot table contains zero.
+    assert lora_ids_to_slots(torch.tensor([0, 11]), torch.tensor([11, 0])).tolist() == [-1, 0]
     assert lora_ids_to_slots(torch.empty(0, dtype=torch.long), receiver_slots).numel() == 0
 
 
@@ -133,6 +135,55 @@ def test_same_id_requires_matching_adapter_identity(name, path, is_3d):
         coordinator.synchronize(requests)
 
 
+def test_slot_refresh_copies_only_changed_layouts_and_retries_failed_copies():
+    manager = ExpertAdapterManager(0)
+    coordinator = MoELoRACoordinator(manager, [], None)
+    slots = manager._adapter_manager.lora_index_to_id
+    buffer = coordinator.slot_ids
+    with patch.object(buffer, "copy_", wraps=buffer.copy_) as copy:
+        coordinator._refresh_slot_ids()
+        coordinator._refresh_slot_ids()
+        assert copy.call_count == 1
+        assert buffer.tolist() == [11, -1]
+        slots[:] = [None, 22]
+        copy.side_effect = RuntimeError("copy failed")
+        with pytest.raises(RuntimeError, match="copy failed"):
+            coordinator._refresh_slot_ids()
+        copy.side_effect = None
+        coordinator._refresh_slot_ids()
+        assert copy.call_count == 3
+        assert buffer.tolist() == [-1, 22]
+        assert coordinator.slot_ids is buffer
+
+
+def _check_base_only_step(rank, coordinator, manager):
+    slots = manager._adapter_manager.lora_index_to_id
+    with (
+        patch.object(coordinator, "_gather", wraps=coordinator._gather) as gather,
+        patch.object(manager, "set_active_adapters", wraps=manager.set_active_adapters) as activate,
+    ):
+        # A length-one table would otherwise broadcast into both device slots.
+        if rank == 0:
+            slots.pop()
+        with pytest.raises(RuntimeError, match="slot table length"):
+            coordinator.synchronize([])
+        assert gather.call_count == 1
+        if rank == 0:
+            slots.append(None)
+        slots[:] = [None, None]
+        gather.reset_mock()
+        coordinator.synchronize([])
+        assert coordinator.slot_ids.tolist() == [-1, -1]
+        assert gather.call_count == 1
+        activate.assert_not_called()
+        with (
+            pytest.raises(ValueError, match="synchronized MoE adapters"),
+            coordinator.requests_for_local_mapping({LoRARequest("A", 11, "/a")}),
+        ):
+            pytest.fail("An empty union must still guard local mappings")
+        coordinator.finish_step()
+
+
 def _check_request_metadata(rank, coordinator, manager):
     tensor_request = _TensorLoRARequest("A", 11, "/a", _lora_tensors={"weight": torch.ones(2)}, _peft_config={"r": 1})
     # One rank rejects a worker-local request while its peer has no requests.
@@ -143,7 +194,7 @@ def _check_request_metadata(rank, coordinator, manager):
     ):
         with pytest.raises(NotImplementedError, match="_TensorLoRARequest"):
             coordinator.synchronize([tensor_request] if rank == 0 else [])
-        gather.assert_called_once_with(None if rank == 0 else {})
+        gather.assert_called_once_with((None if rank == 0 else {}, None))
         activate.assert_not_called()
 
         # Same checkpoint, different serving metadata and reload policy. Both
@@ -206,6 +257,7 @@ def _dp_worker(rank, init_method):
             manager.expert_delta(recovered, torch.ones(2)), torch.tensor([33.0, 0.0]) * (rank + 1)
         )
 
+        _check_base_only_step(rank, coordinator, manager)
         _check_request_metadata(rank, coordinator, manager)
 
         # The union capacity, rather than only the local request count, matters.

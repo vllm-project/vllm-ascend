@@ -221,13 +221,17 @@ def test_moe_lora_apply_uses_adapter_enabled() -> None:
 
 def test_moe_lora_apply_skips_empty_ep_rank() -> None:
     punica_wrapper = Mock()
-    context = SimpleNamespace(punica_wrapper=punica_wrapper)
+    context = SimpleNamespace(
+        punica_wrapper=punica_wrapper, exchanged_lora_indices=torch.empty(0), split_lora_indices=torch.tensor([1])
+    )
     empty = (torch.tensor([], dtype=torch.long), torch.tensor([], dtype=torch.long))
 
     moe_lora_apply_w13(context, gate_up_out="g", hidden_states="h", lora_routing=empty)
     moe_lora_apply_w2(context, down_out="d", silu_out="s", lora_routing=empty)
 
     punica_wrapper.add_lora_fused_moe.assert_not_called()
+    assert not hasattr(context, "exchanged_lora_indices")
+    assert not hasattr(context, "split_lora_indices")
 
 
 def test_allgather_routing_preserves_multi_adapter_and_base_mapping() -> None:
@@ -246,7 +250,7 @@ def test_allgather_routing_preserves_multi_adapter_and_base_mapping() -> None:
 
 
 def test_allgather_ep_replay_masks_stale_slots() -> None:
-    wrapper = SimpleNamespace(token_lora_indices=torch.tensor([1, 0]))
+    wrapper = SimpleNamespace(moe_token_slots=torch.tensor([1, 0]))
     ctx = SimpleNamespace(use_ep=True, top_k=1, ep_rank=1, local_num_experts=2, dp_size=1, punica_wrapper=wrapper)
     padding = torch.tensor([False, False])
     rows = torch.tensor([1, 0])
@@ -262,7 +266,7 @@ def test_allgather_ep_replay_masks_stale_slots() -> None:
         padding[1] = True
         _, slots = _recover_moe_lora_routing_allgather(ctx, rows, experts)
         assert slots.tolist() == [-1, 1]
-        assert wrapper.token_lora_indices.tolist() == [1, 0]
+        assert wrapper.moe_token_slots.tolist() == [1, 0]
 
 
 def test_allgather_ep_lora_skips_all_remote_routes() -> None:
@@ -272,7 +276,7 @@ def test_allgather_ep_lora_skips_all_remote_routes() -> None:
         ep_rank=1,
         local_num_experts=2,
         dp_size=1,
-        punica_wrapper=SimpleNamespace(token_lora_indices=torch.tensor([1, 0])),
+        punica_wrapper=SimpleNamespace(moe_token_slots=torch.tensor([1, 0])),
     )
     experts, slots = _recover_moe_lora_routing_allgather(
         context, torch.tensor([-1, -1, 0, 1]), torch.tensor([[0, 1], [1, 4]])
@@ -291,9 +295,7 @@ def test_allgather_ep_rank_local_routing(dp_size: int) -> None:
     )
     ctx.top_k = 2
     ctx.local_num_experts = 2
-    ctx.punica_wrapper = Mock(
-        spec_set=PunicaWrapperNPU, token_lora_indices=torch.tensor([1, 0] if dp_size == 1 else [1])
-    )
+    ctx.punica_wrapper = Mock(spec_set=PunicaWrapperNPU, moe_token_slots=torch.tensor([1, 0] if dp_size == 1 else [1]))
     rows = torch.tensor([1, -1, 0, -1])
     routes = torch.tensor([[3, 0], [2, 1]], dtype=torch.int32)
     if dp_size > 1:

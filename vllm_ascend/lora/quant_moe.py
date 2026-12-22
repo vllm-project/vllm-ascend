@@ -36,6 +36,7 @@ from vllm_ascend.lora.fused_moe import (
     _recover_moe_lora_routing_allgather,
     moe_lora_apply_w2,
     moe_lora_apply_w13,
+    reset_lora_indices,
 )
 from vllm_ascend.quantization.quant_type import QuantType
 
@@ -185,6 +186,7 @@ def _apply_dynamic_int8_moe_lora(
         # An EP rank may receive no routed tokens. Keep participating in the
         # surrounding AlltoAll collectives, but avoid empty-tensor NPU kernels.
         # Shared activation still needs a milestone for this empty GMM2 stage.
+        reset_lora_indices(lora_context)
         return hidden_states, torch.npu.current_stream().record_event()
 
     from vllm_ascend.device.device_op import DeviceOperator

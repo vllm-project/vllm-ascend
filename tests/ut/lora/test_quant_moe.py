@@ -200,7 +200,9 @@ def test_dynamic_int8_all2all_lora_handles_empty_ep_rank() -> None:
         group_list=torch.zeros(2, dtype=torch.int64),
         expanded_row_idx=None,
         topk_ids=None,
-        lora_context=SimpleNamespace(use_ep=True),
+        lora_context=SimpleNamespace(
+            use_ep=True, exchanged_lora_indices=torch.empty(0), permuted_lora_indices=torch.tensor([1])
+        ),
     )
     event = object()
     stream = SimpleNamespace(record_event=Mock(return_value=event))
@@ -215,6 +217,8 @@ def test_dynamic_int8_all2all_lora_handles_empty_ep_rank() -> None:
 
     assert output is mlp_input.hidden_states
     assert output_event is event
+    assert not hasattr(mlp_input.lora_context, "exchanged_lora_indices")
+    assert not hasattr(mlp_input.lora_context, "permuted_lora_indices")
     stream.record_event.assert_called_once_with()
     dynamic_quant.assert_not_called()
 
@@ -252,7 +256,9 @@ def test_duplicate_quant_moe_lora_registration_is_rejected() -> None:
 
 
 def test_validate_skips_when_backend_has_no_activation_check() -> None:
-    impl = QuantMoELoRAImpl(apply=lambda *_args, **_kwargs: None, validate_activation_input=None)
+    impl = QuantMoELoRAImpl(
+        apply=Mock(side_effect=AssertionError("validation must not run the MLP")), validate_activation_input=None
+    )
     with patch(f"{QUANT_MOE}._get_quant_moe_lora_impl", return_value=impl):
         validate_quant_moe_lora_activation_input(
             quant_type=QuantType.W8A8,
