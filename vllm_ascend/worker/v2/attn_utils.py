@@ -432,6 +432,9 @@ def build_attn_metadata(
     packed_slot_groups: list[PackedSlotGroup] | None = (
         [] if full_graph_mode and pcp_context is None and not for_cudagraph_capture else None
     )
+    native_slot_groups: list[PackedSlotGroup] | None = (
+        [] if full_graph_mode and pcp_context is None and not pcp_partitioned and not for_cudagraph_capture else None
+    )
     # TODO(vllm-project/vllm#74277): Revisit/drop local active_seq_lens and
     # slot_mapping_rows handling once vllm-ascend aligns with upstream build_attn_metadata.
     active_seq_lens = seq_lens if seq_lens.shape[0] == num_reqs else seq_lens[:num_reqs]
@@ -611,6 +614,7 @@ def build_attn_metadata(
                     if pcp_context is None and not for_cudagraph_capture
                     else None,
                     packed_slot_groups=packed_slot_groups,
+                    native_slot_groups=native_slot_groups,
                     v41_prefill_override=v41_prefill_override,
                     v41_smla_override=smla_override,
                     # Upstream capture prepares metadata with runtime mode
@@ -645,10 +649,13 @@ def build_attn_metadata(
                     attn_metadata[layer_name] = metadata
     # Builders queue compatible SWA groups so one launch can refresh their persistent
     # row buffers before graph replay. Capture builds each group with explicit tensor arguments.
-    if packed_slot_groups:
+    if packed_slot_groups or native_slot_groups:
         from vllm_ascend.ops.triton.packed_cache_slot_mapping import flush_packed_cache_slot_mappings
 
-        flush_packed_cache_slot_mappings(packed_slot_groups)
+        if packed_slot_groups:
+            flush_packed_cache_slot_mappings(packed_slot_groups)
+        if native_slot_groups:
+            flush_packed_cache_slot_mappings(native_slot_groups)
     if flashmla_swa_groups:
         from vllm_ascend.models.deepseek_v41.flashmla_kv.batch_swa import flush_swa_groups
 
