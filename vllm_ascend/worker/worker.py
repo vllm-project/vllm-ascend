@@ -50,6 +50,7 @@ from vllm.distributed.kv_transfer import (
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorHandshakeMetadata
 from vllm.distributed.parallel_state import Handle, get_pp_group, get_tp_group, get_world_group
 from vllm.logger import logger
+from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.utils.gc_utils import freeze_gc_heap
@@ -124,7 +125,7 @@ from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 from vllm_ascend.patch.worker.patch_async_output import AscendAsyncOutput
 from vllm_ascend.platform import NPUPlatform, _force_fx_aot_cache
 from vllm_ascend.profiler.torch_npu_profiler import TorchNPUProfilerWrapper
-from vllm_ascend.quantization.weight_reload import validate_quantized_weight_reload
+from vllm_ascend.quantization.method_adapters import validate_quantized_weight_reload
 from vllm_ascend.utils import (
     check_ascend_device_type,
     enable_custom_op,
@@ -508,8 +509,6 @@ class NPUWorker(GPUWorker):
         # lifecycle). This vLLM does not call validate_weight_reload() from
         # start_reload()/_start_weight_update(), so the worker runs it here before
         # the engine starts the update.
-        from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
-
         model = self.get_draft_model() if is_draft else self.get_model()
         if model is not None:
             validate_quantized_weight_reload(model, self.model_config, is_draft=is_draft)
