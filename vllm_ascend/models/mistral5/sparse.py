@@ -8,6 +8,7 @@ from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.layernorm import LayerNorm
 from vllm.model_executor.layers.linear import MergedColumnParallelLinear, ReplicatedLinear
+from vllm.utils.math_utils import cdiv
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
@@ -62,47 +63,43 @@ class NanoSparseAttention(Attention):
     binds_materialized_kv_cache = True
 
     def bind_kv_cache(self, kv_cache):
-        if len(kv_cache) == 1:
-            (page,) = kv_cache
-            if (
-                page.ndim != 3
-                or page.shape[-1] != _PAGE_WIDTH
-                or page.shape[1] <= 0
-                or page.shape[1] % _KV_SUBBLOCKS
-                or page.dtype != torch.bfloat16
-                or not page.is_contiguous()
-            ):
-                raise ValueError("Nano sparse MQA requires contiguous BF16 [pages, block, 640] cache storage")
-            return super().bind_kv_cache(kv_cache)
-        if len(kv_cache) != 2:
-            raise ValueError("Nano sparse MQA requires either one packed page or adjacent KV and index views")
-        kv, index = kv_cache
-        if kv.ndim != 4 or index.ndim != 4:
-            raise ValueError("Nano requires adjacent four-dimensional KV and index views")
-        pages, block = kv.shape[0], kv.shape[1] * kv.shape[2]
-        # The legacy hybrid runner returns strided views into [KV | index].
-        # Refuse split storage or gaps instead of copying a live cache.
+        if len(kv_cache) == 2:
+            kv_cache = (self._join_cache_views(*kv_cache),)
+        if len(kv_cache) != 1:
+            raise ValueError("Nano sparse MQA expects a packed cache or adjacent KV and index views")
+        (page,) = kv_cache
         if (
-            block <= 0
-            or block % _KV_SUBBLOCKS
-            or kv.shape[-1] != _KV_WIDTH
-            or index.shape[-1] != _INDEX_WIDTH
-            or kv.shape[:-1] != index.shape[:-1]
+            page.ndim != 3
+            or page.shape[-1] != _PAGE_WIDTH
+            or not page.is_contiguous()
+            or page.dtype != torch.bfloat16
+            or page.size(1) <= 0
+            or page.size(1) % _KV_SUBBLOCKS
+        ):
+            raise ValueError("Nano sparse MQA requires contiguous BF16 [pages, block, 640] cache storage")
+        super().bind_kv_cache(kv_cache)
+
+    @staticmethod
+    def _join_cache_views(kv: torch.Tensor, index: torch.Tensor) -> torch.Tensor:
+        # Legacy allocation exposes adjacent [KV | index] views into one page.
+        if kv.ndim != 4 or kv.shape[:-1] != index.shape[:-1]:
+            raise ValueError("Nano requires adjacent four-dimensional KV and index views")
+        pages, groups, tokens, _ = kv.shape
+        block = groups * tokens
+        stride = block * _PAGE_WIDTH
+        if (
+            kv.device != index.device
             or kv.dtype != torch.bfloat16
             or index.dtype != kv.dtype
-            or kv.device != index.device
-            or kv.stride(0) != block * _PAGE_WIDTH
-            or index.stride(0) != kv.stride(0)
-            or kv.stride()[1:] != (kv.shape[2] * _KV_WIDTH, _KV_WIDTH, 1)
-            or index.stride()[1:] != (index.shape[2] * _INDEX_WIDTH, _INDEX_WIDTH, 1)
-            or index.data_ptr() != kv.data_ptr() + block * _KV_WIDTH * kv.element_size()
-            or index.untyped_storage().data_ptr() != kv.untyped_storage().data_ptr()
-        ):
-            raise ValueError(
-                f"Nano requires adjacent packed pages, got {kv.shape} {kv.stride()} and {index.shape} {index.stride()}"
+            or kv.untyped_storage().data_ptr() != index.untyped_storage().data_ptr()
+            or index.storage_offset() - kv.storage_offset() != block * _KV_WIDTH
+            or any(
+                view.size(-1) != width or view.stride() != (stride, tokens * width, width, 1)
+                for view, width in ((kv, _KV_WIDTH), (index, _INDEX_WIDTH))
             )
-        page = kv.as_strided((pages, block, _PAGE_WIDTH), (block * _PAGE_WIDTH, _PAGE_WIDTH, 1))
-        super().bind_kv_cache((page,))
+        ):
+            raise ValueError("Nano requires adjacent packed KV and index pages")
+        return kv.as_strided((pages, block, _PAGE_WIDTH), (stride, _PAGE_WIDTH, 1))
 
 
 class NanoIndexer(nn.Module):
@@ -186,22 +183,19 @@ def sparse_mqa(layer, indexer, x, q, k, v):
 
     iq, ik, w = indexer(x)
     metadata = get_forward_context().attn_metadata
-    if metadata is None:
+    meta = None if metadata is None else metadata[layer.layer_name]
+    n = len(q) if meta is None else meta.num_actual_tokens
+    if not n:
+        return torch.zeros_like(q)
+    if meta is None:
         # Exercise both operators without touching the live cache.
-        n = len(q)
-        if not n:
-            return torch.zeros_like(q)
         block = 128
-        pages = (n + block - 1) // block
+        pages = cdiv(n, block)
         cache = q.new_zeros(pages, block, _PAGE_WIDTH)
         table = torch.arange(pages, device=q.device, dtype=torch.int32)[None]
         slots = torch.arange(n, device=q.device, dtype=torch.int32)
         cu_q = lens = torch.full((1,), n, device=q.device, dtype=torch.int32)
     else:
-        meta = metadata[layer.layer_name]
-        n = meta.num_actual_tokens
-        if not n:
-            return torch.zeros_like(q)
         (cache,) = layer.kv_cache
         block = cache.size(1)
         slots = meta.slot_mapping[:n]
