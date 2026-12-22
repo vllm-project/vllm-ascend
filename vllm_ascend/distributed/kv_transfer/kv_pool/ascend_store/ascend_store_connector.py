@@ -195,7 +195,6 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
             raise ValueError("consumer_is_to_put has been replaced by save_decode_cache")
         if "consumer_is_to_load" in extra_config:
             raise ValueError("consumer_is_to_load has been replaced by enable_lookup")
-        capacity_only = is_capacity_only(vllm_config)
         self.shared_pool_enabled = "store_tp_size" in extra_config
         if self.shared_pool_enabled:
             # Import only for the opt-in format; legacy paths do not acquire a
@@ -259,6 +258,7 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         # align pre-copy is deferred behind this connector's layerwise loads.
         self._mamba_state: Any = None
         self._loaded_layer: int | None = None
+        capacity_only = is_capacity_only(vllm_config)
         self.requires_mamba_state_copy_after_layer_load = not capacity_only and self.use_layerwise
         # Opt in only for synchronous bulk loads, not background retrieval.
         self.requires_mamba_state_copy_after_load = (
