@@ -56,6 +56,7 @@ def _make_vllm_config(
     parallel_config = SimpleNamespace(
         enable_expert_parallel=enable_expert_parallel,
         world_size_across_dp=world_size,
+        distributed_executor_backend=None,
         pipeline_parallel_size=pipeline_parallel_size,
         tensor_parallel_size=tensor_parallel_size,
         prefill_context_parallel_size=1,
@@ -508,7 +509,7 @@ def test_select_moe_comm_method_a3_enable_fused_mc2_mode_1(
         enable_fused_mc2=1,
     )
 
-    vllm_config = _make_vllm_config(quant_type="w4a8")
+    vllm_config = _make_vllm_config(world_size=ep_world_size, quant_type="w4a8")
 
     assert afc.select_moe_comm_method(num_tokens, vllm_config) == expected
 

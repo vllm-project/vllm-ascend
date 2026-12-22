@@ -43,13 +43,13 @@ from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.utils import record_function_or_nullcontext
 
-from vllm_ascend.ascend_forward_context import prefill_mc2_token_capacity
+from vllm_ascend.ascend_forward_context import prefill_mc2_token_capacity, use_cann_megamoe
 from vllm_ascend.core.dyntra_lb_scheduler import (
     DyntraLBPolicyMixin,
     print_scheduler_summary,
 )
 from vllm_ascend.core.scheduler_output import make_cached_request_data, take_step_cache_operations
-from vllm_ascend.utils import get_ascend_config, is_moe_model, vllm_version_is
+from vllm_ascend.utils import get_ascend_config, is_decoder_append_prefill_scheduler, is_moe_model, vllm_version_is
 
 
 @dataclass
@@ -621,10 +621,18 @@ class RecomputeScheduler(Scheduler):
             and self.vllm_config.parallel_config.data_parallel_size > 1
             and is_moe_model(self.vllm_config)
             and get_ascend_config().scheduler_config.recompute_scheduler_enable
+            and not getattr(get_ascend_config().scheduler_config, "decoder_append_prefill_enable", False)
+            and not is_decoder_append_prefill_scheduler(getattr(self.scheduler_config, "scheduler_cls", None))
         )
+        # The capacity gate mirrors the worker-side capacity sizing
+        # (set_mc2_tokens_capacity: use_scheduler_capacity =
+        # enable_prefill_mc2 or use_mega_moe). MegaMoe sizes its symmetric
+        # buffer to the scheduler capacity and fails hard (no AllToAll
+        # fallback) when a batch exceeds it, so the guard must use the same
+        # value to decide which local-prefill chunks are safe to admit.
         prefill_mc2_capacity = (
             prefill_mc2_token_capacity(self.vllm_config, self.max_num_running_reqs)
-            if reject_local_prefill and get_ascend_config().enable_prefill_mc2
+            if reject_local_prefill and (get_ascend_config().enable_prefill_mc2 or use_cann_megamoe(self.vllm_config))
             else None
         )
         # Largest local-prefill chunk a single step can hand a request: a

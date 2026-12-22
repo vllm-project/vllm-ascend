@@ -108,6 +108,27 @@ def draft_megamoe_requires_mxfp() -> bool:
     )
 
 
+def _ep_world_size_from_config(vllm_config: VllmConfig) -> int:
+    """EP group size derived from the resolved parallel configuration.
+
+    The EP group spans DP x PCP x TP ranks and never includes PP (each PP
+    stage owns different layers), so its size is a pure function of the
+    parallel topology. use_cann_megamoe() also runs in the EngineCore
+    (scheduler) process, which initializes no model-parallel groups, so the
+    size must come from the config rather than get_ep_group().
+    """
+    parallel_config = vllm_config.parallel_config
+    # external_launcher (verl-style) folds data_parallel_size into
+    # world_size; every other backend keeps world_size DP-free and exposes
+    # the DP-inclusive size through world_size_across_dp.
+    world_size = (
+        parallel_config.world_size
+        if parallel_config.distributed_executor_backend == "external_launcher"
+        else parallel_config.world_size_across_dp
+    )
+    return world_size // parallel_config.pipeline_parallel_size
+
+
 def use_cann_megamoe(vllm_config: VllmConfig) -> bool:
     if not is_mega_moe_supported():
         return False
@@ -125,7 +146,7 @@ def use_cann_megamoe(vllm_config: VllmConfig) -> bool:
         and get_ascend_config().enable_fused_mc2 == 1
         and model_is_moe(vllm_config)
         and vllm_config.parallel_config.enable_expert_parallel
-        and 1 < get_ep_group().world_size <= 64
+        and 1 < _ep_world_size_from_config(vllm_config) <= 64
         and getattr(vllm_config, "lora_config", None) is None
     )
 
