@@ -110,13 +110,15 @@ def test_forward_compilation_does_not_trigger_buffer_mutation_guard(monkeypatch,
     group = SimpleNamespace(is_first_rank=True, is_last_rank=last_rank)
     monkeypatch.setattr(patch_deepseek_v2, "get_pp_group", lambda: group)
 
-    def layer(positions, hidden, residual, scaling):
-        return hidden + 1, hidden
+    class DenseLayer:
+        use_sequence_parallel_moe = False
 
-    layer.use_sequence_parallel_moe = False
+        def __call__(self, positions, hidden, residual, scaling):
+            return hidden + 1, hidden
+
     model = SimpleNamespace(
         config=SimpleNamespace(llama_4_scaling=None),
-        layers=[layer],
+        layers=[DenseLayer()],
         start_layer=0,
         end_layer=1,
         use_sequence_parallel_moe=False,
@@ -166,8 +168,6 @@ def test_aux_relay_matches_unpartitioned_forward(monkeypatch, with_topk, boundar
         residual = torch.zeros_like(hidden) if residual is None else residual
         return hidden + 1, residual + 1
 
-    layer.use_sequence_parallel_moe = False
-
     def run(split):
         incoming = None
         for start, end in zip(split, split[1:]):
@@ -179,7 +179,7 @@ def test_aux_relay_matches_unpartitioned_forward(monkeypatch, with_topk, boundar
             model.config = SimpleNamespace(hidden_size=2)
             model.hidden_size = 2
             model.start_layer, model.end_layer = start, end
-            model.layers = [layer] * 78
+            model.layers = [Mock(side_effect=layer, use_sequence_parallel_moe=False)] * 78
             model.use_sequence_parallel_moe = False
             model.send_pp_topk_indices = with_topk
             if with_topk:
