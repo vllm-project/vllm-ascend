@@ -95,7 +95,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     allocate_kv_cache_tensors_for_sparse_kv_offload,
     reshape_kv_cache_tensors_for_sparse_kv_offload,
 )
-from vllm_ascend.models.deepseek_v41.cache_config import uses_v41_flashmla_planner
+from vllm_ascend.models.deepseek_v41.cache_config import uses_a5_block_outermost
 from vllm_ascend.models.qwen4_exp.cache_config import build_qwen4_kv_cache_layout
 from vllm_ascend.quantization.methods.kv_cache.turboquant.cache import uses_turboquant_groups
 from vllm_ascend.quantization.utils import enable_fa_quant
@@ -1741,7 +1741,10 @@ def _can_use_unified_kv_cache(
         getattr(spec, "store_on_host", False) for spec in layer_specs.values()
     ):
         return False
-    if not layout.is_block_compact or (layout.is_block_outermost and not uses_v41_flashmla_planner(vllm_config)):
+    if layout.is_block_outermost:
+        if model_type not in ("deepseek_v41", "deepseek_v41_text") or not uses_a5_block_outermost(vllm_config):
+            return False
+    if not layout.is_block_compact:
         return False
     if not all(
         _supports_kv_cache_runtime_views(group.backend, _get_layer_kv_cache_spec(group.kv_cache_spec, name))

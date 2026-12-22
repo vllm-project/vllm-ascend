@@ -261,6 +261,14 @@ vLLM Ascend revision.
 
 ### 5.1 Single-Node Colocated Deployment {: #51-single-node-colocated-deployment }
 
+On Ascend 950, use `--block-size 128` with `PP=PCP=DCP=1` and HiSparse
+disabled for the block-outermost KV cache. With native MLA, export
+`VLLM_KV_CACHE_LAYOUT=BLHNC` before starting the server to opt in.
+`--attention-backend FLASHMLA_MEGA_ATTN_DSV41` selects this layout
+automatically. Both paths use vLLM placement with 128-token main and
+indexer pages and 32-token sliding-window pages. The attention window
+remains 128 tokens.
+
 === "950DT products"
 
     This example uses DP8/TP1/EP8 on one eight-NPU server. Set `MODEL_PATH`

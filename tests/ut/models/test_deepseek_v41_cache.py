@@ -504,14 +504,15 @@ def test_v41_planner_keeps_ascend_groups_outside_a5_flashmla(runtime, monkeypatc
     runtime.attention_config.backend = AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41 if flashmla else None
     monkeypatch.setattr("vllm_ascend.models.deepseek_v41.cache_config.uses_a5_packed_cache", lambda: packed)
     specs = collect_specs(runtime)
-    inputs = specs if vllm_version_is("0.34.0") else make_layer_cache_configs(specs)
+    inputs = make_layer_cache_configs(specs)
     groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, inputs, resolve_dcp_interleave=False)
     assert [list(get_group_layer_layouts(g)) for g in groups] == [
         list(g.kv_cache_specs) for g in group_cache_specs(specs)
     ]
 
 
-def test_flashmla_uses_upstream_cache_plan(runtime, monkeypatch):
+@pytest.mark.parametrize("flashmla", [False, True])
+def test_a5_uses_upstream_cache_plan(runtime, monkeypatch, flashmla):
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
     from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder
     from vllm.v1.kv_cache_layout import KVCacheLayout
@@ -519,25 +520,38 @@ def test_flashmla_uses_upstream_cache_plan(runtime, monkeypatch):
     from vllm_ascend.attention.dsa_v41_flashmla_metadata import FlashMLASWABackend
     from vllm_ascend.worker.v2 import attn_utils
 
-    runtime.attention_config.backend = AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41
+    runtime.attention_config.backend = AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41 if flashmla else None
+    monkeypatch.setattr(vllm_envs, "VLLM_KV_CACHE_LAYOUT", None if flashmla else "BLHNC")
     runtime.model_config.supports_kv_cache_grouping = False
     runtime.cache_config.block_size = 128
-    layout = FlashMLASWABackend.supported_kv_cache_layouts()[0]
-    assert layout is KVCacheLayout.BLHNC
-    runtime.cache_config.get_resolved_kv_cache_layout = lambda: layout
+    monkeypatch.setattr(dsa_v41, "uses_a5_packed_cache", lambda: True)
+    swa_backend = FlashMLASWABackend if flashmla else dsa_v41.DeepseekV41SWABackend
+    supported = get_supported_kv_cache_layouts([swa_backend, dsa_v41.DeepseekV41IndexerBackend])
+    runtime.cache_config = CacheConfig(block_size=128)
     monkeypatch.setattr("vllm_ascend.models.deepseek_v41.cache_config.uses_a5_packed_cache", lambda: True)
 
     prefix = "model.layers.2.self_attn."
     specs = {
         prefix + "long_kv_cache": make_mla_cache_spec(
-            block_size=128, head_size=512, compress_ratio=2, use_flashmla=True
+            block_size=128, head_size=512, compress_ratio=2, use_flashmla=flashmla
         ),
         prefix + "indexer.k_cache": make_index_cache_spec(block_size=128, head_size=128, compress_ratio=2),
         prefix + "swa_cache": make_swa_cache_spec(
-            block_size=128, window_size=128, head_size=512, dtype=torch.bfloat16, cache_dtype="auto", use_flashmla=True
+            block_size=128,
+            window_size=128,
+            head_size=512,
+            dtype=torch.bfloat16,
+            cache_dtype="auto",
+            use_flashmla=flashmla,
         ),
     }
-    inputs = specs if vllm_version_is("0.34.0") else make_layer_cache_configs(specs)
+    assert specs[prefix + "swa_cache"].block_size == 32
+    c2 = [f"model.layers.{layer}.self_attn.indexer.k_cache" for layer in (2, 8, 14)]
+    for name in c2[1:]:
+        specs[name] = specs[c2[0]]
+    inputs = make_layer_cache_configs(specs)
+    layout = resolve_kv_cache_layout(runtime, [[m.name for m in supported]], inputs.values())
+    assert layout is KVCacheLayout.BLHNC
     upstream = DefaultKVCacheConfigBuilder()
     ascend = AscendKVCacheConfigBuilder()
     groups = ascend.get_kv_cache_groups(runtime, inputs, resolve_dcp_interleave=False)
@@ -560,13 +574,21 @@ def test_flashmla_uses_upstream_cache_plan(runtime, monkeypatch):
     block_sizes = [next(iter(get_group_layer_layouts(group).values())).block_size for group in groups]
     caches = attn_utils.allocate_kv_cache_main(actual, torch.device("cpu"), layout, block_sizes)
     (long_kv,) = caches[prefix + "long_kv_cache"]
-    key, scales = caches[prefix + "indexer.k_cache"]
     long_kv.zero_()
-    key.zero_()
-    scales.zero_()
-    scales[1].fill_(7)
-    assert torch.all(scales[1] == 7)
-    assert not any(t.count_nonzero() for t in (long_kv, key, scales[0], scales[2]))
+    for i, name in enumerate(c2):
+        key, scales = caches[name]
+        assert key.data_ptr() - caches[c2[0]][0].data_ptr() == i * 4352
+        assert scales.data_ptr() - key.data_ptr() == 4096
+        key.zero_()
+        scales.zero_()
+        key[1].fill_(i + 1)
+        scales[1].fill_(i + 4)
+    for i, name in enumerate(c2):
+        key, scales = caches[name]
+        assert torch.all(key[1] == i + 1)
+        assert torch.all(scales[1] == i + 4)
+        assert not any(t.count_nonzero() for t in (key[0], key[2], scales[0], scales[2]))
+    assert not long_kv.count_nonzero()
 
 
 def test_production_layout_matches_design(config, runtime):
@@ -1703,6 +1725,50 @@ def test_dspark_v41_indices_keep_capture_addresses(runtime):
     assert not torch.equal(old_indices, second.ori_sparse_indices)
     assert second.ori_sparse_indices[0, 0, 0] == 129
     assert first.ori_topk_length.tolist() == [131, 131, 131, 5]
+
+
+def test_dspark_swa_shares_logical_window_across_groups(runtime, monkeypatch):
+    runtime.speculative_config = SimpleNamespace(method="dspark", num_speculative_tokens=3)
+    runtime.cache_config.block_size = 128
+    monkeypatch.setattr(vllm_envs, "VLLM_KV_CACHE_LAYOUT", "BLHNC")
+    monkeypatch.setattr("vllm_ascend.models.deepseek_v41.cache_config.uses_a5_packed_cache", lambda: True)
+    smla = Mock(return_value=torch.zeros(dsa_v41.V41_METADATA_BUFFER_SIZE, dtype=torch.int32))
+    packed = SimpleNamespace(mixed_quant_sparse_flash_mla_metadata=smla)
+    monkeypatch.setattr(dsa_v41.DeviceOperator, "get_dsv41_packed_cache_ops", lambda: packed)
+    spec = make_swa_cache_spec(block_size=128, window_size=128, head_size=512, dtype=torch.bfloat16, cache_dtype="auto")
+    builders = [AscendDSAV41MetadataBuilder(spec, [], runtime, torch.device("cpu")) for _ in range(3)]
+    for builder in builders:
+        # CPU builders skip allocation of the A5 plan buffers.
+        builder._a5_smla_metadata = torch.empty_like(smla.return_value)
+        builder._a5_smla_length_rows = torch.empty((builder._max_tokens, 1), dtype=torch.int32)
+    indices = Mock(wraps=dsa_v41.build_dspark_swa_indices)
+    monkeypatch.setattr(dsa_v41, "build_dspark_swa_indices", indices)
+    common = _cp_common().replace(causal=False)
+    for step in range(2):
+        shared = {}
+        results = []
+        for i, builder in enumerate(builders):
+            group = common.replace(
+                block_table_tensor=common.block_table_tensor + i,
+                slot_mapping=common.slot_mapping + 32 * i,
+            )
+            results.append(builder.build(0, group, common_v41_metadata={}, common_v41_batch_metadata=shared))
+        assert indices.call_count == smla.call_count == step + 1
+        for i, req in enumerate(results):
+            assert req.ori_sparse_indices is results[0].ori_sparse_indices
+            assert req.ori_topk_length is results[0].ori_topk_length
+            assert req.smla_metadata is results[0].smla_metadata
+            assert torch.equal(req.block_table, common.block_table_tensor + i)
+            assert torch.equal(req.flat_slot_mapping, common.slot_mapping + 32 * i)
+        if step == 0:
+            captured = results[0].ori_sparse_indices
+            previous = captured.clone()
+            common = common.replace(
+                seq_lens=common.seq_lens + 256, seq_lens_cpu=common.seq_lens_cpu + 256, max_seq_len=261
+            )
+        else:
+            assert results[0].ori_sparse_indices.data_ptr() == captured.data_ptr()
+            assert not torch.equal(previous, captured)
 
 
 # --- SWA bounded replay: the read side's floor (vLLM #56227) ------------------

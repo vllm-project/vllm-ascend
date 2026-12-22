@@ -60,11 +60,21 @@ def uses_a5_packed_cache() -> bool:
     return get_current_hardware_profile().supports(HardwareCapability.DSV41_PACKED_CACHE)
 
 
-def uses_v41_flashmla_planner(vllm_config: VllmConfig) -> bool:
-    attention = getattr(vllm_config, "attention_config", None)
-    return (
-        getattr(attention, "backend", None) is AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41 and uses_a5_packed_cache()
-    )
+def uses_a5_block_outermost(config: VllmConfig) -> bool:
+    """FlashMLA uses upstream placement. Native A5 opts in explicitly."""
+    flashmla = getattr(config.attention_config, "backend", None) is AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41
+    if not (flashmla or vllm_envs.VLLM_KV_CACHE_LAYOUT == "BLHNC") or not uses_a5_packed_cache():
+        return False
+    parallel = config.parallel_config
+    if (
+        config.cache_config.block_size != 128
+        or config.attention_config.hisparse_config is not None
+        or parallel.prefill_context_parallel_size != 1
+        or parallel.decode_context_parallel_size != 1
+        or parallel.pipeline_parallel_size != 1
+    ):
+        raise ValueError("A5 V4.1 block-outermost requires main128, PP=PCP=DCP=1 and no HiSparse.")
+    return True
 
 
 def validate_topology(parallel: ParallelConfig) -> None:
@@ -119,8 +129,9 @@ def make_swa_cache_spec(
         head_size += (head_size // 32) * torch.bfloat16.itemsize
         dtype = torch.uint8
         cache_dtype = "a5_mxfp8_bf16_scale"
-        if use_flashmla:
+        if use_flashmla or vllm_envs.VLLM_KV_CACHE_LAYOUT == "BLHNC":
             block_size = 32
+        if use_flashmla:
             head_size = FLASHMLA_SWA_BYTES
             cache_dtype = "dsv41_flashmla_swa_fp8_e8m0"
     return AscendSlidingWindowMLASpec(
@@ -180,6 +191,11 @@ def make_index_cache_spec(*, block_size, head_size, compress_ratio):
         dtype=dtype,
         tokens_per_state=compress_ratio,
         model_version="deepseek_v41",
+        # Placement advances by state width between equal-spec layers. Include
+        # the packed scale plane so the next layer cannot overwrite it.
+        state_content_bytes=head_size * dtype.itemsize + scale_dim * scale_dtype.itemsize
+        if dtype == torch.uint8
+        else None,
         scale_dim=scale_dim,
         scale_dtype=scale_dtype,
     )

@@ -130,6 +130,7 @@ from .cache_config import (
     make_index_cache_spec,
     make_mla_cache_spec,
     make_swa_cache_spec,
+    uses_a5_block_outermost,
     uses_a5_packed_cache,
 )
 from .compressor import DeepseekV41Compressor
@@ -949,10 +950,7 @@ class DeepseekV41SWAAttention(nn.Module):
             dtype=kv_cache_dtype,
             prefix=f"{prefix}.swa_cache",
             cache_config=cache_config,
-            # The target's sliding window is the one bounded replay rebuilds.
-            # The draft reaches this same call through its SWA cache subclass,
-            # which rebuilds the spec without the flag, so the feature is a
-            # strict addition to the target's group.
+            # Target and DSpark preserve the same bounded replay policy.
             bounded_replay=resolve_bounded_replay(vllm_config, cache_config),
             **({"use_flashmla": True} if use_flashmla else {}),
         )
@@ -988,7 +986,8 @@ class DeepseekV41SWAAttention(nn.Module):
             window_size=self.window_size,
             compress_ratio=self.compress_ratio,
             dsa_modules=dsa_modules,
-            register_inner_attention=register_inner_attention,
+            # The cacheless nested V4 projections would veto BLHNC.
+            register_inner_attention=register_inner_attention and not uses_a5_block_outermost(vllm_config),
             cache_config=cache_config,
             quant_config=quant_config,
             # prefix=f'{prefix}.attn',
