@@ -420,8 +420,8 @@ presets:
       ports 30060 and 30050 are ready, start the Ascend proxy on port 8000.
       Set its `--host` to the same service IP to match the tutorial.
 
-  ascend_a3_w4a8c8_pd:
-    label: A3 W4A8C8 4P + DP2 Decode (one host)
+  ascend_a3_w4a8c8_pd: &w4a8c8_direct_pd
+    label: A3 W4A8C8 4P + DP2 Decode (direct Mooncake)
     description: >-
       Run four independent TP1/DP1 Prefill instances and choose one or two
       independent TP1/DP2 Decode groups on the same host.
@@ -442,7 +442,7 @@ presets:
         enable_flashcomm1: false
         multistream_overlap_shared_expert: true
         ascend_compilation_config: *direct_compilation
-    env:
+    env: &w4a8c8_pd_env
       <<: *direct_env
       ASCEND_RT_VISIBLE_DEVICES: '0,1,2,3,4,5'
       VLLM_SERVER_DEV_MODE: '1'
@@ -453,7 +453,7 @@ presets:
       OPENBLAS_NUM_THREADS: '1'
       TASK_QUEUE_ENABLE: '1'
     roles:
-      prefill:
+      prefill: &w4a8c8_prefill
         nodes: 1
         parallelism: tp
         tp: 1
@@ -469,19 +469,23 @@ presets:
               prefill: { pp_size: null }
               decode: { pp_size: null }
         instances:
-          - engine_id: p0
+          - &w4a8c8_p0
+            engine_id: p0
             args: ['--port', '8100', '--device-ids', '0']
             json_args: { --kv-transfer-config: { kv_port: 36000 } }
-          - engine_id: p1
+          - &w4a8c8_p1
+            engine_id: p1
             args: ['--port', '8101', '--device-ids', '1']
             json_args: { --kv-transfer-config: { kv_port: 36100 } }
-          - engine_id: p2
+          - &w4a8c8_p2
+            engine_id: p2
             args: ['--port', '8102', '--device-ids', '2']
             json_args: { --kv-transfer-config: { kv_port: 36200 } }
-          - engine_id: p3
+          - &w4a8c8_p3
+            engine_id: p3
             args: ['--port', '8103', '--device-ids', '3']
             json_args: { --kv-transfer-config: { kv_port: 36300 } }
-      decode:
+      decode: &w4a8c8_decode
         nodes: 1
         parallelism: dep
         tp: 1
@@ -501,17 +505,18 @@ presets:
             args: ['--port', '8200', '--device-ids', '4,5', '--data-parallel-rpc-port', '13345']
             json_args: { --kv-transfer-config: { kv_port: 36400 } }
     points:
-      one_decode:
+      one_decode: &w4a8c8_one_decode
         label: 1 Decode group (DP2)
         default: true
-      two_decode:
+      two_decode: &w4a8c8_two_decode
         label: 2 Decode groups (DP2 each)
         env: { ASCEND_RT_VISIBLE_DEVICES: '0,1,2,3,4,5,6,7' }
         roles:
           decode:
             instances:
               - *w4a8c8_decode_0
-              - engine_id: d1
+              - &w4a8c8_decode_1
+                engine_id: d1
                 args: ['--port', '8210', '--device-ids', '6,7', '--data-parallel-rpc-port', '13445']
                 json_args: { --kv-transfer-config: { kv_port: 36500 } }
     runbook: |
@@ -536,6 +541,147 @@ presets:
       The two ranks in each Decode group share that group's HTTP endpoint.
       Once all selected endpoints serve `qwen3.6-35b`, start the Ascend
       proxy with `ROUTER_PORT=9000`.
+
+  ascend_a3_w4a8c8_memcache_pd:
+    <<: *w4a8c8_direct_pd
+    label: A3 W4A8C8 4P + DP2 Decode with MemCache (one host)
+    description: >-
+      Connect four TP1/DP1 Prefill instances and one or two TP1/DP2 Decode
+      groups to a shared MemCache DRAM pool.
+    default: false
+    source:
+      label: Qwen3.6-35B-A3B, section 5.3
+      href: https://docs.vllm.ai/projects/ascend/zh-cn/v0.34.0rc/tutorials/models/Qwen3.6-35B-A3B.html#53-pooled-prefill-decode-disaggregation
+    env:
+      <<: *w4a8c8_pd_env
+      ACL_OP_INIT_MODE: '1'
+      ASCEND_ENABLE_USE_FABRIC_MEM: '1'
+      MMC_LOCAL_CONFIG_PATH: ${MEMCACHE_CONFIG_DIR}/mmc-local.conf
+      PYTHONHASHSEED: '0'
+    roles:
+      prefill:
+        <<: *w4a8c8_prefill
+        json_args:
+          --kv-transfer-config:
+            kv_connector: MultiConnector
+            kv_role: kv_producer
+            kv_load_failure_policy: fail
+            kv_connector_extra_config:
+              prefill: null
+              decode: null
+              connectors:
+                - kv_connector: MooncakeConnectorV2
+                  kv_role: kv_producer
+                  kv_buffer_device: npu
+                  kv_connector_extra_config: &w4a8c8_pool_topology
+                    use_ascend_direct: true
+                    prefill: { dp_size: 1, tp_size: 1 }
+                    decode: { dp_size: 2, tp_size: 1 }
+                - kv_connector: AscendStoreConnector
+                  kv_role: kv_producer
+                  kv_connector_extra_config:
+                    backend: memcache
+                    enable_lookup: true
+                    use_layerwise: true
+                    layerwise_prefetch_layers: 3
+        instances:
+          - <<: *w4a8c8_p0
+            json_args:
+              --kv-transfer-config:
+                kv_port: 36000
+                MooncakeConnectorV2: { kv_port: 36000 }
+                AscendStoreConnector: { kv_connector_extra_config: { lookup_rpc_port: '47' } }
+          - <<: *w4a8c8_p1
+            json_args:
+              --kv-transfer-config:
+                kv_port: 36100
+                MooncakeConnectorV2: { kv_port: 36100 }
+                AscendStoreConnector: { kv_connector_extra_config: { lookup_rpc_port: '48' } }
+          - <<: *w4a8c8_p2
+            json_args:
+              --kv-transfer-config:
+                kv_port: 36200
+                MooncakeConnectorV2: { kv_port: 36200 }
+                AscendStoreConnector: { kv_connector_extra_config: { lookup_rpc_port: '49' } }
+          - <<: *w4a8c8_p3
+            json_args:
+              --kv-transfer-config:
+                kv_port: 36300
+                MooncakeConnectorV2: { kv_port: 36300 }
+                AscendStoreConnector: { kv_connector_extra_config: { lookup_rpc_port: '50' } }
+      decode:
+        <<: *w4a8c8_decode
+        json_args:
+          --compilation-config: { cudagraph_mode: FULL_DECODE_ONLY }
+          --kv-transfer-config:
+            kv_connector: MultiConnector
+            kv_role: kv_consumer
+            kv_load_failure_policy: fail
+            kv_connector_extra_config:
+              prefill: null
+              decode: null
+              connectors:
+                - kv_connector: MooncakeConnectorV2
+                  kv_role: kv_consumer
+                  kv_buffer_device: npu
+                  kv_connector_extra_config: *w4a8c8_pool_topology
+                - kv_connector: AscendStoreConnector
+                  kv_role: kv_consumer
+                  kv_connector_extra_config:
+                    backend: memcache
+                    enable_lookup: false
+                    use_layerwise: false
+        instances:
+          - &w4a8c8_pool_d0
+            <<: *w4a8c8_decode_0
+            json_args:
+              --kv-transfer-config:
+                kv_port: 36400
+                MooncakeConnectorV2: { kv_port: 36400 }
+                AscendStoreConnector: { kv_connector_extra_config: { lookup_rpc_port: '51' } }
+    points:
+      one_decode: *w4a8c8_one_decode
+      two_decode:
+        <<: *w4a8c8_two_decode
+        roles:
+          decode:
+            instances:
+              - *w4a8c8_pool_d0
+              - <<: *w4a8c8_decode_1
+                json_args:
+                  --kv-transfer-config:
+                    kv_port: 36500
+                    MooncakeConnectorV2: { kv_port: 36500 }
+                    AscendStoreConnector: { kv_connector_extra_config: { lookup_rpc_port: '53' } }
+    runbook: |
+      Use one A3 host and one serving container for the pool, all workers,
+      and the proxy. Prepare the A3 container and MemCache DRAM pool using
+      [section 5.3](https://docs.vllm.ai/projects/ascend/zh-cn/v0.34.0rc/tutorials/models/Qwen3.6-35B-A3B.html#53-pooled-prefill-decode-disaggregation).
+      Expose dies 0–5 for one Decode group or 0–7 for two Decode groups.
+      Follow the tutorial's requirements for Memcache, MemFabric, HCCS and
+      host DRAM. Start MetaService and the standalone LocalService from the
+      tutorial. Wait for the provider to register its DRAM before starting
+      vLLM. Embedded clients use the tutorial's zero-capacity `mmc-local.conf`.
+
+      In every worker shell in that container, set the absolute path and
+      load the same libraries and hash seed used by the pool:
+
+      ```bash
+      export MEMCACHE_CONFIG_DIR=/path/to/memcache-config
+      source "${MEMCACHE_CONFIG_DIR}/memcache-env.sh"
+      ```
+
+      Set all selected Prefill and Decode node addresses to the same service
+      IP. Set `IFACE_NAME` to its interface. Run each instance's generated
+      shell command in a separate shell inside the prepared container.
+      The device assignments and external ports match the direct preset.
+      Use one checkpoint and tokenizer for all workers.
+
+      Mooncake handles live P-to-D transfer. Prefill uses layerwise MemCache
+      lookup and prefetches three layers. Decode has MemCache lookup disabled.
+      When all selected endpoints serve `qwen3.6-35b`, start the Ascend proxy
+      on port 9000. Run two requests with a shared long prefix and different
+      suffixes, then verify an external cache hit in Prefill logs or metrics.
 
   ascend_950dt_pd:
     label: 950DT MXFP8 direct 1P1D (one host)
@@ -1012,8 +1158,9 @@ notes:
     body: >-
       The [4P + DP2 preset](?hardware=ascend_910c&variant=ascend_w4a8c8_a3&strategy=pd_cluster&preset=ascend_a3_w4a8c8_pd)
       uses four independent Prefill instances and offers one or two
-      internally balanced DP2 Decode groups. For the four-die tutorial example, see
-      [Ascend A3 W4A8C8 2P2D](#ascend-a3-w4a8c8-2p2d).
+      internally balanced DP2 Decode groups. To use a shared DRAM pool, select
+      the [A3 W4A8C8 MemCache preset](?hardware=ascend_910c&variant=ascend_w4a8c8_a3&strategy=pd_cluster&preset=ascend_a3_w4a8c8_memcache_pd).
+      For the four-die direct example, see [Ascend A3 W4A8C8 2P2D](#ascend-a3-w4a8c8-2p2d).
   - title: Choose direct 1P1D or MemCache on a single host
     when:
       hardware: [ascend_910c, ascend_950dt]
@@ -1111,7 +1258,9 @@ guide_sections:
     a MemCache pool. Its four Prefill processes each use TP1/DP1. Choose
     one or two TP1/DP2 Decode groups. Each group provides one HTTP endpoint.
 
-    Section 5.3 covers pooled PD. Its A3 example uses W4A8C8. The recipe
+    For pooled PD on A3 W4A8C8, select the
+    [4P + DP2 MemCache preset](?hardware=ascend_910c&variant=ascend_w4a8c8_a3&strategy=pd_cluster&preset=ascend_a3_w4a8c8_memcache_pd)
+    and follow its runbook to prepare a shared DRAM pool. The recipe also
     provides 1P1D MemCache presets for A3 W8A8 TP2 and 950DT W8A8 MXFP8.
     Both run on one host and use port 8000. Source
     `"${MEMCACHE_CONFIG_DIR}/memcache-env.sh"` in each shell. Use
