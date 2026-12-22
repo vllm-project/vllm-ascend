@@ -910,7 +910,7 @@ guide_sections:
   ascend: |
     ## Ascend deployment
 
-    The container and Python frontend also apply to explicit core checkpoint
+    The container also applies to explicit core checkpoint
     links. Only the listed ModelScope examples have tutorial launch settings.
 
     The [Ascend tutorial](https://docs.vllm.ai/projects/ascend/en/v0.34.0/tutorials/models/Qwen3.6-35B-A3B.html)
