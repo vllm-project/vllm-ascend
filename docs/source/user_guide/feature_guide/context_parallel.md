@@ -105,9 +105,16 @@ With request-sharded PCP and DCP size 1, eligible target layers automatically
 use FlashMLA for prefill and decode. Each PCP rank builds one schedule per
 attention group per step. Layers share the schedule and keep separate KV caches.
 
-This path requires BF16 KV, a supported PrologV3 projection, 8, 12, 16, 32, 64 or 96
-local query heads, one KV head with 512 latent and 64 rotary dimensions,
-and both `flash_mla_metadata` and `flash_mla` in `cann_ops_transformer`.
+This path requires BF16 KV and a supported PrologV3 projection with a query
+LoRA rank of 1536 or 2048, a non-rotary query head dimension of 128 or 192,
+8, 12, 16, 32, 64 or 96 local query heads, and one KV head with 512 latent
+and 64 rotary dimensions. Both `flash_mla_metadata` and `flash_mla` must be
+available in `cann_ops_transformer`.
+
+With static W8A8 projections, prefill keeps the model's activation scales and
+offsets. Decode uses PrologV3. Both phases share the same FlashMLA schedule
+in a mixed batch.
+
 KV transfer, sliding windows and draft layers keep their existing paths.
 Look for `PCP FlashMLA prefill and decode for group` in the startup log to
 confirm selection.

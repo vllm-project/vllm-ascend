@@ -13,6 +13,7 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.attention import MLAAttention
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.attention.backend import MultipleOf
+from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager, SlidingWindowManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -694,14 +695,80 @@ def test_v2_mla_single_raw_backing_selects_layout_by_resolved_backend(monkeypatc
     assert rope.storage_offset() - nope.storage_offset() == 65536
     assert nope.untyped_storage() is rope.untyped_storage()
 
-    # Sharded PCP uses a separate selection flag from the decode-only backend.
-    # Keep the manager's per-page padding while fusing each token's two parts.
-    attn_module.impl.use_pcp = attn_module.impl.is_pcp_decode_sharded = True
-    attn_module.impl.use_pcp_flashmla = True
-    pcp_cache = reshape()
-    assert pcp_cache.data_ptr() == raw_cache.data_ptr()
-    assert pcp_cache.shape == (6, 128, 1, 576)
-    assert pcp_cache.stride() == (81408, 576, 576, 1)
+
+@pytest.mark.parametrize("padded", [False, True])
+def test_v2_pcp_mla_plans_and_binds_distinct_target_and_draft_caches(monkeypatch, padded):
+    layers: dict[str, AscendMLAAttention] = {}
+    hf_config = SimpleNamespace(model_type="deepseek_v3")
+    config = SimpleNamespace(
+        additional_config={},
+        attention_config=SimpleNamespace(hisparse_config=None),
+        cache_config=SimpleNamespace(
+            cache_dtype="auto",
+            get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBNHC,
+            prefix_cache_retention_interval=0,
+        ),
+        compilation_config=SimpleNamespace(static_forward_context=layers),
+        kv_transfer_config=None,
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=2, decode_context_parallel_size=1),
+        model_config=SimpleNamespace(hf_config=hf_config, hf_text_config=hf_config),
+        quant_config=None,
+    )
+    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: config)
+    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_args, **_kwargs: layers)
+    monkeypatch.setattr(attn_utils, "enable_sfa", lambda _config: False)
+    monkeypatch.setattr(attn_utils, "enable_fa_quant", lambda _config: False)
+    source = AscendMLAAttentionSpec(
+        block_size=384, num_kv_heads=1, head_size=576, dtype=torch.bfloat16, page_size_padded=488448 if padded else None
+    )
+    specs = {}
+    groups = []
+    for name in ("target", "draft"):
+        layer = AscendMLAAttention.__new__(AscendMLAAttention)
+        torch.nn.Module.__init__(layer)
+        layer.kv_lora_rank, layer.qk_rope_head_dim, layer.num_heads = 512, 64, 64
+        layer.is_draft_layer = name == "draft"
+        layer.attn_backend = AscendMLABackend
+        layer.impl = AscendMLAImpl.__new__(AscendMLAImpl)
+        layer.impl.use_pcp = layer.impl.is_pcp_decode_sharded = True
+        layer.impl.use_flashmla = False
+        layer.impl.use_pcp_flashmla = name == "target"
+        layers[name] = layer
+        spec = layer._get_ascend_cache_layout(
+            config, replace(source, is_draft=layer.is_draft_layer), layer.is_draft_layer
+        )
+        specs[name] = spec
+        groups.append(
+            AttentionGroup(
+                backend=layer.get_attn_backend(), layer_names=[name], kv_cache_spec=spec, kv_cache_group_id=0
+            )
+        )
+
+    # One block table does not imply one physical descriptor. Layout participates in spec equality.
+    group = KVCacheGroup(kv_cache_specs=specs, manager_config=FullAttentionManager.config(), block_size=384)
+    plan = get_kv_cache_config_from_groups(config, [group], num_blocks=2)
+    assert sorted(tuple(t.layers) for t in plan.kv_cache_tensors) == [("draft",), ("target",)]
+    raw = attn_utils._allocate_kv_cache(plan, shared_layers={}, device=torch.device("cpu"))
+    (fused_raw,) = raw["target"]
+    nope_raw, rope_raw = raw["draft"]
+    caches = attn_utils._reshape_kv_cache_v2(groups, raw, "auto", [128], {}, plan)
+    for name, layer in layers.items():
+        layer.bind_kv_cache(caches[name])
+
+    fused = layers["target"].kv_cache
+    nope, rope = layers["draft"].kv_cache
+    assert fused.shape == (6, 128, 1, 576)
+    assert fused.stride() == (81408 if padded else 73728, 576, 576, 1)
+    assert fused.data_ptr() == fused_raw.data_ptr()
+    assert nope.shape == (6, 128, 1, 512) and rope.shape == (6, 128, 1, 64)
+    assert nope.is_contiguous() and rope.is_contiguous()
+    assert nope.data_ptr() == nope_raw.data_ptr() and rope.data_ptr() == rope_raw.data_ptr()
+    fused_raw.zero_()
+    fused[4].fill_(1)
+    assert torch.count_nonzero(fused_raw.view(torch.bfloat16)) == 128 * 576
+    assert not nope.any() and not rope.any()
+    if padded:
+        assert not fused_raw.view(torch.bfloat16).view(6, 81408)[:, 73728:].any()
 
 
 def test_v2_single_raw_mla_path_excludes_unsupported_modes(monkeypatch):

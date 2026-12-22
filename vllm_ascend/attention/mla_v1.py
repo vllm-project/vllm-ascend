@@ -54,6 +54,7 @@ from vllm_ascend.attention.flashmla import (
     split_flashmla_requests,
 )
 from vllm_ascend.attention.mla_draft_window import MLADraftWindow
+from vllm_ascend.attention.paged_cache import write_paged_cache
 from vllm_ascend.attention.utils import (
     ATTENTION_UPDATE_MAX_INPUTS,
     MLA_FLASH_SUPPORTED_Q_HEADS,
@@ -1455,8 +1456,7 @@ class AscendMLAImpl(MLAAttentionImpl):
     def _can_use_pcp_flashmla(self, cache_spec: MLAAttentionSpec) -> bool:
         """Check the FlashMLA reader once the sharded PCP writer is ready."""
         return (
-            not self.use_dcp
-            and isinstance(cache_spec, AscendMLAAttentionSpec)
+            isinstance(cache_spec, AscendMLAAttentionSpec)
             and self._supports_flashmla(MLA_FLASH_SUPPORTED_Q_HEADS, pcp=True)
             and self._model_tag == "backbone"
             and self.sliding_window is None
@@ -1760,6 +1760,18 @@ class AscendMLAImpl(MLAAttentionImpl):
             and cache_spec.dtype == torch.bfloat16
             and cache_spec.head_size == self.kv_lora_rank + self.qk_rope_head_dim
         ):
+            # The A5 sharded writer uses the WeightNz contract even with the
+            # FIA reader. Reject unsupported projections before either backend
+            # allocates its workspace or commits to a fused cache.
+            if get_current_hardware_profile().supports(HardwareCapability.MLA_FLASH) and not (
+                self.q_lora_rank in (1536, 2048)
+                and self.kv_lora_rank == 512
+                and self.qk_nope_head_dim in (128, 192)
+                and self.qk_rope_head_dim == 64
+                and self.num_kv_heads == 1
+                and 1 <= self.num_heads <= 128
+            ):
+                return
             self._prepare_prolog_v3_weights()
             self._pcp_decode_workspace = self._get_pcp_decode_workspace()
             self.use_pcp_flashmla = self._can_use_pcp_flashmla(cache_spec)
@@ -3958,6 +3970,40 @@ class AscendMLAImpl(MLAAttentionImpl):
         notify_kv_cache_written(layer_name)
         return decode_preprocess_res, prefill_preprocess_res, gate
 
+    def _prepare_pcp_flashmla_qkv(self, hidden_states, metadata, scratch, indices):
+        """Pack Q and write rank-local KV for one causal FlashMLA pass."""
+        flash = metadata.external_flashmla
+        rows = metadata.num_input_tokens
+        query = flash.query
+        # PrologV3 dynamically quantizes activations. Preserve the checkpoint's
+        # static activation scales and offsets for the native prefill suffix.
+        prolog_rows = rows
+        if metadata.num_prefills and self._prolog_v3_weights["quant_type"] is AscendW8A8LinearMethod:
+            prolog_rows = metadata.num_decode_tokens
+        if prolog_rows:
+            q, pe, *_ = self._run_prolog_v3(
+                hidden_states[:prolog_rows],
+                flash.cos[:prolog_rows],
+                flash.sin[:prolog_rows],
+                scratch,
+                indices[:prolog_rows],
+                quantize_query=False,
+            )
+            q, pe = self._unpack_prolog_decode_q(q, pe, prolog_rows)
+            query[:prolog_rows, :, : self.kv_lora_rank].copy_(q)
+            query[:prolog_rows, :, self.kv_lora_rank :].copy_(pe)
+        if prolog_rows < rows:
+            suffix = slice(prolog_rows, rows)
+            cos, sin = flash.cos[suffix], flash.sin[suffix]
+            assert self.fused_qkv_a_proj is not None and self.q_a_layernorm is not None
+            qkv = self.fused_qkv_a_proj(hidden_states[suffix])[0]
+            q_c, kv, _ = self._split_fused_qkv_lora(qkv)
+            self.exec_kv_decode(kv.contiguous(), cos, sin, scratch, indices[suffix])
+            q, pe = self._q_proj_and_k_up_proj(self.q_a_layernorm(q_c))
+            query[suffix, :, : self.kv_lora_rank].copy_(q)
+            query[suffix, :, self.kv_lora_rank :].copy_(self.rope_single(pe, cos, sin))
+        return DecodeMLAPreprocessResult(packed_query=query)
+
     def _forward_pcp_flashmla(self, layer_name, hidden_states, cache, metadata, output):
         """Write all peers' KV once, then attend from the local causal fragments."""
         flash = metadata.external_flashmla
@@ -3972,28 +4018,19 @@ class AscendMLAImpl(MLAAttentionImpl):
             raise ValueError("PCP FlashMLA slot count does not match the KV collective")
         nope, rope, indices = workspace
         pages = cdiv(rows, nope.shape[1])
-        # Prolog writes local dense slots, including padding. The full cache
-        # stays untouched until every rank has published its current tokens.
-        q_nope, q_rope, *_ = self._run_prolog_v3(
-            hidden_states[:rows],
-            flash.cos,
-            flash.sin,
-            (nope[:pages], rope[:pages]),
-            indices[:rows],
-            quantize_query=False,
-        )
-        q_nope, q_rope = self._unpack_prolog_decode_q(q_nope, q_rope, rows)
+        # Every rank publishes its current tokens, including padded rows.
+        preprocessed = self._prepare_pcp_flashmla_qkv(hidden_states, metadata, (nope[:pages], rope[:pages]), indices)
         local_kv = torch.cat((nope.flatten(0, 1)[:rows], rope.flatten(0, 1)[:rows]), dim=-1)
         gathered = group.all_gather(local_kv, dim=0)
         wait_for_kv_layer_from_connector(layer_name)
         if self.layerwise_kv_cache_hook is not None:
             self.layerwise_kv_cache_hook.wait_for_layer(layer_name)
-        DeviceOperator.write_paged_cache(cache, gathered.view(-1, FLASHMLA_QK_DIM), flash.slots)
+        write_paged_cache(cache, gathered.view(-1, FLASHMLA_QK_DIM), flash.slots)
         notify_kv_cache_written(layer_name)
 
         # One right-aligned causal pass covers prefix hits, head/tail fragments
         # and decode rows. Preserve the padded shape for graph replay and TP.
-        projected = self._forward_external_flashmla(DecodeMLAPreprocessResult(q_nope, q_rope), cache, metadata)
+        projected = self._forward_external_flashmla(preprocessed, cache, metadata)
         projected.masked_fill_(~flash.token_live[:, None], 0)
         if self.g_proj is not None:
             gate = self.g_proj(hidden_states[:rows].contiguous())[0]
