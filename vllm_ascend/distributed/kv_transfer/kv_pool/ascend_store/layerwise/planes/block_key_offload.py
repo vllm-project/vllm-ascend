@@ -67,6 +67,32 @@ def _continuation_window(worker, group, endpoint, page_tokens, request) -> slice
     return sliding_window_pages(endpoint, retained_tokens, page_tokens)
 
 
+def _speculative_lookahead_tokens(worker) -> int:
+    spec = getattr(getattr(worker, "vllm_config", None), "speculative_config", None)
+    return spec.num_speculative_tokens if spec is not None else 0
+
+
+def _restores_recurrent_endpoint(worker, endpoint: int, tokens: int) -> bool:
+    """Whether the saved snapshot endpoint restores the state at ``tokens``.
+
+    Without speculation the recurrent chain advances to the committed
+    boundary, so the saved endpoint must equal the restore demand exactly. A
+    speculative verify step instead saves at its own forward endpoint while
+    the next running step restores from the post-rollback
+    ``num_computed_tokens``: the gap is the drafts the verifier rejected
+    (``num_speculative_tokens - accepted``). The saved tail page already
+    carries the first verified row's state at its running slot, and the
+    model-side align pre-copy (``precopy_mamba_align_fused_kernel``, run by
+    the connector after each layer's load) re-selects the accepted row's
+    state from the speculative slots, so any endpoint inside the rejected
+    window restores correctly. Larger gaps are still stale chains and fail
+    closed.
+    """
+    if endpoint == tokens:
+        return True
+    return 0 < endpoint - tokens <= _speculative_lookahead_tokens(worker)
+
+
 def _load_entries(worker, request, group, hashes, mask):
     spec = request.load_spec
     if spec is None or not spec.can_load:
@@ -84,7 +110,7 @@ def _load_entries(worker, request, group, hashes, mask):
     if running and worker.group_uses_align_state[group] and end:
         index = end - 1
         snapshot = snapshots.get(index)
-        if ids[index] == 0 or snapshot is None or snapshot.endpoint != tokens:
+        if ids[index] == 0 or snapshot is None or not _restores_recurrent_endpoint(worker, snapshot.endpoint, tokens):
             raise ValueError("Mooncake recurrent restore requires its exact saved snapshot endpoint")
         return [(snapshot.key, index)]
 

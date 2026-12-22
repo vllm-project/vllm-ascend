@@ -512,6 +512,30 @@ class TestMooncakeOffload(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "exact saved snapshot endpoint"):
             _load_entries(worker, request, 1, [b"hash-0"], None)
 
+    def test_recurrent_restore_accepts_rejected_speculative_window(self):
+        worker, _, _ = self.make_ring(hybrid=True)
+        worker.vllm_config.speculative_config = SimpleNamespace(num_speculative_tokens=3)
+        request = self.request(32, previous=20)
+        request.block_ids_by_group = [[1, 2, 3, 4], [5, 6, 7, 8]]
+        # A verify step saves its forward endpoint (23 = 20 committed rows +
+        # 3 rejected drafts) while the next step restores from the
+        # post-rollback num_computed_tokens (20). The saved tail page carries
+        # the first verified row's state and the model-side align pre-copy
+        # re-selects the accepted row after the load.
+        worker._block_key_snapshots[request.req_id] = {1: {1: BlockKeySnapshot("private-1", 23)}}
+        self.assertEqual(_load_entries(worker, request, 1, [b"hash-0"], None), [("private-1", 1)])
+
+    def test_recurrent_restore_rejects_beyond_speculative_window(self):
+        worker, _, _ = self.make_ring(hybrid=True)
+        worker.vllm_config.speculative_config = SimpleNamespace(num_speculative_tokens=3)
+        request = self.request(32, previous=20)
+        request.block_ids_by_group = [[1, 2, 3, 4], [5, 6, 7, 8]]
+        # A gap wider than num_speculative_tokens is a stale chain, not a
+        # rejected draft window.
+        worker._block_key_snapshots[request.req_id] = {1: {1: BlockKeySnapshot("private-1", 24)}}
+        with self.assertRaisesRegex(ValueError, "exact saved snapshot endpoint"):
+            _load_entries(worker, request, 1, [b"hash-0"], None)
+
     def test_native_mtp_prefix_is_transferred_and_committed_after_its_hook(self):
         worker, arrays, errors = self.make_ring(native_mtp=True)
         self.assertEqual(worker.num_layers, 5)
