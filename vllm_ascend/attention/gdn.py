@@ -48,7 +48,6 @@ from vllm_ascend.attention.utils import (
     maybe_save_kv_layer_to_connector,
     wait_for_kv_layer_from_connector,
 )
-from vllm_ascend.device.device_config import AscendDeviceType, get_ascend_device_type
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import (
     HardwareCapability,
@@ -61,7 +60,7 @@ from vllm_ascend.ops.triton.fla.fused_gdn_prepare import fused_gdn_prepare as fl
 from vllm_ascend.ops.triton.fla.fused_gdn_prepare import supports_gdn_prepare
 from vllm_ascend.ops.triton.fla.fused_qkvzba_split_reshape import fused_qkvzba_split_reshape_cat
 from vllm_ascend.ops.triton.fla.utils import clear_ssm_states
-from vllm_ascend.ops.triton.gdn.gdn_recoverssm_verify import gdn_recoverssm_verify as triton_verify
+from vllm_ascend.ops.triton.gdn.gdn_recoverssm_verify import supports_verify_norm
 from vllm_ascend.ops.triton.mamba.causal_conv1d import causal_conv1d_update_varlen, extract_last_width
 from vllm_ascend.ops.triton.mamba.state_index import gather_ssm_states, scatter_ssm_states_
 from vllm_ascend.ops.triton.qwen4_exp.fused_gdn_prepare import fused_gdn_prepare
@@ -406,24 +405,6 @@ def _rearrange_decode_qkv(
         query.contiguous().view(1, num_tokens, key_dim // head_k_dim, head_k_dim),
         key.contiguous().view(1, num_tokens, key_dim // head_k_dim, head_k_dim),
         value.contiguous().view(1, num_tokens, value_dim // head_v_dim, head_v_dim),
-    )
-
-
-def _can_fuse_verify_norm(layer, qkv, state, z, rows):
-    # Host metadata only. A short single-token batch keeps the standalone norm.
-    return (
-        layer.num_spec == 3
-        and qkv.shape[0] > rows
-        and layer.num_k_heads // layer.tp_size == 16
-        and layer.num_v_heads // layer.tp_size == 32
-        and layer.head_k_dim == layer.head_v_dim == 128
-        and qkv.dtype == state.dtype == torch.bfloat16
-        and z.stride()[1:] == (128, 1)
-        and layer.norm.activation == "sigmoid"
-        and layer.norm.norm_before_gate
-        and layer.norm.group_size in (None, 128)
-        and layer.norm.bias is None
-        and get_ascend_device_type() == AscendDeviceType.A3
     )
 
 
@@ -1025,7 +1006,24 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             and z is not None
             and norm_scatter_out is None
             and not is_mixed_batch
-            and _can_fuse_verify_norm(self, mixed_qkv_spec, ssm_state, z, spec_state_indices_tensor.shape[0])
+            and mixed_qkv_spec.shape[0] > spec_state_indices_tensor.shape[0]
+            and self.norm.activation == "sigmoid"
+            and self.norm.norm_before_gate
+            and self.norm.group_size in (None, self.head_v_dim)
+            and self.norm.bias is None
+            and supports_verify_norm(
+                mixed_qkv_spec,
+                ssm_state,
+                core_attn_out,
+                z[:num_actual_tokens],
+                self.norm.weight,
+                mixed_qkv_spec.shape[0],
+                self.num_k_heads // self.tp_size,
+                self.num_v_heads // self.tp_size,
+                self.head_k_dim,
+                self.head_v_dim,
+                self.num_spec + 1,
+            )
         )
         if mixed_qkv_spec is not None:
             query_spec, key_spec, value_spec = _rearrange_decode_qkv(
@@ -1121,13 +1119,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 # With gated normalization, the final buffer must not alias its input.
                 if fused_norm or (use_tilelang and not is_mixed_batch and z is None):
                     verify_out = core_attn_out[:num_actual_tokens].unsqueeze(0)
-                if fused_norm:
-                    verify = triton_verify
-                    options = {"sigmoid_norm": (z[:num_actual_tokens], self.norm.weight, self.norm.eps)}
-                else:
-                    verify = gdn_recoverssm_verify
-                    options = {"use_tilelang": use_tilelang}
-                core_attn_out_spec = verify(
+                core_attn_out_spec = gdn_recoverssm_verify(
                     self.A_log,
                     a_spec,
                     b_spec,
@@ -1141,7 +1133,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     state_indices=spec_state_indices_tensor[:, 0],
                     spec_query_len=self.num_spec + 1,
                     out=verify_out,
-                    **options,
+                    use_tilelang=use_tilelang,
+                    sigmoid_norm=(z[:num_actual_tokens], self.norm.weight, self.norm.eps) if fused_norm else None,
                 )
             else:
                 assert g_spec is not None

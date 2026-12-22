@@ -24,6 +24,7 @@ def npu():
     "channels,channel_first,align,batch,layers",
     [
         (127, True, False, 4, 2),
+        (8192, False, False, 4, 2),  # A3 double tile and one-token in-place history.
         (2048, False, False, 11, 11),  # Qwen3.6 TP4 channels; synthetic B11/L11.
         (2560, True, True, 4, 2),  # Qwen3.8 TP4
         (5120, False, True, 4, 2),  # Qwen3.8 TP2

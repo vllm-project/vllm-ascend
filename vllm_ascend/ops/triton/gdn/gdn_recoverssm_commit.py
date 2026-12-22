@@ -5,7 +5,7 @@
 import torch
 from vllm.triton_utils import tl, triton
 
-from vllm_ascend.device.device_config import is_950
+from vllm_ascend.device.device_config import AscendDeviceType, get_ascend_device_type
 from vllm_ascend.ops.triton.triton_utils import get_ub_size_bytes
 
 RECOVERSSM_COMMIT_HEAD_TILE = 2
@@ -460,7 +460,8 @@ def gdn_recoverssm_commit(
     _, hv, dv, dk = state.shape
     block_k = triton.next_power_of_2(dk)
     matrix_element_size = replay.element_size()
-    is_a5 = is_950()
+    device = get_ascend_device_type()
+    is_a5 = device == AscendDeviceType.A5
     grouped = is_a5 and dk == dv == 128 and hv >= 2 and hv % RECOVERSSM_COMMIT_HEAD_TILE == 0
     value_tile = RECOVERSSM_VALUE_TILE
     if grouped:
@@ -475,7 +476,9 @@ def gdn_recoverssm_commit(
         head_groups = hv
         commit_kernel = _commit_gdn_state_kernel
         # Bound A3 unrolling to the tested 128-wide MTP1-3 windows.
-        options = {"UNROLL_COMMIT": is_a5 or (dk == dv == 128 and spec_query_len <= 4)}
+        options = {
+            "UNROLL_COMMIT": is_a5 or (device == AscendDeviceType.A3 and dk == dv == 128 and spec_query_len <= 4)
+        }
 
     # KDA launches ordinary and boundary commits separately. GDN keeps one
     # launch, so every aligned program is compiled with the final/boundary

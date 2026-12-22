@@ -63,8 +63,8 @@ verification and normalization. Each token contains four 2048-element bands.
 The Cube reads them as a 16-row tile for up to four tokens, avoiding a separate
 packing pass. The two vector cores each own one value head. They release each
 of the two scratch slots after loading its projection and Gram matrix.
-Both sides skip empty rows without advancing the slot. The scratch allocation
-is 24 cores times two slots times (16 x 256 + 16 x 16) FP32 elements.
+Both sides skip empty rows and null pages without advancing the slot. The scratch allocation
+uses the device Cube core count times two slots times (16 x 256 + 16 x 16) FP32 elements.
 
 The mixed kernel requires contiguous head dimensions in state and replay,
 contiguous query offsets and unit-stride gate parameters. For smaller batches,
@@ -73,6 +73,12 @@ pack, project and verify kernels perform the work with RMSNorm in the final
 kernel. Mixed prefill/decode and scatter output keep separate normalization.
 Row counts and page IDs are runtime values. Geometry, strides and the optional
 normalization pointers affect JIT specialization.
+
+The A3 split path reads normalized-key inputs from packed K. For three
+value heads per key, one program handles the three heads using the first
+three indices of a four-element range. Without the Ascend slice extension,
+three programs share the projection and Gram matrix of the key head. The general kernel retains
+next-token Q/K prefetch on other devices and unsupported layouts.
 
 ## Parameters
 
@@ -168,10 +174,10 @@ The checker records per-comparison metrics as `accuracy/<label>` JUnit propertie
 | [test_verify_small_norms_against_ascendc](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_gdn_recoverssm_verify_npu.py#L112) | 4 | Token outputs against the AscendC recurrence at four input magnitudes. |
 | [test_verify_empty_and_null_rows](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_gdn_recoverssm_verify_npu.py#L119) | 3 | Empty batch and page IDs 0 or -1, with zero or empty outputs and unchanged cache backing. |
 | [test_verify_configured_window_dispatch](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_gdn_recoverssm_verify_npu.py#L134) | 6 | Windows 1/2/4/5/9, FP32 and BF16 checkpoints, and tile/grid checks. |
-| [test_verify_strided_gqa](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_gdn_recoverssm_verify_npu.py#L160) | 3 | Strided gates, MTP1 to MTP3, empty rows and null pages. |
-| [test_verify_sigmoid_norm](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_gdn_recoverssm_verify_npu.py#L181) | 2 | Qwen4 A3 MTP3 at B8 and B22. Compare against the FP64 recurrence rounded to BF16 before gated RMSNorm. Check dispatch, replay and checkpoint preservation. |
+| [test_verify_strided_gqa](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_gdn_recoverssm_verify_npu.py#L158) | 4 | Strided gates, MTP1 to MTP3, empty rows and null pages. |
+| [test_verify_sigmoid_norm](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_gdn_recoverssm_verify_npu.py#L183) | 2 | Qwen4 A3 MTP3 at B8 and B22. Compare against the FP64 recurrence rounded to BF16 before gated RMSNorm. Check dispatch and checkpoint preservation. Replay B22 with NaN-filled buffers, changing lengths and page IDs. |
 
-The 28 parameterized cases include Qwen3.6-35B-A3B TP4 (`HK/HV=4/8`, `Q=5`)
+The 29 parameterized cases include Qwen3.6-35B-A3B TP4 (`HK/HV=4/8`, `Q=5`)
 and Qwen3.8-27B TP2 (`HK/HV=8/24`, `Q=9`), both with `K=V=128`.
 
 ### Test command

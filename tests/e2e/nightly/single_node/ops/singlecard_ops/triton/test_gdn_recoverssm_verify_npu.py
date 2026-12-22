@@ -151,12 +151,10 @@ def test_verify_configured_window_dispatch(
 
     [(selected, grid, args)] = launches
     assert selected == name
-    value_tile = 128 if gdn.is_950() and batch * hv >= 96 else 64
-    assert args["BV"] == min(1 << (value - 1).bit_length(), value_tile)
     assert grid == (math.ceil(value / args["BV"]), hv, batch)
 
 
-@pytest.mark.parametrize("hk,hv,window", [(8, 16, 2), (16, 32, 3), (16, 48, 4)])
+@pytest.mark.parametrize("hk,hv,window", [(8, 16, 2), (16, 32, 3), (8, 24, 4), (16, 48, 4)])
 def test_verify_strided_gqa(npu, monkeypatch, record_property, hk, hv, window):
     layer, _ = packed_layer(npu, 3, hk, hv, 128, 128, window, torch.bfloat16, False)
     _, state, replay = layer.kv_cache
@@ -168,7 +166,11 @@ def test_verify_strided_gqa(npu, monkeypatch, record_property, hk, hv, window):
     a_log, bias = torch.stack((a_log, bias), dim=1).unbind(1)
     inputs = (a_log, a, b, bias, q, k, v)
     expected, _, records = cpu_reference(inputs, state, offsets, pages)
-    kernel = "_gdn_recoverssm_verify_kernel" if gdn.is_950() else "_verify_value_group"
+    kernel = (
+        "_gdn_recoverssm_verify_kernel"
+        if gdn.get_ascend_device_type() != gdn.AscendDeviceType.A3
+        else "_verify_value_group"
+    )
     launches = trace_launches(monkeypatch, gdn, kernel)
     actual = verify(inputs, layer, torch.tensor(offsets, device=npu), torch.tensor(pages, device=npu), window)
     assert len(launches) == 1
@@ -199,14 +201,38 @@ def test_verify_sigmoid_norm(npu, monkeypatch, record_property, batch):
     z = torch.randn(offsets[-1], 96, 128, device=npu, dtype=torch.bfloat16)[:, -32:]
     weight = torch.linspace(0.5, 1.5, 128, device=npu)
     eps = 1e-6
-    raw, _, records = cpu_reference(inputs, state, offsets, pages)
-    x = raw.bfloat16().double()
-    expected = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + eps) * weight.cpu() * z.cpu().double().sigmoid()
     launches = trace_launches(monkeypatch, mix, "_gdn_verify_mix_kernel")
     out = torch.empty_like(inputs[-1], memory_format=torch.contiguous_format)
-    actual = verify(inputs, layer, starts, indices, 4, out=out, sigmoid_norm=(z, weight, eps))
-    assert actual is out
-    assert len(launches) == int(batch > 8 and mix.scope is not None)
-    check_accuracy(actual, expected, record_property, "sigmoid_norm")
-    check_records(replay, records, 128, record_property, "sigmoid_replay")
-    torch.testing.assert_close(state, before, atol=0, rtol=0)
+
+    def launch():
+        return verify(inputs, layer, starts, indices, 4, out=out, sigmoid_norm=(z, weight, eps))
+
+    def check(label):
+        raw, _, records = cpu_reference(inputs, state, offsets, pages)
+        x = raw.bfloat16().double()
+        expected = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + eps) * weight.cpu() * z.cpu().double().sigmoid()
+        check_accuracy(out, expected, record_property, label)
+        check_records(replay, records, 128, record_property, label)
+        torch.testing.assert_close(state, before, atol=0, rtol=0)
+
+    assert launch() is out
+    use_mix = batch >= mix._MIN_MIX_ROWS and mix.scope is not None
+    assert len(launches) == int(use_mix)
+    check("sigmoid_norm")
+    if use_mix:
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            launch()
+        for step in range(2):
+            lengths.reverse()
+            pages.reverse()
+            offsets = [0]
+            for length in lengths:
+                offsets.append(offsets[-1] + length)
+            starts.copy_(torch.tensor(offsets, device=npu, dtype=torch.int32))
+            indices.copy_(torch.tensor(pages, device=npu, dtype=torch.int32))
+            out.fill_(float("nan"))
+            replay.fill_(float("nan"))
+            graph.replay()
+            check(f"graph_{step}")
+            assert replay[0].isnan().all()

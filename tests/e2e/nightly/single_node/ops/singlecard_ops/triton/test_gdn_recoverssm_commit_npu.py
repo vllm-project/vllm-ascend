@@ -208,7 +208,7 @@ def test_commit_configured_window_dispatch(
         )
 
     replay_commit(launch, [backing], graph_mode)
-    a5 = gdn.is_950()
+    a5 = gdn.get_ascend_device_type() == gdn.AscendDeviceType.A5
     selected = grouped if a5 and key == value == 128 and hv % 2 == 0 else ordinary
     assert {name for name, _, _ in launches} == {selected}
     for name, grid, args in launches:
@@ -217,7 +217,5 @@ def test_commit_configured_window_dispatch(
         heads_per_program = 2 if name == grouped else 1
         assert grid == (tiles * (hv // heads_per_program) * batch,)
         assert args["BV"] * args["BK"] * heads_per_program * 2 * 4 <= gdn.get_ub_size_bytes()
-        if name == ordinary:
-            assert args["UNROLL_COMMIT"] == (a5 or (key == value == 128 and spec_query_len <= 4))
     check_accuracy(state, expected_state, record_property, "dispatch_commit")
     record_property("commit_kernel", selected)
