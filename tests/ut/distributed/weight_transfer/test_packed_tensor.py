@@ -928,11 +928,11 @@ def test_packed_npu_ipc_consumer_clones_each_slice_independently():
 
 
 def _assert_packed_roundtrip(backend, tensors, buffer_size):
-    """Check values and ownership after overwriting the transport storage."""
-    buffers: list[torch.Tensor] = []
-    received: list[tuple[str, torch.Tensor]] = []
+    """Check roundtrip values in-callback for HCCL views and post-zero for owning IPC."""
     if backend == "hccl":
-        sent = []
+        expected_map = dict(tensors)
+        sent: list[torch.Tensor] = []
+        seen_names: list[str] = []
         group = types.SimpleNamespace(broadcast=lambda tensor, **kwargs: sent.append(tensor.clone()))
         packed_broadcast_producer(iter(tensors), group, 0, lambda item: item[1], buffer_size)
         payloads = iter(sent)
@@ -940,37 +940,48 @@ def _assert_packed_roundtrip(backend, tensors, buffer_size):
 
         def receive(packed, **kwargs):
             packed.copy_(next(payloads))
-            buffers.append(packed)
+
+        def load(weights):
+            for name, actual in weights:
+                expected = expected_map[name]
+                assert actual.shape == expected.shape
+                assert actual.dtype == expected.dtype
+                assert actual.is_contiguous()
+                assert torch.equal(actual, expected)
+                seen_names.append(name)
 
         packed_broadcast_consumer(
             iter((name, (list(tensor.shape), tensor.dtype)) for name, tensor in tensors),
             types.SimpleNamespace(broadcast=receive),
             0,
-            received.extend,
+            load,
             buffer_size,
         )
-    else:
+        assert seen_names == [name for name, _ in tensors]
+        return chunk_count
 
-        def export(tensor):
-            buffers.append(tensor)
-            return None, (0,) * 7
+    buffers: list[torch.Tensor] = []
 
-        with patch(f"{_MODULE}.reduce_tensor", side_effect=export):
-            chunks = list(packed_npu_ipc_producer(iter(tensors), "node-0", lambda item: item[1], buffer_size))
-        assert len(chunks) == 1  # IPC callers here deliberately fit in one chunk.
-        chunk_count = len(chunks)
-        chunk = chunks[0]
-        assert isinstance(chunk, NPUPackedIpcChunk)
-        with _install_fake_rebuild_npu_tensor(buffers[0]):
-            received = packed_npu_ipc_consumer(
-                chunk.ipc_handle,
-                "node-0",
-                chunk.names,
-                chunk.shapes,
-                chunk.dtype_names,
-                chunk.tensor_sizes,
-                0,
-            )
+    def export(tensor):
+        buffers.append(tensor)
+        return None, (0,) * 7
+
+    with patch(f"{_MODULE}.reduce_tensor", side_effect=export):
+        chunks = list(packed_npu_ipc_producer(iter(tensors), "node-0", lambda item: item[1], buffer_size))
+    assert len(chunks) == 1  # IPC callers here deliberately fit in one chunk.
+    chunk_count = len(chunks)
+    chunk = chunks[0]
+    assert isinstance(chunk, NPUPackedIpcChunk)
+    with _install_fake_rebuild_npu_tensor(buffers[0]):
+        received = packed_npu_ipc_consumer(
+            chunk.ipc_handle,
+            "node-0",
+            chunk.names,
+            chunk.shapes,
+            chunk.dtype_names,
+            chunk.tensor_sizes,
+            0,
+        )
     for buffer in buffers:
         buffer.zero_()
     assert [name for name, _ in received] == [name for name, _ in tensors]
@@ -1061,7 +1072,7 @@ def test_packed_transfer_drains_storage_before_propagating_error(producer):
 
 
 def test_packed_consumer_waits_for_receive_before_unpacking():
-    """An external HCCL receive must finish before torch queues unpack clones."""
+    """An external HCCL receive must finish before torch queues unpack reads."""
     events = []
     original = torch.tensor([2.5])
 
@@ -1517,3 +1528,109 @@ def test_overlapping_hccl_transfer_is_rejected_and_guard_recovers(producer):
     group.broadcast.assert_not_called()
     transfer()
     group.broadcast.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
+# packed_broadcast_consumer — zero-copy view contract
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("buffer_size", [32, 128])
+def test_packed_broadcast_consumer_zero_copy_mixed_dtypes_roundtrip(buffer_size):
+    """Verify the consumer delivers aligned zero-copy views for mixed dtypes."""
+    tensors = [
+        ("bf16", torch.tensor([1, 2, 3], dtype=torch.bfloat16)),
+        ("i64", torch.tensor([7], dtype=torch.int64)),
+        ("f32", torch.tensor([[1.0, 2.0], [3.0, 4.0]], dtype=torch.float32)),
+        ("f16", torch.tensor([1.5, -0.5, 2.25], dtype=torch.float16)),
+        ("u8", torch.tensor([7], dtype=torch.uint8)),
+        ("scalar", torch.tensor(2.5)),
+        ("empty", torch.empty(0, 3, dtype=torch.float16)),
+    ]
+    expected_map = dict(tensors)
+    sent: list[torch.Tensor] = []
+    seen_names: list[str] = []
+
+    packed_broadcast_producer(
+        iter(tensors),
+        types.SimpleNamespace(broadcast=lambda tensor, **kwargs: sent.append(tensor.clone())),
+        0,
+        lambda item: item[1],
+        buffer_size,
+    )
+    payloads = iter(sent)
+
+    def receive(packed, **kwargs):
+        packed.copy_(next(payloads))
+
+    def load(weights):
+        for name, actual in weights:
+            expected = expected_map[name]
+            assert actual.shape == expected.shape
+            assert actual.dtype == expected.dtype
+            assert actual.is_contiguous()
+            assert torch.equal(actual, expected)
+            if expected.numel() > 0:
+                assert actual._base is not None
+            else:
+                assert actual._base is None
+            seen_names.append(name)
+
+    packed_broadcast_consumer(
+        iter((name, (list(tensor.shape), tensor.dtype)) for name, tensor in tensors),
+        types.SimpleNamespace(broadcast=receive),
+        0,
+        load,
+        buffer_size,
+    )
+    assert seen_names == [name for name, _ in tensors]
+
+
+def test_packed_broadcast_consumer_zero_copy_split_tensor_and_complete_neighbors():
+    """Verify split tensors own reassembled storage while neighbors stay views."""
+    tensors = [
+        ("before", torch.tensor([1.0, 2.0], dtype=torch.float32)),
+        ("large", torch.arange(48, dtype=torch.float32).reshape(6, 8)),
+        ("after", torch.tensor([3, 4, 5], dtype=torch.bfloat16)),
+    ]
+    expected_map = dict(tensors)
+    buffer_size = 32
+    sent: list[torch.Tensor] = []
+    seen_names: list[str] = []
+
+    packed_broadcast_producer(
+        iter(tensors),
+        types.SimpleNamespace(broadcast=lambda tensor, **kwargs: sent.append(tensor.clone())),
+        0,
+        lambda item: item[1],
+        buffer_size,
+        2,
+    )
+    payloads = iter(sent)
+
+    def receive(packed, **kwargs):
+        packed.copy_(next(payloads))
+
+    def load(weights):
+        for name, actual in weights:
+            expected = expected_map[name]
+            assert actual.shape == expected.shape
+            assert actual.dtype == expected.dtype
+            assert actual.is_contiguous()
+            assert torch.equal(actual, expected)
+            if name == "large":
+                assert actual._base is None
+            else:
+                assert actual._base is not None
+            seen_names.append(name)
+
+    packed_broadcast_consumer(
+        iter((name, (list(tensor.shape), tensor.dtype)) for name, tensor in tensors),
+        types.SimpleNamespace(broadcast=receive),
+        0,
+        load,
+        buffer_size,
+        2,
+    )
+    assert seen_names == ["before", "large", "after"]
+    assert len(sent) >= 6

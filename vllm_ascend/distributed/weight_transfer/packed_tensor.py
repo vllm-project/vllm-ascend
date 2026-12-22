@@ -203,11 +203,18 @@ def packed_broadcast_consumer(
     buffer_size_bytes: int = DEFAULT_PACKED_BUFFER_SIZE_BYTES,
     num_buffers: int = DEFAULT_PACKED_NUM_BUFFERS,
 ) -> None:
-    """Consume packed tensors and unpack them into a list of tensors.
+    """Consume packed tensors and unpack them into a list of zero-copy views.
 
-    Unpacking clones one actual chunk's payload in addition to the receive
-    buffer and loader copies. A HCCL chunk may exceed buffer_size_bytes; peak
-    memory also depends on in-flight slots and tensors retained by the loader.
+    Delegates packing layout, stream rotation, and cross-stream lifecycle
+    synchronization to upstream ``packed_nccl_broadcast_consumer``. Complete
+    tensors are delivered as zero-copy views into the packed receive buffer,
+    while cross-chunk split tensors are reassembled into standalone storage by
+    upstream.
+
+    Callers must consume tensors inside ``post_unpack_func`` (for example via
+    ``copy_()``). If a caller needs to retain a tensor after ``post_unpack_func``
+    returns, it must explicitly call ``.clone()``; otherwise retaining a view
+    pins the entire packed chunk buffer storage.
 
     Transfers must be serialized per device on every rank.
     Additional reader streams must arrange their own readiness and storage tracking.
@@ -217,8 +224,9 @@ def packed_broadcast_consumer(
         group: Process group (PyHcclCommunicator)
         src: Source rank (0 in current implementation)
         post_unpack_func: Function to apply to each list of (name, tensor) after
-                         unpacking. Tensors own independent storage and may be
-                         retained or modified without aliasing the packed buffer.
+                         unpacking. Complete tensors alias the packed receive
+                         buffer and must be consumed before returning or cloned
+                         explicitly if retained.
         buffer_size_bytes: Size in bytes for each packed tensor buffer.
                           Both producer and consumer must use the same value.
         num_buffers: Number of buffers for double/triple buffering.
@@ -230,50 +238,26 @@ def packed_broadcast_consumer(
             f"buffer_size_bytes={buffer_size_bytes}, num_buffers={num_buffers}"
         )
 
-    # Byte metadata avoids upstream dtype views at unaligned offsets.
-    # Clone each byte slice before restoring its dtype and shape.
-    expected: list[tuple[list[int], torch.dtype]] = []
-    previous_load: Any = None
-
-    def owning(tensors: list[tuple[str, torch.Tensor]]) -> None:
-        """Restore aligned, independent storage and order cross-slot loader reads."""
-        nonlocal previous_load
-        stream = torch.npu.current_stream()
-        # Upstream's wait_event covers receives, but our async clones run later.
-        # Chain callback completion to order cross-slot reads of those clones.
-        if previous_load is not None:
-            stream.wait_event(previous_load)
-        restored = []
-        for (name, raw), (shape, dtype) in zip(tensors, expected):
-            tensor = raw.clone().view(dtype).reshape(shape)
-            # Retained clones may be read on later slot or caller streams.
-            for reader in reader_streams:
-                tensor.record_stream(reader)
-            restored.append((name, tensor))
-        del expected[: len(tensors)]
+    def invoke_post_unpack(tensors: list[tuple[str, torch.Tensor]]) -> None:
         try:
-            post_unpack_func(restored)
+            post_unpack_func(tensors)
         except StopIteration as exc:
             # Do not let upstream treat loader failure as metadata exhaustion.
             raise RuntimeError("post_unpack_func raised StopIteration") from exc
-        previous_load = torch.npu.Event()
-        previous_load.record(stream)
 
-    def metadata():
+    def metadata() -> Iterator[tuple[str, tuple[list[int], torch.dtype]]]:
         for name, (shape, dtype) in iterator:
             if any(dimension < 0 for dimension in shape):
                 raise ValueError(f"tensor {name!r} has a negative shape: {shape}")
-            expected.append((shape, dtype))
-            yield name, ([math.prod(shape) * dtype.itemsize], torch.uint8)
+            yield name, (shape, dtype)
 
     stream_count = num_buffers + 1
     with _hccl_group(group, stream_count) as transport:
-        reader_streams = [*transport.streams, torch.npu.current_stream()]
         upstream.packed_nccl_broadcast_consumer(
             metadata(),
             transport,
             src,
-            owning,
+            invoke_post_unpack,
             buffer_size_bytes,
             num_buffers,
             device=f"npu:{torch.npu.current_device()}",
