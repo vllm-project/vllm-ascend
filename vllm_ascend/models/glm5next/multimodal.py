@@ -641,7 +641,8 @@ class Glm5NextProcessingInfo(Glm4vProcessingInfo):
     def _glm5_next_hf_processor(self):
         from vllm_ascend.models.glm5next.processor import Glm5NextProcessor
 
-        return Glm5NextProcessor.from_pretrained(self.ctx.model_config.model)
+        config = self.ctx.model_config
+        return Glm5NextProcessor.from_pretrained(config.model, revision=config.revision, tokenizer=self.ctx.tokenizer)
 
     def get_hf_processor(self, **kwargs: object):
         return self._glm5_next_hf_processor
