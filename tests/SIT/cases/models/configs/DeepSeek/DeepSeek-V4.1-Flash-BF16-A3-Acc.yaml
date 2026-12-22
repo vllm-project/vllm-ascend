@@ -1,5 +1,5 @@
 # Weekly accuracy guard for the full DeepSeek-V4.1-Flash BF16 checkpoint.
-# Two A3 nodes: global DP2 / TP1 / PCP8 / EP, one local DP rank per node.
+# Two A3 nodes: global DP4 / TP8, local DP2 per node, PCP1, expert parallelism.
 test_name: "DeepSeek-V4.1-Flash-BF16-A3-Acc"
 model: "vllm-ascend/DeepSeek-V4.1-flash-bf16"
 num_nodes: 2
@@ -7,22 +7,16 @@ npu_per_node: 16
 dp_load_balancing: internal
 
 env_common: &env_common
-  ASCEND_RT_VISIBLE_DEVICES: "0,1,2,3,4,5,6,7"
+  ASCEND_RT_VISIBLE_DEVICES: "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15"
   SERVER_PORT: "8000"
   VLLM_USE_MODELSCOPE: "true"
   VLLM_USE_V2_MODEL_RUNNER: "1"
-  VLLM_WORKER_MULTIPROC_METHOD: spawn
   VLLM_ENGINE_READY_TIMEOUT_S: "3600"
-  VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: "3000"
-  VLLM_RPC_TIMEOUT: "1800000"
-  VLLM_SERVER_DEV_MODE: "1"
+  PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
   HCCL_BUFFSIZE: "1024"
-  HCCL_CONNECT_TIMEOUT: "7200"
-  ASCEND_CONNECT_TIMEOUT: "10000"
-  ASCEND_TRANSFER_TIMEOUT: "10000"
+  HCCL_OP_EXPANSION_MODE: AIV
   OMP_PROC_BIND: "false"
   OMP_NUM_THREADS: "10"
-  VLLM_ASCEND_ENABLE_NZ: "0"
 
 deployment:
   - envs:
@@ -32,19 +26,19 @@ deployment:
       --host 0.0.0.0
       --port $SERVER_PORT
       --safetensors-load-strategy lazy
-      --data-parallel-size 2
-      --tensor-parallel-size 1
-      --prefill-context-parallel-size 8
+      --data-parallel-size 4
+      --tensor-parallel-size 8
+      --prefill-context-parallel-size 1
       --enable-expert-parallel
       --limit-mm-per-prompt '{"image": 0}'
-      --data-parallel-size-local 1
+      --data-parallel-size-local 2
       --api-server-count 1
       --data-parallel-address $LOCAL_IP
       --data-parallel-rpc-port 12346
       --max-model-len 135168
       --max-num-batched-tokens 4096
       --max-num-seqs 32
-      --gpu-memory-utilization 0.96
+      --gpu-memory-utilization 0.90
       --block-size 128
       --no-enable-prefix-caching
       --trust-remote-code
@@ -52,9 +46,10 @@ deployment:
       --reasoning-parser deepseek_v41
       --tool-call-parser deepseek_v41
       --enable-auto-tool-choice
-      --enable-sleep-mode
-      --engram-config '{"cpu_offload": true, "dp_shared_memory": true}'
-      --additional-config '{"weight_nz_mode":0, "enable_cpu_binding":true,"ascend_compilation_config":{"enable_npugraph_ex":false,"enable_static_kernel":false}}'
+      --no-swa-bounded-replay
+      --async-scheduling
+      --engram-config '{"cpu_offload":true,"dp_shared_memory":true}'
+      --additional-config '{"ascend_compilation_config":{"enable_npugraph_ex":true,"enable_static_kernel":false},"enable_cpu_binding":true,"enable_fused_mc2":1,"enable_flashcomm1":false,"enable_shared_expert_dp":true}'
       --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
       --speculative-config '{"method":"dspark","num_speculative_tokens":5}'
   - envs:
@@ -65,19 +60,19 @@ deployment:
       --port $SERVER_PORT
       --headless
       --safetensors-load-strategy lazy
-      --data-parallel-size 2
-      --tensor-parallel-size 1
-      --prefill-context-parallel-size 8
+      --data-parallel-size 4
+      --tensor-parallel-size 8
+      --prefill-context-parallel-size 1
       --enable-expert-parallel
       --limit-mm-per-prompt '{"image": 0}'
-      --data-parallel-size-local 1
-      --data-parallel-start-rank 1
+      --data-parallel-size-local 2
+      --data-parallel-start-rank 2
       --data-parallel-address $MASTER_IP
       --data-parallel-rpc-port 12346
       --max-model-len 135168
       --max-num-batched-tokens 4096
       --max-num-seqs 32
-      --gpu-memory-utilization 0.96
+      --gpu-memory-utilization 0.90
       --block-size 128
       --no-enable-prefix-caching
       --trust-remote-code
@@ -85,9 +80,10 @@ deployment:
       --reasoning-parser deepseek_v41
       --tool-call-parser deepseek_v41
       --enable-auto-tool-choice
-      --enable-sleep-mode
-      --engram-config '{"cpu_offload": true, "dp_shared_memory": true}'
-      --additional-config '{"weight_nz_mode":0, "enable_cpu_binding":true,"ascend_compilation_config":{"enable_npugraph_ex":false,"enable_static_kernel":false}}'
+      --no-swa-bounded-replay
+      --async-scheduling
+      --engram-config '{"cpu_offload":true,"dp_shared_memory":true}'
+      --additional-config '{"ascend_compilation_config":{"enable_npugraph_ex":true,"enable_static_kernel":false},"enable_cpu_binding":true,"enable_fused_mc2":1,"enable_flashcomm1":false,"enable_shared_expert_dp":true}'
       --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
       --speculative-config '{"method":"dspark","num_speculative_tokens":5}'
 

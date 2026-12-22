@@ -1,14 +1,14 @@
 # A3-560T single-node (16 NPUs) performance validation for the top32 BF16
 # DeepSeek-V4.1-Flash checkpoint.
 test_cases:
-  - name: DeepSeek_V41_Flash_BF16_top32_A3
+  - name: DeepSeek-V4.1-Flash-BF16-top32-A3
     model: vllm-ascend/DeepSeek-V4.1-flash-bf16-top32
     envs:
       ASCEND_RT_VISIBLE_DEVICES: "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15"
       SERVER_PORT: DEFAULT_PORT
       VLLM_USE_MODELSCOPE: "true"
       VLLM_USE_V2_MODEL_RUNNER: "1"
-      VLLM_ENGINE_READY_TIMEOUT_S: "36000"
+      VLLM_ENGINE_READY_TIMEOUT_S: "3600"
       PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
       HCCL_BUFFSIZE: "1024"
       HCCL_OP_EXPANSION_MODE: AIV
@@ -67,8 +67,8 @@ test_cases:
         dataset_conf: gsm8k/gsm8k_gen_0_shot_cot_str_perf
         num_prompts: 32
         max_out_len: 2048
-        batch_size: 12
-        request_rate: 10000
+        batch_size: 8
+        request_rate: 0
         temperature: 0
         seed: 42
         ignore_eos: true
