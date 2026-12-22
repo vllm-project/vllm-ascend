@@ -5,7 +5,8 @@
 import dataclasses
 from collections.abc import Callable
 from contextlib import contextmanager
-from dataclasses import dataclass, fields
+from dataclasses import dataclass
+from functools import partial
 from typing import Any, ClassVar
 
 import torch
@@ -236,24 +237,6 @@ class AscendDSAV41PCPMetadata(AscendDSAV41Metadata):
     hidden_restore_idx: torch.Tensor
     c2_metadata: V41PCPC2Metadata
 
-    @classmethod
-    def from_local_metadata(
-        cls,
-        local: AscendDSAV41Metadata,
-        global_metadata: AscendDSAV41Metadata,
-        local_num_tokens_after_padding: int,
-        hidden_restore_idx: torch.Tensor,
-        c2_metadata: V41PCPC2Metadata,
-    ) -> "AscendDSAV41PCPMetadata":
-        values = {field.name: getattr(local, field.name) for field in fields(AscendDSAV41Metadata)}
-        values["global_metadata"] = global_metadata
-        return cls(
-            **values,
-            local_num_tokens_after_padding=local_num_tokens_after_padding,
-            hidden_restore_idx=hidden_restore_idx,
-            c2_metadata=c2_metadata,
-        )
-
 
 class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
     """Build PCP-local queries and scheduler-global cache-write controls."""
@@ -366,7 +349,41 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
             cos_views[layer_name], sin_views[layer_name] = views
         return cos_views, sin_views
 
-    def _build_empty_local_metadata(self, common: AscendCommonAttentionMetadata) -> AscendDSAV41Metadata:
+    def _local_metadata_factory(
+        self, local_batch, pcp_context, local_common, global_common, full_graph_mode
+    ) -> Callable[..., AscendDSAV41PCPMetadata]:
+        # Only the rank layout is shared. Each call creates a fresh object
+        # and the builder attaches its own global cache plane after local setup.
+        factory = local_batch.get("metadata_factory")
+        if factory is None:
+            batch = pcp_context.global_batch
+            c2_metadata = build_v41_pcp_c2_metadata(
+                batch,
+                self._pcp_world_size,
+                self._pcp_rank,
+                self._seq_lens.device,
+                decode_sharded=self._is_decode_sharded,
+                dcp_world_size=self.dcp_size,
+                min_send_rows=local_common.num_input_tokens if full_graph_mode else 0,
+                num_local_reqs=local_common.num_reqs,
+                num_ring_rows=global_common.num_input_tokens if full_graph_mode else 0,
+                buffers=self._pcp_context_owner._c2_metadata_buffers if full_graph_mode else None,
+                buffer_capacity=max(self._max_tokens, self._seq_lens.numel()),
+            )
+            factory = partial(
+                AscendDSAV41PCPMetadata,
+                local_num_tokens_after_padding=local_common.num_input_tokens,
+                hidden_restore_idx=pcp_context.hidden_restore_idx,
+                c2_metadata=c2_metadata,
+            )
+            local_batch["metadata_factory"] = factory
+        return factory
+
+    def _build_empty_local_metadata(
+        self,
+        common: AscendCommonAttentionMetadata,
+        metadata_factory: Callable[..., AscendDSAV41Metadata] = AscendDSAV41Metadata,
+    ) -> AscendDSAV41Metadata:
         # Clear controls retained by captured graphs, including local C2 pooling.
         self._device_metadata_tasks = ()
         self._smla_metadata.zero_()
@@ -377,7 +394,7 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
         num_tokens, num_reqs = common.num_input_tokens, common.num_reqs
         is_state = self._cache_kind == "compressor_state"
         slots = self._slot_mapping if is_state else self._slot_mapping_2d
-        return AscendDSAV41Metadata(
+        return metadata_factory(
             block_table=common.block_table_tensor[:num_reqs],
             query_start_loc=common.query_start_loc[: num_reqs + 1],
             query_start_loc_cpu=common.query_start_loc_cpu,
@@ -572,8 +589,12 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
             global_metadata = self._build_global_metadata(common_prefix_len, global_common, fast_build, global_kwargs)
             self._attach_dcp_read_layout(global_metadata, global_cache=True)
 
+            factory = self._local_metadata_factory(
+                shared.setdefault("pcp_local", {}), pcp_context, local_common, global_common, full_graph_mode
+            )
+
         if needs_global_metadata and local_common.num_actual_tokens == 0:
-            local_metadata = self._build_empty_local_metadata(local_common)
+            local_metadata = self._build_empty_local_metadata(local_common, factory)
             local_metadata.is_runtime_idle_dp = kwargs.get("is_runtime_idle_dp", False)
         else:
             local_kwargs = dict(kwargs)
@@ -613,26 +634,8 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
                 indices = torch.tensor(rows, device=layout.block_table.device, dtype=torch.long)
                 shared[key] = indices
             local_metadata.dcp_read_layout = layout.for_query_rows(indices, local_metadata.num_reqs)
-        c2_metadata = shared.get("c2_metadata")
-        if c2_metadata is None:
-            batch = pcp_context.global_batch
-            c2_metadata = build_v41_pcp_c2_metadata(
-                batch,
-                self._pcp_world_size,
-                self._pcp_rank,
-                self._seq_lens.device,
-                decode_sharded=self._is_decode_sharded,
-                dcp_world_size=self.dcp_size,
-                min_send_rows=local_common.num_input_tokens if full_graph_mode else 0,
-                num_local_reqs=local_common.num_reqs,
-                num_ring_rows=global_common.num_input_tokens if full_graph_mode else 0,
-                buffers=self._pcp_context_owner._c2_metadata_buffers if full_graph_mode else None,
-                buffer_capacity=max(self._max_tokens, self._seq_lens.numel()),
-            )
-            shared["c2_metadata"] = c2_metadata
-        return AscendDSAV41PCPMetadata.from_local_metadata(
-            local_metadata, global_metadata, local_common.num_input_tokens, pcp_context.hidden_restore_idx, c2_metadata
-        )
+        local_metadata.global_metadata = global_metadata
+        return local_metadata
 
 
 class AscendDSAV41PCPStateMetadataBuilder(

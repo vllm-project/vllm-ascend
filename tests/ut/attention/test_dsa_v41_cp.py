@@ -688,6 +688,39 @@ def _build_planes(builders, batch):
 
 
 class TestPCPMetadata:
+    @pytest.mark.parametrize("scenario,rank", [("decode", 0), ("prefill", 1), ("empty", 1)])
+    def test_local_builder_returns_final_pcp_object(self, builders, monkeypatch, scenario, rank):
+        owners = builders(2, rank, specialized=True, decode_sharded=True)
+        batch = _batch(2, rank, scenario, decode_sharded=True)
+        builder = owners["swa"]
+        method = "_new_req_metadata" if batch.local_ids else "_build_empty_local_metadata"
+        create = getattr(builder, method)
+        created = []
+
+        def record(*args, **kwargs):
+            local = create(*args, **kwargs)
+            assert local.global_metadata is None
+            marker = torch.zeros(1)
+            builder._publish_task(
+                {}, "identity", marker, dsa_v41.DeviceMetadataStage.ATTENTION, lambda: created.append(local)
+            )
+            return local
+
+        monkeypatch.setattr(builder, method, record)
+        with builder.defer_device_metadata(in_graph=batch.graph):
+            result = _build_planes(owners, batch)
+        assert not created
+        for task in builder.take_device_metadata_tasks():
+            task.run()
+        swa = result[PREFIXES["swa"]]
+        assert len(created) == 1 and created[0] is swa
+        assert isinstance(swa, dsa_v41_cp.AscendDSAV41PCPMetadata)
+        for kind, prefix in PREFIXES.items():
+            local = result[prefix]
+            assert local.c2_metadata is swa.c2_metadata
+            assert local.global_metadata.cache_kind == kind
+            assert not isinstance(local.global_metadata, dsa_v41_cp.AscendDSAV41PCPMetadata)
+
     def test_sharded_decode_graph_reuses_c2_buffers_and_masks_padding(self, builders):
         owners = builders(2, 1, specialized=True, decode_sharded=True)
         addresses = None
