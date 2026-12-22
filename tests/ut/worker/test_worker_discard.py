@@ -53,6 +53,8 @@ def worker(monkeypatch, calls):
         model_config=SimpleNamespace(enable_nccl_comm_suspend=False),
         load_config=SimpleNamespace(release_weight_page_cache=False),
     )
+    worker.model_config = SimpleNamespace(sleep_preserve_parameter_names=[])
+    worker.speculative_config = None
     worker._sleep_mode_backend = calls.backend
     worker._extra_cleanup_pending = False
     worker._kv_cache_reclaimable = False
@@ -318,7 +320,6 @@ def test_level2_sleep_and_full_wake_up_restores_c8_mxfp_v_scale_bytes(worker, ca
         raw.zero_()
 
     calls.backend.suspend.side_effect = suspend
-    worker.model_config = SimpleNamespace(sleep_preserve_parameter_names=[])
     worker.model_runner = runner
 
     worker.sleep(level=2)
@@ -363,7 +364,7 @@ def test_weight_update_rejects_changed_dense_v_scales_while_kv_resident(monkeypa
 
     updated_scale = layer.v_cache_scale.clone()
 
-    def update(*_args):
+    def update(*_args, **_kwargs):
         layer.v_cache_scale.copy_(updated_scale)
 
     target = runner if operation == "reload_weights" else gpu_worker.Worker
@@ -399,7 +400,6 @@ def test_weight_update_refreshes_c8_mxfp_v_scale_snapshot_for_next_kv_wake(monke
         raw.zero_()
 
     calls.backend.suspend.side_effect = suspend
-    worker.model_config = SimpleNamespace(sleep_preserve_parameter_names=[])
     worker.model_runner = runner
     monkeypatch.setattr(NPUWorker, "_refresh_recurrent_gate_biases", lambda self: None)
 

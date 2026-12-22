@@ -21,8 +21,8 @@ import copy
 import gc
 import logging
 import subprocess
-from collections.abc import Iterator
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from collections.abc import Iterable, Iterator
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from dataclasses import replace
 from datetime import timedelta
 from threading import RLock
@@ -125,7 +125,7 @@ from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 from vllm_ascend.patch.worker.patch_async_output import AscendAsyncOutput
 from vllm_ascend.platform import NPUPlatform, _force_fx_aot_cache
 from vllm_ascend.profiler.torch_npu_profiler import TorchNPUProfilerWrapper
-from vllm_ascend.quantization.method_adapters import validate_quantized_weight_reload
+from vllm_ascend.quantization.method_adapters import require_repacked_mxfp8_weights, validate_quantized_weight_reload
 from vllm_ascend.utils import (
     check_ascend_device_type,
     enable_custom_op,
@@ -1668,13 +1668,34 @@ class NPUWorker(GPUWorker):
         self._refresh_recurrent_gate_biases()
         refresh_mxfp_v_scales(self._forward_context_layers(), kv_resident=not self._kv_cache_suspended)
 
-    def reload_weights(self, *args, **kwargs) -> None:
-        # Check checkpoint iterators before the runner enters direct reload.
-        weights_iterator = args[0] if args else kwargs.get("weights_iterator")
-        is_checkpoint_format = args[2] if len(args) > 2 else kwargs.get("is_checkpoint_format", True)
-        if weights_iterator is not None and is_checkpoint_format:
-            validate_quantized_weight_reload(self.get_model(), self.model_config, is_draft=False)
-        self.model_runner.reload_weights(*args, **kwargs)
+    def reload_weights(
+        self,
+        weights_iterator: Iterable[tuple[str, torch.Tensor]] | None = None,
+        weights_path: str | None = None,
+        is_checkpoint_format: bool = True,
+    ) -> None:
+        with ExitStack() as stack:
+            if is_checkpoint_format and weights_iterator is not None:
+                validate_quantized_weight_reload(self.get_model(), self.model_config, is_draft=False)
+            elif is_checkpoint_format:
+                if self.model_config.sleep_preserve_parameter_names:
+                    stack.enter_context(require_repacked_mxfp8_weights(self.get_model(), self.model_config))
+                # A runner may load an in-checkpoint draft before the target.
+                spec = self.speculative_config
+                draft_config = spec.draft_model_config if spec is not None else None
+                if (
+                    draft_config is not None
+                    and draft_config is not self.model_config
+                    and draft_config.sleep_preserve_parameter_names
+                ):
+                    draft = self.get_draft_model()
+                    if draft is not None:
+                        stack.enter_context(require_repacked_mxfp8_weights(draft, draft_config))
+            self.model_runner.reload_weights(
+                weights_iterator=weights_iterator,
+                weights_path=weights_path,
+                is_checkpoint_format=is_checkpoint_format,
+            )
         self._refresh_after_weight_update()
 
     def check_health(self) -> None:
