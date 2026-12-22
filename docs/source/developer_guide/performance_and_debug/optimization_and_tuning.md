@@ -228,3 +228,17 @@ Parameter Details
 Before comparing configurations, confirm the effective value from the `block_size` label of `vllm:cache_config_info` in the `/metrics` endpoint.
 
 Smaller block sizes allocate KV cache at a finer granularity, which can reduce unused cache capacity for short requests and allow finer-grained prefix cache reuse, but they create more blocks and increase block-table and scheduling metadata overhead. Larger block sizes reduce that metadata overhead and can be preferable for long sequences, but allocate KV cache more coarsely, which can waste capacity when many requests are short. Choose the block size according to the request-length distribution and available KV cache capacity.
+
+#### Measured sensitivity (8-card Ascend, block_size 32 vs 64)
+
+On one 8-card Ascend deployment (TP8 + EP, W8A8 MoE; frozen hash-verified prompt set; continuous dispatch; strict 60 s windows; 5 windows per arm; warm-up discarded):
+
+| Workload | block_size=32 | block_size=64 | Change |
+| --- | --- | --- | --- |
+| Short requests, c=32 (tok/s) | 167.77 / 164.70 | 134.20 / 135.75 | -19 % |
+| 64 K prefill TTFT p50 | - | - | -0.5 % |
+| 200 K prefill TTFT p50 | - | - | +1.5 % |
+
+Caveats: the block_size=32 baseline was collected the previous day, so this is an observed difference (attribution pending), not a clean same-day A/B; absolute numbers are machine-specific, and only the direction (a cost on short requests, no measurable long-context benefit) is intended to transfer.
+
+**Recommended for.** Workloads with many short, high-concurrency requests. Measure both settings under the same protocol before changing the default. The takeaway is not a global default recommendation: verify the effective value, then compare.
