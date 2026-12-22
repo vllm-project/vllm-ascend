@@ -17,7 +17,37 @@ configuration, test and hot-path rules. Report each root cause once.
   rollout that silently loses its requested mode. Check independent options
   such as routed-expert capture against their own switches.
 
-## Weight updates
+## Weight update implementation
+
+- `L2-rl#update-lifecycle-reuse` [Default: SHOULD-FIX]: When changing
+  `NPUWorker`, trace how it delegates session state, target or draft
+  selection and per-rank payload dispatch to the upstream worker. Place
+  NPU preflight checks before `super()._start_weight_update(is_draft=...)`
+  and refresh derived state after `super().finish_weight_update()` succeeds.
+  Compare HCCL with the pinned NCCL engines and NPU IPC with the IPC
+  engines. Reuse their trainer and worker flows and metadata types when
+  compatible. For extended update metadata, check whether the subclass
+  retains the parent's validation, for example via `super().__post_init__()`.
+  Identify the hook and behavior a local copy misses. Allow overrides
+  for device operations or missing upstream hooks.
+- `L2-rl#weight-processing` [Default: SHOULD-FIX]: Separate parameters
+  owned by the checkpoint loader from tensors derived for NPU kernels.
+  Set layout flags before the affected layer's first conversion. For
+  example, set `skip_weight_nz_conversion` during layer construction.
+  Rebuild derived tensors in `process_weights_after_loading` when that
+  hook runs on the affected reload path. Prefer `refill_derived` where
+  supported. Allow equivalent in-place refresh or a later hook for
+  cross-layer state. Name the parameter and the phase that transforms
+  it twice, creates a redundant copy or replaces storage used by a graph.
+- `L2-rl#model-adaptation` [Default: SHOULD-FIX]: For model-specific
+  checkpoint layouts or host staging, trace the decision from the model
+  or reload adapter to the transfer engine. The adapter can declare
+  which tensors need staging. IPC and HCCL handle device mappings,
+  packing and transport. Flag a model-name check in a shared engine
+  when it misclassifies a supported variant or duplicates an existing
+  adapter decision. Keep checks on transport capabilities in the engine.
+
+## Weight update correctness
 
 - `L2-rl#targeted-change` [Default: SHOULD-FIX]: Map each checkpoint key
   through aliases and fused shards to the module that records the load
@@ -143,6 +173,30 @@ sampling or replay call to its registered NPU implementation.
   decode positions through batch reordering and trace exhaustion. A forced
   token must carry its own logprob from the model distribution. Check that
   neighboring requests without a trace keep normal sampling behavior.
+
+## Adding a model to weight transfer E2E tests
+
+Shared helpers live under `tests/e2e/common/rlhf/weight_transfer/`.
+
+- `L2-rl#e2e-model-registration` [Default: SHOULD-FIX]: Start with a
+  `WeightUpdateModelCase` in `case.py` for the model, overrides, prompts
+  and server arguments. Use `checkpoint_adapters.py` for checkpoint name
+  mappings and fused parameter expansion. Where `FixedRandomWeightSource`
+  cannot produce the payload, select a custom source in `weight_source.py`
+  through the case's `weight_source_factory`. Trace `make_weight_source`
+  for both startup and live updates. Check whether the source can reuse
+  the checkpoint asset and shard writers. Flag a second registry or
+  model branch that bypasses a case setting or drops required assets.
+- `L2-rl#e2e-transaction-reuse` [Default: SHOULD-FIX]: For a new model
+  using an existing update sequence, parameterize the test entry point
+  with the case and supported modes. Follow it to
+  `run_npu_ipc_weight_transfer_transaction` in `npu_ipc.py` or
+  `run_hccl_weight_transfer_transaction` in `hccl.py`. Check `draft.py`
+  for shared draft sequencing and `reference_check.py` for server setup
+  and cold-load comparisons. Identify a duplicated step and the behavior
+  it loses, such as resuming after a failed send or skipping a reference
+  round. Allow a separate runner for a genuinely different protocol or
+  sequence of updates.
 
 ## Rollout regression tests
 
