@@ -34,6 +34,7 @@ import sys
 import tempfile
 from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ProcessPoolExecutor
+from copy import copy
 from dataclasses import dataclass
 from functools import cache, cached_property
 from importlib import import_module
@@ -522,7 +523,7 @@ MXFP8_SCHEME = MXQuantScheme(
 
 
 def build_msmodelslim_quant_description(
-    parameters: list[tuple[str, tuple[int, ...], torch.dtype]], scheme: MXQuantScheme, *, case_id: str
+    parameters: list[ParamMeta], scheme: MXQuantScheme, *, case_id: str
 ) -> dict[str, str | int]:
     """Build a synthetic ModelSlim recipe from the reduced model's expanded checkpoint metadata."""
     description: dict[str, str | int] = {
@@ -538,7 +539,8 @@ def build_msmodelslim_quant_description(
         "router",
         "shared_expert_gate",
     }
-    for name, shape, _ in parameters:
+    for param in parameters:
+        name, shape = param.name, param.shape
         if not name.endswith(".weight"):
             continue
         module = name.removesuffix(".weight").rsplit(".", 1)[-1]
@@ -549,7 +551,7 @@ def build_msmodelslim_quant_description(
     return description
 
 
-class MXFPWeightSource(FixedRandomWeightSource):
+class MXFPWeightSource(WeightSource):
     """Simulate a trainer exporting BF16 master weights as MX weights/scales.
 
     The case selects the export scheme. The same iterator writes the
@@ -564,17 +566,20 @@ class MXFPWeightSource(FixedRandomWeightSource):
         seed: int = FIXED_WEIGHT_SEED,
         scheme: MXQuantScheme = MXFP8_SCHEME,
     ) -> None:
-        super().__init__(case, device, seed=seed)
+        self._case = case
+        self.case_id = case.id
+        self.seed = seed
         self._scheme = scheme
-        self.quant_description = build_msmodelslim_quant_description(self._parameters, scheme, case_id=self.case_id)
+        self._bf16 = FixedRandomWeightSource(case, device, seed=seed)
+        self.quant_description = build_msmodelslim_quant_description(self._bf16.metadata, scheme, case_id=self.case_id)
 
     @cached_property
     def metadata(self) -> list[ParamMeta]:
-        # Use the original checkpoint shapes. Only the exported metadata is cached.
         result = []
-        for name, shape, dtype in self._parameters:
+        for param in self._bf16.metadata:
+            name, shape = param.name, param.shape
             if self.quant_description.get(name) != self._scheme.quant_type:
-                result.append(ParamMeta(name, dtype, shape))
+                result.append(param)
                 continue
             if shape[-1] % self._scheme.weight_pack_factor:
                 raise ValueError(f"{name}: input dimension is not divisible by {self._scheme.weight_pack_factor}")
@@ -585,8 +590,11 @@ class MXFPWeightSource(FixedRandomWeightSource):
         return result
 
     def __iter__(self) -> Iterator[tuple[str, torch.Tensor]]:
+        # IPC can shallow-copy the exporter for B. Keep each iterator's seed independent.
+        source = copy(self._bf16)
+        source.seed = self.seed
         with torch.no_grad():
-            for name, tensor in super().__iter__():
+            for name, tensor in source.iter_full():
                 if self.quant_description.get(name) != self._scheme.quant_type:
                     yield name, tensor
                     continue
@@ -595,6 +603,9 @@ class MXFPWeightSource(FixedRandomWeightSource):
                 shape = (*tensor.shape[:-1], tensor.shape[-1] // self._scheme.weight_pack_factor)
                 yield name, weight.view(self._scheme.weight_dtype).reshape(shape).contiguous()
                 yield name + "_scale", scale.view(torch.uint8).flatten(-2, -1)[..., :groups].contiguous()
+
+    def iter_full(self) -> Iterator[tuple[str, torch.Tensor]]:
+        return iter(self)
 
     def write_model_config(self, directory: str | Path) -> None:
         """Write the two files needed to initialize a dummy ModelSlim model."""

@@ -22,7 +22,7 @@ class _KimiSharedGateUpMXFP8LinearMethod(AscendW8A8MXFP8DynamicLinearMethod):
         self.__dict__.update(vars(method))
 
     def process_weights_after_loading(self, layer):
-        if getattr(layer, "_already_called_process_weights_after_loading", False):
+        if getattr(layer, "_mxfp8_transformed", False):
             return
 
         weight = layer.weight.data
@@ -58,7 +58,7 @@ class _KimiSharedGateUpMXFP8LinearMethod(AscendW8A8MXFP8DynamicLinearMethod):
         # select the NK NZ QMM path instead of the KN Stream-K layout.
         layer.weight.data = layer._mxfp8_weight_buf.transpose(0, 1)
         layer.weight_scale.data = layer._mxfp8_scale_buf.transpose(0, 1)
-        layer._already_called_process_weights_after_loading = True
+        layer._mxfp8_transformed = True
 
 
 def _configure_shared_expert_mxfp8(shared_expert):
