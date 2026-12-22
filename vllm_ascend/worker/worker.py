@@ -125,7 +125,7 @@ from vllm_ascend.patch.worker.patch_async_output import AscendAsyncOutput
 from vllm_ascend.platform import NPUPlatform, _force_fx_aot_cache
 from vllm_ascend.profiler.torch_npu_profiler import TorchNPUProfilerWrapper
 from vllm_ascend.quantization.weight_reload import (
-    check_layerwise_disk_reload,
+    check_layerwise_checkpoint_reload,
     require_repacked_mxfp8_weights,
     validate_quantized_weight_reload,
 )
@@ -1680,14 +1680,15 @@ class NPUWorker(GPUWorker):
 
     @contextmanager
     def _guard_weight_reload(self, *, is_checkpoint_format: bool, from_iterator: bool) -> Iterator[None]:
-        """Preflight checkpoint iterators or scope preservation rules to a disk reload."""
+        """Check layerwise delivery for both checkpoint sources and scope direct exemptions to disk."""
         with ExitStack() as stack:
-            if is_checkpoint_format and from_iterator:
-                validate_quantized_weight_reload(self.get_model(), self.model_config, is_draft=False)
-            elif is_checkpoint_format:
-                stack.enter_context(check_layerwise_disk_reload())
-                for model, config in self._iter_disk_reload_models():
-                    stack.enter_context(require_repacked_mxfp8_weights(model, config))
+            if is_checkpoint_format:
+                stack.enter_context(check_layerwise_checkpoint_reload())
+                if from_iterator:
+                    validate_quantized_weight_reload(self.get_model(), self.model_config, is_draft=False)
+                else:
+                    for model, config in self._iter_disk_reload_models():
+                        stack.enter_context(require_repacked_mxfp8_weights(model, config))
             yield
 
     def reload_weights(

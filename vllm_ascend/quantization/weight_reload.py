@@ -15,30 +15,39 @@ from vllm.model_executor.model_loader.reload import layerwise
 from vllm.model_executor.model_loader.reload.direct import reloads_directly
 from vllm.model_executor.model_loader.reload.meta import SKIP_LOAD_TENSORS, SKIP_TENSORS
 
+from .methods.w8a8.fp8_block import AscendFp8BlockLinearMethod
 from .methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicFusedMoEMethod, AscendW8A8MXFP8DynamicLinearMethod
 
 _MXFP8_METHODS = (AscendW8A8MXFP8DynamicLinearMethod, AscendW8A8MXFP8DynamicFusedMoEMethod)
 _MXFP8_WEIGHTS = {"weight", "weight_scale", "w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale"}
-_missing_disk_weights: ContextVar[list[str] | None] = ContextVar("missing_mxfp8_disk_weights", default=None)
+_BLOCK_FP8_WEIGHTS = {"weight", "weight_scale_inv"}
+_missing_checkpoint_weights: ContextVar[list[str] | None] = ContextVar("missing_mxfp8_checkpoint_weights", default=None)
 
 
 @contextmanager
-def check_layerwise_disk_reload() -> Iterator[None]:
+def check_layerwise_checkpoint_reload() -> Iterator[None]:
     """Let vLLM finish restoring all layers before reporting an incomplete checkpoint."""
     missing: list[str] = []
-    token = _missing_disk_weights.set(missing)
+    token = _missing_checkpoint_weights.set(missing)
     try:
         yield
         if missing:
             raise ValueError(f"Layerwise reload is missing MXFP8 parameters: {missing}. Resend the full layer.")
     finally:
-        _missing_disk_weights.reset(token)
+        _missing_checkpoint_weights.reset(token)
+
+
+def _uses_mxfp8(scheme: object) -> bool:
+    if isinstance(scheme, AscendFp8BlockLinearMethod):
+        # Cold-start processing selects MXFP8 or the dense fallback per projection.
+        return scheme.use_mxfp8
+    return isinstance(scheme, _MXFP8_METHODS)
 
 
 def skip_incomplete_mxfp8_layer(layer: torch.nn.Module, scheme: object) -> bool:
     """Keep a touched layer's kernel weights if its checkpoint omits a weight or scale."""
-    missing = _missing_disk_weights.get()
-    if missing is None or not isinstance(scheme, _MXFP8_METHODS):
+    missing = _missing_checkpoint_weights.get()
+    if missing is None or not _uses_mxfp8(scheme):
         return False
 
     info = layerwise.LAYERWISE_INFO.get(layer)
@@ -48,7 +57,8 @@ def skip_incomplete_mxfp8_layer(layer: torch.nn.Module, scheme: object) -> bool:
     # Check the names reported by the buffered loaders. Bias stays in
     # place, but loading it alone still materializes zero-filled MXFP8 tensors.
     loaded = {name for name, _ in info.loaded_weights}
-    absent = (info.restore_metadata[0].keys() & _MXFP8_WEIGHTS) - loaded
+    required = _BLOCK_FP8_WEIGHTS if isinstance(scheme, AscendFp8BlockLinearMethod) else _MXFP8_WEIGHTS
+    absent = (info.restore_metadata[0].keys() & required) - loaded
     if not absent:
         return False
 
@@ -71,20 +81,18 @@ def _preserved_parameters(
     }
 
 
-def _mxfp8_layers(
-    model: torch.nn.Module,
-) -> Iterator[tuple[torch.nn.Module, AscendW8A8MXFP8DynamicLinearMethod | AscendW8A8MXFP8DynamicFusedMoEMethod]]:
-    for layer in model.modules():
+def _mxfp8_layers(model: torch.nn.Module, *, is_draft: bool = False) -> Iterator[tuple[str, torch.nn.Module, object]]:
+    for prefix, layer in model.named_modules(prefix="draft" if is_draft else ""):
         method = getattr(layer, "quant_method", None)
-        scheme = method if isinstance(method, _MXFP8_METHODS) else getattr(method, "quant_method", None)
-        if isinstance(scheme, _MXFP8_METHODS):
-            yield layer, scheme
+        scheme = method if _uses_mxfp8(method) else getattr(method, "quant_method", None)
+        if _uses_mxfp8(scheme):
+            yield prefix, layer, scheme
 
 
 def _repacked_mxfp8_parameters(model: torch.nn.Module) -> set[torch.nn.Parameter]:
     # Match by identity so a tied parameter cannot be exempted under another name.
     repacked = set()
-    for layer, scheme in _mxfp8_layers(model):
+    for _, layer, scheme in _mxfp8_layers(model):
         if not isinstance(scheme, AscendW8A8MXFP8DynamicLinearMethod):
             continue
         for name, param in layer.named_parameters(recurse=False, remove_duplicate=False):
@@ -100,10 +108,9 @@ def validate_quantized_weight_reload(model: torch.nn.Module, model_config: Model
         return
 
     matched = _preserved_parameters(model, patterns, is_draft=is_draft)
-    if not matched:
-        return
-
     if reloads_directly(model):
+        if not matched:
+            return
         repacked = _repacked_mxfp8_parameters(model)
         for name, param in matched.items():
             if param in repacked:
@@ -116,18 +123,26 @@ def validate_quantized_weight_reload(model: torch.nn.Module, model_config: Model
     # Bias can trigger processing but stays in its original storage. Only
     # omitted parameters that vLLM materializes from meta risk being zeroed.
     preserved = {param: name for name, param in matched.items()}
-    for layer, _ in _mxfp8_layers(model):
+    for prefix, layer, scheme in _mxfp8_layers(model, is_draft=is_draft):
         params = dict(layer.named_parameters(recurse=False))
-        touched = any(param not in preserved for name, param in params.items() if name not in SKIP_LOAD_TENSORS)
-        if not touched:
+        if isinstance(scheme, AscendFp8BlockLinearMethod):
+            # The live weight_scale was derived at cold start. Match the original
+            # weight_scale_inv even though the layer no longer registers it.
+            names = _BLOCK_FP8_WEIGHTS | ({"bias"} if "bias" in params else set())
+            paths = {name: f"{prefix}.{name}" if prefix else name for name in names}
+            kept = {name: path for name, path in paths.items() if any(fnmatchcase(path, p) for p in patterns)}
+        else:
+            names = set(params)
+            kept = {name: preserved[param] for name, param in params.items() if param in preserved}
+
+        if not names - kept.keys() - SKIP_LOAD_TENSORS:
             continue
-        for name, param in params.items():
-            if name in SKIP_TENSORS or param not in preserved:
-                continue
-            raise ValueError(
-                f"Layerwise reload cannot preserve MXFP8 parameter {preserved[param]!r} "
-                "while loading part of its layer. Resend its weights and scales or preserve the entire layer."
-            )
+        for name, path in kept.items():
+            if name not in SKIP_TENSORS:
+                raise ValueError(
+                    f"Layerwise reload cannot preserve MXFP8 parameter {path!r} "
+                    "while loading part of its layer. Resend its weights and scales or preserve the entire layer."
+                )
 
 
 @contextmanager

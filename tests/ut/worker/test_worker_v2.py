@@ -815,7 +815,7 @@ class TestNPUWorkerV2WeightUpdate(TestBase):
             weights_iterator=full, weights_path=None, is_checkpoint_format=True
         )
 
-    def _make_mxfp8_disk_worker(self, *, direct):
+    def _make_mxfp8_reload_worker(self, *, direct):
         # Use the real loader and record the checkpoint layout before cold-start processing.
         worker = self._make_mxfp8_worker(direct=False)
         model = worker.get_model()
@@ -876,7 +876,7 @@ class TestNPUWorkerV2WeightUpdate(TestBase):
             ("proj.weight", "proj.weight_scale"),
         ):
             with self.subTest(omitted=omitted), TemporaryDirectory() as directory:
-                worker, layer, checkpoint = self._make_mxfp8_disk_worker(direct=True)
+                worker, layer, checkpoint = self._make_mxfp8_reload_worker(direct=True)
                 pointers = (layer.weight.data_ptr(), layer.weight_scale.data_ptr())
                 patterns = ["proj.weight*"]
                 worker.model_config.sleep_preserve_parameter_names = patterns
@@ -902,34 +902,43 @@ class TestNPUWorkerV2WeightUpdate(TestBase):
                 self.assertIs(worker.model_config.sleep_preserve_parameter_names, patterns)
 
     @torch.no_grad()
-    def test_mxfp8_layerwise_disk_reload_checks_delivered_weights(self):
-        for pattern, omitted, reject in (
-            ("proj.weight_scale", ("proj.weight_scale",), True),
-            ("proj.weight", ("proj.weight",), True),
-            ("proj.weight*", ("proj.weight", "proj.weight_scale"), True),
-            ("proj.bias", ("proj.bias",), False),
-            ("proj.*", ("proj.weight", "proj.weight_scale", "proj.bias"), False),
+    def test_mxfp8_layerwise_reload_checks_delivered_weights(self):
+        def reload(worker, payload, directory):
+            if directory is None:
+                worker.reload_weights(weights_iterator=iter(payload.items()))
+            else:
+                torch.save(payload, Path(directory) / "model.pt")
+                worker.reload_weights(weights_path=directory)
+
+        for source, pattern, omitted, reject in (
+            ("iterator", None, ("proj.weight_scale",), True),
+            ("iterator", None, ("proj.weight",), True),
+            ("disk", "proj.weight_scale", ("proj.weight_scale",), True),
+            ("disk", "proj.weight", ("proj.weight",), True),
+            ("disk", "proj.weight*", ("proj.weight", "proj.weight_scale"), True),
+            ("disk", "proj.bias", ("proj.bias",), False),
+            ("disk", "proj.*", ("proj.weight", "proj.weight_scale", "proj.bias"), False),
         ):
-            with self.subTest(omitted=omitted), TemporaryDirectory() as directory:
-                worker, layer, checkpoint = self._make_mxfp8_disk_worker(direct=False)
-                worker.model_config.sleep_preserve_parameter_names = [pattern]
+            with self.subTest(source=source, omitted=omitted), TemporaryDirectory() as directory:
+                worker, layer, checkpoint = self._make_mxfp8_reload_worker(direct=False)
+                worker.model_config.sleep_preserve_parameter_names = [pattern] if pattern else []
                 pointers = (layer.weight.data_ptr(), layer.weight_scale.data_ptr())
                 old_weight, old_scale = layer.weight.float().clone(), layer.weight_scale.clone()
-                path = Path(directory) / "model.pt"
-                torch.save({key: value for key, value in checkpoint.items() if key not in omitted}, path)
 
+                path = directory if source == "disk" else None
+                payload = {key: value for key, value in checkpoint.items() if key not in omitted}
                 if reject:
                     with self.assertRaisesRegex(ValueError, "Layerwise reload.*missing") as error:
-                        worker.reload_weights(weights_path=directory)
+                        reload(worker, payload, path)
                     for name in omitted:
                         self.assertIn(repr(name), str(error.exception))
                     worker._refresh_after_weight_update.assert_not_called()
                     torch.testing.assert_close(layer.weight.float(), old_weight)
                     torch.testing.assert_close(layer.weight_scale, old_scale)
                     self.assertEqual((layer.weight.data_ptr(), layer.weight_scale.data_ptr()), pointers)
-                    # The same preservation rule must allow a complete retry.
-                    torch.save(checkpoint, path)
-                worker.reload_weights(weights_path=directory)
+                    # A complete retry must succeed with the same preservation rules.
+                    payload = checkpoint
+                reload(worker, payload, path)
                 worker._refresh_after_weight_update.assert_called_once_with()
                 self.assertEqual((layer.weight.data_ptr(), layer.weight_scale.data_ptr()), pointers)
                 if pattern == "proj.*":
