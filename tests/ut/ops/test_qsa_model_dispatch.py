@@ -5,6 +5,7 @@
 import ast
 from pathlib import Path
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import Mock
 
 import pytest
@@ -32,11 +33,16 @@ def _load_dispatch(class_name, methods, base, **dependencies):
     ]
     module = ast.fix_missing_locations(
         ast.Module(
-            body=[ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0), *helpers, cls],
+            body=[
+                ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0),
+                *helpers,
+                *[n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_compress_qsa_groups"],
+                cls,
+            ],
             type_ignores=[],
         )
     )
-    namespace = {"torch": torch, "Base": base, **dependencies}
+    namespace = {"torch": torch, "cast": cast, "Base": base, "use_qsa_hotpath": lambda: True, **dependencies}
     exec(compile(module, str(path), "exec"), namespace)
     return namespace[class_name]()
 
@@ -57,7 +63,11 @@ def test_main_projection_dispatch_uses_real_eligibility(monkeypatch, case):
     fused_result = tuple(object() for _ in range(4))
     fallback = Mock(return_value=fallback_result)
     base = type("Base", (), {"_project_qkv_gate": fallback})
-    layer = _load_dispatch("AscendQwen4ExpQSAAttention", {"_main_fused_norm_rope_eligible", "_project_qkv_gate"}, base)
+    layer = _load_dispatch(
+        "AscendQwen4ExpQSAAttention",
+        {"_fused_prepare_rope_eligible", "_main_fused_norm_rope_eligible", "_project_qkv_gate"},
+        base,
+    )
     layer.layer_name = "mtp.layers.0" if case == "mtp" else "model.layers.0"
     layer.attn_output_gate = True
     layer.num_heads, layer.num_kv_heads, layer.head_dim = 2, 1, 256
@@ -95,6 +105,36 @@ def test_main_projection_dispatch_uses_real_eligibility(monkeypatch, case):
         layer.rotary_emb._match_cos_sin_cache_dtype.assert_not_called()
 
 
+def test_main_projection_writes_gate_buffer_directly(monkeypatch):
+    fallback = Mock()
+    base = type("Base", (), {"_project_qkv_gate": fallback})
+    layer = _load_dispatch(
+        "AscendQwen4ExpQSAAttention",
+        {"_fused_prepare_rope_eligible", "_main_fused_norm_rope_eligible", "_project_qkv_gate"},
+        base,
+    )
+    layer.layer_name = "model.layers.0"
+    layer.attn_output_gate = True
+    layer.num_heads, layer.num_kv_heads, layer.head_dim = 2, 1, 256
+    layer.q_size, layer.kv_size = 512, 256
+    layer.q_norm = SimpleNamespace(weight=torch.empty(256, dtype=torch.bfloat16), variance_epsilon=1e-6)
+    layer.k_norm = SimpleNamespace(weight=torch.empty(256, dtype=torch.bfloat16), variance_epsilon=1e-6)
+    layer.rotary_emb = _rotary()
+    qkv = torch.empty(2, 1536, dtype=torch.bfloat16)
+    positions = torch.arange(2)
+    gate = torch.empty(2, 2, 256, dtype=torch.bfloat16)
+    fused_result = tuple(object() for _ in range(3))
+    fused = Mock(return_value=fused_result)
+    monkeypatch.setattr(torch.ops.vllm, "triton_split_qkv_rmsnorm_mrope_with_gate_out", fused, raising=False)
+
+    result = layer._project_qkv_gate(qkv, positions, gate_out=gate)
+
+    assert result[:3] == fused_result
+    assert result[3].data_ptr() == gate.data_ptr()
+    assert fused.call_args.kwargs["gate_output"].data_ptr() == gate.data_ptr()
+    fallback.assert_not_called()
+
+
 @pytest.mark.parametrize(
     "head_dim,case",
     [
@@ -126,10 +166,28 @@ def test_compression_dispatch_and_ring_order(head_dim, case, with_position_ring)
         "AscendQSAIndexer",
         {"_fused_norm_rope_eligible", "_update_and_compress"},
         object,
-        qsa_compress_groups_with_ratio=compression,
+        qsa_compress_groups_with_ratio_fused=compression,
         _store_qsa_cache_rows=stores,
         qsa_indexer=SimpleNamespace(canonical_qsa_rope_positions=canonical),
     )
+    # Device wrappers are boundaries; exercise the current model's bool-return
+    # dispatch and its fallback with the real host tensor predicate.
+    ns = layer._update_and_compress.__globals__
+
+    def try_fused(*args, **kwargs):
+        if not ns["can_fuse_qsa_compress_norm_store"](args[0], args[10], args[12]):
+            return False
+        compression(*args[:10], norm_weight=args[10], compressed_cache=args[12])
+        return True
+
+    ns["try_qsa_compress_groups_norm_rope_store"] = Mock(side_effect=try_fused)
+
+    def paired_store(cache, position_cache, slots, rows, position_rows):
+        assert cache is raw_cache and position_cache is position_ring
+        torch.testing.assert_close(rows, token_k[:2])
+        events.append("store_raw_and_positions")
+
+    ns["qsa_store_key_position_rows_fused"] = Mock(side_effect=paired_store)
     layer.compress_ratio, layer.index_head_dim = 4, head_dim
     layer.k_layernorm = SimpleNamespace(weight=torch.empty(head_dim, dtype=torch.bfloat16), variance_epsilon=1e-6)
     layer.rotary_emb = _rotary()
@@ -203,5 +261,36 @@ def test_compression_dispatch_and_ring_order(head_dim, case, with_position_ring)
         layer.normalize_compressed_keys.assert_called_once()
         expected = ["pool", "normalize", "store_compressed", "store_raw"]
     if with_position_ring:
-        expected.append("store_positions")
+        expected[-1] = "store_raw_and_positions"
     assert events == expected
+
+
+def test_standalone_main_projection_uses_existing_fusion_and_copies_gate(monkeypatch):
+    fallback = Mock(side_effect=AssertionError("existing fusion was disabled"))
+    base = type("Base", (), {"_project_qkv_gate": fallback})
+    layer = _load_dispatch(
+        "AscendQwen4ExpQSAAttention",
+        {"_fused_prepare_rope_eligible", "_main_fused_norm_rope_eligible", "_project_qkv_gate"},
+        base,
+        use_qsa_hotpath=lambda: False,
+    )
+    layer.layer_name = "model.layers.0"
+    layer.attn_output_gate = True
+    layer.num_heads, layer.num_kv_heads, layer.head_dim = 2, 1, 256
+    layer.q_size, layer.kv_size = 512, 256
+    layer.q_norm = SimpleNamespace(weight=torch.empty(256, dtype=torch.bfloat16), variance_epsilon=1e-6)
+    layer.k_norm = SimpleNamespace(weight=torch.empty(256, dtype=torch.bfloat16), variance_epsilon=1e-6)
+    layer.rotary_emb = _rotary()
+    qkv = torch.empty(2, 1536, dtype=torch.bfloat16)
+    gate = torch.empty(2, 2, 256, dtype=torch.bfloat16)
+    result = (torch.empty(2, 512), torch.empty(2, 256), torch.empty(2, 256), torch.full((2, 512), 7.0))
+    fused = Mock(return_value=result)
+    monkeypatch.setattr(torch.ops.vllm, "triton_split_qkv_rmsnorm_mrope", fused, raising=False)
+    new_variant = Mock(side_effect=AssertionError("requires companion bundle"))
+    monkeypatch.setattr(torch.ops.vllm, "triton_split_qkv_rmsnorm_mrope_with_gate_out", new_variant, raising=False)
+    actual = layer._project_qkv_gate(qkv, torch.arange(2), gate_out=gate)
+    assert all(a is b for a, b in zip(actual[:3], result[:3]))
+    torch.testing.assert_close(gate.flatten(1), result[3].to(gate.dtype))
+    assert actual[3].data_ptr() == gate.data_ptr()
+    fused.assert_called_once()
+    new_variant.assert_not_called()

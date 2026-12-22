@@ -19,7 +19,7 @@ find_package(Torch REQUIRED)
 
 run_python(TORCH_VERSION
   "import torch; print(torch.__version__)" "Failed to locate torch path")
-set(TORCH_REQUIRED_VERSION "2.13.0")
+set(TORCH_REQUIRED_VERSION "2.13.0+cpu")
 if(NOT "${TORCH_VERSION}" VERSION_EQUAL "${TORCH_REQUIRED_VERSION}")
   message(FATAL_ERROR "Expected PyTorch version ${TORCH_REQUIRED_VERSION}, but found ${TORCH_VERSION}")
 endif()
@@ -56,7 +56,7 @@ set(VLLM_ASCEND_CUSTOM_OP
     ${KERNEL_FILES}
 )
 
-if(SOC_VERSION MATCHES "ascend950")
+if(SOC_VERSION MATCHES "ascend950|ascend960")
     message(STATUS "Hardware ${SOC_VERSION} detected: skip vllm_ascend_kernels compile")
 else()
     ascendc_library(vllm_ascend_kernels SHARED
@@ -198,8 +198,21 @@ if(SOC_VERSION MATCHES "ascend310p.*")
     target_compile_definitions(vllm_ascend_C PRIVATE -DASCEND_PLATFORM_310P -DVLLM_ENABLE_LORA_DIRECT_KERNELS)
 endif()
 
-if(NOT (SOC_VERSION MATCHES "ascend310p.*|ascend950"))
+# Expose ASCEND_PLATFORM_960 to vllm_ascend_C bindings for A6 (ascend960).
+if(SOC_VERSION MATCHES "ascend960")
+    target_compile_definitions(vllm_ascend_C PRIVATE -DASCEND_PLATFORM_960)
+endif()
+
+if(NOT (SOC_VERSION MATCHES "ascend310p.*|ascend950|ascend960"))
     target_compile_definitions(vllm_ascend_C PRIVATE -DVLLM_ENABLE_ATB_AND_DIRECT_KERNELS)
+endif()
+
+if(TARGET vllm_ascend_kernels AND RUN_MODE STREQUAL "npu")
+    target_sources(vllm_ascend_kernels PRIVATE csrc/kernels/compat/soc_guard.cpp)
+    target_include_directories(vllm_ascend_kernels PRIVATE ${ASCEND_HOME_PATH}/include)
+    target_link_options(vllm_ascend_kernels PRIVATE "LINKER:--wrap=aclrtGetSocName")
+    set_property(SOURCE csrc/camem_allocator.cpp APPEND PROPERTY
+        COMPILE_DEFINITIONS VLLM_ASCEND_GUARD_DIRECT_KERNEL_SOC)
 endif()
 
 target_link_directories(
@@ -222,7 +235,7 @@ set(VLLM_ASCEND_C_COMMON_LIBS
   opapi
 )
 
-if(SOC_VERSION MATCHES "ascend950")
+if(SOC_VERSION MATCHES "ascend950|ascend960")
   target_link_libraries(
     vllm_ascend_C
     PUBLIC
@@ -277,7 +290,7 @@ if(EXISTS "${ASCEND_HOME_PATH}/include/hixl/hixl.h")
   endif()
 endif()
 
-if(SOC_VERSION MATCHES "ascend950")
+if(SOC_VERSION MATCHES "ascend950|ascend960")
   install(TARGETS vllm_ascend_C DESTINATION ${VLLM_ASCEND_INSTALL_PATH})
 else()
   install(TARGETS vllm_ascend_C vllm_ascend_kernels DESTINATION ${VLLM_ASCEND_INSTALL_PATH})

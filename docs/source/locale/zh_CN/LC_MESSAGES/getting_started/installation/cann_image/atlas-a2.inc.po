@@ -30,11 +30,5 @@ msgstr "=== \"Ubuntu\""
 msgid "=== \"openEuler\""
 msgstr "=== \"openEuler\""
 
-msgid "#### Start the container"
+msgid "#### Start the Container"
 msgstr "#### 启动容器"
-
-msgid "=== \"Ubuntu\""
-msgstr "=== \"Ubuntu\""
-
-msgid "=== \"openEuler\""
-msgstr "=== \"openEuler\""
