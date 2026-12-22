@@ -95,6 +95,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     allocate_kv_cache_tensors_for_sparse_kv_offload,
     reshape_kv_cache_tensors_for_sparse_kv_offload,
 )
+from vllm_ascend.distributed.kv_transfer.utils.utils import align_memory
 from vllm_ascend.models.qwen4_exp.cache_config import build_qwen4_kv_cache_layout
 from vllm_ascend.quantization.methods.kv_cache.turboquant.cache import uses_turboquant_groups
 from vllm_ascend.quantization.utils import enable_fa_quant
@@ -800,13 +801,6 @@ def _reshape_combined_attention_kv_cache(
     return component_view(k_shape, 0), component_view(v_shape, k_elements)
 
 
-def _align_memory(tensor: torch.Tensor, alignment: int) -> torch.Tensor:
-    data_ptr = tensor.data_ptr()
-    aligned_addr = (data_ptr + alignment - 1) // alignment * alignment
-    offset = (aligned_addr - data_ptr) // tensor.element_size()
-    return tensor[int(offset) :]
-
-
 def _align_up(value: int, alignment: int) -> int:
     return (value + alignment - 1) // alignment * alignment
 
@@ -833,7 +827,7 @@ def _allocate_int8_cache_tensor(
         dtype=torch.int8,
         device=device,
     )
-    return _align_memory(raw_tensor, alignment)[:numel]
+    return align_memory(raw_tensor, alignment)[:numel]
 
 
 def _allocate_sparse_c8_indexer_tensors(
@@ -1154,21 +1148,10 @@ def _allocate_kv_cache(
                 kv_cache_raw_tensors[layer_name] = hybrid_backing[start : start + layer_size]
             continue
 
-        # Use one raw allocation for Mamba and hybrid caches. The reshape step
-        # creates the V1-compatible contiguous state views and overlaps
-        # Attention K/V with the aligned tail of the same buffer.
+        # Mamba layers in the same descriptor share one raw allocation.
         contains_mamba = any(isinstance(layer_kv_cache_spec[layer_name], MambaSpec) for layer_name in shared_names)
-        if contains_mamba or use_hybrid_layout:
-            tensor_size = kv_cache_tensor.size
-            if vllm_config.kv_transfer_config is None:
-                tensor = torch.zeros(tensor_size, dtype=torch.int8, device=device)
-            else:
-                tensor = torch.zeros(
-                    tensor_size + alignment,
-                    dtype=torch.int8,
-                    device=device,
-                )
-                tensor = _align_memory(tensor, alignment)[:tensor_size]
+        if contains_mamba:
+            tensor = _allocate_int8_cache_tensor(kv_cache_tensor.size, alignment, device)
             for layer_name in shared_names:
                 kv_cache_raw_tensors[layer_name] = tensor
             continue
