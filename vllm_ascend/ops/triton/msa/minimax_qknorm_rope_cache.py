@@ -631,21 +631,27 @@ def _minimax_qknorm_rope_cache_kernel(
             )
 
 
+def _supports_tiled_q(packed, index_packed, positions, cos_sin, width):
+    # Each rotary half spans whole 32-byte BF16 vectors. Offsets are int32.
+    if cos_sin.shape[1] % 32 or not cos_sin.is_contiguous() or not positions.is_contiguous():
+        return False
+    span = packed.shape[0] * max(packed.stride(0), index_packed.stride(0))
+    return width * _QUERY_ROWS * 4 <= _MAX_QUERY_TILE_BYTES and max(span, cos_sin.numel()) < 2**31
+
+
 def _supports_tiled_kv(key_cache, value_cache, index_cache, k_scale):
-    # The tiled store emits one complete local KV head per slot.
+    # Each tiled store addresses one local KV head with 32-bit offsets.
     pages, page_size, heads, dim = key_cache.shape
-    if heads != 1 or index_cache.shape[1:] != (page_size, dim):
-        return False
-    if pages * key_cache.stride(0) >= 2**31:
-        return False
-    if key_cache.dtype == torch.bfloat16:
-        return key_cache.is_contiguous() and value_cache.is_contiguous() and k_scale is None
-    if key_cache.dtype != torch.int8 or k_scale is None:
-        return False
-    # A singleton page can lose its outer stride when split into K, V and scale views.
-    if pages == 1:
-        return key_cache.is_contiguous() and value_cache.is_contiguous()
     stride = key_cache.stride(0)
+    if heads != 1 or key_cache.dtype == torch.float8_e4m3fn:
+        return False
+    if index_cache.shape[1:] != (page_size, dim) or not index_cache.is_contiguous():
+        return False
+    if max(pages * stride, index_cache.numel()) >= 2**31:
+        return False
+    # A single page never uses the outer stride of the packed C8 views.
+    if k_scale is None or pages == 1:
+        return key_cache.is_contiguous() and value_cache.is_contiguous()
     return (
         stride >= page_size * dim
         and key_cache.stride() == value_cache.stride() == (stride, dim, dim, 1)
@@ -811,36 +817,25 @@ def minimax_qknorm_rope_cache(
         return query, index_query
     init_device_properties_triton()
     rows = 1
-    kv_rows, min_tokens = _C8_PREFILL if k_scale is not None else _BF16_PREFILL
-    prefill = (
-        tile_prefill
-        and num_tokens == num_actual_tokens
-        and num_tokens >= min_tokens
-        and num_tokens % kv_rows == 0
-        and num_index_heads == 1
-        and index_packed is packed
-        and packed.is_contiguous()
-        and key_cache.dtype == index_cache.dtype
-    )
-    decode = tile_decode and not has_prefill and num_tokens >= _MIN_DECODE_ROWS and num_tokens % _QUERY_ROWS == 0
-    if (
-        (prefill or decode)
-        and max(num_q_heads, num_index_heads) * head_dim * _QUERY_ROWS * 4 <= _MAX_QUERY_TILE_BYTES
-        # Both rotary halves use complete 32-byte BF16 vectors.
-        and rotary_dim % 32 == 0
-        and not materialize_index_key
-        and index_query_out is None
-        and a8c4_cache is None
-        and query.dtype == index_query.dtype == cos_sin_cache.dtype == torch.bfloat16
-        and all(w.dtype == torch.bfloat16 for w in (q_weight, k_weight, index_q_weight, index_k_weight))
-        and positions.is_contiguous()
-        and all(x.dtype in (torch.int32, torch.int64) for x in (positions, slot_mapping, index_slot_mapping))
-        and all(x.is_contiguous() and x.numel() < 2**31 for x in (cos_sin_cache, index_cache))
-        and packed.stride(0) * num_tokens < 2**31
-        and index_packed.stride(0) * num_tokens < 2**31
-        and _supports_tiled_kv(key_cache, value_cache, index_cache, k_scale)
-    ):
-        rows = _QUERY_ROWS if decode else kv_rows
+    if tile_decode and not has_prefill and num_tokens >= _MIN_DECODE_ROWS:
+        rows = _QUERY_ROWS
+    elif tile_prefill and num_tokens == num_actual_tokens and num_index_heads == 1:
+        size, minimum = _C8_PREFILL if k_scale is not None else _BF16_PREFILL
+        packed_qk = index_packed is packed and packed.is_contiguous()
+        if num_tokens >= minimum and packed_qk and key_cache.dtype == index_cache.dtype:
+            rows = size
+
+    if rows > 1:
+        width = max(num_q_heads, num_index_heads) * head_dim
+        bf16 = query.dtype == index_query.dtype == cos_sin_cache.dtype == torch.bfloat16
+        paged = not materialize_index_key and a8c4_cache is None
+        if (
+            num_tokens % rows
+            or not (bf16 and paged)
+            or not _supports_tiled_q(packed, index_packed, positions, cos_sin_cache, width)
+            or not _supports_tiled_kv(key_cache, value_cache, index_cache, k_scale)
+        ):
+            rows = 1
     q_rows = min(rows, _QUERY_ROWS)
     num_programs = min(num_tokens // q_rows, get_vectorcore_num())
     extras = a8c4_cache if a8c4_cache is not None else (key_cache, value_cache, key_cache, value_cache)
