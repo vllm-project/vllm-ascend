@@ -392,7 +392,6 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
         --max-num-batched-tokens 8192 \
         --gpu-memory-utilization 0.9 \
         --enable-prefix-caching \
-        --prefix-match-unit 128 \
         --async-scheduling \
         --mamba-ssm-cache-dtype bfloat16 \
         --enforce-eager \
@@ -581,7 +580,6 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
         --async-scheduling \
         --enable-expert-parallel \
         --mamba-ssm-cache-dtype bfloat16 \
-        --prefix-match-unit 128 \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":false}' \
         --enforce-eager \
         --additional-config '{"enable_flashcomm1":true,"enable_cpu_binding":true,"enable_prefill_mc2":false,"enable_fused_mc2":0,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":true,"ascend_compilation_config":{"fuse_norm_quant":false}}' \
@@ -966,7 +964,6 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
         --max-num-batched-tokens 8192 \
         --gpu-memory-utilization 0.9 \
         --enable-prefix-caching \
-        --prefix-match-unit 128 \
         --async-scheduling \
         --mamba-ssm-cache-dtype bfloat16 \
         --enforce-eager \
@@ -1029,7 +1026,6 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
         --max-num-batched-tokens 8192 \
         --gpu-memory-utilization 0.9 \
         --enable-prefix-caching \
-        --prefix-match-unit 128 \
         --async-scheduling \
         --mamba-ssm-cache-dtype bfloat16 \
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
@@ -1170,7 +1166,6 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
         --max-num-batched-tokens 8192 \
         --gpu-memory-utilization 0.9 \
         --enable-prefix-caching \
-        --prefix-match-unit 128 \
         --async-scheduling \
         --enable-expert-parallel \
         --mamba-ssm-cache-dtype bfloat16 \
@@ -1244,7 +1239,6 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
         --max-num-batched-tokens 8192 \
         --gpu-memory-utilization 0.9 \
         --enable-prefix-caching \
-        --prefix-match-unit 128 \
         --async-scheduling \
         --enable-expert-parallel \
         --mamba-ssm-cache-dtype bfloat16 \
