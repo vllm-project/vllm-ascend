@@ -278,8 +278,8 @@ class AscendPCPManager(PCPManager):
         """
         self._dispatch_prefill_runs_as_decode_np = getattr(batch_state, "prefill_runs_as_decode_np", None)
 
-    # TODO: Move PCP+DCP short-prefill replication and tail balancing into
-    # upstream vLLM's PCPManager.
+    # TODO: Move PCP+DCP short-prefill replication and tail balancing into upstream
+    # vLLM's PCPManager. Remove both overrides once all supported versions include it.
     def replicated_requests(self, num_scheduled_tokens: np.ndarray, is_prefilling: np.ndarray) -> np.ndarray:
         if self.dcp_world_size <= 1:
             return super().replicated_requests(num_scheduled_tokens, is_prefilling)
@@ -290,15 +290,6 @@ class AscendPCPManager(PCPManager):
         # chunk and at least one tail token.
         lacks_tail = (query_lens <= get_max_replicated_pcp_prefill(pcp_size)) & (query_lens != 2 * pcp_size)
         return ~np.asarray(is_prefilling, dtype=np.bool_) | lacks_tail
-
-    def get_num_tokens_for_dispatch(
-        self,
-        num_scheduled_tokens: np.ndarray,
-        is_prefilling: np.ndarray,
-    ) -> int:
-        """Size dispatch from the same phase classification as partitioning."""
-        effective_is_prefilling = apply_prefill_as_decode_mask(is_prefilling, self._dispatch_prefill_runs_as_decode_np)
-        return super().get_num_tokens_for_dispatch(num_scheduled_tokens, effective_is_prefilling)
 
     def _iter_rank_chunks(
         self, rank: int, num_scheduled_tokens: np.ndarray, is_prefilling: np.ndarray
@@ -333,6 +324,15 @@ class AscendPCPManager(PCPManager):
                 tail_offset = heads_end + tail_index * tail_width + min(tail_index, extra)
                 tail_len = tail_width + int(tail_index < extra)
             yield req_idx, tail_offset, tail_len
+
+    def get_num_tokens_for_dispatch(
+        self,
+        num_scheduled_tokens: np.ndarray,
+        is_prefilling: np.ndarray,
+    ) -> int:
+        """Size dispatch from the same phase classification as partitioning."""
+        effective_is_prefilling = apply_prefill_as_decode_mask(is_prefilling, self._dispatch_prefill_runs_as_decode_np)
+        return super().get_num_tokens_for_dispatch(num_scheduled_tokens, effective_is_prefilling)
 
     @staticmethod
     def validate_config(

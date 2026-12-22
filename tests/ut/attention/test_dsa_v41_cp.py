@@ -702,6 +702,13 @@ def _build_planes(builders, batch):
 
 
 class TestPCPMetadata:
+    def test_real_batch_requires_partition_segments(self, builders):
+        owners = builders(2, 1, specialized=True, decode_sharded=True)
+        batch = _batch(2, 1, "decode", decode_sharded=True)
+        batch.context = replace(batch.context, segments_by_rank=None)
+        with pytest.raises(ValueError, match="Missing PCP segments"):
+            _build_planes(owners, batch)
+
     def test_compact_replay_skips_c2_metadata(self, builders):
         batch = _batch(2, 0, "prefill")
         common = batch.local.replace(pcp_context=replace(batch.context, segments_by_rank=None))
@@ -724,6 +731,9 @@ class TestPCPMetadata:
                 addresses = current
             assert current == addresses
             assert c2_metadata.send_token_indices.numel() == batch.local.num_input_tokens
+            assert c2_metadata.ring_request_indices.numel() == batch.context.global_batch.num_tokens_after_padding
+            if scenario == "dummy":
+                assert torch.all(c2_metadata.prev_token_row_indices == -1)
             live = 0 if scenario == "dummy" else len(batch.positions)
             assert torch.all(c2_metadata.ring_request_indices[live:] == -1)
             assert c2_metadata.send_valid_mask.sum() == int(scenario != "dummy")

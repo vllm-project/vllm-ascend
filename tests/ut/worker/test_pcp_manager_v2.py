@@ -1261,6 +1261,7 @@ def test_dummy_attention_context_uses_current_batch(pcp_rank, has_stale_batch):
     )
     saved_batch = _make_global_pcp_batch() if has_stale_batch else None
     manager._global_batch = saved_batch
+    manager._segments_by_rank = [[], []] if has_stale_batch else None
     manager._hidden_restore_idx = torch.tensor([99]) if has_stale_batch else None
     saved_indices = manager._hidden_restore_idx
     manager._block_tables = SimpleNamespace(gather_block_tables=MagicMock())
@@ -1274,6 +1275,7 @@ def test_dummy_attention_context_uses_current_batch(pcp_rank, has_stale_batch):
     context = manager.build_attention_context(dummy, block_tables, slot_mappings)
 
     assert context.global_batch is dummy
+    assert context.segments_by_rank is None
     assert context.global_block_tables is block_tables
     start = pcp_rank * 6
     torch.testing.assert_close(context.global_slot_mappings, slot_mappings[:, start : start + 6])
