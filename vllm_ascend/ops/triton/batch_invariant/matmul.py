@@ -176,9 +176,10 @@ def matmul_persistent(x, y, bias=None):
 
 
 @triton.jit
-def linear_persistent_kernel(
+def _linear_persistent_impl(
     a_ptr,  # Pointer to tensor a, shape [M, K]
     b_ptr,  # Pointer to tensor b, shape [N, K]
+    bias_ptr,  # Pointer to optional bias, shape [N]
     c_ptr,  # Pointer to output tensor c, shape [M, N]
     M,  # Number of rows in tensor a
     N,  # Number of rows in tensor b (number of columns in output c)
@@ -189,6 +190,8 @@ def linear_persistent_kernel(
     stride_bk,  # Stride of tensor b along dimension K (typically 1)
     stride_cm,  # Stride of tensor c along dimension M (typically N)
     stride_cn,  # Stride of tensor c along dimension N (typically 1)
+    stride_bias,  # Stride of bias along dimension N
+    has_bias: tl.constexpr,  # Whether to add bias before storing the output
     BLOCK_M: tl.constexpr,  # Block size for M dimension
     BLOCK_N: tl.constexpr,  # Block size for N dimension
     BLOCK_K: tl.constexpr,  # Block size for K dimension
@@ -240,19 +243,121 @@ def linear_persistent_kernel(
             # Compute matrix multiplication: a_vals × b_vals_transposed
             product = tl.dot(a_vals, b_vals_transposed)
             acc += product
+
+        # Add bias in fp32 before casting the result to the output dtype.
+        if has_bias:
+            bias_ptrs = bias_ptr + n_indices * stride_bias
+            bias_vals = tl.load(bias_ptrs, mask=n_mask, other=0.0).to(tl.float32)
+            acc += bias_vals[None, :]
+
         # Store result to output tensor c
         c_ptrs = c_ptr + m_indices[:, None] * stride_cm + n_indices[None, :] * stride_cn
-        tl.store(c_ptrs, acc, mask=m_mask[:, None] & n_mask[None, :])
+        tl.store(c_ptrs, acc.to(c_ptrs.dtype.element_ty), mask=m_mask[:, None] & n_mask[None, :])
 
 
-def linear_persistent(x, y):
+@triton.jit
+def linear_persistent_kernel(
+    a_ptr,
+    b_ptr,
+    c_ptr,
+    M,
+    N,
+    K,
+    stride_am,
+    stride_ak,
+    stride_bn,
+    stride_bk,
+    stride_cm,
+    stride_cn,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    NUM_BLOCKS_M: tl.constexpr,
+    NUM_BLOCKS_N: tl.constexpr,
+    GRID_SIZE: tl.constexpr,
+):
+    _linear_persistent_impl(
+        a_ptr=a_ptr,
+        b_ptr=b_ptr,
+        bias_ptr=c_ptr,
+        c_ptr=c_ptr,
+        M=M,
+        N=N,
+        K=K,
+        stride_am=stride_am,
+        stride_ak=stride_ak,
+        stride_bn=stride_bn,
+        stride_bk=stride_bk,
+        stride_cm=stride_cm,
+        stride_cn=stride_cn,
+        stride_bias=0,
+        has_bias=False,
+        BLOCK_M=BLOCK_M,
+        BLOCK_N=BLOCK_N,
+        BLOCK_K=BLOCK_K,
+        NUM_BLOCKS_M=NUM_BLOCKS_M,
+        NUM_BLOCKS_N=NUM_BLOCKS_N,
+        GRID_SIZE=GRID_SIZE,
+    )
+
+
+@triton.jit
+def linear_bias_persistent_kernel(
+    a_ptr,
+    b_ptr,
+    bias_ptr,
+    c_ptr,
+    M,
+    N,
+    K,
+    stride_am,
+    stride_ak,
+    stride_bn,
+    stride_bk,
+    stride_cm,
+    stride_cn,
+    stride_bias,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    NUM_BLOCKS_M: tl.constexpr,
+    NUM_BLOCKS_N: tl.constexpr,
+    GRID_SIZE: tl.constexpr,
+):
+    _linear_persistent_impl(
+        a_ptr=a_ptr,
+        b_ptr=b_ptr,
+        bias_ptr=bias_ptr,
+        c_ptr=c_ptr,
+        M=M,
+        N=N,
+        K=K,
+        stride_am=stride_am,
+        stride_ak=stride_ak,
+        stride_bn=stride_bn,
+        stride_bk=stride_bk,
+        stride_cm=stride_cm,
+        stride_cn=stride_cn,
+        stride_bias=stride_bias,
+        has_bias=True,
+        BLOCK_M=BLOCK_M,
+        BLOCK_N=BLOCK_N,
+        BLOCK_K=BLOCK_K,
+        NUM_BLOCKS_M=NUM_BLOCKS_M,
+        NUM_BLOCKS_N=NUM_BLOCKS_N,
+        GRID_SIZE=GRID_SIZE,
+    )
+
+
+def linear_persistent(x, y, bias=None):
     """
-    Implement matrix multiplication with Triton: x @ y^T
+    Implement matrix multiplication with Triton: x @ y^T + bias (if bias is not None)
     Uses a fixed-size 1D grid
 
     Parameters:
         x: torch.Tensor, shape [M, K]
         y: torch.Tensor, shape [N, K]
+        bias: torch.Tensor, shape [N] or None
 
     Returns:
         output: torch.Tensor, shape [M, N]
@@ -264,6 +369,9 @@ def linear_persistent(x, y):
 
     M, K = x.shape
     N, _ = y.shape
+    if bias is not None:
+        assert bias.dim() == 1, "bias must be a 1D tensor"
+        assert bias.shape[0] == N, f"Bias dimension mismatch: y.shape[0]={N}, bias.shape[0]={bias.shape[0]}"
 
     # Allocate output tensor (same data type as x)
     output = torch.zeros((M, N), dtype=x.dtype, device=x.device)
@@ -325,27 +433,51 @@ def linear_persistent(x, y):
     # Set fixed 1D grid size
     grid = (grid_size,)
 
-    # Launch kernel
-    linear_persistent_kernel[grid](
-        a_ptr=x,
-        b_ptr=y,
-        c_ptr=output,
-        M=M,
-        N=N,
-        K=K,
-        stride_am=x.stride(0),
-        stride_ak=x.stride(1),
-        stride_bn=y.stride(0),
-        stride_bk=y.stride(1),
-        stride_cm=output.stride(0),
-        stride_cn=output.stride(1),
-        BLOCK_M=BLOCK_M,
-        BLOCK_N=BLOCK_N,
-        BLOCK_K=BLOCK_K,
-        NUM_BLOCKS_M=num_blocks_m,  # Number of blocks in M dimension
-        NUM_BLOCKS_N=num_blocks_n,  # Number of blocks in N dimension
-        GRID_SIZE=grid_size,  # Fixed grid size
-    )
+    # Preserve the original unbiased kernel signature and launch overhead.
+    if bias is None:
+        linear_persistent_kernel[grid](
+            a_ptr=x,
+            b_ptr=y,
+            c_ptr=output,
+            M=M,
+            N=N,
+            K=K,
+            stride_am=x.stride(0),
+            stride_ak=x.stride(1),
+            stride_bn=y.stride(0),
+            stride_bk=y.stride(1),
+            stride_cm=output.stride(0),
+            stride_cn=output.stride(1),
+            BLOCK_M=BLOCK_M,
+            BLOCK_N=BLOCK_N,
+            BLOCK_K=BLOCK_K,
+            NUM_BLOCKS_M=num_blocks_m,
+            NUM_BLOCKS_N=num_blocks_n,
+            GRID_SIZE=grid_size,
+        )
+    else:
+        linear_bias_persistent_kernel[grid](
+            a_ptr=x,
+            b_ptr=y,
+            bias_ptr=bias,
+            c_ptr=output,
+            M=M,
+            N=N,
+            K=K,
+            stride_am=x.stride(0),
+            stride_ak=x.stride(1),
+            stride_bn=y.stride(0),
+            stride_bk=y.stride(1),
+            stride_cm=output.stride(0),
+            stride_cn=output.stride(1),
+            stride_bias=bias.stride(0),
+            BLOCK_M=BLOCK_M,
+            BLOCK_N=BLOCK_N,
+            BLOCK_K=BLOCK_K,
+            NUM_BLOCKS_M=num_blocks_m,
+            NUM_BLOCKS_N=num_blocks_n,
+            GRID_SIZE=grid_size,
+        )
 
     return output
 
@@ -440,9 +572,15 @@ def matmul_batch_invariant(a, b, *, out=None):
 def linear_batch_invariant(input_, weight, bias=None):
     input_shape = input_.shape
     input_2d = input_.reshape(-1, input_shape[-1])
-    output = linear_persistent(input_2d, weight)
-    output = output.reshape(input_shape[:-1] + (weight.shape[0],))
-
-    if bias is not None:
-        output = output + bias
-    return output
+    use_fused_bias = bias is None or (
+        bias.dim() == 1
+        and bias.shape[0] == weight.shape[0]
+        and bias.dtype == input_.dtype
+        and bias.device == input_.device
+    )
+    if use_fused_bias:
+        output = linear_persistent(input_2d, weight, bias)
+    else:
+        # Preserve the previous wrapper behavior for direct calls outside the aten::linear contract.
+        output = linear_persistent(input_2d, weight) + bias
+    return output.reshape(input_shape[:-1] + (weight.shape[0],))
