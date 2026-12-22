@@ -15,6 +15,7 @@ import yaml
 from tests.e2e.common.glm53flash_comm_res import comm_resource_signature
 from tests.e2e.common.multi_node.external_dp import runtime
 from tests.e2e.common.multi_node.external_dp.external_dp_config import ExternalDPConfigLoader, RankResolver
+from tests.e2e.common.single_node.single_node_config import SingleNodeConfigLoader
 
 HELPER = Path(__file__).resolve().parents[3] / ".github/workflows/scripts/nightly_recipe.py"
 SPEC = importlib.util.spec_from_file_location("nightly_recipe", HELPER)
@@ -77,6 +78,19 @@ class TestNightlyRecipe(unittest.TestCase):
         )
         self.assertEqual(case["benchmarks"], {"perf": {"baseline": 90}})
         self.assertEqual(self.config["test_cases"][0]["server_cmd"], ["--old-arg"])
+
+    def test_temporary_cache_survives_recipe_render_and_is_scoped_to_each_launch(self) -> None:
+        self.config["test_cases"][0]["envs"]["VLLM_CACHE_ROOT"] = "$(mktemp -d)"
+        effective = nightly_recipe.apply_render(self.config, self.render)
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "case.yaml"
+            path.write_text(yaml.safe_dump(effective), encoding="utf-8")
+            (config,) = SingleNodeConfigLoader.from_yaml_cases(str(path))
+        with config.server_env({}) as first, config.server_env({}) as second:
+            roots = [Path(env["VLLM_CACHE_ROOT"]) for env in (first, second)]
+            self.assertNotEqual(*roots)
+            self.assertTrue(all(root.is_dir() for root in roots))
+        self.assertFalse(any(root.exists() for root in roots))
 
     def test_renderer_fallback_is_rejected(self) -> None:
         self.render["selection"]["adjusted"] = [{"param": "hardware"}]

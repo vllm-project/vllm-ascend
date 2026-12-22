@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import os
 from contextlib import ExitStack, contextmanager
+from tempfile import TemporaryDirectory
 from typing import Any
 from unittest.mock import patch
 
@@ -97,6 +98,8 @@ def _qwen_leg(use_pool: bool, case_name: str):
                     "use_layerwise": True,
                 },
             }
+        cache_root = stack.enter_context(TemporaryDirectory())
+        stack.enter_context(patch.dict(os.environ, {"VLLM_CACHE_ROOT": cache_root}))
         yield stack.enter_context(VllmRunner(QWEN38_MODEL, **kwargs))
 
 

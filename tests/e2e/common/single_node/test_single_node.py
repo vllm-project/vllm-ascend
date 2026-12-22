@@ -949,11 +949,12 @@ async def _run_single_node(config: SingleNodeConfig) -> None:
         config.server_cmd = configure_profiler_command(config.server_cmd, instance, spec)
     with (
         kv_pool_manager,
+        config.server_env(kv_pool_manager.server_envs) as server_env,
         RemoteOpenAIServer(
             model=config.model,
             vllm_serve_args=config.server_cmd,
             server_port=config.server_port,
-            env_dict={**config.envs, **kv_pool_manager.server_envs},
+            env_dict=server_env,
             auto_port=False,
         ) as server,
     ):
