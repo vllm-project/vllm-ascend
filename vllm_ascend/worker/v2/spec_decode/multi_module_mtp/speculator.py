@@ -92,7 +92,7 @@ class AscendMultiModuleMTPSpeculator(MultiModuleMTPSpeculator):
         self._fixup_draft_model_config()
         super().load_model(target_model)
         validate_local_argmax_lm_head_mode(
-            self.model,
+            getattr(self, "model", None),
             bool(getattr(self, "use_local_argmax_reduction", False)),
         )
 

@@ -195,7 +195,7 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
     def load_model(self, target_model: torch.nn.Module) -> None:
         super().load_model(target_model)
         validate_local_argmax_lm_head_mode(
-            self.model,
+            getattr(self, "model", None),
             bool(getattr(self, "use_local_argmax_reduction", False)),
         )
         if self.vllm_config.parallel_config.pipeline_parallel_size > 1:
