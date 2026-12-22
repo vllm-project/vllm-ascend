@@ -680,3 +680,20 @@ def test_rope_storage_is_shared_within_one_capacity(monkeypatch, mrope: bool):
         torch.testing.assert_close(prepared, cache[positions[..., :tokens]])
 
     assert len(adapter._rope_buffers) == 1
+
+
+@pytest.mark.parametrize("mrope_first", [False, True])
+def test_rope_storage_separates_position_layouts(monkeypatch, mrope_first: bool):
+    adapter_cls, _ = _load_adapter(monkeypatch)
+    layer = AscendQwen4ExpQSAAttention()
+    adapter = adapter_cls([layer])
+    cache = layer.rotary_emb.cos_sin_cache
+    rope = torch.arange(5) % cache.shape[0]
+    mrope = torch.arange(18).reshape(3, 6) % cache.shape[0]
+    first, second = (mrope, rope) if mrope_first else (rope, mrope)
+
+    for positions in (first, second, first):
+        adapter.prepare_positions(positions, positions.shape[-1])
+        torch.testing.assert_close(layer._qsa_prepared_cos_sin, cache[positions])
+
+    assert len(adapter._rope_buffers) == 2
