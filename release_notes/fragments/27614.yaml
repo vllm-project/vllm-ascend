@@ -1,0 +1,9 @@
+pr: 27614
+entries:
+  - category: performance
+    text: >-
+      GLM-5.3-Flash MTP on Ascend can now skip unused rows after attention
+      during the first draft step with plain tensor parallelism. On A3 with
+      W8A8, TP16, five draft tokens and one concurrent request, this reduced
+      the median first draft step latency by 4.2% in FULL graph replay.
+      End-to-end throughput varies with draft acceptance and concurrency.
