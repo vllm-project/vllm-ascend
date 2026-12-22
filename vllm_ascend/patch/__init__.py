@@ -494,6 +494,19 @@
 #    Future Plan:
 #       Remove when all vLLM versions supported by this branch include #71191.
 #
+# ** 17b. File: platform/patch_token_budget.py**
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   1. `vllm.renderers.online_renderer.OnlineRenderer.{__init__,render_chat,render_completion,render_responses}`
+#    Why:
+#       Clamping output to the remaining context can leave no room for drafts.
+#    How:
+#       Apply the v0.31 input limit after rendering. Reserve draft slots for
+#       the current step and, with async scheduling, one pending verification.
+#    Related PR:
+#       https://github.com/vllm-project/vllm/pull/57035
+#    Future Plan:
+#       Drop after 0.34.0 and propose opt-in validation upstream if needed.
+#
 # ** 18. File: platform/patch_speculative_config.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.config.speculative.SpeculativeConfig.hf_config_override`
@@ -1588,16 +1601,17 @@
 #    Why:
 #       #66037 defaults Kimi DSA and MLA drafts to GPU cache/backend formats.
 #       In DSpark reconstruction its fp8 draft default fails A2/A3 validation.
+#       The Kimi model hook also rewrites packed MXFP4 checkpoints from
+#       compressed-tensors to mxfp4, which fails NPU quantization validation.
 #    How:
-#       On main register an Ascend verifier that retains native model-level
-#       quantization resolution and delegates generic config verification to
-#       the base hook; NPUPlatform and Ascend layers own attention selection.
-#       Release registration and explicit cache/backend settings are unchanged.
+#       Use the base verifier to preserve compressed-tensors metadata and
+#       leave attention and cache selection to Ascend.
 #    Related PR:
 #       https://github.com/vllm-project/vllm/pull/66037
+#       https://github.com/vllm-project/vllm-ascend/pull/22426
 #    Future Plan:
-#       Remove the verifier override once native Kimi defaults dispatch through
-#       the platform's attention/cache configuration interface.
+#       Remove the override when upstream Kimi respects platform support
+#       for quantization, attention and cache defaults.
 #
 
 # platform/patch_engine_core.py selects the Ascend FT sentinel in EngineCoreProc

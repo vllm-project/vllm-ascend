@@ -679,6 +679,47 @@ def test_minimax_fa3_scheduler_api(fa3, causal, padded, softcap):
     assert metadata.block_tables.shape[0] == (1 if padded else 2)
 
 
+@pytest.mark.parametrize("live", [0, 1, 21, 22])
+def test_dspark_fa3_replay_updates_captured_tiling_for_padded_queries(fa3, live):
+    # The target verifies four tokens, but anchor sampling drafts three.
+    builder = object.__new__(fa3.AscendFlashAttentionMetadataBuilder)
+    builder.device = torch.device("cpu")
+    builder.capture_sizes = {80, 88}
+    builder.capture_query_len = 4
+    builder.max_num_reqs = 32
+    builder.block_size = 128
+    spec = (6, 1, 64, torch.bfloat16, 0.125, 0.0, None)
+    builder.scheduler_specs = {spec}
+    builder.scheduler_buffers = {}
+    builder.register_dspark_graph_sizes([60, 66], query_len=3)
+    offsets = torch.arange(23, dtype=torch.int32) * 3
+    common = NS(
+        num_reqs=22,
+        num_actual_tokens=66,
+        num_input_tokens=66,
+        max_query_len=3,
+        query_start_loc=offsets,
+        query_start_loc_cpu=offsets,
+        seq_lens=torch.full((22,), 3, dtype=torch.int32),
+        block_table_tensor=torch.zeros((22, 4), dtype=torch.int32),
+        slot_mapping=torch.arange(66),
+        causal=False,
+    )
+
+    def scheduler(**kwargs):
+        return torch.tensor([kwargs["batch_size"], kwargs["max_seqlen_q"], kwargs["cache_seqlens"][0]])
+
+    with patch.object(fa3, "get_scheduler_metadata", side_effect=scheduler):
+        captured = builder.build(0, common).scheduler_metadata[spec]
+        offsets[live:] = live * 3
+        common.seq_lens[:live] = 257
+        common.seq_lens[live:] = 0
+        replay = builder.build(0, common).scheduler_metadata[spec]
+    assert replay.data_ptr() == captured.data_ptr()
+    # Empty DP steps retain one dummy row for the device scheduler.
+    assert captured.tolist() == [max(live, 1), 3, 257 if live else 0]
+
+
 def test_minimax_fa3_graph_metadata_keeps_storage_across_batch_sizes(fa3):
     builder = object.__new__(fa3.AscendFlashAttentionMetadataBuilder)
     builder.device = torch.device("cpu")

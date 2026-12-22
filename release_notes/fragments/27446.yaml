@@ -1,0 +1,8 @@
+pr: 27446
+entries:
+  - category: bugfix
+    text: >-
+      Kimi K3 and K3.1 Pro DSpark now honor `VLLM_KIMI_K3_AUX_ATTN_RES_STREAM`
+      on every pipeline stage for GQA and MLA drafts. The default is now the
+      running residual sum (`0` or unset) for both. Set it to `1` on all workers
+      to keep the previous AttnRes input for `RadixArk/Kimi-K3-DSpark`.
