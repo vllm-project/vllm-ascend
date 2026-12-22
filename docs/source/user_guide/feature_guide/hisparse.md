@@ -452,6 +452,29 @@ export MC_TENT_CONF='{"transports":{"memfabric":{"enable":true}},"policy":[{"nam
 | `kv_cache_dtype` / `indexer_kv_dtype` | Select Main and Indexer KV formats independently from model-weight quantization. |
 | `use_layerwise` (`MooncakeConnectorV2`) | Set in `kv_connector_extra_config` on both Prefill and Decode. With `false` (default), Decode pulls KV from Prefill. With `true`, Prefill pushes each layer's KV to Decode as it becomes ready. |
 
+### Hot KV eviction policy
+
+HiSparse defaults to `lru`. For INT8 sparse MLA on A3, add the following option
+to enable experimental reuse-prioritized eviction.
+
+```bash
+--additional-config '{"hisparse_eviction_config":{"policy":"reuse_prioritized_lru","probation_age":4}}'
+```
+
+Hot hits reset their age to zero. Each valid Decode resolver step increments
+the age of untouched Hot rows. A refill starts at `probation_age` (an integer
+from 0 to 11, default 4). The policy fills empty slots first, then evicts the
+oldest unselected Hot rows by age. This can retain frequently selected rows
+while a request scans other parts of its context.
+
+Each request state per index group uses 32 bytes for age boundaries and
+32 bytes for a pending counter, independent of Hot capacity. This policy
+requires cooperative tiling on A3, including 128-token blocks, a top-k of
+at least 512 divisible by 8, a Hot capacity divisible by 512, and a hash
+table covering the Hot row.
+The resolver can use multiple cores per group or one core per group at
+high concurrency. Unsupported shapes fail validation.
+
 ### AscendStore settings
 
 For whole-block caching in a single Prefill/Decode instance, use the following settings.

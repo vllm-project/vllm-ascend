@@ -39,7 +39,7 @@ inline bool is_arch22_soc()
     return (socName == nullptr) || (std::string(socName).find("Ascend950") == std::string::npos);
 }
 
-inline void validate_resolver_scratch(int64_t hot, int64_t union_rows)
+inline void validate_resolver_scratch(int64_t hot, int64_t union_rows, bool with_age)
 {
     // Fail fast at workspace construction; the tiling stage enforces the same
     // platform-specific UB budget again at launch time. One body serves both
@@ -52,10 +52,12 @@ inline void validate_resolver_scratch(int64_t hot, int64_t union_rows)
     TORCH_CHECK(platform != nullptr, "HiSparse failed to query the target UB capacity");
     platform->GetCoreMemSize(platform_ascendc::CoreMemType::UB, platform_ub_bytes);
     const bool arch22 = is_arch22_soc();
+    TORCH_CHECK(!with_age || (arch22 && resolver_coop_hot(hot)),
+                "HiSparse RPLRU requires Ascend A3 and a Hot capacity divisible by 512 and below 32768");
     const uint64_t budget = arch22 ? resolver_arch22_ub_budget(platform_ub_bytes)
                                    : resolver_simt_ub_budget(platform_ub_bytes);
     TORCH_CHECK(budget != 0, "HiSparse platform UB does not cover the resolver reserve.");
-    const uint64_t minimum_bytes = arch22 ? resolver_arch22_scratch_bytes(hot, union_rows + 1)
+    const uint64_t minimum_bytes = arch22 ? resolver_arch22_scratch_bytes(hot, union_rows + 1, with_age)
                                           : resolver_scratch_bytes(hot, union_rows + 1);
     TORCH_CHECK(minimum_bytes <= budget,
                 "HiSparse hot_size=", hot, ", max_union_rows=", union_rows,
@@ -86,9 +88,28 @@ inline void resolve_residency(
     const std::optional<at::Tensor> &miss_mask, const std::optional<at::Tensor> &stats,
     int64_t host_rows, int64_t hot_block_size, int64_t source_block_size,
     int64_t resident_block_size, int64_t resident_null_block,
-    int64_t attention_block_stride, int64_t union_rows, int64_t attention_capacity)
+    int64_t attention_block_stride, int64_t union_rows, int64_t attention_capacity,
+    const std::optional<at::Tensor> &ages, int64_t probation_age,
+    const std::optional<at::Tensor> &pending_age)
 {
     const int64_t topk = logical.size(1);
+    const bool arch22 = is_arch22_soc();
+    const bool coop_hot = arch22 && dgi.dim() == 2 && resolver_coop_hot(dgi.size(1));
+    TORCH_CHECK(valid_age_options(ages.has_value(), pending_age.has_value(), probation_age),
+                "Invalid HiSparse eviction options (ages=", ages.has_value(),
+                ", pending_age=", pending_age.has_value(), ", probation_age=", probation_age, ")");
+    if (ages.has_value()) {
+        TORCH_CHECK(coop_hot && ages->dim() == 2 && pending_age->dim() == 2 &&
+                    valid_age_shapes(dgi.size(0), ages->size(0), ages->size(1),
+                                     pending_age->size(0), pending_age->size(1)),
+                    "HiSparse RPLRU requires cooperative Hot geometry and valid age and pending counter shapes");
+        TORCH_CHECK(ages->device() == dgi.device() && ages->scalar_type() == at::kShort && ages->is_contiguous() &&
+                    pending_age->device() == dgi.device() && pending_age->scalar_type() == at::kInt &&
+                    pending_age->is_contiguous(),
+                    "HiSparse requires contiguous int16 ages and int32 pending counters on the Hot tags device");
+    }
+    const at::Tensor ages_t = ages.value_or(at::Tensor());
+    const at::Tensor pending_t = pending_age.value_or(at::Tensor());
     // EXEC_NPU_CMD binds arguments to non-const lvalue references, so every
     // argument must be a named local instead of a temporary.
     const at::Tensor requests_t = requests.value_or(at::Tensor());
@@ -111,7 +132,6 @@ inline void resolve_residency(
     const int64_t counts_stride = counts ? counts->stride(0) : 1;
     const int64_t miss_mask_bytes = kOverlap ? kRefillPlanMode :
         static_cast<int64_t>(miss_mask.has_value() && miss_mask->element_size() == 1);
-    const bool arch22 = is_arch22_soc();
     if constexpr (kOverlap) {
         TORCH_CHECK(resolver_supports_plan(), "Rebuild the HiSparse OPP to enable refill plans");
         const bool has_swap = swap_host_t.defined();
@@ -125,7 +145,7 @@ inline void resolve_residency(
     }
     const bool may_alloc_coop_workspace =
         hot_block_size == 128 && source_block_size == 128 && resident_block_size == 128 &&
-        resolver_coop_topk(topk) && resolver_coop_hot(dgi.size(1)) &&
+        resolver_coop_topk(topk) && coop_hot &&
         source.has_value() && resident.has_value() &&
         attention.has_value() && swap_host.has_value() && !miss_mask.has_value() &&
         resident_null_block >= 0 && resident_null_block < 16777216;
@@ -144,12 +164,12 @@ inline void resolve_residency(
         logical_stride, source_stride,
         resident_stride, hot_table_stride,
         attention_stride, counts_stride,
-        miss_mask_bytes,
+        miss_mask_bytes, probation_age,
         dgi, lru, output, resolved, errors,
         attention_t, counts_t,
         swap_host_t, swap_device_t,
         swap_counts_t, miss_mask_t,
-        stats_t);
+        stats_t, ages_t, pending_t);
     if (stats_t.defined() && arch22) {
         // arch22 DMA atomics cannot carry between the words of an INT64 counter.
         // Reduce per-request counts on the same stream, including during replay.

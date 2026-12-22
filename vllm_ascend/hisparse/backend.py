@@ -13,6 +13,7 @@ import torch
 from vllm.logger import logger
 from vllm.v1.hisparse.backend import HiSparseBackend
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.utils import get_aux_stream, vllm_version_is
 
 if TYPE_CHECKING:
@@ -46,6 +47,12 @@ def packed_cache_row_capacity(cache: torch.Tensor) -> int:
 def _allocate_resolver_workspace(runtime: HiSparseRuntime):
     from vllm_ascend.hisparse.cache_ops import ResolverWorkspace
 
+    try:
+        eviction = get_ascend_config().hisparse_eviction_config
+    except RuntimeError:
+        # Standalone callers can bind the resolver without a configured engine.
+        eviction = None
+    with_age = eviction is not None and eviction.policy == "reuse_prioritized_lru"
     return ResolverWorkspace(
         max_rows=runtime.max_swap_rows,
         hot_size=runtime.region_stride if vllm_version_is("0.35.0") else runtime.hot_buffer_stride,
@@ -53,6 +60,8 @@ def _allocate_resolver_workspace(runtime: HiSparseRuntime):
         device=runtime.device,
         max_topk=runtime.index_group.shared_topk.device_topk_rows.shape[1],
         overlap=getattr(runtime, "_ascend_c8_cache", None) is not None,
+        age_state_rows=runtime.index_group.device_global_indices.size(0) if with_age else 0,
+        probation_age=eviction.probation_age if with_age else 4,
     )
 
 

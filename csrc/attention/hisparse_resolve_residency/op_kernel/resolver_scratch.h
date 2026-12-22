@@ -19,6 +19,24 @@ constexpr bool is_overlap_bitmap_width(int64_t topk, int64_t width) {
            width == topk + kOverlapBitmapSuffix;
 }
 
+// Each partition has 16 metadata words. Five are already used for counts and status.
+inline constexpr int32_t kMaxBoundaryAge = 16 - 5;
+inline constexpr int32_t kBoundaryStride = 16;  // int16 suffix lengths in one DMA block
+
+// A per-request int32 pending counter occupies one DMA block.
+inline constexpr int32_t kPendingAgeStride = 8;
+
+constexpr bool valid_age_options(bool with_age, bool with_pending, int64_t probation_age) {
+    return with_age == with_pending && probation_age >= 0 &&
+           probation_age <= (with_age ? kMaxBoundaryAge : INT16_MAX);
+}
+
+constexpr bool valid_age_shapes(int64_t states, int64_t age_rows, int64_t age_width,
+                                int64_t pending_rows, int64_t pending_width) {
+    return age_rows == states && age_width == kBoundaryStride &&
+           pending_rows == states && pending_width == kPendingAgeStride;
+}
+
 // SIMT kernels must reserve DCache space out of the UB capacity reported by
 // GetCoreMemSize before declaring local memory via SetLocalMemorySize (the
 // same pattern as scatter_nd_update_sk on this target).
@@ -106,12 +124,13 @@ HISPARSE_ARCH22_LAYOUT uint64_t resolver_arch22_perm_words(uint64_t hot) {
     return (hot + 15) / 16 * 8;
 }
 
-HISPARSE_ARCH22_LAYOUT uint64_t resolver_arch22_order_words(uint64_t hot) {
+HISPARSE_ARCH22_LAYOUT uint64_t resolver_arch22_order_words(uint64_t hot, bool with_age = false) {
+    if (with_age) return hot > 9216 ? hot : 9216;
     return resolver_arch22_perm_words(hot) + kResolverArch22OrderScratchWords;
 }
 
-HISPARSE_ARCH22_LAYOUT uint64_t resolver_arch22_order_bytes(uint64_t hot) {
-    return resolver_arch22_order_words(hot) * sizeof(int32_t);
+HISPARSE_ARCH22_LAYOUT uint64_t resolver_arch22_order_bytes(uint64_t hot, bool with_age = false) {
+    return resolver_arch22_order_words(hot, with_age) * sizeof(int32_t);
 }
 
 HISPARSE_ARCH22_LAYOUT uint64_t resolver_arch22_values_bytes(uint64_t hot, uint64_t hash_size) {
@@ -123,15 +142,17 @@ HISPARSE_ARCH22_LAYOUT uint64_t resolver_arch22_values_bytes(uint64_t hot, uint6
     return resolver_arch22_align(slots_bytes > resident_bytes ? slots_bytes : resident_bytes);
 }
 
-HISPARSE_ARCH22_LAYOUT uint64_t resolver_arch22_scratch_bytes(uint64_t hot, uint64_t hash_size) {
+HISPARSE_ARCH22_LAYOUT uint64_t resolver_arch22_scratch_bytes(uint64_t hot, uint64_t hash_size,
+                                                        bool with_age = false) {
     return resolver_arch22_align(hash_size * sizeof(int32_t)) +
            resolver_arch22_values_bytes(hot, hash_size) +
-           resolver_arch22_order_bytes(hot) +
+           resolver_arch22_order_bytes(hot, with_age) +
            2 * kResolverArch22Tile * sizeof(int32_t) +
            kResolverDescriptorBytes;
 }
 
-HISPARSE_ARCH22_LAYOUT uint64_t resolver_arch22_hash_capacity(uint64_t hot, uint64_t union_rows, uint64_t ub_budget) {
+HISPARSE_ARCH22_LAYOUT uint64_t resolver_arch22_hash_capacity(uint64_t hot, uint64_t union_rows,
+                                                        uint64_t ub_budget, bool with_age = false) {
     uint64_t lower = union_rows + 1;
     uint64_t upper = 1;
     while (upper <= union_rows) upper <<= 1;
@@ -141,13 +162,27 @@ HISPARSE_ARCH22_LAYOUT uint64_t resolver_arch22_hash_capacity(uint64_t hot, uint
     constexpr uint64_t kPreferredExtraBytes = 36 * 1024;
     constexpr uint64_t kMaxAutoPow2Hash = 16384;
     while (upper < kMaxAutoPow2Hash &&
-           resolver_arch22_scratch_bytes(hot, upper << 1) + kPreferredExtraBytes <= ub_budget) {
+           resolver_arch22_scratch_bytes(hot, upper << 1, with_age) + kPreferredExtraBytes <= ub_budget) {
         upper <<= 1;
+    }
+    // A small union can stop at 8192 even when a non-power-of-two
+    // capacity covering the full Hot row and 36 KiB of vector scratch fits.
+    if (with_age && upper < hot && hot <= kMaxAutoPow2Hash &&
+        resolver_arch22_scratch_bytes(hot, hot, true) + kPreferredExtraBytes <= ub_budget) {
+        upper = kMaxAutoPow2Hash;
+    }
+    // Preserve vector scratch when the union and the age worker's full slot
+    // partition both fit. Otherwise retain the ordinary single-group capacity.
+    if (with_age && upper >= hot && upper >= 8192) {
+        const uint64_t minimum = lower > hot ? lower : hot;
+        if (resolver_arch22_scratch_bytes(hot, minimum, true) + kPreferredExtraBytes <= ub_budget) {
+            ub_budget -= kPreferredExtraBytes;
+        }
     }
     // The caller already validated that lower fits; keep the largest usable hash.
     while (lower < upper) {
         const uint64_t middle = (lower + upper + 1) / 2;
-        if (resolver_arch22_scratch_bytes(hot, middle) <= ub_budget) {
+        if (resolver_arch22_scratch_bytes(hot, middle, with_age) <= ub_budget) {
             lower = middle;
         } else {
             upper = middle - 1;
