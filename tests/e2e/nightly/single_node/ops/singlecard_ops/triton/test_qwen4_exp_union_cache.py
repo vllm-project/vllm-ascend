@@ -3,6 +3,7 @@
 
 import pytest
 import torch
+from vllm.triton_utils import HAS_TRITON
 
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
@@ -12,10 +13,41 @@ from vllm_ascend.models.qwen4_exp.attention_dispatch import (
     prepare_qsa_union_batches,
 )
 from vllm_ascend.models.qwen4_exp.union_layout import prepare_union_layout
-from vllm_ascend.ops.triton.qwen4_exp.union_cache import materialize_prepared_pages
+from vllm_ascend.ops.triton.qwen4_exp.union_cache import materialize_prepared_pages, prepare_union_pages
 from vllm_ascend.utils import enable_custom_op
 
 pytestmark = pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Requires Ascend A5")
+
+ASCEND_MAX_CORE_DIM = 65535
+PAGE_SIZE = 128
+TOKENS_PER_GROUP = 4
+MX_CHANNELS_PER_SCALE = 32
+E8M0_BIAS = 127
+
+
+@pytest.mark.parametrize("rows", [1, ASCEND_MAX_CORE_DIM + 1])
+def test_sparse_union_marks_strided_groups(rows):
+    # Keep the sparse path even when the row count exceeds the launch limit.
+    request_superset_limit = 4096
+    table = torch.full((1, request_superset_limit + 1), -1, dtype=torch.int32)
+    table[0, :2] = torch.tensor([2, 0])
+    # Two group IDs and three residual positions, interleaved with padding.
+    columns = 2 + TOKENS_PER_GROUP - 1
+    indices = torch.full((rows, 2 * columns), -1, dtype=torch.int32)
+    indices[0, 0], indices[-1, 2] = 0, PAGE_SIZE // TOKENS_PER_GROUP
+    length = PAGE_SIZE + TOKENS_PER_GROUP
+    pages, destinations, _, _ = prepare_union_pages(
+        3,
+        torch.full((rows,), 3, device="npu"),
+        indices.npu()[:, ::2],
+        torch.full((rows,), length - 1, device="npu"),
+        torch.tensor([length], device="npu"),
+        torch.zeros(rows, dtype=torch.int64, device="npu"),
+        table.npu(),
+        0,
+    )
+    assert pages.tolist() == [0, 2]
+    assert (destinations == 3).all()
 
 
 @pytest.mark.parametrize(
@@ -29,12 +61,13 @@ pytestmark = pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5,
         ([[0, 4, 0]], [2], [130], 300, [0, 4, -1], [0, -1]),
     ],
 )
+@pytest.mark.parametrize("c4_dim", [None, 192, 256], ids=["c8", "c4-192", "c4-256"])
 @torch.inference_mode()
-def test_union_history_overlay(table, history, queries, bound, expected_pages, expected_restore):
-    num_pages, dim = 6, 256
+def test_union_history_overlay(table, history, queries, bound, expected_pages, expected_restore, c4_dim):
+    num_pages, dim = 6, c4_dim or 256
     lengths = [prefix + count for prefix, count in zip(history, queries)]
     slots = [
-        row[pos // 128] * 128 + pos % 128
+        row[pos // PAGE_SIZE] * PAGE_SIZE + pos % PAGE_SIZE
         for row, prefix, length in zip(table, history, lengths)
         for pos in range(prefix, length)
     ]
@@ -60,26 +93,40 @@ def test_union_history_overlay(table, history, queries, bound, expected_pages, e
     assert layout.restore_indices.tolist() == expected_restore
 
     # Build the BF16 reference in logical channel order before packing E8M0 scales.
-    shape = (num_pages, 128, 1, dim)
+    shape = (num_pages, PAGE_SIZE, 1, dim)
     page = torch.arange(num_pages)
-    key = (page + 1).view(-1, 1, 1, 1).float()
+    if c4_dim:
+        # E2M1 codes 1..6, with opposite signs in the low and high nibbles.
+        levels = torch.tensor([0.5, 1, 1.5, 2, 3, 4]).view(-1, 1, 1, 1)
+        key = levels * torch.tensor([1, -1]).repeat(dim // 2)
+        magnitude = (page + 1).byte().view(-1, 1, 1, 1)
+        codes = (magnitude | (magnitude << 4)).expand(num_pages, PAGE_SIZE, 1, dim // 2)
+        low_sign, high_sign = 0x08, 0x80
+        packed = torch.stack((codes | high_sign, codes | low_sign), dim=1).to(device)
+        packed_k, packed_v = packed[:, 0], packed[:, 1]
+    else:
+        key = (page + 1).view(-1, 1, 1, 1).float()
+        packed_k = key.expand(shape).to(torch.float8_e4m3fn).contiguous().view(torch.uint8).to(device)
+        packed_v = (-key).expand(shape).to(torch.float8_e4m3fn).contiguous().view(torch.uint8).to(device)
     value = -key
-    k_exp = (page[:, None, None] + torch.arange(128)[:, None] + torch.arange(dim // 32)) % 11 - 5
+    k_exp = (
+        page[:, None, None] + torch.arange(PAGE_SIZE)[:, None] + torch.arange(dim // MX_CHANNELS_PER_SCALE)
+    ) % 11 - 5
     v_exp = (page[:, None] + torch.arange(dim)) % 13 - 6
-    ref_k = key * torch.exp2(k_exp.float()).repeat_interleave(32, dim=-1).unsqueeze(2)
+    ref_k = key * torch.exp2(k_exp.float()).repeat_interleave(MX_CHANNELS_PER_SCALE, dim=-1).unsqueeze(2)
     ref_v = (value * torch.exp2(v_exp.float())[:, None, None, :]).expand(shape)
     cache = (
-        key.expand(shape).to(torch.float8_e4m3fn).contiguous().view(torch.uint8).to(device),
-        value.expand(shape).to(torch.float8_e4m3fn).contiguous().view(torch.uint8).to(device),
-        (k_exp + 127).to(device=device, dtype=torch.uint8),
-        (v_exp + 127).repeat_interleave(2, dim=-1).repeat(1, 2).to(device=device, dtype=torch.uint8),
+        packed_k,
+        packed_v,
+        (k_exp + E8M0_BIAS).to(device=device, dtype=torch.uint8),
+        (v_exp + E8M0_BIAS).repeat_interleave(2, dim=-1).repeat(1, 2).to(device=device, dtype=torch.uint8),
     )
     current_k = torch.full((len(slots), 1, dim), 3, dtype=torch.bfloat16, device=device)
     current_v = torch.full_like(current_k, 4)
     out_k, out_v = materialize_prepared_pages(
         cache, (current_k, current_v), layout.pages, layout.current_destinations, restore_indices=layout.restore_indices
     )
-    assert out_k.shape == out_v.shape == (len(expected_pages), 128, 1, dim)
+    assert out_k.shape == out_v.shape == (len(expected_pages), PAGE_SIZE, 1, dim)
     for output, reference, fresh in ((out_k, ref_k, 3), (out_v, ref_v, 4)):
         restored = output.cpu()
         for source, row, prefix, length in zip(table, layout.block_table.cpu(), history, lengths):
@@ -189,3 +236,33 @@ def test_union_restores_distinct_kv_heads(hnd):
         expected = torch.tensor(scales, dtype=torch.bfloat16).view(1, 1, 2, 1).expand(1, 128, 2, 256).clone()
         expected[:, 17] = overlay.cpu()
         torch.testing.assert_close(actual, pack(expected), rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not HAS_TRITON, reason="Requires Triton")
+@torch.inference_mode()
+def test_union_mxfp4_grid_stride_reaches_last_tile_and_current_row():
+    # Both paths have 65,536 logical tasks. Only the last page/row is live,
+    # so returning on padding would lose the final task of each program.
+    heads, dim = 4, 192
+    restore_rows_per_tile = 32
+    rows = (ASCEND_MAX_CORE_DIM + 1) // heads
+    pages = rows // (PAGE_SIZE // restore_rows_per_tile)
+    # E2M1 pairs 0x22 and 0x44 decode to unit-scale K=1 and V=2.
+    key = torch.full((1, PAGE_SIZE, heads, dim // 2), 0x22, dtype=torch.uint8, device="npu")
+    scales = torch.full((1, PAGE_SIZE, heads, dim // MX_CHANNELS_PER_SCALE), E8M0_BIAS, dtype=torch.uint8, device="npu")
+    cache = (key, torch.full_like(key, 0x44), scales, scales)
+    fresh = torch.full((rows, heads, dim), 3, dtype=torch.bfloat16, device="npu")
+    restore = torch.full((pages, 2), -1, dtype=torch.int32)
+    restore[-1, 0] = pages - 1
+    slots = torch.full((rows, 2), -1, dtype=torch.int64)
+    slots[-1, 0] = 0
+    k, v = materialize_prepared_pages(
+        cache,
+        (fresh, -fresh),
+        torch.zeros(pages, 2, dtype=torch.int64, device="npu")[:, 0],
+        slots.npu()[:, 0],
+        restore_indices=restore.npu()[:, 0],
+    )
+    for output, history, current in ((k, 1, 3), (v, 2, -3)):
+        assert (output[-1].cpu() == history).all()
+        assert (output[0, 0].cpu() == current).all()
