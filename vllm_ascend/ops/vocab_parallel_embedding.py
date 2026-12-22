@@ -261,7 +261,13 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
                 get_current_vllm_config().scheduler_config.max_num_batched_tokens,
             )
             self.embedding_tp_capacity = self.embedding_tp_max_capacity
-            self.embedding_tp_decode_only = _embedding_tp_decode_only()
+            # Narrow only the fine-grained cross-DP exchange; PCP_X_TP ranks
+            # share one batch's published padded length and must keep the
+            # capacity-based fallback semantics unchanged.
+            self.embedding_tp_decode_only = (
+                self.parallel_mode == VocabParallelMode.FINE_GRAINED
+                and _embedding_tp_decode_only()
+            )
             if self.embedding_tp_decode_only:
                 # Static span = decode ceiling: the one shape every rank -
                 # including idle DP shards joining via capacity-sized dummy
