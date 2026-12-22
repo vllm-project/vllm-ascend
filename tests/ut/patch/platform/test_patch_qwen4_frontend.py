@@ -222,6 +222,7 @@ def test_qwen4_online_validation_preserves_server_defaults_and_other_renderers()
         model_config=renderer.model_config,
         trust_request_mm_kwargs=False,
         reasoning_effort_map=None,
+        parser=None,
         enable_prompt_token_ids=False,
     )
     request = ChatCompletionRequest(
