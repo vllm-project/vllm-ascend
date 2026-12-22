@@ -13,6 +13,8 @@ from tempfile import TemporaryDirectory
 
 import regex as re
 
+from tests.e2e.common.single_node.hixl_diagnostics import run_hixl_tool
+
 # Pin the official 9.3.0 branch. Older CLIs lack --comm_resource_config.
 _HIXL_REVISION = "cb1fa44a67dbb15526bcb5a3ed2a267e2b65d15a"
 
@@ -177,7 +179,7 @@ def prepare_pd_commands(
     with _hixl_tool(env) as tool:
         directory.mkdir(parents=True, exist_ok=False)
         print(f"Running {tool} local_comm_res for NPUs {devices} in {directory}", flush=True)
-        subprocess.run(
+        run_hixl_tool(
             [
                 tool,
                 "local_comm_res",
@@ -188,8 +190,8 @@ def prepare_pd_commands(
                 "--output",
                 str(directory),
             ],
+            directory=directory,
             env=env,
-            check=True,
             timeout=180 * device_count,
         )
     _install_tables(directory, device_count)
