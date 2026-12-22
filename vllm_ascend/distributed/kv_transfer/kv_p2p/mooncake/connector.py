@@ -32,8 +32,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
 )
 from vllm.logger import logger
 from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.kv_cache_interface import MLAAttentionSpec
 from vllm.v1.outputs import KVConnectorOutput
 
+from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, SlidingWindowSpec, get_group_layer_layouts
+from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec, is_circular_kv_cache_spec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_scheduler import (
     MooncakeBaseConnectorScheduler,
 )
@@ -56,6 +59,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.stats import (
     MooncakeKVConnectorStats,
     MooncakePromMetrics,
 )
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import as_kv_cache_tensors
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import MooncakeKVCacheMixin
 
 if TYPE_CHECKING:
@@ -71,20 +75,55 @@ def _uses_memfabric(transfer: KVTransferConfig) -> bool:
     return transfer.kv_connector == "MooncakeConnectorV2" and extra_config.get("transfer_backend") == "memfabric"
 
 
-def _uses_bf16_multihead_producer_layout(vllm_config: VllmConfig) -> bool:
-    """Select a block-compact producer preference, without guessing auto KV formats."""
-    transfer = getattr(vllm_config, "kv_transfer_config", None)
-    model = vllm_config.model_config
-    if transfer is None or transfer.kv_role != "kv_producer" or not _uses_memfabric(transfer) or model is None:
-        return False
-    parallel = vllm_config.parallel_config
-    return (
-        not model.use_mla
-        and model.dtype == torch.bfloat16
-        and vllm_config.cache_config.cache_dtype == "bfloat16"
-        and model.get_num_kv_heads(parallel) > 1
-        and parallel.prefill_context_parallel_size == parallel.decode_context_parallel_size == 1
-    )
+def _producer_layout_preference(config: "VllmConfig") -> str | None:
+    """Suggest a layout; backend support and physical cache validation remain authoritative."""
+    transfer = config.kv_transfer_config
+    model = config.model_config
+    if (
+        transfer is None
+        or transfer.kv_role != "kv_producer"
+        or not _uses_memfabric(transfer)
+        or model is None
+        or model.use_mla
+        or model.get_num_kv_heads(config.parallel_config) <= 1
+        or config.cache_config.cache_dtype not in ("auto", "float16", "bfloat16")
+    ):
+        return None
+    return "BLHNC"
+
+
+def _validate_producer_layout(
+    config: "VllmConfig", cache_config: "KVCacheConfig", caches: dict[str, torch.Tensor]
+) -> None:
+    """Reject incompatible fallbacks and quantized auto caches before publishing buffers."""
+    if _producer_layout_preference(config) is None:
+        return
+    layout = cache_config.kv_cache_layout
+    if layout is None:
+        layout = config.cache_config.kv_cache_layout
+    if getattr(layout, "name", layout) not in ("BLHNC", "LBHNC"):
+        raise ValueError(
+            "Multi-head MemFabric producer requires resolved head-major KV layout (BLHNC or LBHNC); "
+            f"got {layout!r}. Check backend layout support and any VLLM_KV_CACHE_LAYOUT override."
+        )
+    for group in cache_config.kv_cache_groups:
+        for name, spec in get_group_layer_layouts(group).items():
+            if (
+                name not in caches
+                or not isinstance(spec, (FullAttentionSpec, SlidingWindowSpec))
+                or isinstance(spec, (MLAAttentionSpec, AscendSFAIndexerCacheSpec))
+                or is_circular_kv_cache_spec(spec)
+            ):
+                continue
+            if spec.dtype not in (torch.float16, torch.bfloat16) or any(
+                cache.dtype != spec.dtype for cache in as_kv_cache_tensors(caches[name])
+            ):
+                raise ValueError(
+                    f"Multi-head MemFabric producer requires ordinary FP16/BF16 KV pages for {name!r}; "
+                    "the resolved spec and tensor dtypes must match. Quantized or packed auto caches "
+                    "need their own transfer contract."
+                )
+    # The existing worker validates head axes, contiguous pages and block strides.
 
 
 class MooncakeBaseConnector(MooncakeKVCacheMixin, KVConnectorBase_V1, SupportsHMA):
@@ -139,10 +178,8 @@ class MooncakeBaseConnector(MooncakeKVCacheMixin, KVConnectorBase_V1, SupportsHM
             # affect its transfer layout.
             return None
 
-        if _uses_bf16_multihead_producer_layout(vllm_config):
-            # Core checks this preference against every worker backend's supported set.
-            # Registration below rejects an incompatible fallback or explicit override.
-            return "BLHNC"
+        if (layout := _producer_layout_preference(vllm_config)) is not None:
+            return layout
 
         logger.info_once("MooncakeConnector is setting the KV cache layout to HND for direct D2D transfer.")
         return "HND"
@@ -234,16 +271,7 @@ class MooncakeBaseConnector(MooncakeKVCacheMixin, KVConnectorBase_V1, SupportsHM
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]) -> None:
         assert self.connector_worker is not None
-        if _uses_bf16_multihead_producer_layout(self._vllm_config):
-            layout = self._kv_cache_config.kv_cache_layout
-            if layout is None:
-                layout = self._vllm_config.cache_config.kv_cache_layout
-            if getattr(layout, "name", layout) not in ("BLHNC", "LBHNC"):
-                raise ValueError(
-                    "BF16 multi-head MemFabric producer requires resolved head-major KV layout (BLHNC or LBHNC); "
-                    f"got {layout!r}. Check backend layout support and any VLLM_KV_CACHE_LAYOUT override."
-                )
-        # The existing worker validates head axes, contiguous pages and block strides.
+        _validate_producer_layout(self._vllm_config, self._kv_cache_config, kv_caches)
         self.connector_worker.register_kv_caches(kv_caches)
 
     def get_finished(self, finished_req_ids: set[str]) -> tuple[set[str], set[str]]:
