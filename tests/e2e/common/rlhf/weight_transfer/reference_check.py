@@ -36,7 +36,7 @@ def _common_serve_args(
     port: int,
     gpu_memory_utilization: float,
     tensor_parallel_size: int,
-    max_model_len: int | None = None,
+    max_model_len: int = 1024,
     enable_sleep_mode: bool = True,
     compilation_config: str | None = FULL_DECODE_ONLY_CONFIG,
     additional_config: str = '{"weight_nz_mode": 0}',
@@ -53,7 +53,7 @@ def _common_serve_args(
         "--dtype",
         "bfloat16",
         "--max-model-len",
-        str(case.max_model_len if max_model_len is None else max_model_len),
+        str(max_model_len),
         "--gpu-memory-utilization",
         str(gpu_memory_utilization),
         "--tensor-parallel-size",
@@ -93,6 +93,7 @@ def live_update_serve_args(
             port=port,
             gpu_memory_utilization=gpu_memory_utilization,
             tensor_parallel_size=tensor_parallel_size,
+            max_model_len=case.max_model_len,
         ),
     ]
 
@@ -120,6 +121,7 @@ def reference_serve_args(
             port=port,
             gpu_memory_utilization=gpu_memory_utilization,
             tensor_parallel_size=tensor_parallel_size,
+            max_model_len=case.max_model_len,
         ),
     ]
 
