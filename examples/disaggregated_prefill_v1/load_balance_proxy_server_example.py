@@ -951,16 +951,16 @@ async def verify_api_key(request: Request) -> None:
     """Authenticate OpenAI requests before selecting a backend or reading the body."""
     if not request.url.path.startswith("/v1/") or not get_global_args().require_api_key:
         return
-async def verify_api_key(request: Request) -> None:
-    """Authenticate OpenAI requests before selecting a backend or reading the body."""
-    if not request.url.path.startswith("/v1/") or not get_global_args().require_api_key:
-        return
 
     values = request.headers.getlist("authorization")
     parts = values[0].split(None, 1) if len(values) == 1 else []
     scheme, token = parts if len(parts) == 2 else ("", "")
     key = os.environ.get("OPENAI_API_KEY", "").strip()
-    if not key or scheme.lower() != "bearer" or not secrets.compare_digest(token.encode("latin-1"), key.encode("utf-8")):
+    if (
+        not key
+        or scheme.lower() != "bearer"
+        or not secrets.compare_digest(token.encode("latin-1"), key.encode("utf-8"))
+    ):
         raise HTTPException(status_code=401, detail="Invalid API key", headers={"WWW-Authenticate": "Bearer"})
 
 
