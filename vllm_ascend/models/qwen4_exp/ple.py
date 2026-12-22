@@ -46,6 +46,8 @@ from vllm_ascend.ops.triton_ple import (
 
 def _ple_conv_ascend(*args: Any, mode: Literal["decode", "spec", "prefill"], **kwargs: Any) -> None:
     if mode == "prefill":
+        if getattr(kwargs.get("conv_state"), "_ple_skip_writeback", False):
+            kwargs["write_back"] = False
         ple_conv_prefill(*args, **kwargs)
     elif mode == "decode":
         ple_conv_decode(*args, **kwargs)
@@ -241,6 +243,8 @@ def _pcp_prefill_state(inputs: torch.Tensor, metadata: Any, conv_state: torch.Te
     final = windows[: metadata.num_prefills].to(state.dtype)
     base_state.copy_(torch.where(update[:, None, None], final, base_state))
     conv_state.index_copy_(0, slots, state)
+    # Upstream passes these temporary windows through as conv_state without copying.
+    windows._ple_skip_writeback = True
     return windows
 
 
@@ -446,8 +450,7 @@ class AscendPCPPLEMetadataBuilder(PCPRecurrentMetadataBuilderMixin, AscendPLEMet
         metadata.pcp_send_rows = async_tensor_h2d(send + [0] * (stride - len(send)), device=self.device)
         metadata.pcp_window_rows = async_tensor_h2d(windows, device=self.device)
 
-        # The kernel writes back to its input slots. Start after the final
-        # windows so each segment has a private, non-null slot.
+        # Segment history follows the final request windows, leaving slot 0 for nulls.
         requests = async_tensor_h2d([s.global_batch_req_idx for s in local], device=self.device)
         valid = metadata.state_indices_tensor.index_select(0, requests) != NULL_BLOCK_ID
         slots = torch.arange(num_reqs, len(windows), device=self.device, dtype=torch.int32)

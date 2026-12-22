@@ -223,10 +223,13 @@ def test_pcp_prefill_matches_global_convolution(monkeypatch, dcp):
     )
     layer.short_conv_dilation = 3
     inputs = torch.randn(sum(lengths), 4)
+    writebacks = []
 
     def prefill(inputs, residual, conv_state, conv_weights, state_indices, outer_residual, **kwargs):
         # Fusing the residuals in the kernel changes BF16 rounding.
         assert outer_residual is None
+        write_back = kwargs.get("write_back", True)
+        writebacks.append(write_back)
         for i, slot in enumerate(state_indices):
             if slot == ple.NULL_BLOCK_ID:
                 continue
@@ -236,9 +239,11 @@ def test_pcp_prefill_matches_global_convolution(monkeypatch, dcp):
             y = F.conv1d(x.T.unsqueeze(0), conv_weights[:, None], groups=4, dilation=kwargs["dilation"])
             # CPU SiLU can round differently for different segment lengths in FP32.
             residual[start:end].copy_(F.silu(y.squeeze(0).T.double()))
-            conv_state[slot, :9] = x[-9:]
+            if write_back:
+                conv_state[slot, :9] = x[-9:]
 
-    monkeypatch.setattr("vllm.models.qwen4_exp.amd.ple_layer.ple_conv", prefill)
+    monkeypatch.setattr("vllm.models.qwen4_exp.amd.ple_layer.ple_conv", ple._ple_conv_ascend)
+    monkeypatch.setattr(ple, "ple_conv_prefill", prefill)
     monkeypatch.setattr(ple, "_get_allow_internal_format", lambda: True)
     monkeypatch.setattr(ple, "_set_allow_internal_format", Mock())
     monkeypatch.setattr(ple, "wait_for_kv_layer_from_connector", Mock())
@@ -276,6 +281,7 @@ def test_pcp_prefill_matches_global_convolution(monkeypatch, dcp):
         torch.testing.assert_close(output, reference + outer, rtol=0, atol=0)
         torch.testing.assert_close(layer.kv_cache[0], expected_state, rtol=0, atol=0)
     assert group.all_gather.call_count == 2
+    assert writebacks == [True, False, False]  # Global reference, then the two local ranks.
 
 
 # [5, 49] needs 45 window rows on rank 0 and 54 on rank 1. Both must fall back.
