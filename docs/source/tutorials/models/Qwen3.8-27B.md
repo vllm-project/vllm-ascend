@@ -715,7 +715,7 @@ unset ftp_proxy
 unset https_proxy
 unset http_proxy
 
-MODEL_PATH="<LOCAL_W8A8_MODEL_PATH>"   # e.g. Qwen3.8-27B-w8a8
+MODEL_PATH="<LOCAL_W8A8C8_MODEL_PATH>"   # e.g. Qwen3.8-27B-w8a8c8
 
 unset HCCL_OP_EXPANSION_MODE
 export ASCEND_RT_VISIBLE_DEVICES=4,5
@@ -735,6 +735,7 @@ vllm serve "${MODEL_PATH}" \
     --served-model-name "qwen3.8" \
     --host 0.0.0.0 \
     --port 18081 \
+    --kv-cache-dtype int8 \
     --data-parallel-size 1 \
     --tensor-parallel-size 2 \
     --max-model-len 262144 \
@@ -752,7 +753,7 @@ vllm serve "${MODEL_PATH}" \
     --distributed-executor-backend mp \
     --no-disable-hybrid-kv-cache-manager \
     --kv-transfer-config '{
-  "kv_connector": "MooncakeConnectorV2",
+  "kv_connector": "MooncakeConnectorV1",
   "kv_buffer_device": "npu",
   "kv_role": "kv_producer",
   "kv_port": "58010",
@@ -786,7 +787,7 @@ unset ftp_proxy
 unset https_proxy
 unset http_proxy
 
-MODEL_PATH="<LOCAL_W8A8_MODEL_PATH>"
+MODEL_PATH="<LOCAL_W8A8C8_MODEL_PATH>"
 
 export ASCEND_RT_VISIBLE_DEVICES=0,1
 export PYTORCH_NPU_ALLOC_CONF="expandable_segments:True"
@@ -805,6 +806,7 @@ export ASCEND_BUFFER_POOL="0:0"
 vllm serve "${MODEL_PATH}" \
     --served-model-name "qwen3.8" \
     --host 0.0.0.0 --port 18088 \
+    --kv-cache-dtype int8 \
     --data-parallel-size 1 \
     --tensor-parallel-size 2 \
     --max-model-len 262144 \
@@ -822,7 +824,7 @@ vllm serve "${MODEL_PATH}" \
     --distributed-executor-backend mp \
     --no-disable-hybrid-kv-cache-manager \
     --kv-transfer-config '{
-  "kv_connector": "MooncakeConnectorV2",
+  "kv_connector": "MooncakeConnectorV1",
   "kv_buffer_device": "npu",
   "kv_role": "kv_consumer",
   "kv_port": "58080",
