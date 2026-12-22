@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-"""Startup guard coverage for the QFA INT8 backend (review findings)."""
+"""Tests for QFA INT8 startup guards and batch metadata."""
 
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -76,6 +76,32 @@ def test_rejects_unsupported_device():
         pytest.raises(NotImplementedError, match="A2/A3 hardware"),
     ):
         _impl_with(_config())._validate_supported_config()
+
+
+def test_static_kernel_capture_does_not_reuse_qfa_step_lengths():
+    impl = _impl_with(_config())
+    metadata = SimpleNamespace(
+        query_start_loc_gpu=torch.tensor([0, 1]),
+        seq_lens_gpu=torch.tensor([1]),
+        qfa_int8_step_cache={},
+    )
+    config = SimpleNamespace(ascend_compilation_config=SimpleNamespace(enable_static_kernel=True))
+
+    with (
+        patch("vllm_ascend.attention.attention_int8_gqa.get_ascend_config", return_value=config, create=True),
+        patch("torch.npu.is_current_stream_capturing", return_value=True) as is_capturing,
+    ):
+        _, collected = impl._step_lengths(metadata, num_tokens=1)
+
+        # The live forward uses the same metadata object as the dump graph.
+        is_capturing.return_value = False
+        metadata.seq_lens_gpu.fill_(5)
+        _, live = impl._step_lengths(metadata, num_tokens=1)
+        _, next_layer = impl._step_lengths(metadata, num_tokens=1)
+
+    assert collected.tolist() == [1]
+    assert live.tolist() == [5]
+    assert next_layer is live
 
 
 @dataclass
