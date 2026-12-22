@@ -3248,6 +3248,10 @@ def test_mla_impl_init_disables_pcp_for_replicated_draft_tags(
         patch("vllm_ascend.attention.utils.get_current_vllm_config", return_value=vllm_config),
         patch("vllm_ascend.attention.mla_v1.get_ascend_config", return_value=ascend_config),
         patch("vllm_ascend.attention.mla_v1.get_ascend_device_type", return_value=AscendDeviceType.A3),
+        patch(
+            "vllm_ascend.attention.mla_v1.get_current_hardware_profile",
+            return_value=get_hardware_profile(AscendDeviceType.A3),
+        ),
         patch("vllm_ascend.attention.utils.get_ascend_device_type", return_value=AscendDeviceType.A3),
         patch("vllm_ascend.attention.mla_v1.get_a3_mla_ops", return_value=(MagicMock(), MagicMock())),
         patch("vllm_ascend.attention.mla_v1.enabling_mlapo", return_value=False),
