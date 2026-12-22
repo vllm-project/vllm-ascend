@@ -109,3 +109,50 @@ def test_npu_dequant_swiglu_quant_with_limit(x_shape, clamp_limit, desc):
     gc.collect()
     torch.npu.empty_cache()
     torch.npu.reset_peak_memory_stats()
+
+
+@torch.inference_mode()
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3),
+    reason="Grouped dequant regression targets Ascend A2/A3",
+)
+@pytest.mark.parametrize("experts", [16, 32])
+def test_dequant_swiglu_quant_replay_skewed_experts(experts):
+    # The final block is short. Expert boundaries can cross or fall within a block.
+    x = torch.randint(-100, 101, (127, 2048), dtype=torch.int32, device="npu")
+    weight_scale = torch.rand(experts, 2048, device="npu") * 0.1
+    activation_scale = torch.rand(127, device="npu")
+    counts = torch.zeros(experts, dtype=torch.int64, device="npu")
+    counts[-1] = x.shape[0]
+
+    def run(inputs, scales, tokens, groups):
+        return torch.ops._C_ascend.npu_dequant_swiglu_quant(
+            x=inputs,
+            weight_scale=scales,
+            activation_scale=tokens,
+            group_index=groups,
+            activate_left=True,
+            quant_mode=1,
+        )
+
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph, capture_error_mode="thread_local", auto_dispatch_capture=True):
+        actual = run(x, weight_scale, activation_scale, counts)
+
+    for distribution in (
+        [0] * (experts - 1) + [127],
+        [0, 1, 0, 7, 4, 0, 115] + [0] * (experts - 7),
+        [8, 0, 9] + [0] * (experts - 4) + [110],
+        [4] * (experts - 1) + [127 - 4 * (experts - 1)],
+    ):
+        counts.copy_(torch.tensor(distribution, dtype=torch.int64, device="npu"))
+        graph.replay()
+        # Run one expert at a time so the reference has no inter-expert boundaries.
+        start = 0
+        for i, rows in enumerate(distribution):
+            if rows:
+                part = slice(start, start + rows)
+                expected = run(x[part], weight_scale[i : i + 1], activation_scale[part], counts[i : i + 1])
+                for result, reference in zip(actual, expected):
+                    torch.testing.assert_close(result[part], reference, rtol=0, atol=0)
+                start += rows
