@@ -453,29 +453,25 @@ class NPUWorker(GPUWorker):
         if config is not None:
             yield from config.static_forward_context.values()
 
-    def _restore_model_state_on_wake(self, tags: list[str] | None) -> None:
+    def wake_up(self, tags: list[str] | None = None) -> None:
         from vllm_ascend.worker.v2.model_runner import NPUModelRunner
         from vllm_ascend.worker.v2.utils import MXFPVScaleBlockZeroer
+
+        if tags is None or "weights" in tags:
+            self._check_nz_disabled()
+
+        super().wake_up(tags)
 
         wake_kv = tags is None or "kv_cache" in tags
         if wake_kv and isinstance(self.model_runner, NPUModelRunner):
             zeroer = self.model_runner.kv_block_zeroer
             if isinstance(zeroer, MXFPVScaleBlockZeroer):
-                # The CPU snapshot refills all pages below. Skip the per-block
-                # refill because weights may still be unmapped on a KV-only wake.
+                # Skip live scale refill because weights may still be unmapped.
                 zeroer.delegate.zero_block_ids([0])
             else:
                 self.model_runner._zero_null_block()
 
         restore_mxfp_v_scales(self._forward_context_layers(), tags)
-
-    def wake_up(self, tags: list[str] | None = None) -> None:
-        if tags is None or "weights" in tags:
-            self._check_nz_disabled()
-
-        super().wake_up(tags)
-        self._restore_model_state_on_wake(tags)
-        wake_kv = tags is None or "kv_cache" in tags
         if wake_kv:
             self._kv_cache_suspended = False
 
