@@ -943,30 +943,67 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
 
         return full_blocks, get_saved_key
 
-    def _probe_pool_missing_keys(self, keys: list[str], exists, error_context: str) -> list[str]:
+    def _probe_pool_missing_keys(
+        self,
+        keys: list[str],
+        exists,
+        error_context: str,
+        *,
+        fail_open: bool = True,
+    ) -> list[str]:
         """Batched existence probe returning the keys not yet in the pool.
 
-        Shared by both layerwise data planes. Failing open (treat as missing)
-        is intentional: an unreadable pool costs hits or transfer bandwidth,
-        while a bogus skip would cost the blocks themselves. Keys are returned
-        in input order, duplicates preserved; callers deduplicate when the
-        probe pattern, not the key list, must stay minimal.
+        Shared by both layerwise data planes. Keys are returned in input order,
+        duplicates preserved; callers deduplicate when the probe pattern, not
+        the key list, must stay minimal.
+
+        When ``fail_open`` is True (used by the idempotent GVA ``batch_alloc``
+        path), exceptions, misaligned results, and non-0/1 status codes are
+        treated as missing so an unreadable pool costs transfer bandwidth
+        rather than dropping blocks. When ``fail_open`` is False (used by
+        pre-PUT block-key paths), any failed or invalid probe returns ``[]``
+        so callers skip saving instead of risking a write over a committed
+        object.
         """
         if not keys:
             return []
         try:
             states = exists(keys)
-            if len(states) != len(keys):
-                raise RuntimeError(
-                    f"{error_context} existence check returned unexpected number of states: "
-                    f"expected={len(keys)}, actual={len(states)}"
-                )
-            return [key for key, state in zip(keys, states, strict=True) if int(state) != 1]
+            if fail_open:
+                if len(states) != len(keys):
+                    raise RuntimeError(
+                        f"{error_context} existence check returned unexpected number of states: "
+                        f"expected={len(keys)}, actual={len(states)}"
+                    )
+                return [key for key, state in zip(keys, states, strict=True) if int(state) != 1]
+            results = require_aligned_batch_results("exists", keys, states)
         except Exception as exc:
-            logger.error(
-                "%s existence check failed keys=%d error=%s; treating all as missing", error_context, len(keys), exc
+            if fail_open:
+                logger.error(
+                    "%s existence check failed keys=%d error=%s; treating all as missing",
+                    error_context,
+                    len(keys),
+                    exc,
+                )
+                return keys
+            logger.warning(
+                "%s existence check failed keys=%d error=%s; skipping save",
+                error_context,
+                len(keys),
+                exc,
             )
-            return keys
+            return []
+        failed = [code for code in results if code not in (0, 1)]
+        if failed:
+            logger.warning(
+                "%s existence check failed for %d/%d keys (codes=%s); skipping save",
+                error_context,
+                len(failed),
+                len(keys),
+                sorted(set(failed)),
+            )
+            return []
+        return [key for key, state in zip(keys, results, strict=True) if state == 0]
 
     def _filter_pool_existing_keys(self, keys: list[str]) -> list[str]:
         """Drop keys whose block is already readable in the pool.
@@ -976,24 +1013,26 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         the readable object unusable. The layerwise save path must therefore
         never open a session over a key that is already complete.
 
-        This mirrors ``KVCacheStoreSendingThread._get_missing_indices``, which
-        is what keeps the non-layerwise path immune to both repeat requests
-        sharing a prefix and concurrent prefill ranks writing the same keys.
-
-        Returns the subset of ``keys`` that is safe to start a session for.
-        Failing open (treat as missing) is intentional: an unreadable pool costs
-        hits, while a bogus skip would cost the blocks themselves.
+        Like ``KVTransferThread.check_keys_exist``, this check is fail-closed:
+        if the existence probe raises, returns malformed or misaligned results,
+        or reports status codes outside ``{0, 1}``, it returns ``[]`` so
+        callers skip starting PUT sessions for this step rather than risking a
+        write over an already committed object.
         """
         if not keys:
             return []
         if not getattr(self.m_store, "requires_exists_before_put", True):
             return keys
-        exists = getattr(self.m_store, "exists", None)
-        if not callable(exists):
-            exists = getattr(self.m_store, "batch_is_exist", None)
+        store = self.m_store
+        if callable(getattr(type(store), "exists_for_save", None)):
+            exists = store.exists_for_save
+        else:
+            exists = getattr(store, "exists", None)
+            if not callable(exists):
+                exists = getattr(store, "batch_is_exist", None)
         if not callable(exists):
             return keys
-        return self._probe_pool_missing_keys(keys, exists, "Block-key pool")
+        return self._probe_pool_missing_keys(keys, exists, "Block-key pool", fail_open=False)
 
     def _start_layerwise_put_keys(self, keys: list[str], object_size: int) -> list[int]:
         if not keys:
@@ -1196,19 +1235,30 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                 end = min(end, partial_block_index)
         return end
 
-    def _pool_keys_missing(self, keys: list[str]) -> set[str]:
+    def _pool_keys_missing(self, keys: list[str], *, fail_open: bool = True) -> set[str]:
         """Return the subset of ``keys`` not yet committed in the pool.
 
         The check is medium-agnostic on purpose: a block committed on any
         medium (DRAM or SSD) does not need re-saving, and the load path
-        rewarms SSD blocks on read. Fails open (treats check errors as
-        missing) so an unreadable pool costs transfer bandwidth, never the
-        blocks themselves.
+        rewarms SSD blocks on read.
+
+        Callers that only guard idempotent allocation (the GVA plane) keep
+        ``fail_open=True`` so an unreadable pool costs transfer bandwidth
+        rather than dropping blocks. Callers that guard block-key PUT sessions
+        pass ``fail_open=False`` so a failed probe skips saving instead of
+        risking a write over a committed object.
         """
         if not keys:
             return set()
         unique_keys = list(dict.fromkeys(keys))
-        return set(self._probe_pool_missing_keys(unique_keys, self.m_store.batch_is_exist, "Pool"))
+        return set(
+            self._probe_pool_missing_keys(
+                unique_keys,
+                self.m_store.batch_is_exist,
+                "Pool",
+                fail_open=fail_open,
+            )
+        )
 
     def _build_shared_save_data(self) -> None:
         """Build shared block data once and attach to all layer save tasks.

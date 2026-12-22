@@ -174,7 +174,7 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
         if worker.kv_role == "kv_consumer" and worker.save_decode_cache:
             # Fill only Prefill ancestors missing from the pool when Decode
             # first saves a completed block.
-            missing_keys = worker._pool_keys_missing(new_keys)
+            missing_keys = worker._pool_keys_missing(new_keys, fail_open=False)
             new_keys = [key for key in new_keys if key in missing_keys]
 
         started = set(previously_started)

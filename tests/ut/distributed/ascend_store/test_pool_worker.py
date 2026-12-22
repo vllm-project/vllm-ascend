@@ -5806,8 +5806,11 @@ def review_layerwise_worker(request):
     return helper._make_worker()
 
 
-@pytest.mark.parametrize("entry,batch_size", [("_filter_pool_existing_keys", 0), ("_pool_keys_missing", 2)])
-def test_review_existing_key_filter_keeps_only_missing_states(review_layerwise_worker, entry, batch_size):
+@pytest.mark.parametrize(
+    "entry,batch_size,expected",
+    [("_filter_pool_existing_keys", 0, set()), ("_pool_keys_missing", 2, {"absent", "failed"})],
+)
+def test_review_existing_key_filter_keeps_only_missing_states(review_layerwise_worker, entry, batch_size, expected):
     worker = review_layerwise_worker
     worker.layerwise_max_transfer_blocks = batch_size
     states = {"committed": 1, "absent": 0, "failed": -1}
@@ -5817,18 +5820,57 @@ def test_review_existing_key_filter_keeps_only_missing_states(review_layerwise_w
         batch_is_exist=lambda keys: [states[key] for key in keys],
     )
 
-    assert set(getattr(worker, entry)(list(states))) == {"absent", "failed"}
+    assert set(getattr(worker, entry)(list(states))) == expected
 
 
-@pytest.mark.parametrize("entry,states", [("_filter_pool_existing_keys", []), ("_pool_keys_missing", [1, 0, -1, 1])])
-def test_review_save_exists_count_mismatch_fails_open(review_layerwise_worker, entry, states):
+@pytest.mark.parametrize(
+    "entry,states,expected",
+    [("_filter_pool_existing_keys", [], set()), ("_pool_keys_missing", [1, 0, -1, 1], {"a", "b", "c"})],
+)
+def test_review_save_exists_count_mismatch_fails_open(review_layerwise_worker, entry, states, expected):
     worker = review_layerwise_worker
     worker.layerwise_max_transfer_blocks = 0
     worker.m_store = SimpleNamespace(
         requires_exists_before_put=True, exists=lambda keys: states, batch_is_exist=lambda keys: states
     )
 
-    assert set(getattr(worker, entry)(["a", "b", "c"])) == {"a", "b", "c"}
+    assert set(getattr(worker, entry)(["a", "b", "c"])) == expected
+
+
+@pytest.mark.parametrize(
+    "probe",
+    [
+        lambda keys: (_ for _ in ()).throw(RuntimeError("store unreachable")),
+        lambda keys: [],
+        lambda keys: [1, 0, 1, 1],
+        lambda keys: None,
+        lambda keys: [True, False, True],
+        lambda keys: [1, 0, -900],
+        lambda keys: [0, -901, 0],
+    ],
+)
+def test_layerwise_pre_put_probe_fails_closed(review_layerwise_worker, probe):
+    worker = review_layerwise_worker
+    worker.m_store = SimpleNamespace(requires_exists_before_put=True, exists=probe, batch_is_exist=probe)
+
+    assert worker._filter_pool_existing_keys(["a", "b", "c"]) == []
+    assert worker._pool_keys_missing(["a", "b", "c"], fail_open=False) == set()
+
+
+def test_filter_pool_existing_keys_prefers_exists_for_save(review_layerwise_worker):
+    class SaveAwareStore:
+        requires_exists_before_put = True
+
+        def exists(self, keys):
+            return [0] * len(keys)
+
+        def exists_for_save(self, keys):
+            raise RuntimeError("save probe failed")
+
+    worker = review_layerwise_worker
+    worker.m_store = SaveAwareStore()
+
+    assert worker._filter_pool_existing_keys(["a", "b"]) == []
 
 
 @pytest.mark.parametrize(
