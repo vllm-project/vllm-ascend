@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """Check the DeepSeek A5 nightly's CLI contract without an NPU runtime."""
 
+import io
 import json
 import os
 import platform
 import subprocess
 import unittest
+from contextlib import redirect_stdout
 from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -13,6 +15,7 @@ from unittest.mock import patch
 
 import yaml
 
+from tests.e2e.common.single_node import hixl_diagnostics, pd_hixl_tool
 from tests.e2e.common.single_node.pd_hixl_tool import prepare_pd_commands
 
 
@@ -33,8 +36,8 @@ class TestHixlTool(unittest.TestCase):
         self.addCleanup(inherited.stop)
         self.originals = {}
 
-    def generate(self, command, *, env, check, **kwargs):
-        self.assertTrue(check)
+    def generate(self, command, *, env, directory, timeout):
+        self.assertEqual(timeout, 180 * 8)
         self.assertEqual(command[:2], [str(self.tool), "local_comm_res"])
         self.assertNotIn("--device_id", command)
         self.assertEqual(env["ASCEND_RT_VISIBLE_DEVICES"], self.mask)
@@ -43,7 +46,7 @@ class TestHixlTool(unittest.TestCase):
         self.assertEqual(
             json.loads(command[command.index("--comm_resource_config") + 1]), {"link_priority": "PEER2PEER"}
         )
-        directory = Path(command[command.index("--output") + 1])
+        self.assertEqual(directory, Path(command[command.index("--output") + 1]))
         # Device ordinals, visible indices and physical IDs can all differ.
         for ordinal, physical in enumerate([25, 23, 19, 17, 24, 22, 20, 18]):
             endpoints = []
@@ -60,7 +63,7 @@ class TestHixlTool(unittest.TestCase):
 
     def test_both_roles_use_unmodified_physical_tables(self):
         original = [cmd.copy() for cmd in self.commands]
-        with patch("subprocess.run", side_effect=self.generate) as run:
+        with patch.object(pd_hixl_tool, "run_hixl_tool", side_effect=self.generate) as run:
             prepared = prepare_pd_commands(self.output, self.commands, self.env, 8)
         self.assertEqual(run.call_count, 1)
         self.assertEqual(self.commands, original)
@@ -129,7 +132,11 @@ class TestHixlTool(unittest.TestCase):
     def test_installs_only_missing_tools_before_build(self):
         self._without_cli()
         for missing in ([], ["pkg-config"], ["unzip"], ["pkg-config", "unzip"]):
-            with self.subTest(missing=missing), patch("subprocess.run", side_effect=self._simulate_build) as run:
+            with (
+                self.subTest(missing=missing),
+                patch("subprocess.run", side_effect=self._simulate_build) as run,
+                patch.object(pd_hixl_tool, "run_hixl_tool", side_effect=self.generate),
+            ):
                 for name in missing:
                     (self.output.parent / name).unlink(missing_ok=True)
                 output = self.output / ("-".join(missing) or "ready")
@@ -146,7 +153,10 @@ class TestHixlTool(unittest.TestCase):
     def test_missing_cli_builds_matching_pair_and_keeps_serving_env(self):
         self._without_cli()
         original = self.env.copy()
-        with patch("subprocess.run", side_effect=self._simulate_build):
+        with (
+            patch("subprocess.run", side_effect=self._simulate_build),
+            patch.object(pd_hixl_tool, "run_hixl_tool", side_effect=self._simulate_build),
+        ):
             prepared = prepare_pd_commands(self.output, self.commands, self.env, 8)
         self.assertEqual(self.env, original)
         self.assertNotIn("LD_LIBRARY_PATH", os.environ)
@@ -180,10 +190,58 @@ class TestHixlTool(unittest.TestCase):
                 prepare_pd_commands(self.output, self.commands, self.env, 8)
             self.assertFalse(self.output.exists())
 
+    def test_cli_diagnostics_are_scoped_to_the_child(self):
+        self.env["ASCEND_MODULE_LOG_LEVEL"] = "ACL=1:GE=2"
+        original = self.env.copy()
+        logs = self.output.parent / "plogs"
+        stdbuf = self.output.parent / "stdbuf"
+        stdbuf.touch(mode=0o755)
+        with (
+            patch.object(hixl_diagnostics, "mkdtemp", return_value=str(logs)),
+            patch("subprocess.run", side_effect=FileNotFoundError),
+            patch("subprocess.Popen") as spawn,
+        ):
+            child = spawn.return_value.__enter__.return_value
+            child.wait.return_value = 0
+            child.poll.return_value = 0
+            hixl_diagnostics.run_hixl_tool([str(self.tool)], directory=self.output, env=self.env, timeout=10)
+        self.assertEqual(self.env, original)
+        self.assertEqual(spawn.call_args.args[0], [str(stdbuf), "-oL", "-eL", str(self.tool)])
+        env = spawn.call_args.kwargs["env"]
+        self.assertEqual(env["ASCEND_MODULE_LOG_LEVEL"], "ACL=1:GE=0")
+        self.assertEqual(env["ASCEND_SLOG_PRINT_TO_STDOUT"], "0")
+        self.assertEqual(env["ASCEND_PROCESS_LOG_PATH"], str(logs))
+        child.kill.assert_not_called()
+
     def test_tool_errors_propagate(self):
-        for error in (subprocess.CalledProcessError(1, "hixl_tool"), subprocess.TimeoutExpired("hixl_tool", 1)):
-            with self.subTest(error=error), patch("subprocess.run", side_effect=error), self.assertRaises(type(error)):
-                prepare_pd_commands(self.output / type(error).__name__, self.commands, self.env, 8)
+        for error in (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            directory = self.output / error.__name__
+            directory.mkdir(parents=True)
+            partial_table = directory / "local_comm_res_0_25.json"
+            partial_table.touch()
+            with (
+                self.subTest(error=error),
+                patch.object(hixl_diagnostics, "mkdtemp", side_effect=PermissionError),
+                patch("subprocess.run", side_effect=FileNotFoundError) as diagnostics,
+                patch("subprocess.Popen") as spawn,
+                redirect_stdout(io.StringIO()) as log,
+            ):
+                child = spawn.return_value.__enter__.return_value
+                child.pid = os.getpid()
+                if error is subprocess.TimeoutExpired:
+                    child.wait.side_effect = subprocess.TimeoutExpired("hixl_tool", 10)
+                    child.poll.return_value = None
+                else:
+                    child.wait.return_value = child.poll.return_value = 1
+                with self.assertRaises(error):
+                    hixl_diagnostics.run_hixl_tool([str(self.tool)], directory=directory, env=self.env, timeout=10)
+                self.assertIn(partial_table.name, log.getvalue())
+                self.assertEqual(spawn.call_args.kwargs["env"]["ASCEND_SLOG_PRINT_TO_STDOUT"], "1")
+                if error is subprocess.TimeoutExpired:
+                    self.assertTrue(any(str(child.pid) in call.args[0] for call in diagnostics.call_args_list))
+                    child.kill.assert_called_once()
+                else:
+                    child.kill.assert_not_called()
 
     def test_invalid_allocation(self):
         for mask in ("0,1,2,3", "0,1,2,3,4,5,6,6"):
@@ -214,7 +272,7 @@ class TestHixlTool(unittest.TestCase):
             ("link", "Missing reciprocal"),
         ]:
             output = self.output / fault
-            with self.subTest(fault=fault), patch("subprocess.run", side_effect=corrupt):
+            with self.subTest(fault=fault), patch.object(pd_hixl_tool, "run_hixl_tool", side_effect=corrupt):
                 with self.assertRaisesRegex(ValueError, message):
                     prepare_pd_commands(output, self.commands, self.env, 8)
                 self.assertFalse(list(output.glob("ub_endpoint_npu_*.json")))
