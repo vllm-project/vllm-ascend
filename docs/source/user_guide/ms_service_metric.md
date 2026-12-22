@@ -113,7 +113,16 @@ Start the service with `--api-server-count > 1`. vLLM sets `PROMETHEUS_MULTIPROC
    python3 -m ms_service_metric status
    ```
 
-   Expected output: `Process Count: 2` (API server + EngineCore) for a single-API-server deployment. A count of `0` means the plugin was not loaded - see [Issue 1](#issue-1-process-count-is-0-and-no-ms-metrics-are-recorded).
+   The command prints the shared-memory state of the control plane, one field per line:
+
+   ```text
+   INFO Shared Memory Status:
+   INFO   State:            OFF
+   INFO   Process Count:    0
+   INFO   Note:             No shared memory found, no processes running
+   ```
+
+   This is what an idle host reports. For a running single-API-server deployment, `Process Count` should be `2` (API server + EngineCore); `0` means the plugin was not loaded - see [Issue 1](#issue-1-process-count-is-0-and-no-ms-metrics-are-recorded).
 
 2. Send an inference request, then read the metrics endpoint:
 
