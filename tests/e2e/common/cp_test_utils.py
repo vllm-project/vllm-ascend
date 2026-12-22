@@ -3,17 +3,23 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Sequence
+from contextlib import ExitStack
 from threading import Condition
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any
+from unittest.mock import patch
 
 import regex as re
 import requests
 from prometheus_client.parser import text_string_to_metric_families
 from vllm import SamplingParams
 from vllm.inputs import TokensPrompt
+from vllm.utils.network_utils import get_open_ports_list
 from vllm.v1.metrics.loggers import AggregateStatLoggerBase
 
+from tests.e2e.common.kv_pool.config import MemcacheKVPoolConfig
+from tests.e2e.common.single_node.kv_pool_runtime import SingleNodeMemcacheManager
 from tests.e2e.pull_request.kv_pool_watch import assert_hit_tokens, assert_no_hit, snapshot_metrics
 
 if TYPE_CHECKING:
@@ -47,10 +53,10 @@ def check_cp_accuracy(
     *,
     prompts: Sequence[str],
     max_tokens: int,
-    expected: Sequence[Sequence[str]] | Literal["capture"],
+    expected: Sequence[Sequence[str]],
     output_prefix_tokens: int | None = None,
 ) -> tuple[str, ...]:
-    """Check one whole batch against any one golden set, or capture it for a paired run."""
+    """Match a complete ordered batch and return it for repeat checks."""
     assert prompts
     if output_prefix_tokens is not None:
         assert 0 < output_prefix_tokens <= max_tokens
@@ -69,13 +75,38 @@ def check_cp_accuracy(
         outputs.append((prompt + text).strip())
 
     batch = tuple(outputs)
-    if expected != "capture":
-        goldens = [tuple(text.strip() for text in group) for group in expected]
-        assert batch in goldens, f"Expected one of {goldens!r}, got {batch!r}"
+    goldens = [tuple(text.strip() for text in group) for group in expected]
+    assert batch in goldens, f"Expected one of {goldens!r}, got {batch!r}"
     return batch
 
 
 # Scheduling and cache reuse
+
+
+def start_cp_memcache_pool(stack: ExitStack, case_name: str) -> dict:
+    """Start the four-card pool before the runner so the runner exits first."""
+    meta_port, store_port = get_open_ports_list(2)
+    config = MemcacheKVPoolConfig(
+        meta_service_port=meta_port,
+        config_store_port=store_port,
+        standalone_dram_size="20GB",
+        config={
+            "meta": {"ock.mmc.log_level": "error"},
+            "local": {
+                "ock.mmc.log_level": "error",
+                "ock.mmc.local_service.world_size": 256,
+                "ock.mmc.local_service.protocol": "device_sdma",
+                "ock.mmc.local_service.dram.size": "5GB",
+            },
+        },
+    )
+    pool = stack.enter_context(SingleNodeMemcacheManager(config, case_name))
+    stack.enter_context(patch.dict(os.environ, pool.server_envs))
+    return {
+        "kv_connector": "AscendStoreConnector",
+        "kv_role": "kv_both",
+        "kv_connector_extra_config": {"backend": "memcache", "lookup_rpc_port": "1", "use_layerwise": False},
+    }
 
 
 class _CPSchedulingStats(AggregateStatLoggerBase):
@@ -337,23 +368,23 @@ def check_mooncake_pd_transfer(
     assert batch == [s.strip() for s in expected]
 
     references = [checked_text(complete(d_url, prompt, cache_salt="reference")) for prompt in transfer_prompts]
-    direct = _get_prompt_token_metrics(d_url)
-    assert direct["external_kv_transfer"] == before["external_kv_transfer"], "Direct D used remote KV"
+    d_metrics = _get_prompt_token_metrics(d_url)
+    assert d_metrics["external_kv_transfer"] == before["external_kv_transfer"], "Direct D used remote KV"
 
-    def transfer(prompt: str, reference: str, *, warm: bool) -> None:
-        before = _get_prompt_token_metrics(d_url)
+    def transfer(prompt: str, reference: str, previous: dict[str, int], *, warm: bool) -> dict[str, int]:
         prefill = complete(p_url, prompt, max_tokens=1, kv_transfer_params={"do_remote_decode": True})
         params = prefill.get("kv_transfer_params")
         assert params and params.get("do_remote_prefill") and any(params.get("remote_block_ids", [])), prefill
         decoded = complete(d_url, prompt, kv_transfer_params=params)
         assert checked_text(decoded) == reference
-        reads.check_transfer(
-            decoded["id"], before, _get_prompt_token_metrics(d_url), prefill["usage"]["prompt_tokens"], warm=warm
-        )
+        current = _get_prompt_token_metrics(d_url)
+        reads.check_transfer(decoded["id"], previous, current, prefill["usage"]["prompt_tokens"], warm=warm)
+        return current
 
+    # Requests are serial, so each D snapshot starts the next transfer's measurement.
     for prompt, reference in zip(transfer_prompts, references, strict=True):
-        transfer(prompt, reference, warm=False)
+        d_metrics = transfer(prompt, reference, d_metrics, warm=False)
     # The final prompt spans a complete DCP block and an unaligned tail.
     p_before = _get_prompt_token_metrics(p_url)
-    transfer(transfer_prompts[-1], references[-1], warm=True)
+    transfer(transfer_prompts[-1], references[-1], d_metrics, warm=True)
     assert _get_prompt_token_metrics(p_url)["local_cache_hit"] > p_before["local_cache_hit"], "No APC hit on P"

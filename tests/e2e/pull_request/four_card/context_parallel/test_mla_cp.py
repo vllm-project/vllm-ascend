@@ -18,12 +18,11 @@
 
 import json
 import os
+from collections.abc import Sequence
 from contextlib import ExitStack
-from typing import Any
 from unittest.mock import patch
 
 import pytest
-from vllm.utils.network_utils import get_open_ports_list
 from vllm.v1.metrics.reader import Counter
 
 from tests.e2e.common.cp_test_utils import (
@@ -32,10 +31,9 @@ from tests.e2e.common.cp_test_utils import (
     check_cp_accuracy,
     check_cp_scheduling_and_cache,
     check_mooncake_pd_transfer,
+    start_cp_memcache_pool,
 )
-from tests.e2e.common.kv_pool.config import MemcacheKVPoolConfig
 from tests.e2e.common.multi_node.utils import get_available_port
-from tests.e2e.common.single_node.kv_pool_runtime import SingleNodeMemcacheManager
 from tests.e2e.conftest import RemotePDServer, VllmRunner, wait_until_npu_memory_free
 
 MTP_MODEL = "wemaster/deepseek_mtp_main_random_bf16"
@@ -67,18 +65,8 @@ MLA_GOLDENS = [
 ]
 
 
-def _check_mtp_accuracy(runner: VllmRunner) -> tuple[str, ...]:
-    return check_cp_accuracy(
-        runner,
-        prompts=MTP_PROMPTS,
-        max_tokens=32,
-        output_prefix_tokens=5,
-        expected=(MTP_GOLDENS,),
-    )
-
-
-def _check_mla_accuracy(runner: VllmRunner) -> tuple[str, ...]:
-    return check_cp_accuracy(runner, prompts=MLA_PROMPTS, max_tokens=16, expected=(MLA_GOLDENS,))
+def _check_mla_accuracy(runner: VllmRunner, expected: Sequence[str]) -> tuple[str, ...]:
+    return check_cp_accuracy(runner, prompts=MLA_PROMPTS, max_tokens=16, expected=(expected,))
 
 
 def _counter_value(runner: VllmRunner, name: str) -> int:
@@ -98,13 +86,7 @@ def _counter_value(runner: VllmRunner, name: str) -> int:
     quantization="BF16",
     graph_mode="full_decode_only",
 )
-@patch.dict(
-    os.environ,
-    {
-        "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
-        "HCCL_BUFFSIZE": "1024",
-    },
-)
+@patch.dict(os.environ, {"VLLM_WORKER_MULTIPROC_METHOD": "spawn", "HCCL_BUFFSIZE": "1024"})
 @wait_until_npu_memory_free(target_free_percentage=0.8)
 def test_mtp_mla_spec_decode_with_pcp() -> None:
     """Verify MRV2 MTP MLA PCP output consistency against its reference golden."""
@@ -124,7 +106,7 @@ def test_mtp_mla_spec_decode_with_pcp() -> None:
     ) as runner:
         drafts = "vllm:spec_decode_num_drafts"
         before = _counter_value(runner, drafts)
-        _check_mtp_accuracy(runner)
+        check_cp_accuracy(runner, prompts=MTP_PROMPTS, max_tokens=32, output_prefix_tokens=5, expected=(MTP_GOLDENS,))
         # A random MTP head can propose drafts without accepting any.
         assert _counter_value(runner, drafts) > before, "No MTP drafts proposed during generation"
 
@@ -132,7 +114,7 @@ def test_mtp_mla_spec_decode_with_pcp() -> None:
 class MLACPProbe(CPTopologyProbe):
     """Inspect the MLA implementation selected on each worker."""
 
-    def _mla_layers(self) -> list[Any]:
+    def check_mla_cp(self, *, q_replicate: bool, check_topology: bool = False) -> dict[str, list[int] | int] | None:
         config = self.model_runner.vllm_config
         # The MLA wrapper and its attention layer can expose the same backend.
         implementations = {}
@@ -141,16 +123,11 @@ class MLACPProbe(CPTopologyProbe):
             if impl is not None and hasattr(impl, "dcp_q_replicate_enabled"):
                 implementations[id(impl)] = impl
         assert len(implementations) == config.model_config.hf_text_config.num_hidden_layers
-        return list(implementations.values())
-
-    def check_dcp_q_replication(self) -> None:
-        assert all(impl.dcp_q_replicate_enabled is True for impl in self._mla_layers())
-
-    def get_mla_cp_topology(self) -> dict[str, list[int] | int]:
-        groups = self.get_cp_topology()
-        for impl in self._mla_layers():
-            assert impl.dcp_group.ranks == groups["dcp"]
-            assert not impl.dcp_q_replicate_enabled
+        groups = self.get_cp_topology() if check_topology else None
+        for impl in implementations.values():
+            assert impl.dcp_q_replicate_enabled is q_replicate
+            if groups is not None:
+                assert impl.dcp_group.ranks == groups["dcp"]
         return groups
 
 
@@ -164,10 +141,7 @@ class MLACPProbe(CPTopologyProbe):
     quantization="BF16",
     graph_mode="full_decode_only",
 )
-@patch.dict(
-    os.environ,
-    {"VLLM_WORKER_MULTIPROC_METHOD": "spawn"},
-)
+@patch.dict(os.environ, {"VLLM_WORKER_MULTIPROC_METHOD": "spawn"})
 @wait_until_npu_memory_free(target_free_percentage=0.8)
 def test_mla_dcp(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify MLA DCP with Q replication and prefix reuse on one engine."""
@@ -192,44 +166,18 @@ def test_mla_dcp(monkeypatch: pytest.MonkeyPatch) -> None:
         seed=0,
         compilation_config={"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1, 2, 4]},
     ) as runner:
-        runner.model.collective_rpc("check_dcp_q_replication")
+        runner.model.collective_rpc("check_mla_cp", kwargs={"q_replicate": True})
 
-        cold = _check_mla_accuracy(runner)
+        cold = _check_mla_accuracy(runner, MLA_GOLDENS)
         hits = "vllm:prefix_cache_hits"
         before = _counter_value(runner, hits)
-        warm = _check_mla_accuracy(runner)
-        assert warm == cold, "MLA outputs changed on the repeated DCP batch"
+        _check_mla_accuracy(runner, cold)
         # APC reuses full virtual blocks, leaving at least the last prompt token for computation.
         block = MLA_BLOCK_SIZE * DCP_ONLY_SIZE
         tokenizer = runner.model.get_tokenizer()
         expected = sum((len(tokenizer.encode(p)) - 1) // block * block for p in MLA_PROMPTS)
         actual = _counter_value(runner, hits) - before
         assert actual == expected > 0, f"DCP prefix cache hits: {actual=}, {expected=}"
-
-
-def _mla_pool(stack: ExitStack) -> dict:
-    meta_port, store_port = get_open_ports_list(2)
-    config = MemcacheKVPoolConfig(
-        meta_service_port=meta_port,
-        config_store_port=store_port,
-        standalone_dram_size="20GB",
-        config={
-            "meta": {"ock.mmc.log_level": "error"},
-            "local": {
-                "ock.mmc.log_level": "error",
-                "ock.mmc.local_service.world_size": 256,
-                "ock.mmc.local_service.protocol": "device_sdma",
-                "ock.mmc.local_service.dram.size": "5GB",
-            },
-        },
-    )
-    pool = stack.enter_context(SingleNodeMemcacheManager(config, "mla_pcp2_dcp2"))
-    stack.enter_context(patch.dict(os.environ, pool.server_envs))
-    return {
-        "kv_connector": "AscendStoreConnector",
-        "kv_role": "kv_both",
-        "kv_connector_extra_config": {"backend": "memcache", "lookup_rpc_port": "1", "use_layerwise": False},
-    }
 
 
 @pytest.mark.e2e_model("deepseek-ai/DeepSeek-V2-Lite")
@@ -257,7 +205,7 @@ def test_mla_pcp_dcp(monkeypatch: pytest.MonkeyPatch, dcp: int, graph_mode: str,
     monkeypatch.delenv("VLLM_DCP_Q_REPLICATE", raising=False)
     piecewise = graph_mode == "FULL_AND_PIECEWISE"
     with ExitStack() as stack:
-        transfer = _mla_pool(stack) if use_pool else None
+        transfer = start_cp_memcache_pool(stack, "mla_pcp2_dcp2") if use_pool else None
         runner = stack.enter_context(
             VllmRunner(
                 MLA_MODEL,
@@ -286,13 +234,13 @@ def test_mla_pcp_dcp(monkeypatch: pytest.MonkeyPatch, dcp: int, graph_mode: str,
                 },
             )
         )
-        states = runner.model.collective_rpc("get_mla_cp_topology")
+        states = runner.model.collective_rpc("check_mla_cp", kwargs={"q_replicate": False, "check_topology": True})
         pcp_groups = [[0, 2], [1, 3]] * 2
         assert [s["tp"] for s in states] == [[0, 1], [0, 1], [2, 3], [2, 3]]
         assert [s["pcp"] for s in states] == pcp_groups
         assert [s["dcp"] for s in states] == (pcp_groups if dcp == 2 else [[0, 1, 2, 3]] * 4)
         assert all(s["interleave"] == MLA_BLOCK_SIZE for s in states)
-        _check_mla_accuracy(runner)
+        _check_mla_accuracy(runner, MLA_GOLDENS)
         check_cp_scheduling_and_cache(
             runner, virtual_block_size=MLA_BLOCK_SIZE * dcp, use_pool=use_pool, piecewise=piecewise
         )
