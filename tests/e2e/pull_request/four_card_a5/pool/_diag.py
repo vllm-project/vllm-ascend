@@ -10,6 +10,7 @@ mooncake service log and kernel messages when the runner fails to start.
 from __future__ import annotations
 
 import contextlib
+import importlib
 import os
 import subprocess
 import sys
@@ -87,11 +88,41 @@ def _error_lines_from(paths: list[Path], max_matches: int = 60) -> list[str]:
     return matches
 
 
-def _memory_stat_kb(key: str) -> str:
+def _memory_stat_mib(key: str) -> str:
     for line in _read_text(CGROUP_ROOT / "memory/memory.stat", 32768).splitlines():
         if line.startswith(f"{key} "):
-            return str(int(line.split()[1]) >> 10)
+            return str(int(line.split()[1]) >> 20)
     return "?"
+
+
+def ensure_a5_packaged_ops() -> None:
+    """Install the packaged A5 DeepSeek V4.1 operator package when missing."""
+    if importlib_util.find_spec("ops") is not None:
+        print("[diag] packaged ops package already available", flush=True)
+        return
+    cmd = [
+        sys.executable,
+        "-m",
+        "pip",
+        "install",
+        "--no-cache-dir",
+        "--no-deps",
+        "--index-url",
+        "https://repo.huaweicloud.com/ascend/repos/pypi",
+        "--extra-index-url",
+        "https://repo.huaweicloud.com/ascend/repos/pypi/nightly",
+        "cannbotdsl===0.8.2",
+        "cannbot-arena-net-ops===0.3.0",
+    ]
+    print(f"[diag] installing packaged ops package: {' '.join(cmd)}", flush=True)
+    completed = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+    print(completed.stdout[-4000:], flush=True)
+    print(completed.stderr[-4000:], flush=True)
+    completed.check_returncode()
+    importlib.invalidate_caches()
+    if importlib_util.find_spec("ops") is None:
+        raise RuntimeError("packaged ops package is still unavailable after installation")
+    print("[diag] packaged ops package installed", flush=True)
 
 
 @contextlib.contextmanager
@@ -115,8 +146,8 @@ def startup_heartbeat(tag: str, interval: float = 15.0):
                 f"[diag:{tag}] heartbeat t={int(time.monotonic() - started)}s "
                 f"usage={int(usage) >> 20 if usage.isdigit() else usage}MiB "
                 f"limit={int(limit) >> 20 if limit.isdigit() else limit}MiB "
-                f"anon={_memory_stat_kb('anon')}MiB file={_memory_stat_kb('file')}MiB "
-                f"shmem={_memory_stat_kb('shmem')}MiB MemAvailable={mem_available}kB "
+                f"anon={_memory_stat_mib('anon')}MiB file={_memory_stat_mib('file')}MiB "
+                f"shmem={_memory_stat_mib('shmem')}MiB MemAvailable={mem_available}kB "
                 f"failcnt={failcnt} oom=({oom})",
                 flush=True,
             )

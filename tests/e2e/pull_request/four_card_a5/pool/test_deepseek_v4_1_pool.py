@@ -17,7 +17,11 @@ from vllm.utils.network_utils import get_open_port
 from tests.e2e.common.kv_pool.config import MooncakeKVPoolConfig
 from tests.e2e.common.single_node.kv_pool_runtime import SingleNodeMooncakeManager
 from tests.e2e.conftest import DPVllmRunner, wait_until_npu_memory_free
-from tests.e2e.pull_request.four_card_a5.pool._diag import dump_startup_state, startup_heartbeat
+from tests.e2e.pull_request.four_card_a5.pool._diag import (
+    dump_startup_state,
+    ensure_a5_packaged_ops,
+    startup_heartbeat,
+)
 from tests.e2e.pull_request.kv_pool_watch import (
     POOL_SECRET,
     build_pool_accuracy_prompt,
@@ -175,6 +179,7 @@ def _leg(use_pool: bool, case_name: str):
 )
 @wait_until_npu_memory_free(target_free_percentage=0.8)
 def test_deepseek_v4_1_flash_dp8_tp1_dspark_pool_watch() -> None:
+    ensure_a5_packaged_ops()
     tokenizer = AutoTokenizer.from_pretrained(MODEL, trust_remote_code=True)
     prompt_ids = build_pool_accuracy_prompt(tokenizer, POOL_PROMPT_TOKENS, POOL_MAX_MODEL_LEN)
 
