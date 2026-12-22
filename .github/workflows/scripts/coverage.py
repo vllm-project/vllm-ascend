@@ -66,10 +66,12 @@ _runners = {
 e2e_files = {f.as_posix() for f in Path("tests/e2e/pull_request").rglob("test_*.py")}
 cpu_ut_files = {f.as_posix() for f in Path("tests/ut").rglob("test_*.py")}
 
-# Operator files share one scheduling group on a single runner, so
-# per-file time estimates are optional.
-_OPS_ET_PREFIX = "tests/e2e/pull_request/two_card/ops/"
-ops_files = {p for p in e2e_files if p.startswith(_OPS_ET_PREFIX)}
+# Operator files (the a3-2-ops partition) share one scheduling group on a
+# single runner, so per-file time estimates are optional. Membership comes
+# from the manifest, not the path: the ops/ tree also holds multi-card tests
+# routed to other partitions.
+_OPS_PARTITION = "a3-2-ops"
+ops_files = {p for p in e2e_files if _runners.get(p) == _OPS_PARTITION}
 
 # Need estimated_times: E2E (file-level), except the packed operator set.
 need_et_files = e2e_files - ops_files

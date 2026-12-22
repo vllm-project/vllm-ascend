@@ -347,10 +347,18 @@ print_timing_json() {
 print_test_info
 setup_vllm_cache_root
 
-# Operator cases are single-card tests. On a multi-card runner, split the files
-# across the visible NPUs and run one pytest process per card. Coverage runs
-# keep one pytest per file so each file gets its own covdata directory.
-ops_test_prefix="tests/e2e/pull_request/two_card/ops/"
+# Operator cases are the a3-2-ops partition: single-card tests. On a multi-card
+# runner, split the files across the visible NPUs and run one pytest process per
+# card. Coverage runs keep one pytest per file so each file gets its own covdata
+# directory. Membership comes from the runner manifest, not the path: the ops/
+# tree also holds multi-card tests routed to other partitions.
+ops_members="$(python3 -c '
+import sys, yaml
+with open(sys.argv[1], encoding="utf-8") as f:
+    runners = yaml.safe_load(f)["e2e_runners"]
+for path in runners.get(sys.argv[2], []):
+    print(path)
+' "${project_root}/.github/workflows/configs/e2e_runners.yaml" "a3-2-ops")"
 readonly OPS_MASTER_PORT_BASE=29500
 
 run_ops_device_worker() {
@@ -422,7 +430,7 @@ run_ops_across_devices() {
   done
 
   if [ "${enable_coverage}" = "true" ]; then
-    setup_coverage "tests/e2e/pull_request/two_card/ops"
+    setup_coverage "tests/e2e/pull_request/ops"
   fi
 
   local worker_pids=()
@@ -506,14 +514,11 @@ run_packed_ops_and_regular() {
   local regular_targets=()
   local target
   for target in "$@"; do
-    case "${target}" in
-      "${ops_test_prefix}"*)
-        ops_targets+=("${target}")
-        ;;
-      *)
-        regular_targets+=("${target}")
-        ;;
-    esac
+    if printf '%s\n' "${ops_members}" | grep -Fxq -- "${target%%::*}"; then
+      ops_targets+=("${target}")
+    else
+      regular_targets+=("${target}")
+    fi
   done
   if [ "${#ops_targets[@]}" -gt 0 ]; then
     if [ "${enable_coverage}" = "true" ]; then
@@ -523,7 +528,7 @@ run_packed_ops_and_regular() {
     elif [ "${mode}" = "with-device" ] && [ "${num_npus}" -ge 2 ]; then
       run_ops_across_devices "${ops_targets[@]}"
     else
-      run_pytest_batch "ops (${#ops_targets[@]} targets)" "tests/e2e/pull_request/two_card/ops" "${ops_targets[@]}"
+      run_pytest_batch "ops (${#ops_targets[@]} targets)" "tests/e2e/pull_request/ops" "${ops_targets[@]}"
     fi
   fi
   if [ "${#regular_targets[@]}" -gt 0 ]; then

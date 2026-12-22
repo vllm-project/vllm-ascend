@@ -155,3 +155,29 @@ class TestLoadE2eRunners:
         )
         with pytest.raises(ValueError, match="more than one partition block"):
             select_tests._load_e2e_runners(manifest)
+
+
+class TestLookupEstimatedTime:
+    @pytest.mark.parametrize(
+        ("test_name", "estimates", "expected"),
+        [
+            # Operator fallback follows partition membership, not the path.
+            ("tests/e2e/pull_request/ops/triton/test_x.py", {}, 45.0),
+            ("tests/e2e/pull_request/ops/triton/test_x.py::test_case", {}, 45.0),
+            # An explicit estimate wins over the operator fallback.
+            ("tests/e2e/pull_request/ops/triton/test_x.py", {"tests/e2e/pull_request/ops/triton/test_x.py": 90}, 90.0),
+            # Multi-card tests sharing the ops/ tree keep the regular default.
+            ("tests/e2e/pull_request/ops/fused_moe/test_y.py", {}, 600.0),
+            ("tests/e2e/pull_request/models/test_z.py", {}, 600.0),
+        ],
+    )
+    def test_operator_fallback_uses_partition_membership(self, test_name, estimates, expected, monkeypatch):
+        monkeypatch.setattr(
+            select_tests,
+            "_E2E_RUNNERS",
+            {
+                "tests/e2e/pull_request/ops/triton/test_x.py": "a3-2-ops",
+                "tests/e2e/pull_request/ops/fused_moe/test_y.py": "a3-2",
+            },
+        )
+        assert select_tests._lookup_estimated_time(test_name, estimates) == expected

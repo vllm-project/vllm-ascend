@@ -169,8 +169,8 @@ branch's pinned `.github/vllm-main-verified.commit` for the static checks
 `e2e_runners.yaml` holds the e2e runner assignment grouped by partition and
 `estimated_times.yaml` holds per-file estimated seconds for load-balanced
 partitioning. The selector uses that estimate first, including for selected
-pytest node IDs, and falls back to 45 seconds for operator files under
-`two_card/ops/` without an estimate. New PR E2E files still need an entry.
+pytest node IDs, and falls back to 45 seconds for operator files in the
+`a3-2-ops` partition without an estimate. New PR E2E files still need an entry.
 They are separate files so routing- and timing-only PRs do not trigger the
 full suite; changes to `test_config.yaml` still do.
 
@@ -190,7 +190,7 @@ declared in `.github/workflows/configs/e2e_runners.yaml`:
 |-----------|--------|
 | `a2-1` | A2 NPU x1 |
 | `a3-2` | A3 NPU x2 |
-| `a3-2-ops` | Generic A3 NPU x2 (operator tests under `two_card/ops/`, one group) |
+| `a3-2-ops` | Generic A3 NPU x2 (single-card operator tests, one group) |
 | `a3-4` | A3 NPU x4 |
 | `a5-4` | A5 NPU x4 |
 | `310p-1` | 310P NPU x1 |

@@ -130,7 +130,6 @@ _A3_560T_LABEL_MAP = {
 # Operator tests stay on the generic A3 2-card pool. They do not need the
 # 560T machines used by accuracy runs, and a full-suite run must not move them.
 _A3_OPS_PARTITION = "a3-2-ops"
-_OPS_TEST_PREFIX = "tests/e2e/pull_request/two_card/ops/"
 # Used only if the operator partition is given more than one group. The
 # configured count is 1, so scheduling does not split these files. The run
 # script places one pytest process on each card of that runner.
@@ -560,14 +559,16 @@ def _lookup_estimated_time(
     """Look up the estimated time for *test_name*, falling back to defaults.
 
     Strip any ``::nodeid`` suffix and look up the file-level estimate first.
-    If no estimate exists, use the shorter operator fallback for files under
-    ``two_card/ops`` and *default* for all other files.
+    If no estimate exists, use the shorter operator fallback for files in the
+    ``a3-2-ops`` partition and *default* for all other files. Membership comes
+    from the runner manifest, not the path: the ops/ tree also holds
+    multi-card tests routed to other partitions.
     """
     base = _pytest_node_file_path(test_name)
     val = estimated_times.get(base)
     if val is not None:
         return val
-    if _as_posix_path(base).startswith(_OPS_TEST_PREFIX):
+    if _E2E_RUNNERS.get(_as_posix_path(base)) == _A3_OPS_PARTITION:
         return _OPS_ESTIMATED_SECONDS
     return default
 
