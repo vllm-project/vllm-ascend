@@ -12,7 +12,7 @@
     - Conv state (`conv_width > 0`): copy `src_block[accept_token_bias :]` → `dest_block[: conv_width - accept_token_bias]` (element count `(conv_width - bias) * inner_size`; DS `dim-first` layout copies per-dim rows instead)
     - Temporal state (`conv_width == 0`): copy whole block `block_table[r, src_block_idx + accept_token_bias]` → `block_table[r, dest_block_idx]` (`inner_size` elements)
     - Positional state (`conv_width < 0`): copy whole block `block_table[r, src_block_idx]` → `block_table[r, dest_block_idx]` (`inner_size` elements, ignoring `accept_token_bias`)
-    - When `needs_copy` and `src_block_idx == dest_block_idx`: write `num_accepted_tokens[r] = 1` (in place, or to the output buffer at slot `r` when provided) and skip the copy if `accept_token_bias == 0`
+    - When `needs_copy` and `src_block_idx == dest_block_idx`: write `num_accepted_tokens[r] = 1` (in place, or to the output buffer at slot `r` when provided) and skip the copy if `accept_token_bias == 0` or `conv_width < 0`
 - **Algorithm flow** (processed per `(request, state)` program, independently):
   1. Grid `(num_reqs, num_layers * num_state_types [, TEMPORAL_TILES])` — `program_id(1)` indexes pre-flattened per-layer/per-state-type metadata directly. Bounds-check batch row `b = program_id(0)` against `num_reqs`, then resolve slot `r` as above and skip negative mappings. A mapped slot can be greater than or equal to `num_reqs`.
   2. Load all decision scalars at slot `r`, recompute the copy decision, and early-return when no copy is needed.

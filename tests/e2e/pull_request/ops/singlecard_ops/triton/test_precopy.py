@@ -165,8 +165,9 @@ def test_precopy_matches_reference(conv_dim_first, has_idx_mapping, request_slot
     get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
     reason="Requires Ascend A2/A3/A5",
 )
+@pytest.mark.parametrize("zero_temporal_bias", [False, True])
 @pytest.mark.parametrize("temporal_tiles", [1, 4])
-def test_precopy_positional_state_ignores_token_bias(temporal_tiles):
+def test_precopy_positional_state_ignores_token_bias(zero_temporal_bias, temporal_tiles):
     """Positional states (conv_width < 0) copy from src_col regardless of token_bias."""
     device = torch.device("npu:0")
     torch.manual_seed(7)
@@ -187,7 +188,8 @@ def test_precopy_positional_state_ignores_token_bias(temporal_tiles):
         if sc < 0 or sc == dc:
             continue
         pos_ref[int(bt_cpu[req_idx, dc])] = pos_ref[int(bt_cpu[req_idx, sc])].clone()
-        tmp_ref[int(bt_cpu[req_idx, dc])] = tmp_ref[int(bt_cpu[req_idx, sc + tb])].clone()
+        tmp_src_col = sc if zero_temporal_bias else sc + tb
+        tmp_ref[int(bt_cpu[req_idx, dc])] = tmp_ref[int(bt_cpu[req_idx, tmp_src_col])].clone()
 
     def _t(values, dtype):
         return torch.tensor(values, dtype=dtype, device=device)
@@ -224,7 +226,7 @@ def test_precopy_positional_state_ignores_token_bias(temporal_tiles):
         COPY_BLOCK_SIZE=128,
         CONV_STATE_DIM_FIRST=False,
         HAS_IDX_MAPPING=False,
-        ZERO_TEMPORAL_TOKEN_BIAS=False,
+        ZERO_TEMPORAL_TOKEN_BIAS=zero_temporal_bias,
         TEMPORAL_TILES=temporal_tiles,
     )
     torch.accelerator.synchronize()
