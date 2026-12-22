@@ -555,6 +555,7 @@ presets:
     remove_env: [VLLM_DEEP_GEMM_WARMUP]
     env:
       VLLM_USE_FASTOKENS: '1'
+      HCCL_EXEC_TIMEOUT: '3600'
       GLOO_SOCKET_IFNAME: $IFACE_NAME
       TP_SOCKET_IFNAME: $IFACE_NAME
       HCCL_SOCKET_IFNAME: $IFACE_NAME
@@ -645,6 +646,9 @@ presets:
       revision: &dsv41_a3_pd_revision ab46ccf9057fdc5812b03b9dd531ce6218ce2230
     runbook: >-
       Use two dedicated sixteen-device nodes with `fastokens>=0.3.5` in both containers.
+      Before running Docker on each host, export the ordered list of all sixteen NPUs, for example
+      `export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15`.
+      Docker passes this list to the DP supervisor, which assigns devices to each rank.
       Before starting each role, run `unset https_proxy http_proxy` and
       `export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}/usr/local/lib/"` inside the container.
       The native DP supervisor starts four Prefill endpoints on ports 7100–7103 with PCP4 or sixteen on
@@ -2158,6 +2162,7 @@ presets:
             - {<<: *a3_decode_provider, memcache_storage: ssd}
     env:
       HCCL_IF_IP: $HOST_IP
+      HCCL_EXEC_TIMEOUT: '3600'
       GLOO_SOCKET_IFNAME: ${NIC_NAME}
       TP_SOCKET_IFNAME: ${NIC_NAME}
       HCCL_SOCKET_IFNAME: ${NIC_NAME}
