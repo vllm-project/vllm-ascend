@@ -23,11 +23,11 @@ def _fake_msprobe(*, with_aclgraph=True):
     """
     precision, aclgraph = Mock(), Mock()
     pytorch = ModuleType("msprobe.pytorch")
-    pytorch.PrecisionDebugger = precision
+    pytorch.PrecisionDebugger = precision  # type: ignore[attr-defined]
     if with_aclgraph:
-        pytorch.AclGraphDumper = aclgraph
+        pytorch.AclGraphDumper = aclgraph  # type: ignore[attr-defined]
     msprobe = ModuleType("msprobe")
-    msprobe.pytorch = pytorch
+    msprobe.pytorch = pytorch  # type: ignore[attr-defined]
     return {"msprobe": msprobe, "msprobe.pytorch": pytorch}, precision, aclgraph
 
 
@@ -69,9 +69,9 @@ class TestMsProbeDumperBind(unittest.TestCase):
             raise RuntimeError("CANN not initialized")
 
         pytorch = ModuleType("msprobe.pytorch")
-        pytorch.__getattr__ = raise_on_attribute
+        pytorch.__getattr__ = raise_on_attribute  # type: ignore[method-assign,assignment]
         msprobe = ModuleType("msprobe")
-        msprobe.pytorch = pytorch
+        msprobe.pytorch = pytorch  # type: ignore[attr-defined]
         with (
             patch.dict(sys.modules, {"msprobe": msprobe, "msprobe.pytorch": pytorch}),
             self.assertRaisesRegex(RuntimeError, "CANN not initialized"),
