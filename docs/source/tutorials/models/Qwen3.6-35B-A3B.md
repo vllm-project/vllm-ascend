@@ -470,7 +470,7 @@ For other deployments, use their configured API port. The Atlas 300I Duo example
     export TP_SOCKET_IFNAME="$nic_name"
     export HCCL_SOCKET_IFNAME="$nic_name"
     export HCCL_BUFFSIZE=1024
-    export HCCL_EXEC_TIMEOUT=204
+    export HCCL_EXEC_TIMEOUT=3600
     export HCCL_CONNECT_TIMEOUT=120
     export VLLM_HOST_IP="$local_ip"
     export VLLM_KV_CACHE_LAYOUT=HND
@@ -567,7 +567,7 @@ For other deployments, use their configured API port. The Atlas 300I Duo example
     export TP_SOCKET_IFNAME="$nic_name"
     export HCCL_SOCKET_IFNAME="$nic_name"
     export HCCL_BUFFSIZE=1024
-    export HCCL_EXEC_TIMEOUT=204
+    export HCCL_EXEC_TIMEOUT=3600
     export HCCL_CONNECT_TIMEOUT=120
     export VLLM_HOST_IP="$local_ip"
     export VLLM_KV_CACHE_LAYOUT=HND
@@ -744,7 +744,7 @@ For other deployments, use their configured API port. The Atlas 300I Duo example
     export TP_SOCKET_IFNAME="$nic_name"
     export HCCL_SOCKET_IFNAME="$nic_name"
     export HCCL_BUFFSIZE=1024
-    export HCCL_EXEC_TIMEOUT=204
+    export HCCL_EXEC_TIMEOUT=3600
     export HCCL_CONNECT_TIMEOUT=120
     export VLLM_HOST_IP="$local_ip"
     export VLLM_KV_CACHE_LAYOUT=HND
@@ -862,7 +862,7 @@ For other deployments, use their configured API port. The Atlas 300I Duo example
     export TP_SOCKET_IFNAME="$nic_name"
     export HCCL_SOCKET_IFNAME="$nic_name"
     export HCCL_BUFFSIZE=1024
-    export HCCL_EXEC_TIMEOUT=204
+    export HCCL_EXEC_TIMEOUT=3600
     export HCCL_CONNECT_TIMEOUT=120
     export VLLM_HOST_IP="$local_ip"
     export VLLM_KV_CACHE_LAYOUT=HND

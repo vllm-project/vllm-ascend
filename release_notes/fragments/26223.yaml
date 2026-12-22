@@ -1,0 +1,4 @@
+pr: 26223
+entries:
+  - category: bugfix
+    text: Fixed missed layerwise cache hits when the scheduler and workers resolve the same Mamba layout from different block size settings. Upgrade them together. Affected entries will refill under the corrected keys.
