@@ -1,0 +1,11 @@
+pr: 22805
+entries:
+  - category: performance
+    text: >-
+      Unified DSpark sliding-window attention index construction into a single Triton path, enabling single-launch ACL
+      Graph capture and removing temporary device-memory copies for non-power-of-two KV block sizes and block tables
+      wider than 8192 with no configuration changes. On A2 single-card operator benchmarks, this speeds up previously
+      fallback physical shapes by 2.6x-2.7x eager (18.1 MB less temporary device memory per step) and logical-mode
+      ACL Graph replay by 2.5x-4.1x (0.2-5.4 MB less temporary memory per step), with 132-149 us single-card eager
+      runtime on A3 and TP8 DeepSeek-V4-Flash DSpark GSM8K parity verified on A2.
+    hardware: [A2, A3]
