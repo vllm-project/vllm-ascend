@@ -14,8 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-from collections.abc import Iterable, Sequence
-from fnmatch import fnmatchcase
+from collections.abc import Iterable
 from functools import lru_cache, wraps
 from typing import cast
 
@@ -457,28 +456,30 @@ class AscendRoutedExperts(RoutedExperts, WeightReloadValidator):  # type: ignore
             draft_model_config = vllm_config.speculative_config.draft_model_config
             draft_model_config.draft_moe_quant_type = self.quant_type
 
-    def _is_batched_mxfp4(self) -> bool:
+    def mxfp4_reload_parameters(self) -> dict[str, torch.nn.Parameter]:
+        """Return the batched expert weights and scales that must be reloaded together."""
         weight = self._parameters.get("w13_weight")
-        return hasattr(weight, "_mxfp4_nz") or hasattr(weight, "_mxfp4_nz_spec")
-
-    def validate_preserved_parameters(self, prefix: str, preserved: Sequence[str]) -> None:
         # A failed layerwise update can leave temporary parameters without NZ metadata.
-        if not self._is_batched_mxfp4() and not hasattr(self, "_mxfp4_reload_shards"):
-            return
+        if not (
+            hasattr(weight, "_mxfp4_nz") or hasattr(weight, "_mxfp4_nz_spec") or hasattr(self, "_mxfp4_reload_shards")
+        ):
+            return {}
 
-        for name in _MXFP4_RELOAD_PARAMETERS:
-            full_name = f"{prefix}.{name}" if prefix else name
-            if any(fnmatchcase(full_name, pattern) for pattern in preserved):
-                raise ValueError(f"MXFP4 reload requires a full update and cannot preserve {full_name}")
+        return {
+            name: param
+            for name, param in self.named_parameters(recurse=False, remove_duplicate=False)
+            if name in _MXFP4_RELOAD_PARAMETERS
+        }
 
     def validate_weight_reload(self) -> None:
         if hasattr(self, "_mxfp4_reload_shards"):
             self._discard_mxfp4_reload()
-        if not self._is_batched_mxfp4():
+        params = self.mxfp4_reload_parameters()
+        if not params:
             return
 
-        for name in _MXFP4_RELOAD_PARAMETERS:
-            if getattr(self._parameters.get(name), "_mxfp4_prefetched", False):
+        for name, param in params.items():
+            if getattr(param, "_mxfp4_prefetched", False):
                 raise NotImplementedError(f"Cannot reload prefetched MXFP4 expert weights: {self.layer_name}.{name}")
         self._init_mxfp4_reload_shards()
 

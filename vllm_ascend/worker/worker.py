@@ -53,6 +53,7 @@ from vllm.distributed.kv_transfer import (
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorHandshakeMetadata
 from vllm.distributed.parallel_state import Handle, get_pp_group, get_tp_group, get_world_group
 from vllm.logger import logger
+from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.utils.gc_utils import freeze_gc_heap
@@ -119,12 +120,12 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
 )
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
 from vllm_ascend.distributed.parallel_state import init_ascend_model_parallel
-from vllm_ascend.model_executor.weight_reload import validate_model_weight_reload
 from vllm_ascend.observability.runtime_guard.hooks import runtime_guard_idle_step
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 from vllm_ascend.patch.worker.patch_async_output import AscendAsyncOutput
 from vllm_ascend.platform import NPUPlatform, _force_fx_aot_cache
 from vllm_ascend.profiler.torch_npu_profiler import TorchNPUProfilerWrapper
+from vllm_ascend.quantization.weight_reload import validate_quantized_weight_reload
 from vllm_ascend.utils import (
     check_ascend_device_type,
     enable_custom_op,
@@ -531,15 +532,17 @@ class NPUWorker(GPUWorker):
 
     def _start_weight_update(self, is_draft: bool = False) -> None:
         self._check_nz_disabled()
+        # TODO: remove the WeightReloadValidator loop when the pinned vLLM includes
+        # vllm-project/vllm#75256 (WeightReloadValidator in the weight-update
+        # lifecycle). This vLLM does not call validate_weight_reload() from
+        # start_reload()/_start_weight_update(), so the worker runs it here before
+        # the engine starts the update.
         model = self.get_draft_model() if is_draft else self.get_model()
-        # Let the parent reject a repeated start without resetting the active update.
         if model is not None and not self._weight_update_active:
-            # The pinned vLLM does not yet run reload validators here (vllm-project/vllm#75256).
-            validate_model_weight_reload(
-                model,
-                prefix="draft" if is_draft else "",
-                preserved=self.model_config.sleep_preserve_parameter_names,
-            )
+            validate_quantized_weight_reload(model, self.model_config, is_draft=is_draft)
+            for module in model.modules():
+                if isinstance(module, WeightReloadValidator):
+                    module.validate_weight_reload()
         super()._start_weight_update(is_draft=is_draft)
 
     def finish_weight_update(self) -> None:
