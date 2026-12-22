@@ -12,39 +12,25 @@ from vllm_ascend.ops.triton.qwen4_exp.mxfp4 import quantize_qsa_mxfp4
 from vllm_ascend.quantization.methods.w4a4.w4a4_mxfp4 import AscendW4A4MXFP4DynamicFusedMoEMethod
 from vllm_ascend.utils import dispose_tensor
 
+# Largest QSA packer width. Each tile contains whole MX groups from one token.
+_PACK_TILE_WIDTH = 256
+
+# CANN grouped matmul modes for a single output split by expert along M.
+_GMM_SINGLE_OUTPUT = 2
+_GMM_GROUP_BY_M = 0
+_CUMULATIVE_GROUP_LIST = 0
+
 
 def pack_activation(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Pack 32-channel groups, preserving the A5 GMM byte and scale layout."""
-    if x.ndim != 2 or x.dtype != torch.bfloat16 or x.shape[-1] not in (512, 2048):
-        raise ValueError(f"Expected BF16 Qwen4 routed activation [N, 2048 or 512], got {x.shape} {x.dtype}")
-    rows, width = x.shape
-    # Each 256-wide tile contains eight independent groups, with no row crossing.
-    # This kernel implements the same staged BF16 minmax scale and midpoint
-    # rounding away from zero as ModelSlim's MXFP4 fake-quant linear.
-    q, s = quantize_qsa_mxfp4(x.reshape(rows * (width // 256), 256))
-    return q.reshape(rows, width // 2), s.view(torch.uint8).reshape(rows, width // 64, 2)
-
-
-def project_gate_up(x, xs, weight, weight_scale, ends):
-    """Keep both projections in FP32 up to the completed SwiGLU product."""
-    return torch_npu.npu_grouped_matmul(
-        x=[x],
-        weight=[weight],
-        scale=[weight_scale],
-        per_token_scale=[xs],
-        split_item=2,
-        group_type=0,
-        group_list=ends,
-        group_list_type=0,
-        output_dtype=torch.float32,
-        scale_dtype=torch_npu.float8_e8m0fnu,
-        per_token_scale_dtype=torch_npu.float8_e8m0fnu,
-        x_dtype=torch_npu.float4_e2m1fn_x2,
-        weight_dtype=torch_npu.float4_e2m1fn_x2,
-    )[0]
+    """Keep the row axis and the packer's innermost E8M0 scale pairs for GMM."""
+    if x.ndim != 2 or x.dtype != torch.bfloat16:
+        raise ValueError(f"Expected a BF16 activation matrix, got {x.shape} {x.dtype}")
+    packed, scales = quantize_qsa_mxfp4(x.unflatten(-1, (-1, _PACK_TILE_WIDTH)))
+    return packed.flatten(1), scales.view(torch.uint8).flatten(1, -2)
 
 
 def swiglu_bf16(gate_up: torch.Tensor) -> torch.Tensor:
+    """Round once after the FP32 product and release the projections before packing."""
     gate, up = gate_up.chunk(2, dim=-1)
     return (F.silu(gate) * up).to(torch.bfloat16)
 
@@ -63,8 +49,24 @@ class Qwen4ModelSlimMXFP4MoE(AscendW4A4MXFP4DynamicFusedMoEMethod):
         dispose_tensor(x)
         layer = mlp_compute_input.layer
         assert layer is not None
-        ends = cumsum_group_list(mlp_compute_input.group_list, mlp_compute_input.group_list_type, 0)
-        return project_gate_up(packed, scales, layer.w13_weight, layer.w13_weight_scale, ends)
+        ends = cumsum_group_list(
+            mlp_compute_input.group_list, mlp_compute_input.group_list_type, _CUMULATIVE_GROUP_LIST
+        )
+        return torch_npu.npu_grouped_matmul(
+            x=[packed],
+            weight=[layer.w13_weight],
+            scale=[layer.w13_weight_scale],
+            per_token_scale=[scales],
+            split_item=_GMM_SINGLE_OUTPUT,
+            group_type=_GMM_GROUP_BY_M,
+            group_list=ends,
+            group_list_type=_CUMULATIVE_GROUP_LIST,
+            output_dtype=torch.float32,
+            scale_dtype=torch_npu.float8_e8m0fnu,
+            per_token_scale_dtype=torch_npu.float8_e8m0fnu,
+            x_dtype=torch_npu.float4_e2m1fn_x2,
+            weight_dtype=torch_npu.float4_e2m1fn_x2,
+        )[0]
 
     def apply_gmm1_act_quant(self, mlp_compute_input: MoEMlpComputeInput):
         if mlp_compute_input.activation != MoEActivation.SILU:

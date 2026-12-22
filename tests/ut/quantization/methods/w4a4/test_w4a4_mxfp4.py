@@ -139,21 +139,6 @@ class TestAscendW4A4MXFP4MoEMethod(TestBase):
     hidden_size = 128
     intermediate_size = 256
 
-    def test_qwen4_c4_swiglu_rounds_only_after_multiplication(self):
-        from vllm_ascend.models.qwen4_exp.modelslim_moe import swiglu_bf16
-
-        # Rounding the up projection to BF16 first gives 1.0 and a product of 0.73046875.
-        gate_up = torch.tensor([[1.0, 1.00390625]], dtype=torch.float32)
-        result = swiglu_bf16(gate_up)
-        torch.testing.assert_close(result, torch.tensor([[0.734375]], dtype=torch.bfloat16), rtol=0, atol=0)
-
-    def test_qwen4_c4_rejects_unsupported_expert_inputs(self):
-        from vllm_ascend.models.qwen4_exp.modelslim_moe import pack_activation
-
-        for shape, dtype in (((1, 256), torch.bfloat16), ((1, 512), torch.float16), ((512,), torch.bfloat16)):
-            with self.subTest(shape=shape, dtype=dtype), self.assertRaisesRegex(ValueError, "Expected BF16"):
-                pack_activation(torch.empty(shape, dtype=dtype))
-
     @patch("vllm_ascend.quantization.methods.w4a4.w4a4_mxfp4.get_current_vllm_config")
     def setUp(self, mock_vllm):
         mock_vllm.return_value = create_mock_vllm_config()

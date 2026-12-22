@@ -33,7 +33,7 @@ from typing import Any, Optional
 import regex as re
 import torch
 from transformers import PretrainedConfig
-from vllm.config import get_current_vllm_config, get_current_vllm_config_or_none
+from vllm.config import VllmConfig, get_current_vllm_config, get_current_vllm_config_or_none
 from vllm.logger import logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.linear import LinearBase
@@ -84,6 +84,24 @@ _HIF8_C8_LAYER_QUANT_TYPE = "QK_HIF8_PER_TENSOR"
 _QFA_INT8_LAYER_QUANT_TYPE = "QK_INT8_DYNAMIC_V_INT8"
 _QFA_INT8_LAYER_QUANT_TYPE_SUFFIX = ".self_attn.quant_type"
 _QSA_INT8_C8_LAYER_QUANT_TYPE = "QK_INT8_DYNAMIC_V_INT8_PER_CHANNEL"
+
+# Only this (hidden size, expert intermediate size) pair was validated for local dispatch.
+_QWEN4_35B_MOE_DIMS = (2048, 512)
+_QWEN4_MOE_MODEL_TYPES = ("qwen4_exp", "qwen4_moe", "qwen4_exp_mtp", "qwen4_moe_mtp")
+
+
+def _use_qwen4_c4_moe(config: VllmConfig, model_type: str, quant_type: str) -> bool:
+    if quant_type != "W4A4_MXFP4" or model_type not in _QWEN4_MOE_MODEL_TYPES:
+        return False
+    text = getattr(config.model_config, "hf_text_config", None)
+    dims = (getattr(text, "hidden_size", None), getattr(text, "moe_intermediate_size", None))
+    # EP can quantize before dispatch, outside the local expert's control.
+    return (
+        dims == _QWEN4_35B_MOE_DIMS
+        and getattr(config.cache_config, "cache_dtype", None) == "mxfp4"
+        and config.parallel_config.tensor_parallel_size == 1
+        and not config.parallel_config.enable_expert_parallel
+    )
 
 
 def _map_modelslim_moe_weight_name(weight_name: str) -> str:
@@ -1034,16 +1052,7 @@ class AscendModelSlimConfig(QuantizationConfig):
             # Install the ModelSlim-specific loader now so every subsequently
             # registered MoE parameter receives the mapped loader.
             layer.weight_loader = _make_modelslim_moe_weight_loader(layer.weight_loader)
-            text_config = getattr(vllm_config.model_config, "hf_text_config", None)
-            if (
-                quant_type == "W4A4_MXFP4"
-                and model_type in ("qwen4_exp", "qwen4_moe", "qwen4_exp_mtp", "qwen4_moe_mtp")
-                and getattr(vllm_config.cache_config, "cache_dtype", None) == "mxfp4"
-                and getattr(text_config, "hidden_size", None) == 2048
-                and getattr(text_config, "moe_intermediate_size", None) == 512
-                and vllm_config.parallel_config.tensor_parallel_size == 1
-                and not vllm_config.parallel_config.enable_expert_parallel
-            ):
+            if _use_qwen4_c4_moe(vllm_config, model_type, quant_type):
                 from vllm_ascend.models.qwen4_exp.modelslim_moe import Qwen4ModelSlimMXFP4MoE
 
                 scheme = Qwen4ModelSlimMXFP4MoE()

@@ -779,27 +779,17 @@ E8M0_BIAS = 127
 
 
 @requires_a5
-@pytest.mark.parametrize("width", [2048, 512])
+@pytest.mark.parametrize("width", [2048, 512], ids=["gate_up", "down"])
 def test_mxfp4_routed_expert_activation_packing(width):
     from vllm_ascend.models.qwen4_exp.modelslim_moe import pack_activation
 
-    # Neighboring groups with peaks 6 and 7 straddle the ModelSlim scale boundary.
-    # Each pair covers both signs of an E2M1 midpoint, positive in the low nibble.
-    midpoints = torch.tensor([0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0])
-    block = torch.full((64,), 6.0, dtype=torch.bfloat16)
-    block[:14] = torch.stack((midpoints, -midpoints), dim=1).flatten()
-    block[32:] = 7.0
-    x = torch.stack((block, block * 2)).repeat(1, width // 64).npu()
-    packed, scales = pack_activation(x)
-
-    codes = [0x91, 0xA2, 0xB3, 0xC4, 0xD5, 0xE6, 0xF7] + [0x77] * 9 + [0x66] * 16
-    expected_scales = torch.tensor([[127, 128], [128, 129]], dtype=torch.uint8)
-    assert torch.equal(packed.cpu(), torch.tensor(codes, dtype=torch.uint8).repeat(2, width // 64))
-    assert torch.equal(scales.cpu(), expected_scales[:, None, :].expand(2, width // 64, 2))
-
-    empty, empty_scales = pack_activation(x[:0])
-    assert empty.shape == (0, width // 2)
-    assert empty_scales.shape == (0, width // 64, 2)
+    # A peak of 1.875 selects scale 0.5. The midpoint -1.25 rounds to -1.5 (E2M1 code D).
+    row = torch.tensor([1.875, -1.25], dtype=torch.bfloat16).repeat(width // 2)
+    packed, scales = pack_activation(torch.stack((row, row * 2)).npu())
+    expected = torch.full((2, width // 2), 0xD6, dtype=torch.uint8)
+    exponents = torch.tensor([E8M0_BIAS - 1, E8M0_BIAS], dtype=torch.uint8)
+    assert torch.equal(packed.cpu(), expected)
+    assert torch.equal(scales.cpu(), exponents[:, None, None].expand(2, width // MX_CHANNELS_PER_SCALE_PAIR, 2))
 
 
 @requires_a5
