@@ -249,8 +249,10 @@ unreachable peer with the peer rank and endpoint and suggests switching to
 Setting `--eplb-config.communicator hccl` selects direct NPU-to-NPU transfers
 over HCCL `all_to_all_single` in bounded byte rounds without persistent staging
 buffers or HIXL memory registration. HCCL movement runs synchronously at step
-boundaries (`use_async=false`) and supports both `stair` and `default`
-policies, placement export, and mixed-quantization layer layouts.
+boundaries (`use_async=false`), pacing changed layers across consecutive steps
+(one layer per step by default) to avoid single-step full-model stalls. It
+supports both `stair` and `default` policies, placement export, and
+mixed-quantization layer layouts.
 
 #### EPLB Load Collection Phase
 
@@ -418,6 +420,7 @@ rebalances a layer only when the hysteresis gates above fire, so lowering
       `EPLB step: ... balancedness=...` per window sample, and check
       `Ascend async EPLB cycle committed` (for `hixl` / `torch_gloo`) or
       `Ascend sync EPLB cycle committed` (for `hccl`) lines for the per-cycle
-      movement summary (`mean ... -> ...`, changed layers, transfer counts).
+      movement summary (`mean ... -> ...`, changed layers, transfer counts,
+      and for `hccl` also `elapsed_ms`, `max_step_ms`, and `span_steps`).
     - Use vLLM monitor to detect imbalances during runtime.
     - Always verify expert map JSON structure before loading (validate with jq or similar tools).
