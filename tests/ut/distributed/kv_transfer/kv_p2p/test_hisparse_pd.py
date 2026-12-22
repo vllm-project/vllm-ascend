@@ -53,6 +53,32 @@ QSA_CONFIG = NS(
 )
 
 
+@pytest.mark.parametrize("tp_size", [1, 2])
+@pytest.mark.parametrize("heads", [2, 5])
+def test_host_allocator_view_keeps_its_contract_with_nhd_npu_layout(tp_size, heads):
+    spec = make_full_spec(num_kv_heads=heads)
+    physical = torch.empty((3, spec.block_size, heads, 2 * spec.head_size), dtype=spec.dtype)
+    host = physical.transpose(1, 2)
+    config = KVCacheConfig(
+        num_blocks=3,
+        hisparse_host_num_blocks=3,
+        kv_cache_groups=[KVCacheGroupSpec(["source"], spec, host_resident=True, role="hisparse_source")],
+        kv_cache_tensors=[
+            KVCacheTensor(host.nbytes, ["source"], host.nbytes, spec.page_size_bytes, host_resident=True)
+        ],
+    )
+    config.kv_cache_layout = "BLNHC"
+    worker = make_consumer_worker(config, {}, qsa=True, tp_size=tp_size)
+    worker._register_transfer_buffers = MagicMock()
+    MooncakeBaseConnectorWorker.register_kv_caches(worker, {"source": host})
+    worker._set_host_handshake_layout()
+    metadata = worker.xfer_handshake_metadata
+    assert metadata.block_shapes == [[(heads, spec.block_size, 2 * spec.head_size)]]
+    assert metadata.block_lens == [[spec.page_size_bytes]]
+    assert metadata.hisparse_host_layers == ("source",)
+    assert metadata.nhd_layers == ()  # Host has its own row contract, not ordinary NPU NHD.
+
+
 @pytest.mark.parametrize("stage_layers", [("layer0",), ("layer1",)])
 def test_layerwise_push_prefill_pipeline_to_tp8(monkeypatch, stage_layers):
     worker = _MemFabricPushWorker.__new__(_MemFabricPushWorker)

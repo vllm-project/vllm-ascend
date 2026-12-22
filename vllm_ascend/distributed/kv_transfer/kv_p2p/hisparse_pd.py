@@ -807,10 +807,21 @@ class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
             isinstance(spec, FullAttentionSpec)
             and not isinstance(spec, MLAAttentionSpec)
             and spec.num_kv_heads > 1
-            and kv_cache_layout in ("BLNHC", "LBNHC", "NHD")
             and len(shape) == 3
-            and shape[1] == spec.num_kv_heads
-            and cache[0].is_contiguous()
+            and (
+                # Host retains its allocator's HND logical view over token-major bytes.
+                # Its dedicated Host protocol must not inherit the NPU layout preference.
+                (
+                    cache.device.type == "cpu"
+                    and shape[0] == spec.num_kv_heads
+                    and cache[0].transpose(0, 1).is_contiguous()
+                )
+                or (
+                    kv_cache_layout in ("BLNHC", "LBNHC", "NHD")
+                    and shape[1] == spec.num_kv_heads
+                    and cache[0].is_contiguous()
+                )
+            )
         ):
             if cache.stride(0) < cache[0].numel():
                 raise ValueError("HiSparse attention pages must not overlap")
