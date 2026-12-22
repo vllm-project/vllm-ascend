@@ -125,7 +125,11 @@ from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 from vllm_ascend.patch.worker.patch_async_output import AscendAsyncOutput
 from vllm_ascend.platform import NPUPlatform, _force_fx_aot_cache
 from vllm_ascend.profiler.torch_npu_profiler import TorchNPUProfilerWrapper
-from vllm_ascend.quantization.weight_reload import reset_incomplete_layerwise_reload, validate_quantized_weight_reload
+from vllm_ascend.quantization.weight_reload import (
+    prepare_quantized_layerwise_reload,
+    reset_incomplete_layerwise_reload,
+    validate_quantized_weight_reload,
+)
 from vllm_ascend.utils import (
     check_ascend_device_type,
     enable_custom_op,
@@ -546,6 +550,8 @@ class NPUWorker(GPUWorker):
                 if isinstance(module, WeightReloadValidator):
                     module.validate_weight_reload()
         super()._start_weight_update(is_draft=is_draft)
+        if model is not None:
+            prepare_quantized_layerwise_reload(model)
 
     def finish_weight_update(self) -> None:
         super().finish_weight_update()
@@ -1717,7 +1723,8 @@ class NPUWorker(GPUWorker):
         refresh_mxfp_v_scales(self._forward_context_layers(), kv_resident=not self._kv_cache_suspended)
 
     def reload_weights(self, *args, **kwargs) -> None:
-        self.model_runner.reload_weights(*args, **kwargs)
+        validate_quantized_weight_reload(self.get_model())
+        super().reload_weights(*args, **kwargs)
         self._refresh_after_weight_update()
 
     def check_health(self) -> None:

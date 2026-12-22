@@ -1903,9 +1903,10 @@ class TestNPUWorkerWeightUpdate(TestBase):
                     ("3.down_proj.weight", (2, 64, 32)),
                 ):
                     worker.start_weight_update()
-                    worker.update_weights({"1.down_proj.weight": weights["1.down_proj.weight"]})
+                    worker.update_weights({k: v for k, v in weights.items() if k.startswith("1.")})
+                    worker.update_weights({key: torch.full(shape, 54, dtype=torch.uint8)})
                     with self.assertRaisesRegex(ValueError, "expected"):
-                        worker.update_weights({key: torch.full(shape, 54, dtype=torch.uint8)})
+                        worker.finish_weight_update()
                     self.assertTrue(worker.has_incomplete_weight_update())
                     first_expert = original["w2_weight"][0]
                     self.assertTrue(torch.all(first_expert == (93 if mode == "direct" else 17)))
@@ -1952,7 +1953,7 @@ class TestNPUWorkerWeightUpdate(TestBase):
                 for param in (layer.w13_weight, layer.w13_weight_scale, layer.w2_weight_scale):
                     self.assertTrue(torch.all(param == 93))
 
-    def _start_mxfp4_layerwise_test(self):
+    def _start_mxfp4_test(self, mode="layerwise"):
         from vllm import envs
 
         from vllm_ascend.quantization.methods.w4a8 import w4a8_mxfp4
@@ -1960,18 +1961,20 @@ class TestNPUWorkerWeightUpdate(TestBase):
         stack = ExitStack()
         self.addCleanup(stack.close)
         stack.enter_context(patch("vllm_ascend.worker.worker.get_ascend_config")).return_value.weight_nz_mode = 0
-        stack.enter_context(patch.object(envs, "VLLM_RELOAD_MODE", "layerwise"))
+        stack.enter_context(patch.object(envs, "VLLM_RELOAD_MODE", mode))
+        stack.enter_context(patch.object(w4a8_mxfp4, "maybe_trans_nz", lambda weight, **_: weight))
         stack.enter_context(patch.object(w4a8_mxfp4, "use_cann_megamoe", return_value=False))
         stack.enter_context(patch.object(w4a8_mxfp4.NzCastSpec, "cast", lambda spec, weight: weight.clone()))
-        return self._make_mxfp4_worker("layerwise")
+        return self._make_mxfp4_worker(mode)
 
     def test_mxfp4_layerwise_rejects_late_local_writes(self):
-        worker, layer, weights = self._start_mxfp4_layerwise_test()
+        worker, layer, weights = self._start_mxfp4_test()
         for shape in ((64, 32), (2, 64, 32)):
             worker.start_weight_update()
             worker.update_weights(weights)
+            worker.update_weights({"3.down_proj.weight": torch.full(shape, 54, dtype=torch.uint8)})
             with self.assertRaisesRegex(ValueError, "arrived after processing"):
-                worker.update_weights({"3.down_proj.weight": torch.full(shape, 54, dtype=torch.uint8)})
+                worker.finish_weight_update()
             self.assertTrue(torch.all(layer.w2_weight == 93))
             self.assertTrue(worker.has_incomplete_weight_update())
 
@@ -1985,7 +1988,7 @@ class TestNPUWorkerWeightUpdate(TestBase):
     def test_mxfp4_layerwise_retry_after_failed_cast(self):
         from vllm_ascend.quantization.nz import NzCastSpec
 
-        worker, layer, weights = self._start_mxfp4_layerwise_test()
+        worker, layer, weights = self._start_mxfp4_test()
         original = dict(layer.named_parameters())
         for omit in (True, False):
             worker.start_weight_update()
@@ -2007,39 +2010,170 @@ class TestNPUWorkerWeightUpdate(TestBase):
                 self.assertIs(getattr(layer, name), param)
                 self.assertTrue(torch.all(param == (17 if omit else 93)))
 
-    def test_mxfp4_layerwise_retry_drops_partial_linear(self):
-        from vllm.config import set_current_vllm_config
+    def test_mxfp4_ep_bad_last_shard_allows_full_retry(self):
+        for mode in ("direct", "layerwise"):
+            left, first, weights = self._start_mxfp4_test(mode)
+            right, second, _ = self._make_mxfp4_worker(mode)
+            first.expert_map_manager.map_global_to_local = (0, 1, -1, -1).__getitem__
+            second.expert_map_manager.map_global_to_local = (-1, -1, 0, 1).__getitem__
+            packet = {str(i) + k[1:]: v for i in range(4) for k, v in weights.items() if k.startswith("1.")}
+            last = "3.down_proj.weight_scale"
+            for bad in ({"0.down_proj.weight_scale": packet[last]}, {last: packet[last][:, :1]}):
+                with self.subTest(mode=mode, key=next(iter(bad))):
+                    for worker in (left, right):
+                        worker.start_weight_update()
+                        worker.update_weights({k: v for k, v in packet.items() if k != last})
+                        worker.update_weights(bad)
+                        self.assertTrue(worker._weight_update_active)
+                    if last in bad or mode == "direct":
+                        left.finish_weight_update()
+                    else:
+                        with self.assertRaisesRegex(ValueError, "arrived after processing"):
+                            left.finish_weight_update()
+                    with self.assertRaisesRegex((ValueError, RuntimeError), "expected|missing"):
+                        right.finish_weight_update()
+                    for worker in (left, right):
+                        self.assertFalse(worker._weight_update_active)
+                        worker.start_weight_update()
+                        worker.update_weights(packet)
+                        worker.finish_weight_update()
+                        self.assertFalse(worker.has_incomplete_weight_update())
+                        self.assertTrue(all(torch.all(p == 93) for p in worker.get_model().parameters()))
+
+    def _make_mxfp4_linear(self, *, dense=True, merged=False, input_size=64):
+        from vllm.model_executor.layers.linear import MergedColumnParallelLinear, RowParallelLinear
         from vllm.model_executor.model_loader.reload import record_metadata_for_reloading
-        from vllm.model_executor.model_loader.weight_utils import default_weight_loader
+        from vllm.model_executor.models.utils import AutoWeightsLoader
 
         from vllm_ascend.quantization.method_adapters import AscendLinearMethod
-        from vllm_ascend.quantization.methods.w4a8 import w4a8_mxfp4
+        from vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4 import AscendW4A8MXFPDynamicLinearMethod
 
-        worker, _, weights = self._start_mxfp4_layerwise_test()
-        linear = worker.model_runner.model.proj = torch.nn.Module()
-        for name, width in (("weight", 32), ("weight_scale", 2)):
-            param = torch.nn.Parameter(torch.full((64, width), 17, dtype=torch.uint8), requires_grad=False)
-            param.weight_loader = default_weight_loader
-            linear.register_parameter(name, param)
-        scheme = object.__new__(w4a8_mxfp4.AscendW4A8MXFPDynamicLinearMethod)
+        worker, _, weights = self._start_mxfp4_test()
+        model = worker.get_model()
+        if dense:
+            del model.experts
+        model.self_attn = torch.nn.Module()
+        cls = MergedColumnParallelLinear if merged else RowParallelLinear
+        linear = cls.__new__(cls)
+        torch.nn.Module.__init__(linear)
+        linear.tp_rank, linear.tp_size = 0, 1
+        linear.prefix = "gate_up_proj" if merged else "self_attn.o_proj"
+        if merged:
+            model.gate_up_proj = linear
+            linear.output_sizes, linear.padding_size = [64, 64], 0
+            linear.shard_ids, linear.loaded_shard_ids = (0, 1), {}
+        else:
+            model.self_attn.o_proj = linear
+        scheme = object.__new__(AscendW4A8MXFPDynamicLinearMethod)
         scheme.group_size = 32
         linear.quant_method = AscendLinearMethod(scheme)
+        sizes = [64, 64] if merged else [64]
+        linear.quant_method.create_weights(
+            linear, input_size, sizes, input_size, sum(sizes), torch.bfloat16, weight_loader=linear.weight_loader
+        )
+        for param in linear.parameters():
+            param.data.fill_(17)
         record_metadata_for_reloading(linear)
-        with set_current_vllm_config(worker.vllm_config), patch.object(w4a8_mxfp4, "maybe_trans_nz", lambda w, **_: w):
-            linear.quant_method.process_weights_after_loading(linear)
-            worker.start_weight_update()
-            linear.weight.weight_loader(linear.weight, torch.full((64, 32), 55, dtype=torch.uint8))
-            with self.assertRaisesRegex(ValueError, "expected"):
-                worker.update_weights({"3.down_proj.weight": torch.zeros((64, 16), dtype=torch.uint8)})
+        linear.quant_method.process_weights_after_loading(linear)
+        model.load_weights = lambda items: AutoWeightsLoader(model).load_weights(items)
+        experts = {} if dense else {f"experts.{key}": value for key, value in weights.items()}
+        return worker, linear, experts
 
+    def test_mxfp4_layerwise_retry_drops_partial_linear(self):
+        for dense in (False, True):
+            worker, linear, experts = self._make_mxfp4_linear(dense=dense)
+            weight = torch.full((64, 32), 93, dtype=torch.uint8)
+            scale = torch.full((64, 2), 93, dtype=torch.uint8)
             worker.start_weight_update()
-            linear.weight.weight_loader(linear.weight, torch.full((64, 32), 93, dtype=torch.uint8))
+            with self.assertRaisesRegex(ValueError, "unknown_key"):
+                worker.update_weights(
+                    {"self_attn.o_proj.weight": torch.full_like(weight, 55), "self_attn.o_proj.unknown_key": scale}
+                )
+            worker.start_weight_update()
+            worker.update_weights({"self_attn.o_proj.weight": weight})
             self.assertTrue(linear.weight_scale.is_meta)
-            linear.weight_scale.weight_loader(linear.weight_scale, torch.full((64, 2), 93, dtype=torch.uint8))
-            worker.update_weights(weights)
+            worker.update_weights(
+                {"self_attn.o_proj.weight": weight, "self_attn.o_proj.weight_scale": scale, **experts}
+            )
             worker.finish_weight_update()
             self.assertTrue(torch.all(linear.weight == 93))
             self.assertTrue(torch.all(linear.weight_scale == 93))
+
+    def test_mxfp4_layerwise_late_square_linear_weight(self):
+        worker, linear, experts = self._make_mxfp4_linear(dense=False, input_size=128)
+        original = linear.weight
+        for value in (93, 54):
+            weight = torch.full((64, 64), value, dtype=torch.uint8)
+            weight[0, 1], weight[1, 0] = 19, 27
+            scale = torch.full((64, 4), value, dtype=torch.uint8)
+            worker.start_weight_update()
+            worker.update_weights({"self_attn.o_proj.weight": weight, "self_attn.o_proj.weight_scale": scale})
+            worker.update_weights({"self_attn.o_proj.weight": weight})
+            worker.update_weights(experts)
+            worker.finish_weight_update()
+            self.assertIs(linear.weight, original)
+            torch.testing.assert_close(linear.weight, weight.T)
+            self.assertTrue(torch.all(linear.weight_scale == value))
+
+    def test_mxfp4_layerwise_preserves_whole_linear_only(self):
+        worker, linear, experts = self._make_mxfp4_linear(dense=False)
+        worker.model_config.sleep_preserve_parameter_names = ["*.o_proj.weight_scale"]
+        with self.assertRaisesRegex(ValueError, "weight_scale"):
+            worker.start_weight_update()
+        worker.weight_transfer_engine.start_weight_update.assert_not_called()
+        worker.model_config.sleep_preserve_parameter_names = ["*.o_proj.*"]
+        worker.start_weight_update()
+        worker.update_weights(experts)
+        worker.finish_weight_update()
+        self.assertTrue(all(torch.all(p == 17) for p in linear.parameters()))
+
+    def test_mxfp4_layerwise_merged_linear_shards(self):
+        worker, linear, _ = self._make_mxfp4_linear(merged=True)
+        original = dict(linear.named_parameters())
+
+        def load(parts):
+            params = dict(linear.named_parameters())
+            for name, shard in parts:
+                param = params[name]
+                width = 32 if name == "weight" else 2
+                data = torch.full((64, width), 93 + shard, dtype=torch.uint8)
+                param.weight_loader(param, data, shard)
+
+        worker.weight_transfer_engine.update_weights.side_effect = load
+        worker.start_weight_update()
+        worker.update_weights((("weight", 0), ("weight", 1), ("weight_scale", 0), ("weight_scale", 0)))
+        with self.assertRaisesRegex(ValueError, "missing weight_scale"):
+            worker.finish_weight_update()
+        self.assertTrue(all(torch.all(p == 17) for p in original.values()))
+
+        worker.start_weight_update()
+        worker.update_weights((("weight", 0), ("weight_scale", 1)))
+        worker.update_weights((("weight", 0), ("weight", 1), ("weight_scale", 0)))
+        worker.finish_weight_update()
+        for name, param in original.items():
+            self.assertIs(getattr(linear, name), param)
+            for shard, part in enumerate(param.transpose(0, 1).chunk(2)):
+                self.assertTrue(torch.all(part == 93 + shard))
+
+    def test_mxfp4_reload_weights_sets_current_config(self):
+        from functools import partial
+
+        from vllm.config import get_current_vllm_config_or_none
+        from vllm.model_executor.model_loader.reload.inplace import reload_weights
+
+        for mode in ("direct", "layerwise"):
+            worker, layer, weights = self._start_mxfp4_test(mode)
+            config = worker.vllm_config
+            config.model_config = worker.model_config
+            config.load_config = SimpleNamespace(device="cpu", release_weight_page_cache=False)
+            config.lora_config = None
+            worker.model_runner.reload_weights.side_effect = partial(reload_weights, config, worker.get_model())
+            worker._refresh_after_weight_update = MagicMock()
+            previous = get_current_vllm_config_or_none()
+            worker.reload_weights(iter(weights.items()))
+            self.assertIs(get_current_vllm_config_or_none(), previous)
+            worker._refresh_after_weight_update.assert_called_once_with()
+            self.assertTrue(all(torch.all(p == 93) for p in layer.parameters()))
 
     @patch("vllm_ascend.worker.worker.get_ascend_config")
     def test_start_weight_update_rejects_reentry(self, mock_get_ascend_config):
