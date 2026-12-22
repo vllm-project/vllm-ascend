@@ -56,8 +56,8 @@ test_cases:
         temperature: 0
         seed: 42
         ignore_eos: true
-        # Provisional mean from three vLLM completions runs. Recheck with AISBench.
-        baseline: 1136.94
+        # Mean AISBench output tokens/s over three fresh server starts.
+        baseline: 937.17
         threshold: 0.95
 
   # Launch a fresh server for the long-input benchmark.
@@ -80,6 +80,6 @@ test_cases:
         temperature: 0
         seed: 42
         ignore_eos: true
-        # Initial reference from random 16K inputs. Recheck with the Qwen dataset in CI.
-        baseline: 927.81
+        # Mean AISBench output tokens/s over three fresh server starts.
+        baseline: 733.61
         threshold: 0.95
