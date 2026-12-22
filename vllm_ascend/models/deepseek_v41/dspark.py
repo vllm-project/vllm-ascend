@@ -585,21 +585,24 @@ class DSparkDeepseekV41ForCausalLM(torch.nn.Module, DeepseekV41MixtureOfExperts,
         if name == "model.embed_tokens.weight":
             if self.model.embed_tokens is None:
                 config = self.model.config
-                self.model.embed_tokens = VocabParallelEmbedding(
-                    config.vocab_size,
-                    config.hidden_size,
-                    quant_config=self.model.vllm_config.quant_config,
-                    prefix="model.embed_tokens",
-                )
+                # Weight loading runs outside the model construction device context.
+                with self.model.norm.weight.device:
+                    self.model.embed_tokens = VocabParallelEmbedding(
+                        config.vocab_size,
+                        config.hidden_size,
+                        quant_config=self.model.vllm_config.quant_config,
+                        prefix="model.embed_tokens",
+                    )
             self.has_own_embed_tokens = True
             return
 
         if self.lm_head is None:
-            self.lm_head = ParallelLMHead(
-                self.config.vocab_size,
-                self.config.hidden_size,
-                prefix="lm_head",
-            )
+            with self.model.norm.weight.device:
+                self.lm_head = ParallelLMHead(
+                    self.config.vocab_size,
+                    self.config.hidden_size,
+                    prefix="lm_head",
+                )
             from vllm_ascend.models.deepseek_v41.deepgemm_lmhead import configure_deepgemm_lmhead
 
             configure_deepgemm_lmhead(self.lm_head, self.model.vllm_config)

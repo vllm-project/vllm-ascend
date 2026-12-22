@@ -121,10 +121,13 @@ def test_draft_specific_vocab_weights_lazily_create_own_modules(monkeypatch, mod
         attention_config=SimpleNamespace(backend=None),
     )
     draft.model.embed_tokens = None
+    # Simulate loading outside the device context used for model construction.
+    draft.model.norm = torch.nn.LayerNorm(4, device="meta")
 
     draft._ensure_own_vocab_module("model.embed_tokens.weight")
     first_embed = draft.model.embed_tokens
     assert isinstance(first_embed, _FakeVocabModule)
+    assert first_embed.weight.device == draft.model.norm.weight.device
     assert draft.has_own_embed_tokens is True
     assert draft.model.embed_tokens is first_embed
     draft._ensure_own_vocab_module("model.embed_tokens.weight")
@@ -133,6 +136,7 @@ def test_draft_specific_vocab_weights_lazily_create_own_modules(monkeypatch, mod
     assert draft.lm_head is None
     draft._ensure_own_vocab_module("lm_head.weight")
     assert isinstance(draft.lm_head, _FakeVocabModule)
+    assert draft.lm_head.weight.device == draft.model.norm.weight.device
     assert draft.has_own_lm_head is True
 
     names = set(dict(draft.named_parameters()))
