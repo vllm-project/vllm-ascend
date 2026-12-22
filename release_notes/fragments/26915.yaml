@@ -2,7 +2,8 @@ pr: 26915
 entries:
   - category: bugfix
     text: >-
-      With PCP weight sharding enabled, models that omit the input embedding
-      name can now shard that table across PCP ranks instead of keeping duplicate
-      weights. Models with tied weights retain the full vocabulary, and idle
-      PCP ranks join the embedding exchange when prompt embeddings are enabled.
+      With PCP weight sharding enabled, unnamed input embeddings can be sharded
+      when their shape matches the model and does not conflict with known position
+      or token-type tables. Tied heads follow the embedding layout, and the
+      logits gather restores the full vocabulary for sharded weights. Idle PCP
+      ranks join the embedding exchange when prompt embeddings are enabled.

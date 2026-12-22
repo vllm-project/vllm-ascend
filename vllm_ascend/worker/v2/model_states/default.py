@@ -478,6 +478,9 @@ class AscendModelState(DefaultModelState):
 
     @cached_property
     def _pcp_input_embeddings(self):
+        if self.vllm_config.parallel_config.prefill_context_parallel_size <= 1:
+            return ()
+
         # Text models may have no model-level padding setter. Inspect the
         # constructed exchange plans once, outside the per-batch hot path.
         from vllm_ascend.ops.vocab_parallel_embedding import AscendVocabParallelEmbedding, VocabParallelMode
@@ -497,7 +500,7 @@ class AscendModelState(DefaultModelState):
         join_exchange = setter is not None or getattr(self, "supports_mm_inputs", False)
         if setter is not None:
             setter(input_batch.num_tokens_after_padding)
-        elif self.pcp_manager is not None and not self.supports_mm_inputs:
+        elif not join_exchange:
             for layer in self._pcp_input_embeddings:
                 layer.set_embedding_num_tokens_padded(input_batch.num_tokens_after_padding)
                 join_exchange = True

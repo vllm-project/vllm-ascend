@@ -16,6 +16,7 @@ def _make_state(supports_mm_inputs, embedding):
     state = default.AscendModelState.__new__(default.AscendModelState)
     state.device = torch.device("cpu")
     state.supports_mm_inputs = supports_mm_inputs
+    state.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(prefill_context_parallel_size=1))
     state.model = torch.nn.Module()
     state.model.add_module("embed_tokens", embedding)
     state.model.embed_input_ids = embedding
@@ -221,7 +222,8 @@ def test_other_embedding_plans_do_not_join(monkeypatch, mode):
     state.model.modules.assert_called_once()
 
 
-def test_issue26735_idle_text_rank_joins_pcp_exchange(monkeypatch):
+@pytest.mark.parametrize("has_pcp_manager", [False, True])
+def test_issue26735_idle_text_rank_joins_pcp_exchange(monkeypatch, has_pcp_manager):
     monkeypatch.setattr("vllm_ascend.ops.vocab_parallel_embedding.is_forward_context_available", lambda: False)
     monkeypatch.setattr(default, "embedding_tp_enable", lambda: False)
     events: list[tuple[int, str, tuple[int, ...]]] = []
@@ -231,7 +233,8 @@ def test_issue26735_idle_text_rank_joins_pcp_exchange(monkeypatch):
         layer.parallel_mode = VocabParallelMode.PCP_X_TP
         layer._embedding_num_tokens_padded = None
         state = _make_state(False, layer)
-        state.pcp_manager = object()
+        state.vllm_config.parallel_config.prefill_context_parallel_size = 2
+        state.pcp_manager = object() if has_pcp_manager else None
         batch = SimpleNamespace(input_ids=gathered_ids[rank], num_tokens=count, num_tokens_after_padding=2)
         result = state.prepare_inputs_embeds({}, batch, req_states=None)
         if count:
@@ -244,3 +247,16 @@ def test_issue26735_idle_text_rank_joins_pcp_exchange(monkeypatch):
         (1, "gather", (2,)),
         (1, "scatter", (4, 4)),
     ]
+
+
+def test_text_rank_without_pcp_exchange_keeps_upstream_path():
+    layer, _ = _make_embedding(0, [])
+    layer.parallel_mode = VocabParallelMode.STANDARD
+    state = _make_state(False, layer)
+    state.vllm_config.parallel_config.prefill_context_parallel_size = 2
+    state.pcp_manager = object()
+    batch = SimpleNamespace(num_tokens=0, num_tokens_after_padding=2)
+    with patch.object(default.DefaultModelState, "prepare_inputs_embeds") as upstream:
+        for _ in range(2):
+            assert state.prepare_inputs_embeds({}, batch, req_states=None) is upstream.return_value
+    state.model.modules.assert_called_once()

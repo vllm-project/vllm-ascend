@@ -30,6 +30,7 @@ from vllm.config import ModelConfig, get_current_vllm_config, get_current_vllm_c
 from vllm.distributed import divide
 from vllm.distributed.parallel_state import get_pcp_group, get_tp_group
 from vllm.forward_context import is_forward_context_available
+from vllm.logger import logger
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization.base_config import (
@@ -113,13 +114,28 @@ def _matches_input_embedding(model: ModelConfig | None, shape: tuple[int, int]) 
     Skip known shape collisions. Remove this fallback when supported upstream
     constructors supply names.
     """
-    if model is None or shape != (model.get_vocab_size(), model.get_inputs_embeds_size()):
+    if model is None:
+        logger.info_once("Skipping PCP inference for unnamed embedding %s: model configuration unavailable.", shape)
         return False
 
-    # Position and token-type tables may also omit their prefix. If the
-    # dimensions collide, require the caller to identify the token table.
-    text = model.hf_text_config
-    return shape[0] not in (getattr(text, "max_position_embeddings", None), getattr(text, "type_vocab_size", None))
+    name = getattr(model, "model", None) or getattr(model.hf_text_config, "model_type", "unknown")
+    expected = (model.get_vocab_size(), model.get_inputs_embeds_size())
+    if shape != expected:
+        logger.info_once(
+            "Skipping PCP inference for %s: unnamed embedding %s does not match %s.", name, shape, expected
+        )
+        return False
+
+    # Position and token-type tables may also omit their prefix.
+    for field in ("max_position_embeddings", "type_vocab_size"):
+        if shape[0] == getattr(model.hf_text_config, field, None):
+            logger.info_once(
+                "Skipping PCP inference for %s: unnamed embedding %s conflicts with %s.", name, shape, field
+            )
+            return False
+
+    logger.info_once("Inferring PCP input embedding for %s from unnamed table shape %s.", name, shape)
+    return True
 
 
 def _resolve_vocab_parallel_plan(
@@ -557,12 +573,16 @@ class AscendParallelLMHead(ParallelLMHead):
             if self.shard_indices != embed_tokens.shard_indices:
                 raise ValueError("Tied PCP weights require matching vocabulary shards.")
         else:
+            if self.bias is not None:
+                raise ValueError(
+                    "Incompatible tied PCP layout: cannot repartition the LM head bias. "
+                    "Disable PCP embedding and LM head weight sharding."
+                )
             # Only a plain projection can change layout without repartitioning
             # auxiliary parameters such as bias or quantization scales.
             if (
                 mode is None
                 or VocabParallelMode.STANDARD not in (self.parallel_mode, mode)
-                or self.bias is not None
                 or not isinstance(self.quant_method, UnquantizedEmbeddingMethod)
                 or not isinstance(embed_tokens.quant_method, UnquantizedEmbeddingMethod)
             ):

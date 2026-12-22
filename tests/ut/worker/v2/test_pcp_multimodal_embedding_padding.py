@@ -248,6 +248,7 @@ def test_non_pcp_embedding_keeps_upstream_behavior():
     state = AscendModelState.__new__(AscendModelState)
     state.model = SimpleNamespace()
     state.pcp_manager = None
+    state.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(prefill_context_parallel_size=1))
     sentinel = object()
     with patch.object(DefaultModelState, "prepare_inputs_embeds", return_value=sentinel) as upstream:
         result = state.prepare_inputs_embeds({}, object(), req_states=None)

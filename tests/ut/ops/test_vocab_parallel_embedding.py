@@ -1104,5 +1104,5 @@ def test_issue26735_tied_head_respects_ambiguous_input_layout(monkeypatch):
     head = AscendParallelLMHead(128, 16, prefix="lm_head").tie_weights(layer)
     assert head.parallel_mode is VocabParallelMode.STANDARD
     assert head.shard_indices == layer.shard_indices
-    with pytest.raises(ValueError, match="Incompatible tied PCP layout"):
+    with pytest.raises(ValueError, match="Incompatible tied PCP layout: .*bias"):
         AscendParallelLMHead(128, 16, prefix="lm_head", bias=True).tie_weights(layer)
