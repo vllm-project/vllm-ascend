@@ -229,7 +229,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
 
     def _allocate_selection_index_offset(self, remote_engine_id: str, count: int) -> int:
         """Reserve consecutive replica indices on the receiving thread across queue items."""
-        start = self._replica_selection_counters.get(remote_engine_id, self._dp_index)
+        start = self._replica_selection_counters.get(remote_engine_id, self._dp_index + self.tp_rank)
         self._replica_selection_counters[remote_engine_id] = start + count
         return start
 
