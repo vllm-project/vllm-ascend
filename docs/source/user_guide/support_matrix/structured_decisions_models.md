@@ -9,7 +9,7 @@ All structured decision configurations listed below are **Experimental** on Asce
 
 | Model | Support | Test hardware | Tested vLLM revision | Tested vLLM Ascend build | Validation scope | Doc |
 | --- | --- | --- | --- | --- | --- | --- |
-| `nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16` | Experimental | One Ascend 950DT | [`c5e0ae8`](https://github.com/vllm-project/vllm/commit/c5e0ae883657bf60ef160c7bbd2f49a244a0fb51) | [`957536a`](https://github.com/vllm-project/vllm-ascend/commit/957536a33495f1dfaced371a2a512f91324e8bf9) | BF16 eager, TP=1, per-question text decisions via `/v1/systemone` with Transformers 5.23.0 | [Nemotron validation](https://github.com/vllm-project/vllm-ascend/pull/26710) |
+| `nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16` | Experimental | One Ascend 950DT | [`c5e0ae8`](https://github.com/vllm-project/vllm/commit/c5e0ae883657bf60ef160c7bbd2f49a244a0fb51) | [`957536a`](https://github.com/vllm-project/vllm-ascend/commit/957536a33495f1dfaced371a2a512f91324e8bf9) | BF16 eager, TP=1, per-question text decisions via `/v1/systemone` and `/v1/decisions`, with Transformers 5.23.0 | [Nemotron validation](https://github.com/vllm-project/vllm-ascend/pull/26710) |
 | `Cloudflare/clef` | Experimental | One Ascend 950DT | [`24420b7`](https://github.com/vllm-project/vllm/commit/24420b7a341af37a9bc3186e6fc6062512e0aa58) | Revision not recorded | BF16 text and image decisions | [CLEF Flash validation](https://github.com/vllm-project/vllm-ascend/pull/21445) |
 | `Cloudflare/clef-flash` | Experimental | One Ascend 950DT | [`24420b7`](https://github.com/vllm-project/vllm/commit/24420b7a341af37a9bc3186e6fc6062512e0aa58) | [`ae8900c`](https://github.com/vllm-project/vllm-ascend/commit/ae8900c0dd9add859daa8dec638b6cc3847b8485) | BF16 text and image decisions with PIECEWISE graph replay | [CLEF Flash validation](https://github.com/vllm-project/vllm-ascend/pull/21445) |
 | `Cloudflare/clef-omni` | Experimental | One Ascend 950DT | [`62d4bc3c7e`](https://github.com/vllm-project/vllm/commit/62d4bc3c7e) | [`50d1866ba7`](https://github.com/vllm-project/vllm-ascend/commit/50d1866ba7) (r207 nightly) | BF16 eager, TP=1, with text, PNG image, WAV audio, and MP4 video | [CLEF-Omni validation](https://github.com/vllm-project/vllm-ascend/pull/24136) |
@@ -88,7 +88,7 @@ vllm serve nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16 --max-model-len 32768 --m
 ```
 
 - Requires Transformers 5.23.0 or newer.
-- `/v1/systemone` accepts text and scores one question per read. Packed reads are unavailable on the tested Ascend backend.
+- `/v1/systemone` and `/v1/decisions` accept text and score one question per read. Packed reads are unavailable on the tested Ascend backend.
 
 ### CLEF and CLEF-Flash
 
@@ -115,4 +115,5 @@ vllm serve Cloudflare/clef-omni --revision 189097bdeaaaea246bd876310d4ae30f9a504
 vllm serve kakaocorp/kanana-2-v-decide-3b-2611 --trust-remote-code --max-model-len 8192
 ```
 
-Send text and optional top-level `images` to `/v1/systemone`.
+- Send text and optional top-level `images` to `/v1/systemone`.
+- `/v1/decisions` returns HTTP 501 at the tested revision.
