@@ -624,6 +624,47 @@ class NPUPlatform(Platform):
             else:
                 parallel_config.worker_cls = "vllm_ascend.worker.worker.NPUWorker"
 
+        # ==================== DBO port: microbatching gate ====================
+        # Upstream VllmConfig gates microbatching on the all2all backend
+        # (vllm/config/vllm.py:1461-1474) and only accepts deepep_low_latency /
+        # deepep_high_throughput / nixl_ep. Ascend has none of those kernels, and
+        # the sentinel `flashinfer_all2allv` is written a few lines above, so this
+        # substitution MUST stay here and not in `_fix_incompatible_config`
+        # (called at the top of this function, line 429 -- a mutation there is
+        # overwritten by line 609 before VllmConfig ever validates it; r10 was
+        # built that way and failed exactly like this).
+        #
+        # With DP == 1 the string is inert: `use_sequence_parallel_moe` and
+        # `use_all2all_kernels` are both False (vllm/config/parallel.py:641-656,
+        # vllm/model_executor/layers/fused_moe/config.py:1039-1041), no all2all
+        # manager is built
+        # (vllm/distributed/device_communicators/base_device_communicator.py:179-186)
+        # and NPUCommunicator installs a no-op one
+        # (vllm_ascend/distributed/device_communicators/npu_communicator.py:56),
+        # so it only has to be a value the gate accepts.
+        if parallel_config and getattr(parallel_config, "enable_dbo", False):
+            if (
+                getattr(parallel_config, "prefill_context_parallel_size", 1) > 1
+                or parallel_config.data_parallel_size > 1
+            ):
+                logger.warning(
+                    "DBO (Dual Batch Overlap) on Ascend is only ported for "
+                    "prefill_context_parallel_size == 1 and data_parallel_size == 1. "
+                    "Disabling DBO (enable_dbo=False)."
+                )
+                parallel_config.enable_dbo = False
+            elif parallel_config.all2all_backend not in (
+                "deepep_low_latency",
+                "deepep_high_throughput",
+                "nixl_ep",
+            ):
+                logger.info(
+                    "Ascend DBO: all2all_backend %s -> deepep_high_throughput "
+                    "(gate-only value; no all2all kernel is used at DP == 1).",
+                    parallel_config.all2all_backend,
+                )
+                parallel_config.all2all_backend = "deepep_high_throughput"
+
         refresh_block_size(vllm_config)
 
         # Activate custom ops for v1, except on 310P
@@ -1237,12 +1278,15 @@ class NPUPlatform(Platform):
                 )
                 vllm_config.parallel_config.numa_bind_cpus = None
 
-            if getattr(vllm_config.parallel_config, "enable_dbo", False):
-                logger.warning(
-                    "Parameter is currently ignored on Ascend. parameter=enable_dbo, action: resetting to False. "
-                )
-                vllm_config.parallel_config.enable_dbo = False
-
+            # DBO (Dual Batch Overlap).
+            # The base image force-disables both microbatching knobs on Ascend
+            # ("Parameter is currently ignored on Ascend"). This port keeps
+            # enable_dbo enabled --- that is the whole point of the image --- so
+            # the backend substitution the upstream gate needs lives in
+            # `check_and_update_config` AFTER the `flashinfer_all2allv` sentinel
+            # is written (this method runs at line 429 of that function, so any
+            # mutation of all2all_backend here would be overwritten). Only the
+            # unused `ubatch_size` knob is still reset here, as the base image did.
             ubatch_size = getattr(vllm_config.parallel_config, "ubatch_size", 0)
             if ubatch_size != 0:
                 logger.warning(

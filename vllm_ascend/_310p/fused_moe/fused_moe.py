@@ -159,4 +159,4 @@ class AscendMoERunner310(AscendMoERunner):
             self.quant_type = self._get_quant_type()
 
         self.multistream_overlap_shared_expert = False
-        _MoECommMethods[MoECommType.ALLGATHER] = AllGatherCommImpl310(self.moe_config)
+        _MoECommMethods[MoECommType.ALLGATHER] = [AllGatherCommImpl310(self.moe_config)]

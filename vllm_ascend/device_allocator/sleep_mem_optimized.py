@@ -31,6 +31,26 @@ from vllm.utils.mem_constants import GiB_bytes
 from vllm_ascend.compilation import acl_graph
 
 
+def iter_moe_comm_instances(moe_comm_methods: MutableMapping[Any, Any]):
+    """Yield every MoE communication instance exactly once.
+
+    DBO (#4894) stores one instance per microbatch: each ``_MoECommMethods``
+    value is a list ``[impl_ub0, impl_ub1]``. Older builds stored a single
+    instance. Sleep/wake has to refresh the HCCL group of EVERY microbatch
+    instance, so both shapes are fanned out here.
+
+    Regression note (R1, 2026-12-07): iterating the mapping values directly and
+    doing ``getattr(value, "token_dispatcher", None)`` silently skipped the
+    whole list shape -- ``getattr(list, ...)`` is always ``None`` -- so after
+    ``wakeup()`` the MoE HCCL groups were never re-registered.
+    """
+    for value in moe_comm_methods.values():
+        if isinstance(value, (list, tuple)):
+            yield from value
+        else:  # legacy single-instance shape
+            yield value
+
+
 class SleepWakeupManager:
     def __init__(self, vllm_config: VllmConfig, worker: Any, model_runner_getter: Callable[[], Any]):
         self.acl_graph = AclGraphSleepWakeupManager(vllm_config, model_runner_getter)
@@ -163,7 +183,7 @@ class HcclSleepWakeupManager:
     def refresh_moe_hccl_groups() -> None:
         from vllm_ascend.ops.fused_moe.moe_comm_method import _MoECommMethods
 
-        for comm_method in _MoECommMethods.values():
+        for comm_method in iter_moe_comm_instances(_MoECommMethods):
             dispatcher = getattr(comm_method, "token_dispatcher", None)
             refresh_fn = getattr(dispatcher, "refresh_hccl_group", None)
             if callable(refresh_fn):
