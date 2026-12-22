@@ -18,6 +18,7 @@ from vllm.utils.network_utils import get_ip
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import mooncake_layerwise
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import (
+    QOS_DEFAULT,
     QOS_VALUE_MAX,
     QOS_VALUE_MIN,
     QOS_WARNING_THRESHOLD,
@@ -260,10 +261,10 @@ def _validate_store_qos() -> None:
 
 
 def _inject_store_qos(extra_config: dict[str, Any] | None) -> None:
-    """Override only the Mooncake Store engine's HIXL QoS when explicitly configured."""
-    qos = parse_qos_from_extra_config(extra_config)
-    if qos is None:
+    """Set the worker Store QoS without changing the P/D priority."""
+    if extra_config is None:  # Scheduler client
         return
+    qos = parse_qos_from_extra_config(extra_config)
     config_str = os.getenv("ASCEND_GLOBAL_RESOURCE_CONFIG")
     config: dict[str, Any] = {}
     if config_str is not None and config_str.strip():
@@ -275,16 +276,17 @@ def _inject_store_qos(extra_config: dict[str, Any] | None) -> None:
                 'Expected e.g. \'{"store": {"comm_resource_config.qos": 3}}\'.'
             ) from e
         if not isinstance(config, dict):
-            raise ValueError(
-                "ASCEND_GLOBAL_RESOURCE_CONFIG must be a JSON object when qos_priority "
-                "is set in kv_connector_extra_config."
-            )
+            raise ValueError("ASCEND_GLOBAL_RESOURCE_CONFIG must be a JSON object for Store QoS.")
     # Preserve shared HIXL options when creating a separate Store configuration.
     if "store" not in config:
         config["store"] = {key: value for key, value in config.items() if key != QOS_KEY}
     store_config = config["store"]
     if not isinstance(store_config, dict):
         raise ValueError("The 'store' field of ASCEND_GLOBAL_RESOURCE_CONFIG must be a JSON object.")
+    if qos is None:
+        if QOS_KEY in store_config:
+            return
+        qos = QOS_DEFAULT
     existing_qos = store_config.get(QOS_KEY)
     if existing_qos is not None and existing_qos != qos:
         logger.warning(
@@ -296,7 +298,7 @@ def _inject_store_qos(extra_config: dict[str, Any] | None) -> None:
     store_config[QOS_KEY] = qos
     os.environ["ASCEND_GLOBAL_RESOURCE_CONFIG"] = json.dumps(config)
     logger.info(
-        "Injected store.comm_resource_config.qos=%d from kv_connector_extra_config into ASCEND_GLOBAL_RESOURCE_CONFIG.",
+        "Injected store.comm_resource_config.qos=%d into ASCEND_GLOBAL_RESOURCE_CONFIG.",
         qos,
     )
 
@@ -417,8 +419,8 @@ class MooncakeBackend(Backend):
         if self.config.protocol != "ascend":
             raise NotImplementedError(f"MooncakeBackend does not support protocol {self.config.protocol!r}.")
         self.store: Any | None = None
-        # Only device regions registered directly with this store. GlobalTE
-        # releases and restores its own registrations in the worker hooks.
+        # Track who registered the KV regions, including standalone shared-TE stores.
+        self._uses_global_te = False
         self._device_regions: dict[int, int] = {}
         self._released_regions: set[int] = set()
         self.local_seg: str | None = None
@@ -446,6 +448,7 @@ class MooncakeBackend(Backend):
                 self.store = None
                 self.local_seg = None
                 self._store_initialized = False
+                self._uses_global_te = False
                 self._device_regions.clear()
                 self._released_regions.clear()
 
@@ -660,8 +663,13 @@ class MooncakeBackend(Backend):
             local_hostname = get_ip()
             global_te.get_transfer_engine(local_hostname, device_name=None)
             global_te.register_buffer(ptrs, sizes)
+            self._uses_global_te = True
 
     def unregister_kv_caches(self) -> None:
+        if self._uses_global_te:
+            # A P/D sibling can share these regions. GlobalTE deduplicates per pointer.
+            global_te.unregister_buffer()
+            return
         for ptr in self._device_regions:
             if ptr in self._released_regions:
                 continue
@@ -672,6 +680,9 @@ class MooncakeBackend(Backend):
             self._released_regions.add(ptr)
 
     def restore_kv_caches(self) -> None:
+        if self._uses_global_te:
+            global_te.reregister_buffer()
+            return
         for ptr, size in self._device_regions.items():
             if ptr not in self._released_regions:
                 continue
