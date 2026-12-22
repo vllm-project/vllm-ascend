@@ -122,9 +122,10 @@ RUN export PIP_EXTRA_INDEX_URL="${ASCEND_INDEX_URL}" && \
         "${FLA_PACKAGE}==${FLA_VERSION}" && \
     # Install flash-attention-npu from the Ascend mirror. FLASH_ATTN_BUILD_JOBS
     # caps its source-build parallelism; the A5 (950) bwd_dispatch templates are
-    # extremely memory-heavy, so keep it low (4) to avoid OOMing the shared
+    # extremely memory-heavy. Bumped 4 -> 16 to speed up the build while
+# monitoring the gy005 buildkitd node memory (256Gi); revert if it OOMs.
     # buildkitd node.
-    FLASH_ATTN_BUILD_JOBS=4 FLASH_ATTN_BUILD_NPU=950 python3 -m pip install --no-build-isolation --no-deps \
+    FLASH_ATTN_BUILD_JOBS=16 FLASH_ATTN_BUILD_NPU=950 python3 -m pip install --no-build-isolation --no-deps \
         "flash-attn-npu==${FLASH_ATTN_NPU_VERSION}" && \
     # Install mooncake-transfer-engine-npu from the Ascend nightly mirror
     python3 -m pip install "mooncake-transfer-engine-npu===0.3.14.post1" && \
