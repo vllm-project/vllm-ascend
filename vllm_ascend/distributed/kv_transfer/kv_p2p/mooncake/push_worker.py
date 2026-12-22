@@ -9,7 +9,7 @@ from collections.abc import Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import wait as wait_futures
 from dataclasses import dataclass, field
-from functools import cached_property
+from functools import cached_property, partial
 from typing import Any
 
 import msgspec
@@ -482,6 +482,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             raise ValueError("Push requires matching D engine metadata")
         if metadata.use_kv_pp:
             raise ValueError("Push requires KVPP to be disabled on the decode node")
+        metadata.validate_transforms(self.transfer_metadata)
         return metadata
 
     def _send_done(self, params: dict[str, Any], error: str | None) -> bool:
@@ -947,6 +948,22 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             remote_index = pp.layer_name_to_index[batch.layer_name]
             worker = pp.metadata_by_pcp_rank[batch.remote_rank[1]].metadata_by_tp_rank[batch.remote_rank[2]]
             spec = self.kv_cache_specs[self.layer_name_to_spec_index[batch.layer_name]]
+            executor = self.transform_executor
+            if executor is not None and batch.layer_name in executor.layers:
+                batch.event.synchronize()
+                session = f"{worker.local_ip}:{worker.te_rpc_port}"
+                write = partial(batch_transfer_sync_write, self.engine, session)
+                for req in batch.requests:
+                    executor.transfer(
+                        batch.layer_name,
+                        req.local_block_ids,
+                        req.remote_block_ids,
+                        pp,
+                        remote_index,
+                        worker.kv_caches_base_addr[remote_index],
+                        write,
+                    )
+                return None
             if isinstance(spec, MambaSpec):
                 src_list: list[int] = []
                 dst_list: list[int] = []

@@ -3,7 +3,7 @@
 
 import ast
 import math
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -47,6 +47,7 @@ def load_class(filename, name, methods, dependencies=None):
         math=math,
         prod=math.prod,
         dataclass=dataclass,
+        field=field,
         is_circular_kv_cache_spec=lambda spec: False,
         cdiv=lambda a, b: -(-a // b),
     )
@@ -94,6 +95,7 @@ def test_handshake_merge_preserves_layout_by_layer_and_rejects_rank_mismatch():
         block_size=16,
         num_blocks=4,
         layer_names=["z", "a"],
+        kv_transforms={"z": "c8_to_tq4"},
         layer_dcp_sizes=[1, 2],
         layer_block_sizes=[16, 16],
         group_indices=[0, 1],
@@ -108,6 +110,9 @@ def test_handshake_merge_preserves_layout_by_layer_and_rejects_rank_mismatch():
     )
     merged = scheduler._merge_metadata_by_pp_rank({0: first, 1: first})[0]
     assert merged.layer_names == ["a", "z"]
+    assert merged.kv_transforms == {"z": "c8_to_tq4"}
+    with pytest.raises(ValueError, match="mismatch in.*kv_transforms"):
+        scheduler._merge_metadata_by_pp_rank({0: first, 1: replace(first, kv_transforms={})})
     assert merged.dcp_sharded == [True, False]
     assert merged.layer_dcp_sizes == [2, 1]
     with pytest.raises(ValueError, match="mismatch in.*dcp_sharded"):

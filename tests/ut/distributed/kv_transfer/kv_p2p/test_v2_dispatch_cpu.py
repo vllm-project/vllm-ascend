@@ -3,7 +3,7 @@
 
 import ast
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
 from types import MethodType, ModuleType, SimpleNamespace
@@ -168,6 +168,7 @@ def test_push_retains_source_blocks_and_prefix_origin(chosen, range_load, num_ex
         {
             "__name__": __name__,
             "dataclass": dataclass,
+            "field": field,
             "cached_property": cached_property,
             "KVConnectorHandshakeMetadata": type("Handshake", (), {}),
             "KVConnectorMetadata": type("Metadata", (), {}),

@@ -3,7 +3,7 @@
 """Metadata types for Mooncake KV transfer connectors."""
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cached_property
 from typing import Any
 
@@ -51,6 +51,7 @@ class MooncakeTransferMetadata(KVConnectorHandshakeMetadata):
     handshake_port: int = 0
     hisparse_host_layers: tuple[str, ...] = ()
     hisparse_shared_host: bool = False
+    kv_transforms: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         _validate_layer_dcp_sizes(self.layer_names, self.layer_dcp_sizes)
@@ -135,6 +136,7 @@ class MooncakePPTransferMetadata:
     metadata_by_pcp_rank: dict[int, MooncakePCPTransferMetadata]
     indexer_replication_sizes: list[int]
     hisparse_host_layers: tuple[str, ...] = ()
+    kv_transforms: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         _validate_layer_dcp_sizes(self.layer_names, self.layer_dcp_sizes)
@@ -158,6 +160,15 @@ class MooncakeTransferMetadataGroups:
     tp_size: int
     use_kv_pp: bool
     metadata_by_pp_rank: dict[int, MooncakePPTransferMetadata]
+
+    def validate_transforms(self, local: MooncakeTransferMetadata) -> None:
+        """Match by layer name across PP stages before submitting any I/O."""
+        for pp in self.metadata_by_pp_rank.values():
+            if not pp.kv_transforms and not local.kv_transforms:
+                continue
+            for name in set(pp.layer_names).intersection(local.layer_names):
+                if pp.kv_transforms.get(name) != local.kv_transforms.get(name):
+                    raise ValueError(f"Mooncake kv_transform mismatch for {name}")
 
 
 @dataclass
