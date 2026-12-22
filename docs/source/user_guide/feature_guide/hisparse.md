@@ -103,9 +103,16 @@ on both endpoints to push each layer from Prefill as it becomes ready, and use t
 
 QSA HiSparse P/D supports one or multiple KV heads per rank with ordinary FP16/BF16
 KV pages, including TP1 multi-head configurations. Both endpoints require matching
-TP sizes and PCP=DCP=1. The producer layout is selected automatically. Pull reorders
-K/V into token-major Host rows; Push writes each head into those rows without
-changing Decode's cache layout. Quantized multi-head transfer is unsupported.
+TP sizes and PCP=DCP=1. For TP1 or other multi-head producers, set the layout only
+on Prefill before starting the service:
+
+```bash
+VLLM_KV_CACHE_LAYOUT=BLHNC vllm serve "$MODEL_PATH" ...
+```
+
+Do not apply this override to Decode. Pull reorders K/V into token-major Host rows;
+Push writes each head into those rows without changing Decode's cache layout.
+Quantized multi-head transfer is unsupported.
 
 #### Prefill DCP with HiSparse on Decode
 
