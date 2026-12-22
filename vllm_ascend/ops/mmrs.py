@@ -71,7 +71,7 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
         self._pcp_group = pcp_group
         # A custom op already owning the layer's communication (e.g.
         # fine-grained OTP) keeps ownership; this op only delegates to it.
-        self._previous_op = layer.custom_op
+        self._previous_op = getattr(layer, "custom_op", None)
         self._static_reason = self._find_static_reason()
         if self._static_reason is None:
             logger.info_once("Layer MMRS enabled for %s", self.prefix)
