@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Compare prompt replacements with real CPU video preprocessing, without weights."""
 
+import json
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
@@ -12,6 +13,7 @@ from tokenizers.models import WordLevel  # type: ignore[import-untyped]
 from transformers import PreTrainedTokenizerFast
 from transformers.video_utils import VideoMetadata
 from vllm.model_executor.models.glm4_1v import Glm4vDummyInputsBuilder
+from vllm.multimodal.parse import VideoProcessorItems
 
 from vllm_ascend.models.glm5next.multimodal import Glm5NextMultiModalProcessor, Glm5NextProcessingInfo
 from vllm_ascend.models.glm5next.processor import (
@@ -94,6 +96,9 @@ def test_default_sampling_matches_pixel_grid(processor, duration):
         (2, {"fps": 1.0}, 1),
         (2, {"fps": 4.0}, 4),
         (60, {"max_frames": 8}, 4),
+        (10, {"max_frame_count_dynamic": 4}, 2),
+        (10, {"videos_kwargs": {"max_frame_count_dynamic": 4}}, 2),
+        (10, {"max_frames": 8, "max_frame_count_dynamic": 4}, 4),
         (2, {"videos_kwargs": {"fps": 4.0}}, 4),
         (60, {"videos_kwargs": {"max_frames": 8}}, 4),
         (2, {"target_fps": 1.0}, 2),
@@ -150,9 +155,32 @@ def test_empty_sampling_is_rejected(processor):
         processor.info._get_video_second_idx_glm46v({"fps": 24.0, "duration": 0.25, "total_num_frames": 6}, 6)
 
 
-def test_inconsistent_presampled_metadata_is_rejected(processor):
+def test_frame_cap_uses_hf_sampled_indices_for_timestamps(processor):
+    # vLLM retains the full video alongside the indices returned by the processor.
+    video = torch.zeros(20, 3, 28, 28, dtype=torch.uint8)
+    metadata = {"fps": 2.0, "total_num_frames": 20, "duration": 10.0, "frames_indices": list(range(20))}
+    output = processor.info.get_hf_processor()(
+        text="<|video|>",
+        videos=[video],
+        video_metadata=[VideoMetadata(**metadata)],
+        max_frame_count_dynamic=4,
+        return_metadata=True,
+        return_tensors="pt",
+    )
+    indices = output["video_metadata"][0].frames_indices
+    items = {"video": VideoProcessorItems([(video, metadata)])}
+    overrides = processor._sampled_frame_metadata_overrides(items, output["video_metadata"])
+    assert len(indices) == 4
+    assert processor._with_video_timestamps({}, items, overrides)["timestamps"] == [[int(i / 2) for i in indices[::2]]]
+
+
+@pytest.mark.parametrize("extra", [{}, {"frames_indices": None}, {"frames_indices": [0]}])
+def test_inconsistent_presampled_metadata_is_rejected(processor, extra):
+    metadata = {"fps": 24.0, "do_sample_frames": False, **extra}
+    items = {"video": VideoProcessorItems([(torch.zeros(2, 3, 28, 28), metadata)])}
+    overrides = processor._sampled_frame_metadata_overrides(items, [SimpleNamespace(**extra)])
     with pytest.raises(ValueError, match="same length"):
-        processor.info._get_video_second_idx_glm46v({"fps": 24.0, "do_sample_frames": False, "frames_indices": [0]}, 2)
+        processor._with_video_timestamps({}, items, overrides)
 
 
 @pytest.mark.parametrize(
@@ -289,3 +317,24 @@ def test_image_profile_uses_processor_token_limit(processor, options, expected_t
     # The image processor accepts max_image_tokens and ignores max_pixels.
     assert info.get_max_image_tokens() == expected_tokens
     assert 0 < int(grid.prod()) // hf.image_processor.merge_size**2 <= expected_tokens
+
+
+@pytest.mark.parametrize("use_hub_id", [False, True])
+def test_glm_processor_loads_checkpoint_configs(processor, tmp_path, monkeypatch, use_hub_id):
+    # An offline Hub snapshot has no corresponding directory under the model ID.
+    revision = "a" * 40
+    snapshot = tmp_path / "models--org--glm" / "snapshots" / revision
+    snapshot.mkdir(parents=True)
+    config = {"image_processor": {"max_image_tokens": 512}, "video_processor": {"max_image_tokens": 240000}}
+    (snapshot / "processor_config.json").write_text(json.dumps(config))
+    monkeypatch.setattr("huggingface_hub.constants.HF_HUB_CACHE", str(tmp_path))
+    monkeypatch.setattr("huggingface_hub.constants.HF_HUB_OFFLINE", True)
+    info = processor.info
+    info.ctx.tokenizer = info.get_tokenizer()
+    info.ctx.model_config = SimpleNamespace(model="org/glm" if use_hub_id else str(snapshot), revision=revision)
+    del info._glm5_next_hf_processor
+
+    loaded = info.get_hf_processor()
+    assert loaded.tokenizer is info.ctx.tokenizer
+    assert loaded.image_processor.max_image_tokens == 512
+    assert loaded.video_processor.max_image_tokens == 30000

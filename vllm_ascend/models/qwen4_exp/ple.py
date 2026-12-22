@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from copy import copy
+from dataclasses import replace
 from functools import wraps
 from typing import Any, Literal
 
@@ -27,6 +28,7 @@ import torch_npu
 from vllm.distributed import get_pcp_group
 from vllm.logger import logger
 from vllm.models.qwen4_exp.amd.ple_layer import Qwen4ExpPLELayer
+from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backends.short_conv_attn import (
     PleShortConvAttentionBackend,
     PleShortConvAttentionMetadataBuilder,
@@ -44,6 +46,8 @@ from vllm_ascend.ops.triton_ple import (
 
 def _ple_conv_ascend(*args: Any, mode: Literal["decode", "spec", "prefill"], **kwargs: Any) -> None:
     if mode == "prefill":
+        if getattr(kwargs.get("conv_state"), "_ple_skip_writeback", False):
+            kwargs["write_back"] = False
         ple_conv_prefill(*args, **kwargs)
     elif mode == "decode":
         ple_conv_decode(*args, **kwargs)
@@ -222,6 +226,28 @@ def _short_conv_dilated_prefill_batched(
     return output
 
 
+def _pcp_prefill_state(inputs: torch.Tensor, metadata: Any, conv_state: torch.Tensor) -> torch.Tensor:
+    tails = get_pcp_group().all_gather(inputs.index_select(0, metadata.pcp_send_rows), dim=0)
+    rows = metadata.pcp_window_rows
+    slots = metadata.state_indices_tensor.long()
+    # Slicing off the MTP extension before indexing can copy the entire cache on NPU.
+    state = conv_state.index_select(0, slots)
+    base_state = state[:, : rows.size(1)]
+    history = torch.where(metadata.has_initial_states_p[:, None, None], base_state, 0)
+    sources = torch.cat((history.flatten(0, 1), tails), dim=0)
+    windows = sources.index_select(0, rows.flatten()).view(*rows.shape, inputs.size(-1))
+
+    # All segments now have private copies of the old history. Commit the
+    # same request suffix on every rank without touching the MTP extension.
+    update = (slots != NULL_BLOCK_ID) & (metadata.query_start_loc_p.diff() > 0)
+    final = windows[: metadata.num_prefills].to(state.dtype)
+    base_state.copy_(torch.where(update[:, None, None], final, base_state))
+    conv_state.index_copy_(0, slots, state)
+    # Upstream passes these temporary windows through as conv_state without copying.
+    windows._ple_skip_writeback = True
+    return windows
+
+
 def _wrap_ple_short_conv(original: Callable[..., Any]) -> Callable[..., Any]:
     """Replace the upstream PLE short convolution with the Ascend SD path.
 
@@ -300,13 +326,18 @@ def _wrap_ple_short_conv(original: Callable[..., Any]) -> Callable[..., Any]:
                         f"expect at least {state_capacity}."
                     )
                 conv_state = conv_state[:, -state_capacity:, :]
-            use_pcp = hasattr(layer_attn_metadata, "pcp_restore_idx")
+            local_metadata = getattr(layer_attn_metadata, "pcp_local", None)
+            if local_metadata is not None:
+                conv_state = _pcp_prefill_state(inputs, layer_attn_metadata, conv_state)
+                layer_attn_metadata = local_metadata
+            global_pcp = hasattr(layer_attn_metadata, "pcp_restore_idx")
             conv_inputs = inputs
-            conv_residual = residual
-            if use_pcp:
+            if global_pcp:
                 pcp_size = get_pcp_group().world_size
                 conv_inputs = pcp_gather_tokens(inputs, pcp_size, self.prefix)
-                conv_residual = torch.zeros_like(conv_inputs)
+            # Both PCP paths round to BF16 between the two residual additions.
+            use_pcp = local_metadata is not None or global_pcp
+            conv_residual = torch.zeros_like(conv_inputs) if use_pcp else residual
             self._short_conv_dilated_dispatch(
                 inputs=conv_inputs,
                 residual=conv_residual,
@@ -315,8 +346,10 @@ def _wrap_ple_short_conv(original: Callable[..., Any]) -> Callable[..., Any]:
                 conv_state=conv_state,
                 conv_weights=conv_weights.to(dtype=inputs.dtype),
             )
+            if global_pcp:
+                conv_residual = pcp_scatter_tokens(conv_residual, pcp_size, self.prefix)
             if use_pcp:
-                residual.add_(pcp_scatter_tokens(conv_residual, pcp_size, self.prefix))
+                residual.add_(conv_residual)
                 if outer_residual is not None:
                     residual.add_(outer_residual)
             return None
@@ -352,7 +385,87 @@ class AscendPLELayer(Qwen4ExpPLELayer):
 
 
 class AscendPCPPLEMetadataBuilder(PCPRecurrentMetadataBuilderMixin, AscendPLEMetadataBuilder):
-    pass
+    def _attach_pcp(self, metadata, context):
+        # All ranks must take the same path when any rank has no work.
+        segments = context.segments_by_rank if context is not None else None
+        if not segments or not all(segments):
+            return super()._attach_pcp(metadata, context)
+
+        # Checkpoints can require interior rows that the exchanged tails omit.
+        num_reqs = metadata.num_prefills
+        prefill_only = num_reqs > 0 and metadata.num_decodes == 0 and metadata.spec_sequence_masks is None
+        if not prefill_only or metadata.checkpoint is not None:
+            return super()._attach_pcp(metadata, context)
+
+        width = self.compilation_config.static_forward_context[self.layer_names[0]].conv_state_len
+        # Count one final window per request and one initial window per local segment.
+        # Use the largest rank so every peer makes the same collective choice.
+        window_rows = (num_reqs + max(map(len, segments))) * width
+        if window_rows >= context.global_batch.num_tokens:
+            return super()._attach_pcp(metadata, context)
+
+        # Rank 0 owns all its replicated rows. If it sends every row without
+        # padding, the all-gather cannot shrink on any rank.
+        first_rank = segments[0]
+        if first_rank[-1].rank_local_batch_slice.stop == context.local_num_tokens and all(
+            s.num_tokens <= width for s in first_rank
+        ):
+            return super()._attach_pcp(metadata, context)
+
+        # Only a segment's last W inputs can occur in a later window. Keep
+        # the first copy of replicated tokens, just like hidden_restore_idx.
+        send_rows: list[list[int]] = [[] for _ in segments]
+        owners: dict[int, tuple[int, int]] = {}
+        for rank, chunks in enumerate(segments):
+            for chunk in chunks:
+                start, end = chunk.global_batch_slice.start, chunk.global_batch_slice.stop
+                for row in range(max(start, end - width), end):
+                    if row not in owners:
+                        owners[row] = (rank, len(send_rows[rank]))
+                        send_rows[rank].append(chunk.rank_local_batch_slice.start + row - start)
+
+        stride = max(map(len, send_rows))
+        if not stride or stride >= context.local_num_tokens:
+            return super()._attach_pcp(metadata, context)
+
+        # Index [old request windows, rank-major gathered tails]. A window
+        # can span several short chunks, but never crosses a request boundary.
+        starts = context.global_batch.query_start_loc_np
+
+        def window(req, end):
+            start = int(starts[req])
+            rows = []
+            for row in range(end - width, end):
+                if row < start:
+                    rows.append((req + 1) * width + row - start)
+                else:
+                    rank, offset = owners[row]
+                    rows.append(num_reqs * width + rank * stride + offset)
+            return rows
+
+        local = segments[self.pcp_rank]
+        send = send_rows[self.pcp_rank]
+        windows = [window(req, int(starts[req + 1])) for req in range(num_reqs)]
+        windows.extend(window(s.global_batch_req_idx, s.global_batch_slice.start) for s in local)
+        metadata.pcp_send_rows = async_tensor_h2d(send + [0] * (stride - len(send)), device=self.device)
+        metadata.pcp_window_rows = async_tensor_h2d(windows, device=self.device)
+
+        # Segment history follows the final request windows, leaving slot 0 for nulls.
+        requests = async_tensor_h2d([s.global_batch_req_idx for s in local], device=self.device)
+        valid = metadata.state_indices_tensor.index_select(0, requests) != NULL_BLOCK_ID
+        slots = torch.arange(num_reqs, len(windows), device=self.device, dtype=torch.int32)
+        metadata.pcp_local = replace(
+            metadata,
+            num_prefills=len(local),
+            num_actual_tokens=context.local_num_tokens,
+            num_prefill_tokens=context.local_num_tokens,
+            state_indices_tensor=torch.where(valid, slots, NULL_BLOCK_ID),
+            has_initial_states_p=valid,
+            query_start_loc_p=async_tensor_h2d(
+                [0] + [s.rank_local_batch_slice.stop for s in local], device=self.device, dtype=torch.int32
+            ),
+        )
+        return metadata
 
 
 class AscendPCPPLEBackend(PleShortConvAttentionBackend):
