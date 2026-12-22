@@ -257,6 +257,22 @@ class AscendOffloadingConnectorWorker(OffloadingConnectorWorker):
                             if layer_is_packed.get(layer_name, False)
                             else page_size_bytes
                         )
+                        if layer_name.endswith(".indexer.compressed_key_cache") and layer_is_packed.get(
+                            layer_name, False
+                        ):
+                            # QSA exposes kernel pages, but offload IDs address manager blocks.
+                            # Only the dense, unpadded compressed keys exist in this slab.
+                            payload = layer_spec.unpadded_page_size_bytes
+                            if block_stride_bytes < payload:
+                                pages, remainder = divmod(layer_cache.shape[0], num_blocks)
+                                if (
+                                    remainder
+                                    or pages * block_stride_bytes != payload
+                                    or not layer_cache.is_contiguous()
+                                ):
+                                    raise ValueError(f"Unexpected QSA compressed-key layout: {layer_name}")
+                                block_stride_bytes = pages * block_stride_bytes
+                                page_size_bytes = payload
                         raw = torch.empty(0, dtype=torch.int8, device=layer_cache.device).set_(
                             layer_cache.untyped_storage()
                         )
