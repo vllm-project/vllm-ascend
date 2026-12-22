@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Generator, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, suppress
+from contextlib import ExitStack, closing, suppress
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -389,7 +389,9 @@ class HCCLM2NTrainerWeightTransferEngine(M2NTrainerWeightTransferEngine):
         worker_init = None
         session = None
         reservation = init_info.listen_socket
+        pause = ExitStack()
         try:
+            pause.enter_context(self._pause_for_init())
             if self.is_sender:
                 executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="hccl-m2n-init")
                 worker_init = executor.submit(
@@ -409,7 +411,7 @@ class HCCLM2NTrainerWeightTransferEngine(M2NTrainerWeightTransferEngine):
             self._dst_mesh = dst_mesh
             self._source_digest = digest
             session = _open_session(metadata_group, None, resolve_current_device=True)
-            self._sync_trainer_init_outcome(metadata_group, worker_init)
+            self._sync_trainer_init_outcome(metadata_group, worker_init, pause)
         except BaseException:
             if session is not None:
                 with suppress(Exception):
@@ -421,6 +423,7 @@ class HCCLM2NTrainerWeightTransferEngine(M2NTrainerWeightTransferEngine):
             if reservation is not None:
                 reservation.close()
                 init_info.listen_socket = None
+            pause.close()
 
         assert session is not None
         self._metadata_group = metadata_group

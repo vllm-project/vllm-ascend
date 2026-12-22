@@ -483,6 +483,9 @@ def test_two_update_rounds_reconstruct_latest_weight(monkeypatch, failures):
 
     worker = _make_worker_engine(metas=[meta], dst_mesh=dst_mesh, metadata_group=metadata[2], session=sessions[2])
     client = SimpleNamespace(
+        is_paused=Mock(return_value=False),
+        pause_generation=Mock(),
+        resume_generation=Mock(),
         start_weight_update=worker.start_weight_update,
         update_weights=worker.update_weights,
         finish_weight_update=worker.finish_weight_update,
