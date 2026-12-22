@@ -2,20 +2,16 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 """Unit tests for DCP shard handling in the layerwise KV pool.
 
-Covers the three adaptations introduced for decode-context parallel:
+Covers the adaptations introduced for decode-context parallel:
 
 - ``LayerwiseKVPoolWorker._is_layerwise_save_leader``: exactly one rank per
   (pcp, dcp, head_or_tp) group must save/allocate; the plain
   ``tp_rank % put_step`` dedup drops every non-zero DCP shard.
 - ``LayerwiseKVPoolWorker._global_group_alloc_size``: with DCP>1 and put_step>1
-  the shared region must cover all shards, using a per-shard stride
-  aligned up to the GVA hugepage size (hybrid DSA groups have
-  non-uniform per-layer bytes).
+  the shared region holds exactly one complete group payload per rank.
 """
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_worker import LayerwiseKVPoolWorker
-
-GVA_ALIGN = 2 * 1024 * 1024
 
 
 def _bare_worker(**attrs) -> LayerwiseKVPoolWorker:
@@ -87,7 +83,6 @@ class TestGlobalGroupAllocSize:
         )
 
     def test_dcp1_unchanged(self):
-        # Uniform 4 layers x 32KB -> plain per_layer * n_global.
         worker = self._sized_worker([32768] * 4, put_step=4, dcp_size=1)
         assert worker._global_group_alloc_size(0) == 32768 * 4
 
@@ -98,22 +93,16 @@ class TestGlobalGroupAllocSize:
 
     def test_dcp2_shard_major_region(self):
         worker = self._sized_worker([32768] * 4, put_step=4, dcp_size=2)
-        # sum=128KB -> stride aligned to 2MB; region = stride * cp_scale.
-        expected = GVA_ALIGN * 2
-        assert worker._global_group_alloc_size(0) == expected
+        assert worker._global_group_alloc_size(0) == 2 * 128 * 1024
 
-    def test_nonuniform_layers_align_stride(self):
-        # Hybrid DSA layout with an odd-sized trailing entry: the group byte
-        # total is not 16B-aligned, so a raw sum-based shard stride would
-        # produce misaligned GVA addresses on non-zero shards.
-        block_len = [131072, 16384, 262144, 131072, 16384, 131072, 65534]
-        total = sum(block_len)
-        assert total % 16 != 0, "test premise: unaligned group total"
+    def test_nonuniform_layers_pack_complete_shards(self):
+        # GLM-5.2 with 128-token BF16 blocks. Averaging across 78 layers
+        # would lose 12 bytes per shard, overlapping the next rank's data.
+        block_len = [131072, 16384] * 78 + [32768] * 21
         worker = self._sized_worker(block_len, put_step=8, dcp_size=8)
-        region = worker._global_group_alloc_size(0)
-        stride = region // 8
-        assert stride % GVA_ALIGN == 0, "shard stride must be GVA-aligned"
-        assert stride >= total, "aligned stride must still cover the shard"
+        worker.group_num_layers = {0: 78}
+        worker.num_layers = worker.total_layers = 78
+        assert worker._global_group_alloc_size(0) == 8 * 12_189_696
 
 
 if __name__ == "__main__":

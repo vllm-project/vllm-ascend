@@ -62,6 +62,10 @@ For non-layerwise whole-block transfers, adjacent MLA components sharing one bac
 
 This bulk fast path uses physical-page-major object contents instead of the previous component-major segmented contents. A fresh namespace is required even when upgrading from the earlier segmented version of this fix. Writers and readers must agree on transfer mode and cache layout; do not share these objects with layerwise readers or workers using a different component layout.
 
+### Upgrading Layerwise MemCache with DCP
+
+When multiple decode context parallel (DCP) ranks share a KV head and a MemCache object, `AscendStoreConnector` now packs their shards consecutively. This saves up to 2 MiB per shard. The connector uses new keys for these objects, so the first requests after an upgrade rebuild the affected prefixes. Upgrade all readers and writers together to keep sharing cached prefixes.
+
 ### Prefix Cache Retention
 
 Configure retention with the upstream vLLM argument `--prefix-cache-retention-interval`.

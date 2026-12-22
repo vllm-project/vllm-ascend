@@ -86,7 +86,7 @@ def test_unsharded_object_contains_group_payload_without_global_padding(layer_en
 @pytest.mark.parametrize("offset", [0, 23])
 @pytest.mark.parametrize(("dcp_size", "dcp_rank"), [(1, 0), (2, 0), (2, 1), (4, 3)])
 @pytest.mark.parametrize("put_step", [1, 16])
-def test_pp_group_payload_is_packed_into_aligned_dcp_shards(offset, dcp_size, dcp_rank, put_step):
+def test_pp_group_payload_is_packed_into_contiguous_dcp_shards(offset, dcp_size, dcp_rank, put_step):
     mib = 1024 * 1024
     worker = _worker(
         [[3 * mib // 4, mib // 4]] * 7,
@@ -99,7 +99,7 @@ def test_pp_group_payload_is_packed_into_aligned_dcp_shards(offset, dcp_size, dc
     worker.put_step = put_step
     builder = worker._build_group_layer_builders()[0]
     shared_dcp = dcp_size > 1 and put_step > 1
-    stride = (8 if shared_dcp else 7) * mib
+    stride = 7 * mib
     allocated = worker._global_group_alloc_size(0)
     assert allocated == stride * (dcp_size if shared_dcp else 1)
     assert builder.page_size_bytes == allocated
@@ -152,12 +152,12 @@ def test_pp_physical_copies_fit_allocated_object(layer_entries, offset, block_id
 
 
 @pytest.mark.parametrize("dcp_rank", range(4))
-def test_dcp_stride_aligns_stage_payload_including_mtp(dcp_rank):
+def test_dcp_stride_matches_stage_payload_including_mtp(dcp_rank):
     mib = 1024 * 1024
     worker = _worker([[mib]] * 37, dcp_size=4, dcp_rank=dcp_rank)
     builder = worker._build_group_layer_builders()[0]
     allocated = worker._global_group_alloc_size(0)
-    assert allocated == 4 * 38 * mib
+    assert allocated == 4 * 37 * mib
     stride = allocated // 4
     base = 1_000_000_000
     for layer in range(37):
@@ -243,4 +243,4 @@ def test_pp_payload_round_trips_between_different_local_blocks(dcp_size):
             expected = np.full_like(result, 255)
             expected[4 * size : 5 * size] = data[2 * size : 3 * size]
             np.testing.assert_array_equal(result, expected)
-    assert allocated == (2 * 1024 * 1024 * dcp_size if dcp_size > 1 else sum(lengths))
+    assert allocated == sum(lengths) * dcp_size

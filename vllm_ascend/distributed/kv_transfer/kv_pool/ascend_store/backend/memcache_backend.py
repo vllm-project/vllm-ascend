@@ -337,6 +337,15 @@ class MemcacheBackend(Backend):
             else ""
         )
 
+        # Ranks sharing a KV head now pack DCP shards without the former
+        # 2 MiB gaps. Keep both full and partial keys distinct from old objects.
+        tp_size = parallel.tensor_parallel_size
+        if dcp_size > 1 and tp_size > 1:
+            model = vllm_config.model_config
+            kv_heads = 1 if getattr(model, "use_mla", False) is True else model.get_total_num_kv_heads()
+            if tp_size // kv_heads > 1:
+                namespace = f"{namespace}:packed" if namespace else f"packed-dcp-{dcp_size}"
+
         def make_key(group: int, block_hash: str, head: int, stage: int) -> str:
             return make_full_key(model_name, group, block_hash, head, num_groups, stage, pp_size)
 
