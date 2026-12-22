@@ -19,71 +19,6 @@ import torch
 ROOT = Path(__file__).resolve().parents[3]
 
 
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("softcap,sliding_window", [(0.0, None), (30.0, 2048)])
-def test_fa3_scheduler_registration_completes_before_runtime(fa3, monkeypatch, dtype, softcap, sliding_window):
-    device = NS(type="npu", index=0)
-    specs = {(32, 4, 128, dtype, 0.1, softcap, sliding_window)}
-    events = []
-
-    def scheduler_metadata(**kwargs):
-        events.append("scheduler")
-        return torch.zeros(8, dtype=torch.uint8)
-
-    scheduler = Mock(side_effect=scheduler_metadata)
-    sync = Mock(side_effect=lambda *_: events.append("synchronize"))
-    fake_torch = NS(
-        int32=torch.int32,
-        arange=Mock(return_value=torch.tensor([0, 1], dtype=torch.int32)),
-        ones=Mock(return_value=torch.ones(1, dtype=torch.int32)),
-        npu=NS(synchronize=sync),
-    )
-    namespace = fa3._initialize_fa3_scheduler.__globals__
-    monkeypatch.setitem(namespace, "torch", fake_torch)
-    monkeypatch.setitem(namespace, "get_scheduler_metadata", scheduler)
-    monkeypatch.setitem(namespace, "logger", NS(info=Mock()))
-    fa3._initialize_fa3_scheduler(device, specs, 128)
-    assert events == ["synchronize", "scheduler", "synchronize"]
-    args = scheduler.call_args.kwargs
-    assert args["batch_size"] == 1 and args["page_size"] == 128
-    assert args["num_heads_q"] == 32 and args["num_heads_kv"] == 4
-    assert args["qkv_dtype"] == dtype
-    assert args["has_softcap"] is (softcap != 0.0)
-    assert args["window_size"] == ((-1, -1) if sliding_window is None else (2047, 2047))
-    torch.testing.assert_close(args["cu_seqlens_q"], torch.tensor([0, 1], dtype=torch.int32))
-    # Layers sharing an operator contract initialize once per device.
-    fa3._initialize_fa3_scheduler(device, specs, 128)
-    assert scheduler.call_count == 1 and sync.call_count == 2
-    # A different device must complete its own registration.
-    fa3._initialize_fa3_scheduler(NS(type="npu", index=1), specs, 128)
-    assert scheduler.call_count == 2 and sync.call_count == 4
-
-
-def test_fa3_initialization_failure_is_not_cached(fa3, monkeypatch):
-    namespace = fa3._initialize_fa3_scheduler.__globals__
-    sync = Mock(side_effect=[None, RuntimeError("registration failed"), None, None])
-    scheduler = Mock(return_value=torch.zeros(8, dtype=torch.uint8))
-    monkeypatch.setitem(
-        namespace,
-        "torch",
-        NS(
-            int32=torch.int32,
-            arange=Mock(return_value=torch.tensor([0, 1], dtype=torch.int32)),
-            ones=Mock(return_value=torch.ones(1, dtype=torch.int32)),
-            npu=NS(synchronize=sync),
-        ),
-    )
-    monkeypatch.setitem(namespace, "get_scheduler_metadata", scheduler)
-    monkeypatch.setitem(namespace, "logger", NS(info=Mock()))
-    spec = {(16, 1, 128, torch.bfloat16, 0.1, 0.0, None)}
-    device = NS(type="npu", index=0)
-    with pytest.raises(RuntimeError, match="registration failed"):
-        fa3._initialize_fa3_scheduler(device, spec, 128)
-    assert not namespace["_FA3_WARMUP_KEYS"]
-    fa3._initialize_fa3_scheduler(device, spec, 128)
-    assert scheduler.call_count == 2 and sync.call_count == 4
-
-
 def execute_nodes(path, names, namespace):
     tree = ast.parse(path.read_text())
     nodes = [node for node in tree.body if getattr(node, "name", None) in names]
@@ -290,7 +225,6 @@ def fa3(monkeypatch):
         "logger": NS(info_once=lambda *args, **kwargs: None),
         "get_scheduler_metadata": Mock(),
         "get_current_vllm_config_or_none": lambda: None,
-        "_FA3_WARMUP_KEYS": set(),
         "flash_attn_with_kvcache": Mock(),
         "envs_vllm": NS(VLLM_KV_CACHE_LAYOUT="NHD"),
         "DeviceOperator": NS(reshape_and_cache=Mock()),
@@ -308,7 +242,6 @@ def fa3(monkeypatch):
     names = {
         "_get_window_size",
         "_uses_hnd_kv_cache",
-        "_initialize_fa3_scheduler",
         "AscendFlashAttentionBackend",
         "AscendFlashAttentionMetadata",
         "AscendFlashAttentionMetadataBuilder",
@@ -916,62 +849,22 @@ def test_minimax_fa3_graph_metadata_keeps_storage_across_batch_sizes(fa3):
     assert other_bucket.scheduler_metadata[spec].data_ptr() != addresses[0]
 
 
-@pytest.mark.parametrize(
-    ("method", "has_config", "npu_available", "eager", "block_size"),
-    [
-        ("dflash", True, True, True, None),
-        ("dflash", True, True, False, 256),
-        ("dspark", True, True, False, 256),
-        ("mtp", True, True, True, 256),
-        (None, True, True, False, 256),
-        ("dflash", False, True, True, 256),
-        ("dflash", True, None, True, 256),
-        ("dflash", True, False, True, 256),
-    ],
-)
-def test_scheduler_warmup_precedes_metadata_builder(
-    fa3, monkeypatch, method, has_config, npu_available, eager, block_size
-):
-    namespace = fa3.AscendFlashAttentionImpl.__init__.__globals__
-    device = NS(type="npu", index=3)
-    current_device = Mock(return_value=3)
-    fake_torch = NS(device=Mock(return_value=device))
-    if npu_available is not None:
-        fake_torch.npu = NS(is_available=lambda: npu_available, current_device=current_device)
-    monkeypatch.setitem(namespace, "torch", fake_torch)
-    warmup = Mock()
-    monkeypatch.setitem(namespace, "_initialize_fa3_scheduler", warmup)
+def test_fa3_construction_defers_scheduler_metadata(fa3, monkeypatch):
     config = NS(
-        speculative_config=NS(method=method, enforce_eager=eager) if method else None,
-        model_config=NS(dtype=torch.float16),
-        cache_config=NS(block_size=block_size),
         parallel_config=NS(prefill_context_parallel_size=1),
         scheduler_config=NS(max_num_seqs=4),
-        compilation_config=NS(
-            cudagraph_capture_sizes=[],
-            cudagraph_mode="none",
-            static_forward_context={},
-        ),
+        compilation_config=NS(cudagraph_capture_sizes=[], cudagraph_mode="none", static_forward_context={}),
     )
-    monkeypatch.setitem(namespace, "get_current_vllm_config_or_none", lambda: config if has_config else None)
+    monkeypatch.setattr(fa3, "get_current_vllm_config_or_none", lambda: config)
+    monkeypatch.setattr(torch, "npu", NS(is_available=lambda: True), raising=False)
     impl = fa3.AscendFlashAttentionImpl(4, 128, 0.1, num_kv_heads=1)
-    expected_specs = {(4, 1, 128, torch.float16, 0.1, 0.0, None)}
-    if has_config and npu_available:
-        warmup.assert_called_once_with(device, expected_specs, block_size or 128)
-        current_device.assert_called_once()
-    else:
-        warmup.assert_not_called()
-        current_device.assert_not_called()
-    if method == "dflash" and has_config and npu_available and eager:
-        config.compilation_config.static_forward_context = {"draft.0": NS(impl=impl), "draft.1": NS(impl=impl)}
-        warmup.reset_mock()
-        builder = fa3.AscendFlashAttentionMetadataBuilder(
-            NS(block_size=256, dtype=torch.float16), ["draft.0", "draft.1"], config, device
-        )
-        # Builder construction is after profiling and must not retry native init.
-        warmup.assert_not_called()
-        assert builder.scheduler_specs == expected_specs
-        assert not builder.scheduler_buffers
+    config.compilation_config.static_forward_context = {"draft.0": NS(impl=impl), "draft.1": NS(impl=impl)}
+    builder = fa3.AscendFlashAttentionMetadataBuilder(
+        NS(block_size=256, dtype=torch.float16), ["draft.0", "draft.1"], config, torch.device("cpu")
+    )
+    fa3.get_scheduler_metadata.assert_not_called()
+    assert builder.scheduler_specs == {(4, 1, 128, torch.float16, 0.1, 0.0, None)}
+    assert not builder.scheduler_buffers
 
 
 def test_glm_dflash_missing_loader_tag_falls_back(selection):

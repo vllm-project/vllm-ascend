@@ -137,50 +137,6 @@ class AscendFlashAttentionMetadata(AttentionMetadata):
     scheduler_metadata: dict[_SchedulerSpec, torch.Tensor] = field(default_factory=dict)
 
 
-_FA3_WARMUP_KEYS: set[tuple] = set()
-
-
-def _initialize_fa3_scheduler(device: torch.device, scheduler_specs: set[_SchedulerSpec], block_size: int) -> None:
-    """Initialize generic FA3 registration on the caller-validated NPU device.
-
-    Registration belongs to the FA3 backend, irrespective of the model or
-    speculative method. The constructor owns config and device eligibility.
-    """
-    key = (device.index, frozenset(scheduler_specs), block_size)
-    if key in _FA3_WARMUP_KEYS:
-        return
-    # Complete native AICPU registration before model profiling. Deferring
-    # registration until metadata-builder initialization can leave its load
-    # task pending and block later synchronization during target warmup.
-    torch.npu.synchronize(device)
-    offsets = torch.arange(2, dtype=torch.int32, device=device)
-    lengths = torch.ones(1, dtype=torch.int32, device=device)
-    warmup_metadata = []
-    for num_heads, num_kv_heads, head_size, dtype, _scale, softcap, sliding_window in scheduler_specs:
-        warmup_metadata.append(
-            get_scheduler_metadata(
-                batch_size=1,
-                max_seqlen_q=1,
-                max_seqlen_k=block_size,
-                num_heads_q=num_heads,
-                num_heads_kv=num_kv_heads,
-                headdim=head_size,
-                cache_seqlens=lengths,
-                qkv_dtype=dtype,
-                cu_seqlens_q=offsets,
-                page_size=block_size,
-                causal=False,
-                window_size=_get_window_size(sliding_window, False),
-                has_softcap=softcap != 0.0,
-                num_splits=0,
-            )
-        )
-    # Retain all inputs/results until the asynchronous scheduler is done.
-    torch.npu.synchronize(device)
-    _FA3_WARMUP_KEYS.add(key)
-    logger.info("FA3 scheduler initialization completed before model profiling.")
-
-
 class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAttentionMetadata]):
     # Per-request query offsets let one paged call handle mixed prefill/decode
     # and multi-token verification in the existing request order.
@@ -421,29 +377,10 @@ class AscendFlashAttentionImpl(AttentionImpl[AscendFlashAttentionMetadata]):
         # FA3 uses softcap=0.0 to disable logit capping. Explicit None from
         # vLLM must be normalized for both scheduler tiling and execution.
         self.logits_soft_cap = 0.0 if logits_soft_cap is None else logits_soft_cap
-        config = get_current_vllm_config_or_none()
         # Keep the config reference, not the pre-negotiation layout value. The
         # worker records the resolved layout after model construction, and
         # DFlash context-KV writes need it outside set_current_vllm_config().
-        self.vllm_config = config
-        if config is not None and hasattr(torch, "npu") and torch.npu.is_available():
-            # Every selected FA3 implementation completes native registration
-            # before profiling, including non-speculative and DSpark users.
-            # Keep availability checks here, before querying the current NPU.
-            spec = (
-                self.num_heads,
-                self.num_kv_heads,
-                self.head_size,
-                config.model_config.dtype,
-                self.scale,
-                self.logits_soft_cap,
-                self.sliding_window,
-            )
-            _initialize_fa3_scheduler(
-                torch.device("npu", torch.npu.current_device()),
-                {spec},
-                config.cache_config.block_size or 128,
-            )
+        self.vllm_config = get_current_vllm_config_or_none()
 
     @property
     def use_hnd_kv_cache(self) -> bool:
