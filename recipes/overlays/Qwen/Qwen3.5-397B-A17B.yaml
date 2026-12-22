@@ -863,6 +863,10 @@ presets:
     - bfloat16
     roles:
       prefill:
+        remove_env:
+        - VLLM_DEEP_GEMM_WARMUP
+        - VLLM_USE_DEEP_GEMM
+        - VLLM_SSM_CONV_STATE_LAYOUT
         instances:
         - {}
         nodes: 1
@@ -902,6 +906,10 @@ presets:
               decode:
                 pp_size: null
       decode:
+        remove_env:
+        - VLLM_DEEP_GEMM_WARMUP
+        - VLLM_USE_DEEP_GEMM
+        - VLLM_SSM_CONV_STATE_LAYOUT
         instances:
         - {}
         nodes: 1
@@ -1665,6 +1673,10 @@ presets:
           python3 -c 'from memcache_hybrid import MetaService; MetaService.main()'
     roles:
       prefill:
+        remove_env:
+        - VLLM_DEEP_GEMM_WARMUP
+        - VLLM_USE_DEEP_GEMM
+        - VLLM_SSM_CONV_STATE_LAYOUT
         nodes: 1
         parallelism: tep
         tp: 8
@@ -1725,6 +1737,10 @@ presets:
           local_dp: 1
           http_port: 30060
       decode:
+        remove_env:
+        - VLLM_DEEP_GEMM_WARMUP
+        - VLLM_USE_DEEP_GEMM
+        - VLLM_SSM_CONV_STATE_LAYOUT
         nodes: 1
         parallelism: dep
         tp: 2
