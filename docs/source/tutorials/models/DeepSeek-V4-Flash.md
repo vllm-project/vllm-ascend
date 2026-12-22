@@ -113,6 +113,12 @@ Select an image based on your machine type and start the Docker image on your no
 
 After a successful docker run, you can verify the running container service by executing the `docker ps` command.
 
+Run `npu-smi info` inside each container before starting vLLM. If it reports
+that the device is already used, check for other containers assigned the same
+NPUs using the [Ascend device-occupancy troubleshooting procedure](https://www.hiascend.com/document/detail/en/ModelZoo/releasedmodel/rmtes/rmtes_00014.html).
+Coordinate with their owners before stopping them; an empty compute-process
+list alone does not establish that a container has released its devices.
+
 ### 4.2 Source Code Installation
 
 If you don't want to use the docker image as above, you can also build all from source:
