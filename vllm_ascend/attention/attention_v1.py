@@ -293,6 +293,7 @@ class AscendMetadata:
     pcp_local_num_input_tokens: int | None = None
     # Resolved by the builder; execution must not infer layout from tensor sizes.
     pcp_partitioned: bool = False
+    interleaved_block_tables: torch.Tensor | None = None
 
 
 class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
@@ -480,6 +481,16 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
             causal=causal,
             model_runner_type=self.model_config.runner_type,
         )
+        spec = getattr(self.vllm_config, "speculative_config", None)
+        if (
+            block_table is not None
+            and spec is not None
+            and spec.method == "dspark"
+            and getattr(spec, "target_model_config", None) is not None
+            and getattr(spec.target_model_config.hf_text_config, "model_type", None) == "qwen3_5_text"
+            and _uses_hnd_kv_cache(self.vllm_config)
+        ):
+            attn_metadata.interleaved_block_tables = block_table * 2
         if common_attn_metadata.pcp_partitioned:
             self._finalize_pcp_metadata(attn_metadata, common_attn_metadata.slot_mapping)
         return attn_metadata
@@ -538,6 +549,7 @@ class FIAParamProvider:
     is_draft_model: bool = False
     is_non_pa: bool = False
     diffusion_causal: bool | None = None
+    interleaved_kv: bool = False
 
     def resolve(self, attn_metadata) -> dict[str, Any]:
         metadata = attn_metadata[self.layer_name]
@@ -548,6 +560,9 @@ class FIAParamProvider:
             "actual_seq_lengths_kv": metadata.seq_lens_list,
             "block_table": None if self.is_non_pa else metadata.block_tables,
         }
+        if self.interleaved_kv:
+            # Draft metadata drops the builder's padding row before replay.
+            params["block_table"] = metadata.interleaved_block_tables[: metadata.block_tables.shape[0]]
         # Replay-time mask choice (cf. PR #17682 review, issue #16889):
         # FULL graphs are captured with the right-aligned causal mask +
         # sparse_mode=3, which must stay valid for every replay shape.
@@ -814,6 +829,11 @@ class AscendAttentionBackendImpl(AttentionImpl):
                 self.sliding_window,
                 _EXTRA_CTX.is_draft_model,
                 is_non_pa=block_table is None,
+                interleaved_kv=(
+                    block_table is not None
+                    and getattr(attn_metadata, "interleaved_block_tables", None) is not None
+                    and key.shape[0] != self.key_cache.shape[0]
+                ),
                 diffusion_causal=attn_metadata.causal if is_diffusion else None,
             ),
         )
@@ -983,6 +1003,21 @@ class AscendAttentionBackendImpl(AttentionImpl):
             key, value, block_size = self._get_kv_cache_view(self.key_cache, self.value_cache)
             block_table = attn_metadata.block_tables
             actual_seq_lengths_kv = attn_metadata.seq_lens_list
+        doubled = getattr(attn_metadata, "interleaved_block_tables", None)
+        if (
+            block_table is not None
+            and doubled is not None
+            and key.ndim == 4
+            and key.shape == value.shape
+            and key.stride() == value.stride()
+            and key.stride(0) == 2 * key[0].numel()
+            and key[0].is_contiguous()
+        ):
+            # FIA requires dense HND pages. Read K0,V0,K1,V1,... at even indices from each base.
+            shape = (2 * key.shape[0] - 1, *key.shape[1:])
+            stride = (key[0].numel(), *key.stride()[1:])
+            key, value = key.as_strided(shape, stride), value.as_strided(shape, stride)
+            block_table = doubled[: block_table.shape[0]]
         return key, value, block_size, block_table, actual_seq_lengths_kv
 
     def forward_fused_infer_attention(
