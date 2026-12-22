@@ -1,0 +1,10 @@
+pr: 26186
+entries:
+  - category: performance
+    text: >-
+      Qwen4Exp reduces tensor-parallel communication during greedy multi-token
+      prediction and prepares sparse attention metadata and PLE token history
+      on Ascend. On Ascend 910_9382 with triton-ascend 3.6.0.post3, large BF16
+      prefill batches can use TLA for the four-stream residual update. Eligible
+      prefill and mixed batches with 3072 to 4096 rows can fuse the update,
+      normalization, projections and gated mixing in a single TLA launch.

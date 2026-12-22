@@ -43,6 +43,7 @@ from vllm.model_executor.parameter import BlockQuantScaleParameter
 from vllm.models.qwen4_exp.amd import model as _upstream_model  # noqa: F401
 from vllm.models.qwen4_exp.amd import qsa as upstream_qsa
 from vllm.platforms import current_platform
+from vllm.triton_utils import HAS_TRITON
 from vllm.utils.torch_utils import (
     LayerNameType,
     _encode_layer_name,
@@ -77,6 +78,7 @@ except ModuleNotFoundError as exc:
 
 from vllm_ascend.ops.triton.linearnorm import split_qkv_rmsnorm_mrope as _qsa_split_prepare  # noqa: F401
 from vllm_ascend.ops.triton.qwen4_exp import gate as _qsa_gate  # noqa: F401
+from vllm_ascend.ops.triton.qwen4_exp import qsa_metadata
 
 try:
     _qsa_compressed_cache = importlib.import_module("vllm_ascend.ops.triton.qwen4_exp.qsa_compressed_cache")
@@ -116,7 +118,7 @@ from .c8_formats import (
     validate_qsa_format_hardware_support,
 )
 from .cache_config import is_qsa_hisparse_enabled
-from .capabilities import use_qsa_hotpath
+from .capabilities import use_fused_step_metadata, use_qsa_hotpath
 from .gbsa import (
     C8_PROBABILITY_QUANT_SCALE,
     GBSA_COMPRESS_RATIO,
@@ -1937,6 +1939,17 @@ def _build_qsa_indexer_metadata(common_attn_metadata: CommonAttentionMetadata, *
             metadata[0][live:].zero_()
             metadata[1][live:].fill_(-1)
         return metadata
+    # Keep the HiSparse guard and its Torch fallback together. Other batches
+    # may use the native builder with positional or named output buffers.
+    owners = buffers[0] if buffers else kwargs.get("token_to_req_buffer")
+    if (
+        not use_triton_indexer
+        and owners is not None
+        and owners.device.type == "npu"
+        and HAS_TRITON
+        and use_fused_step_metadata()
+    ):
+        return qsa_metadata.build_qsa_metadata_ascend(common, *buffers, **kwargs)
     return qsa_indexer._build_qsa_metadata_torch(common, *buffers, **kwargs)
 
 
