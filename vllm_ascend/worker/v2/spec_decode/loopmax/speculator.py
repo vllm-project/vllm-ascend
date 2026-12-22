@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
-"""Single-request LoopMax proposal on top of MRV2's native verification."""
+"""LoopMax proposals on top of MRV2's native target verification."""
 
 import json
 from dataclasses import dataclass, replace
@@ -228,10 +228,11 @@ class LoopMaxSpeculator(BaseSpeculator):
         self.device = device
         self.greedy_draft = vllm_config.speculative_config.draft_sample_method == "greedy"
         self.max_context = vllm_config.model_config.max_model_len
+        self.max_num_reqs = vllm_config.scheduler_config.max_num_seqs
         self.model: RavenForCausalLM | None = None
         self.proposal_rms_ops = None
         self.requests: dict[int, LoopMaxRequest] = {}
-        self.short_draft_req_id: str | None = None
+        self.draft_token_limits: dict[str, int] = {}
         self.offsets = torch.arange(BLOCK_SIZE, device=device)
         self.window_offsets = torch.arange(MAX_DRAFT_TOKENS, device=device)
         self.proposal_graphs: dict[int, LoopMaxProposalGraph] = {}
@@ -335,7 +336,7 @@ class LoopMaxSpeculator(BaseSpeculator):
         expect_refill=False,
     ):
         if first_block_only:
-            self.short_draft_req_id = req_id
+            self.draft_token_limits[req_id] = BLOCK_SIZE - 1
             graphs = self.nucleus_first_block_graphs
             proposal_kind = "sampled nucleus "
         elif nucleus:
@@ -361,7 +362,7 @@ class LoopMaxSpeculator(BaseSpeculator):
                             anchor, prefix_length, pages, stops, *sampling_inputs, expect_refill=expect_refill
                         )
                         if not refilled:
-                            self.short_draft_req_id = req_id
+                            self.draft_token_limits[req_id] = BLOCK_SIZE - 1
                         return tokens
                     return graph.replay(anchor, prefix_length, pages, stops, *sampling_inputs)
         if first_block_only:
@@ -372,7 +373,7 @@ class LoopMaxSpeculator(BaseSpeculator):
             )
             if bool(extend):
                 return self._refill_nucleus_window(prefix_length, pages, *refill_inputs)
-            self.short_draft_req_id = req_id
+            self.draft_token_limits[req_id] = BLOCK_SIZE - 1
             return first
         if sampling_inputs:
             return self._sampled_window(anchor, prefix_length, pages, stops, *sampling_inputs)
@@ -381,7 +382,7 @@ class LoopMaxSpeculator(BaseSpeculator):
     def reset_state(self) -> None:
         self.requests.clear()
         self.draft_logits = None
-        self.short_draft_req_id = None
+        self.draft_token_limits.clear()
 
     def update_max_model_len(self, max_model_len: int) -> None:
         if self.max_context != max_model_len:
@@ -423,6 +424,8 @@ class LoopMaxSpeculator(BaseSpeculator):
 
     def on_requests_finished(self, finished_req_ids: set[str]) -> None:
         self.requests = {i: request for i, request in self.requests.items() if request.req_id not in finished_req_ids}
+        for req_id in finished_req_ids:
+            self.draft_token_limits.pop(req_id, None)
 
     def _run_blocks(
         self,
@@ -665,15 +668,15 @@ class LoopMaxSpeculator(BaseSpeculator):
         request = self.requests.get(int(input_batch.idx_mapping_np[0]))
         return request is not None and request.stops is not None
 
-    def _pages(self, input_batch: "InputBatch", attn_metadata) -> tuple[torch.Tensor, int]:
+    def _pages(self, input_batch: "InputBatch", attn_metadata, row: int) -> torch.Tensor:
         assert self.model is not None
         layer = self.model.cache_layers[0]
         page_size = layer.kv_cache[0].shape[1]
         # The host upper bound is computed by MRV2 before the device rejection
         # count is known. The actual prefix is masked by its device length.
-        prefix_upper = int(input_batch.seq_lens_cpu_upper_bound[0])
-        pages = attn_metadata[layer.layer_name].block_tables[0, : (prefix_upper + page_size - 1) // page_size].long()
-        return pages, page_size
+        prefix_upper = int(input_batch.seq_lens_cpu_upper_bound[row])
+        page_count = (prefix_upper + page_size - 1) // page_size
+        return attn_metadata[layer.layer_name].block_tables[row, :page_count].long()
 
     def _single_token_logits(
         self,
@@ -760,53 +763,86 @@ class LoopMaxSpeculator(BaseSpeculator):
         is_profile: bool = False,
         num_speculative_tokens: int | None = None,
     ) -> torch.Tensor:
-        self.short_draft_req_id = None
         if dummy_run or is_profile or not num_speculative_tokens:
             return self.window_offsets.new_full((input_batch.num_reqs, MAX_DRAFT_TOKENS), -1)
-        self.draft_logits = None
-        assert self.model is not None and input_batch.num_reqs == 1
-        slot = int(input_batch.idx_mapping_np[0])
-        request = self.requests.get(slot)
-        if request is None or request.stops is None:
-            return self.window_offsets.new_full((1, MAX_DRAFT_TOKENS), -1)
-        computed = input_batch.num_computed_prefill_tokens_np[0]
-        if computed + input_batch.num_scheduled_tokens[0] < input_batch.prefill_len_np[0]:
-            # There is no sampled anchor until the final prefill chunk.
-            return self.window_offsets.new_full((1, MAX_DRAFT_TOKENS), -1)
-        if request.token_limit is not None:
-            # In the synchronous single-request runner, these CPU counters
-            # describe the committed sequence plus this step's incoming drafts.
-            committed_tokens = (
-                input_batch.num_computed_tokens_np[0]
-                + input_batch.num_scheduled_tokens[0]
-                - input_batch.num_draft_tokens
+        assert self.model is not None
+        # Draft distributions and logical widths survive scheduler steps
+        # that skip their request.
+        self.draft_logits = self._sampling_cache if self.max_num_reqs > 1 else None
+        if input_batch.num_reqs == 1:
+            tokens = self._propose_request(
+                input_batch, attn_metadata, 0, num_sampled, num_rejected, last_sampled, temperature, seeds
             )
-            remaining = request.token_limit - committed_tokens
-            if remaining <= 1 or (remaining <= input_batch.num_draft_tokens + 1 and int(num_sampled[0]) >= remaining):
-                # Only an uncertain terminal step needs the sampled count.
-                return self.window_offsets.new_full((1, MAX_DRAFT_TOKENS), -1)
+            if tokens is not None:
+                return tokens.unsqueeze(0)
+            return self.window_offsets.new_full((1, MAX_DRAFT_TOKENS), -1)
+
+        result = self.window_offsets.new_empty((input_batch.num_reqs, MAX_DRAFT_TOKENS))
+        for row in range(input_batch.num_reqs):
+            tokens = self._propose_request(
+                input_batch, attn_metadata, row, num_sampled, num_rejected, last_sampled, temperature, seeds
+            )
+            if tokens is None:
+                result[row].fill_(-1)
+            else:
+                # Consume the proposal before another request replays the
+                # graph and overwrites its scratch buffers.
+                result[row].copy_(tokens)
+        return result
+
+    def _propose_request(
+        self, input_batch: "InputBatch", attn_metadata, row, num_sampled, num_rejected, last_sampled, temperature, seeds
+    ) -> torch.Tensor | None:
+        req_id = input_batch.req_ids[row]
+        slot = int(input_batch.idx_mapping_np[row])
+        request = self.requests.get(slot)
+        self.draft_token_limits[req_id] = 0
+        if request is None or request.stops is None:
+            return None
+        scheduled = int(input_batch.num_scheduled_tokens[row])
+        computed = int(input_batch.num_computed_prefill_tokens_np[row])
+        if computed + scheduled < input_batch.prefill_len_np[row]:
+            # There is no sampled anchor until the final prefill chunk.
+            return None
+        draft_counts = input_batch.num_draft_tokens_per_req
+        drafts = int(draft_counts[row]) if draft_counts is not None else 0
+        if request.token_limit is not None:
+            committed = int(input_batch.num_computed_tokens_np[row]) + scheduled - drafts
+            remaining = request.token_limit - committed
+            if remaining <= 1 or (remaining <= drafts + 1 and int(num_sampled[row]) >= remaining):
+                # Only an uncertain terminal step needs the device sampled count.
+                return None
+        self.draft_token_limits.pop(req_id)
         stops = torch.tensor(request.stops, dtype=torch.long, device=self.device)
-        prefix_length = input_batch.seq_lens[0] - num_rejected[0]
-        anchor = last_sampled[input_batch.idx_mapping].reshape(-1).long().clamp_min(0)
-        pages, _ = self._pages(input_batch, attn_metadata)
+        prefix_length = input_batch.seq_lens[row] - num_rejected[row]
+        anchor = last_sampled[slot].reshape(1).long().clamp_min(0)
+        pages = self._pages(input_batch, attn_metadata, row)
         if request.sampled and not self.greedy_draft and request.top_p >= 1.0:
-            result, logits = self._propose_window(anchor, prefix_length, pages, stops, temperature, seeds)
+            tokens, logits = self._propose_window(
+                anchor, prefix_length, pages, stops, temperature[slot : slot + 1], seeds[slot : slot + 1]
+            )
             if self._sampling_cache is None:
                 self._sampling_cache = DraftLogitsCache(
-                    1, MAX_DRAFT_TOKENS, logits.shape[-1], dtype=logits.dtype, fill=0.0, device=self.device
+                    self.max_num_reqs,
+                    MAX_DRAFT_TOKENS,
+                    logits.shape[-1],
+                    dtype=logits.dtype,
+                    fill=0.0,
+                    device=self.device,
                 )
             self._sampling_cache.values[slot].copy_(logits)
             self.draft_logits = self._sampling_cache
         else:
             nucleus = request.sampled and not self.greedy_draft
-            sampling_inputs = (temperature, seeds, temperature.new_full((1,), request.top_p)) if nucleus else ()
-            # The shallow pass only helps decide a refill. Probe it again once a
-            # prior draft reached the extension threshold in full-depth verification.
-            # num_sampled includes the target's correction or bonus token.
-            first_block_only = nucleus and input_batch.num_draft_tokens > 0 and int(num_sampled[0]) <= MIN_MATCH
-            # A previously extended window can keep both graph launches
-            # asynchronous. Short windows still skip unused refill work.
-            result = self._propose_window(
+            sampling_inputs = (
+                (temperature[slot : slot + 1], seeds[slot : slot + 1], temperature.new_full((1,), request.top_p))
+                if nucleus
+                else ()
+            )
+            # Shallow verification only helps decide a refill. Probe again
+            # once this request's last draft reached the extension threshold.
+            first_block_only = nucleus and drafts > 0 and int(num_sampled[row]) <= MIN_MATCH
+            tokens = self._propose_window(
                 anchor,
                 prefix_length,
                 pages,
@@ -815,6 +851,6 @@ class LoopMaxSpeculator(BaseSpeculator):
                 nucleus=nucleus,
                 first_block_only=first_block_only,
                 req_id=request.req_id,
-                expect_refill=input_batch.num_draft_tokens > BLOCK_SIZE - 1,
+                expect_refill=drafts > BLOCK_SIZE - 1,
             )
-        return torch.where(num_sampled.reshape(-1, 1) > 0, result.unsqueeze(0), -1)
+        return torch.where(num_sampled[row] > 0, tokens, -1)

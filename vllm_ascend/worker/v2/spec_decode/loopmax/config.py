@@ -56,8 +56,10 @@ def validate_loopmax_runner(config: VllmConfig) -> None:
     if config.parallel_config.world_size != 1 or config.parallel_config.data_parallel_size != 1:
         raise ValueError("LoopMax requires a single NPU")
     scheduler = config.scheduler_config
-    if scheduler.max_num_seqs != 1 or scheduler.async_scheduling:
-        raise ValueError("LoopMax requires --max-num-seqs 1 and --no-async-scheduling")
+    if scheduler.async_scheduling:
+        raise ValueError("LoopMax requires --no-async-scheduling")
+    if scheduler.max_num_seqs > 1 and not use_batch_invariant_verification():
+        raise ValueError("Multi-request LoopMax requires AscendC batch-invariant verification")
     if not config.model_config.enforce_eager and config.compilation_config.cudagraph_mode not in (
         CUDAGraphMode.NONE,
         CUDAGraphMode.FULL_DECODE_ONLY,

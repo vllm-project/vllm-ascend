@@ -1828,12 +1828,12 @@ def test_sample_tokens_leaves_draft_broadcast_to_upstream():
     runner.pp_handler.broadcast_drafts.assert_not_called()
 
 
-def test_take_draft_token_ids_shortens_only_the_refill_free_request():
+def test_take_draft_token_ids_applies_each_request_limit():
     runner = _make_runner()
-    runner.speculator = SimpleNamespace(short_draft_req_id="short")
-    draft_ids = SimpleNamespace(req_ids=["short", "other"], draft_token_ids=[[-1] * 31, [-1] * 31])
+    runner.speculator = SimpleNamespace(draft_token_limits={"short": 15, "prefill": 0})
+    draft_ids = SimpleNamespace(req_ids=["short", "other", "prefill"], draft_token_ids=[[-1] * 31 for _ in range(3)])
     with patch.object(GPUModelRunner, "take_draft_token_ids", return_value=draft_ids):
-        assert runner.take_draft_token_ids().draft_token_ids == [[-1] * 15, [-1] * 31]
+        assert runner.take_draft_token_ids().draft_token_ids == [[-1] * 15, [-1] * 31, []]
 
 
 @pytest.mark.parametrize("a5", [False, True])
