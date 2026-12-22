@@ -32,6 +32,25 @@ outputs for every supported token count, including one token.
 Separate projections, interleaved layouts and unsupported metadata retain their
 existing preparation. Qwen4Exp explicitly opts into the packed launcher.
 
+## Packed Qwen4Exp with prefill context parallelism
+
+For an eager, unpadded PCP prefill with DCP size one, the input projections
+can operate on rows in PCP rank order. For each logical token `t`, the packed
+kernel reads QKV, B and A from row `restore_idx[t]`. The recurrent core still
+processes tokens in sequence order. Z stays a view of the rank-ordered input.
+When writing row `r`, gated RMSNorm pairs `X[scatter_idx[r]]` with `Z[r]`,
+where `restore_idx[scatter_idx[r]] == r`.
+
+For example, PCP4 can gather eight tokens in order `[0,7,1,6,2,5,3,4]`.
+The restore indices are `[0,2,4,6,7,5,3,1]`. With TP1, PCP reduce-scatter
+returns rows `[0,7]` to rank zero. With TP enabled, the existing combined
+group can reduce and scatter across PCP and TP together. Without that group,
+the projection or decoder still performs the usual TP reduction.
+
+The builder excludes batches with padding, replicated rows, decode or
+speculative tokens. These batches keep the existing masked gather path.
+PCP warmup registers both packed preparation signatures.
+
 ## Parameters
 
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |
@@ -42,6 +61,7 @@ existing preparation. Qwen4Exp explicitly opts into the packed launcher.
 | num_v_heads | Attribute | Local V heads H (shared FLA accepts at most 1024) | Positive integer | Scalar |
 | head_v_dim | Attribute | V head dimension D | Positive integer | Scalar |
 | core_attn_out | Input/output (optional, Qwen4Exp only) | Caller-owned core buffer, shape `[T,H,D]` | QKVZ dtype | Contiguous; on the input device |
+| restore_idx | Input (optional, Qwen4Exp only) | Logical token to PCP source row, shape `[T]` | Int64 | Contiguous on the projection device |
 | mixed_qkv | Output | Dense QKV `[T,Q]` | QKVZ dtype | Contiguous |
 | z | Output | Z suffix `[T,H,D]`, aliases QKVZ | QKVZ dtype | View |
 | b, a | Output | Dense B and A, each `[T,H]` | BA dtype | Contiguous |

@@ -3026,3 +3026,41 @@ def test_spec_padding_keeps_existing_token_limit() -> None:
     builder.decode_cudagraph_max_bs = 4
     assert builder._can_pad_spec_decode(4, 4)
     assert not builder._can_pad_spec_decode(4, 16)
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["tp1", "tp2_multi", "pcp_pad", "tp_pad", "dcp", "graph", "decode", "spec", "dummy", "mismatch", "no_context"],
+)
+def test_pcp_fused_permutation_requires_complete_prefill_rows(case):
+    config = _make_vllm_config(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY if case == "graph" else CUDAGraphMode.NONE)
+    config.model_config.enforce_eager = case != "graph"
+    config.parallel_config.prefill_context_parallel_size = 4
+    config.parallel_config.tensor_parallel_size = 2 if case in ("tp2_multi", "tp_pad") else 1
+    config.parallel_config.decode_context_parallel_size = 4 if case == "dcp" else 1
+    spec = MambaSpec(block_size=16, shapes=((1,), (1,)), dtypes=(torch.float32,))
+    with patch("vllm_ascend.ops.recurrent_pcp.get_pcp_group", return_value=SimpleNamespace(rank_in_group=3)):
+        builder = ascend_gdn_attn_builder.AscendGDNPCPMetadataBuilder(spec, ["layer0"], config, torch.device("cpu"))
+
+    rows = torch.tensor([[0, 7], [1, 6], [2, 5], [3, 4]])
+    if case == "tp2_multi":
+        rows = torch.cat((rows, rows + 8), dim=1)
+    elif case == "tp_pad":
+        rows = torch.arange(4).view(4, 1)
+    # With seven tokens only rank 0 has padding. Rank 3 must still decline the optimization.
+    tokens = rows.numel() - int(case == "pcp_pad")
+    requests = 2 if case == "tp2_multi" else 1
+    context = SimpleNamespace(
+        global_batch=SimpleNamespace(num_tokens=tokens, num_reqs=requests),
+        local_num_tokens=rows.shape[1],
+        local_token_indices=None if case == "dummy" else rows[3],
+        hidden_restore_idx=rows.flatten().argsort()[:tokens],
+    )
+    metadata = SimpleNamespace(
+        num_actual_tokens=tokens - int(case == "mismatch"),
+        num_prefills=requests,
+        num_decodes=int(case == "decode"),
+        num_spec_decodes=int(case == "spec"),
+    )
+    result = builder._attach_pcp(metadata, None if case == "no_context" else context)
+    assert result.pcp_fused_permutation is (case in ("tp1", "tp2_multi"))

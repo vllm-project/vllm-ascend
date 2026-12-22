@@ -227,12 +227,74 @@ def test_head_sharded_gdn_projects_global_tokens_and_returns_local_rows():
     torch.testing.assert_close(output, result)
 
 
+@pytest.mark.parametrize(("tp_size", "reduce_results"), [(1, True), (2, True), (2, False)])
+def test_packed_pcp4_prefill_routes_rows_without_separate_permutations(tp_size, reduce_results, monkeypatch):
+    logical = torch.arange(1, 65, dtype=torch.float32).view(8, 8)
+    scatter = torch.tensor([0, 7, 1, 6, 2, 5, 3, 4])
+    gathered = logical[scatter]
+    metadata = SimpleNamespace(
+        pcp_fused_permutation=True,
+        pcp_local_idx=torch.empty(2, dtype=torch.long),
+        pcp_restore_idx=scatter.argsort(),
+        pcp_scatter_idx=scatter,
+        pcp_scatter_mask=torch.ones(8, dtype=torch.bool),
+    )
+
+    def packed_norm_scatter(qkvz, ba, _core, out, indices, mask, _prefix, _prefill, restore):
+        # An order-sensitive recurrence, followed by a gate in physical row order.
+        torch.testing.assert_close(qkvz, gathered)
+        torch.testing.assert_close(ba[restore], logical[:, :2])
+        assert mask.all()
+        x = qkvz[restore, :2].cumsum(dim=0)
+        out.copy_((x[indices] * qkvz[:, -2:]).reshape_as(out))
+
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    monkeypatch.setattr(torch.ops.vllm, "qwen_gdn_packed_attention_core_norm_scatter_with_output", packed_norm_scatter)
+    monkeypatch.setattr(torch.ops.vllm, "pcp_gather_tokens", Mock(side_effect=AssertionError))
+    monkeypatch.setattr(torch.ops.vllm, "pcp_scatter_tokens", Mock(side_effect=AssertionError))
+    model = _GDNForwardWrapper()
+    del model.in_proj_qkv
+    model.in_proj_qkvz = _Linear(8)
+    model.gqa_interleaved_layout = False
+    model.use_packed_gdn = True
+    model.num_v_heads = model.tp_size = 4 * tp_size
+    projection = HeadParallelRowLinear.__new__(HeadParallelRowLinear)
+    nn.Module.__init__(projection)
+    projection.input_is_parallel = projection.return_bias = True
+    projection.skip_bias_add = False
+    projection.bias = projection.head_parallel_group = None
+    projection.reduce_results = reduce_results
+    projection.quant_method = SimpleNamespace(apply=lambda _layer, value, _bias: value)
+    model.out_proj = projection
+    context = ForwardContext(no_compile_layers={}, attn_metadata={model.prefix: metadata}, slot_mapping={})
+    reference = logical[:, :2].cumsum(dim=0) * logical[:, -2:] * 4
+    if reduce_results:
+        reference *= tp_size
+    for rank in range(4):
+        rows = slice(2 * rank, 2 * rank + 2)
+        projection.tp_rank = rank
+        projection.pcp_group = SimpleNamespace(
+            world_size=4,
+            device_communicator=None,
+            all_gather=Mock(return_value=gathered),
+            reduce_scatter=Mock(side_effect=lambda x, dim, rows=rows: x[rows] * 4),
+        )
+        projection.tp_group = SimpleNamespace(world_size=tp_size, all_reduce=Mock(side_effect=lambda x: x * tp_size))
+        with override_forward_context(context):
+            result = model(gathered[rows])
+        torch.testing.assert_close(result, reference[scatter[rows]])
+        projection.pcp_group.all_gather.assert_called_once()
+        projection.pcp_group.reduce_scatter.assert_called_once()
+        assert projection.tp_group.all_reduce.call_count == int(reduce_results and tp_size > 1)
+
+
 @pytest.mark.parametrize(
     ("local_tokens", "pcp_padding"),
     [
         pytest.param(3, 0, id="three-real-tokens-per-pcp-rank"),
         pytest.param(3, 1, id="three-slots-with-pcp-padding"),
         pytest.param(4, 1, id="four-aligned-slots"),
+        pytest.param(4, 0, id="unpadded-fused-permutation"),
     ],
 )
 @pytest.mark.parametrize("device", [AscendDeviceType.A2, AscendDeviceType.A3])
@@ -257,7 +319,9 @@ def test_qwen4_decoder_scatter_matches_pcp_and_tp_token_ownership(local_tokens, 
     def packed_core(qkvz, _ba, out, *_):
         out.copy_(qkvz[:, :2].reshape_as(out))
 
-    def packed_norm_scatter(qkvz, _ba, _out, scatter_out, indices, mask, *_):
+    def packed_norm_scatter(qkvz, _ba, _out, scatter_out, indices, mask, _prefix, _prefill, restore_idx=None):
+        if restore_idx is not None:
+            qkvz = qkvz[restore_idx]
         scatter_out.copy_(masked_select(qkvz[:, :2], indices, mask).reshape_as(scatter_out))
 
     monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
@@ -295,12 +359,14 @@ def test_qwen4_decoder_scatter_matches_pcp_and_tp_token_ownership(local_tokens, 
                 local_token_indices=indices,
             ),
         )
+        metadata.pcp_fused_permutation = local_tokens == 4 and pcp_padding == 0
         expected_local = torch.zeros(2 * shard_size, 2)
         expected_local[: indices.numel()] = (4 * (indices.float() + 1))[:, None]
         for tp_rank in range(2):
             group_rank = pcp_rank * 2 + tp_rank
             pcp = SimpleNamespace(
                 world_size=2,
+                device_communicator=None,
                 all_gather=Mock(return_value=gathered),
                 all_reduce=Mock(side_effect=lambda value: value * 2),
             )

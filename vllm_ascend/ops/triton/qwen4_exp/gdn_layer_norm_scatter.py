@@ -36,6 +36,7 @@ def _gdn_layer_norm_scatter_kernel(
     BLOCK_H: tl.constexpr,
     BLOCK_N: tl.constexpr,
     ACTIVATION: tl.constexpr,
+    Z_IN_SCATTER_ORDER: tl.constexpr,
 ):
     """Apply gated RMSNorm while writing PCP scatter-ordered token rows."""
     dst_token = tl.program_id(0)
@@ -45,8 +46,10 @@ def _gdn_layer_norm_scatter_kernel(
     src_token = tl.load(indices + dst_token)
     value_mask = token_valid & (head[:, None] < HEADS) & (cols[None, :] < N)
 
+    # A rank-ordered packed projection already stores each gate at its destination.
+    z_token = dst_token if Z_IN_SCATTER_ORDER else src_token
     x_ptrs = X + src_token[:, None] * stride_x_token + head[:, None] * stride_x_head + cols[None, :]
-    z_ptrs = Z + src_token[:, None] * stride_z_token + head[:, None] * stride_z_head + cols[None, :]
+    z_ptrs = Z + z_token[:, None] * stride_z_token + head[:, None] * stride_z_head + cols[None, :]
     x = tl.load(x_ptrs, mask=value_mask, other=0.0).to(tl.float32)
     z = tl.load(z_ptrs, mask=value_mask, other=0.0).to(tl.float32)
     w = tl.load(W + cols, mask=cols < N, other=0.0).to(tl.float32)
@@ -76,14 +79,17 @@ def gdn_layer_norm_scatter_npu(
     *,
     activation: str = "swish",
     out: torch.Tensor | None = None,
+    z_in_scatter_order: bool = False,
 ) -> torch.Tensor:
-    """Fused GDN gated RMSNorm and logical-to-PCP row permutation."""
+    """Scatter logical X rows and gate them with logical or already rank-ordered Z."""
     if x.ndim != 3 or z.ndim != 3:
         raise ValueError("GDN norm-scatter expects [tokens, heads, dim] inputs")
     if x.shape[1:] != z.shape[1:]:
         raise ValueError("GDN norm-scatter input and gate head shapes must match")
     if indices.ndim != 1 or valid.ndim != 1 or indices.shape != valid.shape:
         raise ValueError("GDN norm-scatter metadata must be equal-length vectors")
+    if z_in_scatter_order and (z.shape[0] != indices.numel() or x.shape[0] != indices.numel()):
+        raise ValueError("Rank-ordered gates require unpadded GDN scatter rows")
     if x.stride(-1) != 1 or z.stride(-1) != 1:
         raise ValueError("GDN norm-scatter feature dimensions must be contiguous")
     if weight.shape != (x.shape[-1],) or weight.stride(-1) != 1:
@@ -116,5 +122,6 @@ def gdn_layer_norm_scatter_npu(
         BLOCK_H=triton.next_power_of_2(x.shape[1]),
         BLOCK_N=triton.next_power_of_2(x.shape[-1]),
         ACTIVATION=_activation_id(activation),
+        Z_IN_SCATTER_ORDER=z_in_scatter_order,
     )
     return out

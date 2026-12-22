@@ -74,6 +74,38 @@ def test_fused_gdn_prepare(num_tokens, qkv_width, num_v_heads, dtype, strided):
         assert core_attn_out is supplied_out
 
 
+@pytest.mark.parametrize(
+    "rank_rows",
+    [
+        pytest.param([0, 7, 1, 6, 2, 5, 3, 4], id="pcp4"),
+        pytest.param([0, 3, 4, 5, 10, 11, 1, 2, 6, 7, 8, 9], id="pcp2-requests-4-and-8"),
+    ],
+)
+def test_pcp_prepare_and_norm_scatter_preserve_gate_rows(rank_rows):
+    torch.manual_seed(2)
+    tokens, width, heads, dim = len(rank_rows), 5120, 24, 128
+    order = torch.tensor(rank_rows, device="cpu")
+    scatter = order.to("npu")
+    restore = order.argsort().to("npu")
+    valid = torch.ones(tokens, dtype=torch.bool, device="npu")
+    qkvz = torch.randn(tokens, width + heads * dim, dtype=torch.bfloat16, device="npu")
+    ba = torch.randn(tokens, 2 * heads, device="npu")
+    packed = qkvz[scatter]
+    qkv, z, b, a, _ = fused_gdn_prepare(packed, ba[scatter], width, heads, dim, restore_idx=restore)
+    torch.testing.assert_close(qkv, qkvz[:, :width], rtol=0, atol=0)
+    torch.testing.assert_close(b, ba[:, :heads], rtol=0, atol=0)
+    torch.testing.assert_close(a, ba[:, heads:], rtol=0, atol=0)
+    assert z.data_ptr() == packed[:, width:].data_ptr()
+
+    # Recurrence consumes logical rows. Its gate still aliases the rank-ordered projection.
+    x = torch.randn(tokens, heads, dim, dtype=qkvz.dtype, device="npu")
+    weight = torch.randn(dim, dtype=qkvz.dtype, device="npu")
+    logical_z = qkvz[:, width:].reshape_as(z)
+    expected = gdn_layer_norm_scatter_npu(x, logical_z, weight, 1e-6, scatter, valid)
+    actual = gdn_layer_norm_scatter_npu(x, z, weight, 1e-6, scatter, valid, z_in_scatter_order=True)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("dtype,tol", [(torch.float16, 2**-9), (torch.bfloat16, 2**-6)])
 @pytest.mark.parametrize("activation", ["swish", "sigmoid"])
 def test_gdn_layer_norm_scatter(dtype, tol, activation):
