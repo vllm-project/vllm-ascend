@@ -142,17 +142,8 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         pair79: bool = False,
     ) -> None:
         if pair79:
-            if (
-                not cpu_offload
-                or dummy
-                or dp_shared_memory
-                or deep_ep_offload
-                or local_vmm
-                or remote_reader is not None
-                or shared_pool_endpoint
-                or offload_pool is not None
-            ):
-                raise ValueError("pair79 requires a private registered host table and a real checkpoint")
+            if not cpu_offload or dp_shared_memory or shared_pool_endpoint or offload_pool is not None:
+                raise ValueError("pair79 requires a private registered host table")
             if dim != 256 or block_size != 32 or storage_dtype != torch.int8:
                 raise ValueError("pair79 requires INT8 rows of width 256 with group size 32")
             self._pair79 = True
@@ -301,9 +292,6 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         weight, scales = self._allocate_pair79() if pair79 else self._allocate_weights()
         try:
             self.weight = nn.Parameter(weight, requires_grad=False)
-            if pair79:
-                # Private pages can contain stale data before the first checkpoint load.
-                weight.zero_()
             self.weight_scale_inv = nn.Parameter(scales, requires_grad=False) if scales is not None else None
             for param in (self.weight, self.weight_scale_inv):
                 if param is None:

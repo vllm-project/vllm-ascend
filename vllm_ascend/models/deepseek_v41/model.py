@@ -1617,10 +1617,6 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
             if self.engram_layout is not None:
                 # Head buckets use TP x DP x PCP when sharded, or TP alone when host
                 # storage is shared across local DP x PCP replicas.
-                # Fail on an unreadable checkpoint before the first table exists:
-                # the allocation below is per-rank 24-51 GiB, and discovering a
-                # missing index/key during weight iteration would mean paying for
-                # it first.  `dummy` reads no checkpoint at all.
                 # Use the same head ranges for preflight and allocation. The
                 # configured embedding count may include unused padding.
                 local_heads = {
@@ -1629,6 +1625,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                     if layer_id in self.local_engram_layer_ids
                 }
                 is_dummy_load = vllm_config.load_config.load_format == "dummy"
+                # Fail before allocating any tables. Dummy loads have no checkpoint.
                 if not is_dummy_load:
                     pair79_rows = (
                         {layer: sum(heads) for layer, heads in local_heads.items()} if self.engram_pair79 else None
@@ -1644,15 +1641,15 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                 for layer_id in self.local_engram_layer_ids:
                     if self.engram_pair79:
                         # Preflight already checked every local INT8 header.
-                        storage_dtype = torch.int8
-                    elif not is_dummy_load:
+                        storage_dtypes[layer_id] = torch.int8
+                        continue
+                    storage_dtype = torch.bfloat16 if vllm_config.quant_config is None else torch.int8
+                    if not is_dummy_load:
                         storage_dtype = engram_storage_dtype(self.engram_weight_root, layer_id)
                         if storage_dtype == torch.float8_e4m3fn and not native_mxfp8:
                             storage_dtype = torch.int8
-                    elif vllm_config.quant_config is None:
-                        storage_dtype = torch.bfloat16
-                    else:
-                        storage_dtype = torch.float8_e4m3fn if native_mxfp8 else torch.int8
+                    elif native_mxfp8 and vllm_config.quant_config is not None:
+                        storage_dtype = torch.float8_e4m3fn
                     storage_dtypes[layer_id] = storage_dtype
                 if offload_config is not None:
                     if len(set(storage_dtypes.values())) != 1:
@@ -2869,10 +2866,6 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
             # path; release all of that group's preallocated tables together.
             _rollback_local_engram_tables(self, load_error)
             raise
-        if self.model.engram_pair79:
-            # Upstream can skip missing-parameter checks for quantized models.
-            for layer in self.model.local_engram_layer_ids:
-                self.model.layers[layer].engram.embed_tokens.process_weights_after_loading()
         return loaded
 
     def set_moe_parameters(self):
@@ -2976,10 +2969,10 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
                 name = name.replace("model.head.", "lm_head.")
             if "model.lm_head." in name:
                 name = name.replace("model.lm_head.", "lm_head.")
-            # A packed weight callback streams both tensors from the same index.
-            if self.model.engram_pair79 and name.endswith((".engram.embed.scale", ".engram.embed.weight_scale_inv")):
-                continue
             if name.endswith(".engram.embed.scale"):
+                if self.model.engram_pair79:
+                    # The packed weight callback streams both tensors from the same index.
+                    continue
                 name = name.removesuffix(".scale") + ".weight_scale_inv"
             if "embed." in name and "embed_token." not in name:
                 name = name.replace("embed.", "embed_tokens.")

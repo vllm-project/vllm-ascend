@@ -2810,7 +2810,7 @@ class TestEngramSharedMemoryDefaults(TestBase):
     def test_private_engram_loading_strategies(self, _profile):
         import vllm_ascend.patch.platform.patch_engram_config  # noqa: F401
 
-        for encoding, strategy in (("pair79", None), ("pair79", "lazy"), ("plain", "eager")):
+        for encoding, strategy in (("pair79", None), ("pair79", "lazy"), (None, "eager")):
             with self.subTest(encoding=encoding, strategy=strategy):
                 config = VllmConfig(device_config=DeviceConfig(device="cpu"))
                 assert isinstance(config.model_config, SimpleNamespace)
@@ -2818,11 +2818,12 @@ class TestEngramSharedMemoryDefaults(TestBase):
                 config.model_config.hf_text_config.engram_layer_ids = [1]
                 config.model_config.enable_sleep_mode = False
                 config.load_config.safetensors_load_strategy = strategy
-                config.additional_config = {"engram_config": {"host_encoding": encoding, "cpu_offload": True}}
+                options = {"host_encoding": encoding} if encoding else {}
+                config.additional_config = {"engram_config": {"cpu_offload": True, **options}}
                 config._resolve_and_verify_engram_config()
                 ascend = AscendConfig(sparse_kv_offload_config=SparseKVOffloadConfig(), **config.additional_config)
                 ascend.derive_and_validate(config)
-                self.assertEqual(ascend.engram_host_encoding, encoding)
+                self.assertEqual(ascend.engram_host_encoding, encoding or "plain")
                 assert config.engram_config is not None
                 self.assertIs(config.engram_config.dp_shared_memory, False)
                 self.assertEqual(config.load_config.safetensors_load_strategy, strategy)

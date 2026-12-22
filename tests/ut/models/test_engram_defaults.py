@@ -259,18 +259,19 @@ def test_unified_engram_is_resolved_before_upstream_defaults(cpu_offload):
 
 
 @pytest.mark.parametrize(
-    "options,message",
+    "additional,message",
     [
-        ({"unknown": True}, "unexpected_keyword_argument"),
-        ({"host_encoding": "int6"}, "pair79"),
-        ({"embedded_pool": {}}, "Field required"),
-        ({"standalone_pool": {"endpoints": []}}, "must not be empty"),
-        ({"standalone_pool": {"endpoints": ["owner:0"]}}, "host:port"),
-        ({"standalone_pool": {"endpoints": ["owner:1"], "timeout_seconds": 0}}, "must be positive"),
+        ({"engram_config": {"unknown": True}}, "unexpected_keyword_argument"),
+        ({"engram_config": {"host_encoding": "int6"}}, "pair79"),
+        ({"engram_config": {"host_encoding": "plain"}, "engram_host_encoding": "pair79"}, "Conflicting"),
+        ({"engram_config": {"embedded_pool": {}}}, "Field required"),
+        ({"engram_config": {"standalone_pool": {"endpoints": []}}}, "must not be empty"),
+        ({"engram_config": {"standalone_pool": {"endpoints": ["owner:0"]}}}, "host:port"),
+        ({"engram_config": {"standalone_pool": {"endpoints": ["owner:1"], "timeout_seconds": 0}}}, "must be positive"),
     ],
 )
-def test_unified_engram_rejects_invalid_inputs(options, message):
-    vc = SimpleNamespace(additional_config={"engram_config": options}, engram_config=None)
+def test_unified_engram_rejects_invalid_inputs(additional, message):
+    vc = SimpleNamespace(additional_config=additional, engram_config=None)
     with pytest.raises(ValueError, match=message):
         normalize_engram_config(vc)
 
@@ -325,22 +326,6 @@ def test_unified_engram_rejects_multiple_pools(pools):
         additional["shared_engram"] = {"backend": "a3", "endpoint": "owner:29500"}
     vc = SimpleNamespace(additional_config=additional, engram_config=None)
     with pytest.raises(ValueError, match="only one shared pool"):
-        normalize_engram_config(vc)
-
-
-def test_pair79_unified_config_is_opt_in():
-    assert AscendConfig(sparse_kv_offload_config=SimpleNamespace(enabled=False)).engram_host_encoding == "plain"
-    vc = SimpleNamespace(
-        additional_config={"engram_config": {"cpu_offload": True, "host_encoding": "pair79"}},
-        engram_config=None,
-    )
-    normalize_engram_config(vc)
-    assert vc.engram_config.cpu_offload
-    assert vc.additional_config == {"engram_host_encoding": "pair79"}
-
-    # Do not silently enable compression when the caller explicitly requested plain.
-    vc.additional_config["engram_config"] = {"host_encoding": "plain"}
-    with pytest.raises(ValueError, match="host_encoding"):
         normalize_engram_config(vc)
 
 

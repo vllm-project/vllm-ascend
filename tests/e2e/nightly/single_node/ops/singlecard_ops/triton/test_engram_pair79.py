@@ -96,9 +96,10 @@ def pair79_config(tmp_path, monkeypatch):
         yield vc
 
 
-def test_pair79_checkpoint_to_lookup(tmp_path, pair79_config):
+@pytest.mark.parametrize("omit_weight", [False, True])
+def test_pair79_checkpoint_to_lookup(tmp_path, pair79_config, omit_weight):
     """Load the two shards through the V4.1 model and read the registered table on A2."""
-    from vllm.model_executor.model_loader.weight_utils import safetensors_weights_iterator
+    from vllm.model_executor.model_loader.weight_utils import finalize_model_weights, safetensors_weights_iterator
 
     from vllm_ascend.models.deepseek_v41 import model
 
@@ -115,11 +116,20 @@ def test_pair79_checkpoint_to_lookup(tmp_path, pair79_config):
     table = llm.model.layers[1].engram.embed_tokens
     try:
         weights = safetensors_weights_iterator(
-            [str(tmp_path / name) for name in files.values()],
+            [str(tmp_path / name) for key, name in files.items() if not omit_weight or key != weight],
             use_tqdm_on_load=False,
             safetensors_load_strategy=pair79_config.load_config.safetensors_load_strategy,
         )
-        assert llm.load_weights(weights) == {"model.layers.1.engram.embed_tokens.weight"}
+        # Packing must overwrite the entire row, even on a reused host allocation.
+        table.weight.fill_(0xA5)
+        loaded = llm.load_weights(weights)
+        if omit_weight:
+            # The outer iterator may skip a table present in the quantized index.
+            with pytest.raises(RuntimeError, match="layer 1 was not loaded"):
+                finalize_model_weights(llm)
+            return
+        finalize_model_weights(llm)
+        assert loaded == {"model.layers.1.engram.embed_tokens.weight"}
         assert table.weight.shape == (8, ROW_BYTES)
         ids = torch.tensor([[0, 3], [1, 4], [2, 5], [0, 6], [1, 7], [-1, 8]])
         expected = _reference(codes, bits)[ids]
@@ -160,9 +170,9 @@ def test_pair79_host_lookup(pair79_table, dtype, first, start):
     heads = 3
     # Cross each dispatch transition with the TP8 head count. The 8,192-token
     # case covers every source row, including the final row of the mapping.
-    transitions = (cores + 1, 4 * cores, 18 * cores)
+    transitions = (4 * cores, 18 * cores)
     boundaries = [(rows + heads - 1) // heads for rows in transitions]
-    for tokens in (1, 25, *(t + d for t in boundaries for d in (-1, 0, 1)), 8192):
+    for tokens in (1, 25, cores // heads + 1, *(t + d for t in boundaries for d in (-1, 0, 1)), 8192):
         pad = 4 if tokens == 25 else heads
         local = torch.arange(tokens * heads).view(tokens, heads) % len(ref)
         expected = torch.full((tokens, pad, 256), -777, dtype=torch.bfloat16)
