@@ -39,8 +39,9 @@ or newly exposed by the PR.
   reload through the pinned parent hook, subclass overrides and model
   finalization. Verify required parent work runs once. For
   `skip_weight_nz_conversion`, locate both the assignment and Linear's first
-  read in `process_weights_after_loading`. Setting it during finalization is
-  too late if Linear already converted the weight. Check `replace_parameter`
+  read in `process_weights_after_loading`. Follow the upstream dispatcher
+  into `finalize_model_weights` where present. A flag set there is too late
+  if Linear already converted the weight. Check `replace_parameter`
   restrictions on ties and preserve loader metadata. Prefer `refill_derived`
   for independent plain tensor attributes, never parameters or registered
   buffers. Identify redundant allocations where matching shape, dtype and
@@ -70,8 +71,9 @@ or newly exposed by the PR.
   receives per peer, slice and replica across supported meshes and protocol
   versions. Equal counts can hide reversed equal-size weights or different
   chunk boundaries. Advance the cursor only after consuming the entire
-  range, including fallback tensors. At a full chunk, distinguish loader
-  `StopIteration` from metadata exhaustion and count remaining receives.
+  range, including fallback tensors. At a full chunk, trace a loader raising
+  `StopIteration` into the enclosing iterator loop, including upstream
+  helpers. Count receives after the exception against remaining sends.
   Allow independent named requests.
 - `L2-rl#sparse-update` [Default: MUST-FIX]: Check flat indices against
   the full checkpoint shape before mapping them to local or transposed
@@ -90,16 +92,19 @@ or newly exposed by the PR.
   batches per sender across uneven shards and DP replicas. Check for
   repeated packing of identical ordered slices, rotation that fragments
   batches without improving balance, or full allocations for empty patches.
-  Trace two slots on producer and consumer. Identify waits that serialize
-  independent work. Account for offsets, strides, distinct write
-  destinations and required synchronization.
+  Trace two slots on producer and consumer. Can packing the next slot
+  overlap a broadcast if the producer waits immediately after posting it?
+  Account for offsets, strides, distinct write destinations and required
+  synchronization.
 - `L2-rl#reload-equivalence` [Default: MUST-FIX]: Compare cold-loading B
   with reloading A to B on direct, layerwise or shared disk paths. Trace
   checkpoint views, sharding and processed flags through subclass overrides.
-  Omit a permitted frozen layer and its scale. Check that untouched runtime
-  bytes are never treated as checkpoint input. For fused QKV, trace a
-  payload with only Q and its scale. Check for rejection or preservation of
-  K/V through repacking. A parameter name cannot prove shard completeness.
+  Omit a permitted frozen layer and its scale. Trace the views set up by
+  `begin_direct_reload` through guard resets in `finish_direct_reload`.
+  Check for repacking untouched bytes. For fused QKV, trace Q and its scale
+  alone through the active completeness check (e.g. `_check_update_complete`).
+  Verify rejection or preservation of K/V through repacking. A parameter
+  name cannot prove shard completeness.
 - `L2-rl#quantized-update` [Default: MUST-FIX]: Trace packed weights, scales
   and zero points through the same shard and expert mapping. Establish the
   operator's actual output shape before flattening or trimming padding.
@@ -125,9 +130,10 @@ or newly exposed by the PR.
   mid-layer and finish. Follow public readiness, resume and retry across
   workers. After loading one shard, retry with that shard repeated and
   another missing. Check counters, temporary views and pending callbacks
-  cannot carry over. Clearing the active flag or synchronizing the device
-  does not restore weights. Require a known-good state before inference or a
-  blocked worker until recovery.
+  cannot carry over. If `initialize_layerwise_reload` skips a layer with
+  `info.can_load()`, check for writes to leftover meta tensors on retry.
+  Clearing a flag or synchronizing cannot restore weights.
+  Block inference until the worker recovers a known-good state.
 - `L2-rl#weight-checker` [Default: SHOULD-FIX]: Check that checksum, reset
   and comparison cover the same parameters on each rank and that a missing
   shard cannot pass comparison. A reset followed by restoring the original
