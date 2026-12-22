@@ -41,13 +41,11 @@ def engram_gathered_num_tokens() -> int:
         # vector then contains only local counts, including on idle ranks or
         # ranks using different graph buckets. Size both Engram exchanges
         # from the shared configuration, never from that local vector.
-        config = get_current_vllm_config()
-        scheduler = config.scheduler_config
-        query_len = 1 + config.speculative_config.num_speculative_tokens if config.speculative_config else 1
-        return max(
-            get_potential_max_tokens(),
-            min(scheduler.max_num_batched_tokens, scheduler.max_num_seqs * query_len),
-        )
+        # A recompute chunk is prefill-sized and bounded only by
+        # max_num_batched_tokens, so the slot must cover that bound as well
+        # as the uniform decode bound (#21159).
+        scheduler = get_current_vllm_config().scheduler_config
+        return max(get_potential_max_tokens(), scheduler.max_num_batched_tokens)
     dp_metadata = context.dp_metadata
     if dp_metadata is None:
         raise RuntimeError("a DP-shared engram table needs DP token metadata")
