@@ -629,41 +629,9 @@ Note: `--max-num-batched-tokens` only chunks prefill compute; it does not reduce
 
 ### Tuning
 
-#### Huge Page Cleanup and Setup
-
-On 950PR&950DT Products, residual huge pages can degrade both Mooncake and Memcache performance. Before starting the service, clean up 1GB and 2MB huge pages:
-
-```shell
-# Clean up 1GB huge pages
-for n in 0 1 2 3; do
-    echo 0 > /sys/devices/system/node/node${n}/hugepages/hugepages-1048576kB/nr_hugepages
-done
-
-# Clean up 2MB huge pages
-for n in 0 1 2 3; do
-    echo 0 > /sys/devices/system/node/node${n}/hugepages/hugepages-2048kB/nr_hugepages
-done
-```
-
-Verify after cleanup:
-
-```shell
-# Verify 1GB huge pages are clean
-for n in 0 1 2 3; do
-    echo -n "node$n: "
-    cat /sys/devices/system/node/node${n}/hugepages/hugepages-1048576kB/nr_hugepages
-done
-
-# Verify 2MB huge pages are clean
-for n in 0 1 2 3; do
-    echo -n "node$n: "
-    cat /sys/devices/system/node/node${n}/hugepages/hugepages-2048kB/nr_hugepages
-done
-```
-
 #### Mooncake Host Segment Registration with Huge Pages (MC_STORE_USE_HUGEPAGE)
 
-> The cleanup guidance above targets residual-page performance issues on 950PR&950DT. On A2 (910B), and on A3 over RoCE links — the same series/link combinations where the example launch scripts reserve huge pages (`if [ "$HARDWARE_SERIES" == "A2" ] || { [ "$HARDWARE_SERIES" == "A3" ] && [ "$LINK_TYPE" == "ROCE" ]; }`) — the requirement is the opposite of cleanup: you must **reserve** 2MB huge pages **and** let Mooncake actually use them via `MC_STORE_USE_HUGEPAGE=1`, otherwise large host segments may fail RDMA registration intermittently. A3 over HCCS takes the FabricMem path (`ASCEND_ENABLE_USE_FABRIC_MEM=1`) and does not use this mechanism. 950PR&950DT does not need it — its host segments already take an mmap/THP allocation path, and residual huge pages hurt A5 performance (see the cleanup guidance above) — so it is not recommended on these products.
+> On A2 (910B) and on A3 over RoCE links — the same series/link combinations where the example launch scripts reserve huge pages (`if [ "$HARDWARE_SERIES" == "A2" ] || { [ "$HARDWARE_SERIES" == "A3" ] && [ "$LINK_TYPE" == "ROCE" ]; }`) — **reserve** 2MB huge pages and set `MC_STORE_USE_HUGEPAGE=1` so Mooncake can use them. Otherwise, RDMA registration of large host segments may fail intermittently. A3 over HCCS takes the FabricMem path (`ASCEND_ENABLE_USE_FABRIC_MEM=1`) and does not use this mechanism. 950PR&950DT does not need it — its host segments already take an mmap/THP allocation path, and residual huge pages hurt A5 performance — so it is not recommended on these products.
 
 **Q: What does `MC_STORE_USE_HUGEPAGE` do?**
 
@@ -705,7 +673,7 @@ A: MR registration pressure scales with the number of pages, not bytes. A 25GB s
    - This whole mechanism requires a Mooncake build with hugepage store support (upstream `v0.3.14` or later; `2MB` / `512MB` / `1GB` page sizes are all available there). Earlier upstream releases do not recognize `MC_STORE_USE_HUGEPAGE` at all: the variable is silently ignored, segments stay on 4KB pages, and the reserved pages go unused — the #21406-style registration instability returns.
    - The SSD offload staging buffer does **not** consume reserved huge pages under the `ascend` protocol this guide requires: `MOONCAKE_OFFLOAD_STAGING_USE_HUGEPAGE` is ignored for protocol-allocated buffers (the store logs a warning in `CreateStagingBufferAllocator`) and the staging buffer is allocated via `aclrtMallocHost`. Do not size the reservation for the staging buffer; that variable only matters for non-Ascend protocols (Mooncake [PR #5816](https://github.com/kvcache-ai/Mooncake/pull/5816)).
    - `kvpool_envcheck` (A2 `MEM-001`) only verifies free 2MB huge pages, not whether `MC_STORE_USE_HUGEPAGE` is set — a passing envcheck does not guarantee huge pages are actually used.
-   - The store also honors `MC_STORE_HUGEPAGE_SIZE` (2MB / 512MB / 1GB page sizes; the cleanup guidance above also clears residual 1GB pages).
+   - The store also honors `MC_STORE_HUGEPAGE_SIZE` (2MB / 512MB / 1GB page sizes).
    - THP (`enabled=always`) does not substitute for this switch: the host segment reports `THPeligible: 0` (observed in Mooncake [issue #6257](https://github.com/kvcache-ai/Mooncake/issues/6257)).
 
 3. If registration still fails, reduce `global_segment_size` (e.g. to `1GB`, or via `MOONCAKE_GLOBAL_SEGMENT_SIZE`) as a bisecting step to confirm the failure is segment-size/pressure related.
@@ -1354,38 +1322,6 @@ For disk config, eviction watermarks, and other UBS IO parameters, see the [DRAM
     Expected output: Returns a JSON response in OpenAI Completions API format.
 
 ### Tuning
-
-#### Huge Page Cleanup and Setup
-
-On 950PR&950DT Products, residual huge pages can degrade both Mooncake and Memcache performance. Before starting the service, clean up 1GB and 2MB huge pages:
-
-```shell
-# Clean up 1GB huge pages
-for n in 0 1 2 3; do
-    echo 0 > /sys/devices/system/node/node${n}/hugepages/hugepages-1048576kB/nr_hugepages
-done
-
-# Clean up 2MB huge pages
-for n in 0 1 2 3; do
-    echo 0 > /sys/devices/system/node/node${n}/hugepages/hugepages-2048kB/nr_hugepages
-done
-```
-
-Verify after cleanup:
-
-```shell
-# Verify 1GB huge pages are clean
-for n in 0 1 2 3; do
-    echo -n "node$n: "
-    cat /sys/devices/system/node/node${n}/hugepages/hugepages-1048576kB/nr_hugepages
-done
-
-# Verify 2MB huge pages are clean
-for n in 0 1 2 3; do
-    echo -n "node$n: "
-    cat /sys/devices/system/node/node${n}/hugepages/hugepages-2048kB/nr_hugepages
-done
-```
 
 #### Memcache UBS IO Memory Pool Tuning
 
