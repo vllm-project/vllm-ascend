@@ -433,9 +433,9 @@ presets:
     router_port: 9000
     select: *direct_select
     remove_args: ['--enable-expert-parallel', '--safetensors-load-strategy']
-    args: ['--seed', '1024', '--max-model-len', '262144', '--served-model-name', qwen3.6-35b, '--enable-chunked-prefill']
+    args: ['--seed', '1024', '--max-model-len', '262144', '--served-model-name', 'qwen3.6-35b', '--enable-chunked-prefill']
     json_args: &w4a8c8_pd_json
-      --speculative-config: { method: qwen3_5_mtp }
+      --speculative-config: { method: qwen3_5_mtp, num_speculative_tokens: 3 }
       --additional-config:
         enable_cpu_binding: true
         enable_fused_mc2: 0
@@ -987,7 +987,7 @@ presets:
     source: *w4a8c8_pool_source
     select: *a3_pool_select
     remove_args: ['--enable-expert-parallel', '--safetensors-load-strategy']
-    args: ['--host', $HOST_IP, '--seed', '1024', '--max-model-len', '262144', '--served-model-name', qwen3.6-35b, '--enable-chunked-prefill']
+    args: ['--host', $HOST_IP, '--seed', '1024', '--max-model-len', '262144', '--served-model-name', 'qwen3.6-35b', '--enable-chunked-prefill']
     json_args: *w4a8c8_pd_json
     env:
       <<: *pool_env
