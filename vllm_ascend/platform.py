@@ -906,6 +906,9 @@ class NPUPlatform(Platform):
             logger.warning("Model config is missing. Skipping Ascend-specific config updates.")
             return
 
+        if not vllm_version_is("0.35.0") and vllm_config.cache_config.kv_cache_host_pinned:
+            raise ValueError("kv_cache_host_pinned is not supported on Ascend.")
+
         _validate_model_config(vllm_config.model_config)
         _validate_speculative_watermarking(vllm_config)
         _normalize_sleep_backend(vllm_config.model_config)

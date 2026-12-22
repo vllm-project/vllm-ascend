@@ -25,7 +25,10 @@ fragment.
   vars, config keys, CLI flags); skip file, class, and kernel-level narration.
 - Performance entries: state the scenario (model, workload, hardware) and the effect
   (measured metric and magnitude, or the concrete user-visible mechanism). Never invent
-  numbers.
+  numbers; an effect within the benchmark's run-to-run variance gets no entry.
+- Length is a hard ceiling: one to three short sentences per entry; longer means split the
+  entry or cut the scope. A default change (a port, a pool size, numeric outputs) gets its
+  own `config` or `breaking` entry, never a clause inside a performance or feature entry.
 - Breaking and config entries: old behavior → new behavior, the exact switch, the
   migration step, and what happens if the user does nothing.
 - Bug fixes: the user-visible symptom and when it occurs, not the internal root cause.

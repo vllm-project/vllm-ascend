@@ -772,9 +772,9 @@ jobs:
             } >> "${GITHUB_ENV}"
 
         - name: Build test case map
-          uses: lb-actions/precision-test@v1.1.4
+          uses: lb-actions/precision-test@v1.1.7
           with:
-            operator-repo-root: ${{ github.workspace }}
+            repo-root: ${{ github.workspace }}
             repo: vllm_ascend
             build-map: true
             coverage-dir: coverage/vllm-ascend/${{ env.TASK_NAME }}
