@@ -23,18 +23,14 @@ class TestLayerwiseOwnerMapBinding(unittest.TestCase):
     def test_global_unique_group_uses_its_real_pp_stage(self):
         config = self.make_config(4)
         spec = AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.uint8)
+        cfg = FullAttentionManager.config()
         owners = {0: (0, 1, 2, 3), 1: (2,)}
         if vllm_version_is("0.35.0"):
             caches = [
                 SimpleNamespace(
                     kv_cache_groups=[
-                        KVCacheGroup(
-                            {"model.layers.0.kv": spec},
-                            FullAttentionManager.config(),
-                            16,
-                            dcp_sharded=spec.dcp_sharded,
-                        ),
-                        KVCacheGroup({}, FullAttentionManager.config(), 16, dcp_sharded=spec.dcp_sharded),
+                        KVCacheGroup({"model.layers.0.kv": spec}, cfg, 16, dcp_sharded=spec.dcp_sharded),
+                        KVCacheGroup({}, cfg, 16, dcp_sharded=spec.dcp_sharded),
                     ],
                     pp_group_owner_stages=owners,
                 )
@@ -42,10 +38,8 @@ class TestLayerwiseOwnerMapBinding(unittest.TestCase):
         else:
             names = [f"model.layers.{i}.kv" for i in (0, 2, 4, 6)]
             groups = [
-                KVCacheGroup(
-                    dict.fromkeys(names, spec), FullAttentionManager.config(), 16, dcp_sharded=spec.dcp_sharded
-                ),
-                KVCacheGroup({"draft": spec}, FullAttentionManager.config(), 16, dcp_sharded=spec.dcp_sharded),
+                KVCacheGroup(dict.fromkeys(names, spec), cfg, 16, dcp_sharded=spec.dcp_sharded),
+                KVCacheGroup({"draft": spec}, cfg, 16, dcp_sharded=spec.dcp_sharded),
             ]
             stages = tuple(
                 KVCacheStage(bytes_per_block=128, layers=frozenset([name, "draft"] if i == 2 else [name]))

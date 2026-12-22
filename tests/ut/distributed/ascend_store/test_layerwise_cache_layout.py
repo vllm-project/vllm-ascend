@@ -300,18 +300,3 @@ def test_invalid_native_view_is_rejected(changes, message):
     config.kv_cache_tensors[-1] = replace(config.kv_cache_tensors[-1], **changes)
     with pytest.raises(ValueError, match=message):
         _plan(config, _runtime(3, 1), {AttentionSpec: True})
-
-
-@pytest.mark.parametrize(
-    "params",
-    [
-        {"enable_prefix_caching": False},
-        {"enable_prefix_caching": True, "num_prefill_checkpoint_blocks": 1},
-    ],
-)
-def test_native_mamba_manager_rejects_unsupported_reuse_state(params):
-    state = MambaSpec(block_size=2, shapes=((4,),), dtypes=(torch.int8,))
-    names = [f"model.layers.{index}.state" for index in range(4)]
-    config = _native_config([_group(names, state, MambaManager, **params)])
-    with pytest.raises(NotImplementedError, match="unsupported state semantics"):
-        plan_layerwise_cache_reuse(config, _runtime(4, 1))

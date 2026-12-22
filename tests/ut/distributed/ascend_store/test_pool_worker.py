@@ -2092,30 +2092,24 @@ class TestKVPoolWorkerHelpers(unittest.TestCase):
         worker.hf_config = SimpleNamespace(num_hidden_layers=4)
         worker.use_layerwise_transfer = True
         worker._extra_config = {"layerwise_num_shared_buffers": 2}
-        main_spec = AttentionSpec(
-            block_size=2,
-            num_kv_heads=1,
-            head_size=8,
-            dtype=torch.float16,
+        main_cfg = FullAttentionManager.layer_config(
+            AttentionSpec(block_size=2, num_kv_heads=1, head_size=8, dtype=torch.float16)
         )
-        indexer_spec = AttentionSpec(
-            block_size=2,
-            num_kv_heads=1,
-            head_size=4,
-            dtype=torch.float16,
+        indexer_cfg = FullAttentionManager.layer_config(
+            AttentionSpec(block_size=2, num_kv_heads=1, head_size=4, dtype=torch.float16)
         )
-        main_layer_names = [
-            *(f"model.layers.{layer}.self_attn.attn" for layer in range(4)),
-            "model.mtp.0.self_attn.attn",
-        ]
-        indexer_layer_names = [f"model.layers.{layer}.self_attn.indexer.k_cache" for layer in range(4)]
         worker.kv_cache_config = SimpleNamespace(
             kv_cache_groups=[
                 KVCacheGroup.from_layers(
-                    {name: FullAttentionManager.layer_config(main_spec) for name in main_layer_names}
+                    dict.fromkeys(
+                        [*(f"model.layers.{layer}.self_attn.attn" for layer in range(4)), "model.mtp.0.self_attn.attn"],
+                        main_cfg,
+                    )
                 ),
                 KVCacheGroup.from_layers(
-                    {name: FullAttentionManager.layer_config(indexer_spec) for name in indexer_layer_names}
+                    dict.fromkeys(
+                        (f"model.layers.{layer}.self_attn.indexer.k_cache" for layer in range(4)), indexer_cfg
+                    )
                 ),
             ]
         )

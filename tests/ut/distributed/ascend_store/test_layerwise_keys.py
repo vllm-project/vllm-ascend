@@ -64,8 +64,8 @@ class TestBoundLayerwiseKeys(unittest.TestCase):
         config.parallel_config.tensor_parallel_size = 1
         cache = self.make_cache_config(2)
         mamba = MambaSpec(block_size=32, shapes=((4,),), dtypes=(torch.float32,))
-        cache.kv_cache_groups[1] = KVCacheGroup.from_layers(
-            {"model.layers.1.kv": MambaManager.layer_config(mamba, enable_prefix_caching=True)}
+        cache.kv_cache_groups[1] = self.make_group(
+            ["model.layers.1.kv"], mamba, MambaManager, enable_prefix_caching=True
         )
         for backend_class in (MooncakeBackend, MemcacheBackend):
             with self.subTest(backend=backend_class.__name__):
@@ -172,12 +172,7 @@ class TestBoundLayerwiseKeys(unittest.TestCase):
         num_layers = config.model_config.get_total_num_hidden_layers()
         layer_names = [f"model.layers.{layer}.kv" for layer in range(num_layers)]
         spec = AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.uint8)
-        global_cache = SimpleNamespace(
-            pipeline_stages=(),
-            kv_cache_groups=[
-                KVCacheGroup.from_layers({name: FullAttentionManager.layer_config(spec) for name in layer_names})
-            ],
-        )
+        global_cache = SimpleNamespace(pipeline_stages=(), kv_cache_groups=[self.make_group(layer_names, spec)])
         block_sizes = [spec.block_size * dcp_size]
 
         def bind(vllm_config, kv_cache_config):
@@ -199,12 +194,7 @@ class TestBoundLayerwiseKeys(unittest.TestCase):
                     worker_config = deepcopy(config)
                     worker_config.parallel_config.rank = stage * tp_size * parallel.prefill_context_parallel_size
                     worker_cache = SimpleNamespace(
-                        pipeline_stages=(),
-                        kv_cache_groups=[
-                            KVCacheGroup.from_layers(
-                                {name: FullAttentionManager.layer_config(spec) for name in layer_names[start:stop]}
-                            )
-                        ],
+                        pipeline_stages=(), kv_cache_groups=[self.make_group(layer_names[start:stop], spec)]
                     )
                     worker = bind(worker_config, worker_cache)
                     writer_keys.extend(
@@ -238,12 +228,8 @@ class TestBoundLayerwiseKeys(unittest.TestCase):
         mamba = MambaSpec(block_size=16, shapes=((4,),), dtypes=(torch.uint8,))
         cache = SimpleNamespace(
             kv_cache_groups=[
-                KVCacheGroup.from_layers(
-                    {
-                        "model.layers.0.state": MambaManager.layer_config(
-                            mamba, enable_prefix_caching=True, num_speculative_blocks=1
-                        )
-                    }
+                self.make_group(
+                    ["model.layers.0.state"], mamba, MambaManager, enable_prefix_caching=True, num_speculative_blocks=1
                 )
             ]
         )
@@ -261,11 +247,7 @@ class TestBoundLayerwiseKeys(unittest.TestCase):
         config.parallel_config.decode_context_parallel_size = 2
         swa = AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.uint8)
         cache = SimpleNamespace(
-            kv_cache_groups=[
-                KVCacheGroup.from_layers(
-                    {"model.layers.0.swa": SlidingWindowManager.layer_config(swa, sliding_window=16)}
-                )
-            ]
+            kv_cache_groups=[self.make_group(["model.layers.0.swa"], swa, SlidingWindowManager, sliding_window=16)]
         )
         with self.assertRaisesRegex(ValueError, "sliding-window"):
             MooncakeBackend.bind_layerwise_keys(
@@ -293,9 +275,7 @@ class TestBoundLayerwiseKeys(unittest.TestCase):
         config = self.make_config()
         config.parallel_config.decode_context_parallel_size = 2
         mamba = MambaSpec(block_size=16, shapes=((4,),), dtypes=(torch.uint8,))
-        cache = SimpleNamespace(
-            kv_cache_groups=[KVCacheGroup.from_layers({"model.layers.0.state": MambaManager.layer_config(mamba)})]
-        )
+        cache = SimpleNamespace(kv_cache_groups=[self.make_group(["model.layers.0.state"], mamba, MambaManager)])
         with self.assertRaisesRegex(ValueError, "DCP-sharded"):
             MooncakeBackend.bind_layerwise_keys(
                 vllm_config=config,
@@ -340,20 +320,11 @@ class TestBoundLayerwiseKeys(unittest.TestCase):
         config.parallel_config.decode_context_parallel_size = 2
         cache = SimpleNamespace(
             kv_cache_groups=[
-                KVCacheGroup.from_layers(
-                    {
-                        "model.layers.0.kv": FullAttentionManager.layer_config(
-                            AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.uint8)
-                        )
-                    }
-                ),
-                KVCacheGroup.from_layers(
-                    {
-                        "model.layers.1.kv": FullAttentionManager.layer_config(
-                            AttentionSpec(block_size=24, num_kv_heads=1, head_size=1, dtype=torch.uint8)
-                        )
-                    }
-                ),
+                self.make_group(
+                    [f"model.layers.{i}.kv"],
+                    AttentionSpec(block_size=bs, num_kv_heads=1, head_size=1, dtype=torch.uint8),
+                )
+                for i, bs in enumerate((16, 24))
             ]
         )
         with self.assertRaisesRegex(ValueError, "multiple of the smallest block size"):
@@ -438,16 +409,17 @@ class TestBoundLayerwiseKeys(unittest.TestCase):
         )
 
     @staticmethod
-    def make_cache_config(num_groups):
+    def make_group(names, spec, manager_cls=FullAttentionManager, **params):
+        return KVCacheGroup.from_layers({name: manager_cls.layer_config(spec, **params) for name in names})
+
+    @classmethod
+    def make_cache_config(cls, num_groups):
         return SimpleNamespace(
             pipeline_stages=(),
             kv_cache_groups=[
-                KVCacheGroup.from_layers(
-                    {
-                        f"model.layers.{group}.kv": FullAttentionManager.layer_config(
-                            AttentionSpec(block_size=16 * (group + 1), num_kv_heads=1, head_size=1, dtype=torch.uint8)
-                        )
-                    }
+                cls.make_group(
+                    [f"model.layers.{group}.kv"],
+                    AttentionSpec(block_size=16 * (group + 1), num_kv_heads=1, head_size=1, dtype=torch.uint8),
                 )
                 for group in range(num_groups)
             ],
