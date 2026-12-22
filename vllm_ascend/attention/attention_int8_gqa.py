@@ -31,6 +31,7 @@ import torch_npu
 from vllm.logger import logger
 from vllm.v1.attention.backend import AttentionType  # type: ignore[import-not-found]
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.attention_v1 import (
     AscendAttentionBackendImpl,
     AscendMetadata,
@@ -235,6 +236,12 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
     # the step cache, c8_mxfp pattern)
     # ------------------------------------------------------------------
     def _step_cache(self, attn_metadata: AscendMetadata) -> dict:
+        # Static Kernel collects operators in a temporary graph that is never
+        # replayed. The real forward can reuse the same AscendMetadata, so keep
+        # tensors produced inside these captures out of the shared step cache.
+        config = get_ascend_config().ascend_compilation_config
+        if config.enable_static_kernel and torch.npu.is_current_stream_capturing():
+            return {}
         cache = getattr(attn_metadata, "qfa_int8_step_cache", None)
         if cache is None:
             cache = {}
@@ -296,25 +303,18 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
     def _step_paged_metadata(
         self,
         attn_metadata: AscendMetadata,
-        cu_seqlens_q: torch.Tensor,
-        seqused_kv: torch.Tensor,
-        max_seqlen_q: int,
-        mask_mode: int,
+        options: dict,
     ) -> torch.Tensor:
-        """Per-step V6 paged metadata, shared across layers.
+        """Build V6 paged metadata using the same options as attention.
 
-        Builds the metadata tensor via ``quant_flash_attn_metadata`` with the
-        same geometry as the upcoming main call (lengths, heads, mask and
-        layouts must match). The op runs inside the captured graph through
-        the step cache, so replayed graphs re-derive the plan from the actual
-        per-step lengths.
+        Captured graphs derive the plan from the live lengths on replay.
+        When the step cache is available, layers share the plan.
         """
         cache = self._step_cache(attn_metadata)
         meta = cache.get("paged_metadata")
         if meta is None:
             import flashinfer
 
-            options = self._step_qfa_options(attn_metadata, cu_seqlens_q, seqused_kv, max_seqlen_q, mask_mode)
             meta = flashinfer.quant_flash_attn_metadata(
                 self.num_heads,
                 self.num_kv_heads,
@@ -479,12 +479,9 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
         batch_size = cu_seqlens_q.shape[0] - 1
         cu_seqlens_q = cu_seqlens_q[: batch_size + 1]
         seqused_kv = seqused_kv[:batch_size]
+        options = self._step_qfa_options(attn_metadata, cu_seqlens_q, seqused_kv, max_seqlen_q, mask_mode)
         with attention_transfer_window():
-            # The metadata op and the main call must see the same geometry
-            # (lengths, heads, mask, layouts); both consume these slices.
-            paged_metadata = self._step_paged_metadata(attn_metadata, cu_seqlens_q, seqused_kv, max_seqlen_q, mask_mode)
-
-            options = self._step_qfa_options(attn_metadata, cu_seqlens_q, seqused_kv, max_seqlen_q, mask_mode)
+            paged_metadata = self._step_paged_metadata(attn_metadata, options)
             attn_out, _ = flashinfer.quant_flash_attn(
                 q_int8,
                 k_nz,
