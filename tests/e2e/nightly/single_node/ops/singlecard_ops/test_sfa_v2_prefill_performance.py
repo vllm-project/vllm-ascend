@@ -38,18 +38,33 @@ def test_sfa_v2_prefill_performance(permuted, record_property):
     plan = SparsePrefillPlan.prepare(pages, device, map_pages=permuted)
     query = torch.randn(rows, heads, 512, dtype=torch.bfloat16, device=device)
     kv = torch.randn(len(pages) + 4, 128, 1, 512, dtype=torch.bfloat16, device=device)
-    ids = torch.stack([
-        torch.randperm(length - rows, dtype=torch.int32, generator=rng, device="cpu")[:topk] for _ in range(rows)
-    ]).unsqueeze(1).to(device)
+    ids = (
+        torch.stack(
+            [torch.randperm(length - rows, dtype=torch.int32, generator=rng, device="cpu")[:topk] for _ in range(rows)]
+        )
+        .unsqueeze(1)
+        .to(device)
+    )
     sinks = torch.zeros(heads, dtype=torch.float32, device=device)
     qlen, klen = (torch.tensor([n], dtype=torch.int32, device=device) for n in (rows, length))
 
     def baseline():
         return torch_npu.npu_sparse_flash_attention(
-            query, kv, kv, ids, scale_value=512**-0.5, block_table=plan.table,
-            actual_seq_lengths_query=qlen, actual_seq_lengths_kv=klen,
-            layout_query="TND", layout_kv="PA_BSND", sparse_block_size=1,
-            sparse_mode=3, attention_mode=2, return_softmax_lse=False, sinks=sinks,
+            query,
+            kv,
+            kv,
+            ids,
+            scale_value=512**-0.5,
+            block_table=plan.table,
+            actual_seq_lengths_query=qlen,
+            actual_seq_lengths_kv=klen,
+            layout_query="TND",
+            layout_kv="PA_BSND",
+            sparse_block_size=1,
+            sparse_mode=3,
+            attention_mode=2,
+            return_softmax_lse=False,
+            sinks=sinks,
         )
 
     def candidate():
