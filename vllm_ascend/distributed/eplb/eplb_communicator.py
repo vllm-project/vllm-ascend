@@ -77,15 +77,15 @@ def _derive_hixl_init_options(device: torch.device, binding: str) -> dict[str, s
     """Auto-derive HIXL engine ``initialize`` options for this hardware.
 
     CANN 9.3.0 flipped the HIXL default D2D link preference to ``PEER2NET``
-    (CLOS, through the switch plane). Single-node Ascend 950 systems may leave
-    that switch plane unprovisioned: the auto-generated CLOS edge still matches
-    at the config level, but its link never comes up, so every cross-device
-    ``connect`` hangs in CONNECTING and times out with error 103901 while
-    same-device HCCS links keep working. Preferring ``PEER2PEER`` (fullmesh
-    direct links) restores the pre-9.3.0 behaviour and stays safe on 950
-    multi-node superpods because the endpoint matcher falls back to CLOS edges
-    when no direct edge exists. See vllm-ascend PR #22496 for the same finding
-    on Atlas 850.
+    (switch-fabric routing through the switch plane). Single-node Ascend 950
+    systems may leave that switch plane unprovisioned: the auto-generated
+    switch-plane edge still matches at the config level, but its link never
+    comes up, so every cross-device ``connect`` hangs in CONNECTING and times
+    out with error 103901 while same-device HCCS links keep working.
+    Preferring ``PEER2PEER`` (fullmesh direct links) restores the pre-9.3.0
+    behaviour and stays safe on 950 multi-node superpods because the endpoint
+    matcher falls back to switch-plane edges when no direct edge exists. See
+    vllm-ascend PR #22496 for the same finding on Atlas 850.
 
     Options are only derived for the official binding: the ctypes binding
     rejects non-empty options and serves old CANN releases without 950 support.
