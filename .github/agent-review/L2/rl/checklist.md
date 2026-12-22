@@ -7,7 +7,6 @@ RL option and a caller that reaches the change.
 Use [L0](../../L0/general.md) for general defects, test validity and
 misleading comments, and [L1](../../L1/checklist.md) for project-wide
 configuration, test and hot-path rules. Report each root cause once.
-See the [RL validation guide](validation.md) for human review and NPU runs.
 
 ## Configuration and dispatch
 
@@ -20,36 +19,67 @@ See the [RL validation guide](validation.md) for human review and NPU runs.
 
 ## Weight updates
 
-- `L2-rl#targeted-change` [Default: SHOULD-FIX]: Trace checkpoint names
-  through aliases, fused parameter mappings and shard selection. For a
-  targeted update, identify any missing or unintended write, including a
-  prefix match that also selects a sibling expert or quantization scale.
-- `L2-rl#transfer-contract` [Default: MUST-FIX]: Match trainer metadata to
-  worker loads by name, shape, dtype and shard. For IPC, check that each
-  worker imports the handle for its physical device. For HCCL, compare
-  source rank, collective order and payload size on all participating ranks.
-  For sparse updates, verify that untouched entries retain their prior values.
+- `L2-rl#targeted-change` [Default: SHOULD-FIX]: Map each checkpoint key
+  through aliases and fused shards to the module that records the load
+  and the parameter read by forward. In layerwise reload, check whether
+  a second registration leaves a module waiting for a weight already
+  loaded by its owner. Allow intentional ties. Identify the missing or
+  unintended write, including writes to sibling experts or scales.
+- `L2-rl#transfer-contract` [Default: MUST-FIX]: Match trainer metadata
+  to each worker's payload by name, shape, dtype and shard. Check the
+  global rank used to select per-worker updates and the physical device
+  used to import IPC handles. For HCCL, compare the negotiated packing
+  settings, source rank, collective order and byte counts on both sides.
+- `L2-rl#transfer-order` [Default: MUST-FIX]: For transfers between
+  different trainer and rollout meshes, match the sender and receiver
+  for each slice and replica. For ordered manifests, trace two equal-sized
+  weights requested in reverse order. Check that both sides agree on
+  the range and packed batch boundaries before posting receives. Verify
+  that the cursor advances only after the loader consumes the entire
+  range, including any fallback tensor. Flag a mismatched route, a
+  misplaced weight or a false completion. Allow independent requests
+  when the protocol addresses weights by name.
+- `L2-rl#sparse-update` [Default: MUST-FIX]: Check flat indices against
+  the full checkpoint shape before mapping them to local or transposed
+  storage. With int32 indices, check that the bounds comparison can
+  represent a limit of `2**31` elements. Trace an empty patch and a patch
+  touching one entry. Flag rejected valid indices, writes to untouched
+  entries or a loader view left active after failure.
 - `L2-rl#packed-lifetime` [Default: MUST-FIX]: Follow each packed chunk
   through offset calculation, unpacking and the last asynchronous reader.
-  Check the final partial chunk and buffer reuse across streams and rounds.
-  Flag a view retained after its slot is overwritten or an IPC handle
-  released before the consumer finishes, including on failure.
+  Check the final partial chunk and reuse across streams and rounds.
+  If replicas share a send buffer, compare the ordered slices, including
+  offsets and strides. Keep distinct receive destinations separate.
+  On a failed wait, check that other slots drain and outstanding readers
+  retain their storage and IPC mappings until safe release.
+- `L2-rl#transfer-staging` [Default: SHOULD-FIX]: For a changed transfer
+  plan, count distinct slices, peers and staged bytes per trainer rank.
+  Equal send counts can hide uneven shard sizes. Identify a supported
+  layout where sender rotation fragments a packed batch without improving
+  balance, identical replicas trigger redundant packing, or an empty
+  patch allocates a full checkpoint tensor. Account for required rank
+  participation, independent writes and overlapping transfers.
 - `L2-rl#reload-equivalence` [Default: MUST-FIX]: Compare the code paths
   for a fresh load of checkpoint B and a reload from A to B on the same rank.
   Follow the supported layerwise or direct path through sharding, fusion
-  and post-processing. Flag a skipped or repeated transform that changes
-  the values consumed by the next forward pass. Allow different storage
-  layouts when they produce the same effective weights.
+  and post-processing. Trace who clears the processed flag and restores
+  checkpoint views when reload bypasses a manual restore hook.
+  Flag a skipped or repeated transform that changes the values consumed
+  by the next forward pass. Allow different storage layouts when they
+  produce the same effective weights.
 - `L2-rl#quantized-update` [Default: MUST-FIX]: For a supported quantization
   scheme, trace packed weights and their scales, zero points or other
   metadata through the same logical shard and expert mapping. Check which
   inputs are already quantized. Flag double packing, a stale scale paired
   with new values or a layout incompatible with the active NPU kernel.
 - `L2-rl#derived-refresh` [Default: MUST-FIX]: Follow updated parameters
-  to derived state such as recurrent gate biases and cached V scales.
-  Check online update completion and disk reload where supported. If the KV
-  pool is asleep, follow the saved CPU copy through wake-up. Flag any path
-  that restores an old value or leaves graph replay reading stale storage.
+  to the views actually read by the next kernel or embedding lookup.
+  Check whether repacking overwrites a source before all fused views,
+  recurrent gate biases or cached V scales refresh. Follow both online
+  updates and disk reload where supported, including fusions enabled
+  only on one path. If the KV pool is asleep, follow the saved CPU copy
+  through wake-up. Flag a restored stale value or a captured graph that
+  still reads the previous weights.
 - `L2-rl#target-draft-isolation` [Default: MUST-FIX]: Trace the selected
   role from the start of each update session through the loader and finish
   hooks. Check successive target-only and draft-only updates against the
@@ -116,9 +146,24 @@ sampling or replay call to its registered NPU implementation.
 
 ## Rollout regression tests
 
+- `L2-rl#weight-source` [Default: SHOULD-FIX]: For a changed
+  `WeightSource`, follow the case factory through checkpoint generation
+  and live transfer. Check that quantization consumes the original
+  tensors and exports matching metadata, including scales. Flag a
+  bypassed model adapter, sharding that drops required tokenizer assets,
+  or an unintended change to another model's parameter or buffer set.
+- `L2-rl#update-reference` [Default: SHOULD-FIX]: Trace how a test pairs
+  each update with its cold-load reference. Check that cached results
+  distinguish different payloads and that both runs use equivalent
+  prompts and model settings. For claims about prefix invalidation,
+  check that the test warms and reuses a prefix with caching enabled.
+  For role switches, check draft proposals directly when target
+  verification can hide a stale draft. Flag a test that would accept
+  a skipped update or the wrong checkpoint pair.
 - `L2-rl#regression-signal` [Default: SHOULD-FIX]: Check the result that
-  distinguishes a correct rollout from a silent failure. For a new weight
-  version, look for subsequent inference against a fresh-load reference.
+  distinguishes a correct rollout from a silent failure. For claimed
+  graph reuse across updates, check graph identity and capture and replay
+  counts independently of any format-specific weight or scale snapshots.
   For batch invariance, align tokens and per-step logprobs by request.
   For routing replay, use known expert IDs to catch row permutations
   that shape checks miss.
