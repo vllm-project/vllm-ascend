@@ -726,3 +726,6 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
 
     def has_pending_push_work(self) -> bool:
         return bool(self.connector_scheduler and self.connector_scheduler.has_pending_push_work())
+
+    def has_pending_block_frees(self) -> bool:
+        return bool(self.connector_scheduler and self.connector_scheduler.has_pending_block_frees())

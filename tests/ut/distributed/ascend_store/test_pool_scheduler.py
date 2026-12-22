@@ -32,6 +32,7 @@ import torch
 from vllm import SamplingParams
 from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
 from vllm.utils.hashing import sha256
+from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.sched.output import KVConnectorBlockState, NewRequestData
 from vllm.v1.core.sched.scheduler import Scheduler
@@ -2394,6 +2395,38 @@ class TestKVPoolSchedulerUpdateConnectorOutput(unittest.TestCase):
         scheduler.update_connector_output(output)
         self.assertFalse(scheduler.has_pending_push_work())
         scheduler._block_pool.free_blocks.assert_called_once_with(list(reversed(pinned_blocks)))
+
+    def test_pending_block_frees_require_saves_to_hold_all_references(self):
+        scheduler = self._make_scheduler()
+        connector = object.__new__(AscendStoreConnector)
+        connector.connector_scheduler = scheduler
+        pool = BlockPool(num_gpu_blocks=2, enable_caching=False, hash_block_size=16)
+        scheduler.bind_gpu_block_pool(pool)
+        blocks = pool.get_new_blocks(1)
+        block_id = blocks[0].block_id
+        events = {}
+        for req_id in ("r1", "r2"):
+            meta = ReqMeta(
+                req_id, block_ids_by_group=[[block_id]], can_save=True, boundary_puts=[BoundaryPut(0, block_id, 16)]
+            )
+            scheduler.retain_blocks_for_save(meta)
+            assert meta.event_id is not None
+            events[meta.event_id] = 1
+
+        # A running request still holds the block, so waiting cannot help.
+        self.assertTrue(connector.has_pending_push_work())
+        self.assertFalse(connector.has_pending_block_frees())
+        pool.free_blocks(blocks)
+        self.assertTrue(connector.has_pending_block_frees())
+
+        output = KVConnectorOutput(kv_connector_worker_meta=AscendStoreKVConnectorWorkerMetadata(events))
+        scheduler.update_connector_output(output)
+        self.assertEqual(pool.get_num_free_blocks(), 0)
+        self.assertTrue(connector.has_pending_block_frees())
+        scheduler.update_connector_output(output)
+        self.assertEqual(pool.get_num_free_blocks(), 1)
+        self.assertFalse(connector.has_pending_block_frees())
+        self.assertFalse(connector.has_pending_push_work())
 
     def test_colliding_save_event_ids_are_retried(self):
         scheduler = self._make_scheduler()
