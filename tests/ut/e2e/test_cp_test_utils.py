@@ -2,7 +2,7 @@
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-from tests.e2e.common.cp_test_utils import MooncakeReads, _WorkloadStats, run_cp_accuracy, run_cp_workload
+from tests.e2e.common.cp_test_utils import MooncakeReads, _CPWorkload, _WorkloadStats, run_cp_accuracy, run_cp_workload
 from tests.ut.base import TestBase
 
 
@@ -17,6 +17,16 @@ def _scheduler_stats(prefill, decode, start=0, graph=None):
 
 
 class TestCPTestUtils(TestBase):
+    def _workload_runner(self):
+        def encode(text, *, add_special_tokens):
+            self.assertFalse(add_special_tokens)
+            return list(text.encode())
+
+        runner = Mock()
+        runner.model.get_tokenizer.return_value.encode.side_effect = encode
+        runner.model.get_metrics.return_value = {}
+        return runner
+
     def test_prefix_uses_completion_ids_without_shortening_generation(self):
         runner = Mock()
         runner.generate_greedy_logprobs.return_value = [([11, 12, 13], "full completion", None)]
@@ -74,8 +84,18 @@ class TestCPTestUtils(TestBase):
         self.assertTrue(stats.mixed)
         self.assertTrue(stats.padded_decode)
 
+    def test_speculative_padding_requires_three_full_decode_queries(self):
+        stats = _WorkloadStats(max_short=64, long_tokens=2085, decode_query_len=4)
+        for tokens, is_decode, expected in [(3, True, False), (12, False, False), (12, True, True)]:
+            with self.subTest(tokens=tokens, is_decode=is_decode):
+                graph = SimpleNamespace(
+                    runtime_mode="FULL", num_unpadded_tokens=tokens, num_paddings=4, is_decode=is_decode
+                )
+                stats.record(_scheduler_stats(0, tokens, graph=graph), None)
+                self.assertEqual(stats.padded_decode, expected)
+
     def test_boundary_batch_cannot_supply_missing_mixed_step(self):
-        runner = Mock()
+        runner = self._workload_runner()
         loggers = runner.model.llm_engine.logger_manager.stat_loggers = []
 
         def generate(inputs, sampling, **kwargs):
@@ -96,6 +116,39 @@ class TestCPTestUtils(TestBase):
         with self.assertRaisesRegex(AssertionError, "No iteration"):
             run_cp_workload(runner, virtual_block_size=512, use_pool=False, piecewise=False)
         self.assertFalse(loggers)
+
+    def test_short_cache_tails_use_independent_cold_references(self):
+        runner = self._workload_runner()
+        workload = _CPWorkload(runner, virtual_block_size=512)
+        self.assertEqual([len(p) for p in (workload.short, workload.medium, workload.long)], [23, 64, 2085])
+        self.assertNotEqual(workload.long[:512], workload.unrelated[:512])
+        cache = set()
+        observed = []
+        corrupt_tail = False
+
+        def generate(inputs, sampling, **kwargs):
+            (request,) = inputs
+            ids = request["prompt_token_ids"]
+            key = (request["cache_salt"], tuple(ids[:2048]))
+            cached = 2048 if key in cache else 0
+            cache.add(key)
+            if len(ids) in (2049, 2050):
+                observed.append((len(ids), cached))
+            output = SimpleNamespace(token_ids=ids[-sampling.max_tokens :])
+            if corrupt_tail and cached and len(ids) == 2050:
+                output.token_ids[-1] += 1
+            return [SimpleNamespace(prompt_token_ids=ids, num_cached_tokens=cached, outputs=[output])]
+
+        runner.model.generate.side_effect = generate
+        reference = workload._generate(workload.long)
+        workload.check_cache_reuse(reference, use_pool=False)
+        self.assertCountEqual(observed, [(2049, 0), (2049, 2048), (2050, 0), (2050, 2048)])
+
+        cache.clear()
+        corrupt_tail = True
+        reference = workload._generate(workload.long)
+        with self.assertRaisesRegex(AssertionError, "APC mismatch at 2050"):
+            workload.check_cache_reuse(reference, use_pool=False)
 
     def test_pd_transfer_distinguishes_remote_kv_from_local_hits_and_recomputation(self):
         reads = MooncakeReads(dcp_size=2, interleave=128)
@@ -128,3 +181,7 @@ class TestCPTestUtils(TestBase):
                 reads.check_transfer("cmpl-cold", direct, after, 421, warm=False, timeout=0)
         with self.assertRaises(AssertionError):
             reads.check_transfer("cmpl-cold", direct, cold, 421, warm=True, timeout=0)
+
+        reads.record("KV cache transfer for requests ['cmpl-other-0'] changed format")
+        with self.assertRaisesRegex(AssertionError, "changed format"):
+            reads.check_transfer("cmpl-other", direct, cold, 421, warm=False, timeout=0)
