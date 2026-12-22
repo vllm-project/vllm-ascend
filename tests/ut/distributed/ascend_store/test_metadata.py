@@ -143,8 +143,10 @@ class TestCacheLayoutHelpers(unittest.TestCase):
             self.assertIs(get_engine_transfer_config(config, None), child)
 
     @staticmethod
-    def _attn_group(name: str, block_size: int) -> KVCacheGroup:
-        spec = AttentionSpec(block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32)
+    def _attn_group(name: str, block_size: int, *, dcp_sharded: bool = True) -> KVCacheGroup:
+        spec = AttentionSpec(
+            block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32, dcp_sharded=dcp_sharded
+        )
         return KVCacheGroup.from_layers({name: FullAttentionManager.layer_config(spec)})
 
     def test_sharded_mamba_groups_exclude_tp_replicas(self):
@@ -164,6 +166,18 @@ class TestCacheLayoutHelpers(unittest.TestCase):
         groups = [self._attn_group("layer.0", 16), self._attn_group("layer.1", 32)]
         scheduler_config = SimpleNamespace(disable_hybrid_kv_cache_manager=False)
         self.assertTrue(uses_hybrid_kv_cache(scheduler_config, groups))
+        self.assertFalse(
+            uses_hybrid_kv_cache(scheduler_config, [self._attn_group("layer.0", 16), self._attn_group("layer.1", 16)])
+        )
+        self.assertTrue(
+            uses_hybrid_kv_cache(
+                scheduler_config,
+                [
+                    self._attn_group("layer.0", 16, dcp_sharded=True),
+                    self._attn_group("layer.1", 16, dcp_sharded=False),
+                ],
+            )
+        )
         self.assertFalse(uses_hybrid_kv_cache(scheduler_config, None))
 
     def test_uses_hybrid_kv_cache_disabled(self):

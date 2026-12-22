@@ -28,7 +28,7 @@ def chunk_hashes_for_block_size(hashes, hash_size, block_size):
     return get_block_hashes(hashes, block_size, hash_size)
 
 
-def _group(layer_names, layer_config, **_ignored):
+def _group(layer_names, layer_config):
     return KVCacheGroup.from_layers(dict.fromkeys(layer_names, layer_config))
 
 
@@ -614,28 +614,32 @@ def test_lookup_with_eagle_hybrid_full_plus_mamba_no_overrun():
 def test_eagle_flag_propagates_to_all_merged_swa_groups():
     """Regression for MTP x PD external-store 0% prefix hit.
 
-    DSV4 splits SWA layers into several KV cache groups sharing one spec, and
-    only the group containing the MTP layer is annotated ``is_eagle_group``.
-    The lookup merges equal-spec groups, applies the eagle drop to the merged
-    group, and requires each chunk hash to exist in EVERY member group — so
-    the save-side masks must eagle-shift every member, not just the annotated
-    one. Without propagation the non-annotated groups never store the eagle
-    proof-run chunks and every external lookup returns 0.
+    DSV4 splits SWA layers into several KV cache groups sharing one policy,
+    and lookahead-dependent retention must keep the same replay boundary across
+    every merged SWA group so the combined lookup still finds a prefix hit.
     """
     swa = _swa(block_size=16, sliding_window=32)
     groups = [
         _group(["L0"], _full(64)),
         _group(["L1"], swa),
-        _group(["L2"], swa, is_eagle_group=True),
+        _group(["L2"], swa),
     ]
     lookahead_tokens = 3
-    coord = _make_coord(groups, hash_block_size=16, use_eagle=True, num_hash_lookahead_tokens=lookahead_tokens)
+    coord = _make_coord(
+        groups,
+        hash_block_size=16,
+        use_eagle=True,
+        retention_interval=0,
+        num_hash_lookahead_tokens=lookahead_tokens,
+    )
     assert [g.group_ids for g in coord.attention_groups] == [[0], [1, 2]]
 
-    # Save side: both SWA groups must produce identical (eagle-shifted) masks.
+    # Save side: with retention_interval=0, replay_boundaries(130, 3) retains
+    # both the lookahead resend boundary at 64 (blocks 2-3) and the extension
+    # boundary at 128 (blocks 6-7) across both merged SWA groups.
     prompt_tokens = 130
     masks = coord.store_mask(128, num_prompt_tokens=prompt_tokens)
-    assert masks[1] == masks[2]
+    assert masks[1] == masks[2] == [False, False, True, True, False, False, True, True]
 
     # Round trip: everything store_mask kept is in the store; the eagle
     # lookup must then serve a non-zero hit (it was 0 before the fix).
@@ -666,7 +670,7 @@ def test_dsv4_five_group_eagle_store_lookup_round_trip():
     groups = [
         _group(["full_mla"], _full(block_size=256)),
         _group(["swa"], swa_64_sw128),
-        _group(["mtp"], swa_64_sw128, is_eagle_group=True),
+        _group(["mtp"], swa_64_sw128),
         _group(["c4_state"], _swa(block_size=4, sliding_window=8)),
         _group(["c128_state"], _swa(block_size=8, sliding_window=128)),
     ]

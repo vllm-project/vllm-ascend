@@ -11,7 +11,7 @@ from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_coordinator import replay_boundaries
 from vllm.v1.core.kv_cache_utils import BlockHash, BlockHashList, KVCacheBlock, is_mamba_group
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-from vllm.v1.kv_cache_interface import KVCacheGroup, ManagerConfig, PrefixLookupGroup
+from vllm.v1.kv_cache_interface import KVCacheGroup, prefix_lookup_groups
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import (
     infer_cacheable_group_ids,
@@ -154,23 +154,20 @@ class AscendStoreCoordinator:
         return length // alignment * alignment
 
     def _verify_and_split_kv_cache_groups(self) -> None:
-        # Mirror upstream prefix_lookup_groups(), but bind each PrefixLookupGroup
-        # to AscendStore's pre-resolved effective block size (DCP already folded
-        # in) instead of the raw KVCacheGroup.block_size.
-        lookups: dict[tuple[ManagerConfig, int, bool], PrefixLookupGroup] = {}
-        for group_id, group in enumerate(self.kv_cache_groups):
-            if group_id not in self.cacheable_group_ids:
-                continue
-            effective_block_size = self.group_effective_block_sizes[group_id]
-            key = (group.manager_config, effective_block_size, group.dcp_sharded)
-            lookup = lookups.setdefault(
-                key,
-                PrefixLookupGroup(group.manager_config, effective_block_size, []),
+        # Reuse upstream prefix_lookup_groups(), then rebind each group's
+        # block_size to AscendStore's pre-resolved effective block size (DCP
+        # already folded in).
+        lookups = []
+        for lookup in prefix_lookup_groups(self.kv_cache_groups):
+            effective_block_sizes = {self.group_effective_block_sizes[gid] for gid in lookup.group_ids}
+            assert len(effective_block_sizes) == 1, (
+                f"Expected uniform effective block size for merged lookup groups {lookup.group_ids}, "
+                f"got {sorted(effective_block_sizes)}"
             )
-            lookup.group_ids.append(group_id)
+            lookups.append(lookup._replace(block_size=next(iter(effective_block_sizes))))
 
         self.attention_groups = sorted(
-            lookups.values(),
+            lookups,
             key=lambda group: not issubclass(group.manager_cls, FullAttentionManager),
         )
         self.eagle_proof_margin_by_group: dict[int, int] = {}

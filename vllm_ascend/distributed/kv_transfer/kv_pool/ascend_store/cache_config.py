@@ -184,7 +184,7 @@ def uses_hybrid_kv_cache(scheduler_config: Any, kv_cache_groups: Sequence[KVCach
         and len(kv_cache_groups) > 1
         and (
             any(not issubclass(group.manager_cls, FullAttentionManager) for group in kv_cache_groups)
-            or len({group.block_size for group in kv_cache_groups}) > 1
+            or len({(group.block_size, group.dcp_sharded) for group in kv_cache_groups}) > 1
         )
     )
 
