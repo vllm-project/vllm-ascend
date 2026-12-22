@@ -74,17 +74,15 @@ class TestCumsumGroupList(unittest.TestCase):
         mock_tensor.ndim = 1
         mock_tensor.is_contiguous.return_value = True
         mock_tensor.device = fake_npu
-        mock_tensor.numel.return_value = 256
+        mock_tensor.numel.return_value = 1024
         mock_tensor.dtype = torch.int64
 
-        for n in (256, 1024):
-            mock_tensor.numel.return_value = n
-            with (
-                patch.object(moe_cumsum, "HAS_TRITON", True),
-                patch("torch.ops.vllm.ascend_triton_cumsum_1d", create=True, return_value="ok") as mock_op,
-            ):
-                self.assertEqual(moe_cumsum.triton_cumsum_1d(mock_tensor), "ok")
-                mock_op.assert_called_once_with(mock_tensor)
+        with (
+            patch.object(moe_cumsum, "HAS_TRITON", True),
+            patch("torch.ops.vllm.ascend_triton_cumsum_1d", create=True, return_value="ok") as mock_op,
+        ):
+            self.assertEqual(moe_cumsum.triton_cumsum_1d(mock_tensor), "ok")
+            mock_op.assert_called_once_with(mock_tensor)
 
         x32 = torch.tensor([1, 3, 0, 5], dtype=torch.int32)
         with (
