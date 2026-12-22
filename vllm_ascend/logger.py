@@ -21,7 +21,10 @@ from vllm import envs
 from vllm.logger import _METHODS_TO_PATCH, _VllmLogger
 from vllm.logging_utils import ColoredFormatter, NewLineFormatter
 
-_FORMAT = "%(levelname)s %(asctime)s [%(fileinfo)s:%(lineno)d] %(message)s"
+# ``ascend_process`` is stamped by ``_format_with_ascend_prefix`` so a line can
+# be attributed to its process when API server, engine core and workers share
+# one console (same idea as vLLM's ``(EngineCore pid=...)`` prefix).
+_FORMAT = "%(levelname)s %(asctime)s [%(ascend_process)s pid=%(process)d] [%(fileinfo)s:%(lineno)d] %(message)s"
 _DATE_FORMAT = "%m-%d %H:%M:%S"
 
 _LOG_DIR = os.path.join(os.path.expanduser("~"), "ascend", "log", "vllm_ascend")
@@ -198,14 +201,28 @@ def _infer_module_name(pathname: str) -> str:
         return "core"
 
 
+def _ascend_module_tag(record) -> str | None:
+    """Module tag for an Ascend record, or ``None`` when ``%(fileinfo)s`` already names the file.
+
+    Loggers from ``init_logger_ascend(__name__)`` carry their dotted path, so
+    ``vllm_ascend.observability.runtime_guard.dump`` is tagged
+    ``observability.runtime_guard``. Modules that log through vLLM's shared
+    ``vllm.logger`` object are recognised by file path only and keep the
+    coarse first-segment tag.
+    """
+    name = getattr(record, "name", "") or ""
+    if name == "vllm_ascend" or name.startswith("vllm_ascend."):
+        return ".".join(name.split(".")[1:-1]) or None
+    module = _infer_module_name(record.pathname)
+    return None if record.filename == module + ".py" else module
+
+
 def _format_with_ascend_prefix(self, record, super_format):
+    record.ascend_process = getattr(record, "vllm_process_name", None) or record.processName
     if not _is_ascend_module(record.pathname):
         return super_format(record)
-    module = _infer_module_name(record.pathname)
-    if record.filename == module + ".py":
-        prefix = "[vllm-ascend]"
-    else:
-        prefix = f"[vllm-ascend] [{module}]"
+    tag = _ascend_module_tag(record)
+    prefix = "[vllm-ascend]" if tag is None else f"[vllm-ascend] [{tag}]"
     orig_msg = record.msg
     orig_args = record.args
     try:

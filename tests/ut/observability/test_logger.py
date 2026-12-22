@@ -378,3 +378,47 @@ def test_console_setup_installs_own_handler_next_to_foreign_one(monkeypatch):
         for handler in ours:
             ascend_logger.removeHandler(handler)
             handler.close()
+
+
+def _record(name, pathname, msg="message"):
+    return logging.LogRecord(name, logging.INFO, pathname, 42, msg, (), None)
+
+
+def test_module_tag_uses_dotted_name_of_ascend_loggers():
+    from vllm_ascend.logger import _ascend_module_tag
+
+    assert _ascend_module_tag(
+        _record("vllm_ascend.observability.runtime_guard.dump", "/vllm_ascend/observability/runtime_guard/dump.py")
+    ) == ("observability.runtime_guard")
+    assert (
+        _ascend_module_tag(_record("vllm_ascend.worker.v2.model_runner", "/vllm_ascend/worker/v2/model_runner.py"))
+        == "worker.v2"
+    )
+    assert _ascend_module_tag(_record("vllm_ascend.worker.worker", "/vllm_ascend/worker/worker.py")) == "worker"
+    # Top-level modules: %(fileinfo)s already names the file.
+    assert _ascend_module_tag(_record("vllm_ascend.platform", "/vllm_ascend/platform.py")) is None
+    assert _ascend_module_tag(_record("vllm_ascend", "/vllm_ascend/__init__.py")) is None
+    # vLLM's shared logger object carries no Ascend module name: fall back to the file path.
+    assert _ascend_module_tag(_record("vllm.logger", "/vllm_ascend/worker/v2/model_runner.py")) == "worker"
+    assert _ascend_module_tag(_record("vllm.logger", "/vllm_ascend/platform.py")) is None
+
+
+def test_console_format_names_process_and_dotted_module():
+    import os
+
+    from vllm_ascend.logger import _DATE_FORMAT, _FORMAT, AscendFormatter
+
+    fmt = AscendFormatter(fmt=_FORMAT, datefmt=_DATE_FORMAT)
+    record = _record(
+        "vllm_ascend.observability.runtime_guard.dump", "/vllm_ascend/observability/runtime_guard/dump.py", "hello"
+    )
+    out = fmt.format(record)
+    assert f"[{record.processName} pid={os.getpid()}]" in out
+    assert "[vllm-ascend] [observability.runtime_guard] - hello" in out
+
+    # vLLM's process name (EngineCore, Worker, ...) wins when its record factory is active.
+    record = _record("vllm_ascend.platform", "/vllm_ascend/platform.py", "hello")
+    record.vllm_process_name = "EngineCore_0"
+    out = fmt.format(record)
+    assert "[EngineCore_0 pid=" in out
+    assert "[vllm-ascend] - hello" in out
