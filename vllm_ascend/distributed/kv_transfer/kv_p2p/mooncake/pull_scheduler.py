@@ -8,7 +8,7 @@ import threading
 import time
 from collections import OrderedDict, defaultdict, deque
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import msgspec
 import zmq
@@ -395,6 +395,8 @@ class MooncakeSchedulerRecvingThread(threading.Thread):
 
 class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
     """Scheduler-side Mooncake pull connector implementation."""
+
+    SUPPORTS_KV_BOTH: ClassVar[bool] = True
 
     def __init__(
         self,

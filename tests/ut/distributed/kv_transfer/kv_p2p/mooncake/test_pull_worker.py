@@ -3843,3 +3843,29 @@ def test_pull_unequal_tp_p_tp4_to_d_tp2_packed_components() -> None:
                 p1_raw[p_blk * p_stride + p_off : p_blk * p_stride + p_off + p_len]
             )
     torch.testing.assert_close(d_raw, expected, atol=0, rtol=0)
+
+
+def test_pull_worker_supports_kv_both_and_push_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_worker import (
+        MooncakePushConnectorWorker,
+    )
+
+    from .test_base_worker import make_worker_config, patch_worker_runtime
+
+    patch_worker_runtime(monkeypatch, tp_rank=0)
+
+    both_cfg = make_worker_config(is_consumer=True, is_producer=True)
+    both_cfg.kv_transfer_config.kv_role = "kv_both"
+    kv_cache_cfg = SimpleNamespace(num_blocks=4)
+    worker = MooncakePullConnectorWorker(both_cfg, "engine-both", kv_cache_cfg)  # type: ignore[arg-type]
+    assert worker.kv_transfer_config.is_kv_consumer is True
+    assert worker.kv_transfer_config.is_kv_producer is True
+    assert worker._recving_thread is None
+
+    neither_cfg = make_worker_config(is_consumer=False, is_producer=False)
+    neither_cfg.kv_transfer_config.kv_role = "invalid"
+    with pytest.raises(ValueError, match="exactly one KV transfer role"):
+        MooncakePullConnectorWorker(neither_cfg, "engine-bad", kv_cache_cfg)  # type: ignore[arg-type]
+
+    with pytest.raises(ValueError, match="exactly one KV transfer role"):
+        MooncakePushConnectorWorker(both_cfg, "engine-push", kv_cache_cfg)  # type: ignore[arg-type]

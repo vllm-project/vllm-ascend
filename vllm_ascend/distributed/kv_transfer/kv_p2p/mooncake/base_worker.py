@@ -5,7 +5,7 @@
 import math
 import os
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import torch
 import torch_npu  # noqa: F401
@@ -337,6 +337,8 @@ class MooncakeTransferAddressMixin:
 class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
     """Worker implementation shared by Mooncake transfer modes."""
 
+    SUPPORTS_KV_BOTH: ClassVar[bool] = False
+
     @staticmethod
     def _get_transfer_max_workers(vllm_config: VllmConfig, default: int = 32) -> int:
         assert vllm_config.kv_transfer_config is not None
@@ -355,7 +357,9 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
 
         self.vllm_config = vllm_config
         self.kv_transfer_config = vllm_config.kv_transfer_config
-        if self.kv_transfer_config.is_kv_consumer == self.kv_transfer_config.is_kv_producer:
+        is_consumer = self.kv_transfer_config.is_kv_consumer
+        is_producer = self.kv_transfer_config.is_kv_producer
+        if is_consumer == is_producer and not (is_consumer and is_producer and self.SUPPORTS_KV_BOTH):
             raise ValueError(
                 f"Mooncake worker requires exactly one KV transfer role, got {self.kv_transfer_config.kv_role!r}"
             )

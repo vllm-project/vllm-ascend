@@ -8,7 +8,7 @@ import time
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from contextlib import suppress
-from typing import Any, TypeVar
+from typing import Any, ClassVar, TypeVar
 
 import msgspec
 import numpy as np
@@ -1658,6 +1658,7 @@ _ReceivingThreadT = TypeVar("_ReceivingThreadT", bound=MooncakePullRecvingThread
 class MooncakePullConnectorWorker(MooncakeBaseConnectorWorker):
     """Worker-side framework for Mooncake pull transfers."""
 
+    SUPPORTS_KV_BOTH: ClassVar[bool] = True
     receiving_thread_cls: type[MooncakePullRecvingThread] | None = None
 
     def __init__(
