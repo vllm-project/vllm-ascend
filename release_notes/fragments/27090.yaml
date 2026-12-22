@@ -1,0 +1,10 @@
+pr: 27090
+entries:
+  - category: performance
+    text: >-
+      Greedy speculative decoding with vocabulary-parallel target heads on
+      Ascend now verifies draft tokens from per-rank target top tokens and a
+      fused verification kernel, avoiding a full-vocabulary logits gather. The
+      previous path remains available with
+      `VLLM_ASCEND_DISABLE_TARGET_ARGMAX_VERIFY=1` or
+      `VLLM_ASCEND_DISABLE_GREEDY_VERIFY_FUSION=1`.
