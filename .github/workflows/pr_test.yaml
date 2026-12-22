@@ -122,6 +122,7 @@ jobs:
       cpu_ut_versions: ${{ steps.ctx.outputs.cpu_ut_versions }}
       lint_vllm_ref: ${{ steps.ctx.outputs.lint_vllm_ref }}
       lint_image: ${{ steps.ctx.outputs.lint_image }}
+      codeql_image: ${{ steps.ctx.outputs.codeql_image }}
       has_codeql: ${{ steps.ctx.outputs.has_codeql }}
       codeql_matrix: ${{ steps.ctx.outputs.codeql_matrix }}
     steps:
@@ -377,6 +378,8 @@ jobs:
       security-events: read
     env:
       CODEQL_ACTION_DIFF_INFORMED_QUERIES: "false"
+      # Must match ARG CODEQL_BUNDLE_VERSION in Dockerfile.codeql.
+      CODEQL_BUNDLE_VERSION: "2.27.7"
     needs: [prepare]
     if: >-
       ${{
@@ -388,7 +391,9 @@ jobs:
          (needs.prepare.outputs.mode == 'e2e' && needs.prepare.outputs.basic_missing == 'true'))
       }}
     runs-on: linux-cpu-2
-    timeout-minutes: 20
+    container:
+      image: ${{ needs.prepare.outputs.codeql_image }}
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -401,6 +406,21 @@ jobs:
 
       - name: Mark workspace safe for git
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Register prebuilt CodeQL toolcache
+        env:
+          PREBUILT_CODEQL_TOOLCACHE: /opt/codeql-toolcache
+        run: |
+          src="$PREBUILT_CODEQL_TOOLCACHE/CodeQL/${CODEQL_BUNDLE_VERSION}/x64"
+          dst="$RUNNER_TOOL_CACHE/CodeQL/${CODEQL_BUNDLE_VERSION}/x64"
+          if [ ! -x "$src/codeql/codeql" ]; then
+            echo "::warning::prebuilt CodeQL toolcache not found at $src; falling back to downloading the bundle"
+            exit 0
+          fi
+          mkdir -p "$(dirname "$dst")"
+          rm -rf "$dst" "${dst}.complete"
+          ln -s "$src" "$dst"
+          : > "${dst}.complete"
 
       - name: Initialize CodeQL
         uses: github/codeql-action/init@v4

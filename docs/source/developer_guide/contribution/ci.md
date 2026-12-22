@@ -191,7 +191,11 @@ See [Lint Images](https://github.com/vllm-project/vllm-ascend/blob/main/.github/
 for pre-commit images and registry credentials.
 
 CodeQL container images are built per branch from
-`.github/workflows/dockerfiles/Dockerfile.codeql`.
+`.github/workflows/dockerfiles/Dockerfile.codeql`. Each image pre-extracts
+the pinned bundle into `/opt/codeql-toolcache/CodeQL/<version>/x64` with a
+`.complete` marker; the PR `codeql` job links it into `RUNNER_TOOL_CACHE`
+so `tools: linked` uses the bundled CLI instead of extracting the archive
+on every run.
 
 - `.../vllm-ascend-ci:codeql-main` for main.
 - `.../vllm-ascend-ci:codeql-releases-v*` for release branches.
