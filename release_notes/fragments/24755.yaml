@@ -1,0 +1,13 @@
+pr: 24755
+entries:
+  - category: feature
+    text: >-
+      Added an opt-in `detector.draft_logits_finite` runtime-guard detector
+      that gates the draft rows read by speculative-decoding verification
+      (rejection sampler entry) for NaN/Inf, per request, without host
+      synchronization on the verify path. Covers both the flat per-row
+      tensor and the current `DraftLogitsCache` (scheduled slots and
+      drafted steps only; negative slots, un-drafted steps, and legitimate
+      `-inf` vocab masks from pruning speculators are excluded;
+      batch-sharded caches are skipped). Disabled by default; enable with
+      `detector.draft_logits_finite.enabled`.
