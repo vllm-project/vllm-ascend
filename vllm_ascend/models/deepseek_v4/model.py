@@ -933,13 +933,10 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
     def hc_head(self, x: torch.Tensor, hc_fn: torch.Tensor, hc_scale: torch.Tensor, hc_base: torch.Tensor):
         shape, dtype = x.size(), x.dtype
         x = x.flatten(1).float()
-        x_norm = self.hc_norm(x)
-        mixes = torch.nn.functional.linear(x_norm, hc_fn)
-        del x_norm
+        mixes = torch.nn.functional.linear(self.hc_norm(x), hc_fn)
         pre = torch.sigmoid(mixes * hc_scale + hc_base) + self.hc_eps
-        weighted = pre.unsqueeze(-1) * x.view(shape)
-        del x
-        y = torch.sum(weighted, dim=1)
+        x = pre.unsqueeze(-1) * x.view(shape)
+        y = torch.sum(x, dim=1)
         return y.to(dtype)
 
     def forward(
