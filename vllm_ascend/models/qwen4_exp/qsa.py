@@ -956,12 +956,14 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         ):
             # Keep main's existing fusion when the optional cache extension is absent.
             rotary_cache = self.rotary_emb._match_cos_sin_cache_dtype(raw_rows)  # noqa: SLF001
+            valid_compress_rows = getattr(compressed_metadata, "qsa_valid_compress_rows", None)
             qsa_compress_groups_with_ratio_fused(
                 *compression_args,
                 norm_weight=self.k_layernorm.weight,
                 rotary_cache=rotary_cache,
                 compressed_cache=compressed_cache,
                 norm_eps=self.k_layernorm.variance_epsilon,
+                **({"valid_rows": valid_compress_rows} if valid_compress_rows is not None else {}),
             )
             fused = True
         if not fused:
@@ -1562,6 +1564,7 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
                     dtype=torch.float32,
                     device=device,
                 ),
+                "token_arange": torch.arange(max_tokens, dtype=torch.int32, device=device),
             }
             buffer_cache[signature] = buffers
 
@@ -1595,6 +1598,22 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
         compressed_metadata.qsa_residual_lengths = buffers["residual_lengths"]
         compressed_metadata.qsa_cu_seqlens_q = buffers["cu_seqlens_q"]
         compressed_metadata.qsa_score_weights = buffers["score_weights"]
+        compressed_metadata.qsa_valid_compress_rows = None
+        if (
+            rows >= 256
+            and device.type == "npu"
+            and not torch.npu.is_current_stream_capturing()
+            and getattr(layer.indexer, "qsa_indexer_format", None) is QSAIndexerFormat.INT8_DYNAMIC
+            and int(layer.indexer.compress_ratio) == 4
+            and compressed_metadata.slot_mapping.shape[0] >= rows
+            and rows <= buffers["token_arange"].shape[0]
+        ):
+            cslots = compressed_metadata.slot_mapping[:rows]
+            k = min(rows // 4 + max(requests, 1) + 4, rows)
+            if k < rows:
+                keys = torch.where(cslots >= 0, rows - buffers["token_arange"][:rows], -1)
+                _, top_idx = torch.topk(keys.float(), k=k, sorted=False)
+                compressed_metadata.qsa_valid_compress_rows = top_idx.to(torch.int32)
 
         if getattr(main_metadata, "qsa_dcp_batches", None) is not None:
             # Gathered views have their own page tables and zero-based query offsets.
