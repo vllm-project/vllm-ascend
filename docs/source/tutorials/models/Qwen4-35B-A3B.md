@@ -18,6 +18,24 @@ This tutorial covers preparation, deployment, verification, and evaluation on A2
 
 See [supported features](../../user_guide/support_matrix/supported_features.md) for feature availability and the [Feature Guide](../../user_guide/feature_guide/index.md) for configuration details.
 
+### DMTP speculative decoding
+
+DMTP combines the target's native MTP layer with a DFlash2 block drafter. It proposes one token with native MTP and six continuation tokens with DFlash2. Use matching vLLM and vLLM Ascend revisions containing the Qwen4 DMTP implementation, an unquantized BF16 target with native MTP weights, and a compatible DMTP draft checkpoint.
+
+```bash
+export VLLM_USE_V2_MODEL_RUNNER=1
+vllm serve /path/to/Qwen4-35B-A3B \
+    --language-model-only --dtype bfloat16 --tensor-parallel-size 2 \
+    --max-model-len 8192 --max-num-batched-tokens 8192 \
+    --speculative-config '{"method":"dmtp","model":"/path/to/Qwen4-35B-A3B-dmtp","num_speculative_tokens":7,"draft_sample_method":"greedy"}'
+```
+
+The initial implementation supports colocated text generation with matching target and draft TP, BF16 KV cache, and PP/DP/PCP/DCP set to one. Native MTP reuses the target's QSA metadata and runs eagerly, while DFlash2 uses the existing Ascend draft graph path. Set `draft_sample_method` to `probabilistic` to use speculative rejection sampling with draft probabilities.
+
+For validation, compare greedy output token IDs with the same target served without `--speculative-config`, including chunked prefill, repeated prefixes and requests exceeding the draft sliding window. Run the same workload with and without `--enforce-eager` and compare the acceptance length, generation throughput, and per-token latency using `vllm bench serve`.
+
+The real-weight TP2 regression test is `tests/e2e/pull_request/two_card/model_runner_v2/test_qwen4_dmtp.py`.
+
 ## 3 Prerequisites {: #3-prerequisites }
 
 ### 3.1 Model Weight {: #31-model-weight }

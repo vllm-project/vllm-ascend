@@ -1,4 +1,5 @@
 from importlib import import_module
+from importlib.util import find_spec
 
 from vllm import ModelRegistry
 
@@ -143,6 +144,11 @@ def register_model():
         "DFlash2DraftModel",
         "vllm_ascend.models.qwen3_dflash2:DFlash2Qwen3ForCausalLM",
     )
+    if find_spec("vllm.model_executor.models.qwen4_dmtp") is not None:
+        ModelRegistry.register_model(
+            "DFlash2Qwen4DMTPDraftModel",
+            "vllm_ascend.models.qwen4_dmtp:AscendQwen4DMTPForCausalLM",
+        )
     ModelRegistry.register_model(
         "DSpineDraftModel",
         "vllm_ascend.models.qwen3_dspine:AscendDSpineQwen3ForCausalLM",
@@ -206,8 +212,6 @@ def register_model():
     # The minimal HY4 target owns checkpoint/Engram loading. When both split
     # components are installed, select the native backend by default. Keeping
     # this registration last makes the selection independent of merge order.
-    from importlib.util import find_spec
-
     if find_spec("vllm_ascend.models.hy_v4_flash.engram") is not None:
         ModelRegistry.register_model(
             "HYV4FlashForCausalLM",

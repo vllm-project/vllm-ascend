@@ -138,6 +138,9 @@ def _make_draft_vllm_config(
         draft_cache_config.use_kda_recoverssm = False
         vllm_config = copy(vllm_config)
         vllm_config.cache_config = draft_cache_config
+    if getattr(vllm_config.speculative_config, "custom_method", None) == "dmtp":
+        # The external block draft is not the native Qwen4 predictor's config.
+        return vllm_config
     if num_mtp_layers is None:
         draft_vllm_config = _upstream_make_draft_vllm_config(
             vllm_config,

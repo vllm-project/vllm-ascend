@@ -38,6 +38,96 @@ def test_stable_gumbel_matches_fp64_reference():
     torch.testing.assert_close(actual, reference, atol=4e-6, rtol=2e-6)
 
 
+def test_dmtp_greedy_native_token_and_suffix_remain_separate():
+    dmtp = pytest.importorskip("vllm.v1.worker.gpu.spec_decode.dmtp.speculator")
+    torch.manual_seed(0)
+    candidates = torch.randint(0, 1000, (3, 6, 16))
+    scores = torch.randn(3, 6, 16, 16)
+    scores[0, 0, 0].zero_()  # Verify ties select the first candidate.
+    expected = dmtp.greedy_selector_walk(candidates, scores)
+    draft = torch.full((3, 7), -1, dtype=torch.int64, device="npu")
+    dmtp.greedy_selector_walk(candidates.to("npu"), scores.to("npu"), draft[:, 1:])
+    torch.testing.assert_close(draft[:, 0].cpu(), torch.full((3,), -1, dtype=torch.int64))
+    torch.testing.assert_close(draft[:, 1:].cpu(), expected)
+
+
+def test_dmtp_probabilistic_replay_preserves_conditioned_native_token():
+    pytest.importorskip("vllm.v1.worker.gpu.spec_decode.dmtp.speculator")
+    num_reqs, steps, top_k = 3, 7, 4
+    device = torch.device("npu")
+    candidates = torch.arange(top_k, device=device).expand(num_reqs, steps, -1)
+    scores = torch.randn(num_reqs, steps, top_k, top_k, device=device)
+    scores[:, 0] = scores[:, 0, :1].clone().expand(-1, top_k, -1)
+    positions = torch.arange(12, 12 + steps, device=device).expand(num_reqs, -1)
+    requests = torch.arange(num_reqs, device=device).view(-1, 1).expand(-1, steps)
+    temperatures = torch.tensor([0.0, 0.7, 1.2], device=device)
+    seeds = torch.arange(42, 42 + num_reqs, dtype=torch.int64, device=device)
+    cache = dflash2_speculator.DraftLogitsCache(
+        num_reqs, steps, 16, dtype=torch.float32, fill=-float("inf"), device=device
+    )
+    t1 = torch.empty((num_reqs, 1), dtype=torch.int64, device=device)
+    dflash2_speculator.CandidateSampler(num_reqs, 1, top_k, device).sample(
+        candidates[:, :1],
+        scores[:, :1],
+        num_reqs,
+        positions[:, 0].contiguous(),
+        requests[:, 0].contiguous(),
+        temperatures,
+        seeds,
+        t1,
+        cache,
+        False,
+        cache_logits=False,
+    )
+    assert torch.isneginf(cache.values).all()
+    tokens = torch.empty((num_reqs, steps), dtype=torch.int64, device=device)
+    dflash2_speculator.CandidateSampler(num_reqs, steps, top_k, device).sample(
+        candidates,
+        scores,
+        num_reqs,
+        positions.contiguous(),
+        requests.contiguous(),
+        temperatures,
+        seeds,
+        tokens,
+        cache,
+        False,
+    )
+    torch.testing.assert_close(tokens[:, :1], t1)
+    torch.testing.assert_close(cache.values[:, 0, :top_k], scores[:, 0, 0])
+
+
+def test_dmtp_native_row_preparation_matches_cpu():
+    dmtp = pytest.importorskip("vllm.v1.worker.gpu.spec_decode.dmtp.native_mtp")
+    num_tokens = 143
+    args = (
+        torch.arange(num_tokens),
+        torch.arange(num_tokens) + 100,
+        torch.randn(num_tokens, 8, dtype=torch.bfloat16),
+        torch.tensor([0, 3, 140, 143], dtype=torch.int32),
+        torch.tensor([3, 1, 0], dtype=torch.int32),
+        3,
+        num_tokens,
+        torch.tensor([2, 0, 1], dtype=torch.int32),
+        torch.tensor([1, 0, 2], dtype=torch.int32),
+        torch.tensor([200, 201, 202, 203]),
+        torch.tensor([300, 301, 302, 303]),
+    )
+
+    class Predictor(torch.nn.Linear):
+        config = SimpleNamespace(hidden_size=4)
+        hc_count = 2
+
+    def prepare(device):
+        predictor = Predictor(8, 4, device=device, dtype=torch.bfloat16)
+        native = dmtp.NativeMTP(predictor, {"native.attn"}, 3, num_tokens)
+        native.prepare(*(arg.to(device) if isinstance(arg, torch.Tensor) else arg for arg in args))
+        return native.input_ids.cpu(), native.positions.cpu(), native.hidden.cpu(), native.last_indices.cpu()
+
+    for actual, expected in zip(prepare("npu"), prepare("cpu"), strict=True):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("use_triton", [False, True])
 @pytest.mark.parametrize("is_neox_style", [False, True])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])

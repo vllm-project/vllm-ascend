@@ -22,6 +22,7 @@ from vllm_ascend.models.qwen4_exp.cache_config import (
     GDN,
     HIDDEN,
     PLE,
+    QSA_MAIN,
     _merge_mamba_state_groups,
     _merge_qsa_composite_groups,
     _prepare_qsa_composite_groups,
@@ -889,6 +890,30 @@ def test_public_qwen4_grouping_and_pool_charge_match_physical_backing() -> None:
         layout.slot_count * layout.slot_backing_size
         + 7 * next(owner.spec.real_page_size_bytes for owner in layout.owners if owner.role == PLE)
     )
+
+
+def test_qwen4_dmtp_full_attention_draft_has_private_cache_bank() -> None:
+    specs = _ungrouped_qwen_specs()
+    native_name = "model.layers.51.self_attn.attn"
+    draft_name = "model.layers.52.self_attn.attn"
+    native_spec = replace(specs[native_name], is_draft=True)
+    specs[native_name] = native_spec
+    specs[draft_name] = native_spec
+
+    def upstream(config, input_specs):
+        return [KVCacheGroupSpec([name], spec) for name, spec in input_specs.items()]
+
+    groups = get_qwen4_exp_kv_cache_groups(object(), specs, upstream)
+    assert groups is not None
+    assert any(group.layer_names == [draft_name] for group in groups)
+    assert any(native_name in group.layer_names and draft_name not in group.layer_names for group in groups)
+    layout = build_qwen4_kv_cache_layout(groups, num_blocks=3)
+    assert layout is not None
+    assert layout.owner(native_name).role == QSA_MAIN
+    assert layout.owner(draft_name).role == HIDDEN
+    backing = layout.allocate_backing(lambda size: torch.empty(size, dtype=torch.uint8))
+    assert backing[draft_name].numel() == 3 * native_spec.page_size_bytes
+    assert backing[draft_name].data_ptr() != backing[native_name].data_ptr()
 
 
 @pytest.mark.parametrize("override", [None, 7])

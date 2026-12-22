@@ -2205,7 +2205,11 @@ def _is_supported_flash_attn_draft(spec: SpeculativeConfig, model_tag: str | Non
             model_tag == "dflash_head"
             and target_text_config is not None
             and target_text_config.model_type in ("glm_moe_dsa", "glm5_next_text", "qwen4_exp", "qwen4_exp_text")
-            and "DFlash2DraftModel" in (spec.draft_model_config.architectures or ())
+            and bool(
+                {"DFlash2DraftModel", "DFlash2Qwen4DMTPDraftModel"}.intersection(
+                    spec.draft_model_config.architectures or ()
+                )
+            )
         )
     if spec.method == "dspark":
         supported_target_architectures = _MINIMAX_M3_ARCHITECTURES | {"GlmMoeDsaForCausalLM"}

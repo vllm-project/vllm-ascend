@@ -248,9 +248,9 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
                     {**intermediate_tensors.tensors, "hidden_states": sp_shard(hidden_states)}
                 )
 
-        if self.aux_hidden_state_layers:
-            # Upstream does not expose completed decoder-layer HC states. Only
-            # DFlash2 uses the local loop that captures and returns them.
+        if self.aux_hidden_state_layers and getattr(self, "_aux_hidden_state_source", "hc_mean") != "hc_mix":
+            # The mean-feature path keeps the completed HC state optimization.
+            # DMTP's next-layer HC mix is available in the upstream forward.
             output = self._forward_with_dflash2_aux(
                 input_ids,
                 positions,

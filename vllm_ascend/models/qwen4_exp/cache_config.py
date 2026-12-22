@@ -396,6 +396,13 @@ def build_qwen4_kv_cache_layout(
     }
     owner_group_ids: dict[str, int] = {}
     unknown: list[tuple[str, KVCacheSpec]] = []
+    qsa_main_names = {
+        name.removesuffix(suffix) + ".attn"
+        for group in kv_cache_groups
+        for name in group.layer_names
+        for suffix in (".indexer.raw_key_cache", ".indexer.compressed_key_cache")
+        if name.endswith(suffix)
+    }
     for group_id, group in enumerate(kv_cache_groups):
         is_draft = getattr(group, "is_eagle_group", False)
         manager_config = getattr(group, "manager_config", None)
@@ -408,7 +415,12 @@ def build_qwen4_kv_cache_layout(
             is_dflash_window = manager_config.manager_cls is DFlashSlidingWindowManager
         for layer_name, spec in get_group_layer_layouts(group).items():
             owner_group_ids[layer_name] = group_id
-            if is_dflash_window and type(spec) is AttentionSpec:
+            is_dense_draft = (
+                (is_draft or getattr(spec, "is_draft", False))
+                and isinstance(spec, FullAttentionSpec)
+                and layer_name not in qsa_main_names
+            )
+            if (is_dflash_window and type(spec) is AttentionSpec) or is_dense_draft:
                 role: str | None = HIDDEN
             else:
                 role = _classify_spec(layer_name, spec, is_draft or is_dflash_window)
@@ -1108,7 +1120,19 @@ def get_qwen4_exp_kv_cache_groups(
         )
         for name, spec in kv_cache_spec.items()
     }
-    groups = get_default_groups(vllm_config, aligned_specs)
+    # DMTP has both QSA native MTP and dense full/sliding DFlash2 layers.
+    # Dense full-attention layers can share a manager policy with QSA but
+    # need independent block tables and private physical KV banks.
+    dense_draft_specs = {
+        name: spec
+        for name, spec in kv_cache_spec.items()
+        if isinstance(spec, FullAttentionSpec) and getattr(spec, "is_draft", False) and name not in owners[0]
+    }
+    groups = get_default_groups(
+        vllm_config, {name: spec for name, spec in aligned_specs.items() if name not in dense_draft_specs}
+    )
+    if dense_draft_specs:
+        groups.extend(get_default_groups(vllm_config, dense_draft_specs))
     groups = _merge_qsa_composite_groups(groups, aligned_specs, *owners)
     groups = _merge_mamba_state_groups(groups, len(owners[0]))
     logger.info(
