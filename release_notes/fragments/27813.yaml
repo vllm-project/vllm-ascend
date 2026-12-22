@@ -1,0 +1,4 @@
+pr: 27813
+entries:
+  - category: bugfix
+    text: The standard and layerwise disaggregated prefill proxies now preserve the full request body when requests arrive in multiple chunks.
