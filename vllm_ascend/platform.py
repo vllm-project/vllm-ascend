@@ -39,6 +39,7 @@ from vllm_ascend.attention.context_parallel.generic_dcp import (
     is_pooled_pcp_producer,
     validate_producer_dcp_config,
 )
+from vllm_ascend.device.device_config import is_950
 from vllm_ascend.device.hardware_profile import (
     AttentionBackendFamily,
     DeviceAdaptorFamily,
@@ -857,6 +858,25 @@ class NPUPlatform(Platform):
                     else:
                         has_topk = True
 
+    @staticmethod
+    def validate_model_config(vllm_config: VllmConfig, ascend_config: AscendConfig) -> None:
+        """Check model-specific hardware and parallelism constraints before worker startup."""
+        from transformers import DiffusionGemmaConfig
+
+        if isinstance(vllm_config.model_config.hf_config, DiffusionGemmaConfig):
+            if vllm_config.parallel_config.prefill_context_parallel_size > 1:
+                raise ValueError(
+                    "DiffusionGemma on Ascend does not support prefill context parallelism. "
+                    "Set --prefill-context-parallel-size to 1."
+                )
+            if ascend_config.finegrained_tp_config.lmhead_tensor_parallel_size > 1:
+                raise ValueError(
+                    "DiffusionGemma on Ascend does not support fine-grained LM-head tensor parallelism. "
+                    "Set finegrained_tp_config.lmhead_tensor_parallel_size to 1 or omit it."
+                )
+            if not is_950():
+                raise ValueError("DiffusionGemma on Ascend requires an Ascend 950DT NPU.")
+
     @classmethod
     def check_and_update_config(cls, vllm_config: VllmConfig) -> None:
         # Lazy import vllm/vllm-ascend to avoid circular import
@@ -925,6 +945,7 @@ class NPUPlatform(Platform):
         # (fused MC2 exclusivity + scheduler extension policies)
         # ascend_config is only used for verification, this object must NOT be modified here
         ascend_config = init_ascend_config(vllm_config)
+        cls.validate_model_config(vllm_config, ascend_config)
         _fix_upstream_eplb_config(vllm_config, ascend_config)
         _validate_deepseek_v4_tp_config(vllm_config)
         _validate_direct_reload_config(vllm_config, ascend_config)
