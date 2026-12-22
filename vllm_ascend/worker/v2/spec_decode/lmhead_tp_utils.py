@@ -108,21 +108,10 @@ def validate_local_argmax_lm_head_mode(
 
     from vllm_ascend.ops.vocab_parallel_embedding import VocabParallelMode
 
-    lm_heads: list[object] = []
-    seen_ids: set[int] = set()
-    top_lm_head = getattr(draft_model, "lm_head", None)
-    if top_lm_head is not None:
-        lm_heads.append(top_lm_head)
-        seen_ids.add(id(top_lm_head))
-    modules_fn = getattr(draft_model, "modules", None)
-    if callable(modules_fn):
-        for module in modules_fn():
-            if isinstance(module, ParallelLMHead) and id(module) not in seen_ids:
-                lm_heads.append(module)
-                seen_ids.add(id(module))
-
-    for lm_head in lm_heads:
-        parallel_mode = getattr(lm_head, "parallel_mode", None)
+    for module in draft_model.modules():
+        if not isinstance(module, ParallelLMHead):
+            continue
+        parallel_mode = getattr(module, "parallel_mode", None)
         if parallel_mode in (VocabParallelMode.PCP_X_TP, VocabParallelMode.FINE_GRAINED):
             raise ValueError(
                 "use_local_argmax_reduction=True is not supported when the draft "
