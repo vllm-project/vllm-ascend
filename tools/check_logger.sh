@@ -17,13 +17,16 @@
 #
 # Check that vllm_ascend modules do not use init_logger(__name__).
 #
-# vllm's logging config registers a handler only for the "vllm" logger
-# namespace.  Any logger created via init_logger(__name__) inside a
-# vllm_ascend module ends up in the "vllm_ascend.*" namespace, which has
-# no handler, so every log call is silently dropped.
+# On Ascend deployments the UCM logging framework replaces vllm.logger.init_logger
+# with a logger whose level lives in a C extension and ignores Python setLevel,
+# so init_logger(__name__) inside a vllm_ascend module produces logs that cannot
+# be controlled from vllm_ascend (runtime_config ascend_log, VLLM_LOGGING_LEVEL).
 #
-# The correct pattern is:
+# The correct patterns are:
 #   from vllm.logger import logger
+# or, for code that must be level-controlled from runtime_config.json:
+#   from vllm_ascend.logger import init_logger_ascend
+#   logger = init_logger_ascend(__name__)
 #
 
 set -euo pipefail
@@ -53,16 +56,18 @@ if [[ $VIOLATIONS -gt 0 ]]; then
     echo ""
     echo "Found $VIOLATIONS violation(s): init_logger(__name__) must not be used in vllm_ascend modules."
     echo ""
-    echo "vllm's logging handler is registered only for the 'vllm' namespace."
-    echo "Loggers created with init_logger(__name__) inside vllm_ascend end up"
-    echo "in the 'vllm_ascend.*' namespace, which has no handler — all log"
-    echo "messages are silently dropped."
+    echo "On Ascend deployments init_logger(__name__) returns a UCM logger whose"
+    echo "level ignores Python setLevel, so the logs cannot be controlled from"
+    echo "runtime_config ascend_log or VLLM_LOGGING_LEVEL."
     echo ""
     echo "Fix: replace"
     echo "   from vllm.logger import init_logger"
     echo "   logger = init_logger(__name__)"
     echo "with"
     echo "   from vllm.logger import logger"
+    echo "or, when the module must be level-controlled from runtime_config.json:"
+    echo "   from vllm_ascend.logger import init_logger_ascend"
+    echo "   logger = init_logger_ascend(__name__)"
     exit 1
 fi
 
