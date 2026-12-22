@@ -1,0 +1,74 @@
+# Test: build vllm-ascend images on the gy005 buildkitd (no push) to observe memory
+# under MAX_JOBS=32 and the A5 FLASH_ATTN_BUILD_JOBS=16 change.
+#
+# Pinned to gy005 ONLY: the runner is selected by two labels
+# (linux-{arch}-cpu-4 + gy-005), which the cn12-001 cpu-4 runners do NOT carry, so
+# jobs never land on cn12. This is a TEST harness only — it never pushes images.
+name: Test Image Build (gy005, no push)
+
+on:
+  workflow_dispatch:
+    inputs:
+      chips:
+        description: 'Chips to build (JSON array), e.g. ["a5"] or ["a2","a3","310p","a5"]'
+        required: false
+        default: '["a5"]'
+        type: string
+      max_jobs:
+        description: 'MAX_JOBS / CARGO_BUILD_JOBS per build'
+        required: false
+        default: '32'
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  setup-matrix:
+    runs-on: linux-amd64-cpu-1-hk
+    outputs:
+      matrix: ${{ steps.m.outputs.matrix }}
+    steps:
+      - name: Generate matrix
+        id: m
+        run: |
+          CHIPS='${{ inputs.chips || '["a5"]' }}'
+          ALL=$(jq -nc '[
+            {target:"a2",   soc:"910b", dockerfile:"Dockerfile"},
+            {target:"a3",   soc:"a3",   dockerfile:"Dockerfile.a3"},
+            {target:"310p", soc:"310p", dockerfile:"Dockerfile.310p"},
+            {target:"a5",   soc:"950",  dockerfile:"Dockerfile.a5"}
+          ]')
+          MATRIX=$(echo "$ALL" | jq -c --argjson chips "$CHIPS" '
+            [ .[] as $c | select($chips | index($c.target)) | ["amd64","arm64"][] as $p | $c + {platforms:$p} ]')
+          echo "matrix={\"include\":$MATRIX}" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: setup-matrix
+    name: Build ${{ matrix.target }}-${{ matrix.platforms }}
+    # gy005 only: two labels (arch + gy-005). Does NOT match cn12-001 runners.
+    runs-on: ${{ fromJSON(format('["{0}","gy-005"]', matrix.platforms == 'amd64' && 'linux-amd64-cpu-4' || 'linux-aarch64-cpu-4')) }}
+    container:
+      image: swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:9.3.0_20261217171500-${{ matrix.soc }}-ubuntu22.04-py3.12
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Build image (test only, no push)
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          push: false
+          tags: |
+            quay.io/ascend/vllm-ascend:test-${{ matrix.target }}-${{ matrix.platforms }}
+          build-args: |
+            COMPILE_CUSTOM_KERNELS=1
+            MAX_JOBS=${{ inputs.max_jobs }}
+            CARGO_BUILD_JOBS=${{ inputs.max_jobs }}
