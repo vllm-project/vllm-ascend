@@ -126,6 +126,8 @@ curl -f -X POST 'http://127.0.0.1:8000/wake_up'
 - On A3, Level 1 starts CPU imports and ModelSlim weight name mapping
   during the snapshot copy for TP. With DP, preparation starts after the
   copy to avoid competing with weight transfers for host bandwidth.
+  Level 2 starts CPU preparation after the old workers exit when the load
+  format is `auto` or `safetensors`. Workers read model files only on wake.
   This requires the default Ascend worker, `spawn`, no NUMA binding and
   `trust_remote_code=False`.
   Budget extra host RAM for one waiting process per rank. These processes

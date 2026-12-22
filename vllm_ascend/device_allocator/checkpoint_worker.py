@@ -58,4 +58,5 @@ class CheckpointWorker(NPUWorker):
         freeze_gc_heap()
         wait_for_wake(path)
         super().__init__(vllm_config=vllm_config, **kwargs)
-        vllm_config.load_config.load_format = _RESTORE_FORMAT
+        if vllm_config.load_config.load_format == "dummy":
+            vllm_config.load_config.load_format = _RESTORE_FORMAT

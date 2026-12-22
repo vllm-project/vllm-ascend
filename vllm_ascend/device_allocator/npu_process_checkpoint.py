@@ -170,10 +170,14 @@ class _CheckpointTrace(set[Path]):
         super().clear()
 
 
-def _index_weights(worker):
+def _index_weights(worker, generated_paths=None):
     compilation = worker.vllm_config.compilation_config
     if envs.VLLM_USE_AOT_COMPILE and isinstance(getattr(compilation, "traced_files", None), set):
         compilation.traced_files = _CheckpointTrace(compilation.traced_files)
+        # Use the previous rank's generated filenames for both levels.
+        # vLLM validates real sources and computes the cache key as usual.
+        if generated_paths:
+            compilation.traced_files.update(generated_paths[worker.rank])
 
     # Hold live references for in-place updates. Walking the model again after
     # profiling would include KV views with gaps and graph workspaces.
@@ -243,19 +247,16 @@ def _transfer(path: Path, tensors, restore: bool):
 
 
 @torch.inference_mode()
-def _checkpoint_weights(worker, directory: str, restore: bool, generated_paths=None):
+def _checkpoint_weights(worker, directory: str, restore: bool):
     worker.synchronize_device()
     size = _transfer(Path(directory) / str(worker.rank), worker._sleep_weights, restore)
     worker.synchronize_device()
     logger.info("Rank %d %s %d bytes of model state", worker.rank, "restored" if restore else "saved", size)
+
+
+def _generated_paths(worker) -> tuple[Path, ...]:
     trace = getattr(worker.vllm_config.compilation_config, "traced_files", None)
-    if not isinstance(trace, _CheckpointTrace):
-        return ()
-    if not restore:
-        return trace.generated or ()
-    # Restore only this rank's pseudo-paths. vLLM still validates the real
-    # sources and computes its own cache key from the current configuration.
-    trace.update(generated_paths[worker.rank])
+    return (trace.generated or ()) if isinstance(trace, _CheckpointTrace) else ()
 
 
 def _trim_normal_pages() -> None:
@@ -294,6 +295,7 @@ def _release_resources(worker):
     worker.synchronize_device()
     CaMemAllocator.get_instance().sleep(offload_tags=())
     _trim_normal_pages()
+    return _generated_paths(worker)
 
 
 class CheckpointRejected(OSError):
@@ -410,9 +412,10 @@ class NPUProcessCheckpoint:
         else:
             self._pool = MultiprocExecutor(self._pool_config())
         try:
-            self._sizes = self._rpc(_index_weights)
+            self._sizes = self._rpc(_index_weights, self._generated_paths)
+            self._generated_paths = []
             if self._snapshot is not None:
-                self._rpc(_checkpoint_weights, self._snapshot.name, True, self._generated_paths)
+                self._rpc(_checkpoint_weights, self._snapshot.name, True)
             if self._failure_callback is not None:
                 self.pool.register_failure_callback(self._failure_callback)
         except BaseException:
@@ -467,7 +470,6 @@ class NPUProcessCheckpoint:
         if self._snapshot is not None:
             self._snapshot.cleanup()
             self._snapshot = None
-            self._generated_paths = []
 
     def suspend(self, level: int = 1) -> None:
         """Save live weights if requested and release the entire worker world."""
@@ -475,6 +477,14 @@ class NPUProcessCheckpoint:
             raise RuntimeError("No active NPU workers to checkpoint")
         # Keep the outgoing DP rendezvous alive through its last collective.
         old_store = self._worker_store
+        pc = self._config.parallel_config
+        preload = (
+            envs.VLLM_WORKER_MULTIPROC_METHOD == "spawn"
+            and pc.worker_cls == "vllm_ascend.worker.worker.NPUWorker"
+            and not pc.numa_bind
+            and not self._config.model_config.trust_remote_code
+            and get_current_hardware_profile().supports_checkpoint_preload
+        )
         if level == 1:
             try:
                 self._reserve()
@@ -484,24 +494,19 @@ class NPUProcessCheckpoint:
                     raise CheckpointRejected(str(exc)) from exc
                 raise
             assert self._snapshot is not None
-            pc = self._config.parallel_config
-            preload = (
-                envs.VLLM_WORKER_MULTIPROC_METHOD == "spawn"
-                and pc.worker_cls == "vllm_ascend.worker.worker.NPUWorker"
-                and not pc.numa_bind
-                and not self._config.model_config.trust_remote_code
-                and get_current_hardware_profile().supports_checkpoint_preload
-            )
             # Eight simultaneous imports can compete with both DP replicas
             # for host bandwidth during the weight copy.
             if preload and pc.data_parallel_size == 1:
-                self._preloaded = PreloadedPool(self._pool_config(), self._snapshot.name)
-            self._generated_paths = self._rpc(_checkpoint_weights, self._snapshot.name, False)
+                self._preloaded = PreloadedPool(self._pool_config())
+            self._rpc(_checkpoint_weights, self._snapshot.name, False)
             if preload and pc.data_parallel_size > 1:
-                self._preloaded = PreloadedPool(self._pool_config(), self._snapshot.name)
-        self._rpc(_release_resources)
+                self._preloaded = PreloadedPool(self._pool_config())
+        self._generated_paths = self._rpc(_release_resources)
         self._stop_pool()
         self._pending_kv = True
+        if level == 2 and preload and self._config.load_config.load_format in ("auto", "safetensors"):
+            # Avoid CPU contention with teardown. Read model files only on wake.
+            self._preloaded = PreloadedPool(self._pool_config())
         if self._preloaded is None:
             self._worker_store = None
         del old_store

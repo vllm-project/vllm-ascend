@@ -198,10 +198,9 @@ class TestCheckpointExecutor(TestCase):
             for (_, actual), (_, expected) in zip(target, source):
                 torch.testing.assert_close(actual, expected)
 
-    @patch.object(storage, "_transfer", return_value=4)
     @patch.object(storage, "collect_transferable_tensors", return_value=[("weight", torch.zeros(1))])
     @patch.object(storage.envs, "VLLM_USE_AOT_COMPILE", True)
-    def test_checkpoint_replays_only_generated_paths_per_rank(self, collect, transfer):
+    def test_checkpoint_replays_only_generated_paths_per_rank(self, collect):
         worker = MagicMock(rank=1)
         config = worker.vllm_config.compilation_config
         config.traced_files = {Path("source.py")}
@@ -214,25 +213,23 @@ class TestCheckpointExecutor(TestCase):
         # Later compilations use the first backend's cache directory.
         trace.add(Path("<later>"))
         trace.clear()
-        saved = storage._checkpoint_weights(worker, "/unused", False)
+        saved = storage._generated_paths(worker)
         self.assertEqual(saved, (marker,))
 
         config.traced_files = {Path("current.py")}
-        storage._index_weights(worker)
-        storage._checkpoint_weights(worker, "/unused", True, [(Path("<other>"),), saved])
+        storage._index_weights(worker, [(Path("<other>"),), saved])
         self.assertEqual(config.traced_files, {Path("current.py"), marker})
         config.traced_files.clear()
-        self.assertEqual(storage._checkpoint_weights(worker, "/unused", False), saved)
+        self.assertEqual(storage._generated_paths(worker), saved)
 
-    @patch.object(storage, "_transfer", return_value=4)
     @patch.object(storage, "collect_transferable_tensors", return_value=[("weight", torch.zeros(1))])
     @patch.object(storage.envs, "VLLM_USE_AOT_COMPILE", False)
-    def test_checkpoint_without_aot_leaves_trace_alone(self, collect, transfer):
+    def test_checkpoint_without_aot_leaves_trace_alone(self, collect):
         worker = MagicMock(rank=0)
         trace = worker.vllm_config.compilation_config.traced_files = {Path("model.py")}
         storage._index_weights(worker)
-        self.assertEqual(storage._checkpoint_weights(worker, "/unused", False), ())
-        storage._checkpoint_weights(worker, "/unused", True, [(Path("<unused>"),)])
+        self.assertEqual(storage._generated_paths(worker), ())
+        storage._index_weights(worker, [(Path("<unused>"),)])
         self.assertIs(worker.vllm_config.compilation_config.traced_files, trace)
         self.assertEqual(trace, {Path("model.py")})
 
@@ -285,7 +282,7 @@ class TestCheckpointExecutor(TestCase):
         self.assertTrue(all(not hasattr(t, "dummy_weight_value") for t in matrices))
         self.assertEqual(explicit.dummy_weight_value, 7)
 
-    def make_executor(self, *, missing_dcmi=False, **parallel):
+    def make_executor(self, *, missing_dcmi=False, load_format="auto", **parallel):
         config = MagicMock()
         config.parallel_config = SimpleNamespace(
             nnodes=1,
@@ -320,6 +317,7 @@ class TestCheckpointExecutor(TestCase):
             enable_sleep_mode=True,
             sleep_preserve_parameter_names=[],
         )
+        config.load_config = SimpleNamespace(load_format=load_format, model_loader_extra_config={"num_threads": 16})
         config.lora_config = config.speculative_config = config.weight_transfer_config = None
         config.kv_transfer_config = config.ec_transfer_config = None
         config.cache_config.enable_extensible_kv_cache = False
@@ -477,27 +475,31 @@ class TestCheckpointExecutor(TestCase):
     def test_preload_waits_for_wake_or_shutdown(self, profile):
         profile.return_value.supports_checkpoint_preload = True
         worker = "vllm_ascend.worker.worker.NPUWorker"
-        for cancel in (False, True):
-            with self.subTest(cancel=cancel):
+        for level, cancel in ((1, False), (1, True), (2, False), (2, True)):
+            with self.subTest(level=level, cancel=cancel):
                 executor, _, new = self.make_executor(worker_cls=worker)
                 importing = Event()
                 initialized = Event()
 
                 def start(config, importing=importing, initialized=initialized, new=new):
                     importing.set()
-                    preload.wait_for_wake(config.load_config.model_loader_extra_config.pop("wake_gate"))
+                    preload.wait_for_wake(config.load_config.model_loader_extra_config["wake_gate"])
                     initialized.set()
                     return new
 
                 with patch.object(preload, "MultiprocExecutor", side_effect=start) as factory:
-                    executor.sleep(1)
+                    executor.sleep(level)
                     self.assertTrue(importing.wait(5))
                     self.assertFalse(initialized.is_set())
                     self.assertEqual(executor.parallel_config.worker_cls, worker)
                     config = factory.call_args.args[0]
                     self.assertEqual(config.parallel_config.worker_cls, preload.CHECKPOINT_WORKER_CLS)
-                    self.assertEqual(config.load_config.load_format, "dummy")
-                    folder = Path(executor._checkpoint._snapshot.name)
+                    self.assertEqual(config.load_config.load_format, "dummy" if level == 1 else "auto")
+                    extra = config.load_config.model_loader_extra_config
+                    self.assertEqual("num_threads" in extra, level == 2)
+                    self.assertEqual(executor.vllm_config.load_config.model_loader_extra_config, {"num_threads": 16})
+                    self.assertEqual(executor._checkpoint._snapshot is None, level == 2)
+                    folder = Path(extra["wake_gate"]).parent
                     if not cancel:
                         executor.wake_up(["weights"])
                         self.assertTrue(initialized.is_set())
@@ -615,6 +617,17 @@ class TestCheckpointExecutor(TestCase):
         self.assertTrue(executor.is_failed)
         new.shutdown.assert_called_once()
         self.assertFalse(Path(snapshot.name).exists())
+
+    @patch.object(storage.envs, "VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+    @patch.object(storage, "PreloadedPool")
+    @patch.object(storage, "get_current_hardware_profile")
+    def test_custom_l2_loader_stays_synchronous(self, profile, preload_pool):
+        profile.return_value.supports_checkpoint_preload = True
+        executor, _, new = self.make_executor(worker_cls="vllm_ascend.worker.worker.NPUWorker", load_format="custom")
+        executor.sleep(2)
+        preload_pool.assert_not_called()
+        executor.wake_up()
+        self.assertIs(executor._checkpoint.pool, new)
 
     def test_staged_l1_wake_releases_backup_before_kv(self):
         executor, _, new = self.make_executor()
