@@ -16,7 +16,7 @@ from vllm_ascend.attention import dsa_v41 as v41
 from vllm_ascend.attention.context_parallel.dsa_cp import (
     AscendDSAPCPMetadataBuilder,
 )
-from vllm_ascend.attention.context_parallel.dsa_v41_dcp import DCPReadLayout
+from vllm_ascend.attention.context_parallel.dsa_v41_dcp import DCPReadLayout, PackedPageReadLayout
 from vllm_ascend.attention.dsa_v41 import (
     AscendDSAV41AttentionMetadataBuilder,
     AscendDSAV41FoldedIndexMetadataBuilder,
@@ -227,6 +227,22 @@ def build_v41_pcp_c2_metadata(
     )
 
 
+@dataclass
+class _DCPLongKVSnapshot:
+    source: str
+    pages: torch.Tensor
+    layout: PackedPageReadLayout | None = None
+    packed: torch.Tensor | None = None
+
+    def read(self, layout):
+        if layout is None:
+            return self.pages
+        if self.layout is not layout:
+            self.packed = layout.gather(self.pages)
+            self.layout = layout
+        return self.packed
+
+
 @dataclass(kw_only=True)
 class AscendDSAV41PCPMetadata(AscendDSAV41Metadata):
     """Rank-local query metadata with a canonical replicated-cache view."""
@@ -235,6 +251,9 @@ class AscendDSAV41PCPMetadata(AscendDSAV41Metadata):
     # Maps scheduler token order to the rank-major gathered layout.
     hidden_restore_idx: torch.Tensor
     c2_metadata: V41PCPC2Metadata
+    reuse_dcp_long_kv: bool = False
+    dcp_long_kv_snapshot: _DCPLongKVSnapshot | None = None
+    packed_read_layout: PackedPageReadLayout | None = None
 
     @classmethod
     def from_local_metadata(
@@ -457,7 +476,21 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
             slot_mapping=local_slot_mapping,
         )
 
-    def _attach_dcp_read_layout(self, metadata: AscendDSAV41Metadata, *, global_cache: bool = False) -> None:
+    @staticmethod
+    def _page_lengths(metadata, use_cpu):
+        # MRV2 can expose optimistic lengths during speculation. Never copy
+        # lengths back from the device or use an upper bound for page reads.
+        lengths = metadata.seq_lens_cpu
+        if not use_cpu or lengths is None or lengths.device.type != "cpu" or len(lengths) < metadata.num_actual_reqs:
+            return metadata.seq_lens
+        actual = metadata.num_actual_reqs
+        if actual < metadata.num_reqs:
+            return torch.nn.functional.pad(lengths[:actual], (0, metadata.num_reqs - actual))
+        return lengths[:actual]
+
+    def _attach_dcp_read_layout(
+        self, metadata: AscendDSAV41Metadata, *, global_cache: bool = False, use_cpu=False
+    ) -> None:
         if self.dcp_size > 1 and self._cache_kind in {"long_kv", "index_k"}:
             # C2 cache lengths in metadata are already compressed. Page striping
             # uses the original batch lengths and the logical block size.
@@ -465,10 +498,11 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
             batch = builder.common_v41_batch_metadata["batch"]
             metadata.dcp_read_layout = DCPReadLayout.build(
                 metadata.block_table,
-                batch["seq_lens"],
+                self._page_lengths(metadata, use_cpu),
                 batch["max_cache_seq_len"],
                 metadata.logical_block_size,
                 self.dcp_size,
+                plans=builder.common_v41_batch_metadata.setdefault("dcp_page_plans", {}),
             )
 
     def build(
@@ -512,6 +546,12 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
             mode = (has_prefill, has_prefill or self._is_decode_sharded)
             shared["mode"] = mode
         has_prefill, needs_global_metadata = mode
+        use_cpu = (
+            has_prefill
+            and not full_graph_mode
+            and not pcp_context.global_batch.is_dummy
+            and self.vllm_config.speculative_config is None
+        )
         self._global_builder.take_device_metadata_tasks()
 
         if needs_global_metadata:
@@ -570,7 +610,7 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
             if global_rope is not None:
                 global_kwargs["rope_views"] = global_rope
             global_metadata = self._build_global_metadata(common_prefix_len, global_common, fast_build, global_kwargs)
-            self._attach_dcp_read_layout(global_metadata, global_cache=True)
+            self._attach_dcp_read_layout(global_metadata, global_cache=True, use_cpu=use_cpu)
 
         if needs_global_metadata and local_common.num_actual_tokens == 0:
             local_metadata = self._build_empty_local_metadata(local_common)
@@ -630,9 +670,44 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
                 buffer_capacity=max(self._max_tokens, self._seq_lens.numel()),
             )
             shared["c2_metadata"] = c2_metadata
-        return AscendDSAV41PCPMetadata.from_local_metadata(
+        result = AscendDSAV41PCPMetadata.from_local_metadata(
             local_metadata, global_metadata, local_common.num_input_tokens, pcp_context.hidden_restore_idx, c2_metadata
         )
+        transfer = getattr(self.vllm_config, "kv_transfer_config", None)
+        if (
+            self._uses_a5_packed_cache
+            and transfer is not None
+            and transfer.is_kv_producer
+            and self.vllm_config.model_config.enforce_eager
+            and not pcp_context.global_batch.is_dummy
+            and self._cache_kind in {"swa", "long_kv", "index_k"}
+        ):
+            # Even a worker with no local queries must follow the same collective schedule.
+            result.reuse_dcp_long_kv = (
+                layout is not None
+                and self._cache_kind == "long_kv"
+                and has_prefill
+                and self.vllm_config.parallel_config.pipeline_parallel_size == 1
+            )
+            if result.num_actual_tokens:
+                table = result.dcp_read_layout.block_table if result.dcp_read_layout is not None else result.block_table
+                offsets = result.query_start_loc_cpu
+                use_host = (
+                    use_cpu and offsets is not None and offsets.device.type == "cpu" and len(offsets) > result.num_reqs
+                )
+                lengths = self._page_lengths(result, use_host)
+                result.packed_read_layout = PackedPageReadLayout.build(
+                    table,
+                    lengths,
+                    offsets[: result.num_reqs + 1]
+                    if use_host and lengths.device.type == "cpu"
+                    else result.query_start_loc,
+                    result.max_seq_len,
+                    result.logical_block_size,
+                    self._window_size if self._cache_kind == "swa" else None,
+                    plans=shared.setdefault("packed_page_plans", {}),
+                )
+        return result
 
 
 class AscendDSAV41PCPStateMetadataBuilder(
@@ -675,33 +750,75 @@ class AscendDSAV41PCPImpl(_ReplicatedCacheImpl):
 
     supports_pcp: ClassVar[bool] = True
 
+    last_dcp_consumer: int | None = None
+
     def _read_index_cache(self, attn, read_metadata):
         source_cache, read_metadata = super()._read_index_cache(attn, read_metadata)
         if (layout := read_metadata.dcp_read_layout) is not None:
+            # A5 QSLI consumes only the folded K/scale twin.
+            if self.role.uses_candidate_filter and getattr(attn.indexer, "packed_cache_ops", None) is not None:
+                source_cache = (source_cache[-1],)
             group = get_dcp_group()
             source_cache = tuple(layout.gather(plane, group) for plane in source_cache)
             read_metadata = dataclasses.replace(read_metadata, block_table=layout.block_table)
+        if (ordered := getattr(read_metadata, "packed_read_layout", None)) is not None:
+            source_cache = tuple(ordered.gather(plane) for plane in source_cache)
+            read_metadata = dataclasses.replace(read_metadata, block_table=ordered.block_table)
         return source_cache, read_metadata
 
-    def _forward_attention(self, attn, q, metadata, compressed_indices, *, source_cache=None):
+    def _read_dcp_long_kv(self, attention, source_cache, ordered=None):
+        layout = attention.dcp_read_layout
+        if not getattr(attention, "reuse_dcp_long_kv", False):
+            pages = layout.gather(source_cache, get_dcp_group())
+            return ordered.gather(pages) if ordered is not None else pages
+
+        # Source layers have just finished writing this chunk. Always refresh
+        # there, even if a previous execution using this metadata was interrupted.
+        if self.last_dcp_consumer is None:
+            self.last_dcp_consumer = self.topology.kv_consumers(self.role.kv_source_layer)[-1]
+        snapshot = attention.dcp_long_kv_snapshot
+        if self.role.is_kv_source or snapshot is None or snapshot.source != self.long_kv_source_prefix:
+            pages = layout.gather(source_cache, get_dcp_group())
+            snapshot = _DCPLongKVSnapshot(self.long_kv_source_prefix, pages)
+
+        if self.role.layer_idx == self.last_dcp_consumer:
+            attention.dcp_long_kv_snapshot = None
+        else:
+            attention.dcp_long_kv_snapshot = snapshot
+        return snapshot.read(ordered)
+
+    def _forward_attention(self, attn, q, metadata, compressed_indices, *, source_cache=None, swa_cache=None):
         attention = metadata.attention
-        if attention is not None and (layout := attention.dcp_read_layout) is not None:
-            if source_cache is None and self.role.has_long_context:
+        packed = getattr(attn, "packed_cache_ops", None) is not None
+        ordered = getattr(attention, "packed_read_layout", None) if packed else None
+        layout = attention.dcp_read_layout if attention is not None else None
+        if layout is not None or ordered is not None:
+            if source_cache is None:
                 source_cache = get_forward_context().no_compile_layers[self.long_kv_source_prefix].kv_cache
-            source_cache = layout.gather(source_cache, get_dcp_group())
-            metadata = dataclasses.replace(
-                metadata, attention=dataclasses.replace(attention, block_table=layout.block_table)
-            )
-        return super()._forward_attention(attn, q, metadata, compressed_indices, source_cache=source_cache)
+            if layout is not None:
+                source_cache = self._read_dcp_long_kv(attention, source_cache, ordered)
+            else:
+                assert ordered is not None
+                source_cache = ordered.gather(source_cache)
+            table = ordered.block_table if ordered is not None else layout.block_table
+            metadata = dataclasses.replace(metadata, attention=dataclasses.replace(attention, block_table=table))
+        if packed and (swa := getattr(metadata.swa, "packed_read_layout", None)) is not None:
+            if swa_cache is None:
+                swa_cache = attn.dsa_attn.swa_cache_layer.kv_cache
+            swa_cache = swa.gather(swa_cache)
+            metadata = dataclasses.replace(metadata, swa=dataclasses.replace(metadata.swa, block_table=swa.block_table))
+        return super()._forward_attention(
+            attn, q, metadata, compressed_indices, source_cache=source_cache, swa_cache=swa_cache
+        )
 
     def _supply_cache_pages(self, attn, metadata, forward_context):
         # Another PCP rank may have queries for pages held by this rank.
         # Match its index-plane collectives followed by its long-KV collective.
         if metadata.indexer is not None and metadata.indexer.cache.dcp_read_layout and self.role.is_index_source:
             self._read_index_cache(attn, metadata.indexer.cache)
-        if metadata.attention is not None and (layout := metadata.attention.dcp_read_layout) is not None:
+        if metadata.attention is not None and metadata.attention.dcp_read_layout is not None:
             source = forward_context.no_compile_layers[self.long_kv_source_prefix].kv_cache
-            layout.gather(source, get_dcp_group())
+            self._read_dcp_long_kv(metadata.attention, source)
 
     def _prepare_inputs_and_caches(self, attn, hidden_states, metadata, metadata_by_prefix):
         swa = metadata.swa

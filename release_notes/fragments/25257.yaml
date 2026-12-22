@@ -1,0 +1,7 @@
+pr: 25257
+entries:
+  - category: performance
+    text: >-
+      DeepSeek V4.1 Flash eager prefill on Ascend 950 can return the first token
+      sooner with combined PCP and DCP by reusing packed long-context KV pages
+      across attention layers.
