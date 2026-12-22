@@ -52,45 +52,55 @@ def _make_stage(start, end, source):
     stage._mtp_hidden_buffer = None
     stage.hyper_connection_mixer = _Mixer()
     stage._aux_hidden_state_source = source
-    stage._set_aux_hidden_state_layers((0, 2, 3, 4))
+    stage._block_input_handles = []
+    stage._native_aux_enabled = True
+    stage._pp_dflash2_relay = True
+    stage._set_aux_hidden_state_layers((0, 1, 2, 3, 4))
     return stage
 
 
 class TestDFlash2PipelineAux(TestCase):
-    def test_pp2_relays_taps_in_global_order(self):
+    def test_pp_relays_taps_in_global_order_with_native_capture_available(self):
         inputs = torch.tensor([[1.0], [5.0]])
         positions = torch.arange(len(inputs))
         cases = (
-            ("hc_mean", (0, 5, 9, 14), 2),
-            ("hc_mix", (10, 33, 46, 10), 1),
+            ("hc_mean", (0, 2, 5, 9, 14), (2, 3)),
+            ("hc_mix", (10, 21, 33, 46, 10), (1, 2)),
         )
-        for source, offsets, sender_count in cases:
-            with self.subTest(source=source):
-                self._check_pp2_taps(source, offsets, sender_count, inputs, positions)
+        for source, offsets, wire_counts in cases:
+            for stage_ends in ((2, 4), (1, 2, 4)):
+                with self.subTest(source=source, pp=len(stage_ends)):
+                    self._check_pp_taps(source, offsets, wire_counts, stage_ends, inputs, positions)
 
-    def _check_pp2_taps(self, source, offsets, sender_count, inputs, positions):
-        group = SimpleNamespace(is_first_rank=True, is_last_rank=False, world_size=2)
+    def _check_pp_taps(self, source, offsets, wire_counts, stage_ends, inputs, positions):
+        group = SimpleNamespace(world_size=len(stage_ends))
+        wire = None
+        start = 0
         with (
             patch.object(qwen4_model, "get_pp_group", return_value=group),
             patch.object(qwen4_model, "model_parallel_is_initialized", return_value=True),
             patch.object(parallel_state, "get_pp_group", return_value=group),
             patch.object(parallel_state, "model_parallel_is_initialized", return_value=True),
         ):
-            sender = _make_stage(0, 2, source)
-            wire = sender.forward(None, positions, inputs_embeds=inputs)
-            self.assertIsInstance(wire, IntermediateTensors)
-            expected_keys = tuple(f"aux_hidden_states_{i}" for i in range(sender_count))
-            self.assertEqual(set(wire.tensors), {"hidden_states", *expected_keys})
-            for key, offset in zip(expected_keys, offsets[:sender_count], strict=True):
-                torch.testing.assert_close(wire[key], inputs + offset)
+            for rank, end in enumerate(stage_ends):
+                group.is_first_rank = rank == 0
+                group.is_last_rank = rank == len(stage_ends) - 1
+                stage = _make_stage(start, end, source)
+                handler = PPHandler.__new__(PPHandler)
+                handler.configure_aux_hidden_state_relay(SimpleNamespace(model=stage))
+                output = stage.forward(None, positions, intermediate_tensors=wire, inputs_embeds=inputs)
+                if group.is_last_rank:
+                    sampled, aux = handler.add_upstream_aux_hidden_states(wire, output)
+                    break
 
-            group.is_first_rank, group.is_last_rank = False, True
-            receiver = _make_stage(2, 4, source)
-            handler = PPHandler.__new__(PPHandler)
-            handler.configure_aux_hidden_state_relay(SimpleNamespace(model=receiver))
-            self.assertEqual(handler.upstream_aux_keys, expected_keys)
-            output = receiver.forward(None, positions, intermediate_tensors=wire)
-            sampled, aux = handler.add_upstream_aux_hidden_states(wire, output)
+                self.assertIsInstance(output, IntermediateTensors)
+                wire = handler.relay_aux_hidden_states(wire, output)
+                count = wire_counts[end - 1]
+                expected_keys = tuple(f"aux_hidden_states_{i}" for i in range(count))
+                self.assertEqual(set(wire.tensors), {"hidden_states", *expected_keys})
+                for key, offset in zip(expected_keys, offsets[:count], strict=True):
+                    torch.testing.assert_close(wire[key], inputs + offset)
+                start = end
 
         torch.testing.assert_close(sampled, inputs + 10)
         for state, offset in zip(aux, offsets, strict=True):

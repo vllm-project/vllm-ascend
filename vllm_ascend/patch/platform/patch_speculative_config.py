@@ -234,7 +234,27 @@ if "glm5_next_mtp" not in get_args(speculative_config.MTPModelTypes):
 _QWEN4_EXP_SPECULATIVE_METHOD_ERROR = (
     "Qwen4Exp speculative decoding supports only its native MTP checkpoint and linear n-gram proposers"
 )
+_QWEN4_EXP_DSPARK_AUX_SOURCES = ("block_input", "hc_mix")
 _QWEN4_EXP_PATCH_MARK = "_ascend_qwen4_exp_speculative_patch"
+
+
+def _supports_native_qwen4_exp_hc_mix() -> bool:
+    """Return True when upstream Qwen4Exp supports native 'hc_mix' aux capture."""
+    try:
+        from vllm.models.qwen4_exp.common import hyperconnection as qwen4_hc
+    except ImportError:
+        return False
+    resolver = getattr(qwen4_hc, "resolve_aux_hidden_state_source", None)
+    sources = getattr(qwen4_hc, "_AUX_HIDDEN_STATE_SOURCES", ())
+    return callable(resolver) and (not sources or "hc_mix" in sources)
+
+
+def _normalize_qwen4_dflash2_aux_source(draft_hf_config) -> None:
+    aux_source = getattr(draft_hf_config, "aux_hidden_state", None)
+    artifact = getattr(draft_hf_config, "specforge_artifact", None)
+    is_sglang = isinstance(artifact, dict) and artifact.get("format") == "sglang"
+    if aux_source == "block_input" or (aux_source in (None, "") and is_sglang):
+        draft_hf_config.aux_hidden_state = "hc_mix"
 
 
 def _install_qwen4_exp_speculative_patch() -> None:
@@ -255,8 +275,44 @@ def _install_qwen4_exp_speculative_patch() -> None:
         draft_model_config = getattr(spec_config, "draft_model_config", None)
         draft_architectures = getattr(draft_model_config, "architectures", None) or ()
         is_dflash2 = getattr(spec_config, "method", None) == "dflash" and "DFlash2DraftModel" in draft_architectures
-        if not is_dflash2:
+        # Remove this exception with the local block-input hooks once
+        # https://github.com/vllm-project/vllm/pull/72364 reaches both pins.
+        draft_hf_config = getattr(draft_model_config, "hf_config", None)
+        aux_source = getattr(draft_hf_config, "aux_hidden_state", None)
+        parallel_config = getattr(vllm_config, "parallel_config", None)
+        is_dspark_method = getattr(spec_config, "method", None) == "dspark"
+        is_dspark = (
+            is_dspark_method
+            and "Qwen3DSparkModel" in draft_architectures
+            and aux_source in _QWEN4_EXP_DSPARK_AUX_SOURCES
+            and getattr(parallel_config, "pipeline_parallel_size", 1) == 1
+        )
+        if (
+            is_dspark
+            and draft_hf_config is not None
+            and aux_source == "block_input"
+            and _supports_native_qwen4_exp_hc_mix()
+        ):
+            # Normalize legacy DSpark 'block_input' alias to upstream's 'hc_mix'
+            # before model construction invokes resolve_aux_hidden_state_source().
+            draft_hf_config.aux_hidden_state = "hc_mix"
+        if (
+            is_dflash2
+            and draft_hf_config is not None
+            and (getattr(parallel_config, "pipeline_parallel_size", 1) == 1 or _supports_native_qwen4_exp_hc_mix())
+        ):
+            _normalize_qwen4_dflash2_aux_source(draft_hf_config)
+        if not (is_dflash2 or is_dspark):
             _upstream(vllm_config)
+            if is_dspark_method:
+                # Newer upstream releases allow 'dspark' broadly on OOT platforms;
+                # keep Ascend Qwen4Exp DSpark gated to the supported Qwen3DSparkModel,
+                # PP=1, and block_input/hc_mix combination.
+                raise NotImplementedError(
+                    "Qwen4Exp DSpark speculative decoding on Ascend currently supports "
+                    "only Qwen3DSparkModel with aux_hidden_state in ('block_input', 'hc_mix') "
+                    "and pipeline_parallel_size == 1"
+                )
             return
 
         try:

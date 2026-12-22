@@ -52,6 +52,7 @@ from vllm_ascend.ops.triton.qwen4_exp.hc import (
     hc_gate_mix,
     hc_silu,
 )
+from vllm_ascend.utils import vllm_version_is
 
 from . import ple_embedding  # noqa: F401 - register the OOT host embedding before model construction
 from .hc_fused import AscendTextGatedResidual, prepare_model_textgr_weights
@@ -149,8 +150,39 @@ def filter_skipped_qsa_scales(
     return ((name, weight) for name, weight in weights if name not in skipped)
 
 
+_UPSTREAM_QWEN4_EXP_MODEL = upstream_model.Qwen4ExpModel
+
+
+def _uses_qwen4_block_input(vllm_config: VllmConfig) -> bool:
+    spec = getattr(vllm_config, "speculative_config", None)
+    if spec is None:
+        return False
+    parallel_config = getattr(vllm_config, "parallel_config", None)
+    if getattr(parallel_config, "pipeline_parallel_size", 1) != 1:
+        return False
+    draft_model_config = getattr(spec, "draft_model_config", None)
+    draft_hf_config = getattr(draft_model_config, "hf_config", None)
+    aux_hidden_state = getattr(draft_hf_config, "aux_hidden_state", None)
+    method = getattr(spec, "method", None)
+    if method == "dspark":
+        return aux_hidden_state in ("block_input", "hc_mix")
+    if method != "dflash":
+        return False
+    architectures = (
+        getattr(draft_model_config, "architectures", None) or getattr(draft_hf_config, "architectures", None) or ()
+    )
+    if "DFlash2DraftModel" not in architectures:
+        return False
+    # The platform config patch normalizes SGLang checkpoint defaults and
+    # the legacy block_input alias to hc_mix before model construction.
+    return aux_hidden_state in ("block_input", "hc_mix")
+
+
 class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
-    """Qwen4Exp backbone with Ascend graph and DFlash2 auxiliary outputs."""
+    """Qwen4Exp backbone with Ascend graph and speculative decoding outputs."""
+
+    _block_input_enabled = False
+    _native_aux_enabled = False
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         parallel = vllm_config.parallel_config
@@ -182,7 +214,8 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
             and spec.method == "dflash"
             and "DFlash2DraftModel" in (getattr(draft_config, "architectures", None) or ())
         )
-        if self.supports_aux_hidden_states_over_pp and parallel.pipeline_parallel_size > 1:
+        self._pp_dflash2_relay = self.supports_aux_hidden_states_over_pp and parallel.pipeline_parallel_size > 1
+        if self._pp_dflash2_relay:
             if getattr(draft_config, "aux_hidden_state", None) in ("hc_mix", "block_input") and not hasattr(
                 self, "_aux_hidden_state_source"
             ):
@@ -200,6 +233,13 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
             if hasattr(layer, "linear_attn"):
                 layer.linear_attn.use_contiguous_conv_indices = True
                 layer.linear_attn.use_packed_gdn = True
+        self._block_input_enabled = _uses_qwen4_block_input(vllm_config)
+        native_source = self._native_aux_hidden_state_source()
+        self._native_aux_enabled = native_source in ("hc_mix", "hc_mean") and (
+            not self._block_input_enabled or native_source == "hc_mix"
+        )
+        self._block_input_handles: list[torch.utils.hooks.RemovableHandle] = []
+        self._block_input_tensors: list[torch.Tensor] | None = None
         if use_pcp:
             from vllm_ascend.attention.gdn import shard_gdn_heads_over_pcp
 
@@ -232,23 +272,89 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
         key = self.AUX_HIDDEN_STATE_KEY
         return tuple(f"{key}{i}" for i in range(base)), tuple(f"{key}{i}" for i in range(base, end))
 
-    def mono_forward(
-        self,
-        input_ids: torch.Tensor | None,
-        positions: torch.Tensor,
-        intermediate_tensors: IntermediateTensors | None,
-        inputs_embeds: torch.Tensor | None,
-        query_start_loc: torch.Tensor | None,
-        ngram_context: torch.Tensor | None,
-    ) -> torch.Tensor | None:
-        if self.aux_hidden_state_layers:
-            return None
-        return super().mono_forward(
-            input_ids, positions, intermediate_tensors, inputs_embeds, query_start_loc, ngram_context
-        )
-
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         return super().load_weights(filter_skipped_qsa_scales(self.layers, weights))
+
+    def _native_aux_hidden_state_source(self) -> str | None:
+        """Return the upstream Qwen4Exp native aux tap source, or None on pre-#72364 pins."""
+        if not hasattr(_UPSTREAM_QWEN4_EXP_MODEL, "_aux_hidden_state_source"):
+            return None
+        source = getattr(self, "_aux_hidden_state_source", None)
+        return source if isinstance(source, str) else None
+
+    def _unpack_native_aux_output(self, result: object) -> tuple[torch.Tensor, list[torch.Tensor]]:
+        native_source = self._native_aux_hidden_state_source()
+        if self._block_input_enabled and native_source != "hc_mix":
+            raise RuntimeError(
+                "Upstream Qwen4ExpModel.forward returned aux hidden states "
+                f"for source {native_source!r}, expected 'hc_mix'"
+            )
+        if not isinstance(result, tuple) or len(result) != 2:
+            raise RuntimeError(
+                "Expected upstream Qwen4ExpModel.forward to return "
+                "(sample_hidden_states, aux_hidden_states) for native auxiliary capture"
+            )
+        sample, native_aux = result
+        if len(native_aux) != len(self.aux_hidden_state_layers):
+            raise RuntimeError(
+                f"Expected {len(self.aux_hidden_state_layers)} Qwen4 aux hidden states, got {len(native_aux)}"
+            )
+        return sample, native_aux
+
+    def _set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
+        use_local_block_input_hooks = self._block_input_enabled and not self._native_aux_enabled
+        if use_local_block_input_hooks:
+            for index in layers:
+                if not 0 < index <= self.config.num_hidden_layers:
+                    raise ValueError(f"Invalid Qwen4 block input index: {index}")
+        super()._set_aux_hidden_state_layers(layers)
+        for handle in self._block_input_handles:
+            handle.remove()
+        self._block_input_handles.clear()
+        if not use_local_block_input_hooks:
+            return
+        # Register once during model setup. Both GDN and QSA receive the
+        # unpadded full-token input after PLE, HC mixing, and any SP gather.
+        for index in self.aux_hidden_state_layers:
+            if index == self.config.num_hidden_layers:
+                continue
+            layer = self.layers[index]
+            attention = layer.linear_attn if hasattr(layer, "linear_attn") else layer.self_attn
+            handle = attention.register_forward_pre_hook(self._capture_block_input, with_kwargs=True)
+            self._block_input_handles.append(handle)
+
+    def _capture_block_input(self, _module: object, args: tuple[object, ...], kwargs: dict[str, object]) -> None:
+        if self._block_input_tensors is not None:
+            hidden_states = kwargs.get("hidden_states")
+            if hidden_states is None:
+                hidden_states = next(
+                    (arg for arg in args if isinstance(arg, torch.Tensor) and arg.ndim >= 2),
+                    None,
+                )
+            assert isinstance(hidden_states, torch.Tensor)
+            self._block_input_tensors.append(hidden_states)
+
+    if not vllm_version_is("0.35.0"):
+
+        def mono_forward(
+            self,
+            input_ids: torch.Tensor | None,
+            positions: torch.Tensor,
+            intermediate_tensors: IntermediateTensors | None,
+            inputs_embeds: torch.Tensor | None,
+            query_start_loc: torch.Tensor | None,
+            ngram_context: torch.Tensor | None,
+        ) -> torch.Tensor | None:
+            if self.aux_hidden_state_layers:
+                return None
+            return super().mono_forward(
+                input_ids,
+                positions,
+                intermediate_tensors,
+                inputs_embeds,
+                query_start_loc,
+                ngram_context,
+            )
 
     def process_weights_after_loading(self) -> None:
         parent_hook = getattr(super(), "process_weights_after_loading", None)
@@ -291,7 +397,7 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
         inputs_embeds: torch.Tensor | None = None,
         **kwargs: object,
     ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
-        """Reuse the upstream forward except for DFlash2 auxiliary capture."""
+        """Use native auxiliary capture when available, with legacy capture as fallback."""
         pp_group = get_pp_group()
         if not pp_group.is_first_rank and self.use_hc_sequence_parallel and intermediate_tensors is not None:
             hidden_states = intermediate_tensors["hidden_states"]
@@ -299,6 +405,44 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
                 intermediate_tensors = IntermediateTensors(
                     {**intermediate_tensors.tensors, "hidden_states": sp_shard(hidden_states)}
                 )
+
+        # Native capture returns no cross-stage aux payload on the current runner pin.
+        if self.aux_hidden_state_layers and self._native_aux_enabled and not self._pp_dflash2_relay:
+            result = super().forward(
+                input_ids,
+                positions,
+                intermediate_tensors=intermediate_tensors,
+                inputs_embeds=inputs_embeds,
+                **kwargs,
+            )
+            return self._unpack_native_aux_output(result)
+
+        if self.aux_hidden_state_layers and self._block_input_enabled:
+            # TODO: remove when upstream Qwen4ExpModel provides native hc_mix
+            # capture (https://github.com/vllm-project/vllm/pull/72364) on both pins.
+            captured: list[torch.Tensor] = []
+            self._block_input_tensors = captured
+            try:
+                result = super().forward(
+                    input_ids,
+                    positions,
+                    intermediate_tensors=intermediate_tensors,
+                    inputs_embeds=inputs_embeds,
+                    **kwargs,
+                )
+                if isinstance(result, tuple):
+                    return self._unpack_native_aux_output(result)
+                assert isinstance(result, torch.Tensor)
+                if self.config.num_hidden_layers in self.aux_hidden_state_layers:
+                    captured.append(result)
+                if len(captured) != len(self.aux_hidden_state_layers):
+                    raise RuntimeError(
+                        f"Expected {len(self.aux_hidden_state_layers)} Qwen4 block inputs, "
+                        f"captured {len(captured)}"
+                    )
+                return result, captured
+            finally:
+                self._block_input_tensors = None
 
         if self.aux_hidden_state_layers:
             # Capture DFlash2 taps locally so non-final ranks can pack them for PP.
