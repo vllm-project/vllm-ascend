@@ -1400,6 +1400,13 @@ class NPUWorker(GPUWorker):
         set_random_seed(self.model_config.seed)
         # Skip startup objects in cyclic collections during inference, as GPUWorker does.
         freeze_gc_heap()
+        # PR#27561 boot-window fix: compile/warmup/capture finished; from the
+        # first serving step the strict decode-only boot ceiling applies again.
+        from vllm_ascend.ops.vocab_parallel_embedding import (
+            mark_embedding_tp_serving_started,
+        )
+
+        mark_embedding_tp_serving_started()
         return CompilationTimes(
             language_model=self.vllm_config.compilation_config.compilation_time,
             # `encoder_compilation_time` was added after v0.19.1 (vLLM #39240); fall

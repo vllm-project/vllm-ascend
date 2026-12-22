@@ -106,6 +106,23 @@ class VocabParallelPlan:
     output_gather_group: GroupCoordinator | None = None
 
 
+# PR#27561 boot-window fix: startup dummies (determine_available_memory
+# profile_run at max_num_batched_tokens, torchair compile-range tracing, graph
+# capture) are group-uniform and may exceed the warmup-shaped boot ceiling;
+# serving-time oversize is per-shard and must keep refusing loudly. The va
+# worker flips this latch once compile_or_warm_up_model finishes.
+_EMBEDDING_TP_SERVING_STARTED = False
+
+
+def mark_embedding_tp_serving_started() -> None:
+    global _EMBEDDING_TP_SERVING_STARTED
+    _EMBEDDING_TP_SERVING_STARTED = True
+
+
+def _embedding_tp_serving_started() -> bool:
+    return _EMBEDDING_TP_SERVING_STARTED
+
+
 def _embedding_tp_decode_only() -> bool:
     """True when this engine never runs serving prefill: a pure kv_consumer
     without the decoder append-prefill policy, which intentionally admits
@@ -284,11 +301,19 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
                     get_potential_max_tokens(),
                 )
                 self.embedding_tp_capacity = get_potential_max_tokens()
+                # Startup umbrella: framework-issued dummies are sized by
+                # max_num_batched_tokens, which the warmup-shaped boot ceiling
+                # does not cover. Group-uniform, so stretching is safe there.
+                self.embedding_tp_startup_ceiling = max(
+                    self.embedding_tp_boot_ceiling,
+                    cfg.scheduler_config.max_num_batched_tokens,
+                )
                 logger.info(
                     "Embedding TP exchange span set to the decode ceiling %d "
-                    "(boot ceiling %d).",
+                    "(boot ceiling %d, startup ceiling %d).",
                     self.embedding_tp_capacity,
                     self.embedding_tp_boot_ceiling,
+                    self.embedding_tp_startup_ceiling,
                 )
 
         self.num_embeddings = num_embeddings
@@ -458,14 +483,20 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
                     f"embedding exchange forward of {num_tokens} tokens exceeds "
                     f"the static exchange span {exchange_tokens}."
                 )
-            if num_tokens > self.embedding_tp_boot_ceiling:
-                # Above the startup shapes on a decode-only declaration =
+            oversize_limit = (
+                self.embedding_tp_boot_ceiling
+                if _embedding_tp_serving_started()
+                else self.embedding_tp_startup_ceiling
+            )
+            if num_tokens > oversize_limit:
+                # Above the allowed shapes on a decode-only declaration =
                 # misdeclared prefill: per-shard stretches would desync the
-                # collective. Refuse loudly.
+                # collective. Refuse loudly. Before serving starts the limit is
+                # the startup umbrella (group-uniform framework dummies only).
                 raise ValueError(
                     f"embedding exchange span {exchange_tokens} got a forward of {num_tokens} "
                     f"tokens above the decode-only startup ceiling "
-                    f"{self.embedding_tp_boot_ceiling}; such forwards are not covered by the "
+                    f"{oversize_limit}; such forwards are not covered by the "
                     f"decode-only declaration."
                 )
             exchange_tokens = num_tokens
