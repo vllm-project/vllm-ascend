@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 
 from vllm.config.compilation import CUDAGraphMode
 
-from vllm_ascend.observability.msprobe import MsProbeDumper
+from vllm_ascend.observability.msprobe_dumper import MsProbeDumper
 
 DUMP_CONFIG = "/tmp/msprobe_dump_config.json"
 

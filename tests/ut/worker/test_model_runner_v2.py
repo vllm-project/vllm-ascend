@@ -45,7 +45,7 @@ from vllm_ascend.attention.mxfp_v_scale import (
     restore_mxfp_v_scales,
 )
 from vllm_ascend.model_executor.offloader import AscendPrefetchOffloader
-from vllm_ascend.observability.msprobe import MsProbeDumper
+from vllm_ascend.observability.msprobe_dumper import MsProbeDumper
 from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
