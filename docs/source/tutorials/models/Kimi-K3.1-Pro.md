@@ -222,6 +222,7 @@ In both platform examples, one Prefill instance spans nodes P0–P3 and one Deco
         export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
         export PYTHONHASHSEED=0
         export VLLM_USE_V2_MODEL_RUNNER=1
+        export VLLM_KIMI_K3_AUX_ATTN_RES_STREAM=0
         export VLLM_ENGINE_READY_TIMEOUT_S=1800
         export VLLM_SSM_CONV_STATE_LAYOUT=SD
         export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
@@ -361,6 +362,7 @@ In both platform examples, one Prefill instance spans nodes P0–P3 and one Deco
         export PYTORCH_NPU_ALLOC_CONF=expandable_segments:False
         export PYTHONHASHSEED=0
         export VLLM_USE_V2_MODEL_RUNNER=1
+        export VLLM_KIMI_K3_AUX_ATTN_RES_STREAM=0
         export VLLM_ENGINE_READY_TIMEOUT_S=1800
         export VLLM_SSM_CONV_STATE_LAYOUT=SD
         export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
@@ -521,6 +523,7 @@ In both platform examples, one Prefill instance spans nodes P0–P3 and one Deco
 
         export HCCL_OP_EXPANSION_MODE="CCU_SCHED"
         export VLLM_USE_V2_MODEL_RUNNER=1
+        export VLLM_KIMI_K3_AUX_ATTN_RES_STREAM=0
         export VLLM_PP_LAYER_PARTITION=24,24,24,21
         export VLLM_SSM_CONV_STATE_LAYOUT=SD
 
@@ -653,6 +656,7 @@ In both platform examples, one Prefill instance spans nodes P0–P3 and one Deco
 
         export HCCL_OP_EXPANSION_MODE="CCU_SCHED"
         export VLLM_USE_V2_MODEL_RUNNER=1
+        export VLLM_KIMI_K3_AUX_ATTN_RES_STREAM=0
 
         vllm serve "$MODEL_PATH" \
             --use-replayssm \
@@ -1013,6 +1017,7 @@ Both 1M examples use one Prefill instance on P0–P3 and one Decode instance. De
         export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
         export PYTHONHASHSEED=0
         export VLLM_USE_V2_MODEL_RUNNER=1
+        export VLLM_KIMI_K3_AUX_ATTN_RES_STREAM=0
         export VLLM_ENGINE_READY_TIMEOUT_S=1800
         export VLLM_SSM_CONV_STATE_LAYOUT=SD
         export VLLM_KV_CACHE_LAYOUT=BLHNC
@@ -1143,6 +1148,7 @@ Both 1M examples use one Prefill instance on P0–P3 and one Decode instance. De
         export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
         export PYTHONHASHSEED=0
         export VLLM_USE_V2_MODEL_RUNNER=1
+        export VLLM_KIMI_K3_AUX_ATTN_RES_STREAM=0
         export VLLM_ENGINE_READY_TIMEOUT_S=1800
         export VLLM_SSM_CONV_STATE_LAYOUT=SD
         export VLLM_KV_CACHE_LAYOUT=BLHNC
@@ -1302,6 +1308,7 @@ Both 1M examples use one Prefill instance on P0–P3 and one Decode instance. De
 
         export HCCL_OP_EXPANSION_MODE="CCU_SCHED"
         export VLLM_USE_V2_MODEL_RUNNER=1
+        export VLLM_KIMI_K3_AUX_ATTN_RES_STREAM=0
         export VLLM_PP_LAYER_PARTITION=24,24,24,21
         export VLLM_SSM_CONV_STATE_LAYOUT=SD
 
@@ -1434,6 +1441,7 @@ Both 1M examples use one Prefill instance on P0–P3 and one Decode instance. De
 
         export HCCL_OP_EXPANSION_MODE="CCU_SCHED"
         export VLLM_USE_V2_MODEL_RUNNER=1
+        export VLLM_KIMI_K3_AUX_ATTN_RES_STREAM=0
 
         vllm serve "$MODEL_PATH" \
             --use-replayssm \
@@ -1740,6 +1748,7 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
         export PYTHONHASHSEED=0
         export VLLM_HOST_IP="$local_ip"
         export VLLM_USE_V2_MODEL_RUNNER=1
+        export VLLM_KIMI_K3_AUX_ATTN_RES_STREAM=0
         export VLLM_ENGINE_READY_TIMEOUT_S=1800
         export VLLM_SSM_CONV_STATE_LAYOUT=SD
         export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
@@ -1878,6 +1887,7 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
         export PYTHONHASHSEED=0
         export VLLM_HOST_IP="$local_ip"
         export VLLM_USE_V2_MODEL_RUNNER=1
+        export VLLM_KIMI_K3_AUX_ATTN_RES_STREAM=0
         export VLLM_ENGINE_READY_TIMEOUT_S=1800
         export VLLM_SSM_CONV_STATE_LAYOUT=SD
         export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
@@ -2043,6 +2053,7 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
 
         export HCCL_OP_EXPANSION_MODE="CCU_SCHED"
         export VLLM_USE_V2_MODEL_RUNNER=1
+        export VLLM_KIMI_K3_AUX_ATTN_RES_STREAM=0
         export VLLM_PP_LAYER_PARTITION=24,24,24,21
         export VLLM_SSM_CONV_STATE_LAYOUT=SD
 
@@ -2198,6 +2209,7 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
 
         export HCCL_OP_EXPANSION_MODE="CCU_SCHED"
         export VLLM_USE_V2_MODEL_RUNNER=1
+        export VLLM_KIMI_K3_AUX_ATTN_RES_STREAM=0
 
         export VLLM_SSM_CONV_STATE_LAYOUT=SD
         export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
@@ -2437,6 +2449,7 @@ Atlas 800I A3 uses 16 model nodes (8P+8D) and 950DT Products uses 12 (4P+8D). Se
         export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
         export PYTHONHASHSEED=0
         export VLLM_USE_V2_MODEL_RUNNER=1
+        export VLLM_KIMI_K3_AUX_ATTN_RES_STREAM=0
         export VLLM_ENGINE_READY_TIMEOUT_S=1800
         export VLLM_SSM_CONV_STATE_LAYOUT=SD
         export VLLM_KV_CACHE_LAYOUT=BLHNC
@@ -2569,6 +2582,7 @@ Atlas 800I A3 uses 16 model nodes (8P+8D) and 950DT Products uses 12 (4P+8D). Se
         export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
         export PYTHONHASHSEED=0
         export VLLM_USE_V2_MODEL_RUNNER=1
+        export VLLM_KIMI_K3_AUX_ATTN_RES_STREAM=0
         export VLLM_ENGINE_READY_TIMEOUT_S=1800
         export VLLM_SSM_CONV_STATE_LAYOUT=SD
         export VLLM_KV_CACHE_LAYOUT=BLHNC
@@ -2721,6 +2735,7 @@ Atlas 800I A3 uses 16 model nodes (8P+8D) and 950DT Products uses 12 (4P+8D). Se
 
         export HCCL_OP_EXPANSION_MODE="CCU_SCHED"
         export VLLM_USE_V2_MODEL_RUNNER=1
+        export VLLM_KIMI_K3_AUX_ATTN_RES_STREAM=0
         export VLLM_PP_LAYER_PARTITION=24,24,24,21
         export VLLM_SSM_CONV_STATE_LAYOUT=SD
         export VLLM_KV_CACHE_LAYOUT=BLHNC
@@ -2831,6 +2846,7 @@ Atlas 800I A3 uses 16 model nodes (8P+8D) and 950DT Products uses 12 (4P+8D). Se
         export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
         export TASK_QUEUE_ENABLE=1
         export VLLM_USE_V2_MODEL_RUNNER=1
+        export VLLM_KIMI_K3_AUX_ATTN_RES_STREAM=0
         export VLLM_SSM_CONV_STATE_LAYOUT=SD
         export VLLM_KV_CACHE_LAYOUT=HND
 
