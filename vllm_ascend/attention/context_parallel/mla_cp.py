@@ -76,13 +76,8 @@ class DCPChunkedContextMetadata(ChunkedContextMetadata):
     """MLA chunk metadata for DCP-local context shards."""
 
     padded_chunk_seq_lens_npu: torch.Tensor = None
-    padded_local_chunk_seq_lens: list[list[int]] | None = None
-    local_context_lens_allranks: list[list[int]] | None = None
-    padded_local_cu_seq_lens: torch.Tensor = None
-    cu_seq_lens_lst: list[list[int]] | None = None
-    local_chunk_starts: list[list[int]] | None = None
-    padded_local_cu_seq_lens_lst: list[list[int]] | None = None
-    pcp_global_req_indices: list[int] | None = None
+    # One device index per chunk, shared across all MLA layers in this step.
+    reorg_indices: tuple[torch.Tensor, ...] = ()
     pcp_global_block_table: torch.Tensor | None = None
 
 
@@ -212,6 +207,37 @@ class AscendMlaDCPMetadataBuilder(
         gather_block_table = context.global_block_tables[group_idx][: batch.num_reqs]
         return gather_lens, local_rows, gather_block_table
 
+    def _build_reorg_indices(
+        self,
+        padded_lens: torch.Tensor,
+        local_rows: list[int] | None,
+    ) -> tuple[torch.Tensor, ...]:
+        """Map rank-major DCP gathers to local fragment, rank, token order."""
+        # Only expand nonempty fragments. A global row may feed multiple
+        # PCP fragments with different history lengths, or none on this rank.
+        chunk, row = self.chunk_seq_lens.nonzero(as_tuple=True)
+        source = row if local_rows is None else torch.as_tensor(local_rows, dtype=torch.long, device="cpu")[row]
+        ends = padded_lens.cumsum(dim=1)
+        offsets = ends[chunk, source] - padded_lens[chunk, source]
+        ranks = torch.arange(self.dcp_size, device="cpu")
+        starts = offsets[:, None] + ends[chunk, -1, None] * ranks
+
+        # Chunk boundaries are aligned to the full DCP interleave cycle.
+        # Each rank contributes a contiguous prefix of its padded send row.
+        rank_lens = get_dcp_local_seq_lens(
+            self.chunk_seq_lens[chunk, row],
+            dcp_size=self.dcp_size,
+            cp_kv_cache_interleave_size=self.cp_local_block_size,
+        )
+        lengths = rank_lens.flatten().numpy()
+        # For a contiguous run, source index minus output index is constant.
+        # Expand all runs on CPU and transfer the indices once for all chunks.
+        output_starts = np.cumsum(lengths) - lengths
+        indices: np.ndarray = np.repeat(starts.flatten().numpy() - output_starts, lengths)
+        indices += np.arange(indices.size)
+        sizes = self.cu_seq_lens_cpu[:, -1].tolist()
+        return torch.from_numpy(indices).pin_memory().to(self.device, non_blocking=True).split(sizes)
+
     def build_chunked_metadata(
         self,
         common_prefix_len: int,
@@ -253,27 +279,9 @@ class AscendMlaDCPMetadataBuilder(
             return None
 
         # PCP sends use global request rows; attention retains local histories.
-        num_context_rows = gather_lens.numel()
-        local_context_lens_allranks = get_dcp_local_seq_lens(
-            self.context_lens_cpu,
-            dcp_size=self.dcp_size,
-            cp_kv_cache_interleave_size=self.cp_local_block_size,
-        )
         local_chunk_starts = self.context_plan_starts // self.cp_virtual_block_size * self.cp_local_block_size
         padded_local_chunk_seq_lens = (
             cdiv(self.context_plan_lens, self.cp_virtual_block_size) * self.cp_local_block_size
-        )
-        padded_local_cu_chunk_seq_lens_cpu = torch.zeros(
-            self.num_chunks,
-            num_context_rows + 1,
-            dtype=torch.int32,
-            pin_memory=True,
-        )
-        torch.cumsum(
-            padded_local_chunk_seq_lens,
-            dim=1,
-            out=padded_local_cu_chunk_seq_lens_cpu[:, 1:],
-            dtype=torch.int32,
         )
         seq_tot = padded_local_chunk_seq_lens.sum(dim=1).tolist()
         return DCPChunkedContextMetadata(
@@ -286,16 +294,7 @@ class AscendMlaDCPMetadataBuilder(
             chunk_actual_seq_lengths_kv_list=chunked_context_metadata.chunk_actual_seq_lengths_kv_list,
             workspace=chunked_context_metadata.workspace,
             padded_chunk_seq_lens_npu=padded_local_chunk_seq_lens.to(self.device, non_blocking=True),
-            padded_local_chunk_seq_lens=padded_local_chunk_seq_lens.tolist(),
-            local_context_lens_allranks=local_context_lens_allranks.tolist(),
-            padded_local_cu_seq_lens=padded_local_cu_chunk_seq_lens_cpu.pin_memory().to(
-                self.device,
-                non_blocking=True,
-            ),
-            cu_seq_lens_lst=self.cu_seq_lens_cpu.tolist(),
-            local_chunk_starts=local_chunk_starts.tolist(),
-            padded_local_cu_seq_lens_lst=padded_local_cu_chunk_seq_lens_cpu.tolist(),
-            pcp_global_req_indices=local_rows,
+            reorg_indices=self._build_reorg_indices(padded_local_chunk_seq_lens, local_rows),
             pcp_global_block_table=block_table,
         )
 
@@ -947,90 +946,13 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
         chunk_idx: int,
         toks: int,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """
-        reorg and unpad kvcache after cp local gather to tp layout for attn kernel.
-        e.g.
-        kv_c_normed in rank0 = [T0_0, T0_1, T0_2, T0_3, T1_0, T1_1, ...]
-        kv_c_normed in rank1 = [T0_4, T0_5, pad, pad, T1_2, pad, ...]
-        allgatered_kv_c_normed = [T0_0, T0_1, T0_2, T0_3, T1_0, T1_1, ...,
-                                T0_4, T0_5, pad, pad, T1_2, pad, ...]
-        -> reorganized_kv_c_normed = [T0_0, T0_1, T0_2, T0_3, T0_4, T0_5,
-                                    T1_0, T1_1, T1_2, ...]
-        Args:
-            padded_local_chunk_seq_lens_lst: local chunk context lengths
-                under current CP rank.
-            local_context_lens_allranks: local context lengths on each CP rank.
-            sum_seq_len: the sum of cp_chunk_seq_lens_lst.
-            max_seq_len: the max value of cp_chunk_seq_lens_lst.
-            local_chunk_starts: per-request offsets in each rank's local cache.
-            chunk_idx: chunk idx of chunked_prefill.
-            toks: the number of tokens for local gather cache.
-        """
+        """Gather the padded shards, then restore both KV components together."""
         assert isinstance(chunked_context, DCPChunkedContextMetadata)
-        assert chunked_context.padded_local_chunk_seq_lens is not None
-        assert chunked_context.local_context_lens_allranks is not None
-        assert chunked_context.cu_seq_lens_lst is not None
-        assert chunked_context.max_seq_lens is not None
-        assert chunked_context.local_chunk_starts is not None
-
-        padded_local_chunk_seq_lens_lst = chunked_context.padded_local_chunk_seq_lens[chunk_idx]
-        local_context_lens_allranks = chunked_context.local_context_lens_allranks
-        sum_seq_len = chunked_context.cu_seq_lens_lst[chunk_idx][-1]
-        max_seq_len = chunked_context.max_seq_lens[chunk_idx]
-        local_chunk_starts = chunked_context.local_chunk_starts[chunk_idx]
-        cache_kv_c_k_pe = torch.cat([kv_c_normed, k_pe], dim=-1)
-        cache_kv_c_k_pe = self._dcp_all_gather(cache_kv_c_k_pe, 0)
-
-        allgatered_kv_c_normed, allgatered_k_pe = cache_kv_c_k_pe.split(
-            [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1
-        )
-
-        kv_c_segments = []
-        k_pe_segments = []
-        src_token_idx = 0
-        max_seq_len_check = 0
-        for row, local_context_lens in enumerate(local_context_lens_allranks):
-            source_row = (
-                chunked_context.pcp_global_req_indices[row]
-                if chunked_context.pcp_global_req_indices is not None
-                else row
-            )
-            padded_local_chunk_seq_len = padded_local_chunk_seq_lens_lst[source_row]
-            if chunked_context.pcp_global_req_indices is not None:
-                assert chunked_context.padded_local_cu_seq_lens_lst is not None
-                src_token_idx = chunked_context.padded_local_cu_seq_lens_lst[chunk_idx][source_row]
-            cur_seq_len = 0
-            for rank, local_context_len in enumerate(local_context_lens):
-                local_chunk_len = min(
-                    max(0, local_context_len - local_chunk_starts[source_row]),
-                    padded_local_chunk_seq_len,
-                )
-                if local_chunk_len != 0:
-                    src_start = rank * toks + src_token_idx
-                    kv_c_segment = allgatered_kv_c_normed[src_start : src_start + local_chunk_len]
-                    k_pe_segment = allgatered_k_pe[src_start : src_start + local_chunk_len]
-                    kv_c_segments.append(kv_c_segment)
-                    k_pe_segments.append(k_pe_segment)
-                    cur_seq_len += local_chunk_len
-            max_seq_len_check = max(max_seq_len_check, cur_seq_len)
-            src_token_idx += padded_local_chunk_seq_len
-        if not kv_c_segments:
+        gathered = self._dcp_all_gather(torch.cat((kv_c_normed, k_pe), dim=-1), 0)
+        # Even ranks without a local history must join the collective above.
+        indices = chunked_context.reorg_indices[chunk_idx]
+        if indices.numel() == 0:
             return kv_c_normed[:0], k_pe[:0]
-        reorganized_kv_c_normed = torch.cat(kv_c_segments, dim=0)
-        reorganized_k_pe = torch.cat(k_pe_segments, dim=0)
-        assert reorganized_kv_c_normed.shape[0] == sum_seq_len, (
-            "DCP MLA KV reorg length mismatch: "
-            f"actual={reorganized_kv_c_normed.shape[0]}, "
-            f"expected={sum_seq_len}, chunk_idx={chunk_idx}, "
-            f"toks={toks}, local_chunk_starts={local_chunk_starts}, "
-            f"padded_local_chunk_seq_lens="
-            f"{padded_local_chunk_seq_lens_lst}, "
-            f"local_context_lens_allranks="
-            f"{local_context_lens_allranks}, "
-            f"cu_seq_lens={chunked_context.cu_seq_lens_lst[chunk_idx]}, "
-            f"max_seq_len={max_seq_len}, "
-            f"max_seq_len_check={max_seq_len_check}"
-        )
-        assert reorganized_k_pe.shape[0] == sum_seq_len
-        assert max_seq_len_check == max_seq_len
-        return reorganized_kv_c_normed, reorganized_k_pe
+        packed = gathered.index_select(0, indices)
+        latent, rope = packed.split([self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
+        return latent.contiguous(), rope.contiguous()
