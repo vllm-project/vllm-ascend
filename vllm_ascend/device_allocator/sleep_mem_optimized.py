@@ -94,6 +94,18 @@ class AclGraphSleepWakeupManager:
                 if isinstance(builders, (list, tuple)):
                     yield from builders
 
+    @staticmethod
+    def _clear_cached_attn_metadata(owner: Any) -> None:
+        if isinstance(getattr(owner, "draft_graph_replay_metadata", None), dict):
+            owner.draft_graph_replay_metadata = None
+        model_state = getattr(owner, "model_state", None)
+        if model_state is None:
+            return
+        if isinstance(getattr(model_state, "attn_metadata", None), dict):
+            model_state.attn_metadata = None
+        if isinstance(getattr(model_state, "_decoder_replay_metadata", None), dict):
+            model_state._decoder_replay_metadata = None
+
     @classmethod
     def _reset_graph_metadata_buffers(cls, model_runner: Any) -> None:
         seen: set[int] = set()
@@ -110,6 +122,7 @@ class AclGraphSleepWakeupManager:
                 reset = getattr(builder, "reset_graph_buffers", None)
                 if callable(reset):
                     reset()
+            cls._clear_cached_attn_metadata(owner)
 
     @classmethod
     def reset_graph_manager(cls, model_runner: Any) -> None:

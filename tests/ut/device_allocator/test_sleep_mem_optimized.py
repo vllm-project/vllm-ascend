@@ -355,38 +355,89 @@ def test_staged_wakeup_keeps_anchor_until_kv_cache_recapture():
 
 
 def test_acl_graph_sleep_resets_graph_metadata_buffers_on_runner_and_speculator():
+    import gc
+    import weakref
+
+    class _DummyDeviceBuffer:
+        pass
+
     class FakeFA3Builder:
-        def __init__(self) -> None:
-            self.scheduler_buffers = {("k", 8): {"spec": object()}}
+        def __init__(self, inner_dict: dict[str, object]) -> None:
+            self.scheduler_buffers = {("k", 8): inner_dict}
             self.reset_calls = 0
 
         def reset_graph_buffers(self) -> None:
             self.reset_calls += 1
             self.scheduler_buffers.clear()
 
-    target_builder = FakeFA3Builder()
-    draft_builder = FakeFA3Builder()
+    class FakeStep5Builder:
+        def __init__(self, gbsa_buf: object) -> None:
+            self.gbsa_meta_buffers = {("decode", (8,), 8, 1): gbsa_buf}
+            self.reset_calls = 0
+
+        def reset_graph_buffers(self) -> None:
+            self.reset_calls += 1
+            self.gbsa_meta_buffers.clear()
+
+    fa3_buf = _DummyDeviceBuffer()
+    step5_buf = _DummyDeviceBuffer()
+    draft_buf = _DummyDeviceBuffer()
+    fa3_ref = weakref.ref(fa3_buf)
+    step5_ref = weakref.ref(step5_buf)
+    draft_ref = weakref.ref(draft_buf)
+
+    fa3_inner = {"spec": fa3_buf}
+    draft_inner = {"spec": draft_buf}
+    target_fa3_builder = FakeFA3Builder(fa3_inner)
+    target_step5_builder = FakeStep5Builder(step5_buf)
+    draft_builder = FakeFA3Builder(draft_inner)
     plain_builder = SimpleNamespace()
+
+    last_batch_meta = {
+        "layer.0": SimpleNamespace(scheduler_metadata=fa3_inner),
+        "layer.1": SimpleNamespace(decode=SimpleNamespace(gbsa_metadata=step5_buf)),
+    }
+    model_state = SimpleNamespace(
+        attn_metadata=last_batch_meta,
+        _decoder_replay_metadata=last_batch_meta,
+    )
     model_runner = SimpleNamespace(
         cudagraph_manager=MagicMock(),
+        model_state=model_state,
         attn_groups=[
             [
-                SimpleNamespace(metadata_builders=[target_builder, plain_builder]),
-                SimpleNamespace(metadata_builders=[target_builder]),
+                SimpleNamespace(metadata_builders=[target_fa3_builder, target_step5_builder, plain_builder]),
+                SimpleNamespace(metadata_builders=[target_fa3_builder]),
             ]
         ],
         speculator=SimpleNamespace(
             attn_groups=[[SimpleNamespace(metadata_builders=[draft_builder])]],
+            draft_graph_replay_metadata={"draft.0": SimpleNamespace(scheduler_metadata=draft_inner)},
         ),
     )
 
+    del fa3_buf, step5_buf, draft_buf, fa3_inner, draft_inner, last_batch_meta
+    gc.collect()
+    assert fa3_ref() is not None
+    assert step5_ref() is not None
+    assert draft_ref() is not None
+
     AclGraphSleepWakeupManager.reset_graph_manager(model_runner)
+    gc.collect()
 
     model_runner.cudagraph_manager.release_graphs.assert_called_once_with()
-    assert target_builder.scheduler_buffers == {}
-    assert target_builder.reset_calls == 1
+    assert target_fa3_builder.scheduler_buffers == {}
+    assert target_fa3_builder.reset_calls == 1
+    assert target_step5_builder.gbsa_meta_buffers == {}
+    assert target_step5_builder.reset_calls == 1
     assert draft_builder.scheduler_buffers == {}
     assert draft_builder.reset_calls == 1
+    assert model_runner.model_state.attn_metadata is None
+    assert model_runner.model_state._decoder_replay_metadata is None
+    assert model_runner.speculator.draft_graph_replay_metadata is None
+    assert fa3_ref() is None
+    assert step5_ref() is None
+    assert draft_ref() is None
 
 
 def test_fa3_and_step5_builders_clear_cached_graph_buffers():
