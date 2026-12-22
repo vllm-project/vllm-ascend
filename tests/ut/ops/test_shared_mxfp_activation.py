@@ -410,6 +410,16 @@ class TestSharedMXFPActivation(unittest.TestCase):
                 self.assertEqual(self.fused.call_count, int(should_fuse))
                 self.assertEqual(self.executor.apply_activation.call_count, int(not should_fuse))
 
+    def test_consistency_validation_allows_bf16_tolerance_for_w4a8(self):
+        self.executor.layer = Mock(return_value=7, **vars(self.executor.layer))
+        self.executor.shared_expert_input_size = 6144
+        self.executor.in_dtype = "bf16"
+        self.executor.quant_type = self.quant.W4A8
+        self.torch.rand = Mock(return_value=0.75)
+        self.torch.allclose = Mock(return_value=True)
+        self.executor.validate_consistency()
+        self.torch.allclose.assert_called_once_with(7, 7, rtol=1e-2, atol=0.25)
+
     def test_fallback_keeps_preparation_before_combine_and_down_after_it(self):
         self.gate_up.shape = (36, 192)
         order = Mock()

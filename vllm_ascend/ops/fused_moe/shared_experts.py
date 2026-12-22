@@ -809,7 +809,14 @@ class AscendSharedExperts:
             down_input = self.apply_activation(part1_out)
         split_out = self.part2(test_input, down_input)
 
-        if not torch.allclose(integrated_out, split_out):
+        if self.quant_type == QuantType.W4A8 and self.in_dtype == torch.bfloat16:
+            # W4A8 INT4 kernels can accumulate in a different order between the
+            # integrated and split paths, so bf16 outputs may differ by a few
+            # ULPs (observed up to 0.125 on A2 with matching sums and norms).
+            allclose = torch.allclose(integrated_out, split_out, rtol=1e-2, atol=0.25)
+        else:
+            allclose = torch.allclose(integrated_out, split_out)
+        if not allclose:
             diff = (integrated_out - split_out).abs()
             logger.error(
                 "[fused_moe/layer] Shared expert split computation validation failed."
