@@ -1,0 +1,102 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
+
+name: Image Build CodeQL
+
+on:
+  create:
+  pull_request:
+    branches:
+      - main
+      - 'releases/v*'
+    paths:
+      - '.github/workflows/dockerfiles/Dockerfile.codeql'
+      - '.github/workflows/codeql_image_build.yaml'
+  workflow_dispatch:
+    inputs:
+      release_branch:
+        description: 'Run from main to rebuild a release (e.g. releases/v0.35.0). Leave blank to build the selected branch.'
+        type: string
+        required: false
+  push:
+    branches:
+      - main
+      - 'releases/v*'
+    paths:
+      - '.github/workflows/dockerfiles/Dockerfile.codeql'
+      - '.github/workflows/codeql_image_build.yaml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ inputs.release_branch && format('refs/heads/{0}', inputs.release_branch) || github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE_REPOSITORY: quay.io/atlas-ci/vllm-ascend-ci
+
+jobs:
+  build:
+    # Only new release branches need an initial image on creation.
+    if: >-
+      github.event_name == 'pull_request' ||
+      startsWith(github.ref, 'refs/heads/releases/v') ||
+      (github.event_name != 'create' && github.ref == 'refs/heads/main')
+    name: vllm-ascend CodeQL image build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Resolve build branch and image tag
+        id: image
+        env:
+          CODEQL_REF: ${{ inputs.release_branch || github.base_ref || github.ref_name }}
+          RELEASE_BRANCH: ${{ inputs.release_branch }}
+        shell: bash
+        run: |
+          if [[ -n "$RELEASE_BRANCH" && "$GITHUB_REF" != refs/heads/main ]]; then
+            echo "::error::Run the workflow from main when specifying release_branch"
+            exit 1
+          fi
+          if [[ -z "$RELEASE_BRANCH" && "$CODEQL_REF" == main ]]; then
+            tag=codeql-main
+          else
+            [[ "$CODEQL_REF" =~ ^releases/v[0-9][0-9A-Za-z._-]*$ ]] || {
+              echo "::error::Unsupported release branch: $CODEQL_REF"
+              exit 1
+            }
+            tag="codeql-${CODEQL_REF//\//-}"
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v7
+        id: checkout
+        with:
+          # Leave ref empty for event-based builds, including PR merge commits.
+          ref: ${{ inputs.release_branch && format('refs/heads/{0}', inputs.release_branch) || '' }}
+          persist-credentials: false
+
+      - name: Log in to Quay
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v4
+        with:
+          registry: quay.io
+          username: ${{ vars.QUAY_ASCEND_CI_USERNAME }}
+          password: ${{ secrets.QUAY_ASCEND_CI_PASSWORD }}
+
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Build image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: .github/workflows/dockerfiles/Dockerfile.codeql
+          platforms: linux/amd64
+          tags: ${{ env.IMAGE_REPOSITORY }}:${{ steps.image.outputs.tag }}
+          push: ${{ github.event_name != 'pull_request' }}
+          provenance: false
+          cache-from: type=gha,scope=codeql
+          cache-to: type=gha,mode=max,scope=codeql
+          labels: |
+            org.opencontainers.image.revision=${{ steps.checkout.outputs.commit }}
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}

@@ -116,7 +116,7 @@ def make_vllm_config(sharing_targets: Mapping[str, str]) -> SimpleNamespace:
     return SimpleNamespace(
         kv_transfer_config=SimpleNamespace(get_from_extra_config=lambda name, default: default),
         compilation_config=SimpleNamespace(static_forward_context=forward_context),
-        parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=1),
+        parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=1, decode_context_parallel_size=1),
         model_config=SimpleNamespace(
             is_deepseek_mla=False,
             hf_text_config=SimpleNamespace(num_key_value_heads=NUM_KV_HEADS),
@@ -144,6 +144,7 @@ def make_worker(
     worker.vllm_config = make_vllm_config(sharing_targets)
     worker.ascend_config = SimpleNamespace(kvpp_config=SimpleNamespace(size=1))
     worker.pcp_rank, worker.tp_rank, worker.tp_size = 0, 0, 1
+    worker.dcp_size = 1
     worker.kv_cache_config = make_kv_cache_config(num_blocks, [KVCacheGroupSpec(list(caches), spec)], caches)
     worker.engine_id, worker.te_rpc_port = engine_id, 9000
     worker.block_size, worker.side_channel_host, worker.handshake_port = BLOCK_SIZE, "127.0.0.1", 5000

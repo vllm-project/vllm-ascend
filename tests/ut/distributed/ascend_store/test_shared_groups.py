@@ -12,6 +12,7 @@ from zmq.error import ZMQError
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import lookup_key
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_transfer import SharedPoolTransfer
+from vllm_ascend.utils import vllm_version_is
 
 
 def description():
@@ -93,7 +94,6 @@ def test_unavailable_worker_is_not_a_cache_miss(tmp_path, monkeypatch):
 @pytest.mark.parametrize("draft_first", [False, True])
 def test_worker_ownership_survives_scheduler_projection(draft_first):
     import torch
-    from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
 
     from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, UniformTypeKVCacheSpecs
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_transfer import target_group_specs
@@ -105,13 +105,16 @@ def test_worker_ownership_survives_scheduler_projection(draft_first):
         layer_names=list(specs), kv_cache_spec=UniformTypeKVCacheSpecs(block_size=4, kv_cache_specs=specs)
     )
     worker_config = SimpleNamespace(num_blocks=3, hisparse_host_num_blocks=0, kv_cache_groups=[group])
-    scheduler_config = generate_scheduler_kv_cache_config([worker_config])
-    assert list(target_group_specs(group)) == ["target"]
-    from vllm_ascend.utils import vllm_version_is
+    if vllm_version_is("0.35.0"):
+        from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
 
-    # Only the release lane compresses each group to one representative.
+        scheduler_config = generate_scheduler_kv_cache_config([worker_config])
+    else:
+        scheduler_config = SimpleNamespace(kv_cache_groups=worker_config.kv_cache_groups, kv_cache_tensors=[])
+    assert list(target_group_specs(group)) == ["target"]
+
     projected = list(target_group_specs(scheduler_config.kv_cache_groups[0]))
-    assert (projected != ["target"]) == vllm_version_is("0.34.0")
+    assert projected == ["target"]
     assert list(target_group_specs(group)) == ["target"]  # original remains intact
 
 

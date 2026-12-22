@@ -166,6 +166,7 @@ def test_kda_pcp_reduction_is_required_when_tp_reduction_is_deferred(reduce_resu
     pcp = SimpleNamespace(world_size=2, rank_in_group=0, all_reduce=reduce_pcp)
     with parallel_groups(tp, pcp):
         projection = head_parallel.HeadParallelRowLinear(64, 8, bias=False, reduce_results=reduce_results)
+    assert projection.head_parallel_group is None
     projection.weight.data.fill_(1)
     output = projection(torch.ones(3, 8))[0]
     torch.testing.assert_close(output, torch.full((3, 8), 64.0 if reduce_results else 16.0))
@@ -191,10 +192,14 @@ def make_builder(pcp_rank, capacity=16, builder_cls=KimiKDAHostMetadataBuilder):
     builder = object.__new__(builder_cls)
     builder.pcp_size = 2
     builder.pcp_rank = pcp_rank
+    builder.head_parallel_size = 4
     builder._pcp_restore_idx = torch.zeros(capacity * 2, dtype=torch.long)
     builder._pcp_restore_mask = torch.zeros(capacity * 2, dtype=torch.bool)
     builder._pcp_local_idx = torch.zeros(capacity, dtype=torch.long)
     builder._pcp_local_mask = torch.zeros(capacity, dtype=torch.bool)
+    builder._pcp_scatter_idx = torch.zeros(capacity * 2, dtype=torch.long)
+    builder._pcp_scatter_mask = torch.zeros(capacity * 2, dtype=torch.bool)
+    builder._pcp_logical_idx = torch.arange(capacity * 2, dtype=torch.long)
     return builder
 
 
@@ -224,6 +229,14 @@ def test_pcp_causal_order_decode_sharding_and_padding(rank_inputs, restore, loca
         with (
             patch.object(recurrent_pcp, "get_pcp_group", return_value=group),
             patch.object(recurrent_pcp, "get_forward_context", return_value=forward),
+            # This CPU test checks metadata ordering, not Triton execution.
+            patch.object(
+                recurrent_pcp,
+                "pcp_index_mask",
+                side_effect=lambda values, indices, valid: torch.where(
+                    valid[:, None], values.index_select(0, indices), 0
+                ),
+            ),
         ):
             restored = recurrent_pcp.pcp_gather_tokens(gathered[:count], 2, "kda")
             torch.testing.assert_close(restored[: len(restore), 0], torch.arange(len(restore)).float())
@@ -258,6 +271,21 @@ def test_pcp_metadata_refresh_preserves_captured_addresses():
     assert first.pcp_restore_mask.tolist() == [True, True, False, False]
     assert first.pcp_local_idx.tolist() == [1, 0]
     assert first.pcp_local_mask.tolist() == [True, False]
+
+
+def test_pcp_scatter_extent_pads_to_combined_group_without_valid_rows():
+    builder = make_builder(0)
+    context = SimpleNamespace(
+        local_num_tokens=3,
+        global_batch=SimpleNamespace(num_tokens=5),
+        hidden_restore_idx=torch.tensor([0, 1, 3, 4, 5]),
+        local_token_indices=torch.tensor([0, 1, 3]),
+    )
+
+    metadata = builder._attach_pcp(SimpleNamespace(), context)
+
+    assert metadata.pcp_scatter_idx.numel() == 8
+    assert metadata.pcp_scatter_mask.tolist() == [True, True, False, True, True, True, False, False]
 
 
 @pytest.mark.parametrize("for_capture", [False, True])
@@ -309,7 +337,7 @@ def test_pcp_fake_ops_keep_shapes_traceable():
 
 def test_capture_capacity_counts_global_kda_tokens_without_changing_runner():
     config = SimpleNamespace(
-        parallel_config=SimpleNamespace(prefill_context_parallel_size=2),
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=2, tensor_parallel_size=1),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=16, max_num_seqs=4),
         compilation_config=SimpleNamespace(max_cudagraph_capture_size=4),
     )
