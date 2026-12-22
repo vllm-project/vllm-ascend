@@ -179,6 +179,8 @@ def _configure_pa_allocation_check(monkeypatch, vllm_config, pa_enabled):
         ("sparse", True),
         ("full_sparse", True),
         ("c8", True),
+        ("missing_pcp_size", False),
+        ("missing_sinks", False),
     ],
 )
 def test_main_allocator_attention_layout(
@@ -215,7 +217,8 @@ def test_main_allocator_attention_layout(
     impl = impl_cls.__new__(impl_cls)
     impl.sliding_window = extra_args.get("sliding_window")
     impl.attn_type = AttentionType.DECODER
-    impl.sinks = None
+    if cache_kind != "missing_sinks":
+        impl.sinks = None
     layer = SimpleNamespace(
         get_attn_backend=lambda: SparseAttentionBackend if cache_kind == "full_sparse" else AscendAttentionBackend,
         kv_sharing_target_layer_name=None,
@@ -228,12 +231,15 @@ def test_main_allocator_attention_layout(
         num_heads=8,
         impl=impl,
     )
+    parallel_config = SimpleNamespace(decode_context_parallel_size=1)
+    if cache_kind != "missing_pcp_size":
+        parallel_config.prefill_context_parallel_size = 1
     vllm_config = SimpleNamespace(
         additional_config={},
         cache_config=SimpleNamespace(cache_dtype="auto", kv_cache_layout=None),
         kv_transfer_config=object() if kv_transfer else None,
         model_config=SimpleNamespace(hf_config=SimpleNamespace(), runner_type="generate"),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=1, prefill_context_parallel_size=1),
+        parallel_config=parallel_config,
         quant_config=None,
     )
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: vllm_config)
@@ -267,14 +273,15 @@ def test_main_allocator_attention_layout(
     assert second_key.shape == expected_shape
     assert second_value.shape == expected_shape
     block_elements = kernel_block_size * spec.num_kv_heads * spec.head_size
-    if cache_kind in ("full", "mixed") and not pa_enabled and not kv_transfer:
+    ordinary_fia = cache_kind in ("full", "mixed") and not pa_enabled
+    if ordinary_fia and not kv_transfer:
         # One allocation for the layer, with two dense planes spanning every kernel block.
         assert key_cache.is_contiguous() and value_cache.is_contiguous()
         assert key_cache.untyped_storage().data_ptr() == value_cache.untyped_storage().data_ptr()
         assert key_cache.untyped_storage().nbytes() == num_blocks * spec.page_size_bytes
         assert value_cache.storage_offset() - key_cache.storage_offset() == key_cache.numel()
         assert key_cache.untyped_storage().data_ptr() != second_key.untyped_storage().data_ptr()
-    elif cache_kind == "c8" or (cache_kind in ("full", "mixed") and not pa_enabled):
+    elif cache_kind in ("c8", "missing_pcp_size", "missing_sinks") or ordinary_fia:
         assert not key_cache.is_contiguous()
         assert not value_cache.is_contiguous()
         assert key_cache.stride(0) == value_cache.stride(0) == 2 * block_elements

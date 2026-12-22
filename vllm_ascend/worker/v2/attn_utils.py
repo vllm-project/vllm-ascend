@@ -999,18 +999,26 @@ def _prefer_contiguous_fia_cache(
 ) -> bool:
     """Avoid FIA materializing both strided cache planes on every decode step."""
     impl = getattr(layer, "impl", None)
+    # FA3, FlashAttention and 310P also inherit this class but use different attention paths.
+    if type(impl) is not AscendAttentionBackendImpl:
+        return False
+
+    # A missing field does not establish that the corresponding feature is disabled.
+    missing = object()
+    model_config = getattr(vllm_config, "model_config", None)
+    parallel_config = getattr(vllm_config, "parallel_config", None)
     return (
-        type(impl) is AscendAttentionBackendImpl
-        and impl.sliding_window is None
-        and getattr(vllm_config.model_config, "runner_type", None) == "generate"
-        and impl.attn_type == AttentionType.DECODER
-        and impl.sinks is None
-        and vllm_config.kv_transfer_config is None
-        and vllm_config.speculative_config is None
-        and vllm_config.parallel_config.prefill_context_parallel_size == 1
+        getattr(model_config, "runner_type", None) == "generate"
+        and getattr(impl, "attn_type", None) == AttentionType.DECODER
+        and getattr(impl, "sliding_window", missing) is None
+        and getattr(impl, "sinks", missing) is None
+        and getattr(vllm_config, "kv_transfer_config", missing) is None
+        and getattr(vllm_config, "speculative_config", missing) is None
+        and getattr(parallel_config, "prefill_context_parallel_size", None) == 1
+        and getattr(parallel_config, "decode_context_parallel_size", None) == 1
         and spec.dtype in (torch.float16, torch.bfloat16)
         and spec.kv_quant_mode == KVQuantMode.NONE
-        and spec.head_size == spec.head_size_v
+        and spec.head_size == getattr(spec, "head_size_v", None)
         and spec.page_size_padded is None
         and spec.tokens_per_state == 1
         and spec.num_head_slots is None
