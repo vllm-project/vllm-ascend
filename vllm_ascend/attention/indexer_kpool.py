@@ -1167,6 +1167,13 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
     def num_cache_tensors(self) -> int:
         return 2 if self.enable_sparse_li_c8 or self.kpool_int8 else 1
 
+    def _refresh_keypool_parameters(self) -> None:
+        if self._keypool_op is not None:
+            self._keypool_op.update_parameters(
+                compress_gate=self.index_kpool_compress_gate,
+                compress_ape=self.index_kpool_compress_ape,
+            )
+
     def process_weights_after_loading(self) -> None:
         """Refill derived weights without moving their captured addresses."""
         head_weight = (
@@ -1179,6 +1186,7 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
         else:
             self._head_weight_f32.copy_(head_weight)
         if self._keypool_op is not None:
+            self._refresh_keypool_parameters()
             self._keypool_op.process_weights_after_loading()
 
     @staticmethod
@@ -1432,6 +1440,7 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
             raise ValueError("GLM KPool top-k requires query and head weights.")
 
         assert self._keypool_op is not None
+        self._refresh_keypool_parameters()
         self._keypool_op.update_caches(
             hidden_states,
             indexer_cache,
