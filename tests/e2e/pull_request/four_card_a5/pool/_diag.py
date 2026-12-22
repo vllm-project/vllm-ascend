@@ -119,14 +119,14 @@ def dump_startup_state(tag: str, *, full: bool = False) -> None:
         if line.startswith(("MemTotal:", "MemFree:", "MemAvailable:", "Shmem:", "HugePages_Total:", "HugePages_Free:")):
             print(f"[diag:{tag}] /proc/meminfo {line}", flush=True)
 
-    for path in ("/dev/shm", "/tmp", "/"):
+    for fs_path in ("/dev/shm", "/tmp", "/"):
         try:
-            stat = os.statvfs(path)
+            stat = os.statvfs(fs_path)
             total = stat.f_blocks * stat.f_frsize
             free = stat.f_bavail * stat.f_frsize
-            print(f"[diag:{tag}] statvfs {path} total={total >> 30}GiB free={free >> 30}GiB", flush=True)
+            print(f"[diag:{tag}] statvfs {fs_path} total={total >> 30}GiB free={free >> 30}GiB", flush=True)
         except OSError as exc:
-            print(f"[diag:{tag}] statvfs {path} failed: {exc}", flush=True)
+            print(f"[diag:{tag}] statvfs {fs_path} failed: {exc}", flush=True)
 
     print(f"[diag:{tag}] npu-smi:\n{_run_command(['npu-smi', 'info'], timeout=15, max_lines=80)}", flush=True)
     print(
@@ -144,19 +144,19 @@ def dump_startup_state(tag: str, *, full: bool = False) -> None:
         newest = dp_dirs[-1]
         rank_logs = sorted(newest.glob("rank-*.log"))
         print(f"[diag:{tag}] dp log dir={newest} files={[p.name for p in rank_logs]}", flush=True)
-        for path in rank_logs:
-            size = path.stat().st_size if path.exists() else -1
-            print(f"[diag:{tag}] --- tail {path.name} size={size} ---", flush=True)
-            print(_tail_lines(path, max_lines=80), flush=True)
+        for rank_log in rank_logs:
+            size = rank_log.stat().st_size if rank_log.exists() else -1
+            print(f"[diag:{tag}] --- tail {rank_log.name} size={size} ---", flush=True)
+            print(_tail_lines(rank_log, max_lines=80), flush=True)
         matches = _error_lines_from(rank_logs)
         print(f"[diag:{tag}] error keyword matches in rank logs:", flush=True)
         print("\n".join(matches) or "<none>", flush=True)
     else:
         print(f"[diag:{tag}] no dp log dirs under {DP_LOG_ROOT}", flush=True)
 
-    for path in sorted(POOL_LOG_ROOT.glob("*/mooncake.log")):
-        print(f"[diag:{tag}] --- tail {path} ---", flush=True)
-        print(_tail_lines(path, max_lines=40), flush=True)
+    for pool_log in sorted(POOL_LOG_ROOT.glob("*/mooncake.log")):
+        print(f"[diag:{tag}] --- tail {pool_log} ---", flush=True)
+        print(_tail_lines(pool_log, max_lines=40), flush=True)
 
     print(f"[diag:{tag}] dmesg tail:\n{_run_command(['dmesg'], timeout=10, max_lines=60)}", flush=True)
     print(f"[diag:{tag}] ===== startup state end =====", flush=True)
