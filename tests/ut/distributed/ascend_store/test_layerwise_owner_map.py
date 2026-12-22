@@ -10,9 +10,10 @@ from types import SimpleNamespace
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
 
 # isort: split
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, KVCacheStage
+import torch
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup, KVCacheStage
 
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend import MooncakeBackend
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import infer_group_block_sizes
 from vllm_ascend.utils import vllm_version_is
@@ -21,18 +22,24 @@ from vllm_ascend.utils import vllm_version_is
 class TestLayerwiseOwnerMapBinding(unittest.TestCase):
     def test_global_unique_group_uses_its_real_pp_stage(self):
         config = self.make_config(4)
-        spec = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype="uint8")
+        spec = AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.uint8)
         owners = {0: (0, 1, 2, 3), 1: (2,)}
         if vllm_version_is("0.35.0"):
             caches = [
                 SimpleNamespace(
-                    kv_cache_groups=[KVCacheGroupSpec(["model.layers.0.kv"], spec), KVCacheGroupSpec([], spec)],
+                    kv_cache_groups=[
+                        KVCacheGroup(
+                            {"model.layers.0.kv": spec},
+                            FullAttentionManager.config(),
+                            16,
+                            dcp_sharded=spec.dcp_sharded,
+                        ),
+                        KVCacheGroup({}, FullAttentionManager.config(), 16, dcp_sharded=spec.dcp_sharded),
+                    ],
                     pp_group_owner_stages=owners,
                 )
             ]
         else:
-            from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-
             names = [f"model.layers.{i}.kv" for i in (0, 2, 4, 6)]
             groups = [
                 KVCacheGroup(
