@@ -431,7 +431,7 @@ jobs:
       tests: ${{ matrix.test_config.tests }}
       config_file_path: ${{ matrix.test_config.config_file_path }}
       config_base_path: ${{ matrix.test_config.config_base_path }}
-      isolate_vllm_cache: ${{ matrix.test_config.isolate_vllm_cache == true }}
+      isolate_vllm_cache: ${{ toJSON(matrix.test_config.isolate_vllm_cache) != 'false' }}
       name: ${{ matrix.test_config.name }}
       vllm_ascend_branch: ${{ matrix.vllm_ascend_branch }}
       should_run: >-
@@ -486,7 +486,7 @@ jobs:
       tests: ${{ matrix.test_config.tests }}
       config_file_path: ${{ matrix.test_config.config_file_path }}
       config_base_path: ${{ matrix.test_config.config_base_path }}
-      isolate_vllm_cache: ${{ matrix.test_config.isolate_vllm_cache == true }}
+      isolate_vllm_cache: ${{ toJSON(matrix.test_config.isolate_vllm_cache) != 'false' }}
       name: ${{ matrix.test_config.name }}
       vllm_ascend_branch: ${{ matrix.vllm_ascend_branch }}
       testcase_timeout: ${{ matrix.test_config.testcase_timeout || 120 }}

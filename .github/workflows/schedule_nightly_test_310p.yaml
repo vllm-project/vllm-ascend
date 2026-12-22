@@ -297,7 +297,7 @@ jobs:
       image: "swr.cn-north-12.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend${{ inputs.image_repo_suffix }}:nightly-ci-${{ matrix.vllm_ascend_branch }}-310p${{ inputs.image_tag_suffix }}"
       config_file_path: ${{ matrix.test_config.config_file_path }}
       config_base_path: ${{ matrix.test_config.config_base_path }}
-      isolate_vllm_cache: ${{ matrix.test_config.isolate_vllm_cache == true }}
+      isolate_vllm_cache: ${{ toJSON(matrix.test_config.isolate_vllm_cache) != 'false' }}
       name: ${{ matrix.test_config.name }}
       vllm_ascend_branch: ${{ matrix.vllm_ascend_branch }}
       should_run: >-

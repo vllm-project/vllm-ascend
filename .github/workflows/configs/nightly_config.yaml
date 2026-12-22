@@ -72,7 +72,6 @@ a2:
         config_base_path: tests/SIT/cases/models/configs/Gemma
       - name: Qwen3.8-27B-w8a8-A2
         os: linux-aarch64-a2b3-2
-        isolate_vllm_cache: true
         config_file_path: Qwen3.8-27B-w8a8-A2.yaml
         config_base_path: tests/SIT/cases/models/configs/Qwen
         # nightly_recipe.py renders single-node, single-node PD and dual-node PD cases.
@@ -180,7 +179,6 @@ a3:
         tests: tests/SIT/cases/features/kv_pool/test_dsv4_flash_0731_w8a8_a3.py::test_dsv4_flash_0731_mooncake_dp4_colocation
       - name: qwen38-27b-w8a8-memcache-align
         os: linux-aarch64-a3-800t-2
-        isolate_vllm_cache: true
         tests: tests/SIT/cases/features/kv_pool/test_qwen38_27B_w8a8_a3.py::test_qwen38_27B_w8a8_memcache_align
 
 a3-560t:
@@ -195,7 +193,6 @@ a3-560t:
         config_base_path: tests/SIT/cases/models/configs/Qwen
       - name: Qwen3.8-27B-w8a8-A3
         os: linux-aarch64-a3-800i-2
-        isolate_vllm_cache: true
         config_file_path: Qwen3.8-27B-w8a8-A3.yaml
         config_base_path: tests/SIT/cases/models/configs/Qwen/
       - name: MiniMax-M3-W8A8-A3-EAGLE3
@@ -264,7 +261,6 @@ a3-560t:
       # YAML-driven tests
       - name: Qwen3.8-27B-w8a8-PP2-TP2
         os: linux-aarch64-a3-800i-4
-        isolate_vllm_cache: true
         config_file_path: Qwen3.8-27B-w8a8-PP2-TP2.yaml
         config_base_path: tests/SIT/cases/features/pp
 310p:

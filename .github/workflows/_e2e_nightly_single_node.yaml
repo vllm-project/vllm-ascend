@@ -45,7 +45,7 @@ on:
       isolate_vllm_cache:
         required: false
         type: boolean
-        default: false
+        default: true
         description: Use a fresh VLLM_CACHE_ROOT for this test job
       soc_version:
         required: true
