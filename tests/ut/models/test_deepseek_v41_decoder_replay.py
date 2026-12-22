@@ -312,7 +312,7 @@ def _make_replay_model(monkeypatch, num_layers, replay_start, selected, compacte
         def __init__(self, index):
             self.layer_idx = index
 
-        use_hc_post_pre_norm = cross_layer_fusion
+        hc_post_pre_norm_op = object() if cross_layer_fusion else None
 
         def __call__(self, positions, hidden, mix, unused, input_ids, image_mask=None, *, next_layer, mhc_state):
             seen.append((self.layer_idx, positions.tolist()))
@@ -321,7 +321,7 @@ def _make_replay_model(monkeypatch, num_layers, replay_start, selected, compacte
             hidden = hidden + 1
             mhc_state.attention_inputs = (
                 (hidden, MHCMixes(mix, mix, mix))
-                if next_layer is not None and next_layer.use_hc_post_pre_norm
+                if next_layer is not None and next_layer.hc_post_pre_norm_op is not None
                 else None
             )
             return hidden, mix
@@ -429,7 +429,7 @@ def test_model_replays_only_layers_after_kv_sources(
     # Compare its active rows directly with the unfused forward on the same input.
     model.decoder_replay_layers = None
     for layer in model.layers:
-        layer.use_hc_post_pre_norm = False
+        layer.hc_post_pre_norm_op = None
     regular = _forward_replay_model(model)
     regular_aux = regular[1] if selected else []
     for actual, reference, index in zip(aux, regular_aux, selected):
