@@ -184,7 +184,6 @@ class AscendMMEncoderAttention(MMEncoderAttention):
         softmax_lse: torch.Tensor | None = None,
         workspace: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        num_kv_heads = key.shape[1]
         fia_kwargs = dict(
             query=query,
             key=key,
@@ -195,7 +194,7 @@ class AscendMMEncoderAttention(MMEncoderAttention):
             block_size=FIA_BLOCK_SIZE,
             actual_seq_lengths=actual_seq_lengths_q,
             actual_seq_lengths_kv=actual_seq_lengths_kv,
-            num_key_value_heads=num_kv_heads,
+            num_key_value_heads=self.num_kv_heads,
             num_heads=self.num_heads,
             scale=self.scale,
             sparse_mode=0,
@@ -277,7 +276,6 @@ class AscendMMEncoderAttention(MMEncoderAttention):
         # tensors whose addresses were captured by the operator.
         k = k.contiguous()
         v = v.contiguous()
-        num_kv_heads = k.shape[1]
 
         out = torch.empty_like(q)
         softmax_lse = torch.empty(1, dtype=q.dtype, device=q.device)
@@ -295,7 +293,7 @@ class AscendMMEncoderAttention(MMEncoderAttention):
                 block_size=FIA_BLOCK_SIZE,
                 actual_seq_lengths=actual_seq_lengths_q,
                 actual_seq_lengths_kv=actual_seq_lengths_kv,
-                num_key_value_heads=num_kv_heads,
+                num_key_value_heads=self.num_kv_heads,
                 num_heads=self.num_heads,
                 sparse_mode=0,
                 scale=self.scale,
@@ -329,7 +327,7 @@ class AscendMMEncoderAttention(MMEncoderAttention):
             None,
             None,
             FIA_BLOCK_SIZE,
-            num_kv_heads,
+            self.num_kv_heads,
             self.num_heads,
             self.scale,
             weak_ref_tensors(out),
