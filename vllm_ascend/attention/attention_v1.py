@@ -15,6 +15,7 @@
 # This file is a part of the vllm-ascend project.
 #
 
+import os
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any
@@ -71,6 +72,29 @@ SWA_INT_MAX = 2147483647
 _FIA_WORKSPACE_KEY = "npu_fused_infer_attention_score.workspace"
 _FIA_V2_WORKSPACE_KEY = "npu_fused_infer_attention_score_v2.workspace"
 _PA_WORKSPACE_KEY = "npu_paged_attention.workspace"
+
+# ---- POC: optional CANN ops-transformer flash_attn backend for eager prefill ----
+_CANN_FA_ENABLED = os.environ.get("VLLM_ASCEND_CANN_FA", "0") == "1"
+_CANN_FA_PREFILL = os.environ.get("VLLM_ASCEND_CANN_FA_PREFILL", "1") == "1"
+_CANN_FA_DECODE = os.environ.get("VLLM_ASCEND_CANN_FA_DECODE", "1") == "1"
+_CANN_FA_OPS = None
+_CANN_FA_META_CACHE = {}
+_CANN_FA_GRAPH_CACHE = {}
+
+
+def _get_cann_fa_ops():
+    global _CANN_FA_OPS
+    if _CANN_FA_OPS is None:
+        import cann_ops_transformer  # noqa: F401
+
+        _CANN_FA_OPS = (
+            torch.ops.cann_ops_transformer.flash_attn,
+            torch.ops.cann_ops_transformer.flash_attn_metadata,
+        )
+    return _CANN_FA_OPS
+
+
+
 
 
 def _uses_hnd_kv_cache(vllm_config: VllmConfig | None) -> bool:
@@ -986,6 +1010,202 @@ class AscendAttentionBackendImpl(AttentionImpl):
             actual_seq_lengths_kv = attn_metadata.seq_lens_list
         return key, value, block_size, block_table, actual_seq_lengths_kv
 
+    def _forward_cann_fa(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        attn_metadata: AscendMetadata,
+        output: torch.Tensor,
+        kv_cache=None,
+    ):
+        fa, fa_meta = _get_cann_fa_ops()
+        num_tokens = attn_metadata.actual_seq_lengths_q[-1]
+        q = query[:num_tokens]
+        if not q.is_contiguous():
+            q = q.contiguous()
+        attn_mask = attn_metadata.attn_mask
+        if attn_mask is not None:
+            if attn_mask.dtype != torch.int8 or tuple(attn_mask.shape) != (2048, 2048) or not attn_mask.is_contiguous():
+                return None
+        q_lens = tuple(int(x) for x in attn_metadata.actual_seq_lengths_q)
+        seq_lens = tuple(int(x) for x in attn_metadata.seq_lens_list)
+        batch_size = len(q_lens)
+        is_no_cache = attn_metadata.attn_state == AscendAttentionState.PrefillNoCache
+        if is_no_cache:
+            k = key[:num_tokens]
+            v = value[:num_tokens]
+            if not k.is_contiguous():
+                k = k.contiguous()
+            if not v.is_contiguous():
+                v = v.contiguous()
+            layout_kv = "TND"
+            block_table = None
+            seqused_kv = None
+            max_q = int(attn_metadata.max_query_len or max(seq_lens))
+            max_kv = max_q
+        else:
+            if self.key_cache is None and kv_cache is not None:
+                self.key_cache, self.value_cache = kv_cache[0], kv_cache[1]
+            if self.key_cache is None or self.value_cache is None:
+                return None
+            k = self.key_cache
+            v = self.value_cache
+            layout_kv = "PA_BNBD" if self.use_bnsd_kv_cache else "PA_BBND"
+            block_table = attn_metadata.block_tables
+            if block_table is None:
+                return None
+            seqused_kv = attn_metadata.seq_lens_gpu
+            if seqused_kv is None:
+                seqused_kv = attn_metadata.seq_lens
+            if seqused_kv is None:
+                return None
+            if seqused_kv.dtype != torch.int32:
+                seqused_kv = seqused_kv.to(torch.int32)
+            if not seqused_kv.is_contiguous():
+                seqused_kv = seqused_kv.contiguous()
+            max_q = int(attn_metadata.max_query_len or 1)
+            max_kv = max(seq_lens)
+        cu_q = torch.tensor([0] + list(q_lens), dtype=torch.int32, device=q.device)
+        cu_kv = cu_q
+        if not is_no_cache:
+            seqused_kv = torch.tensor(list(seq_lens), dtype=torch.int32, device=q.device)
+            block_table = block_table.contiguous().clone()
+        md = fa_meta(
+            self.num_heads,
+            self.num_kv_heads,
+            self.head_size,
+            cu_seqlens_q=cu_q,
+            cu_seqlens_kv=cu_kv if is_no_cache else None,
+            seqused_kv=seqused_kv,
+            batch_size=batch_size,
+            max_seqlen_q=max_q,
+            max_seqlen_kv=max_kv,
+            mask_mode=3,
+            layout_q="TND",
+            layout_kv=layout_kv,
+            layout_out="TND",
+        )
+        out, _ = fa(
+            q,
+            k,
+            v,
+            block_table=block_table,
+            cu_seqlens_q=cu_q,
+            cu_seqlens_kv=cu_q if is_no_cache else None,
+            seqused_kv=seqused_kv,
+            attn_mask=attn_mask,
+            metadata=md,
+            softmax_scale=self.scale,
+            mask_mode=3,
+            max_seqlen_q=max_q,
+            max_seqlen_kv=max_kv,
+            layout_q="TND",
+            layout_kv=layout_kv,
+            layout_out="TND",
+            return_softmax_lse=False,
+        )
+        output[:num_tokens] = out[:num_tokens]
+        return output
+
+    def _forward_cann_fa_graph(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        attn_metadata: AscendMetadata,
+        output: torch.Tensor,
+        kv_cache=None,
+    ):
+        fa, fa_meta = _get_cann_fa_ops()
+        num_tokens = attn_metadata.actual_seq_lengths_q[-1]
+        q = query[:num_tokens]
+        if not q.is_contiguous():
+            q = q.contiguous()
+        attn_mask = attn_metadata.attn_mask
+        if attn_mask is None or attn_mask.dtype != torch.int8 or tuple(attn_mask.shape) != (2048, 2048) or not attn_mask.is_contiguous():
+            return None
+        if self.key_cache is None and kv_cache is not None:
+            self.key_cache, self.value_cache = kv_cache[0], kv_cache[1]
+        if self.key_cache is None or self.value_cache is None:
+            return None
+        k = self.key_cache
+        v = self.value_cache
+        layout_kv = "PA_BNBD" if self.use_bnsd_kv_cache else "PA_BBND"
+        block_table = attn_metadata.block_tables
+        if block_table is None:
+            return None
+        q_lens = tuple(int(x) for x in attn_metadata.actual_seq_lengths_q)
+        batch_size = len(q_lens)
+        qsl_gpu = attn_metadata.query_start_loc_gpu
+        seq_gpu = attn_metadata.seq_lens_gpu
+        cache_key = (
+            q.device.index,
+            batch_size,
+            layout_kv,
+            None if qsl_gpu is None else qsl_gpu.data_ptr(),
+            None if seq_gpu is None else seq_gpu.data_ptr(),
+            block_table.data_ptr(),
+        )
+        cached = _CANN_FA_GRAPH_CACHE.get(cache_key)
+        if cached is None:
+            if qsl_gpu is not None and qsl_gpu.numel() >= batch_size + 1:
+                cu_q = qsl_gpu[: batch_size + 1]
+            else:
+                cu_q = torch.tensor([0] + list(q_lens), dtype=torch.int32, device=q.device)
+            if cu_q.dtype != torch.int32:
+                cu_q = cu_q.to(torch.int32)
+            cu_q = cu_q.contiguous().clone()
+            if seq_gpu is not None and seq_gpu.numel() >= batch_size:
+                seqused_kv = seq_gpu[:batch_size]
+            else:
+                seqused_kv = attn_metadata.seq_lens[:batch_size]
+            if seqused_kv.dtype != torch.int32:
+                seqused_kv = seqused_kv.to(torch.int32)
+            seqused_kv = seqused_kv.contiguous().clone()
+            max_q = int(attn_metadata.max_query_len or 1)
+            max_kv = int(self.vllm_config.model_config.max_model_len)
+            md = fa_meta(
+                self.num_heads,
+                self.num_kv_heads,
+                self.head_size,
+                cu_seqlens_q=cu_q,
+                seqused_kv=seqused_kv,
+                batch_size=batch_size,
+                max_seqlen_q=max_q,
+                max_seqlen_kv=max_kv,
+                mask_mode=3,
+                layout_q="TND",
+                layout_kv=layout_kv,
+                layout_out="TND",
+            )
+            if len(_CANN_FA_GRAPH_CACHE) > 128:
+                _CANN_FA_GRAPH_CACHE.clear()
+            _CANN_FA_GRAPH_CACHE[cache_key] = (md, cu_q, seqused_kv, max_q, max_kv)
+        else:
+            md, cu_q, seqused_kv, max_q, max_kv = cached
+        bt_c = block_table.contiguous().clone()
+        out, _ = fa(
+            q,
+            k,
+            v,
+            block_table=bt_c,
+            cu_seqlens_q=cu_q,
+            seqused_kv=seqused_kv,
+            attn_mask=attn_mask,
+            metadata=md,
+            softmax_scale=self.scale,
+            mask_mode=3,
+            max_seqlen_q=max_q,
+            max_seqlen_kv=max_kv,
+            layout_q="TND",
+            layout_kv=layout_kv,
+            layout_out="TND",
+            return_softmax_lse=False,
+        )
+        output[:num_tokens] = out[:num_tokens]
+        return output
+
     def forward_fused_infer_attention(
         self,
         query: torch.Tensor,
@@ -998,6 +1218,32 @@ class AscendAttentionBackendImpl(AttentionImpl):
         # we inherit ForwardContext in model runner v2, when enable model
         # runner v2, there is not capturing attribute in forward_context,
         # just use getattr to avoid attribute error.
+        if (
+            _CANN_FA_ENABLED
+            and _CANN_FA_PREFILL
+            and not _EXTRA_CTX.capturing
+            and self.sinks is None
+            and self.sliding_window is None
+            and self.attn_type != AttentionType.ENCODER_DECODER
+            and attn_metadata.causal
+            and attn_metadata.attn_state != AscendAttentionState.DecodeOnly
+        ):
+            fa_out = self._forward_cann_fa(query, key, value, attn_metadata, output, kv_cache)
+            if fa_out is not None:
+                return fa_out
+        if (
+            _CANN_FA_ENABLED
+            and _CANN_FA_DECODE
+            and _EXTRA_CTX.capturing
+            and self.sinks is None
+            and self.sliding_window is None
+            and self.attn_type != AttentionType.ENCODER_DECODER
+            and attn_metadata.causal
+            and attn_metadata.attn_state == AscendAttentionState.DecodeOnly
+        ):
+            fa_out = self._forward_cann_fa_graph(query, key, value, attn_metadata, output, kv_cache)
+            if fa_out is not None:
+                return fa_out
         if _EXTRA_CTX.capturing:
             if self.sinks is not None:
                 attn_output, num_tokens = self.full_graph_fia_v2(query, key, value, attn_metadata, output)
