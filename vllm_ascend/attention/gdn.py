@@ -1211,7 +1211,9 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 prefill_checkpoint = attn_metadata.checkpoint if use_checkpoint_prefill else None
                 snapshot = None
                 snapshot_args = {}
-                if prefill_checkpoint is not None and ssm_state.dtype == torch.float32:
+                if prefill_checkpoint is not None and (
+                    ssm_state.dtype == torch.float32 or getattr(self, "_gdn_indexed_pages", False)
+                ):
                     snapshot = self._ascend_checkpoint_workspace[: initial_state.shape[0]]
                     snapshot_args = dict(
                         checkpoint_offsets=prefill_checkpoint.checkpoint_offsets, checkpoint_state=snapshot

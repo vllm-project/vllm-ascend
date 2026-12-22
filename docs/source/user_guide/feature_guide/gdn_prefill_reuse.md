@@ -66,3 +66,26 @@ by casting BF16 intermediates.
 After a prefill with an interior target, verify the log entry
 `GDN prefill reuse with FLA snapshot`. For FP32, the cache, initial state,
 snapshot and final state should all report `torch.float32`.
+
+## Indexed checkpoint pages on A5
+
+Keep `gdn_indexed_checkpoint_pages` off for standard FLA packages.
+An experimental CHUNK32 wheel and OPP implementing the **GDN2** descriptor
+are required together. The Python signature alone cannot verify the OPP.
+With that pair installed, enable both options in the additional config.
+
+```json
+{
+    "gdn_internal_prefill_checkpoints": true,
+    "gdn_indexed_checkpoint_pages": true
+}
+```
+
+For compatible interior boundaries, FLA reads the active page when a prior
+state exists and writes both the final state and the requested checkpoint.
+Only the convolution history needs a separate copy. The descriptor is shared
+within one batch across compatible layers. Each layer uses its own storage.
+The indexed path logs `GDN indexed checkpoint pages active` on first use.
+Compacted batches and sequence ends use snapshot export. The matching
+package accepts BF16 and FP32 snapshots in the cache dtype. A step without
+a checkpoint still gathers the initial state normally.

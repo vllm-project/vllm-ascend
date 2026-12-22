@@ -13,7 +13,12 @@ from vllm_ascend.ops.triton.fused_gdn_gating import (
     fused_gdn_gating_kernel,
     get_vectorcore_num,
 )
-from vllm_ascend.ops.triton.mamba.joint_state import NULL_BLOCK_ID, _store_gdn_states
+from vllm_ascend.ops.triton.mamba.joint_state import (
+    NULL_BLOCK_ID,
+    _copy_checkpoint_history,
+    _pack_gdn_pages,
+    _store_gdn_states,
+)
 from vllm_ascend.ops.triton.mamba.state_index import (
     _gather_ssm_states_kernel,
 )
@@ -130,16 +135,24 @@ def run_prefill(layer, metadata, mixed_qkv, b, a, out):
             dt_bias=getattr(layer, "_recurrent_dt_bias_fp32", layer.dt_bias),
         )
     prefill_a, prefill_b = a[decode_tokens:num_tokens].contiguous(), b[decode_tokens:num_tokens].contiguous()
-    gate, beta, initial_state = _prepare_inputs(metadata, state, prefill_a, prefill_b, layer.A_log, layer.dt_bias)
     chunk = metadata.non_spec_prefill_metadata.chunk
+    direct = chunk.keep_meta is None and q.is_contiguous() and k.is_contiguous() and v.is_contiguous()
+    indexed = getattr(layer, "_gdn_indexed_pages", False)
+    plan = _indexed_checkpoint_plan(layer, metadata, raw, state) if indexed and direct else None
+    gate, beta, initial_state = _prepare_inputs(
+        metadata, state, prefill_a, prefill_b, layer.A_log, layer.dt_bias, indexed=plan is not None
+    )
     checkpoint = metadata.checkpoint is not None
     snapshot = None
     snapshot_args = {}
-    if checkpoint and state.dtype == torch.float32:
+    if plan is not None:
+        snapshot = plan[1]
+        snapshot_args = dict(checkpoint_offsets=plan[0], checkpoint_state=snapshot)
+    elif checkpoint and (state.dtype == torch.float32 or indexed):
         snapshot = _checkpoint_view(metadata, layer._ascend_checkpoint_workspace, initial_state.shape[0])
         snapshot_args = dict(checkpoint_offsets=metadata.checkpoint.checkpoint_offsets, checkpoint_state=snapshot)
     return_chunks = checkpoint and snapshot is None
-    if chunk.keep_meta is None and q.is_contiguous() and k.is_contiguous() and v.is_contiguous():
+    if direct:
         res = fla_prefill(
             q,
             k,
@@ -181,7 +194,30 @@ def run_prefill(layer, metadata, mixed_qkv, b, a, out):
         if return_chunks:
             snapshot = states[0]
     stored = False
-    if snapshot_args:
+    if plan is not None:
+        # CHUNK32 owns both recurrent writes. Only the convolution history remains.
+        history = layer.conv_kernel_size - 1
+        _launch(
+            _copy_checkpoint_history,
+            (triton.cdiv(raw.shape[1] * history, 2048), metadata.prefill_state_indices.numel()),
+            5,
+            raw,
+            conv,
+            metadata.prefill_query_start_loc,
+            metadata.checkpoint.checkpoint_offsets,
+            metadata.checkpoint.state_indices,
+            raw.stride(0),
+            conv.stride(0),
+            conv.stride(1),
+            conv.shape[0],
+            WIDTH=raw.shape[1],
+            HIST=history,
+            NULL=NULL_BLOCK_ID,
+            B=2048,
+        )
+        stored = True
+        logger.info_once("GDN indexed checkpoint pages active, SSM=%s", state.dtype)
+    elif snapshot_args:
         stored = _store_fp32_states(layer, metadata, raw, snapshot, last)
         if not stored:
             export_fla_fp32_checkpoint(layer, metadata, raw, snapshot, last)
@@ -214,7 +250,109 @@ def run_prefill(layer, metadata, mixed_qkv, b, a, out):
     g.maybe_save_kv_layer_to_connector(layer.prefix, [])
 
 
-def _prepare_inputs(metadata, state, prefill_a, prefill_b, a_log, bias):
+def _indexed_checkpoint_plan(layer, metadata, raw, state):
+    """Use scheduler-owned disjoint pages only for aligned interior checkpoints."""
+    checkpoint = metadata.checkpoint
+    if checkpoint is None or not getattr(checkpoint, "offsets", None):
+        return None
+    active = metadata.prefill_state_indices
+    restored = metadata.prefill_has_initial_state
+    dest = checkpoint.state_indices
+    offsets = checkpoint.checkpoint_offsets
+    starts = metadata.prefill_query_start_loc
+    n = active.numel()
+    history = layer.conv_kernel_size - 1
+    conv = layer.kv_cache[0]
+    if not (
+        0 < n <= 1024
+        and 0 < history <= 32
+        and raw.ndim == 2
+        and raw.stride(1) == 1
+        and conv.ndim == 3
+        and conv.stride(2) == 1
+        and conv.shape[1] >= history
+        and conv.shape[2] == raw.shape[1]
+        and state.ndim == 4
+        and state.shape[1:] == (32, 128, 128)
+        and state.dtype in (torch.bfloat16, torch.float32)
+        and conv.shape[0] == state.shape[0] > 0
+        and state.stride()[1:] == (16384, 128, 1)
+        and state.stride(0) >= state.shape[1] * 16384
+        and state.stride(0) % 16 == 0
+        and state.stride(0) < (1 << 31)
+        and restored is not None
+        and restored.numel() == n
+        and active.ndim == restored.ndim == 1
+        and dest.numel() == offsets.numel() == n
+        and dest.is_contiguous()
+        and offsets.is_contiguous()
+        and starts.is_contiguous()
+        and starts.numel() == n + 1
+        and NULL_BLOCK_ID == 0
+        and getattr(checkpoint, "query_lens", None) is not None
+    ):
+        return None
+    size = (state.shape[0] - 1) * state.stride(0) + state.shape[1] * 16384
+    if size >= (1 << 31):
+        return None
+    # Share only the descriptors between layers with identical addressing.
+    # The actual KV storage is layer-specific, even with matching strides.
+    key = (
+        state.shape,
+        state.stride(),
+        state.dtype,
+        state.device,
+        history,
+        tuple(checkpoint.offsets),
+        tuple(checkpoint.query_lens),
+    )
+    # Keep the sources alive with the descriptor. Comparing bare object IDs
+    # could reuse a stale plan if a checkpoint object gets replaced.
+    sources = (active, restored, dest, offsets)
+    cached = getattr(metadata, "_indexed_gdn", None)
+    if cached is None or cached[0] != key or any(old is not new for old, new in zip(cached[2], sources, strict=True)):
+        if not (
+            len(checkpoint.offsets) == len(checkpoint.query_lens) == n
+            and all(
+                length > 0 and (offset == 0 or (history <= offset < length and offset % 32 == 0))
+                for offset, length in zip(checkpoint.offsets, checkpoint.query_lens, strict=True)
+            )
+        ):
+            return None
+        desc = torch.empty((n + 3, 4), dtype=torch.int32, device=state.device)
+        _pack_gdn_pages[(1,)](
+            desc,
+            offsets,
+            dest,
+            active,
+            restored,
+            state.stride(0),
+            state.shape[0],
+            size,
+            active.stride(0),
+            restored.stride(0),
+            n,
+            BLOCK=max(16, triton.next_power_of_2(n)),
+        )
+        metadata._indexed_gdn = key, desc, sources
+    else:
+        desc = cached[1]
+    if state.dtype == torch.bfloat16:
+        # ACLNN checks the underlying storage size. Restrict it to this layer
+        # when the shared BF16 allocation would exceed int32 indexing.
+        storage = state.untyped_storage()
+        begin = state.storage_offset() * state.element_size()
+        end = begin + size * state.element_size()
+        if end > storage.nbytes():
+            return None
+        view = torch.empty(0, dtype=state.dtype, device=state.device).set_(storage[begin:end], 0, (size,), (1,))
+        if view.data_ptr() != state.data_ptr():
+            return None
+        return desc, view
+    return desc, state.as_strided((size,), (1,))
+
+
+def _prepare_inputs(metadata, state, prefill_a, prefill_b, a_log, bias, indexed=False):
     plan = getattr(metadata, "_gdn_workspace", None)
     # Keep rows local to the metadata object, never to a layer or global cache.
     if plan is None:
@@ -261,6 +399,9 @@ def _prepare_inputs(metadata, state, prefill_a, prefill_b, a_log, bias):
         BLK_BATCHES=64,
         ROW_ITER=ri,
     )
+    if indexed:
+        # FLA requires the shape and dtype of this buffer but loads from the active page.
+        return gate, beta, initial_state
     _launch(
         _gather_ssm_states_kernel,
         grid,
@@ -324,7 +465,7 @@ def _checkpoint_view(metadata, workspace, rows):
 
 
 def _store_fp32_states(layer, metadata, raw, snapshot, last):
-    """Write interior FP32 snapshots and running states in one launch."""
+    """Write interior snapshots and running states in one launch."""
     checkpoint = metadata.checkpoint
     offsets = getattr(checkpoint, "offsets", None)
     lengths = getattr(checkpoint, "query_lens", None)
@@ -346,7 +487,8 @@ def _store_fp32_states(layer, metadata, raw, snapshot, last):
         and checkpoint.checkpoint_offsets.numel() == n
         and cu.numel() == n + 1
         and cu.is_contiguous()
-        and state.dtype == snapshot.dtype == last.dtype == torch.float32
+        and state.dtype == snapshot.dtype == last.dtype
+        and state.dtype in (torch.float32, torch.bfloat16)
     ):
         return False
     layout = (
