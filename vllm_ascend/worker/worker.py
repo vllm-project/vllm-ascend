@@ -124,7 +124,11 @@ from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 from vllm_ascend.patch.worker.patch_async_output import AscendAsyncOutput
 from vllm_ascend.platform import NPUPlatform, _force_fx_aot_cache
 from vllm_ascend.profiler.torch_npu_profiler import TorchNPUProfilerWrapper
-from vllm_ascend.quantization.weight_reload import require_repacked_mxfp8_weights, validate_quantized_weight_reload
+from vllm_ascend.quantization.weight_reload import (
+    check_layerwise_disk_reload,
+    require_repacked_mxfp8_weights,
+    validate_quantized_weight_reload,
+)
 from vllm_ascend.utils import (
     check_ascend_device_type,
     enable_custom_op,
@@ -1681,6 +1685,7 @@ class NPUWorker(GPUWorker):
             if is_checkpoint_format and from_iterator:
                 validate_quantized_weight_reload(self.get_model(), self.model_config, is_draft=False)
             elif is_checkpoint_format:
+                stack.enter_context(check_layerwise_disk_reload())
                 for model, config in self._iter_disk_reload_models():
                     stack.enter_context(require_repacked_mxfp8_weights(model, config))
             yield
