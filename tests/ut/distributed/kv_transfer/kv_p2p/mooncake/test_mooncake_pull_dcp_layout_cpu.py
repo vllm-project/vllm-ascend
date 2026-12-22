@@ -129,7 +129,6 @@ def worker():
             "_infer_total_num_kv_heads",
             "_get_attention_remote_tp_rank_groups",
             "_get_head_interval",
-            "_is_dcp_transfer",
             "_compute_group_block_ids",
             "_expand_block_ids",
             "_select_remote_tp_rank",
