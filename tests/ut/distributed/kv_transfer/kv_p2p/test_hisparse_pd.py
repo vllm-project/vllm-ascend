@@ -172,24 +172,28 @@ def test_hisparse_registers_token_major_attention_planes(heads):
 
 @pytest.mark.parametrize("heads", [2, 4])
 @pytest.mark.parametrize("mode", ["pull", "push"])
-def test_hisparse_token_major_attention_bytes(heads, mode):
+@pytest.mark.parametrize("nhd", [False, True])
+def test_hisparse_token_major_attention_bytes(heads, mode, nhd):
     tokens, width = 4, 8
     spec = make_full_spec(tokens, heads)
     source = [
         torch.arange(4 * heads * tokens * width, dtype=spec.dtype).reshape(4, heads, tokens, width) + n * 1000
         for n in range(2)
     ]
+    if nhd:
+        source = [plane.transpose(1, 2).contiguous() for plane in source]
     backing = [torch.full((8, tokens, heads, width), -1, dtype=spec.dtype) for _ in range(2)]
     target = [plane[::2] for plane in backing]
     source_meta = make_transfer_metadata(
         layer_names=["attention"],
         layer_block_sizes=[tokens],
         block_size_scales=[[1, 1]],
-        block_shapes=[[(heads, tokens, width)] * 2],
+        block_shapes=[[tuple(plane.shape[1:]) for plane in source]],
         block_lens=[[plane[0].nbytes for plane in source]],
         block_strides=[[plane.stride(0) * plane.element_size() for plane in source]],
         base_addrs=[[plane.data_ptr() for plane in source]],
     )
+    source_meta = replace(source_meta, nhd_layers=("attention",) if nhd else ())
     dest_meta = make_pp_metadata(
         layer_names=["attention"],
         layer_block_sizes=[tokens],
@@ -224,6 +228,7 @@ def test_hisparse_token_major_attention_bytes(heads, mode):
         thread.block_strides = dest_meta.block_strides
         thread.kv_caches_base_addr = [[plane.data_ptr() for plane in target]]
         peer = make_pp_metadata(
+            layer_names=source_meta.layer_names,
             layer_block_sizes=[tokens],
             block_size_scales=[[1, 1]],
             block_shapes=source_meta.block_shapes,
@@ -231,6 +236,7 @@ def test_hisparse_token_major_attention_bytes(heads, mode):
             block_strides=source_meta.block_strides,
             tp_base_addrs={0: source_meta.kv_caches_base_addr},
         )
+        peer = replace(peer, nhd_layers=source_meta.nhd_layers)
         assert thread._get_layer_remote_tp_rank_groups(0, 0, spec, peer, 1, 1, 1) == [[0]]
         local, remote, sizes = [], [], []
         thread._append_spec_transfer_addresses(
@@ -243,7 +249,9 @@ def test_hisparse_token_major_attention_bytes(heads, mode):
     for original, actual in zip(source, backing, strict=True):
         expected = torch.full_like(actual, -1)
         for src_id, dst_id, (start, stop) in zip((2, 0), (1, 3), row_ranges, strict=True):
-            expected[2 * dst_id, start:stop] = original[src_id, :, start:stop].transpose(0, 1)
+            expected[2 * dst_id, start:stop] = (
+                original[src_id, start:stop] if nhd else original[src_id, :, start:stop].transpose(0, 1)
+            )
         assert torch.equal(actual, expected)
 
 
