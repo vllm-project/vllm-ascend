@@ -143,6 +143,20 @@ def _initialize_fa3_scheduler(device: torch.device, scheduler_specs: set[tuple],
     Registration belongs to the FA3 backend, irrespective of the model or
     speculative method. The constructor owns config and device eligibility.
     """
+    import torch.distributed as dist
+    from vllm.distributed import get_tp_group, model_parallel_is_initialized
+
+    # Warm up the TP communicator before FA3 tiling, independently of the per-spec cache.
+    if dist.is_available() and dist.is_initialized() and model_parallel_is_initialized():
+        tp_group = get_tp_group()
+        if tp_group.world_size > 1:
+            device_id = device.index if device.index is not None else torch.npu.current_device()
+            comm = tp_group.device_communicator
+            if getattr(comm, "_fa3_warmed_device", None) != device_id:
+                dist.barrier(group=tp_group.device_group, device_ids=[device_id])
+                if comm is not None:
+                    comm._fa3_warmed_device = device_id
+
     key = (device.index, frozenset(scheduler_specs), block_size)
     if key in _FA3_WARMUP_KEYS:
         return
