@@ -527,6 +527,8 @@ def test_real_bucket_direct_hbm_and_host_landing_share_completion(tokens, pipeli
     thread = MooncakeSFAPullRecvingThread.__new__(MooncakeSFAPullRecvingThread)
     thread.staging_reader, thread.engine, thread._sfa_host_kv = reader, engine, host
     thread._transfer_targets = [host.registry.create_transfer_targets([list(host.transfer_caches[MAIN])])[0]]
+    thread.kv_cache_config = manager.kv_cache_config
+    thread.group_indices = [1]
     thread.kv_cache_specs = [manager.kv_cache_config.kv_cache_groups[1].kv_cache_spec]
     thread.layer_names = [MAIN]
     thread.kv_caches_base_addr = [[t.data_ptr() for t in host.transfer_caches[MAIN]]]

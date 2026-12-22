@@ -795,6 +795,8 @@ def test_mooncake_asymmetric_kvpp_prefill_to_unified_decode(monkeypatch, li_c4, 
     dst_block = decode_blocks - 1
     thread = MooncakePullRecvingThread.__new__(MooncakePullRecvingThread)
     thread.kv_cache_specs = [spec]
+    thread.kv_cache_config = decode_config
+    thread.group_indices = decode.group_indices
     thread.layer_names = decode.layer_names
     thread.kv_caches_base_addr = decode.kv_caches_base_addr
     thread.block_lens = decode.block_lens

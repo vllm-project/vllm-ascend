@@ -12,7 +12,38 @@ import pytest
 SOURCE = Path(__file__).resolve().parents[6] / "vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake"
 
 
-class FullAttentionSpec(SimpleNamespace):
+class FullAttentionManager:
+    pass
+
+
+class CircularBufferManager:
+    pass
+
+
+class SlidingWindowManager:
+    class Params:
+        pass
+
+
+class MambaManager:
+    class Params:
+        pass
+
+
+def full_group(sharded):
+    return SimpleNamespace(
+        manager_cls=FullAttentionManager,
+        manager_config=SimpleNamespace(params=None),
+        block_size=16,
+        dcp_sharded=sharded,
+    )
+
+
+class AttentionSpec(SimpleNamespace):
+    pass
+
+
+class FullAttentionSpec(AttentionSpec):
     pass
 
 
@@ -20,7 +51,7 @@ class MLAAttentionSpec(FullAttentionSpec):
     pass
 
 
-class SlidingWindowSpec(SimpleNamespace):
+class SlidingWindowSpec(AttentionSpec):
     pass
 
 
@@ -126,6 +157,7 @@ def worker():
         {
             "_get_attention_dcp_sizes",
             "_get_layer_remote_tp_rank_groups",
+            "_is_circular_layer",
             "_infer_total_num_kv_heads",
             "_get_attention_remote_tp_rank_groups",
             "_get_head_interval",
@@ -140,6 +172,8 @@ def worker():
         },
     )
     worker = cls()
+    worker.group_indices = [0]
+    worker.kv_cache_config = SimpleNamespace(kv_cache_groups=[full_group(True)])
     worker.tp_size = 4
     worker.tp_rank = 0
     worker.pcp_size = 1
@@ -215,8 +249,7 @@ def test_scheduler_prompt_blocks_follow_layout(sharded, expected):
     cls = load_class("base_scheduler.py", "MooncakeBaseConnectorScheduler", {"_get_transfer_block_ids"})
     scheduler = cls()
     scheduler.dcp_size = 2
-    scheduler.group_unique_specs = [[FullAttentionSpec(dcp_sharded=sharded)]]
-    scheduler.group_block_size = [16]
+    scheduler.kv_cache_groups = [full_group(sharded)]
     assert scheduler._get_transfer_block_ids(([0, 1, 2, 3, 4],), 64) == (expected,)
 
 

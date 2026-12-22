@@ -21,22 +21,22 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorTransfe
 from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
 from vllm.utils.network_utils import make_zmq_path
+from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
+    FullAttentionManager,
+    MambaManager,
+    SlidingWindowManager,
+)
 from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
     KVCacheConfig,
     KVCacheSpec,
     MambaSpec,
     MLAAttentionSpec,
 )
 
-from vllm_ascend.core.kv_cache_compat import (
-    FullAttentionSpec,
-    SlidingWindowMLASpec,
-    SlidingWindowSpec,
-)
-from vllm_ascend.core.kv_cache_interface import (
-    AscendSFAIndexerCacheSpec,
-    is_circular_kv_cache_spec,
-)
+from vllm_ascend.core.kv_cache_compat import SlidingWindowMLASpec
+from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import (
     MooncakeBaseConnectorWorker,
     MooncakeTransferAddressMixin,
@@ -486,6 +486,10 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
             )
         return groups_by_pp_rank, layer_pairs_by_pp_rank
 
+    def _is_circular_layer(self, local_layer_index: int) -> bool:
+        group = self.kv_cache_config.kv_cache_groups[self.group_indices[local_layer_index]]
+        return issubclass(group.manager_cls, CircularBufferManager)
+
     def _get_layer_remote_tp_rank_groups(
         self,
         local_layer_index: int,
@@ -508,10 +512,13 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
 
         local_dcp_size, remote_dcp_size = self._get_attention_dcp_sizes(spec, remote_layer_index, remote_metadata)
         fixed_total_num_kv_heads = None
-        if is_circular_kv_cache_spec(spec) or isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec)):
+        is_circular = self._is_circular_layer(local_layer_index)
+        if is_circular:
+            local_dcp_size = 1
+        if is_circular or isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec)):
             local_num_kv_heads = remote_num_kv_heads = 1
             fixed_total_num_kv_heads = 1
-        elif isinstance(spec, (FullAttentionSpec, SlidingWindowSpec)):
+        elif isinstance(spec, AttentionSpec):
             local_num_kv_heads = self.block_shapes[local_layer_index][0][0]
             remote_num_kv_heads = remote_metadata.block_shapes[remote_layer_index][0][0]
         else:
@@ -815,7 +822,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                         request_id,
                         remote_tp_rank_groups,
                         layer_remote_dcp_size,
-                        spec_index,
+                        group_index,
                         self.layer_block_sizes[local_layer_index],
                         remote_metadata.layer_block_sizes[remote_layer_index],
                         request_metadata.local_block_ids[group_index],
@@ -865,7 +872,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         request_id: str,
         remote_tp_rank_groups: list[list[int]],
         remote_dcp_size: int,
-        spec_index: int,
+        group_index: int,
         local_block_size: int,
         remote_block_size: int,
         local_group_block_ids: list[int],
@@ -891,11 +898,13 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         is_replicated_sfa_indexer = isinstance(spec, AscendSFAIndexerCacheSpec) and (
             spec.sfa_dcp_replicated_indexer_size > 1 or remote_indexer_replication_size > 1
         )
-        full_attention = isinstance(spec, (FullAttentionSpec, MLAAttentionSpec))
+        group = self.kv_cache_config.kv_cache_groups[group_index]
+        params = group.manager_config.params
+        full_attention = issubclass(group.manager_cls, FullAttentionManager)
         is_dcp_transfer = (
             (local_dcp_size > 1 or remote_dcp_size > 1) and full_attention and not is_replicated_sfa_indexer
         )
-        if is_circular_kv_cache_spec(spec):
+        if issubclass(group.manager_cls, CircularBufferManager):
             if len(local_group_block_ids) != 1 or len(remote_group_block_ids) != 1:
                 raise ValueError(
                     "Mooncake circular cache requires exactly one block per request: "
@@ -916,7 +925,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                     f"request={request_id!r}, local={len(local_kernel_block_ids)}, "
                     f"remote={len(remote_kernel_block_ids)}"
                 )
-        elif isinstance(spec, SlidingWindowSpec):
+        elif issubclass(group.manager_cls, SlidingWindowManager):
             local_unhashed_start_idx = len(local_full_group_block_ids) - len(local_group_block_ids)
             # P publishes a window-sized suffix. Recover its logical position
             # before intersecting it with D's unhashed suffix; prefix hits and
@@ -1051,11 +1060,11 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
             kernel_block_size = local_block_size // local_block_size_scale
             remote_start_block_idx = num_computed_tokens // kernel_block_size
             remote_kernel_block_ids = remote_kernel_block_ids[remote_start_block_idx:]
-        elif isinstance(spec, MambaSpec):
-            local_kernel_block_ids = [local_group_block_ids[-spec.num_speculative_blocks - 1]]
+        elif isinstance(params, MambaManager.Params):
+            local_kernel_block_ids = [local_group_block_ids[-params.num_speculative_blocks - 1]]
             remote_kernel_block_ids = [remote_group_block_ids[-1]]
         else:
-            raise NotImplementedError(f"Mooncake block ID expansion does not support {type(spec).__name__}")
+            raise NotImplementedError(f"Mooncake block ID expansion does not support {group.manager_cls.__name__}")
 
         num_kernel_blocks = min(len(local_kernel_block_ids), len(remote_kernel_block_ids))
         local_kernel_block_ids = local_kernel_block_ids[:num_kernel_blocks]
@@ -1215,7 +1224,10 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
             return block_transfer_ranges_by_request[key]
 
         remote_tp_metadata = remote_metadata.metadata_by_pcp_rank[remote_pcp_rank].metadata_by_tp_rank[remote_tp_rank]
-        transfer_whole_block = is_circular_kv_cache_spec(spec) or isinstance(
+        # Spec indices are scoped to a group, even for identical physical layouts.
+        first_local_layer_index, first_remote_layer_index = next(iter(transfer_entries_by_layer))
+        is_circular = self._is_circular_layer(first_local_layer_index)
+        transfer_whole_block = is_circular or isinstance(
             spec,
             (MLAAttentionSpec, SlidingWindowMLASpec, AscendSFAIndexerCacheSpec),
         )
@@ -1231,7 +1243,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                 for cache_index, (local_base_addr, remote_base_addr) in enumerate(
                     zip(local_base_addrs, remote_base_addrs)
                 ):
-                    if is_circular_kv_cache_spec(spec):
+                    if is_circular:
                         local_shape = self.block_shapes[local_layer_index][cache_index]
                         remote_shape = remote_metadata.block_shapes[remote_layer_index][cache_index]
                         if local_shape != remote_shape:
@@ -1267,10 +1279,9 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                         )
             return None
 
-        if not isinstance(spec, (FullAttentionSpec, SlidingWindowSpec)):
+        if not isinstance(spec, AttentionSpec):
             raise NotImplementedError(f"Mooncake transfer address calculation does not support {type(spec).__name__}")
 
-        first_local_layer_index, first_remote_layer_index = next(iter(transfer_entries_by_layer))
         local_num_heads = self.block_shapes[first_local_layer_index][0][0]
         remote_num_heads = remote_metadata.block_shapes[first_remote_layer_index][0][0]
         local_attention_dcp_size, remote_attention_dcp_size = self._get_attention_dcp_sizes(
