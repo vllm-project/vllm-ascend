@@ -54,7 +54,7 @@ The hooks run in several processes, so the samples have to be written to a direc
 | Hardware | No additional hardware restriction beyond the vLLM-Ascend requirements; the hooks are Python-level and do not depend on an NPU capability. |
 | Deployment Scenario | Single API server and multi-API-server deployments are both supported. With a single API server, `PROMETHEUS_MULTIPROC_DIR` must be exported by the operator. |
 | Engine | Only applicable to vLLM-Ascend. |
-| Software Dependencies | `ms_service_metric`. The PyPI release `ms-service-metric==26.0.0` predates provider discovery, so the vLLM-Ascend provider is silently ignored: generic vLLM symbols still work, but the Ascend-specific series are missing with no error and no log line - for example `executor:model_runner_execute_model:duration` and `scheduler:ascend_preempt_outcome_total`, which are configured under `vllm_ascend/observability/ms_metrics/config/`. Until a release that contains discovery is published, install from the gitcode master source. Note that master still declares version `26.0.0`, so pip cannot tell the two apart - verify the install with `ms-service-metric status` instead of relying on the version number. |
+| Software Dependencies | `ms_service_metric`. The PyPI release `ms-service-metric==26.0.0` predates provider discovery, so the vLLM-Ascend provider is silently ignored: the framework's own `vllm_profiling_*` series and the native `vllm:*` ones still work, but the series configured under `vllm_ascend/observability/ms_metrics/config/` are missing with no error and no log line - `executor:model_runner_execute_model:duration`, for example. Until a release that contains discovery is published, install from the gitcode master source. Note that master still declares version `26.0.0`, so pip cannot tell the two apart - verify the install with `ms-service-metric status` instead of relying on the version number. |
 | Feature Mutual Exclusion | None known. |
 | Other Limitations | `PROMETHEUS_MULTIPROC_DIR` must exist before the vLLM process starts. Setting it after `prometheus_client` has been imported leaves the metrics of that process invisible on `/metrics`. |
 
@@ -113,7 +113,7 @@ Start the service with `--api-server-count > 1`. vLLM sets `PROMETHEUS_MULTIPROC
    python3 -m ms_service_metric status
    ```
 
-   The command prints the shared-memory state of the control plane, one field per line:
+   The command prints the shared-memory state of the control plane, one field per line. An idle host reports:
 
    ```text
    INFO Shared Memory Status:
@@ -122,7 +122,16 @@ Start the service with `--api-server-count > 1`. vLLM sets `PROMETHEUS_MULTIPROC
    INFO   Note:             No shared memory found, no processes running
    ```
 
-   This is what an idle host reports. For a running single-API-server deployment, `Process Count` should be `2` (API server + EngineCore); `0` means the plugin was not loaded - see [Issue 1](#issue-1-process-count-is-0-and-no-ms-metrics-are-recorded).
+   A running single-API-server deployment reports two processes, the API server and the EngineCore:
+
+   ```text
+   INFO Shared Memory Status:
+   INFO   State:            ON
+   INFO   Process Count:    2
+   INFO   Processes:        42396, 42342
+   ```
+
+   `Process Count` of `0` means the plugin was not loaded - see [Issue 1](#issue-1-process-count-is-0-and-no-ms-metrics-are-recorded).
 
 2. Send an inference request, then read the metrics endpoint:
 
@@ -134,7 +143,7 @@ Start the service with `--api-server-count > 1`. vLLM sets `PROMETHEUS_MULTIPROC
    curl http://127.0.0.1:8000/metrics
    ```
 
-   Expected result: the response contains `vllm:*` series plus the Ascend-specific ones, such as `executor:model_runner_execute_model:duration`.
+   Expected result: the response contains the native `vllm:*` series, the framework's `vllm_profiling_*` ones, and the Ascend-configured ones such as `executor:model_runner_execute_model:duration`.
 
 3. Turn collection off:
 
@@ -303,7 +312,7 @@ Keep configurations and handlers aligned with the vLLM Ascend implementation. A 
 
 ### Issue 3: Ascend-specific metrics are missing while generic `vllm:*` series are present
 
-**Problem Description**: `/metrics` shows generic vLLM series, but the Ascend-specific ones never appear, with no error and no log line - for example `executor:model_runner_execute_model:duration` and `scheduler:ascend_preempt_outcome_total`.
+**Problem Description**: `/metrics` returns the native `vllm:*` series and the framework's `vllm_profiling_*` ones, but the series configured under `vllm_ascend/observability/ms_metrics/config/` never appear - `executor:model_runner_execute_model:duration`, for example - with no error and no log line.
 
 **Cause Analysis**: The installed `ms_service_metric` predates provider discovery, so the vLLM-Ascend provider is silently ignored. This is the case for the PyPI release `ms-service-metric==26.0.0`.
 
