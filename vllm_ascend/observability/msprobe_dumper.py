@@ -48,7 +48,7 @@ class MsProbeDumper:
             return cls(PrecisionDebugger(dump_config))
         try:
             from msprobe.pytorch import AclGraphDumper
-        except Exception as exc:
+        except ImportError as exc:
             raise RuntimeError(
                 "Failed to import AclGraphDumper from msprobe. "
                 "Please install/rebuild msprobe with aclgraph_dump enabled."

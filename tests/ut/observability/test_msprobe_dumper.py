@@ -61,6 +61,23 @@ class TestMsProbeDumperBind(unittest.TestCase):
         with patch.dict(sys.modules, modules), self.assertRaisesRegex(RuntimeError, "aclgraph_dump"):
             MsProbeDumper.bind(_config(DUMP_CONFIG), cudagraph_mode=CUDAGraphMode.FULL)
 
+    def test_propagates_msprobe_errors_that_are_not_import_failures(self):
+        # Only a failed import means "rebuild msprobe"; anything msprobe raises
+        # while loading a present AclGraphDumper is the real error and must not
+        # be rewritten into that hint.
+        def raise_on_attribute(name):
+            raise RuntimeError("CANN not initialized")
+
+        pytorch = ModuleType("msprobe.pytorch")
+        pytorch.__getattr__ = raise_on_attribute
+        msprobe = ModuleType("msprobe")
+        msprobe.pytorch = pytorch
+        with (
+            patch.dict(sys.modules, {"msprobe": msprobe, "msprobe.pytorch": pytorch}),
+            self.assertRaisesRegex(RuntimeError, "CANN not initialized"),
+        ):
+            MsProbeDumper.bind(_config(DUMP_CONFIG), cudagraph_mode=CUDAGraphMode.FULL)
+
 
 class TestMsProbeDumperWindow(unittest.TestCase):
     def test_start_opens_window_once_per_step(self):
