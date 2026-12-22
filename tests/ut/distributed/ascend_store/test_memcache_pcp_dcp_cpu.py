@@ -105,7 +105,7 @@ def _load_production():
     load("backend/memcache_backend.py", {"_cp_layout_namespace"})
     load("backend/memcache_backend.py", {"bind_layerwise_keys"}, "MemcacheBackend")
     load("layerwise/kv_transfer.py", {"LayerBatchBuilder"})
-    load("layerwise/planes/gva.py", {"__init__", "group_alloc_size", "group_object_layout"}, "GvaDataPlane")
+    load("layerwise/planes/gva.py", {"__init__", "group_object_layout"}, "GvaDataPlane")
     load(
         "layerwise/pool_worker.py",
         {
