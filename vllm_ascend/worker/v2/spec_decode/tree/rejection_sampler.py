@@ -45,8 +45,9 @@ class TreeRejectionSampler(RejectionSampler):
         logits: torch.Tensor,
         input_batch: "AscendInputBatch",
         draft_logits: torch.Tensor | None = None,
-        invalid_drafts: torch.Tensor | None = None,
+        num_drafts: torch.Tensor | None = None,
     ) -> SamplerOutput:
+        assert num_drafts is None, "MegaTree verification does not support draft early exit"
         tree = input_batch.tree_layout
         assert tree is not None
         num_nans = get_num_nans(logits) if self.sampler.compute_nans else None
