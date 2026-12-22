@@ -173,7 +173,7 @@ def test_sender_rotation_depends_on_intersection_bytes(src_dp, dst_dp, dst_tp, a
     n = src.mesh.size
     dst = M2NLayout(M2NMesh((dst_dp, dst_tp), n), (-1, axis))
     totals = [0] * n
-    peers = set()
+    peers: set[int] = set()
     first = None
     for step in range(8):
         weight = torch.arange(144).reshape(12, 12) + step
@@ -266,7 +266,7 @@ def test_transfer_parameter_keepalive_and_sync_on_error(monkeypatch):
     tensor = torch.arange(16, dtype=torch.float32).reshape(4, 4)
     pieces = plan_rank_transfers((4, 4), M2NLayout(M2NMesh((1, 1), 0), None), M2NLayout(M2NMesh((1, 2), 1), (-1, 1)), 0)
     with pytest.raises(TypeError, match="keepalive"):
-        transfer_parameter(Mock(), cast(Any, _FakeStream()), tensor, pieces, send=True, sync=False)
+        cast(Any, transfer_parameter)(Mock(), _FakeStream(), tensor, pieces, send=True, sync=False)
     keepalive: list[torch.Tensor] = []
     stream = _FakeStream()
     transfer_parameter(
@@ -292,10 +292,11 @@ def test_transfer_parameter_keepalive_and_sync_on_error(monkeypatch):
             keepalive=keepalive,
         )
     assert err_stream.synced == 1
-    err_stream.synchronize = Mock(side_effect=RuntimeError("drain failed"))
+    failed_sync = Mock(side_effect=RuntimeError("drain failed"))
+    monkeypatch.setattr(err_stream, "synchronize", failed_sync)
     keepalive.clear()
     with pytest.raises(RuntimeError, match="drain failed"):
         transfer_parameter(Mock(), cast(Any, err_stream), tensor, pieces, send=True, keepalive=keepalive)
     assert len(keepalive) == 3 and keepalive[0] is tensor
     transfer_parameter(Mock(), cast(Any, err_stream), tensor, (), send=True, keepalive=keepalive)
-    err_stream.synchronize.assert_called_once()
+    failed_sync.assert_called_once()
