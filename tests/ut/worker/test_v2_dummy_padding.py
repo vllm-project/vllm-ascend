@@ -7,7 +7,7 @@ import pytest
 import torch
 from vllm.config import CUDAGraphMode
 from vllm.v1.worker.gpu.dp_utils import dispatch_cg_and_sync_dp
-from vllm.v1.worker.gpu.input_batch import set_dummy_context
+from vllm.v1.worker.gpu.input_batch import InputBuffers, set_dummy_context
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 from vllm.v1.worker.utils import get_uniform_decode_token_count
 
@@ -140,6 +140,20 @@ def test_dummy_batch_uses_upstream_active_rows_and_preserves_padding(buffers):
     np.testing.assert_array_equal(batch.seq_lens_np, expected_seq_lens)
     np.testing.assert_array_equal(batch.seq_lens.numpy(), expected_seq_lens)
     np.testing.assert_array_equal(batch.num_scheduled_tokens, expected_seq_lens[: batch.num_reqs])
+
+
+def test_make_dummy_accepts_upstream_input_buffers():
+    upstream_buffers = InputBuffers(8, 32, torch.device("cpu"))
+    uniform_kwargs = {} if vllm_version_is("0.35.0") else {"uniform_token_count": 2}
+    with patch("vllm_ascend.worker.v2.input_batch.update_cos_sin"):
+        batch = AscendInputBatch.make_dummy(4, 7, upstream_buffers, **uniform_kwargs)
+
+    assert isinstance(batch, AscendInputBatch)
+    assert (batch.num_reqs, batch.num_tokens) == ((4, 7) if vllm_version_is("0.35.0") else (3, 6))
+    assert (batch.num_reqs_after_padding, batch.num_tokens_after_padding) == (4, 7)
+    expected_seq_lens = [1, 2, 2, 2] if vllm_version_is("0.35.0") else [2, 2, 2, 0]
+    np.testing.assert_array_equal(batch.seq_lens_np, expected_seq_lens)
+    np.testing.assert_array_equal(batch.seq_lens.numpy(), expected_seq_lens)
 
 
 @pytest.mark.parametrize("is_hybrid", [False, True])

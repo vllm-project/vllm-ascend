@@ -104,7 +104,7 @@ class AscendInputBatch(InputBatch):
         cls,
         num_reqs: int,
         num_tokens: int,
-        input_buffers: AscendInputBuffers,
+        input_buffers: InputBuffers,
         max_query_len: int | None = None,
         is_padding: bool = True,
         uniform_token_count: int | None = None,
@@ -117,9 +117,10 @@ class AscendInputBatch(InputBatch):
         # TODO: Remove this workaround once upstream dummy-batch preparation
         # preserves logical query lengths separately from graph padding.
         num_tokens_after_padding = num_tokens
-        if input_buffers.dummy_batch_shape is not None:
+        dummy_batch_shape = getattr(input_buffers, "dummy_batch_shape", None)
+        if dummy_batch_shape is not None:
             # PIECEWISE pads model inputs without adding scheduled queries.
-            num_reqs, num_tokens = input_buffers.dummy_batch_shape
+            num_reqs, num_tokens = dummy_batch_shape
             assert num_tokens <= num_tokens_after_padding
         input_batch = InputBatch.make_dummy(
             num_reqs,
@@ -143,9 +144,14 @@ class AscendInputBatch(InputBatch):
             input_batch.is_padding = input_buffers.is_padding[:num_tokens_after_padding]
         # Main can reduce the number of active rows to preserve the uniform
         # query length. Use the upstream schedule and zero the padded rows.
-        input_buffers.seq_lens_np[: input_batch.num_reqs] = input_batch.num_scheduled_tokens
-        input_buffers.seq_lens_np[input_batch.num_reqs :] = 0
-        seq_lens_np = input_buffers.seq_lens_np[: input_batch.num_reqs_after_padding]
+        seq_lens_np_buf = getattr(input_buffers, "seq_lens_np", None)
+        if seq_lens_np_buf is not None:
+            seq_lens_np_buf[: input_batch.num_reqs] = input_batch.num_scheduled_tokens
+            seq_lens_np_buf[input_batch.num_reqs :] = 0
+            seq_lens_np = seq_lens_np_buf[: input_batch.num_reqs_after_padding]
+        else:
+            seq_lens_np = np.zeros(input_batch.num_reqs_after_padding, dtype=np.int32)
+            seq_lens_np[: input_batch.num_reqs] = input_batch.num_scheduled_tokens
         update_cos_sin(input_batch.positions)
         base_fields = {field.name: getattr(input_batch, field.name) for field in fields(InputBatch)}
         return cls(
