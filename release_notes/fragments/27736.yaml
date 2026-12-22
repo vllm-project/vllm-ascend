@@ -2,9 +2,10 @@ pr: 27736
 entries:
   - category: performance
     text: >-
-      Qwen4Exp skips separate GDN token reorder operations during unpadded
-      eager prefill with prefill context parallelism and DCP size one.
-      This also applies when tensor parallelism is disabled.
+      Qwen4Exp skips the separate GDN input reorder during unpadded eager
+      prefill with prefill context parallelism and DCP size one. This
+      works with or without tensor parallelism and keeps the original
+      output reduction order.
     model: Qwen4Exp
   - category: bugfix
     text: >-

@@ -154,8 +154,8 @@ def fused_gdn_prepare(
 
     QKV, B, and A are materialized because their consumers require dense rows.
     For unpadded PCP prefills, restore_idx maps each logical row to its
-    rank-ordered source for QKV, B and A. Z remains a view in source order
-    and the gated norm consumes it in that order. The output buffer is fully
+    rank-ordered source for QKV, B and A. Z remains a view in source order.
+    Gated norm indexes Z when writing logical rows. The output buffer is fully
     initialized so graph-padding rows remain deterministic when the GDN core
     only writes ``num_actual_tokens`` rows.
     """

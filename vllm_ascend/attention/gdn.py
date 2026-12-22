@@ -608,8 +608,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             and getattr(self, "use_packed_gdn", False)
             and not self.gqa_interleaved_layout
             and not hasattr(self, "in_proj_qkv")
-            and (use_combined_scatter or self.out_proj.head_parallel_group is None)
-            and getattr(pcp_group.device_communicator, "quantized_ar", None) is None
+            and getattr(getattr(pcp_group, "device_communicator", None), "quantized_ar", None) is None
         ):
             restore_idx = metadata.pcp_restore_idx
             hidden_states = pcp_group.all_gather(hidden_states.contiguous(), dim=0)
@@ -697,7 +696,10 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 dtype=hidden_states.dtype,
                 device=hidden_states.device,
             )
-            if use_combined_scatter or restore_idx is not None:
+            # Keep the original output collective and row order. Even a
+            # permutation before BF16 all-reduce can change the reduction tree
+            # for a token and alter the first generated token on PCP4.
+            if use_combined_scatter:
                 assert metadata is not None
                 scattered_core_attn_out = torch.empty(
                     (
@@ -728,6 +730,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     core_attn_out,
                     self.prefix,
                     False,
+                    restore_idx,
                 )
         else:
             if core_attn_out is None:
@@ -782,7 +785,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         norm_scatter_out: torch.Tensor | None = None,
         norm_scatter_idx: torch.Tensor | None = None,
         norm_scatter_mask: torch.Tensor | None = None,
-        z_in_scatter_order: bool = False,
+        restore_idx: torch.Tensor | None = None,
     ):
         """
         Core attention computation (called by custom op).
@@ -1419,9 +1422,11 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         if z is None:
             if verify_out is None or core_attn_out_spec is not verify_out:
                 core_attn_out[:num_actual_tokens] = recurrent_out
-        elif norm_scatter_out is not None:
-            if norm_scatter_idx is None or norm_scatter_mask is None:
+        elif norm_scatter_out is not None or restore_idx is not None:
+            if norm_scatter_out is not None and (norm_scatter_idx is None or norm_scatter_mask is None):
                 raise ValueError("GDN norm-scatter output requires scatter indices and validity")
+            # Without combined scatter, read the gate from its gathered row
+            # and keep the projection input in logical token order.
             gdn_layer_norm_scatter_npu(
                 recurrent_out,
                 z[:num_actual_tokens],
@@ -1430,8 +1435,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 norm_scatter_idx,
                 norm_scatter_mask,
                 activation=self.norm.activation,
-                out=norm_scatter_out,
-                z_in_scatter_order=z_in_scatter_order,
+                out=norm_scatter_out if norm_scatter_out is not None else core_attn_out,
+                restore_idx=restore_idx,
             )
         else:
             # Write the final gated RMSNorm result directly into the stable
@@ -1503,7 +1508,7 @@ def qwen_gdn_packed_attention_core_norm_scatter_with_output(
         norm_scatter_out=norm_scatter_out,
         norm_scatter_idx=scatter_idx,
         norm_scatter_mask=scatter_mask,
-        z_in_scatter_order=restore_idx is not None,
+        restore_idx=restore_idx,
     )
 
 
@@ -1528,6 +1533,7 @@ def qwen_gdn_packed_attention_core_norm_with_output(
     core_attn_out: torch.Tensor,
     layer_name: str,
     is_prefill: bool,
+    restore_idx: torch.Tensor | None = None,
 ) -> None:
     layer = get_forward_context().no_compile_layers[layer_name]
     qkv_width = (layer.key_dim * 2 + layer.value_dim) // layer.tp_size
@@ -1538,8 +1544,9 @@ def qwen_gdn_packed_attention_core_norm_with_output(
         layer.num_v_heads // layer.tp_size,
         layer.head_v_dim,
         core_attn_out=core_attn_out,
+        restore_idx=restore_idx,
     )
-    layer._forward_core(mixed_qkv, b, a, core_attn_out, z=z)
+    layer._forward_core(mixed_qkv, b, a, core_attn_out, z=z, restore_idx=restore_idx)
 
 
 def qwen_gdn_packed_attention_core_norm_with_output_fake(
@@ -1548,6 +1555,7 @@ def qwen_gdn_packed_attention_core_norm_with_output_fake(
     core_attn_out: torch.Tensor,
     layer_name: str,
     is_prefill: bool,
+    restore_idx: torch.Tensor | None = None,
 ) -> None:
     return None
 

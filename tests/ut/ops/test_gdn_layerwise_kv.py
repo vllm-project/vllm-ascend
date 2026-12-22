@@ -231,30 +231,42 @@ def test_head_sharded_gdn_projects_global_tokens_and_returns_local_rows():
     ("tp_size", "reduce_results", "combined"),
     [(1, True, False), (2, True, False), (2, False, False), (2, False, True)],
 )
-def test_packed_pcp4_prefill_routes_rows_without_separate_permutations(tp_size, reduce_results, combined, monkeypatch):
+def test_packed_pcp4_prefill_preserves_reduction_order(tp_size, reduce_results, combined, monkeypatch):
     logical = torch.arange(1, 65, dtype=torch.float32).view(8, 8)
     scatter = torch.tensor([0, 7, 1, 6, 2, 5, 3, 4])
     gathered = logical[scatter]
     metadata = SimpleNamespace(
         pcp_fused_permutation=True,
-        pcp_local_idx=torch.empty(2, dtype=torch.long),
         pcp_restore_idx=scatter.argsort(),
         pcp_scatter_idx=scatter,
         pcp_scatter_mask=torch.ones(8, dtype=torch.bool),
     )
 
-    def packed_norm_scatter(qkvz, ba, _core, out, indices, mask, _prefix, _prefill, restore):
-        # An order-sensitive recurrence, followed by a gate in physical row order.
+    def recurrence(qkvz, ba, restore):
+        # The input projections remain in rank order. Recurrence must see logical rows.
         torch.testing.assert_close(qkvz, gathered)
         torch.testing.assert_close(ba[restore], logical[:, :2])
+        return qkvz[restore, :2].cumsum(dim=0)
+
+    def packed_norm(qkvz, ba, out, _prefix, _prefill, restore):
+        x = recurrence(qkvz, ba, restore)
+        out.copy_((x * qkvz[restore, -2:]).reshape_as(out))
+
+    def packed_norm_scatter(qkvz, ba, _core, out, indices, mask, _prefix, _prefill, restore):
         assert mask.all()
-        x = qkvz[restore, :2].cumsum(dim=0)
+        x = recurrence(qkvz, ba, restore)
         out.copy_((x[indices] * qkvz[:, -2:]).reshape_as(out))
 
+    def select_local(value, size, _prefix):
+        assert size == 4
+        calls.append("select")
+        return value[metadata.pcp_local_idx]
+
     monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    monkeypatch.setattr(torch.ops.vllm, "qwen_gdn_packed_attention_core_norm_with_output", packed_norm)
     monkeypatch.setattr(torch.ops.vllm, "qwen_gdn_packed_attention_core_norm_scatter_with_output", packed_norm_scatter)
     monkeypatch.setattr(torch.ops.vllm, "pcp_gather_tokens", Mock(side_effect=AssertionError))
-    monkeypatch.setattr(torch.ops.vllm, "pcp_scatter_tokens", Mock(side_effect=AssertionError))
+    monkeypatch.setattr(torch.ops.vllm, "pcp_scatter_tokens", select_local)
     model = _GDNForwardWrapper()
     del model.in_proj_qkv
     model.in_proj_qkvz = _Linear(8)
@@ -274,43 +286,50 @@ def test_packed_pcp4_prefill_routes_rows_without_separate_permutations(tp_size, 
     context = ForwardContext(no_compile_layers={}, attn_metadata={model.prefix: metadata}, slot_mapping={})
 
     # Use the real projection on this rank and distinct reference contributions from its peers.
-    def reduce_with_peers(parts, rank, rows=...):
+    def reduce_with_peers(name, parts, rank, rows=...):
         others = parts.sum(dim=0) - parts[rank]
-        return Mock(side_effect=lambda value, dim=0: (value + others)[rows])
+
+        def reduce(value, dim=0):
+            calls.append(name)
+            assert dim == 0
+            torch.testing.assert_close(value, parts[rank])
+            return (value + others)[rows]
+
+        return reduce
 
     reference = logical[:, :2].cumsum(dim=0) * logical[:, -2:]
     parts = (weights[:, None, :] * reference).reshape(tp_size, 4, 8, 2)
     physical = parts[:, :, scatter]
     for group_rank in range(4 * tp_size):
+        calls = []
         # The projection shards are TP-major, but collective destinations are PCP-major.
         pcp_rank, tp_rank = divmod(group_rank, tp_size)
         rows = slice(2 * pcp_rank, 2 * pcp_rank + 2)
+        metadata.pcp_local_idx = scatter[rows]
         projection.tp_rank = tp_rank * 4 + pcp_rank
         projection.pcp_group = SimpleNamespace(
             world_size=4,
             device_communicator=None,
             all_gather=Mock(return_value=gathered),
-            reduce_scatter=reduce_with_peers(physical[tp_rank], pcp_rank, rows),
+            all_reduce=reduce_with_peers("pcp", parts[tp_rank], pcp_rank),
         )
         projection.tp_group = SimpleNamespace(
-            world_size=tp_size, all_reduce=reduce_with_peers(physical.sum(dim=1)[:, rows], tp_rank)
+            world_size=tp_size, all_reduce=reduce_with_peers("tp", parts.sum(dim=1), tp_rank)
         )
         expected_rows = rows
         if combined:
             expected_rows = slice(group_rank, group_rank + 1)
             projection.head_parallel_group = SimpleNamespace(
                 world_size=4 * tp_size,
-                reduce_scatter=reduce_with_peers(physical.flatten(0, 1), projection.tp_rank, expected_rows),
+                reduce_scatter=reduce_with_peers("combined", physical.flatten(0, 1), projection.tp_rank, expected_rows),
             )
         with override_forward_context(context):
             result = model(gathered[rows])
         expected = parts.sum(dim=(0, 1)) if combined or reduce_results else parts[tp_rank].sum(dim=0)
         torch.testing.assert_close(result, expected[scatter[expected_rows]])
         projection.pcp_group.all_gather.assert_called_once()
-        if combined:
-            projection.head_parallel_group.reduce_scatter.assert_called_once()
-        assert projection.pcp_group.reduce_scatter.call_count == int(not combined)
-        assert projection.tp_group.all_reduce.call_count == int(reduce_results and tp_size > 1)
+        expected_tp = ["tp"] if reduce_results and tp_size > 1 else []
+        assert calls == (["combined"] if combined else ["pcp", *expected_tp, "select"])
 
 
 @pytest.mark.parametrize(
@@ -507,7 +526,8 @@ def _make_prefill_metadata(device: torch.device | str = "cpu") -> GDNAttentionMe
     return metadata
 
 
-def test_packed_custom_op_keeps_prepare_outputs_inside_boundary():
+@pytest.mark.parametrize("restore_idx", [None, torch.tensor([0, 2, 1])])
+def test_packed_custom_op_keeps_prepare_outputs_inside_boundary(restore_idx):
     layer = SimpleNamespace(
         key_dim=4,
         value_dim=4,
@@ -538,6 +558,7 @@ def test_packed_custom_op_keeps_prepare_outputs_inside_boundary():
             core_attn_out,
             "layers.0.linear_attn",
             False,
+            restore_idx,
         )
 
     prepare.assert_called_once_with(
@@ -547,6 +568,7 @@ def test_packed_custom_op_keeps_prepare_outputs_inside_boundary():
         2,
         2,
         core_attn_out=core_attn_out,
+        restore_idx=restore_idx,
     )
     layer._forward_core.assert_called_once_with(
         prepared_qkv,
@@ -554,6 +576,7 @@ def test_packed_custom_op_keeps_prepare_outputs_inside_boundary():
         prepared_a,
         core_attn_out,
         z=prepared_z,
+        restore_idx=restore_idx,
     )
 
 

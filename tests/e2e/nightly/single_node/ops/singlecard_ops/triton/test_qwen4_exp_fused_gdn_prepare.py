@@ -113,10 +113,12 @@ def test_pcp_prepare_and_norm_scatter_preserve_gate_rows(rank_rows, activation):
         is_rms_norm=True,
         activation=activation,
     )
-    actual = gdn_layer_norm_scatter_npu(
-        x, z, weight, 1e-6, scatter, valid, activation=activation, z_in_scatter_order=True
+    logical = gdn_layer_norm_scatter_npu(x, z, weight, 1e-6, None, None, activation=activation, restore_idx=restore)
+    combined = gdn_layer_norm_scatter_npu(
+        x, z, weight, 1e-6, scatter, valid, activation=activation, restore_idx=restore
     )
-    torch.testing.assert_close(actual, logical_out.reshape_as(x)[scatter])
+    torch.testing.assert_close(logical, logical_out.reshape_as(x))
+    torch.testing.assert_close(combined, logical_out.reshape_as(x)[scatter])
 
 
 @pytest.mark.parametrize("dtype,tol", [(torch.float16, 2**-9), (torch.bfloat16, 2**-6)])

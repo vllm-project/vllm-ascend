@@ -130,13 +130,7 @@ class HeadParallelRowLinear(RowParallelLinear):
         scatter_mask: torch.Tensor | None,
         input_is_scatter_ordered: bool,
     ) -> torch.Tensor:
-        if input_is_scatter_ordered and self.head_parallel_group is None and self.pcp_group.world_size > 1:
-            # Norm already wrote one contiguous block per PCP rank. Reduce
-            # directly to local rows, leaving any TP reduction in its usual place.
-            if output.shape[0] % self.pcp_group.world_size:
-                raise ValueError("PCP reduce-scatter requires equal row counts")
-            output = self.pcp_group.reduce_scatter(output, dim=0)
-        elif input_is_scatter_ordered or scatter_idx is not None:
+        if input_is_scatter_ordered or scatter_idx is not None:
             group = self.head_parallel_group
             if group is None:
                 raise ValueError("Head-parallel reduce-scatter requires a configured group")
@@ -158,9 +152,9 @@ class HeadParallelRowLinear(RowParallelLinear):
                 )
             return group.reduce_scatter(output, dim=0)
 
-        elif self.pcp_group.world_size > 1:
-            output = self.pcp_group.all_reduce(output)
         # Sequence parallelism defers only TP reduction to the decoder.
+        if self.pcp_group.world_size > 1:
+            output = self.pcp_group.all_reduce(output)
         if self.reduce_results and self.tp_group.world_size > 1:
             output = self.tp_group.all_reduce(output)
         return output

@@ -38,14 +38,21 @@ For an eager, unpadded PCP prefill with DCP size one, the input projections
 can operate on rows in PCP rank order. For each logical token `t`, the packed
 kernel reads QKV, B and A from row `restore_idx[t]`. The recurrent core still
 processes tokens in sequence order. Z stays a view of the rank-ordered input.
-When writing row `r`, gated RMSNorm pairs `X[scatter_idx[r]]` with `Z[r]`,
-where `restore_idx[scatter_idx[r]] == r`.
+Gated RMSNorm reads Z according to the existing output collective.
+
+| Output collective | RMSNorm input for row `i` | Gate for row `i` | Output order |
+| --- | --- | --- | --- |
+| PCP all-reduce | `X[i]` | `Z[restore_idx[i]]` | Logical |
+| Combined PCP and TP reduce-scatter | `X[scatter_idx[i]]` | `Z[i]` | PCP rank order |
 
 For example, PCP4 can gather eight tokens in order `[0,7,1,6,2,5,3,4]`.
-The restore indices are `[0,2,4,6,7,5,3,1]`. With TP1, PCP reduce-scatter
-returns rows `[0,7]` to rank zero. With TP enabled, the existing combined
-group can reduce and scatter across PCP and TP together. Without that group,
-the projection or decoder still performs the usual TP reduction.
+The restore indices are `[0,2,4,6,7,5,3,1]`. With TP1, gated RMSNorm
+reads gate row 1 for logical token 7. The output projection and PCP
+all-reduce keep logical row order, then rank zero selects rows `[0,7]`.
+This preserves the baseline BF16 reduction order. Rearranging rows before
+all-reduce can change the summation order for individual tokens on PCP4.
+When the decoder already uses combined reduce-scatter, the inverse mapping
+satisfies `restore_idx[scatter_idx[i]] == i`, so Z is already in output order.
 
 The builder excludes batches with padding, replicated rows, decode or
 speculative tokens. These batches keep the existing masked gather path.
