@@ -511,8 +511,10 @@ class BaseKVPoolWorker(ABC):
         if self.kv_cache_config is None or not self.use_hybrid:
             return None
         retention_interval = self.kv_cache_config.prefix_cache_retention_interval
+        # Reachability is global even when a PP stage has no local compressor state.
+        groups = getattr(self.kv_cache_config, "global_kv_cache_groups", None) or self.kv_cache_config.kv_cache_groups
         return AscendStoreCoordinator(
-            self.kv_cache_config.kv_cache_groups,
+            groups,
             scheduler_block_size=self.cache_transfer_granularity,
             hash_block_size=self.hash_block_size,
             group_block_sizes=self.grouped_block_size,

@@ -357,6 +357,46 @@ def make_worker(
     return create_kv_pool_worker(config, use_layerwise=use_layerwise, kv_cache_config=kv_cache_config)
 
 
+def test_pp_pool_coordinates_empty_projected_group():
+    from vllm.v1.kv_cache_interface import KVCacheGroup
+
+    from tests.ut.kvpp_utils import make_layer_cache_configs
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import pool_scheduler, pool_worker
+    from vllm_ascend.utils import vllm_version_is
+
+    layers = make_layer_cache_configs(
+        {"model.layers.0.attn": FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=8, dtype=torch.float32)}
+    )
+    groups = [KVCacheGroup.from_layers(layers)]
+    if vllm_version_is("0.35.0"):
+        from vllm.v1.core.kv_cache_planning import _project_kv_cache_groups_to_worker
+
+        projected = _project_kv_cache_groups_to_worker(groups, {})
+    else:
+        projected = [groups[0].for_layers({})]
+    worker = pool_worker.KVPoolWorker.__new__(pool_worker.KVPoolWorker)
+    worker.kv_cache_config = SimpleNamespace(kv_cache_groups=projected, prefix_cache_retention_interval=None)
+    if not vllm_version_is("0.35.0"):
+        worker.kv_cache_config.global_kv_cache_groups = tuple(groups)
+    worker.use_hybrid = True
+    worker.enable_partial_hash_hits = worker.use_eagle = False
+    worker.cache_transfer_granularity = worker.hash_block_size = 16
+    worker.grouped_block_size = [16]
+    worker.kv_cache_group_families = ["full"]
+    worker.num_hash_lookahead_tokens = 0
+    coordinator = worker._build_cache_coordinator()
+    assert coordinator.store_mask(32) == ([True, True],)
+    assert not worker.kv_cache_config.kv_cache_groups[0].layer_names
+
+    # On 0.35 the scheduler inherits the first worker's projection.
+    scheduler = pool_scheduler.KVPoolScheduler.__new__(pool_scheduler.KVPoolScheduler)
+    scheduler.kv_cache_config = (
+        worker.kv_cache_config if vllm_version_is("0.35.0") else SimpleNamespace(kv_cache_groups=groups)
+    )
+    scheduler.use_hybrid = True
+    assert scheduler._infer_mamba_groups() == {}
+
+
 @pytest.mark.parametrize("retention_interval", [None, 0, 4096])
 @pytest.mark.parametrize("partial_hits", [False, True])
 def test_cache_coordinator_uses_kv_cache_config_retention_interval(retention_interval, partial_hits):

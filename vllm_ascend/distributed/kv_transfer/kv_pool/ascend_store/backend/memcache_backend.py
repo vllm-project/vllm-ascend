@@ -24,6 +24,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base impor
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_keys import (
     LayerwiseKeyBuilder,
+    get_pp_group_owner_stages,
     layerwise_cp_layout_digest,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import (
@@ -349,6 +350,7 @@ class MemcacheBackend(Backend):
             dcp_sharded_group_ids=set(range(num_groups)) - pcp_sharded_group_ids if separate_dcp_shards else None,
             # Old objects may contain overwritten shards; never reuse them.
             namespace=namespace,
+            owner_stages=get_pp_group_owner_stages(kv_cache_config, pp_size),
         )
 
     def __init__(
