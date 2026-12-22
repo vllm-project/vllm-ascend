@@ -236,17 +236,7 @@ class TokenDispatcherWithMC2(MoETokenDispatcher[MoEMC2CombineMetadata]):
             )
 
         kwargs_mc2.update(stage1_kwargs)
-        if token_dispatch_input.quant.is_w4a4_mxfp and token_dispatch_input.quantize_input is not None:
-            # MC2 mode 0 transports prequantized FP4 with its own E8M0 scales.
-            packed, scales = token_dispatch_input.quantize_input(hidden_states)
-            kwargs_mc2.update(
-                x=packed,
-                scales=scales.flatten(1).view(torch.float8_e8m0fnu),
-                x_dtype=token_dispatch_input.quant.get_dst_type,
-                y_dtype=token_dispatch_input.quant.get_dst_type,
-                quant_mode=0,
-            )
-        elif (
+        if (
             quant_mode == 4
             and token_dispatch_input.quant.quant_type == QuantType.W8A8MXFP
             and self.dynamic_mx_quant_scale_alg == DynamicMXQuantScaleAlg.CEIL
@@ -589,14 +579,9 @@ class TokenDispatcherWithAll2AllV(MoETokenDispatcher[MoEAllToAllCombineMetadata]
 
         dynamic_scale_after_all2all = None
         if with_quant:
-            if token_dispatch_input.quant.is_w4a4_mxfp and token_dispatch_input.quantize_input is not None:
-                permutated_local_input_tokens, dynamic_scale = token_dispatch_input.quantize_input(
-                    permutated_local_input_tokens
-                )
-            else:
-                permutated_local_input_tokens, dynamic_scale = DeviceOperator.npu_dynamic_quant(
-                    permutated_local_input_tokens, act_quant_type=dst_type, use_mxfp_quant=use_mxfp_quant
-                )
+            permutated_local_input_tokens, dynamic_scale = DeviceOperator.npu_dynamic_quant(
+                permutated_local_input_tokens, act_quant_type=dst_type, use_mxfp_quant=use_mxfp_quant
+            )
             _, dynamic_scale_after_all2all, permute2_ep_all_to_all_handle = async_all_to_all(
                 dynamic_scale, output_splits, input_splits, self.ep_group
             )

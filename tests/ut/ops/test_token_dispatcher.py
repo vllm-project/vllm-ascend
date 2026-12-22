@@ -15,7 +15,6 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 
-from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock, PropertyMock, patch
 
@@ -485,19 +484,6 @@ class TestTokenDispatcherWithMC2(TestBase):
         self.assertEqual(kwargs["quant_mode"], 4)
         self.assertIn("y_dtype", kwargs)
         self.assertNotEqual(kwargs["y_dtype"], torch.float8_e4m3fn)
-
-        # A scheme that supplies packed rows must bypass MC2's native quantizer.
-        rows, width = hidden_states.shape
-        packed = torch.zeros(rows, width // 2, dtype=torch.uint8)
-        scales = torch.arange(rows * width // 32, dtype=torch.uint8).reshape(rows, -1, 2)
-        prepacked = replace(token_dispatch_input, quantize_input=lambda _: (packed, scales))
-        transport = self.dispatcher.get_dispatch_mc2_kwargs(prepacked)
-        self.assertEqual(transport["quant_mode"], 0)
-        self.assertIs(transport["x"], packed)
-        self.assertEqual(transport["x_dtype"], transport["y_dtype"])
-        self.assertEqual(transport["scales"].dtype, torch.float8_e8m0fnu)
-        self.assertTrue(torch.equal(transport["scales"].view(torch.uint8), scales.flatten(1)))
-
         self.dispatcher.enable_dispatch_v2 = True
 
         with patch(

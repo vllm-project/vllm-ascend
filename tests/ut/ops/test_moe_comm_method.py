@@ -195,55 +195,6 @@ class TestMoECommMethod(TestBase):
         self.assertEqual(captured["glu_bias"], 0.0)
         self.assertIsNone(captured["activation_clamp"])
 
-    @patch("vllm_ascend.ops.fused_moe.moe_comm_method._EXTRA_CTX")
-    def test_megamoe_mxfp4_dispatch(self, ctx):
-        ctx.use_mega_moe = True
-        ctx.is_decode_only_node = False
-        comm = object.__new__(FusedMC2CommImpl)
-        comm.enable_fused_mc2 = 1
-        comm.token_dispatcher = object.__new__(TokenDispatcherWithMC2)
-        comm.token_dispatcher.max_num_tokens_per_rank = 128
-        x = torch.zeros(2, 128, dtype=torch.bfloat16)
-        packed = torch.zeros(2, 64, dtype=torch.uint8)
-        scales = torch.arange(8, dtype=torch.uint8).view(2, 2, 2)
-        comm.mega_moe = MagicMock(return_value=(x, torch.ones(2)))
-        inp = MagicMock(hidden_states=x, topk_ids=torch.zeros(2, 2), topk_weights=torch.ones(2, 2))
-        inp.quant.quant_type = QuantType.W4A4MXFP
-        inp.layer.mega_moe_activation_kwargs = {}
-        method = MagicMock()
-        inp.layer.routed_scaling_factor = 1.0
-        inp.layer.ascend_megamoe_fold_scale = None
-        inp.layer.ascend_megamoe_shared_fusion = None
-        comm._mega_moe_supported_kwargs = {"shared_l1_weights", "shared_l2_weights"}
-        for case in ("packed", "older_wrapper", "no_packer", "fused_shared"):
-            prepacked = case == "packed"
-            shared = [packed] if case == "fused_shared" else None
-            method.get_fused_mc2_weights.return_value = MoEWeights(
-                w1=[packed], w2=[packed], shared_w1=shared, shared_w2=shared
-            )
-            comm._allow_packed_mxfp4 = case != "older_wrapper"
-            comm.mega_moe_symm_buffer = None
-            comm._init_mega_moe_symm_buffer = MagicMock()
-            quantize = MagicMock(return_value=(packed, scales))
-            method.quantize_expert_input = None if case == "no_packer" else quantize
-            with patch(
-                "vllm_ascend.ops.fused_moe.moe_comm_method.get_current_hardware_profile",
-                return_value=get_hardware_profile(AscendDeviceType.A5),
-            ):
-                comm.fused_experts(inp, method)
-            args, kwargs = comm.mega_moe.call_args
-            self.assertIs(inp.hidden_states, x)
-            self.assertIs(args[0], packed if prepacked else x)
-            self.assertIs(kwargs.get("shared_l1_weights"), shared)
-            self.assertEqual(comm._init_mega_moe_symm_buffer.call_args.args, (0 if prepacked else 4, 296))
-            if prepacked:
-                quantize.assert_called_once_with(x)
-                self.assertEqual(kwargs["scales"].dtype, torch.float8_e8m0fnu)
-                self.assertTrue(torch.equal(kwargs["scales"].view(torch.uint8), scales.flatten(1)))
-            else:
-                quantize.assert_not_called()
-                self.assertNotIn("scales", kwargs)
-
     def test_situ_activation_is_bound_at_initialization(self):
         self.mock_ascend_config.enable_fused_mc2 = 1
         self.moe_config.activation = "situ"

@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""ModelSlim FA3 MXFP4 quantization for Qwen QSA and routed experts."""
+"""MXFP4 query quantization and paged KV cache writes for Qwen QSA."""
 
 import torch
 from vllm.triton_utils import tl, triton
 
+from vllm_ascend.ops.qwen_mxfp4 import quantize_qwen_mxfp4
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
 
 from .qsa_layout import (
@@ -16,16 +17,12 @@ from .qsa_layout import (
     MXFP4_VALUES_PER_BYTE,
 )
 
-# Each indexer head contains whole MX groups, so a token can share one packing tile.
-_INDEXER_FUSED_HEADS = 4
 _KV_HEAD_DIMS = (192, 256)
 
 # Keep the kernel offsets in sync with the host-side cache layout.
 _CHANNELS_PER_SCALE = tl.constexpr(MX_GROUP_SIZE)
 _VALUES_PER_BYTE = tl.constexpr(MXFP4_VALUES_PER_BYTE)
 _E2M1_BITS = tl.constexpr(4)
-_FP32_EXPONENT_BIAS = tl.constexpr(127)
-_FP32_MANTISSA_BITS = tl.constexpr(23)
 
 
 def _mxfp4_grid(rows: int) -> tuple[int]:
@@ -58,66 +55,6 @@ def _e2m1_round_away(x):
 
 
 @triton.jit
-def _e2m1_moe_round_away(x):
-    # Keep the exponent and one fraction bit. Adding half a step to the
-    # magnitude before truncation sends exact ties away from zero.
-    SHIFT: tl.constexpr = _FP32_MANTISSA_BITS - 1
-    HALF_STEP: tl.constexpr = 1 << (SHIFT - 1)
-    SIGN: tl.constexpr = 1 << (_E2M1_BITS - 1)
-    FP32_BITS: tl.constexpr = 32
-    magnitude = tl.abs(x)
-    # Map [0, 1) to [1, 2) for the uniform 0.5 spacing of subnormals.
-    subnormal = magnitude < 1.0
-    biased = tl.where(subnormal, magnitude + 1.0, magnitude)
-    bits = biased.to(tl.int32, bitcast=True)
-    # Two codes per binade. In E2M1, 1.0 has code 2.
-    bias = tl.where(subnormal, 2 * _FP32_EXPONENT_BIAS, 2 * (_FP32_EXPONENT_BIAS - 1))
-    code = ((bits + HALF_STEP) >> SHIFT) - bias
-    sign = (x.to(tl.int32, bitcast=True) >> (FP32_BITS - _E2M1_BITS)) & SIGN
-    return (tl.minimum(code, SIGN - 1) | sign).to(tl.uint8)
-
-
-@triton.jit
-def _pack_mxfp4_values(x_even, x_odd, source_dtype: tl.constexpr, MOE: tl.constexpr):
-    block_max = tl.max(tl.maximum(tl.abs(x_even), tl.abs(x_odd)), axis=1)
-
-    # FA3 uses floor(log2(amax * 8/7 + eps)) - 2. Its tensor operations
-    # round the division, addition, and log2 to the activation dtype.
-    FA3_CLIP: tl.constexpr = 0.875  # 7 / 8
-    FA3_EPS: tl.constexpr = 9.6e-7
-    FA3_EXP_SHIFT: tl.constexpr = 2.0
-    # Bound the adjusted log2 by the largest finite FP32 binade before the FA3 shift.
-    # BF16 rounding of log2 near its upper limit can otherwise produce 128.
-    FP32_MAX_EXPONENT: tl.constexpr = 127.0
-    adjusted = tl.div_rn(block_max, FA3_CLIP).to(source_dtype).to(tl.float32)
-    if MOE:
-        # ModelSlim casts the scalar to BF16 *before* adding it to the BF16 peak.
-        # QSA retains its original FP32 epsilon and rounding order.
-        BF16_EPS: tl.constexpr = 129.0 * 2.0**-27  # BF16(9.6e-7), encoded as 0x3581
-        adjusted = (adjusted + BF16_EPS).to(source_dtype).to(tl.float32)
-    else:
-        adjusted = (adjusted + FA3_EPS).to(source_dtype).to(tl.float32)
-    if source_dtype == tl.float16:
-        # For finite FP16 amax, every overflowing amax / FA3_CLIP lies in [2**16, 2**17).
-        # Substitute the lower bound in FP32 so floor(log2) still returns 16.
-        FP16_OVERFLOW_LOG2_INPUT: tl.constexpr = 2.0**16
-        adjusted = tl.minimum(adjusted, FP16_OVERFLOW_LOG2_INPUT)
-    log_max = tl.log2(adjusted).to(source_dtype).to(tl.float32)
-    exponent = (tl.minimum(tl.floor(log_max), FP32_MAX_EXPONENT) - FA3_EXP_SHIFT).to(tl.int32)
-    # Construct the exact power of two. A rounded exp2 result can move an
-    # E2M1 midpoint below its threshold on device.
-    # FP32 and E8M0 use the same exponent bias.
-    inverse_scale = ((_FP32_EXPONENT_BIAS - exponent) << _FP32_MANTISSA_BITS).to(tl.float32, bitcast=True)
-    if MOE:
-        low = _e2m1_moe_round_away(x_even * inverse_scale[:, None])
-        high = _e2m1_moe_round_away(x_odd * inverse_scale[:, None])
-    else:
-        low = _e2m1_round_away(x_even * inverse_scale[:, None])
-        high = _e2m1_round_away(x_odd * inverse_scale[:, None])
-    return low | (high << _E2M1_BITS), (exponent + _FP32_EXPONENT_BIAS).to(tl.uint8)
-
-
-@triton.jit
 def _pack_qk_row(
     input_ptr,
     packed_ptr,
@@ -134,40 +71,44 @@ def _pack_qk_row(
     active = group < GROUP_COUNT
     x_even = tl.load(input_ptr + even * input_stride, active[:, None], other=0).to(tl.float32)
     x_odd = tl.load(input_ptr + (even + 1) * input_stride, active[:, None], other=0).to(tl.float32)
-    packed, scales = _pack_mxfp4_values(x_even, x_odd, input_ptr.dtype.element_ty, False)
-    tl.store(packed_ptr + (even // _VALUES_PER_BYTE) * packed_stride, packed, active[:, None])
-    tl.store(scales_ptr + group * scale_stride, scales, active)
+    block_max = tl.max(tl.maximum(tl.abs(x_even), tl.abs(x_odd)), axis=1)
 
-
-@triton.jit(do_not_specialize=("num_rows",))
-def _pack_dynamic_qk(input_ptr, packed_ptr, scales_ptr, num_rows, DIM: tl.constexpr):
-    GROUP_COUNT: tl.constexpr = DIM // _CHANNELS_PER_SCALE
-    for idx in range(tl.program_id(0), num_rows, tl.num_programs(0)):
-        row = tl.cast(idx, tl.int64)
-        _pack_qk_row(
-            input_ptr + row * DIM,
-            packed_ptr + row * (DIM // _VALUES_PER_BYTE),
-            scales_ptr + row * GROUP_COUNT,
-            1,
-            1,
-            1,
-            GROUP_COUNT,
-        )
+    # FA3 uses floor(log2(amax * 8/7 + eps)) - 2. Its tensor operations
+    # round the division, addition, and log2 to the activation dtype.
+    FA3_CLIP: tl.constexpr = 0.875  # 7 / 8
+    FA3_EPS: tl.constexpr = 9.6e-7
+    FA3_EXP_SHIFT: tl.constexpr = 2.0
+    # Bound the adjusted log2 by the largest finite FP32 binade before the FA3 shift.
+    # BF16 rounding of log2 near its upper limit can otherwise produce 128.
+    FP32_MAX_EXPONENT: tl.constexpr = 127.0
+    source_dtype: tl.constexpr = input_ptr.dtype.element_ty
+    adjusted = tl.div_rn(block_max, FA3_CLIP).to(source_dtype).to(tl.float32)
+    adjusted = (adjusted + FA3_EPS).to(source_dtype).to(tl.float32)
+    if source_dtype == tl.float16:
+        # For finite FP16 amax, every overflowing amax / FA3_CLIP lies in [2**16, 2**17).
+        # Substitute the lower bound in FP32 so floor(log2) still returns 16.
+        FP16_OVERFLOW_LOG2_INPUT: tl.constexpr = 2.0**16
+        adjusted = tl.minimum(adjusted, FP16_OVERFLOW_LOG2_INPUT)
+    log_max = tl.log2(adjusted).to(source_dtype).to(tl.float32)
+    exponent = (tl.minimum(tl.floor(log_max), FP32_MAX_EXPONENT) - FA3_EXP_SHIFT).to(tl.int32)
+    # Construct the exact power of two. A rounded exp2 result can move an
+    # E2M1 midpoint below its threshold on device.
+    # FP32 and E8M0 use the same exponent bias.
+    EXPONENT_BIAS: tl.constexpr = 127
+    FP32_MANTISSA_BITS: tl.constexpr = 23
+    inverse_scale = ((EXPONENT_BIAS - exponent) << FP32_MANTISSA_BITS).to(tl.float32, bitcast=True)
+    low = _e2m1_round_away(x_even * inverse_scale[:, None])
+    high = _e2m1_round_away(x_odd * inverse_scale[:, None])
+    tl.store(packed_ptr + (even // _VALUES_PER_BYTE) * packed_stride, low | (high << _E2M1_BITS), active[:, None])
+    tl.store(scales_ptr + group * scale_stride, (exponent + EXPONENT_BIAS).to(tl.uint8), active)
 
 
 def quantize_qsa_mxfp4(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Pack Q/K rows as E2M1 bytes with two E8M0 scales per 64 elements."""
+    """Pack queries as E2M1 bytes with two E8M0 scales per 64 elements."""
     dim = x.shape[-1]
     if dim not in (INDEXER_HEAD_DIM, *_KV_HEAD_DIMS):
-        raise ValueError("QSA MXFP4 Q/K requires head dimension 128, 192, or 256")
-    packed = torch.empty((*x.shape[:-1], dim // MXFP4_VALUES_PER_BYTE), dtype=torch.uint8, device=x.device)
-    scale_packs = dim // MX_GROUP_SIZE // MX_SCALE_PACK_SIZE
-    scales = torch.empty((*x.shape[:-1], scale_packs, MX_SCALE_PACK_SIZE), dtype=torch.uint8, device=x.device)
-    rows = x.numel() // dim
-    if rows:
-        if x.shape[1:] == (_INDEXER_FUSED_HEADS, INDEXER_HEAD_DIM):
-            rows, dim = x.shape[0], x.shape[1] * dim
-        _pack_dynamic_qk[_mxfp4_grid(rows)](x.contiguous(), packed, scales, rows, dim)
+        raise ValueError("QSA MXFP4 query requires head dimension 128, 192, or 256")
+    packed, scales = quantize_qwen_mxfp4(x)
     return packed, scales.view(torch.float8_e8m0fnu)
 
 

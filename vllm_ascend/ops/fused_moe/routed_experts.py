@@ -724,17 +724,6 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             mc2_mask = None
             padded_hidden_states_shape = None
         else:
-            local_scale = None
-            if (
-                prepare_quant_type == QuantType.W4A4MXFP
-                and isinstance(moe_comm_method, AllGatherCommImpl)
-                and self.moe_config.is_sequence_parallel
-            ):
-                scheme = getattr(self.quant_method, "quant_method", None)
-                quantize_input = getattr(scheme, "quantize_expert_input", None)
-                if quantize_input is not None:
-                    hidden_states, local_scale = quantize_input(hidden_states)
-                    prepare_quant_type = QuantType.NONE
             prepare_output = moe_comm_method.prepare(
                 hidden_states=hidden_states,
                 router_logits=router_logits,
@@ -753,8 +742,6 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             mc2_mask = prepare_output.mc2_mask
             padded_hidden_states_shape = prepare_output.padded_hidden_states_shape
             pertoken_scale = prepare_output.pertoken_scale
-            if local_scale is not None:
-                pertoken_scale = torch.ops.vllm.maybe_all_gather_and_maybe_unpad(local_scale)
             if mega_gate is not None:
                 topk_weights = topk_ids = None
             elif topk_after is None:
