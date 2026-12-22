@@ -264,7 +264,7 @@ Key Parameter Descriptions:
 - `--block-size` sets the KV cache block size. To enable the experimental 4k prefix cache hit support, change it from `128` to `32`.
 - `--quantization ascend` enables Ascend quantization for the W8A8 model.
 - `--kv-cache-dtype turboquant_4bit_nc` enables 4-bit TurboQuant quantization for DeepSeek-V4's Compress-4 attention KV cache to reduce memory usage. It is suited to ultra-long-context workloads such as AI coding, especially when KV cache memory limits concurrency. It is independent of weight and indexer cache quantization and requires compatible TurboQuant and fused attention operators. P/D disaggregated deployments are not currently supported.
-- `--speculative-config` configures speculative decoding to accelerate inference. Use `dspark` for DSpark models. When using DSpark, `num_speculative_tokens` must be at least 5 (check the checkpoint's `config.json`).
+- `--speculative-config` configures speculative decoding to accelerate inference. Use `dspark` for DSpark models. When using DSpark, `num_speculative_tokens` must be at least 5 (check the checkpoint's `config.json`). In the A3 and A2 examples, `"enforce_eager": true` inside `--speculative-config` applies only to the DSpark draft model. The target model still uses `FULL_DECODE_ONLY` for decode. Leave the top-level `--enforce-eager` unset to keep graph execution enabled.
 - `--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'` enables full ACL graph execution in the decode phase to reduce scheduling latency.
 - `--additional-config` enables Ascend-specific optimizations. `enable_npugraph_ex` enables enhanced ACL graph execution, `enable_static_kernel: false` keeps static-kernel compilation disabled, `enable_cpu_binding` enables Ascend-native CPU binding, `multistream_overlap_shared_expert` overlaps shared expert computation for better MoE throughput.
 
@@ -272,6 +272,7 @@ Common Issues Tip: If you encounter issues, please refer to the [Public FAQs](..
 
 Service Verification:
 Use the API port configured for the selected deployment. For the 950DT example, use port `8000`.
+Replace `<node0_ip>` with the IP address of the server; for the single-node deployment, use `localhost` when running this command in another terminal or shell in the same container.
 
 ```shell
 curl http://<node0_ip>:8000/v1/chat/completions \
@@ -1475,7 +1476,7 @@ This section provides PD separation deployment examples with a KV Cache Pool for
     | Decode | 16 | 1 | 1 | 16 | 7100–7115 |
 
     The deployment follows the same Memcache service setup as
-    [DeepSeek-V4.1-Flash](DeepSeek-V4.1-Flash.md#5321-prepare-the-memcache-services),
+    [DeepSeek-V4.1-Flash](DeepSeek-V4.1-Flash.md#5331-prepare-the-memcache-services),
     while all non-pooling options and the parallel layout follow
     [the A3 PD deployment example](#a3-series-pd-separation-deployment-with-dspark) tab in Section 5.2. `MooncakeHybridConnector`
     continues to transfer KV

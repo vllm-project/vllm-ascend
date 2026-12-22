@@ -11,6 +11,8 @@ import pytest
 import torch
 from vllm.config import AttentionConfig
 from vllm.config.compilation import CUDAGraphMode
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.spec_decode import speculator as upstream_speculator
 from vllm.v1.worker.gpu.spec_decode.dflash import speculator as upstream_dflash
@@ -104,6 +106,8 @@ def _speculator(monkeypatch, kind, architecture, width, padded, step, use_dcp=Tr
         is_prefilling_np=np.array([True, False]),
         seq_lens_cpu_upper_bound=target[:2],
     )
+    if kind == "dspark":
+        spec._num_draft_reqs = spec.input_batch.num_reqs
     # Deliberately different from the target CPU upper bound. DSpark's input
     # preparation has already applied rejection correction and query width;
     # its host metadata must copy this exact view without modifying either input.
@@ -124,7 +128,7 @@ def _speculator(monkeypatch, kind, architecture, width, padded, step, use_dcp=Tr
         input_block_tables=[torch.zeros((4, 4), dtype=torch.int32)],
         slot_mappings=torch.zeros((1, padded * width), dtype=torch.int64),
     )
-    spec.kv_cache_config = SimpleNamespace(kv_cache_groups=[None])
+    spec.kv_cache_config = KVCacheConfig(1, [], [KVCacheGroup({}, FullAttentionManager.config(), 16)])
 
     class RecordingBuilder:
         # vLLM main inspects this on the builder before building metadata.
