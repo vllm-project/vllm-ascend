@@ -28,13 +28,18 @@ correctness failure, report that failure instead of a second design finding.
   a transition or metadata check repeated by both the Ascend override
   and the corresponding upstream worker, NCCL or IPC engine. Allow
   device-specific checks and versions without the hook.
-- `L2-rl#weight-processing` [Default: SHOULD-FIX]: Trace a loader-owned
-  parameter through layout selection and derived tensor creation.
-  Set flags such as `skip_weight_nz_conversion` before first conversion.
-  Check whether `process_weights_after_loading` and `refill_derived`
-  can avoid an extra conversion or allocation on each reload. Name the
-  tensor and redundant step. Allow equivalent in-place updates and
-  later refreshes that depend on other layers.
+- `L2-rl#weight-processing` [Default: SHOULD-FIX]: Compare the override with
+  the pinned upstream loader and parent `process_weights_after_loading`
+  hook. Check that required parent work runs exactly once. Verify that
+  `skip_weight_nz_conversion` is set before Linear first reads it on
+  cold load and reload. For loader-owned parameters, preserve loader
+  metadata and aliases. Check the pinned `replace_parameter` contract
+  and its restrictions on tied weights. Reserve `refill_derived` for
+  plain tensor attributes with independent storage. Exclude parameters
+  and registered buffers. When shape, dtype and device match, check
+  for in-place refill or an equivalent update.
+  Name the redundant conversion, allocation or duplicated hook. Allow
+  device-specific handling and later refreshes with cross-layer inputs.
 - `L2-rl#model-adaptation` [Default: SHOULD-FIX]: Trace a model's
   checkpoint layout or host staging decision from its reload adapter
   to IPC or HCCL. Flag a second model-name check in the engine when
@@ -94,12 +99,16 @@ correctness failure, report that failure instead of a second design finding.
   metadata through the same logical shard and expert mapping. Check which
   inputs are already quantized. Flag double packing, a stale scale paired
   with new values or a layout incompatible with the active NPU kernel.
-- `L2-rl#derived-refresh` [Default: MUST-FIX]: After a parameter changes,
-  follow the next kernel, embedding lookup or captured graph to the
-  storage it reads. Check fused views, derived biases and cached V scales
-  on each affected online or disk reload path. If the KV pool is asleep,
-  trace its CPU backup through wake-up. Identify a reader that still
-  observes an old value despite a successful parameter update.
+- `L2-rl#derived-refresh` [Default: MUST-FIX]: After a weight update, trace
+  the effective weight, scale or derived view to its next reader. For
+  reused graphs, verify the captured address (`data_ptr()` including
+  view offset) stays valid and the bytes there reflect the update.
+  Keeping a `Parameter` object does not prove its storage is unchanged.
+  Check aliases after rebinding, format conversion or slice replacement.
+  Allow changed addresses after a verified rebind of all affected
+  readers or graph recapture before replay. Include fused views, biases,
+  embedding lookups and cached V scales on direct and disk reloads.
+  If the KV pool sleeps, follow the CPU backup through wake-up.
 - `L2-rl#target-draft-isolation` [Default: MUST-FIX]: Trace the selected
   role from the start of each update session through the loader and finish
   hooks. Check successive target-only and draft-only updates against the
@@ -122,11 +131,16 @@ correctness failure, report that failure instead of a second design finding.
   before a caller relies on a clean weight boundary. Keep mode deliberately
   preserves requests and can span weight versions. Flag a caller that relies
   on cache clearing in `keep` mode to isolate versions.
-- `L2-rl#sleep-ownership` [Default: MUST-FIX]: For level 1, check that
-  offloaded weights survive wake-up. For level 2, trace discarded storage
-  to its reload before use. Check mixed allocations and non-parameter
-  buffers that reload does not rewrite. A KV-only discard must leave live
-  weights intact.
+- `L2-rl#sleep-ownership` [Default: MUST-FIX]: For level 1, check offloaded
+  weights survive wake-up. At level 2, distinguish checkpoint parameters,
+  recomputed tensors and static state. Trace the active allocator's
+  discard and restore decisions for shared and mixed storage. For static
+  module state that reload does not rewrite, verify preservation or
+  reconstruction before use. Check whether `register_buffer` is needed
+  for module ownership or movement. Use `persistent=False` for state
+  that must stay out of `state_dict()`. Registration alone cannot
+  guarantee recovery. Flag a lost value or stale alias. A KV-only
+  discard must leave live weights intact.
 - `L2-rl#staged-wake` [Default: MUST-FIX]: Follow tags through a full wake
   and a weights-only wake followed by a KV-cache wake. Check outstanding
   work and KV registrations before freeing memory. With extra cleanup,
@@ -203,9 +217,11 @@ Shared helpers live under `tests/e2e/common/rlhf/weight_transfer/`.
   For role switches, check draft proposals directly when target
   verification can hide a stale draft. Flag a test that would accept
   a skipped update or the wrong checkpoint pair.
-- `L2-rl#regression-signal` [Default: SHOULD-FIX]: For claimed graph
-  reuse across updates, check graph identity and capture and replay
-  counts independently of any format-specific weight or scale snapshots.
-  For batch invariance, align tokens and per-step logprobs by request.
-  For routing replay, use known expert IDs to catch row permutations
-  that shape checks miss.
+- `L2-rl#regression-signal` [Default: SHOULD-FIX]: For claims of graph reuse,
+  check graph identity and capture and replay counts independently of
+  format-specific weight snapshots. Where address stability matters, check
+  affected kernel input addresses and updated values across rounds.
+  Output equality alone can hide eager fallback or recapture. For batch
+  invariance, align tokens and per-step logprobs by request. For routing
+  replay, use known expert IDs to catch row permutations that shape
+  checks miss.
