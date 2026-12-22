@@ -62,4 +62,6 @@ and resolves per-device kernels without storing them in the context.
 | [gdn_recoverssm/verify.py](gdn_recoverssm/verify.py) | `vllm_ascend.ops.tilelang.gdn_recoverssm_adapter` (A5 GDN RecoverSSM verify) | [docs/gdn_recoverssm.md](docs/gdn_recoverssm.md) |
 | [gdn_recoverssm/commit.py](gdn_recoverssm/commit.py) | `vllm_ascend.ops.tilelang.gdn_recoverssm_adapter` (A5 GDN RecoverSSM commit) | [docs/gdn_recoverssm.md](docs/gdn_recoverssm.md) |
 | [gdn_recoverssm/compact.py](gdn_recoverssm/compact.py) | `vllm_ascend.ops.tilelang.gdn_recoverssm.commit` (conv history DMA compaction) | [docs/gdn_recoverssm.md](docs/gdn_recoverssm.md) |
+| [glm5_hc_boundary.py](glm5_hc_boundary.py) | GLM-5.3-Flash decoder layers | [Fused mHC Post-Pre](docs/glm5_hc_boundary.md) |
+| [glm5_hc_boundary_kernel.py](glm5_hc_boundary_kernel.py) | GLM-5.3-Flash HCPost and HCPre wrapper | [Fused mHC Post-Pre](docs/glm5_hc_boundary.md) |
 | [kimi/kda_recoverssm.py](kimi/kda_recoverssm.py) | [Kimi KDA](../kimi_kda.py) speculative decode | [KDA RecoverSSM Verify](docs/kda_recoverssm.md) |

@@ -80,6 +80,10 @@ from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 
 from vllm_ascend.models.common.ops.fused_norm_quant import maybe_fused_rms_norm_quant
+from vllm_ascend.ops.tilelang.glm5_hc_boundary import (
+    can_use_tilelang_hc,
+    register_boundary_warmup,
+)
 from vllm_ascend.utils import pad_sequence_parallel_tokens
 
 from .attention import Glm5NextMLAAttention
@@ -293,6 +297,9 @@ class Glm5NextMoE(nn.Module):
 
 
 class Glm5NextDecoderLayer(nn.Module):
+    _use_tilelang_hc = False
+    _keep_ffn_norm_for_quant = False
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -400,6 +407,16 @@ class Glm5NextDecoderLayer(nn.Module):
             mix_hc = (2 + n) * n
 
             self.n = n
+            self._use_tilelang_hc = can_use_tilelang_hc(vllm_config, n, self.hidden_size, self.mhc_sinkhorn_iterations)
+            self._keep_ffn_norm_for_quant = self._fuse_mhc_dense_norm_quant and quant_config is not None
+            if self._use_tilelang_hc:
+                register_boundary_warmup(
+                    self.mhc_sinkhorn_iterations,
+                    self.rms_norm_eps,
+                    self.hc_eps,
+                    config.rms_norm_eps,
+                    self._keep_ffn_norm_for_quant,
+                )
 
             # attn hc
             self.hc_attn_fn = nn.Parameter(torch.empty(mix_hc, d_model, dtype=torch.float32))
@@ -585,6 +602,26 @@ class Glm5NextDecoderLayer(nn.Module):
         norm_eps: float = 0.0,
         norm_linear: MergedColumnParallelLinear | None = None,
     ):
+        if self._use_tilelang_hc and self.mhc_post_mult_value == 2.0 and norm_weight is not None:
+            keep_norm_for_quant = norm_linear is not None and self._keep_ffn_norm_for_quant
+            updated, next_post, next_comb, layer_input = torch.ops.vllm.glm5_tilelang_hc_boundary(
+                x,
+                residual,
+                post,
+                comb,
+                hc_fn,
+                hc_scale,
+                hc_base,
+                norm_weight,
+                self.mhc_sinkhorn_iterations,
+                self.rms_norm_eps,
+                self.hc_eps,
+                norm_eps,
+                not keep_norm_for_quant,
+            )
+            if keep_norm_for_quant:
+                layer_input = maybe_fused_rms_norm_quant(layer_input, norm_weight, norm_eps, norm_linear)
+            return updated, next_post, next_comb, layer_input
         residual = self.hc_post(x, residual, post, comb)
         post, comb, layer_input = self.hc_pre(
             residual,

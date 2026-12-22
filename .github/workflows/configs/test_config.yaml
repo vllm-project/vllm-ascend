@@ -60,6 +60,7 @@ curated_tests:
     - tests/e2e/pull_request/one_card/test_tilelang_integration.py
     - tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/target/test_step5_ipc.py
     - tests/e2e/pull_request/one_card/test_expert_offload_a5.py
+    - tests/e2e/pull_request/one_card/test_glm5_hc_boundary.py
     - tests/e2e/pull_request/one_card/test_qwen4_resident_fp8_ple.py
     - tests/e2e/pull_request/four_card/test_data_parallel_tp2.py
     - tests/e2e/pull_request/four_card/test_engram_registration_performance.py
@@ -154,6 +155,8 @@ runner_mapping:
   tests/e2e/pull_request/one_card/test_mla_fp8_decode_layout_a5\.py$:
     default: a5-4
   tests/e2e/pull_request/one_card/test_expert_offload_a5\.py$:
+    default: a5-4
+  tests/e2e/pull_request/one_card/test_glm5_hc_boundary\.py$:
     default: a5-4
   tests/e2e/pull_request/one_card/test_qwen4_resident_fp8_ple\.py$:
     default: a5-4
