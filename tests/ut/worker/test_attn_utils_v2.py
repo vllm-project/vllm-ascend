@@ -694,6 +694,15 @@ def test_v2_mla_single_raw_backing_selects_layout_by_resolved_backend(monkeypatc
     assert rope.storage_offset() - nope.storage_offset() == 65536
     assert nope.untyped_storage() is rope.untyped_storage()
 
+    # Sharded PCP uses a separate selection flag from the decode-only backend.
+    # Keep the manager's per-page padding while fusing each token's two parts.
+    attn_module.impl.use_pcp = attn_module.impl.is_pcp_decode_sharded = True
+    attn_module.impl.use_pcp_flashmla = True
+    pcp_cache = reshape()
+    assert pcp_cache.data_ptr() == raw_cache.data_ptr()
+    assert pcp_cache.shape == (6, 128, 1, 576)
+    assert pcp_cache.stride() == (81408, 576, 576, 1)
+
 
 def test_v2_single_raw_mla_path_excludes_unsupported_modes(monkeypatch):
     layer_name = "model.layers.0.self_attn.attn"

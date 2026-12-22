@@ -211,6 +211,10 @@ class AscendMLABackend(AttentionBackend):
         return [128]
 
 
+class AscendPCPFlashMLABackend(AscendMLABackend):
+    """Give PCP targets a distinct AttentionGroup even when draft specs compare equal."""
+
+
 class AscendMLAAttention(MLAAttention):
     """Ascend ``MLAAttention`` layer.
 
@@ -228,9 +232,18 @@ class AscendMLAAttention(MLAAttention):
     def bind_kv_cache(self, kv_cache: torch.Tensor | tuple[torch.Tensor, ...]) -> None:
         # TODO(#23913): Move tuple unpacking to the dedicated FlashMLA backend.
         # FlashMLA consumes the fused tensor directly. Packed SFA keeps its one-element tuple.
-        if isinstance(kv_cache, tuple) and len(kv_cache) == 1 and getattr(self.impl, "use_flashmla", False):
+        if (
+            isinstance(kv_cache, tuple)
+            and len(kv_cache) == 1
+            and (getattr(self.impl, "use_flashmla", False) or getattr(self.impl, "use_pcp_flashmla", False) is True)
+        ):
             kv_cache = kv_cache[0]
         self.kv_cache = kv_cache
+
+    def get_attn_backend(self) -> type[AttentionBackend]:
+        if getattr(getattr(self, "impl", None), "use_pcp_flashmla", False) is True:
+            return AscendPCPFlashMLABackend
+        return super().get_attn_backend()
 
     def get_kv_cache_config(self, vllm_config: VllmConfig):
         config = super().get_kv_cache_config(vllm_config)
@@ -269,6 +282,8 @@ class AscendMLAAttention(MLAAttention):
         query_heads = spec.num_heads if is_kimi else self.num_heads
         # Only dense MLA declares a FlashMLA/FIA choice. Paired SFA sets its own page layout.
         use_flashmla = getattr(self.impl, "use_flashmla", None)
+        if getattr(self.impl, "use_pcp_flashmla", False) is True:
+            use_flashmla = True
         if use_flashmla is not None and not getattr(self.impl, "enable_kv_nz", False):
             values["mla_cache_layout"] = "token_interleaved" if use_flashmla else "component_major"
             # Kimi FIA splits each page. Other FIA layers use global NoPE/RoPE planes.
@@ -482,6 +497,7 @@ class AscendMLAMetadata:
     pcp_partitioned: bool = False
     # None means native processing. Zero means this rank still publishes local KV.
     pcp_prolog_decode_rows: int | None = None
+    # With sharded PCP this batch covers every local query, including prefill.
     external_flashmla: FlashMLADecode | None = None
 
     def __post_init__(self):
@@ -576,6 +592,27 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
         self.seq_lens: torch.Tensor = None
         self.attn_mask_builder = AttentionMaskBuilder(self.device)
         self.flashmla_state = None
+        self.pcp_flashmla_state = None
+        self.use_a3_mla_sink = False
+        pcp_impls = [
+            static_forward_context[name].impl
+            for name in layer_names
+            if getattr(static_forward_context[name].impl, "use_pcp_flashmla", False) is True
+        ]
+        if pcp_impls:
+            if len(pcp_impls) != len(layer_names) or len({(i.num_heads, i.scale, i.dtype) for i in pcp_impls}) != 1:
+                raise ValueError("PCP FlashMLA requires a homogeneous target MLA attention group")
+            # Keep the non-PCP decode reorder in ModelRunner disabled. PCP
+            # owns the order of the local fragments and rank-major KV slots.
+            self.pcp_flashmla_state = FlashMLAMetadataBuilder(
+                pcp_impls[0],
+                device,
+                scheduler_config.max_num_seqs,
+                self.attn_mask_builder.get_splitfuse_attn_mask(),
+                pcp_size=self.pcp_size,
+            )
+            logger.info("PCP FlashMLA prefill and decode for group starting at %s", layer_names[0])
+            return
         flashmla_choices = {static_forward_context[name].impl.use_flashmla for name in layer_names}
         a3_choices = {getattr(static_forward_context[name].impl, "use_a3_mla_sink", False) for name in layer_names}
         self.use_a3_mla_sink = True in a3_choices
@@ -609,6 +646,31 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
                 adapter=adapter,
                 max_query_len=self.decode_threshold,
             )
+
+    def _build_pcp_flashmla(self, common, *, retain_for_graph: bool = False):
+        # Keep scheduler phase counts for output projection and bookkeeping.
+        # No FIA history plan, host KV length lists or per-layer graph updates.
+        assert self.pcp_flashmla_state is not None
+        decodes, prefills, decode_tokens, _ = split_decodes_and_prefills(
+            common, decode_threshold=self.decode_threshold, treat_short_extends_as_decodes=False
+        )
+        flash = self.pcp_flashmla_state.build_pcp(common, has_prefill=prefills > 0, retain_for_graph=retain_for_graph)
+        return self.metadata_cls(
+            num_actual_tokens=common.num_actual_tokens,
+            num_input_tokens=common.num_input_tokens,
+            num_decodes=decodes,
+            num_decode_tokens=decode_tokens,
+            num_prefills=prefills,
+            slot_mapping=flash.slots,
+            query_start_loc=common.query_start_loc,
+            seq_lens=common.seq_lens,
+            seq_lens_cpu=common._seq_lens_cpu,
+            block_tables=common.block_table_tensor,
+            attn_state=common.attn_state,
+            causal=common.causal,
+            pcp_partitioned=True,
+            external_flashmla=flash,
+        )
 
     def _build_external_flashmla(self, common_prefix_len, common, *, retain_for_graph: bool = False):
         """Keep FIA prefill metadata, but build decode inputs from device state."""
@@ -779,6 +841,8 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
         common_attn_metadata: AscendCommonAttentionMetadata,
         fast_build: bool = False,
     ) -> AscendMLAMetadata:
+        if getattr(self, "pcp_flashmla_state", None) is not None:
+            return self._build_pcp_flashmla(common_attn_metadata)
         if self.flashmla_state is not None:
             return self._build_external_flashmla(common_prefix_len, common_attn_metadata)
         pcp_partitioned = common_attn_metadata.pcp_partitioned
@@ -1114,8 +1178,11 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
         capture_metadata = copy(common_attn_metadata)
         if capture_metadata.attn_state is None:
             capture_metadata.attn_state = AscendAttentionState.ChunkedPrefill
-        if (self.use_dcp or self.flashmla_state is not None) and capture_metadata.is_prefilling is None:
+        pcp_flash = getattr(self, "pcp_flashmla_state", None) is not None
+        if (self.use_dcp or self.flashmla_state is not None or pcp_flash) and capture_metadata.is_prefilling is None:
             capture_metadata.is_prefilling = torch.zeros(capture_metadata.num_reqs, dtype=torch.bool)
+        if pcp_flash:
+            return self._build_pcp_flashmla(capture_metadata, retain_for_graph=True)
         if self.flashmla_state is not None:
             assert capture_metadata.num_reqs <= capture_metadata.num_actual_tokens * self.reorder_batch_threshold
             assert capture_metadata.max_query_len <= self.reorder_batch_threshold
@@ -1298,12 +1365,13 @@ class AscendMLAImpl(MLAAttentionImpl):
         self.ring_mla_mask_size = 512
 
         self.speculative_config = self.vllm_config.speculative_config
-        self.is_draft_model = self.vllm_config.model_config.runner_type == "draft" or backends.model_tag == "eagle_head"
-        draft_config = getattr(self.speculative_config, "draft_model_config", None)
         # V2 can construct the draft under the target config. Preserve the
         # loader's model tag for post-load processing and later weight reloads.
+        self._model_tag = backends.model_tag
+        self.is_draft_model = self.vllm_config.model_config.runner_type == "draft" or self._model_tag == "eagle_head"
+        draft_config = getattr(self.speculative_config, "draft_model_config", None)
         self._is_k3_dspark_draft = (
-            (self.is_draft_model or backends.model_tag == "dspark_head")
+            (self.is_draft_model or self._model_tag == "dspark_head")
             and getattr(self.speculative_config, "method", None) == "dspark"
             and getattr(getattr(draft_config, "hf_config", None), "model_type", None) == "k3_dspark"
         )
@@ -1342,6 +1410,8 @@ class AscendMLAImpl(MLAAttentionImpl):
         self.use_quant_flashmla: bool = self._can_use_quant_flashmla()
         if self.fa_quant_layer and not self.use_quant_flashmla:
             raise ValueError("Quantized MLA layers require QuantFlashMLA. Quantized FIA fallback is unsupported.")
+        # Resolve the PCP backend after loading the writer, before KV allocation.
+        self.use_pcp_flashmla = False
         dflash_draft_window = kwargs.get("dflash_draft_window", False)
         self.use_flashmla: bool = self.use_quant_flashmla or self._can_use_flashmla(
             dflash_draft_window=dflash_draft_window
@@ -1370,7 +1440,7 @@ class AscendMLAImpl(MLAAttentionImpl):
         self._quant_flashmla_writer_scales: tuple[torch.Tensor, torch.Tensor] | None = None
         self._quant_flashmla_prolog_workspace: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
 
-    def _supports_flashmla(self, supported_q_heads: frozenset[int]) -> bool:
+    def _supports_flashmla(self, supported_q_heads: frozenset[int], *, pcp: bool = False) -> bool:
         return (
             get_current_hardware_profile().supports(HardwareCapability.MLA_FLASH)
             and self.num_heads in supported_q_heads
@@ -1378,8 +1448,23 @@ class AscendMLAImpl(MLAAttentionImpl):
             and self.kv_lora_rank == FLASHMLA_V_DIM
             and self.qk_rope_head_dim == FLASHMLA_QK_DIM - FLASHMLA_V_DIM
             and not self.enable_kv_nz
-            and not self.use_pcp
+            and self.use_pcp == pcp
             and use_component_major_mla_pd_layout(self.vllm_config)
+        )
+
+    def _can_use_pcp_flashmla(self, cache_spec: MLAAttentionSpec) -> bool:
+        """Check the FlashMLA reader once the sharded PCP writer is ready."""
+        return (
+            not self.use_dcp
+            and isinstance(cache_spec, AscendMLAAttentionSpec)
+            and self._supports_flashmla(MLA_FLASH_SUPPORTED_Q_HEADS, pcp=True)
+            and self._model_tag == "backbone"
+            and self.sliding_window is None
+            and not cache_spec.is_draft
+            and not cache_spec.non_causal_multi_token_decode
+            and cache_spec.supports_single_raw_backing
+            and not cache_spec.store_on_host
+            and get_flashmla_ops() is not None
         )
 
     def _can_use_quant_flashmla(self) -> bool:
@@ -1677,6 +1762,7 @@ class AscendMLAImpl(MLAAttentionImpl):
         ):
             self._prepare_prolog_v3_weights()
             self._pcp_decode_workspace = self._get_pcp_decode_workspace()
+            self.use_pcp_flashmla = self._can_use_pcp_flashmla(cache_spec)
             return
         if supports_strided_mla_cache(config, attn_module, cache_spec):
             self._prepare_prolog_v3_weights()
@@ -3872,6 +3958,49 @@ class AscendMLAImpl(MLAAttentionImpl):
         notify_kv_cache_written(layer_name)
         return decode_preprocess_res, prefill_preprocess_res, gate
 
+    def _forward_pcp_flashmla(self, layer_name, hidden_states, cache, metadata, output):
+        """Write all peers' KV once, then attend from the local causal fragments."""
+        flash = metadata.external_flashmla
+        if flash is None or not metadata.pcp_partitioned or not isinstance(cache, torch.Tensor):
+            raise RuntimeError("PCP FlashMLA requires sharded metadata and a token-fused cache")
+        workspace = self._pcp_decode_workspace
+        rows = metadata.num_input_tokens
+        if workspace is None or rows > workspace[2].numel() or rows > hidden_states.shape[0]:
+            raise RuntimeError("PCP FlashMLA local rows exceed the prepared Prolog capacity")
+        group = get_pcp_group()
+        if flash.slots.numel() != rows * group.world_size:
+            raise ValueError("PCP FlashMLA slot count does not match the KV collective")
+        nope, rope, indices = workspace
+        pages = cdiv(rows, nope.shape[1])
+        # Prolog writes local dense slots, including padding. The full cache
+        # stays untouched until every rank has published its current tokens.
+        q_nope, q_rope, *_ = self._run_prolog_v3(
+            hidden_states[:rows],
+            flash.cos,
+            flash.sin,
+            (nope[:pages], rope[:pages]),
+            indices[:rows],
+            quantize_query=False,
+        )
+        q_nope, q_rope = self._unpack_prolog_decode_q(q_nope, q_rope, rows)
+        local_kv = torch.cat((nope.flatten(0, 1)[:rows], rope.flatten(0, 1)[:rows]), dim=-1)
+        gathered = group.all_gather(local_kv, dim=0)
+        wait_for_kv_layer_from_connector(layer_name)
+        if self.layerwise_kv_cache_hook is not None:
+            self.layerwise_kv_cache_hook.wait_for_layer(layer_name)
+        DeviceOperator.write_paged_cache(cache, gathered.view(-1, FLASHMLA_QK_DIM), flash.slots)
+        notify_kv_cache_written(layer_name)
+
+        # One right-aligned causal pass covers prefix hits, head/tail fragments
+        # and decode rows. Preserve the padded shape for graph replay and TP.
+        projected = self._forward_external_flashmla(DecodeMLAPreprocessResult(q_nope, q_rope), cache, metadata)
+        projected.masked_fill_(~flash.token_live[:, None], 0)
+        if self.g_proj is not None:
+            gate = self.g_proj(hidden_states[:rows].contiguous())[0]
+            flash_attention_gate(projected, gate)
+        output[...] = self.o_proj(projected, is_prefill=metadata.num_prefills > 0)[0]
+        return output
+
     def _pcp_preprocess_decode_prolog(
         self, layer_name, hidden_states, kv_cache, metadata, workspace: tuple[torch.Tensor, torch.Tensor, torch.Tensor]
     ):
@@ -3982,6 +4111,9 @@ class AscendMLAImpl(MLAAttentionImpl):
         if attn_metadata is None:
             # Profiling run.
             return output.fill_(0)
+
+        if getattr(self, "use_pcp_flashmla", False) is True:
+            return self._forward_pcp_flashmla(layer_name, hidden_states, kv_cache, attn_metadata, output)
 
         num_actual_tokens = self.get_num_actual_tokens(attn_metadata)
         assert (

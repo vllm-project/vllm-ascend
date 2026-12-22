@@ -797,6 +797,8 @@ def _uses_single_raw_mla_cache(
     vllm_config: VllmConfig,
     layer_name: str,
     kv_cache_spec: KVCacheSpec,
+    *,
+    pcp_flashmla_only: bool = False,
 ) -> bool:
     """Whether an MLA layer uses the Ascend single raw backing protocol."""
     if not isinstance(kv_cache_spec, AscendMLAAttentionSpec):
@@ -815,7 +817,10 @@ def _uses_single_raw_mla_cache(
     if getattr(attn_module, "indexer", None) is not None:
         return False
     impl = getattr(attn_module, "impl", None)
-    if getattr(impl, "use_pcp", False) or getattr(impl, "is_pcp_decode_sharded", False):
+    if getattr(impl, "use_pcp_flashmla", False) is True:
+        # The target writer gathers complete rows into one [NoPE | RoPE] page.
+        return True
+    if pcp_flashmla_only or getattr(impl, "use_pcp", False) or getattr(impl, "is_pcp_decode_sharded", False):
         # PCP gathers and sharded-decode writes still use the legacy
         # preprocessing contract. Keep their allocation compatible with it.
         return False
@@ -1202,6 +1207,15 @@ def _allocate_kv_cache(
             k_size = int(kv_cache_tensor_size // k_factor)
             v_size = int(kv_cache_tensor_size // v_factor)
             for layer_name in shared_names:
+                # Equal-sized target/draft layers can share an allocation
+                # descriptor while requiring different physical token layouts.
+                layer_spec = layer_kv_cache_spec[layer_name]
+                if isinstance(layer_spec, AscendMLAAttentionSpec) and _uses_single_raw_mla_cache(
+                    vllm_config, layer_name, layer_spec, pcp_flashmla_only=True
+                ):
+                    raw_size = kv_cache_config.num_blocks * layer_spec.page_size_bytes
+                    kv_cache_raw_tensors[layer_name] = (_allocate_int8_cache_tensor(raw_size, alignment, device),)
+                    continue
                 k_tensor = _allocate_int8_cache_tensor(k_size, alignment, device)
                 v_tensor = _allocate_int8_cache_tensor(v_size, alignment, device)
                 kv_cache_raw_tensors[layer_name] = (k_tensor, v_tensor)
@@ -1945,7 +1959,7 @@ def _reshape_kv_cache_v2(
                 fused_dim = nope_dim + rope_dim
 
                 attn_impl = vllm_config.compilation_config.static_forward_context[layer_name].impl
-                if attn_impl.use_flashmla:
+                if attn_impl.use_flashmla or getattr(attn_impl, "use_pcp_flashmla", False) is True:
                     # FlashMLA consumes one token-fused tensor with
                     # [nope | rope] in the trailing 576 lanes of every token.
                     fused_cache = make_page_strided_cache_view(
