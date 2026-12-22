@@ -54,7 +54,7 @@ def _zero_expand_output(
     width = output_tensor.size(1)
     if slice_size <= 0 or slice_offset < 0 or slice_offset + slice_size > width:
         return
-    output_tensor[:, slice_offset:slice_offset + slice_size].masked_fill_(token_mask.unsqueeze(1), 0)
+    output_tensor[:, slice_offset : slice_offset + slice_size].masked_fill_(token_mask.unsqueeze(1), 0)
 
 
 def _sgmv_token_mask(

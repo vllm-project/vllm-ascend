@@ -237,9 +237,7 @@ def test_bgmv_expand_slice_add_inputs_false_zeroes_slice_only() -> None:
     indices = torch.tensor([0, 1])
     with _patch_c_ascend(bgmv_expand=expand):
         assert (
-            lora_ops.bgmv_expand_slice(
-                inputs, weights, output, indices, slice_offset=4, slice_size=4, add_inputs=False
-            )
+            lora_ops.bgmv_expand_slice(inputs, weights, output, indices, slice_offset=4, slice_size=4, add_inputs=False)
             is output
         )
     assert torch.all(output[:, 4:8] == 0)
@@ -257,10 +255,7 @@ def test_sgmv_expand_add_inputs_false_zeroes_per_request_rows() -> None:
     unused = torch.tensor([0, 2])
     with _patch_c_ascend(sgmv_expand=expand):
         assert (
-            lora_ops.sgmv_expand(
-                inputs, weights, output, unused, seq_len, indices, 2, 2, 4, add_inputs=False
-            )
-            is output
+            lora_ops.sgmv_expand(inputs, weights, output, unused, seq_len, indices, 2, 2, 4, add_inputs=False) is output
         )
     assert torch.all(output[:2] == 0)
     assert torch.all(output[2:] == 2.0)
