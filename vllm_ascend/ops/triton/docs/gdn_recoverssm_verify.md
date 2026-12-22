@@ -7,12 +7,11 @@
   records for [state commit](gdn_recoverssm_commit.md).
 - **Formula**: Apply raw GDN gates, optional Q/K normalization, and the forward
   recurrence below.
-- **Algorithm flow**: Each request and value head advances a temporary state
-  sequentially over the request's tokens, with value-dimension tiling. The
-  persistent checkpoint remains unchanged.
-- **Supported modes**: Eager execution with Ascend 950 and ordinary non-950
-  launch paths. See [historical NPU results](#recorded-npu-results)
-  for tested configurations.
+- **Algorithm flow**: Verify the tokens of each speculative request using
+  either a tiled recurrence or checkpoint projections and a Q/K Gram matrix.
+  Both paths leave the persistent checkpoint unchanged.
+- **Supported modes**: Eager execution and NPU graph replay. The A3
+  optimization below is optional. Ascend 950 keeps its existing dispatch.
 
 ### Recurrence
 
@@ -43,11 +42,37 @@ tensor's dtype.
 
 ### Kernel launch
 
-The grid is `(ceil(V / BV), HV, B)`. Verify uses `BK=next_power_of_2(K)` and normally
+The general recurrence grid is `(ceil(V / BV), HV, B)`. Verify uses `BK=next_power_of_2(K)` and normally
 `BV=min(next_power_of_2(V), 64)`. The Ascend 950 branch can select a 128-wide value
 tile when its occupancy checks retain at least 96 programs. Verify uses four
 warps and disables FP fusion. Shapes, inner strides, head geometry and activation
 options participate in specialization; variable metadata values remain on device.
+
+### Atlas A3 fused verification
+
+For pure speculative decode, the GDN attention layer can request sigmoid-gated
+RMSNorm on the Verify output. This path uses BF16 Q/K/V and checkpoint state,
+16 local key heads, 32 value heads, head dimension 128 and MTP3. It rounds
+the recurrent output to BF16 before computing RMSNorm in FP32, multiplies
+by the weight and sigmoid gate and writes the final BF16 output directly.
+The normalization does not affect the replay records.
+
+For more than eight rows with packed QKV, the default scale, Q/K normalization
+and default softplus parameters, a single mixed Cube/vector kernel handles
+verification and normalization. Each token contains four 2048-element bands.
+The Cube reads them as a 16-row tile for up to four tokens, avoiding a separate
+packing pass. The two vector cores each own one value head. They release each
+of the two scratch slots after loading its projection and Gram matrix.
+Both sides skip empty rows without advancing the slot. The scratch allocation
+is 24 cores times two slots times (16 x 256 + 16 x 16) FP32 elements.
+
+The mixed kernel requires contiguous head dimensions in state and replay,
+contiguous query offsets and unit-stride gate parameters. For smaller batches,
+other layouts or missing Triton-Ascend mixed-core primitives, the existing
+pack, project and verify kernels perform the work with RMSNorm in the final
+kernel. Mixed prefill/decode and scatter output keep separate normalization.
+Row counts and page IDs are runtime values. Geometry, strides and the optional
+normalization pointers affect JIT specialization.
 
 ## Parameters
 
@@ -70,6 +95,7 @@ counts, and `K/V` the key/value widths.
 | `softplus_beta` | Attribute | Positive softplus beta, default `1.0` | Python float | Scalar |
 | `softplus_threshold` | Attribute | Threshold for the softplus linear branch, default `20.0` | Python float | Scalar |
 | `use_qk_l2norm_in_kernel` | Attribute | Whether to normalize Q/K, default `True` | Python bool | Scalar |
+| `sigmoid_norm` | Optional input | Gate, RMSNorm weight and epsilon for the A3 path. Defaults to `None` | Tensor, tensor, float | `[T, HV, V]`, `[V]`, scalar |
 | `out` | Output | Returns the supplied output buffer. Default `None` allocates a contiguous tensor with `v`'s shape and dtype | Supplied buffer dtype or `v.dtype` | `[1, T, HV, V]` with inner strides `(V, 1)` |
 
 For each page, head and token, the FP32 replay record is:
@@ -80,8 +106,8 @@ For each page, head and token, the FP32 replay record is:
 | `[..., V:V + K]` | Effective key `k_hat`, repeated across associated value heads |
 | `[..., V + K]` | Effective scalar decay `d = exp(g)`, not the log gate |
 
-Only the first value tile writes key and decay; value tiles write disjoint
-correction slices. No full `[V, K]` state is stored per speculative token.
+In the general recurrence only the first value tile writes key and decay.
+Value tiles write disjoint correction slices. No full `[V, K]` state is stored per speculative token.
 Replay payload per page is `4 * HV * Q * (V + K + 1)` bytes, excluding checkpoint,
 convolution, outputs and metadata. This is a storage formula, not measured memory.
 
@@ -142,8 +168,10 @@ The checker records per-comparison metrics as `accuracy/<label>` JUnit propertie
 | [test_verify_small_norms_against_ascendc](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_gdn_recoverssm_verify_npu.py#L112) | 4 | Token outputs against the AscendC recurrence at four input magnitudes. |
 | [test_verify_empty_and_null_rows](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_gdn_recoverssm_verify_npu.py#L119) | 3 | Empty batch and page IDs 0 or -1, with zero or empty outputs and unchanged cache backing. |
 | [test_verify_configured_window_dispatch](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_gdn_recoverssm_verify_npu.py#L134) | 6 | Windows 1/2/4/5/9, FP32 and BF16 checkpoints, and tile/grid checks. |
+| [test_verify_strided_gqa](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_gdn_recoverssm_verify_npu.py#L160) | 3 | Strided gates, MTP1 to MTP3, empty rows and null pages. |
+| [test_verify_sigmoid_norm](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_gdn_recoverssm_verify_npu.py#L181) | 2 | Qwen4 A3 MTP3 at B8 and B22. Compare against the FP64 recurrence rounded to BF16 before gated RMSNorm. Check dispatch, replay and checkpoint preservation. |
 
-The 23 parameterized cases include Qwen3.6-35B-A3B TP4 (`HK/HV=4/8`, `Q=5`)
+The 28 parameterized cases include Qwen3.6-35B-A3B TP4 (`HK/HV=4/8`, `Q=5`)
 and Qwen3.8-27B TP2 (`HK/HV=8/24`, `Q=9`), both with `K=V=128`.
 
 ### Test command

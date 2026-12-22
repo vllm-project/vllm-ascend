@@ -5,7 +5,8 @@
 import torch
 from vllm.triton_utils import tl, triton
 
-from vllm_ascend.device.device_config import is_950
+from vllm_ascend.device.device_config import AscendDeviceType, get_ascend_device_type, is_950
+from vllm_ascend.ops.triton.gdn.gdn_recoverssm_verify_mix import supports_mix, verify_mix
 
 RECOVERSSM_VALUE_TILE = 64
 RECOVERSSM_VALUE_TILE_LARGE = 128
@@ -129,6 +130,48 @@ def _project_and_gram(
 
 
 @triton.jit
+def _store_gated_norm(
+    results,
+    weight_ptr,
+    z_ptr,
+    out_ptr,
+    start,
+    group,
+    eps,
+    SO: tl.constexpr,
+    SZ: tl.constexpr,
+    HK: tl.constexpr,
+    COUNT: tl.constexpr,
+):
+    # Group the two value heads of each token. Avoid a transpose of the reduction dimension.
+    ROWS: tl.constexpr = 2 if COUNT == 1 else 4 if COUNT == 2 else 8
+    if COUNT == 1:
+        x = results[0]
+    else:
+        token = tl.arange(0, ROWS // 2)[:, None, None]
+        first = tl.where(token == 0, results[0][None, :, :], results[1][None, :, :])
+        if COUNT == 2:
+            x = tl.reshape(first, (ROWS, 128))
+        else:
+            if COUNT == 3:
+                last = results[2][None, :, :]
+            else:
+                last = tl.where(token == 2, results[2][None, :, :], results[3][None, :, :])
+            x = tl.reshape(tl.where(token < 2, first, last), (ROWS, 128))
+    x = x.to(tl.float32)
+    row = tl.arange(0, ROWS)[:, None]
+    col = tl.arange(0, 128)[None, :]
+    offset = (start + row // 2) * SO + ((group % HK) * 2 + row % 2) * 128 + col
+    valid = row // 2 < COUNT
+    z = tl.load(z_ptr + (start + row // 2) * SZ + ((group % HK) * 2 + row % 2) * 128 + col, valid, other=0.0).to(
+        tl.float32
+    )
+    weight = tl.load(weight_ptr + col).to(tl.float32)
+    rstd = 1.0 / tl.sqrt(tl.sum(x * x, axis=1) / 128 + eps)
+    tl.store(out_ptr + offset, x * rstd[:, None] * weight * tl.sigmoid(z), valid)
+
+
+@triton.jit
 def _verify_value_group(
     GATES,
     K,
@@ -151,6 +194,10 @@ def _verify_value_group(
     SO: tl.constexpr,
     SI: tl.constexpr,
     SL: tl.constexpr,
+    norm_weight_ptr,
+    z_ptr,
+    eps,
+    SZ: tl.constexpr,
 ):
     i = tl.program_id(0)
     row = i // HK
@@ -172,9 +219,12 @@ def _verify_value_group(
     rp = REPLAY + page * replay_strides[0] + h * replay_strides[1]
     prefix = 1.0
     # Retain correction, inverse key norm and decay for each earlier token.
+    results = ()
     history = ()
     for t in tl.static_range(WINDOW):
         if count <= t:
+            if z_ptr is not None and t > 0:
+                _store_gated_norm(results, norm_weight_ptr, z_ptr, OUT, start, i, eps, SO, SZ, HK, t)
             return
         tok = start + t
         beta = tl.load(GATES + row * (8 * BLOCK_HV) + t * BLOCK_HV + h)
@@ -203,12 +253,18 @@ def _verify_value_group(
             result += history[u][0] * (weight * tl.load(gr + u * 8 + 4 + t) * history[u][1] * qn)
         result += correction * (tl.load(gr + t * 8 + 4 + t) * kn * qn)
         key = tl.load(K + tok * SK + (i % HK) * 128 + n).to(tl.float32)
-        tl.store(out + t * SO, result * scale)
+        if z_ptr is None:
+            tl.store(out + t * SO, result * scale)
+        else:
+            # Preserve the BF16 rounding of the standalone Verify output.
+            results += ((result * scale).to(tl.bfloat16),)
         record = rp + t * replay_strides[2] + n * replay_strides[3]
         tl.store(record, correction)
         tl.store(record + 128 * replay_strides[3], key * kn)
 
         history = history + ((correction, kn, decay),)
+    if z_ptr is not None:
+        _store_gated_norm(results, norm_weight_ptr, z_ptr, OUT, start, i, eps, SO, SZ, HK, WINDOW)
 
 
 @triton.jit
@@ -391,6 +447,7 @@ def gdn_recoverssm_verify(
     softplus_threshold: float = 20.0,
     use_qk_l2norm_in_kernel: bool = True,
     out: torch.Tensor | None = None,
+    sigmoid_norm: tuple[torch.Tensor, torch.Tensor, float] | None = None,
 ) -> torch.Tensor:
     """Return GDN outputs and compact records, leaving the checkpoint intact.
 
@@ -438,6 +495,21 @@ def gdn_recoverssm_verify(
         raise ValueError("GDN RecoverSSM output must share the input device")
     elif out.shape != v.shape or out.stride()[2:] != (dv, 1):
         raise ValueError("GDN RecoverSSM output shape or layout is incompatible")
+    z, norm_weight, eps = sigmoid_norm if sigmoid_norm is not None else (None, None, 0.0)
+    if sigmoid_norm is not None and not (
+        dk == dv == 128
+        and hk == 16
+        and hv == 32
+        and spec_query_len == 4
+        and q.dtype == k.dtype == checkpoint_state.dtype == v.dtype == out.dtype == torch.bfloat16
+        and z.shape == (tokens, hv, dv)
+        and z.stride()[1:] == (dv, 1)
+        and norm_weight.shape == (dv,)
+        and norm_weight.is_contiguous()
+        and z.device == norm_weight.device == q.device
+        and get_ascend_device_type() == AscendDeviceType.A3
+    ):
+        raise ValueError("Fused sigmoid RMSNorm requires the A3 Qwen4 MTP3 layout")
     if rows and tokens:
         is_a5 = is_950()
         gqa = hv // hk
@@ -449,6 +521,31 @@ def gdn_recoverssm_verify(
             and 1 <= gqa <= 4
             and q.dtype == k.dtype == checkpoint_state.dtype == torch.bfloat16
         ):
+            if (
+                z is not None
+                and use_qk_l2norm_in_kernel
+                and scale == dk**-0.5
+                and softplus_beta == 1.0
+                and softplus_threshold == 20.0
+                and supports_mix(q, k, v, checkpoint_state, replay_cache, query_start_loc, A_log, dt_bias, rows)
+            ):
+                return verify_mix(
+                    A_log,
+                    a,
+                    b,
+                    dt_bias,
+                    q,
+                    k,
+                    v,
+                    checkpoint_state,
+                    replay_cache,
+                    query_start_loc,
+                    state_indices,
+                    out,
+                    z,
+                    norm_weight,
+                    eps,
+                )
             block_hv = triton.next_power_of_2(hv)
             groups = rows * hk
             projection = q.new_empty((groups, 8, gqa * dv), dtype=torch.float32)
@@ -518,6 +615,10 @@ def gdn_recoverssm_verify(
                 out.stride(1),
                 state_indices.stride(0),
                 query_start_loc.stride(0),
+                norm_weight,
+                z,
+                eps,
+                z.stride(0) if z is not None else 0,
                 enable_fp_fusion=False,
             )
             return out
