@@ -104,14 +104,29 @@ def validate_local_argmax_lm_head_mode(
     """Reject unsupported Ascend LM-head sharding modes for local argmax."""
     if not use_local_argmax_reduction or draft_model is None:
         return
+    from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
+
     from vllm_ascend.ops.vocab_parallel_embedding import VocabParallelMode
 
-    lm_head = getattr(draft_model, "lm_head", None)
-    parallel_mode = getattr(lm_head, "parallel_mode", None)
-    if parallel_mode in (VocabParallelMode.PCP_X_TP, VocabParallelMode.FINE_GRAINED):
-        raise ValueError(
-            "use_local_argmax_reduction=True is not supported when the draft "
-            f"LM head uses {parallel_mode.name} vocabulary sharding; "
-            "disable speculative_config.use_local_argmax_reduction "
-            "(standard TP sharding with PCP enabled remains supported)."
-        )
+    lm_heads: list[object] = []
+    seen_ids: set[int] = set()
+    top_lm_head = getattr(draft_model, "lm_head", None)
+    if top_lm_head is not None:
+        lm_heads.append(top_lm_head)
+        seen_ids.add(id(top_lm_head))
+    modules_fn = getattr(draft_model, "modules", None)
+    if callable(modules_fn):
+        for module in modules_fn():
+            if isinstance(module, ParallelLMHead) and id(module) not in seen_ids:
+                lm_heads.append(module)
+                seen_ids.add(id(module))
+
+    for lm_head in lm_heads:
+        parallel_mode = getattr(lm_head, "parallel_mode", None)
+        if parallel_mode in (VocabParallelMode.PCP_X_TP, VocabParallelMode.FINE_GRAINED):
+            raise ValueError(
+                "use_local_argmax_reduction=True is not supported when the draft "
+                f"LM head uses {parallel_mode.name} vocabulary sharding; "
+                "disable speculative_config.use_local_argmax_reduction "
+                "(standard TP sharding with PCP enabled remains supported)."
+            )

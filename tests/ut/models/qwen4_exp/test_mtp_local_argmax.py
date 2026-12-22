@@ -51,3 +51,28 @@ def test_validate_local_argmax_mode_matrix() -> None:
 
     pcp_disabled = SimpleNamespace(lm_head=SimpleNamespace(parallel_mode=VocabParallelMode.PCP_X_TP))
     validate_local_argmax_lm_head_mode(pcp_disabled, use_local_argmax_reduction=False)  # type: ignore[arg-type]
+
+
+def test_validate_local_argmax_detects_nested_parallel_lm_head() -> None:
+    from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
+
+    # Per-layer MTP head (e.g. shared_head.head without a top-level lm_head) must be caught.
+    nested_head = ParallelLMHead.__new__(ParallelLMHead)
+    torch.nn.Module.__init__(nested_head)
+    nested_head.parallel_mode = VocabParallelMode.PCP_X_TP
+
+    class _PerLayerMTP(torch.nn.Module):
+        def __init__(self, head: torch.nn.Module) -> None:
+            super().__init__()
+            self.shared_head = torch.nn.Module()
+            self.shared_head.head = head
+
+    with pytest.raises(ValueError, match="PCP_X_TP"):
+        validate_local_argmax_lm_head_mode(_PerLayerMTP(nested_head), use_local_argmax_reduction=True)
+
+    # Non-LMHead embedding modules with PCP_X_TP must not trigger a false positive.
+    embed_only = torch.nn.Module()
+    embed = torch.nn.Identity()
+    embed.parallel_mode = VocabParallelMode.PCP_X_TP  # type: ignore[attr-defined]
+    embed_only.embed_tokens = embed
+    validate_local_argmax_lm_head_mode(embed_only, use_local_argmax_reduction=True)
