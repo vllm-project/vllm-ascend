@@ -641,24 +641,51 @@ class MooncakeBackend(Backend):
             "(kvcache-ai/Mooncake#4491). Set backend=memcache and configure the host_tcp protocol."
         )
 
+    def _rollback_registered_buffers(self, registered: list[tuple[int, int]]) -> None:
+        assert self.store is not None
+        for prev_ptr, prev_size in reversed(registered):
+            try:
+                unreg_ret = self.store.unregister_buffer(prev_ptr)
+            except Exception:
+                logger.exception(
+                    "Failed to roll back Mooncake store buffer registration: ptr=%#x, length=%d",
+                    prev_ptr,
+                    prev_size,
+                )
+                continue
+            if unreg_ret != 0:
+                logger.error(
+                    "Failed to roll back Mooncake store buffer registration: ptr=%#x, length=%d, ret=%s",
+                    prev_ptr,
+                    prev_size,
+                    unreg_ret,
+                )
+                continue
+            self._device_regions.pop(prev_ptr, None)
+
     def register_buffer(self, buffers: list[BufferDescriptor]) -> None:
         if any(buffer.memory_location is MemoryLocation.HOST for buffer in buffers):
             raise ValueError("Mooncake does not support Host pool buffers")
         ptrs, sizes = buffer_arrays(buffers)
         if self._use_store_independent_te or self._prefetch_conf.use_dict_setup:
             assert self.store is not None
-            for ptr, size in zip(ptrs, sizes):
-                ret = self.store.register_buffer(ptr, size)
-                if ret != 0:
-                    # Fail fast, matching GlobalTE.register_buffer(): KV transfer
-                    # threads must not start over partially registered regions.
-                    raise RuntimeError(
-                        f"Failed to register buffer via store: ptr={ptr}, length={size}, ret={ret}. "
-                        "Aborting KV cache initialization to avoid starting transfers over "
-                        "partially registered regions."
-                    )
-                else:
+            registered: list[tuple[int, int]] = []
+            try:
+                for ptr, size in zip(ptrs, sizes):
+                    ret = self.store.register_buffer(ptr, size)
+                    if ret != 0:
+                        # Fail fast, matching GlobalTE.register_buffer(): KV transfer
+                        # threads must not start over partially registered regions.
+                        raise RuntimeError(
+                            f"Failed to register buffer via store: ptr={ptr}, length={size}, ret={ret}. "
+                            "Aborting KV cache initialization to avoid starting transfers over "
+                            "partially registered regions."
+                        )
                     self._device_regions[ptr] = size
+                    registered.append((ptr, size))
+            except Exception:
+                self._rollback_registered_buffers(registered)
+                raise
         elif not self._use_fabric_mem:
             local_hostname = get_ip()
             global_te.get_transfer_engine(local_hostname, device_name=None)

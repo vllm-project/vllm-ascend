@@ -1343,6 +1343,62 @@ class TestMooncakeBackendMethods(unittest.TestCase):
             b.restore_kv_caches()
             self.assertEqual(mock_te.mock_calls, [])
 
+    def test_register_buffer_rolls_back_on_partial_failure(self):
+        buffers = [
+            BufferDescriptor(address=100, size_bytes=16),
+            BufferDescriptor(address=200, size_bytes=32),
+            BufferDescriptor(address=300, size_bytes=48),
+        ]
+        for use_dict_setup in (False, True):
+            with self.subTest(use_dict_setup=use_dict_setup):
+                b = self._make_backend()
+                b._use_store_independent_te = not use_dict_setup
+                b._prefetch_conf = SsdPrefetchConf(enabled=False, options=None, knobs={}, use_dict_setup=use_dict_setup)
+                b.store.register_buffer.side_effect = [0, 0, -600]
+                b.store.unregister_buffer.return_value = 0
+
+                with self.assertRaisesRegex(RuntimeError, r"ptr=300, length=48, ret=-600"):
+                    b.register_buffer(buffers)
+
+                self.assertEqual(b.store.unregister_buffer.call_args_list, [call(200), call(100)])
+                self.assertEqual(b._device_regions, {})
+
+                # Retrying after rollback registers every buffer cleanly.
+                b.store.register_buffer.reset_mock()
+                b.store.register_buffer.side_effect = None
+                b.store.register_buffer.return_value = 0
+                b.register_buffer(buffers)
+                self.assertEqual(b._device_regions, {100: 16, 200: 32, 300: 48})
+
+    def test_register_buffer_rollback_failure_preserves_original_error_and_continues(self):
+        buffers = [
+            BufferDescriptor(address=100, size_bytes=16),
+            BufferDescriptor(address=200, size_bytes=32),
+            BufferDescriptor(address=300, size_bytes=48),
+        ]
+        for failure_mode, side_effect, log_method in (
+            ("nonzero_return", [-1, 0], "error"),
+            ("exception", [RuntimeError("unreg failed"), 0], "exception"),
+        ):
+            with self.subTest(failure_mode=failure_mode):
+                b = self._make_backend()
+                b._use_store_independent_te = True
+                b.store.register_buffer.side_effect = [0, 0, -600]
+                b.store.unregister_buffer.side_effect = side_effect
+
+                with (
+                    patch.object(mooncake_module, "logger") as mock_logger,
+                    self.assertRaisesRegex(RuntimeError, r"ptr=300, length=48, ret=-600"),
+                ):
+                    b.register_buffer(buffers)
+
+                self.assertEqual(b.store.unregister_buffer.call_args_list, [call(200), call(100)])
+                # Retain failed rollback pointer so unregister_kv_caches() can retry cleanup.
+                self.assertEqual(b._device_regions, {200: 32})
+                log_fn = getattr(mock_logger, log_method)
+                log_fn.assert_called_once()
+                self.assertIn("0xc8", _format_log_call(log_fn.call_args))
+
     def test_register_buffer_skips_fabric_mem(self):
         b = self._make_backend()
         b._use_fabric_mem = True
