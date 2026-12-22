@@ -9,7 +9,7 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-from vllm.lora.request import LoRARequest
+from vllm.lora.request import LoRARequest, _TensorLoRARequest
 
 from vllm_ascend.lora import moe_dp
 from vllm_ascend.lora.moe_dp import MoELoRACoordinator, lora_ids_to_slots, lora_slots_to_ids
@@ -83,10 +83,66 @@ def test_coordinator_binds_existing_contexts_without_wrapper_type_dependency():
     manager = ExpertAdapterManager(0)
     with patch.object(moe_dp, "get_ep_group", return_value=SimpleNamespace(cpu_group="cpu")):
         coordinator = MoELoRACoordinator.from_model(model, manager, dp_size=2)
+    assert coordinator is not None
     assert coordinator.worker_manager is manager
     assert coordinator.cpu_group == "cpu"
     assert wrapper.moe_lora_slot_ids is coordinator.slot_ids
     assert other_wrapper.moe_lora_slot_ids is coordinator.slot_ids
+
+
+@pytest.mark.parametrize("reload_first", [False, True])
+def test_local_reload_survives_request_deduplication(reload_first):
+    coordinator = MoELoRACoordinator(ExpertAdapterManager(0), [], None)
+    requests = [
+        LoRARequest("A", 11, "/a", load_inplace=reload_first),
+        LoRARequest("A", 11, "/a", load_inplace=not reload_first),
+    ]
+    with patch.object(coordinator, "_gather", side_effect=lambda value: [value]):
+        merged = coordinator._required_adapters(requests)
+    assert merged[11].load_inplace
+    assert [r.load_inplace for r in requests] == [reload_first, not reload_first]
+
+
+@pytest.mark.parametrize("name, path, is_3d", [("B", "/a", False), ("A", "/other", False), ("A", "/a", True)])
+def test_same_id_requires_matching_adapter_identity(name, path, is_3d):
+    coordinator = MoELoRACoordinator(ExpertAdapterManager(0), [], None)
+    requests = [LoRARequest("A", 11, "/a"), LoRARequest(name, 11, path, is_3d_lora_weight=is_3d)]
+    with (
+        patch.object(coordinator, "_gather", side_effect=lambda value: [value]),
+        pytest.raises(ValueError, match="Conflicting LoRA requests"),
+    ):
+        coordinator.synchronize(requests)
+
+
+def _check_request_metadata(rank, coordinator, manager):
+    tensor_request = _TensorLoRARequest("A", 11, "/a", _lora_tensors={"weight": torch.ones(2)}, _peft_config={"r": 1})
+    # One rank rejects a worker-local request while its peer has no requests.
+    # Neither rank may enter activation or send any tensor in the collective.
+    with (
+        patch.object(coordinator, "_gather", wraps=coordinator._gather) as gather,
+        patch.object(manager, "set_active_adapters", wraps=manager.set_active_adapters) as activate,
+    ):
+        with pytest.raises(NotImplementedError, match="_TensorLoRARequest"):
+            coordinator.synchronize([tensor_request] if rank == 0 else [])
+        gather.assert_called_once_with(None if rank == 0 else {})
+        activate.assert_not_called()
+
+        # Same checkpoint, different serving metadata and reload policy. Both
+        # owners must reload exactly once, then accept the original local mapping.
+        request = LoRARequest("A", 11, "/a", base_model_name="model" if rank else None, load_inplace=bool(rank))
+        coordinator.synchronize([request])
+        activate.assert_called_once()
+        (merged,) = activate.call_args.args[0]
+        assert merged.load_inplace
+        assert request.load_inplace == bool(rank)
+        with coordinator.requests_for_local_mapping({request}) as pending:
+            assert not pending
+        with (
+            pytest.raises(NotImplementedError, match="_TensorLoRARequest"),
+            coordinator.requests_for_local_mapping({tensor_request}),
+        ):
+            pytest.fail("Tensor request bypassed the local guard")
+        coordinator.finish_step()
 
 
 def _dp_worker(rank, init_method):
@@ -130,6 +186,8 @@ def _dp_worker(rank, init_method):
         torch.testing.assert_close(
             manager.expert_delta(recovered, torch.ones(2)), torch.tensor([33.0, 0.0]) * (rank + 1)
         )
+
+        _check_request_metadata(rank, coordinator, manager)
 
         # The union capacity, rather than only the local request count, matters.
         coordinator.finish_step()

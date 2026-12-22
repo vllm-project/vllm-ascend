@@ -2,7 +2,7 @@
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 
 from types import SimpleNamespace
-from unittest.mock import Mock, create_autospec, patch
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -41,8 +41,8 @@ def test_union_activation_and_local_mapping_share_upstream_lru_manager():
         patch.object(model_runner.MoELoRACoordinator, "from_model", return_value=coordinator),
     ):
         runner.load_lora_model(Mock(), config, manager.device)
-    with patch.object(coordinator, "_gather", side_effect=[[[local], [remote]], [None, None]]):
-        coordinator.synchronize({local})
+    with patch.object(coordinator, "_gather", side_effect=lambda value: [value]):
+        coordinator.synchronize({local, remote})
     with patch.object(coordinator, "_refresh_slot_ids", wraps=coordinator._refresh_slot_ids) as refresh:
         runner._set_active_loras((11,), (11, 0), {local})
         # Tower and connector bypass _set_active_loras and call the worker manager directly.
@@ -90,17 +90,21 @@ def test_real_and_idle_dp_forward_synchronize_once(dummy_run):
     runner = object.__new__(NPUModelRunner)
     coordinator = Mock(spec=model_runner.MoELoRACoordinator)
     runner._moe_lora_coordinator = coordinator
-    runner.lora_state = create_autospec(LoraState, instance=True)
-    runner.lora_state.get_activate_loras.return_value = {"adapter-a"}
+    runner.lora_state = LoraState(3)
+    runner.lora_state.add_request("request-a", 0, LoRARequest("A", 11, "/a"))
+    runner.lora_state.add_request("reload-a", 1, LoRARequest("A", 11, "/a", load_inplace=True))
+    runner.lora_state.add_request("unscheduled", 2, LoRARequest("B", 22, "/b"))
     runner.pcp_manager = None
     runner._target_uses_flashmla = False
-    scheduler_output = SimpleNamespace(num_scheduled_tokens={"request-a": 1})
+    scheduler_output = SimpleNamespace(num_scheduled_tokens={"request-a": 1, "reload-a": 1, "base": 1})
     with (
         patch.object(GPUModelRunner, "gather_batch_req_state", return_value=(None, None)),
         patch.object(model_runner.expert_offload, "prepare_batch"),
     ):
         runner.gather_batch_req_state(scheduler_output, dummy_run)
-    coordinator.synchronize.assert_called_once_with(set() if dummy_run else {"adapter-a"})
+    coordinator.synchronize.assert_called_once()
+    requests = coordinator.synchronize.call_args.args[0]
+    assert [(r.lora_int_id, r.load_inplace) for r in requests] == ([] if dummy_run else [(11, False), (11, True)])
 
 
 def test_model_loading_delegates_to_upstream_before_coordinator_binding():

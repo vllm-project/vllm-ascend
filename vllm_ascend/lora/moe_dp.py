@@ -10,18 +10,17 @@ exchanging IDs alone cannot make an absent adapter's weights available.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
-import msgspec
 import torch
 import torch.distributed as dist
 from vllm.distributed.parallel_state import get_ep_group
+from vllm.lora.request import LoRARequest, _TensorLoRARequest
 
 if TYPE_CHECKING:
     from vllm.lora.layers import LoRAMapping
-    from vllm.lora.request import LoRARequest
     from vllm.lora.worker_manager import LRUCacheWorkerLoRAManager
 
     from vllm_ascend.lora.punica_npu import PunicaWrapperNPU
@@ -39,6 +38,28 @@ def lora_ids_to_slots(adapter_ids: torch.Tensor, slot_ids: torch.Tensor | None) 
     # A fixed max_loras dimension keeps this usable during graph replay.
     matches = (adapter_ids.unsqueeze(-1) == slot_ids) & (adapter_ids.unsqueeze(-1) >= 0)
     return torch.where(matches.any(dim=-1), matches.to(torch.long).argmax(dim=-1), -1)
+
+
+_AdapterIdentity = tuple[str, int, str, bool]
+_TENSOR_REQUEST_ERROR = "Cross-DP MoE LoRA does not support worker-local _TensorLoRARequest."
+
+
+def _adapter_identity(request: LoRARequest) -> _AdapterIdentity:
+    # base_model_name describes the serving model. load_inplace is a per-step
+    # activation policy, independent of the checkpoint and its weight layout.
+    return request.lora_name, request.lora_int_id, request.lora_path, request.is_3d_lora_weight
+
+
+def _request_metadata(requests: Iterable[LoRARequest]) -> dict[_AdapterIdentity, bool] | None:
+    metadata: dict[_AdapterIdentity, bool] = {}
+    for request in requests:
+        # Worker-local tensor requests must never enter all_gather_object.
+        # Signal rejection in the same collective, even for an otherwise idle peer.
+        if isinstance(request, _TensorLoRARequest):
+            return None
+        key = _adapter_identity(request)
+        metadata[key] = metadata.get(key, False) or request.load_inplace
+    return metadata
 
 
 class MoELoRACoordinator:
@@ -93,16 +114,24 @@ class MoELoRACoordinator:
         dist.all_gather_object(values, value, group=self.cpu_group)
         return values
 
-    def _required_adapters(self, requests: set[LoRARequest]) -> dict[int, LoRARequest]:
+    def _required_adapters(self, requests: Iterable[LoRARequest]) -> dict[int, LoRARequest]:
+        gathered = self._gather(_request_metadata(requests))
+        if any(metadata is None for metadata in gathered):
+            raise NotImplementedError(_TENSOR_REQUEST_ERROR)
         by_id: dict[int, LoRARequest] = {}
-        for rank_requests in self._gather(list(requests)):
-            for request in rank_requests:
-                previous = by_id.get(request.lora_int_id)
-                # Upstream request equality checks name and ID only. Each owner
-                # needs identical checkpoint paths, reload flags and format.
-                if previous is not None and msgspec.structs.astuple(previous) != msgspec.structs.astuple(request):
-                    raise ValueError(f"Conflicting LoRA requests across MoE ranks for adapter {request.lora_int_id}.")
-                by_id[request.lora_int_id] = request
+        for metadata in gathered:
+            for identity, reload_requested in metadata.items():
+                name, adapter_id, path, is_3d = identity
+                previous = by_id.get(adapter_id)
+                if previous is not None:
+                    if _adapter_identity(previous) != identity:
+                        raise ValueError(f"Conflicting LoRA requests across MoE ranks for adapter {adapter_id}.")
+                    previous.load_inplace |= reload_requested
+                else:
+                    # Merge reloads on a fresh request without mutating the scheduler's objects.
+                    by_id[adapter_id] = LoRARequest(
+                        name, adapter_id, path, load_inplace=reload_requested, is_3d_lora_weight=is_3d
+                    )
         if len(by_id) > self.model_manager.lora_slots:
             raise ValueError(
                 f"Cross-DP MoE needs {len(by_id)} simultaneous LoRA adapters, "
@@ -112,7 +141,7 @@ class MoELoRACoordinator:
 
         return by_id
 
-    def synchronize(self, requests: set[LoRARequest]) -> None:
+    def synchronize(self, requests: Iterable[LoRARequest]) -> None:
         self._active_union = None
         by_id = self._required_adapters(requests)
         error = None
@@ -139,7 +168,9 @@ class MoELoRACoordinator:
         if self._active_union is not None:
             for request in requests:
                 active = self._active_union.get(request.lora_int_id)
-                if active is None or msgspec.structs.astuple(active) != msgspec.structs.astuple(request):
+                if isinstance(request, _TensorLoRARequest):
+                    raise NotImplementedError(_TENSOR_REQUEST_ERROR)
+                if active is None or _adapter_identity(active) != _adapter_identity(request):
                     raise ValueError(
                         f"LoRA request {request.lora_int_id} does not match the synchronized MoE adapters."
                     )

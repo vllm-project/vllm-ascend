@@ -998,8 +998,16 @@ class NPUModelRunner(GPUModelRunner):
         if coordinator is not None:
             # Unlike _set_active_loras, this hook runs once on both real and
             # idle DP forwards. No collective belongs in cached metadata updates.
+            # LoRARequest equality only uses name and ID. Keep duplicates until
+            # the coordinator has checked paths and merged every reload flag.
             requests = (
-                set() if dummy_run else self.lora_state.get_activate_loras(list(scheduler_output.num_scheduled_tokens))
+                []
+                if dummy_run
+                else [
+                    request
+                    for req_id in scheduler_output.num_scheduled_tokens
+                    if (request := self.lora_state.lora_requests.get(req_id)) is not None
+                ]
             )
             coordinator.synchronize(requests)
         if self.pcp_manager is not None:
