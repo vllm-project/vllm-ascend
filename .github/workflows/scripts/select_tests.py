@@ -128,6 +128,7 @@ _A3_560T_LABEL_MAP = {
 # Operator tests stay on the generic A3 2-card pool. They do not need the
 # 560T machines used by accuracy runs, and a full-suite run must not move them.
 _A3_OPS_PARTITION = "a3-2-ops"
+_A5_OPS_PARTITION = "a5-1"
 _OPS_TEST_PREFIX = "tests/e2e/pull_request/two_card/ops/"
 # Used only if the operator partition is given more than one group. The
 # configured count is 1, so scheduling does not split these files. The run
@@ -380,6 +381,36 @@ def _route_explicit_test_target(
         f"Warning: Skipping unrecognized test path: {target}",
         file=sys.stderr,
     )
+
+
+def _is_ops_target(target: str) -> bool:
+    path = _as_posix_path(_pytest_node_file_path(target)).rstrip("/")
+    prefix = _OPS_TEST_PREFIX.rstrip("/")
+    return path == prefix or path.startswith(_OPS_TEST_PREFIX)
+
+
+def _mirror_ops_tests_to_a5(groups: dict[PartitionKey, list[str]]) -> None:
+    """Also schedule selected ``two_card/ops`` tests on the A5 single-card runner.
+
+    The directory route still sends these files to ``a3-2-ops``. This copy is
+    applied after skip filtering and dedup so the A5 group keeps the same
+    targets without being collapsed by the global dedup pass.
+    """
+    mirrored: list[str] = []
+    seen: set[str] = set()
+    for tests in groups.values():
+        for target in tests:
+            if not _is_ops_target(target):
+                continue
+            normalized = _as_posix_path(target)
+            if normalized in seen:
+                continue
+            mirrored.append(target)
+            seen.add(normalized)
+    if not mirrored:
+        return
+    existing = {_as_posix_path(target) for target in groups.get(_A5_OPS_PARTITION, [])}
+    groups[_A5_OPS_PARTITION].extend(target for target in mirrored if _as_posix_path(target) not in existing)
 
 
 def _dedup_groups(groups: dict[PartitionKey, list[str]]) -> None:
@@ -978,6 +1009,10 @@ def main():
             )
         except ValueError as exc:
             parser.error(str(exc))
+    else:
+        # An override already places every non-CPU test on one runner.
+        # Mirroring again would run the same operator files twice there.
+        _mirror_ops_tests_to_a5(all_groups)
 
     test_groups = _resolve_to_runners(all_groups, runners, partition_config, estimated_times)
 

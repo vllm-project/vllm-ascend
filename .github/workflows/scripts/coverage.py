@@ -120,6 +120,11 @@ for p in all_expanded_files:
                 actual_runner_keys.add(rk)
             break
 
+# Selected two_card/ops files are also copied onto the A5 single-card
+# partition by select_tests.py. That partition is not a runner_mapping target.
+if ops_files and "a5-1" in _part:
+    actual_runner_keys.add("a5-1")
+
 for key in sorted(actual_runner_keys - _part.keys()):
     part_errors.append(f"Referenced partition {key!r}: missing configuration")
 

@@ -77,7 +77,7 @@ The rules live in the `runner_mapping` section of `configs/test_config.yaml`. Th
 | Test path | Partition | Hardware |
 | --- | --- | --- |
 | `tests/e2e/pull_request/one_card/` | `a2-1` | A2, one card |
-| `tests/e2e/pull_request/two_card/ops/` | `a3-2-ops` | Generic A3, two cards |
+| `tests/e2e/pull_request/two_card/ops/` | `a3-2-ops` and `a5-1` | Generic A3, two cards, and A5, one card |
 | `tests/e2e/pull_request/two_card/` | `a3-2` | A3, two cards |
 | `tests/e2e/pull_request/four_card/` | `a3-4` | A3, four cards |
 | A pinned A5 test | `a5-4` | A5, four cards |
@@ -92,7 +92,7 @@ The rules live in the `runner_mapping` section of `configs/test_config.yaml`. Th
 
 The `partition` section of the same file maps each partition to the exact runner label and says how many balanced groups it is split into.
 
-`a3-2-ops` keeps single-card operator tests together in one group. For device runs without coverage, the runner distributes the selected tests across both cards and runs one pytest process per card. When partitioning by time, the selector uses the per-file value from `estimated_times.yaml` first (also for `::nodeid` selections) and falls back to 45 seconds for operator files without an estimate. New PR E2E files still need an estimated-time entry.
+`a3-2-ops` keeps single-card operator tests together in one group. For device runs without coverage, the runner distributes the selected tests across both cards and runs one pytest process per card. The same selected files are also scheduled on `a5-1`, the single-card A5 runner `linux-a5-1`, and run there as one pytest batch. When partitioning by time, the selector uses the per-file value from `estimated_times.yaml` first (also for `::nodeid` selections) and falls back to 45 seconds for operator files without an estimate. New PR E2E files still need an estimated-time entry.
 
 `tests/e2e/pull_request/eight_card/` holds no test files and has no routing rule. A test placed there is not selected. With `/ci e2e` it is skipped with a warning, and the run fails with `No valid test paths matched` when nothing else is left. Do not place a test there.
 

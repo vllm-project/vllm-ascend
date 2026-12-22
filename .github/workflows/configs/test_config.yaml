@@ -37,6 +37,8 @@
 # split by estimated time.
 # ``select_tests.py`` keeps that partition on ``linux-aarch64-a3-2`` when a
 # full-suite or accuracy run remaps other A3 labels onto 800i.
+# The same selected operator files are also copied onto ``a5-1``
+# (``linux-a5-1``) so they run once on a single Ascend 950 card.
 
 # === Curated Test Suites ===
 # Named test lists selected via ``select_tests.py --curated <name>``.
@@ -224,6 +226,10 @@ runner_mapping:
 # Maps logical test buckets to exact labels from runner_label.json and controls
 # how many load-balanced groups are created for each bucket.
 partition:
+  a5-1:
+    # Single-card A5 runner for the mirrored two_card/ops operator suite.
+    runner_label: linux-a5-1
+    count: 1
   a5-4:
     runner_label: linux-a5-4
     count: 1
