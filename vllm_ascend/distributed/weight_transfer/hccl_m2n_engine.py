@@ -740,8 +740,10 @@ class HCCLM2NWeightTransferEngine(M2NWeightTransferEngine):
             # must end on a batch boundary to preserve HCCL message sizes.
             stop = start + len(requested_indices)
             if session.packed_buffer_size_bytes and start < stop < len(self._metas):
-                batches = session.batches if session.plan_agreed else plan_packed_batches(
-                    self._metas, session.packed_buffer_size_bytes
+                batches = (
+                    session.batches
+                    if session.plan_agreed
+                    else plan_packed_batches(self._metas, session.packed_buffer_size_bytes)
                 )
                 if any(batch.start < stop < batch.stop for batch in batches):
                     raise ValueError("hccl_m2n receive range splits a packed batch")
