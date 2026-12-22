@@ -12,14 +12,15 @@ from tests.e2e.common.cp_test_utils import (
 from tests.ut.base import TestBase
 
 
-def _scheduler_stats(prefill, decode, start=0, graph=None):
+def _record_step(stats, prefill, decode, *, start=0, mode="NONE", padding=0, **flags):
     step = SimpleNamespace(
         num_ctx_requests=int(prefill > 0),
         num_ctx_tokens=prefill,
         num_generation_tokens=decode,
         scheduled_workload=SimpleNamespace(sum_prefill_kv_tokens=start),
     )
-    return SimpleNamespace(iteration_records=[step], cudagraph_stats=graph)
+    graph = SimpleNamespace(runtime_mode=mode, num_unpadded_tokens=prefill + decode, num_paddings=padding, **flags)
+    stats.record(SimpleNamespace(iteration_records=[step], cudagraph_stats=graph), None)
 
 
 class TestCPTestUtils(TestBase):
@@ -47,46 +48,39 @@ class TestCPTestUtils(TestBase):
         generate = runner.generate_greedy_logprobs
         prompts = ["A", "B"]
         goldens = [("A x", "B y"), ("A z", "B w")]
-        generate.return_value = [([1], " z", None), ([2], " w ", None)]
-        reference = check_cp_accuracy(runner, prompts=prompts, max_tokens=16, expected="capture")
-        self.assertEqual(reference, goldens[1])
-        check_cp_accuracy(runner, prompts=prompts, max_tokens=16, expected=goldens)
-        check_cp_accuracy(runner, prompts=prompts, max_tokens=16, expected=[reference])
+        z, w = ([1], " z", None), ([2], " w ", None)
+        generate.return_value = [z, w]
+        cold = check_cp_accuracy(runner, prompts=prompts, max_tokens=16, expected=goldens)
+        self.assertEqual(cold, goldens[1])
+        check_cp_accuracy(runner, prompts=prompts, max_tokens=16, expected=[cold])
 
-        for first, second in [(" x", " w"), (" w", " z"), ("  z", " w")]:
-            with self.subTest(first=first, second=second), self.assertRaises(AssertionError):
-                generate.return_value = [([1], first, None), ([2], second, None)]
+        for outputs in ([], [z], [z, w, w]):
+            with self.subTest(outputs=outputs), self.assertRaises(ValueError):
+                generate.return_value = outputs
                 check_cp_accuracy(runner, prompts=prompts, max_tokens=16, expected=goldens)
-
-    def test_capture_requires_one_nonempty_generation_per_prompt(self):
-        runner = Mock()
-        token = ([1], "x", None)
-        for outputs, error in [
-            ([], ValueError),
-            ([token, token], ValueError),
-            ([([], "", None)], AssertionError),
-            ([([2], "", None)], AssertionError),
+        for outputs, reason in [
+            ([([], " z", None), w], "No tokens"),
+            ([([1], "", None), w], "Empty completion"),
+            ([([1], " x", None), w], "Expected one of"),
+            ([w, z], "Expected one of"),
+            ([([1], "  z", None), w], "Expected one of"),
         ]:
-            with self.subTest(outputs=outputs), self.assertRaises(error):
-                runner.generate_greedy_logprobs.return_value = outputs
-                check_cp_accuracy(runner, prompts=["A"], max_tokens=16, expected="capture")
+            with self.subTest(outputs=outputs), self.assertRaisesRegex(AssertionError, reason):
+                generate.return_value = outputs
+                check_cp_accuracy(runner, prompts=prompts, max_tokens=16, expected=goldens)
 
     def test_mixed_step_and_padded_decode_are_independent(self):
         stats = _CPSchedulingStats(max_short=64, long_tokens=2085)
 
-        def record(prefill, decode, mode, padding, start=0):
-            graph = SimpleNamespace(runtime_mode=mode, num_unpadded_tokens=3, num_paddings=padding)
-            stats.record(_scheduler_stats(prefill, decode, start, graph), None)
-
-        record(512, 0, "PIECEWISE", 1)
-        record(0, 3, "FULL", 0)
-        record(64, 1, "NONE", 0)
-        record(37, 2, "NONE", 0, start=2048)
+        _record_step(stats, 3, 0, mode="PIECEWISE", padding=1)
+        _record_step(stats, 0, 3, mode="FULL")
+        _record_step(stats, 64, 1)
+        _record_step(stats, 37, 2, start=2048)
         self.assertTrue(stats.piecewise)
         self.assertFalse(stats.mixed)
         self.assertFalse(stats.padded_decode)
-        record(510, 2, "NONE", 0)
-        record(0, 3, "FULL", 1)
+        _record_step(stats, 510, 2)
+        _record_step(stats, 0, 3, mode="FULL", padding=1)
         self.assertTrue(stats.mixed)
         self.assertTrue(stats.padded_decode)
 
@@ -94,39 +88,31 @@ class TestCPTestUtils(TestBase):
         stats = _CPSchedulingStats(max_short=64, long_tokens=2085, decode_query_len=4)
         for tokens, is_decode, expected in [(3, True, False), (12, False, False), (12, True, True)]:
             with self.subTest(tokens=tokens, is_decode=is_decode):
-                graph = SimpleNamespace(
-                    runtime_mode="FULL", num_unpadded_tokens=tokens, num_paddings=4, is_decode=is_decode
-                )
-                stats.record(_scheduler_stats(0, tokens, graph=graph), None)
+                _record_step(stats, 0, tokens, mode="FULL", padding=4, is_decode=is_decode)
                 self.assertEqual(stats.padded_decode, expected)
 
-    def test_boundary_batch_cannot_supply_missing_mixed_step(self):
+    def test_missing_mixed_step_stops_before_boundary_batch(self):
         runner = self._workload_runner()
         loggers = runner.model.llm_engine.logger_manager.stat_loggers = []
 
         def generate(inputs, sampling, **kwargs):
-            # Only the boundary batch mixes prefill and decode.
-            mixed = len(inputs[0]["prompt_token_ids"]) == 511
-            for logger in loggers:
-                logger.record(_scheduler_stats(510, 2 if mixed else 0), None)
+            self.assertTrue(loggers)
+            self.assertEqual([len(p["prompt_token_ids"]) for p in inputs], [23, 64, 2085])
+            output = SimpleNamespace(token_ids=[1] * sampling.max_tokens)
             return [
-                SimpleNamespace(
-                    prompt_token_ids=p["prompt_token_ids"],
-                    num_cached_tokens=0,
-                    outputs=[SimpleNamespace(token_ids=[1] * sampling.max_tokens)],
-                )
+                SimpleNamespace(prompt_token_ids=p["prompt_token_ids"], num_cached_tokens=0, outputs=[output])
                 for p in inputs
             ]
 
         runner.model.generate.side_effect = generate
         with self.assertRaisesRegex(AssertionError, "No iteration"):
             check_cp_scheduling_and_cache(runner, virtual_block_size=512, use_pool=False, piecewise=False)
+        runner.model.generate.assert_called_once()
         self.assertFalse(loggers)
 
     def test_short_cache_tails_use_independent_cold_references(self):
         runner = self._workload_runner()
         workload = _CPWorkload(runner, virtual_block_size=512)
-        self.assertEqual([len(p) for p in (workload.short, workload.medium, workload.long)], [23, 64, 2085])
         self.assertNotEqual(workload.long[:512], workload.unrelated[:512])
         cache = set()
         observed = []
