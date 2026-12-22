@@ -1359,8 +1359,8 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         self._prepare_cache_lengths(common, req, **kwargs)
         self._build_cache_slots(common, req, **kwargs)
         self._prepare_rope(common, req, **kwargs)
-        max_ori_seq_len = self._prepare_query_inputs(common, req, **kwargs)
-        if self._build_query_metadata:
+        if self._build_query_metadata and build_query:
+            max_ori_seq_len = self._prepare_query_inputs(common, req, **kwargs)
             AscendDSAV41AttentionMetadataBuilder._build_smla_metadata(
                 self, common, req, max_ori_seq_len=max_ori_seq_len, **kwargs
             )

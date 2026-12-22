@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from types import SimpleNamespace
-from typing import Any
 from unittest.mock import Mock
 
 import numpy as np
@@ -203,19 +202,19 @@ def test_floor_only_preserves_padding_phase_and_cut_visibility(state, monkeypatc
     _enable_dp(state, monkeypatch, peer_flags=1, peer_tokens=2)
     state.layers.first_swa_prefix, state.config.model_config = "cut.swa", SimpleNamespace(max_model_len=1024)
     monkeypatch.setattr(replay_mod, "get_cos_and_sin_dsa", lambda pos, use_cache=False: (pos, pos))
-    seen: dict[str, Any] = {}
 
-    def entry(tag):
+    def entry():
         builder = Mock(spec=AscendDSAV41SWAMetadataBuilder)
         builder.kv_cache_spec = Mock(spec=AscendSlidingWindowMLASpec)
-        builder.build.side_effect = lambda _i, common, **kw: seen.setdefault(tag, (common, kw["replay_start"]))
+        builder.build.side_effect = lambda _i, common, **kw: (common, kw["replay_start"])
         builder.take_device_metadata_tasks.return_value = []
         return 0, ["cut.swa", "dec.swa"], builder
 
-    state.builders, state.first_swa_builder = [entry("dec")], entry("cut")
+    state.builders, state.first_swa_builder = [entry()], entry()
     monkeypatch.setattr(state, "_build_metadata", replay_mod.DecoderReplayState._build_metadata.__get__(state))
     state.prepare(_chunk(q, seq, 500, runs_as_decode=runs_as_decode, padded=padded), CUDAGraphMode.NONE)
-    (dec, dec_start), (_, cut_start) = seen["dec"], seen["cut"]
+    dec, dec_start = state.metadata["dec.swa"]
+    _, cut_start = state.metadata["cut.swa"]
     assert not state.layers.skip_decoder and state.layers.rows is None and state.layers.context_factory is not None
     assert (dec_start.tolist(), cut_start.tolist(), dec.is_prefilling.tolist()) == (
         [244],

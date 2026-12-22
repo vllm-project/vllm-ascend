@@ -9,6 +9,7 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from vllm.v1.worker.utils import AttentionGroup
 
 from tests.ut.attention.test_dsa_v41_cp import LAYER, PREFIXES, _batch, _build_planes
 from tests.ut.attention.test_dsa_v41_cp import builders as pcp_builders
@@ -16,6 +17,7 @@ from vllm_ascend.attention import dsa_v41
 from vllm_ascend.attention.context_parallel import dsa_cp, dsa_v41_cp
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.models.deepseek_v41.replay_attn import ReplayAttnMetadata
+from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
 
 builders = pcp_builders
 
@@ -32,14 +34,41 @@ class TestRoleMetadata:
 
     @pytest.mark.parametrize("specialized", [False, True])
     def test_replay_start_only_reaches_swa_builders(self, builders, specialized):
-        replay = ReplayAttnMetadata(torch.tensor([16, 0, 32], dtype=torch.int32))
-        for group, (kind, builder) in enumerate(builders(specialized=specialized).items()):
-            assert replay.get_extra_common_attn_kwargs(group, 2) == {}
-            extra = replay.get_extra_attn_kwargs(builder, 2)
-            if kind == "swa":
-                assert extra["replay_start"].tolist() == [16, 0]
-            else:
-                assert extra == {}
+        def capture(common_prefix_len, common_attn_metadata, **kwargs):
+            assert not hasattr(common_attn_metadata, "replay_start")
+            return kwargs
+
+        owners = builders(specialized=specialized)
+        owners["other"] = SimpleNamespace(kv_cache_spec=owners["swa"].kv_cache_spec)
+        groups = []
+        for i, (kind, owner) in enumerate(owners.items()):
+            owner.build = capture
+            group = AttentionGroup(
+                dsa_v41.DeepseekV41CacheBackend, [kind], owner.kv_cache_spec, i, metadata_builders=[owner]
+            )
+            groups.append([group])
+
+        offsets = torch.tensor([0, 1, 2], dtype=torch.int32)
+        starts = torch.tensor([16, 0, 32], dtype=torch.int32)
+        result = build_attn_metadata(
+            attn_groups=groups,
+            num_reqs=2,
+            num_tokens=2,
+            query_start_loc_gpu=offsets,
+            query_start_loc_cpu=offsets,
+            max_query_len=1,
+            seq_lens=torch.tensor([17, 1], dtype=torch.int32),
+            max_seq_len=17,
+            block_tables=(torch.zeros((2, 3), dtype=torch.int32),) * len(groups),
+            slot_mappings=torch.zeros((len(groups), 2), dtype=torch.int64),
+            kv_cache_config=SimpleNamespace(kv_cache_groups=[None] * len(groups), global_kv_cache_groups=()),
+            model_specific_attn_metadata=ReplayAttnMetadata(starts),
+        )
+
+        assert result["swa"]["replay_start"].tolist() == [16, 0]
+        assert result["swa"]["v41_smla_override"] is False
+        for kind in owners.keys() - {"swa"}:
+            assert "replay_start" not in result[kind]
 
     @pytest.mark.parametrize("scenario", ["prefill", "mixed", "decode", "dummy"])
     @pytest.mark.parametrize("ratio", [1, 2])

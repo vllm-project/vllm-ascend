@@ -1690,36 +1690,21 @@ def _swa_builder(runtime, window=REPLAY_WINDOW):
     return AscendDSAV41MetadataBuilder(spec, [], runtime, torch.device("cpu"))
 
 
-def _expected_lens(window: int, replay_start: int, positions) -> list[int]:
-    """Upstream's row, as a count: ``position - max(position - window + 1, replay_start) + 1``."""
-    return [p - max(p - window + 1, replay_start, 0) + 1 for p in positions]
-
-
-def _built_lens(metadata) -> list[int]:
-    return metadata.ori_topk_length[:, 0].tolist()
-
-
-def test_a_replayed_window_is_floored_at_the_replay_start(runtime):
-    """The floor is the whole point: below ``replay_start`` the sliding-window
-    group holds nothing, so no count may cover it."""
+def test_only_the_request_that_replays_is_floored(runtime):
+    """One request rebuilds its window while the other keeps its full history."""
     builder = _swa_builder(runtime)
     query_len = REPLAY_SEQ_LEN - REPLAY_START
-    common = _replay_common(query_lens=[query_len], seq_lens=[REPLAY_SEQ_LEN])
+    common = _replay_common(query_lens=[query_len, 5], seq_lens=[REPLAY_SEQ_LEN, 20])
+    starts = torch.tensor([REPLAY_START, 0], dtype=torch.int32)
 
-    metadata = builder.build(0, common, replay_start=torch.tensor([REPLAY_START], dtype=torch.int32))
+    metadata = builder.build(0, common, replay_start=starts)
+
+    # Positions 64..99 grow from one visible key to a full window, then stay there.
+    lengths = metadata.ori_topk_length[:, 0].tolist()
+    assert lengths[:REPLAY_WINDOW] == list(range(1, REPLAY_WINDOW + 1))
+    assert lengths[REPLAY_WINDOW:query_len] == [REPLAY_WINDOW] * (query_len - REPLAY_WINDOW)
+    assert lengths[query_len:] == [16, 17, 18, 19, 20]
     assert metadata.replay_block_table is None
-
-    positions = range(REPLAY_START, REPLAY_SEQ_LEN)
-    assert _built_lens(metadata) == _expected_lens(REPLAY_WINDOW, REPLAY_START, positions)
-    # The first replayed token sees itself and nothing else: the rest of the
-    # window it would have asked for is below the replay start.
-    assert _built_lens(metadata)[0] == 1
-    # Rows stay floored while the query is inside the window it is rebuilding,
-    # and are the full window once it has run past it.
-    assert _built_lens(metadata)[REPLAY_WINDOW - 1] == REPLAY_WINDOW
-    assert _built_lens(metadata)[REPLAY_WINDOW] == REPLAY_WINDOW
-    # The band is still what bounds the window from above, and nothing else
-    # about the call changed.
     assert metadata.ori_mask_mode == 4
     assert metadata.ori_win_left == REPLAY_WINDOW - 1
     assert metadata.ori_sparse_indices is None
@@ -1736,38 +1721,23 @@ def test_a_window_that_drifts_between_the_spec_and_the_config_is_rejected(runtim
         AscendDSAV41MetadataBuilder(builder.kv_cache_spec, [], runtime, torch.device("cpu"))
 
 
-def test_only_the_request_that_replays_is_floored(runtime):
-    """A replay step is one step of a batch: the requests that are not replaying
-    have a lower bound of zero, and their count is the one the operator's own
-    band would have produced."""
-    builder = _swa_builder(runtime)
-    common = _replay_common(
-        query_lens=[REPLAY_SEQ_LEN - REPLAY_START, 5],
-        seq_lens=[REPLAY_SEQ_LEN, 20],
-    )
-
-    metadata = builder.build(0, common, replay_start=torch.tensor([REPLAY_START, 0], dtype=torch.int32))
-
-    lens = _built_lens(metadata)
-    assert lens[: REPLAY_SEQ_LEN - REPLAY_START] == _expected_lens(
-        REPLAY_WINDOW, REPLAY_START, range(REPLAY_START, REPLAY_SEQ_LEN)
-    )
-    assert lens[REPLAY_SEQ_LEN - REPLAY_START :] == _expected_lens(REPLAY_WINDOW, 0, range(15, 20))
-
-
 def test_decoder_replay_start_rebases_kv_without_clamping_visibility(runtime):
     builder = _swa_builder(runtime)
-    common = _replay_common(query_lens=[4], seq_lens=[REPLAY_SEQ_LEN])
+    # Cross a 128-token block boundary with nonconsecutive physical block IDs.
+    common = _replay_common(query_lens=[4], seq_lens=[130]).replace(
+        block_table_tensor=torch.tensor([[7, 3]], dtype=torch.int32)
+    )
     metadata = builder.build(
         0,
         common,
-        decoder_replay_start=torch.tensor([REPLAY_START], dtype=torch.int32),
+        decoder_replay_start=torch.tensor([126], dtype=torch.int32),
         replay_seq_lens=common.seq_lens,
-        replay_max_seq_len=REPLAY_SEQ_LEN - REPLAY_START,
+        replay_max_seq_len=4,
     )
-    assert metadata.replay_seq_lens.tolist() == [REPLAY_SEQ_LEN - REPLAY_START]
+    assert metadata.replay_seq_lens.tolist() == [4]
     assert metadata.replay_block_table.tolist() == [[0]]
-    assert metadata.replay_cache_offsets[0, :4].tolist() == list(range(REPLAY_START, REPLAY_START + 4))
+    assert metadata.replay_cache_blocks[0, :4].tolist() == [7, 7, 3, 3]
+    assert metadata.replay_cache_offsets[0, :4].tolist() == [126, 127, 0, 1]
     assert metadata.ori_topk_length is None
 
 
@@ -1792,7 +1762,7 @@ def test_an_all_zero_replay_start_reproduces_the_band(runtime):
 
     metadata = builder.build(0, common, replay_start=torch.zeros(1, dtype=torch.int32))
 
-    assert _built_lens(metadata) == _expected_lens(REPLAY_WINDOW, 0, range(REPLAY_SEQ_LEN - 6, REPLAY_SEQ_LEN))
+    assert metadata.ori_topk_length[:, 0].tolist() == [REPLAY_WINDOW] * 6
 
 
 def test_only_the_sliding_window_group_carries_the_length(runtime):
