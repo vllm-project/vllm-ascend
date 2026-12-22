@@ -243,29 +243,29 @@ def test_lifecycle_admission_watermark_and_run(monkeypatch):
     assert b1.can_run(layer1, hidden, _make_kda_verify_metadata(commit_watermark=torch.tensor([1.0]))) is False
     assert b1.can_run(layer1, hidden, _make_metadata(num_prefills=1)) is False
     assert b1.can_run(layer1, hidden, _make_metadata(num_decodes=1)) is False
-    assert b1.can_run(layer1, torch.randn((257, 7168), dtype=torch.bfloat16), meta_eager) is False
-    # Verify high-concurrency admission up to B=32, C=256 (e.g. MTP5 B=24/32 -> C=144/192, MTP7 B=32 -> C=256).
-    meta_b32 = SimpleNamespace(
+    assert b1.can_run(layer1, torch.randn((641, 7168), dtype=torch.bfloat16), meta_eager) is False
+    # Verify high-concurrency admission up to B=80, C=640 (e.g. MTP5 B=80 -> C=480, MTP7 B=80 -> C=640).
+    meta_b80 = SimpleNamespace(
         kda_verify=SimpleNamespace(
-            query_start_loc=torch.arange(0, 33 * 6, 6, dtype=torch.int32),
-            cache_indices=torch.arange(1, 33, dtype=torch.int32),
-            num_accepted_tokens=torch.ones((32,), dtype=torch.int32),
-            record_rows=torch.arange(32, dtype=torch.int32),
-            pending=torch.zeros((32,), dtype=torch.int32),
+            query_start_loc=torch.arange(0, 81 * 6, 6, dtype=torch.int32),
+            cache_indices=torch.arange(1, 81, dtype=torch.int32),
+            num_accepted_tokens=torch.ones((80,), dtype=torch.int32),
+            record_rows=torch.arange(80, dtype=torch.int32),
+            pending=torch.zeros((80,), dtype=torch.int32),
         )
     )
-    meta_b33 = SimpleNamespace(
+    meta_b81 = SimpleNamespace(
         kda_verify=SimpleNamespace(
-            query_start_loc=torch.arange(0, 34 * 6, 6, dtype=torch.int32),
-            cache_indices=torch.arange(1, 34, dtype=torch.int32),
-            num_accepted_tokens=torch.ones((33,), dtype=torch.int32),
-            record_rows=torch.arange(33, dtype=torch.int32),
-            pending=torch.zeros((33,), dtype=torch.int32),
+            query_start_loc=torch.arange(0, 82 * 6, 6, dtype=torch.int32),
+            cache_indices=torch.arange(1, 82, dtype=torch.int32),
+            num_accepted_tokens=torch.ones((81,), dtype=torch.int32),
+            record_rows=torch.arange(81, dtype=torch.int32),
+            pending=torch.zeros((81,), dtype=torch.int32),
         )
     )
-    assert b1.can_run(layer1, torch.randn((192, 7168), dtype=torch.bfloat16), meta_b32) is True
-    assert b1.can_run(layer1, torch.randn((256, 7168), dtype=torch.bfloat16), meta_b32) is True
-    assert b1.can_run(layer1, torch.randn((198, 7168), dtype=torch.bfloat16), meta_b33) is False
+    assert b1.can_run(layer1, torch.randn((480, 7168), dtype=torch.bfloat16), meta_b80) is True
+    assert b1.can_run(layer1, torch.randn((640, 7168), dtype=torch.bfloat16), meta_b80) is True
+    assert b1.can_run(layer1, torch.randn((486, 7168), dtype=torch.bfloat16), meta_b81) is False
     assert b1.can_run(_make_fake_layer(checkpoint_dtype=torch.bfloat16), hidden, meta_eager) is False
     assert b1.can_run(_make_fake_layer(verify_dtype=torch.bfloat16), hidden, meta_eager) is False
 
