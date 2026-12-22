@@ -48,10 +48,17 @@ groups beat many fragmented reviewers that repeatedly read the same core files.
 reload changes outside the registered paths, including model and
 quantization code. Look for `reload_weights`, `restore_weights_for_rl_loading`,
 `validate_weight_reload` or changes to `process_weights_after_loading`
-and `refill_derived` that affect repeated loads. For an RL weight update
-or its tests, include the relevant rules from `L2/rl/checklist.md` even
-if no worker or transfer file changed. A shared path or a cold-start
-conversion alone is insufficient.
+and `refill_derived` that affect repeated loads. Include changes to
+`replace_parameter`, processed flags, preserved parameters or sleep
+backups reached on reload.
+Assign the relevant rules from `L2/rl/checklist.md` even for test-only
+changes. A shared path or a cold-start conversion alone is insufficient.
+
+For complex RL changes split under rule 4, group checks by the evidence
+they need. Keep reload hooks with their first readers and sleep state,
+transfer sessions with both ends of the protocol, and E2E cases with
+their sources, runners and references. Share changed paths across groups
+as needed. Keep compact changes together under rule 1.
 
 **Mandatory checklist pairing for speculative decoding and ReplaySSM.**
 For each path under review matching `speculative-decoding` or `replay-ssm`,
