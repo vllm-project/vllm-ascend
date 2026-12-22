@@ -280,7 +280,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         if is_step5_kv_cache_spec(specs):
             groups = get_step5_kv_cache_groups(vllm_config, specs, default_groups)
         elif vllm_config.model_config.hf_config.model_type == "kimi_k31":
-            groups = paired_sfa_cache_groups(vllm_config, specs, layer_configs=configs)
+            return paired_sfa_cache_groups(vllm_config, configs)
         elif any(is_glm5_next_cache_spec(spec) for spec in specs.values()):
             groups = get_glm5_next_kv_cache_groups(vllm_config, specs)
         else:
@@ -290,7 +290,9 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
                 if mixed_specs is not None and len(mixed_specs) >= 2:
                     groups = _get_kv_cache_groups_uniform_groups(mixed_specs)
                 else:
-                    groups = _get_kimi_k3_dspark_mixed_kv_cache_groups(specs, layer_configs=configs)
+                    native_groups = _get_kimi_k3_dspark_mixed_kv_cache_groups(configs)
+                    if native_groups is not None:
+                        return native_groups
         if groups is None:
             return super().get_kv_cache_groups(vllm_config, configs)
         return [
@@ -331,7 +333,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             if is_deepseek_v41_cache(kv_cache_groups):
                 config = place_deepseek_v41_cache(vllm_config, kv_cache_groups, num_blocks)
             elif vllm_config.model_config.hf_config.model_type == "kimi_k31":
-                config = paired_sfa_cache_config(vllm_config, legacy_groups, num_blocks)
+                config = paired_sfa_cache_config(vllm_config, kv_cache_groups, num_blocks)
             elif _get_glm5_next_cache_layout(legacy_groups) is not None:
                 config = get_glm5_next_kv_cache_config(vllm_config, legacy_groups, num_blocks)
             elif is_step5_groups(legacy_groups):
@@ -392,12 +394,12 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         if get_shared_backing_layers(kv_cache_groups):
             return _upstream_pool_bytes_per_block(vllm_config, kv_cache_groups[:1])
         native_groups = kv_cache_groups
-        kv_cache_groups = [legacy_group_view(group) for group in kv_cache_groups]
         if vllm_config.model_config.hf_config.model_type == "kimi_k31":
-            return paired_sfa_pool_bytes(kv_cache_groups)
+            return paired_sfa_pool_bytes(native_groups)
         qwen_bytes = get_qwen4_exp_pool_bytes_per_block(native_groups)
         if qwen_bytes is not None:
             return qwen_bytes
+        kv_cache_groups = [legacy_group_view(group) for group in kv_cache_groups]
         if is_step5_groups(kv_cache_groups):
             return get_step5_pool_bytes_per_block(kv_cache_groups)
         if (pools := _get_native_replicated_draft_pools(native_groups)) is not None:
@@ -600,8 +602,6 @@ def get_ascend_kv_cache_config_from_groups(
         kv_cache_config = DefaultKVCacheConfigBuilder().get_kv_cache_config_from_groups(
             vllm_config, kv_cache_groups, num_blocks
         )
-    elif vllm_config.model_config.hf_config.model_type == "kimi_k31":
-        kv_cache_config = paired_sfa_cache_config(vllm_config, kv_cache_groups, num_blocks)
     elif is_step5_groups(kv_cache_groups):
         kv_cache_config = get_step5_kv_cache_config_from_groups(vllm_config, kv_cache_groups, num_blocks)
     elif is_qwen4_exp_kv_cache_groups(kv_cache_groups):
