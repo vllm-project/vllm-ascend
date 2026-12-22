@@ -276,12 +276,17 @@ def evaluate_path_filters(changed_files: list[str]) -> dict[str, bool]:
     return results
 
 
+def _is_ascii_digits(part: str) -> bool:
+    """Match [0-9]+ with ASCII digits only (str.isdigit accepts Unicode digits)."""
+    return bool(part) and all(c in "0123456789" for c in part)
+
+
 def _is_patch_with_optional_rc(part: str) -> bool:
     """Match [0-9]+ optionally followed by a PEP 440 rcN pre-release (0, 0rc0)."""
-    if part.isdigit():
+    if _is_ascii_digits(part):
         return True
     base, sep, rc = part.partition("rc")
-    return bool(sep) and base.isdigit() and rc.isdigit()
+    return bool(sep) and _is_ascii_digits(base) and _is_ascii_digits(rc)
 
 
 def is_valid_release_tag(value: str) -> bool:
@@ -302,7 +307,7 @@ def is_valid_release_tag(value: str) -> bool:
     parts = rest[:sep_idx].split(".")
     if len(parts) < 3:
         return False
-    return parts[0].isdigit() and parts[1].isdigit() and _is_patch_with_optional_rc(parts[2])
+    return _is_ascii_digits(parts[0]) and _is_ascii_digits(parts[1]) and _is_patch_with_optional_rc(parts[2])
 
 
 def is_valid_commit_sha(value: str) -> bool:

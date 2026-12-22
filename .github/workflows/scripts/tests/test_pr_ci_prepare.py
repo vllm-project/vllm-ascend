@@ -113,7 +113,18 @@ class TestPrCiPrepare(unittest.TestCase):
         for tag in ("v0.35.0", "v0.36.0rc0", "v0.39.0rc1", "v1.0.0rc12"):
             with self.subTest(tag=tag):
                 self.assertTrue(prep.is_valid_release_tag(tag), tag)
-        for bad in ("0.19.0", "v1.2", "v1.2.x", "v0.36.0rc", "v0.36.0rcx", "", "vv0.36.0"):
+        for bad in (
+            "0.19.0",
+            "v1.2",
+            "v1.2.x",
+            "v0.36.0rc",
+            "v0.36.0rcx",
+            "",
+            "vv0.36.0",
+            "v\u0660.36.0",
+            "v0.36.0\u00b2",
+            "v0.36.0rc\u0660",
+        ):
             with self.subTest(bad=bad):
                 self.assertFalse(prep.is_valid_release_tag(bad), bad)
 
