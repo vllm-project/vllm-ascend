@@ -1,0 +1,97 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 Huawei Technologies Co., Ltd.
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from vllm_ascend.models.qwen4_exp.c8_formats import QSAKVCacheFormat
+from vllm_ascend.worker.v2.spec_decode import _UPSTREAM_TO_ASCEND_SPECULATOR
+from vllm_ascend.worker.v2.spec_decode.dspine2.cache import read_qsa_rows
+
+
+def test_dspine2_is_registered_to_ascend_speculator():
+    qualname = "vllm.v1.worker.gpu.spec_decode.dspine2.speculator.DSpine2Speculator"
+    assert _UPSTREAM_TO_ASCEND_SPECULATOR[qualname] == (
+        "vllm_ascend.worker.v2.spec_decode.dspine2.speculator.AscendDSpine2Speculator"
+    )
+
+
+def test_reject_mx():
+    attn = SimpleNamespace(qsa_kv_format=QSAKVCacheFormat.MXFP4_C4)
+    with pytest.raises(NotImplementedError, match="BF16 and INT8 C8"):
+        read_qsa_rows(attn, torch.zeros(1), torch.ones(1))
+
+
+@pytest.mark.parametrize("hnd", [True, False])
+def test_ascend_int8_c8_reader_dequantizes_k_and_v(hnd):
+    key_cache = torch.zeros((3, 1, 128, 256), dtype=torch.int8)
+    value_cache = torch.zeros_like(key_cache)
+    key_scales = torch.ones((3, 1, 128, 1), dtype=torch.float32)
+    key_cache[1, 0, 0] = 2
+    value_cache[1, 0, 0] = 3
+    key_scales[1, 0, 0, 0] = 0.5
+    v_scale = torch.full((1, 256), 0.25, dtype=torch.float32)
+    if not hnd:
+        key_cache, value_cache = key_cache.transpose(1, 2), value_cache.transpose(1, 2)
+    attn = SimpleNamespace(
+        qsa_kv_format=QSAKVCacheFormat.INT8_C8,
+        kv_cache=(key_cache, value_cache, key_scales),
+        num_kv_heads=1,
+        head_dim=256,
+        fa_v=SimpleNamespace(scale=v_scale),
+    )
+    k, v = read_qsa_rows(attn, torch.tensor([[128, 129, 256, 128]]), torch.tensor([[True, True, True, False]]))
+    torch.testing.assert_close(k[0, 0, 0], torch.full((256,), 1.0, dtype=torch.bfloat16))
+    torch.testing.assert_close(v[0, 0, 0], torch.full((256,), 0.75, dtype=torch.bfloat16))
+    assert torch.equal(k[0, 3, 0], torch.zeros_like(k[0, 3, 0]))
+
+
+@pytest.mark.parametrize("hnd", [True, False])
+def test_bf16_page_boundaries_and_padding(hnd):
+    key = torch.arange(3 * 128 * 2 * 2).reshape(3, 128, 2, 2).bfloat16()
+    value = -key
+    cache = (key.transpose(1, 2), value.transpose(1, 2)) if hnd else (key, value)
+    attn = SimpleNamespace(qsa_kv_format=QSAKVCacheFormat.BF16, kv_cache=cache)
+    k, v = read_qsa_rows(attn, torch.tensor([[255, 256, 384, 129]]), torch.tensor([[True, True, True, False]]))
+    torch.testing.assert_close(k[0, :2], torch.stack((key[1, 127], key[2, 0])))
+    torch.testing.assert_close(v, -k)
+    assert not k[0, 2:].any()
+    assert key[1, 1].any()
+
+
+def test_missing_v_scale():
+    cache = torch.zeros(2, 128, 1, 256, dtype=torch.int8)
+    attn = SimpleNamespace(qsa_kv_format=QSAKVCacheFormat.INT8_C8, kv_cache=(cache, cache))
+    with pytest.raises(ValueError, match="fa_v.scale"):
+        read_qsa_rows(attn, torch.tensor([[128]]), torch.tensor([[True]]))
+
+
+@pytest.mark.parametrize("tp_size", [1, 2])
+def test_c8_modelslim_channel_scales(tp_size):
+    from vllm_ascend.models.qwen4_exp.c8_formats import (
+        QSAStaticInt8VParameters,
+        quantize_qsa_rows,
+        quantize_qsa_values,
+    )
+
+    scales = torch.linspace(0.01, 0.02, 512).reshape(512, 1)
+    for rank in range(tp_size):
+        fa_v = QSAStaticInt8VParameters(2, 256, tp_size, rank)
+        fa_v.load_scale(fa_v.scale, scales)
+        fa_v.process_weights_after_loading()
+        local = scales.reshape(2, 256).chunk(tp_size)[rank]
+        values = torch.arange(256).float().remainder(80).view(1, 1, 256) * local[None]
+        keys = values * 2
+        k, ks = quantize_qsa_rows(keys)
+        v = quantize_qsa_values(values, local)
+        cache = torch.zeros(2, 128, 2 // tp_size, 256, dtype=torch.int8)
+        key, value = cache.clone(), cache.clone()
+        key[1, 7], value[1, 7] = k[0], v[0]
+        k_scale = torch.zeros(2, 2 // tp_size, 128, 1)
+        k_scale[1, :, 7, 0] = ks[0]
+        attn = SimpleNamespace(kv_cache=(key, value, k_scale), fa_v=fa_v, qsa_kv_format=QSAKVCacheFormat.INT8_C8)
+        actual_k, actual_v = read_qsa_rows(attn, torch.tensor([[135]]), torch.tensor([[True]]))
+        torch.testing.assert_close(actual_k[0], (k.float() * ks[..., None]).bfloat16())
+        torch.testing.assert_close(actual_v[0], values.bfloat16())
