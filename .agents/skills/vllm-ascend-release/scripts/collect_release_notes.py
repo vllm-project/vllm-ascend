@@ -94,6 +94,23 @@ def resolve_repo_root() -> Path:
     return candidate if (candidate / ".git").exists() else Path.cwd()
 
 
+def resolve_release_ref(repo_root: Path, release_ref: str) -> str | None:
+    """Resolve --release-ref to a local ref name that points at a commit.
+
+    Tries the ref as given and then origin/<ref>, because release branches usually
+    exist only as remote-tracking branches in a normal clone.
+    """
+    for candidate in (release_ref, f"origin/{release_ref}"):
+        result = subprocess.run(
+            ["git", "-C", str(repo_root), "rev-parse", "--verify", "--quiet", f"{candidate}^{{commit}}"],
+            capture_output=True,
+            check=False,
+        )
+        if result.returncode == 0:
+            return candidate
+    return None
+
+
 def find_merge_commit(repo_root: Path, pr: int) -> str | None:
     """Find the PR's squash merge commit SHA in the local git history.
 
@@ -113,27 +130,83 @@ def find_merge_commit(repo_root: Path, pr: int) -> str | None:
     return None
 
 
-def verify_release_containment(repo_root: Path, prs: set[int], release_ref: str) -> tuple[set[int], list[str]]:
-    """Check that every fragment PR's merge commit is contained in the release ref.
+def compute_patch_id(repo_root: Path, sha: str) -> str | None:
+    """Compute the stable patch-id of one commit, or None if git cannot produce it."""
+    show = subprocess.run(["git", "-C", str(repo_root), "show", sha], capture_output=True, check=False)
+    if show.returncode != 0:
+        return None
+    patch = subprocess.run(["git", "patch-id", "--stable"], input=show.stdout, capture_output=True, check=False)
+    if patch.returncode != 0 or not patch.stdout:
+        return None
+    first_line = patch.stdout.decode(errors="replace").split("\n")[0]
+    patch_id = first_line.split(" ")[0]
+    return patch_id or None
 
-    Returns the PRs not contained in the release (their fragments must not be archived
-    under this version, or the next release loses the entry) and lookup errors.
+
+def list_release_only_commits(repo_root: Path, release_ref: str) -> list[str] | None:
+    """List commits reachable from the release ref but not from origin/main.
+
+    Those are the backports a release branch received after the branch cut; a fragment
+    PR missing from the release by commit ancestry may still ship through one of them.
+    Returns None when origin/main is not available.
     """
-    uncontained: set[int] = set()
+    base = subprocess.run(
+        ["git", "-C", str(repo_root), "rev-parse", "--verify", "--quiet", "origin/main^{commit}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    args = ["git", "-C", str(repo_root), "log", release_ref, "--format=%H"]
+    if base.returncode == 0:
+        args.append(f"^{base.stdout.strip()}^{{commit}}")
+    else:
+        return None
+    result = subprocess.run(args, capture_output=True, text=True, check=False)
+    if result.returncode != 0:
+        return None
+    return result.stdout.split()
+
+
+def verify_release_containment(
+    repo_root: Path,
+    prs: set[int],
+    release_ref: str,
+    release_patch_ids: dict[str, str],
+) -> tuple[dict[int, str], list[str]]:
+    """Check that every fragment PR's change ships in the release ref.
+
+    A PR counts as contained when its merge commit is an ancestor of the release ref,
+    or when a release-only backport commit carries the same patch. Everything else —
+    including PRs whose merge commit cannot be found locally — is reported with a
+    reason, because archiving those fragments under this version would lose the entry
+    from the next release's notes. Returns the reasons by PR plus lookup errors.
+    """
+    not_contained: dict[int, str] = {}
     errors: list[str] = []
     for pr in sorted(prs):
         sha = find_merge_commit(repo_root, pr)
         if sha is None:
-            errors.append(f"#{pr}: merge commit not found in the local git history (fetch the default branch first)")
+            not_contained[pr] = "merge commit not found in the local git history (fetch the default branch first)"
             continue
         contained = subprocess.run(
             ["git", "-C", str(repo_root), "merge-base", "--is-ancestor", sha, release_ref],
             capture_output=True,
+            text=True,
             check=False,
         )
-        if contained.returncode != 0:
-            uncontained.add(pr)
-    return uncontained, errors
+        if contained.returncode == 0:
+            continue
+        if contained.returncode != 1:
+            errors.append(f"#{pr}: containment check failed against '{release_ref}': {contained.stderr.strip()}")
+            continue
+        patch_id = compute_patch_id(repo_root, sha)
+        backport = release_patch_ids.get(patch_id) if patch_id else None
+        if backport is not None:
+            continue
+        not_contained[pr] = (
+            f"merge commit {sha[:12]} is not in '{release_ref}' and no patch-equivalent backport was found"
+        )
+    return not_contained, errors
 
 
 def parse_fragment(path: Path, errors: list[str]) -> list[Entry]:
@@ -479,20 +552,44 @@ def main():
 
     merged = merge_entries(entries)
 
-    uncontained: set[int] = set()
+    uncontained: dict[int, str] = {}
     if args.release_ref:
+        repo_root = resolve_repo_root()
+        resolved_ref = resolve_release_ref(repo_root, args.release_ref)
+        if resolved_ref is None:
+            print(
+                f"Error: --release-ref '{args.release_ref}' does not resolve to a commit in this checkout"
+                f" (tried the ref as given and origin/{args.release_ref}; fetch the release branch first).",
+                file=sys.stderr,
+            )
+            return 1
+        release_commits = list_release_only_commits(repo_root, resolved_ref)
+        release_patch_ids: dict[str, str] = {}
+        if release_commits is None:
+            print(
+                "Warning: origin/main is not available locally; the backport (cherry-pick) equivalence"
+                " check is skipped and containment falls back to commit ancestry only.",
+                file=sys.stderr,
+            )
+        else:
+            for sha in release_commits:
+                patch = compute_patch_id(repo_root, sha)
+                if patch:
+                    release_patch_ids[patch] = sha
         fragment_prs = {entry.pr for entry in entries}
-        uncontained, lookup_errors = verify_release_containment(resolve_repo_root(), fragment_prs, args.release_ref)
+        uncontained, lookup_errors = verify_release_containment(repo_root, fragment_prs, resolved_ref, release_patch_ids)
         for error in lookup_errors:
             print(f"Warning: {error}", file=sys.stderr)
         if uncontained:
             listing = ", ".join(f"#{pr}" for pr in sorted(uncontained))
             print(
-                f"Error: {len(uncontained)} fragment PR(s) are not contained in {args.release_ref}: {listing}.",
+                f"Error: {len(uncontained)} fragment PR(s) do not ship in {args.release_ref}: {listing}.",
                 file=sys.stderr,
             )
+            for pr in sorted(uncontained):
+                print(f"  - #{pr}: {uncontained[pr]}", file=sys.stderr)
             print(
-                "Their changes do not ship in this release; archiving their fragments under this version"
+                "Their changes are not part of this release; archiving their fragments under this version"
                 " would lose the entries from the next release's notes. Move these fragments back to"
                 " release_notes/fragments/, or re-run with --allow-uncontained to archive anyway.",
                 file=sys.stderr,

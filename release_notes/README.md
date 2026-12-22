@@ -107,11 +107,11 @@ changes during review, update the fragment in the same PR.
 pr: 18123
 entries:
   - category: feature
-    text: Added DeepSeek V4.1 support on Model Runner V2.
+    text: Added DeepSeek V4-Flash support on Model Runner V2.
   - category: performance
-    text: Enabled torch.compile for DeepSeek V4.1.
+    text: Enabled torch.compile for DeepSeek V4-Flash.
     highlight: true
-    model: deepseek-v4.1
+    model: DeepSeek-V4-Flash
     hardware: [A2, A3]
 ```
 
@@ -132,7 +132,9 @@ Field rules:
   Use canonical values so entries aggregate cleanly: `hardware` is one or more of `A2`, `A3`,
   `A5`, `310P` — sub-variants such as 950PR/950DT belong in the `text`, not here. `model` is
   the model name as it appears in the support matrix and tutorial pages (e.g.
-  `DeepSeek-V4-Flash`, `Qwen3.8-Flash-Next`); the `text` may use the friendly name.
+  `DeepSeek-V4-Flash`, `Qwen3.8-Flash-Next`); for a model not yet listed there, use the
+  hyphenated display name it will carry (e.g. `Mistral-Large-4`). The `text` may use the
+  friendly name.
 
 The `text` is raw material for the release notes, not the final copy: the release manager may
 merge, split, or polish entries while assembling the release. But raw material still has a
@@ -279,12 +281,16 @@ python .agents/skills/vllm-ascend-release/scripts/collect_release_notes.py \
   --version v0.31.0 \
   --raw-commits output/v0.31.0/0-current-raw-commits.md \
   --output output/v0.31.0/1-fragments-draft.md \
-  --archive
+  --archive \
+  --release-ref <release branch or tag>
 ```
 
 `--fragments` defaults to `release_notes/fragments`, `--archive-dir` to `archive/` next to the
 fragments directory (so `release_notes/archive` by default), and `--repo` to
-`vllm-project/vllm-ascend`.
+`vllm-project/vllm-ascend`. `--release-ref` verifies before archiving that every fragment PR
+ships in the release — its merge commit is contained in the ref, or a patch-equivalent
+backport commit on the release branch carries the change — and refuses with the offending PR
+list otherwise; `--allow-uncontained` overrides that refusal deliberately.
 
 Fragments are archived, never deleted: they are the raw material behind the final notes, so
 the history of what each PR promised at the time keeps its value. Archiving is also the safe

@@ -11,8 +11,9 @@ entries:
   - category: performance
     text: >-
       Mistral Large 4 decode on Ascend 950 fuses MLA and indexer query
-      preparation automatically and applies MLA key rotation fusion in
-      eligible full decode graph batches; FlashComm1 sequence parallelism is
-      also supported.
+      preparation automatically. On two Ascend 950DT servers, the fused key
+      preparation path reduced latency by 9.3-10.5% at the tested batch sizes
+      of 17-128 tokens under full graph replay; FlashComm1 sequence
+      parallelism is also supported.
     model: Mistral-Large-4
     hardware: [A5]
