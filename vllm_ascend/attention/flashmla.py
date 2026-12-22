@@ -25,6 +25,7 @@ from vllm_ascend.attention.utils import (
     get_flashmla_ops,
     get_quant_flashmla_ops,
 )
+from vllm_ascend.device.device_config import is_950
 from vllm_ascend.ops.rotary_embedding import get_cos_and_sin_mla
 
 from .a3_mla_sink import A3MLAAdapter
@@ -43,6 +44,13 @@ FLASHMLA_CAUSAL_MASK_MODE = 3
 FLASHMLA_BAND_MASK_MODE = 4
 FLASHMLA_KV_LAYOUT = "PA_BBND"
 FLASHMLA_MAX_BATCH_SIZE = 65535
+
+
+def split_flashmla_cache(cache: torch.Tensor, latent_dim: int, *, quantized: bool) -> tuple[torch.Tensor, torch.Tensor]:
+    """Expose NoPE and RoPE slices without changing physical page strides."""
+    if quantized and cache.ndim == 5:
+        return cache[:, :, : latent_dim // 32], cache[:, :, latent_dim // 32 :]
+    return cache[..., :latent_dim], cache[..., latent_dim:]
 
 
 def target_attn_groups_without_draft_flashmla(
@@ -144,6 +152,32 @@ def split_flashmla_requests(common) -> tuple[int, int, int, int]:
     return first_prefill, request_count - first_prefill, decode_tokens, common.num_actual_tokens - decode_tokens
 
 
+def flashmla_cache_shape(impl, spec, component_shape, nope_dim, rope_dim, vllm_config):
+    pages, block_size, heads = component_shape
+    if not getattr(impl, "use_quant_flashmla", False):
+        return (*component_shape, nope_dim + rope_dim)
+    transfer = vllm_config.kv_transfer_config
+    # Both PD endpoints must opt in to the same physical layout for whole-page transfer.
+    if transfer is None:
+        use_nz = impl.num_heads == 96 or (impl.use_dcp and impl.num_heads == 12)
+    else:
+        use_nz = (
+            transfer.kv_connector == "MooncakeConnectorV2"
+            and (transfer.kv_connector_extra_config or {}).get("draft_kv_cache_layout") == "PA_NZ"
+            and impl.num_heads in (12, 96)
+        )
+    if (
+        is_950()
+        and spec.is_draft
+        and not impl.use_pcp
+        and use_nz
+        and spec.dtype == torch.float8_e4m3fn
+        and (heads, nope_dim, rope_dim, block_size) == (1, 512, 64, 128)
+    ):
+        return pages, heads, (nope_dim + rope_dim) // 32, block_size, 32
+    return (*component_shape, nope_dim + rope_dim)
+
+
 def _check_mask_and_kv_layout(mask_mode: int, layout_kv: str, sliding_window: int | None = None) -> None:
     if sliding_window is not None:
         if mask_mode != FLASHMLA_BAND_MASK_MODE or not 1 <= sliding_window <= 2**31:
@@ -238,9 +272,13 @@ def _check_attention_inputs(
     batch_size = _check_lengths(cache_seqlens, cu_seqlens_q, seqused_q)
     if q.ndim != 3 or q.shape[0] == 0 or q.shape[1:] != (config.num_heads, FLASHMLA_QK_DIM):
         raise ValueError(f"FlashMLA q must be nonempty TND with configured heads and head dimension {FLASHMLA_QK_DIM}")
-    cache_tail = (FLASHMLA_BLOCK_SIZE, FLASHMLA_NUM_KV_HEADS, FLASHMLA_QK_DIM)
+    cache_tail: tuple[int, ...] = (FLASHMLA_BLOCK_SIZE, FLASHMLA_NUM_KV_HEADS, FLASHMLA_QK_DIM)
+    layout = config.layout_kv
+    if isinstance(config, QuantFlashMLAConfig) and k_cache.ndim == 5:
+        layout = "PA_NZ"
+        cache_tail = (FLASHMLA_NUM_KV_HEADS, FLASHMLA_QK_DIM // 32, FLASHMLA_BLOCK_SIZE, 32)
     if k_cache.ndim != len(cache_tail) + 1 or k_cache.shape[1:] != cache_tail or k_cache.shape[0] == 0:
-        raise ValueError(f"FlashMLA {config.layout_kv} cache must have shape (pages, {cache_tail})")
+        raise ValueError(f"FlashMLA {layout} cache must have shape (pages, {cache_tail})")
     if k_cache.dtype != q.dtype:
         raise ValueError("FlashMLA q and k_cache must have the same dtype")
     if block_table.ndim != 2 or block_table.shape[0] != batch_size or block_table.shape[1] == 0:
@@ -455,7 +493,7 @@ class QuantFlashMLAImpl:
             max_seqlen_q=-1,
             max_seqlen_kv=-1,
             layout_q="TND",
-            layout_kv=self.config.layout_kv,
+            layout_kv="PA_NZ" if k_cache.ndim == 5 else self.config.layout_kv,
             layout_out="NTD",
             return_softmax_lse=self.config.return_softmax_lse,
         )
