@@ -874,6 +874,7 @@ def test_fused_recurrent_raw_inputs_and_prefill_boundary(mode):
         )
         stack.enter_context(patch("vllm_ascend.attention.gdn.causal_conv1d_fn", side_effect=prefill_conv))
         stack.enter_context(patch("vllm_ascend.attention.gdn.recurrent_gated_delta_rule", side_effect=recurrent))
+        stack.enter_context(patch("vllm_ascend.attention.gdn.uses_tilelang_gdn_recovery", return_value=use_recovery))
         recovery = stack.enter_context(
             patch("vllm_ascend.attention.gdn.gdn_recoverssm_verify", side_effect=lambda *args, **kw: args[6].clone())
         )
@@ -903,8 +904,11 @@ def test_fused_recurrent_raw_inputs_and_prefill_boundary(mode):
         torch.testing.assert_close(args[1], a)
         torch.testing.assert_close(args[2], b)
         for tensor in args[4:7]:
-            assert tensor.is_contiguous()
-        torch.testing.assert_close(args[4], packed[:, :128].reshape(1, tokens, 1, 128))
+            assert tensor.untyped_storage().data_ptr() == packed.untyped_storage().data_ptr()
+            assert tensor.stride(-1) == 1 and tensor.stride(1) == packed.stride(0)
+        assert recovery.call_args.kwargs["out"].data_ptr() == output.data_ptr()
+        for tensor, expected in zip(args[4:7], packed.split(128, dim=-1)):
+            torch.testing.assert_close(tensor, expected.reshape(1, tokens, 1, 128))
         torch.testing.assert_close(output, packed[:, 256:].reshape(tokens, 1, 128))
         return
 

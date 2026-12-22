@@ -336,6 +336,16 @@ class TestAscendConfig(TestBase):
         self.assertFalse(config.scheduler_config.short_request_first_config.enabled)
         self.assertFalse(config.rl_config.enabled)
 
+    def test_npu_op_timeout_seconds_requires_at_least_one(self):
+        sparse_kv_offload_config = SimpleNamespace(enabled=False)
+        self.assertEqual(
+            AscendConfig(sparse_kv_offload_config=sparse_kv_offload_config).npu_op_timeout_seconds,
+            60,
+        )
+        AscendConfig(sparse_kv_offload_config=sparse_kv_offload_config, npu_op_timeout_seconds=1)
+        with self.assertRaises(ValueError):
+            AscendConfig(sparse_kv_offload_config=sparse_kv_offload_config, npu_op_timeout_seconds=0)
+
     def test_eplb_load_collection_phase_defaults_to_all(self):
         self.assertEqual(EplbConfig().load_collection_phase, "all")
 
@@ -1380,9 +1390,15 @@ class TestSchedulerConfig(TestBase):
 
         self.assertFalse(config.enable_balance_scheduling)
         self.assertFalse(config.recompute_scheduler_enable)
+        self.assertFalse(config.decoder_append_prefill_enable)
         self.assertFalse(config.short_request_first_config.enabled)
         self.assertFalse(hasattr(config, "_additional_config"))
         self.assertFalse(hasattr(config, "_balance_env_value"))
+
+    def test_decoder_append_prefill_switch(self):
+        config = SchedulerConfig.from_additional_config({"scheduler_config": {"decoder_append_prefill_enable": True}})
+        self.assertTrue(config.decoder_append_prefill_enable)
+        self.assertFalse(config.recompute_scheduler_enable)
 
     def test_enabled_balance_scheduling_warns_without_disabling(self):
         for additional_config in (
@@ -2538,8 +2554,6 @@ class TestTopLevelSwitchTypeValidation(TestBase):
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
     def test_sparse_sfa_user_input_is_derived_on_factory_path(self, mock_fix, mock_sparse):
         vc = VllmConfig()
-        # enable_sparse_sfa_c8 is derived from cache_dtype (see
-        # init_ascend_config): cache_dtype "fp8" makes it active.
         vc.cache_config.cache_dtype = "fp8"
 
         config = init_ascend_config(vc)

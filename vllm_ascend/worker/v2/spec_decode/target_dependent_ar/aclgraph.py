@@ -95,7 +95,7 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
         # AllToAll synchronizes on the host and cannot run in FULL graphs.
         rejected = set()
         for num_tokens in {desc.num_tokens for desc in full_descs}:
-            default_route, layer_routes = select_draft_moe_comm_routes(num_tokens, draft_config)
+            default_route, layer_routes = select_draft_moe_comm_routes(num_tokens, draft_config, full_mode)
             routes = layer_routes.values() if layer_routes else (default_route,)
             if MoECommType.ALLTOALL in routes:
                 rejected.add(num_tokens)
@@ -140,7 +140,19 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
         """
 
         with communicator_switch(), model_capture_wrapper(self.speculator, self.is_draft_model_prefill):
-            # vLLM 0.34 passes warmup. Main prepares the same inputs without it.
+            if not self.is_draft_model_prefill and self.speculator.supports_decode_metadata_update:
+                super().capture(
+                    forward_fn,
+                    model_state,
+                    input_buffers,
+                    block_tables,
+                    attn_groups,
+                    kv_cache_config,
+                    progress_bar_desc=progress_bar_desc,
+                    specialize_spec_tokens=self.speculator.speculative_config.uses_dynamic_speculative_decoding(),
+                )
+                return
+
             def create_forward_fn(desc: BatchExecutionDescriptor, warmup: bool = False):
                 num_tokens = desc.num_tokens
                 num_reqs = desc.num_reqs or min(num_tokens, self.max_num_reqs)
@@ -194,6 +206,8 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
             "ACL graph replay is active for the V2 draft model (%s, logged once per phase).",
             "prefill" if self.is_draft_model_prefill else "decode",
         )
+        if not self.is_draft_model_prefill and self.speculator.supports_decode_metadata_update:
+            return super().run_fullgraph(desc)
         assert self.update_stream is not None
         draft_attn_metadatas = self.speculator.build_draft_attn_metadatas(
             desc.num_reqs,

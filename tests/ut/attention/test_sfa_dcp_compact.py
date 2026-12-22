@@ -115,18 +115,26 @@ def test_pcp_dcp_history_view_preserves_causal_topk_and_attention(world, interle
         torch.testing.assert_close(outputs[0], outputs[1], rtol=0, atol=0)
 
 
-def test_pcp_sharded_indexer_waits_for_pending_query_gather():
+@pytest.mark.parametrize("history_gather", [False, True])
+@pytest.mark.parametrize("sharded_indexer", [False, True])
+@pytest.mark.parametrize("pending", [False, True])
+@pytest.mark.parametrize("pcp", [False, True])
+@pytest.mark.parametrize("sharded_layout", [False, True])
+def test_pcp_indexer_waits_for_pending_gather(history_gather, sharded_indexer, pending, pcp, sharded_layout):
     impl = AscendSFADCPImpl.__new__(AscendSFADCPImpl)
-    impl.pcp_enabled = impl._sharded_indexer = True
+    impl.use_pcp = pcp
+    impl._sharded_indexer = sharded_indexer
     handle = Mock()
     metadata = AscendSFADCPMetadata.__new__(AscendSFADCPMetadata)
+    metadata.pcp_partitioned = pcp and sharded_layout
     metadata.dcp_context = SimpleNamespace(
-        kv_gather_block_ids=None, gather_context=DCPGatherContext(torch.empty(0), handle, None, ())
+        kv_gather_block_ids=torch.arange(2) if history_gather else None,
+        gather_context=DCPGatherContext(torch.empty(0), handle, None, ()) if pending else None,
     )
 
     impl._before_indexer(metadata)
 
-    handle.wait.assert_called_once()
+    assert handle.wait.call_count == int(pcp and sharded_layout and pending and (history_gather or sharded_indexer))
 
 
 @pytest.mark.parametrize(
@@ -146,7 +154,7 @@ def test_indexer_history_collectives_follow_writes_and_include_empty_receivers(
     caches = (torch.arange(12).reshape(3, 2, 1, 2).to(dtype), torch.ones(3, 2, 1, 1))
     model.k_cache = SimpleNamespace(kv_cache=caches)
     model._sharded_dcp = True
-    model.use_pcp = True
+    model.pcp_size = 2
     model._is_pcp_decode_sharded = False
     model.topk_tokens = 1024
     model.enable_sparse_li_c8 = True
@@ -169,7 +177,7 @@ def test_indexer_history_collectives_follow_writes_and_include_empty_receivers(
 
     def project_q(*args):
         events.append("q")
-        return query
+        return (*query, args[-1])
 
     model.wk_weights_proj = Mock(side_effect=project_weights)
     model._forward_q = Mock(side_effect=project_q)
@@ -193,7 +201,7 @@ def test_indexer_history_collectives_follow_writes_and_include_empty_receivers(
         cos=torch.empty(4, 0),
         actual_seq_lengths_query=torch.tensor([4]),
         actual_seq_lengths_key=torch.tensor([8]),
-        uses_pcp_sharded_layout=True,
+        pcp_partitioned=True,
         kv_gather_block_ids=torch.tensor([2, 0]),
     )
     handles = []
