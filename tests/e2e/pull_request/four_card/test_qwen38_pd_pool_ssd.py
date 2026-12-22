@@ -4,13 +4,15 @@
 
 Extends the two-level PD pool case (``test_qwen38_pd_pool.py``, PR #24503) with
 the SSD cold tier on the same 4-die A3 topology (prefiller TP2 on dies 0-1,
-decoder TP2 on dies 2-3). The prefiller contributes a deliberately small DRAM
-segment plus an SSD offload directory, so the case exercises a real tier-3
-WRITE and tier-3 READ-BACK instead of an armed-but-idle SSD tier:
+decoder TP2 on dies 2-3). The prefiller contributes a 4GB-per-rank DRAM segment
+(large enough that a single request's KV fits and every put succeeds) plus an
+SSD offload directory, so the case exercises a real tier-3 WRITE and tier-3
+READ-BACK instead of an armed-but-idle SSD tier:
 
   * R1 cold-writes the shared fact prefix into the pool;
-  * fresh 16K pressure prefixes overflow the small DRAM tier and evict the
-    shared prefix onto the SSD medium (tier-3 WRITE);
+  * enough fresh 16K pressure prefixes cumulatively overflow the 4GB DRAM tier
+    and evict the shared prefix (LRU) onto the SSD medium (tier-3 WRITE), while
+    each individual request still fits in DRAM so the write path stays healthy;
   * the case hard-asserts bucket files actually landed under
     ``ssd_offload_path/rank_*`` (> 0 bytes on disk);
   * R2/R3 re-request the shared prefix after clearing the engine-local cache,
@@ -122,14 +124,18 @@ SERVER_ENV = {
 }
 
 # --- Tier-3 (SSD) sizing ----------------------------------------------------
-# A 16K prompt holds roughly 600MB of KV per rank, so a 256MB-per-rank DRAM
-# segment cannot hold even one prompt: the store write-throughs to SSD and the
-# master evicts DRAM copies, which is what forces the shared prefix onto the
-# SSD medium. Env-overridable so CI can tune the overflow without a code change.
-SSD_DRAM_TIER = os.environ.get("QWEN38_PD_SSD_DRAM_TIER", "256MB")
-# Fresh 16K pressure prefixes written after R1 to overflow the DRAM tier and
-# evict the shared prefix to SSD before the read-back rounds.
-SSD_PRESSURE_PROMPTS = int(os.environ.get("QWEN38_PD_SSD_PRESSURE_PROMPTS", "24"))
+# A 16K prompt holds roughly 600MB of KV per rank. The DRAM tier is 4GB per
+# rank so a single request's KV fits comfortably: every put succeeds and the
+# write path stays healthy (a tier smaller than one request, e.g. 256MB, makes
+# every put fail with -200 "insufficient space" and poisons the read-back
+# conclusion). Overflow is forced by CUMULATIVE pressure, not by starving a
+# single request: enough fresh prefixes to exceed 4GB evict the oldest (the
+# shared target prefix, LRU) onto the SSD medium. Env-overridable for CI tuning.
+SSD_DRAM_TIER = os.environ.get("QWEN38_PD_SSD_DRAM_TIER", "4GB")
+# Fresh 16K pressure prefixes written after R1. ~600MB/rank each, so 12 of them
+# (~7.2GB/rank) overflow the 4GB tier and evict the shared target prefix to SSD
+# while each individual request still fits in DRAM (healthy write).
+SSD_PRESSURE_PROMPTS = int(os.environ.get("QWEN38_PD_SSD_PRESSURE_PROMPTS", "12"))
 # Let the offload heartbeat (10s default) drain queued writes to the medium.
 SSD_OFFLOAD_DRAIN_S = float(os.environ.get("QWEN38_PD_SSD_DRAIN_S", "30"))
 # Offload directory: default a per-case tempdir; point QWEN38_PD_SSD_ROOT at a
@@ -440,7 +446,7 @@ def _layerwise_proxy(prefill_port: int, decode_port: int):
 
 @contextmanager
 def _leg_ssd(case_name: str):
-    """One three-level pool leg: small DRAM + SSD offload master + PD engines."""
+    """One three-level pool leg: 4GB DRAM + SSD offload master + PD engines."""
     with ExitStack() as stack:
         offload_env = _ssd_offload_env()
         # The master inherits os.environ at spawn; the engine workers inherit it
@@ -509,12 +515,13 @@ def _hit_sequence_ssd(runner: _PDRunner, ssd_root: str, prompt_ids: list[int], *
     assert extract_pool_answer(cold[0][1]) == POOL_SECRET, f"[{tag} R1] cold answer wrong"
     print(f"[{tag}] R1 cold write done; expected read-back hits={expected}", flush=True)
 
-    # Pressure: overflow the small DRAM tier so the shared prefix is evicted to
-    # the SSD medium. Each prefix is a fresh distinct 16K key.
+    # Pressure: cumulatively overflow the 4GB DRAM tier so the shared prefix is
+    # evicted (LRU) to the SSD medium. Each prefix is a fresh distinct 16K key
+    # that fits in DRAM on its own, so every put succeeds (healthy write path).
     print(f"[{tag}] pressure: {SSD_PRESSURE_PROMPTS} prompts dram_tier={SSD_DRAM_TIER}", flush=True)
     for index in range(SSD_PRESSURE_PROMPTS):
         runner.generate_greedy([_pressure_prompt(index, PROMPT_TOKENS)], 1)
-        if (index + 1) % 8 == 0:
+        if (index + 1) % 4 == 0:
             print(f"[{tag}] pressure {index + 1}/{SSD_PRESSURE_PROMPTS}", flush=True)
     time.sleep(SSD_OFFLOAD_DRAIN_S)
 
