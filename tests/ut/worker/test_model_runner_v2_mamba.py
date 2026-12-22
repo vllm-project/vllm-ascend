@@ -445,6 +445,7 @@ def test_prepare_attn_keeps_actual_counts_separate_from_padding(
         seq_lens_np=np.ones(4, dtype=np.int32),
         positions=None,
         attn_state=None,
+        is_dummy=False,
     )
 
     metadata = AscendMambaHybridModelState.prepare_attn(
@@ -518,6 +519,7 @@ def test_prepare_attn_classifies_one_token_prompt_tails(
         seq_lens_np=np.array([128, 4, 64]),
         positions=None,
         attn_state=None,
+        is_dummy=False,
     )
     if drafts_missing:
         input_batch.num_draft_tokens_per_req = None
@@ -1828,6 +1830,7 @@ def test_gdn_followers_are_materialized_before_qsa_step_hook(for_capture, update
         dcp_local_seq_lens=None,
         positions=torch.tensor([1], dtype=torch.int64),
         attn_state=None,
+        is_dummy=False,
     )
 
     metadata = AscendMambaHybridModelState._build_attn_metadata_for_batch(

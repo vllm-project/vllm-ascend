@@ -1,4 +1,4 @@
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -255,7 +255,7 @@ def test_piecewise_dummy_uses_upstream_draft_budget(buffers, runner, fail, neste
         assert runner.model_state.is_runtime_idle_dp_run and recording
         batch = AscendInputBatch.make_dummy(16, 48, buffers)
         assert batch.num_tokens == 48
-        mode = CUDAGraphMode.PIECEWISE if nested_pcp else CUDAGraphMode.NONE
+        mode = CUDAGraphMode.PIECEWISE if nested_pcp else CUDAGraphMode.FULL
         with (
             patch.object(runner.compilation_config, "cudagraph_mode", mode),
             patch.object(runner, "pcp_manager", object() if nested_pcp else None),
@@ -388,7 +388,12 @@ def test_dummy_slot_mapping_uses_persistent_buffer(runner, pcp_size):
 @pytest.mark.parametrize("state_type", [AscendModelState, AscendMambaHybridModelState])
 @pytest.mark.parametrize(
     "mode,is_dummy,expected_input_tokens",
-    [(CUDAGraphMode.PIECEWISE, True, 16), (CUDAGraphMode.PIECEWISE, False, 2), (CUDAGraphMode.NONE, True, 2)],
+    [
+        (CUDAGraphMode.PIECEWISE, True, 16),
+        (CUDAGraphMode.PIECEWISE, False, 2),
+        (CUDAGraphMode.NONE, True, 16),
+        (CUDAGraphMode.NONE, False, 2),
+    ],
 )
 def test_attention_keeps_actual_queries_and_padded_dummy_inputs(
     buffers, mode, is_dummy, expected_input_tokens, state_type
@@ -423,3 +428,151 @@ def test_attention_keeps_actual_queries_and_padded_dummy_inputs(
     assert kwargs["max_query_len"] == 2
     assert kwargs["query_start_loc_cpu"].tolist() == [0, 2]
     assert kwargs["seq_lens_np"].tolist() == [2]
+
+
+@pytest.mark.parametrize("force_no_uniform_kwarg", [False, True])
+def test_eager_flashcomm1_dummy_preserves_decode_queries(force_no_uniform_kwarg):
+    """Eager SP/FlashComm1 dummy padding (100 -> 112 with TP=16) must keep 100x1 decode queries.
+
+    Regression for the Kimi-K3 PD decode-node startup crash: without preserving the
+    logical batch shape in CUDAGraphMode.NONE, the 12 padded tokens were distributed
+    into 12 requests as 2-token prefills, bypassing MLAPO and touching freed prefill weights.
+    """
+    from vllm_ascend.attention.utils import AscendCommonAttentionMetadata, split_decodes_and_prefills
+    from vllm_ascend.patch.worker.patch_model_runner import dispatch_cg_and_sync_dp as patched_dispatch
+
+    eager_buffers = AscendInputBuffers(100, 768, torch.device("cpu"))
+    vllm_config = SimpleNamespace(
+        kv_transfer_config=None,
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=16,
+            data_parallel_size=1,
+            data_parallel_rank=0,
+            prefill_context_parallel_size=1,
+            pcp_shard_decode_requests=False,
+            enable_fault_tolerance=False,
+        ),
+        compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE),
+        num_speculative_tokens=0,
+        num_scheduled_spec_tokens=0,
+    )
+    runner = NPUModelRunner.__new__(NPUModelRunner)
+    runner.kv_block_zeroer = None
+    runner._target_uses_flashmla = False
+    runner.vllm_config = vllm_config
+    runner.parallel_config = vllm_config.parallel_config
+    runner.compilation_config = vllm_config.compilation_config
+    runner.input_buffers = eager_buffers
+    runner.debugger = None
+    runner.decode_query_len = 1
+    runner.pcp_manager = None
+    runner.ubatch_runner = None
+    runner.model_config = SimpleNamespace(is_hybrid=False)
+    runner.adaptive_verification = None
+    runner.max_num_reqs = 100
+    runner.max_num_tokens = 768
+    runner.max_model_len = 4096
+    runner.speculator = None
+    runner.num_speculative_steps = 0
+    runner.lora_config = None
+    runner.is_encoder_decoder = False
+    runner.is_first_pp_rank = True
+    runner.is_last_pp_rank = False
+    runner.kv_connector = Mock()
+    runner.kvpp = Mock()
+    runner.eplb = Mock()
+    runner.eplb.suppress.return_value = nullcontext()
+    runner.maybe_dummy_run_with_lora = Mock(return_value=nullcontext())
+    runner.kv_cache_config = SimpleNamespace(kv_cache_groups=[])
+    runner.cudagraph_manager = SimpleNamespace(
+        vllm_config=vllm_config,
+        dispatch=lambda num_reqs, num_tokens, *a, **kw: SimpleNamespace(
+            cg_mode=CUDAGraphMode.NONE,
+            num_reqs=num_reqs,
+            num_tokens=num_tokens,
+            max_query_len=None,
+        ),
+    )
+
+    state = AscendModelState.__new__(AscendModelState)
+    state.decoder_replay = None
+    state.recoverssm = None
+    state.vllm_config = vllm_config
+    state.model_config = SimpleNamespace(max_model_len=4096)
+    state.pcp_manager = None
+    state.kvpp_runtime = None
+    state.kvpp_is_dummy_run = False
+    state.is_runtime_idle_dp_run = False
+    state.device_metadata = None
+    runner.model_state = state
+
+    class StopBeforeForward(Exception):
+        pass
+
+    captured = {}
+    orig_make_dummy = AscendInputBatch.make_dummy
+
+    def check_dummy(num_reqs, num_tokens, input_buffers, **kwargs):
+        assert num_reqs == 100
+        assert num_tokens == 112
+        batch = orig_make_dummy(num_reqs, num_tokens, input_buffers, **kwargs)
+        captured["batch"] = batch
+        with patch("vllm_ascend.worker.v2.model_states.default.build_attn_metadata", return_value={}) as build:
+            state.prepare_attn(batch, CUDAGraphMode.NONE, (), torch.full((1, 112), -1), [], None)
+        captured["attn_kwargs"] = build.call_args.kwargs
+        raise StopBeforeForward
+
+    ascend_cfg = SimpleNamespace(enable_shared_expert_dp=False)
+    with ExitStack() as stack:
+        if force_no_uniform_kwarg:
+            stack.enter_context(patch("vllm_ascend.worker.v2.input_batch.vllm_version_is", return_value=True))
+        stack.enter_context(
+            patch("vllm.v1.worker.gpu.model_runner.dispatch_cg_and_sync_dp", side_effect=patched_dispatch)
+        )
+        stack.enter_context(
+            patch("vllm_ascend.patch.worker.patch_model_runner.get_ascend_config", return_value=ascend_cfg)
+        )
+        stack.enter_context(patch("vllm_ascend.utils.enable_sp", return_value=True))
+        stack.enter_context(patch("vllm.v1.worker.gpu.model_runner.InputBatch", AscendInputBatch))
+        stack.enter_context(patch.object(AscendInputBatch, "make_dummy", side_effect=check_dummy))
+        stack.enter_context(patch("vllm_ascend.worker.v2.model_runner.has_kv_transfer_group", return_value=False))
+        stack.enter_context(
+            patch("vllm_ascend.worker.v2.model_runner.should_skip_allreduce_across_dp_group", return_value=False)
+        )
+        stack.enter_context(patch("vllm_ascend.worker.v2.model_runner.d2h_retire"))
+        stack.enter_context(patch("vllm_ascend.worker.v2.model_runner.lmhead_tp_enable", return_value=False))
+        stack.enter_context(patch("vllm_ascend.worker.v2.input_batch.update_cos_sin"))
+        with pytest.raises(StopBeforeForward):
+            runner._dummy_run(100, skip_eplb=True)
+
+    assert eager_buffers.dummy_batch_shape is None
+    batch = captured["batch"]
+    assert batch.num_reqs == 100
+    assert batch.num_tokens == 100
+    assert batch.num_tokens_after_padding == 112
+    assert batch.num_scheduled_tokens.tolist() == [1] * 100
+    assert len(batch.input_ids) == len(batch.positions) == len(batch.is_padding) == 112
+    assert torch.all(batch.input_ids[100:] == 0)
+    assert torch.all(batch.positions[100:] == 0)
+    assert torch.all(batch.is_padding[100:])
+
+    attn_kwargs = captured["attn_kwargs"]
+    assert attn_kwargs["num_input_tokens"] == 112
+    assert attn_kwargs["num_actual_tokens"] == 100
+    assert attn_kwargs["max_query_len"] == 1
+    common = AscendCommonAttentionMetadata(
+        query_start_loc=batch.query_start_loc,
+        query_start_loc_cpu=attn_kwargs["query_start_loc_cpu"],
+        seq_lens_cpu=torch.from_numpy(attn_kwargs["seq_lens_np"]),
+        seq_lens=batch.seq_lens,
+        num_reqs=attn_kwargs["num_reqs"],
+        num_actual_tokens=attn_kwargs["num_actual_tokens"],
+        max_query_len=attn_kwargs["max_query_len"],
+        max_seq_len=attn_kwargs["max_seq_len"],
+        num_input_tokens=attn_kwargs["num_input_tokens"],
+        block_table_tensor=torch.zeros((100, 1), dtype=torch.int32),
+        slot_mapping=torch.full((112,), -1, dtype=torch.int64),
+        positions=batch.positions,
+        attn_state=batch.attn_state,
+    )
+    assert split_decodes_and_prefills(common, decode_threshold=1) == (100, 0, 100, 0)
