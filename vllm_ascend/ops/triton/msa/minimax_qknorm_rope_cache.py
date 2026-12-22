@@ -27,9 +27,10 @@ from vllm_ascend.ops.triton.triton_utils import (
 )
 
 FP8_E4M3_MAX = 448.0
-# Q spans 16 heads per row. The single-head KV tiles also hold index Q/K
-# and, for C8, the quantization intermediates.
-_BF16_Q_ROWS = 4
+# Decode processes four rows in one vector program. Bound the FP32 query
+# tile to 32 KiB to leave room for the K head, reduction and RoPE buffers.
+_TILE_ROWS = 4
+_MAX_QUERY_TILE_BYTES = 32 * 1024
 # (KV rows per tile, minimum tokens). C8 amortizes quantization too,
 # so its second launch breaks even earlier than BF16.
 _C8_PREFILL = (16, 1536)
@@ -391,7 +392,7 @@ def _quantize_rows(y):
     return _quantize_int8(x, scale[:, None]), scale
 
 
-# Each packed TP4 row contains Q followed by K, V, index Q and index K.
+# Use a contiguous store per valid head for disjoint cache slots.
 @triton.jit
 def _write_disjoint_rows(
     key_ptr,
@@ -407,12 +408,16 @@ def _write_disjoint_rows(
     HEAD_DIM: tl.constexpr,
     CACHE_PAGE_STRIDE: tl.constexpr,
     SCALE_PAGE_STRIDE: tl.constexpr,
+    actual=None,
 ):
     # A masked 2-D scatter serializes individual elements on A3. Write one
     # contiguous head per valid slot, including tiles crossing a page boundary.
     cols = tl.arange(0, HEAD_DIM)
     for i in range(0, ROWS):
-        slot_id = tl.load(slot_ptr + base + i).to(tl.int32)
+        if actual is None:
+            slot_id = tl.load(slot_ptr + base + i).to(tl.int32)
+        else:
+            slot_id = tl.load(slot_ptr + base + i, base + i < actual, other=-1).to(tl.int32)
         if slot_id >= 0:
             offset = slot_id // PAGE_SIZE * CACHE_PAGE_STRIDE + slot_id % PAGE_SIZE * HEAD_DIM
             tl.store(key_ptr + offset + cols[None, :], extract_slice(key, (i, 0), (1, HEAD_DIM), (1, 1)))
@@ -438,13 +443,20 @@ def _write_rows(
     HEAD_DIM: tl.constexpr,
     CACHE_PAGE_STRIDE: tl.constexpr,
     SCALE_PAGE_STRIDE: tl.constexpr,
+    actual=None,
 ):
     rows = tl.arange(0, ROWS)
     cols = tl.arange(0, HEAD_DIM)
     row = base + rows
-    slot = tl.load(slot_ptr + row).to(tl.int32)
-    # Cache strides are in cache elements. Scale strides are in FP32 elements.
-    first = tl.load(slot_ptr + base).to(tl.int32)
+    if actual is None:
+        slot = tl.load(slot_ptr + row).to(tl.int32)
+        first = tl.load(slot_ptr + base).to(tl.int32)
+    else:
+        slot = tl.load(slot_ptr + row, row < actual, other=-1).to(tl.int32)
+        first = tl.load(slot_ptr + base, base < actual, other=-1).to(tl.int32)
+        # With Indexer CP the whole tile often belongs to a different rank.
+        if tl.max(slot, 0) < 0:
+            return
     # A C8 page ends with a scale ledger. Even consecutive slots
     # cannot be written as one tile when they straddle that ledger.
     fast = (first >= 0) & (tl.sum((slot != first + rows).to(tl.int32), 0) == 0)
@@ -473,61 +485,65 @@ def _write_rows(
             HEAD_DIM,
             CACHE_PAGE_STRIDE,
             SCALE_PAGE_STRIDE,
+            actual,
         )
 
 
 @triton.jit
-def _prefill_cos_sin(cos_sin_ptr, positions_ptr, base, ROWS: tl.constexpr, SCALAR: tl.constexpr):
-    lane = tl.arange(0, 64)
+def _tile_cos_sin(cos_sin_ptr, positions_ptr, base, ROWS: tl.constexpr, SCALAR: tl.constexpr, ROTARY_DIM: tl.constexpr):
+    half: tl.constexpr = ROTARY_DIM // 2
+    lane = tl.arange(0, ROTARY_DIM)
     if SCALAR:
-        block = tl.full((ROWS, 64), 0.0, tl.bfloat16)
+        block = tl.full((ROWS, ROTARY_DIM), 0.0, tl.bfloat16)
         for j in tl.static_range(0, ROWS):
             pos = tl.load(positions_ptr + base + j).to(tl.int32)
-            part = tl.load(cos_sin_ptr + pos * 64 + lane)
-            block = insert_slice(block, part[None, :], (j, 0), (1, 64), (1, 1))
+            part = tl.load(cos_sin_ptr + pos * ROTARY_DIM + lane)
+            block = insert_slice(block, part[None, :], (j, 0), (1, ROTARY_DIM), (1, 1))
     else:
         row = tl.arange(0, ROWS)
         pos = tl.load(positions_ptr + base + row).to(tl.int32)
         first = tl.load(positions_ptr + base).to(tl.int32)
         if tl.sum((pos != first + row).to(tl.int32), 0) == 0:
-            block = tl.load(cos_sin_ptr + (first + row[:, None]) * 64 + lane[None, :])
+            block = tl.load(cos_sin_ptr + (first + row[:, None]) * ROTARY_DIM + lane[None, :])
         else:
-            block = tl.load(cos_sin_ptr + pos[:, None] * 64 + lane[None, :])
+            block = tl.load(cos_sin_ptr + pos[:, None] * ROTARY_DIM + lane[None, :])
     z = block.to(tl.float32)
-    c = extract_slice(z, (0, 0), (ROWS, 32), (1, 1))
-    s = extract_slice(z, (0, 32), (ROWS, 32), (1, 1))
+    c = extract_slice(z, (0, 0), (ROWS, half), (1, 1))
+    s = extract_slice(z, (0, half), (ROWS, half), (1, 1))
     return c, s
 
 
 @triton.jit
 def _bf16_norm(x, weight, EPS: tl.constexpr):
     y = x.to(tl.float32)
-    y = y * tl.rsqrt(tl.sum(y * y, 1) / 128 + EPS)[:, None] * weight
+    y = y * tl.rsqrt(tl.sum(y * y, 1) / x.shape[1] + EPS)[:, None] * weight
     return y.to(tl.bfloat16)
 
 
 @triton.jit
-def _bf16_rot64(y, c, s, ROWS: tl.constexpr, HEADS: tl.constexpr):
+def _rotate_halves(y, c, s, ROWS: tl.constexpr, HEADS: tl.constexpr):
     # Keep the two exact BF16 rounding points around the FP32 rotation.
+    half: tl.constexpr = c.shape[1]
     size: tl.constexpr = ROWS * HEADS
-    a = extract_slice(y, (0, 0), (size, 32), (1, 1)).to(tl.float32)
-    b = extract_slice(y, (0, 32), (size, 32), (1, 1)).to(tl.float32)
+    a = extract_slice(y, (0, 0), (size, half), (1, 1)).to(tl.float32)
+    b = extract_slice(y, (0, half), (size, half), (1, 1)).to(tl.float32)
     if HEADS == 1:
         lo = a * c - b * s
         hi = b * c + a * s
     else:
-        a3 = tl.reshape(a, (ROWS, HEADS, 32))
-        b3 = tl.reshape(b, (ROWS, HEADS, 32))
-        lo = tl.reshape(a3 * c[:, None, :] - b3 * s[:, None, :], (size, 32))
-        hi = tl.reshape(b3 * c[:, None, :] + a3 * s[:, None, :], (size, 32))
+        a3 = tl.reshape(a, (ROWS, HEADS, half))
+        b3 = tl.reshape(b, (ROWS, HEADS, half))
+        lo = tl.reshape(a3 * c[:, None, :] - b3 * s[:, None, :], (size, half))
+        hi = tl.reshape(b3 * c[:, None, :] + a3 * s[:, None, :], (size, half))
     return lo.to(tl.bfloat16), hi.to(tl.bfloat16)
 
 
 @triton.jit
 def _bf16_rope(y, c, s, ROWS: tl.constexpr, HEADS: tl.constexpr):
-    lo, hi = _bf16_rot64(y, c, s, ROWS, HEADS)
-    y = insert_slice(y, lo, (0, 0), (ROWS * HEADS, 32), (1, 1))
-    return insert_slice(y, hi, (0, 32), (ROWS * HEADS, 32), (1, 1))
+    half: tl.constexpr = c.shape[1]
+    lo, hi = _rotate_halves(y, c, s, ROWS, HEADS)
+    y = insert_slice(y, lo, (0, 0), (ROWS * HEADS, half), (1, 1))
+    return insert_slice(y, hi, (0, half), (ROWS * HEADS, half), (1, 1))
 
 
 # Main Q stays in BF16 on C8 and BF16 layers. Tile over four adjacent
@@ -542,22 +558,28 @@ def _bf16_prefill_q(
     tokens,
     ROWS: tl.constexpr,
     EPS: tl.constexpr,
+    Q_HEADS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    ROTARY_DIM: tl.constexpr,
+    STRIDE: tl.constexpr,
 ):
-    # TP4 stores 16 query heads and four single-head projections per row.
-    d = tl.arange(0, 128)
+    width: tl.constexpr = Q_HEADS * HEAD_DIM
+    d = tl.arange(0, HEAD_DIM)
     w = 1.0 + tl.load(q_weight_ptr + d).to(tl.float32)
     for group in range(tl.program_id(0), tokens // ROWS, tl.num_programs(0)):
         base = group * ROWS
-        c, s = _prefill_cos_sin(cos_sin_ptr, positions_ptr, base, ROWS, True)
-        x = tl.load(packed_ptr + (base + tl.arange(0, ROWS)[:, None]) * (20 * 128) + tl.arange(0, (16 * 128))[None, :])
-        y = _bf16_norm(tl.reshape(x, (ROWS * 16, 128)), w[None, :], EPS)
-        dest = query_ptr + base * (16 * 128)
-        lo, hi = _bf16_rot64(y, c, s, ROWS, 16)
-        tail = extract_slice(y, (0, 64), (ROWS * 16, 64), (1, 1))
-        ptr = dest + tl.arange(0, ROWS * 16)[:, None] * 128
-        tl.store(ptr + tl.arange(0, 32)[None, :], lo)
-        tl.store(ptr + 32 + tl.arange(0, 32)[None, :], hi)
-        tl.store(ptr + 64 + tl.arange(0, 64)[None, :], tail)
+        c, s = _tile_cos_sin(cos_sin_ptr, positions_ptr, base, ROWS, True, ROTARY_DIM)
+        x = tl.load(packed_ptr + (base + tl.arange(0, ROWS)[:, None]) * STRIDE + tl.arange(0, width)[None, :])
+        y = _bf16_norm(tl.reshape(x, (ROWS * Q_HEADS, HEAD_DIM)), w[None, :], EPS)
+        dest = query_ptr + base * width
+        lo, hi = _rotate_halves(y, c, s, ROWS, Q_HEADS)
+        half: tl.constexpr = ROTARY_DIM // 2
+        ptr = dest + tl.arange(0, ROWS * Q_HEADS)[:, None] * HEAD_DIM
+        tl.store(ptr + tl.arange(0, half)[None, :], lo)
+        tl.store(ptr + half + tl.arange(0, half)[None, :], hi)
+        if HEAD_DIM > ROTARY_DIM:
+            tail = extract_slice(y, (0, ROTARY_DIM), (ROWS * Q_HEADS, HEAD_DIM - ROTARY_DIM), (1, 1))
+            tl.store(ptr + ROTARY_DIM + tl.arange(0, HEAD_DIM - ROTARY_DIM)[None, :], tail)
 
 
 @triton.jit(do_not_specialize=["tokens"])
@@ -582,11 +604,12 @@ def _prefill_kv(
     CACHE_STRIDE: tl.constexpr,
     SCALE_STRIDE: tl.constexpr,
     EPS: tl.constexpr,
+    Q_WIDTH: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    ROTARY_DIM: tl.constexpr,
+    STRIDE: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
 ):
-    # K, V, index Q and index K follow 16 Q heads. Reuse each tile's
-    # positions for all three rotations and keep the BF16 rounding points.
-    HEAD_DIM: tl.constexpr = 128
-    PAGE_SIZE: tl.constexpr = 128
     cols = tl.arange(0, HEAD_DIM)
     k_weight = 1.0 + tl.load(k_weight_ptr + cols).to(tl.float32)
     iq_weight = 1.0 + tl.load(index_q_weight_ptr + cols).to(tl.float32)
@@ -596,8 +619,8 @@ def _prefill_kv(
     for group in range(tl.program_id(0), tokens // ROWS, tl.num_programs(0)):
         base = group * ROWS
         rows = base + tl.arange(0, ROWS)
-        cos, sin = _prefill_cos_sin(cos_sin_ptr, positions_ptr, base, ROWS, False)
-        src = packed_ptr + (rows[:, None] * 20 + 16) * HEAD_DIM + cols[None, :]
+        cos, sin = _tile_cos_sin(cos_sin_ptr, positions_ptr, base, ROWS, False, ROTARY_DIM)
+        src = packed_ptr + rows[:, None] * STRIDE + Q_WIDTH + cols[None, :]
         k = _bf16_rope(_bf16_norm(tl.load(src), k_weight[None, :], EPS), cos, sin, ROWS, 1)
         v = tl.load(src + HEAD_DIM)
         if k_scale_ptr is not None:
@@ -644,22 +667,145 @@ def _prefill_kv(
         )
 
 
-def _supports_tiled_kv(key_cache, value_cache, index_cache, k_scale) -> bool:
-    page_size, head_dim = 128, 128
-    if key_cache.shape[1] != page_size or index_cache.shape[1:] != (page_size, head_dim):
-        return False
-    if key_cache.dtype != index_cache.dtype or key_cache.shape[0] * key_cache.stride(0) >= 2**31:
-        return False
-    if torch.bfloat16 == key_cache.dtype:
-        return key_cache.is_contiguous() and value_cache.is_contiguous()
+@triton.jit
+def _decode_qk_tile(
+    src, weights, c, s, ROWS: tl.constexpr, HEADS: tl.constexpr, HEAD_DIM: tl.constexpr, EPS: tl.constexpr
+):
+    # Each token carries multiple local Q heads and one K head.
+    width: tl.constexpr = (HEADS + 1) * HEAD_DIM
+    raw = tl.load(src + tl.arange(0, width)[None, :])
+    x = tl.reshape(raw, (ROWS * (HEADS + 1), HEAD_DIM)).to(tl.float32)
+    rms = tl.rsqrt(tl.sum(x * x, 1) / HEAD_DIM + EPS)
+    norm = tl.reshape(x * rms[:, None], (ROWS, HEADS + 1, HEAD_DIM)) * weights[None, :, :]
+    y = tl.reshape(norm.to(tl.bfloat16), (ROWS * (HEADS + 1), HEAD_DIM))
+    y = tl.reshape(_bf16_rope(y, c, s, ROWS, HEADS + 1), (ROWS, width))
+    q = extract_slice(y, (0, 0), (ROWS, HEADS * HEAD_DIM), (1, 1))
+    k = extract_slice(y, (0, HEADS * HEAD_DIM), (ROWS, HEAD_DIM), (1, 1))
+    return q, k
 
-    # C8 shares a page between K, V and one FP32 scale per token.
-    page_bytes = page_size * (2 * head_dim + 4)
+
+@triton.jit
+def _decode_weights(q_ptr, k_ptr, HEADS: tl.constexpr, HEAD_DIM: tl.constexpr):
+    col = tl.arange(0, HEAD_DIM)
+    wq = tl.load(q_ptr + col).to(tl.float32)
+    wk = tl.load(k_ptr + col).to(tl.float32)
+    return 1.0 + tl.where(tl.arange(0, HEADS + 1)[:, None] < HEADS, wq[None, :], wk[None, :])
+
+
+@triton.jit(do_not_specialize=["tokens", "actual"])
+def _minimax_decode_tile(
+    packed_ptr,
+    index_ptr,
+    cos_sin_ptr,
+    positions_ptr,
+    q_weight_ptr,
+    k_weight_ptr,
+    iq_weight_ptr,
+    ik_weight_ptr,
+    query_ptr,
+    iq_ptr,
+    key_ptr,
+    value_ptr,
+    index_cache_ptr,
+    slots_ptr,
+    index_slots_ptr,
+    k_scale_ptr,
+    v_scale_ptr,
+    index_scale_ptr,
+    tokens,
+    actual,
+    ROWS: tl.constexpr,
+    Q_HEADS: tl.constexpr,
+    IQ_HEADS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    ROTARY_DIM: tl.constexpr,
+    INPUT_STRIDE: tl.constexpr,
+    INDEX_STRIDE: tl.constexpr,
+    INDEX_OFFSET: tl.constexpr,
+    PAGE: tl.constexpr,
+    CACHE_STRIDE: tl.constexpr,
+    SCALE_STRIDE: tl.constexpr,
+    INDEX_PAGE: tl.constexpr,
+    EPS: tl.constexpr,
+):
+    qw = _decode_weights(q_weight_ptr, k_weight_ptr, Q_HEADS, HEAD_DIM)
+    iw = _decode_weights(iq_weight_ptr, ik_weight_ptr, IQ_HEADS, HEAD_DIM)
+    cols = tl.arange(0, HEAD_DIM)
+    if k_scale_ptr is not None:
+        vs = tl.load(v_scale_ptr + cols).to(tl.float32)
+    for group in range(tl.program_id(0), tokens // ROWS, tl.num_programs(0)):
+        base = group * ROWS
+        row = base + tl.arange(0, ROWS)
+        c, s = _tile_cos_sin(cos_sin_ptr, positions_ptr, base, ROWS, True, ROTARY_DIM)
+        x = packed_ptr + row[:, None] * INPUT_STRIDE
+        ix = index_ptr + row[:, None] * INDEX_STRIDE + INDEX_OFFSET
+        q, k = _decode_qk_tile(x, qw, c, s, ROWS, Q_HEADS, HEAD_DIM, EPS)
+        tl.store(query_ptr + row[:, None] * (Q_HEADS * HEAD_DIM) + tl.arange(0, Q_HEADS * HEAD_DIM)[None, :], q)
+        iq, ik = _decode_qk_tile(ix, iw, c, s, ROWS, IQ_HEADS, HEAD_DIM, EPS)
+        tl.store(iq_ptr + row[:, None] * (IQ_HEADS * HEAD_DIM) + tl.arange(0, IQ_HEADS * HEAD_DIM)[None, :], iq)
+        v = tl.load(x + (Q_HEADS + 1) * HEAD_DIM + cols[None, :])
+        if k_scale_ptr is not None:
+            key, ks = _quantize_rows(k)
+            val = _quantize_int8(v.to(tl.float32), vs[None, :])
+        else:
+            key, val, ks = k, v, None
+        if index_scale_ptr is not None:
+            index_key, iscale = _quantize_rows(ik)
+        else:
+            index_key, iscale = ik, None
+        _write_rows(
+            key_ptr,
+            value_ptr,
+            k_scale_ptr,
+            slots_ptr,
+            base,
+            key,
+            val,
+            ks,
+            ROWS,
+            PAGE,
+            HEAD_DIM,
+            CACHE_STRIDE,
+            SCALE_STRIDE,
+            actual,
+        )
+        _write_rows(
+            index_cache_ptr,
+            None,
+            index_scale_ptr,
+            index_slots_ptr,
+            base,
+            index_key,
+            None,
+            iscale,
+            ROWS,
+            INDEX_PAGE,
+            HEAD_DIM,
+            INDEX_PAGE * HEAD_DIM,
+            INDEX_PAGE,
+            actual,
+        )
+
+
+def _supports_tiled_kv(key_cache, value_cache, index_cache, k_scale):
+    # The tiled store emits one complete local KV head per slot.
+    pages, page_size, heads, dim = key_cache.shape
+    if heads != 1 or index_cache.shape[1:] != (page_size, dim):
+        return False
+    if pages * key_cache.stride(0) >= 2**31:
+        return False
+    if key_cache.dtype == torch.bfloat16:
+        return key_cache.is_contiguous() and value_cache.is_contiguous() and k_scale is None
+    if key_cache.dtype != torch.int8 or k_scale is None:
+        return False
+    # A singleton page can lose its outer stride when split into K, V and scale views.
+    if pages == 1:
+        return key_cache.is_contiguous() and value_cache.is_contiguous()
+    stride = key_cache.stride(0)
     return (
-        key_cache.dtype == torch.int8
-        and k_scale is not None
-        and key_cache.stride() == value_cache.stride() == (page_bytes, head_dim, head_dim, 1)
-        and k_scale.stride(0) * k_scale.element_size() == page_bytes
+        stride >= page_size * dim
+        and key_cache.stride() == value_cache.stride() == (stride, dim, dim, 1)
+        and k_scale.stride(0) * k_scale.element_size() == stride
     )
 
 
@@ -694,6 +840,7 @@ def minimax_qknorm_rope_cache(
     compact_a8c4: bool = False,
     has_prefill: bool = False,
     tile_prefill: bool = False,
+    tile_decode: bool = False,
     mxfp4_scales: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return Q/index Q and insert K/V/index K.
@@ -823,32 +970,86 @@ def minimax_qknorm_rope_cache(
     vector_cores = get_vectorcore_num()
     num_programs = min(num_tokens, vector_cores)
     kv_rows, min_tokens = _C8_PREFILL if k_scale is not None else _BF16_PREFILL
-    # The tiled kernels require complete TP4 rows and 32-bit offsets.
-    if (
+    prefill = (
         tile_prefill
         and num_tokens == num_actual_tokens
         and num_tokens >= min_tokens
         and num_tokens % kv_rows == 0
-        and (num_q_heads, num_kv_heads, num_index_heads, head_dim, rotary_dim) == (16, 1, 1, 128, 64)
+        and num_index_heads == 1
         and index_packed is packed
+        and packed.is_contiguous()
+        and key_cache.dtype == index_cache.dtype
+    )
+    decode = tile_decode and not has_prefill and num_tokens % _TILE_ROWS == 0
+    if (
+        (prefill or decode)
+        and max(num_q_heads, num_index_heads) * head_dim * _TILE_ROWS * 4 <= _MAX_QUERY_TILE_BYTES
+        # Both rotary halves use complete 32-byte BF16 vectors.
+        and rotary_dim % 32 == 0
         and not materialize_index_key
         and index_query_out is None
+        and a8c4_cache is None
         and query.dtype == index_query.dtype == cos_sin_cache.dtype == torch.bfloat16
         and all(w.dtype == torch.bfloat16 for w in (q_weight, k_weight, index_q_weight, index_k_weight))
         and positions.is_contiguous()
         and all(x.dtype in (torch.int32, torch.int64) for x in (positions, slot_mapping, index_slot_mapping))
-        and all(x.is_contiguous() and x.numel() < 2**31 for x in (packed, cos_sin_cache, index_cache))
+        and all(x.is_contiguous() and x.numel() < 2**31 for x in (cos_sin_cache, index_cache))
+        and packed.stride(0) * num_tokens < 2**31
+        and index_packed.stride(0) * num_tokens < 2**31
         and _supports_tiled_kv(key_cache, value_cache, index_cache, k_scale)
     ):
-        _bf16_prefill_q[(min(vector_cores, num_tokens // _BF16_Q_ROWS),)](
+        if decode:
+            _minimax_decode_tile[(min(vector_cores, num_tokens // _TILE_ROWS),)](
+                packed,
+                index_packed,
+                cos_sin_cache,
+                positions,
+                q_weight,
+                k_weight,
+                index_q_weight,
+                index_k_weight,
+                query,
+                index_query,
+                key_cache,
+                value_cache,
+                index_cache,
+                slot_mapping,
+                index_slot_mapping,
+                k_scale,
+                v_scale,
+                index_scale,
+                num_tokens,
+                num_actual_tokens,
+                _TILE_ROWS,
+                num_q_heads,
+                num_index_heads,
+                head_dim,
+                rotary_dim,
+                packed.stride(0),
+                index_packed.stride(0),
+                index_offset,
+                key_cache.shape[1],
+                key_cache.stride(0),
+                k_scale.stride(0) if k_scale is not None else 0,
+                index_cache.shape[1],
+                eps,
+                enable_fp_fusion=False,
+                multibuffer=False,
+            )
+            return query, index_query
+        _bf16_prefill_q[(min(vector_cores, num_tokens // _TILE_ROWS),)](
             packed,
             cos_sin_cache,
             positions,
             q_weight,
             query,
             num_tokens,
-            _BF16_Q_ROWS,
+            _TILE_ROWS,
             eps,
+            num_q_heads,
+            head_dim,
+            rotary_dim,
+            packed.stride(0),
             enable_fp_fusion=False,
             multibuffer=False,
         )
@@ -873,6 +1074,11 @@ def minimax_qknorm_rope_cache(
             key_cache.stride(0),
             k_scale.stride(0) if k_scale is not None else 0,
             eps,
+            num_q_heads * head_dim,
+            head_dim,
+            rotary_dim,
+            packed.stride(0),
+            key_cache.shape[1],
             enable_fp_fusion=False,
             multibuffer=False,
         )

@@ -44,21 +44,41 @@ both outputs and all cache bytes against native quantization and scatter.
   3. INT8 index mode (`index_scale` given): the post-RoPE FP32 index K is rounded through BF16 and back — matching the separate A8C8 path, which quantizes the post-Rope BF16 tensor — then the per-token abs-max scale is computed (`max|x| * (1/127)`, zero-amplitude tokens get 1.0), values are rounded to nearest-even (hand-written because Triton's float-to-int cast truncates), clipped to `[-127, 127]`, and the int8 row plus its scale are stored in the same launch.
   4. INT8 main-cache mode (`k_scale`/`v_scale` given): main K is quantized per (token, head) and V is divided by the static per-channel `v_scale` table in-register, per the GBSA quantType=7 write contract.
   5. The model calls this through the opaque op `minimax_m3_fused_sparse_forward`, then runs the indexer and sparse attention. The original cache-insertion path is not called again.
-- **Supported modes**: BF16 NPU input, main and index head dimension 128, at most 262144 tokens including graph padding. Packed `[Q | K | V | index Q | index K]` projections and separate QKV/index projections are both supported. The main K/V caches may additionally be INT8 (GBSA quantType=7 KV cache with the `k_scale` ledger and static `v_scale` table), and the index cache may independently be INT8 with its C8 cache-spec FP32 scale companion; the kernel signature is unchanged — `INDEX_INT8`/`KV_INT8` are `tl.constexpr`s and the launch always passes tensors, using the caches themselves as dummy pointers when no ledger is given. Other shapes keep the existing prepare path.
+- **Supported modes**: BF16 NPU input, main and index head dimension 128, at most 262144 tokens including graph padding. Packed `[Q | K | V | index Q | index K]` projections and separate QKV/index projections are both supported. The main K/V caches may additionally be INT8 (GBSA quantType=7 KV cache with the `k_scale` ledger and static `v_scale` table), and the index cache may independently be INT8 with its C8 cache-spec FP32 scale companion; in the original kernel, `INDEX_INT8`/`KV_INT8` are `tl.constexpr`s and the launch always passes tensors, using the caches themselves as dummy pointers when no ledger is given. Other shapes keep the existing prepare path.
 
-## A3 packed prefill
+## A3 tiled prepare
 
-On A3, `MiniMaxM3SparseAttention` sets `tile_prefill=True` for pure
-prefill. The wrapper checks the local head layout, which MiniMax M3.1 Flash
-uses at TP4. It accepts packed BF16 rows in the order Q (16 heads),
-K, V, index Q and index K (one head each). Each head has 128 elements.
-NeoX RoPE rotates the first 64. Each tile reuses the weights and positions.
-The four-row Q tile and the 16-row C8 or 32-row BF16 cache tile have different
-sizes because Q spans 16 heads. The implementation preserves the BF16
-rounding after normalization and rotation.
+The wrapper derives the Q widths, rotary width, strides and index offset
+from the local projections. Both paths require one local KV head, equal
+main and index page lengths, contiguous BF16 rotary data and a contiguous
+index cache. Each rotary half must span whole 32-byte BF16 vectors.
+Each FP32 query tile is limited to 32 KiB to leave space for reductions,
+the key head and RoPE. Unsupported layouts and mixed steps use the original
+kernel.
 
-K and V use 128-token pages. A C8 page occupies 33,280 bytes, including
-128 FP32 key scales. Index K and its scales are separate contiguous arrays.
+### Decode
+
+For pure decode, `tile_decode=True` selects `_minimax_decode_tile` for
+complete four-row tiles. A single launch processes both projections, reuses
+the same positions and supports replicated index queries with Indexer CP.
+Each projection uses its own stride. Separate projections have zero index
+offset. The kernel computes all padded queries but masks slot loads beyond
+the actual token count. It checks the two slot maps independently, so a
+tile with no local index keys can still write the main cache.
+
+The single-card `test_a3_tiled_prepare` cases cover four index Q heads,
+invalid slots, graph padding, partial-tile fallback and shared C8 pages.
+
+### Prefill
+
+For pure prefill, `tile_prefill=True` allows packed BF16 rows with one local
+index Q head. The four-row Q tile and the 16-row C8 or 32-row BF16 cache
+tile handle different projection widths. For example, at TP4 MiniMax M3.1
+Flash has 16 Q heads and one head each for K, V, index Q and index K.
+Each head has 128 elements and NeoX RoPE rotates the first 64. In this
+layout a 128-token C8 page occupies 33,280 bytes including its FP32 key
+scales. Index K and its scales are separate contiguous arrays.
+
 The BF16 caches are contiguous. Each tile checks the main and index slot
 maps independently. If all slots are consecutive and stay in the same
 contiguous region, one tile writes all rows. Otherwise, each valid slot
@@ -74,11 +94,12 @@ partial tiles, other head layouts and unsupported strides keep the original
 kernel. The tiled kernels extend the original implementation in this file.
 Their specialization keys include the tile dimensions, data types, pointer
 alignment, cache strides, optional scale buffers and normalization epsilon.
-Token count is a runtime integer with `do_not_specialize`. Changing only
-the number of complete tiles reuses the same specialization. No new
-warmup registration is needed to run this eager path.
+Decode also specializes on local head counts, strides and rotary width.
+Its `tokens` and `actual` bounds use `do_not_specialize`. Changing only the
+number of complete tiles reuses the same specialization. No additional
+warmup registration is required.
 
-The `test_tp4_prefill_tiles` cases in the INT8 nightly file below compare
+The `test_a3_tiled_prepare` cases in the INT8 nightly file below compare
 both returned tensors, all cache and scale buffers and the input projection
 exactly with the original kernel. They verify dispatch one aligned tile
 below, at and above each threshold and fallback on a partial tile.
@@ -102,6 +123,7 @@ negative main and index slots, and shared physical C8 pages.
 | `a8c4_cache` | Output buffers | Optional views in the order packed K, packed V, K scales, V scales | uint8 data, bfloat16 scales |
 | `compact_a8c4` | Attribute | Write main K/V exclusively into the supplied compact views | bool |
 | `query_dtype` | Attribute | Optional explicit main Q dtype. With `query_fp8=True`, the explicit dtype must also be FP8 E4M3 | optional torch dtype |
+| `tile_decode` | Attribute | Allow A3 pure decode tiling with independent slot masks | bool, defaults to false |
 | `tile_prefill` | Attribute | Allow A3 pure prefill tiling when the row count and layout are eligible | bool, defaults to false |
 | `query_fp8` | Attribute | Saturate and store the main query as FP8; defaults to false | bool |
 | query, index query | Output | Main query follows `query_fp8`; index query follows its cache: FP8 caches carry an FP8 index query, INT8 caches keep the query in BF16 (it is quantized per token at score entry) | bfloat16 or float8_e4m3fn / index cache dtype, BF16 under int8 |
@@ -117,7 +139,7 @@ negative main and index slots, and shared physical C8 pages.
 - The GBSA wrapper reuses an already-FP8 query without another clamp or cast. This is independent of the compiler `fuse_qknorm_rope` pass.
 - INT8 index mode quantizes the post-RoPE index K after an FP32→BF16→FP32 round trip, so its input to quantization is bit-identical to the BF16 cache path. Rounding is round-to-nearest-even: quotients go through `tl.div_rn` (IEEE-correctly-rounded division) and `tl.extra.cann.libdevice.nearbyint` (half-to-even), then clip to `[-127, 127]`; a zero-amplitude token yields a scale of exactly 1.0. The `(int8 value, scale)` pair is self-consistent, which is the contract the scoring op requires.
 - INT8 main caches (`KV_INT8`) follow the GBSA quantType=7 write contract: K is symmetrically quantized per (token, head) with `max|x|/127` scales (zero rows get 1.0), round-to-nearest-even, clipped to `[-127, 127]`; V is divided by the per-channel `v_scale` table with the same rounding. The K-scale entry lands at the `[page, head, token]` address of the slot, matching the eager `npu_scatter_nd_update_sk` fallback bit for bit; the eager `npu_dynamic_quant` truncates ties where the kernel rounds them, and each side stays self-consistent with the scale it writes.
-- `INDEX_INT8` and `KV_INT8` are `tl.constexpr`s, so BF16-only launches compile to the exact pre-INT8 product (verified bit-identical outputs). The kernel argument list always receives tensors for the ledger slots (`index_cache`/`key_cache` as dummies when unused), so the optional scales do not flip the kernel signature between `None` and tensor and create no extra specialization beyond the two-state constexprs and the int8 pointer dtypes.
+- In the original kernel, `INDEX_INT8` and `KV_INT8` are `tl.constexpr`s, so BF16-only launches compile to the exact pre-INT8 product (verified bit-identical outputs). The kernel argument list always receives tensors for the ledger slots (`index_cache`/`key_cache` as dummies when unused), so the optional scales do not flip the kernel signature between `None` and tensor and create no extra specialization beyond the two-state constexprs and the int8 pointer dtypes.
 - A forward without attention metadata only zeroes the attention output and does not touch the cache.
 - No new environment variable. MoE, FlashComm, and speculative-decoding policy are unchanged.
 

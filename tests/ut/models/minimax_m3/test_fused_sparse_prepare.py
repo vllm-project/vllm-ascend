@@ -396,7 +396,7 @@ def make_layer():
     return SimpleNamespace(
         main_kv_cache_format="native",
         _wire_prefill=False,
-        _tile_prefill=False,
+        _tile_qk=False,
         use_dspark=False,
         kv_cache_torch_dtype=torch.bfloat16,
         indexer=SimpleNamespace(impl=SimpleNamespace(use_mxfp4=False)),
@@ -538,7 +538,7 @@ def test_fused_op_routes_to_layer_and_fake_has_no_side_effects():
 )
 def test_fused_cache_insert_precedes_indexer_and_attention(use_dspark, prefills, decodes, tiled):
     layer = make_layer()
-    layer._tile_prefill = True
+    layer._tile_qk = True
     layer.use_dspark = use_dspark
     layer.layer_name = "main"
     layer.num_heads, layer.num_kv_heads, layer.num_idx_heads = 16, 1, 1
@@ -592,6 +592,7 @@ def test_fused_cache_insert_precedes_indexer_and_attention(use_dspark, prefills,
     assert kernel.call_args.args[12] == 3
     assert kernel.call_args.kwargs["query_fp8"] is False
     assert kernel.call_args.kwargs["tile_prefill"] is tiled
+    assert kernel.call_args.kwargs["tile_decode"] is (prefills == 0 and decodes > 0)
     layer._insert_kv.assert_not_called()
 
 

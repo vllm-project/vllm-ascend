@@ -326,13 +326,17 @@ def test_minimax_qknorm_rope_cache_int8_v_divides_in_fp32():
     )
 
 
-@pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A3, reason="A3 packed prefill")
+@pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A3, reason="A3 tiled prepare")
 @pytest.mark.parametrize("dtype,minimum,tile", [(torch.int8, 1536, 16), (torch.bfloat16, 4096, 32)])
-@pytest.mark.parametrize("case", ["below", "at", "above", "partial", "cross_page", "invalid"])
-def test_tp4_prefill_tiles(dtype, minimum, tile, case, monkeypatch):
+@pytest.mark.parametrize(
+    "case", ["below", "at", "above", "partial", "cross_page", "invalid", "decode_cp", "decode_pad", "decode_tail"]
+)
+def test_a3_tiled_prepare(dtype, minimum, tile, case, monkeypatch):
     """Check the actual dispatch and all outputs against the original kernel."""
     from vllm_ascend.ops.triton.msa import minimax_qknorm_rope_cache as op
 
+    decode = case.startswith("decode")
+    q_heads, index_heads = (16, 4) if decode else (16, 1)
     tokens = {
         "below": minimum - tile,
         "at": minimum,
@@ -340,13 +344,16 @@ def test_tp4_prefill_tiles(dtype, minimum, tile, case, monkeypatch):
         "partial": minimum + 1,
         "cross_page": 13312,
         "invalid": 16384,
+        "decode_cp": 256,
+        "decode_pad": 88,
+        "decode_tail": 87,
     }[case]
     rng = torch.Generator().manual_seed(7)
 
     def rand(*shape):
         return torch.randn(*shape, generator=rng).bfloat16().npu()
 
-    packed = rand(tokens, 20 * 128)
+    packed = rand(tokens, (q_heads + 2 + index_heads + 1) * 128)
     original = packed.clone()
     cos_sin = rand(tokens, 64)
     weights = [rand(128) for _ in range(4)]
@@ -360,6 +367,17 @@ def test_tp4_prefill_tiles(dtype, minimum, tile, case, monkeypatch):
         slots[::17] = -1
         index_slots = torch.randperm(tokens, generator=rng, dtype=torch.int32).npu()
         index_slots[::19] = -1
+    actual_tokens = tokens
+    if decode:
+        positions = positions.flip(0)
+        slots = slots.int().roll(3)
+        index_slots = index_slots.long().roll(5)
+        index_slots[8:32] = -1
+        slots[32:36] = -1
+        index_slots[36::9] = -1
+        if case == "decode_pad":
+            actual_tokens -= 3
+            slots, index_slots = slots[:actual_tokens], index_slots[:actual_tokens]
     pages = (tokens + 127) // 128
 
     def launch(tiled):
@@ -387,26 +405,28 @@ def test_tp4_prefill_tiles(dtype, minimum, tile, case, monkeypatch):
             index,
             slots,
             index_slots,
-            tokens,
-            16,
+            actual_tokens,
+            q_heads,
             1,
-            1,
+            index_heads,
             EPS,
-            tile_prefill=tiled,
+            tile_prefill=tiled and not decode,
+            tile_decode=tiled and decode,
             **scales,
         )
         return q, iq, key, value, index, *scales.values()
 
     baseline = launch(False)
     launches = []
-    run = op._prefill_kv.run
+    kernel = op._minimax_decode_tile if decode else op._prefill_kv
+    run = kernel.run
 
     def record(*args, **kwargs):
         launches.append(True)
         return run(*args, **kwargs)
 
-    monkeypatch.setattr(op._prefill_kv, "run", record)
+    monkeypatch.setattr(kernel, "run", record)
     for actual, expected in zip(launch(True), baseline, strict=True):
         torch.testing.assert_close(actual, expected, atol=0, rtol=0)
-    assert len(launches) == int(case not in ("below", "partial"))
+    assert len(launches) == int(case not in ("below", "partial", "decode_tail"))
     torch.testing.assert_close(packed, original, atol=0, rtol=0)
