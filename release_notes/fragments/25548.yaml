@@ -1,0 +1,9 @@
+pr: 25548
+entries:
+  - category: config
+    text: >-
+      The legacy `VLLM_ASCEND_ENABLE_FLASHCOMM1` environment variable is no longer
+      supported. FlashComm/SP is now enabled only through
+      `--additional-config '{"enable_flashcomm1": true}'`; deployments that still
+      export the environment variable keep FlashComm/SP off and must add the
+      additional-config switch instead.

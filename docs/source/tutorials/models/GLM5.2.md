@@ -215,7 +215,6 @@ variable in the selected script. Use the same checkpoint path on all nodes.
     export HCCL_BUFFSIZE=400
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     export TASK_QUEUE_ENABLE=1
-    export VLLM_ASCEND_ENABLE_FLASHCOMM1=1
 
 
     vllm serve /root/.cache/modelscope/hub/models/vllm-ascend/GLM-5.3-w4a4c8-mxfp4 \
@@ -363,7 +362,6 @@ If you want to deploy a multi-node environment, first verify the data-plane netw
     export HCCL_CONNECT_TIMEOUT=1800
     export HCCL_BUFFSIZE=1200
 
-    export VLLM_ASCEND_ENABLE_FLASHCOMM1=1
 
     export OMP_PROC_BIND=false
     export OMP_NUM_THREADS=10
@@ -448,7 +446,6 @@ If you want to deploy a multi-node environment, first verify the data-plane netw
     export HCCL_CONNECT_TIMEOUT=1800
     export HCCL_BUFFSIZE=1200
 
-    export VLLM_ASCEND_ENABLE_FLASHCOMM1=1
 
     export OMP_PROC_BIND=false
     export OMP_NUM_THREADS=10

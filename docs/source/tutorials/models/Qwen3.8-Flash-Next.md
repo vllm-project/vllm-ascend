@@ -2344,7 +2344,6 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
     export VLLM_SERVER_DEV_MODE=1
     export VLLM_USE_V2_MODEL_RUNNER=1
     export PYTHONHASHSEED=0
-    export VLLM_ASCEND_PLE_BACKEND=torch
     export ACL_OP_INIT_MODE=1
     export ASCEND_ENABLE_USE_FABRIC_MEM=1
     export VLLM_HOST_IP="${local_ip}"
@@ -2415,7 +2414,6 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
     export VLLM_SERVER_DEV_MODE=1
     export VLLM_USE_V2_MODEL_RUNNER=1
     export PYTHONHASHSEED=0
-    export VLLM_ASCEND_PLE_BACKEND=torch
     export OMP_NUM_THREADS=1
     export OPENBLAS_NUM_THREADS=1
     export OMP_PROC_BIND=false
