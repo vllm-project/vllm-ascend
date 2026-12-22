@@ -33,6 +33,51 @@ except ImportError:
     _HAS_TRITON = False
 
 
+def _zero_expand_output(
+    output_tensor: torch.Tensor,
+    token_mask: torch.Tensor,
+    slice_offset: int,
+    slice_size: int,
+) -> None:
+    # The Ascend C++ expand kernels (csrc/kernels/bgmv_expand.cpp and
+    # sgmv_expand.cpp) always accumulate into output_tensor: ScaleOutput() does
+    # Add(yLocal, yLocal, yInLocalFP32), and add_inputs is not part of the C++
+    # op signature. To honor the vllm torch_ops contract for add_inputs=False
+    # (overwrite instead of accumulate), clear the target slice of every row
+    # that the kernel is going to write before launching it. Rows whose LoRA
+    # index is negative are skipped by the kernel (reqLoRAIndex_ < 0 -> continue),
+    # so they are left untouched, matching vllm's -1 "no active adapter" sentinel.
+    # masked_fill_ works on non-contiguous views and the mask lives on the
+    # device, so no host synchronization is introduced.
+    if token_mask.numel() != output_tensor.size(0):
+        return
+    width = output_tensor.size(1)
+    if slice_size <= 0 or slice_offset < 0 or slice_offset + slice_size > width:
+        return
+    output_tensor[:, slice_offset:slice_offset + slice_size].masked_fill_(token_mask.unsqueeze(1), 0)
+
+
+def _sgmv_token_mask(
+    lora_indices_tensor: torch.Tensor,
+    seq_len_tensor: torch.Tensor,
+    num_tokens: int,
+) -> torch.Tensor:
+    # The sgmv kernels map each token to a request by walking seq_len_tensor
+    # (cumulative lengths) and look up lora_indices_tensor[request]; tokens past
+    # the end of seq_len_tensor are treated as index -1 (skipped). Rebuild the
+    # same mapping on device with cumsum + searchsorted, avoiding a host sync.
+    device = seq_len_tensor.device
+    if lora_indices_tensor.numel() == 0 or seq_len_tensor.numel() == 0:
+        return torch.zeros(num_tokens, dtype=torch.bool, device=device)
+    ends = torch.cumsum(seq_len_tensor.to(torch.int64), 0)
+    token_ids = torch.arange(num_tokens, device=device, dtype=torch.int64)
+    batch_ids = torch.searchsorted(ends, token_ids, right=True)
+    in_range = batch_ids < ends.numel()
+    safe_ids = batch_ids.clamp(max=ends.numel() - 1)
+    valid = lora_indices_tensor[safe_ids] >= 0
+    return valid & in_range
+
+
 def bgmv_shrink(
     inputs: torch.Tensor,
     lora_a_weights: torch.Tensor,
@@ -40,6 +85,25 @@ def bgmv_shrink(
     lora_indices_tensor: torch.Tensor,
     scaling: float = 1.0,
 ):
+    # The Ascend C++ kernel (csrc/kernels/bgmv_shrink.cpp) always writes the
+    # output in float32 (Y_T = float), regardless of output_tensor's dtype, and
+    # the C++ binding does not check output_tensor.dtype. Feeding a non-float32
+    # output (e.g. bf16, which vllm's torch ops freely accept) makes the kernel
+    # write 4 bytes per element into a 2-byte buffer and silently corrupt memory.
+    # Honor the contract: accumulate into a float32 tensor and cast back when the
+    # caller's output is not float32. In production the LoRA shrink buffer is
+    # already float32 (see punica_npu.py), so this branch is a no-op there.
+    if output_tensor.dtype != torch.float32:
+        out = output_tensor.to(torch.float32)
+        torch.ops._C_ascend.bgmv_shrink(
+            inputs,
+            lora_a_weights,
+            lora_indices_tensor,
+            out,
+            scaling,
+        )
+        output_tensor.copy_(out)
+        return output_tensor
     return torch.ops._C_ascend.bgmv_shrink(
         inputs,
         lora_a_weights,
@@ -56,6 +120,16 @@ def bgmv_expand(
     lora_indices_tensor: torch.Tensor,
     add_inputs: bool = True,
 ):
+    # The Ascend C++ kernel (csrc/kernels/bgmv_expand.cpp) always reads the input
+    # in float32 (X_T = float), regardless of inputs' dtype, and the C++ binding
+    # does not check inputs.dtype. Feeding a non-float32 input (e.g. bf16) makes
+    # the kernel read 4 bytes per element from a 2-byte buffer, producing garbage.
+    # Honor the contract by casting the input to float32. In production the input
+    # is the float32 shrink buffer, so this is a no-op there.
+    if inputs.dtype != torch.float32:
+        inputs = inputs.to(torch.float32)
+    if not add_inputs:
+        _zero_expand_output(output_tensor, lora_indices_tensor >= 0, 0, output_tensor.size(1))
     torch.ops._C_ascend.bgmv_expand(
         inputs,
         lora_b_weights,
@@ -76,6 +150,11 @@ def bgmv_expand_slice(
     slice_size: int,
     add_inputs: bool = True,
 ):
+    # See bgmv_expand: the kernel reads the input as float32.
+    if inputs.dtype != torch.float32:
+        inputs = inputs.to(torch.float32)
+    if not add_inputs:
+        _zero_expand_output(output_tensor, lora_indices_tensor >= 0, slice_offset, slice_size)
     torch.ops._C_ascend.bgmv_expand(
         inputs, lora_b_weights, lora_indices_tensor, output_tensor, slice_offset, slice_size
     )
@@ -94,6 +173,12 @@ def sgmv_shrink(
     token_nums: int,
     scaling: float,
 ):
+    # See bgmv_shrink: the kernel writes the output as float32.
+    if output_tensor.dtype != torch.float32:
+        out = output_tensor.to(torch.float32)
+        torch.ops._C_ascend.sgmv_shrink(inputs, lora_a_weights, lora_indices_tensor, seq_len_tensor, out, scaling)
+        output_tensor.copy_(out)
+        return output_tensor
     return torch.ops._C_ascend.sgmv_shrink(
         inputs, lora_a_weights, lora_indices_tensor, seq_len_tensor, output_tensor, scaling
     )
@@ -111,6 +196,12 @@ def sgmv_expand(
     token_nums: int,
     add_inputs: bool = False,
 ):
+    # See bgmv_expand: the kernel reads the input as float32.
+    if inputs.dtype != torch.float32:
+        inputs = inputs.to(torch.float32)
+    if not add_inputs:
+        token_mask = _sgmv_token_mask(lora_indices_tensor, seq_len_tensor, output_tensor.size(0))
+        _zero_expand_output(output_tensor, token_mask, 0, output_tensor.size(1))
     torch.ops._C_ascend.sgmv_expand(
         inputs,
         lora_b_weights,
@@ -137,6 +228,12 @@ def sgmv_expand_slice(
     slice_size: int,
     add_inputs: bool = False,
 ):
+    # See bgmv_expand: the kernel reads the input as float32.
+    if inputs.dtype != torch.float32:
+        inputs = inputs.to(torch.float32)
+    if not add_inputs:
+        token_mask = _sgmv_token_mask(lora_indices_tensor, seq_len_tensor, output_tensor.size(0))
+        _zero_expand_output(output_tensor, token_mask, slice_offset, slice_size)
     torch.ops._C_ascend.sgmv_expand(
         inputs, lora_b_weights, lora_indices_tensor, seq_len_tensor, output_tensor, slice_offset, slice_size
     )
