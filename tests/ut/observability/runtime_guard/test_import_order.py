@@ -60,7 +60,8 @@ def test_constants_module_is_dependency_free():
     import vllm_ascend.observability.runtime_config._constants as constants
 
     src = Path(constants.__file__).read_text(encoding="utf-8")
-    assert "import vllm_ascend" not in src
+    # No vllm_ascend dependency in either import style (import / from-import).
+    assert not any(line.strip().startswith(("import vllm_ascend", "from vllm_ascend")) for line in src.splitlines())
     assert not getattr(constants, "__path__", None)
 
 

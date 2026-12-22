@@ -46,7 +46,12 @@ def __getattr__(name: str) -> Any:
     if name in _LAZY_CONFIG_EXPORTS:
         from vllm_ascend.observability.runtime_config import config as _config
 
-        return getattr(_config, name)
+        # Cache in globals() so __getattr__ runs only once per name (PEP 562
+        # convention): repeated attribute access and runtime introspection
+        # tools (typing.get_type_hints) go through the plain module dict.
+        val = getattr(_config, name)
+        globals()[name] = val
+        return val
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
