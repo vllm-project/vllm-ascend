@@ -439,8 +439,6 @@ def test_npu_offloading_worker_slab_pack_opt_in_and_shutdown(
         alloc_calls.append((tuple(size), bool(pin_memory)))
         return real_zeros(size, dtype=dtype, device=device, pin_memory=False)
 
-    created_handlers: list[SimpleNamespace] = []
-
     class _DummyHandler:
         def __init__(self, npu_tensors, cpu_tensors, **_kwargs) -> None:
             self.npu_tensors = npu_tensors
@@ -450,6 +448,8 @@ def test_npu_offloading_worker_slab_pack_opt_in_and_shutdown(
 
         def shutdown(self) -> None:
             self.closed = True
+
+    created_handlers: list[_DummyHandler] = []
 
     monkeypatch.setattr(cpu_npu_mod, "is_pin_memory_available", lambda: True)
     monkeypatch.setattr(cpu_npu_mod, "register_pinned_host_memory", lambda: None)
