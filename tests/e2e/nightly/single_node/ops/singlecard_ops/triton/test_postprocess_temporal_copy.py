@@ -426,7 +426,8 @@ def test_kimi_k3_full_recurrent_layer_grid(tp):
     reason="Requires Ascend A2/A3/A5",
 )
 @pytest.mark.parametrize("skip_temporal", [False, True])
-def test_postprocess_positional_state_ignores_accept_token_bias(skip_temporal):
+@pytest.mark.parametrize("temporal_tiles", [1, 2])
+def test_postprocess_positional_state_ignores_accept_token_bias(skip_temporal, temporal_tiles):
     """Positional states (conv_width < 0) copy from src_block_idx even when accept_token_bias > 0."""
     torch.manual_seed(11)
     state_bytes = 4096
@@ -457,7 +458,7 @@ def test_postprocess_positional_state_ignores_accept_token_bias(skip_temporal):
         return torch.tensor(values, dtype=dtype, device="npu")
 
     accepted_out = _t([99, 99], torch.int32)
-    postprocess_mamba_fused_kernel[(2, 2, 1)](
+    postprocess_mamba_fused_kernel[(2, 2, temporal_tiles)](
         _t([4, 4], torch.int32),
         _t([1, 0], torch.int32),
         None,
@@ -482,7 +483,7 @@ def test_postprocess_positional_state_ignores_accept_token_bias(skip_temporal):
         HAS_IDX_MAPPING=False,
         PRECOMPUTED_NEW_COMPUTED=True,
         SKIP_TEMPORAL_STATE_COPY=skip_temporal,
-        TEMPORAL_TILES=1,
+        TEMPORAL_TILES=temporal_tiles,
     )
     torch.npu.synchronize()
     assert torch.equal(pos_state.cpu(), pos_ref)
