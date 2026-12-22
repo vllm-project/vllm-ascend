@@ -59,7 +59,7 @@ from vllm.v1.worker.gpu.attn_utils import get_shared_kv_cache_layers
 from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 from vllm.v1.worker.utils import AttentionGroup, select_common_block_size
 
-from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config
 from vllm_ascend.attention.attention_c8_mxfp import mxfp_cache_views_for_spec
 from vllm_ascend.attention.attention_int8_gqa import qfa_int8_cache_spec, qfa_int8_paged_cache_views
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
@@ -1512,6 +1512,9 @@ def can_use_unified_kv_cache(
             return False
     layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
     if not layout.is_layer_compact or not layout.is_block_compact or getattr(layout, "is_block_outermost", False):
+        return False
+    additional_config = getattr(vllm_config, "additional_config", None) or {}
+    if additional_config.get("enable_kvpp") and KVPPConfig.from_vllm_config(vllm_config).size > 1:
         return False
     return not any(
         getattr(spec, "store_on_host", False)

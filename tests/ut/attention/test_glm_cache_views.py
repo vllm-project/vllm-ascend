@@ -1395,7 +1395,7 @@ def test_glm_kvpp_unified_allocation_binds_runtime_mooncake_and_ascend_store(mon
             1,
             1,
             1,
-            {(0, 0): [("request", [0], [1])]},
+            {(spec_idx, 0): [("request", [0], [1])]},
             remote,
             local_chunks,
             remote_chunks,
