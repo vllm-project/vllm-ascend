@@ -8,12 +8,12 @@ import pytest
 import torch
 from safetensors.torch import save
 
-from vllm_ascend.patch.worker.quarot_mtp_boundary import (
+from vllm_ascend.quantization.quarot_mtp_boundary import (
     QUAROT_MTP_SCHEME,
     load_quarot_mtp_boundary,
-    load_quarot_mtp_weights,
+    prepare_quarot_target_hidden_states,
     quarot_mtp_final_states,
-    restore_quarot_target_hidden,
+    wrap_quarot_mtp_load_weights,
 )
 
 _GATE = "mtp.layers.0.mlp.shared_expert_gate"
@@ -65,7 +65,7 @@ def test_mtp_loader_preserves_native_gate_weights(tmp_path, with_boundary, dtype
             loaded.add(name)
         return loaded
 
-    loaded = load_quarot_mtp_weights(draft, iter(weights.items()), load_into_parameters)
+    loaded = wrap_quarot_mtp_load_weights(load_into_parameters)(draft, iter(weights.items()))
     assert loaded == set(weights)
     torch.testing.assert_close(params, weights)
     if not with_boundary:
@@ -103,7 +103,8 @@ def test_rotated_mtp_matches_unrotated_shared_head_and_feedback(use_residual):
     hidden = torch.randn(3, 64, generator=rng)
     residual = torch.randn(3, 64, generator=rng) if use_residual else None
     head = torch.randn(7, 64, generator=rng)
-    target = restore_quarot_target_hidden(hidden @ rotation, block, gamma)
+    draft = SimpleNamespace(model=SimpleNamespace(quarot_mtp_rotation=block, quarot_mtp_main_gamma=gamma))
+    target = prepare_quarot_target_hidden_states(draft, hidden @ rotation)
     torch.testing.assert_close(target, (hidden * gamma) @ rotation)
 
     logits_input, feedback = quarot_mtp_final_states(

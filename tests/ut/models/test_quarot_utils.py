@@ -5,7 +5,8 @@ import unittest
 
 import torch
 
-from vllm_ascend.models.quarot_utils import process_weight, rotate_blocks
+from vllm_ascend.models.quarot_utils import process_weight
+from vllm_ascend.quantization.quarot import rotate_blocks
 
 
 class TestQuaRotBlocks(unittest.TestCase):

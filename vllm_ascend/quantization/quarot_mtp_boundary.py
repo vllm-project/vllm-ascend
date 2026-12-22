@@ -4,12 +4,13 @@
 
 import hashlib
 import json
+from functools import wraps
 from pathlib import Path
 
 import torch
 from safetensors.torch import load
 
-from vllm_ascend.models.quarot_utils import rotate_blocks
+from vllm_ascend.quantization.quarot import rotate_blocks
 
 # Existing checkpoint manifests serialize this exact identifier. Keep it stable across code renames.
 QUAROT_MTP_SCHEME = "R6 MTP final norm original-basis evaluation + main-head gamma compensation"
@@ -53,27 +54,31 @@ def load_quarot_mtp_boundary(model_path: str, hidden_size: int) -> tuple[torch.T
     return rotation, gamma
 
 
-def load_quarot_mtp_weights(draft, weights, original_load):
-    """Let the native loader handle quantization and register optional QuaRot MTP buffers."""
-    boundary = load_quarot_mtp_boundary(draft.vllm_config.model_config.model, draft.config.hidden_size)
-    # The native shared-expert gate may need the INT8 weight, scale and offset together.
-    loaded = original_load(draft, weights)
-    if boundary is None:
+def wrap_quarot_mtp_load_weights(original_load):
+    """Add optional QuaRot buffers while preserving the model's native weight loader."""
+
+    @wraps(original_load)
+    def load_weights(self, weights):
+        boundary = load_quarot_mtp_boundary(self.vllm_config.model_config.model, self.config.hidden_size)
+        # The native shared-expert gate may need the INT8 weight, scale and offset together.
+        loaded = original_load(self, weights)
+        if boundary is not None:
+            rotation, gamma = boundary
+            device = self.model.norm.weight.device
+            self.model.register_buffer("quarot_mtp_rotation", rotation.to(device), persistent=False)
+            self.model.register_buffer("quarot_mtp_main_gamma", gamma.to(device), persistent=False)
         return loaded
 
-    rotation, gamma = boundary
-    device = draft.model.norm.weight.device
-    draft.model.register_buffer("quarot_mtp_rotation", rotation.to(device), persistent=False)
-    draft.model.register_buffer("quarot_mtp_main_gamma", gamma.to(device), persistent=False)
-    return loaded
+    return load_weights
 
 
-def restore_quarot_target_hidden(
-    hidden: torch.Tensor, rotation: torch.Tensor, main_gamma: torch.Tensor
-) -> torch.Tensor:
+def prepare_quarot_target_hidden_states(draft, hidden_states: torch.Tensor) -> torch.Tensor:
     """Restore the target gamma folded into its head before initial drafting."""
-    original_basis = rotate_blocks(hidden.float(), rotation.T)
-    return rotate_blocks(original_basis * main_gamma, rotation).to(hidden.dtype)
+    rotation = getattr(draft.model, "quarot_mtp_rotation", None)
+    if rotation is None:
+        return hidden_states
+    original_basis = rotate_blocks(hidden_states.float(), rotation.T)
+    return rotate_blocks(original_basis * draft.model.quarot_mtp_main_gamma, rotation).to(hidden_states.dtype)
 
 
 def quarot_mtp_final_states(

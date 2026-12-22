@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-"""Shared QuaRot helpers for draft weights and hidden states.
+"""Shared QuaRot weight-alignment helpers for draft models.
 
 This module must stay importable independently of any DSpark/DFlash
 model module; do not import model classes here.
@@ -17,6 +17,7 @@ from torch import nn
 from vllm.distributed import get_pp_group
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead, VocabParallelEmbedding
 
+from vllm_ascend.quantization.quarot import rotate_blocks
 from vllm_ascend.utils import (
     get_rotation_matrix,
     get_rotation_path,
@@ -111,20 +112,6 @@ def load_quarot_target_layer(
         shard_path.name,
         tuple(layer.weight.shape),
     )
-
-
-def rotate_blocks(x: torch.Tensor, rotation: torch.Tensor) -> torch.Tensor:
-    """Right-multiply each block of the last dimension by the same rotation.
-
-    Callers choose the compute dtype and device. Flatten the blocks into rows
-    so draft activations need only one matmul, even for many small blocks.
-    """
-    if rotation.ndim != 2 or rotation.shape[0] != rotation.shape[1] or rotation.shape[0] == 0:
-        raise ValueError("Expected a non-empty square rotation matrix")
-    block_size = rotation.shape[0]
-    if x.shape[-1] % block_size:
-        raise ValueError(f"Input width {x.shape[-1]} must be a multiple of the rotation block size {block_size}")
-    return (x.reshape(-1, block_size) @ rotation).reshape(x.shape)
 
 
 def process_weight(linear_weight: torch.Tensor, rotation_weight: torch.Tensor) -> torch.Tensor:
