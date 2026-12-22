@@ -3,6 +3,8 @@ import torch
 from vllm.config import CompilationMode, CUDAGraphMode
 from vllm.model_executor.models.config import VerifyAndUpdateConfig
 
+NANO_ARCHITECTURES = tuple(f"Mistral5For{task}" for task in ("CausalLM", "ConditionalGeneration"))
+
 
 class Mistral5NanoConfig(VerifyAndUpdateConfig):
     @staticmethod
@@ -80,5 +82,5 @@ class Mistral5NanoConfig(VerifyAndUpdateConfig):
 def register_mistral5_config():
     from vllm.model_executor.models.config import register_model_config
 
-    for task in ("CausalLM", "ConditionalGeneration"):
-        register_model_config(f"Mistral5For{task}", Mistral5NanoConfig)
+    for architecture in NANO_ARCHITECTURES:
+        register_model_config(architecture, Mistral5NanoConfig)
