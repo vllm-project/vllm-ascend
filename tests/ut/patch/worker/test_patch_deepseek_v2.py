@@ -351,6 +351,31 @@ def test_model_init_adds_pp_topk_receive_buffer(monkeypatch):
     assert receive_buffers[0].data_ptr() == topk_indices_buffer.data_ptr()
 
 
+def test_empty_middle_pp_stage_forwards_full_states(monkeypatch):
+    group = SimpleNamespace(is_first_rank=False, is_last_rank=False)
+    monkeypatch.setattr(patch_deepseek_v2, "get_pp_group", lambda: group)
+    gather = Mock()
+    monkeypatch.setattr(patch_deepseek_v2, "tensor_model_parallel_all_gather", gather)
+    # The middle stage of a 1,0,1 partition owns neither decoder layer.
+    model = SimpleNamespace(
+        config=SimpleNamespace(llama_4_scaling=None),
+        layers=[patch_deepseek_v2.PPMissingLayer() for _ in range(2)],
+        start_layer=1,
+        end_layer=1,
+        use_sequence_parallel_moe=False,
+        collect_remote_aux_hidden_states=lambda intermediate: [],
+        pack_local_aux_hidden_states=lambda states: {},
+        send_pp_topk_indices=False,
+    )
+    states = IntermediateTensors({"hidden_states": torch.ones(2, 4), "residual": torch.zeros(2, 4)})
+
+    output = _patched_forward(model, input_ids=None, positions=torch.arange(2), intermediate_tensors=states)
+
+    assert output["hidden_states"] is states["hidden_states"]
+    assert output["residual"] is states["residual"]
+    gather.assert_not_called()
+
+
 @pytest.mark.parametrize("layer_sp, num_tokens", [(False, 2), (True, 4), (True, 3), (True, 1)])
 def test_pp_forward_propagates_aliased_topk_indices(monkeypatch, layer_sp, num_tokens):
     pp_group = SimpleNamespace(is_first_rank=False, is_last_rank=False)
