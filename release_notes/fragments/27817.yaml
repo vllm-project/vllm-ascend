@@ -1,0 +1,6 @@
+pr: 27817
+entries:
+  - category: performance
+    text: >-
+      DeepSeek V4 and V4.1 use less peak NPU memory when building rotary embedding
+      tables during long-context model initialization.
