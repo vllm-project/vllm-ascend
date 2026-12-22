@@ -160,19 +160,18 @@ def _prefill_workspace_config(vllm_config, config):
 
 
 def validate_flashmla_config(vllm_config, config):
+    """Check FlashMLA kernel requirements. The shared SWA layer validates BLHNC."""
     parallel = vllm_config.parallel_config
+    if not uses_a5_packed_cache():
+        raise ValueError("DeepSeek V4.1 FlashMLA requires Ascend 950")
     if (
-        not uses_a5_packed_cache()
-        or vllm_config.cache_config.block_size != 128
-        or parallel.tensor_parallel_size != 1
-        or parallel.pipeline_parallel_size != 1
-        or parallel.prefill_context_parallel_size != 1
-        or parallel.decode_context_parallel_size != 1
+        parallel.tensor_parallel_size != 1
         or parallel.use_sequence_parallel_moe
         or get_ascend_config().finegrained_tp_config.oproj_tensor_parallel_size > 1
-        or (config.num_attention_heads, config.head_dim, config.qk_rope_head_dim) != (64, 512, 64)
     ):
-        raise ValueError("DeepSeek V4.1 FlashMLA requires Ascend 950, block size 128, and TP=PP=PCP=DCP=1 without SP")
+        raise ValueError("DeepSeek V4.1 FlashMLA requires TP=1 without sequence or output projection parallelism")
+    if (config.num_attention_heads, config.head_dim, config.qk_rope_head_dim) != (64, 512, 64):
+        raise ValueError("DeepSeek V4.1 FlashMLA requires 64 attention heads, head size 512 and RoPE size 64")
     return _prefill_workspace_config(vllm_config, config)
 
 

@@ -153,6 +153,8 @@ def config():
 
 @pytest.fixture
 def runtime(config):
+    cache = CacheConfig(block_size=64, enable_prefix_caching=False)
+    record_kv_cache_layout(cache, "LBNHC")
     return SimpleNamespace(
         additional_config={},
         model_config=SimpleNamespace(
@@ -160,14 +162,7 @@ def runtime(config):
             hf_text_config=config,
             enforce_eager=True,
         ),
-        cache_config=SimpleNamespace(
-            kv_cache_layout=None,
-            block_size=64,
-            enable_prefix_caching=False,
-            cache_dtype="auto",
-            num_gpu_blocks_override=None,
-            prefix_cache_retention_interval=None,
-        ),
+        cache_config=cache,
         compilation_config=SimpleNamespace(static_forward_context={}),
         scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
         parallel_config=SimpleNamespace(
@@ -512,127 +507,17 @@ def test_producer_dcp_resolves_layer_major_layout_and_allocates_unified_pool(run
     assert all(torch.count_nonzero(part) == 0 for part in layers[index].kv_cache)
 
 
-@pytest.mark.parametrize("packed,flashmla", [(True, False), (False, False), (False, True)])
-def test_v41_planner_keeps_ascend_groups_outside_a5_flashmla(runtime, monkeypatch, packed, flashmla):
-    from vllm.v1.attention.backends.registry import AttentionBackendEnum
-
-    runtime.attention_config.backend = AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41 if flashmla else None
-    monkeypatch.setattr("vllm_ascend.models.deepseek_v41.cache_config.uses_a5_packed_cache", lambda: packed)
+def test_v41_planner_uses_resolved_layer_major_layout(runtime, monkeypatch):
+    runtime.cache_config = CacheConfig(block_size=128)
+    record_kv_cache_layout(runtime.cache_config, "LBHNC")
+    # The worker environment must not change the engine's placement decision.
+    monkeypatch.setattr(vllm_envs, "VLLM_KV_CACHE_LAYOUT", "BLHNC")
     specs = collect_specs(runtime)
     inputs = make_layer_cache_configs(specs)
     groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, inputs, resolve_dcp_interleave=False)
     assert [list(get_group_layer_layouts(g)) for g in groups] == [
         list(g.kv_cache_specs) for g in group_cache_specs(specs)
     ]
-
-
-@pytest.mark.parametrize("flashmla", [False, True])
-def test_a5_uses_upstream_cache_plan(runtime, monkeypatch, flashmla):
-    from vllm.v1.attention.backends.registry import AttentionBackendEnum
-    from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder
-    from vllm.v1.kv_cache_layout import KVCacheLayout
-
-    from vllm_ascend.attention.dsa_v41_flashmla_metadata import FlashMLASWABackend
-    from vllm_ascend.core.kv_cache_interface import AscendCircularBufferSpec
-    from vllm_ascend.device.hardware import AscendDeviceType
-    from vllm_ascend.device.hardware_profile import get_hardware_profile
-    from vllm_ascend.models.deepseek_v41 import cache_config
-    from vllm_ascend.worker.v2 import attn_utils
-
-    runtime.attention_config.backend = AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41 if flashmla else None
-    monkeypatch.setattr(vllm_envs, "VLLM_KV_CACHE_LAYOUT", None if flashmla else "BLHNC")
-    runtime.model_config.supports_kv_cache_grouping = False
-    monkeypatch.setattr(cache_config, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5))
-    swa_backend = FlashMLASWABackend if flashmla else dsa_v41.DeepseekV41SWABackend
-    supported = get_supported_kv_cache_layouts([swa_backend, dsa_v41.DeepseekV41IndexerBackend])
-    runtime.cache_config = CacheConfig(block_size=128)
-
-    prefix = "model.layers.2.self_attn."
-    runtime.num_speculative_tokens = 5
-    runtime.speculative_config = SimpleNamespace(method="dspark", num_speculative_tokens=5)
-    swa = make_swa_cache_spec(
-        block_size=128, window_size=128, head_size=512, dtype=torch.bfloat16, cache_dtype="auto", use_flashmla=flashmla
-    )
-    assert swa.block_size == 32
-    drafts = [f"mtp.{i}.self_attn.swa_cache" for i in range(3)]
-    specs = dict.fromkeys(drafts, swa)
-    c2 = []
-    states = []
-    for role in build_layer_plan(runtime.model_config.hf_text_config).layers:
-        name = f"model.layers.{role.layer_idx}.self_attn."
-        specs[name + "swa_cache"] = swa
-        if not role.is_kv_source:
-            continue
-        ratio = role.compress_ratio
-        specs[name + "long_kv_cache"] = make_mla_cache_spec(
-            block_size=128, head_size=512, compress_ratio=ratio, use_flashmla=flashmla
-        )
-        specs[name + "indexer.k_cache"] = make_index_cache_spec(block_size=128, head_size=128, compress_ratio=ratio)
-        if role.is_candidate_source:
-            specs[name + "indexer.k_cache_folded"] = make_folded_index_cache_spec(block_size=128)
-        if ratio == 2:
-            c2.append(name + "indexer.k_cache")
-            states.append(name + "compressor.state_cache")
-            specs[states[-1]] = AscendCircularBufferSpec(
-                block_size=cache_config.compressor_ring_rows(runtime),
-                num_kv_heads=1,
-                head_size=1024,
-                dtype=torch.float32,
-                head_size_v=0,
-            )
-    inputs = make_layer_cache_configs(specs, drafts)
-    layout = resolve_kv_cache_layout(runtime, [[m.name for m in supported]], inputs.values())
-    assert layout is KVCacheLayout.BLHNC
-    upstream = DefaultKVCacheConfigBuilder()
-    ascend = AscendKVCacheConfigBuilder()
-    groups = ascend.get_kv_cache_groups(runtime, inputs, resolve_dcp_interleave=False)
-    expected_groups = upstream.get_kv_cache_groups(runtime, inputs)
-    assert len(groups) == 9
-    assert sum(bool(set(states).intersection(g.layer_names)) for g in groups) == 1
-    assert _pool_bytes_per_block(runtime, groups) == (122624 if flashmla else 132864)
-    for group, reference in zip(groups, expected_groups, strict=True):
-        assert group.kv_cache_specs == reference.kv_cache_specs
-        assert group.manager_config == reference.manager_config
-    actual = ascend.get_kv_cache_config_from_groups(runtime, groups, num_blocks=3)
-    expected = upstream.get_kv_cache_config_from_groups(runtime, expected_groups, num_blocks=3)
-    assert actual.kv_cache_tensors == expected.kv_cache_tensors
-    assert (
-        kv_cache_planning._pool_bytes_per_block_from_builder(ascend, runtime, groups)
-        == expected.kv_cache_tensors[0].size // 3
-    )
-
-    # The indexer's scale plane and the long KV page both live inside a
-    # physical block. A write to the next block must use the planner's stride.
-    layers = {name: DeepseekV41CacheLayer(runtime, name, spec) for name, spec in specs.items()}
-    runtime.model_config.hf_text_config.model_type = "deepseek_v41_text"
-    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
-    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
-    block_sizes = [next(iter(get_group_layer_layouts(group).values())).block_size for group in groups]
-    caches = attn_utils.allocate_kv_cache_main(actual, torch.device("cpu"), layout, block_sizes)
-    (long_kv,) = caches[prefix + "long_kv_cache"]
-    for i, name in enumerate(states):
-        (state,) = caches[name]
-        assert state.shape[1:] == (8, 1, 1024)
-        state[1].fill_(i + 1)
-    for i, name in enumerate(states):
-        (state,) = caches[name]
-        assert (state[1] == i + 1).all()
-        assert not state[0].any() and not state[2].any()
-    long_kv.zero_()
-    for i, name in enumerate(c2):
-        key, scales = caches[name]
-        assert key.data_ptr() - caches[c2[0]][0].data_ptr() == i * 4352
-        assert scales.data_ptr() - key.data_ptr() == 4096
-        key.zero_()
-        scales.zero_()
-        key[1].fill_(i + 1)
-        scales[1].fill_(i + 4)
-    for i, name in enumerate(c2):
-        key, scales = caches[name]
-        assert torch.all(key[1] == i + 1)
-        assert torch.all(scales[1] == i + 4)
-        assert not any(t.count_nonzero() for t in (key[0], key[2], scales[0], scales[2]))
-    assert not long_kv.count_nonzero()
 
 
 def test_production_layout_matches_design(config, runtime):
@@ -1742,7 +1627,7 @@ def _cp_common():
 
 
 def test_dspark_v41_indices_keep_capture_addresses(runtime):
-    runtime.speculative_config = SimpleNamespace(num_speculative_tokens=3)
+    runtime.speculative_config = SimpleNamespace(num_speculative_tokens=3, use_dspark=lambda: False)
     spec = AscendSlidingWindowMLASpec(
         block_size=128,
         num_kv_heads=1,
@@ -1778,7 +1663,7 @@ def test_dspark_swa_shares_logical_window_across_groups(runtime, monkeypatch, de
     from vllm_ascend.device.hardware_profile import get_hardware_profile
     from vllm_ascend.models.deepseek_v41 import cache_config
 
-    runtime.speculative_config = SimpleNamespace(method="dspark", num_speculative_tokens=3)
+    runtime.speculative_config = SimpleNamespace(method="dspark", num_speculative_tokens=3, use_dspark=lambda: True)
     runtime.cache_config = CacheConfig(block_size=128)
     monkeypatch.setattr(vllm_envs, "VLLM_KV_CACHE_LAYOUT", layout)
     profile = get_hardware_profile(AscendDeviceType[device])
@@ -1807,7 +1692,13 @@ def test_dspark_swa_shares_logical_window_across_groups(runtime, monkeypatch, de
                 block_table_tensor=common.block_table_tensor + i,
                 slot_mapping=common.slot_mapping + spec.block_size * i,
             )
-            results.append(builder.build(0, group, common_v41_metadata={}, common_v41_batch_metadata=shared))
+            if step == 0:
+                req = builder.build_for_cudagraph_capture(
+                    group, common_v41_metadata={}, common_v41_batch_metadata=shared
+                )
+            else:
+                req = builder.build_for_drafting(group, step, common_v41_metadata={}, common_v41_batch_metadata=shared)
+            results.append(req)
         assert indices.call_count == smla.call_count == step + 1
         for i, req in enumerate(results):
             assert req.ori_sparse_indices is results[0].ori_sparse_indices
@@ -1824,6 +1715,19 @@ def test_dspark_swa_shares_logical_window_across_groups(runtime, monkeypatch, de
         else:
             assert results[0].ori_sparse_indices.data_ptr() == captured.data_ptr()
             assert not torch.equal(previous, captured)
+
+    # Same shapes with different request boundaries must build their own
+    # sequence-relative windows, even in the same metadata build.
+    shared = {}
+    first = builders[0].build(0, common, common_v41_batch_metadata=shared)
+    shifted = common.replace(query_start_loc=torch.tensor([0, 1, 4], dtype=torch.int32))
+    second = builders[1].build(0, shifted, common_v41_batch_metadata=shared)
+    assert torch.equal(second.query_start_loc, shifted.query_start_loc)
+    assert not torch.equal(first.ori_topk_length, second.ori_topk_length)
+    isolated = builders[2].build(0, common, common_v41_batch_metadata=shared, num_query_heads=1)
+    assert isolated.ori_sparse_indices is not first.ori_sparse_indices
+    assert isolated.smla_metadata is not first.smla_metadata
+    assert indices.call_count == smla.call_count == 5
 
 
 # --- SWA bounded replay: the read side's floor (vLLM #56227) ------------------
@@ -2151,115 +2055,174 @@ def test_native_blhnc_selection(runtime, monkeypatch, device, layout, enabled):
     monkeypatch.setattr(vllm_envs, "VLLM_KV_CACHE_LAYOUT", layout)
     runtime.cache_config = CacheConfig(block_size=128)
     assert (KVCacheLayout.BLHNC in dsa_v41.DeepseekV41SWABackend.supported_kv_cache_layouts()) is enabled
-    assert cache_config.uses_v41_block_outermost(runtime) is enabled
+    assert cache_config.validate_v41_layout(runtime, use_flashmla=False) is enabled
     if enabled:
+        record_kv_cache_layout(runtime.cache_config, "LBNHC")
+        with pytest.raises(ValueError, match="previously resolved"):
+            cache_config.validate_v41_layout(runtime, use_flashmla=False)
+        runtime.cache_config = CacheConfig(block_size=128)
         runtime.kv_transfer_config = object()
         if device == "A3":
             with pytest.raises(ValueError, match="without KV transfer"):
-                cache_config.uses_v41_block_outermost(runtime)
+                cache_config.validate_v41_layout(runtime, use_flashmla=False)
         else:
-            assert cache_config.uses_v41_block_outermost(runtime)
+            assert cache_config.validate_v41_layout(runtime, use_flashmla=False)
 
 
-@pytest.mark.parametrize("with_dspark", [False, True])
-def test_a3_blhnc_upstream_placement(runtime, monkeypatch, with_dspark):
+@pytest.mark.parametrize("flashmla", [False, True])
+@pytest.mark.parametrize(
+    "field",
+    [
+        "block_size",
+        "pipeline_parallel_size",
+        "prefill_context_parallel_size",
+        "decode_context_parallel_size",
+        "hisparse_config",
+    ],
+)
+def test_blhnc_rejects_incompatible_geometry(config, runtime, monkeypatch, flashmla, field):
+    from vllm_ascend.models.deepseek_v41 import cache_config, model
+
+    monkeypatch.setattr(cache_config, "uses_a5_packed_cache", lambda: True)
+    monkeypatch.setattr(vllm_envs, "VLLM_KV_CACHE_LAYOUT", None if flashmla else "BLHNC")
+    runtime.cache_config = CacheConfig(block_size=128)
+    if field == "block_size":
+        runtime.cache_config.block_size = 512
+    elif field == "hisparse_config":
+        runtime.attention_config.hisparse_config = object()
+    else:
+        setattr(runtime.parallel_config, field, 2)
+    with pytest.raises(ValueError, match="block-outermost requires"):
+        model.DeepseekV41SWAAttention(runtime, config, use_flashmla=flashmla)
+
+
+@pytest.mark.parametrize(
+    "device,flashmla,with_dspark,stride",
+    [
+        ("A3", False, False, 369280),
+        ("A3", False, True, 369280),
+        ("A5", False, True, 132864),
+        ("A5", True, True, 122624),
+    ],
+)
+def test_blhnc_upstream_placement(config, runtime, monkeypatch, device, flashmla, with_dspark, stride):
+    """Check all physical owners against the upstream plan, including packed C1 and C2 scales."""
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+    from vllm_ascend.attention.dsa_v41_flashmla_metadata import FlashMLALongCacheLayer
     from vllm_ascend.device.hardware import AscendDeviceType
     from vllm_ascend.device.hardware_profile import get_hardware_profile
     from vllm_ascend.models.deepseek_v41 import cache_config, model
     from vllm_ascend.models.deepseek_v41.dspark import DeepseekV41DSparkSWACache
     from vllm_ascend.worker.v2 import attn_utils
 
-    monkeypatch.setattr(cache_config, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A3))
-    monkeypatch.setattr(vllm_envs, "VLLM_KV_CACHE_LAYOUT", "BLHNC")
+    profile = get_hardware_profile(AscendDeviceType[device])
+    monkeypatch.setattr(cache_config, "get_current_hardware_profile", lambda: profile)
+    monkeypatch.setattr(vllm_envs, "VLLM_KV_CACHE_LAYOUT", None if flashmla else "BLHNC")
     monkeypatch.setattr(model, "get_current_vllm_config", lambda: runtime)
-    runtime.model_config.hf_text_config.model_type = "deepseek_v41_text"
-    runtime.model_config.hf_text_config.head_dim = 512
-    runtime.model_config.hf_text_config.index_head_dim = 128
+    runtime.attention_config.backend = AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41 if flashmla else None
+    config.model_type = "deepseek_v41_text"
+    config.head_dim, config.index_head_dim = 512, 128
     runtime.model_config.supports_kv_cache_grouping = False
     runtime.cache_config = CacheConfig(block_size=128)
     runtime.num_speculative_tokens = 5 if with_dspark else 0
-    specs = collect_specs(runtime)
-    c1 = "model.layers.20.self_attn.indexer.k_cache"
-    long_kv = "model.layers.20.self_attn.long_kv_cache"
-    c2 = [f"model.layers.{layer}.self_attn.indexer.k_cache" for layer in (2, 8, 14)]
-    for name in [*c2, c1]:
-        specs[name] = make_index_cache_spec(block_size=128, head_size=128, compress_ratio=specs[name].tokens_per_state)
-    layers = {}
-    for name, spec in specs.items():
-        if isinstance(spec, AscendSlidingWindowMLASpec):
-            layer = AscendDeepseekV41SWACache(512, 128, torch.bfloat16, name, runtime.cache_config)
-            specs[name] = layer.spec
-            assert layer.spec.block_size == 32
-        else:
-            if isinstance(spec, CircularBufferSpec):
-                spec = specs[name] = replace(spec, block_size=cache_config.compressor_ring_rows(runtime))
-            layer = DeepseekV41CacheLayer(runtime, name, spec)
-        layers[name] = layer
-    builder = AscendKVCacheConfigBuilder()
-    drafts = []
+    runtime.scheduler_config.max_num_batched_tokens = 8
     if with_dspark:
-        runtime.speculative_config = SimpleNamespace(method="dspark")
-        for i in range(3):
-            name = f"mtp.{i}.self_attn.swa_cache"
-            drafts.append(name)
-            layers[name] = DeepseekV41DSparkSWACache(512, 128, torch.bfloat16, name, runtime.cache_config)
-            specs[name] = layers[name].spec
-            layers[name].is_draft_layer = True
+        runtime.speculative_config = SimpleNamespace(method="dspark", num_speculative_tokens=5)
+    long_cls = FlashMLALongCacheLayer if flashmla else DeepseekV41CacheLayer
+    for role in build_layer_plan(config).layers:
+        name = f"model.layers.{role.layer_idx}.self_attn."
+        AscendDeepseekV41SWACache(
+            512, 128, torch.bfloat16, name + "swa_cache", runtime.cache_config, use_flashmla=flashmla
+        )
+        if not role.is_kv_source:
+            continue
+        ratio = role.compress_ratio
+        long_cls(
+            runtime,
+            name + "long_kv_cache",
+            make_mla_cache_spec(block_size=128, head_size=512, compress_ratio=ratio, use_flashmla=flashmla),
+        )
+        DeepseekV41CacheLayer(
+            runtime,
+            name + "indexer.k_cache",
+            make_index_cache_spec(block_size=128, head_size=128, compress_ratio=ratio),
+        )
+        if device == "A5" and role.is_candidate_source:
+            DeepseekV41CacheLayer(
+                runtime, name + "indexer.k_cache_folded", make_folded_index_cache_spec(block_size=128)
+            )
+        if ratio == 2:
+            DeepseekV41Compressor(config, ratio, runtime, prefix=name + "compressor")
+    drafts = [f"mtp.{i}.self_attn.swa_cache" for i in range(3)] if with_dspark else []
+    for name in drafts:
+        layer = DeepseekV41DSparkSWACache(512, 128, torch.bfloat16, name, runtime.cache_config, use_flashmla=flashmla)
+        layer.is_draft_layer = True
+    layers = runtime.compilation_config.static_forward_context
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
     inputs = attn_utils.get_kv_cache_layer_configs(runtime)
     assert {name for name, conf in inputs.items() if conf.is_draft} == set(drafts)
+    assert {conf.spec.block_size for name, conf in inputs.items() if name.endswith("swa_cache")} == {32}
     supported = get_supported_kv_cache_layouts([layer.get_attn_backend() for layer in layers.values()])
-    assert resolve_kv_cache_layout(runtime, [[m.name for m in supported]], inputs.values()) is KVCacheLayout.BLHNC
+    layout = resolve_kv_cache_layout(runtime, [[m.name for m in supported]], inputs.values())
+    assert layout is KVCacheLayout.BLHNC
+    builder = AscendKVCacheConfigBuilder()
     groups = builder.get_kv_cache_groups(runtime, inputs, resolve_dcp_interleave=False)
     upstream = kv_cache_planning.DefaultKVCacheConfigBuilder()
     baseline = upstream.get_kv_cache_groups(runtime, inputs)
-    assert [g.layer_names for g in groups] == [g.layer_names for g in baseline]
+    for group, reference in zip(groups, baseline, strict=True):
+        assert group.kv_cache_specs == reference.kv_cache_specs
+        assert group.manager_config == reference.manager_config
     if with_dspark:
-        assert len(groups) == 6
+        assert len(groups) == (6 if device == "A3" else 9)
         assert sum(bool(set(drafts).intersection(g.layer_names)) for g in groups) == 3
-    else:
-        assert groups == baseline
+    states = [name for name in inputs if name.endswith("state_cache")]
+    assert len(states) == 3
+    assert sum(bool(set(states).intersection(g.layer_names)) for g in groups) == 1
     planned = builder.get_kv_cache_config_from_groups(runtime, groups, 3)
-    original = upstream.get_kv_cache_config_from_groups(runtime, groups, 3)
+    original = upstream.get_kv_cache_config_from_groups(runtime, baseline, 3)
     assert planned.kv_cache_tensors == original.kv_cache_tensors
-    assert next(t for t in planned.kv_cache_tensors if c2[0] in t.layers).layer_stride == 8320
-    stride = _pool_bytes_per_block(runtime, groups)
-    assert stride == 369280
+    assert _pool_bytes_per_block(runtime, groups) == stride
     assert all(d.size == 3 * stride and d.block_stride == stride for d in planned.kv_cache_tensors)
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
     monkeypatch.setattr(attn_utils, "_allocate_kv_cache", Mock(side_effect=AssertionError("legacy allocation")))
-    caches = attn_utils.allocate_kv_cache_main(
-        planned, torch.device("cpu"), KVCacheLayout.BLHNC, [g.block_size for g in groups]
-    )
-    assert caches.keys() == specs.keys()
+    caches = attn_utils.allocate_kv_cache_main(planned, torch.device("cpu"), layout, [g.block_size for g in groups])
+    assert caches.keys() == inputs.keys()
     for components in caches.values():
         for view in components:
             assert view.stride(0) * view.element_size() == stride
-    # Later C2 writes must preserve all earlier scales on the same block.
-    for i, name in enumerate(c2):
-        key, scale = caches[name]
-        assert key.storage_offset() == 196608 + i * 8320
-        assert scale.data_ptr() - key.data_ptr() == 64 * 128
-        key[1].fill_(i + 1)
-        scale[1].fill_(i + 4)
-    (long_cache,) = caches[long_kv]
-    assert long_cache.storage_offset() * long_cache.element_size() == 221568
-    long_cache[1].fill_(7)
-    key, scale = caches[c1]
-    assert key.storage_offset() == 352640
-    assert scale.data_ptr() - key.data_ptr() == 128 * 128
-    assert scale.storage_offset() * scale.element_size() + scale[0].nbytes == stride
-    key[1].fill_(3)
-    scale[1].fill_(5)
-    assert (key[1] == 3).all() and (scale[1] == 5).all()
-    assert not key[2].any() and not scale[2].any()
-    assert (long_cache[1] == 7).all()
-    for i, name in enumerate(c2):
-        key, scale = caches[name]
-        assert (key[1] == i + 1).all() and (scale[1] == i + 4).all()
-        assert not key[2].any() and not scale[2].any()
+    for i, name in enumerate(states):
+        (state,) = caches[name]
+        assert state.shape[1:] == (8, 1, 1024)
+        assert state.data_ptr() - caches[states[0]][0].data_ptr() == i * 32768
 
-    # The three groups use distinct live block IDs in the shared pool.
+    c2 = [f"model.layers.{layer}.self_attn.indexer.k_cache" for layer in (2, 8, 14)]
+    c1 = "model.layers.20.self_attn.indexer.k_cache"
+    layer_stride, key_width = (8320, 128) if device == "A3" else (4352, 64)
+    assert next(t for t in planned.kv_cache_tensors if c2[0] in t.layers).layer_stride == layer_stride
+    for i, name in enumerate(c2):
+        key, scale = caches[name]
+        assert key.data_ptr() - caches[c2[0]][0].data_ptr() == i * layer_stride
+        assert scale.data_ptr() - key.data_ptr() == 64 * key_width
+    key, scale = caches[c1]
+    assert scale.data_ptr() - key.data_ptr() == 128 * key_width
+    if device == "A3":
+        assert caches[c2[0]][0].storage_offset() == 196608
+        (long_cache,) = caches["model.layers.20.self_attn.long_kv_cache"]
+        assert long_cache.storage_offset() * long_cache.element_size() == 221568
+        assert key.storage_offset() == 352640
+        assert scale.storage_offset() * scale.element_size() + scale[0].nbytes == stride
+
+    # Groups share the backing. Fill sibling views together only within
+    # one group, then check every component and both neighboring pages.
+    for group in groups:
+        views = [view for name in group.layer_names for view in caches[name]]
+        for i, view in enumerate(views, 1):
+            view.zero_()
+            view[1].fill_(i)
+        for i, view in enumerate(views, 1):
+            assert (view[1] == i).all()
+            assert not view[0].any() and not view[2].any()
     for i, name in enumerate(drafts):
         caches[name][0][i].fill_(i + 1)
     for i, name in enumerate(drafts):

@@ -131,7 +131,7 @@ from .cache_config import (
     make_mla_cache_spec,
     make_swa_cache_spec,
     uses_a5_packed_cache,
-    uses_v41_block_outermost,
+    validate_v41_layout,
 )
 from .compressor import DeepseekV41Compressor
 from .decoder_replay_layers import make_decoder_replay
@@ -921,6 +921,7 @@ class DeepseekV41SWAAttention(nn.Module):
         register_inner_attention=True,
     ):
         super().__init__()
+        block_outermost = validate_v41_layout(vllm_config, use_flashmla=use_flashmla)
         self.layer_idx = int(prefix.split(".")[-2])
         self.output_token_shard_size = 1
         init_attention_projections(self, config, quant_config, prefix, reduce_results)
@@ -987,7 +988,7 @@ class DeepseekV41SWAAttention(nn.Module):
             compress_ratio=self.compress_ratio,
             dsa_modules=dsa_modules,
             # The cacheless nested V4 projections would veto BLHNC.
-            register_inner_attention=register_inner_attention and not uses_v41_block_outermost(vllm_config),
+            register_inner_attention=register_inner_attention and not block_outermost,
             cache_config=cache_config,
             quant_config=quant_config,
             # prefix=f'{prefix}.attn',

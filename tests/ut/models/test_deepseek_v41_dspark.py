@@ -32,7 +32,6 @@ from vllm_ascend.models.deepseek_v41.dspark import (
 )
 from vllm_ascend.models.deepseek_v41.model import (
     AscendDeepseekV41LLMForCausalLM,
-    AscendDeepseekV41SWACache,
     DeepseekV41Model,
 )
 from vllm_ascend.models.deepseek_v41.vl_model import AscendDeepseekV41ForCausalLM
@@ -97,21 +96,27 @@ def test_v41_draft_keeps_static_eplb_placement(monkeypatch, deepgemm, mode, is_d
 
 
 def test_draft_cache_uses_v41_backend_and_explicit_deepseek_v41_spec(monkeypatch):
-    spec = AscendSlidingWindowMLASpec(
-        block_size=128,
-        num_kv_heads=1,
-        head_size=512,
-        dtype=torch.bfloat16,
-        sliding_window=128,
-        cache_dtype_str="bfloat16",
-        model_version="deepseek_v41",
-    )
-    with patch.object(AscendDeepseekV41SWACache, "get_kv_cache_spec", return_value=spec):
-        cache = DeepseekV41DSparkSWACache.__new__(DeepseekV41DSparkSWACache)
-        cache.spec = spec
-        draft = cache.get_kv_cache_spec(None)
+    from vllm import envs as vllm_envs
+
     from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheBackend
 
+    runtime = SimpleNamespace(
+        compilation_config=SimpleNamespace(static_forward_context={}),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+    )
+    monkeypatch.setattr(deepseek_v41_module, "get_current_vllm_config", lambda: runtime)
+    monkeypatch.setattr(vllm_envs, "VLLM_KV_CACHE_LAYOUT", None)
+    monkeypatch.setattr("vllm_ascend.models.deepseek_v41.cache_config.uses_a5_packed_cache", lambda: False)
+    cache = DeepseekV41DSparkSWACache(
+        512,
+        128,
+        torch.bfloat16,
+        "mtp.0.self_attn.swa_cache",
+        SimpleNamespace(block_size=128, cache_dtype="bfloat16"),
+        bounded_replay=True,
+    )
+    draft = cache.get_kv_cache_config(runtime).spec
+    assert draft.bounded_replay and not draft.prefix_cacheable
     assert cache.get_attn_backend() is DeepseekV41CacheBackend
     assert type(draft) is AscendSlidingWindowMLASpec
     assert draft.page_size_bytes == 131072
@@ -224,6 +229,7 @@ def test_v41_draft_routes_to_v41():
     config = SimpleNamespace(
         compilation_config=SimpleNamespace(static_forward_context={}),
         parallel_config=SimpleNamespace(prefill_context_parallel_size=8),
+        attention_config=SimpleNamespace(backend=None),
     )
     with (
         patch.object(DeepseekV41SWAAttention, "__init__", initialize_base),

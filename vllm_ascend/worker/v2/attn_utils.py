@@ -596,12 +596,6 @@ def build_attn_metadata(
                 if formatted_slot_mappings is not None:
                     attn_metadata_extra_kwargs["formatted_slot_mapping"] = formatted_slot_mappings[i]
             elif is_v41_builder:
-                # Only query overrides affect SMLA; unrelated model-specific
-                # fields must not disable sharing of batch coordinates or RoPE.
-                smla_override = bool(
-                    {"replay_start", "replay_max_seq_len", "replay_seq_lens", "ori_sparse_indices", "num_query_heads"}
-                    & attn_metadata_extra_kwargs.keys()
-                )
                 attn_metadata_extra_kwargs.update(
                     num_actual_reqs=num_actual_reqs,
                     common_v41_metadata=common_v41_metadata,
@@ -611,7 +605,6 @@ def build_attn_metadata(
                     else None,
                     packed_slot_groups=packed_slot_groups,
                     v41_prefill_override=v41_prefill_override,
-                    v41_smla_override=smla_override,
                     # Upstream capture prepares metadata with runtime mode
                     # NONE and for_cudagraph_capture=True. Keep V4.1 indexer
                     # branches in the graph even for a short dummy sequence.
@@ -1740,9 +1733,14 @@ def _can_use_unified_kv_cache(
         getattr(spec, "store_on_host", False) for spec in layer_specs.values()
     ):
         return False
-    if layout.is_block_outermost and model_type not in ("deepseek_v41", "deepseek_v41_text"):
-        return False
     if not layout.is_block_compact:
+        return False
+    # Layout negotiation alone does not guarantee that every reader and writer
+    # accepts a page stride larger than the layer's own payload.
+    if layout.is_block_outermost and (
+        not attn_groups
+        or any(getattr(group.backend, "supports_block_outermost_views", False) is not True for group in attn_groups)
+    ):
         return False
     if not all(
         _supports_kv_cache_runtime_views(group.backend, _get_layer_kv_cache_spec(group.kv_cache_spec, name))
