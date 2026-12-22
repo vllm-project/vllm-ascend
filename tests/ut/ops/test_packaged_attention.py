@@ -148,3 +148,97 @@ def test_attention_retires_eager_dsl_stream_uses(monkeypatch, capturing, return_
             ]
         )
     assert calls.mock_calls == expected
+
+
+def test_repo_mqsmla_metadata_adapter_bridges_mode4(monkeypatch):
+    captured = {}
+
+    def fake_repo_metadata(**kwargs):
+        captured["kwargs"] = kwargs
+        return torch.zeros(1024, dtype=torch.int32)
+
+    monkeypatch.setattr(ops, "_try_get_repo_mqsmla_ops", lambda: (None, fake_repo_metadata))
+    lengths = torch.zeros((4, 1), dtype=torch.int32)
+    cu = torch.tensor([0, 4], dtype=torch.int32)
+    out = torch.ops.vllm_ascend.mixed_quant_sparse_flash_mla_metadata(
+        lengths,
+        lengths,
+        cu_seqlens_q=cu,
+        batch_size=None,
+        max_seqlen_q=4,
+        max_seqlen_ori_kv=128,
+        max_seqlen_cmp_kv=512,
+        num_heads_q=8,
+        num_heads_kv=1,
+        head_dim=512,
+        quant_mode=4,
+        ori_topk=128,
+        cmp_topk=512,
+        rope_head_dim=64,
+        cmp_ratio=2,
+        ori_mask_mode=0,
+        cmp_mask_mode=0,
+        ori_win_left=-1,
+        ori_win_right=-1,
+        layout_q="TND",
+        layout_kv="PA_BBND",
+        has_ori_kv=True,
+        has_cmp_kv=True,
+    )
+    assert out.shape == (1024,)
+    kw = captured["kwargs"]
+    assert kw["quant_mode"] == 1  # mode 4 compute shares the mode 1 scheduler
+    assert kw["batch_size"] == 1
+    assert (kw["ori_topk"], kw["cmp_topk"]) == (128, 512)
+    assert (kw["rope_head_dim"], kw["cmp_ratio"]) == (64, 2)
+    assert kw["ori_topk_length"] is lengths and kw["cmp_topk_length"] is lengths
+
+    # has_cmp_kv=False drops the unused cmp length tensor for the repo op.
+    torch.ops.vllm_ascend.mixed_quant_sparse_flash_mla_metadata(
+        lengths,
+        lengths,
+        cu_seqlens_q=cu,
+        num_heads_q=8,
+        num_heads_kv=1,
+        head_dim=512,
+        quant_mode=4,
+        ori_topk=128,
+        cmp_topk=0,
+        layout_q="TND",
+        layout_kv="PA_BBND",
+        has_ori_kv=True,
+        has_cmp_kv=False,
+    )
+    kw = captured["kwargs"]
+    assert kw["cmp_topk_length"] is None and kw["cmp_topk"] == 0
+
+
+def test_repo_mqsmla_compute_adapter_routes_mode4(monkeypatch):
+    captured = {}
+
+    def fake_repo_attention(q, quant_mode, **kwargs):
+        captured["q"] = q
+        captured["quant_mode"] = quant_mode
+        captured["kwargs"] = kwargs
+        return q, torch.empty((0,), dtype=torch.float32)
+
+    monkeypatch.setattr(ops, "_try_get_repo_mqsmla_ops", lambda: (fake_repo_attention, None))
+    q = torch.zeros((3, 8, 512), dtype=torch.bfloat16)
+    kv = torch.zeros((2, 128, 1, 544), dtype=torch.uint8)
+    metadata = torch.zeros(1024, dtype=torch.int32)
+    out, lse = ops._mixed_quant_sparse_flash_mla_impl(
+        q,
+        ori_kv=kv,
+        metadata=metadata,
+        quant_mode=4,
+        softmax_scale=0.5,
+        layout_q="TND",
+        layout_kv="PA_BBND",
+        return_softmax_lse=False,
+    )
+    assert out is q and lse.shape == (0,)
+    assert captured["q"] is q and captured["quant_mode"] == 4
+    kw = captured["kwargs"]
+    assert kw["ori_kv"] is kv and kw["metadata"] is metadata
+    assert kw["rope_head_dim"] == 64 and kw["softmax_scale"] == 0.5
+    assert kw["topk_value_mode"] == 1
