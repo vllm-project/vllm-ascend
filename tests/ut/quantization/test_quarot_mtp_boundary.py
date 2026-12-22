@@ -19,12 +19,15 @@ from vllm_ascend.quantization.quarot_mtp_boundary import (
 _GATE = "mtp.layers.0.mlp.shared_expert_gate"
 
 
-def _write_boundary(root, rotation, gamma):
-    data = save({"rotation_block": rotation, "main_norm_gamma": gamma})
+def _write_boundary(root, rotation, gamma, *, file="optional/mtp-boundary.safetensors", gamma_name="main_norm_gamma"):
+    tensors = {gamma_name: gamma}
+    if rotation is not None:
+        tensors["rotation_block"] = rotation
+    data = save(tensors)
     manifest = {
         "scheme": QUAROT_MTP_SCHEME,
         "runtime_overlay_required": True,
-        "sidecar": "optional/mtp-boundary.safetensors",
+        "sidecar": file,
         "sha256": hashlib.sha256(data).hexdigest(),
     }
     sidecar = root / manifest["sidecar"]
@@ -34,9 +37,9 @@ def _write_boundary(root, rotation, gamma):
     return sidecar
 
 
-@pytest.mark.parametrize("with_boundary", [False, True])
+@pytest.mark.parametrize("with_boundary,with_metadata", [(False, False), (False, True), (True, False), (True, True)])
 @pytest.mark.parametrize("dtype", [torch.int8, torch.bfloat16])
-def test_mtp_loader_preserves_native_gate_weights(tmp_path, with_boundary, dtype):
+def test_mtp_loader_preserves_native_gate_weights(tmp_path, with_boundary, with_metadata, dtype):
     model = torch.nn.Module()
     model.norm = torch.nn.LayerNorm(32)
     draft = SimpleNamespace(
@@ -53,7 +56,17 @@ def test_mtp_loader_preserves_native_gate_weights(tmp_path, with_boundary, dtype
 
     rotation = torch.eye(32).roll(1, 0)
     gamma = torch.linspace(0.5, 1.5, 32)
-    if with_boundary:
+    if with_metadata:
+        metadata = {
+            "scheme": "qwen3_5_mtp_quarot_v1",
+            "file": "optional/other-boundary.safetensors",
+            "gamma_tensor": "other_gamma",
+            "rotation_file": "optional/quarot.safetensors",
+        }
+        draft.vllm_config.quant_config = SimpleNamespace(quant_description={"optional": {"mtp_boundary": metadata}})
+        if with_boundary:
+            _write_boundary(tmp_path, rotation, gamma, file=metadata["file"], gamma_name=metadata["gamma_tensor"])
+    elif with_boundary:
         _write_boundary(tmp_path, rotation, gamma)
 
     params = {name: torch.empty_like(tensor) for name, tensor in weights.items()}
@@ -78,7 +91,7 @@ def test_mtp_loader_preserves_native_gate_weights(tmp_path, with_boundary, dtype
     assert not any(key.startswith("quarot_mtp_") for key in model.state_dict())
 
 
-@pytest.mark.parametrize("corruption", ["checksum", "zero_gamma", "nonorthogonal"])
+@pytest.mark.parametrize("corruption", ["checksum", "zero_gamma", "nonorthogonal", "missing_block"])
 def test_reject_invalid_boundary_before_drafting(tmp_path, corruption):
     rotation = torch.eye(32)
     gamma = torch.ones(32)
@@ -86,11 +99,21 @@ def test_reject_invalid_boundary_before_drafting(tmp_path, corruption):
         gamma[0] = 0
     elif corruption == "nonorthogonal":
         rotation[0, 0] = 2
+    elif corruption == "missing_block":
+        rotation = None
     sidecar = _write_boundary(tmp_path, rotation, gamma)
     if corruption == "checksum":
         sidecar.write_bytes(b"truncated")
-    with pytest.raises(ValueError, match="hash mismatch|Invalid QuaRot|not orthogonal"):
+    with pytest.raises(ValueError, match="hash mismatch|Invalid QuaRot|not orthogonal|Missing rotation_block"):
         load_quarot_mtp_boundary(str(tmp_path), 32)
+
+
+@pytest.mark.parametrize("file", ["optional/different.safetensors", "../outside.safetensors"])
+def test_reject_conflicting_mtp_metadata(tmp_path, file):
+    _write_boundary(tmp_path, torch.eye(32), torch.ones(32))
+    metadata = {"scheme": "qwen3_5_mtp_quarot_v1", "file": file, "gamma_tensor": "main_norm_gamma"}
+    with pytest.raises(ValueError, match="manifest|mtp_boundary.file"):
+        load_quarot_mtp_boundary(str(tmp_path), 32, {"optional": {"mtp_boundary": metadata}})
 
 
 @pytest.mark.parametrize("use_residual", [True, False])
