@@ -12,6 +12,11 @@ from vllm.platforms import current_platform
 from vllm_ascend.utils import speculator_uses_target_hidden_states
 
 _ROPE_RUNTIME_VIEW_CACHE_SIZE = 32
+# Keep table-construction scratch bounded independently of table length.  A
+# block holds one FP32 angle matrix and one FP32 cos/sin matrix at a time; at
+# rotary_dim=64 this allows 64527 rows, so <=32K-token tables stay a single
+# pass while a 1M-position table caps its transient tensors at 16 MiB.
+_ROPE_TABLE_BUILD_SCRATCH_BUDGET_BYTES = 16 * 1024 * 1024
 
 
 class RopeGlobalState:
@@ -244,6 +249,15 @@ def get_full_cos_and_sin_dsa_for_layer(
     return _ROPE_STATE.full_rope_cache[config_key]
 
 
+def _rope_table_block_rows(rotary_dim: int) -> int:
+    """Return rows that keep angle plus one cos/sin temporary within budget."""
+    half_dim = rotary_dim // 2
+    # positions, freqs, and one of cos/sin are live together.  cos and sin are
+    # copied and released one at a time, so only one trig temporary is counted.
+    bytes_per_row = (2 * half_dim + 1) * torch.float32.itemsize
+    return max(1, _ROPE_TABLE_BUILD_SCRATCH_BUDGET_BYTES // bytes_per_row)
+
+
 class ComplexExpRotaryEmbedding(nn.Module):
     def __init__(
         self,
@@ -291,18 +305,15 @@ class ComplexExpRotaryEmbedding(nn.Module):
                 beta_slow,
                 apply_yarn_scaling=apply_yarn_scaling,
             )
-            t = torch.arange(
-                max_position_embeddings * scaling_factor,
-                device=current_platform.device_type,
-                dtype=torch.float32,
+            num_positions = math.ceil(max_position_embeddings * scaling_factor)
+            full_rope_cos, full_rope_sin = self._build_full_rope_tables(
+                num_positions,
+                rotary_dim,
+                inv_freq,
+                current_platform.device_type,
             )
-            freqs = torch.einsum("i,j -> ij", t, inv_freq)
-            cos = freqs.cos().repeat_interleave(2, dim=-1)
-            sin = freqs.sin().repeat_interleave(2, dim=-1)
-            cos = cos.to(current_platform.device_type)
-            sin = sin.to(current_platform.device_type)
 
-            _ROPE_STATE.full_rope_cache[config_key] = (cos.unsqueeze(1).unsqueeze(1), sin.unsqueeze(1).unsqueeze(1))
+            _ROPE_STATE.full_rope_cache[config_key] = (full_rope_cos, full_rope_sin)
 
         # The DSA RoPE tables are built while the sleep-mode weights mem-pool is
         # active and every DSA layer reads them through the process-global
@@ -346,6 +357,31 @@ class ComplexExpRotaryEmbedding(nn.Module):
                     [torch.ones_like(cos) for _ in range(num_draft_steps)],
                     [torch.zeros_like(sin) for _ in range(num_draft_steps)],
                 )
+
+    @staticmethod
+    def _build_full_rope_tables(
+        num_positions: int,
+        rotary_dim: int,
+        inv_freq: torch.Tensor,
+        device: torch.device | str,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Build the full FP32 tables in bounded row blocks, directly in place."""
+        half_dim = rotary_dim // 2
+        table_shape = (num_positions, 1, 1, rotary_dim)
+        cos = torch.empty(table_shape, dtype=torch.float32, device=device)
+        sin = torch.empty(table_shape, dtype=torch.float32, device=device)
+        block_rows = _rope_table_block_rows(rotary_dim)
+        for start in range(0, num_positions, block_rows):
+            end = min(start + block_rows, num_positions)
+            rows = end - start
+            positions = torch.arange(start, end, dtype=torch.float32, device=device)
+            freqs = torch.einsum("i,j -> ij", positions, inv_freq)
+            # Broadcast each FP32 value straight into its adjacent pair in the
+            # final contiguous table.  Only this block's freqs and one trig
+            # result are transient; no full-size table or repeat temp exists.
+            cos[start:end].view(rows, half_dim, 2).copy_(freqs.cos().unsqueeze(-1))
+            sin[start:end].view(rows, half_dim, 2).copy_(freqs.sin().unsqueeze(-1))
+        return cos, sin
 
     @staticmethod
     def precompute_freqs_cis(
