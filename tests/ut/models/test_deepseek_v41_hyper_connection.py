@@ -29,7 +29,7 @@ def _layer(layer_cls=DeepseekV41DecoderLayer) -> DeepseekV41DecoderLayer:
     layer.norm_eps = 1e-6
     layer.hc_eps = 1e-6
     layer.use_deepgemm_mega_mhc = False
-    layer.use_hc_post_pre_norm = False
+    layer.hc_post_pre_norm_op = None
     layer.engram = None
     layer.use_sequence_parallel = False
     return layer
@@ -93,7 +93,7 @@ def _cross_layer_fixture(layer_type, idx):
     torch.nn.Module.__init__(layer)
     layer.layer_idx = idx
     layer.use_deepgemm_mega_mhc = True
-    layer.use_hc_post_pre_norm = False
+    layer.hc_post_pre_norm_op = None
     layer.engram = None
     layer.hc_mult = 4
     layer.hidden_size = 1024
@@ -452,14 +452,14 @@ def test_v41_hc_post_pre_norm_requires_supported_checkpoint(monkeypatch, hc_mult
     monkeypatch.setattr(deepseek_v41_module, "RMSNorm", lambda *_args, **_kwargs: torch.nn.Identity())
     monkeypatch.setattr(deepseek_v41_module, "supports_deepgemm_mega_mhc", lambda: False)
     monkeypatch.setattr(deepseek_v41_module, "_engram_enabled_for_runtime", lambda *_: False)
-    monkeypatch.setattr(deepseek_v41_module, "enable_custom_op", lambda: True)
-    profile = SimpleNamespace(supports=lambda _: True)
-    monkeypatch.setattr(deepseek_v41_module, "get_current_hardware_profile", lambda: profile)
-    monkeypatch.setattr(torch.ops._C_ascend, "npu_hc_post_pre_norm", MagicMock(), raising=False)
+    op = MagicMock()
+    resolve = MagicMock(return_value=op)
+    monkeypatch.setattr(deepseek_v41_module.DeviceOperator, "get_hc_post_pre_norm_op", resolve)
 
     layer = DeepseekV41DecoderLayer(runtime, "model.layers.0", config=config)
 
-    assert layer.use_hc_post_pre_norm is enabled
+    assert layer.hc_post_pre_norm_op is (op if enabled else None)
+    assert resolve.call_count == int(enabled)
 
 
 @pytest.mark.parametrize("use_sequence_parallel", [False, True])
@@ -469,7 +469,6 @@ def test_v41_forward_uses_fused_attention_to_ffn_boundary(monkeypatch, use_seque
     from vllm_ascend.models.deepseek_v41.dspark import DeepseekV41DSparkDecoderLayer
 
     layer = _layer(DeepseekV41DSparkDecoderLayer if draft_layer else DeepseekV41DecoderLayer)
-    layer.use_hc_post_pre_norm = True
     layer.use_sequence_parallel = use_sequence_parallel
     hidden_size = 5120
     residual = torch.empty(2, 4, hidden_size, dtype=torch.bfloat16)
@@ -500,13 +499,9 @@ def test_v41_forward_uses_fused_attention_to_ffn_boundary(monkeypatch, use_seque
     reduce_scatter = MagicMock(return_value=sharded_output)
     monkeypatch.setattr(deepseek_v41_module, "sp_reduce_scatter", reduce_scatter)
 
-    with patch.object(
-        torch.ops._C_ascend,
-        "npu_hc_post_pre_norm",
-        create=True,
-        return_value=(y, y_fp32, new_residual, ffn_post, ffn_comb, ffn_pre),
-    ) as fused:
-        output, next_pre = layer.forward(torch.arange(2), residual, incoming_pre)
+    fused = MagicMock(return_value=(y, y_fp32, new_residual, ffn_post, ffn_comb, ffn_pre))
+    layer.hc_post_pre_norm_op = fused
+    output, next_pre = layer.forward(torch.arange(2), residual, incoming_pre)
 
     assert output is new_residual
     assert next_pre is ffn_pre
@@ -551,7 +546,6 @@ def test_v41_ffn_preserves_loaded_norm_bias_for_experts_and_router(
     fused_path, internal, weight_dtype, precast, needs_fp32
 ):
     layer = _layer()
-    layer.use_hc_post_pre_norm = fused_path
     hidden_size = 5120
     x = torch.ones(2, hidden_size, dtype=torch.bfloat16)
     residual = torch.ones(2, 4, hidden_size, dtype=torch.bfloat16)
@@ -585,15 +579,9 @@ def test_v41_ffn_preserves_loaded_norm_bias_for_experts_and_router(
     assert moe.needs_fp32_router_input is needs_fp32
     layer.mlp = moe
 
-    with (
-        patch.object(deepseek_v41_module.DeviceOperator, "rms_norm_cast", return_value=(x, x.float())) as cast,
-        patch.object(
-            torch.ops._C_ascend,
-            "npu_hc_post_pre_norm",
-            create=True,
-            return_value=(x.clone(), None, residual, post, comb, pre),
-        ) as fused,
-    ):
+    fused = MagicMock(return_value=(x.clone(), None, residual, post, comb, pre))
+    layer.hc_post_pre_norm_op = fused if fused_path else None
+    with patch.object(deepseek_v41_module.DeviceOperator, "rms_norm_cast") as cast:
         layer._forward_ffn(x, residual, MHCMixes(pre=pre, post=post, comb=comb), input_ids=None)
 
     expected = (x.float() + bias).to(torch.bfloat16)
@@ -623,7 +611,6 @@ def test_v41_cross_layer_fusion_independent_of_token_count(num_tokens, draft_lay
     from vllm_ascend.models.deepseek_v41.dspark import DeepseekV41DSparkDecoderLayer
 
     layer = _layer(DeepseekV41DSparkDecoderLayer if draft_layer else DeepseekV41DecoderLayer)
-    layer.use_hc_post_pre_norm = True
     x = torch.zeros(num_tokens, 5120, dtype=torch.bfloat16)
     residual = x.unsqueeze(1).repeat(1, 4, 1)
     post = pre_mix = torch.zeros(num_tokens, 4)
@@ -636,14 +623,10 @@ def test_v41_cross_layer_fusion_independent_of_token_count(num_tokens, draft_lay
     layer.input_layernorm = MagicMock(
         return_value=x, weight=torch.ones(5120, dtype=torch.bfloat16), variance_epsilon=1e-6, bias_loaded=False
     )
-    with patch.object(
-        torch.ops._C_ascend,
-        "npu_hc_post_pre_norm",
-        create=True,
-        return_value=(x, None, residual, post, comb, pre_mix),
-    ) as fused:
-        state = deepseek_v41_module.DecoderMHCState()
-        prepared = layer._try_fuse_attention_input(x, residual, MHCMixes(pre=pre_mix, post=post, comb=comb), state)
+    fused = MagicMock(return_value=(x, None, residual, post, comb, pre_mix))
+    layer.hc_post_pre_norm_op = fused
+    state = deepseek_v41_module.DecoderMHCState()
+    prepared = layer._try_fuse_attention_input(x, residual, MHCMixes(pre=pre_mix, post=post, comb=comb), state)
 
     assert state.attention_qkv is None
     if num_tokens == 0:
@@ -772,7 +755,7 @@ def test_v41_cross_layer_fusion_uses_global_indices_on_later_pp_stage():
     model.aux_hidden_state_layers = ()
     model.decoder_replay_layers = None
     next_layer = _layer()
-    next_layer.use_hc_post_pre_norm = True
+    next_layer.hc_post_pre_norm_op = MagicMock()
     model.layers = torch.nn.ModuleList(
         [PPMissingLayer(), PPMissingLayer(), _layer(), next_layer, PPMissingLayer(), PPMissingLayer()]
     )

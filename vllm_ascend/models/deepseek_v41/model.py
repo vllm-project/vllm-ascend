@@ -107,7 +107,6 @@ from vllm_ascend.ops.triton.fold_indexer_cache import fold_indexer_cache_rows
 from vllm_ascend.ops.triton.mul_add import muls_add_triton
 from vllm_ascend.third_party.deepgemm import supports_deepgemm_mega_mhc
 from vllm_ascend.utils import (
-    enable_custom_op,
     get_rotation_path,
     normalize_deepseek_v41_config,
     oproj_tp_enable,
@@ -1248,15 +1247,14 @@ class DeepseekV41DecoderLayer(nn.Module):
         self.hc_mult = hc_mult = config.hc_mult
         self.hc_sinkhorn_iters = config.hc_sinkhorn_iters
         self.hc_eps = config.hc_eps
-        self.use_hc_post_pre_norm = (
+        self.hc_post_pre_norm_op = None
+        if (
             (not is_draft_layer or self._supports_draft_hc_post_pre_norm)
             and config.hc_mult == self._HC_POST_PRE_NORM_HC_MULT
             and config.hidden_size == self._HC_POST_PRE_NORM_HIDDEN_SIZE
             and config.hc_sinkhorn_iters >= 1
-            and get_current_hardware_profile().supports(HardwareCapability.HC_POST_PRE_NORM)
-            and enable_custom_op()
-            and hasattr(torch.ops._C_ascend, "npu_hc_post_pre_norm")
-        )
+        ):
+            self.hc_post_pre_norm_op = DeviceOperator.get_hc_post_pre_norm_op()
         mix_hc = (2 + hc_mult) * hc_mult
         hc_dim = hc_mult * config.hidden_size
         self.hc_attn_fn = nn.Parameter(torch.empty(mix_hc, hc_dim, dtype=torch.float32))
@@ -1322,7 +1320,7 @@ class DeepseekV41DecoderLayer(nn.Module):
 
     def _supports_hc_post_pre_norm(self, x, residual, norm):
         return (
-            self.use_hc_post_pre_norm
+            self.hc_post_pre_norm_op is not None
             and x.shape[0] > 0
             and x.dtype == residual.dtype == norm.weight.dtype == torch.bfloat16
         )
@@ -1377,7 +1375,7 @@ class DeepseekV41DecoderLayer(nn.Module):
         elif self._supports_hc_post_pre_norm(x, residual, norm):
             needs_fp32 = self.mlp.needs_fp32_router_input
             bias_loaded = getattr(norm, "bias_loaded", False)
-            x, x_fp32, residual, post, comb, pre = torch.ops._C_ascend.npu_hc_post_pre_norm(
+            x, x_fp32, residual, post, comb, pre = self.hc_post_pre_norm_op(
                 x,
                 residual,
                 attn_mixes.post,
@@ -1437,7 +1435,7 @@ class DeepseekV41DecoderLayer(nn.Module):
             else:
                 residual, x, post, comb, pre = mega_mhc(*args)
         elif self._supports_hc_post_pre_norm(x, residual, norm):
-            x, _, residual, post, comb, pre = torch.ops._C_ascend.npu_hc_post_pre_norm(
+            x, _, residual, post, comb, pre = self.hc_post_pre_norm_op(
                 x,
                 residual,
                 ffn_mixes.post,
@@ -1915,7 +1913,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
         layer = self.layers[next_layer_idx]
         # Keep the A2/A3 split path at auxiliary-state collection points.
         if layer.engram is not None or (
-            next_layer_idx in self.aux_hidden_state_layers and getattr(layer, "use_hc_post_pre_norm", False)
+            next_layer_idx in self.aux_hidden_state_layers and getattr(layer, "hc_post_pre_norm_op", None) is not None
         ):
             return None
         return layer

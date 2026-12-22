@@ -193,6 +193,18 @@ class BaseDeviceAdaptor:
         )
 
     @staticmethod
+    def get_hc_post_pre_norm_op():
+        """Resolve the A2/A3 mHC kernel once during decoder initialization."""
+        from vllm_ascend.device.device_config import get_ascend_device_type
+        from vllm_ascend.device.hardware import AscendDeviceType
+        from vllm_ascend.utils import enable_custom_op
+
+        # A6 shares the standard adaptor and 310P inherits it.
+        if get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3) or not enable_custom_op():
+            return None
+        return getattr(torch.ops._C_ascend, "npu_hc_post_pre_norm", None)
+
+    @staticmethod
     def get_dsv41_packed_cache_ops() -> type["MixedQuantPackedCacheOps"] | None:
         """Return the packed-cache ABI implementation, or use standard caches."""
         return None
@@ -1239,6 +1251,11 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
     def _load_cann_quant_lightning_indexer_ops():
         ops = import_module("cann_ops_transformer.ops")
         return ops.quant_lightning_indexer_metadata, ops.quant_lightning_indexer
+
+    @staticmethod
+    def get_hc_post_pre_norm_op() -> None:
+        # A5 uses the existing DeepGEMM MegaMHC path.
+        return None
 
     @staticmethod
     def get_dsv41_packed_cache_ops() -> type["MixedQuantPackedCacheOps"]:

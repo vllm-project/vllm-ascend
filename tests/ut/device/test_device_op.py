@@ -13,6 +13,30 @@ from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg
 
 
+@pytest.mark.parametrize(
+    ("device", "adaptor", "supported"),
+    [
+        (AscendDeviceType.A2, BaseDeviceAdaptor, True),
+        (AscendDeviceType.A3, BaseDeviceAdaptor, True),
+        (AscendDeviceType.A5, A5DeviceAdaptor, False),
+        (AscendDeviceType.A6, BaseDeviceAdaptor, False),
+        (AscendDeviceType._310P, Ascend310PDeviceAdaptor, False),
+    ],
+)
+@pytest.mark.parametrize("custom_ops,registered", [(True, True), (False, True), (True, False)])
+def test_get_hc_post_pre_norm_op(device, adaptor, supported, custom_ops, registered):
+    ops = SimpleNamespace()
+    if registered:
+        ops.npu_hc_post_pre_norm = mock.Mock()
+    with (
+        mock.patch("vllm_ascend.device.device_config.get_ascend_device_type", return_value=device),
+        mock.patch("vllm_ascend.utils.enable_custom_op", return_value=custom_ops),
+        mock.patch.object(torch.ops, "_C_ascend", ops),
+    ):
+        op = adaptor.get_hc_post_pre_norm_op()
+    assert op is (ops.npu_hc_post_pre_norm if supported and custom_ops and registered else None)
+
+
 @pytest.mark.parametrize("device", [AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5])
 @pytest.mark.parametrize("shape", [(2, 8), (2, 3, 8), (2, 1, 3, 8)])
 @pytest.mark.parametrize("inverse", [False, True])
