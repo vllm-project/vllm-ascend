@@ -37,7 +37,7 @@ name: PR CI
 #            immediate main2main fan-out)
 #     ├─> pre-commit             (basic, or e2e when ci-basic is not green)
 #     ├─> codeql                 (basic, or e2e when ci-basic is not green; skipped on docs-only)
-#     ├─> select-tests           (all modes; precision-test@v1.1.6 recommends tests)
+#     ├─> select-tests           (all modes; precision-test@v1.1.7 recommends tests)
 #     │     ├─> unit-test
 #     │     └─> prepare-csrc-cache ─> end-to-end-test (+ end-to-end-test-upstream)
 #     └─> publish-suite-status   (bare CPU, no container: suite verdict, status
@@ -559,9 +559,9 @@ jobs:
         # The plugin writes recommended_pytest_paths.txt for the later
         # extra-test merge and selection steps.
         if: ${{ needs.prepare.outputs.mode != 'main2main' && !(needs.prepare.outputs.ci_pipeline_logic == 'true' && needs.prepare.outputs.src != 'true') }}
-        uses: lb-actions/precision-test@v1.1.6
+        uses: lb-actions/precision-test@v1.1.7
         with:
-          operator-repo-root: ${{ github.workspace }}
+          repo-root: ${{ github.workspace }}
           repo: vllm_ascend
           github-pr: ${{ github.repository }}#${{ needs.prepare.outputs.pr_number }}
           source-dir: ./vllm-ascend/covstub
