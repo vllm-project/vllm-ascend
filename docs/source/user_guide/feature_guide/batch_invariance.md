@@ -207,6 +207,8 @@ The shared Qwen3.8-Flash and Qwen4 attention path selects packed attention and p
 
 The Ascend BI layers advertise support on dedicated raw-key, compressed-key and short-convolution backends. The upstream cache backends retain their own capability declarations. The Qwen4 path reuses the per-request prefill indexer for both small and large compressed-key pages. The packed attention operator orders selected key/value blocks logically and requires CANN GBSA v8 metadata. The last partial tile repeats a live row for padding and discards the extra outputs.
 
+The per-layer embedding (PLE) gate uses explicit last-axis reductions and BF16 rounding. The decomposed gate can require additional kernel launches and temporary storage.
+
 Full graph replay is restricted to single-token decode. Multi-request prefill uses live request boundaries. The BI variants of QSA, GDN and PLE require unquantized BF16 weights and reject speculative decoding and context parallelism. QSA requires BF16 cache pages and indexer keys and excludes HiSparse. GDN requires the fused backend with internal prefill checkpoints disabled. Unsupported configurations raise an error. The scheduling tests below target Qwen4-35B-A3B and do not establish scheduling invariance for every model using these operators.
 
 Run the four-card end-to-end tests from the repository root with the Qwen/Qwen4-35B-A3B checkpoint available to the runner.

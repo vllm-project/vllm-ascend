@@ -81,6 +81,12 @@ the consumer has no injectable dependency.
   generic Gated Delta Network layer and its concrete consumer when needed.
   Check hardware capabilities before loading the provider. Preserve the
   concrete constructor and forward method.
+- **Fused calls inside a layer.** The per-layer embedding (PLE) gate is
+  called directly inside the upstream forward method. The BI factory
+  constructs a subclass that runs the row-local gate with explicit BF16
+  rounding and last-axis reductions. It retains the embedding, projection,
+  sequence-parallel collectives and short-convolution state owner. This
+  avoids replacing a global operator used by other layers.
 - **Shared policies.** Keep expert communication in the shared policy.
   The selected collective must work across all ranks, token counts,
   profiling and graph capture. A local operator decorator cannot coordinate
