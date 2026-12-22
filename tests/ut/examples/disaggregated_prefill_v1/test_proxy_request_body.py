@@ -5,6 +5,7 @@ import asyncio
 import unittest
 
 from starlette.requests import Request
+from starlette.types import Message
 
 from examples.disaggregated_prefill_v1 import (
     load_balance_proxy_layerwise_server_example as layerwise,
@@ -15,7 +16,7 @@ from examples.disaggregated_prefill_v1 import (
 
 
 def _request(*messages):
-    queue = asyncio.Queue()
+    queue: asyncio.Queue[Message] = asyncio.Queue()
     for message in messages:
         queue.put_nowait(message)
 
