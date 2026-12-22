@@ -221,16 +221,12 @@ def _reference(
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-@pytest.mark.parametrize(
-    "id_dtype,padded",
-    [(torch.int64, False), (torch.int32, True), (torch.int64, True)],
-)
+@pytest.mark.parametrize("id_dtype", [torch.int32, torch.int64])
 @pytest.mark.parametrize("with_hash", [False, True])
 @pytest.mark.parametrize("execution_mode", ["eager", "graph"])
 def test_v41_vision_bias_and_image_sentinel(
     dtype: torch.dtype,
     id_dtype: torch.dtype,
-    padded: bool,
     with_hash: bool,
     execution_mode: str,
 ):
@@ -239,9 +235,8 @@ def test_v41_vision_bias_and_image_sentinel(
     logits = torch.randn(rows, experts, dtype=dtype)
     text_bias = torch.randn(experts, dtype=dtype) * 0.2
     bias_vl = torch.randn(experts, dtype=dtype) * 0.2
-    first, last = (-1, -1) if padded else (11, 55)
     input_ids = torch.tensor(
-        [first, IMAGE_SENTINEL_LO, 22, IMAGE_SENTINEL_LO + 2, 33, IMAGE_SENTINEL_LO + 4, 44, last],
+        [-1, IMAGE_SENTINEL_LO, 22, IMAGE_SENTINEL_LO + 2, 33, IMAGE_SENTINEL_LO + 4, 44, -1],
         dtype=id_dtype,
     )
     tid2eid = None

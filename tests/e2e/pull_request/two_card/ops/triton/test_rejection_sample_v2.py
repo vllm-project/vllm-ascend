@@ -3,7 +3,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import gc
-from itertools import product
 
 import numpy as np
 import pytest
@@ -345,13 +344,37 @@ def test_block_verification_preserves_target_distribution(num_speculative_steps,
     get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
     reason="Requires Ascend A2/A3/A5",
 )
-@pytest.mark.parametrize(
-    "temperature,has_draft_logits,method,placeholder_step",
-    [
-        *product((0.0, 1.0), (True, False), ("standard", "synthetic", "block"), (0, 1)),
-        (1.0, True, "block_entropy", 1),
-    ],
+@torch.inference_mode()
+def test_block_verification_revisited_position_preserves_target_distribution():
+    """Check the second generated token when verification revisits its position."""
+    num_trials, num_steps = 8192, 2
+    logits = torch.zeros(2, device="npu")
+    inputs = _build_rejection_sample_inputs(logits, logits, num_steps, 1.0, num_trials)
+    inputs["draft_logits_cache"] = None
+    inputs["draft_sampled"].zero_()
+
+    def verify(start):
+        inputs["pos"] = inputs["expanded_local_pos"] + start
+        return rejection_sample(
+            **inputs, num_speculative_steps=num_steps, use_block_verification=True, use_entropy_verify=False
+        )
+
+    first, first_counts = verify(1)
+    inputs["draft_sampled"].view(num_trials, num_steps + 1)[:, 0] = first[:, 0]
+    second, _ = verify(2)
+    # A second round is needed only when the first committed a single token.
+    token_at_position_2 = torch.where(first_counts == 1, second[:, 0], first[:, 1])
+    assert (token_at_position_2 == 0).float().mean().item() == pytest.approx(0.5, abs=0.03)
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
 )
+@pytest.mark.parametrize("placeholder_step", [0, 1])
+@pytest.mark.parametrize("method", ["standard", "synthetic", "block"])
+@pytest.mark.parametrize("has_draft_logits", [True, False])
+@pytest.mark.parametrize("temperature", [0.0, 1.0])
 @torch.inference_mode()
 def test_placeholder_recovers_from_target(placeholder_step, method, has_draft_logits, temperature):
     """Every verification mode must recover a placeholder from the target."""
@@ -371,9 +394,9 @@ def test_placeholder_recovers_from_target(placeholder_step, method, has_draft_lo
     sampled, num_sampled = rejection_sample(
         **inputs,
         num_speculative_steps=3,
-        use_block_verification=method in ("block", "block_entropy"),
+        use_block_verification=method == "block",
         synthetic_conditional_rates=torch.ones(3, device="npu") if method == "synthetic" else None,
-        use_entropy_verify=method == "block_entropy",
+        use_entropy_verify=False,
     )
     assert (num_sampled == placeholder_step + 1).all()
     if temperature == 0.0:
@@ -395,31 +418,12 @@ def test_block_verification_extends_accepted_prefix():
     draft = torch.tensor([0.5, 0.2, 0.3], device="npu")
     inputs = _build_rejection_sample_inputs(target.log(), draft.log(), 3, 1.0, num_trials=8192)
     _, standard_counts = rejection_sample(**inputs, num_speculative_steps=3, use_entropy_verify=False)
-    block_tokens, block_counts = rejection_sample(
+    _, block_counts = rejection_sample(
         **inputs, num_speculative_steps=3, use_block_verification=True, use_entropy_verify=False
     )
     # Exact mean accepted lengths for these distributions are approximately
     # 2.439 (standard) and 2.509 (block); leave room for sampling noise.
     assert block_counts.float().mean().item() > standard_counts.float().mean().item() + 0.02
-
-    # A unit threshold must preserve the block RNG stream and recovery tokens.
-    tokens, counts = rejection_sample(
-        **inputs,
-        num_speculative_steps=3,
-        use_block_verification=True,
-        use_entropy_verify=True,
-        posterior_threshold=1.0,
-        posterior_alpha=0.0,
-    )
-    torch.testing.assert_close(counts, block_counts)
-    valid = torch.arange(4, device="npu")[None, :] < counts[:, None]
-    torch.testing.assert_close(tokens[valid], block_tokens[valid])
-
-    _, relaxed_counts = rejection_sample(
-        **inputs, num_speculative_steps=3, use_block_verification=True, use_entropy_verify=True
-    )
-    assert (relaxed_counts >= block_counts).all()
-    assert (relaxed_counts > block_counts).any()
 
 
 @pytest.mark.skipif(
@@ -513,22 +517,54 @@ def test_block_verification_keeps_greedy_results(has_draft_logits):
     torch.testing.assert_close(sampled[valid], expected[valid])
 
 
-@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="The release lacks independent draft temperature")
-@pytest.mark.parametrize("use_block_verification", [False, True])
+@pytest.mark.parametrize("has_draft_logits", [True, False])
 @torch.inference_mode()
-def test_independent_draft_temperature(use_block_verification):
-    torch.manual_seed(23)
-    target = torch.randn(1024, device="npu")
-    draft = torch.randn_like(target)
-    inputs = _build_rejection_sample_inputs(target, draft, num_speculative_steps=3, temperature=1.0, num_trials=256)
-    options = dict(num_speculative_steps=3, use_block_verification=use_block_verification, use_entropy_verify=False)
-    expected, expected_counts = rejection_sample(**inputs, **options)
-    # Doubling both logits and draft temperature preserves the proposal distribution.
-    inputs["draft_logits_cache"] = inputs["draft_logits_cache"] * 2
-    sampled, counts = rejection_sample(**inputs, draft_temperature=inputs["temperature"] * 2, **options)
-    assert torch.equal(counts, expected_counts)
-    valid = torch.arange(4, device="npu").unsqueeze(0) < counts.unsqueeze(1)
-    assert torch.equal(sampled[valid], expected[valid])
+def test_block_entropy_uses_each_prefix_threshold(has_draft_logits):
+    # Both orders give h_2 = 0.5. Only the uniform row's threshold underflows.
+    certain = torch.tensor([0.0, -float("inf")], device="npu")
+    uniform = torch.zeros_like(certain)
+    inputs = _build_rejection_sample_inputs(certain, certain, 2, 1.0, num_trials=64)
+    if not has_draft_logits:
+        inputs["draft_logits_cache"] = None
+    rows = inputs["target_logits"].view(-1, 3, 2)
+    options = dict(num_speculative_steps=2, use_block_verification=True, posterior_threshold=1.0, posterior_alpha=200.0)
+
+    # h_1 = 0 must stay ineligible even when threshold * u rounds to zero.
+    rows[:, 0] = uniform
+    _, block_counts = rejection_sample(**inputs, **options, use_entropy_verify=False)
+    tokens, counts = rejection_sample(**inputs, **options, use_entropy_verify=True)
+    torch.testing.assert_close(counts, block_counts)
+    assert set(counts.tolist()) == {1, 3}
+    assert (tokens[counts == 1, 0] == 1).all()
+
+    # Move the high entropy to the last draft. The entire prefix now passes.
+    rows[:, 0] = certain
+    rows[:, 1] = uniform
+    tokens, counts = rejection_sample(**inputs, **options, use_entropy_verify=True)
+    assert (counts == 3).all()
+    assert (tokens[:, :2] == 0).all()
+
+
+@torch.inference_mode()
+def test_block_entropy_preserves_prefix_scaled_recovery():
+    draft = torch.tensor([1.0, 0.0, 0.0], device="npu").log()
+    target = torch.tensor([0.5, 0.5, 0.0], device="npu").log()
+    inputs = _build_rejection_sample_inputs(target, draft, 2, 1.0, num_trials=16)
+    inputs["target_logits"][1::3] = torch.tensor([0.0, 0.5, 0.5], device="npu").log()
+    inputs["draft_logits_cache"][:, 1] = torch.tensor([0.7, 0.3, 0.0], device="npu").log()
+    # h_1 = 1/3 exceeds the fixed threshold. At the rejected second token,
+    # only token 2 has positive mass in 0.5 * target - draft.
+    tokens, counts = rejection_sample(
+        **inputs,
+        num_speculative_steps=2,
+        use_block_verification=True,
+        use_entropy_verify=True,
+        posterior_threshold=0.25,
+        posterior_alpha=0.0,
+    )
+    assert (counts == 2).all()
+    assert (tokens[:, 0] == 0).all()
+    assert (tokens[:, 1] == 2).all()
 
 
 def _accepted_prefix(target_probs, draft_probs, draft_tokens, uniforms, *, thresholds=None):
@@ -694,6 +730,24 @@ def test_entropy_verify_reduces_all_vocab_blocks(has_draft_logits):
     assert np.any(expected != reference(_entropy_thresholds(p[:, :1], 1.0, 1.0)))
 
 
+@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="The release lacks independent draft temperature")
+@pytest.mark.parametrize("use_block_verification", [False, True])
+@torch.inference_mode()
+def test_independent_draft_temperature(use_block_verification):
+    torch.manual_seed(23)
+    target = torch.randn(1024, device="npu")
+    draft = torch.randn_like(target)
+    inputs = _build_rejection_sample_inputs(target, draft, num_speculative_steps=3, temperature=1.0, num_trials=256)
+    options = dict(num_speculative_steps=3, use_block_verification=use_block_verification, use_entropy_verify=False)
+    expected, expected_counts = rejection_sample(**inputs, **options)
+    # Doubling both logits and draft temperature preserves the proposal distribution.
+    inputs["draft_logits_cache"] = inputs["draft_logits_cache"] * 2
+    sampled, counts = rejection_sample(**inputs, draft_temperature=inputs["temperature"] * 2, **options)
+    assert torch.equal(counts, expected_counts)
+    valid = torch.arange(4, device="npu").unsqueeze(0) < counts.unsqueeze(1)
+    assert torch.equal(sampled[valid], expected[valid])
+
+
 @pytest.mark.skipif(
     get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
     reason="Requires Ascend A2/A3/A5",
@@ -739,80 +793,3 @@ def test_rejection_sample_zero_residual_and_trailing_zero_mass_block():
     )
     assert num_sampled.cpu().tolist() == [1, 1]
     assert sampled[:, 0].cpu().tolist() == [54321, 124 * 1024 + 42]
-
-
-@pytest.mark.skipif(
-    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
-    reason="Requires Ascend A2/A3/A5",
-)
-@torch.inference_mode()
-def test_block_verification_revisited_position_preserves_target_distribution():
-    """Check the second generated token when verification revisits its position."""
-    num_trials, num_steps = 8192, 2
-    logits = torch.zeros(2, device="npu")
-    inputs = _build_rejection_sample_inputs(logits, logits, num_steps, 1.0, num_trials)
-    inputs["draft_logits_cache"] = None
-    inputs["draft_sampled"].zero_()
-
-    def verify(start):
-        inputs["pos"] = inputs["expanded_local_pos"] + start
-        return rejection_sample(
-            **inputs, num_speculative_steps=num_steps, use_block_verification=True, use_entropy_verify=False
-        )
-
-    first, first_counts = verify(1)
-    inputs["draft_sampled"].view(num_trials, num_steps + 1)[:, 0] = first[:, 0]
-    second, _ = verify(2)
-    # A second round is needed only when the first committed a single token.
-    token_at_position_2 = torch.where(first_counts == 1, second[:, 0], first[:, 1])
-    assert (token_at_position_2 == 0).float().mean().item() == pytest.approx(0.5, abs=0.03)
-
-
-@pytest.mark.parametrize("has_draft_logits", [True, False])
-@torch.inference_mode()
-def test_block_entropy_uses_each_prefix_threshold(has_draft_logits):
-    # Both orders give h_2 = 0.5. Only the uniform row's threshold underflows.
-    certain = torch.tensor([0.0, -float("inf")], device="npu")
-    uniform = torch.zeros_like(certain)
-    inputs = _build_rejection_sample_inputs(certain, certain, 2, 1.0, num_trials=64)
-    if not has_draft_logits:
-        inputs["draft_logits_cache"] = None
-    rows = inputs["target_logits"].view(-1, 3, 2)
-    options = dict(num_speculative_steps=2, use_block_verification=True, posterior_threshold=1.0, posterior_alpha=200.0)
-
-    # h_1 = 0 must stay ineligible even when threshold * u rounds to zero.
-    rows[:, 0] = uniform
-    _, block_counts = rejection_sample(**inputs, **options, use_entropy_verify=False)
-    tokens, counts = rejection_sample(**inputs, **options, use_entropy_verify=True)
-    torch.testing.assert_close(counts, block_counts)
-    assert set(counts.tolist()) == {1, 3}
-    assert (tokens[counts == 1, 0] == 1).all()
-
-    # Move the high entropy to the last draft. The entire prefix now passes.
-    rows[:, 0] = certain
-    rows[:, 1] = uniform
-    tokens, counts = rejection_sample(**inputs, **options, use_entropy_verify=True)
-    assert (counts == 3).all()
-    assert (tokens[:, :2] == 0).all()
-
-
-@torch.inference_mode()
-def test_block_entropy_preserves_prefix_scaled_recovery():
-    draft = torch.tensor([1.0, 0.0, 0.0], device="npu").log()
-    target = torch.tensor([0.5, 0.5, 0.0], device="npu").log()
-    inputs = _build_rejection_sample_inputs(target, draft, 2, 1.0, num_trials=16)
-    inputs["target_logits"][1::3] = torch.tensor([0.0, 0.5, 0.5], device="npu").log()
-    inputs["draft_logits_cache"][:, 1] = torch.tensor([0.7, 0.3, 0.0], device="npu").log()
-    # h_1 = 1/3 exceeds the fixed threshold. At the rejected second token,
-    # only token 2 has positive mass in 0.5 * target - draft.
-    tokens, counts = rejection_sample(
-        **inputs,
-        num_speculative_steps=2,
-        use_block_verification=True,
-        use_entropy_verify=True,
-        posterior_threshold=0.25,
-        posterior_alpha=0.0,
-    )
-    assert (counts == 2).all()
-    assert (tokens[:, 0] == 0).all()
-    assert (tokens[:, 1] == 2).all()

@@ -245,7 +245,6 @@ def test_kda_chunked_verify_preserves_ragged_records_and_commit(
     actual_state, actual_conv = commit(result)
     torch.testing.assert_close(actual_state, expected_state, atol=1e-3, rtol=2e-2)
     torch.testing.assert_close(actual_conv, expected_conv, atol=0, rtol=0)
-    # Only non-padding pages with an accepted prefix may change during commit.
     touched = {page for page, count in zip(page_ids, counts) if page and count}
     for page in sorted(touched):
         assert_accuracy(actual_state[page], golden_state[page], record_property, f"block_checkpoint_page{page}")

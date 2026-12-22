@@ -402,7 +402,6 @@ def _build_inputs(case, device):
 
 def _build_reference(data, case):
     sample_from_anchor = case.get("sample_from_anchor", False)
-    # Without anchor sampling, the first query provides context and has no sample index.
     sample_off = 0 if sample_from_anchor else 1
     expected_steps = case["num_query_per_req"] - sample_off
     assert case["num_speculative_steps"] == expected_steps

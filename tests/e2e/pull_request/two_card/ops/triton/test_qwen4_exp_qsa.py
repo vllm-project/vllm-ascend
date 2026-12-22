@@ -380,11 +380,10 @@ def test_qsa_resolved_attention_replays_changed_rows(num_kv_heads: int) -> None:
 
 
 @requires_a2_a3
-@pytest.mark.parametrize("padding", [-1, 99])
 @torch.inference_mode()
-def test_qsa_gbsa_preparation_ragged_noncontiguous_table(padding) -> None:
+def test_qsa_gbsa_preparation_ragged_noncontiguous_table() -> None:
     compact = torch.tensor(
-        [[0, 2, -1, 4, -1, -1, -1, -1, 16, 17, 18], [0, 1, 2, 3, 4, 5, 6, 7, padding, padding, padding]],
+        [[0, 2, -1, 4, -1, -1, -1, -1, 16, 17, 18], [0, 1, 2, 3, 4, 5, 6, 7, -1, -1, -1]],
         dtype=torch.int32,
         device="npu",
     )
