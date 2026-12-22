@@ -1,0 +1,8 @@
+pr: 27669
+entries:
+  - category: bugfix
+    text: >-
+      Users launching bfloat16 models on Ascend 310P with default `--dtype auto`
+      no longer fail at runtime; vLLM now automatically falls back to `float16`
+      with a warning.
+    hardware: [310P]
