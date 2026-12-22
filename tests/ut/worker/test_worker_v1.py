@@ -2155,20 +2155,46 @@ class TestNPUWorkerWeightUpdate(TestBase):
             for shard, part in enumerate(param.transpose(0, 1).chunk(2)):
                 self.assertTrue(torch.all(part == 93 + shard))
 
-    def test_mxfp4_reload_weights_sets_current_config(self):
+    @staticmethod
+    def _enable_inplace_reload(worker):
         from functools import partial
 
-        from vllm.config import get_current_vllm_config_or_none
         from vllm.model_executor.model_loader.reload.inplace import reload_weights
+
+        config = worker.vllm_config
+        config.model_config = worker.model_config
+        config.load_config = SimpleNamespace(device="cpu", release_weight_page_cache=False)
+        config.lora_config = None
+        worker.model_runner.reload_weights.side_effect = partial(reload_weights, config, worker.get_model())
+        worker._refresh_after_weight_update = MagicMock()
+
+    def test_mxfp4_layerwise_retry_after_inplace_failure(self):
+        worker, linear, _ = self._make_mxfp4_linear()
+        self._enable_inplace_reload(worker)
+        weight_name = "self_attn.o_proj.weight"
+        scale_name = "self_attn.o_proj.weight_scale"
+        for retry_with_transfer, value in ((True, 93), (False, 82)):
+            weight = torch.full((64, 32), value, dtype=torch.uint8)
+            scale = torch.full((64, 2), value, dtype=torch.uint8)
+            stale = torch.full_like(scale, 55)
+            with self.assertRaisesRegex(ValueError, "unknown_key"):
+                worker.reload_weights(iter([(scale_name, stale), ("self_attn.o_proj.unknown_key", stale)]))
+            if retry_with_transfer:
+                worker.start_weight_update()
+                worker.update_weights({scale_name: scale})
+                worker.update_weights({weight_name: weight})
+                worker.finish_weight_update()
+            else:
+                worker.reload_weights(iter([(weight_name, weight), (scale_name, scale)]))
+            self.assertTrue(torch.all(linear.weight == value))
+            self.assertTrue(torch.all(linear.weight_scale == value))
+
+    def test_mxfp4_reload_weights_sets_current_config(self):
+        from vllm.config import get_current_vllm_config_or_none
 
         for mode in ("direct", "layerwise"):
             worker, layer, weights = self._start_mxfp4_test(mode)
-            config = worker.vllm_config
-            config.model_config = worker.model_config
-            config.load_config = SimpleNamespace(device="cpu", release_weight_page_cache=False)
-            config.lora_config = None
-            worker.model_runner.reload_weights.side_effect = partial(reload_weights, config, worker.get_model())
-            worker._refresh_after_weight_update = MagicMock()
+            self._enable_inplace_reload(worker)
             previous = get_current_vllm_config_or_none()
             worker.reload_weights(iter(weights.items()))
             self.assertIs(get_current_vllm_config_or_none(), previous)

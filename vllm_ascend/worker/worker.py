@@ -1723,8 +1723,18 @@ class NPUWorker(GPUWorker):
         refresh_mxfp_v_scales(self._forward_context_layers(), kv_resident=not self._kv_cache_suspended)
 
     def reload_weights(self, *args, **kwargs) -> None:
-        validate_quantized_weight_reload(self.get_model())
-        super().reload_weights(*args, **kwargs)
+        if self._weight_update_active:
+            raise RuntimeError("Cannot reload weights while a weight update is already active.")
+        model = self.get_model()
+        if False in self._incomplete_weight_updates:  # The target model has an unfinished transfer.
+            reset_incomplete_layerwise_reload(model)
+        validate_quantized_weight_reload(model)
+        try:
+            super().reload_weights(*args, **kwargs)
+        except BaseException:
+            # In-place reloads bypass the transfer session's incomplete-update tracking.
+            reset_incomplete_layerwise_reload(model)
+            raise
         self._refresh_after_weight_update()
 
     def check_health(self) -> None:

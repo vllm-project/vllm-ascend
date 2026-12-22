@@ -55,6 +55,7 @@ def test_unsupported_hardware_weight_update_does_not_import_gdn(monkeypatch, ope
     worker.model_runner = MagicMock(extensible_kv_cache=None)
     worker.weight_transfer_engine = MagicMock()
     _init_update_state(worker)
+    worker._weight_update_active = operation == "finish_weight_update"
     original_import = builtins.__import__
 
     def reject_gdn_import(name, *args, **kwargs):
@@ -87,6 +88,8 @@ def _make_model():
 def _make_worker(model, use_v2=True):
     worker = NPUWorker.__new__(NPUWorker)
     worker.use_v2_model_runner = use_v2
+    worker._weight_update_active = False
+    worker._incomplete_weight_updates = set()
     worker.vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(quantization=None),
         load_config=SimpleNamespace(release_weight_page_cache=False),
