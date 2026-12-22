@@ -301,6 +301,7 @@
 /vllm_ascend/models/kimi_k3/recoverssm_config.py @drslark @chenxi-hh @ShyRa1n @Biuapha
 /vllm_ascend/models/kimi_k3/recoverssm_metadata.py @drslark @chenxi-hh @ShyRa1n @Biuapha
 /vllm_ascend/models/mistral5/ @do420 @HaoxinZong
+/vllm_ascend/models/mistral_large4/ @tgrhn @dwoai22 @zhangwenTao140 @HaoxinZong
 /vllm_ascend/models/qwen_gdn_recoverssm.py @ShyRa1n @Biuapha @drslark @chenxi-hh
 /vllm_ascend/models/step5/ @realliujiaxu @earthmanylf
 /vllm_ascend/models/step5/mtp.py @realliujiaxu @earthmanylf @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman
