@@ -14,11 +14,11 @@ _CHANNEL_TILE = 1024
 @triton.jit(
     do_not_specialize=[
         "num_rows",
+        "block_size",
         "x_stride_row",
         "delta_stride_row",
         "delta_stride_tap",
         "base_stride_tap",
-        "output_stride_row",
     ]
 )
 def _ascend_dflash2_grouped_conv_kernel(
@@ -27,86 +27,67 @@ def _ascend_dflash2_grouped_conv_kernel(
     base_ptr,
     output_ptr,
     num_rows,
+    block_size,
     x_stride_row,
     delta_stride_row,
     delta_stride_tap,
     base_stride_tap,
-    output_stride_row,
     TILES_PER_ROW: tl.constexpr,
     CHANNEL_TILE: tl.constexpr,
     GROUP_SIZE: tl.constexpr,
-    BLOCK_SIZE: tl.constexpr,
-    HAS_TAIL: tl.constexpr,
 ):
-    # Combine the request-local reuse from #26961 with #26978's channel tiles.
     pid = tl.program_id(0)
-    first_row = (pid // TILES_PER_ROW) * BLOCK_SIZE
-    tile = pid % TILES_PER_ROW
-    channels = tile * CHANNEL_TILE + tl.arange(0, CHANNEL_TILE)
-    groups = tile * (CHANNEL_TILE // GROUP_SIZE) + tl.arange(0, CHANNEL_TILE // GROUP_SIZE)
-    shape: tl.constexpr = (CHANNEL_TILE // GROUP_SIZE, GROUP_SIZE)
-    base0 = tl.reshape(tl.load(base_ptr + channels).to(tl.float32), shape)
-    base1 = tl.reshape(tl.load(base_ptr + base_stride_tap + channels).to(tl.float32), shape)
-    previous = tl.zeros(shape, dtype=tl.float32)
-    for pos in tl.static_range(BLOCK_SIZE):
-        row = first_row + pos
-        valid = row < num_rows if HAS_TAIL else True
-        if valid:
-            current = tl.reshape(tl.load(x_ptr + row * x_stride_row + channels).to(tl.float32), shape)
-            delta_row = delta_ptr + row * delta_stride_row + groups
-            delta0 = tl.load(delta_row).to(tl.float32)
-            acc = (base0 + delta0[:, None]) * current
-            if pos == 0:
-                # Match the sign of zero after the upstream masked tap adds +0.
-                acc = tl.where(acc == 0.0, 0.0, acc)
-            else:
-                # Both coefficients come from the current row, even for the previous activation.
-                delta1 = tl.load(delta_row + delta_stride_tap).to(tl.float32)
-                acc += (base1 + delta1[:, None]) * previous
-            tl.store(output_ptr + row * output_stride_row + channels, tl.reshape(acc, (CHANNEL_TILE,)))
-            previous = current
-
-
-def _can_use_ascend_kernel(
-    x: torch.Tensor, delta: torch.Tensor, base: torch.Tensor, block_size: int, group_size: int
-) -> bool:
-    """Check the fast path after validating the layout and normalizing inner strides."""
-    return (
-        x.device.type == "npu"
-        and x.dtype == delta.dtype == base.dtype
-        and x.dtype in (torch.bfloat16, torch.float16)
-        and base.shape[0] == 2
-        and x.shape[1] % _CHANNEL_TILE == 0
-        and _CHANNEL_TILE % group_size == 0
-        and (block_size <= 16 or block_size == 32)
-    )
+    start = (pid // TILES_PER_ROW) * block_size
+    end = tl.minimum(start + block_size, num_rows)
+    # Load one coefficient per group and broadcast it over that group's channels.
+    groups_per_tile: tl.constexpr = CHANNEL_TILE // GROUP_SIZE
+    groups = (pid % TILES_PER_ROW) * groups_per_tile + tl.arange(0, groups_per_tile)
+    channels = groups[:, None] * GROUP_SIZE + tl.arange(0, GROUP_SIZE)[None, :]
+    base0 = tl.load(base_ptr + channels).to(tl.float32)
+    base1 = tl.load(base_ptr + base_stride_tap + channels).to(tl.float32)
+    previous = tl.zeros_like(base0)
+    for row in tl.range(start, end, loop_unroll_factor=2):
+        current = tl.load(x_ptr + row * x_stride_row + channels).to(tl.float32)
+        delta_row = delta_ptr + row * delta_stride_row + groups
+        delta0 = tl.load(delta_row).to(tl.float32)
+        acc = (base0 + delta0[:, None]) * current
+        if row > start:
+            # Both coefficients belong to the current row.
+            delta1 = tl.load(delta_row + delta_stride_tap).to(tl.float32)
+            acc += (base1 + delta1[:, None]) * previous
+        tl.store(output_ptr + row * (TILES_PER_ROW * CHANNEL_TILE) + channels, acc)
+        previous = current
 
 
 def ascend_dflash2_grouped_conv_impl(
     x: torch.Tensor, delta: torch.Tensor, base: torch.Tensor, block_size: int, group_size: int
 ) -> torch.Tensor:
-    if x.ndim != 2 or base.ndim != 2 or delta.ndim != 3:
-        raise ValueError("Expected x[N,H], base[T,H] and delta[N,T,H/G].")
     rows, hidden = x.shape
-    taps = base.shape[0]
+    taps, channels = base.shape
     if block_size <= 0 or group_size <= 0 or hidden % group_size or taps == 0:
-        raise ValueError("Expected positive block size, group size and tap count with group size dividing H.")
-    if base.shape[1] != hidden or delta.shape != (rows, taps, hidden // group_size):
+        raise ValueError("Invalid DFlash2 block size, group size or tap count.")
+    if channels != hidden or delta.shape != (rows, taps, hidden // group_size):
         raise ValueError("Inconsistent DFlash2 grouped convolution shapes.")
     if x.device != delta.device or x.device != base.device:
         raise ValueError("DFlash2 grouped convolution inputs must be on the same device.")
     if x.numel() == 0:
         return x.new_empty(x.shape)
 
-    # Both kernels assume unit inner strides. Preserve the packed projection's
-    # row/tap strides and storage offset for the usual projection[:, side].
+    # Both kernels assume unit inner strides. Keep packed projection[:, side] views.
     if x.stride(-1) != 1:
         x = x.contiguous()
     if delta.stride(-1) != 1:
         delta = delta.contiguous()
     if base.stride(-1) != 1:
         base = base.contiguous()
-    if not _can_use_ascend_kernel(x, delta, base, block_size, group_size):
+    if (
+        taps != 2
+        or hidden % _CHANNEL_TILE
+        or _CHANNEL_TILE % group_size
+        or x.dtype not in (torch.bfloat16, torch.float16)
+        or delta.dtype != x.dtype
+        or base.dtype != x.dtype
+    ):
         return upstream_grouped_conv(x, delta, base, block_size, group_size)
 
     output = x.new_empty(x.shape)
@@ -117,16 +98,14 @@ def ascend_dflash2_grouped_conv_impl(
         base,
         output,
         rows,
+        block_size,
         x.stride(0),
         delta.stride(0),
         delta.stride(1),
         base.stride(0),
-        output.stride(0),
         TILES_PER_ROW=tiles,
         CHANNEL_TILE=_CHANNEL_TILE,
         GROUP_SIZE=group_size,
-        BLOCK_SIZE=block_size,
-        HAS_TAIL=rows % block_size != 0,
     )
     return output
 

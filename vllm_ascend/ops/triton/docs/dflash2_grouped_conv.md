@@ -16,27 +16,27 @@ All parameters are required. Let `N` be the number of token rows, `H` the hidden
 | `x` | Input | Token activations in request order | BF16 or FP16 | ND, [N, H] |
 | `delta` | Input | Projected coefficients for the selected side | Same as x | ND, [N, T, G] |
 | `base` | Input | Channel weights for the selected side | Same as x | ND, [T, H] |
-| `block_size` | Attribute | Token rows per request, including the anchor | int | Scalar |
+| `block_size` | Attribute | Token rows per request | int | Scalar |
 | `group_size` | Attribute | Channels sharing a coefficient | int | Scalar |
 | Return value | Output | Convolved activations | Same as x | ND, [N, H] |
 
 ## Constraints
 
-The standard Qwen DFlash2 decoder on Ascend A2 and A3 selects `vllm::ascend_dflash2_grouped_conv`. The module registers one PrivateUse1 implementation and one fake implementation for tracing. MLA layers, other speculators, unknown target types and other devices keep their existing implementation.
+The Ascend `DFlashGroupedConv` layer calls `vllm::ascend_dflash2_grouped_conv` for both projection sides. The same tensor rules apply to every caller of this layer, including MLA. The operator registers a PrivateUse1 implementation and a fake implementation for tracing.
 
 Inputs must reside on the same NPU and match the shapes above. Block size, group size and tap count must be positive and the group size must divide the hidden size. Invalid inputs raise an error. Empty inputs return an empty result without launching a kernel.
 
 | Input property | Behavior |
 | --- | --- |
-| Matching BF16 or FP16, two taps, `H % 1024 == 0`, `1024 % group_size == 0`, block size 1 through 16 or 32 | Use the tiled Ascend kernel |
+| Matching BF16 or FP16, two taps, `H % 1024 == 0`, `1024 % group_size == 0` | Use the tiled Ascend kernel |
 | Contiguous tensors or strided rows and taps with unit inner stride, including both `projection[:, side]` views | Preserve strides and storage offsets without copying |
 | Non-unit innermost stride | Make only the affected inputs contiguous before selecting either kernel |
 | Partial final request | Process its valid rows without reading the previous request |
-| Other valid configurations, including H=1536, three taps or block size 17 | Call the upstream vLLM grouped convolution |
+| Other valid configurations, including H=1536 or three taps | Call the upstream vLLM grouped convolution |
 
 In standard Qwen DFlash2, block sizes 4, 8, 16 and 32 correspond to 3, 7, 15 and 31 proposed tokens plus one anchor. The checkpoint must support the chosen proposal length.
 
-The grid has `ceil(N / block_size) * (H / 1024)` programs. Request width, group size, tile count and the presence of a partial final request select Triton specializations. The exact row count and strides are runtime parameters.
+The grid has `ceil(N / block_size) * (H / 1024)` programs. Tile count and group size are compile-time parameters. The row count, block size and input strides are runtime parameters. Each program stops at the earlier of the request boundary and the end of the input. A two-iteration unroll reduces loop overhead without generating a separate kernel for each request width or partial block.
 
 A previously compiled `dflash_head` can still reference the upstream operator. When upgrading in place, use a fresh `VLLM_CACHE_ROOT` and check that the profiler reports `_ascend_dflash2_grouped_conv_kernel`.
 

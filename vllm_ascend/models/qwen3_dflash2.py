@@ -23,9 +23,6 @@ from vllm.model_executor.models.qwen3_dflash import (
 from vllm.model_executor.models.qwen3_dflash2 import (
     DFlashGroupedConv as UpstreamDFlashGroupedConv,
 )
-from vllm.model_executor.models.qwen3_dflash2 import (
-    dflash2_grouped_conv,
-)
 from vllm.model_executor.models.utils import maybe_prefix
 from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.dflash2.config import DFlash2SpeculatorConfig
@@ -41,17 +38,16 @@ from vllm_ascend.ops.vocab_parallel_embedding import (
     gather_lm_head_hidden_states,
     gather_lm_head_outputs,
 )
-from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type, get_rotation_path
+from vllm_ascend.utils import get_rotation_path
 
 _MAX_EXACT_FP32_TOKEN_ID = 1 << 24
 
 
 class DFlashGroupedConv(UpstreamDFlashGroupedConv):
-    use_qwen_two_tap = False
-
     def _convolve(self, hidden_states: torch.Tensor, delta: torch.Tensor, side: int) -> torch.Tensor:
-        convolve = ascend_dflash2_grouped_conv if self.use_qwen_two_tap else dflash2_grouped_conv
-        return convolve(hidden_states, delta, self.base_kernel[side], self.block_size, self.group_size)
+        return ascend_dflash2_grouped_conv(
+            hidden_states, delta, self.base_kernel[side], self.block_size, self.group_size
+        )
 
 
 def _resolve_dflash_query_width(speculative_config: Any) -> int:
@@ -106,20 +102,6 @@ class DFlash2Qwen3DecoderLayer(DFlashQwen3DecoderLayer):
             prefix=prefix,
         )
         self._init_convs(vllm_config, config, quant_config, prefix)
-
-        # The MLA decoder initializes its own convolutions. Only opt in the
-        # standard DFlash2 speculator, since other draft families share this layer.
-        spec = vllm_config.speculative_config
-        assert spec is not None
-        target = getattr(spec, "target_model_config", None)
-        model_type = getattr(getattr(target, "hf_text_config", None), "model_type", None)
-        if (
-            type(spec.speculator_config) is DFlash2SpeculatorConfig
-            and isinstance(model_type, str)
-            and model_type.startswith("qwen")
-            and get_ascend_device_type() in (AscendDeviceType.A2, AscendDeviceType.A3)
-        ):
-            self.attention_conv.use_qwen_two_tap = self.mlp_conv.use_qwen_two_tap = True
 
     def _init_convs(
         self, vllm_config: VllmConfig, config, quant_config: QuantizationConfig | None, prefix: str
