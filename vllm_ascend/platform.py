@@ -57,6 +57,7 @@ from vllm_ascend.utils import (
     FP8_METHOD,
     dsv4_skips_indexer_topk,
     get_dsv4_compress_ratio,
+    get_mamba_cache_mode,
     bootstrap_custom_op_env,
     bootstrap_flashinfer_op_env,
     check_kv_extra_config,
@@ -806,6 +807,17 @@ class NPUPlatform(Platform):
             cls._validate_explicit_mxfp_block_size(vllm_config)
 
         super().update_block_size_for_backend(vllm_config)
+
+        # TODO: NPU still sets block_size in check_and_update_config.
+        # Move that logic here so block_size is chosen by the backend.
+        if not cache_config.enable_prefix_caching and get_mamba_cache_mode(vllm_config) == "align":
+            if cache_config.mamba_block_size is None or cache_config.mamba_block_size == model_config.max_model_len:
+                cache_config.mamba_block_size = cache_config.block_size
+            else:
+                # mamba_block_size must be a multiple of block_size, so that it can hand the block hash
+                assert cache_config.mamba_block_size % cache_config.block_size == 0, (
+                    f"mamba_block_size must be a multiple of block_size: {cache_config.block_size}"
+                )
 
     @classmethod
     def _validate_indexer_pp_config(cls, vllm_config: VllmConfig) -> None:
