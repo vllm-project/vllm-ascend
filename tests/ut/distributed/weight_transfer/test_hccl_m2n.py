@@ -870,7 +870,7 @@ def test_packed_slot_shares_only_identical_send_sequences(monkeypatch):
     plans = [plan_rank_transfers((4, 8), src, dst, r) for r in range(10)]
     stream = cast(Any, _FakeStream())
     slots = [_PackedSlot() for _ in plans]
-    queues = {(i, j): Queue() for i in range(2) for j in range(2, 10)}
+    queues: dict[tuple[int, int], Queue[torch.Tensor]] = {(i, j): Queue() for i in range(2) for j in range(2, 10)}
     for step in (0, 100):
         weights = [torch.arange(32).reshape(4, 8) + step + i for i in (0, 50)]
         for rank, plan in enumerate(plans):
@@ -1164,7 +1164,7 @@ def test_packed_transfer_errors_and_options(monkeypatch):
         run([torch.zeros((2, 2))] * 3, pieces, (range(0, 2),))
 
     main_stream, comm_stream = _FakeStream(), _FakeStream()
-    comm_stream.synchronize = Mock(side_effect=RuntimeError("comm drain failed"))
+    monkeypatch.setattr(comm_stream, "synchronize", Mock(side_effect=RuntimeError("comm drain failed")))
     before = len(_PackedSlot._unsynchronized_slots)
     try:
         with pytest.raises(RuntimeError, match="comm drain failed"):
