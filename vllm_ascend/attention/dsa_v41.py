@@ -796,10 +796,22 @@ class AscendDSAV41Impl:
         ):
             return False
         swa = metadata.swa
-        return self._mqa_decode_batch(swa) or (
-            swa.num_prefills == swa.num_actual_reqs > 0
-            and swa.num_decodes == 0
-            and swa.causal is True
+        if self._mqa_decode_batch(swa):
+            return True
+        if swa.num_prefills <= 0 or swa.num_prefills + swa.num_decodes != swa.num_actual_reqs:
+            return False
+        # A cached one-token prompt tail is counted as decode. Mixed eager
+        # batches can share the prefill row builder when every row is live.
+        # Do not discard a decode padding mask or reuse a decode-only plan.
+        if swa.num_decodes and (
+            swa.num_reqs != swa.num_actual_reqs
+            or swa.num_input_tokens != swa.num_actual_tokens
+            or swa.num_prefill_tokens + swa.num_decode_tokens != swa.num_actual_tokens
+            or swa.flashmla_mqa_plans
+        ):
+            return False
+        return (
+            swa.causal is True
             and prepared_indexer.quantized_query.shape[0] == swa.num_actual_tokens
             and get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.NONE
             and uses_a5_packed_cache()
@@ -818,8 +830,9 @@ class AscendDSAV41Impl:
         if prepared_indexer.quantize_done is not None:
             torch.npu.current_stream().wait_event(prepared_indexer.quantize_done)
         if self._can_use_mqa(prepared_indexer, metadata):
-            # All eager prefill queries are live, including those without a
-            # retained SWA slot. Decode still uses slots to mask graph padding.
+            # Mixed eager batches also use live rows and bounded prefill chunks.
+            # A live query may have no retained SWA slot. Only pure decode
+            # needs the slot mask for graph padding.
             slots = None if metadata.swa.num_prefills else metadata.swa.flat_slot_mapping
             plans = metadata.swa.flashmla_mqa_plans
             plan = plans.get(self.index_k_source_prefix) if plans else None

@@ -309,6 +309,57 @@ class TestV41MQADecode(TestCase):
                     c1.assert_not_called()
                 attn.indexer.select_projected.assert_not_called()
 
+    def test_mixed_eager_mqa_requires_live_rows(self):
+        impl = dsa_v41.AscendDSAV41Impl.__new__(dsa_v41.AscendDSAV41Impl)
+        impl.use_deepselect_indexer = True
+        # The runner reclassifies an existing prompt's one-token tail as decode.
+        common = SimpleNamespace(
+            is_prefilling=torch.tensor([False, True]),
+            query_start_loc_cpu=torch.tensor([0, 1, 2049], dtype=torch.int32),
+        )
+        dec, dt, pre, pt = dsa_v41._request_counts(common, 2)
+        self.assertEqual((dec, dt, pre, pt), (1, 1, 1, 2048))
+        swa = SimpleNamespace(
+            num_reqs=2,
+            num_actual_reqs=2,
+            num_decodes=dec,
+            num_decode_tokens=dt,
+            num_prefills=pre,
+            num_prefill_tokens=pt,
+            num_input_tokens=2049,
+            num_actual_tokens=2049,
+            flashmla_mqa_plans=None,
+            causal=True,
+        )
+        cache = SimpleNamespace(max_cache_seq_len=4097)
+        metadata = SimpleNamespace(swa=swa, indexer=SimpleNamespace(cache=cache))
+        prepared = SimpleNamespace(quantized_query=torch.empty(2049, 1))
+        context = SimpleNamespace(cudagraph_runtime_mode=dsa_v41.CUDAGraphMode.NONE)
+        with (
+            patch.object(dsa_v41, "get_forward_context", return_value=context),
+            patch.object(dsa_v41, "uses_a5_packed_cache", return_value=True) as packed,
+        ):
+            self.assertTrue(impl._can_use_mqa(prepared, metadata))
+            for field, value in (
+                ("num_reqs", 3),
+                ("num_actual_reqs", 3),
+                ("num_input_tokens", 2056),
+                ("num_decode_tokens", 0),
+                ("num_prefill_tokens", 2047),
+                ("flashmla_mqa_plans", {"source": object()}),
+                ("causal", False),
+            ):
+                with self.subTest(field=field), patch.object(swa, field, value):
+                    self.assertFalse(impl._can_use_mqa(prepared, metadata))
+            with patch.object(prepared, "quantized_query", torch.empty(2056, 1)):
+                self.assertFalse(impl._can_use_mqa(prepared, metadata))
+            with patch.object(context, "cudagraph_runtime_mode", dsa_v41.CUDAGraphMode.FULL):
+                self.assertFalse(impl._can_use_mqa(prepared, metadata))
+            with patch.object(impl, "use_deepselect_indexer", False):
+                self.assertFalse(impl._can_use_mqa(prepared, metadata))
+            packed.return_value = False
+            self.assertFalse(impl._can_use_mqa(prepared, metadata))
+
     def test_graph_registers_indexer_task_once_without_context_parallelism(self):
         builder = dsa_v41.AscendDSAV41IndexerMetadataBuilder.__new__(dsa_v41.AscendDSAV41IndexerMetadataBuilder)
         text = dict(
