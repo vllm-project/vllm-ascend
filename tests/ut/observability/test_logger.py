@@ -241,3 +241,49 @@ def test_rotating_handler_keeps_current_file_on_open_failure(tmp_path):
         assert next_file.read_text(encoding="utf-8").splitlines() == ["after rotation recovers"]
     finally:
         handler.close()
+
+
+def test_apply_ascend_log_level_leaves_root_and_vllm_levels_alone(monkeypatch):
+    import vllm_ascend.logger as logger_module
+
+    monkeypatch.setattr(logger_module, "configure_ascend_logging", lambda: None)
+    root = logging.getLogger()
+    vllm_logger = logging.getLogger("vllm")
+    vllm_child = logging.getLogger("vllm.worker")
+    ascend_child = logging.getLogger("vllm_ascend.some.module")
+    for logger, level in (
+        (root, logging.WARNING),
+        (vllm_logger, logging.ERROR),
+        (vllm_child, logging.ERROR),
+        (ascend_child, logging.ERROR),
+    ):
+        monkeypatch.setattr(logger, "level", level)
+    vllm_handler = logging.StreamHandler()
+    vllm_handler.setLevel(logging.WARNING)
+    monkeypatch.setattr(vllm_logger, "handlers", [vllm_handler])
+
+    logger_module.apply_ascend_log_level("INFO")
+
+    assert root.level == logging.WARNING
+    assert vllm_logger.level == logging.ERROR
+    assert vllm_child.level == logging.ERROR
+    assert vllm_handler.level == logging.WARNING
+    assert ascend_child.level == logging.INFO
+
+
+def test_apply_ascend_log_level_honours_explicit_vllm_override(monkeypatch):
+    import vllm_ascend.logger as logger_module
+
+    monkeypatch.setattr(logger_module, "configure_ascend_logging", lambda: None)
+    vllm_logger = logging.getLogger("vllm")
+    vllm_child = logging.getLogger("vllm.worker")
+    vllm_handler = logging.StreamHandler()
+    vllm_handler.setLevel(logging.INFO)
+    monkeypatch.setattr(vllm_logger, "handlers", [vllm_handler])
+    monkeypatch.setattr(vllm_child, "level", logging.ERROR)
+
+    logger_module.apply_ascend_log_level("INFO", module_levels={"vllm.worker": "DEBUG"})
+
+    assert vllm_child.level == logging.DEBUG
+    # Lowered too, otherwise the handler would drop the DEBUG records.
+    assert vllm_handler.level == logging.DEBUG

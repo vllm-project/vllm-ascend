@@ -103,7 +103,13 @@ def apply_ascend_log_level(
     debug_modules: list[str] | None = None,
     module_levels: dict[str, str] | None = None,
 ) -> None:
-    """Apply default level and optional per-module overrides for hot-reload / actions."""
+    """Apply the Ascend log level and optional per-module overrides for hot-reload / actions.
+
+    Only the ``vllm_ascend`` logger tree is set to ``level``. vLLM's own loggers
+    and the root logger keep the level ``VLLM_LOGGING_LEVEL`` / the embedding
+    application gave them, unless an explicit ``module_levels`` entry names them
+    (e.g. ``{"vllm.worker": "WARNING"}``).
+    """
     global _last_applied_ascend_log
 
     if logging.root.manager.disable:
@@ -121,35 +127,28 @@ def apply_ascend_log_level(
     level_key = str(level).upper()
     debug_key = tuple(debug_list)
     modules_key = tuple(sorted(overrides.items()))
-    needs_debug = default_level <= logging.DEBUG or any(
-        _resolve_log_level(lvl) <= logging.DEBUG for lvl in overrides.values()
-    )
     announce = _last_applied_ascend_log != (level_key, debug_key, modules_key)
 
-    logging.root.setLevel(default_level)
     ascend = logging.getLogger("vllm_ascend")
     ascend.setLevel(default_level)
     ascend.propagate = False
     for h in ascend.handlers:
         if h.level > logging.DEBUG:
             h.setLevel(logging.DEBUG)
-
-    vllm_logger = logging.getLogger("vllm")
-    vllm_logger.setLevel(default_level)
     for name in _iter_logger_names("vllm_ascend"):
         logging.getLogger(name).setLevel(default_level)
-    for name in _iter_logger_names("vllm"):
-        if name != "vllm":
-            logging.getLogger(name).setLevel(default_level)
 
     for prefix, level_name in overrides.items():
         _set_logger_tree_level(prefix, _resolve_log_level(level_name))
 
-    if needs_debug:
-        for h in logging.root.handlers:
-            if h.level > logging.DEBUG:
-                h.setLevel(logging.DEBUG)
-        for h in vllm_logger.handlers:
+    # A vLLM-side override below vLLM's handler level would be dropped by that
+    # handler, so lower vLLM's own handlers only when such an override asks for it.
+    vllm_debug_override = any(
+        (prefix == "vllm" or prefix.startswith("vllm.")) and _resolve_log_level(lvl) <= logging.DEBUG
+        for prefix, lvl in overrides.items()
+    )
+    if vllm_debug_override:
+        for h in logging.getLogger("vllm").handlers:
             if h.level > logging.DEBUG:
                 h.setLevel(logging.DEBUG)
 
