@@ -97,13 +97,49 @@ resident weights bypasses this cleanup path and continues to work.
 
 ## Validation status (2026-12-22)
 
-> Current-main NPU validation is still pending because the available NPU test
-> host is not online. The numbers below are historical A2 data from the earlier
-> v0.30.0 lifecycle path; they are not presented as current-main measurements.
-> This PR therefore uses `Refs #20155` and keeps the remaining NPU validation
-> tracked in #20155.
+### Current main + this PR (A2 single card)
 
-| Check | main `42e548d8bd` | PR `7273fc8fe75b` |
+Environment: Ascend 910B3 (A2, 64 GiB HBM), CANN toolkit `9.3.0-20261216`
+weekly, driver `25.5.0`, `torch==2.13.0+cpu`,
+`torch_npu==2.13.0.post1+dev20261216`, `triton-ascend==3.6.0+dev20261215`,
+vLLM `f990bbe307ffeeecf9cdcde976cbbed038ed6cf1`, vllm-ascend main `e5bdf43`
+plus this PR. Workloads: `Qwen2.5-0.5B-Instruct` (decoder ACL graphs;
+`PIECEWISE` + `FULL` captured) and `Qwen2-VL-2B-Instruct` (encoder-only;
+`cudagraph_mode=NONE`, `cudagraph_mm_encoder=True`,
+`encoder_cudagraph_token_budgets=[2048]`), with
+`rl_config={"enabled": true, "sleep_mode_extra_cleanup": true}` and
+`weight_nz_mode=0`.
+
+| Scenario | Current-main result |
+|---|---|
+| Qwen2.5-0.5B, 3× `sleep(level=1)` / `wake_up()` | sleep 1.873 / 2.604 / 2.434 s; wake 2.781 / 4.121 / 4.041 s; freed 18.75 GiB; `PIECEWISE` and `FULL` graphs recaptured on wake; output tokens identical all 3 loops |
+| Staged wake `weights` → `kv_cache` | sleep 2.397 s; wake weights 0.736 s; wake kv 4.008 s (recapture); output match |
+| Staged wake `kv_cache` → `weights` | sleep 2.442 s; wake kv 1.291 s (free memory 41.48 → 42.72 GiB before weights restored); wake weights 3.401 s (recapture); output match |
+| Weights-only wake then `sleep()` again | sleep1 2.448 s; wake weights 0.732 s; sleep2 0.783 s; full wake 3.991 s; output match; HCCL cleanup ran again on the second sleep |
+| KV-only discard with resident weights (`sleep(level=0)` + `release_kv_cache_memory()` + `wake_up(tags=["kv_cache"])`) | freed 17.484 GiB; release 0.962 s; wake 1.299 s; output match |
+| Encoder-only cycle (Qwen2-VL-2B) | freed 19.12 GiB; sleep 2.357 s; wake 1.845 s; `EncoderAclGraphManager.captured` changes `True` → `False` during sleep → `True` after wake; `graph_hits` 1 → 2; output match |
+| Encoder-only staged wake, both orders | weights→kv: sleep 2.394 s, wake 0.914 + 2.722 s; kv→weights: sleep 2.420 s, wake 1.057 + 2.508 s; captured `False` after sleep and `True` after wake in both; output match |
+| Partial sleep failure (`hccl.sleep()` raises after ACL cleanup) | after failure manager is `_asleep=True`, `_hccl_needs_restore=True`, `_needs_recapture=True`; direct worker `wake_up()` restores all flags to `False`, recaptures graphs and restores output; a following full sleep/wake cycle also matches (`hccl.sleep()` called twice overall) |
+
+Unit tests on the same machine: `tests/ut/device_allocator/test_sleep_mem_optimized.py`
+30 passed, `tests/ut/worker/test_worker_v1.py` 62 passed.
+
+Validation boundary:
+
+- The NPU host has one A2 card. Multi-rank HCCL destroy/restore is covered by
+  unit tests; single-rank runs intentionally skip the HCCL lifecycle anchor
+  (`world_size <= 1`), so a 2-card TP2 HCCL check was not part of this run.
+- The host is Ubuntu 20.04 (glibc 2.31); the published `fla_npu` wheel requires
+  glibc 2.34. The unused FLA import surface was stubbed to import vllm-ascend;
+  neither Qwen2.5 nor Qwen2-VL executes FLA ops, and the sleep/ACL Graph path
+  under test is unaffected.
+- Historical v0.30.0 A2 data (old lifecycle path, Qwen2.5-0.5B, 3 loops) was:
+  sleep 1.407–2.004 s, wake 2.182–2.843 s, first request 0.116–0.123 s,
+  freed 33.76 GiB (older KV-pool sizing), outputs identical 3/3. It is kept
+  here only as historical context and is not directly comparable to the
+  current-main numbers above.
+
+| Check | main `e5bdf43` | this PR |
 |---|---|---|
 | Target/spec cleanup | `release_graphs()` | `release_graphs()` |
 | Encoder / encoder-only | not released | `clear()` + `needs_cudagraph_capture()` outer guard |
@@ -113,8 +149,6 @@ resident weights bypasses this cleanup path and continues to work.
 | KV-first staged wake | captures before weights are mapped | waits for weights; then captures |
 | Weights-only wake then `sleep()` | HCCL not torn down again | HCCL torn down again; graphs stay released |
 | Partial sleep failure | wake early-exit risk | `_asleep` set early; recovery reachable |
-| NPU A2 memory / latency | historical v0.30.0: 33.76 GiB freed; sleep 1.41–2.00 s, wake 2.18–2.84 s, first 0.116–0.123 s | **pending current-main NPU run** |
-| Output consistency | historical v0.30.0: 3/3 loops same | **pending current-main NPU run** |
 
 Unit tests added in this PR cover both wake orders, weights-only wake followed
 by another sleep, encoder-only cleanup through `SleepWakeupManager`, partial
