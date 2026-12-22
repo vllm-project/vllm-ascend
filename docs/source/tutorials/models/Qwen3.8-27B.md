@@ -992,8 +992,8 @@ vllm serve "${MODEL_PATH}" \
     --tensor-parallel-size 1 \
     --kv-cache-dtype mxfp8 \
     --max-model-len 262144 \
-    --max-num-batched-tokens 16384 \
-    --max-num-seqs 64 \
+    --max-num-batched-tokens 512 \
+    --max-num-seqs 32 \
     --gpu-memory-utilization 0.90 \
     --speculative-config '{"method": "mtp", "num_speculative_tokens": 3}' \
     --trust-remote-code \
