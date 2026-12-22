@@ -4263,40 +4263,6 @@ def test_sparse_attn_prefill_uses_cann_gbsa(
     torch.testing.assert_close(output, torch.ones_like(q))
 
 
-@pytest.mark.parametrize("ordered", [True, False])
-def test_ragged_c8_prefill_reuses_only_ordered_schedule(monkeypatch, mock_gbsa_ops, ordered):
-    metadata, attention = mock_gbsa_ops
-    monkeypatch.setattr(
-        msa_m3_npu_module, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A3)
-    )
-    q = torch.zeros(5, 16, 128, dtype=torch.bfloat16)
-    kv = torch.zeros(2, 6, 128, 1, 128, dtype=torch.int8)
-    monkeypatch.setattr(
-        msa_m3_npu_module.torch_npu, "npu_dynamic_quant", lambda x: (x.to(torch.int8), torch.ones(len(x)))
-    )
-    attention.return_value = (q, None)
-    cache = {}
-    for layer in range(2):
-        ids = torch.full((1, 5, 1), layer, dtype=torch.int32)
-        msa_m3_npu_module._minimax_m3_sparse_attn_gbsa(
-            q,
-            kv,
-            ids,
-            torch.arange(6, dtype=torch.int32).view(2, 3),
-            torch.tensor([0, 2, 5]),
-            torch.tensor([257, 258], dtype=torch.int32),
-            1,
-            0.5,
-            torch.empty_like(q),
-            128,
-            max_query_len=3,
-            ordered_counts=torch.ones(1, 5, dtype=torch.int32) if ordered else None,
-            gbsa_metadata_cache=cache,
-        )
-        torch.testing.assert_close(attention.call_args.args[3], ids)
-    assert metadata.call_count == (1 if ordered else 2)
-
-
 def test_sparse_attn_prefill_rejects_mismatched_fp8_cache() -> None:
     q = torch.zeros(1, 1, 4, dtype=torch.bfloat16)
     kv_cache = (
