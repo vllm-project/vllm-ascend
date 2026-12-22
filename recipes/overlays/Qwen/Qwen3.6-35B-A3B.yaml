@@ -445,7 +445,8 @@ presets:
     env:
       <<: *direct_env
       ASCEND_RT_VISIBLE_DEVICES: '0,1,2,3,4,5'
-      VLLM_USE_FASTOKENS: '0'
+      VLLM_SERVER_DEV_MODE: '1'
+      VLLM_USE_FASTOKENS: '1'
       VLLM_ENGINE_READY_TIMEOUT_S: '36000'
       OMP_PROC_BIND: 'false'
       OMP_NUM_THREADS: '1'
