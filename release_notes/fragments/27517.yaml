@@ -1,9 +1,0 @@
-pr: 27517
-entries:
-  - category: feature
-    text: >-
-      DeepSeek V4.1 Flash users on a single A3 node can enable block-outermost
-      KV caching with 128-token main pages and 32-token sliding-window pages
-      by setting `VLLM_KV_CACHE_LAYOUT=BLHNC` and `--block-size 128`.
-      This option requires PP, PCP and DCP sizes of one, with HiSparse and KV
-      transfer disabled. The default layout is unchanged.
