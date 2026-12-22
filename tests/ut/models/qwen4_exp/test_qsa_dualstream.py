@@ -372,3 +372,63 @@ def test_prepacked_main_checkpoint_matches_separate_shards(monkeypatch, loader_n
     torch.testing.assert_close(packed.weight, expected)
     assert packed.tp_rank == packed.weight.tp_rank == rank
     assert packed.loaded_shard_ids["weight"] == {0, 1, 2, 3}
+
+
+@pytest.mark.parametrize(
+    ("kv_format", "indexer_format", "expected"),
+    [
+        (qsa.QSAKVCacheFormat.BF16, qsa.QSAIndexerFormat.BF16, True),
+        (qsa.QSAKVCacheFormat.INT8_C8, qsa.QSAIndexerFormat.INT8_DYNAMIC, True),
+        (qsa.QSAKVCacheFormat.MXFP8_C8, qsa.QSAIndexerFormat.FP8_E4M3, False),
+        (qsa.QSAKVCacheFormat.MXFP4_C4, qsa.QSAIndexerFormat.MXFP4, False),
+    ],
+)
+def test_qsa_fused_prepare_format_gate_supports_bf16_and_int8_c8(kv_format, indexer_format, expected):
+    assert qsa._supports_qsa_fused_prepare_formats(kv_format, indexer_format) is expected
+
+
+@pytest.mark.parametrize("fused", [True, False])
+def test_int8_c8_shared_transaction_runs_fused_prepare_path(monkeypatch, fused):
+    hidden, positions = torch.zeros(2, 8), torch.arange(2)
+    output, gate = torch.zeros(2, 2, 4), torch.ones(2, 2, 4)
+    prepared = object()
+    projection = torch.zeros(2, 24, dtype=torch.bfloat16)
+    index_projection = torch.zeros(2, 8, dtype=torch.bfloat16)
+    layer = SimpleNamespace(
+        fuse_indexer_projection=fused,
+        use_fused_qsa_prepare=False,
+        use_fused_qk_norm_rope_gate=True,
+        kv_cache_torch_dtype=torch.int8,
+        layer_name="layers.0",
+        qkv_proj=Mock(return_value=(projection, None)),
+        indexer=SimpleNamespace(index_qk_proj=Mock(return_value=(index_projection, None))),
+        _run_qsa=Mock(),
+        _main_fused_norm_rope_eligible=Mock(return_value=True),
+        _fused_prepare_rope_eligible=Mock(return_value=True),
+    )
+    monkeypatch.setattr(
+        qsa,
+        "get_forward_context",
+        lambda: SimpleNamespace(no_compile_layers={layer.layer_name: layer}),
+    )
+    monkeypatch.setattr(qsa, "_resolve_layer_name", lambda name: name)
+    prepare = Mock(return_value=prepared)
+    monkeypatch.setattr(qsa, "prepare_qsa_dynamic_quant", prepare)
+    monkeypatch.setattr(qsa, "can_share_qsa_quant_input", lambda *_: True)
+    monkeypatch.setattr(qsa, "can_fuse_qsa_separate_projection_prepare", lambda *_: not fused)
+    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: False)
+
+    qsa._qsa_shared_dynamic_quant_with_output(hidden, positions, output, gate, layer.layer_name)
+    layer._run_qsa.assert_called_once()
+    kwargs = layer._run_qsa.call_args.kwargs
+    assert kwargs["gate"] is gate
+    assert kwargs["fused_projection"] is projection
+    if fused:
+        prepare.assert_not_called()
+        layer.qkv_proj.assert_called_once_with(hidden)
+        layer.indexer.index_qk_proj.assert_not_called()
+    else:
+        prepare.assert_called_once_with(layer.qkv_proj, hidden)
+        layer.qkv_proj.assert_called_once_with(prepared)
+        layer.indexer.index_qk_proj.assert_called_once_with(prepared)
+        assert kwargs["index_projection"] is index_projection

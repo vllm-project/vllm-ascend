@@ -410,6 +410,8 @@ def qsa_select_paged_tokens_lightning_v2(
     main_value_cache: torch.Tensor | None = None,
     main_slot_mapping: torch.Tensor | None = None,
     main_source_row_map: torch.Tensor | None = None,
+    main_key_scale_cache: torch.Tensor | None = None,
+    main_v_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Select QSA groups with native request-batched LightningIndexerV2.
 
@@ -546,5 +548,7 @@ def qsa_select_paged_tokens_lightning_v2(
             value_cache=main_value_cache,
             slot_mapping=main_slot_mapping,
             source_row_map=main_source_row_map,
+            key_scale_cache=main_key_scale_cache,
+            v_scale=main_v_scale,
         )
     return out

@@ -710,6 +710,8 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         main_value_cache: torch.Tensor | None = None,
         main_slot_mapping: torch.Tensor | None = None,
         main_source_row_map: torch.Tensor | None = None,
+        main_key_scale_cache: torch.Tensor | None = None,
+        main_v_scale: torch.Tensor | None = None,
         projected_index_query: torch.Tensor | None = None,
         projected_index_key: torch.Tensor | None = None,
         indexer_pcp_payload: torch.Tensor | None = None,
@@ -727,6 +729,8 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
             main_value_cache=main_value_cache,
             main_slot_mapping=main_slot_mapping,
             main_source_row_map=main_source_row_map,
+            main_key_scale_cache=main_key_scale_cache,
+            main_v_scale=main_v_scale,
             projected_index_query=projected_index_query,
             projected_index_key=projected_index_key,
             indexer_pcp_payload=indexer_pcp_payload,
@@ -749,6 +753,8 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         main_value_cache: torch.Tensor | None = None,
         main_slot_mapping: torch.Tensor | None = None,
         main_source_row_map: torch.Tensor | None = None,
+        main_key_scale_cache: torch.Tensor | None = None,
+        main_v_scale: torch.Tensor | None = None,
         projected_index_query: torch.Tensor | None = None,
         projected_index_key: torch.Tensor | None = None,
         indexer_pcp_payload: torch.Tensor | None = None,
@@ -817,6 +823,8 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
                 main_value_cache=main_value_cache,
                 main_slot_mapping=main_slot_mapping,
                 main_source_row_map=main_source_row_map,
+                main_key_scale_cache=main_key_scale_cache,
+                main_v_scale=main_v_scale,
             ),
             None,
         )
@@ -930,7 +938,7 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         compression_kwargs = {} if source_row_map is None else {"source_row_map": source_row_map}
         if (
             use_qsa_hotpath()
-            and not quantized
+            and (not quantized or compressed_cache.dtype == torch.int8)
             and self.compress_ratio == 4
             and (packed_rows is not None or self._fused_norm_rope_eligible(raw_rows, positions))
             # Packed PCP rows already carry canonical MRoPE positions.
@@ -938,6 +946,7 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         ):
             norm = self.k_layernorm
             rotary_cache = self.rotary_emb._match_cos_sin_cache_dtype(raw_rows)  # noqa: SLF001
+            valid_compress_rows = getattr(compressed_metadata, "qsa_valid_compress_rows", None)
             fused = try_qsa_compress_groups_norm_rope_store(
                 *compression_args,
                 norm.weight,
@@ -945,6 +954,7 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
                 compressed_cache,
                 norm.variance_epsilon,
                 **({"packed_payload": packed_rows} if packed_rows is not None else {}),
+                **({"valid_rows": valid_compress_rows} if valid_compress_rows is not None else {}),
                 **compression_kwargs,
             )
         if (
@@ -956,14 +966,12 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         ):
             # Keep main's existing fusion when the optional cache extension is absent.
             rotary_cache = self.rotary_emb._match_cos_sin_cache_dtype(raw_rows)  # noqa: SLF001
-            valid_compress_rows = getattr(compressed_metadata, "qsa_valid_compress_rows", None)
             qsa_compress_groups_with_ratio_fused(
                 *compression_args,
                 norm_weight=self.k_layernorm.weight,
                 rotary_cache=rotary_cache,
                 compressed_cache=compressed_cache,
                 norm_eps=self.k_layernorm.variance_epsilon,
-                **({"valid_rows": valid_compress_rows} if valid_compress_rows is not None else {}),
             )
             fused = True
         if not fused:
@@ -1057,6 +1065,8 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         main_value_cache: torch.Tensor | None = None,
         main_slot_mapping: torch.Tensor | None = None,
         main_source_row_map: torch.Tensor | None = None,
+        main_key_scale_cache: torch.Tensor | None = None,
+        main_v_scale: torch.Tensor | None = None,
     ) -> torch.Tensor:
         keys = self.compressed_key_cache.kv_cache
         indexer_format = getattr(self, "qsa_indexer_format", None)
@@ -1079,6 +1089,8 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
                 main_value_cache=main_value_cache,
                 main_slot_mapping=main_slot_mapping,
                 main_source_row_map=main_source_row_map,
+                main_key_scale_cache=main_key_scale_cache,
+                main_v_scale=main_v_scale,
             )
         selected = qsa_select_paged_tokens_lightning_v2(
             query, keys, metadata, self.token_topk, self.compress_ratio, out, **kwargs
@@ -2101,6 +2113,17 @@ class AscendPCPQSACompressedKeyCache(qsa_indexer.QSACompressedKeyCache):
         return AscendPCPQSAIndexerBackend
 
 
+def _supports_qsa_fused_prepare_formats(
+    kv_format: QSAKVCacheFormat,
+    indexer_format: QSAIndexerFormat,
+) -> bool:
+    """Return whether Ascend QSA fused projection/prepare supports these cache formats."""
+    return kv_format in (QSAKVCacheFormat.BF16, QSAKVCacheFormat.INT8_C8) and indexer_format in (
+        QSAIndexerFormat.BF16,
+        QSAIndexerFormat.INT8_DYNAMIC,
+    )
+
+
 class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
     """Qwen4Exp QSA owner for floating-point, MX and INT8 caches."""
 
@@ -2247,9 +2270,11 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
                 torch.full((1,), C8_PROBABILITY_QUANT_SCALE, dtype=torch.float32),
                 persistent=False,
             )
-            # Upstream's fused QSA prepare writes unquantized K/V cache rows directly
-            # and cannot emit dynamic INT8 K + FP32 K scales + static INT8 V.
-            # TODO(qwen4_exp): re-enable once the fused QSA prepare path supports INT8 C8 stores.
+            # Keep upstream super().forward on the unpacked path because
+            # upstream's fused prepare writes unquantized K/V rows directly.
+            # Ascend's _qsa_shared_dynamic_quant_with_output runs the fused
+            # QKV+Indexer prepare kernel directly while do_kv_cache_update
+            # handles INT8 C8 cache stores.
             self.use_fused_qsa_prepare = False
 
         if use_pcp:
@@ -2261,8 +2286,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
 
         if (
             not hisparse
-            and kv_format is QSAKVCacheFormat.BF16
-            and indexer_format is QSAIndexerFormat.BF16
+            and _supports_qsa_fused_prepare_formats(kv_format, indexer_format)
             and use_qsa_hotpath()
             and self.attn_output_gate
             and vllm_config.lora_config is None
@@ -2284,9 +2308,9 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         return AutoWeightsLoader(self).load_weights(weights, mapper=mapper)
 
     def forward(self, positions: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
-        if (
-            layer_kv_format(self) is not QSAKVCacheFormat.BF16
-            or getattr(self.indexer, "qsa_indexer_format", QSAIndexerFormat.BF16) is not QSAIndexerFormat.BF16
+        if not _supports_qsa_fused_prepare_formats(
+            layer_kv_format(self),
+            getattr(self.indexer, "qsa_indexer_format", QSAIndexerFormat.BF16),
         ):
             return super().forward(positions, hidden_states)
         projection_eligible = self.fuse_indexer_projection or can_reuse_qsa_dynamic_quant(
@@ -2519,6 +2543,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             mrope_section=list(self.rotary_emb.mrope_section),
             rope_dim=self.rotary_emb.rotary_dim,
             index_projection=index_projection,
+            planar_kv=layer_kv_format(self) is QSAKVCacheFormat.INT8_C8,
         )
 
     def bind_kv_cache(self, kv_cache: QSAKVCache | torch.Tensor) -> None:
@@ -2684,9 +2709,21 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
                 ),
             )
             write_key, write_value = gathered_main_kv.unbind(dim=1)
+        request_plan = getattr(main_metadata, "qsa_request_plan", None)
+        kv_format = layer_kv_format(self)
+        fuse_c8_decode_store = (
+            kv_format is QSAKVCacheFormat.INT8_C8
+            and request_plan is None
+            and source_row_map is None
+            and pcp_context is None
+            and rotated is None
+            and num_tokens <= 256
+            and len(self.kv_cache) == 3
+            and getattr(self, "fa_v", None) is not None
+        )
         can_fuse_main_store = (
             main_key_cache is not None
-            and layer_kv_format(self) is QSAKVCacheFormat.BF16
+            and (kv_format is QSAKVCacheFormat.BF16 or fuse_c8_decode_store)
             and self._can_fuse_main_kv_store(
                 write_key,
                 write_value,
@@ -2700,6 +2737,8 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             write_value = write_value.flatten(1)
         fused_key_cache = canonicalize_singleton_dim_strides(main_key_cache) if can_fuse_main_store else None
         fused_value_cache = canonicalize_singleton_dim_strides(main_value_cache) if can_fuse_main_store else None
+        fused_key_scale_cache = self.kv_cache[2] if (can_fuse_main_store and fuse_c8_decode_store) else None
+        fused_v_scale = self.fa_v.scale if (can_fuse_main_store and fuse_c8_decode_store) else None
 
         selected = self.topk_indices_buffer[:num_tokens]
         dcp_topk = None
@@ -2726,6 +2765,8 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
                 main_value_cache=fused_value_cache if can_fuse_main_store else None,
                 main_slot_mapping=main_metadata.slot_mapping if can_fuse_main_store else None,
                 main_source_row_map=source_row_map if can_fuse_main_store else None,
+                main_key_scale_cache=fused_key_scale_cache,
+                main_v_scale=fused_v_scale,
                 projected_index_query=projected_index_query,
                 projected_index_key=projected_index_key,
                 indexer_pcp_payload=indexer_pcp_payload,
@@ -2743,7 +2784,6 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             run_qsa_hisparse(self, main_metadata, side_metadata, selected, query, key, value, output)
             restore_oscar_output_(self, output)
             return
-        request_plan = getattr(main_metadata, "qsa_request_plan", None)
         defer_c8_kv_store = (
             not can_fuse_main_store
             and not hisparse
@@ -2832,8 +2872,12 @@ def _qsa_shared_dynamic_quant_with_output(
         return
     prepared = prepare_qsa_dynamic_quant(layer.qkv_proj, hidden_states)
     qkv, _ = layer.qkv_proj(prepared)
-    if (
+    use_fused_prepare = bool(
         layer.use_fused_qsa_prepare
+        or (layer_kv_format(layer) is QSAKVCacheFormat.INT8_C8 and getattr(layer, "use_fused_qk_norm_rope_gate", True))
+    )
+    if (
+        use_fused_prepare
         and can_fuse_qsa_separate_projection_prepare(layer.qkv_proj, layer.indexer.index_qk_proj)
         # Eager MTP uses the same BF16 projection contract. During capture,
         # retain its established rotary-workspace fallback until the complete
@@ -2854,7 +2898,7 @@ def _qsa_shared_dynamic_quant_with_output(
             index_projection=index_projection,
         )
         return
-    if layer.use_fused_qsa_prepare:
+    if use_fused_prepare:
         layer._run_qsa(hidden_states, positions, None, None, None, output, qkv=qkv, gate=gate, prepared_input=prepared)
     else:
         q, k, v, projected_gate = layer._project_qkv_gate(qkv, positions)
