@@ -320,10 +320,13 @@ __aicore__ inline void SparseAttnSharedkvSwa<SAST>::InitOutputSingleCore()
     if (coreNum != 0) {
         uint64_t totalOutputSize = constInfo.batchSize * constInfo.qHeadNum * constInfo.qSeqSize * constInfo.headDim;
         uint64_t singleCoreSize = (totalOutputSize + (2 * coreNum) - 1) / (2 * coreNum); // 2 means c:v = 1:2
-        uint64_t tailSize = totalOutputSize - tmpBlockIdx * singleCoreSize;
-        uint64_t singleInitOutputSize = tailSize < singleCoreSize ? tailSize : singleCoreSize;
-        if (singleInitOutputSize > 0) {
-            matmul::InitOutput<OUT_T>(attentionOutGm[tmpBlockIdx * singleCoreSize], singleInitOutputSize, 0);
+        uint64_t offset = tmpBlockIdx * singleCoreSize;
+        if (offset < totalOutputSize) {
+            uint64_t tailSize = totalOutputSize - offset;
+            uint64_t singleInitOutputSize = tailSize < singleCoreSize ? tailSize : singleCoreSize;
+            if (singleInitOutputSize > 0) {
+                matmul::InitOutput<OUT_T>(attentionOutGm[offset], singleInitOutputSize, 0);
+            }
         }
         SyncAll();
     }
