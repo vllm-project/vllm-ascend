@@ -94,6 +94,14 @@ def _memory_stat_mib(key: str) -> str:
     return "?"
 
 
+def _disk_free_gib(path: str) -> str:
+    try:
+        stat = os.statvfs(path)
+        return str((stat.f_bavail * stat.f_frsize) >> 30)
+    except OSError:
+        return "?"
+
+
 @contextlib.contextmanager
 def startup_heartbeat(tag: str, interval: float = 15.0):
     """Log container memory while DPVllmRunner blocks waiting for workers."""
@@ -117,6 +125,8 @@ def startup_heartbeat(tag: str, interval: float = 15.0):
                 f"limit={int(limit) >> 20 if limit.isdigit() else limit}MiB "
                 f"anon={_memory_stat_mib('anon')}MiB file={_memory_stat_mib('file')}MiB "
                 f"shmem={_memory_stat_mib('shmem')}MiB MemAvailable={mem_available}kB "
+                f"disk_root={_disk_free_gib('/')}GiB disk_tmp={_disk_free_gib('/tmp')}GiB "
+                f"disk_shm={_disk_free_gib('/dev/shm')}GiB "
                 f"failcnt={failcnt} oom=({oom})",
                 flush=True,
             )
