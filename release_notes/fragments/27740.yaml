@@ -1,0 +1,8 @@
+pr: 27740
+entries:
+  - category: bugfix
+    text: >-
+      Fixed local prefix-cache hit collapse on hybrid sliding-window,
+      chunked-local, and Mamba models during disaggregated serving or
+      external KV-cache loading when external prefix hits extend past
+      locally cached prefixes.
