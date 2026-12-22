@@ -32,6 +32,7 @@ from vllm_ascend.platform import (
     _force_fx_aot_cache,
     _install_device_id_narrowing,
     _narrow_visible_devices_to_device_ids,
+    _normalize_mistral_large4_kv_cache_dtype,
     _normalize_sleep_backend,
     _setup_compile_backend,
     _validate_adaptive_verification_config,
@@ -39,6 +40,7 @@ from vllm_ascend.platform import (
     _validate_draft_decode_context_parallel_config,
     _validate_draft_early_exit_config,
     _validate_eplb_config,
+    _validate_full_graph_ep_lora,
     _validate_initial_dcp_kv_interleave,
     _validate_parallel_config,
     _validate_speculative_watermarking,
@@ -398,6 +400,48 @@ def test_ascend_sequence_parallel_moe_supports_dp1(dp_size, tp_size, enable_ep, 
     )
 
     assert config.use_sequence_parallel_moe is expected
+
+
+@pytest.mark.parametrize(
+    ("pcp_size", "lmhead_tp_size", "on_950", "error"),
+    [
+        (2, 1, True, "Set --prefill-context-parallel-size to 1"),
+        (1, 2, True, r"Set finegrained_tp_config\.lmhead_tensor_parallel_size to 1"),
+        (1, 1, False, "requires an Ascend 950DT NPU"),
+    ],
+)
+def test_platform_rejects_unsupported_diffusion_gemma_config(pcp_size, lmhead_tp_size, on_950, error):
+    from transformers import DiffusionGemmaConfig
+
+    config = TestNPUPlatform.mock_vllm_config()
+    config.model_config.hf_config = DiffusionGemmaConfig()
+    config.parallel_config.prefill_context_parallel_size = pcp_size
+    ascend_config = TestNPUPlatform.mock_vllm_ascend_config()
+    ascend_config.finegrained_tp_config.lmhead_tensor_parallel_size = lmhead_tp_size
+    with (
+        patch.object(platform, "init_ascend_config", return_value=ascend_config),
+        patch.object(platform, "is_950", return_value=on_950),
+        pytest.raises(ValueError, match=error),
+    ):
+        NPUPlatform.check_and_update_config(config)
+
+
+def test_validate_model_config_accepts_supported_diffusion_gemma():
+    from transformers import DiffusionGemmaConfig
+
+    config = TestNPUPlatform.mock_vllm_config()
+    config.model_config.hf_config = DiffusionGemmaConfig()
+    ascend_config = TestNPUPlatform.mock_vllm_ascend_config()
+    ascend_config.finegrained_tp_config.lmhead_tensor_parallel_size = 1
+    with patch.object(platform, "is_950", return_value=True):
+        NPUPlatform.validate_model_config(config, ascend_config)
+
+
+def test_diffusion_gemma_restrictions_skip_other_models():
+    config = TestNPUPlatform.mock_vllm_config()
+    config.model_config.hf_config = SimpleNamespace()
+    config.parallel_config.prefill_context_parallel_size = 2
+    NPUPlatform.validate_model_config(config, TestNPUPlatform.mock_vllm_ascend_config())
 
 
 @pytest.mark.parametrize("method", ["dflash", "dspark", "eagle", "eagle3", "mtp"])
@@ -917,6 +961,41 @@ def test_sfa_dcp_c8_hardware_validation(device_type, enable_sfa_c8):
         patch("vllm_ascend.platform.get_current_hardware_profile", return_value=get_hardware_profile(device_type)),
     ):
         _validate_parallel_config(config)
+
+
+@pytest.mark.parametrize(
+    "tp,dp,pcp,sp,placement,mixed,error",
+    [
+        (2, 1, 1, False, "linear", False, None),
+        (1, 1, 1, False, "round_robin", False, None),
+        (2, 2, 1, True, "linear", False, "enable_flashcomm1"),
+        (1, 1, 2, False, "linear", False, "--prefill-context-parallel-size 1"),
+        (1, 2, 1, False, "round_robin", False, "--expert-placement-strategy linear"),
+        (2, 1, 1, False, "linear", True, "mix_placement"),
+    ],
+)
+def test_full_graph_ep_lora_layout(tp, dp, pcp, sp, placement, mixed, error):
+    config = SimpleNamespace(
+        lora_config=SimpleNamespace(),
+        model_config=SimpleNamespace(is_moe=True, enforce_eager=False),
+        parallel_config=SimpleNamespace(
+            enable_expert_parallel=True,
+            tensor_parallel_size=tp,
+            data_parallel_size=dp,
+            prefill_context_parallel_size=pcp,
+            use_sequence_parallel_moe=sp,
+            expert_placement_strategy=placement,
+        ),
+        compilation_config=SimpleNamespace(),
+    )
+    ascend_config = SimpleNamespace(mix_placement=mixed)
+    for mode in CUDAGraphMode:
+        config.compilation_config.cudagraph_mode = mode
+        if error and mode.has_full_cudagraphs():
+            with pytest.raises(ValueError, match=error):
+                _validate_full_graph_ep_lora(config, ascend_config)
+        else:
+            _validate_full_graph_ep_lora(config, ascend_config)
 
 
 def test_visible_device_id_to_physical_device_id():
@@ -3197,6 +3276,26 @@ class TestNPUPlatform(TestBase):
                 mock_max_memory.assert_called_once_with(device)
                 mock_reset_stats.reset_mock()
                 mock_max_memory.reset_mock()
+
+
+@pytest.mark.parametrize(
+    "architecture, text_model_type, cache_dtype, expected",
+    [
+        ("MistralLarge4ForCausalLM", "mistral_large4", "fp8_ds_mla", "fp8"),
+        ("PixtralForConditionalGeneration", "mistral_large_4", "fp8_ds_mla", "fp8"),
+        ("PixtralForConditionalGeneration", "mistral", "fp8_ds_mla", "fp8_ds_mla"),
+        ("MistralLarge4ForCausalLM", "mistral_large_4", "auto", "auto"),
+    ],
+)
+def test_normalize_mistral_large4_kv_cache_dtype(architecture, text_model_type, cache_dtype, expected):
+    config = TestNPUPlatform.mock_vllm_config()
+    config.model_config.architecture = architecture
+    config.model_config.hf_text_config.model_type = text_model_type
+    config.cache_config.cache_dtype = cache_dtype
+
+    _normalize_mistral_large4_kv_cache_dtype(config)
+
+    assert config.cache_config.cache_dtype == expected
 
 
 @pytest.mark.parametrize(

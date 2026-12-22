@@ -1806,6 +1806,8 @@ Refer to the verification operations in Steps 1-5 of Configuration Examples.
 | `prefill_pp_layer_partition` | str | No default | No | Comma-separated layer numbers, e.g., "30,31" | Prefill PP layer partition. If not configured, layers are evenly divided by `prefill_pp_size`. |
 | `qos_priority` | int | 4 | No | [0, 7] (integer, larger = higher priority) | KV Pool transfer QoS priority. |
 
+`AscendStoreConnector` does not read `bidirectional_kv_xfer`. To look up and store KV blocks in the same pool, set `kv_role` to `"kv_both"` in `--kv-transfer-config`. To save complete Decode blocks on a `kv_consumer`, set `"save_decode_cache": true` in `kv_connector_extra_config`. This writes blocks to the pool, not directly back to the Prefill node.
+
 Existing configurations must replace `consumer_is_to_load` with `enable_lookup` and `consumer_is_to_put` with `save_decode_cache`. The latter saves complete Decode KV blocks and fills missing Prefill ancestors when Decode saving starts; it does not save transferred Prefill KV during Prefill. The old options raise an error at startup.
 
 **NOTE:** When using `AscendStoreConnector` together with `MooncakeConnector` (V1) or `MooncakeConnectorV2`, the current TCP port allocations may still overlap ports reserved by other workers or components. This includes V1 worker handshake ports and V2 scheduler control ports. Distinct DP indices do not guarantee disjoint TCP port ranges; check these allocations against worker and component port reservations before deployment. `lookup_rpc_port` only identifies the local IPC endpoint and does not resolve these TCP port conflicts.
